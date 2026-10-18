@@ -207,6 +207,10 @@ mod layers_rename_tests;
 #[cfg(test)]
 mod layers_wide_names_tests;
 #[cfg(test)]
+mod layout_scroll_click_tests;
+#[cfg(test)]
+mod layout_settings_tests;
+#[cfg(test)]
 mod library_beacon_tests;
 #[cfg(test)]
 mod link_paste_tests;
@@ -678,6 +682,11 @@ pub struct UiState {
     pub style_picker_popover: Option<popover::Popover>,
     /// The Edit property window of a component set's variant property, while it is open.
     pub prop_edit: Option<component_panel::PropEdit>,
+    /// The auto layout section's settings popover (strokes, stacking, baselines), the gap row's
+    /// button that toggles it (its rect as drawn this frame) and the top it opened at.
+    pub layout_settings: Option<popover::Popover>,
+    pub layout_settings_button: Option<egui::Rect>,
+    pub layout_settings_anchor: Option<f32>,
     /// The style picker shows colour styles as a grid of swatches.
     pub style_grid: bool,
     /// Style folders closed in the style picker.
@@ -860,6 +869,9 @@ impl Default for UiState {
             style_picker: None,
             style_picker_popover: None,
             prop_edit: None,
+            layout_settings: None,
+            layout_settings_button: None,
+            layout_settings_anchor: None,
             style_grid: false,
             style_folds: BTreeSet::new(),
             text_preview: None,
