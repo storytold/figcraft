@@ -1,4 +1,5 @@
-//! FigCraft desktop app.
+//! FigCraft app library: the window, hooks and launch logic, so the desktop binary (`main.rs`) is
+//! a shim whose `main` calls [`run`], and another host can open the same app.
 //!
 //! Usage: `figcraft [--control <port>] [--fresh] [files…] [figcraft://join?…]` (an invite link
 //! joins that live session; the app registers itself as the opener of such links:
@@ -17,8 +18,13 @@
 //! does any flag the app doesn't know (a mistyped root flag must not start the app unconfined).
 //! Confined, the app reaches no network, except that `--automation-allow-server <url>`
 //! (repeatable) lets live sessions join, publish to and share on a server within that address.
+//!
+//! Android has no command line, so the phone's launch is the default one: no control server, no
+//! automation roots, no files to open and no invite links — a first run shows the home screen. The
+//! NativeActivity entry point (a later step) calls [`run_android`], which hands eframe the activity
+//! handle its event loop needs. rfd and arboard have no backend for the target, so the system file
+//! dialogs and the system clipboard beyond egui's text stay desktop only.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
-#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 // A missing Windows GNU flag re-enables the COM error-info lookup that crashes while AccessKit
 // reports a removed UI Automation node. Catch build configurations that drop the workaround.
@@ -279,6 +285,9 @@ fn report_launch_profile_error(error: &str) -> ! {
         if let Err(error) = initialize_nightly_identity() {
             eprintln!("FigCraft launch profile: {error}");
         } else {
+            // Android has no native message box (rfd doesn't compile there; nor is it a desktop
+            // session, so this branch never runs there).
+            #[cfg(not(target_os = "android"))]
             let _ = rfd::MessageDialog::new()
                 .set_title("FigCraft Nightly")
                 .set_description(error)
@@ -359,8 +368,21 @@ fn open_startup_files(app: &mut FigApp, files: &[String]) {
 }
 
 /// Start the desktop editor with native services, confined file watching and the optional
-/// control channel; all document refreshes continue through the engine command interface.
-fn main() -> eframe::Result {
+/// control channel; all document refreshes continue through the engine command interface. The
+/// desktop binary's `main`: it runs until the window closes.
+pub fn run() -> eframe::Result {
+    run_with(|_| {})
+}
+
+/// Android's entry (the NativeActivity entry point, a later step, calls it from `android_main`):
+/// like [`run`], with the activity's handle, which eframe's event loop cannot be created without.
+#[cfg(target_os = "android")]
+pub fn run_android(android_app: android_activity::AndroidApp) -> eframe::Result {
+    run_with(move |options| options.android_app = Some(android_app))
+}
+
+/// Shared startup; `host` adds what the host needs to the window options.
+fn run_with(host: impl FnOnce(&mut eframe::NativeOptions)) -> eframe::Result {
     // The launch profile comes before the logger, the update helper, fonts and saved state.
     let Some(arguments) = prepare_launch() else { return Ok(()) };
     let nightly = launch_profile::current().is_nightly();
@@ -373,7 +395,11 @@ fn main() -> eframe::Result {
         std::process::exit(i32::from(result.is_err()));
     }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
-    let args: Vec<String> = if nightly {
+    // Android has no command line: its launch is the default one (no control server, automation
+    // roots, files or invite links).
+    let args: Vec<String> = if cfg!(target_os = "android") {
+        Vec::new()
+    } else if nightly {
         // The launcher hands these over after `--`, which `parse` takes as file names verbatim (that
         // is what keeps a file called `--screenshot` a file). "Open with" and a drop onto the
         // launcher pass `file://` URLs (`%U`), so decode those here as a plain argument would be;
@@ -597,6 +623,7 @@ fn main() -> eframe::Result {
         }));
     }
     let graphics = graphics::Plan::configure(&mut options.wgpu_options);
+    host(&mut options);
     // Counts the frames drawn, which tells a window that failed starting up from one that ran.
     let window = ctx_slot.clone();
     figcraft_ui_egui::windows::install(fig);
