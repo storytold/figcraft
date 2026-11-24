@@ -35,6 +35,7 @@ craft-raw = { workspace = true }
 craft-develop = { workspace = true }
 craft-color-transform = { workspace = true }
 craft-geom = { workspace = true }
+craft-heif = { workspace = true }
 
 [dev-dependencies]
 zip = { workspace = true }
