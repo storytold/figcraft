@@ -14,6 +14,7 @@ mod board_mindmap;
 mod board_route;
 pub mod colors;
 pub mod comments;
+pub mod design_review;
 pub mod facilitation;
 pub mod geometry;
 pub mod handoff;
@@ -34,6 +35,7 @@ pub use board_mindmap::{MIND_GAP_X, MIND_GAP_Y, MIND_MAX_DEPTH, MIND_MAX_NODES, 
 pub use board_route::{END_GAP, MAX_RUNS, RouteEnd, attach_points, attached_sides, path_handles, reshaped, route_along, route_points};
 pub use colors::*;
 pub use comments::*;
+pub use design_review::{DesignPreset, DesignReview, GRID_MAX, GRID_MIN, MAX_BRAND_COLORS, MAX_DISABLED, MAX_RADII};
 pub use facilitation::*;
 pub use figcraft_color as color;
 pub use figcraft_geom as geom;
@@ -52,11 +54,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// A walk for [`Document::world_render_bounds`]: how many more nodes it may visit, and whether it
-/// frames an export ([`Document::world_export_bounds`]).
-struct Walk {
+/// A walk for [`Document::world_render_bounds_with`]: how many more nodes it may visit, and how it
+/// measures each.
+struct Walk<'a> {
     left: std::cell::Cell<usize>,
-    export: bool,
+    own: &'a dyn Fn(&Node, Affine) -> Option<Rect>,
+    grow: &'a dyn Fn(&Node, Rect) -> Rect,
 }
 
 /// Deepest descendant [`Document::world_render_bounds`] follows: as deep as the renderer draws
@@ -240,6 +243,9 @@ pub struct Document {
     /// Image adjustment presets saved in this file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_presets: Vec<ImagePreset>,
+    /// The design system and rules this file's review follows (`design.configure`).
+    #[serde(default, skip_serializing_if = "DesignReview::is_default")]
+    pub design_review: DesignReview,
     /// Annotation categories (`None`: [`AnnotationCategory::defaults`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub annotation_categories: Option<Vec<AnnotationCategory>>,
@@ -296,6 +302,7 @@ impl Document {
             published: None,
             color_profile: ColorProfile::Srgb,
             image_presets: Vec::new(),
+            design_review: DesignReview::default(),
             annotation_categories: None,
             dev_snapshots: BTreeMap::new(),
             timer: None,
@@ -783,44 +790,48 @@ impl Document {
     /// children only within their mask). A group, or an unclipped frame past its box, is what its
     /// children show grown by its effects, which apply to all of it.
     pub fn world_render_bounds(&self, id: NodeId) -> Option<Rect> {
-        self.render_bounds_from(id, false)
+        self.world_render_bounds_with(id, &|n, world| Some(n.own_paint_bounds(world)), &|n, kids| n.grow_by_effects(kids))
     }
 
-    /// [`Document::world_render_bounds`] as an export frames it: drop shadows reach as far as
-    /// their blur radius (see [`Node::own_export_bounds`]) and layers inside that draw nothing (no
-    /// visible paint, effect or children) don't count, as in the reference tool's exports.
-    pub fn world_export_bounds(&self, id: NodeId) -> Option<Rect> {
-        self.render_bounds_from(id, true)
-    }
-
-    fn render_bounds_from(&self, id: NodeId, export: bool) -> Option<Rect> {
+    /// [`Document::world_render_bounds`] measured by the caller, for one that measures more
+    /// closely than [`Node::own_paint_bounds`] (an export measures the stroke itself and frames
+    /// shadows by their blur radius): `own` gives the page area a node paints itself under its
+    /// world transform (its children aside), `None` for one that doesn't count, and `grow` what a
+    /// group's or an unclipped frame's effects add round its children's area.
+    pub fn world_render_bounds_with(
+        &self,
+        id: NodeId,
+        own: &dyn Fn(&Node, Affine) -> Option<Rect>,
+        grow: &dyn Fn(&Node, Rect) -> Rect,
+    ) -> Option<Rect> {
         // A tree visits each node once; a child list deserialized with repeats (a graph) is cut off
         // after twice the document's node count rather than walked in full.
         let left = std::cell::Cell::new(self.nodes.len().saturating_mul(2).saturating_add(8));
-        self.render_bounds_at(id, 0, &Walk { left, export })
+        self.render_bounds_at(id, 0, &Walk { left, own, grow })
     }
 
     fn render_bounds_at(&self, id: NodeId, depth: usize, walk: &Walk) -> Option<Rect> {
         let n = self.node(id)?;
-        let world = self.world_transform(id);
-        let own = if walk.export { n.own_export_bounds(world) } else { n.own_paint_bounds(world) };
-        let grow = |r: Rect| if walk.export { n.grow_by_export_effects(r) } else { n.grow_by_effects(r) };
+        let own = (walk.own)(n, self.world_transform(id));
         let visit = walk.left.get();
         walk.left.set(visit.saturating_sub(1));
         if (n.clip && n.kind.is_frame_like() && !n.kind.bounds_follow_children()) || depth >= MAX_RENDER_DEPTH || visit == 0 {
-            return Some(own);
+            return own;
         }
-        Some(match (self.children_render_bounds(n, depth + 1, walk), &n.kind) {
-            (Some(kids), NodeKind::Group) => grow(kids),
+        match (self.children_render_bounds(n, depth + 1, walk), &n.kind) {
+            (Some(kids), NodeKind::Group) => Some((walk.grow)(n, kids)),
             // An unclipped frame's effects apply to its children too, past its box included.
-            (Some(kids), _) => own.union(grow(kids)),
+            (Some(kids), _) => {
+                let kids = (walk.grow)(n, kids);
+                Some(own.map_or(kids, |o| o.union(kids)))
+            }
             (None, _) => own,
-        })
+        }
     }
 
     /// What `n`'s visible children show, together: each mask's run within the mask's bounds.
     fn children_render_bounds(&self, n: &Node, depth: usize, walk: &Walk) -> Option<Rect> {
-        let shown = |i: &NodeId| self.node(*i).is_some_and(|c| c.visible && !c.is_mask && !(walk.export && c.draws_nothing()));
+        let shown = |i: &NodeId| self.node(*i).is_some_and(|c| c.visible && !c.is_mask);
         let mut out: Option<Rect> = None;
         for run in self.paint_runs(n) {
             let ids = n.children.get(run).unwrap_or(&[]);
