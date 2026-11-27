@@ -378,6 +378,10 @@ fn cached_stroke_outline(n: &Node, path: &BezPath, closed: bool) -> Arc<BezPath>
         _ => None,
     };
     net.is_some_and(|n| n.regions.iter().any(|r| r.winding == figcraft_doc::WindingRule::EvenOdd)).hash(&mut h);
+    // Which segments are the fill's outline: only those are aligned (the others are stroked on their centre).
+    for r in net.map(|n| n.regions.as_slice()).unwrap_or_default() {
+        r.loops.hash(&mut h);
+    }
     for v in net.map(|n| n.vertices.as_slice()).unwrap_or_default() {
         (v.cap.map(|c| c as u8), v.join.map(|j| j as u8)).hash(&mut h);
     }
