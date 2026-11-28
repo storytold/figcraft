@@ -35,3 +35,155 @@ fn review_dialog_opens_keeps_choices_and_closes() {
     u.frame(vec![]);
     assert!(u.app.ui.branch_review.is_none());
 }
+
+/// Find the centre of the first painted text shape containing `needle`.
+fn find_text(out: &egui::FullOutput, needle: &str) -> Option<egui::Pos2> {
+    fn walk(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, needle)),
+            egui::Shape::Text(t) if t.galley.text().contains(needle) => Some(t.pos + t.galley.size() / 2.0),
+            _ => None,
+        }
+    }
+    out.shapes.iter().find_map(|c| walk(&c.shape, needle))
+}
+
+/// Click at `p` and return the following frame's output.
+fn click(u: &mut Ui, p: egui::Pos2) -> egui::FullOutput {
+    u.button(p, true);
+    u.button(p, false);
+    u.frame_output(vec![])
+}
+
+/// Press and release `key` on the next frame.
+fn press_key(u: &mut Ui, key: Key) {
+    u.frame(vec![
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+        egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE },
+    ]);
+}
+
+/// Collect the AccessKit nodes emitted for the current frame.
+fn accesskit_nodes(u: &mut Ui) -> Vec<egui::accesskit::Node> {
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let out = u.frame_output(vec![]);
+    out.platform_output.accesskit_update.expect("an AccessKit update").nodes.into_iter().map(|(_, n)| n).collect()
+}
+
+#[test]
+fn file_header_branch_menu_switches_branches_and_opens_history() {
+    let mut s = Session::new();
+    s.execute("file.rename", &json!({"name": "App"})).unwrap();
+    let mut u = Ui::new(s);
+    let out = u.frame_output(vec![]);
+    assert!(find_text(&out, "Main").is_some(), "main file header shows Main");
+    assert!(find_text(&out, "Drafts").is_none(), "static Drafts placeholder is gone");
+
+    // Create a branch, then verify the header shows the main file name and the branch name.
+    u.run("branch.create", json!({"name": "Try"}));
+    let out = u.frame_output(vec![]);
+    assert_eq!(u.app.session.active, 1);
+    assert!(find_text(&out, "App").is_some(), "branch tab header still names the main file");
+    let btn = u.ctx.read_response(egui::Id::unique("branch_menu_button")).expect("branch menu button").rect;
+    assert!(btn.height() >= 24.0, "branch menu target is at least 24 pt tall");
+    let out = click(&mut u, btn.center());
+
+    // Review and merge is available from the header menu on a branch tab.
+    let review_pos = find_text(&out, "Review and merge").expect("Review and merge item");
+    click(&mut u, review_pos);
+    assert!(u.app.ui.branch_review.is_some());
+    u.app.ui.branch_review = None;
+    u.frame(vec![]);
+
+    // Switch back to Main from the branch menu.
+    let btn = u.ctx.read_response(egui::Id::unique("branch_menu_button")).expect("branch menu button").rect;
+    let out = click(&mut u, btn.center());
+    let main_item = out
+        .shapes
+        .iter()
+        .rev()
+        .find_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.text().trim() == "Main" => Some(t.pos + t.galley.size() / 2.0),
+            _ => None,
+        })
+        .expect("Main menu item");
+    click(&mut u, main_item);
+    assert_eq!(u.app.session.active, 0, "clicking Main switches back to the main file tab");
+
+    // Main now shows the active branch count and opens the branch again from the menu.
+    let out = u.frame_output(vec![]);
+    assert!(find_text(&out, "Main · 1").is_some(), "header shows active branch count on Main");
+    let btn = u.ctx.read_response(egui::Id::unique("branch_menu_button")).expect("branch menu button").rect;
+    let out = click(&mut u, btn.center());
+    let branch_item = out
+        .shapes
+        .iter()
+        .rev()
+        .find_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.text().trim() == "Try" => Some(t.pos + t.galley.size() / 2.0),
+            _ => None,
+        })
+        .expect("Try branch menu item");
+    click(&mut u, branch_item);
+    assert_eq!(u.app.session.active, 1, "clicking a branch switches to it");
+
+    // Create branch… from a branch tab switches to main and opens the branch creation form.
+    let btn = u.ctx.read_response(egui::Id::unique("branch_menu_button")).expect("branch menu button").rect;
+    let out = click(&mut u, btn.center());
+    let create_pos = find_text(&out, "Create branch…").expect("Create branch item");
+    click(&mut u, create_pos);
+    assert_eq!(u.app.session.active, 0, "Create branch switches to main first");
+    assert!(u.app.ui.versions.open);
+    assert!(u.app.ui.versions.form.as_ref().is_some_and(|f| f.branch));
+
+    // Close version history, then open it again via Show version history.
+    u.app.ui.versions = Default::default();
+    u.frame(vec![]);
+    let btn = u.ctx.read_response(egui::Id::unique("branch_menu_button")).expect("branch menu button").rect;
+    let out = click(&mut u, btn.center());
+    let hist_pos = find_text(&out, "Show version history").expect("Show version history item");
+    click(&mut u, hist_pos);
+    assert!(u.app.ui.versions.open, "Show version history opens the panel");
+}
+
+#[test]
+fn file_header_branch_menu_keyboard_and_accessibility() {
+    use egui::accesskit::{HasPopup, Role};
+
+    let mut s = Session::new();
+    s.execute("file.rename", &json!({"name": "App"})).unwrap();
+    let mut u = Ui::new(s);
+    u.run("branch.create", json!({"name": "Try"}));
+
+    let nodes = accesskit_nodes(&mut u);
+    assert!(
+        nodes.iter().any(|n| n.role() == Role::Tab && n.label() == Some("Try, branch of App")),
+        "branch tab exposes its parent file in its accessible name"
+    );
+    let btn_node = nodes
+        .iter()
+        .find(|n| n.role() == Role::Button && n.label() == Some("Try, branches and version history"))
+        .expect("branch menu button exposes a name starting with its visible label");
+    assert_eq!(btn_node.has_popup(), Some(HasPopup::Menu));
+    assert_eq!(btn_node.is_expanded(), Some(false));
+
+    // Focus the branch menu button, open it with Enter, then close it with Escape.
+    let btn_id = egui::Id::unique("branch_menu_button");
+    u.ctx.memory_mut(|m| m.request_focus(btn_id));
+    u.frame(vec![]);
+    press_key(&mut u, Key::Enter);
+    u.frame(vec![]);
+    u.frame(vec![]);
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "Main", "opening the menu moves focus to its first item");
+    let open_nodes = accesskit_nodes(&mut u);
+    let open_btn = open_nodes
+        .iter()
+        .find(|n| n.role() == Role::Button && n.label() == Some("Try, branches and version history"))
+        .expect("branch menu button stays named while open");
+    assert_eq!(open_btn.is_expanded(), Some(true));
+
+    press_key(&mut u, Key::Escape);
+    u.frame(vec![]);
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "Try, branches and version history", "Escape returns focus to the branch menu button");
+}
