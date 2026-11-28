@@ -78,8 +78,9 @@ fn client_handshake(stream: &TcpStream, mut conn: ClientConnection) -> io::Resul
 }
 
 /// Answer a client's TLS handshake on `stream` with `config`, by `deadline` however slowly its
-/// bytes come.
+/// bytes come. Restores `stream`'s original write timeout once the handshake completes.
 pub fn accept(stream: &TcpStream, config: Arc<ServerConfig>, deadline: Instant) -> io::Result<Tls> {
+    let orig_write_timeout = stream.write_timeout()?;
     let mut conn = ServerConnection::new(config).map_err(io::Error::other)?;
     conn.set_buffer_limit(None);
     while conn.is_handshaking() {
@@ -101,6 +102,7 @@ pub fn accept(stream: &TcpStream, config: Arc<ServerConfig>, deadline: Instant) 
         stream.set_write_timeout(Some(remaining(deadline)?))?;
         conn.write_tls(&mut &*stream)?;
     }
+    stream.set_write_timeout(orig_write_timeout)?;
     Ok(Arc::new(Mutex::new(Connection::Server(conn))))
 }
 

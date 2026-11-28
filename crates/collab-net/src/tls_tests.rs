@@ -18,6 +18,7 @@ use crate::guest::{Guest, GuestConfig};
 use crate::invite::{Endpoint, Invite};
 use crate::loopback_tests::{Probe, fast_limits, host_on_loopback, quick, start};
 use crate::manage;
+use crate::net::NetLimits;
 
 /// Serve `localhost`'s test certificate on a port of `localhost` and relay each connection to
 /// `upstream`.
@@ -244,4 +245,49 @@ fn a_trickled_tls_handshake_respects_the_deadline() {
     assert!(started.elapsed() < Duration::from_millis(400), "trickled handshake outlasted deadline: {:?}", started.elapsed());
     drop(stream);
     let _ = trickle.join();
+}
+
+/// After the TLS handshake, a peer that sends an application-data record one byte at a time, each
+/// in time for a read timeout, is dropped at the hello deadline like a plain one.
+#[test]
+fn a_record_trickled_in_after_the_tls_handshake_does_not_outlast_the_hello_deadline() {
+    let limits = NetLimits { hello_timeout: Duration::from_secs(1), ..fast_limits() };
+    let (mut host, _hp, invite) = host_on_loopback(limits, Limits::default(), true);
+    let mut sock = TcpStream::connect(&invite.server.host).unwrap();
+    crate::tls::handshake_pinned(&sock, &invite.server.host, &host.cert_sha256().unwrap()).unwrap();
+    // A record header announcing 16 KiB that never all arrive.
+    sock.write_all(&[0x17, 0x03, 0x03, 0x40, 0x00]).unwrap();
+    sock.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+    let t0 = Instant::now();
+    let mut closed = None;
+    while closed.is_none() && t0.elapsed() < Duration::from_secs(6) {
+        let ended = sock.write_all(&[0]).is_err()
+            || match sock.read(&mut [0u8; 256]) {
+                Ok(n) => n == 0,
+                Err(e) => !matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut),
+            };
+        closed = ended.then(|| t0.elapsed());
+    }
+    host.stop();
+    assert!(closed.is_some_and(|t| t < Duration::from_secs(3)), "trickled record survived: {closed:?}");
+}
+
+/// `tls::accept` restores the socket's pre-handshake write timeout after finishing.
+#[test]
+fn accept_restores_the_configured_write_timeout() {
+    let cert = crate::cert::generate().unwrap();
+    let cfg = crate::cert::server_config(&cert).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let sha = cert.sha256;
+    let client = std::thread::spawn(move || {
+        let sock = TcpStream::connect(addr).unwrap();
+        crate::tls::handshake_pinned(&sock, &addr.to_string(), &sha).unwrap();
+    });
+    let (stream, _) = listener.accept().unwrap();
+    let configured = Some(Duration::from_secs(17));
+    stream.set_write_timeout(configured).unwrap();
+    let _tls = crate::tls::accept(&stream, cfg, Instant::now() + Duration::from_secs(2)).unwrap();
+    assert_eq!(stream.write_timeout().unwrap(), configured);
+    let _ = client.join();
 }
