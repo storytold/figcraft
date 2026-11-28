@@ -218,3 +218,30 @@ fn the_request_to_a_pinned_host_carries_no_secret() {
     assert!(line.starts_with("GET / "), "{req}");
     assert!(!req.contains(TOKEN_OF_TESTS) && !req.contains("cert"), "{req}");
 }
+
+/// A peer that trickles TLS ClientHello bytes slowly cannot stretch `tls::accept` past its deadline.
+#[test]
+fn a_trickled_tls_handshake_respects_the_deadline() {
+    let cert = crate::cert::generate().unwrap();
+    let cfg = crate::cert::server_config(&cert).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let trickle = std::thread::spawn(move || {
+        let mut s = TcpStream::connect(addr).unwrap();
+        // Partial TLS record header: 1 byte every 25ms, far past the 120ms deadline.
+        for b in [0x16u8, 0x03, 0x01, 0x00, 0x20, 0x01, 0x00, 0x00, 0x1c, 0x03, 0x03, 0x00] {
+            if s.write_all(&[b]).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    });
+    let (stream, _) = listener.accept().unwrap();
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(120);
+    let err = crate::tls::accept(&stream, cfg, deadline).unwrap_err();
+    assert!(matches!(err.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock), "expected timeout, got {err:?}");
+    assert!(started.elapsed() < Duration::from_millis(400), "trickled handshake outlasted deadline: {:?}", started.elapsed());
+    drop(stream);
+    let _ = trickle.join();
+}

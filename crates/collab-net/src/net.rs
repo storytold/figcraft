@@ -204,7 +204,7 @@ impl Read for Duplex {
                 self.read.set_read_timeout(Some(left))?;
             }
             let read = match &self.tls {
-                Some(t) => tls::read(t, &mut self.read, &self.write, buf),
+                Some(t) => tls::read(t, &mut self.read, &self.write, buf, self.deadline),
                 None => self.read.read(buf),
             };
             match read {

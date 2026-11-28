@@ -83,14 +83,33 @@ pub fn accept(stream: &TcpStream, config: Arc<ServerConfig>, deadline: Instant) 
     let mut conn = ServerConnection::new(config).map_err(io::Error::other)?;
     conn.set_buffer_limit(None);
     while conn.is_handshaking() {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(io::ErrorKind::TimedOut.into());
+        let left = remaining(deadline)?;
+        if conn.wants_write() {
+            stream.set_write_timeout(Some(left))?;
+            conn.write_tls(&mut &*stream)?;
+            continue;
         }
-        stream.set_read_timeout(Some(left))?;
-        conn.complete_io(&mut &*stream)?;
+        if conn.wants_read() {
+            stream.set_read_timeout(Some(left))?;
+            if conn.read_tls(&mut &*stream)? == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "TLS handshake ended before completion"));
+            }
+            conn.process_new_packets().map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        }
+    }
+    while conn.wants_write() {
+        stream.set_write_timeout(Some(remaining(deadline)?))?;
+        conn.write_tls(&mut &*stream)?;
     }
     Ok(Arc::new(Mutex::new(Connection::Server(conn))))
+}
+
+fn remaining(deadline: Instant) -> io::Result<std::time::Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    Ok(left)
 }
 
 fn rustls_error(e: &io::Error) -> Option<&rustls::Error> {
@@ -222,18 +241,25 @@ impl ServerCertVerifier for Pinned {
 }
 
 /// Read plaintext into `buf`: what the session has, else wait for bytes on `sock` (outside the
-/// session's lock), take them in and try again. Anything the session must answer (alerts, key
-/// updates) goes out through `out`.
-pub fn read(tls: &Mutex<Connection>, sock: &mut TcpStream, out: &Mutex<TcpStream>, buf: &mut [u8]) -> io::Result<usize> {
+/// session's lock), take them in and try again. When `deadline` is set, every socket read is
+/// bounded by the time remaining so trickled ciphertext fragments cannot outlast it. Anything the
+/// session must answer (alerts, key updates) goes out through `out`.
+pub fn read(tls: &Mutex<Connection>, sock: &mut TcpStream, out: &Mutex<TcpStream>, buf: &mut [u8], deadline: Option<Instant>) -> io::Result<usize> {
     loop {
         match lock(tls).reader().read(buf) {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             done => return done,
         }
+        if let Some(d) = deadline {
+            sock.set_read_timeout(Some(remaining(d)?))?;
+        }
         // Wait for ciphertext without taking it off the socket, then let the session read only
         // what it takes: its plaintext buffer is empty here, so it never overflows (feeding it a
         // whole chunk could, when a record completes on top of plaintext not yet read).
         sock.peek(&mut [0u8; 1])?;
+        if let Some(d) = deadline {
+            sock.set_read_timeout(Some(remaining(d)?))?;
+        }
         let answer = {
             let mut c = lock(tls);
             // An empty read (the socket ended) tells the session so: the next read ends too.
