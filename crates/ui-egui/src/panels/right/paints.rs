@@ -1,8 +1,10 @@
+use figcraft_doc::geom::CornerStyle;
+
 use super::menu::{blend_menu, context_popup, menu_check, menu_item, menu_popup, preview_blend, row, row_context_menu, row_target};
 use super::stroke::stroke_settings;
 use super::{
     Align2, BlendMode, CornerRadius, Document, FIELD_H, FieldEdit, FigApp, Icon, Id, Lead, ListDrag, MaskType, Node, NodeId, NodeKind, Paint,
-    PaintKind, Rect, Sense, Stroke, StrokeAlign, StyleSlot, Tip, Tokens, Ui, Value, VariableType, common, icons, json, moved_index, pos2, regular,
+    PaintKind, Rect, Sense, StrokeAlign, StyleSlot, Tip, Tokens, Ui, Value, VariableType, common, icons, json, moved_index, pos2, regular,
     removed_index, style_picker, tr, trf, vec2, widgets,
 };
 use crate::property_rows::PropertyKind;
@@ -93,6 +95,26 @@ pub(super) fn appearance(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[N
         }
     });
     if smooth_ok && ui.data(|d| d.get_temp::<bool>(Id::unique("indep_corners"))).unwrap_or(false) {
+        if indep_ok {
+            let style = common(doc, sel, |n| n.corners.style);
+            let label = |style| match style {
+                CornerStyle::Round => tr("Round|corner"),
+                CornerStyle::Chamfer => tr("Chamfered|corner"),
+                CornerStyle::Concave => tr("Concave|corner"),
+            };
+            widgets::sublabels(ui, tr("Corner style"), None);
+            row(ui, 32.0, |ui| {
+                let resp = widgets::dropdown(ui, style.map(label).unwrap_or(tr("Mixed")), col * 2.0 + 8.0, Some(Icon::CornerRadius));
+                menu_popup(&resp).show(|ui| {
+                    for choice in [CornerStyle::Round, CornerStyle::Chamfer, CornerStyle::Concave] {
+                        if menu_check(ui, style == Some(choice), label(choice), "") {
+                            app.set_props(&ids, json!({"cornerStyle": choice}));
+                            ui.close();
+                        }
+                    }
+                });
+            });
+        }
         let radii = common(doc, sel, |n| n.corners.radii);
         // `k` indexes `radii` ([top left, top right, bottom right, bottom left]); the fields sit
         // where their corners are: top left, top right / bottom left, bottom right.
@@ -121,15 +143,18 @@ pub(super) fn appearance(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[N
                 }
             });
         }
-        let sm = common(doc, sel, |n| n.corners.smoothing * 100.0);
-        widgets::sublabels(ui, tr("Corner smoothing"), None);
-        row(ui, 32.0, |ui| {
-            let e = widgets::number_field(ui, Id::unique("smoothing"), Lead::Icon(Icon::CornerSmoothing, tr("Corner smoothing")), sm, "%", col, 1.0);
-            app.field(&ids, "cornerSmoothing", e, |v| json!((v / 100.0).clamp(0.0, 1.0)));
-            if widgets::button(ui, tr("iOS"), false, true).on_hover_text(tr("Set corner smoothing to 60%")).clicked() {
-                app.set_props(&ids, json!({"cornerSmoothing": 0.6}));
-            }
-        });
+        if crate::selection_cache::every(doc, sel, |n| n.corners.style.is_round()) {
+            let sm = common(doc, sel, |n| n.corners.smoothing * 100.0);
+            widgets::sublabels(ui, tr("Corner smoothing"), None);
+            row(ui, 32.0, |ui| {
+                let e =
+                    widgets::number_field(ui, Id::unique("smoothing"), Lead::Icon(Icon::CornerSmoothing, tr("Corner smoothing")), sm, "%", col, 1.0);
+                app.field(&ids, "cornerSmoothing", e, |v| json!((v / 100.0).clamp(0.0, 1.0)));
+                if widgets::button(ui, tr("iOS"), false, true).on_hover_text(tr("Set corner smoothing to 60%")).clicked() {
+                    app.set_props(&ids, json!({"cornerSmoothing": 0.6}));
+                }
+            });
+        }
     }
     let blend = common(doc, sel, |n| n.blend);
     let show_blend = ui.data(|d| d.get_temp::<bool>(Id::unique("blend_open"))).unwrap_or(false)
@@ -501,24 +526,7 @@ fn paint_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, p: &Paint,
             match &p.kind {
                 PaintKind::Solid { .. } if bound.is_some() => {
                     let (key, name) = bound.clone().unwrap_or_default();
-                    let chip = Rect::from_min_max(pos2(text_r.min.x - 2.0, r.min.y + 3.0), pos2(text_r.max.x - 20.0, r.max.y - 3.0));
-                    child.painter().rect_filled(chip, CornerRadius::same(4), t.hover);
-                    child.painter().rect_stroke(chip, CornerRadius::same(4), Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
-                    let short = name.rsplit('/').next().unwrap_or(&name).to_string();
-                    child.painter().with_clip_rect(chip.shrink2(vec2(5.0, 0.0))).text(
-                        pos2(chip.min.x + 5.0, r.center().y),
-                        Align2::LEFT_CENTER,
-                        short,
-                        regular(11.0),
-                        t.text,
-                    );
-                    let _ = child.interact(chip, Id::unique(("bound_paint", fills, i)), Sense::hover()).on_hover_text(&name);
-                    let dr = Rect::from_center_size(pos2(text_r.max.x - 9.0, r.center().y), vec2(18.0, 18.0));
-                    let dresp = child.interact(dr, Id::unique(("detach_paint", fills, i)), Sense::click()).tip(tr("Detach variable"));
-                    icons::paint(child.painter(), dr.shrink(3.0), Icon::Detach, t.icon_secondary);
-                    if dresp.clicked() {
-                        app.run("variable.bind", json!({"ids": ids, "field": key, "variable": null}));
-                    }
+                    crate::variable_ui::paint_chip(app, child, &ids, &key, &name, text_r, Id::unique(("bound_paint", fills, i)));
                 }
                 PaintKind::Solid { color } => {
                     if let Some(h) = widgets::text_field_inline(

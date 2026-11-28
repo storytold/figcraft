@@ -59,6 +59,7 @@ use crate::params::{get, num, req_string, string};
 use crate::tools::ToolId;
 use crate::{DocState, EngineError, Result, Session, TextEdit, ViewState, bad, spec};
 
+mod branches;
 mod events;
 mod host;
 mod join;
@@ -140,6 +141,15 @@ pub struct Live {
     /// The branches of the session's file made or last updated from main in this session: every
     /// layer of their base was in it (see [`crate::branches`]).
     branch_bases: BTreeSet<String>,
+    /// The server supports shared branches (it sent [`ServerMsg::Branches`] after the welcome).
+    pub shared_branches: bool,
+    /// Synced replicas of each shared branch on this client.
+    branch_replicas: BTreeMap<String, branches::SyncedBranch>,
+    /// Shared-branch merges waiting for their main `ClientMsg::Changes` batch (`batch_id`) to be
+    /// accepted by the server before marking the branch `Merged` (`batch_id` -> `branch_id`).
+    pending_merges: BTreeMap<u64, String>,
+    /// Batch id of the most recent main-document `ClientMsg::Changes` sent in this session.
+    last_batch: Option<u64>,
     /// You were in this session and aren't now: what joining it again takes (`collab.reconnect`).
     stranded: Option<Stranded>,
 }
@@ -335,10 +345,18 @@ impl Lives {
 
     /// Start a session on the link for command `cmd`: `start` gets the link and the new
     /// session's id, which comes back with what it returned.
-    fn start<T>(&mut self, cmd: &str, start: impl FnOnce(&mut dyn LiveLink, SessionId) -> Result<T>) -> Result<(SessionId, T)> {
+    fn start<T>(
+        &mut self,
+        cmd: &str,
+        join_link: Option<&str>,
+        start: impl FnOnce(&mut dyn LiveLink, SessionId) -> Result<T>,
+    ) -> Result<(SessionId, T)> {
         let link = self.link.as_deref_mut().ok_or_else(|| unavailable(cmd))?;
-        if let Some(why) = crate::file_access::network_refused() {
-            return Err(EngineError::Disabled(cmd.to_string(), why));
+        if let Some(roots) = crate::file_access::current() {
+            let allowed = cmd == "collab.join" && join_link.is_some_and(|invite| link.automation_join_allowed(invite, roots.allowed_servers()));
+            if !allowed {
+                return Err(EngineError::Disabled(cmd.to_string(), crate::file_access::NETWORK_REFUSED.into()));
+            }
         }
         let id = self.last.saturating_add(1);
         let out = start(link, id)?;

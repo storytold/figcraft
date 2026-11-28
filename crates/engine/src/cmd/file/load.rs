@@ -124,7 +124,7 @@ fn load_any(
             font_notes.append(&mut notes); // Show missing-font details first in the UI toast.
             Ok((figcraft_format::Loaded { issues: font_notes, ..doc.into() }, true))
         }
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" => {
+        e if matches!(e, "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff") || figcraft_format::raw::is_extension(e) => {
             let mut doc = Document::new(file_stem(name_hint));
             let page = doc.first_page().ok_or(EngineError::NoDocument)?;
             let (hash, w, h) = crate::cmd::create::add_readable_image(&mut doc, bytes.to_vec()).map_err(EngineError::Other)?;
@@ -757,8 +757,9 @@ pub(super) fn sibling_variables(_path: &str) -> Option<Value> {
     None
 }
 
-/// The local variables JSON a command passes as `variables`: an object, JSON text or a file path.
-pub(crate) fn variables_param(cmd: &str, p: &Value) -> Result<Option<Value>> {
+/// The local variables JSON a command passes as `variables`: an object, JSON text or a file path;
+/// with `tokens`, DTCG design tokens too (`variable.import`).
+pub(crate) fn variables_param(cmd: &str, p: &Value, tokens: bool) -> Result<Option<Value>> {
     let parse = |text: &[u8]| serde_json::from_slice::<Value>(text).map_err(|e| bad(cmd, format!("variables: {e}")));
     let v = match get(p, "variables") {
         None | Some(Value::Null) => return Ok(None),
@@ -771,8 +772,9 @@ pub(crate) fn variables_param(cmd: &str, p: &Value) -> Result<Option<Value>> {
         Some(Value::String(path)) => parse(&read(path)?)?,
         Some(_) => return Err(bad(cmd, "variables: the local variables JSON (an object, JSON text or a path)")),
     };
-    if !figcraft_format::rest::is_variables_json(&v) {
-        return Err(bad(cmd, "variables: expected the local variables JSON (`meta.variableCollections` and `meta.variables`)"));
+    if !(figcraft_format::rest::is_variables_json(&v) || (tokens && figcraft_format::dtcg::is_tokens(&v))) {
+        let or = if tokens { ", or design tokens with a `$value`" } else { "" };
+        return Err(bad(cmd, format!("variables: expected the local variables JSON (`meta.variableCollections` and `meta.variables`){or}")));
     }
     Ok(Some(v))
 }
@@ -787,7 +789,7 @@ mod penpot_font_warning_tests {
         let mut doc = Document::new("External font refs");
         let page = doc.first_page().unwrap();
         let text = TextData::new("Playball");
-        let id = doc.create(page, NodeKind::Text(text), "Custom caption", 0., 0., 120., 30.).unwrap();
+        let id = doc.create(page, NodeKind::Text(text.into()), "Custom caption", 0., 0., 120., 30.).unwrap();
         doc.node_mut(id).unwrap().plugin_data.insert(
             "penpot.customFontRefs".into(),
             r#"[{"id":"custom-123abc","family":"Playball","variants":[{"weight":400,"italic":false}]}]"#.into(),
@@ -805,7 +807,7 @@ mod penpot_font_warning_tests {
         let page = doc.first_page().unwrap();
         let mut text = TextData::new("hello world");
         text.style.font_family = "Rare Licensed Family".into();
-        doc.create(page, NodeKind::Text(text), "Headline", 0.0, 0.0, 200.0, 30.0).unwrap();
+        doc.create(page, NodeKind::Text(text.into()), "Headline", 0.0, 0.0, 200.0, 30.0).unwrap();
         let warnings = missing_penpot_font_warnings(&doc, &["Inter".into(), "Source Sans Pro".into()]);
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("Rare Licensed Family"));
@@ -830,7 +832,7 @@ mod penpot_font_warning_tests {
         let mut run = t.style.clone();
         run.font_family = "Available Font".into();
         t.runs.push(StyleRun { start: 0, end: 2, style: run });
-        doc.create(page, NodeKind::Text(t), "Full run", 0.0, 0.0, 100.0, 30.0).unwrap();
+        doc.create(page, NodeKind::Text(t.into()), "Full run", 0.0, 0.0, 100.0, 30.0).unwrap();
         assert!(missing_penpot_font_warnings(&doc, &["Available Font".into()]).is_empty());
     }
 }
@@ -875,7 +877,7 @@ mod penpot_svg_v10_tests {
         let mut run = t.style.clone();
         run.font_family = "Run Font".into();
         t.runs = (0..50_000).map(|_| StyleRun { start: 0, end: 100_000, style: run.clone() }).collect();
-        doc.create(page, NodeKind::Text(t), "Long", 0.0, 0.0, 100.0, 30.0).unwrap();
+        doc.create(page, NodeKind::Text(t.into()), "Long", 0.0, 0.0, 100.0, 30.0).unwrap();
         let report = font_report_with_families(&doc, &[]);
         assert_eq!(report["fonts"].as_array().map(Vec::len), Some(1), "{report}");
         assert_eq!(report["fonts"][0]["family"], "Run Font");
@@ -921,7 +923,7 @@ mod penpot_svg_v10_tests {
         let page = doc.first_page().unwrap();
         let mut text = TextData::new("Example");
         text.style.font_family = "Definitely Never Installed V10 Font Q7".into();
-        doc.create(page, NodeKind::Text(text), "Caption", 0.0, 0.0, 100.0, 24.0).unwrap();
+        doc.create(page, NodeKind::Text(text.into()), "Caption", 0.0, 0.0, 100.0, 24.0).unwrap();
         let report = font_report_with_families(&doc, &["Inter".into()]);
         assert_eq!(report["missing"], 1);
         assert_eq!(report["fonts"][0]["family"], "Definitely Never Installed V10 Font Q7");

@@ -70,21 +70,28 @@ impl Replica {
         Replica { doc, positions }
     }
 
-    /// Rebuild a replica from a [`snapshot`](Self::snapshot).
-    pub fn from_snapshot(changes: &[Change]) -> Result<Replica, Error> {
-        Self::from_snapshot_leaving_out(changes).map(|(r, _)| r)
+    /// Rebuild a replica from a [`snapshot`](Self::snapshot). It takes the changes, so a large
+    /// file's snapshot isn't copied on the way in (#2041): the few that need it (review settings
+    /// past the limits) are rewritten in place.
+    pub fn from_snapshot(changes: Vec<Change>) -> Result<Replica, Error> {
+        Self::from_snapshot_leaving_out(changes).map(|(r, _, _)| r)
     }
 
     /// [`from_snapshot`](Self::from_snapshot), and how many image entries it left out: a
     /// snapshot saved before the image checks may hold one they refuse, and opens without it.
-    pub(crate) fn from_snapshot_leaving_out(changes: &[Change]) -> Result<(Replica, usize), Error> {
+    /// Review settings past the current limits are clamped to them, not dropped (see
+    /// [`docprops::clamp_snapshot_design_review`]); the last value says whether that happened,
+    /// because a session whose settings had to be clamped can no longer replay its saved batches
+    /// for clients that resume (they hold the value past the limits).
+    pub(crate) fn from_snapshot_leaving_out(mut changes: Vec<Change>) -> Result<(Replica, usize, bool), Error> {
+        let _reading = crate::heap::reading();
         let mut r = Replica { doc: Document::without_pages(""), positions: Positions::new() };
-        let mut changes = changes.to_vec();
+        let clamped = docprops::clamp_snapshot_design_review(&mut changes);
         let left_out = r.apply_kept(&mut changes, Change::is_image)?;
         if r.doc.pages.is_empty() {
             return Err(Error::Invalid("a snapshot needs a page".into()));
         }
-        Ok((r, left_out))
+        Ok((r, left_out, clamped))
     }
 
     /// Apply `changes` strictly. When they don't apply together — history written under older
@@ -194,6 +201,9 @@ impl Replica {
         let (mut relist, mut relist_all) = (BTreeSet::new(), false);
         let mut index = docprops::Index::default();
         for c in changes {
+            // While a snapshot is applied, on the web the heap grows in large steps instead of
+            // page by page ([`crate::heap`]); a live batch doesn't reserve anything.
+            crate::heap::keep_ahead();
             match self.apply_one(c, &mut out, &mut index) {
                 Ok(Relist::No) => {}
                 Ok(Relist::Page(p)) => {
@@ -321,7 +331,7 @@ impl Replica {
     }
 
     /// The checks a server makes on what a batch touched.
-    fn check(&self, touched: &BTreeSet<NodeId>) -> Result<(), Error> {
+    pub(crate) fn check(&self, touched: &BTreeSet<NodeId>) -> Result<(), Error> {
         if self.doc.pages.is_empty() {
             return Err(Error::Invalid("a file needs at least one page".into()));
         }

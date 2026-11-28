@@ -69,6 +69,14 @@ pub fn record_recent(app: &mut FigApp, key: &str) {
     r.truncate(figcraft_engine::MAX_RECENT_ACTIONS);
 }
 
+/// Put `id`'s link (`figcraft://node/<id>`) on the clipboard and say so. It goes through the
+/// control-channel fence (`clipboard_set_text`): a synthetic gesture never replaces the user's
+/// clipboard.
+pub(crate) fn copy_link(app: &mut FigApp, id: figcraft_doc::NodeId) {
+    app.clipboard_set_text(&format!("figcraft://node/{}", id.0));
+    app.toast(tr("Link copied"));
+}
+
 /// Run a menu, shortcut or palette action by id: actions that need the UI (dialogs, panels, the
 /// clipboard) are handled here, the rest go to the engine.
 pub fn invoke(app: &mut FigApp, id: &str) {
@@ -93,8 +101,8 @@ pub fn invoke(app: &mut FigApp, id: &str) {
             app.run(id, json!({}));
         }
         "file.open" => app.open_dialog(),
-        // From the keyboard or a menu, typing goes on in the new sticky.
-        "board.nextSticky" => {
+        // From the keyboard, a menu or the Actions palette, typing goes on in what was made.
+        "board.nextSticky" | "board.mindMapAdd" | "board.mindMap" | "board.codeBlock" => {
             app.run(id, json!({"edit": true}));
         }
         "help.checkForUpdates" | "app.checkForUpdates" => crate::updates_ui::check(app),
@@ -150,11 +158,9 @@ pub fn invoke(app: &mut FigApp, id: &str) {
             app.toast(tr("Copied as text"));
         }
         "edit.copyLink" => {
-            // Only a selected layer has a link, and the copy goes through the control-channel fence
-            // (`clipboard_set_text`): a synthetic gesture never replaces the user's clipboard.
-            if let Some(id) = app.session.selection().first() {
-                app.clipboard_set_text(&format!("figcraft://node/{}", id.0));
-                app.toast(tr("Link copied"));
+            // The selected layer's link, else the page's (#2507).
+            if let Some(id) = app.session.selection().first().copied().or_else(|| app.session.page().ok()) {
+                copy_link(app, id);
             }
         }
         "edit.findReplace" => app.ui.find = Some((String::new(), String::new())),
@@ -209,6 +215,7 @@ pub fn invoke(app: &mut FigApp, id: &str) {
                 .ok()
                 .and_then(|d| d.vector_edit.as_ref())
                 .is_some_and(|ve| ve.parts().iter().any(|p| !p.vertices.is_empty() || !p.segments.is_empty()));
+            let rich = doc.filter(|_| !partial).and_then(|d| figcraft_engine::textedit::layers_rich_text(d, &ids));
             let mirror = doc.filter(|_| !partial).and_then(|d| text_layers_text(d, &ids).or_else(|| figcraft_svg_export(d, &ids)));
             let ran = app.run(id, json!({}));
             // A partial copy put temporary layers on the engine clipboard; mirror their SVG.
@@ -223,6 +230,7 @@ pub fn invoke(app: &mut FigApp, id: &str) {
                 app.clipboard_set_text(&text);
                 app.ui.last_copy = Some(text);
                 app.ui.last_copy_generation = app.session.clipboard.layers_generation;
+                app.ui.text_copy = rich;
             }
         }
         "edit.paste" => paste(app, None, None),
