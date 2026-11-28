@@ -193,6 +193,9 @@ fn developed_if_raw(bytes: Vec<u8>) -> Result<Vec<u8>, FormatError> {
     if !raw::is_camera_raw(&bytes) {
         return Ok(bytes);
     }
+    if !raw::SUPPORTED {
+        return Err(raw::unavailable());
+    }
     match raw::develop(&bytes) {
         Ok(developed) => Ok(developed.bytes),
         Err(_) if stored_dimensions(&bytes).is_ok() => Ok(bytes),
@@ -963,6 +966,8 @@ mod image_tests;
 mod jpeg_tests;
 #[cfg(test)]
 mod large_tests;
+#[cfg(test)]
+mod raw_gate_tests;
 #[cfg(test)]
 mod staging_tests;
 #[cfg(test)]

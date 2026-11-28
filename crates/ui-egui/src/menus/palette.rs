@@ -166,7 +166,7 @@ pub(crate) fn palette_sections(app: &FigApp, q: &str, tab: PaletteTab) -> Vec<(S
         PaletteTab::Assets => asset_sections(app, q),
         PaletteTab::Plugins => Vec::new(),
     };
-    if tab != PaletteTab::Assets {
+    if tab != PaletteTab::Assets && super::PLUGINS_RUN {
         out.push((tr("Plugins").to_string(), plugin_rows(app, q)));
         out.push((tr("Widgets").to_string(), widget_rows(app, q)));
     }
