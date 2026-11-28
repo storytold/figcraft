@@ -108,6 +108,7 @@ impl eframe::App for App {
             if let Some(menu) = self.native_menu.as_mut() {
                 let modal = ctx.memory(|m| m.top_modal_layer().is_some());
                 menu.set_gate(craft_menu::Gate::default().modal(modal));
+                let _ = menu.sync_with(&(), macos_menu_layout);
                 for cmd in menu.take_clicks(ctx) {
                     figcraft_ui_egui::windows::guard(fig, ctx, |fig| figcraft_ui_egui::menus::invoke(fig, &cmd.id));
                 }
