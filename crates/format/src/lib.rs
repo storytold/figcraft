@@ -17,10 +17,12 @@
 //! [`rest`] imports the public REST API file JSON; [`fig`] imports `.fig` files (best effort).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod dtcg;
 pub mod fig;
 pub mod jpeg;
 pub mod library;
 pub mod penpot;
+pub mod raw;
 pub mod rest;
 pub mod sketch;
 pub mod thumbnail;
@@ -165,22 +167,42 @@ pub fn image_hash(bytes: &[u8]) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Register encoded image bytes with the document; returns the hash and pixel size.
+/// Stored pixel dimensions of encoded image `bytes` (without EXIF orientation swap).
+fn stored_dimensions(bytes: &[u8]) -> Result<(u32, u32), craft_image_codecs::CodecError> {
+    match craft_image_codecs::probe_stored_size(bytes, &craft_image_codecs::Limits::default()) {
+        Ok(dims) => Ok(dims),
+        Err(craft_image_codecs::CodecError::Unsupported { .. }) => craft_image_codecs::probe_allocation_size(bytes),
+        Err(e) => Err(e),
+    }
+}
+
+/// Register encoded image bytes with the document; returns the hash and pixel size. A camera raw
+/// file is developed first and the document keeps the developed picture (see [`raw`]).
 pub fn add_image(doc: &mut Document, bytes: Vec<u8>) -> Result<(String, u32, u32), FormatError> {
-    let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bytes))
-        .with_guessed_format()
-        .map_err(|e| FormatError::Corrupt(e.to_string()))?
-        .into_dimensions()
-        .map_err(|e| FormatError::Corrupt(format!("unsupported image: {e}")))?;
+    let bytes = developed_if_raw(bytes)?;
+    let (w, h) = stored_dimensions(&bytes).map_err(|e| FormatError::Corrupt(format!("unsupported image: {e}")))?;
     let hash = image_hash(&bytes);
     doc.images.insert(hash.clone(), ImageData { bytes: Arc::new(bytes), width: w, height: h });
     Ok((hash, w, h))
 }
 
+/// `bytes`, or the picture developed from them when they are a camera raw file. Camera makers
+/// write raw files in TIFF containers, so a TIFF the raw reader claims but can't develop stays the
+/// TIFF it is when it reads as one.
+fn developed_if_raw(bytes: Vec<u8>) -> Result<Vec<u8>, FormatError> {
+    if !raw::is_camera_raw(&bytes) {
+        return Ok(bytes);
+    }
+    match raw::develop(&bytes) {
+        Ok(developed) => Ok(developed.bytes),
+        Err(_) if stored_dimensions(&bytes).is_ok() => Ok(bytes),
+        Err(e) => Err(e),
+    }
+}
+
 /// Image bytes with their pixel size (0×0 when they can't be decoded).
 pub(crate) fn image_data(data: Vec<u8>) -> ImageData {
-    let (w, h) =
-        image::ImageReader::new(std::io::Cursor::new(&data)).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok()).unwrap_or((0, 0));
+    let (w, h) = stored_dimensions(&data).unwrap_or((0, 0));
     ImageData { bytes: Arc::new(data), width: w, height: h }
 }
 
@@ -555,6 +577,7 @@ pub fn load_bytes(bytes: &[u8]) -> Result<(Document, Vec<String>), FormatError> 
 }
 
 /// Read a member from a foreign ZIP archive, refusing entries larger than `limit`.
+#[cfg(test)]
 pub(crate) fn read_member<R: Read + std::io::Seek>(z: &mut zip::ZipArchive<R>, name: &str, limit: u64) -> Result<Vec<u8>, FormatError> {
     let f = z.by_name(name).map_err(|e| FormatError::Corrupt(format!("{name}: {e}")))?;
     if f.size() > limit {
@@ -928,6 +951,8 @@ pub fn load_file(path: &std::path::Path) -> Result<(Document, Vec<String>), Form
 
 #[cfg(test)]
 mod branch_tests;
+#[cfg(test)]
+mod dtcg_tests;
 #[cfg(test)]
 mod guides_tests;
 #[cfg(test)]

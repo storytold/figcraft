@@ -24,9 +24,11 @@
 pub mod change;
 pub mod client;
 pub mod code;
+pub mod delta_snapshot;
 mod diff;
 mod docprops;
 pub mod frac;
+mod heap;
 mod history;
 pub mod merge;
 pub mod message;
@@ -42,7 +44,10 @@ pub use client::{Client, HISTORY_LIMIT};
 pub use diff::{Diff, diff};
 pub use figcraft_doc::{Document, NodeId};
 pub use history::{BatchKind, Notice};
-pub use message::{Accepted, Access, CatchUp, ClientMsg, EditingText, Hello, Peer, Presence, Processed, Resume, ServerMsg, Signal};
+pub use message::{
+    Accepted, Access, BranchEvent, BranchReq, BranchStatus, CatchUp, ClientMsg, EditingText, Hello, Peer, Presence, Processed, Resume, ServerMsg,
+    SharedBranch, Signal,
+};
 pub use replica::{Applied, Mode, Replica};
 pub use server::{COMMENT_ONLY, Journal, Outgoing, Server, SessionState, VIEW_ONLY};
 
@@ -130,6 +135,8 @@ impl Recompute for NoRecompute {
 #[cfg(test)]
 mod board_sync_tests;
 #[cfg(test)]
+mod branch_tests;
+#[cfg(test)]
 mod client_tests;
 #[cfg(test)]
 mod codec_tests;
@@ -137,6 +144,10 @@ mod codec_tests;
 mod comment_access_tests;
 #[cfg(test)]
 mod deleted_cap_tests;
+#[cfg(test)]
+mod delta_dst_tests;
+#[cfg(test)]
+mod delta_snapshot_tests;
 #[cfg(test)]
 mod diff_tests;
 #[cfg(test)]

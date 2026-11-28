@@ -12,11 +12,12 @@ use crate::layers_drag_tests::Ui;
 use crate::live_tests::{flat, text_center, texts};
 
 /// A library file publishing the colour style "Ocean" and the colour variable "Sea" (collection
-/// "Palette"), saved in `dir`; its path.
+/// "Palette"), with the private style "_Draft" left unpublished, saved in `dir`; its path.
 fn library_file(dir: &std::path::Path) -> String {
     let path = dir.join("kit.figcraft").to_string_lossy().into_owned();
     let mut s = Session::new();
     s.execute("style.create", &json!({"type": "paint", "name": "Ocean", "value": "#00ffff"})).unwrap();
+    s.execute("style.create", &json!({"type": "paint", "name": "_Draft", "value": "#ffff00"})).unwrap();
     s.execute("variable.createCollection", &json!({"name": "Palette"})).unwrap();
     s.execute("variable.create", &json!({"collection": "Palette", "name": "Sea", "type": "color", "value": "#008080"})).unwrap();
     s.execute("library.publish", &json!({})).unwrap();
@@ -88,6 +89,7 @@ fn the_rows_styles_button_opens_the_style_picker_with_search_and_library_names()
     for text in ["This file", "Brand", &kit, "Ocean", "Color variables", &format!("{kit} · Palette"), "Sea"] {
         assert!(shows(&mut u, text), "the picker shows {text:?}");
     }
+    assert!(!shows(&mut u, "_Draft"), "a library's unpublished style isn't offered");
     // Typing filters styles and variables by name.
     u.frame(vec![Event::Text("oce".into())]);
     assert!(shows(&mut u, "Ocean"));

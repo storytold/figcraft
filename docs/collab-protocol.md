@@ -99,15 +99,24 @@ fit FigCraft's architecture:
   collide with what a connected client makes, because a client's numbers continue above every id of
   its space already in the document. Removed entries are part of the saved session state
   (`SessionState::removed`).
-- **Branches** of a file in a session stay with the person who made them; nothing about them goes
-  over the wire until a merge, which is an ordinary batch from that person (no message or format
-  change). So that the server takes the layers a branch made, a branch made in the session makes
-  its ids in its author's own client space, 2^24 above every id made there on the main file and the
-  author's other branches. Layers of the branch's base that main deleted during the session come
-  back with their ids (the server accepts re-creating deleted ids). Merging a branch whose new
-  layers, styles, variables or comments lie in another id space (one made offline or in an earlier
-  session) is refused by the app before anything is sent, since the server would refuse it (see
-  `crates/engine/src/sharing/branches.rs`).
+- **Branches** of a file in a live session sync across everyone when both sides announce the
+  `branches` capability in `Hello::client_version` (older clients never receive branch messages, and
+  clients connected to an older server keep branches local to their author). Right after `Welcome`,
+  the server sends `ServerMsg::Branches(Vec<SharedBranch>)` with each branch encoded as diffs from
+  the current main state (`base_diff` to base, `head_diff` to head; at most `MAX_SHARED_BRANCHES`,
+  64). Editors send `ClientMsg::Branch(BranchReq)` (`Create`, `Edit`, `UpdateFromMain`, `SetState`
+  for `Merged`/`Archived`) and peers receive `ServerMsg::Branch(BranchEvent)`. The server refuses
+  branch mutations from view or comment links, stamps `client` from the authenticated sender, checks
+  node/entry id spaces, geometry, and image entries on every branch change, and persists branches in
+  `SessionState::branches` and the server journal (`Journal::BranchCreate` / `BranchEdit` /
+  `BranchUpdateFromMain` / `BranchState`; `figcraft-server` falls back to decoding pre-branch
+  snapshots without `branches`). Each editor allocates new branch ids in their own client space,
+  2^24 above every id made there on the main file and its branches. When any editor merges a shared
+  branch, the merge goes out as one ordinary batch on main (the server accepts node and entry ids
+  that already belong to a kept shared branch), and peers with that branch tab open have it closed.
+  Merging an offline or earlier-session branch whose new layers, styles, variables or comments lie
+  in another id space is still refused by the app before anything is sent (see
+  `crates/engine/src/sharing/branches.rs` and `crates/engine/src/sharing/live/branches.rs`).
 - Objects inside an entry are not separate objects: modes are part of their collection, a
   variable's values per mode part of the variable and replies part of their comment thread. Two
   people adding a mode to the same collection, editing different modes of one variable, or replying
@@ -148,7 +157,14 @@ As built:
   A diff gives new keys only to the children that need them (the longest run of old keys that is
   still increasing keeps its keys) and re-spaces a parent whose keys would grow past 48 characters.
 - **Document-level objects covered now**: the file name, the current page, document colours, the
-  colour profile, image presets, annotation categories and library data (whole values); styles,
+  colour profile, image presets, annotation categories, the design review settings
+  (`DocProp::DesignReview`, sent only to clients whose `client_version` announces
+  `design-review`; a client that doesn't gets every batch, catch-up delta and snapshot without
+  them, and an accepted batch still reaches it when nothing of it is left, so sequence numbers
+  never skip; a snapshot saved with longer lists opens clamped to the limits `design.configure`
+  keeps, and a session restored from such a snapshot catches every resuming client up with that
+  snapshot, since its saved batches still hold the value past the limits; a host refuses to share
+  a file whose settings are already past the limits) and library data (whole values); styles,
   comment threads, variable collections and variables (one entry per id plus the order of ids;
   the whole list when ids aren't unique); dev-mode snapshots (per layer); images (per content
   hash, the encoded bytes as base64; as an entry applies the claim is checked: every key is
@@ -272,7 +288,7 @@ Server → client:
 
 | Message | Meaning |
 |---|---|
-| `Welcome {session, client_id, seq, catch_up: Snapshot, Delta or Packed, processed, peers, access}` | Join accepted: the full document, or for a reconnecting client the batches it missed; `Packed` is the full document compressed (deflate of the snapshot's postcard bytes), sent only to clients whose hello announced `packed`, which read it back within the size an uncompressed welcome could have had; what the server did with that client's batches (`processed {last_batch, refused}`); `access` is `edit`, `view` (a view link: every batch is refused) or `comment` (a comment link: a batch is refused unless every change in it is to comment threads: a thread's `put` or `remove`, their order or the whole list). |
+| `Welcome {session, client_id, seq, catch_up: Snapshot, Delta, Packed or DeltaSnapshot, processed, peers, access}` | Join accepted: the full document, or for a reconnecting client the batches it missed; `Packed` is the full document compressed (deflate of the snapshot's postcard bytes), sent only to clients whose hello announced `packed`, which read it back within the size an uncompressed welcome could have had; `DeltaSnapshot` is a direct compressed mirror-delta and deduplicated-vector snapshot (`FCDS` header + version byte + exact inflated length + deflate), sent only to clients whose hello announced `delta-snapshot` (and `design-review`), enforcing inflated-byte, node-count and materialized-memory budgets during streaming decode; what the server did with that client's batches (`processed {last_batch, refused}`); `access` is `edit`, `view` (a view link: every batch is refused) or `comment` (a comment link: a batch is refused unless every change in it is to comment threads: a thread's `put` or `remove`, their order or the whole list). |
 | `Changes {seq, author, batch_id, changes}` | Accepted changes, in order, to everyone (the author gets its own back as confirmation). |
 | `Reject {batch_id, reason, fixes: [Change]}` | A batch (or part of it) was invalid: the current values to roll back to. |
 | `Presence {client_id, …}` / `PeerJoined` / `PeerLeft` | Other people's cursors, selections and arrivals. |
@@ -783,7 +799,8 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   plain `ws://` endpoint at `/`, `figcraft://join?server=<ws(s)://host[:port][/path]>&file=…&token=…`
   for any endpoint (TLS, a path behind a proxy), or `ws(s)://…?file=…&token=…`. The desktop app,
   `figcraft-cli` and the browser all open `wss://`: natively through rustls (ring, Mozilla's root
-  certificates compiled in, plus any authority in the PEM file `FIGCRAFT_CA_FILE` names), always
+  certificates compiled in, the operating system's certificate store unless
+  `FIGCRAFT_NO_SYSTEM_ROOTS` is set, plus any authority in the PEM file `FIGCRAFT_CA_FILE` names), always
   verifying the certificate; the browser through its own WebSocket.
 - **Managing files.** A connection that opens with `Manage {key}` instead of `Hello` sends
   `Admin` requests: publish a document (its snapshot) as a new file, which returns an edit link
@@ -942,10 +959,13 @@ Decisions, as built:
   10 000, `max_log_changes`, default 1 000 000, and `max_log_bytes`, default 64 MiB, which a
   desktop host uses as they are and `figcraft-server` takes from its `max_log_mb`). If every batch
   after the client's sequence number is still in it, the welcome carries them (`CatchUp::Delta`);
-  otherwise the whole document (`CatchUp::Snapshot`), compressed for a client whose hello
-  announced `packed` (`CatchUp::Packed`, `message::pack` / `unpack`: deflate at its fastest level
-  on the hub's thread; a document's changes shrink about sevenfold, e.g. 397 KB to 53 KB for 4 040
-  layers). Older clients, and servers from before, keep the uncompressed snapshot.
+  otherwise the whole document: `CatchUp::DeltaSnapshot` for clients whose hello announced
+  `delta-snapshot` and `design-review` (Kahn `(parent, source)` topological order, exact
+  value-checked mirror deltas, deduplicated `VectorNetwork` table, cached per `seq` on the server
+  up to 16 MiB compressed; breaking `FieldDelta` additions bump the version/capability word),
+  `CatchUp::Packed` (`message::pack` / `unpack`: deflate at its fastest level on the hub's thread)
+  for older clients that announced `packed`, and uncompressed `CatchUp::Snapshot` for the oldest
+  clients.
 - **What happened to the batches in flight.** The server remembers per client the last batch id it
   processed and the latest refused ids (at most 1 024). Batches up to that id that the catch-up
   doesn't confirm were refused (the user is told); the others are sent again, in order, keeping

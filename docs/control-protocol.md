@@ -32,8 +32,15 @@ HTTP request a web page makes the browser send here never runs). The implementat
 
 A request line is limited to **32 MiB before the newline**, including whitespace. The reader stops
 at the first excess byte, replies `{"id": null, "ok": false, "error": "message too large"}`, then
-closes the connection without consuming the rest of the frame. The server accepts at most **8
-active connections**; additional connections are closed immediately. Socket reads and writes each
+closes the connection without consuming the rest of the frame. All connections together hold at
+most **64 MiB of request lines** (counted as they arrive, until each is answered): a line past
+that gets `{"id": null, "ok": false, "error": "the control server holds too many large requests:
+retry when they are answered"}` and its connection is closed. The server keeps at most **8
+connections**. With all 8 open, a new client takes the slot of the connection that has waited
+longest for its client (between requests, or in `events.poll`), which is closed; a connection
+whose request the app is running keeps its slot, and with all 8 running one the new client is
+closed at once. Clients that keep a connection reconnect when it closes (the attached MCP
+backend does). Socket reads and writes each
 have a **60 s inactivity timeout**, so idle clients and clients that stop reading release their
 worker. This bounds blocked socket operations, not the total duration of a frame arriving slowly.
 Clients can reconnect after an idle timeout (the attached MCP backend already does).
@@ -79,7 +86,10 @@ unknown id is an error.
 **Documents.** `engine.execute`, `document.inspect`, `node.get` and `ui.render` take an optional
 `document`: an open file's `id` (from `doc.list`, or `document.inspect`'s `id`) or its path. The
 request acts on that file without bringing its tab to the front; the tab in front comes back
-afterwards unless the command opened or switched to another file itself. A file that isn't open is
+afterwards unless the command explicitly opens or switches a file (`file.new`, `file.open`,
+`doc.switch`, `doc.nextTab`, `doc.previousTab`) or shows its prototype (`proto.present`,
+`proto.preview`). These commands keep the requested file in front even if it was already selected
+temporarily for this call; a failed command restores the previous tab. A file that isn't open is
 an error, and so is a `document` naming a file behind the tab in front on any other method
 (`ui.screenshot`, `ui.input`, `ui.key`… act on what the window shows). `doc.list` includes each file's
 `path` only when the call names no `agent`: an AI agent's calls (MCP sets `agent`) get ids and names.
@@ -337,7 +347,9 @@ controller button pressed in the prototype playing, the presenter's or else the 
 short name, a key/gamepad trigger's name or a standard layout index 0–16; an error when no prototype
 plays); positions are window points. Events of one call
 arrive in the same frame, so send a press and its release (or a double-click's two clicks) as
-separate calls. Returns `{queued}`.
+separate calls. Returns `{queued}`. Requests sent after a batch that a frame has already taken run
+in the frame after it, so a `doc.switch` (or any other request) never sends the batch into another
+file; a batch whose file changed before a frame took it is not applied, and its reply is an error.
 
 ```json
 {"id":6,"method":"ui.input","params":{"events":[{"move":[1000,315]}]}}
