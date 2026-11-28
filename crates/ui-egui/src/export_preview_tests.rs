@@ -243,3 +243,19 @@ fn a_slice_previews_each_setting_independently_in_the_panel() {
     let idx: usize = u.ctx.data(|d| d.get_temp(egui::Id::unique("export_preview_index"))).unwrap_or(0);
     assert_eq!(idx, 1, "preview switched to setting 2");
 }
+
+/// A layer that exports with Ignore overlapping layers off previews the page around it in the
+/// Export section, but its own thumbnail (Assets panel, prototype ghosts, Dev Mode) still shows
+/// only the layer.
+#[test]
+fn a_layers_export_setting_changes_its_preview_but_not_its_thumbnail() {
+    let mut s = Session::new();
+    let new = |s: &mut Session, p: Value| NodeId(s.execute("node.create", &p).unwrap()["id"].as_u64().unwrap());
+    let f = new(&mut s, json!({"type": "frame", "x": 0, "y": 0, "width": 200, "height": 100, "props": {"fills": []}}));
+    new(&mut s, json!({"type": "rectangle", "x": 0, "y": 0, "width": 200, "height": 100}));
+    s.execute("export.add", &json!({"ids": [f], "setting": {"size": "1x", "contentsOnly": false}})).unwrap();
+    let doc = s.doc().unwrap();
+    let setting = &doc.node(f).unwrap().exports[0];
+    assert!(paints(&crate::assets_panel::thumbnail_pixmap_for_setting(doc, f, setting, 200.0).unwrap()), "the export preview shows the rectangle");
+    assert!(!paints(&thumbnail_pixmap(doc, f, 200.0).unwrap()), "the empty frame's thumbnail stays empty");
+}

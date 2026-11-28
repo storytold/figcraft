@@ -198,9 +198,14 @@ pub(crate) fn same_layers(a: &Document, b: &Document, id: NodeId) -> bool {
     true
 }
 
+/// The export setting a thumbnail draws `id` with: a slice paints nothing itself, so it shows what
+/// its first export setting writes; any other layer shows just itself, whatever it exports as.
+fn thumbnail_setting(doc: &Document, id: NodeId) -> figcraft_doc::ExportSetting {
+    doc.node(id).filter(|n| matches!(n.kind, NodeKind::Slice)).and_then(|n| n.exports.first()).cloned().unwrap_or_default()
+}
+
 pub(crate) fn thumbnail(ctx: &egui::Context, doc: &Document, id: NodeId, px: f32) -> Option<egui::TextureHandle> {
-    let setting = doc.node(id).and_then(|n| n.exports.first()).cloned().unwrap_or_default();
-    thumbnail_for_setting(ctx, doc, id, &setting, px)
+    thumbnail_for_setting(ctx, doc, id, &thumbnail_setting(doc, id), px)
 }
 
 /// Texture thumbnail for `id` rendered as `setting` exports it.
@@ -216,11 +221,10 @@ pub(crate) fn thumbnail_for_setting(
     Some(ctx.load_texture(format!("asset-thumb-{}", id.0), img, egui::TextureOptions::LINEAR))
 }
 
-/// The pixels a thumbnail shows using `id`'s first export setting (or the default).
+/// The pixels [`thumbnail`] shows.
 #[cfg(test)]
 pub(crate) fn thumbnail_pixmap(doc: &Document, id: NodeId, px: f32) -> Option<figcraft_render::Pixmap> {
-    let setting = doc.node(id).and_then(|n| n.exports.first()).cloned().unwrap_or_default();
-    thumbnail_pixmap_for_setting(doc, id, &setting, px)
+    thumbnail_pixmap_for_setting(doc, id, &thumbnail_setting(doc, id), px)
 }
 
 /// The pixels a thumbnail shows as `setting` exports `id`: a slice, a layer with "Ignore

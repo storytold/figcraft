@@ -71,9 +71,6 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, sel: &[NodeId
     }
     let preview_idx_id = Id::unique("export_preview_index");
     let mut preview_idx: usize = ui.data(|d| d.get_temp(preview_idx_id)).unwrap_or(0);
-    if !list.is_empty() && preview_idx >= list.len() {
-        preview_idx = list.len() - 1;
-    }
     for (i, e) in list.iter().enumerate() {
         if setting_row(app, ui, &ids, i, e, text, doc.color_profile) {
             preview_idx = i;
