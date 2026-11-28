@@ -292,6 +292,48 @@ pub fn on_dark<R>(ui: &mut egui::Ui, f: impl FnOnce(&mut egui::Ui) -> R) -> R {
     r
 }
 
+/// egui's default faces and font families. Native builds take egui's own (`default_fonts`); the
+/// browser version builds egui without that feature and takes craft-ui's deflated copies of the
+/// same faces, which cost the page less than half the bytes (#2720).
+fn default_definitions() -> FontDefinitions {
+    #[cfg(not(target_arch = "wasm32"))]
+    return FontDefinitions::default();
+    #[cfg(target_arch = "wasm32")]
+    deflated_default_definitions()
+}
+
+/// [`FontDefinitions::default`] (with egui's monochrome emoji faces) built from craft-ui's
+/// deflated copies of egui's faces: the same faces, tweaks and family order.
+#[cfg(any(target_arch = "wasm32", test))]
+fn deflated_default_definitions() -> FontDefinitions {
+    let suite = craft_ui::fonts::deflated_default_definitions();
+    let mut fonts = FontDefinitions::empty();
+    for name in ["Hack", "Ubuntu-Light", "egui-icons"] {
+        if let Some(data) = suite.font_data.get(name) {
+            fonts.font_data.insert(name.into(), data.clone());
+        }
+    }
+    if let Some(data) = craft_ui::fonts::noto_emoji() {
+        fonts.font_data.insert("NotoEmoji-Regular".into(), Arc::new(data));
+    }
+    if let Some(data) = craft_ui::fonts::emoji_icon_font() {
+        fonts.font_data.insert("emoji-icon-font".into(), Arc::new(data));
+    }
+    let family = |names: &[&str]| -> Vec<String> {
+        names
+            .iter()
+            .chain(&["egui-icons", "NotoEmoji-Regular", "emoji-icon-font"])
+            .filter(|name| fonts.font_data.contains_key(**name))
+            .map(|name| (*name).to_owned())
+            .collect()
+    };
+    let monospace = family(&["Hack", "Ubuntu-Light"]);
+    let proportional = family(&["Ubuntu-Light"]);
+    fonts.families.insert(FontFamily::Monospace, monospace);
+    fonts.families.insert(FontFamily::Proportional, proportional);
+    fonts
+}
+
 /// UI fonts: Inter and the Archivo wordmark (from the craft-fonts build input) when present;
 /// otherwise egui's defaults. With
 /// `system`, also system faces for scripts those lack (Hebrew, joined Arabic, Ethiopic, the Indic
@@ -301,7 +343,7 @@ pub fn on_dark<R>(ui: &mut egui::Ui, f: impl FnOnce(&mut egui::Ui) -> R) -> R {
 /// The craft-fonts set embeds Noto Sans Arabic and Noto Sans Hebrew; with `system` off those
 /// built-in faces are the whole RTL fallback, so tests and releases do not depend on installed fonts.
 pub fn install_fonts(ctx: &Context, system: bool, cjk: u8) {
-    let mut fonts = FontDefinitions::default();
+    let mut fonts = default_definitions();
     let find = |family: &str, style: &str| figcraft_text::CRAFT_FONTS.iter().find(|f| f.family == family && f.style == style).map(|f| f.bytes);
     let regular = find("Inter", "Regular");
     let semibold = find("Inter", "SemiBold").or_else(|| find("Inter", "Bold"));
@@ -490,6 +532,18 @@ pub fn doc_c32(ctx: &Context, c: figcraft_color::Color) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The browser version's copy of egui's default fonts (#2720) is egui's own: the same faces,
+    /// bytes, tweaks and family order, so text draws there as on the desktop.
+    #[test]
+    fn the_browser_default_fonts_are_eguis() {
+        let deflated = deflated_default_definitions();
+        let egui = FontDefinitions::default();
+        assert_eq!(deflated.families, egui.families);
+        let names = |d: &FontDefinitions| d.font_data.keys().cloned().collect::<Vec<_>>();
+        assert_eq!(names(&deflated), names(&egui));
+        assert!(deflated == egui, "a face's bytes or tweak differ from egui's");
+    }
 
     #[test]
     fn canvas_overlays_take_the_green_that_stands_out_on_the_page() {
