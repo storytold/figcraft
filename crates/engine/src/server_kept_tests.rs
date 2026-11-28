@@ -114,15 +114,17 @@ fn a_branch_tab_still_asks() {
 
 #[test]
 fn an_unsynced_local_edit_stays_unsaved_when_polling() {
-    let (mut s, script, _server, _me) = joined();
+    let (mut s, script, mut server, me) = joined();
+    // Confirm an edit before hosting arrives so saved_doc differs from synced.
+    edit_and_confirm(&mut s, &script, &mut server, me);
+    let saved_before = s.ds().unwrap().saved_doc.clone();
+    // Mutate the document directly without running live_edit(): pending() stays 0, but document_itself() != synced.
+    s.ds_mut().unwrap().doc_mut().name = "Local draft".into();
+    assert_eq!(s.live().client().unwrap().pending(), 0);
     push(&script, vec![Event::Hosting(HostInfo::default())]);
     s.live_poll();
-    assert!(!s.ds().unwrap().is_dirty());
-    // Edit locally without calling live_sync(): pending() is 0, but document_itself() != synced.
-    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
-    push(&script, vec![Event::PeerJoined(peer(1, "Hana"))]);
-    s.live_poll();
     assert!(s.ds().unwrap().is_dirty(), "local edit not yet sent to the sync client must stay unsaved");
+    assert!(Arc::ptr_eq(&s.ds().unwrap().saved_doc, &saved_before), "unsynced local edit must not advance saved_doc");
 }
 
 #[test]
