@@ -5,6 +5,7 @@
 use crate::raw;
 
 #[test]
+#[cfg(not(target_arch = "wasm32"))]
 fn native_builds_open_every_camera_raw_extension() {
     const { assert!(raw::SUPPORTED) };
     assert_eq!(raw::openable_extensions(), raw::EXTENSIONS);

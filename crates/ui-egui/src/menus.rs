@@ -671,6 +671,7 @@ mod plugin_gate_tests {
     }
 
     #[test]
+    #[cfg(not(target_arch = "wasm32"))]
     fn native_builds_keep_the_plugins_menu() {
         const { assert!(PLUGINS_RUN) };
         assert!(TOP_MENUS.contains(&"Plugins"));

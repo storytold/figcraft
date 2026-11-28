@@ -416,6 +416,10 @@ pub(crate) fn recent_row(app: &FigApp, key: &str, q: &str) -> Option<ActionRow> 
         }
         return Some(command_row(id, label.into_owned()));
     }
+    // No plugins in the browser version: nor do old plugin and widget entries come back as recents.
+    if !super::PLUGINS_RUN && (key.starts_with("plugin:") || key.starts_with("widget:")) {
+        return None;
+    }
     if let Some(rest) = key.strip_prefix("plugin:") {
         let (pid, cid) = rest.split_once('/')?;
         let p = app.session.prefs.plugins.iter().find(|p| p.manifest.id == pid)?;
