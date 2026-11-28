@@ -28,7 +28,7 @@
         "workflow_path": ".github/workflows/ci.yml",
         "jobs": [
           {
-            "name": "gate / gate (ubuntu-24.04)",
+            "name": "gate / gate (artcraft-k8s-main)",
             "app_id": 15368,
             "applicability": "required"
           }
