@@ -251,11 +251,12 @@ impl Session {
         live.followed = Some(FollowedView { page: ds.page, cx: ds.view.cx, cy: ds.view.cy, zoom: ds.view.zoom });
     }
 
-    /// Session `id`'s file is kept by a server that never deletes it, and the server confirmed all
+    /// Session `id`'s file is kept by a server that never expires it, and the server confirmed all
     /// of it: a tab with no file of its own on this computer then has nothing to save, so closing
     /// it or quitting doesn't ask. Not for a session an app hosts (nothing keeps it once the host
-    /// leaves), a file that expires unopened (a public server keeps no backups), versions or a
-    /// local file the tab has (they stay on this computer), or edits the server hasn't confirmed.
+    /// leaves), a file with an expiry time (a public server keeps no backups), a branch tab,
+    /// versions or a local file the tab has (they stay on this computer), or edits that are
+    /// unconfirmed, deferred or held.
     pub(super) fn live_kept(&mut self, id: SessionId) {
         let Some(live) = self.live.get(id) else { return };
         let kept = live.status == Status::Live && live.hosting.as_ref().is_some_and(|h| h.expires.is_none());
@@ -268,7 +269,7 @@ impl Session {
             && Arc::ptr_eq(ds.document_itself(), &synced)
             && ds.is_dirty()
         {
-            ds.mark_saved();
+            ds.saved_doc = synced;
         }
     }
 
@@ -318,6 +319,7 @@ impl Session {
                 self.live_branches_sync(uid);
             }
             self.live_present(id);
+            self.live_kept(id);
         }
     }
 

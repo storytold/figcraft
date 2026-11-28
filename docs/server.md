@@ -223,12 +223,14 @@ comment links joins with one as a viewer. **Leave session** keeps the file open 
 editable again.
 
 The server keeps the file, so a tab joined there has nothing to save on your computer once the
-server has confirmed every edit in it: closing the tab or quitting doesn't ask to save it, and the
-tab shows no unsaved mark. It still asks while an edit of yours hasn't reached the server (offline,
-say), for a file that expires unopened (a [public server](#running-a-public-server) keeps no
-backups: keep a copy of your own), for a tab saved to a file on this computer (that file would be
-behind), for versions you made in the tab (they live only on this computer), and in a session a
-desktop app hosts on the local network (nothing keeps that file once the host leaves).
+server has confirmed every edit in it and no batch is deferred or held (during a preview, gesture
+or command group): closing the tab or quitting doesn't ask to save it, and the tab shows no unsaved
+mark. It still asks while an edit of yours hasn't reached the server (offline, say) or a batch is
+deferred or held, for a file with an expiry time (a [public server](#running-a-public-server) keeps
+no backups: keep a copy of your own), for a server older than hosting info (it never reports
+whether the file expires), for a tab saved to a file on this computer (that file would be behind),
+for branch tabs, for versions you made in the tab (they live only on this computer), and in a
+session a desktop app hosts on the local network (nothing keeps that file once the host leaves).
 
 ## Team libraries
 
