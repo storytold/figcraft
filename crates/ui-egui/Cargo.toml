@@ -41,6 +41,8 @@ web-time = "1.1.0"
 [build-dependencies]
 serde_json = { workspace = true }
 brotli = { workspace = true }
+# egui's default faces, packed for the browser version (build.rs).
+epaint_default_fonts = { version = "0.37", features = ["monochrome_emoji_fonts"] }
 toml = "1"
 
 [dev-dependencies]

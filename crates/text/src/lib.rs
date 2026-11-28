@@ -9,7 +9,8 @@
 mod breaks;
 pub mod color;
 pub mod display;
-#[cfg(target_arch = "wasm32")]
+// Native test builds compile it too, so its tests run (#2720).
+#[cfg(any(target_arch = "wasm32", test))]
 mod embedded;
 pub mod fontdb;
 mod layout;

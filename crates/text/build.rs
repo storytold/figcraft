@@ -209,11 +209,11 @@ fn craft_fonts(
     Ok(Catalog { entries: out, faces })
 }
 
-/// Write a lossless zlib copy under OUT_DIR, never into the font checkout. A path hash avoids
+/// Write a lossless Brotli copy under OUT_DIR, never into the font checkout. A path hash avoids
 /// collisions between manifest entries without using their relative paths as output paths.
 fn pack_font(path: &std::path::Path, out_dir: &std::path::Path) -> Result<(PathBuf, usize), String> {
     use std::hash::{Hash, Hasher};
-    use std::io::{Read as _, Write as _};
+    use std::io::Read as _;
     // Keep this in step with embedded::unpack: a required face must not build successfully
     // only to be discarded by the runtime decoder. Limit reads too, if the input changes.
     const MAX_FONT_BYTES: u64 = 256 * 1024 * 1024;
@@ -227,12 +227,13 @@ fn pack_font(path: &std::path::Path, out_dir: &std::path::Path) -> Result<(PathB
     if bytes.is_empty() || bytes.len() as u64 > MAX_FONT_BYTES {
         return Err(format!("{}: embedded font size changed outside the supported range", path.display()));
     }
-    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
-    encoder.write_all(&bytes).map_err(|e| format!("compressing {}: {e}", path.display()))?;
-    let packed = encoder.finish().map_err(|e| format!("compressing {}: {e}", path.display()))?;
+    // Brotli's best setting packs the faces about a fifth smaller than zlib's (#2720).
+    let params = brotli::enc::BrotliEncoderParams { quality: 11, lgwin: 24, ..Default::default() };
+    let mut packed = Vec::new();
+    brotli::BrotliCompress(&mut bytes.as_slice(), &mut packed, &params).map_err(|e| format!("compressing {}: {e}", path.display()))?;
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut hash);
-    let output = out_dir.join(format!("font-{:016x}.zlib", hash.finish()));
+    let output = out_dir.join(format!("font-{:016x}.br", hash.finish()));
     std::fs::write(&output, packed).map_err(|e| format!("{}: {e}", output.display()))?;
     Ok((output, bytes.len()))
 }

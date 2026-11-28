@@ -293,31 +293,44 @@ pub fn on_dark<R>(ui: &mut egui::Ui, f: impl FnOnce(&mut egui::Ui) -> R) -> R {
 }
 
 /// egui's default faces and font families. Native builds take egui's own (`default_fonts`); the
-/// browser version builds egui without that feature and takes craft-ui's deflated copies of the
-/// same faces, which cost the page less than half the bytes (#2720).
+/// browser version builds egui without that feature and takes Brotli-packed copies of the same
+/// faces, which cost the page about a third of the bytes (#2720).
 fn default_definitions() -> FontDefinitions {
     #[cfg(not(target_arch = "wasm32"))]
     return FontDefinitions::default();
     #[cfg(target_arch = "wasm32")]
-    deflated_default_definitions()
+    packed_default_definitions()
 }
 
-/// [`FontDefinitions::default`] (with egui's monochrome emoji faces) built from craft-ui's
-/// deflated copies of egui's faces: the same faces, tweaks and family order.
+include!(concat!(env!("OUT_DIR"), "/egui_fonts.rs"));
+
+/// [`FontDefinitions::default`] (with egui's monochrome emoji faces) built from the packed copies
+/// of egui's faces (build.rs): the same faces, tweaks and family order, each unpacked when first
+/// used. A face that doesn't unpack is left out, with a warning.
 #[cfg(any(target_arch = "wasm32", test))]
-fn deflated_default_definitions() -> FontDefinitions {
-    let suite = craft_ui::fonts::deflated_default_definitions();
+fn packed_default_definitions() -> FontDefinitions {
+    use std::sync::OnceLock;
+    static UNPACKED: [OnceLock<Option<&'static [u8]>>; 8] = [const { OnceLock::new() }; 8];
     let mut fonts = FontDefinitions::empty();
-    for name in ["Hack", "Ubuntu-Light", "egui-icons"] {
-        if let Some(data) = suite.font_data.get(name) {
-            fonts.font_data.insert(name.into(), data.clone());
-        }
-    }
-    if let Some(data) = craft_ui::fonts::noto_emoji() {
-        fonts.font_data.insert("NotoEmoji-Regular".into(), Arc::new(data));
-    }
-    if let Some(data) = craft_ui::fonts::emoji_icon_font() {
-        fonts.font_data.insert("emoji-icon-font".into(), Arc::new(data));
+    for (at, (name, packed, len)) in EGUI_FONTS.iter().enumerate() {
+        let bytes = UNPACKED.get(at).and_then(|cell| {
+            *cell.get_or_init(|| {
+                let bytes = crate::packed::unpack(packed, *len).map(|b| &*Vec::leak(b));
+                if bytes.is_none() {
+                    log::warn!("egui default font {name} could not be unpacked");
+                }
+                bytes
+            })
+        });
+        let Some(bytes) = bytes else { continue };
+        // egui draws its icon and emoji faces smaller than the text around them.
+        let scale = match *name {
+            "egui-icons" | "emoji-icon-font" => 0.90,
+            "NotoEmoji-Regular" => 0.81,
+            _ => 1.0,
+        };
+        let data = FontData::from_static(bytes).tweak(egui::FontTweak { scale, ..Default::default() });
+        fonts.font_data.insert((*name).into(), Arc::new(data));
     }
     let family = |names: &[&str]| -> Vec<String> {
         names
@@ -537,7 +550,7 @@ mod tests {
     /// bytes, tweaks and family order, so text draws there as on the desktop.
     #[test]
     fn the_browser_default_fonts_are_eguis() {
-        let deflated = deflated_default_definitions();
+        let deflated = packed_default_definitions();
         let egui = FontDefinitions::default();
         assert_eq!(deflated.families, egui.families);
         let names = |d: &FontDefinitions| d.font_data.keys().cloned().collect::<Vec<_>>();

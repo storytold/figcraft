@@ -26,10 +26,47 @@ fn main() {
     if let Err(e) = std::fs::write(&out, generate(&json, &people)) {
         println!("cargo::warning=writing {}: {e}", out.display());
     }
-    let out = out.with_file_name("locales.rs");
-    if let Err(e) = std::fs::write(&out, locales()) {
-        println!("cargo::warning=writing {}: {e}", out.display());
+    let locales_out = out.with_file_name("locales.rs");
+    if let Err(e) = std::fs::write(&locales_out, locales()) {
+        println!("cargo::warning=writing {}: {e}", locales_out.display());
     }
+    let fonts_out = out.with_file_name("egui_fonts.rs");
+    if let Err(e) = std::fs::write(&fonts_out, egui_fonts()) {
+        println!("cargo::warning=writing {}: {e}", fonts_out.display());
+    }
+}
+
+/// `pub static EGUI_FONTS`: egui's default faces (`epaint_default_fonts`), each Brotli-compressed into
+/// OUT_DIR for `theme::packed_default_definitions`, which the browser version draws with instead of
+/// egui's own copy (#2720). A face that can't be packed is left out and the UI falls back to the
+/// others, with a warning.
+fn egui_fonts() -> String {
+    use epaint_default_fonts as f;
+    let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default());
+    let faces: [(&str, &[u8]); 5] = [
+        ("Hack", f::HACK_REGULAR),
+        ("Ubuntu-Light", f::UBUNTU_LIGHT),
+        ("egui-icons", f::EGUI_ICONS),
+        ("NotoEmoji-Regular", f::NOTO_EMOJI_REGULAR),
+        ("emoji-icon-font", f::EMOJI_ICON),
+    ];
+    // Only the browser build and the tests use them; a desktop build packs them quickly and links none.
+    let quality = if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32") { 11 } else { 1 };
+    let mut o = String::from("pub static EGUI_FONTS: &[(&str, &[u8], usize)] = &[\n");
+    for (name, bytes) in faces {
+        let path = out_dir.join(format!("egui-font-{name}.br"));
+        let params = brotli::enc::BrotliEncoderParams { quality, lgwin: 24, ..Default::default() };
+        let mut packed = Vec::new();
+        let written = brotli::BrotliCompress(&mut &bytes[..], &mut packed, &params).and_then(|_| std::fs::write(&path, &packed));
+        match written {
+            Ok(()) => {
+                let _ = writeln!(o, "    ({name:?}, include_bytes!({:?}), {}),", path.display().to_string(), bytes.len());
+            }
+            Err(e) => println!("cargo::warning=packing egui font {name}: {e}; the UI draws without it"),
+        }
+    }
+    o.push_str("];\n");
+    o
 }
 
 /// `pub static LANGS: &[Lang]`: every `locales/*.toml`, English first. Each language's tables

@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 /// Matches the font-file limit: corrupted metadata must not request an unbounded allocation.
 const MAX_UNPACKED_FONT_BYTES: usize = 256 * 1024 * 1024;
 
-/// One embedded zlib stream, decoded at most once; invalid streams stay unavailable.
+/// One embedded Brotli stream, decoded at most once; invalid streams stay unavailable.
 pub(crate) struct PackedFont {
     bytes: &'static [u8],
     unpacked_len: usize,
@@ -34,6 +34,7 @@ impl PackedFont {
 
 /// Decode exactly the declared size, refusing malformed, incomplete or trailing data.
 pub(crate) fn unpack(bytes: &[u8], unpacked_len: usize) -> Option<Vec<u8>> {
+    use brotli_decompressor::{BrotliDecompressStream, BrotliResult, BrotliState, StandardAlloc};
     if unpacked_len == 0 || unpacked_len > MAX_UNPACKED_FONT_BYTES {
         return None;
     }
@@ -41,39 +42,41 @@ pub(crate) fn unpack(bytes: &[u8], unpacked_len: usize) -> Option<Vec<u8>> {
     let mut decoded = Vec::new();
     decoded.try_reserve_exact(unpacked_len).ok()?;
     decoded.resize(unpacked_len, 0);
-    let mut decoder = flate2::Decompress::new(true);
-    let status = decoder.decompress(bytes, &mut decoded, flate2::FlushDecompress::Finish).ok()?;
-    (status == flate2::Status::StreamEnd && decoder.total_out() == unpacked_len as u64 && decoder.total_in() == bytes.len() as u64).then_some(decoded)
+    let mut state = BrotliState::new(StandardAlloc::default(), StandardAlloc::default(), StandardAlloc::default());
+    let (mut available_in, mut read, mut available_out, mut written, mut total) = (bytes.len(), 0, unpacked_len, 0, 0);
+    let result = BrotliDecompressStream(&mut available_in, &mut read, bytes, &mut available_out, &mut written, &mut decoded, &mut total, &mut state);
+    (matches!(result, BrotliResult::ResultSuccess) && written == unpacked_len && read == bytes.len()).then_some(decoded)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write as _;
 
-    // A zlib stream of the synthetic bytes "font"; no font asset is needed by these tests.
-    const PACKED: &[u8] = &[120, 218, 75, 203, 207, 43, 1, 0, 4, 57, 1, 184];
+    // A Brotli stream of the synthetic bytes "font"; no font asset is needed by these tests.
+    const PACKED: &[u8] = &[143, 1, 128, 102, 111, 110, 116, 3];
+
+    fn pack(bytes: &[u8]) -> Vec<u8> {
+        let params = brotli::enc::BrotliEncoderParams { quality: 11, ..Default::default() };
+        let mut packed = Vec::new();
+        brotli::BrotliCompress(&mut &bytes[..], &mut packed, &params).unwrap();
+        packed
+    }
 
     /// Binary font data survives compression without losing any byte values.
     #[test]
     fn compressed_bytes_round_trip_exactly() {
         let original = b"synthetic font bytes\0\xff\x80\0synthetic font bytes";
-        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
-        encoder.write_all(original).unwrap();
-        let packed = encoder.finish().unwrap();
+        let packed = pack(original);
         assert_eq!(unpack(&packed, original.len()).unwrap(), original);
     }
 
-    /// Invalid checksums, unfinished streams and appended data never become usable font bytes.
+    /// Damaged streams, unfinished streams and appended data never become usable font bytes.
     #[test]
     fn corrupt_truncated_and_trailing_streams_are_refused() {
-        assert!(unpack(b"not a zlib stream", 4).is_none());
+        assert!(unpack(b"not a brotli stream", 4).is_none());
         for end in 0..PACKED.len() {
             assert!(unpack(&PACKED[..end], 4).is_none(), "truncated at byte {end}");
         }
-        let mut corrupt = PACKED.to_vec();
-        corrupt[11] ^= 1;
-        assert!(unpack(&corrupt, 4).is_none(), "checksum mismatch");
         let mut trailing = PACKED.to_vec();
         trailing.push(0);
         assert!(unpack(&trailing, 4).is_none(), "trailing bytes");

@@ -2953,11 +2953,12 @@ dependencies = [
 name = "figcraft-text"
 version = "0.18.1"
 dependencies = [
+ "brotli",
+ "brotli-decompressor 6.3.2",
  "core-text",
  "craft-font-catalog",
  "figcraft-doc",
  "figcraft-geom",
- "flate2",
  "harfrust 0.13.3",
  "icu_segmenter",
  "log",
@@ -2985,6 +2986,7 @@ dependencies = [
  "craft-window",
  "egui",
  "egui_extras",
+ "epaint_default_fonts",
  "figcraft-color",
  "figcraft-doc",
  "figcraft-engine",
