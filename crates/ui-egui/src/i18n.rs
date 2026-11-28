@@ -84,13 +84,7 @@ impl Lang {
 /// rows (see build.rs `table`). The text lives as long as the program, like the baked-in strings
 /// it replaces.
 fn unpack(packed: &[u8], len: usize) -> Option<Tables> {
-    use std::io::Read as _;
-    let mut raw = Vec::with_capacity(len);
-    // One byte past `len` tells a declared size that is too small from an exact one.
-    brotli_decompressor::Decompressor::new(packed, 4096).take(len as u64 + 1).read_to_end(&mut raw).ok()?;
-    if raw.len() != len {
-        return None;
-    }
+    let raw = crate::packed::unpack(packed, len)?;
     let raw: &'static [u8] = Vec::leak(raw);
     let mut at = 0;
     let mut tables = [Vec::new(), Vec::new(), Vec::new()];

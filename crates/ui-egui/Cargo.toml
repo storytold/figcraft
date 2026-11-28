@@ -44,6 +44,7 @@ brotli = { workspace = true }
 toml = "1"
 
 [dev-dependencies]
+brotli = { workspace = true }
 wat = { workspace = true }
 # Keep the test font features explicit; production uses the same bundled fallback faces.
 # Dependency dev-features do not propagate into app release builds.
