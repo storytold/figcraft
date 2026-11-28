@@ -351,7 +351,7 @@ fn tracks(cells: impl Iterator<Item = (f64, Option<f64>)>, extent: Option<f64>) 
     }
     let last = *boundaries.last()?;
     let previous = boundaries.len().checked_sub(2).map(|i| last - boundaries[i]);
-    let end = [far, extent, previous.map(|w| last + w)].into_iter().flatten().find(|end| *end > last + TRACK_SNAP)?;
+    let end = [far, extent, previous.map(|w| last + w)].into_iter().flatten().find(|end| *end > last)?;
     boundaries.push(end);
     Some(boundaries)
 }

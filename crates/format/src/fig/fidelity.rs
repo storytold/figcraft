@@ -372,9 +372,18 @@ fn close(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// Layers under the document's pages.
+/// Layers reachable under the document's pages (matching what `compare_documents` scores).
 fn layer_count(doc: &Document) -> usize {
-    doc.nodes().filter(|n| !n.is_page()).count()
+    let mut count = 0;
+    let mut stack: Vec<NodeId> = doc.pages.clone();
+    while let Some(id) = stack.pop() {
+        let Some(node) = doc.node(id) else { continue };
+        if !node.is_page() {
+            count += 1;
+        }
+        stack.extend(node.children.iter().copied());
+    }
+    count
 }
 
 fn same_kind(a: &NodeKind, b: &NodeKind) -> bool {
