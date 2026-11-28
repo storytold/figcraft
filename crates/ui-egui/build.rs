@@ -33,7 +33,7 @@ fn main() {
 }
 
 /// `pub static LANGS: &[Lang]`: every `locales/*.toml`, English first. Each language's tables
-/// (sorted by key) are serialized and zlib-compressed into OUT_DIR, and `i18n` unpacks a language
+/// (sorted by key) are serialized and Brotli-compressed into OUT_DIR, and `i18n` unpacks a language
 /// only when the UI first looks a string up in it: the ~65,000 rows of 27 languages would
 /// otherwise be several megabytes of the browser build, nearly all of it never read.
 fn locales() -> String {
@@ -60,11 +60,12 @@ fn locales() -> String {
         for name in ["ui", "commands", "menu"] {
             table(&mut raw, path, t.get(name));
         }
-        let packed_path = out_dir.join(format!("locale-{code}.zlib"));
+        let packed_path = out_dir.join(format!("locale-{code}.br"));
         let packed = {
-            use std::io::Write as _;
-            let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
-            e.write_all(&raw).and_then(|()| e.finish())
+            // Brotli's best setting packs the catalogs about a sixth smaller than zlib's (#2720).
+            let params = brotli::enc::BrotliEncoderParams { quality: 11, lgwin: 24, ..Default::default() };
+            let mut out = Vec::new();
+            brotli::BrotliCompress(&mut raw.as_slice(), &mut out, &params).map(|_| out)
         };
         let written = packed.map_err(|e| e.to_string()).and_then(|p| std::fs::write(&packed_path, p).map_err(|e| e.to_string()));
         if let Err(e) = written {

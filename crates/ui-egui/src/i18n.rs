@@ -39,7 +39,7 @@ pub struct Lang {
     /// Index into [`LANGS`] of the catalog a regional one overlays ("es" under "es-419": it lists
     /// only what differs), else 0 (English).
     pub parent: usize,
-    /// The zlib-compressed tables (build.rs `table` writes the layout [`unpack`] reads).
+    /// The Brotli-compressed tables (build.rs `table` writes the layout [`unpack`] reads).
     packed: &'static [u8],
     unpacked_len: usize,
     tables: OnceLock<Tables>,
@@ -80,13 +80,15 @@ impl Lang {
     }
 }
 
-/// Decode a packed catalog: exactly `len` bytes of zlib output, then three tables of rows (see
-/// build.rs `table`). The text lives as long as the program, like the baked-in strings it replaces.
+/// Decode a packed catalog: a whole Brotli stream of exactly `len` bytes, then three tables of
+/// rows (see build.rs `table`). The text lives as long as the program, like the baked-in strings
+/// it replaces.
 fn unpack(packed: &[u8], len: usize) -> Option<Tables> {
-    let mut raw = vec![0; len];
-    let mut z = flate2::Decompress::new(true);
-    let status = z.decompress(packed, &mut raw, flate2::FlushDecompress::Finish).ok()?;
-    if status != flate2::Status::StreamEnd || z.total_out() != len as u64 {
+    use std::io::Read as _;
+    let mut raw = Vec::with_capacity(len);
+    // One byte past `len` tells a declared size that is too small from an exact one.
+    brotli_decompressor::Decompressor::new(packed, 4096).take(len as u64 + 1).read_to_end(&mut raw).ok()?;
+    if raw.len() != len {
         return None;
     }
     let raw: &'static [u8] = Vec::leak(raw);
