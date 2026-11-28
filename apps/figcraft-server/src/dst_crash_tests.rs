@@ -403,9 +403,8 @@ impl Rig {
             self.reconnect(i);
         }
         self.deliver();
-        let start = self.server.seq();
         for _ in 0..1_000 {
-            if self.server.seq() > start {
+            if self.server.seq() > self.durable.0 {
                 return;
             }
             let i = self.rng.below(CLIENTS);
