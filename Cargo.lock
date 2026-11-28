@@ -2981,6 +2981,7 @@ dependencies = [
  "figcraft-pathops",
  "figcraft-render",
  "figcraft-text",
+ "flate2",
  "image",
  "log",
  "serde",
