@@ -21,9 +21,11 @@ pub mod dtcg;
 pub mod fig;
 pub mod jpeg;
 pub mod library;
+#[cfg_attr(target_arch = "wasm32", path = "penpot_web.rs")]
 pub mod penpot;
 pub mod raw;
 pub mod rest;
+#[cfg_attr(target_arch = "wasm32", path = "sketch_web.rs")]
 pub mod sketch;
 pub mod thumbnail;
 
@@ -180,10 +182,39 @@ fn stored_dimensions(bytes: &[u8]) -> Result<(u32, u32), craft_image_codecs::Cod
 /// file is developed first and the document keeps the developed picture (see [`raw`]).
 pub fn add_image(doc: &mut Document, bytes: Vec<u8>) -> Result<(String, u32, u32), FormatError> {
     let bytes = developed_if_raw(bytes)?;
+    if let Some(format) = desktop_image_format(&bytes) {
+        return Err(FormatError::Corrupt(format!("{} images require the desktop app; convert to PNG, JPEG or WebP for the browser", format.name())));
+    }
     let (w, h) = stored_dimensions(&bytes).map_err(|e| FormatError::Corrupt(format!("unsupported image: {e}")))?;
     let hash = image_hash(&bytes);
     doc.images.insert(hash.clone(), ImageData { bytes: Arc::new(bytes), width: w, height: h });
     Ok((hash, w, h))
+}
+
+/// Less-common codecs omitted from the browser package; desktop keeps the full codec set.
+fn desktop_image_format(bytes: &[u8]) -> Option<craft_image_codecs::Format> {
+    use craft_image_codecs::Format;
+    if !cfg!(target_arch = "wasm32") {
+        return None;
+    }
+    craft_image_codecs::detect(bytes).filter(|format| {
+        matches!(
+            format,
+            Format::Dds
+                | Format::Dicom
+                | Format::Dpx
+                | Format::Cineon
+                | Format::OpenExr
+                | Format::Fits
+                | Format::Iff
+                | Format::Jp2
+                | Format::JpegLs
+                | Format::Pnm
+                | Format::Tga
+                | Format::Tiff
+                | Format::Xpm
+        )
+    })
 }
 
 /// `bytes`, or the picture developed from them when they are a camera raw file. Camera makers
@@ -746,6 +777,10 @@ fn report_lost_images(
     issues.extend(lost);
     if more > 0 {
         issues.push(format!("{more} more images couldn't be loaded"));
+    }
+    let desktop_formats: BTreeSet<_> = images.values().filter_map(|image| desktop_image_format(&image.bytes)).map(|format| format.name()).collect();
+    for format in desktop_formats {
+        issues.push(format!("{format} images require the desktop app to display; their original data is preserved when saving"));
     }
 }
 

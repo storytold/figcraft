@@ -79,7 +79,7 @@ craft-fig = { git = "https://github.com/storytold/craft-libs", rev = "eec1a82b58
 craft-figcraft-format = { git = "https://github.com/storytold/craft-libs", rev = "eec1a82b58a45dfb682325f7619e063d8e3e113b" }
 craft-figma-rest = { git = "https://github.com/storytold/craft-libs", rev = "eec1a82b58a45dfb682325f7619e063d8e3e113b" }
 craft-jpeg = { git = "https://github.com/storytold/craft-libs", rev = "eec1a82b58a45dfb682325f7619e063d8e3e113b" }
-craft-image-codecs = { git = "https://github.com/storytold/craft-libs", rev = "eec1a82b58a45dfb682325f7619e063d8e3e113b" }
+craft-image-codecs = { git = "https://github.com/storytold/craft-libs", rev = "eec1a82b58a45dfb682325f7619e063d8e3e113b", default-features = false, features = ["webp"] }
 # Camera raw files (craft-libs): the container decoders, and the shared develop stages that turn
 # sensor data into a picture (demosaic, white balance, colour matrices, tone).
 craft-raw = { git = "https://github.com/storytold/craft-libs", rev = "eec1a82b58a45dfb682325f7619e063d8e3e113b" }
