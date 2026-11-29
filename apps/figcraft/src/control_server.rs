@@ -279,7 +279,7 @@ impl Drop for Held<'_> {
     }
 }
 
-/// What [`read_line`] read.
+/// What [`read_line_by`] read.
 enum Line<'a> {
     End,
     /// A line, its newline included if it had one; longer than [`MAX_LINE`] when it was too long.
@@ -288,14 +288,15 @@ enum Line<'a> {
     Busy,
 }
 
-/// Read a line of at most [`MAX_LINE`] bytes plus its newline into `line`, taking its bytes from
-/// `budget` as they arrive.
+/// [`read_line_by`] with no deadline (the tests).
+#[cfg(test)]
 fn read_line<'a>(reader: &mut impl BufRead, line: &mut Vec<u8>, budget: &'a AtomicUsize) -> std::io::Result<Line<'a>> {
     read_line_by(reader, line, budget, None)
 }
 
-/// [`read_line`], ending at `deadline` (an instant, and the socket whose read timeout counts down
-/// to it) however the line arrives: a client trickling bytes can't stretch it past the deadline.
+/// Read a line of at most [`MAX_LINE`] bytes plus its newline into `line`, taking its bytes from
+/// `budget` as they arrive. With a `deadline` (an instant, and the socket whose read timeout counts
+/// down to it) it ends then however the line arrives: a client trickling bytes can't stretch it.
 fn read_line_by<'a>(
     reader: &mut impl BufRead,
     line: &mut Vec<u8>,
