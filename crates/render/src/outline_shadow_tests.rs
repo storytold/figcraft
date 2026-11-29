@@ -130,6 +130,27 @@ fn a_layer_with_only_an_outline_shadow_holds_no_layer() {
     assert!(held(&faded) >= held(&card(false)) + view_bytes, "a faded card has a layer");
 }
 
+/// A chamfered corner cuts off more than a round one: a view in the cut-off corner is not hidden
+/// by the layer, and its shadow shows there.
+#[test]
+fn a_shadow_shows_in_a_corner_a_chamfer_cuts_off() {
+    let mut d = figcraft_doc::Document::new("chamfer");
+    let page = d.first_page().unwrap();
+    let id = d.create(page, figcraft_doc::NodeKind::Rectangle, "Plate", 0.0, 0.0, 1000.0, 1000.0).unwrap();
+    let n = d.get_mut(id).unwrap();
+    n.fills = vec![Paint::solid(Color::WHITE)];
+    n.corners.radii = [100.0; 4];
+    n.corners.style = figcraft_geom::CornerStyle::Chamfer;
+    n.effects.push(figcraft_doc::Effect {
+        kind: EffectKind::DropShadow(Shadow { color: Color::BLACK, offset: (-50.0, -50.0), radius: 0.0, ..Shadow::default() }),
+        visible: true,
+    });
+    // Between the round corner's arc and the chamfer: outside the plate, under its shadow.
+    let v = View { origin: (30.0, 30.0), scale: 1.0, width: 10, height: 10 };
+    let pix = render_view_single(&d, page, &v, &white()).unwrap();
+    assert!(darkest(&pix) < 10, "the shadow shows: darkest {}", darkest(&pix));
+}
+
 #[test]
 fn layers_that_are_not_their_outline_cast_from_their_pixels() {
     let caster = |f: fn(&mut Card) -> NodeId| {

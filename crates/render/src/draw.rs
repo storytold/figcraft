@@ -711,7 +711,19 @@ fn shadows_only(n: &Node) -> bool {
 /// [`shadow::outline_caster`]) show nowhere on a `size` pixmap it is drawn onto at `xf`: a
 /// box with a fill that takes in the whole pixmap (close up, a band or patch inside a card).
 fn shadows_hidden(n: &Node, xf: Affine, size: (u32, u32)) -> bool {
-    (n.kind.is_frame_like() || matches!(n.kind, NodeKind::Rectangle)) && n.fills.iter().any(|f| f.visible) && clip_covers(n, xf, size)
+    // Round corners only: `clip_covers` takes a corner for an arc, and a chamfered or concave
+    // one cuts off more.
+    (n.kind.is_frame_like() || matches!(n.kind, NodeKind::Rectangle))
+        && n.corners.style.is_round()
+        && n.fills.iter().any(|f| f.visible)
+        && clip_covers(n, xf, size)
+}
+
+/// The outlines the drop shadows of `n` are cast from in a render (`lod`: one that draws small
+/// layers as stand-ins, [`Ctx::lod`]), or `None` when they come from the layer's pixels. The
+/// retained renderer asks too: what an edit inside `n` redraws depends on it.
+pub(crate) fn outline_cast(doc: &Document, n: &Node, lod: bool) -> Option<Vec<shadow::Outline>> {
+    if lod || backdrop::has_effects(n) { None } else { shadow::outline_caster(doc, n) }
 }
 
 fn needs_layer(n: &Node) -> bool {
@@ -833,7 +845,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     // above or left of the pixmap came out short by the margin (a band missing at its far edge).
     // Drop shadows cast from the layer's outline need none of its pixels: the layer then ends
     // where the pixmap does (plus what its other effects read), however far the shadows reach.
-    let cast_outline = if ctx.lod || backdrop::has_effects(n) { None } else { shadow::outline_caster(ctx.doc, n) };
+    let cast_outline = outline_cast(ctx.doc, n, ctx.lod);
     if let Some(outlines) = &cast_outline
         && shadows_only(n)
     {
