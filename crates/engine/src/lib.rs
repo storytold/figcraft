@@ -539,6 +539,8 @@ mod placed_image_size_tests;
 #[cfg(test)]
 mod playground_tests;
 #[cfg(test)]
+mod plugin_clock_tests;
+#[cfg(test)]
 mod plugin_data_tests;
 #[cfg(test)]
 mod plugin_directory_tests;

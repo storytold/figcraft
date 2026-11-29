@@ -7,7 +7,8 @@ permissions its manifest asks for, and nothing more.
 
 - **Sandboxed.** Plugins run in [wasmi](https://github.com/wasmi-labs/wasmi), a pure-Rust
   WebAssembly interpreter (no JIT), in the desktop app and in the browser build alike. There is no
-  WASI: no file system, network, clock or randomness. A run has an instruction budget (fuel) and a
+  WASI: no file system, network, clock or randomness (since API 7 the host hands each call its
+  time instead, see below). A run has an instruction budget (fuel) and a
   memory cap, so an endless loop or a runaway allocation fails that run, not the app.
 - **One undo step.** Everything a run does is one step in the undo history, named after the plugin;
   so is everything one callback from its panel does. When a run or a callback fails (the plugin
@@ -351,6 +352,16 @@ widget's id and state:
 {"api": 5, "command": "widget", "params": {}, "selection": [], "event": {"control": "set", "value": null}, "values": {"count": 42}, "widget": {"id": 12, "state": {"count": 2}}}
 ```
 
+With API 7, every call's input also has the time FigCraft made the call, `nowMs` (Unix
+milliseconds, UTC), and the user's offset from UTC at that time, `utcOffsetMin` (minutes east:
+`-180` in Brasília, `540` in Tokyo), so a plugin can show a local date. The sandbox still has no
+clock: within a call the time doesn't move, and a widget that draws it is no longer the same for
+the same state and click.
+
+```json
+{"api": 7, "command": "grid", "params": {}, "selection": [], "nowMs": 1795948800000, "utcOffsetMin": 540}
+```
+
 It returns `0` for success; anything else fails the run (and rolls it back), with the text passed
 to `set_output` as the error message.
 
@@ -538,7 +549,7 @@ inserted or clicked, and `render_widget(&json!({"state": ..., "root": ...}))` to
 `"api": 4`, `input.widget` also has `field` or `menu` and the `value` that came with it, and the
 description may have fields and a `menu`; with `"permissions": {"saveFile": true}` too,
 `save_file(name, mime, &bytes)` offers a file; FigCraft asks the user where it goes and the plugin
-never learns a path. Outside
+never learns a path. With `"api": 7`, `input.now_ms` and `input.utc_offset_min`. Outside
 WebAssembly every host call fails, so the plugin's own logic can be unit-tested with `cargo test`.
 
 Any language that compiles to WebAssembly works the same way: export `memory` and `figcraft_run`,
