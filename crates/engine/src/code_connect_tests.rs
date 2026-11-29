@@ -7,12 +7,12 @@ use crate::{EngineError, Session};
 use figcraft_doc::*;
 use serde_json::{Value, json};
 
-fn code(s: &mut Session, id: NodeId, lang: &str) -> String {
+pub(crate) fn code(s: &mut Session, id: NodeId, lang: &str) -> String {
     ex(s, "inspect.code", json!({"id": id, "language": lang}))["code"].as_str().unwrap_or_default().to_string()
 }
 
 /// A "Card" component with a "Title" text property and a "Show dot" boolean property.
-fn card(s: &mut Session) -> NodeId {
+pub(crate) fn card(s: &mut Session) -> NodeId {
     let f = idv(&ex(s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 100, "name": "Card"})));
     let title = idv(&ex(s, "text.create", json!({"text": "Hello", "x": 10, "y": 10, "parent": f, "props": {"name": "Title"}})));
     let dot = idv(&ex(s, "shape.ellipse", json!({"x": 170, "y": 10, "width": 20, "height": 20, "parent": f, "props": {"name": "Dot"}})));

@@ -45,15 +45,14 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![spec!(
         "inspect.code",
         "Code for layer",
-        "{id?, language?: css|html|react|leptos|vue|tailwind|swiftui|compose|arkui|flutter|uno (default css; html, react, leptos and vue are the whole layer tree; components take their properties as parameters, instances pass their values; a component connected to code (codeConnect.set) gives its import and snippet instead; tailwind is React with Tailwind CSS v4 utilities for pages: fluid auto layout boxes, instances inlined with their overrides, bound variables as theme utilities), mobile? (tailwind: a mobile frame with the same layer names; the code is mobile first with the desktop layer's classes behind lg:), unit?: px|rem (CSS, HTML, React, Leptos and Vue; default px), rootFontSize? (rem: pixels per rem, default 16)} → {code, language, connected}",
+        "{id?, language?: css|html|react|leptos|vue|tailwind|swiftui|compose|arkui|flutter|uno|raw (default css; raw is a component's code connect template as written, other layers HTML; html, react, leptos and vue are the whole layer tree; components take their properties as parameters, instances pass their values; a component connected to code (codeConnect.set) gives its import and snippet instead; tailwind is React with Tailwind CSS v4 utilities for pages: fluid auto layout boxes, instances inlined with their overrides, bound variables as theme utilities), mobile? (tailwind: a mobile frame with the same layer names; the code is mobile first with the desktop layer's classes behind lg:), unit?: px|rem (CSS, HTML, React, Leptos and Vue; default px), rootFontSize? (rem: pixels per rem, default 16)} → {code, language, connected}",
         false,
         |s, p| {
             let cmd = "inspect.code";
             let id = targets(s, p).first().copied().ok_or_else(|| bad(cmd, "select a layer"))?;
             let lang = match string(p, "language") {
-                Some(l) => {
-                    CodeLang::from_id(&l).ok_or_else(|| bad(cmd, "language: css|html|react|leptos|vue|tailwind|swiftui|compose|arkui|flutter|uno"))?
-                }
+                Some(l) => CodeLang::from_id(&l)
+                    .ok_or_else(|| bad(cmd, "language: css|html|react|leptos|vue|tailwind|swiftui|compose|arkui|flutter|uno|raw"))?,
                 None => CodeLang::Css,
             };
             let rem = match string(p, "unit").map(|u| u.to_ascii_lowercase()).as_deref() {
@@ -109,10 +108,13 @@ pub enum CodeLang {
     Flutter,
     /// Uno Platform C# Markup (.NET): a fluent C# expression tree of WinUI elements.
     Uno,
+    /// A code connect template written out as is (Blade, Django, ERB, Twig…): no import line and
+    /// no escaping. A layer not connected in it is HTML + CSS.
+    Raw,
 }
 
 impl CodeLang {
-    pub const ALL: [CodeLang; 11] = [
+    pub const ALL: [CodeLang; 12] = [
         CodeLang::Css,
         CodeLang::Html,
         CodeLang::React,
@@ -124,6 +126,7 @@ impl CodeLang {
         CodeLang::ArkUi,
         CodeLang::Flutter,
         CodeLang::Uno,
+        CodeLang::Raw,
     ];
     pub fn id(self) -> &'static str {
         match self {
@@ -138,6 +141,7 @@ impl CodeLang {
             CodeLang::ArkUi => "arkui",
             CodeLang::Flutter => "flutter",
             CodeLang::Uno => "uno",
+            CodeLang::Raw => "raw",
         }
     }
     pub fn label(self) -> &'static str {
@@ -153,6 +157,7 @@ impl CodeLang {
             CodeLang::ArkUi => "ArkUI",
             CodeLang::Flutter => "Flutter",
             CodeLang::Uno => "Uno C# Markup",
+            CodeLang::Raw => "Raw template",
         }
     }
     /// Languages whose lengths are CSS pixels that can be shown in rem (not Tailwind: its lengths
@@ -295,6 +300,9 @@ pub fn code_for(doc: &Document, id: NodeId, lang: CodeLang) -> String {
     match lang {
         CodeLang::Css => css(doc, id),
         CodeLang::Html => html(doc, id),
+        CodeLang::Raw => crate::code_connect::link(doc, id, lang)
+            .and_then(|l| crate::code_connect::connected_code(doc, id, lang, l))
+            .unwrap_or_else(|| html(doc, id)),
         CodeLang::Tailwind => crate::tailwind::code(doc, id, None),
         CodeLang::React
         | CodeLang::Leptos

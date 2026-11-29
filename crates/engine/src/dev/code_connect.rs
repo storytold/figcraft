@@ -43,7 +43,17 @@ const MAX_WARNINGS: usize = 50;
 /// The languages a component can be connected in.
 pub fn language(s: &str) -> Option<CodeLang> {
     CodeLang::from_id(s).filter(|l| {
-        matches!(l, CodeLang::React | CodeLang::Leptos | CodeLang::Vue | CodeLang::SwiftUi | CodeLang::Compose | CodeLang::ArkUi | CodeLang::Flutter)
+        matches!(
+            l,
+            CodeLang::React
+                | CodeLang::Leptos
+                | CodeLang::Vue
+                | CodeLang::SwiftUi
+                | CodeLang::Compose
+                | CodeLang::ArkUi
+                | CodeLang::Flutter
+                | CodeLang::Raw
+        )
     })
 }
 
@@ -281,7 +291,14 @@ fn expr(doc: &Document, c: &Component, p: &Param, v: &Value, lang: CodeLang) -> 
         (Some(l), CodeLang::SwiftUi) => format!("{}()", l.name),
         (Some(l), CodeLang::ArkUi) => format!("() => {{ {}() }}", l.name),
         (Some(l), CodeLang::Flutter) => format!("{}()", l.name),
+        (Some(l), CodeLang::Raw) => l.name.clone(),
         (Some(l), _) => format!("{{ {}() }}", l.name),
+        // A raw template takes the value as text: no quotes or escapes.
+        (None, CodeLang::Raw) => match v {
+            Value::String(s) => s.clone(),
+            Value::Null => String::new(),
+            v => v.to_string(),
+        },
         (None, _) => value_expr(doc, c, p, v, lang),
     }
 }
@@ -478,6 +495,7 @@ fn default_template(c: &Component, lang: CodeLang, name: &str) -> String {
         CodeLang::Vue => format!("<{name}{} />", params.iter().map(|p| format!(" :{p}={{{p}}}")).collect::<String>()),
         CodeLang::SwiftUi | CodeLang::Flutter => format!("{name}({})", params.iter().map(|p| format!("{p}: {{{p}}}")).collect::<Vec<_>>().join(", ")),
         CodeLang::ArkUi => format!("{name}({{ {} }})", params.iter().map(|p| format!("{p}: {{{p}}}")).collect::<Vec<_>>().join(", ")),
+        CodeLang::Raw => format!("<{name}{} />", params.iter().map(|p| format!(" {p}=\"{{{p}}}\"")).collect::<String>()),
         _ => format!("{name}({})", params.iter().map(|p| format!("{p} = {{{p}}}")).collect::<Vec<_>>().join(", ")),
     }
 }
@@ -508,6 +526,7 @@ pub fn check(c: &Component, link: &CodeLink, lang: CodeLang) -> std::result::Res
         CodeLang::Leptos => path.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == ':'),
         CodeLang::Vue => path.chars().all(|ch| ch.is_ascii_alphanumeric() || "_./@-".contains(ch)),
         CodeLang::Flutter => path.chars().all(|ch| ch.is_ascii_alphanumeric() || "_./:-".contains(ch)),
+        CodeLang::Raw => path.is_empty(),
         _ => path.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.'),
     };
     if path.chars().count() > MAX_IMPORT || !path_ok {
@@ -516,6 +535,7 @@ pub fn check(c: &Component, link: &CodeLink, lang: CodeLang) -> std::result::Res
             CodeLang::ArkUi => format!("importPath: a module path without quotes, up to {MAX_IMPORT} characters"),
             CodeLang::Leptos => format!("importPath: a Rust module path (letters, digits, _ and ::), up to {MAX_IMPORT} characters"),
             CodeLang::Vue => format!("importPath: a module path (letters, digits, _ . / @ and -), up to {MAX_IMPORT} characters"),
+            CodeLang::Raw => "importPath: a raw template has no import line; leave it empty".into(),
             CodeLang::Flutter => {
                 format!("importPath: a Dart import (package:acme/card.dart; letters, digits, _ . / : and -), up to {MAX_IMPORT} characters")
             }
@@ -568,7 +588,7 @@ fn text(cmd: &str, p: &Value, key: &str) -> Result<Option<String>> {
 /// The `language` parameter (default React).
 fn lang_param(cmd: &str, p: &Value) -> Result<CodeLang> {
     match text(cmd, p, "language")? {
-        Some(l) => language(&l).ok_or_else(|| bad(cmd, "language: react|leptos|vue|swiftui|compose|arkui|flutter")),
+        Some(l) => language(&l).ok_or_else(|| bad(cmd, "language: react|leptos|vue|swiftui|compose|arkui|flutter|raw")),
         None => Ok(CodeLang::React),
     }
 }
@@ -689,7 +709,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "codeConnect.set",
             "Connect to code",
-            "{id? (component, set or instance; default the selection), language?: react|leptos|vue|swiftui|compose|arkui|flutter (default react), importPath?, name? (default the generated name), template? (default a call passing every property), source? (the file, relative to the code repository), values? ({property: {design value: code value}}), notes?}  links the component (its set, for a variant) to its code component; fields left out keep their current value. Placeholders: {property} (its name or parameter name) and {property ? \"a\" : \"b\"}; other {…} stay as written  → {component, language, code (the snippet for the layer), unknown (placeholder names that aren't properties)}",
+            "{id? (component, set or instance; default the selection), language?: react|leptos|vue|swiftui|compose|arkui|flutter|raw (default react; raw: the template as written, no import line or escaping), importPath? (not for raw), name? (default the generated name), template? (default a call passing every property), source? (the file, relative to the code repository), values? ({property: {design value: code value}}), notes?}  links the component (its set, for a variant) to its code component; fields left out keep their current value. Placeholders: {property} (its name or parameter name) and {property ? \"a\" : \"b\"}; other {…} stay as written  → {component, language, code (the snippet for the layer), unknown (placeholder names that aren't properties)}",
             true,
             |s, p| {
                 let cmd = "codeConnect.set";
@@ -835,7 +855,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             (field("component"), field("language").and_then(language), field("name"), e.get("template").and_then(Value::as_str))
         else {
             warnings.push(format!(
-                "link {}: needs component, language (react|leptos|vue|swiftui|compose|arkui|flutter), name and template strings",
+                "link {}: needs component, language (react|leptos|vue|swiftui|compose|arkui|flutter|raw), name and template strings",
                 i + 1
             ));
             continue;
