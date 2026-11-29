@@ -45,7 +45,7 @@ pub(crate) fn outline(net: &VectorNetwork, props: &StrokeProps, align: StrokeAli
             .zip(&uses)
             .filter(|(s, u)| {
                 let place = match **u {
-                    0 if middle(net, s).is_some_and(&filled) => Place::Within,
+                    0 if middle(net, s).is_some_and(filled) => Place::Within,
                     0 => Place::Beyond,
                     u if u % 2 == 1 => Place::Edge,
                     _ => Place::Within,
