@@ -245,7 +245,10 @@ fn a_partial_import_survives_cancelling_or_failing_the_higher_limits_retry() {
     for label in ["Keep partial import", "Retry with higher limits"] {
         assert!(tree.nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some(label)));
     }
-    assert_eq!(crate::a11y::focused_name(&u.ctx), "Keep partial import");
+    assert!(
+        tree.nodes.iter().any(|(id, node)| *id == tree.focus && node.label() == Some("Keep partial import")),
+        "the safe action receives keyboard focus"
+    );
     assert!(u.app.ui.pending_opens.is_empty());
     u.frame(key(egui::Key::Escape));
     assert!(u.app.ui.fig_import_retry.is_none());

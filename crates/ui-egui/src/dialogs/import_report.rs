@@ -235,6 +235,7 @@ pub(crate) fn show_retry(app: &mut FigApp, ctx: &egui::Context) {
             if first_frame && ui.is_visible() {
                 retry.previous_focus = Some(previous_focus);
                 cancel.request_focus();
+                crate::a11y::named_button(&cancel, keep_or_cancel);
             }
             let proceed = crate::widgets::button(ui, tr("Retry with higher limits"), true, true);
             for button in [&cancel, &proceed] {
