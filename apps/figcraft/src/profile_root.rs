@@ -242,6 +242,19 @@ mod tests {
     }
 
     #[test]
+    fn a_leftover_write_probe_does_not_block_a_writable_profile() {
+        let tmp = TempDir::new("leftover-probe");
+        let spec = spec_with(|_| None);
+        let profile = validate_and_prepare_root(&tmp.0.join("profile"), &spec).unwrap();
+        let previous = profile.join("nightly-write-probe");
+        std::fs::write(&previous, b"left by a previous run").unwrap();
+        assert_eq!(validate_and_prepare_root(&profile, &spec).unwrap(), profile);
+        assert_eq!(validate_and_prepare_root(&profile, &spec).unwrap(), profile);
+        assert_eq!(std::fs::read(&previous).unwrap(), b"left by a previous run");
+        assert_eq!(std::fs::read_dir(&profile).unwrap().count(), 1);
+    }
+
+    #[test]
     fn nightly_profile_reopens_with_saved_preferences_and_session_state() {
         use std::sync::{Arc, Mutex};
 
