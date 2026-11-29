@@ -56,6 +56,8 @@ impl FigApp {
             applied_acks: Vec::new(),
             applied_input: None,
             control_input_queued: false,
+            control_input_roots: None,
+            applied_roots: None,
             applied_frame: None,
             clock: FrameClock::default(),
             capture: crate::control::CaptureState::default(),

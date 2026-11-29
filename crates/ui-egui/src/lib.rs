@@ -41,6 +41,8 @@ pub mod widgets;
 pub mod windows;
 
 #[cfg(test)]
+mod agent_roots_tests;
+#[cfg(test)]
 mod board_connect_tests;
 #[cfg(test)]
 mod board_line_tests;
@@ -897,6 +899,11 @@ pub struct FigApp {
     /// `handle("ui.input")` queued raw events whose acknowledgement waits for the applied pass
     /// (controller-only input is applied at once and needs no fence).
     pub(crate) control_input_queued: bool,
+    /// The roots of the agent request whose `ui.input` batch is queued (#2740), for the window
+    /// drawing now (each window's pane keeps its own, as with `control_input_doc`).
+    pub(crate) control_input_roots: Option<Arc<figcraft_engine::file_access::Roots>>,
+    /// Those roots while a frame applies the batch ([`windows::guard`] confines it to them).
+    pub(crate) applied_roots: Option<Arc<figcraft_engine::file_access::Roots>>,
     /// The viewport whose batch this frame took into its raw input (`applied_input`/`applied_acks`).
     pub(crate) applied_frame: Option<egui::ViewportId>,
     /// Monotonic time for background work and capture deadlines.
