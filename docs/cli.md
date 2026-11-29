@@ -312,12 +312,16 @@ machines.
 
 ### `mcp [--attach PORT] [--automation-read-root DIR]… [--automation-write-root DIR]… [--automation-allow-server URL]…`
 
-Serve MCP on stdio: headless by default, or attached to a running app started with
-`figcraft --control PORT`. See [mcp.md](mcp.md). The automation roots (each repeatable; existing
+Serve MCP on stdio. While the ArtCraft Launcher's AI agents switch names FigCraft, each call goes to
+the open FigCraft window (started when closed) and otherwise to a session without a window, which
+uses the automation roots or else the agent folders (only the first write root is used there).
+Without the switch, or with `--headless`, it runs headless. `--attach` drives a running app started
+with `figcraft --control PORT`, reading that port's token file. See [mcp.md](mcp.md). The automation roots (each repeatable; existing
 folders) confine the files the agent's calls read (inside a read or write root) and write (inside a
 write root); everything else is refused ([mcp.md › Confining file access](mcp.md#confining-file-access)).
-Headless MCP requires both `--automation-read-root` and `--automation-write-root`; `--attach` uses
-the attached app's roots instead.
+Without the launcher's switch, or with `--headless`, headless MCP requires both
+`--automation-read-root` and `--automation-write-root`; `--attach` uses the attached app's roots
+instead.
 They apply to the headless session only, and that is why `--attach` refuses them: an attached server
 is confined by the app it attaches to, from the flags that app was started with. With `--attach`,
 `--timeout SECONDS` (1–600, default 60) is how long the app may take over each request. The headless

@@ -14,6 +14,7 @@ impl FigApp {
             // A queued batch belongs to the file that was open when it was injected; it cannot be
             // merged with one for the file showing now. Its acknowledgement says so.
             self.control_input.clear();
+            self.control_input_roots = None;
             let viewport = crate::windows::viewport(self.windows.current);
             crate::windows::fail_input_acks(self, viewport);
         }

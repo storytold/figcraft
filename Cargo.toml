@@ -44,6 +44,10 @@ craft-docpath = { version = "0.1.0", git = "https://github.com/storytold/craft-l
 # same native titlebar per desktop (craft-libs). FigCraft reads the probe result and maps it to its
 # own `TitleBar`; the UI runtime takes its window system from here too.
 craft-window = { git = "https://github.com/storytold/craft-libs", rev = "9949e08d6f29b6c4462f14af1d5007acac163dbf" }
+# The control channel's token files and the AI agents link through the ArtCraft Launcher's switch:
+# the connection file the app publishes and the `figcraft-cli mcp` side that finds the open window
+# (craft-libs; #2740).
+craft-control = { git = "https://github.com/storytold/craft-libs", rev = "9949e08d6f29b6c4462f14af1d5007acac163dbf", features = ["agents"] }
 # craft-update: app-specific pretend versions apply to startup and manual checks.
 craft-update = { git = "https://github.com/storytold/craft-libs", version = "=0.1.0", rev = "9949e08d6f29b6c4462f14af1d5007acac163dbf", features = ["ui"] }
 # The suite's font store: exact lookup of a missing font in the pinned Google Fonts and Noto

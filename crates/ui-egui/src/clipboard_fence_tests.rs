@@ -96,6 +96,7 @@ fn a_synthetic_copy_shortcut_leaves_the_system_clipboard_alone() {
     assert!(!w.app.session.selection().is_empty(), "something to copy");
     let (tx, rx) = std::sync::mpsc::channel();
     w.app.control_queue.push(ControlRequest {
+        roots: None,
         id: json!(1),
         method: "ui.input".into(),
         // Shift+Cmd+C: `edit.copyAsPng`, which wrote the OS clipboard directly before the fence.
@@ -142,6 +143,7 @@ fn a_synthetic_ui_menu_invoke_copy_link_keeps_the_clipboard_then_a_user_copy_wri
 
     let (tx, rx) = std::sync::mpsc::channel();
     w.app.control_queue.push(ControlRequest {
+        roots: None,
         id: json!(1),
         method: "ui.menu.invoke".into(),
         params: json!({"id": "edit.copyLink"}),

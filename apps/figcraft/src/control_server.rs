@@ -1,17 +1,31 @@
 //! Localhost JSON-lines control server: each line `{"id", "method", "params"}` is queued for the UI
 //! thread; the reply line `{"id", "ok", "result" | "error"}` is written when the frame handled it.
+//!
+//! Every connection's first line carries the launch's token (`"token"`, #480): the app writes it
+//! to a file only the user can read, and a client reads it from there (`craft_control::auth`), so
+//! other users and web pages can't drive the app.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use figcraft_engine::events::{self, EventLog};
+use figcraft_engine::file_access::Roots;
 use figcraft_ui_egui::{ControlReply, ControlRequest, RequestGate, RequestState};
 use serde_json::{Value, json};
 
 type Queue = Arc<Mutex<Vec<ControlRequest>>>;
+/// The gates of one listener's requests still waiting for the UI; [`Running::stop`] cancels them
+/// and closes the registry, after which no request is queued.
+type Waiting = Arc<Mutex<WaitingGates>>;
+
+#[derive(Default)]
+struct WaitingGates {
+    closed: bool,
+    gates: Vec<RequestGate>,
+}
 type CtxSlot = Arc<Mutex<Option<egui::Context>>>;
 
 const MAX_LINE: usize = 32 * 1024 * 1024;
@@ -23,6 +37,13 @@ const MAX_QUEUED_REQUESTS: usize = 8;
 const TIMEOUT: Duration = Duration::from_secs(60);
 /// The longest a request's `timeoutMs` can make it wait: a client can raise the wait, never lift it.
 const MAX_TIMEOUT: Duration = Duration::from_secs(600);
+/// How long a new connection has to show the token. A client sends it with its first request, so a
+/// connection that stays silent this long is no client of ours and gives its slot back. Shorter in
+/// tests, so waiting it out holds no test thread for long.
+#[cfg(not(test))]
+const TOKEN_WAIT: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const TOKEN_WAIT: Duration = Duration::from_millis(300);
 /// How long the accepting thread waits after a failed accept. Accepting can keep failing, for
 /// example while the process has no file descriptors left, and retrying at once would keep a
 /// core busy until it recovers.
@@ -107,26 +128,82 @@ pub fn bind(port: u16, busy: Duration) -> std::io::Result<TcpListener> {
     }
 }
 
-pub fn start(port: u16, busy: Duration, queue: Queue, ctx: CtxSlot, events: Arc<EventLog>) {
-    let listener = match bind(port, busy) {
-        Ok(l) => l,
-        Err(e) => {
-            log::error!("control server: can't bind 127.0.0.1:{port}: {e} (another app may own it; pick another port)");
-            eprintln!("FigCraft control server failed to bind port {port}: {e}");
-            return;
+/// A control server that is serving: [`Running::stop`] ends it.
+pub struct Running {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    /// Set once the accepting thread has dropped the listener and closed every connection.
+    ended: Arc<AtomicBool>,
+    waiting: Waiting,
+}
+
+impl Running {
+    /// The loopback port it listens on.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Stop accepting and close every connection. Requests still queued are cancelled, so none runs
+    /// after the stop (the UI drops cancelled requests); one the UI is running still finishes. The
+    /// accepting thread is woken with a connection of its own, which it drops; not once its listener
+    /// is gone, when another program may have the port.
+    pub fn stop(&self) {
+        let mut waiting = self.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Closed under the same lock a connection takes to queue: a request either was noted
+        // before (and is cancelled here) or finds the registry closed.
+        waiting.closed = true;
+        for gate in waiting.gates.drain(..) {
+            gate.cancel_if_open();
         }
-    };
-    eprintln!("FigCraft control server listening on 127.0.0.1:{port}");
-    let spawned = std::thread::Builder::new().name("figcraft-control".into()).spawn(move || {
+        drop(waiting);
+        if !self.stop.swap(true, Ordering::SeqCst) && !self.ended.load(Ordering::SeqCst) {
+            let _ = TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], self.port)), Duration::from_millis(500));
+        }
+    }
+
+    /// Set once the listener is gone (tests).
+    #[cfg(test)]
+    pub fn ended(&self) -> Arc<AtomicBool> {
+        self.ended.clone()
+    }
+}
+
+/// Serve `listener` with `token` on a thread of its own. Only a connection whose first line
+/// carries `token` gets its requests queued, each confined to `roots` when given (an agent's
+/// folders; otherwise the app's own roots apply).
+pub fn serve_listener(
+    listener: TcpListener,
+    token: String,
+    roots: Option<Arc<Roots>>,
+    queue: Queue,
+    ctx: CtxSlot,
+    events: Arc<EventLog>,
+) -> std::io::Result<Running> {
+    let port = listener.local_addr()?.port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let ended = Arc::new(AtomicBool::new(false));
+    let done = ended.clone();
+    let waiting: Waiting = Arc::default();
+    let queued = waiting.clone();
+    std::thread::Builder::new().name("figcraft-control".into()).spawn(move || {
         let mut workers = Vec::new();
         let budget = Arc::new(AtomicUsize::new(0));
+        let token: Arc<str> = token.into();
         for stream in accepted(listener.incoming(), || std::thread::sleep(ACCEPT_RETRY)) {
-            spawn_connection(stream, queue.clone(), ctx.clone(), events.clone(), &budget, &mut workers, TIMEOUT);
+            if stopped.load(Ordering::SeqCst) {
+                break;
+            }
+            let gates = Gates { token: &token, roots: roots.as_ref(), waiting: &queued };
+            spawn_connection(stream, gates, queue.clone(), ctx.clone(), events.clone(), &budget, &mut workers, TIMEOUT);
         }
-    });
-    if let Err(e) = spawned {
-        log::error!("control server thread: {e}");
-    }
+        drop(listener);
+        for worker in workers {
+            let _ = worker.stream.shutdown(Shutdown::Both);
+        }
+        done.store(true, Ordering::SeqCst);
+    })?;
+    Ok(Running { port, stop, ended, waiting })
 }
 
 /// The connections `incoming` accepts, calling `wait` after each failed accept.
@@ -145,8 +222,17 @@ struct Worker {
     idle: Idle,
 }
 
+/// What a listener asks of its connections: the token, the roots its requests run in, and where
+/// it notes the requests still waiting for the UI.
+struct Gates<'a> {
+    token: &'a Arc<str>,
+    roots: Option<&'a Arc<Roots>>,
+    waiting: &'a Waiting,
+}
+
 fn spawn_connection(
     stream: TcpStream,
+    gates: Gates,
     queue: Queue,
     ctx: CtxSlot,
     events: Arc<EventLog>,
@@ -166,9 +252,15 @@ fn spawn_connection(
     }
     let Ok(handle) = stream.try_clone() else { return };
     let idle: Idle = Arc::new(Mutex::new(Some(Instant::now())));
-    let (budget, mine) = (budget.clone(), idle.clone());
+    let (budget, mine, token, roots, waiting) = (budget.clone(), idle.clone(), gates.token.clone(), gates.roots.cloned(), gates.waiting.clone());
     match std::thread::Builder::new().name("figcraft-control-conn".into()).spawn(move || {
-        let _ = serve_with_events(stream, queue, ctx, events, &budget, &mine, timeout);
+        let close = stream.try_clone();
+        let _ = serve_with_events(stream, Some(&token), roots, Some(&waiting), queue, ctx, events, &budget, &mine, timeout);
+        // The worker keeps a handle on the socket until the next connection reaps it: close it now,
+        // so a connection that ended (a silent one at the token wait) ends for its client too.
+        if let Ok(close) = close {
+            let _ = close.shutdown(Shutdown::Both);
+        }
     }) {
         Ok(thread) => workers.push(Worker { thread, stream: handle, idle }),
         Err(e) => log::error!("control connection thread: {e}"),
@@ -187,7 +279,7 @@ impl Drop for Held<'_> {
     }
 }
 
-/// What [`read_line`] read.
+/// What [`read_line_by`] read.
 enum Line<'a> {
     End,
     /// A line, its newline included if it had one; longer than [`MAX_LINE`] when it was too long.
@@ -196,11 +288,31 @@ enum Line<'a> {
     Busy,
 }
 
-/// Read a line of at most [`MAX_LINE`] bytes plus its newline into `line`, taking its bytes from
-/// `budget` as they arrive.
+/// [`read_line_by`] with no deadline (the tests).
+#[cfg(test)]
 fn read_line<'a>(reader: &mut impl BufRead, line: &mut Vec<u8>, budget: &'a AtomicUsize) -> std::io::Result<Line<'a>> {
+    read_line_by(reader, line, budget, None)
+}
+
+/// Read a line of at most [`MAX_LINE`] bytes plus its newline into `line`, taking its bytes from
+/// `budget` as they arrive. With a `deadline` (an instant, and the socket whose read timeout counts
+/// down to it) it ends then however the line arrives: a client trickling bytes can't stretch it.
+fn read_line_by<'a>(
+    reader: &mut impl BufRead,
+    line: &mut Vec<u8>,
+    budget: &'a AtomicUsize,
+    deadline: Option<(Instant, &TcpStream)>,
+) -> std::io::Result<Line<'a>> {
     let mut held = Held { budget, bytes: 0 };
     loop {
+        // Data already buffered is returned without a read; the timeout only bounds the next one.
+        if let Some((at, socket)) = deadline {
+            let left = at.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the token wait ended"));
+            }
+            socket.set_read_timeout(Some(left))?;
+        }
         let buf = reader.fill_buf()?;
         if buf.is_empty() {
             return Ok(if line.is_empty() { Line::End } else { Line::Read(held) });
@@ -225,14 +337,28 @@ fn read_line<'a>(reader: &mut impl BufRead, line: &mut Vec<u8>, budget: &'a Atom
 /// Serve one control connection: read bounded JSON lines, reject oversized frames and a
 /// full queue, queue one request, wait under its gate, and write one reply. Non-JSON input
 /// answers with an error and closes the connection so HTTP body lines cannot become commands.
-/// Serve a connection with a private event log (the tests; the app shares its session's log).
+/// Serve a connection that has shown its token already, with a private event log (the tests; the
+/// app shares its session's log).
 #[cfg(test)]
 fn serve(out: TcpStream, queue: Queue, ctx: CtxSlot, timeout: Duration) -> std::io::Result<()> {
-    serve_with_events(out, queue, ctx, Arc::new(EventLog::default()), &AtomicUsize::new(0), &Mutex::new(None), timeout)
+    serve_with_events(out, None, None, None, queue, ctx, Arc::new(EventLog::default()), &AtomicUsize::new(0), &Mutex::new(None), timeout)
 }
 
+/// [`serve`] for a connection that must show `token` with its first line.
+#[cfg(test)]
+fn serve_with_token(out: TcpStream, token: &str, queue: Queue, ctx: CtxSlot, timeout: Duration) -> std::io::Result<()> {
+    serve_with_events(out, Some(token), None, None, queue, ctx, Arc::new(EventLog::default()), &AtomicUsize::new(0), &Mutex::new(None), timeout)
+}
+
+/// `token`: what the first line must carry; `None` only for a connection the tests treat as
+/// having shown it. `roots`: what every request is confined to. `waiting`: where queued requests'
+/// gates are noted, for [`Running::stop`].
+#[allow(clippy::too_many_arguments)]
 fn serve_with_events(
     mut out: TcpStream,
+    token: Option<&str>,
+    roots: Option<Arc<Roots>>,
+    waiting: Option<&Waiting>,
     queue: Queue,
     ctx: CtxSlot,
     events: Arc<EventLog>,
@@ -240,7 +366,10 @@ fn serve_with_events(
     idle: &Mutex<Option<Instant>>,
     timeout: Duration,
 ) -> std::io::Result<()> {
-    out.set_read_timeout(Some(timeout))?;
+    let mut shown = token.is_none();
+    // The token wait is one deadline for the whole first line, however it arrives.
+    let token_by = Instant::now() + timeout.min(TOKEN_WAIT);
+    out.set_read_timeout(Some(if shown { timeout } else { timeout.min(TOKEN_WAIT) }))?;
     out.set_write_timeout(Some(timeout))?;
     let mut reader = BufReader::new(out.try_clone()?);
     let set_idle = |since: Option<Instant>| *idle.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = since;
@@ -248,7 +377,8 @@ fn serve_with_events(
         set_idle(Some(Instant::now()));
         // A new buffer each time: an idle connection keeps no large line's capacity.
         let mut line = Vec::new();
-        let _held = match read_line(&mut reader, &mut line, budget)? {
+        let deadline = (!shown).then_some((token_by, &out));
+        let _held = match read_line_by(&mut reader, &mut line, budget, deadline)? {
             Line::End => break,
             Line::Read(held) => held,
             Line::Busy => {
@@ -266,11 +396,27 @@ fn serve_with_events(
         }
         let Ok(line) = std::str::from_utf8(&line) else { break };
         if line.trim().is_empty() {
+            // Blank lines can't hold a connection open past the token wait.
+            if !shown {
+                break;
+            }
             continue;
         }
         let reply = match serde_json::from_str::<Value>(line) {
             Ok(v) => {
                 let id = v.get("id").cloned().unwrap_or(Value::Null);
+                if !shown {
+                    let carries =
+                        v.get("token").and_then(Value::as_str).zip(token).is_some_and(|(given, want)| craft_control::auth::tokens_match(given, want));
+                    if !carries {
+                        // Nothing is queued before the token: refused, and the connection ends.
+                        let error = "this FigCraft control channel needs its token: send `\"token\"` with the first request, read from the token file the app wrote (docs/control-protocol.md)";
+                        writeln!(out, "{}", json!({"id": id, "ok": false, "error": error}))?;
+                        break;
+                    }
+                    shown = true;
+                    out.set_read_timeout(Some(timeout))?;
+                }
                 let method = v.get("method").and_then(Value::as_str).unwrap_or("").to_string();
                 let params = v.get("params").cloned().unwrap_or(json!({}));
                 // A poll waits on the shared log, not on a frame: it needs no UI thread and no
@@ -294,8 +440,19 @@ fn serve_with_events(
                     continue;
                 }
                 let needs_frame = matches!(method.as_str(), "ui.screenshot" | "ui.input");
+                if let Some(waiting) = waiting {
+                    let mut waiting = waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if waiting.closed {
+                        drop(waiting);
+                        drop(pending);
+                        writeln!(out, "{}", json!({"id": id, "ok": false, "error": "the control server has stopped"}))?;
+                        break;
+                    }
+                    waiting.gates.retain(|g| g.state() == RequestState::Open);
+                    waiting.gates.push(gate.clone());
+                }
                 set_idle(None);
-                pending.push(ControlRequest { id: id.clone(), method, params, reply: tx, state: gate.clone() });
+                pending.push(ControlRequest { id: id.clone(), method, params, reply: tx, state: gate.clone(), roots: roots.clone() });
                 drop(pending);
                 if let Some(c) = ctx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
                     c.request_repaint();
