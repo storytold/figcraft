@@ -115,3 +115,51 @@ fn the_edit_property_window_renames_a_value_and_adds_one() {
     u.frame(vec![]);
     assert!(u.app.ui.prop_edit.is_none());
 }
+
+/// Type `text` over field `at` and press Enter.
+fn retype(u: &mut Ui, at: egui::Pos2, text: &str) {
+    click(u, at);
+    u.frame(vec![]);
+    let key = |key, modifiers, pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+    u.frame(vec![key(Key::A, egui::Modifiers::COMMAND, true), key(Key::A, egui::Modifiers::COMMAND, false)]);
+    u.frame(vec![Event::Text(text.into())]);
+    u.frame(vec![key(Key::Enter, egui::Modifiers::NONE, true), key(Key::Enter, egui::Modifiers::NONE, false)]);
+    u.frame(vec![]);
+}
+
+#[test]
+fn the_edit_property_window_renames_the_property_and_sets_its_default() {
+    let (mut u, set, variants) = button_set();
+    let edit = tree(&mut u)
+        .into_iter()
+        .filter(|n| label(n) == "Edit property" && n.bounds().is_some())
+        .min_by(|a, b| a.bounds().unwrap().y0.total_cmp(&b.bounds().unwrap().y0))
+        .expect("Style's edit button");
+    click(&mut u, centre(&edit));
+    u.frame(vec![]);
+    let panel_left = 1440.0 - f64::from(u.app.ui.right_width);
+    let in_window = |n: &Node| n.bounds().is_some_and(|b| b.x1 <= panel_left);
+
+    // The window's name field renames the property, and the window follows it.
+    let nodes = tree(&mut u);
+    let field = nodes.iter().find(|n| n.role() == Role::TextInput && n.value() == Some("Style") && in_window(n)).expect("the window's name");
+    retype(&mut u, centre(field), "Look");
+    let name = |u: &Ui, v: NodeId| u.app.session.doc().unwrap().node(v).unwrap().name.clone();
+    assert_eq!(name(&u, variants[0]), "Look=Primary, State=Default");
+    assert_eq!(u.app.ui.prop_edit.as_ref().map(|e| e.name.as_str()), Some("Look"), "the window shows the renamed property");
+
+    // Its default dropdown makes Outline the top-left variant.
+    let nodes = tree(&mut u);
+    let combo = nodes.iter().find(|n| n.role() == Role::ComboBox && in_window(n)).expect("the default dropdown");
+    assert_eq!(combo.value(), Some("Primary"));
+    click(&mut u, centre(combo));
+    let nodes = tree(&mut u);
+    let outline = nodes
+        .iter()
+        .find(|n| n.label() == Some("Outline") && !matches!(n.role(), Role::ComboBox | Role::TextInput) && n.bounds().is_some())
+        .expect("Outline in the menu");
+    click(&mut u, centre(outline));
+    u.frame(vec![]);
+    let doc = u.app.session.doc().unwrap();
+    assert_eq!(figcraft_engine::components::default_variant(doc, set), Some(variants[2]), "Outline's variant is the default");
+}
