@@ -110,6 +110,16 @@ fn the_edit_property_window_renames_a_value_and_adds_one() {
     click(&mut u, centre(&edit));
     u.frame(vec![]);
     assert!(u.app.ui.prop_edit.is_some());
+    // Another tab in front closes it (the window also checks the document, not only the ids).
+    u.app.run("file.new", json!({}));
+    u.frame(vec![]);
+    assert!(u.app.ui.prop_edit.is_none(), "another document closes the window");
+    u.app.run("doc.switch", json!({"index": 0}));
+    u.frame(vec![]);
+    let edit = tree(&mut u).into_iter().find(|n| label(n) == "Edit property" && n.bounds().is_some()).expect("an edit button");
+    click(&mut u, centre(&edit));
+    u.frame(vec![]);
+    assert!(u.app.ui.prop_edit.is_some());
     // Another selection closes it.
     u.app.run("select.set", json!({"ids": [variants[0]]}));
     u.frame(vec![]);
