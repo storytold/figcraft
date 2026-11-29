@@ -49,7 +49,7 @@ craft-window = { git = "https://github.com/storytold/craft-libs", rev = "379a2b3
 # (craft-libs; #2740).
 craft-control = { git = "https://github.com/storytold/craft-libs", rev = "379a2b30e7d1053e40f20a67cab4cbbf18ce4fc6", features = ["agents"] }
 # craft-update: app-specific pretend versions apply to startup and manual checks.
-craft-update = { git = "https://github.com/storytold/craft-libs", version = "=0.1.0", rev = "27c2cbf821ccf3842f789484f0234460cfcd07a6", features = ["ui"] }
+craft-update = { git = "https://github.com/storytold/craft-libs", version = "=0.1.0", rev = "379a2b30e7d1053e40f20a67cab4cbbf18ce4fc6", features = ["ui"] }
 # The suite's font store: exact lookup of a missing font in the pinned Google Fonts and Noto
 # indexes, and checksum-verified installs into the one folder every Craft app reads (craft-libs).
 craft-font-store = { git = "https://github.com/storytold/craft-libs", rev = "379a2b30e7d1053e40f20a67cab4cbbf18ce4fc6" }
