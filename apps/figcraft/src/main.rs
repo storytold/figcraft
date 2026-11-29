@@ -250,6 +250,12 @@ fn has_launcher_delimiter(argv: &[std::ffi::OsString]) -> bool {
 fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
     let argv: Vec<_> = std::env::args_os().skip(1).collect();
     let nightly_build = build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1;
+    // A bare version query must not resolve HOME or LOCALAPPDATA.
+    if nightly_build && matches!(argv.as_slice(), [arg] if arg == "--version" || arg == "-V") {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), "FigCraft {}", build_flavor::version(build_flavor::COMPILED, env!("FIGCRAFT_BUILT_VERSION")));
+        return None;
+    }
     let launcher_delimited = nightly_build && has_launcher_delimiter(&argv);
     let early = launch_profile::prepare(build_flavor::COMPILED, argv).unwrap_or_else(|error| report_launch_profile_error(&error.to_string()));
     if nightly_build && early.is_version_query() {
