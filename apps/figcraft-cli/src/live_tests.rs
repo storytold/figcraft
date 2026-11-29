@@ -52,7 +52,7 @@ fn options(dir: &Path, allowed: bool) -> Options {
     Options {
         config_dir: dir.to_path_buf(),
         read_roots: vec![dir.to_path_buf()],
-        write_root: Some(dir.to_path_buf()),
+        write_roots: vec![dir.to_path_buf()],
         servers: Vec::new(),
         timeout: None,
         launch: None,
@@ -97,6 +97,24 @@ fn with_the_switch_off_a_call_runs_without_a_window() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// Every write root given to the command counts, not only the first the shared client knows.
+#[test]
+fn a_headless_session_keeps_every_write_root() {
+    let dir = folder("roots");
+    let (one, two) = (dir.join("one"), dir.join("two"));
+    std::fs::create_dir_all(&one).unwrap();
+    std::fs::create_dir_all(&two).unwrap();
+    let mut o = options(&dir, false);
+    o.write_roots = vec![one.clone(), two.clone()];
+    let mut backend = LiveBackend::new(o);
+    for folder in [&one, &two] {
+        let path = folder.join("x.figcraft");
+        backend.call("engine.execute", json!({"command": "file.saveAs", "params": {"path": path.display().to_string()}})).unwrap();
+        assert!(path.exists(), "{}", path.display());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // A headless session is confined to its folders: a file outside them is refused.
 #[test]
 fn a_headless_session_is_confined_to_its_folders() {
@@ -104,8 +122,12 @@ fn a_headless_session_is_confined_to_its_folders() {
     let outside = folder("confined-outside");
     let mut backend = LiveBackend::new(options(&dir, false));
     let path = outside.join("x.figcraft");
-    let error = backend.call("engine.execute", json!({"command": "file.save_as", "params": {"path": path.display().to_string()}})).unwrap_err();
-    assert!(!path.exists(), "nothing written outside the folders: {error}");
+    let error = backend.call("engine.execute", json!({"command": "file.saveAs", "params": {"path": path.display().to_string()}})).unwrap_err();
+    assert!(error.contains("automation path rejected"), "{error}");
+    assert!(!path.exists(), "nothing written outside the folders");
+    let inside = dir.join("x.figcraft");
+    backend.call("engine.execute", json!({"command": "file.saveAs", "params": {"path": inside.display().to_string()}})).unwrap();
+    assert!(inside.exists(), "saved inside the folders");
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&outside);
 }

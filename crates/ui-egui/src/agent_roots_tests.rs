@@ -85,3 +85,67 @@ fn a_request_with_roots_saves_inside_them_and_nowhere_else() {
     let _ = std::fs::remove_dir_all(&inside);
     let _ = std::fs::remove_dir_all(&outside);
 }
+
+/// One production frame of the main window with `events`, guarded as the desktop app runs it.
+fn guarded_frame(ctx: &egui::Context, app: &mut FigApp, events: Vec<egui::Event>, time: f64) {
+    app.clock.set_test_now(Some(time));
+    let input = RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0))),
+        time: Some(time),
+        events,
+        ..Default::default()
+    };
+    app.before_input(ctx);
+    let mut out = ctx.run_ui(input, |ui| crate::windows::guard(app, &ui.ctx().clone(), |app| app.ui(ui)));
+    out.textures_delta.clear();
+}
+
+/// Queue a Save shortcut through `ui.input` with `roots`, and run the frames that apply it.
+fn save_shortcut(ctx: &egui::Context, app: &mut FigApp, roots: Option<Arc<Roots>>, time: &mut f64) {
+    let (reply, _rx) = channel();
+    app.control_queue.push(ControlRequest {
+        roots,
+        id: json!(1),
+        method: "ui.input".into(),
+        params: json!({"events": [{"key": "S", "cmd": true}]}),
+        reply,
+        state: Default::default(),
+    });
+    *time += 1.0 / 60.0;
+    guarded_frame(ctx, app, vec![], *time);
+    let events = crate::windows::take_input(app, ViewportId::ROOT);
+    assert!(!events.is_empty(), "the injected shortcut");
+    *time += 1.0 / 60.0;
+    guarded_frame(ctx, app, events, *time);
+}
+
+// An agent's queued Save shortcut runs in the frame that applies it, confined to the agent's roots:
+// it can't overwrite the open file outside them. The same shortcut without roots saves.
+#[test]
+fn a_queued_shortcut_runs_confined_to_the_roots_of_the_request_that_sent_it() {
+    let inside = folder("input-inside");
+    let outside = folder("input-outside");
+    let file = outside.join("doc.figcraft");
+    let mut session = Session::new();
+    session.execute("file.saveAs", &json!({"path": file.display().to_string()})).unwrap();
+    let ctx = crate::framework::headless_context();
+    let mut app = FigApp::new(session, Box::new(NoServices));
+    let mut time = 0.0;
+    for _ in 0..3 {
+        time += 1.0 / 60.0;
+        guarded_frame(&ctx, &mut app, vec![], time);
+    }
+    let roots = Arc::new(Roots::new(&[inside.display().to_string()], &[inside.display().to_string()]).unwrap());
+
+    let saved = std::fs::read(&file).unwrap();
+    app.session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 50})).unwrap();
+    save_shortcut(&ctx, &mut app, Some(roots), &mut time);
+    assert_eq!(std::fs::read(&file).unwrap(), saved, "an agent's shortcut doesn't write outside its roots");
+    assert!(app.applied_roots.is_none(), "the roots end with the frame that applied the batch");
+
+    save_shortcut(&ctx, &mut app, None, &mut time);
+    assert_ne!(std::fs::read(&file).unwrap(), saved, "the same shortcut without roots saves");
+
+    let _ = std::fs::remove_dir_all(&inside);
+    let _ = std::fs::remove_dir_all(&outside);
+}

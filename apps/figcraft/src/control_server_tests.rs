@@ -288,7 +288,16 @@ fn connection_limit_frees_the_longest_idle_slot_and_reuses_finished_ones() {
     let mut clients = Vec::new();
     let spawn = |server, workers: &mut Vec<Worker>| {
         let events = Arc::new(figcraft_engine::events::EventLog::default());
-        spawn_connection(server, &Arc::from("t"), None, pending.clone(), ctx.clone(), events, &budget, workers, Duration::from_secs(5));
+        spawn_connection(
+            server,
+            Gates { token: &Arc::from("t"), roots: None, waiting: &Waiting::default() },
+            pending.clone(),
+            ctx.clone(),
+            events,
+            &budget,
+            workers,
+            Duration::from_secs(5),
+        );
     };
     for _ in 0..MAX_CONNECTIONS {
         let (client, server) = pair();
@@ -386,7 +395,7 @@ fn events_poll_is_answered_without_the_ui_queue() {
     log.push("comment.added", "Doc", None, json!({"commentId": 7}));
     let l = log.clone();
     let worker = std::thread::spawn(move || {
-        serve_with_events(server, None, None, q, context(), l, &AtomicUsize::new(0), &Mutex::new(None), Duration::from_secs(5))
+        serve_with_events(server, None, None, None, q, context(), l, &AtomicUsize::new(0), &Mutex::new(None), Duration::from_secs(5))
     });
     client.write_all(b"{\"id\":1,\"method\":\"events.poll\",\"params\":{\"after\":0,\"timeoutMs\":0}}\n").unwrap();
     let mut reader = BufReader::new(client);
@@ -514,7 +523,7 @@ fn events_poll_rejects_an_unknown_topic_without_the_ui_queue() {
     let log = Arc::new(figcraft_engine::events::EventLog::default());
     let l = log.clone();
     let worker = std::thread::spawn(move || {
-        serve_with_events(server, None, None, q, context(), l, &AtomicUsize::new(0), &Mutex::new(None), Duration::from_secs(5))
+        serve_with_events(server, None, None, None, q, context(), l, &AtomicUsize::new(0), &Mutex::new(None), Duration::from_secs(5))
     });
     let mut reader = BufReader::new(client);
     reader.get_mut().write_all(b"{\"id\":1,\"method\":\"events.poll\",\"params\":{\"topics\":[\"nope\"],\"timeoutMs\":0}}\n").unwrap();
@@ -535,7 +544,7 @@ fn events_poll_reports_reset_for_a_cursor_ahead_of_the_log() {
     let q = queue();
     let l = log.clone();
     let worker = std::thread::spawn(move || {
-        serve_with_events(server, None, None, q, context(), l, &AtomicUsize::new(0), &Mutex::new(None), Duration::from_secs(5))
+        serve_with_events(server, None, None, None, q, context(), l, &AtomicUsize::new(0), &Mutex::new(None), Duration::from_secs(5))
     });
     let mut reader = BufReader::new(client);
     reader.get_mut().write_all(b"{\"id\":1,\"method\":\"events.poll\",\"params\":{\"after\":2,\"timeoutMs\":0}}\n").unwrap();
@@ -642,4 +651,25 @@ fn a_stopped_server_accepts_nothing() {
         assert!(Instant::now() < until, "still accepting after stop");
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+// A request still queued when the server stops is cancelled: it never runs after the stop (the
+// launcher's switch turned off), and the UI drops it.
+#[test]
+fn stopping_cancels_the_requests_still_queued() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let q = queue();
+    let running = serve_listener(listener, "secret-token".into(), None, q.clone(), context(), Arc::new(EventLog::default())).unwrap();
+    let mut client = TcpStream::connect(("127.0.0.1", running.port())).unwrap();
+    writeln!(client, r#"{{"id":1,"method":"ui.inspect","token":"secret-token"}}"#).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while q.lock().unwrap().is_empty() {
+        assert!(Instant::now() < until, "the request was never queued");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    running.stop();
+    assert!(q.lock().unwrap()[0].is_cancelled(), "a queued request is cancelled by the stop");
+    let mut ui = Vec::new();
+    drain_queue(&q, &mut ui);
+    assert!(ui.is_empty(), "the UI never sees it");
 }

@@ -128,8 +128,9 @@ pub fn with_app<R>(f: impl FnOnce(&mut FigApp) -> R) -> Option<R> {
 /// files, not a lost document. (In the browser a panic can't be caught: the page's panic hook
 /// keeps the copies instead, `apps/figcraft-web/src/recovery.rs`.)
 pub fn guard(app: &mut FigApp, ctx: &Context, f: impl FnOnce(&mut FigApp)) {
-    // Started with automation roots, everything the window and the control channel do is confined.
-    let roots = app.automation_roots.clone();
+    // Started with automation roots, everything the window and the control channel do is confined;
+    // a frame applying an agent's queued input is confined to that agent's roots.
+    let roots = app.automation_roots.clone().or_else(|| app.applied_frame.and(app.applied_roots.clone()));
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| figcraft_engine::file_access::confined(roots.as_ref(), || f(&mut *app))));
     if let Err(e) = res {
         let msg = e.downcast_ref::<&str>().map(ToString::to_string).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_else(|| "panic".into());
@@ -137,6 +138,7 @@ pub fn guard(app: &mut FigApp, ctx: &Context, f: impl FnOnce(&mut FigApp)) {
         app.toast(format!("Internal error (please report): {msg}"));
         // A pass that panicked never reached `end_input_frame`: its batch's replies say so, and
         // neither the control queue nor the clipboard fence waits for it.
+        app.applied_roots = None;
         if app.applied_frame.take().is_some() {
             for ack in app.applied_acks.drain(..) {
                 let _ = ack.tx.send(crate::ControlReply { id: ack.reply.id, result: Err(format!("the frame applying the input failed: {msg}")) });
@@ -171,6 +173,7 @@ pub fn take_input(app: &mut FigApp, viewport_id: ViewportId) -> Vec<egui::Event>
         // The file changed before the batch reached a frame: say so once instead of replaying it
         // into the new document. Only this window's own acknowledgements belong to the batch.
         fail_input_acks(app, viewport_id);
+        app.control_input_roots = None;
         return Vec::new();
     }
     if !events.is_empty() {
@@ -180,6 +183,7 @@ pub fn take_input(app: &mut FigApp, viewport_id: ViewportId) -> Vec<egui::Event>
         app.applied_acks.extend(acks);
         app.applied_input = Some(events.clone());
         app.applied_frame = Some(viewport_id);
+        app.applied_roots = app.control_input_roots.take();
     }
     events
 }

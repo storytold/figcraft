@@ -74,8 +74,10 @@ type WindowRoute = Arc<Mutex<Attached>>;
 pub struct Session(Arc<Mutex<Headless>>, Arc<Roots>);
 
 /// The folders a session without a window may use: `folders`, with the collaboration servers
-/// `servers` allowed. The default agent folder is made when it is missing.
-fn session(folders: &HeadlessFolders, servers: &[String], default_folder: Option<&Path>) -> Result<Session, String> {
+/// `servers` allowed. The shared client knows one write folder; when it is the command's first
+/// write root, the command's other write roots (`more_write`) count too. The default agent folder
+/// is made when it is missing.
+fn session(folders: &HeadlessFolders, more_write: &[PathBuf], servers: &[String], default_folder: Option<&Path>) -> Result<Session, String> {
     if let Some(default) = default_folder
         && (folders.write.as_deref() == Some(default) || folders.read.iter().any(|f| f == default))
     {
@@ -83,7 +85,8 @@ fn session(folders: &HeadlessFolders, servers: &[String], default_folder: Option
     }
     let text = |p: &PathBuf| p.display().to_string();
     let read: Vec<String> = folders.read.iter().map(text).collect();
-    let write: Vec<String> = folders.write.iter().map(text).collect();
+    let commands = folders.write.is_some() && folders.write.as_ref() == more_write.first();
+    let write: Vec<String> = if commands { more_write.iter().map(text).collect() } else { folders.write.iter().map(text).collect() };
     let roots = Roots::new(&read, &write)?.with_allowed_servers(servers.to_vec());
     Ok(Session(Arc::new(Mutex::new(Headless::new())), Arc::new(roots)))
 }
@@ -94,8 +97,8 @@ pub struct Options {
     pub config_dir: PathBuf,
     /// `--automation-read-root`.
     pub read_roots: Vec<PathBuf>,
-    /// The first `--automation-write-root`.
-    pub write_root: Option<PathBuf>,
+    /// `--automation-write-root`.
+    pub write_roots: Vec<PathBuf>,
     /// `--automation-allow-server`, checked.
     pub servers: Vec<String>,
     /// How long the window may take over each request.
@@ -113,7 +116,8 @@ pub struct LiveBackend {
 
 impl LiveBackend {
     pub fn new(o: Options) -> Self {
-        let Options { config_dir, read_roots, write_root, servers, timeout, launch, consent } = o;
+        let Options { config_dir, read_roots, write_roots, servers, timeout, launch, consent } = o;
+        let write_root = write_roots.first().cloned();
         let default_folder = agents::default_folder(APP_NAME);
         let headless_default = default_folder.clone();
         let mut cfg = LiveConfig::new(
@@ -130,7 +134,7 @@ impl LiveBackend {
                 };
                 Ok(Arc::new(Mutex::new(a)))
             },
-            move |folders: &HeadlessFolders| session(folders, &servers, headless_default.as_deref()),
+            move |folders: &HeadlessFolders| session(folders, &write_roots, &servers, headless_default.as_deref()),
         );
         cfg.read_roots = read_roots;
         cfg.write_root = write_root;

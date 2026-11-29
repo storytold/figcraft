@@ -17,6 +17,8 @@ use figcraft_ui_egui::{ControlReply, ControlRequest, RequestGate, RequestState};
 use serde_json::{Value, json};
 
 type Queue = Arc<Mutex<Vec<ControlRequest>>>;
+/// The gates of one listener's requests still waiting for the UI; [`Running::stop`] cancels them.
+type Waiting = Arc<Mutex<Vec<RequestGate>>>;
 type CtxSlot = Arc<Mutex<Option<egui::Context>>>;
 
 const MAX_LINE: usize = 32 * 1024 * 1024;
@@ -125,6 +127,7 @@ pub struct Running {
     stop: Arc<AtomicBool>,
     /// Set once the accepting thread has dropped the listener and closed every connection.
     ended: Arc<AtomicBool>,
+    waiting: Waiting,
 }
 
 impl Running {
@@ -133,10 +136,14 @@ impl Running {
         self.port
     }
 
-    /// Stop accepting and close every connection; a request the UI is running still finishes. The
+    /// Stop accepting and close every connection. Requests still queued are cancelled, so none runs
+    /// after the stop (the UI drops cancelled requests); one the UI is running still finishes. The
     /// accepting thread is woken with a connection of its own, which it drops; not once its listener
     /// is gone, when another program may have the port.
     pub fn stop(&self) {
+        for gate in self.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner).drain(..) {
+            gate.cancel_if_open();
+        }
         if !self.stop.swap(true, Ordering::SeqCst) && !self.ended.load(Ordering::SeqCst) {
             let _ = TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], self.port)), Duration::from_millis(500));
         }
@@ -165,6 +172,8 @@ pub fn serve_listener(
     let stopped = stop.clone();
     let ended = Arc::new(AtomicBool::new(false));
     let done = ended.clone();
+    let waiting: Waiting = Arc::default();
+    let queued = waiting.clone();
     std::thread::Builder::new().name("figcraft-control".into()).spawn(move || {
         let mut workers = Vec::new();
         let budget = Arc::new(AtomicUsize::new(0));
@@ -173,7 +182,8 @@ pub fn serve_listener(
             if stopped.load(Ordering::SeqCst) {
                 break;
             }
-            spawn_connection(stream, &token, roots.as_ref(), queue.clone(), ctx.clone(), events.clone(), &budget, &mut workers, TIMEOUT);
+            let gates = Gates { token: &token, roots: roots.as_ref(), waiting: &queued };
+            spawn_connection(stream, gates, queue.clone(), ctx.clone(), events.clone(), &budget, &mut workers, TIMEOUT);
         }
         drop(listener);
         for worker in workers {
@@ -181,7 +191,7 @@ pub fn serve_listener(
         }
         done.store(true, Ordering::SeqCst);
     })?;
-    Ok(Running { port, stop, ended })
+    Ok(Running { port, stop, ended, waiting })
 }
 
 /// The connections `incoming` accepts, calling `wait` after each failed accept.
@@ -200,11 +210,17 @@ struct Worker {
     idle: Idle,
 }
 
-#[allow(clippy::too_many_arguments)]
+/// What a listener asks of its connections: the token, the roots its requests run in, and where
+/// it notes the requests still waiting for the UI.
+struct Gates<'a> {
+    token: &'a Arc<str>,
+    roots: Option<&'a Arc<Roots>>,
+    waiting: &'a Waiting,
+}
+
 fn spawn_connection(
     stream: TcpStream,
-    token: &Arc<str>,
-    roots: Option<&Arc<Roots>>,
+    gates: Gates,
     queue: Queue,
     ctx: CtxSlot,
     events: Arc<EventLog>,
@@ -224,9 +240,9 @@ fn spawn_connection(
     }
     let Ok(handle) = stream.try_clone() else { return };
     let idle: Idle = Arc::new(Mutex::new(Some(Instant::now())));
-    let (budget, mine, token, roots) = (budget.clone(), idle.clone(), token.clone(), roots.cloned());
+    let (budget, mine, token, roots, waiting) = (budget.clone(), idle.clone(), gates.token.clone(), gates.roots.cloned(), gates.waiting.clone());
     match std::thread::Builder::new().name("figcraft-control-conn".into()).spawn(move || {
-        let _ = serve_with_events(stream, Some(&token), roots, queue, ctx, events, &budget, &mine, timeout);
+        let _ = serve_with_events(stream, Some(&token), roots, Some(&waiting), queue, ctx, events, &budget, &mine, timeout);
     }) {
         Ok(thread) => workers.push(Worker { thread, stream: handle, idle }),
         Err(e) => log::error!("control connection thread: {e}"),
@@ -287,22 +303,24 @@ fn read_line<'a>(reader: &mut impl BufRead, line: &mut Vec<u8>, budget: &'a Atom
 /// app shares its session's log).
 #[cfg(test)]
 fn serve(out: TcpStream, queue: Queue, ctx: CtxSlot, timeout: Duration) -> std::io::Result<()> {
-    serve_with_events(out, None, None, queue, ctx, Arc::new(EventLog::default()), &AtomicUsize::new(0), &Mutex::new(None), timeout)
+    serve_with_events(out, None, None, None, queue, ctx, Arc::new(EventLog::default()), &AtomicUsize::new(0), &Mutex::new(None), timeout)
 }
 
 /// [`serve`] for a connection that must show `token` with its first line.
 #[cfg(test)]
 fn serve_with_token(out: TcpStream, token: &str, queue: Queue, ctx: CtxSlot, timeout: Duration) -> std::io::Result<()> {
-    serve_with_events(out, Some(token), None, queue, ctx, Arc::new(EventLog::default()), &AtomicUsize::new(0), &Mutex::new(None), timeout)
+    serve_with_events(out, Some(token), None, None, queue, ctx, Arc::new(EventLog::default()), &AtomicUsize::new(0), &Mutex::new(None), timeout)
 }
 
 /// `token`: what the first line must carry; `None` only for a connection the tests treat as
-/// having shown it. `roots`: what every request is confined to.
+/// having shown it. `roots`: what every request is confined to. `waiting`: where queued requests'
+/// gates are noted, for [`Running::stop`].
 #[allow(clippy::too_many_arguments)]
 fn serve_with_events(
     mut out: TcpStream,
     token: Option<&str>,
     roots: Option<Arc<Roots>>,
+    waiting: Option<&Waiting>,
     queue: Queue,
     ctx: CtxSlot,
     events: Arc<EventLog>,
@@ -382,6 +400,11 @@ fn serve_with_events(
                 }
                 let needs_frame = matches!(method.as_str(), "ui.screenshot" | "ui.input");
                 set_idle(None);
+                if let Some(waiting) = waiting {
+                    let mut gates = waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    gates.retain(|g| g.state() == RequestState::Open);
+                    gates.push(gate.clone());
+                }
                 pending.push(ControlRequest { id: id.clone(), method, params, reply: tx, state: gate.clone(), roots: roots.clone() });
                 drop(pending);
                 if let Some(c) = ctx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {

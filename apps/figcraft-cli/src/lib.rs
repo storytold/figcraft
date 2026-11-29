@@ -198,7 +198,7 @@ fn mcp_plan(a: &McpArgs, allowed: &dyn Fn() -> bool) -> CliResult<McpPlan> {
             Ok(McpPlan::Live(live::Options {
                 config_dir,
                 read_roots: a.roots.automation_read_root.iter().map(path).collect(),
-                write_root: a.roots.automation_write_root.first().map(path),
+                write_roots: a.roots.automation_write_root.iter().map(path).collect(),
                 servers,
                 timeout,
                 launch,
@@ -214,10 +214,8 @@ fn mcp(plan: McpPlan, io: &mut Io) -> CliResult<i32> {
         McpPlan::Attach { addr, timeout } => {
             let no_app = |e: std::io::Error| format!("can't reach the FigCraft app at {addr}: {e} (start it with `figcraft --control PORT`)");
             let mut b = figcraft_mcp::Attached::connect(&addr).map_err(no_app)?;
-            // The token file the app wrote for its port (or FIGCRAFT_CONTROL_TOKEN).
-            let port = addr.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok());
-            if let Some(token) = port.and_then(|p| live::control_app().client_token(p, None)) {
-                b = b.with_token(token.token);
+            if let Some(token) = attach_token(&addr, &live::control_app()) {
+                b = b.with_token(token);
             }
             let b = match timeout {
                 Some(t) => b.with_timeout(t).map_err(no_app)?,
@@ -238,6 +236,17 @@ fn mcp(plan: McpPlan, io: &mut Io) -> CliResult<i32> {
     let stdout = std::io::stdout();
     server.serve(stdin.lock(), stdout.lock()).map_err(|e| format!("stdio: {e}"))?;
     Ok(0)
+}
+
+/// The token `--attach ADDR` sends: for a loopback address the token file the app on this machine
+/// wrote for that port (or `FIGCRAFT_CONTROL_TOKEN`); for any other host only
+/// `FIGCRAFT_CONTROL_TOKEN`, since this machine's token file belongs to this machine's app.
+fn attach_token(addr: &str, app: &craft_control::auth::App) -> Option<String> {
+    let (host, port) = addr.rsplit_once(':')?;
+    let port = port.parse::<u16>().ok()?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let loopback = host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if loopback { app.client_token(port, None).map(|t| t.token) } else { app.env_token() }
 }
 
 /// The roots a headless MCP session is confined to: both kinds are required, and the servers in
@@ -365,7 +374,7 @@ where
 
 #[cfg(test)]
 mod mcp_roots_tests {
-    use super::{CliError, McpPlan, mcp_plan, mcp_roots};
+    use super::{CliError, McpPlan, attach_token, mcp_plan, mcp_roots};
     use crate::args::{McpArgs, RootArgs};
 
     fn args(attach: Option<&str>, headless: bool, read: &[&str], write: &[&str]) -> McpArgs {
@@ -392,8 +401,29 @@ mod mcp_roots_tests {
         // Needs a settings folder to find the app in; every test machine has a platform folder.
         let Ok(McpPlan::Live(live)) = mcp_plan(&args(None, false, &["in"], &["out", "more"]), &on) else { panic!("live") };
         assert_eq!(live.read_roots, [std::path::PathBuf::from("in")]);
-        assert_eq!(live.write_root, Some(std::path::PathBuf::from("out")));
+        assert_eq!(live.write_roots, [std::path::PathBuf::from("out"), std::path::PathBuf::from("more")], "every write root is kept");
         assert!(matches!(mcp_plan(&args(None, false, &[], &[]), &on), Ok(McpPlan::Live(_))));
+    }
+
+    fn token_folder() -> Option<std::path::PathBuf> {
+        Some(std::env::temp_dir().join(format!("figcraft-cli-attach-token-{}", std::process::id())))
+    }
+
+    // This machine's token file goes only to this machine's app, never to another host on the same
+    // port.
+    #[test]
+    fn attach_sends_the_local_token_only_to_loopback() {
+        let app = craft_control::auth::App { name: "FigCraft", data_dir: token_folder, env: |_| None, utc: |s| s.to_string(), default_port: 7979 };
+        let file = app.token_path(7979).unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "local-token\n").unwrap();
+        for local in ["127.0.0.1:7979", "localhost:7979", "[::1]:7979"] {
+            assert_eq!(attach_token(local, &app).as_deref(), Some("local-token"), "{local}");
+        }
+        for remote in ["192.168.0.2:7979", "example.com:7979", "[2001:db8::1]:7979"] {
+            assert_eq!(attach_token(remote, &app), None, "{remote}");
+        }
+        let _ = std::fs::remove_dir_all(token_folder().unwrap());
     }
 
     #[test]
