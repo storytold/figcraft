@@ -152,13 +152,19 @@ fn file_header_branch_menu_keyboard_and_accessibility() {
     use egui::accesskit::{HasPopup, Role};
 
     let mut s = Session::new();
-    s.execute("file.rename", &json!({"name": "App"})).unwrap();
+    let long_name = "Very Long Main File Name That Truncates In Sidebar";
+    s.execute("file.rename", &json!({"name": long_name})).unwrap();
     let mut u = Ui::new(s);
     u.run("branch.create", json!({"name": "Try"}));
 
     let nodes = accesskit_nodes(&mut u);
     assert!(
-        nodes.iter().any(|n| n.role() == Role::Tab && n.label() == Some("Try, branch of App")),
+        nodes.iter().any(|n| n.role() == Role::Label && n.label() == Some(long_name)),
+        "branch tab header exposes the full main file name as a non-editable label"
+    );
+    let expected_tab = format!("Try, branch of {long_name}");
+    assert!(
+        nodes.iter().any(|n| n.role() == Role::Tab && n.label() == Some(expected_tab.as_str())),
         "branch tab exposes its parent file in its accessible name"
     );
     let btn_node = nodes
@@ -186,4 +192,61 @@ fn file_header_branch_menu_keyboard_and_accessibility() {
     press_key(&mut u, Key::Escape);
     u.frame(vec![]);
     assert_eq!(crate::a11y::focused_name(&u.ctx), "Try, branches and version history", "Escape returns focus to the branch menu button");
+}
+
+#[test]
+fn detached_branch_window_focuses_main_window_and_omits_create_branch() {
+    let mut s = Session::new();
+    s.execute("file.rename", &json!({"name": "App"})).unwrap();
+    let mut u = Ui::new(s);
+    u.ctx.set_embed_viewports(false);
+    u.run("branch.create", json!({"name": "Try"}));
+    let main_uid = u.app.session.docs[0].uid;
+    let branch_win = crate::windows::open(&mut u.app, &u.ctx, Some(1), None, None).expect("detached branch window");
+
+    let run_branch_frame = |u: &mut Ui, events: Vec<egui::Event>| -> egui::FullOutput {
+        u.time += 1.0 / 60.0;
+        u.app.windows.current = branch_win;
+        u.app.session.active = 1;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0))),
+            time: Some(u.time),
+            events,
+            ..Default::default()
+        };
+        let app = &mut u.app;
+        let mut out = u.ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        out
+    };
+    let click_branch = |u: &mut Ui, p: egui::Pos2| -> egui::FullOutput {
+        let btn = |pressed| {
+            vec![
+                egui::Event::PointerMoved(p),
+                egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+            ]
+        };
+        run_branch_frame(u, btn(true));
+        run_branch_frame(u, btn(false));
+        run_branch_frame(u, vec![])
+    };
+
+    run_branch_frame(&mut u, vec![]);
+    let btn = u.ctx.read_response(egui::Id::unique("branch_menu_button")).expect("branch menu button").rect;
+    let out = click_branch(&mut u, btn.center());
+    assert!(find_text(&out, "Create branch…").is_none(), "Create branch is omitted when Main is in another window");
+
+    let main_item = out
+        .shapes
+        .iter()
+        .rev()
+        .find_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.text().trim() == "Main" => Some(t.pos + t.galley.size() / 2.0),
+            _ => None,
+        })
+        .expect("Main menu item");
+    click_branch(&mut u, main_item);
+    assert_eq!(u.app.session.active, 1, "detached window stays on its own branch tab");
+    assert_eq!(u.app.windows.focused, 0, "clicking Main focuses the window that owns Main");
+    assert_eq!(u.app.windows.active_doc(&u.app.session, 0), Some(main_uid), "Main becomes active in its owning window");
 }

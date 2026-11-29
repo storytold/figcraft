@@ -168,8 +168,10 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
             let shown = crate::widgets::elide_font(ui, &main_name, text_w, semibold(13.0));
             let tx = if rtl { nr.max.x - 2.0 } else { nr.min.x + 2.0 };
             ui.painter().text(pos2(tx, nr.center().y), align, &shown, semibold(13.0), t.text);
+            let resp = ui.interact(nr, ui.scope_id().with("branch_main_name"), Sense::hover());
+            a11y::label(&resp, &main_name);
             if shown != main_name {
-                ui.interact(nr, ui.scope_id().with("branch_main_name"), Sense::hover()).on_hover_text(&main_name);
+                resp.on_hover_text(&main_name);
             }
         } else {
             let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_default();
@@ -206,11 +208,11 @@ fn branch_header(app: &mut FigApp, ui: &mut Ui, head: Rect, rtl: bool) {
     use figcraft_engine::branches::BranchState;
 
     enum MenuAction {
-        SwitchMain(usize),
+        SwitchMain(u64),
         OpenBranch(String),
         Review,
         Archive,
-        CreateBranch(usize, bool),
+        CreateBranch(u64, bool),
         SaveVersion,
         ShowHistory,
     }
@@ -218,12 +220,13 @@ fn branch_header(app: &mut FigApp, ui: &mut Ui, head: Rect, rtl: bool) {
     let t = Tokens::get(ui.ctx());
     let main_idx = figcraft_engine::branches::file_tab(&app.session);
     let current_branch_id: Option<String> = app.session.ds().ok().and_then(|d| d.branch_of.as_ref().map(|(_, id)| id.clone()));
-    let (main_name, branches): (String, Vec<(String, String, BranchState)>) = app
+    let (main_uid, main_name, branches): (u64, String, Vec<(String, String, BranchState)>) = app
         .session
         .docs
         .get(main_idx)
-        .map(|m| (m.doc.name.clone(), m.branches.iter().map(|b| (b.id.clone(), b.name.clone(), b.state)).collect()))
+        .map(|m| (m.uid, m.doc.name.clone(), m.branches.iter().map(|b| (b.id.clone(), b.name.clone(), b.state)).collect()))
         .unwrap_or_default();
+    let main_in_window = app.shows(main_uid);
     let active_count = branches.iter().filter(|(_, _, s)| *s == BranchState::Active).count();
     let current_branch = current_branch_id.as_deref().and_then(|id| branches.iter().find(|(bid, _, _)| bid == id));
 
@@ -293,7 +296,7 @@ fn branch_header(app: &mut FigApp, ui: &mut Ui, head: Rect, rtl: bool) {
     crate::right::menu_popup(&resp).width(220.0).show(|ui| {
         if crate::right::menu_check(ui, current_branch_id.is_none(), tr("Main"), "") {
             if current_branch_id.is_some() {
-                chosen = Some(MenuAction::SwitchMain(main_idx));
+                chosen = Some(MenuAction::SwitchMain(main_uid));
             }
             ui.close();
         }
@@ -322,8 +325,8 @@ fn branch_header(app: &mut FigApp, ui: &mut Ui, head: Rect, rtl: bool) {
             }
             ui.separator();
         }
-        if crate::right::menu_item_beside_checks(ui, tr("Create branch…"), "") {
-            chosen = Some(MenuAction::CreateBranch(main_idx, current_branch_id.is_some()));
+        if main_in_window && crate::right::menu_item_beside_checks(ui, tr("Create branch…"), "") {
+            chosen = Some(MenuAction::CreateBranch(main_uid, current_branch_id.is_some()));
             ui.close();
         }
         if crate::right::menu_item_beside_checks(ui, tr("Save to version history…"), save_key) {
@@ -337,11 +340,16 @@ fn branch_header(app: &mut FigApp, ui: &mut Ui, head: Rect, rtl: bool) {
     });
 
     match chosen {
-        Some(MenuAction::SwitchMain(idx)) => {
-            app.run("doc.switch", json!({"index": idx}));
-        }
+        Some(MenuAction::SwitchMain(uid)) => crate::windows::focus_doc(app, ui.ctx(), uid),
         Some(MenuAction::OpenBranch(id)) => {
-            app.run("branch.open", json!({"id": id}));
+            let open_uid = figcraft_engine::branches::tab_of(&app.session, main_uid, &id).and_then(|i| app.session.docs.get(i)).map(|d| d.uid);
+            if let Some(uid) = open_uid
+                && !app.shows(uid)
+            {
+                crate::windows::focus_doc(app, ui.ctx(), uid);
+            } else {
+                app.run("branch.open", json!({"id": id}));
+            }
         }
         Some(MenuAction::Review) => crate::branch_ui::open(app, None),
         Some(MenuAction::Archive) => {
@@ -349,9 +357,9 @@ fn branch_header(app: &mut FigApp, ui: &mut Ui, head: Rect, rtl: bool) {
                 app.toast(tr("Branch archived"));
             }
         }
-        Some(MenuAction::CreateBranch(idx, from_branch)) => {
+        Some(MenuAction::CreateBranch(uid, from_branch)) => {
             if from_branch {
-                app.run("doc.switch", json!({"index": idx}));
+                crate::windows::focus_doc(app, ui.ctx(), uid);
             }
             crate::versions::start_branch(app);
         }
