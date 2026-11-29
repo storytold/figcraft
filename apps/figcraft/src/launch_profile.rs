@@ -27,7 +27,7 @@ mod tests {
 
     use craft_nightly::{NIGHTLY_V1_CONTRACT, StartupOptions, canonical_profile_root, parse_startup};
 
-    use super::{Profile, ProfileError};
+    use super::{Profile, ProfileError, current, prepare};
     use crate::build_flavor::BuildFlavor;
     use crate::profile_root;
 
@@ -106,5 +106,15 @@ mod tests {
             let launch = parse_startup(BuildFlavor::NightlyV1, &spec, argv.clone(), &StartupOptions::new()).unwrap();
             assert!(!launch.is_version_query(), "{argv:?}");
         }
+    }
+
+    #[test]
+    fn current_defaults_to_stable_and_prepare_handles_version_query_without_installing() {
+        assert_eq!(current(), &Profile::Stable);
+        let version = prepare(BuildFlavor::NightlyV1, args(&["--version"])).unwrap();
+        assert!(version.is_version_query());
+        assert_eq!(current(), &Profile::Stable);
+        let rejected = prepare(BuildFlavor::Stable, args(&["--launch-profile", NIGHTLY_V1_CONTRACT, "--profile-root", absolute(), "--"]));
+        assert!(matches!(rejected, Err(ProfileError::NightlyFlagsInStableBuild)));
     }
 }

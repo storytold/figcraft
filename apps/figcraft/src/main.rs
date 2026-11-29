@@ -688,3 +688,24 @@ mod refusal_dialog_tests {
         assert!(!refusal_dialog(BuildFlavor::Stable, true, false), "only a nightly refusal explains itself in a box");
     }
 }
+
+#[cfg(test)]
+mod launcher_delimiter_tests {
+    use std::ffi::OsString;
+
+    use super::has_launcher_delimiter;
+
+    fn args(values: &[&str]) -> Vec<OsString> {
+        values.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn recognizes_delimiter_immediately_after_nightly_header_flags() {
+        assert!(has_launcher_delimiter(&args(&["--launch-profile", "nightly-v1", "--profile-root", "/tmp/p", "--", "a.figcraft"])));
+        assert!(has_launcher_delimiter(&args(&["--launch-profile=nightly-v1", "--profile-root=/tmp/p", "--"])));
+        assert!(!has_launcher_delimiter(&args(&["--launch-profile", "nightly-v1", "--profile-root", "/tmp/p", "a.figcraft", "--", "b.figcraft"])));
+        assert!(!has_launcher_delimiter(&args(&["--launch-profile", "nightly-v1", "--profile-root", "/tmp/p"])));
+        assert!(!has_launcher_delimiter(&args(&["--", "a.figcraft"])));
+        assert!(!has_launcher_delimiter(&args(&[])));
+    }
+}

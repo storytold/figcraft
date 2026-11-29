@@ -116,7 +116,7 @@ mod tests {
 
     use super::{
         APP_ID, DISPLAY_NAME, FOLDER_ONLY_ENTRIES, FORBIDDEN_ENV_VARS, NIGHTLY_PACKAGE_ID, PORTABLE_MARKERS, STABLE_DIR_NAMES, STABLE_PACKAGE_ID,
-        spec_with,
+        spec, spec_with,
     };
 
     struct TempDir(PathBuf);
@@ -148,16 +148,17 @@ mod tests {
 
     #[test]
     fn spec_preserves_figcraft_isolation_policy() {
-        let spec = spec_with(|_| None);
-        assert_eq!(spec.app_id, APP_ID);
-        assert_eq!(spec.display_name, DISPLAY_NAME);
-        assert_eq!(spec.stable_dir_names, STABLE_DIR_NAMES);
-        assert_eq!(spec.stable_package_id, STABLE_PACKAGE_ID);
-        assert_eq!(spec.nightly_package_id, NIGHTLY_PACKAGE_ID);
-        assert_eq!(spec.profile_root_env, None);
-        assert_eq!(spec.forbidden_env_vars, FORBIDDEN_ENV_VARS);
-        assert_eq!(spec.portable_markers, PORTABLE_MARKERS);
-        assert_eq!(spec.folder_only_entries, FOLDER_ONLY_ENTRIES);
+        let isolated = spec_with(|_| None);
+        assert_eq!(isolated.app_id, APP_ID);
+        assert_eq!(isolated.display_name, DISPLAY_NAME);
+        assert_eq!(isolated.stable_dir_names, STABLE_DIR_NAMES);
+        assert_eq!(isolated.stable_package_id, STABLE_PACKAGE_ID);
+        assert_eq!(isolated.nightly_package_id, NIGHTLY_PACKAGE_ID);
+        assert_eq!(isolated.profile_root_env, None);
+        assert_eq!(isolated.forbidden_env_vars, FORBIDDEN_ENV_VARS);
+        assert_eq!(isolated.portable_markers, PORTABLE_MARKERS);
+        assert_eq!(isolated.folder_only_entries, FOLDER_ONLY_ENTRIES);
+        assert_eq!(spec().app_id, APP_ID);
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -167,6 +168,8 @@ mod tests {
             ("HOME", "/home/tester".into()),
             ("FIGCRAFT_STABLE_XDG_CONFIG_HOME", "/stable/config".into()),
             ("FIGCRAFT_STABLE_XDG_DATA_HOME", "/stable/data".into()),
+            ("FIGCRAFT_STABLE_XDG_CACHE_HOME", "".into()),
+            ("FIGCRAFT_STABLE_XDG_STATE_HOME", "relative/state".into()),
         ]
         .into_iter()
         .collect();
@@ -183,6 +186,8 @@ mod tests {
         ] {
             assert!(spec.extra_forbidden_roots.contains(&PathBuf::from(expected)), "missing {expected}");
         }
+        assert!(!spec.extra_forbidden_roots.contains(&PathBuf::from("relative/state/FigCraft")));
+        assert!(!spec.extra_forbidden_roots.contains(&PathBuf::from("FigCraft")));
     }
 
     #[cfg(target_os = "macos")]
