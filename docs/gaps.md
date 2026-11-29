@@ -317,6 +317,10 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   all in or all out are copied or kept in one piece. A view inside four nested clipping frames
   at 1,933% on a 2× display (4112 × 2292 device pixels, release, one thread): 119 → 87 ms, a band
   of it 18 → 12 ms.
+- **Landed (2026-11-29):** a gradient whose stops are all opaque counts as an opaque paint for
+  the entry below (#2736), so a soft shadow under a gradient-filled frame is cast from its
+  outline too. `zoomed_card_timings` with the card filled with such a gradient (release, one
+  thread, 4112 × 2292): 8 bands 3,950 → 130 ms, the slowest band 516 → 17 ms.
 - **Landed (2026-11-24):** a drop shadow of a shape or frame with opaque paints is cast from its
   outline: drawn only where it shows on the pixmap, and a blur of 8 device pixels or more is drawn
   smaller, blurred and scaled back up, on a grid that follows the shape (bands, patches and whole
