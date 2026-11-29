@@ -471,14 +471,19 @@ pub fn connect_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId
     let from = widgets::elide(ui, &from, r.max.x - PAD - from_x);
     ui.painter().text(pos2(from_x, r.center().y), Align2::LEFT_CENTER, from, regular(11.0), t.text_secondary);
     let mut edit: Option<(&str, String)> = None;
-    widgets::sublabels(ui, tr("Import path"), Some(tr("Name")));
+    // A raw template has no import line: its name takes the whole row.
+    let raw = lang == CodeLang::Raw;
+    widgets::sublabels(ui, if raw { tr("Name") } else { tr("Import path") }, (!raw).then(|| tr("Name")));
     let col = widgets::col_width(ui.available_width());
     row(ui, 32.0, |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
-        if let Some(v) = widgets::text_field(ui, Id::unique(("code_connect_import", owner, lang.id())), &link.import_path, col, tr("Import path")) {
+        if !raw
+            && let Some(v) = widgets::text_field(ui, Id::unique(("code_connect_import", owner, lang.id())), &link.import_path, col, tr("Import path"))
+        {
             edit = Some(("importPath", v));
         }
-        if let Some(v) = widgets::text_field(ui, Id::unique(("code_connect_name", owner, lang.id())), &link.name, col, tr("Component name")) {
+        let width = if raw { ui.available_width() - 2.0 * PAD } else { col };
+        if let Some(v) = widgets::text_field(ui, Id::unique(("code_connect_name", owner, lang.id())), &link.name, width, tr("Component name")) {
             edit = Some(("name", v));
         }
     });

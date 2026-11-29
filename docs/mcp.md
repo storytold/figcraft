@@ -14,10 +14,27 @@ The server lives in `crates/mcp` (`figcraft-mcp`) and is started by the CLI:
 
 | Command | Backend |
 |---|---|
-| `figcraft-cli mcp` | **Headless**: an in-process engine session with one untitled document. No window; renders with the CPU renderer. |
+| `figcraft-cli mcp` | **The open app, through the ArtCraft Launcher**: while the launcher's *Settings › AI agents › Let AI agents use Craft apps* names FigCraft, each call goes to the open FigCraft window (it is started when closed), otherwise headless. Without the switch: headless. |
+| `figcraft-cli mcp --headless` | **Headless**: an in-process engine session with one untitled document. No window; renders with the CPU renderer. |
 | `figcraft-cli mcp --attach <port>` | **Attached**: drives a running FigCraft app through its control channel (`figcraft --control <port>`). The user sees every change live. |
 
-`--attach` also takes `host:port`. The control channel only listens on 127.0.0.1. The app takes up
+**Through the ArtCraft Launcher.** The launcher's switch is the one place a person lets agents use
+the Craft apps; FigCraft has no agents switch of its own, and only the launcher writes MCP client
+configurations (its one `ArtCraft` entry reaches every app). While the switch names FigCraft (with
+the suite's `AI-MCP` flag on), the app listens on a free loopback port with a per-launch token and
+publishes `agent-connection.json` in its settings folder; `figcraft-cli mcp` reads that file before
+every call, so the client's configuration holds no port and no token, and the app may start, quit or
+restart while the client stays connected. Turning the switch off stops the listener and removes the
+file, with no restart. A Nightly never listens. What agents ask the window to read or write is confined
+to the agent folder (`Documents/ArtCraft/Agents/FigCraft`, made when missing), unless the app was
+started with automation roots of its own, which apply instead. A call that finds no window starts
+FigCraft and waits for it. A session without a window uses the automation roots given to the command, or else the agent
+folders (`Documents/ArtCraft/Agents/FigCraft`). Without the switch, plain `mcp` runs headless and
+needs both roots, as before.
+
+`--attach` also takes `host:port`. The control channel only listens on 127.0.0.1, and every
+connection shows the app's per-launch token first: `--attach` reads it from the token file the app
+wrote for that port (or `FIGCRAFT_CONTROL_TOKEN`; see [control-protocol.md](control-protocol.md)). The app takes up
 to 60 s over each request; `--timeout SECONDS` (1–600) raises that for a client that sends big
 batches: `figcraft-cli mcp --attach 7979 --timeout 300`. Headless has no such limit.
 
@@ -70,8 +87,10 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   and correct, for example `automation path rejected: /etc/x.png is outside the folders that may be
   written: /work/project/out`. Nothing is written and the server keeps serving.
 - Read and write authority are separate. With only `--automation-read-root` nothing can be written
-  to disk (`export` and the export commands without a `path` still return the bytes). Headless MCP
-  refuses to start unless both `--automation-read-root` and `--automation-write-root` are supplied.
+  to disk (`export` and the export commands without a `path` still return the bytes). Without the
+  ArtCraft Launcher's switch, or with `--headless`, headless MCP refuses to start unless both
+  `--automation-read-root` and `--automation-write-root` are supplied; with the switch on, a session
+  given no roots uses the agent folder.
   Attached MCP takes neither flag; the attached app's roots govern its file access.
 - The roots must be existing folders: a missing one, or a file, stops the server at startup.
   `initialize`'s `instructions` name the folders, so the agent knows where it may work.
@@ -170,8 +189,8 @@ The Linux AppImage bundles the CLI: `FigCraft.AppImage cli <args>` runs `figcraf
 ### Claude Code
 
 ```sh
-# headless
-claude mcp add figcraft -- /path/to/figcraft-cli mcp
+# headless (or, with the ArtCraft Launcher's agents switch on, the open app)
+claude mcp add figcraft -- /path/to/figcraft-cli mcp --automation-read-root DIR --automation-write-root DIR
 # drive the running app (start it with: figcraft --control 7979)
 claude mcp add figcraft-app -- /path/to/figcraft-cli mcp --attach 7979
 ```
@@ -438,7 +457,7 @@ a later step can use `{"$step": 0, "field": "ids/0"}` to target the first match.
 
 | Tool | What it does |
 |---|---|
-| `list_commands {filter?}` | Every command: id, label, menu, shortcut, undoable, params doc. |
+| `list_commands {filter?, brief?}` | Every command: id, label, menu, shortcut, undoable, params doc. `brief: true` leaves the params docs out (a fraction of the size, for scanning all commands) and matches `filter` against the id, label and menu only; one command's params come from `figcraft://command/{id}` (#2534). |
 | `run_command {command, params}` | Run any command (e.g. `align.left`, `layout.add`, `component.create`, `instance.place` (drop an instance at a page point into the frame or auto layout slot under it), `component.exposeInstance` / `instance.exposed` (nested instance properties on instances), `component.makeSlot` / `instance.slotInsert` / `instance.resetSlot` (slots, below), `inspect.code` (CSS, HTML + CSS for a whole frame, React, Leptos, Vue, SwiftUI, Jetpack Compose, ArkUI or Flutter for a layer; components take their properties as parameters and instances are calls, see Developer Mode below), `inspect.properties` (layout, auto layout, typography, fills, strokes and effects with their style and variable names; `colorFormat`: hex, rgb, css, hsl or hsb), `inspect.assets` (layers under the selection with export settings, icons and images, each with its `kind`), `inspect.code` takes `unit: rem` and `rootFontSize` for CSS, HTML, React, Leptos and Vue, `style.create`, `variable.bind`, `variable.update` (rename, describe, scope), `variable.set` with `{alias}` or a colour calculation (`{alpha}`, `{mix}`), `variable.renameMode` / `variable.removeMode`, `variable.deleteCollection`, `proto.interaction.add`, `codeConnect.set` (components linked to real code, see Developer Mode below)). |
 | `batch {commands: [{command, params}], label?}` | Several commands as one undo step (`command.batch`), which keeps one copy of the document however many steps there are (an `edit.undo` step undoes the batch's edits so far together); all-or-nothing for open documents and their document state. Failed inner commands are removed from the journal; preferences, clipboard, tool state and UI requests are not rolled back. A step can use what an earlier step returned: name it with `"as": "card"` and `{"$ref": "card"}` anywhere in a later step's params becomes the `id` in its result (`{"$step": n}` does the same by zero-based position); `"field"` takes another key or a slash path such as `ids/0` (see Step references below). |
 | `create_node {type, x, y, width, height, parent, index, name, text, path, props, fields?, outline?}` | Create a frame, rectangle, ellipse, polygon, star, line, arrow, text, vector, section, component or slice; returns `{id, node}`. `warnings` reports a fontStyle that draws in another face. `fields` / `outline` shrink `node` as they do for `get_node`; a bad option is an error and creates nothing. |
@@ -1090,7 +1109,7 @@ past the frame's own edges scrolls only as its `overflow` allows (else it's clip
 layers stay on screen (pinned to the edges their constraints name). With `responsive: true` (saved
 in the file) the presented frame is instead resized to the device's screen, or without a device to
 the presenter's window at 100%, and its constraints and auto layout respond as when it is resized
-in the editor (an axis it hugs keeps hugging its content); the file's frames don't change. `proto.present {start?}` plays the prototype full-window and `proto.preview
+in the editor (an axis it hugs keeps hugging its content); the file's frames don't change. `proto.present {start?, link?}` plays the prototype full-window (`link`: a prototype link, `figcraft://present/<frame id>`, as `proto.link {start?}` gives it and Cmd/Ctrl+L in the presenter copies it) and `proto.preview
 {start?}` in a resizable pane over the canvas that follows edits live; `proto.closePreview` closes
 it. `proto.presentOptions {scale?, deviceFrame?, hotspotHints?, inspect?, hideUi?}` sets how the
 full-window presenter sizes the prototype (`fit` scales it down to fit, `fitWidth` fills the width,
@@ -1245,6 +1264,15 @@ most when it can't be reached).
   property's other bound layers (in every variant of a set) follow. New instances start from the
   default; existing instances keep the values they have. Files open as saved: a main whose bound
   layer disagrees with the default stays that way until one of them is edited.
+- **Text and instance swap properties**: on the main component, the value is the text of the bound
+  layer, or the component its bound nested instance shows. A new instance starts from what its
+  main shows (for a variant, that variant's own layer; text a variable sets starts from the
+  default). Editing that text (`node.set {characters}`, typing) or swapping that instance
+  (`instance.swap`) on a lone main sets the default. In a set, the variants share the default but
+  each can show its own value, so editing one variant changes neither the default nor the other
+  variants. `component.editProperty {name, default}` puts the new default in the main's bound
+  layers: every one on a lone main, and in a set those that showed the old default. Existing
+  instances keep the values they have; an edit inside an instance is that instance's value.
 - `component.pushChanges {id?}` copies the instance's overrides into its main (from a layer of a
   nested instance too: always into the outer instance's main).
 
@@ -2002,7 +2030,7 @@ permissions: without it nothing is downloaded); `plugin.directory.publish {path 
   corner smoothing and arcs are `// not mapped: …` comments. Components and instances are written as the frames they are;
   `inspect.componentCode` and code connect do not take `uno` yet.
 - **Code connect:** link a component (a variant links its set) to the code component it is built
-  as, per language (`react`, `leptos`, `vue`, `swiftui`, `compose`, `arkui`, `flutter`): `codeConnect.set {id?, language?, importPath?,
+  as, per language (`react`, `leptos`, `vue`, `swiftui`, `compose`, `arkui`, `flutter`, `raw`): `codeConnect.set {id?, language?, importPath?,
   name?, template?}` (undoable; fields left out keep their value; the defaults are the generated
   name and a call passing every property) → `{component, language, code, unknown}`. Templates are
   text, never executed: `{property}` (its name or parameter name) is the instance's value escaped
@@ -2024,7 +2052,13 @@ permissions: without it nothing is downloaded); `plugin.directory.publish {path 
   template, import, code}` with the snippet as `usage`. Example: template `<Button
   variant="primary" icon="{Has icon ? "cart" : "none"}">{label}</Button>` with import path
   `@acme/ui` gives `import { Button } from "@acme/ui";` then `<Button variant="primary" icon="none">{"Buy
-  now"}</Button>`. `codeConnect.remove {id?, language?}` (no language: all). `codeConnect.export
+  now"}</Button>`. `raw` is for template languages used without an import, such as Blade,
+  Django, ERB or Twig: no import line (`importPath` is refused), and each value goes into the
+  template as plain text, with nothing escaped or quoted. `<livewire:card title="{Title}" />` gives
+  `<livewire:card title="Buy now" />`. A new raw link's template is `<Name prop="{prop}" … />`. In
+  `inspect.code {language: raw}`, a layer that isn't connected in raw comes back as HTML + CSS, and
+  `inspect.componentCode` doesn't take `raw` (a template has no component definition).
+  `codeConnect.remove {id?, language?}` (no language: all). `codeConnect.export
   {path?}` → `{text, links}` (or writes the file): `{version: 1, links: [{component, language,
   importPath, name, template, source?, values?, notes?}]}`, sorted, meant to live in the code
   repository as `figcraft.connect.json` (writing a file that's there keeps its other top-level keys

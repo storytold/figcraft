@@ -56,6 +56,8 @@ impl FigApp {
             applied_acks: Vec::new(),
             applied_input: None,
             control_input_queued: false,
+            control_input_roots: None,
+            applied_roots: None,
             applied_frame: None,
             clock: FrameClock::default(),
             capture: crate::control::CaptureState::default(),
@@ -422,6 +424,7 @@ impl FigApp {
         menus::popups(self, &ctx);
         variable_ui::picker(self, &ctx);
         style_picker::show(self, &ctx);
+        crate::component_panel::prop_edit_window(self, &ctx);
         self.end_unwanted_text_preview(&ctx);
         self.end_pen_outside_design();
         dialogs::show(self, &ctx);

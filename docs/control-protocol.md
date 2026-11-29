@@ -11,10 +11,21 @@ The app listens on `127.0.0.1:<port>` only. Each connection carries **newline-de
 one request object per line, one reply line per request, in order.
 
 ```text
-request:  {"id": 1, "method": "engine.execute", "params": {...}}
+request:  {"id": 1, "method": "engine.execute", "params": {...}, "token": "…"}
 reply:    {"id": 1, "ok": true, "result": ...}
           {"id": 1, "ok": false, "error": "message"}
 ```
+
+**The token.** Each launch makes a random token and writes it to a file only the user can read:
+`<settings folder>/control/<port>.token` for `--control PORT` (`FIGCRAFT_CONTROL_DIR` names another
+folder), `<settings folder>/agent-control.token` for the port the ArtCraft Launcher's agents switch
+opens (named, with the port, in `agent-connection.json`). `FIGCRAFT_CONTROL_TOKEN` (at least 32
+characters) sets it instead, for harnesses and sandboxes whose clients can't read the file. A
+connection's first request carries it as `"token"`; later ones may. A first request without it, or
+with another, gets an error and the connection ends before anything is queued; so does a connection
+that sends nothing for 5 s. The port is bound before the file is written, so a second launch on a
+taken port leaves the running app's token alone, and an app that can't write the file doesn't
+listen.
 
 Requests are queued and run on the UI thread at the start of the next frame, so replies reflect the
 real UI state. A request that the UI doesn't answer within 60 s gets a timeout error that says what
@@ -461,8 +472,10 @@ Close the app (every window, without asking about unsaved changes).
 ```sh
 port=7979
 figcraft --control $port &
+sleep 2
+token=$(cat "$HOME/.config/FigCraft/control/$port.token")   # macOS: ~/Library/Application Support/FigCraft
 exec 3<>/dev/tcp/127.0.0.1/$port
-echo '{"id":1,"method":"engine.execute","params":{"command":"frame.create","params":{"preset":"iPhone 16","x":0,"y":0}}}' >&3
+echo '{"id":1,"method":"engine.execute","params":{"command":"frame.create","params":{"preset":"iPhone 16","x":0,"y":0}},"token":"'$token'"}' >&3
 read -r reply <&3; echo "$reply"
 echo '{"id":2,"method":"ui.screenshot","params":{"path":"/tmp/figcraft.png"}}' >&3
 read -r reply <&3; echo "$reply"

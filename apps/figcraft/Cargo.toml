@@ -21,6 +21,11 @@ figcraft-text = { workspace = true }
 craft-window = { workspace = true }
 # The suite's settings folder: `FIGCRAFT_CONFIG_DIR`, a portable marker, then the platform folder.
 craft-settings = { workspace = true }
+# Shared nightly profile isolation, launch protocol, and security fence.
+craft-nightly = { workspace = true }
+# The control channel's token and the ArtCraft Launcher's agents switch (src/agents.rs).
+craft-control = { workspace = true }
+chrono = { workspace = true }
 egui = { workspace = true }
 # `links`: without it eframe drops every `ctx.open_url` and hyperlink click (the update prompt's
 # What's new and Download, About, Credits) with only a log warning.

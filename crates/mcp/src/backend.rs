@@ -81,6 +81,8 @@ pub fn decode_data(v: &Value) -> Result<Vec<u8>, String> {
 const MAX_REPLY: usize = 512 * 1024 * 1024;
 
 /// A running FigCraft app, reached through its loopback control port (`figcraft --control PORT`).
+/// Each request carries the app's control token ([`Attached::with_token`]), which the app checks on
+/// a connection's first request.
 pub struct Attached {
     addr: String,
     conn: Option<(BufReader<TcpStream>, TcpStream)>,
@@ -89,12 +91,14 @@ pub struct Attached {
     max_reply: usize,
     /// How long the app is asked to wait for each request; `None`: its own 60 s.
     timeout: Option<Duration>,
+    /// The app's control token, sent with every request (a reconnect starts a new connection).
+    token: Option<String>,
 }
 
 impl Attached {
     /// Connect to `addr` (e.g. `127.0.0.1:7979`), failing fast when nothing is listening.
     pub fn connect(addr: &str) -> std::io::Result<Self> {
-        let mut r = Self { addr: addr.to_string(), conn: None, next_id: 1, max_reply: MAX_REPLY, timeout: None };
+        let mut r = Self { addr: addr.to_string(), conn: None, next_id: 1, max_reply: MAX_REPLY, timeout: None, token: None };
         r.reconnect()?;
         Ok(r)
     }
@@ -105,6 +109,12 @@ impl Attached {
         self.timeout = Some(timeout);
         self.reconnect()?;
         Ok(self)
+    }
+
+    /// Send `token`, the app's control token from the file it wrote, with every request.
+    pub fn with_token(mut self, token: impl Into<String>) -> Self {
+        self.token = Some(token.into());
+        self
     }
 
     /// Connect to `127.0.0.1:port`.
@@ -176,8 +186,13 @@ impl Backend for Attached {
         let id = self.next_id;
         self.next_id += 1;
         let mut line = json!({"id": id, "method": method, "params": params});
-        if let (Some(t), Some(fields)) = (self.timeout, line.as_object_mut()) {
-            fields.insert("timeoutMs".into(), json!(u64::try_from(t.as_millis()).unwrap_or(u64::MAX)));
+        if let Some(fields) = line.as_object_mut() {
+            if let Some(t) = self.timeout {
+                fields.insert("timeoutMs".into(), json!(u64::try_from(t.as_millis()).unwrap_or(u64::MAX)));
+            }
+            if let Some(token) = &self.token {
+                fields.insert("token".into(), json!(token));
+            }
         }
         let line = line.to_string();
         if self.conn.is_none() || self.stale() {

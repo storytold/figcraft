@@ -20,6 +20,7 @@
 #[cfg(all(target_os = "windows", target_env = "gnu", not(windows_slim_errors)))]
 compile_error!("Windows GNU builds must set windows_slim_errors to keep UI Automation responsive");
 
+mod agents;
 #[cfg(target_os = "macos")]
 mod apple_events;
 mod args;
@@ -86,6 +87,9 @@ struct App {
     /// earlier session's record stays for the next start to report (a renderer failure before the
     /// first frame must not acknowledge it).
     nightly_notice_pending: bool,
+    /// The ArtCraft Launcher's agents switch and the listener it turns on and off (#2740); `None`
+    /// in a Nightly, which never opens the control channel, or with no settings folder.
+    agents: Option<agents::Agents>,
 }
 
 impl eframe::App for App {
@@ -100,6 +104,12 @@ impl eframe::App for App {
             }
         }
         let title = with_app(|fig| {
+            if let Some(agents) = self.agents.as_mut() {
+                let (queue, slot, events) = (&self.queue, &self.ctx_slot, &fig.session.events);
+                agents.tick(&mut |listener, token, roots| {
+                    control_server::serve_listener(listener, token, roots, queue.clone(), slot.clone(), events.clone())
+                });
+            }
             control_server::drain_queue(&self.queue, &mut fig.control_queue);
             // Phase-safe background work: control queues, autosave/recovery deadlines, live polling.
             // It runs on logic-only callbacks too, so it never reads UI input.
@@ -156,6 +166,10 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        // Agents can't reach a closing app: its connection file goes first.
+        if let Some(agents) = self.agents.as_mut() {
+            agents.stop();
+        }
         // With the app out of reach (busy), its recovery copies stay for the next start.
         let copies = recovery::lock(&self.recovery).take();
         with_app(|fig| {
@@ -222,34 +236,50 @@ fn report_launch_profile_error(error: &str) -> ! {
     std::process::exit(2)
 }
 
+/// Whether `argv` begins with explicit `--launch-profile`/`--profile-root` flags followed
+/// immediately by `--` (which `craft-nightly` strips from `passthrough_args`).
+fn has_launcher_delimiter(argv: &[std::ffi::OsString]) -> bool {
+    let mut i = 0;
+    let mut saw_flag = false;
+    while let Some(arg) = argv.get(i).and_then(|a| a.to_str()) {
+        if arg == craft_nightly::LAUNCH_PROFILE_FLAG || arg == craft_nightly::PROFILE_ROOT_FLAG {
+            saw_flag = true;
+            i += 2;
+        } else if arg.starts_with("--launch-profile=") || arg.starts_with("--profile-root=") {
+            saw_flag = true;
+            i += 1;
+        } else {
+            return saw_flag && arg == "--";
+        }
+    }
+    false
+}
+
 /// Select the immutable launch profile before any startup service or side effect, and answer the
 /// version query first: `None` means the query did (there is nothing left to start).
 ///
-/// Stable keeps its arguments and its directory policy untouched; only a Nightly build answers the
-/// Launcher's `--launch-profile nightly-v1 --profile-root <dir> --version` form.
+/// Stable keeps its arguments and its directory policy untouched; a Nightly build self-isolates
+/// into `craft_nightly::canonical_profile_root("figcraft")` on direct launch or uses the
+/// Launcher's `--launch-profile nightly-v1 --profile-root <dir>` override.
 fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
     let argv: Vec<_> = std::env::args_os().skip(1).collect();
     let nightly_build = build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1;
-    if nightly_build && (build_flavor::version_query(&argv) || launch_profile::version_query(&argv)) {
+    // A bare version query must not resolve HOME or LOCALAPPDATA.
+    if nightly_build && matches!(argv.as_slice(), [arg] if arg == "--version" || arg == "-V") {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), "FigCraft {}", build_flavor::version(build_flavor::COMPILED, env!("FIGCRAFT_BUILT_VERSION")));
+        return None;
+    }
+    let launcher_delimited = nightly_build && has_launcher_delimiter(&argv);
+    let early = launch_profile::prepare(build_flavor::COMPILED, argv).unwrap_or_else(|error| report_launch_profile_error(&error.to_string()));
+    if nightly_build && early.is_version_query() {
         // Before root validation, logging, the update helper, fonts or any window: a runner reads
         // this line and the process ends. Nothing else may be printed here.
         use std::io::Write as _;
         let _ = writeln!(std::io::stdout(), "FigCraft {}", build_flavor::version(build_flavor::COMPILED, env!("FIGCRAFT_BUILT_VERSION")));
         return None;
     }
-    let early = launch_profile::parse(argv)
-        .and_then(|launch| {
-            build_flavor::require_profile(build_flavor::COMPILED, &launch.profile)?;
-            initialize_nightly_identity()?;
-            Ok(launch)
-        })
-        .and_then(|launch| {
-            launch_profile::prepare(launch, |root| {
-                launch_profile::validate_root(root, |key| std::env::var_os(key), std::env::current_exe().ok().as_deref())
-            })
-        })
-        .unwrap_or_else(|error| report_launch_profile_error(&error));
-    if let Err(error) = launch_profile::install(early.profile) {
+    if let Err(error) = initialize_nightly_identity() {
         report_launch_profile_error(&error);
     }
     if let Some(root) = launch_profile::current().root() {
@@ -259,7 +289,18 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
         // fonts inside its own profile instead.
         figcraft_engine::fonts::download::use_store_dir(root.join("Fonts"));
     }
-    Some(early.args)
+    let args = if launcher_delimited {
+        std::iter::once(std::ffi::OsString::from("--")).chain(early.passthrough_args).collect()
+    } else {
+        early.passthrough_args
+    };
+    Some(args)
+}
+
+fn open_startup_files(app: &mut FigApp, files: &[String]) {
+    for path in files {
+        app.run_user("file.open", json!({"path": path}));
+    }
 }
 
 fn main() -> eframe::Result {
@@ -352,19 +393,17 @@ fn main() -> eframe::Result {
     if let Some(prefs) = svc.prefs.clone() {
         session.prefs = prefs;
     }
-    // A file that won't open is said in the window too: it may have been double-clicked.
-    let mut failed_open = None;
-    for f in &args.files {
-        if let Err(e) = session.execute("file.open", &json!({"path": f})) {
-            log::error!("{f}: {e}");
-            let name = std::path::Path::new(f).file_name().map_or_else(|| f.into(), |n| n.to_string_lossy());
-            failed_open = Some(format!("{name}: {e}"));
-        }
-    }
+    let first_run = svc.prefs.is_none() && args.join.is_none();
+    // Initialise the interface language before opening files, as startup can now show an import
+    // report or retry prompt just like File > Open.
+    figcraft_ui_egui::i18n::set(&session.prefs.language, figcraft_ui_egui::Services::system_language(&svc).as_deref());
+    let mut fig = FigApp::new(session, Box::new(svc));
+    open_startup_files(&mut fig, &args.files);
+    let session = &mut fig.session;
     let mut opened: Vec<u64> = session.docs.iter().map(|d| d.uid).collect();
     // Documents a crashed or killed run left unsaved come back; this run keeps its own copies.
     let recovery_root = services::config_dir().map(|d| d.join("Recovery"));
-    let recovered = recovery_root.as_deref().map(|r| recovery::recover_all(r, &mut session)).unwrap_or_default();
+    let recovered = recovery_root.as_deref().map(|r| recovery::recover_all(r, session)).unwrap_or_default();
     let mut copies = recovery_root.as_deref().and_then(recovery::Recovery::start);
     // Copies of online files stay until their files arrive from their servers.
     if let Some(r) = copies.as_mut() {
@@ -380,7 +419,7 @@ fn main() -> eframe::Result {
         session.live.links = figcraft_collab_net::links::system();
         session.invite_links_startup();
     }
-    let first_run = svc.prefs.is_none() && args.join.is_none();
+    let mut failed_open = None;
     if reopens_files(first_run, session.prefs.start_on_home) {
         let before: Vec<u64> = session.docs.iter().map(|d| d.uid).collect();
         for (path, e) in session.reopen_files() {
@@ -397,16 +436,13 @@ fn main() -> eframe::Result {
     if session.docs.is_empty() && opens_new_file(first_run, port.is_some()) {
         let _ = session.execute("file.new", &json!({}));
     }
-    // The interface language from the first frame on, and for the message when the window can't
-    // open (no frame then).
-    figcraft_ui_egui::i18n::set(&session.prefs.language, figcraft_ui_egui::Services::system_language(&svc).as_deref());
-    let mut fig = FigApp::new(session, Box::new(svc));
     if nightly {
         // The Launcher keeps the Nightly on the version it installed.
         fig.disable_updates();
     } else {
         fig.set_startup_update_check(true);
     }
+    let own_roots = roots.is_some();
     fig.automation_roots = roots;
     fig.ui.home = false;
     // Files named on the command line or reopened are the user's too: their missing fonts are
@@ -421,7 +457,16 @@ fn main() -> eframe::Result {
     }
     let queue: Arc<Mutex<Vec<ControlRequest>>> = Arc::new(Mutex::new(Vec::new()));
     if let Some(p) = port {
-        control_server::start(p, graphics::port_wait(), queue.clone(), ctx_slot.clone(), fig.session.events.clone());
+        let (q, slot, events) = (queue.clone(), ctx_slot.clone(), fig.session.events.clone());
+        match agents::serve_port(p, graphics::port_wait(), &mut |listener, token, roots| {
+            control_server::serve_listener(listener, token, roots, q.clone(), slot.clone(), events.clone())
+        }) {
+            Ok(_) => eprintln!("FigCraft control server listening on 127.0.0.1:{p}"),
+            Err(e) => {
+                log::error!("control server: {e}");
+                eprintln!("FigCraft control server on port {p}: {e}");
+            }
+        }
     }
     let icon = services::window_icon();
     // The app id is the Wayland app_id and the X11 window class on Linux: the desktop entry's name
@@ -511,6 +556,14 @@ fn main() -> eframe::Result {
                 nightly: exit_record,
                 nightly_notice: exit_notice,
                 nightly_notice_pending,
+                agents: if nightly {
+                    None
+                } else {
+                    services::config_dir().map(|dir| {
+                        let ctx = cc.egui_ctx.clone();
+                        agents::Agents::watch(dir, own_roots, move || ctx.request_repaint())
+                    })
+                },
                 // The custom title bar's undecorated window must stay borderless, or its caption
                 // and border offset the content and the pointer on some Windows systems (#1343).
                 window_frame: window_frame::WindowFrame::new(custom_titlebar),
@@ -665,5 +718,26 @@ mod refusal_dialog_tests {
         assert!(!refusal_dialog(BuildFlavor::NightlyV1, true, true), "macOS has no run loop yet: the modal would hang");
         assert!(!refusal_dialog(BuildFlavor::NightlyV1, false, false), "a headless session has no box");
         assert!(!refusal_dialog(BuildFlavor::Stable, true, false), "only a nightly refusal explains itself in a box");
+    }
+}
+
+#[cfg(test)]
+mod launcher_delimiter_tests {
+    use std::ffi::OsString;
+
+    use super::has_launcher_delimiter;
+
+    fn args(values: &[&str]) -> Vec<OsString> {
+        values.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn recognizes_delimiter_immediately_after_nightly_header_flags() {
+        assert!(has_launcher_delimiter(&args(&["--launch-profile", "nightly-v1", "--profile-root", "/tmp/p", "--", "a.figcraft"])));
+        assert!(has_launcher_delimiter(&args(&["--launch-profile=nightly-v1", "--profile-root=/tmp/p", "--"])));
+        assert!(!has_launcher_delimiter(&args(&["--launch-profile", "nightly-v1", "--profile-root", "/tmp/p", "a.figcraft", "--", "b.figcraft"])));
+        assert!(!has_launcher_delimiter(&args(&["--launch-profile", "nightly-v1", "--profile-root", "/tmp/p"])));
+        assert!(!has_launcher_delimiter(&args(&["--", "a.figcraft"])));
+        assert!(!has_launcher_delimiter(&args(&[])));
     }
 }

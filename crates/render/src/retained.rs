@@ -68,8 +68,8 @@ struct Sensitive {
     pattern_sources: Vec<NodeId>,
 }
 
-/// The paints a vector's regions or a text's runs draw with besides the layer's own fills.
-fn own_paints(n: &Node) -> impl Iterator<Item = &figcraft_color::Paint> {
+/// The paints a vector's regions or a text's style and runs draw with besides the layer's own fills.
+pub(crate) fn own_paints(n: &Node) -> impl Iterator<Item = &figcraft_color::Paint> {
     let regions = match &n.kind {
         NodeKind::Vector { network } => network.regions.as_slice(),
         _ => &[],
