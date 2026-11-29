@@ -1200,6 +1200,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-ai-agents"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-ai-integrations?rev=d94a3593adcff504eaaad9e5aee4c84fd2f07a72#d94a3593adcff504eaaad9e5aee4c84fd2f07a72"
+dependencies = [
+ "dirs",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "craft-appkit"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=27c2cbf821ccf3842f789484f0234460cfcd07a6#27c2cbf821ccf3842f789484f0234460cfcd07a6"
@@ -1274,6 +1284,32 @@ dependencies = [
  "craft-cms",
  "craft-color",
  "serde",
+]
+
+[[package]]
+name = "craft-control"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=27c2cbf821ccf3842f789484f0234460cfcd07a6#27c2cbf821ccf3842f789484f0234460cfcd07a6"
+dependencies = [
+ "craft-ai-agents",
+ "craft-atomic",
+ "craft-control-protocol",
+ "craft-flags",
+ "craft-platform",
+ "dirs",
+ "log",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "craft-control-protocol"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=27c2cbf821ccf3842f789484f0234460cfcd07a6#27c2cbf821ccf3842f789484f0234460cfcd07a6"
+dependencies = [
+ "getrandom 0.3.4",
+ "serde_json",
+ "subtle",
 ]
 
 [[package]]
@@ -1362,6 +1398,16 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "craft-flags"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=27c2cbf821ccf3842f789484f0234460cfcd07a6#27c2cbf821ccf3842f789484f0234460cfcd07a6"
+dependencies = [
+ "craft-atomic",
+ "dirs",
+ "toml_edit",
 ]
 
 [[package]]
@@ -2730,6 +2776,8 @@ name = "figcraft"
 version = "0.18.1"
 dependencies = [
  "arboard",
+ "chrono",
+ "craft-control",
  "craft-menu",
  "craft-nightly",
  "craft-settings",
@@ -2766,6 +2814,8 @@ dependencies = [
  "clap",
  "clap_complete",
  "clap_mangen",
+ "craft-control",
+ "craft-settings",
  "figcraft-collab-net",
  "figcraft-doc",
  "figcraft-engine",

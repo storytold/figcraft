@@ -26,12 +26,13 @@ macro_rules! errln {
 
 mod args;
 mod files;
+mod live;
 mod perf;
 
 use std::ffi::OsString;
 use std::io::Write;
 
-use args::{Cli, Command, ConnectCommand, PluginCommand, RootArgs};
+use args::{Cli, Command, ConnectCommand, McpArgs, PluginCommand, RootArgs};
 use serde_json::{Value, json};
 
 /// The automation roots a file subcommand was given, if any. Omitting both leaves the run
@@ -77,9 +78,10 @@ pub type CliResult<T> = Result<T, CliError>;
 fn dispatch(cli: Cli, io: &mut Io) -> CliResult<i32> {
     check(&cli.command)?;
     // Headless MCP is always confined (AGENTS.md: agent entry points refuse to start without both
-    // roots); checked before the fonts are scanned, so a usage error comes back at once.
-    let mcp_roots = match &cli.command {
-        Command::Mcp(a) if a.attach.is_none() => Some(mcp_roots(&a.roots, &a.automation_allow_servers)?),
+    // roots, unless the ArtCraft Launcher's switch lets agents in, which gives them the agent
+    // folders); checked before the fonts are scanned, so a usage error comes back at once.
+    let mcp_plan = match &cli.command {
+        Command::Mcp(a) => Some(mcp_plan(a, &live::launcher_allows)?),
         _ => None,
     };
     if !cli.no_system_fonts {
@@ -112,7 +114,7 @@ fn dispatch(cli: Cli, io: &mut Io) -> CliResult<i32> {
             Ok(0)
         }
         // `--attach` conflicts with the roots: the app runs the commands, only its own roots can confine them.
-        Command::Mcp(a) => mcp(a.attach.as_deref(), a.timeout, mcp_roots, io),
+        Command::Mcp(_) => mcp(mcp_plan.ok_or_else(|| CliError::Failed("no MCP plan".into()))?, io),
         Command::Plugin { command: PluginCommand::Publish(a) } => publish_plugin(&a.folder, &a.server, a.key.as_deref(), io),
         Command::Connect { command: ConnectCommand::Publish(a) } => {
             confined(&a.roots, || files::connect_publish(&a.file, &a.mappings, a.dry_run, io))
@@ -170,17 +172,60 @@ fn publish_plugin(folder: &str, server: &str, key: Option<&str>, io: &mut Io) ->
     Ok(0)
 }
 
-fn mcp(attach: Option<&str>, timeout: Option<u64>, roots: Option<figcraft_engine::file_access::Roots>, io: &mut Io) -> CliResult<i32> {
-    let backend: Box<dyn figcraft_mcp::Backend> = match attach {
-        Some(addr) => {
-            let no_app = |e: std::io::Error| format!("can't reach the FigCraft app at {addr}: {e} (start it with `figcraft --control PORT`)");
-            let b = figcraft_mcp::Attached::connect(addr).map_err(no_app)?;
-            match timeout {
-                Some(secs) => Box::new(b.with_timeout(std::time::Duration::from_secs(secs)).map_err(no_app)?),
-                None => Box::new(b),
-            }
+/// How `figcraft-cli mcp` serves.
+enum McpPlan {
+    /// `--attach ADDR`: the app started with `--control`, its token read from the file it wrote.
+    Attach { addr: String, timeout: Option<std::time::Duration> },
+    /// No window: `--headless`, or the ArtCraft Launcher's switch doesn't let agents use FigCraft.
+    Headless(figcraft_engine::file_access::Roots),
+    /// The open window while the launcher's switch lets agents in, otherwise headless (#2740).
+    Live(live::Options),
+}
+
+/// What `a` asks for. `allowed` reads the launcher's switch; it is asked only when it decides
+/// (no `--attach`, no `--headless`).
+fn mcp_plan(a: &McpArgs, allowed: &dyn Fn() -> bool) -> CliResult<McpPlan> {
+    let timeout = a.timeout.map(std::time::Duration::from_secs);
+    if let Some(addr) = &a.attach {
+        return Ok(McpPlan::Attach { addr: addr.clone(), timeout });
+    }
+    let config_dir = live::settings_dir();
+    match config_dir {
+        Some(config_dir) if !a.headless && allowed() => {
+            let servers = allowed_servers(&a.automation_allow_servers)?;
+            let path = |d: &String| std::path::PathBuf::from(d);
+            let launch = std::env::current_exe().ok().and_then(|cli| craft_control::agents::launcher(&cli, "figcraft"));
+            Ok(McpPlan::Live(live::Options {
+                config_dir,
+                read_roots: a.roots.automation_read_root.iter().map(path).collect(),
+                write_roots: a.roots.automation_write_root.iter().map(path).collect(),
+                servers,
+                timeout,
+                launch,
+                consent: Box::new(live::launcher_allows),
+            }))
         }
-        None => Box::new(figcraft_mcp::Headless::new()),
+        _ => Ok(McpPlan::Headless(mcp_roots(&a.roots, &a.automation_allow_servers)?)),
+    }
+}
+
+fn mcp(plan: McpPlan, io: &mut Io) -> CliResult<i32> {
+    let (backend, roots): (Box<dyn figcraft_mcp::Backend>, _) = match plan {
+        McpPlan::Attach { addr, timeout } => {
+            let no_app = |e: std::io::Error| format!("can't reach the FigCraft app at {addr}: {e} (start it with `figcraft --control PORT`)");
+            let mut b = figcraft_mcp::Attached::connect(&addr).map_err(no_app)?;
+            if let Some(token) = attach_token(&addr, &live::control_app()) {
+                b = b.with_token(token);
+            }
+            let b = match timeout {
+                Some(t) => b.with_timeout(t).map_err(no_app)?,
+                None => b,
+            };
+            (Box::new(b), None)
+        }
+        McpPlan::Headless(roots) => (Box::new(figcraft_mcp::Headless::new()), Some(roots)),
+        // Each route confines itself: the window by the app's own roots, a headless session by its folders.
+        McpPlan::Live(options) => (Box::new(live::LiveBackend::new(options)), None),
     };
     errln!(io, "figcraft MCP server ({}) on stdio", backend.describe());
     if let Some(r) = &roots {
@@ -193,6 +238,17 @@ fn mcp(attach: Option<&str>, timeout: Option<u64>, roots: Option<figcraft_engine
     Ok(0)
 }
 
+/// The token `--attach ADDR` sends: for a loopback address the token file the app on this machine
+/// wrote for that port (or `FIGCRAFT_CONTROL_TOKEN`); for any other host only
+/// `FIGCRAFT_CONTROL_TOKEN`, since this machine's token file belongs to this machine's app.
+fn attach_token(addr: &str, app: &craft_control::auth::App) -> Option<String> {
+    let (host, port) = addr.rsplit_once(':')?;
+    let port = port.parse::<u16>().ok()?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let loopback = host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if loopback { app.client_token(port, None).map(|t| t.token) } else { app.env_token() }
+}
+
 /// The roots a headless MCP session is confined to: both kinds are required, and the servers in
 /// `allowed_servers` (ws:// or wss:// addresses without a query or key) are the only ones
 /// `collab.join` may reach.
@@ -201,6 +257,11 @@ fn mcp_roots(roots: &RootArgs, allowed_servers: &[String]) -> CliResult<figcraft
         return Err(CliError::Usage("headless mcp requires both --automation-read-root and --automation-write-root".into()));
     }
     let roots = figcraft_engine::file_access::Roots::new(&roots.automation_read_root, &roots.automation_write_root).map_err(CliError::Failed)?;
+    Ok(roots.with_allowed_servers(self::allowed_servers(allowed_servers)?))
+}
+
+/// `--automation-allow-server`: ws:// or wss:// server URLs without a query or key.
+fn allowed_servers(allowed_servers: &[String]) -> CliResult<Vec<String>> {
     let mut servers = Vec::with_capacity(allowed_servers.len());
     for server in allowed_servers {
         if server.contains('?') {
@@ -213,7 +274,7 @@ fn mcp_roots(roots: &RootArgs, allowed_servers: &[String]) -> CliResult<figcraft
         }
         servers.push(endpoint.url());
     }
-    Ok(roots.with_allowed_servers(servers))
+    Ok(servers)
 }
 
 /// What the arguments can't say alone: an output that would replace its input needs `--in-place`.
@@ -313,8 +374,57 @@ where
 
 #[cfg(test)]
 mod mcp_roots_tests {
-    use super::{CliError, mcp_roots};
-    use crate::args::RootArgs;
+    use super::{CliError, McpPlan, attach_token, mcp_plan, mcp_roots};
+    use crate::args::{McpArgs, RootArgs};
+
+    fn args(attach: Option<&str>, headless: bool, read: &[&str], write: &[&str]) -> McpArgs {
+        let own = |d: &[&str]| d.iter().map(|s| s.to_string()).collect();
+        McpArgs {
+            attach: attach.map(str::to_string),
+            headless,
+            timeout: None,
+            automation_allow_servers: Vec::new(),
+            roots: RootArgs { automation_read_root: own(read), automation_write_root: own(write) },
+        }
+    }
+
+    // #2740: plain `mcp` with the ArtCraft Launcher's switch on needs no roots (the agent folders
+    // stand in); with it off, or with --headless, both roots are still required (rule 18).
+    #[test]
+    fn plain_mcp_without_roots_runs_only_while_the_launcher_lets_agents_in() {
+        let on = || true;
+        let off = || false;
+        let never = || -> bool { panic!("the switch decides nothing here") };
+        assert!(matches!(mcp_plan(&args(None, false, &[], &[]), &off), Err(CliError::Usage(_))));
+        assert!(matches!(mcp_plan(&args(None, true, &[], &[]), &never), Err(CliError::Usage(_))), "--headless needs both roots");
+        assert!(matches!(mcp_plan(&args(Some("127.0.0.1:7979"), false, &[], &[]), &never), Ok(McpPlan::Attach { .. })));
+        // Needs a settings folder to find the app in; every test machine has a platform folder.
+        let Ok(McpPlan::Live(live)) = mcp_plan(&args(None, false, &["in"], &["out", "more"]), &on) else { panic!("live") };
+        assert_eq!(live.read_roots, [std::path::PathBuf::from("in")]);
+        assert_eq!(live.write_roots, [std::path::PathBuf::from("out"), std::path::PathBuf::from("more")], "every write root is kept");
+        assert!(matches!(mcp_plan(&args(None, false, &[], &[]), &on), Ok(McpPlan::Live(_))));
+    }
+
+    fn token_folder() -> Option<std::path::PathBuf> {
+        Some(std::env::temp_dir().join(format!("figcraft-cli-attach-token-{}", std::process::id())))
+    }
+
+    // This machine's token file goes only to this machine's app, never to another host on the same
+    // port.
+    #[test]
+    fn attach_sends_the_local_token_only_to_loopback() {
+        let app = craft_control::auth::App { name: "FigCraft", data_dir: token_folder, env: |_| None, utc: |s| s.to_string(), default_port: 7979 };
+        let file = app.token_path(7979).unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "local-token\n").unwrap();
+        for local in ["127.0.0.1:7979", "localhost:7979", "[::1]:7979"] {
+            assert_eq!(attach_token(local, &app).as_deref(), Some("local-token"), "{local}");
+        }
+        for remote in ["192.168.0.2:7979", "example.com:7979", "[2001:db8::1]:7979"] {
+            assert_eq!(attach_token(remote, &app), None, "{remote}");
+        }
+        let _ = std::fs::remove_dir_all(token_folder().unwrap());
+    }
 
     #[test]
     fn headless_mcp_requires_both_roots_and_allowlist_cannot_carry_a_key() {

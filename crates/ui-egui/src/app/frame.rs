@@ -151,6 +151,7 @@ impl FigApp {
             return;
         }
         self.applied_frame = None;
+        self.applied_roots = None;
         for ack in self.applied_acks.drain(..) {
             let _ = ack.tx.send(ack.reply);
         }

@@ -259,7 +259,9 @@ mod brush_tests;
 #[cfg(test)]
 mod canvas_fixes_tests;
 #[cfg(test)]
-mod code_connect_tests;
+mod code_connect_raw_tests;
+#[cfg(test)]
+pub(crate) mod code_connect_tests;
 #[cfg(test)]
 mod collab_ids_tests;
 #[cfg(test)]
@@ -560,6 +562,8 @@ mod proto_behaviour_tests;
 mod proto_conditional_tests;
 #[cfg(test)]
 mod proto_delay_tests;
+#[cfg(test)]
+mod proto_link_tests;
 #[cfg(test)]
 mod proto_multi_tests;
 #[cfg(test)]

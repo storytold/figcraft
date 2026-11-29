@@ -259,6 +259,7 @@ fn control_requests_and_screenshots_wake_an_idle_ui() {
     // A request is answered in the next frame, which asks for one more to show its effect.
     let (tx, rx) = std::sync::mpsc::channel();
     h.app.control_queue.push(ControlRequest {
+        roots: None,
         id: json!(1),
         method: "ui.inspect".into(),
         params: json!({}),
@@ -271,7 +272,14 @@ fn control_requests_and_screenshots_wake_an_idle_ui() {
     // A screenshot keeps frames coming until the window delivers it, then the UI rests again.
     let path = std::env::temp_dir().join(format!("figcraft-idle-shot-{}.png", std::process::id()));
     let params = json!({"path": path.to_string_lossy()});
-    h.app.control_queue.push(ControlRequest { id: json!(2), method: "ui.screenshot".into(), params, reply: tx, state: Default::default() });
+    h.app.control_queue.push(ControlRequest {
+        roots: None,
+        id: json!(2),
+        method: "ui.screenshot".into(),
+        params,
+        reply: tx,
+        state: Default::default(),
+    });
     for _ in 0..5 {
         let delay = h.frame(vec![]);
         assert!(delay <= Duration::from_secs_f64(crate::control::SHOT_TIMEOUT), "waiting for the screenshot");
@@ -354,6 +362,7 @@ fn a_request_the_transport_gave_up_on_is_never_applied() {
     h.settle();
     let (tx, rx) = std::sync::mpsc::channel();
     let rename = |id: u64, name: &str| ControlRequest {
+        roots: None,
         id: json!(id),
         method: "engine.execute".into(),
         params: json!({"command": "node.set", "params": {"ids": [text.clone()], "props": {"name": name}}}),
@@ -403,6 +412,7 @@ fn a_hidden_window_answers_at_once() {
     h.app.clock.set_test_now(Some(h.time));
     let (tx, rx) = std::sync::mpsc::channel();
     let request = |id: u64, method: &str, params: Value| ControlRequest {
+        roots: None,
         id: json!(id),
         method: method.into(),
         params,
@@ -448,6 +458,7 @@ fn a_window_that_stopped_drawing_answers_from_its_logic_passes() {
     h.app.clock.set_test_now(Some(h.time));
     let (tx, rx) = std::sync::mpsc::channel();
     let rename = |id: u64, name: &str| ControlRequest {
+        roots: None,
         id: json!(id),
         method: "engine.execute".into(),
         params: json!({"command": "node.set", "params": {"ids": [text.clone()], "props": {"name": name}}}),

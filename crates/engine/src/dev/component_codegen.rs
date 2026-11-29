@@ -76,8 +76,11 @@ pub fn specs() -> Vec<CommandSpec> {
             let cmd = "inspect.componentCode";
             let id = targets(s, p).first().copied().ok_or_else(|| bad(cmd, "select a component or instance"))?;
             let lang = match string(p, "language") {
-                // One list of code languages, shared with codeConnect (see `code_connect::language`).
-                Some(l) => crate::code_connect::language(&l).ok_or_else(|| bad(cmd, "language: react|leptos|vue|swiftui|compose|arkui|flutter"))?,
+                // One list of code languages, shared with codeConnect (see `code_connect::language`);
+                // a raw template has no component definition.
+                Some(l) => crate::code_connect::language(&l)
+                    .filter(|l| *l != CodeLang::Raw)
+                    .ok_or_else(|| bad(cmd, "language: react|leptos|vue|swiftui|compose|arkui|flutter"))?,
                 None => CodeLang::React,
             };
             let doc = s.doc()?;

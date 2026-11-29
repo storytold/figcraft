@@ -1101,13 +1101,10 @@ fn blends_through(doc: &Document, n: &Node, backdrop: bool) -> bool {
         })
 }
 
-/// Whether one of `n`'s own paints (fills, strokes, a vector region's fills) is in a blend mode
-/// of its own.
+/// Whether one of `n`'s own paints (fills, strokes, region and text fills) has a blend mode of its own.
 fn paints_blend(n: &Node) -> bool {
     let own = |p: &Paint| p.visible && !matches!(p.blend, BlendMode::Normal | BlendMode::PassThrough);
-    n.fills.iter().any(own)
-        || n.strokes.iter().any(own)
-        || region_painted(n).is_some_and(|net| net.regions.iter().any(|r| r.fills.as_deref().is_some_and(|f| f.iter().any(own))))
+    n.fills.iter().any(own) || n.strokes.iter().any(own) || crate::retained::own_paints(n).any(own)
 }
 
 /// Node `n`'s backdrop effects through its backdrop outline `sh`, for its `size` layer at `at` on
@@ -1511,8 +1508,8 @@ fn on_whole_pixels(r: Rect, size: (u32, u32)) -> bool {
 }
 
 /// Whether the box of frame `n` (its rounded corners cut off), drawn at `xf`, takes in every
-/// pixel of a `size` pixmap: its clip then cuts nothing there. Errs towards `false`: smoothed
-/// corners count as cut off square.
+/// pixel of a `size` pixmap: its clip then cuts nothing there. Errs towards `false`: smoothed,
+/// chamfered and concave corners count as cut off square.
 pub(crate) fn clip_covers(n: &Node, xf: Affine, size: (u32, u32)) -> bool {
     #[cfg(test)]
     if NO_COVER_SHORTCUTS.with(std::cell::Cell::get) {
@@ -1524,7 +1521,8 @@ pub(crate) fn clip_covers(n: &Node, xf: Affine, size: (u32, u32)) -> bool {
         return false;
     }
     let max_r = w.min(h) / 2.0;
-    let smooth = if n.corners.smoothing > 0.0 || !n.corners.smoothing.is_finite() { 1.0 } else { 0.0 };
+    // Only a plain round corner is tested as its arc: every other kind cuts off more.
+    let smooth = if n.corners.smoothing > 0.0 || !n.corners.smoothing.is_finite() || !n.corners.style.is_round() { 1.0 } else { 0.0 };
     // Top-left, top-right, bottom-right, bottom-left: the corner and its radius.
     let r = n.corners.radii.map(|r| if r.is_finite() { r.clamp(0.0, max_r) } else { max_r });
     let corners = [(0.0, 0.0, r[0]), (w, 0.0, r[1]), (w, h, r[2]), (0.0, h, r[3])];
@@ -1545,14 +1543,15 @@ pub(crate) fn clip_covers(n: &Node, xf: Affine, size: (u32, u32)) -> bool {
 }
 
 /// Whether point `p` (local) lies in the box of `n`, its rounded corners cut off. Errs towards
-/// `false`: smoothed corners count as cut off square.
+/// `false`: smoothed, chamfered and concave corners count as cut off square.
 pub(crate) fn in_box(n: &Node, p: figcraft_geom::Point) -> bool {
     let (w, h) = (n.width, n.height);
     if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 && p.x >= 0.0 && p.y >= 0.0 && p.x <= w && p.y <= h) {
         return false;
     }
     let max_r = w.min(h) / 2.0;
-    let smooth = if n.corners.smoothing > 0.0 || !n.corners.smoothing.is_finite() { 1.0 } else { 0.0 };
+    // Only a plain round corner is tested as its arc: every other kind cuts off more.
+    let smooth = if n.corners.smoothing > 0.0 || !n.corners.smoothing.is_finite() || !n.corners.style.is_round() { 1.0 } else { 0.0 };
     // Top-left, top-right, bottom-right, bottom-left: the corner and its radius.
     let r = n.corners.radii.map(|r| if r.is_finite() { r.clamp(0.0, max_r) } else { max_r });
     [(0.0, 0.0, r[0]), (w, 0.0, r[1]), (w, h, r[2]), (0.0, h, r[3])].iter().all(|(cx, cy, r)| {
