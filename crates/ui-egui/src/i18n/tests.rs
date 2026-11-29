@@ -307,7 +307,7 @@ fn english() -> &'static Lang {
 #[test]
 fn every_key_in_the_code_is_in_the_english_catalog_and_no_other() {
     let used: BTreeSet<String> = used_keys().into_iter().chain(dynamic_keys()).chain(importer_notes()).collect();
-    let en: BTreeSet<String> = english().ui.iter().map(|(k, _)| k.to_string()).collect();
+    let en: BTreeSet<String> = english().ui().iter().map(|(k, _)| k.to_string()).collect();
     let missing: Vec<_> = used.difference(&en).collect();
     let unused: Vec<_> = en.difference(&used).collect();
     assert!(
@@ -320,13 +320,13 @@ fn every_key_in_the_code_is_in_the_english_catalog_and_no_other() {
 
 #[test]
 fn english_text_is_its_key_except_plurals() {
-    for (k, t) in english().ui {
+    for (k, t) in english().ui() {
         if let Text::Plain(s) = t {
             // "Fill|sizing": the same English as "Fill", translated apart (a context after `|`).
             assert_eq!(k.split('|').next(), Some(*s), "an English entry differs from its key (the key is the English text)");
         }
     }
-    assert!(english().commands.is_empty() && english().menu.is_empty(), "English command labels come from the engine");
+    assert!(english().commands().is_empty() && english().menu().is_empty(), "English command labels come from the engine");
 }
 
 /// The ids `[commands]` entries translate: every command and every main-menu item.
@@ -344,8 +344,8 @@ fn catalogs_have_known_keys_and_matching_placeholders() {
     let ids = command_ids();
     for lang in LANGS {
         assert!(!lang.name.is_empty(), "{}: [meta] name is missing", lang.code);
-        for (k, t) in lang.ui {
-            let src = find(en.ui, k).unwrap_or_else(|| panic!("{}: unknown key {k:?}", lang.code));
+        for (k, t) in lang.ui() {
+            let src = find(en.ui(), k).unwrap_or_else(|| panic!("{}: unknown key {k:?}", lang.code));
             let want = placeholders(forms(src).last().unwrap());
             for (i, form) in forms(t).iter().enumerate() {
                 let got = placeholders(form);
@@ -355,11 +355,11 @@ fn catalogs_have_known_keys_and_matching_placeholders() {
             }
             assert_eq!(matches!(t, Text::Plural(_)), matches!(src, Text::Plural(_)), "{}: {k:?} plural or not as in English", lang.code);
         }
-        for (id, t) in lang.commands.iter().chain(lang.menu) {
+        for (id, t) in lang.commands().iter().chain(lang.menu()) {
             assert!(ids.contains(id), "{}: unknown command id {id:?}", lang.code);
             assert!(matches!(t, Text::Plain(s) if !s.trim().is_empty()), "{}: {id:?} is empty or plural", lang.code);
         }
-        for (id, _) in lang.menu {
+        for (id, _) in lang.menu() {
             assert!(menu_worded_differently().contains(id), "{}: [menu] {id:?} reads like the command; [commands] covers it", lang.code);
         }
     }
@@ -373,9 +373,9 @@ fn missing_translations_report() {
     let worded = menu_worded_differently();
     for (i, lang) in LANGS.iter().enumerate().filter(|(_, l)| l.code != "en") {
         let own = || chain(i).filter(|l| l.code != "en");
-        let ui: Vec<_> = english().ui.iter().map(|(k, _)| *k).filter(|k| own().all(|l| find(l.ui, k).is_none())).collect();
-        let commands: Vec<_> = ids.iter().filter(|id| own().all(|l| find(l.commands, id).is_none())).collect();
-        let menu: Vec<_> = worded.iter().filter(|id| own().all(|l| find(l.menu, id).is_none())).collect();
+        let ui: Vec<_> = english().ui().iter().map(|(k, _)| *k).filter(|k| own().all(|l| find(l.ui(), k).is_none())).collect();
+        let commands: Vec<_> = ids.iter().filter(|id| own().all(|l| find(l.commands(), id).is_none())).collect();
+        let menu: Vec<_> = worded.iter().filter(|id| own().all(|l| find(l.menu(), id).is_none())).collect();
         println!("{}: {} UI strings, {} command labels, {} menu wordings missing", lang.code, ui.len(), commands.len(), menu.len());
         for k in ui {
             println!("  {k:?}");
@@ -400,7 +400,7 @@ fn lookups_fall_back_to_english_and_fill_placeholders() {
     let es = resolve("es-419", None);
     assert_ne!(es, 0, "Spanish is baked in");
     // A key Spanish lacks reads English; Spanish entries read Spanish.
-    let (k, t) = LANGS[es].ui.first().unwrap();
+    let (k, t) = LANGS[es].ui().first().unwrap();
     assert!(matches!(lookup(es, k), Some(x) if std::ptr::eq(x, t)));
 }
 
@@ -477,7 +477,7 @@ fn bosnian_tags_and_integer_plurals() {
         assert_eq!(plural("bs", n), Plural::Other, "{n}");
     }
     // "one" covers 21 and 31 too, so every form keeps the count.
-    for (key, text) in LANGS[bs].ui {
+    for (key, text) in LANGS[bs].ui() {
         if let Text::Plural(Forms { one, few, other, .. }) = text {
             for form in [*one, *few, Some(*other)].into_iter().flatten() {
                 assert!(form.contains("{n}"), "{key}: {form}");
@@ -502,15 +502,15 @@ fn latin_american_spanish_overlays_spanish() {
     assert_eq!(LANGS[la].parent, es);
     assert!(es < la, "the picker lists Español first");
     // Its own wording, else Spanish's, else English's.
-    for (k, _) in LANGS[es].ui.iter().filter(|(k, _)| find(LANGS[la].ui, k).is_none()) {
-        assert!(lookup(la, k).is_some_and(|t| std::ptr::eq(t, find(LANGS[es].ui, k).unwrap())), "{k:?}");
+    for (k, _) in LANGS[es].ui().iter().filter(|(k, _)| find(LANGS[la].ui(), k).is_none()) {
+        assert!(lookup(la, k).is_some_and(|t| std::ptr::eq(t, find(LANGS[es].ui(), k).unwrap())), "{k:?}");
     }
-    let undo = |i: usize| chain(i).find_map(|l| find(l.commands, "edit.undo")).map(forms);
+    let undo = |i: usize| chain(i).find_map(|l| find(l.commands(), "edit.undo")).map(forms);
     assert_eq!(undo(la), undo(es), "command labels fall back too");
     // An overlay lists only what differs from the catalog under it.
     for lang in LANGS.iter().filter(|l| l.parent != 0) {
         let under = &LANGS[lang.parent];
-        for (table, base) in [(lang.ui, under.ui), (lang.commands, under.commands), (lang.menu, under.menu)] {
+        for (table, base) in [(lang.ui(), under.ui()), (lang.commands(), under.commands()), (lang.menu(), under.menu())] {
             for (k, t) in table {
                 let same = find(base, k).is_some_and(|b| forms(b) == forms(t));
                 assert!(!same, "{}: {k:?} reads as in {}", lang.code, under.code);
@@ -544,7 +544,7 @@ fn japanese_korean_chinese_and_vietnamese_have_no_plural_forms() {
     for code in ["ja", "ko", "th", "zh-Hans", "zh-Hant", "vi"] {
         let lang = LANGS.iter().position(|l| l.code == code).unwrap();
         assert!(!plural_one(lang, 0) && !plural_one(lang, 1) && !plural_one(lang, 2), "{code}");
-        let ones: Vec<_> = LANGS[lang].ui.iter().filter(|(_, t)| matches!(t, Text::Plural(Forms { one: Some(_), .. }))).map(|(k, _)| k).collect();
+        let ones: Vec<_> = LANGS[lang].ui().iter().filter(|(_, t)| matches!(t, Text::Plural(Forms { one: Some(_), .. }))).map(|(k, _)| k).collect();
         assert!(ones.is_empty(), "{code}: plural entries give only `other`: {ones:?}");
     }
 }
@@ -566,7 +566,7 @@ fn arabic_tags_and_count_neutral_forms() {
         assert_eq!(resolve(tag, None), ar, "{tag}");
     }
     let counts = [0, 1, 2, 3, 10, 11, 99, 100, 102, 103, 111, 200, 1000];
-    for (key, text) in LANGS[ar].ui {
+    for (key, text) in LANGS[ar].ui() {
         if let Text::Plural(Forms { one, few, many, other }) = text {
             assert!(one.is_none() && few.is_none() && many.is_none(), "{key}: count-neutral wording uses only other");
             for n in counts {
@@ -617,10 +617,10 @@ fn the_built_in_hebrew_face_draws_the_hebrew_catalog() {
     };
     let he = &LANGS[LANGS.iter().position(|l| l.code == "he").unwrap()];
     let letters: BTreeSet<char> = he
-        .ui
+        .ui()
         .iter()
-        .chain(he.commands)
-        .chain(he.menu)
+        .chain(he.commands())
+        .chain(he.menu())
         .flat_map(|(_, t)| forms(t))
         .flat_map(str::chars)
         .filter(|c| matches!(u32::from(*c), 0x05D0..=0x05EA))
@@ -641,10 +641,10 @@ fn the_built_in_arabic_face_draws_the_arabic_catalog() {
     };
     let ar = &LANGS[LANGS.iter().position(|l| l.code == "ar").unwrap()];
     let letters: BTreeSet<char> = ar
-        .ui
+        .ui()
         .iter()
-        .chain(ar.commands)
-        .chain(ar.menu)
+        .chain(ar.commands())
+        .chain(ar.menu())
         .flat_map(|(_, t)| forms(t))
         .flat_map(str::chars)
         .filter(|c| matches!(u32::from(*c), 0x0600..=0x06FF))
@@ -665,7 +665,7 @@ fn the_built_in_georgian_face_draws_the_georgian_catalog() {
     let ka = &LANGS[LANGS.iter().position(|l| l.code == "ka").unwrap()];
     let georgian = |c: &char| matches!(u32::from(*c), 0x10A0..=0x10FF | 0x1C90..=0x1CBF | 0x2D00..=0x2D2F);
     let mut letters: BTreeSet<char> = BTreeSet::new();
-    for (_, t) in ka.ui.iter().chain(ka.commands).chain(ka.menu) {
+    for (_, t) in ka.ui().iter().chain(ka.commands()).chain(ka.menu()) {
         letters.extend(forms(t).into_iter().flat_map(str::chars).filter(georgian));
     }
     assert!(letters.len() > 30, "{letters:?}");
@@ -804,4 +804,15 @@ fn the_language_preference_takes_language_codes() {
     for bad in ["", "../es", "es--ES", "abcdefghi"] {
         assert!(s.execute("pref.language", &serde_json::json!({"language": bad})).is_err(), "{bad:?}");
     }
+}
+
+/// A damaged packed catalog reads as no catalog (the UI shows English), never as partial or
+/// misparsed rows.
+#[test]
+fn damaged_packed_catalogs_are_refused() {
+    let lang = &LANGS[LANGS.iter().position(|l| l.code == "sv").unwrap()];
+    assert!(super::unpack(lang.packed, lang.unpacked_len).is_some_and(|t| t.ui.len() == lang.ui().len()));
+    assert!(super::unpack(&lang.packed[..lang.packed.len() / 2], lang.unpacked_len).is_none(), "truncated stream");
+    assert!(super::unpack(lang.packed, lang.unpacked_len + 1).is_none(), "declared size too large");
+    assert!(super::unpack(lang.packed, lang.unpacked_len - 1).is_none(), "declared size too small");
 }

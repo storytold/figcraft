@@ -4,7 +4,10 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 fn bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_figcraft-cli"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_figcraft-cli"));
+    // The ArtCraft Launcher's agents switch on this machine must not change what `mcp` does here.
+    command.env("CRAFT_FLAGS", "-AI-MCP");
+    command
 }
 
 fn tmp(name: &str) -> std::path::PathBuf {

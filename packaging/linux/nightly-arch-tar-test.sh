@@ -18,10 +18,14 @@ printf '<%s>\n' "$@"
 RECORDER
 chmod 755 "$stage/bin/figcraft"
 cp "$stage/bin/figcraft" "$stage/bin/figcraft-cli"
+# package.sh stages bin/figcraft-nightly alongside bin/figcraft; verify the handoff strips it.
+printf '#!/bin/sh\necho stale-launcher\n' >"$stage/bin/figcraft-nightly"
+chmod 755 "$stage/bin/figcraft-nightly"
 
 bash "$HERE/nightly-arch-tar.sh" "$stage" "$work/stage" "$dst" "$base"
 tar -xzf "$dst/$base.tar.gz" -C "$work/extract"
 bin="$work/extract/$base/bin"
+[[ ! -e "$bin/figcraft-nightly" ]] || { echo "FAIL: Arch handoff must not contain bin/figcraft-nightly" >&2; exit 1; }
 # Simulate the existing Arch bin-tree copy and public launcher rename.
 mkdir -p "$work/installed"
 cp -R "$bin" "$work/installed/bin"

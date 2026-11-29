@@ -222,14 +222,28 @@ fn cut(app: &mut FigApp, modifiers: egui::Modifiers) {
 const FROM_A_FIELD: [&str; 2] = ["file.save", "file.saveAs"];
 
 /// A save deferred until its panel field commits, bound to the originating file and window.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct AfterFieldSave {
     command: &'static str,
     document: u64,
     window: u64,
+    /// The roots of the agent input that pressed it (#2740): the save runs inside them a frame
+    /// later, when that input's own confinement has ended.
+    roots: Option<std::sync::Arc<figcraft_engine::file_access::Roots>>,
 }
 
 impl AfterFieldSave {
+    /// A deferred `command` for `document` in window `window`, as a field's save chord leaves it.
+    #[cfg(test)]
+    pub(crate) fn deferred(
+        command: &'static str,
+        document: u64,
+        window: u64,
+        roots: Option<std::sync::Arc<figcraft_engine::file_access::Roots>>,
+    ) -> Self {
+        Self { command, document, window, roots }
+    }
+
     /// Run a deferred field-save binding only if the originating window still exists and owns
     /// the document; temporarily activate that document, run the binding, then restore the
     /// previously front tab.
@@ -243,7 +257,7 @@ impl AfterFieldSave {
         let front = app.session.ds().ok().map(|d| d.uid);
         app.session.active = index;
         // Save as captures this owner in PendingDialog before the visible tab is restored.
-        run_binding(app, self.command);
+        figcraft_engine::file_access::confined(self.roots.as_ref(), || run_binding(app, self.command));
         if let Some(index) = front.and_then(|uid| app.session.docs.iter().position(|d| d.uid == uid)) {
             app.session.active = index;
         }
@@ -300,7 +314,9 @@ pub(crate) fn prepare_field_save(app: &FigApp, ctx: &Context) -> Option<AfterFie
     }
     let frame = ctx.cumulative_frame_nr();
     ctx.data_mut(|d| d.insert_temp(marker, (editor, frame)));
-    Some(AfterFieldSave { command, document, window: app.windows.current })
+    // Pressed by an agent's queued input: the frame applying it is confined to these roots.
+    let roots = app.applied_frame.and(app.applied_roots.clone());
+    Some(AfterFieldSave { command, document, window: app.windows.current, roots })
 }
 
 /// Widget IDs are reused between documents. Routing may have replaced the prepared owner since
@@ -441,6 +457,10 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
     // The colour picker open: Escape closes it here, before the binding deselects — unless one of
     // its own dropdowns is open, which takes this Escape.
     if key == Key::Escape && !egui::Popup::is_any_open(ctx) && crate::colorpicker::close_if_open(app) {
+        return true;
+    }
+    // So does a variant property's Edit property window (#2345).
+    if key == Key::Escape && !egui::Popup::is_any_open(ctx) && app.ui.prop_edit.take().is_some() {
         return true;
     }
     // A fill, stroke or effect row highlighted in the Design panel: Escape lets it go, before the

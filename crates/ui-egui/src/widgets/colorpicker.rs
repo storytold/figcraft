@@ -641,7 +641,7 @@ fn picked_bytes(file: &serde_json::Value) -> Option<Vec<u8>> {
 fn upload_image(app: &mut FigApp, target: &PickerTarget) {
     let target = target.clone();
     // Camera raw files fill as the image they develop to.
-    let files: Vec<&str> = IMAGE_FILES.iter().chain(figcraft_format::raw::EXTENSIONS.iter()).copied().collect();
+    let files: Vec<&str> = IMAGE_FILES.iter().chain(figcraft_format::raw::openable_extensions()).copied().collect();
     app.pick_file(tr("Choose image"), &files, true, move |app, file| {
         if let PickerTarget::Paint { fills, index, ids } = &target
             && !region_backed(app, &target)

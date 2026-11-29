@@ -25,27 +25,37 @@
 //! Not applied: the look tables and tone curve of a camera profile that some DNGs carry, lens
 //! corrections a file only records as metadata, noise reduction and sharpening.
 
+#[cfg(not(target_arch = "wasm32"))]
 use craft_color_transform::{Mat3, REC2020, SRGB};
+#[cfg(not(target_arch = "wasm32"))]
 use craft_develop::finish::gamut_map;
+#[cfg(not(target_arch = "wasm32"))]
 use craft_develop::raster::{Image, par_rows};
+#[cfg(not(target_arch = "wasm32"))]
 use craft_develop::sensor::{Method, RawDevelopExt, color, highlight};
+#[cfg(not(target_arch = "wasm32"))]
 use craft_develop::tone::ToneMap;
 
 use crate::FormatError;
 
+#[cfg(not(target_arch = "wasm32"))]
 /// A normalised sensor sample (1 = the white level) at or above this counts as clipped.
 const CLIP: f32 = 0.99;
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The most samples a raw file may declare: the pixels of the largest image the renderer decodes
 /// (512 MiB of RGBA), so a raw that develops is also one the canvas can draw.
 const MAX_SAMPLES: usize = 1 << 27;
 
+#[cfg(not(target_arch = "wasm32"))]
 /// JPEG quality of the developed picture.
 const QUALITY: u8 = 95;
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Luminance weights of the BT.2020 primaries (ITU-R BT.2020, table 4).
 const LUMA_2020: [f32; 3] = [0.2627, 0.6780, 0.0593];
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Luminance weights of the BT.709 primaries (ITU-R BT.709, item 3.2).
 const LUMA_709: [f32; 3] = [0.2126, 0.7152, 0.0722];
 
@@ -65,6 +75,17 @@ pub fn is_camera_raw(bytes: &[u8]) -> bool {
     craft_raw::probe(bytes).is_some()
 }
 
+/// Whether this build develops camera raw files. The browser version only recognises them
+/// ([`is_camera_raw`]): the decoders and the development would add about a megabyte to the page
+/// (#2720).
+pub const SUPPORTED: bool = !cfg!(target_arch = "wasm32");
+
+/// The camera raw extensions this build's file pickers offer: [`EXTENSIONS`], or none when the
+/// build can't develop them ([`SUPPORTED`]).
+pub fn openable_extensions() -> &'static [&'static str] {
+    if SUPPORTED { &EXTENSIONS } else { &[] }
+}
+
 /// A camera raw file developed into an image.
 #[derive(Clone, Debug)]
 pub struct Developed {
@@ -76,6 +97,7 @@ pub struct Developed {
 
 /// Develop the camera raw file `bytes` (see the module docs). An error names what stopped it: not
 /// a raw file, a raw variant this build doesn't decode, or damaged data.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn develop(bytes: &[u8]) -> Result<Developed, FormatError> {
     let format = craft_raw::probe(bytes).ok_or_else(|| raw_error("not a camera raw file"))?;
     if !format.is_supported() {
@@ -130,26 +152,42 @@ pub fn develop(bytes: &[u8]) -> Result<Developed, FormatError> {
     Ok(Developed { bytes, width, height })
 }
 
+/// The browser build can't develop raw files ([`SUPPORTED`]).
+#[cfg(target_arch = "wasm32")]
+pub fn develop(_bytes: &[u8]) -> Result<Developed, FormatError> {
+    Err(unavailable())
+}
+
+/// Why a camera raw file doesn't open in this build.
+pub fn unavailable() -> FormatError {
+    raw_error("camera raw files open in the desktop app only, not in the browser version")
+}
+
 fn raw_error(reason: impl std::fmt::Display) -> FormatError {
     FormatError::Corrupt(format!("unsupported image: camera raw: {reason}"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn too_large() -> FormatError {
     raw_error("the picture is too large")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn rows(m: &Mat3) -> [[f32; 3]; 3] {
     m.0.map(|row| row.map(|v| v as f32))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn apply(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
     m.map(|row| dot(row, v))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Linear `v` (0 to 1) as an 8-bit sRGB code (IEC 61966-2-1, the inverse of its equation 1).
 fn encode_srgb(v: f32) -> u8 {
     let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };

@@ -15,7 +15,14 @@ use crate::layers_drag_tests::Ui;
 /// Queue a `ui.screenshot` request in the test app and return its reply receiver.
 fn push(u: &mut Ui, id: u64, params: serde_json::Value) -> std::sync::mpsc::Receiver<ControlReply> {
     let (tx, rx) = std::sync::mpsc::channel();
-    u.app.control_queue.push(ControlRequest { id: json!(id), method: "ui.screenshot".into(), params, reply: tx, state: Default::default() });
+    u.app.control_queue.push(ControlRequest {
+        roots: None,
+        id: json!(id),
+        method: "ui.screenshot".into(),
+        params,
+        reply: tx,
+        state: Default::default(),
+    });
     rx
 }
 
@@ -549,6 +556,7 @@ fn an_allowed_resize_restarts_settling_and_issues_with_the_current_reservation()
 fn push_input(u: &mut Ui, id: u64) -> std::sync::mpsc::Receiver<ControlReply> {
     let (tx, rx) = std::sync::mpsc::channel();
     u.app.control_queue.push(ControlRequest {
+        roots: None,
         id: json!(id),
         method: "ui.input".into(),
         params: json!({"events": [{"move": [10.0, 10.0]}]}),
@@ -595,6 +603,7 @@ fn a_switch_queued_behind_an_applied_batch_never_takes_its_input() {
     let mut u = Ui::new(s);
     let (tx, input) = std::sync::mpsc::channel();
     u.app.control_queue.push(ControlRequest {
+        roots: None,
         id: json!(30),
         method: "ui.input".into(),
         params: json!({"events": [{"move": [700.0, 450.0]}, {"key": "Delete"}]}),
@@ -607,6 +616,7 @@ fn a_switch_queued_behind_an_applied_batch_never_takes_its_input() {
     assert!(!events.is_empty(), "A's batch is in the frame");
     let (tx, switch) = std::sync::mpsc::channel();
     u.app.control_queue.push(ControlRequest {
+        roots: None,
         id: json!(31),
         method: "engine.execute".into(),
         params: json!({"command": "doc.switch", "params": {"index": index(&u.app.session, "B")}}),
@@ -670,6 +680,7 @@ fn injected_text_lands_once_across_a_discarded_sizing_pass() {
     figcraft_engine::textedit::begin(&mut u.app.session, id, Some(1), false).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     u.app.control_queue.push(ControlRequest {
+        roots: None,
         id: json!(22),
         method: "ui.input".into(),
         params: json!({"events": [{"text": "abc"}]}),
