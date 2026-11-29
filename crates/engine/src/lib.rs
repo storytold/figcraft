@@ -298,6 +298,8 @@ mod datafill_tests;
 #[cfg(test)]
 mod default_props_tests;
 #[cfg(test)]
+mod delivered_save_tests;
+#[cfg(test)]
 mod design_context_tests;
 #[cfg(test)]
 mod design_paste_tests;
@@ -357,6 +359,8 @@ mod fig_export_tests;
 mod fig_font_names_tests;
 #[cfg(test)]
 mod fig_import_tests;
+#[cfg(test)]
+mod fig_optical_size_tests;
 #[cfg(test)]
 mod fill_none_tests;
 #[cfg(test)]
@@ -469,6 +473,8 @@ mod move_shortcut_tests;
 mod moved_by_tests;
 #[cfg(test)]
 mod nested_override_tests;
+#[cfg(test)]
+mod node_create_tree_tests;
 #[cfg(test)]
 mod node_find_tests;
 #[cfg(test)]
@@ -602,6 +608,8 @@ mod selection_behaviour_tests;
 #[cfg(test)]
 mod selection_depth_tests;
 #[cfg(test)]
+mod server_kept_tests;
+#[cfg(test)]
 mod shape_handles_tests;
 #[cfg(test)]
 mod shapebuilder_strokes_tests;
@@ -683,6 +691,10 @@ mod variables_editor_tests;
 mod variables_import_shapes_tests;
 #[cfg(test)]
 mod variables_io_tests;
+#[cfg(test)]
+mod variant_binding_import_tests;
+#[cfg(test)]
+mod variant_mode_switch_tests;
 #[cfg(test)]
 mod variant_shared_props_tests;
 #[cfg(test)]

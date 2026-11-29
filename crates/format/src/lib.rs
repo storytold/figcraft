@@ -17,6 +17,7 @@
 //! [`rest`] imports the public REST API file JSON; [`fig`] imports `.fig` files (best effort).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod dtcg;
 pub mod fig;
 pub mod jpeg;
 pub mod library;
@@ -191,6 +192,9 @@ pub fn add_image(doc: &mut Document, bytes: Vec<u8>) -> Result<(String, u32, u32
 fn developed_if_raw(bytes: Vec<u8>) -> Result<Vec<u8>, FormatError> {
     if !raw::is_camera_raw(&bytes) {
         return Ok(bytes);
+    }
+    if !raw::SUPPORTED {
+        return Err(raw::unavailable());
     }
     match raw::develop(&bytes) {
         Ok(developed) => Ok(developed.bytes),
@@ -951,6 +955,8 @@ pub fn load_file(path: &std::path::Path) -> Result<(Document, Vec<String>), Form
 #[cfg(test)]
 mod branch_tests;
 #[cfg(test)]
+mod dtcg_tests;
+#[cfg(test)]
 mod guides_tests;
 #[cfg(test)]
 mod image_budget_tests;
@@ -960,6 +966,8 @@ mod image_tests;
 mod jpeg_tests;
 #[cfg(test)]
 mod large_tests;
+#[cfg(test)]
+mod raw_gate_tests;
 #[cfg(test)]
 mod staging_tests;
 #[cfg(test)]

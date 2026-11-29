@@ -264,7 +264,16 @@ fn export_frames_pdf(app: &mut FigApp) {
 
 /// Whether a menu id is available (registered in the engine or handled by the UI).
 pub fn available(id: &str) -> bool {
-    !id.is_empty() && (figcraft_engine::find_command(id).is_some() || UI_COMMANDS.contains(&id))
+    !id.is_empty() && (figcraft_engine::find_command(id).is_some() || UI_COMMANDS.contains(&id)) && (PLUGINS_RUN || !is_plugin_command(id))
+}
+
+/// Whether this build runs plugins. The browser version has no plugin runtime (#2720): its main
+/// menu has no Plugins menu and the plugin commands are unavailable everywhere else.
+pub(crate) const PLUGINS_RUN: bool = !cfg!(target_arch = "wasm32");
+
+/// A command of the Plugins menu (running, managing or importing plugins).
+fn is_plugin_command(id: &str) -> bool {
+    id.starts_with("plugins.") || id.starts_with("plugin.")
 }
 
 /// Draw one level of the main menu: `prefix` is the menu path ("File", "Edit/Copy as").
@@ -435,7 +444,7 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                         close = true;
                     }
                     ui.add_space(6.0);
-                    for top in TOP_MENUS {
+                    for top in TOP_MENUS.iter().filter(|top| PLUGINS_RUN || **top != "Plugins") {
                         if submenu_at(
                             ui,
                             SubmenuOptions { area: Id::unique(("menu", *top)), key: top, label: tr(top), gap: 12.0, constrain: false, tokens: &t },
@@ -644,3 +653,29 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
 
 /// The context menu's Copy as submenu: its key in the tree, and the marker row in the entries.
 const COPY_AS: &str = "Copy as";
+
+#[cfg(test)]
+mod plugin_gate_tests {
+    //! The browser version has no plugin runtime (#2720); natively the Plugins menu and its
+    //! commands stay.
+    use super::*;
+
+    #[test]
+    fn plugin_commands_are_told_apart() {
+        for id in ["plugins.manage", "plugins.runLast", "plugin.import", "plugin.run"] {
+            assert!(is_plugin_command(id), "{id}");
+        }
+        for id in ["file.open", "file.import", "pluginsx", "view.plugins"] {
+            assert!(!is_plugin_command(id), "{id}");
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn native_builds_keep_the_plugins_menu() {
+        const { assert!(PLUGINS_RUN) };
+        assert!(TOP_MENUS.contains(&"Plugins"));
+        assert!(available("plugins.manage"));
+        assert!(available("plugin.import"));
+    }
+}
