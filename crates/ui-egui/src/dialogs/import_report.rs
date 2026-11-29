@@ -210,12 +210,12 @@ pub(crate) fn offer_retry(app: &mut FigApp, command: &str, mut params: Value, pa
     };
     params["higherFigLimits"] = json!(true);
     let pending = crate::pending_open::PendingOpen { label, params, command, target, read: None };
-    app.ui.fig_import_retry = Some(FigRetry { pending, partial, previous_focus: None });
+    app.ui.fig_import_retries.push_back(FigRetry { pending, partial, previous_focus: None });
     true
 }
 
 pub(crate) fn show_retry(app: &mut FigApp, ctx: &egui::Context) {
-    let Some(retry) = app.ui.fig_import_retry.as_mut() else { return };
+    let Some(retry) = app.ui.fig_import_retries.front_mut() else { return };
     let first_frame = retry.previous_focus.is_none();
     let previous_focus = ctx.memory(|m| m.focused());
     let response = egui::Modal::new(egui::Id::unique("fig_import_retry")).show(ctx, |ui| {
@@ -255,7 +255,7 @@ pub(crate) fn show_retry(app: &mut FigApp, ctx: &egui::Context) {
     });
     let (cancel, proceed) = response.inner;
     if (cancel || proceed || response.should_close())
-        && let Some(retry) = app.ui.fig_import_retry.take()
+        && let Some(retry) = app.ui.fig_import_retries.pop_front()
     {
         if let Some(focus) = retry.previous_focus.flatten() {
             ctx.memory_mut(|m| m.request_focus(focus));

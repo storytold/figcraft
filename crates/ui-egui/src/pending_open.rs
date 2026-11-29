@@ -127,7 +127,7 @@ fn read_contents(app: &mut FigApp, ctx: &egui::Context) -> bool {
 /// The card while files wait, then (once it has been on screen and their contents are read) open
 /// them. Called before the import report, so a report for these files shows after them.
 pub fn pending_opens(app: &mut FigApp, ctx: &egui::Context) {
-    if app.ui.fig_import_retry.is_some() {
+    if !app.ui.fig_import_retries.is_empty() {
         return;
     }
     let reading = read_contents(app, ctx);
@@ -159,7 +159,7 @@ pub fn pending_opens(app: &mut FigApp, ctx: &egui::Context) {
                 });
                 next_x = right.map(|r| r + IMPORT_GAP).or(next_x);
             }
-            if app.ui.fig_import_retry.is_some() {
+            if !app.ui.fig_import_retries.is_empty() {
                 break;
             }
         }

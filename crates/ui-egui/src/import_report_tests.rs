@@ -251,7 +251,7 @@ fn a_partial_import_survives_cancelling_or_failing_the_higher_limits_retry() {
     );
     assert!(u.app.ui.pending_opens.is_empty());
     u.frame(key(egui::Key::Escape));
-    assert!(u.app.ui.fig_import_retry.is_none());
+    assert!(u.app.ui.fig_import_retries.is_empty());
     assert!(u.app.ui.pending_opens.is_empty());
     assert_partial_exists(&u.app);
 
@@ -260,7 +260,7 @@ fn a_partial_import_survives_cancelling_or_failing_the_higher_limits_retry() {
     u.frame(vec![]);
     u.frame(key(egui::Key::Tab));
     u.frame(key(egui::Key::Enter));
-    assert!(u.app.ui.fig_import_retry.is_none());
+    assert!(u.app.ui.fig_import_retries.is_empty());
     let queued = u.app.ui.pending_opens.first().expect("keyboard confirms the retry");
     assert_eq!(queued.command, "file.open");
     assert_eq!(queued.params["higherFigLimits"], true);
@@ -268,7 +268,7 @@ fn a_partial_import_survives_cancelling_or_failing_the_higher_limits_retry() {
         u.frame(vec![]);
     }
     assert!(u.app.ui.pending_opens.is_empty());
-    assert!(u.app.ui.fig_import_retry.is_none());
+    assert!(u.app.ui.fig_import_retries.is_empty());
     assert!(u.app.ui.last_error.is_some());
     assert_partial_exists(&u.app);
 }
