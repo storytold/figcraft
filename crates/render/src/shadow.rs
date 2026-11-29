@@ -299,13 +299,29 @@ fn inner_from(mut big: Pixmap, pad: u32, cover: &Pixmap, scale: f64, s: &Shadow)
     Some(out)
 }
 
-/// Whether `p` paints every pixel it covers at full alpha: a visible, opaque solid colour.
+/// Whether `p` paints every pixel it covers at full alpha: a visible, opaque solid colour or a
+/// gradient of opaque colours.
 fn opaque(p: &Paint) -> bool {
-    p.visible && p.opacity >= 1.0 && p.blend == figcraft_color::BlendMode::Normal && matches!(&p.kind, PaintKind::Solid { color } if color.a >= 1.0)
+    p.visible
+        && p.opacity >= 1.0
+        && p.blend == figcraft_color::BlendMode::Normal
+        && match &p.kind {
+            PaintKind::Solid { color } => color.a >= 1.0,
+            PaintKind::Gradient(g) => !g.stops.is_empty() && g.stops.iter().all(|s| s.color.a >= 1.0) && spans(g),
+            _ => false,
+        }
+}
+
+/// Whether gradient `g`'s handles span an area: with all three on one line it draws nothing
+/// ([`crate::paint::prepare`] gets no shader), so its layer isn't its outline.
+fn spans(g: &figcraft_color::Gradient) -> bool {
+    let (a, b) = ((g.to.0 - g.from.0, g.to.1 - g.from.1), (g.width.0 - g.from.0, g.width.1 - g.from.1));
+    (a.0 * b.1 - a.1 * b.0).abs() > 1e-9
 }
 
 /// The outlines node `n`'s drop shadows are cast from when its pixels are those outlines, filled:
-/// a shape or a clipping frame whose paints are opaque colours and that has no effect that moves
+/// a shape or a clipping frame whose paints are opaque colours or gradients of them and that has no
+/// effect that moves
 /// its pixels. Such a shadow needs none of the layer's pixels, so it is drawn only where it
 /// shows and blurred at the resolution its radius needs ([`outline_drop_shadow`]), not from a
 /// copy of the layer reaching past the view. `None`: the shadows come from the layer's pixels.
