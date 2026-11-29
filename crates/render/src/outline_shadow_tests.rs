@@ -95,9 +95,13 @@ fn a_shadow_under_an_opaque_gradient_looks_as_the_one_cast_from_the_layers_pixel
     shadow_of(&mut c, |s| s.color = Color { a: 0.8, ..Color::BLACK });
     c.doc.get_mut(c.card).unwrap().fills = fade(1.0);
     for scale in [1.0, 4.0, 9.3] {
-        let (new, old) = both(&c, &corner(scale));
-        assert!(darkest(&new) < 200, "a shadow shows at {scale}");
-        let d = furthest(&corner(scale), &new, &old);
+        let v = corner(scale);
+        let (new, old) = both(&c, &v);
+        // Under the card, where only the shadow paints: the card itself is dark.
+        let from = (((CARD_BOTTOM - v.origin.1) * v.scale).ceil() as usize + 2) * v.width as usize * 4;
+        let under = new.data().get(from..).unwrap_or_default().as_chunks::<4>().0.iter().map(|c| c[0]).min().unwrap_or(255);
+        assert!(under < 200, "a shadow shows at {scale}");
+        let d = furthest(&v, &new, &old);
         assert!(d <= 4, "at {scale}: {d} apart");
     }
 }
