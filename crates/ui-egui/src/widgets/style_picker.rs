@@ -680,6 +680,8 @@ fn listing(app: &FigApp, ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut 
             let any = library::local_styles(doc).any(|s| slot.holds(&s.kind));
             let hint = match (any, slot) {
                 (true, _) => tr("No matching styles"),
+                // A Selection colors row that can't take a new style has no `+` to point at.
+                (false, _) if !can_create => tr("No styles yet."),
                 (false, StyleSlot::Text) => tr("No text styles yet. Click + to create one from the selected text."),
                 (false, _) => tr("No styles yet. Click + to create one from the selection."),
             };

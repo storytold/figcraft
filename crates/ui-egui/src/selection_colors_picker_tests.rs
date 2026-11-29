@@ -142,6 +142,8 @@ fn a_row_whose_list_holds_other_paints_offers_no_create() {
     u.app.run("fill.add", json!({"id": a, "paint": "#00ff00"}));
     open_picker(&mut u, "FF0000");
     assert!(controls(&mut u, Role::Button, "Create style").is_empty());
+    assert!(shows(&mut u, "No styles yet."), "the empty picker says there are none");
+    assert!(!shows(&mut u, "No styles yet. Click + to create one from the selection."), "without pointing at a + it doesn't show");
 }
 
 #[test]
