@@ -20,6 +20,7 @@ mod layer_budget;
 pub mod lod;
 pub mod paint;
 pub mod pattern;
+mod resample;
 pub mod retained;
 pub mod shadow;
 
@@ -337,6 +338,7 @@ fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Opti
         magnified_image_pixels: opts.magnified_image_pixels,
         under: None,
         time: 0.0,
+        casting: false,
         bounds: &bounds,
     };
     let xf = view.transform();
@@ -372,6 +374,7 @@ fn nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap, tim
         magnified_image_pixels: false,
         under,
         time,
+        casting: false,
         bounds: &bounds,
     };
     // 0, but inside an exporter's [`at_layer_depth`] its depth: one cap for both (#1082).
@@ -429,16 +432,23 @@ pub fn raster_bounds(doc: &Document, id: NodeId) -> Option<Rect> {
 }
 
 /// The page-space rectangle a node exports: a clipping frame's box (plus its own effects), else
-/// everything it paints. Each layer counts the fill and stroke outlines it draws (see
-/// [`drawn_bounds`]), so a stroke inside its frame leaves the export the frame's size; the
-/// renderer's own bounds ([`Document::world_render_bounds`]) only bound how far a stroke can reach.
+/// everything it paints, as the reference tool's exports frame it. Each layer counts the fill
+/// and stroke outlines it draws (see [`drawn_bounds`]), so a stroke inside its frame leaves the
+/// export the frame's size; the renderer's own bounds ([`Document::world_render_bounds`]) only
+/// bound how far a stroke can reach. Drop shadows count as far as their blur radius (see
+/// [`figcraft_doc::Node::own_export_bounds`]), and a layer inside that draws nothing (no visible
+/// paint, effect or children) doesn't count.
 pub fn export_bounds(doc: &Document, id: NodeId) -> Option<Rect> {
-    doc.world_render_bounds_with(id, &|n, world| drawn_bounds(doc, n, world).unwrap_or_else(|| n.own_paint_bounds(world)))
+    let own = |n: &figcraft_doc::Node, world: Affine| {
+        (!n.draws_nothing()).then(|| drawn_bounds(doc, n, world).unwrap_or_else(|| n.own_export_bounds(world)))
+    };
+    // A layer that draws nothing at all exports at its box.
+    doc.world_render_bounds_with(id, &own, &|n, kids| n.grow_by_export_effects(kids)).or_else(|| doc.world_render_bounds(id))
 }
 
 /// The page area `n` paints itself under `world` (its children aside), measured on the outlines
 /// it draws: its fill's and its stroke's (joins, caps and alignment as drawn), grown by its
-/// effects. A dashed stroke counts as a solid one too, so where the dashes fall doesn't change the
+/// effects (as an export frames them). A dashed stroke counts as a solid one too, so where the dashes fall doesn't change the
 /// size, and as its dashes, whose square ends can stand out past it round a curve. `None` where
 /// those outlines don't cover what it paints: text (glyphs and their
 /// strokes), a layer without an outline of its own, and drop shadows whose spread grows the
@@ -469,7 +479,7 @@ fn drawn_bounds(doc: &Document, n: &figcraft_doc::Node, world: Affine) -> Option
         .into_iter()
         .flatten()
         .reduce(|a, b| a.union(b))?;
-    Some(n.grow_by_effects(drawn))
+    Some(n.grow_by_export_effects(drawn))
 }
 
 /// Rasterise one node at `scale` (export). Transparent background.
@@ -721,7 +731,11 @@ mod effect_order_tests;
 #[cfg(test)]
 mod effects_behaviour_tests;
 #[cfg(test)]
+mod export_framing_tests;
+#[cfg(test)]
 mod fig_round_trip_tests;
+#[cfg(test)]
+mod fill_blend_tests;
 #[cfg(test)]
 mod gif_tests;
 #[cfg(test)]
