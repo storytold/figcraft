@@ -378,12 +378,16 @@ fn cached_stroke_outline(n: &Node, path: &BezPath, closed: bool) -> Arc<BezPath>
         _ => None,
     };
     net.is_some_and(|n| n.regions.iter().any(|r| r.winding == figcraft_doc::WindingRule::EvenOdd)).hash(&mut h);
-    // Which segments are the fill's outline: only those are aligned (the others are stroked on their centre).
+    // What is filled: only the fill's outline is aligned (other segments are stroked on their
+    // centre), and the path alone doesn't say which segments the loops' numbers mean.
     for r in net.map(|n| n.regions.as_slice()).unwrap_or_default() {
         r.loops.hash(&mut h);
     }
+    for s in net.map(|n| n.segments.as_slice()).unwrap_or_default() {
+        (s.a, s.b, s.ta.0.to_bits(), s.ta.1.to_bits(), s.tb.0.to_bits(), s.tb.1.to_bits()).hash(&mut h);
+    }
     for v in net.map(|n| n.vertices.as_slice()).unwrap_or_default() {
-        (v.cap.map(|c| c as u8), v.join.map(|j| j as u8)).hash(&mut h);
+        (v.x.to_bits(), v.y.to_bits(), v.cap.map(|c| c as u8), v.join.map(|j| j as u8)).hash(&mut h);
     }
     for p in props.profile().map(|p| p.points.as_slice()).unwrap_or_default() {
         (p.t.to_bits(), p.scale.to_bits(), p.bias.to_bits()).hash(&mut h);
