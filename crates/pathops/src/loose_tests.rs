@@ -124,3 +124,75 @@ fn a_loop_the_fill_rule_does_not_cut_out_is_a_line_in_the_fill() {
         }
     }
 }
+
+/// The square of 100 and more points and lines: `extra` points after the square's four, and
+/// `lines` between points by number.
+fn square_with(extra: &[(f64, f64)], lines: &[(usize, usize)]) -> VectorNetwork {
+    let mut vertices: Vec<Vertex> = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)].iter().map(|(x, y)| Vertex::new(*x, *y)).collect();
+    vertices.extend(extra.iter().map(|(x, y)| Vertex::new(*x, *y)));
+    let mut segments = vec![Segment::line(0, 1), Segment::line(1, 2), Segment::line(2, 3), Segment::line(3, 0)];
+    segments.extend(lines.iter().map(|(a, b)| Segment::line(*a, *b)));
+    VectorNetwork { vertices, segments, regions: vec![Region { loops: vec![vec![0, 1, 2, 3]], ..Default::default() }] }
+}
+
+#[test]
+fn shapes_far_apart_keep_their_aligned_strokes() {
+    // Two squares of 10, two million units apart: what lies beside an edge is looked for a
+    // little way off by the edge's own length, not by the size of the whole network.
+    let far = 2_000_000.0;
+    let at = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (far, 0.0), (far + 10.0, 0.0), (far + 10.0, 10.0), (far, 10.0)];
+    let vertices: Vec<Vertex> = at.iter().map(|(x, y)| Vertex::new(*x, *y)).collect();
+    let segments: Vec<Segment> =
+        [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4)].iter().map(|(a, b)| Segment::line(*a, *b)).collect();
+    let net = VectorNetwork { vertices, segments, regions: vec![Region { loops: vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]], ..Default::default() }] };
+    for align in [StrokeAlign::Inside, StrokeAlign::Outside] {
+        let area = stroke(&net, align);
+        for x in [5.0, far + 5.0] {
+            assert_eq!(
+                (painted(&area, x, 1.0), painted(&area, x, -1.0)),
+                (align == StrokeAlign::Inside, align == StrokeAlign::Outside),
+                "{align:?} at {x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn lines_that_are_not_the_outline_keep_the_join_between_them() {
+    // From the middle out through the right edge and up: the corner at (105, 50) lies outside
+    // the fill, between a line that starts in it and one that doesn't.
+    let net = square_with(&[(50.0, 50.0), (105.0, 50.0), (105.0, -50.0)], &[(4, 5), (5, 6)]);
+    let props = StrokeProps { weight: 4.0, align: StrokeAlign::Inside, join: figcraft_doc::StrokeJoin::Round, ..Default::default() };
+    let area = crate::stroke_outline_of(&net.stroke_path(), &props, true, Some(&net));
+    assert!(painted(&area, 106.0, 51.0), "the round join");
+    assert!(!painted(&area, 107.5, 52.5), "and no more than it");
+}
+
+#[test]
+fn a_line_ending_on_the_outline_leaves_another_lines_stroke_whole() {
+    // A branch from a point on the left edge, and a short line just inside that edge beside it,
+    // a unit of whose stroke lies outside the square.
+    let mut net = square_with(&[(0.0, 50.0), (40.0, 50.0), (1.0, 45.0), (1.0, 55.0)], &[(4, 5), (6, 7)]);
+    // The point (0, 50) is on the outline: the left edge goes through it.
+    net.segments[3] = Segment::line(3, 4);
+    net.segments.push(Segment::line(4, 0));
+    net.regions[0].loops = vec![vec![0, 1, 2, 3, 6]];
+    let with_branch = stroke(&net, StrokeAlign::Inside);
+    assert!(painted(&with_branch, -0.5, 50.0), "the short line's stroke beside the branch's end");
+    assert!(painted(&with_branch, 20.0, 51.4) && !painted(&with_branch, 20.0, 53.2), "the branch");
+}
+
+#[test]
+fn the_rows_give_the_fills_own_winding_numbers() {
+    // A ring and a curved blob beside it, asked at a grid of points.
+    let mut fill = figcraft_geom::kurbo::Circle::new((40.0, 40.0), 35.0).to_path(0.1);
+    fill.extend(figcraft_geom::kurbo::Circle::new((40.0, 40.0), 12.0).to_path(0.1).reverse_subpaths());
+    fill.extend(figcraft_geom::kurbo::Ellipse::new((130.0, 20.0), (30.0, 55.0), 0.4).to_path(0.1));
+    let rows = crate::loose::Rows::new(&fill);
+    for i in 0..60 {
+        for j in 0..50 {
+            let p = Point::new(-10.0 + f64::from(i) * 3.37, -45.0 + f64::from(j) * 2.91);
+            assert_eq!(rows.winding(p), fill.winding(p), "at {p:?}");
+        }
+    }
+}
