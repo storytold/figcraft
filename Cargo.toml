@@ -67,6 +67,8 @@ craft-i18n = { git = "https://github.com/storytold/craft-libs", rev = "9949e08d6
 craft-menu = { git = "https://github.com/storytold/craft-libs", rev = "9949e08d6f29b6c4462f14af1d5007acac163dbf" }
 # Where the settings live: the suite's folder rules, portable mode included (craft-libs).
 craft-settings = { git = "https://github.com/storytold/craft-libs", rev = "9949e08d6f29b6c4462f14af1d5007acac163dbf" }
+# Nightly profile isolation, launch protocol, and security fence (craft-libs).
+craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "9949e08d6f29b6c4462f14af1d5007acac163dbf" }
 
 # Penpot export container only; JSON values cross this boundary, not shared model types.
 craft-penpot = { git = "https://github.com/storytold/craft-libs", rev = "9949e08d6f29b6c4462f14af1d5007acac163dbf" }

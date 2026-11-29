@@ -1606,6 +1606,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-nightly"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=9949e08d6f29b6c4462f14af1d5007acac163dbf#9949e08d6f29b6c4462f14af1d5007acac163dbf"
+dependencies = [
+ "winsafe",
+]
+
+[[package]]
 name = "craft-pdf"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=9949e08d6f29b6c4462f14af1d5007acac163dbf#9949e08d6f29b6c4462f14af1d5007acac163dbf"
@@ -2771,6 +2779,7 @@ dependencies = [
  "chrono",
  "craft-control",
  "craft-menu",
+ "craft-nightly",
  "craft-settings",
  "craft-update",
  "craft-window",
