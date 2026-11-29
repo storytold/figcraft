@@ -1,6 +1,7 @@
 //! From plugin API 7 a run's input carries the time and the user's UTC offset, which the sandbox
 //! has no clock to read (#2529); a plugin written for an older API gets the input it always got.
 
+use chrono::TimeZone as _;
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -36,7 +37,9 @@ fn an_api_7_run_gets_the_time_and_the_users_utc_offset() {
     let after = chrono::Utc::now().timestamp_millis();
     let now = input["nowMs"].as_i64().expect("nowMs");
     assert!((before..=after).contains(&now), "the time of the run");
-    assert_eq!(input["utcOffsetMin"].as_i64(), Some(i64::from(chrono::Local::now().offset().local_minus_utc() / 60)));
+    // The offset at that time, so a zone change during the test can't fail it.
+    let then = chrono::Local.timestamp_millis_opt(now).single().expect("a local time");
+    assert_eq!(input["utcOffsetMin"].as_i64(), Some(i64::from(then.offset().local_minus_utc() / 60)));
 }
 
 #[test]
