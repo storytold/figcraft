@@ -22,6 +22,7 @@ compile_error!("Windows GNU builds must set windows_slim_errors to keep UI Autom
 
 #[cfg(target_os = "macos")]
 mod apple_events;
+mod agents;
 mod args;
 // The build script includes the same file for the icon and version it embeds.
 #[cfg(test)]
@@ -86,6 +87,9 @@ struct App {
     /// earlier session's record stays for the next start to report (a renderer failure before the
     /// first frame must not acknowledge it).
     nightly_notice_pending: bool,
+    /// The ArtCraft Launcher's agents switch and the listener it turns on and off (#2740); `None`
+    /// in a Nightly, which never opens the control channel, or with no settings folder.
+    agents: Option<agents::Agents>,
 }
 
 impl eframe::App for App {
@@ -100,6 +104,10 @@ impl eframe::App for App {
             }
         }
         let title = with_app(|fig| {
+            if let Some(agents) = self.agents.as_mut() {
+                let (queue, slot, events) = (&self.queue, &self.ctx_slot, &fig.session.events);
+                agents.tick(&mut |listener, token| control_server::serve_listener(listener, token, queue.clone(), slot.clone(), events.clone()));
+            }
             control_server::drain_queue(&self.queue, &mut fig.control_queue);
             // Phase-safe background work: control queues, autosave/recovery deadlines, live polling.
             // It runs on logic-only callbacks too, so it never reads UI input.
@@ -156,6 +164,10 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        // Agents can't reach a closing app: its connection file goes first.
+        if let Some(agents) = self.agents.as_mut() {
+            agents.stop();
+        }
         // With the app out of reach (busy), its recovery copies stay for the next start.
         let copies = recovery::lock(&self.recovery).take();
         with_app(|fig| {
@@ -421,7 +433,14 @@ fn main() -> eframe::Result {
     }
     let queue: Arc<Mutex<Vec<ControlRequest>>> = Arc::new(Mutex::new(Vec::new()));
     if let Some(p) = port {
-        control_server::start(p, graphics::port_wait(), queue.clone(), ctx_slot.clone(), fig.session.events.clone());
+        let (q, slot, events) = (queue.clone(), ctx_slot.clone(), fig.session.events.clone());
+        match agents::serve_port(p, graphics::port_wait(), &mut |listener, token| control_server::serve_listener(listener, token, q.clone(), slot.clone(), events.clone())) {
+            Ok(_) => eprintln!("FigCraft control server listening on 127.0.0.1:{p}"),
+            Err(e) => {
+                log::error!("control server: {e}");
+                eprintln!("FigCraft control server on port {p}: {e}");
+            }
+        }
     }
     let icon = services::window_icon();
     // The app id is the Wayland app_id and the X11 window class on Linux: the desktop entry's name
@@ -511,6 +530,14 @@ fn main() -> eframe::Result {
                 nightly: exit_record,
                 nightly_notice: exit_notice,
                 nightly_notice_pending,
+                agents: if nightly {
+                    None
+                } else {
+                    services::config_dir().map(|dir| {
+                        let ctx = cc.egui_ctx.clone();
+                        agents::Agents::watch(dir, move || ctx.request_repaint())
+                    })
+                },
                 // The custom title bar's undecorated window must stay borderless, or its caption
                 // and border offset the content and the pointer on some Windows systems (#1343).
                 window_frame: window_frame::WindowFrame::new(custom_titlebar),
