@@ -138,6 +138,9 @@ pub struct ControlRequest {
     /// The transport stops waiting after its timeout; discard requests still queued then. The UI
     /// passes the same gate to its screenshot's final commit.
     pub state: RequestGate,
+    /// The folders this request's files are confined to: an agent's, let in by the ArtCraft
+    /// Launcher's switch (#2740). `None`: the app's own roots, if it was started with any.
+    pub roots: Option<std::sync::Arc<figcraft_engine::file_access::Roots>>,
 }
 
 impl ControlRequest {
@@ -370,7 +373,7 @@ fn reply(r: &mut ShotRequest, result: Result<Value, String>) {
 /// geometry from a stale pass.
 fn admit(app: &mut FigApp, r: ControlRequest, window: u64, now: f64) {
     let canceled = r.is_cancelled();
-    let ControlRequest { id, method: _, params, reply: tx, state } = r;
+    let ControlRequest { id, method: _, params, reply: tx, state, roots } = r;
     if app.capture.shots.len() >= MAX_SHOTS {
         if !canceled {
             let _ = tx.send(ControlReply { id, result: Err(format!("too many screenshots are pending (at most {MAX_SHOTS})")) });
@@ -378,6 +381,19 @@ fn admit(app: &mut FigApp, r: ControlRequest, window: u64, now: f64) {
         return;
     }
     let path = params.get("path").and_then(Value::as_str).map(str::to_string);
+    // The file is written frames later, outside the request's confinement: checked now.
+    let path = match (path, &roots) {
+        (Some(p), Some(roots)) => match roots.check(std::path::Path::new(&p), figcraft_engine::file_access::Access::Write) {
+            Ok(resolved) => Some(resolved.display().to_string()),
+            Err(e) => {
+                if !canceled {
+                    let _ = tx.send(ControlReply { id, result: Err(e) });
+                }
+                return;
+            }
+        },
+        (path, _) => path,
+    };
     let (document, presentation) = app.windows.presentation(&app.session, window);
     if let Err(e) = front_only(&app.session, Some(document), "ui.screenshot", &params) {
         if !canceled {
@@ -570,7 +586,9 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
             // Every control-channel gesture is fenced from the user's system clipboard.
             let before = app.control_synthetic;
             app.control_synthetic = true;
-            crate::windows::guard(app, ctx, |app| res = handle(app, ctx, &r.method, &r.params));
+            crate::windows::guard(app, ctx, |app| {
+                res = figcraft_engine::file_access::confined(r.roots.as_ref(), || handle(app, ctx, &r.method, &r.params));
+            });
             app.control_synthetic = before;
             res
         });
@@ -792,7 +810,7 @@ fn route_queued(app: &mut FigApp, ctx: &Context, viewport: egui::ViewportId, now
     // restored so a batch already in a frame's raw input keeps its own provenance).
     let before = app.control_synthetic;
     app.control_synthetic = true;
-    let res = handle(app, ctx, &r.method, &r.params);
+    let res = figcraft_engine::file_access::confined(r.roots.as_ref(), || handle(app, ctx, &r.method, &r.params));
     app.control_synthetic = before;
     if r.method == "ui.input" && std::mem::take(&mut app.control_input_queued) {
         // Acknowledge once the pass that applies the batch is presented, never from a sizing

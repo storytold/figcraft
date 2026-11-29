@@ -30,7 +30,7 @@ fn reply(reader: &mut BufReader<TcpStream>) -> Value {
 
 /// Build a `ui.inspect` control request with a throwaway reply channel.
 fn request() -> ControlRequest {
-    ControlRequest { id: json!(0), method: "ui.inspect".into(), params: json!({}), reply: mpsc::channel().0, state: Default::default() }
+    ControlRequest { roots: None, id: json!(0), method: "ui.inspect".into(), params: json!({}), reply: mpsc::channel().0, state: Default::default() }
 }
 
 #[test]
@@ -288,7 +288,7 @@ fn connection_limit_frees_the_longest_idle_slot_and_reuses_finished_ones() {
     let mut clients = Vec::new();
     let spawn = |server, workers: &mut Vec<Worker>| {
         let events = Arc::new(figcraft_engine::events::EventLog::default());
-        spawn_connection(server, &Arc::from("t"), pending.clone(), ctx.clone(), events, &budget, workers, Duration::from_secs(5));
+        spawn_connection(server, &Arc::from("t"), None, pending.clone(), ctx.clone(), events, &budget, workers, Duration::from_secs(5));
     };
     for _ in 0..MAX_CONNECTIONS {
         let (client, server) = pair();
@@ -385,8 +385,9 @@ fn events_poll_is_answered_without_the_ui_queue() {
     let log = Arc::new(figcraft_engine::events::EventLog::default());
     log.push("comment.added", "Doc", None, json!({"commentId": 7}));
     let l = log.clone();
-    let worker =
-        std::thread::spawn(move || serve_with_events(server, None, q, context(), l, &AtomicUsize::new(0), &Mutex::new(None), Duration::from_secs(5)));
+    let worker = std::thread::spawn(move || {
+        serve_with_events(server, None, None, q, context(), l, &AtomicUsize::new(0), &Mutex::new(None), Duration::from_secs(5))
+    });
     client.write_all(b"{\"id\":1,\"method\":\"events.poll\",\"params\":{\"after\":0,\"timeoutMs\":0}}\n").unwrap();
     let mut reader = BufReader::new(client);
     let r = reply(&mut reader);
@@ -512,8 +513,9 @@ fn events_poll_rejects_an_unknown_topic_without_the_ui_queue() {
     let q = pending.clone();
     let log = Arc::new(figcraft_engine::events::EventLog::default());
     let l = log.clone();
-    let worker =
-        std::thread::spawn(move || serve_with_events(server, None, q, context(), l, &AtomicUsize::new(0), &Mutex::new(None), Duration::from_secs(5)));
+    let worker = std::thread::spawn(move || {
+        serve_with_events(server, None, None, q, context(), l, &AtomicUsize::new(0), &Mutex::new(None), Duration::from_secs(5))
+    });
     let mut reader = BufReader::new(client);
     reader.get_mut().write_all(b"{\"id\":1,\"method\":\"events.poll\",\"params\":{\"topics\":[\"nope\"],\"timeoutMs\":0}}\n").unwrap();
     let r = reply(&mut reader);
@@ -532,8 +534,9 @@ fn events_poll_reports_reset_for_a_cursor_ahead_of_the_log() {
     log.push("comment.added", "Doc", None, json!({"commentId": 1}));
     let q = queue();
     let l = log.clone();
-    let worker =
-        std::thread::spawn(move || serve_with_events(server, None, q, context(), l, &AtomicUsize::new(0), &Mutex::new(None), Duration::from_secs(5)));
+    let worker = std::thread::spawn(move || {
+        serve_with_events(server, None, None, q, context(), l, &AtomicUsize::new(0), &Mutex::new(None), Duration::from_secs(5))
+    });
     let mut reader = BufReader::new(client);
     reader.get_mut().write_all(b"{\"id\":1,\"method\":\"events.poll\",\"params\":{\"after\":2,\"timeoutMs\":0}}\n").unwrap();
     let r = reply(&mut reader);
@@ -573,7 +576,9 @@ fn with_token(token: &str, lines: &[&str]) -> (Vec<Value>, usize) {
 // the connection ends.
 #[test]
 fn a_connection_without_its_token_is_refused_before_anything_is_queued() {
-    for first in [r#"{"id":1,"method":"ui.inspect"}"#, r#"{"id":1,"method":"ui.inspect","token":"other"}"#, r#"{"id":1,"method":"events.poll","token":7}"#] {
+    for first in
+        [r#"{"id":1,"method":"ui.inspect"}"#, r#"{"id":1,"method":"ui.inspect","token":"other"}"#, r#"{"id":1,"method":"events.poll","token":7}"#]
+    {
         let (replies, queued) = with_token("secret-token", &[first]);
         assert_eq!(replies.len(), 1, "{first}: one refusal, then the connection ends: {replies:?}");
         assert_eq!(replies[0]["ok"], json!(false));
@@ -627,7 +632,7 @@ fn a_silent_connection_ends_at_the_token_wait() {
 #[test]
 fn a_stopped_server_accepts_nothing() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let running = serve_listener(listener, "secret-token".into(), queue(), context(), Arc::new(EventLog::default())).unwrap();
+    let running = serve_listener(listener, "secret-token".into(), None, queue(), context(), Arc::new(EventLog::default())).unwrap();
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], running.port()));
     assert!(TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_ok());
     running.stop();

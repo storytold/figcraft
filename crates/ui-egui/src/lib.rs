@@ -41,6 +41,8 @@ pub mod widgets;
 pub mod windows;
 
 #[cfg(test)]
+mod agent_roots_tests;
+#[cfg(test)]
 mod board_connect_tests;
 #[cfg(test)]
 mod board_line_tests;

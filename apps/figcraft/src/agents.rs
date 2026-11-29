@@ -3,7 +3,9 @@
 //! app serves its control channel on a free loopback port with a token in an owner-only file and
 //! publishes `agent-connection.json` in its settings folder, where `figcraft-cli mcp` finds it.
 //! When the switch turns off, the listener stops and the file goes, with no restart. FigCraft has
-//! no agents switch of its own: the launcher's is the person's consent for every Craft app.
+//! no agents switch of its own: the launcher's is the person's consent for every Craft app. What
+//! agents ask for there is confined to the agent folder (`Documents/ArtCraft/Agents/FigCraft`),
+//! unless the app was started with automation roots of its own, which then apply.
 //!
 //! `--control PORT` still opens the channel on that port for scripts ([`serve_port`]), with a token
 //! too.
@@ -11,10 +13,12 @@
 use std::ffi::OsString;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use craft_control::agents::{self, AgentSwitch, Connection};
 use craft_control::auth;
+use figcraft_engine::file_access::Roots;
 
 use crate::control_server::Running;
 
@@ -48,8 +52,9 @@ fn launch_token(app: &auth::App) -> Option<String> {
     app.env_token().or_else(craft_control::server::new_token)
 }
 
-/// What serves a bound listener with a token (the app's control server; a fake in tests).
-pub type Serve<'a> = &'a mut dyn FnMut(TcpListener, String) -> std::io::Result<Running>;
+/// What serves a bound listener with a token, its requests confined to the roots given (the app's
+/// control server; a fake in tests).
+pub type Serve<'a> = &'a mut dyn FnMut(TcpListener, String, Option<Arc<Roots>>) -> std::io::Result<Running>;
 
 /// Writes a token file readable only by the user ([`auth::App::write_token_file`]). On Windows that
 /// starts a system tool, which in a test binary disturbs the sockets of tests running beside it,
@@ -70,11 +75,13 @@ pub fn serve_port(port: u16, busy: Duration, serve: Serve) -> Result<Running, St
 
 /// [`serve_port`] for `app`'s token files, written with `write_token`.
 fn serve_port_with(app: &auth::App, write_token: WriteToken, port: u16, busy: Duration, serve: Serve) -> Result<Running, String> {
-    let listener = crate::control_server::bind(port, busy).map_err(|e| format!("can't bind 127.0.0.1:{port}: {e} (another app may own it; pick another port)"))?;
+    let listener = crate::control_server::bind(port, busy)
+        .map_err(|e| format!("can't bind 127.0.0.1:{port}: {e} (another app may own it; pick another port)"))?;
     let token = launch_token(app).ok_or("no random token could be made, so the channel stays off")?;
     let file = app.token_path(port).ok_or("no settings folder for the token file, so the channel stays off")?;
     write_token(app, &file, &token).map_err(|e| format!("can't write the token file {}: {e}, so the channel stays off", file.display()))?;
-    serve(listener, token).map_err(|e| format!("can't start the control server: {e}"))
+    // The app's own roots, if it was started with any, confine `--control` as before.
+    serve(listener, token, None).map_err(|e| format!("can't start the control server: {e}"))
 }
 
 /// The listener the launcher's switch turns on and off.
@@ -93,18 +100,40 @@ pub struct Agents {
     /// The last start failed: tried again only after the switch has been off.
     failed: bool,
     write_token: WriteToken,
+    /// The folder agents' requests are confined to; `None` when the app was started with
+    /// automation roots of its own, which apply instead.
+    folder: Option<PathBuf>,
+    /// The app has no roots of its own, and no agent folder could be found: agents stay out.
+    no_folder: bool,
 }
 
 impl Agents {
     /// Watch the launcher's switch, removing a connection file a crashed launch left in `dir`;
-    /// `wake` asks the window for a frame, where [`Self::tick`] sees the change.
-    pub fn watch(dir: PathBuf, wake: impl Fn() + Send + 'static) -> Self {
+    /// `wake` asks the window for a frame, where [`Self::tick`] sees the change. `own_roots`: the
+    /// app was started with automation roots, which confine agents too.
+    pub fn watch(dir: PathBuf, own_roots: bool, wake: impl Fn() + Send + 'static) -> Self {
         agents::remove_stale_connection(&dir);
-        Self::with_switch(dir, AgentSwitch::watch(LAUNCHER_APP_ID, wake))
+        let mut agents = Self::with_switch(dir, AgentSwitch::watch(LAUNCHER_APP_ID, wake));
+        if !own_roots {
+            agents.folder = agents::default_folder(APP_NAME);
+            agents.no_folder = agents.folder.is_none();
+        }
+        agents
     }
 
     fn with_switch(dir: PathBuf, switch: AgentSwitch) -> Self {
-        Self { switch, dir, listening: None, failed: false, write_token: owner_only }
+        Self { switch, dir, listening: None, failed: false, write_token: owner_only, folder: None, no_folder: false }
+    }
+
+    /// The roots agents' requests are confined to: the agent folder, made when missing.
+    fn roots(&self) -> Result<Option<Arc<Roots>>, String> {
+        if self.no_folder {
+            return Err("no Documents folder for the agent folder, so agents stay out".into());
+        }
+        let Some(folder) = &self.folder else { return Ok(None) };
+        std::fs::create_dir_all(folder).map_err(|e| format!("can't make the agent folder {}: {e}", folder.display()))?;
+        let folder = [folder.display().to_string()];
+        Ok(Some(Arc::new(Roots::new(&folder, &folder)?)))
     }
 
     /// Follow the switch: start listening when it allows agents, stop when it doesn't. Cheap
@@ -129,13 +158,14 @@ impl Agents {
     }
 
     fn start(&self, serve: Serve) -> Result<Listening, String> {
+        let roots = self.roots()?;
         let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| format!("can't listen on loopback: {e}"))?;
         let port = listener.local_addr().map_err(|e| format!("the listener has no port: {e}"))?.port();
         let app = control_app();
         let token = launch_token(&app).ok_or("no random token could be made")?;
         let token_file = self.dir.join(agents::TOKEN_FILE);
         (self.write_token)(&app, &token_file, &token).map_err(|e| format!("can't write the token file {}: {e}", token_file.display()))?;
-        let running = match serve(listener, token.clone()) {
+        let running = match serve(listener, token.clone(), roots) {
             Ok(r) => r,
             Err(e) => {
                 auth::remove_token_file(&token_file, &token);

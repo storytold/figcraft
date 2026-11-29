@@ -224,17 +224,23 @@ pub struct CommandsArgs {
     pub filter: Option<String>,
 }
 
-/// Serve MCP on stdio: headless, or attached to a running app
+/// Serve MCP on stdio: the open app, headless, or attached to a running app
 ///
-/// The automation roots confine the headless session's file access. A server started with
-/// --attach is confined by the app it attaches to: start that app with `figcraft --control PORT`
-/// and the same roots.
+/// While the ArtCraft Launcher's AI agents switch lets agents use FigCraft, each call goes to the
+/// open FigCraft window (started when it is closed), otherwise to a session without a window, which
+/// uses the automation roots or else the agent folders. Without the switch, the automation roots
+/// confine the headless session's file access and are required. A server started with --attach is
+/// confined by the app it attaches to: start that app with `figcraft --control PORT` and the same
+/// roots.
 #[derive(Args)]
 pub struct McpArgs {
     /// Attach to the app started with `figcraft --control PORT`; a bare port means 127.0.0.1:PORT.
     /// Refuses the automation roots
     #[arg(long, value_name = "PORT", value_parser = attach, conflicts_with_all = ["automation_read_root", "automation_write_root"])]
     pub attach: Option<String>,
+    /// Never use the open app: a session without a window, confined to the automation roots
+    #[arg(long, conflicts_with = "attach")]
+    pub headless: bool,
     /// How long the attached app may take over each request, in seconds (1–600; default 60)
     #[arg(long, value_name = "SECONDS", requires = "attach", value_parser = clap::value_parser!(u64).range(1..=600))]
     pub timeout: Option<u64>,

@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use figcraft_engine::events::{self, EventLog};
+use figcraft_engine::file_access::Roots;
 use figcraft_ui_egui::{ControlReply, ControlRequest, RequestGate, RequestState};
 use serde_json::{Value, json};
 
@@ -133,9 +134,10 @@ impl Running {
     }
 
     /// Stop accepting and close every connection; a request the UI is running still finishes. The
-    /// accepting thread is woken with a connection of its own, which it drops.
+    /// accepting thread is woken with a connection of its own, which it drops; not once its listener
+    /// is gone, when another program may have the port.
     pub fn stop(&self) {
-        if !self.stop.swap(true, Ordering::SeqCst) {
+        if !self.stop.swap(true, Ordering::SeqCst) && !self.ended.load(Ordering::SeqCst) {
             let _ = TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], self.port)), Duration::from_millis(500));
         }
     }
@@ -148,8 +150,16 @@ impl Running {
 }
 
 /// Serve `listener` with `token` on a thread of its own. Only a connection whose first line
-/// carries `token` gets its requests queued.
-pub fn serve_listener(listener: TcpListener, token: String, queue: Queue, ctx: CtxSlot, events: Arc<EventLog>) -> std::io::Result<Running> {
+/// carries `token` gets its requests queued, each confined to `roots` when given (an agent's
+/// folders; otherwise the app's own roots apply).
+pub fn serve_listener(
+    listener: TcpListener,
+    token: String,
+    roots: Option<Arc<Roots>>,
+    queue: Queue,
+    ctx: CtxSlot,
+    events: Arc<EventLog>,
+) -> std::io::Result<Running> {
     let port = listener.local_addr()?.port();
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = stop.clone();
@@ -163,7 +173,7 @@ pub fn serve_listener(listener: TcpListener, token: String, queue: Queue, ctx: C
             if stopped.load(Ordering::SeqCst) {
                 break;
             }
-            spawn_connection(stream, &token, queue.clone(), ctx.clone(), events.clone(), &budget, &mut workers, TIMEOUT);
+            spawn_connection(stream, &token, roots.as_ref(), queue.clone(), ctx.clone(), events.clone(), &budget, &mut workers, TIMEOUT);
         }
         drop(listener);
         for worker in workers {
@@ -194,6 +204,7 @@ struct Worker {
 fn spawn_connection(
     stream: TcpStream,
     token: &Arc<str>,
+    roots: Option<&Arc<Roots>>,
     queue: Queue,
     ctx: CtxSlot,
     events: Arc<EventLog>,
@@ -213,9 +224,9 @@ fn spawn_connection(
     }
     let Ok(handle) = stream.try_clone() else { return };
     let idle: Idle = Arc::new(Mutex::new(Some(Instant::now())));
-    let (budget, mine, token) = (budget.clone(), idle.clone(), token.clone());
+    let (budget, mine, token, roots) = (budget.clone(), idle.clone(), token.clone(), roots.cloned());
     match std::thread::Builder::new().name("figcraft-control-conn".into()).spawn(move || {
-        let _ = serve_with_events(stream, Some(&token), queue, ctx, events, &budget, &mine, timeout);
+        let _ = serve_with_events(stream, Some(&token), roots, queue, ctx, events, &budget, &mine, timeout);
     }) {
         Ok(thread) => workers.push(Worker { thread, stream: handle, idle }),
         Err(e) => log::error!("control connection thread: {e}"),
@@ -276,21 +287,22 @@ fn read_line<'a>(reader: &mut impl BufRead, line: &mut Vec<u8>, budget: &'a Atom
 /// app shares its session's log).
 #[cfg(test)]
 fn serve(out: TcpStream, queue: Queue, ctx: CtxSlot, timeout: Duration) -> std::io::Result<()> {
-    serve_with_events(out, None, queue, ctx, Arc::new(EventLog::default()), &AtomicUsize::new(0), &Mutex::new(None), timeout)
+    serve_with_events(out, None, None, queue, ctx, Arc::new(EventLog::default()), &AtomicUsize::new(0), &Mutex::new(None), timeout)
 }
 
 /// [`serve`] for a connection that must show `token` with its first line.
 #[cfg(test)]
 fn serve_with_token(out: TcpStream, token: &str, queue: Queue, ctx: CtxSlot, timeout: Duration) -> std::io::Result<()> {
-    serve_with_events(out, Some(token), queue, ctx, Arc::new(EventLog::default()), &AtomicUsize::new(0), &Mutex::new(None), timeout)
+    serve_with_events(out, Some(token), None, queue, ctx, Arc::new(EventLog::default()), &AtomicUsize::new(0), &Mutex::new(None), timeout)
 }
 
 /// `token`: what the first line must carry; `None` only for a connection the tests treat as
-/// having shown it.
+/// having shown it. `roots`: what every request is confined to.
 #[allow(clippy::too_many_arguments)]
 fn serve_with_events(
     mut out: TcpStream,
     token: Option<&str>,
+    roots: Option<Arc<Roots>>,
     queue: Queue,
     ctx: CtxSlot,
     events: Arc<EventLog>,
@@ -335,7 +347,8 @@ fn serve_with_events(
             Ok(v) => {
                 let id = v.get("id").cloned().unwrap_or(Value::Null);
                 if !shown {
-                    let carries = v.get("token").and_then(Value::as_str).zip(token).is_some_and(|(given, want)| craft_control::auth::tokens_match(given, want));
+                    let carries =
+                        v.get("token").and_then(Value::as_str).zip(token).is_some_and(|(given, want)| craft_control::auth::tokens_match(given, want));
                     if !carries {
                         // Nothing is queued before the token: refused, and the connection ends.
                         let error = "this FigCraft control channel needs its token: send `\"token\"` with the first request, read from the token file the app wrote (docs/control-protocol.md)";
@@ -369,7 +382,7 @@ fn serve_with_events(
                 }
                 let needs_frame = matches!(method.as_str(), "ui.screenshot" | "ui.input");
                 set_idle(None);
-                pending.push(ControlRequest { id: id.clone(), method, params, reply: tx, state: gate.clone() });
+                pending.push(ControlRequest { id: id.clone(), method, params, reply: tx, state: gate.clone(), roots: roots.clone() });
                 drop(pending);
                 if let Some(c) = ctx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
                     c.request_repaint();

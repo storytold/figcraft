@@ -8,6 +8,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
 use figcraft_engine::events::EventLog;
+use figcraft_engine::file_access::Access;
 use figcraft_ui_egui::ControlRequest;
 use serde_json::{Value, json};
 
@@ -23,8 +24,13 @@ type Queue = Arc<Mutex<Vec<ControlRequest>>>;
 /// A plain token file: the owner-only writer is craft-control's, tested there (see [`WriteToken`]).
 fn plain(_: &auth::App, path: &Path, token: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(path.parent().unwrap())?;
-    std::fs::write(path, format!("{token}
-"))
+    std::fs::write(
+        path,
+        format!(
+            "{token}
+"
+        ),
+    )
 }
 
 /// [`Agents`] in `dir` with `switch`, writing plain token files.
@@ -39,10 +45,11 @@ type Ended = Arc<Mutex<Vec<Arc<AtomicBool>>>>;
 
 /// The real control server over `queue`, with no window to answer; `ended` collects whether each
 /// listener it starts is gone.
-fn server(queue: &Queue, ended: &Ended) -> impl FnMut(TcpListener, String) -> std::io::Result<Running> + use<> {
+fn server(queue: &Queue, ended: &Ended) -> impl FnMut(TcpListener, String, Option<Arc<Roots>>) -> std::io::Result<Running> + use<> {
     let (queue, ended) = (queue.clone(), ended.clone());
-    move |listener, token| {
-        let running = crate::control_server::serve_listener(listener, token, queue.clone(), Arc::new(Mutex::new(None)), Arc::new(EventLog::default()))?;
+    move |listener, token, roots| {
+        let running =
+            crate::control_server::serve_listener(listener, token, roots, queue.clone(), Arc::new(Mutex::new(None)), Arc::new(EventLog::default()))?;
         ended.lock().unwrap().push(running.ended());
         Ok(running)
     }
@@ -113,6 +120,8 @@ fn the_launchers_switch_turns_the_listener_and_its_files_on_and_off() {
     let mut serve = server(&queue, &ended);
     let (flip, switch) = Flip::new(false);
     let mut agents = agents_in(&dir, switch);
+    let agent_folder = dir.join("Agents").join("FigCraft");
+    agents.folder = Some(agent_folder.clone());
 
     agents.tick(&mut serve);
     assert!(agents::read_connection(&dir).unwrap().is_none(), "the switch is off: nothing published");
@@ -133,6 +142,11 @@ fn the_launchers_switch_turns_the_listener_and_its_files_on_and_off() {
     let asking = std::thread::spawn(move || ask(port, &json!({"id": 2, "method": "ui.inspect", "token": token, "timeoutMs": 1})));
     let _ = asking.join().unwrap();
     assert_eq!(queue.lock().unwrap().first().map(|r| r.method.clone()), Some("ui.inspect".into()));
+    // The request is confined to the agent folder, made for it.
+    let roots = queue.lock().unwrap()[0].roots.clone().expect("an agent's request carries its folder");
+    assert!(agent_folder.is_dir());
+    assert!(roots.check(&agent_folder.join("a.figcraft"), Access::Write).is_ok());
+    assert!(roots.check(&dir.join("a.figcraft"), Access::Write).is_err(), "outside the agent folder is refused");
 
     flip.set(false);
     agents.tick(&mut serve);
@@ -168,7 +182,7 @@ fn without_the_flag_nothing_listens() {
 fn a_failed_start_waits_for_the_switch_to_turn_off_and_on() {
     let dir = folder("failed");
     let tries = AtomicUsize::new(0);
-    let mut failing = |_: TcpListener, _: String| -> std::io::Result<Running> {
+    let mut failing = |_: TcpListener, _: String, _: Option<Arc<Roots>>| -> std::io::Result<Running> {
         tries.fetch_add(1, Ordering::SeqCst);
         Err(std::io::Error::other("no thread"))
     };

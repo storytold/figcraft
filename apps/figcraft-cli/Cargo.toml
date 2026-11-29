@@ -26,6 +26,10 @@ figcraft-text = { workspace = true }
 figcraft-svg = { workspace = true }
 figcraft-format = { workspace = true }
 figcraft-mcp = { workspace = true }
+# `mcp`: the open window through the ArtCraft Launcher's switch, and the control channel's token.
+craft-control = { workspace = true }
+# The settings folder the app publishes its connection file in.
+craft-settings = { workspace = true }
 serde_json = { workspace = true }
 clap = { workspace = true }
 thiserror = { workspace = true }

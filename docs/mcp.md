@@ -14,10 +14,27 @@ The server lives in `crates/mcp` (`figcraft-mcp`) and is started by the CLI:
 
 | Command | Backend |
 |---|---|
-| `figcraft-cli mcp` | **Headless**: an in-process engine session with one untitled document. No window; renders with the CPU renderer. |
+| `figcraft-cli mcp` | **The open app, through the ArtCraft Launcher**: while the launcher's *Settings › AI agents › Let AI agents use Craft apps* names FigCraft, each call goes to the open FigCraft window (it is started when closed), otherwise headless. Without the switch: headless. |
+| `figcraft-cli mcp --headless` | **Headless**: an in-process engine session with one untitled document. No window; renders with the CPU renderer. |
 | `figcraft-cli mcp --attach <port>` | **Attached**: drives a running FigCraft app through its control channel (`figcraft --control <port>`). The user sees every change live. |
 
-`--attach` also takes `host:port`. The control channel only listens on 127.0.0.1. The app takes up
+**Through the ArtCraft Launcher.** The launcher's switch is the one place a person lets agents use
+the Craft apps; FigCraft has no agents switch of its own, and only the launcher writes MCP client
+configurations (its one `ArtCraft` entry reaches every app). While the switch names FigCraft (with
+the suite's `AI-MCP` flag on), the app listens on a free loopback port with a per-launch token and
+publishes `agent-connection.json` in its settings folder; `figcraft-cli mcp` reads that file before
+every call, so the client's configuration holds no port and no token, and the app may start, quit or
+restart while the client stays connected. Turning the switch off stops the listener and removes the
+file, with no restart. A Nightly never listens. What agents ask the window to read or write is confined
+to the agent folder (`Documents/ArtCraft/Agents/FigCraft`, made when missing), unless the app was
+started with automation roots of its own, which apply instead. A call that finds no window starts
+FigCraft and waits for it. A session without a window uses the automation roots given to the command, or else the agent
+folders (`Documents/ArtCraft/Agents/FigCraft`). Without the switch, plain `mcp` runs headless and
+needs both roots, as before.
+
+`--attach` also takes `host:port`. The control channel only listens on 127.0.0.1, and every
+connection shows the app's per-launch token first: `--attach` reads it from the token file the app
+wrote for that port (or `FIGCRAFT_CONTROL_TOKEN`; see [control-protocol.md](control-protocol.md)). The app takes up
 to 60 s over each request; `--timeout SECONDS` (1–600) raises that for a client that sends big
 batches: `figcraft-cli mcp --attach 7979 --timeout 300`. Headless has no such limit.
 
@@ -170,8 +187,8 @@ The Linux AppImage bundles the CLI: `FigCraft.AppImage cli <args>` runs `figcraf
 ### Claude Code
 
 ```sh
-# headless
-claude mcp add figcraft -- /path/to/figcraft-cli mcp
+# headless (or, with the ArtCraft Launcher's agents switch on, the open app)
+claude mcp add figcraft -- /path/to/figcraft-cli mcp --automation-read-root DIR --automation-write-root DIR
 # drive the running app (start it with: figcraft --control 7979)
 claude mcp add figcraft-app -- /path/to/figcraft-cli mcp --attach 7979
 ```

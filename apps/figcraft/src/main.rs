@@ -20,9 +20,9 @@
 #[cfg(all(target_os = "windows", target_env = "gnu", not(windows_slim_errors)))]
 compile_error!("Windows GNU builds must set windows_slim_errors to keep UI Automation responsive");
 
+mod agents;
 #[cfg(target_os = "macos")]
 mod apple_events;
-mod agents;
 mod args;
 // The build script includes the same file for the icon and version it embeds.
 #[cfg(test)]
@@ -106,7 +106,9 @@ impl eframe::App for App {
         let title = with_app(|fig| {
             if let Some(agents) = self.agents.as_mut() {
                 let (queue, slot, events) = (&self.queue, &self.ctx_slot, &fig.session.events);
-                agents.tick(&mut |listener, token| control_server::serve_listener(listener, token, queue.clone(), slot.clone(), events.clone()));
+                agents.tick(&mut |listener, token, roots| {
+                    control_server::serve_listener(listener, token, roots, queue.clone(), slot.clone(), events.clone())
+                });
             }
             control_server::drain_queue(&self.queue, &mut fig.control_queue);
             // Phase-safe background work: control queues, autosave/recovery deadlines, live polling.
@@ -419,6 +421,7 @@ fn main() -> eframe::Result {
     } else {
         fig.set_startup_update_check(true);
     }
+    let own_roots = roots.is_some();
     fig.automation_roots = roots;
     fig.ui.home = false;
     // Files named on the command line or reopened are the user's too: their missing fonts are
@@ -434,7 +437,9 @@ fn main() -> eframe::Result {
     let queue: Arc<Mutex<Vec<ControlRequest>>> = Arc::new(Mutex::new(Vec::new()));
     if let Some(p) = port {
         let (q, slot, events) = (queue.clone(), ctx_slot.clone(), fig.session.events.clone());
-        match agents::serve_port(p, graphics::port_wait(), &mut |listener, token| control_server::serve_listener(listener, token, q.clone(), slot.clone(), events.clone())) {
+        match agents::serve_port(p, graphics::port_wait(), &mut |listener, token, roots| {
+            control_server::serve_listener(listener, token, roots, q.clone(), slot.clone(), events.clone())
+        }) {
             Ok(_) => eprintln!("FigCraft control server listening on 127.0.0.1:{p}"),
             Err(e) => {
                 log::error!("control server: {e}");
@@ -535,7 +540,7 @@ fn main() -> eframe::Result {
                 } else {
                     services::config_dir().map(|dir| {
                         let ctx = cc.egui_ctx.clone();
-                        agents::Agents::watch(dir, move || ctx.request_repaint())
+                        agents::Agents::watch(dir, own_roots, move || ctx.request_repaint())
                     })
                 },
                 // The custom title bar's undecorated window must stay borderless, or its caption
