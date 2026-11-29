@@ -122,3 +122,43 @@ fn a_nested_pass_through_frames_fills_blend_with_the_backdrop_under_shadows() {
         assert!(near(px(&pix, 100, 100), [247, 248, 0], 3), "{:?} with {} effects", px(&pix, 100, 100), effects.len());
     }
 }
+
+/// A pass-through frame with `effects` over [`backdrop`], holding pass-through text whose only ink is a Multiply yellow run fill.
+fn text_in_frame(effects: Vec<Effect>) -> Pixmap {
+    let (mut d, p) = backdrop();
+    let frame = d.create(p, NodeKind::Frame, "Frame", 20.0, 40.0, 160.0, 120.0).unwrap();
+    let n = d.get_mut(frame).unwrap();
+    (n.fills, n.effects, n.blend) = (vec![], effects, BlendMode::PassThrough);
+    let mut td = figcraft_doc::TextData::new("MM");
+    td.style.font_size = 72.0;
+    td.runs = vec![figcraft_doc::StyleRun {
+        start: 0,
+        end: 2,
+        style: figcraft_doc::TextStyle { fills: Some(vec![blended("FFFF00", 1.0, BlendMode::Multiply)]), ..td.style.clone() },
+    }];
+    let t = d.create(frame, NodeKind::Text(td.into()), "T", 10.0, 10.0, 140.0, 100.0).unwrap();
+    d.get_mut(t).unwrap().blend = BlendMode::PassThrough;
+    render(&d)
+}
+
+/// A pixel covered whole by the text's yellow ink, if a font drew any.
+fn text_ink(pix: &Pixmap) -> Option<(u32, u32)> {
+    (40..170).flat_map(|x| (50..150).map(move |y| (x, y))).find(|&(x, y)| {
+        let c = px(pix, x, y);
+        c[2] == 0 && c[0] > 200 && c[1] > 200
+    })
+}
+
+/// A text run's Multiply fill in a pass-through frame blends with the backdrop, shadow or not.
+#[test]
+fn a_text_runs_blend_fill_in_a_shadowed_pass_through_frame_blends_with_the_backdrop() {
+    figcraft_text::scan_system_fonts();
+    let plain = text_in_frame(vec![]);
+    let Some((x, y)) = text_ink(&plain) else {
+        eprintln!("no font to draw text with; skipping");
+        return;
+    };
+    for (pix, effects) in [(plain, 0), (text_in_frame(vec![faint()]), 1)] {
+        assert!(near(px(&pix, x, y), [247, 248, 0], 3), "{:?} under the text with {} effects", px(&pix, x, y), effects);
+    }
+}
