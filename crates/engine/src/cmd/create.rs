@@ -59,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "node.create",
             "Create layer",
-            "{type: rectangle|ellipse|polygon|star|line|arrow|vector|text|frame|section|component|slice, x?, y? (relative to the parent frame; groups don't count), width?, height?, parent? (id; default: the page), index?, name?, text? | characters? (for text), path? | points? (vector: SVG path data | [[x,y],..]; x/y move their own origin, so the layer's left/top is x/y plus their box's unscaled offset), closed? (vector), props? {node.set keys}, select? (default true)}",
+            "{type: rectangle|ellipse|polygon|star|line|arrow|vector|text|frame|section|component|slice, x?, y? (relative to the parent frame; groups don't count), width?, height?, parent? (id; default: the page), index?, name?, text? | characters? (for text), path? | points? (vector: SVG path data | [[x,y],..]; x/y move their own origin, so the layer's left/top is x/y plus their box's unscaled offset), closed? (vector), props? {node.set keys}, select? (default true), children? ([node.create params without parent, each with children? of its own]: made inside it in the same undo step; the result mirrors the tree, {id, children: [{id, children?}, …]})}",
             true,
             create
         ),
@@ -173,8 +173,8 @@ pub fn kind_for(t: &str) -> Option<(NodeKind, &'static str)> {
         "star" => (NodeKind::Star { count: 5, inner_ratio: 0.38 }, "Star"),
         "line" => (NodeKind::Line, "Line"),
         "arrow" => (NodeKind::Line, "Arrow"),
-        "vector" | "path" => (NodeKind::Vector { network: VectorNetwork::default() }, "Vector"),
-        "text" => (NodeKind::Text(TextData::default()), "Text"),
+        "vector" | "path" => (NodeKind::Vector { network: VectorNetwork::default().into() }, "Vector"),
+        "text" => (NodeKind::Text(TextData::default().into()), "Text"),
         "frame" => (NodeKind::Frame, "Frame"),
         "section" => (NodeKind::Section { contents_hidden: false }, "Section"),
         "component" => (NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new() }, "Component"),
@@ -266,7 +266,73 @@ fn vector_scale(width: Option<f64>, height: Option<f64>, bw: f64, bh: f64, what:
     })
 }
 
+/// A fixed-size text (auto-resize `none`/`truncate` in `props`) is measured as auto-height
+/// before `props` are applied, so the measured height overwrites the top-level `height`. Put
+/// the top-level `height` back through the normal command path, unless `props` set a height
+/// of their own (which wins).
+fn keep_fixed_text_height(cmd: &str, doc: &mut Document, nid: NodeId, p: &Value) -> Result<()> {
+    if let Some(h) = num(p, "height")
+        && get(p, "props").and_then(Value::as_object).is_none_or(|o| !o.contains_key("height") && !o.contains_key("h"))
+        && doc
+            .node(nid)
+            .is_some_and(|n| matches!(&n.kind, NodeKind::Text(t) if matches!(t.auto_resize, TextAutoResize::None | TextAutoResize::Truncate)))
+    {
+        let mut fixed = serde_json::Map::new();
+        fixed.insert("height".into(), json!(h));
+        // With the proportions locked, `apply` would treat a lone height as a linked resize and
+        // rescale the width; pin the current width so the box keeps it. The width key does not
+        // change a fixed text's mode (`fix_size` leaves None/Truncate alone).
+        if let Some(n) = doc.node(nid)
+            && n.constrain_proportions
+            && n.width.is_finite()
+        {
+            fixed.insert("width".into(), json!(n.width));
+        }
+        // The width pin also re-fixes the horizontal sizing; keep what the props asked for.
+        let sizing_h = doc.node(nid).map(|n| n.child_layout.sizing_h);
+        super::props::apply(cmd, doc, nid, &fixed)?;
+        if let Some(sizing_h) = sizing_h {
+            doc.get_mut(nid)?.child_layout.sizing_h = sizing_h;
+        }
+    }
+    Ok(())
+}
+
+/// `node.create`: the layer, then each of its `children` inside it (each a `node.create` params
+/// object, with children of its own), in one command so one undo step. The result mirrors the
+/// tree: `{id, children: [{id, children: […]}, …]}`, so a batch step names any layer in it with a
+/// `field` path (`children/1/id`). A refused child names its place (`children[1].children[0]: …`)
+/// and nothing is made.
 pub fn create(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "node.create";
+    let mut out = create_layer(s, p)?;
+    let Some(kids) = get(p, "children") else { return Ok(out) };
+    let Value::Array(kids) = kids else { return Err(bad(cmd, "`children` must be a list of node.create params")) };
+    // The path of the child the error came from, in front of the error.
+    let at = |i: usize, e: crate::EngineError| match e {
+        crate::EngineError::BadParams { cmd, msg } => {
+            let msg = if msg.starts_with("children[") { format!("children[{i}].{msg}") } else { format!("children[{i}]: {msg}") };
+            crate::EngineError::BadParams { cmd, msg }
+        }
+        other => other,
+    };
+    let mut made = Vec::with_capacity(kids.len());
+    for (i, kid) in kids.iter().enumerate() {
+        let Value::Object(kid) = kid else { return Err(at(i, bad(cmd, "a child is a node.create params object"))) };
+        if kid.contains_key("parent") {
+            return Err(at(i, bad(cmd, "a child's parent is the layer it is listed under: leave `parent` out")));
+        }
+        let mut kid = kid.clone();
+        kid.insert("parent".into(), out["id"].clone());
+        kid.insert("select".into(), json!(false));
+        let kid = Value::Object(kid);
+        made.push(super::refuse_unknown_params(cmd, &kid).and_then(|()| create(s, &kid)).map_err(|e| at(i, e))?);
+    }
+    out["children"] = Value::Array(made);
+    Ok(out)
+}
+
+fn create_layer(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "node.create";
     let t = string(p, "type").ok_or_else(|| bad(cmd, "`type` is required"))?;
     let (mut kind, base) = kind_for(&t).ok_or_else(|| bad(cmd, format!("unknown type `{t}`")))?;
@@ -300,7 +366,7 @@ pub fn create(s: &mut Session, p: &Value) -> Result<Value> {
     if let NodeKind::Vector { network } = &mut kind {
         if let Some(d) = string(p, "path") {
             let shape = path_network(cmd, &d, asked.0, asked.1)?;
-            *network = shape.network;
+            *network = (shape.network).into();
             if boolean(p, "closed") == Some(false) {
                 network.regions.clear();
             }
@@ -323,7 +389,7 @@ pub fn create(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let (sx, sy) = vector_scale(asked.0, asked.1, bb.width(), bb.height(), "a point set").map_err(|e| bad(cmd, e))?;
             let local: Vec<Point> = pts.iter().map(|q| Point::new((q.x - bb.x0) * sx, (q.y - bb.y0) * sy)).collect();
-            *network = VectorNetwork::from_points(&local, boolean(p, "closed").unwrap_or(false));
+            *network = VectorNetwork::from_points(&local, boolean(p, "closed").unwrap_or(false)).into();
             w = bb.width() * sx;
             h = bb.height() * sy;
             offset = (bb.x0, bb.y0);
@@ -392,6 +458,7 @@ pub fn create(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    keep_fixed_text_height(cmd, doc, nid, p)?;
     // A `fontStyle` the family lacks draws in its nearest face, the same as `node.set` says.
     let warnings = match get(p, "props") {
         Some(Value::Object(props)) if doc.node(nid).is_some_and(|n| n.kind.text().is_some()) => super::edit::font_style_warnings(doc, &[nid], props),

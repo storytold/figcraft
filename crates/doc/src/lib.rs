@@ -23,6 +23,7 @@ pub mod library;
 pub mod node;
 pub mod props;
 pub mod proto;
+pub mod shared;
 pub mod styles;
 pub mod text;
 pub mod vector;
@@ -43,6 +44,7 @@ pub use handoff::*;
 pub use library::*;
 pub use node::*;
 pub use props::*;
+pub use shared::Shared;
 pub use styles::*;
 pub use text::*;
 pub use vector::*;
@@ -53,6 +55,14 @@ use figcraft_geom::{Affine, Point, Rect};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+/// A walk for [`Document::world_render_bounds_with`]: how many more nodes it may visit, and how it
+/// measures each.
+struct Walk<'a> {
+    left: std::cell::Cell<usize>,
+    own: &'a dyn Fn(&Node, Affine) -> Option<Rect>,
+    grow: &'a dyn Fn(&Node, Rect) -> Rect,
+}
 
 /// Deepest descendant [`Document::world_render_bounds`] follows: as deep as the renderer draws
 /// (`figcraft_render::MAX_EXPORT_DEPTH`), so a crafted chain can't overflow the stack (#1062).
@@ -782,53 +792,55 @@ impl Document {
     /// children only within their mask). A group, or an unclipped frame past its box, is what its
     /// children show grown by its effects, which apply to all of it.
     pub fn world_render_bounds(&self, id: NodeId) -> Option<Rect> {
-        self.world_render_bounds_with(id, &|n, world| n.own_paint_bounds(world))
+        self.world_render_bounds_with(id, &|n, world| Some(n.own_paint_bounds(world)), &|n, kids| n.grow_by_effects(kids))
     }
 
-    /// [`Document::world_render_bounds`] with what each node paints itself (its children aside)
-    /// measured by `own` from the node and its world transform, for a caller that measures it more
-    /// closely than [`Node::own_paint_bounds`] (an export measures the stroke itself).
-    pub fn world_render_bounds_with(&self, id: NodeId, own: &dyn Fn(&Node, Affine) -> Rect) -> Option<Rect> {
+    /// [`Document::world_render_bounds`] measured by the caller, for one that measures more
+    /// closely than [`Node::own_paint_bounds`] (an export measures the stroke itself and frames
+    /// shadows by their blur radius): `own` gives the page area a node paints itself under its
+    /// world transform (its children aside), `None` for one that doesn't count, and `grow` what a
+    /// group's or an unclipped frame's effects add round its children's area.
+    pub fn world_render_bounds_with(
+        &self,
+        id: NodeId,
+        own: &dyn Fn(&Node, Affine) -> Option<Rect>,
+        grow: &dyn Fn(&Node, Rect) -> Rect,
+    ) -> Option<Rect> {
         // A tree visits each node once; a child list deserialized with repeats (a graph) is cut off
         // after twice the document's node count rather than walked in full.
-        self.render_bounds_at(id, 0, &std::cell::Cell::new(self.nodes.len().saturating_mul(2).saturating_add(8)), own)
+        let left = std::cell::Cell::new(self.nodes.len().saturating_mul(2).saturating_add(8));
+        self.render_bounds_at(id, 0, &Walk { left, own, grow })
     }
 
-    fn render_bounds_at(&self, id: NodeId, depth: usize, left: &std::cell::Cell<usize>, own_paint: &dyn Fn(&Node, Affine) -> Rect) -> Option<Rect> {
+    fn render_bounds_at(&self, id: NodeId, depth: usize, walk: &Walk) -> Option<Rect> {
         let n = self.node(id)?;
-        let own = own_paint(n, self.world_transform(id));
-        let visit = left.get();
-        left.set(visit.saturating_sub(1));
+        let own = (walk.own)(n, self.world_transform(id));
+        let visit = walk.left.get();
+        walk.left.set(visit.saturating_sub(1));
         if (n.clip && n.kind.is_frame_like() && !n.kind.bounds_follow_children()) || depth >= MAX_RENDER_DEPTH || visit == 0 {
-            return Some(own);
+            return own;
         }
-        Some(match (self.children_render_bounds(n, depth + 1, left, own_paint), &n.kind) {
-            (Some(kids), NodeKind::Group) => n.grow_by_effects(kids),
+        match (self.children_render_bounds(n, depth + 1, walk), &n.kind) {
+            (Some(kids), NodeKind::Group) => Some((walk.grow)(n, kids)),
             // An unclipped frame's effects apply to its children too, past its box included.
-            (Some(kids), _) => own.union(n.grow_by_effects(kids)),
+            (Some(kids), _) => {
+                let kids = (walk.grow)(n, kids);
+                Some(own.map_or(kids, |o| o.union(kids)))
+            }
             (None, _) => own,
-        })
+        }
     }
 
     /// What `n`'s visible children show, together: each mask's run within the mask's bounds.
-    fn children_render_bounds(
-        &self,
-        n: &Node,
-        depth: usize,
-        left: &std::cell::Cell<usize>,
-        own_paint: &dyn Fn(&Node, Affine) -> Rect,
-    ) -> Option<Rect> {
+    fn children_render_bounds(&self, n: &Node, depth: usize, walk: &Walk) -> Option<Rect> {
         let shown = |i: &NodeId| self.node(*i).is_some_and(|c| c.visible && !c.is_mask);
         let mut out: Option<Rect> = None;
         for run in self.paint_runs(n) {
             let ids = n.children.get(run).unwrap_or(&[]);
             let mask = ids.first().copied().filter(|m| self.node(*m).is_some_and(|c| c.is_mask && c.visible));
-            let r = ids.iter().filter(|i| shown(i)).filter_map(|i| self.render_bounds_at(*i, depth, left, own_paint)).reduce(|a, b| a.union(b));
+            let r = ids.iter().filter(|i| shown(i)).filter_map(|i| self.render_bounds_at(*i, depth, walk)).reduce(|a, b| a.union(b));
             let r = match mask {
-                Some(m) => r
-                    .zip(self.render_bounds_at(m, depth, left, own_paint))
-                    .map(|(a, b)| a.intersect(b))
-                    .filter(|x| x.width() > 0.0 && x.height() > 0.0),
+                Some(m) => r.zip(self.render_bounds_at(m, depth, walk)).map(|(a, b)| a.intersect(b)).filter(|x| x.width() > 0.0 && x.height() > 0.0),
                 None => r,
             };
             out = match (out, r) {
@@ -978,7 +990,14 @@ impl Document {
                     pt.source = m.0;
                 }
             }
-            if let NodeKind::Vector { network } = &mut c.kind {
+            if let NodeKind::Vector { network } = &mut c.kind
+                && network
+                    .regions
+                    .iter()
+                    .filter_map(|r| r.fills.as_deref())
+                    .flatten()
+                    .any(|p| matches!(&p.kind, figcraft_color::PaintKind::Pattern(pt) if map.contains_key(&NodeId(pt.source))))
+            {
                 for p in network.regions.iter_mut().filter_map(|r| r.fills.as_mut()).flatten() {
                     if let figcraft_color::PaintKind::Pattern(pt) = &mut p.kind
                         && let Some(m) = map.get(&NodeId(pt.source))
@@ -1378,6 +1397,8 @@ mod proto_expr_parse_tests;
 mod proto_expr_tests;
 #[cfg(test)]
 mod proto_overlay_anchor_tests;
+#[cfg(test)]
+mod shared_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

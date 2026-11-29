@@ -926,6 +926,11 @@ pub fn toggle(resp: &Response, tip: &str, on: bool) {
     });
 }
 
+/// A static, non-editable text label.
+pub fn label(resp: &Response, text: &str) {
+    node(resp, text, |n| n.set_role(Role::Label));
+}
+
 /// A status shown in place (a badge), with what it means.
 pub fn status(resp: &Response, label: &str, description: &str) {
     node(resp, label, |n| {

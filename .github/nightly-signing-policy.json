@@ -4,10 +4,10 @@
   "repository_id": 1412112308,
   "producer_workflow_id": 429731005,
   "producer_workflow_path": ".github/workflows/nightly.yml",
-  "producer_tooling_revision": "be00e5ccd18b68e950c8a08532f2230e7c3d0cba",
-  "producer_workflow_ref": "storytold/craft-common-actions/.github/workflows/nightly-unsigned.yml@be00e5ccd18b68e950c8a08532f2230e7c3d0cba",
+  "producer_tooling_revision": "main",
+  "producer_workflow_ref": "storytold/craft-common-actions/.github/workflows/nightly-unsigned.yml@main",
   "signer_workflow_path": ".github/workflows/nightly-sign.yml",
-  "signer_tooling_revision": "be00e5ccd18b68e950c8a08532f2230e7c3d0cba",
+  "signer_tooling_revision": "main",
   "release_branch": "nightly-signer",
   "manual_actors": [
     "bflatastic",
@@ -28,7 +28,7 @@
         "workflow_path": ".github/workflows/ci.yml",
         "jobs": [
           {
-            "name": "gate / gate (ubuntu-24.04)",
+            "name": "gate / gate (artcraft-k8s-main)",
             "app_id": 15368,
             "applicability": "required"
           }
@@ -95,7 +95,15 @@
       "unsigned_artifact_name": "nightly-unsigned-linux-x86_64",
       "trust": {
         "fingerprint": "2B76741B414AAD6CD33E631213A005C0B9D7C3ED"
-      }
+      },
+      "package_formats": [
+        "appimage",
+        "arch",
+        "deb",
+        "flatpak",
+        "oci",
+        "rpm"
+      ]
     },
     "macos-aarch64": {
       "unsigned_artifact_name": "nightly-unsigned-macos-aarch64",

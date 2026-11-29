@@ -91,6 +91,26 @@ fn word_selection_classes() {
     assert_eq!(sel(&s), (19, 19), "carets clamp to the text");
 }
 
+/// Thai vowels and tone marks belong to their letter's word: Alt+Arrow, Alt+Backspace and
+/// double-click don't stop at them.
+#[test]
+fn thai_marks_belong_to_their_word() {
+    let (mut s, id) = setup("กี่ปี น้ำ");
+    begin(&mut s, id, Some(0), false).unwrap();
+    key(&mut s, "Right", false, true, false).unwrap();
+    assert_eq!(sel(&s), (5, 5), "past กี่ปี, not at its tone mark");
+    select_word(&mut s, 1).unwrap();
+    assert_eq!(sel(&s), (0, 5), "double-click on the vowel selects the word");
+    select_word(&mut s, 8).unwrap();
+    assert_eq!(sel(&s), (6, 9));
+    set_caret(&mut s, 9, false).unwrap();
+    key(&mut s, "Left", false, true, false).unwrap();
+    assert_eq!(sel(&s), (6, 6));
+    key(&mut s, "Backspace", false, true, false).unwrap();
+    assert_eq!(data(&s, id).characters, "น้ำ", "the whole word before the caret goes, marks and all");
+    end(&mut s).unwrap();
+}
+
 #[test]
 fn keyboard_navigation_and_extension() {
     let (mut s, id) = setup("one two\nthree");

@@ -52,6 +52,10 @@ pub enum PickerTarget {
         id: String,
         index: usize,
     },
+    /// The ink a drawing tool's new strokes get (`tool.ink`).
+    Ink {
+        tool: figcraft_engine::ToolId,
+    },
     /// A colour field of a plugin's panel or parameters form. A drag only shows `pending`; the
     /// plugin hears of the colour when the drag ends.
     PluginField {
@@ -114,6 +118,10 @@ fn current_paint(app: &FigApp, target: &PickerTarget) -> Option<Paint> {
             _ => None,
         },
         PickerTarget::Style { id, index } => style_paints(doc, id)?.get(*index).cloned(),
+        PickerTarget::Ink { tool } => {
+            let ink = app.session.tool.ink(*tool)?;
+            Some(Paint::solid(ink.color.unwrap_or(figcraft_engine::tools::PENCIL_STROKE.0)))
+        }
         PickerTarget::PluginField { plugin, control, pending } => {
             let hex = match pending {
                 Some(hex) => hex.clone(),
@@ -157,6 +165,10 @@ fn paint_command(app: &FigApp, target: &PickerTarget, paint: &Paint) -> Option<(
                 *slot = paint.clone();
             }
             ("style.update", json!({"style": id, "value": paints}))
+        }
+        PickerTarget::Ink { tool } => {
+            let c = paint.solid_color().unwrap_or(Color::BLACK);
+            ("tool.ink", json!({"tool": tool.id(), "color": c.to_css_hex()}))
         }
     })
 }
@@ -628,7 +640,9 @@ fn picked_bytes(file: &serde_json::Value) -> Option<Vec<u8>> {
 /// Ask for an image file for `target`: layers' paints keep their fill mode, crop and position.
 fn upload_image(app: &mut FigApp, target: &PickerTarget) {
     let target = target.clone();
-    app.pick_file(tr("Choose image"), &IMAGE_FILES, true, move |app, file| {
+    // Camera raw files fill as the image they develop to.
+    let files: Vec<&str> = IMAGE_FILES.iter().chain(figcraft_format::raw::openable_extensions()).copied().collect();
+    app.pick_file(tr("Choose image"), &files, true, move |app, file| {
         if let PickerTarget::Paint { fills, index, ids } = &target
             && !region_backed(app, &target)
         {
@@ -977,6 +991,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     let stale = match &target {
         PickerTarget::Paint { ids, .. } | PickerTarget::Effect { ids, .. } => *ids != app.session.selection(),
         PickerTarget::TextRange { id, .. } => !app.session.selection().contains(id),
+        PickerTarget::Ink { tool } => *tool != app.session.tool.tool,
         _ => false,
     };
     let current = if stale { None } else { current_paint(app, &target) };
@@ -1034,14 +1049,22 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         // Paint type.
         if !matches!(
             target,
-            PickerTarget::Effect { .. } | PickerTarget::PageBackground | PickerTarget::Variable { .. } | PickerTarget::PluginField { .. }
+            PickerTarget::Effect { .. }
+                | PickerTarget::PageBackground
+                | PickerTarget::Variable { .. }
+                | PickerTarget::PluginField { .. }
+                | PickerTarget::Ink { .. }
         ) {
             paint_type_row(ui, app, &target, &mut paint);
         }
         // The paint's own blend mode, with the paints and layers under it.
         if !matches!(
             target,
-            PickerTarget::Effect { .. } | PickerTarget::PageBackground | PickerTarget::Variable { .. } | PickerTarget::PluginField { .. }
+            PickerTarget::Effect { .. }
+                | PickerTarget::PageBackground
+                | PickerTarget::Variable { .. }
+                | PickerTarget::PluginField { .. }
+                | PickerTarget::Ink { .. }
         ) {
             blend_row(ui, app, &target, &mut paint);
         }

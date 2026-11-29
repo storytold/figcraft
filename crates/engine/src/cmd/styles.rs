@@ -256,6 +256,48 @@ fn text_style_json(cmd: &str, v: &Value) -> Result<TextStyle> {
     serde_json::from_value::<TextStyle>(v).map(|t| t.as_text_style()).map_err(|e| bad(cmd, e.to_string()))
 }
 
+/// A text style value from JSON: the character values from `style`, the paragraph values from
+/// `paragraph` (the same object for the flat `value` of `style.create`).
+fn text_kind(cmd: &str, style: &Value, paragraph: &Value) -> Result<StyleKind> {
+    Ok(StyleKind::Text { style: text_style_json(cmd, style)?, paragraph: Box::new(paragraph_style_json(cmd, paragraph)?) })
+}
+
+/// Make or redefine this file's text style `name` from JSON (see [`text_kind`]). `bind` gives its
+/// variable bindings from the document, the new value and the style it replaces. The style
+/// redefined is the local text style of that name with the exported `id` (so a file re-importing
+/// its own export keeps each style's identity when two share a name), else the first of that
+/// name; never one in `touched`. True when one existed (with the style's id); the caller settles
+/// and propagates.
+pub(crate) fn upsert_text_style(
+    doc: &mut Document,
+    name: &str,
+    id: Option<&str>,
+    description: &str,
+    style: &Value,
+    paragraph: &Value,
+    touched: &[StyleId],
+    bind: impl FnOnce(&Document, &StyleKind, Option<&Style>) -> BTreeMap<String, VariableId>,
+) -> Result<(StyleId, bool)> {
+    let kind = text_kind("variable.import", style, paragraph)?;
+    let eligible = |x: &Style| {
+        x.name == name && matches!(x.kind, StyleKind::Text { .. }) && !crate::library::is_remote_style(doc, &x.id) && !touched.contains(&x.id)
+    };
+    let same = id.and_then(|id| doc.styles.iter().position(|x| x.id == id && eligible(x))).or_else(|| doc.styles.iter().position(&eligible));
+    let updated = same.is_some();
+    let bound = bind(doc, &kind, same.and_then(|i| doc.styles.get(i)));
+    let mut st = match same.and_then(|i| doc.styles.get(i)) {
+        Some(x) => Style { kind, bound, ..x.clone() },
+        None => Style { id: doc.new_style_id(), name: name.to_string(), description: description.to_string(), kind, bound },
+    };
+    crate::style_vars::prune(&mut st);
+    let sid = st.id.clone();
+    match same.and_then(|i| doc.styles.get_mut(i)) {
+        Some(slot) => *slot = st,
+        None => doc.styles.push(st),
+    }
+    Ok((sid, updated))
+}
+
 /// The text style definition a layer's chars from `at` (None = its base style) show.
 fn text_style_of(n: &Node, at: Option<usize>) -> Option<TextStyle> {
     let t = n.kind.text()?;
@@ -361,7 +403,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let kind = if let Some(v) = get(p, "value") {
         match t.as_str() {
             "paint" | "color" | "fill" => StyleKind::Paint { paints: paints_of(v).ok_or_else(|| bad(cmd, "value: paints"))? },
-            "text" => StyleKind::Text { style: text_style_json(cmd, v)?, paragraph: Box::new(paragraph_style_json(cmd, v)?) },
+            "text" => text_kind(cmd, v, v)?,
             "effect" => StyleKind::Effect { effects: serde_json::from_value(v.clone()).map_err(|e| bad(cmd, e.to_string()))? },
             "grid" => StyleKind::Grid { grids: serde_json::from_value(v.clone()).map_err(|e| bad(cmd, e.to_string()))? },
             _ => return Err(bad(cmd, "type: paint|text|effect|grid")),
@@ -567,7 +609,7 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
         let cur = doc.styles.get(idx).map(|x| x.kind.type_name()).unwrap_or("paint");
         Some(match cur {
             "paint" => StyleKind::Paint { paints: paints_of(v).ok_or_else(|| bad(cmd, "value: paints"))? },
-            "text" => StyleKind::Text { style: text_style_json(cmd, v)?, paragraph: Box::new(paragraph_style_json(cmd, v)?) },
+            "text" => text_kind(cmd, v, v)?,
             "effect" => StyleKind::Effect { effects: serde_json::from_value(v.clone()).map_err(|e| bad(cmd, e.to_string()))? },
             _ => StyleKind::Grid { grids: serde_json::from_value(v.clone()).map_err(|e| bad(cmd, e.to_string()))? },
         })
@@ -812,13 +854,13 @@ pub fn sync_text_styles(doc: &mut Document, ids: &[NodeId]) {
         }
         let link = t2.text_style_link().flatten().map(str::to_string);
         if t2 != *t || link != n.styles.text {
-            updates.push((id, link, t2));
+            updates.push((id, link, (*t2).clone()));
         }
     }
     for (id, link, t2) in updates {
         if let Ok(n) = doc.get_mut(id) {
             n.styles.text = link;
-            n.kind = NodeKind::Text(t2);
+            n.kind = NodeKind::Text(t2.into());
         }
     }
 }
@@ -1107,7 +1149,24 @@ pub fn apply_bindings(doc: &mut Document) {
 
 /// [`apply_bindings`] for the layers `only` (every bound layer when `None`).
 pub fn apply_bindings_to(doc: &mut Document, only: Option<&std::collections::BTreeSet<NodeId>>) {
-    apply_bindings_matching(doc, only, |_| true);
+    apply_bindings_matching(doc, only, |field| field != "background");
+    apply_page_backgrounds(doc, only);
+}
+
+/// Pages whose background is bound to a colour variable (#2343) show its value in the page's own
+/// variable mode.
+fn apply_page_backgrounds(doc: &mut Document, only: Option<&std::collections::BTreeSet<NodeId>>) {
+    let bound: Vec<(NodeId, String)> = doc
+        .pages
+        .iter()
+        .filter(|p| only.is_none_or(|o| o.contains(p)))
+        .filter_map(|p| doc.node(*p)?.bound.get("background").map(|v| (*p, v.clone())))
+        .collect();
+    for (page, var) in bound {
+        if let Some(VariableValue::Color(c)) = doc.variables.resolve(&var, &doc.modes_for(page)) {
+            set_page_background(doc, page, c);
+        }
+    }
 }
 
 /// The layers `ids` before an explicit edit, for [`detach_edited`] (only those with bindings).
@@ -1353,6 +1412,57 @@ pub(crate) fn bake_stale_scales(doc: &mut Document, root: NodeId) {
 
 /// Re-apply the variable bindings whose field passes `include`, on the `only` nodes (every bound
 /// node when `None`). Auto layout fields wait while their node has no auto layout.
+/// Settle imported instances whose component properties are bound to variables before the
+/// document is first shown: a variant property bound to a string variable (a kit's Light/Dark
+/// `Mode`) switches each instance to the variant the variable names in its mode, and the instance
+/// follows that variant, keeping what the mains around it override. Again for the instances the
+/// new content brings, until nothing switches (a few rounds at most).
+pub(crate) fn apply_prop_bindings_on_load(doc: &mut Document) {
+    const MAX_ROUNDS: usize = 8;
+    let prop_bound = |n: &Node| matches!(n.kind, NodeKind::Instance { .. }) && n.bound.keys().any(|k| k.starts_with(crate::components::PROP_BINDING));
+    let pending = doc.take_dirty();
+    for _ in 0..MAX_ROUNDS {
+        let before: Vec<(NodeId, NodeId)> = doc
+            .nodes()
+            .filter(|n| prop_bound(n))
+            .filter_map(|n| match n.kind {
+                NodeKind::Instance { component, .. } => Some((n.id, component)),
+                _ => None,
+            })
+            .collect();
+        if before.is_empty() {
+            break;
+        }
+        let ids: std::collections::BTreeSet<NodeId> = before.iter().map(|(i, _)| *i).collect();
+        apply_bindings_matching(doc, Some(&ids), |f| f.starts_with(crate::components::PROP_BINDING));
+        let switched: Vec<(usize, NodeId)> = before
+            .iter()
+            .filter(|(i, c)| matches!(doc.node(*i).map(|n| &n.kind), Some(NodeKind::Instance { component, .. }) if component != c))
+            .map(|(i, _)| (doc.ancestors(*i).len(), *i))
+            .collect();
+        if switched.is_empty() {
+            break;
+        }
+        // Outer instances first. What a switching instance's layers inherit from the mains around
+        // it becomes their own first, so the rebuild carries it onto the new variant (rebuilding
+        // the outer instance instead would put the main's variant back: the switch is no override).
+        let mut switched = switched;
+        switched.sort_unstable();
+        let m = crate::measure::TextMeasure;
+        for (_, id) in switched {
+            if doc.contains(id) {
+                if let Some((_, old)) = before.iter().find(|(i, _)| *i == id) {
+                    crate::components::keep_inherited_overrides(doc, id, *old);
+                }
+                crate::components::sync_instance(doc, id);
+                figcraft_layout::layout_up(doc, id, &m);
+            }
+        }
+    }
+    doc.take_dirty();
+    doc.mark_dirty(pending);
+}
+
 fn apply_bindings_matching(doc: &mut Document, only: Option<&std::collections::BTreeSet<NodeId>>, include: impl Fn(&str) -> bool) {
     use super::lists::{BoundList, list_binding};
     if doc.variables.variables.is_empty() {
@@ -1451,6 +1561,17 @@ fn apply_bindings_matching(doc: &mut Document, only: Option<&std::collections::B
         if !prop_sets.is_empty() {
             super::component::apply_prop_bindings(doc, id, &prop_sets);
         }
+    }
+}
+
+/// Set page `id`'s background to `c`, leaving the page untouched when it already shows it.
+fn set_page_background(doc: &mut Document, id: NodeId, c: Color) {
+    let shows = |doc: &Document| matches!(doc.node(id).map(|n| &n.kind), Some(NodeKind::Page { background, .. }) if *background == c);
+    if !shows(doc)
+        && let Ok(n) = doc.get_mut(id)
+        && let NodeKind::Page { background, .. } = &mut n.kind
+    {
+        *background = c;
     }
 }
 

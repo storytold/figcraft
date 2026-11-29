@@ -3,10 +3,11 @@ use super::{
     components, events, find_command, guard, library, normalize, params, textpreview,
 };
 
-/// Whether a command, or a batch wrapping one, imports a file passed as Base64 `data`.
+/// Whether a command, or a batch wrapping one, passes a file as Base64 `data`: an import, or a
+/// capture to compare with the design.
 fn command_carries_import_bytes(id: &str, params: &Value) -> bool {
     match id {
-        "file.import" | "image.replace" => params::get(params, "data").is_some(),
+        "file.import" | "image.replace" | "inspect.compare" => params::get(params, "data").is_some(),
         "command.batch" => params.get("commands").and_then(Value::as_array).is_some_and(|commands| {
             commands.iter().any(|c| {
                 c.get("command").and_then(Value::as_str).zip(c.get("params")).is_some_and(|(id, params)| command_carries_import_bytes(id, params))
@@ -122,8 +123,8 @@ impl Session {
                 if spec.history && id != "edit.repeat" {
                     self.last_command = Some((id.to_string(), params.clone()));
                 }
-                // Imported bytes already live in the document: a Base64 copy in the log would stay
-                // for the whole session.
+                // Imported bytes already live in the document, and a capture is only read: a
+                // Base64 copy in the log would stay for the whole session.
                 if !command_carries_import_bytes(id, params) {
                     self.journal.push((id.to_string(), params.clone()));
                     if self.journal.len() > 5000 {
@@ -236,9 +237,10 @@ impl Session {
         let Some((bdoc, _, _, uid)) = before else { return };
         let deletes = spec.id == "edit.delete" || (spec.id == "edit.repeat" && self.last_command.as_ref().is_some_and(|(id, _)| id == "edit.delete"));
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == *uid) else { return };
-        // Saving may adopt the chosen filename as the document title. The encoded snapshot is
-        // already final; normalising it again would detach it from the saved baseline.
-        if !Arc::ptr_eq(&ds.doc, bdoc) && !matches!(spec.id, "file.save" | "file.saveAs") {
+        // Saving may adopt the chosen filename as the document title, and exiting a version
+        // preview only restores the already-normalised document; normalising either again would
+        // detach it from the saved baseline.
+        if !Arc::ptr_eq(&ds.doc, bdoc) && !matches!(spec.id, "file.save" | "file.saveAs" | "version.exitPreview") {
             normalize(ds.doc_mut(), bdoc);
             if deletes {
                 cmd::edit::report_orphaned_instances(result, bdoc, &ds.doc);

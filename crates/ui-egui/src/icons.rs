@@ -167,6 +167,8 @@ icons! {
     Detach,
     Variable,
     Clock,
+    /// A branch of a file: a vertical stem with a second track forking off it.
+    Branch,
     Eraser,
     /// Variable width: a stroke swelling in the middle with a width handle above and below.
     VariableWidth,

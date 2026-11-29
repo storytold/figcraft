@@ -1097,6 +1097,22 @@ fn draw(p: &P, icon: Icon) {
             p.poly(&[(5.5, 5.5), (3.0, 8.0), (5.5, 10.5)], false);
             p.poly(&[(10.5, 5.5), (13.0, 8.0), (10.5, 10.5)], false);
         }
+        Branch => {
+            p.circle(4.5, 3.8, 1.7);
+            p.circle(4.5, 12.2, 1.7);
+            p.circle(11.5, 5.2, 1.7);
+            p.line(4.5, 5.5, 4.5, 10.5);
+            let curve: Vec<(f32, f32)> = (0..=10)
+                .map(|i| {
+                    let t = i as f32 / 10.0;
+                    let u = 1.0 - t;
+                    let x = u * u * u * 11.5 + 3.0 * u * u * t * 11.5 + 3.0 * u * t * t * 4.5 + t * t * t * 4.5;
+                    let y = u * u * u * 6.9 + 3.0 * u * u * t * 9.8 + 3.0 * u * t * t * 8.2 + t * t * t * 10.5;
+                    (x, y)
+                })
+                .collect();
+            p.path(&curve, false);
+        }
         Logo => {
             // FigCraft's own mark: the curled tail of the chameleon on the app icon. One bold
             // stroke: a shaft along the bottom, then three half turns, each tighter than the last.
