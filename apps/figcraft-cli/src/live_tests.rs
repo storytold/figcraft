@@ -45,6 +45,12 @@ fn serve(stream: TcpStream, token: &str) {
 fn publish(dir: &Path, port: u16, token: &str) {
     let file = dir.join(agents::TOKEN_FILE);
     std::fs::write(&file, format!("{token}\n")).unwrap();
+    // The shared client refuses a token file others can read, as the app's owner-only one isn't.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     agents::write_connection(dir, &Connection::new(port, file, "FigCraft")).unwrap();
 }
 
@@ -81,7 +87,7 @@ fn a_window_that_refuses_the_token_fails_the_call() {
     publish(&dir, fake_window("the-token"), "stale-token");
     let mut backend = LiveBackend::new(options(&dir, true));
     let error = backend.call("document.inspect", json!({})).unwrap_err();
-    assert!(error.contains("token"), "{error}");
+    assert!(error.contains("needs its token"), "the window's own refusal: {error}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
