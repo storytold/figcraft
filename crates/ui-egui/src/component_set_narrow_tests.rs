@@ -54,7 +54,7 @@ fn a_component_sets_properties_fit_the_narrowest_panel() {
         }
     }
     assert_eq!(find("Delete property").len(), 4, "a − for each property");
-    assert_eq!(find("Edit property").len(), 2, "an edit button for each variant property");
+    assert_eq!(find("Edit property").len(), 4, "an edit button for each property");
     // The values aren't fields in the panel any more: they are edited in the window.
     let fields: Vec<String> = nodes.iter().filter(|n| n.role() == Role::TextInput).filter_map(|n| n.value().map(str::to_string)).collect();
     assert!(!fields.iter().any(|v| v == "Tonal" || v == "Hover"), "no value fields in the panel: {fields:?}");
@@ -172,4 +172,58 @@ fn the_edit_property_window_renames_the_property_and_sets_its_default() {
     u.frame(vec![]);
     let doc = u.app.session.doc().unwrap();
     assert_eq!(figcraft_engine::components::default_variant(doc, set), Some(variants[2]), "Outline's variant is the default");
+}
+
+/// Opens the Edit property window of the `k`th property row from the top.
+fn open_window(u: &mut Ui, k: usize) {
+    let mut edits: Vec<Node> = tree(u).into_iter().filter(|n| label(n) == "Edit property" && n.bounds().is_some()).collect();
+    edits.sort_by(|a, b| a.bounds().unwrap().y0.total_cmp(&b.bounds().unwrap().y0));
+    click(u, centre(&edits[k]));
+    u.frame(vec![]);
+}
+
+#[test]
+fn the_window_sets_the_default_of_a_text_boolean_or_instance_swap_property_and_its_preferred_components() {
+    let (mut u, set, _) = button_set();
+    let mut s = |c: &str, p: serde_json::Value| u.app.session.execute(c, &p).unwrap();
+    let f = id(s("frame.create", json!({"x": 300, "y": 0, "width": 24, "height": 24, "name": "Heart"})));
+    let heart = id(s("component.create", json!({"ids": [f]})));
+    let f = id(s("frame.create", json!({"x": 340, "y": 0, "width": 24, "height": 24, "name": "Star"})));
+    let star = id(s("component.create", json!({"ids": [f]})));
+    s("component.addProperty", json!({"id": set, "name": "Icon", "type": "instanceSwap", "default": heart}));
+    s("select.set", json!({"ids": [set]}));
+    u.frame(vec![]);
+    let panel_left = 1440.0 - f64::from(u.app.ui.right_width);
+    let in_window = |n: &Node| n.bounds().is_some_and(|b| b.x1 <= panel_left);
+    let def = |u: &mut Ui, name: &str| {
+        let props = u.app.session.execute("component.properties", &json!({"id": set})).unwrap();
+        props["properties"].as_array().unwrap().iter().find(|p| p["name"] == name).cloned().unwrap()
+    };
+
+    // Rows from the top: Style, State, then the shared ones in the order they were made.
+    open_window(&mut u, 3);
+    assert_eq!(u.app.ui.prop_edit.as_ref().map(|e| e.name.as_str()), Some("Label"));
+    let nodes = tree(&mut u);
+    let field = nodes.iter().find(|n| n.role() == Role::TextInput && n.value() == Some("Continue") && in_window(n)).expect("Label's default");
+    retype(&mut u, centre(field), "Go");
+    assert_eq!(def(&mut u, "Label")["default"], "Go");
+
+    open_window(&mut u, 2);
+    assert_eq!(u.app.ui.prop_edit.as_ref().map(|e| e.name.as_str()), Some("Show icon"));
+    let nodes = tree(&mut u);
+    let check = nodes.iter().find(|n| n.role() == Role::CheckBox && in_window(n)).expect("Show icon's default");
+    click(&mut u, centre(check));
+    u.frame(vec![]);
+    assert_eq!(def(&mut u, "Show icon")["default"], false);
+
+    open_window(&mut u, 4);
+    assert_eq!(u.app.ui.prop_edit.as_ref().map(|e| e.name.as_str()), Some("Icon"));
+    let nodes = tree(&mut u);
+    let preferred = nodes.iter().find(|n| n.value() == Some("No preferred components") && in_window(n)).expect("the preferred menu");
+    click(&mut u, centre(preferred));
+    let nodes = tree(&mut u);
+    let item = nodes.iter().find(|n| n.label() == Some("Star") && n.role() != Role::ComboBox && n.bounds().is_some()).expect("Star in the menu");
+    click(&mut u, centre(item));
+    u.frame(vec![]);
+    assert_eq!(def(&mut u, "Icon")["preferred"], json!([star.0]));
 }
