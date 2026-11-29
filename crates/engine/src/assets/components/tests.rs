@@ -901,3 +901,33 @@ fn exposed_nested_instances_show_their_properties_on_instances() {
     assert!(s.execute("component.exposeInstance", &json!({"id": inested})).is_err());
     assert!(s.execute("component.exposeInstance", &json!({"id": shape})).is_err());
 }
+
+#[test]
+fn a_mains_layers_bound_to_one_text_property_follow_each_other() {
+    // #2179 review: with two layers bound to Title, editing one is the new default and the other
+    // shows it too, so a new instance (which starts from the first bound layer) shows it.
+    let mut s = Session::new();
+    let (c, _bg, title, _dot) = card(&mut s);
+    ex(&mut s, "component.addProperty", json!({"id": c, "name": "Title", "type": "text", "layer": title}));
+    let sub = idv(&ex(&mut s, "text.create", json!({"text": "Hello", "x": 10, "y": 50, "parent": c, "props": {"name": "Subtitle"}})));
+    ex(&mut s, "component.bindProperty", json!({"layer": sub, "property": "Title"}));
+    ex(&mut s, "node.set", json!({"id": sub, "props": {"characters": "Submit"}}));
+    assert_eq!(value_default(&s, c, "Title"), json!("Submit"));
+    assert_eq!(chars(&s, title), "Submit", "the other bound layer follows");
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": c, "x": 300, "y": 0})));
+    assert_eq!(chars(&s, copy_of(&s, i, title)), "Submit");
+    assert_eq!(chars(&s, copy_of(&s, i, sub)), "Submit");
+    healthy(&s);
+}
+
+#[test]
+fn a_text_default_with_crlf_is_stored_as_the_layers_hold_it() {
+    let mut s = Session::new();
+    let (c, _bg, title, _dot) = card(&mut s);
+    ex(&mut s, "component.addProperty", json!({"id": c, "name": "Title", "type": "text", "layer": title}));
+    ex(&mut s, "component.editProperty", json!({"id": c, "name": "Title", "default": "A\r\nB"}));
+    assert_eq!(value_default(&s, c, "Title"), json!(chars(&s, title)), "the default and the layer agree");
+    // So the next default still reaches the layer.
+    ex(&mut s, "component.editProperty", json!({"id": c, "name": "Title", "default": "C"}));
+    assert_eq!(chars(&s, title), "C");
+}

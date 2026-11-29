@@ -297,6 +297,11 @@ fn set_value_def(doc: &mut Document, c: NodeId, name: &str, value: &Value) -> bo
 /// value instead of the old default keeps it: the variants share the default, but each can show
 /// its own text or icon. Fails when a bound instance can't show `value` (it would contain itself).
 pub fn set_value_default(doc: &mut Document, comps: &[NodeId], name: &str, value: &Value) -> Result<(), String> {
+    // Text is stored as the layers hold it, so a default with CRLF still matches them later.
+    let value = &match value {
+        Value::String(text) => Value::String(crate::cmd::props::normalize_line_endings(text)),
+        v => v.clone(),
+    };
     for &c in comps {
         let Some(NodeKind::Component { props, .. }) = doc.node(c).map(|n| &n.kind) else { continue };
         let Some(was) = props.get(name).map(prop_default_value) else { continue };
@@ -316,7 +321,7 @@ pub fn set_value_default(doc: &mut Document, comps: &[NodeId], name: &str, value
                 (_, Value::String(text)) => {
                     if let Some(NodeKind::Text(t)) = doc.node_mut(d).map(|n| &mut n.kind) {
                         let len = t.char_count();
-                        t.replace_range(0, len, &crate::cmd::props::normalize_line_endings(text));
+                        t.replace_range(0, len, text);
                     }
                 }
                 _ => {}
@@ -346,10 +351,15 @@ pub(super) fn follow_value_defaults(doc: &mut Document, before: &Document, chang
             let name = n.prop_refs.get(f)?;
             shown_value(doc, n, f).filter(|v| shown_value(before, b, f).as_ref() != Some(v)).map(|v| (name.clone(), v))
         });
-        if let Some((name, value)) = followed
-            && set_value_def(doc, c, &name, &value)
-            && !out.contains(&c)
-        {
+        let Some((name, value)) = followed else { continue };
+        let default = |doc: &Document| match doc.node(c).map(|n| &n.kind) {
+            Some(NodeKind::Component { props, .. }) => props.get(&name).map(prop_default_value),
+            _ => None,
+        };
+        let was = default(doc);
+        // The main's other layers bound to it show the new value too, as a boolean's do: a new
+        // instance takes its value from the main's first bound layer.
+        if set_value_default(doc, &[c], &name, &value).is_ok() && default(doc) != was && !out.contains(&c) {
             out.push(c);
         }
     }
