@@ -673,3 +673,36 @@ fn stopping_cancels_the_requests_still_queued() {
     drain_queue(&q, &mut ui);
     assert!(ui.is_empty(), "the UI never sees it");
 }
+
+// A connection that queues after the stop closed the registry is refused, and nothing is queued
+// (the stop and the queueing take the same lock).
+#[test]
+fn nothing_is_queued_once_the_server_has_stopped() {
+    let (mut client, server) = pair();
+    let q = queue();
+    let waiting: Waiting = Arc::default();
+    waiting.lock().unwrap().closed = true;
+    let (q2, w2) = (q.clone(), waiting.clone());
+    let worker = std::thread::spawn(move || {
+        serve_with_events(
+            server,
+            None,
+            None,
+            Some(&w2),
+            q2,
+            context(),
+            Arc::new(EventLog::default()),
+            &AtomicUsize::new(0),
+            &Mutex::new(None),
+            Duration::from_secs(5),
+        )
+    });
+    writeln!(client, r#"{{"id":1,"method":"ui.inspect"}}"#).unwrap();
+    let mut reader = BufReader::new(client);
+    let refused = reply(&mut reader);
+    assert_eq!(refused["ok"], json!(false));
+    assert!(refused["error"].as_str().unwrap().contains("stopped"), "{refused}");
+    worker.join().unwrap().unwrap();
+    assert!(q.lock().unwrap().is_empty(), "nothing queued after the stop");
+    assert!(waiting.lock().unwrap().gates.is_empty());
+}

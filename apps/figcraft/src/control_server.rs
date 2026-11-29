@@ -17,8 +17,15 @@ use figcraft_ui_egui::{ControlReply, ControlRequest, RequestGate, RequestState};
 use serde_json::{Value, json};
 
 type Queue = Arc<Mutex<Vec<ControlRequest>>>;
-/// The gates of one listener's requests still waiting for the UI; [`Running::stop`] cancels them.
-type Waiting = Arc<Mutex<Vec<RequestGate>>>;
+/// The gates of one listener's requests still waiting for the UI; [`Running::stop`] cancels them
+/// and closes the registry, after which no request is queued.
+type Waiting = Arc<Mutex<WaitingGates>>;
+
+#[derive(Default)]
+struct WaitingGates {
+    closed: bool,
+    gates: Vec<RequestGate>,
+}
 type CtxSlot = Arc<Mutex<Option<egui::Context>>>;
 
 const MAX_LINE: usize = 32 * 1024 * 1024;
@@ -141,9 +148,14 @@ impl Running {
     /// accepting thread is woken with a connection of its own, which it drops; not once its listener
     /// is gone, when another program may have the port.
     pub fn stop(&self) {
-        for gate in self.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner).drain(..) {
+        let mut waiting = self.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Closed under the same lock a connection takes to queue: a request either was noted
+        // before (and is cancelled here) or finds the registry closed.
+        waiting.closed = true;
+        for gate in waiting.gates.drain(..) {
             gate.cancel_if_open();
         }
+        drop(waiting);
         if !self.stop.swap(true, Ordering::SeqCst) && !self.ended.load(Ordering::SeqCst) {
             let _ = TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], self.port)), Duration::from_millis(500));
         }
@@ -399,12 +411,18 @@ fn serve_with_events(
                     continue;
                 }
                 let needs_frame = matches!(method.as_str(), "ui.screenshot" | "ui.input");
-                set_idle(None);
                 if let Some(waiting) = waiting {
-                    let mut gates = waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    gates.retain(|g| g.state() == RequestState::Open);
-                    gates.push(gate.clone());
+                    let mut waiting = waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if waiting.closed {
+                        drop(waiting);
+                        drop(pending);
+                        writeln!(out, "{}", json!({"id": id, "ok": false, "error": "the control server has stopped"}))?;
+                        break;
+                    }
+                    waiting.gates.retain(|g| g.state() == RequestState::Open);
+                    waiting.gates.push(gate.clone());
                 }
+                set_idle(None);
                 pending.push(ControlRequest { id: id.clone(), method, params, reply: tx, state: gate.clone(), roots: roots.clone() });
                 drop(pending);
                 if let Some(c) = ctx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {

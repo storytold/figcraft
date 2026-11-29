@@ -893,7 +893,8 @@ pub struct FigApp {
     /// `handle("ui.input")` queued raw events whose acknowledgement waits for the applied pass
     /// (controller-only input is applied at once and needs no fence).
     pub(crate) control_input_queued: bool,
-    /// The roots of the agent request whose `ui.input` batch is queued (#2740).
+    /// The roots of the agent request whose `ui.input` batch is queued (#2740), for the window
+    /// drawing now (each window's pane keeps its own, as with `control_input_doc`).
     pub(crate) control_input_roots: Option<Arc<figcraft_engine::file_access::Roots>>,
     /// Those roots while a frame applies the batch ([`windows::guard`] confines it to them).
     pub(crate) applied_roots: Option<Arc<figcraft_engine::file_access::Roots>>,

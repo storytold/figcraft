@@ -149,3 +149,93 @@ fn a_queued_shortcut_runs_confined_to_the_roots_of_the_request_that_sent_it() {
     let _ = std::fs::remove_dir_all(&inside);
     let _ = std::fs::remove_dir_all(&outside);
 }
+
+/// An app whose open file was saved to `file`, after three guarded frames.
+fn app_with_file(ctx: &egui::Context, file: &std::path::Path, time: &mut f64) -> FigApp {
+    let mut session = Session::new();
+    session.execute("file.saveAs", &json!({"path": file.display().to_string()})).unwrap();
+    let mut app = FigApp::new(session, Box::new(NoServices));
+    for _ in 0..3 {
+        *time += 1.0 / 60.0;
+        guarded_frame(ctx, &mut app, vec![], *time);
+    }
+    app
+}
+
+// A save an agent's chord deferred until a panel field commits runs a frame later, still inside
+// the agent's roots. Without roots the same deferred save writes.
+#[test]
+fn a_deferred_field_save_keeps_the_roots_of_the_input_that_pressed_it() {
+    let inside = folder("field-inside");
+    let outside = folder("field-outside");
+    let file = outside.join("doc.figcraft");
+    let ctx = crate::framework::headless_context();
+    let mut time = 0.0;
+    let mut app = app_with_file(&ctx, &file, &mut time);
+    let roots = Arc::new(Roots::new(&[inside.display().to_string()], &[inside.display().to_string()]).unwrap());
+    let saved = std::fs::read(&file).unwrap();
+    app.session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 50})).unwrap();
+    let document = app.session.ds().unwrap().uid;
+
+    app.ui.after_field = Some(crate::shortcuts::AfterFieldSave::deferred("file.save", document, 0, Some(roots)));
+    time += 1.0 / 60.0;
+    guarded_frame(&ctx, &mut app, vec![], time);
+    assert!(app.ui.after_field.is_none(), "the deferred save ran");
+    assert_eq!(std::fs::read(&file).unwrap(), saved, "it didn't write outside the agent's roots");
+
+    app.ui.after_field = Some(crate::shortcuts::AfterFieldSave::deferred("file.save", document, 0, None));
+    time += 1.0 / 60.0;
+    guarded_frame(&ctx, &mut app, vec![], time);
+    assert_ne!(std::fs::read(&file).unwrap(), saved, "without roots the deferred save writes");
+
+    let _ = std::fs::remove_dir_all(&inside);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+// Each window's queued batch keeps its own roots: another window drawing first neither takes the
+// agent's roots nor leaves the agent's batch without them.
+#[test]
+fn a_windows_queued_input_keeps_its_own_roots() {
+    let ctx = crate::framework::headless_context();
+    let mut app = FigApp::new(Session::new(), Box::new(NoServices));
+    let mut time = 0.0;
+    for _ in 0..3 {
+        time += 1.0 / 60.0;
+        guarded_frame(&ctx, &mut app, vec![], time);
+    }
+    ctx.set_embed_viewports(false);
+    let other = crate::windows::open(&mut app, &ctx, None, None, None).unwrap();
+    time += 1.0 / 60.0;
+    guarded_frame(&ctx, &mut app, vec![], time);
+    let dir = folder("windows");
+    let roots = Arc::new(Roots::new(&[dir.display().to_string()], &[dir.display().to_string()]).unwrap());
+    // The main window's batch, queued by an agent; the other window's, by a client without roots.
+    assert!(app.push_control_input(vec![egui::Event::Text("a".into())]));
+    app.control_input_roots = Some(roots);
+    crate::windows::as_window(&mut app, other, |app| assert!(app.push_control_input(vec![egui::Event::Text("b".into())])));
+
+    let theirs = crate::windows::take_input(&mut app, crate::windows::viewport(other));
+    assert!(!theirs.is_empty(), "the other window's batch");
+    assert!(app.applied_roots.is_none(), "the other window's frame doesn't take the agent's roots");
+    app.applied_frame = None;
+    let ours = crate::windows::take_input(&mut app, ViewportId::ROOT);
+    assert!(!ours.is_empty(), "the agent's batch");
+    assert!(app.applied_roots.is_some(), "the agent's batch keeps its roots");
+    app.applied_frame = None;
+
+    // The other way round: the agent queues in the other window, which keeps its roots in its pane.
+    let roots = app.applied_roots.take();
+    crate::windows::as_window(&mut app, other, |app| {
+        assert!(app.push_control_input(vec![egui::Event::Text("c".into())]));
+        app.control_input_roots = roots;
+    });
+    assert!(app.push_control_input(vec![egui::Event::Text("d".into())]));
+    let ours = crate::windows::take_input(&mut app, ViewportId::ROOT);
+    assert!(!ours.is_empty());
+    assert!(app.applied_roots.is_none(), "the main window's batch has no roots");
+    app.applied_frame = None;
+    let theirs = crate::windows::take_input(&mut app, crate::windows::viewport(other));
+    assert!(!theirs.is_empty());
+    assert!(app.applied_roots.is_some(), "the other window's agent batch keeps its roots");
+    let _ = std::fs::remove_dir_all(&dir);
+}

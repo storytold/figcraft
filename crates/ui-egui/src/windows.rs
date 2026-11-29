@@ -43,6 +43,8 @@ struct Pane {
     control_input: Vec<egui::Event>,
     /// The document the queued synthetic batch was injected for (dropped if it changed).
     control_input_doc: Option<u64>,
+    /// The roots of the agent request that queued the batch (#2740).
+    control_input_roots: Option<std::sync::Arc<figcraft_engine::file_access::Roots>>,
 }
 
 /// The app's other windows.
@@ -154,16 +156,17 @@ pub fn guard(app: &mut FigApp, ctx: &Context, f: impl FnOnce(&mut FigApp)) {
 /// Control-channel input events (`ui.input`) for the window `viewport` draws next. A batch queued
 /// for another document is dropped rather than replayed into the new one.
 pub fn take_input(app: &mut FigApp, viewport_id: ViewportId) -> Vec<egui::Event> {
-    let (events, tagged, current) = match app.windows.list.iter_mut().find(|w| viewport(w.id) == viewport_id) {
+    // Each window's batch carries its own roots: one window's frame never takes another's.
+    let (events, tagged, current, roots) = match app.windows.list.iter_mut().find(|w| viewport(w.id) == viewport_id) {
         Some(w) => {
             let events = std::mem::take(&mut w.pane.control_input);
-            (events, w.pane.control_input_doc.take(), w.active)
+            (events, w.pane.control_input_doc.take(), w.active, w.pane.control_input_roots.take())
         }
         None if viewport_id == ViewportId::ROOT => {
             let events = std::mem::take(&mut app.control_input);
             let tagged = app.control_input_doc.take();
             let current = app.session.docs.get(app.session.active).map(|d| d.uid);
-            (events, tagged, current)
+            (events, tagged, current, app.control_input_roots.take())
         }
         None => return Vec::new(),
     };
@@ -173,7 +176,6 @@ pub fn take_input(app: &mut FigApp, viewport_id: ViewportId) -> Vec<egui::Event>
         // The file changed before the batch reached a frame: say so once instead of replaying it
         // into the new document. Only this window's own acknowledgements belong to the batch.
         fail_input_acks(app, viewport_id);
-        app.control_input_roots = None;
         return Vec::new();
     }
     if !events.is_empty() {
@@ -183,7 +185,7 @@ pub fn take_input(app: &mut FigApp, viewport_id: ViewportId) -> Vec<egui::Event>
         app.applied_acks.extend(acks);
         app.applied_input = Some(events.clone());
         app.applied_frame = Some(viewport_id);
-        app.applied_roots = app.control_input_roots.take();
+        app.applied_roots = roots;
     }
     events
 }
@@ -262,6 +264,7 @@ fn exchange(app: &mut FigApp, p: &mut Pane) {
     std::mem::swap(&mut app.field_focus, &mut p.field_focus);
     std::mem::swap(&mut app.control_input, &mut p.control_input);
     std::mem::swap(&mut app.control_input_doc, &mut p.control_input_doc);
+    std::mem::swap(&mut app.control_input_roots, &mut p.control_input_roots);
 }
 
 /// Open a window (`window.new`) with open file `index` moved into it, the file at `path`, or a new
