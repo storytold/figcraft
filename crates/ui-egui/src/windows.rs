@@ -135,6 +135,15 @@ pub fn guard(app: &mut FigApp, ctx: &Context, f: impl FnOnce(&mut FigApp)) {
         let msg = e.downcast_ref::<&str>().map(ToString::to_string).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_else(|| "panic".into());
         log::error!("UI panic: {msg}");
         app.toast(format!("Internal error (please report): {msg}"));
+        // A pass that panicked never reached `end_input_frame`: its batch's replies say so, and
+        // neither the control queue nor the clipboard fence waits for it.
+        if app.applied_frame.take().is_some() {
+            for ack in app.applied_acks.drain(..) {
+                let _ = ack.tx.send(crate::ControlReply { id: ack.reply.id, result: Err(format!("the frame applying the input failed: {msg}")) });
+            }
+            app.applied_input = None;
+            app.control_synthetic = false;
+        }
         ctx.request_repaint();
         app.services.emergency_save(&app.session);
     }
@@ -324,6 +333,25 @@ pub fn focus(app: &mut FigApp, ctx: &Context, id: u64) -> Result<Value, String> 
     app.windows.focused = id;
     ctx.send_viewport_cmd_to(viewport(id), ViewportCommand::Focus);
     Ok(json!({"focused": id}))
+}
+
+/// Switch to open document `uid`: in this window when it owns the tab, else activate `uid` in its
+/// owning window and bring that window to the front.
+pub fn focus_doc(app: &mut FigApp, ctx: &Context, uid: u64) {
+    let win = app.windows.of(uid);
+    if win == app.windows.current {
+        if let Some(index) = app.session.docs.iter().position(|d| d.uid == uid) {
+            app.run("doc.switch", json!({"index": index}));
+        }
+        return;
+    }
+    if win == 0 {
+        app.windows.main_active = Some(uid);
+    } else if let Some(w) = app.windows.list.iter_mut().find(|w| w.id == win) {
+        w.active = Some(uid);
+    }
+    let _ = focus(app, ctx, win);
+    ctx.request_repaint_of(viewport(win));
 }
 
 /// Act on `window.new` / `window.focus` asked for by commands (menus, the Actions palette,

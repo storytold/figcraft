@@ -107,7 +107,8 @@ be open to the public: [server.md](server.md#running-a-public-server)). See [ser
 Pages, node counts, top-level frames (id, type, name, size), style/variable/image counts. Repairs
 of a damaged file and import warnings go to stderr as `note:` lines (`notes` with `--json`). Fonts the
 file names that aren't installed are listed as `missing font` lines (`missingFonts: [{family,
-layers}]` with `--json`); their text renders in a fallback font.
+layers}]` with `--json`); their text renders in a fallback font (a close stand-in for well-known UI
+and code families such as SF Pro or Menlo, see `docs/file-format-parity.md`).
 
 Every subcommand that reads a file also takes the public REST API file JSON (the response of
 `GET /v1/files/:key` or of its nodes endpoint, written to a `.json` file): it is imported on the fly.
@@ -124,7 +125,7 @@ page 1 "Screens": 380 nodes, 4 top-level
   …
 ```
 
-### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|penpot] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--vd-compat bestEffort|exact|ignore]`
+### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|penpot] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--vd-compat bestEffort|exact|ignore] [--strict]`
 
 - `<out>` is a directory: one file per top-level frame of the selected page, named
   after the frame (`Home.png`, `Settings.png`…); with no frames, one file per top-level layer.
@@ -158,6 +159,12 @@ page 1 "Screens": 380 nodes, 4 top-level
   Layers opened from a `.penpot` keep their Penpot ids, and unchanged text, layouts, interactions
   and tokens are written back from the original. What Penpot cannot represent is printed as
   `note:` lines.
+- `--strict` (with `fig`, `penpot` or `xml`, the formats that report what they can't hold) turns
+  those notes into a failure: when the export would leave out or change anything, nothing is
+  written or replaced, and the command exits 1 with the reasons on one `error:` line. A folder of
+  drawables is written only when none of its files leaves anything out. With another format, or
+  for xml with `--vd-compat ignore` (which drops content without notes), `--strict` is a usage error.
+  Only what the writer reports counts: what an import of the input left out is not checked.
 - The format comes from `--format`, else `<out>`'s extension, else png. `--scale` (default 1, max 64)
   applies to raster formats.
 - SVG/PDF/XML exports with visible descendants more than 256 levels below an exported root fail with
@@ -187,24 +194,28 @@ figcraft-cli export app.figcraft -o poster.pdf --node "Poster" --bleed 3mm --cro
 figcraft-cli export app.figcraft -o handoff.fig
 ```
 
-### `convert <in> <out>`
+### `convert <in> <out> [--in-place] [--strict]`
 
 By extension. Inputs: `.figcraft`, `.json` (FigCraft or REST API file JSON), `.fig` (best effort), `.sketch` (Sketch 48 or newer, best effort),
 `.penpot` (Penpot 2.x archive, best effort), `.svg` (an editable frame: groups,
 shapes, text, gradients, masks and effects; `info` lists what it left out as `note:` lines), `.png/.jpg/.webp/.gif/.tif/.bmp`
-(an image layer). Outputs: `.figcraft`, `.json` (FigCraft JSON, pretty-printed), `.svg`,
+(an image layer), camera raw files (`.rw2`, `.cr2`, `.cr3`, `.nef`, `.arw`, `.raf`, `.orf`, `.dng` and the other
+containers craft-raw reads: an image layer of the picture developed with the camera's as-shot white balance and a
+neutral tone curve; the document keeps that picture, not the raw file). Outputs: `.figcraft`, `.json` (FigCraft JSON, pretty-printed), `.svg`,
 `.png/.jpg/.webp` (the current page rendered at 1x with its background), `.pdf` (the current page's
 frames, one page each), `.fig` (the whole file, experimental, as `export --format fig`), `.penpot`
 (the whole file as a Penpot 2.x archive, as `export --format penpot`).
 
 When converting from a `.penpot` file, import warnings are printed to stderr as `note:` lines.
+`--strict` refuses to write a `.fig` or `.penpot` `<out>` that would leave out or change content,
+as for `export` (a `.figcraft` `<out>` keeps everything); with other outputs it is a usage error.
 
 ### `render <file> -o <out.png> [--scale N] [--page NAME]`
 
 The whole page with its background, as png, jpg or webp. `--page` defaults to the first non-divider
 page, as for `export`. Large pages are scaled down to fit 16384 px.
 
-### `run <script.json|script.jsonl> [--in <file>] [--out <file>]`
+### `run <script.json|script.jsonl> [--in <file>] [--out <file>] [--in-place] [--strict]`
 
 Runs commands in a headless session (a new document, or `--in`), printing one JSON line per step:
 
@@ -231,7 +242,9 @@ created ([Step references](mcp.md#step-references) has the rules):
 ```
 
 The result lines are printed once the script is through, so none of them reports work a later step
-took back.
+took back. `--strict` (with `--out` ending in `.fig`, `.penpot` or `.figcraft`) refuses to save a
+result that would leave out or change content, as for `export`: the result lines are printed, the
+file is not written, and the command exits 1.
 
 To keep going past a failed command, make a step a `command.batch` with `"onError": "continue"`
 ([MCP server](mcp.md) has the rules). If a later top-level step fails, FigCraft rolls back that
@@ -297,19 +310,22 @@ the flags leave the output identical when nothing strays outside the roots.
 Every command with its label, shortcut, undoable flag (`*`) and parameter docs; `--json` for
 machines.
 
-### `mcp [--attach PORT] [--automation-read-root DIR]… [--automation-write-root DIR]…`
+### `mcp [--attach PORT] [--automation-read-root DIR]… [--automation-write-root DIR]… [--automation-allow-server URL]…`
 
 Serve MCP on stdio: headless by default, or attached to a running app started with
 `figcraft --control PORT`. See [mcp.md](mcp.md). The automation roots (each repeatable; existing
 folders) confine the files the agent's calls read (inside a read or write root) and write (inside a
 write root); everything else is refused ([mcp.md › Confining file access](mcp.md#confining-file-access)).
+Headless MCP requires both `--automation-read-root` and `--automation-write-root`; `--attach` uses
+the attached app's roots instead.
 They apply to the headless session only, and that is why `--attach` refuses them: an attached server
 is confined by the app it attaches to, from the flags that app was started with. With `--attach`,
 `--timeout SECONDS` (1–600, default 60) is how long the app may take over each request. The headless
-session can host, join and publish
-live sessions (`collab.*`: without a key on a server open to the public, with `collab.serverInfo`,
-`collab.manageFile` for the owner token and `collab.report`) and use plugin directories
-(`plugin.directory.*`); the one-shot `run` can't (no network link).
+session can join a shared file on an explicitly allowed server with `--automation-allow-server
+wss://host/`; the file must already have been published and the agent needs its edit link. That
+flag only permits `collab.join` to the named server. Other network commands remain disabled; without
+the flag, all network commands remain disabled as well. See [Confining file access](mcp.md#confining-file-access).
+The one-shot `run` has no network link.
 
 ### `plugin publish <folder> --server ws://host:port/[?key=KEY] [--key KEY]`
 

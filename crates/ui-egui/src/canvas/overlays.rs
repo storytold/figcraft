@@ -124,10 +124,10 @@ pub(super) fn overlays(app: &FigApp, painter: &egui::Painter, t: &Tokens) -> Vec
     }
     // Selection.
     let editing = ds.text_edit.clone();
-    // While the colour picker is being used on the selection, hide its frame and handles so the
-    // colour being picked shows on the layer itself (a text's coloured selection would hide it
-    // too).
-    if !sel.is_empty() && editing.is_none() && ds.vector_edit.is_none() && !app.picker_hides_selection(painter.ctx()) {
+    // While a field is scrubbed or the colour picker is used on the selection, hide its frame and
+    // handles so the value being changed shows on the layer itself (a text's coloured selection
+    // would hide it too).
+    if !sel.is_empty() && editing.is_none() && ds.vector_edit.is_none() && !app.hides_selection(painter.ctx()) {
         size_label = selection_overlay(app, painter, ds, &doc, &sel, zoom);
     }
     if app.session.tool.tool == ToolId::ShapeBuilder
@@ -276,10 +276,10 @@ fn text_edit_overlay(app: &FigApp, painter: &egui::Painter, t: &Tokens, doc: &Do
     let preedit = app.preedit_view();
     let edoc: &Document = preedit.map(|p| &*p.doc).unwrap_or(doc);
     let Some(text) = TextOnScreen::of(edoc, te.id) else { return };
-    // While the colour picker is being used on this text, its frame and coloured selection hide
-    // too: the selection colour tinted the very characters whose colour is being chosen. The
-    // caret stays.
-    let picking = app.picker_hides_selection(painter.ctx());
+    // While a field is scrubbed or the colour picker is used on this text, its frame and coloured
+    // selection hide too: the selection colour tinted the very characters being changed. The caret
+    // stays.
+    let picking = app.hides_selection(painter.ctx());
     let layout = &text.layout;
     if !picking && let Some(q) = node_quad(app, edoc, te.id) {
         quad(painter, q, stroke(accent(painter), 1.0));
@@ -413,24 +413,25 @@ fn selection_overlay(
         // Mode: no handles either.
         // Crop mode draws its own marks on the box instead (`handles::crop_marks`).
         let cropping = app.ui.crop.is_some();
+        // A code block keeps only its width: handles on its left and right edges instead of corners.
+        let width_only = figcraft_engine::board::is_one_code_block(doc, sel);
         let handles = if cropping || measuring || app.session.tool.dev_mode || connector.is_some() || geo.locked {
             0
         } else if is_line {
             2
-        } else if tiny {
+        } else if tiny || width_only {
             0
         } else {
             4
         };
-        size_label = transform_box(
-            app,
-            painter,
-            b.map(|p| app.to_screen(p.x, p.y)),
-            col,
-            sel.len() > 1,
-            handles,
-            (!measuring && connector.is_none()).then_some(label),
-        );
+        let q = b.map(|p| app.to_screen(p.x, p.y));
+        size_label = transform_box(app, painter, q, col, sel.len() > 1, handles, (!measuring && connector.is_none()).then_some(label));
+        if width_only && !(cropping || measuring || app.session.tool.dev_mode || geo.locked) {
+            // Edges run top, right, bottom, left from the corners tl, tr, br, bl.
+            for (a, c) in [(q[1], q[2]), (q[3], q[0])] {
+                edge_handle(painter, a, c, col);
+            }
+        }
         // Its path handles, one for each portion that can be dragged.
         let paths = if app.session.tool.dev_mode { Vec::new() } else { figcraft_engine::board::selected_connector_handles(doc, sel, zoom) };
         for (_, at) in paths {
@@ -585,6 +586,14 @@ fn transform_box(
         return Some(pill(painter, pos2(cx, bottom + 9.0), Align2::CENTER_TOP, label, col));
     }
     None
+}
+
+/// A handle on the middle of the box edge from `a` to `b` on screen: a white bar along it.
+fn edge_handle(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32) {
+    let along = (b - a).normalized();
+    let (u, n) = (along * 9.0, along.rot90() * 3.0);
+    let c = a + (b - a) / 2.0;
+    painter.add(Shape::convex_polygon(vec![c - u - n, c + u - n, c + u + n, c - u + n], Color32::WHITE, stroke(col, 1.0)));
 }
 
 /// Blue dashed guides showing how a selected layer is pinned within its parent frame, and a short
@@ -859,7 +868,7 @@ mod caret_tests {
     use figcraft_doc::{Node, NodeId, NodeKind, StyleRun, TextData};
 
     fn text(chars: &str, fills: Vec<Paint>) -> Node {
-        let mut n = Node::new(NodeId(1), NodeKind::Text(TextData { characters: chars.into(), ..TextData::default() }), "Text", 100.0, 20.0);
+        let mut n = Node::new(NodeId(1), NodeKind::Text(TextData { characters: chars.into(), ..TextData::default() }.into()), "Text", 100.0, 20.0);
         n.fills = fills;
         n
     }

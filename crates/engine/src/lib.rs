@@ -74,6 +74,7 @@ pub use dev::devcompare;
 pub use dev::devinspect;
 pub use dev::responsive;
 pub use dev::tailwind;
+pub use dev::visual_compare;
 pub use extensions::plugin_directory;
 pub use extensions::plugins;
 pub use extensions::widgets;
@@ -297,6 +298,8 @@ mod datafill_tests;
 #[cfg(test)]
 mod default_props_tests;
 #[cfg(test)]
+mod delivered_save_tests;
+#[cfg(test)]
 mod design_context_tests;
 #[cfg(test)]
 mod design_paste_tests;
@@ -417,6 +420,8 @@ mod invite_links_tests;
 #[cfg(test)]
 mod jam_open_tests;
 #[cfg(test)]
+mod join_bench_tests;
+#[cfg(test)]
 mod jpg_export_tests;
 #[cfg(test)]
 mod keymap_tests;
@@ -468,6 +473,8 @@ mod move_shortcut_tests;
 mod moved_by_tests;
 #[cfg(test)]
 mod nested_override_tests;
+#[cfg(test)]
+mod node_create_tree_tests;
 #[cfg(test)]
 mod node_find_tests;
 #[cfg(test)]
@@ -563,6 +570,8 @@ mod proto_run_tests;
 #[cfg(test)]
 mod proto_tail_tests;
 #[cfg(test)]
+mod raw_tests;
+#[cfg(test)]
 mod reopen_tests;
 #[cfg(test)]
 mod responsive_tests;
@@ -598,6 +607,8 @@ mod select_area_tests;
 mod selection_behaviour_tests;
 #[cfg(test)]
 mod selection_depth_tests;
+#[cfg(test)]
+mod server_kept_tests;
 #[cfg(test)]
 mod shape_handles_tests;
 #[cfg(test)]
@@ -665,6 +676,8 @@ mod transform_behaviour_tests;
 #[cfg(test)]
 mod unknown_params_tests;
 #[cfg(test)]
+mod uno_codegen_tests;
+#[cfg(test)]
 mod variable_props_tests;
 #[cfg(test)]
 mod variable_tests;
@@ -731,3 +744,5 @@ mod paste_properties_tests;
 mod selection_reorder_tests;
 #[cfg(test)]
 mod selection_spacing_tests;
+#[cfg(test)]
+mod visual_compare_tests;

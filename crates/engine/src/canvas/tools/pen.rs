@@ -218,7 +218,7 @@ impl Session {
             Some(id) if doc.contains(id) => id,
             _ => {
                 let id = doc.alloc_id();
-                let mut n = Node::new(id, NodeKind::Vector { network: VectorNetwork::default() }, "Vector", 0.0, 0.0);
+                let mut n = Node::new(id, NodeKind::Vector { network: VectorNetwork::default().into() }, "Vector", 0.0, 0.0);
                 n.fills.clear();
                 n.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
                 n.stroke.align = StrokeAlign::Center;
@@ -227,7 +227,7 @@ impl Session {
             }
         };
         let n = doc.get_mut(id)?;
-        n.kind = NodeKind::Vector { network: net };
+        n.kind = NodeKind::Vector { network: net.into() };
         n.width = bb.width();
         n.height = bb.height();
         n.transform = Affine::translate((bb.x0, bb.y0));
@@ -350,6 +350,19 @@ impl Session {
             &json!({"type": "vector", "path": local.to_svg(), "closed": false, "parent": parent, "name": "Vector", "props": props}),
         )?;
         Ok(())
+    }
+
+    /// The tip the ink cursor (`Cursor::Ink`) shows at page point `p` at `zoom` (screen pixels per page
+    /// unit): the colour a stroke started there takes and its width on screen, or for the Eraser no
+    /// colour and the width it reaches. `None` for the other tools.
+    pub fn ink_tip(&self, p: figcraft_geom::Point, zoom: f64) -> Option<(Option<figcraft_color::Color>, f64)> {
+        let tool = self.tool.tool;
+        if tool == ToolId::Eraser {
+            return Some((None, 2.0 * crate::board::ERASER_PX));
+        }
+        let ink = self.tool.ink(tool)?;
+        let color = if tool == ToolId::Pencil { self.pencil_color_at(p).ok() } else { ink.color };
+        Some((color, ink.weight * zoom))
     }
 
     /// The colour a Pencil stroke starting at `p` will have: the one chosen for it, else (it goes

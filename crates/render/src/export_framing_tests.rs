@@ -44,16 +44,16 @@ fn a_layer_that_draws_nothing_stays_out_of_the_export() {
     assert!(export_bounds(&d, f).unwrap().width() > 1000.0);
 }
 
-/// A 400 × 400 white image with one black column of pixels (x = 201), on a 100 × 100 layer at
+/// A 160 × 160 white image with one black column of pixels (x = 81), on a 100 × 100 layer at
 /// `(x, 0)` in a white 120 × 100 frame; returns the frame.
 fn line_at(x: f64) -> (Document, figcraft_doc::NodeId) {
-    let mut img = Pixmap::new(400, 400).unwrap();
+    let mut img = Pixmap::new(160, 160).unwrap();
     for (i, c) in img.data_mut().chunks_exact_mut(4).enumerate() {
-        let v = if i % 400 == 201 { 0 } else { 255 };
+        let v = if i % 160 == 81 { 0 } else { 255 };
         c.copy_from_slice(&[v, v, v, 255]);
     }
     let (mut d, p) = page();
-    d.images.insert("line".into(), ImageData { bytes: Arc::new(encode_png(&img).unwrap()), width: 400, height: 400 });
+    d.images.insert("line".into(), ImageData { bytes: Arc::new(encode_png(&img).unwrap()), width: 160, height: 160 });
     let f = d.create(p, NodeKind::Frame, "Frame", 0.0, 0.0, 120.0, 100.0).unwrap();
     d.get_mut(f).unwrap().fills = vec![Paint::solid(Color::WHITE)];
     let r = d.create(f, NodeKind::Rectangle, "Image", x, 0.0, 100.0, 100.0).unwrap();
@@ -63,15 +63,16 @@ fn line_at(x: f64) -> (Document, figcraft_doc::NodeId) {
 
 #[test]
 fn an_image_shown_smaller_exports_the_average_of_what_each_pixel_covers() {
-    // Shown at a quarter of its size, the line is a quarter of a pixel wide, at x + 50.25. The
-    // pixels it crosses share its quarter pixel of black by how much of it each covers (sampled at
-    // pixel centres instead, it vanishes or comes out a whole pixel dark).
+    // Shown at 0.625 of its size, the line is 0.625 of a pixel wide, at x + 50.625. The pixels it
+    // crosses share its black by how much of it each covers (sampled at pixel centres instead, it
+    // comes out a whole pixel dark or too faint). Above half its size: the image itself is
+    // averaged, not a smaller copy (see `downscaled_image_tests`).
     for at in [0.0, 10.5, 7.3, 3.9, 0.6] {
         let (d, f) = line_at(at);
         let pix = render_node(&d, f, 1.0).unwrap();
         let w = pix.width() as usize;
         let ink = |x: usize| 255.0 - f64::from(pix.data()[(50 * w + x) * 4]);
-        let (l, r) = (at + 50.25, at + 50.5);
+        let (l, r) = (at + 50.625, at + 51.25);
         for x in 0..w {
             let covered = (r.min(x as f64 + 1.0) - l.max(x as f64)).max(0.0);
             assert!((ink(x) - 255.0 * covered).abs() < 3.0, "layer at x {at}: pixel {x} holds {} of black", ink(x));
@@ -109,7 +110,7 @@ fn text_painted_by_its_runs_counts_for_the_export() {
         end: 2,
         style: figcraft_doc::TextStyle { fills: Some(vec![Paint::solid(Color::BLACK)]), ..td.style.clone() },
     }];
-    let t = d.create(p, NodeKind::Text(td), "T", 0.0, 0.0, 40.0, 20.0).unwrap();
+    let t = d.create(p, NodeKind::Text(td.into()), "T", 0.0, 0.0, 40.0, 20.0).unwrap();
     let n = d.get_mut(t).unwrap();
     n.fills.clear();
     assert!(!n.draws_nothing());
