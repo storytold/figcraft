@@ -28,6 +28,7 @@ pub mod i18n;
 pub mod icons;
 pub mod live;
 pub mod menus;
+mod packed;
 pub mod pending_open;
 pub mod popover;
 pub mod present;
