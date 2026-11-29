@@ -49,6 +49,7 @@ pub use canvas::booleans;
 pub use canvas::distance;
 pub use canvas::drop;
 pub use canvas::guides;
+pub use canvas::image_hit;
 pub use canvas::rotation_origin;
 pub use canvas::shape_handles;
 pub use canvas::shapebuilder;
@@ -395,6 +396,8 @@ mod huge_stroke_tests;
 mod id_params_behaviour_tests;
 #[cfg(test)]
 mod image_crop_tests;
+#[cfg(test)]
+mod image_hit_tests;
 #[cfg(test)]
 mod image_readable_tests;
 #[cfg(test)]

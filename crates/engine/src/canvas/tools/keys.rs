@@ -68,6 +68,7 @@ impl Session {
         let opts = figcraft_doc::geometry::HitOpts { deep, ..Default::default() };
         let sel = self.selection();
         let result = crate::booleans::result_outline(doc, &sel);
+        let image = |paint: &figcraft_color::ImagePaint, n: &figcraft_doc::Node, lp: Point| crate::canvas::image_hit::coverage(doc, paint, n, lp);
         let focus = self.ds().ok().and_then(crate::DocState::focused);
         // Outline mode draws no fills: shapes are clicked on their outlines, reaching what's behind.
         if let Some(v) = self.ds().ok().map(|d| &d.view).filter(|v| v.outlines) {
@@ -76,8 +77,8 @@ impl Session {
             return figcraft_doc::geometry::hit_outlines(doc, focus.unwrap_or(page), p, tol, Some(&result), also);
         }
         match focus {
-            Some(f) => figcraft_doc::geometry::hit_in_opts(doc, f, p, tol, Some(&result), opts),
-            None => figcraft_doc::geometry::hit_leaf_opts(doc, page, p, tol, Some(&result), opts),
+            Some(f) => figcraft_doc::geometry::hit_in_opts(doc, f, p, tol, Some(&result), opts, Some(&image)),
+            None => figcraft_doc::geometry::hit_leaf_opts(doc, page, p, tol, Some(&result), opts, Some(&image)),
         }
     }
 
