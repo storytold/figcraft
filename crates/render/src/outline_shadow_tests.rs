@@ -155,6 +155,15 @@ fn layers_that_are_not_their_outline_cast_from_their_pixels() {
         c.doc.get_mut(c.card).unwrap().fills = fade(0.0);
         c.card
     }));
+    // Handles collapsed onto one line: the gradient draws nothing, so there's no outline to cast.
+    assert!(!caster(|c| {
+        let mut fills = fade(1.0);
+        if let figcraft_color::PaintKind::Gradient(g) = &mut fills[0].kind {
+            g.width = g.to;
+        }
+        c.doc.get_mut(c.card).unwrap().fills = fills;
+        c.card
+    }));
     // A child past the card's edge, or in the corner its rounding cuts off, casts a shadow too.
     assert!(!caster(|c| {
         let picture = c.doc.node(c.shape).unwrap().parent.unwrap();

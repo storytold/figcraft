@@ -307,9 +307,16 @@ fn opaque(p: &Paint) -> bool {
         && p.blend == figcraft_color::BlendMode::Normal
         && match &p.kind {
             PaintKind::Solid { color } => color.a >= 1.0,
-            PaintKind::Gradient(g) => !g.stops.is_empty() && g.stops.iter().all(|s| s.color.a >= 1.0),
+            PaintKind::Gradient(g) => !g.stops.is_empty() && g.stops.iter().all(|s| s.color.a >= 1.0) && spans(g),
             _ => false,
         }
+}
+
+/// Whether gradient `g`'s handles span an area: with all three on one line it draws nothing
+/// ([`crate::paint::prepare`] gets no shader), so its layer isn't its outline.
+fn spans(g: &figcraft_color::Gradient) -> bool {
+    let (a, b) = ((g.to.0 - g.from.0, g.to.1 - g.from.1), (g.width.0 - g.from.0, g.width.1 - g.from.1));
+    (a.0 * b.1 - a.1 * b.0).abs() > 1e-9
 }
 
 /// The outlines node `n`'s drop shadows are cast from when its pixels are those outlines, filled:
