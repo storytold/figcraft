@@ -204,10 +204,10 @@ fn detached_branch_window_focuses_main_window_and_omits_create_branch() {
     let main_uid = u.app.session.docs[0].uid;
     let branch_win = crate::windows::open(&mut u.app, &u.ctx, Some(1), None, None).expect("detached branch window");
 
+    u.app.windows.current = branch_win;
+    u.app.session.active = 1;
     let run_branch_frame = |u: &mut Ui, events: Vec<egui::Event>| -> egui::FullOutput {
         u.time += 1.0 / 60.0;
-        u.app.windows.current = branch_win;
-        u.app.session.active = 1;
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0))),
             time: Some(u.time),
