@@ -1101,13 +1101,10 @@ fn blends_through(doc: &Document, n: &Node, backdrop: bool) -> bool {
         })
 }
 
-/// Whether one of `n`'s own paints (fills, strokes, a vector region's fills) is in a blend mode
-/// of its own.
+/// Whether one of `n`'s own paints (fills, strokes, region and text fills) has a blend mode of its own.
 fn paints_blend(n: &Node) -> bool {
     let own = |p: &Paint| p.visible && !matches!(p.blend, BlendMode::Normal | BlendMode::PassThrough);
-    n.fills.iter().any(own)
-        || n.strokes.iter().any(own)
-        || region_painted(n).is_some_and(|net| net.regions.iter().any(|r| r.fills.as_deref().is_some_and(|f| f.iter().any(own))))
+    n.fills.iter().any(own) || n.strokes.iter().any(own) || crate::retained::own_paints(n).any(own)
 }
 
 /// Node `n`'s backdrop effects through its backdrop outline `sh`, for its `size` layer at `at` on
