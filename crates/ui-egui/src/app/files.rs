@@ -125,7 +125,7 @@ impl FigApp {
             &["penpot", "svg", "png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "figcraft", "fig", "jam", "sketch"]
         };
         // Camera raw files place as the image they develop to.
-        let exts: Vec<&str> = exts.iter().chain(figcraft_format::raw::EXTENSIONS.iter()).copied().collect();
+        let exts: Vec<&str> = exts.iter().chain(figcraft_format::raw::openable_extensions()).copied().collect();
         let title = if place { i18n::tr("Place image") } else { i18n::tr("Import") };
         self.pick_file(title, &exts, true, |app, file| {
             app.run_user("file.import", file);

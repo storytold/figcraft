@@ -182,13 +182,17 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
                     }
                 });
             }
-            let label = if lost { trf("{name}, disconnected from its live session", &[("name", name)]) } else { tab_label(name, live) };
-            let resp = if live.is_some() || lost { resp.on_hover_text(&label) } else { resp };
+            let branch_parent =
+                d.branch_of.as_ref().and_then(|(main, _)| app.session.docs.iter().find(|m| m.uid == *main)).map(|m| m.doc.name.as_str());
+            let label =
+                if lost { trf("{name}, disconnected from its live session", &[("name", name)]) } else { tab_label(name, branch_parent, live) };
+            let resp = if live.is_some() || lost || branch_parent.is_some() { resp.on_hover_text(&label) } else { resp };
             crate::a11y::tab(&resp, &label, active);
             let progress = open_progress(&opening, d.uid, now);
             let tab = TabPaint {
                 name,
                 kind: d.doc.kind,
+                branch: d.branch_of.is_some(),
                 rects: [r, close_r],
                 width: w,
                 state: [active, resp.hovered(), cresp.hovered(), dirty],
@@ -451,12 +455,17 @@ fn preferred_width(app: &FigApp, i: usize) -> f32 {
     (regular(12.0).size * 0.6 * d.doc.name.chars().count() as f32 + 64.0 + mark_w + dot_w).clamp(120.0, 220.0)
 }
 
-/// A tab's accessible name: `name`, and in a live session whether others get in.
-fn tab_label(name: &str, live: Option<bool>) -> String {
-    match live {
-        Some(true) => trf("{name}, in a live session", &[("name", &name)]),
-        Some(false) => trf("{name}, online, open only to you", &[("name", &name)]),
+/// A tab's accessible name: `name`, its main file when a branch, and in a live session whether
+/// others get in.
+fn tab_label(name: &str, branch_of: Option<&str>, live: Option<bool>) -> String {
+    let base = match branch_of {
+        Some(file) => trf("{name}, branch of {file}", &[("name", &name), ("file", &file)]),
         None => name.to_string(),
+    };
+    match live {
+        Some(true) => trf("{name}, in a live session", &[("name", &base)]),
+        Some(false) => trf("{name}, online, open only to you", &[("name", &base)]),
+        None => base,
     }
 }
 
@@ -464,6 +473,7 @@ fn tab_label(name: &str, live: Option<bool>) -> String {
 struct TabPaint<'a> {
     name: &'a str,
     kind: figcraft_doc::FileKind,
+    branch: bool,
     /// The tab, and its close target.
     rects: [Rect; 2],
     width: f32,
@@ -479,7 +489,7 @@ struct TabPaint<'a> {
 
 /// Draws a document tab: background, icon, name, live mark, unsaved dot and close button.
 fn paint_tab(ui: &Ui, t: &Tokens, tab: &TabPaint) {
-    let TabPaint { name, kind, rects: [r, close_r], width: w, state: [active, hovered, close_hovered, dirty], live, lost, progress } = *tab;
+    let TabPaint { name, kind, branch, rects: [r, close_r], width: w, state: [active, hovered, close_hovered, dirty], live, lost, progress } = *tab;
     let mark_w = if live.is_some() || lost { LIVE_MARK_WIDTH } else { 0.0 };
     let paint_r = r.translate(vec2(-28.0 * (1.0 - progress).powi(2), 0.0));
     let painter = ui.painter().with_clip_rect(r);
@@ -491,7 +501,7 @@ fn paint_tab(ui: &Ui, t: &Tokens, tab: &TabPaint) {
     icons::paint(
         &painter,
         Rect::from_center_size(pos2(paint_r.min.x + 17.0, paint_r.center().y), Vec2::splat(BAR_ICON)),
-        icons::file_mark(kind),
+        if branch { Icon::Branch } else { icons::file_mark(kind) },
         crate::theme::ACCENT.linear_multiply(progress),
     );
     // The unsaved-changes dot follows the name on screen, whichever way the name reads.

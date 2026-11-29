@@ -28,6 +28,7 @@ pub mod i18n;
 pub mod icons;
 pub mod live;
 pub mod menus;
+mod packed;
 pub mod pending_open;
 pub mod popover;
 pub mod present;
@@ -278,6 +279,8 @@ mod sampled_color_tests;
 mod save_as_tests;
 #[cfg(test)]
 mod select_all_tests;
+#[cfg(test)]
+mod selection_colors_picker_tests;
 #[cfg(test)]
 mod selection_colors_tests;
 #[cfg(test)]

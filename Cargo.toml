@@ -124,6 +124,8 @@ linesweeper = "0.5"
 zip = { version = "=9.8.2", default-features = false, features = ["deflate-flate2"] }
 # `.fig` import: raw deflate chunks (already built for zip) and zstd chunks (pure Rust, MIT, wasm-safe).
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+brotli = { version = "9", default-features = false, features = ["std"] }
+brotli-decompressor = { version = "6", default-features = false, features = ["std"] }
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 sha1 = "0.11"
 sha2 = "0.10"

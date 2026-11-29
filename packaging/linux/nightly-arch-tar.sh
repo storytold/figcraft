@@ -11,6 +11,9 @@ stage="$work/$basename"
 
 mkdir -p "$work"
 cp -R "$source_tree" "$stage"
+# package.sh stages bin/figcraft-nightly alongside bin/figcraft for tar/AppImage; remove it from
+# the Arch handoff so arch-package.sh can rename bin/figcraft -> bin/figcraft-nightly cleanly.
+rm -f "$stage/bin/figcraft-nightly"
 mkdir "$stage/bin/.figcraft-nightly"
 mv "$stage/bin/figcraft" "$stage/bin/.figcraft-nightly/figcraft"
 awk -v real='"$(dirname "$0")/.figcraft-nightly/figcraft"' '{ gsub(/@REAL_BIN@/, real); print }' \
