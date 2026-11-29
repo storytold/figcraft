@@ -140,7 +140,7 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) {
 }
 
 /// Draw the left panel: versions when open, otherwise the file/Assets header with in-place
-/// file rename and collapse control, followed by Pages and Layers or the Assets panel.
+/// file rename, branch/version menu and collapse control, followed by Pages and Layers or Assets.
 pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
     if app.ui.versions.open {
         crate::versions::panel(app, ui);
@@ -148,7 +148,7 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
     }
     let t = Tokens::get(ui.ctx());
     let full = ui.max_rect();
-    // Header: file name (or "Assets") + drafts + collapse.
+    // Header: file name (or "Assets") + branch menu + collapse.
     let (head, _) = ui.allocate_exact_size(vec2(full.width(), 64.0), Sense::hover());
     // Laid out left to right, mirrored inside the header in a right-to-left window.
     let rtl = crate::widgets::rtl(ui);
@@ -157,14 +157,29 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
     if app.ui.left_tab == LeftTab::Assets {
         ui.painter().text(pos2(fx(head.min.x + 16.0), head.min.y + 24.0), align, tr("Assets"), semibold(13.0), t.text);
     } else {
-        let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_default();
+        let main_idx = figcraft_engine::branches::file_tab(&app.session);
+        let on_branch = app.session.ds().ok().is_some_and(|d| d.branch_of.is_some());
         let nr = Rect::from_min_max(pos2(head.min.x + 14.0, head.min.y + 14.0), pos2(head.max.x - 48.0, head.min.y + 34.0));
         let nr = crate::widgets::flip_rect(rtl, head, nr);
         let start = std::mem::take(&mut app.ui.rename_file);
-        if let (Some(new), _) = crate::widgets::rename_field(ui, Id::unique("filename"), &name, nr, semibold(13.0), start) {
-            app.run("file.rename", json!({"name": new}));
+        if on_branch {
+            let main_name = app.session.docs.get(main_idx).map(|d| d.doc.name.clone()).unwrap_or_default();
+            let text_w = (nr.width() - 4.0).max(0.0);
+            let shown = crate::widgets::elide_font(ui, &main_name, text_w, semibold(13.0));
+            let tx = if rtl { nr.max.x - 2.0 } else { nr.min.x + 2.0 };
+            ui.painter().text(pos2(tx, nr.center().y), align, &shown, semibold(13.0), t.text);
+            let resp = ui.interact(nr, ui.scope_id().with("branch_main_name"), Sense::hover());
+            a11y::label(&resp, &main_name);
+            if shown != main_name {
+                resp.on_hover_text(&main_name);
+            }
+        } else {
+            let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_default();
+            if let (Some(new), _) = crate::widgets::rename_field(ui, Id::unique("filename"), &name, nr, semibold(13.0), start) {
+                app.run("file.rename", json!({"name": new}));
+            }
         }
-        ui.painter().text(pos2(fx(head.min.x + 16.0), head.min.y + 46.0), align, tr("Drafts"), regular(11.0), t.text_secondary);
+        branch_header(app, ui, head, rtl);
     }
     let hr = Rect::from_center_size(pos2(fx(head.max.x - 24.0), head.min.y + 24.0), vec2(24.0, 24.0));
     // Minimize, by the file name: "click Minimize next to the file name to collapse the
@@ -184,6 +199,175 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
             layers(app, ui);
         }
         LeftTab::Assets => crate::assets_panel::show(app, ui),
+    }
+}
+
+/// Branch and version control trigger below the file name: shows Main or the active branch,
+/// with a menu to switch or create branches, review and merge, save a version, or open history.
+fn branch_header(app: &mut FigApp, ui: &mut Ui, head: Rect, rtl: bool) {
+    use figcraft_engine::branches::BranchState;
+
+    enum MenuAction {
+        SwitchMain(u64),
+        OpenBranch(String),
+        Review,
+        Archive,
+        CreateBranch(u64, bool),
+        SaveVersion,
+        ShowHistory,
+    }
+
+    let t = Tokens::get(ui.ctx());
+    let main_idx = figcraft_engine::branches::file_tab(&app.session);
+    let current_branch_id: Option<String> = app.session.ds().ok().and_then(|d| d.branch_of.as_ref().map(|(_, id)| id.clone()));
+    let (main_uid, main_name, branches): (u64, String, Vec<(String, String, BranchState)>) = app
+        .session
+        .docs
+        .get(main_idx)
+        .map(|m| (m.uid, m.doc.name.clone(), m.branches.iter().map(|b| (b.id.clone(), b.name.clone(), b.state)).collect()))
+        .unwrap_or_default();
+    let main_in_window = app.shows(main_uid);
+    let active_count = branches.iter().filter(|(_, _, s)| *s == BranchState::Active).count();
+    let current_branch = current_branch_id.as_deref().and_then(|id| branches.iter().find(|(bid, _, _)| bid == id));
+
+    let state_label = |state: BranchState| match state {
+        BranchState::Active => tr("Active"),
+        BranchState::Merged => tr("Merged"),
+        BranchState::Archived => tr("Archived"),
+    };
+
+    let (label, on_active_branch, font, text_col, icon_col) = match current_branch {
+        Some((_, bname, BranchState::Active)) => (bname.clone(), true, semibold(11.0), t.accent_text, t.accent_text),
+        Some((_, bname, st)) => (format!("{bname} · {}", state_label(*st)), false, regular(11.0), t.text_secondary, t.icon_secondary),
+        None if active_count > 0 => {
+            (trf("Main · {n}", &[("n", &active_count.to_string())]), false, regular(11.0), t.text_secondary, t.icon_secondary)
+        }
+        None => (tr("Main").to_string(), false, regular(11.0), t.text_secondary, t.icon_secondary),
+    };
+
+    const ICON_W: f32 = 12.0;
+    const CHEV_W: f32 = 10.0;
+    const PAD_X: f32 = 6.0;
+    const GAP: f32 = 4.0;
+    let max_pill_w = (head.width() - 24.0).max(40.0);
+    let max_label_w = (max_pill_w - PAD_X * 2.0 - ICON_W - CHEV_W - GAP * 2.0).max(16.0);
+    let shown = crate::widgets::elide_font(ui, &label, max_label_w, font.clone());
+    let galley = ui.painter().layout_no_wrap(shown, font, Color32::PLACEHOLDER);
+    let pill_w = (PAD_X * 2.0 + ICON_W + GAP + galley.size().x + GAP + CHEV_W).min(max_pill_w);
+    let pill_ltr = Rect::from_min_size(pos2(head.min.x + 10.0, head.min.y + 35.0), vec2(pill_w, 24.0));
+    let pill = crate::widgets::flip_rect(rtl, head, pill_ltr);
+
+    let tip = match current_branch {
+        Some(_) => trf("Branch of {file}", &[("file", &main_name)]),
+        None => tr("Branches and version history").to_string(),
+    };
+    let resp = ui.interact(pill, Id::unique("branch_menu_button"), Sense::click()).tip(&tip);
+    let open = a11y::menu_open(&resp);
+    let a11y_label = trf("{label}, branches and version history", &[("label", &label)]);
+    a11y::menu_button(&resp, &a11y_label, open);
+    a11y::ring_around(ui, pill, &resp);
+
+    if open {
+        ui.painter().rect_filled(pill, CornerRadius::same(5), t.selected_row);
+    } else if resp.hovered() {
+        ui.painter().rect_filled(pill, CornerRadius::same(5), t.hover);
+    }
+
+    let (text_col, icon_col, chev_col) = if open { (t.accent_text, t.accent_text, t.accent_text) } else { (text_col, icon_col, t.icon_secondary) };
+    let cy = pill.center().y;
+    if rtl {
+        let icon_x = pill.max.x - PAD_X - ICON_W / 2.0;
+        let text_x = pill.max.x - PAD_X - ICON_W - GAP - galley.size().x;
+        let chev_x = pill.min.x + PAD_X + CHEV_W / 2.0;
+        icons::paint(ui.painter(), Rect::from_center_size(pos2(icon_x, cy), Vec2::splat(ICON_W)), Icon::Branch, icon_col);
+        ui.painter().galley(pos2(text_x, cy - galley.size().y / 2.0), galley, text_col);
+        icons::paint(ui.painter(), Rect::from_center_size(pos2(chev_x, cy), Vec2::splat(CHEV_W)), Icon::Chevron, chev_col);
+    } else {
+        let icon_x = pill.min.x + PAD_X + ICON_W / 2.0;
+        let text_x = pill.min.x + PAD_X + ICON_W + GAP;
+        let chev_x = pill.max.x - PAD_X - CHEV_W / 2.0;
+        icons::paint(ui.painter(), Rect::from_center_size(pos2(icon_x, cy), Vec2::splat(ICON_W)), Icon::Branch, icon_col);
+        ui.painter().galley(pos2(text_x, cy - galley.size().y / 2.0), galley, text_col);
+        icons::paint(ui.painter(), Rect::from_center_size(pos2(chev_x, cy), Vec2::splat(CHEV_W)), Icon::Chevron, chev_col);
+    }
+
+    let mut chosen = None;
+    let save_key = crate::shortcuts::shortcut("file.saveVersion").unwrap_or("");
+    crate::right::menu_popup(&resp).width(220.0).show(|ui| {
+        if crate::right::menu_check(ui, current_branch_id.is_none(), tr("Main"), "") {
+            if current_branch_id.is_some() {
+                chosen = Some(MenuAction::SwitchMain(main_uid));
+            }
+            ui.close();
+        }
+        for (id, bname, st) in &branches {
+            let is_cur = current_branch_id.as_deref() == Some(id.as_str());
+            if *st != BranchState::Active && !is_cur {
+                continue;
+            }
+            let row_label = if *st == BranchState::Active { bname.clone() } else { format!("{bname} · {}", state_label(*st)) };
+            if crate::right::menu_check(ui, is_cur, &row_label, "") {
+                if !is_cur {
+                    chosen = Some(MenuAction::OpenBranch(id.clone()));
+                }
+                ui.close();
+            }
+        }
+        ui.separator();
+        if on_active_branch {
+            if crate::right::menu_item_beside_checks(ui, tr("Review and merge"), "") {
+                chosen = Some(MenuAction::Review);
+                ui.close();
+            }
+            if crate::right::menu_item_beside_checks(ui, tr("Archive branch"), "") {
+                chosen = Some(MenuAction::Archive);
+                ui.close();
+            }
+            ui.separator();
+        }
+        if main_in_window && crate::right::menu_item_beside_checks(ui, tr("Create branch…"), "") {
+            chosen = Some(MenuAction::CreateBranch(main_uid, current_branch_id.is_some()));
+            ui.close();
+        }
+        if crate::right::menu_item_beside_checks(ui, tr("Save to version history…"), save_key) {
+            chosen = Some(MenuAction::SaveVersion);
+            ui.close();
+        }
+        if crate::right::menu_item_beside_checks(ui, tr("Show version history"), "") {
+            chosen = Some(MenuAction::ShowHistory);
+            ui.close();
+        }
+    });
+
+    match chosen {
+        Some(MenuAction::SwitchMain(uid)) => crate::windows::focus_doc(app, ui.ctx(), uid),
+        Some(MenuAction::OpenBranch(id)) => {
+            let open_uid = figcraft_engine::branches::tab_of(&app.session, main_uid, &id).and_then(|i| app.session.docs.get(i)).map(|d| d.uid);
+            if let Some(uid) = open_uid
+                && !app.shows(uid)
+            {
+                crate::windows::focus_doc(app, ui.ctx(), uid);
+            } else {
+                app.run("branch.open", json!({"id": id}));
+            }
+        }
+        Some(MenuAction::Review) => crate::branch_ui::open(app, None),
+        Some(MenuAction::Archive) => {
+            if app.run("branch.archive", json!({})).is_some() {
+                app.toast(tr("Branch archived"));
+            }
+        }
+        Some(MenuAction::CreateBranch(uid, from_branch)) => {
+            if from_branch {
+                crate::windows::focus_doc(app, ui.ctx(), uid);
+            }
+            crate::versions::start_branch(app);
+        }
+        Some(MenuAction::SaveVersion) => crate::versions::start_save(app),
+        Some(MenuAction::ShowHistory) => {
+            app.run("file.versionHistory", json!({}));
+        }
+        None => {}
     }
 }
 
