@@ -614,6 +614,8 @@ pub struct UiState {
     pub style_picker: Option<style_picker::Picker>,
     /// The style picker's popover while it is open (its place survives a drag).
     pub style_picker_popover: Option<popover::Popover>,
+    /// The Edit property window of a component set's variant property, while it is open.
+    pub prop_edit: Option<component_panel::PropEdit>,
     /// The style picker shows colour styles as a grid of swatches.
     pub style_grid: bool,
     /// Style folders closed in the style picker.
@@ -786,6 +788,7 @@ impl Default for UiState {
             color_profile: None,
             style_picker: None,
             style_picker_popover: None,
+            prop_edit: None,
             style_grid: false,
             style_folds: BTreeSet::new(),
             text_preview: None,

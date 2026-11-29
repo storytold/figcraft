@@ -3,7 +3,8 @@
 //! - An instance: its main component (with a swap menu), variant dropdowns, property values,
 //!   the selected layer's overrides, and Reset / Detach / Go to main / Push changes.
 //! - A component or component set: its properties (add, rename, default, delete), Add variant
-//!   (a lone main component becomes a set) and, for a set, the variant property matrix.
+//!   (a lone main component becomes a set) and, for a set, a row per variant property whose Edit
+//!   property window sets its default and renames and adds its values.
 //! - Several main components: Combine as variants.
 //! - A layer inside a component: bind its visibility / text / instance to a property, or make a
 //!   frame a slot.
@@ -211,14 +212,14 @@ fn slot_fill(app: &mut FigApp, ui: &mut Ui, doc: &Document, slot: NodeId, prefer
     });
 }
 
-/// The indent of a variant property's value lines (under its icon).
+/// The indent of a variant property's values line (under its name).
 const INDENT: f32 = 22.0;
-/// A variant value field.
-const VALUE_W: f32 = 62.0;
 /// The + and − buttons.
 const BUTTON: f32 = 22.0;
-/// A variant property's default dropdown.
-const DEFAULT_W: f32 = 70.0;
+/// A variant property's name field at most (its buttons take the rest of the row).
+const NAME_W: f32 = 150.0;
+/// The Edit property window.
+const EDIT_W: f32 = 240.0;
 /// A shared property's default (a text field, a dropdown; a checkbox takes less).
 const SHARED_W: f32 = 84.0;
 
@@ -305,62 +306,45 @@ fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
     if is_set && !variant_conflicts(doc, owner).is_empty() {
         widgets::note(ui, tr("Some variants have the same property values: give each one a unique combination"), t.warning);
     }
-    let defaults = if is_set {
-        default_variant(doc, owner).and_then(|d| doc.node(d)).map(|n| variant_props(&n.name)).unwrap_or_default()
-    } else {
-        Default::default()
-    };
-    // Variant properties: name, values (the matrix), add value, delete. Dragged by their left
-    // margin to reorder them (only among themselves: the shared ones keep the engine's order).
+    // Variant properties, one row each: the name (renamed in place), the values, a button that
+    // opens Edit property (the default and the values) and delete. Dragged by their left margin to
+    // reorder them (only among themselves: the shared ones keep the engine's order).
     let mut drag = ListDrag::in_order(ui, ("variant_props", owner));
-    // As many value fields to a line as the panel fits (2 at its narrowest), with the + after them.
-    let inner = ui.available_width() - widgets::PAD - widgets::PAD_RIGHT;
-    let per_line = (((inner - INDENT - BUTTON - widgets::GUTTER) / (VALUE_W + widgets::GUTTER)).floor() as usize).max(1);
     for (i, (k, vals)) in variants.iter().enumerate() {
+        let editing = app.ui.prop_edit.as_ref().is_some_and(|e| e.owner == owner && e.name == *k);
         let header = row_rect(ui, 32.0, |ui| {
             let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
             icons::paint(ui.painter(), ir, Icon::ComponentSet, COMPONENT);
-            // The name gives way first, so the default and the delete button stay in view.
-            let name_w = name_width(ui, DEFAULT_W, 110.0);
+            // The name gives way first, so the buttons stay in view.
+            let name_w = name_width(ui, BUTTON, NAME_W);
             if let Some(nn) = widgets::text_field(ui, Id::unique(("vprop_name", owner, k.as_str())), k, name_w, tr("Name")) {
-                app.run("component.editProperty", json!({"id": owner, "name": k, "newName": nn}));
+                rename_property(app, owner, k, &nn);
             }
-            let def = defaults.get(k).or(vals.first()).cloned().unwrap_or_default();
-            let resp = widgets::dropdown(ui, &def, DEFAULT_W, None).on_hover_text(tr("Default value (the top-left variant)"));
-            menu_popup(&resp).show(|ui| {
-                for v in vals {
-                    if menu_item(ui, v, "") {
-                        app.run("component.editProperty", json!({"id": owner, "name": k, "default": v}));
-                        ui.close();
-                    }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icons::button(ui, Icon::Minus, BUTTON, false, tr("Delete property")).clicked() {
+                    app.run("component.deleteProperty", json!({"id": owner, "name": k}));
+                }
+                let edit = icons::button(ui, Icon::Adjust, BUTTON, editing, tr("Edit property"));
+                if edit.clicked() {
+                    app.ui.prop_edit = (!editing).then(|| PropEdit::new(owner, k, edit.rect));
+                } else if editing && let Some(e) = app.ui.prop_edit.as_mut() {
+                    // The window closes on a press outside it, except on the button that toggles it.
+                    e.button = edit.rect;
                 }
             });
-            if icons::button(ui, Icon::Minus, BUTTON, false, tr("Delete property")).clicked() {
-                app.run("component.deleteProperty", json!({"id": owner, "name": k}));
+        });
+        // Its values on a line under the name, as text: they are edited in the window.
+        row(ui, 18.0, |ui| {
+            ui.add_space(INDENT);
+            let values = vals.join(", ");
+            let w = (ui.available_width() - widgets::PAD_RIGHT).max(0.0);
+            let (r, resp) = ui.allocate_exact_size(vec2(w, 16.0), Sense::hover());
+            let shown = widgets::elide(ui, &values, w);
+            ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, &shown, crate::theme::regular(11.0), t.text_secondary);
+            if shown != values {
+                resp.on_hover_text(&values);
             }
         });
-        // Values: rename inline; "+" adds a variant with a new value.
-        let mut vi = 0;
-        while vi < vals.len() {
-            let chunk: Vec<String> = vals.iter().skip(vi).take(per_line).cloned().collect();
-            let last = vi + chunk.len() >= vals.len();
-            row(ui, 30.0, |ui| {
-                ui.add_space(INDENT);
-                for v in &chunk {
-                    let field = widgets::text_field(ui, Id::unique(("vprop_val", owner, k.as_str(), v.as_str())), v, VALUE_W, "");
-                    if let Some(nv) = field
-                        && nv != *v
-                    {
-                        app.run("component.editProperty", json!({"id": owner, "name": k, "value": v, "newValue": nv}));
-                    }
-                }
-                if last && icons::button(ui, Icon::Plus, BUTTON, false, tr("Add variant with a new value")).clicked() {
-                    let nv = (vals.len() + 1..).map(|n| format!("Value {n}")).find(|n| !vals.contains(n)).unwrap_or_default();
-                    app.run("component.addVariant", json!({"id": owner, "property": k, "value": nv}));
-                }
-            });
-            vi += chunk.len().max(1);
-        }
         drag.row(ui, i, header, header.with_max_y(ui.cursor().min.y.max(header.max.y)), || k.clone());
     }
     if let Some((from, to)) = drag.finish(ui)
@@ -447,6 +431,120 @@ fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
                 app.run("component.addVariant", json!({"id": owner}));
             }
         });
+    }
+}
+
+/// The Edit property window of one variant property (#2345): its default and its values, opened
+/// from the property's row beside the Design panel.
+pub struct PropEdit {
+    pub owner: NodeId,
+    pub name: String,
+    /// The row's button that opened it: the window opens level with it, and a press on it toggles
+    /// the window instead of closing it.
+    button: egui::Rect,
+    pop: crate::popover::Popover,
+}
+
+impl PropEdit {
+    fn new(owner: NodeId, name: &str, button: egui::Rect) -> Self {
+        let pop = crate::popover::Popover::new(("prop_edit", owner), tr("Edit property")).width(EDIT_W);
+        PropEdit { owner, name: name.to_string(), button, pop }
+    }
+}
+
+/// Renames property `name` of `owner`; the Edit property window follows a renamed property.
+fn rename_property(app: &mut FigApp, owner: NodeId, name: &str, new_name: &str) {
+    if app.run("component.editProperty", json!({"id": owner, "name": name, "newName": new_name})).is_some()
+        && let Some(e) = app.ui.prop_edit.as_mut().filter(|e| e.owner == owner && e.name == name)
+    {
+        e.name = new_name.trim().to_string();
+    }
+}
+
+/// What the Edit property window asked for this frame.
+enum PropAct {
+    Rename(String),
+    Default(String),
+    RenameValue(String, String),
+    AddValue,
+}
+
+/// The Edit property window (call once per frame): the property's name, its default and its
+/// values, each renamed in place, and a button that adds a variant with a new value. It closes when
+/// its set is no longer the selection or the property is gone.
+pub fn prop_edit_window(app: &mut FigApp, ctx: &egui::Context) {
+    let Some(mut e) = app.ui.prop_edit.take() else { return };
+    let Ok(doc) = app.session.ds().map(|d| d.doc.clone()) else { return };
+    if app.session.selection() != [e.owner] {
+        return;
+    }
+    let Some(vals) = variant_options(&doc, e.owner).into_iter().find(|(k, _)| *k == e.name).map(|(_, v)| v) else { return };
+    let default = default_variant(&doc, e.owner).and_then(|d| doc.node(d)).and_then(|n| variant_props(&n.name).get(&e.name).cloned());
+    let default = default.or_else(|| vals.first().cloned()).unwrap_or_default();
+    let t = Tokens::get(ctx);
+    let screen = ctx.content_rect();
+    // Beside the Design panel, level with the row's button.
+    let panel = if app.ui.mirrored {
+        app.ui.right_panel_rect.map_or_else(|| egui::Rangef::new(screen.min.x, screen.min.x + app.ui.right_width), |r| r.x_range())
+    } else {
+        egui::Rangef::new(screen.max.x - app.ui.right_width, screen.max.x)
+    };
+    let x = crate::popover::beside_panel(panel, EDIT_W, 8.0, app.ui.mirrored);
+    let (owner, name) = (e.owner, e.name.clone());
+    let mut act = None;
+    let held = [e.button];
+    let hold = crate::popover::Hold { rects: &held, escape: crate::a11y::field_focused(ctx) };
+    let closed = e.pop.show(ctx, crate::popover::Open::At(egui::pos2(x, e.button.min.y - 8.0)), hold, |ui| {
+        let w = ui.available_width();
+        widgets::label(ui, tr("Name"), t.text_secondary);
+        if let Some(nn) = widgets::text_field(ui, Id::unique(("prop_edit_name", owner, name.as_str())), &name, w, tr("Name")) {
+            act = Some(PropAct::Rename(nn));
+        }
+        ui.add_space(4.0);
+        widgets::label(ui, tr("Default value (the top-left variant)"), t.text_secondary);
+        let resp = widgets::dropdown(ui, &default, w, None);
+        crate::a11y::combo(&resp, tr("Default value (the top-left variant)"), &default, crate::a11y::menu_open(&resp));
+        menu_popup(&resp).width(w).show(|ui| {
+            for v in &vals {
+                if menu_item(ui, v, "") {
+                    act = Some(PropAct::Default(v.clone()));
+                    ui.close();
+                }
+            }
+        });
+        ui.add_space(4.0);
+        widgets::label(ui, tr("Values"), t.text_secondary);
+        for v in &vals {
+            if let Some(nv) = widgets::text_field(ui, Id::unique(("prop_edit_value", owner, name.as_str(), v.as_str())), v, w, tr("Value"))
+                && nv != *v
+            {
+                act = Some(PropAct::RenameValue(v.clone(), nv));
+            }
+        }
+        ui.add_space(4.0);
+        if widgets::button(ui, tr("Add variant with a new value"), false, true).clicked() {
+            act = Some(PropAct::AddValue);
+        }
+    });
+    if !closed {
+        app.ui.prop_edit = Some(e);
+    }
+    match act {
+        Some(PropAct::Rename(nn)) => rename_property(app, owner, &name, &nn),
+        Some(PropAct::Default(v)) => {
+            app.run("component.editProperty", json!({"id": owner, "name": name, "default": v}));
+        }
+        Some(PropAct::RenameValue(v, nv)) => {
+            app.run("component.editProperty", json!({"id": owner, "name": name, "value": v, "newValue": nv}));
+        }
+        Some(PropAct::AddValue) => {
+            let nv = (vals.len() + 1..).map(|n| format!("Value {n}")).find(|n| !vals.contains(n)).unwrap_or_default();
+            // The new variant is selected; the window edits the set, so the set stays selected.
+            if app.run("component.addVariant", json!({"id": owner, "property": name, "value": nv})).is_some() {
+                app.run("select.set", json!({"ids": [owner]}));
+            }
+        }
+        None => {}
     }
 }
 
