@@ -317,6 +317,9 @@ pub fn set_value_default(doc: &mut Document, comps: &[NodeId], name: &str, value
                 ("mainComponent", v) => {
                     let main = crate::params::id_of(v).ok_or_else(|| format!("`{name}` takes a component id"))?;
                     crate::cmd::component::swap_instance(doc, d, main)?;
+                    // Its layers become the new component's (a swap made here isn't seen by the
+                    // pass that rebuilds edited instances).
+                    super::sync_instance(doc, d);
                 }
                 (_, Value::String(text)) => {
                     if let Some(NodeKind::Text(t)) = doc.node_mut(d).map(|n| &mut n.kind) {

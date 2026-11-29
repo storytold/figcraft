@@ -931,3 +931,28 @@ fn a_text_default_with_crlf_is_stored_as_the_layers_hold_it() {
     ex(&mut s, "component.editProperty", json!({"id": c, "name": "Title", "default": "C"}));
     assert_eq!(chars(&s, title), "C");
 }
+
+#[test]
+fn a_second_bound_instance_shows_the_new_icons_layers() {
+    // #2179 review: the other bound instance of a lone main, swapped to follow an edited one,
+    // shows the new icon's layers, not the old one's, and copies of the main do too.
+    let mut s = Session::new();
+    let marked = |s: &mut Session, x: f64, name: &str| {
+        let f = idv(&ex(s, "frame.create", json!({"x": x, "y": 300, "width": 16, "height": 16, "name": name})));
+        ex(s, "shape.rectangle", json!({"x": x, "y": 300, "width": 8, "height": 8, "parent": f, "props": {"name": format!("{name} mark")}}));
+        idv(&ex(s, "component.create", json!({"ids": [f]})))
+    };
+    let (a, b) = (marked(&mut s, 0.0, "IconA"), marked(&mut s, 40.0, "IconB"));
+    let (c, _bg, _title, _dot) = card(&mut s);
+    let first = idv(&ex(&mut s, "instance.create", json!({"component": a, "parent": c, "x": 10, "y": 60})));
+    let second = idv(&ex(&mut s, "instance.create", json!({"component": a, "parent": c, "x": 40, "y": 60})));
+    ex(&mut s, "component.addProperty", json!({"id": c, "name": "Icon", "type": "instanceSwap", "layer": first}));
+    ex(&mut s, "component.bindProperty", json!({"layer": second, "property": "Icon"}));
+    ex(&mut s, "instance.swap", json!({"ids": [first], "component": b}));
+    assert_eq!(shows(&s, second), Some(b), "the other bound instance follows");
+    let names = |s: &Session, id: NodeId| kids(s, id).iter().map(|k| node(s, *k).name).collect::<Vec<_>>();
+    assert_eq!(names(&s, second), ["IconB mark"], "with the new icon's layers");
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": c, "x": 300, "y": 0})));
+    assert_eq!(names(&s, copy_of(&s, i, second)), ["IconB mark"]);
+    healthy(&s);
+}
