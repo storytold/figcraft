@@ -69,6 +69,7 @@ fn turn(shape: &mut Shape, rot: Rot2, angle: f32, pivot: Pos2) {
         // rather than approximating the samples as points.
         Shape::Band(_) => {}
         Shape::Vec(v) => v.iter_mut().for_each(|s| turn(s, rot, angle, pivot)),
+        Shape::PaintChunk(chunk) => std::sync::Arc::make_mut(chunk).iter_mut().for_each(|c| turn(&mut c.shape, rot, angle, pivot)),
         Shape::Circle(c) => at(&mut c.center),
         Shape::Ellipse(e) => {
             at(&mut e.center);
