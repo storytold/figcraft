@@ -47,3 +47,22 @@ fn a_layer_not_connected_in_raw_is_html() {
     assert_eq!(code(&mut s, f, "raw"), code(&mut s, f, "html"));
     assert_eq!(ex(&mut s, "inspect.code", json!({"id": f, "language": "raw"}))["connected"], false);
 }
+
+#[test]
+fn a_swapped_in_component_connected_in_raw_is_written_by_its_name() {
+    let mut s = Session::new();
+    let icon = |s: &mut Session, name: &str, x: i32| {
+        let f = idv(&ex(s, "frame.create", json!({"x": x, "y": 0, "width": 24, "height": 24, "name": name})));
+        idv(&ex(s, "component.create", json!({"ids": [f]})))
+    };
+    let (heart, star) = (icon(&mut s, "Heart", 0), icon(&mut s, "Star", 40));
+    ex(&mut s, "codeConnect.set", json!({"id": star, "language": "raw", "name": "star_icon", "template": "<x-star />"}));
+    let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 100, "width": 120, "height": 40, "name": "Button"})));
+    let nested = idv(&ex(&mut s, "instance.create", json!({"component": heart, "x": 8, "y": 108, "parent": f})));
+    let button = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
+    ex(&mut s, "component.addProperty", json!({"id": button, "name": "Icon", "type": "instanceSwap", "default": heart, "layer": nested}));
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": button, "x": 0, "y": 300})));
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"Icon": star}}));
+    ex(&mut s, "codeConnect.set", json!({"id": button, "language": "raw", "name": "button", "template": "<x-button icon=\"{Icon}\" />"}));
+    assert_eq!(code(&mut s, i, "raw"), "<x-button icon=\"star_icon\" />\n");
+}
