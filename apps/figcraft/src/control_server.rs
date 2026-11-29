@@ -291,8 +291,27 @@ enum Line<'a> {
 /// Read a line of at most [`MAX_LINE`] bytes plus its newline into `line`, taking its bytes from
 /// `budget` as they arrive.
 fn read_line<'a>(reader: &mut impl BufRead, line: &mut Vec<u8>, budget: &'a AtomicUsize) -> std::io::Result<Line<'a>> {
+    read_line_by(reader, line, budget, None)
+}
+
+/// [`read_line`], ending at `deadline` (an instant, and the socket whose read timeout counts down
+/// to it) however the line arrives: a client trickling bytes can't stretch it past the deadline.
+fn read_line_by<'a>(
+    reader: &mut impl BufRead,
+    line: &mut Vec<u8>,
+    budget: &'a AtomicUsize,
+    deadline: Option<(Instant, &TcpStream)>,
+) -> std::io::Result<Line<'a>> {
     let mut held = Held { budget, bytes: 0 };
     loop {
+        // Data already buffered is returned without a read; the timeout only bounds the next one.
+        if let Some((at, socket)) = deadline {
+            let left = at.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the token wait ended"));
+            }
+            socket.set_read_timeout(Some(left))?;
+        }
         let buf = reader.fill_buf()?;
         if buf.is_empty() {
             return Ok(if line.is_empty() { Line::End } else { Line::Read(held) });
@@ -347,6 +366,8 @@ fn serve_with_events(
     timeout: Duration,
 ) -> std::io::Result<()> {
     let mut shown = token.is_none();
+    // The token wait is one deadline for the whole first line, however it arrives.
+    let token_by = Instant::now() + timeout.min(TOKEN_WAIT);
     out.set_read_timeout(Some(if shown { timeout } else { timeout.min(TOKEN_WAIT) }))?;
     out.set_write_timeout(Some(timeout))?;
     let mut reader = BufReader::new(out.try_clone()?);
@@ -355,7 +376,8 @@ fn serve_with_events(
         set_idle(Some(Instant::now()));
         // A new buffer each time: an idle connection keeps no large line's capacity.
         let mut line = Vec::new();
-        let _held = match read_line(&mut reader, &mut line, budget)? {
+        let deadline = (!shown).then_some((token_by, &out));
+        let _held = match read_line_by(&mut reader, &mut line, budget, deadline)? {
             Line::End => break,
             Line::Read(held) => held,
             Line::Busy => {

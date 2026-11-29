@@ -721,3 +721,26 @@ fn nothing_is_queued_once_the_server_has_stopped() {
     assert!(q.lock().unwrap().is_empty(), "nothing queued after the stop");
     assert!(waiting.lock().unwrap().gates.is_empty());
 }
+
+// The token wait is one deadline for the whole first line: a client sending a byte at a time,
+// never a newline, can't hold its connection open past it.
+#[test]
+fn a_trickled_first_line_ends_at_the_token_wait() {
+    let (client, server) = pair();
+    let started = Instant::now();
+    let worker = std::thread::spawn(move || serve_with_token(server, "secret-token", queue(), context(), Duration::from_secs(60)));
+    let mut writer = client.try_clone().unwrap();
+    let trickle = std::thread::spawn(move || {
+        for _ in 0..40 {
+            if writer.write_all(b"{").is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let _ = worker.join().unwrap();
+    let took = started.elapsed();
+    assert!(took < TOKEN_WAIT * 4, "ended near the token wait ({TOKEN_WAIT:?}), not after the trickle: {took:?}");
+    drop(client);
+    let _ = trickle.join();
+}

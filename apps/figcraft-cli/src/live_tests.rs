@@ -137,3 +137,17 @@ fn a_headless_session_is_confined_to_its_folders() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&outside);
 }
+
+// #2740: a connection file a crashed app left behind (nothing listens on its port any more) is not
+// used: the call doesn't go there, and runs without a window in the command's folders.
+#[test]
+fn a_stale_connection_file_is_not_used() {
+    let dir = folder("stale");
+    let gone = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+    publish(&dir, gone, "the-token");
+    let mut backend = LiveBackend::new(options(&dir, false));
+    let reply = backend.call("engine.commands", json!({})).unwrap();
+    assert_ne!(reply.get("from"), Some(&json!("window")), "{reply}");
+    assert!(!backend.has_ui(), "no window behind a stale file");
+    let _ = std::fs::remove_dir_all(&dir);
+}
