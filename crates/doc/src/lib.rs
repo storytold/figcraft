@@ -1392,6 +1392,8 @@ mod shared_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod text_style_follow_tests;
+#[cfg(test)]
 mod vector_radius_tests;
 #[cfg(test)]
 mod vector_regions_tests;

@@ -264,10 +264,16 @@ pub fn chip(app: &mut FigApp, ui: &mut Ui, doc: &Document, ids: &[NodeId], slot:
         _ => return,
     };
     // The targeted chars' local changes on top of their text style.
-    let changes = match (&linked, ids.first()) {
-        (Some(_), Some(first)) if slot == StyleSlot::Text => {
+    let changes = match &linked {
+        Some(_) if slot == StyleSlot::Text => {
+            // Each layer's chars against the style as that layer's modes show it.
             let range = figcraft_engine::textedit::selected_range(&app.session);
-            figcraft_engine::style_vars::text_style_changes(doc, *first, &crate::typography::target_styles(doc, ids, range)).len()
+            let mut all = std::collections::BTreeSet::new();
+            for id in ids {
+                let own = crate::typography::target_styles(doc, std::slice::from_ref(id), range);
+                all.extend(figcraft_engine::style_vars::text_style_changes(doc, *id, &own));
+            }
+            all.len()
         }
         _ => 0,
     };

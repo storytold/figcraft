@@ -213,9 +213,11 @@ fn node_json_in(doc: &Document, id: NodeId, depth: usize, options: &InspectOptio
         NodeKind::Text(t) => {
             text_props(t, o, options);
             // What linked chars set unlike their text styles (their local changes), by field.
-            let changes = crate::style_vars::text_style_changes(doc, n.id, t.spans().into_iter().map(|(_, _, s)| s));
-            if !changes.is_empty() {
-                insert_prop(o, options, "textStyleChanges", || json!(changes));
+            if options.includes("textStyleChanges") {
+                let changes = crate::style_vars::text_style_changes(doc, n.id, t.spans().into_iter().map(|(_, _, s)| s));
+                if !changes.is_empty() {
+                    o.insert("textStyleChanges".into(), json!(changes));
+                }
             }
         }
         _ => kind_props(doc, n, o, options),
