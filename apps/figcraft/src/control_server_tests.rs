@@ -637,6 +637,21 @@ fn a_silent_connection_ends_at_the_token_wait() {
     drop(client);
 }
 
+// The server's own connection closes at the token wait too, though no other connection arrives to
+// reap its worker: the client sees the end.
+#[test]
+fn a_silent_client_is_disconnected_at_the_token_wait() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let running = serve_listener(listener, "secret-token".into(), None, queue(), context(), Arc::new(EventLog::default())).unwrap();
+    let mut client = TcpStream::connect(std::net::SocketAddr::from(([127, 0, 0, 1], running.port()))).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let started = Instant::now();
+    let read = client.read(&mut [0u8; 16]);
+    assert!(matches!(read, Ok(0)) || read.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset), "{read:?}");
+    assert!(started.elapsed() < Duration::from_secs(10), "closed at the token wait, not held open");
+    running.stop();
+}
+
 // Stopping the server closes its listener: nothing connects afterwards.
 #[test]
 fn a_stopped_server_accepts_nothing() {

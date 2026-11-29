@@ -254,7 +254,13 @@ fn spawn_connection(
     let idle: Idle = Arc::new(Mutex::new(Some(Instant::now())));
     let (budget, mine, token, roots, waiting) = (budget.clone(), idle.clone(), gates.token.clone(), gates.roots.cloned(), gates.waiting.clone());
     match std::thread::Builder::new().name("figcraft-control-conn".into()).spawn(move || {
+        let close = stream.try_clone();
         let _ = serve_with_events(stream, Some(&token), roots, Some(&waiting), queue, ctx, events, &budget, &mine, timeout);
+        // The worker keeps a handle on the socket until the next connection reaps it: close it now,
+        // so a connection that ended (a silent one at the token wait) ends for its client too.
+        if let Ok(close) = close {
+            let _ = close.shutdown(Shutdown::Both);
+        }
     }) {
         Ok(thread) => workers.push(Worker { thread, stream: handle, idle }),
         Err(e) => log::error!("control connection thread: {e}"),
