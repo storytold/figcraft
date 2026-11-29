@@ -153,8 +153,9 @@ fn trimmed(
     if !touches.contains(&true) {
         return others.clone();
     }
-    // As far as a cap or a mitre reaches from the point.
-    let reach = w * props.miter_limit.clamp(2.0, 16.0) / 2.0;
+    // As far as a cap or a mitre reaches from the point, at the widest the stroke gets (a width
+    // profile or a brush makes it wider than its weight).
+    let reach = props.max_weight().max(w) * props.miter_limit.clamp(2.0, 16.0) / 2.0;
     let mut around = BezPath::new();
     let mut seen = vec![false; net.vertices.len()];
     for (s, _) in net.segments.iter().zip(&touches).filter(|(_, t)| **t) {
@@ -215,22 +216,39 @@ pub(crate) struct Rows {
 }
 
 impl Rows {
-    /// The rows for `asks` points, or `None` when they would look at more than [`MAX_LOOKS`]
-    /// segments between them. The rows hold eight times the fill's segments at most: there are
-    /// fewer rows where segments are tall and would be in many of them.
+    /// The rows for `asks` points, or `None` when they could look at more than [`MAX_LOOKS`]
+    /// segments between them (were all of them in the fullest row). The rows hold eight times the
+    /// fill's segments at most: there are fewer rows where segments are tall and would be in many
+    /// of them.
     pub(crate) fn new(fill: &BezPath, asks: usize) -> Option<Self> {
         let bounds = fill.bounding_box();
         let spans: Vec<(f64, f64)> = fill.segments().map(|s| s.bounding_box()).map(|b| (b.y0, b.y1)).collect();
         let mut count = (spans.len() as f64).sqrt().ceil().clamp(1.0, 4096.0) as usize;
-        let (height, held) = loop {
+        let height = loop {
             let height = bounds.height() / count as f64;
             let held: usize = spans.iter().map(|(a, z)| row(bounds.y0, height, count, *z) - row(bounds.y0, height, count, *a) + 1).sum();
             if held <= spans.len().saturating_mul(8) || count == 1 {
-                break (height, held);
+                break height;
             }
             count /= 2;
         };
-        if (held / count).saturating_mul(asks) > MAX_LOOKS {
+        // The most segments a row holds: one more from a segment's first row, one fewer after its last.
+        let mut steps = vec![0isize; count + 1];
+        for (a, z) in &spans {
+            if let Some(s) = steps.get_mut(row(bounds.y0, height, count, *a)) {
+                *s += 1;
+            }
+            if let Some(s) = steps.get_mut(row(bounds.y0, height, count, *z) + 1) {
+                *s -= 1;
+            }
+        }
+        let (mut in_row, mut fullest) = (0isize, 0isize);
+        for step in &steps {
+            in_row += step;
+            fullest = fullest.max(in_row);
+        }
+        let fullest = fullest.max(0).unsigned_abs();
+        if fullest.saturating_mul(asks) > MAX_LOOKS {
             return None;
         }
         let mut rows = vec![BezPath::new(); count];

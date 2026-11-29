@@ -236,8 +236,35 @@ fn shapes_level_with_one_another_by_the_thousand_are_placed_by_their_loops() {
     // All of them outline by their loops: the plain clip aligns them.
     let props = StrokeProps { weight: 4.0, align: StrokeAlign::Inside, ..Default::default() };
     assert!(crate::loose::outline(&net, &props, StrokeAlign::Inside).is_none());
+    // One tall shape beside them makes many rows, and all the squares are still in the first.
+    let mut beside = squares.clone();
+    beside.push((-100.0, 0.0, 10.0, 100_000.0));
+    let net = rectangles(&beside);
+    assert!(crate::loose::Rows::new(&net.fill_path(), net.segments.len() * 2).is_none());
     // A few hundred get their rows, each square's sides in its own.
     let grid: Vec<(f64, f64, f64, f64)> = (0..400).map(|i| (f64::from(i % 20) * 20.0, f64::from(i / 20) * 20.0, 10.0, 10.0)).collect();
     let net = rectangles(&grid);
     assert!(crate::loose::Rows::new(&net.fill_path(), net.segments.len() * 2).is_some());
+}
+
+#[test]
+fn a_wide_line_ending_on_the_outline_does_not_show_past_it() {
+    // A branch from a point on the left edge, ten times its weight wide with square ends: its
+    // end reaches 20 units past the edge.
+    let mut net = square_with(&[(0.0, 50.0), (40.0, 50.0)], &[(4, 5)]);
+    net.segments[3] = Segment::line(3, 4);
+    net.segments.push(Segment::line(4, 0));
+    net.regions[0].loops = vec![vec![0, 1, 2, 3, 5]];
+    let wide = figcraft_doc::WidthProfile { points: [0.0, 1.0].iter().map(|t| figcraft_doc::WidthPoint { t: *t, scale: 10.0, bias: 0.0 }).collect() };
+    let props = StrokeProps {
+        weight: 4.0,
+        align: StrokeAlign::Inside,
+        cap_start: figcraft_doc::StrokeCap::Square,
+        cap_end: figcraft_doc::StrokeCap::Square,
+        width_profile: Some(wide),
+        ..Default::default()
+    };
+    let area = crate::stroke_outline_of(&net.stroke_path(), &props, true, Some(&net));
+    assert!(!painted(&area, -10.0, 50.0), "past the outline");
+    assert!(painted(&area, 20.0, 60.0), "the branch, 40 wide");
 }
