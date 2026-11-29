@@ -287,6 +287,15 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   sixteenth of the pixels first, then refined. With no measure to go by (the first render, another
   page, a zoom after quick renders), a watchdog thread previews any such render still running
   after 12 ms (desktop only; the browser renders inline).
+- **Landed (2026-11-29):** an edit inside a layer whose shadows are cast from its outline redraws
+  the edited layer only, and such a layer needs no layer of its own (#2734). An ancestor with a
+  visible effect added its whole painted area to what an edit redraws; close up that is the view,
+  so every frame of a drag inside a card with a drop shadow was a full render. A shadow cast from
+  the outline doesn't change with what the children paint, so such an ancestor adds nothing; and
+  when shadows are its only effect, they go onto the pixmap and the layer over them, without the
+  copy of the view it drew into (nor the shadows, where its own filled box takes in the pixmap).
+  `zoomed_card_timings` (release, one thread, 4112 × 2292): a frame after an edit 113 → 19 ms
+  (full → partial), 8 bands 116 → 80 ms, the slowest band 15 → 11 ms.
 - **Landed (2026-11-24):** the browser's canvas uploads only what an edit changed of its image.
   Every finished render was converted to a texture image and uploaded whole: after an edit that
   redrew a part of the view, all of the view and its margin again, every frame of a drag (37 MB
@@ -327,7 +336,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   card in the browser (0.18.1, 4112 × 2292 device pixels). `zoomed_card_timings` (release, one
   thread, that view): 8 bands 4,576 → 152 ms, the slowest band 598 → 21 ms. Layers that aren't
   their outline (see-through fills, groups, children past the box, layer blurs) cast from their
-  pixels as before, and are as slow close up; an edit inside the card still redraws all of it.
+  pixels as before, and are as slow close up.
 - **Landed (2026-10-29):** the browser draws a zoom's full render a band at a time (`Retained::begin`,
   `Steps`; at least a band a frame and at most eight bands, so a frame draws a part of the render
   where it drew the whole of it: 0.7–1.4 s where the render took 3.7–4.0 s in the measurement of

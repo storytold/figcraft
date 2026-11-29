@@ -116,6 +116,20 @@ fn a_layer_with_a_shadow_holds_no_more_than_the_view() {
     assert!(peak <= view_bytes * 6, "{} MB held for a view of {} MB", peak >> 20, view_bytes >> 20);
 }
 
+/// A layer whose only effect is a shadow cast from its outline needs no layer of its own: the
+/// shadow goes onto the pixmap and the layer is drawn over it. (It held a copy of the view.) A
+/// faded card still needs one: its shadow and its children fade together.
+#[test]
+fn a_layer_with_only_an_outline_shadow_holds_no_layer() {
+    let v = close_up(&card(true), 1200, 800);
+    let view_bytes = u64::from(v.width) * u64::from(v.height) * 4;
+    let held = |c: &Card| crate::layer_budget::within(crate::layer_budget::BUDGET, || render_view_single(&c.doc, c.page, &v, &Options::default())).1;
+    assert_eq!(held(&card(true)), held(&card(false)), "the shadow costs no layer");
+    let mut faded = card(true);
+    faded.doc.get_mut(faded.card).unwrap().opacity = 0.5;
+    assert!(held(&faded) >= held(&card(false)) + view_bytes, "a faded card has a layer");
+}
+
 #[test]
 fn layers_that_are_not_their_outline_cast_from_their_pixels() {
     let caster = |f: fn(&mut Card) -> NodeId| {
