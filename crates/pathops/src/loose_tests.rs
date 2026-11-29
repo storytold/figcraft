@@ -188,11 +188,54 @@ fn the_rows_give_the_fills_own_winding_numbers() {
     let mut fill = figcraft_geom::kurbo::Circle::new((40.0, 40.0), 35.0).to_path(0.1);
     fill.extend(figcraft_geom::kurbo::Circle::new((40.0, 40.0), 12.0).to_path(0.1).reverse_subpaths());
     fill.extend(figcraft_geom::kurbo::Ellipse::new((130.0, 20.0), (30.0, 55.0), 0.4).to_path(0.1));
-    let rows = crate::loose::Rows::new(&fill);
+    let rows = crate::loose::Rows::new(&fill, 3000).unwrap();
     for i in 0..60 {
         for j in 0..50 {
             let p = Point::new(-10.0 + f64::from(i) * 3.37, -45.0 + f64::from(j) * 2.91);
             assert_eq!(rows.winding(p), fill.winding(p), "at {p:?}");
         }
     }
+}
+
+/// Rectangles `at` (x, y, width, height), all turning the same way, as one region's loops.
+fn rectangles(at: &[(f64, f64, f64, f64)]) -> VectorNetwork {
+    let (mut vertices, mut segments, mut loops) = (Vec::new(), Vec::new(), Vec::new());
+    for (x, y, w, h) in at {
+        let (v, s) = (vertices.len(), segments.len());
+        vertices.extend([(*x, *y), (x + w, *y), (x + w, y + h), (*x, y + h)].iter().map(|(x, y)| Vertex::new(*x, *y)));
+        segments.extend([(0, 1), (1, 2), (2, 3), (3, 0)].iter().map(|(a, b)| Segment::line(v + a, v + b)));
+        loops.push(vec![s, s + 1, s + 2, s + 3]);
+    }
+    VectorNetwork { vertices, segments, regions: vec![Region { loops, ..Default::default() }] }
+}
+
+#[test]
+fn thin_and_long_shapes_keep_their_aligned_strokes() {
+    // Long and far across with another above it, and thin beside a far one: neither the
+    // network's size nor an edge's length says how thick the shape beside the edge is.
+    let long = rectangles(&[(0.0, 0.0, 2_000_000.0, 10.0), (0.0, 100.0, 2_000_000.0, 10.0)]);
+    let thin = rectangles(&[(0.0, 0.0, 10.0, 0.004), (2000.0, 0.0, 10.0, 0.004)]);
+    for (net, weight, x) in [(&long, 4.0, 1_000_000.0), (&thin, 0.002, 5.0)] {
+        for align in [StrokeAlign::Inside, StrokeAlign::Outside] {
+            let props = StrokeProps { weight, align, ..Default::default() };
+            let area = crate::stroke_outline_of(&net.stroke_path(), &props, true, Some(net));
+            let (within, beyond) = (painted(&area, x, weight / 4.0), painted(&area, x, -weight / 4.0));
+            assert_eq!((within, beyond), (align == StrokeAlign::Inside, align == StrokeAlign::Outside), "{align:?}, weight {weight}");
+        }
+    }
+}
+
+#[test]
+fn shapes_level_with_one_another_by_the_thousand_are_placed_by_their_loops() {
+    // Every point would look at every side of every square: too many looks, and no rows.
+    let squares: Vec<(f64, f64, f64, f64)> = (0..4000).map(|i| (f64::from(i) * 20.0, 0.0, 10.0, 10.0)).collect();
+    let net = rectangles(&squares);
+    assert!(crate::loose::Rows::new(&net.fill_path(), net.segments.len() * 2).is_none());
+    // All of them outline by their loops: the plain clip aligns them.
+    let props = StrokeProps { weight: 4.0, align: StrokeAlign::Inside, ..Default::default() };
+    assert!(crate::loose::outline(&net, &props, StrokeAlign::Inside).is_none());
+    // A few hundred get their rows, each square's sides in its own.
+    let grid: Vec<(f64, f64, f64, f64)> = (0..400).map(|i| (f64::from(i % 20) * 20.0, f64::from(i / 20) * 20.0, 10.0, 10.0)).collect();
+    let net = rectangles(&grid);
+    assert!(crate::loose::Rows::new(&net.fill_path(), net.segments.len() * 2).is_some());
 }
