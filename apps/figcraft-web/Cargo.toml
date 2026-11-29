@@ -21,8 +21,8 @@ figcraft-collab-net = { workspace = true }
 figcraft-text = { workspace = true }
 # The host messages (storytold/craft-libs): one contract and one bridge for the web builds.
 # The page command API (storytold/craft-libs#413): the request plumbing behind window.figcraft.
-craft-web-api = { git = "https://github.com/storytold/craft-libs", rev = "27c2cbf821ccf3842f789484f0234460cfcd07a6", version = "0.1.0" }
-craft-web-host = { git = "https://github.com/storytold/craft-libs", rev = "27c2cbf821ccf3842f789484f0234460cfcd07a6", version = "0.1.0" }
+craft-web-api = { git = "https://github.com/storytold/craft-libs", rev = "379a2b30e7d1053e40f20a67cab4cbbf18ce4fc6", version = "0.1.0" }
+craft-web-host = { git = "https://github.com/storytold/craft-libs", rev = "379a2b30e7d1053e40f20a67cab4cbbf18ce4fc6", version = "0.1.0" }
 base64 = { workspace = true }
 egui = { workspace = true }
 log = { workspace = true }
