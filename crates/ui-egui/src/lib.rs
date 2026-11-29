@@ -28,6 +28,7 @@ pub mod i18n;
 pub mod icons;
 pub mod live;
 pub mod menus;
+mod packed;
 pub mod pending_open;
 pub mod popover;
 pub mod present;
@@ -40,6 +41,8 @@ pub mod widgets;
 pub mod windows;
 
 #[cfg(test)]
+mod agent_roots_tests;
+#[cfg(test)]
 mod board_connect_tests;
 #[cfg(test)]
 mod board_line_tests;
@@ -47,6 +50,8 @@ mod board_line_tests;
 mod board_picker_tests;
 #[cfg(test)]
 mod board_ui_tests;
+#[cfg(test)]
+mod code_connect_panel_tests;
 #[cfg(test)]
 mod theme_startup_tests;
 
@@ -248,6 +253,8 @@ mod popover_tests;
 #[cfg(test)]
 mod popup_width_tests;
 #[cfg(test)]
+mod present_copy_link_tests;
+#[cfg(test)]
 mod present_links_tests;
 #[cfg(test)]
 mod present_tab_tests;
@@ -278,6 +285,8 @@ mod sampled_color_tests;
 mod save_as_tests;
 #[cfg(test)]
 mod select_all_tests;
+#[cfg(test)]
+mod selection_colors_picker_tests;
 #[cfg(test)]
 mod selection_colors_tests;
 #[cfg(test)]
@@ -426,8 +435,8 @@ pub(crate) use clock::repaint_in;
 pub use clock::{AUTO_SAVE_SECS, AUTOSAVE_SECS, FrameClock, ToastClock};
 pub(crate) use open::{drop_overlay, dropped_bytes, is_document, opens};
 pub use services::{
-    ContentsFuture, DialogFuture, MAX_CLIPBOARD_PNG_BYTES, NoServices, ReadFuture, Services, browser_can_read, browser_stopped, egui_copy_png,
-    egui_copy_text, unreadable,
+    ContentsFuture, Delivery, DialogFuture, MAX_CLIPBOARD_PNG_BYTES, NoServices, ReadFuture, Services, browser_can_read, browser_stopped,
+    egui_copy_png, egui_copy_text, save_forgotten_on_open, save_unconfirmed, unreadable,
 };
 use services::{DialogDone, PickFuture, Picked, RepaintWaker};
 pub use state::{
@@ -591,6 +600,7 @@ pub struct UiState {
     pub pending_open_frames: u8,
     /// The latest successful file import's summary and compatibility notes.
     pub import_report: Option<import_report::Report>,
+    pub(crate) fig_import_retries: std::collections::VecDeque<import_report::FigRetry>,
     /// Files the user opened whose fonts are yet to be checked (by document uid).
     pub font_checks: Vec<u64>,
     pub missing_fonts: Option<missing_fonts::Shown>,
@@ -610,6 +620,8 @@ pub struct UiState {
     pub style_picker: Option<style_picker::Picker>,
     /// The style picker's popover while it is open (its place survives a drag).
     pub style_picker_popover: Option<popover::Popover>,
+    /// The Edit property window of a component set's variant property, while it is open.
+    pub prop_edit: Option<component_panel::PropEdit>,
     /// The style picker shows colour styles as a grid of swatches.
     pub style_grid: bool,
     /// Style folders closed in the style picker.
@@ -769,6 +781,7 @@ impl Default for UiState {
             pending_opens: Vec::new(),
             pending_open_frames: 0,
             import_report: None,
+            fig_import_retries: Default::default(),
             font_checks: Vec::new(),
             missing_fonts: None,
             sampled_color: None,
@@ -781,6 +794,7 @@ impl Default for UiState {
             color_profile: None,
             style_picker: None,
             style_picker_popover: None,
+            prop_edit: None,
             style_grid: false,
             style_folds: BTreeSet::new(),
             text_preview: None,
@@ -888,6 +902,11 @@ pub struct FigApp {
     /// `handle("ui.input")` queued raw events whose acknowledgement waits for the applied pass
     /// (controller-only input is applied at once and needs no fence).
     pub(crate) control_input_queued: bool,
+    /// The roots of the agent request whose `ui.input` batch is queued (#2740), for the window
+    /// drawing now (each window's pane keeps its own, as with `control_input_doc`).
+    pub(crate) control_input_roots: Option<Arc<figcraft_engine::file_access::Roots>>,
+    /// Those roots while a frame applies the batch ([`windows::guard`] confines it to them).
+    pub(crate) applied_roots: Option<Arc<figcraft_engine::file_access::Roots>>,
     /// The viewport whose batch this frame took into its raw input (`applied_input`/`applied_acks`).
     pub(crate) applied_frame: Option<egui::ViewportId>,
     /// Monotonic time for background work and capture deadlines.

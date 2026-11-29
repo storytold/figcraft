@@ -222,6 +222,16 @@ comment link's batch only when every change in it touches comment threads. An ap
 comment links joins with one as a viewer. **Leave session** keeps the file open as your own copy,
 editable again.
 
+The server keeps the file, so a tab joined there has nothing to save on your computer once the
+server has confirmed every edit in it and no batch is deferred or held (during a preview, gesture
+or command group): closing the tab or quitting doesn't ask to save it, and the tab shows no unsaved
+mark. It still asks while an edit of yours hasn't reached the server (offline, say) or a batch is
+deferred or held, for a file with an expiry time (a [public server](#running-a-public-server) keeps
+no backups: keep a copy of your own), for a server older than hosting info (it never reports
+whether the file expires), for a tab saved to a file on this computer (that file would be behind),
+for branch tabs, for versions you made in the tab (they live only on this computer), and in a
+session a desktop app hosts on the local network (nothing keeps that file once the host leaves).
+
 ## Team libraries
 
 A file on the server can hold a **team library**: its published components, styles and variables,
@@ -454,12 +464,15 @@ gives people `wss://` links (and browsers the `wss://` they need on an `https://
   so the proxy's access logs don't record them.
 
 The desktop app, `figcraft-cli` (and so agents through MCP) and the browser build all open
-`wss://` links. The desktop app and the CLI check the certificate against Mozilla's list of root
-authorities built into them (not the operating system's store), so a certificate from a public
-authority such as Let's Encrypt just works. For a certificate from a private authority (or a
-self-signed one, such as Caddy's `tls internal`), set the environment variable `FIGCRAFT_CA_FILE`
-to that authority's certificate (a PEM file) before starting the app: it is trusted in addition
-to the built-in list. There is no way to skip the check: a certificate that has expired, is for
+`wss://` links. The desktop app and the CLI check the certificate against a list of public root
+authorities built into them and the authorities the operating system trusts (its certificate
+store), so a
+certificate from a public authority such as Let's Encrypt just works, and so does one from a
+private authority once it is added to the computer's trusted certificates. Without that (or for a
+self-signed certificate, such as Caddy's `tls internal`), set the environment variable
+`FIGCRAFT_CA_FILE` to that authority's certificate (a PEM file) before starting the app: it is
+trusted in addition to the others. `FIGCRAFT_NO_SYSTEM_ROOTS=1` leaves the operating system's
+store out. There is no way to skip the check: a certificate that has expired, is for
 another name or comes from an unknown authority is refused, and the app says which.
 
 ## Running a public server

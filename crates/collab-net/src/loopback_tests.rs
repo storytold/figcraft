@@ -61,7 +61,7 @@ impl Probe {
         })
     }
 
-    fn joined(&self) -> Vec<u32> {
+    pub(crate) fn joined(&self) -> Vec<u32> {
         self.events.iter().filter_map(|e| if let Event::PeerJoined(p) = e { Some(p.client_id) } else { None }).collect()
     }
 
@@ -80,6 +80,12 @@ pub(crate) fn fast_limits() -> NetLimits {
 
 /// A host on a free loopback port with these limits, a probe of what it is told, and its invite.
 fn start_with(limits: NetLimits, core: Limits) -> (Host, Probe, Invite) {
+    host_on_loopback(limits, core, false)
+}
+
+/// A host on a free loopback port, serving TLS with its own certificate when `tls` (its invite
+/// then pins it), a probe of what it is told, and its invite.
+pub(crate) fn host_on_loopback(limits: NetLimits, core: Limits, tls: bool) -> (Host, Probe, Invite) {
     let probe = Probe::new();
     let mut doc = Document::new("Shared file");
     doc.repair();
@@ -93,9 +99,10 @@ fn start_with(limits: NetLimits, core: Limits) -> (Host, Probe, Invite) {
         name: "Hana".into(),
         limits,
         core,
+        tls,
     };
     let host = Host::start(cfg, probe.inbox.clone()).unwrap();
-    let invite = Invite::new(host.addr().to_string(), FILE, TOKEN);
+    let invite = Invite { server: host.endpoint(host.addr().to_string()), file: FILE.into(), token: TOKEN.into() };
     (host, probe, invite)
 }
 
@@ -189,9 +196,13 @@ fn guests_join_and_see_each_other() {
     let Some(Event::Welcome { info, peers }) = ap.events.iter().rev().find(|e| matches!(e, Event::Welcome { .. })) else { panic!("no welcome") };
     assert_eq!(info.name, "Ada");
     assert!(
-        ap.events.iter().any(
-            |e| matches!(e, Event::Sync(ServerMsg::Welcome { catch_up: figcraft_collab::CatchUp::Snapshot(snapshot), .. }) if !snapshot.is_empty())
-        ),
+        ap.events.iter().any(|e| matches!(
+            e,
+            Event::Sync(ServerMsg::Welcome { catch_up: figcraft_collab::CatchUp::Snapshot(snapshot), .. }) if !snapshot.is_empty()
+        ) || matches!(
+            e,
+            Event::Sync(ServerMsg::Welcome { catch_up: figcraft_collab::CatchUp::DeltaSnapshot(bytes), .. }) if !bytes.is_empty()
+        )),
         "the welcome carries the document for the sync client"
     );
     assert_eq!(peers.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Hana"], "the host is already here");
@@ -274,6 +285,7 @@ fn a_view_token_lets_people_look_and_not_edit() {
             name: "Hana".into(),
             limits: fast_limits(),
             core: Limits::default(),
+            tls: false,
         }
     };
     let same = Host::start(cfg(TOKEN), probe.inbox.clone()).err().expect("a view token equal to the edit token is refused");
@@ -314,6 +326,7 @@ fn a_file_with_review_settings_past_the_limits_is_not_shared() {
         name: "Hana".into(),
         limits: fast_limits(),
         core: Limits::default(),
+        tls: false,
     };
     let e = Host::start(cfg, probe.inbox.clone()).err().expect("settings past the limits are refused");
     let text = e.to_string();
@@ -670,12 +683,21 @@ fn welcomes_are_packed_only_for_clients_that_read_them() {
     let addr: SocketAddr = invite.server.host.parse().unwrap();
     let mut old = Raw::connect(addr);
     let ClientMsg::Hello(h) = Client::hello(FILE, TOKEN, "Old", "") else { panic!("not a hello") };
-    assert!(old.send(&ClientMsg::Hello(Hello { client_version: "0.12.1 signals hosting comments".into(), ..h })));
+    assert!(old.send(&ClientMsg::Hello(Hello { client_version: "0.12.1 signals hosting comments".into(), ..h.clone() })));
     let Some(ServerMsg::Welcome { catch_up: CatchUp::Snapshot(plain), .. }) = old.next() else { panic!("no plain welcome") };
+    let mut mid = Raw::connect(addr);
+    assert!(mid.send(&ClientMsg::Hello(Hello { client_version: "0.18.1 signals hosting comments packed design-review branches".into(), ..h })));
+    let Some(mut packed_welcome @ ServerMsg::Welcome { catch_up: CatchUp::Packed(_), .. }) = mid.next() else { panic!("no packed welcome") };
+    message::unpack(&mut packed_welcome, 64 << 20).unwrap();
+    assert!(matches!(packed_welcome, ServerMsg::Welcome { catch_up: CatchUp::Snapshot(s), .. } if s == plain), "the same document");
     let mut new = Raw::hello(addr, TOKEN);
-    let Some(mut welcome @ ServerMsg::Welcome { catch_up: CatchUp::Packed(_), .. }) = new.next() else { panic!("no packed welcome") };
-    message::unpack(&mut welcome, 64 << 20).unwrap();
-    assert!(matches!(welcome, ServerMsg::Welcome { catch_up: CatchUp::Snapshot(s), .. } if s == plain), "the same document");
+    let Some(mut delta_welcome @ ServerMsg::Welcome { catch_up: CatchUp::DeltaSnapshot(_), .. }) = new.next() else {
+        panic!("no delta snapshot welcome")
+    };
+    message::unpack(&mut delta_welcome, 64 << 20).unwrap();
+    let delta_doc = Client::join(delta_welcome).unwrap().document().clone();
+    let plain_doc = figcraft_collab::Replica::from_snapshot(plain).unwrap().document().clone();
+    assert_eq!(delta_doc, plain_doc, "delta snapshot opens the exact same document");
     host.stop();
 }
 
@@ -780,6 +802,7 @@ fn a_welcome_over_the_size_limit_says_the_file_is_too_large() {
         name: "Hana".into(),
         limits: fast_limits(),
         core: Limits::default(),
+        tls: false,
     };
     let mut host = Host::start(cfg, probe.inbox.clone()).unwrap();
     let invite = Invite::new(host.addr().to_string(), FILE, TOKEN);
