@@ -45,7 +45,7 @@ fn serve(stream: TcpStream, token: &str) {
 fn publish(dir: &Path, port: u16, token: &str) {
     let file = dir.join(agents::TOKEN_FILE);
     std::fs::write(&file, format!("{token}\n")).unwrap();
-    // The shared client refuses a token file others can read, as the app's owner-only one isn't.
+    // Owner-only like the app's own token file: the client refuses one others can read (Unix).
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
