@@ -10,6 +10,28 @@ use crate::live_tests::{flat, texts};
 
 const COUNT: usize = 60;
 
+#[test]
+fn import_and_export_are_eight_points_apart_in_local_variables() {
+    let mut u = Ui::new(Session::new());
+    let ctx = u.ctx.clone();
+    ctx.enable_accesskit();
+    crate::control::handle(&mut u.app, &ctx, "ui.set", &json!({"variables": true})).unwrap();
+    u.frame(vec![]);
+    let nodes = crate::component_swap_default_tests::tree(&mut u);
+    let bounds = |label| {
+        nodes
+            .iter()
+            .find(|n| n.role() == egui::accesskit::Role::Button && n.label() == Some(label))
+            .and_then(|n| n.bounds())
+            .unwrap_or_else(|| panic!("missing button bounds for {label}"))
+    };
+    let export = bounds("Export…");
+    let close_gap = bounds("Close").x0 - export.x1;
+    assert!((close_gap - 6.0).abs() < 0.5, "Export and Close should remain 6 pt apart, measured {close_gap} pt");
+    let gap = export.x0 - bounds("Import…").x1;
+    assert!((gap - 8.0).abs() < 0.5, "Import and Export should be 8 pt apart, measured {gap} pt");
+}
+
 /// The window open on a collection of many number variables.
 fn window() -> Ui {
     let mut s = Session::new();
