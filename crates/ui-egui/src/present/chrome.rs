@@ -59,6 +59,11 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     if !typing && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Backslash)) {
         action = Some(BarAction::HideUi);
     }
+    // Cmd/Ctrl+L copies a link to the prototype from the frame on screen.
+    if !typing && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::L)) {
+        app.clipboard_set_text(&figcraft_engine::cmd::proto::present_link(pres.current));
+        app.toast(tr("Link copied"));
+    }
     if pres.view.inspect {
         let t = Tokens::get(&ctx);
         egui::Panel::right("present_inspect")
