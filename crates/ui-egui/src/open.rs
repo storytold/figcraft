@@ -9,7 +9,7 @@ pub(crate) const OPEN_EXTENSIONS: &[&str] =
 
 /// [`OPEN_EXTENSIONS`] and the camera raw files, which open as an image too: what File ▸ Open offers.
 pub(crate) fn open_extensions() -> Vec<&'static str> {
-    OPEN_EXTENSIONS.iter().chain(figcraft_format::raw::EXTENSIONS.iter()).copied().collect()
+    OPEN_EXTENSIONS.iter().chain(figcraft_format::raw::openable_extensions()).copied().collect()
 }
 
 /// Whether `path` names a file type that opens as a document (the extension, in any case).
