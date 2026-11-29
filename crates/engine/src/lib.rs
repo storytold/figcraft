@@ -49,6 +49,7 @@ pub use canvas::booleans;
 pub use canvas::distance;
 pub use canvas::drop;
 pub use canvas::guides;
+pub use canvas::image_hit;
 pub use canvas::rotation_origin;
 pub use canvas::shape_handles;
 pub use canvas::shapebuilder;
@@ -396,6 +397,8 @@ mod id_params_behaviour_tests;
 #[cfg(test)]
 mod image_crop_tests;
 #[cfg(test)]
+mod image_hit_tests;
+#[cfg(test)]
 mod image_readable_tests;
 #[cfg(test)]
 mod images_left_in_file_tests;
@@ -535,6 +538,8 @@ mod place_crosshair_tests;
 mod placed_image_size_tests;
 #[cfg(test)]
 mod playground_tests;
+#[cfg(test)]
+mod plugin_clock_tests;
 #[cfg(test)]
 mod plugin_data_tests;
 #[cfg(test)]

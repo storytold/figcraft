@@ -25,6 +25,8 @@ craft-docpath = { workspace = true }
 figcraft-plugin = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# `clock`: the local UTC offset handed to plugins (craft-i18n already enables it, wasmbind too).
+chrono = { workspace = true, features = ["clock"] }
 thiserror = { workspace = true }
 log = { workspace = true }
 base64 = { workspace = true }

@@ -496,7 +496,22 @@ fn reading_order(doc: &Document, ids: Vec<NodeId>) -> Vec<NodeId> {
 fn word_class(chars: &[char], mut i: usize) -> u8 {
     while i > 0
         && chars.get(i).is_some_and(
-            |c| matches!(*c as u32, 0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0x3099..=0x309A | 0xFE20..=0xFE2F),
+            // Combining marks, and the Thai vowels and tone marks written above and below a
+            // letter (U+0E31, U+0E34–0E3A, U+0E47–0E4E), which aren't alphanumeric themselves.
+            |c| {
+                matches!(
+                    *c as u32,
+                    0x0300..=0x036F
+                        | 0x0E31
+                        | 0x0E34..=0x0E3A
+                        | 0x0E47..=0x0E4E
+                        | 0x1AB0..=0x1AFF
+                        | 0x1DC0..=0x1DFF
+                        | 0x20D0..=0x20FF
+                        | 0x3099..=0x309A
+                        | 0xFE20..=0xFE2F
+                )
+            },
         )
     {
         i -= 1;

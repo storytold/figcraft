@@ -542,7 +542,7 @@ pub fn run(s: &mut Session, id: &str, command: Option<&str>, params: &Value, fue
     let wasm = module_of(s, &p)?;
     let limits = limits(fuel);
     // The API the plugin was written for: a v1 plugin gets the input it always got.
-    let input = json!({"api": m.api, "command": c.id, "params": params, "selection": s.selection()}).to_string();
+    let input = with_clock(m.api, json!({"api": m.api, "command": c.id, "params": params, "selection": s.selection()})).to_string();
     s.plugins.last = Some((m.id.clone(), c.id.clone(), params.clone()));
     let label = if m.commands.len() > 1 { format!("{}: {}", m.name, c.label.trim_end_matches(['…', '.'])) } else { m.name.clone() };
     let mut instance = Instance::new(&wasm, &limits).map_err(|e| plugin_error(&m.name, e))?;
@@ -553,6 +553,19 @@ pub fn run(s: &mut Session, id: &str, command: Option<&str>, params: &Value, fue
         None => {}
     }
     Ok(report(s, &m.id, &c.id, out))
+}
+
+/// From plugin API 7 the input carries the time of the call, which the sandbox has no clock to read:
+/// `nowMs` (Unix milliseconds, UTC) and `utcOffsetMin` (minutes east of UTC in the user's zone then).
+pub(crate) fn with_clock(api: u32, mut input: Value) -> Value {
+    if api >= 7
+        && let Some(o) = input.as_object_mut()
+    {
+        let now = chrono::Local::now();
+        o.insert("nowMs".into(), json!(now.timestamp_millis()));
+        o.insert("utcOffsetMin".into(), json!(now.offset().local_minus_utc() / 60));
+    }
+    input
 }
 
 /// Call the plugin with `input` as one undo step (none when it changed nothing), rolled back when
@@ -624,7 +637,10 @@ fn event(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let command = open.command.clone();
     let event = json!({"control": control, "value": value});
-    let input = json!({"api": open.manifest.api, "command": open.command, "params": open.params, "selection": s.selection(), "event": event, "values": open.values});
+    let input = with_clock(
+        open.manifest.api,
+        json!({"api": open.manifest.api, "command": open.command, "params": open.params, "selection": s.selection(), "event": event, "values": open.values}),
+    );
     let called = match open.widget {
         Some(w) => crate::widgets::panel_callback(s, &open.manifest, &open.label, &mut open.instance, input, w),
         None => call_plugin(s, &open.manifest, &open.label, &mut open.instance, &input.to_string()),
