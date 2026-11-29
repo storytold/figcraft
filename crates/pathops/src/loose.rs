@@ -35,11 +35,9 @@ pub(crate) fn outline(net: &VectorNetwork, props: &StrokeProps, align: StrokeAli
     let fill = net.fill_path();
     // A segment is placed by what is filled beside its middle, a little way off to either side:
     // the loops alone don't say (a loop inside another of the same direction bounds nothing).
+    let uses = loop_uses(net);
     let beside = |rows: &Rows| -> Vec<Place> {
-        let filled = |p: Point| {
-            let w = rows.winding(p);
-            if even_odd { w % 2 != 0 } else { w != 0 }
-        };
+        let filled = |w: i32| if even_odd { w % 2 != 0 } else { w != 0 };
         (0..net.segments.len())
             .map(|i| {
                 let Some(c) = net.cubic(i) else { return Place::Beyond };
@@ -47,19 +45,35 @@ pub(crate) fn outline(net: &VectorNetwork, props: &StrokeProps, align: StrokeAli
                 if along.hypot2() == 0.0 {
                     along = c.p3 - c.p0;
                 }
-                // How far off: the least that tells the two sides apart in the numbers the
-                // point is written in, which is less than anything drawn is thick. (A share of
-                // the network's size or of the segment's length steps over a thin shape.)
+                let across = Vec2::new(-along.y, along.x).normalize();
+                let used = uses.get(i).copied().unwrap_or(0);
+                // How far off: a small share of the numbers the point is written in to begin
+                // with, and less until the two sides differ as the loops say they must (by one
+                // winding for each time the segment is in a loop, so odd or even with them).
+                // A step that reaches past a thin shape's other edge doesn't, and is shortened.
                 let length = (c.p1 - c.p0).hypot() + (c.p2 - c.p1).hypot() + (c.p3 - c.p2).hypot();
-                let off = at.x.abs().max(at.y.abs()).max(length) * PROBE;
-                let side = Vec2::new(-along.y, along.x).normalize() * off;
-                if !(side.is_finite() && off > 0.0) {
-                    return if filled(at) { Place::Within } else { Place::Beyond };
+                let mut off = at.x.abs().max(at.y.abs()).max(length) * PROBE;
+                for _ in 0..PROBES {
+                    let side = across * off;
+                    if !side.is_finite() || at + side == at {
+                        break;
+                    }
+                    let (one, other) = (rows.winding(at + side), rows.winding(at - side));
+                    if (one - other).rem_euclid(2) as usize == used % 2 {
+                        return match (filled(one), filled(other)) {
+                            (true, true) => Place::Within,
+                            (false, false) => Place::Beyond,
+                            _ => Place::Edge,
+                        };
+                    }
+                    off /= 4.0;
                 }
-                match (filled(at + side), filled(at - side)) {
-                    (true, true) => Place::Within,
-                    (false, false) => Place::Beyond,
-                    _ => Place::Edge,
+                // No step tells: by the loops, as below.
+                match used {
+                    0 if filled(rows.winding(at)) => Place::Within,
+                    0 => Place::Beyond,
+                    u if u % 2 == 1 => Place::Edge,
+                    _ => Place::Within,
                 }
             })
             .collect()
@@ -69,7 +83,7 @@ pub(crate) fn outline(net: &VectorNetwork, props: &StrokeProps, align: StrokeAli
     // shared by regions, in none a line that is stroked on its centre and never cut.
     let places: Vec<Place> = match Rows::new(&fill, net.segments.len() * 2) {
         Some(rows) => beside(&rows),
-        None => loop_uses(net)
+        None => uses
             .iter()
             .map(|u| match u {
                 0 => Place::Beyond,
@@ -180,10 +194,13 @@ fn trimmed(
         })
 }
 
-/// How far beside a segment's middle the fill is asked, as a share of the larger of the middle's
-/// coordinates and the segment's length: well above what a winding number is worked out to (about
-/// 1e-16 of the coordinates), and below what the renderer's own numbers can tell apart (6e-8).
+/// How far beside a segment's middle the fill is asked at first, as a share of the larger of the
+/// middle's coordinates and the segment's length: well above what a winding number is worked out
+/// to (about 1e-16 of the coordinates).
 const PROBE: f64 = 1e-7;
+
+/// How often that step is shortened to a quarter, at most, before the loops decide.
+const PROBES: usize = 12;
 
 /// Segments looked at, at most, to place a network's segments by the fill beside them.
 const MAX_LOOKS: usize = 50_000_000;

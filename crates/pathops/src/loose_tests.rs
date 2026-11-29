@@ -212,15 +212,17 @@ fn rectangles(at: &[(f64, f64, f64, f64)]) -> VectorNetwork {
 #[test]
 fn thin_and_long_shapes_keep_their_aligned_strokes() {
     // Long and far across with another above it, and thin beside a far one: neither the
-    // network's size nor an edge's length says how thick the shape beside the edge is.
+    // network's size, nor an edge's length, nor how far from the origin it lies says how thick
+    // the shape beside the edge is. (x, the rectangle's thickness, the weight.)
     let long = rectangles(&[(0.0, 0.0, 2_000_000.0, 10.0), (0.0, 100.0, 2_000_000.0, 10.0)]);
-    let thin = rectangles(&[(0.0, 0.0, 10.0, 0.004), (2000.0, 0.0, 10.0, 0.004)]);
-    for (net, weight, x) in [(&long, 4.0, 1_000_000.0), (&thin, 0.002, 5.0)] {
+    let flat = rectangles(&[(0.0, 0.0, 2_000_000.0, 0.1), (0.0, 100.0, 2_000_000.0, 0.1)]);
+    let thin = rectangles(&[(0.0, 0.0, 10.0, 0.004), (2_000_000.0, 0.0, 10.0, 0.004)]);
+    for (net, weight, x) in [(&long, 4.0, 1_000_000.0), (&flat, 0.04, 1_000_000.0), (&thin, 0.002, 5.0), (&thin, 0.002, 2_000_005.0)] {
         for align in [StrokeAlign::Inside, StrokeAlign::Outside] {
             let props = StrokeProps { weight, align, ..Default::default() };
             let area = crate::stroke_outline_of(&net.stroke_path(), &props, true, Some(net));
             let (within, beyond) = (painted(&area, x, weight / 4.0), painted(&area, x, -weight / 4.0));
-            assert_eq!((within, beyond), (align == StrokeAlign::Inside, align == StrokeAlign::Outside), "{align:?}, weight {weight}");
+            assert_eq!((within, beyond), (align == StrokeAlign::Inside, align == StrokeAlign::Outside), "{align:?}, weight {weight} at {x}");
         }
     }
 }
