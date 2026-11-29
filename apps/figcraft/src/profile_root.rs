@@ -227,6 +227,48 @@ mod tests {
     }
 
     #[test]
+    fn a_non_directory_profile_root_stops_figcraft_startup() {
+        let tmp = TempDir::new("invalid-root");
+        let invalid = tmp.0.join("not-a-directory");
+        std::fs::write(&invalid, b"ordinary file").unwrap();
+        let argv = [
+            OsString::from("--launch-profile"),
+            OsString::from(craft_nightly::NIGHTLY_V1_CONTRACT),
+            OsString::from("--profile-root"),
+            invalid.into_os_string(),
+        ];
+        assert!(crate::launch_profile::prepare(crate::build_flavor::BuildFlavor::NightlyV1, argv).is_err());
+        assert!(craft_nightly::current().is_none(), "a failed launch must not install any profile");
+    }
+
+    #[test]
+    fn nightly_profile_reopens_with_saved_preferences_and_session_state() {
+        use std::sync::{Arc, Mutex};
+
+        let tmp = TempDir::new("saved-state");
+        let original = tmp.0.join("private-profile");
+        let spec = spec_with(|_| None);
+        let prepared = validate_and_prepare_root(&original, &spec).unwrap();
+
+        let prefs = figcraft_engine::Prefs { user_name: "Nightly user".into(), ..Default::default() };
+        crate::services::write_prefs(&prepared, &prefs);
+        let session = crate::nightly_session::Session::begin(Some(&prepared), "0.18.1", None).unwrap().unwrap();
+        assert!(!session.previous_unclean());
+        session.complete().unwrap();
+        for name in FOLDER_ONLY_ENTRIES {
+            std::fs::create_dir(prepared.join(name)).unwrap();
+        }
+        // The next launch selects exactly the same root and loads the saved preferences.
+        let reopened = validate_and_prepare_root(&original, &spec).unwrap();
+        assert_eq!(reopened, prepared);
+        let loaded = crate::services::Desktop::load_from(Some(reopened.clone()), Arc::new(Mutex::new(None)));
+        assert_eq!(loaded.prefs.unwrap().user_name, "Nightly user");
+        let next = crate::nightly_session::Session::begin(Some(&reopened), "0.18.2", None).unwrap().unwrap();
+        assert!(!next.previous_unclean());
+        next.complete().unwrap();
+    }
+
+    #[test]
     fn profile_root_validation_enforces_folder_only_entries_and_extra_forbidden_roots() {
         let tmp = TempDir::new("validate");
         let forbidden = tmp.0.join("stable-install");

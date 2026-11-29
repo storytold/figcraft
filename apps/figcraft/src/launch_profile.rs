@@ -109,6 +109,17 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_file_arguments_do_not_turn_a_launcher_invocation_into_a_version_query() {
+        let spec = profile_root::spec_with(|_| None);
+        for tail in [&["--version", "drawing.figcraft"][..], &["--", "drawing.figcraft", "notes.figcraft"][..], &["--version", "--"][..]] {
+            let mut argv = args(&["--launch-profile", NIGHTLY_V1_CONTRACT, "--profile-root", absolute()]);
+            argv.extend(args(tail));
+            let parsed = parse_startup(BuildFlavor::NightlyV1, &spec, argv, &StartupOptions::new()).unwrap();
+            assert!(!parsed.is_version_query());
+        }
+    }
+
+    #[test]
     fn current_defaults_to_stable_and_prepare_handles_version_query_without_installing() {
         assert_eq!(current(), &Profile::Stable);
         let version = prepare(BuildFlavor::NightlyV1, args(&["--version"])).unwrap();
