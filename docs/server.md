@@ -368,7 +368,7 @@ are errors):
 | `open_publish` | false | Anyone may publish without the key ([a public server](#running-a-public-server)) |
 | `operator_contact` | (none) | How to reach you about abuse (an email address or a page), shown to people where they publish |
 | `terms_url` | (none) | Your terms of use (`https://…`), linked where people publish |
-| `trusted_proxy` | (none) | The reverse proxy's address (`127.0.0.1` for Caddy or nginx on the same machine): only its `X-Forwarded-For` is believed |
+| `trusted_proxy` | (none) | The reverse proxy's address (`127.0.0.1` for Caddy or nginx on the same machine), or a range of addresses for a proxy whose own address isn't fixed (`10.0.0.0/8` in a Docker Swarm overlay network, such as CapRover's): only its `X-Forwarded-For` is believed |
 | `idle_days` | 30 | Files published without the key are deleted after this many days nobody opened them (0: kept; fractions allowed) |
 | `max_total_mb` | 10240 | Publishing without the key stops while all files take this many MiB |
 | `max_files_per_ip` | 20 | Open: most files one address published without the key… |

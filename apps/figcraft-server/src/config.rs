@@ -1,10 +1,10 @@
 //! The server's settings: defaults, then a TOML file (`--config server.toml`), then flags.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use figcraft_collab::message::Access;
-use figcraft_collab_net::{Endpoint, NetLimits};
+use figcraft_collab_net::{Endpoint, NetLimits, ProxyRange};
 use serde::Deserialize;
 
 use crate::abuse::AbuseConfig;
@@ -215,10 +215,12 @@ impl Config {
         Err("`web_url` must be a web address without a query (https://figcraft.example.com/app/), at most 500 characters".into())
     }
 
-    /// The trusted proxy's address, when set.
-    pub fn proxy(&self) -> Result<Option<IpAddr>, String> {
+    /// The trusted proxy's address or range of addresses, when set.
+    pub fn proxy(&self) -> Result<Option<ProxyRange>, String> {
         let Some(p) = self.trusted_proxy.as_deref().map(str::trim).filter(|p| !p.is_empty()) else { return Ok(None) };
-        p.parse().map(Some).map_err(|_| "`trusted_proxy` must be an IP address, like 127.0.0.1".to_string())
+        ProxyRange::parse(p)
+            .map(Some)
+            .ok_or_else(|| "`trusted_proxy` must be an IP address, like 127.0.0.1, or a range of them, like 10.0.0.0/8".to_string())
     }
 
     /// Check everything (before starting).

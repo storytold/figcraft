@@ -372,6 +372,25 @@ fn forwarded_addresses_count_only_from_the_trusted_proxy() {
     assert!(matches!(via_proxy(addr, "203.0.113.9").1, ServerMsg::Refused { .. }));
     assert!(matches!(via_proxy(addr, "203.0.113.10").1, ServerMsg::Hosting(_)));
     server.stop();
+    // A range containing the proxy's address believes it the same way (a proxy whose own address
+    // isn't fixed, in a container network).
+    c.trusted_proxy = Some("127.0.0.0/8".into());
+    let mut server = crate::start(&c).unwrap();
+    let addr = server.addr();
+    let (_one, r) = via_proxy(addr, "203.0.113.1");
+    assert!(matches!(r, ServerMsg::Hosting(_)));
+    let (_two, r) = via_proxy(addr, "203.0.113.2");
+    assert!(matches!(r, ServerMsg::Hosting(_)));
+    server.stop();
+    // A range the proxy isn't in is no trusted proxy.
+    c.trusted_proxy = Some("10.0.0.0/8".into());
+    let mut server = crate::start(&c).unwrap();
+    let addr = server.addr();
+    let (_one, r) = via_proxy(addr, "203.0.113.1");
+    assert!(matches!(r, ServerMsg::Hosting(_)));
+    let (_two, r) = via_proxy(addr, "203.0.113.2");
+    assert!(matches!(r, ServerMsg::Refused { .. }));
+    server.stop();
     // Without a trusted proxy the header is anyone's to forge: the connection's own address counts.
     c.trusted_proxy = None;
     let mut server = crate::start(&c).unwrap();
@@ -480,6 +499,8 @@ fn open_mode_has_safe_defaults_and_warns_the_operator() {
     assert!(set.warnings().is_empty(), "{:?}", set.warnings());
     assert_eq!(set.file_mb(), 8);
     assert!(Config { trusted_proxy: Some("localhost".into()), ..set.clone() }.check().is_err());
+    assert!(Config { trusted_proxy: Some("10.0.0.0/8".into()), ..set.clone() }.check().is_ok(), "a proxy in a container network");
+    assert!(Config { trusted_proxy: Some("10.0.0.0/33".into()), ..set.clone() }.check().is_err());
     assert!(Config { terms_url: "javascript:alert(1)".into(), ..set.clone() }.check().is_err());
     // Clients keep track of at most `MAX_PEERS` others (#1121).
     let people = figcraft_collab::message::MAX_PEERS;
