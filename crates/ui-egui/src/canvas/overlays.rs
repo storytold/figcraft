@@ -370,12 +370,14 @@ fn shown_geometry(
 /// on an axis names that mode there instead of the number ("Fill × 48"). Text outside auto layout
 /// keeps its numbers.
 fn dimensions_label(doc: &Document, sel: &[NodeId], w: f64, h: f64) -> String {
-    // An absolute child sits outside its parent's flow: it has no Hug or Fill there.
-    let in_layout = |n: &figcraft_doc::Node| {
-        n.layout.is_some() || (!n.child_layout.absolute && n.parent.and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some()))
-    };
+    // A child in its parent's flow hugs or fills; an auto layout frame hugs its contents wherever it is. An absolute
+    // child, or a layer moved out of the flow with its Fill kept, has no Fill there.
     let sizing = match sel {
-        [id] => doc.node(*id).filter(|n| in_layout(n)).map(|n| (n.child_layout.sizing_h, n.child_layout.sizing_v)),
+        [id] => doc.node(*id).and_then(|n| {
+            let in_flow = !n.child_layout.absolute && n.parent.and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some());
+            let shown = |s: Sizing| if s == Sizing::Fill && !in_flow { Sizing::Fixed } else { s };
+            (in_flow || n.layout.is_some()).then(|| (shown(n.child_layout.sizing_h), shown(n.child_layout.sizing_v)))
+        }),
         _ => None,
     };
     let axis = |v: f64, s: Option<Sizing>| match s {
@@ -1005,5 +1007,8 @@ mod dimensions_label_tests {
         // Taken out of the flow, the child keeps its numbers.
         s.execute("node.set", &json!({"id": a, "props": {"absolute": true}})).unwrap();
         assert_eq!(dimensions_label(s.doc().unwrap(), &[a], 40.0, 48.0), "40 × 48");
+        // An auto layout frame on the page with a Fill kept from an earlier parent: the Fill no longer applies.
+        s.execute("node.set", &json!({"id": f, "props": {"sizingH": "fill"}})).unwrap();
+        assert_eq!(dimensions_label(s.doc().unwrap(), &[f], 40.0, 48.0), format!("40 × {hug}"));
     }
 }
