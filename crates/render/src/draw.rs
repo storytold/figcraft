@@ -518,7 +518,9 @@ fn node_outline_at(doc: &Document, n: &Node, depth: usize) -> Option<(BezPath, F
                 .filter(|c| c.visible)
                 .filter_map(|c| {
                     let (mut p, _) = subtree_outline_at(doc, c, depth + 1, true)?;
-                    p.apply_affine(c.transform);
+                    // An operand's 3D effect projects its outline into the fold: the boolean draws
+                    // no operand of its own, so the effect would otherwise be lost.
+                    p.apply_affine(c.render_transform());
                     Some((p, c.bool_op.unwrap_or(*op)))
                 })
                 .collect();
@@ -589,7 +591,7 @@ fn subtree_outline_at(doc: &Document, n: &Node, depth: usize, stroke_only: bool)
                     continue;
                 }
                 if let Some((mut p, _)) = subtree_outline_at(doc, c, depth + 1, stroke_only) {
-                    p.apply_affine(c.transform);
+                    p.apply_affine(c.render_transform());
                     out.extend(p.elements().iter().copied());
                 }
             }
@@ -682,9 +684,9 @@ pub(crate) fn bounds_within<'a>(
                 if !c.visible {
                     continue;
                 }
-                let (cb, c_levels) = bounds_within(doc, c, to_page * c.transform, depth + 1, greek_scale, memo);
+                let (cb, c_levels) = bounds_within(doc, c, to_page * c.render_transform(), depth + 1, greek_scale, memo);
                 below = below.zip(c_levels).map(|(b, l)| b.max(l));
-                let cb = figcraft_geom::transform_rect_bbox(c.transform, cb);
+                let cb = figcraft_geom::transform_rect_bbox(c.render_transform(), cb);
                 kids = Some(kids.map_or(cb, |k| k.union(cb)));
             }
             // This layer's effects apply to what its children paint, past its box included.
@@ -767,7 +769,7 @@ fn margin_of(n: &Node, drops: bool) -> f64 {
 /// takes in what lies that far off, as culling does.
 pub fn paint_bounds(doc: &Document, id: NodeId) -> Option<Rect> {
     let n = doc.node(id)?;
-    let world = doc.world_transform(id);
+    let world = doc.world_render_transform(id);
     let local = local_paint_bounds(doc, n, world, 0, None);
     Some(figcraft_geom::transform_rect_bbox(world, local))
 }
@@ -780,7 +782,9 @@ fn to_page(ctx: &Ctx, xf: Affine) -> Affine {
 fn needs_layer(n: &Node) -> bool {
     n.opacity < 0.999
         || !matches!(n.blend, BlendMode::Normal | BlendMode::PassThrough)
-        || n.effects.iter().any(|e| e.visible)
+        // A 3D transform moves the layer's geometry, not its pixels: on its own it needs no
+        // isolated surface (and must not change how a pass-through frame's children blend).
+        || n.effects.iter().any(|e| e.visible && !matches!(e.kind, EffectKind::Transform3D(_)))
         || n.isolates_children()
 }
 
@@ -864,11 +868,16 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         // Outline mode can show hidden layers too (nothing of them is culled: a hidden layer
         // isn't counted in its parent's bounds).
         if outline && ctx.outline.hidden {
-            draw_outline(&Ctx { outline_mode: true, ..*ctx }, pix, n, parent_xf * n.transform, depth);
+            draw_outline(&Ctx { outline_mode: true, ..*ctx }, pix, n, parent_xf * n.render_transform(), depth);
         }
         return;
     }
-    let xf = parent_xf * n.transform;
+    // Turned away with its back face hidden, or edge-on: the layer's fill paints nothing. Its
+    // outline still shows while it is selected or drawn in outline mode (below).
+    if n.transform_3d_hidden() && !outline {
+        return;
+    }
+    let xf = parent_xf * n.render_transform();
     let (pw, ph) = (pix.width(), pix.height());
     let local = bounds_within(ctx.doc, n, to_page(ctx, xf), 0, ctx.lod.then_some(ctx.scale), Some(ctx.bounds)).0;
     let dev = device_rect(xf, local);
@@ -1084,7 +1093,12 @@ fn blends_through(doc: &Document, n: &Node, backdrop: bool) -> bool {
     if n.blend != BlendMode::PassThrough || n.opacity < 0.999 || backdrop {
         return false;
     }
-    if !n.effects.iter().filter(|e| e.visible).all(|e| matches!(e.kind, EffectKind::DropShadow(_) | EffectKind::InnerShadow(_))) {
+    if !n
+        .effects
+        .iter()
+        .filter(|e| e.visible)
+        .all(|e| matches!(e.kind, EffectKind::DropShadow(_) | EffectKind::InnerShadow(_) | EffectKind::Transform3D(_)))
+    {
         return false;
     }
     if shadow::inner_from_pixels(doc, n) && n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::InnerShadow(_))) {
@@ -1318,6 +1332,8 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
 
 fn draw_children(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize) {
     let kids = &n.children;
+    // Layers paint in document order whatever their 3D transform says: this slice has no depth
+    // sort or z-buffer, so overlapping 3D faces draw as the layer list orders them.
     // Each child looked up once: in a large document a lookup is a good part of a layer's cost.
     let nodes: Vec<Option<&Node>> = kids.iter().map(|c| ctx.bounds.node(ctx.doc, *c)).collect();
     for run in Document::paint_runs_of(&nodes, n.layout.as_ref().is_some_and(|l| l.reverse_z)) {
@@ -1348,14 +1364,19 @@ fn masked_area(ctx: &Ctx, pix: &Pixmap, mask_id: NodeId, content: &[NodeId], xf:
     }
     let reach = |id: &NodeId| {
         let n = ctx.bounds.node(ctx.doc, *id)?;
-        let (local, levels) = bounds_within(ctx.doc, n, to_page(ctx, xf * n.transform), 0, ctx.lod.then_some(ctx.scale), Some(ctx.bounds));
+        // A mask or layer turned edge-on or away paints nothing: it reaches nowhere.
+        if n.transform_3d_hidden() {
+            return None;
+        }
+        let xf = xf * n.render_transform();
+        let (local, levels) = bounds_within(ctx.doc, n, to_page(ctx, xf), 0, ctx.lod.then_some(ctx.scale), Some(ctx.bounds));
         // Bounds the nesting cap cut short could miss a layer: anywhere then.
         if levels.is_none() {
             return Some(whole);
         }
         // A pixel more for antialiasing.
         let m = (effect_margin(n) * ctx.scale).min(MAX_EFFECT_MARGIN_PX) + 1.0;
-        Some(device_rect(xf * n.transform, local).inflate(m, m))
+        Some(device_rect(xf, local).inflate(m, m))
     };
     let area = std::iter::once(&mask_id).chain(content).filter_map(reach).reduce(|a, b| a.union(b))?;
     int_rect(area, size)
@@ -1369,10 +1390,14 @@ fn mask_pixels(ctx: &Ctx, m: &Node, (w, h): (u32, u32), xf: Affine, depth: usize
     if depth > crate::MAX_EXPORT_DEPTH {
         return None;
     }
+    // A mask turned away or edge-on paints nothing: so does everything it masks.
+    if m.transform_3d_hidden() {
+        return None;
+    }
     let mut mask_px = Pixmap::new(w, h)?;
     let mut m2 = m.clone();
     m2.is_mask = false;
-    let mxf = xf * m2.transform;
+    let mxf = xf * m2.render_transform();
     if m.mask_type == figcraft_doc::MaskType::Vector {
         if let Some((outline, rule)) = subtree_outline(ctx.doc, &m2, depth + 1)
             && let Some(path) = ts_path(&outline)

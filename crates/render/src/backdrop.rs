@@ -235,10 +235,10 @@ pub fn outline(doc: &Document, n: &Node) -> Option<Outline> {
     }
 }
 
-/// Where node `id`'s shape lies on its page (what its backdrop effects cover).
+/// Where node `id`'s shape lies on its page (what its backdrop effects cover), 3D effects included.
 pub fn shape_bounds(doc: &Document, id: NodeId) -> Option<Rect> {
     let shape = outline(doc, doc.node(id)?)?;
-    Some(figcraft_geom::transform_rect_bbox(doc.world_transform(id), figcraft_geom::Shape::bounding_box(&shape.0)))
+    Some(figcraft_geom::transform_rect_bbox(doc.world_render_transform(id), figcraft_geom::Shape::bounding_box(&shape.0)))
 }
 
 /// Node `id`'s backdrop effects as `view`'s pixels (a view of its [`shape_bounds`]), drawn from a
@@ -269,7 +269,7 @@ pub fn effects_beneath(doc: &Document, roots: &[NodeId], id: NodeId, view: &View
             back: &back,
             pad,
             size: (view.width, view.height),
-            xf: view.transform() * doc.world_transform(id),
+            xf: view.transform() * doc.world_render_transform(id),
             scale: view.scale,
         },
     )

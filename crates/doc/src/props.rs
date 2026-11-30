@@ -841,6 +841,33 @@ impl Blur {
     }
 }
 
+/// A per-layer 3D transform effect: Euler rotation, depth, origin and backface handling.
+///
+/// The projection is orthographic and happens in the layer's local space after the node's 2D
+/// transform, so a flat layer's result is a 2D affine transform. The first visible `Transform3D`
+/// effect on a node is used; multiple 3D effects on one node are not composed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Transform3D {
+    /// X, Y, Z Euler angles in degrees, applied as Rz * Ry * Rx (X first).
+    #[serde(default)]
+    pub rotation: [f64; 3],
+    /// Local Z translation in document units.
+    #[serde(default)]
+    pub depth: f64,
+    /// Pivot as a percentage of the layer's box; [50, 50] is the centre.
+    #[serde(default = "half")]
+    pub origin: [f64; 2],
+    /// true: show the back face; false: hide it.
+    #[serde(default = "yes")]
+    pub backface: bool,
+}
+
+impl Default for Transform3D {
+    fn default() -> Self {
+        Self { rotation: [0.0; 3], depth: 0.0, origin: half(), backface: true }
+    }
+}
+
 /// One effect in a node's effect list.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -855,6 +882,9 @@ pub enum EffectKind {
     Texture(Texture),
     /// The backdrop through curved glass.
     Glass(Glass),
+    /// A 3D rotation of the layer about its own box.
+    #[serde(rename = "transform3D")]
+    Transform3D(Transform3D),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -869,9 +899,14 @@ fn yes() -> bool {
     true
 }
 
+/// The origin every new 3D transform starts at: the centre of the layer's box.
+fn half() -> [f64; 2] {
+    [50.0, 50.0]
+}
+
 impl Effect {
     /// Effect types in the order the Design panel lists them: (label, type name).
-    pub const TYPES: [(&str, &str); 7] = [
+    pub const TYPES: [(&str, &str); 8] = [
         ("Drop shadow", "dropShadow"),
         ("Inner shadow", "innerShadow"),
         ("Layer blur", "layerBlur"),
@@ -879,6 +914,7 @@ impl Effect {
         ("Noise", "noise"),
         ("Texture", "texture"),
         ("Glass", "glass"),
+        ("3D transform", "transform3D"),
     ];
 
     fn of(kind: EffectKind) -> Self {
@@ -905,6 +941,9 @@ impl Effect {
     pub fn glass() -> Self {
         Self::of(EffectKind::Glass(Glass::default()))
     }
+    pub fn transform_3d() -> Self {
+        Self::of(EffectKind::Transform3D(Transform3D::default()))
+    }
 
     /// A new effect of a type named like `dropShadow`, `drop shadow` or `DROP_SHADOW` (`blur` is
     /// a layer blur), with its defaults.
@@ -917,6 +956,7 @@ impl Effect {
             "noise" => Self::noise(),
             "texture" => Self::texture(),
             "glass" => Self::glass(),
+            "transform3d" | "3dtransform" => Self::transform_3d(),
             _ => return None,
         })
     }
@@ -930,6 +970,7 @@ impl Effect {
             EffectKind::Noise(_) => "Noise",
             EffectKind::Texture(_) => "Texture",
             EffectKind::Glass(_) => "Glass",
+            EffectKind::Transform3D(_) => "3D transform",
         }
     }
     /// How far outside the node's bounds this effect can paint (a shadow's spread at a sharp

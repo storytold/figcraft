@@ -181,8 +181,9 @@ impl<'d> Exporter<'d> {
         }
     }
 
-    /// Effect `index` of a layer, with the variables `bound` to its fields.
-    pub(super) fn effect(&mut self, x: &figcraft_doc::Effect, index: usize, bound: &Bound) -> Kv<'static> {
+    /// Effect `index` of a layer, with the variables `bound` to its fields; `None` when the effect
+    /// has no `.fig` equivalent here (it is left out and reported in the export's warnings).
+    pub(super) fn effect(&mut self, x: &figcraft_doc::Effect, index: usize, bound: &Bound) -> Option<Kv<'static>> {
         let mut f: Fields = vec![("visible", b(x.visible))];
         let vars = [
             ("color", "colorVar"),
@@ -249,7 +250,11 @@ impl<'d> Exporter<'d> {
                 self.warn("glass effects keep only their frost");
                 f.extend([("type", e("GLASS")), ("radius", fl(g.sanitized().frost))]);
             }
+            EffectKind::Transform3D(_) => {
+                self.warn("3D transform effects can't be written to .fig yet and were left out");
+                return None;
+            }
         }
-        o(f)
+        Some(o(f))
     }
 }

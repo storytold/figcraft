@@ -259,7 +259,11 @@ impl<'a> Exporter<'a> {
         if !n.visible || !above(n.opacity, 0.0) || (n.is_mask && !as_mask) {
             return;
         }
-        let xf = parent_xf * n.transform;
+        // Turned away with its back face hidden, or edge-on: the layer paints nothing.
+        if n.transform_3d_hidden() {
+            return;
+        }
+        let xf = parent_xf * n.render_transform();
         if !affine_ok(xf) {
             return;
         }
@@ -420,7 +424,7 @@ impl<'a> Exporter<'a> {
                 let mut plain = m.clone();
                 plain.is_mask = false;
                 let clip = figcraft_render::subtree_outline(self.doc, &plain, depth + 1).and_then(|(mut p, r)| {
-                    p.apply_affine(xf * m.transform);
+                    p.apply_affine(xf * m.render_transform());
                     Some((to_path(&p)?, rule(r)))
                 });
                 if let Some((cp, r)) = clip {

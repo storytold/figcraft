@@ -130,7 +130,7 @@ impl Exporter<'_> {
     pub(crate) fn shadows(&mut self, id: NodeId) -> Option<Shadows> {
         let doc = self.doc;
         let n = doc.node(id)?;
-        let world = doc.world_transform(id);
+        let world = doc.world_render_transform(id);
         let sc = world.determinant().abs().sqrt();
         let sc = if sc.is_finite() && sc > 0.0 { sc } else { 1.0 };
         let reach = n
@@ -151,7 +151,19 @@ impl Exporter<'_> {
         let view = self.raster_view(b)?;
         let rect = Self::view_rect(&view);
         let (w, h) = (view.width, view.height);
-        let layer = figcraft_render::render_alone(doc, id, &view, Alone::Plain)?;
+        // The layer's content without its shadows, but with its 3D projection: the shadows are
+        // cast from what the renderer draws, and a 3D transform positions that content.
+        let layer = {
+            let mut tmp = doc.clone();
+            let plain = tmp.node_mut(id)?;
+            plain.is_mask = false;
+            plain.effects.retain(|e| matches!(e.kind, EffectKind::Transform3D(_)));
+            plain.opacity = 1.0;
+            plain.blend = BlendMode::Normal;
+            let mut pix = Pixmap::new(view.width.clamp(1, 16_384), view.height.clamp(1, 16_384))?;
+            figcraft_render::render_nodes_into(&tmp, &[id], &view, &mut pix);
+            pix
+        };
         let xf = view.transform() * world;
         let caster = shadow::Caster::new(doc, n, &layer, xf, view.scale);
         let shape = figcraft_render::node_outline(doc, n);

@@ -384,9 +384,10 @@ fn nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap, tim
     }
 }
 
-/// The page transform of layer `id`'s parent.
+/// The page transform of layer `id`'s parent, 3D effects included (a render follows the
+/// projected layer, and a child composes with its parent's projection).
 fn parent_transform(doc: &Document, id: NodeId) -> Affine {
-    doc.node(id).and_then(|n| n.parent).map(|p| doc.world_transform(p)).unwrap_or(Affine::IDENTITY)
+    doc.parent_render_transform(id)
 }
 
 /// How an export draws a node by itself (see [`render_alone`]).
@@ -424,7 +425,7 @@ pub fn render_alone(doc: &Document, id: NodeId, view: &View, how: Alone) -> Opti
 /// its bounds): what an export rasterises of it.
 pub fn raster_bounds(doc: &Document, id: NodeId) -> Option<Rect> {
     let n = doc.node(id)?;
-    let sc = doc.world_transform(id).determinant().abs().sqrt();
+    let sc = doc.world_render_transform(id).determinant().abs().sqrt();
     let sc = if sc.is_finite() && sc > 0.0 { sc } else { 1.0 };
     let m = draw::effect_margin(n).abs() * sc;
     let m = if m.is_finite() { m } else { 0.0 };
@@ -796,6 +797,8 @@ mod stroke_fringe_tests;
 mod stroke_reach_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod transform3d_tests;
 #[cfg(test)]
 mod width_tests;
 #[cfg(test)]

@@ -14,8 +14,10 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 pub mod measure;
 mod simplify;
 mod transform;
+pub mod transform3d;
 pub use simplify::simplify_path;
 pub use transform::*;
+pub use transform3d::*;
 
 /// Corner radii in clockwise order from the top-left: `[tl, tr, br, bl]`.
 pub type Radii = [f64; 4];
@@ -621,3 +623,5 @@ pub fn transform_rect_bbox(xf: Affine, rect: Rect) -> Rect {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod transform3d_tests;

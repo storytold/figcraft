@@ -770,6 +770,34 @@ impl Document {
         xf
     }
 
+    /// Render-only transform from `id`'s local space to its page: the same walk as
+    /// [`Document::world_transform`], composing each layer's 3D effect as the renderer draws it
+    /// (`Node::render_transform`). [`Document::world_transform`] stays the 2D transform for
+    /// panels, layout and constraints.
+    pub fn world_render_transform(&self, id: NodeId) -> Affine {
+        let mut xf = Affine::IDENTITY;
+        let mut cur = Some(id);
+        let mut guard = 0;
+        while let Some(c) = cur {
+            let Some(n) = self.node(c) else { break };
+            if n.is_page() {
+                break;
+            }
+            xf = n.render_transform() * xf;
+            cur = n.parent;
+            guard += 1;
+            if guard > 10_000 {
+                break;
+            }
+        }
+        xf
+    }
+
+    /// Render-only transform from `id`'s parent's local space to its page (identity for a page).
+    pub fn parent_render_transform(&self, id: NodeId) -> Affine {
+        self.node(id).and_then(|n| n.parent).map(|p| self.world_render_transform(p)).unwrap_or(Affine::IDENTITY)
+    }
+
     /// Set `id`'s transform so that its world transform becomes `world`.
     pub fn set_world_transform(&mut self, id: NodeId, world: Affine) -> DocResult<()> {
         let parent = self.get(id)?.parent;
@@ -790,7 +818,9 @@ impl Document {
     /// Bounds of everything painted by a node, effects and strokes included (page coordinates):
     /// a clipping frame's own area, else that and what its visible children show (masked
     /// children only within their mask). A group, or an unclipped frame past its box, is what its
-    /// children show grown by its effects, which apply to all of it.
+    /// children show grown by its effects, which apply to all of it. Measured with
+    /// [`Document::world_render_transform`], so 3D transform effects shape the bounds as they are
+    /// drawn.
     pub fn world_render_bounds(&self, id: NodeId) -> Option<Rect> {
         self.world_render_bounds_with(id, &|n, world| Some(n.own_paint_bounds(world)), &|n, kids| n.grow_by_effects(kids))
     }
@@ -798,7 +828,7 @@ impl Document {
     /// [`Document::world_render_bounds`] measured by the caller, for one that measures more
     /// closely than [`Node::own_paint_bounds`] (an export measures the stroke itself and frames
     /// shadows by their blur radius): `own` gives the page area a node paints itself under its
-    /// world transform (its children aside), `None` for one that doesn't count, and `grow` what a
+    /// render transform (its children aside), `None` for one that doesn't count, and `grow` what a
     /// group's or an unclipped frame's effects add round its children's area.
     pub fn world_render_bounds_with(
         &self,
@@ -814,7 +844,7 @@ impl Document {
 
     fn render_bounds_at(&self, id: NodeId, depth: usize, walk: &Walk) -> Option<Rect> {
         let n = self.node(id)?;
-        let own = (walk.own)(n, self.world_transform(id));
+        let own = (walk.own)(n, self.world_render_transform(id));
         let visit = walk.left.get();
         walk.left.set(visit.saturating_sub(1));
         if (n.clip && n.kind.is_frame_like() && !n.kind.bounds_follow_children()) || depth >= MAX_RENDER_DEPTH || visit == 0 {
@@ -1401,6 +1431,8 @@ mod proto_overlay_anchor_tests;
 mod shared_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod transform3d_tests;
 #[cfg(test)]
 mod vector_radius_tests;
 #[cfg(test)]

@@ -1,7 +1,7 @@
 //! Effects through the session: adding every kind by name, editing noise/texture/glass, scaling,
-//! inspecting and generated CSS.
+//! inspecting and generated CSS, plus the 3D transform's defaults, copy/paste and undo.
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::Session;
 use crate::codegen::{CodeLang, code_for};
@@ -10,6 +10,26 @@ use figcraft_doc::{Effect, EffectKind, Glass, NoiseMode};
 
 fn rect(s: &mut Session) -> figcraft_doc::NodeId {
     id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 60})).unwrap()["id"]).unwrap()
+}
+
+/// A 3D transform effect object as the commands take it.
+fn fx3d(rotation: [f64; 3], depth: f64, origin: [f64; 2], backface: bool) -> Value {
+    json!({"type": "transform3D", "rotation": rotation, "depth": depth, "origin": origin, "backface": backface})
+}
+
+/// The stored effect at `index` as JSON, checked to be a 3D transform.
+fn effect_3d(s: &Session, id: figcraft_doc::NodeId, index: usize) -> Value {
+    let n = s.doc().unwrap().node(id).unwrap();
+    let e = serde_json::to_value(&n.effects[index]).unwrap();
+    assert_eq!(e["type"], "transform3D", "{e}");
+    e
+}
+
+fn assert_3d(s: &Session, id: figcraft_doc::NodeId, index: usize, want: &Value) {
+    let got = effect_3d(s, id, index);
+    for key in ["type", "rotation", "depth", "origin", "backface"] {
+        assert_eq!(got[key], want[key], "{key}: {got}");
+    }
 }
 
 #[test]
@@ -22,12 +42,14 @@ fn effect_add_takes_every_type() {
     s.execute("effect.add", &json!({"ids": [r], "type": "GLASS"})).unwrap();
     let n = s.doc().unwrap().node(r).unwrap();
     let labels: Vec<&str> = n.effects.iter().map(Effect::label).collect();
-    assert_eq!(labels, vec!["Drop shadow", "Inner shadow", "Layer blur", "Background blur", "Noise", "Texture", "Glass", "Glass"]);
+    let mut want: Vec<&str> = Effect::TYPES.iter().map(|(label, _)| *label).collect();
+    want.push("Glass");
+    assert_eq!(labels, want);
     let err = s.execute("effect.add", &json!({"ids": [r], "type": "sparkle"})).unwrap_err();
     assert!(err.to_string().contains("sparkle"), "{err}");
     // Undo removes one at a time.
     s.undo().unwrap();
-    assert_eq!(s.doc().unwrap().node(r).unwrap().effects.len(), 7);
+    assert_eq!(s.doc().unwrap().node(r).unwrap().effects.len(), Effect::TYPES.len());
 }
 
 #[test]
@@ -157,4 +179,140 @@ fn negative_or_fractional_index_is_refused_not_item_zero() {
         assert_eq!(n.effects, before.effects, "index {index}");
         assert_eq!(n.exports, before.exports, "index {index}");
     }
+}
+
+#[test]
+fn transform_3d_adds_with_the_contract_defaults() {
+    let mut s = Session::new();
+    let r = rect(&mut s);
+    s.execute("effect.add", &json!({"ids": [r], "type": "transform3D"})).unwrap();
+    let n = s.doc().unwrap().node(r).unwrap();
+    assert_eq!(n.effects.len(), 1);
+    assert!(matches!(&n.effects[0].kind, EffectKind::Transform3D(_)), "{:?}", n.effects);
+    assert_eq!(n.effects[0].label(), "3D transform");
+    assert_3d(&s, r, 0, &fx3d([0.0, 0.0, 0.0], 0.0, [50.0, 50.0], true));
+    // The UI's spaced name adds the same effect.
+    s.execute("effect.add", &json!({"ids": [r], "type": "3D transform"})).unwrap();
+    assert_3d(&s, r, 1, &fx3d([0.0, 0.0, 0.0], 0.0, [50.0, 50.0], true));
+}
+
+#[test]
+fn transform_3d_set_updates_every_field_and_round_trips() {
+    let mut s = Session::new();
+    let r = rect(&mut s);
+    s.execute("effect.add", &json!({"ids": [r], "type": "transform3D"})).unwrap();
+    let want = fx3d([45.0, 0.0, 0.0], 100.0, [0.0, 50.0], false);
+    s.execute("effect.set", &json!({"ids": [r], "index": 0, "effect": want.clone()})).unwrap();
+    assert_3d(&s, r, 0, &want);
+    // What was stored goes back into `effect.set` unchanged.
+    let stored = effect_3d(&s, r, 0);
+    s.execute("effect.set", &json!({"ids": [r], "index": 0, "effect": stored})).unwrap();
+    assert_3d(&s, r, 0, &want);
+    // A whole effect, not a patch: naming only depth resets the other fields.
+    s.execute("effect.set", &json!({"ids": [r], "index": 0, "effect": {"type": "transform3D", "depth": 25.0}})).unwrap();
+    assert_3d(&s, r, 0, &fx3d([0.0, 0.0, 0.0], 25.0, [50.0, 50.0], true));
+}
+
+#[test]
+fn transform_3d_adds_and_sets_the_same_effect_on_two_layers() {
+    let mut s = Session::new();
+    let a = rect(&mut s);
+    let b = rect(&mut s);
+    let want = fx3d([45.0, 0.0, 0.0], 100.0, [0.0, 50.0], false);
+    s.execute("effect.add", &json!({"ids": [a, b], "effect": want.clone()})).unwrap();
+    assert_3d(&s, a, 0, &want);
+    assert_3d(&s, b, 0, &want);
+    let changed = fx3d([-30.0, 15.0, 90.0], -12.5, [100.0, 0.0], true);
+    s.execute("effect.set", &json!({"ids": [a, b], "index": 0, "effect": changed.clone()})).unwrap();
+    assert_3d(&s, a, 0, &changed);
+    assert_3d(&s, b, 0, &changed);
+}
+
+#[test]
+fn transform_3d_multiselect_with_different_values_replaces_the_whole_effect() {
+    let mut s = Session::new();
+    let a = rect(&mut s);
+    let b = rect(&mut s);
+    s.execute("effect.add", &json!({"ids": [a, b], "type": "transform3D"})).unwrap();
+    let one = fx3d([45.0, 0.0, 0.0], 100.0, [50.0, 50.0], true);
+    let two = fx3d([0.0, 30.0, 0.0], 0.0, [0.0, 50.0], false);
+    s.execute("effect.set", &json!({"ids": [a], "index": 0, "effect": one.clone()})).unwrap();
+    s.execute("effect.set", &json!({"ids": [b], "index": 0, "effect": two.clone()})).unwrap();
+    assert_3d(&s, a, 0, &one);
+    assert_3d(&s, b, 0, &two);
+    // The UI sends the whole effect for a mixed selection: setting one value sets every field,
+    // and both layers end up equal rather than keeping their old depth or origin.
+    let whole = fx3d([10.0, 20.0, 30.0], 0.0, [50.0, 50.0], true);
+    s.execute("effect.set", &json!({"ids": [a, b], "index": 0, "effect": whole.clone()})).unwrap();
+    assert_3d(&s, a, 0, &whole);
+    assert_3d(&s, b, 0, &whole);
+}
+
+#[test]
+fn transform_3d_duplicate_copies_the_effect_and_values() {
+    let mut s = Session::new();
+    let r = rect(&mut s);
+    let want = fx3d([45.0, 0.0, 0.0], 100.0, [0.0, 50.0], false);
+    s.execute("effect.add", &json!({"ids": [r], "effect": want.clone()})).unwrap();
+    let copy = id_of(&s.execute("edit.duplicate", &json!({"ids": [r]})).unwrap()["ids"][0]).unwrap();
+    let original = s.doc().unwrap().node(r).unwrap().effects.clone();
+    let duplicate = s.doc().unwrap().node(copy).unwrap().effects.clone();
+    assert_eq!(duplicate, original);
+    assert_3d(&s, copy, 0, &want);
+}
+
+#[test]
+fn transform_3d_undo_redo_covers_add_and_set() {
+    let mut s = Session::new();
+    let r = rect(&mut s);
+    let defaults = fx3d([0.0, 0.0, 0.0], 0.0, [50.0, 50.0], true);
+    let want = fx3d([45.0, 0.0, 0.0], 100.0, [0.0, 50.0], false);
+    s.execute("effect.add", &json!({"ids": [r], "type": "transform3D"})).unwrap();
+    s.execute("effect.set", &json!({"ids": [r], "index": 0, "effect": want.clone()})).unwrap();
+    s.undo().unwrap();
+    assert_3d(&s, r, 0, &defaults);
+    s.undo().unwrap();
+    assert!(s.doc().unwrap().node(r).unwrap().effects.is_empty());
+    s.redo().unwrap();
+    assert_3d(&s, r, 0, &defaults);
+    s.redo().unwrap();
+    assert_3d(&s, r, 0, &want);
+}
+
+#[test]
+fn transform_3d_refuses_unknown_keys_and_types() {
+    let mut s = Session::new();
+    let r = rect(&mut s);
+    let bad = json!({"type": "transform3D", "rotation": [45.0, 0.0, 0.0], "perspective": 30.0});
+    let err = s.execute("effect.add", &json!({"ids": [r], "effect": bad})).unwrap_err().to_string();
+    assert!(err.contains("perspective"), "{err}");
+    assert!(s.doc().unwrap().node(r).unwrap().effects.is_empty(), "nothing stored");
+    s.execute("effect.add", &json!({"ids": [r], "type": "transform3D"})).unwrap();
+    let set = json!({"ids": [r], "index": 0, "effect": {"type": "transform3D", "origin": [0.0, 50.0], "skew": 5.0}});
+    let err = s.execute("effect.set", &set).unwrap_err().to_string();
+    assert!(err.contains("skew"), "{err}");
+    assert_3d(&s, r, 0, &fx3d([0.0, 0.0, 0.0], 0.0, [50.0, 50.0], true));
+    // An unknown type fails as a name and as an effect object.
+    for p in [json!({"ids": [r], "type": "transform4D"}), json!({"ids": [r], "effect": {"type": "transform4D"}})] {
+        let err = s.execute("effect.add", &p).unwrap_err().to_string();
+        assert!(err.contains("transform4D"), "{err}");
+    }
+    assert_eq!(s.doc().unwrap().node(r).unwrap().effects.len(), 1);
+}
+
+#[test]
+fn transform_3d_copy_and_paste_carries_the_effect() {
+    let mut s = Session::new();
+    let a = rect(&mut s);
+    let b = rect(&mut s);
+    let want = fx3d([45.0, 0.0, 0.0], 100.0, [0.0, 50.0], false);
+    s.execute("effect.add", &json!({"ids": [a], "effect": want.clone()})).unwrap();
+    let copied = s.execute("effect.copy", &json!({"id": a, "index": 0})).unwrap();
+    assert_eq!(copied["type"], "transform3D");
+    s.execute("effect.add", &json!({"ids": [b], "type": "transform3D"})).unwrap();
+    s.execute("effect.paste", &json!({"ids": [b], "index": 0})).unwrap();
+    assert_3d(&s, b, 0, &want);
+    // With no index, the paste adds another copy on top.
+    s.execute("effect.paste", &json!({"ids": [b]})).unwrap();
+    assert_3d(&s, b, 1, &want);
 }

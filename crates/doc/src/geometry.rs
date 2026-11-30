@@ -72,7 +72,12 @@ const STROKE_REACH: f64 = 2.5;
 /// Whether `pt` hits `n` itself; in `outline` mode (nothing filled on the canvas) a shape only where
 /// its outline is.
 fn hits_node_itself(doc: &Document, id: NodeId, n: &Node, pt: Point, tol: f64, outline: bool, image: ImageCoverage) -> bool {
-    let inv = doc.world_transform(id).inverse();
+    // A face turned away with Backface off, or seen edge-on, is not drawn and can't be clicked.
+    if n.transform_3d_hidden() {
+        return false;
+    }
+    // Hit where the renderer draws the layer: 3D transform effects project it.
+    let inv = doc.world_render_transform(id).inverse();
     let lp = inv * pt;
     // Tolerance in local units (approximate under scale).
     let tol_l = tol;
@@ -159,7 +164,7 @@ pub type BoolResult<'a> = Option<&'a dyn Fn(NodeId, &Node) -> Option<BezPath>>;
 /// With a result for boolean group `id`, whether `pt` hits it (`None`: no result, test operands).
 fn hits_result(doc: &Document, id: NodeId, n: &Node, pt: Point, tol: f64, result: BoolResult, outline: bool, image: ImageCoverage) -> Option<bool> {
     let path = result.and_then(|f| f(id, n))?;
-    let lp = doc.world_transform(id).inverse() * pt;
+    let lp = doc.world_render_transform(id).inverse() * pt;
     Some(hits_path(n, &path, lp, tol, !outline && path.winding(lp) % 2 != 0, image))
 }
 
@@ -194,6 +199,7 @@ pub fn masked_out(doc: &Document, parent: &Node, c: NodeId, pt: Point) -> bool {
 /// Whether mask `id` draws at `pt` (its shape, or for a group or frame what its layers draw).
 fn covers(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize) -> bool {
     depth < 512
+        && !n.transform_3d_hidden()
         && (hits_node_itself(doc, id, n, pt, 0.0, false, None)
             || n.children.iter().any(|c| doc.node(*c).is_some_and(|k| k.visible && !k.is_mask && covers(doc, *c, k, pt, depth + 1))))
 }
@@ -285,6 +291,10 @@ fn hit_rec(
     if (!n.visible && !also.is_some_and(|a| a.hidden)) || n.locked && !opts.locked {
         return None;
     }
+    // A layer whose 3D effect hides its face draws nothing, nor do its children: nothing to hit.
+    if n.transform_3d_hidden() {
+        return None;
+    }
     if let NodeKind::Section { contents_hidden: true } = n.kind {
         return hits_node_itself(doc, id, n, pt, tol, outline, image).then_some(id);
     }
@@ -345,7 +355,7 @@ pub fn layers_at_opts(
         out: &mut Vec<(NodeId, usize)>,
     ) {
         let Some(n) = doc.node(id) else { return };
-        if !n.visible || n.locked && !opts.locked || depth > 512 {
+        if !n.visible || n.locked && !opts.locked || n.transform_3d_hidden() || depth > 512 {
             return;
         }
         let clips = n.clip && n.kind.is_frame_like();

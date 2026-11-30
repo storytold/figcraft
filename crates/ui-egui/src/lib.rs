@@ -314,6 +314,8 @@ mod tidy_tests;
 #[cfg(test)]
 mod titlebar_tests;
 #[cfg(test)]
+mod transform3d_ui_tests;
+#[cfg(test)]
 mod ui_params_tests;
 #[cfg(test)]
 mod ui_scale_tests;

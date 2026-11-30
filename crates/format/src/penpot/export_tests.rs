@@ -309,6 +309,34 @@ fn shadows_and_blurs_round_trip() {
 }
 
 #[test]
+fn a_3d_transform_is_left_out_of_penpot_with_a_warning() {
+    let mut doc = Document::new("3D");
+    let p = page(&doc);
+    let id = add(&mut doc, p, NodeKind::Rectangle, "Tilted", 0.0, 0.0, 50.0, 50.0);
+    doc.node_mut(id).unwrap().effects = vec![Effect {
+        kind: EffectKind::Transform3D(figcraft_doc::Transform3D { rotation: [45.0, 0.0, 0.0], origin: [50.0, 0.0], ..Default::default() }),
+        visible: true,
+    }];
+    let (bytes, warnings) = export(&doc).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("3D transform") && w.contains("left out")), "{warnings:?}");
+
+    let e = entries(&bytes);
+    let tilted = shape(&e, "Tilted");
+    for key in ["shadow", "blur", "backgroundBlur"] {
+        assert!(tilted.get(key).is_none(), "the 3D effect must not be invented as {key}: {tilted}");
+    }
+}
+
+#[test]
+fn a_plain_rectangle_gets_no_3d_transform_warning() {
+    let mut doc = Document::new("Plain");
+    let p = page(&doc);
+    add(&mut doc, p, NodeKind::Rectangle, "Plain", 0.0, 0.0, 50.0, 50.0);
+    let (_, warnings) = export(&doc).unwrap();
+    assert!(!warnings.iter().any(|w| w.contains("3D transform")), "{warnings:?}");
+}
+
+#[test]
 fn flex_layout_round_trips_with_its_child_order() {
     let mut doc = Document::new("Flex");
     let p = page(&doc);

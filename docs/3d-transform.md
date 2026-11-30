@@ -1,0 +1,205 @@
+# 3D transform
+
+A **3D transform** is a per-layer effect that turns a flat layer in three dimensions and projects it
+back onto the canvas. It is a geometry effect, not a scene: there is no camera, no perspective and no
+depth buffer. The layer keeps its kind and its contents (text stays text, vectors stay vectors,
+images stay images); only where its geometry paints changes.
+
+This page describes the first slice of the feature. [Known limitations](#known-limitations-of-this-slice)
+lists what it does not do yet. The remaining work against the reference product is tracked in
+[gaps.md](gaps.md).
+
+## Adding the effect
+
+- In the Design panel, open **Effects**, use **+**, and choose **3D transform**. The effect can also
+  be added from an effect row's type menu.
+- The new row is labelled **3D transform** and has the usual eye, remove and reorder controls. Its
+  settings appear inline under the row when the row's effect icon is open. This slice has no
+  floating panel.
+- From a script, the control channel or the MCP server, use the ordinary effect commands:
+
+```json
+{"command":"effect.add","params":{"ids":[2],"type":"transform3D"}}
+```
+
+```json
+{"command":"effect.set","params":{"ids":[2],"index":0,"effect":{"type":"transform3D","rotation":[45,0,0],"depth":0,"origin":[50,50],"backface":true}}}
+```
+
+`effect.add` also accepts the name `"3D transform"`. `effect.set` replaces the whole effect, so a
+parameter object that names only `depth` resets the rotations and the origin to their defaults.
+
+## Controls
+
+| Control | Unit | Default | What it does |
+|---|---|---|---|
+| **Rotation X**, **Rotation Y**, **Rotation Z** | degrees | 0° each | Euler angles, applied X first, then Y, then Z (`Rz * Ry * Rx`). Not clamped: 360° and values beyond it are accepted. |
+| **Depth** | document units | 0 | Translation along the layer's local Z axis, applied before projection. |
+| **Origin X**, **Origin Y** | percent of the layer's own box | 50% each | The pivot the rotation turns about. 0%/0% is the top-left corner, 50%/50% the centre, 100%/100% the bottom-right corner. Values are clamped to 0–100%. |
+| **Show back face** | checkbox | on | With it on, a layer turned past edge-on still paints; with it off, the layer paints nothing while its back face is towards the viewer. |
+
+With y-down screen coordinates and z towards the viewer, the sign convention is:
+
+- positive **X** turns the top edge away from the viewer;
+- positive **Y** turns the right edge away;
+- positive **Z** turns the layer clockwise on screen.
+
+**Depth** moves the plane along its own Z axis. Because the projection is orthographic, Depth changes
+the layer's on-screen position only when X or Y rotation is non-zero, and it never changes the
+layer's size. Depth is not a stacking order: it does not decide which layer covers which (see
+[Known limitations](#known-limitations-of-this-slice)).
+
+**Origin** is a percentage of the layer's own box, not of its parent or the page. Changing it moves
+the point the layer folds around.
+
+At an edge-on angle (for example X = 90°) the projected face has no area and the layer paints
+nothing, whatever the back face setting says. A layer turned fully over (for example X = 180°) is
+back-facing; with **Show back face** on it paints mirrored by the projection, and with it off it
+paints nothing.
+
+## Projection and composition
+
+The projection is **orthographic**: local points are rotated, translated by Depth along local Z, and
+then their Z coordinate is dropped. There is no division by Z, so parallel edges stay parallel and
+there is no vanishing point. On a flat layer the whole result is therefore a single 2D affine
+transform, which applies equally to fills, strokes, text, images and effects.
+
+### The affine
+
+For a layer of width `w` and height `h`, rotation `R = Rz * Ry * Rx`, origin `(ox, oy)` in percent,
+the pivot is:
+
+```text
+pivot = (w * ox / 100, h * oy / 100)
+```
+
+Let `M` be the top-left 2×2 part of `R`. A local point `q` projects to:
+
+```text
+projected = M * (q - pivot) + pivot + depth * (R[0][2], R[1][2])
+```
+
+The last term is Depth expressed in the rotated local Z direction. The projected 2×2 determinant is
+zero at edge-on angles and negative when the front face is turned away.
+
+### Local space and nesting
+
+The effect acts in the layer's local space, after its ordinary 2D transform:
+
+```text
+screen = parent_render_transform * node.transform * effect_3d_affine * local_point
+```
+
+The parent term is composed the same way up the tree, so effects nest by the ordinary transform
+rule: a parent's 3D effect carries its children as one group, and a child's own effect acts inside
+the parent's projected space. The layer tree itself does not change; no synthetic group is inserted.
+
+The layer's ordinary X/Y position, width, height and 2D rotation are unchanged. Layout, constraints
+and the Design panel's bounds keep using the 2D transform, while the canvas, render bounds and the
+exports that draw pixels use the render transform.
+
+## Layer types
+
+Every layer kind the canvas draws goes through the same geometry path: rectangles and other shapes,
+frames, groups, text, vectors and boolean results, images, and components and instances. The effect
+does not flatten or rasterise the layer, so a text layer stays an editable text layer and a vector
+stays an editable vector.
+
+What this slice has actually exercised is narrower: the automated tests cover rectangles and a
+parent frame carrying children. Text, vectors, images, booleans, components and instances were not
+each tested, and text edit mode and vector edit mode with the effect on were not tried at all. Treat
+those as untested rather than as known-good.
+
+## Export
+
+| Output | Behaviour |
+|---|---|
+| PNG, JPG, WebP | The rendered pixels follow the projected transform, so the 3D shape is preserved. |
+| PDF | Vector geometry, text, masks and clipping use the render transform, so the projected shape is preserved. |
+| SVG | SVG has no equivalent of a 3D layer transform. The layer is written with its ordinary 2D transform only, and `file.export` / `file.exportLayers` return a warning naming the layers whose 3D transform was left out (at most three names, then a count). |
+| `.fig` | The effect is left out with a warning; the format has no equivalent written by this slice. |
+| Penpot | The effect is left out with a warning. |
+| Android Vector Drawable (`.xml`) | The effect is left out with a warning (unless `vdCompat` is `ignore`). |
+
+Export bounds are measured from the projected shape, so a tilted layer's raster or PDF output
+includes the area it covers rather than only its flat box.
+
+## File data and editing
+
+The effect is stored with the layer as an ordinary effect:
+
+```json
+{"type":"transform3D","rotation":[45,0,0],"depth":0,"origin":[50,50],"backface":true}
+```
+
+`rotation` is `[x, y, z]` in degrees, `depth` is in document units, `origin` is `[xPercent,
+yPercent]`, and `backface` means "show the back face". Missing fields take their defaults, so files
+written before the effect existed open unchanged.
+
+Adding, editing, reordering and removing the effect are ordinary undo steps. Duplicating a layer
+copies the effect and its values, and copying and pasting an effect carries it to another layer.
+Non-finite rotation, depth, origin or box values are replaced by safe defaults when the projection
+is computed.
+
+## Known limitations of this slice
+
+- **No perspective control.** The projection is orthographic only. Whether a perspective control
+  exists in the reference product was not established by the behaviour notes; this slice defines
+  none.
+- **No depth sorting or overlap handling.** Layers paint in document order. A layer moved towards
+  the viewer with Depth does not move in front of another layer, and two 3D faces that overlap on
+  screen paint in layer order rather than by their Z position.
+- **Only the first visible 3D effect on a layer is used.** A second visible 3D effect on the same
+  layer is ignored, not composed with the first. Hiding the first effect reveals the next.
+- **Settings are inline, not a floating panel.** There is no separate 3D panel, preview thumbnail,
+  canvas gizmo or reset control. The controls live under the effect row in the Design panel.
+- **Origin is two number fields.** There is no 3×3 preset grid or separate origin popover; the
+  percentage fields are the whole origin editor.
+- **Mixed values are not shown as "Mixed".** Effect settings appear only when the selected layers'
+  effect lists are identical, values included. A selection whose effects differ shows no shared
+  row, so edit the layers one at a time or set the whole effect through `effect.set` on layers
+  that line up.
+- **No synthetic "3D space" group.** Nested 3D composes through the ordinary parent chain and the
+  layer tree is left alone.
+- **Selection chrome still uses the flat box.** Click hit testing follows the projected shape, but
+  the selection outline, handles, size badge and marquee still use the layer's 2D transform. A
+  projected shape extending past its 2D box can be picked by a click but missed by a marquee. Auto
+  layout and constraints likewise keep using the 2D transform.
+- **Text and vector edit mode with the effect on are untested.** The effect is geometry-only and the
+  layer stays live, but entering edit mode in a tilted view was not tried.
+- **Export parity is incomplete.** SVG, `.fig`, Penpot and Android Vector Drawable lose the effect
+  (with a warning where the format has a warnings channel). There is no way to write the effect as a
+  native 3D transform in those formats yet.
+- **Page-level thumbnails still frame the flat page.** Per-layer export bounds follow the projected
+  shape, but `Document::page_content_bounds` uses the 2D page bounds, so a page whose only tilted
+  layer reaches past its flat box can be cropped in a thumbnail or headless page render.
+- **Generated CSS does not carry it.** Developer Mode lists the effect's values, but the generated
+  CSS does not emit a 3D transform for it.
+
+## Verification status
+
+This page was written from the implementation and its tests in this branch, not from a manual
+session in the running app. The automated tests are:
+
+- `crates/geom/src/transform3d_tests.rs`: the projection, pivot, edge-on and back-face determinants,
+  Depth and non-finite inputs.
+- `crates/doc/src/transform3d_tests.rs`: the render transform staying separate from the 2D transform,
+  2D rotation composing outside the effect, hidden back faces, render bounds, a parent carrying its
+  children, and click hit testing on the projected shape (including a projected corner outside the
+  2D box and back-face/edge-on layers).
+- `crates/render/src/transform3d_tests.rs`: painted area, edge-on, back face, 2D and 3D composition,
+  and the pivot.
+- `crates/engine/src/effects_tests.rs`: add, set, defaults, multi-selection, duplicate, undo/redo,
+  copy/paste and rejecting unknown fields.
+- `crates/pdf/src/transform3d_tests.rs`, `crates/svg/src/transform3d_tests.rs` and
+  `crates/engine/src/export_behaviour_tests.rs`: PDF keeps the projected vector shape; SVG writes
+  the flat layer and `file.export` warns; PNG and PDF do not add the SVG warning.
+- `crates/format/src/fig/export_tests.rs`, `crates/format/src/penpot/export_tests.rs` and
+  `crates/vectordrawable/src/transform3d_tests.rs`: the effect is left out with a warning and no
+  invented field, while a plain layer gets no 3D warning.
+- `crates/ui-egui/src/transform3d_ui_tests.rs`: a field edit sets the whole effect and keeps its
+  other values.
+
+Not run for this page: a manual canvas session, text or vector editing with the effect on, masks
+and clips on tilted layers, non-uniform parent scale, or opening the exported PNG, PDF and SVG files
+in other software.

@@ -115,8 +115,9 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => json!({"format": format.ext(), "data": base64::engine::general_purpose::STANDARD.encode(&bytes)}),
     };
-    // Android Vector Drawables say what they changed or left out (an empty list when nothing).
-    if format == ExportFormat::VectorDrawable {
+    // Android Vector Drawables say what they changed or left out (an empty list when nothing);
+    // SVG says when 3D transform effects were left out.
+    if format == ExportFormat::VectorDrawable || !warnings.is_empty() {
         out["warnings"] = json!(warnings);
     }
     Ok(out)
@@ -375,7 +376,7 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
         let scale = export_scale(doc, &[job.id], &setting);
         let (bytes, warnings) = export_file(doc, &[job.id], &setting, scale)?;
         let mut f = json!({"name": job.file, "id": job.id, "bytes": bytes.len()});
-        if setting.format == ExportFormat::VectorDrawable {
+        if setting.format == ExportFormat::VectorDrawable || !warnings.is_empty() {
             f["warnings"] = json!(warnings);
         }
         match &dir {

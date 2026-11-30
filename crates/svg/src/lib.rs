@@ -1336,3 +1336,5 @@ mod pattern_depth_tests;
 mod raster_fx_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod transform3d_tests;

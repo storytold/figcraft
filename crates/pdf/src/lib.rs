@@ -203,7 +203,7 @@ fn write_inner(doc: &Document, pages: &[(Vec<NodeId>, Rect)], opts: &PdfOptions)
         // Nothing is drawn past the bleed (the marks live there).
         let clipped = print.extends_page() && sheet.push_bleed_clip(&mut s);
         for id in ids {
-            let parent_xf = doc.node(*id).and_then(|n| n.parent).map(|p| doc.world_transform(p)).unwrap_or(Affine::IDENTITY);
+            let parent_xf = doc.parent_render_transform(*id);
             ex.node(&mut s, *id, ex.page_origin * parent_xf, 0, false);
         }
         if clipped {
@@ -237,3 +237,5 @@ mod pattern_depth_tests;
 mod print_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod transform3d_tests;

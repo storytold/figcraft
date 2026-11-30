@@ -109,3 +109,5 @@ pub fn try_export(doc: &Document, ids: &[NodeId], opts: &VdOptions) -> Result<Vd
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod transform3d_tests;

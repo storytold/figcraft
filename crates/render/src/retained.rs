@@ -573,7 +573,7 @@ fn moved_points_area(before: &Document, after: &Document, page: NodeId, id: Node
     if as_after != *b {
         return None;
     }
-    let (wa, wb) = (before.world_transform(id), after.world_transform(id));
+    let (wa, wb) = (before.world_render_transform(id), after.world_render_transform(id));
     // The box following the points moves the layer; anything else a transform does (a scale, a
     // turn) changes every stroke's width or direction on the page, whether its path moved or not.
     let (ca, cb) = (wa.as_coeffs(), wb.as_coeffs());

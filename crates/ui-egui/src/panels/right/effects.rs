@@ -1,3 +1,5 @@
+use figcraft_doc::Transform3D;
+
 use super::menu::{context_popup, menu_check, menu_item, menu_popup, row, row_context_menu, row_rect, row_target};
 use super::{
     Blur, BlurType, Document, Effect, EffectKind, FieldEdit, FigApp, Glass, GridAlign, GridKind, Icon, Id, LayoutGrid, Lead, ListDrag,
@@ -136,8 +138,8 @@ fn fx_field_in(
     crate::variable_ui::number_field(app, ui, ids, &format!("effects/{i}/{prop}"), Id::unique(("fx", prop, i)), lead, value, suffix, width)
 }
 
-/// Draw type-specific effect fields for shadows, blurs, noise, texture and glass, using live
-/// scrub edits that stay one undo step and bindable colour fields.
+/// Draw type-specific effect fields for shadows, blurs, noise, texture, glass and the 3D
+/// transform, using live scrub edits that stay one undo step and bindable colour fields.
 fn effect_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &Effect) {
     let half = widgets::col_width(ui.available_width());
     let set = |app: &mut FigApp, e2: Effect, scrub: Option<bool>| {
@@ -340,6 +342,44 @@ fn effect_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &
             row(ui, 32.0, |ui| {
                 let ed = fx_field_in(app, ui, ids, i, "splay", Lead::Text(tr("Splay")), pct(g.splay), "%", half);
                 edit(app, ed, &|v| with(&|gl| gl.splay = unit(v)));
+            });
+        }
+        EffectKind::Transform3D(t) => {
+            let with = |f: &dyn Fn(&mut Transform3D)| {
+                tweaked(e, |k| {
+                    if let EffectKind::Transform3D(t2) = k {
+                        f(t2);
+                    }
+                })
+            };
+            // The origin labels need more room than half a column, so the pair fills the row.
+            let inner = ui.available_width() - widgets::PAD - widgets::PAD_RIGHT;
+            let third = ((inner - widgets::GUTTER * 2.0) / 3.0).max(40.0);
+            let pair = ((inner - widgets::GUTTER) / 2.0).max(40.0);
+            widgets::sublabels(ui, tr("Rotation"), None);
+            row(ui, 32.0, |ui| {
+                let ed = fx_field_in(app, ui, ids, i, "rotationX", Lead::Text("X"), Some(t.rotation[0]), "°", third);
+                edit(app, ed, &|v| with(&|t2| t2.rotation[0] = v));
+                let ed = fx_field_in(app, ui, ids, i, "rotationY", Lead::Text("Y"), Some(t.rotation[1]), "°", third);
+                edit(app, ed, &|v| with(&|t2| t2.rotation[1] = v));
+                let ed = fx_field_in(app, ui, ids, i, "rotationZ", Lead::Text("Z"), Some(t.rotation[2]), "°", third);
+                edit(app, ed, &|v| with(&|t2| t2.rotation[2] = v));
+            });
+            row(ui, 32.0, |ui| {
+                let ed = fx_field_in(app, ui, ids, i, "depth", Lead::Text(tr("Depth")), Some(t.depth), "", ui.available_width());
+                edit(app, ed, &|v| with(&|t2| t2.depth = v));
+            });
+            row(ui, 32.0, |ui| {
+                // The pivot is a percentage of the layer's own box; this slice keeps it in 0–100.
+                let ed = fx_field_in(app, ui, ids, i, "originX", Lead::Text(tr("Origin X")), Some(t.origin[0]), "%", pair);
+                edit(app, ed, &|v| with(&|t2| t2.origin[0] = v.clamp(0.0, 100.0)));
+                let ed = fx_field_in(app, ui, ids, i, "originY", Lead::Text(tr("Origin Y")), Some(t.origin[1]), "%", pair);
+                edit(app, ed, &|v| with(&|t2| t2.origin[1] = v.clamp(0.0, 100.0)));
+            });
+            row(ui, 32.0, |ui| {
+                if widgets::checkbox(ui, t.backface, tr("Show back face")) {
+                    set(app, with(&|t2| t2.backface = !t2.backface), None);
+                }
             });
         }
     }

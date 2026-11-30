@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::Session;
 use crate::params::id_of;
-use figcraft_doc::{Effect, EffectKind, NodeId};
+use figcraft_doc::{Effect, EffectKind, NodeId, Transform3D};
 
 fn ex(s: &mut Session, cmd: &str, p: Value) -> Value {
     s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"))
@@ -567,4 +567,44 @@ fn export_rejects_an_invalid_layer_id_instead_of_exporting_the_page() {
         }
     }
     assert!(s.execute("file.export", &json!({"format": "svg"})).is_ok());
+}
+
+/// A visible 3D rotation about X, as `effect.set` stores it.
+fn tilt_x_45() -> Effect {
+    Effect { kind: EffectKind::Transform3D(Transform3D { rotation: [45.0, 0.0, 0.0], ..Transform3D::default() }), visible: true }
+}
+
+/// SVG has no 3D layer transform: `file.export` says which layers lost it. PNG and PDF draw the
+/// projected shape, so they add no warning.
+#[test]
+fn svg_export_warns_that_a_3d_transform_was_left_out() {
+    let mut s = Session::new();
+    let r = rect(&mut s, 0.0, 0.0, 300.0, 300.0, "#FF0000", None);
+    name(&mut s, r, "Tilted card");
+    ex(&mut s, "effect.add", json!({"ids": [r], "type": "transform3D"}));
+    ex(
+        &mut s,
+        "effect.set",
+        json!({"ids": [r], "index": 0, "effect": {"type": "transform3D", "rotation": [45, 0, 0], "depth": 0, "origin": [50, 50], "backface": true}}),
+    );
+    let svg = ex(&mut s, "file.export", json!({"ids": [r], "format": "svg"}));
+    let warnings = svg["warnings"].as_array().unwrap_or_else(|| panic!("SVG export has no warnings: {svg}"));
+    assert_eq!(warnings.len(), 1, "{svg}");
+    let warning = warnings[0].as_str().unwrap_or_default();
+    assert!(warning.contains("3D transform") && warning.contains("Tilted card"), "{svg}");
+    for format in ["png", "pdf"] {
+        let out = ex(&mut s, "file.export", json!({"ids": [r], "format": format}));
+        assert!(out.get("warnings").is_none(), "{format} draws the projection, so it must not warn: {out}");
+    }
+}
+
+/// An invisible effect changes nothing on the canvas or in an export, so SVG does not warn.
+#[test]
+fn a_hidden_3d_transform_does_not_warn_on_svg_export() {
+    let mut s = Session::new();
+    let r = rect(&mut s, 0.0, 0.0, 300.0, 300.0, "#FF0000", None);
+    name(&mut s, r, "Tilted card");
+    s.doc_mut().unwrap().get_mut(r).unwrap().effects = vec![Effect { visible: false, ..tilt_x_45() }];
+    let svg = ex(&mut s, "file.export", json!({"ids": [r], "format": "svg"}));
+    assert!(svg.get("warnings").is_none(), "a hidden 3D transform is not left out of anything: {svg}");
 }

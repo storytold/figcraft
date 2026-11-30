@@ -3,7 +3,7 @@
 use crate::NodeId;
 use crate::props::{
     AutoLayout, ChildLayout, Constraints, Corners, Effect, EffectKind, ExportSetting, LayoutGrid, SPREAD_MITER_LIMIT, StrokeAlign, StrokeCap,
-    StrokeProps,
+    StrokeProps, Transform3D,
 };
 use crate::proto::{Interaction, Overflow, ScrollPosition};
 use crate::shared::Shared;
@@ -797,6 +797,38 @@ impl Node {
         matches!(self.kind, NodeKind::Page { .. })
     }
 
+    /// The first visible 3D transform effect on this node, if any. A node with several 3D effects
+    /// uses the first; they are not composed (see [`Transform3D`]).
+    pub fn transform_3d(&self) -> Option<&Transform3D> {
+        self.effects.iter().filter(|e| e.visible).find_map(|e| match &e.kind {
+            EffectKind::Transform3D(t) => Some(t),
+            _ => None,
+        })
+    }
+
+    /// The orthographic affine this node's 3D transform effect projects onto its local plane;
+    /// [`Affine::IDENTITY`] when it has none.
+    pub fn transform_3d_affine(&self) -> Affine {
+        match self.transform_3d() {
+            Some(t) => figcraft_geom::transform_3d_affine(t.rotation, t.depth, t.origin, self.width, self.height),
+            None => Affine::IDENTITY,
+        }
+    }
+
+    /// This node's own transform as a renderer draws it: its ordinary 2D transform outside its 3D
+    /// effect, which acts in the node's local space.
+    pub fn render_transform(&self) -> Affine {
+        self.transform * self.transform_3d_affine()
+    }
+
+    /// Whether this node's 3D effect shows nothing: the back face is turned away and the effect
+    /// hides it, or the projected face is edge-on.
+    pub fn transform_3d_hidden(&self) -> bool {
+        let Some(t) = self.transform_3d() else { return false };
+        (!t.backface && figcraft_geom::transform_3d_is_back_facing(t.rotation))
+            || figcraft_geom::transform_3d_determinant(t.rotation).abs() < EDGE_ON_EPSILON
+    }
+
     /// A board object selected and moved as a whole (a sticky, a shape with text, a stamp…).
     pub fn is_board_atom(&self) -> bool {
         self.board.as_ref().is_some_and(crate::BoardItem::is_atom)
@@ -1076,6 +1108,10 @@ impl Node {
 /// The most one effect's reach counts for (document units) when reaches are added up: far past any
 /// canvas, and a sum of any number of them (or of their squares) stays finite.
 const MAX_EFFECT_REACH: f64 = 1e100;
+
+/// How close to zero a 3D effect's projected determinant counts as edge-on: the face shows no
+/// area, so nothing is drawn.
+const EDGE_ON_EPSILON: f64 = 1e-6;
 
 /// How many times its radius a drop shadow's blur reaches past the shape when everything it paints
 /// counts: three standard deviations of a blur whose deviation is half the radius.

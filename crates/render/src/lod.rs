@@ -208,7 +208,7 @@ pub fn splat_fills(pix: &mut Pixmap, n: &Node, xf: Affine) -> bool {
 /// Splat node `n` (whose transform is already in `xf`) and its subtree onto `pix`. `clip` is the
 /// device rectangle clipping frames above leave visible; `alpha` the opacity they multiply in.
 pub fn splat_subtree(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, clip: Option<Rect>, alpha: f32, depth: usize) {
-    if depth > 256 || ctx.skip.contains(&n.id) || !n.visible || n.is_mask {
+    if depth > 256 || ctx.skip.contains(&n.id) || !n.visible || n.is_mask || n.transform_3d_hidden() {
         return;
     }
     let alpha = alpha * n.opacity.clamp(0.0, 1.0);
@@ -238,7 +238,7 @@ pub fn splat_subtree(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, clip: Op
             clip
         };
         for c in n.paint_order().filter_map(|c| ctx.bounds.node(ctx.doc, c)) {
-            splat_subtree(ctx, pix, c, xf * c.transform, clip, alpha, depth + 1);
+            splat_subtree(ctx, pix, c, xf * c.render_transform(), clip, alpha, depth + 1);
         }
     }
     if n.has_visible_stroke() && !matches!(n.kind, NodeKind::Text(_)) {

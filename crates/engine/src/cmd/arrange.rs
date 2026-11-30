@@ -586,6 +586,8 @@ pub fn scale_node(doc: &mut Document, id: NodeId, k: f64) -> Result<()> {
                     // From the frost it draws with (an older file's past 100 draws at 100).
                     g.frost = (g.sanitized().frost * k).min(figcraft_doc::Glass::MAX_FROST);
                 }
+                // Rotations and origin percentages don't scale; the Z translation is a length.
+                EffectKind::Transform3D(t) => t.depth *= k,
             }
         }
         if let Some(l) = n.layout.as_mut() {

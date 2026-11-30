@@ -1,4 +1,5 @@
-//! Effect kinds: names, files from before noise/texture grew modes, glass values and reach.
+//! Effect kinds: names, files from before noise/texture grew modes, glass values, 3D transform
+//! defaults and reach.
 
 use crate::*;
 
@@ -156,6 +157,59 @@ fn stacked_layer_effects_reach_together_and_shadows_from_there() {
     // Hidden effects reach nowhere.
     n.effects = vec![Effect { visible: false, ..blur(10.0) }];
     assert_eq!(n.layer_effects_reach(), 0.0);
+}
+
+#[test]
+fn transform_3d_effect_round_trips_and_fills_defaults() {
+    // A new effect starts flat, centred and showing its back face.
+    let e = Effect::transform_3d();
+    let EffectKind::Transform3D(t) = &e.kind else { panic!("{e:?}") };
+    assert_eq!((t.rotation, t.depth, t.origin, t.backface), ([0.0; 3], 0.0, [50.0, 50.0], true));
+    // A file that names only the type gets the same defaults.
+    let e: Effect = serde_json::from_str(r#"{"type":"transform3D"}"#).unwrap();
+    let EffectKind::Transform3D(t) = &e.kind else { panic!("{e:?}") };
+    assert_eq!((t.rotation, t.depth, t.origin, t.backface), ([0.0; 3], 0.0, [50.0, 50.0], true));
+    assert!(e.visible);
+    // The contract's JSON shape reads and writes back unchanged.
+    let e: Effect =
+        serde_json::from_str(r#"{"type":"transform3D","rotation":[45,0,0],"depth":10,"origin":[0,100],"backface":false,"visible":true}"#).unwrap();
+    let EffectKind::Transform3D(t) = &e.kind else { panic!("{e:?}") };
+    assert_eq!((t.rotation, t.depth, t.origin, t.backface), ([45.0, 0.0, 0.0], 10.0, [0.0, 100.0], false));
+    let back: Effect = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
+    assert_eq!(back, e);
+    let v = serde_json::to_value(Effect::transform_3d()).unwrap();
+    assert_eq!(v["type"], "transform3D");
+    assert_eq!(v["rotation"], serde_json::json!([0.0, 0.0, 0.0]));
+    assert_eq!(v["origin"], serde_json::json!([50.0, 50.0]));
+    assert_eq!(v["backface"], true);
+}
+
+#[test]
+fn transform_3d_type_name_and_label() {
+    assert!(Effect::TYPES.contains(&("3D transform", "transform3D")));
+    for name in ["transform3D", "3d transform", "TRANSFORM_3D"] {
+        let e = Effect::of_type(name).unwrap();
+        assert!(matches!(e.kind, EffectKind::Transform3D(_)), "{name}");
+        assert_eq!(e.label(), "3D transform");
+        assert!(e.visible);
+    }
+    assert!(Effect::of_type("3d").is_none());
+}
+
+#[test]
+fn transform_3d_effect_paints_nothing_of_its_own() {
+    let e = Effect::transform_3d();
+    assert_eq!(e.reach(), 0.0);
+    assert_eq!(e.backdrop_radius(), 0.0);
+    assert!(!e.moves_the_layer());
+    assert!(e.color(false).is_none());
+    assert!(e.color(true).is_none());
+    // A hidden effect is a no-op the same way.
+    let hidden = Effect { visible: false, ..Effect::transform_3d() };
+    assert_eq!(hidden.reach(), 0.0);
+    assert_eq!(hidden.backdrop_radius(), 0.0);
+    assert!(!hidden.moves_the_layer());
+    assert!(hidden.color(false).is_none());
 }
 
 #[test]
