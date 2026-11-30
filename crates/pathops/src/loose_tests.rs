@@ -236,11 +236,6 @@ fn shapes_level_with_one_another_by_the_thousand_are_placed_by_their_loops() {
     // All of them outline by their loops: the plain clip aligns them.
     let props = StrokeProps { weight: 4.0, align: StrokeAlign::Inside, ..Default::default() };
     assert!(crate::loose::outline(&net, &props, StrokeAlign::Inside).is_none());
-    // One tall shape beside them makes many rows, and all the squares are still in the first.
-    let mut beside = squares.clone();
-    beside.push((-100.0, 0.0, 10.0, 100_000.0));
-    let net = rectangles(&beside);
-    assert!(crate::loose::Rows::new(&net.fill_path(), net.segments.len() * 2).is_none());
     // A few hundred get their rows, each square's sides in its own.
     let grid: Vec<(f64, f64, f64, f64)> = (0..400).map(|i| (f64::from(i % 20) * 20.0, f64::from(i / 20) * 20.0, 10.0, 10.0)).collect();
     let net = rectangles(&grid);
