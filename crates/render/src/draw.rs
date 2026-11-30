@@ -1,5 +1,6 @@
 //! Recursive scene drawing.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1332,19 +1333,68 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
 
 fn draw_children(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize) {
     let kids = &n.children;
-    // Layers paint in document order whatever their 3D transform says: this slice has no depth
-    // sort or z-buffer, so overlapping 3D faces draw as the layer list orders them.
     // Each child looked up once: in a large document a lookup is a good part of a layer's cost.
     let nodes: Vec<Option<&Node>> = kids.iter().map(|c| ctx.bounds.node(ctx.doc, *c)).collect();
+    // The plain content between two masks is one paint run, so it draws as a whole in depth order
+    // when any of it has a visible 3D transform. A mask opens the content it clips and stays first
+    // in it: a masked run keeps its document place and draws as one block.
+    let mut plain: Vec<NodeId> = Vec::new();
     for run in Document::paint_runs_of(&nodes, n.layout.as_ref().is_some_and(|l| l.reverse_z)) {
         let (Some(&c), Some(Some(cn))) = (kids.get(run.start), nodes.get(run.start)) else { continue };
         if cn.is_mask && cn.visible {
-            // Everything above the mask (until the next mask) is clipped by its alpha.
-            draw_masked(ctx, pix, c, kids.get(run.start + 1..run.end).unwrap_or(&[]), xf, depth);
+            draw_plain_run(ctx, pix, &plain, xf, depth);
+            plain.clear();
+            let content = kids.get(run.start + 1..run.end).unwrap_or(&[]);
+            draw_masked(ctx, pix, c, &depth_order(ctx, content), xf, depth);
         } else {
+            plain.push(c);
+        }
+    }
+    draw_plain_run(ctx, pix, &plain, xf, depth);
+}
+
+/// Draw one parent's plain content: in depth order when any of it has a visible 3D transform,
+/// document order otherwise (see [`depth_order`]).
+fn draw_plain_run(ctx: &Ctx, pix: &mut Pixmap, ids: &[NodeId], xf: Affine, depth: usize) {
+    for id in depth_order(ctx, ids).iter() {
+        if let Some(cn) = ctx.bounds.node(ctx.doc, *id) {
             draw_layer(ctx, pix, cn, xf, depth + 1);
         }
     }
+}
+
+/// The order `ids` paint in: by the projected Z of each layer's centre, farthest first, when they
+/// share a parent and any of them has a visible 3D transform; the caller's order otherwise. Equal
+/// Z keeps that order (`sort_by` is stable).
+///
+/// A parent's own 3D transform is common to all its children, so it cannot change their relative
+/// order and is not composed here. This is a painter's order, not a depth buffer: a child's own
+/// descendants and intersecting faces are not split or sorted per pixel.
+pub(crate) fn depth_order<'a>(ctx: &Ctx, ids: &'a [NodeId]) -> Cow<'a, [NodeId]> {
+    let node = |id: &NodeId| ctx.bounds.node(ctx.doc, *id);
+    // Centre Z is local to a parent: layers under different parents (a selection or an export
+    // across frames and groups) have no comparable Z and keep the caller's order.
+    let Some(first) = ids.first() else { return Cow::Borrowed(ids) };
+    let parent = node(first).and_then(|n| n.parent);
+    let mut any_3d = false;
+    for id in ids {
+        let n = node(id);
+        if n.and_then(|n| n.parent) != parent {
+            return Cow::Borrowed(ids);
+        }
+        any_3d |= n.is_some_and(Node::has_visible_3d);
+    }
+    if !any_3d {
+        return Cow::Borrowed(ids);
+    }
+    let z = |id: &NodeId| node(id).map_or(0.0, Node::transform_3d_center_z);
+    // Already in depth order (a caller sorted the run first): no copy.
+    if ids.windows(2).all(|pair| z(&pair[0]) <= z(&pair[1])) {
+        return Cow::Borrowed(ids);
+    }
+    let mut order = ids.to_vec();
+    order.sort_by(|a, b| z(a).total_cmp(&z(b)));
+    Cow::Owned(order)
 }
 
 #[cfg(test)]
@@ -1436,9 +1486,12 @@ fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, mask_id: NodeId, content: &[NodeId],
     let kind = if m.is_some_and(|m| m.mask_type == figcraft_doc::MaskType::Luminance) { MaskType::Luminance } else { MaskType::Alpha };
     let mask = Mask::from_pixmap(mask_px.as_ref(), kind);
     {
+        // Content above the mask draws in depth order (`draw_children` passes it ordered; this
+        // keeps any caller that does not the same).
+        let content = depth_order(ctx, content);
         let under = Under { clip: Some(&mask), ..Under::new(pix, (ax, ay), ctx.under) };
         let sub = Ctx { under: Some(&under), ..*ctx };
-        for c in content {
+        for c in content.iter() {
             draw_node(&sub, &mut layer, *c, axf, depth + 1);
         }
     }

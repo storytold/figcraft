@@ -346,7 +346,9 @@ fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Opti
     match opts.solo.filter(|id| *id != page && doc.page_of(*id) == Some(page)) {
         Some(id) => draw::draw_node(&ctx, &mut pix, id, xf * parent_transform(doc, id), 0),
         None => {
-            for c in &p.children {
+            // The page's direct children are a paint run of their own: depth-ordered when any of
+            // them has a visible 3D transform, document order otherwise.
+            for c in draw::depth_order(&ctx, &p.children).iter() {
                 draw::draw_node(&ctx, &mut pix, *c, xf, 0);
             }
         }
@@ -354,7 +356,8 @@ fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Opti
     Some(pix)
 }
 
-/// Render several nodes (in z-order) into an existing pixmap through `view`.
+/// Render several nodes (in z-order) into an existing pixmap through `view`: depth-ordered when
+/// they share a parent and have visible 3D transforms, the caller's order otherwise.
 pub fn render_nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap) {
     nodes_into(doc, ids, view, pix, 0.0, None);
 }
@@ -379,7 +382,9 @@ fn nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap, tim
     };
     // 0, but inside an exporter's [`at_layer_depth`] its depth: one cap for both (#1082).
     let depth = draw::layer_depth();
-    for id in ids {
+    // Ids from one parent are one paint run and depth-order; across parents the caller's order
+    // stands (their local Z values are not comparable).
+    for id in draw::depth_order(&ctx, ids).iter() {
         draw::draw_node(&ctx, pix, *id, view.transform() * parent_transform(doc, *id), depth);
     }
 }

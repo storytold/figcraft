@@ -15,7 +15,7 @@ use kurbo::Affine;
 /// first). The origin is clamped to `0..=100`; non-finite inputs fall back to their defaults
 /// (zero degrees, zero depth, a centred origin, an empty box).
 pub fn transform_3d_affine(rotation_deg: [f64; 3], depth: f64, origin: [f64; 2], width: f64, height: f64) -> Affine {
-    let rows = projected_rotation(rotation_deg);
+    let rows = rotation_rows(rotation_deg);
     let [m00, m01, m02] = rows[0];
     let [m10, m11, m12] = rows[1];
     let [px, py] = pivot(origin, width, height);
@@ -35,18 +35,27 @@ pub fn transform_3d_is_back_facing(rotation_deg: [f64; 3]) -> bool {
 
 /// The projected 2x2 determinant; 0 means edge-on.
 pub fn transform_3d_determinant(rotation_deg: [f64; 3]) -> f64 {
-    let [[a, b, _], [c, d, _]] = projected_rotation(rotation_deg);
+    let [[a, b, _], [c, d, _], _] = rotation_rows(rotation_deg);
     a * d - b * c
 }
 
-/// The first two rows of `R = Rz * Ry * Rx`, row-major. The third row never affects the
-/// projection of a flat layer.
-fn projected_rotation(rotation_deg: [f64; 3]) -> [[f64; 3]; 2] {
+/// The Z coordinate after the effect: local point `(x, y, 0)`, rotated, with `depth` along local Z.
+///
+/// Uses the same rotation, pivot and sanitising as [`transform_3d_affine`]. Z grows toward the
+/// viewer, so a larger result is nearer.
+pub fn transform_3d_z(rotation_deg: [f64; 3], depth: f64, origin: [f64; 2], width: f64, height: f64, x: f64, y: f64) -> f64 {
+    let [_, _, [m20, m21, m22]] = rotation_rows(rotation_deg);
+    let [px, py] = pivot(origin, width, height);
+    m20 * (finite_or_zero(x) - px) + m21 * (finite_or_zero(y) - py) + m22 * finite_or_zero(depth)
+}
+
+/// The rows of `R = Rz * Ry * Rx`, row-major.
+fn rotation_rows(rotation_deg: [f64; 3]) -> [[f64; 3]; 3] {
     let [x, y, z] = rotation_deg.map(|deg| finite_or_zero(deg).to_radians());
     let (sx, cx) = x.sin_cos();
     let (sy, cy) = y.sin_cos();
     let (sz, cz) = z.sin_cos();
-    [[cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx], [sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx]]
+    [[cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx], [sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx], [-sy, cy * sx, cy * cx]]
 }
 
 /// The pivot in the layer's local box: `origin` percent along each axis, clamped to the box.

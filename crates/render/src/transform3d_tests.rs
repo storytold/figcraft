@@ -1,9 +1,11 @@
 //! A layer's 3D transform effect in the renderer: the projected layer is what paints, an edge-on
-//! or turned-away layer paints nothing, and the ordinary 2D transform stays outside the 3D effect.
-//! Scenes are one red 100 × 100 rectangle on a white 200 × 200 view at 1×.
+//! or turned-away layer paints nothing, the ordinary 2D transform stays outside the 3D effect, and
+//! overlapping 3D layers paint by the projected Z of their centres, farthest first.
+//! Scenes are one red 100 × 100 rectangle on a white 200 × 200 view at 1×, unless a test says
+//! otherwise.
 
-use figcraft_color::Paint;
-use figcraft_doc::{Document, Effect, EffectKind, NodeId, NodeKind, Transform3D};
+use figcraft_color::{Color, Paint};
+use figcraft_doc::{Document, Effect, EffectKind, MaskType, NodeId, NodeKind, Transform3D};
 use figcraft_geom::Affine;
 use tiny_skia::Pixmap;
 
@@ -63,6 +65,46 @@ fn nested_scene() -> (Document, NodeId, NodeId) {
 fn set_3d(d: &mut Document, id: NodeId, rotation: [f64; 3], origin: [f64; 2], backface: bool) {
     let effect = Effect { kind: EffectKind::Transform3D(Transform3D { rotation, depth: 0.0, origin, backface }), visible: true };
     d.get_mut(id).unwrap().effects = vec![effect];
+}
+
+/// Give `id` a visible 3D transform that only moves it along local Z by `depth`.
+fn set_depth(d: &mut Document, id: NodeId, depth: f64) {
+    let effect =
+        Effect { kind: EffectKind::Transform3D(Transform3D { rotation: [0.0; 3], depth, origin: [50.0, 50.0], backface: true }), visible: true };
+    d.get_mut(id).unwrap().effects = vec![effect];
+}
+
+/// A colour's painted RGB.
+fn rgb(h: &str) -> [u8; 3] {
+    let [r, g, b, _] = hex(h).to_rgba8();
+    [r, g, b]
+}
+
+/// A group on the page holding a red 300 × 300 rectangle at (0, 0) and a blue one at (100, 100):
+/// they overlap over the middle of the 200 × 200 view, red first in document order.
+fn overlapping_scene() -> (Document, NodeId, NodeId) {
+    let (mut d, p) = page();
+    let g = d.create(p, NodeKind::Group, "G", 0.0, 0.0, 300.0, 300.0).unwrap();
+    let red = rect(&mut d, g, (0.0, 0.0, 300.0, 300.0), vec![Paint::solid(hex("FF0000"))]);
+    let blue = rect(&mut d, g, (100.0, 100.0, 300.0, 300.0), vec![Paint::solid(hex("0000FF"))]);
+    (d, red, blue)
+}
+
+/// The page through the canvas path ([`crate::render_view_single`]) on a white 200 × 200 view at 1×.
+fn render_page(d: &Document, page: NodeId) -> Pixmap {
+    let view = crate::View { origin: (0.0, 0.0), scale: 1.0, width: 200, height: 200 };
+    crate::render_view_single(d, page, &view, &crate::Options { background: Some(Color::WHITE), ..Default::default() }).expect("a page render")
+}
+
+/// A red 300 × 300 layer under one group and a blue one under another group, both groups at the
+/// page origin: the layers overlap over the middle of the 200 × 200 view.
+fn different_parents_scene() -> (Document, NodeId, NodeId) {
+    let (mut d, p) = page();
+    let a = d.create(p, NodeKind::Group, "A", 0.0, 0.0, 300.0, 300.0).unwrap();
+    let red = rect(&mut d, a, (0.0, 0.0, 300.0, 300.0), vec![Paint::solid(hex("FF0000"))]);
+    let b = d.create(p, NodeKind::Group, "B", 0.0, 0.0, 300.0, 300.0).unwrap();
+    let blue = rect(&mut d, b, (100.0, 100.0, 300.0, 300.0), vec![Paint::solid(hex("0000FF"))]);
+    (d, red, blue)
 }
 
 /// Turn `id` by `degrees` about its own centre (the ordinary 2D rotation).
@@ -189,4 +231,92 @@ fn a_childs_backface_setting_does_not_resurrect_a_hidden_parent() {
     assert!(ink(&render(&d)).is_some(), "the child paints when the parent is not hidden");
     set_3d(&mut d, parent, [180.0, 0.0, 0.0], [50.0, 50.0], false);
     assert!(ink(&render(&d)).is_none(), "the child's back face setting does not override the hidden parent");
+}
+
+#[test]
+fn without_3d_document_order_is_unchanged() {
+    let (d, _red, _blue) = overlapping_scene();
+    assert_eq!(px(&render(&d), 150, 150), rgb("0000FF"), "the later layer paints over the earlier one");
+}
+
+#[test]
+fn a_nearer_3d_layer_paints_over_a_farther_one() {
+    let (mut d, red, blue) = overlapping_scene();
+    // Depth 100 is nearer the viewer than depth 0, so the red layer comes forward over the blue
+    // one that is later in document order.
+    set_depth(&mut d, red, 100.0);
+    set_depth(&mut d, blue, 0.0);
+    let p = render(&d);
+    assert_eq!(px(&p, 150, 150), rgb("FF0000"), "the Depth 100 layer paints over the Depth 0 one");
+    assert_eq!(px(&p, 50, 50), rgb("FF0000"), "the red layer still paints where they don't overlap");
+}
+
+#[test]
+fn swapping_depths_flips_which_layer_is_seen() {
+    let (mut d, red, blue) = overlapping_scene();
+    set_depth(&mut d, red, 100.0);
+    set_depth(&mut d, blue, 0.0);
+    assert_eq!(px(&render(&d), 150, 150), rgb("FF0000"), "red is nearest");
+    set_depth(&mut d, red, 0.0);
+    set_depth(&mut d, blue, 100.0);
+    assert_eq!(px(&render(&d), 150, 150), rgb("0000FF"), "with the depths swapped, blue is nearest");
+}
+
+#[test]
+fn equal_depth_keeps_document_order() {
+    let (mut d, red, blue) = overlapping_scene();
+    set_depth(&mut d, red, 50.0);
+    set_depth(&mut d, blue, 50.0);
+    assert_eq!(px(&render(&d), 150, 150), rgb("0000FF"), "equal Z draws in document order, so blue stays on top");
+}
+
+#[test]
+fn top_level_page_layers_paint_in_depth_order() {
+    // The page's own children draw one by one in the canvas and export paths, not through a
+    // parent's `draw_children`: they have to sort the same way.
+    let (mut d, p) = page();
+    let red = rect(&mut d, p, (0.0, 0.0, 300.0, 300.0), vec![Paint::solid(hex("FF0000"))]);
+    let blue = rect(&mut d, p, (100.0, 100.0, 300.0, 300.0), vec![Paint::solid(hex("0000FF"))]);
+    assert_eq!(px(&render_page(&d, p), 150, 150), rgb("0000FF"), "without 3D the later top-level layer is on top");
+    set_depth(&mut d, red, 100.0);
+    set_depth(&mut d, blue, 0.0);
+    assert_eq!(px(&render_page(&d, p), 150, 150), rgb("FF0000"), "the Depth 100 top-level layer paints over the Depth 0 one");
+    // Drawn as a list, as the export and test paths do, the page's children keep that order.
+    assert_eq!(px(&render(&d), 150, 150), rgb("FF0000"), "top-level layers keep the depth order when drawn as a list");
+}
+
+#[test]
+fn different_parents_keep_the_callers_order() {
+    // Local centre Z orders siblings only: a selection or export drawing layers from different
+    // frames keeps the order it was given.
+    let (mut d, red, blue) = different_parents_scene();
+    set_depth(&mut d, red, 100.0);
+    set_depth(&mut d, blue, 0.0);
+    let draw = |ids: &[NodeId]| {
+        let mut pix = Pixmap::new(200, 200).unwrap();
+        pix.fill(tiny_skia::Color::WHITE);
+        let view = crate::View { origin: (0.0, 0.0), scale: 1.0, width: 200, height: 200 };
+        crate::render_nodes_into(&d, ids, &view, &mut pix);
+        px(&pix, 150, 150)
+    };
+    // Red's local Z is nearer, but the caller passes it first: blue paints last, on top.
+    assert_eq!(draw(&[red, blue]), rgb("0000FF"), "layers under different parents keep the caller's order");
+    assert_eq!(draw(&[blue, red]), rgb("FF0000"), "the last layer passed paints on top");
+}
+
+#[test]
+fn a_masked_run_draws_its_content_in_depth_order() {
+    let (mut d, p) = page();
+    let g = d.create(p, NodeKind::Group, "G", 0.0, 0.0, 300.0, 300.0).unwrap();
+    let mask = rect(&mut d, g, (0.0, 0.0, 300.0, 300.0), vec![Paint::solid(hex("808080"))]);
+    {
+        let n = d.get_mut(mask).unwrap();
+        n.is_mask = true;
+        n.mask_type = MaskType::Alpha;
+    }
+    let red = rect(&mut d, g, (0.0, 0.0, 300.0, 300.0), vec![Paint::solid(hex("FF0000"))]);
+    let blue = rect(&mut d, g, (100.0, 100.0, 300.0, 300.0), vec![Paint::solid(hex("0000FF"))]);
+    set_depth(&mut d, red, 100.0);
+    set_depth(&mut d, blue, 0.0);
+    assert_eq!(px(&render(&d), 150, 150), rgb("FF0000"), "the masked content is depth-sorted too: red is nearest");
 }

@@ -1392,6 +1392,29 @@ impl Document {
         }
         runs
     }
+
+    /// Children in paint order, bottom to top, with direct children sorted by centre Z when any
+    /// direct child has a visible 3D effect. A visible mask keeps document order (a masked run is
+    /// not split); an invisible mask paints nothing and does not block the sort.
+    ///
+    /// This is the order the renderer paints a parent's plain content in, so hit testing and
+    /// "Select layer" pick the layer that is painted on top. A parent's own 3D transform is common
+    /// to all its children and does not change their order.
+    pub fn paint_order_3d(&self, parent: NodeId) -> Vec<NodeId> {
+        let Some(n) = self.node(parent) else { return Vec::new() };
+        let mut order: Vec<NodeId> = n.paint_order().collect();
+        // A visible mask opens the content it clips and the run stays at its document place:
+        // reordering across it would mask different layers.
+        if n.children.iter().any(|c| self.node(*c).is_some_and(|k| k.is_mask && k.visible)) {
+            return order;
+        }
+        if !n.children.iter().any(|c| self.node(*c).is_some_and(Node::has_visible_3d)) {
+            return order;
+        }
+        let z = |id: NodeId| self.node(id).map_or(0.0, Node::transform_3d_center_z);
+        order.sort_by(|a, b| z(*a).total_cmp(&z(*b)));
+        order
+    }
 }
 
 fn remap_action(a: &mut proto::Action, map: &BTreeMap<NodeId, NodeId>) {

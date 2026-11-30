@@ -806,12 +806,30 @@ impl Node {
         })
     }
 
+    /// Whether this node has a visible 3D transform effect: the first one [`Node::transform_3d`]
+    /// returns.
+    pub fn has_visible_3d(&self) -> bool {
+        self.transform_3d().is_some()
+    }
+
     /// The orthographic affine this node's 3D transform effect projects onto its local plane;
     /// [`Affine::IDENTITY`] when it has none.
     pub fn transform_3d_affine(&self) -> Affine {
         match self.transform_3d() {
             Some(t) => figcraft_geom::transform_3d_affine(t.rotation, t.depth, t.origin, self.width, self.height),
             None => Affine::IDENTITY,
+        }
+    }
+
+    /// The projected local Z of the layer's centre; 0 without a visible 3D effect. A larger value
+    /// is nearer the viewer, so a depth order draws it later.
+    pub fn transform_3d_center_z(&self) -> f64 {
+        match self.transform_3d() {
+            Some(t) => {
+                let (x, y) = (self.width / 2.0, self.height / 2.0);
+                figcraft_geom::transform_3d_z(t.rotation, t.depth, t.origin, self.width, self.height, x, y)
+            }
+            None => 0.0,
         }
     }
 

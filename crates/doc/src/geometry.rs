@@ -182,7 +182,10 @@ pub fn hit_leaf(doc: &Document, page: NodeId, pt: Point, tol: f64, result: BoolR
 /// [`hit_leaf`] with `opts` (a deep pick reaches through unfilled nested frames, see [`HitOpts::deep`]) and an `image` sampler (see [`ImageCoverage`]).
 pub fn hit_leaf_opts(doc: &Document, page: NodeId, pt: Point, tol: f64, result: BoolResult, opts: HitOpts, image: ImageCoverage) -> Option<NodeId> {
     let p = doc.node(page)?;
-    p.children.iter().rev().find_map(|c| hit_rec(doc, *c, pt, tol, 0, result, None, opts, image).filter(|_| !masked_out(doc, p, *c, pt)))
+    doc.paint_order_3d(page)
+        .into_iter()
+        .rev()
+        .find_map(|c| hit_rec(doc, c, pt, tol, 0, result, None, opts, image).filter(|_| !masked_out(doc, p, c, pt)))
 }
 
 /// Whether child `c` of `parent` is masked at `pt`: a visible mask below it (the nearest mask
@@ -221,7 +224,9 @@ pub fn hit_in_opts(doc: &Document, root: NodeId, pt: Point, tol: f64, result: Bo
 /// when it shows them, and every layer on the edge of its box when it shows object bounds.
 pub fn hit_outlines(doc: &Document, root: NodeId, pt: Point, tol: f64, result: BoolResult, also: OutlineHits) -> Option<NodeId> {
     match doc.node(root) {
-        Some(p) if p.is_page() => p.children.iter().rev().find_map(|c| hit_rec(doc, *c, pt, tol, 0, result, Some(also), HitOpts::default(), None)),
+        Some(p) if p.is_page() => {
+            doc.paint_order_3d(root).into_iter().rev().find_map(|c| hit_rec(doc, c, pt, tol, 0, result, Some(also), HitOpts::default(), None))
+        }
         _ => hit_rec(doc, root, pt, tol, 0, result, Some(also), HitOpts::default(), None),
     }
 }
@@ -310,7 +315,7 @@ fn hit_rec(
     if in_result == Some(false) {
         return None;
     }
-    for c in n.paint_order().rev() {
+    for c in doc.paint_order_3d(id).into_iter().rev() {
         if let Some(h) = hit_rec(doc, c, pt, tol, depth + 1, result, also, opts, image).filter(|_| !masked_out(doc, n, c, pt)) {
             return Some(h);
         }
@@ -371,7 +376,7 @@ pub fn layers_at_opts(
             }
             return;
         }
-        for c in n.paint_order().rev() {
+        for c in doc.paint_order_3d(id).into_iter().rev() {
             let before = out.len();
             rec(doc, c, pt, tol, depth + 1, result, opts, image, out);
             if out.len() > before && masked_out(doc, n, c, pt) {
@@ -384,10 +389,10 @@ pub fn layers_at_opts(
     }
     let mut out = Vec::new();
     if let Some(p) = doc.node(page) {
-        for c in p.children.iter().rev() {
+        for c in doc.paint_order_3d(page).into_iter().rev() {
             let before = out.len();
-            rec(doc, *c, pt, tol, 0, result, opts, image, &mut out);
-            if out.len() > before && masked_out(doc, p, *c, pt) {
+            rec(doc, c, pt, tol, 0, result, opts, image, &mut out);
+            if out.len() > before && masked_out(doc, p, c, pt) {
                 out.truncate(before);
             }
         }

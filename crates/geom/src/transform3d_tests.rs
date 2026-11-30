@@ -186,3 +186,93 @@ fn non_finite_inputs_are_safe() {
     let bad_size = transform_3d_affine([45.0, 30.0, 20.0], 50.0, [50.0, 50.0], f64::NAN, f64::INFINITY);
     assert!(bad_size.as_coeffs().iter().all(|v| v.is_finite()), "non-finite size keeps the affine finite");
 }
+
+#[test]
+fn z_is_depth_without_rotation() {
+    // At rest R[2] is [0, 0, 1], so every local point sits at the layer's depth.
+    for origin in [[0.0, 0.0], [50.0, 50.0], [100.0, 100.0], [25.0, 75.0]] {
+        for corner in corners() {
+            let z = transform_3d_z([0.0, 0.0, 0.0], 100.0, origin, W, H, corner.x, corner.y);
+            assert_near(z, 100.0, "an unrotated layer keeps every local point at its depth");
+        }
+    }
+    let centre = transform_3d_z([0.0, 0.0, 0.0], 0.0, [50.0, 50.0], W, H, W / 2.0, H / 2.0);
+    assert_near(centre, 0.0, "zero depth is zero z");
+}
+
+#[test]
+fn quarter_turns_move_points_into_z() {
+    // X = 90 leaves z = y - pivot.y: above the pivot turns away, below turns toward the viewer.
+    let above = transform_3d_z([90.0, 0.0, 0.0], 0.0, [50.0, 50.0], W, H, W / 2.0, 0.0);
+    let below = transform_3d_z([90.0, 0.0, 0.0], 0.0, [50.0, 50.0], W, H, W / 2.0, H);
+    assert_near(above, -H / 2.0, "a point above the pivot turns away from the viewer");
+    assert_near(below, H / 2.0, "a point below the pivot turns toward the viewer");
+
+    // Y = 90 leaves z = pivot.x - x: left of the pivot comes nearer.
+    let left = transform_3d_z([0.0, 90.0, 0.0], 0.0, [50.0, 50.0], W, H, 0.0, H / 2.0);
+    assert_near(left, W / 2.0, "a point left of the pivot turns toward the viewer");
+
+    // With an off-centre origin the same point measures from the moved pivot.
+    let from_top = transform_3d_z([90.0, 0.0, 0.0], 0.0, [50.0, 0.0], W, H, W / 2.0, H);
+    assert_near(from_top, H, "the pivot moves to the clamped origin");
+}
+
+#[test]
+fn a_centred_origin_keeps_the_centre_at_the_rotation_depth() {
+    // A pure Z turn leaves the layer's normal pointing at the viewer, so the centre stays at `depth`.
+    let turned = transform_3d_z([0.0, 0.0, 60.0], 100.0, [50.0, 50.0], W, H, W / 2.0, H / 2.0);
+    assert_near(turned, 100.0, "an in-plane turn leaves the centre at its depth");
+
+    // An X or Y turn tilts the normal, so the centre's Z is `depth` times R[2][2] = cos X cos Y.
+    // At rest that factor is 1; at 90 degrees the plane is edge-on and the centre's Z is zero.
+    for rotation in [[45.0, 0.0, 0.0], [0.0, 30.0, 0.0], [30.0, 20.0, 0.0], [90.0, 0.0, 0.0], [0.0, 90.0, 0.0]] {
+        let z = transform_3d_z(rotation, 100.0, [50.0, 50.0], W, H, W / 2.0, H / 2.0);
+        assert_near(z, 100.0 * transform_3d_determinant(rotation), "the centre's z uses the face's own scale");
+        assert!((0.0..=100.0).contains(&z), "a tilt up to 90 degrees keeps the centre between 0 and depth: {z}");
+    }
+}
+
+#[test]
+fn non_finite_inputs_keep_z_finite() {
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for rotation in [[bad, 0.0, 0.0], [0.0, bad, 0.0], [0.0, 0.0, bad], [bad, bad, bad]] {
+            for (origin, size) in [([50.0, 50.0], [W, H]), ([bad, bad], [bad, bad])] {
+                let z = transform_3d_z(rotation, bad, origin, size[0], size[1], bad, bad);
+                assert!(z.is_finite(), "z is finite for rotation {rotation:?}, origin {origin:?}, size {size:?}");
+            }
+        }
+    }
+
+    // Each non-finite input falls back to its default, as in the affine.
+    let base = transform_3d_z([45.0, 30.0, 20.0], 50.0, [50.0, 50.0], W, H, 20.0, 80.0);
+    assert!(base.is_finite(), "the reference z is finite");
+    let bad_angles = transform_3d_z([f64::NAN, f64::INFINITY, f64::NEG_INFINITY], 50.0, [50.0, 50.0], W, H, 20.0, 80.0);
+    assert_near(bad_angles, 50.0, "non-finite angles fall back to zero");
+    let bad_depth = transform_3d_z([45.0, 30.0, 20.0], f64::NAN, [50.0, 50.0], W, H, 20.0, 80.0);
+    let zero_depth = transform_3d_z([45.0, 30.0, 20.0], 0.0, [50.0, 50.0], W, H, 20.0, 80.0);
+    assert_near(bad_depth, zero_depth, "non-finite depth falls back to zero");
+    for bad in [f64::NAN, f64::INFINITY] {
+        let bad_origin = transform_3d_z([45.0, 30.0, 20.0], 50.0, [bad, bad], W, H, 20.0, 80.0);
+        assert_near(bad_origin, base, "non-finite origin defaults to the centre");
+        let bad_point = transform_3d_z([45.0, 30.0, 20.0], 50.0, [50.0, 50.0], W, H, bad, bad);
+        let zero_point = transform_3d_z([45.0, 30.0, 20.0], 50.0, [50.0, 50.0], W, H, 0.0, 0.0);
+        assert_near(bad_point, zero_point, "non-finite point falls back to the local origin");
+        let bad_size = transform_3d_z([45.0, 30.0, 20.0], 50.0, [50.0, 50.0], bad, bad, 20.0, 80.0);
+        let empty = transform_3d_z([45.0, 30.0, 20.0], 50.0, [50.0, 50.0], 0.0, 0.0, 20.0, 80.0);
+        assert_near(bad_size, empty, "non-finite size is an empty box");
+    }
+}
+
+#[test]
+fn z_origin_is_clamped_to_the_layer_box() {
+    // Out-of-box origins clamp to the edges, exactly as the affine's pivot does.
+    for (raw, clamped) in [([-20.0, -30.0], [0.0, 0.0]), ([150.0, 150.0], [100.0, 100.0])] {
+        let raw_z = transform_3d_z([45.0, 0.0, 0.0], 0.0, raw, W, H, 10.0, 20.0);
+        let clamped_z = transform_3d_z([45.0, 0.0, 0.0], 0.0, clamped, W, H, 10.0, 20.0);
+        assert_near(raw_z, clamped_z, "an out-of-box origin uses the clamped pivot");
+    }
+    let top_left = transform_3d_z([90.0, 0.0, 0.0], 0.0, [-20.0, -30.0], W, H, 0.0, 0.0);
+    assert_near(top_left, 0.0, "origin below 0 clamps to the top-left corner");
+    let bottom_right = transform_3d_z([90.0, 0.0, 0.0], 0.0, [150.0, 150.0], W, H, W, H);
+    assert_near(bottom_right, 0.0, "origin past 100 clamps to the bottom-right corner");
+}

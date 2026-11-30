@@ -46,8 +46,8 @@ With y-down screen coordinates and z towards the viewer, the sign convention is:
 
 **Depth** moves the plane along its own Z axis. Because the projection is orthographic, Depth changes
 the layer's on-screen position only when X or Y rotation is non-zero, and it never changes the
-layer's size. Depth is not a stacking order: it does not decide which layer covers which (see
-[Known limitations](#known-limitations-of-this-slice)).
+layer's size. Among direct siblings that have 3D effects, Depth also feeds the layer-level paint
+order described under [Depth order](#depth-order); it is not a per-pixel depth buffer.
 
 **Origin** is a percentage of the layer's own box, not of its parent or the page. Changing it moves
 the point the layer folds around.
@@ -172,14 +172,31 @@ box, as they do in the reference product. Marquee selection uses the projected b
 a diamond corner outside the flat box can be selected; back-face-off and edge-on layers are not
 marqueed.
 
+## Depth order
+
+When direct children of one parent have visible 3D effects, they paint in ascending projected
+centre Z (farthest first), with stable document order for ties. Page-level siblings and same-parent
+lists use the same rule. A list whose layers come from different parents keeps the caller's order,
+because local Z values from different parents are not comparable. Clicks, hover and the "Select
+layer" list follow the same order, so the layer painted on top is the layer a click picks.
+
+A visible mask run is a fixed paint unit: its content is depth-sorted inside the run, but the run
+stays where it is in document order. A plain block between masks is also one unit. This means a 3D
+layer cannot cross a mask run or a plain-block boundary.
+
+The order is layer-level, not a depth buffer. It does not split intersecting planes, look into a
+frame's 3D descendants, or compensate for a parent tilted past 90°; those cases keep document order
+or use the centre-Z approximation. A parent's own fill and stroke are outside the child order, and
+mixed-parent exports keep the caller's order.
+
 ## Known limitations of this slice
 
 - **No perspective control.** The projection is orthographic only. Whether a perspective control
   exists in the reference product was not established by the behaviour notes; this slice defines
   none.
-- **No depth sorting or overlap handling.** Layers paint in document order. A layer moved towards
-  the viewer with Depth does not move in front of another layer, and two 3D faces that overlap on
-  screen paint in layer order rather than by their Z position.
+- **Depth order is approximate.** It sorts whole layers by their centres; intersecting planes,
+  nested 3D descendants, mask-run barriers and a parent tilted past 90° can still paint in the
+  wrong order. See [Depth order](#depth-order).
 - **Only the first visible 3D effect on a layer is used.** A second visible 3D effect on the same
   layer is ignored, not composed with the first. Hiding the first effect reveals the next.
 - **The preview tile is illustrative.** It is not a literal render of the layer.
@@ -203,13 +220,14 @@ This page was written from the implementation and its tests in this branch, not 
 session in the running app. The automated tests are:
 
 - `crates/geom/src/transform3d_tests.rs`: the projection, pivot, edge-on and back-face determinants,
-  Depth and non-finite inputs.
+  projected Z, Depth and non-finite inputs.
 - `crates/doc/src/transform3d_tests.rs`: the render transform staying separate from the 2D transform,
   2D rotation composing outside the effect, hidden back faces, render bounds, page render bounds, a
-  parent carrying its children, and click hit testing on the projected shape (including a projected
-  corner outside the 2D box and back-face/edge-on layers).
+  parent carrying its children, projected hit testing and marquee selection, and depth-aware
+  `paint_order_3d` picking.
 - `crates/render/src/transform3d_tests.rs`: painted area, edge-on, back face, 2D and 3D composition,
-  and the pivot.
+  the pivot, layer-level depth order for group and page siblings, mask content, ties and
+  mixed-parent lists.
 - `crates/engine/src/effects_tests.rs`: add, set, defaults, multi-selection, duplicate, undo/redo,
   copy/paste and rejecting unknown fields.
 - `crates/pdf/src/transform3d_tests.rs`, `crates/svg/src/transform3d_tests.rs` and

@@ -1,6 +1,8 @@
 //! 3D transform composition: identity effects change nothing, the 2D transform stays outside the
 //! 3D one, back faces and edge-on views are hidden, and render bounds, hit testing and the marquee
-//! follow the projected shape.
+//! follow the projected shape. The helper the depth order sorts by reports each layer's projected
+//! centre Z, and picking follows the same direct-child depth order the renderer paints in (a
+//! visible mask keeps document order).
 
 use crate::*;
 use figcraft_geom::{Point, Rect};
@@ -27,6 +29,21 @@ fn rect_doc() -> (Document, NodeId) {
     let page = d.first_page().unwrap();
     let r = d.create(page, NodeKind::Rectangle, "Rect", 100.0, 100.0, 200.0, 100.0).unwrap();
     (d, r)
+}
+
+/// A page with two overlapping 300 × 300 rectangles: `first` at (0, 0) and `second` at
+/// (100, 100), in document order.
+fn overlapping_rects() -> (Document, NodeId, NodeId, NodeId) {
+    let mut d = Document::new("3d depth");
+    let page = d.first_page().unwrap();
+    let first = d.create(page, NodeKind::Rectangle, "First", 0.0, 0.0, 300.0, 300.0).unwrap();
+    let second = d.create(page, NodeKind::Rectangle, "Second", 100.0, 100.0, 300.0, 300.0).unwrap();
+    (d, page, first, second)
+}
+
+/// A 3D effect that only moves a layer along local Z by `depth`.
+fn at_depth(depth: f64) -> Transform3D {
+    Transform3D { depth, ..Transform3D::default() }
 }
 
 #[test]
@@ -246,4 +263,139 @@ fn an_empty_page_has_no_render_bounds() {
     let page = d.first_page().unwrap();
     assert_eq!(d.page_render_bounds(page), None);
     assert_eq!(d.page_content_bounds(page), None);
+}
+
+#[test]
+fn a_layer_without_a_3d_effect_has_no_visible_3d_and_lies_at_z_zero() {
+    let n = Node::new(NodeId(1), NodeKind::Rectangle, "Rect", 200.0, 100.0);
+    assert!(!n.has_visible_3d());
+    assert_eq!(n.transform_3d_center_z(), 0.0);
+}
+
+#[test]
+fn depth_moves_the_centre_z() {
+    let n = rect_with(Transform3D { depth: 100.0, ..Transform3D::default() });
+    assert!(n.has_visible_3d());
+    assert!((n.transform_3d_center_z() - 100.0).abs() < 1e-9);
+}
+
+#[test]
+fn layers_with_different_depths_order_by_their_centre_z() {
+    let behind = rect_with(Transform3D { depth: 0.0, ..Transform3D::default() });
+    let in_front = rect_with(Transform3D { depth: 100.0, ..Transform3D::default() });
+    assert!(in_front.transform_3d_center_z() > behind.transform_3d_center_z());
+
+    // The layer with the greater depth is the nearer one; swapping the depths flips the order.
+    let swapped = rect_with(Transform3D { depth: -100.0, ..Transform3D::default() });
+    assert!(swapped.transform_3d_center_z() < behind.transform_3d_center_z());
+}
+
+#[test]
+fn an_off_centre_origin_moves_the_centre_z_at_ninety_degrees() {
+    // A 90° X turn puts the layer's local vertical along Z. About its centre the centre stays at
+    // depth 0; about a pivot on its top edge the centre projects off that plane.
+    let centred = rect_with(rotation(90.0, 0.0, 0.0));
+    let off_centre = rect_with(Transform3D { origin: [50.0, 0.0], ..rotation(90.0, 0.0, 0.0) });
+    assert_eq!(centred.transform_3d_center_z(), 0.0);
+    assert!(off_centre.transform_3d_center_z() > 0.0);
+}
+
+#[test]
+fn an_invisible_3d_effect_is_ignored() {
+    let mut n = Node::new(NodeId(1), NodeKind::Rectangle, "Rect", 200.0, 100.0);
+    let mut hidden = effect(Transform3D { depth: 100.0, ..Transform3D::default() });
+    hidden.visible = false;
+    n.effects.push(hidden);
+    assert!(!n.has_visible_3d());
+    assert_eq!(n.transform_3d_center_z(), 0.0);
+
+    // The first visible 3D effect after it is the one used.
+    n.effects.push(effect(Transform3D { depth: 25.0, ..Transform3D::default() }));
+    assert!(n.has_visible_3d());
+    assert!((n.transform_3d_center_z() - 25.0).abs() < 1e-9);
+}
+
+#[test]
+fn a_click_picks_the_layer_the_depth_order_paints_on_top() {
+    let (mut d, page, first, second) = overlapping_rects();
+    let overlap = Point::new(150.0, 150.0);
+    // Document order alone would pick the later layer, which paints on top.
+    assert_eq!(d.hit_test(page, overlap, 0.0, None), Some(second));
+
+    // `first` at Depth 100 is painted over `second` at Depth 0, so the click picks it.
+    d.get_mut(first).unwrap().effects.push(effect(at_depth(100.0)));
+    d.get_mut(second).unwrap().effects.push(effect(at_depth(0.0)));
+    assert_eq!(d.hit_test(page, overlap, 0.0, None), Some(first));
+
+    // Swapping the depths swaps what is picked.
+    d.get_mut(first).unwrap().effects[0] = effect(at_depth(0.0));
+    d.get_mut(second).unwrap().effects[0] = effect(at_depth(100.0));
+    assert_eq!(d.hit_test(page, overlap, 0.0, None), Some(second));
+}
+
+#[test]
+fn the_layer_list_follows_the_depth_order() {
+    let (mut d, page, first, second) = overlapping_rects();
+    let overlap = Point::new(150.0, 150.0);
+    let listed = |d: &Document| -> Vec<NodeId> { geometry::layers_at(d, page, overlap, 0.0, None).into_iter().map(|(id, _)| id).collect() };
+    // Without 3D the list is paint order: the document-top layer first.
+    assert_eq!(listed(&d), vec![second, first]);
+
+    // The Depth 100 layer is painted on top, so it is listed first too.
+    d.get_mut(first).unwrap().effects.push(effect(at_depth(100.0)));
+    d.get_mut(second).unwrap().effects.push(effect(at_depth(0.0)));
+    assert_eq!(listed(&d), vec![first, second]);
+}
+
+#[test]
+fn equal_centre_z_keeps_document_order() {
+    let (mut d, page, first, second) = overlapping_rects();
+    for id in [first, second] {
+        d.get_mut(id).unwrap().effects.push(effect(at_depth(0.0)));
+    }
+    assert_eq!(d.paint_order_3d(page), vec![first, second]);
+    // The document-top layer stays on top, and stays the one a click picks.
+    assert_eq!(d.hit_test(page, Point::new(150.0, 150.0), 0.0, None), Some(second));
+}
+
+#[test]
+fn a_mask_keeps_document_order() {
+    let mut d = Document::new("3d mask");
+    let page = d.first_page().unwrap();
+    let frame = d.create(page, NodeKind::Frame, "Frame", 0.0, 0.0, 400.0, 400.0).unwrap();
+    let under = d.create(frame, NodeKind::Rectangle, "Under", 0.0, 0.0, 300.0, 300.0).unwrap();
+    let mask = d.create(frame, NodeKind::Rectangle, "Mask", 0.0, 0.0, 300.0, 300.0).unwrap();
+    let content = d.create(frame, NodeKind::Rectangle, "Content", 100.0, 100.0, 300.0, 300.0).unwrap();
+    d.get_mut(mask).unwrap().is_mask = true;
+    d.get_mut(under).unwrap().effects.push(effect(at_depth(100.0)));
+    d.get_mut(content).unwrap().effects.push(effect(at_depth(0.0)));
+
+    // A masked run is not split: a depth sort across the mask would clip other layers.
+    assert_eq!(d.paint_order_3d(frame), d.node(frame).unwrap().paint_order().collect::<Vec<_>>());
+    assert_eq!(d.paint_order_3d(frame), vec![under, mask, content]);
+
+    // The sorted content stays above the mask in document order, so a click picks it.
+    assert_eq!(d.hit_test(page, Point::new(150.0, 150.0), 0.0, None), Some(content));
+}
+
+#[test]
+fn an_invisible_mask_does_not_block_the_depth_order() {
+    let (mut d, page, first, second) = overlapping_rects();
+    let mask = d.create(page, NodeKind::Rectangle, "Invisible mask", 0.0, 0.0, 300.0, 300.0).unwrap();
+    let n = d.get_mut(mask).unwrap();
+    n.is_mask = true;
+    n.visible = false;
+    d.get_mut(first).unwrap().effects.push(effect(at_depth(100.0)));
+    d.get_mut(second).unwrap().effects.push(effect(at_depth(0.0)));
+
+    // An invisible mask paints nothing, so it is no paint-run barrier: the plain block still
+    // sorts by depth and the click reaches the Depth 100 layer.
+    assert_eq!(d.paint_order_3d(page), vec![second, mask, first]);
+    assert_eq!(d.hit_test(page, Point::new(150.0, 150.0), 0.0, None), Some(first));
+}
+
+#[test]
+fn an_unknown_parent_has_no_children_in_depth_order() {
+    let d = Document::new("empty");
+    assert!(d.paint_order_3d(NodeId(9999)).is_empty());
 }
