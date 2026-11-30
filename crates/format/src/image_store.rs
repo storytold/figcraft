@@ -98,8 +98,19 @@ impl EncodedLru {
     }
 }
 
+/// Maximum entries indexed from a native `.figcraft` seekable ZIP archive.
+const MAX_SEEKABLE_ENTRIES: u64 = 65_536;
+
+/// Maximum trailing central-directory metadata bytes indexed when opening a `.figcraft` archive.
+const MAX_SEEKABLE_METADATA_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Limits used for long-lived seekable `.figcraft` archives (per-member reads still enforce `MAX_MEMBER`;
+/// cumulative total is unbounded so repeated on-demand loads after LRU eviction never trip a session cap).
+pub(crate) const SEEKABLE_ARCHIVE_LIMITS: craft_zip::SeekableLimits =
+    craft_zip::SeekableLimits { max_entries: MAX_SEEKABLE_ENTRIES, max_metadata_bytes: MAX_SEEKABLE_METADATA_BYTES, max_total_bytes: u64::MAX };
+
 struct StoreInner {
-    archive: Option<zip::ZipArchive<File>>,
+    archive: Option<craft_zip::SeekableArchive<File>>,
     lru: EncodedLru,
     max_member: u64,
     #[cfg(test)]
@@ -107,24 +118,26 @@ struct StoreInner {
 }
 
 impl StoreInner {
-    fn open_archive(path: &Path) -> std::io::Result<zip::ZipArchive<File>> {
+    fn open_archive(path: &Path) -> std::io::Result<craft_zip::SeekableArchive<File>> {
         let file = File::open(path)?;
-        zip::ZipArchive::new(file).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
+        craft_zip::SeekableArchive::open(file, SEEKABLE_ARCHIVE_LIMITS)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
     }
 
-    fn ensure_archive(&mut self, path: &Path) -> std::io::Result<&mut zip::ZipArchive<File>> {
+    fn ensure_archive(&mut self, path: &Path) -> std::io::Result<&mut craft_zip::SeekableArchive<File>> {
         if self.archive.is_none() {
             self.archive = Some(Self::open_archive(path)?);
         }
         self.archive.as_mut().ok_or_else(|| std::io::Error::other("image archive unavailable"))
     }
 
-    fn find_member_index(archive: &zip::ZipArchive<File>, key: &str) -> Option<usize> {
+    fn find_member_name(archive: &craft_zip::SeekableArchive<File>, key: &str) -> Option<String> {
         let primary = format!("images/{key}");
-        archive.index_for_name(&primary).or_else(|| {
-            let fallback = format!("library/images/{key}");
-            archive.index_for_name(&fallback)
-        })
+        if archive.contains(&primary) {
+            return Some(primary);
+        }
+        let fallback = format!("library/images/{key}");
+        archive.contains(&fallback).then_some(fallback)
     }
 
     fn read_member_bounded(&mut self, path: &Path, key: &str) -> std::io::Result<Option<Vec<u8>>> {
@@ -133,18 +146,17 @@ impl StoreInner {
         }
         let max_member = self.max_member;
         let archive = self.ensure_archive(path)?;
-        let Some(index) = Self::find_member_index(archive, key) else {
+        let Some(name) = Self::find_member_name(archive, key) else {
             return Ok(None);
         };
-        let member = archive.by_index(index).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
-        if member.size() > max_member {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("image {key} exceeds member limit")));
-        }
-        let mut bytes = Vec::with_capacity(usize::try_from(member.size().min(16 * 1024 * 1024)).unwrap_or(0));
-        {
-            let mut limited = member.take(max_member.saturating_add(1));
-            limited.read_to_end(&mut bytes)?;
-        }
+        let Some(mut reader) =
+            archive.open_entry(&name, max_member).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::with_capacity(usize::try_from(reader.declared_size().min(16 * 1024 * 1024)).unwrap_or(0));
+        reader.read_to_end(&mut bytes)?;
+        drop(reader);
         if bytes.len() as u64 > max_member {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("image {key} exceeds member limit")));
         }
@@ -171,17 +183,18 @@ impl StoreInner {
         let mut hasher = verify_hash.then(sha2::Sha256::new);
         {
             let archive = self.ensure_archive(path)?;
-            let Some(index) = Self::find_member_index(archive, key) else {
+            let Some(name) = Self::find_member_name(archive, key) else {
                 return Ok(false);
             };
-            let mut member = archive.by_index(index).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
-            if member.size() > max_member {
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("image {key} exceeds member limit")));
-            }
+            let Some(mut reader) =
+                archive.open_entry(&name, max_member).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?
+            else {
+                return Ok(false);
+            };
             let mut total: u64 = 0;
             let mut buf = [0u8; STREAM_CHUNK_BYTES];
             loop {
-                let n = member.read(&mut buf)?;
+                let n = reader.read(&mut buf)?;
                 if n == 0 {
                     break;
                 }
@@ -224,7 +237,7 @@ impl std::fmt::Debug for ZipImageStore {
 
 impl ZipImageStore {
     /// Wrap an already-opened seekable `.figcraft` ZIP archive with a bounded encoded LRU cache.
-    pub fn new(path: PathBuf, archive: zip::ZipArchive<File>, cache_bytes: u64) -> Arc<Self> {
+    pub fn new(path: PathBuf, archive: craft_zip::SeekableArchive<File>, cache_bytes: u64) -> Arc<Self> {
         Arc::new(Self {
             id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
             path,

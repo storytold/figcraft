@@ -1,7 +1,7 @@
 //! Streaming atomic `.figcraft` file writer with pass-through lazy image copying (#1313).
 //!
 //! Writes the archive straight to a uniquely named sibling staging file through a buffered
-//! `zip::ZipWriter<BufWriter<File>>`, streaming each lazy image member chunk-by-chunk from its
+//! `craft_zip::Writer<BufWriter<File>>`, streaming each lazy image member chunk-by-chunk from its
 //! backing store instead of holding the full archive or all images in memory. On completion, the
 //! staging file is closed and atomically renamed into place (releasing any matching backing
 //! store's read handle across the rename so in-place saves succeed on Windows too).
@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use craft_zip::Compression;
 use figcraft_doc::{Document, ImageData, ImageLoader, PublishedLibrary};
 
 use crate::{
@@ -24,36 +25,28 @@ use crate::{
 
 static STREAM_STAGING: AtomicU64 = AtomicU64::new(0);
 
-/// Threshold above which ZIP64 entry headers are enabled proactively (3.5 GiB).
-const ZIP64_THRESHOLD: u64 = 3584 * 1024 * 1024;
+const JSON_COMPRESSION: Compression = Compression::Level(3);
 
-fn json_opts() -> zip::write::SimpleFileOptions {
-    zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).compression_level(Some(3))
+fn put_json(w: &mut craft_zip::Writer<BufWriter<File>>, name: &str, doc: &Document) -> Result<(), FormatError> {
+    w.add_with(name, JSON_COMPRESSION, |dst| {
+        craft_figcraft_format::write_document_json(&FiniteValue(doc), &native_image_index(doc), dst).map_err(|e| std::io::Error::other(e.to_string()))
+    })
+    .map_err(io_err)
 }
 
-fn stored_opts(large: bool) -> zip::write::SimpleFileOptions {
-    zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored).large_file(large)
+fn put_bytes(w: &mut craft_zip::Writer<BufWriter<File>>, name: &str, compression: Compression, bytes: &[u8]) -> Result<(), FormatError> {
+    w.add(name, bytes, compression).map_err(io_err)
 }
 
-fn put_json(w: &mut zip::ZipWriter<BufWriter<File>>, name: &str, doc: &Document) -> Result<(), FormatError> {
-    w.start_file(name, json_opts()).map_err(io_err)?;
-    craft_figcraft_format::write_document_json(&FiniteValue(doc), &native_image_index(doc), &mut *w).map_err(io_err)
-}
-
-fn put_bytes(w: &mut zip::ZipWriter<BufWriter<File>>, name: &str, opts: zip::write::SimpleFileOptions, bytes: &[u8]) -> Result<(), FormatError> {
-    w.start_file(name, opts).map_err(io_err)?;
-    w.write_all(bytes).map_err(io_err)
-}
-
-fn put_image(w: &mut zip::ZipWriter<BufWriter<File>>, name: &str, img: &ImageData, large: bool) -> Result<(), FormatError> {
-    w.start_file(name, stored_opts(large)).map_err(io_err)?;
-    match img.stream_to(w).map_err(io_err)? {
+fn put_image(w: &mut craft_zip::Writer<BufWriter<File>>, name: &str, img: &ImageData) -> Result<(), FormatError> {
+    w.add_with(name, Compression::Stored, |dst| match img.stream_to(dst)? {
         true => Ok(()),
-        false => Err(FormatError::Io(format!("{name}: image data unavailable in backing archive"))),
-    }
+        false => Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("{name}: image data unavailable in backing archive"))),
+    })
+    .map_err(io_err)
 }
 
-fn put_versions(w: &mut zip::ZipWriter<BufWriter<File>>, dir: &str, versions: &[Version]) -> Result<(), FormatError> {
+fn put_versions(w: &mut craft_zip::Writer<BufWriter<File>>, dir: &str, versions: &[Version]) -> Result<(), FormatError> {
     if versions.is_empty() {
         return Ok(());
     }
@@ -66,7 +59,7 @@ fn put_versions(w: &mut zip::ZipWriter<BufWriter<File>>, dir: &str, versions: &[
         let name = format!("{dir}/{}.json", v.id);
         match &v.snapshot {
             Snapshot::Doc(d) => put_json(w, &name, d)?,
-            Snapshot::Stored { json, .. } => put_bytes(w, &name, json_opts(), json)?,
+            Snapshot::Stored { json, .. } => put_bytes(w, &name, JSON_COMPRESSION, json)?,
         }
         index.push(NativeVersionEntry {
             id: v.id.clone(),
@@ -78,19 +71,19 @@ fn put_versions(w: &mut zip::ZipWriter<BufWriter<File>>, dir: &str, versions: &[
         });
     }
     let index_bytes = craft_figcraft_format::write_version_index(&NativeVersionIndex { versions: index }).map_err(io_err)?;
-    put_bytes(w, &format!("{dir}/index.json"), json_opts(), &index_bytes)
+    put_bytes(w, &format!("{dir}/index.json"), JSON_COMPRESSION, &index_bytes)
 }
 
-fn put_library(w: &mut zip::ZipWriter<BufWriter<File>>, lib: &PublishedLibrary, written: &BTreeSet<String>, large: bool) -> Result<(), FormatError> {
+fn put_library(w: &mut craft_zip::Writer<BufWriter<File>>, lib: &PublishedLibrary, written: &BTreeSet<String>) -> Result<(), FormatError> {
     let manifest_bytes = craft_figcraft_format::library::write_manifest(&library::to_native_manifest(&lib.manifest)).map_err(io_err)?;
-    put_bytes(w, craft_figcraft_format::library::MANIFEST, json_opts(), &manifest_bytes)?;
+    put_bytes(w, craft_figcraft_format::library::MANIFEST, JSON_COMPRESSION, &manifest_bytes)?;
     put_json(w, craft_figcraft_format::library::DOCUMENT, &lib.doc)?;
     for (hash, img) in &lib.doc.images {
         if written.contains(hash) || !ImageData::is_valid_key(hash) {
             continue;
         }
         let member = format!("{}{hash}", craft_figcraft_format::library::IMAGES_PREFIX);
-        put_image(w, &member, img, large)?;
+        put_image(w, &member, img)?;
     }
     Ok(())
 }
@@ -195,29 +188,18 @@ pub fn save_file_with_history(
 ) -> Result<u64, FormatError> {
     let (tmp, file) = create_staging(path).map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))?;
     let write_result = (|| -> Result<u64, FormatError> {
-        let mut z = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, file));
+        let mut z = craft_zip::Writer::to_writer(BufWriter::with_capacity(256 * 1024, file));
         put_json(&mut z, "document.json", doc)?;
-
-        // Compute total declared image bytes to proactively enable ZIP64 on >3.5 GiB archives.
-        let mut total_image_bytes: u64 = 0;
-        let mut counted = BTreeSet::new();
-        let branch_images = branches.iter().flat_map(|b| [&b.base.images, &b.head.images].into_iter().chain(b.versions.iter().map(Version::images)));
-        for (hash, img) in std::iter::once(&doc.images).chain(versions.iter().map(Version::images)).chain(branch_images).flatten() {
-            if counted.insert(hash) {
-                total_image_bytes = total_image_bytes.saturating_add(img.byte_len());
-            }
-        }
-        let large = total_image_bytes >= ZIP64_THRESHOLD;
 
         let mut written = BTreeSet::new();
         let branch_images = branches.iter().flat_map(|b| [&b.base.images, &b.head.images].into_iter().chain(b.versions.iter().map(Version::images)));
         for (hash, img) in std::iter::once(&doc.images).chain(versions.iter().map(Version::images)).chain(branch_images).flatten() {
             if written.insert(hash.clone()) {
-                put_image(&mut z, &format!("images/{hash}"), img, large)?;
+                put_image(&mut z, &format!("images/{hash}"), img)?;
             }
         }
         if let Some(t) = thumbnail_png {
-            put_bytes(&mut z, "thumbnail.png", stored_opts(large), t)?;
+            put_bytes(&mut z, "thumbnail.png", Compression::Stored, t)?;
         }
         put_versions(&mut z, "versions", versions)?;
         if !branches.is_empty() {
@@ -246,12 +228,12 @@ pub fn save_file_with_history(
                 });
             }
             let branch_bytes = craft_figcraft_format::write_branch_index(&NativeBranchIndex { branches: index }).map_err(io_err)?;
-            put_bytes(&mut z, BRANCH_INDEX, json_opts(), &branch_bytes)?;
+            put_bytes(&mut z, BRANCH_INDEX, JSON_COMPRESSION, &branch_bytes)?;
         }
         if let Some(lib) = &doc.published {
-            put_library(&mut z, lib, &written, large)?;
+            put_library(&mut z, lib, &written)?;
         }
-        let mut buf = z.finish().map_err(io_err)?;
+        let mut buf = z.finish_into().map_err(io_err)?;
         buf.flush().map_err(io_err)?;
         let file = buf.into_inner().map_err(|e| io_err(e.into_error()))?;
         let len = file.metadata().map_err(io_err)?.len();

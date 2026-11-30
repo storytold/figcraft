@@ -107,7 +107,7 @@ fn lazy_load_rejects_corrupted_content_hash_on_disk() {
     // Rewrite the ZIP replacing `images/<hash>` with mismatched bytes under the same hash key.
     let orig = std::fs::read(&path).unwrap();
     let mut reader = zip::ZipArchive::new(std::io::Cursor::new(&orig)).unwrap();
-    let names: Vec<String> = reader.file_names().map(str::to_string).collect();
+    let names: Vec<String> = reader.file_names().filter_map(Result::ok).map(std::borrow::Cow::into_owned).collect();
     let mut out = Vec::new();
     {
         let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut out));
@@ -198,7 +198,8 @@ fn streaming_save_in_place_reuses_lazy_store_without_polluting_lru_cache() {
 
     // Build a store directly so we can inspect its LRU cache occupancy after pass-through save.
     let file = std::fs::File::open(&path).unwrap();
-    let store = ZipImageStore::new(path.clone(), zip::ZipArchive::new(file).unwrap(), 1024 * 1024);
+    let archive = craft_zip::SeekableArchive::open(file, image_store::SEEKABLE_ARCHIVE_LIMITS).unwrap();
+    let store = ZipImageStore::new(path.clone(), archive, 1024 * 1024);
     let mut lazy_doc = Document::new("Stream");
     for (h, raw) in &hashes {
         lazy_doc.images.insert(h.clone(), ImageData::lazy(h.clone(), raw.len() as u64, 4, 3, store.clone()));

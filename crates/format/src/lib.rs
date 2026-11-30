@@ -805,9 +805,12 @@ fn report_lost_images(
     if more > 0 {
         issues.push(format!("{more} more images couldn't be loaded"));
     }
-    let desktop_formats: BTreeSet<_> = images.values().filter_map(|image| desktop_image_format(&image.bytes)).map(|format| format.name()).collect();
-    for format in desktop_formats {
-        issues.push(format!("{format} images require the desktop app to display; their original data is preserved when saving"));
+    if cfg!(target_arch = "wasm32") {
+        let desktop_formats: BTreeSet<_> =
+            images.values().filter_map(|image| image.bytes().and_then(|bytes| desktop_image_format(&bytes))).map(|format| format.name()).collect();
+        for format in desktop_formats {
+            issues.push(format!("{format} images require the desktop app to display; their original data is preserved when saving"));
+        }
     }
 }
 
@@ -1035,41 +1038,27 @@ fn read_image_index_dims(text: &str) -> BTreeMap<String, (u32, u32)> {
     serde_json::from_str::<OnlyDims>(text).map(|d| d.0).unwrap_or_default()
 }
 
-/// Lightweight `NativeArchive` adapter around an owned `zip::ZipArchive<File>` so the metadata
-/// pass can share the same open file handle that is then handed to [`ZipImageStore`].
+/// Lightweight `NativeArchive` adapter around an owned `craft_zip::SeekableArchive<File>` so the
+/// metadata pass can share the same open file handle that is then handed to [`ZipImageStore`].
 #[cfg(not(target_arch = "wasm32"))]
-struct LocalZipArchive(zip::ZipArchive<std::fs::File>);
+struct LocalZipArchive(craft_zip::SeekableArchive<std::fs::File>);
 
 #[cfg(not(target_arch = "wasm32"))]
 impl craft_figcraft_format::NativeArchive for LocalZipArchive {
     fn contains(&self, name: &str) -> bool {
-        self.0.index_for_name(name).is_some()
+        self.0.contains(name)
     }
     fn names(&self) -> Vec<String> {
-        self.0.file_names().map(str::to_owned).collect()
+        self.0.names().map(std::borrow::Cow::into_owned).collect()
     }
     fn declared_size(&mut self, name: &str) -> Option<u64> {
-        self.0.index_for_name(name).and_then(|i| self.0.by_index_raw(i).ok().map(|f| f.size()))
+        self.0.declared_size(name)
     }
     fn compressed_size(&mut self, name: &str) -> Option<u64> {
-        self.0.index_for_name(name).and_then(|i| self.0.by_index_raw(i).ok().map(|f| f.compressed_size()))
+        self.0.compressed_size(name)
     }
     fn read_member(&mut self, name: &str, max_bytes: u64) -> Result<Option<Vec<u8>>, craft_zip::Error> {
-        let Some(index) = self.0.index_for_name(name) else {
-            return Ok(None);
-        };
-        let file = self.0.by_index(index).map_err(|e| craft_zip::Error::Entry { name: name.to_owned(), msg: e.to_string() })?;
-        if file.size() > max_bytes {
-            return Err(craft_zip::Error::EntryTooLarge { name: name.to_owned(), limit: max_bytes });
-        }
-        let mut bytes = Vec::new();
-        file.take(max_bytes.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(|e| craft_zip::Error::Entry { name: name.to_owned(), msg: e.to_string() })?;
-        if bytes.len() as u64 > max_bytes {
-            return Err(craft_zip::Error::EntryTooLarge { name: name.to_owned(), limit: max_bytes });
-        }
-        Ok(Some(bytes))
+        self.0.read(name, max_bytes)
     }
 }
 
@@ -1084,12 +1073,8 @@ pub fn is_native_archive_file(file: &mut std::fs::File) -> Result<bool, FormatEr
     if n < 4 || &magic != b"PK\x03\x04" {
         return Ok(false);
     }
-    let is_native = match zip::ZipArchive::new(&mut *file) {
-        Ok(archive) => {
-            archive.index_for_name("document.json").is_some()
-                && archive.index_for_name("canvas.fig").is_none()
-                && archive.index_for_name("meta.json").is_none()
-        }
+    let is_native = match craft_zip::SeekableArchive::open(&mut *file, image_store::SEEKABLE_ARCHIVE_LIMITS) {
+        Ok(archive) => archive.contains("document.json") && !archive.contains("canvas.fig") && !archive.contains("meta.json"),
         Err(_) => false,
     };
     file.seek(SeekFrom::Start(0)).map_err(io_err)?;
@@ -1129,14 +1114,21 @@ pub fn load_file_from(path: &std::path::Path, mut file: std::fs::File, archive_l
         file.read_to_end(&mut bytes).map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))?;
         return load_bytes_with_versions(&bytes);
     }
-    let archive = zip::ZipArchive::new(file).map_err(|e| FormatError::Corrupt(e.to_string()))?;
+    let archive = craft_zip::SeekableArchive::open(file, image_store::SEEKABLE_ARCHIVE_LIMITS).map_err(|e| FormatError::Corrupt(e.to_string()))?;
     let z = LocalZipArchive(archive);
     load_archive_lazy(path, z, MAX_UNPACKED, archive_len, cache_bytes)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn verify_zip_member_bounded(archive: &mut zip::ZipArchive<std::fs::File>, name: &str, max_bytes: u64, buf: &mut [u8]) -> Result<u64, FormatError> {
-    let mut entry = archive.by_name(name).map_err(|e| FormatError::Corrupt(e.to_string()))?;
+fn verify_zip_member_bounded(
+    archive: &mut craft_zip::SeekableArchive<std::fs::File>,
+    name: &str,
+    max_bytes: u64,
+    buf: &mut [u8],
+) -> Result<u64, FormatError> {
+    let Some(mut entry) = archive.open_entry(name, max_bytes).map_err(|e| FormatError::Corrupt(e.to_string()))? else {
+        return Err(FormatError::Corrupt(format!("{name} is missing")));
+    };
     let mut total: u64 = 0;
     loop {
         let n = entry.read(buf).map_err(|e| FormatError::Corrupt(e.to_string()))?;
