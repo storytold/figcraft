@@ -140,7 +140,7 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) {
 }
 
 /// Draw the left panel: versions when open, otherwise the file/Assets header with in-place
-/// file rename and collapse control, followed by Pages and Layers or the Assets panel.
+/// file rename, branch/version menu and collapse control, followed by Pages and Layers or Assets.
 pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
     if app.ui.versions.open {
         crate::versions::panel(app, ui);
@@ -148,7 +148,7 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
     }
     let t = Tokens::get(ui.ctx());
     let full = ui.max_rect();
-    // Header: file name (or "Assets") + drafts + collapse.
+    // Header: file name (or "Assets") + branch menu + collapse.
     let (head, _) = ui.allocate_exact_size(vec2(full.width(), 64.0), Sense::hover());
     // Laid out left to right, mirrored inside the header in a right-to-left window.
     let rtl = crate::widgets::rtl(ui);
@@ -157,14 +157,29 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
     if app.ui.left_tab == LeftTab::Assets {
         ui.painter().text(pos2(fx(head.min.x + 16.0), head.min.y + 24.0), align, tr("Assets"), semibold(13.0), t.text);
     } else {
-        let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_default();
+        let main_idx = figcraft_engine::branches::file_tab(&app.session);
+        let on_branch = app.session.ds().ok().is_some_and(|d| d.branch_of.is_some());
         let nr = Rect::from_min_max(pos2(head.min.x + 14.0, head.min.y + 14.0), pos2(head.max.x - 48.0, head.min.y + 34.0));
         let nr = crate::widgets::flip_rect(rtl, head, nr);
         let start = std::mem::take(&mut app.ui.rename_file);
-        if let (Some(new), _) = crate::widgets::rename_field(ui, Id::unique("filename"), &name, nr, semibold(13.0), start) {
-            app.run("file.rename", json!({"name": new}));
+        if on_branch {
+            let main_name = app.session.docs.get(main_idx).map(|d| d.doc.name.clone()).unwrap_or_default();
+            let text_w = (nr.width() - 4.0).max(0.0);
+            let shown = crate::widgets::elide_font(ui, &main_name, text_w, semibold(13.0));
+            let tx = if rtl { nr.max.x - 2.0 } else { nr.min.x + 2.0 };
+            ui.painter().text(pos2(tx, nr.center().y), align, &shown, semibold(13.0), t.text);
+            let resp = ui.interact(nr, ui.scope_id().with("branch_main_name"), Sense::hover());
+            a11y::label(&resp, &main_name);
+            if shown != main_name {
+                resp.on_hover_text(&main_name);
+            }
+        } else {
+            let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_default();
+            if let (Some(new), _) = crate::widgets::rename_field(ui, Id::unique("filename"), &name, nr, semibold(13.0), start) {
+                app.run("file.rename", json!({"name": new}));
+            }
         }
-        ui.painter().text(pos2(fx(head.min.x + 16.0), head.min.y + 46.0), align, tr("Drafts"), regular(11.0), t.text_secondary);
+        branch_header(app, ui, head, rtl);
     }
     let hr = Rect::from_center_size(pos2(fx(head.max.x - 24.0), head.min.y + 24.0), vec2(24.0, 24.0));
     // Minimize, by the file name: "click Minimize next to the file name to collapse the
@@ -184,6 +199,175 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
             layers(app, ui);
         }
         LeftTab::Assets => crate::assets_panel::show(app, ui),
+    }
+}
+
+/// Branch and version control trigger below the file name: shows Main or the active branch,
+/// with a menu to switch or create branches, review and merge, save a version, or open history.
+fn branch_header(app: &mut FigApp, ui: &mut Ui, head: Rect, rtl: bool) {
+    use figcraft_engine::branches::BranchState;
+
+    enum MenuAction {
+        SwitchMain(u64),
+        OpenBranch(String),
+        Review,
+        Archive,
+        CreateBranch(u64, bool),
+        SaveVersion,
+        ShowHistory,
+    }
+
+    let t = Tokens::get(ui.ctx());
+    let main_idx = figcraft_engine::branches::file_tab(&app.session);
+    let current_branch_id: Option<String> = app.session.ds().ok().and_then(|d| d.branch_of.as_ref().map(|(_, id)| id.clone()));
+    let (main_uid, main_name, branches): (u64, String, Vec<(String, String, BranchState)>) = app
+        .session
+        .docs
+        .get(main_idx)
+        .map(|m| (m.uid, m.doc.name.clone(), m.branches.iter().map(|b| (b.id.clone(), b.name.clone(), b.state)).collect()))
+        .unwrap_or_default();
+    let main_in_window = app.shows(main_uid);
+    let active_count = branches.iter().filter(|(_, _, s)| *s == BranchState::Active).count();
+    let current_branch = current_branch_id.as_deref().and_then(|id| branches.iter().find(|(bid, _, _)| bid == id));
+
+    let state_label = |state: BranchState| match state {
+        BranchState::Active => tr("Active"),
+        BranchState::Merged => tr("Merged"),
+        BranchState::Archived => tr("Archived"),
+    };
+
+    let (label, on_active_branch, font, text_col, icon_col) = match current_branch {
+        Some((_, bname, BranchState::Active)) => (bname.clone(), true, semibold(11.0), t.accent_text, t.accent_text),
+        Some((_, bname, st)) => (format!("{bname} · {}", state_label(*st)), false, regular(11.0), t.text_secondary, t.icon_secondary),
+        None if active_count > 0 => {
+            (trf("Main · {n}", &[("n", &active_count.to_string())]), false, regular(11.0), t.text_secondary, t.icon_secondary)
+        }
+        None => (tr("Main").to_string(), false, regular(11.0), t.text_secondary, t.icon_secondary),
+    };
+
+    const ICON_W: f32 = 12.0;
+    const CHEV_W: f32 = 10.0;
+    const PAD_X: f32 = 6.0;
+    const GAP: f32 = 4.0;
+    let max_pill_w = (head.width() - 24.0).max(40.0);
+    let max_label_w = (max_pill_w - PAD_X * 2.0 - ICON_W - CHEV_W - GAP * 2.0).max(16.0);
+    let shown = crate::widgets::elide_font(ui, &label, max_label_w, font.clone());
+    let galley = ui.painter().layout_no_wrap(shown, font, Color32::PLACEHOLDER);
+    let pill_w = (PAD_X * 2.0 + ICON_W + GAP + galley.size().x + GAP + CHEV_W).min(max_pill_w);
+    let pill_ltr = Rect::from_min_size(pos2(head.min.x + 10.0, head.min.y + 35.0), vec2(pill_w, 24.0));
+    let pill = crate::widgets::flip_rect(rtl, head, pill_ltr);
+
+    let tip = match current_branch {
+        Some(_) => trf("Branch of {file}", &[("file", &main_name)]),
+        None => tr("Branches and version history").to_string(),
+    };
+    let resp = ui.interact(pill, Id::unique("branch_menu_button"), Sense::click()).tip(&tip);
+    let open = a11y::menu_open(&resp);
+    let a11y_label = trf("{label}, branches and version history", &[("label", &label)]);
+    a11y::menu_button(&resp, &a11y_label, open);
+    a11y::ring_around(ui, pill, &resp);
+
+    if open {
+        ui.painter().rect_filled(pill, CornerRadius::same(5), t.selected_row);
+    } else if resp.hovered() {
+        ui.painter().rect_filled(pill, CornerRadius::same(5), t.hover);
+    }
+
+    let (text_col, icon_col, chev_col) = if open { (t.accent_text, t.accent_text, t.accent_text) } else { (text_col, icon_col, t.icon_secondary) };
+    let cy = pill.center().y;
+    if rtl {
+        let icon_x = pill.max.x - PAD_X - ICON_W / 2.0;
+        let text_x = pill.max.x - PAD_X - ICON_W - GAP - galley.size().x;
+        let chev_x = pill.min.x + PAD_X + CHEV_W / 2.0;
+        icons::paint(ui.painter(), Rect::from_center_size(pos2(icon_x, cy), Vec2::splat(ICON_W)), Icon::Branch, icon_col);
+        ui.painter().galley(pos2(text_x, cy - galley.size().y / 2.0), galley, text_col);
+        icons::paint(ui.painter(), Rect::from_center_size(pos2(chev_x, cy), Vec2::splat(CHEV_W)), Icon::Chevron, chev_col);
+    } else {
+        let icon_x = pill.min.x + PAD_X + ICON_W / 2.0;
+        let text_x = pill.min.x + PAD_X + ICON_W + GAP;
+        let chev_x = pill.max.x - PAD_X - CHEV_W / 2.0;
+        icons::paint(ui.painter(), Rect::from_center_size(pos2(icon_x, cy), Vec2::splat(ICON_W)), Icon::Branch, icon_col);
+        ui.painter().galley(pos2(text_x, cy - galley.size().y / 2.0), galley, text_col);
+        icons::paint(ui.painter(), Rect::from_center_size(pos2(chev_x, cy), Vec2::splat(CHEV_W)), Icon::Chevron, chev_col);
+    }
+
+    let mut chosen = None;
+    let save_key = crate::shortcuts::shortcut("file.saveVersion").unwrap_or("");
+    crate::right::menu_popup(&resp).width(220.0).show(|ui| {
+        if crate::right::menu_check(ui, current_branch_id.is_none(), tr("Main"), "") {
+            if current_branch_id.is_some() {
+                chosen = Some(MenuAction::SwitchMain(main_uid));
+            }
+            ui.close();
+        }
+        for (id, bname, st) in &branches {
+            let is_cur = current_branch_id.as_deref() == Some(id.as_str());
+            if *st != BranchState::Active && !is_cur {
+                continue;
+            }
+            let row_label = if *st == BranchState::Active { bname.clone() } else { format!("{bname} · {}", state_label(*st)) };
+            if crate::right::menu_check(ui, is_cur, &row_label, "") {
+                if !is_cur {
+                    chosen = Some(MenuAction::OpenBranch(id.clone()));
+                }
+                ui.close();
+            }
+        }
+        ui.separator();
+        if on_active_branch {
+            if crate::right::menu_item_beside_checks(ui, tr("Review and merge"), "") {
+                chosen = Some(MenuAction::Review);
+                ui.close();
+            }
+            if crate::right::menu_item_beside_checks(ui, tr("Archive branch"), "") {
+                chosen = Some(MenuAction::Archive);
+                ui.close();
+            }
+            ui.separator();
+        }
+        if main_in_window && crate::right::menu_item_beside_checks(ui, tr("Create branch…"), "") {
+            chosen = Some(MenuAction::CreateBranch(main_uid, current_branch_id.is_some()));
+            ui.close();
+        }
+        if crate::right::menu_item_beside_checks(ui, tr("Save to version history…"), save_key) {
+            chosen = Some(MenuAction::SaveVersion);
+            ui.close();
+        }
+        if crate::right::menu_item_beside_checks(ui, tr("Show version history"), "") {
+            chosen = Some(MenuAction::ShowHistory);
+            ui.close();
+        }
+    });
+
+    match chosen {
+        Some(MenuAction::SwitchMain(uid)) => crate::windows::focus_doc(app, ui.ctx(), uid),
+        Some(MenuAction::OpenBranch(id)) => {
+            let open_uid = figcraft_engine::branches::tab_of(&app.session, main_uid, &id).and_then(|i| app.session.docs.get(i)).map(|d| d.uid);
+            if let Some(uid) = open_uid
+                && !app.shows(uid)
+            {
+                crate::windows::focus_doc(app, ui.ctx(), uid);
+            } else {
+                app.run("branch.open", json!({"id": id}));
+            }
+        }
+        Some(MenuAction::Review) => crate::branch_ui::open(app, None),
+        Some(MenuAction::Archive) => {
+            if app.run("branch.archive", json!({})).is_some() {
+                app.toast(tr("Branch archived"));
+            }
+        }
+        Some(MenuAction::CreateBranch(uid, from_branch)) => {
+            if from_branch {
+                crate::windows::focus_doc(app, ui.ctx(), uid);
+            }
+            crate::versions::start_branch(app);
+        }
+        Some(MenuAction::SaveVersion) => crate::versions::start_save(app),
+        Some(MenuAction::ShowHistory) => {
+            app.run("file.versionHistory", json!({}));
+        }
+        None => {}
     }
 }
 
@@ -346,8 +530,7 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
                 }
                 // Copy link to page (#2379); a divider can't be linked.
                 if !divider && ui.button(tr("Copy link to page")).clicked() {
-                    app.clipboard_set_text(&format!("figcraft://node/{}", id.0));
-                    app.toast(tr("Link copied"));
+                    crate::menus::copy_link(app, id);
                     ui.close();
                 }
                 // The page the file opens on, for everyone (#1817); a divider can't be one.
@@ -556,8 +739,9 @@ pub(crate) fn list_width(ui: &Ui) -> f32 {
 }
 
 /// A name's room on a row stops growing here: a name of thousands of characters (#1650) elides
-/// past it instead of making the list that wide.
-pub(crate) const NAME_ROOM: f32 = 1200.0;
+/// past it instead of making the list that wide. 400 pt still holds a long variant name
+/// (`Size=small, Type=primary, State=default, Icon=leading, Width=full`) in full.
+pub(crate) const NAME_ROOM: f32 = 400.0;
 
 /// A row's name: the layer's, or its kind's label when it has none.
 fn row_name(n: &figcraft_doc::Node) -> &str {
@@ -616,12 +800,22 @@ fn hides_children(n: &figcraft_doc::Node, dimmed: bool) -> bool {
     dimmed || !n.visible || n.hides_contents()
 }
 
+fn vertical_flow(n: &figcraft_doc::Node) -> bool {
+    n.layout.as_ref().is_some_and(|layout| layout.mode == figcraft_doc::LayoutMode::Vertical)
+}
+
+/// Follow a vertical flow from top to bottom; elsewhere start at the top of the stacking order.
+fn panel_children(n: &figcraft_doc::Node) -> impl Iterator<Item = &NodeId> {
+    let mut children = n.children.iter();
+    let forward = vertical_flow(n);
+    std::iter::from_fn(move || if forward { children.next() } else { children.next_back() })
+}
+
 fn collect(doc: &Document, id: NodeId, depth: usize, dimmed: bool, locked: bool, expanded: &BTreeSet<NodeId>, out: &mut Vec<Row>) {
     let Some(n) = doc.node(id) else { return };
     let dim_kids = !n.is_page() && hides_children(n, dimmed);
     let lock_kids = locked || n.locked;
-    // Layers panel lists top of the stack first.
-    for c in n.children.iter().rev() {
+    for c in panel_children(n) {
         let Some(cn) = doc.node(*c) else { continue };
         let has_kids = !cn.children.is_empty() || matches!(cn.kind, NodeKind::BooleanOp { .. });
         out.push(Row { id: *c, depth, has_kids, dimmed: dim_kids, locked_above: lock_kids });
@@ -631,10 +825,10 @@ fn collect(doc: &Document, id: NodeId, depth: usize, dimmed: bool, locked: bool,
     }
 }
 
-/// Layers whose name contains `q` (lowercase), top of the stack first, as a flat list.
+/// Layers whose name contains `q` (lowercase), in panel order as a flat list.
 fn matching(doc: &Document, id: NodeId, q: &str, out: &mut Vec<Row>) {
     let Some(n) = doc.node(id) else { return };
-    for c in n.children.iter().rev() {
+    for c in panel_children(n) {
         let Some(cn) = doc.node(*c) else { continue };
         let name = if cn.name.is_empty() { cn.kind.label() } else { cn.name.as_str() };
         if name.to_lowercase().contains(q) {
@@ -780,6 +974,15 @@ fn rename_field(app: &mut FigApp, ui: &mut Ui, id: NodeId, depth: usize, name: &
     let rect = crate::widgets::flip_rect(crate::widgets::rtl(ui), rr, rect);
     let start = app.ui.rename.is_some_and(|x| x.start);
     let (out, open) = crate::widgets::rename_field(ui, rename_id(id), name, rect, regular(11.0), start);
+    // Tab and Shift+Tab are the rename's own: they go on to the next and previous rows' names. The
+    // filter holds from the pass the field takes the keyboard, which `TextEdit::lock_focus` doesn't.
+    let editor = rename_id(id).with("te");
+    let keeps = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: false };
+    ui.memory_mut(|m| {
+        if m.has_focus(editor) {
+            m.request_focus_with_filter(editor, keeps);
+        }
+    });
     app.ui.rename = open.then_some(Rename { id, start: false });
     out
 }
@@ -974,42 +1177,59 @@ fn select_clicked(app: &mut FigApp, rows: &[Row], sel: &[NodeId], id: NodeId, m:
 
 /// Drops `moving` on `target` (`zone`: 0 into it, -1 above, 1 below), unless Dev Mode refuses
 /// (a drag started in the design can end after a switch to it).
-fn drop_layers(app: &mut FigApp, doc: &Document, moving: &[NodeId], target: NodeId, zone: i8) {
+fn drop_layers(app: &mut FigApp, doc: &Document, rows: &[Row], moving: &[NodeId], target: NodeId, zone: i8) {
     if crate::menus::dev_mode_refuses(app, "node.reparent") {
         return;
     }
-    let ids = moving.to_vec();
-    match zone {
-        0 => {
-            app.run("node.reparent", json!({"ids": ids, "parent": target}));
-        }
-        z => {
-            // Above in the list = higher z = after the target among siblings.
-            if let Some(parent) = doc.node(target).and_then(|n| n.parent) {
-                let idx = doc.index_in_parent(target).unwrap_or(0);
-                let gap = if z < 0 { idx + 1 } else { idx };
-                // `index` is the final position: the dragged layers below the gap leave it.
-                let below = doc.node(parent).map_or(0, |p| p.children.iter().take(gap).filter(|c| ids.contains(c)).count());
-                app.run("node.reparent", json!({"ids": ids, "parent": parent, "index": gap - below}));
-            }
-        }
+    let parent = if zone == 0 { Some(target) } else { doc.node(target).and_then(|n| n.parent) };
+    let Some(parent) = parent.and_then(|id| doc.node(id)) else { return };
+    let forward = vertical_flow(parent);
+    let mut pending: BTreeSet<_> = moving.iter().copied().collect();
+    let index = (zone != 0).then(|| {
+        let idx = doc.index_in_parent(target).unwrap_or(0);
+        // Above means before the target in a vertical flow, after it in a stack.
+        let gap = if (zone < 0) != forward { idx + 1 } else { idx };
+        // `index` is the final position: the dragged layers below the gap leave it.
+        let below = parent.children.iter().take(gap).filter(|c| pending.contains(c)).count();
+        gap - below
+    });
+    // Keep the displayed order of the moved rows. A selection can include a layer outside
+    // the current list (for example, under a collapsed row); include it after the listed rows.
+    let mut ids: Vec<_> = rows.iter().map(|row| row.id).chain(moving.iter().copied()).filter(|id| pending.remove(id)).collect();
+    if !forward {
+        ids.reverse();
+    }
+    app.run("layers.reparent", json!({"ids": ids, "parent": parent.id, "index": index}));
+}
+
+/// The eye and padlock's span on a row (`rr`, the row inset 8 pt from each side) wider than the view:
+/// its end stops 8 pt inside the view's edge, where it is on a row as wide as the view, but never so
+/// far in that the buttons cover the row's disclosure triangle, icon or name start (`name_x`,
+/// unmirrored). Returns that row span (what [`eye_lock`] places them at the end of) and the
+/// buttons' 48 pt: the eye and padlock are 20 pt each, 4 pt from the end and 2 pt apart.
+fn row_buttons(rr: Rect, view: Rect, name_x: f32, rtl: bool) -> (Rect, Rect) {
+    if rtl {
+        let name_start = rr.min.x + rr.max.x - name_x;
+        let end = Rect::from_min_max(pos2(rr.min.x.max((view.min.x + 8.0).min(name_start - 48.0)), rr.min.y), rr.max);
+        return (end, Rect::from_x_y_ranges(end.min.x..=(end.min.x + 48.0), rr.y_range()));
+    }
+    let end = Rect::from_min_max(rr.min, pos2(rr.max.x.min((view.max.x - 8.0).max(name_x + 48.0)), rr.max.y));
+    (end, Rect::from_x_y_ranges((end.max.x - 48.0)..=end.max.x, rr.y_range()))
+}
+
+/// Where a row's name is drawn: the view, less the eye and padlock's `buttons` while they show, so
+/// a long name is clipped before them instead of drawn under them.
+fn name_clip(view: Rect, buttons: Rect, buttons_shown: bool, rtl: bool) -> Rect {
+    match (buttons_shown, rtl) {
+        (false, _) => view,
+        (true, false) => Rect::from_x_y_ranges(view.min.x..=view.max.x.min(buttons.min.x), view.y_range()),
+        (true, true) => Rect::from_x_y_ranges(view.min.x.max(buttons.max.x)..=view.max.x, view.y_range()),
     }
 }
 
-/// The eye and padlock of a row: painted when hovered (`over`, false in Dev Mode) or set, and, outside
-/// Dev Mode, clickable; a drag over them starts a sweep. Returns the layers whose eye / padlock was clicked.
-fn eye_lock(
-    ui: &mut Ui,
-    t: &Tokens,
-    rects: [Rect; 2],
-    row: &Row,
-    n: &figcraft_doc::Node,
-    over: bool,
-    dev: bool,
-    sweep: &mut Option<Sweep>,
-) -> (Option<NodeId>, Option<NodeId>) {
-    let [r, rr] = rects;
-    let (mut vis, mut lock) = (None, None);
+/// Whether row `r`'s layer shows as hidden and as locked: what a sweep in progress sets for the rows
+/// it took in, else the layer's own state. The row joins the sweep when the pointer is on it.
+fn swept_state(ui: &Ui, r: Rect, row: &Row, n: &figcraft_doc::Node, sweep: &mut Option<Sweep>) -> (bool, bool) {
     // A sweep across the eyes or padlocks takes in the rows the pointer passes.
     if let Some(sw) = sweep.as_mut()
         && !sw.ids.contains(&row.id)
@@ -1020,9 +1240,26 @@ fn eye_lock(
         sw.ids.push(row.id);
     }
     let swept = |lock: bool| sweep.as_ref().filter(|sw| sw.lock == lock && sw.ids.contains(&row.id)).map(|sw| sw.on);
+    (swept(false).unwrap_or(!n.visible), swept(true).unwrap_or(n.locked))
+}
+
+/// The eye and padlock of a row, shown `hidden` and `locked` ([`swept_state`]): painted when hovered
+/// (`over`, false in Dev Mode) or set, and, outside Dev Mode, clickable; a drag over them starts a
+/// sweep. Returns the layers whose eye / padlock was clicked.
+fn eye_lock(
+    ui: &mut Ui,
+    t: &Tokens,
+    rects: [Rect; 2],
+    row: &Row,
+    n: &figcraft_doc::Node,
+    (hidden, locked): (bool, bool),
+    over: bool,
+    dev: bool,
+    sweep: &mut Option<Sweep>,
+) -> (Option<NodeId>, Option<NodeId>) {
+    let [r, rr] = rects;
+    let (mut vis, mut lock) = (None, None);
     // Lock / eye on hover (or when set); a layer in a locked one shows a faint padlock.
-    let hidden = swept(false).unwrap_or(!n.visible);
-    let locked = swept(true).unwrap_or(n.locked);
     // In Dev Mode they only show what is set.
     let show_lock = over || locked || row.locked_above;
     let show_eye = over || hidden;
@@ -1293,6 +1530,8 @@ fn layers(app: &mut FigApp, ui: &mut Ui) {
             let icon_rect = Rect::from_center_size(pos2(fx(x0 + 22.0), r.center().y), vec2(14.0, 14.0));
             icons::paint(ui.painter(), icon_rect, icon, icon_col);
             let name_x = x0 + 36.0;
+            let (buttons_end, buttons) = row_buttons(rr, ui.clip_rect(), name_x, rtl);
+            let toggles = swept_state(ui, r, row, n, &mut sweep);
             if app.ui.rename.is_some_and(|rn| rn.id == row.id) {
                 if let Some(new) = rename_field(app, ui, row.id, row.depth, &n.name, r) {
                     rename_done = Some((row.id, new));
@@ -1304,9 +1543,11 @@ fn layers(app: &mut FigApp, ui: &mut Ui) {
                 // Room before the lock and eye buttons (the row is wide enough for the whole
                 // name, up to `NAME_ROOM`: a row widened by a deeper name gives no more).
                 let max_w = (rr.max.x - 56.0 - name_x).clamp(20.0, NAME_ROOM);
-                crate::bidi::paint_name_from(ui.painter(), pos2(fx(name_x), r.center().y), rtl, &name, font, col, max_w);
+                let buttons_shown = (over && !dev) || toggles.0 || toggles.1 || row.locked_above;
+                let clip = name_clip(ui.clip_rect(), buttons, buttons_shown, rtl);
+                crate::bidi::paint_name_from(&ui.painter().with_clip_rect(clip), pos2(fx(name_x), r.center().y), rtl, &name, font, col, max_w);
             }
-            let (v, l) = eye_lock(ui, &t, [r, rr], row, n, over && !dev, dev, &mut sweep);
+            let (v, l) = eye_lock(ui, &t, [r, buttons_end], row, n, toggles, over && !dev, dev, &mut sweep);
             vis = v.or(vis);
             lock = l.or(lock);
             if resp.clicked() {
@@ -1402,7 +1643,7 @@ fn layers(app: &mut FigApp, ui: &mut Ui) {
             d.remove::<(NodeId, f64)>(Id::unique("layer_drag_hold"));
         });
         if let (Some(_), Some((target, zone))) = (dragging, drop) {
-            drop_layers(app, &doc, &moving, target, zone);
+            drop_layers(app, &doc, &rows, &moving, target, zone);
         }
     }
     if let Ok(ds) = app.session.ds_mut() {

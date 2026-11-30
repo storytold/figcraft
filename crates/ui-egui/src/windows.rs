@@ -10,7 +10,8 @@
 
 use std::cell::RefCell;
 
-use egui::{Context, Pos2, Vec2, ViewportBuilder, ViewportCommand, ViewportId};
+use craft_ui::shell::embed::CloseDecision;
+use egui::{Context, Key, KeyboardShortcut, Modifiers, Pos2, Vec2, ViewportBuilder, ViewportCommand, ViewportId};
 use figcraft_engine::{DocState, Session};
 use serde_json::{Value, json};
 
@@ -42,6 +43,8 @@ struct Pane {
     control_input: Vec<egui::Event>,
     /// The document the queued synthetic batch was injected for (dropped if it changed).
     control_input_doc: Option<u64>,
+    /// The roots of the agent request that queued the batch (#2740).
+    control_input_roots: Option<std::sync::Arc<figcraft_engine::file_access::Roots>>,
 }
 
 /// The app's other windows.
@@ -127,13 +130,24 @@ pub fn with_app<R>(f: impl FnOnce(&mut FigApp) -> R) -> Option<R> {
 /// files, not a lost document. (In the browser a panic can't be caught: the page's panic hook
 /// keeps the copies instead, `apps/figcraft-web/src/recovery.rs`.)
 pub fn guard(app: &mut FigApp, ctx: &Context, f: impl FnOnce(&mut FigApp)) {
-    // Started with automation roots, everything the window and the control channel do is confined.
-    let roots = app.automation_roots.clone();
+    // Started with automation roots, everything the window and the control channel do is confined;
+    // a frame applying an agent's queued input is confined to that agent's roots.
+    let roots = app.automation_roots.clone().or_else(|| app.applied_frame.and(app.applied_roots.clone()));
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| figcraft_engine::file_access::confined(roots.as_ref(), || f(&mut *app))));
     if let Err(e) = res {
         let msg = e.downcast_ref::<&str>().map(ToString::to_string).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_else(|| "panic".into());
         log::error!("UI panic: {msg}");
         app.toast(format!("Internal error (please report): {msg}"));
+        // A pass that panicked never reached `end_input_frame`: its batch's replies say so, and
+        // neither the control queue nor the clipboard fence waits for it.
+        app.applied_roots = None;
+        if app.applied_frame.take().is_some() {
+            for ack in app.applied_acks.drain(..) {
+                let _ = ack.tx.send(crate::ControlReply { id: ack.reply.id, result: Err(format!("the frame applying the input failed: {msg}")) });
+            }
+            app.applied_input = None;
+            app.control_synthetic = false;
+        }
         ctx.request_repaint();
         app.services.emergency_save(&app.session);
     }
@@ -142,16 +156,17 @@ pub fn guard(app: &mut FigApp, ctx: &Context, f: impl FnOnce(&mut FigApp)) {
 /// Control-channel input events (`ui.input`) for the window `viewport` draws next. A batch queued
 /// for another document is dropped rather than replayed into the new one.
 pub fn take_input(app: &mut FigApp, viewport_id: ViewportId) -> Vec<egui::Event> {
-    let (events, tagged, current) = match app.windows.list.iter_mut().find(|w| viewport(w.id) == viewport_id) {
+    // Each window's batch carries its own roots: one window's frame never takes another's.
+    let (events, tagged, current, roots) = match app.windows.list.iter_mut().find(|w| viewport(w.id) == viewport_id) {
         Some(w) => {
             let events = std::mem::take(&mut w.pane.control_input);
-            (events, w.pane.control_input_doc.take(), w.active)
+            (events, w.pane.control_input_doc.take(), w.active, w.pane.control_input_roots.take())
         }
         None if viewport_id == ViewportId::ROOT => {
             let events = std::mem::take(&mut app.control_input);
             let tagged = app.control_input_doc.take();
             let current = app.session.docs.get(app.session.active).map(|d| d.uid);
-            (events, tagged, current)
+            (events, tagged, current, app.control_input_roots.take())
         }
         None => return Vec::new(),
     };
@@ -170,6 +185,7 @@ pub fn take_input(app: &mut FigApp, viewport_id: ViewportId) -> Vec<egui::Event>
         app.applied_acks.extend(acks);
         app.applied_input = Some(events.clone());
         app.applied_frame = Some(viewport_id);
+        app.applied_roots = roots;
     }
     events
 }
@@ -190,9 +206,12 @@ pub(crate) fn fail_input_acks(app: &mut FigApp, viewport: ViewportId) {
 }
 
 fn title_of(ds: Option<&DocState>) -> String {
+    // The Nightly names itself in the caption and the taskbar, so two windows of the same file are
+    // never mistaken for each other (see `channel`).
+    let app = crate::channel::name();
     match ds {
-        Some(ds) => format!("{}{} – FigCraft", ds.doc.name, if ds.is_dirty() { " •" } else { "" }),
-        None => "FigCraft".into(),
+        Some(ds) => format!("{}{} – {app}", ds.doc.name, if ds.is_dirty() { " •" } else { "" }),
+        None => app.into(),
     }
 }
 
@@ -245,6 +264,7 @@ fn exchange(app: &mut FigApp, p: &mut Pane) {
     std::mem::swap(&mut app.field_focus, &mut p.field_focus);
     std::mem::swap(&mut app.control_input, &mut p.control_input);
     std::mem::swap(&mut app.control_input_doc, &mut p.control_input_doc);
+    std::mem::swap(&mut app.control_input_roots, &mut p.control_input_roots);
 }
 
 /// Open a window (`window.new`) with open file `index` moved into it, the file at `path`, or a new
@@ -322,6 +342,25 @@ pub fn focus(app: &mut FigApp, ctx: &Context, id: u64) -> Result<Value, String> 
     Ok(json!({"focused": id}))
 }
 
+/// Switch to open document `uid`: in this window when it owns the tab, else activate `uid` in its
+/// owning window and bring that window to the front.
+pub fn focus_doc(app: &mut FigApp, ctx: &Context, uid: u64) {
+    let win = app.windows.of(uid);
+    if win == app.windows.current {
+        if let Some(index) = app.session.docs.iter().position(|d| d.uid == uid) {
+            app.run("doc.switch", json!({"index": index}));
+        }
+        return;
+    }
+    if win == 0 {
+        app.windows.main_active = Some(uid);
+    } else if let Some(w) = app.windows.list.iter_mut().find(|w| w.id == win) {
+        w.active = Some(uid);
+    }
+    let _ = focus(app, ctx, win);
+    ctx.request_repaint_of(viewport(win));
+}
+
 /// Act on `window.new` / `window.focus` asked for by commands (menus, the Actions palette,
 /// `engine.execute`).
 pub(crate) fn requests(app: &mut FigApp, ctx: &Context) {
@@ -373,19 +412,38 @@ pub fn list(app: &FigApp) -> Value {
     )
 }
 
-/// The window drawing now was asked to close (its close button, the system's): its files close
-/// with it, after asking when one has unsaved changes. The main window closes last: while other
-/// windows are open it takes over one of them. The desktop app calls it from the main window's
-/// `logic` (which runs even while the window is minimised); other windows call it themselves.
+/// Ctrl+Q asks the window it is pressed in to close, as its close button does: only that window's
+/// files are asked about and close. Last in the window's frame, so its widgets and shortcuts read
+/// the key first. (On macOS Cmd+Q is the app menu's Quit, which asks the main window to close.)
+pub(crate) fn quit_key(ctx: &Context) {
+    const QUIT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Q);
+    if ctx.input_mut(|i| i.consume_shortcut(&QUIT)) {
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+}
+
+/// Another window drawing now was asked to close (its close button, Ctrl+Q, the system's): its
+/// files close with it, after asking when one has unsaved changes. The main window's close goes
+/// through the runtime's close path ([`close_decision`]).
 pub fn on_close_request(app: &mut FigApp, ctx: &Context) {
     if app.ui.quit || !ctx.input(|i| i.viewport().close_requested()) {
         return;
     }
-    let unsaved = !app.unsaved().is_empty();
-    if app.windows.current == 0 && (unsaved || !app.windows.list.is_empty()) {
-        ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-    }
     request_close(app, ctx);
+}
+
+/// The main window was asked to close (its close button, the system's, a quit): its files close
+/// with it, after asking when one has unsaved changes. The main window closes last: while other
+/// windows are open it takes over one of them, and the window stays open. Runs in the runtime's
+/// close path ([`FigApp::close_path`]), from the main window's `logic`, which runs even while the
+/// window is minimised.
+pub(crate) fn close_decision(app: &mut FigApp, ctx: &Context) -> CloseDecision {
+    if app.ui.quit {
+        return CloseDecision::Close;
+    }
+    let hold = !app.unsaved().is_empty() || !app.windows.list.is_empty();
+    request_close(app, ctx);
+    if hold { CloseDecision::Hold } else { CloseDecision::Close }
 }
 
 /// The custom title bar's Close button uses the same unsaved-file check as a system close event.
@@ -475,7 +533,7 @@ fn unsaved_question(ctx: &Context, names: &[String]) -> Option<CloseAnswer> {
             }
         });
         // Save is the default: Enter answers it when no button has the keyboard.
-        if answer.is_none() && ui.memory(|m| m.focused().is_none()) && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        if answer.is_none() && !crate::a11y::field_focused(ui.ctx()) && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             answer = Some(CloseAnswer::Save);
         }
     });
@@ -831,6 +889,7 @@ fn draw(app: &mut FigApp, id: u64, ui: &mut egui::Ui) {
         app.viewport_setup(&ctx);
         app.frame(ui)
     });
+    quit_key(&ctx);
     app.end_input_frame(&ctx);
     adopt(app, &e);
     settle(app, &ctx, files_before);

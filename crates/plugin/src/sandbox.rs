@@ -32,6 +32,7 @@
 //! An [`Instance`] keeps the module's memory between calls, so a plugin with a panel open keeps its
 //! state from one callback to the next. Every call gets the full [`Limits`] again.
 
+#[cfg(not(target_arch = "wasm32"))]
 use wasmi::{
     Caller, Config, Engine, Extern, FuncType, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, TrapCode, TypedFunc, TypedResumableCall, Val,
     ValType,
@@ -45,6 +46,7 @@ pub const IMPORT_MODULE: &str = "figcraft";
 /// The exported entry point.
 pub const ENTRY: &str = "figcraft_run";
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The host functions: (name, params, results), all i32.
 const IMPORTS: &[(&str, usize, usize)] = &[
     ("call", 4, 1),
@@ -117,6 +119,9 @@ pub enum PluginError {
     Limit(String),
     #[error("{0}")]
     Failed(String),
+    /// This build has no plugin runtime (the browser version).
+    #[error("plugins run in the desktop app only, not in the browser version")]
+    Unavailable,
 }
 
 /// What the sandbox asks of its host (the engine): run commands, read the selection, log, keep
@@ -170,6 +175,7 @@ pub struct RunOutput {
     pub widget: Option<WidgetRender>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// A host call that needs the [`Host`]: the plugin is paused while the host answers it (see
 /// [`Instance::call`]), so the store never borrows the host and can outlive one call.
 enum Request {
@@ -183,6 +189,7 @@ enum Request {
     SaveFile(String, String, Vec<u8>),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct State {
     limits: Limits,
     store_limits: StoreLimits,
@@ -194,6 +201,7 @@ struct State {
     request: Option<Request>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl State {
     /// Make `message` the reply and return status 1 (refused).
     fn refuse(&mut self, message: String) -> i32 {
@@ -263,22 +271,26 @@ impl State {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn engine() -> Engine {
     let mut c = Config::default();
     c.consume_fuel(true);
     Engine::new(&c)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn func_type(params: usize, results: usize) -> FuncType {
     FuncType::new(vec![ValType::I32; params], vec![ValType::I32; results])
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Compile and check a module: its size, that it imports only FigCraft's host functions (no WASI)
 /// and exports `memory` and `figcraft_run`.
 pub fn check_module(bytes: &[u8], limits: &Limits) -> Result<(), PluginError> {
     compile(&engine(), bytes, limits).map(|_| ())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn compile(engine: &Engine, bytes: &[u8], limits: &Limits) -> Result<Module, PluginError> {
     if bytes.len() > limits.module_bytes {
         return Err(PluginError::InvalidModule(format!("larger than {} MB", limits.module_bytes / (1024 * 1024))));
@@ -313,23 +325,27 @@ fn compile(engine: &Engine, bytes: &[u8], limits: &Limits) -> Result<Module, Plu
     Ok(module)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Run a plugin module once: `input` is the JSON handed to `figcraft_run`.
 pub fn run(bytes: &[u8], input: &str, limits: &Limits, host: &mut dyn Host) -> Result<RunOutput, PluginError> {
     Instance::new(bytes, limits)?.call(input, host)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// A started plugin module whose memory lasts from one call to the next.
 pub struct Instance {
     store: Store<State>,
     entry: TypedFunc<i32, i32>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl std::fmt::Debug for Instance {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Instance").finish_non_exhaustive()
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Instance {
     /// Compile, check and start a module. A start function can't call host functions.
     pub fn new(bytes: &[u8], limits: &Limits) -> Result<Self, PluginError> {
@@ -385,6 +401,7 @@ impl Instance {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The error a failed instantiation or call stands for: a limit the host tripped first, else the
 /// trap.
 fn classify(store: &mut Store<State>, e: &wasmi::Error, instantiating: bool) -> PluginError {
@@ -402,8 +419,10 @@ fn classify(store: &mut Store<State>, e: &wasmi::Error, instantiating: bool) -> 
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 type Ctx<'a> = Caller<'a, State>;
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Stop the run because of `err` (the trap it causes reports `err`).
 fn abort(caller: &mut Ctx<'_>, err: PluginError) -> wasmi::Error {
     let msg = err.to_string();
@@ -414,11 +433,13 @@ fn abort(caller: &mut Ctx<'_>, err: PluginError) -> wasmi::Error {
 /// Pause the plugin until the host answers `request`.
 // shortcut: a host function tail-called (`return_call`) from `figcraft_run` itself can't be
 // resumed and fails the run; fine for compiled plugins, which don't do that.
+#[cfg(not(target_arch = "wasm32"))]
 fn ask(caller: &mut Ctx<'_>, request: Request) -> wasmi::Error {
     caller.data_mut().request = Some(request);
     wasmi::Error::new("a host function was called outside figcraft_run")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Charge a host call: fuel and the call count.
 fn charge(caller: &mut Ctx<'_>) -> Result<(), wasmi::Error> {
     let cost = caller.data().limits.call_fuel;
@@ -432,6 +453,7 @@ fn charge(caller: &mut Ctx<'_>) -> Result<(), wasmi::Error> {
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Reserve work before copying or allocating, including when call overhead is disabled.
 fn spend_fuel(caller: &mut Ctx<'_>, cost: u64) -> Result<(), wasmi::Error> {
     let Some(left) = caller.get_fuel()?.checked_sub(cost) else {
@@ -440,6 +462,7 @@ fn spend_fuel(caller: &mut Ctx<'_>, cost: u64) -> Result<(), wasmi::Error> {
     caller.set_fuel(left)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The bytes at `(ptr, len)` in the plugin's memory.
 fn read_bytes(caller: &mut Ctx<'_>, ptr: i32, len: i32) -> Result<Vec<u8>, wasmi::Error> {
     let (ptr, len) = (ptr as u32 as usize, len as u32 as usize);
@@ -456,12 +479,14 @@ fn read_bytes(caller: &mut Ctx<'_>, ptr: i32, len: i32) -> Result<Vec<u8>, wasmi
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The UTF-8 text at `(ptr, len)`.
 fn read_str(caller: &mut Ctx<'_>, ptr: i32, len: i32) -> Result<String, wasmi::Error> {
     let bytes = read_bytes(caller, ptr, len)?;
     String::from_utf8(bytes).map_err(|_| abort(caller, PluginError::Trap("a string isn't valid UTF-8".into())))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Admit a log before copying guest memory. The same budgets bound retained logs and `Host::log`,
 /// so dropping a retained line cannot leave unbounded forwarding to the host logger.
 fn read_log(caller: &mut Ctx<'_>, ptr: i32, len: i32) -> Result<String, wasmi::Error> {
@@ -484,6 +509,7 @@ fn read_log(caller: &mut Ctx<'_>, ptr: i32, len: i32) -> Result<String, wasmi::E
     Ok(line)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn linker(engine: &Engine) -> Result<Linker<State>, PluginError> {
     let mut l = <Linker<State>>::new(engine);
     let err = |e: wasmi::errors::LinkerError| PluginError::InvalidModule(e.to_string());
@@ -612,3 +638,40 @@ fn linker(engine: &Engine) -> Result<Linker<State>, PluginError> {
     .map_err(err)?;
     Ok(l)
 }
+
+/// The browser build has no plugin runtime: the interpreter would add about a megabyte to the page
+/// (#2720). Every module is refused with [`PluginError::Unavailable`], so the app says why instead
+/// of running anything.
+#[cfg(target_arch = "wasm32")]
+mod unavailable {
+    use super::{Host, Limits, PluginError, RunOutput};
+
+    /// Refuse the module: this build runs no plugins.
+    pub fn check_module(_bytes: &[u8], _limits: &Limits) -> Result<(), PluginError> {
+        Err(PluginError::Unavailable)
+    }
+
+    /// Refuse the module: this build runs no plugins.
+    pub fn run(_bytes: &[u8], _input: &str, _limits: &Limits, _host: &mut dyn Host) -> Result<RunOutput, PluginError> {
+        Err(PluginError::Unavailable)
+    }
+
+    /// A started plugin module; none can start in this build.
+    #[derive(Debug)]
+    pub struct Instance(());
+
+    impl Instance {
+        /// Refuse the module: this build runs no plugins.
+        pub fn new(_bytes: &[u8], _limits: &Limits) -> Result<Self, PluginError> {
+            Err(PluginError::Unavailable)
+        }
+
+        /// Never reached: no instance exists.
+        pub fn call(&mut self, _input: &str, _host: &mut dyn Host) -> Result<RunOutput, PluginError> {
+            Err(PluginError::Unavailable)
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub use unavailable::{Instance, check_module, run};

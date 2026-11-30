@@ -30,7 +30,7 @@ impl Harness {
         // again: scanned here, before the first frame, rather than by whichever test happens to
         // run first while this one waits for idle (#333).
         figcraft_text::scan_system_fonts();
-        Self { ctx: egui::Context::default(), app: FigApp::new(s, Box::new(NoServices)), time: 0.0 }
+        Self { ctx: crate::framework::headless_context(), app: FigApp::new(s, Box::new(NoServices)), time: 0.0 }
     }
 
     /// One frame with `events`, 1/60 s after the last; returns the repaint delay it asked for.
@@ -40,6 +40,7 @@ impl Harness {
         let input =
             RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))), time: Some(self.time), events, ..Default::default() };
         let app = &mut self.app;
+        app.before_input(&self.ctx);
         let mut out = self.ctx.run_ui(input, |ui| app.ui(ui));
         out.textures_delta.clear();
         out.viewport_output.get(&ViewportId::ROOT).map_or(Duration::MAX, |v| v.repaint_delay)
@@ -258,6 +259,7 @@ fn control_requests_and_screenshots_wake_an_idle_ui() {
     // A request is answered in the next frame, which asks for one more to show its effect.
     let (tx, rx) = std::sync::mpsc::channel();
     h.app.control_queue.push(ControlRequest {
+        roots: None,
         id: json!(1),
         method: "ui.inspect".into(),
         params: json!({}),
@@ -270,7 +272,14 @@ fn control_requests_and_screenshots_wake_an_idle_ui() {
     // A screenshot keeps frames coming until the window delivers it, then the UI rests again.
     let path = std::env::temp_dir().join(format!("figcraft-idle-shot-{}.png", std::process::id()));
     let params = json!({"path": path.to_string_lossy()});
-    h.app.control_queue.push(ControlRequest { id: json!(2), method: "ui.screenshot".into(), params, reply: tx, state: Default::default() });
+    h.app.control_queue.push(ControlRequest {
+        roots: None,
+        id: json!(2),
+        method: "ui.screenshot".into(),
+        params,
+        reply: tx,
+        state: Default::default(),
+    });
     for _ in 0..5 {
         let delay = h.frame(vec![]);
         assert!(delay <= Duration::from_secs_f64(crate::control::SHOT_TIMEOUT), "waiting for the screenshot");
@@ -353,6 +362,7 @@ fn a_request_the_transport_gave_up_on_is_never_applied() {
     h.settle();
     let (tx, rx) = std::sync::mpsc::channel();
     let rename = |id: u64, name: &str| ControlRequest {
+        roots: None,
         id: json!(id),
         method: "engine.execute".into(),
         params: json!({"command": "node.set", "params": {"ids": [text.clone()], "props": {"name": name}}}),
@@ -402,6 +412,7 @@ fn a_hidden_window_answers_at_once() {
     h.app.clock.set_test_now(Some(h.time));
     let (tx, rx) = std::sync::mpsc::channel();
     let request = |id: u64, method: &str, params: Value| ControlRequest {
+        roots: None,
         id: json!(id),
         method: method.into(),
         params,
@@ -447,6 +458,7 @@ fn a_window_that_stopped_drawing_answers_from_its_logic_passes() {
     h.app.clock.set_test_now(Some(h.time));
     let (tx, rx) = std::sync::mpsc::channel();
     let rename = |id: u64, name: &str| ControlRequest {
+        roots: None,
         id: json!(id),
         method: "engine.execute".into(),
         params: json!({"command": "node.set", "params": {"ids": [text.clone()], "props": {"name": name}}}),
@@ -549,6 +561,7 @@ fn a_discarded_sizing_pass_sets_up_and_counts_one_frame_only() {
         RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))), time: Some(h.time + 1.0 / 60.0), ..Default::default() };
     let mut passes = 0;
     let app = &mut h.app;
+    app.before_input(&h.ctx);
     let mut out = h.ctx.run_ui(input, |ui| {
         passes += 1;
         app.ui(ui);
