@@ -506,10 +506,17 @@ fn marquee_outline(n: &Node) -> Option<BezPath> {
     shape_path(n)
 }
 
-/// Whether the marquee touches layer `id`: its world box overlaps `rect` (inclusive, so lines and
-/// zero-size marquees count) and, for a rotated shape, its outline in page space does too.
+/// Whether the marquee touches layer `id`: its projected box overlaps `rect` (inclusive, so lines
+/// and zero-size marquees count) and, for a rotated shape, its outline in page space does too.
 fn marquee_touches(doc: &Document, id: NodeId, n: &Node, rect: Rect) -> bool {
-    let box_hit = doc.world_bounds(id).is_some_and(|b| b.x0 <= rect.x1 && b.x1 >= rect.x0 && b.y0 <= rect.y1 && b.y1 >= rect.y0);
+    // A face turned away with Backface off, or seen edge-on, is not drawn and can't be marqueed.
+    if n.transform_3d_hidden() {
+        return false;
+    }
+    // Test where the renderer draws the layer: 3D transform effects project its box.
+    let xf = doc.world_render_transform(id);
+    let bounds = figcraft_geom::transform_rect_bbox(xf, n.local_rect());
+    let box_hit = bounds.x0 <= rect.x1 && bounds.x1 >= rect.x0 && bounds.y0 <= rect.y1 && bounds.y1 >= rect.y0;
     if !box_hit
         || !matches!(
             n.kind,
@@ -523,7 +530,6 @@ fn marquee_touches(doc: &Document, id: NodeId, n: &Node, rect: Rect) -> bool {
     {
         return box_hit;
     }
-    let xf = doc.world_transform(id);
     let [a, b, c, d, e, f] = xf.as_coeffs();
     const EPS: f64 = 1e-9;
     let rotated = !((b.abs() < EPS && c.abs() < EPS) || (a.abs() < EPS && d.abs() < EPS));

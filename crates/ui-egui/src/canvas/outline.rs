@@ -56,7 +56,7 @@ impl TextOnScreen {
 /// A node's oriented outline in screen space.
 pub(crate) fn node_quad(app: &FigApp, doc: &Document, id: NodeId) -> Option<[Pos2; 4]> {
     let n = doc.node(id)?;
-    let w = doc.world_transform(id);
+    let w = doc.world_render_transform(id);
     let corners = [Point::new(0.0, 0.0), Point::new(n.width, 0.0), Point::new(n.width, n.height), Point::new(0.0, n.height)];
     Some(corners.map(|c| {
         let p = w * c;
@@ -187,7 +187,7 @@ fn outline_shape(app: &FigApp, doc: &Document, id: NodeId) -> Option<Vec<Vec<Pos
     use figcraft_geom::kurbo::PathEl;
     let n = doc.node(id)?;
     let path = outline_path(doc, n)?;
-    let w = doc.world_transform(id);
+    let w = doc.world_render_transform(id);
     let mut out = Vec::new();
     let mut cur: Vec<Pos2> = Vec::new();
     let curves = path.elements().iter().filter(|el| matches!(el, PathEl::QuadTo(..) | PathEl::CurveTo(..))).count();

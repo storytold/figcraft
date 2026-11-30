@@ -159,6 +159,19 @@ edit applies only that field to each layer's own effect, leaving its other value
 selection whose effect lists differ still needs the individual layer's effect row opened first;
 that broader mixed-list row is a remaining gap.
 
+## Canvas gizmo and selection
+
+Selecting one layer with a visible 3D effect draws a gizmo at its projected origin: a projected
+ring and a horizontal and vertical axis, in theme colours. The ring follows the tilt, so it becomes
+an ellipse; the axes turn with the layer. The gizmo is hidden in Dev Mode, while editing text or
+vectors, while measuring, while the selection is hidden, and while a selection drag is in progress.
+
+The solid hover and selection outline follows the projected shape, including paths such as ellipses
+and vectors. The dashed transform box, the corner handles and the size badge stay on the layer's 2D
+box, as they do in the reference product. Marquee selection uses the projected box and outline, so
+a diamond corner outside the flat box can be selected; back-face-off and edge-on layers are not
+marqueed.
+
 ## Known limitations of this slice
 
 - **No perspective control.** The projection is orthographic only. Whether a perspective control
@@ -169,14 +182,13 @@ that broader mixed-list row is a remaining gap.
   screen paint in layer order rather than by their Z position.
 - **Only the first visible 3D effect on a layer is used.** A second visible 3D effect on the same
   layer is ignored, not composed with the first. Hiding the first effect reveals the next.
-- **No canvas gizmo.** The floating panel has an illustrative preview tile but no canvas gizmo, and
-  the preview is not a literal render of the layer.
+- **The preview tile is illustrative.** It is not a literal render of the layer.
 - **No synthetic "3D space" group.** Nested 3D composes through the ordinary parent chain and the
   layer tree is left alone.
-- **Selection chrome still uses the flat box.** Click hit testing follows the projected shape, but
-  the selection outline, handles, size badge and marquee still use the layer's 2D transform. A
-  projected shape extending past its 2D box can be picked by a click but missed by a marquee. Auto
-  layout and constraints likewise keep using the 2D transform.
+- **Selection handles and the size badge stay on the flat box.** Click hit testing, the solid
+  outline and marquee follow the projected shape, but the dashed transform box, corner handles and
+  size badge use the layer's 2D transform, as observed. Auto layout and constraints likewise keep
+  using the 2D transform.
 - **Text and vector edit mode with the effect on are untested.** The effect is geometry-only and the
   layer stays live, but entering edit mode in a tilted view was not tried.
 - **Export parity is incomplete.** SVG, `.fig`, Penpot and Android Vector Drawable lose the effect
@@ -211,6 +223,11 @@ session in the running app. The automated tests are:
 - `crates/ui-egui/src/widgets/origin_grid.rs` and `crates/ui-egui/src/transform3d_panel_tests.rs`:
   the 3×3 preset mapping, click/keyboard selection, the floating panel opening and closing, reset,
   mixed values and per-layer edits.
+- `crates/ui-egui/src/canvas/gizmo3d_tests.rs` and `crates/ui-egui/src/canvas/outline_tests.rs`:
+  the projected gizmo ring/axes and origin, the projected solid outline versus the 2D transform
+  box, and shaped outlines such as ellipses.
+- The doc marquee tests cover a projected diamond corner outside the 2D box and a back-face-off
+  layer.
 
 Not run for this page: a manual canvas session, text or vector editing with the effect on, masks
 and clips on tilted layers, non-uniform parent scale, or opening the exported PNG, PDF and SVG files

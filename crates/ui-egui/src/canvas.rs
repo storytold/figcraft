@@ -18,6 +18,7 @@ mod autopan;
 mod background;
 mod builder;
 mod drag_sprite;
+mod gizmo3d;
 mod input;
 pub(crate) use input::release_fields_for_press;
 mod outline;
@@ -534,6 +535,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     }
     crate::dev_mode::draw(app, &painter);
     crate::handles::draw(app, &painter);
+    gizmo3d::draw(app, &painter);
     crate::board_facilitate::badges(app, &painter);
     crate::board_bar::stamp_author(app, &painter, ctx.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p)));
     crate::board_bar::show(app, &ctx);
@@ -625,6 +627,9 @@ mod builder_poly_tests;
 
 #[cfg(test)]
 mod outline_tests;
+
+#[cfg(test)]
+mod gizmo3d_tests;
 
 #[cfg(test)]
 mod panel_nodes_tests;

@@ -1,8 +1,9 @@
 //! 3D transform composition: identity effects change nothing, the 2D transform stays outside the
-//! 3D one, back faces and edge-on views are hidden, and render bounds follow the projected shape.
+//! 3D one, back faces and edge-on views are hidden, and render bounds, hit testing and the marquee
+//! follow the projected shape.
 
 use crate::*;
-use figcraft_geom::Point;
+use figcraft_geom::{Point, Rect};
 
 /// A visible effect carrying `t`.
 fn effect(t: Transform3D) -> Effect {
@@ -175,6 +176,41 @@ fn a_back_facing_layer_with_backface_off_is_not_hit() {
     // Edge-on at 90° shows nothing, whatever Backface says.
     d.get_mut(r).unwrap().effects[0] = effect(rotation(90.0, 0.0, 0.0));
     assert_eq!(d.hit_test(page, centre, 0.0, None), None);
+}
+
+#[test]
+fn a_marquee_uses_the_projected_box_and_outline() {
+    let (mut d, r) = rect_doc();
+    let page = d.first_page().unwrap();
+    let flat = d.world_bounds(r).unwrap();
+    d.get_mut(r).unwrap().effects.push(effect(rotation(0.0, 0.0, 45.0)));
+    // The Design panel's box stays the ordinary 2D one.
+    assert_eq!(d.world_bounds(r).unwrap(), flat);
+
+    // The diamond's right corner sticks out past the 2D box, where a small marquee touches it...
+    let vertex = d.world_render_transform(r) * Point::new(200.0, 0.0);
+    assert!(vertex.x > flat.x1, "the corner is outside the 2D box");
+    let hit = Rect::new(vertex.x - 2.0, vertex.y - 2.0, vertex.x + 2.0, vertex.y + 2.0);
+    assert_eq!(geometry::marquee(&d, page, hit, None), vec![r]);
+
+    // ...and the same marquee misses once the effect is gone.
+    d.get_mut(r).unwrap().effects.clear();
+    assert!(geometry::marquee(&d, page, hit, None).is_empty());
+}
+
+#[test]
+fn a_marquee_skips_a_back_facing_layer_with_backface_off() {
+    let (mut d, r) = rect_doc();
+    let page = d.first_page().unwrap();
+    let around = Rect::new(195.0, 145.0, 205.0, 155.0);
+
+    // The default shows the back face at 180°, so the marquee takes the layer.
+    d.get_mut(r).unwrap().effects.push(effect(rotation(180.0, 0.0, 0.0)));
+    assert_eq!(geometry::marquee(&d, page, around, None), vec![r]);
+
+    // With Backface off the turned-away layer is not drawn and the marquee skips it.
+    d.get_mut(r).unwrap().effects[0] = effect(Transform3D { backface: false, ..rotation(180.0, 0.0, 0.0) });
+    assert!(geometry::marquee(&d, page, around, None).is_empty());
 }
 
 #[test]
