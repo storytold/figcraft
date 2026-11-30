@@ -214,11 +214,11 @@ const CUBE_CORNERS: [[f64; 3]; 8] = [
     [-1.0, 1.0, 1.0],
 ];
 
-/// The cube's six faces, each its corners in order. Index 1 is the layer's plane at `z = 1`.
-const CUBE_FACES: [[usize; 4]; 6] = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 4, 7, 3], [1, 2, 6, 5], [0, 1, 5, 4], [3, 7, 6, 2]];
+/// The four corners of the face that stands for the layer's plane, at `z = 1`.
+const CUBE_PLANE: [usize; 4] = [4, 5, 6, 7];
 
-/// The face that stands for the layer's plane.
-const CUBE_PLANE: usize = 1;
+/// The cube's twelve edges as corner pairs.
+const CUBE_EDGES: [(usize, usize); 12] = [(4, 5), (5, 6), (6, 7), (7, 4), (0, 1), (1, 2), (2, 3), (3, 0), (0, 4), (1, 5), (2, 6), (3, 7)];
 
 /// A cube whose front face is the layer's plane, with the fixed pivot dot at its centre.
 ///
@@ -288,10 +288,10 @@ fn rotate(app: &mut FigApp, targets: &[(NodeId, Effect)], i: usize, dx: f64, dy:
 
 /// Paint the cube in `rect` as the effect's rotation would turn it.
 ///
-/// Faces are filled and drawn far to near, so the box has depth: the layer's plane is the
-/// highlighted face and the other two visible faces are faint side faces. The cube turns about
-/// the preview's centre and the pivot dot stays there; the layer's own Origin X/Y only moves the
-/// real layer on the canvas.
+/// Only the layer's plane is filled and outlined; the other faces stay transparent, so their
+/// edges read as a wireframe. Edges behind the plane are drawn first and hidden by its fill, and
+/// the edges in front are drawn over it. The cube turns about the preview's centre and the pivot
+/// dot stays there; the layer's own Origin X/Y only moves the real layer on the canvas.
 fn paint_cube(ui: &Ui, rect: Rect, rotation: [f64; 3], tokens: Tokens) {
     ui.painter().rect_filled(rect, CornerRadius::same(6), tokens.field);
     ui.painter().rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, tokens.border), StrokeKind::Inside);
@@ -309,17 +309,21 @@ fn paint_cube(ui: &Ui, rect: Rect, rotation: [f64; 3], tokens: Tokens) {
     for (i, corner) in CUBE_CORNERS.into_iter().enumerate() {
         (points[i], depths[i]) = project(corner);
     }
-    let mut faces: Vec<(f64, usize)> =
-        CUBE_FACES.iter().enumerate().map(|(i, face)| (face.iter().map(|c| depths[*c]).sum::<f64>() / 4.0, i)).collect();
-    faces.sort_by(|a, b| a.0.total_cmp(&b.0));
-    for (_, i) in faces {
-        let face: Vec<Pos2> = CUBE_FACES[i].iter().map(|c| points[*c]).collect();
-        let (fill, stroke) = if i == CUBE_PLANE {
-            (tokens.selected_row, Stroke::new(1.5, tokens.accent))
-        } else {
-            (tokens.border, Stroke::new(1.0, tokens.border_strong))
-        };
-        painter.add(egui::Shape::convex_polygon(face, fill, stroke));
+    let plane = CUBE_PLANE;
+    let plane_depth = plane.iter().map(|i| depths[*i]).sum::<f64>() / plane.len() as f64;
+    let on_plane = |a: usize, b: usize| plane.contains(&a) && plane.contains(&b);
+    let edge = Stroke::new(1.0, tokens.border_strong);
+    for &(a, b) in &CUBE_EDGES {
+        if !on_plane(a, b) && (depths[a] + depths[b]) / 2.0 < plane_depth {
+            painter.line_segment([points[a], points[b]], edge);
+        }
+    }
+    let face: Vec<Pos2> = plane.iter().map(|i| points[*i]).collect();
+    painter.add(egui::Shape::convex_polygon(face, tokens.selected_row, Stroke::new(1.5, tokens.accent)));
+    for &(a, b) in &CUBE_EDGES {
+        if !on_plane(a, b) && (depths[a] + depths[b]) / 2.0 >= plane_depth {
+            painter.line_segment([points[a], points[b]], edge);
+        }
     }
     // The pivot is the preview's fixed centre: the cube turns about it, and Origin X/Y does not
     // move it in this illustration.

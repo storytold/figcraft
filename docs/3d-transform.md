@@ -150,11 +150,12 @@ Opening a 3D effect row's settings draws a floating panel titled **3D transform*
 carries Rotation X/Y/Z, Depth, the 3×3 origin grid with Origin X/Y percentages, and the **Show back
 face** switch. Escape closes it.
 
-The cube preview shows the layer as one highlighted face and follows the current rotation. Its
-origin dot stays at the centre of the preview while the cube pivots around it, so the preview never
-drifts when Origin X/Y changes. Dragging inside it turns the layer: horizontal movement changes
-Rotation Y, vertical changes Rotation X, and Z is left alone. A drag is one undo step, and with
-several layers selected the same delta is added to each layer's own rotation.
+The cube preview shows the layer as one highlighted face; the other cube faces are transparent with
+edge lines, and the preview follows the current rotation. Its origin dot stays at the centre of the
+preview while the cube pivots around it, so the preview never drifts when Origin X/Y changes.
+Dragging inside it turns the layer: horizontal movement changes Rotation Y, vertical changes
+Rotation X, and Z is left alone. A drag is one undo step, and with several layers selected the same
+delta is added to each layer's own rotation.
 
 The origin grid's nine dots set the pivot to 0/50/100 percent on each axis; `Top left` is `0%/0%`
 and `Centre` is `50%/50%`. The dots are keyboard reachable and carry translated names and their
@@ -167,13 +168,15 @@ that broader mixed-list row is a remaining gap.
 
 ## Canvas gizmo and selection
 
-Selecting one layer with a visible 3D effect draws a sphere centred on the layer's projected origin,
-with three rotation rings wrapping it: a vertical X ring, a horizontal Y ring and a circular Z ring
-in theme colours. Dragging a ring rotates the layer about that ring's axis by the screen angle swept
-around the origin: X ring → Rotation X, Y ring → Rotation Y, Z ring → Rotation Z. The drag is one
-undo step and consumes the press, so it does not also start a selection drag. The gizmo is hidden in
-Dev Mode, while editing text or vectors, while measuring, while the selection is hidden, and while a
-selection drag is in progress.
+Selecting one layer with a visible 3D effect draws a 3D orientation gizmo at its projected origin:
+three rings in the layer's local X, Y and Z planes, projected through the layer's current rotation.
+At `0/0/0` that is the blue Z circle with the pink X vertical line and green Y horizontal line; once
+the layer turns, the same rings become the tilted ellipses that show its orientation. There is no
+filled sphere, only the rings. Dragging a ring rotates the layer about that ring's axis by the
+screen angle swept around the origin: X ring → Rotation X, Y ring → Rotation Y, Z ring → Rotation Z.
+The drag is one undo step and consumes the press, so it does not also start a selection drag. The
+gizmo is hidden in Dev Mode, while editing text or vectors, while measuring, while the selection is
+hidden, and while a selection drag is in progress.
 
 The solid hover and selection outline follows the projected shape, including paths such as ellipses
 and vectors. The dashed transform box, the corner handles and the size badge stay on the layer's 2D
@@ -209,7 +212,8 @@ mixed-parent exports keep the caller's order.
 - **Only the first visible 3D effect on a layer is used.** A second visible 3D effect on the same
   layer is ignored, not composed with the first. Hiding the first effect reveals the next.
 - **The cube preview is our own illustration.** It is draggable and follows the rotation, but it is
-  not a literal render of the layer.
+  not a literal render of the layer; only its layer face is filled and the other faces are
+  transparent.
 - **No synthetic "3D space" group.** Nested 3D composes through the ordinary parent chain and the
   layer tree is left alone.
 - **Selection handles and the size badge stay on the flat box.** Click hit testing, the solid
@@ -253,8 +257,9 @@ session in the running app. The automated tests are:
   mixed values, per-layer edits, the back-face switch and the cube preview's horizontal/vertical
   drag, fixed centre and taller layout.
 - `crates/ui-egui/src/canvas/gizmo3d_tests.rs` and `crates/ui-egui/src/canvas/outline_tests.rs`:
-  the sphere, the three rings and their orientations, dragging each ring (and its one undo step),
-  the projected solid outline versus the 2D transform box, and shaped outlines such as ellipses.
+  the three true projected rings and their identity/rotated orientations, dragging each ring (and
+  its one undo step), the projected solid outline versus the 2D transform box, and shaped outlines
+  such as ellipses.
 - The doc marquee tests cover a projected diamond corner outside the 2D box and a back-face-off
   layer.
 

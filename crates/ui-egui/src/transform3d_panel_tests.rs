@@ -82,21 +82,22 @@ fn switch_state(u: &mut Ui) -> Option<Toggled> {
     update.nodes.iter().find(|(_, n)| n.role() == Role::Switch && n.label() == Some("Show back face")).and_then(|(_, n)| n.toggled())
 }
 
+/// The shapes the preview painted inside its tile.
+fn painted_shapes(out: &egui::FullOutput, clip: egui::Rect) -> Vec<egui::Shape> {
+    out.shapes.iter().filter(|clipped| clipped.clip_rect == clip).flat_map(|clipped| crate::live_tests::flat(std::slice::from_ref(clipped))).collect()
+}
+
 /// The bounds of what the preview painted into `clip` (the cube and its pivot dot).
 fn painted_bounds(out: &egui::FullOutput, clip: egui::Rect) -> Option<egui::Rect> {
     let mut bounds: Option<egui::Rect> = None;
-    for clipped in &out.shapes {
-        if clipped.clip_rect != clip {
-            continue;
-        }
-        for shape in crate::live_tests::flat(std::slice::from_ref(clipped)) {
-            let rect = match shape {
-                egui::Shape::Path(p) => egui::Rect::from_points(&p.points),
-                egui::Shape::Circle(c) => egui::Rect::from_center_size(c.center, vec2(c.radius * 2.0, c.radius * 2.0)),
-                _ => continue,
-            };
-            bounds = Some(bounds.map_or(rect, |b| b.union(rect)));
-        }
+    for shape in painted_shapes(out, clip) {
+        let rect = match shape {
+            egui::Shape::Path(p) => egui::Rect::from_points(&p.points),
+            egui::Shape::Circle(c) => egui::Rect::from_center_size(c.center, vec2(c.radius * 2.0, c.radius * 2.0)),
+            egui::Shape::LineSegment { points, .. } => egui::Rect::from_points(&points),
+            _ => continue,
+        };
+        bounds = Some(bounds.map_or(rect, |b| b.union(rect)));
     }
     bounds
 }
@@ -369,6 +370,38 @@ fn the_back_face_switch_announces_its_state() {
     click(&mut u, at);
     assert!(!transform(&u, r).backface);
     assert_eq!(switch_state(&mut u), Some(Toggled::False), "the switch follows the effect");
+}
+
+#[test]
+fn only_the_layer_face_is_filled_in_the_cube_preview() {
+    let (mut u, _) = setup_single();
+    open(&mut u, 0);
+    let preview = node_rect(&mut u, Role::Image, "Preview").expect("the cube preview");
+    let out = u.frame_output(vec![]);
+    let shapes = painted_shapes(&out, preview);
+    let faces: Vec<&egui::epaint::PathShape> = shapes
+        .iter()
+        .filter_map(|s| match s {
+            egui::Shape::Path(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(faces.len(), 1, "only the highlighted layer face is a filled polygon, not the side faces: {faces:?}");
+    let tokens = crate::theme::Tokens::get(&u.ctx);
+    // The panel is still fading in, so the painter's colours are premultiplied: compare the
+    // unpremultiplied channels with rounding room.
+    let close = |a: &egui::Color32, b: &egui::Color32| {
+        let (a, b) = (a.to_srgba_unmultiplied(), b.to_srgba_unmultiplied());
+        a[..3].iter().zip(&b[..3]).all(|(x, y)| x.abs_diff(*y) <= 2)
+    };
+    assert!(close(&faces[0].fill, &tokens.selected_row), "the layer face uses the selected-row fill");
+    let stroke = match &faces[0].stroke.color {
+        egui::epaint::ColorMode::Solid(c) => c,
+        _ => panic!("the layer face's outline is a solid colour"),
+    };
+    assert!(close(stroke, &tokens.accent), "the layer face keeps its accent outline");
+    let edges = shapes.iter().filter(|s| matches!(s, egui::Shape::LineSegment { .. })).count();
+    assert_eq!(edges, 8, "the eight edges beside the plane's four are still drawn");
 }
 
 #[test]

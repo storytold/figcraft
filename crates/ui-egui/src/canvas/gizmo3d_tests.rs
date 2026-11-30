@@ -1,5 +1,5 @@
-//! The 3D transform gizmo: a sphere on the effect's origin with a ring for each rotation axis,
-//! each ring draggable to turn its own rotation.
+//! The 3D transform gizmo: three rings in the layer's own planes, turned by its 3D rotation, each
+//! ring draggable to turn its own rotation.
 
 use egui::{Pos2, Shape, vec2};
 use figcraft_doc::NodeId;
@@ -78,9 +78,9 @@ fn a_hidden_layer_has_no_gizmo() {
     assert!(gizmo_shapes(&u.app, &doc, n).is_empty(), "a hidden layer draws no gizmo");
 }
 
-/// The gizmo draws a sphere (its fill and its border) and one closed ring for each rotation axis.
+/// The gizmo draws one closed ring for each rotation axis.
 #[test]
-fn a_layer_with_a_3d_effect_gets_a_sphere_and_three_rings() {
+fn a_layer_with_a_3d_effect_gets_three_rings() {
     let mut s = Session::new();
     let n = rectangle(&mut s);
     transform(&mut s, n, [45.0, 0.0, 0.0], [50.0, 50.0]);
@@ -88,10 +88,8 @@ fn a_layer_with_a_3d_effect_gets_a_sphere_and_three_rings() {
     let u = Ui::new(s);
     let doc = u.app.session.doc().unwrap().clone();
     let shapes = gizmo_shapes(&u.app, &doc, n);
-    assert_eq!(shapes.len(), 5, "the sphere's fill and border, then one ring each way");
-    assert!(matches!(shapes[0], Shape::Circle(_)), "the sphere's fill is a circle");
-    assert!(matches!(shapes[1], Shape::Circle(_)), "the sphere's border is a circle");
-    for (i, ring) in shapes[2..].iter().enumerate() {
+    assert_eq!(shapes.len(), 3, "one ring for each axis");
+    for (i, ring) in shapes.iter().enumerate() {
         match ring {
             Shape::Path(path) => assert!(path.points.len() > 8, "ring {i} is a smooth closed line"),
             other => panic!("ring {i} is a closed line, got {other:?}"),
@@ -99,10 +97,71 @@ fn a_layer_with_a_3d_effect_gets_a_sphere_and_three_rings() {
     }
 }
 
-/// The sphere and every ring share the effect's projected origin, and the rings wrap the sphere:
-/// each passes inside it and reaches its edge.
+/// At rest the X and Y rings are edge on: a vertical and a horizontal line through the origin,
+/// with the Z ring's circle around them.
 #[test]
-fn the_sphere_and_rings_are_centred_on_the_projected_origin() {
+fn at_identity_the_x_and_y_rings_are_lines_and_the_z_ring_is_a_circle() {
+    let mut s = Session::new();
+    let n = rectangle(&mut s);
+    transform(&mut s, n, [0.0; 3], [50.0, 50.0]);
+    s.execute("select.set", &json!({"ids": [n]})).unwrap();
+    let u = Ui::new(s);
+    let g = geometry(&u, n);
+    let (_, _, zw, zh) = bounds(&g.rings[2]);
+    assert!((zw - zh).abs() < zw * 0.02, "the Z ring is a circle: {zw} by {zh}");
+    let (x0, _, xw, xh) = bounds(&g.rings[0]);
+    assert!(xw < 1.0, "the X ring is seen edge on as a vertical line: width {xw}");
+    assert!((xh - zh).abs() < 1.0, "the X line spans the circle: {xh} against {zh}");
+    assert!((x0 + xw / 2.0 - g.centre.x).abs() < 0.5, "the X line crosses the ring's centre");
+    let (_, y0, yw, yh) = bounds(&g.rings[1]);
+    assert!(yh < 1.0, "the Y ring is seen edge on as a horizontal line: height {yh}");
+    assert!((yw - zw).abs() < 1.0, "the Y line spans the circle: {yw} against {zw}");
+    assert!((y0 + yh / 2.0 - g.centre.y).abs() < 0.5, "the Y line crosses the ring's centre");
+}
+
+/// A 45° X rotation turns the Y and Z rings into ellipses. The X ring's plane turns about X with
+/// the layer, so it stays edge on as the vertical line; every ring's points still move.
+#[test]
+fn an_x_rotation_tilts_the_y_and_z_rings() {
+    let mut s = Session::new();
+    let flat = rectangle(&mut s);
+    transform(&mut s, flat, [0.0; 3], [50.0, 50.0]);
+    let turned = rectangle(&mut s);
+    transform(&mut s, turned, [45.0, 0.0, 0.0], [50.0, 50.0]);
+    let u = Ui::new(s);
+    let flat = geometry(&u, flat);
+    let turned = geometry(&u, turned);
+    let (_, _, span, _) = bounds(&flat.rings[2]);
+    for (i, (a, b)) in flat.rings.iter().zip(&turned.rings).enumerate() {
+        let moved = a.iter().zip(b).map(|(p, q)| (*p - *q).length()).fold(0.0, f32::max);
+        assert!(moved > span * 0.05, "ring {i} follows the layer's rotation: moved {moved} of {span}");
+    }
+    for i in [1, 2] {
+        let (_, _, w, h) = bounds(&turned.rings[i]);
+        assert!(w > 2.0 && h > 2.0, "ring {i} is an ellipse at X = 45°: {w} by {h}");
+    }
+    let (_, _, xw, _) = bounds(&turned.rings[0]);
+    assert!(xw < 1.0, "the X ring's plane turns about X with the layer, so it stays edge on: width {xw}");
+}
+
+/// A rotation on more than one axis tilts all three rings into ellipses.
+#[test]
+fn a_generic_rotation_tilts_all_three_rings() {
+    let mut s = Session::new();
+    let n = rectangle(&mut s);
+    transform(&mut s, n, [35.0, 45.0, 55.0], [50.0, 50.0]);
+    s.execute("select.set", &json!({"ids": [n]})).unwrap();
+    let u = Ui::new(s);
+    let g = geometry(&u, n);
+    for (i, ring) in g.rings.iter().enumerate() {
+        let (_, _, w, h) = bounds(ring);
+        assert!(w > 2.0 && h > 2.0, "ring {i} is a tilted ellipse: {w} by {h}");
+    }
+}
+
+/// The rings are centred on the effect's projected origin, wherever the origin sits.
+#[test]
+fn the_gizmo_is_centred_on_the_projected_origin() {
     let mut s = Session::new();
     let n = rectangle(&mut s);
     transform(&mut s, n, [15.0, 25.0, 35.0], [30.0, 70.0]);
@@ -110,46 +169,22 @@ fn the_sphere_and_rings_are_centred_on_the_projected_origin() {
     let u = Ui::new(s);
     let doc = u.app.session.doc().unwrap().clone();
     let node = doc.node(n).unwrap();
-    let origin = doc.world_render_transform(n) * Point::new(node.width * 0.3, node.height * 0.7);
-    let expected = u.app.to_screen(origin.x, origin.y);
-    let g = geometry(&u, n);
-    assert!((g.centre - expected).length() < 0.5, "the sphere sits on the effect's origin: {:?} against {expected:?}", g.centre);
-    for (i, ring) in g.rings.iter().enumerate() {
-        let far = ring.iter().map(|p| (*p - g.centre).length()).fold(f32::MIN, f32::max);
-        assert!((far - g.radius).abs() < 1.0, "ring {i} reaches the sphere's edge: {far} against {}", g.radius);
-    }
-    for (i, ring) in g.rings[..2].iter().enumerate() {
-        let near = ring.iter().map(|p| (*p - g.centre).length()).fold(f32::MAX, f32::min);
-        assert!(near < g.radius * 0.5, "ring {i} passes inside the sphere: {near} against {}", g.radius);
-    }
+    let local = Point::new(node.width * 0.3, node.height * 0.7);
+    let page = doc.parent_render_transform(n) * node.transform * local;
+    let expected = u.app.to_screen(page.x, page.y);
+    assert!((geometry(&u, n).centre - expected).length() < 0.5, "the rings are centred on the effect's origin");
 }
 
-/// The X ring is the tall one, the Y ring the wide one, and the Z ring is the sphere's circle.
+/// A layer too small for a quarter of its side still gets the 12-point ring radius.
 #[test]
-fn the_x_y_and_z_rings_have_their_own_orientations() {
-    let mut s = Session::new();
-    let n = rectangle(&mut s);
-    transform(&mut s, n, [0.0; 3], [50.0, 50.0]);
-    s.execute("select.set", &json!({"ids": [n]})).unwrap();
-    let u = Ui::new(s);
-    let g = geometry(&u, n);
-    let (_, _, xw, xh) = bounds(&g.rings[0]);
-    assert!(xh > xw * 2.0, "the X ring is a vertical ellipse: {xw} by {xh}");
-    let (_, _, yw, yh) = bounds(&g.rings[1]);
-    assert!(yw > yh * 2.0, "the Y ring is a horizontal ellipse: {yw} by {yh}");
-    let (_, _, zw, zh) = bounds(&g.rings[2]);
-    assert!((zw - zh).abs() < (zw + zh) * 0.01, "the Z ring is a circle: {zw} by {zh}");
-}
-
-/// A layer too small for a quarter of its side still gets the 12-point sphere.
-#[test]
-fn a_tiny_layer_keeps_the_radius_floor() {
+fn a_tiny_layer_keeps_the_ring_radius_floor() {
     let mut s = Session::new();
     let n = id(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap());
     transform(&mut s, n, [0.0; 3], [50.0, 50.0]);
     s.execute("select.set", &json!({"ids": [n]})).unwrap();
     let u = Ui::new(s);
-    assert!(geometry(&u, n).radius >= 12.0 - 1e-3, "a tiny layer's sphere keeps the 12-point floor");
+    let (_, _, w, h) = bounds(&geometry(&u, n).rings[2]);
+    assert!(w >= 2.0 * 12.0 - 1.0 && h >= 2.0 * 12.0 - 1.0, "the ring keeps the 12-point radius floor: {w} by {h}");
 }
 
 /// A clockwise quarter turn of the X ring turns Rotation X only.
@@ -224,7 +259,7 @@ fn one_gizmo_drag_is_one_undo_step() {
 
 /// A ring drag leaves the effect's other values (depth, origin, backface) as they were.
 #[test]
-fn a_ring_drag_keeps_the_effects_other_values() {
+fn a_drag_keeps_the_effects_other_values() {
     let mut s = Session::new();
     let n = rectangle(&mut s);
     s.execute("effect.add", &json!({"ids": [n], "type": "transform3D"})).unwrap();

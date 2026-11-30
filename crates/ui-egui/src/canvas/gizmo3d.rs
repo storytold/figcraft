@@ -1,50 +1,46 @@
-//! The 3D transform effect's on-canvas gizmo: a sphere at the effect's origin with a ring around
-//! each rotation axis. The X ring stands as a vertical ellipse, the Y ring lies as a horizontal
-//! ellipse and the Z ring is the sphere's circle; together they read as a sphere with its axes.
+//! The 3D transform effect's on-canvas gizmo: three rings in the layer's own planes, turned by the
+//! layer's 3D rotation and drawn through its 2D transform. The X ring lies in the YZ plane, the Y
+//! ring in the XZ plane and the Z ring in the XY plane, so at rest the X and Y rings are seen edge
+//! on as a vertical and a horizontal line through the origin, with the Z ring around them.
 //!
 //! The gizmo shows while exactly one visible layer with a visible 3D transform effect is selected
 //! and the selection's own chrome shows: not in Dev Mode, while text or vector points are being
 //! edited, while a measurement is shown, while the selection is hidden, or during a selection
 //! drag (the drag's own preview covers it).
 //!
-//! Dragging a ring turns the layer about that ring's axis by the angle swept around the sphere's
-//! centre: the X ring turns Rotation X, the Y ring Rotation Y and the Z ring Rotation Z. The press
-//! begins one interaction and the release commits it, so a whole drag is one undo step.
+//! Dragging a ring turns the layer about that ring's axis by the angle swept around the origin: the
+//! X ring turns Rotation X, the Y ring Rotation Y and the Z ring Rotation Z. The press begins one
+//! interaction and the release commits it, so a whole drag is one undo step.
 
 use egui::{Pos2, Shape, Stroke};
-use figcraft_doc::{Document, EffectKind, Node, NodeId};
+use figcraft_doc::{Document, EffectKind, Node, NodeId, Transform3D};
 use figcraft_engine::tools::ToolId;
-use figcraft_geom::Point;
+use figcraft_geom::{Point, rotation_matrix};
 use serde_json::json;
 
 use super::handles::PINK;
 use crate::FigApp;
 use crate::theme::Tokens;
 
-/// The sphere's radius as a share of the layer's shorter side.
-const RADIUS: f64 = 0.25;
-/// The sphere's radius never draws under this many screen points.
-const RADIUS_MIN_PX: f64 = 12.0;
+/// The rings' local radius as a share of the layer's shorter side.
+const RING: f64 = 0.25;
+/// The rings' local radius never draws under this many screen points at the current zoom.
+const RING_MIN_PX: f64 = 12.0;
 /// The gizmo's stroke width, in screen points.
 const WIDTH: f32 = 1.5;
 /// Points around each ring: smooth at the sizes the gizmo draws.
 const RING_POINTS: usize = 96;
 /// How near a ring, in screen points, a press grabs it.
 const HIT_PX: f32 = 6.0;
-/// The sphere's fill, as a share of [`Tokens::component`]'s alpha.
-const SPHERE_FILL: f32 = 0.1;
-/// An edge-on ring's minor radius as a share of the sphere's radius: how far the X and Y rings are
-/// turned towards the viewer, so both read as ellipses rather than lines or circles.
-const TILT: f32 = 0.4;
 
 /// A ring of the gizmo, and so the rotation a drag of it changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Axis {
-    /// The vertical ellipse: a drag turns Rotation X.
+    /// The ring in the YZ plane: a drag turns Rotation X.
     X,
-    /// The horizontal ellipse: a drag turns Rotation Y.
+    /// The ring in the XZ plane: a drag turns Rotation Y.
     Y,
-    /// The circle: a drag turns Rotation Z.
+    /// The ring in the XY plane: a drag turns Rotation Z.
     Z,
 }
 
@@ -61,12 +57,10 @@ pub(crate) struct Drag {
 }
 
 /// The gizmo's screen geometry: drawing and hit testing both read it, so they cannot disagree
-/// about where the sphere and the rings are.
+/// about where the rings are.
 pub(crate) struct Geometry {
-    /// The effect's origin on screen: the sphere's centre and every ring's centre.
+    /// The effect's origin on screen: every ring's centre.
     pub centre: Pos2,
-    /// The sphere's radius on screen.
-    pub radius: f32,
     /// The X, Y and Z rings' screen points; each closes back to its first point.
     pub rings: [Vec<Pos2>; 3],
 }
@@ -112,48 +106,68 @@ fn swept_degrees(centre: Pos2, from: Pos2, to: Pos2) -> f64 {
     turn.to_degrees()
 }
 
-/// The sphere's radius on screen: a quarter of the layer's shorter side as the canvas shows it, so
-/// it follows a scaled or rotated 2D layer, never under [`RADIUS_MIN_PX`]. The layer's 3D tilt does
-/// not shrink it, so the rings stay a usable control.
-fn sphere_radius(app: &FigApp, doc: &Document, n: &Node) -> f32 {
-    let world = doc.world_transform(n.id);
-    let screen = |p: Point| {
-        let q = world * p;
-        app.to_screen(q.x, q.y)
-    };
-    let anchor = screen(Point::ZERO);
-    let width = (screen(Point::new(n.width.max(0.0), 0.0)) - anchor).length();
-    let height = (screen(Point::new(0.0, n.height.max(0.0))) - anchor).length();
-    (RADIUS * f64::from(width.min(height))).max(RADIUS_MIN_PX) as f32
+/// `m * p`, a row-major 3×3 matrix times a point.
+fn rotated(m: &[[f64; 3]; 3], p: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2],
+        m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2],
+        m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2],
+    ]
 }
 
-/// The gizmo's screen geometry for layer `id`: the sphere on the effect's origin and its three
-/// rings. None when the layer is hidden or has no visible 3D transform effect. The origin goes
-/// through the layer's projected transform and [`FigApp::to_screen`], so a tilted layer's sphere
-/// sits where its pivot does.
+/// The effect's origin in the layer's local box, sanitised as the projection sanitises it.
+fn pivot(n: &Node, effect: &Transform3D) -> Point {
+    let pct = |v: f64| if v.is_finite() { v.clamp(0.0, 100.0) } else { 50.0 };
+    Point::new(n.width.max(0.0) * pct(effect.origin[0]) / 100.0, n.height.max(0.0) * pct(effect.origin[1]) / 100.0)
+}
+
+/// The gizmo's screen geometry for layer `id`: the effect's origin and the three rings in the
+/// layer's planes, turned by its 3D rotation. None when the layer is hidden or has no visible 3D
+/// transform effect.
+///
+/// The ring points are rotated in 3D by the layer's rotation, projected onto the layer's plane,
+/// and mapped to the page by the layer's 2D transform (its parents' render transforms included).
+/// The effect's own projection is left out on purpose: the rotation is already in the ring points,
+/// so applying it twice would turn the rings by the square of the layer's rotation.
 pub(crate) fn projected(app: &FigApp, doc: &Document, id: NodeId) -> Option<Geometry> {
     let n = doc.node(id).filter(|n| n.visible)?;
     let effect = n.transform_3d()?;
     let (w, h) = (n.width.max(0.0), n.height.max(0.0));
-    // The effect's origin in the layer's local box, sanitised as the projection sanitises it.
-    let pct = |v: f64| if v.is_finite() { v.clamp(0.0, 100.0) } else { 50.0 };
-    let origin = Point::new(w * pct(effect.origin[0]) / 100.0, h * pct(effect.origin[1]) / 100.0);
-    let q = doc.world_render_transform(id) * origin;
-    let centre = app.to_screen(q.x, q.y);
-    let radius = sphere_radius(app, doc, n);
-    let ring = |rx: f32, ry: f32| {
+    let short = w.min(h);
+    let zoom = app.session.ds().map_or(1.0, |d| d.view.zoom).max(1e-6);
+    let radius = (RING * short).max(RING_MIN_PX / zoom);
+    let origin = pivot(n, effect);
+    let rotation = rotation_matrix(effect.rotation);
+    let depth = if effect.depth.is_finite() { effect.depth } else { 0.0 };
+    // The effect's depth translation in the layer's plane, as `transform_3d_affine` carries it.
+    let depth_offset = (rotation[0][2] * depth, rotation[1][2] * depth);
+    // The layer's 2D transform up to the page, without the effect's own 2×2 projection.
+    let base = doc.parent_render_transform(id) * n.transform;
+    let to_screen = |p: Point| {
+        let q = base * p;
+        app.to_screen(q.x, q.y)
+    };
+    let centre = to_screen(Point::new(origin.x + depth_offset.0, origin.y + depth_offset.1));
+    let ring = |axis: Axis| {
         (0..RING_POINTS)
             .map(|i| {
-                let angle = std::f32::consts::TAU * i as f32 / RING_POINTS as f32;
-                Pos2::new(centre.x + rx * angle.cos(), centre.y + ry * angle.sin())
+                let angle = std::f64::consts::TAU * i as f64 / RING_POINTS as f64;
+                let (sin, cos) = angle.sin_cos();
+                let p = match axis {
+                    Axis::X => [0.0, cos, sin],
+                    Axis::Y => [cos, 0.0, sin],
+                    Axis::Z => [cos, sin, 0.0],
+                };
+                let q = rotated(&rotation, p);
+                to_screen(Point::new(origin.x + depth_offset.0 + q[0] * radius, origin.y + depth_offset.1 + q[1] * radius))
             })
             .collect()
     };
-    Some(Geometry { centre, radius, rings: [ring(radius * TILT, radius), ring(radius, radius * TILT), ring(radius, radius)] })
+    Some(Geometry { centre, rings: [ring(Axis::X), ring(Axis::Y), ring(Axis::Z)] })
 }
 
-/// The gizmo's shapes for layer `id`: the sphere's fill and border, then the X, Y and Z rings.
-/// Empty when the layer is hidden or has no visible 3D transform effect.
+/// The gizmo's shapes for layer `id`: the X, Y and Z rings. Empty when the layer is hidden or has
+/// no visible 3D transform effect.
 pub(crate) fn gizmo_shapes(app: &FigApp, doc: &Document, id: NodeId) -> Vec<Shape> {
     let tokens = app.ui_context.as_ref().map_or_else(Tokens::light, Tokens::get);
     shapes(app, doc, id, &tokens)
@@ -164,8 +178,6 @@ fn shapes(app: &FigApp, doc: &Document, id: NodeId, tokens: &Tokens) -> Vec<Shap
     let Some(g) = projected(app, doc, id) else { return Vec::new() };
     let [x, y, z] = g.rings;
     vec![
-        Shape::circle_filled(g.centre, g.radius, tokens.component.gamma_multiply(SPHERE_FILL)),
-        Shape::circle_stroke(g.centre, g.radius, Stroke::new(WIDTH, tokens.border)),
         Shape::closed_line(x, Stroke::new(WIDTH, PINK)),
         Shape::closed_line(y, Stroke::new(WIDTH, tokens.success)),
         Shape::closed_line(z, Stroke::new(WIDTH, tokens.component)),
@@ -291,7 +303,7 @@ fn transform_index(n: &Node) -> Option<usize> {
 }
 
 /// Turn the one selected layer's own 3D effect about `drag.axis` by the angle swept since
-/// `drag.last` around the sphere's centre.
+/// `drag.last` around the gizmo's centre.
 fn apply(app: &mut FigApp, drag: Drag, at: Pos2) {
     let Ok(ds) = app.session.ds() else { return };
     let [id] = ds.selection.as_slice() else { return };
