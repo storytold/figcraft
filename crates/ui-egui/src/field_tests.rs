@@ -1051,7 +1051,7 @@ fn the_intensity_label_fits_whole_beside_its_value() {
         let width = |s: &str| ui.painter().layout_no_wrap(s.to_string(), crate::theme::regular(11.0), egui::Color32::WHITE).size().x;
         let mut english = 0.0;
         for lang in i18n::languages() {
-            let label = lang.ui.iter().find(|(k, _)| *k == "Intensity").map_or("Intensity", |(_, t)| match t {
+            let label = lang.ui().iter().find(|(k, _)| *k == "Intensity").map_or("Intensity", |(_, t)| match t {
                 Text::Plain(s) | Text::Plural(Forms { other: s, .. }) => s,
             });
             // The test's context has only egui's own font: a label it can't draw (Vietnamese
@@ -1426,6 +1426,7 @@ fn prepared_save_cannot_enter_a_replacement(save_as: bool, discard: bool) {
     assert_eq!(u.app.session.ds().unwrap().uid, owner, "the save begins with A presented");
     let (reply, rx) = std::sync::mpsc::channel();
     u.app.control_queue.push(crate::ControlRequest {
+        roots: None,
         id: json!("same-pass-switch"),
         method: "engine.execute".into(),
         params: json!({"command": "doc.switch", "params": {"index": other_index}, "window": 0}),

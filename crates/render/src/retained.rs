@@ -68,8 +68,8 @@ struct Sensitive {
     pattern_sources: Vec<NodeId>,
 }
 
-/// The paints a vector's regions or a text's runs draw with besides the layer's own fills.
-fn own_paints(n: &Node) -> impl Iterator<Item = &figcraft_color::Paint> {
+/// The paints a vector's regions or a text's style and runs draw with besides the layer's own fills.
+pub(crate) fn own_paints(n: &Node) -> impl Iterator<Item = &figcraft_color::Paint> {
     let regions = match &n.kind {
         NodeKind::Vector { network } => network.regions.as_slice(),
         _ => &[],
@@ -462,7 +462,7 @@ fn to_px(r: Rect, scale: f64, px: (i64, i64)) -> Option<Px> {
 }
 
 /// Page areas a change to `id` in `doc` affects on `page`; `None` when only a full render will do.
-fn changed_areas(doc: &Document, page: NodeId, id: NodeId, out: &mut Vec<Rect>) -> Option<()> {
+fn changed_areas(doc: &Document, page: NodeId, id: NodeId, lod: bool, out: &mut Vec<Rect>) -> Option<()> {
     let Some(n) = doc.node(id) else { return Some(()) };
     if n.is_page() {
         // Page background, page order or top-level layers.
@@ -480,18 +480,21 @@ fn changed_areas(doc: &Document, page: NodeId, id: NodeId, out: &mut Vec<Rect>) 
         }
         out.push(draw::paint_bounds(doc, parent)?);
     }
-    ancestor_areas(doc, id, out)
+    ancestor_areas(doc, id, lod, out)
 }
 
 /// The areas of the ancestors of `id` that a change to it affects, beyond its own.
-fn ancestor_areas(doc: &Document, id: NodeId, out: &mut Vec<Rect>) -> Option<()> {
+fn ancestor_areas(doc: &Document, id: NodeId, lod: bool, out: &mut Vec<Rect>) -> Option<()> {
     // Ancestors that paint from their children's pixels (booleans, effects, masks): all of them.
     for a in doc.ancestors(id) {
         let Some(an) = doc.node(a) else { break };
         if an.is_page() {
             break;
         }
-        if matches!(an.kind, NodeKind::BooleanOp { .. }) || an.is_mask || an.effects.iter().any(|e| e.visible) {
+        // Not one whose effects are shadows cast from its outline in this render: what its
+        // children paint inside it changes neither the outline nor the shadows.
+        let from_pixels = an.effects.iter().any(|e| e.visible) && draw::outline_cast(doc, an, lod).is_none();
+        if matches!(an.kind, NodeKind::BooleanOp { .. }) || an.is_mask || from_pixels {
             out.push(draw::paint_bounds(doc, a)?);
         }
     }
@@ -500,15 +503,15 @@ fn ancestor_areas(doc: &Document, id: NodeId, out: &mut Vec<Rect>) -> Option<()>
 
 /// Page areas in which `id` looks different in `after` than in `before` (where it was and where
 /// it is now, and what of its ancestors follows); `None` when only a full render will do.
-fn edited_areas(before: &Document, after: &Document, page: NodeId, id: NodeId, out: &mut Vec<Rect>) -> Option<()> {
+fn edited_areas(before: &Document, after: &Document, page: NodeId, id: NodeId, lod: bool, out: &mut Vec<Rect>) -> Option<()> {
     // A vector whose points moved looks different only around them.
     if let Some(area) = moved_points_area(before, after, page, id) {
         out.push(area);
-        ancestor_areas(before, id, out)?;
-        return ancestor_areas(after, id, out);
+        ancestor_areas(before, id, lod, out)?;
+        return ancestor_areas(after, id, lod, out);
     }
-    changed_areas(before, page, id, out)?;
-    changed_areas(after, page, id, out)
+    changed_areas(before, page, id, lod, out)?;
+    changed_areas(after, page, id, lod, out)
 }
 
 /// Vectors with more points than this are drawn again whole when they change.
@@ -683,12 +686,14 @@ fn patch(
     // Layers that changed, where they were and where they are now.
     if !Arc::ptr_eq(&last.doc, doc) {
         let mut areas = Vec::new();
+        // As `render_one` decides it: small layers drawn as stand-ins, shadows from pixels.
+        let lod = opts.lod && !opts.outline_mode && view.scale <= crate::lod::MAX_SCALE;
         for id in doc.changed_ids(&last.doc, MAX_CHANGED)? {
             // shortcut: an edited pattern source redraws the whole view; patch the patterned layers' areas when that shows up in profiles.
             if in_pattern_source(doc, s, id) || in_pattern_source(&last.doc, &last.sensitive, id) {
                 return None;
             }
-            edited_areas(&last.doc, doc, page, id, &mut areas)?;
+            edited_areas(&last.doc, doc, page, id, lod, &mut areas)?;
         }
         for r in areas {
             if let Some(p) = to_px(r, view.scale, px) {

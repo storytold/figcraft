@@ -88,6 +88,24 @@ fn a_shadow_blurred_widely_looks_as_the_one_cast_from_the_layers_pixels() {
     }
 }
 
+/// A card filled with a gradient of opaque colours casts the shadow its pixels would.
+#[test]
+fn a_shadow_under_an_opaque_gradient_looks_as_the_one_cast_from_the_layers_pixels() {
+    let mut c = card(true);
+    shadow_of(&mut c, |s| s.color = Color { a: 0.8, ..Color::BLACK });
+    c.doc.get_mut(c.card).unwrap().fills = fade(1.0);
+    for scale in [1.0, 4.0, 9.3] {
+        let v = corner(scale);
+        let (new, old) = both(&c, &v);
+        // Under the card, where only the shadow paints: the card itself is dark.
+        let from = (((CARD_BOTTOM - v.origin.1) * v.scale).ceil() as usize + 2) * v.width as usize * 4;
+        let under = new.data().get(from..).unwrap_or_default().as_chunks::<4>().0.iter().map(|c| c[0]).min().unwrap_or(255);
+        assert!(under < 200, "a shadow shows at {scale}");
+        let d = furthest(&v, &new, &old);
+        assert!(d <= 4, "at {scale}: {d} apart");
+    }
+}
+
 #[test]
 fn bands_and_one_piece_draw_the_same_wide_shadow() {
     let mut c = card(true);
@@ -116,6 +134,45 @@ fn a_layer_with_a_shadow_holds_no_more_than_the_view() {
     assert!(peak <= view_bytes * 6, "{} MB held for a view of {} MB", peak >> 20, view_bytes >> 20);
 }
 
+/// A layer whose only effect is a shadow cast from its outline needs no layer of its own: the
+/// shadow goes onto the pixmap and the layer is drawn over it. (It held a copy of the view.) A
+/// faded card still needs one: its shadow and its children fade together.
+#[test]
+fn a_layer_with_only_an_outline_shadow_holds_no_layer() {
+    let v = close_up(&card(true), 1200, 800);
+    let view_bytes = u64::from(v.width) * u64::from(v.height) * 4;
+    let held = |c: &Card| crate::layer_budget::within(crate::layer_budget::BUDGET, || render_view_single(&c.doc, c.page, &v, &Options::default())).1;
+    assert_eq!(held(&card(true)), held(&card(false)), "the shadow costs no layer");
+    let mut faded = card(true);
+    faded.doc.get_mut(faded.card).unwrap().opacity = 0.5;
+    assert!(held(&faded) >= held(&card(false)) + view_bytes, "a faded card has a layer");
+    // So does one whose shadow blends by a mode of its own: such shadows are a group first.
+    let mut blended = card(true);
+    shadow_of(&mut blended, |s| s.blend = figcraft_color::BlendMode::Multiply);
+    assert!(held(&blended) >= held(&card(false)) + view_bytes, "a card with a blended shadow has a layer");
+}
+
+/// A chamfered corner cuts off more than a round one: a view in the cut-off corner is not hidden
+/// by the layer, and its shadow shows there.
+#[test]
+fn a_shadow_shows_in_a_corner_a_chamfer_cuts_off() {
+    let mut d = figcraft_doc::Document::new("chamfer");
+    let page = d.first_page().unwrap();
+    let id = d.create(page, figcraft_doc::NodeKind::Rectangle, "Plate", 0.0, 0.0, 1000.0, 1000.0).unwrap();
+    let n = d.get_mut(id).unwrap();
+    n.fills = vec![Paint::solid(Color::WHITE)];
+    n.corners.radii = [100.0; 4];
+    n.corners.style = figcraft_geom::CornerStyle::Chamfer;
+    n.effects.push(figcraft_doc::Effect {
+        kind: EffectKind::DropShadow(Shadow { color: Color::BLACK, offset: (-50.0, -50.0), radius: 0.0, ..Shadow::default() }),
+        visible: true,
+    });
+    // Between the round corner's arc and the chamfer: outside the plate, under its shadow.
+    let v = View { origin: (30.0, 30.0), scale: 1.0, width: 10, height: 10 };
+    let pix = render_view_single(&d, page, &v, &white()).unwrap();
+    assert!(darkest(&pix) < 10, "the shadow shows: darkest {}", darkest(&pix));
+}
+
 #[test]
 fn layers_that_are_not_their_outline_cast_from_their_pixels() {
     let caster = |f: fn(&mut Card) -> NodeId| {
@@ -130,6 +187,24 @@ fn layers_that_are_not_their_outline_cast_from_their_pixels() {
     }));
     assert!(!caster(|c| {
         c.doc.get_mut(c.card).unwrap().fills = vec![Paint::solid(Color { a: 0.5, ..Color::WHITE })];
+        c.card
+    }));
+    // A gradient of opaque colours fills its outline as a colour does; one that fades doesn't.
+    assert!(caster(|c| {
+        c.doc.get_mut(c.card).unwrap().fills = fade(1.0);
+        c.card
+    }));
+    assert!(!caster(|c| {
+        c.doc.get_mut(c.card).unwrap().fills = fade(0.0);
+        c.card
+    }));
+    // Handles collapsed onto one line: the gradient draws nothing, so there's no outline to cast.
+    assert!(!caster(|c| {
+        let mut fills = fade(1.0);
+        if let figcraft_color::PaintKind::Gradient(g) = &mut fills[0].kind {
+            g.width = g.to;
+        }
+        c.doc.get_mut(c.card).unwrap().fills = fills;
         c.card
     }));
     // A child past the card's edge, or in the corner its rounding cuts off, casts a shadow too.
@@ -161,6 +236,15 @@ fn layers_that_are_not_their_outline_cast_from_their_pixels() {
             .push(figcraft_doc::Effect { kind: EffectKind::LayerBlur(figcraft_doc::Blur::uniform(2.0)), visible: true });
         c.card
     }));
+}
+
+/// A linear gradient from opaque black to black at alpha `to`.
+fn fade(to: f32) -> Vec<Paint> {
+    let mut g = figcraft_color::Gradient::default_for(figcraft_color::GradientKind::Linear, Color::BLACK);
+    for (s, a) in g.stops.iter_mut().zip([1.0, to]) {
+        s.color.a = a;
+    }
+    vec![Paint::gradient(g)]
 }
 
 /// A rectangle with a dark shadow of `radius` and `spread`, drawn through `transform`.

@@ -94,10 +94,10 @@ fn dragging_a_variant_property_reorders_it_in_one_step() {
 fn a_property_dropped_under_the_last_ones_values_lands_last() {
     let (mut u, set, _) = setup();
     let size = grip(&u, set, 0).unwrap();
-    // State's header is 32 high and its value row 30 under it: 58 down is on the value row, below
-    // the header's half-row slack, so only an area that takes in the values counts it.
+    // State's header is 32 high and its values line 18 under it: 44 down is on the values line,
+    // below the header's half-row slack, so only an area that takes in the values counts it.
     let state = u.ctx.read_response(grip_id(("variant_props", set), 1)).unwrap().rect;
-    let to = Pos2::new(size.x, state.min.y + 58.0);
+    let to = Pos2::new(size.x, state.min.y + 44.0);
     drag(&mut u, size, to);
     u.button(to, false);
     assert_eq!(names(&mut u, set), ["State", "Size", "Icon"]);

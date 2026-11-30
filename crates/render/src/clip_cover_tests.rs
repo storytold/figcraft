@@ -117,3 +117,23 @@ fn a_view_inside_clipping_frames_holds_no_layer_for_them() {
     NO_COVER_SHORTCUTS.with(|f| f.set(false));
     assert!(before >= u64::from(v.width) * u64::from(v.height) * 4, "as it was: {before} bytes held");
 }
+
+/// A chamfered or concave corner cuts off more than a round one of the same radius: a view
+/// between the two is outside the frame, and the frame's children don't show there.
+#[test]
+fn a_view_in_a_corner_a_chamfer_cuts_off_shows_nothing_of_the_frame() {
+    for style in [figcraft_geom::CornerStyle::Chamfer, figcraft_geom::CornerStyle::Concave] {
+        let mut d = Document::new("corner styles");
+        let page = d.first_page().unwrap();
+        let f = d.create(page, NodeKind::Frame, "Frame", 0.0, 0.0, 1000.0, 1000.0).unwrap();
+        let n = d.get_mut(f).unwrap();
+        (n.corners.radii, n.corners.style, n.clip) = ([100.0; 4], style, true);
+        let c = d.create(f, NodeKind::Rectangle, "Child", 0.0, 0.0, 1000.0, 1000.0).unwrap();
+        d.get_mut(c).unwrap().fills = vec![Paint::solid(Color::from_hex("E03030").unwrap())];
+        // Inside the arc a round corner would have, outside the chamfer and the concave corner.
+        let v = View { origin: (30.0, 30.0), scale: 1.0, width: 10, height: 10 };
+        let (new, old) = both(&d, page, &v);
+        assert_eq!(new.data(), old.data(), "{style:?}");
+        assert_eq!(new.data().get(..4), Some(&[255u8, 255, 255, 255][..]), "{style:?}: the page shows");
+    }
+}

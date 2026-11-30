@@ -30,6 +30,8 @@ egui = { workspace = true, features = ["default_fonts", "monochrome_emoji_fonts"
 serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
+# Unpacks the Brotli-compressed string catalogs (`src/i18n.rs`).
+brotli-decompressor = { workspace = true }
 chrono = { workspace = true }
 base64 = { workspace = true }
 image = { workspace = true }
@@ -38,9 +40,11 @@ web-time = "1.1.0"
 
 [build-dependencies]
 serde_json = { workspace = true }
+brotli = { workspace = true }
 toml = "1"
 
 [dev-dependencies]
+brotli = { workspace = true }
 wat = { workspace = true }
 # Keep the test font features explicit; production uses the same bundled fallback faces.
 # Dependency dev-features do not propagate into app release builds.

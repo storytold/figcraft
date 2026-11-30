@@ -237,9 +237,10 @@ impl Session {
         let Some((bdoc, _, _, uid)) = before else { return };
         let deletes = spec.id == "edit.delete" || (spec.id == "edit.repeat" && self.last_command.as_ref().is_some_and(|(id, _)| id == "edit.delete"));
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == *uid) else { return };
-        // Saving may adopt the chosen filename as the document title. The encoded snapshot is
-        // already final; normalising it again would detach it from the saved baseline.
-        if !Arc::ptr_eq(&ds.doc, bdoc) && !matches!(spec.id, "file.save" | "file.saveAs") {
+        // Saving may adopt the chosen filename as the document title, and exiting a version
+        // preview only restores the already-normalised document; normalising either again would
+        // detach it from the saved baseline.
+        if !Arc::ptr_eq(&ds.doc, bdoc) && !matches!(spec.id, "file.save" | "file.saveAs" | "version.exitPreview") {
             normalize(ds.doc_mut(), bdoc);
             if deletes {
                 cmd::edit::report_orphaned_instances(result, bdoc, &ds.doc);

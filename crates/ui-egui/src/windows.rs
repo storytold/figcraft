@@ -43,6 +43,8 @@ struct Pane {
     control_input: Vec<egui::Event>,
     /// The document the queued synthetic batch was injected for (dropped if it changed).
     control_input_doc: Option<u64>,
+    /// The roots of the agent request that queued the batch (#2740).
+    control_input_roots: Option<std::sync::Arc<figcraft_engine::file_access::Roots>>,
 }
 
 /// The app's other windows.
@@ -128,8 +130,9 @@ pub fn with_app<R>(f: impl FnOnce(&mut FigApp) -> R) -> Option<R> {
 /// files, not a lost document. (In the browser a panic can't be caught: the page's panic hook
 /// keeps the copies instead, `apps/figcraft-web/src/recovery.rs`.)
 pub fn guard(app: &mut FigApp, ctx: &Context, f: impl FnOnce(&mut FigApp)) {
-    // Started with automation roots, everything the window and the control channel do is confined.
-    let roots = app.automation_roots.clone();
+    // Started with automation roots, everything the window and the control channel do is confined;
+    // a frame applying an agent's queued input is confined to that agent's roots.
+    let roots = app.automation_roots.clone().or_else(|| app.applied_frame.and(app.applied_roots.clone()));
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| figcraft_engine::file_access::confined(roots.as_ref(), || f(&mut *app))));
     if let Err(e) = res {
         let msg = e.downcast_ref::<&str>().map(ToString::to_string).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_else(|| "panic".into());
@@ -137,6 +140,7 @@ pub fn guard(app: &mut FigApp, ctx: &Context, f: impl FnOnce(&mut FigApp)) {
         app.toast(format!("Internal error (please report): {msg}"));
         // A pass that panicked never reached `end_input_frame`: its batch's replies say so, and
         // neither the control queue nor the clipboard fence waits for it.
+        app.applied_roots = None;
         if app.applied_frame.take().is_some() {
             for ack in app.applied_acks.drain(..) {
                 let _ = ack.tx.send(crate::ControlReply { id: ack.reply.id, result: Err(format!("the frame applying the input failed: {msg}")) });
@@ -152,16 +156,17 @@ pub fn guard(app: &mut FigApp, ctx: &Context, f: impl FnOnce(&mut FigApp)) {
 /// Control-channel input events (`ui.input`) for the window `viewport` draws next. A batch queued
 /// for another document is dropped rather than replayed into the new one.
 pub fn take_input(app: &mut FigApp, viewport_id: ViewportId) -> Vec<egui::Event> {
-    let (events, tagged, current) = match app.windows.list.iter_mut().find(|w| viewport(w.id) == viewport_id) {
+    // Each window's batch carries its own roots: one window's frame never takes another's.
+    let (events, tagged, current, roots) = match app.windows.list.iter_mut().find(|w| viewport(w.id) == viewport_id) {
         Some(w) => {
             let events = std::mem::take(&mut w.pane.control_input);
-            (events, w.pane.control_input_doc.take(), w.active)
+            (events, w.pane.control_input_doc.take(), w.active, w.pane.control_input_roots.take())
         }
         None if viewport_id == ViewportId::ROOT => {
             let events = std::mem::take(&mut app.control_input);
             let tagged = app.control_input_doc.take();
             let current = app.session.docs.get(app.session.active).map(|d| d.uid);
-            (events, tagged, current)
+            (events, tagged, current, app.control_input_roots.take())
         }
         None => return Vec::new(),
     };
@@ -180,6 +185,7 @@ pub fn take_input(app: &mut FigApp, viewport_id: ViewportId) -> Vec<egui::Event>
         app.applied_acks.extend(acks);
         app.applied_input = Some(events.clone());
         app.applied_frame = Some(viewport_id);
+        app.applied_roots = roots;
     }
     events
 }
@@ -258,6 +264,7 @@ fn exchange(app: &mut FigApp, p: &mut Pane) {
     std::mem::swap(&mut app.field_focus, &mut p.field_focus);
     std::mem::swap(&mut app.control_input, &mut p.control_input);
     std::mem::swap(&mut app.control_input_doc, &mut p.control_input_doc);
+    std::mem::swap(&mut app.control_input_roots, &mut p.control_input_roots);
 }
 
 /// Open a window (`window.new`) with open file `index` moved into it, the file at `path`, or a new
@@ -333,6 +340,25 @@ pub fn focus(app: &mut FigApp, ctx: &Context, id: u64) -> Result<Value, String> 
     app.windows.focused = id;
     ctx.send_viewport_cmd_to(viewport(id), ViewportCommand::Focus);
     Ok(json!({"focused": id}))
+}
+
+/// Switch to open document `uid`: in this window when it owns the tab, else activate `uid` in its
+/// owning window and bring that window to the front.
+pub fn focus_doc(app: &mut FigApp, ctx: &Context, uid: u64) {
+    let win = app.windows.of(uid);
+    if win == app.windows.current {
+        if let Some(index) = app.session.docs.iter().position(|d| d.uid == uid) {
+            app.run("doc.switch", json!({"index": index}));
+        }
+        return;
+    }
+    if win == 0 {
+        app.windows.main_active = Some(uid);
+    } else if let Some(w) = app.windows.list.iter_mut().find(|w| w.id == win) {
+        w.active = Some(uid);
+    }
+    let _ = focus(app, ctx, win);
+    ctx.request_repaint_of(viewport(win));
 }
 
 /// Act on `window.new` / `window.focus` asked for by commands (menus, the Actions palette,

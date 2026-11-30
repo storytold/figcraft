@@ -49,6 +49,7 @@ pub use canvas::booleans;
 pub use canvas::distance;
 pub use canvas::drop;
 pub use canvas::guides;
+pub use canvas::image_hit;
 pub use canvas::rotation_origin;
 pub use canvas::shape_handles;
 pub use canvas::shapebuilder;
@@ -258,7 +259,9 @@ mod brush_tests;
 #[cfg(test)]
 mod canvas_fixes_tests;
 #[cfg(test)]
-mod code_connect_tests;
+mod code_connect_raw_tests;
+#[cfg(test)]
+pub(crate) mod code_connect_tests;
 #[cfg(test)]
 mod collab_ids_tests;
 #[cfg(test)]
@@ -360,6 +363,8 @@ mod fig_font_names_tests;
 #[cfg(test)]
 mod fig_import_tests;
 #[cfg(test)]
+mod fig_optical_size_tests;
+#[cfg(test)]
 mod fill_none_tests;
 #[cfg(test)]
 mod finite_geometry_tests;
@@ -393,6 +398,8 @@ mod huge_stroke_tests;
 mod id_params_behaviour_tests;
 #[cfg(test)]
 mod image_crop_tests;
+#[cfg(test)]
+mod image_hit_tests;
 #[cfg(test)]
 mod image_readable_tests;
 #[cfg(test)]
@@ -534,6 +541,8 @@ mod placed_image_size_tests;
 #[cfg(test)]
 mod playground_tests;
 #[cfg(test)]
+mod plugin_clock_tests;
+#[cfg(test)]
 mod plugin_data_tests;
 #[cfg(test)]
 mod plugin_directory_tests;
@@ -553,6 +562,8 @@ mod proto_behaviour_tests;
 mod proto_conditional_tests;
 #[cfg(test)]
 mod proto_delay_tests;
+#[cfg(test)]
+mod proto_link_tests;
 #[cfg(test)]
 mod proto_multi_tests;
 #[cfg(test)]
@@ -605,6 +616,8 @@ mod select_area_tests;
 mod selection_behaviour_tests;
 #[cfg(test)]
 mod selection_depth_tests;
+#[cfg(test)]
+mod server_kept_tests;
 #[cfg(test)]
 mod shape_handles_tests;
 #[cfg(test)]
@@ -687,6 +700,10 @@ mod variables_editor_tests;
 mod variables_import_shapes_tests;
 #[cfg(test)]
 mod variables_io_tests;
+#[cfg(test)]
+mod variant_binding_import_tests;
+#[cfg(test)]
+mod variant_mode_switch_tests;
 #[cfg(test)]
 mod variant_shared_props_tests;
 #[cfg(test)]
