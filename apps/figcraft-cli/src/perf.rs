@@ -110,7 +110,7 @@ fn measure(table: &mut Table, col: usize, layers: usize) -> CliResult<()> {
 
     // Rendering a 1440×900 viewport as the canvas does: 100% on the first screen, and zoomed out to
     // fit the page (also exactly, as an export of the same area would).
-    let bounds = doc.page_content_bounds(page).ok_or_else(|| failed("empty page"))?;
+    let bounds = doc.page_render_bounds(page).ok_or_else(|| failed("empty page"))?;
     let mut at100 = ViewState { vw: f64::from(VIEW_W), vh: f64::from(VIEW_H), ..Default::default() };
     at100.cx = f64::from(VIEW_W) / 2.0;
     at100.cy = f64::from(VIEW_H) / 2.0;

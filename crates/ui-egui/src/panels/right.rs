@@ -26,8 +26,9 @@ mod inspect;
 mod menu;
 mod paints;
 mod stroke;
+mod transform3d_panel;
 
-pub(crate) use effects::effect_open;
+pub(crate) use effects::{effect_open, set_effect_open};
 use effects::{effects, grids};
 use inspect::inspect;
 pub(crate) use inspect::{inspect_section, prop_row};

@@ -881,10 +881,25 @@ impl Document {
         out
     }
 
-    /// Union of the top-level nodes' bounds on a page.
+    /// Union of the top-level nodes' 2D bounds on a page: what selection and view fitting use.
+    /// Page renders frame with [`Document::page_render_bounds`] instead.
     pub fn page_content_bounds(&self, page: NodeId) -> Option<Rect> {
         let p = self.node(page)?;
         p.children.iter().filter_map(|c| self.world_bounds(*c)).reduce(|a, b| a.union(b))
+    }
+
+    /// Union of the visible top-level nodes' render bounds on a page (page coordinates), measured
+    /// with [`Document::world_render_bounds`], so 3D transform effects shape the area a page render
+    /// covers. `None` for a page with nothing visible. Page-level renders and thumbnails frame with
+    /// this; [`Document::page_content_bounds`] stays the 2D area for selection and view fitting.
+    pub fn page_render_bounds(&self, page: NodeId) -> Option<Rect> {
+        let p = self.node(page)?;
+        p.children
+            .iter()
+            .copied()
+            .filter(|c| self.node(*c).is_some_and(|n| n.visible && !n.is_mask))
+            .filter_map(|c| self.world_render_bounds(c))
+            .reduce(|a, b| a.union(b))
     }
 
     /// Union of several nodes' world bounds.

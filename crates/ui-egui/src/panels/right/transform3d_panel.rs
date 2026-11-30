@@ -1,0 +1,256 @@
+//! The floating 3D transform panel: an illustrative preview of the effect and its controls.
+//!
+//! The panel opens over the canvas while a 3D transform effect row's settings are open in the
+//! Design panel. The preview is a small painted box, not a render of the selection: it only
+//! says what kind of effect this is.
+
+use egui::accesskit::Role;
+use egui::{Align, Align2, CornerRadius, Id, Layout, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use figcraft_doc::{Document, Effect, EffectKind, NodeId, Transform3D};
+use serde_json::json;
+
+use super::{FigApp, block, effect_open, row, set_effect_open};
+use crate::a11y;
+use crate::i18n::tr;
+use crate::icons::Icon;
+use crate::theme::{Tokens, semibold};
+use crate::widgets::{self, GUTTER, Lead, PAD};
+
+/// The panel's width, and the gap it keeps from the Design panel.
+const WIDTH: f32 = 272.0;
+const GAP: f32 = 12.0;
+/// The narrowest screen that still leaves room for a panel beside the Design panel, and the
+/// shortest that still holds the panel above the window's bottom edge.
+const MIN_ROOM: f32 = 8.0;
+const MIN_HEIGHT: f32 = 460.0;
+
+/// Draw effect `i`'s floating panel when its row settings are open, anchored at its row when
+/// `anchor` is given. Returns whether a panel drew; the caller may show the inline fields when it
+/// did not (a window too narrow to float it over the canvas).
+pub(super) fn show(app: &mut FigApp, ctx: &egui::Context, doc: &Document, sel: &[NodeId], i: usize, anchor: Option<Rect>) -> bool {
+    if !effect_open(ctx, i) {
+        return false;
+    }
+    let targets = targets(doc, sel, i);
+    if targets.is_empty() {
+        return false;
+    }
+    let screen = ctx.content_rect();
+    let panel = app.ui.right_panel_rect.unwrap_or(screen);
+    let x = crate::popover::beside_panel(panel.x_range(), WIDTH, GAP, app.ui.mirrored);
+    if x < screen.min.x + MIN_ROOM || x + WIDTH > screen.max.x - MIN_ROOM || screen.height() < MIN_HEIGHT {
+        return false;
+    }
+    let y = anchor.map_or(panel.min.y + 64.0, |r| r.min.y);
+    // The panel is about 430 points tall: keep it above the window's bottom edge, not only inside
+    // it (constraining a panel that does not fit would run it off the top).
+    let y = y.min(screen.max.y - 430.0).max(screen.min.y + MIN_ROOM);
+
+    let mut close = false;
+    let mut reset = false;
+    egui::Area::new(Id::unique(("transform3d_panel", i))).order(egui::Order::Foreground).constrain(true).fixed_pos(pos2(x, y)).show(ctx, |ui| {
+        ui.set_width(WIDTH);
+        a11y::container(ui, Role::Group, tr("3D transform"));
+        let tokens = Tokens::get(ui.ctx());
+        let frame = egui::Frame::new()
+            .fill(tokens.panel)
+            .stroke(Stroke::new(1.0, tokens.border))
+            .corner_radius(CornerRadius::same(8))
+            .shadow(egui::epaint::Shadow { offset: [0, 4], blur: 16, spread: 0, color: tokens.shadow })
+            .show(ui, |ui| {
+                ui.set_width(WIDTH);
+                ui.spacing_mut().item_spacing = vec2(GUTTER, 0.0);
+                header(ui, tokens, &mut close, &mut reset);
+                widgets::separator(ui);
+                preview(ui, tokens);
+                controls(ui, app, &targets, i);
+                ui.add_space(8.0);
+            });
+        // The group's bounds are the panel's, not the area's offer to it.
+        a11y::container_bounds(ui, frame.response.rect);
+    });
+    if reset {
+        set(app, &targets, i, &|t| *t = Transform3D::default(), None);
+    }
+    // Escape closes the panel; a menu or picker above it takes the key first.
+    let escape = !egui::Popup::is_any_open(ctx) && ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    if close || escape {
+        set_effect_open(ctx, i, false);
+    }
+    true
+}
+
+/// The first 3D effect index whose settings are open on any selected layer, even when the layers'
+/// effect lists differ and the Effects section cannot draw a shared row.
+pub(super) fn open_index(ctx: &egui::Context, doc: &Document, sel: &[NodeId]) -> Option<usize> {
+    let max = sel.iter().filter_map(|id| doc.node(*id)).map(|n| n.effects.len()).max().unwrap_or(0);
+    (0..max).find(|i| {
+        effect_open(ctx, *i)
+            && sel.iter().any(|id| doc.node(*id).and_then(|n| n.effects.get(*i)).is_some_and(|e| matches!(e.kind, EffectKind::Transform3D(_))))
+    })
+}
+
+/// The selected layers that carry a 3D transform at index `i`, with their whole effect. Effects
+/// are matched by position, like the effect rows' own index.
+fn targets(doc: &Document, sel: &[NodeId], i: usize) -> Vec<(NodeId, Effect)> {
+    crate::selection_cache::with_nodes(doc, sel, |it| {
+        let mut out = Vec::new();
+        for n in it.flatten() {
+            if let Some(e) = n.effects.get(i)
+                && matches!(e.kind, EffectKind::Transform3D(_))
+            {
+                out.push((n.id, e.clone()));
+            }
+        }
+        out
+    })
+}
+
+/// The 3D transform in `e`.
+fn transform(e: &Effect) -> Option<&Transform3D> {
+    match &e.kind {
+        EffectKind::Transform3D(t) => Some(t),
+        _ => None,
+    }
+}
+
+/// A value shared by every target, or `None` when they differ (shown as "Mixed").
+fn shared<T: PartialEq>(targets: &[(NodeId, Effect)], f: impl Fn(&Transform3D) -> T) -> Option<T> {
+    let (_, first) = targets.first()?;
+    let first = f(transform(first)?);
+    targets.iter().all(|(_, e)| transform(e).is_some_and(|t| f(t) == first)).then_some(first)
+}
+
+/// A field edit applied to each target's own effect: one value sets them all, while every other
+/// value each layer had stays as it was. `scrub` is `Some(done)` while a scrub is live.
+fn apply(app: &mut FigApp, targets: &[(NodeId, Effect)], i: usize, edit: Option<widgets::FieldEdit>, f: &dyn Fn(&mut Transform3D, f64)) {
+    match edit {
+        Some(widgets::FieldEdit::Set(v)) => set(app, targets, i, &|t| f(t, v), None),
+        Some(widgets::FieldEdit::Scrub(v, done)) => set(app, targets, i, &|t| f(t, v), Some(done)),
+        None => {}
+    }
+}
+
+/// Send each target's whole effect with `f` applied to its 3D transform through `effect.set`.
+/// Typed edits on several layers are one undo step; a scrub is one until it ends.
+fn set(app: &mut FigApp, targets: &[(NodeId, Effect)], i: usize, f: &dyn Fn(&mut Transform3D), scrub: Option<bool>) {
+    let edits: Vec<(NodeId, Effect)> = targets
+        .iter()
+        .filter_map(|(id, e)| {
+            let mut e = e.clone();
+            match &mut e.kind {
+                EffectKind::Transform3D(t) => f(t),
+                _ => return None,
+            }
+            Some((*id, e))
+        })
+        .collect();
+    if edits.is_empty() {
+        return;
+    }
+    if edits.len() == 1 && scrub.is_none() {
+        for (id, effect) in edits {
+            app.run("effect.set", json!({"ids": [id], "index": i, "effect": effect}));
+        }
+        return;
+    }
+    let _ = app.session.begin_interaction("3D transform");
+    for (id, effect) in edits {
+        if let Err(e) = app.session.execute("effect.set", &json!({"ids": [id], "index": i, "effect": effect})) {
+            app.failed("effect.set", &e);
+        }
+    }
+    if scrub.is_none() || scrub == Some(true) {
+        let _ = app.session.commit_interaction();
+    }
+}
+
+/// The title, its Beta badge, reset and close.
+fn header(ui: &mut Ui, tokens: Tokens, close: &mut bool, reset: &mut bool) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+    let title = tr("3D transform");
+    let galley = ui.painter().layout_no_wrap(title.to_string(), semibold(11.0), tokens.text);
+    let title_w = galley.size().x;
+    ui.painter().galley(pos2(rect.min.x + PAD, rect.center().y - galley.size().y / 2.0), galley, tokens.text);
+    // A small badge after the title, on the selected-row token so it reads in both themes.
+    let badge_text = tr("Beta");
+    let badge_w = ui.painter().layout_no_wrap(badge_text.to_string(), semibold(9.0), tokens.text_secondary).size().x + 10.0;
+    let badge = Rect::from_min_size(pos2(rect.min.x + PAD + title_w + 8.0, rect.center().y - 8.0), vec2(badge_w, 16.0));
+    ui.painter().rect_filled(badge, CornerRadius::same(4), tokens.selected_row);
+    ui.painter().text(badge.center(), Align2::CENTER_CENTER, badge_text, semibold(9.0), tokens.text_secondary);
+    let badge_resp = ui.interact(badge, ui.scope_id().with("fx3d_beta"), Sense::hover());
+    a11y::status(&badge_resp, badge_text, "");
+    let close_rect = Rect::from_center_size(pos2(rect.max.x - 20.0, rect.center().y), vec2(24.0, 24.0));
+    let reset_rect = close_rect.translate(vec2(-28.0, 0.0));
+    if widgets::icon_button_at(ui, ui.scope_id().with("fx3d_reset"), reset_rect, Icon::Reset, tr("Reset")) {
+        *reset = true;
+    }
+    if widgets::icon_button_at(ui, ui.scope_id().with("fx3d_close"), close_rect, Icon::Close, tr("Close")) {
+        *close = true;
+    }
+}
+
+/// A painted box with a pivot dot: an illustration of the effect, not a render of the layer.
+fn preview(ui: &mut Ui, tokens: Tokens) {
+    block(ui, 88.0, 8.0, |ui| {
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 72.0), Sense::hover());
+        a11y::image(&resp, tr("Preview"));
+        ui.painter().rect_filled(rect, CornerRadius::same(6), tokens.field);
+        ui.painter().rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, tokens.border), StrokeKind::Inside);
+        let centre = rect.center();
+        let back = Rect::from_center_size(centre + vec2(10.0, -8.0), vec2(40.0, 40.0));
+        let front = Rect::from_center_size(centre - vec2(6.0, 4.0), vec2(40.0, 40.0));
+        ui.painter().rect_filled(back, CornerRadius::same(3), tokens.selected_row);
+        ui.painter().rect_stroke(back, CornerRadius::same(3), Stroke::new(1.0, tokens.border_strong), StrokeKind::Inside);
+        ui.painter().line_segment([front.center(), back.center()], Stroke::new(1.0, tokens.border_strong));
+        ui.painter().rect_filled(front, CornerRadius::same(3), tokens.selected_row);
+        ui.painter().rect_stroke(front, CornerRadius::same(3), Stroke::new(1.5, tokens.accent), StrokeKind::Inside);
+        ui.painter().circle_filled(front.center(), 3.5, tokens.accent);
+    });
+}
+
+/// Rotation X/Y/Z, Depth, the origin picker and its X/Y percentages, and Show back face.
+fn controls(ui: &mut Ui, app: &mut FigApp, targets: &[(NodeId, Effect)], i: usize) {
+    let rotation = [shared(targets, |t| t.rotation[0]), shared(targets, |t| t.rotation[1]), shared(targets, |t| t.rotation[2])];
+    let depth = shared(targets, |t| t.depth);
+    let origin = shared(targets, |t| t.origin);
+    let backface = shared(targets, |t| t.backface);
+
+    widgets::sublabels(ui, tr("Rotation"), None);
+    row(ui, 32.0, |ui| {
+        let third = ((ui.available_width() - 2.0 * GUTTER) / 3.0).max(40.0);
+        let edit = widgets::number_field(ui, Id::unique(("fx", "rotationX", i)), Lead::Text("X"), rotation[0], "°", third, 1.0);
+        apply(app, targets, i, edit, &|t, v| t.rotation[0] = v);
+        let edit = widgets::number_field(ui, Id::unique(("fx", "rotationY", i)), Lead::Text("Y"), rotation[1], "°", third, 1.0);
+        apply(app, targets, i, edit, &|t, v| t.rotation[1] = v);
+        let edit = widgets::number_field(ui, Id::unique(("fx", "rotationZ", i)), Lead::Text("Z"), rotation[2], "°", third, 1.0);
+        apply(app, targets, i, edit, &|t, v| t.rotation[2] = v);
+    });
+    row(ui, 32.0, |ui| {
+        let edit = widgets::number_field(ui, Id::unique(("fx", "depth", i)), Lead::Text(tr("Depth")), depth, "", ui.available_width(), 1.0);
+        apply(app, targets, i, edit, &|t, v| t.depth = v);
+    });
+
+    widgets::sublabels(ui, tr("Origin"), None);
+    block(ui, 104.0, 4.0, |ui| {
+        ui.with_layout(Layout::top_down(Align::Center), |ui| {
+            let [x, y] = origin.unwrap_or([50.0, 50.0]);
+            if let Some([x, y]) = widgets::origin_grid::origin_grid(ui, x, y) {
+                set(app, targets, i, &|t| t.origin = [x.clamp(0.0, 100.0), y.clamp(0.0, 100.0)], None);
+            }
+        });
+    });
+    row(ui, 32.0, |ui| {
+        let pair = ((ui.available_width() - GUTTER) / 2.0).max(40.0);
+        let edit = widgets::number_field(ui, Id::unique(("fx", "originX", i)), Lead::Text(tr("Origin X")), origin.map(|o| o[0]), "%", pair, 1.0);
+        apply(app, targets, i, edit, &|t, v| t.origin[0] = v.clamp(0.0, 100.0));
+        let edit = widgets::number_field(ui, Id::unique(("fx", "originY", i)), Lead::Text(tr("Origin Y")), origin.map(|o| o[1]), "%", pair, 1.0);
+        apply(app, targets, i, edit, &|t, v| t.origin[1] = v.clamp(0.0, 100.0));
+    });
+    row(ui, 32.0, |ui| {
+        if widgets::checkbox_tri(ui, backface, tr("Show back face")) {
+            let on = backface.is_none_or(|v| !v);
+            set(app, targets, i, &|t| t.backface = on, None);
+        }
+    });
+}

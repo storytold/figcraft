@@ -1,6 +1,7 @@
 use figcraft_doc::Transform3D;
 
 use super::menu::{context_popup, menu_check, menu_item, menu_popup, row, row_context_menu, row_rect, row_target};
+use super::transform3d_panel;
 use super::{
     Blur, BlurType, Document, Effect, EffectKind, FieldEdit, FigApp, Glass, GridAlign, GridKind, Icon, Id, LayoutGrid, Lead, ListDrag,
     MAX_BLUR_RADIUS, NodeId, Noise, NoiseMode, Paint, Sense, Shadow, StyleSlot, Texture, Ui, VariableType, common, icons, json, move_flags,
@@ -29,7 +30,14 @@ pub(super) fn effects(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[Node
         }
     });
     style_picker::chip(app, ui, doc, &ids, StyleSlot::Effect);
-    let Some(list) = list else { return };
+    let Some(list) = list else {
+        // The selected layers' effect lists differ, so no shared rows show. A 3D panel opened
+        // from a shared row stays open and reads each layer's own effect for its values.
+        if let Some(i) = transform3d_panel::open_index(ui.ctx(), doc, sel) {
+            transform3d_panel::show(app, ui.ctx(), doc, sel, i, None);
+        }
+        return;
+    };
     let mut drag = ListDrag::new(ui, "effects");
     let mut removed = None;
     let selected_row = crate::theme::Tokens::get(ui.ctx()).selected_row;
@@ -83,7 +91,12 @@ pub(super) fn effects(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[Node
             }
         });
         if open {
-            effect_settings(app, ui, &ids, i, e);
+            // The 3D transform's settings are the floating panel over the canvas; the inline
+            // fields are the fallback when the window leaves no room to float it.
+            let floating = matches!(e.kind, EffectKind::Transform3D(_)) && transform3d_panel::show(app, ui.ctx(), doc, sel, i, Some(header));
+            if !floating {
+                effect_settings(app, ui, &ids, i, e);
+            }
         }
         if drag.row_clicked(ui, i, header, header.with_max_y(ui.cursor().min.y.max(header.max.y)), || tr(e.label()).to_string()) {
             crate::property_rows::click(app, PropertyKind::Effect, i, &ids, header);
@@ -118,6 +131,11 @@ pub(crate) fn effect_open(ctx: &egui::Context, i: usize) -> bool {
     ctx.data(|d| d.get_temp::<bool>(Id::unique((FX_OPEN, i)))).unwrap_or(false)
 }
 
+/// Open or close effect `i`'s settings (the floating 3D panel closes through this too).
+pub(crate) fn set_effect_open(ctx: &egui::Context, i: usize, open: bool) {
+    ctx.data_mut(|d| d.insert_temp(Id::unique((FX_OPEN, i)), open));
+}
+
 /// A number field of effect `i` that can be bound to a variable (`effects/<i>/<prop>`).
 fn fx_field(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, prop: &str, lead: Lead, value: f64, width: f32) -> Option<FieldEdit> {
     fx_field_in(app, ui, ids, i, prop, lead, Some(value), "", width)
@@ -139,7 +157,8 @@ fn fx_field_in(
 }
 
 /// Draw type-specific effect fields for shadows, blurs, noise, texture, glass and the 3D
-/// transform, using live scrub edits that stay one undo step and bindable colour fields.
+/// transform's inline fallback (the floating panel is the usual path; see `transform3d_panel`),
+/// using live scrub edits that stay one undo step and bindable colour fields.
 fn effect_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &Effect) {
     let half = widgets::col_width(ui.available_width());
     let set = |app: &mut FigApp, e2: Effect, scrub: Option<bool>| {

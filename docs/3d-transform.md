@@ -5,7 +5,7 @@ back onto the canvas. It is a geometry effect, not a scene: there is no camera, 
 depth buffer. The layer keeps its kind and its contents (text stays text, vectors stay vectors,
 images stay images); only where its geometry paints changes.
 
-This page describes the first slice of the feature. [Known limitations](#known-limitations-of-this-slice)
+This page describes the implemented slice of the feature. [Known limitations](#known-limitations-of-this-slice)
 lists what it does not do yet. The remaining work against the reference product is tracked in
 [gaps.md](gaps.md).
 
@@ -13,9 +13,9 @@ lists what it does not do yet. The remaining work against the reference product 
 
 - In the Design panel, open **Effects**, use **+**, and choose **3D transform**. The effect can also
   be added from an effect row's type menu.
-- The new row is labelled **3D transform** and has the usual eye, remove and reorder controls. Its
-  settings appear inline under the row when the row's effect icon is open. This slice has no
-  floating panel.
+- The new row is labelled **3D transform** and has the usual eye, remove and reorder controls. Opening
+  the row's settings draws a floating **3D transform** panel over the canvas; the inline fields stay
+  as a fallback when the panel is closed.
 - From a script, the control channel or the MCP server, use the ordinary effect commands:
 
 ```json
@@ -122,7 +122,9 @@ those as untested rather than as known-good.
 | Android Vector Drawable (`.xml`) | The effect is left out with a warning (unless `vdCompat` is `ignore`). |
 
 Export bounds are measured from the projected shape, so a tilted layer's raster or PDF output
-includes the area it covers rather than only its flat box.
+includes the area it covers rather than only its flat box. Whole-page renders and thumbnails frame
+with `Document::page_render_bounds`, the 3D-aware page bounds; selection and view fitting keep using
+the 2D `page_content_bounds`.
 
 ## File data and editing
 
@@ -141,6 +143,22 @@ copies the effect and its values, and copying and pasting an effect carries it t
 Non-finite rotation, depth, origin or box values are replaced by safe defaults when the projection
 is computed.
 
+## Floating panel
+
+Opening a 3D effect row's settings draws a floating panel titled **3D transform** with a small
+**Beta** badge, a close button, a reset button and an illustrative preview tile. The panel carries
+Rotation X/Y/Z, Depth, the 3×3 origin grid with Origin X/Y percentages, and the **Show back face**
+checkbox. Escape closes it.
+
+The origin grid's nine dots set the pivot to 0/50/100 percent on each axis; `Top left` is `0%/0%`
+and `Centre` is `50%/50%`. The dots are keyboard reachable and carry translated names and their
+selected state.
+
+When several selected layers carry different values, the differing fields show **Mixed** and an
+edit applies only that field to each layer's own effect, leaving its other values alone. A
+selection whose effect lists differ still needs the individual layer's effect row opened first;
+that broader mixed-list row is a remaining gap.
+
 ## Known limitations of this slice
 
 - **No perspective control.** The projection is orthographic only. Whether a perspective control
@@ -151,14 +169,8 @@ is computed.
   screen paint in layer order rather than by their Z position.
 - **Only the first visible 3D effect on a layer is used.** A second visible 3D effect on the same
   layer is ignored, not composed with the first. Hiding the first effect reveals the next.
-- **Settings are inline, not a floating panel.** There is no separate 3D panel, preview thumbnail,
-  canvas gizmo or reset control. The controls live under the effect row in the Design panel.
-- **Origin is two number fields.** There is no 3×3 preset grid or separate origin popover; the
-  percentage fields are the whole origin editor.
-- **Mixed values are not shown as "Mixed".** Effect settings appear only when the selected layers'
-  effect lists are identical, values included. A selection whose effects differ shows no shared
-  row, so edit the layers one at a time or set the whole effect through `effect.set` on layers
-  that line up.
+- **No canvas gizmo.** The floating panel has an illustrative preview tile but no canvas gizmo, and
+  the preview is not a literal render of the layer.
 - **No synthetic "3D space" group.** Nested 3D composes through the ordinary parent chain and the
   layer tree is left alone.
 - **Selection chrome still uses the flat box.** Click hit testing follows the projected shape, but
@@ -170,9 +182,6 @@ is computed.
 - **Export parity is incomplete.** SVG, `.fig`, Penpot and Android Vector Drawable lose the effect
   (with a warning where the format has a warnings channel). There is no way to write the effect as a
   native 3D transform in those formats yet.
-- **Page-level thumbnails still frame the flat page.** Per-layer export bounds follow the projected
-  shape, but `Document::page_content_bounds` uses the 2D page bounds, so a page whose only tilted
-  layer reaches past its flat box can be cropped in a thumbnail or headless page render.
 - **Generated CSS does not carry it.** Developer Mode lists the effect's values, but the generated
   CSS does not emit a 3D transform for it.
 
@@ -184,9 +193,9 @@ session in the running app. The automated tests are:
 - `crates/geom/src/transform3d_tests.rs`: the projection, pivot, edge-on and back-face determinants,
   Depth and non-finite inputs.
 - `crates/doc/src/transform3d_tests.rs`: the render transform staying separate from the 2D transform,
-  2D rotation composing outside the effect, hidden back faces, render bounds, a parent carrying its
-  children, and click hit testing on the projected shape (including a projected corner outside the
-  2D box and back-face/edge-on layers).
+  2D rotation composing outside the effect, hidden back faces, render bounds, page render bounds, a
+  parent carrying its children, and click hit testing on the projected shape (including a projected
+  corner outside the 2D box and back-face/edge-on layers).
 - `crates/render/src/transform3d_tests.rs`: painted area, edge-on, back face, 2D and 3D composition,
   and the pivot.
 - `crates/engine/src/effects_tests.rs`: add, set, defaults, multi-selection, duplicate, undo/redo,
@@ -199,6 +208,9 @@ session in the running app. The automated tests are:
   invented field, while a plain layer gets no 3D warning.
 - `crates/ui-egui/src/transform3d_ui_tests.rs`: a field edit sets the whole effect and keeps its
   other values.
+- `crates/ui-egui/src/widgets/origin_grid.rs` and `crates/ui-egui/src/transform3d_panel_tests.rs`:
+  the 3×3 preset mapping, click/keyboard selection, the floating panel opening and closing, reset,
+  mixed values and per-layer edits.
 
 Not run for this page: a manual canvas session, text or vector editing with the effect on, masks
 and clips on tilted layers, non-uniform parent scale, or opening the exported PNG, PDF and SVG files

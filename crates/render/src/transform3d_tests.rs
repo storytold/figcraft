@@ -3,7 +3,7 @@
 //! Scenes are one red 100 × 100 rectangle on a white 200 × 200 view at 1×.
 
 use figcraft_color::Paint;
-use figcraft_doc::{Document, Effect, EffectKind, NodeId, Transform3D};
+use figcraft_doc::{Document, Effect, EffectKind, NodeId, NodeKind, Transform3D};
 use figcraft_geom::Affine;
 use tiny_skia::Pixmap;
 
@@ -49,6 +49,14 @@ fn scene() -> (Document, NodeId) {
     let (mut d, p) = page();
     let r = rect(&mut d, p, (50.0, 50.0, 100.0, 100.0), vec![Paint::solid(hex("FF0000"))]);
     (d, r)
+}
+
+/// A 100 × 100 parent frame at (50, 50) with a red 100 × 100 child filling its box.
+fn nested_scene() -> (Document, NodeId, NodeId) {
+    let (mut d, p) = page();
+    let parent = d.create(p, NodeKind::Frame, "F", 50.0, 50.0, 100.0, 100.0).unwrap();
+    let child = rect(&mut d, parent, (0.0, 0.0, 100.0, 100.0), vec![Paint::solid(hex("FF0000"))]);
+    (d, parent, child)
 }
 
 /// Replace `id`'s effects with one visible 3D transform.
@@ -133,4 +141,52 @@ fn the_origin_moves_where_the_projection_pivots() {
     assert!(top.y1 + 8 < centre.y1, "{top:?} against {centre:?}: the whole face moves up");
     assert!(top.x0.abs_diff(centre.x0) <= 1, "{top:?} against {centre:?}: x does not move");
     assert!(top.height().abs_diff(centre.height()) <= 2, "{top:?} against {centre:?}: the same projected height");
+}
+
+#[test]
+fn a_parents_3d_transform_projects_its_child_the_same_amount() {
+    let (mut d, parent, _child) = nested_scene();
+    let flat = ink(&render(&d)).expect("the flat child paints");
+    set_3d(&mut d, parent, [45.0, 0.0, 0.0], [50.0, 50.0], true);
+    let through_parent = ink(&render(&d)).expect("the child under a tilted parent paints");
+    // The reference is the same rectangle with the parent's tilt on its own layer: a parent
+    // carries its child in its projection rather than flattening it back onto the page.
+    let (mut alone, r) = scene();
+    set_3d(&mut alone, r, [45.0, 0.0, 0.0], [50.0, 50.0], true);
+    let alone = ink(&render(&alone)).expect("the tilted rectangle paints");
+    assert!(through_parent.height() + 10 < flat.height(), "{through_parent:?} against {flat:?}: the parent's tilt shortens the child");
+    assert!(through_parent.width().abs_diff(alone.width()) <= 1, "{through_parent:?} against {alone:?}: the same width as the parent alone");
+    assert!(through_parent.height().abs_diff(alone.height()) <= 2, "{through_parent:?} against {alone:?}: the same height as the parent alone");
+}
+
+#[test]
+fn a_childs_own_3d_transform_composes_inside_the_parents() {
+    let (mut d, parent, child) = nested_scene();
+    set_3d(&mut d, parent, [45.0, 0.0, 0.0], [50.0, 50.0], true);
+    let parent_only = ink(&render(&d)).expect("the child under a tilted parent paints");
+    set_3d(&mut d, child, [45.0, 0.0, 0.0], [50.0, 50.0], true);
+    let composed = ink(&render(&d)).expect("a child tilted inside a tilted parent paints");
+    assert!(composed.width().abs_diff(parent_only.width()) <= 2, "{composed:?} against {parent_only:?}: a second vertical tilt keeps the width");
+    // Two 45° tilts about the same axis compose orthographically, so the child's face is shorter
+    // than the parent's projection of it by more than rounding.
+    assert!(composed.height() * 10 < parent_only.height() * 8, "{composed:?} against {parent_only:?}: the child's own tilt compresses it further");
+}
+
+#[test]
+fn a_hidden_parent_hides_its_whole_subtree() {
+    let (mut d, parent, _child) = nested_scene();
+    set_3d(&mut d, parent, [180.0, 0.0, 0.0], [50.0, 50.0], true);
+    assert!(ink(&render(&d)).is_some(), "with its back face shown the parent carries the child");
+    set_3d(&mut d, parent, [180.0, 0.0, 0.0], [50.0, 50.0], false);
+    assert!(ink(&render(&d)).is_none(), "a parent turned away with its back face hidden hides the child");
+}
+
+#[test]
+fn a_childs_backface_setting_does_not_resurrect_a_hidden_parent() {
+    let (mut d, parent, child) = nested_scene();
+    // The child would paint inside the flat parent: its own half turn allows the back face.
+    set_3d(&mut d, child, [180.0, 0.0, 0.0], [50.0, 50.0], true);
+    assert!(ink(&render(&d)).is_some(), "the child paints when the parent is not hidden");
+    set_3d(&mut d, parent, [180.0, 0.0, 0.0], [50.0, 50.0], false);
+    assert!(ink(&render(&d)).is_none(), "the child's back face setting does not override the hidden parent");
 }

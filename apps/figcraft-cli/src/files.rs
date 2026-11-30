@@ -95,7 +95,7 @@ fn children(doc: &Document, page: NodeId) -> Vec<NodeId> {
 
 /// Render a page's content (with the page background) at `scale`, shrinking to fit 16384 px.
 pub fn render_page(doc: &Document, page: NodeId, scale: f64) -> CliResult<figcraft_render::Pixmap> {
-    let b = doc.page_content_bounds(page).ok_or_else(|| CliError::Failed("the page is empty: nothing to render".into()))?;
+    let b = doc.page_render_bounds(page).ok_or_else(|| CliError::Failed("the page is empty: nothing to render".into()))?;
     let side = b.width().max(b.height()).max(1e-6);
     let scale = scale.min(16_384.0 / side);
     let view = figcraft_render::View {

@@ -176,3 +176,38 @@ fn a_back_facing_layer_with_backface_off_is_not_hit() {
     d.get_mut(r).unwrap().effects[0] = effect(rotation(90.0, 0.0, 0.0));
     assert_eq!(d.hit_test(page, centre, 0.0, None), None);
 }
+
+#[test]
+fn page_render_bounds_follow_a_tilted_layer() {
+    let (mut d, r) = rect_doc();
+    let page = d.first_page().unwrap();
+    let flat = d.page_content_bounds(page).unwrap();
+    d.get_mut(r).unwrap().effects.push(effect(rotation(45.0, 0.0, 0.0)));
+    let rendered = d.page_render_bounds(page).unwrap();
+    // The tilt about the centre shortens the page's render height; the 2D bounds are unchanged.
+    assert!(rendered.height() < flat.height());
+    assert!((rendered.width() - flat.width()).abs() < 1e-9);
+    assert_eq!(d.page_content_bounds(page).unwrap(), flat);
+}
+
+#[test]
+fn page_render_bounds_grow_for_a_rotated_diamond() {
+    let (mut d, r) = rect_doc();
+    let page = d.first_page().unwrap();
+    let flat = d.page_content_bounds(page).unwrap();
+    d.get_mut(r).unwrap().effects.push(effect(rotation(0.0, 0.0, 45.0)));
+    let rendered = d.page_render_bounds(page).unwrap();
+    // The diamond's corners stick out past the 2D box on every side.
+    assert!(rendered.width() > flat.width());
+    assert!(rendered.height() > flat.height());
+    assert!(rendered.x0 < flat.x0 && rendered.x1 > flat.x1);
+    assert!(rendered.y0 < flat.y0 && rendered.y1 > flat.y1);
+}
+
+#[test]
+fn an_empty_page_has_no_render_bounds() {
+    let d = Document::new("empty");
+    let page = d.first_page().unwrap();
+    assert_eq!(d.page_render_bounds(page), None);
+    assert_eq!(d.page_content_bounds(page), None);
+}
