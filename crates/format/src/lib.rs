@@ -102,6 +102,7 @@ impl Version {
                 let text = std::str::from_utf8(json).map_err(|e| FormatError::Corrupt(e.to_string()))?;
                 let (mut doc, _) = from_json(text)?;
                 doc.images = images.clone();
+                restore_image_dimensions(text, &mut doc.images)?;
                 Ok(Arc::new(doc))
             }
         }
@@ -242,6 +243,19 @@ pub(crate) fn image_data(data: Vec<u8>) -> ImageData {
 
 /// The image hashes a `document.json` lists in its `imageIndex` (`None` without one).
 type ImageIndex = Option<BTreeSet<String>>;
+
+/// Retain native metadata for codecs this build cannot probe. Decoders still enforce their
+/// own allocation limits; these dimensions never authorize decoding or allocation.
+fn restore_image_dimensions(text: &str, images: &mut BTreeMap<String, ImageData>) -> Result<(), FormatError> {
+    let header = craft_figcraft_format::read_header(text).map_err(|e| FormatError::Corrupt(e.to_string()))?;
+    for (hash, (width, height)) in header.image_dimensions {
+        if let Some(image) = images.get_mut(&hash).filter(|image| image.width == 0 && image.height == 0) {
+            image.width = width;
+            image.height = height;
+        }
+    }
+    Ok(())
+}
 
 fn native_image_index(doc: &Document) -> Vec<craft_figcraft_format::ImageIndexEntry> {
     doc.images
@@ -678,6 +692,7 @@ fn load_archive(z: &mut impl craft_figcraft_format::NativeArchive, budget: Image
         .filter(|h| own_images.as_ref().is_some_and(|o| !o.contains(*h)))
         .collect();
     doc.images = images.into_iter().filter(|(h, _)| !history_only.contains(h)).collect();
+    restore_image_dimensions(&text, &mut doc.images)?;
     Ok(Loaded { doc, issues, versions, branches, images_past_budget })
 }
 
@@ -877,8 +892,10 @@ fn read_branches(
         let mut snapshot = |part: &str, hashes: &[String]| -> Result<Arc<Document>, FormatError> {
             let json = unpacked.read(z, &format!("branches/{id}/{part}.json"), budget.min(MAX_MEMBER))?;
             budget = budget.saturating_sub(json.len() as u64);
-            let (mut doc, _) = from_json(std::str::from_utf8(&json).map_err(|e| FormatError::Corrupt(e.to_string()))?)?;
+            let text = std::str::from_utf8(&json).map_err(|e| FormatError::Corrupt(e.to_string()))?;
+            let (mut doc, _) = from_json(text)?;
             doc.images = hashes.iter().filter_map(|h| images.get(h).map(|i| (h.clone(), i.clone()))).collect();
+            restore_image_dimensions(text, &mut doc.images)?;
             Ok(Arc::new(doc))
         };
         let (base, head) = match (snapshot("base", &e.base_images), snapshot("head", &e.head_images)) {
@@ -1042,6 +1059,27 @@ mod tests {
         // Bare JSON opens too.
         let json = serde_json::to_vec(&to_json(&d).unwrap()).unwrap();
         assert!(load_bytes(&json).is_ok());
+    }
+
+    #[test]
+    fn native_roundtrip_preserves_dimensions_when_the_codec_cannot_be_probed() {
+        // Original opaque fixture models an image whose codec is unavailable in this build.
+        let mut doc = Document::new("Unavailable codec");
+        let hash = "ab".repeat(32);
+        let original = ImageData { bytes: Arc::new(b"original opaque image fixture".to_vec()), width: 731, height: 419 };
+        doc.images.insert(hash.clone(), original.clone());
+        let (reopened, _) = load_bytes(&save_bytes(&doc, None).unwrap()).unwrap();
+        let (saved_again, _) = load_bytes(&save_bytes(&reopened, None).unwrap()).unwrap();
+        let actual = &saved_again.images[&hash];
+        assert_eq!(actual.bytes, original.bytes);
+        assert_eq!((actual.width, actual.height), (original.width, original.height));
+        let versions = [Version::new("v1", "Original", "", 1, Arc::new(doc))];
+        let current = Document::new("Current");
+        let loaded = load_bytes_with_versions(&save_bytes_with_versions(&current, None, &versions).unwrap()).unwrap();
+        let snapshot = loaded.versions[0].document().unwrap();
+        let historical = &snapshot.images[&hash];
+        assert_eq!(historical.bytes, original.bytes);
+        assert_eq!((historical.width, historical.height), (original.width, original.height));
     }
 
     #[test]
