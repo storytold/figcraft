@@ -980,7 +980,7 @@ mod caret_tests {
 
 #[cfg(test)]
 mod dimensions_label_tests {
-    use super::{NodeId, dimensions_label, tr};
+    use super::{NodeId, Sizing, dimensions_label, tr};
     use figcraft_engine::Session;
     use serde_json::json;
 
@@ -1007,8 +1007,10 @@ mod dimensions_label_tests {
         // Taken out of the flow, the child keeps its numbers.
         s.execute("node.set", &json!({"id": a, "props": {"absolute": true}})).unwrap();
         assert_eq!(dimensions_label(s.doc().unwrap(), &[a], 40.0, 48.0), "40 × 48");
-        // An auto layout frame on the page with a Fill kept from an earlier parent: the Fill no longer applies.
-        s.execute("node.set", &json!({"id": f, "props": {"sizingH": "fill"}})).unwrap();
-        assert_eq!(dimensions_label(s.doc().unwrap(), &[f], 40.0, 48.0), format!("40 × {hug}"));
+        // An auto layout frame on the page with a Fill kept from an earlier parent (commands refuse to set one there):
+        // the Fill no longer applies.
+        let mut stale = s.doc().unwrap().clone();
+        stale.node_mut(f).unwrap().child_layout.sizing_h = Sizing::Fill;
+        assert_eq!(dimensions_label(&stale, &[f], 40.0, 48.0), format!("40 × {hug}"));
     }
 }
