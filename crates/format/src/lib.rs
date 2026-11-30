@@ -27,6 +27,7 @@ pub mod raw;
 pub mod rest;
 #[cfg_attr(target_arch = "wasm32", path = "sketch_web.rs")]
 pub mod sketch;
+mod sketch_api;
 pub mod thumbnail;
 
 pub use density::{pixel_density, placed_size};
