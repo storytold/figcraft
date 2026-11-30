@@ -141,6 +141,7 @@ pub(crate) fn read(
     for (hash, data) in images {
         doc.images.insert(hash, image_data(data));
     }
+    crate::restore_image_dimensions(&text, &mut doc.images)?;
     // Keep what the snapshot really holds; clip what people see.
     manifest.components.retain(|a| doc.node(a.id).is_some_and(|n| matches!(n.kind, NodeKind::Component { .. } | NodeKind::ComponentSet { .. })));
     // Membership by set lookups: a long manifest against a large snapshot stays linear (#1078).
