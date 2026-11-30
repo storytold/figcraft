@@ -1,0 +1,2371 @@
+//! The Agent tab: the conversation with the agent, filling the left panel.
+//!
+//! The panel owns the worker thread ([`figcraft_agent::Worker`]); every tool call the model asks
+//! for goes to the UI thread through the bridge ([`Chat::take_bridge_calls`]) and runs like a
+//! control request, so the agent and an external MCP client behave the same.
+//!
+//! Connecting is one step: pick a subscription the person already signed in to in its own tool
+//! (Claude Code, Codex, OpenCode), or paste an API key; the model list and a sensible model come
+//! from the provider. Endpoints, limits and prices stay under Advanced.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+
+use egui::{Align, CornerRadius, Layout, Margin, RichText, Sense, Stroke, Ui, pos2, vec2};
+use figcraft_agent::bridge::{self, Bridge};
+use figcraft_agent::cli::Status as CliStatus;
+use figcraft_agent::config::Reasoning;
+use figcraft_agent::{AGENT_NAME, AgentsFile, ApiKind, ChatEvent, PRESETS, Provider, SUBSCRIPTIONS, Usage, Worker};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::control::{ControlReply, ControlRequest, RequestGate};
+use crate::i18n::{tr, trf};
+use crate::theme::{Tokens, regular, semibold};
+use crate::widgets::{self, PAD};
+use crate::{FigApp, a11y, icons};
+
+/// One line of the conversation.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Entry {
+    User(String),
+    Assistant(String),
+    Tool {
+        title: String,
+        summary: String,
+        state: ToolState,
+    },
+    Note(String),
+    /// A turn that failed (network, provider, sign-in), shown with a way to fix the connection.
+    Error(String),
+    /// What the person attached to the request after it: layers (clickable, to select them again)
+    /// and the names of images.
+    Refs {
+        layers: Vec<LayerRef>,
+        images: Vec<String>,
+    },
+}
+
+/// A layer attached to a request.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LayerRef {
+    pub id: u64,
+    pub name: String,
+}
+
+/// An image attached to the next request.
+pub struct Attachment {
+    pub name: String,
+    pub image: figcraft_agent::neutral::Image,
+    thumb: Option<egui::TextureHandle>,
+}
+
+/// Another conversation kept for this document.
+pub struct PastChat {
+    pub key: String,
+    pub title: String,
+    pub current: bool,
+}
+
+/// At most this many images go with one request.
+const MAX_IMAGES: usize = 6;
+/// The longest side an attached image is scaled down to (what vision models read at full detail).
+const IMAGE_SIDE: u32 = 1568;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolState {
+    Running,
+    Ok,
+    Failed,
+}
+
+/// Something the panel asks the app to do after drawing (it needs the whole `FigApp`).
+pub enum Action {
+    Send,
+    /// Send this text (a suggestion) as the request.
+    SendText(String),
+    Stop,
+    Undo,
+    NewChat,
+    OpenSettings,
+    CloseSettings,
+    FetchModels,
+    ToggleAuto,
+    CycleVariants,
+    Allow(usize),
+    Deny(usize),
+    /// Connect a subscription (an installed command-line agent).
+    ConnectCli(ApiKind),
+    /// Check the installed programs again.
+    RefreshCli,
+    /// Connect the API-key preset with this index, using the key typed on its card.
+    ConnectKey(usize),
+    /// Make the provider with this index the one requests go to.
+    Use(usize),
+    /// Choose this model on the active provider.
+    UseModel(String),
+    Remove(usize),
+    /// Select this layer on the canvas (a chip was clicked).
+    SelectLayer(u64),
+    /// Leave this selected layer out of the next request.
+    Exclude(u64),
+    RemoveImage(usize),
+    PasteImage,
+    AttachRender,
+    CopyText(String),
+    /// Put the last request back in the composer.
+    EditLast,
+    /// Send the last request again.
+    Retry,
+    Unqueue(usize),
+    OpenChat(String),
+    DeleteChat(String),
+}
+
+struct Approval {
+    reason: String,
+    name: String,
+    args: Value,
+    reply: Sender<bool>,
+}
+
+/// A tool call's answer on its way back to the agent thread.
+type ReplyForward = (Receiver<ControlReply>, Sender<Result<Value, String>>);
+
+/// A model list being fetched: the provider it belongs to and the thread's answer.
+type ModelFetch = (usize, Receiver<Result<Vec<String>, String>>);
+
+/// An API-key connection being tried: the preset, and the provider with its model list once the
+/// endpoint answered.
+type KeyTrial = (usize, Receiver<Result<Provider, String>>);
+
+/// The installed command-line agents, as last checked.
+type CliCheck = Receiver<Vec<(ApiKind, CliStatus)>>;
+
+/// The prompts offered on an empty conversation.
+const SUGGESTIONS: &[&str] = &[
+    crate::i18n::tr_noop("Design a sign-in screen for a mobile app"),
+    crate::i18n::tr_noop("Make a pricing section with three plans"),
+    crate::i18n::tr_noop("Turn the selection into a component with variants"),
+    crate::i18n::tr_noop("Check the selection for spacing and contrast problems"),
+];
+
+/// The chat panel's state, kept on the window.
+#[derive(Default)]
+pub struct Chat {
+    /// `agents.json`'s contents and where it lives.
+    pub agents: AgentsFile,
+    path: Option<PathBuf>,
+    loaded: bool,
+    /// The Connections screen is showing instead of the conversation.
+    pub settings_open: bool,
+    pub error: Option<String>,
+    pub draft: String,
+    pub entries: Vec<Entry>,
+    pub running: bool,
+    pub auto: bool,
+    pub usage: Usage,
+    /// Canvas changes made in this turn, for "Undo turn".
+    turn_steps: usize,
+    /// The undo depth the turn started at.
+    turn_mark: Option<usize>,
+    /// The window and document the conversation works in, pinned when a request is sent: a turn
+    /// must not follow the person to another tab or window halfway through.
+    window: Option<u64>,
+    document: Option<u64>,
+    /// The conversation on screen belongs to this file (a slug of its path or name).
+    pub(crate) doc_key: Option<String>,
+    /// Where the per-document chats are kept (`agent-chats/` beside `agents.json`).
+    pub(crate) chats_dir: Option<PathBuf>,
+    worker: Option<Worker>,
+    pub(crate) bridge: Option<Bridge>,
+    /// Calls waiting for their answer, to hand it back to the agent thread.
+    pending: Vec<ReplyForward>,
+    approvals: Vec<Approval>,
+    /// Model lists being fetched, and the provider they belong to.
+    fetching: Option<ModelFetch>,
+    /// The API-key card that is open, and what is typed in it.
+    key_card: Option<usize>,
+    key_draft: String,
+    trial: Option<KeyTrial>,
+    /// The installed command-line agents, and a check on its way.
+    cli: Vec<(ApiKind, CliStatus)>,
+    cli_check: Option<CliCheck>,
+    /// The Advanced settings of the active connection are open.
+    advanced: bool,
+    /// Give the composer the keyboard on the next frame (the tab was just opened).
+    focus_composer: bool,
+    /// Whether the composer had the keyboard on the last frame (a paste there may be an image).
+    composer_focused: bool,
+    /// The canvas selection as the composer's chips, with each layer's icon.
+    selection: Vec<(LayerRef, icons::Icon)>,
+    /// Selected layers the person took off the next request; forgotten when the selection changes.
+    excluded: Vec<u64>,
+    /// Images going with the next request.
+    pub images: Vec<Attachment>,
+    /// Requests typed while the agent was working, sent in turn when it finishes.
+    pub queue: Vec<String>,
+    /// The conversation on screen, when it is not the document's first one (`<slug>-<time>`).
+    conv_key: Option<String>,
+    /// The document's conversations, listed when the history menu opens.
+    pub(crate) past: Vec<PastChat>,
+}
+
+impl Chat {
+    /// Read `agents.json` once, from the app's settings folder.
+    pub fn ensure_loaded(&mut self, path: Option<PathBuf>) {
+        if self.loaded {
+            return;
+        }
+        self.loaded = true;
+        let (mut file, error) = AgentsFile::load(path.as_deref());
+        // A connection left without a key or a model (an earlier, half-finished setup) is
+        // nothing to keep: the cards connect in one step now.
+        let before = file.providers.len();
+        file.providers.retain(|p| p.kind.is_cli() || p.ready() || !p.api_key.trim().is_empty() || !p.base_url.starts_with("https://"));
+        if file.providers.len() != before {
+            file.active = 0;
+        }
+        self.agents = file;
+        self.auto = self.agents.permission == figcraft_agent::Permission::Auto;
+        self.chats_dir = path.as_deref().and_then(Path::parent).map(|d| d.join("agent-chats"));
+        self.path = path;
+        if let Some(e) = error {
+            self.error = Some(e);
+        }
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    pub fn save(&mut self) {
+        if let Err(e) = self.agents.save(self.path.as_deref()) {
+            self.error = Some(e);
+        }
+    }
+
+    /// Keep whether the window opens on the Agent tab; opening it gives the composer the keyboard.
+    pub fn remember_tab(&mut self, agent: bool) {
+        if agent {
+            self.focus_composer = true;
+        }
+        if self.agents.panel != agent {
+            self.agents.panel = agent;
+            if self.path.is_some() {
+                self.save();
+            }
+        }
+    }
+
+    /// Is there a provider with a model to send to?
+    pub fn ready(&self) -> bool {
+        self.agents.active().is_some_and(Provider::ready)
+    }
+
+    fn note(&mut self, text: impl Into<String>) {
+        self.entries.push(Entry::Note(text.into()));
+    }
+
+    /// Apply one event from the worker.
+    pub fn apply(&mut self, event: ChatEvent) {
+        match event {
+            ChatEvent::Text(t) => {
+                if let Some(Entry::Assistant(text)) = self.entries.last_mut() {
+                    text.push_str(&t);
+                } else {
+                    self.entries.push(Entry::Assistant(t));
+                }
+            }
+            ChatEvent::ToolStart { name, args, .. } => {
+                let title =
+                    if name == "run_command" { args.get("command").and_then(Value::as_str).unwrap_or(name.as_str()).to_string() } else { name };
+                // An empty answer placeholder before the first tool is not a message.
+                if matches!(self.entries.last(), Some(Entry::Assistant(t)) if t.trim().is_empty()) {
+                    self.entries.pop();
+                }
+                self.entries.push(Entry::Tool { title, summary: String::new(), state: ToolState::Running });
+            }
+            ChatEvent::ToolEnd { ok, title, text, .. } => {
+                let state = if ok { ToolState::Ok } else { ToolState::Failed };
+                let mut updated = false;
+                if let Some(Entry::Tool { state: s, summary, title: t }) =
+                    self.entries.iter_mut().rev().find(|e| matches!(e, Entry::Tool { state: ToolState::Running, .. }))
+                {
+                    *s = state;
+                    *summary = text.clone();
+                    if !title.is_empty() {
+                        *t = title.clone();
+                    }
+                    updated = true;
+                }
+                if !updated {
+                    self.entries.push(Entry::Tool { title, summary: text, state });
+                }
+            }
+            ChatEvent::Permission { id: _, name, args, reason, reply } => {
+                self.approvals.push(Approval { reason, name, args, reply });
+            }
+            ChatEvent::Usage(u) => self.usage = u,
+            ChatEvent::Error(e) => {
+                self.drop_empty_answer();
+                self.entries.push(Entry::Error(e));
+                self.running = false;
+            }
+            ChatEvent::Done { stopped } => {
+                self.running = false;
+                self.drop_empty_answer();
+                // A tool still marked running when the turn ended did not finish.
+                for e in &mut self.entries {
+                    if let Entry::Tool { state: s @ ToolState::Running, .. } = e {
+                        *s = ToolState::Failed;
+                    }
+                }
+                if stopped {
+                    self.note(tr("Stopped."));
+                }
+            }
+        }
+    }
+
+    fn drop_empty_answer(&mut self) {
+        if matches!(self.entries.last(), Some(Entry::Assistant(t)) if t.trim().is_empty()) {
+            self.entries.pop();
+        }
+    }
+
+    /// Start the agent thread if the panel has none (or the provider changed).
+    pub fn start_worker(&mut self, ctx: &egui::Context) -> bool {
+        let Some(provider) = self.agents.active().cloned() else {
+            self.error = Some(tr("Connect a model first.").to_string());
+            self.settings_open = true;
+            return false;
+        };
+        if !provider.ready() {
+            self.error = Some(tr("Choose a model first.").to_string());
+            self.settings_open = true;
+            return false;
+        }
+        // The window is idle between frames: every streamed delta and every tool answer wakes it.
+        let wake: Arc<dyn Fn() + Send + Sync> = {
+            let ctx = ctx.clone();
+            Arc::new(move || ctx.request_repaint())
+        };
+        let (bridge, remote) = bridge::pair(AGENT_NAME, wake.clone());
+        self.bridge = Some(bridge);
+        let worker = Worker::spawn(provider, remote, wake);
+        worker.set_auto(self.auto);
+        worker.set_review(self.agents.review);
+        if let Some(path) = self.context_path() {
+            let _ = worker.set_history(Some(path));
+        }
+        self.worker = Some(worker);
+        true
+    }
+
+    fn clear_conversation(&mut self) {
+        self.entries.clear();
+        self.approvals.clear();
+        self.turn_steps = 0;
+        self.turn_mark = None;
+        self.window = None;
+        self.document = None;
+        self.usage = Usage::default();
+        if let Some(w) = &self.worker {
+            let _ = w.clear();
+        }
+    }
+
+    fn set_auto(&mut self, auto: bool) {
+        self.auto = auto;
+        self.agents.permission = if auto { figcraft_agent::Permission::Auto } else { figcraft_agent::Permission::AskFiles };
+        self.save();
+        if let Some(w) = &self.worker {
+            w.set_auto(auto);
+        }
+    }
+
+    /// Stop the turn and deny anything waiting for the person's Allow, so the agent is not left
+    /// waiting for an answer that will not come.
+    fn stop_all(&mut self) {
+        if let Some(w) = &self.worker {
+            w.stop();
+        }
+        for a in self.approvals.drain(..) {
+            let _ = a.reply.send(false);
+        }
+    }
+
+    /// Tokens used, and what they cost when the provider's prices are filled in.
+    pub(crate) fn usage_line(&self) -> String {
+        let u = self.usage;
+        let mut line = trf("{input} in · {output} out", &[("input", &u.input), ("output", &u.output)]);
+        if let Some(p) = self.agents.active() {
+            let cost = (u.input as f64 * p.price_in + u.output as f64 * p.price_out) / 1_000_000.0;
+            if cost > 0.0 {
+                line.push_str(" · ");
+                line.push_str(&trf("≈ ${cost} at API rates", &[("cost", &format!("{cost:.4}"))]));
+            }
+        }
+        line
+    }
+
+    /// Forward the answers the UI thread gave the agent's tool calls.
+    pub(crate) fn pump(&mut self) {
+        let mut i = 0;
+        while i < self.pending.len() {
+            match self.pending[i].0.try_recv() {
+                Ok(reply) => {
+                    let (_, out) = self.pending.remove(i);
+                    let _ = out.send(reply.result);
+                }
+                Err(TryRecvError::Empty) => i += 1,
+                Err(TryRecvError::Disconnected) => {
+                    self.pending.remove(i);
+                }
+            }
+        }
+    }
+
+    /// The tool calls waiting to run: each becomes a control request, exactly like one from the
+    /// control channel, so window routing, screenshots and automation roots apply.
+    pub(crate) fn take_bridge_calls(&mut self, roots: Option<Arc<figcraft_engine::file_access::Roots>>) -> Vec<ControlRequest> {
+        let mut requests = Vec::new();
+        let Some(bridge) = &self.bridge else { return requests };
+        while let Ok(call) = bridge.calls.try_recv() {
+            let (tx, rx) = channel();
+            self.pending.push((rx, call.reply));
+            let mut params = call.params;
+            if let Some(window) = self.window {
+                params["window"] = json!(window);
+            }
+            if let Some(document) = self.document
+                && matches!(call.method.as_str(), "engine.execute" | "document.inspect" | "node.get" | "ui.render")
+            {
+                params["document"] = json!(document);
+            }
+            requests.push(ControlRequest { id: json!(0), method: call.method, params, reply: tx, state: RequestGate::new(), roots: roots.clone() });
+        }
+        requests
+    }
+
+    /// The file the model's conversation is kept in for the document on screen.
+    fn context_path(&self) -> Option<PathBuf> {
+        let (dir, key) = (self.chats_dir.as_ref()?, self.conv()?);
+        Some(dir.join(format!("{key}.context.json")))
+    }
+
+    /// The conversation on screen: the document's own key, or the newer one it moved to.
+    fn conv(&self) -> Option<String> {
+        self.conv_key.clone().or_else(|| self.doc_key.clone())
+    }
+
+    /// The file naming which conversation is current for the document.
+    fn current_path(&self) -> Option<PathBuf> {
+        Some(self.chats_dir.as_ref()?.join(format!("{}.current", self.doc_key.as_ref()?)))
+    }
+
+    /// Show conversation `key` of this document (a new one when it has no files yet).
+    pub(crate) fn switch_conversation(&mut self, key: String) {
+        self.save_entries();
+        self.conv_key = (Some(&key) != self.doc_key.as_ref()).then_some(key.clone());
+        if let Some(path) = self.current_path() {
+            let _ = figcraft_agent::config::write_private(&path, key.as_bytes());
+        }
+        self.entries = self.load_entries();
+        self.approvals.clear();
+        self.queue.clear();
+        self.turn_steps = 0;
+        self.turn_mark = None;
+        self.usage = Usage::default();
+        if let Some(w) = &self.worker {
+            let _ = w.set_history(self.context_path());
+        }
+    }
+
+    /// Start an empty conversation, keeping the current one in the history.
+    pub(crate) fn new_conversation(&mut self) {
+        let Some(doc) = self.doc_key.clone() else {
+            self.clear_conversation();
+            return;
+        };
+        if self.entries.is_empty() {
+            return;
+        }
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        self.switch_conversation(format!("{doc}-{stamp}"));
+    }
+
+    /// This document's conversations, newest first.
+    pub(crate) fn list_conversations(&mut self) {
+        self.past.clear();
+        let (Some(dir), Some(doc)) = (self.chats_dir.clone(), self.doc_key.clone()) else { return };
+        let Ok(read) = std::fs::read_dir(&dir) else { return };
+        let current = self.conv();
+        let mut found: Vec<(std::time::SystemTime, PastChat)> = Vec::new();
+        for e in read.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Some(key) = name.strip_suffix(".ui.json") else { continue };
+            let ours = key == doc || key.strip_prefix(&doc).and_then(|r| r.strip_prefix('-')).is_some_and(|r| r.chars().all(|c| c.is_ascii_digit()));
+            if !ours {
+                continue;
+            }
+            let entries =
+                std::fs::read(e.path()).ok().and_then(|b| serde_json::from_slice::<EntriesFile>(&b).ok()).map(|f| f.entries).unwrap_or_default();
+            let Some(first) = entries.iter().find_map(|e| if let Entry::User(t) = e { Some(t.clone()) } else { None }) else { continue };
+            let when = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+            let title: String = first.lines().next().unwrap_or("").chars().take(60).collect();
+            found.push((when, PastChat { key: key.to_string(), title, current: current.as_deref() == Some(key) }));
+        }
+        found.sort_by_key(|f| std::cmp::Reverse(f.0));
+        self.past = found.into_iter().map(|(_, p)| p).collect();
+    }
+
+    /// Forget conversation `key` of this document.
+    fn delete_conversation(&mut self, key: &str) {
+        if let Some(dir) = &self.chats_dir {
+            for ext in ["ui.json", "context.json"] {
+                let _ = std::fs::remove_file(dir.join(format!("{key}.{ext}")));
+            }
+        }
+        if self.conv().as_deref() == Some(key) {
+            self.entries.clear();
+            if let Some(doc) = self.doc_key.clone() {
+                let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+                self.switch_conversation(format!("{doc}-{stamp}"));
+            }
+        }
+        self.past.retain(|p| p.key != key);
+    }
+
+    /// The file the panel's conversation is kept in for the document on screen.
+    fn entries_path(&self, key: &str) -> Option<PathBuf> {
+        let dir = self.chats_dir.as_ref()?;
+        Some(dir.join(format!("{key}.ui.json")))
+    }
+
+    /// Show the conversation of the document now in front (a tab switch, a new file). A running
+    /// turn keeps the conversation it started with.
+    fn sync_document(&mut self, key: Option<String>) {
+        if self.running || self.doc_key == key {
+            return;
+        }
+        self.save_entries();
+        self.doc_key = key;
+        // The document may have moved on to a newer conversation.
+        self.conv_key = self
+            .current_path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty() && Some(k) != self.doc_key.as_ref() && !k.contains(['/', '\\', '.']));
+        self.entries = self.load_entries();
+        self.queue.clear();
+        self.approvals.clear();
+        self.turn_steps = 0;
+        self.turn_mark = None;
+        if let Some(w) = &self.worker {
+            let _ = w.set_history(self.context_path());
+        }
+    }
+
+    /// Keep the conversation on disk (the last 200 lines), beside the agent's own context.
+    pub fn save_entries(&self) {
+        let Some(key) = self.conv() else { return };
+        let Some(path) = self.entries_path(&key) else { return };
+        let start = self.entries.len().saturating_sub(200);
+        let file = EntriesFile { version: 1, entries: self.entries[start..].to_vec() };
+        if let Ok(bytes) = serde_json::to_vec(&file) {
+            let _ = figcraft_agent::config::write_private(&path, &bytes);
+        }
+    }
+
+    pub(crate) fn load_entries(&self) -> Vec<Entry> {
+        let Some(path) = self.conv().and_then(|k| self.entries_path(&k)) else { return Vec::new() };
+        let Ok(bytes) = std::fs::read(&path) else { return Vec::new() };
+        match serde_json::from_slice::<EntriesFile>(&bytes) {
+            Ok(file) if file.version == 1 => file.entries,
+            _ => Vec::new(),
+        }
+    }
+
+    /// Once a turn is over, work out how many undo steps it added, for "Undo turn".
+    pub fn finish_turn(&mut self, session: &figcraft_engine::Session) {
+        if self.running {
+            return;
+        }
+        if let Some(mark) = self.turn_mark.take() {
+            let now = session.ds().map(|d| d.history.undo.len()).unwrap_or(mark);
+            self.turn_steps = now.saturating_sub(mark);
+        }
+    }
+
+    /// Attach an image (PNG, JPEG, WebP or GIF bytes) to the next request: scaled down to what
+    /// vision models read, re-encoded as PNG, with a thumbnail for its chip.
+    pub(crate) fn attach_png(&mut self, ctx: &egui::Context, name: String, bytes: &[u8]) {
+        if self.images.len() >= MAX_IMAGES {
+            self.error = Some(trf("At most {count} images go with one request.", &[("count", &MAX_IMAGES)]));
+            return;
+        }
+        let decoded = match image::load_from_memory(bytes) {
+            Ok(i) => i,
+            Err(e) => {
+                self.error = Some(trf("{name} is not an image this app reads: {error}", &[("name", &name), ("error", &e)]));
+                return;
+            }
+        };
+        let decoded = if decoded.width().max(decoded.height()) > IMAGE_SIDE {
+            decoded.resize(IMAGE_SIDE, IMAGE_SIDE, image::imageops::FilterType::Triangle)
+        } else {
+            decoded
+        };
+        let mut png = Vec::new();
+        if let Err(e) = decoded.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png) {
+            self.error = Some(trf("Can't attach {name}: {error}", &[("name", &name), ("error", &e)]));
+            return;
+        }
+        use base64::Engine as _;
+        let data = base64::engine::general_purpose::STANDARD.encode(&png);
+        let small = decoded.thumbnail(48, 48).to_rgba8();
+        let thumb = ctx.load_texture(
+            format!("agent-attachment-{}-{}", self.images.len(), data.len()),
+            egui::ColorImage::from_rgba_unmultiplied([small.width() as usize, small.height() as usize], small.as_raw()),
+            egui::TextureOptions::LINEAR,
+        );
+        self.images.push(Attachment { name, image: figcraft_agent::neutral::Image { mime: "image/png".into(), data }, thumb: Some(thumb) });
+        self.error = None;
+    }
+
+    // ---- Connections ----------------------------------------------------------------------
+
+    /// Tell the worker about the active provider (a new model, another connection).
+    fn push_provider(&mut self) {
+        self.save();
+        if let Some(p) = self.agents.active().cloned()
+            && let Some(w) = &self.worker
+        {
+            let _ = w.set_provider(p);
+            w.set_review(self.agents.review);
+        }
+    }
+
+    /// Add `provider`, replacing a connection of the same name, and make it the active one.
+    pub(crate) fn connect(&mut self, provider: Provider) {
+        let index = match self.agents.providers.iter().position(|p| p.name == provider.name && p.kind == provider.kind) {
+            Some(i) => {
+                self.agents.providers[i] = provider;
+                i
+            }
+            None => {
+                self.agents.providers.push(provider);
+                self.agents.providers.len() - 1
+            }
+        };
+        self.agents.active = index;
+        self.error = None;
+        self.push_provider();
+    }
+
+    /// Check which command-line agents are installed and signed in, off the UI thread.
+    fn refresh_cli(&mut self, ctx: &egui::Context) {
+        if self.cli_check.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let found: Vec<(ApiKind, CliStatus)> = SUBSCRIPTIONS.iter().map(|s| (s.kind, figcraft_agent::cli::status(s.kind))).collect();
+            let _ = tx.send(found);
+            ctx.request_repaint();
+        });
+        self.cli_check = Some(rx);
+    }
+
+    fn cli_status(&self, kind: ApiKind) -> Option<&CliStatus> {
+        self.cli.iter().find(|(k, _)| *k == kind).map(|(_, s)| s)
+    }
+
+    /// Try the key typed on preset `index`'s card: list the endpoint's models, then pick one.
+    fn try_key(&mut self, index: usize, ctx: &egui::Context) {
+        let Some(preset) = PRESETS.get(index) else { return };
+        let key = self.key_draft.trim().to_string();
+        if preset.needs_key() && key.is_empty() {
+            self.error = Some(tr("Paste your API key first.").to_string());
+            return;
+        }
+        let mut provider = Provider::from_preset(preset);
+        provider.api_key = key;
+        // A key already connected under this preset keeps its tuned settings.
+        if let Some(old) = self.agents.providers.iter().find(|p| p.name == provider.name && p.kind == provider.kind) {
+            provider.context_window = old.context_window;
+            provider.max_tokens = old.max_tokens;
+            provider.vision = old.vision;
+            provider.reasoning = old.reasoning;
+            provider.price_in = old.price_in;
+            provider.price_out = old.price_out;
+        }
+        let prefer = preset.prefer;
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = figcraft_agent::list_models(&provider).map(|models| {
+                provider.model = figcraft_agent::pick_model(prefer, &models).unwrap_or_default();
+                provider.models = models;
+                provider
+            });
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+        self.error = None;
+        self.trial = Some((index, rx));
+    }
+
+    /// Answers that arrived from background checks.
+    fn poll(&mut self) {
+        if let Some(rx) = &self.cli_check {
+            match rx.try_recv() {
+                Ok(found) => {
+                    self.cli = found;
+                    self.cli_check = None;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.cli_check = None,
+            }
+        }
+        if let Some((index, rx)) = &self.trial {
+            let index = *index;
+            match rx.try_recv() {
+                Ok(Ok(provider)) => {
+                    self.trial = None;
+                    self.key_card = None;
+                    self.key_draft.clear();
+                    let local = PRESETS.get(index).is_some_and(|p| !p.needs_key());
+                    if provider.model.is_empty() {
+                        self.error = Some(tr("Connected, but the provider listed no chat model. Pick one under Advanced.").to_string());
+                    }
+                    self.connect(provider);
+                    if !local && self.error.is_none() {
+                        self.settings_open = false;
+                    }
+                }
+                Ok(Err(e)) => {
+                    self.trial = None;
+                    self.error = Some(friendly_error(&e));
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.trial = None,
+            }
+        }
+        let Some((index, rx)) = &self.fetching else { return };
+        let index = *index;
+        match rx.try_recv() {
+            Ok(Ok(models)) => {
+                if let Some(p) = self.agents.providers.get_mut(index) {
+                    p.models = models;
+                }
+                self.fetching = None;
+                self.save();
+            }
+            Ok(Err(e)) => {
+                self.error = Some(e);
+                self.fetching = None;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => self.fetching = None,
+        }
+    }
+
+    fn fetch_models(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.agents.active().cloned() else { return };
+        let index = self.agents.active;
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(figcraft_agent::list_models(&p));
+            ctx.request_repaint();
+        });
+        self.fetching = Some((index, rx));
+    }
+
+    // ---- Drawing ----------------------------------------------------------------------------
+
+    fn header(&mut self, ui: &mut Ui, action: &mut Option<Action>) {
+        let t = Tokens::get(ui.ctx());
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
+        let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(PAD - 4.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
+        if self.settings_open {
+            if icon_button(&mut row, icons::Icon::ChevronLeft, tr("Back")) {
+                *action = Some(Action::CloseSettings);
+            }
+            row.label(RichText::new(tr("Connections")).font(semibold(13.0)).color(t.text));
+        } else {
+            row.add_space(4.0);
+            row.label(RichText::new(tr("Agent")).font(semibold(13.0)).color(t.text));
+            row.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icon_button(ui, icons::Icon::Dots, tr("Connections")) {
+                    *action = Some(Action::OpenSettings);
+                }
+                let history = icon_response(ui, icons::Icon::Clock, tr("Chat history"));
+                if history.clicked() {
+                    self.list_conversations();
+                }
+                crate::right::menu_popup(&history).show(|ui| {
+                    ui.set_min_width(220.0);
+                    if self.past.is_empty() {
+                        ui.label(RichText::new(tr("No earlier chats for this file")).font(regular(10.5)).color(t.text_secondary));
+                    }
+                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        for p in &self.past {
+                            ui.horizontal(|ui| {
+                                let label = check_mark(p.current, &p.title);
+                                if crate::right::menu_item(ui, &label, "") {
+                                    *action = Some(Action::OpenChat(p.key.clone()));
+                                    ui.close();
+                                }
+                            });
+                        }
+                    });
+                    if self.past.iter().any(|p| p.current) {
+                        ui.separator();
+                        if crate::right::menu_item(ui, tr("Delete this chat"), "") {
+                            if let Some(p) = self.past.iter().find(|p| p.current) {
+                                *action = Some(Action::DeleteChat(p.key.clone()));
+                            }
+                            ui.close();
+                        }
+                    }
+                });
+                if !self.entries.is_empty() && icon_button(ui, icons::Icon::Plus, tr("New chat")) {
+                    *action = Some(Action::NewChat);
+                }
+            });
+        }
+        ui.painter().line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, t.border));
+    }
+
+    /// The conversation tab: the messages above, the composer pinned below.
+    pub fn ui(&mut self, ui: &mut Ui) -> Option<Action> {
+        self.poll();
+        let mut action = None;
+        self.header(ui, &mut action);
+        let t = Tokens::get(ui.ctx());
+
+        egui::Panel::bottom("agent_composer").resizable(false).frame(egui::Frame::NONE).show(ui, |ui| {
+            self.composer(ui, &t, &mut action);
+        });
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+            if self.entries.is_empty() && !self.running && self.approvals.is_empty() {
+                if self.ready() {
+                    self.suggestions(ui, &t, &mut action);
+                } else {
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                        ui.add_space(12.0);
+                        heading(ui, &t, tr("Connect a model"), tr("Choose how the agent reaches an AI model. It takes one step."));
+                        self.connections_body(ui, &t, &mut action, false);
+                    });
+                }
+                return;
+            }
+            egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+                ui.add_space(10.0);
+                self.messages(ui, &t, &mut action);
+                ui.add_space(10.0);
+            });
+        });
+        action
+    }
+
+    fn suggestions(&mut self, ui: &mut Ui, t: &Tokens, action: &mut Option<Action>) {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.add_space(20.0);
+            heading(
+                ui,
+                t,
+                tr("What should we design?"),
+                tr("The agent works on this canvas: describe a screen, or select layers and ask for a change."),
+            );
+            ui.add_space(6.0);
+            for s in SUGGESTIONS {
+                let label = tr(s);
+                inset(ui, |ui| {
+                    let w = ui.available_width();
+                    let galley = ui.painter().layout(label.to_string(), regular(11.5), t.text, w - 20.0);
+                    let (rect, resp) = ui.allocate_exact_size(vec2(w, galley.size().y + 16.0), Sense::click());
+                    let fill = if resp.hovered() { t.hover } else { t.panel };
+                    ui.painter().rect(rect, CornerRadius::same(8), fill, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+                    ui.painter().galley(pos2(rect.min.x + 10.0, rect.min.y + 8.0), galley, t.text);
+                    a11y::named_button(&resp, label);
+                    if resp.clicked() {
+                        *action = Some(Action::SendText(label.to_string()));
+                    }
+                });
+                ui.add_space(6.0);
+            }
+        });
+    }
+
+    fn messages(&mut self, ui: &mut Ui, t: &Tokens, action: &mut Option<Action>) {
+        let last_user = self.entries.iter().rposition(|e| matches!(e, Entry::User(_)));
+        let mut i = 0;
+        while i < self.entries.len() {
+            match &self.entries[i] {
+                Entry::Tool { .. } => {
+                    // Consecutive tool calls read as one line of work, opened on demand.
+                    let end = self.entries[i..].iter().position(|e| !matches!(e, Entry::Tool { .. })).map_or(self.entries.len(), |n| i + n);
+                    tool_group(ui, t, i, &self.entries[i..end]);
+                    i = end;
+                    continue;
+                }
+                Entry::User(text) => {
+                    user_bubble(ui, t, text);
+                    if Some(i) == last_user && !self.running {
+                        inset(ui, |ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                                if quiet_button(ui, t, tr("Edit"), tr("Put this request back in the box to change it")) {
+                                    *action = Some(Action::EditLast);
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                    }
+                }
+                Entry::Refs { layers, images } => {
+                    if let Some(id) = refs_row(ui, t, layers, images) {
+                        *action = Some(Action::SelectLayer(id));
+                    }
+                }
+                Entry::Assistant(text) => {
+                    if !text.trim().is_empty() {
+                        assistant_text(ui, t, text);
+                        let streaming = self.running && i + 1 == self.entries.len();
+                        if !streaming {
+                            inset(ui, |ui| {
+                                if quiet_button(ui, t, tr("Copy"), tr("Copy this answer")) {
+                                    *action = Some(Action::CopyText(text.clone()));
+                                }
+                            });
+                            ui.add_space(6.0);
+                        }
+                    }
+                }
+                Entry::Note(text) => note(ui, t, text),
+                Entry::Error(text) => match error_card(ui, t, text, last_user.is_some() && !self.running) {
+                    Some(true) => *action = Some(Action::Retry),
+                    Some(false) => *action = Some(Action::OpenSettings),
+                    None => {}
+                },
+            }
+            i += 1;
+        }
+        for (i, a) in self.approvals.iter().enumerate() {
+            approval_ui(ui, t, i, a, action);
+        }
+        if self.running {
+            inset(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    let resp = ui.label(RichText::new(tr("Working…")).font(regular(11.0)).color(t.text_secondary));
+                    a11y::status(&resp, tr("Working…"), tr("The agent is working on the canvas"));
+                });
+            });
+        } else if self.turn_steps > 0 && last_user.is_some() {
+            inset(ui, |ui| {
+                let resp =
+                    ui.add(egui::Button::new(RichText::new(tr("Undo this turn")).font(regular(10.5)).color(t.text_secondary)).small().frame(false));
+                if resp.on_hover_text(tr("Undo every change the agent made in its last answer")).clicked() {
+                    *action = Some(Action::Undo);
+                }
+            });
+        }
+    }
+
+    fn composer(&mut self, ui: &mut Ui, t: &Tokens, action: &mut Option<Action>) {
+        ui.add_space(6.0);
+        if let Some(e) = &self.error {
+            inset(ui, |ui| {
+                ui.label(RichText::new(e.as_str()).font(regular(10.5)).color(t.danger));
+            });
+            ui.add_space(4.0);
+        }
+        for (i, q) in self.queue.iter().enumerate() {
+            inset(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(tr("Queued")).font(semibold(10.0)).color(t.text_secondary));
+                    let shown = widgets::elide_font(ui, q, (ui.available_width() - 30.0).max(40.0), regular(10.5));
+                    ui.label(RichText::new(shown).font(regular(10.5)).color(t.text));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if small_x(ui, t, &trf("Remove queued request: {text}", &[("text", q)])) {
+                            *action = Some(Action::Unqueue(i));
+                        }
+                    });
+                });
+            });
+        }
+        if !self.queue.is_empty() {
+            ui.add_space(4.0);
+        }
+        inset(ui, |ui| {
+            egui::Frame::NONE
+                .fill(t.field)
+                .stroke(Stroke::new(1.0, t.border))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin { left: 10, right: 8, top: 8, bottom: 6 })
+                .show(ui, |ui| {
+                    // What goes with the request: the selected layers and attached images.
+                    let layers: Vec<&(LayerRef, icons::Icon)> = self.selection.iter().filter(|(l, _)| !self.excluded.contains(&l.id)).collect();
+                    if !layers.is_empty() || !self.images.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                            for (l, icon) in layers.iter().take(4) {
+                                match layer_chip(ui, t, &l.name, *icon, true) {
+                                    ChipClick::Body => *action = Some(Action::SelectLayer(l.id)),
+                                    ChipClick::Remove => *action = Some(Action::Exclude(l.id)),
+                                    ChipClick::None => {}
+                                }
+                            }
+                            if layers.len() > 4 {
+                                let more = trf("+{count} more", &[("count", &(layers.len() - 4))]);
+                                ui.label(RichText::new(more).font(regular(10.0)).color(t.text_secondary));
+                            }
+                            for (i, img) in self.images.iter().enumerate() {
+                                if image_chip(ui, t, img) {
+                                    *action = Some(Action::RemoveImage(i));
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+                    let id = ui.scope_id().with("agent-composer");
+                    let hint = if self.ready() { tr("Describe what to design…") } else { tr("Connect a model to start") };
+                    let response = ui.add_enabled(
+                        self.ready(),
+                        egui::TextEdit::multiline(&mut self.draft)
+                            .id(id)
+                            .frame(egui::Frame::NONE)
+                            .desired_rows(2)
+                            .desired_width(ui.available_width())
+                            .hint_text(hint)
+                            .font(regular(12.0)),
+                    );
+                    crate::shortcuts::release_field_for_save(&response);
+                    self.composer_focused = response.has_focus();
+                    if std::mem::take(&mut self.focus_composer) && self.ready() {
+                        response.request_focus();
+                    }
+                    if response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift) {
+                        // The newline the key typed is not part of the request.
+                        self.draft = self.draft.trim_end_matches('\n').to_string();
+                        *action = Some(Action::Send);
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let attach = pill(ui, t, "+", false);
+                        a11y::menu_button(&attach, tr("Attach"), a11y::menu_open(&attach));
+                        let attach = attach.on_hover_text(tr("Attach an image or the selection. You can also drop an image on this panel."));
+                        let has_selection = !self.selection.is_empty();
+                        crate::right::menu_popup(&attach).show(|ui| {
+                            if crate::right::menu_item(ui, tr("Paste image from clipboard"), "") {
+                                *action = Some(Action::PasteImage);
+                                ui.close();
+                            }
+                            if has_selection && crate::right::menu_item(ui, tr("Attach the selection as an image"), "") {
+                                *action = Some(Action::AttachRender);
+                                ui.close();
+                            }
+                        });
+                        self.model_chip(ui, t, action);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            // While the agent works, Enter queues the request; the button stops it.
+                            let can_send = self.running || (!self.draft.trim().is_empty() && self.ready());
+                            if send_button(ui, t, self.running, can_send) {
+                                *action = Some(if self.running { Action::Stop } else { Action::Send });
+                            }
+                            ui.add_space(2.0);
+                            let v = self.agents.variants.clamp(1, 3);
+                            let resp = pill(ui, t, &format!("×{v}"), v > 1);
+                            a11y::button(&resp, &trf("Versions: {count}", &[("count", &v)]));
+                            if resp.on_hover_text(tr("How many versions of the design to build")).clicked() {
+                                *action = Some(Action::CycleVariants);
+                            }
+                            let (label, hint) = if self.auto {
+                                (tr("Auto"), tr("Everything runs without asking"))
+                            } else {
+                                (tr("Ask"), tr("Files and network ask first"))
+                            };
+                            let resp = pill(ui, t, label, self.auto);
+                            a11y::toggle(&resp, tr("Run everything without asking"), self.auto);
+                            if resp.on_hover_text(hint).clicked() {
+                                *action = Some(Action::ToggleAuto);
+                            }
+                        });
+                    });
+                });
+        });
+        if self.usage.input + self.usage.output > 0 {
+            inset(ui, |ui| {
+                ui.add_space(2.0);
+                ui.label(RichText::new(self.usage_line()).font(regular(9.5)).color(t.text_tertiary));
+            });
+        }
+        ui.add_space(8.0);
+    }
+
+    /// The connection and model in use; its menu switches either.
+    fn model_chip(&mut self, ui: &mut Ui, t: &Tokens, action: &mut Option<Action>) {
+        let Some(p) = self.agents.active().filter(|p| p.ready()) else {
+            let resp = pill(ui, t, tr("Connect a model"), false);
+            a11y::named_button(&resp, tr("Connect a model"));
+            if resp.clicked() {
+                *action = Some(Action::OpenSettings);
+            }
+            return;
+        };
+        // The chip names the model; a subscription on its default model names the program.
+        let text = if p.model.is_empty() { p.name.clone() } else { p.model.clone() };
+        let full = if p.model.is_empty() { format!("{} · {}", p.name, tr(p.model_label())) } else { format!("{} · {}", p.name, p.model) };
+        let max = (ui.available_width() - 100.0).max(60.0);
+        let shown = widgets::elide_font(ui, &text, max - 18.0, regular(10.5));
+        let resp = pill(ui, t, &format!("{shown} ▾"), false);
+        a11y::menu_button(&resp, &trf("Model: {model}", &[("model", &full)]), a11y::menu_open(&resp));
+        let resp = resp.on_hover_text(&full);
+        let models = p.models.clone();
+        let current = p.model.clone();
+        let cli = p.kind.is_cli();
+        let others: Vec<(usize, String)> = self
+            .agents
+            .providers
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != self.agents.active)
+            .map(|(i, p)| (i, format!("{} · {}", p.name, if p.model.is_empty() { tr(p.model_label()) } else { p.model.as_str() })))
+            .collect();
+        crate::right::menu_popup(&resp).show(|ui| {
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                if cli && crate::right::menu_item(ui, &check_mark(current.is_empty(), tr("Default model")), "") {
+                    *action = Some(Action::UseModel(String::new()));
+                    ui.close();
+                }
+                for m in &models {
+                    if crate::right::menu_item(ui, &check_mark(*m == current, m), "") {
+                        *action = Some(Action::UseModel(m.clone()));
+                        ui.close();
+                    }
+                }
+                if !others.is_empty() {
+                    ui.separator();
+                    for (i, label) in &others {
+                        if crate::right::menu_item(ui, label, "") {
+                            *action = Some(Action::Use(*i));
+                            ui.close();
+                        }
+                    }
+                }
+                ui.separator();
+                if crate::right::menu_item(ui, tr("Manage connections…"), "") {
+                    *action = Some(Action::OpenSettings);
+                    ui.close();
+                }
+            });
+        });
+    }
+
+    /// The Connections screen.
+    fn settings_ui(&mut self, ui: &mut Ui) -> Option<Action> {
+        self.poll();
+        let t = Tokens::get(ui.ctx());
+        let mut action = None;
+        self.header(ui, &mut action);
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.add_space(8.0);
+            if !self.agents.providers.is_empty() {
+                section(ui, &t, tr("Connected"));
+                for i in 0..self.agents.providers.len() {
+                    self.connected_row(ui, &t, i, &mut action);
+                }
+                ui.add_space(4.0);
+                self.advanced_ui(ui, &t, &mut action);
+                ui.add_space(10.0);
+            }
+            self.connections_body(ui, &t, &mut action, true);
+            ui.add_space(12.0);
+        });
+        action
+    }
+
+    fn connected_row(&mut self, ui: &mut Ui, t: &Tokens, i: usize, action: &mut Option<Action>) {
+        let Some(p) = self.agents.providers.get(i) else { return };
+        let active = i == self.agents.active;
+        let model = if p.model.is_empty() { tr(p.model_label()).to_string() } else { p.model.clone() };
+        let name = p.name.clone();
+        inset(ui, |ui| {
+            let w = ui.available_width();
+            let (rect, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
+            let fill = if active {
+                t.selected_row
+            } else if resp.hovered() {
+                t.hover
+            } else {
+                t.panel
+            };
+            ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+            let dot = if active { t.success } else { t.text_tertiary };
+            ui.painter().circle_filled(pos2(rect.min.x + 12.0, rect.center().y), 3.5, dot);
+            let text_w = w - 24.0 - 64.0;
+            let n = widgets::elide_font(ui, &name, text_w, semibold(11.5));
+            let m = widgets::elide_font(ui, &model, text_w, regular(10.0));
+            ui.painter().text(pos2(rect.min.x + 24.0, rect.min.y + 13.0), egui::Align2::LEFT_CENTER, n, semibold(11.5), t.text);
+            ui.painter().text(pos2(rect.min.x + 24.0, rect.min.y + 28.0), egui::Align2::LEFT_CENTER, m, regular(10.0), t.text_secondary);
+            a11y::list_item(&resp, &format!("{name}, {model}"), active);
+            if resp.clicked() && !active {
+                *action = Some(Action::Use(i));
+            }
+            let rr = egui::Rect::from_min_size(pos2(rect.max.x - 60.0, rect.center().y - 10.0), vec2(56.0, 20.0));
+            let rresp = ui.interact(rr, ui.scope_id().with(("remove", i)), Sense::click());
+            let color = if rresp.hovered() { t.danger } else { t.text_tertiary };
+            ui.painter().text(rr.center(), egui::Align2::CENTER_CENTER, tr("Remove"), regular(10.0), color);
+            a11y::named_button(&rresp, &trf("Remove {name}", &[("name", &name)]));
+            if rresp.clicked() {
+                *action = Some(Action::Remove(i));
+            }
+        });
+        ui.add_space(4.0);
+    }
+
+    /// Subscriptions first, then API keys.
+    fn connections_body(&mut self, ui: &mut Ui, t: &Tokens, action: &mut Option<Action>, full: bool) {
+        if self.cli.is_empty() && self.cli_check.is_none() {
+            *action = action.take().or(Some(Action::RefreshCli));
+        }
+        section(ui, t, tr("Use a subscription"));
+        caption(ui, t, tr("Sign in once in the program itself; FigCraft uses that sign-in and never sees it."));
+        for s in SUBSCRIPTIONS {
+            let status = self.cli_status(s.kind).cloned();
+            let connected = self.agents.providers.iter().position(|p| p.kind == s.kind);
+            let is_active = connected.is_some_and(|c| c == self.agents.active);
+            card(ui, t, s.name, false, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width((ui.available_width() - 84.0).max(60.0));
+                        ui.label(RichText::new(s.name).font(semibold(12.0)).color(t.text));
+                        ui.label(RichText::new(tr(s.blurb)).font(regular(10.5)).color(t.text_secondary));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| match (&status, is_active) {
+                        (_, true) => {
+                            ui.label(RichText::new(format!("✓ {}", tr("In use"))).font(semibold(10.5)).color(t.success));
+                        }
+                        (Some(CliStatus::Ready(_)), false) => {
+                            if primary_button(ui, t, tr("Connect")) {
+                                *action = Some(Action::ConnectCli(s.kind));
+                            }
+                        }
+                        (None, _) => {
+                            ui.spinner();
+                        }
+                        _ => {
+                            if ui.small_button(tr("Check again")).clicked() {
+                                *action = Some(Action::RefreshCli);
+                            }
+                        }
+                    });
+                });
+                match &status {
+                    Some(CliStatus::Missing) => command_hint(ui, t, tr("Not installed. Install it with:"), s.install),
+                    Some(CliStatus::SignedOut(_)) => command_hint(ui, t, tr("Installed, not signed in. Sign in with:"), s.login),
+                    _ => {}
+                }
+            });
+        }
+        ui.add_space(8.0);
+        section(ui, t, tr("Use an API key"));
+        caption(ui, t, tr("Paste a key and FigCraft picks a model for you. Keys stay in this app's settings, readable only by you."));
+        for (i, preset) in PRESETS.iter().enumerate() {
+            if !full && !preset.needs_key() {
+                continue;
+            }
+            let open = self.key_card == Some(i);
+            let trying = self.trial.as_ref().is_some_and(|(n, _)| *n == i);
+            let is_active = self.agents.active().is_some_and(|p| p.name == preset.name && p.kind == preset.kind && p.ready());
+            let clicked = card(ui, t, preset.name, !open && preset.needs_key(), |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width((ui.available_width() - 84.0).max(60.0));
+                        ui.label(RichText::new(preset.name).font(semibold(12.0)).color(t.text));
+                        ui.label(RichText::new(tr(preset.blurb)).font(regular(10.5)).color(t.text_secondary));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if is_active && !open {
+                            ui.label(RichText::new(format!("✓ {}", tr("In use"))).font(semibold(10.5)).color(t.success));
+                        } else if !open && !preset.needs_key() {
+                            if trying {
+                                ui.spinner();
+                            } else if primary_button(ui, t, tr("Connect")) {
+                                *action = Some(Action::ConnectKey(i));
+                            }
+                        } else if !open {
+                            ui.label(RichText::new("›").font(semibold(14.0)).color(t.text_tertiary));
+                        }
+                    });
+                });
+                if open {
+                    ui.add_space(6.0);
+                    let w = ui.available_width();
+                    if let Some(v) = widgets::secret_field_named(ui, ui.scope_id().with(("key-field", i)), &self.key_draft, w, tr("API key")) {
+                        self.key_draft = v;
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if let Some(url) = preset.key_url {
+                            let resp =
+                                ui.add(egui::Button::new(RichText::new(tr("Get a key")).font(regular(10.5)).color(t.accent_text)).frame(false));
+                            a11y::link(&resp, tr("Get a key"));
+                            if resp.clicked() {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                            }
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if trying {
+                                ui.spinner();
+                                ui.label(RichText::new(tr("Checking…")).font(regular(10.5)).color(t.text_secondary));
+                            } else if primary_button(ui, t, tr("Connect")) {
+                                *action = Some(Action::ConnectKey(i));
+                            }
+                        });
+                    });
+                }
+            });
+            if clicked && !open && preset.needs_key() {
+                self.key_card = Some(i);
+                self.key_draft.clear();
+                self.error = None;
+            }
+        }
+        if let Some(e) = &self.error {
+            ui.add_space(4.0);
+            inset(ui, |ui| {
+                ui.label(RichText::new(e.as_str()).font(regular(10.5)).color(t.danger));
+            });
+        }
+    }
+
+    /// Settings of the active connection most people never need.
+    fn advanced_ui(&mut self, ui: &mut Ui, t: &Tokens, action: &mut Option<Action>) {
+        inset(ui, |ui| {
+            let label = format!("{} {}", if self.advanced { "▾" } else { "▸" }, tr("Advanced"));
+            let resp = ui.add(egui::Button::new(RichText::new(label).font(regular(10.5)).color(t.text_secondary)).frame(false));
+            a11y::disclosure(&resp, tr("Advanced"), self.advanced);
+            if resp.clicked() {
+                self.advanced = !self.advanced;
+            }
+        });
+        if !self.advanced {
+            return;
+        }
+        let mut save = false;
+        let active = self.agents.active;
+        let Some(p) = self.agents.providers.get_mut(active) else { return };
+        let width = (ui.available_width() - PAD * 2.0).max(80.0);
+        let field_label = |ui: &mut Ui, text: &str| {
+            inset(ui, |ui| {
+                ui.label(RichText::new(text).font(regular(10.0)).color(t.text_secondary));
+            });
+        };
+        if !p.kind.is_cli() {
+            field_label(ui, tr("Endpoint"));
+            inset(ui, |ui| {
+                if let Some(v) = widgets::text_field(ui, ui.scope_id().with("agent-url"), &p.base_url, width, "https://…") {
+                    p.base_url = v.trim().trim_end_matches('/').to_string();
+                    save = true;
+                }
+            });
+            field_label(ui, tr("API key"));
+            inset(ui, |ui| {
+                if let Some(v) = widgets::secret_field_named(ui, ui.scope_id().with("agent-key"), &p.api_key, width, tr("API key")) {
+                    p.api_key = v.trim().to_string();
+                    save = true;
+                }
+            });
+        }
+        field_label(ui, tr("Model"));
+        inset(ui, |ui| {
+            let options = p.models.clone();
+            if let Some(v) = widgets::combo_field(ui, ui.scope_id().with("agent-model"), &p.model, width, &options) {
+                p.model = v.trim().to_string();
+                save = true;
+            }
+        });
+        inset(ui, |ui| {
+            if ui.small_button(tr("Refresh the model list")).clicked() {
+                *action = Some(Action::FetchModels);
+            }
+        });
+        if !p.kind.is_cli() {
+            field_label(ui, tr("Reasoning"));
+            inset(ui, |ui| {
+                let current = tr(p.reasoning.label()).to_string();
+                let choices: Vec<String> = Reasoning::CHOICES.iter().map(|r| tr(r.label()).to_string()).collect();
+                if let Some(v) = widgets::combo_field(ui, ui.scope_id().with("agent-reasoning"), &current, width, &choices) {
+                    p.reasoning = Reasoning::CHOICES.iter().copied().find(|r| tr(r.label()) == v).unwrap_or_default();
+                    save = true;
+                }
+            });
+            inset(ui, |ui| {
+                if ui.checkbox(&mut p.vision, tr("The model reads images")).changed() {
+                    save = true;
+                }
+            });
+            field_label(ui, tr("Price per million tokens (for the cost estimate)"));
+            inset(ui, |ui| {
+                let w = ((width - 8.0) / 2.0).max(40.0);
+                let input = fmt_price(p.price_in);
+                let output = fmt_price(p.price_out);
+                if let Some(v) = widgets::text_field(ui, ui.scope_id().with("agent-price-in"), &input, w, tr("In $/1M")) {
+                    p.price_in = v.trim().parse::<f64>().unwrap_or(0.0).max(0.0);
+                    save = true;
+                }
+                if let Some(v) = widgets::text_field(ui, ui.scope_id().with("agent-price-out"), &output, w, tr("Out $/1M")) {
+                    p.price_out = v.trim().parse::<f64>().unwrap_or(0.0).max(0.0);
+                    save = true;
+                }
+            });
+        }
+        inset(ui, |ui| {
+            if ui.checkbox(&mut self.agents.review, tr("Look at the canvas after each change")).changed() {
+                save = true;
+            }
+        });
+        if save {
+            self.push_provider();
+        }
+    }
+}
+
+// ---- Pieces --------------------------------------------------------------------------------
+
+/// Lay `add` out between the panel's side margins.
+fn inset<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let w = (ui.available_width() - PAD * 2.0 + 4.0).max(40.0);
+    ui.horizontal(|ui| {
+        ui.add_space(PAD - 4.0);
+        ui.vertical(|ui| {
+            ui.set_width(w);
+            add(ui)
+        })
+        .inner
+    })
+    .inner
+}
+
+fn heading(ui: &mut Ui, t: &Tokens, title: &str, sub: &str) {
+    inset(ui, |ui| {
+        ui.label(RichText::new(title).font(semibold(15.0)).color(t.text));
+        ui.add_space(2.0);
+        ui.label(RichText::new(sub).font(regular(11.0)).color(t.text_secondary));
+    });
+    ui.add_space(12.0);
+}
+
+fn section(ui: &mut Ui, t: &Tokens, title: &str) {
+    inset(ui, |ui| {
+        ui.label(RichText::new(title).font(semibold(11.5)).color(t.text));
+    });
+    ui.add_space(2.0);
+}
+
+fn caption(ui: &mut Ui, t: &Tokens, text: &str) {
+    inset(ui, |ui| {
+        ui.label(RichText::new(text).font(regular(10.0)).color(t.text_tertiary));
+    });
+    ui.add_space(6.0);
+}
+
+/// A bordered card; with `clickable`, `true` when it was clicked. A card holding its own buttons
+/// is not clickable: its hit area would sit above them.
+fn card(ui: &mut Ui, t: &Tokens, name: &str, clickable: bool, add: impl FnOnce(&mut Ui)) -> bool {
+    let clicked = inset(ui, |ui| {
+        let r = egui::Frame::NONE
+            .fill(t.panel)
+            .stroke(Stroke::new(1.0, t.border))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                add(ui);
+            });
+        if !clickable {
+            return false;
+        }
+        let resp = ui.interact(r.response.rect, ui.scope_id().with(("card", name)), Sense::click());
+        a11y::named_button(&resp, name);
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        resp.clicked()
+    });
+    ui.add_space(6.0);
+    clicked
+}
+
+/// A command to type in a terminal, with a Copy button.
+fn command_hint(ui: &mut Ui, t: &Tokens, text: &str, command: &str) {
+    ui.add_space(6.0);
+    ui.label(RichText::new(text).font(regular(10.0)).color(t.text_secondary));
+    ui.horizontal(|ui| {
+        egui::Frame::NONE.fill(t.field).corner_radius(CornerRadius::same(4)).inner_margin(Margin::symmetric(6, 3)).show(ui, |ui| {
+            let shown = widgets::elide_font(ui, command, (ui.available_width() - 60.0).max(40.0), egui::FontId::monospace(10.0));
+            ui.label(RichText::new(shown).font(egui::FontId::monospace(10.0)).color(t.text));
+        });
+        if ui.small_button(tr("Copy")).on_hover_text(command).clicked() {
+            ui.ctx().copy_text(command.to_string());
+        }
+    });
+}
+
+fn primary_button(ui: &mut Ui, t: &Tokens, label: &str) -> bool {
+    let resp =
+        ui.add(egui::Button::new(RichText::new(label).font(semibold(10.5)).color(t.accent_on)).fill(t.accent).corner_radius(CornerRadius::same(6)));
+    a11y::named_button(&resp, label);
+    resp.clicked()
+}
+
+/// A small rounded button in the composer's footer; `on` draws it highlighted.
+fn pill(ui: &mut Ui, t: &Tokens, label: &str, on: bool) -> egui::Response {
+    let font = regular(10.5);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, if on { t.accent_text } else { t.text_secondary });
+    let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 14.0, 22.0), Sense::click());
+    let fill = if on {
+        t.selected_row
+    } else if resp.hovered() {
+        t.hover
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(11), fill);
+    ui.painter().galley(pos2(rect.min.x + 7.0, rect.center().y - galley.size().y / 2.0), galley, t.text);
+    resp
+}
+
+/// The round Send (or Stop) button.
+fn send_button(ui: &mut Ui, t: &Tokens, running: bool, enabled: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), if enabled { Sense::click() } else { Sense::hover() });
+    let fill = if !enabled {
+        t.border
+    } else if resp.hovered() {
+        t.accent_hover
+    } else {
+        t.accent
+    };
+    ui.painter().circle_filled(rect.center(), 13.0, fill);
+    if running {
+        ui.painter().rect_filled(egui::Rect::from_center_size(rect.center(), vec2(8.0, 8.0)), CornerRadius::same(1), t.accent_on);
+    } else {
+        icons::paint(ui.painter(), egui::Rect::from_center_size(rect.center(), vec2(14.0, 14.0)), icons::Icon::ChevronUp, t.accent_on);
+    }
+    let name = if running { tr("Stop") } else { tr("Send") };
+    a11y::named_button(&resp, name);
+    if !enabled {
+        a11y::disabled(&resp);
+    }
+    resp.on_hover_text(name).clicked()
+}
+
+fn check_mark(on: bool, label: &str) -> String {
+    if on { format!("✓ {label}") } else { format!("   {label}") }
+}
+
+fn user_bubble(ui: &mut Ui, t: &Tokens, text: &str) {
+    inset(ui, |ui| {
+        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+            let max = ui.available_width() * 0.85;
+            egui::Frame::NONE.fill(t.selected_row).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(10, 7)).show(ui, |ui| {
+                ui.set_max_width(max);
+                // The bubble sits on the right; its text reads from the left.
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    ui.add(egui::Label::new(RichText::new(text).font(regular(12.0)).color(t.text)).wrap().selectable(true));
+                });
+            });
+        });
+    });
+    ui.add_space(10.0);
+}
+
+/// The agent's answer, with the little Markdown models write (headings, lists, bold) made plain.
+fn assistant_text(ui: &mut Ui, t: &Tokens, text: &str) {
+    inset(ui, |ui| {
+        for line in text.trim().lines() {
+            let trimmed = line.trim_start();
+            if trimmed.is_empty() {
+                ui.add_space(5.0);
+                continue;
+            }
+            let (font, body, bullet) = if let Some(h) = trimmed.strip_prefix("### ").or(trimmed.strip_prefix("## ")).or(trimmed.strip_prefix("# ")) {
+                (semibold(12.5), h, false)
+            } else if let Some(b) = trimmed.strip_prefix("- ").or(trimmed.strip_prefix("* ")) {
+                (regular(12.0), b, true)
+            } else {
+                (regular(12.0), trimmed, false)
+            };
+            let body = body.replace("**", "").replace('`', "");
+            if bullet {
+                ui.horizontal_top(|ui| {
+                    ui.label(RichText::new("•").font(font.clone()).color(t.text_secondary));
+                    ui.add(egui::Label::new(RichText::new(body).font(font).color(t.text)).wrap().selectable(true));
+                });
+            } else {
+                ui.add(egui::Label::new(RichText::new(body).font(font).color(t.text)).wrap().selectable(true));
+            }
+        }
+    });
+    ui.add_space(10.0);
+}
+
+/// A run of tool calls as one line ("5 steps"), opened to show each.
+fn tool_group(ui: &mut Ui, t: &Tokens, start: usize, tools: &[Entry]) {
+    let running = tools.iter().any(|e| matches!(e, Entry::Tool { state: ToolState::Running, .. }));
+    let failed = tools.iter().filter(|e| matches!(e, Entry::Tool { state: ToolState::Failed, .. })).count();
+    let id = ui.scope_id().with(("agent-tools", start));
+    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    inset(ui, |ui| {
+        let summary = if running {
+            match tools.iter().rev().find_map(|e| match e {
+                Entry::Tool { title, state: ToolState::Running, .. } => Some(title.as_str()),
+                _ => None,
+            }) {
+                Some(title) => trf("Running {tool}", &[("tool", &title)]),
+                None => tr("Working…").to_string(),
+            }
+        } else if failed > 0 {
+            trf("{count} steps, {failed} failed", &[("count", &tools.len()), ("failed", &failed)])
+        } else if tools.len() == 1 {
+            tr("1 step").to_string()
+        } else {
+            trf("{count} steps", &[("count", &tools.len())])
+        };
+        let (color, mark) = if running {
+            (t.text_secondary, "")
+        } else if failed > 0 {
+            (t.warning, "!")
+        } else {
+            (t.success, "✓")
+        };
+        let w = ui.available_width();
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
+        if resp.hovered() {
+            ui.painter().rect_filled(rect, CornerRadius::same(6), t.hover);
+        }
+        let mut x = rect.min.x + 6.0;
+        if running {
+            let sr = egui::Rect::from_center_size(pos2(x + 6.0, rect.center().y), vec2(12.0, 12.0));
+            egui::Spinner::new().size(12.0).paint_at(ui, sr);
+        } else {
+            ui.painter().text(pos2(x + 6.0, rect.center().y), egui::Align2::CENTER_CENTER, mark, semibold(11.0), color);
+        }
+        x += 18.0;
+        let shown = widgets::elide_font(ui, &summary, w - 44.0, regular(11.0));
+        ui.painter().text(pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, shown, regular(11.0), t.text_secondary);
+        let chev = egui::Rect::from_center_size(pos2(rect.max.x - 12.0, rect.center().y), vec2(12.0, 12.0));
+        icons::paint(ui.painter(), chev, if open { icons::Icon::ChevronUp } else { icons::Icon::Chevron }, t.icon_secondary);
+        a11y::disclosure(&resp, &summary, open);
+        if resp.clicked() {
+            open = !open;
+            ui.data_mut(|d| d.insert_temp(id, open));
+        }
+        if open {
+            for e in tools {
+                let Entry::Tool { title, summary, state } = e else { continue };
+                let (c, m) = match state {
+                    ToolState::Running => (t.text_secondary, "…"),
+                    ToolState::Ok => (t.success, "✓"),
+                    ToolState::Failed => (t.danger, "!"),
+                };
+                ui.horizontal_top(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(m).font(semibold(10.0)).color(c));
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(title.as_str()).font(egui::FontId::monospace(10.0)).color(t.text));
+                        if !summary.is_empty() {
+                            let shown: String = summary.chars().take(160).collect();
+                            ui.add(egui::Label::new(RichText::new(shown).font(regular(10.0)).color(t.text_tertiary)).wrap());
+                        }
+                    });
+                });
+            }
+        }
+    });
+    ui.add_space(8.0);
+}
+
+fn note(ui: &mut Ui, t: &Tokens, text: &str) {
+    inset(ui, |ui| {
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new(text).font(regular(10.5)).color(t.text_tertiary));
+        });
+    });
+    ui.add_space(8.0);
+}
+
+/// A failed turn; `true` when the person asked to check the connection.
+/// A failed turn: `Some(true)` to try it again, `Some(false)` to check the connection.
+fn error_card(ui: &mut Ui, t: &Tokens, text: &str, can_retry: bool) -> Option<bool> {
+    let mut picked = None;
+    inset(ui, |ui| {
+        egui::Frame::NONE
+            .fill(t.danger.gamma_multiply(0.08))
+            .stroke(Stroke::new(1.0, t.danger.gamma_multiply(0.5)))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(tr("Something went wrong")).font(semibold(11.0)).color(t.danger));
+                ui.add(egui::Label::new(RichText::new(text).font(regular(10.5)).color(t.text)).wrap().selectable(true));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if can_retry && ui.small_button(tr("Try again")).clicked() {
+                        picked = Some(true);
+                    }
+                    if ui.small_button(tr("Check the connection")).clicked() {
+                        picked = Some(false);
+                    }
+                });
+            });
+    });
+    ui.add_space(8.0);
+    picked
+}
+
+/// A 24 px icon button's response (for one that opens a menu).
+fn icon_response(ui: &mut Ui, icon: icons::Icon, name: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+    let t = Tokens::get(ui.ctx());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(5), t.hover);
+    }
+    icons::paint(ui.painter(), crate::widgets::icon_glyph_rect(rect), icon, t.icon);
+    a11y::menu_button(&resp, name, a11y::menu_open(&resp));
+    resp.on_hover_text(name)
+}
+
+/// A small text button in the secondary colour (Copy, Edit).
+fn quiet_button(ui: &mut Ui, t: &Tokens, label: &str, hint: &str) -> bool {
+    let resp = ui.add(egui::Button::new(RichText::new(label).font(regular(10.0)).color(t.text_tertiary)).small().frame(false));
+    a11y::named_button(&resp, label);
+    resp.on_hover_text(hint).clicked()
+}
+
+/// A tiny × button; `true` when clicked.
+fn small_x(ui: &mut Ui, t: &Tokens, name: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().circle_filled(rect.center(), 7.0, t.hover);
+    }
+    icons::paint(ui.painter(), rect.shrink(2.0), icons::Icon::Close, if resp.hovered() { t.text } else { t.icon_secondary });
+    a11y::named_button(&resp, name);
+    resp.on_hover_text(name).clicked()
+}
+
+enum ChipClick {
+    None,
+    Body,
+    Remove,
+}
+
+/// A layer's chip: its icon and name; the × (when `removable`) takes it off the request.
+fn layer_chip(ui: &mut Ui, t: &Tokens, name: &str, icon: icons::Icon, removable: bool) -> ChipClick {
+    let font = regular(10.5);
+    let shown = widgets::elide_font(ui, name, 120.0, font.clone());
+    let galley = ui.painter().layout_no_wrap(shown, font, t.text);
+    let w = 6.0 + 12.0 + 4.0 + galley.size().x + if removable { 20.0 } else { 8.0 };
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 22.0), Sense::click());
+    let fill = if resp.hovered() { t.hover } else { t.panel };
+    ui.painter().rect(rect, CornerRadius::same(6), fill, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+    icons::paint(ui.painter(), egui::Rect::from_center_size(pos2(rect.min.x + 12.0, rect.center().y), vec2(12.0, 12.0)), icon, t.icon_secondary);
+    ui.painter().galley(pos2(rect.min.x + 22.0, rect.center().y - galley.size().y / 2.0), galley, t.text);
+    a11y::named_button(&resp, &trf("Layer {name}: select it", &[("name", &name)]));
+    let mut out = if resp.on_hover_text(tr("Select this layer on the canvas")).clicked() { ChipClick::Body } else { ChipClick::None };
+    if removable {
+        let xr = egui::Rect::from_center_size(pos2(rect.max.x - 10.0, rect.center().y), vec2(14.0, 14.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(xr));
+        if small_x(&mut child, t, &trf("Leave {name} out of the request", &[("name", &name)])) {
+            out = ChipClick::Remove;
+        }
+    }
+    out
+}
+
+/// An attached image: a thumbnail and its name; `true` when its × was clicked.
+fn image_chip(ui: &mut Ui, t: &Tokens, img: &Attachment) -> bool {
+    let font = regular(10.5);
+    let shown = widgets::elide_font(ui, &img.name, 100.0, font.clone());
+    let galley = ui.painter().layout_no_wrap(shown, font, t.text);
+    let w = 4.0 + 16.0 + 4.0 + galley.size().x + 20.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 22.0), Sense::hover());
+    ui.painter().rect(rect, CornerRadius::same(6), t.panel, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+    let tr_ = egui::Rect::from_center_size(pos2(rect.min.x + 12.0, rect.center().y), vec2(16.0, 16.0));
+    match &img.thumb {
+        Some(tex) => {
+            ui.painter().image(tex.id(), tr_, egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), egui::Color32::WHITE);
+        }
+        None => icons::paint(ui.painter(), tr_, icons::Icon::Image, t.icon_secondary),
+    }
+    ui.painter().galley(pos2(rect.min.x + 24.0, rect.center().y - galley.size().y / 2.0), galley, t.text);
+    a11y::image(&resp, &trf("Attached image {name}", &[("name", &img.name)]));
+    let xr = egui::Rect::from_center_size(pos2(rect.max.x - 10.0, rect.center().y), vec2(14.0, 14.0));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(xr));
+    small_x(&mut child, t, &trf("Remove image {name}", &[("name", &img.name)]))
+}
+
+/// An image a past request carried: its name, not clickable.
+fn image_name_chip(ui: &mut Ui, t: &Tokens, name: &str) {
+    let font = regular(10.5);
+    let shown = widgets::elide_font(ui, name, 120.0, font.clone());
+    let galley = ui.painter().layout_no_wrap(shown, font, t.text_secondary);
+    let (rect, resp) = ui.allocate_exact_size(vec2(26.0 + galley.size().x, 22.0), Sense::hover());
+    ui.painter().rect(rect, CornerRadius::same(6), t.panel, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+    icons::paint(
+        ui.painter(),
+        egui::Rect::from_center_size(pos2(rect.min.x + 12.0, rect.center().y), vec2(12.0, 12.0)),
+        icons::Icon::Image,
+        t.icon_secondary,
+    );
+    ui.painter().galley(pos2(rect.min.x + 22.0, rect.center().y - galley.size().y / 2.0), galley, t.text_secondary);
+    a11y::label(&resp, &trf("Attached image {name}", &[("name", &name)]));
+}
+
+/// What a request carried, above its bubble; the layer clicked, if any.
+fn refs_row(ui: &mut Ui, t: &Tokens, layers: &[LayerRef], images: &[String]) -> Option<u64> {
+    let mut clicked = None;
+    inset(ui, |ui| {
+        ui.with_layout(Layout::right_to_left(Align::Min).with_main_wrap(true), |ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+            for img in images.iter().rev() {
+                image_name_chip(ui, t, img);
+            }
+            for l in layers.iter().rev() {
+                if let ChipClick::Body = layer_chip(ui, t, &l.name, icons::Icon::Frame, false) {
+                    clicked = Some(l.id);
+                }
+            }
+        });
+    });
+    ui.add_space(4.0);
+    clicked
+}
+
+fn approval_ui(ui: &mut Ui, t: &Tokens, index: usize, approval: &Approval, action: &mut Option<Action>) {
+    inset(ui, |ui| {
+        egui::Frame::NONE.fill(t.panel).stroke(Stroke::new(1.0, t.warning)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(10)).show(
+            ui,
+            |ui| {
+                ui.set_width(ui.available_width());
+                let title = trf("The agent wants to: {reason}", &[("reason", &tr(&approval.reason))]);
+                let resp = ui.add(egui::Label::new(RichText::new(&title).font(semibold(11.0)).color(t.text)).wrap());
+                a11y::status(&resp, &title, &approval.name);
+                let detail = approval_detail(&approval.args);
+                let detail = if detail.is_empty() { approval.name.clone() } else { detail };
+                ui.label(RichText::new(detail).font(egui::FontId::monospace(10.0)).color(t.text_secondary));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if primary_button(ui, t, tr("Allow")) {
+                        *action = Some(Action::Allow(index));
+                    }
+                    if ui.button(RichText::new(tr("Deny")).font(regular(10.5))).clicked() {
+                        *action = Some(Action::Deny(index));
+                    }
+                });
+            },
+        );
+    });
+    ui.add_space(8.0);
+}
+
+/// The conversation as saved beside the document.
+#[derive(Serialize, Deserialize)]
+struct EntriesFile {
+    version: u32,
+    entries: Vec<Entry>,
+}
+
+/// What one request asks for when it builds more than one version.
+pub(crate) fn variant_instruction(variants: u8) -> String {
+    format!(
+        "\n\nBuild {variants} versions of this design side by side: the first exactly as asked, then {} \
+alternatives with a different layout or visual direction but the same brief. Give each its own \
+frame on the page, 96 px apart, and name them after the design with a number.",
+        variants.saturating_sub(1)
+    )
+}
+
+fn fmt_price(v: f64) -> String {
+    if v > 0.0 { format!("{v}") } else { String::new() }
+}
+
+/// What an endpoint's refusal means for the person connecting.
+pub(crate) fn friendly_error(e: &str) -> String {
+    let lower = e.to_ascii_lowercase();
+    if lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("unauthorized")
+        || lower.contains("invalid api key")
+        || lower.contains("invalid x-api-key")
+    {
+        tr("The provider refused this key. Check that it is copied whole and still active.").to_string()
+    } else if lower.contains("connection refused") || lower.contains("connect") && lower.contains("refused") {
+        tr("Nothing answered at this address. Is the local model server running?").to_string()
+    } else if lower.contains("dns") || lower.contains("resolve") || lower.contains("timed out") || lower.contains("timeout") {
+        tr("Can't reach the provider. Check the internet connection and try again.").to_string()
+    } else {
+        e.to_string()
+    }
+}
+
+/// The document the panel's conversation belongs to: its path, or its name while unsaved.
+fn document_key(app: &FigApp) -> Option<String> {
+    let ds = app.session.ds().ok()?;
+    let raw = match &ds.path {
+        Some(path) => path.clone(),
+        None => format!("untitled:{}", ds.doc.name),
+    };
+    Some(slug(&raw))
+}
+
+/// A file-name-safe slug of `raw` with a hash of the whole string, so two files never share a
+/// chat by accident.
+pub(crate) fn slug(raw: &str) -> String {
+    let mut out = String::new();
+    for c in raw.chars() {
+        if out.len() >= 48 {
+            break;
+        }
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let out = out.trim_matches('-').to_string();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in raw.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{out}-{hash:016x}")
+}
+
+/// What the permission card names: the path or command the tool would use.
+pub(crate) fn approval_detail(args: &Value) -> String {
+    for key in ["path", "command"] {
+        if let Some(v) = args.get(key).filter(|v| !v.is_null()) {
+            let text = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+            return format!("{key}: {text}");
+        }
+    }
+    String::new()
+}
+
+/// A 24 px icon button.
+fn icon_button(ui: &mut Ui, icon: icons::Icon, name: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+    let t = Tokens::get(ui.ctx());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(5), t.hover);
+    }
+    icons::paint(ui.painter(), crate::widgets::icon_glyph_rect(rect), icon, t.icon);
+    crate::a11y::button(&resp, name);
+    resp.on_hover_text(name).clicked()
+}
+
+/// The Agent tab, filling the left panel.
+pub fn panel(app: &mut FigApp, ui: &mut Ui) {
+    let path = app.services.agent_config_path();
+    app.chat.ensure_loaded(path);
+    app.chat.sync_document(document_key(app));
+    app.chat.pump();
+    let was_running = app.chat.running;
+    let events: Vec<ChatEvent> = app.chat.worker.as_ref().map(|w| w.events.try_iter().collect()).unwrap_or_default();
+    for e in events {
+        app.chat.apply(e);
+    }
+    app.chat.finish_turn(&app.session);
+    let ctx = ui.ctx().clone();
+    if was_running && !app.chat.running {
+        app.chat.save_entries();
+        // The next queued request goes once this one is over (not after a failure: the person
+        // may want to fix the connection first).
+        let failed = matches!(app.chat.entries.last(), Some(Entry::Error(_)));
+        if !failed && !app.chat.queue.is_empty() {
+            app.chat.draft = app.chat.queue.remove(0);
+            send(app, &ctx);
+        }
+    }
+    refresh_selection(app);
+    take_dropped_images(app, &ctx, ui.max_rect());
+    if app.chat.composer_focused && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)) || is_paste_key(e))) {
+        // Pasting into the composer attaches an image on the clipboard; text pastes as text.
+        paste_image(app, &ctx, true);
+    }
+
+    // A worker whose thread ended (a panic included) must not leave the panel "working" forever.
+    if app.chat.worker.as_ref().is_some_and(|w| !w.alive()) {
+        if app.chat.running {
+            app.chat.note(tr("The agent stopped unexpectedly."));
+            app.chat.running = false;
+        }
+        app.chat.worker = None;
+        app.chat.bridge = None;
+    }
+    let action = if app.chat.settings_open { app.chat.settings_ui(ui) } else { app.chat.ui(ui) };
+
+    match action {
+        Some(Action::Send) => send(app, &ctx),
+        Some(Action::SendText(text)) => {
+            app.chat.draft = text;
+            send(app, &ctx);
+        }
+        Some(Action::Stop) => app.chat.stop_all(),
+        Some(Action::Undo) => {
+            let steps = app.chat.turn_steps.min(20);
+            for _ in 0..steps {
+                app.run("edit.undo", json!({}));
+            }
+            app.chat.turn_steps = 0;
+            app.chat.note(tr("Undid this turn's changes."));
+        }
+        Some(Action::NewChat) => {
+            app.chat.stop_all();
+            app.chat.new_conversation();
+            app.chat.error = None;
+            app.chat.focus_composer = true;
+        }
+        Some(Action::SelectLayer(id)) => {
+            app.run("select.set", json!({"ids": [id]}));
+        }
+        Some(Action::Exclude(id)) => app.chat.excluded.push(id),
+        Some(Action::RemoveImage(i)) if i < app.chat.images.len() => {
+            app.chat.images.remove(i);
+        }
+        Some(Action::PasteImage) => paste_image(app, &ctx, false),
+        Some(Action::AttachRender) => attach_render(app, &ctx),
+        Some(Action::CopyText(text)) => ctx.copy_text(text),
+        Some(Action::EditLast) => {
+            if let Some(text) = app.chat.entries.iter().rev().find_map(|e| if let Entry::User(t) = e { Some(t.clone()) } else { None }) {
+                app.chat.draft = text;
+                app.chat.focus_composer = true;
+            }
+        }
+        Some(Action::Retry) => {
+            if let Some(text) = app.chat.entries.iter().rev().find_map(|e| if let Entry::User(t) = e { Some(t.clone()) } else { None }) {
+                app.chat.draft = text;
+                send(app, &ctx);
+            }
+        }
+        Some(Action::Unqueue(i)) if i < app.chat.queue.len() => {
+            app.chat.queue.remove(i);
+        }
+        Some(Action::OpenChat(key)) => {
+            if !app.chat.running {
+                app.chat.switch_conversation(key);
+            }
+        }
+        Some(Action::DeleteChat(key)) => {
+            if !app.chat.running {
+                app.chat.delete_conversation(&key);
+            }
+        }
+        Some(Action::OpenSettings) => {
+            app.chat.settings_open = true;
+            app.chat.refresh_cli(&ctx);
+        }
+        Some(Action::FetchModels) => app.chat.fetch_models(&ctx),
+        Some(Action::CloseSettings) => {
+            app.chat.settings_open = false;
+            app.chat.key_card = None;
+            app.chat.error = None;
+            app.chat.focus_composer = true;
+        }
+        Some(Action::ToggleAuto) => {
+            let auto = app.chat.auto;
+            app.chat.set_auto(!auto);
+        }
+        Some(Action::CycleVariants) => {
+            app.chat.agents.variants = match app.chat.agents.variants.clamp(1, 3) {
+                1 => 2,
+                2 => 3,
+                _ => 1,
+            };
+            app.chat.save();
+        }
+        Some(Action::Allow(i)) => {
+            if let Some(a) = app.chat.approvals.get(i) {
+                let _ = a.reply.send(true);
+            }
+            app.chat.approvals.clear();
+        }
+        Some(Action::Deny(i)) => {
+            if let Some(a) = app.chat.approvals.get(i) {
+                let _ = a.reply.send(false);
+            }
+            app.chat.approvals.clear();
+        }
+        Some(Action::RefreshCli) => {
+            app.chat.cli.clear();
+            app.chat.refresh_cli(&ctx);
+        }
+        Some(Action::ConnectCli(kind)) => {
+            if let Some(preset) = SUBSCRIPTIONS.iter().find(|s| s.kind == kind) {
+                let mut provider = Provider::from_cli(preset);
+                // A subscription connected before keeps the model chosen for it.
+                if let Some(old) = app.chat.agents.providers.iter().find(|p| p.kind == kind) {
+                    provider.model = old.model.clone();
+                    if !old.models.is_empty() {
+                        provider.models = old.models.clone();
+                    }
+                }
+                app.chat.connect(provider);
+                if kind == ApiKind::OpenCode {
+                    app.chat.fetch_models(&ctx);
+                }
+                app.chat.settings_open = false;
+                app.chat.focus_composer = true;
+            }
+        }
+        Some(Action::ConnectKey(i)) => app.chat.try_key(i, &ctx),
+        Some(Action::Use(i)) if i < app.chat.agents.providers.len() => {
+            app.chat.agents.active = i;
+            app.chat.push_provider();
+        }
+        Some(Action::UseModel(m)) => {
+            if let Some(p) = app.chat.agents.active_mut() {
+                p.model = m;
+            }
+            app.chat.push_provider();
+        }
+        Some(Action::Remove(i)) if i < app.chat.agents.providers.len() => {
+            app.chat.agents.providers.remove(i);
+            let len = app.chat.agents.providers.len();
+            if app.chat.agents.active >= len {
+                app.chat.agents.active = len.saturating_sub(1);
+            }
+            app.chat.push_provider();
+        }
+        Some(Action::Use(_) | Action::Remove(_) | Action::RemoveImage(_) | Action::Unqueue(_)) | None => {}
+    }
+}
+
+fn send(app: &mut FigApp, ctx: &egui::Context) {
+    let text = app.chat.draft.trim().to_string();
+    if text.is_empty() {
+        return;
+    }
+    if app.chat.running {
+        // Typed while the agent works: it goes when the turn is over.
+        app.chat.queue.push(text);
+        app.chat.draft.clear();
+        return;
+    }
+    if app.chat.worker.is_none() && !app.chat.start_worker(ctx) {
+        return;
+    }
+    let layers: Vec<LayerRef> = app.chat.selection.iter().map(|(l, _)| l.clone()).filter(|l| !app.chat.excluded.contains(&l.id)).collect();
+    let context = selection_context(app, &layers);
+    let attachments = std::mem::take(&mut app.chat.images);
+    let image_names: Vec<String> = attachments.iter().map(|a| a.name.clone()).collect();
+    let images: Vec<figcraft_agent::neutral::Image> = attachments.into_iter().map(|a| a.image).collect();
+    app.chat.draft.clear();
+    app.chat.error = None;
+    if !layers.is_empty() || !image_names.is_empty() {
+        app.chat.entries.push(Entry::Refs { layers, images: image_names });
+    }
+    app.chat.entries.push(Entry::User(text.clone()));
+    app.chat.entries.push(Entry::Assistant(String::new()));
+    app.chat.running = true;
+    app.chat.turn_steps = 0;
+    app.chat.turn_mark = app.session.ds().ok().map(|d| d.history.undo.len());
+    app.chat.window = Some(app.windows.focused);
+    app.chat.document = app.session.ds().ok().map(|d| d.uid);
+    let variants = app.chat.agents.variants.clamp(1, 3);
+    let mut model_text = text;
+    if variants > 1 {
+        model_text.push_str(&variant_instruction(variants));
+    }
+    let sent = app.chat.worker.as_ref().map(|w| w.send_turn_with(model_text, context, images));
+    if let Some(Err(e)) = sent {
+        app.chat.entries.push(Entry::Error(e));
+        app.chat.running = false;
+    }
+}
+
+/// What the agent is told about the open document: the design context of the layers attached to
+/// the request, or of the page when none are.
+fn selection_context(app: &mut FigApp, layers: &[LayerRef]) -> Option<String> {
+    let (params, intro) = if layers.is_empty() {
+        (json!({"scope": "page", "depth": 1, "maxNodes": 30, "maxBytes": 20000}), "No layers are attached: this is the current page.".to_string())
+    } else {
+        let names: Vec<String> = layers.iter().map(|l| format!("\"{}\" (id {})", l.name, l.id)).collect();
+        let ids: Vec<u64> = layers.iter().map(|l| l.id).collect();
+        (
+            json!({"ids": ids, "depth": 1, "maxNodes": 30, "maxBytes": 20000}),
+            format!("The user attached these layers to the request: {}. Work on them unless the request says otherwise.", names.join(", ")),
+        )
+    };
+    let value = app.session.execute("inspect.designContext", &params).ok()?;
+    let text = serde_json::to_string(&value).ok()?;
+    let text = figcraft_agent::neutral::clip(&text, 24_000);
+    Some(format!(
+        "[Context from the open document. {intro} Below is their `inspect.designContext`; coordinates are page units. Use the tools to read more.]\n{text}"
+    ))
+}
+
+/// The canvas selection as the composer's chips. A new selection brings back any layer the
+/// person took off the last one.
+fn refresh_selection(app: &mut FigApp) {
+    let ids = app.session.selection();
+    let raw: Vec<u64> = ids.iter().map(|i| i.0).collect();
+    if app.chat.selection.iter().map(|(l, _)| l.id).eq(raw.iter().copied()) {
+        // Same layers: only their names may have changed.
+        if let Ok(doc) = app.session.doc() {
+            for (l, _) in &mut app.chat.selection {
+                if let Some(n) = doc.node(figcraft_doc::NodeId(l.id)) {
+                    l.name.clone_from(&n.name);
+                }
+            }
+        }
+        return;
+    }
+    app.chat.excluded.clear();
+    app.chat.selection = match app.session.doc() {
+        Ok(doc) => ids
+            .iter()
+            .filter_map(|id| doc.node(*id).map(|n| (LayerRef { id: id.0, name: n.name.clone() }, crate::panels::layers::node_icon(doc, *id))))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+}
+
+fn is_paste_key(e: &egui::Event) -> bool {
+    matches!(e, egui::Event::Key { key: egui::Key::V, pressed: true, modifiers, .. } if modifiers.command && !modifiers.shift)
+}
+
+/// Attach the clipboard's image. `quiet`: a paste of text is no error.
+fn paste_image(app: &mut FigApp, ctx: &egui::Context, quiet: bool) {
+    match app.services.clipboard_get_png() {
+        Some(bytes) => {
+            let n = app.chat.images.len() + 1;
+            app.chat.attach_png(ctx, trf("Pasted image {n}", &[("n", &n)]), &bytes);
+        }
+        None if !quiet => app.chat.error = Some(tr("The clipboard holds no image.").to_string()),
+        None => {}
+    }
+}
+
+/// Attach a render of the selected layers.
+fn attach_render(app: &mut FigApp, ctx: &egui::Context) {
+    let ids: Vec<u64> = app.chat.selection.iter().map(|(l, _)| l.id).filter(|id| !app.chat.excluded.contains(id)).collect();
+    if ids.is_empty() {
+        return;
+    }
+    let name = app.chat.selection.iter().find(|(l, _)| ids.contains(&l.id)).map(|(l, _)| l.name.clone()).unwrap_or_default();
+    let rendered = app.session.execute("file.export", &json!({"format": "png", "scale": 1.0, "ids": ids})).map_err(|e| e.to_string()).and_then(|v| {
+        use base64::Engine as _;
+        let d = v.get("data").and_then(Value::as_str).ok_or_else(|| "the export returned no image".to_string())?;
+        let d = d.split_once(',').map_or(d, |(_, b)| b);
+        base64::engine::general_purpose::STANDARD.decode(d.trim()).map_err(|e| e.to_string())
+    });
+    match rendered {
+        Ok(bytes) => app.chat.attach_png(ctx, name, &bytes),
+        Err(e) => app.chat.error = Some(trf("Can't render the selection: {error}", &[("error", &e)])),
+    }
+}
+
+/// Images dropped on the Agent panel are attached instead of placed on the canvas.
+fn take_dropped_images(app: &mut FigApp, ctx: &egui::Context, panel: egui::Rect) {
+    let over = ctx.input(|i| i.pointer.latest_pos().or(i.pointer.hover_pos())).is_some_and(|p| panel.contains(p));
+    if !over || ctx.input(|i| i.raw.dropped_files.is_empty()) {
+        return;
+    }
+    let image_ext = |p: &Path| {
+        p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif"))
+    };
+    let dropped = ctx.input_mut(|i| {
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut i.raw.dropped_files).into_iter().partition(|f| image_ext(f.path()));
+        i.raw.dropped_files = rest;
+        mine
+    });
+    for f in dropped {
+        let name = f.path().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| tr("Dropped image").to_string());
+        match f.bytes() {
+            Ok(b) => app.chat.attach_png(ctx, name, &b),
+            Err(e) => app.chat.error = Some(trf("Can't read {name}: {error}", &[("name", &name), ("error", &e)])),
+        }
+    }
+}
+
+/// Open the Agent tab with the selection attached and the composer ready; with `prompt`, send it
+/// (or queue it behind a running request). The canvas's context menu and ⌘⇧M come here.
+pub fn ask(app: &mut FigApp, prompt: Option<&str>) {
+    let ctx = app.ui_context.clone();
+    let path = app.services.agent_config_path();
+    app.chat.ensure_loaded(path);
+    app.ui.versions = Default::default();
+    app.ui.left_tab = crate::LeftTab::Agent;
+    app.ui.open_left_panel();
+    app.chat.remember_tab(true);
+    app.chat.settings_open = false;
+    app.chat.excluded.clear();
+    refresh_selection(app);
+    let Some(prompt) = prompt else { return };
+    if !app.chat.ready() {
+        app.chat.draft = prompt.to_string();
+        return;
+    }
+    app.chat.draft = prompt.to_string();
+    if let Some(ctx) = ctx {
+        app.chat.sync_document(document_key(app));
+        send(app, &ctx);
+    }
+}
+
+/// Requests the canvas's context menu offers for the selection.
+const QUICK_ASKS: &[&str] = &[
+    crate::i18n::tr_noop("Tidy up the spacing and alignment"),
+    crate::i18n::tr_noop("Turn this into a component with variants"),
+    crate::i18n::tr_noop("Make three variations of this"),
+    crate::i18n::tr_noop("Check contrast and accessibility, then fix what fails"),
+];
+
+/// The context menu's Agent entries for a selection; `true` when one was picked.
+pub(crate) fn context_menu(app: &mut FigApp, ui: &mut Ui, t: &Tokens) -> bool {
+    let mut picked: Option<Option<&str>> = None;
+    let key = if cfg!(target_os = "macos") { "⌘⇧M" } else { "Ctrl+Shift+M" };
+    if crate::menus::item(ui, tr("Ask agent…"), key, true, false, t) {
+        picked = Some(None);
+    }
+    let quick = crate::menus::submenu(ui, "agent-quick", tr("Agent quick actions"), t, |ui| {
+        let mut out = None;
+        for q in QUICK_ASKS {
+            if crate::menus::item(ui, tr(q), "", true, false, t) {
+                out = Some(tr(q));
+            }
+        }
+        out
+    });
+    if let Some(q) = quick {
+        picked = Some(Some(q));
+    }
+    crate::menus::separator(ui);
+    match picked {
+        Some(prompt) => {
+            let prompt = prompt.map(str::to_string);
+            ask(app, prompt.as_deref());
+            true
+        }
+        None => false,
+    }
+}
+
+/// ⌘⇧M (Ctrl+Shift+M): open the Agent tab with the selection attached.
+pub fn shortcut(app: &mut FigApp, ctx: &egui::Context) {
+    let pressed =
+        ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::M)));
+    if pressed {
+        ask(app, None);
+    }
+}

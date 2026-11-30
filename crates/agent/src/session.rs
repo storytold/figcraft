@@ -1,0 +1,647 @@
+//! The agent loop: send the conversation, stream the answer, run the tools the model asks for on
+//! the open window, feed the results back, and repeat until it stops asking for tools.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::mpsc::Sender;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::config::{ApiKind, Permission, Provider};
+use crate::http::Http;
+use crate::neutral::{Block, Message, Role};
+use crate::{Invocation, Step, Usage};
+
+/// How many model steps one request may take before the loop stops (each step may run tools).
+const MAX_STEPS: usize = 60;
+/// Characters of conversation kept before the oldest tool output is shortened, per the model's
+/// context window (about three characters a token, with room for the answer).
+const CHARS_PER_TOKEN: usize = 3;
+/// Tool output longer than this is clipped before the model sees it.
+const TOOL_TEXT_MAX: usize = 60_000;
+/// The name every command runs as in the app (its avatar, its comment signature).
+pub const AGENT_NAME: &str = "FigCraft Agent";
+/// What the agent is told when it is handed the canvas to check its own work.
+const REVIEW_PROMPT: &str = "Automatic self-review: the canvas after your changes is attached. \
+Compare it with what the user asked for. Fix anything wrong with the tools (overlap, clipping, \
+spacing, hierarchy, contrast, text that does not fit). If it looks right, reply to the user in one \
+or two sentences; do not take another screenshot for review.
+";
+
+/// What the worker tells the panel while a request runs.
+pub enum ChatEvent {
+    /// Streamed answer text.
+    Text(String),
+    /// A tool call started.
+    ToolStart { id: String, name: String, args: Value },
+    /// A tool call finished (`text` is a short summary for the card).
+    ToolEnd { id: String, name: String, ok: bool, title: String, text: String },
+    /// The agent wants to do something outside the canvas; `reply` takes the person's answer.
+    Permission { id: String, name: String, args: Value, reason: String, reply: Sender<bool> },
+    /// Tokens used so far.
+    Usage(Usage),
+    /// The request failed (network, provider, a bad answer).
+    Error(String),
+    /// The request is over. `stopped`: the person pressed Stop.
+    Done { stopped: bool },
+}
+
+/// An agent bound to one window, with the conversation it has had so far.
+pub struct Agent {
+    pub provider: Provider,
+    pub messages: Vec<Message>,
+    http: Http,
+    backend: crate::bridge::Remote,
+    system: String,
+    tools: Vec<Value>,
+    session: String,
+    usage: Usage,
+    /// 0: ask before file and network tools, 1: auto. Shared with the panel's toggle, so changing
+    /// it mid-request applies to the next tool call.
+    pub permission: Arc<AtomicU8>,
+    /// Whether a turn that changed the canvas ends with the agent looking at it once.
+    pub review: Arc<AtomicBool>,
+    did_edit: bool,
+    reviewed: bool,
+    /// The panel's event stream, for tool calls a command-line agent makes over MCP (they arrive
+    /// on another thread, outside [`run_turn`](Self::run_turn)'s `out`).
+    pub sink: Option<Arc<dyn Fn(ChatEvent) + Send + Sync>>,
+    /// Where a command-line agent runs (beside the saved chats); a temporary folder without one.
+    pub workdir: Option<PathBuf>,
+    /// The command-line agent's conversation to resume, and which program it belongs to.
+    cli_session: Option<(ApiKind, String)>,
+    /// FigCraft's tools served to a command-line agent, started on its first turn.
+    endpoint: Option<crate::mcp_http::Endpoint>,
+}
+
+impl Agent {
+    pub fn new(provider: Provider, backend: crate::bridge::Remote) -> Self {
+        let tools = figcraft_mcp::tool_definitions();
+        let session = format!("figcraft-{}", now_id());
+        Self {
+            provider,
+            messages: Vec::new(),
+            http: Http::new(),
+            backend,
+            system: system_prompt(),
+            tools,
+            session,
+            usage: Usage::default(),
+            permission: Arc::new(AtomicU8::new(0)),
+            review: Arc::new(AtomicBool::new(true)),
+            did_edit: false,
+            reviewed: false,
+            sink: None,
+            workdir: None,
+            cli_session: None,
+            endpoint: None,
+        }
+    }
+
+    /// Switch the model or the connection. A command-line agent's conversation lives in that
+    /// program, so moving to another one starts a new conversation there.
+    pub fn set_provider(&mut self, provider: Provider) {
+        if self.cli_session.as_ref().is_some_and(|(kind, _)| *kind != provider.kind) {
+            self.cli_session = None;
+        }
+        self.provider = provider;
+    }
+
+    /// The permission the panel's toggle holds now.
+    fn permission(&self) -> Permission {
+        if self.permission.load(Ordering::Relaxed) == 1 { Permission::Auto } else { Permission::AskFiles }
+    }
+
+    pub fn usage(&self) -> Usage {
+        self.usage
+    }
+
+    /// Forget the conversation (a new chat), keeping the provider and tools.
+    pub fn clear(&mut self) {
+        self.messages.clear();
+        self.usage = Usage::default();
+        self.cli_session = None;
+    }
+
+    /// Run one request to completion. Reports everything through `out`; returns the error the
+    /// panel shows as a failed turn (the loop's own stops are not errors).
+    pub fn run_turn(&mut self, text: &str, context: Option<String>, out: &dyn Fn(ChatEvent), cancel: &Arc<AtomicBool>) -> Result<(), String> {
+        self.run_turn_with(text, context, Vec::new(), out, cancel)
+    }
+
+    /// [`run_turn`](Self::run_turn) with images the person attached.
+    pub fn run_turn_with(
+        &mut self,
+        text: &str,
+        context: Option<String>,
+        images: Vec<crate::neutral::Image>,
+        out: &dyn Fn(ChatEvent),
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<(), String> {
+        let mut prompt = String::new();
+        if let Some(c) = context.filter(|c| !c.trim().is_empty()) {
+            prompt.push_str(&c);
+            prompt.push_str("\n\n");
+        }
+        prompt.push_str(text);
+        if self.provider.kind.is_cli() {
+            return self.run_cli_turn(&prompt, &images, out, cancel);
+        }
+        let mut message = Message::user_text(prompt);
+        // A model that reads no images is told what was left out rather than failing the request.
+        if self.provider.vision {
+            message.blocks.extend(images.into_iter().map(Block::Image));
+        } else if !images.is_empty() {
+            message.blocks.push(Block::Text(format!("[{} attached image(s) left out: this model does not read images]", images.len())));
+        }
+        self.messages.push(message);
+        self.did_edit = false;
+        self.reviewed = false;
+        self.trim();
+
+        for _step in 0..MAX_STEPS {
+            if cancel.load(Ordering::Relaxed) {
+                out(ChatEvent::Done { stopped: true });
+                return Ok(());
+            }
+            let step = match self.stream(out, cancel) {
+                Ok(step) => step,
+                Err(e) if e == "stopped" => {
+                    out(ChatEvent::Done { stopped: true });
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
+            if !step.text.trim().is_empty() {
+                // The panel already has the streamed text; nothing more to add here.
+            }
+            let mut blocks = Vec::new();
+            if !step.text.is_empty() {
+                blocks.push(Block::Text(step.text.clone()));
+            }
+            for call in &step.calls {
+                blocks.push(Block::ToolCall { id: call.id.clone(), name: call.name.clone(), args: call.args.clone() });
+            }
+            if !blocks.is_empty() {
+                self.messages.push(Message { role: Role::Assistant, blocks });
+            }
+            if step.calls.is_empty() {
+                // One look at the canvas after a turn that changed it, when the model can see.
+                if self.review.load(Ordering::Relaxed) && self.provider.vision && self.did_edit && !self.reviewed {
+                    self.reviewed = true;
+                    if self.review_once(out, cancel) {
+                        continue;
+                    }
+                }
+                out(ChatEvent::Usage(self.usage));
+                out(ChatEvent::Done { stopped: false });
+                return Ok(());
+            }
+            let mut results = Vec::new();
+            for call in step.calls {
+                if cancel.load(Ordering::Relaxed) {
+                    out(ChatEvent::Done { stopped: true });
+                    return Ok(());
+                }
+                let outcome = self.run_tool(call, out, cancel);
+                results.push(outcome);
+            }
+            self.messages.push(Message { role: Role::User, blocks: results });
+            self.trim();
+        }
+        out(ChatEvent::Done { stopped: false });
+        Err(format!("the agent stopped after {MAX_STEPS} steps without finishing; ask it to continue"))
+    }
+
+    /// One turn through an installed command-line agent: it runs its own loop and calls
+    /// FigCraft's tools over MCP; the tool cards reach the panel from the MCP side.
+    fn run_cli_turn(
+        &mut self,
+        prompt: &str,
+        images: &[crate::neutral::Image],
+        out: &dyn Fn(ChatEvent),
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<(), String> {
+        let kind = self.provider.kind;
+        let program = crate::cli::locate(kind)
+            .ok_or_else(|| format!("{} is not installed on this computer; install it or pick another connection", kind.label()))?;
+        if self.endpoint.is_none() {
+            let sink = self.sink.clone().ok_or_else(|| "the agent has no panel to report to".to_string())?;
+            let gate = crate::mcp_http::Gate { permission: self.permission.clone(), sink, cancel: cancel.clone() };
+            let endpoint = crate::mcp_http::start(self.backend.clone(), gate).map_err(|e| format!("can't serve FigCraft's tools: {e}"))?;
+            self.endpoint = Some(endpoint);
+        }
+        let endpoint = self.endpoint.as_ref().ok_or_else(|| "can't serve FigCraft's tools".to_string())?;
+        let workdir = self.workdir.clone().unwrap_or_else(|| std::env::temp_dir().join("figcraft-agent"));
+        let session = self.cli_session.as_ref().filter(|(k, _)| *k == kind).map(|(_, s)| s.clone());
+        let system = app_rules();
+        let turn = crate::cli::Turn {
+            kind,
+            program: &program,
+            model: &self.provider.model,
+            session: session.as_deref(),
+            prompt,
+            system: &system,
+            mcp_url: &endpoint.url,
+            mcp_token: &endpoint.token,
+            workdir: &workdir,
+            images,
+        };
+        let mut on_text = |t: &str| out(ChatEvent::Text(t.to_string()));
+        let outcome = crate::cli::run(&turn, &mut on_text, cancel);
+        if let Some(s) = outcome.session {
+            self.cli_session = Some((kind, s));
+        }
+        self.usage.input = self.usage.input.saturating_add(outcome.usage.input);
+        self.usage.output = self.usage.output.saturating_add(outcome.usage.output);
+        out(ChatEvent::Usage(self.usage));
+        if outcome.stopped {
+            out(ChatEvent::Done { stopped: true });
+            return Ok(());
+        }
+        if let Some(e) = outcome.error {
+            return Err(e);
+        }
+        out(ChatEvent::Done { stopped: false });
+        Ok(())
+    }
+
+    fn stream(&mut self, out: &dyn Fn(ChatEvent), cancel: &Arc<AtomicBool>) -> Result<Step, String> {
+        let mut on_text = |t: &str| {
+            out(ChatEvent::Text(t.to_string()));
+        };
+        let result = match self.provider.kind {
+            ApiKind::OpenAiCompletions => {
+                crate::openai::stream(&self.http, &self.provider, &self.system, &self.messages, &self.tools, &self.session, &mut on_text, cancel)
+            }
+            ApiKind::AnthropicMessages => {
+                crate::anthropic::stream(&self.http, &self.provider, &self.system, &self.messages, &self.tools, &self.session, &mut on_text, cancel)
+            }
+            ApiKind::ClaudeCode | ApiKind::Codex | ApiKind::OpenCode => Err("a command-line agent runs its own loop".to_string()),
+        };
+        if let Ok(step) = &result {
+            self.usage.input = self.usage.input.saturating_add(step.usage.input);
+            self.usage.output = self.usage.output.saturating_add(step.usage.output);
+            out(ChatEvent::Usage(self.usage));
+        }
+        result
+    }
+
+    fn run_tool(&mut self, call: Invocation, out: &dyn Fn(ChatEvent), cancel: &Arc<AtomicBool>) -> Block {
+        out(ChatEvent::ToolStart { id: call.id.clone(), name: call.name.clone(), args: call.args.clone() });
+        let denied = |reason: String| Block::ToolResult {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            ok: false,
+            text: format!("Not run: {reason}"),
+            images: vec![],
+        };
+        if call.args.is_null() {
+            return denied("the model sent arguments that are not valid JSON; try again".into());
+        }
+        if let Some(reason) = approval(&call.name, &call.args)
+            && self.permission() == Permission::AskFiles
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            out(ChatEvent::Permission { id: call.id.clone(), name: call.name.clone(), args: call.args.clone(), reason: reason.clone(), reply: tx });
+            let allowed = rx.recv_timeout(std::time::Duration::from_secs(600)).unwrap_or(false);
+            if !allowed {
+                let result = denied(format!("the user denied this action ({reason})"));
+                out(ChatEvent::ToolEnd {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    ok: false,
+                    title: call.name.clone(),
+                    text: "Denied by the user".into(),
+                });
+                return result;
+            }
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return denied("the user stopped the agent".into());
+        }
+        let result = figcraft_mcp::call_tool(&mut self.backend, &call.name, &call.args);
+        if !result.is_error && mutating(&call.name, &call.args) {
+            self.did_edit = true;
+        }
+        let (text, mut images) = crate::neutral::tool_output(&result);
+        // A model that does not read images gets the text alone: sending one would fail the
+        // whole request (some endpoints reject it).
+        if !self.provider.vision {
+            images.clear();
+        }
+        let text = crate::neutral::clip(&text, TOOL_TEXT_MAX);
+        out(ChatEvent::ToolEnd {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            ok: !result.is_error,
+            title: tool_title(&call.name, &call.args),
+            text: summarize(&text),
+        });
+        Block::ToolResult { id: call.id, name: call.name, ok: !result.is_error, text, images }
+    }
+
+    /// Capture the page and hand it back to the model for one review pass. `true` when the image
+    /// is now in the conversation (the loop continues); `false` when there is nothing to see.
+    fn review_once(&mut self, out: &dyn Fn(ChatEvent), cancel: &Arc<AtomicBool>) -> bool {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        let id = "self-review".to_string();
+        out(ChatEvent::ToolStart { id: id.clone(), name: "screenshot".into(), args: json!({}) });
+        let result = figcraft_mcp::call_tool(&mut self.backend, "screenshot", &json!({}));
+        let (text, images) = crate::neutral::tool_output(&result);
+        let image = images.into_iter().next();
+        out(ChatEvent::ToolEnd {
+            id,
+            name: "screenshot".into(),
+            ok: image.is_some() && !result.is_error,
+            title: "screenshot".into(),
+            text: if image.is_some() { "Looking at the canvas".into() } else { crate::neutral::clip(&text, 200) },
+        });
+        match image {
+            Some(image) => {
+                self.messages.push(Message { role: Role::User, blocks: vec![Block::Text(REVIEW_PROMPT.into()), Block::Image(image)] });
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Save the model's conversation beside the document's chat.
+    pub fn save_history(&self, path: &Path) -> Result<(), String> {
+        let (cli_kind, cli_session) = match &self.cli_session {
+            Some((k, s)) => (Some(*k), Some(s.clone())),
+            None => (None, None),
+        };
+        let file = ContextFile { version: 1, messages: self.messages.clone(), usage: self.usage, cli_kind, cli_session };
+        let bytes = serde_json::to_vec(&file).map_err(|e| format!("can't encode the conversation: {e}"))?;
+        crate::config::write_private(path, &bytes)
+    }
+
+    /// Read back a conversation saved by [`save_history`](Self::save_history).
+    pub fn load_history(&mut self, path: &Path) -> Result<(), String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("can't read {}: {e}", path.display()))?;
+        let file: ContextFile = serde_json::from_slice(&bytes).map_err(|e| format!("{} is damaged: {e}", path.display()))?;
+        if file.version != 1 {
+            return Err(format!("{} was saved by another version", path.display()));
+        }
+        self.messages = file.messages;
+        self.usage = file.usage;
+        self.cli_session = file.cli_kind.zip(file.cli_session);
+        self.trim();
+        Ok(())
+    }
+
+    /// Shorten the oldest tool output when the conversation grows past what the model's context
+    /// window takes, so a long session keeps its shape without resending megabytes.
+    fn trim(&mut self) {
+        let budget = (self.provider.context_window as usize).saturating_mul(CHARS_PER_TOKEN).saturating_sub(24_000).clamp(60_000, 800_000);
+        trim_messages(&mut self.messages, budget);
+    }
+}
+
+/// Shorten the oldest tool output until the conversation fits `budget`, keeping the last eight
+/// messages whole: the recent steps are what the model is working from.
+fn trim_messages(messages: &mut [Message], budget: usize) {
+    let mut total: usize = messages.iter().map(message_chars).sum();
+    let mut i = 0;
+    while total > budget && i + 8 < messages.len() {
+        let before = message_chars(&messages[i]);
+        for block in &mut messages[i].blocks {
+            if let Block::ToolResult { text, images, .. } = block
+                && text.len() > 200
+            {
+                *text = "[older tool output left out]".to_string();
+                images.clear();
+            }
+        }
+        let after = message_chars(&messages[i]);
+        total = total.saturating_sub(before.saturating_sub(after));
+        i += 1;
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct ContextFile {
+    version: u32,
+    messages: Vec<Message>,
+    usage: Usage,
+    /// A command-line agent's conversation id, resumed on the next turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cli_kind: Option<ApiKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cli_session: Option<String>,
+}
+
+/// Whether a tool call can change what the canvas looks like (so a look at it is worth a review).
+fn mutating(name: &str, args: &Value) -> bool {
+    match name {
+        "create_node" | "set_properties" | "batch" | "undo" | "redo" => true,
+        "run_command" => {
+            let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
+            !(cmd.starts_with("inspect.")
+                || cmd.starts_with("variable.list")
+                || cmd.starts_with("style.list")
+                || cmd == "design.audit"
+                || cmd == "design.assert"
+                || cmd == "design.rules"
+                || cmd == "node.find"
+                || cmd == "comment.list"
+                || cmd == "text.fonts"
+                || cmd == "text.missingFonts"
+                || cmd == "image.presets"
+                || cmd == "list_commands")
+        }
+        _ => false,
+    }
+}
+
+fn message_chars(m: &Message) -> usize {
+    m.blocks
+        .iter()
+        .map(|b| match b {
+            Block::Text(t) => t.len(),
+            Block::Image(i) => i.data.len(),
+            Block::ToolCall { name, args, .. } => name.len() + args.to_string().len(),
+            Block::ToolResult { text, images, .. } => text.len() + images.iter().map(|i| i.data.len()).sum::<usize>(),
+        })
+        .sum()
+}
+
+pub(crate) fn summarize(text: &str) -> String {
+    let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+    let mut s: String = first.chars().take(160).collect();
+    if first.chars().count() > 160 {
+        s.push('…');
+    }
+    s
+}
+
+/// The card's title: the tool's own name plus what it acted on.
+pub(crate) fn tool_title(name: &str, args: &Value) -> String {
+    if name == "run_command"
+        && let Some(cmd) = args.get("command").and_then(Value::as_str)
+    {
+        return cmd.to_string();
+    }
+    name.to_string()
+}
+
+/// Why a tool needs the person's Allow, or `None` when it only changes the canvas.
+///
+/// Canvas edits (layers, styles, variables, components, layout, selection, undo) run at once; a
+/// tool that reads or writes a file, joins a server, installs a plugin or downloads a font asks.
+pub fn approval(tool: &str, args: &Value) -> Option<String> {
+    match tool {
+        "open_file" => Some("reads a file".into()),
+        "save_file" => Some("writes the document to a file".into()),
+        "export" => Some("writes an export to a file".into()),
+        "export_assets" => Some("writes assets into a project folder".into()),
+        "sync_mappings" => Some("reads or writes figcraft.connect.json".into()),
+        "compare_design" => Some("reads a capture from disk".into()),
+        "component_mappings" => Some("reads a code project".into()),
+        "run_command" => {
+            let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
+            command_reason(cmd)
+        }
+        _ => None,
+    }
+}
+
+fn command_reason(cmd: &str) -> Option<String> {
+    let file = [
+        "file.open",
+        "file.save",
+        "file.saveAs",
+        "file.export",
+        "file.import",
+        "file.revert",
+        "file.recover",
+        "file.placeImage",
+        "file.exportSvg",
+        "file.exportLayers",
+        "file.exportFramesPdf",
+        "file.openRecent",
+    ];
+    if file.iter().any(|p| cmd.starts_with(p)) {
+        return Some("reads or writes a file".into());
+    }
+    if cmd.starts_with("collab.") {
+        return Some("reaches a collaboration server".into());
+    }
+    if cmd.starts_with("plugin.") || cmd.starts_with("library.") {
+        return Some("installs or reaches a plugin or library server".into());
+    }
+    if cmd.starts_with("font.download") {
+        return Some("downloads a font".into());
+    }
+    if cmd.starts_with("variable.import") || cmd.starts_with("variable.export") || cmd.starts_with("codeConnect.") {
+        return Some("reads or writes a file".into());
+    }
+    if cmd == "image.place" || cmd == "image.replace" {
+        return Some("reads an image file".into());
+    }
+    None
+}
+
+/// The instructions an in-app agent gets: the MCP conventions the external clients get, plus how
+/// this one is expected to behave in front of the person.
+pub fn system_prompt() -> String {
+    format!("{}\n\n---\n{}", figcraft_mcp::INSTRUCTIONS, app_rules())
+}
+
+/// How the in-app agent behaves in front of the person. A command-line agent gets these alone:
+/// FigCraft's tool conventions reach it through the MCP server's own instructions.
+pub fn app_rules() -> String {
+    "You are the FigCraft agent, running inside the window the user has open. \
+They see every change on the canvas as you make it.\n\
+- Work in small steps and verify with `screenshot` (or `design_context`) before claiming a screen is done.\n\
+- The user's current selection is given with each request; change that unless they name something else.\n\
+- Prefer auto layout, components and variables over absolutely placed copies.\n\
+- Keep the reply short: say what you changed and which frames it touched. Do not describe the tool calls one by one.\n\
+- If a tool is denied or fails, say so plainly and continue with what you can do."
+        .to_string()
+}
+
+fn now_id() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn canvas_edits_need_no_approval_but_files_do() {
+        assert!(approval("create_node", &json!({})).is_none());
+        assert!(approval("set_properties", &json!({})).is_none());
+        assert!(approval("run_command", &json!({"command": "node.set"})).is_none());
+        assert!(approval("run_command", &json!({"command": "file.save"})).is_some());
+        assert!(approval("run_command", &json!({"command": "collab.host"})).is_some());
+        assert!(approval("save_file", &json!({})).is_some());
+        assert!(approval("screenshot", &json!({})).is_none());
+    }
+
+    #[test]
+    fn trimming_shortens_the_oldest_output_and_keeps_the_last_steps_whole() {
+        let mut messages: Vec<Message> = (0..40)
+            .map(|_| Message {
+                role: Role::User,
+                blocks: vec![Block::ToolResult {
+                    id: "t".into(),
+                    name: "inspect_document".into(),
+                    ok: true,
+                    text: "x".repeat(5_000),
+                    images: vec![],
+                }],
+            })
+            .collect();
+        let before: usize = messages.iter().map(message_chars).sum();
+        let budget = 60_000;
+        assert!(before > budget);
+        trim_messages(&mut messages, budget);
+        let after: usize = messages.iter().map(message_chars).sum();
+        assert!(after <= budget, "fits the budget");
+        assert_eq!(messages.len(), 40, "messages stay, their bulk goes");
+        match &messages[0].blocks[0] {
+            Block::ToolResult { text, .. } => assert_eq!(text, "[older tool output left out]"),
+            _ => panic!("a tool result"),
+        }
+        match &messages[39].blocks[0] {
+            Block::ToolResult { text, .. } => assert_eq!(text.len(), 5_000, "the newest step is untouched"),
+            _ => panic!("a tool result"),
+        }
+    }
+
+    #[test]
+    fn the_conversation_round_trips_through_its_file() {
+        let dir = std::env::temp_dir().join(format!("figcraft-conv-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("chat.context.json");
+        let mut p = Provider::new("Go", ApiKind::OpenAiCompletions, "https://example.test/v1");
+        p.model = "m".into();
+        let (bridge, remote) = crate::bridge::pair("Test", Arc::new(|| {}));
+        drop(bridge);
+        let mut agent = Agent::new(p.clone(), remote);
+        agent.messages.push(Message::user_text("hello"));
+        agent.usage.input = 12;
+        agent.save_history(&path).expect("saved");
+        let (bridge, remote) = crate::bridge::pair("Test", Arc::new(|| {}));
+        drop(bridge);
+        let mut back = Agent::new(p, remote);
+        back.load_history(&path).expect("loaded");
+        assert_eq!(back.messages.len(), 1);
+        assert_eq!(back.usage.input, 12);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_card_title_names_the_command() {
+        assert_eq!(tool_title("run_command", &json!({"command": "frame.create"})), "frame.create");
+        assert_eq!(tool_title("screenshot", &json!({})), "screenshot");
+    }
+}

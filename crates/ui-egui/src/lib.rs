@@ -18,6 +18,8 @@ pub mod a11y;
 pub mod bidi;
 pub mod canvas;
 pub mod channel;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod chat;
 pub mod cjk;
 mod combo_menu;
 pub mod control;
@@ -50,6 +52,8 @@ mod board_line_tests;
 mod board_picker_tests;
 #[cfg(test)]
 mod board_ui_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod chat_tests;
 #[cfg(test)]
 mod code_connect_panel_tests;
 #[cfg(test)]
@@ -866,6 +870,9 @@ pub struct FigApp {
     panels_unsaved: bool,
     /// Control-channel requests waiting for the next frame.
     pub control_queue: Vec<ControlRequest>,
+    /// The in-app agent's panel: its conversation, the provider settings and the worker thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub chat: chat::Chat,
     /// Windows a control request waits for: the window's pass count when the wait began and the
     /// app-clock time it began, to tell a window that stopped drawing ([`control::background`]).
     control_waits: std::collections::BTreeMap<u64, (u64, f64)>,

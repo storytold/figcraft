@@ -36,6 +36,7 @@ figcraft-ui-egui = { path = "crates/ui-egui" }
 figcraft-mcp = { path = "crates/mcp" }
 figcraft-collab-net = { path = "crates/collab-net" }
 figcraft-plugin = { path = "crates/plugin" }
+figcraft-agent = { path = "crates/agent" }
 
 # Keep every craft-libs crate on one rev.
 # Which paths stored in a document may be followed (craft-libs).
@@ -143,6 +144,10 @@ crc32fast = "1"
 # debug builds may not do, and then a long-running plugin overflows the native stack.
 wasmi = { version = "2", default-features = false, features = ["std", "stable", "validate", "portable-dispatch"] }
 wat = "1.261"
+
+# The agent's HTTP client: blocking, rustls (the TLS provider collab-net already uses), pure Rust
+# and forbidden from `unsafe`. Already in the lock through craft-update.
+ureq = { version = "3.5", features = ["json"] }
 
 # ui
 egui = "0.37"

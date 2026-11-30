@@ -537,6 +537,14 @@ fn request_paint(app: &FigApp, ctx: &Context) {
 /// Work a logic-only callback can do safely: expire deadlines, admit or park screenshot requests,
 /// and answer state-only control requests for hidden windows. Input/geometry are never read here.
 pub fn background(app: &mut FigApp, ctx: &Context) {
+    // The in-app agent's tool calls join the control queue, so routing, screenshots and the
+    // automation roots apply exactly as they do for an attached MCP client.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let roots = app.automation_roots.clone();
+        let calls = app.chat.take_bridge_calls(roots);
+        app.control_queue.extend(calls);
+    }
     let now = app.clock.now();
     expire(app, ctx, now);
     for r in std::mem::take(&mut app.control_queue) {
@@ -612,6 +620,8 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
     if !waiting.is_empty() {
         crate::repaint_in(ctx, NOT_DRAWING_AFTER);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    app.chat.pump();
     request_paint(app, ctx);
 }
 
@@ -645,6 +655,9 @@ pub fn drain(app: &mut FigApp, ctx: &Context) {
     // not when its discarded sizing pass runs. Passes after the first (`current_pass_index > 0`)
     // belong to such a frame and never add another count.
     settle_and_issue(app, ctx, viewport, now, epoch, spec);
+    // Answers for the agent's tool calls arrived in this pass: hand them to its thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    app.chat.pump();
     request_paint(app, ctx);
 }
 
@@ -1191,7 +1204,12 @@ fn ui_set_view(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), String>
         };
     }
     if let Some(t) = p.get("leftTab").and_then(Value::as_str) {
-        app.ui.left_tab = if t == "assets" { crate::LeftTab::Assets } else { crate::LeftTab::File };
+        app.ui.left_tab = match t {
+            "assets" => crate::LeftTab::Assets,
+            #[cfg(not(target_arch = "wasm32"))]
+            "agent" => crate::LeftTab::Agent,
+            _ => crate::LeftTab::File,
+        };
     }
     if let Some(t) = p.get("theme").and_then(Value::as_str) {
         app.session.prefs.theme = t.to_string();

@@ -9,6 +9,8 @@ pub enum RightTab {
 pub enum LeftTab {
     File,
     Assets,
+    /// The agent's conversation, filling the panel (desktop builds).
+    Agent,
 }
 
 /// The window's title bar.

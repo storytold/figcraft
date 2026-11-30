@@ -100,6 +100,15 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) {
     y += 44.0;
     ui.painter().line_segment([pos2(r.min.x + 18.0, y), pos2(r.max.x - 18.0, y)], Stroke::new(1.0, t.border));
     y += 12.0;
+    // The Agent sits with the file tabs on the desktop: it takes the whole panel while it is open.
+    #[cfg(not(target_arch = "wasm32"))]
+    let items = [
+        (Icon::Page, tr("File"), Some(LeftTab::File)),
+        (Icon::Assets, tr("Assets"), Some(LeftTab::Assets)),
+        (Icon::Actions, tr("Agent"), Some(LeftTab::Agent)),
+        (Icon::Styles, tr("Variables"), None),
+    ];
+    #[cfg(target_arch = "wasm32")]
     let items =
         [(Icon::Page, tr("File"), Some(LeftTab::File)), (Icon::Assets, tr("Assets"), Some(LeftTab::Assets)), (Icon::Styles, tr("Variables"), None)];
     for (icon, label, tab) in items {
@@ -129,6 +138,9 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) {
                         app.ui.open_left_panel();
                     }
                     app.ui.versions = Default::default();
+                    // Remember whether the window should open on the Agent tab next time.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    app.chat.remember_tab(tb == LeftTab::Agent && !app.ui.left_collapsed);
                 }
                 None => {
                     app.ui.variables.get_or_insert_with(Default::default);
@@ -144,6 +156,12 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) {
 pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
     if app.ui.versions.open {
         crate::versions::panel(app, ui);
+        return;
+    }
+    // The Agent tab is the conversation alone: no file header, Pages or Layers.
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.ui.left_tab == LeftTab::Agent {
+        crate::chat::panel(app, ui);
         return;
     }
     let t = Tokens::get(ui.ctx());
@@ -194,7 +212,8 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
     }
     ui.painter().line_segment([head.left_bottom(), head.right_bottom()], Stroke::new(1.0, t.border));
     match app.ui.left_tab {
-        LeftTab::File => {
+        // The browser build has no agent: its tab shows the file.
+        LeftTab::File | LeftTab::Agent => {
             pages(app, ui);
             layers(app, ui);
         }
