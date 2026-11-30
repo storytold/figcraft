@@ -153,8 +153,9 @@ fn trimmed(
     if !touches.contains(&true) {
         return others.clone();
     }
-    // As far as a cap or a mitre reaches from the point.
-    let reach = w * props.miter_limit.clamp(2.0, 16.0) / 2.0;
+    // As far as a cap or a mitre reaches from the point, at the widest the stroke gets (a width
+    // profile or a brush makes it wider than its weight).
+    let reach = props.max_weight().max(w) * props.miter_limit.clamp(2.0, 16.0) / 2.0;
     let mut around = BezPath::new();
     let mut seen = vec![false; net.vertices.len()];
     for (s, _) in net.segments.iter().zip(&touches).filter(|(_, t)| **t) {
