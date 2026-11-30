@@ -1,12 +1,13 @@
-//! The floating 3D transform panel: an illustrative preview of the effect and its controls.
+//! The floating 3D transform panel: an interactive preview of the effect and its controls.
 //!
 //! The panel opens over the canvas while a 3D transform effect row's settings are open in the
-//! Design panel. The preview is a small painted box, not a render of the selection: it only
-//! says what kind of effect this is.
+//! Design panel. The preview is a small cube that follows the effect's rotation; drag it to turn
+//! Rotation X and Y. It illustrates the effect, it is not a render of the selection.
 
 use egui::accesskit::Role;
-use egui::{Align, Align2, CornerRadius, Id, Layout, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Align, Align2, CornerRadius, Id, Layout, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_doc::{Document, Effect, EffectKind, NodeId, Transform3D};
+use figcraft_geom::rotation_matrix;
 use serde_json::json;
 
 use super::{FigApp, block, effect_open, row, set_effect_open};
@@ -23,6 +24,8 @@ const GAP: f32 = 12.0;
 /// shortest that still holds the panel above the window's bottom edge.
 const MIN_ROOM: f32 = 8.0;
 const MIN_HEIGHT: f32 = 460.0;
+/// Degrees of rotation per point dragged in the preview.
+const DRAG_DEG_PER_PT: f64 = 0.5;
 
 /// Draw effect `i`'s floating panel when its row settings are open, anchored at its row when
 /// `anchor` is given. Returns whether a panel drew; the caller may show the inline fields when it
@@ -60,9 +63,9 @@ pub(super) fn show(app: &mut FigApp, ctx: &egui::Context, doc: &Document, sel: &
             .show(ui, |ui| {
                 ui.set_width(WIDTH);
                 ui.spacing_mut().item_spacing = vec2(GUTTER, 0.0);
-                header(ui, tokens, &mut close, &mut reset);
+                header(ui, tokens, &mut close);
                 widgets::separator(ui);
-                preview(ui, tokens);
+                preview(ui, app, &targets, i, tokens, &mut reset);
                 controls(ui, app, &targets, i);
                 ui.add_space(8.0);
             });
@@ -165,8 +168,8 @@ fn set(app: &mut FigApp, targets: &[(NodeId, Effect)], i: usize, f: &dyn Fn(&mut
     }
 }
 
-/// The title, its Beta badge, reset and close.
-fn header(ui: &mut Ui, tokens: Tokens, close: &mut bool, reset: &mut bool) {
+/// The title, its Beta badge and close. Reset sits on the preview, as in the reference.
+fn header(ui: &mut Ui, tokens: Tokens, close: &mut bool) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
     let title = tr("3D transform");
     let galley = ui.painter().layout_no_wrap(title.to_string(), semibold(11.0), tokens.text);
@@ -181,32 +184,150 @@ fn header(ui: &mut Ui, tokens: Tokens, close: &mut bool, reset: &mut bool) {
     let badge_resp = ui.interact(badge, ui.scope_id().with("fx3d_beta"), Sense::hover());
     a11y::status(&badge_resp, badge_text, "");
     let close_rect = Rect::from_center_size(pos2(rect.max.x - 20.0, rect.center().y), vec2(24.0, 24.0));
-    let reset_rect = close_rect.translate(vec2(-28.0, 0.0));
-    if widgets::icon_button_at(ui, ui.scope_id().with("fx3d_reset"), reset_rect, Icon::Reset, tr("Reset")) {
-        *reset = true;
-    }
     if widgets::icon_button_at(ui, ui.scope_id().with("fx3d_close"), close_rect, Icon::Close, tr("Close")) {
         *close = true;
     }
 }
 
-/// A painted box with a pivot dot: an illustration of the effect, not a render of the layer.
-fn preview(ui: &mut Ui, tokens: Tokens) {
+/// The cube's fixed viewing angle: the effect's rotation is applied under it, so the box reads as
+/// three-dimensional even when the effect is at rest instead of as a flat square.
+const PREVIEW_VIEW: [f64; 3] = [-25.0, -30.0, 0.0];
+/// Half the cube's edge, in points.
+const CUBE_HALF: f32 = 18.0;
+/// The viewer's distance from the cube in cube units; the slight perspective gives it depth.
+const CUBE_CAMERA: f64 = 6.0;
+
+/// The cube's corners around its centre, in a `±1` box.
+const CUBE_CORNERS: [[f64; 3]; 8] = [
+    [-1.0, -1.0, -1.0],
+    [1.0, -1.0, -1.0],
+    [1.0, 1.0, -1.0],
+    [-1.0, 1.0, -1.0],
+    [-1.0, -1.0, 1.0],
+    [1.0, -1.0, 1.0],
+    [1.0, 1.0, 1.0],
+    [-1.0, 1.0, 1.0],
+];
+
+/// The cube's six faces, each its corners in order. Index 1 is the layer's plane at `z = 1`.
+const CUBE_FACES: [[usize; 4]; 6] = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 4, 7, 3], [1, 2, 6, 5], [0, 1, 5, 4], [3, 7, 6, 2]];
+
+/// The face that stands for the layer's plane.
+const CUBE_PLANE: usize = 1;
+
+/// A cube whose front face is the layer's plane, with the origin dot on that face.
+///
+/// Dragging in the preview adds `dx * 0.5` to Rotation Y and `dy * 0.5` to Rotation X on every
+/// target; Z is left to the Rotation field and the canvas ring. One drag is one undo step.
+fn preview(ui: &mut Ui, app: &mut FigApp, targets: &[(NodeId, Effect)], i: usize, tokens: Tokens, reset: &mut bool) {
+    let current = targets.first().and_then(|(_, e)| transform(e));
+    let rotation = current.map_or([0.0; 3], |t| t.rotation);
+    let origin = current.map_or([50.0, 50.0], |t| t.origin);
     block(ui, 88.0, 8.0, |ui| {
-        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 72.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 72.0), Sense::hover());
+        let id = Id::unique(("fx3d_preview", i));
+        let resp = ui.interact(rect, id, Sense::drag());
         a11y::image(&resp, tr("Preview"));
-        ui.painter().rect_filled(rect, CornerRadius::same(6), tokens.field);
-        ui.painter().rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, tokens.border), StrokeKind::Inside);
-        let centre = rect.center();
-        let back = Rect::from_center_size(centre + vec2(10.0, -8.0), vec2(40.0, 40.0));
-        let front = Rect::from_center_size(centre - vec2(6.0, 4.0), vec2(40.0, 40.0));
-        ui.painter().rect_filled(back, CornerRadius::same(3), tokens.selected_row);
-        ui.painter().rect_stroke(back, CornerRadius::same(3), Stroke::new(1.0, tokens.border_strong), StrokeKind::Inside);
-        ui.painter().line_segment([front.center(), back.center()], Stroke::new(1.0, tokens.border_strong));
-        ui.painter().rect_filled(front, CornerRadius::same(3), tokens.selected_row);
-        ui.painter().rect_stroke(front, CornerRadius::same(3), Stroke::new(1.5, tokens.accent), StrokeKind::Inside);
-        ui.painter().circle_filled(front.center(), 3.5, tokens.accent);
+        a11y::describe(&resp, tr("Drag to rotate"));
+        paint_cube(ui, rect, rotation, origin, tokens);
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+        }
+        // The pointer position of the last frame, so each frame adds only its own movement.
+        let last = id.with("last");
+        if resp.drag_started() {
+            let from = ui.input(|inp| inp.pointer.press_origin()).or_else(|| resp.interact_pointer_pos());
+            if let Some(from) = from {
+                ui.data_mut(|d| d.insert_temp(last, from));
+                let _ = app.session.begin_interaction("3D transform");
+            }
+        }
+        if resp.dragged()
+            && let Some(at) = resp.interact_pointer_pos()
+        {
+            let before = ui.data(|d| d.get_temp::<Pos2>(last)).unwrap_or(at);
+            ui.data_mut(|d| d.insert_temp(last, at));
+            let delta = at - before;
+            if delta != egui::Vec2::ZERO {
+                rotate(app, targets, i, f64::from(delta.x) * DRAG_DEG_PER_PT, f64::from(delta.y) * DRAG_DEG_PER_PT);
+            }
+        }
+        if resp.drag_stopped() {
+            ui.data_mut(|d| d.remove_temp::<Pos2>(last));
+            let _ = app.session.commit_interaction();
+        }
+        // The reset sits at the preview's bottom-right corner, out of the cube's way.
+        let reset_rect = Rect::from_center_size(pos2(rect.max.x - 20.0, rect.max.y - 20.0), vec2(24.0, 24.0));
+        if widgets::icon_button_at(ui, ui.scope_id().with("fx3d_preview_reset"), reset_rect, Icon::Reset, tr("Reset")) {
+            *reset = true;
+        }
     });
+}
+
+/// Add `dx` degrees to Rotation Y and `dy` to Rotation X on each target's own effect. The caller
+/// keeps the interaction open across the drag, so the whole drag is one undo step.
+fn rotate(app: &mut FigApp, targets: &[(NodeId, Effect)], i: usize, dx: f64, dy: f64) {
+    for (id, e) in targets {
+        let mut e = e.clone();
+        match &mut e.kind {
+            EffectKind::Transform3D(t) => {
+                t.rotation[0] += dy;
+                t.rotation[1] += dx;
+            }
+            _ => continue,
+        }
+        if let Err(err) = app.session.execute("effect.set", &json!({"ids": [id], "index": i, "effect": e})) {
+            app.failed("effect.set", &err);
+        }
+    }
+}
+
+/// Paint the cube in `rect` as the effect's rotation would turn it.
+///
+/// Faces are filled and drawn far to near, so the box has depth: the layer's plane is the
+/// highlighted face and the other two visible faces are faint side faces.
+fn paint_cube(ui: &Ui, rect: Rect, rotation: [f64; 3], origin: [f64; 2], tokens: Tokens) {
+    ui.painter().rect_filled(rect, CornerRadius::same(6), tokens.field);
+    ui.painter().rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, tokens.border), StrokeKind::Inside);
+    let painter = ui.painter().with_clip_rect(rect);
+    let effect = rotation_matrix(rotation);
+    let view = rotation_matrix(PREVIEW_VIEW);
+    let project = |p: [f64; 3]| {
+        let [x, y, z] = rotate_point(view, rotate_point(effect, p));
+        // A slight perspective: nearer corners grow, farther ones shrink.
+        let near = CUBE_CAMERA / (CUBE_CAMERA - z);
+        (rect.center() + vec2((x * near) as f32 * CUBE_HALF, (y * near) as f32 * CUBE_HALF), z)
+    };
+    let mut points = [Pos2::ZERO; CUBE_CORNERS.len()];
+    let mut depths = [0.0; CUBE_CORNERS.len()];
+    for (i, corner) in CUBE_CORNERS.into_iter().enumerate() {
+        (points[i], depths[i]) = project(corner);
+    }
+    let mut faces: Vec<(f64, usize)> =
+        CUBE_FACES.iter().enumerate().map(|(i, face)| (face.iter().map(|c| depths[*c]).sum::<f64>() / 4.0, i)).collect();
+    faces.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, i) in faces {
+        let face: Vec<Pos2> = CUBE_FACES[i].iter().map(|c| points[*c]).collect();
+        let (fill, stroke) = if i == CUBE_PLANE {
+            (tokens.selected_row, Stroke::new(1.5, tokens.accent))
+        } else {
+            (tokens.border, Stroke::new(1.0, tokens.border_strong))
+        };
+        painter.add(egui::Shape::convex_polygon(face, fill, stroke));
+    }
+    // Origin X/Y as a point on the plane: 0% is the left/top edge, 100% the right/bottom.
+    let [x, y] = origin.map(|pct| if pct.is_finite() { pct.clamp(0.0, 100.0) } else { 50.0 });
+    let (dot, _) = project([x / 50.0 - 1.0, y / 50.0 - 1.0, 1.0]);
+    painter.circle_filled(dot, 3.5, tokens.accent);
+}
+
+/// `m * v` for a row-major 3×3 matrix.
+fn rotate_point(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
 }
 
 /// Rotation X/Y/Z, Depth, the origin picker and its X/Y percentages, and Show back face.

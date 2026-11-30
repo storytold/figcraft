@@ -146,9 +146,14 @@ is computed.
 ## Floating panel
 
 Opening a 3D effect row's settings draws a floating panel titled **3D transform** with a small
-**Beta** badge, a close button, a reset button and an illustrative preview tile. The panel carries
+**Beta** badge, a close button, a reset button and an interactive cube preview. The panel carries
 Rotation X/Y/Z, Depth, the 3×3 origin grid with Origin X/Y percentages, and the **Show back face**
 checkbox. Escape closes it.
+
+The cube preview shows the layer as one highlighted face with the origin dot on it and follows the
+current rotation. Dragging inside it turns the layer: horizontal movement changes Rotation Y,
+vertical changes Rotation X, and Z is left alone. A drag is one undo step, and with several layers
+selected the same delta is added to each layer's own rotation.
 
 The origin grid's nine dots set the pivot to 0/50/100 percent on each axis; `Top left` is `0%/0%`
 and `Centre` is `50%/50%`. The dots are keyboard reachable and carry translated names and their
@@ -163,8 +168,11 @@ that broader mixed-list row is a remaining gap.
 
 Selecting one layer with a visible 3D effect draws a gizmo at its projected origin: a projected
 ring and a horizontal and vertical axis, in theme colours. The ring follows the tilt, so it becomes
-an ellipse; the axes turn with the layer. The gizmo is hidden in Dev Mode, while editing text or
-vectors, while measuring, while the selection is hidden, and while a selection drag is in progress.
+an ellipse; the axes turn with the layer. Dragging the horizontal axis changes Rotation Y, the
+vertical axis changes Rotation X, and dragging the ring changes Rotation Z by the swept angle. The
+drag is one undo step and consumes the press, so it does not also start a selection drag. The gizmo
+is hidden in Dev Mode, while editing text or vectors, while measuring, while the selection is
+hidden, and while a selection drag is in progress.
 
 The solid hover and selection outline follows the projected shape, including paths such as ellipses
 and vectors. The dashed transform box, the corner handles and the size badge stay on the layer's 2D
@@ -199,7 +207,8 @@ mixed-parent exports keep the caller's order.
   wrong order. See [Depth order](#depth-order).
 - **Only the first visible 3D effect on a layer is used.** A second visible 3D effect on the same
   layer is ignored, not composed with the first. Hiding the first effect reveals the next.
-- **The preview tile is illustrative.** It is not a literal render of the layer.
+- **The cube preview is our own illustration.** It is draggable and follows the rotation, but it is
+  not a literal render of the layer.
 - **No synthetic "3D space" group.** Nested 3D composes through the ordinary parent chain and the
   layer tree is left alone.
 - **Selection handles and the size badge stay on the flat box.** Click hit testing, the solid
@@ -240,10 +249,10 @@ session in the running app. The automated tests are:
   other values.
 - `crates/ui-egui/src/widgets/origin_grid.rs` and `crates/ui-egui/src/transform3d_panel_tests.rs`:
   the 3×3 preset mapping, click/keyboard selection, the floating panel opening and closing, reset,
-  mixed values and per-layer edits.
+  mixed values, per-layer edits and the cube preview's horizontal/vertical drag.
 - `crates/ui-egui/src/canvas/gizmo3d_tests.rs` and `crates/ui-egui/src/canvas/outline_tests.rs`:
-  the projected gizmo ring/axes and origin, the projected solid outline versus the 2D transform
-  box, and shaped outlines such as ellipses.
+  the projected gizmo ring/axes and origin, dragging each axis/ring (and its one undo step), the
+  projected solid outline versus the 2D transform box, and shaped outlines such as ellipses.
 - The doc marquee tests cover a projected diamond corner outside the 2D box and a back-face-off
   layer.
 

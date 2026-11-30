@@ -1,13 +1,13 @@
-//! The 3D transform gizmo: its ring and axes follow the layer's projected 3D shape, and the
-//! effect's origin moves it with the pivot.
+//! The 3D transform gizmo: its ring and axes follow the layer's projected 3D shape, the effect's
+//! origin moves it with the pivot, and dragging it turns the selected layer.
 
-use egui::{Pos2, Shape};
+use egui::{Pos2, Shape, vec2};
 use figcraft_doc::{Document, NodeId};
 use figcraft_engine::Session;
 use figcraft_geom::Point;
 use serde_json::{Value, json};
 
-use super::gizmo3d::gizmo_shapes;
+use super::gizmo3d::{Geometry, gizmo_shapes, projected};
 use crate::layers_drag_tests::Ui;
 
 fn id(v: Value) -> NodeId {
@@ -58,6 +58,23 @@ fn screen_box(app: &crate::FigApp, doc: &Document, n: NodeId) -> (f32, f32, f32,
         app.to_screen(q.x, q.y)
     });
     bounds(&corners)
+}
+
+/// `n`'s gizmo as the app now draws and hit-tests it.
+fn geometry(u: &Ui, n: NodeId) -> Geometry {
+    let doc = u.app.session.doc().unwrap().clone();
+    projected(&u.app, &doc, n).expect("the layer's gizmo shows")
+}
+
+/// `n`'s own 3D rotation.
+fn rotation(u: &Ui, n: NodeId) -> [f64; 3] {
+    u.app.session.doc().unwrap().node(n).unwrap().transform_3d().unwrap().rotation
+}
+
+/// Press at `from`, drag to `to` in steps and release.
+fn drag(u: &mut Ui, from: Pos2, to: Pos2) {
+    u.drag_to(from, to);
+    u.button(to, false);
 }
 
 #[test]
@@ -128,4 +145,177 @@ fn origin_x_moves_the_gizmo_toward_the_left_edge() {
     let (box_left, ..) = screen_box(&u.app, &doc, left);
     assert!(at_left.x < middle.x - 40.0, "0% moves the gizmo left of the centre: {} then {}", at_left.x, middle.x);
     assert!((at_left.x - box_left).abs() < 1.0, "0% sits on the layer's left edge: {} against {box_left}", at_left.x);
+}
+
+/// The horizontal axis drags along X and turns Rotation Y only; the layer's X and Z stay put.
+#[test]
+fn dragging_the_horizontal_axis_turns_only_rotation_y() {
+    let mut s = Session::new();
+    let n = rectangle(&mut s);
+    transform(&mut s, n, [10.0, 20.0, 30.0], [50.0, 50.0]);
+    s.execute("select.set", &json!({"ids": [n]})).unwrap();
+    let mut u = Ui::new(s);
+    let [a, b] = geometry(&u, n).axes[0];
+    // Not the middle: both axes cross there, and the horizontal one is tested first.
+    let start = a + (b - a) * 0.25;
+    let end = start + vec2(80.0, 48.0);
+    drag(&mut u, start, end);
+
+    let r = rotation(&u, n);
+    assert!((r[1] - 60.0).abs() < 0.5, "a rightward drag adds dx * 0.5 to Rotation Y: {r:?}");
+    assert_eq!([r[0], r[2]], [10.0, 30.0], "Rotation X and Z are untouched: {r:?}");
+}
+
+/// The vertical axis drags along Y and turns Rotation X only.
+#[test]
+fn dragging_the_vertical_axis_turns_only_rotation_x() {
+    let mut s = Session::new();
+    let n = rectangle(&mut s);
+    transform(&mut s, n, [10.0, 20.0, 30.0], [50.0, 50.0]);
+    s.execute("select.set", &json!({"ids": [n]})).unwrap();
+    let mut u = Ui::new(s);
+    let [a, b] = geometry(&u, n).axes[1];
+    // Not the middle: both axes cross there, and the horizontal one is tested first.
+    let start = a + (b - a) * 0.25;
+    let end = start + vec2(-30.0, 60.0);
+    drag(&mut u, start, end);
+
+    let r = rotation(&u, n);
+    assert!((r[0] - 40.0).abs() < 0.5, "a downward drag adds dy * 0.5 to Rotation X: {r:?}");
+    assert_eq!([r[1], r[2]], [20.0, 30.0], "Rotation Y and Z are untouched: {r:?}");
+}
+
+/// A drag around the ring turns Rotation Z by the angle swept about the projected origin.
+#[test]
+fn dragging_the_ring_turns_only_rotation_z() {
+    let mut s = Session::new();
+    let n = rectangle(&mut s);
+    transform(&mut s, n, [10.0, 20.0, 30.0], [50.0, 50.0]);
+    s.execute("select.set", &json!({"ids": [n]})).unwrap();
+    let mut u = Ui::new(s);
+    let g = geometry(&u, n);
+    // A point on the ring a quarter turn clockwise round the origin: a clockwise sweep is +Z.
+    let start = g.ring[12];
+    let arm = start - g.centre;
+    let end = g.centre + vec2(-arm.y, arm.x);
+    drag(&mut u, start, end);
+
+    let r = rotation(&u, n);
+    assert!((r[2] - 120.0).abs() < 1.0, "a quarter turn clockwise adds 90° to Rotation Z: {r:?}");
+    assert_eq!([r[0], r[1]], [10.0, 20.0], "Rotation X and Y are untouched: {r:?}");
+}
+
+/// The whole drag is one interaction: one undo step puts every rotation back.
+#[test]
+fn one_gizmo_drag_is_one_undo_step() {
+    let mut s = Session::new();
+    let n = rectangle(&mut s);
+    transform(&mut s, n, [0.0; 3], [50.0, 50.0]);
+    s.execute("select.set", &json!({"ids": [n]})).unwrap();
+    let mut u = Ui::new(s);
+    let before = u.app.session.undo_depth().0;
+    let [a, b] = geometry(&u, n).axes[0];
+    let start = a + (b - a) * 0.25;
+    drag(&mut u, start, start + vec2(40.0, 0.0));
+    assert!(rotation(&u, n)[1] > 5.0, "the drag turned the layer");
+    assert_eq!(u.app.session.undo_depth().0, before + 1, "the drag's frames are one undo step");
+
+    u.app.run("edit.undo", json!({}));
+    assert_eq!(rotation(&u, n), [0.0; 3], "undo takes the whole drag back");
+}
+
+/// A press away from the gizmo still selects: the gizmo takes only its own press.
+#[test]
+fn a_press_away_from_the_gizmo_is_not_consumed() {
+    let mut s = Session::new();
+    let gizmo = rectangle(&mut s);
+    transform(&mut s, gizmo, [0.0; 3], [50.0, 50.0]);
+    let other = id(s.execute("shape.rectangle", &json!({"x": 400, "y": 0, "width": 120, "height": 120})).unwrap());
+    s.execute("select.set", &json!({"ids": [gizmo]})).unwrap();
+    let mut u = Ui::new(s);
+    let at = u.app.to_screen(460.0, 60.0);
+    assert!(u.app.canvas.rect.contains(at), "the other layer is on screen");
+    u.button(at, true);
+    u.button(at, false);
+
+    assert_eq!(u.app.session.selection(), vec![other], "the press reached the canvas's selection");
+    assert_eq!(rotation(&u, gizmo), [0.0; 3], "the gizmo's layer did not turn");
+    assert!(u.app.canvas.gizmo3d.is_none(), "no gizmo drag started");
+}
+
+/// The gizmo supports one selected layer: with two selected, its parts do not drag either one.
+#[test]
+fn a_multi_selection_does_not_drag_one_layer() {
+    let mut s = Session::new();
+    let first = rectangle(&mut s);
+    transform(&mut s, first, [0.0; 3], [50.0, 50.0]);
+    let second = id(s.execute("shape.rectangle", &json!({"x": 400, "y": 0, "width": 300, "height": 300})).unwrap());
+    transform(&mut s, second, [5.0, 10.0, 15.0], [50.0, 50.0]);
+    s.execute("select.set", &json!({"ids": [first, second]})).unwrap();
+    let mut u = Ui::new(s);
+    let [a, b] = geometry(&u, first).axes[0];
+    let start = a + (b - a) * 0.25;
+    drag(&mut u, start, start + vec2(40.0, 0.0));
+
+    assert_eq!(rotation(&u, first), [0.0; 3], "the first layer keeps its rotation");
+    assert_eq!(rotation(&u, second), [5.0, 10.0, 15.0], "the second keeps its own values");
+    assert!(u.app.canvas.gizmo3d.is_none(), "no gizmo drag started");
+}
+
+/// A gizmo drag released outside the canvas still turns the layer and commits its one step.
+#[test]
+fn a_gizmo_drag_released_off_the_canvas_commits() {
+    let mut s = Session::new();
+    let n = rectangle(&mut s);
+    transform(&mut s, n, [0.0; 3], [50.0, 50.0]);
+    s.execute("select.set", &json!({"ids": [n]})).unwrap();
+    let mut u = Ui::new(s);
+    let [a, b] = geometry(&u, n).axes[0];
+    let start = a + (b - a) * 0.25;
+    let outside = egui::pos2(u.app.canvas.rect.max.x + 20.0, start.y);
+    u.button(start, true);
+    u.frame(vec![egui::Event::PointerMoved(outside)]);
+    u.button(outside, false);
+
+    assert!(rotation(&u, n)[1] > 5.0, "the drag kept turning the layer off the canvas");
+    assert!(u.app.session.ds().unwrap().interaction.is_none(), "the release committed the drag");
+    assert!(u.app.canvas.gizmo3d.is_none(), "the drag ended");
+}
+
+/// A press and its movement can arrive in one frame (a slow frame): the drag still turns the layer.
+#[test]
+fn a_press_and_a_move_in_one_frame_turn_the_layer() {
+    let mut s = Session::new();
+    let n = rectangle(&mut s);
+    transform(&mut s, n, [0.0; 3], [50.0, 50.0]);
+    s.execute("select.set", &json!({"ids": [n]})).unwrap();
+    let mut u = Ui::new(s);
+    let [a, b] = geometry(&u, n).axes[0];
+    let start = a + (b - a) * 0.25;
+    let end = start + vec2(40.0, 0.0);
+    let button = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    u.frame(vec![egui::Event::PointerMoved(start), button(true, start), egui::Event::PointerMoved(end), button(false, end)]);
+    u.frame(vec![]);
+
+    assert!((rotation(&u, n)[1] - 20.0).abs() < 0.5, "the movement in the press's frame turned Y by dx * 0.5: {:?}", rotation(&u, n));
+    assert!(u.app.session.ds().unwrap().interaction.is_none(), "the release committed the drag");
+}
+
+/// A drag edits the first visible 3D effect, not whichever effect sits first on the layer.
+#[test]
+fn a_drag_edits_the_3d_effect_after_another_effect() {
+    let mut s = Session::new();
+    let n = rectangle(&mut s);
+    s.execute("effect.add", &json!({"ids": [n], "type": "dropShadow"})).unwrap();
+    s.execute("effect.add", &json!({"ids": [n], "type": "transform3D"})).unwrap();
+    let effect = json!({"type": "transform3D", "rotation": [0.0, 0.0, 0.0], "depth": 0.0, "origin": [50.0, 50.0], "backface": true});
+    s.execute("effect.set", &json!({"ids": [n], "index": 1, "effect": effect})).unwrap();
+    s.execute("select.set", &json!({"ids": [n]})).unwrap();
+    let mut u = Ui::new(s);
+    let [a, b] = geometry(&u, n).axes[0];
+    let start = a + (b - a) * 0.25;
+    drag(&mut u, start, start + vec2(40.0, 0.0));
+
+    assert!(rotation(&u, n)[1] > 5.0, "the 3D effect after the drop shadow turned");
+    assert_eq!(u.app.session.doc().unwrap().node(n).unwrap().effects.len(), 2, "the drop shadow stays");
 }

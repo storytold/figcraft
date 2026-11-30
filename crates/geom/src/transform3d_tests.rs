@@ -264,6 +264,57 @@ fn non_finite_inputs_keep_z_finite() {
 }
 
 #[test]
+fn rotation_matrix_is_the_identity_at_rest() {
+    let identity = rotation_matrix([0.0, 0.0, 0.0]);
+    for (row, expected) in identity.iter().zip([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]) {
+        assert_eq!(*row, expected, "zero degrees is the identity");
+    }
+}
+
+#[test]
+fn rotation_matrix_stays_orthonormal() {
+    // Rows of a rotation are unit length and perpendicular to each other, and the determinant is
+    // +1: the matrix keeps lengths and handedness for any angles.
+    for rotation in [
+        [0.0, 0.0, 0.0],
+        [45.0, 0.0, 0.0],
+        [0.0, 30.0, 0.0],
+        [0.0, 0.0, 60.0],
+        [45.0, 30.0, 20.0],
+        [180.0, 0.0, 0.0],
+        [90.0, 90.0, 90.0],
+        [-120.0, 240.0, 15.0],
+    ] {
+        let m = rotation_matrix(rotation);
+        for (i, row) in m.iter().enumerate() {
+            assert_near(row[0] * row[0] + row[1] * row[1] + row[2] * row[2], 1.0, "row {i} is unit length");
+            for (j, other) in m.iter().enumerate().skip(i + 1) {
+                let dot = row[0] * other[0] + row[1] * other[1] + row[2] * other[2];
+                assert_near(dot, 0.0, &format!("rows {i} and {j} are perpendicular for {rotation:?}"));
+            }
+        }
+        let determinant = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+        assert_near(determinant, 1.0, "the rotation keeps handedness for {rotation:?}");
+
+        // The projection uses the same rows, so its 2×2 part is the matrix's top-left corner.
+        let [a, b, c, d, _, _] = transform_3d_affine(rotation, 0.0, [50.0, 50.0], W, H).as_coeffs();
+        assert_near(a, m[0][0], "the affine's first column follows the matrix");
+        assert_near(b, m[1][0], "the affine's first column follows the matrix");
+        assert_near(c, m[0][1], "the affine's second column follows the matrix");
+        assert_near(d, m[1][1], "the affine's second column follows the matrix");
+    }
+}
+
+#[test]
+fn non_finite_rotation_matrix_angles_fall_back_to_zero() {
+    let identity = rotation_matrix([0.0, 0.0, 0.0]);
+    for rotation in [[f64::NAN, 0.0, 0.0], [0.0, f64::INFINITY, 0.0], [0.0, 0.0, f64::NEG_INFINITY], [f64::NAN, f64::INFINITY, f64::NEG_INFINITY]] {
+        assert_eq!(rotation_matrix(rotation), identity, "non-finite angles count as zero");
+    }
+}
+
+#[test]
 fn z_origin_is_clamped_to_the_layer_box() {
     // Out-of-box origins clamp to the edges, exactly as the affine's pivot does.
     for (raw, clamped) in [([-20.0, -30.0], [0.0, 0.0]), ([150.0, 150.0], [100.0, 100.0])] {

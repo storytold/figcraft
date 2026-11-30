@@ -15,7 +15,7 @@ use kurbo::Affine;
 /// first). The origin is clamped to `0..=100`; non-finite inputs fall back to their defaults
 /// (zero degrees, zero depth, a centred origin, an empty box).
 pub fn transform_3d_affine(rotation_deg: [f64; 3], depth: f64, origin: [f64; 2], width: f64, height: f64) -> Affine {
-    let rows = rotation_rows(rotation_deg);
+    let rows = rotation_matrix(rotation_deg);
     let [m00, m01, m02] = rows[0];
     let [m10, m11, m12] = rows[1];
     let [px, py] = pivot(origin, width, height);
@@ -35,7 +35,7 @@ pub fn transform_3d_is_back_facing(rotation_deg: [f64; 3]) -> bool {
 
 /// The projected 2x2 determinant; 0 means edge-on.
 pub fn transform_3d_determinant(rotation_deg: [f64; 3]) -> f64 {
-    let [[a, b, _], [c, d, _], _] = rotation_rows(rotation_deg);
+    let [[a, b, _], [c, d, _], _] = rotation_matrix(rotation_deg);
     a * d - b * c
 }
 
@@ -44,13 +44,16 @@ pub fn transform_3d_determinant(rotation_deg: [f64; 3]) -> f64 {
 /// Uses the same rotation, pivot and sanitising as [`transform_3d_affine`]. Z grows toward the
 /// viewer, so a larger result is nearer.
 pub fn transform_3d_z(rotation_deg: [f64; 3], depth: f64, origin: [f64; 2], width: f64, height: f64, x: f64, y: f64) -> f64 {
-    let [_, _, [m20, m21, m22]] = rotation_rows(rotation_deg);
+    let [_, _, [m20, m21, m22]] = rotation_matrix(rotation_deg);
     let [px, py] = pivot(origin, width, height);
     m20 * (finite_or_zero(x) - px) + m21 * (finite_or_zero(y) - py) + m22 * finite_or_zero(depth)
 }
 
-/// The rows of `R = Rz * Ry * Rx`, row-major.
-fn rotation_rows(rotation_deg: [f64; 3]) -> [[f64; 3]; 3] {
+/// The rows of `R = Rz * Ry * Rx`, row-major: the 3D rotation the effect applies to a flat layer.
+///
+/// `rotation_deg` is X, Y and Z Euler angles in degrees, with X applied first. Non-finite angles
+/// count as zero, as in [`transform_3d_affine`].
+pub fn rotation_matrix(rotation_deg: [f64; 3]) -> [[f64; 3]; 3] {
     let [x, y, z] = rotation_deg.map(|deg| finite_or_zero(deg).to_radians());
     let (sx, cx) = x.sin_cos();
     let (sy, cy) = y.sin_cos();

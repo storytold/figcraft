@@ -213,6 +213,16 @@ pub(crate) fn release_fields_for_press(ctx: &egui::Context) {
     }
 }
 
+/// A press on the canvas gives the keyboard back to it (arrows nudge again).
+fn press_takes_keyboard(app: &mut FigApp, ctx: &egui::Context, hovered: bool) {
+    if hovered && ctx.input(|i| i.pointer.any_pressed()) {
+        app.ui.layers_focus = false;
+        app.ui.pages_focus = None;
+        app.ui.key_box = None;
+        app.ui.pick = None;
+    }
+}
+
 /// The pointer and keys on the canvas. False when something on it with a cursor of its own has
 /// the pointer (a comment pin, a ruler guide, a gradient or padding handle): the tool's cursor
 /// then doesn't show.
@@ -243,6 +253,8 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     // nothing into the design, and says so once for the whole drop.
     import_dropped(app, &ctx, hover_pos);
     let Some(pos) = hover_pos.filter(|p| app.canvas.rect.contains(*p)) else {
+        // A gizmo drag goes on when the pointer leaves the canvas, and its release still commits.
+        let _ = super::gizmo3d::dragging(app, &ctx, hover_pos);
         // A drag released off the canvas, or off the window, ends where the pointer was last seen.
         if app.canvas.dragging && !ctx.input(|i| i.pointer.primary_down()) {
             app.canvas.dragging = false;
@@ -263,13 +275,12 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
         crate::handles::end_released_drag(app, &ctx);
         return true;
     };
-    // A press on the canvas gives the keyboard back to it (arrows nudge again).
-    if resp.hovered() && ctx.input(|i| i.pointer.any_pressed()) {
-        app.ui.layers_focus = false;
-        app.ui.pages_focus = None;
-        app.ui.key_box = None;
-        app.ui.pick = None;
+    // A 3D gizmo drag keeps the pointer until its release, even over the canvas controls above it.
+    if super::gizmo3d::dragging(app, &ctx, hover_pos) {
+        return false;
     }
+    // A press on the canvas gives the keyboard back to it (arrows nudge again).
+    press_takes_keyboard(app, &ctx, resp.hovered());
     // Zoom (pinch, Cmd/Ctrl+scroll; a plain mouse wheel with Scroll wheel zoom) about the pointer;
     // other scrolls pan.
     if resp.hovered() {
@@ -317,6 +328,10 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     } else {
         None
     };
+    // The 3D gizmo sits above the tools: its press is not a selection drag.
+    if super::gizmo3d::press(app, &ctx, hover_pos, resp.hovered()) {
+        return false;
+    }
     if resp.secondary_clicked() {
         open_context_menu(app, pos, mods.command);
         return true;

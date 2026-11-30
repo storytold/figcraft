@@ -3,7 +3,7 @@
 //! value each layer had, and resets to the defaults.
 
 use egui::accesskit::Role;
-use egui::{Event, Id, Key, Modifiers, Pos2, pos2};
+use egui::{Event, Id, Key, Modifiers, Pos2, pos2, vec2};
 use figcraft_doc::{EffectKind, NodeId, Transform3D};
 use figcraft_engine::Session;
 use serde_json::json;
@@ -19,6 +19,18 @@ fn id(v: serde_json::Value) -> NodeId {
 fn open(u: &mut Ui, i: usize) {
     u.ctx.data_mut(|d| d.insert_temp(Id::unique(("fx_open", i)), true));
     u.frame(vec![]);
+}
+
+/// The middle of the cube preview.
+fn preview_at(u: &mut Ui) -> Pos2 {
+    control(u, Role::Image, "Preview").expect("the cube preview")
+}
+
+/// Press in the preview at `from`, drag by `delta` and release.
+fn drag_preview(u: &mut Ui, from: Pos2, delta: egui::Vec2) {
+    let to = from + delta;
+    u.drag_to(from, to);
+    u.button(to, false);
 }
 
 fn is_open(u: &Ui, i: usize) -> bool {
@@ -47,15 +59,19 @@ fn panel_shown(u: &mut Ui) -> bool {
 
 /// The middle of the first control with `role` named `label`.
 fn control(u: &mut Ui, role: Role, label: &str) -> Option<Pos2> {
+    node_rect(u, role, label).map(|r| r.center())
+}
+
+/// The bounds of the first control with `role` named `label`.
+fn node_rect(u: &mut Ui, role: Role, label: &str) -> Option<egui::Rect> {
     let out = u.frame_output(vec![]);
     let update = out.platform_output.accesskit_update?;
     update
         .nodes
         .iter()
-        .filter(|(_, n)| n.role() == role && n.label() == Some(label))
-        .filter_map(|(_, n)| n.bounds())
-        .map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
-        .next()
+        .find(|(_, n)| n.role() == role && n.label() == Some(label))
+        .and_then(|(_, n)| n.bounds())
+        .map(|b| egui::Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)))
 }
 
 fn transform(u: &Ui, n: NodeId) -> Transform3D {
@@ -164,4 +180,116 @@ fn a_mixed_selection_shows_mixed_and_keeps_each_layers_other_values() {
     assert_eq!((ta.origin, tb.origin), ([0.0, 0.0], [0.0, 0.0]));
     assert_eq!((ta.rotation, ta.depth), ([45.0, 0.0, 10.0], 25.0));
     assert_eq!((tb.rotation, tb.depth), ([0.0, 30.0, 10.0], 25.0));
+}
+
+#[test]
+fn a_horizontal_drag_in_the_preview_changes_only_rotation_y() {
+    let (mut u, r) = setup_single();
+    open(&mut u, 0);
+    let at = preview_at(&mut u);
+    drag_preview(&mut u, at, vec2(40.0, 0.0));
+    let rotation = transform(&u, r).rotation;
+    assert!((rotation[1] - 20.0).abs() < 1e-6, "40 pt right adds 20° to Rotation Y: {rotation:?}");
+    assert_eq!(rotation[0], 0.0, "the horizontal drag leaves Rotation X alone");
+    assert_eq!(rotation[2], 0.0, "the horizontal drag leaves Rotation Z alone");
+}
+
+#[test]
+fn a_vertical_drag_in_the_preview_changes_only_rotation_x() {
+    let (mut u, r) = setup_single();
+    open(&mut u, 0);
+    let at = preview_at(&mut u);
+    drag_preview(&mut u, at, vec2(0.0, 40.0));
+    let rotation = transform(&u, r).rotation;
+    assert!((rotation[0] - 20.0).abs() < 1e-6, "40 pt down adds 20° to Rotation X: {rotation:?}");
+    assert_eq!(rotation[1], 0.0, "the vertical drag leaves Rotation Y alone");
+    assert_eq!(rotation[2], 0.0, "the vertical drag leaves Rotation Z alone");
+}
+
+#[test]
+fn a_diagonal_drag_keeps_the_layers_own_rotation_z() {
+    let (mut u, r) = setup_single();
+    u.app.run(
+        "effect.set",
+        json!({"ids": [r], "index": 0, "effect": {"type": "transform3D", "rotation": [5, 10, 25], "depth": 0, "origin": [50, 50], "backface": true}}),
+    );
+    open(&mut u, 0);
+    let at = preview_at(&mut u);
+    drag_preview(&mut u, at, vec2(30.0, -20.0));
+    let rotation = transform(&u, r).rotation;
+    assert!((rotation[0] - -5.0).abs() < 1e-6, "20 pt up takes 10° off Rotation X: {rotation:?}");
+    assert!((rotation[1] - 25.0).abs() < 1e-6, "30 pt right adds 15° to Rotation Y: {rotation:?}");
+    assert_eq!(rotation[2], 25.0, "the preview drag leaves Rotation Z unchanged");
+}
+
+#[test]
+fn a_mixed_selection_each_layer_gets_the_drag_delta() {
+    let mut s = Session::new();
+    let a = id(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
+    let b = id(s.execute("shape.rectangle", &json!({"x": 200, "y": 0, "width": 100, "height": 100})).unwrap());
+    s.execute("effect.add", &json!({"ids": [a, b], "type": "transform3D"})).unwrap();
+    s.execute(
+        "effect.set",
+        &json!({"ids": [a], "index": 0, "effect": {"type": "transform3D", "rotation": [10, 20, 5], "depth": 0, "origin": [50, 50], "backface": true}}),
+    )
+    .unwrap();
+    s.execute(
+        "effect.set",
+        &json!({"ids": [b], "index": 0, "effect": {"type": "transform3D", "rotation": [30, 40, 15], "depth": 0, "origin": [50, 50], "backface": true}}),
+    )
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    let mut u = Ui::new(s);
+    u.ctx.enable_accesskit();
+    open(&mut u, 0);
+
+    let at = preview_at(&mut u);
+    drag_preview(&mut u, at, vec2(30.0, -20.0));
+    let ta = transform(&u, a);
+    let tb = transform(&u, b);
+    assert_eq!(ta.rotation, [0.0, 35.0, 5.0], "the first layer keeps its own Z and gets the delta");
+    assert_eq!(tb.rotation, [20.0, 55.0, 15.0], "the second layer keeps its own Z and gets the delta");
+}
+
+#[test]
+fn one_preview_drag_is_one_undo_step() {
+    let (mut u, r) = setup_single();
+    open(&mut u, 0);
+    let before = u.app.session.undo_depth().0;
+    let at = preview_at(&mut u);
+    drag_preview(&mut u, at, vec2(40.0, 20.0));
+    assert_eq!(u.app.session.undo_depth().0, before + 1, "every frame of the drag, and its release, are one step");
+    assert_ne!(transform(&u, r).rotation, [0.0, 0.0, 0.0], "the drag changed the effect");
+    assert!(u.app.session.undo().unwrap(), "the drag's step can be undone");
+    assert_eq!(transform(&u, r).rotation, [0.0, 0.0, 0.0], "undo restores the rotation the drag started from");
+}
+
+#[test]
+fn a_click_in_the_preview_changes_nothing() {
+    let (mut u, r) = setup_single();
+    open(&mut u, 0);
+    let before = u.app.session.undo_depth().0;
+    let at = preview_at(&mut u);
+    click(&mut u, at);
+    assert_eq!(transform(&u, r).rotation, [0.0, 0.0, 0.0], "a click is not a drag");
+    assert_eq!(u.app.session.undo_depth().0, before, "a click records no undo step");
+}
+
+#[test]
+fn the_preview_says_it_can_be_dragged_to_rotate() {
+    let (mut u, _) = setup_single();
+    open(&mut u, 0);
+    let out = u.frame_output(vec![]);
+    let update = out.platform_output.accesskit_update.expect("the AccessKit tree");
+    let node = update.nodes.iter().find(|(_, n)| n.role() == Role::Image && n.label() == Some("Preview")).map(|(_, n)| n).expect("the cube preview");
+    assert_eq!(node.description(), Some("Drag to rotate"));
+}
+
+#[test]
+fn the_reset_button_sits_in_the_preview_tile() {
+    let (mut u, _) = setup_single();
+    open(&mut u, 0);
+    let preview = node_rect(&mut u, Role::Image, "Preview").expect("the cube preview");
+    let reset = node_rect(&mut u, Role::Button, "Reset").expect("the reset button");
+    assert!(preview.contains(reset.center()), "the reset sits on the preview tile: {reset:?} in {preview:?}");
 }

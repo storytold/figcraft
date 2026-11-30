@@ -92,6 +92,9 @@ pub struct CanvasState {
     /// The share of the canvas no render covered last frame: the page background showed there.
     pub uncovered: f32,
     dragging: bool,
+    /// The 3D gizmo drag under way: which part turns, and where the pointer last applied it
+    /// ([`gizmo3d::Drag`]).
+    pub(crate) gizmo3d: Option<gizmo3d::Drag>,
     space_pan: bool,
     middle_pan: Option<(Pos2, f64, f64)>,
     /// The zoom tool (Z held): zooming out (Alt) or in, and where its drag started.
@@ -175,6 +178,7 @@ impl Default for CanvasState {
             refine_latency_ms: None,
             uncovered: 0.0,
             dragging: false,
+            gizmo3d: None,
             space_pan: false,
             middle_pan: None,
             cursor: None,
