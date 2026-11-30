@@ -164,8 +164,14 @@ fn tools() -> Vec<Value> {
         tool(
             "list_commands",
             "List commands",
-            "List FigCraft commands: id, label, menu path, shortcut, whether it is undoable, and a parameter description. Every menu item, panel action and shortcut is a command; run one with run_command (or several as one undo step with batch). Most commands act on `ids` when given, else on the selection. Use `filter` to narrow (e.g. \"align\", \"layout\", \"variable\", \"style\", \"component\", \"proto\").",
-            obj(json!({"filter": string("Case-insensitive substring matched against id, label, menu path and parameter docs")}), &[]),
+            "List FigCraft commands: id, label, menu path, shortcut, whether it is undoable, and a parameter description. Every menu item, panel action and shortcut is a command; run one with run_command (or several as one undo step with batch). Most commands act on `ids` when given, else on the selection. Use `filter` to narrow (e.g. \"align\", \"layout\", \"variable\", \"style\", \"component\", \"proto\"). `brief: true` leaves the parameter docs out (a fraction of the size) and matches `filter` against the id, label and menu path only; read one command's parameters from the figcraft://command/{id} resource or by filtering on its id.",
+            obj(
+                json!({
+                    "filter": string("Case-insensitive substring matched against id, label, menu path and (unless brief) parameter docs"),
+                    "brief": {"type": "boolean", "description": "One line per command without parameter docs"}
+                }),
+                &[],
+            ),
             true,
         ),
         tool(
@@ -763,16 +769,19 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
 
 fn list_commands(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, String> {
     let filter = s_arg(a, "filter")?.map(str::to_lowercase).unwrap_or_default();
+    let brief = match a.get("brief") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(v)) => *v,
+        Some(_) => return Err("`brief` must be true or false".into()),
+    };
+    let fields: &[&str] = if brief { &["id", "label", "menu"] } else { &["id", "label", "menu", "params"] };
     let all = b.call("engine.commands", json!({}))?;
     let list: Vec<Value> = all
         .as_array()
         .map(|v| {
             v.iter()
                 .filter(|c| {
-                    filter.is_empty()
-                        || ["id", "label", "menu", "params"]
-                            .iter()
-                            .any(|k| c.get(*k).and_then(Value::as_str).is_some_and(|s| s.to_lowercase().contains(&filter)))
+                    filter.is_empty() || fields.iter().any(|k| c.get(*k).and_then(Value::as_str).is_some_and(|s| s.to_lowercase().contains(&filter)))
                 })
                 .cloned()
                 .collect()
@@ -782,7 +791,8 @@ fn list_commands(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResu
         return Ok(ToolResult::text(format!("no command matches `{filter}`")));
     }
     // One compact line per command keeps this readable for agents.
-    let mut out = format!("{} commands (id — label [menu] (shortcut) params; * = undoable):\n", list.len());
+    let head = if brief { "id — label [menu] (shortcut); * = undoable" } else { "id — label [menu] (shortcut) params; * = undoable" };
+    let mut out = format!("{} commands ({head}):\n", list.len());
     for c in &list {
         let g = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("");
         out.push_str(g("id"));
@@ -797,8 +807,10 @@ fn list_commands(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResu
         if !g("shortcut").is_empty() {
             out.push_str(&format!(" ({})", g("shortcut")));
         }
-        out.push(' ');
-        out.push_str(g("params"));
+        if !brief {
+            out.push(' ');
+            out.push_str(g("params"));
+        }
         out.push('\n');
     }
     Ok(ToolResult::text(out))

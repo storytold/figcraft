@@ -236,34 +236,50 @@ fn report_launch_profile_error(error: &str) -> ! {
     std::process::exit(2)
 }
 
+/// Whether `argv` begins with explicit `--launch-profile`/`--profile-root` flags followed
+/// immediately by `--` (which `craft-nightly` strips from `passthrough_args`).
+fn has_launcher_delimiter(argv: &[std::ffi::OsString]) -> bool {
+    let mut i = 0;
+    let mut saw_flag = false;
+    while let Some(arg) = argv.get(i).and_then(|a| a.to_str()) {
+        if arg == craft_nightly::LAUNCH_PROFILE_FLAG || arg == craft_nightly::PROFILE_ROOT_FLAG {
+            saw_flag = true;
+            i += 2;
+        } else if arg.starts_with("--launch-profile=") || arg.starts_with("--profile-root=") {
+            saw_flag = true;
+            i += 1;
+        } else {
+            return saw_flag && arg == "--";
+        }
+    }
+    false
+}
+
 /// Select the immutable launch profile before any startup service or side effect, and answer the
 /// version query first: `None` means the query did (there is nothing left to start).
 ///
-/// Stable keeps its arguments and its directory policy untouched; only a Nightly build answers the
-/// Launcher's `--launch-profile nightly-v1 --profile-root <dir> --version` form.
+/// Stable keeps its arguments and its directory policy untouched; a Nightly build self-isolates
+/// into `craft_nightly::canonical_profile_root("figcraft")` on direct launch or uses the
+/// Launcher's `--launch-profile nightly-v1 --profile-root <dir>` override.
 fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
     let argv: Vec<_> = std::env::args_os().skip(1).collect();
     let nightly_build = build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1;
-    if nightly_build && (build_flavor::version_query(&argv) || launch_profile::version_query(&argv)) {
+    // A bare version query must not resolve HOME or LOCALAPPDATA.
+    if nightly_build && matches!(argv.as_slice(), [arg] if arg == "--version" || arg == "-V") {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), "FigCraft {}", build_flavor::version(build_flavor::COMPILED, env!("FIGCRAFT_BUILT_VERSION")));
+        return None;
+    }
+    let launcher_delimited = nightly_build && has_launcher_delimiter(&argv);
+    let early = launch_profile::prepare(build_flavor::COMPILED, argv).unwrap_or_else(|error| report_launch_profile_error(&error.to_string()));
+    if nightly_build && early.is_version_query() {
         // Before root validation, logging, the update helper, fonts or any window: a runner reads
         // this line and the process ends. Nothing else may be printed here.
         use std::io::Write as _;
         let _ = writeln!(std::io::stdout(), "FigCraft {}", build_flavor::version(build_flavor::COMPILED, env!("FIGCRAFT_BUILT_VERSION")));
         return None;
     }
-    let early = launch_profile::parse(argv)
-        .and_then(|launch| {
-            build_flavor::require_profile(build_flavor::COMPILED, &launch.profile)?;
-            initialize_nightly_identity()?;
-            Ok(launch)
-        })
-        .and_then(|launch| {
-            launch_profile::prepare(launch, |root| {
-                launch_profile::validate_root(root, |key| std::env::var_os(key), std::env::current_exe().ok().as_deref())
-            })
-        })
-        .unwrap_or_else(|error| report_launch_profile_error(&error));
-    if let Err(error) = launch_profile::install(early.profile) {
+    if let Err(error) = initialize_nightly_identity() {
         report_launch_profile_error(&error);
     }
     if let Some(root) = launch_profile::current().root() {
@@ -273,7 +289,12 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
         // fonts inside its own profile instead.
         figcraft_engine::fonts::download::use_store_dir(root.join("Fonts"));
     }
-    Some(early.args)
+    let args = if launcher_delimited {
+        std::iter::once(std::ffi::OsString::from("--")).chain(early.passthrough_args).collect()
+    } else {
+        early.passthrough_args
+    };
+    Some(args)
 }
 
 fn open_startup_files(app: &mut FigApp, files: &[String]) {
@@ -697,5 +718,26 @@ mod refusal_dialog_tests {
         assert!(!refusal_dialog(BuildFlavor::NightlyV1, true, true), "macOS has no run loop yet: the modal would hang");
         assert!(!refusal_dialog(BuildFlavor::NightlyV1, false, false), "a headless session has no box");
         assert!(!refusal_dialog(BuildFlavor::Stable, true, false), "only a nightly refusal explains itself in a box");
+    }
+}
+
+#[cfg(test)]
+mod launcher_delimiter_tests {
+    use std::ffi::OsString;
+
+    use super::has_launcher_delimiter;
+
+    fn args(values: &[&str]) -> Vec<OsString> {
+        values.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn recognizes_delimiter_immediately_after_nightly_header_flags() {
+        assert!(has_launcher_delimiter(&args(&["--launch-profile", "nightly-v1", "--profile-root", "/tmp/p", "--", "a.figcraft"])));
+        assert!(has_launcher_delimiter(&args(&["--launch-profile=nightly-v1", "--profile-root=/tmp/p", "--"])));
+        assert!(!has_launcher_delimiter(&args(&["--launch-profile", "nightly-v1", "--profile-root", "/tmp/p", "a.figcraft", "--", "b.figcraft"])));
+        assert!(!has_launcher_delimiter(&args(&["--launch-profile", "nightly-v1", "--profile-root", "/tmp/p"])));
+        assert!(!has_launcher_delimiter(&args(&["--", "a.figcraft"])));
+        assert!(!has_launcher_delimiter(&args(&[])));
     }
 }
