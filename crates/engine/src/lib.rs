@@ -195,6 +195,8 @@ mod al_direction_tests;
 #[cfg(test)]
 mod al_drag_tests;
 #[cfg(test)]
+mod al_grid_tests;
+#[cfg(test)]
 mod al_keys_tests;
 #[cfg(test)]
 mod al_nesting_tests;
