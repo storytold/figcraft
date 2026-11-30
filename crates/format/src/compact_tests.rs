@@ -417,3 +417,22 @@ fn bench_compact_format() {
         );
     }
 }
+
+#[test]
+fn mirrored_instance_corner_style_override_roundtrips() {
+    let mut doc = build_component_instances_doc(1, 4, 5);
+    let target_id = doc.nodes().find(|n| n.source.is_some() && matches!(n.kind, NodeKind::Rectangle)).expect("mirrored rectangle").id;
+    {
+        let node = doc.get_mut(target_id).unwrap();
+        node.corners.radii = [8.0; 4];
+        node.corners.style = figcraft_doc::geom::CornerStyle::Chamfer;
+    }
+    let src_id = doc.node(target_id).unwrap().source.unwrap();
+    doc.get_mut(src_id).unwrap().corners.radii = [8.0; 4];
+
+    let bytes = save_bytes(&doc, None).unwrap();
+    let (back, issues) = load_bytes(&bytes).unwrap();
+    assert!(issues.is_empty());
+    assert_docs_exact(&doc, &back);
+    assert_eq!(back.node(target_id).unwrap().corners.style, figcraft_doc::geom::CornerStyle::Chamfer);
+}

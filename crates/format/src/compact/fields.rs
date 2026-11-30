@@ -369,7 +369,9 @@ fn eq_opt_f64(a: Option<f64>, b: Option<f64>) -> bool {
 }
 
 fn eq_corners(a: &Corners, b: &Corners) -> bool {
-    a.radii.iter().zip(&b.radii).all(|(x, y)| eq_f64(x, y)) && eq_f64(&a.smoothing, &b.smoothing)
+    let Corners { radii: ra, smoothing: sa, style: sta } = a;
+    let Corners { radii: rb, smoothing: sb, style: stb } = b;
+    ra.iter().zip(rb).all(|(x, y)| eq_f64(x, y)) && eq_f64(sa, sb) && sta == stb
 }
 
 fn eq_child_layout(a: &ChildLayout, b: &ChildLayout) -> bool {
