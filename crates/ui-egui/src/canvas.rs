@@ -92,7 +92,7 @@ pub struct CanvasState {
     /// The share of the canvas no render covered last frame: the page background showed there.
     pub uncovered: f32,
     dragging: bool,
-    /// The 3D gizmo drag under way: which part turns, and where the pointer last applied it
+    /// The 3D gizmo drag under way: which ring turns, and where the pointer last applied it
     /// ([`gizmo3d::Drag`]).
     pub(crate) gizmo3d: Option<gizmo3d::Drag>,
     space_pan: bool,

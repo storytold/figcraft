@@ -1,8 +1,9 @@
 //! The floating 3D transform panel, driven through egui headless: it opens for an open 3D effect
 //! row, closes on Escape, edits each layer's whole effect, shows "Mixed" and keeps every other
-//! value each layer had, and resets to the defaults.
+//! value each layer had, drags its cube preview, toggles its back face switch, and resets to the
+//! defaults.
 
-use egui::accesskit::Role;
+use egui::accesskit::{Role, Toggled};
 use egui::{Event, Id, Key, Modifiers, Pos2, pos2, vec2};
 use figcraft_doc::{EffectKind, NodeId, Transform3D};
 use figcraft_engine::Session;
@@ -74,6 +75,32 @@ fn node_rect(u: &mut Ui, role: Role, label: &str) -> Option<egui::Rect> {
         .map(|b| egui::Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)))
 }
 
+/// The back face switch's announced state (`None` when it is absent).
+fn switch_state(u: &mut Ui) -> Option<Toggled> {
+    let out = u.frame_output(vec![]);
+    let update = out.platform_output.accesskit_update?;
+    update.nodes.iter().find(|(_, n)| n.role() == Role::Switch && n.label() == Some("Show back face")).and_then(|(_, n)| n.toggled())
+}
+
+/// The bounds of what the preview painted into `clip` (the cube and its pivot dot).
+fn painted_bounds(out: &egui::FullOutput, clip: egui::Rect) -> Option<egui::Rect> {
+    let mut bounds: Option<egui::Rect> = None;
+    for clipped in &out.shapes {
+        if clipped.clip_rect != clip {
+            continue;
+        }
+        for shape in crate::live_tests::flat(std::slice::from_ref(clipped)) {
+            let rect = match shape {
+                egui::Shape::Path(p) => egui::Rect::from_points(&p.points),
+                egui::Shape::Circle(c) => egui::Rect::from_center_size(c.center, vec2(c.radius * 2.0, c.radius * 2.0)),
+                _ => continue,
+            };
+            bounds = Some(bounds.map_or(rect, |b| b.union(rect)));
+        }
+    }
+    bounds
+}
+
 fn transform(u: &Ui, n: NodeId) -> Transform3D {
     match &u.app.session.doc().unwrap().node(n).unwrap().effects[0].kind {
         EffectKind::Transform3D(t) => t.clone(),
@@ -123,9 +150,11 @@ fn the_panel_edits_the_whole_effect_and_reset_restores_its_defaults() {
     let t = transform(&u, r);
     assert_eq!((t.origin, t.depth, t.rotation), ([0.0, 50.0], 100.0, [0.0, 0.0, 45.0]));
 
-    let at = control(&mut u, Role::CheckBox, "Show back face").expect("the back face checkbox");
+    let at = control(&mut u, Role::Switch, "Show back face").expect("the back face switch");
+    let before = u.app.session.undo_depth().0;
     click(&mut u, at);
     assert!(!transform(&u, r).backface);
+    assert_eq!(u.app.session.undo_depth().0, before + 1, "one switch click is one undo step");
 
     type_into(&mut u, "Origin Y", "0", Key::Enter);
     let at = control(&mut u, Role::Button, "Reset").expect("the reset button");
@@ -153,6 +182,9 @@ fn a_mixed_selection_shows_mixed_and_keeps_each_layers_other_values() {
     let mut u = Ui::new(s);
     u.ctx.enable_accesskit();
     open(&mut u, 0);
+
+    // Differing back faces show a mixed switch; the values themselves stay as they were.
+    assert_eq!(switch_state(&mut u), Some(Toggled::Mixed), "differing back faces show a mixed switch");
 
     // The differing values show Mixed, and a typed edit sets only that field on each layer.
     assert_eq!(field(&mut u, "Depth").1, "Mixed");
@@ -292,4 +324,63 @@ fn the_reset_button_sits_in_the_preview_tile() {
     let preview = node_rect(&mut u, Role::Image, "Preview").expect("the cube preview");
     let reset = node_rect(&mut u, Role::Button, "Reset").expect("the reset button");
     assert!(preview.contains(reset.center()), "the reset sits on the preview tile: {reset:?} in {preview:?}");
+}
+
+#[test]
+fn the_pivot_dot_stays_at_the_preview_centre_for_any_origin() {
+    let (mut u, r) = setup_single();
+    open(&mut u, 0);
+    for origin in [[0.0, 0.0], [100.0, 100.0]] {
+        u.app.run(
+            "effect.set",
+            json!({"ids": [r], "index": 0, "effect": {"type": "transform3D", "rotation": [20, 35, 10], "depth": 0, "origin": origin, "backface": true}}),
+        );
+        let preview = node_rect(&mut u, Role::Image, "Preview").expect("the cube preview");
+        let out = u.frame_output(vec![]);
+        let shapes = crate::live_tests::flat(&out.shapes);
+        let centre = preview.center();
+        assert!(
+            shapes.iter().any(|s| matches!(s, egui::Shape::Circle(c) if c.radius > 2.0 && c.center.distance(centre) < 0.5)),
+            "the pivot dot stays at the preview centre for origin {origin:?}"
+        );
+        let cube = painted_bounds(&out, preview).expect("the cube");
+        assert!(cube.center().distance(centre) < preview.height() / 8.0, "the cube stays around the preview centre for origin {origin:?}: {cube:?}");
+    }
+}
+
+#[test]
+fn the_taller_preview_lays_out_inside_the_panel() {
+    let (mut u, _) = setup_single();
+    open(&mut u, 0);
+    let panel = node_rect(&mut u, Role::Group, "3D transform").expect("the 3D panel");
+    let preview = node_rect(&mut u, Role::Image, "Preview").expect("the cube preview");
+    assert!(preview.height() > preview.width() / 2.0, "the preview is a tall tile: {preview:?}");
+    assert!(panel.contains_rect(preview), "the preview stays inside the panel: {preview:?} in {panel:?}");
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, u.screen);
+    assert!(screen.contains_rect(panel), "the panel stays on the window: {panel:?} in {screen:?}");
+}
+
+#[test]
+fn the_back_face_switch_announces_its_state() {
+    let (mut u, r) = setup_single();
+    open(&mut u, 0);
+    assert_eq!(switch_state(&mut u), Some(Toggled::True), "the default shows the back face");
+    let at = control(&mut u, Role::Switch, "Show back face").expect("the back face switch");
+    click(&mut u, at);
+    assert!(!transform(&u, r).backface);
+    assert_eq!(switch_state(&mut u), Some(Toggled::False), "the switch follows the effect");
+}
+
+#[test]
+fn the_back_face_switch_toggles_from_the_keyboard() {
+    let (mut u, r) = setup_single();
+    open(&mut u, 0);
+    u.ctx.memory_mut(|m| m.request_focus(Id::unique(("fx", "backface", 0))));
+    u.frame(vec![]);
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "Show back face", "the switch takes the keyboard");
+    assert!(transform(&u, r).backface);
+    key(&mut u, Key::Space);
+    assert!(!transform(&u, r).backface, "Space toggles the focused switch");
+    key(&mut u, Key::Enter);
+    assert!(transform(&u, r).backface, "Enter toggles it back");
 }

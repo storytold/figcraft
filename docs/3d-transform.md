@@ -36,7 +36,7 @@ parameter object that names only `depth` resets the rotations and the origin to 
 | **Rotation X**, **Rotation Y**, **Rotation Z** | degrees | 0° each | Euler angles, applied X first, then Y, then Z (`Rz * Ry * Rx`). Not clamped: 360° and values beyond it are accepted. |
 | **Depth** | document units | 0 | Translation along the layer's local Z axis, applied before projection. |
 | **Origin X**, **Origin Y** | percent of the layer's own box | 50% each | The pivot the rotation turns about. 0%/0% is the top-left corner, 50%/50% the centre, 100%/100% the bottom-right corner. Values are clamped to 0–100%. |
-| **Show back face** | checkbox | on | With it on, a layer turned past edge-on still paints; with it off, the layer paints nothing while its back face is towards the viewer. |
+| **Show back face** | switch | on | With it on, a layer turned past edge-on still paints; with it off, the layer paints nothing while its back face is towards the viewer. |
 
 With y-down screen coordinates and z towards the viewer, the sign convention is:
 
@@ -146,14 +146,15 @@ is computed.
 ## Floating panel
 
 Opening a 3D effect row's settings draws a floating panel titled **3D transform** with a small
-**Beta** badge, a close button, a reset button and an interactive cube preview. The panel carries
-Rotation X/Y/Z, Depth, the 3×3 origin grid with Origin X/Y percentages, and the **Show back face**
-checkbox. Escape closes it.
+**Beta** badge, a close button, a reset button and a tall interactive cube preview. The panel
+carries Rotation X/Y/Z, Depth, the 3×3 origin grid with Origin X/Y percentages, and the **Show back
+face** switch. Escape closes it.
 
-The cube preview shows the layer as one highlighted face with the origin dot on it and follows the
-current rotation. Dragging inside it turns the layer: horizontal movement changes Rotation Y,
-vertical changes Rotation X, and Z is left alone. A drag is one undo step, and with several layers
-selected the same delta is added to each layer's own rotation.
+The cube preview shows the layer as one highlighted face and follows the current rotation. Its
+origin dot stays at the centre of the preview while the cube pivots around it, so the preview never
+drifts when Origin X/Y changes. Dragging inside it turns the layer: horizontal movement changes
+Rotation Y, vertical changes Rotation X, and Z is left alone. A drag is one undo step, and with
+several layers selected the same delta is added to each layer's own rotation.
 
 The origin grid's nine dots set the pivot to 0/50/100 percent on each axis; `Top left` is `0%/0%`
 and `Centre` is `50%/50%`. The dots are keyboard reachable and carry translated names and their
@@ -166,13 +167,13 @@ that broader mixed-list row is a remaining gap.
 
 ## Canvas gizmo and selection
 
-Selecting one layer with a visible 3D effect draws a gizmo at its projected origin: a projected
-ring and a horizontal and vertical axis, in theme colours. The ring follows the tilt, so it becomes
-an ellipse; the axes turn with the layer. Dragging the horizontal axis changes Rotation Y, the
-vertical axis changes Rotation X, and dragging the ring changes Rotation Z by the swept angle. The
-drag is one undo step and consumes the press, so it does not also start a selection drag. The gizmo
-is hidden in Dev Mode, while editing text or vectors, while measuring, while the selection is
-hidden, and while a selection drag is in progress.
+Selecting one layer with a visible 3D effect draws a sphere centred on the layer's projected origin,
+with three rotation rings wrapping it: a vertical X ring, a horizontal Y ring and a circular Z ring
+in theme colours. Dragging a ring rotates the layer about that ring's axis by the screen angle swept
+around the origin: X ring → Rotation X, Y ring → Rotation Y, Z ring → Rotation Z. The drag is one
+undo step and consumes the press, so it does not also start a selection drag. The gizmo is hidden in
+Dev Mode, while editing text or vectors, while measuring, while the selection is hidden, and while a
+selection drag is in progress.
 
 The solid hover and selection outline follows the projected shape, including paths such as ellipses
 and vectors. The dashed transform box, the corner handles and the size badge stay on the layer's 2D
@@ -249,10 +250,11 @@ session in the running app. The automated tests are:
   other values.
 - `crates/ui-egui/src/widgets/origin_grid.rs` and `crates/ui-egui/src/transform3d_panel_tests.rs`:
   the 3×3 preset mapping, click/keyboard selection, the floating panel opening and closing, reset,
-  mixed values, per-layer edits and the cube preview's horizontal/vertical drag.
+  mixed values, per-layer edits, the back-face switch and the cube preview's horizontal/vertical
+  drag, fixed centre and taller layout.
 - `crates/ui-egui/src/canvas/gizmo3d_tests.rs` and `crates/ui-egui/src/canvas/outline_tests.rs`:
-  the projected gizmo ring/axes and origin, dragging each axis/ring (and its one undo step), the
-  projected solid outline versus the 2D transform box, and shaped outlines such as ellipses.
+  the sphere, the three rings and their orientations, dragging each ring (and its one undo step),
+  the projected solid outline versus the 2D transform box, and shaped outlines such as ellipses.
 - The doc marquee tests cover a projected diamond corner outside the 2D box and a back-face-off
   layer.
 

@@ -56,17 +56,17 @@ fn transform(u: &Ui, n: NodeId) -> Transform3D {
     }
 }
 
-/// The middle of the checkbox labelled `label` in the AccessKit tree.
-fn checkbox(u: &mut Ui, label: &str) -> Pos2 {
+/// The middle of the switch labelled `label` in the AccessKit tree.
+fn switch(u: &mut Ui, label: &str) -> Pos2 {
     let out = u.frame_output(vec![]);
     let nodes = out.platform_output.accesskit_update.unwrap().nodes;
     nodes
         .iter()
-        .filter(|(_, n)| n.role() == Role::CheckBox && n.label() == Some(label))
+        .filter(|(_, n)| n.role() == Role::Switch && n.label() == Some(label))
         .filter_map(|(_, n)| n.bounds())
         .map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
         .next()
-        .unwrap_or_else(|| panic!("no checkbox {label:?}"))
+        .unwrap_or_else(|| panic!("no switch {label:?}"))
 }
 
 /// A rectangle, its 3D transform effect added and its settings open in the Design panel.
@@ -104,9 +104,9 @@ fn a_transform3d_field_sets_the_whole_effect_and_keeps_its_other_values() {
     let t = transform(&u, r);
     assert_eq!((t.origin, t.depth, t.rotation), ([0.0, 50.0], 100.0, [0.0, 0.0, 45.0]));
 
-    // Backface: checked shows the back face; unchecking hides it and keeps the fields.
+    // Backface: on shows the back face; switching it off keeps the fields.
     scroll_to(&mut u, field_id(0, "originY"));
-    let at = checkbox(&mut u, "Show back face");
+    let at = switch(&mut u, "Show back face");
     click(&mut u, at);
     let t = transform(&u, r);
     assert!(!t.backface);

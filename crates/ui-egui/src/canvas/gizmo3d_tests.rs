@@ -1,8 +1,8 @@
-//! The 3D transform gizmo: its ring and axes follow the layer's projected 3D shape, the effect's
-//! origin moves it with the pivot, and dragging it turns the selected layer.
+//! The 3D transform gizmo: a sphere on the effect's origin with a ring for each rotation axis,
+//! each ring draggable to turn its own rotation.
 
 use egui::{Pos2, Shape, vec2};
-use figcraft_doc::{Document, NodeId};
+use figcraft_doc::NodeId;
 use figcraft_engine::Session;
 use figcraft_geom::Point;
 use serde_json::{Value, json};
@@ -26,14 +26,6 @@ fn transform(s: &mut Session, n: NodeId, rotation: [f64; 3], origin: [f64; 2]) {
     s.execute("effect.set", &json!({"ids": [n], "index": 0, "effect": effect})).unwrap();
 }
 
-/// The ring's screen points (the gizmo's first shape).
-fn ring_points(shapes: &[Shape]) -> Vec<Pos2> {
-    match shapes.first() {
-        Some(Shape::Path(path)) => path.points.clone(),
-        other => panic!("the first gizmo shape is the ring, got {other:?}"),
-    }
-}
-
 /// The screen bounds of `points`: left, top, width and height.
 fn bounds(points: &[Pos2]) -> (f32, f32, f32, f32) {
     let xs = points.iter().map(|p| p.x);
@@ -41,23 +33,6 @@ fn bounds(points: &[Pos2]) -> (f32, f32, f32, f32) {
     let (x0, x1) = xs.fold((f32::MAX, f32::MIN), |(a, b), x| (a.min(x), b.max(x)));
     let (y0, y1) = ys.fold((f32::MAX, f32::MIN), |(a, b), y| (a.min(y), b.max(y)));
     (x0, y0, x1 - x0, y1 - y0)
-}
-
-/// The middle of the ring on screen (its bounds' centre: the ring has points on both axes).
-fn ring_centre(shapes: &[Shape]) -> Pos2 {
-    let (x, y, w, h) = bounds(&ring_points(shapes));
-    Pos2::new(x + w / 2.0, y + h / 2.0)
-}
-
-/// `n`'s box on screen, at the transform the canvas draws with.
-fn screen_box(app: &crate::FigApp, doc: &Document, n: NodeId) -> (f32, f32, f32, f32) {
-    let node = doc.node(n).unwrap();
-    let world = doc.world_render_transform(n);
-    let corners = [Point::new(0.0, 0.0), Point::new(node.width, 0.0), Point::new(node.width, node.height), Point::new(0.0, node.height)].map(|p| {
-        let q = world * p;
-        app.to_screen(q.x, q.y)
-    });
-    bounds(&corners)
 }
 
 /// `n`'s gizmo as the app now draws and hit-tests it.
@@ -69,6 +44,12 @@ fn geometry(u: &Ui, n: NodeId) -> Geometry {
 /// `n`'s own 3D rotation.
 fn rotation(u: &Ui, n: NodeId) -> [f64; 3] {
     u.app.session.doc().unwrap().node(n).unwrap().transform_3d().unwrap().rotation
+}
+
+/// `p` turned a quarter turn clockwise around `centre` on screen.
+fn clockwise(p: Pos2, centre: Pos2) -> Pos2 {
+    let arm = p - centre;
+    centre + vec2(-arm.y, arm.x)
 }
 
 /// Press at `from`, drag to `to` in steps and release.
@@ -97,8 +78,9 @@ fn a_hidden_layer_has_no_gizmo() {
     assert!(gizmo_shapes(&u.app, &doc, n).is_empty(), "a hidden layer draws no gizmo");
 }
 
+/// The gizmo draws a sphere (its fill and its border) and one closed ring for each rotation axis.
 #[test]
-fn a_tilted_layer_gets_a_ring_and_two_axes() {
+fn a_layer_with_a_3d_effect_gets_a_sphere_and_three_rings() {
     let mut s = Session::new();
     let n = rectangle(&mut s);
     transform(&mut s, n, [45.0, 0.0, 0.0], [50.0, 50.0]);
@@ -106,106 +88,122 @@ fn a_tilted_layer_gets_a_ring_and_two_axes() {
     let u = Ui::new(s);
     let doc = u.app.session.doc().unwrap().clone();
     let shapes = gizmo_shapes(&u.app, &doc, n);
-    assert_eq!(shapes.len(), 3, "the ring and one axis each way");
-    assert!(ring_points(&shapes).len() > 8, "the ring is a projected circle, not a segment");
-    assert!(matches!(shapes.get(1), Some(Shape::LineSegment { .. })), "the horizontal axis is a line");
-    assert!(matches!(shapes.get(2), Some(Shape::LineSegment { .. })), "the vertical axis is a line");
+    assert_eq!(shapes.len(), 5, "the sphere's fill and border, then one ring each way");
+    assert!(matches!(shapes[0], Shape::Circle(_)), "the sphere's fill is a circle");
+    assert!(matches!(shapes[1], Shape::Circle(_)), "the sphere's border is a circle");
+    for (i, ring) in shapes[2..].iter().enumerate() {
+        match ring {
+            Shape::Path(path) => assert!(path.points.len() > 8, "ring {i} is a smooth closed line"),
+            other => panic!("ring {i} is a closed line, got {other:?}"),
+        }
+    }
 }
 
-/// A 45° X rotation foreshortens the ring vertically: it is an ellipse, not the flat circle the
-/// untransformed layer would have.
+/// The sphere and every ring share the effect's projected origin, and the rings wrap the sphere:
+/// each passes inside it and reaches its edge.
 #[test]
-fn the_projected_ring_follows_the_tilt() {
-    let mut s = Session::new();
-    let flat = rectangle(&mut s);
-    transform(&mut s, flat, [0.0; 3], [50.0, 50.0]);
-    let tilted = rectangle(&mut s);
-    transform(&mut s, tilted, [45.0, 0.0, 0.0], [50.0, 50.0]);
-    let u = Ui::new(s);
-    let doc = u.app.session.doc().unwrap().clone();
-    let (_, _, flat_w, flat_h) = bounds(&ring_points(&gizmo_shapes(&u.app, &doc, flat)));
-    let (_, _, tilt_w, tilt_h) = bounds(&ring_points(&gizmo_shapes(&u.app, &doc, tilted)));
-    assert!((flat_w - flat_h).abs() < flat_w * 0.02, "the flat ring is a circle: {flat_w} by {flat_h}");
-    assert!(tilt_h < tilt_w * 0.85, "the 45° ring is shorter than it is wide: {tilt_w} by {tilt_h}");
-    assert!(tilt_h > tilt_w * 0.5, "the 45° ring keeps the layer's height less of its width: {tilt_w} by {tilt_h}");
-}
-
-/// Origin X = 0% puts the gizmo on the layer's left edge; 50% keeps it in the middle.
-#[test]
-fn origin_x_moves_the_gizmo_toward_the_left_edge() {
-    let mut s = Session::new();
-    let centred = rectangle(&mut s);
-    transform(&mut s, centred, [0.0; 3], [50.0, 50.0]);
-    let left = rectangle(&mut s);
-    transform(&mut s, left, [0.0; 3], [0.0, 50.0]);
-    let u = Ui::new(s);
-    let doc = u.app.session.doc().unwrap().clone();
-    let middle = ring_centre(&gizmo_shapes(&u.app, &doc, centred));
-    let at_left = ring_centre(&gizmo_shapes(&u.app, &doc, left));
-    let (box_left, ..) = screen_box(&u.app, &doc, left);
-    assert!(at_left.x < middle.x - 40.0, "0% moves the gizmo left of the centre: {} then {}", at_left.x, middle.x);
-    assert!((at_left.x - box_left).abs() < 1.0, "0% sits on the layer's left edge: {} against {box_left}", at_left.x);
-}
-
-/// The horizontal axis drags along X and turns Rotation Y only; the layer's X and Z stay put.
-#[test]
-fn dragging_the_horizontal_axis_turns_only_rotation_y() {
+fn the_sphere_and_rings_are_centred_on_the_projected_origin() {
     let mut s = Session::new();
     let n = rectangle(&mut s);
-    transform(&mut s, n, [10.0, 20.0, 30.0], [50.0, 50.0]);
+    transform(&mut s, n, [15.0, 25.0, 35.0], [30.0, 70.0]);
     s.execute("select.set", &json!({"ids": [n]})).unwrap();
-    let mut u = Ui::new(s);
-    let [a, b] = geometry(&u, n).axes[0];
-    // Not the middle: both axes cross there, and the horizontal one is tested first.
-    let start = a + (b - a) * 0.25;
-    let end = start + vec2(80.0, 48.0);
-    drag(&mut u, start, end);
-
-    let r = rotation(&u, n);
-    assert!((r[1] - 60.0).abs() < 0.5, "a rightward drag adds dx * 0.5 to Rotation Y: {r:?}");
-    assert_eq!([r[0], r[2]], [10.0, 30.0], "Rotation X and Z are untouched: {r:?}");
+    let u = Ui::new(s);
+    let doc = u.app.session.doc().unwrap().clone();
+    let node = doc.node(n).unwrap();
+    let origin = doc.world_render_transform(n) * Point::new(node.width * 0.3, node.height * 0.7);
+    let expected = u.app.to_screen(origin.x, origin.y);
+    let g = geometry(&u, n);
+    assert!((g.centre - expected).length() < 0.5, "the sphere sits on the effect's origin: {:?} against {expected:?}", g.centre);
+    for (i, ring) in g.rings.iter().enumerate() {
+        let far = ring.iter().map(|p| (*p - g.centre).length()).fold(f32::MIN, f32::max);
+        assert!((far - g.radius).abs() < 1.0, "ring {i} reaches the sphere's edge: {far} against {}", g.radius);
+    }
+    for (i, ring) in g.rings[..2].iter().enumerate() {
+        let near = ring.iter().map(|p| (*p - g.centre).length()).fold(f32::MAX, f32::min);
+        assert!(near < g.radius * 0.5, "ring {i} passes inside the sphere: {near} against {}", g.radius);
+    }
 }
 
-/// The vertical axis drags along Y and turns Rotation X only.
+/// The X ring is the tall one, the Y ring the wide one, and the Z ring is the sphere's circle.
 #[test]
-fn dragging_the_vertical_axis_turns_only_rotation_x() {
+fn the_x_y_and_z_rings_have_their_own_orientations() {
     let mut s = Session::new();
     let n = rectangle(&mut s);
-    transform(&mut s, n, [10.0, 20.0, 30.0], [50.0, 50.0]);
+    transform(&mut s, n, [0.0; 3], [50.0, 50.0]);
     s.execute("select.set", &json!({"ids": [n]})).unwrap();
-    let mut u = Ui::new(s);
-    let [a, b] = geometry(&u, n).axes[1];
-    // Not the middle: both axes cross there, and the horizontal one is tested first.
-    let start = a + (b - a) * 0.25;
-    let end = start + vec2(-30.0, 60.0);
-    drag(&mut u, start, end);
-
-    let r = rotation(&u, n);
-    assert!((r[0] - 40.0).abs() < 0.5, "a downward drag adds dy * 0.5 to Rotation X: {r:?}");
-    assert_eq!([r[1], r[2]], [20.0, 30.0], "Rotation Y and Z are untouched: {r:?}");
+    let u = Ui::new(s);
+    let g = geometry(&u, n);
+    let (_, _, xw, xh) = bounds(&g.rings[0]);
+    assert!(xh > xw * 2.0, "the X ring is a vertical ellipse: {xw} by {xh}");
+    let (_, _, yw, yh) = bounds(&g.rings[1]);
+    assert!(yw > yh * 2.0, "the Y ring is a horizontal ellipse: {yw} by {yh}");
+    let (_, _, zw, zh) = bounds(&g.rings[2]);
+    assert!((zw - zh).abs() < (zw + zh) * 0.01, "the Z ring is a circle: {zw} by {zh}");
 }
 
-/// A drag around the ring turns Rotation Z by the angle swept about the projected origin.
+/// A layer too small for a quarter of its side still gets the 12-point sphere.
 #[test]
-fn dragging_the_ring_turns_only_rotation_z() {
+fn a_tiny_layer_keeps_the_radius_floor() {
+    let mut s = Session::new();
+    let n = id(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap());
+    transform(&mut s, n, [0.0; 3], [50.0, 50.0]);
+    s.execute("select.set", &json!({"ids": [n]})).unwrap();
+    let u = Ui::new(s);
+    assert!(geometry(&u, n).radius >= 12.0 - 1e-3, "a tiny layer's sphere keeps the 12-point floor");
+}
+
+/// A clockwise quarter turn of the X ring turns Rotation X only.
+#[test]
+fn dragging_the_x_ring_turns_only_rotation_x() {
     let mut s = Session::new();
     let n = rectangle(&mut s);
     transform(&mut s, n, [10.0, 20.0, 30.0], [50.0, 50.0]);
     s.execute("select.set", &json!({"ids": [n]})).unwrap();
     let mut u = Ui::new(s);
     let g = geometry(&u, n);
-    // A point on the ring a quarter turn clockwise round the origin: a clockwise sweep is +Z.
-    let start = g.ring[12];
-    let arm = start - g.centre;
-    let end = g.centre + vec2(-arm.y, arm.x);
-    drag(&mut u, start, end);
+    let start = g.rings[0][12];
+    drag(&mut u, start, clockwise(start, g.centre));
 
     let r = rotation(&u, n);
-    assert!((r[2] - 120.0).abs() < 1.0, "a quarter turn clockwise adds 90° to Rotation Z: {r:?}");
+    assert!((r[0] - 100.0).abs() < 1.0, "a clockwise quarter turn adds 90° to Rotation X: {r:?}");
+    assert_eq!([r[1], r[2]], [20.0, 30.0], "Rotation Y and Z are untouched: {r:?}");
+}
+
+/// A clockwise quarter turn of the Y ring turns Rotation Y only.
+#[test]
+fn dragging_the_y_ring_turns_only_rotation_y() {
+    let mut s = Session::new();
+    let n = rectangle(&mut s);
+    transform(&mut s, n, [10.0, 20.0, 30.0], [50.0, 50.0]);
+    s.execute("select.set", &json!({"ids": [n]})).unwrap();
+    let mut u = Ui::new(s);
+    let g = geometry(&u, n);
+    let start = g.rings[1][12];
+    drag(&mut u, start, clockwise(start, g.centre));
+
+    let r = rotation(&u, n);
+    assert!((r[1] - 110.0).abs() < 1.0, "a clockwise quarter turn adds 90° to Rotation Y: {r:?}");
+    assert_eq!([r[0], r[2]], [10.0, 30.0], "Rotation X and Z are untouched: {r:?}");
+}
+
+/// A clockwise quarter turn of the Z ring turns Rotation Z only.
+#[test]
+fn dragging_the_z_ring_turns_only_rotation_z() {
+    let mut s = Session::new();
+    let n = rectangle(&mut s);
+    transform(&mut s, n, [10.0, 20.0, 30.0], [50.0, 50.0]);
+    s.execute("select.set", &json!({"ids": [n]})).unwrap();
+    let mut u = Ui::new(s);
+    let g = geometry(&u, n);
+    let start = g.rings[2][12];
+    drag(&mut u, start, clockwise(start, g.centre));
+
+    let r = rotation(&u, n);
+    assert!((r[2] - 120.0).abs() < 1.0, "a clockwise quarter turn adds 90° to Rotation Z: {r:?}");
     assert_eq!([r[0], r[1]], [10.0, 20.0], "Rotation X and Y are untouched: {r:?}");
 }
 
-/// The whole drag is one interaction: one undo step puts every rotation back.
+/// The whole drag is one interaction: one undo step puts the rotation back.
 #[test]
 fn one_gizmo_drag_is_one_undo_step() {
     let mut s = Session::new();
@@ -214,14 +212,36 @@ fn one_gizmo_drag_is_one_undo_step() {
     s.execute("select.set", &json!({"ids": [n]})).unwrap();
     let mut u = Ui::new(s);
     let before = u.app.session.undo_depth().0;
-    let [a, b] = geometry(&u, n).axes[0];
-    let start = a + (b - a) * 0.25;
-    drag(&mut u, start, start + vec2(40.0, 0.0));
-    assert!(rotation(&u, n)[1] > 5.0, "the drag turned the layer");
+    let g = geometry(&u, n);
+    let start = g.rings[0][12];
+    drag(&mut u, start, clockwise(start, g.centre));
+    assert!(rotation(&u, n)[0] > 5.0, "the drag turned the layer");
     assert_eq!(u.app.session.undo_depth().0, before + 1, "the drag's frames are one undo step");
 
     u.app.run("edit.undo", json!({}));
     assert_eq!(rotation(&u, n), [0.0; 3], "undo takes the whole drag back");
+}
+
+/// A ring drag leaves the effect's other values (depth, origin, backface) as they were.
+#[test]
+fn a_ring_drag_keeps_the_effects_other_values() {
+    let mut s = Session::new();
+    let n = rectangle(&mut s);
+    s.execute("effect.add", &json!({"ids": [n], "type": "transform3D"})).unwrap();
+    let effect = json!({"type": "transform3D", "rotation": [0.0, 0.0, 0.0], "depth": 40.0, "origin": [25.0, 75.0], "backface": false});
+    s.execute("effect.set", &json!({"ids": [n], "index": 0, "effect": effect})).unwrap();
+    s.execute("select.set", &json!({"ids": [n]})).unwrap();
+    let mut u = Ui::new(s);
+    let g = geometry(&u, n);
+    let start = g.rings[0][12];
+    drag(&mut u, start, clockwise(start, g.centre));
+
+    let t = u.app.session.doc().unwrap().node(n).unwrap().transform_3d().unwrap().clone();
+    assert!(t.rotation[0] > 45.0, "the drag turned Rotation X: {:?}", t.rotation);
+    assert_eq!([t.rotation[1], t.rotation[2]], [0.0, 0.0], "the other rotations are untouched: {:?}", t.rotation);
+    assert_eq!(t.depth, 40.0, "depth stays");
+    assert_eq!(t.origin, [25.0, 75.0], "the origin stays");
+    assert!(!t.backface, "the backface setting stays");
 }
 
 /// A press away from the gizmo still selects: the gizmo takes only its own press.
@@ -243,7 +263,27 @@ fn a_press_away_from_the_gizmo_is_not_consumed() {
     assert!(u.app.canvas.gizmo3d.is_none(), "no gizmo drag started");
 }
 
-/// The gizmo supports one selected layer: with two selected, its parts do not drag either one.
+/// A gizmo drag released outside the canvas still turns the layer and commits its one step.
+#[test]
+fn a_gizmo_drag_released_off_the_canvas_commits() {
+    let mut s = Session::new();
+    let n = rectangle(&mut s);
+    transform(&mut s, n, [0.0; 3], [50.0, 50.0]);
+    s.execute("select.set", &json!({"ids": [n]})).unwrap();
+    let mut u = Ui::new(s);
+    let g = geometry(&u, n);
+    let start = g.rings[0][12];
+    let outside = egui::pos2(u.app.canvas.rect.max.x + 20.0, start.y);
+    u.button(start, true);
+    u.frame(vec![egui::Event::PointerMoved(outside)]);
+    u.button(outside, false);
+
+    assert!(rotation(&u, n)[0] != 0.0, "the drag kept turning the layer off the canvas");
+    assert!(u.app.session.ds().unwrap().interaction.is_none(), "the release committed the drag");
+    assert!(u.app.canvas.gizmo3d.is_none(), "the drag ended");
+}
+
+/// The gizmo supports one selected layer: with two selected, its rings do not drag either one.
 #[test]
 fn a_multi_selection_does_not_drag_one_layer() {
     let mut s = Session::new();
@@ -253,52 +293,13 @@ fn a_multi_selection_does_not_drag_one_layer() {
     transform(&mut s, second, [5.0, 10.0, 15.0], [50.0, 50.0]);
     s.execute("select.set", &json!({"ids": [first, second]})).unwrap();
     let mut u = Ui::new(s);
-    let [a, b] = geometry(&u, first).axes[0];
-    let start = a + (b - a) * 0.25;
-    drag(&mut u, start, start + vec2(40.0, 0.0));
+    let g = geometry(&u, first);
+    let start = g.rings[0][12];
+    drag(&mut u, start, clockwise(start, g.centre));
 
     assert_eq!(rotation(&u, first), [0.0; 3], "the first layer keeps its rotation");
     assert_eq!(rotation(&u, second), [5.0, 10.0, 15.0], "the second keeps its own values");
     assert!(u.app.canvas.gizmo3d.is_none(), "no gizmo drag started");
-}
-
-/// A gizmo drag released outside the canvas still turns the layer and commits its one step.
-#[test]
-fn a_gizmo_drag_released_off_the_canvas_commits() {
-    let mut s = Session::new();
-    let n = rectangle(&mut s);
-    transform(&mut s, n, [0.0; 3], [50.0, 50.0]);
-    s.execute("select.set", &json!({"ids": [n]})).unwrap();
-    let mut u = Ui::new(s);
-    let [a, b] = geometry(&u, n).axes[0];
-    let start = a + (b - a) * 0.25;
-    let outside = egui::pos2(u.app.canvas.rect.max.x + 20.0, start.y);
-    u.button(start, true);
-    u.frame(vec![egui::Event::PointerMoved(outside)]);
-    u.button(outside, false);
-
-    assert!(rotation(&u, n)[1] > 5.0, "the drag kept turning the layer off the canvas");
-    assert!(u.app.session.ds().unwrap().interaction.is_none(), "the release committed the drag");
-    assert!(u.app.canvas.gizmo3d.is_none(), "the drag ended");
-}
-
-/// A press and its movement can arrive in one frame (a slow frame): the drag still turns the layer.
-#[test]
-fn a_press_and_a_move_in_one_frame_turn_the_layer() {
-    let mut s = Session::new();
-    let n = rectangle(&mut s);
-    transform(&mut s, n, [0.0; 3], [50.0, 50.0]);
-    s.execute("select.set", &json!({"ids": [n]})).unwrap();
-    let mut u = Ui::new(s);
-    let [a, b] = geometry(&u, n).axes[0];
-    let start = a + (b - a) * 0.25;
-    let end = start + vec2(40.0, 0.0);
-    let button = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-    u.frame(vec![egui::Event::PointerMoved(start), button(true, start), egui::Event::PointerMoved(end), button(false, end)]);
-    u.frame(vec![]);
-
-    assert!((rotation(&u, n)[1] - 20.0).abs() < 0.5, "the movement in the press's frame turned Y by dx * 0.5: {:?}", rotation(&u, n));
-    assert!(u.app.session.ds().unwrap().interaction.is_none(), "the release committed the drag");
 }
 
 /// A drag edits the first visible 3D effect, not whichever effect sits first on the layer.
@@ -312,10 +313,10 @@ fn a_drag_edits_the_3d_effect_after_another_effect() {
     s.execute("effect.set", &json!({"ids": [n], "index": 1, "effect": effect})).unwrap();
     s.execute("select.set", &json!({"ids": [n]})).unwrap();
     let mut u = Ui::new(s);
-    let [a, b] = geometry(&u, n).axes[0];
-    let start = a + (b - a) * 0.25;
-    drag(&mut u, start, start + vec2(40.0, 0.0));
+    let g = geometry(&u, n);
+    let start = g.rings[0][12];
+    drag(&mut u, start, clockwise(start, g.centre));
 
-    assert!(rotation(&u, n)[1] > 5.0, "the 3D effect after the drop shadow turned");
+    assert!(rotation(&u, n)[0] > 5.0, "the 3D effect after the drop shadow turned");
     assert_eq!(u.app.session.doc().unwrap().node(n).unwrap().effects.len(), 2, "the drop shadow stays");
 }

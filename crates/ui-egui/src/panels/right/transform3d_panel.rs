@@ -4,7 +4,7 @@
 //! Design panel. The preview is a small cube that follows the effect's rotation; drag it to turn
 //! Rotation X and Y. It illustrates the effect, it is not a render of the selection.
 
-use egui::accesskit::Role;
+use egui::accesskit::{Role, Toggled};
 use egui::{Align, Align2, CornerRadius, Id, Layout, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_doc::{Document, Effect, EffectKind, NodeId, Transform3D};
 use figcraft_geom::rotation_matrix;
@@ -14,7 +14,7 @@ use super::{FigApp, block, effect_open, row, set_effect_open};
 use crate::a11y;
 use crate::i18n::tr;
 use crate::icons::Icon;
-use crate::theme::{Tokens, semibold};
+use crate::theme::{Tokens, regular, semibold};
 use crate::widgets::{self, GUTTER, Lead, PAD};
 
 /// The panel's width, and the gap it keeps from the Design panel.
@@ -23,9 +23,14 @@ const GAP: f32 = 12.0;
 /// The narrowest screen that still leaves room for a panel beside the Design panel, and the
 /// shortest that still holds the panel above the window's bottom edge.
 const MIN_ROOM: f32 = 8.0;
-const MIN_HEIGHT: f32 = 460.0;
+const MIN_HEIGHT: f32 = 548.0;
 /// Degrees of rotation per point dragged in the preview.
 const DRAG_DEG_PER_PT: f64 = 0.5;
+/// The back face switch's track, knob and knob inset.
+const SWITCH_W: f32 = 28.0;
+const SWITCH_H: f32 = 16.0;
+const SWITCH_KNOB: f32 = 6.0;
+const SWITCH_GAP: f32 = 2.0;
 
 /// Draw effect `i`'s floating panel when its row settings are open, anchored at its row when
 /// `anchor` is given. Returns whether a panel drew; the caller may show the inline fields when it
@@ -45,9 +50,9 @@ pub(super) fn show(app: &mut FigApp, ctx: &egui::Context, doc: &Document, sel: &
         return false;
     }
     let y = anchor.map_or(panel.min.y + 64.0, |r| r.min.y);
-    // The panel is about 430 points tall: keep it above the window's bottom edge, not only inside
+    // The panel is about 518 points tall: keep it above the window's bottom edge, not only inside
     // it (constraining a panel that does not fit would run it off the top).
-    let y = y.min(screen.max.y - 430.0).max(screen.min.y + MIN_ROOM);
+    let y = y.min(screen.max.y - 518.0).max(screen.min.y + MIN_ROOM);
 
     let mut close = false;
     let mut reset = false;
@@ -193,7 +198,7 @@ fn header(ui: &mut Ui, tokens: Tokens, close: &mut bool) {
 /// three-dimensional even when the effect is at rest instead of as a flat square.
 const PREVIEW_VIEW: [f64; 3] = [-25.0, -30.0, 0.0];
 /// Half the cube's edge, in points.
-const CUBE_HALF: f32 = 18.0;
+const CUBE_HALF: f32 = 34.0;
 /// The viewer's distance from the cube in cube units; the slight perspective gives it depth.
 const CUBE_CAMERA: f64 = 6.0;
 
@@ -215,21 +220,20 @@ const CUBE_FACES: [[usize; 4]; 6] = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 4, 7, 3], [
 /// The face that stands for the layer's plane.
 const CUBE_PLANE: usize = 1;
 
-/// A cube whose front face is the layer's plane, with the origin dot on that face.
+/// A cube whose front face is the layer's plane, with the fixed pivot dot at its centre.
 ///
 /// Dragging in the preview adds `dx * 0.5` to Rotation Y and `dy * 0.5` to Rotation X on every
 /// target; Z is left to the Rotation field and the canvas ring. One drag is one undo step.
 fn preview(ui: &mut Ui, app: &mut FigApp, targets: &[(NodeId, Effect)], i: usize, tokens: Tokens, reset: &mut bool) {
     let current = targets.first().and_then(|(_, e)| transform(e));
     let rotation = current.map_or([0.0; 3], |t| t.rotation);
-    let origin = current.map_or([50.0, 50.0], |t| t.origin);
-    block(ui, 88.0, 8.0, |ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 72.0), Sense::hover());
+    block(ui, 176.0, 8.0, |ui| {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 160.0), Sense::hover());
         let id = Id::unique(("fx3d_preview", i));
         let resp = ui.interact(rect, id, Sense::drag());
         a11y::image(&resp, tr("Preview"));
         a11y::describe(&resp, tr("Drag to rotate"));
-        paint_cube(ui, rect, rotation, origin, tokens);
+        paint_cube(ui, rect, rotation, tokens);
         if resp.hovered() || resp.dragged() {
             ui.ctx().set_cursor_icon(if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
         }
@@ -285,8 +289,10 @@ fn rotate(app: &mut FigApp, targets: &[(NodeId, Effect)], i: usize, dx: f64, dy:
 /// Paint the cube in `rect` as the effect's rotation would turn it.
 ///
 /// Faces are filled and drawn far to near, so the box has depth: the layer's plane is the
-/// highlighted face and the other two visible faces are faint side faces.
-fn paint_cube(ui: &Ui, rect: Rect, rotation: [f64; 3], origin: [f64; 2], tokens: Tokens) {
+/// highlighted face and the other two visible faces are faint side faces. The cube turns about
+/// the preview's centre and the pivot dot stays there; the layer's own Origin X/Y only moves the
+/// real layer on the canvas.
+fn paint_cube(ui: &Ui, rect: Rect, rotation: [f64; 3], tokens: Tokens) {
     ui.painter().rect_filled(rect, CornerRadius::same(6), tokens.field);
     ui.painter().rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, tokens.border), StrokeKind::Inside);
     let painter = ui.painter().with_clip_rect(rect);
@@ -315,10 +321,9 @@ fn paint_cube(ui: &Ui, rect: Rect, rotation: [f64; 3], origin: [f64; 2], tokens:
         };
         painter.add(egui::Shape::convex_polygon(face, fill, stroke));
     }
-    // Origin X/Y as a point on the plane: 0% is the left/top edge, 100% the right/bottom.
-    let [x, y] = origin.map(|pct| if pct.is_finite() { pct.clamp(0.0, 100.0) } else { 50.0 });
-    let (dot, _) = project([x / 50.0 - 1.0, y / 50.0 - 1.0, 1.0]);
-    painter.circle_filled(dot, 3.5, tokens.accent);
+    // The pivot is the preview's fixed centre: the cube turns about it, and Origin X/Y does not
+    // move it in this illustration.
+    painter.circle_filled(rect.center(), 3.5, tokens.accent);
 }
 
 /// `m * v` for a row-major 3×3 matrix.
@@ -330,7 +335,7 @@ fn rotate_point(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
     ]
 }
 
-/// Rotation X/Y/Z, Depth, the origin picker and its X/Y percentages, and Show back face.
+/// Rotation X/Y/Z, Depth, the origin picker and its X/Y percentages, and the Show back face switch.
 fn controls(ui: &mut Ui, app: &mut FigApp, targets: &[(NodeId, Effect)], i: usize) {
     let rotation = [shared(targets, |t| t.rotation[0]), shared(targets, |t| t.rotation[1]), shared(targets, |t| t.rotation[2])];
     let depth = shared(targets, |t| t.depth);
@@ -369,9 +374,59 @@ fn controls(ui: &mut Ui, app: &mut FigApp, targets: &[(NodeId, Effect)], i: usiz
         apply(app, targets, i, edit, &|t, v| t.origin[1] = v.clamp(0.0, 100.0));
     });
     row(ui, 32.0, |ui| {
-        if widgets::checkbox_tri(ui, backface, tr("Show back face")) {
+        if backface_switch(ui, backface, tr("Show back face"), i) {
             let on = backface.is_none_or(|v| !v);
             set(app, targets, i, &|t| t.backface = on, None);
         }
     });
+}
+
+/// A small back face switch: a rounded track with a knob, on when the effect shows the back.
+///
+/// `state` is `None` when the selection's values differ: the knob sits in the middle and screen
+/// readers announce a mixed switch. Clicking the track or label toggles it; Space and Enter do too
+/// while it has the keyboard.
+fn backface_switch(ui: &mut Ui, state: Option<bool>, label: &str, i: usize) -> bool {
+    let t = Tokens::get(ui.ctx());
+    let galley = ui.painter().layout_no_wrap(label.to_string(), regular(11.0), t.text);
+    let width = (SWITCH_W + 8.0 + galley.size().x).min(ui.available_width());
+    let (rect, _) = ui.allocate_exact_size(vec2(width, widgets::FIELD_H), Sense::hover());
+    let resp = ui.interact(rect, Id::unique(("fx", "backface", i)), Sense::click());
+    // The existing toggle helper sets the name and the on/off state; AccessKit has a Switch role
+    // and its mixed state, so use those for this control.
+    a11y::toggle(&resp, label, state == Some(true));
+    resp.ctx.accesskit_node_builder(resp.id, |n| {
+        n.set_role(Role::Switch);
+        if state.is_none() {
+            n.set_toggled(Toggled::Mixed);
+        }
+    });
+    let rtl = widgets::rtl(ui);
+    let track =
+        Rect::from_min_size(pos2(if rtl { rect.max.x - SWITCH_W } else { rect.min.x }, rect.center().y - SWITCH_H / 2.0), vec2(SWITCH_W, SWITCH_H));
+    let on = state == Some(true);
+    let fill = match (on, state.is_none(), resp.hovered()) {
+        (true, _, true) => t.accent_hover,
+        (true, _, false) => t.accent,
+        (false, true, _) => t.border,
+        (false, false, true) => t.pressed,
+        (false, false, false) => t.border_strong,
+    };
+    ui.painter().rect_filled(track, CornerRadius::same(8), fill);
+    if resp.hovered() && !on {
+        ui.painter().rect_stroke(track, CornerRadius::same(8), Stroke::new(1.0, t.text_tertiary), StrokeKind::Inside);
+    }
+    let knob_x = match state {
+        Some(true) => track.max.x - SWITCH_KNOB - SWITCH_GAP,
+        Some(false) => track.min.x + SWITCH_KNOB + SWITCH_GAP,
+        None => track.center().x,
+    };
+    ui.painter().circle_filled(pos2(knob_x, track.center().y), SWITCH_KNOB, if on { t.accent_on } else { t.icon });
+    let label_pos = if rtl {
+        pos2(track.min.x - 8.0 - galley.size().x, rect.center().y - galley.size().y / 2.0)
+    } else {
+        pos2(track.max.x + 8.0, rect.center().y - galley.size().y / 2.0)
+    };
+    ui.painter().galley(label_pos, galley, t.text);
+    resp.clicked()
 }
