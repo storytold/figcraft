@@ -370,7 +370,10 @@ fn shown_geometry(
 /// on an axis names that mode there instead of the number ("Fill × 48"). Text outside auto layout
 /// keeps its numbers.
 fn dimensions_label(doc: &Document, sel: &[NodeId], w: f64, h: f64) -> String {
-    let in_layout = |n: &figcraft_doc::Node| n.layout.is_some() || n.parent.and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some());
+    // An absolute child sits outside its parent's flow: it has no Hug or Fill there.
+    let in_layout = |n: &figcraft_doc::Node| {
+        n.layout.is_some() || (!n.child_layout.absolute && n.parent.and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some()))
+    };
     let sizing = match sel {
         [id] => doc.node(*id).filter(|n| in_layout(n)).map(|n| (n.child_layout.sizing_h, n.child_layout.sizing_v)),
         _ => None,
@@ -975,7 +978,7 @@ mod caret_tests {
 
 #[cfg(test)]
 mod dimensions_label_tests {
-    use super::*;
+    use super::{NodeId, dimensions_label, tr};
     use figcraft_engine::Session;
     use serde_json::json;
 
@@ -999,5 +1002,8 @@ mod dimensions_label_tests {
         assert_eq!(dimensions_label(doc, &[a], 40.0, 48.0), format!("{} × 48", tr("Fill|sizing")));
         assert_eq!(dimensions_label(doc, &[plain], 40.0, 48.0), "40 × 48");
         assert_eq!(dimensions_label(doc, &[a, plain], 40.0, 48.0), "40 × 48");
+        // Taken out of the flow, the child keeps its numbers.
+        s.execute("node.set", &json!({"id": a, "props": {"absolute": true}})).unwrap();
+        assert_eq!(dimensions_label(s.doc().unwrap(), &[a], 40.0, 48.0), "40 × 48");
     }
 }
