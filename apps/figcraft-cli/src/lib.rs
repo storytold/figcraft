@@ -405,6 +405,29 @@ mod mcp_roots_tests {
         assert!(matches!(mcp_plan(&args(None, false, &[], &[]), &on), Ok(McpPlan::Live(_))));
     }
 
+    // #2783: every client configuration docs/mcp.md shows starts without the launcher's switch;
+    // a placeholder folder that doesn't exist may fail, a missing flag may not.
+    #[test]
+    fn documented_client_configurations_start_without_the_launcher() {
+        let docs = include_str!("../../../docs/mcp.md");
+        let configs: Vec<Vec<String>> = docs
+            .split("\"args\": ")
+            .skip(1)
+            .map(|rest| serde_json::Deserializer::from_str(rest).into_iter::<Vec<String>>().next().unwrap().unwrap())
+            .chain(
+                docs.lines()
+                    .filter_map(|l| l.split_once("figcraft-cli mcp").filter(|_| l.starts_with("claude mcp add")))
+                    .map(|(_, rest)| std::iter::once("mcp").chain(rest.split_whitespace()).map(str::to_string).collect()),
+            )
+            .collect();
+        assert!(configs.len() >= 5, "{configs:?}");
+        for args in configs {
+            let argv = std::iter::once("figcraft-cli".to_string()).chain(args.iter().cloned()).map(Into::into).collect();
+            let Ok(crate::args::Cli { command: crate::args::Command::Mcp(a), .. }) = crate::args::parse(argv) else { panic!("{args:?}") };
+            assert!(!matches!(mcp_plan(&a, &|| false), Err(CliError::Usage(_))), "{args:?}");
+        }
+    }
+
     fn token_folder() -> Option<std::path::PathBuf> {
         Some(std::env::temp_dir().join(format!("figcraft-cli-attach-token-{}", std::process::id())))
     }
