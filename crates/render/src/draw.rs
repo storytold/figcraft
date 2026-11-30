@@ -1027,12 +1027,14 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     if !casts {
         layer_effects(ctx, &mut layer, n, id, lxf);
     }
-    // Drop shadows go under the layer, in effect-list order. They blend by their own modes among
-    // themselves, then lie under the layer as one (two linear-burn shadows darken where they
-    // overlap, not the backdrop under them). A shadow that adds nothing (fully transparent)
-    // doesn't make the others a group. Past the layer budget they lie under the layer one by one.
-    let blended =
-        n.effects.iter().any(|e| e.visible && matches!(&e.kind, EffectKind::DropShadow(s) if s.blend != BlendMode::Normal && s.color.a > 0.0));
+    // Drop shadows go under the layer, in effect-list order. A layer in a blend mode of its own
+    // (Normal included) is a group: its shadows blend by their own modes among themselves, then
+    // lie under it as one (two linear-burn shadows darken where they overlap, not the backdrop
+    // under them). A pass-through layer's blend by their modes with the backdrop. A shadow that
+    // adds nothing (fully transparent) doesn't make the others a group. Past the layer budget
+    // they lie under the layer one by one.
+    let blended = n.blend != BlendMode::PassThrough
+        && n.effects.iter().any(|e| e.visible && matches!(&e.kind, EffectKind::DropShadow(s) if s.blend != BlendMode::Normal && s.color.a > 0.0));
     if let Some(outlines) = &cast_outline {
         let cover = shadow::hiding_cover(ctx.doc, n);
         let shadows: Vec<_> = n
