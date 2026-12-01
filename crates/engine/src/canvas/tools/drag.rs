@@ -501,6 +501,11 @@ impl Session {
                 self.connect_drag(ev, from, start);
                 return Ok(());
             }
+            Gesture::InkLasso { points } => {
+                let points = points.clone();
+                self.ink_lasso_drag(ev, points);
+                return Ok(());
+            }
             Gesture::Erase { gone, path } => {
                 self.tool.gesture = Gesture::Erase { gone: gone.clone(), path: path.clone() };
                 return self.erase_at(ev);

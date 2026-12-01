@@ -353,6 +353,13 @@ pub fn specs() -> Vec<CommandSpec> {
             tool_ink
         ),
         spec!(
+            "tool.inkLasso",
+            "Lasso select",
+            "{} (draw a loop around marker and highlighter strokes to select them: they then move, take a colour, resize or go together; Shift adds to the selection)",
+            false,
+            |s, _| board_tool(s, ToolId::InkLasso)
+        ),
+        spec!(
             "tool.eraser",
             "Eraser",
             "{mode? (stroke: drag over marker and highlighter strokes to remove them whole; point: remove only the part of a stroke under it, cutting it there), size? (the point eraser's: small|medium|large)} → {tool, mode, size}  the Eraser, and its mode and size (kept for the session)",

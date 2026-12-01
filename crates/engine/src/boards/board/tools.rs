@@ -107,6 +107,11 @@ impl Session {
                 // While it is dragged the connector shows as it will be made (a preview).
                 self.begin_interaction("Connector")
             }
+            ToolId::InkLasso => {
+                self.tool.overlay.lasso = vec![[ev.x, ev.y]];
+                self.tool.gesture = Gesture::InkLasso { points: vec![ev.p()] };
+                Ok(())
+            }
             ToolId::Eraser => {
                 self.begin_interaction("Erase")?;
                 self.tool.gesture = Gesture::Erase { gone: Vec::new(), path: Vec::new() };
@@ -301,6 +306,37 @@ impl Session {
         self.tool.gesture = Gesture::Erase { gone, path };
         if let Ok(ds) = self.ds_mut() {
             ds.revision += 1;
+        }
+        Ok(())
+    }
+
+    /// The ink lasso moved to the pointer: the loop takes the point once it is 2 screen pixels on.
+    pub(crate) fn ink_lasso_drag(&mut self, ev: &PointerEvent, mut points: Vec<Point>) {
+        if points.last().is_none_or(|l| (*l - ev.p()).hypot() * ev.zoom >= 2.0) && points.len() < super::ink::MAX_ERASE_POINTS {
+            points.push(ev.p());
+            self.tool.overlay.lasso = points.iter().map(|p| [p.x, p.y]).collect();
+        }
+        self.tool.gesture = Gesture::InkLasso { points };
+    }
+
+    /// The ink lasso let go: the marker and highlighter strokes mostly inside the loop are selected
+    /// (Shift adds them to the selection) and the Move tool takes over, so they move, take a colour,
+    /// resize or go together. Nothing inside: the selection empties and the lasso stays.
+    pub(crate) fn ink_lasso_up(&mut self, ev: &PointerEvent, mut points: Vec<Point>) -> Result<()> {
+        self.tool.overlay.lasso.clear();
+        points.push(ev.p());
+        let page = self.page()?;
+        let doc = self.doc()?;
+        let mut picked = if ev.shift { self.selection() } else { Vec::new() };
+        for id in super::ink::inside_loop(doc, page, &points) {
+            if !picked.contains(&id) {
+                picked.push(id);
+            }
+        }
+        let found = !picked.is_empty();
+        self.set_selection(picked);
+        if found {
+            self.set_tool(ToolId::Move);
         }
         Ok(())
     }

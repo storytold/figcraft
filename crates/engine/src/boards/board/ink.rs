@@ -1,5 +1,5 @@
-//! Ink on a board: the point eraser (#2641), which cuts marker and highlighter strokes where it
-//! goes instead of taking them whole.
+//! Ink on a board (#2641): the point eraser, which cuts marker and highlighter strokes where it
+//! goes instead of taking them whole, and the lasso, which picks the strokes inside a loop.
 
 use super::{BoardItem, Document, NodeId, Point, Rect};
 use crate::vectoredit::{self, ops};
@@ -35,4 +35,21 @@ pub(super) fn cut_ink(doc: &mut Document, page: NodeId, path: &[Point], reach: f
             let _ = doc.remove(id);
         }
     }
+}
+
+/// The marker and highlighter strokes on `page` mostly inside the loop `poly` (page points): more
+/// than half of their points, so a loop drawn loosely round a stroke takes it and one that only
+/// grazes a stroke doesn't.
+pub(super) fn inside_loop(doc: &Document, page: NodeId, poly: &[Point]) -> Vec<NodeId> {
+    if poly.len() < 3 {
+        return Vec::new();
+    }
+    doc.nodes()
+        .filter(|n| n.visible && n.board == Some(BoardItem::Ink) && doc.page_of(n.id) == Some(page))
+        .filter(|n| {
+            let total = vectoredit::network(doc, n.id).map_or(0, |net| net.vertices.len());
+            total > 0 && 2 * vectoredit::vertices_in_polygon(doc, n.id, poly).len() > total
+        })
+        .map(|n| n.id)
+        .collect()
 }
