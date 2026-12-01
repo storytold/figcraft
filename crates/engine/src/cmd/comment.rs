@@ -926,10 +926,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 let who = author(s, p);
                 let people = doc.comment_people();
                 let people = mentionable(&people, &who);
-                let list: Vec<Value> = listed("comment.list", s, p, &who, &people)?
-                    .into_iter()
-                    .map(|c| comment_json(doc, c, &who, &people, legacy_default(s, &who)))
-                    .collect();
+                let legacy = legacy_default(s, &who);
+                let list: Vec<Value> =
+                    listed("comment.list", s, p, &who, &people)?.into_iter().map(|c| comment_json(doc, c, &who, &people, legacy)).collect();
                 Ok(json!({"comments": list}))
             }
         ),
@@ -978,6 +977,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     Some(_) => return Err(bad("comment.prompt", "`ids` must be an array of comment ids")),
                 };
                 let who = acting_name(s);
+                let legacy = legacy_default(s, &who);
                 let selected: Vec<&Comment> = if let Some(ids) = ids {
                     let mut out = Vec::with_capacity(ids.len());
                     for id in ids {
@@ -986,14 +986,14 @@ pub fn specs() -> Vec<CommandSpec> {
                     out
                 } else {
                     let search = string(p, "query").unwrap_or_default();
-                    query(doc, &Query { page, frame: None, filter, sort, text: &search }, &who, legacy_default(s, &who))
+                    query(doc, &Query { page, frame: None, filter, sort, text: &search }, &who, legacy)
                 };
                 let count = selected.len();
                 let (text, truncated) = prompt_text(doc, path.as_deref(), &selected);
                 let people = doc.comment_people();
                 let people = mentionable(&people, &who);
                 let comments: Vec<Value> =
-                    selected.iter().take(PROMPT_MAX_THREADS).map(|c| comment_brief_json(doc, c, &who, &people, legacy_default(s, &who))).collect();
+                    selected.iter().take(PROMPT_MAX_THREADS).map(|c| comment_brief_json(doc, c, &who, &people, legacy)).collect();
                 Ok(json!({"count": count, "truncated": truncated, "text": text, "comments": comments}))
             }
         ),
