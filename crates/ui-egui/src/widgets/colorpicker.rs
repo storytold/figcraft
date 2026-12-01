@@ -640,8 +640,9 @@ fn picked_bytes(file: &serde_json::Value) -> Option<Vec<u8>> {
 /// Ask for an image file for `target`: layers' paints keep their fill mode, crop and position.
 fn upload_image(app: &mut FigApp, target: &PickerTarget) {
     let target = target.clone();
-    // Camera raw files fill as the image they develop to.
-    let files: Vec<&str> = IMAGE_FILES.iter().chain(figcraft_format::raw::openable_extensions()).copied().collect();
+    // Camera raw files fill as the image they develop to; a video fills as a video.
+    let files: Vec<&str> =
+        IMAGE_FILES.iter().chain(figcraft_format::raw::openable_extensions()).chain(&figcraft_format::video::EXTENSIONS).copied().collect();
     app.pick_file(tr("Choose image"), &files, true, move |app, file| {
         if let PickerTarget::Paint { fills, index, ids } = &target
             && !region_backed(app, &target)

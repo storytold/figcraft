@@ -28,3 +28,7 @@ log = { workspace = true }
 # `heif`: iPhone and Mac photos (HEIC); desktop only, like the other codecs left out of the browser.
 craft-image-codecs = { workspace = true, features = ["default", "heif"] }
 rayon = "1"
+
+[dev-dependencies]
+# Video fills' tests play clips made by `video::test_clip`.
+figcraft-format = { workspace = true, features = ["test-support"] }

@@ -29,6 +29,7 @@ pub mod rest;
 pub mod sketch;
 mod sketch_api;
 pub mod thumbnail;
+pub mod video;
 
 pub use density::{pixel_density, placed_size};
 pub use library::{is_valid_library_id, read_library, read_library_within};
@@ -181,8 +182,11 @@ pub fn keeps_stored_orientation(bytes: &[u8]) -> bool {
 }
 
 /// Pixel dimensions of encoded image `bytes` as they decode: as stored (without the EXIF
-/// orientation swap), a HEIF as shown ([`keeps_stored_orientation`]).
+/// orientation swap), a HEIF as shown ([`keeps_stored_orientation`]), a video its picture.
 fn stored_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
+    if let Some(size) = video::size(bytes) {
+        return Ok(size);
+    }
     // The browser build has no HEIF reader: `add_image` refuses a HEIF there first (`desktop_image_format`).
     #[cfg(not(target_arch = "wasm32"))]
     if !keeps_stored_orientation(bytes) {
@@ -1047,6 +1051,8 @@ mod thumbnail_tests;
 mod unpacked_total_tests;
 #[cfg(test)]
 mod version_tests;
+#[cfg(test)]
+mod video_tests;
 
 #[cfg(test)]
 mod tests {

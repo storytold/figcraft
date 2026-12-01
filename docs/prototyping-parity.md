@@ -103,7 +103,7 @@ tool; opt-in), **silent** (the documentation doesn't say; the case pins the curr
 | Opening a link in place | done | "Open in new tab" under the link, on by default; off, the web build's tab leaves the prototype for the link (after the notice, unless skipped); the desktop app opens the browser. Kept in files (`openInNewTab`) and read from REST files |
 | Controllers on macOS, Linux and FreeBSD | missing | the usual Rust controller library links the system's libudev on Linux; the pure-Rust desktop builds read none there yet |
 | Prototype in a separate window; mirror to a phone | missing | see [hardware-parity](hardware-parity.md) |
-| Video in prototypes | missing | needs video fills ([gaps](gaps.md) #12, #15) |
+| Video in prototypes | partial | MP4 and MOV (H.264) video fills play muted and looping from when a frame shows; no autoplay, loop or mute options, media triggers or actions yet ([gaps](gaps.md) #12, #15) |
 | Share a prototype link | partial | the browser build presents a `.figcraft` file from its own site, view only, from a link (`index.html#present=<file>&start=<frame>`, #2539; `packaging/web/README.md`): a static folder of the web build and its files shares prototypes. No hosted sharing, access control or comments from viewers |
 
 ## Revision history

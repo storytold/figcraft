@@ -1570,6 +1570,14 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=d45308b704a4c60e3538c38294b911ba6fa514f0#d45308b704a4c60e3538c38294b911ba6fa514f0"
 
 [[package]]
+name = "craft-media"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=d45308b704a4c60e3538c38294b911ba6fa514f0#d45308b704a4c60e3538c38294b911ba6fa514f0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "craft-menu"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=d45308b704a4c60e3538c38294b911ba6fa514f0#d45308b704a4c60e3538c38294b911ba6fa514f0"
@@ -1967,6 +1975,15 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=d45308b704a4c60e3538c38294b911ba6fa514f0#d45308b704a4c60e3538c38294b911ba6fa514f0"
 dependencies = [
  "kurbo",
+]
+
+[[package]]
+name = "craft-video"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=d45308b704a4c60e3538c38294b911ba6fa514f0#d45308b704a4c60e3538c38294b911ba6fa514f0"
+dependencies = [
+ "craft-media",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2937,6 +2954,7 @@ dependencies = [
 name = "figcraft-format"
 version = "0.19.0"
 dependencies = [
+ "craft-color",
  "craft-color-transform",
  "craft-develop",
  "craft-fig",
@@ -2946,9 +2964,11 @@ dependencies = [
  "craft-heif",
  "craft-image-codecs",
  "craft-jpeg",
+ "craft-media",
  "craft-penpot",
  "craft-raw",
  "craft-sketch",
+ "craft-video",
  "craft-zip",
  "figcraft-doc",
  "figcraft-layout",
