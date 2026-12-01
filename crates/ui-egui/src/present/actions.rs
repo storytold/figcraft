@@ -294,7 +294,7 @@ impl Presenter {
         let key = (self.rev, px.to_bits(), clock.map_or(0, |c| c.0));
         let covers = |b: &figcraft_geom::Rect| b.x0 <= visible.x0 && b.y0 <= visible.y0 && b.x1 >= visible.x1 && b.y1 >= visible.y1;
         self.take_detail(ctx);
-        let asked = self.detail_asked.is_some_and(|(_, aid, k, b)| aid == id && k == key && covers(&b));
+        let asked = self.detail_asked.is_some_and(|a| a.id == id && a.key == key && covers(&a.bounds));
         let side = ctx.input(|i| i.max_texture_side) as f64 - 2.0;
         if !moving
             && !asked
@@ -302,7 +302,7 @@ impl Presenter {
         {
             let ask = super::detail::Ask { doc: doc.clone(), id, rect, scale: texture_scale_for(rect, px, side), time: t };
             let seq = self.detail_worker.get_or_insert_with(|| super::detail::DetailWorker::new(ctx)).submit(ask);
-            self.detail_asked = Some((seq, id, key, rect));
+            self.detail_asked = Some(super::detail::Asked { seq, id, key, bounds: rect });
             self.take_detail(ctx);
         }
         self.detail.as_ref().filter(|(did, d)| *did == id && d.key.1 == key.1 && covers(&d.bounds)).map(|(_, d)| d.clone())
@@ -317,7 +317,7 @@ impl Presenter {
     }
 
     fn use_detail(&mut self, ctx: &egui::Context, answer: super::detail::Answer) {
-        let Some((seq, id, key, bounds)) = self.detail_asked else { return };
+        let Some(super::detail::Asked { seq, id, key, bounds }) = self.detail_asked else { return };
         if answer.seq != seq {
             return;
         }

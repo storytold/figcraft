@@ -296,9 +296,9 @@ pub struct Presenter {
     /// The part of the presented frame in view, drawn at device scale over the (capped) whole-frame
     /// texture; `bounds` is the page area it covers.
     detail: Option<(NodeId, FrameTex)>,
-    /// The last detail asked of `detail_worker`: its request number, frame, key and bounds. Until
-    /// it arrives the capped texture shows (or the last detail at that scale still covering the view).
-    detail_asked: Option<(u64, NodeId, (u64, u64, u64), figcraft_geom::Rect)>,
+    /// The last detail asked of `detail_worker`. Until it arrives the capped texture shows (or the
+    /// last detail at that scale still covering the view).
+    detail_asked: Option<detail::Asked>,
     detail_worker: Option<detail::DetailWorker>,
     /// The page area in view and the pixel scale it was drawn at last frame: a change is motion,
     /// which the detail waits out.

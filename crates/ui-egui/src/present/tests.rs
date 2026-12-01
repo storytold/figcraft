@@ -503,7 +503,7 @@ fn detail_bounds(ui: &Ui) -> Option<figcraft_geom::Rect> {
 
 /// The number of the last detail render asked of the worker.
 fn detail_asked(ui: &Ui) -> Option<u64> {
-    ui.app.ui.present.as_ref().and_then(|p| p.detail_asked.map(|a| a.0))
+    ui.app.ui.present.as_ref().and_then(|p| p.detail_asked.map(|a| a.seq))
 }
 
 /// [`Presenter::detail_texture`] for a still view once the render it asks for has arrived.
@@ -555,10 +555,10 @@ fn a_view_a_rounding_error_past_the_frame_keeps_its_detail() {
     // The screen-to-page round trip can put the view a hair outside the frame.
     let view = figcraft_geom::Rect::new(-1e-9, 0.0, 1440.0 + 1e-9, 860.0);
     let first = detail_now(p, &ctx, &doc, whole, view, now).expect("a detail").tex.id();
-    let asked = p.detail_asked.map(|a| a.0);
+    let asked = p.detail_asked.map(|a| a.seq);
     let again = p.detail_texture(&ctx, &doc, id, 2.0, whole, view, false, now).expect("a detail").tex.id();
     assert_eq!(again, first, "the same view reuses its detail");
-    assert_eq!(p.detail_asked.map(|a| a.0), asked, "instead of asking for a new one");
+    assert_eq!(p.detail_asked.map(|a| a.seq), asked, "instead of asking for a new one");
 }
 
 /// A change of scale (a zoom, a resize, a move to another display) is motion too (#2187): the frame

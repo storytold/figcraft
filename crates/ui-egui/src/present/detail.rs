@@ -15,6 +15,15 @@ pub(super) struct Ask {
     pub time: f64,
 }
 
+/// A detail asked for: its request number, frame, key (see `FrameTex`) and the page area it covers.
+#[derive(Clone, Copy)]
+pub(super) struct Asked {
+    pub seq: u64,
+    pub id: NodeId,
+    pub key: (u64, u64, u64),
+    pub bounds: figcraft_geom::Rect,
+}
+
 /// The image for the request numbered `seq`; `None` when it could not be rendered.
 pub(super) struct Answer {
     pub seq: u64,
