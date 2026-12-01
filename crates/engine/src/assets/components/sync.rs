@@ -556,14 +556,36 @@ fn previous_variant(doc: &Document, root: &Node, new_component: NodeId) -> Optio
     sibling_variants(doc, old, new_component).then_some(old)
 }
 
-/// Keep `root`'s size across a variant switch when a fixed axis isn't the previous variant's size.
-/// Fill and hug axes stay with the layout.
+/// Whether `root` is a layer of a component, rather than of an instance or the page. A component
+/// that stretches a nested instance past that instance's own main authored that size.
+fn authored_in_component(doc: &Document, root: &Node) -> bool {
+    let mut cur = root.parent;
+    while let Some(id) = cur {
+        let Some(n) = doc.node(id) else { return false };
+        match &n.kind {
+            NodeKind::Instance { .. } => return false,
+            NodeKind::Component { .. } | NodeKind::ComponentSet { .. } => return true,
+            _ => cur = n.parent,
+        }
+    }
+    false
+}
+
+/// Keep `root`'s size when a fixed or absolute axis isn't the size of the component it is rebuilt
+/// from. Loading a file as a library rebuilds every instance of a component that just arrived, which
+/// used to snap a glass pane a bar had stretched (491×44 of a 48 variant) back to the variant. A
+/// top-level instance with no size of its own still follows its main, and a size that is still the
+/// previous variant's own follows the new variant. Fill and hug axes stay with the layout.
 fn keep_placed_size(doc: &Document, root: &mut Node, new_component: NodeId) {
-    let Some(prev) = previous_variant(doc, root, new_component).and_then(|id| doc.node(id)) else { return };
-    let fixed = |axis: Sizing, absolute: bool| axis == Sizing::Fixed || absolute;
+    let Some(comp) = doc.node(new_component) else { return };
+    match previous_variant(doc, root, new_component).and_then(|id| doc.node(id)) {
+        Some(prev) if (root.width - prev.width).abs() <= 1e-6 && (root.height - prev.height).abs() <= 1e-6 => return,
+        None if !authored_in_component(doc, root) => return,
+        _ => {}
+    }
     let abs = root.child_layout.absolute;
-    let width = fixed(root.child_layout.sizing_h, abs) && (root.width - prev.width).abs() > 1e-6;
-    let height = fixed(root.child_layout.sizing_v, abs) && (root.height - prev.height).abs() > 1e-6;
+    let width = (abs || root.child_layout.sizing_h == Sizing::Fixed) && (root.width - comp.width).abs() > 1e-6;
+    let height = (abs || root.child_layout.sizing_v == Sizing::Fixed) && (root.height - comp.height).abs() > 1e-6;
     if width || height {
         root.overrides.insert("size".into());
     }

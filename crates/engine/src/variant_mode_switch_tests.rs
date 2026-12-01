@@ -94,6 +94,45 @@ fn a_nested_variant_bound_to_a_mode_keeps_its_mains_overrides_when_the_mode_swit
     assert_dark_with_red_tint(&s, used);
 }
 
+/// Rebuilding the instances of a component that just arrived (what loading the file as a library
+/// does) keeps a nested instance a component stretched past its own main.
+#[test]
+fn rebuilding_a_component_keeps_a_nested_instance_stretched_past_its_variant() {
+    let mut s = Session::new();
+    ex(&mut s, "file.new", json!({}));
+    let glass = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 48, "height": 48, "name": "Glass"})));
+    ex(
+        &mut s,
+        "shape.rectangle",
+        json!({"x": 0, "y": 0, "width": 48, "height": 48, "parent": glass, "name": "Fill", "props": {"constraints": {"horizontal": "leftRight", "vertical": "topBottom"}}}),
+    );
+    ex(&mut s, "component.create", json!({"ids": [glass]}));
+    let main = {
+        let doc = s.doc().unwrap();
+        let n = doc.node(NodeId(glass)).unwrap();
+        if matches!(n.kind, NodeKind::Component { .. }) { glass } else { n.children[0].0 }
+    };
+    let bar = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 80, "width": 200, "height": 40, "name": "Bar"})));
+    let nested = id_of(&ex(&mut s, "instance.create", json!({"component": main, "x": 0, "y": 0, "parent": bar})));
+    ex(
+        &mut s,
+        "node.set",
+        json!({"id": nested, "props": {"x": -4, "y": -4, "width": 208, "height": 48, "absolute": true, "constraints": {"horizontal": "leftRight", "vertical": "topBottom"}}}),
+    );
+    ex(&mut s, "component.create", json!({"ids": [bar]}));
+    let inside = {
+        let doc = s.doc().unwrap();
+        doc.subtree(NodeId(bar)).into_iter().find(|i| doc.node(*i).is_some_and(|n| matches!(n.kind, NodeKind::Instance { .. }))).unwrap()
+    };
+    crate::components::sync_instance(s.doc_mut().unwrap(), inside);
+    let doc = s.doc().unwrap();
+    let n = doc.node(inside).unwrap();
+    assert!(n.width > 150.0 && n.height > 40.0, "the stretched glass stays, got {}×{}", n.width, n.height);
+    let fill = doc.subtree(inside).into_iter().find(|i| doc.node(*i).is_some_and(|c| c.name == "Fill")).unwrap();
+    let f = doc.node(fill).unwrap();
+    assert!(f.width > 150.0, "its fill stretches with it, got {}", f.width);
+}
+
 /// A glass pane the bar stretches over itself (a 48 variant placed at 244×62) keeps that size when
 /// its Mode variable switches variant. The variant's own size would leave a small square.
 #[test]
