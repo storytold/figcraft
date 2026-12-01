@@ -125,6 +125,23 @@ page 1 "Screens": 380 nodes, 4 top-level
   …
 ```
 
+### `diff <a> <b> [--json]`
+
+Compares what two files hold, counted by kind: layers (and layers by type), fills, strokes,
+effects, layout grids, auto layout frames, export settings, prototype interactions and flows,
+variable bindings, style links, styles (and styles by kind), variables, collections, modes, images
+and comments. Prints the counts that differ (`interactions: 120 → 98 (-22)`), or `same counts`;
+exits 1 when a count differs, so a CI job can check a round trip:
+
+```text
+$ figcraft-cli convert design.fig roundtrip.fig
+$ figcraft-cli diff design.fig roundtrip.fig
+```
+
+`--json` prints both files' counts and loader notes, `same`, and `changed: {kind: {a, b}}`. Counts
+show what was dropped or added, not what changed inside a layer: equal counts don't prove the files
+are identical.
+
 ### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|penpot] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--vd-compat bestEffort|exact|ignore] [--strict]`
 
 - `<out>` is a directory: one file per top-level frame of the selected page, named
@@ -285,7 +302,7 @@ figcraft-cli export dashboard.figcraft -o dashboard.png
 
 ### Confining a run: `--automation-read-root DIR` / `--automation-write-root DIR`
 
-`info`, `export`, `convert`, `render` and `run` take these two flags, with the same meaning they
+`info`, `diff`, `export`, `convert`, `render` and `run` take these two flags, with the same meaning they
 have on [`mcp`](#mcp---attach-port---automation-read-root-dir---automation-write-root-dir): each is
 repeatable, each folder must exist, and together they confine every file that subcommand touches.
 Reads are allowed inside a read or write root, writes only inside a write root, and everything else

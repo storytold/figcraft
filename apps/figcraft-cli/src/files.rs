@@ -26,7 +26,7 @@ pub fn load(path: &str, io: &mut Io) -> CliResult<Document> {
 }
 
 /// The document with the loader's notes (repairs of a damaged file, or import warnings).
-fn load_noted(path: &str) -> CliResult<(Document, Vec<String>)> {
+pub(crate) fn load_noted(path: &str) -> CliResult<(Document, Vec<String>)> {
     figcraft_engine::cmd::file::load(path).map_err(|e| CliError::Failed(format!("can't open {path}: {e}")))
 }
 

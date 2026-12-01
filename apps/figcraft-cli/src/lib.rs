@@ -25,6 +25,7 @@ macro_rules! errln {
 }
 
 mod args;
+mod diff;
 mod files;
 mod live;
 mod perf;
@@ -94,6 +95,7 @@ fn dispatch(cli: Cli, io: &mut Io) -> CliResult<i32> {
     }
     match cli.command {
         Command::Info(a) => confined(&a.roots, || files::info(&a.file, a.json, io)),
+        Command::Diff(a) => confined(&a.roots, || diff::diff(&a.a, &a.b, a.json, io)),
         Command::Export(a) => {
             let target = files::Target {
                 print: a.print(),
