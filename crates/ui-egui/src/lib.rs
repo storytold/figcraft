@@ -311,6 +311,8 @@ mod shortcut_keys_tests;
 #[cfg(test)]
 mod shortcut_rebind_tests;
 #[cfg(test)]
+mod shortcuts_panel_tests;
+#[cfg(test)]
 mod shortcuts_tests;
 #[cfg(test)]
 mod stroke_row_tests;

@@ -18,7 +18,7 @@ const MAX_KEYS: usize = 2;
 const ROW_H: f32 = 26.0;
 const COLUMNS: usize = 3;
 /// Rows a column shows before the panel scrolls.
-const MAX_ROWS: usize = 9;
+const MAX_ROWS: usize = 7;
 
 /// A command whose keys are being changed in the panel.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -328,11 +328,16 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     let platform = crate::shortcuts::platform();
     let width = (ctx.content_rect().width() - 48.0).clamp(480.0, 1040.0);
     let mut open = true;
-    crate::dialogs::window(tr("Keyboard shortcuts"), ctx).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -16.0)).open(&mut open).show(ctx, |ui| {
+    // No title bar: the tabs are the top row, with Close at its end, so the panel spends its height
+    // on the shortcuts.
+    crate::dialogs::window(tr("Keyboard shortcuts"), ctx).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -16.0)).title_bar(false).show(ctx, |ui| {
         ui.set_width(width);
         ui.horizontal(|ui| {
             crate::dialogs::tab_strip(ui, &t, &Group::ALL, |g| tr(g.label()), &mut app.ui.shortcuts_tab);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if crate::widgets::icon_button(ui, crate::icons::Icon::Close, tr("Close")) {
+                    open = false;
+                }
                 let r = ui.add(egui::TextEdit::singleline(&mut app.ui.shortcuts_query).hint_text(tr("Search shortcuts")).desired_width(180.0));
                 crate::widgets::select_all_on_focus(ui, &r, &app.ui.shortcuts_query);
                 if crate::widgets::button(ui, tr("Reset all"), false, !app.session.prefs.shortcuts.is_empty()).clicked()
