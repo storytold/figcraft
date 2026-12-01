@@ -70,6 +70,8 @@ pub static MENU: &[MenuItem] = &[
     m!("Edit", "Paste over selection", "edit.pasteOver"),
     m!("Edit", "Paste to replace", "edit.pasteReplace"),
     m!("Edit", "Duplicate", "edit.duplicate"),
+    // FigCraft's own (in `OWN`): a copy whose mains are instances of the originals.
+    m!("Edit", "Duplicate as instances", "edit.duplicateAsInstances"),
     m!("Edit", "Delete", "edit.delete"),
     m!("Edit", SEP, ""),
     m!("Edit", "Find and replace…", "edit.findReplace"),
@@ -305,8 +307,16 @@ pub fn items() -> impl Iterator<Item = &'static MenuItem> {
 
 /// Items the parity count leaves out (as it does the `collab.` ones): FigCraft's own, and the
 /// navigation bar's auto-hide, whose place in the reference menu isn't recorded here.
-const OWN: [&str; 7] =
-    ["file.newFromTemplate", "file.newBoard", "help.gettingStarted", "text.missingFonts", "image.crop", "text.directionAuto", "view.autoHideNavBar"];
+const OWN: [&str; 8] = [
+    "edit.duplicateAsInstances",
+    "file.newFromTemplate",
+    "file.newBoard",
+    "help.gettingStarted",
+    "text.missingFonts",
+    "image.crop",
+    "text.directionAuto",
+    "view.autoHideNavBar",
+];
 
 /// Coverage: (implemented, total, missing ids). `extra` lists ids implemented by the UI layer.
 pub fn parity(extra: &[&str]) -> (usize, usize, Vec<&'static str>) {

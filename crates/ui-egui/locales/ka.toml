@@ -2190,6 +2190,7 @@ status = "draft — reviewed by a native speaker, awaiting a maintainer's approv
 "edit.cut" = "ამოჭრა"
 "edit.delete" = "წაშლა"
 "edit.duplicate" = "დუბლირება"
+"edit.duplicateAsInstances" = "დუბლირება ინსტანსებად"
 "edit.findReplace" = "ძებნა და ჩანაცვლება"
 "edit.paste" = "ჩასმა"
 "edit.pasteDesignLayers" = "დიზაინის შრეების ჩასმა"
