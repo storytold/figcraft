@@ -162,8 +162,9 @@ pub fn normalize(doc: &mut Document, before: &Document) {
         }
     }
     touched.extend(doc.take_dirty());
-    // 4b. Mind maps re-flow from their first nodes; then board connectors follow the layers they
-    // join and their labels sit at their middles.
+    // 4b. Table cells are as tall as their rows. Mind maps re-flow from their first nodes; then
+    // board connectors follow the layers they join and their labels sit at their middles.
+    crate::board_table::settle_cells(doc, &touched, &m);
     board::settle_mind_maps(doc, before, &touched);
     touched.extend(doc.take_dirty());
     board::settle_routes(doc, before, &touched);

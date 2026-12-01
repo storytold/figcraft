@@ -706,8 +706,8 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 - **Landed (2026-10-24, M12):** a dot grid on board pages, under the layers; a selected
   connector's ends drag onto another object or empty canvas (`board.reattach`); curved connectors;
   elbows that go around the objects they join.
-- **Missing:** timer music, board widgets, saving your own templates, table column resizing and
-  cell colours, the mind maps' "+" handles, drag to re-parent and import, washi tape, the code blocks' line numbers and import, audio and huddles, quick-create handles,
+- **Missing:** timer music, board widgets, saving your own templates, table row and column
+  grabbers, the mind maps' "+" handles, drag to re-parent and import, washi tape, the code blocks' line numbers and import, audio and huddles, quick-create handles,
   the stamp wheel, emotes and stickers, `.jam` files
   ([`boards-parity.md`](boards-parity.md)).
 - **User impact:** boards cover a brainstorm, a retrospective, a flow sketch and a timed, voted
@@ -718,6 +718,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-01 | minor | Gap 24: M12, #1736: as the help describes, dragging the border between two rows of the selected board table sizes the row above it (it keeps at least that height, and still grows with its text), in one undo step through `board.tableEdit {action: resizeRow, index, size}`. A click in the selected table picks a cell (it shows an outline), and the bar's colours go on that cell, or on every cell with the table selected; `board.setColor` takes a cell's text id from `board.table`'s `cells`, or the table's id. Every cell is as tall as its row, so a colour reaches the row's line. Not built: the row and column grabbers, picking several cells, Tab between cells. Numbers unchanged. Tests: `board_table_size_tests`. |
 | 2026-12-01 | minor | Gap 18, #1392: bounded automatic retries recover same-stamp read failures; warnings are deduplicated per file and failed replacement, clearing on recovery or a new stamp. No parity or estimate changes |
 | 2026-12-01 | minor | Gap 18: saved files refresh across desktop app instances (#1388), retaining clean tabs' identity and view; local edits and busy tabs stay intact and conflicting saves are refused. Path aliases reuse a tab and Save as cannot overwrite another open tab's file. No parity or estimate changes |
 | 2026-12-01 | minor | Gap 6, #2752 (part 2): a plugin can enable the libraries it ships: `permissions.libraries` (plugin API 8, write access) names `.figcraft` files of its `assets` folder, and `library.add {path: "<name>"}` from the plugin enables that file and nothing else (any other name, a path or a plugin imported without its folder is refused; the plugin gets no path back). Manage plugins lists them, the install confirmation mentions them for API 8 plugins, a bundle must ship each one it names. Estimate unchanged. Tests: `libraries_tests`, `plugin_libraries_tests` |

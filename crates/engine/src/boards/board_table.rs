@@ -13,6 +13,12 @@
 //! them. Dragging the border between two columns of the selected table sizes the column on its
 //! left, and the table grows or shrinks with it. A cell is at least [`MIN_CELL`] (40; the reference's
 //! floor is about 52) wide and tall, and a row is never shorter than its wrapped text.
+//! Dragging the border between two rows sizes the row above it in the same way: the row keeps at
+//! least that height and still grows with its text.
+//!
+//! A cell clicked in the selected table is the active cell, which the board colours apply to; it
+//! is a tool state, not the selection, so a cell can't be moved or deleted out of its table. Every
+//! cell is as tall as its row ([`settle_cells`]), so a cell's colour reaches the row's line.
 
 use std::collections::BTreeSet;
 
@@ -39,7 +45,7 @@ const CELL_H: f64 = 40.0;
 pub(crate) const MIN_CELL: f64 = CELL_H;
 /// The most a resize may ask one row to be tall or one column to be wide.
 const MAX_CELL: f64 = 100_000.0;
-/// How near a column border (screen pixels) a press takes it.
+/// How near a column or row border (screen pixels) a press takes it.
 const BORDER_PX: f64 = 4.0;
 /// Room around a cell's text: [top, right, bottom, left].
 const CELL_PAD: [f64; 4] = [10.0, 12.0, 10.0, 12.0];
@@ -60,7 +66,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "board.tableEdit",
             "Edit table",
-            "{id? (a table or a layer in one; default the selection), action: addRow|addColumn|removeRow|removeColumn|resizeColumn, index? (where the new one goes, which one goes or which one is sized; default the last), size? (resizeColumn: the column's width; the table grows or shrinks with it)} → {id, rows, columns, cells}",
+            "{id? (a table or a layer in one; default the selection), action: addRow|addColumn|removeRow|removeColumn|resizeColumn|resizeRow, index? (where the new one goes, which one goes or which one is sized; default the last), size? (resizeColumn: the column's width, and the table grows or shrinks with it; resizeRow: the row's least height, and it still grows with its text)} → {id, rows, columns, cells}",
             true,
             edit_cmd
         ),
@@ -281,6 +287,23 @@ fn resize_column(doc: &mut Document, table: NodeId, index: usize, size: f64) -> 
     Ok(())
 }
 
+/// Each row's height (the line under it included).
+fn row_heights(doc: &Document, rows: &[NodeId]) -> Vec<f64> {
+    rows.iter().filter_map(|r| doc.node(*r)).map(|n| n.height).collect()
+}
+
+/// `table` with row `index` at least `size` tall (the line under it included); it still grows with
+/// its text.
+fn resize_row(doc: &mut Document, table: NodeId, index: usize, size: f64) -> Result<()> {
+    let row = *parts(doc, table).0.get(index).ok_or_else(|| bad("board.tableEdit", "`index` isn't a row of the table"))?;
+    let line = if doc.get(row)?.strokes.is_empty() { 0.0 } else { LINE_W };
+    let min_h = (size - line).clamp(MIN_CELL, MAX_CELL);
+    for cell in cells(doc, row) {
+        doc.get_mut(cell)?.child_layout.min_h = Some(min_h);
+    }
+    Ok(())
+}
+
 /// Each cell's text layer, row by row (null for a cell without one).
 fn cell_texts(doc: &Document, table: NodeId) -> Value {
     let text = |cell: NodeId| {
@@ -474,7 +497,14 @@ fn edit_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             let size = num(p, "size").filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, "`size` is the column's width, a number"))?;
             *widths.get_mut(i).ok_or_else(|| bad(cmd, "`index` isn't a column of the table"))? = size;
         }
-        other => return Err(bad(cmd, format!("`action` is addRow, addColumn, removeRow, removeColumn or resizeColumn, not `{other}`"))),
+        "resizeRow" => {
+            let i = at(rows.len().saturating_sub(1), rows.len().saturating_sub(1))?;
+            let size = num(p, "size").filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, "`size` is the row's height, a number"))?;
+            resize_row(doc, table, i, size)?;
+        }
+        other => {
+            return Err(bad(cmd, format!("`action` is addRow, addColumn, removeRow, removeColumn, resizeColumn or resizeRow, not `{other}`")));
+        }
     }
     set_columns(doc, table, &widths);
     restyle(doc, table)?;
@@ -483,15 +513,42 @@ fn edit_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
-/// The border between two columns of the selected table under the pointer: a drag from it sizes
-/// the column on its left (the table's right edge is its own resize handle).
+/// The border between two columns or two rows of the selected table under the pointer: a drag
+/// from it sizes the column on its left or the row above it (the table's own edges are its resize
+/// handles).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Border {
     table: NodeId,
+    pub column: bool,
     index: usize,
-    /// The column's width at the press, and the press across the table.
+    /// The column's width or the row's height at the press, and the press along that axis.
     size: f64,
     at: f64,
+}
+
+/// `p` along the table's own axis for a column (x) or a row (y).
+fn along(doc: &Document, table: NodeId, column: bool, p: Point) -> f64 {
+    let q = across(doc, table, p);
+    if column { q.x } else { q.y }
+}
+
+/// The index and size among `sizes` laid end to end from 0, but the last, whose end is within
+/// `tol` of `v`.
+fn border_of(sizes: &[f64], v: f64, tol: f64) -> Option<(usize, f64)> {
+    let mut end = 0.0;
+    sizes.iter().take(sizes.len().saturating_sub(1)).enumerate().find_map(|(i, s)| {
+        end += s;
+        ((end - v).abs() <= tol).then_some((i, *s))
+    })
+}
+
+/// The index among `sizes` laid end to end from 0 that `v` falls in.
+fn slot_of(sizes: &[f64], v: f64) -> Option<usize> {
+    let mut end = 0.0;
+    sizes.iter().position(|s| {
+        end += s;
+        v >= 0.0 && v < end
+    })
 }
 
 /// `p` in `table`'s own space, from its top-left corner.
@@ -506,54 +563,141 @@ pub(crate) fn border_at(doc: &Document, sel: &[NodeId], p: Point, zoom: f64) -> 
     let n = doc.node(table).filter(|n| n.board == Some(BoardItem::Table))?;
     let q = across(doc, table, p);
     let tol = BORDER_PX / zoom.max(1e-6);
-    if !(-tol..=n.height + tol).contains(&q.y) {
-        return None;
-    }
-    let widths = column_widths(doc, &parts(doc, table).0);
-    let mut end = 0.0;
-    widths.iter().take(widths.len().saturating_sub(1)).enumerate().find_map(|(index, w)| {
-        end += w;
-        ((end - q.x).abs() <= tol).then_some(Border { table, index, size: *w, at: q.x })
-    })
+    let rows = parts(doc, table).0;
+    let column = (-tol..=n.height + tol).contains(&q.y).then(|| border_of(&column_widths(doc, &rows), q.x, tol)).flatten();
+    let row = || (-tol..=n.width + tol).contains(&q.x).then(|| border_of(&row_heights(doc, &rows), q.y, tol)).flatten();
+    let found = |column: bool, (index, size): (usize, f64)| Border { table, column, index, size, at: if column { q.x } else { q.y } };
+    column.map(|c| found(true, c)).or_else(|| row().map(|r| found(false, r)))
+}
+
+/// The size `b` drags to with the pointer at `p`.
+fn dragged(doc: &Document, b: Border, p: Point) -> f64 {
+    b.size + along(doc, b.table, b.column, p) - b.at
 }
 
 impl Session {
-    /// A press on a column border: the table shows as it will be while it is dragged.
+    /// A press on a column or row border: the table shows as it will be while it is dragged.
     pub(crate) fn table_border_down(&mut self, b: Border, start: Point) -> Result<()> {
-        self.begin_interaction("Resize column")?;
+        self.begin_interaction(if b.column { "Resize column" } else { "Resize row" })?;
         self.tool.gesture = Gesture::TableBorder(b, start);
         Ok(())
     }
 
-    /// The column border dragged.
+    /// The border dragged.
     pub(crate) fn table_border_drag(&mut self, ev: &PointerEvent, b: Border, start: Point) {
         self.tool.gesture = Gesture::TableBorder(b, start);
-        let _ = self.preview(|d, _| resize_column(d, b.table, b.index, b.size + across(d, b.table, ev.p()).x - b.at));
+        let _ = self.preview(|d, _| {
+            let size = dragged(d, b, ev.p());
+            if b.column { resize_column(d, b.table, b.index, size) } else { resize_row(d, b.table, b.index, size) }
+        });
         if let Ok(ds) = self.ds_mut() {
             ds.revision += 1;
         }
     }
 
-    /// The column border let go: `board.tableEdit`, one undo step. A click changes nothing.
+    /// The border let go: `board.tableEdit`, one undo step. A click changes nothing.
     pub(crate) fn table_border_up(&mut self, ev: &PointerEvent, b: Border, start: Point) -> Result<()> {
         self.cancel_interaction()?;
         if within_slop(ev, start) {
             return Ok(());
         }
-        let size = b.size + across(self.doc()?, b.table, ev.p()).x - b.at;
-        self.execute("board.tableEdit", &json!({"id": b.table, "action": "resizeColumn", "index": b.index, "size": size}))?;
+        let size = dragged(self.doc()?, b, ev.p());
+        let action = if b.column { "resizeColumn" } else { "resizeRow" };
+        self.execute("board.tableEdit", &json!({"id": b.table, "action": action, "index": b.index, "size": size}))?;
         Ok(())
     }
+
+    /// A press with the Move tool: a click that follows on the selected table picks a cell.
+    pub(crate) fn table_press(&mut self, sel: &[NodeId], p: Point) {
+        let table = self.doc().ok().and_then(|d| match sel {
+            [t] => table_of(d, *t).filter(|found| found == t),
+            _ => None,
+        });
+        self.tool.table_press = table.map(|_| p);
+        if table.is_none() {
+            self.tool.table_cell = None;
+        }
+    }
+
+    /// The release of [`Self::table_press`]: the cell under it is the active one.
+    pub(crate) fn table_release(&mut self, ev: &PointerEvent) {
+        if self.tool.table_press.take().is_none_or(|s| !within_slop(ev, s)) {
+            return;
+        }
+        let cell = (|| {
+            let doc = self.doc().ok()?;
+            let table = *self.selection().first()?;
+            table_of(doc, table).filter(|t| *t == table)?;
+            let q = across(doc, table, ev.p());
+            let rows = parts(doc, table).0;
+            let row = slot_of(&row_heights(doc, &rows), q.y).and_then(|i| rows.get(i).copied())?;
+            slot_of(&column_widths(doc, &rows), q.x).and_then(|i| cells(doc, row).get(i).copied())
+        })();
+        self.tool.table_cell = cell;
+    }
+}
+
+/// The cells of the tables `touched` layers are in as tall as their rows: a row hugs its tallest
+/// cell, and a cell's colour reaches the row's line. A no-op outside board files.
+pub(crate) fn settle_cells(doc: &mut Document, touched: &BTreeSet<NodeId>, m: &dyn figcraft_layout::Measure) {
+    if !crate::board::is_board(doc) {
+        return;
+    }
+    let tables: BTreeSet<NodeId> = touched.iter().filter_map(|id| table_of(doc, *id)).collect();
+    for table in tables {
+        let rows = parts(doc, table).0;
+        // Every cell hugs its text again (a cell stretched last time may now be too tall), then
+        // its row and the table hug them.
+        for row in &rows {
+            for c in cells(doc, *row) {
+                figcraft_layout::layout_frame(doc, c, m);
+            }
+            figcraft_layout::layout_frame(doc, *row, m);
+        }
+        figcraft_layout::layout_frame(doc, table, m);
+        for row in rows {
+            let Some(tall) = row_content(doc, row) else { continue };
+            for c in cells(doc, row) {
+                if let Some(n) = doc.node_mut(c).filter(|n| n.height < tall) {
+                    n.height = tall;
+                }
+            }
+        }
+    }
+}
+
+/// The table cell `id` is or is in.
+fn cell_of(doc: &Document, id: NodeId) -> Option<NodeId> {
+    let in_table = |c: &NodeId| {
+        let row = doc.node(*c).and_then(|n| n.parent);
+        row.and_then(|r| doc.node(r)).and_then(|r| r.parent).and_then(|t| doc.node(t)).is_some_and(|t| t.board == Some(BoardItem::Table))
+    };
+    std::iter::once(id).chain(doc.ancestors(id)).find(in_table)
+}
+
+/// The cells `ids` name: every cell of a table, and the cell a layer is or is in.
+pub(crate) fn cells_of(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    let of = |id: &NodeId| {
+        if doc.node(*id).is_some_and(|n| n.board == Some(BoardItem::Table)) {
+            parts(doc, *id).0.iter().flat_map(|r| cells(doc, *r)).collect()
+        } else {
+            cell_of(doc, *id).into_iter().collect::<Vec<_>>()
+        }
+    };
+    ids.iter().flat_map(of).collect()
+}
+
+/// The cell the board colours apply to: the one last clicked in the selected table.
+pub fn active_cell(s: &Session) -> Option<NodeId> {
+    let (cell, ds) = (s.tool.table_cell?, s.ds().ok()?);
+    let [table] = ds.selection.as_slice() else { return None };
+    (table_of(&ds.doc, *table) == Some(*table) && ds.doc.is_ancestor(*table, cell)).then_some(cell)
 }
 
 /// A double-click on a table: type in the cell under the pointer (`leaf`). False when it hit no
 /// cell (a column line, the table's edge).
 pub(crate) fn edit_cell(s: &mut Session, doc: &Document, leaf: NodeId) -> Result<bool> {
-    let in_table = |c: &NodeId| {
-        let row = doc.node(*c).and_then(|n| n.parent);
-        row.and_then(|r| doc.node(r)).and_then(|r| r.parent).and_then(|t| doc.node(t)).is_some_and(|t| t.board == Some(BoardItem::Table))
-    };
-    let Some(cell) = std::iter::once(leaf).chain(doc.ancestors(leaf)).find(in_table) else { return Ok(false) };
+    let Some(cell) = cell_of(doc, leaf) else { return Ok(false) };
     let Some(text) = cells(doc, cell).into_iter().find(|c| doc.node(*c).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)))) else {
         return Ok(false);
     };
