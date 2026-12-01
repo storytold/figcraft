@@ -128,12 +128,14 @@ impl ProxyRange {
         Some(Self { net, prefix })
     }
 
-    /// Whether `ip` (IPv4-mapped IPv6 counting as IPv4) is in the range.
+    /// Whether `ip` (IPv4-mapped IPv6 counting as IPv4) is in the range. An IPv6 range holds an
+    /// IPv4 address when it holds its mapped form (`::/0` holds every address).
     pub fn contains(&self, ip: IpAddr) -> bool {
         match (self.net, ip.to_canonical()) {
             (IpAddr::V4(net), IpAddr::V4(ip)) => u32::from(ip) & mask32(self.prefix) == u32::from(net),
             (IpAddr::V6(net), IpAddr::V6(ip)) => u128::from(ip) & mask128(self.prefix) == u128::from(net),
-            _ => false,
+            (IpAddr::V6(net), IpAddr::V4(ip)) => u128::from(ip.to_ipv6_mapped()) & mask128(self.prefix) == u128::from(net),
+            (IpAddr::V4(_), IpAddr::V6(_)) => false,
         }
     }
 }
@@ -173,7 +175,12 @@ mod tests {
         assert_eq!(ProxyRange::parse("::ffff:10.0.0.0/104"), Some(net), "an IPv4-mapped range is IPv4");
         let v6 = ProxyRange::parse("fd00::/8").unwrap();
         assert!(v6.contains("fd12:3456::1".parse().unwrap()) && !v6.contains("fe80::1".parse().unwrap()));
-        assert!(!v6.contains("10.0.0.1".parse().unwrap()), "families never match");
+        assert!(!v6.contains("10.0.0.1".parse().unwrap()), "an IPv4 address outside the range");
+        assert!(!net.contains("fd00::1".parse().unwrap()), "an IPv4 range holds no IPv6 address");
+        // An IPv6 range wider than the mapped addresses' /96 holds IPv4 peers through their mapped form.
+        let mapped = ProxyRange::parse("::ffff:10.0.0.1/95").unwrap();
+        assert!(mapped.contains("10.0.0.1".parse().unwrap()) && mapped.contains("::ffff:203.0.113.1".parse().unwrap()));
+        assert!(ProxyRange::parse("::/0").unwrap().contains("203.0.113.1".parse().unwrap()));
         assert!(ProxyRange::parse("::1").unwrap().contains("::1".parse().unwrap()));
         assert!(ProxyRange::parse("0.0.0.0/0").unwrap().contains("203.0.113.1".parse().unwrap()));
         for bad in ["", "localhost", "10.0.0.0/33", "fd00::/129", "10.0.0.0/", "10.0.0.0/-1", "10.0.0.0/8/8", "10.0.0.0/+8"] {
