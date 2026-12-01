@@ -252,6 +252,25 @@ mod tests {
     }
 
     #[test]
+    fn searching_lists_the_font_store_families_that_are_not_installed() {
+        figcraft_text::scan_system_fonts();
+        let Some(family) = ["Merriweather", "Bungee Shade", "Lato"].into_iter().find(|f| !figcraft_text::has_family(f)) else {
+            eprintln!("these fonts are installed; skipping");
+            return;
+        };
+        let ctx = egui::Context::default();
+        let current = "FigCraft Current";
+        pick(&ctx, current, true, vec![]);
+        let typed = pick(&ctx, current, false, vec![egui::Event::Text(family.to_lowercase())]);
+        assert!(typed.highlighted.is_none());
+        // Nothing installed matches, so Enter picks the first family the store has.
+        let enter = pick(&ctx, current, false, vec![key(egui::Key::Enter)]);
+        assert_eq!(enter.picked.as_deref(), Some(family));
+        // A family that isn't installed has nothing to preview on the canvas.
+        assert!(enter.hovered.is_none() && enter.highlighted.is_none());
+    }
+
+    #[test]
     fn axis_values_round_by_axis_width() {
         let axis = |min: f64, max: f64| figcraft_text::Axis { tag: "test".into(), name: "Test".into(), min, default: min, max, hidden: false };
         assert_eq!(round_axis(&axis(100.0, 900.0), 456.6), 457.0);
