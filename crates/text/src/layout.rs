@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use figcraft_doc::{
     DecorationLength, DecorationStyle, LeadingTrim, LetterSpacing, LineHeight, ListStyle, ParaList, TextAlignH, TextAutoResize, TextCase, TextData,
-    TextDecoration, TextDirection, TextPosition, TextStyle, WrapStyle, color::PaintKind, valid_feature_tag,
+    TextDecoration, TextDirection, TextPosition, TextStyle, WordBreak, WrapStyle, color::PaintKind, valid_feature_tag,
 };
 use figcraft_geom::{Affine, BezPath, Rect};
 use harfrust::{Direction, Feature, ShapeOptions, ShaperInstance, Tag, UnicodeBuffer, Variation};
@@ -699,15 +699,38 @@ impl SavedStarts<'_> {
     }
 }
 
+/// Where a line may break beyond [`crate::breaks::break_between`]: at the word starts `words`
+/// marks (Thai, Lao, Khmer and Burmese words, #1219), and `keep_all` holds Korean words whole
+/// (#1233, [`crate::breaks::keep_all_holds`]) — a word wider than the box still breaks.
+#[derive(Clone, Copy)]
+struct BreakPolicy<'a> {
+    words: &'a [bool],
+    held: &'a [bool],
+}
+
+impl BreakPolicy<'_> {
+    /// Whether keep-all holds `b` to the char before it.
+    fn holds(self, b: &Item) -> bool {
+        self.held.get(b.char_start).copied().unwrap_or(false)
+    }
+
+    /// Whether a line may break between `a` and the `b` after it. A word starts at `b` only if
+    /// `b` starts a new cluster (marks are glyphs of their letter's cluster).
+    fn allows(self, a: &Item, b: &Item) -> bool {
+        !self.holds(b)
+            && (crate::breaks::break_between(a.ch, b.ch) || (a.char_end <= b.char_start && self.words.get(b.char_start).copied().unwrap_or(false)))
+    }
+}
+
 /// The lines (item range, paragraph end, paragraph), wrapped to `wrap_of` (the width for each line
 /// of each paragraph; None: no wrapping) or at `saved` line starts;
 /// None when a saved line would overflow its box by more than [`SAVED_LINE_SLACK`]. Lines break
-/// where [`crate::breaks::break_between`] allows, and between the words `word_breaks` marks.
+/// where [`crate::breaks::break_between`] allows, and between the words the policy marks.
 fn break_lines(
     items: &[Item],
     chars: &[char],
     cluster_start: &[bool],
-    word_breaks: &[bool],
+    policy: BreakPolicy,
     wrap_of: &WidthOf<'_>,
     line_indent_of: &impl Fn(usize, bool, usize) -> f64,
     rtl_para_at: &impl Fn(usize) -> bool,
@@ -780,10 +803,7 @@ fn break_lines(
             }
         }
         x += w;
-        // A word starts at the next glyph only if that glyph starts a new cluster (marks are glyphs
-        // of their letter's cluster).
-        let word_start = |next: &Item| it.char_end <= next.char_start && word_breaks.get(next.char_start).copied().unwrap_or(false);
-        if items.get(i + 1).is_some_and(|next| crate::breaks::break_between(it.ch, next.ch) || word_start(next)) {
+        if items.get(i + 1).is_some_and(|next| policy.allows(it, next)) {
             last_break = Some(i);
         }
         i += 1;
@@ -814,19 +834,19 @@ struct ParaWidth {
 
 /// Whether the line's text is one word: no break opportunity between its items, its trailing
 /// spaces and the paragraph's line break aside.
-fn single_word(items: &[Item], word_breaks: &[bool], (start, end, _, _): LineRange) -> bool {
+fn single_word(items: &[Item], policy: BreakPolicy, (start, end, _, _): LineRange) -> bool {
     let Some(last) = (start..end).rev().find(|&k| items.get(k).is_some_and(|it| !it.is_space() && !is_line_break(it.ch))) else {
         return false;
     };
     !(start..last).any(|k| {
         let (Some(a), Some(b)) = (items.get(k), items.get(k + 1)) else { return false };
-        crate::breaks::break_between(a.ch, b.ch) || (a.char_end <= b.char_start && word_breaks.get(b.char_start).copied().unwrap_or(false))
+        policy.allows(a, b)
     })
 }
 
 /// How many of `lines` end inside a word: emergency breaks, made where no word boundary fitted
 /// the width. Balance and Pretty never add one (a word that fits the box stays whole).
-fn emergency_breaks(items: &[Item], word_breaks: &[bool], lines: &[LineRange]) -> usize {
+fn emergency_breaks(items: &[Item], policy: BreakPolicy, lines: &[LineRange]) -> usize {
     lines
         .iter()
         .filter(|&&(_, end, para_end, _)| {
@@ -834,10 +854,7 @@ fn emergency_breaks(items: &[Item], word_breaks: &[bool], lines: &[LineRange]) -
                 return false;
             }
             let (Some(a), Some(b)) = (end.checked_sub(1).and_then(|k| items.get(k)), items.get(end)) else { return false };
-            !(a.is_space()
-                || is_line_break(a.ch)
-                || crate::breaks::break_between(a.ch, b.ch)
-                || (a.char_end <= b.char_start && word_breaks.get(b.char_start).copied().unwrap_or(false)))
+            !(a.is_space() || is_line_break(a.ch) || policy.allows(a, b))
         })
         .count()
 }
@@ -881,7 +898,7 @@ fn restyle_breaks(
     w: f64,
     lines: Vec<LineRange>,
     items: &[Item],
-    word_breaks: &[bool],
+    policy: BreakPolicy,
     line_indent_of: &dyn Fn(usize, bool, usize) -> f64,
     hung_of: &dyn Fn(LineRange) -> f64,
     rebreak: &dyn Fn(&WidthOf<'_>) -> Vec<LineRange>,
@@ -912,7 +929,7 @@ fn restyle_breaks(
             continue;
         }
         // Words wider than the box break where they must; the re-breaking adds no such break.
-        let base = emergency_breaks(items, word_breaks, &para);
+        let base = emergency_breaks(items, policy, &para);
         match style_of(p) {
             WrapStyle::Auto => {}
             WrapStyle::Balance => {
@@ -921,7 +938,7 @@ fn restyle_breaks(
                 while hi - lo > 0.5 {
                     let mid = (lo + hi) / 2.0;
                     let ls = of(&with(&plan, p, ParaWidth { width: mid, line: None }), p);
-                    if ls.len() == n && emergency_breaks(items, word_breaks, &ls) <= base {
+                    if ls.len() == n && emergency_breaks(items, policy, &ls) <= base {
                         hi = mid;
                     } else {
                         lo = mid;
@@ -934,7 +951,7 @@ fn restyle_breaks(
                 }
             }
             WrapStyle::Pretty => {
-                if !para.last().is_some_and(|l| single_word(items, word_breaks, *l)) {
+                if !para.last().is_some_and(|l| single_word(items, policy, *l)) {
                     continue;
                 }
                 // The line before the last, back to the fourth from the end: narrowed to just under
@@ -953,10 +970,10 @@ fn restyle_breaks(
                         let pw = ParaWidth { width: w, line: Some((j, narrow + indent)) };
                         let ls = with(&plan, p, pw);
                         let after = of(&ls, p);
-                        if after.len() != n || emergency_breaks(items, word_breaks, &after) > base {
+                        if after.len() != n || emergency_breaks(items, policy, &after) > base {
                             break;
                         }
-                        if !after.last().is_some_and(|l| single_word(items, word_breaks, *l)) {
+                        if !after.last().is_some_and(|l| single_word(items, policy, *l)) {
                             current = ls;
                             if let Some(slot) = plan.get_mut(p) {
                                 *slot = pw;
@@ -988,7 +1005,7 @@ fn wrapped_lines(
     text: &TextData,
     wrap: Option<f64>,
     items: &[Item],
-    word_breaks: &[bool],
+    policy: BreakPolicy,
     line_indent_of: &dyn Fn(usize, bool, usize) -> f64,
     hung_of: &dyn Fn(LineRange) -> f64,
     breaks: &Breaker<'_>,
@@ -1001,7 +1018,7 @@ fn wrapped_lines(
     // Balance and Pretty re-break the paragraphs at narrower widths (never saved breaks).
     match wrap {
         Some(w) if !followed && (0..text.paragraph_count()).any(|p| text.para_wrap_style(p) != WrapStyle::Auto) => {
-            restyle_breaks(&|p| text.para_wrap_style(p), w, lines, items, word_breaks, line_indent_of, hung_of, &|wrap_of| {
+            restyle_breaks(&|p| text.para_wrap_style(p), w, lines, items, policy, line_indent_of, hung_of, &|wrap_of| {
                 breaks(wrap_of, None).unwrap_or_default()
             })
         }
@@ -1259,11 +1276,13 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
         TextAutoResize::WidthAndHeight => None,
         _ => box_width.filter(|w| w.is_finite() && *w > 0.0),
     };
+    let held = if text.word_break == WordBreak::KeepAll { crate::breaks::keep_all_holds(&chars) } else { Vec::new() };
+    let policy = BreakPolicy { words: &word_breaks, held: &held };
     let breaks = breaker(|wrap_of, saved| {
-        break_lines(&items, &chars, &cluster_start, &word_breaks, wrap_of, &line_indent_of, &rtl_para_at, hang_start, hang_end, saved)
+        break_lines(&items, &chars, &cluster_start, policy, wrap_of, &line_indent_of, &rtl_para_at, hang_start, hang_end, saved)
     });
     let hung_of = |l: LineRange| hung_width(&items, l, hang_start, hang_end, &rtl_para_at);
-    let lines = wrapped_lines(text, wrap, &items, &word_breaks, &line_indent_of, &hung_of, &breaks);
+    let lines = wrapped_lines(text, wrap, &items, policy, &line_indent_of, &hung_of, &breaks);
     // Line metrics and positions.
     let default_style = styles.first().cloned().unwrap_or_default();
     let default_face = faces.first().cloned().flatten();
@@ -1340,6 +1359,7 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
                             next.char_start > it.char_start
                                 && cluster_start.get(next.char_start).copied().unwrap_or(true)
                                 && crate::breaks::justify_between(it.ch, next.ch)
+                                && !policy.holds(next)
                         }))
             })
         };

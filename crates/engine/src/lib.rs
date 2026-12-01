@@ -471,6 +471,8 @@ mod jpg_export_tests;
 #[cfg(test)]
 mod keymap_tests;
 #[cfg(test)]
+mod korean_text_tests;
+#[cfg(test)]
 mod layout_suggest_tests;
 #[cfg(test)]
 mod layout_sweep_tests;
