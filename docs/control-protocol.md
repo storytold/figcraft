@@ -282,6 +282,8 @@ whether a click where nothing reacts flashes them (`hotspotHints`) and they are 
 (`inspected`), whether its bars are hidden (`hideUi`), and the link an Open link notice waits to open (`linkNotice`, else `null`) (`null`
 when nothing plays). `presentOptions` holds the options the next presentation
 starts with (`scale`, `deviceFrame`, `comments`, `hotspotHints`, `inspect`, `hideUi`).
+`viewOnly` is set when the window only presents one file (the browser build's `#present=`): the
+`file`, and the `note` that says why there is nothing to present (`null` while it presents).
 `textPreview` is true while a live text preview shows on the canvas (a hovered text style or named
 instance, a dragged axis slider; see `text.preview` in [mcp.md](mcp.md)).
 `focus` is keyboard navigation's state: the `region` with the keyboard (`toolbar`, `layers`,

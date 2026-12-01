@@ -37,6 +37,7 @@ pub mod tabs;
 pub mod theme;
 pub mod toolbar;
 pub mod ui_scale;
+pub mod view_only;
 pub mod widgets;
 pub mod windows;
 
@@ -350,6 +351,8 @@ mod vector_point_xy_tests;
 #[cfg(test)]
 mod vector_tail_ui_tests;
 #[cfg(test)]
+mod view_only_tests;
+#[cfg(test)]
 mod vote_history_ui_tests;
 #[cfg(test)]
 mod vote_voters_tests;
@@ -553,6 +556,8 @@ pub struct UiState {
     pub present_view: present::PresentView,
     /// The prototype preview pane floating over the canvas, when open.
     pub preview: Option<present::Pane>,
+    /// The window only presents one file, with no editor ([`view_only`]).
+    pub view_only: Option<view_only::ViewOnly>,
     pub picker: Option<colorpicker::PickerTarget>,
     /// Crop mode (`image.crop`): the layer and the index of the image fill whose crop handles
     /// show on the canvas until Enter, Escape or a click outside the image.
@@ -760,6 +765,7 @@ impl Default for UiState {
             present_next: 1,
             present_view: present::PresentView::default(),
             preview: None,
+            view_only: None,
             picker: None,
             crop: None,
             picker_popover: None,

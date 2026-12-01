@@ -152,6 +152,13 @@ fn top_bar(p: &mut Presenter, ui: &mut Ui, bar: Rect, now: f64, chrome: Chrome) 
             (BarAction::Present, tr_noop("Present"), Icon::Play),
             (BarAction::Restart, tr_noop("Restart"), Icon::Reset),
         ]
+    } else if chrome.view_only {
+        // Nothing to close to, and nothing that changes the file.
+        &[
+            (BarAction::Restart, tr_noop("Restart"), Icon::Reset),
+            (BarAction::Options, tr_noop("Options"), Icon::Dots),
+            (BarAction::Inspect, tr_noop("Inspect"), Icon::Code),
+        ]
     } else {
         &[
             (BarAction::Close, tr_noop("Close"), Icon::Close),
@@ -189,7 +196,8 @@ fn top_bar(p: &mut Presenter, ui: &mut Ui, bar: Rect, now: f64, chrome: Chrome) 
             ui.painter().text(br.center(), Align2::CENTER_CENTER, shown, regular(11.5), if on { t.accent_on } else { text });
         }
         if *act == BarAction::Options {
-            let menu = crate::right::menu_popup(&resp).width(220.0).show(|ui| options_menu(p, ui, device, settings.responsive, now));
+            let menu =
+                crate::right::menu_popup(&resp).width(220.0).show(|ui| options_menu(p, ui, device, settings.responsive, !chrome.view_only, now));
             action = action.or(menu.and_then(|m| m.inner));
         } else if resp.clicked() {
             action = Some(*act);
@@ -250,14 +258,14 @@ fn top_bar(p: &mut Presenter, ui: &mut Ui, bar: Rect, now: f64, chrome: Chrome) 
 
 /// The full-window presenter's options menu: how the prototype is sized (Z cycles them), whether
 /// the frame is responsive (a file setting: the frame takes the window's size, or on a device the
-/// screen's, instead of being scaled or shown at a fixed size), the device's body, hotspot hints,
-/// restart (R).
-fn options_menu(p: &mut Presenter, ui: &mut Ui, device: Option<Device>, responsive: bool, now: f64) -> Option<BarAction> {
+/// screen's, instead of being scaled or shown at a fixed size; only with `changes`: the file may
+/// change), the device's body, hotspot hints, restart (R).
+fn options_menu(p: &mut Presenter, ui: &mut Ui, device: Option<Device>, responsive: bool, changes: bool, now: f64) -> Option<BarAction> {
     use crate::right::menu_check;
     let mut action = None;
     let on_device = device.is_some();
     // Without a device, responsive is one of the sizes: the frame fills the window at 100%.
-    if !on_device && menu_check(ui, responsive, tr("Responsive"), "") {
+    if changes && !on_device && menu_check(ui, responsive, tr("Responsive"), "") {
         action = Some(BarAction::Responsive(true));
         ui.close();
     }
@@ -276,7 +284,7 @@ fn options_menu(p: &mut Presenter, ui: &mut Ui, device: Option<Device>, responsi
     }
     ui.separator();
     // On a device: the frame takes the screen's size, or keeps its own (clipped or scrolling).
-    if on_device {
+    if changes && on_device {
         for (on, label) in [(true, tr("Responsive")), (false, tr("Fixed size"))] {
             if menu_check(ui, responsive == on, label, "") {
                 action = (responsive != on).then_some(BarAction::Responsive(on));

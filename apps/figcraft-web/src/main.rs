@@ -34,6 +34,10 @@
 //! loaded, so a bookmark opens a shared file. `join` takes the rest of the fragment: put it last.
 //! The link carries the session's secret; a fragment is never sent to the web host, but the address
 //! bar and the browser history keep it, so the URL is as private as the link itself.
+//! `#present=<file>&start=<frame>` (`file` a path or URL on the page's own site, escaped) only
+//! presents that file: it is fetched, opened and played full-window from that frame, with no editor
+//! (`figcraft_ui_egui::view_only`); a static folder of the web build and `.figcraft` files shares
+//! prototypes as links. Not in host mode, where the host sends the files.
 
 #[cfg(target_arch = "wasm32")]
 mod api;
@@ -49,6 +53,8 @@ mod kept;
 mod local_fonts;
 #[cfg(target_arch = "wasm32")]
 mod pasted;
+#[cfg(test)]
+mod present_entry_tests;
 #[cfg(any(target_arch = "wasm32", test))]
 mod query;
 #[cfg(test)]
