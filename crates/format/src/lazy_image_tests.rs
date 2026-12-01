@@ -347,3 +347,34 @@ fn bench_lazy_large_archive() {
     assert_eq!(lazy.images_past_budget, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn lazy_open_probes_dimensions_when_image_index_records_zero_size() {
+    let dir = temp_dir("zero-dims");
+    let path = dir.join("zero.figcraft");
+    let mut doc = Document::new("ZeroDims");
+    let raw = png(10, 20, 30);
+    let (hash, _, _) = add_image(&mut doc, raw).unwrap();
+    doc.images.get_mut(&hash).unwrap().width = 0;
+    doc.images.get_mut(&hash).unwrap().height = 0;
+    save_file(&doc, &path, None).unwrap();
+
+    let loaded = load_file_with_versions(&path).unwrap();
+    let img = loaded.doc.images.get(&hash).unwrap();
+    assert_eq!((img.width, img.height), (4, 3), "(0, 0) index entry must fall back to probing image dimensions");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn streaming_save_handles_long_destination_filename_near_name_max() {
+    let dir = temp_dir("long-name");
+    let long_stem = "a".repeat(240);
+    let path = dir.join(format!("{long_stem}.figcraft"));
+    let mut doc = Document::new("LongName");
+    let (hash, _, _) = add_image(&mut doc, png(1, 2, 3)).unwrap();
+    save_file(&doc, &path, None).unwrap();
+
+    let loaded = load_file_with_versions(&path).unwrap();
+    assert!(loaded.doc.images.contains_key(&hash));
+    let _ = std::fs::remove_dir_all(&dir);
+}

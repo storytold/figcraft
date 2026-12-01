@@ -155,12 +155,13 @@ fn is_same_dest(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Create an exclusive uniquely named sibling staging file next to `path`.
+/// Create an exclusive uniquely named sibling staging file in the same directory as `path`
+/// using a short independent name so long destination filenames never exceed `NAME_MAX`.
 fn create_staging(path: &Path) -> std::io::Result<(PathBuf, File)> {
-    for _ in 0..3 {
-        let mut name = path.as_os_str().to_os_string();
-        name.push(format!(".tmp-figcraft-{}-{}", std::process::id(), STREAM_STAGING.fetch_add(1, Ordering::Relaxed)));
-        let tmp = PathBuf::from(name);
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    for _ in 0..8 {
+        let name = format!(".figcraft-tmp-{}-{}", std::process::id(), STREAM_STAGING.fetch_add(1, Ordering::Relaxed));
+        let tmp = dir.join(name);
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
             Ok(file) => {
                 if let Ok(old) = std::fs::metadata(path) {
@@ -254,12 +255,20 @@ pub fn save_file_with_history(
     // and reopened on the new archive afterwards.
     let stores = matching_backing_stores(path, doc, versions, branches, extra_stores);
     if let Some((primary, others)) = stores.split_first() {
+        #[cfg(windows)]
         for other in others {
             other.release_backing_handle();
         }
         let swapped = primary.replace_backing_file(&tmp, path);
+        #[cfg(windows)]
         for other in others {
             other.reopen_backing_file(path);
+        }
+        #[cfg(not(windows))]
+        if swapped.is_ok() {
+            for other in others {
+                other.reopen_backing_file(path);
+            }
         }
         if let Err(e) = swapped {
             let _ = std::fs::remove_file(&tmp);

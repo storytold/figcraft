@@ -1204,8 +1204,8 @@ fn load_archive_lazy(path: &std::path::Path, mut z: LocalZipArchive, total: u64,
     let mut images: BTreeMap<String, ImageData> = BTreeMap::new();
     for (hash, declared) in member_entries {
         let (w, h) = match index_dims.get(&hash).copied() {
-            Some(dims) => dims,
-            None => store.load(&hash).and_then(|b| stored_dimensions(&b).ok()).unwrap_or((0, 0)),
+            Some((w, h)) if w > 0 && h > 0 => (w, h),
+            _ => store.load(&hash).and_then(|b| stored_dimensions(&b).ok()).unwrap_or((0, 0)),
         };
         images.insert(hash.clone(), ImageData::lazy(hash, declared, w, h, Arc::clone(&store)));
     }

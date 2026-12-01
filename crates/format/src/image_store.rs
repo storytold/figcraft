@@ -294,8 +294,13 @@ impl ImageLoader for ZipImageStore {
 
     fn replace_backing_file(&self, staging: &Path, dest: &Path) -> std::io::Result<()> {
         let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Drop the open handle before rename so Windows MoveFileExW succeeds cleanly.
-        inner.archive = None;
+        // On Windows an open read handle blocks replacing `dest`, so release it before rename.
+        // On Unix keep the original open inode handle intact until `rename` succeeds so a failed
+        // overwrite (even after external deletion/replacement of `self.path`) still allows Save As.
+        #[cfg(windows)]
+        {
+            inner.archive = None;
+        }
         match std::fs::rename(staging, dest) {
             Ok(()) => {
                 inner.lru.retain_content_addressed();
@@ -304,7 +309,10 @@ impl ImageLoader for ZipImageStore {
             }
             Err(e) => {
                 let _ = std::fs::remove_file(staging);
-                inner.archive = StoreInner::open_archive(&self.path).ok();
+                #[cfg(windows)]
+                {
+                    inner.archive = StoreInner::open_archive(&self.path).ok();
+                }
                 Err(e)
             }
         }

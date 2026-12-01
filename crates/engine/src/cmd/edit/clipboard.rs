@@ -69,7 +69,7 @@ pub(super) fn collect_images(doc: &Document, nodes: &[Node], images: &mut BTreeM
             if let figcraft_color::PaintKind::Image(img) = &p.kind
                 && let Some(d) = doc.images.get(&img.image)
             {
-                images.insert(img.image.clone(), d.clone());
+                images.insert(img.image.clone(), d.materialize().unwrap_or_else(|| d.clone()));
             }
         }
     }
