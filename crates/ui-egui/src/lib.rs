@@ -54,6 +54,8 @@ mod board_ui_tests;
 #[cfg(test)]
 mod code_connect_panel_tests;
 #[cfg(test)]
+mod emoji_font_tests;
+#[cfg(test)]
 mod eraser_bar_tests;
 #[cfg(test)]
 mod theme_startup_tests;

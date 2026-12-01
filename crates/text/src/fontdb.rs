@@ -1177,7 +1177,7 @@ impl FontDb {
     /// and only texts that actually show emoji need them; each family reads one face.
     pub fn emoji_fallbacks(&mut self) -> Vec<Arc<Face>> {
         let mut out = Vec::new();
-        for fam in ["Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji"] {
+        for fam in EMOJI_FAMILIES {
             if let Some(f) = self.find_one(fam, "Regular") {
                 out.push(f);
             }
@@ -1578,6 +1578,9 @@ pub fn postscript_face(ps: &str) -> Option<(String, String)> {
     }
     db().read().unwrap_or_else(std::sync::PoisonError::into_inner).postscript_face(ps)
 }
+
+/// The system colour emoji families, in the order they are tried (macOS, Windows, Linux).
+pub const EMOJI_FAMILIES: [&str; 3] = ["Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji"];
 
 pub fn find_face(family: &str, style: &str) -> Option<Arc<Face>> {
     let mut db = db().write().unwrap_or_else(std::sync::PoisonError::into_inner);
