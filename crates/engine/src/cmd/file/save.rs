@@ -266,6 +266,8 @@ pub struct PreparedNativeSave {
     /// The tab's own file as it was on disk, rechecked right before it is replaced: another app
     /// can change it while the file is written. `None` with `overwrite` or for another file.
     on_disk: Option<crate::library::Stamp>,
+    /// Open until the tab is reverted or closed ([`cancel_saves`]); held while the file is replaced.
+    gate: Arc<std::sync::Mutex<bool>>,
 }
 
 /// A native save written to disk, to [`commit`](Self::commit) on the session's thread.
@@ -290,7 +292,10 @@ impl PreparedNativeSave {
         };
         let overwrite = p.get("overwrite").and_then(Value::as_bool) == Some(true);
         check_destination(s, i, &path, overwrite)?;
-        Self::of(s.docs.get_mut(i).ok_or(EngineError::NoDocument)?, path, overwrite).map(Some)
+        let prepared = Self::of(s.docs.get_mut(i).ok_or(EngineError::NoDocument)?, path, overwrite)?;
+        s.save_gates.retain(|(_, gate)| gate.strong_count() > 0);
+        s.save_gates.push((prepared.snapshot.uid, Arc::downgrade(&prepared.gate)));
+        Ok(Some(prepared))
     }
 
     /// The snapshot of `ds` saved to `path` (whose checks passed), with the images it needs from
@@ -302,7 +307,7 @@ impl PreparedNativeSave {
         let extra_stores = ds.pin_lazy_images_before_replace(&path, &live)?;
         let own_file = ds.path.as_deref().is_some_and(|p| crate::file_access::same_file(p, &path));
         let on_disk = ds.on_disk.clone().filter(|_| !overwrite && own_file);
-        Ok(Self { snapshot, path, before, extra_stores, on_disk })
+        Ok(Self { snapshot, path, before, extra_stores, on_disk, gate: Arc::new(std::sync::Mutex::new(true)) })
     }
 
     /// Render the thumbnail and write the file atomically (any thread).
@@ -315,7 +320,18 @@ impl PreparedNativeSave {
             &self.snapshot.versions,
             &self.snapshot.branches,
             &self.extra_stores,
-            || refuse_overwriting_changes(self.on_disk.as_ref(), &self.path),
+            || {
+                // Held through the rename: a revert or close waits for it, or shuts the gate first.
+                let open = self.gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !*open {
+                    return Err(EngineError::Other(format!(
+                        "{} wasn't saved: it was reverted or closed while it was being written",
+                        file_stem(&self.path)
+                    )));
+                }
+                refuse_overwriting_changes(self.on_disk.as_ref(), &self.path)?;
+                Ok(open)
+            },
         )?;
         Ok(CompletedNativeSave { prepared: self, bytes: usize::try_from(written).unwrap_or(usize::MAX) })
     }
@@ -344,6 +360,19 @@ impl CompletedNativeSave {
         remember(s, &path);
         json!({"path": path, "bytes": bytes})
     }
+}
+
+/// Tab `uid` was reverted or closed: its background saves still to replace the file don't, so the
+/// file keeps what the tab went back to. One replacing it right now finishes first.
+pub(crate) fn cancel_saves(s: &mut Session, uid: u64) {
+    s.save_gates.retain(|(u, gate)| match gate.upgrade() {
+        Some(gate) if *u == uid => {
+            *gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+            false
+        }
+        Some(_) => true,
+        None => false,
+    });
 }
 
 /// The snapshot of `ds` written to `path`: saved to another file, the document takes its name.

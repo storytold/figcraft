@@ -116,15 +116,15 @@ fn create_staging(path: &Path) -> std::io::Result<(PathBuf, File)> {
 /// Write a `.figcraft` archive with history and branches directly to `path` via a sibling
 /// staging file and atomic rename, streaming image members without buffering the archive in
 /// memory. `before_replace` runs once the archive is written, right before it replaces `path`: an
-/// error leaves `path` alone. Returns the final archive size in bytes.
-pub fn save_file_with_history(
+/// error leaves `path` alone, and what it returns (a lock) is held until `path` was replaced. Returns the final archive size in bytes.
+pub fn save_file_with_history<Held>(
     doc: &Document,
     path: &Path,
     thumbnail_png: Option<&[u8]>,
     versions: &[Version],
     branches: &[Branch],
     extra_stores: &[Arc<dyn ImageLoader>],
-    before_replace: impl FnOnce() -> Result<(), FormatError>,
+    before_replace: impl FnOnce() -> Result<Held, FormatError>,
 ) -> Result<u64, FormatError> {
     let (tmp, file) = create_staging(path).map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))?;
     let write_result = (|| -> Result<u64, FormatError> {
@@ -180,10 +180,10 @@ pub fn save_file_with_history(
         drop(file);
         Ok(len)
     })()
-    .and_then(|len| before_replace().map(|()| len));
+    .and_then(|len| before_replace().map(|held| (len, held)));
 
-    let written_bytes = match write_result {
-        Ok(len) => len,
+    let (written_bytes, _held) = match write_result {
+        Ok(written) => written,
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);

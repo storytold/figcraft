@@ -65,3 +65,29 @@ fn a_file_changed_on_disk_while_it_is_written_is_not_replaced() {
     assert!(s.ds().unwrap().is_dirty());
     let _ = std::fs::remove_file(&path);
 }
+
+/// A save prepared, then `then` (a revert or a discarding close) before it is written: the file
+/// keeps what it held, and the save says why it didn't replace it.
+fn discarded_while_written(name: &str, then: &str, params: Value) {
+    let path = file(name);
+    let mut s = Session::new();
+    s.execute("shape.rectangle", &json!({"width": 10, "height": 10})).unwrap();
+    s.execute("file.save", &json!({"path": path})).unwrap();
+    let saved = std::fs::read(&path).unwrap();
+    s.execute("shape.rectangle", &json!({"width": 20, "height": 20})).unwrap();
+    let prepared = PreparedNativeSave::prepare(&mut s, &json!({})).unwrap().expect("a native save");
+    s.execute(then, &params).unwrap();
+    assert!(prepared.write().is_err(), "the save after {then} is refused");
+    assert_eq!(std::fs::read(&path).unwrap(), saved, "the file keeps what {then} went back to");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn a_revert_while_a_save_is_written_keeps_the_file() {
+    discarded_while_written("revert", "file.revert", json!({}));
+}
+
+#[test]
+fn closing_without_saving_while_a_save_is_written_keeps_the_file() {
+    discarded_while_written("close", "file.close", json!({"force": true}));
+}

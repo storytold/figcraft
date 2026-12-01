@@ -621,16 +621,17 @@ pub fn load_native_file(path: impl AsRef<Path>, max: u64) -> Result<Option<figcr
 
 /// Stream a `.figcraft` archive with history and branches directly to `path` through a sibling
 /// staging file and atomic rename, enforcing automation write roots (#1313). `before_replace` runs
-/// right before the rename and can still refuse it. Returns bytes written.
+/// right before the rename and can still refuse it; what it returns is held until the rename is
+/// done. Returns bytes written.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn save_native_file(
+pub fn save_native_file<Held>(
     path: impl AsRef<Path>,
     doc: &figcraft_doc::Document,
     thumbnail_png: Option<&[u8]>,
     versions: &[figcraft_format::Version],
     branches: &[figcraft_format::Branch],
     extra_stores: &[Arc<dyn figcraft_doc::ImageLoader>],
-    before_replace: impl FnOnce() -> Result<()>,
+    before_replace: impl FnOnce() -> Result<Held>,
 ) -> Result<u64> {
     let path = path.as_ref();
     let dest = allow(path, Access::Write)?;
