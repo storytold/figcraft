@@ -48,6 +48,11 @@ pub enum Entry {
         layers: Vec<LayerRef>,
         images: Vec<String>,
     },
+    /// How long an answer took and the tokens it used.
+    Stats {
+        secs: u64,
+        tokens: u64,
+    },
     /// What an answer changed on the canvas, after it: the layers, and the undo steps it took.
     Changes {
         layers: Vec<u64>,
@@ -68,6 +73,27 @@ pub enum Entry {
 pub struct LayerRef {
     pub id: u64,
     pub name: String,
+}
+
+/// A layer offered for the @ being typed.
+#[derive(Clone, Debug)]
+pub struct MentionHit {
+    pub layer: LayerRef,
+    pub icon: icons::Icon,
+    /// What it is ("Component", "Page"…), shown beside its name.
+    pub kind: &'static str,
+}
+
+/// What the selection is, for the suggestions above the composer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SelKind {
+    #[default]
+    None,
+    Text,
+    Component,
+    Instance,
+    Frame,
+    Other,
 }
 
 /// An image attached to the next request.
@@ -130,6 +156,12 @@ pub enum Action {
     SelectLayer(u64),
     /// Leave this selected layer out of the next request.
     Exclude(u64),
+    /// Take a layer named with @ off the next request.
+    Unmention(u64),
+    /// Put the layer offered for the @ being typed into the request.
+    Mention(usize),
+    /// Rebuild the attached screenshot as editable layers.
+    Rebuild,
     RemoveImage(usize),
     PasteImage,
     AttachRender,
@@ -197,6 +229,27 @@ pub struct Chat {
     /// The document on screen and its undo and redo depth, read each frame for the answers'
     /// Undo and Redo buttons.
     history_now: Option<(u64, (usize, usize))>,
+    /// When the turn started and the tokens used before it, for the line under the answer.
+    turn_started: Option<std::time::Instant>,
+    usage_before: Usage,
+    /// Layers named with @ in the composer, going with the next request beside the selection.
+    pub(crate) mentioned: Vec<(LayerRef, icons::Icon)>,
+    /// The @ being typed (its character index in the draft, and what follows it), the layers it
+    /// matches, and the one the arrow keys are on.
+    mention: Option<(usize, String)>,
+    pub(crate) mention_hits: Vec<MentionHit>,
+    mention_pick: usize,
+    /// An @ the person closed with Escape: not offered again until they type another.
+    mention_closed: Option<usize>,
+    /// What kind of layers are selected, for the suggestions above the composer.
+    sel_kind: SelKind,
+    /// The design system summary last sent in this conversation (its hash): sent again only
+    /// when it changed.
+    design_sent: Option<u64>,
+    /// Instructions for the model that go with the next request without showing in its bubble.
+    hidden: Option<&'static str>,
+    /// The composer's id, to move its cursor after an @ is picked.
+    composer_id: Option<egui::Id>,
     /// The window and document the conversation works in, pinned when a request is sent: a turn
     /// must not follow the person to another tab or window halfway through.
     window: Option<u64>,
@@ -395,6 +448,8 @@ impl Chat {
         self.entries.clear();
         self.approvals.clear();
         self.reset_turn();
+        self.design_sent = None;
+        self.mentioned.clear();
         self.window = None;
         self.document = None;
         self.usage = Usage::default();
@@ -503,6 +558,8 @@ impl Chat {
         self.approvals.clear();
         self.queue.clear();
         self.reset_turn();
+        self.design_sent = None;
+        self.mentioned.clear();
         self.usage = Usage::default();
         if let Some(w) = &self.worker {
             let _ = w.set_history(self.context_path());
@@ -588,6 +645,8 @@ impl Chat {
         self.queue.clear();
         self.approvals.clear();
         self.reset_turn();
+        self.design_sent = None;
+        self.mentioned.clear();
         if let Some(w) = &self.worker {
             let _ = w.set_history(self.context_path());
         }
@@ -619,6 +678,12 @@ impl Chat {
         if self.running {
             return;
         }
+        if let Some(start) = self.turn_started.take()
+            && !matches!(self.entries.last(), Some(Entry::Error(_)))
+        {
+            let tokens = (self.usage.input + self.usage.output).saturating_sub(self.usage_before.input + self.usage_before.output);
+            self.entries.push(Entry::Stats { secs: start.elapsed().as_secs(), tokens });
+        }
         let Some(before) = self.turn_doc.take() else { return };
         let mark = self.turn_mark.take();
         self.step_doc = None;
@@ -644,6 +709,32 @@ impl Chat {
         }
     }
 
+    /// Put the layer offered at `i` for the @ being typed into the request: its name replaces
+    /// what was typed after the @, and it joins the chips.
+    pub(crate) fn pick_mention(&mut self, ctx: &egui::Context, i: usize) {
+        let (Some((at, query)), Some(hit)) = (self.mention.take(), self.mention_hits.get(i).cloned()) else { return };
+        let chars: Vec<char> = self.draft.chars().collect();
+        let end = (at + 1 + query.chars().count()).min(chars.len());
+        let inserted = format!("@{} ", hit.layer.name);
+        let mut text: String = chars[..at].iter().collect();
+        text.push_str(&inserted);
+        text.extend(&chars[end..]);
+        self.draft = text;
+        let cursor = at + inserted.chars().count();
+        if let Some(id) = self.composer_id
+            && let Some(mut state) = egui::TextEdit::load_state(ctx, id)
+        {
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(cursor))));
+            state.store(ctx, id);
+        }
+        if !self.mentioned.iter().any(|(l, _)| l.id == hit.layer.id) {
+            self.mentioned.push((hit.layer, hit.icon));
+        }
+        self.mention_hits.clear();
+        self.mention_pick = 0;
+        self.focus_composer = true;
+    }
+
     /// A request goes out: pin the document in front, and note it as it is now, to tell later
     /// what the answer changed.
     pub(crate) fn begin_turn(&mut self, session: &figcraft_engine::Session) {
@@ -652,6 +743,8 @@ impl Chat {
         self.document = session.ds().ok().map(|d| d.uid);
         self.turn_doc = session.ds().ok().map(|d| d.doc.clone());
         self.turn_mark = Some(session.undo_depth().0);
+        self.turn_started = Some(std::time::Instant::now());
+        self.usage_before = self.usage;
     }
 
     fn reset_turn(&mut self) {
@@ -659,6 +752,7 @@ impl Chat {
         self.turn_doc = None;
         self.step_doc = None;
         self.last_ended = None;
+        self.turn_started = None;
     }
 
     /// Whether the answer's changes at entry `i` can be undone now: the last answer with changes,
@@ -1037,6 +1131,14 @@ impl Chat {
                     }
                 }
                 Entry::Note(text) => note(ui, t, text),
+                Entry::Stats { secs, tokens } => {
+                    inset(ui, |ui| {
+                        let text = stats_line(*secs, *tokens);
+                        let resp = ui.label(RichText::new(&text).font(regular(9.5)).color(t.text_tertiary));
+                        a11y::label(&resp, &text);
+                    });
+                    ui.add_space(6.0);
+                }
                 entry @ Entry::Changes { .. } => {
                     if let Some(a) = changes_row(ui, t, entry, self.can_undo(i), self.can_redo(i), i) {
                         *action = Some(a);
@@ -1098,7 +1200,9 @@ impl Chat {
                 .show(ui, |ui| {
                     // What goes with the request: the selected layers and attached images.
                     let layers: Vec<&(LayerRef, icons::Icon)> = self.selection.iter().filter(|(l, _)| !self.excluded.contains(&l.id)).collect();
-                    if !layers.is_empty() || !self.images.is_empty() {
+                    let mentioned: Vec<&(LayerRef, icons::Icon)> =
+                        self.mentioned.iter().filter(|(m, _)| !layers.iter().any(|(l, _)| l.id == m.id)).collect();
+                    if !layers.is_empty() || !mentioned.is_empty() || !self.images.is_empty() {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
                             for (l, icon) in layers.iter().take(4) {
@@ -1112,6 +1216,13 @@ impl Chat {
                                 let more = trf("+{count} more", &[("count", &(layers.len() - 4))]);
                                 ui.label(RichText::new(more).font(regular(10.0)).color(t.text_secondary));
                             }
+                            for (l, icon) in &mentioned {
+                                match layer_chip(ui, t, &format!("@{}", l.name), *icon, true) {
+                                    ChipClick::Body => *action = Some(Action::SelectLayer(l.id)),
+                                    ChipClick::Remove => *action = Some(Action::Unmention(l.id)),
+                                    ChipClick::None => {}
+                                }
+                            }
                             for (i, img) in self.images.iter().enumerate() {
                                 if image_chip(ui, t, img) {
                                     *action = Some(Action::RemoveImage(i));
@@ -1120,8 +1231,52 @@ impl Chat {
                         });
                         ui.add_space(4.0);
                     }
+                    // Requests for what is selected, and for an attached screenshot.
+                    if self.ready() && !self.running && self.draft.trim().is_empty() {
+                        let asks: &[&str] = if self.images.is_empty() && !layers.is_empty() { selection_asks(self.sel_kind) } else { &[] };
+                        if !self.images.is_empty() || !asks.is_empty() {
+                            if !self.images.is_empty() {
+                                let label = tr("Rebuild as editable layers");
+                                let resp = pill(ui, t, label, true);
+                                a11y::named_button(&resp, label);
+                                if resp.on_hover_text(tr("Recreate the attached screenshot as layers with auto layout")).clicked() {
+                                    *action = Some(Action::Rebuild);
+                                }
+                            }
+                            for ask in asks {
+                                if ask_row(ui, t, tr(ask)) {
+                                    *action = Some(Action::SendText(tr(ask).to_string()));
+                                }
+                            }
+                            ui.add_space(4.0);
+                        }
+                    }
                     let id = ui.scope_id().with("agent-composer");
-                    let hint = if self.ready() { tr("Describe what to design…") } else { tr("Connect a model to start") };
+                    self.composer_id = Some(id);
+                    // The layers an @ names: arrows move, Enter or Tab picks, Escape closes.
+                    let listing = self.mention.is_some() && !self.mention_hits.is_empty() && self.composer_focused;
+                    if listing {
+                        self.mention_pick = self.mention_pick.min(self.mention_hits.len() - 1);
+                        let n = self.mention_hits.len();
+                        let key = |ui: &mut Ui, k: egui::Key| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
+                        if key(ui, egui::Key::ArrowDown) {
+                            self.mention_pick = (self.mention_pick + 1) % n;
+                        }
+                        if key(ui, egui::Key::ArrowUp) {
+                            self.mention_pick = (self.mention_pick + n - 1) % n;
+                        }
+                        if key(ui, egui::Key::Enter) || key(ui, egui::Key::Tab) {
+                            *action = Some(Action::Mention(self.mention_pick));
+                        }
+                        if key(ui, egui::Key::Escape) {
+                            self.mention_closed = self.mention.as_ref().map(|(at, _)| *at);
+                        }
+                        if let Some(i) = mention_list(ui, t, &self.mention_hits, self.mention_pick) {
+                            *action = Some(Action::Mention(i));
+                        }
+                        ui.add_space(4.0);
+                    }
+                    let hint = if self.ready() { tr("Describe what to design… Type @ to name a layer") } else { tr("Connect a model to start") };
                     let response = ui.add_enabled(
                         self.ready(),
                         egui::TextEdit::multiline(&mut self.draft)
@@ -1134,10 +1289,20 @@ impl Chat {
                     );
                     crate::shortcuts::release_field_for_save(&response);
                     self.composer_focused = response.has_focus();
+                    // Which @ is being typed, from the cursor.
+                    let cursor = egui::TextEdit::load_state(ui.ctx(), id).and_then(|s| s.cursor.char_range()).map(|r| r.primary.index.0);
+                    let typed = cursor.filter(|_| response.has_focus()).and_then(|c| mention_query(&self.draft, c));
+                    if typed.as_ref().map(|(at, _)| *at) != self.mention.as_ref().map(|(at, _)| *at) {
+                        self.mention_pick = 0;
+                    }
+                    self.mention = typed.filter(|(at, _)| self.mention_closed != Some(*at));
+                    if self.mention.is_none() && typed_closed_gone(&self.draft, self.mention_closed) {
+                        self.mention_closed = None;
+                    }
                     if std::mem::take(&mut self.focus_composer) && self.ready() {
                         response.request_focus();
                     }
-                    if response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift) {
+                    if !listing && response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift) {
                         // The newline the key typed is not part of the request.
                         self.draft = self.draft.trim_end_matches('\n').to_string();
                         *action = Some(Action::Send);
@@ -2193,6 +2358,10 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
         }
     }
     refresh_selection(app);
+    app.chat.mention_hits = match (&app.chat.mention, app.session.doc()) {
+        (Some((_, q)), Ok(doc)) => mention_candidates(doc, q),
+        _ => Vec::new(),
+    };
     take_dropped_images(app, &ctx, ui.max_rect());
     if app.chat.composer_focused && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)) || is_paste_key(e))) {
         // Pasting into the composer attaches an image on the clipboard; text pastes as text.
@@ -2230,6 +2399,13 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
             app.run("select.set", json!({"ids": [id]}));
         }
         Some(Action::Exclude(id)) => app.chat.excluded.push(id),
+        Some(Action::Unmention(id)) => app.chat.mentioned.retain(|(l, _)| l.id != id),
+        Some(Action::Mention(i)) => app.chat.pick_mention(&ctx, i),
+        Some(Action::Rebuild) => {
+            app.chat.draft = tr("Rebuild this screenshot as editable layers").to_string();
+            app.chat.hidden = Some(REBUILD_PROMPT);
+            send(app, &ctx);
+        }
         Some(Action::RemoveImage(i)) if i < app.chat.images.len() => {
             app.chat.images.remove(i);
         }
@@ -2355,8 +2531,20 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
     if app.chat.worker.is_none() && !app.chat.start_worker(ctx) {
         return;
     }
-    let layers: Vec<LayerRef> = app.chat.selection.iter().map(|(l, _)| l.clone()).filter(|l| !app.chat.excluded.contains(&l.id)).collect();
-    let context = selection_context(app, &layers);
+    let mut layers: Vec<LayerRef> = app.chat.selection.iter().map(|(l, _)| l.clone()).filter(|l| !app.chat.excluded.contains(&l.id)).collect();
+    for (l, _) in std::mem::take(&mut app.chat.mentioned) {
+        if !layers.iter().any(|x| x.id == l.id) {
+            layers.push(l);
+        }
+    }
+    let hidden = app.chat.hidden.take();
+    let mut context = selection_context(app, &layers);
+    if let Some(ds) = design_system(app) {
+        context = Some(match context {
+            Some(c) => format!("{ds}\n\n{c}"),
+            None => ds,
+        });
+    }
     let attachments = std::mem::take(&mut app.chat.images);
     let image_names: Vec<String> = attachments.iter().map(|a| a.name.clone()).collect();
     let images: Vec<figcraft_agent::neutral::Image> = attachments.into_iter().map(|a| a.image).collect();
@@ -2372,6 +2560,10 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
     app.chat.begin_turn(&app.session);
     let variants = app.chat.agents.variants.clamp(1, 3);
     let mut model_text = text;
+    if let Some(h) = hidden {
+        model_text.push_str("\n\n");
+        model_text.push_str(h);
+    }
     if variants > 1 {
         model_text.push_str(&variant_instruction(variants));
     }
@@ -2420,6 +2612,7 @@ fn refresh_selection(app: &mut FigApp) {
         return;
     }
     app.chat.excluded.clear();
+    app.chat.sel_kind = app.session.doc().map(|doc| selection_kind(doc, &ids)).unwrap_or_default();
     app.chat.selection = match app.session.doc() {
         Ok(doc) => ids
             .iter()
@@ -2442,6 +2635,238 @@ fn paste_image(app: &mut FigApp, ctx: &egui::Context, quiet: bool) {
         }
         None if !quiet => app.chat.error = Some(tr("The clipboard holds no image.").to_string()),
         None => {}
+    }
+}
+
+/// One suggested request above the composer, one line, cut to fit; `true` when clicked.
+fn ask_row(ui: &mut Ui, t: &Tokens, text: &str) -> bool {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 20.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(4), t.hover);
+    }
+    ui.painter().text(pos2(rect.min.x + 4.0, rect.center().y), egui::Align2::LEFT_CENTER, "↳", regular(10.5), t.text_tertiary);
+    let shown = widgets::elide_font(ui, text, (w - 22.0).max(30.0), regular(10.5));
+    let color = if resp.hovered() { t.text } else { t.text_secondary };
+    ui.painter().text(pos2(rect.min.x + 18.0, rect.center().y), egui::Align2::LEFT_CENTER, shown, regular(10.5), color);
+    a11y::named_button(&resp, text);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(text).clicked()
+}
+
+/// Whether the @ the person closed is gone from the draft (so a new one opens the list again).
+fn typed_closed_gone(draft: &str, closed: Option<usize>) -> bool {
+    closed.is_some_and(|at| draft.chars().nth(at) != Some('@'))
+}
+
+/// The list of layers an @ names; the index clicked.
+fn mention_list(ui: &mut Ui, t: &Tokens, hits: &[MentionHit], pick: usize) -> Option<usize> {
+    let mut picked = None;
+    egui::Frame::NONE.fill(t.panel).stroke(Stroke::new(1.0, t.border)).corner_radius(CornerRadius::same(6)).inner_margin(Margin::same(3)).show(
+        ui,
+        |ui| {
+            ui.set_width(ui.available_width());
+            for (i, h) in hits.iter().enumerate() {
+                let w = ui.available_width();
+                let (rect, resp) = ui.allocate_exact_size(vec2(w, 22.0), Sense::click());
+                if i == pick || resp.hovered() {
+                    ui.painter().rect_filled(rect, CornerRadius::same(4), t.hover);
+                }
+                let icon = egui::Rect::from_center_size(pos2(rect.min.x + 11.0, rect.center().y), vec2(12.0, 12.0));
+                icons::paint(ui.painter(), icon, h.icon, t.icon_secondary);
+                let kind = tr(h.kind);
+                let kind_w = 70.0;
+                let name = widgets::elide_font(ui, &h.layer.name, (w - 24.0 - kind_w).max(30.0), regular(11.0));
+                ui.painter().text(pos2(rect.min.x + 22.0, rect.center().y), egui::Align2::LEFT_CENTER, name, regular(11.0), t.text);
+                ui.painter().text(pos2(rect.max.x - 6.0, rect.center().y), egui::Align2::RIGHT_CENTER, kind, regular(10.0), t.text_tertiary);
+                a11y::list_item(&resp, &format!("{} ({kind})", h.layer.name), i == pick);
+                if resp.clicked() {
+                    picked = Some(i);
+                }
+            }
+        },
+    );
+    picked
+}
+
+/// "12 s · 3.4k tokens": the line under an answer.
+fn stats_line(secs: u64, tokens: u64) -> String {
+    let time = if secs < 60 { trf("{n} s", &[("n", &secs)]) } else { trf("{m} min {s} s", &[("m", &(secs / 60)), ("s", &(secs % 60))]) };
+    if tokens == 0 {
+        return time;
+    }
+    let count = if tokens < 1000 { tokens.to_string() } else { format!("{:.1}k", tokens as f64 / 1000.0) };
+    format!("{time} · {}", trf("{count} tokens", &[("count", &count)]))
+}
+
+/// What the model is told with "Rebuild as editable layers" (the person's bubble shows only the
+/// short request).
+const REBUILD_PROMPT: &str = "[Rebuild the attached screenshot as an editable design in this file.
+- Make one new top-level frame the size of the screenshot, placed beside the existing content (not on top of it), named after the screen.
+- Rebuild the structure with nested auto-layout frames (rows, columns, cards, lists), real text layers with the same copy, sizes and weights, and the same colours, radii, strokes and shadows. No image of the screenshot itself.
+- Use the file's styles, variables and components when they fit.
+- Give layers clear names. Use simple shapes for icons and images, sized like the original.
+- When done, take a screenshot of the new frame, compare it with the original, and fix the differences.]";
+
+/// The file's styles, variables and components, for the model to build with. `None` when the
+/// file has none, or when this conversation was already told the same.
+pub(crate) fn design_system(app: &mut FigApp) -> Option<String> {
+    use std::hash::{Hash, Hasher};
+    let styles = app.session.execute("style.list", &json!({})).ok().filter(|v| v.as_array().is_some_and(|a| !a.is_empty()));
+    let variables = app.session.execute("variable.list", &json!({})).ok().filter(|v| {
+        v.get("variables").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+            || v.get("collections").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+    });
+    let components: Vec<String> = match app.session.doc() {
+        Ok(doc) => {
+            let pages: std::collections::HashSet<figcraft_doc::NodeId> = doc.pages.iter().copied().collect();
+            doc.nodes()
+                .filter(|n| matches!(n.kind, figcraft_doc::NodeKind::Component { .. } | figcraft_doc::NodeKind::ComponentSet { .. }))
+                // A variant is listed through its set.
+                .filter(|n| !n.parent.and_then(|p| doc.node(p)).is_some_and(|p| matches!(p.kind, figcraft_doc::NodeKind::ComponentSet { .. })))
+                .filter(|n| doc.page_of(n.id).is_some_and(|p| pages.contains(&p)))
+                .take(80)
+                .map(|n| {
+                    let set = if matches!(n.kind, figcraft_doc::NodeKind::ComponentSet { .. }) { " (set of variants)" } else { "" };
+                    format!("\"{}\" id {}{set}", n.name, n.id.0)
+                })
+                .collect()
+        }
+        Err(_) => Vec::new(),
+    };
+    if styles.is_none() && variables.is_none() && components.is_empty() {
+        return None;
+    }
+    let mut text = String::from(
+        "[The file's design system. Build with it: colours as {$var: name} or fillStyle/strokeStyle, text with textStyle, \
+shadows with effectStyle, existing components with instance.create. Add a raw value only when nothing fits, and say so.]",
+    );
+    if let Some(v) = &styles {
+        text.push_str("\nStyles: ");
+        text.push_str(&figcraft_agent::neutral::clip(&v.to_string(), 8_000));
+    }
+    if let Some(v) = &variables {
+        text.push_str("\nVariables: ");
+        text.push_str(&figcraft_agent::neutral::clip(&v.to_string(), 8_000));
+    }
+    if !components.is_empty() {
+        text.push_str("\nComponents: ");
+        text.push_str(&components.join(", "));
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    let hash = h.finish();
+    if app.chat.design_sent == Some(hash) {
+        return None;
+    }
+    app.chat.design_sent = Some(hash);
+    Some(text)
+}
+
+/// The @ being typed before the cursor at char `cursor`: where it is and what follows it.
+pub(crate) fn mention_query(text: &str, cursor: usize) -> Option<(usize, String)> {
+    let chars: Vec<char> = text.chars().collect();
+    let cursor = cursor.min(chars.len());
+    let mut i = cursor;
+    while i > 0 {
+        let c = chars[i - 1];
+        if c == '@' {
+            let at = i - 1;
+            if at == 0 || chars[at - 1].is_whitespace() {
+                return Some((at, chars[i..cursor].iter().collect()));
+            }
+            return None;
+        }
+        if c.is_whitespace() || cursor - i >= 40 {
+            return None;
+        }
+        i -= 1;
+    }
+    None
+}
+
+/// The layers an @ query names, best first: components, pages, then frames, then the rest; a
+/// name starting with the query before one containing it.
+pub(crate) fn mention_candidates(doc: &figcraft_doc::Document, query: &str) -> Vec<MentionHit> {
+    use figcraft_doc::NodeKind as K;
+    const MAX: usize = 8;
+    let q = query.to_lowercase();
+    let pages: std::collections::HashSet<figcraft_doc::NodeId> = doc.pages.iter().copied().collect();
+    let mut hits: Vec<(u8, bool, MentionHit)> = Vec::new();
+    for n in doc.nodes() {
+        let on_page = pages.contains(&n.id) || doc.page_of(n.id).is_some_and(|p| pages.contains(&p));
+        if !on_page || n.name.trim().is_empty() {
+            continue;
+        }
+        let name = n.name.to_lowercase();
+        if !name.contains(&q) {
+            continue;
+        }
+        let (rank, kind) = match n.kind {
+            K::Component { .. } | K::ComponentSet { .. } => (0, crate::i18n::tr_noop("Component")),
+            K::Page { .. } => (1, crate::i18n::tr_noop("Page")),
+            K::Frame | K::Section { .. } => (2, crate::i18n::tr_noop("Frame")),
+            K::Instance { .. } => (3, crate::i18n::tr_noop("Instance")),
+            K::Text(_) => (4, crate::i18n::tr_noop("Text")),
+            _ => (5, crate::i18n::tr_noop("Layer")),
+        };
+        // With nothing typed yet, only the things worth naming: components, pages, frames.
+        if q.is_empty() && rank > 2 {
+            continue;
+        }
+        let icon = if pages.contains(&n.id) { icons::Icon::Page } else { crate::panels::layers::node_icon(doc, n.id) };
+        hits.push((rank, !name.starts_with(&q), MentionHit { layer: LayerRef { id: n.id.0, name: n.name.clone() }, icon, kind }));
+    }
+    hits.sort_by_key(|(rank, later, _)| (*later, *rank));
+    hits.into_iter().take(MAX).map(|(_, _, h)| h).collect()
+}
+
+/// What the selection is, from its layers' kinds.
+fn selection_kind(doc: &figcraft_doc::Document, ids: &[figcraft_doc::NodeId]) -> SelKind {
+    use figcraft_doc::NodeKind as K;
+    let kinds: Vec<&K> = ids.iter().filter_map(|id| doc.node(*id)).map(|n| &n.kind).collect();
+    if kinds.is_empty() {
+        SelKind::None
+    } else if kinds.iter().all(|k| matches!(k, K::Text(_))) {
+        SelKind::Text
+    } else if kinds.iter().any(|k| matches!(k, K::Component { .. } | K::ComponentSet { .. })) {
+        SelKind::Component
+    } else if kinds.iter().all(|k| matches!(k, K::Instance { .. })) {
+        SelKind::Instance
+    } else if kinds.iter().all(|k| matches!(k, K::Frame | K::Section { .. } | K::Group)) {
+        SelKind::Frame
+    } else {
+        SelKind::Other
+    }
+}
+
+const TEXT_ASKS: &[&str] = &[
+    crate::i18n::tr_noop("Rewrite the copy to be clearer and shorter"),
+    crate::i18n::tr_noop("Translate the text to English"),
+    crate::i18n::tr_noop("Fix the type hierarchy"),
+];
+const COMPONENT_ASKS: &[&str] = &[
+    crate::i18n::tr_noop("Add hover, pressed and disabled variants"),
+    crate::i18n::tr_noop("Check the selection for spacing and contrast problems"),
+    crate::i18n::tr_noop("Write a description for this component"),
+];
+const INSTANCE_ASKS: &[&str] = &[crate::i18n::tr_noop("Fill this with realistic content"), crate::i18n::tr_noop("Make three variations of this")];
+const FRAME_ASKS: &[&str] = &[
+    crate::i18n::tr_noop("Tidy up the spacing and alignment"),
+    crate::i18n::tr_noop("Make this responsive with auto layout"),
+    crate::i18n::tr_noop("Make three variations of this"),
+];
+const OTHER_ASKS: &[&str] =
+    &[crate::i18n::tr_noop("Turn this into a component with variants"), crate::i18n::tr_noop("Match the colours to the file's styles")];
+
+/// The requests offered above the composer for what is selected.
+fn selection_asks(kind: SelKind) -> &'static [&'static str] {
+    match kind {
+        SelKind::None => &[],
+        SelKind::Text => TEXT_ASKS,
+        SelKind::Component => COMPONENT_ASKS,
+        SelKind::Instance => INSTANCE_ASKS,
+        SelKind::Frame => FRAME_ASKS,
+        SelKind::Other => OTHER_ASKS,
     }
 }
 

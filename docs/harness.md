@@ -27,6 +27,26 @@ offers a few example requests, or the connection choices when nothing is connect
   their names and ids. A chip's × leaves that layer out of the next request (a new selection
   brings it back); clicking a chip selects the layer. The sent message shows the layers it carried,
   and clicking one there selects it again.
+- **@ names a layer.** Typing `@` at the start of a word lists the file's layers whose names hold
+  what follows (components first, then pages, frames, instances, text, the rest; with nothing typed,
+  only components, pages and frames). Arrows move, Enter or Tab picks, Escape closes. The pick
+  replaces the typed word with `@Name` and joins the chips, so the layer goes with the request
+  like a selected one, without selecting it.
+- **Suggestions for the selection.** With the composer empty, up to three requests for what is
+  selected show above it (text: rewrite, translate, type hierarchy; a component: states, a check,
+  a description; frames: spacing, auto layout, variations; instances and other layers their own).
+  A click sends one.
+- **Design system.** A request carries the file's styles (`style.list`), variables
+  (`variable.list`) and components (names and ids; a variant set once), with an instruction to
+  build with them (`{$var}`, `fillStyle`, `textStyle`, `effectStyle`, `instance.create`) and to
+  say when a raw value was needed. It goes once per conversation and again only when it changed
+  (a hash of the text), so it does not cost tokens on every turn.
+- **Screenshot to layers.** With an image attached and the box empty, *Rebuild as editable
+  layers* sends a short request; the model also gets fixed instructions (a new frame beside the
+  content, nested auto layout, real text, the file's design system, then a screenshot to compare
+  and fix) that the bubble does not show.
+- **Time and tokens.** Under each answer: how long it took and the tokens it used (the turn's
+  difference in the provider's count; no count, time only).
 - **Ask agent.** The canvas's context menu, for a selection, starts with *Ask agent…* (open the tab
   with the selection attached and the composer focused) and *Agent quick actions* (tidy up, make a
   component with variants, three variations, a contrast check), which send at once. ⌘⇧M

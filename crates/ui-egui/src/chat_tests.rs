@@ -192,3 +192,39 @@ fn an_answer_can_be_undone_only_while_nothing_else_changed_after_it() {
     chat.finish_turn(&s);
     assert!(!chat.can_undo(at));
 }
+
+#[test]
+fn an_at_sign_starts_a_mention_only_at_a_word_start_and_before_the_cursor() {
+    use crate::chat::mention_query;
+    assert_eq!(mention_query("fix @But", 8), Some((4, "But".to_string())));
+    assert_eq!(mention_query("@", 1), Some((0, String::new())));
+    assert_eq!(mention_query("mail me@home", 12), None, "inside a word it is text");
+    assert_eq!(mention_query("fix @Button now", 15), None, "the cursor moved past it");
+}
+
+#[test]
+fn a_mention_offers_components_before_other_layers_of_the_same_name() {
+    let mut s = figcraft_engine::Session::new();
+    let frame = node(&mut s, json!({"type": "frame", "name": "Button row", "x": 0, "y": 0, "width": 200, "height": 60})).expect("created");
+    let component = node(&mut s, json!({"type": "component", "name": "Button", "x": 300, "y": 0, "width": 80, "height": 32})).expect("created");
+    node(&mut s, json!({"type": "rectangle", "name": "Card", "x": 0, "y": 100, "width": 20, "height": 20})).expect("created");
+    let doc = s.ds().expect("a document").doc.clone();
+
+    let hits = crate::chat::mention_candidates(&doc, "butt");
+    let ids: Vec<u64> = hits.iter().map(|h| h.layer.id).collect();
+    assert_eq!(ids.first(), Some(&component), "the component first: {ids:?}");
+    assert!(ids.contains(&frame));
+    assert!(!hits.iter().any(|h| h.layer.name == "Card"), "only names that match");
+}
+
+#[test]
+fn the_design_system_goes_once_per_conversation_until_it_changes() {
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    assert!(crate::chat::design_system(&mut app).is_none(), "an empty file has none to tell");
+    node(&mut app.session, json!({"type": "component", "name": "Button", "x": 0, "y": 0, "width": 80, "height": 32})).expect("created");
+    let first = crate::chat::design_system(&mut app).expect("the components are told");
+    assert!(first.contains("Button"));
+    assert!(crate::chat::design_system(&mut app).is_none(), "not again while it is the same");
+    node(&mut app.session, json!({"type": "component", "name": "Badge", "x": 0, "y": 60, "width": 40, "height": 20})).expect("created");
+    assert!(crate::chat::design_system(&mut app).is_some_and(|t| t.contains("Badge")), "again once it changed");
+}
