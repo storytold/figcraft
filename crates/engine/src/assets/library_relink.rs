@@ -66,11 +66,16 @@ fn props_for(doc: &Document, frame: NodeId, main: NodeId) -> BTreeMap<String, Va
         .collect()
 }
 
-/// Make each frame of `doc` waiting for a component `lib` publishes (by key) an instance of it,
-/// copying those components into the library store. Returns how many frames it linked.
-pub fn relink(doc: &mut Document, lib: &PublishedLibrary) -> Result<usize> {
+/// The frames of `doc` waiting for a component library `lib` has (by key): each with that
+/// component's id in the library.
+pub fn matches(doc: &Document, lib: &PublishedLibrary) -> Vec<(NodeId, NodeId)> {
     let keys = keyed_components(lib);
-    let found: Vec<(NodeId, NodeId)> = waiting(doc).into_iter().filter_map(|(f, k)| Some((f, *keys.get(k)?))).collect();
+    waiting(doc).into_iter().filter_map(|(f, k)| Some((f, *keys.get(k)?))).collect()
+}
+
+/// Make each frame of `found` ([`matches`]) an instance of its component of `lib`, copying those
+/// components into the library store. Returns how many frames it linked.
+pub fn relink(doc: &mut Document, lib: &PublishedLibrary, found: Vec<(NodeId, NodeId)>) -> Result<usize> {
     if found.is_empty() {
         return Ok(0);
     }

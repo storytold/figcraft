@@ -145,7 +145,8 @@ fn frames_link_to_the_library_components_of_their_key() {
     let lost = layer(doc, "Lost", |_| true);
     assert!(matches!(lost.kind, NodeKind::Frame) && lost.plugin_data.contains_key(FIGMA_MAIN_KEY), "no library has it");
 
-    // One undo step puts the frames back.
+    // Running it again links nothing and adds no undo step: one undo puts the frames back.
+    assert_eq!(ex(&mut s, "library.relink", json!({}))["linked"], json!(0));
     ex(&mut s, "edit.undo", json!({}));
     let go = layer(s.doc().unwrap(), "Go", |_| true);
     assert!(matches!(go.kind, NodeKind::Frame) && go.plugin_data.contains_key(FIGMA_MAIN_KEY));
