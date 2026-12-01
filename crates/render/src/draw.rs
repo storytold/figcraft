@@ -893,6 +893,9 @@ pub fn draw_node(ctx: &Ctx, pix: &mut Pixmap, id: NodeId, parent_xf: Affine, dep
 fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: usize) {
     let toned = toned(ctx, n);
     let n = toned.as_deref().unwrap_or(n);
+    // Its drop shadows as drawn: an unclipped frame's without their spread.
+    let cast = n.without_ignored_spread();
+    let n = cast.as_deref().unwrap_or(n);
     let id = n.id;
     if depth > crate::MAX_EXPORT_DEPTH || ctx.skip.contains(&id) {
         return;
