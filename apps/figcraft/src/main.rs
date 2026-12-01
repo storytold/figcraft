@@ -393,6 +393,7 @@ fn main() -> eframe::Result {
     if let Some(prefs) = svc.prefs.clone() {
         session.prefs = prefs;
     }
+    figcraft_engine::keymap::set_custom(&session.prefs.shortcuts);
     let first_run = svc.prefs.is_none() && args.join.is_none();
     // Initialise the interface language before opening files, as startup can now show an import
     // report or retry prompt just like File > Open.

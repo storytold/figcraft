@@ -296,6 +296,8 @@ mod convert_container_tests;
 #[cfg(test)]
 mod cursor_tests;
 #[cfg(test)]
+mod custom_keys_tests;
+#[cfg(test)]
 mod dark_page_text_tests;
 #[cfg(test)]
 mod dash_cap_tests;

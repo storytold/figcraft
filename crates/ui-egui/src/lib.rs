@@ -299,6 +299,8 @@ mod selection_colors_tests;
 #[cfg(test)]
 mod shortcut_keys_tests;
 #[cfg(test)]
+mod shortcut_rebind_tests;
+#[cfg(test)]
 mod shortcuts_tests;
 #[cfg(test)]
 mod stroke_row_tests;
@@ -539,6 +541,8 @@ pub struct UiState {
     /// The Keyboard shortcuts panel's tab and search text.
     pub shortcuts_tab: figcraft_engine::keymap::Group,
     pub shortcuts_query: String,
+    /// The command whose keys the panel is changing.
+    pub shortcut_rebind: Option<shortcuts_panel::Rebind>,
     /// An opacity digit just typed and when (a second one soon after makes an exact percentage).
     pub opacity_digit: Option<(u32, f64)>,
     pub home: bool,
@@ -761,6 +765,7 @@ impl Default for UiState {
             shortcuts_panel: false,
             shortcuts_tab: figcraft_engine::keymap::Group::Essential,
             shortcuts_query: String::new(),
+            shortcut_rebind: None,
             opacity_digit: None,
             home: false,
             home_view: home::Home::default(),

@@ -433,6 +433,7 @@ impl FigApp {
         dev_compare::keys(self, &ctx);
         branch_ui::keys(self, &ctx);
         live::dialog_keys(self, &ctx);
+        super::shortcuts_panel::keys(self, &ctx);
         dialogs::keys(self, &ctx);
         shortcuts::handle_input(self, &ctx, typing, paste, ime_input, field_save);
         menus::popups(self, &ctx);

@@ -195,11 +195,11 @@ impl ToolId {
                 | ToolId::CodeBlock
         )
     }
-    /// The tool's key (from [`crate::keymap`]; empty when it has none).
+    /// The tool's key (from [`crate::keymap`], the user's own if they chose one; empty when it has
+    /// none).
     pub fn shortcut(self) -> &'static str {
         let id = self.id();
-        crate::keymap::KEYS
-            .iter()
+        crate::keymap::active()
             .find(|b| if self == ToolId::Eyedropper { b.id == "edit.pickColor" } else { b.id.strip_prefix("tool.") == Some(id) })
             .and_then(|b| b.keys(crate::keymap::Platform::current()).first().copied())
             .unwrap_or("")
