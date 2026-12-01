@@ -538,6 +538,8 @@ pub(crate) enum Gesture {
         from: bool,
         start: Point,
     },
+    /// Dragging the border between two columns of the selected table (pressed at the point).
+    TableBorder(crate::board_table::Border, Point),
     /// Dragging the selected connector `id`'s path handle for `portion` (pressed at `start`).
     Reshape {
         id: NodeId,

@@ -328,6 +328,9 @@ impl Session {
         if tool == ToolId::Move && !self.tool.dev_mode && on_handle {
             cursor = Cursor::Grab;
         }
+        if tool == ToolId::Move && !self.tool.dev_mode && crate::board_table::border_at(&doc, &sel, ev.p(), ev.zoom).is_some() {
+            cursor = Cursor::Resize(0.0);
+        }
         self.tool.overlay.measure_box = measure_box;
         self.tool.overlay.cursor = cursor;
         if tool == ToolId::Pen {
