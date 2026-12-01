@@ -266,7 +266,7 @@ pub struct Lives {
     last: SessionId,
     /// A pass over the server's waiting batches ran out of time with some left
     /// ([`Session::live_backlog`]).
-    sliced: bool,
+    pub(crate) sliced: bool,
     /// What a document that isn't in a session shows.
     off: Live,
     /// Registers the app as the opener of `figcraft://` invite links (the desktop app on Windows
