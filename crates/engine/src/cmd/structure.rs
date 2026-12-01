@@ -674,8 +674,7 @@ fn infer_layout(doc: &Document, frame: NodeId) -> AutoLayout {
     } else {
         column > row
     };
-    let mut sorted = boxes.clone();
-    sorted.sort_by(|a, b| if vertical { a.y0.total_cmp(&b.y0) } else { a.x0.total_cmp(&b.x0) });
+    let sorted = sorted_along(&boxes, vertical);
     let gaps: Vec<f64> =
         sorted.windows(2).filter_map(|w| Some(if vertical { w.get(1)?.y0 - w.first()?.y1 } else { w.get(1)?.x0 - w.first()?.x1 })).collect();
     let gap = if gaps.is_empty() { 10.0 } else { (gaps.iter().sum::<f64>() / gaps.len() as f64).max(0.0).round() };
@@ -684,12 +683,22 @@ fn infer_layout(doc: &Document, frame: NodeId) -> AutoLayout {
     AutoLayout { mode: if vertical { LayoutMode::Vertical } else { LayoutMode::Horizontal }, gap, padding: pad, ..Default::default() }
 }
 
+/// The boxes by their leading edge along the axis (top for `vertical`, left otherwise), then by the
+/// other edge, so the layers' order in the tree never changes the result.
+fn sorted_along(boxes: &[Rect], vertical: bool) -> Vec<Rect> {
+    let mut sorted = boxes.to_vec();
+    let key = |r: &Rect| if vertical { (r.y0, r.x0) } else { (r.x0, r.y0) };
+    sorted.sort_by(|a, b| {
+        let (a, b) = (key(a), key(b));
+        a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
+    });
+    sorted
+}
+
 /// How much each box overlaps the next one across the axis, the boxes sorted along it: in x for
 /// `vertical` (sorted by top edge), in y otherwise.
 fn neighbour_overlap(boxes: &[Rect], vertical: bool) -> f64 {
-    let mut sorted = boxes.to_vec();
-    sorted.sort_by(|a, b| if vertical { a.y0.total_cmp(&b.y0) } else { a.x0.total_cmp(&b.x0) });
-    sorted
+    sorted_along(boxes, vertical)
         .windows(2)
         .filter_map(|w| {
             let (a, b) = (w.first()?, w.get(1)?);

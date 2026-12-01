@@ -93,3 +93,18 @@ fn a_row_of_tall_blocks_flows_horizontally() {
     let l = s.doc().unwrap().node(f).unwrap().layout.clone().unwrap();
     assert_eq!((l.mode, l.gap), (LayoutMode::Horizontal, 20.0));
 }
+
+#[test]
+fn the_layers_order_in_the_tree_does_not_change_the_direction() {
+    // Two layers share a top edge and two share a left edge: sorting by one edge alone left the
+    // result to the order the layers were made in.
+    let boxes = [(0.0, 0.0), (200.0, 0.0), (200.0, 40.0)];
+    let mode = |order: [usize; 3]| {
+        let mut s = Session::new();
+        let ids: Vec<NodeId> = order.iter().filter_map(|i| boxes.get(*i)).map(|(x, y)| rect(&mut s, None, *x, *y, 50.0, 20.0)).collect();
+        let f = add_layout(&mut s, &ids);
+        s.doc().unwrap().node(f).unwrap().layout.clone().unwrap().mode
+    };
+    assert_eq!(mode([0, 1, 2]), mode([1, 0, 2]));
+    assert_eq!(mode([0, 1, 2]), mode([0, 2, 1]));
+}
