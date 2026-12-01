@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use figcraft_doc::{Document, FIGMA_MAIN_KEY, FIGMA_MAIN_PROPS, NodeId, NodeKind, PublishedLibrary};
+use figcraft_doc::{Document, FIGMA_MAIN_KEY, FIGMA_MAIN_PROPS, NodeId, NodeKind, PropDef, PublishedLibrary};
 use serde_json::Value;
 
 use crate::Result;
@@ -49,11 +49,14 @@ fn keyed_components(lib: &PublishedLibrary) -> BTreeMap<&str, NodeId> {
 /// as `main` names them: the same name, else the one property whose name without its `#id` suffix
 /// is the same. A text or boolean value is read from the frame's layer at the place of the main's
 /// layer bound to the property, when the frame still has it, so an edit made after the import
-/// stays.
+/// stays, also for a property the import kept no value of.
 fn props_for(doc: &Document, frame: NodeId, main: NodeId) -> BTreeMap<String, Value> {
     let Some(NodeKind::Component { props: defs, .. }) = doc.node(main).map(|n| &n.kind) else { return BTreeMap::new() };
     let kept = doc.node(frame).and_then(|n| n.plugin_data.get(FIGMA_MAIN_PROPS)).and_then(|s| serde_json::from_str::<Value>(s).ok());
-    let Some(Value::Object(kept)) = kept else { return BTreeMap::new() };
+    let kept = match kept {
+        Some(Value::Object(kept)) => kept,
+        _ => serde_json::Map::new(),
+    };
     let short = figcraft_format::rest::short_prop_name;
     let mains = path_map(doc, main, false);
     let frame_at: BTreeMap<String, NodeId> = path_map(doc, frame, false).into_iter().map(|(id, p)| (p, id)).collect();
@@ -69,7 +72,8 @@ fn props_for(doc: &Document, frame: NodeId, main: NodeId) -> BTreeMap<String, Va
             }
         })
     };
-    kept.into_iter()
+    let mut out: BTreeMap<String, Value> = kept
+        .into_iter()
         .filter_map(|(name, v)| {
             let name = if defs.contains_key(&name) {
                 name
@@ -83,7 +87,21 @@ fn props_for(doc: &Document, frame: NodeId, main: NodeId) -> BTreeMap<String, Va
             let v = shown(&name).filter(|now| std::mem::discriminant(now) == std::mem::discriminant(&v)).unwrap_or(v);
             Some((name, v))
         })
-        .collect()
+        .collect();
+    // A property the import kept no value of: the frame's value when it is no longer the default.
+    for (name, def) in defs {
+        let default = match def {
+            PropDef::Text { default } => Value::String(default.clone()),
+            PropDef::Boolean { default } => Value::Bool(*default),
+            _ => continue,
+        };
+        if !out.contains_key(name)
+            && let Some(now) = shown(name).filter(|now| std::mem::discriminant(now) == std::mem::discriminant(&default) && *now != default)
+        {
+            out.insert(name.clone(), now);
+        }
+    }
+    out
 }
 
 /// The frames of `doc` waiting for a component library `lib` has (by key): each with that

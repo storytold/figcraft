@@ -184,3 +184,24 @@ fn a_label_edited_after_the_import_keeps_the_edit() {
     assert_eq!(props.get("Label"), Some(&json!("Submit")), "the edit wins over the value kept at import");
     assert_eq!(shown_text(doc, go.id), "Submit");
 }
+
+#[test]
+fn a_label_edited_after_an_import_that_kept_no_values_keeps_the_edit() {
+    let kit = published_kit("edited-bare", json!({}));
+    let mut bare = screen();
+    bare["document"]["children"][0]["children"][0].as_object_mut().unwrap().remove("componentProperties");
+    let mut s = Session::new();
+    open(&mut s, &bare, "screen.json");
+    let doc = s.doc().unwrap();
+    let go = layer(doc, "Go", |_| true);
+    assert!(!go.plugin_data.contains_key(FIGMA_MAIN_PROPS), "the import kept no values");
+    let label = doc.subtree(go.id).into_iter().find(|i| matches!(doc.node(*i).map(|n| &n.kind), Some(NodeKind::Text(_)))).unwrap();
+    ex(&mut s, "text.set", json!({"id": label, "characters": "Submit"}));
+    ex(&mut s, "library.add", json!({"path": kit}));
+    ex(&mut s, "library.relink", json!({}));
+    let doc = s.doc().unwrap();
+    let go = layer(doc, "Go", |_| true);
+    let NodeKind::Instance { props, .. } = &go.kind else { panic!("{:?}", go.kind) };
+    assert_eq!(props.get("Label"), Some(&json!("Submit")), "the edit wins over the main's default");
+    assert_eq!(shown_text(doc, go.id), "Submit");
+}
