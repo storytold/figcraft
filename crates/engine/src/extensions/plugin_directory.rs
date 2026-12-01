@@ -31,7 +31,7 @@ pub const NO_DIRECTORY: &str = "plugin directories on a server need the desktop 
 pub const MAX_BUNDLE: usize = 32 << 20;
 /// The module's file name in an installed plugin's folder, and the folder its assets go in.
 const MODULE: &str = "module.wasm";
-const ASSETS: &str = "assets";
+pub(crate) const ASSETS: &str = "assets";
 
 /// A directory as it was listed last.
 #[derive(Clone, Debug, Default, PartialEq)]

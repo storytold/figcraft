@@ -1011,21 +1011,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         PickerTarget::PluginField { plugin, .. } => crate::plugins_ui::field_window(app, ctx, plugin).map(|r| pos2(r.min.x - 248.0, r.min.y)),
         _ => None,
     };
-    let open = beside.map(Open::At).unwrap_or_else(|| {
-        let top = app.ui.picker_button.map_or(140.0, |r| r.min.y);
-        // Beside the Design panel, on its canvas side (its right in a mirrored window).
-        let panel = app.ui.right_panel_rect.map_or_else(
-            || {
-                if app.ui.mirrored {
-                    egui::Rangef::new(screen.min.x, screen.min.x + app.ui.right_width)
-                } else {
-                    egui::Rangef::new(screen.max.x - app.ui.right_width, screen.max.x)
-                }
-            },
-            |r| r.x_range(),
-        );
-        if app.ui.mirrored { Open::AnchorMirrored(pos2(panel.max + 8.0, top)) } else { Open::Anchor(pos2(panel.min - 8.0, top)) }
-    });
+    let open = beside.map(Open::At).unwrap_or_else(|| beside_design_panel(app, screen, app.ui.picker_button.map_or(140.0, |r| r.min.y)));
     // The colour picker's own header — title 16 in, the X 8 in from the right — is the shared
     // popover's chrome now; the picker keeps its body. Its area id is [`window_id`], the one the
     // style picker looks up to tell a press in here from one outside.
@@ -1209,6 +1195,22 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         // a stale place for the next picker to inherit.
         app.ui.picker_popover = Some(pop);
     }
+}
+
+/// Where a detached panel opened from the Design panel opens: beside that panel on its canvas side
+/// (its right in a mirrored window), 8 points off it, its top at `top` (the opener's).
+pub(crate) fn beside_design_panel(app: &FigApp, screen: Rect, top: f32) -> Open {
+    let panel = app.ui.right_panel_rect.map_or_else(
+        || {
+            if app.ui.mirrored {
+                egui::Rangef::new(screen.min.x, screen.min.x + app.ui.right_width)
+            } else {
+                egui::Rangef::new(screen.max.x - app.ui.right_width, screen.max.x)
+            }
+        },
+        |r| r.x_range(),
+    );
+    if app.ui.mirrored { Open::AnchorMirrored(pos2(panel.max + 8.0, top)) } else { Open::Anchor(pos2(panel.min - 8.0, top)) }
 }
 
 /// Escape with the picker open closes it (the selection stays); false when it was not open, so the
