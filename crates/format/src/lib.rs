@@ -598,7 +598,10 @@ pub(crate) fn load_limited(bytes: &[u8], budget: ImageBudget, total: u64) -> Res
     let mut z =
         craft_figcraft_format::Archive::open(bytes, craft_figcraft_format::ArchiveLimits { max_entries: u64::MAX, max_total_bytes: u64::MAX })
             .map_err(|e| FormatError::Corrupt(e.to_string()))?;
-    let mut raw = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok();
+    // The raw zip handle only raw-copies version snapshots: skip parsing the central directory a
+    // second time when the archive has no history (as the file-based path does).
+    let has_history = z.contains("versions/index.json") || z.contains(BRANCH_INDEX);
+    let mut raw = if has_history { zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok() } else { None };
     load_archive(&mut z, raw.as_mut(), budget, total, bytes.len() as u64)
 }
 
@@ -813,7 +816,14 @@ fn read_versions<R: std::io::Read + std::io::Seek>(
             },
         };
         drop(json);
-        *budget = budget.saturating_sub(stored.compressed_len());
+        // What stays in RAM is the stored archive (its ZIP headers, or a re-deflate in the
+        // fallback, can exceed the member's size checked above): admit it only within budget.
+        let kept = stored.compressed_len();
+        if kept > *budget {
+            issues.push(format!("version `{id}` was skipped: the version history is over {MAX_VERSION_BYTES} bytes"));
+            continue;
+        }
+        *budget -= kept;
         out.push(Version {
             id: id.to_string(),
             name: clip(&e.name, MAX_VERSION_NAME),
