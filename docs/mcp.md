@@ -828,7 +828,7 @@ one undo step and returns the ids it made:
   with it, and each column keeps at least 40); `id` may be the table or any layer in it.
 - Tools for `pointer`: `tool.sticky {color?}`, `tool.shape {shape?}`, `tool.connector {style?: straight|elbow|curved}`
   (drag from one object to another), `tool.marker {color?}`, `tool.highlighter {color?}`,
-  `tool.inkLasso` (draw a loop around marker and highlighter strokes to select them, Shift adding to the selection; the Move tool then takes over), `tool.eraser {mode?, size?}` (drag over strokes: `mode: stroke`, the default, takes each stroke it touches whole; `mode: point` cuts only the part under it, `size` small, medium or large; the mode and size stay for the session; returns `{tool, mode, size}`), `tool.stamp {stamp?}`, `tool.mindMap` (a click places a mind map, the first node's text starting
+  `tool.pens {save?, tool?, use?, remove?}` (up to three saved Marker or Highlighter inks, kept with the preferences: `save: true` keeps the ink in hand in the next free slot, `save: 1`–`3` into that slot (one in use, which it replaces, or the next free one; the ink another pen keeps is refused), `tool` naming whose ink; `use: n` takes up that pen's tool and ink; `remove: n`; returns `{pens: [{slot, tool, color, weight}], active?}`), `tool.inkLasso` (draw a loop around marker and highlighter strokes to select them, Shift adding to the selection; the Move tool then takes over), `tool.eraser {mode?, size?}` (drag over strokes: `mode: stroke`, the default, takes each stroke it touches whole; `mode: point` cuts only the part under it, `size` small, medium or large; the mode and size stay for the session; returns `{tool, mode, size}`), `tool.stamp {stamp?}`, `tool.mindMap` (a click places a mind map, the first node's text starting
   there, and types in it), `tool.codeBlock` (a click places a code block centred there and types in
   it); Text and Section are the usual tools.
 
@@ -1327,6 +1327,15 @@ most when it can't be reached).
   dropped: [`from`'s copies nothing used before the swap, which it removed rather than moved: a
   component imported but not placed, or whose instances were deleted; a variable imported but not
   bound], removed (nothing of `from` was left, so it was removed)}`.
+- `library.relink {library? (an enabled library; all of them when omitted)}` links the frames a REST
+  import made of instances of library components: each keeps its component's library key, and
+  becomes an instance of the component with that key in the library (published from a REST import
+  of the library file, which keeps its mains' keys), copied in; overrides are found by comparing
+  values and the instance's text and boolean values come back as property values. One undo step →
+  `{linked, unlinked (frames no enabled library has), skipped: [{id, name, error}] (libraries that
+  couldn't be read)}`; refused while no library is enabled. A build pipeline does it in one step:
+  `figcraft-cli run relink.json --in screen.json --out screen.figcraft`, the script holding a
+  `library.add {path}` step and a `library.relink` step.
 
 ### Overrides and variants
 
