@@ -49,3 +49,19 @@ fn a_background_save_from_a_branch_tab_writes_the_branch_as_edited() {
     assert!(!s.ds().unwrap().is_dirty(), "the branch tab was saved with its file");
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn a_file_changed_on_disk_while_it_is_written_is_not_replaced() {
+    let path = file("changed");
+    let mut s = Session::new();
+    s.execute("shape.rectangle", &json!({"width": 10, "height": 10})).unwrap();
+    s.execute("file.save", &json!({"path": path})).unwrap();
+    s.execute("shape.rectangle", &json!({"width": 20, "height": 20})).unwrap();
+    let prepared = PreparedNativeSave::prepare(&mut s, &json!({})).unwrap().expect("a native save");
+    // Another app writes the file after the checks passed, while the save is being written.
+    std::fs::write(&path, b"another app's file").unwrap();
+    assert!(prepared.write().is_err(), "the save is refused");
+    assert_eq!(std::fs::read(&path).unwrap(), b"another app's file", "the other app's changes stay");
+    assert!(s.ds().unwrap().is_dirty());
+    let _ = std::fs::remove_file(&path);
+}

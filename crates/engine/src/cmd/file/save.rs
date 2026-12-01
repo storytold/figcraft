@@ -111,7 +111,7 @@ impl FileSnapshot {
         };
         let path = self.path.as_deref().ok_or(EngineError::NoDocument)?;
         refuse_dropping_images(ds, path)?;
-        refuse_overwriting_changes(ds, path)?;
+        refuse_overwriting_changes(ds.on_disk.as_ref(), path)?;
         write(path, bytes)?;
         ds.note_on_disk();
         Ok(self.saved_as_of(s))
@@ -157,8 +157,8 @@ fn refuse_dropping_images(ds: &DocState, path: &str) -> Result<()> {
 }
 
 /// Saving over the tab's own file would lose what another app wrote to it since (#1330).
-fn refuse_overwriting_changes(ds: &DocState, path: &str) -> Result<()> {
-    match (&ds.on_disk, crate::library::stat(path)) {
+fn refuse_overwriting_changes(on_disk: Option<&crate::library::Stamp>, path: &str) -> Result<()> {
+    match (on_disk, crate::library::stat(path)) {
         (Some(was), Ok(now)) if now != *was => Err(EngineError::Other(format!(
             "{} wasn't saved: the file changed on disk since it was opened or saved here (another app or figcraft-cli wrote to it), and saving would replace those changes. Revert to saved to load them, or Save as to keep this version as well.",
             file_stem(path)
@@ -217,19 +217,19 @@ fn save_to(s: &mut Session, path: Option<String>, overwrite: bool) -> Result<Val
         return Ok(json!({"name": name, "bytes": bytes.len(), "data": base64::engine::general_purpose::STANDARD.encode(&bytes)}));
     };
     check_destination(s, i, &path, overwrite)?;
-    save_native(s, i, path)
+    save_native(s, i, path, overwrite)
 }
 
 /// Write tab `i`'s file to `path` (its checks passed) and mark it saved.
 #[cfg(not(target_arch = "wasm32"))]
-fn save_native(s: &mut Session, i: usize, path: String) -> Result<Value> {
+fn save_native(s: &mut Session, i: usize, path: String, overwrite: bool) -> Result<Value> {
     let ds = s.docs.get_mut(i).ok_or(EngineError::NoDocument)?;
-    Ok(PreparedNativeSave::of(ds, path)?.write()?.commit(s))
+    Ok(PreparedNativeSave::of(ds, path, overwrite)?.write()?.commit(s))
 }
 
 /// Write tab `i`'s file to `path` (its checks passed) and mark it saved.
 #[cfg(target_arch = "wasm32")]
-fn save_native(s: &mut Session, i: usize, path: String) -> Result<Value> {
+fn save_native(s: &mut Session, i: usize, path: String, _overwrite: bool) -> Result<Value> {
     let ds = s.docs.get_mut(i).ok_or(EngineError::NoDocument)?;
     let snapshot = named_snapshot(ds, &path);
     let bytes = snapshot.encode_at(Some(&path))?;
@@ -263,6 +263,9 @@ pub struct PreparedNativeSave {
     /// The tab's document when the snapshot was taken, before it took the new file's name.
     before: Arc<Document>,
     extra_stores: Vec<Arc<dyn figcraft_doc::ImageLoader>>,
+    /// The tab's own file as it was on disk, rechecked right before it is replaced: another app
+    /// can change it while the file is written. `None` with `overwrite` or for another file.
+    on_disk: Option<crate::library::Stamp>,
 }
 
 /// A native save written to disk, to [`commit`](Self::commit) on the session's thread.
@@ -285,18 +288,21 @@ impl PreparedNativeSave {
         let Some(path) = string(p, "path").or_else(|| ds.path.clone()).filter(|path| ds.preview.is_none() && ext(path) != "fig") else {
             return Ok(None);
         };
-        check_destination(s, i, &path, p.get("overwrite").and_then(Value::as_bool) == Some(true))?;
-        Self::of(s.docs.get_mut(i).ok_or(EngineError::NoDocument)?, path).map(Some)
+        let overwrite = p.get("overwrite").and_then(Value::as_bool) == Some(true);
+        check_destination(s, i, &path, overwrite)?;
+        Self::of(s.docs.get_mut(i).ok_or(EngineError::NoDocument)?, path, overwrite).map(Some)
     }
 
     /// The snapshot of `ds` saved to `path` (whose checks passed), with the images it needs from
     /// the file it replaces pinned.
-    fn of(ds: &mut DocState, path: String) -> Result<Self> {
+    fn of(ds: &mut DocState, path: String, overwrite: bool) -> Result<Self> {
         let before = ds.doc.clone();
         let snapshot = named_snapshot(ds, &path);
         let live = figcraft_format::collect_live_images(&snapshot.doc, &snapshot.versions, &snapshot.branches);
         let extra_stores = ds.pin_lazy_images_before_replace(&path, &live)?;
-        Ok(Self { snapshot, path, before, extra_stores })
+        let own_file = ds.path.as_deref().is_some_and(|p| crate::file_access::same_file(p, &path));
+        let on_disk = ds.on_disk.clone().filter(|_| !overwrite && own_file);
+        Ok(Self { snapshot, path, before, extra_stores, on_disk })
     }
 
     /// Render the thumbnail and write the file atomically (any thread).
@@ -309,6 +315,7 @@ impl PreparedNativeSave {
             &self.snapshot.versions,
             &self.snapshot.branches,
             &self.extra_stores,
+            || refuse_overwriting_changes(self.on_disk.as_ref(), &self.path),
         )?;
         Ok(CompletedNativeSave { prepared: self, bytes: usize::try_from(written).unwrap_or(usize::MAX) })
     }
@@ -357,7 +364,7 @@ fn check_destination(s: &Session, i: usize, path: &str, overwrite: bool) -> Resu
     let ds = s.docs.get(i).ok_or(EngineError::NoDocument)?;
     refuse_dropping_images(ds, path)?;
     if !overwrite && ds.path.as_deref().is_some_and(|p| crate::file_access::same_file(p, path)) {
-        refuse_overwriting_changes(ds, path)?;
+        refuse_overwriting_changes(ds.on_disk.as_ref(), path)?;
     }
     Ok(())
 }

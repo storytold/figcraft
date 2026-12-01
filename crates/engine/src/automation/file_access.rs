@@ -620,7 +620,8 @@ pub fn load_native_file(path: impl AsRef<Path>, max: u64) -> Result<Option<figcr
 }
 
 /// Stream a `.figcraft` archive with history and branches directly to `path` through a sibling
-/// staging file and atomic rename, enforcing automation write roots (#1313). Returns bytes written.
+/// staging file and atomic rename, enforcing automation write roots (#1313). `before_replace` runs
+/// right before the rename and can still refuse it. Returns bytes written.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_native_file(
     path: impl AsRef<Path>,
@@ -629,11 +630,21 @@ pub fn save_native_file(
     versions: &[figcraft_format::Version],
     branches: &[figcraft_format::Branch],
     extra_stores: &[Arc<dyn figcraft_doc::ImageLoader>],
+    before_replace: impl FnOnce() -> Result<()>,
 ) -> Result<u64> {
     let path = path.as_ref();
     let dest = allow(path, Access::Write)?;
-    figcraft_format::save_file_with_history(doc, &dest, thumbnail_png, versions, branches, extra_stores)
-        .map_err(|e| EngineError::Other(e.to_string()))
+    let mut refused = None;
+    let check = || {
+        before_replace().map_err(|e| {
+            let format_error = figcraft_format::FormatError::Io(e.to_string());
+            refused = Some(e);
+            format_error
+        })
+    };
+    let written = figcraft_format::save_file_with_history(doc, &dest, thumbnail_png, versions, branches, extra_stores, check);
+    // The refusal keeps its own error, not the format crate's wording of it.
+    refused.map_or_else(|| written.map_err(|e| EngineError::Other(e.to_string())), Err)
 }
 
 /// Write `bytes` to `path` through a uniquely named staging file and one atomic rename (see

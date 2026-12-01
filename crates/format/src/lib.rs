@@ -931,7 +931,7 @@ fn read_branches<R: std::io::Read + std::io::Seek>(
 /// Save atomically: stream to a sibling staging file next to `path`, then rename over it.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_file(doc: &Document, path: &std::path::Path, thumbnail_png: Option<&[u8]>) -> Result<(), FormatError> {
-    save_file_with_history(doc, path, thumbnail_png, &[], &[], &[])?;
+    save_file_with_history(doc, path, thumbnail_png, &[], &[], &[], || Ok(()))?;
     Ok(())
 }
 

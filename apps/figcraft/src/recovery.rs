@@ -90,6 +90,24 @@ impl Copy {
     }
 }
 
+/// A dropped copy's removal: when dropped, waits for its write in flight, then removes the copy and
+/// its note, so the write can't bring them back.
+struct Cleanup {
+    flight: Option<JoinHandle<bool>>,
+    path: PathBuf,
+    note: PathBuf,
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        if let Some(h) = self.flight.take() {
+            let _ = h.join();
+        }
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(&self.note);
+    }
+}
+
 /// A copy from an earlier run, kept until what it became is safe.
 pub struct Waiting {
     until: Until,
@@ -197,16 +215,11 @@ impl Recovery {
         if let Some((_, cancel, _)) = &flight {
             cancel.store(true, Ordering::Release);
         }
-        let cleanup = move || {
-            if let Some((_, _, h)) = flight {
-                let _ = h.join();
-            }
-            let _ = std::fs::remove_file(&path);
-            let _ = std::fs::remove_file(&note);
-        };
+        let cleanup = Cleanup { flight: flight.map(|(_, _, h)| h), path, note };
         if wait || finished {
-            cleanup();
-        } else if let Ok(h) = std::thread::Builder::new().name("recovery-cleanup".into()).spawn(cleanup) {
+            drop(cleanup);
+        // A helper that can't start drops the cleanup, which then runs here.
+        } else if let Ok(h) = std::thread::Builder::new().name("recovery-cleanup".into()).spawn(move || drop(cleanup)) {
             stale.push((uid, h));
         }
     }
