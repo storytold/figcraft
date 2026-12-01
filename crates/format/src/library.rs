@@ -17,7 +17,7 @@ use figcraft_doc::{
     ImageData, LibraryAsset, LibraryCollection, LibraryManifest, LibraryStyle, LibraryVariable, NodeId, NodeKind, PublishedLibrary, used_images,
 };
 
-use crate::{FormatError, MAX_MEMBER, Unpacked, from_json, image_data, io_err};
+use crate::{FormatError, MAX_MEMBER, Unpacked, from_json, image_data};
 
 use craft_figcraft_format::library as native;
 
@@ -101,29 +101,6 @@ fn from_native_manifest(m: native::Manifest) -> LibraryManifest {
             .map(|v| LibraryVariable { id: v.id, name: v.name, collection: v.collection, kind: v.kind, version: v.version, published: v.published })
             .collect(),
     }
-}
-
-/// Write the published library's entries. `written` are the images already in `images/`.
-pub(crate) fn write(z: &mut craft_figcraft_format::ArchiveWriter, lib: &PublishedLibrary, written: &BTreeSet<&String>) -> Result<(), FormatError> {
-    let already_written = written.iter().map(|hash| (*hash).clone()).collect();
-    let mut materialized: Vec<(&str, Arc<Vec<u8>>)> = Vec::with_capacity(lib.doc.images.len());
-    for (hash, image) in &lib.doc.images {
-        if written.contains(hash) {
-            continue;
-        }
-        let bytes = image.bytes().ok_or_else(|| FormatError::Io(format!("library/images/{hash}: image data unavailable in backing archive")))?;
-        materialized.push((hash.as_str(), bytes));
-    }
-    let images = materialized.iter().map(|(hash, bytes)| (*hash, bytes.as_slice()));
-    native::write_members(
-        z,
-        &to_native_manifest(&lib.manifest),
-        &crate::FiniteValue(&lib.doc),
-        &crate::native_image_index(&lib.doc),
-        &already_written,
-        images,
-    )
-    .map_err(io_err)
 }
 
 /// The published library in an archive (`None` when the file was never published). `own` are

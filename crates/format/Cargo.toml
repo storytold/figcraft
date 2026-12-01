@@ -26,6 +26,7 @@ image = { workspace = true }
 craft-penpot = { workspace = true }
 craft-sketch = { workspace = true }
 craft-zip = { workspace = true }
+zip = { workspace = true }
 craft-fig = { workspace = true }
 craft-figcraft-format = { workspace = true }
 craft-figma-rest = { workspace = true }
@@ -49,4 +50,3 @@ craft-heif = { workspace = true }
 [dev-dependencies]
 # Tests make their own clips (`video::test_clip`).
 craft-video = { workspace = true, features = ["h264-decode", "h264-encode"] }
-zip = { workspace = true }
