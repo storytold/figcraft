@@ -7,10 +7,16 @@
 //! ([`figcraft_render::Options::skip`]) from the document the gesture started from, so no render
 //! is requested again until the gesture ends.
 //!
-//! While it drags, the sprite draws above everything (the layers lose their z-order), a background
-//! blur or glass on the layers shows what lay under them where the drag started (#2853), and a
-//! layer that doesn't qualify (see [`plan`]) keeps the old way.
+//! A layer's own effects are in the sprite. A background blur or glass in it reads what lies under
+//! it where it is now (#2853): a thread of the sprite's own renders it again, from the start
+//! document, for the latest place the drag moved it to, while the sprite keeps up with the pointer
+//! every frame showing the last of those renders (no canvas render either way).
+//!
+//! While it drags, the sprite draws above everything (the layers lose their z-order), blends
+//! against what lies under them are approximated, and a layer that doesn't qualify (see [`plan`])
+//! keeps the old way.
 
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Weak};
 
 use egui::{Color32, Rect, pos2};
@@ -45,14 +51,68 @@ pub(super) struct Sprite {
     /// document without a skip, asked for at or after `release`, is on screen.
     ending: bool,
     release: Option<Instant>,
+    /// A background blur or glass is in it: what it reads under it as it moves.
+    live: Option<Live>,
+}
+
+/// A sprite with backdrop effects, rendered again as it moves (see [`live`]).
+struct Live {
+    /// Where the layers are now, to the thread that renders them there.
+    to: Sender<(f64, f64)>,
+    /// Its finished renders, and the shift each is of.
+    from: Receiver<((f64, f64), egui::ColorImage)>,
+    /// The shift last sent, and the one the texture shows.
+    sent: (f64, f64),
+    shown: (f64, f64),
+}
+
+/// Start the thread that renders the `roots` of `base` (over the `page` layers, in `bounds` at
+/// `scale`) moved by each shift it is sent, the latest first; it ends with the sprite.
+fn live(ctx: &egui::Context, base: &Arc<Document>, roots: &[NodeId], page: Vec<NodeId>, bounds: figcraft_geom::Rect, scale: f64) -> Option<Live> {
+    let (to, shifts) = channel::<(f64, f64)>();
+    let (done, from) = channel();
+    let (ctx, base, roots) = (ctx.clone(), base.clone(), roots.to_vec());
+    let render = move || {
+        while let Ok(first) = shifts.recv() {
+            let by = shifts.try_iter().last().unwrap_or(first);
+            let Some(pix) = figcraft_render::render_area_moved(&base, &roots, &page, bounds, scale, by) else { continue };
+            if done.send((by, crate::render_worker::screen_image(&pix, base.color_profile))).is_err() {
+                return;
+            }
+            ctx.request_repaint();
+        }
+    };
+    std::thread::Builder::new().name("figcraft-drag-sprite".into()).stack_size(figcraft_render::RENDER_STACK).spawn(render).ok()?;
+    Some(Live { to, from, sent: (0.0, 0.0), shown: (0.0, 0.0) })
 }
 
 impl Sprite {
+    /// A live sprite: ask for a render of where it is now, and show the newest one finished.
+    fn follow(&mut self) {
+        let Some(live) = self.live.as_mut() else { return };
+        if live.sent != self.delta && live.to.send(self.delta).is_ok() {
+            live.sent = self.delta;
+        }
+        // The same area at the same scale: as many pixels as the first render.
+        if let Some((by, image)) = live.from.try_iter().last()
+            && image.size == [self.view.width as usize, self.view.height as usize]
+        {
+            self.tex.set(image, egui::TextureOptions::LINEAR);
+            live.shown = by;
+        }
+    }
+
     fn rect(&self, app: &FigApp, ppp: f32) -> Rect {
         let tl = app.to_screen(self.view.origin.0 + self.delta.0, self.view.origin.1 + self.delta.1);
         let zoom = app.session.ds().map(|d| d.view.zoom).unwrap_or(self.zoom);
         super::presented_image_rect(tl, &self.view, zoom, ppp, false)
     }
+}
+
+/// The shift a live sprite's texture shows its layers at, if it has one.
+#[cfg(test)]
+pub(super) fn shown_shift(app: &FigApp) -> Option<(f64, f64)> {
+    app.canvas.sprite.as_ref()?.live.as_ref().map(|l| l.shown)
 }
 
 /// Where the sprite shows on screen now, if there is one (tests compare it with the outline).
@@ -122,6 +182,7 @@ pub(super) fn sync(app: &mut FigApp, ctx: &egui::Context, ppp: f32, max_side: u3
             && view_ok
         {
             s.delta = *d;
+            s.follow();
             return Some((base.clone(), s.roots.clone()));
         }
         // The gesture ended or the plan stopped holding (then not again in this gesture): freeze
@@ -138,6 +199,11 @@ pub(super) fn sync(app: &mut FigApp, ctx: &egui::Context, ppp: f32, max_side: u3
             }
             None => app.canvas.sprite = None,
         }
+    }
+    // Ending, it still asks for and shows a backdrop render of where it stopped until the canvas
+    // render takes over: one still on its way would leave it showing an older place's backdrop.
+    if let Some(s) = app.canvas.sprite.as_mut().filter(|s| s.ending) {
+        s.follow();
     }
     let (base, _) = moved?;
     if app.canvas.sprite_declined.as_ref().is_some_and(|d| Weak::ptr_eq(d, &Arc::downgrade(&base))) || !view_ok {
@@ -179,6 +245,7 @@ fn ordinary(b: BlendMode) -> bool {
 /// plain (its own effects are drawn with it).
 fn plain(doc: &Document, id: NodeId, clip: &mut Option<figcraft_geom::Rect>) -> bool {
     let Some(n) = doc.node(id) else { return false };
+    // Its own effects are drawn into the sprite (backdrop ones read where it is: see [`Live`]).
     if !ordinary(n.blend) || n.is_mask {
         return false;
     }
@@ -284,8 +351,8 @@ fn plan(
     if !(w >= 1.0 && h >= 1.0 && w <= side && h <= side && w * h <= canvas_px * MAX_AREA_FACTOR) {
         return None;
     }
-    // A background blur or glass on the layers reads the page under them, as the canvas draws it.
-    let pix = figcraft_render::render_area_over(base, &roots, &base.node(page)?.children, bounds, scale)?;
+    let page_layers = base.node(page).map(|p| p.children.clone()).unwrap_or_default();
+    let pix = figcraft_render::render_area_over(base, &roots, &page_layers, bounds, scale)?;
     // What came back is what the texture is made of: the same limits again.
     let (pw, ph) = (f64::from(pix.width()), f64::from(pix.height()));
     if !(pw <= side && ph <= side && pw * ph <= canvas_px * MAX_AREA_FACTOR) {
@@ -294,7 +361,24 @@ fn plan(
     let view = figcraft_render::View { origin: (bounds.x0, bounds.y0), scale, width: pix.width(), height: pix.height() };
     let tex = ctx.load_texture("figcraft-drag-sprite", crate::render_worker::screen_image(&pix, base.color_profile), egui::TextureOptions::LINEAR);
     let t = base.world_transform(roots[0]).translation();
-    Some(Sprite { tex, root_at: (t.x, t.y), roots, view, delta: (0.0, 0.0), zoom, ppp, base: base.clone(), of, clip, ending: false, release: None })
+    let reads_under =
+        roots.iter().flat_map(|i| base.subtree(*i)).any(|i| base.node(i).is_some_and(|n| n.visible && figcraft_render::backdrop::has_effects(n)));
+    let live = if reads_under { live(ctx, base, &roots, page_layers, bounds, scale) } else { None };
+    Some(Sprite {
+        tex,
+        root_at: (t.x, t.y),
+        roots,
+        view,
+        delta: (0.0, 0.0),
+        zoom,
+        ppp,
+        base: base.clone(),
+        of,
+        clip,
+        ending: false,
+        release: None,
+        live,
+    })
 }
 
 #[cfg(test)]
