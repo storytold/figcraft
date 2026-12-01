@@ -475,3 +475,64 @@ fn set_raw_nodes_keeps_active_client_id_space() {
     let next = doc.alloc_id();
     assert_eq!(next.0 >> 32, 7, "allocated id must stay in client 7's space");
 }
+
+#[test]
+fn stored_compact_version_normalizes_to_legacy_when_active_doc_is_legacy() {
+    // First save a compact archive with a version so the loaded version holds `Snapshot::Stored`
+    // containing compact mirror JSON.
+    let rich = build_component_instances_doc(2, 4, 5);
+    let initial = save_bytes_with_versions(&rich, None, &[Version::new("v1", "CompactSnap", "", 1, Arc::new(rich.clone()))]).unwrap();
+    let loaded = load_bytes_with_versions(&initial).unwrap();
+    assert_eq!(loaded.versions.len(), 1);
+    let Snapshot::Stored(stored) = &loaded.versions[0].snapshot else {
+        panic!("expected loaded version to stay Snapshot::Stored");
+    };
+    assert!(stored.uses_compact(), "initial stored snapshot should be compact");
+
+    // Now save those loaded `Snapshot::Stored` versions under a legacy active document, via both
+    // `save_bytes_with_history` and streaming `save_file_with_history`.
+    let plain = Document::new("PlainActive");
+    let branch = Branch {
+        id: "b1".into(),
+        name: "B".into(),
+        time: 2,
+        client: 0,
+        state: BranchState::Active,
+        base: Arc::new(plain.clone()),
+        head: Arc::new(plain.clone()),
+        versions: loaded.versions.clone(),
+    };
+    let bytes = save_bytes_with_history(&plain, None, &loaded.versions, std::slice::from_ref(&branch)).unwrap();
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+    for member in ["versions/v1.json", "branches/b1/versions/v1.json"] {
+        let mut raw = Vec::new();
+        std::io::Read::read_to_end(&mut z.by_name(member).unwrap(), &mut raw).unwrap();
+        assert!(!compact::json_uses_compact(&raw), "{member} must be normalized to legacy when document.json is legacy");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let dir = std::env::temp_dir().join(format!("figcraft-compact-stream-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("legacy-with-stored.figcraft");
+        save_file_with_history(&plain, &path, None, &loaded.versions, &[branch], &[], || Ok(())).unwrap();
+        let file_bytes = std::fs::read(&path).unwrap();
+        let mut fz = zip::ZipArchive::new(std::io::Cursor::new(&file_bytes)).unwrap();
+        for member in ["versions/v1.json", "branches/b1/versions/v1.json"] {
+            let mut raw = Vec::new();
+            std::io::Read::read_to_end(&mut fz.by_name(member).unwrap(), &mut raw).unwrap();
+            assert!(!compact::json_uses_compact(&raw), "streaming save: {member} must be normalized to legacy");
+        }
+        // And when the active doc IS compact, streaming save writes compact `document.json`.
+        let compact_path = dir.join("compact-stream.figcraft");
+        save_file_with_history(&rich, &compact_path, None, &[], &[], &[], || Ok(())).unwrap();
+        let mut cz = zip::ZipArchive::new(std::fs::File::open(&compact_path).unwrap()).unwrap();
+        let mut doc_raw = Vec::new();
+        std::io::Read::read_to_end(&mut cz.by_name("document.json").unwrap(), &mut doc_raw).unwrap();
+        assert!(compact::json_uses_compact(&doc_raw), "streaming save should emit compact mirrors");
+        let (back, issues) = load_file(&compact_path).unwrap();
+        assert!(issues.is_empty());
+        assert_docs_exact(&rich, &back);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

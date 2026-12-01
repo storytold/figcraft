@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use figcraft_doc::anim::motion::NodeMotion;
 use figcraft_doc::color::{BlendMode, Paint, PaintKind};
 use figcraft_doc::geom::Affine;
 use figcraft_doc::proto::{Interaction, Overflow, ScrollPosition};
@@ -130,6 +131,7 @@ compact_mirror_fields! {
         "grids" => grids: Vec<LayoutGrid> => eq_vec_exact,
         "exports" => exports: Vec<ExportSetting> => eq_vec_exact,
         "interactions" => interactions: Vec<Interaction> => eq_vec_exact,
+        "motion" => motion: NodeMotion => eq_exact,
         "overflow" => overflow: Overflow => eq_plain,
         "scroll_position" => scroll_position: ScrollPosition => eq_scroll_position,
         "bound" => bound: BTreeMap<String, VariableId> => eq_plain,
@@ -184,6 +186,7 @@ fn every_node_field_visited(n: &Node) {
         guides: _,
         exports: _,
         interactions: _,
+        motion: _,
         overflow: _,
         scroll_position: _,
         styles: _,

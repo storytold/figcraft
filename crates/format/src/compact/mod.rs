@@ -10,7 +10,7 @@ mod decode;
 mod encode;
 mod fields;
 
-pub(crate) use decode::parse_compact_document;
+pub(crate) use decode::{json_uses_compact, parse_compact_document};
 pub(crate) use encode::CompactDocument;
 
 #[cfg(test)]

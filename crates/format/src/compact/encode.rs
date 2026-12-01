@@ -187,7 +187,7 @@ fn enforce_reload_budget(doc: &Document, mirrors: &mut BTreeSet<NodeId>, vectors
 impl Serialize for CompactDocument<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let d = self.doc;
-        let mut st = serializer.serialize_struct("Document", 20)?;
+        let mut st = serializer.serialize_struct("Document", 21)?;
         st.serialize_field("name", &d.name)?;
         if !d.kind.is_design() {
             st.serialize_field("kind", &d.kind)?;
@@ -232,6 +232,9 @@ impl Serialize for CompactDocument<'_> {
         }
         if !d.vote_history.is_empty() {
             st.serialize_field("vote_history", &d.vote_history)?;
+        }
+        if !d.timelines.is_empty() {
+            st.serialize_field("timelines", &d.timelines)?;
         }
         st.end()
     }
@@ -366,6 +369,7 @@ fn serialize_paint_and_layout_fields<S: SerializeMap>(map: &mut S, n: &Node) -> 
     emit_if(map, "guides", !n.guides.is_empty(), &n.guides)?;
     emit_if(map, "exports", !n.exports.is_empty(), &n.exports)?;
     emit_if(map, "interactions", !n.interactions.is_empty(), &n.interactions)?;
+    emit_if(map, "motion", !n.motion.is_empty(), &n.motion)?;
     emit_if(map, "overflow", n.overflow != Default::default(), &n.overflow)?;
     emit_if(map, "scroll_position", n.scroll_position != Default::default(), &n.scroll_position)?;
     emit_if(map, "styles", n.styles != Default::default(), &n.styles)

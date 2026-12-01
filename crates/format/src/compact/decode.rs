@@ -10,6 +10,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use craft_figcraft_format::{Header, MAX_DOCUMENT};
+use figcraft_doc::anim::motion::TimelineSettings;
 use figcraft_doc::color::{BlendMode, Color, ColorProfile};
 use figcraft_doc::geom::Affine;
 use figcraft_doc::{
@@ -33,6 +34,21 @@ const MAX_EXPANSION_RATIO: usize = 256;
 /// Materialized memory ceiling for resolving mirrors and `vectorRef` entries.
 pub(crate) fn materialized_budget(input_bytes: usize) -> usize {
     input_bytes.saturating_mul(MAX_EXPANSION_RATIO).clamp(MIN_MATERIALIZED_BUDGET, MAX_DOCUMENT as usize)
+}
+
+/// Whether a stored `document.json` slice uses compact-only structures (`"mirror"` nodes or
+/// `"vectors"` / `"vectorRef"` entries) that older readers cannot parse.
+pub(crate) fn json_uses_compact(json: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(json) else { return false };
+    if !text.contains("\"mirror\"") && !text.contains("\"vectorRef\"") && !text.contains("\"vectors\"") && !text.contains("\\u") {
+        return false;
+    }
+    craft_figcraft_format::read_document_json::<Value>(text).ok().is_some_and(|(doc, _)| {
+        doc.get("vectors").is_some_and(|v| !v.is_null())
+            || doc.get("nodes").and_then(Value::as_object).is_some_and(|nodes| {
+                nodes.values().any(|n| n.get("mirror").and_then(Value::as_bool) == Some(true) || n.get("vectorRef").is_some_and(|v| !v.is_null()))
+            })
+    })
 }
 
 /// Parse a `document.json` string (legacy v1 or compact mirrors/vectors), checking the native
@@ -81,6 +97,7 @@ struct CompactDocWire {
     vote: Option<Vote>,
     votes: Ballots,
     vote_history: Vec<VoteRecord>,
+    timelines: BTreeMap<NodeId, TimelineSettings>,
 }
 
 enum CompactNodeEntry {
@@ -153,6 +170,7 @@ struct DocParseState {
     vote: Option<Option<Vote>>,
     votes: Option<Ballots>,
     vote_history: Option<Vec<VoteRecord>>,
+    timelines: Option<BTreeMap<NodeId, TimelineSettings>>,
 }
 
 impl DocParseState {
@@ -181,6 +199,7 @@ impl DocParseState {
             vote: self.vote.unwrap_or(None),
             votes: self.votes.unwrap_or_default(),
             vote_history: self.vote_history.unwrap_or_default(),
+            timelines: self.timelines.unwrap_or_default(),
         })
     }
 }
@@ -208,6 +227,7 @@ fn read_doc_field<'de, A: MapAccess<'de>>(key: &str, map: &mut A, s: &mut DocPar
         "vote" => s.vote = Some(map.next_value()?),
         "votes" => s.votes = Some(map.next_value()?),
         "vote_history" => s.vote_history = Some(map.next_value()?),
+        "timelines" => s.timelines = Some(map.next_value()?),
         _ => {
             let _ = map.next_value::<IgnoredAny>()?;
         }
@@ -501,6 +521,7 @@ fn materialize(wire: CompactDocWire, budget: usize) -> Result<Document, FormatEr
     doc.vote = wire.vote;
     doc.votes = wire.votes;
     doc.vote_history = wire.vote_history;
+    doc.timelines = wire.timelines;
     doc.set_raw_nodes(resolved, wire.next_id);
     Ok(doc)
 }
