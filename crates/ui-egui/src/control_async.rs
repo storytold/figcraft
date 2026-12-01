@@ -43,6 +43,10 @@ pub(crate) struct AsyncControl {
     held: Vec<HeldSave>,
     /// The app quits once nothing is writing or held ([`quit_after_saves`]).
     quit_after_saves: bool,
+    /// Test hook: the next background Save's worker waits for this before it writes, so a test
+    /// can act while that save is surely in flight.
+    #[cfg(test)]
+    hold_next_write: Option<std::sync::mpsc::Receiver<()>>,
 }
 
 /// A Save or Save As held while another save was in flight.
@@ -61,7 +65,15 @@ struct HeldSave {
 impl Default for AsyncControl {
     fn default() -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
-        Self { tx, rx, in_flight: 0, held: Vec::new(), quit_after_saves: false }
+        Self {
+            tx,
+            rx,
+            in_flight: 0,
+            held: Vec::new(),
+            quit_after_saves: false,
+            #[cfg(test)]
+            hold_next_write: None,
+        }
     }
 }
 
@@ -238,6 +250,14 @@ pub(crate) fn wait_for_saves(app: &mut FigApp, ctx: &Context) {
     }
 }
 
+/// Test hook: the next background Save waits to write until the returned sender sends (or drops).
+#[cfg(test)]
+pub(crate) fn hold_next_write(app: &mut FigApp) -> std::sync::mpsc::Sender<()> {
+    let (release, gate) = std::sync::mpsc::channel();
+    app.async_control.hold_next_write = Some(gate);
+    release
+}
+
 /// Test hook: hold a Save of the tab in front as if another save were writing.
 #[cfg(test)]
 pub(crate) fn hold_for_test(app: &mut FigApp) {
@@ -264,7 +284,13 @@ pub(crate) fn spawn_ui_save(app: &mut FigApp) -> Option<bool> {
         Ok(Some(prepared)) => {
             let tx = app.async_control.tx.clone();
             let repaint = app.ui_context.clone();
+            #[cfg(test)]
+            let gate = app.async_control.hold_next_write.take();
             let spawned = std::thread::Builder::new().name("figcraft-save".into()).stack_size(figcraft_render::RENDER_STACK).spawn(move || {
+                #[cfg(test)]
+                if let Some(gate) = gate {
+                    let _ = gate.recv();
+                }
                 let result = figcraft_engine::file_access::confined(roots.as_ref(), || prepared.write().map_err(|e| e.to_string()));
                 let _ = tx.send(DoneSave::Ui(result));
                 if let Some(ctx) = repaint {

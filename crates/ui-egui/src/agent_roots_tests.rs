@@ -267,10 +267,22 @@ fn a_queued_control_save_as_lands_after_a_background_save() {
     let mut time = 0.0;
     let mut app = app_with_file(&ctx, &file, &mut time);
     app.session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    // The background Save stays in flight until released, so the Save As surely meets it.
+    let release = crate::control_async::hold_next_write(&mut app);
     app.save();
     assert!(app.async_control.writing(), "the Save writes in the background");
     app.session.execute("shape.rectangle", &json!({"x": 20, "y": 0, "width": 10, "height": 10})).unwrap();
+    let before = std::fs::read(&file).unwrap();
     let rx = request(&mut app, "engine.execute", json!({"command": "file.saveAs", "params": {"path": file.display().to_string()}}), &roots);
+    for _ in 0..5 {
+        logic(&ctx, &mut app);
+        app.before_input(&ctx);
+        let mut out = ctx.run_ui(RawInput::default(), |ui| app.ui(ui));
+        out.textures_delta.clear();
+    }
+    assert!(rx.try_recv().is_err(), "the Save As waits in the queue while the Save writes");
+    assert_eq!(std::fs::read(&file).unwrap(), before, "nothing was written meanwhile");
+    release.send(()).unwrap();
     let start = std::time::Instant::now();
     let reply = loop {
         assert!(start.elapsed() < std::time::Duration::from_secs(20), "the Save As is answered");
