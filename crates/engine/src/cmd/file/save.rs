@@ -203,15 +203,23 @@ fn wants_data(p: &Value) -> bool {
 /// the active document as an experimental `.fig` copy without changing its native save state.
 /// Without a path the file comes back as base64 `data` for the caller to deliver (#969). Saved
 /// to another file, the document takes that file's name, as its tab does.
-fn save_to(s: &mut Session, path: Option<String>) -> Result<Value> {
+fn save_to(s: &mut Session, path: Option<String>, overwrite: bool) -> Result<Value> {
     if let Some(path) = path.as_deref().filter(|p| ext(p) == "fig") {
         return export_fig(s, &json!({"path": path}));
     }
     let i = crate::branches::file_tab(s);
+    if let Some(path) = &path
+        && s.docs.iter().enumerate().any(|(j, d)| j != i && d.path.as_deref().is_some_and(|p| crate::file_access::same_file(p, path)))
+    {
+        return Err(EngineError::Other(format!("{} is already open in another tab: switch to it, or save under another name", file_stem(path))));
+    }
     let ds = s.docs.get_mut(i).ok_or(EngineError::NoDocument)?;
     // A download (no path) writes over no file.
     if let Some(path) = path.as_deref() {
         refuse_dropping_images(ds, path)?;
+        if !overwrite && ds.path.as_deref().is_some_and(|p| crate::file_access::same_file(p, path)) {
+            refuse_overwriting_changes(ds, path)?;
+        }
     }
     let mut snapshot = FileSnapshot::of(ds);
     if let Some(path) = path.as_deref()
@@ -259,9 +267,12 @@ pub(super) fn mark_saved(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({"saved": true}))
 }
 
+/// Save to an explicit or current native path, retaining the explicit overwrite opt-in and
+/// requesting Save as when no usable native path exists.
 pub(super) fn save(s: &mut Session, p: &Value) -> Result<Value> {
+    let overwrite = p.get("overwrite").and_then(Value::as_bool) == Some(true);
     if let Some(path) = string(p, "path") {
-        return save_to(s, Some(path));
+        return save_to(s, Some(path), overwrite);
     }
     let ds = s.docs.get(crate::branches::file_tab(s)).ok_or(EngineError::NoDocument)?;
     match ds.path.clone() {
@@ -270,12 +281,7 @@ pub(super) fn save(s: &mut Session, p: &Value) -> Result<Value> {
             s.request_ui("dialog.saveAs", json!({}));
             Err(EngineError::Disabled("file.save".into(), "the saved path ends in .fig: choose Save as or pass `path`".into()))
         }
-        Some(path) => {
-            if p.get("overwrite").and_then(Value::as_bool) != Some(true) {
-                refuse_overwriting_changes(ds, &path)?;
-            }
-            save_to(s, Some(path))
-        }
+        Some(path) => save_to(s, Some(path), overwrite),
         None => {
             s.request_ui("dialog.saveAs", json!({}));
             Err(EngineError::Disabled("file.save".into(), "the file has no path yet: pass `path`".into()))
@@ -289,9 +295,9 @@ pub(super) fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
             if ext(&path).is_empty() {
                 path.push_str(".figcraft");
             }
-            save_to(s, Some(path))
+            save_to(s, Some(path), false)
         }
-        None if wants_data(p) => save_to(s, None),
+        None if wants_data(p) => save_to(s, None, false),
         None => {
             s.request_ui("dialog.saveAs", json!({}));
             Err(EngineError::Disabled("file.saveAs".into(), "pass `path`".into()))
