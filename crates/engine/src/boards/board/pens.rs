@@ -105,7 +105,11 @@ pub(super) fn pens_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         let pens = &mut s.prefs.ink_pens;
         match at {
             Some(i) if i < pens.len() => pens[i] = pen,
-            _ if pens.contains(&pen) => {}
+            Some(i) if i > pens.len() => {
+                return Err(bad(CMD, format!("slot {} is empty and slots fill in order: save in slot {}", i + 1, pens.len() + 1)));
+            }
+            Some(_) => pens.push(pen),
+            None if pens.contains(&pen) => {}
             _ if pens.len() >= MAX_PENS => {
                 return Err(bad(CMD, format!("all {MAX_PENS} pens are saved: remove one, or save over one with `save: 1` to `{MAX_PENS}`")));
             }

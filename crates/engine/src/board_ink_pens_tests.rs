@@ -73,6 +73,7 @@ fn bad_requests_are_refused_and_design_files_save_no_pens() {
         json!({"use": 0}),
         json!({"remove": 4}),
         json!({"use": 1.5}),
+        json!({"save": 2}),
         json!({"save": true, "remove": 1}),
         json!({"tool": "marker"}),
         json!({"save": true, "tool": "pencil"}),

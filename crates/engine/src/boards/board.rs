@@ -408,7 +408,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "tool.pens",
             "Saved pens",
-            "{save? (true: keep the Marker's or Highlighter's ink as a pen, in the next free of 3 slots; or a slot, 1–3, to save over), tool? (marker|highlighter: whose ink `save` keeps; default the current tool), use? (1–3: draw with that pen, its tool and ink), remove? (1–3)} → {pens: [{slot, tool, color, weight}], active?}  pens kept with the preferences; omit all to list them",
+            "{save? (true: keep the Marker's or Highlighter's ink as a pen, in the next free of 3 slots; or a slot, 1–3: one in use to save over, or the next free one), tool? (marker|highlighter: whose ink `save` keeps; default the current tool), use? (1–3: draw with that pen, its tool and ink), remove? (1–3)} → {pens: [{slot, tool, color, weight}], active?}  pens kept with the preferences; omit all to list them",
             false,
             pens::pens_cmd
         ),
