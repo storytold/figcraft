@@ -698,6 +698,15 @@ mod guides_key {
 /// `fig.file`); `fig.main` (an instance's pointer at its main) is not among them.
 pub const FIGMA_IDENTITY_KEYS: [&str; 3] = ["fig.guid", "fig.key", "fig.file"];
 
+/// The plugin-data key a REST import leaves on a frame standing in for an instance of a library
+/// component the file doesn't hold: that component's library key (`fig.key` on the main). An
+/// enabled library publishing a component with that key can turn the frame into its instance.
+pub const FIGMA_MAIN_KEY: &str = "fig.mainKey";
+
+/// Next to [`FIGMA_MAIN_KEY`]: the instance's property values (text, boolean, and instance swap ones
+/// naming a component in the file), a JSON object by property name.
+pub const FIGMA_MAIN_PROPS: &str = "fig.mainProps";
+
 impl Node {
     /// Drop the Figma identity of a pasted main from this layer: a copy FigCraft makes is not that
     /// main, and a second layer holding the identity would take later pastes. Keeps `fig.main`.

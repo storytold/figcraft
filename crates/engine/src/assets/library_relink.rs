@@ -1,0 +1,111 @@
+//! Linking imported frames to library components by key (#2442). A REST import makes an instance
+//! of a component the file doesn't hold a frame that keeps the component's library key
+//! ([`FIGMA_MAIN_KEY`]) and its property values ([`FIGMA_MAIN_PROPS`]); the import of the library
+//! file keeps that key on its mains (`fig.key`), and publishing keeps it in the snapshot. Relinking
+//! copies each keyed component an enabled library publishes into the library store and makes the
+//! frames its instances; overrides are found by comparing values, as when a file is opened.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use figcraft_doc::{Document, FIGMA_MAIN_KEY, FIGMA_MAIN_PROPS, NodeId, NodeKind, PublishedLibrary};
+use serde_json::Value;
+
+use crate::Result;
+use crate::components::{MainPaths, inside_instance, rebase_instance_with, sync_instance};
+use crate::library::import;
+
+/// The frames of `doc` (not inside an instance) that wait for a library component: each with the
+/// key of that component.
+fn waiting(doc: &Document) -> Vec<(NodeId, &str)> {
+    doc.nodes()
+        .filter(|n| matches!(n.kind, NodeKind::Frame) && !doc.is_remote(n.id))
+        .filter_map(|n| Some((n.id, n.plugin_data.get(FIGMA_MAIN_KEY)?.as_str())))
+        .filter(|(id, _)| !inside_instance(doc, *id))
+        .collect()
+}
+
+/// How many frames of `doc` still wait for a library component.
+pub fn unlinked(doc: &Document) -> usize {
+    waiting(doc).len()
+}
+
+/// The components of library `lib` by their key.
+fn keyed_components(lib: &PublishedLibrary) -> BTreeMap<&str, NodeId> {
+    let mut out = BTreeMap::new();
+    for n in lib.doc.nodes() {
+        if matches!(n.kind, NodeKind::Component { .. })
+            && let Some(k) = n.plugin_data.get("fig.key")
+        {
+            out.entry(k.as_str()).or_insert(n.id);
+        }
+    }
+    out
+}
+
+/// The property values frame `frame` kept ([`FIGMA_MAIN_PROPS`]) that main `main` defines, named
+/// as `main` names them: the same name, else the one property whose name without its `#id` suffix
+/// is the same.
+fn props_for(doc: &Document, frame: NodeId, main: NodeId) -> BTreeMap<String, Value> {
+    let Some(NodeKind::Component { props: defs, .. }) = doc.node(main).map(|n| &n.kind) else { return BTreeMap::new() };
+    let kept = doc.node(frame).and_then(|n| n.plugin_data.get(FIGMA_MAIN_PROPS)).and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let Some(Value::Object(kept)) = kept else { return BTreeMap::new() };
+    let short = figcraft_format::rest::short_prop_name;
+    kept.into_iter()
+        .filter_map(|(name, v)| {
+            let name = if defs.contains_key(&name) {
+                name
+            } else {
+                let mut same = defs.keys().filter(|d| short(d) == short(&name));
+                match (same.next(), same.next()) {
+                    (Some(d), None) => d.clone(),
+                    _ => return None,
+                }
+            };
+            Some((name, v))
+        })
+        .collect()
+}
+
+/// Make each frame of `doc` waiting for a component `lib` publishes (by key) an instance of it,
+/// copying those components into the library store. Returns how many frames it linked.
+pub fn relink(doc: &mut Document, lib: &PublishedLibrary) -> Result<usize> {
+    let keys = keyed_components(lib);
+    let found: Vec<(NodeId, NodeId)> = waiting(doc).into_iter().filter_map(|(f, k)| Some((f, *keys.get(k)?))).collect();
+    if found.is_empty() {
+        return Ok(0);
+    }
+    let wanted: Vec<NodeId> = found.iter().map(|(_, c)| *c).collect::<BTreeSet<_>>().into_iter().collect();
+    let map = import(doc, lib, &wanted, false)?;
+    let mut linked = BTreeSet::new();
+    for (frame, c) in found {
+        let Some(&main) = map.get(&c) else { continue };
+        let props = props_for(doc, frame, main);
+        let Some(n) = doc.node_mut(frame) else { continue };
+        n.kind = NodeKind::Instance { component: main, props };
+        n.plugin_data.remove(FIGMA_MAIN_KEY);
+        n.plugin_data.remove(FIGMA_MAIN_PROPS);
+        linked.insert(frame);
+    }
+    // Innermost first, so outer instances settle last (as when a file is opened).
+    let mut order: Vec<(usize, NodeId)> = linked.iter().map(|i| (doc.ancestors(*i).len(), *i)).collect();
+    order.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut mains = MainPaths::new();
+    for (_, i) in &order {
+        rebase_instance_with(doc, *i, &mut mains);
+    }
+    // Each new instance shows its main as the library has it, and the instances of this file's
+    // mains holding one follow it.
+    let outer: Vec<NodeId> = linked.iter().copied().filter(|i| !doc.ancestors(*i).iter().any(|a| linked.contains(a))).collect();
+    let holders: BTreeSet<NodeId> =
+        outer.iter().flat_map(|i| doc.ancestors(*i)).filter(|a| doc.node(*a).is_some_and(|n| matches!(n.kind, NodeKind::Component { .. }))).collect();
+    let mut followers: Vec<(usize, NodeId)> = doc
+        .nodes()
+        .filter(|n| matches!(n.kind, NodeKind::Instance { component, .. } if holders.contains(&component)))
+        .map(|n| (doc.ancestors(n.id).len(), n.id))
+        .collect();
+    followers.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for i in outer.iter().copied().chain(followers.into_iter().map(|(_, i)| i)) {
+        sync_instance(doc, i);
+    }
+    Ok(linked.len())
+}

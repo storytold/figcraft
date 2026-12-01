@@ -33,6 +33,8 @@ mod grid_track_tests;
 #[cfg(test)]
 mod import_regression_tests;
 #[cfg(test)]
+mod library_key_tests;
+#[cfg(test)]
 mod pattern_tests;
 pub(crate) mod props;
 pub(crate) mod proto;
@@ -78,6 +80,10 @@ pub(crate) use craft_figma_rest::MAX_WARNINGS;
 /// import report reads the `(×n)` suffix off before it looks the note up in the catalogue, so a
 /// counted note is still translated (`ui-egui`'s `note_text`).
 pub(crate) use craft_figma_rest::Warnings;
+/// Longest component key kept.
+const MAX_KEY: usize = 128;
+/// The note for instances imported as frames that keep their library component's key.
+const KEPT_KEYS: &str = "instances of library components imported as frames keep their component's key, so Link instances to library links them once the library is added";
 /// Most shared style definitions read.
 const MAX_STYLES: usize = 10_000;
 /// Image key used for image fills without an `imageRef`.
@@ -589,6 +595,9 @@ impl<'a> Ctx<'a> {
             }
             if primary && self.keep_identity {
                 self.record_identity(id, rid, ty, j);
+            }
+            if primary && self.fig_sources.is_none() && matches!(ty, "COMPONENT" | "COMPONENT_SET") {
+                self.record_key(id, rid, ty);
             }
         }
         match ty {
@@ -1249,6 +1258,36 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// Keep main `id`'s library key (its entry in the response's `components` or `componentSets`)
+    /// as `fig.key`, so a library published from this file can link the frames other files'
+    /// imports leave for its instances (#2442).
+    fn record_key(&mut self, id: NodeId, rest_id: &str, ty: &str) {
+        let meta = if ty == "COMPONENT" { &self.component_meta } else { &self.set_meta };
+        if let Some(k) = library_key(meta, rest_id).map(str::to_string)
+            && let Some(n) = self.doc.node_mut(id)
+        {
+            n.plugin_data.insert("fig.key".into(), k);
+        }
+    }
+
+    /// An instance imported as `frame` because its main (`main`, a REST id) isn't in the file
+    /// keeps that main's library key ([`figcraft_doc::FIGMA_MAIN_KEY`]) and its property values
+    /// ([`figcraft_doc::FIGMA_MAIN_PROPS`]), so `library.relink` can make it an instance again.
+    /// Whether the response gave the main a key.
+    fn keep_main_key(&mut self, frame: NodeId, main: Option<&str>, j: &Value) -> bool {
+        if self.fig_sources.is_some() {
+            return false;
+        }
+        let Some(key) = main.and_then(|m| library_key(&self.component_meta, m)).map(str::to_string) else { return false };
+        let props = self.instance_props(j);
+        let Some(n) = self.doc.node_mut(frame) else { return false };
+        n.plugin_data.insert(figcraft_doc::FIGMA_MAIN_KEY.into(), key);
+        if !props.is_empty() {
+            n.plugin_data.insert(figcraft_doc::FIGMA_MAIN_PROPS.into(), Value::Object(props.into_iter().collect()).to_string());
+        }
+        true
+    }
+
     /// Point each pattern paint at the layer it tiles ([`props::pattern`]); one whose layer
     /// wasn't imported is dropped.
     fn link_patterns(&mut self) {
@@ -1333,7 +1372,12 @@ impl<'a> Ctx<'a> {
                 None if main.is_some_and(|r| self.capped_mains.contains(r)) => {
                     self.warn("instances whose component was past the layer limit were imported as frames");
                 }
-                None => self.warn("instances of components that aren't in the file were imported as frames"),
+                None => {
+                    self.warn("instances of components that aren't in the file were imported as frames");
+                    if self.keep_main_key(inst, main, j) {
+                        self.warn(KEPT_KEYS);
+                    }
+                }
                 Some(c) if self.doc.is_ancestor(c, inst) => self.warn("instances inside their own main component were imported as frames"),
                 Some(c) => links.push((inst, c, j)),
             }
@@ -1516,7 +1560,7 @@ impl<'a> Ctx<'a> {
 }
 
 /// "Label#12:3" → "Label".
-fn short_prop_name(raw: &str) -> &str {
+pub fn short_prop_name(raw: &str) -> &str {
     match raw.rsplit_once('#') {
         Some((name, id)) if !name.is_empty() && !id.is_empty() && id.chars().all(|c| c.is_ascii_digit() || c == ':') => name,
         _ => raw,
@@ -1616,6 +1660,11 @@ fn bool_of(v: &Value) -> Option<bool> {
         Some("false") => Some(false),
         _ => None,
     })
+}
+
+/// The library key the response's `components` or `componentSets` entry `meta` gives REST id `id`.
+fn library_key<'a>(meta: &BTreeMap<&str, &'a Value>, id: &str) -> Option<&'a str> {
+    meta.get(id).and_then(|m| text(m, "key")).filter(|k| !k.is_empty() && k.len() <= MAX_KEY)
 }
 
 fn description(meta: &BTreeMap<&str, &Value>, j: &Value) -> String {
