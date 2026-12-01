@@ -269,8 +269,9 @@ fn lighter(hex: &str) -> String {
 pub struct Existing {
     /// Collection name → its mode names.
     pub collections: BTreeMap<String, Vec<String>>,
-    /// (collection name, variable name).
-    pub variables: BTreeSet<(String, String)>,
+    /// (collection name, variable name) → the variable's id, so an update names that one variable
+    /// even when another collection has one of the same name.
+    pub variables: BTreeMap<(String, String), String>,
     pub styles: BTreeSet<String>,
 }
 
@@ -294,7 +295,8 @@ impl Existing {
         for v in variables.get("variables").and_then(Value::as_array).into_iter().flatten() {
             let (Some(c), Some(name)) = (v.get("collection").and_then(Value::as_str), v.get("name").and_then(Value::as_str)) else { continue };
             if let Some(cname) = by_id.get(c) {
-                e.variables.insert((cname.clone(), name.to_string()));
+                let id = v.get("id").and_then(Value::as_str).unwrap_or(name);
+                e.variables.insert((cname.clone(), name.to_string()), id.to_string());
             }
         }
         for s in styles.as_array().into_iter().flatten() {
@@ -598,9 +600,9 @@ fn collection(out: &mut Vec<Value>, existing: &Existing, name: &str, modes: &[&s
         }
     }
     for (var, values) in vars {
-        if existing.variables.contains(&(name.to_string(), var.clone())) {
+        if let Some(id) = existing.variables.get(&(name.to_string(), var.clone())) {
             for (m, v) in modes.iter().zip(&values) {
-                out.push(json!({"command": "variable.set", "params": {"variable": var, "mode": m, "value": v.json()}}));
+                out.push(json!({"command": "variable.set", "params": {"variable": id, "mode": m, "value": v.json()}}));
             }
         } else {
             let values: serde_json::Map<String, Value> = modes.iter().map(ToString::to_string).zip(values.iter().map(Val::json)).collect();
@@ -632,22 +634,34 @@ pub fn tool_definition() -> Value {
     })
 }
 
-fn exec(b: &mut dyn figcraft_mcp::Backend, cmd: &str, params: Value) -> Result<Value, String> {
-    b.call("engine.execute", json!({"command": cmd, "params": params}))
+/// Run a command on the file the operation started in (`document`, from `doc.list`), so a tab the
+/// person switches to meanwhile is never written to; a file closed meanwhile fails the call.
+fn exec(b: &mut dyn figcraft_mcp::Backend, document: Option<u64>, cmd: &str, params: Value) -> Result<Value, String> {
+    let mut request = json!({"command": cmd, "params": params});
+    if let Some(d) = document {
+        request["document"] = json!(d);
+    }
+    b.call("engine.execute", request)
+}
+
+/// The id of the file in front, which the whole operation then works in.
+fn front_document(b: &mut dyn figcraft_mcp::Backend) -> Option<u64> {
+    let list = exec(b, None, "doc.list", json!({})).ok()?;
+    list.as_array()?.iter().find(|d| d.get("active").and_then(Value::as_bool) == Some(true))?.get("id")?.as_u64()
 }
 
 /// Whether a page name is the design system page (its number and words, however typed).
 pub fn is_page(name: &str) -> bool {
-    let n = name.to_lowercase();
-    n.starts_with("00") && n.contains("design system")
+    let spaced: String = name.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
+    spaced.split_whitespace().collect::<Vec<_>>().join(" ") == "00 design system"
 }
 
 /// The design system page (id) and the guidelines text layer on it (id, text), if there.
 /// The design system page's id, and its guidelines text layer (id, text), each if there.
 type Found = (Option<u64>, Option<(u64, String)>);
 
-fn find(b: &mut dyn figcraft_mcp::Backend) -> Result<Found, String> {
-    let pages = exec(b, "page.list", json!({}))?;
+fn find(b: &mut dyn figcraft_mcp::Backend, doc: Option<u64>) -> Result<Found, String> {
+    let pages = exec(b, doc, "page.list", json!({}))?;
     let Some(page) = pages
         .as_array()
         .into_iter()
@@ -657,10 +671,10 @@ fn find(b: &mut dyn figcraft_mcp::Backend) -> Result<Found, String> {
     else {
         return Ok((None, None));
     };
-    let found = exec(b, "node.find", json!({"name": GUIDELINES, "root": page, "type": "text"}))?;
+    let found = exec(b, doc, "node.find", json!({"name": GUIDELINES, "root": page, "type": "text"}))?;
     let ids: Vec<u64> = found.get("ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
     for id in ids {
-        let node = exec(b, "node.get", json!({"id": id}))?;
+        let node = exec(b, doc, "node.get", json!({"id": id}))?;
         if let Some(text) = node.get("characters").or_else(|| node.get("text")).and_then(Value::as_str) {
             return Ok((Some(page), Some((id, text.to_string()))));
         }
@@ -678,9 +692,10 @@ pub fn call(b: &mut dyn figcraft_mcp::Backend, args: &Value) -> (String, bool) {
 }
 
 fn run(b: &mut dyn figcraft_mcp::Backend, args: &Value) -> Result<String, String> {
-    let (page, guidelines) = find(b)?;
-    let vars = exec(b, "variable.list", json!({}))?;
-    let styles = exec(b, "style.list", json!({}))?;
+    let doc = front_document(b);
+    let (page, guidelines) = find(b, doc)?;
+    let vars = exec(b, doc, "variable.list", json!({}))?;
+    let styles = exec(b, doc, "style.list", json!({}))?;
     let existing = Existing::from_lists(&vars, &styles);
     let collections: Vec<&String> = existing.collections.keys().collect();
     let Some(fields) = args.get("spec").or_else(|| args.get("brief")).and_then(Value::as_object) else {
@@ -710,31 +725,30 @@ fn run(b: &mut dyn figcraft_mcp::Backend, args: &Value) -> Result<String, String
         }
     }
     let spec: Brief = serde_json::from_value(merged).map_err(|e| format!("the spec has a field with a wrong value: {e}"))?;
-    // The page, first in the file.
-    let page = match page {
-        Some(id) => id,
-        None => exec(b, "page.add", json!({"name": PAGE}))?.get("id").and_then(Value::as_u64).ok_or("page.add gave no id")?,
-    };
-    exec(b, "page.move", json!({"id": page, "index": 0}))?;
-    // Tokens, styles and review settings in one undo step.
-    let steps = spec.steps(&existing);
-    let made = steps.iter().filter(|s| matches!(s["command"].as_str(), Some("variable.create" | "style.create"))).count();
-    exec(b, "command.batch", json!({"label": "Design system", "commands": steps}))?;
-    // The choices tokens can't hold, readable on the page.
+    // The page (first in the file), the tokens, styles and review settings, and the guidelines
+    // text, in one batch: one undo step, and nothing changed when any part fails.
     let text = spec.guidelines();
-    match guidelines {
-        Some((id, _)) => {
-            exec(b, "node.set", json!({"ids": [id], "props": {"characters": text}}))?;
-        }
+    let tokens = spec.steps(&existing);
+    let made = tokens.iter().filter(|s| matches!(s["command"].as_str(), Some("variable.create" | "style.create"))).count();
+    let mut steps = Vec::with_capacity(tokens.len() + 3);
+    let page_ref = match page {
+        Some(id) => json!(id),
         None => {
-            exec(
-                b,
-                "node.create",
-                json!({"type": "text", "parent": page, "name": GUIDELINES, "x": -560, "y": 0, "characters": text, "select": false,
-                       "props": {"width": 480, "textAutoResize": "height", "fontSize": 14, "lineHeight": 22}}),
-            )?;
+            steps.push(json!({"command": "page.add", "params": {"name": PAGE}, "as": "dsPage"}));
+            json!({"$ref": "dsPage"})
         }
-    }
+    };
+    steps.push(json!({"command": "page.move", "params": {"id": page_ref, "index": 0}}));
+    steps.extend(tokens);
+    steps.push(match guidelines {
+        Some((id, _)) => json!({"command": "node.set", "params": {"ids": [id], "props": {"characters": text}}}),
+        None => json!({"command": "node.create", "params": {
+            "type": "text", "parent": page_ref, "name": GUIDELINES, "x": -560, "y": 0, "characters": text, "select": false,
+            "props": {"width": 480, "textAutoResize": "height", "fontSize": 14, "lineHeight": 22}}}),
+    });
+    exec(b, doc, "command.batch", json!({"label": "Design system", "commands": steps}))?;
+    let (page, _) = find(b, doc)?;
+    let page = page.ok_or("the design system page is missing after it was made")?;
     Ok(format!(
         "'{PAGE}' is page {page} (first in the file), with {made} new variables and styles: {PRIMITIVES} (colour ramps 50-900), {THEME} (roles, modes {}), {SIZES} (Space/…, Radius/S|M|L|Full, Border/…, Icon/…); text styles Display, Heading 1-3, Body large, Body, Body small, Caption, Label, Code; shadow styles Shadow/S, M, L; design.audit settings from the spec; and a 'Design guidelines' text. Lay out the foundations and base components on that page next (the 'Design system setup' skill).\n{text}",
         spec.modes.names().join(", ")
@@ -781,7 +795,8 @@ mod tests {
                     existing.collections.insert(p["name"].as_str().unwrap_or_default().to_string(), modes);
                 }
                 Some("variable.create") => {
-                    existing.variables.insert((p["collection"].as_str().unwrap_or_default().into(), p["name"].as_str().unwrap_or_default().into()));
+                    let name: String = p["name"].as_str().unwrap_or_default().into();
+                    existing.variables.insert((p["collection"].as_str().unwrap_or_default().into(), name.clone()), name);
                 }
                 Some("style.create") => {
                     existing.styles.insert(p["name"].as_str().unwrap_or_default().into());
@@ -800,6 +815,25 @@ mod tests {
         let p = b.guidelines();
         assert!(p.contains("Phosphor") && p.contains("Duotone"));
         assert!(p.contains("never emoji"));
+    }
+
+    #[test]
+    fn only_the_design_system_page_itself_counts() {
+        assert!(is_page("00 · Design System") && is_page("00 - design system") && is_page("00_Design_System"));
+        assert!(!is_page("00 · Design System exploration"));
+        assert!(!is_page("Design System"));
+    }
+
+    #[test]
+    fn an_update_names_the_variable_of_its_own_collection() {
+        let vars = json!({
+            "collections": [{"id": "c1", "name": "Other", "modes": [{"name": "Default"}]}, {"id": "c2", "name": SIZES, "modes": [{"name": "Default"}]}],
+            "variables": [{"id": "v1", "collection": "c1", "name": "Radius/S"}, {"id": "v2", "collection": "c2", "name": "Radius/S"}],
+        });
+        let existing = Existing::from_lists(&vars, &json!([]));
+        let steps = Brief::default().steps(&existing);
+        let set = steps.iter().find(|s| s["command"] == "variable.set" && s["params"]["variable"].as_str().is_some_and(|v| v.starts_with('v')));
+        assert_eq!(set.map(|s| s["params"]["variable"].clone()), Some(json!("v2")));
     }
 
     /// The engine as the agent's tools see it, without a window.
@@ -844,6 +878,12 @@ mod tests {
         assert!(vars["collections"].as_array().into_iter().flatten().any(|c| c["name"] == THEME));
         let audit = engine.0.execute("design.audit", &json!({"scope": "page"})).expect("an audit");
         assert_eq!(audit["grid"], json!(8.0), "the spacing step is the review grid");
+
+        // One call is one undo step.
+        let undo_to = engine.0.undo_depth().0;
+        let (_, ok) = call(&mut engine, &json!({"spec": {"iconSet": "Feather"}}));
+        assert!(ok);
+        assert_eq!(engine.0.undo_depth().0, undo_to + 1, "one undo step");
 
         // Again: the same page and guidelines, updated, not copied.
         let (_, ok) = call(&mut engine, &json!({"spec": {"iconSet": "Lucide"}}));

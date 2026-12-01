@@ -179,6 +179,8 @@ fn an_answer_can_be_undone_only_while_nothing_else_changed_after_it() {
     chat.begin_turn(&s);
     node(&mut s, json!({"type": "rectangle", "x": 0, "y": 0, "width": 20, "height": 20})).expect("created");
     node(&mut s, json!({"type": "ellipse", "x": 40, "y": 0, "width": 20, "height": 20})).expect("created");
+    // Both were the agent's calls (the control handler counts them).
+    chat.agent_steps = 2;
     chat.apply(ChatEvent::Done { stopped: false });
     chat.finish_turn(&s);
     let at = chat.entries.iter().position(|e| matches!(e, Entry::Changes { .. })).expect("a changes line after the answer");
@@ -191,6 +193,21 @@ fn an_answer_can_be_undone_only_while_nothing_else_changed_after_it() {
     node(&mut s, json!({"type": "rectangle", "x": 80, "y": 0, "width": 20, "height": 20})).expect("created");
     chat.finish_turn(&s);
     assert!(!chat.can_undo(at));
+}
+
+#[test]
+fn an_answer_mixed_with_the_persons_edits_is_not_offered_for_undo() {
+    let mut s = figcraft_engine::Session::new();
+    let mut chat = Chat::default();
+    chat.begin_turn(&s);
+    node(&mut s, json!({"type": "rectangle", "x": 0, "y": 0, "width": 20, "height": 20})).expect("created");
+    node(&mut s, json!({"type": "ellipse", "x": 40, "y": 0, "width": 20, "height": 20})).expect("created");
+    // One step was the agent's; the other one the person made while it worked.
+    chat.agent_steps = 1;
+    chat.apply(ChatEvent::Done { stopped: false });
+    chat.finish_turn(&s);
+    let at = chat.entries.iter().position(|e| matches!(e, Entry::Changes { .. })).expect("the changes are still listed");
+    assert!(!chat.can_undo(at), "undoing the answer would take the person's edit too");
 }
 
 #[test]

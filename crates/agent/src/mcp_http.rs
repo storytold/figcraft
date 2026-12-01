@@ -122,6 +122,11 @@ fn handle_gated(server: &mut figcraft_mcp::Server, own: &mut Remote, gate: &Gate
     let refuse = |text: String| Some(json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": text}], "isError": true}}));
 
     (gate.sink)(ChatEvent::ToolStart { id: call_id.clone(), name: name.clone(), args: args.clone() });
+    // A call that arrives after Stop runs nothing, FigCraft's own tools included.
+    if gate.cancel.load(Ordering::Relaxed) {
+        (gate.sink)(ChatEvent::ToolEnd { id: call_id, name: name.clone(), ok: false, title: name, text: "Stopped by the user".into() });
+        return refuse("Not run: the user stopped the agent".into());
+    }
     if name == crate::brief::TOOL_NAME {
         let (text, ok) = crate::brief::call(own, &args);
         if ok && (args.get("spec").is_some() || args.get("brief").is_some()) {
@@ -147,10 +152,6 @@ fn handle_gated(server: &mut figcraft_mcp::Server, own: &mut Remote, gate: &Gate
         });
         return Some(json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": text}], "isError": !ok}}));
     }
-    if gate.cancel.load(Ordering::Relaxed) {
-        (gate.sink)(ChatEvent::ToolEnd { id: call_id, name: name.clone(), ok: false, title: name, text: "Stopped by the user".into() });
-        return refuse("Not run: the user stopped the agent".into());
-    }
     if let Some(reason) = crate::session::approval(&name, &args)
         && gate.permission.load(Ordering::Relaxed) == 0
     {
@@ -159,6 +160,11 @@ fn handle_gated(server: &mut figcraft_mcp::Server, own: &mut Remote, gate: &Gate
         if !rx.recv_timeout(Duration::from_secs(600)).unwrap_or(false) {
             (gate.sink)(ChatEvent::ToolEnd { id: call_id, name: name.clone(), ok: false, title: name, text: "Denied by the user".into() });
             return refuse(format!("Not run: the user denied this action ({reason})"));
+        }
+        // Stop may have come while the Allow was waiting.
+        if gate.cancel.load(Ordering::Relaxed) {
+            (gate.sink)(ChatEvent::ToolEnd { id: call_id, name: name.clone(), ok: false, title: name, text: "Stopped by the user".into() });
+            return refuse("Not run: the user stopped the agent".into());
         }
     }
     let answer = server.handle(msg);
@@ -285,22 +291,23 @@ fn same(a: &str, b: &str) -> bool {
 /// Read one request; `Ok(None)` when the peer closed the connection between requests, `Err` with
 /// the status to answer for a request this server will not read.
 fn read_request(reader: &mut impl BufRead) -> Result<Option<Request>, u16> {
-    let mut line = String::new();
-    match reader.read_line(&mut line) {
-        Ok(0) => return Ok(None),
-        Ok(_) => {}
-        Err(_) => return Ok(None),
-    }
+    let line = match read_line_limited(reader, MAX_HEADERS) {
+        Ok(Some(l)) => l,
+        Ok(None) => return Ok(None),
+        Err(LineError::TooLong) => return Err(431),
+        Err(LineError::Io) => return Ok(None),
+    };
     let mut parts = line.split_whitespace();
     let (Some(method), Some(path)) = (parts.next(), parts.next()) else { return Err(400) };
     let (method, path) = (method.to_string(), path.to_string());
     let mut headers = Vec::new();
     let mut size = line.len();
     loop {
-        let mut h = String::new();
-        if reader.read_line(&mut h).map_err(|_| 400u16)? == 0 {
-            return Err(400);
-        }
+        let h = match read_line_limited(reader, MAX_HEADERS.saturating_sub(size)) {
+            Ok(Some(h)) => h,
+            Ok(None) | Err(LineError::Io) => return Err(400),
+            Err(LineError::TooLong) => return Err(431),
+        };
         size += h.len();
         if size > MAX_HEADERS {
             return Err(431);
@@ -329,6 +336,25 @@ fn read_request(reader: &mut impl BufRead) -> Result<Option<Request>, u16> {
     Ok(Some(Request { body, ..req }))
 }
 
+enum LineError {
+    TooLong,
+    Io,
+}
+
+/// One line of at most `limit` bytes, read without keeping more than that; `None` at the end.
+fn read_line_limited(reader: &mut impl BufRead, limit: usize) -> Result<Option<String>, LineError> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    let read = reader.by_ref().take(limit as u64 + 1).read_until(b'\n', &mut bytes).map_err(|_| LineError::Io)?;
+    if read == 0 {
+        return Ok(None);
+    }
+    if bytes.len() > limit {
+        return Err(LineError::TooLong);
+    }
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+}
+
 fn write_response(out: &mut impl Write, r: &Response) -> std::io::Result<()> {
     let reason = match r.status {
         200 => "OK",
@@ -340,6 +366,7 @@ fn write_response(out: &mut impl Write, r: &Response) -> std::io::Result<()> {
         405 => "Method Not Allowed",
         411 => "Length Required",
         413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
         _ => "Error",
     };
     let mut head = format!("HTTP/1.1 {} {reason}\r\nContent-Length: {}\r\n", r.status, r.body.len());
@@ -421,6 +448,13 @@ mod tests {
         let r = read_request(&mut reader).ok().flatten().expect("a request");
         assert_eq!(r.body, b"{}");
         assert!(read_request(&mut reader).is_err(), "a cut-off request is refused, not waited on forever");
+    }
+
+    #[test]
+    fn an_endless_header_is_refused_before_it_is_all_read() {
+        let raw = format!("POST /mcp HTTP/1.1\r\nX-Long: {}", "a".repeat(MAX_HEADERS * 2));
+        let mut reader = BufReader::new(raw.as_bytes());
+        assert_eq!(read_request(&mut reader).err(), Some(431));
     }
 
     #[test]

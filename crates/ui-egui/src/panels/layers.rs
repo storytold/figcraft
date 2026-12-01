@@ -179,6 +179,8 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
     if let Some(title) = match app.ui.left_tab {
         LeftTab::Assets => Some(tr("Assets")),
         LeftTab::Plugins => Some(tr("Plugins")),
+        // Reached only in the browser build, where the tab has no conversation.
+        LeftTab::Agent => Some(tr("Agent")),
         LeftTab::File => None,
     } {
         ui.painter().text(pos2(fx(head.min.x + 16.0), head.min.y + 24.0), align, title, semibold(13.0), t.text);

@@ -1514,6 +1514,24 @@ fn front_only(session: &Session, front: Option<u64>, method: &str, p: &Value) ->
 
 /// Handle one control method (also used by tests and the headless snapshot tool).
 pub fn handle(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Result<Value, String> {
+    // The in-app agent's calls on the file its turn works in count their undo steps, so the
+    // panel can tell its steps from the person's (Undo answer takes back only the agent's).
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let ours = app.chat.running && p.get("agent").and_then(Value::as_str) == Some(figcraft_agent::AGENT_NAME);
+        let depth = |app: &FigApp| app.session.ds().ok().filter(|d| Some(d.uid) == app.chat.document).map(|_| app.session.undo_depth().0);
+        let before = if ours { depth(app) } else { None };
+        let r = handle_method(app, ctx, method, p);
+        if let (Some(before), Some(after)) = (before, depth(app)) {
+            app.chat.agent_steps += after as i64 - before as i64;
+        }
+        r
+    }
+    #[cfg(target_arch = "wasm32")]
+    handle_method(app, ctx, method, p)
+}
+
+fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Result<Value, String> {
     if !DOCUMENT_METHODS.contains(&method) {
         front_only(&app.session, app.session.ds().ok().map(|d| d.uid), method, p)?;
     }

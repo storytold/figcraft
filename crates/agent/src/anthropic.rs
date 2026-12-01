@@ -1,14 +1,13 @@
 //! The Anthropic Messages dialect.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use serde_json::{Value, json};
 
 use crate::config::Provider;
 use crate::http::{Http, read_error};
 use crate::neutral::{Block, Message, Role};
-use crate::sse::Sse;
 use crate::{Invocation, Step};
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -109,14 +108,12 @@ pub fn stream(
     if reply.status >= 400 {
         return Err(read_error(reply.status, reply.body));
     }
-    let mut sse = Sse::new(reply.body);
+    let events = crate::sse::spawn_events(reply.body);
     let mut step = Step::default();
-    // Blocks being built, by index: (id, name, arguments JSON text).
-    let mut pending: BTreeMap<u64, (String, String, String)> = BTreeMap::new();
-    while let Some(event) = sse.next_event()? {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("stopped".to_string());
-        }
+    let mut pending: BTreeMap<u64, Pending> = BTreeMap::new();
+    // `message_stop` ends a whole answer; a stream that ends before it was cut off.
+    let mut stopped = false;
+    while let Some(event) = crate::sse::next(&events, cancel)? {
         if event.data.trim().is_empty() {
             continue;
         }
@@ -125,6 +122,10 @@ pub fn stream(
             Err(_) => continue,
         };
         match event.name.as_str() {
+            "message_stop" => {
+                stopped = true;
+                break;
+            }
             "message_start" => {
                 if let Some(u) = v.get("message").and_then(|m| m.get("usage")) {
                     step.usage.input = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(step.usage.input);
@@ -138,9 +139,10 @@ pub fn stream(
                     Some("tool_use") => {
                         let id = block.get("id").and_then(Value::as_str).unwrap_or("").to_string();
                         let name = block.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-                        // A non-streamed endpoint may already have given the input.
-                        let raw = block.get("input").filter(|i| !i.is_null()).map(|i| i.to_string()).unwrap_or_default();
-                        pending.insert(index, (id, name, raw));
+                        // The start carries `input: {}` as a placeholder before the streamed
+                        // fragments; it is the input only when no fragment follows.
+                        let initial = block.get("input").filter(|i| !i.is_null()).map(|i| i.to_string()).unwrap_or_default();
+                        pending.insert(index, Pending { id, name, initial, streamed: String::new() });
                     }
                     Some("text") => {
                         if let Some(t) = block.get("text").and_then(Value::as_str)
@@ -167,7 +169,7 @@ pub fn stream(
                         if let Some(partial) = delta.get("partial_json").and_then(Value::as_str)
                             && let Some(entry) = pending.get_mut(&index)
                         {
-                            entry.2.push_str(partial);
+                            entry.streamed.push_str(partial);
                         }
                     }
                     _ => {}
@@ -189,15 +191,35 @@ pub fn stream(
             _ => {}
         }
     }
-    for (i, (id, name, raw)) in pending {
-        if name.is_empty() {
-            continue;
+    if !stopped {
+        return Err(crate::openai::INTERRUPTED.to_string());
+    }
+    for (i, p) in pending {
+        if let Some(call) = p.into_call(i) {
+            step.calls.push(call);
         }
-        let id = if id.is_empty() { format!("toolu_{i}") } else { id };
-        let args = if raw.trim().is_empty() { json!({}) } else { serde_json::from_str(&raw).unwrap_or(Value::Null) };
-        step.calls.push(Invocation { id, name, args, args_raw: raw });
     }
     Ok(step)
+}
+
+/// A tool call being built: the input its start gave, and the fragments streamed after it.
+struct Pending {
+    id: String,
+    name: String,
+    initial: String,
+    streamed: String,
+}
+
+impl Pending {
+    fn into_call(self, index: u64) -> Option<Invocation> {
+        if self.name.is_empty() {
+            return None;
+        }
+        let id = if self.id.is_empty() { format!("toolu_{index}") } else { self.id };
+        let raw = if self.streamed.trim().is_empty() { self.initial } else { self.streamed };
+        let args = if raw.trim().is_empty() { json!({}) } else { serde_json::from_str(&raw).unwrap_or(Value::Null) };
+        Some(Invocation { id, name: self.name, args, args_raw: raw })
+    }
 }
 
 #[cfg(test)]
@@ -248,6 +270,19 @@ mod tests {
         let wire = body["messages"].as_array().cloned().unwrap_or_default();
         assert_eq!(wire.len(), 1, "Anthropic requires alternating roles");
         assert_eq!(wire[0]["content"].as_array().map(Vec::len), Some(2));
+    }
+
+    fn call(initial: &str, fragments: &[&str]) -> Option<Invocation> {
+        let streamed = fragments.concat();
+        Pending { id: "toolu_1".into(), name: "load_skill".into(), initial: initial.into(), streamed }.into_call(0)
+    }
+
+    #[test]
+    fn streamed_arguments_replace_the_placeholder_input() {
+        let c = call("{}", &["{\"name\":", "\"Design review\"}"]).expect("a call");
+        assert_eq!(c.args["name"], "Design review");
+        let none = call("{}", &[]).expect("a call");
+        assert_eq!(none.args, json!({}), "no fragments: the start's input is the input");
     }
 
     #[test]

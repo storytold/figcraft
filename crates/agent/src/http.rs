@@ -13,7 +13,7 @@ pub struct Http {
 /// A response whose body is still being read (the SSE stream of a model answer).
 pub struct Reply {
     pub status: u16,
-    pub body: Box<dyn BufRead>,
+    pub body: Box<dyn BufRead + Send>,
 }
 
 impl Http {
@@ -91,7 +91,7 @@ pub fn status_message(status: u16, body: &str) -> String {
 }
 
 /// The whole body of a failed reply, for its message.
-pub fn read_error(status: u16, body: Box<dyn BufRead>) -> String {
+pub fn read_error(status: u16, body: Box<dyn BufRead + Send>) -> String {
     use std::io::Read as _;
     let mut text = String::new();
     let _ = body.take(64 * 1024).read_to_string(&mut text);

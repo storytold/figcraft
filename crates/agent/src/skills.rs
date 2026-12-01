@@ -101,6 +101,13 @@ pub fn save(dir: &Path, name: &str, description: &str, body: &str, old: Option<&
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
     let path = dir.join(format!("{}.md", slug(name)));
+    // Two names can share a file name ("Brand voice", "Brand-voice"): never overwrite another skill.
+    if old != Some(path.as_path())
+        && let Ok(text) = std::fs::read_to_string(&path)
+        && parse(&text).is_some_and(|(other, _, _)| !other.eq_ignore_ascii_case(name))
+    {
+        return Err(format!("another skill is saved as {}; give this one a different name", path.display()));
+    }
     std::fs::write(&path, to_text(name, description, body)).map_err(|e| format!("can't write {}: {e}", path.display()))?;
     if let Some(old) = old
         && old != path
@@ -257,6 +264,18 @@ mod tests {
         assert!(!landing[0].builtin);
         assert_eq!(landing[0].body, "Our rules");
         assert!(skills.iter().any(|s| s.builtin), "the other built-in skills stay");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_skill_never_overwrites_another_with_the_same_file_name() {
+        let dir = std::env::temp_dir().join(format!("figcraft-skills-clash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = save(&dir, "Brand voice", "", "One", None).expect("saved");
+        assert!(save(&dir, "Brand-voice", "", "Two", None).is_err(), "a different skill, the same file");
+        save(&dir, "brand voice", "", "Edited", None).expect("the same skill saves again");
+        save(&dir, "Brand voice", "", "Again", Some(&first)).expect("editing it in place");
+        assert!(load(Some(&dir)).iter().any(|s| s.body == "Again"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

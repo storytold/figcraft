@@ -159,15 +159,17 @@ pub fn command(turn: &Turn<'_>, files: &[PathBuf]) -> Command {
         }
         ApiKind::Codex => {
             cmd.env(TOKEN_ENV, turn.mcp_token);
+            // `exec`'s own options come before `resume`: that subcommand doesn't take them, and a
+            // resumed turn must keep the read-only sandbox.
             cmd.arg("exec");
-            if let Some(s) = turn.session {
-                cmd.args(["resume", s]);
-            }
             cmd.args(["--json", "--skip-git-repo-check", "--sandbox", "read-only"]);
             cmd.arg("-c").arg(format!("mcp_servers.figcraft.url={}", toml_string(turn.mcp_url)));
             cmd.arg("-c").arg(format!("mcp_servers.figcraft.bearer_token_env_var={}", toml_string(TOKEN_ENV)));
             if !turn.model.trim().is_empty() {
                 cmd.arg("--model").arg(turn.model.trim());
+            }
+            if let Some(s) = turn.session {
+                cmd.args(["resume", s]);
             }
             for f in files {
                 cmd.arg("--image").arg(f);
@@ -219,15 +221,28 @@ pub fn stdin_message(turn: &Turn<'_>) -> String {
     json!({"type": "user", "message": {"role": "user", "content": content}}).to_string()
 }
 
-/// Write the attached images where the program can read them; their paths, in order.
-fn write_images(turn: &Turn<'_>) -> Result<Vec<PathBuf>, String> {
+/// A folder of copies made for one run, removed when it is dropped (after the program has exited).
+struct Staged(Option<PathBuf>);
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Write the attached images where the program can read them, in a folder of this run's own that
+/// goes away with `staged`; their paths, in order.
+fn write_images(turn: &Turn<'_>, staged: &mut Staged) -> Result<Vec<PathBuf>, String> {
     if turn.images.is_empty() || turn.kind == ApiKind::ClaudeCode {
         return Ok(Vec::new());
     }
     use base64::Engine as _;
-    let dir = turn.workdir.join("attachments");
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let dir = turn.workdir.join("attachments").join(format!("{stamp}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    staged.0 = Some(dir.clone());
     let mut out = Vec::new();
     for (n, i) in turn.images.iter().enumerate() {
         let ext = match i.mime.as_str() {
@@ -237,7 +252,7 @@ fn write_images(turn: &Turn<'_>) -> Result<Vec<PathBuf>, String> {
             _ => "png",
         };
         let bytes = base64::engine::general_purpose::STANDARD.decode(i.data.as_bytes()).map_err(|e| format!("an attached image is damaged: {e}"))?;
-        let path = dir.join(format!("{stamp}-{n}.{ext}"));
+        let path = dir.join(format!("{n}.{ext}"));
         std::fs::write(&path, bytes).map_err(|e| format!("can't write {}: {e}", path.display()))?;
         out.push(path);
     }
@@ -396,7 +411,9 @@ pub fn run(turn: &Turn<'_>, on_text: &mut dyn FnMut(&str), cancel: &Arc<AtomicBo
     let mut outcome = Outcome { session: turn.session.map(str::to_string), usage: Usage::default(), stopped: false, error: None };
     let _ = std::fs::create_dir_all(turn.workdir);
     let name = turn.kind.label();
-    let files = match write_images(turn) {
+    // Declared before the child, so the copies outlive it: removed after it has exited.
+    let mut staged = Staged(None);
+    let files = match write_images(turn, &mut staged) {
         Ok(f) => f,
         Err(e) => {
             outcome.error = Some(e);
@@ -467,7 +484,20 @@ pub fn run(turn: &Turn<'_>, on_text: &mut dyn FnMut(&str), cancel: &Arc<AtomicBo
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    let status = child.wait();
+    // The program closed its output but may still be running: Stop keeps working until it exits.
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            outcome.stopped = true;
+            return outcome;
+        }
+        match child.try_wait() {
+            Ok(Some(s)) => break Ok(s),
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => break Err(e),
+        }
+    };
     let stderr = erx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
     if !failed.is_empty() {
         outcome.error = Some(format!("{name}: {}", failed.join("; ")));
@@ -582,6 +612,28 @@ mod tests {
         assert_eq!(at("--resume").as_deref(), Some("s-1"));
         assert_eq!(at("--").as_deref(), Some("--dangerous-looking prompt"), "the prompt is never read as a flag");
         assert!(!args.iter().any(|a| a == "--model"), "the default model");
+    }
+
+    #[test]
+    fn a_resumed_codex_turn_keeps_the_read_only_sandbox() {
+        let dir = std::env::temp_dir();
+        let turn = Turn {
+            kind: ApiKind::Codex,
+            program: Path::new("codex"),
+            model: "",
+            session: Some("th-1"),
+            prompt: "again",
+            system: "rules",
+            mcp_url: "http://127.0.0.1:1/mcp",
+            mcp_token: "t",
+            workdir: &dir,
+            images: &[],
+        };
+        let args: Vec<String> = command(&turn, &[]).get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let at = |a: &str| args.iter().position(|x| x == a);
+        let resume = at("resume").expect("resumes");
+        assert!(at("--sandbox").is_some_and(|i| i < resume && args[i + 1] == "read-only"), "{args:?}");
+        assert!(at("--json").is_some_and(|i| i < resume));
     }
 
     #[test]

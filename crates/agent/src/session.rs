@@ -168,6 +168,10 @@ impl Agent {
         self.did_edit = false;
         self.reviewed = false;
         self.trim();
+        if self.messages.last().map(message_chars).unwrap_or(0) > self.budget() {
+            self.messages.pop();
+            return Err("this request is too large for the model's context window; attach fewer or smaller images, or shorten it".into());
+        }
 
         for _step in 0..MAX_STEPS {
             if cancel.load(Ordering::Relaxed) {
@@ -182,12 +186,17 @@ impl Agent {
                 }
                 Err(e) => return Err(e),
             };
-            if !step.text.trim().is_empty() {
-                // The panel already has the streamed text; nothing more to add here.
-            }
             let mut blocks = Vec::new();
             if !step.text.is_empty() {
                 blocks.push(Block::Text(step.text.clone()));
+            }
+            // An answer cut off at the output limit may end inside a tool call's arguments: keep
+            // its text, run none of its calls, and say so.
+            if matches!(step.stop.as_str(), "length" | "max_tokens") {
+                if !blocks.is_empty() {
+                    self.messages.push(Message { role: Role::Assistant, blocks });
+                }
+                return Err("the answer hit the model's output limit before it finished; ask the agent to continue".into());
             }
             for call in &step.calls {
                 blocks.push(Block::ToolCall { id: call.id.clone(), name: call.name.clone(), args: call.args.clone() });
@@ -208,15 +217,28 @@ impl Agent {
                 return Ok(());
             }
             let mut results = Vec::new();
+            let mut stopped = false;
             for call in step.calls {
-                if cancel.load(Ordering::Relaxed) {
-                    out(ChatEvent::Done { stopped: true });
-                    return Ok(());
+                // Every call gets a result, run or not: a call without one fails the next request.
+                if stopped || cancel.load(Ordering::Relaxed) {
+                    stopped = true;
+                    results.push(Block::ToolResult {
+                        id: call.id,
+                        name: call.name,
+                        ok: false,
+                        text: "Not run: the user stopped the agent".into(),
+                        images: vec![],
+                    });
+                    continue;
                 }
                 let outcome = self.run_tool(call, out, cancel);
                 results.push(outcome);
             }
             self.messages.push(Message { role: Role::User, blocks: results });
+            if stopped {
+                out(ChatEvent::Done { stopped: true });
+                return Ok(());
+            }
             self.trim();
         }
         out(ChatEvent::Done { stopped: false });
@@ -318,12 +340,21 @@ impl Agent {
         let mut on_text = |t: &str| {
             out(ChatEvent::Text(t.to_string()));
         };
+        // A model that reads no images gets none, also from earlier in the conversation (a chat
+        // begun on another connection); the saved conversation keeps them.
+        let filtered;
+        let messages: &[Message] = if self.provider.vision {
+            &self.messages
+        } else {
+            filtered = without_images(&self.messages);
+            &filtered
+        };
         let result = match self.provider.kind {
             ApiKind::OpenAiCompletions => {
-                crate::openai::stream(&self.http, &self.provider, &self.system, &self.messages, &self.tools, &self.session, &mut on_text, cancel)
+                crate::openai::stream(&self.http, &self.provider, &self.system, messages, &self.tools, &self.session, &mut on_text, cancel)
             }
             ApiKind::AnthropicMessages => {
-                crate::anthropic::stream(&self.http, &self.provider, &self.system, &self.messages, &self.tools, &self.session, &mut on_text, cancel)
+                crate::anthropic::stream(&self.http, &self.provider, &self.system, messages, &self.tools, &self.session, &mut on_text, cancel)
             }
             ApiKind::ClaudeCode | ApiKind::Codex | ApiKind::OpenCode => Err("a command-line agent runs its own loop".to_string()),
         };
@@ -474,29 +505,68 @@ impl Agent {
     /// Shorten the oldest tool output when the conversation grows past what the model's context
     /// window takes, so a long session keeps its shape without resending megabytes.
     fn trim(&mut self) {
-        let budget = (self.provider.context_window as usize).saturating_mul(CHARS_PER_TOKEN).saturating_sub(24_000).clamp(60_000, 800_000);
+        let budget = self.budget();
         trim_messages(&mut self.messages, budget);
+    }
+
+    /// Characters of conversation the model's context window takes, with room for the answer.
+    fn budget(&self) -> usize {
+        (self.provider.context_window as usize).saturating_mul(CHARS_PER_TOKEN).saturating_sub(24_000).clamp(60_000, 800_000)
     }
 }
 
-/// Shorten the oldest tool output until the conversation fits `budget`, keeping the last eight
-/// messages whole: the recent steps are what the model is working from.
-fn trim_messages(messages: &mut [Message], budget: usize) {
-    let mut total: usize = messages.iter().map(message_chars).sum();
-    let mut i = 0;
-    while total > budget && i + 8 < messages.len() {
-        let before = message_chars(&messages[i]);
-        for block in &mut messages[i].blocks {
-            if let Block::ToolResult { text, images, .. } = block
-                && text.len() > 200
-            {
-                *text = "[older tool output left out]".to_string();
-                images.clear();
+/// The conversation without its images, for a model that reads none; each left-out image is named
+/// so the model knows something was there.
+fn without_images(messages: &[Message]) -> Vec<Message> {
+    messages
+        .iter()
+        .map(|m| {
+            let mut blocks = Vec::with_capacity(m.blocks.len());
+            for b in &m.blocks {
+                match b {
+                    Block::Image(_) => blocks.push(Block::Text("[an image left out: this model does not read images]".into())),
+                    Block::ToolResult { id, name, ok, text, images } if !images.is_empty() => blocks.push(Block::ToolResult {
+                        id: id.clone(),
+                        name: name.clone(),
+                        ok: *ok,
+                        text: format!("{text}\n[{} image(s) left out: this model does not read images]", images.len()),
+                        images: vec![],
+                    }),
+                    other => blocks.push(other.clone()),
+                }
             }
+            Message { role: m.role, blocks }
+        })
+        .collect()
+}
+
+/// Shorten the oldest messages until the conversation fits `budget`, keeping the last eight
+/// messages whole: the recent steps are what the model is working from. First old tool output and
+/// images go, then long old text; messages stay, so every tool call keeps its result.
+fn trim_messages(messages: &mut [Message], budget: usize) {
+    let keep = messages.len().saturating_sub(8);
+    let mut total: usize = messages.iter().map(message_chars).sum();
+    for pass in 0..2 {
+        let mut i = 0;
+        while total > budget && i < keep {
+            let before = message_chars(&messages[i]);
+            for block in &mut messages[i].blocks {
+                match block {
+                    Block::ToolResult { text, images, .. } if pass == 0 => {
+                        if text.len() > 200 {
+                            *text = "[older tool output left out]".to_string();
+                        }
+                        images.clear();
+                    }
+                    Block::Image(_) if pass == 0 => *block = Block::Text("[older image left out]".into()),
+                    Block::Text(t) if pass == 1 && t.len() > 2_000 => *t = "[older message shortened]".to_string(),
+                    _ => {}
+                }
+            }
+            let after = message_chars(&messages[i]);
+            total = total.saturating_sub(before.saturating_sub(after));
+            i += 1;
         }
-        let after = message_chars(&messages[i]);
-        total = total.saturating_sub(before.saturating_sub(after));
-        i += 1;
     }
 }
 
@@ -592,10 +662,23 @@ pub fn approval(tool: &str, args: &Value) -> Option<String> {
         "component_mappings" => Some("reads a code project".into()),
         "run_command" => {
             let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
-            command_reason(cmd)
+            command_reason(cmd).or_else(|| if cmd == "command.batch" { batch_reason(args.get("params"), 0) } else { None })
         }
+        "batch" => batch_reason(Some(args), 0),
         _ => None,
     }
+}
+
+/// The first reason a step of a batch needs the person's Allow, nested batches included.
+fn batch_reason(params: Option<&Value>, depth: usize) -> Option<String> {
+    // Deeper than the engine accepts: refuse to guess, ask.
+    if depth > 16 {
+        return Some("runs deeply nested commands".into());
+    }
+    params?.get("commands")?.as_array()?.iter().find_map(|step| {
+        let cmd = step.get("command").and_then(Value::as_str).unwrap_or("");
+        command_reason(cmd).or_else(|| if cmd == "command.batch" { batch_reason(step.get("params"), depth + 1) } else { None })
+    })
 }
 
 fn command_reason(cmd: &str) -> Option<String> {
@@ -695,6 +778,45 @@ mod tests {
             assert!(approval("run_command", &json!({"command": cmd})).is_none(), "{cmd}");
         }
         assert!(approval("design_system", &json!({"spec": {}})).is_none());
+    }
+
+    #[test]
+    fn a_file_command_inside_a_batch_still_asks() {
+        let nested = json!({"commands": [{"command": "node.set"}, {"command": "command.batch", "params": {"commands": [{"command": "file.save"}]}}]});
+        assert!(approval("batch", &nested).is_some());
+        assert!(approval("run_command", &json!({"command": "command.batch", "params": nested})).is_some());
+        assert!(approval("batch", &json!({"commands": [{"command": "node.set"}]})).is_none());
+    }
+
+    #[test]
+    fn old_images_go_even_beside_short_text() {
+        let image = crate::neutral::Image { mime: "image/png".into(), data: "A".repeat(5_000) };
+        let mut messages: Vec<Message> = (0..30)
+            .map(|_| Message {
+                role: Role::User,
+                blocks: vec![Block::ToolResult {
+                    id: "t".into(),
+                    name: "screenshot".into(),
+                    ok: true,
+                    text: "ok".into(),
+                    images: vec![image.clone()],
+                }],
+            })
+            .collect();
+        trim_messages(&mut messages, 60_000);
+        let total: usize = messages.iter().map(message_chars).sum();
+        assert!(total <= 60_000, "fits the budget: {total}");
+    }
+
+    #[test]
+    fn a_text_only_model_gets_no_image_from_earlier_in_the_chat() {
+        let messages = vec![Message {
+            role: Role::User,
+            blocks: vec![Block::Text("look".into()), Block::Image(crate::neutral::Image { mime: "image/png".into(), data: "AAAA".into() })],
+        }];
+        let sent = without_images(&messages);
+        assert!(!sent[0].blocks.iter().any(|b| matches!(b, Block::Image(_))));
+        assert!(matches!(messages[0].blocks[1], Block::Image(_)), "the conversation itself keeps it");
     }
 
     #[test]

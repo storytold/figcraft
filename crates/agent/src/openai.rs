@@ -2,15 +2,17 @@
 //! OpenRouter, DeepSeek, Ollama, LM Studio and custom endpoints).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use serde_json::{Value, json};
 
 use crate::config::Provider;
 use crate::http::{Http, read_error};
 use crate::neutral::{Block, Message, Role};
-use crate::sse::Sse;
 use crate::{Invocation, Step, Usage};
+
+/// What a stream that ended before the answer did is reported as.
+pub const INTERRUPTED: &str = "the connection closed before the answer finished; ask the agent to continue";
 
 /// The request body for one step of the conversation.
 pub fn payload(provider: &Provider, system: &str, messages: &[Message], tools: &[Value]) -> Value {
@@ -116,20 +118,21 @@ pub fn stream(
     if reply.status >= 400 {
         return Err(read_error(reply.status, reply.body));
     }
-    let mut sse = Sse::new(reply.body);
+    let events = crate::sse::spawn_events(reply.body);
     let mut step = Step::default();
+    // Whether the endpoint said the answer is over (`finish_reason` or `[DONE]`); a stream that
+    // just ends without it was cut off.
+    let mut finished = false;
     // Tool calls arrive split across chunks: keyed by their `index`, their name once, their
     // arguments as JSON text joined together.
     let mut calls: BTreeMap<u64, (String, String, String)> = BTreeMap::new();
-    while let Some(event) = sse.next_event()? {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("stopped".to_string());
-        }
+    while let Some(event) = crate::sse::next(&events, cancel)? {
         let data = event.data.trim();
         if data.is_empty() {
             continue;
         }
         if data == "[DONE]" {
+            finished = true;
             break;
         }
         let v: Value = match serde_json::from_str(data) {
@@ -184,7 +187,11 @@ pub fn stream(
         }
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
             step.stop = reason.to_string();
+            finished = true;
         }
+    }
+    if !finished {
+        return Err(INTERRUPTED.to_string());
     }
     for (i, (id, name, raw)) in calls {
         if name.is_empty() {
