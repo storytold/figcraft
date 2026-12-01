@@ -777,6 +777,10 @@ impl Services for Desktop {
             let _ = c.set_image(arboard::ImageData { width: w as usize, height: h as usize, bytes: std::borrow::Cow::Borrowed(rgba) });
         }
     }
+    fn can_copy_image(&self) -> bool {
+        // No system clipboard on Android to put a picture on.
+        cfg!(not(target_os = "android"))
+    }
     fn clipboard_get_image(&mut self) -> Option<(u32, u32, Vec<u8>)> {
         #[cfg(target_os = "android")]
         {

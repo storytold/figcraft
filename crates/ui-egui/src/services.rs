@@ -63,6 +63,10 @@ pub trait Services {
         None
     }
     fn clipboard_set_png(&mut self, _w: u32, _h: u32, _rgba: &[u8]) {}
+    /// Whether [`clipboard_set_png`](Self::clipboard_set_png) reaches a clipboard on this platform.
+    fn can_copy_image(&self) -> bool {
+        true
+    }
     /// An image on the system clipboard as (width, height, straight RGBA).
     fn clipboard_get_image(&mut self) -> Option<(u32, u32, Vec<u8>)> {
         None
