@@ -150,11 +150,14 @@ pub struct LibraryLink {
     /// The library's id (its manifest's).
     pub id: String,
     pub name: String,
-    /// Where the library file is.
+    /// Where the library file is. Saved from the folder of the document that links it
+    /// ('/'-separated) when there is such a path, so the file carries no absolute path and the
+    /// link survives moving or cloning the folder that holds both; absolute while the document is
+    /// open.
     pub path: String,
-    /// Where the library file is from the folder of the document that links it ('/'-separated;
-    /// written on save): followed first when the document is opened, so the link survives moving
-    /// or cloning the folder that holds both. Empty for server links and older files.
+    /// Where the library file is from the document's folder, written by files saved from #2132 to
+    /// #2794 next to an absolute `path`: followed first when such a file is opened. No longer
+    /// written; empty for server links and other files.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub relative: String,
     /// The library version this document last saw (when it was added or its updates accepted).
