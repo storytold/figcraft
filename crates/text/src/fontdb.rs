@@ -92,6 +92,11 @@ pub struct Face {
     pub italic: bool,
     pub bytes: FontBytes,
     pub index: u32,
+    /// 0 for a built-in or installed face; else the order it was loaded in with `text.loadFont`
+    /// ([`FontDb::add_loaded`]). A loaded face wins over any other of its family and style, the
+    /// latest load over earlier ones, and an installed face over a built-in one (#2092,
+    /// [`Face::precedence`]).
+    pub loaded: u32,
     pub upem: f64,
     /// Ascent and descent in font units, both positive.
     pub ascent: f64,
@@ -207,6 +212,7 @@ impl Face {
             family,
             style,
             index,
+            loaded: 0,
             upem,
             ascent,
             descent,
@@ -235,6 +241,14 @@ impl Face {
     }
 
     /// Whether the face's GSUB table has feature `tag` (e.g. `b"smcp"`).
+    /// How this face ranks against others of its family and style, higher first: a loaded face
+    /// (the latest load first), then an installed one, then a built-in one (the only faces with
+    /// static bytes), so a document drawn with an installed or loaded version of a built-in family
+    /// measures with that version.
+    fn precedence(&self) -> (u32, bool) {
+        (self.loaded, !matches!(self.bytes, FontBytes::Static(_)))
+    }
+
     pub fn has_feature(&self, tag: &[u8; 4]) -> bool {
         self.gsub_features.binary_search(tag).is_ok()
     }
@@ -544,10 +558,13 @@ fn names(f: &skrifa::FontRef) -> (Option<String>, Option<String>) {
     (family, style)
 }
 
-/// Families tried, in order, for characters a text's own font lacks. The symbol fonts come last:
-/// Apple Symbols (macOS), Segoe UI Symbol (Windows) and the Noto symbol and math fonts (Linux), for
-/// signs such as ⌖ and ⤒ that no text face has.
-const FALLBACK_FAMILIES: [&str; 29] = [
+/// Families tried, in order, for characters a text's own font lacks. Every script face craft-fonts
+/// can embed (Noto Sans Arabic, Thai, Hebrew, Devanagari, Georgian) is here after the Latin faces,
+/// so a web build that embeds one (`FIGCRAFT_EMBED_SCRIPTS`, #1902) draws that script in an Inter
+/// document: the browser has no other fonts. The symbol fonts come last: Apple Symbols (macOS),
+/// Segoe UI Symbol (Windows) and the Noto symbol and math fonts (Linux), for signs such as ⌖ and ⤒
+/// that no text face has.
+const FALLBACK_FAMILIES: [&str; 33] = [
     "Inter",
     "Helvetica Neue",
     "Arial",
@@ -555,6 +572,7 @@ const FALLBACK_FAMILIES: [&str; 29] = [
     "DejaVu Sans",
     "Noto Sans",
     "BIZ UDPGothic",
+    "Noto Sans JP",
     "Hiragino Sans",
     "PingFang SC",
     "Hiragino Sans GB",
@@ -571,6 +589,9 @@ const FALLBACK_FAMILIES: [&str; 29] = [
     "Leelawadee UI",
     "Thonburi",
     "Tahoma",
+    "Noto Sans Hebrew",
+    "Noto Sans Devanagari",
+    "Noto Sans Georgian",
     "Apple Symbols",
     "Segoe UI Symbol",
     "Noto Sans Symbols",
@@ -614,6 +635,8 @@ pub struct FontDb {
     loaded_files: std::collections::BTreeSet<(std::path::PathBuf, u32)>,
     /// Font files added as bytes (hash and length → families), so loading one again adds nothing.
     loaded_bytes: std::collections::HashMap<(u64, usize), Vec<String>>,
+    /// Loads so far ([`Face::loaded`]).
+    load_seq: u32,
     system_scanned: bool,
     /// Browser fonts text asked for and not yet taken by the browser layer.
     wanted: Vec<usize>,
@@ -640,6 +663,9 @@ struct FallbackLists {
 
 /// The most styles whose fallback faces are kept (a file naming more starts the list again).
 const MAX_FALLBACK_STYLES: usize = 64;
+/// Most faces loaded from one font collection given as bytes (the largest real collections,
+/// the CJK ones, hold a few dozen).
+const MAX_COLLECTION_FACES: u32 = 64;
 
 /// [`FontDb::key`]'s and [`FontDb::resolve`]'s answers for the families known in one generation.
 #[derive(Default)]
@@ -683,10 +709,11 @@ pub fn db() -> &'static RwLock<FontDb> {
     raw_db()
 }
 
+/// Initialize and return the shared database, loading valid embedded faces exactly once.
 fn raw_db() -> &'static RwLock<FontDb> {
     DB.get_or_init(|| {
         let mut db = FontDb::default();
-        for f in CRAFT_FONTS {
+        for f in CRAFT_FONTS.iter() {
             if let Some(face) = Face::from_bytes(FontBytes::Static(f.bytes), 0, Some(f.family), Some(f.style)) {
                 db.add(face);
             }
@@ -707,15 +734,33 @@ impl FontDb {
         face
     }
 
+    /// [`add`](Self::add) a face loaded explicitly (`text.loadFont`): it wins over the other faces
+    /// of its family and style, and over those loaded before it.
+    pub fn add_loaded(&mut self, mut face: Face) -> Arc<Face> {
+        self.load_seq += 1;
+        face.loaded = self.load_seq;
+        self.add(face)
+    }
+
     /// Add font file bytes (all faces of a collection). Returns the faces added.
     pub fn add_bytes(&mut self, bytes: Vec<u8>) -> Vec<Arc<Face>> {
+        self.add_bytes_with(bytes, false)
+    }
+
+    fn add_bytes_with(&mut self, bytes: Vec<u8>, loaded: bool) -> Vec<Arc<Face>> {
         let shared = Arc::new(bytes);
         let count = match FileRef::new(shared.as_slice()) {
-            Ok(FileRef::Collection(c)) => c.len(),
+            // A collection's header may name any number of faces, each a few bytes pointing at
+            // the same tables, and every face keeps its own character map: at most
+            // [`MAX_COLLECTION_FACES`] of them are loaded.
+            Ok(FileRef::Collection(c)) => c.len().min(MAX_COLLECTION_FACES),
             Ok(FileRef::Font(_)) => 1,
             Err(_) => 0,
         };
-        (0..count).filter_map(|i| Face::from_bytes(FontBytes::Shared(shared.clone()), i, None, None)).map(|f| self.add(f)).collect()
+        (0..count)
+            .filter_map(|i| Face::from_bytes(FontBytes::Shared(shared.clone()), i, None, None))
+            .map(|f| if loaded { self.add_loaded(f) } else { self.add(f) })
+            .collect()
     }
 
     /// The family and style of the face whose PostScript name is `ps` (ignoring case), loaded or
@@ -743,6 +788,12 @@ impl FontDb {
 
     /// Style names of a family, by weight then italic.
     pub fn styles(&mut self, family: &str) -> Vec<String> {
+        self.style_weights(family).into_iter().map(|(name, _)| name).collect()
+    }
+
+    /// [`styles`](Self::styles) with the weight each is listed by: the face's own (Segoe UI
+    /// Semilight is 350), a named instance's `wght`, or for a face not read yet its name's.
+    pub fn style_weights(&mut self, family: &str) -> Vec<(String, u16)> {
         self.load_family(family, None);
         let key = self.key(family);
         // (weight, italic, order in the font, name): named instances keep the font's order.
@@ -761,14 +812,29 @@ impl FontDb {
                 v.push((w, f.italic || italic_name(&inst.name), k, inst.name.clone()));
             }
         }
-        // A family installed as one family per weight offers those weights too.
-        for (_, style) in self.split_families(&key) {
-            v.push((pending_weight(&style).clamp(1, 1000) as u16, italic_name(&style), 0, style));
+        // A family installed as one family per weight offers those weights too, upright and italic
+        // as that family's faces are ("Foo Bold" with Regular and Italic faces: Bold and Bold
+        // Italic, the names `resolve` finds them by). A face read gives its own weight, one not
+        // read the name's; the families aren't read for this.
+        for (k, style) in self.split_families(&key) {
+            let named = pending_weight(&style).clamp(1, 1000) as u16;
+            let italic = italic_name(&style);
+            let read = self.families.get(&k).map(|(_, idx)| idx.as_slice()).unwrap_or_default().iter().filter_map(|i| self.faces.get(*i));
+            let unread = self.pending.get(&k).into_iter().flat_map(|(_, entries)| entries).map(|e| (named, italic_name(&e.style)));
+            let faces: Vec<(u16, bool)> = read.map(|f| (f.weight, f.italic)).chain(unread).collect();
+            if faces.is_empty() {
+                v.push((named, italic, 0, style));
+                continue;
+            }
+            for (w, slanted) in faces {
+                let name = if slanted && !italic { format!("{style} Italic") } else { style.clone() };
+                v.push((w, slanted || italic, 0, name));
+            }
         }
         v.sort();
         let mut seen = std::collections::HashSet::new();
         v.retain(|x| seen.insert(norm_style(&x.3)));
-        v.into_iter().map(|x| x.3).collect()
+        v.into_iter().map(|x| (x.3, x.0)).collect()
     }
 
     /// The key `family` is known under: itself in any case; for a name designs use for Apple's
@@ -980,8 +1046,10 @@ impl FontDb {
         let (family, style) = (family.as_str(), style.as_str());
         self.load_family(family, None);
         // A font the browser named is read one style at a time: the one asked for, unless a face
-        // read already has it.
-        if self.waiting_local(&self.key(family)).next().is_some() && !self.best(family, style).is_some_and(|f| has_style(&f, style)) {
+        // read already has it and none installed of that style waits (an installed face wins).
+        let key = self.key(family);
+        let installed = self.waiting_local(&key).any(|e| norm_style(&e.style) == norm_style(style));
+        if installed || (self.waiting_local(&key).next().is_some() && !self.best(family, style).is_some_and(|f| has_style(&f, style))) {
             self.load_family(family, Some(style));
         }
         self.best(family, style)
@@ -1002,9 +1070,14 @@ impl FontDb {
     /// The loaded face of `family` nearest `style`.
     fn best(&self, family: &str, style: &str) -> Option<Arc<Face>> {
         let (_, idx) = self.families.get(&self.key(family))?;
-        let faces: Vec<&Arc<Face>> = idx.iter().filter_map(|i| self.faces.get(*i)).collect();
+        let mut faces: Vec<&Arc<Face>> = idx.iter().filter_map(|i| self.faces.get(*i)).collect();
+        // The face that ranks first comes first ([`Face::precedence`]): of faces as near, the
+        // first wins, and a style by name, its own or a named instance's, beats a nearer weight.
+        faces.sort_by_key(|f| std::cmp::Reverse(f.precedence()));
         let want = norm_style(style);
-        if let Some(f) = faces.iter().find(|f| norm_style(&f.style) == want).or_else(|| faces.iter().find(|f| has_style(f, style))) {
+        if let Some(f) =
+            faces.iter().filter(|f| has_style(f, style)).min_by_key(|f| (std::cmp::Reverse(f.precedence()), norm_style(&f.style) != want))
+        {
             return Some((*f).clone());
         }
         let want_w = i32::from(figcraft_doc::style_weight(style));
@@ -1023,6 +1096,14 @@ impl FontDb {
             (w - want_w).abs() + style_cost
         };
         faces.into_iter().min_by_key(|f| cost(f)).cloned()
+    }
+
+    /// The face to draw `family` + `style` with: the family's own, else for a well-known family
+    /// that isn't installed a close stand-in in the same style ([`stand_ins`]), else the default.
+    pub fn find_or_stand_in(&mut self, family: &str, style: &str) -> Option<Arc<Face>> {
+        self.find(family, style)
+            .or_else(|| stand_ins(&family.trim().to_lowercase()).iter().find_map(|f| self.find(f, style)))
+            .or_else(|| self.default_face())
     }
 
     /// The default face (Inter Regular if embedded, else any system sans).
@@ -1096,7 +1177,7 @@ impl FontDb {
     /// and only texts that actually show emoji need them; each family reads one face.
     pub fn emoji_fallbacks(&mut self) -> Vec<Arc<Face>> {
         let mut out = Vec::new();
-        for fam in ["Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji"] {
+        for fam in EMOJI_FAMILIES {
             if let Some(f) = self.find_one(fam, "Regular") {
                 out.push(f);
             }
@@ -1137,7 +1218,7 @@ impl FontDb {
     }
 
     /// Offer the fonts the browser named: they join the families by name (a family the app has
-    /// keeps its faces, and the styles it lacks wait beside them). The families that were unknown.
+    /// keeps its faces, and the installed ones wait beside them). The families that were unknown.
     pub fn add_local(&mut self, fonts: Vec<LocalFont>) -> Vec<String> {
         self.generation += 1;
         let before: std::collections::BTreeSet<String> = self.families().into_iter().collect();
@@ -1219,19 +1300,13 @@ impl FontDb {
     }
 
     /// Offer the families of the first walk of the font folders. A family already embedded keeps
-    /// its faces, which win, and the installed styles it lacks wait beside them (#1246: release
-    /// builds embed Poppins Regular, Italic and Bold, so an installed Poppins SemiBold went unseen).
+    /// its faces, and the installed ones wait beside them: the styles it lacks (#1246: release
+    /// builds embed Poppins Regular, Italic and Bold, so an installed Poppins SemiBold went unseen)
+    /// and those it has, which win over the embedded ones once read (#2092).
     fn merge_scan(&mut self, found: BTreeMap<String, (String, Vec<Pending>)>) {
         self.generation += 1;
-        for (k, (display, mut entries)) in found {
-            if let Some((_, idx)) = self.families.get(&k) {
-                let have: Vec<&Arc<Face>> = idx.iter().filter_map(|i| self.faces.get(*i)).collect();
-                entries.retain(|e| !have.iter().any(|f| norm_style(&f.style) == norm_style(&e.style) || f.instance(&e.style).is_some()));
-                if entries.is_empty() {
-                    continue;
-                }
-            }
-            self.pending.entry(k).or_insert((display, entries));
+        for (k, entry) in found {
+            self.pending.entry(k).or_insert(entry);
         }
     }
 }
@@ -1322,7 +1397,7 @@ fn index_font_file(path: &std::path::Path, meta: &std::fs::Metadata, out: &mut B
         return;
     }
     let ext = path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase).unwrap_or_default();
-    if !matches!(ext.as_str(), "ttf" | "otf" | "ttc" | "otc") && !(path.extension().is_none() && starts_like_a_font(path)) {
+    if !(matches!(ext.as_str(), "ttf" | "otf" | "ttc" | "otc") || (path.extension().is_none() && starts_like_a_font(path))) {
         return;
     }
     // Very large files are indexed all the same (Apple Color Emoji is ~180 MB and is where the
@@ -1456,6 +1531,8 @@ fn public_family(family: &str) -> Option<String> {
     match hidden {
         "SF Compact" | "SF Compact Rounded" => Some(hidden.to_string()),
         "SF NS Rounded" => Some("SF Pro Rounded".into()),
+        // Apple's serif, also published as a download; macOS installs it as `.New York`.
+        "New York" => Some(hidden.to_string()),
         _ => None,
     }
 }
@@ -1473,6 +1550,26 @@ pub fn apple_alias(key: &str) -> Option<&'static str> {
     })
 }
 
+/// Installed families of similar design and width to draw a well-known UI family with when it
+/// isn't installed (`key` lowercase), best first (#1237): the platform UI and code families that
+/// designs use most and other systems lack. Text still names the family it asked for, which stays
+/// reported as missing.
+fn stand_ins(key: &str) -> &'static [&'static str] {
+    const MONO: &[&str] = &["Cascadia Mono", "Consolas", "SF Mono", "Menlo", "DejaVu Sans Mono", "Liberation Mono", "Courier New"];
+    let key = key.trim_start_matches('.');
+    if ["sf mono", "menlo", "monaco"].iter().any(|m| key.starts_with(m)) {
+        MONO
+    } else if key.starts_with("sf pro") || key.starts_with("sf compact") || apple_alias(key).is_some() {
+        &["Inter", "Pretendard"]
+    } else if key.starts_with("google sans") {
+        &["Roboto", "Inter"]
+    } else if key.starts_with("euclid") {
+        &["DM Sans", "Inter"]
+    } else {
+        &[]
+    }
+}
+
 /// Convenience: find a face with the global db.
 /// The family and style of the installed face whose PostScript name is `ps`.
 pub fn postscript_face(ps: &str) -> Option<(String, String)> {
@@ -1482,9 +1579,12 @@ pub fn postscript_face(ps: &str) -> Option<(String, String)> {
     db().read().unwrap_or_else(std::sync::PoisonError::into_inner).postscript_face(ps)
 }
 
+/// The system colour emoji families, in the order they are tried (macOS, Windows, Linux).
+pub const EMOJI_FAMILIES: [&str; 3] = ["Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji"];
+
 pub fn find_face(family: &str, style: &str) -> Option<Arc<Face>> {
     let mut db = db().write().unwrap_or_else(std::sync::PoisonError::into_inner);
-    db.find(family, style).or_else(|| db.default_face())
+    db.find_or_stand_in(family, style)
 }
 
 /// All family names known to the global db.
@@ -1500,6 +1600,11 @@ pub fn has_family(family: &str) -> bool {
 /// Style names of a family in the global db.
 pub fn family_styles(family: &str) -> Vec<String> {
     db().write().unwrap_or_else(std::sync::PoisonError::into_inner).styles(family)
+}
+
+/// [`family_styles`] with the weight each is listed by (see [`FontDb::style_weights`]).
+pub fn family_style_weights(family: &str) -> Vec<(String, u16)> {
+    db().write().unwrap_or_else(std::sync::PoisonError::into_inner).style_weights(family)
 }
 
 /// Scan system fonts into the global db (desktop; a no-op on the web, or with
@@ -1557,7 +1662,7 @@ pub fn load_font_bytes(bytes: Vec<u8>) -> Vec<String> {
     if let Some(families) = db.loaded_bytes.get(&key) {
         return families.clone();
     }
-    let faces = db.add_bytes(bytes);
+    let faces = db.add_bytes_with(bytes, true);
     let mut families: Vec<String> = faces.iter().map(|f| f.family.clone()).collect();
     families.dedup();
     if !families.is_empty() {
@@ -1655,3 +1760,7 @@ mod names_tests;
 #[cfg(test)]
 #[path = "fontdb_fallback_tests.rs"]
 mod fallback_tests;
+
+#[cfg(test)]
+#[path = "fontdb_precedence_tests.rs"]
+mod precedence_tests;

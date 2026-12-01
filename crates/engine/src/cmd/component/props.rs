@@ -5,10 +5,10 @@ use super::variants::{fit_set, wrap_in_set};
 use super::{
     BTreeMap, Document, NodeId, NodeKind, PROP_BINDING, PropDef, Result, SLOT, Session, Value, VariableType, VariableValue, bad, boolean,
     default_variant, find_variant, get, id, id_of, inside_instance, instances_of, json, main_of, ok, owning_component, prop_default_value,
-    req_string, req_targets, set_boolean_default, slot_edited, slots_of, string, takes_value, targets, variant_conflicts, variant_name,
-    variant_options, variant_props, variant_set,
+    req_string, req_targets, set_boolean_default, set_value_default, slot_edited, slots_of, string, takes_value, targets, variant_conflicts,
+    variant_name, variant_options, variant_props, variant_set,
 };
-use crate::components::prop_list;
+use crate::components::{instance_prop_list, prop_list};
 
 /// Whether instance `id` has a component property `name` that a `kind` variable can drive (a
 /// boolean property takes a boolean variable, a text or variant property a string one).
@@ -218,6 +218,49 @@ fn set_prop_defs(doc: &mut Document, c: NodeId, rename: Option<(&str, &str)>, f:
     Ok(())
 }
 
+/// Give each of components `comps` that lacks it property `name` (`def`), and their existing
+/// instances its default.
+fn give_prop(doc: &mut Document, comps: &[NodeId], name: &str, def: &PropDef) -> Result<()> {
+    for c in comps {
+        if prop_defs(doc, *c).contains_key(name) {
+            continue;
+        }
+        set_prop_defs(doc, *c, None, |m| {
+            m.insert(name.to_string(), def.clone());
+        })?;
+        if !takes_value(def) {
+            continue;
+        }
+        for inst in instances_of(doc, *c) {
+            if let NodeKind::Instance { props, .. } = &mut doc.get_mut(inst)?.kind {
+                props.entry(name.to_string()).or_insert_with(|| prop_default_value(def));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Give every one of components `comps` (the variants of a set) the properties any of them has:
+/// a set's properties belong to all its variants, as `component.addProperty` gives them, so one
+/// made on a component before it was combined stays on an instance switched to another variant.
+/// A variant that has a property of that name keeps its own.
+pub(super) fn share_props(doc: &mut Document, comps: &[NodeId]) -> Result<()> {
+    let mut all: Vec<(String, PropDef)> = Vec::new();
+    for c in comps {
+        if let Some(NodeKind::Component { props, prop_order, .. }) = doc.node(*c).map(|n| &n.kind) {
+            for (k, d) in ordered_props(props, prop_order) {
+                if !all.iter().any(|(n, _)| n == k) {
+                    all.push((k.clone(), d.clone()));
+                }
+            }
+        }
+    }
+    for (name, def) in &all {
+        give_prop(doc, comps, name, def)?;
+    }
+    Ok(())
+}
+
 fn valid_prop_name(cmd: &str, name: &str) -> Result<String> {
     let name = name.trim();
     if name.is_empty() || name.contains([',', '=']) || name.chars().count() > 200 {
@@ -295,20 +338,7 @@ pub(super) fn add_prop_for(cmd: &str, s: &mut Session, p: &Value) -> Result<Valu
         }
         _ => return Err(bad(cmd, "type: boolean|text|instanceSwap|variant|slot")),
     };
-    for c in &comps {
-        set_prop_defs(doc, *c, None, |m| {
-            m.insert(name.clone(), def.clone());
-        })?;
-        // Existing instances get the default.
-        if !takes_value(&def) {
-            continue;
-        }
-        for inst in instances_of(doc, *c) {
-            if let NodeKind::Instance { props, .. } = &mut doc.get_mut(inst)?.kind {
-                props.entry(name.clone()).or_insert_with(|| prop_default_value(&def));
-            }
-        }
-    }
+    give_prop(doc, &comps, &name, &def)?;
     if let Some(l) = layer {
         bind(cmd, doc, l, Some(&name), None)?;
     }
@@ -517,6 +547,11 @@ pub(super) fn edit_prop(s: &mut Session, p: &Value) -> Result<Value> {
     if let (Some(list), PropDef::Slot { preferred } | PropDef::InstanceSwap { preferred, .. }) = (preferred, &mut new_def) {
         *preferred = list;
     }
+    // The main's bound layers show a new text or instance swap default (before a rename, under the
+    // name they're bound to now).
+    if get(p, "default").is_some() && matches!(new_def, PropDef::Text { .. } | PropDef::InstanceSwap { .. }) {
+        set_value_default(doc, &comps, &name, &prop_default_value(&new_def)).map_err(|m| bad(cmd, m))?;
+    }
     for c in &comps {
         let had = prop_defs(doc, *c).contains_key(&name);
         if !had {
@@ -606,7 +641,8 @@ pub(crate) fn describe_props(doc: &Document, id: NodeId) -> Value {
     }
     // Slots: the frames (on a main) or this instance's copy, with whether it holds its own content.
     let slots = slots_of(doc, if values.is_some() { id } else { variant_set(doc, comp).unwrap_or(comp) });
-    for (k, d) in prop_list(doc, comp) {
+    let defs = if values.is_some() { instance_prop_list(doc, comp) } else { prop_list(doc, comp) };
+    for (k, d) in defs {
         let mut v = def_json(&k, &d);
         if !takes_value(&d) {
             let layers: Vec<NodeId> = slots.iter().filter(|(_, n)| *n == k).map(|(l, _)| *l).collect();

@@ -1,8 +1,8 @@
 use super::common::{export_setting, layout_grid, outlined, prop_type, variant_pairs};
 use super::{
     AUX, AutoLayout, BoolOp, Bound, ContentAlign, CrossAlign, Exporter, Fields, HConstraint, Kv, LAYERS, LayoutMode, MAX_DEPTH, MainAlign, MaskType,
-    Node, NodeId, NodeKind, PropDef, STASH, Sizing, TextData, TextStyle, VConstraint, WindingRule, arr, b, blend_name, color, e, fl, grid_sizing,
-    guid, int, matrix, o, position, root_fields, s, u, xy,
+    Node, NodeId, NodeKind, STASH, Sizing, VConstraint, WindingRule, arr, b, blend_name, color, e, fl, grid_sizing, guid, int, matrix, o, position,
+    root_fields, s, u, xy,
 };
 
 impl<'d> Exporter<'d> {
@@ -23,10 +23,16 @@ impl<'d> Exporter<'d> {
             f.extend([("type", e("CANVAS")), ("name", s(&n.name))]);
             f.extend(root_fields());
             f.extend([("backgroundColor", color(*background)), ("backgroundOpacity", fl(background.a.into())), ("backgroundEnabled", b(true))]);
-            if !n.guides.is_empty() {
-                self.warn("ruler guides were left out");
+            self.guides(&n.guides, &mut f);
+            let defaults = figcraft_doc::proto::PrototypeSettings::default();
+            // Every page writes its colour, so Figma shows the same one (a page without the field shows Figma's own default).
+            // The colour is written opaque: the record measured has alpha 1, and the import reads the colour as opaque and
+            // an alpha of 0 as no background.
+            f.push(("prototypeBackgroundColor", color(prototype.background.with_alpha(1.0))));
+            if prototype.background.a < 1.0 {
+                self.warn("a prototype background's opacity was left out");
             }
-            if *prototype != Default::default() {
+            if (figcraft_doc::proto::PrototypeSettings { background: defaults.background, ..prototype.clone() }) != defaults {
                 self.warn("prototype device settings were left out");
             }
             self.modes(n, &mut f);
@@ -66,6 +72,11 @@ impl<'d> Exporter<'d> {
             }
             _ => None,
         };
+        // A text on a path is its own layer kind, written only when its path fields were built.
+        let on_path = match &n.kind {
+            NodeKind::Text(td) => self.text_path(n, td, nested),
+            _ => None,
+        };
         let ty = match &n.kind {
             NodeKind::Page { .. } | NodeKind::Frame | NodeKind::Group | NodeKind::ComponentSet { .. } => "FRAME",
             NodeKind::Instance { .. } if main.is_none() => "FRAME",
@@ -76,6 +87,7 @@ impl<'d> Exporter<'d> {
             NodeKind::Star { .. } => "STAR",
             NodeKind::Line => "LINE",
             NodeKind::Vector { .. } => "VECTOR",
+            NodeKind::Text(_) if on_path.is_some() => "TEXT_PATH",
             NodeKind::Text(_) => "TEXT",
             NodeKind::BooleanOp { .. } => "BOOLEAN_OPERATION",
             NodeKind::Component { .. } => "SYMBOL",
@@ -99,7 +111,16 @@ impl<'d> Exporter<'d> {
             NodeKind::Polygon { count } => f.push(("count", u(*count))),
             NodeKind::Star { count, inner_ratio } => f.extend([("count", u(*count)), ("starInnerScale", fl(*inner_ratio))]),
             NodeKind::Vector { network } => self.vector(n, network, f),
-            NodeKind::Text(td) => self.text(td, &n.fills, f),
+            NodeKind::Text(td) => {
+                self.text(td, &n.fills, f);
+                if let Some(path) = on_path {
+                    // Text on a path has no box to align in: it is written as top, which is how it draws.
+                    if let Some(entry) = f.iter_mut().find(|(k, _)| *k == "textAlignVertical") {
+                        entry.1 = e("TOP");
+                    }
+                    f.extend(path);
+                }
+            }
             NodeKind::BooleanOp { op } => {
                 let name = match op {
                     BoolOp::Union => "UNION",
@@ -148,9 +169,6 @@ impl<'d> Exporter<'d> {
                         f.push(("componentPropDefs", arr(defs)));
                     }
                 }
-                if props.values().any(|d| matches!(d, PropDef::Slot { .. })) {
-                    self.warn("slot properties were left out");
-                }
                 if !description.is_empty() {
                     f.push(("symbolDescription", s(description)));
                 }
@@ -170,6 +188,9 @@ impl<'d> Exporter<'d> {
             _ => {}
         }
         let boxy = n.kind.is_frame_like() || matches!(n.kind, NodeKind::Rectangle | NodeKind::Section { .. });
+        if boxy && !n.corners.style.is_round() {
+            self.warn("chamfered and concave corners use outline geometry; .fig has no editable corner style");
+        }
         if (boxy || matches!(n.kind, NodeKind::Ellipse { .. } | NodeKind::Polygon { .. } | NodeKind::Star { .. }))
             && let Some(p) = figcraft_doc::geometry::shape_path(n)
         {
@@ -201,7 +222,13 @@ impl<'d> Exporter<'d> {
         // Text whose own style sets fills paints with them (the layer's fills only show through
         // runs); a variable bound to the layer's fill colours the layer's.
         let fills = match &n.kind {
-            NodeKind::Text(TextData { style: TextStyle { fills: Some(own), .. }, .. }) => self.paints(own, true, &Bound::default()),
+            NodeKind::Text(t) if t.style.fills.is_some() => {
+                if let Some(own) = &t.style.fills {
+                    self.paints(own, true, &Bound::default())
+                } else {
+                    self.paints(&n.fills, true, &bound)
+                }
+            }
             _ => self.paints(&n.fills, true, &bound),
         };
         let strokes = self.paints(&n.strokes, false, &bound);
@@ -295,16 +322,14 @@ impl<'d> Exporter<'d> {
             f.push(("variableConsumptionMap", o(vec![("entries", arr(bound.entries))])));
         }
         self.modes(n, f);
-        if !n.guides.is_empty() {
-            self.warn("ruler guides were left out");
-        }
+        self.guides(&n.guides, f);
         if !n.annotations.is_empty()
             || !n.dev_resources.is_empty()
             || !n.code_links.is_empty()
             || !n.measurements.is_empty()
             || !n.dev_status.is_none()
         {
-            self.warn("Dev Mode annotations, statuses, resources, measurements and code links were left out");
+            self.warn("Developer Mode annotations, statuses, resources, measurements and code links were left out");
         }
         if !n.plugin_data.is_empty() {
             self.warn("plugin data was left out");

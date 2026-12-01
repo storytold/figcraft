@@ -7,7 +7,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
-use figcraft_doc::{Document, ExportFormat, ExportSetting, ExportSize, NodeId, NodeKind, PrintSettings, VdCompat};
+use figcraft_doc::color::ColorProfile;
+use figcraft_doc::{Document, ExportColorProfile, ExportFormat, ExportSetting, ExportSize, NodeId, NodeKind, PrintSettings, VdCompat};
 use figcraft_engine::cmd::file::export_jobs;
 use serde_json::{Value, json};
 
@@ -68,11 +69,16 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, sel: &[NodeId
     if mixed {
         widgets::note(ui, tr("Click + to replace mixed content"), t.text_secondary);
     }
+    let preview_idx_id = Id::unique("export_preview_index");
+    let mut preview_idx: usize = ui.data(|d| d.get_temp(preview_idx_id)).unwrap_or(0);
     for (i, e) in list.iter().enumerate() {
-        setting_row(app, ui, &ids, i, e, text);
+        if setting_row(app, ui, &ids, i, e, text, doc.color_profile) {
+            preview_idx = i;
+        }
     }
     let Some(first) = first else { return };
-    preview(app, ui, doc, first);
+    preview(app, ui, doc, first, &list, &mut preview_idx);
+    ui.data_mut(|d| d.insert_temp(preview_idx_id, preview_idx));
     let label = match (layers.len(), name) {
         (1, Some(name)) => trf("Export {name}", &[("name", &name)]),
         (k, _) => trn("Export {n} layers", k, &[]),
@@ -84,8 +90,10 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, sel: &[NodeId
 
 /// One export setting: size (typed or picked; images only, SVG and PDF are vector), suffix,
 /// format, advanced options and remove; a PDF's print settings under it. `text`: every layer in
-/// `ids` is a text layer.
-fn setting_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &ExportSetting, text: bool) {
+/// `ids` is a text layer; `file`: the document's color profile. Returns whether the user
+/// interacted with this row (to focus its preview).
+fn setting_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &ExportSetting, text: bool, file: ColorProfile) -> bool {
+    let mut active = false;
     row(ui, 32.0, |ui| {
         // Tighter spacing so the advanced options and remove buttons fit beside the fields.
         ui.spacing_mut().item_spacing.x = 4.0;
@@ -99,12 +107,14 @@ fn setting_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &Expo
                 && ExportSize::parse(&s) != Some(e.size)
             {
                 app.run("export.update", json!({"ids": ids, "index": i, "size": s}));
+                active = true;
             }
         }
         if let Some(sfx) = widgets::text_field(ui, Id::unique(("export_suffix", i)), &e.suffix, suffix_w, tr("Suffix"))
             && sfx != e.suffix
         {
             app.run("export.update", json!({"ids": ids, "index": i, "suffix": sfx}));
+            active = true;
         }
         let mut resp = widgets::dropdown(ui, e.format.label(), format_w, None);
         if let Some(tip) = format_tip(e.format) {
@@ -119,20 +129,25 @@ fn setting_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &Expo
                 };
                 if item.clicked() {
                     app.run("export.update", json!({"ids": ids, "index": i, "format": f.ext()}));
+                    active = true;
                     ui.close();
                 }
             }
         });
         let more = icons::button(ui, Icon::Dots, button, false, tr("Export settings"));
+        if more.clicked() {
+            active = true;
+        }
         egui::Popup::from_toggle_button_response(&more)
             .id(Id::unique(("export_more", i)))
             .width(216.0)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
-                if let Some(mut params) = advanced_options(ui, e, text) {
+                if let Some(mut params) = advanced_options(ui, e, text, file) {
                     params["ids"] = json!(ids);
                     params["index"] = json!(i);
                     app.run("export.update", params);
+                    active = true;
                 }
             });
         if icons::button(ui, Icon::Minus, button, false, tr("Remove export setting")).clicked() {
@@ -142,6 +157,7 @@ fn setting_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &Expo
     if e.format == ExportFormat::Pdf {
         print_row(app, ui, ids, i, &e.print);
     }
+    active
 }
 
 /// What a format's short label doesn't say ("XML" is an Android Vector Drawable), for its tooltip.
@@ -161,8 +177,9 @@ const VD_COMPAT: [(VdCompat, &str); 3] =
 /// A setting's advanced options: ignore overlapping layers (`contentsOnly`), include bounding box
 /// for text layers (and for any setting that has it on, so it can be turned off); for SVG outline
 /// text, the id attribute and simplified strokes; for XML (Android Vector Drawable) the id attribute
-/// (as `android:name`) and the compatibility mode. Returns the changed option as command params.
-fn advanced_options(ui: &mut Ui, e: &ExportSetting, text: bool) -> Option<Value> {
+/// (as `android:name`) and the compatibility mode; for PNG, JPG and WebP the color profile (`file`
+/// is the document's). Returns the changed option as command params.
+fn advanced_options(ui: &mut Ui, e: &ExportSetting, text: bool, file: ColorProfile) -> Option<Value> {
     let mut out = None;
     let mut option = |ui: &mut Ui, key: &str, on: bool, label: &str| {
         if widgets::checkbox(ui, on, label) {
@@ -189,7 +206,26 @@ fn advanced_options(ui: &mut Ui, e: &ExportSetting, text: bool) -> Option<Value>
             }
         }
     }
+    if e.format.is_raster() {
+        ui.add_space(4.0);
+        widgets::label(ui, tr("Color profile"), Tokens::get(ui.ctx()).text_secondary);
+        for p in ExportColorProfile::ALL {
+            let on = e.color_profile == p;
+            if widgets::radio(ui, on, &color_profile_label(p, file)) && !on {
+                out = Some(json!({"colorProfile": p.key()}));
+            }
+        }
+    }
     out
+}
+
+/// How the advanced options name an export color profile: "Same as file (Display P3)" names the
+/// profile of `file`, the document's.
+fn color_profile_label(p: ExportColorProfile, file: ColorProfile) -> String {
+    match p {
+        ExportColorProfile::SameAsFile => trf("Same as file ({profile})", &[("profile", &file.label())]),
+        p => p.resolve(file).label().to_string(),
+    }
 }
 
 /// A PDF setting's print settings: a summary row that opens them.
@@ -287,29 +323,58 @@ pub(crate) fn setting_params(setting: &ExportSetting) -> Value {
     params
 }
 
-/// The rendered preview, cached per layer and document revision.
+/// The rendered preview, cached per layer, preview-affecting options, and document revision.
 #[derive(Clone)]
 struct PreviewTex {
     id: NodeId,
+    contents_only: bool,
+    include_bounding_box: bool,
     revision: u64,
     at: f64,
     tex: Option<egui::TextureHandle>,
 }
 
-/// A "Preview" disclosure row; open, it shows the layer as it exports.
-fn preview(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId) {
+fn setting_short_label(i: usize, e: &ExportSetting) -> String {
+    if e.format.is_raster() { format!("{}: {} {}", i + 1, e.size.label(), e.format.label()) } else { format!("{}: {}", i + 1, e.format.label()) }
+}
+
+/// A "Preview" disclosure row; open, it shows the layer as the active export setting exports it.
+fn preview(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId, settings: &[ExportSetting], preview_idx: &mut usize) {
     let t = Tokens::get(ui.ctx());
     let mut open = app.ui.export_thumb;
+    let active_idx = if settings.is_empty() { 0 } else { (*preview_idx).min(settings.len() - 1) };
+    *preview_idx = active_idx;
+    let setting = settings.get(active_idx).cloned().or_else(|| doc.node(id).and_then(|n| n.exports.first()).cloned()).unwrap_or_default();
     row(ui, 28.0, |ui| {
-        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), FIELD_H), Sense::click());
+        let selector_w = if settings.len() > 1 { 80.0 } else { 0.0 };
+        let toggle_w = (ui.available_width() - selector_w).max(40.0);
+        let (r, resp) = ui.allocate_exact_size(vec2(toggle_w, FIELD_H), Sense::click());
         if resp.hovered() {
             ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
         }
-        let icon = if open { Icon::Chevron } else { Icon::ChevronRight };
-        icons::paint(ui.painter(), Rect::from_center_size(pos2(r.min.x + 8.0, r.center().y), vec2(12.0, 12.0)), icon, t.icon_secondary);
-        ui.painter().text(pos2(r.min.x + 20.0, r.center().y), Align2::LEFT_CENTER, tr("Preview"), regular(11.0), t.text);
+        let rtl = crate::widgets::rtl(ui);
+        let icon = match (open, rtl) {
+            (true, _) => Icon::Chevron,
+            (false, false) => Icon::ChevronRight,
+            (false, true) => Icon::ChevronLeft,
+        };
+        let x = |at: f32| crate::widgets::flip_x(rtl, r, at);
+        icons::paint(ui.painter(), Rect::from_center_size(pos2(x(r.min.x + 8.0), r.center().y), vec2(12.0, 12.0)), icon, t.icon_secondary);
+        let align = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
+        ui.painter().text(pos2(x(r.min.x + 20.0), r.center().y), align, tr("Preview"), regular(11.0), t.text);
         if resp.clicked() {
             open = !open;
+        }
+        if settings.len() > 1 {
+            let resp = widgets::dropdown(ui, &setting_short_label(active_idx, &setting), selector_w - 4.0, None);
+            menu_popup(&resp).show(|ui| {
+                for (i, s) in settings.iter().enumerate() {
+                    if crate::right::menu_check(ui, i == active_idx, &setting_short_label(i, s), "") {
+                        *preview_idx = i;
+                        ui.close();
+                    }
+                }
+            });
         }
     });
     app.ui.export_thumb = open;
@@ -320,8 +385,9 @@ fn preview(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId) {
     let now = ui.input(|i| i.time);
     let cache_id = Id::unique("export_preview_tex");
     let cached: Option<PreviewTex> = ui.data(|d| d.get_temp(cache_id));
-    let stale = cached.as_ref().is_none_or(|c| c.id != id || c.revision != revision);
-    let due = cached.as_ref().is_none_or(|c| c.id != id || now - c.at >= PREVIEW_REFRESH);
+    let same_opts = |c: &PreviewTex| c.id == id && c.contents_only == setting.contents_only && c.include_bounding_box == setting.include_bounding_box;
+    let stale = cached.as_ref().is_none_or(|c| !same_opts(c) || c.revision != revision);
+    let due = cached.as_ref().is_none_or(|c| !same_opts(c) || now - c.at >= PREVIEW_REFRESH);
     let tex = match cached {
         Some(c) if !stale || !due => {
             if stale {
@@ -331,8 +397,20 @@ fn preview(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId) {
         }
         _ => {
             let px = ui.available_width() * ui.ctx().pixels_per_point();
-            let tex = crate::assets_panel::thumbnail(ui.ctx(), doc, id, px);
-            ui.data_mut(|d| d.insert_temp(cache_id, PreviewTex { id, revision, at: now, tex: tex.clone() }));
+            let tex = crate::assets_panel::thumbnail_for_setting(ui.ctx(), doc, id, &setting, px);
+            ui.data_mut(|d| {
+                d.insert_temp(
+                    cache_id,
+                    PreviewTex {
+                        id,
+                        contents_only: setting.contents_only,
+                        include_bounding_box: setting.include_bounding_box,
+                        revision,
+                        at: now,
+                        tex: tex.clone(),
+                    },
+                )
+            });
             tex
         }
     };

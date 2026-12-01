@@ -29,12 +29,23 @@ pub struct Tokens {
     pub accent_text: Color32,
     pub selected_row: Color32,
     pub selected_row_child: Color32,
+    /// Component, variant and instance names and icons in the panels: at least 4.5:1 (WCAG AA
+    /// for text) on the panel, on a hovered row and on `component_row`. The canvas keeps
+    /// [`COMPONENT`] for its outlines and labels.
     pub component: Color32,
+    /// A selected component's row in the Layers panel.
     pub component_row: Color32,
+    /// The rows inside a selected component: a tone of its row (`selected_row_child` is the plain
+    /// selection's).
+    pub component_row_child: Color32,
     pub danger: Color32,
     pub success: Color32,
     pub warning: Color32,
     pub guide: Color32,
+    /// Auto layout padding grips on the canvas.
+    pub padding_grip: Color32,
+    /// Contrasting edge around padding grips, including their dimmed state.
+    pub padding_grip_border: Color32,
     pub tab_bar: Color32,
     pub tab_active: Color32,
     pub shadow: Color32,
@@ -101,7 +112,9 @@ impl Tokens {
             text: Color32::from_rgb(0x1E, 0x1E, 0x1E),
             // 4.7:1 on fields and hovered rows (#F5F5F5), 4.6:1 on selected rows: WCAG AA.
             text_secondary: Color32::from_rgb(0x6E, 0x6E, 0x6E),
-            text_tertiary: Color32::from_rgb(0x8A, 0x8A, 0x8A),
+            // Dim text: 3.2:1 on the selected component row (#F1E9FF, the tightest of the
+            // rows it lands on; #8A8A8A was 2.93:1 there), still dimmer than secondary text.
+            text_tertiary: Color32::from_rgb(0x84, 0x84, 0x84),
             icon: Color32::from_rgb(0x1E, 0x1E, 0x1E),
             icon_secondary: Color32::from_rgb(0x75, 0x75, 0x75),
             hover: Color32::from_rgb(0xF5, 0xF5, 0xF5),
@@ -115,12 +128,17 @@ impl Tokens {
             accent_text: Color32::from_rgb(0x00, 0x7A, 0x56),
             selected_row: Color32::from_rgb(0xE0, 0xFB, 0xF1),
             selected_row_child: Color32::from_rgb(0xF1, 0xFC, 0xF7),
-            component: COMPONENT,
+            // A shade darker than the canvas purple: 5.5:1 on white, 4.7:1 on the selected
+            // component row and 5.0:1 on a hovered row (the canvas purple reaches 3.8:1 and 4.1:1).
+            component: Color32::from_rgb(0x86, 0x38, 0xF0),
             component_row: Color32::from_rgb(0xF1, 0xE9, 0xFF),
+            component_row_child: Color32::from_rgb(0xF8, 0xF4, 0xFF),
             danger: Color32::from_rgb(0xF2, 0x48, 0x22),
             success: DEV_READY,
             warning: Color32::from_rgb(0xFF, 0xCD, 0x29),
             guide: Color32::from_rgb(0xF2, 0x48, 0x22),
+            padding_grip: Color32::from_rgb(0xF2, 0x48, 0x8C),
+            padding_grip_border: Color32::WHITE,
             tab_bar: Color32::from_rgb(0xE8, 0xE8, 0xE8),
             tab_active: Color32::from_rgb(0xFF, 0xFF, 0xFF),
             shadow: Color32::from_black_alpha(40),
@@ -155,12 +173,17 @@ impl Tokens {
             accent_text: Color32::from_rgb(0x52, 0xE9, 0xB7),
             selected_row: Color32::from_rgb(0x16, 0x42, 0x36),
             selected_row_child: Color32::from_rgb(0x12, 0x37, 0x2D),
+            // 5.4:1 on the panel, 4.6:1 on the selected component row, 4.5:1 on a hovered row
+            // (the canvas purple reaches 3.1:1 and 2.7:1, #1903).
             component: Color32::from_rgb(0xD2, 0x7C, 0xFF),
             component_row: Color32::from_rgb(0x3E, 0x30, 0x52),
+            component_row_child: Color32::from_rgb(0x36, 0x2B, 0x47),
             danger: Color32::from_rgb(0xF2, 0x48, 0x22),
             success: DEV_READY,
             warning: Color32::from_rgb(0xFF, 0xCD, 0x29),
             guide: Color32::from_rgb(0xF2, 0x48, 0x22),
+            padding_grip: Color32::from_rgb(0xF2, 0x48, 0x8C),
+            padding_grip_border: Color32::WHITE,
             tab_bar: Color32::from_rgb(0x1E, 0x1E, 0x1E),
             tab_active: Color32::from_rgb(0x2C, 0x2C, 0x2C),
             shadow: Color32::from_black_alpha(90),
@@ -212,8 +235,17 @@ pub fn apply_with(ctx: &Context, t: Tokens, reduce_motion: bool) {
         s.interaction.tooltip_delay = 0.4;
         s.animation_time = if reduce_motion { 0.0 } else { ANIMATION_TIME };
         s.scroll_animation = if reduce_motion { egui::style::ScrollAnimation::none() } else { egui::style::ScrollAnimation::default() };
+        // Scroll bars: a handle in a tone of the text colour over the panel, never a bright
+        // full-strength bar across the panels' controls. (egui's width: the window's resize edge
+        // covers the outer 5 points of the bar.)
+        s.spacing.scroll.active_handle_opacity = SCROLL_HANDLE_OPACITY;
+        s.spacing.scroll.interact_handle_opacity = SCROLL_HANDLE_HOVER_OPACITY;
     });
 }
+
+/// How strongly a scroll bar's handle shows over its panel, and while hovered or dragged.
+pub(crate) const SCROLL_HANDLE_OPACITY: f32 = 0.5;
+pub(crate) const SCROLL_HANDLE_HOVER_OPACITY: f32 = 0.7;
 
 /// egui visuals for tokens `t`.
 fn visuals(t: Tokens) -> Visuals {
@@ -271,8 +303,10 @@ pub fn on_dark<R>(ui: &mut egui::Ui, f: impl FnOnce(&mut egui::Ui) -> R) -> R {
 
 /// UI fonts: Inter and the Archivo wordmark (from the craft-fonts build input) when present;
 /// otherwise egui's defaults. With
-/// `system`, also system faces for scripts those lack (Hebrew, joined Arabic) so names in them show,
-/// and faces for the CJK scripts in `cjk` ([`crate::cjk`]).
+/// `system`, also system faces for scripts those lack (Hebrew, joined Arabic, Ethiopic, the Indic
+/// scripts and the others [`crate::bidi::script_fallbacks`] names) so names in them show,
+/// and faces for the CJK scripts in `cjk` ([`crate::cjk`]), and the colour emoji face with its
+/// [`crate::cjk::EMOJI`] bit, ahead of egui's monochrome emoji.
 ///
 /// The craft-fonts set embeds Noto Sans Arabic and Noto Sans Hebrew; with `system` off those
 /// built-in faces are the whole RTL fallback, so tests and releases do not depend on installed fonts.
@@ -321,7 +355,7 @@ pub fn install_fonts(ctx: &Context, system: bool, cjk: u8) {
         figcraft_text::CRAFT_FONTS
             .iter()
             .filter(move |f| f.family != "Inter" && f.style == "Regular" && BUILT_IN.contains(&f.family) && late(f.family) == last)
-            .map(|f| (format!("craft-{}", f.family), FontData::from_static(f.bytes)))
+            .map(|f| (format!("craft-{}", f.family), crate::cjk::ui_font(f.family, FontData::from_static(f.bytes))))
     };
     let mut extra: Vec<(String, FontData)> = craft(false).collect();
     if system {
@@ -336,18 +370,41 @@ pub fn install_fonts(ctx: &Context, system: bool, cjk: u8) {
         let mut taken = Vec::new();
         extra.extend(crate::bidi::script_fallbacks(&embedded, &mut taken));
         extra.extend(key_symbol_fallbacks(&embedded, &mut taken));
-        extra.extend(crate::cjk::faces(cjk, lang, &embedded).iter().map(|f| (format!("system-{}-{}", f.family, f.style), font_data(f))));
+        extra.extend(crate::cjk::faces(cjk, lang, &embedded).iter().map(|f| {
+            let (key, data) = system_font(f);
+            (key, crate::cjk::ui_font(&f.family, data))
+        }));
     }
     extra.extend(craft(true));
-    for (key, data) in extra {
+    let emoji = (system && cjk & crate::cjk::EMOJI != 0).then(color_emoji).flatten();
+    let emoji_key = emoji.as_ref().map(|(key, _)| key.clone());
+    for (key, data) in emoji.into_iter().chain(extra) {
         fonts.font_data.insert(key.clone(), Arc::new(data));
         for fam in [FontFamily::Proportional, FontFamily::Name("semibold".into())] {
             if let Some(list) = fonts.families.get_mut(&fam) {
-                list.push(key.clone());
+                // Colour emoji ahead of egui's monochrome ones; the other faces after everything.
+                let at = emoji_key.as_ref().filter(|k| **k == key).and_then(|_| list.iter().position(|n| n == "NotoEmoji-Regular"));
+                list.insert(at.unwrap_or(list.len()), key.clone());
             }
         }
     }
-    ctx.set_fonts(fonts);
+    // Through the runtime's font loader: it records what framework text reads of the definitions
+    // (the semibold family FigCraft defines above), and a pass that installs them is laid out again.
+    craft_ui::fonts::load(ctx, fonts);
+}
+
+/// The system's colour emoji face. Desktop only: the web build draws no colour glyphs, and Noto
+/// Color Emoji has no outlines to fall back on.
+fn color_emoji() -> Option<(String, FontData)> {
+    if cfg!(target_arch = "wasm32") {
+        return None;
+    }
+    figcraft_text::face_with_char('\u{1F600}', &figcraft_text::EMOJI_FAMILIES).map(|f| system_font(&f))
+}
+
+/// A system face's egui font name and data.
+fn system_font(face: &figcraft_text::Face) -> (String, FontData) {
+    (format!("system-{}-{}", face.family, face.style), font_data(face))
 }
 
 /// The glyphs macOS shortcuts are written with ([`figcraft_engine::keymap::display`]).
@@ -376,7 +433,7 @@ pub(crate) fn system_fallbacks(
             continue;
         }
         let Some(face) = figcraft_text::face_with_char(c, families) else { continue };
-        out.push((format!("system-{}-{}", face.family, face.style), font_data(&face)));
+        out.push(system_font(&face));
         taken.push(face);
     }
     out
@@ -493,7 +550,7 @@ mod tests {
             let theme = if t.dark { "dark" } else { "light" };
             // Disabled text (a disabled button's label, placeholders) on panels, fields and
             // selected rows, still dimmer than secondary text.
-            for bg in [t.panel, t.field, t.hover, t.selected_row] {
+            for bg in [t.panel, t.field, t.hover, t.selected_row, t.selected_row_child, t.component_row, t.component_row_child] {
                 let ratio = c(t.text_tertiary).contrast(c(bg));
                 assert!(ratio >= 3.0, "{theme}: dim text {:?} on {bg:?} is {ratio:.2}:1", t.text_tertiary);
                 assert!(ratio < c(t.text_secondary).contrast(c(bg)), "{theme}: dim text reads dimmer than secondary text");

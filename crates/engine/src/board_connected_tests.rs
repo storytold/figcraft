@@ -104,3 +104,58 @@ fn the_next_sticky_shortcut_joins_the_next_shape_and_leaves_stickies_as_they_wer
     assert!(r.get("connector").is_none(), "{r}");
     assert!(matches!(node(&s, id(&r, "id")).board, Some(BoardItem::Sticky { .. })));
 }
+
+/// `at` (#1919; "drag the preview to any location on your board", Build faster with quick create):
+/// the next one is centred on that point, wherever it is, and the connector takes the sides facing
+/// each other; `at` must be two finite numbers.
+#[test]
+fn the_next_one_goes_where_it_is_dropped() {
+    let mut s = board();
+    let a = id(&s.execute("board.shape", &json!({"shape": "diamond", "x": 0, "y": 0, "width": 200, "height": 120})).unwrap(), "id");
+    let r = s.execute("board.addConnected", &json!({"id": a, "side": "below", "at": [700, 60]})).unwrap();
+    let (b, c) = (id(&r, "id"), id(&r, "connector"));
+    assert_eq!(at(&s, b), (600.0, 0.0), "centred on the point");
+    let k = connector(&s, c);
+    assert_eq!(
+        (k.from, k.to),
+        (End::Node { node: a, side: Side::Bottom, at: None }, End::Node { node: b, side: Side::Auto, at: None }),
+        "leaves by the handle's side"
+    );
+    // Inside a frame at (1000, 500): the page point lands in the frame's coordinates.
+    let f = id(&s.execute("frame.create", &json!({"x": 1000, "y": 500, "width": 800, "height": 600})).unwrap(), "id");
+    let inner = id(&s.execute("board.shape", &json!({"shape": "ellipse", "x": 0, "y": 0, "width": 200, "height": 120, "parent": f})).unwrap(), "id");
+    let r = s.execute("board.addConnected", &json!({"id": inner, "at": [1300, 700]})).unwrap();
+    let placed = id(&r, "id");
+    assert_eq!(node(&s, placed).parent, Some(f), "beside it, in the frame");
+    assert_eq!(at(&s, placed), (200.0, 140.0), "centred on the page point, in the frame's coordinates");
+    for wrong in [json!([1]), json!("x"), json!([0, "y"]), json!({"x": 1, "y": 2})] {
+        assert!(s.execute("board.addConnected", &json!({"id": a, "at": wrong})).is_err(), "{wrong}");
+    }
+}
+
+/// `shape` (#1919, the picker a "+" opens when let go on empty board): the next one is of the kind
+/// asked for, in the dragged-from one's colour; after a shape it keeps that shape's size, after a
+/// sticky it is as big as a new shape; `sticky` makes a sticky; an unknown kind is refused.
+#[test]
+fn the_next_one_is_of_the_kind_asked_for() {
+    let mut s = board();
+    let a = id(&s.execute("board.shape", &json!({"shape": "diamond", "x": 0, "y": 0, "width": 200, "height": 120, "color": "blue"})).unwrap(), "id");
+    let colour = |s: &Session, n: NodeId| node(s, node(s, n).children[0]).fills[0].solid_color();
+    let r = s.execute("board.addConnected", &json!({"id": a, "at": [600, 60], "shape": "ellipse"})).unwrap();
+    let b = id(&r, "id");
+    assert!(matches!(node(&s, b).board, Some(BoardItem::Shape { shape: BoardShape::Ellipse })), "the kind asked for");
+    assert_eq!((node(&s, b).width, node(&s, b).height), (node(&s, a).width, node(&s, a).height), "the shape's size");
+    assert_eq!(colour(&s, b), colour(&s, a), "the shape's colour");
+    assert!(connector(&s, id(&r, "connector")).to.node() == Some(b), "joined");
+    let r = s.execute("board.addConnected", &json!({"id": a, "side": "below", "shape": "sticky"})).unwrap();
+    assert!(matches!(node(&s, id(&r, "id")).board, Some(BoardItem::Sticky { .. })), "a sticky");
+    // After a sticky: a shape as big as a new one.
+    let st = id(&s.execute("board.sticky", &json!({"x": 2000, "y": 0})).unwrap(), "id");
+    let fresh = id(&s.execute("board.shape", &json!({"shape": "rectangle", "x": 4000, "y": 0})).unwrap(), "id");
+    let r = s.execute("board.addConnected", &json!({"id": st, "shape": "rectangle"})).unwrap();
+    let c = id(&r, "id");
+    assert!(matches!(node(&s, c).board, Some(BoardItem::Shape { shape: BoardShape::Rectangle })));
+    assert_eq!((node(&s, c).width, node(&s, c).height), (node(&s, fresh).width, node(&s, fresh).height), "a new shape's size");
+    assert_eq!(colour(&s, c), node(&s, st).fills[0].solid_color(), "the sticky's colour");
+    assert!(s.execute("board.addConnected", &json!({"id": a, "shape": "cloud"})).is_err());
+}

@@ -17,7 +17,7 @@ use crate::invite::{Endpoint, Invite, Lookup};
 use crate::join::ask;
 use crate::net::{Duplex, NetLimits, config, open};
 pub(crate) use crate::requests::REFUSED;
-use crate::requests::{code_requests, comment_request, hosting_error, link_requests, made_comment, made_links, shared};
+use crate::requests::{code_requests, comment_request, directory_error, hosting_error, link_requests, made_comment, made_links, shared};
 
 type Ws = WebSocket<Duplex>;
 
@@ -128,15 +128,20 @@ pub fn share(
     Ok(Some(shared(server, file, links, codes)))
 }
 
-/// Send one library request about the file behind share link `link`; the reply. Fails when the
-/// link isn't one, the server can't be reached or refuses the link (a request it can't do is a
+/// Send one library request about the file behind share link `link` (or a file of a server's team
+/// list: the server is asked for its link first); the reply. Fails when the link isn't one, the
+/// server can't be reached or refuses the link (a request it can't do is a
 /// [`LibraryReply::Failed`] reply). Never echoes the link.
 pub fn library(link: &str, req: LibraryReq, limits: &NetLimits, timeout: Duration) -> Result<LibraryReply, String> {
     let lib = |m: ServerMsg| match m {
         ServerMsg::Library(r) => Some(*r),
         _ => None,
     };
-    let invite = Invite::parse(link)?;
+    let (mut invite, team) = Invite::parse_library(link)?;
+    if team {
+        let (file, token) = resolve(&invite, &Lookup::Team, limits, timeout)?;
+        invite = invite.with_team_token(&file, token)?;
+    }
     let open = OpenLibrary { protocol: PROTOCOL, file: invite.file, token: invite.token, client_version: message::client_version() };
     let mut ws = connect(&invite.server, limits, timeout)?;
     send(&mut ws, &ClientMsg::OpenLibrary(open))?;
@@ -165,8 +170,7 @@ pub fn plugins(server: &Endpoint, key: &str, req: PluginReq, limits: &NetLimits,
     match reply(&mut ws, limits, pick) {
         Ok(PluginReply::Ready { .. }) => {}
         // An older server can't read the request at all.
-        Err(e) if e.contains("couldn't be read") => return Err(format!("{} has no plugin directory (update the server)", server.display())),
-        Err(e) => return Err(e),
+        Err(e) => return Err(directory_error(server, e)),
         Ok(other) => return Err(format!("the server answered {other:?} instead of opening its plugin directory")),
     }
     send(&mut ws, &ClientMsg::Plugins(req))?;
@@ -206,7 +210,17 @@ fn send(ws: &mut Ws, msg: &ClientMsg) -> Result<(), String> {
 
 /// The next answer `pick` takes, or why there is none.
 fn reply<T>(ws: &mut Ws, limits: &NetLimits, pick: impl Fn(ServerMsg) -> Option<T>) -> Result<T, String> {
+    // One deadline for the whole answer: pings, pongs and a message trickling in each renew the
+    // read timeout, so without it a server could keep a request (and the refresh permit the
+    // caller holds) waiting for as long as it liked.
+    // The request-reply bound, not the session idle one: a publish uploads a whole file and can
+    // legitimately take minutes to be answered (see `connect`).
+    let until = std::time::Instant::now() + limits.request_reply_timeout;
+    ws.get_mut().read_until(Some(until));
     loop {
+        if std::time::Instant::now() >= until {
+            return Err("no answer from the server (it took too long)".into());
+        }
         return match ws.read() {
             Ok(Message::Binary(b)) => match message::decode::<ServerMsg>(&b, limits.max_server_message) {
                 Ok(ServerMsg::Refused { reason }) => Err(format!("{REFUSED}{reason}")),
@@ -241,7 +255,7 @@ mod tests {
             }
         });
         let limits = NetLimits { idle_timeout: idle, ..NetLimits::default() };
-        let server = Endpoint { host: addr.to_string(), path: "/".into(), secure: false };
+        let server = Endpoint { host: addr.to_string(), path: "/".into(), secure: false, cert: None };
         let ws = connect(&server, &limits, Duration::from_secs(2)).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -249,6 +263,27 @@ mod tests {
             let _ = tx.send(());
         });
         rx.recv_timeout(Duration::from_secs(3)).is_ok()
+    }
+
+    /// A server that keeps pinging and never answers ends the wait at the request-reply bound.
+    #[test]
+    fn reply_gives_up_at_the_request_reply_deadline_against_a_pinging_server() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            if let Ok(mut ws) = tungstenite::accept(s) {
+                while ws.send(Message::Ping(Bytes::new())).is_ok() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+        let limits = NetLimits { request_reply_timeout: Duration::from_millis(400), ..NetLimits::default() };
+        let server = Endpoint { host: addr.to_string(), path: "/".into(), secure: false, cert: None };
+        let mut ws = connect(&server, &limits, Duration::from_secs(2)).unwrap();
+        let started = std::time::Instant::now();
+        assert!(reply::<()>(&mut ws, &limits, |_| None).is_err());
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
     }
 
     /// A server that keeps pinging and never answers the close must not pin `close` forever.

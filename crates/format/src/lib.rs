@@ -17,90 +17,57 @@
 //! [`rest`] imports the public REST API file JSON; [`fig`] imports `.fig` files (best effort).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod dtcg;
 pub mod fig;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod image_store;
 pub mod jpeg;
 pub mod library;
+#[cfg_attr(target_arch = "wasm32", path = "penpot_web.rs")]
 pub mod penpot;
+pub mod raw;
 pub mod rest;
+#[cfg_attr(target_arch = "wasm32", path = "sketch_web.rs")]
 pub mod sketch;
+mod sketch_api;
+#[cfg(not(target_arch = "wasm32"))]
+mod streaming_save;
 pub mod thumbnail;
+pub mod video;
 
 pub use density::{pixel_density, placed_size};
+#[cfg(not(target_arch = "wasm32"))]
+pub use image_store::{DEFAULT_ENCODED_CACHE_BYTES, ZipImageStore};
 pub use library::{is_valid_library_id, read_library, read_library_within};
+#[cfg(not(target_arch = "wasm32"))]
+pub use streaming_save::{collect_live_images, save_file_with_history};
 
 mod density;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Seek, Write};
+use std::io::Write;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 
 use figcraft_doc::{Document, ImageData};
-use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize, Serializer};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use sha2::Digest;
 
-pub const EXTENSION: &str = "figcraft";
-pub const FORMAT: &str = "figcraft";
-pub const VERSION: u32 = 1;
-/// Largest archive member we read (guards against zip bombs).
-const MAX_MEMBER: u64 = 512 * 1024 * 1024;
-/// `document.json` may unpack to [`DOCUMENT_RATIO`] times what it takes in the archive, within
-/// [`MAX_MEMBER`] and [`MAX_DOCUMENT`]: a large document saved by us (a 900 000-layer file packs
-/// 1.48 GB into 244 MB) opens again, while a small archive still can't unpack into gigabytes.
-/// 32-bit targets (wasm32) have a 4 GB address space in all, so their ceiling is lower.
-const DOCUMENT_RATIO: u64 = 16;
-#[cfg(not(target_pointer_width = "32"))]
-const MAX_DOCUMENT: u64 = 4 * 1024 * 1024 * 1024;
-#[cfg(target_pointer_width = "32")]
-const MAX_DOCUMENT: u64 = 1024 * 1024 * 1024;
-/// Most versions a file keeps: saving more is refused, extra entries in a file are skipped.
-pub const MAX_VERSIONS: usize = 100;
+pub use craft_figcraft_format::{
+    BRANCH_INDEX, BranchEntry as NativeBranchEntry, BranchIndex as NativeBranchIndex, BranchState as NativeBranchState, DOCUMENT_RATIO, EXTENSION,
+    FORMAT, FormatError, IMAGE_BUDGET, ImageBudget, MAX_BRANCHES, MAX_DOCUMENT, MAX_MEMBER, MAX_UNPACKED, MAX_VERSION_BYTES, MAX_VERSION_DESCRIPTION,
+    MAX_VERSION_INDEX, MAX_VERSION_NAME, MAX_VERSIONS, ReadBudget, VERSION, VersionEntry as NativeVersionEntry, VersionIndex as NativeVersionIndex,
+    clip, document_limit, is_valid_version_id,
+};
+#[cfg(test)]
+const JSON_LEVEL: i64 = 3;
 /// The export warning for colour calculations that resolve to nothing (an operand missing, or more
 /// than 32 variables to read), shared by the Penpot and `.fig` exports.
 pub(crate) const CALCULATIONS_LEFT_OUT: &str = "colour calculations that don't resolve were left out";
-/// Longest version name and description kept (chars).
-pub const MAX_VERSION_NAME: usize = 200;
-pub const MAX_VERSION_DESCRIPTION: usize = 2000;
-/// Largest version index and total size of the version snapshots read from one file.
-const MAX_VERSION_INDEX: u64 = 16 * 1024 * 1024;
-const MAX_VERSION_BYTES: u64 = 1024 * 1024 * 1024;
-/// Most images, and image bytes together, read from one file (members past it are left out).
-const IMAGE_BUDGET: ImageBudget = ImageBudget { images: 20_000, bytes: 4 * 1024 * 1024 * 1024 };
-/// Most bytes one open of a `.figcraft` file unpacks, every area together: its document, images,
-/// published library, version history and branches ([`Unpacked`], #1079). Each area keeps its own
-/// cap; their sum was about 10 GB. Read in that order, the document (a 900 000-layer one unpacks
-/// to 1.5 GB) and the images up to their own 4 GiB cap fit, so a file whose images pass that cap
-/// (#1313: an 84 MiB document with 7.3 GiB of images) keeps as many as before; the history and
-/// branches share what is left. 32-bit targets (wasm32) have 4 GB of address space in all.
-#[cfg(not(target_pointer_width = "32"))]
-const MAX_UNPACKED: u64 = 6 * 1024 * 1024 * 1024;
-#[cfg(target_pointer_width = "32")]
-const MAX_UNPACKED: u64 = 2 * 1024 * 1024 * 1024;
-const BRANCH_INDEX: &str = "branches/index.json";
-/// Most branches a file keeps: making more is refused, extra entries in a file are skipped.
-pub const MAX_BRANCHES: usize = 100;
-/// Deflate level of JSON members (see [`json_options`]).
-const JSON_LEVEL: i64 = 3;
-
-#[derive(Debug)]
-pub enum FormatError {
-    Io(String),
-    Corrupt(String),
-    Newer(u32),
-}
-
-impl std::fmt::Display for FormatError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            FormatError::Io(e) => write!(f, "{e}"),
-            FormatError::Corrupt(e) => write!(f, "not a valid FigCraft file: {e}"),
-            FormatError::Newer(v) => write!(f, "this file was saved by a newer FigCraft (format version {v})"),
-        }
-    }
-}
-
-impl std::error::Error for FormatError {}
 
 /// One entry of a file's version history: a named snapshot of the document.
 #[derive(Clone, Debug)]
@@ -113,11 +80,11 @@ pub struct Version {
     pub time: u64,
     /// Saved automatically (a checkpoint) rather than by the user.
     pub auto: bool,
-    snapshot: Snapshot,
+    pub(crate) snapshot: Snapshot,
 }
 
 #[derive(Clone, Debug)]
-enum Snapshot {
+pub(crate) enum Snapshot {
     /// Saved in this session (or already read).
     Doc(Arc<Document>),
     /// As read from a file: its `document.json`-style JSON, parsed on first use, and the images
@@ -147,6 +114,7 @@ impl Version {
                 let text = std::str::from_utf8(json).map_err(|e| FormatError::Corrupt(e.to_string()))?;
                 let (mut doc, _) = from_json(text)?;
                 doc.images = images.clone();
+                restore_image_dimensions(text, &mut doc.images)?;
                 Ok(Arc::new(doc))
             }
         }
@@ -191,16 +159,6 @@ pub struct Branch {
     pub versions: Vec<Version>,
 }
 
-/// Whether `id` can name a version (and its archive entry).
-pub fn is_valid_version_id(id: &str) -> bool {
-    (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
-/// `s` cut to at most `max` chars.
-pub fn clip(s: &str, max: usize) -> String {
-    s.chars().take(max).collect()
-}
-
 /// A file as read: the document, the repairs made (and versions skipped), and its version
 /// history, oldest first.
 #[derive(Debug)]
@@ -224,52 +182,117 @@ pub fn image_hash(bytes: &[u8]) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Register encoded image bytes with the document; returns the hash and pixel size.
+/// Whether decoding image `bytes` keeps their pixels as stored. FigCraft draws a JPEG, PNG or
+/// TIFF as stored, whatever its EXIF orientation says; a HEIF photo's rotation, mirror and crop
+/// are part of the picture (the container's `irot`, `imir` and `clap`, which its EXIF only
+/// mirrors), so a HEIF decodes as a viewer shows it. Every decode of a document's images and
+/// [`add_image`]'s size go by this, so the size a layer gets and the pixels drawn in it agree.
+pub fn keeps_stored_orientation(bytes: &[u8]) -> bool {
+    craft_image_codecs::detect(bytes) != Some(craft_image_codecs::Format::Heif)
+}
+
+/// Pixel dimensions of encoded image `bytes` as they decode: as stored (without the EXIF
+/// orientation swap), a HEIF as shown ([`keeps_stored_orientation`]), a video its picture.
+fn stored_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
+    if let Some(size) = video::size(bytes) {
+        return Ok(size);
+    }
+    // The browser build has no HEIF reader: `add_image` refuses a HEIF there first (`desktop_image_format`).
+    #[cfg(not(target_arch = "wasm32"))]
+    if !keeps_stored_orientation(bytes) {
+        return craft_heif::probe(bytes).map(|info| (info.width, info.height)).map_err(|e| e.to_string());
+    }
+    match craft_image_codecs::probe_stored_size(bytes, &craft_image_codecs::Limits::default()) {
+        Ok(dims) => Ok(dims),
+        Err(craft_image_codecs::CodecError::Unsupported { .. }) => craft_image_codecs::probe_allocation_size(bytes).map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Register encoded image bytes with the document; returns the hash and pixel size. A camera raw
+/// file is developed first and the document keeps the developed picture (see [`raw`]).
 pub fn add_image(doc: &mut Document, bytes: Vec<u8>) -> Result<(String, u32, u32), FormatError> {
-    let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bytes))
-        .with_guessed_format()
-        .map_err(|e| FormatError::Corrupt(e.to_string()))?
-        .into_dimensions()
-        .map_err(|e| FormatError::Corrupt(format!("unsupported image: {e}")))?;
+    let bytes = developed_if_raw(bytes)?;
+    if let Some(format) = desktop_image_format(&bytes) {
+        return Err(FormatError::Corrupt(format!("{} images require the desktop app; convert to PNG, JPEG or WebP for the browser", format.name())));
+    }
+    let (w, h) = stored_dimensions(&bytes).map_err(|e| FormatError::Corrupt(format!("unsupported image: {e}")))?;
     let hash = image_hash(&bytes);
-    doc.images.insert(hash.clone(), ImageData { bytes: Arc::new(bytes), width: w, height: h });
+    doc.images.insert(hash.clone(), ImageData::new(Arc::new(bytes), w, h));
     Ok((hash, w, h))
+}
+
+/// Less-common codecs omitted from the browser package; desktop keeps the full codec set.
+fn desktop_image_format(bytes: &[u8]) -> Option<craft_image_codecs::Format> {
+    use craft_image_codecs::Format;
+    if !cfg!(target_arch = "wasm32") {
+        return None;
+    }
+    craft_image_codecs::detect(bytes).filter(|format| {
+        matches!(
+            format,
+            Format::Dds
+                | Format::Dicom
+                | Format::Dpx
+                | Format::Cineon
+                | Format::OpenExr
+                | Format::Fits
+                | Format::Iff
+                | Format::Jp2
+                | Format::JpegLs
+                | Format::Pnm
+                | Format::Tga
+                | Format::Tiff
+                | Format::Xpm
+                | Format::Heif
+        )
+    })
+}
+
+/// `bytes`, or the picture developed from them when they are a camera raw file. Camera makers
+/// write raw files in TIFF containers, so a TIFF the raw reader claims but can't develop stays the
+/// TIFF it is when it reads as one.
+fn developed_if_raw(bytes: Vec<u8>) -> Result<Vec<u8>, FormatError> {
+    if !raw::is_camera_raw(&bytes) {
+        return Ok(bytes);
+    }
+    if !raw::SUPPORTED {
+        return Err(raw::unavailable());
+    }
+    match raw::develop(&bytes) {
+        Ok(developed) => Ok(developed.bytes),
+        Err(_) if stored_dimensions(&bytes).is_ok() => Ok(bytes),
+        Err(e) => Err(e),
+    }
 }
 
 /// Image bytes with their pixel size (0×0 when they can't be decoded).
 pub(crate) fn image_data(data: Vec<u8>) -> ImageData {
-    let (w, h) =
-        image::ImageReader::new(std::io::Cursor::new(&data)).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok()).unwrap_or((0, 0));
-    ImageData { bytes: Arc::new(data), width: w, height: h }
+    let (w, h) = stored_dimensions(&data).unwrap_or((0, 0));
+    ImageData::new(Arc::new(data), w, h)
 }
 
-/// `document.json`: the format header, the image index and the document's own fields, written
-/// straight from the document (no intermediate JSON tree).
-#[derive(Serialize)]
-struct DocumentJson<'a> {
-    format: &'static str,
-    version: u32,
-    #[serde(rename = "imageIndex", serialize_with = "image_index")]
-    images: &'a BTreeMap<String, ImageData>,
-    #[serde(flatten)]
-    doc: &'a Document,
-}
+/// The image hashes a `document.json` lists in its `imageIndex` (`None` without one).
+type ImageIndex = Option<BTreeSet<String>>;
 
-impl<'a> DocumentJson<'a> {
-    fn new(doc: &'a Document) -> Self {
-        Self { format: FORMAT, version: VERSION, images: &doc.images, doc }
+/// Retain native metadata for codecs this build cannot probe. Decoders still enforce their
+/// own allocation limits; these dimensions never authorize decoding or allocation.
+fn restore_image_dimensions(text: &str, images: &mut BTreeMap<String, ImageData>) -> Result<(), FormatError> {
+    let header = craft_figcraft_format::read_header(text).map_err(|e| FormatError::Corrupt(e.to_string()))?;
+    for (hash, (width, height)) in header.image_dimensions {
+        if let Some(image) = images.get_mut(&hash).filter(|image| image.width == 0 && image.height == 0) {
+            image.width = width;
+            image.height = height;
+        }
     }
+    Ok(())
 }
 
-/// The `imageIndex`: `[{hash, width, height}]` for every image the document holds.
-fn image_index<S: Serializer>(images: &&BTreeMap<String, ImageData>, s: S) -> Result<S::Ok, S::Error> {
-    #[derive(Serialize)]
-    struct Entry<'a> {
-        hash: &'a str,
-        width: u32,
-        height: u32,
-    }
-    s.collect_seq(images.iter().map(|(hash, i)| Entry { hash, width: i.width, height: i.height }))
+pub(crate) fn native_image_index(doc: &Document) -> Vec<craft_figcraft_format::ImageIndexEntry> {
+    doc.images
+        .iter()
+        .map(|(hash, image)| craft_figcraft_format::ImageIndexEntry { hash: hash.clone(), width: image.width, height: image.height })
+        .collect()
 }
 
 /// A serializer adapter that writes `0` in place of every NaN or infinite float. JSON has no such
@@ -278,7 +301,7 @@ fn image_index<S: Serializer>(images: &&BTreeMap<String, ImageData>, s: S) -> Re
 struct Finite<S>(S);
 
 /// Serializes a value through a [`Finite`] adapter around the serializer it is written with.
-struct FiniteValue<'a, T: ?Sized>(&'a T);
+pub(crate) struct FiniteValue<'a, T: ?Sized>(pub(crate) &'a T);
 
 impl<T: ?Sized + Serialize> Serialize for FiniteValue<'_, T> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
@@ -452,13 +475,17 @@ impl<S: serde::ser::SerializeStructVariant> serde::ser::SerializeStructVariant f
 /// Serialize the document (without images) to the JSON value stored in `document.json`.
 /// NaN and infinite numbers are written as `0`.
 pub fn to_json(doc: &Document) -> Result<Value, FormatError> {
-    DocumentJson::new(doc).serialize(Finite(serde_json::value::Serializer)).map_err(io_err)
+    {
+        let mut bytes = Vec::new();
+        craft_figcraft_format::write_document_json(&FiniteValue(doc), &native_image_index(doc), &mut bytes).map_err(io_err)?;
+        serde_json::from_slice(&bytes).map_err(io_err)
+    }
 }
 
 /// Write the document (without images) as `document.json` content to `w`.
 /// NaN and infinite numbers are written as `0`.
 pub fn write_json(doc: &Document, w: impl Write) -> Result<(), FormatError> {
-    DocumentJson::new(doc).serialize(Finite(&mut serde_json::Serializer::new(w))).map_err(io_err)
+    craft_figcraft_format::write_document_json(&FiniteValue(doc), &native_image_index(doc), w).map_err(io_err)
 }
 
 /// Parse `document.json` content.
@@ -466,109 +493,56 @@ pub fn from_json(text: &str) -> Result<(Document, Vec<String>), FormatError> {
     parse_json(text).map(|(doc, issues, _)| (doc, issues))
 }
 
-/// The image hashes a `document.json` lists in its `imageIndex` (`None` without one).
-type ImageIndex = Option<BTreeSet<String>>;
-
-/// The header of a `document.json` (its format version and image index), read in a pass that
-/// skips over everything else without building it.
-#[derive(Default)]
-struct Header {
-    version: Option<u64>,
-    images: ImageIndex,
-}
-
-impl<'de> Deserialize<'de> for Header {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct HeaderVisitor;
-        impl<'de> Visitor<'de> for HeaderVisitor {
-            type Value = Header;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a FigCraft document object")
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Header, A::Error> {
-                let mut h = Header::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "version" => h.version = map.next_value::<Value>()?.as_u64(),
-                        "imageIndex" => {
-                            h.images = map
-                                .next_value::<Value>()?
-                                .as_array()
-                                .map(|a| a.iter().filter_map(|i| i.get("hash").and_then(Value::as_str).map(str::to_string)).collect());
-                        }
-                        _ => {
-                            map.next_value::<IgnoredAny>()?;
-                        }
-                    }
-                }
-                Ok(h)
-            }
-        }
-        d.deserialize_map(HeaderVisitor)
-    }
-}
-
 /// Parse `document.json` content; also returns its [`ImageIndex`]. The header is checked first
 /// (a newer file is refused before its document is read), then the document is deserialized
 /// straight from the text.
 fn parse_json(text: &str) -> Result<(Document, Vec<String>, ImageIndex), FormatError> {
-    let corrupt = |e: serde_json::Error| FormatError::Corrupt(e.to_string());
-    let header: Header = serde_json::from_str(text).map_err(corrupt)?;
-    if let Some(ver) = header.version
-        && ver > u64::from(VERSION)
-    {
-        return Err(FormatError::Newer(u32::try_from(ver).unwrap_or(u32::MAX)));
-    }
-    let mut doc: Document = serde_json::from_str(text).map_err(corrupt)?;
+    let (mut doc, header) = craft_figcraft_format::read_document_json::<Document>(text).map_err(|e| match e {
+        craft_figcraft_format::ReadDocumentError::Json(error) => FormatError::Corrupt(error.to_string()),
+        craft_figcraft_format::ReadDocumentError::NewerVersion(error) => FormatError::Newer(error.0),
+    })?;
+    let images = header.images.map(|hashes| hashes.into_iter().collect());
     let issues = doc.validate();
     if !issues.is_empty() {
         doc.repair();
     }
-    Ok((doc, issues, header.images))
+    Ok((doc, issues, images))
 }
 
 pub(crate) fn io_err(e: impl std::fmt::Display) -> FormatError {
     FormatError::Io(e.to_string())
 }
 
-/// Add one member to the archive.
-pub(crate) fn put<W: Write + Seek>(
-    z: &mut zip::ZipWriter<W>,
+/// JSON compression for legacy Penpot test fixtures.
+#[cfg(test)]
+pub(crate) fn json_options() -> zip::write::SimpleFileOptions {
+    zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).compression_level(Some(JSON_LEVEL))
+}
+
+/// Add one member to the native archive.
+pub(crate) fn put(
+    z: &mut craft_figcraft_format::ArchiveWriter,
     name: &str,
-    opts: zip::write::SimpleFileOptions,
+    compression: craft_figcraft_format::Compression,
     bytes: &[u8],
 ) -> Result<(), FormatError> {
-    z.start_file(name, opts).map_err(io_err)?;
-    z.write_all(bytes).map_err(io_err)
+    z.add(name, bytes, compression).map_err(io_err)
 }
 
 /// `files` (name, bytes; a `/` in a name makes a folder) as one zip archive: several exports
 /// delivered as a single download (#969).
 pub fn zip_files<'a>(files: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> Result<Vec<u8>, FormatError> {
-    let mut buf = std::io::Cursor::new(Vec::new());
-    {
-        let mut z = zip::ZipWriter::new(&mut buf);
-        for (name, bytes) in files {
-            put(&mut z, name, zip::write::SimpleFileOptions::default(), bytes)?;
-        }
-        z.finish().map_err(io_err)?;
-    }
-    Ok(buf.into_inner())
+    craft_figcraft_format::write_archive(files.into_iter().map(|(name, bytes)| craft_figcraft_format::Member {
+        name,
+        bytes,
+        compression: craft_figcraft_format::Compression::Deflated,
+    }))
+    .map_err(io_err)
 }
 
 /// Add `doc` as a `document.json`-style member, serialized straight into the compressor.
-fn put_json<W: Write + Seek>(z: &mut zip::ZipWriter<W>, name: &str, doc: &Document) -> Result<(), FormatError> {
-    z.start_file(name, json_options()).map_err(io_err)?;
-    // The serializer writes many small pieces: batch them before they reach the compressor.
-    let mut w = std::io::BufWriter::with_capacity(1 << 16, z);
-    write_json(doc, &mut w)?;
-    w.flush().map_err(io_err)
-}
-
-/// How JSON members are compressed. Document JSON is very repetitive: a fast level compresses it
-/// nearly as well as the default one (about 15% larger) in half the time.
-pub(crate) fn json_options() -> zip::write::SimpleFileOptions {
-    zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).compression_level(Some(JSON_LEVEL))
+fn put_json(z: &mut craft_figcraft_format::ArchiveWriter, name: &str, doc: &Document) -> Result<(), FormatError> {
+    z.add_document_json(name, &FiniteValue(doc), &native_image_index(doc)).map_err(io_err)
 }
 
 /// Write a `.figcraft` archive to bytes.
@@ -588,50 +562,63 @@ pub fn save_bytes_with_history(
     versions: &[Version],
     branches: &[Branch],
 ) -> Result<Vec<u8>, FormatError> {
-    let mut buf = std::io::Cursor::new(Vec::new());
-    {
-        let mut z = zip::ZipWriter::new(&mut buf);
-        let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-        put_json(&mut z, "document.json", doc)?;
-        // Every image once, whether the document, a version or a branch uses it.
-        let mut written = BTreeSet::new();
-        let branch_images = branches.iter().flat_map(|b| [&b.base.images, &b.head.images].into_iter().chain(b.versions.iter().map(Version::images)));
-        for (hash, img) in std::iter::once(&doc.images).chain(versions.iter().map(Version::images)).chain(branch_images).flatten() {
-            if written.insert(hash) {
-                put(&mut z, &format!("images/{hash}"), stored, &img.bytes)?;
-            }
+    let mut z = craft_figcraft_format::ArchiveWriter::new();
+    let stored = craft_figcraft_format::Compression::Stored;
+    put_json(&mut z, "document.json", doc)?;
+    // Every image once, whether the document, a version or a branch uses it.
+    let mut written = BTreeSet::new();
+    let branch_images = branches.iter().flat_map(|b| [&b.base.images, &b.head.images].into_iter().chain(b.versions.iter().map(Version::images)));
+    for (hash, img) in std::iter::once(&doc.images).chain(versions.iter().map(Version::images)).chain(branch_images).flatten() {
+        if written.insert(hash) {
+            let bytes = img.bytes().ok_or_else(|| FormatError::Io(format!("images/{hash}: image data unavailable in backing archive")))?;
+            put(&mut z, &format!("images/{hash}"), stored, bytes.as_slice())?;
         }
-        if let Some(t) = thumbnail_png {
-            put(&mut z, "thumbnail.png", stored, t)?;
-        }
-        put_versions(&mut z, "versions", versions)?;
-        if !branches.is_empty() {
-            let mut ids = BTreeSet::new();
-            let mut index = Vec::with_capacity(branches.len());
-            for b in branches {
-                if !is_valid_version_id(&b.id) || !ids.insert(b.id.as_str()) {
-                    return Err(FormatError::Io(format!("invalid or duplicate branch id `{}`", b.id)));
-                }
-                put_json(&mut z, &format!("branches/{}/base.json", b.id), &b.base)?;
-                put_json(&mut z, &format!("branches/{}/head.json", b.id), &b.head)?;
-                put_versions(&mut z, &format!("branches/{}/versions", b.id), &b.versions)?;
-                let images = |d: &Document| d.images.keys().cloned().collect::<Vec<String>>();
-                index.push(json!({"id": b.id, "name": b.name, "time": b.time, "client": b.client, "state": b.state,
-                    "baseImages": images(&b.base), "headImages": images(&b.head)}));
-            }
-            put(&mut z, BRANCH_INDEX, json_options(), &serde_json::to_vec(&json!({"branches": index})).map_err(io_err)?)?;
-        }
-        if let Some(lib) = &doc.published {
-            library::write(&mut z, lib, &written)?;
-        }
-        z.finish().map_err(io_err)?;
     }
-    Ok(buf.into_inner())
+    if let Some(t) = thumbnail_png {
+        put(&mut z, "thumbnail.png", stored, t)?;
+    }
+    put_versions(&mut z, "versions", versions)?;
+    if !branches.is_empty() {
+        let mut ids = BTreeSet::new();
+        let mut index = Vec::with_capacity(branches.len());
+        for b in branches {
+            if !is_valid_version_id(&b.id) || !ids.insert(b.id.as_str()) {
+                return Err(FormatError::Io(format!("invalid or duplicate branch id `{}`", b.id)));
+            }
+            put_json(&mut z, &format!("branches/{}/base.json", b.id), &b.base)?;
+            put_json(&mut z, &format!("branches/{}/head.json", b.id), &b.head)?;
+            put_versions(&mut z, &format!("branches/{}/versions", b.id), &b.versions)?;
+            let images = |d: &Document| d.images.keys().cloned().collect::<Vec<String>>();
+            index.push(NativeBranchEntry {
+                id: b.id.clone(),
+                name: b.name.clone(),
+                time: b.time,
+                client: b.client,
+                state: match b.state {
+                    BranchState::Active => NativeBranchState::Active,
+                    BranchState::Merged => NativeBranchState::Merged,
+                    BranchState::Archived => NativeBranchState::Archived,
+                },
+                base_images: images(&b.base),
+                head_images: images(&b.head),
+            });
+        }
+        put(
+            &mut z,
+            BRANCH_INDEX,
+            craft_figcraft_format::Compression::Level(3),
+            &craft_figcraft_format::write_branch_index(&NativeBranchIndex { branches: index }).map_err(io_err)?,
+        )?;
+    }
+    if let Some(lib) = &doc.published {
+        library::write(&mut z, lib, &written)?;
+    }
+    z.finish().map_err(io_err)
 }
 
 /// Write version history `versions` (oldest first) under `dir`: `<dir>/index.json` and one
 /// `<dir>/<id>.json` snapshot per version. Nothing when there are none.
-fn put_versions<W: Write + Seek>(z: &mut zip::ZipWriter<W>, dir: &str, versions: &[Version]) -> Result<(), FormatError> {
+fn put_versions(z: &mut craft_figcraft_format::ArchiveWriter, dir: &str, versions: &[Version]) -> Result<(), FormatError> {
     if versions.is_empty() {
         return Ok(());
     }
@@ -644,16 +631,23 @@ fn put_versions<W: Write + Seek>(z: &mut zip::ZipWriter<W>, dir: &str, versions:
         let name = format!("{dir}/{}.json", v.id);
         match &v.snapshot {
             Snapshot::Doc(d) => put_json(z, &name, d)?,
-            Snapshot::Stored { json, .. } => put(z, &name, json_options(), json)?,
+            Snapshot::Stored { json, .. } => put(z, &name, craft_figcraft_format::Compression::Level(3), json)?,
         }
-        let images: Vec<&String> = v.images().keys().collect();
-        let mut entry = json!({"id": v.id, "name": v.name, "description": v.description, "time": v.time, "images": images});
-        if v.auto {
-            entry["auto"] = json!(true);
-        }
-        index.push(entry);
+        index.push(NativeVersionEntry {
+            id: v.id.clone(),
+            name: v.name.clone(),
+            description: v.description.clone(),
+            time: v.time,
+            auto: v.auto,
+            images: v.images().keys().cloned().collect(),
+        });
     }
-    put(z, &format!("{dir}/index.json"), json_options(), &serde_json::to_vec(&json!({"versions": index})).map_err(io_err)?)?;
+    put(
+        z,
+        &format!("{dir}/index.json"),
+        craft_figcraft_format::Compression::Level(3),
+        &craft_figcraft_format::write_version_index(&NativeVersionIndex { versions: index }).map_err(io_err)?,
+    )?;
     Ok(())
 }
 
@@ -662,68 +656,23 @@ pub fn load_bytes(bytes: &[u8]) -> Result<(Document, Vec<String>), FormatError> 
     load_bytes_with_versions(bytes).map(|l| (l.doc, l.issues))
 }
 
-/// Read archive member `name`, refusing members larger than `limit` bytes.
-pub(crate) fn read_member<R: Read + Seek>(z: &mut zip::ZipArchive<R>, name: &str, limit: u64) -> Result<Vec<u8>, FormatError> {
+/// Read a member from a foreign ZIP archive, refusing entries larger than `limit`.
+#[cfg(test)]
+pub(crate) fn read_member<R: Read + std::io::Seek>(z: &mut zip::ZipArchive<R>, name: &str, limit: u64) -> Result<Vec<u8>, FormatError> {
     let f = z.by_name(name).map_err(|e| FormatError::Corrupt(format!("{name}: {e}")))?;
-    let too_large = || FormatError::Corrupt(format!("{name} is too large"));
     if f.size() > limit {
-        return Err(too_large());
+        return Err(FormatError::Corrupt(format!("{name} is too large")));
     }
     let mut data = Vec::new();
     f.take(limit.saturating_add(1)).read_to_end(&mut data).map_err(|e| FormatError::Corrupt(format!("{name}: {e}")))?;
     if data.len() as u64 > limit {
-        return Err(too_large());
+        return Err(FormatError::Corrupt(format!("{name} is too large")));
     }
     Ok(data)
 }
 
-/// What one file open may still unpack, every area together ([`MAX_UNPACKED`]).
-pub(crate) struct Unpacked {
-    left: u64,
-    total: u64,
-}
-
-impl Unpacked {
-    pub(crate) fn new(total: u64) -> Self {
-        Self { left: total, total }
-    }
-
-    /// Why a member is left out once the total is spent.
-    fn passed(&self) -> String {
-        match self.total / (1024 * 1024) {
-            0 => format!("too large: the file's contents together pass {} bytes", self.total),
-            mb => format!("too large: the file's contents together pass {mb} MB"),
-        }
-    }
-
-    /// Whether member `name` (by its recorded size) needs more than is left.
-    fn exceeded<R: Read + Seek>(&self, z: &mut zip::ZipArchive<R>, name: &str) -> bool {
-        z.by_name(name).is_ok_and(|f| f.size() > self.left)
-    }
-
-    /// [`read_member`] within `limit` (the area's own cap) and what is left of the total, which the
-    /// member then uses up.
-    pub(crate) fn read<R: Read + Seek>(&mut self, z: &mut zip::ZipArchive<R>, name: &str, limit: u64) -> Result<Vec<u8>, FormatError> {
-        if self.exceeded(z, name) && z.by_name(name).is_ok_and(|f| f.size() <= limit) {
-            return Err(FormatError::Corrupt(format!("{name}: {}", self.passed())));
-        }
-        let data = read_member(z, name, limit.min(self.left))?;
-        self.left = self.left.saturating_sub(data.len() as u64);
-        Ok(data)
-    }
-}
-
-/// Largest `document.json` read from an archive of `len` bytes in which it takes `packed`.
-pub(crate) fn document_limit(packed: u64, len: u64) -> u64 {
-    packed.min(len).saturating_mul(DOCUMENT_RATIO).clamp(MAX_MEMBER, MAX_DOCUMENT)
-}
-
-/// How many images, and how many bytes of them together, one file may give.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ImageBudget {
-    pub images: usize,
-    pub bytes: u64,
-}
+/// The remaining archive-wide expansion budget while the app maps native records.
+pub(crate) type Unpacked = ReadBudget;
 
 /// Read a `.figcraft` archive (or bare JSON) with its version history.
 pub fn load_bytes_with_versions(bytes: &[u8]) -> Result<Loaded, FormatError> {
@@ -743,22 +692,28 @@ pub(crate) fn load_limited(bytes: &[u8], budget: ImageBudget, total: u64) -> Res
         let (doc, issues) = from_json(text)?;
         return Ok(Loaded { issues, ..Loaded::from(doc) });
     }
-    let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| FormatError::Corrupt(e.to_string()))?;
-    let packed = z.by_name("document.json").map(|f| f.compressed_size()).unwrap_or(0);
-    let limit = document_limit(packed, bytes.len() as u64);
+    let mut z =
+        craft_figcraft_format::Archive::open(bytes, craft_figcraft_format::ArchiveLimits { max_entries: u64::MAX, max_total_bytes: u64::MAX })
+            .map_err(|e| FormatError::Corrupt(e.to_string()))?;
+    load_archive(&mut z, budget, total, bytes.len() as u64)
+}
+
+fn load_archive(z: &mut impl craft_figcraft_format::NativeArchive, budget: ImageBudget, total: u64, archive_len: u64) -> Result<Loaded, FormatError> {
+    let packed = z.compressed_size("document.json").unwrap_or(0);
+    let limit = document_limit(packed, archive_len);
     let mut unpacked = Unpacked::new(total);
-    let text = String::from_utf8(unpacked.read(&mut z, "document.json", limit)?).map_err(|e| FormatError::Corrupt(e.to_string()))?;
+    let text = String::from_utf8(unpacked.read(z, "document.json", limit)?).map_err(|e| FormatError::Corrupt(e.to_string()))?;
     let (mut doc, mut issues, own_images) = parse_json(&text)?;
-    let ImagesRead { images, unread, past_budget } = read_images(&mut z, own_images.as_ref(), budget, &mut unpacked);
+    let ImagesRead { images, unread, past_budget } = read_images(z, own_images.as_ref(), budget, &mut unpacked);
     report_lost_images(&mut issues, &unread, &past_budget, own_images.as_ref(), &images);
     let images_past_budget = past_budget.len();
-    match library::read(&mut z, &images, &mut unpacked) {
+    match library::read(z, &images, &mut unpacked) {
         Ok(lib) => doc.published = lib.map(Arc::new),
         Err(e) => issues.push(format!("the published library was skipped: {e}")),
     }
     let mut budget = MAX_VERSION_BYTES;
-    let versions = read_versions(&mut z, "versions", &images, &mut issues, &mut budget, &mut unpacked);
-    let branches = read_branches(&mut z, &images, &mut issues, &mut unpacked);
+    let versions = read_versions(z, "versions", &images, &mut issues, &mut budget, &mut unpacked);
+    let branches = read_branches(z, &images, &mut issues, &mut unpacked);
     // Images only the version history or branches use stay with them.
     let branch_images =
         branches.iter().flat_map(|b| b.base.images.keys().chain(b.head.images.keys()).chain(b.versions.iter().flat_map(|v| v.images().keys())));
@@ -769,19 +724,21 @@ pub(crate) fn load_limited(bytes: &[u8], budget: ImageBudget, total: u64) -> Res
         .filter(|h| own_images.as_ref().is_some_and(|o| !o.contains(*h)))
         .collect();
     doc.images = images.into_iter().filter(|(h, _)| !history_only.contains(h)).collect();
+    restore_image_dimensions(&text, &mut doc.images)?;
     Ok(Loaded { doc, issues, versions, branches, images_past_budget })
 }
 
 /// The archive's `images/` members by hash, within `budget`, and the ones that couldn't be read
 /// with why. The document's own images (`own`) are read first, so a file past the budget loses
 /// the images only its history uses before its own.
-fn read_images<R: Read + Seek>(
-    z: &mut zip::ZipArchive<R>,
+fn read_images(
+    z: &mut impl craft_figcraft_format::NativeArchive,
     own: Option<&BTreeSet<String>>,
     budget: ImageBudget,
     unpacked: &mut Unpacked,
 ) -> ImagesRead {
-    let mut hashes: Vec<String> = z.file_names().filter_map(|n| n.strip_prefix("images/")).filter(|h| !h.is_empty()).map(str::to_string).collect();
+    let mut hashes: Vec<String> =
+        z.names().into_iter().filter_map(|n| n.strip_prefix("images/").map(str::to_owned)).filter(|h| !h.is_empty()).collect();
     hashes.sort_by_key(|h| !own.is_some_and(|o| o.contains(h)));
     let mut images = BTreeMap::new();
     let mut unread = Vec::new();
@@ -802,7 +759,7 @@ fn read_images<R: Read + Seek>(
             unread.push((hash, FormatError::Corrupt(format!("the file has more than {} images", budget.images))));
             continue;
         }
-        if z.by_name(&name).is_ok_and(|f| f.size() > left) {
+        if z.declared_size(&name).is_some_and(|size| size > left) {
             let mb = budget.bytes / (1024 * 1024);
             past_budget.insert(hash.clone());
             unread.push((hash, FormatError::Corrupt(format!("the file's images together pass {mb} MB"))));
@@ -810,9 +767,9 @@ fn read_images<R: Read + Seek>(
         }
         // Past the file's total, an image is left out as one past the images' own budget: it stays
         // in the file, which can't then be saved over without losing it (#1313).
-        if unpacked.exceeded(z, &name) {
+        if unpacked.exceeds_remaining(z, &name) {
             past_budget.insert(hash.clone());
-            unread.push((hash, FormatError::Corrupt(unpacked.passed())));
+            unread.push((hash, FormatError::Corrupt(unpacked.exhausted_message())));
             continue;
         }
         match unpacked.read(z, &name, left.min(MAX_MEMBER)) {
@@ -868,13 +825,20 @@ fn report_lost_images(
     if more > 0 {
         issues.push(format!("{more} more images couldn't be loaded"));
     }
+    if cfg!(target_arch = "wasm32") {
+        let desktop_formats: BTreeSet<_> =
+            images.values().filter_map(|image| image.bytes().and_then(|bytes| desktop_image_format(&bytes))).map(|format| format.name()).collect();
+        for format in desktop_formats {
+            issues.push(format!("{format} images require the desktop app to display; their original data is preserved when saving"));
+        }
+    }
 }
 
 /// The version history kept under `dir` in an archive (none when it has no index), reading at
 /// most `budget` bytes of snapshots. Damaged entries are skipped and reported in `issues`; nothing
 /// here fails the load.
-fn read_versions<R: Read + Seek>(
-    z: &mut zip::ZipArchive<R>,
+fn read_versions(
+    z: &mut impl craft_figcraft_format::NativeArchive,
     dir: &str,
     images: &BTreeMap<String, ImageData>,
     issues: &mut Vec<String>,
@@ -882,12 +846,12 @@ fn read_versions<R: Read + Seek>(
     unpacked: &mut Unpacked,
 ) -> Vec<Version> {
     let index_name = format!("{dir}/index.json");
-    if z.index_for_name(&index_name).is_none() {
+    if !z.contains(&index_name) {
         return Vec::new();
     }
     let index = match unpacked
         .read(z, &index_name, MAX_VERSION_INDEX)
-        .and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| FormatError::Corrupt(e.to_string())))
+        .and_then(|b| craft_figcraft_format::read_version_index(&b).map_err(|e| FormatError::Corrupt(e.to_string())))
     {
         Ok(v) => v,
         Err(e) => {
@@ -895,14 +859,13 @@ fn read_versions<R: Read + Seek>(
             return Vec::new();
         }
     };
-    let entries = index.get("versions").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     let mut out: Vec<Version> = Vec::new();
-    for e in entries {
+    for e in index.versions {
         if out.len() >= MAX_VERSIONS {
             issues.push(format!("only the first {MAX_VERSIONS} versions were kept"));
             break;
         }
-        let id = e.get("id").and_then(Value::as_str).unwrap_or_default();
+        let id = e.id.as_str();
         if !is_valid_version_id(id) || out.iter().any(|v| v.id == id) {
             issues.push("a version with an invalid id was skipped".into());
             continue;
@@ -915,21 +878,13 @@ fn read_versions<R: Read + Seek>(
             }
         };
         *budget = budget.saturating_sub(json.len() as u64);
-        let text = |k: &str, max: usize| e.get(k).and_then(Value::as_str).map(|s| clip(s, max)).unwrap_or_default();
-        let images = e
-            .get("images")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .filter_map(|h| images.get(h).map(|i| (h.to_string(), i.clone())))
-            .collect();
+        let images = e.images.iter().filter_map(|h| images.get(h).map(|i| (h.clone(), i.clone()))).collect();
         out.push(Version {
             id: id.to_string(),
-            name: text("name", MAX_VERSION_NAME),
-            description: text("description", MAX_VERSION_DESCRIPTION),
-            time: e.get("time").and_then(Value::as_u64).unwrap_or(0),
-            auto: e.get("auto").and_then(Value::as_bool).unwrap_or(false),
+            name: clip(&e.name, MAX_VERSION_NAME),
+            description: clip(&e.description, MAX_VERSION_DESCRIPTION),
+            time: e.time,
+            auto: e.auto,
             snapshot: Snapshot::Stored { json: Arc::new(json), images },
         });
     }
@@ -938,18 +893,18 @@ fn read_versions<R: Read + Seek>(
 
 /// The branches of an archive (none when it has no index), parsed. Damaged entries are skipped and
 /// reported in `issues`; nothing here fails the load.
-fn read_branches<R: Read + Seek>(
-    z: &mut zip::ZipArchive<R>,
+fn read_branches(
+    z: &mut impl craft_figcraft_format::NativeArchive,
     images: &BTreeMap<String, ImageData>,
     issues: &mut Vec<String>,
     unpacked: &mut Unpacked,
 ) -> Vec<Branch> {
-    if z.index_for_name(BRANCH_INDEX).is_none() {
+    if !z.contains(BRANCH_INDEX) {
         return Vec::new();
     }
     let index = match unpacked
         .read(z, BRANCH_INDEX, MAX_VERSION_INDEX)
-        .and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| FormatError::Corrupt(e.to_string())))
+        .and_then(|b| craft_figcraft_format::read_branch_index(&b).map_err(|e| FormatError::Corrupt(e.to_string())))
     {
         Ok(v) => v,
         Err(e) => {
@@ -957,28 +912,28 @@ fn read_branches<R: Read + Seek>(
             return Vec::new();
         }
     };
-    let entries = index.get("branches").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     let mut out: Vec<Branch> = Vec::new();
     let mut budget = MAX_VERSION_BYTES;
-    for e in entries {
+    for e in index.branches {
         if out.len() >= MAX_BRANCHES {
             issues.push(format!("only the first {MAX_BRANCHES} branches were kept"));
             break;
         }
-        let id = e.get("id").and_then(Value::as_str).unwrap_or_default();
+        let id = e.id.as_str();
         if !is_valid_version_id(id) || out.iter().any(|b| b.id == id) {
             issues.push("a branch with an invalid id was skipped".into());
             continue;
         }
-        let mut snapshot = |part: &str, list: &str| -> Result<Arc<Document>, FormatError> {
+        let mut snapshot = |part: &str, hashes: &[String]| -> Result<Arc<Document>, FormatError> {
             let json = unpacked.read(z, &format!("branches/{id}/{part}.json"), budget.min(MAX_MEMBER))?;
             budget = budget.saturating_sub(json.len() as u64);
-            let (mut doc, _) = from_json(std::str::from_utf8(&json).map_err(|e| FormatError::Corrupt(e.to_string()))?)?;
-            let hashes = e.get(list).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
-            doc.images = hashes.filter_map(|h| images.get(h).map(|i| (h.to_string(), i.clone()))).collect();
+            let text = std::str::from_utf8(&json).map_err(|e| FormatError::Corrupt(e.to_string()))?;
+            let (mut doc, _) = from_json(text)?;
+            doc.images = hashes.iter().filter_map(|h| images.get(h).map(|i| (h.clone(), i.clone()))).collect();
+            restore_image_dimensions(text, &mut doc.images)?;
             Ok(Arc::new(doc))
         };
-        let (base, head) = match (snapshot("base", "baseImages"), snapshot("head", "headImages")) {
+        let (base, head) = match (snapshot("base", &e.base_images), snapshot("head", &e.head_images)) {
             (Ok(b), Ok(h)) => (b, h),
             (Err(err), _) | (_, Err(err)) => {
                 issues.push(format!("branch `{id}` was skipped: {err}"));
@@ -987,10 +942,14 @@ fn read_branches<R: Read + Seek>(
         };
         out.push(Branch {
             id: id.to_string(),
-            name: e.get("name").and_then(Value::as_str).map(|s| clip(s, MAX_VERSION_NAME)).unwrap_or_default(),
-            time: e.get("time").and_then(Value::as_u64).unwrap_or(0),
-            client: e.get("client").and_then(Value::as_u64).and_then(|c| u32::try_from(c).ok()).unwrap_or(0),
-            state: e.get("state").and_then(|s| BranchState::deserialize(s).ok()).unwrap_or(BranchState::Active),
+            name: clip(&e.name, MAX_VERSION_NAME),
+            time: e.time,
+            client: e.client,
+            state: match e.state {
+                NativeBranchState::Active => BranchState::Active,
+                NativeBranchState::Merged => BranchState::Merged,
+                NativeBranchState::Archived => BranchState::Archived,
+            },
             versions: read_versions(z, &format!("branches/{id}/versions"), images, issues, &mut budget, unpacked),
             base,
             head,
@@ -999,11 +958,11 @@ fn read_branches<R: Read + Seek>(
     out
 }
 
-/// Save atomically: write a staging file next to `path`, then rename over it.
+/// Save atomically: stream to a sibling staging file next to `path`, then rename over it.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_file(doc: &Document, path: &std::path::Path, thumbnail_png: Option<&[u8]>) -> Result<(), FormatError> {
-    let bytes = save_bytes(doc, thumbnail_png)?;
-    write_file_atomic(path, &bytes).map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))
+    save_file_with_history(doc, path, thumbnail_png, &[], &[], &[])?;
+    Ok(())
 }
 
 /// Write `bytes` to `path` through a staging file and one atomic rename, so a reader of `path`
@@ -1053,14 +1012,287 @@ pub fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Resul
     Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free staging name next to the file"))
 }
 
+/// Extract `(hash -> (width, height))` from the `imageIndex` array in `document.json` without
+/// deserializing the rest of the document.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_image_index_dims(text: &str) -> BTreeMap<String, (u32, u32)> {
+    #[derive(Deserialize)]
+    struct Entry {
+        #[serde(default)]
+        hash: String,
+        #[serde(default)]
+        width: u32,
+        #[serde(default)]
+        height: u32,
+    }
+    struct MapVisitor;
+    impl<'de> serde::de::Visitor<'de> for MapVisitor {
+        type Value = BTreeMap<String, (u32, u32)>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a FigCraft document object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> {
+            let mut dims = BTreeMap::new();
+            while let Some(k) = m.next_key::<String>()? {
+                if k == "imageIndex" {
+                    if let Ok(entries) = m.next_value::<Vec<Entry>>() {
+                        for e in entries {
+                            if !e.hash.is_empty() {
+                                dims.insert(e.hash, (e.width, e.height));
+                            }
+                        }
+                    }
+                } else {
+                    m.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+            Ok(dims)
+        }
+    }
+    struct OnlyDims(BTreeMap<String, (u32, u32)>);
+    impl<'de> Deserialize<'de> for OnlyDims {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_map(MapVisitor).map(Self)
+        }
+    }
+    serde_json::from_str::<OnlyDims>(text).map(|d| d.0).unwrap_or_default()
+}
+
+/// Lightweight `NativeArchive` adapter around an owned `craft_zip::SeekableArchive<File>` so the
+/// metadata pass can share the same open file handle that is then handed to [`ZipImageStore`].
+#[cfg(not(target_arch = "wasm32"))]
+struct LocalZipArchive(craft_zip::SeekableArchive<std::fs::File>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl craft_figcraft_format::NativeArchive for LocalZipArchive {
+    fn contains(&self, name: &str) -> bool {
+        self.0.contains(name)
+    }
+    fn names(&self) -> Vec<String> {
+        self.0.names().map(std::borrow::Cow::into_owned).collect()
+    }
+    fn declared_size(&mut self, name: &str) -> Option<u64> {
+        self.0.declared_size(name)
+    }
+    fn compressed_size(&mut self, name: &str) -> Option<u64> {
+        self.0.compressed_size(name)
+    }
+    fn read_member(&mut self, name: &str, max_bytes: u64) -> Result<Option<Vec<u8>>, craft_zip::Error> {
+        self.0.read(name, max_bytes)
+    }
+}
+
+/// Whether `file` is a native `.figcraft` ZIP archive (contains `document.json` and is not a
+/// `.fig` or `.sketch` ZIP). Rewinds `file` to the start before returning.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn is_native_archive_file(file: &mut std::fs::File) -> Result<bool, FormatError> {
+    file.seek(SeekFrom::Start(0)).map_err(io_err)?;
+    let mut magic = [0u8; 4];
+    let n = file.read(&mut magic).map_err(io_err)?;
+    file.seek(SeekFrom::Start(0)).map_err(io_err)?;
+    if n < 4 || &magic != b"PK\x03\x04" {
+        return Ok(false);
+    }
+    let is_native = match craft_zip::SeekableArchive::open(&mut *file, image_store::SEEKABLE_ARCHIVE_LIMITS) {
+        Ok(archive) => archive.contains("document.json") && !archive.contains("canvas.fig") && !archive.contains("meta.json"),
+        Err(_) => false,
+    };
+    file.seek(SeekFrom::Start(0)).map_err(io_err)?;
+    Ok(is_native)
+}
+
+/// Read a `.figcraft` file from disk, indexing all `images/` members lazily through a bounded
+/// encoded-byte LRU cache so archives with >4 GiB of images open without dropping images or
+/// loading them all into memory (#1313).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_file_with_versions(path: &std::path::Path) -> Result<Loaded, FormatError> {
+    let file = std::fs::File::open(path).map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))?;
+    let archive_len = file.metadata().map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))?.len();
+    load_file_from(path, file, archive_len, DEFAULT_ENCODED_CACHE_BYTES)
+}
+
+/// [`load_file_with_versions`] from an already-opened file handle with a custom encoded-byte
+/// LRU cache budget.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_file_from(path: &std::path::Path, mut file: std::fs::File, archive_len: u64, cache_bytes: u64) -> Result<Loaded, FormatError> {
+    file.seek(SeekFrom::Start(0)).map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))?;
+    let mut first = None;
+    let mut chunk = [0u8; 8192];
+    loop {
+        let count = file.read(&mut chunk).map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))?;
+        if count == 0 {
+            break;
+        }
+        if let Some(byte) = chunk[..count].iter().copied().find(|byte| !byte.is_ascii_whitespace()) {
+            first = Some(byte);
+            break;
+        }
+    }
+    file.seek(SeekFrom::Start(0)).map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))?;
+    if first == Some(b'{') {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))?;
+        return load_bytes_with_versions(&bytes);
+    }
+    let archive = craft_zip::SeekableArchive::open(file, image_store::SEEKABLE_ARCHIVE_LIMITS).map_err(|e| FormatError::Corrupt(e.to_string()))?;
+    let z = LocalZipArchive(archive);
+    load_archive_lazy(path, z, MAX_UNPACKED, archive_len, cache_bytes)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn verify_zip_member_bounded(
+    archive: &mut craft_zip::SeekableArchive<std::fs::File>,
+    name: &str,
+    max_bytes: u64,
+    buf: &mut [u8],
+) -> Result<u64, FormatError> {
+    let Some(mut entry) = archive.open_entry(name, max_bytes).map_err(|e| FormatError::Corrupt(e.to_string()))? else {
+        return Err(FormatError::Corrupt(format!("{name} is missing")));
+    };
+    let mut total: u64 = 0;
+    loop {
+        let n = entry.read(buf).map_err(|e| FormatError::Corrupt(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Err(FormatError::Corrupt(format!("{name} is too large")));
+        }
+    }
+    Ok(total)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_archive_lazy(path: &std::path::Path, mut z: LocalZipArchive, total: u64, archive_len: u64, cache_bytes: u64) -> Result<Loaded, FormatError> {
+    use craft_figcraft_format::NativeArchive as _;
+
+    let packed = z.compressed_size("document.json").unwrap_or(0);
+    let limit = document_limit(packed, archive_len);
+    let mut unpacked = Unpacked::new(total);
+    let text = String::from_utf8(unpacked.read(&mut z, "document.json", limit)?).map_err(|e| FormatError::Corrupt(e.to_string()))?;
+    let (mut doc, mut issues, own_images) = parse_json(&text)?;
+    let index_dims = read_image_index_dims(&text);
+
+    // Stream-verify each image member's ZIP integrity and actual unpacked size using one reusable
+    // 64 KiB scratch buffer (zero image bytes retained in RAM), so damaged members are caught and
+    // reported on open just like the eager loader.
+    // (hash, unpacked size, verified on open). Verification shares the eager loader's archive-wide
+    // expansion limit; members past it open unverified and are bounded per read when used.
+    let mut member_entries: Vec<(String, u64, bool)> = Vec::new();
+    let mut verify_left = total.saturating_sub(text.len() as u64);
+    let mut unread: Vec<(String, FormatError)> = Vec::new();
+    let mut hashes: Vec<String> =
+        z.names().into_iter().filter_map(|n| n.strip_prefix("images/").map(str::to_owned)).filter(|h| !h.is_empty()).collect();
+    hashes.sort_by_key(|h| !own_images.as_ref().is_some_and(|o| o.contains(h)));
+    let mut past_budget: BTreeSet<String> = BTreeSet::new();
+    let mut verify_buf = vec![0u8; 64 * 1024];
+    for hash in hashes {
+        if !ImageData::is_valid_key(&hash) {
+            unread.push((hash, FormatError::Corrupt("its name isn't a valid image hash".to_string())));
+            continue;
+        }
+        if member_entries.len() >= IMAGE_BUDGET.images {
+            past_budget.insert(hash.clone());
+            unread.push((hash, FormatError::Corrupt(format!("the file has more than {} images", IMAGE_BUDGET.images))));
+            continue;
+        }
+        let name = format!("images/{hash}");
+        let declared = z.declared_size(&name).unwrap_or(0);
+        if declared > MAX_MEMBER {
+            unread.push((hash, FormatError::Corrupt(format!("{name} is too large"))));
+            continue;
+        }
+        if declared > verify_left {
+            member_entries.push((hash, declared, false));
+            continue;
+        }
+        match verify_zip_member_bounded(&mut z.0, &name, MAX_MEMBER, &mut verify_buf) {
+            Ok(actual_len) => {
+                verify_left = verify_left.saturating_sub(actual_len);
+                member_entries.push((hash, actual_len, true));
+            }
+            Err(e) => unread.push((hash, e)),
+        }
+    }
+
+    // Read library, version history, and branches while the archive is still in `z`.
+    let placeholder_keys: BTreeMap<String, ImageData> =
+        member_entries.iter().map(|(h, _, _)| (h.clone(), ImageData::new(Arc::new(Vec::new()), 0, 0))).collect();
+    match library::read(&mut z, &placeholder_keys, &mut unpacked) {
+        Ok(lib) => doc.published = lib.map(Arc::new),
+        Err(e) => issues.push(format!("the published library was skipped: {e}")),
+    }
+
+    let mut ver_budget = MAX_VERSION_BYTES;
+    let mut versions = read_versions(&mut z, "versions", &placeholder_keys, &mut issues, &mut ver_budget, &mut unpacked);
+    let mut branches = read_branches(&mut z, &placeholder_keys, &mut issues, &mut unpacked);
+
+    // Hand the already-open ZipArchive<File> straight to ZipImageStore (zero double open, no TOCTOU).
+    let store: Arc<dyn figcraft_doc::ImageLoader> = ZipImageStore::new(path.to_path_buf(), z.0, cache_bytes);
+
+    let mut images: BTreeMap<String, ImageData> = BTreeMap::new();
+    for (hash, declared, verified) in member_entries {
+        let (w, h) = match index_dims.get(&hash).copied() {
+            Some((w, h)) if w > 0 && h > 0 => (w, h),
+            _ if verified => store.load(&hash).and_then(|b| stored_dimensions(&b).ok()).unwrap_or((0, 0)),
+            _ => (0, 0),
+        };
+        images.insert(hash.clone(), ImageData::lazy(hash, declared, w, h, Arc::clone(&store)));
+    }
+    let images_past_budget = past_budget.len();
+    report_lost_images(&mut issues, &unread, &past_budget, own_images.as_ref(), &images);
+
+    // Replace placeholder image entries in versions and branches with the real lazy ImageData handles.
+    let rebind_map = |map: &mut BTreeMap<String, ImageData>| {
+        for (h, slot) in map.iter_mut() {
+            if let Some(real) = images.get(h) {
+                let (prev_w, prev_h) = (slot.width, slot.height);
+                *slot = real.clone();
+                if slot.width == 0 && slot.height == 0 {
+                    slot.width = prev_w;
+                    slot.height = prev_h;
+                }
+            }
+        }
+    };
+    for v in &mut versions {
+        if let Snapshot::Stored { images: v_imgs, .. } = &mut v.snapshot {
+            rebind_map(v_imgs);
+        }
+    }
+    for b in &mut branches {
+        rebind_map(&mut Arc::make_mut(&mut b.base).images);
+        rebind_map(&mut Arc::make_mut(&mut b.head).images);
+        for v in &mut b.versions {
+            if let Snapshot::Stored { images: v_imgs, .. } = &mut v.snapshot {
+                rebind_map(v_imgs);
+            }
+        }
+    }
+
+    let branch_images =
+        branches.iter().flat_map(|b| b.base.images.keys().chain(b.head.images.keys()).chain(b.versions.iter().flat_map(|v| v.images().keys())));
+    let history_only: BTreeSet<&String> = versions
+        .iter()
+        .flat_map(|v| v.images().keys())
+        .chain(branch_images)
+        .filter(|h| own_images.as_ref().is_some_and(|o| !o.contains(*h)))
+        .collect();
+    doc.images = images.into_iter().filter(|(h, _)| !history_only.contains(h)).collect();
+    restore_image_dimensions(&text, &mut doc.images)?;
+    Ok(Loaded { doc, issues, versions, branches, images_past_budget })
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_file(path: &std::path::Path) -> Result<(Document, Vec<String>), FormatError> {
-    let bytes = std::fs::read(path).map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))?;
-    load_bytes(&bytes)
+    load_file_with_versions(path).map(|l| (l.doc, l.issues))
 }
 
 #[cfg(test)]
 mod branch_tests;
+#[cfg(test)]
+mod dtcg_tests;
 #[cfg(test)]
 mod guides_tests;
 #[cfg(test)]
@@ -1072,13 +1304,21 @@ mod jpeg_tests;
 #[cfg(test)]
 mod large_tests;
 #[cfg(test)]
+mod lazy_image_tests;
+#[cfg(test)]
+mod raw_gate_tests;
+#[cfg(test)]
 mod staging_tests;
+#[cfg(test)]
+mod streaming_tests;
 #[cfg(test)]
 mod thumbnail_tests;
 #[cfg(test)]
 mod unpacked_total_tests;
 #[cfg(test)]
 mod version_tests;
+#[cfg(test)]
+mod video_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1108,6 +1348,27 @@ mod tests {
         // Bare JSON opens too.
         let json = serde_json::to_vec(&to_json(&d).unwrap()).unwrap();
         assert!(load_bytes(&json).is_ok());
+    }
+
+    #[test]
+    fn native_roundtrip_preserves_dimensions_when_the_codec_cannot_be_probed() {
+        // Original opaque fixture models an image whose codec is unavailable in this build.
+        let mut doc = Document::new("Unavailable codec");
+        let hash = "ab".repeat(32);
+        let original = ImageData::new(Arc::new(b"original opaque image fixture".to_vec()), 731, 419);
+        doc.images.insert(hash.clone(), original.clone());
+        let (reopened, _) = load_bytes(&save_bytes(&doc, None).unwrap()).unwrap();
+        let (saved_again, _) = load_bytes(&save_bytes(&reopened, None).unwrap()).unwrap();
+        let actual = &saved_again.images[&hash];
+        assert_eq!(actual.bytes(), original.bytes());
+        assert_eq!((actual.width, actual.height), (original.width, original.height));
+        let versions = [Version::new("v1", "Original", "", 1, Arc::new(doc))];
+        let current = Document::new("Current");
+        let loaded = load_bytes_with_versions(&save_bytes_with_versions(&current, None, &versions).unwrap()).unwrap();
+        let snapshot = loaded.versions[0].document().unwrap();
+        let historical = &snapshot.images[&hash];
+        assert_eq!(historical.bytes(), original.bytes());
+        assert_eq!((historical.width, historical.height), (original.width, original.height));
     }
 
     #[test]

@@ -7,7 +7,8 @@ permissions its manifest asks for, and nothing more.
 
 - **Sandboxed.** Plugins run in [wasmi](https://github.com/wasmi-labs/wasmi), a pure-Rust
   WebAssembly interpreter (no JIT), in the desktop app and in the browser build alike. There is no
-  WASI: no file system, network, clock or randomness. A run has an instruction budget (fuel) and a
+  WASI: no file system, network, clock or randomness (since API 7 the host hands each call its
+  time instead, see below). A run has an instruction budget (fuel) and a
   memory cap, so an endless loop or a runaway allocation fails that run, not the app.
 - **One undo step.** Everything a run does is one step in the undo history, named after the plugin;
   so is everything one callback from its panel does. When a run or a callback fails (the plugin
@@ -85,6 +86,13 @@ different plugins open side by side (leftwards from the first, three to a row);
 running a plugin again replaces its own panel. An open panel costs nothing while nobody uses it (no
 frames are drawn).
 
+**Docked panels.** A panel whose spec says `"placement": "sidebar"` shows in the left sidebar
+instead, under a Plugins tab on the rail beside File and Assets (the tab is there only while such a
+panel is open). A newly docked panel opens the sidebar on that tab; the panels of several plugins
+stack there, each under its title with a close button that ends its plugin's session, and their
+fields take the sidebar's width. Everything else is as for a floating panel. `"floating"` is the
+default; an older FigCraft ignores `placement` and floats the panel.
+
 **Widgets.** A widget is a frame on the canvas that belongs to its plugin. It moves, copies,
 deletes, exports and undoes like any layer, as one layer: the layers inside it are locked. Clicking
 one of its parts that the plugin made clickable (with the Move tool; the pointer turns into a hand
@@ -153,7 +161,7 @@ plugins: import them in the script.
 | `plugin.import` | `{path}` or `{manifest, wasm}` | `path` is a `figcraft-plugin.json` or its folder. Without files (the browser, tests), pass the manifest (an object or JSON text) and the module as base64 `wasm`; such a plugin lasts for the session only. A plugin with the same id is replaced. The module is checked first. |
 | `plugin.remove` | `{id}` | Uninstalls it. |
 | `plugin.run` | `{id, command?, params?, fuel?}` | Runs a command (default: the first) with its parameters checked against the manifest and the missing ones filled with their defaults; `fuel` lowers the instruction budget (for the panel's callbacks too). Returns `{plugin, command, output, logs, calls, fuel, panel}`; `output` is the plugin's result, parsed as JSON when it is JSON; `panel` is the plugin's open panel (as `plugin.ui` returns it) or null. |
-| `plugin.ui` | `{id?}` | Plugin `id`'s open panel: `{plugin, command, title, controls, values}` (`values`: every field's current value by name), or null. Without `id`, the panel opened last. |
+| `plugin.ui` | `{id?}` | Plugin `id`'s open panel: `{plugin, command, title, placement, controls, values}` (`values`: every field's current value by name), or null. Without `id`, the panel opened last. |
 | `plugin.event` | `{id, control, value?}` | Uses a control of plugin `id`'s open panel, as a click would: a button (no `value`), or a field set to `value` (checked like a parameter: a number is clamped, a list or menu value must be one of its options, a colour must be hex). The plugin is called back; returns like `plugin.run`. |
 | `plugin.close` | `{id}` | Closes plugin `id`'s panel and ends its session. `{closed}` says whether one was open. |
 | `plugins.runLast` | `{}` | Runs the last plugin command again. |
@@ -214,9 +222,10 @@ whole bundle before keeping it, refuses a version that isn't newer than the one 
 the new version at once. `plugin.directory.unpublish` (or the operator's `figcraft-server plugins
 remove`) takes a version, or the whole plugin, down; installed copies keep working.
 
-**In the browser** the directory isn't available yet: the browser build's network link has no
-plugin directory requests (`plugin.directory.*` says so). Import plugins with `plugin.import
-{manifest, wasm}` there.
+**In the browser** Manage plugins browses a directory and installs from it as the desktop app
+does, but there is no folder to keep a plugin in, so it lasts as long as the page. Scripts through
+`window.figcraft` can't reach a directory (commands there don't wait for the server, and
+`plugin.directory.*` says so): import plugins with `plugin.import {manifest, wasm}` there.
 
 ## The manifest: `figcraft-plugin.json`
 
@@ -256,7 +265,7 @@ plugin directory requests (`plugin.directory.*` says so). Import plugins with `p
 | `api` | The plugin API version the plugin was written for: `1` (the default), `2` (panels and settings), `3` (widgets), `4` (saving files, widget fields and property menus) or `5` (panels from widgets). A manifest asking for a newer one than FigCraft runs is refused, so a plugin that needs panels, widgets or `saveFile` fails clearly on an older FigCraft. |
 | `permissions.saveFile` | API 4: `true` lets the plugin offer a file to save (an exporter's output). FigCraft asks the user where it goes with its own Save dialog (a download in the browser); the plugin never gets a path. Manage plugins lists it ("can save files"). A plugin directory's entries don't carry it (their wire format stays as it is), so installing any API 4 plugin from one says it may offer files to save. |
 | `widget` | API 3: `true` when the plugin draws a widget (it's listed in Plugins ▸ Widgets). |
-| `permissions.access` | `read` (the default): commands that leave the document as it is; such plugins also run from Dev Mode's Inspect tab. `write`: edits too. |
+| `permissions.access` | `read` (the default): commands that leave the document as it is; such plugins also run from Developer Mode's Inspect tab. `write`: edits too. |
 | `permissions.commands` | Optional allowlist: exact command ids or prefixes ending in `*` (`node.*`). Empty: any command the access allows. |
 | `commands` | The menu commands, each `{id, label, params?}`. Without any, the plugin has one, `run`, unless it's a widget (a widget needs no command). |
 | `params[]` | `{name, label?, type, default?, options?, min?, max?}`; `type` is `text`, `number` (clamped to `min`/`max`), `boolean`, `select` (one of `options`, a menu), `list` (one of `options`, shown as a list), `slider` (a number between `min` and `max`, both required, shown as a slider with its value beside it) or `color` (hex, `#RRGGBB` or `#RRGGBBAA`). A default that doesn't fit is dropped. |
@@ -350,6 +359,16 @@ widget's id and state:
 {"api": 5, "command": "widget", "params": {}, "selection": [], "event": {"control": "set", "value": null}, "values": {"count": 42}, "widget": {"id": 12, "state": {"count": 2}}}
 ```
 
+With API 7, every call's input also has the time FigCraft made the call, `nowMs` (Unix
+milliseconds, UTC), and the user's offset from UTC at that time, `utcOffsetMin` (minutes east:
+`-180` in Brasília, `540` in Tokyo), so a plugin can show a local date. The sandbox still has no
+clock: within a call the time doesn't move, and a widget that draws it is no longer the same for
+the same state and click.
+
+```json
+{"api": 7, "command": "grid", "params": {}, "selection": [], "nowMs": 1795948800000, "utcOffsetMin": 540}
+```
+
 It returns `0` for success; anything else fails the run (and rolls it back), with the text passed
 to `set_output` as the error message.
 
@@ -380,7 +399,7 @@ plugin is removed.
 ### Panel spec
 
 ```json
-{"title": "Swatch grid", "controls": [
+{"title": "Swatch grid", "placement": "floating", "controls": [
   {"type": "list", "name": "palette", "label": "Palette", "options": ["Sunset", "Ocean"], "value": "Ocean"},
   {"type": "note", "label": "#0A2463, #1E5AA8, #3E92CC"},
   {"type": "number", "name": "columns", "label": "Columns", "min": 1, "max": 24, "value": 3},
@@ -391,7 +410,8 @@ plugin is removed.
 ]}
 ```
 
-`title` defaults to the plugin's name. Controls are the manifest's parameter types (`text`,
+`title` defaults to the plugin's name. `placement` is `floating` (the default, a window over the
+canvas) or `sidebar` (docked in the left sidebar's Plugins tab). Controls are the manifest's parameter types (`text`,
 `number`, `boolean`, `select`, `list`, `slider`, `color`) plus `button`, `note` (text in `label`, up to
 1,000 characters, no `name` needed) and `image` (`data`: a PNG, JPEG, WebP, GIF, BMP or TIFF file as
 base64, at most 256 KB and 4,096 pixels on a side; `label` is what screen readers say, and what
@@ -537,7 +557,7 @@ inserted or clicked, and `render_widget(&json!({"state": ..., "root": ...}))` to
 `"api": 4`, `input.widget` also has `field` or `menu` and the `value` that came with it, and the
 description may have fields and a `menu`; with `"permissions": {"saveFile": true}` too,
 `save_file(name, mime, &bytes)` offers a file; FigCraft asks the user where it goes and the plugin
-never learns a path. Outside
+never learns a path. With `"api": 7`, `input.now_ms` and `input.utc_offset_min`. Outside
 WebAssembly every host call fails, so the plugin's own logic can be unit-tested with `cargo test`.
 
 Any language that compiles to WebAssembly works the same way: export `memory` and `figcraft_run`,
@@ -548,7 +568,7 @@ import what you need from `figcraft`.
 - Distribution: directories live on your own `figcraft-server`; there is no public catalogue,
   no publisher accounts or signatures (the server's key is the publisher), no ratings, reviews or
   install counts, and updates are found when you browse, not in the background. The browser build
-  can't use a directory yet.
+  keeps what it installs only as long as the page.
 - Plugins written for other apps (JavaScript plugins) don't run.
 - Widgets: clicks, field edits and menu items are their only events (no hover or timers), a field
   is plain text (no placeholder, length or single-line setting), and their layers are frames, text, rectangles, ellipses and images only (no

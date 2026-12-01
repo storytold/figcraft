@@ -1,4 +1,4 @@
-use super::handles::{PENCIL_STROKE, selected_end_at};
+use super::handles::selected_end_at;
 use super::{
     Affine, Document, Gesture, Guide, Node, NodeId, NodeKind, PenPath, Point, PointerEvent, Result, Session, StrokeAlign, ToolId, Vec2,
     VectorNetwork, at_45_degrees, frame_at, json, pen_handles,
@@ -118,8 +118,45 @@ impl Session {
             p = at_45_degrees(*last, p);
         }
         pen.points.push((p, Vec2::ZERO, Vec2::ZERO));
+        pen.undone.clear();
         self.tool.gesture = Gesture::PenDrag { anchor: p };
         self.pen_update()
+    }
+
+    /// Undo while the pen draws (#1745): its last anchor goes (before two anchors, with the layer
+    /// they made; with the only one, the whole path). Returns whether there was a path.
+    pub(crate) fn pen_undo(&mut self) -> Result<bool> {
+        let Some(pen) = self.tool.pen.as_mut() else { return Ok(false) };
+        let Some(last) = pen.points.pop() else {
+            self.tool.pen = None;
+            return Ok(false);
+        };
+        pen.undone.push(last);
+        let drop_layer = pen.points.len() < 2 && pen.id.take().is_some();
+        let empty = pen.points.is_empty();
+        self.tool.gesture = Gesture::None;
+        self.tool.overlay.rubber = None;
+        self.tool.overlay.rubber_handle = None;
+        if drop_layer {
+            self.cancel_interaction()?;
+        }
+        if empty {
+            self.pen_finish()?;
+            return Ok(true);
+        }
+        self.pen_update()?;
+        Ok(true)
+    }
+
+    /// Redo while the pen draws: the last anchor undo took back returns. Returns whether there was
+    /// one.
+    pub(crate) fn pen_redo(&mut self) -> Result<bool> {
+        let Some(pen) = self.tool.pen.as_mut() else { return Ok(false) };
+        let Some(point) = pen.undone.pop() else { return Ok(false) };
+        pen.points.push(point);
+        self.tool.gesture = Gesture::None;
+        self.pen_update()?;
+        Ok(true)
     }
 
     /// Rebuild the pen's vector node from its anchors.
@@ -181,7 +218,7 @@ impl Session {
             Some(id) if doc.contains(id) => id,
             _ => {
                 let id = doc.alloc_id();
-                let mut n = Node::new(id, NodeKind::Vector { network: VectorNetwork::default() }, "Vector", 0.0, 0.0);
+                let mut n = Node::new(id, NodeKind::Vector { network: VectorNetwork::default().into() }, "Vector", 0.0, 0.0);
                 n.fills.clear();
                 n.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
                 n.stroke.align = StrokeAlign::Center;
@@ -190,7 +227,7 @@ impl Session {
             }
         };
         let n = doc.get_mut(id)?;
-        n.kind = NodeKind::Vector { network: net };
+        n.kind = NodeKind::Vector { network: net.into() };
         n.width = bb.width();
         n.height = bb.height();
         n.transform = Affine::translate((bb.x0, bb.y0));
@@ -276,16 +313,7 @@ impl Session {
         if points.len() < 2 {
             return Ok(());
         }
-        // Smooth: fit a curve through the samples.
-        let mut poly = figcraft_geom::BezPath::new();
-        for (k, p) in points.iter().enumerate() {
-            if k == 0 {
-                poly.move_to(*p);
-            } else {
-                poly.line_to(*p);
-            }
-        }
-        let fitted = figcraft_geom::kurbo::simplify::simplify_bezpath(poly.iter(), 0.75, &Default::default());
+        let fitted = fitted_ink_path(points);
         let d = fitted.to_svg();
         if matches!(self.tool.tool, ToolId::Marker | ToolId::Highlighter) {
             return self.ink_finish(&d);
@@ -296,7 +324,9 @@ impl Session {
         let mut local = fitted.clone();
         local.apply_affine(pw.inverse());
         let _ = d;
-        let (color, weight) = PENCIL_STROKE;
+        // The ink chosen for the Pencil; by default black, or white on a dark page or frame (#1741).
+        let ink = self.tool.pencil_ink;
+        let (color, weight) = (ink.color.unwrap_or(super::handles::pencil_color(self.doc()?, parent)), ink.weight);
         let mut props = json!({"fills": [], "strokes": [color.to_css_hex()], "strokeWeight": weight, "strokeCap": "round", "strokeJoin": "round", "strokeAlign": "center"});
         // Pen pressure becomes the stroke's width profile (brushes follow it too).
         if let Some(points) = pressure_profile(points, pressure) {
@@ -311,4 +341,42 @@ impl Session {
         )?;
         Ok(())
     }
+
+    /// The tip the ink cursor (`Cursor::Ink`) shows at page point `p` at `zoom` (screen pixels per page
+    /// unit): the colour a stroke started there takes and its width on screen, or for the Eraser no
+    /// colour and the width it reaches. `None` for the other tools.
+    pub fn ink_tip(&self, p: figcraft_geom::Point, zoom: f64) -> Option<(Option<figcraft_color::Color>, f64)> {
+        let tool = self.tool.tool;
+        if tool == ToolId::Eraser {
+            return Some((None, 2.0 * self.tool.board.eraser_reach()));
+        }
+        let ink = self.tool.ink(tool)?;
+        let color = if tool == ToolId::Pencil { self.pencil_color_at(p).ok() } else { ink.color };
+        Some((color, ink.weight * zoom))
+    }
+
+    /// The colour a Pencil stroke starting at `p` will have: the one chosen for it, else (it goes
+    /// into the frame under `p`, else the page) white when that is dark (`pencil_color`).
+    pub(super) fn pencil_color_at(&self, p: figcraft_geom::Point) -> Result<figcraft_color::Color> {
+        if let Some(c) = self.tool.pencil_ink.color {
+            return Ok(c);
+        }
+        let page = self.page()?;
+        let doc = self.doc()?;
+        let parent = frame_at(doc, page, p, &[]).unwrap_or(page);
+        Ok(super::handles::pencil_color(doc, parent))
+    }
+}
+
+/// Fit a curve through the samples without overshooting when a stroke turns back or nearly
+/// follows a straight line (#1741).
+pub(super) fn fitted_ink_path(points: &[Point]) -> figcraft_geom::BezPath {
+    let mut poly = figcraft_geom::BezPath::new();
+    if let Some((first, rest)) = points.split_first() {
+        poly.move_to(*first);
+        for point in rest {
+            poly.line_to(*point);
+        }
+    }
+    figcraft_geom::simplify_path(&poly, 0.75)
 }

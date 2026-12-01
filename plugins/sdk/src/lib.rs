@@ -63,6 +63,10 @@ pub struct Input {
     pub event: Option<Event>,
     /// Set when the plugin's widget is inserted or clicked.
     pub widget: Option<Widget>,
+    /// API 7: the time of the call in Unix milliseconds (UTC).
+    pub now_ms: Option<i64>,
+    /// API 7: the user's offset from UTC in minutes east (`-180` for UTC-3) at that time.
+    pub utc_offset_min: Option<i32>,
 }
 
 /// A widget being inserted (no `target`, `field` or `menu`), clicked, edited or given a menu item.
@@ -119,6 +123,8 @@ impl Input {
                     value: event("value").cloned().unwrap_or(Value::Null),
                 }
             }),
+            now_ms: v.get("nowMs").and_then(Value::as_i64),
+            utc_offset_min: v.get("utcOffsetMin").and_then(Value::as_i64).and_then(|m| i32::try_from(m).ok()),
         })
     }
 
