@@ -77,6 +77,18 @@ pub fn load_path(path: &str, variables: Option<&Value>) -> Result<(figcraft_form
 }
 
 pub(super) fn load_path_with_budget(path: &str, variables: Option<&Value>, higher: bool) -> Result<(figcraft_format::Loaded, bool, bool)> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if ext(path) == "figcraft"
+        && let Some(mut loaded) = crate::file_access::load_native_file(path, MAX_DOCUMENT_FILE)?
+    {
+        if loaded.doc.name.is_empty() || loaded.doc.name == "Untitled" {
+            loaded.doc.name = file_stem(path);
+        }
+        let notes = crate::components::break_component_cycles(&mut loaded.doc);
+        loaded.issues.extend(notes);
+        crate::library::resolve_links(&mut loaded.doc, path);
+        return Ok((loaded, false, false));
+    }
     let bytes = read(path)?;
     let sibling = if variables.is_none() { sibling_variables(path) } else { None };
     let (mut loaded, rest, retryable) = load_with(&bytes, path, variables.or(sibling.as_ref()), &rest_images(path), higher)?;
