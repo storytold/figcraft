@@ -311,6 +311,12 @@ ArtCraft Launcher's agents switch for FigCraft.
     the CSS `fr` unit: a track never gets less than its content (a fixed-size child bigger than
     its share keeps it; the other `fr` tracks share the rest). `inspect` reports a grid child's
     resolved `gridCell`.
+  - Tidy sweep (one undo step; a second run changes nothing; instance contents are skipped):
+    `layout.fixSweep {ids?}` rounds the gap, the gap between lines and the padding of the auto
+    layout frames in the layers (and inside them) to whole pixels, unless a variable sets them,
+    then runs `layout.detachAbsolutes {ids?}`, which takes visible absolute layers back into the
+    flow when the flow would leave them where they are (within half a pixel). Both return
+    `{rounded, detached}` (the frame and layer ids they changed).
 - Layer order: `node.reparent {ids?, parent, index?}` moves layers into `parent` (keeping their place
   on the canvas, or taking their place in its auto layout flow) and `node.reorder {id, index}` moves
   one within its parent. `index` counts the parent's children bottom first (in auto layout, the
