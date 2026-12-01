@@ -152,7 +152,7 @@ fn placing_images_or_clearing_recents_does_not_bring_it_back() {
 }
 
 /// The middle of the button labelled `label` in the window, from the AccessKit tree.
-fn click_button(u: &mut Ui, label: &str) {
+pub(crate) fn click_button(u: &mut Ui, label: &str) {
     u.ctx.enable_accesskit();
     u.frame(vec![]);
     let update = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update");
@@ -194,4 +194,28 @@ fn a_family_the_font_store_has_offers_download_and_asks_before_any_download() {
     click_button(&mut u, "Not now");
     assert_eq!(listed(&u)["consent"], Value::Null);
     assert!(!figcraft_engine::fonts::downloads_allowed() && figcraft_engine::fonts::downloads().is_empty());
+}
+
+#[test]
+fn picking_a_font_the_store_has_opens_the_window_on_its_download() {
+    figcraft_engine::fonts::download::use_store_dir(std::env::temp_dir().join(format!("figcraft-ui-font-store-{}", std::process::id())));
+    assert!(fonts_indexed());
+    let Some(store) = ["Bungee Shade", "Merriweather", "Lato"].into_iter().find(|f| !figcraft_text::has_family(f)) else {
+        eprintln!("skipped: these fonts are installed");
+        return;
+    };
+    let mut u = Ui::new(Session::new());
+    u.app.run("text.create", json!({"text": "Hamburgefonstiv", "props": {"fontFamily": "FigCraft Missing Pick"}}));
+    // A family the store doesn't have, or one that is installed, opens nothing.
+    crate::missing_fonts::fetch(&mut u.app, "FigCraft Missing Pick");
+    if let Some(installed) = figcraft_text::family_names().first() {
+        crate::missing_fonts::fetch(&mut u.app, installed);
+    }
+    assert_eq!(listed(&u), Value::Null);
+
+    u.app.run("text.style", json!({"fontFamily": store}));
+    crate::missing_fonts::fetch(&mut u.app, store);
+    assert_eq!(listed(&u)["consent"], store, "downloading is off: the user is asked first");
+    assert!(listed(&u)["families"].as_array().unwrap().iter().any(|f| f["family"] == store));
+    assert!(figcraft_engine::fonts::downloads().is_empty(), "nothing downloads before the user allows it");
 }

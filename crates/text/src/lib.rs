@@ -18,9 +18,10 @@ mod onpath;
 pub use breaks::{backspace_step, grapheme_step};
 pub use color::{ColorBitmap, ColorInk, ColorLayer};
 pub use fontdb::{
-    Axis, CRAFT_FONTS, Coords, Face, FontDb, LocalFont, NamedInstance, Rescan, add_local_fonts, axis_label, db, face_with_char, family_names,
-    family_style_weights, family_styles, find_face, has_family, installed_fonts_known, load_font_bytes, load_local_font, local_only, no_coords,
-    opt_out_of_system_fonts, rescan_system_fonts, scan_system_fonts, scan_system_fonts_on_demand, system_fonts_scanned, take_wanted_local_fonts,
+    Axis, CRAFT_FONTS, Coords, EMOJI_FAMILIES, Face, FontDb, LocalFont, NamedInstance, Rescan, add_local_fonts, axis_label, db, face_with_char,
+    family_names, family_style_weights, family_styles, find_face, has_family, installed_fonts_known, load_font_bytes, load_local_font, local_only,
+    no_coords, opt_out_of_system_fonts, rescan_system_fonts, scan_system_fonts, scan_system_fonts_on_demand, system_fonts_scanned,
+    take_wanted_local_fonts,
 };
 pub use layout::{Decoration, Glyph, Line, TextLayout, layout};
 pub use onpath::OnPath;
@@ -33,6 +34,12 @@ struct Cached {
     w: Option<u64>,
     h: Option<u64>,
     layout: std::sync::Arc<TextLayout>,
+}
+
+impl Cached {
+    fn is_for(&self, t: &figcraft_doc::TextData, w: Option<u64>, h: Option<u64>) -> bool {
+        self.w == w && self.h == h && self.text == *t
+    }
 }
 
 /// Cached layouts by a cheap fingerprint; entries are confirmed with `TextData`'s full equality.
@@ -57,7 +64,9 @@ static LAYOUT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 
 /// Forget cached layouts (after fonts were added). Bumps [`layout_generation`].
 pub fn clear_layout_cache() {
-    *layout_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner) = LayoutCache::default();
+    let mut c = layout_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *c = LayoutCache::default();
+    // Bumped under the lock, so a layout begun with the old fonts can't be stored after the clear.
     LAYOUT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -84,19 +93,34 @@ fn fingerprint(t: &figcraft_doc::TextData, w: Option<u64>, h: Option<u64>) -> u6
 pub fn layout_cached(t: &figcraft_doc::TextData, w: Option<f64>, h: Option<f64>) -> std::sync::Arc<TextLayout> {
     let (wb, hb) = (w.map(f64::to_bits), h.map(f64::to_bits));
     let key = fingerprint(t, wb, hb);
-    let hit = |c: &Cached| c.w == wb && c.h == hb && c.text == *t;
-    if let Some(l) =
-        layout_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).buckets.get(&key).and_then(|b| b.iter().find(|c| hit(c)))
-    {
-        return l.layout.clone();
-    }
-    let l = std::sync::Arc::new(layout(t, w, h));
+    let started = {
+        let c = layout_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(l) = c.buckets.get(&key).and_then(|b| b.iter().find(|c| c.is_for(t, wb, hb))) {
+            return l.layout.clone();
+        }
+        layout_generation()
+    };
+    store_layout(key, t, (wb, hb), std::sync::Arc::new(layout(t, w, h)), started)
+}
+
+/// Cache a layout begun in generation `started`, unless the fonts changed since (it may use the
+/// old ones); returns it either way.
+fn store_layout(
+    key: u64,
+    t: &figcraft_doc::TextData,
+    (wb, hb): (Option<u64>, Option<u64>),
+    l: std::sync::Arc<TextLayout>,
+    started: u64,
+) -> std::sync::Arc<TextLayout> {
     let mut c = layout_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if layout_generation() != started {
+        return l;
+    }
     if c.len >= LAYOUT_CACHE_MAX {
         *c = LayoutCache::default();
     }
     let bucket = c.buckets.entry(key).or_default();
-    if bucket.iter().any(hit) {
+    if bucket.iter().any(|c| c.is_for(t, wb, hb)) {
         // Another thread laid it out meanwhile.
         return l;
     }

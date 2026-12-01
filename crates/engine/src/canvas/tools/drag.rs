@@ -75,6 +75,9 @@ impl Session {
             };
             return Ok(());
         }
+        if edits && let Some(b) = crate::board_table::border_at(&doc, &sel, ev.p(), ev.zoom) {
+            return self.table_border_down(b, ev.p());
+        }
         // A frame's name label picks the frame itself. The background of a top-level frame with
         // layers in it is like the canvas (a press starts a marquee inside it) unless the frame is
         // selected; stepping out from a selected descendant is handled by the marquee below.
@@ -478,7 +481,11 @@ impl Session {
             Gesture::Pencil { points, pressure } => {
                 let (mut pts, mut pressure) = (points.clone(), pressure.clone());
                 pencil_add(&mut pts, &mut pressure, ev);
-                self.tool.overlay.pen = pts.iter().map(|p| [p.x, p.y]).collect();
+                if self.tool.tool != ToolId::Highlighter {
+                    self.tool.overlay.pen = pts.iter().map(|p| [p.x, p.y]).collect();
+                } else if pts.len() >= 2 {
+                    self.highlighter_drag(&super::pen::fitted_ink_path(&pts).to_svg())?;
+                }
                 self.tool.gesture = Gesture::Pencil { points: pts, pressure };
                 if let Ok(ds) = self.ds_mut() {
                     ds.revision += 1;
@@ -497,8 +504,13 @@ impl Session {
                 self.connect_drag(ev, from, start);
                 return Ok(());
             }
-            Gesture::Erase { gone } => {
-                self.tool.gesture = Gesture::Erase { gone: gone.clone() };
+            Gesture::InkLasso { points } => {
+                let points = points.clone();
+                self.ink_lasso_drag(ev, points);
+                return Ok(());
+            }
+            Gesture::Erase { gone, path } => {
+                self.tool.gesture = Gesture::Erase { gone: gone.clone(), path: path.clone() };
                 return self.erase_at(ev);
             }
             Gesture::Reattach { id, from, start } => {
@@ -509,6 +521,11 @@ impl Session {
             Gesture::Reshape { id, portion, start } => {
                 let (id, portion, start) = (*id, *portion, *start);
                 self.reshape_drag(ev, id, portion, start);
+                return Ok(());
+            }
+            Gesture::TableBorder(b, start) => {
+                let (b, start) = (*b, *start);
+                self.table_border_drag(ev, b, start);
                 return Ok(());
             }
             Gesture::PenDrag { anchor } => {

@@ -255,7 +255,9 @@ impl FigApp {
                         // The preview draws over the editor and must not stay behind the presenter.
                         tabs::pause_present(self);
                         self.ui.home = false;
-                        self.ui.preview = Some(present::Pane::new(start, &self.session));
+                        let mut pane = present::Pane::new(start, &self.session);
+                        pane.window = r.data.get("window").and_then(Value::as_bool).unwrap_or(false);
+                        self.ui.preview = Some(pane);
                     }
                 }
                 "preview.close" => self.ui.preview = None,

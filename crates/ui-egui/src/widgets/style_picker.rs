@@ -1328,7 +1328,14 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             app.run("style.bind", json!({"style": id, "field": field}));
         }
         Some(Act::SetText(id, def)) => {
+            let picked = match doc.style(&id).map(|s| &s.kind) {
+                Some(StyleKind::Text { style, .. }) => style.font_family != def.font_family,
+                _ => false,
+            };
             app.run("style.update", json!({"style": id, "value": def}));
+            if picked {
+                crate::missing_fonts::fetch(app, &def.font_family);
+            }
         }
         Some(Act::UpdateFromSelection(id)) => {
             app.run("style.update", json!({"style": id, "from": ids.first()}));

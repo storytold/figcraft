@@ -778,7 +778,8 @@ fn test_mono_font() -> &'static str {
     FAMILY
 }
 
-fn synthetic_mono_font(family: &str) -> Vec<u8> {
+/// The bytes of a synthetic monospaced font named `family`: a font file no other text uses.
+pub(crate) fn synthetic_mono_font(family: &str) -> Vec<u8> {
     let be16 = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_be_bytes());
     let glyphs: u16 = 1 + (0x7E - 0x20 + 1);
     let mut head = Vec::new();

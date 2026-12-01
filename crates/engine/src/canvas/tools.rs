@@ -71,10 +71,11 @@ pub enum ToolId {
     Stamp,
     MindMap,
     CodeBlock,
+    InkLasso,
 }
 
 impl ToolId {
-    pub const ALL: [ToolId; 29] = [
+    pub const ALL: [ToolId; 30] = [
         ToolId::Move,
         ToolId::Scale,
         ToolId::Hand,
@@ -104,6 +105,7 @@ impl ToolId {
         ToolId::Stamp,
         ToolId::MindMap,
         ToolId::CodeBlock,
+        ToolId::InkLasso,
     ];
     pub fn id(self) -> &'static str {
         match self {
@@ -136,6 +138,7 @@ impl ToolId {
             ToolId::Stamp => "stamp",
             ToolId::MindMap => "mindMap",
             ToolId::CodeBlock => "codeBlock",
+            ToolId::InkLasso => "inkLasso",
         }
     }
     /// Whether Developer Mode keeps this tool: it only inspects, so the tools that edit leave it.
@@ -177,6 +180,7 @@ impl ToolId {
             ToolId::Stamp => "Stamp",
             ToolId::MindMap => "Mind map",
             ToolId::CodeBlock => "Code block",
+            ToolId::InkLasso => "Lasso select",
         }
     }
 
@@ -190,16 +194,17 @@ impl ToolId {
                 | ToolId::Marker
                 | ToolId::Highlighter
                 | ToolId::Eraser
+                | ToolId::InkLasso
                 | ToolId::Stamp
                 | ToolId::MindMap
                 | ToolId::CodeBlock
         )
     }
-    /// The tool's key (from [`crate::keymap`]; empty when it has none).
+    /// The tool's key (from [`crate::keymap`], the user's own if they chose one; empty when it has
+    /// none).
     pub fn shortcut(self) -> &'static str {
         let id = self.id();
-        crate::keymap::KEYS
-            .iter()
+        crate::keymap::active()
             .find(|b| if self == ToolId::Eyedropper { b.id == "edit.pickColor" } else { b.id.strip_prefix("tool.") == Some(id) })
             .and_then(|b| b.keys(crate::keymap::Platform::current()).first().copied())
             .unwrap_or("")
@@ -538,15 +543,22 @@ pub(crate) enum Gesture {
         from: bool,
         start: Point,
     },
+    /// Dragging the border between two columns of the selected table (pressed at the point).
+    TableBorder(crate::board_table::Border, Point),
     /// Dragging the selected connector `id`'s path handle for `portion` (pressed at `start`).
     Reshape {
         id: NodeId,
         portion: usize,
         start: Point,
     },
-    /// The eraser: the strokes it took so far.
+    /// The lasso for ink (#2641): the loop drawn so far, page points.
+    InkLasso {
+        points: Vec<Point>,
+    },
+    /// The eraser: the strokes it took so far, or (the point eraser) where it went, page points.
     Erase {
         gone: Vec<NodeId>,
+        path: Vec<Point>,
     },
     /// Shape builder: regions collected so far (handled in `shapebuilder`).
     ShapeBuild {
@@ -607,10 +619,21 @@ pub struct PenPath {
     pub undone: Vec<(Point, Vec2, Vec2)>,
 }
 
+/// A stroke composited by the canvas renderer while the real document stays unchanged.
+#[derive(Clone, Debug)]
+pub(crate) struct HighlighterPreview {
+    pub uid: u64,
+    pub page: NodeId,
+    pub source: std::sync::Arc<Document>,
+    pub doc: std::sync::Arc<Document>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ToolState {
     pub tool: ToolId,
     pub(crate) gesture: Gesture,
+    pub(crate) highlighter_generation: u64,
+    pub(crate) highlighter_preview: Option<HighlighterPreview>,
     pub overlay: Overlay,
     pub pen: Option<PenPath>,
     /// Tool to return to after a temporary tool (space → hand).

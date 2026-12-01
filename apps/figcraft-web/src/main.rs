@@ -22,7 +22,8 @@
 //! - host mode: `?host=parent` (a same-origin page embedding FigCraft in an `<iframe>`) or
 //!   `data-host="page"` on the canvas (the page's own document) hands the page the app's files
 //!   instead of downloading them and reports unsaved changes (`host`); with `?save=managed` (or
-//!   `data-save="managed"`) a document save waits for the page's confirmation (`host_saves`);
+//!   `data-save="managed"`) a document save waits for the page's confirmation (`host_saves`); the
+//!   page can ask for the open file to be published to its own server (`host_publish`);
 //!
 //! URL query flags: `?webgl` forces the WebGL2 backend instead of WebGPU; `?control` installs
 //! `window.figcraft`, the page's control channel (`api.rs`), which is off without it; `?host=parent`
@@ -34,11 +35,19 @@
 //! loaded, so a bookmark opens a shared file. `join` takes the rest of the fragment: put it last.
 //! The link carries the session's secret; a fragment is never sent to the web host, but the address
 //! bar and the browser history keep it, so the URL is as private as the link itself.
+//! `#present=<file>&start=<frame>` (`file` a path or URL on the page's own site, escaped) only
+//! presents that file: it is fetched, opened and played full-window from that frame, with no editor
+//! (`figcraft_ui_egui::view_only`); a static folder of the web build and `.figcraft` files shares
+//! prototypes as links. Not in host mode, where the host sends the files.
 
 #[cfg(target_arch = "wasm32")]
 mod api;
 #[cfg(target_arch = "wasm32")]
 mod host;
+#[cfg(any(target_arch = "wasm32", test))]
+mod host_publish;
+#[cfg(test)]
+mod host_publish_tests;
 #[cfg(any(target_arch = "wasm32", test))]
 mod host_saves;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -49,6 +58,8 @@ mod kept;
 mod local_fonts;
 #[cfg(target_arch = "wasm32")]
 mod pasted;
+#[cfg(test)]
+mod present_entry_tests;
 #[cfg(any(target_arch = "wasm32", test))]
 mod query;
 #[cfg(test)]

@@ -1,10 +1,13 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::connectors::{CAPS, at_json, end_json, make, other_end, side_json};
 use super::derived::{ends_now, route};
 use super::edit::label_of;
-use super::items::edit_text;
+use super::ink::MAX_ERASE_POINTS;
+use super::items::{edit_text, preview_highlighter};
 use super::mindmap::MIND_ROOT_H;
 use super::{
-    BoardItem, Connector, Document, ERASER_PX, End, EngineError, Gesture, NodeId, Point, PointerEvent, Result, SHAPE, STICKY, Session, Side, ToolId,
+    BoardItem, Connector, Document, End, EngineError, EraserMode, Gesture, NodeId, Point, PointerEvent, Result, SHAPE, STICKY, Session, Side, ToolId,
     id_of, is_board, json,
 };
 use figcraft_doc::{CODE_MIN_H, CODE_WIDTH};
@@ -12,6 +15,7 @@ use figcraft_doc::{CODE_MIN_H, CODE_WIDTH};
 /// How near (screen pixels) the pointer must be to the middle of an object's side for a connector
 /// end to attach there, however small the object is on screen.
 const ATTACH_PX: f64 = 10.0;
+static NEXT_HIGHLIGHTER_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// Point `p` as fractions of box `b` (`None`: a box with no area).
 fn part_at(b: figcraft_geom::Rect, p: Point) -> Option<[f64; 2]> {
@@ -91,6 +95,9 @@ impl Session {
                 Ok(())
             }
             ToolId::Marker | ToolId::Highlighter => {
+                if self.tool.tool == ToolId::Highlighter {
+                    self.tool.highlighter_generation = NEXT_HIGHLIGHTER_GENERATION.fetch_add(1, Ordering::Relaxed);
+                }
                 self.tool.gesture = Gesture::Pencil { points: vec![ev.p()], pressure: vec![ev.pressure] };
                 Ok(())
             }
@@ -100,9 +107,14 @@ impl Session {
                 // While it is dragged the connector shows as it will be made (a preview).
                 self.begin_interaction("Connector")
             }
+            ToolId::InkLasso => {
+                self.tool.overlay.lasso = vec![[ev.x, ev.y]];
+                self.tool.gesture = Gesture::InkLasso { points: vec![ev.p()] };
+                Ok(())
+            }
             ToolId::Eraser => {
                 self.begin_interaction("Erase")?;
-                self.tool.gesture = Gesture::Erase { gone: Vec::new() };
+                self.tool.gesture = Gesture::Erase { gone: Vec::new(), path: Vec::new() };
                 self.erase_at(ev)
             }
             _ => Ok(()),
@@ -254,12 +266,29 @@ impl Session {
         Ok(())
     }
 
-    /// The eraser at the pointer: the marker and highlighter strokes it touches go (until the
-    /// gesture ends, which is one undo step).
+    /// The eraser at the pointer: the marker and highlighter strokes it touches go, or with the
+    /// point eraser the parts of them under it (until the gesture ends, which is one undo step).
     pub(crate) fn erase_at(&mut self, ev: &PointerEvent) -> Result<()> {
-        let Gesture::Erase { mut gone } = std::mem::take(&mut self.tool.gesture) else { return Ok(()) };
-        let tol = ERASER_PX / ev.zoom.max(1e-6);
+        let Gesture::Erase { mut gone, mut path } = std::mem::take(&mut self.tool.gesture) else { return Ok(()) };
+        let tol = self.tool.board.eraser_reach() / ev.zoom.max(1e-6);
         self.tool.overlay.brush = Some([ev.x, ev.y, tol]);
+        if self.tool.board.eraser == EraserMode::Point {
+            // Points a third of the reach apart, so a fast stroke leaves no gaps.
+            let (from, to) = (path.last().copied().unwrap_or(ev.p()), ev.p());
+            let n = ((to - from).hypot() / (tol / 3.0).max(1e-6)).ceil().min(500.0) as usize;
+            path.extend((1..=n.max(1)).map(|k| from.lerp(to, k as f64 / n.max(1) as f64)));
+            let page = self.page()?;
+            if path.len() <= MAX_ERASE_POINTS {
+                let (at, reach) = (path.clone(), tol);
+                self.preview(|d, sel| {
+                    super::ink::cut_ink(d, page, &at, reach);
+                    sel.retain(|s| d.contains(*s));
+                    Ok(())
+                })?;
+            }
+            self.tool.gesture = Gesture::Erase { gone, path };
+            return Ok(());
+        }
         let (doc, page) = (self.doc()?.clone(), self.page()?);
         if let Some(hit) =
             doc.hit_test(page, ev.p(), tol, None).filter(|h| doc.node(*h).is_some_and(|n| n.board == Some(BoardItem::Ink)) && !gone.contains(h))
@@ -274,9 +303,40 @@ impl Session {
                 Ok(())
             })?;
         }
-        self.tool.gesture = Gesture::Erase { gone };
+        self.tool.gesture = Gesture::Erase { gone, path };
         if let Ok(ds) = self.ds_mut() {
             ds.revision += 1;
+        }
+        Ok(())
+    }
+
+    /// The ink lasso moved to the pointer: the loop takes the point once it is 2 screen pixels on.
+    pub(crate) fn ink_lasso_drag(&mut self, ev: &PointerEvent, mut points: Vec<Point>) {
+        if points.last().is_none_or(|l| (*l - ev.p()).hypot() * ev.zoom >= 2.0) && points.len() < super::ink::MAX_ERASE_POINTS {
+            points.push(ev.p());
+            self.tool.overlay.lasso = points.iter().map(|p| [p.x, p.y]).collect();
+        }
+        self.tool.gesture = Gesture::InkLasso { points };
+    }
+
+    /// The ink lasso let go: the marker and highlighter strokes mostly inside the loop are selected
+    /// (Shift adds them to the selection) and the Move tool takes over, so they move, take a colour,
+    /// resize or go together. Nothing inside: the selection empties and the lasso stays.
+    pub(crate) fn ink_lasso_up(&mut self, ev: &PointerEvent, mut points: Vec<Point>) -> Result<()> {
+        self.tool.overlay.lasso.clear();
+        points.push(ev.p());
+        let page = self.page()?;
+        let doc = self.doc()?;
+        let mut picked = if ev.shift { self.selection() } else { Vec::new() };
+        for id in super::ink::inside_loop(doc, page, &points) {
+            if !picked.contains(&id) {
+                picked.push(id);
+            }
+        }
+        let found = !picked.is_empty();
+        self.set_selection(picked);
+        if found {
+            self.set_tool(ToolId::Move);
         }
         Ok(())
     }
@@ -284,6 +344,27 @@ impl Session {
     pub(crate) fn erase_up(&mut self) -> Result<()> {
         self.tool.overlay.brush = None;
         self.commit_interaction()
+    }
+
+    /// Update the render-only document after the pointer extends a highlighter stroke.
+    pub(crate) fn highlighter_drag(&mut self, path: &str) -> Result<()> {
+        let ds = self.ds()?;
+        let (uid, page, source) = (ds.uid, ds.page, ds.doc.clone());
+        let mut doc = (*source).clone();
+        preview_highlighter(&mut doc, page, path, self.tool.board.ink_style(true))?;
+        self.tool.highlighter_preview = Some(crate::tools::HighlighterPreview { uid, page, source, doc: std::sync::Arc::new(doc) });
+        Ok(())
+    }
+
+    /// The canvas's preview of a live highlighter stroke on the current page and document.
+    pub fn highlighter_preview_doc(&self) -> Option<(std::sync::Arc<Document>, u64)> {
+        if self.tool.tool != ToolId::Highlighter || !matches!(&self.tool.gesture, Gesture::Pencil { points, .. } if points.len() >= 2) {
+            return None;
+        }
+        let preview = self.tool.highlighter_preview.as_ref()?;
+        let ds = self.ds().ok()?;
+        (preview.uid == ds.uid && preview.page == ds.page && std::sync::Arc::ptr_eq(&preview.source, &ds.doc))
+            .then(|| (preview.doc.clone(), self.tool.highlighter_generation))
     }
 
     /// A finished marker or highlighter stroke (page points).

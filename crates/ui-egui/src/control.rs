@@ -1191,7 +1191,11 @@ fn ui_set_view(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), String>
         };
     }
     if let Some(t) = p.get("leftTab").and_then(Value::as_str) {
-        app.ui.left_tab = if t == "assets" { crate::LeftTab::Assets } else { crate::LeftTab::File };
+        app.ui.left_tab = match t {
+            "assets" => crate::LeftTab::Assets,
+            "plugins" => crate::LeftTab::Plugins,
+            _ => crate::LeftTab::File,
+        };
     }
     if let Some(t) = p.get("theme").and_then(Value::as_str) {
         app.session.prefs.theme = t.to_string();
@@ -1386,6 +1390,10 @@ fn ui_set_panels(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), Strin
             app.handle_ui_requests();
         }
         _ => {}
+    }
+    // The preview pane in an OS window of its own (true) or over the canvas (false).
+    if let Some(on) = p.get("previewWindow").and_then(Value::as_bool) {
+        app.ui.preview.as_mut().ok_or("no preview is open")?.window = on;
     }
     // Scroll the presented screen (the full-window player, else the preview pane) to [x, y].
     if let Some(s) = p.get("presentScroll").and_then(Value::as_array) {

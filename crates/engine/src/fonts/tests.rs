@@ -226,12 +226,12 @@ fn fonts_load_from_files_and_rescans_report_new_families() {
     assert!(s.execute("text.loadFont", &json!({"data": "bm90IGEgZm9udA=="})).is_err(), "not a font file");
     assert!(s.execute("text.loadFont", &json!({"data": "%%%"})).is_err());
     assert!(s.execute("text.loadFont", &json!({"path": "no-such-dir/x.ttf"})).is_err());
-    if let Some(f) = figcraft_text::CRAFT_FONTS.first() {
-        use base64::Engine as _;
-        let data = base64::engine::general_purpose::STANDARD.encode(f.bytes);
-        let r = s.execute("text.loadFont", &json!({"data": data})).unwrap();
-        assert_eq!(r["families"].as_array().map(Vec::len), Some(1));
-    }
+    // A family of its own: a loaded font wins over the installed faces of its family, so loading
+    // a built-in one (Inter) would change how every test running beside this one measures text.
+    use base64::Engine as _;
+    let data = base64::engine::general_purpose::STANDARD.encode(crate::text_behaviour_tests::synthetic_mono_font("FigCraft Load Test"));
+    let r = s.execute("text.loadFont", &json!({"data": data})).unwrap();
+    assert_eq!(r["families"], json!(["FigCraft Load Test"]));
     let r = s.execute("text.rescanFonts", &json!({})).unwrap();
     assert!(r["added"].is_array());
 }

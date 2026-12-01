@@ -5,7 +5,7 @@ use super::{OsStr, Path, theme};
 
 /// The file types File ▸ Open and a drop on the home screen open.
 pub(crate) const OPEN_EXTENSIONS: &[&str] =
-    &["figcraft", "fig", "jam", "penpot", "sketch", "json", "svg", "png", "jpg", "jpeg", "webp", "gif", "tif", "tiff"];
+    &["figcraft", "fig", "jam", "penpot", "sketch", "json", "svg", "png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "heic", "heif"];
 
 /// [`OPEN_EXTENSIONS`] and the camera raw files, which open as an image too: what File ▸ Open offers.
 pub(crate) fn open_extensions() -> Vec<&'static str> {

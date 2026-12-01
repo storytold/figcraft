@@ -7,10 +7,11 @@ use std::collections::BTreeSet;
 
 use figcraft_color::Paint;
 use figcraft_doc::{
-    AutoLayout, BoardItem, CODE_FONT, CODE_FONT_SIZE, CODE_GAP, CODE_MAX_CHARS, CODE_MAX_W, CODE_MIN_H, CODE_MIN_W, CODE_PAD, CODE_PANEL,
-    CODE_RADIUS, CODE_TEXT, CODE_WIDTH, CodeLanguage, Document, LayoutMode, LineHeight, ListStyle, NodeId, NodeKind, ParaList, Sizing, StyleRun,
-    TextAlignH, TextAutoResize, TextCase, TextData, TextDecoration, TextStyle, code_tokens,
+    AutoLayout, BoardItem, CODE_FONT, CODE_FONT_SIZE, CODE_GAP, CODE_GUTTER, CODE_GUTTER_W, CODE_MAX_CHARS, CODE_MAX_W, CODE_MIN_H, CODE_MIN_W,
+    CODE_PAD, CODE_PANEL, CODE_RADIUS, CODE_TEXT, CODE_WIDTH, CodeLanguage, Document, LayoutMode, LineHeight, ListStyle, NodeId, NodeKind, ParaList,
+    Sizing, StyleRun, TextAlignH, TextAutoResize, TextCase, TextData, TextDecoration, TextStyle, code_tokens,
 };
+use figcraft_geom::Affine;
 use serde_json::{Value, json};
 
 use super::items::{add, add_text, owner_of_text, soft_shadow, text_of};
@@ -69,7 +70,7 @@ fn language_of(cmd: &str, v: &str) -> Result<CodeLanguage> {
 }
 
 /// A coordinate from the params: given, it is a finite number within a billion of the origin.
-fn coord(cmd: &str, p: &Value, key: &str, default: f64) -> Result<f64> {
+pub(super) fn coord(cmd: &str, p: &Value, key: &str, default: f64) -> Result<f64> {
     let v = if get(p, key).is_none_or(Value::is_null) { Some(default) } else { num(p, key) };
     v.filter(|v| v.is_finite() && v.abs() <= CODE_MAX_COORD).ok_or_else(|| bad(cmd, format!("`{key}` is a position within a billion of the origin")))
 }
@@ -263,6 +264,13 @@ pub(crate) fn settle_code(doc: &mut Document, touched: &BTreeSet<NodeId>) {
             n.child_layout.sizing_v = Sizing::Hug;
         }
         let Some(BoardItem::CodeBlock { language }) = doc.node(b).and_then(|n| n.board.clone()) else { continue };
+        // The line numbers (the block's text out of its auto layout) never come before the code,
+        // which typing and this pass find as its first text.
+        if let Some(first) = text_of(doc, b)
+            && doc.node(first).is_some_and(|n| n.child_layout.absolute)
+        {
+            let _ = doc.reorder(first, usize::MAX);
+        }
         let Some(t) = text_of(doc, b) else { continue };
         let Some(node) = doc.node(t) else { continue };
         let off = match &node.kind {
@@ -270,10 +278,9 @@ pub(crate) fn settle_code(doc: &mut Document, touched: &BTreeSet<NodeId>) {
             _ => continue,
         };
         let fill_off = node.child_layout.sizing_h != Sizing::Fill;
-        if !(off || fill_off) {
-            continue;
-        }
-        if let Some(n) = doc.node_mut(t) {
+        if (off || fill_off)
+            && let Some(n) = doc.node_mut(t)
+        {
             if fill_off {
                 n.child_layout.sizing_h = Sizing::Fill;
             }
@@ -281,5 +288,80 @@ pub(crate) fn settle_code(doc: &mut Document, touched: &BTreeSet<NodeId>) {
                 make_plain(td, language);
             }
         }
+        settle_gutter(doc, b, t);
+    }
+}
+
+/// The line numbers beside code `td` set `width` wide: each line's number on its first row, the
+/// other rows of a wrapped line blank (the code's own layout decides where it wraps).
+fn gutter_text(td: &TextData, width: f64) -> String {
+    let layout = figcraft_text::layout_cached(td, Some(width), None);
+    let (mut out, mut n, mut starts) = (String::new(), 0_usize, true);
+    for (i, line) in layout.lines.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        if starts {
+            n += 1;
+            out.push_str(&n.to_string());
+        }
+        starts = line.para_end;
+    }
+    out
+}
+
+/// A gutter holding `characters`: right-aligned in code's own font, size and line height.
+fn gutter_data(characters: String) -> TextData {
+    let mut td = TextData { characters, auto_resize: TextAutoResize::Height, align_h: TextAlignH::Right, ..TextData::default() };
+    td.style.font_family = CODE_FONT.into();
+    td.style.font_size = CODE_FONT_SIZE;
+    td.style.line_height = LineHeight::Percent(150.0);
+    td
+}
+
+/// Block `b`'s gutter: a text of it other than its code `code` (which is the first).
+fn gutter_of(doc: &Document, b: NodeId, code: NodeId) -> Option<NodeId> {
+    doc.node(b)?.children.iter().copied().find(|c| *c != code && doc.node(*c).is_some_and(|k| matches!(k.kind, NodeKind::Text(_))))
+}
+
+/// Block `b`'s gutter numbers its code's lines: a text out of the block's auto layout, in the
+/// padding left of the code and level with it. Written only when it differs, so a second pass
+/// changes nothing.
+fn settle_gutter(doc: &mut Document, b: NodeId, code: NodeId) {
+    let Some(width) = doc.node(b).map(|n| n.width - CODE_PAD[1] - CODE_PAD[3]) else { return };
+    let Some(NodeKind::Text(td)) = doc.node(code).map(|n| &n.kind) else { return };
+    let want = gutter_data(gutter_text(td, width.max(1.0)));
+    let (at, fills) = (Affine::translate((0.0, CODE_PAD[0])), vec![Paint::solid(CODE_GUTTER)]);
+    let g = match gutter_of(doc, b, code) {
+        Some(g) => g,
+        None => match add_text(doc, b, "", CODE_FONT_SIZE, CODE_GUTTER, TextAlignH::Right, CODE_GUTTER_W) {
+            Ok(g) => g,
+            Err(_) => return,
+        },
+    };
+    let Some(n) = doc.node(g) else { return };
+    let same = matches!(&n.kind, NodeKind::Text(t) if **t == want)
+        && n.transform == at
+        && n.width == CODE_GUTTER_W
+        && n.fills == fills
+        && n.child_layout.absolute
+        && n.child_layout.sizing_h == Sizing::Fixed
+        && n.name == "Line numbers";
+    if same {
+        return;
+    }
+    if let Some(n) = doc.node_mut(g) {
+        n.kind = NodeKind::Text(want.into());
+        (n.transform, n.width, n.fills) = (at, CODE_GUTTER_W, fills);
+        n.child_layout.absolute = true;
+        // As tall as its lines (the pass that sizes text sets the same).
+        (n.child_layout.sizing_h, n.child_layout.sizing_v) = (Sizing::Fixed, Sizing::Hug);
+        n.name = "Line numbers".into();
+    }
+    if let Some(n) = doc.node(g)
+        && let Some((_, h)) = figcraft_text::auto_size(n)
+        && let Some(n) = doc.node_mut(g)
+    {
+        n.height = h;
     }
 }

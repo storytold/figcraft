@@ -1,4 +1,6 @@
-use super::host::{host, hosting_request, manage_file, publish, report, server_info, share, share_answer, share_request, shared_now, unavailable};
+use super::host::{
+    host, hosting_request, manage_file, publish, report, server_files, server_info, share, share_answer, share_request, shared_now, unavailable,
+};
 use super::types::{Published, Role, SessionId, Share, Shared, Status, join_target};
 use super::{
     Admin, AdminReply, CommandSpec, EngineError, Live, Result, Resume, Session, Value, bad, display_name, get, json, num, req_string, spec, string,
@@ -250,9 +252,16 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "collab.manageFile",
             "Manage published file",
-            "{file (its id), server?, owner? (the server's address and the owner token you got when you published the file without the key; each defaults to what is recorded for one of your online files, see `collab.files`), action: links | createLink | revoke | share (others get new links and join codes) | unshare (the links and codes others got are revoked; the file stays yours on the server) | rename | remove (the file is deleted from the server and leaves your online files), access? (createLink: view (default) | comment | edit), label? (createLink), link? (revoke: a link's id), name? (rename)} → {links: [{id, access, label, created}]} | {id, access, link (a new share link, shown once)} | {shared, code, viewCode, commentCode, editLink, viewLink, commentLink} | {done}",
+            "{file (its id), server?, owner? (the server's address and the owner token you got when you published the file without the key; each defaults to what is recorded for one of your online files, see `collab.files`), key? (instead of `owner`: the server's key, also taken from ?key=… in `server`; manages any file on that server, such as one published with the key), action: links | createLink | revoke | share (others get new links and join codes) | unshare (the links and codes others got are revoked; the file stays yours on the server) | rename | remove (the file is deleted from the server and leaves your online files), access? (createLink: view (default) | comment | edit), label? (createLink), link? (revoke: a link's id), name? (rename)} → {links: [{id, access, label, created}]} | {id, access, link (a new share link, shown once)} | {shared, code, viewCode, commentCode, editLink, viewLink, commentLink} | {done}",
             false,
             manage_file
+        ),
+        spec!(
+            "collab.serverFiles",
+            "Files on server",
+            "{server: ws://host:port/ or wss://host/path/, key? (the server's key, when the address has none; `figcraft-server key` prints it)} → {files: [{file (its id, for collab.manageFile with the same server and key), name, created, updated (seconds since 1970), people (in it now), bytes}]}: every file the server keeps, those published with its key included",
+            false,
+            server_files
         ),
         spec!(
             "collab.report",

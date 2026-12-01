@@ -124,8 +124,8 @@ fn is_clipboard_marker(text: &str) -> bool {
 }
 
 /// Paste text from another app at `(cx, cy)` (`center`: centred there): a comment's link opens its
-/// thread, a prototype's link presents it, SVG imports, spreadsheet cells on a board make a table, anything else becomes a text
-/// layer.
+/// thread, a prototype's link presents it, SVG imports, spreadsheet cells on a board make a table,
+/// a web address on a board makes a link card, anything else becomes a text layer.
 fn paste_text(app: &mut FigApp, text: &str, (cx, cy): (f64, f64), center: bool) {
     let board = app.session.doc().is_ok_and(figcraft_engine::board::is_board);
     if text.trim().starts_with("figcraft://comment/") {
@@ -146,6 +146,19 @@ fn paste_text(app: &mut FigApp, text: &str, (cx, cy): (f64, f64), center: bool) 
                 "A table takes at most {rows} rows and {columns} columns: the rest wasn't pasted",
                 &[("rows", &rows.to_string()), ("columns", &columns.to_string())],
             ));
+        }
+    } else if let Some(url) = board.then(|| figcraft_engine::board::web_address(text)).flatten() {
+        // A card at once (centred in the view, or its top-left at the point), its preview when the
+        // page answers: offline it stays a card naming the address and site.
+        let mut params = json!({"url": url});
+        if !center {
+            (params["x"], params["y"]) = (json!(cx), json!(cy));
+        }
+        if let Some(card) = app.run("board.link", params) {
+            let started = app.session.start_background("board.linkPreview", json!({"id": card["id"]}));
+            if let Err(e) = started {
+                app.failed("board.linkPreview", &e);
+            }
         }
     } else if figcraft_engine::looks_like_svg(text) {
         use base64::Engine as _;

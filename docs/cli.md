@@ -125,6 +125,23 @@ page 1 "Screens": 380 nodes, 4 top-level
   …
 ```
 
+### `diff <a> <b> [--json]`
+
+Compares what two files hold, counted by kind: layers (and layers by type), fills, strokes,
+effects, layout grids, auto layout frames, export settings, prototype interactions and flows,
+variable bindings, style links, styles (and styles by kind), variables, collections, modes, images
+and comments. Prints the counts that differ (`interactions: 120 → 98 (-22)`), or `same counts`;
+exits 1 when a count differs, so a CI job can check a round trip:
+
+```text
+$ figcraft-cli convert design.fig roundtrip.fig
+$ figcraft-cli diff design.fig roundtrip.fig
+```
+
+`--json` prints both files' counts and loader notes, `same`, and `changed: {kind: {a, b}}`. Counts
+show what was dropped or added, not what changed inside a layer: equal counts don't prove the files
+are identical.
+
 ### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|penpot] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--vd-compat bestEffort|exact|ignore] [--strict]`
 
 - `<out>` is a directory: one file per top-level frame of the selected page, named
@@ -285,7 +302,7 @@ figcraft-cli export dashboard.figcraft -o dashboard.png
 
 ### Confining a run: `--automation-read-root DIR` / `--automation-write-root DIR`
 
-`info`, `export`, `convert`, `render` and `run` take these two flags, with the same meaning they
+`info`, `diff`, `export`, `convert`, `render` and `run` take these two flags, with the same meaning they
 have on [`mcp`](#mcp---attach-port---automation-read-root-dir---automation-write-root-dir): each is
 repeatable, each folder must exist, and together they confine every file that subcommand touches.
 Reads are allowed inside a read or write root, writes only inside a write root, and everything else
@@ -326,8 +343,9 @@ They apply to the headless session only, and that is why `--attach` refuses them
 is confined by the app it attaches to, from the flags that app was started with. With `--attach`,
 `--timeout SECONDS` (1–600, default 60) is how long the app may take over each request. The headless
 session can join a shared file on an explicitly allowed server with `--automation-allow-server
-wss://host/`; the file must already have been published and the agent needs its edit link. That
-flag only permits `collab.join` to the named server. Other network commands remain disabled; without
+wss://host/` (the agent needs the file's edit link), and publish or share its open file there
+(`collab.publish`, `collab.share`; the server key, if one is needed, goes in the publish address, not
+the flag). That flag only permits those commands, to the named server. Other network commands remain disabled; without
 the flag, all network commands remain disabled as well. See [Confining file access](mcp.md#confining-file-access).
 The one-shot `run` has no network link.
 

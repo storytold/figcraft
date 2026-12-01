@@ -44,6 +44,8 @@ pub struct Ctx<'a, 'd> {
     /// the canvas: layers inside don't draw twice themselves (nested, the draws would double at
     /// each level).
     pub casting: bool,
+    /// [`crate::Options::dark_sections`].
+    pub dark_sections: bool,
 }
 
 /// What one render works out about layers with children, which a walk down their subtree finds:
@@ -875,6 +877,11 @@ impl Drop for LayerDepth {
     }
 }
 
+/// `n` as this render draws it, when that differs: a section in dark tones on a dark interface.
+pub(crate) fn toned(ctx: &Ctx, n: &Node) -> Option<Box<Node>> {
+    if ctx.dark_sections { n.section_in_dark() } else { None }
+}
+
 /// Draw node `id` onto `pix`, where `parent_xf` maps the parent's space to `pix` pixels.
 pub fn draw_node(ctx: &Ctx, pix: &mut Pixmap, id: NodeId, parent_xf: Affine, depth: usize) {
     if let Some(n) = ctx.doc.node(id) {
@@ -884,6 +891,8 @@ pub fn draw_node(ctx: &Ctx, pix: &mut Pixmap, id: NodeId, parent_xf: Affine, dep
 
 /// [`draw_node`] for a node already looked up.
 fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: usize) {
+    let toned = toned(ctx, n);
+    let n = toned.as_deref().unwrap_or(n);
     let id = n.id;
     if depth > crate::MAX_EXPORT_DEPTH || ctx.skip.contains(&id) {
         return;

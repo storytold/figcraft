@@ -902,9 +902,11 @@ impl<'a> Exporter<'a> {
                 Some(craft_image_codecs::Format::WebP) => ("image/webp", "webp", raw.to_vec()),
                 Some(craft_image_codecs::Format::Gif) => ("image/gif", "gif", raw.to_vec()),
                 _ => {
-                    let decoded =
-                        craft_image_codecs::decode_with(&raw, &craft_image_codecs::DecodeOptions { keep_orientation: true, ..Default::default() })
-                            .ok()?;
+                    let decoded = craft_image_codecs::decode_with(
+                        &raw,
+                        &craft_image_codecs::DecodeOptions { keep_orientation: crate::keeps_stored_orientation(&raw), ..Default::default() },
+                    )
+                    .ok()?;
                     let rgba = decoded.converted(craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8);
                     let png =
                         craft_image_codecs::encode(&rgba, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok()?;

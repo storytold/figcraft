@@ -11,6 +11,9 @@
 //! Animated GIFs keep their original bytes like any image; their first frame is the image
 //! everywhere (canvas, exports). The presenter plays them: [`frame_at`] decodes every frame on
 //! first use (capped by [`MAX_FRAMES`] and [`MAX_ANIMATION_BYTES`]) and picks the one due.
+//!
+//! Videos are kept the same way (see [`figcraft_format::video`]): their first frame is the image
+//! everywhere, and the presenter plays them, decoding one frame at a time ([`frame_at`]).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -18,6 +21,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use craft_image_codecs::{ChannelLayout, SampleType};
 use figcraft_color::{ColorProfile, ImageFilters, PaintKind};
 use figcraft_doc::{Document, ImageData, NodeId};
+use figcraft_format::video::{Clip, Player};
 use tiny_skia::Pixmap;
 
 /// Image, filters, colour profile and the largest side it was decoded at.
@@ -123,9 +127,12 @@ pub(crate) fn decode_within(bytes: &[u8], target: ColorProfile, max_side: u32, m
     if figcraft_format::jpeg::finer_than_first(bytes) {
         return None;
     }
+    if let Some(p) = figcraft_format::video::poster(bytes) {
+        return Some((shrink(premultiplied_rgba(p.width, p.height, &p.rgba)?, max_side)?, true));
+    }
     let opts = craft_image_codecs::DecodeOptions {
         limits: craft_image_codecs::Limits::new(u32::MAX, u32::MAX, u64::MAX, max_bytes),
-        keep_orientation: true,
+        keep_orientation: figcraft_format::keeps_stored_orientation(bytes),
     };
     let img = craft_image_codecs::decode_with(bytes, &opts).ok()?;
     let source = crate::image_profile::Source::from_decoded(bytes, img.icc.as_deref());
@@ -525,11 +532,62 @@ pub fn animation(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, p
     a
 }
 
-/// The frame an animated GIF shows `t` seconds in, when that isn't its first frame (the still
-/// image every other path draws).
+/// The most videos the presenter keeps decoding at once (each holds its decoder's pictures).
+const MAX_PLAYERS: usize = 8;
+
+type Players = HashMap<String, Option<Arc<Mutex<Player>>>>;
+
+fn players() -> &'static Mutex<Players> {
+    static C: OnceLock<Mutex<Players>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The player of video `hash`, made on first use; `None` for anything that isn't a video.
+fn player(hash: &str, data: Option<&ImageData>) -> Option<Arc<Mutex<Player>>> {
+    if let Some(p) = players().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(hash) {
+        return p.clone();
+    }
+    let p = Clip::open(data?.bytes.clone()).and_then(Player::new).map(|p| Arc::new(Mutex::new(p)));
+    let mut c = players().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if c.values().flatten().count() >= MAX_PLAYERS || c.len() > 256 {
+        c.clear();
+    }
+    c.insert(hash.to_string(), p.clone());
+    p
+}
+
+/// Which frame of video `hash` shows `t` seconds in (it loops), and the seconds until the next.
+fn video_clock(hash: &str, data: Option<&ImageData>, t: f64) -> Option<(usize, f64)> {
+    let p = player(hash, data)?;
+    let (total, frame) = p.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clip().timing();
+    if !(total > 0.0 && frame > 0.0) {
+        return None;
+    }
+    let into = if t.is_finite() && t > 0.0 { t.rem_euclid(total) } else { 0.0 };
+    let i = (into / frame).floor();
+    Some((i as usize, (i + 1.0) * frame - into))
+}
+
+/// The frame a video shows `t` seconds in, when that isn't its first frame (the still image every
+/// other path draws).
+fn video_frame(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, profile: ColorProfile, t: f64) -> Option<Arc<Pixmap>> {
+    if video_clock(hash, data, t)?.0 == 0 {
+        return None;
+    }
+    let picture = player(hash, data)?.lock().unwrap_or_else(std::sync::PoisonError::into_inner).frame_at(t)?;
+    let mut p = premultiplied_rgba(picture.width, picture.height, &picture.rgba)?;
+    finish(&mut p, filters, profile);
+    Some(Arc::new(p))
+}
+
+/// The frame an animated GIF or a video shows `t` seconds in, when that isn't its first frame (the
+/// still image every other path draws).
 pub fn frame_at(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, profile: ColorProfile, t: f64) -> Option<Arc<Pixmap>> {
     if t.is_nan() || t <= 0.0 {
         return None;
+    }
+    if player(hash, data).is_some() {
+        return video_frame(hash, data, filters, profile, t);
     }
     let a = animation(hash, data, filters, profile)?;
     match a.at(t).0 {
@@ -538,7 +596,7 @@ pub fn frame_at(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, pr
     }
 }
 
-/// Where the animated GIFs in `root`'s visible fills and strokes are `t` seconds in: a number for
+/// Where the animated GIFs and videos in `root`'s visible fills and strokes are `t` seconds in: a number for
 /// the frames they show (a cache key) and the seconds until one of them changes. `None` when
 /// nothing there moves.
 /// shortcut: text runs with their own image fills aren't looked at; add them if anyone animates text.
@@ -546,10 +604,10 @@ pub fn animation_clock(doc: &Document, root: NodeId, t: f64) -> Option<(u64, f64
     let mut clock: Option<(u64, f64)> = None;
     for n in doc.subtree(root).into_iter().filter_map(|id| doc.node(id)).filter(|n| n.visible) {
         for p in n.fills.iter().chain(&n.strokes).filter(|p| p.visible) {
-            if let PaintKind::Image(img) = &p.kind
-                && let Some(a) = animation(&img.image, doc.images.get(&img.image), &img.filters, doc.color_profile)
-            {
-                let (i, next) = a.at(t);
+            let PaintKind::Image(img) = &p.kind else { continue };
+            let data = doc.images.get(&img.image);
+            let moving = video_clock(&img.image, data, t).or_else(|| animation(&img.image, data, &img.filters, doc.color_profile).map(|a| a.at(t)));
+            if let Some((i, next)) = moving {
                 let (key, soonest) = clock.unwrap_or((0, f64::INFINITY));
                 clock = Some((key.wrapping_mul(31).wrapping_add(i as u64 + 1), soonest.min(next)));
             }
@@ -558,10 +616,29 @@ pub fn animation_clock(doc: &Document, root: NodeId, t: f64) -> Option<(u64, f64
     clock
 }
 
-/// Image adjustments (approximations of exposure, contrast, saturation, temperature, tint,
+/// How sharply exposure's soft limit bends towards white.
+const EXPOSURE_KNEE: f64 = 3.5;
+
+/// `x` (0–1) through exposure's curve at `gain`: undone from the soft limit `u / (1 + u^k)^(1/k)`,
+/// scaled, and limited again, so white stays white and nothing clips.
+fn exposure_curve(x: f64, gain: f64) -> f64 {
+    let k = EXPOSURE_KNEE;
+    let y = x.clamp(0.0, 0.999_999);
+    let u = gain * y / (1.0 - y.powf(k)).powf(1.0 / k);
+    u / (1.0 + u.powf(k)).powf(1.0 / k)
+}
+
+/// Exposure `e` (-1–1) on an sRGB colour (0–1 channels), as the reference tool's renders measure
+/// it: each cube-rooted OKLab cone response (equal for grey, so grey stays grey) through
+/// [`exposure_curve`] at a gain of 2^(2e); brightened colours fade towards white.
+fn exposed(rgb: [f32; 3], e: f32) -> [f32; 3] {
+    let gain = 2f64.powf(f64::from(e.clamp(-1.0, 1.0)) * 2.0);
+    figcraft_color::srgb_from_oklab_cones(figcraft_color::oklab_cones(rgb).map(|c| exposure_curve(c, gain)))
+}
+
+/// Image adjustments (exposure, and approximations of contrast, saturation, temperature, tint,
 /// highlights and shadows) on a premultiplied pixmap.
 pub fn apply_filters(p: &mut Pixmap, f: &ImageFilters) {
-    let exposure = 2f32.powf(f.exposure.clamp(-1.0, 1.0) * 2.0);
     let contrast = 1.0 + f.contrast.clamp(-1.0, 1.0);
     let sat = 1.0 + f.saturation.clamp(-1.0, 1.0);
     let temp = f.temperature.clamp(-1.0, 1.0) * 0.15;
@@ -575,9 +652,9 @@ pub fn apply_filters(p: &mut Pixmap, f: &ImageFilters) {
         }
         let un = |i: usize| f32::from(px.get(i).copied().unwrap_or(0)) / 255.0 / a;
         let (mut r, mut g, mut b) = (un(0), un(1), un(2));
-        r *= exposure;
-        g *= exposure;
-        b *= exposure;
+        if f.exposure != 0.0 {
+            [r, g, b] = exposed([r, g, b], f.exposure);
+        }
         r = (r - 0.5) * contrast + 0.5;
         g = (g - 0.5) * contrast + 0.5;
         b = (b - 0.5) * contrast + 0.5;

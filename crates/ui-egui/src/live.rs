@@ -1048,9 +1048,11 @@ fn private_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens, share: &Share) {
         app.run_background(&ui.ctx().clone(), SHARE, json!({"via": "online"}), Box::new(|_, _, _| {}));
     }
     // Whoever published it without the server's key holds its owner token (in this session, or
-    // recorded with their online files): they can remove it.
+    // recorded with their online files), and with the key the address carries it goes as the
+    // server's operator: either can remove it.
     let removable = app.session.live().published.clone().map(|p| (share.server.clone(), p.file)).filter(|(server, file)| {
-        app.session.live().published.as_ref().is_some_and(|p| p.owner.is_some())
+        has_key(server)
+            || app.session.live().published.as_ref().is_some_and(|p| p.owner.is_some())
             || app.session.prefs.online_files.iter().any(|f| f.file == *file && figcraft_engine::online::same_server(&f.server, server))
     });
     join_and_advanced(app, ui, t, |app, ui, t| {
@@ -1374,8 +1376,17 @@ pub fn join_dialog(app: &mut FigApp, ctx: &egui::Context) {
 /// Open the Publish to server dialog for the open file, with the last address used this run in
 /// it (the server in Preferences is what Share ▸ Online uses: this dialog is for another one).
 pub fn open_publish(app: &mut FigApp) {
-    let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_default();
-    app.ui.live.publish = Some(PublishForm { server: app.ui.live.last_server.clone(), name, info: None });
+    let server = app.ui.live.last_server.clone();
+    open_publish_to(app, server, "");
+}
+
+/// Open the Publish to server dialog for the open file addressed to `server`, named `name` (empty:
+/// the file's own name). A hosting page asks for this (`figcraft:publish` in the browser build):
+/// the user still reads the dialog and presses Publish.
+pub fn open_publish_to(app: &mut FigApp, server: String, name: &str) {
+    let name = Some(name.trim()).filter(|n| !n.is_empty()).map(str::to_string);
+    let name = name.or_else(|| app.session.doc().ok().map(|d| d.name.clone())).unwrap_or_default();
+    app.ui.live.publish = Some(PublishForm { server, name, info: None });
     app.ui.live.focus_publish = true;
 }
 

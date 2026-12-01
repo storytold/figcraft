@@ -66,28 +66,48 @@ impl Group {
     }
 }
 
+const MOVE: Group =
+    Group::tools("move", tr_noop("Move tools"), &[(ToolId::Move, Icon::Move), (ToolId::Hand, Icon::Hand), (ToolId::Scale, Icon::Scale)]);
+const FRAME: Group =
+    Group::tools("frame", tr_noop("Frame tools"), &[(ToolId::Frame, Icon::Frame), (ToolId::Section, Icon::Section), (ToolId::Slice, Icon::Slice)]);
+const SHAPE: Group = Group::tools(
+    "shape",
+    tr_noop("Shape tools"),
+    &[
+        (ToolId::Rectangle, Icon::Rectangle),
+        (ToolId::Line, Icon::Line),
+        (ToolId::Arrow, Icon::Arrow),
+        (ToolId::Ellipse, Icon::Ellipse),
+        (ToolId::Polygon, Icon::Polygon),
+        (ToolId::Star, Icon::Star),
+    ],
+);
+const TEXT: Group = Group::tools("text", tr_noop("Text"), &[(ToolId::Text, Icon::Text), (ToolId::TextOnPath, Icon::TextOnPath)]);
+const COMMENT: Group = Group::tools("comment", tr_noop("Comment"), &[(ToolId::Comment, Icon::Comment)]);
+
 const GROUPS: &[Group] = &[
-    Group::tools("move", tr_noop("Move tools"), &[(ToolId::Move, Icon::Move), (ToolId::Hand, Icon::Hand), (ToolId::Scale, Icon::Scale)]),
-    Group::tools("frame", tr_noop("Frame tools"), &[(ToolId::Frame, Icon::Frame), (ToolId::Section, Icon::Section), (ToolId::Slice, Icon::Slice)]),
-    Group::tools(
-        "shape",
-        tr_noop("Shape tools"),
-        &[
-            (ToolId::Rectangle, Icon::Rectangle),
-            (ToolId::Line, Icon::Line),
-            (ToolId::Arrow, Icon::Arrow),
-            (ToolId::Ellipse, Icon::Ellipse),
-            (ToolId::Polygon, Icon::Polygon),
-            (ToolId::Star, Icon::Star),
-        ],
-    ),
+    MOVE,
+    FRAME,
+    SHAPE,
     Group::tools(
         "pen",
         tr_noop("Drawing tools"),
         &[(ToolId::Pen, Icon::Pen), (ToolId::Pencil, Icon::Pencil), (ToolId::ShapeBuilder, Icon::ShapeBuilder)],
     ),
-    Group::tools("text", tr_noop("Text"), &[(ToolId::Text, Icon::Text), (ToolId::TextOnPath, Icon::TextOnPath)]),
-    Group::tools("comment", tr_noop("Comment"), &[(ToolId::Comment, Icon::Comment)]),
+    TEXT,
+    COMMENT,
+];
+
+/// Draw mode's toolbar: the drawing tools each a button of their own right after Move, one click
+/// apart instead of behind a flyout.
+const DRAW_GROUPS: &[Group] = &[
+    MOVE,
+    Group::tools("draw_pen", tr_noop("Pen"), &[(ToolId::Pen, Icon::Pen)]),
+    Group::tools("draw_pencil", tr_noop("Pencil"), &[(ToolId::Pencil, Icon::Pencil)]),
+    FRAME,
+    SHAPE,
+    TEXT,
+    COMMENT,
 ];
 
 /// A board's toolbar: moving around, ink, stickies, shapes, connectors, text and code, sections, stamps.
@@ -96,7 +116,7 @@ const BOARD_GROUPS: &[Group] = &[
     Group::tools(
         "ink",
         tr_noop("Drawing tools"),
-        &[(ToolId::Marker, Icon::Marker), (ToolId::Highlighter, Icon::Highlighter), (ToolId::Eraser, Icon::Eraser)],
+        &[(ToolId::Marker, Icon::Marker), (ToolId::Highlighter, Icon::Highlighter), (ToolId::Eraser, Icon::Eraser), (ToolId::InkLasso, Icon::Lasso)],
     ),
     Group { key: "sticky", name: tr_noop("Sticky note colors"), tools: &[(ToolId::Sticky, Icon::Board)], options: Options::Colors },
     Group {
@@ -141,11 +161,27 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     main_toolbar(app, ui, canvas, &t, board);
 }
 
+/// Whether the toolbar is in Draw mode: chosen in the mode switcher, and only while designing.
+fn drawing(app: &FigApp) -> bool {
+    app.ui.draw_mode && app.ui.right_tab == crate::RightTab::Design
+}
+
+/// The main toolbar's tool groups for the active file and mode.
+fn groups_for(app: &FigApp, board: bool) -> &'static [Group] {
+    if board {
+        BOARD_GROUPS
+    } else if drawing(app) {
+        DRAW_GROUPS
+    } else {
+        GROUPS
+    }
+}
+
 /// The main toolbar pill's width for the active file: the Actions palette matches it so the two
 /// read as one bar.
 pub(crate) fn bar_width(app: &FigApp) -> f32 {
     let board = app.session.doc().is_ok_and(figcraft_engine::board::is_board);
-    main_width(if board { BOARD_GROUPS } else { GROUPS }, board)
+    main_width(groups_for(app, board), board)
 }
 
 /// The main toolbar pill's width: the tool groups with their flyout carets, Actions, the divider
@@ -161,7 +197,7 @@ fn main_width(groups: &[Group], board: bool) -> f32 {
 /// The main toolbar pill: the tool groups with their flyouts, Actions, then the
 /// Draw · Design · Prototype · Inspect mode switcher (on a board, its two buttons).
 fn main_toolbar(app: &mut FigApp, ui: &mut Ui, canvas: Rect, t: &Tokens, board: bool) {
-    let groups = if board { BOARD_GROUPS } else { GROUPS };
+    let groups = groups_for(app, board);
     let width = main_width(groups, board);
     let rect = pill(ui, &mut app.ui.nav, canvas, width, t);
     let cy = rect.center().y;
@@ -286,7 +322,7 @@ fn actions_button(app: &mut FigApp, ui: &mut Ui, x: f32, cy: f32, t: &Tokens) ->
 fn mode_switcher(app: &mut FigApp, ui: &mut Ui, x: f32, cy: f32, t: &Tokens) {
     let modes = [(Icon::Pencil, tr("Draw")), (Icon::Frame, tr("Design")), (Icon::Prototype, tr("Prototype")), (Icon::Code, tr("Inspect"))];
     let active = match app.ui.right_tab {
-        crate::RightTab::Design if app.session.tool.tool == ToolId::Pencil => 0,
+        crate::RightTab::Design if drawing(app) => 0,
         crate::RightTab::Design => 1,
         crate::RightTab::Prototype => 2,
         crate::RightTab::Inspect => 3,
@@ -317,6 +353,7 @@ fn mode_switcher(app: &mut FigApp, ui: &mut Ui, x: f32, cy: f32, t: &Tokens) {
 
 /// Mode `i` of the switcher chosen.
 fn pick_mode(app: &mut FigApp, i: usize) {
+    app.ui.draw_mode = i == 0;
     match i {
         0 => {
             app.ui.right_tab = crate::RightTab::Design;

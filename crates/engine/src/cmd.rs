@@ -85,6 +85,7 @@ fn registry() -> &'static Registry {
         list.extend(file::specs());
         list.extend(page::specs());
         list.extend(view::specs());
+        list.extend(crate::keymap::specs());
         list.extend(text::specs());
         list.extend(crate::fonts::specs());
         list.extend(styles::specs());

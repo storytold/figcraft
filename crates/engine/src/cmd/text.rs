@@ -725,9 +725,12 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "text.fonts",
             "List fonts",
-            "{family? (list its styles), style?, features? (the face's OpenType features), axes? (the face's variation axes and named instances)}",
+            "{family? (list its styles), style?, features? (the face's OpenType features), axes? (the face's variation axes and named instances), downloadable? (instead: the font store's families that aren't installed; font.download gets one), query? (with downloadable: only those with this in their name)}",
             false,
             |_, p| {
+                if boolean(p, "downloadable").unwrap_or(false) {
+                    return Ok(json!(crate::fonts::downloadable(&string(p, "query").unwrap_or_default())));
+                }
                 let face = |f: &str| figcraft_text::find_face(f, &string(p, "style").unwrap_or_else(|| "Regular".into()));
                 Ok(match string(p, "family") {
                     Some(f) if boolean(p, "features").unwrap_or(false) => json!(face(&f).map(|face| face.feature_tags()).unwrap_or_default()),
