@@ -166,3 +166,21 @@ fn a_component_the_library_holds_only_as_a_dependency_is_not_linked() {
     assert!(matches!(go.kind, NodeKind::Frame) && go.plugin_data.contains_key(FIGMA_MAIN_KEY), "the library doesn't offer the Button");
     assert!(main_of(layer(doc, "Promo", |_| true)).is_some_and(|c| doc.is_remote(c)), "it offers the Card");
 }
+
+#[test]
+fn a_label_edited_after_the_import_keeps_the_edit() {
+    let kit = published_kit("edited", json!({}));
+    let mut s = Session::new();
+    open(&mut s, &screen(), "screen.json");
+    let doc = s.doc().unwrap();
+    let go = layer(doc, "Go", |_| true).id;
+    let label = doc.subtree(go).into_iter().find(|i| matches!(doc.node(*i).map(|n| &n.kind), Some(NodeKind::Text(_)))).unwrap();
+    ex(&mut s, "text.set", json!({"id": label, "characters": "Submit"}));
+    ex(&mut s, "library.add", json!({"path": kit}));
+    ex(&mut s, "library.relink", json!({}));
+    let doc = s.doc().unwrap();
+    let go = layer(doc, "Go", |_| true);
+    let NodeKind::Instance { props, .. } = &go.kind else { panic!("{:?}", go.kind) };
+    assert_eq!(props.get("Label"), Some(&json!("Submit")), "the edit wins over the value kept at import");
+    assert_eq!(shown_text(doc, go.id), "Submit");
+}

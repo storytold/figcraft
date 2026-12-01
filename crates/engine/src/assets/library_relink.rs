@@ -11,7 +11,7 @@ use figcraft_doc::{Document, FIGMA_MAIN_KEY, FIGMA_MAIN_PROPS, NodeId, NodeKind,
 use serde_json::Value;
 
 use crate::Result;
-use crate::components::{MainPaths, inside_instance, rebase_instance_with, sync_instance};
+use crate::components::{MainPaths, inside_instance, path_map, rebase_instance_with, sync_instance};
 use crate::library::{asset_root, import};
 
 /// The frames of `doc` (not inside an instance) that wait for a library component: each with the
@@ -47,12 +47,28 @@ fn keyed_components(lib: &PublishedLibrary) -> BTreeMap<&str, NodeId> {
 
 /// The property values frame `frame` kept ([`FIGMA_MAIN_PROPS`]) that main `main` defines, named
 /// as `main` names them: the same name, else the one property whose name without its `#id` suffix
-/// is the same.
+/// is the same. A text or boolean value is read from the frame's layer at the place of the main's
+/// layer bound to the property, when the frame still has it, so an edit made after the import
+/// stays.
 fn props_for(doc: &Document, frame: NodeId, main: NodeId) -> BTreeMap<String, Value> {
     let Some(NodeKind::Component { props: defs, .. }) = doc.node(main).map(|n| &n.kind) else { return BTreeMap::new() };
     let kept = doc.node(frame).and_then(|n| n.plugin_data.get(FIGMA_MAIN_PROPS)).and_then(|s| serde_json::from_str::<Value>(s).ok());
     let Some(Value::Object(kept)) = kept else { return BTreeMap::new() };
     let short = figcraft_format::rest::short_prop_name;
+    let mains = path_map(doc, main, false);
+    let frame_at: BTreeMap<String, NodeId> = path_map(doc, frame, false).into_iter().map(|(id, p)| (p, id)).collect();
+    // The frame's current value of property `prop` (as `main` names it), if a layer shows it.
+    let shown = |prop: &str| {
+        mains.iter().find_map(|(m, path)| {
+            let field = doc.node(*m)?.prop_refs.iter().find(|(_, p)| *p == prop)?.0.as_str();
+            let layer = doc.node(*frame_at.get(path)?)?;
+            match (field, &layer.kind) {
+                ("characters", NodeKind::Text(t)) => Some(Value::String(t.characters.clone())),
+                ("visible", _) => Some(Value::Bool(layer.visible)),
+                _ => None,
+            }
+        })
+    };
     kept.into_iter()
         .filter_map(|(name, v)| {
             let name = if defs.contains_key(&name) {
@@ -64,6 +80,7 @@ fn props_for(doc: &Document, frame: NodeId, main: NodeId) -> BTreeMap<String, Va
                     _ => return None,
                 }
             };
+            let v = shown(&name).filter(|now| std::mem::discriminant(now) == std::mem::discriminant(&v)).unwrap_or(v);
             Some((name, v))
         })
         .collect()
