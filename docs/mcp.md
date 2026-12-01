@@ -1331,9 +1331,11 @@ most when it can't be reached).
   import made of instances of library components: each keeps its component's library key, and
   becomes an instance of the component with that key in the library (published from a REST import
   of the library file, which keeps its mains' keys), copied in; overrides are found by comparing
-  values and the instance's text and boolean values come back as property values. One undo step →
-  `{linked, unlinked (frames no enabled library has), skipped: [{id, name, error}] (libraries that
-  couldn't be read)}`; refused while no library is enabled. A build pipeline does it in one step:
+  values, and the instance's text and boolean values come back as property values (read from the
+  frame's layers, so an edit made after the import stays). One undo step → `{linked, unlinked,
+  skipped: [{id, name, error}] (libraries that couldn't be read)}`; `unlinked` counts the frames
+  still waiting once the libraries it ran on are done, so with one library named it includes frames
+  another enabled library has. Refused while no library is enabled. A build pipeline does it in one step:
   `figcraft-cli run relink.json --in screen.json --out screen.figcraft`, the script holding a
   `library.add {path}` step and a `library.relink` step.
 

@@ -24,14 +24,18 @@ fn rest(name: &str, layers: Value, components: Value) -> Value {
     ]}, "components": components})
 }
 
-/// The kit: a Button (its Label text set by a text property) and a Card holding a Button.
+/// The kit: a Button (its Label's text set by a text property, whether it shows by a boolean one)
+/// and a Card holding a Button.
 fn kit() -> Value {
+    let mut main_label = label("1:2", "Button", "Label#1:3");
+    main_label["componentPropertyReferences"]["visible"] = json!("Shown#1:4");
     rest(
         "Kit",
         json!([
             {"id": "1:1", "name": "Button", "type": "COMPONENT", "relativeTransform": at(0.0, 0.0), "size": {"x": 80, "y": 40},
-             "componentPropertyDefinitions": {"Label#1:3": {"type": "TEXT", "defaultValue": "Button"}},
-             "children": [label("1:2", "Button", "Label#1:3")]},
+             "componentPropertyDefinitions": {"Label#1:3": {"type": "TEXT", "defaultValue": "Button"},
+                                              "Shown#1:4": {"type": "BOOLEAN", "defaultValue": true}},
+             "children": [main_label]},
             {"id": "2:1", "name": "Card", "type": "COMPONENT", "relativeTransform": at(0.0, 100.0), "size": {"x": 200, "y": 100},
              "children": [{"id": "2:2", "name": "Button", "type": "INSTANCE", "componentId": "1:1", "relativeTransform": at(20.0, 20.0),
                            "size": {"x": 80, "y": 40}, "children": [label("I2:2;1:2", "Button", "Label#1:3")]}]}
@@ -165,4 +169,82 @@ fn a_component_the_library_holds_only_as_a_dependency_is_not_linked() {
     let go = layer(doc, "Go", |_| true);
     assert!(matches!(go.kind, NodeKind::Frame) && go.plugin_data.contains_key(FIGMA_MAIN_KEY), "the library doesn't offer the Button");
     assert!(main_of(layer(doc, "Promo", |_| true)).is_some_and(|c| doc.is_remote(c)), "it offers the Card");
+}
+
+#[test]
+fn a_label_edited_after_the_import_keeps_the_edit() {
+    let kit = published_kit("edited", json!({}));
+    let mut s = Session::new();
+    open(&mut s, &screen(), "screen.json");
+    let doc = s.doc().unwrap();
+    let go = layer(doc, "Go", |_| true).id;
+    let label = doc.subtree(go).into_iter().find(|i| matches!(doc.node(*i).map(|n| &n.kind), Some(NodeKind::Text(_)))).unwrap();
+    ex(&mut s, "text.set", json!({"id": label, "characters": "Submit"}));
+    ex(&mut s, "library.add", json!({"path": kit}));
+    ex(&mut s, "library.relink", json!({}));
+    let doc = s.doc().unwrap();
+    let go = layer(doc, "Go", |_| true);
+    let NodeKind::Instance { props, .. } = &go.kind else { panic!("{:?}", go.kind) };
+    assert_eq!(props.get("Label"), Some(&json!("Submit")), "the edit wins over the value kept at import");
+    assert_eq!(shown_text(doc, go.id), "Submit");
+}
+
+#[test]
+fn a_label_edited_after_an_import_that_kept_no_values_keeps_the_edit() {
+    let kit = published_kit("edited-bare", json!({}));
+    let mut bare = screen();
+    bare["document"]["children"][0]["children"][0].as_object_mut().unwrap().remove("componentProperties");
+    let mut s = Session::new();
+    open(&mut s, &bare, "screen.json");
+    let doc = s.doc().unwrap();
+    let go = layer(doc, "Go", |_| true);
+    assert!(!go.plugin_data.contains_key(FIGMA_MAIN_PROPS), "the import kept no values");
+    let label = doc.subtree(go.id).into_iter().find(|i| matches!(doc.node(*i).map(|n| &n.kind), Some(NodeKind::Text(_)))).unwrap();
+    ex(&mut s, "text.set", json!({"id": label, "characters": "Submit"}));
+    ex(&mut s, "library.add", json!({"path": kit}));
+    ex(&mut s, "library.relink", json!({}));
+    let doc = s.doc().unwrap();
+    let go = layer(doc, "Go", |_| true);
+    let NodeKind::Instance { props, .. } = &go.kind else { panic!("{:?}", go.kind) };
+    assert_eq!(props.get("Label"), Some(&json!("Submit")), "the edit wins over the main's default");
+    assert_eq!(shown_text(doc, go.id), "Submit");
+}
+
+#[test]
+fn a_label_renamed_and_edited_after_the_import_keeps_the_edit() {
+    let kit = published_kit("renamed", json!({}));
+    let mut s = Session::new();
+    open(&mut s, &screen(), "screen.json");
+    let doc = s.doc().unwrap();
+    let go = layer(doc, "Go", |_| true).id;
+    let label = doc.subtree(go).into_iter().find(|i| matches!(doc.node(*i).map(|n| &n.kind), Some(NodeKind::Text(_)))).unwrap();
+    ex(&mut s, "object.rename", json!({"ids": [label], "name": "Caption"}));
+    ex(&mut s, "text.set", json!({"id": label, "characters": "Submit"}));
+    ex(&mut s, "library.add", json!({"path": kit}));
+    ex(&mut s, "library.relink", json!({}));
+    let doc = s.doc().unwrap();
+    let go = layer(doc, "Go", |_| true);
+    let NodeKind::Instance { props, .. } = &go.kind else { panic!("{:?}", go.kind) };
+    assert_eq!(props.get("Label"), Some(&json!("Submit")), "the renamed layer's edit wins over the value kept at import");
+    assert_eq!(shown_text(doc, go.id), "Submit");
+}
+
+#[test]
+fn a_label_hidden_after_the_import_stays_hidden() {
+    let kit = published_kit("hidden", json!({}));
+    let mut s = Session::new();
+    open(&mut s, &screen(), "screen.json");
+    let doc = s.doc().unwrap();
+    let go = layer(doc, "Go", |_| true).id;
+    let label = doc.subtree(go).into_iter().find(|i| matches!(doc.node(*i).map(|n| &n.kind), Some(NodeKind::Text(_)))).unwrap();
+    assert!(!doc.node(label).unwrap().prop_refs.contains_key("visible"), "the screen's label is found by its place, not a binding");
+    ex(&mut s, "object.toggleVisible", json!({"ids": [label], "visible": false}));
+    ex(&mut s, "library.add", json!({"path": kit}));
+    ex(&mut s, "library.relink", json!({}));
+    let doc = s.doc().unwrap();
+    let go = layer(doc, "Go", |_| true);
+    let NodeKind::Instance { props, .. } = &go.kind else { panic!("{:?}", go.kind) };
+    assert_eq!(props.get("Shown"), Some(&json!(false)), "the hidden label wins over the main's default");
+    let text = doc.subtree(go.id).into_iter().filter_map(|i| doc.node(i)).find(|n| matches!(n.kind, NodeKind::Text(_))).unwrap();
+    assert!(!text.visible);
 }

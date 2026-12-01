@@ -1277,11 +1277,14 @@ impl<'a> Ctx<'a> {
             return false;
         }
         let Some(key) = main.and_then(|m| library_key(&self.component_meta, m)).map(str::to_string) else { return false };
-        let props = self.instance_props(j);
+        // Text and boolean values only: an instance swap value names a layer by its id in this
+        // document, which a copy of the frame into another file would carry along unchanged.
+        let props: serde_json::Map<String, Value> =
+            self.instance_props(j).into_iter().filter(|(_, v)| matches!(v, Value::String(_) | Value::Bool(_))).collect();
         let Some(n) = self.doc.node_mut(frame) else { return false };
         n.plugin_data.insert(figcraft_doc::FIGMA_MAIN_KEY.into(), key);
         if !props.is_empty() {
-            n.plugin_data.insert(figcraft_doc::FIGMA_MAIN_PROPS.into(), Value::Object(props.into_iter().collect()).to_string());
+            n.plugin_data.insert(figcraft_doc::FIGMA_MAIN_PROPS.into(), Value::Object(props).to_string());
         }
         true
     }

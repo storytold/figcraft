@@ -708,8 +708,8 @@ pub const FIGMA_IDENTITY_KEYS: [&str; 3] = ["fig.guid", "fig.key", "fig.file"];
 /// enabled library publishing a component with that key can turn the frame into its instance.
 pub const FIGMA_MAIN_KEY: &str = "fig.mainKey";
 
-/// Next to [`FIGMA_MAIN_KEY`]: the instance's property values (text, boolean, and instance swap ones
-/// naming a component in the file), a JSON object by property name.
+/// Next to [`FIGMA_MAIN_KEY`]: the instance's text and boolean property values, a JSON object by
+/// property name.
 pub const FIGMA_MAIN_PROPS: &str = "fig.mainProps";
 
 impl Node {
