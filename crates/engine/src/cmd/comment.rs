@@ -299,12 +299,6 @@ pub fn legacy_default(s: &Session, who: &str) -> Option<&'static str> {
     (s.agent.is_none() && who == user_name(s) && who != DEFAULT_AUTHOR).then_some(DEFAULT_AUTHOR)
 }
 
-/// Whether a message signed `author` is `who`'s, counting `legacy_user` ([`legacy_default`]) as
-/// `who`: a placeholder-authored message the local person wrote before their real name arrived.
-pub fn written_by(author: &str, who: &str, legacy_user: Option<&str>) -> bool {
-    author == who || legacy_user == Some(author)
-}
-
 /// A new message by `who`, marked as an agent's when the command runs for one.
 fn new_message(s: &Session, who: String, text: String) -> Message {
     Message { agent: s.agent.is_some(), ..Message::new(who, text, now_secs()) }
@@ -320,7 +314,7 @@ fn text(cmd: &str, p: &Value) -> crate::Result<String> {
 
 /// Refuse to change someone else's message.
 fn own(cmd: &str, m: &Message, who: &str, legacy_user: Option<&str>, what: &str) -> crate::Result<()> {
-    if written_by(&m.author, who, legacy_user) {
+    if figcraft_doc::is_user(&m.author, who, legacy_user) {
         return Ok(());
     }
     Err(bad(cmd, format!("only {} can {what} (acting as {who}; pass `author` to act as someone else)", m.author)))
@@ -764,15 +758,16 @@ pub fn specs() -> Vec<CommandSpec> {
                     return Err(bad("comment.react", "`emoji` must be one emoji"));
                 }
                 let who = author(s, p);
+                let legacy = legacy_default(s, &who);
                 let c = s.doc()?.comment(id).ok_or_else(|| bad("comment.react", "no comment"))?;
                 let i = message_index("comment.react", c, p)?;
-                let has = c.message(i).is_some_and(|m| m.reacted(&emoji, &who));
+                let has = c.message(i).is_some_and(|m| m.reacted_as(&emoji, &who, legacy));
                 let on = boolean(p, "on").unwrap_or(!has);
                 // Already so: no edit (and no undo step).
                 if on != has
                     && let Some(m) = s.doc_mut()?.comment_mut(id).and_then(|c| c.message_mut(i))
                 {
-                    m.react(&emoji, &who, Some(on));
+                    m.react_as(&emoji, &who, Some(on), legacy);
                 }
                 Ok(json!({"on": on}))
             }

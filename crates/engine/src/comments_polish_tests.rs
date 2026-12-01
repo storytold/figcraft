@@ -136,6 +136,27 @@ fn default_authored_comments_stay_mine_after_the_person_is_renamed() {
 }
 
 #[test]
+fn a_reaction_left_as_you_follows_the_rename() {
+    let mut s = Session::new();
+    let c = add(&mut s, 0.0, 0.0, "First", "You");
+    s.execute("comment.react", &json!({"id": c, "emoji": "👍"})).unwrap();
+    s.execute("comment.react", &json!({"id": c, "emoji": "👍", "author": "Sam"})).unwrap();
+    s.execute("pref.userName", &json!({"name": "Ada"})).unwrap();
+    let users = |s: &Session| comment(s, c).first.reactions.iter().flat_map(|r| r.users.clone()).collect::<Vec<_>>();
+
+    // Turning it on again is no change: the person already reacted, under the old name.
+    assert_eq!(s.execute("comment.react", &json!({"id": c, "emoji": "👍", "on": true})).unwrap()["on"], true);
+    assert_eq!(users(&s), ["You", "Sam"], "no second reaction from the new name");
+    // A toggle takes theirs back, leaving everyone else's.
+    assert_eq!(s.execute("comment.react", &json!({"id": c, "emoji": "👍"})).unwrap()["on"], false);
+    assert_eq!(users(&s), ["Sam"]);
+    // Another named person has no claim on the old default's reaction.
+    s.execute("comment.react", &json!({"id": c, "emoji": "🎉", "author": "You"})).unwrap();
+    s.execute("comment.react", &json!({"id": c, "emoji": "🎉", "author": "Sam"})).unwrap();
+    assert!(comment(&s, c).first.reacted("🎉", "You"), "Sam's toggle adds Sam's, not removes You's");
+}
+
+#[test]
 fn reactions_toggle_per_person() {
     let mut s = Session::new();
     let c = add(&mut s, 0.0, 0.0, "Ship it?", "You");
