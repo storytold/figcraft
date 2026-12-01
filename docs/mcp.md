@@ -1620,7 +1620,8 @@ Preferences is unchanged. It is set once per connection, so no command needs `au
 param still wins. In the app, comments act as the name from Preferences (`pref.userName {name}`,
 default "You"); only a message's author can edit or delete it. A first desktop start takes the
 operating system account's name into that preference instead of "You"; the CLI, this server and a
-`--control` run keep the default, so what an agent signs is the same on every machine. `@Name` in a
+`--control` run never ask the account (a `--control` run keeps a name already saved in Preferences),
+so what an agent signs is the same on every machine. `@Name` in a
 message mentions someone (`comment.people` lists the names used in the file: everyone who wrote or
 reacted, and every name a message @mentions, once each in any case; and, as `you`, who is acting).
 
