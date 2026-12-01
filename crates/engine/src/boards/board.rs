@@ -77,7 +77,7 @@ pub use items::{CONNECTED_GAP, connected_place};
 pub use items::{STICKY_TEXT_SIZE, edit_text, owner_of_text, text_of};
 use items::{add_connected, ink_cmd, next_sticky, shape_cmd, stamp_cmd, sticky_cmd};
 pub(crate) use mindmap::settle_mind_maps;
-pub use mindmap::{MindSides, mind_node_target, mind_sibling, mind_sides};
+pub use mindmap::{MindSides, OutlineRow, OutlineStep, mind_node_target, mind_outline, mind_sibling, mind_sides, outline_drop, outline_step};
 pub(crate) use reshape::path_handle_at;
 pub use reshape::selected_connector_handles;
 
@@ -270,6 +270,20 @@ pub fn specs() -> Vec<CommandSpec> {
             "{id? (a mind map node; default the selected or edited one), layout: right|left|both|down} → {id (the map's first node), layout}  the sides of the first node its map grows on, or down from it as an org chart with right-angled lines: on both, the first half of its children (right ones then left ones, top to bottom) go on the right and the rest on the left; every node keeps its parent and its place among its siblings, and the map lays itself out again",
             true,
             mindmap::mind_map_layout
+        ),
+        spec!(
+            "board.mindMapOutline",
+            "Mind map outline",
+            "{id? (a mind map node; default the selected or edited one)} → {rows: [{id, depth, text}]}  the map as an indented list: its first node (depth 0), then every node under it depth first, siblings in the map's order (the right side top to bottom, then the left side, then an org chart's row left to right)",
+            false,
+            mindmap::mind_map_outline
+        ),
+        spec!(
+            "board.mindMapMove",
+            "Move in mind map",
+            "{id (a mind map node, not a first one), parent? (a mind map node, default its own), index? (its place among the parent's other children in outline order, default the end)} → {id, parent, index}  the node and everything under it hang from that parent there, growing the way of the sibling it lands next to, and the map lays itself out again in that order",
+            true,
+            mindmap::mind_map_move
         ),
         spec!(
             "board.codeBlock",

@@ -18,6 +18,10 @@ use super::items::{add, add_text, owner_of_text};
 use super::{INK, Result, Session, bad, boolean, get, id, is_board, num_or, parent_of, require, string, textedit};
 use crate::EngineError;
 
+mod outline;
+pub use outline::{OutlineRow, OutlineStep, mind_outline, outline_drop, outline_step};
+pub(super) use outline::{mind_map_move, mind_map_outline};
+
 /// The first node's text size and the other nodes'.
 const MIND_ROOT_SIZE: f64 = 24.0;
 const MIND_NODE_SIZE: f64 = 16.0;

@@ -50,6 +50,8 @@ mod board_line_tests;
 #[cfg(test)]
 mod board_mind_layout_ui_tests;
 #[cfg(test)]
+mod board_mind_outline_ui_tests;
+#[cfg(test)]
 mod board_picker_tests;
 #[cfg(test)]
 mod board_ui_tests;
@@ -424,6 +426,7 @@ pub use panels::frame_presets;
 pub use panels::layers;
 pub use panels::layout_panel;
 pub use panels::list_drag;
+pub use panels::mind_outline;
 pub use panels::proto_editor;
 pub use panels::proto_panel;
 pub use panels::right;

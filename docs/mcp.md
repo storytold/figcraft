@@ -739,6 +739,15 @@ one undo step and returns the ids it made:
   bottom) go right and the rest left; every node keeps its parent, deeper nodes follow their side,
   and the map lays itself out again. One undo step. The bar over a selected node has it as its
   Layout menu (#2642).
+- `board.mindMapOutline {id?}` → `{rows: [{id, depth, text}]}`: the map of the given (or selected,
+  or edited) node as an indented list, its first node at depth 0, then every node under it depth
+  first, siblings in the map's order (the right side top to bottom, then the left side, then an org
+  chart's row left to right). The Outline section of a board's side panel shows it (#2642).
+- `board.mindMapMove {id, parent?, index?}` → `{id, parent, index}`: the node (not a first one) and
+  everything under it hang from `parent` (a mind map node on the same page, not under it; default
+  its own) at `index` among that parent's other children in outline order (default the end),
+  growing the way of the sibling it lands next to; the map lays itself out in that order at once.
+  One undo step. The outline's Tab, Shift+Tab, Alt+Up, Alt+Down and row drags run it.
 - `board.codeBlock {x?, y?, language?, text?, width?, parent?, edit?}` → `{id, text, language}`: a code
   block (`codeBlock` with its `language`): a dark panel holding monospace text (Liberation Mono 16 on a
   24 line where it is embedded or installed). `language` is `bash cpp css go graphql html javascript json
