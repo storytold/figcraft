@@ -1573,9 +1573,10 @@ pub fn show_stroke_settings(app: &mut FigApp, ctx: &egui::Context) {
     let Some(mut pop) = app.ui.stroke_settings.take() else { return };
     let Ok(doc) = app.session.ds().map(|d| d.text_preview.clone().unwrap_or_else(|| d.doc.clone())) else { return };
     let sel = app.session.selection();
-    // Nothing selected, or nothing left with a stroke: the settings have no subject.
-    let stroked = sel.iter().any(|i| doc.node(*i).is_some_and(|n| !n.strokes.is_empty()));
-    if sel.is_empty() || !stroked {
+    // They close with the stroke row they open from: it shows only for one shared, non-empty
+    // stroke list (a selection with mixed stroke lists has no row to edit).
+    let row = common(&doc, &sel, |n| n.strokes.clone()).is_some_and(|l| !l.is_empty());
+    if sel.is_empty() || !row {
         app.ui.stroke_settings_button = None;
         return;
     }

@@ -102,3 +102,21 @@ fn the_width_profile_dropdown_shows_its_shape_with_nothing_drawn_over_it() {
         }
     }
 }
+
+#[test]
+fn the_stroke_settings_close_when_the_new_selection_has_mixed_stroke_lists() {
+    let (mut h, _) = Harness::new();
+    let a = id(h.app.session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 40})).unwrap());
+    let b = id(h.app.session.execute("shape.rectangle", &json!({"x": 100, "y": 0, "width": 40, "height": 40})).unwrap());
+    h.app.session.execute("stroke.add", &json!({"ids": [a]})).unwrap();
+    h.app.session.execute("select.set", &json!({"ids": [a]})).unwrap();
+    h.frames(3);
+    let btn = h.app.ui.stroke_settings_button.expect("the stroke row shows its advanced settings button");
+    h.click(btn.center());
+    h.frames(2);
+    assert!(h.app.ui.stroke_settings.is_some(), "the settings are open");
+    // One layer stroked, one not: the stroke lists differ, so the Stroke section has no row.
+    h.app.session.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    h.frames(3);
+    assert!(h.app.ui.stroke_settings.is_none(), "the settings close with the stroke row");
+}
