@@ -462,6 +462,13 @@ pub fn specs() -> Vec<CommandSpec> {
             false,
             |s, p| pref(s, p, |x| &mut x.invert_zoom)
         ),
+        spec!(
+            "pref.wheelStepsFields",
+            "Scroll wheel changes number fields",
+            "{on?}  the scroll wheel over the number field that has the keyboard steps its value as the arrow keys do (up adds; Shift: the big step); off by default, when the wheel only scrolls the panels → {on}",
+            false,
+            |s, p| pref(s, p, |x| &mut x.wheel_steps_fields)
+        ),
         spec!("pref.reduceMotion", "Reduce motion", "{on?}", false, |s, p| pref(s, p, |x| &mut x.reduce_motion)),
         spec!(
             "pref.uiScale",

@@ -39,6 +39,9 @@ pub struct Prefs {
     /// Wheel zoom goes the other way: Cmd/Ctrl+wheel (and a plain mouse wheel with Scroll wheel
     /// zoom on) zooms out where it would zoom in. A trackpad pinch is unchanged.
     pub invert_zoom: bool,
+    /// The scroll wheel over the number field that has the keyboard steps it as the arrow keys do
+    /// (Shift: the big step). Off: the wheel only scrolls the panels.
+    pub wheel_steps_fields: bool,
     /// "system" by default; an explicit "light" or "dark" choice stays saved.
     pub theme: String,
     /// The widths of the main window's left and right panels (the interface keeps them within its
@@ -166,6 +169,7 @@ impl Default for Prefs {
             show_dimensions: true,
             scroll_wheel_zoom: false,
             invert_zoom: false,
+            wheel_steps_fields: false,
             theme: "system".into(),
             panel_widths: (240.0, 240.0),
             pages_height: None,

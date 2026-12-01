@@ -933,6 +933,10 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   keyboard around the selection (or in the middle of the view): the arrows move it, Shift+arrows
   move its far corner (10 screen pixels a press), Enter selects (Shift+Enter adds, Cmd/Ctrl+Enter
   nested layers), Escape or a click drops it.
+- `pref.wheelStepsFields {on?}`: the scroll wheel over the number field that has the keyboard steps
+  its value as the arrow keys do (up adds, Shift the big step; a trackpad steps every 24 points);
+  off by default, when the wheel only scrolls the panels. A field without the keyboard never takes
+  the wheel (#286).
 - `pref.reduceMotion {on?}`: reduced motion (the interface's own animations off; the system's
   accessibility setting turns it on too). Prototype transitions still play.
 - `pref.uiScale {scale?}`: how large the whole interface is drawn, relative to the system's display
