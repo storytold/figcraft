@@ -1,6 +1,6 @@
 //! The presenter's sharp detail (see [`super::Presenter::detail_texture`]), rendered off the UI
 //! thread on the desktop: a render of up to the texture cap would hold up the frame it is asked
-//! in. The newest request wins (queued older ones are skipped). The browser has no thread for it
+//! in. The newest request wins: it replaces one still waiting, never queues. The browser has no thread for it
 //! and renders inline.
 
 use figcraft_doc::{Document, NodeId};
@@ -39,12 +39,29 @@ fn render(ask: &Ask) -> Option<egui::ColorImage> {
     .flatten()
 }
 
+/// The one request waiting for the worker (a newer one replaces it, so a render slower than the
+/// requests holds at most one waiting document), and whether the worker is gone.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct Pending {
+    next: Option<(u64, Ask)>,
+    closed: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type Slot = std::sync::Arc<(std::sync::Mutex<Pending>, std::sync::Condvar)>;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn lock(slot: &Slot) -> std::sync::MutexGuard<'_, Pending> {
+    slot.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 pub(super) struct DetailWorker {
     submitted: u64,
     /// The newest request whose answer was taken.
     answered: u64,
     #[cfg(not(target_arch = "wasm32"))]
-    tx: std::sync::mpsc::Sender<(u64, Ask)>,
+    slot: Slot,
     #[cfg(not(target_arch = "wasm32"))]
     rx: std::sync::mpsc::Receiver<Answer>,
     #[cfg(target_arch = "wasm32")]
@@ -54,17 +71,30 @@ pub(super) struct DetailWorker {
 impl DetailWorker {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new(ctx: &egui::Context) -> Self {
-        let (tx, asks) = std::sync::mpsc::channel::<(u64, Ask)>();
+        Self::with_render(ctx, render)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn with_render(ctx: &egui::Context, render: impl Fn(&Ask) -> Option<egui::ColorImage> + Send + 'static) -> Self {
+        let slot = Slot::default();
         let (done, rx) = std::sync::mpsc::channel();
-        let (ctx, viewport) = (ctx.clone(), ctx.viewport_id());
+        let (ctx, viewport, asks) = (ctx.clone(), ctx.viewport_id(), slot.clone());
         let spawned = std::thread::Builder::new().name("figcraft-present-detail".into()).stack_size(figcraft_render::RENDER_STACK).spawn(move || {
-            while let Ok(mut next) = asks.recv() {
-                while let Ok(newer) = asks.try_recv() {
-                    next = newer;
-                }
-                let (seq, ask) = next;
+            loop {
+                let (seq, ask) = {
+                    let mut pending = lock(&asks);
+                    loop {
+                        if pending.closed {
+                            return;
+                        }
+                        if let Some(next) = pending.next.take() {
+                            break next;
+                        }
+                        pending = asks.1.wait(pending).unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                };
                 if done.send(Answer { seq, image: render(&ask) }).is_err() {
-                    break;
+                    return;
                 }
                 ctx.request_repaint_of(viewport);
             }
@@ -73,7 +103,7 @@ impl DetailWorker {
         if let Err(e) = spawned {
             log::error!("presenter detail thread: {e}");
         }
-        Self { submitted: 0, answered: 0, tx, rx }
+        Self { submitted: 0, answered: 0, slot, rx }
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -85,7 +115,10 @@ impl DetailWorker {
     pub fn submit(&mut self, ask: Ask) -> u64 {
         self.submitted += 1;
         #[cfg(not(target_arch = "wasm32"))]
-        let _ = self.tx.send((self.submitted, ask));
+        {
+            lock(&self.slot).next = Some((self.submitted, ask));
+            self.slot.1.notify_one();
+        }
         #[cfg(target_arch = "wasm32")]
         {
             self.done = Some(Answer { seq: self.submitted, image: render(&ask) });
@@ -118,5 +151,51 @@ impl DetailWorker {
             }
         }
         None
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for DetailWorker {
+    /// The thread ends after the render it is in, and the request waiting for it is dropped.
+    fn drop(&mut self) {
+        let mut pending = lock(&self.slot);
+        pending.closed = true;
+        pending.next = None;
+        drop(pending);
+        self.slot.1.notify_one();
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// Requests made while a render is busy wait in one place: the newest replaces the older ones,
+    /// which are never rendered.
+    #[test]
+    fn requests_made_while_a_render_is_busy_keep_only_the_newest() {
+        let (started_tx, started) = mpsc::channel();
+        let (go, go_rx) = mpsc::channel::<()>();
+        let mut worker = DetailWorker::with_render(&egui::Context::default(), move |ask: &Ask| {
+            let _ = started_tx.send(ask.time);
+            let _ = go_rx.recv();
+            None
+        });
+        let doc = Document::new("detail");
+        let ask = |time| Ask { doc: doc.clone(), id: doc.pages[0], rect: figcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0), scale: 1.0, time };
+        worker.submit(ask(1.0));
+        assert_eq!(started.recv_timeout(Duration::from_secs(60)), Ok(1.0), "the first render is busy");
+        for t in [2.0, 3.0, 4.0] {
+            worker.submit(ask(t));
+        }
+        assert!(lock(&worker.slot).next.as_ref().is_some_and(|(seq, a)| *seq == 4 && a.time == 4.0), "only the newest waits");
+        go.send(()).unwrap();
+        go.send(()).unwrap();
+        assert_eq!(started.recv_timeout(Duration::from_secs(60)), Ok(4.0), "the newest is rendered next");
+        let seqs: Vec<u64> = (0..2).filter_map(|_| worker.rx.recv_timeout(Duration::from_secs(60)).ok()).map(|a| a.seq).collect();
+        assert_eq!(seqs, [1, 4], "the requests it replaced are never answered");
+        assert!(started.try_recv().is_err(), "nor rendered");
     }
 }
