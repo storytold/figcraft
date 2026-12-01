@@ -145,9 +145,11 @@ const DENIED: &[&str] = &[
 /// Read-only exceptions to [`DENIED`].
 const ALLOWED: &[&str] = &["doc.list", "version.list"];
 
-/// Why a plugin may not call `command` with `params` (before running it), if it may not.
+/// Why a plugin may not call `command` with `params` (before running it), if it may not. A plugin
+/// with `permissions.libraries` may call `library.add`, whose `path` [`shipped_library`] replaces.
 fn refusal(m: &Manifest, command: &str, params: &Value) -> Option<String> {
-    if DENIED.iter().any(|p| command.starts_with(p)) && !ALLOWED.contains(&command) {
+    let ships_libraries = command == "library.add" && !m.permissions.libraries.is_empty();
+    if DENIED.iter().any(|p| command.starts_with(p)) && !ALLOWED.contains(&command) && !ships_libraries {
         return Some(format!("`{command}` isn't available to plugins"));
     }
     // A preview runs its inner command, which the plugin's permissions and the denied list must cover too.
@@ -185,7 +187,7 @@ fn refusal(m: &Manifest, command: &str, params: &Value) -> Option<String> {
     if command == "dev.compare" && get(params, "version").is_some_and(|v| !v.is_null()) {
         return Some("plugins can't read saved versions: leave out `version`".into());
     }
-    if !m.permissions.allows(command) {
+    if !m.permissions.allows(command) && !ships_libraries {
         return Some(format!("`{command}` isn't in the commands {} asked permission for", m.name));
     }
     if m.permissions.access == Access::Read && find_command(command).is_some_and(|c| c.history) {
@@ -197,6 +199,22 @@ fn refusal(m: &Manifest, command: &str, params: &Value) -> Option<String> {
         return Some(format!("`{command}` changes the file's branches, and {} may only read it", m.name));
     }
     None
+}
+
+/// `library.add`'s parameters for a plugin: `path` must name one of the libraries its manifest
+/// declares, and becomes that file in the plugin's own `assets` folder (never any other file).
+fn shipped_library(s: &Session, m: &Manifest, params: &Value) -> std::result::Result<Value, String> {
+    let name = string(params, "path").unwrap_or_default();
+    let name = name.trim();
+    if !m.permissions.libraries.iter().any(|l| l == name) {
+        return Err(format!("`{name}` isn't one of the libraries {} asked permission to enable (`permissions.libraries`)", m.name));
+    }
+    let folder =
+        s.prefs.plugins.iter().find(|p| p.manifest.id == m.id).and_then(|p| p.path.as_deref()).map(std::path::Path::new).and_then(|f| f.parent());
+    let Some(folder) = folder else {
+        return Err(format!("{} was imported without its folder, so it has no libraries to enable", m.name));
+    };
+    Ok(json!({"path": folder.join(crate::plugin_directory::ASSETS).join(name).to_string_lossy()}))
 }
 
 /// Whether `params` set layer data (`pluginData`, anywhere in them) under a widget's own keys.
@@ -257,6 +275,7 @@ impl figcraft_plugin::Host for EngineHost<'_> {
         if let Some(why) = refusal(self.manifest, command, &params) {
             return Err(why);
         }
+        let params = if command == "library.add" { shipped_library(self.s, self.manifest, &params)? } else { params };
         let read_only = self.manifest.permissions.access == Access::Read;
         let ui_before = self.s.ui_requests.len();
         let r = self.s.grouped(command, |s| {
@@ -275,6 +294,11 @@ impl figcraft_plugin::Host for EngineHost<'_> {
         r.map(|mut v| {
             // A plugin gets the open files' and libraries' names, not where they are on disk or
             // the share links (with their tokens) that reach them (#1117).
+            if command == "library.add"
+                && let Some(lib) = v.as_object_mut()
+            {
+                lib.remove("path");
+            }
             if matches!(command, "doc.list" | "library.list" | "library.updates") {
                 // `doc.list` is a list; `library.list` keeps its list under `libraries`, and
                 // `library.updates` its failures under `errors`.

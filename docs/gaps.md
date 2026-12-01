@@ -290,6 +290,9 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   whose callbacks get the widget's id and state and redraw it, one undo step each.
   Lines and SVG (plugin API 6, 2026-10-31): a widget layer can be a `line` or an `svg`, whose
   picture comes in as locked layers, scaled to fit a size.
+  Docked panels and shipped libraries (#2752, 2026-12-01): a panel can dock in the left sidebar,
+  and a plugin can enable the `.figcraft` libraries it ships in its `assets` folder
+  (`permissions.libraries`, plugin API 8), so it can place their components in any file.
 - **Missing:** a public catalogue and Community files, publisher accounts and signatures, ratings
   and install counts, background update checks, keeping plugins installed in the browser past the
   page (the directory works there since 2026-10-31); widgets have no
@@ -710,6 +713,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-01 | minor | Gap 6, #2752 (part 2): a plugin can enable the libraries it ships: `permissions.libraries` (plugin API 8, write access) names `.figcraft` files of its `assets` folder, and `library.add {path: "<name>"}` from the plugin enables that file and nothing else (any other name, a path or a plugin imported without its folder is refused; the plugin gets no path back). Manage plugins lists them, the install confirmation mentions them for API 8 plugins, a bundle must ship each one it names. Estimate unchanged. Tests: `libraries_tests`, `plugin_libraries_tests` |
 | 2026-12-01 | minor | Gap 6, part of #2752: a plugin panel can dock in the left sidebar: `"placement": "sidebar"` in its spec shows it under a Plugins tab on the rail (there only while such a panel is open; a newly docked panel opens it), several plugins' panels stacked, each with a close button that ends its session, its fields as wide as the sidebar allows. `floating` stays the default; `plugin.ui` reports the placement. Letting a plugin enable the libraries it ships with is not done yet. Estimate unchanged. Tests: `placement_tests`, `docked_panel_tests` |
 | 2026-11-29 | minor | Gap 7: an edit inside a layer whose shadows are cast from its outline redraws the edited layer only (a frame after an edit close up 113 → 19 ms), and a layer whose only effect is such shadows, blended normally, draws without a layer of its own (#2734). Numbers unchanged |
 | 2026-11-28 | minor | Gap 1: connector labels without a saved snapshot get a stand-in background pill; table cells snap to their table's grid. Gap 3: a `.fig` fidelity and pixel-diff harness with a built-in round-trip corpus and a local real-file runner (not yet run on real files). Estimates unchanged |
