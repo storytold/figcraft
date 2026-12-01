@@ -1436,21 +1436,41 @@ fn relink_by_identity(
             .and_then(|f| by_guid.get(&(f.as_str(), guid)))
             .or_else(|| theirs.plugin_data.get("fig.key").and_then(|k| by_key.get(k.as_str())));
         let Some(&mine) = found else { continue };
-        let layers: BTreeMap<&str, NodeId> =
-            doc.subtree(mine).into_iter().filter_map(|i| Some((doc.node(i)?.plugin_data.get("fig.guid")?.as_str(), i))).collect();
         remote.insert(m, mine);
         // A guid is unique within one file only: a main matched by its library key across files
-        // shares no layer guids with the component found, so its layers are not matched by guid.
+        // shares no layer guids with the component found, so its layers pair by their place in
+        // the tree. When the trees differ, the instance sync pairs the layers by name path instead.
         let same_file = theirs.plugin_data.get("fig.file").is_some_and(|f| doc.node(mine).is_some_and(|n| n.plugin_data.get("fig.file") == Some(f)));
         if !same_file {
+            for (t, d) in pair_by_structure(src, m, doc, mine).unwrap_or_default() {
+                remote.entry(t).or_insert(d);
+            }
             continue;
         }
+        let layers: BTreeMap<&str, NodeId> =
+            doc.subtree(mine).into_iter().filter_map(|i| Some((doc.node(i)?.plugin_data.get("fig.guid")?.as_str(), i))).collect();
         for l in src.subtree(m) {
             if let Some(&target) = src.node(l).and_then(|n| n.plugin_data.get("fig.guid")).and_then(|g| layers.get(g.as_str())) {
                 remote.entry(l).or_insert(target);
             }
         }
     }
+}
+
+/// `src`'s layers under `theirs` paired with `doc`'s under `mine` by their place in the tree, roots
+/// first; `None` when the trees differ in shape or in a layer's kind.
+fn pair_by_structure(src: &Document, theirs: NodeId, doc: &Document, mine: NodeId) -> Option<Vec<(NodeId, NodeId)>> {
+    let mut pairs = Vec::new();
+    let mut pending = vec![(theirs, mine)];
+    while let Some((t, d)) = pending.pop() {
+        let (a, b) = (src.node(t)?, doc.node(d)?);
+        if std::mem::discriminant(&a.kind) != std::mem::discriminant(&b.kind) || a.children.len() != b.children.len() {
+            return None;
+        }
+        pairs.push((t, d));
+        pending.extend(a.children.iter().copied().zip(b.children.iter().copied()));
+    }
+    Some(pairs)
 }
 
 /// When layers copied from another document `src` are pasted into `doc` (`map`: their ids → the

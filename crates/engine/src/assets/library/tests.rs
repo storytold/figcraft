@@ -715,20 +715,26 @@ fn identified(d: &mut Document, name: &str, file: &str, main: &str, layer: &str,
 
 #[test]
 fn a_main_matched_by_library_key_maps_layers_by_guid_only_within_one_file() {
-    let relink = |their_file: &str, their_main: &str| {
+    let relink = |their_file: &str, their_main: &str, extra: bool| {
         let mut doc = Document::new("mine");
-        let (mine, _) = identified(&mut doc, "Button", "F1", "1:20", "1:21", Some("btn"));
+        let (mine, my_face) = identified(&mut doc, "Button", "F1", "1:20", "1:21", Some("btn"));
         let mut src = Document::new("theirs");
         // Their layer carries the guid of `mine`'s main: unrelated layers in another file.
         let (theirs, their_face) = identified(&mut src, "Button", their_file, their_main, "1:20", Some("btn"));
+        if extra {
+            src.create(theirs, NodeKind::Frame, "Badge", 0.0, 0.0, 4.0, 4.0).unwrap();
+        }
         let mut remote = BTreeMap::new();
         relink_by_identity(&doc, &src, &BTreeSet::from([theirs]), &BTreeMap::new(), &mut remote);
-        (remote, mine, theirs, their_face)
+        (remote, mine, my_face, theirs, their_face)
     };
-    let (remote, mine, theirs, their_face) = relink("F2", "1:19");
+    let (remote, mine, my_face, theirs, their_face) = relink("F2", "1:19", false);
     assert_eq!(remote.get(&theirs), Some(&mine), "the library key still links the main");
-    assert_eq!(remote.get(&their_face), None, "a guid of another file names an unrelated layer");
-    let (remote, mine, theirs, their_face) = relink("F1", "1:19");
+    assert_eq!(remote.get(&their_face), Some(&my_face), "another file: the layer in the same place, not the guid's");
+    let (remote, mine, _, theirs, their_face) = relink("F2", "1:19", true);
+    assert_eq!(remote.get(&theirs), Some(&mine), "a main of another shape still links");
+    assert_eq!(remote.get(&their_face), None, "its layers are left to the instance sync's name paths");
+    let (remote, mine, _, theirs, their_face) = relink("F1", "1:19", false);
     assert_eq!(remote.get(&theirs), Some(&mine));
     assert_eq!(remote.get(&their_face), Some(&mine), "the same file: the guid is the layer");
 }

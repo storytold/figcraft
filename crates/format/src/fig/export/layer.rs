@@ -331,7 +331,8 @@ impl<'d> Exporter<'d> {
         {
             self.warn("Developer Mode annotations, statuses, resources, measurements and code links were left out");
         }
-        if n.plugin_data.keys().any(|k| !k.starts_with("fig.")) {
+        // The identity a paste records (#2022) is FigCraft's own bookkeeping, not plugin data.
+        if n.plugin_data.keys().any(|k| k != "fig.main" && !figcraft_doc::FIGMA_IDENTITY_KEYS.contains(&k.as_str())) {
             self.warn("plugin data was left out");
         }
     }

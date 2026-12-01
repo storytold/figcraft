@@ -72,6 +72,8 @@ fn identity_keys_alone_do_not_warn_on_export_but_other_plugin_data_does() {
     assert!(!has(&exported_warnings(&[("fig.guid", "1:2"), ("fig.key", "k"), ("fig.file", "F"), ("fig.main", "1:3")])));
     assert!(has(&exported_warnings(&[("fig.guid", "1:2"), ("other", "x")])));
     assert!(has(&exported_warnings(&[("other", "x")])));
+    let w = exported_warnings(&[("fig.notes", "x")]);
+    assert!(has(&w), "only the identity keys, not every key under that prefix: {w:?}");
 }
 
 #[test]

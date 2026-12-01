@@ -150,6 +150,13 @@ fn the_same_library_key_links_whatever_the_guids() {
     let copy = ids(&r)[0];
     assert_eq!(instance_main(&s, copy), main);
     assert_eq!(components(&s), [main], "the pasted main did not come along as a second component");
+    // Its layers follow the main's too, though their guids name nothing in this file.
+    let doc = s.doc().unwrap();
+    let face = doc.node(copy).unwrap().children[0];
+    let source = doc.node(face).unwrap().source.expect("linked");
+    assert!(doc.contains(source) && doc.is_ancestor(main, source), "inside the main");
+    s.execute("node.set", &json!({"ids": [source], "props": {"visible": false}})).unwrap();
+    assert!(!s.doc().unwrap().node(face).unwrap().visible, "an edit to the main reaches the instance");
 }
 
 #[test]
