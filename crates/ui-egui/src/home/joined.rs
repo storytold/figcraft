@@ -133,15 +133,13 @@ pub(crate) fn capture(app: &mut FigApp, ctx: &egui::Context, time: f64) {
             let spawned = std::thread::Builder::new().name("joined-preview".into()).spawn(move || {
                 let png = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| figcraft_engine::cmd::file::thumbnail(&doc))).ok().flatten();
                 if let Some(png) = png {
-                    let tmp = path.with_extension("tmp");
-                    let written = path.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) && std::fs::write(&tmp, png).is_ok();
                     let forgotten = forgotten.lock().unwrap_or_else(PoisonError::into_inner);
-                    if !written || forgotten.contains(&key) {
-                        let _ = std::fs::remove_file(&tmp);
-                    } else if let Err(e) = std::fs::rename(&tmp, &path) {
-                        log::warn!("couldn't keep a session's preview: {e}");
-                    } else {
-                        taken.lock().unwrap_or_else(PoisonError::into_inner).push(key.clone());
+                    // Owner-only: the preview shows a private document's pages.
+                    if !forgotten.contains(&key) {
+                        match figcraft_agent::config::write_private(&path, &png) {
+                            Ok(()) => taken.lock().unwrap_or_else(PoisonError::into_inner).push(key.clone()),
+                            Err(e) => log::warn!("couldn't keep a session's preview: {e}"),
+                        }
                     }
                 }
                 busy.store(false, Ordering::Release);
