@@ -55,6 +55,9 @@ pub struct Prefs {
     /// Reduce motion: the interface's own animations are off (the system's setting turns them off
     /// too). Prototype transitions still play.
     pub reduce_motion: bool,
+    /// The navigation bar at the window's edge (Main menu, File, Assets, Variables) hides: the
+    /// canvas takes its width, and it shows over the layers panel while the pointer is at that edge.
+    pub nav_bar_auto_hide: bool,
     /// How large the whole interface is drawn, relative to the system's display scale: 1.0 is the
     /// system's own size, 1.25 a quarter larger (kept between [`UI_SCALE_MIN`] and
     /// [`UI_SCALE_MAX`]). The canvas zoom is separate.
@@ -164,6 +167,7 @@ impl Default for Prefs {
             language: "system".into(),
             user_name: cmd::comment::DEFAULT_AUTHOR.into(),
             reduce_motion: false,
+            nav_bar_auto_hide: false,
             ui_scale: 1.0,
             auto_save: false,
             start_on_home: false,

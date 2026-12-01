@@ -220,6 +220,8 @@ mod missing_fonts_tests;
 #[cfg(test)]
 mod naming_tests;
 #[cfg(test)]
+mod nav_bar_tests;
+#[cfg(test)]
 mod online_tests;
 #[cfg(test)]
 mod open_issues_tests;
@@ -640,6 +642,10 @@ pub struct UiState {
     /// The Rename layers dialog (several layers), while open.
     pub batch_rename: Option<dialogs::BatchRenameUi>,
     pub left_collapsed: bool,
+    /// The auto-hidden navigation bar shows over the layers panel (`view.autoHideNavBar`).
+    pub nav_bar_out: bool,
+    /// One of the shown navigation bar's controls has the keyboard: the bar stays out.
+    pub nav_bar_focus: bool,
     /// The side panel open in a narrow window (a phone), where only one shows at a time.
     pub mobile_panel: Option<MobilePanel>,
     /// The window was narrow (one side panel at a time) at the last frame.
@@ -806,6 +812,8 @@ impl Default for UiState {
             find: None,
             batch_rename: None,
             left_collapsed: false,
+            nav_bar_out: false,
+            nav_bar_focus: false,
             mobile_panel: None,
             narrow: false,
             mirrored: false,
