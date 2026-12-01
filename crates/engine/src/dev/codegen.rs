@@ -37,9 +37,9 @@ pub(crate) use flutter::{FLUTTER_IMPORT, Place, flutter, flutter_indent};
 use html::html;
 pub(crate) use html::{Markup, Names, class_name};
 pub(crate) use swift::swift;
-pub(crate) use uno::uno;
 #[cfg(test)]
-pub(crate) use uno::{asset_name, cs_ident, cs_literal, cs_unique, path_data};
+pub(crate) use uno::{asset_name, cs_ident, cs_unique, path_data};
+pub(crate) use uno::{cs_literal, cs_param, uno, uno_class, uno_slot};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![spec!(
