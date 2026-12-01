@@ -21,7 +21,7 @@ pub use easing::{
     spring_unit_response, unit_mass,
 };
 pub use eval::{
-    EvaluatedNode, MotionFrame, MotionPlayer, animated_nodes, base_position, base_rotation_deg, base_value, evaluate, evaluate_frame, evaluate_node,
+    EvaluatedNode, MotionFrame, animated_nodes, base_position, base_rotation_deg, base_value, evaluate, evaluate_frame, evaluate_node,
     first_drop_shadow, first_layer_blur, keyframed_value_at, value_at,
 };
 pub use track::{Keyframe, NodeMotion, Track};

@@ -1276,6 +1276,11 @@ fn delete_clip(app: &mut FigApp, node: NodeId, id: u32) {
 /// `Move` slides the whole clip (delay only), `TrimStart` moves the start and keeps the end,
 /// `TrimEnd` moves the end and keeps the start. Recomputing from the original each frame (rather
 /// than adding a per-frame delta) is what keeps a move from drifting the length.
+/// A drag result in ms, clamped into what a clip or key can store.
+fn ms(v: i64) -> u32 {
+    v.clamp(0, i64::from(u32::MAX)) as u32
+}
+
 fn clip_dragged(orig: &motion::Clip, edge: ClipEdge, dx_ms: i64) -> motion::Clip {
     let mut c = orig.clone();
     let d0 = orig.duration_ms.max(1) as i64;
@@ -1283,20 +1288,22 @@ fn clip_dragged(orig: &motion::Clip, edge: ClipEdge, dx_ms: i64) -> motion::Clip
         motion::ClipRepeat::Times(n) => n.max(1) as i64,
         _ => 1,
     };
-    let total = d0 * cycles;
+    // A stored file may hold `u32::MAX` for both: saturate rather than overflow, then clamp back.
+    let total = d0.saturating_mul(cycles);
+    let delay = i64::from(orig.delay_ms);
     match edge {
         ClipEdge::Move => {
-            c.delay_ms = (orig.delay_ms as i64 + dx_ms).max(0) as u32;
+            c.delay_ms = ms(delay.saturating_add(dx_ms));
         }
         ClipEdge::TrimStart => {
-            let end = orig.delay_ms as i64 + total;
-            let start = (orig.delay_ms as i64 + dx_ms).clamp(0, end - cycles);
-            c.delay_ms = start as u32;
-            c.duration_ms = (((end - start) / cycles).max(1)) as u32;
+            let end = delay.saturating_add(total);
+            let start = delay.saturating_add(dx_ms).clamp(0, end - cycles);
+            c.delay_ms = ms(start);
+            c.duration_ms = ms(((end - start) / cycles).max(1));
         }
         ClipEdge::TrimEnd => {
-            let end = (orig.delay_ms as i64 + total + dx_ms).max(orig.delay_ms as i64 + cycles);
-            c.duration_ms = (((end - orig.delay_ms as i64) / cycles).max(1)) as u32;
+            let end = delay.saturating_add(total).saturating_add(dx_ms).max(delay + cycles);
+            c.duration_ms = ms(((end - delay) / cycles).max(1));
         }
     }
     c
@@ -1309,13 +1316,13 @@ fn layer_dragged(orig: &motion::NodeMotion, lo: u32, hi: u32, edge: ClipEdge, dx
     let mut m = orig.clone();
     let min_start = m.clips.iter().map(|c| c.delay_ms).chain(m.tracks.iter().flat_map(|t| t.keys.iter().map(|k| k.time_ms))).min().unwrap_or(0);
     if edge == ClipEdge::Move {
-        let d = dx_ms.max(-(min_start as i64));
+        let d = dx_ms.max(-i64::from(min_start));
         for c in &mut m.clips {
-            c.delay_ms = (c.delay_ms as i64 + d) as u32;
+            c.delay_ms = ms(i64::from(c.delay_ms).saturating_add(d));
         }
         for t in &mut m.tracks {
             for k in &mut t.keys {
-                k.time_ms = (k.time_ms as i64 + d) as u32;
+                k.time_ms = ms(i64::from(k.time_ms).saturating_add(d));
             }
         }
         return m;
@@ -1328,9 +1335,9 @@ fn layer_dragged(orig: &motion::NodeMotion, lo: u32, hi: u32, edge: ClipEdge, dx
     }
     let span = (hi - lo) as f64;
     let (new_lo, new_hi) = if edge == ClipEdge::TrimStart {
-        ((lo as i64 + dx_ms).clamp(0, hi as i64 - 1) as u32, hi)
+        (ms(i64::from(lo).saturating_add(dx_ms).clamp(0, i64::from(hi) - 1)), hi)
     } else {
-        (lo, (hi as i64 + dx_ms).max(lo as i64 + 1) as u32)
+        (lo, ms(i64::from(hi).saturating_add(dx_ms).max(i64::from(lo) + 1)))
     };
     let f = (new_hi - new_lo) as f64 / span;
     let map = |t: u32| ((new_lo as f64 + (t as f64 - lo as f64) * f).round().max(0.0)) as u32;
@@ -1445,6 +1452,24 @@ mod tests {
         // Left end right: the start moves, the end stays.
         let t = clip_dragged(&orig, ClipEdge::TrimStart, 100);
         assert_eq!((t.delay_ms, t.duration_ms), (1100, 400));
+    }
+
+    #[test]
+    fn dragging_a_clip_with_huge_stored_values_stays_in_range() {
+        let orig = clip().delay(u32::MAX).dur(u32::MAX).repeat(motion::ClipRepeat::Times(u32::MAX));
+        for edge in [ClipEdge::Move, ClipEdge::TrimStart, ClipEdge::TrimEnd] {
+            for dx in [i64::MIN, -1, 0, 1, i64::MAX] {
+                let c = clip_dragged(&orig, edge, dx);
+                assert!(c.duration_ms >= 1, "{edge:?} {dx}");
+            }
+        }
+        let m = motion::NodeMotion { tracks: Vec::new(), clips: vec![orig] };
+        for edge in [ClipEdge::Move, ClipEdge::TrimStart, ClipEdge::TrimEnd] {
+            for dx in [i64::MIN, i64::MAX] {
+                let out = layer_dragged(&m, 0, u32::MAX, edge, dx);
+                assert_eq!(out.clips.len(), 1);
+            }
+        }
     }
 
     #[test]

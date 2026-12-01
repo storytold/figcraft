@@ -1,11 +1,9 @@
 //! Evaluating keyframes and clips at a point in time.
 //!
-//! Nothing here mutates the stored document. Three levels of API, cheapest first:
+//! Nothing here mutates the stored document. Two levels of API, cheapest first:
 //!
 //! * [`evaluate_node`]: pure function of one node and a time, returns the animated property values
 //!   as an [`EvaluatedNode`] (only the properties that are animated are `Some`).
-//! * [`MotionPlayer`]: for playback. Clones the document once, then [`MotionPlayer::seek`] only
-//!   rewrites the animated properties of animated nodes each frame.
 //! * [`evaluate`]: one-shot convenience that returns an evaluated *copy* of the document.
 //!
 //! ## How a node's transform is animated
@@ -323,50 +321,12 @@ pub fn evaluate(doc: &Document, page: NodeId, t_ms: f64) -> Document {
     out
 }
 
-/// Frame-by-frame playback over a scratch copy of the document.
-pub struct MotionPlayer {
-    scratch: Document,
-    page: NodeId,
-    ids: Vec<NodeId>,
-}
-
-impl MotionPlayer {
-    pub fn new(doc: &Document, page: NodeId) -> Self {
-        Self { scratch: doc.clone(), page, ids: animated_nodes(doc, page) }
-    }
-
-    pub fn page(&self) -> NodeId {
-        self.page
-    }
-
-    /// Ids of the animated nodes the player updates.
-    pub fn animated_ids(&self) -> &[NodeId] {
-        &self.ids
-    }
-
-    /// The evaluated document as of the last [`seek`](Self::seek).
-    pub fn document(&self) -> &Document {
-        &self.scratch
-    }
-
-    /// Evaluates the page at `t_ms` against `base` and returns the evaluated scratch document.
-    pub fn seek(&mut self, base: &Document, t_ms: f64) -> &Document {
-        for id in &self.ids {
-            let b = base.node(*id).cloned();
-            if let (Some(b), Some(o)) = (b, self.scratch.node_mut(*id)) {
-                evaluate_node(&b, t_ms).apply_to(&b, o);
-            }
-        }
-        &self.scratch
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::clip::{Clip, ClipKind, ClipMode, ClipRepeat};
     use super::super::track::Keyframe;
     use super::super::value::AnimProperty;
-    use super::{AnimValue, Document, MotionPlayer, NodeId, Vec2, base_position, evaluate, evaluate_node};
+    use super::{AnimValue, Document, NodeId, Vec2, base_position, evaluate, evaluate_node};
     use crate::NodeKind;
 
     fn doc_with_rect() -> (Document, NodeId, NodeId) {
@@ -402,20 +362,6 @@ mod tests {
         assert!(o.opacity > 0.0 && o.opacity < 1.0, "{}", o.opacity);
         let end = evaluate(&d, page, 2000.0);
         assert!((end.node(id).unwrap().opacity - 1.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn the_player_seeks_without_mutating_the_base() {
-        let (mut d, page, id) = doc_with_rect();
-        let n = d.node_mut(id).unwrap();
-        let tr = n.motion.ensure_track(AnimProperty::Width);
-        tr.set_key(0, AnimValue::Scalar(80.0), None);
-        tr.set_key(1000, AnimValue::Scalar(160.0), None);
-        let mut player = MotionPlayer::new(&d, page);
-        assert_eq!(player.animated_ids(), &[id]);
-        let at_half = player.seek(&d, 500.0).node(id).unwrap().width;
-        assert!((at_half - 120.0).abs() < 1e-6);
-        assert!((d.node(id).unwrap().width - 80.0).abs() < 1e-6, "the base is untouched");
     }
 
     #[test]
