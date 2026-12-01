@@ -176,7 +176,7 @@ fn layout_add_button_requires_every_selected_container_to_have_no_layout() {
 }
 
 /// Rectangles A (10, 20, 40×30) and B (100, 50, 20×20); A is selected.
-fn setup() -> (Ui, NodeId, NodeId) {
+pub(crate) fn setup() -> (Ui, NodeId, NodeId) {
     let mut s = Session::new();
     let a = id(s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 40, "height": 30})).unwrap());
     let b = id(s.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 20, "height": 20})).unwrap());
@@ -204,7 +204,7 @@ pub(crate) fn field(u: &mut Ui, name: &str) -> (Pos2, String) {
 }
 
 /// The middle of field `name`'s label (what scrubs): just left of its value.
-fn label(u: &mut Ui, name: &str) -> Pos2 {
+pub(crate) fn label(u: &mut Ui, name: &str) -> Pos2 {
     u.frame(vec![]);
     let out = u.frame_output(vec![]);
     let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
@@ -228,7 +228,7 @@ fn paint_opacity_has_an_accessible_name() {
     assert_eq!(opacity_fields, 2, "both layer and fill opacity must have an accessible name");
 }
 
-fn geom(u: &Ui, n: NodeId) -> (f64, f64, f64, f64) {
+pub(crate) fn geom(u: &Ui, n: NodeId) -> (f64, f64, f64, f64) {
     let doc = u.app.session.doc().unwrap();
     let b = doc.world_bounds(n).unwrap();
     (b.x0, b.y0, b.width(), b.height())
@@ -245,7 +245,7 @@ fn key(u: &mut Ui, key: Key, modifiers: Modifiers) {
     u.frame(vec![]);
 }
 
-fn click(u: &mut Ui, p: Pos2) {
+pub(crate) fn click(u: &mut Ui, p: Pos2) {
     u.button(p, true);
     u.button(p, false);
     u.frame(vec![]);
@@ -554,6 +554,14 @@ fn arithmetic_commits_tab_moves_on_and_escape_restores() {
     // With the keyboard on a field and nothing typed, the arrows step it.
     key(&mut u, Key::ArrowUp, Modifiers::NONE);
     assert_eq!(geom(&u, a).0, 78.0);
+    // An editor opened from the keyboard is the same one Tab stop in both directions.
+    for (first, mods) in [("X", Modifiers::NONE), ("Y", Modifiers::SHIFT)] {
+        assert_eq!(focused_name(&u.ctx), first);
+        key(&mut u, Key::Enter, Modifiers::NONE);
+        assert!(u.ctx.text_edit_focused(), "Enter opens the editor of {first}");
+        key(&mut u, Key::Tab, mods);
+        assert_eq!(focused_name(&u.ctx), if first == "X" { "Y" } else { "X" }, "one Tab from the editor of {first}");
+    }
 }
 
 /// Answers a Save as dialog with `path`, once, and counts the dialogs asked for.
@@ -1043,7 +1051,7 @@ fn the_intensity_label_fits_whole_beside_its_value() {
         let width = |s: &str| ui.painter().layout_no_wrap(s.to_string(), crate::theme::regular(11.0), egui::Color32::WHITE).size().x;
         let mut english = 0.0;
         for lang in i18n::languages() {
-            let label = lang.ui.iter().find(|(k, _)| *k == "Intensity").map_or("Intensity", |(_, t)| match t {
+            let label = lang.ui().iter().find(|(k, _)| *k == "Intensity").map_or("Intensity", |(_, t)| match t {
                 Text::Plain(s) | Text::Plural(Forms { other: s, .. }) => s,
             });
             // The test's context has only egui's own font: a label it can't draw (Vietnamese
@@ -1350,43 +1358,37 @@ fn a_deferred_field_save_does_not_retarget_a_closed_moved_or_foreign_owner() {
 }
 
 /// A save prepared for A must not force its cached X editor into B when routing changes the
-/// presented document before the fields draw, even though both panels use the same widget ID.
+/// presented document before the fields draw, even though both panels use the same widget ID. The
+/// control channel is the route that presents B in the save's pass: a click on B's tab cannot, as
+/// the runtime ends a pass at a pointer press and the click lands in the next one.
 #[test]
 fn a_prepared_field_save_cannot_commit_into_a_same_pass_replacement_document() {
-    for route in ["control", "tab"] {
-        for save_as in [false, true] {
-            for discard in [false, true] {
-                prepared_save_cannot_enter_a_replacement(route, save_as, discard);
-            }
+    for save_as in [false, true] {
+        for discard in [false, true] {
+            prepared_save_cannot_enter_a_replacement(save_as, discard);
         }
     }
 }
 
-/// The save shortcut's key events (and, routing by tab, a click on the tab at `tab_at`), with the modifiers held.
-fn save_events(route: &str, save_as: bool, tab_at: egui::Pos2) -> (Vec<Event>, Modifiers) {
+/// The save shortcut's key events, with the modifiers held.
+fn save_events(save_as: bool) -> (Vec<Event>, Modifiers) {
     let mut modifiers = if cfg!(target_os = "macos") { Modifiers::COMMAND } else { Modifiers::COMMAND.plus(Modifiers::CTRL) };
     if save_as {
         modifiers = modifiers.plus(Modifiers::SHIFT);
     }
-    let mut events = vec![
+    let events = vec![
         Event::Key { key: Key::S, physical_key: Some(Key::S), pressed: true, repeat: false, modifiers },
         Event::Key { key: Key::S, physical_key: Some(Key::S), pressed: false, repeat: false, modifiers },
     ];
-    if route == "tab" {
-        events.push(Event::PointerMoved(tab_at));
-        for pressed in [true, false] {
-            events.push(Event::PointerButton { pos: tab_at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
-        }
-    }
     (events, modifiers)
 }
 
-/// One route/save-as/discard combination of the same-pass replacement test: a save prepared for A
-/// must not commit A's cached X editor into B when routing presents B before the fields draw,
-/// even though both panels use the same widget ID.
-fn prepared_save_cannot_enter_a_replacement(route: &str, save_as: bool, discard: bool) {
+/// One save-as/discard combination of the same-pass replacement test: a save prepared for A must
+/// not commit A's cached X editor into B when routing presents B before the fields draw, even
+/// though both panels use the same widget ID.
+fn prepared_save_cannot_enter_a_replacement(save_as: bool, discard: bool) {
     let (mut u, a, _) = setup();
-    let dir = std::env::temp_dir().join(format!("figcraft-field-save-owner-{}-{route}-{save_as}-{discard}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("figcraft-field-save-owner-{}-{save_as}-{discard}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (path, other, copy) = (dir.join("a.figcraft"), dir.join("b.figcraft"), dir.join("copy.figcraft"));
     u.app.session.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
@@ -1399,7 +1401,6 @@ fn prepared_save_cannot_enter_a_replacement(route: &str, save_as: bool, discard:
     u.app.session.execute("select.set", &json!({"ids": [b]})).unwrap();
     let other_index = u.app.session.active;
     let other_uid = u.app.session.ds().unwrap().uid;
-    let other_name = u.app.session.doc().unwrap().name.clone();
     let other_model = u.app.session.ds().unwrap().doc.clone();
     let before_switch_revision = u.app.session.ds().unwrap().revision;
     let other_history = u.app.session.undo_depth();
@@ -1414,15 +1415,7 @@ fn prepared_save_cannot_enter_a_replacement(route: &str, save_as: bool, discard:
     assert_eq!(other_revision, before_switch_revision + 1, "the setup switch advances only B's command revision");
     let asked = std::rc::Rc::new(std::cell::Cell::new(0));
     u.app.services = Box::new(SaveAsPicker { path: Some(copy.clone()), asked: asked.clone() });
-    let output = u.frame_output(vec![]);
-    let nodes = output.platform_output.accesskit_update.unwrap().nodes;
-    let tab = nodes
-        .iter()
-        .map(|(_, node)| node)
-        .find(|node| node.role() == Role::Tab && node.label() == Some(other_name.as_str()))
-        .expect("the actual B tab");
-    let bounds = tab.bounds().unwrap();
-    let tab_at = pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
+    u.frame(vec![]);
     let (at, _) = field(&mut u, "X");
     click(&mut u, at);
     assert_eq!(u.ctx.memory(|m| m.focused()), Some(Id::unique("pos_x").with("te")));
@@ -1431,20 +1424,16 @@ fn prepared_save_cannot_enter_a_replacement(route: &str, save_as: bool, discard:
     assert_eq!(u.ctx.data(|d| d.get_temp::<String>(Id::unique("pos_x").with("editing"))), Some("77".into()));
     assert_eq!(geom(&u, a).0, 10.0, "A's raw draft is not committed yet");
     assert_eq!(u.app.session.ds().unwrap().uid, owner, "the save begins with A presented");
-    let reply = if route == "control" {
-        let (reply, rx) = std::sync::mpsc::channel();
-        u.app.control_queue.push(crate::ControlRequest {
-            id: json!("same-pass-switch"),
-            method: "engine.execute".into(),
-            params: json!({"command": "doc.switch", "params": {"index": other_index}, "window": 0}),
-            reply,
-            state: Default::default(),
-        });
-        Some(rx)
-    } else {
-        None
-    };
-    let (events, modifiers) = save_events(route, save_as, tab_at);
+    let (reply, rx) = std::sync::mpsc::channel();
+    u.app.control_queue.push(crate::ControlRequest {
+        roots: None,
+        id: json!("same-pass-switch"),
+        method: "engine.execute".into(),
+        params: json!({"command": "doc.switch", "params": {"index": other_index}, "window": 0}),
+        reply,
+        state: Default::default(),
+    });
+    let (events, modifiers) = save_events(save_as);
     if discard {
         let mut events = events;
         events.insert(0, Event::ModifiersChanged(modifiers));
@@ -1452,13 +1441,11 @@ fn prepared_save_cannot_enter_a_replacement(route: &str, save_as: bool, discard:
     } else {
         u.frame_with(events, modifiers);
     }
-    if let Some(reply) = reply {
-        let reply = reply.try_recv().expect("real control::drain acknowledged doc.switch in this pass");
-        assert!(reply.result.is_ok(), "{:?}", reply.result);
-    }
+    let reply = rx.try_recv().expect("real control::drain acknowledged doc.switch in this pass");
+    assert!(reply.result.is_ok(), "{:?}", reply.result);
     let unchanged = |u: &Ui| {
         assert_eq!(u.app.session.ds().unwrap().uid, other_uid, "the real same-pass route presents B");
-        assert_eq!(geom(u, b), (200.0, 40.0, 30.0, 30.0), "A's draft cannot enter B's field: route={route}, save_as={save_as}, discard={discard}");
+        assert_eq!(geom(u, b), (200.0, 40.0, 30.0, 30.0), "A's draft cannot enter B's field: save_as={save_as}, discard={discard}");
         assert!(std::sync::Arc::ptr_eq(&u.app.session.ds().unwrap().doc, &other_model), "B's model is untouched");
         assert_eq!(u.app.session.ds().unwrap().revision, other_revision);
         assert_eq!(u.app.session.undo_depth(), other_history, "B's undo/redo history is unchanged");
@@ -1764,4 +1751,122 @@ fn a_boolean_groups_field_shows_the_radius_it_draws() {
     assert_eq!(field(&mut u, "Corner radius").1, "0", "the radius it draws");
     type_into(&mut u, "Corner radius", "+10", Key::Enter);
     assert_eq!(u.app.session.doc().unwrap().node(g).unwrap().corners.radii, [10.0; 4], "0 + 10, not 30 + 10");
+}
+
+#[test]
+fn a_draft_is_dropped_when_the_selection_changes() {
+    let (mut u, _a, b) = setup();
+    let (h_pos, _) = field(&mut u, "Height");
+    click(&mut u, h_pos);
+    u.frame(vec![Event::Text("23".into())]);
+
+    // Deselect (clear selection) while field is in editing state
+    u.app.run("select.clear", json!({}));
+    u.frame(vec![]);
+
+    // Now select b (which has height 20)
+    u.app.run("select.set", json!({"ids": [b]}));
+    u.frame(vec![]);
+
+    // Verify height field does NOT stay stuck in editing state
+    let h_editing = u.ctx.data(|d| d.get_temp::<String>(Id::unique("lay_h").with("editing")));
+    assert_eq!(h_editing, None, "Height field must not be stuck in editing state after deselect and reselect");
+    assert_eq!(field(&mut u, "Height").1, "20", "Height field must show layer b's height");
+}
+
+#[test]
+fn clicking_canvas_while_editing_number_field_commits_value() {
+    let (mut u, a, _) = setup();
+    let (h_pos, _) = field(&mut u, "Height");
+    click(&mut u, h_pos);
+    u.frame(vec![Event::Text("50".into())]);
+
+    // Click on empty canvas (outside the layers and panels)
+    let canvas_click = pos2(500.0, 500.0);
+    click(&mut u, canvas_click);
+
+    let doc = u.app.session.doc().unwrap();
+    assert_eq!(doc.node(a).unwrap().height, 50.0, "Clicking canvas must commit the edited field value");
+}
+
+#[test]
+fn field_draft_is_retained_when_window_loses_focus() {
+    let (mut u, _a, _) = setup();
+    let (h_pos, _) = field(&mut u, "Height");
+    click(&mut u, h_pos);
+    u.frame(vec![Event::Text("55".into())]);
+
+    // Simulate window deactivation (e.g. user switching windows/applications)
+    u.frame_raw(egui::RawInput { focused: false, ..Default::default() });
+
+    // Verify draft is still present
+    let h_editing = u.ctx.data(|d| d.get_temp::<String>(Id::unique("lay_h").with("editing")));
+    assert_eq!(h_editing.as_deref(), Some("55"), "field draft must be retained when window loses focus");
+}
+
+#[test]
+fn selecting_different_layer_in_layers_panel_drops_draft() {
+    let (mut u, a, b) = setup();
+    let (h_pos, _) = field(&mut u, "Height");
+    click(&mut u, h_pos);
+    u.frame(vec![Event::Text("99".into())]);
+
+    // Click layer B in the Layers panel with press and release in the same frame
+    let b_row = u.row_at(b);
+    u.frame(vec![
+        Event::PointerButton { pos: b_row, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+        Event::PointerButton { pos: b_row, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+    ]);
+    u.frame(vec![]);
+
+    // Verify draft was dropped, A was not committed with 99, and B retains its height
+    let doc = u.app.session.doc().unwrap();
+    assert_eq!(doc.node(a).unwrap().height, 30.0, "Layer A must retain its original height and not commit the draft");
+    assert_eq!(doc.node(b).unwrap().height, 20.0, "Layer B must retain its original height");
+    let h_editing = u.ctx.data(|d| d.get_temp::<String>(Id::unique("lay_h").with("editing")));
+    assert_eq!(h_editing, None, "stale draft must not leak into newly selected layer");
+    assert_eq!(field(&mut u, "Height").1, "20", "Height field must show layer b's height");
+}
+
+#[test]
+fn draft_is_dropped_across_empty_selection_transition() {
+    let (mut u, a, _) = setup();
+    let (h_pos, _) = field(&mut u, "Height");
+    click(&mut u, h_pos);
+    u.frame(vec![Event::Text("23".into())]);
+
+    // Clear selection for one frame (Design panel will not render Height during this frame)
+    u.app.session.execute("select.set", &json!({"ids": []})).unwrap();
+    u.frame(vec![]);
+
+    // Update A's height externally while deselected
+    u.app.session.execute("node.set", &json!({"id": a, "props": {"height": 60.0}})).unwrap();
+
+    // Reselect A
+    u.app.session.execute("select.set", &json!({"ids": [a]})).unwrap();
+    u.frame(vec![]);
+
+    // Draft must have been invalidated across the hidden selection transition
+    let h_editing = u.ctx.data(|d| d.get_temp::<String>(Id::unique("lay_h").with("editing")));
+    assert_eq!(h_editing, None, "draft must be invalidated across empty selection transition");
+    assert_eq!(field(&mut u, "Height").1, "60", "Height field must display A's updated height");
+    let doc = u.app.session.doc().unwrap();
+    assert_eq!(doc.node(a).unwrap().height, 60.0, "Layer A height must remain 60");
+}
+
+#[test]
+fn draft_is_dropped_when_layer_value_changes_externally() {
+    let (mut u, a, _) = setup();
+    let (h_pos, _) = field(&mut u, "Height");
+    click(&mut u, h_pos);
+    u.frame(vec![Event::Text("23".into())]);
+
+    // Change A's height externally through node.set while selection remains unchanged
+    u.app.session.execute("node.set", &json!({"id": a, "props": {"height": 75.0}})).unwrap();
+    u.frame(vec![]);
+
+    // Draft must be dropped and field must show the new size 75
+    let h_editing = u.ctx.data(|d| d.get_temp::<String>(Id::unique("lay_h").with("editing")));
+    assert_eq!(h_editing, None, "draft must be dropped when layer size changes");
+    assert_eq!(field(&mut u, "Height").1, "75", "Height field must show the new layer size");
 }

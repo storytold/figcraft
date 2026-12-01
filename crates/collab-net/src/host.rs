@@ -15,6 +15,7 @@ use figcraft_engine::live::{Event, PEOPLE};
 pub use crate::hub::REMOVED;
 use crate::hub::{Admission, Backend, Closing, Hosting, Local, clean_name, to_local};
 use crate::inbox::Inbox;
+use crate::invite::Endpoint;
 pub use crate::join::ENDED;
 use crate::net::NetLimits;
 
@@ -36,12 +37,17 @@ pub struct HostConfig {
     pub name: String,
     pub limits: NetLimits,
     pub core: figcraft_collab::Limits,
+    /// Serve TLS with a certificate made for this session ([`crate::cert`]): every guest must
+    /// connect over it, to exactly that certificate ([`Host::cert_sha256`] for their links). For
+    /// a host others reach over a network, where the token would otherwise travel in the clear.
+    pub tls: bool,
 }
 
 /// A running session host. Dropping it stops it.
 pub struct Host {
     hosting: Hosting,
     me: Peer,
+    cert_sha256: Option<[u8; 32]>,
 }
 
 /// The app's one file and its tokens: whoever has the edit token edits, whoever has the view
@@ -84,6 +90,24 @@ impl Host {
         if cfg.view_token.as_deref().is_some_and(|v| same_secret(v, &cfg.token)) {
             return Err(io::Error::other("the view-only secret is the same as the edit secret"));
         }
+        // The file's review settings stay inside the limits this build keeps: clients apply every
+        // arriving value against them, so a file past them (written by an older or looser build)
+        // would break everyone who joins. The host trims them first (`design.configure`).
+        let over = cfg.doc.design_review.over_limits();
+        if !over.is_empty() {
+            let list = over.iter().map(|(what, have, max)| format!("{have} {what} (this build keeps at most {max})")).collect::<Vec<_>>().join(", ");
+            return Err(io::Error::other(format!(
+                "this file can't be shared: its design review settings hold {list}; trim them with design.configure (or reset the settings), then share again"
+            )));
+        }
+        // A new certificate each session: an old invite's pin never matches a later session.
+        let (tls, cert_sha256) = match cfg.tls {
+            true => {
+                let cert = crate::cert::generate().map_err(io::Error::other)?;
+                (Some(crate::cert::server_config(&cert).map_err(io::Error::other)?), Some(cert.sha256))
+            }
+            false => (None, None),
+        };
         let listener = match TcpListener::bind(cfg.addr) {
             Ok(l) => l,
             Err(e) if e.kind() == io::ErrorKind::AddrInUse && cfg.any_port_if_taken => TcpListener::bind(SocketAddr::new(cfg.addr.ip(), 0))?,
@@ -109,6 +133,7 @@ impl Host {
         for o in outs {
             match o {
                 Outgoing::To(id, w @ ServerMsg::Welcome { .. }) if id == me => inbox.push(Event::Sync(w)),
+                Outgoing::To(id, b @ ServerMsg::Branches(_)) if id == me => inbox.push(Event::Sync(b)),
                 Outgoing::To(id, ref m @ ServerMsg::Signal { .. }) if id == me => to_local(&inbox, me, m),
                 _ => {}
             }
@@ -116,13 +141,27 @@ impl Host {
         let me = server.peers().find(|p| p.client_id == me).cloned().ok_or_else(|| io::Error::other("the host didn't join its own session"))?;
         let backend = OneFile { file: cfg.file.clone(), token: cfg.token, view: cfg.view_token };
         let local = Local { file: cfg.file, server, id: me.client_id, inbox };
-        let hosting = Hosting::start(listener, backend, cfg.limits, Some(local))?;
-        Ok(Host { hosting, me })
+        let hosting = Hosting::start(listener, backend, cfg.limits, Some(local), tls)?;
+        Ok(Host { hosting, me, cert_sha256 })
     }
 
     /// Where it listens.
     pub fn addr(&self) -> SocketAddr {
         self.hosting.addr()
+    }
+
+    /// The SHA-256 of the certificate it serves TLS with (`None`: plain `ws://`).
+    pub fn cert_sha256(&self) -> Option<[u8; 32]> {
+        self.cert_sha256
+    }
+
+    /// Where others connect to, at `host` (`host:port`): `wss://` to its certificate when it has
+    /// one, else plain `ws://`.
+    pub fn endpoint(&self, host: impl Into<String>) -> Endpoint {
+        match self.cert_sha256 {
+            Some(c) => Endpoint::pinned(host, c),
+            None => Endpoint::plain(host),
+        }
     }
 
     /// The host as the others see them.

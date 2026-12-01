@@ -31,11 +31,15 @@ pub(super) fn detach(s: &mut Session, p: &Value) -> Result<Value> {
         keep_main_modes(doc, i)?;
         let n = doc.get_mut(i)?;
         n.kind = NodeKind::Frame;
+        n.drop_figma_identity();
         n.source = None;
         n.overrides.clear();
         n.prop_refs.remove("mainComponent");
         // No properties left to drive.
         n.bound.retain(|k, _| !k.starts_with(PROP_BINDING));
+        // A scaled instance's lengths stay as drawn (#2090, measured): its own layers keep the
+        // scaled values and drop their variables, and the instances in it take its scale on.
+        crate::cmd::styles::bake_scale(doc, i);
         for nn in nested {
             rebase_instance(doc, nn);
         }
@@ -364,6 +368,8 @@ pub(super) fn restore_main(s: &mut Session, p: &Value) -> Result<Value> {
             rebase_instance(doc, m);
         }
     }
+    // The instance becomes the main: its lengths stay as drawn (by analogy with Detach, #2090).
+    crate::cmd::styles::bake_stale_scales(doc, component);
     s.set_selection(vec![component]);
     Ok(json!({"id": component}))
 }

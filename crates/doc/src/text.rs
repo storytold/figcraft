@@ -114,6 +114,17 @@ pub enum TextCase {
     SmallCaps,
 }
 
+/// Where characters sit on the line: superscript (smaller and raised) or subscript (smaller and
+/// lowered), drawn with the font's `sups` / `subs` glyphs or synthesised without them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum TextPosition {
+    #[default]
+    None,
+    Superscript,
+    Subscript,
+}
+
 impl TextCase {
     pub fn apply(self, s: &str) -> String {
         self.apply_after(s, None)
@@ -339,6 +350,9 @@ pub struct TextStyle {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decoration_look: Option<Box<DecorationLook>>,
     pub case: TextCase,
+    /// Superscript or subscript for these chars; `None` leaves the layer's `sups` / `subs`.
+    #[serde(skip_serializing_if = "crate::node::is_default")]
+    pub position: TextPosition,
     /// Run fills (None = node fills).
     pub fills: Option<Vec<Paint>>,
     /// Hyperlink.
@@ -348,7 +362,8 @@ pub struct TextStyle {
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub variations: std::collections::BTreeMap<String, f64>,
     /// The text style (shared style id) these chars are linked to. A layer's chars can link to
-    /// different styles; editing what a style sets unlinks the chars edited.
+    /// different styles; what the chars set unlike their style are local changes on top of it
+    /// ([`TextStyle::text_style_changes`]), and the style still sets the rest.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub style_id: Option<String>,
 }
@@ -391,12 +406,23 @@ impl Default for TextStyle {
             decoration: TextDecoration::None,
             decoration_look: None,
             case: TextCase::Original,
+            position: TextPosition::None,
             fills: None,
             link: None,
             variations: std::collections::BTreeMap::new(),
             style_id: None,
         }
     }
+}
+
+/// What a text style sets on chars, each with its command field name (fills and hyperlinks stay
+/// the chars' own): `$m!` runs over them.
+macro_rules! text_style_fields {
+    ($m:ident) => {
+        $m!(font_family "fontFamily", font_style "fontStyle", font_size "fontSize", line_height "lineHeight",
+            letter_spacing "letterSpacing", decoration "decoration", decoration_look "decorationLook", case "case",
+            variations "variations")
+    };
 }
 
 /// Axes a style name implies (weight, italic, slant): picking a named style clears their custom values.
@@ -416,23 +442,59 @@ impl TextStyle {
             || self.variations.get("slnt").is_some_and(|v| *v != 0.0)
     }
 
-    /// Take what text style `def` sets (font, size, line height, letter spacing, decoration, case
-    /// and axis values) and link to it as `id`; fills and hyperlinks stay.
+    /// Take what text style `def` sets (font, size, line height, letter spacing, decoration, case,
+    /// a position when it has one, and axis values) and link to it as `id`; fills, hyperlinks and
+    /// a position the style doesn't set stay.
     pub fn take_text_style(&mut self, def: &TextStyle, id: &str) {
-        *self = TextStyle { fills: self.fills.take(), link: self.link.take(), style_id: Some(id.to_string()), ..def.clone() };
+        let position = if def.position == TextPosition::None { self.position } else { def.position };
+        *self = TextStyle { fills: self.fills.take(), link: self.link.take(), style_id: Some(id.to_string()), position, ..def.clone() };
     }
 
     /// Whether these chars show what text style `def` sets.
     pub fn shows_text_style(&self, def: &TextStyle) -> bool {
-        self.font_family == def.font_family
-            && self.font_style == def.font_style
-            && self.font_size == def.font_size
-            && self.line_height == def.line_height
-            && self.letter_spacing == def.letter_spacing
-            && self.decoration == def.decoration
-            && self.decoration_look == def.decoration_look
-            && self.case == def.case
-            && self.variations == def.variations
+        self.text_style_changes(def).is_empty()
+    }
+
+    /// What these chars set unlike text style `def` (their local changes on top of it), by the
+    /// command field names.
+    pub fn text_style_changes(&self, def: &TextStyle) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        macro_rules! diff {
+            ($($f:ident $name:literal),*) => { $( if self.$f != def.$f { out.push($name); } )* };
+        }
+        text_style_fields!(diff);
+        // A style without a position leaves the chars' own (#2338).
+        if def.position != TextPosition::None && self.position != def.position {
+            out.push("textPosition");
+        }
+        out
+    }
+
+    /// Follow a text style's change from `old` to `new`: what these chars set unlike `old` (a
+    /// local change) stays, the rest takes `new`'s value.
+    pub fn follow_text_style(&mut self, old: &TextStyle, new: &TextStyle) {
+        // Axes follow one by one, so a local value of one axis doesn't hold the others back. A
+        // local style name (Bold on a Regular style) implies its own weight, slant and italic: the
+        // style's values for those don't reach it, though its other axes do.
+        let own_style = self.font_style != old.font_style;
+        let mut variations = self.variations.clone();
+        for axis in old.variations.keys().chain(new.variations.keys()) {
+            if (own_style && STYLE_AXES.contains(&axis.as_str())) || variations.get(axis) != old.variations.get(axis) {
+                continue;
+            }
+            match new.variations.get(axis) {
+                Some(v) => variations.insert(axis.clone(), *v),
+                None => variations.remove(axis),
+            };
+        }
+        macro_rules! follow {
+            ($($f:ident $name:literal),*) => { $( if self.$f == old.$f { self.$f.clone_from(&new.$f); } )* };
+        }
+        text_style_fields!(follow);
+        self.variations = variations;
+        if self.position == old.position && new.position != TextPosition::None {
+            self.position = new.position;
+        }
     }
 
     /// This style as a text style's definition (linked to nothing).
@@ -717,6 +779,33 @@ impl TextData {
             TextAutoResize::WidthAndHeight if width => TextAutoResize::Height,
             mode => mode,
         };
+    }
+
+    /// Where chars styled `s` sit: their own position, else the layer's `sups` / `subs` (`sups`
+    /// first, as drawn).
+    pub fn position_of(&self, s: &TextStyle) -> TextPosition {
+        let on = |tag: &str| self.features.get(tag).copied().unwrap_or(false);
+        match s.position {
+            TextPosition::None if on("sups") => TextPosition::Superscript,
+            TextPosition::None if on("subs") => TextPosition::Subscript,
+            p => p,
+        }
+    }
+
+    /// Set chars `start..end` to `position`. The layer's `sups` / `subs` move onto its chars
+    /// first, so a range set to none is drawn on the line.
+    pub fn set_position(&mut self, start: usize, end: usize, position: TextPosition) {
+        let layer = self.position_of(&TextStyle::default());
+        self.features.remove("sups");
+        self.features.remove("subs");
+        if layer != TextPosition::None {
+            self.restyle(0, self.char_count(), |s| {
+                if s.position == TextPosition::None {
+                    s.position = layer;
+                }
+            });
+        }
+        self.restyle(start, end, |s| s.position = position);
     }
 
     /// The style at char index `i`.
@@ -1100,11 +1189,15 @@ impl TextData {
         std::iter::once(&self.style).chain(self.runs.iter().map(|r| &r.style)).any(|s| s.style_id.as_deref() == Some(id))
     }
 
-    /// Follow text style `id`'s new definition wherever chars link to it.
-    pub fn update_text_style(&mut self, id: &str, def: &TextStyle) {
+    /// Follow text style `id`'s new definition `def` wherever chars link to it. Given the one it
+    /// replaces (`old`), the chars' local changes stay; without it they take all of `def`.
+    pub fn update_text_style(&mut self, id: &str, old: Option<&TextStyle>, def: &TextStyle) {
         self.each_style(|s| {
             if s.style_id.as_deref() == Some(id) {
-                s.take_text_style(def, id);
+                match old {
+                    Some(old) => s.follow_text_style(old, def),
+                    None => s.take_text_style(def, id),
+                }
             }
         });
     }
@@ -1114,10 +1207,11 @@ impl TextData {
         self.each_style(|s| s.style_id = s.style_id.as_deref().and_then(&f));
     }
 
-    /// Unlink chars whose style is gone (`def` gives None) or that no longer show it (edited since).
-    pub fn check_text_styles<'a>(&mut self, def: impl Fn(&str) -> Option<&'a TextStyle>) {
+    /// Unlink chars whose style is gone (`exists` says no); edited chars stay linked, their edits
+    /// local changes on top of the style.
+    pub fn check_text_styles(&mut self, exists: impl Fn(&str) -> bool) {
         self.each_style(|s| {
-            if s.style_id.as_deref().is_some_and(|id| !def(id).is_some_and(|d| s.shows_text_style(d))) {
+            if s.style_id.as_deref().is_some_and(|id| !exists(id)) {
                 s.style_id = None;
             }
         });

@@ -69,6 +69,14 @@ pub fn record_recent(app: &mut FigApp, key: &str) {
     r.truncate(figcraft_engine::MAX_RECENT_ACTIONS);
 }
 
+/// Put `id`'s link ([`figcraft_doc::NodeId::link`]) on the clipboard and say so. It goes through the
+/// control-channel fence (`clipboard_set_text`): a synthetic gesture never replaces the user's
+/// clipboard.
+pub(crate) fn copy_link(app: &mut FigApp, id: figcraft_doc::NodeId) {
+    app.clipboard_set_text(&id.link());
+    app.toast(tr("Link copied"));
+}
+
 /// Run a menu, shortcut or palette action by id: actions that need the UI (dialogs, panels, the
 /// clipboard) are handled here, the rest go to the engine.
 pub fn invoke(app: &mut FigApp, id: &str) {
@@ -93,8 +101,8 @@ pub fn invoke(app: &mut FigApp, id: &str) {
             app.run(id, json!({}));
         }
         "file.open" => app.open_dialog(),
-        // From the keyboard or a menu, typing goes on in the new sticky.
-        "board.nextSticky" => {
+        // From the keyboard, a menu or the Actions palette, typing goes on in what was made.
+        "board.nextSticky" | "board.mindMapAdd" | "board.mindMap" | "board.codeBlock" => {
             app.run(id, json!({"edit": true}));
         }
         "help.checkForUpdates" | "app.checkForUpdates" => crate::updates_ui::check(app),
@@ -150,11 +158,9 @@ pub fn invoke(app: &mut FigApp, id: &str) {
             app.toast(tr("Copied as text"));
         }
         "edit.copyLink" => {
-            // Only a selected layer has a link, and the copy goes through the control-channel fence
-            // (`clipboard_set_text`): a synthetic gesture never replaces the user's clipboard.
-            if let Some(id) = app.session.selection().first() {
-                app.clipboard_set_text(&format!("figcraft://node/{}", id.0));
-                app.toast(tr("Link copied"));
+            // The selected layer's link, else the page's (#2507).
+            if let Some(id) = app.session.selection().first().copied().or_else(|| app.session.page().ok()) {
+                copy_link(app, id);
             }
         }
         "edit.findReplace" => app.ui.find = Some((String::new(), String::new())),
@@ -209,6 +215,7 @@ pub fn invoke(app: &mut FigApp, id: &str) {
                 .ok()
                 .and_then(|d| d.vector_edit.as_ref())
                 .is_some_and(|ve| ve.parts().iter().any(|p| !p.vertices.is_empty() || !p.segments.is_empty()));
+            let rich = doc.filter(|_| !partial).and_then(|d| figcraft_engine::textedit::layers_rich_text(d, &ids));
             let mirror = doc.filter(|_| !partial).and_then(|d| text_layers_text(d, &ids).or_else(|| figcraft_svg_export(d, &ids)));
             let ran = app.run(id, json!({}));
             // A partial copy put temporary layers on the engine clipboard; mirror their SVG.
@@ -223,6 +230,7 @@ pub fn invoke(app: &mut FigApp, id: &str) {
                 app.clipboard_set_text(&text);
                 app.ui.last_copy = Some(text);
                 app.ui.last_copy_generation = app.session.clipboard.layers_generation;
+                app.ui.text_copy = rich;
             }
         }
         "edit.paste" => paste(app, None, None),
@@ -256,7 +264,16 @@ fn export_frames_pdf(app: &mut FigApp) {
 
 /// Whether a menu id is available (registered in the engine or handled by the UI).
 pub fn available(id: &str) -> bool {
-    !id.is_empty() && (figcraft_engine::find_command(id).is_some() || UI_COMMANDS.contains(&id))
+    !id.is_empty() && (figcraft_engine::find_command(id).is_some() || UI_COMMANDS.contains(&id)) && (PLUGINS_RUN || !is_plugin_command(id))
+}
+
+/// Whether this build runs plugins. The browser version has no plugin runtime (#2720): its main
+/// menu has no Plugins menu and the plugin commands are unavailable everywhere else.
+pub(crate) const PLUGINS_RUN: bool = !cfg!(target_arch = "wasm32");
+
+/// A command of the Plugins menu (running, managing or importing plugins).
+fn is_plugin_command(id: &str) -> bool {
+    id.starts_with("plugins.") || id.starts_with("plugin.")
 }
 
 /// Draw one level of the main menu: `prefix` is the menu path ("File", "Edit/Copy as").
@@ -427,7 +444,7 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                         close = true;
                     }
                     ui.add_space(6.0);
-                    for top in TOP_MENUS {
+                    for top in TOP_MENUS.iter().filter(|top| PLUGINS_RUN || **top != "Plugins") {
                         if submenu_at(
                             ui,
                             SubmenuOptions { area: Id::unique(("menu", *top)), key: top, label: tr(top), gap: 12.0, constrain: false, tokens: &t },
@@ -462,6 +479,11 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                     close = true;
                 }
                 let has_sel = !ids.is_empty();
+                // The agent, first for a selection: ask about it, or one of the quick requests.
+                #[cfg(not(target_arch = "wasm32"))]
+                if has_sel && crate::chat::context_menu(app, ui, &t) {
+                    close = true;
+                }
                 // Sections in the selection add a contents toggle naming what it will do.
                 let section_toggle = app.session.doc().ok().and_then(|doc| {
                     let secs: Vec<bool> = ids
@@ -496,10 +518,13 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                     .ok()
                     .filter(|doc| figcraft_engine::cmd::component::can_combine_variants(doc, &app.session.selection()))
                     .map(|_| i18n::command("component.combineVariants", "Combine as variants"));
-                // One layer with an image fill can be cropped (judged on the selection, as above).
-                let crop = app.session.doc().ok().is_some_and(|doc| {
-                    matches!(app.session.selection().as_slice(), [id] if doc.node(*id).and_then(figcraft_engine::cmd::image::top_image_fill).is_some())
+                // Layers with an image fill can be vectorized, and one of them cropped (judged on the
+                // selection, as above).
+                let sel = app.session.selection();
+                let images = app.session.doc().ok().is_some_and(|doc| {
+                    !sel.is_empty() && sel.iter().all(|id| doc.node(*id).and_then(figcraft_engine::cmd::image::top_image_fill).is_some())
                 });
+                let crop = images && sel.len() == 1;
                 let copy_link = i18n::command("edit.copyLink", "Copy link to selection");
                 let mut entries: Vec<(&str, &str)> = if has_sel {
                     vec![
@@ -561,8 +586,11 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                 {
                     entries.insert(at + 1, (label, "component.combineVariants"));
                 }
-                if crop && let Some(at) = entries.iter().position(|e| e.1 == "object.mask") {
-                    entries.insert(at + 1, (tr("Crop image"), "image.crop"));
+                if images && let Some(at) = entries.iter().position(|e| e.1 == "object.mask") {
+                    entries.insert(at + 1, (tr("Vectorize"), "image.vectorize"));
+                    if crop {
+                        entries.insert(at + 1, (tr("Crop image"), "image.crop"));
+                    }
                 }
                 // An instance's actions reach its main component: replace "Create component" with
                 // "Go to main component" (as in Figma's context menu).
@@ -636,3 +664,29 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
 
 /// The context menu's Copy as submenu: its key in the tree, and the marker row in the entries.
 const COPY_AS: &str = "Copy as";
+
+#[cfg(test)]
+mod plugin_gate_tests {
+    //! The browser version has no plugin runtime (#2720); natively the Plugins menu and its
+    //! commands stay.
+    use super::*;
+
+    #[test]
+    fn plugin_commands_are_told_apart() {
+        for id in ["plugins.manage", "plugins.runLast", "plugin.import", "plugin.run"] {
+            assert!(is_plugin_command(id), "{id}");
+        }
+        for id in ["file.open", "file.import", "pluginsx", "view.plugins"] {
+            assert!(!is_plugin_command(id), "{id}");
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn native_builds_keep_the_plugins_menu() {
+        const { assert!(PLUGINS_RUN) };
+        assert!(TOP_MENUS.contains(&"Plugins"));
+        assert!(available("plugins.manage"));
+        assert!(available("plugin.import"));
+    }
+}

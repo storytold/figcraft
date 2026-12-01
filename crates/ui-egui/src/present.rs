@@ -292,6 +292,12 @@ pub struct Presenter {
     anim_tex: Option<egui::TextureHandle>,
     temp: Option<Temp>,
     textures: HashMap<NodeId, FrameTex>,
+    /// The part of the presented frame in view, drawn at device scale over the (capped) whole-frame
+    /// texture; `bounds` is the page area it covers.
+    detail: Option<(NodeId, FrameTex)>,
+    /// The page area in view and the pixel scale it was drawn at last frame: a change is motion,
+    /// which the detail waits out.
+    last_view: Option<(figcraft_geom::Rect, f64)>,
     /// Small current-screen preview in the full-window bar, cached until its content changes.
     bar_thumb: Option<(NodeId, usize, egui::TextureHandle)>,
     arrived: f64,
@@ -301,6 +307,10 @@ pub struct Presenter {
     /// Mouse triggers waiting out their delay.
     waiting: Vec<Waiting>,
     hovered: Vec<NodeId>,
+    /// A finger drives the pointer (since the last touch, until a mouse moves).
+    touch: bool,
+    /// The pointer had a position last frame.
+    had_pointer: bool,
     press: Option<Pos2>,
     dragged: bool,
     flash_until: f64,
@@ -330,6 +340,9 @@ pub struct Presenter {
     pan: Option<(f64, f64)>,
     /// How far the view can pan, and the zoom it shows at (from the last layout).
     pan_range: (f64, f64),
+    /// Without a device, the part of the presented frame the window shows (page units) when the
+    /// frame is bigger: the window is then its screen (from the last layout).
+    window: Option<(f64, f64)>,
     zoom: f64,
     /// Scrolling that carries on after the input let go.
     fling: Option<Fling>,
@@ -375,12 +388,16 @@ impl Presenter {
             anim_tex: None,
             temp: None,
             textures: HashMap::new(),
+            detail: None,
+            last_view: None,
             bar_thumb: None,
             arrived: -1.0,
             delays_fired: HashSet::new(),
             swapped: HashMap::new(),
             waiting: Vec::new(),
             hovered: Vec::new(),
+            touch: false,
+            had_pointer: false,
             press: None,
             dragged: false,
             flash_until: 0.0,
@@ -394,6 +411,7 @@ impl Presenter {
             view: PresentView::default(),
             pan: None,
             pan_range: (0.0, 0.0),
+            window: None,
             zoom: 1.0,
             fling: None,
             wheel: None,
@@ -477,3 +495,6 @@ mod overlay_anchor_tests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod touch_tests;

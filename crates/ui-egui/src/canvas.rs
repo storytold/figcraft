@@ -14,11 +14,14 @@ use crate::i18n::{tr, trf, trn};
 use crate::render_worker::{Done, Job, Worker};
 use crate::theme::{COMPONENT, Tokens, doc_c32, regular, semibold};
 
+mod autopan;
 mod background;
 mod builder;
-mod input;
+mod drag_sprite;
+pub(crate) mod input;
+pub(crate) use input::release_fields_for_press;
 mod outline;
-mod overlays;
+pub(crate) mod overlays;
 mod render;
 mod rulers;
 
@@ -40,6 +43,7 @@ pub mod frame_labels;
 pub mod frame_stats;
 pub mod guides;
 pub mod handles;
+pub(crate) mod ink_bar;
 pub mod live_text;
 pub mod measure_overlay;
 pub mod proto_canvas;
@@ -50,14 +54,26 @@ pub mod widget_bar;
 pub struct CanvasState {
     pub rect: Rect,
     texture: Option<egui::TextureHandle>,
+    tex_pixels: Option<Arc<egui::ColorImage>>,
     tex_view: Option<figcraft_render::View>,
     /// The file ([`figcraft_engine::DocState::uid`]) and page the texture shows: it is drawn only
     /// on them.
     tex_of: Option<(u64, NodeId)>,
     /// The texture is a coarse preview (see [`crate::render_worker`]).
     pub tex_coarse: bool,
+    /// The texture leaves out layers ([`crate::render_worker::Done::skipped`]): it is not kept as the page's image.
+    tex_skipped: bool,
     /// The request the texture answers ([`crate::render_worker::Done::seq`]).
     tex_seq: u64,
+    /// The drawn highlighter is separate from the stable texture and the page cache.
+    highlighter: Option<HighlighterTexture>,
+    /// Which of the worker's images the texture holds ([`render_worker::Done::frame`]), when it
+    /// is one of them: what the next render may hand over patches of.
+    tex_frame: Option<u64>,
+    /// The refined image shown before a coarse preview replaced it: drawn over the preview where
+    /// it is sharper (after a zoom out it covers the middle of the view at a finer scale), until
+    /// the refined image of the new view comes.
+    sharp: Option<(egui::TextureHandle, figcraft_render::View)>,
     /// Refined images of the files and pages shown before, newest first: switching back to one
     /// shows its image at once while it renders again, instead of a blank canvas (and, where
     /// renders are slow, a coarse preview).
@@ -66,6 +82,10 @@ pub struct CanvasState {
     /// the texture doesn't reach, and the file and page it is of.
     surround: Option<(egui::TextureHandle, figcraft_render::View, (u64, NodeId))>,
     submitted: Option<JobKey>,
+    /// The dragged layers drawn from a texture of their own while the base render stays put
+    /// ([`drag_sprite`]), and the gesture (its start document, held weakly) that can't have one.
+    sprite: Option<drag_sprite::Sprite>,
+    sprite_declined: Option<std::sync::Weak<figcraft_doc::Document>>,
     /// The view of the last render asked for.
     want_view: Option<figcraft_render::View>,
     /// What the last canvas render had to do (shown by `ui.inspect`).
@@ -99,18 +119,68 @@ pub struct CanvasState {
     wheel_is_mouse: bool,
 }
 
+#[cfg(test)]
+impl CanvasState {
+    /// The layers the last submitted canvas job leaves out.
+    pub(crate) fn submitted_skip(&self) -> Option<&[NodeId]> {
+        self.submitted.as_ref().map(|k| k.skip.as_slice())
+    }
+
+    /// Whether the canvas shows a finished render that leaves no layer out.
+    pub(crate) fn shows_whole_render(&self) -> bool {
+        self.texture.is_some() && !self.tex_skipped
+    }
+
+    /// The file and page the texture shows.
+    pub(crate) fn tex_of(&self) -> Option<(u64, NodeId)> {
+        self.tex_of
+    }
+
+    /// A page or tab switch to `shown`, as the canvas does on a frame.
+    pub(crate) fn switch_to(&mut self, shown: (u64, NodeId)) {
+        self.switch_texture(Some(shown), |_| true);
+    }
+
+    /// Whether an image of `of` is kept for a switch back to it.
+    pub(crate) fn keeps(&self, of: (u64, NodeId)) -> bool {
+        self.kept.iter().any(|k| k.of == of)
+    }
+
+    /// Whether the canvas holds a texture.
+    pub(crate) fn has_texture(&self) -> bool {
+        self.texture.is_some()
+    }
+
+    /// Where the drag sprite shows on screen (at one pixel per point), if there is one.
+    pub(crate) fn sprite_rect(&self, app: &FigApp) -> Option<Rect> {
+        drag_sprite::screen_rect(app, 1.0)
+    }
+
+    /// The shift the drag sprite's texture shows its layers at, when it is rendered again as it moves.
+    pub(crate) fn sprite_shown_shift(&self, app: &FigApp) -> Option<(f64, f64)> {
+        drag_sprite::shown_shift(app)
+    }
+}
+
 impl Default for CanvasState {
     fn default() -> Self {
         Self {
             rect: Rect::NOTHING,
             texture: None,
+            tex_pixels: None,
             tex_view: None,
             tex_of: None,
             tex_coarse: false,
+            tex_skipped: false,
             tex_seq: 0,
+            highlighter: None,
+            tex_frame: None,
+            sharp: None,
             kept: Vec::new(),
             surround: None,
             submitted: None,
+            sprite: None,
+            sprite_declined: None,
             want_view: None,
             render_work: None,
             preview_latency_ms: None,
@@ -143,19 +213,71 @@ struct Kept {
     seq: u64,
 }
 
+struct HighlighterTexture {
+    texture: egui::TextureHandle,
+    view: figcraft_render::View,
+    of: (u64, NodeId),
+    generation: u64,
+    coarse: bool,
+    seq: u64,
+}
+
+/// `part` put on `image` at (x, y) `at`, as [`egui::TextureHandle::set_partial`] puts it on the
+/// texture; rows that don't lie in the image are left out.
+fn put_patch(image: &mut egui::ColorImage, at: [usize; 2], part: &egui::ColorImage) {
+    let (w, [x, y]) = (image.size[0], at);
+    for (r, row) in part.pixels.chunks(part.size[0].max(1)).enumerate() {
+        let start = (y + r) * w + x;
+        if x + row.len() <= w
+            && let Some(into) = image.pixels.get_mut(start..start + row.len())
+        {
+            into.copy_from_slice(row);
+        }
+    }
+}
+
 impl CanvasState {
+    fn requested_highlighter(&self) -> Option<u64> {
+        self.submitted.as_ref().and_then(|job| job.highlighter_generation)
+    }
+
+    fn shown_highlighter(&self) -> Option<&HighlighterTexture> {
+        self.highlighter.as_ref().filter(|preview| Some(preview.generation) == self.requested_highlighter())
+    }
+
+    fn shown_texture(&self, shown: Option<(u64, NodeId)>) -> Option<(&egui::TextureHandle, &figcraft_render::View)> {
+        let shown = shown?;
+        if let Some(preview) = self.shown_highlighter().filter(|preview| preview.of == shown) {
+            return Some((&preview.texture, &preview.view));
+        }
+        (self.tex_of == Some(shown)).then(|| self.texture.as_ref().zip(self.tex_view.as_ref())).flatten()
+    }
+
+    pub(crate) fn shown_coarse(&self) -> bool {
+        self.shown_highlighter().map_or(self.tex_coarse, |preview| preview.coarse)
+    }
+
     /// When the file or page shown is no longer the one the texture is of, set the texture aside
     /// (if refined) and bring back the image kept for `shown`, if any. Images of files that are no
     /// longer open (`open` says which are) are dropped every frame, not only on a switch: a
     /// background tab can close while the file shown stays the same.
     fn switch_texture(&mut self, shown: Option<(u64, NodeId)>, open: impl Fn(u64) -> bool) {
+        if self.highlighter.as_ref().is_some_and(|preview| Some(preview.generation) != self.requested_highlighter() || Some(preview.of) != shown) {
+            self.highlighter = None;
+        }
         if shown.is_some() && self.tex_of != shown {
             let back = self.kept.iter().position(|k| Some(k.of) == shown).map(|i| self.kept.remove(i));
+            self.tex_pixels = None;
             let (texture, view, of) = (self.texture.take(), self.tex_view.take(), self.tex_of.take());
-            if let (Some(texture), Some(view), Some(of), false) = (texture, view, of, self.tex_coarse) {
+            // An image without the dragged layers isn't the page's complete one: not kept.
+            if let (Some(texture), Some(view), Some(of), false, false) = (texture, view, of, self.tex_coarse, self.tex_skipped) {
                 self.kept.insert(0, Kept { texture, view, of, seq: self.tex_seq });
             }
             self.tex_coarse = false;
+            self.sharp = None;
+            // The worker's image is of the other file or page: this texture is none of its.
+            self.tex_frame = None;
+            self.tex_skipped = false;
             if let Some(k) = back {
                 (self.texture, self.tex_view, self.tex_of, self.tex_seq) = (Some(k.texture), Some(k.view), Some(k.of), k.seq);
             }
@@ -168,6 +290,73 @@ impl CanvasState {
     /// this too: the canvas isn't shown there, and closing the last file leads to it.
     pub(crate) fn drop_closed(&mut self, open: impl Fn(u64) -> bool) {
         self.kept.retain(|k| open(k.of.0));
+    }
+
+    /// Show a finished render. A coarse preview over a refined image sets that image aside
+    /// ([`Self::sharp`]) on a texture of its own; a refined image drops it.
+    fn take_render(&mut self, ctx: &egui::Context, done: render_worker::Done, filter: egui::TextureOptions) {
+        if !done.coarse {
+            self.sharp = None;
+        } else if !self.tex_coarse
+            && let (Some(texture), Some(view)) = (self.texture.take(), self.tex_view.clone())
+        {
+            self.sharp = Some((texture, view));
+        }
+        self.take_pixels(ctx, done.image, filter);
+        self.tex_frame = (done.frame != 0 && !done.coarse).then_some(done.frame);
+        self.tex_view = Some(done.view);
+        self.tex_of = Some((done.uid, done.page));
+        self.tex_coarse = done.coarse;
+        self.tex_skipped = done.skipped;
+        self.tex_seq = done.seq;
+    }
+
+    /// The refined image to draw over the coarse preview shown, when it is sharper than that.
+    fn sharper(&self) -> Option<&(egui::TextureHandle, figcraft_render::View)> {
+        let preview = self.tex_view.as_ref().filter(|_| self.tex_coarse)?;
+        self.sharp.as_ref().filter(|(_, v)| v.scale > preview.scale)
+    }
+
+    /// Put a finished render's pixels on the texture, and on the copy kept of it
+    /// ([`Self::pixel_under`] reads that, so the colour it gives is the one shown).
+    fn take_pixels(&mut self, ctx: &egui::Context, pixels: render_worker::Pixels, filter: egui::TextureOptions) {
+        match pixels {
+            render_worker::Pixels::Whole(image) => {
+                let image = Arc::new(image);
+                match &mut self.texture {
+                    Some(t) => t.set(Arc::clone(&image), filter),
+                    None => self.texture = Some(ctx.load_texture("figcraft-canvas", Arc::clone(&image), filter)),
+                }
+                self.tex_pixels = Some(image);
+            }
+            // Patches of the image the texture holds (the worker was told which).
+            render_worker::Pixels::Patches(parts) => {
+                let Some(t) = &mut self.texture else { return };
+                for (at, part) in parts {
+                    if let Some(kept) = &mut self.tex_pixels {
+                        put_patch(Arc::make_mut(kept), at, &part);
+                    }
+                    t.set_partial(at, part, filter);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn pixel_under(&self, p: Point, of: Option<(u64, NodeId)>, page: Color32) -> Option<Color32> {
+        let (image, v) = (self.tex_pixels.as_ref()?, self.tex_view.as_ref()?);
+        if of.is_none() || self.tex_of != of {
+            return None;
+        }
+        let x = ((p.x - v.origin.0) * v.scale).floor();
+        let y = ((p.y - v.origin.1) * v.scale).floor();
+        let [w, h] = image.size;
+        if !(x >= 0.0 && y >= 0.0 && x < w as f64 && y < h as f64) {
+            return None;
+        }
+        let c = *image.pixels.get(y as usize * w + x as usize)?;
+        let under = 255 - u16::from(c.a());
+        let over = |a: u8, b: u8| (u16::from(a) + (u16::from(b) * under + 127) / 255).min(255) as u8;
+        Some(Color32::from_rgb(over(c.r(), page.r()), over(c.g(), page.g()), over(c.b(), page.b())))
     }
 }
 
@@ -206,6 +395,16 @@ impl FigApp {
         let (doc, pe, caret) = self.preedit_key()?;
         (Arc::ptr_eq(&p.key.0, &doc) && p.key.1 == pe && p.key.2 == caret).then_some(p)
     }
+
+    pub(crate) fn canvas_document(&self, ds: &figcraft_engine::DocState) -> (Arc<Document>, Option<u64>) {
+        if let Some(preedit) = self.preedit_view() {
+            (preedit.doc.clone(), None)
+        } else if let Some((doc, generation)) = self.session.highlighter_preview_doc() {
+            (doc, Some(generation))
+        } else {
+            (ds.doc.clone(), None)
+        }
+    }
 }
 
 impl FigApp {
@@ -233,8 +432,9 @@ fn pointer_event(app: &FigApp, kind: PointerKind, pos: Pos2, m: &egui::Modifiers
         sy: f64::from(pos.y),
         shift: m.shift,
         alt: m.alt,
-        // Crop mode: resizing the layer crops it, as Cmd/Ctrl-resizing does.
-        cmd: m.command || app.ui.crop.is_some(),
+        // Crop mode: resizing the layer crops it, as Cmd/Ctrl-resizing does (not while its points
+        // are being edited, where Cmd/Ctrl bends a segment).
+        cmd: m.command || (app.ui.crop.is_some() && app.session.ds().is_ok_and(|d| d.vector_edit.is_none())),
         ctrl: m.ctrl,
         zoom,
         pressure: app.canvas.pressure,
@@ -251,6 +451,14 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     let ctx = ui.ctx().clone();
     let ppp = ctx.pixels_per_point();
     let resp = ui.interact(rect, ui.scope_id().with("canvas"), Sense::click_and_drag());
+    // Tab is the focused canvas's (next layer, pick select) only while FigCraft's regions run; over
+    // a dialog, the palette or the presenter it moves the focus.
+    crate::framework::host_canvas(&ctx, resp.id, !crate::a11y::blocked(app));
+    // A press on the canvas takes the keyboard from panel fields; Tab is then its own. Real presses
+    // only: egui makes clicks of Enter and Space on a focused widget.
+    if resp.hovered() && ctx.input(|i| i.pointer.primary_pressed() || i.pointer.secondary_pressed()) {
+        resp.request_focus();
+    }
     let key_box = app.ui.key_box;
     crate::a11y::canvas(&mut app.ui.nav, &resp, || key_box.map_or_else(|| describe(&app.session), describe_box));
     if let Ok(ds) = app.session.ds_mut() {
@@ -271,7 +479,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
             // Otherwise keep the centre.
             ds.view.vw = f64::from(rect.width());
             ds.view.vh = f64::from(rect.height());
-            if first {
+            if first && ds.fit_when_sized {
                 ds.zoom_to_fit();
             }
         }
@@ -295,7 +503,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
         Some((rect, _)) => crate::drop_overlay(&ctx, rect, tr("Drop to use this image")),
         None => crate::drop_overlay(&ctx, ctx.content_rect(), label),
     }
-    crate::guides::end_released(&ctx);
+    crate::guides::end_released(app, &ctx);
     crate::live::track_pointer(app, &ctx);
     app.sync_preedit();
     // Retained rendering snaps the view outward and adds one pixel on each axis.
@@ -312,58 +520,40 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
         })
         .unwrap_or(t.canvas);
     let dots = crate::board_bar::dots(app, bg, &t);
-    request_render(app, worker, ppp, max_texture_side, dots);
+    request_render(app, worker, &ctx, ppp, max_texture_side, dots);
+    drag_sprite::drop_orphan(&mut app.canvas);
     // Every finished render is shown, even when a newer one is already on its way: renders finish
     // in order, and an edit every frame (a drag) would otherwise never show until it stopped.
     let shown = app.session.ds().map(|ds| (ds.uid, ds.page)).ok();
     let docs = &app.session.docs;
     app.canvas.switch_texture(shown, |uid| docs.iter().any(|d| d.uid == uid));
-    if let Some(done) = worker.poll()
-        && shows(&app.canvas, &done, shown)
-    {
-        if !done.coarse {
-            app.canvas.render_work = Some(done.work);
-            app.ui.render_ms = done.ms;
-        }
-        // A pixel preview render is magnified with hard pixel edges.
-        let filter = if app.session.ds().ok().and_then(|d| d.view.pixel_preview_scale()) == Some(done.view.scale) {
-            egui::TextureOptions::NEAREST
-        } else {
-            egui::TextureOptions::LINEAR
-        };
-        match &mut app.canvas.texture {
-            Some(t) => t.set(done.image, filter),
-            None => app.canvas.texture = Some(ctx.load_texture("figcraft-canvas", done.image, filter)),
-        }
-        let latency = Some(done.at.elapsed().as_secs_f64() * 1000.0);
-        if done.coarse {
-            app.canvas.preview_latency_ms = latency;
-        } else {
-            app.canvas.refine_latency_ms = latency;
-        }
-        app.canvas.tex_view = Some(done.view);
-        app.canvas.tex_of = Some((done.uid, done.page));
-        app.canvas.tex_coarse = done.coarse;
-        app.canvas.tex_seq = done.seq;
+    // The browser's worker hands over only what changed of the image the texture holds.
+    #[cfg(target_arch = "wasm32")]
+    worker.texture_holds(app.canvas.tex_frame.filter(|_| app.canvas.texture.is_some() && app.canvas.tex_of == shown && !app.canvas.tex_coarse));
+    if let Some(done) = worker.poll() {
+        accept_render(app, &ctx, done, shown);
     }
+    // The image around the view always comes whole (nothing tells its worker what is held).
     if let Some(around) = worker.surround()
+        && around.highlighter_generation.is_none()
         && shown == Some((around.uid, around.page))
+        && let render_worker::Pixels::Whole(image) = around.image
     {
         let of = (around.uid, around.page);
         match &mut app.canvas.surround {
             Some((t, view, at)) => {
-                t.set(around.image, egui::TextureOptions::LINEAR);
+                t.set(image, egui::TextureOptions::LINEAR);
                 (*view, *at) = (around.view, of);
             }
             None => {
-                let t = ctx.load_texture("figcraft-canvas-surround", around.image, egui::TextureOptions::LINEAR);
+                let t = ctx.load_texture("figcraft-canvas-surround", image, egui::TextureOptions::LINEAR);
                 app.canvas.surround = Some((t, around.view, of));
             }
         }
     }
     let painter = ui.painter_at(rect);
     crate::theme::set_canvas_page(&ctx, bg);
-    let image = if let (Some(tex), Some(v), true) = (&app.canvas.texture, &app.canvas.tex_view, shown.is_some() && app.canvas.tex_of == shown) {
+    let image = if let Some((tex, v)) = app.canvas.shown_texture(shown) {
         // Re-project the last render onto the current view.
         let tl = app.to_screen(v.origin.0, v.origin.1);
         let zoom = app.session.ds().map(|d| d.view.zoom).unwrap_or(1.0);
@@ -383,9 +573,15 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
         _ => None,
     };
     app.canvas.uncovered = background::paint(&painter, rect, bg, image.map(|(_, r)| r), surround);
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     if let Some((texture, image_rect)) = image {
-        painter.image(texture, image_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        painter.image(texture, image_rect, uv, Color32::WHITE);
+        if let Some((sharp, v)) = app.canvas.sharper() {
+            let zoom = app.session.ds().map(|d| d.view.zoom).unwrap_or(1.0);
+            painter.image(sharp.id(), presented_image_rect(app.to_screen(v.origin.0, v.origin.1), v, zoom, ppp, false), uv, Color32::WHITE);
+        }
     }
+    drag_sprite::draw(app, &painter, ppp);
     crate::dev_mode::refresh_measurements(app);
     app.session.tool.labels = overlays(app, &painter, &t);
     crate::frame_labels::rename_field(app, ui);
@@ -422,10 +618,61 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     app.canvas.cursor = None;
     if let (true, Some(at)) = (own_cursor && resp.hovered(), ctx.input(|i| i.pointer.hover_pos())) {
         let panning = app.canvas.space_pan || app.canvas.middle_pan.is_some();
-        let shown = crate::cursors::on_canvas(panning, ctx.input(|i| i.pointer.any_down()), app.canvas.zoom_tool, app.session.tool.overlay.cursor);
+        let mut shown =
+            crate::cursors::on_canvas(panning, ctx.input(|i| i.pointer.any_down()), app.canvas.zoom_tool, app.session.tool.overlay.cursor);
+        if let crate::cursors::Shown::Drawn(crate::cursors::Glyph::Dot { .. }) = shown
+            && let Some(tip) = app.session.ds().ok().and_then(|ds| app.session.ink_tip(app.to_page(at), ds.view.zoom))
+        {
+            shown = crate::cursors::ink(tip);
+        }
         shown.show(&ctx, at);
+        if shown == crate::cursors::Shown::Drawn(crate::cursors::Glyph::Eyedropper)
+            && let Some(c) = app.canvas.pixel_under(app.to_page(at), app.session.ds().ok().map(|ds| (ds.uid, ds.page)), bg)
+        {
+            crate::cursors::sampled_swatch(&ctx, at, c);
+        }
         app.canvas.cursor = Some(shown);
     }
+}
+
+fn accept_render(app: &mut FigApp, ctx: &egui::Context, done: Done, shown: Option<(u64, NodeId)>) {
+    if !shows(&app.canvas, &done, shown) {
+        return;
+    }
+    if !done.coarse {
+        app.canvas.render_work = Some(done.work);
+        app.ui.render_ms = done.ms;
+    }
+    // A pixel preview render is magnified with hard pixel edges.
+    let filter = if app.session.ds().ok().and_then(|d| d.view.pixel_preview_scale()) == Some(done.view.scale) {
+        egui::TextureOptions::NEAREST
+    } else {
+        egui::TextureOptions::LINEAR
+    };
+    let latency = Some(done.at.elapsed().as_secs_f64() * 1000.0);
+    if done.coarse {
+        app.canvas.preview_latency_ms = latency;
+    } else {
+        app.canvas.refine_latency_ms = latency;
+    }
+    if let Some(generation) = done.highlighter_generation {
+        // The worker hands a highlighter preview over whole (it has a texture of its own).
+        let crate::render_worker::Pixels::Whole(image) = done.image else { return };
+        let texture = match app.canvas.highlighter.take() {
+            Some(p) if p.generation == generation => {
+                let mut texture = p.texture;
+                texture.set(image, filter);
+                texture
+            }
+            _ => ctx.load_texture("figcraft-highlighter-preview", image, filter),
+        };
+        app.canvas.highlighter =
+            Some(HighlighterTexture { texture, view: done.view, of: (done.uid, done.page), generation, coarse: done.coarse, seq: done.seq });
+        return;
+    }
+    let (done_at, coarse) = (done.at, done.coarse);
+    app.canvas.take_render(ctx, done, filter);
+    drag_sprite::arrived(&mut app.canvas, done_at, coarse);
 }
 
 /// The image's screen rect; align native-density renders to device pixels to avoid linear filtering
@@ -494,6 +741,9 @@ mod zoom_preview_tests;
 
 #[cfg(test)]
 mod surround_tests;
+
+#[cfg(test)]
+mod sharp_preview_tests;
 
 #[cfg(test)]
 mod tab_switch_tests;

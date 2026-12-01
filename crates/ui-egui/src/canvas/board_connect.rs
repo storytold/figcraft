@@ -1,19 +1,24 @@
 //! Boards: a "+" beside each side of the one selected sticky or shape (#1597). Hovering one shows
 //! where the next one goes; clicking it makes the next of the same kind there, joined by a
 //! connector, and starts typing in it (`board.addConnected`). Dragging one carries the preview
-//! ("drag the preview to any location on your board", #1919): let go on empty board and the next
-//! one is made there, joined by a connector leaving by the handle's side; let go on another sticky
-//! or shape (inside a section too) and a connector joins the two; let go off the canvas or over the
-//! toolbar, nothing. The bar above the selection stays away while a "+" is dragged, as for any drag.
+//! ("drag the preview to any location on your board", #1919): let go on empty board and a picker
+//! of the kinds opens there, the dragged-from one's own kind first with the keyboard on it; the one chosen is
+//! made there, joined by a connector leaving by the handle's side (Escape or a click elsewhere
+//! makes nothing); let go on another sticky or shape (inside a section too) and a connector joins
+//! the two; let go off the canvas or over the toolbar, nothing. The bar above the selection stays
+//! away while a "+" is dragged or its picker is open, as for any drag.
 
-use egui::{Area, Color32, CornerRadius, Id, LayerId, Order, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, pos2, vec2};
-use figcraft_doc::{BoardItem, NodeId};
+use egui::{Area, Color32, CornerRadius, Id, Key, LayerId, Modifiers, Order, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, pos2, vec2};
+use figcraft_doc::{BoardItem, BoardShape, NodeId};
 use figcraft_engine::ToolId;
 use figcraft_engine::board::{STICKY, connected_place, sticky_or_shape_at};
 use serde_json::json;
 
 use crate::FigApp;
+use crate::a11y;
+use crate::board_bar::{Mark, paint_choice};
 use crate::i18n::tr;
+use crate::icons::Icon;
 use crate::theme::Tokens;
 
 /// How far each "+" sits outside the object, from its edge to its centre (screen points): clear
@@ -31,6 +36,39 @@ struct Drag {
 
 fn drag_id() -> Id {
     Id::unique("board_connect_drag")
+}
+
+/// A "+" let go on empty board: the picker of the next one's kind, open at `at` (a point of the
+/// page) until one is chosen. `hot`: the choice the keyboard is on (Enter takes it), the first at
+/// the start.
+#[derive(Clone)]
+struct Pick {
+    from: NodeId,
+    side: &'static str,
+    at: (f64, f64),
+    hot: usize,
+}
+
+/// The picker's area (and its key in egui's data while open).
+pub(crate) fn pick_id() -> Id {
+    Id::unique("board_connect_pick")
+}
+
+/// The picker's cells: their size, the room round them and between them, and how many in a row.
+const CELL: f32 = 28.0;
+const PICK_PAD: f32 = 6.0;
+const PICK_GAP: f32 = 2.0;
+const PICK_COLUMNS: usize = 6;
+
+/// Cell `i` of the picker whose box is `area`.
+pub(crate) fn pick_cell(area: Rect, i: usize) -> Rect {
+    let (col, row) = ((i % PICK_COLUMNS) as f32, (i / PICK_COLUMNS) as f32);
+    Rect::from_min_size(area.min + vec2(PICK_PAD + col * (CELL + PICK_GAP), PICK_PAD + row * (CELL + PICK_GAP)), vec2(CELL, CELL))
+}
+
+/// What the picker offers after a sticky (`None`) or a shape: its own kind first, then the shapes.
+pub(crate) fn kinds(own: Option<BoardShape>) -> Vec<Option<BoardShape>> {
+    std::iter::once(own).chain(BoardShape::ALL.into_iter().filter(|b| Some(*b) != own).map(Some)).collect()
 }
 
 /// The sticky or shape the handles are for: its id, its box on the page and the next one's size.
@@ -56,10 +94,14 @@ pub(crate) fn shown(app: &FigApp) -> bool {
     target(app).is_some()
 }
 
-/// A "+" is being dragged: the bar above the selection stays away meanwhile, as for any drag, so
-/// nothing is made behind it.
+/// A "+" is being dragged or its picker is open: the bar above the selection stays away
+/// meanwhile, as for any drag, so nothing is made behind it.
 pub(crate) fn dragging(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<Drag>(drag_id())).is_some()
+    ctx.data(|d| d.get_temp::<Drag>(drag_id()).is_some() || d.get_temp::<Pick>(pick_id()).is_some())
+}
+
+fn end_pick(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<Pick>(pick_id()));
 }
 
 /// The centre of the "+" for `side` of the object's screen box `r`.
@@ -95,10 +137,11 @@ fn connector_side(side: &str) -> &'static str {
 pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     let drag: Option<Drag> = ctx.data(|d| d.get_temp(drag_id()));
     let Some((id, b, next)) = target(app) else {
-        // The selection or the tool changed under a drag: it is over.
+        // The selection or the tool changed under a drag or the picker: it is over.
         if drag.is_some() {
             ctx.data_mut(|d| d.remove::<Drag>(drag_id()));
         }
+        end_pick(ctx);
         return;
     };
     let r = Rect::from_two_pos(app.to_screen(b.x0, b.y0), app.to_screen(b.x1, b.y1));
@@ -152,6 +195,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     if let Some(side) = started {
         ctx.data_mut(|d| d.insert_temp(drag_id(), Drag { from: id, side }));
     }
+    pick(app, ctx, id, (b, next), &t);
     // A drag carries the preview: the next one centred on the pointer, or the object under it,
     // which the connector joins instead.
     let Some(Drag { from, side }) = drag else { return };
@@ -179,13 +223,101 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             }
             None => {
                 let q = app.to_page(pointer);
-                app.run("board.addConnected", json!({"id": from, "side": side, "at": [q.x, q.y], "edit": true}));
+                ctx.data_mut(|d| d.insert_temp(pick_id(), Pick { from, side, at: (q.x, q.y), hot: 0 }));
             }
         }
     } else if !ctx.input(|i| i.pointer.any_down()) {
         // The button came up without the handle hearing of it (the pointer left the window).
         ctx.data_mut(|d| d.remove::<Drag>(drag_id()));
     }
+}
+
+/// The picker, while open for `id` (whose box on the page is `b`, the next one `next` big): the
+/// next one's box at the drop point with the connector's line to it, and beside it a cell for each
+/// kind. A cell chosen makes that one there and starts typing in it; Escape or a press elsewhere
+/// closes it, making nothing. The keyboard is the picker's while it is open: the arrows move
+/// through the kinds, Enter or Space takes the one it is on.
+fn pick(app: &mut FigApp, ctx: &egui::Context, id: NodeId, (b, next): (figcraft_geom::Rect, (f64, f64)), t: &Tokens) {
+    let Some(Pick { from, side, at, hot }) = ctx.data(|d| d.get_temp::<Pick>(pick_id())) else { return };
+    if from != id || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        end_pick(ctx);
+        return;
+    }
+    let own = match app.session.doc().ok().and_then(|d| d.node(from)).and_then(|n| n.board.as_ref()) {
+        Some(BoardItem::Shape { shape }) => Some(*shape),
+        _ => None,
+    };
+    let centre = app.to_screen(at.0, at.1);
+    drag_preview(app, ctx, (b, next, side), centre, None);
+    let kinds = kinds(own);
+    let (moved, taken) = pick_keys(ctx, hot, kinds.len());
+    let mut chosen = taken.and_then(|i| kinds.get(i).copied());
+    let ghost = Rect::from_center_size(centre, app.to_screen(next.0, next.1) - app.to_screen(0.0, 0.0));
+    let rows = kinds.len().div_ceil(PICK_COLUMNS) as f32;
+    let size = vec2(PICK_COLUMNS as f32 * (CELL + PICK_GAP) - PICK_GAP, rows * (CELL + PICK_GAP) - PICK_GAP) + vec2(2.0, 2.0) * PICK_PAD;
+    let canvas = app.canvas.rect;
+    // Right of the next one's box, or left of it when the canvas ends first.
+    let right = ghost.max.x + 8.0;
+    let x = if right + size.x <= canvas.max.x - 8.0 { right } else { ghost.min.x - 8.0 - size.x };
+    let x = x.min(canvas.max.x - size.x - 8.0).max(canvas.min.x + 8.0);
+    let y = ghost.min.y.min(canvas.max.y - size.y - 8.0).max(canvas.min.y + 8.0);
+    let area = Area::new(pick_id()).fixed_pos(pos2(x, y)).order(Order::Foreground).show(ctx, |ui| {
+        // A click between the cells stays in the picker.
+        let (rect, _) = ui.allocate_exact_size(size, Sense::click());
+        a11y::container(ui, egui::accesskit::Role::Menu, tr("Add a connected shape"));
+        ui.painter().rect_filled(rect, CornerRadius::same(8), t.menu);
+        ui.painter().rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, t.border), StrokeKind::Inside);
+        for (i, kind) in kinds.iter().enumerate() {
+            let r = pick_cell(rect, i);
+            let (label, mark) = match kind {
+                Some(b) => (tr(b.label()), Mark::Shape(*b)),
+                None => (tr(ToolId::Sticky.label()), Mark::Icon(Icon::Board)),
+            };
+            let cell = ui.interact(r, Id::unique(("board_connect_pick", i)), Sense::click()).on_hover_text(label);
+            a11y::menu_item(&cell, label, "", None);
+            a11y::own_focus(&cell);
+            if i == moved && moved != hot {
+                cell.request_focus();
+            }
+            let lit = cell.hovered() || i == moved;
+            if lit {
+                ui.painter().rect_filled(r, CornerRadius::same(5), t.menu_hover);
+            }
+            paint_choice(ui.painter(), r.shrink(6.0), &mark, if lit { t.menu_text } else { t.icon });
+            if cell.clicked() {
+                chosen = Some(*kind);
+            }
+        }
+        rect
+    });
+    let pressed_off = ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !area.inner.contains(p)));
+    if let Some(kind) = chosen {
+        end_pick(ctx);
+        let shape = kind.map_or("sticky", BoardShape::id);
+        app.run("board.addConnected", json!({"id": from, "side": side, "at": [at.0, at.1], "shape": shape, "edit": true}));
+    } else if pressed_off {
+        end_pick(ctx);
+    } else if moved != hot {
+        ctx.data_mut(|d| d.insert_temp(pick_id(), Pick { from, side, at, hot: moved }));
+    }
+}
+
+/// The picker's keys this frame, taken from the canvas and the shortcuts: where the arrows move
+/// the choice from `hot` among `count` (a row is [`PICK_COLUMNS`]), and the choice Enter or Space
+/// takes.
+fn pick_keys(ctx: &egui::Context, hot: usize, count: usize) -> (usize, Option<usize>) {
+    ctx.input_mut(|i| {
+        let mut at = hot as isize;
+        let row = PICK_COLUMNS as isize;
+        for (key, step) in [(Key::ArrowLeft, -1), (Key::ArrowRight, 1), (Key::ArrowUp, -row), (Key::ArrowDown, row)] {
+            while i.consume_key(Modifiers::NONE, key) {
+                at = (at + step).clamp(0, count as isize - 1);
+            }
+        }
+        let at = at.max(0) as usize;
+        let take = i.consume_key(Modifiers::NONE, Key::Enter) | i.consume_key(Modifiers::NONE, Key::Space);
+        (at, take.then_some(at))
+    })
 }
 
 /// The sticky or shape under the screen point `p` on the canvas (inside a section or frame too),

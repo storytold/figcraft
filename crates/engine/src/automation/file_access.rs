@@ -40,6 +40,7 @@ pub enum Access {
 pub struct Roots {
     read: Vec<PathBuf>,
     write: Vec<PathBuf>,
+    allowed_servers: Vec<String>,
 }
 
 impl Roots {
@@ -55,7 +56,18 @@ impl Roots {
                 })
                 .collect::<std::result::Result<Vec<_>, String>>()
         };
-        Ok(Self { read: resolve("--automation-read-root", read)?, write: resolve("--automation-write-root", write)? })
+        Ok(Self { read: resolve("--automation-read-root", read)?, write: resolve("--automation-write-root", write)?, allowed_servers: Vec::new() })
+    }
+
+    /// Also allow headless collaboration joins to explicitly approved servers.
+    pub fn with_allowed_servers(mut self, servers: Vec<String>) -> Self {
+        self.allowed_servers = servers;
+        self
+    }
+
+    /// Servers an automation session may join through its collaboration link.
+    pub fn allowed_servers(&self) -> &[String] {
+        &self.allowed_servers
     }
 
     /// The resolved path to use for `access` to `path`, or why it is refused.
@@ -91,7 +103,11 @@ impl Roots {
     /// The folders as JSON, resolved: `{read: [every folder that may be read], write: [the write roots]}`.
     pub fn to_json(&self) -> serde_json::Value {
         let list = |v: &[PathBuf]| v.iter().map(|p| shown(p)).collect::<Vec<_>>();
-        serde_json::json!({"read": list(&[self.read.as_slice(), self.write.as_slice()].concat()), "write": list(&self.write)})
+        serde_json::json!({
+            "read": list(&[self.read.as_slice(), self.write.as_slice()].concat()),
+            "write": list(&self.write),
+            "allowedServers": self.allowed_servers
+        })
     }
 }
 
@@ -449,8 +465,7 @@ pub fn network_refused() -> Option<String> {
 }
 
 /// What a confined command that would reach the network says.
-pub const NETWORK_REFUSED: &str =
-    "automation roots are set: commands don't reach the network (publishing, live sessions, team libraries and plugin directories are off)";
+pub const NETWORK_REFUSED: &str = "automation roots are set: commands don't reach the network (publishing, live sessions, team libraries, plugin directories and link previews are off)";
 
 /// The path to use for `access` to `path`: resolved when confined, else as given.
 pub fn allow(path: impl AsRef<Path>, access: Access) -> Result<PathBuf> {
@@ -549,6 +564,66 @@ pub fn read_dir(path: impl AsRef<Path>) -> Result<Vec<PathBuf>> {
     let path = path.as_ref();
     let dir = allow(path, Access::Read)?;
     Ok(std::fs::read_dir(&dir).map_err(io(path))?.flatten().map(|e| e.path()).collect())
+}
+
+/// Open a regular file at `path` for reading after checking automation roots and size cap `max`,
+/// returning the resolved path, open file handle, and byte length (#1114, #1313).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_capped(path: impl AsRef<Path>, max: u64) -> Result<(PathBuf, std::fs::File, u64)> {
+    let path = path.as_ref();
+    let p = allow(path, Access::Read)?;
+    let refuse = |why: String| EngineError::Other(format!("{}: {why}", path.display()));
+    let meta = std::fs::metadata(&p).map_err(io(path))?;
+    if meta.is_dir() {
+        return Err(refuse("is a folder, not a file".into()));
+    }
+    if !meta.is_file() {
+        return Err(refuse("isn't a regular file (a device or a pipe?), so it isn't read".into()));
+    }
+    if meta.len() > max {
+        return Err(refuse(format!("is {}, more than the {} allowed here", size(meta.len()), size(max))));
+    }
+    let f = std::fs::File::open(&p).map_err(io(path))?;
+    let meta = f.metadata().map_err(io(path))?;
+    if !meta.is_file() {
+        return Err(refuse("isn't a regular file (a device or a pipe?), so it isn't read".into()));
+    }
+    if meta.len() > max {
+        return Err(refuse(format!("is {}, more than the {} allowed here", size(meta.len()), size(max))));
+    }
+    Ok((p, f, meta.len()))
+}
+
+/// If `path` is a native `.figcraft` ZIP archive on disk, open it directly through the seekable
+/// lazy-image reader without copying the whole file into memory (#1313). Returns `Ok(None)` if
+/// the file is not a native `.figcraft` ZIP (e.g. bare JSON, `.fig`, `.sketch`), leaving the
+/// caller to fall back to the byte-buffer loader.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_native_file(path: impl AsRef<Path>, max: u64) -> Result<Option<figcraft_format::Loaded>> {
+    let (resolved, mut file, len) = open_capped(path, max)?;
+    if !figcraft_format::is_native_archive_file(&mut file).map_err(|e| EngineError::Other(e.to_string()))? {
+        return Ok(None);
+    }
+    figcraft_format::load_file_from(&resolved, file, len, figcraft_format::DEFAULT_ENCODED_CACHE_BYTES)
+        .map(Some)
+        .map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// Stream a `.figcraft` archive with history and branches directly to `path` through a sibling
+/// staging file and atomic rename, enforcing automation write roots (#1313). Returns bytes written.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_native_file(
+    path: impl AsRef<Path>,
+    doc: &figcraft_doc::Document,
+    thumbnail_png: Option<&[u8]>,
+    versions: &[figcraft_format::Version],
+    branches: &[figcraft_format::Branch],
+    extra_stores: &[Arc<dyn figcraft_doc::ImageLoader>],
+) -> Result<u64> {
+    let path = path.as_ref();
+    let dest = allow(path, Access::Write)?;
+    figcraft_format::save_file_with_history(doc, &dest, thumbnail_png, versions, branches, extra_stores)
+        .map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// Write `bytes` to `path` through a uniquely named staging file and one atomic rename (see

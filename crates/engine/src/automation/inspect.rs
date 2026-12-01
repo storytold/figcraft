@@ -1,6 +1,8 @@
 //! Document inspection as JSON, so agents can verify their work without screenshots.
 
-use figcraft_doc::{Document, Node, NodeId, NodeKind, StrokeJoin, TextData, TextDecoration};
+use figcraft_doc::{
+    Document, Node, NodeId, NodeKind, StrokeCap, StrokeJoin, TextAlignV, TextCase, TextData, TextDecoration, TextPosition, TextStyle,
+};
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -26,7 +28,9 @@ pub const NODE_KEYS: &[&str] = &[
     "componentPropertyDefinitions",
     "constraints",
     "cornerRadius",
+    "cornerStyle",
     "cornerSmoothing",
+    "dashCap",
     "dashes",
     "description",
     "devChanged",
@@ -34,12 +38,16 @@ pub const NODE_KEYS: &[&str] = &[
     "devResources",
     "devStatus",
     "effects",
+    "endCap",
     "exports",
+    "exposedInstance",
+    "features",
     "fills",
     "flows",
     "fontFamily",
     "fontSize",
     "fontStyle",
+    "fontWeight",
     "fontVariations",
     "gridCell",
     "grids",
@@ -76,13 +84,17 @@ pub const NODE_KEYS: &[&str] = &[
     "opacity",
     "operandOperation",
     "overrides",
+    "paragraphIndent",
+    "paragraphSpacing",
     "pluginData",
     "pointCount",
+    "propertyReferences",
     "rotation",
     "sectionContentsHidden",
     "segments",
     "sizing",
     "slot",
+    "startCap",
     "strokeAlign",
     "strokeJoin",
     "strokeSides",
@@ -91,7 +103,9 @@ pub const NODE_KEYS: &[&str] = &[
     "styledRuns",
     "styles",
     "textAlign",
+    "textAlignVertical",
     "textAutoResize",
+    "textCase",
     "textDecoration",
     "textDecorationColor",
     "textDecorationOffset",
@@ -100,8 +114,11 @@ pub const NODE_KEYS: &[&str] = &[
     "textDecorationThickness",
     "textDirection",
     "textPath",
+    "textPosition",
+    "textStyleChanges",
     "textStyleRanges",
     "type",
+    "variableModes",
     "vertices",
     "visible",
     "width",
@@ -193,7 +210,16 @@ fn node_json_in(doc: &Document, id: NodeId, depth: usize, options: &InspectOptio
         insert_prop(o, options, "pluginData", || json!(n.plugin_data));
     }
     match &n.kind {
-        NodeKind::Text(t) => text_props(t, o, options),
+        NodeKind::Text(t) => {
+            text_props(t, o, options);
+            // What linked chars set unlike their text styles (their local changes), by field.
+            if options.includes("textStyleChanges") {
+                let changes = crate::style_vars::text_style_changes(doc, n.id, t.spans().into_iter().map(|(_, _, s)| s));
+                if !changes.is_empty() {
+                    o.insert("textStyleChanges".into(), json!(changes));
+                }
+            }
+        }
         _ => kind_props(doc, n, o, options),
     }
     if !n.children.is_empty() {
@@ -263,6 +289,11 @@ fn paint_props(n: &Node, o: &mut serde_json::Map<String, Value>, options: &Inspe
         if !n.stroke.dashes.is_empty() {
             insert_prop(o, options, "dashes", || json!(n.stroke.dashes));
         }
+        for (k, cap) in [("startCap", n.stroke.cap_start), ("endCap", n.stroke.cap_end)] {
+            if cap != StrokeCap::None {
+                insert_prop(o, options, k, || json!(cap));
+            }
+        }
         if let Some(cap) = n.stroke.dash_cap {
             insert_prop(o, options, "dashCap", || json!(cap));
         }
@@ -283,6 +314,9 @@ fn paint_props(n: &Node, o: &mut serde_json::Map<String, Value>, options: &Inspe
     }
     if !n.effects.is_empty() {
         insert_prop(o, options, "effects", || camel(serde_json::to_value(&n.effects).unwrap_or(Value::Null)));
+    }
+    if n.kind.has_independent_corners() && (!n.corners.style.is_round() || options.explicit("cornerStyle")) {
+        insert_prop(o, options, "cornerStyle", || json!(n.corners.style));
     }
     if n.corners.radii.iter().any(|r| *r > 0.0) {
         insert_prop(o, options, "cornerRadius", || match n.corners.uniform() {
@@ -383,6 +417,15 @@ fn dev_props(doc: &Document, n: &Node, o: &mut serde_json::Map<String, Value>, o
     if !n.bound.is_empty() {
         insert_prop(o, options, "boundVariables", || json!(n.bound));
     }
+    if !n.var_modes.is_empty() {
+        insert_prop(o, options, "variableModes", || json!(n.var_modes));
+    }
+    if !n.prop_refs.is_empty() {
+        insert_prop(o, options, "propertyReferences", || json!(n.prop_refs));
+    }
+    if n.exposed {
+        insert_prop(o, options, "exposedInstance", || json!(true));
+    }
     if !n.overrides.is_empty() {
         insert_prop(o, options, "overrides", || json!(n.overrides));
     }
@@ -410,6 +453,7 @@ fn text_props(t: &TextData, o: &mut serde_json::Map<String, Value>, options: &In
     });
     insert_prop(o, options, "fontFamily", || json!(t.style.font_family));
     insert_prop(o, options, "fontStyle", || json!(t.style.font_style));
+    insert_prop(o, options, "fontWeight", || json!(t.style.weight()));
     insert_prop(o, options, "fontSize", || json!(t.style.font_size));
     if !t.style.variations.is_empty() {
         insert_prop(o, options, "fontVariations", || json!(t.style.variations));
@@ -417,7 +461,19 @@ fn text_props(t: &TextData, o: &mut serde_json::Map<String, Value>, options: &In
     insert_prop(o, options, "lineHeight", || json!(t.style.line_height.label()));
     insert_prop(o, options, "letterSpacing", || json!(t.style.letter_spacing.label()));
     insert_prop(o, options, "textAlign", || json!(t.align_h));
+    if t.align_v != TextAlignV::default() {
+        insert_prop(o, options, "textAlignVertical", || json!(t.align_v));
+    }
     insert_prop(o, options, "textAutoResize", || json!(t.auto_resize));
+    case_props(&t.style, o, options);
+    for (k, v) in [("paragraphSpacing", t.paragraph_spacing), ("paragraphIndent", t.paragraph_indent)] {
+        if v != 0.0 {
+            insert_prop(o, options, k, || json!(v));
+        }
+    }
+    if !t.features.is_empty() {
+        insert_prop(o, options, "features", || json!(t.features));
+    }
     if t.max_lines > 0 {
         insert_prop(o, options, "maxLines", || json!(t.max_lines));
     }
@@ -485,6 +541,16 @@ fn text_props(t: &TextData, o: &mut serde_json::Map<String, Value>, options: &In
         if !linked.is_empty() {
             insert_prop(o, options, "textStyleRanges", || Value::Array(linked));
         }
+    }
+}
+
+/// The base style's case and position, when not the defaults.
+fn case_props(s: &TextStyle, o: &mut serde_json::Map<String, Value>, options: &InspectOptions) {
+    if s.case != TextCase::default() {
+        insert_prop(o, options, "textCase", || json!(s.case));
+    }
+    if s.position != TextPosition::None {
+        insert_prop(o, options, "textPosition", || json!(s.position));
     }
 }
 
