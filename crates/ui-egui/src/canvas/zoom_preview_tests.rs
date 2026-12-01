@@ -447,7 +447,7 @@ fn a_highlighter_render_delivered_after_escape_cannot_enter_the_page_cache() {
         }
         w.poll().expect("a finished render in the queue")
     };
-    let submit = |app: &mut crate::FigApp, w: &mut Worker| super::request_render(app, w, &ctx, 1.0, 256, None);
+    let submit = |app: &mut crate::FigApp, w: &mut Worker| super::request_render(app, w, &ctx, 1.0, 256, None, None);
     submit(&mut app, &mut worker);
     let clean = queued(&mut worker);
     let clean_seq = clean.seq;
