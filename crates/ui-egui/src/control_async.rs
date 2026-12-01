@@ -12,7 +12,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use base64::Engine as _;
 use egui::Context;
 use figcraft_doc::{ExportFormat, ExportSize, NodeId};
-use figcraft_engine::cmd::file::{CompletedNativeSave, PreparedNativeSave, export_bytes};
+use figcraft_engine::cmd::file::{CompletedNativeSave, PreparedNativeSave, export_bytes, export_ids};
 use serde_json::{Value, json};
 
 use crate::control::{ControlReply, ControlRequest, in_document};
@@ -29,14 +29,15 @@ pub(crate) struct AsyncControl {
     tx: Sender<DoneSave>,
     rx: Receiver<DoneSave>,
     in_flight: usize,
-    /// Save was chosen again while a save was being written: save once that one is committed.
-    save_again: bool,
+    /// The tabs Save was chosen in while a save was being written: each is saved in turn once
+    /// that one is committed, whichever tab is in front by then.
+    save_again: Vec<u64>,
 }
 
 impl Default for AsyncControl {
     fn default() -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
-        Self { tx, rx, in_flight: 0, save_again: false }
+        Self { tx, rx, in_flight: 0, save_again: Vec::new() }
     }
 }
 
@@ -80,8 +81,14 @@ fn finish(app: &mut FigApp, done: DoneSave) {
         }
         DoneSave::Ui(Err(err)) => app.show_error(err),
     }
-    if !app.async_control.has_in_flight() && std::mem::take(&mut app.async_control.save_again) {
+    while !app.async_control.has_in_flight() && !app.async_control.save_again.is_empty() {
+        let uid = app.async_control.save_again.remove(0);
+        let Some(i) = app.session.docs.iter().position(|d| d.uid == uid) else { continue };
+        let front = std::mem::replace(&mut app.session.active, i);
         app.save_in_background();
+        if front < app.session.docs.len() {
+            app.session.active = front;
+        }
     }
 }
 
@@ -105,7 +112,11 @@ fn write(prepared: PreparedNativeSave, roots: Option<&Arc<figcraft_engine::file_
 /// Save As dialog.
 pub(crate) fn spawn_ui_save(app: &mut FigApp) -> bool {
     if app.async_control.has_in_flight() {
-        app.async_control.save_again = true;
+        if let Ok(uid) = app.session.ds().map(|d| d.uid)
+            && !app.async_control.save_again.contains(&uid)
+        {
+            app.async_control.save_again.push(uid);
+        }
         return true;
     }
     // The worker writes under the roots this frame runs in (a shortcut an agent sent keeps its own).
@@ -154,21 +165,14 @@ pub(crate) fn try_dispatch(app: &mut FigApp, ctx: &Context, r: ControlRequest) -
 fn dispatch_render(app: &mut FigApp, ctx: &Context, r: ControlRequest) {
     let scale = r.params.get("scale").and_then(Value::as_f64).unwrap_or(1.0).clamp(0.01, ExportSize::MAX_SCALE);
     let path = r.params.get("path").and_then(Value::as_str).map(str::to_owned);
-    let requested_ids: Vec<NodeId> =
+    // The layers `file.export` picks (the ids given, else the selection, else the page), as the
+    // window's own `ui.render` asked it for them.
+    let ids: Vec<NodeId> =
         r.params.get("ids").and_then(Value::as_array).map(|a| a.iter().filter_map(figcraft_engine::params::id_of).collect()).unwrap_or_default();
-
+    let targets = if ids.is_empty() { json!({}) } else { json!({"ids": ids}) };
     let snapshot = in_document(app, &r.params, |s| {
-        let ds = s.ds().map_err(|e| e.to_string())?;
-        let doc = Arc::clone(&ds.doc);
-        let ids = if requested_ids.is_empty() {
-            doc.get(ds.page).map_err(|e| e.to_string())?.children.clone()
-        } else {
-            for &id in &requested_ids {
-                let _ = doc.get(id).map_err(|e| e.to_string())?;
-            }
-            requested_ids
-        };
-        Ok((doc, ids))
+        let ids = export_ids(s, &targets).map_err(|e| e.to_string())?;
+        Ok((Arc::clone(&s.ds().map_err(|e| e.to_string())?.doc), ids))
     });
 
     let (doc, ids) = match snapshot {

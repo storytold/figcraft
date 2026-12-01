@@ -67,6 +67,8 @@ mod cjk_ui_size_tests;
 #[cfg(test)]
 mod code_connect_panel_tests;
 #[cfg(test)]
+mod control_async_tests;
+#[cfg(test)]
 mod emoji_font_tests;
 #[cfg(test)]
 mod eraser_bar_tests;
