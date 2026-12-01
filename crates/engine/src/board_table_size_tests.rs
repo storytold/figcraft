@@ -138,6 +138,26 @@ fn colours_go_on_the_table_or_the_cell_picked_in_it() {
 }
 
 #[test]
+fn selecting_away_and_back_forgets_the_picked_cell() {
+    let (mut s, t, made) = table();
+    let y = row_height(&s, t, 0) + 10.0;
+    let text = made["cells"][0][0].clone();
+    // Through a command (the layers panel uses it) and through the session directly.
+    for away in [true, false] {
+        click(&mut s, Point::new(250.0, y));
+        assert!(active_cell(&s).is_some());
+        if away {
+            s.execute("select.set", &json!({"ids": [text]})).unwrap();
+            s.execute("select.set", &json!({"ids": [t]})).unwrap();
+        } else {
+            s.set_selection(vec![NodeId(text.as_u64().unwrap())]);
+            s.set_selection(vec![t]);
+        }
+        assert_eq!((s.selection().to_vec(), active_cell(&s)), (vec![t], None));
+    }
+}
+
+#[test]
 fn a_selected_table_still_drags_and_a_drag_picks_no_cell() {
     let (mut s, t, _) = table();
     drag(&mut s, Point::new(250.0, 60.0), Point::new(300.0, 160.0));
