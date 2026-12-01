@@ -50,8 +50,10 @@ pub struct Recovery {
     /// What was copied of each document, and the write in flight.
     written: HashMap<u64, Copy>,
     /// Cancelled in-flight writes whose cleanup runs on a tiny helper thread so the UI thread never
-    /// blocks on `join()`. Reaped non-blockingly in `tick()` and joined on `finish()`.
-    stale: Vec<JoinHandle<()>>,
+    /// blocks on `join()`, by document. Reaped non-blockingly in `tick()` and joined on `finish()`.
+    /// Invariant: no new write for a document starts while its cleanup is pending, since the
+    /// cleanup removes the same `{uid}.figcraft` and `{uid}.online` the new write would create.
+    stale: Vec<(u64, JoinHandle<()>)>,
     /// When (UI clock) the next copies are due.
     next: f64,
     /// Copies of online files from earlier runs, kept until their outcome is known.
@@ -186,8 +188,8 @@ impl Recovery {
     fn reap_stale(&mut self) {
         let mut i = 0;
         while i < self.stale.len() {
-            if self.stale[i].is_finished() {
-                let h = self.stale.swap_remove(i);
+            if self.stale[i].1.is_finished() {
+                let (_, h) = self.stale.swap_remove(i);
                 let _ = h.join();
             } else {
                 i += 1;
@@ -195,7 +197,22 @@ impl Recovery {
         }
     }
 
-    fn cancel_in_flight(stale: &mut Vec<JoinHandle<()>>, mut w: Copy, path: PathBuf, note: PathBuf, wait: bool) {
+    /// Whether document `uid` still has a cancelled write being cleaned up; `wait`: wait for it
+    /// instead (an emergency save must copy the newest revision).
+    fn cleaning(&mut self, uid: u64, wait: bool) -> bool {
+        self.reap_stale();
+        if !wait {
+            return self.stale.iter().any(|(u, _)| *u == uid);
+        }
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.stale).into_iter().partition(|(u, _)| *u == uid);
+        self.stale = rest;
+        mine.into_iter().for_each(|(_, h)| {
+            let _ = h.join();
+        });
+        false
+    }
+
+    fn cancel_in_flight(stale: &mut Vec<(u64, JoinHandle<()>)>, uid: u64, mut w: Copy, path: PathBuf, note: PathBuf, wait: bool) {
         if wait {
             w.join();
             let _ = std::fs::remove_file(&path);
@@ -213,7 +230,7 @@ impl Recovery {
                 let _ = std::fs::remove_file(&path);
                 let _ = std::fs::remove_file(&note);
             }) {
-                stale.push(cleanup);
+                stale.push((uid, cleanup));
             }
         } else {
             let _ = std::fs::remove_file(&path);
@@ -228,8 +245,13 @@ impl Recovery {
             let note = path.with_extension(ONLINE);
             if !needs_copy(s, d) {
                 if let Some(w) = self.written.remove(&d.uid) {
-                    Self::cancel_in_flight(&mut self.stale, w, path, note, wait);
+                    Self::cancel_in_flight(&mut self.stale, d.uid, w, path, note, wait);
                 }
+                continue;
+            }
+            // A cancelled write of this document is still being cleaned up: its cleanup would
+            // remove the new copy. Copy it at the next turn instead.
+            if self.cleaning(d.uid, wait) {
                 continue;
             }
             let entry = self.written.entry(d.uid).or_default();
@@ -296,7 +318,7 @@ impl Recovery {
             if let Some(w) = self.written.remove(&uid) {
                 let path = self.dir.join(format!("{uid}.figcraft"));
                 let note = self.dir.join(format!("{uid}.{ONLINE}"));
-                Self::cancel_in_flight(&mut self.stale, w, path, note, wait);
+                Self::cancel_in_flight(&mut self.stale, uid, w, path, note, wait);
             }
         }
     }
@@ -329,7 +351,7 @@ impl Recovery {
             cancel.store(true, Ordering::Release);
             let _ = h.join();
         }
-        for h in stale {
+        for (_, h) in stale {
             let _ = h.join();
         }
         drop(_lock);

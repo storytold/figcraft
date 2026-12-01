@@ -323,6 +323,27 @@ fn saving_or_closing_waits_for_a_slow_write_so_the_copy_does_not_come_back() {
 }
 
 #[test]
+fn an_edit_after_a_cancelled_write_is_not_removed_by_its_cleanup() {
+    let root = root("slow-replace");
+    let mut s = edited();
+    let mut r = Recovery::start(&root).unwrap();
+    let dir = std::fs::read_dir(&root).unwrap().flatten().next().unwrap().path();
+    let uid = s.docs[0].uid;
+    let copy = dir.join(format!("{uid}.figcraft"));
+    r.hold(uid, 1, slow_write(copy.clone()));
+    // Saved while the write runs: it is cancelled and cleaned up off the UI thread.
+    s.ds_mut().unwrap().mark_saved();
+    r.write(&s, false);
+    // Edited again before that cleanup ends: the new copy must outlive it.
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 4, "height": 4})).unwrap();
+    r.write(&s, false);
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    r.write(&s, true);
+    assert!(std::fs::read(&copy).is_ok_and(|b| b != b"stale"), "the edit has a copy once the cleanup ended");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn an_emergency_save_waits_for_the_write_in_flight_and_copies_the_newest_revision() {
     let root = root("slow-emergency");
     let s = edited();
