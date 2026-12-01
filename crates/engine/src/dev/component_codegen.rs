@@ -131,8 +131,12 @@ pub fn code(doc: &Document, id: NodeId, lang: CodeLang) -> String {
             match def.strip_prefix(FLUTTER_IMPORT) {
                 // Dart's imports and C#'s usings come before the code that uses them.
                 Some(rest) if lang == CodeLang::Flutter => format!("{FLUTTER_IMPORT}{call}\n{rest}"),
-                _ if lang == CodeLang::Uno && def.starts_with("using ") => {
-                    let (usings, rest) = def.split_at(def.find("\n\n").map_or(0, |i| i + 2));
+                // No statement may come before a file-scoped namespace, so the call is a comment
+                // after the usings.
+                _ if lang == CodeLang::Uno => {
+                    let at = if def.starts_with("using ") { def.find("\n\n").map_or(0, |i| i + 2) } else { 0 };
+                    let (usings, rest) = def.split_at(at);
+                    let call: String = call.lines().map(|l| format!("// {l}\n")).collect();
                     format!("{usings}{call}\n{rest}")
                 }
                 _ => format!("{call}\n{def}"),

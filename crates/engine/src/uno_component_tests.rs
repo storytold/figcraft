@@ -45,10 +45,12 @@ fn an_instance_constructs_it_with_only_the_values_it_changes() {
     assert_eq!(usage(&mut s, i), "new Card()\n", "defaults aren't passed");
     ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"Title": "Say \"hi\" {x}\nnow"}}));
     assert_eq!(usage(&mut s, i), "new Card(title: \"Say \\\"hi\\\" {x}\\nnow\")\n", "a C# literal, never interpolated");
-    // inspect.code on an instance: the usings, the call, then the definition.
+    // inspect.code on an instance: the usings, the call as a comment (no statement may precede a
+    // file-scoped namespace), then the definition.
     let cs = code(&mut s, i, "uno");
-    let (call, class) = (cs.find("new Card(title:").unwrap_or(usize::MAX), cs.find("public sealed partial class Card").unwrap_or(0));
-    assert!(cs.starts_with("using ") && call < class, "{cs}");
+    let (call, ns) = (cs.find("// new Card(title:").unwrap_or(usize::MAX), cs.find("namespace MyApp;").unwrap_or(0));
+    assert!(cs.starts_with("using ") && call < ns, "{cs}");
+    assert!(cs[..ns].lines().all(|l| l.is_empty() || l.starts_with("using ") || l.starts_with("//")), "{cs}");
     // In a layer tree the instance is a call: its layers aren't spelled out.
     let screen = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 500, "width": 400, "height": 300, "name": "Home screen"})));
     let nested = idv(&ex(&mut s, "instance.create", json!({"component": c, "x": 20, "y": 30, "parent": screen})));
@@ -153,8 +155,13 @@ fn code_connect_accepts_uno_with_a_using_line() {
     let tree = code(&mut s, screen, "uno");
     assert!(tree.starts_with("using Acme.Ui;\n") && tree.contains("var card = new AcmeCard(showDot: true, title: \"Hello\")"), "{tree}");
     // An import path that isn't a namespace is refused.
-    for bad in ["Acme Ui;", "Acme.class", "Acme..Ui"] {
+    for bad in ["Acme Ui;", "Acme..Ui", "123Acme", ".Acme", "Acme.", "Acme.class"] {
         assert!(s.execute("codeConnect.set", &json!({"id": c, "language": "uno", "importPath": bad})).is_err(), "{bad}");
     }
-    assert!(s.execute("codeConnect.set", &json!({"id": c, "language": "uno", "name": "Card$View"})).is_err(), "not a C# name");
+    // So is a name that isn't a C# class name; a qualified one is kept.
+    for bad in ["A$B", "Card$View", "Acme..Card", "Acme.", "class", "Ui.event"] {
+        assert!(s.execute("codeConnect.set", &json!({"id": c, "language": "uno", "name": bad})).is_err(), "{bad}");
+    }
+    let r = ex(&mut s, "codeConnect.set", json!({"id": c, "language": "uno", "name": "Acme.Ui.Card", "template": "new Acme.Ui.Card()"}));
+    assert!(r["code"].as_str().is_some_and(|c| c.contains("new Acme.Ui.Card(")), "{r}");
 }
