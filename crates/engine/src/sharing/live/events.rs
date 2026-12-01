@@ -144,8 +144,7 @@ impl Session {
     pub fn live_poll(&mut self) -> bool {
         let Some(link) = self.live.link.as_mut() else { return false };
         let events = link.poll();
-        let has_deferred = self.live.sessions.values().any(|l| !l.deferred.is_empty() && l.syncing());
-        if events.is_empty() && !has_deferred {
+        if events.is_empty() && !std::mem::take(&mut self.live.sliced) {
             return false;
         }
         for (id, e) in events {

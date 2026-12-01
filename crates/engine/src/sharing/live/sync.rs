@@ -119,6 +119,12 @@ impl Session {
         did
     }
 
+    /// Whether others' batches are left over because a pass ran out of time: the next
+    /// [`live_poll`](Self::live_poll) takes more of them (the UI asks for another frame).
+    pub fn live_backlog(&self) -> bool {
+        self.live.sliced
+    }
+
     /// Apply the server's batches that waited in session `id` (none while a gesture or preview
     /// shows on its document).
     pub(super) fn live_deferred(&mut self, id: SessionId) {
@@ -138,16 +144,15 @@ impl Session {
         let mut still_waiting = Vec::new();
         let mut out = Vec::new();
         let mut changed_main = false;
-        #[cfg(not(target_arch = "wasm32"))]
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         let mut processed = 0usize;
         while let Some(m) = waiting.next() {
             // Keep the UI event loop responsive when a peer sends a burst of large batches:
             // process at least one batch per frame, then yield the rest to the next tick.
-            #[cfg(not(target_arch = "wasm32"))]
             if processed > 0 && started.elapsed() >= std::time::Duration::from_millis(12) {
                 still_waiting.push(m);
                 still_waiting.extend(waiting);
+                self.live.sliced = true;
                 break;
             }
             processed += 1;
