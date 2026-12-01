@@ -2,13 +2,13 @@
 //! for one sticky or shape with the Move tool, clear of the bar above it; clicking one makes the
 //! next shape on that side joined by a connector and starts typing in it; one undo takes both away.
 
-use egui::{Event, Id, LayerId, Modifiers, Order, PointerButton, Pos2, Rect, pos2};
-use figcraft_doc::{BoardItem, NodeId};
+use egui::{Event, Id, Key, LayerId, Modifiers, Order, PointerButton, Pos2, Rect, pos2};
+use figcraft_doc::{BoardItem, BoardShape, NodeId};
 use figcraft_engine::Session;
 use figcraft_engine::tools::ToolId;
 use serde_json::{Value, json};
 
-use crate::board_connect::REACH;
+use crate::board_connect::{REACH, kinds, pick_cell, pick_id};
 use crate::layers_drag_tests::Ui;
 
 fn id(v: &Value) -> NodeId {
@@ -38,6 +38,25 @@ fn handle(u: &Ui, side: &str) -> Option<Rect> {
 fn bar(u: &Ui) -> Option<Rect> {
     let layer = LayerId::new(Order::Middle, Id::unique("board_bar"));
     u.ctx.memory(|m| m.areas().visible_last_frame(&layer)).then(|| u.ctx.memory(|m| m.area_rect(layer.id))).flatten()
+}
+
+/// Where the picker a "+" let go on empty board opens shows, if it does.
+fn picker(u: &Ui) -> Option<Rect> {
+    let layer = LayerId::new(Order::Foreground, pick_id());
+    u.ctx.memory(|m| m.areas().visible_last_frame(&layer)).then(|| u.ctx.memory(|m| m.area_rect(layer.id))).flatten()
+}
+
+/// Let a dragged handle go at `to`; a picker opening there takes clicks from the frame after.
+fn let_go(u: &mut Ui, to: Pos2) {
+    u.button(to, false);
+    u.frame(vec![]);
+    u.frame(vec![]);
+}
+
+fn key(u: &mut Ui, key: Key) {
+    let ev = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    u.frame(vec![ev(true), ev(false)]);
+    u.frame(vec![]);
 }
 
 fn click(u: &mut Ui, p: Pos2) {
@@ -149,8 +168,9 @@ fn the_object_a_stamp_will_stick_to_is_highlighted() {
 
 /// Dragging a "+" carries the preview ("Click to select and create the next shape in that
 /// direction, or drag the preview to any location on your board", Build faster with quick create;
-/// #1919): let go on empty board and the next shape is made there, centred on the pointer, joined
-/// by a connector, with typing started; one undo takes both away.
+/// #1919): let go on empty board and a picker of the kinds opens there, nothing made yet, the
+/// dragged-from one's own kind first and the keyboard on it; Enter makes that one there, centred on the
+/// pointer, joined by a connector, with typing started; one undo takes both away.
 #[test]
 fn dragging_a_handle_drops_the_next_shape_where_it_is_let_go() {
     let (mut u, a) = board_with_shape();
@@ -161,11 +181,17 @@ fn dragging_a_handle_drops_the_next_shape_where_it_is_let_go() {
     let from = handle(&u, "below").expect("a handle below").center();
     let to = from + egui::vec2(260.0, 180.0);
     u.drag_to(from, to);
-    u.button(to, false);
-    u.frame(vec![]);
+    let_go(&mut u, to);
+    let r = picker(&u).expect("the picker opens where it was let go");
+    assert!(r.min.x > to.x, "beside the drop point, clear of the next one's box: {r:?}");
+    assert_eq!(u.app.session.doc().unwrap().ids().count(), before, "nothing made before a choice");
+    assert!(bar(&u).is_none(), "no bar while the picker is open");
+    key(&mut u, Key::Enter);
+    assert!(picker(&u).is_none(), "closed once chosen");
     let doc = u.app.session.doc().unwrap();
     let next = doc.ids().find(|i| *i != a && matches!(doc.node(*i).unwrap().board, Some(BoardItem::Shape { .. }))).expect("a new shape");
     let line = doc.ids().find(|i| matches!(doc.node(*i).unwrap().board, Some(BoardItem::Connector(_)))).expect("a connector");
+    assert_eq!(doc.node(next).unwrap().board, doc.node(a).unwrap().board, "the first choice: the same kind");
     let centre = screen_box(&u, next).center();
     assert!((centre - to).length() < 1.0, "centred where it was let go: {centre:?}, not {to:?}");
     assert!(matches!(&doc.node(line).unwrap().board, Some(BoardItem::Connector(c)) if c.from.node() == Some(a) && c.to.node() == Some(next)));
@@ -192,8 +218,7 @@ fn dropping_a_handle_on_another_shape_joins_them() {
     let from = handle(&u, "right").expect("a handle right").center();
     let to = screen_box(&u, b).center();
     u.drag_to(from, to);
-    u.button(to, false);
-    u.frame(vec![]);
+    let_go(&mut u, to);
     assert_eq!(shapes(&u), 2, "no new shape");
     let doc = u.app.session.doc().unwrap();
     let line = doc.ids().find(|i| matches!(doc.node(*i).unwrap().board, Some(BoardItem::Connector(_)))).expect("a connector");
@@ -216,8 +241,7 @@ fn dropping_a_handle_on_a_shape_inside_a_frame_joins_it() {
     let from = handle(&u, "right").expect("a handle right").center();
     let to = screen_box(&u, b).center();
     u.drag_to(from, to);
-    u.button(to, false);
-    u.frame(vec![]);
+    let_go(&mut u, to);
     let doc = u.app.session.doc().unwrap();
     let line = doc.ids().find(|i| matches!(doc.node(*i).unwrap().board, Some(BoardItem::Connector(_)))).expect("a connector");
     assert!(
@@ -238,8 +262,7 @@ fn letting_a_handle_go_over_a_panel_makes_nothing() {
     // The left sidebar.
     let to = Pos2::new(u.app.canvas.rect.min.x - 60.0, from.y);
     u.drag_to(from, to);
-    u.button(to, false);
-    u.frame(vec![]);
+    let_go(&mut u, to);
     assert_eq!(u.app.session.doc().unwrap().ids().count(), before, "nothing made");
 }
 
@@ -255,8 +278,7 @@ fn letting_a_handle_go_over_the_toolbar_makes_nothing() {
     let from = handle(&u, "below").expect("a handle below").center();
     let to = crate::toolbar::pill_rect(u.app.canvas.rect, crate::toolbar::bar_width(&u.app)).center();
     u.drag_to(from, to);
-    u.button(to, false);
-    u.frame(vec![]);
+    let_go(&mut u, to);
     assert_eq!(u.app.session.doc().unwrap().ids().count(), before, "nothing made behind the toolbar");
 }
 
@@ -277,8 +299,7 @@ fn a_drag_ends_when_the_selection_moves_to_another_shape() {
     u.frame(vec![Event::PointerMoved(to)]);
     u.app.session.execute("select.set", &json!({"ids": [a]})).unwrap();
     u.frame(vec![Event::PointerMoved(to)]);
-    u.button(to, false);
-    u.frame(vec![]);
+    let_go(&mut u, to);
     assert_eq!(u.app.session.doc().unwrap().ids().count(), before, "the drag was over");
 }
 
@@ -295,8 +316,9 @@ fn the_bar_stays_away_while_a_handle_is_dragged() {
     let to = r.center();
     u.drag_to(from, to);
     assert!(bar(&u).is_none(), "no bar while a handle is dragged");
-    u.button(to, false);
-    u.frame(vec![]);
+    let_go(&mut u, to);
+    let cell = pick_cell(picker(&u).expect("the picker"), 0).center();
+    click(&mut u, cell);
     let doc = u.app.session.doc().unwrap();
     let next = doc.ids().find(|i| *i != a && matches!(doc.node(*i).unwrap().board, Some(BoardItem::Shape { .. }))).expect("a new shape");
     let line = doc.ids().find(|i| matches!(doc.node(*i).unwrap().board, Some(BoardItem::Connector(_)))).expect("a connector");
@@ -308,4 +330,100 @@ fn the_bar_stays_away_while_a_handle_is_dragged() {
     u.frame(vec![]);
     u.frame(vec![]);
     assert!(bar(&u).is_some(), "the bar is back for the new selection");
+}
+
+/// The picker's other cells make that kind there instead (#1919): a click on the third makes the
+/// third kind it offers, joined to the shape dragged from.
+#[test]
+fn the_kind_picked_is_the_one_made() {
+    let (mut u, a) = board_with_shape();
+    u.app.session.execute("select.set", &json!({"ids": [a]})).unwrap();
+    u.frame(vec![]);
+    u.frame(vec![]);
+    let from = handle(&u, "right").expect("a handle right").center();
+    let to = from + egui::vec2(220.0, -60.0);
+    u.drag_to(from, to);
+    let_go(&mut u, to);
+    let want = kinds(Some(BoardShape::RoundedRectangle))[2].expect("a shape");
+    assert_ne!(want, BoardShape::RoundedRectangle, "another kind");
+    let cell = pick_cell(picker(&u).expect("the picker"), 2).center();
+    click(&mut u, cell);
+    let doc = u.app.session.doc().unwrap();
+    let next = doc.ids().find(|i| *i != a && matches!(doc.node(*i).unwrap().board, Some(BoardItem::Shape { .. }))).expect("a new shape");
+    assert_eq!(doc.node(next).unwrap().board, Some(BoardItem::Shape { shape: want }));
+    let centre = screen_box(&u, next).center();
+    assert!((centre - to).length() < 1.0, "where it was let go: {centre:?}, not {to:?}");
+    let line = doc.ids().find(|i| matches!(doc.node(*i).unwrap().board, Some(BoardItem::Connector(_)))).expect("a connector");
+    assert!(matches!(&doc.node(line).unwrap().board, Some(BoardItem::Connector(c)) if c.from.node() == Some(a) && c.to.node() == Some(next)));
+}
+
+/// Escape or a press elsewhere closes the picker and makes nothing (#1919); the shape stays
+/// selected after Escape.
+#[test]
+fn the_picker_closes_on_escape_or_a_click_elsewhere_making_nothing() {
+    let (mut u, a) = board_with_shape();
+    u.app.session.execute("select.set", &json!({"ids": [a]})).unwrap();
+    u.frame(vec![]);
+    u.frame(vec![]);
+    let before = u.app.session.doc().unwrap().ids().count();
+    let drop = |u: &mut Ui| {
+        let from = handle(u, "below").expect("a handle below").center();
+        let to = from + egui::vec2(-200.0, 160.0);
+        u.drag_to(from, to);
+        let_go(u, to);
+        assert!(picker(u).is_some(), "the picker opens");
+    };
+    drop(&mut u);
+    key(&mut u, Key::Escape);
+    assert!(picker(&u).is_none(), "Escape closes it");
+    assert_eq!(u.app.session.selection(), vec![a], "and keeps the selection");
+    drop(&mut u);
+    let off = picker(&u).unwrap().max + egui::vec2(120.0, 60.0);
+    click(&mut u, off);
+    assert!(picker(&u).is_none(), "a click elsewhere closes it");
+    assert_eq!(u.app.session.doc().unwrap().ids().count(), before, "nothing made");
+}
+
+/// After a sticky the picker offers a sticky first (#1919): Enter makes a sticky there, joined.
+#[test]
+fn a_sticky_is_offered_first_after_a_sticky() {
+    let (mut u, _) = board_with_shape();
+    let st = id(&u.app.session.execute("board.sticky", &json!({"x": -400, "y": -100})).unwrap());
+    u.app.session.execute("select.set", &json!({"ids": [st]})).unwrap();
+    u.frame(vec![]);
+    u.frame(vec![]);
+    let from = handle(&u, "above").expect("a handle above").center();
+    let to = from + egui::vec2(0.0, -40.0);
+    u.drag_to(from, to);
+    let_go(&mut u, to);
+    assert!(picker(&u).is_some(), "the picker opens");
+    key(&mut u, Key::Enter);
+    let doc = u.app.session.doc().unwrap();
+    let stickies = doc.ids().filter(|i| matches!(doc.node(*i).unwrap().board, Some(BoardItem::Sticky { .. }))).count();
+    assert_eq!(stickies, 2, "a sticky after a sticky");
+    assert!(doc.ids().any(|i| matches!(&doc.node(i).unwrap().board, Some(BoardItem::Connector(c)) if c.from.node() == Some(st))), "joined");
+}
+
+/// The keyboard is the picker's while it is open (#1919): the arrows move through the kinds (a row
+/// down is the kind below), not the shape, and Enter makes the one they are on.
+#[test]
+fn the_arrows_move_through_the_kinds() {
+    let (mut u, a) = board_with_shape();
+    u.app.session.execute("select.set", &json!({"ids": [a]})).unwrap();
+    u.frame(vec![]);
+    u.frame(vec![]);
+    let from = handle(&u, "left").expect("a handle left").center();
+    let to = from + egui::vec2(-200.0, 120.0);
+    u.drag_to(from, to);
+    let_go(&mut u, to);
+    let was = screen_box(&u, a);
+    for k in [Key::ArrowRight, Key::ArrowRight, Key::ArrowDown, Key::ArrowLeft] {
+        key(&mut u, k);
+    }
+    assert_eq!(screen_box(&u, a), was, "the shape stays put");
+    key(&mut u, Key::Enter);
+    let want = kinds(Some(BoardShape::RoundedRectangle))[7].expect("a shape");
+    let doc = u.app.session.doc().unwrap();
+    let next = doc.ids().find(|i| *i != a && matches!(doc.node(*i).unwrap().board, Some(BoardItem::Shape { .. }))).expect("a new shape");
+    assert_eq!(doc.node(next).unwrap().board, Some(BoardItem::Shape { shape: want }), "one right, one more, a row down, one back");
 }

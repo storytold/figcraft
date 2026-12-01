@@ -4,7 +4,7 @@ use figcraft_color::{Color, Paint};
 use figcraft_doc::{
     AutoLayout, Brush, ChildLayout, DecorationStyle, DevStatus, Document, Effect, GridTrack, LayoutMode, LetterSpacing, LineHeight, ListStyle,
     MAX_LIST_INDENT, MaskType, Node, NodeId, NodeKind, Sizing, StrokeCap, StrokeProps, TextAutoResize, TextCase, TextData, TextDecoration,
-    WidthPoint, WidthPreset, WidthProfile, style_weight, valid_axis_tag, valid_feature_tag,
+    TextPosition, WidthPoint, WidthPreset, WidthProfile, style_weight, valid_axis_tag, valid_feature_tag,
 };
 use figcraft_geom::{Affine, Point};
 use serde_json::{Map, Value, json};
@@ -18,12 +18,12 @@ pub const STROKE_SIDES: [&str; 4] = ["strokeTopWeight", "strokeRightWeight", "st
 /// Keys `node.set` understands (documented for agents).
 pub const KEYS: &str = "name, visible, locked, opacity (0-1 or \"50%\"), blend, x, y (relative to the parent frame; groups don't count), width, height, rotation (degrees), absoluteRotation (degrees on the page: the layer's angle plus its parents', what the Design panel's field shows; one of the two per call), \
 fills (paints or colours; gradients as {type: linearGradient|radialGradient|angularGradient|diamondGradient, stops: [\"#hex\", ...], from?, to?} too), fill (colour, {$var: variable id or name}, or \"none\"/null: no fill), strokes, stroke (colour, {$var: variable id or name}, or \"none\"/null: no stroke), strokeWeight, strokeAlign (inside|center|outside), strokeSides [t,r,b,l], strokeTopWeight / strokeRightWeight / strokeBottomWeight / strokeLeftWeight (one side; turns on individual strokes), \
-strokeCap / startCap / endCap, strokeJoin, miterAngle (degrees: sharper joins bevel; or miterLimit as a ratio), dashes [..], dashCap (none|round|square; null: dashes take startCap and endCap), widthProfile (preset uniform|wedge|taper|eye|rounded|pinch, [[t, scale], ...] or null), brush (preset id, {preset, spacing, sizeJitter, rotationJitter, scatter, seed} or null), cornerRadius (n or [tl,tr,br,bl]), cornerSmoothing (0-1), effects, \
+strokeCap / startCap / endCap, strokeJoin, miterAngle (degrees: sharper joins bevel; or miterLimit as a ratio), dashes [..], dashCap (none|round|square; null: dashes take startCap and endCap), widthProfile (preset uniform|wedge|taper|eye|rounded|pinch, [[t, scale], ...] or null), brush (preset id, {preset, spacing, sizeJitter, rotationJitter, scatter, seed} or null), cornerRadius (n or [tl,tr,br,bl]), cornerStyle (round|chamfer|concave), cornerSmoothing (0-1), effects, \
 clip, isMask, layout (null|horizontal|vertical|grid|{...}), gap, crossGap, padding (n or [t,r,b,l]), paddingTop/Right/Bottom/Left, \
 mainAlign (min|center|max, or the auto gaps spaceBetween|spaceAround|spaceEvenly), crossAlign (min|center|max|baseline: first text baselines, horizontal layouts), contentAlign (wrapped lines: auto = packed where crossAlign says | spaceBetween), wrap (rows of a horizontal layout, columns of a vertical one), strokesIncluded (the frame's inside stroke takes up space), reverseZ (canvas stacking: true = first on top), \
 columnGap / rowGap (aliases of gap / crossGap), gridColumns, gridRows, columnTracks / rowTracks ([120 | \"1fr\" | \"auto\" | {sizing, value}]), \
 gridColumn / gridRow (0-based cell anchor, null = auto), gridColumnSpan, gridRowSpan, gridAlignH / gridAlignV (a grid child's alignment in its cell: min|center|max, auto/null = the frame's), sizingH / sizingV (fixed|hug|fill), \
-absolute (ignore auto layout; follows constraints), minWidth, maxWidth, minHeight, maxHeight (null removes), constraints {horizontal, vertical}, grids, exports, characters, fontFamily, fontStyle, \
+absolute (ignore auto layout; follows constraints), minWidth, maxWidth, minHeight, maxHeight (null removes), constraints {horizontal, vertical}, grids, exports, characters, fontFamily, fontStyle, fontWeight (a number: 400 Regular, 600 Semi Bold — the nearest face the family has), \
 fontSize, lineHeight (auto|px|\"150%\"), letterSpacing (px|\"2%\"), textAlign (left|center|right|justified), textAlignVertical, textAutoResize \
 (widthAndHeight|height|none|truncate), textDecoration, textDecorationStyle (solid|dotted|wavy), textDecorationThickness / textDecorationOffset \
 (auto|px|\"10%\" of the font size; the offset runs from the baseline down to an underline's top edge), textDecorationSkipInk (underlines break around descenders), \
@@ -728,6 +728,13 @@ fn apply_corners(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) 
                 *slot = r;
             }
         }
+        "cornerStyle" => {
+            let n = doc.get_mut(id)?;
+            if !n.kind.has_independent_corners() {
+                return Err(bad(cmd, "cornerStyle requires a rectangular layer"));
+            }
+            n.corners.style = serde_json::from_value(v.clone()).map_err(|_| bad(cmd, "cornerStyle: round|chamfer|concave"))?;
+        }
         "cornerSmoothing" => {
             doc.get_mut(id)?.corners.smoothing = f64_of(v).ok_or_else(|| bad(cmd, "`cornerSmoothing` must be a number"))?.clamp(0.0, 1.0)
         }
@@ -980,6 +987,7 @@ fn apply_text(cmd: &str, doc: &mut Document, id: NodeId, props: &Map<String, Val
         | "letterSpacing"
         | "textDecoration"
         | "textCase"
+        | "textPosition"
         | "hyperlink"
         | "textFills"
         | "fontVariations"
@@ -1234,14 +1242,16 @@ pub fn apply(cmd: &str, doc: &mut Document, id: NodeId, props: &Map<String, Valu
     if !unknown.is_empty() {
         return Err(bad(cmd, format!("unknown properties: {} (known: {KEYS})", unknown.join(", "))));
     }
-    // Inside an instance, record which property groups were overridden (an instance's own
-    // resizing, export settings and interactions are its own, not overrides).
+    // Inside an instance, record which property groups were overridden (an instance's own export
+    // settings and interactions are its own, not overrides). Its resizing is recorded like any
+    // layer's: the sync takes the main's Hug / Fixed unless it is overridden, and Reset instance
+    // clears it. Inferred: Figma was measured only with a typed width (kept); a resizing chosen
+    // from the dropdown is taken as an override the same way, as every property set on an
+    // instance in Figma is one.
     let own_root = matches!(doc.get(id)?.kind, NodeKind::Instance { .. }) && !crate::components::inside_instance(doc, id);
     let n = doc.get_mut(id)?;
     if n.source.is_some() {
-        for g in
-            props.keys().map(|k| override_group(k)).filter(|g| *g != "other" && !(own_root && matches!(*g, "resizing" | "exports" | "interactions")))
-        {
+        for g in props.keys().map(|k| override_group(k)).filter(|g| *g != "other" && !(own_root && matches!(*g, "exports" | "interactions"))) {
             n.overrides.insert(g.to_string());
         }
     }
@@ -1268,7 +1278,7 @@ fn set_path(cmd: &str, doc: &mut Document, id: NodeId, v: &Value, props: &Map<St
     let shape = super::create::path_network(cmd, d, size("width", "w")?, size("height", "h")?)?;
     let n = doc.get_mut(id)?;
     if let NodeKind::Vector { network } = &mut n.kind {
-        *network = shape.network;
+        *network = (shape.network).into();
     }
     n.width = shape.width;
     n.height = shape.height;
@@ -1289,7 +1299,9 @@ pub fn override_group(k: &str) -> &'static str {
         "characters" | "text" => "characters",
         "features" | "fontFeatures" | "openTypeFeatures" | "listStyle" | "indentation" | "listSpacing" | "maxLines" | "variationSettings"
         | "hangingPunctuation" | "hangingList" | "wrapStyle" | "textWrap" | "textDirection" | "direction" => "textStyle",
-        "cornerRadius" | "cornerSmoothing" | "topLeftRadius" | "topRightRadius" | "bottomRightRadius" | "bottomLeftRadius" => "corners",
+        "cornerRadius" | "cornerStyle" | "cornerSmoothing" | "topLeftRadius" | "topRightRadius" | "bottomRightRadius" | "bottomLeftRadius" => {
+            "corners"
+        }
         "width" | "height" | "w" | "h" => "size",
         "sizingH" | "sizingV" | "layoutSizingHorizontal" | "layoutSizingVertical" | "minWidth" | "maxWidth" | "minHeight" | "maxHeight" => "resizing",
         "gap" | "itemSpacing" | "columnGap" | "crossGap" | "counterAxisSpacing" | "rowGap" => "gap",
@@ -1400,6 +1412,10 @@ pub fn apply_text_style(cmd: &str, t: &mut TextData, start: usize, end: usize, k
             let c: TextCase = enum_of(v).ok_or_else(|| bad(cmd, "textCase: original|upper|lower|title|smallCaps"))?;
             t.restyle(start, end, |s| s.case = c);
         }
+        "textPosition" => {
+            let p: TextPosition = enum_of(v).ok_or_else(|| bad(cmd, "textPosition: none|superscript|subscript"))?;
+            t.set_position(start, end, p);
+        }
         "hyperlink" => {
             let l = string_val(v);
             t.restyle(start, end, |s| s.link = l.clone());
@@ -1485,16 +1501,39 @@ fn set_sizing(cmd: &str, doc: &mut Document, id: NodeId, s: Sizing, horizontal: 
         }
         _ => {}
     }
-    // A child can't fill an axis its parent hugs: the parent becomes fixed at its current size.
-    // (The other way round, a parent that starts to hug fixes the children that filled it: see
-    // `figcraft_layout::coherent_sizing`, applied after every edit.)
+    // A child can't fill the axis its parent hugs along the flow: the parent becomes fixed at its
+    // current size. Across the flow the parent keeps hugging and the child takes the line's size
+    // (the largest sibling that doesn't fill); the parent becomes fixed only when no such sibling
+    // is left. (The other way round, a parent that starts to hug fixes the children that filled it
+    // along the flow: see `figcraft_layout::coherent_sizing`, applied after every edit.)
     if s == Sizing::Fill
         && let Some(p) = parent
     {
-        let cl = &mut doc.get_mut(p)?.child_layout;
-        let ps = if horizontal { &mut cl.sizing_h } else { &mut cl.sizing_v };
-        if *ps == Sizing::Hug {
-            *ps = Sizing::Fixed;
+        let pn = doc.get(p)?;
+        if figcraft_layout::wrapping_row_hugs_across(pn, horizontal) {
+            return Err(bad(cmd, "Fill container across a wrapping row is not offered"));
+        }
+        let along = match pn.layout.as_ref().map(|al| al.mode) {
+            Some(LayoutMode::Horizontal) => horizontal,
+            Some(LayoutMode::Vertical) => !horizontal,
+            _ => true,
+        };
+        let others_fill = figcraft_layout::flow_children(doc, p)
+            .into_iter()
+            .filter(|c| *c != id)
+            .all(|c| doc.node(c).is_some_and(|c| (if horizontal { c.child_layout.sizing_h } else { c.child_layout.sizing_v }) == Sizing::Fill));
+        if along || others_fill {
+            let cl = &mut doc.get_mut(p)?.child_layout;
+            let ps = if horizontal { &mut cl.sizing_h } else { &mut cl.sizing_v };
+            if *ps == Sizing::Hug {
+                *ps = Sizing::Fixed;
+                // An instance's own root, or a layer inside one, turned Fixed by this edit: that
+                // is its resizing now, an override, or the next rebuild from the main would take
+                // the main's Hug back and the child would stop filling.
+                if doc.get(p)?.source.is_some() {
+                    doc.get_mut(p)?.overrides.insert("resizing".to_string());
+                }
+            }
         }
     }
     // Start from the sizing the layer has in effect (an auto-width text hugs both axes), so the
@@ -1515,6 +1554,67 @@ fn set_sizing(cmd: &str, doc: &mut Document, id: NodeId, s: Sizing, horizontal: 
         };
     }
     Ok(())
+}
+
+/// The hugging parents that `props` setting Fill on `ids` may turn Fixed, as (parent, horizontal):
+/// taken before the edit, for [`turned_fixed`].
+pub(crate) fn hugging_parents(doc: &Document, ids: &[NodeId], props: &Map<String, Value>) -> Vec<(NodeId, bool)> {
+    let mut out = Vec::new();
+    for (horizontal, keys) in [(true, ["sizingH", "layoutSizingHorizontal"]), (false, ["sizingV", "layoutSizingVertical"])] {
+        if !keys.iter().any(|k| props.get(*k).and_then(sizing) == Some(Sizing::Fill)) {
+            continue;
+        }
+        for p in ids.iter().filter_map(|i| doc.node(*i)).filter_map(|n| n.parent) {
+            let hugs = doc
+                .node(p)
+                .is_some_and(|p| p.layout.is_some() && (if horizontal { p.child_layout.sizing_h } else { p.child_layout.sizing_v }) == Sizing::Hug);
+            if hugs && !out.contains(&(p, horizontal)) {
+                out.push((p, horizontal));
+            }
+        }
+    }
+    out
+}
+
+/// The children, as (child, horizontal), that fill an axis of a frame in `ids` which `props` sets
+/// to Hug: taken before the edit, for [`turned_fixed`] (the coherence pass turns them Fixed).
+pub(crate) fn filling_children(doc: &Document, ids: &[NodeId], props: &Map<String, Value>) -> Vec<(NodeId, bool)> {
+    let mut out = Vec::new();
+    for (horizontal, keys) in [(true, ["sizingH", "layoutSizingHorizontal"]), (false, ["sizingV", "layoutSizingVertical"])] {
+        if !keys.iter().any(|k| props.get(*k).and_then(sizing) == Some(Sizing::Hug)) {
+            continue;
+        }
+        for f in ids.iter().filter_map(|i| doc.node(*i)).filter(|n| n.layout.is_some() && n.kind.is_frame_like()) {
+            for c in f.children.iter().filter_map(|c| doc.node(*c)) {
+                let fills = (if horizontal { c.child_layout.sizing_h } else { c.child_layout.sizing_v }) == Sizing::Fill;
+                if fills && !out.contains(&(c.id, horizontal)) {
+                    out.push((c.id, horizontal));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The layers of [`hugging_parents`] or [`filling_children`] that the edit turned Fixed, as
+/// (layer, horizontal).
+pub(crate) fn turned_fixed<'a>(doc: &'a Document, before: &[(NodeId, bool)]) -> Vec<(&'a Node, bool)> {
+    before
+        .iter()
+        .filter_map(|(id, horizontal)| {
+            let n = doc.node(*id)?;
+            let now = if *horizontal { n.child_layout.sizing_h } else { n.child_layout.sizing_v };
+            (now == Sizing::Fixed).then_some((n, *horizontal))
+        })
+        .collect()
+}
+
+/// The notice for the layers the edit turned Fixed ([`turned_fixed`]): "Height set to Fixed for
+/// Frame 1", `None` when every one kept its sizing.
+pub(crate) fn fixed_notice(fixed: &[(&Node, bool)]) -> Option<String> {
+    let notes: Vec<String> =
+        fixed.iter().map(|(n, horizontal)| format!("{} set to Fixed for {}", if *horizontal { "Width" } else { "Height" }, n.name)).collect();
+    (!notes.is_empty()).then(|| notes.join("; "))
 }
 
 /// Resize a node's box from its top-left, applying constraints / group scaling to children.

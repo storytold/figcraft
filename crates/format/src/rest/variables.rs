@@ -377,6 +377,7 @@ impl Ctx<'_> {
                 }
             }
         }
+        skipped.retain(|k| !bound_by_items(k, j, &found));
         for k in skipped {
             self.warn(format!("variables bound to `{}` are not supported and were skipped", clip_str(k)));
         }
@@ -385,8 +386,11 @@ impl Ctx<'_> {
                 self.warn("variable bindings to properties the layer doesn't have were skipped");
                 continue;
             }
+            // A component property takes a string variable (variant and text) or a boolean one;
+            // the engine checks which when it applies the binding.
+            let prop = field.starts_with(PROP_BINDING);
             match self.var_kinds.get(var) {
-                Some(kind) if *kind == field_type(&field) => {
+                Some(kind) if *kind == field_type(&field) || (prop && matches!(kind, VariableType::String | VariableType::Boolean)) => {
                     n.bound.insert(field, var.to_string());
                 }
                 Some(_) => self.warn("variable bindings whose variable type doesn't fit the property were skipped"),
@@ -399,6 +403,9 @@ impl Ctx<'_> {
         n.var_modes.extend(self.modes(j));
     }
 }
+
+/// The binding key prefix of an instance's component property (the engine's `PROP_BINDING`).
+pub(crate) const PROP_BINDING: &str = "componentProperties/";
 
 /// Map one `boundVariables` entry onto our field names; false when the property isn't bindable.
 fn node_binding<'v>(k: &str, v: &'v Value, n: &Node, out: &mut Vec<(String, &'v str)>) -> bool {
@@ -413,6 +420,15 @@ fn node_binding<'v>(k: &str, v: &'v Value, n: &Node, out: &mut Vec<(String, &'v 
             push("height", v.get("y").and_then(alias));
         }
         "itemSpacing" => push("gap", alias(v)),
+        // An instance's component properties, variant ones included (`Mode` bound to a string
+        // variable picks the variant it names): `componentProperties/<name>`, the engine's
+        // `PROP_BINDING` key that `variable.bind` writes.
+        "componentProperties" => {
+            let Some(props) = v.as_object() else { return false };
+            for (name, a) in props.iter().take(256) {
+                push(&format!("{PROP_BINDING}{name}"), alias(a));
+            }
+        }
         "counterAxisSpacing" => push("crossGap", alias(v)),
         "characters" | "visible" | "opacity" | "strokeWeight" | "strokeTopWeight" | "strokeRightWeight" | "strokeBottomWeight"
         | "strokeLeftWeight" | "paddingLeft" | "paddingRight" | "paddingTop" | "paddingBottom" | "topLeftRadius" | "topRightRadius"
@@ -425,6 +441,19 @@ fn node_binding<'v>(k: &str, v: &'v Value, n: &Node, out: &mut Vec<(String, &'v 
                 ("RECTANGLE_BOTTOM_RIGHT_CORNER_RADIUS", "bottomRightRadius"),
             ] {
                 push(f, v.get(key).and_then(alias));
+            }
+        }
+        // Each stroke side's weight (#2441). The live `/nodes` response names the sides
+        // `BORDER_TOP_WEIGHT` and so on, as `rectangleCornerRadii` names its corners; Figma's
+        // published OpenAPI spec names them `top` … `left`. Either is read.
+        "individualStrokeWeights" => {
+            for (keys, f) in [
+                (["BORDER_TOP_WEIGHT", "top"], "strokeTopWeight"),
+                (["BORDER_RIGHT_WEIGHT", "right"], "strokeRightWeight"),
+                (["BORDER_BOTTOM_WEIGHT", "bottom"], "strokeBottomWeight"),
+                (["BORDER_LEFT_WEIGHT", "left"], "strokeLeftWeight"),
+            ] {
+                push(f, keys.iter().find_map(|key| v.get(*key)).and_then(alias));
             }
         }
         "fills" | "strokes" => {
@@ -445,6 +474,28 @@ fn node_binding<'v>(k: &str, v: &'v Value, n: &Node, out: &mut Vec<(String, &'v 
         },
     }
     true
+}
+
+/// A node-level `fills`, `strokes`, `effects` or `textRangeFills` list only repeats what each
+/// paint, gradient stop and effect binds itself (#2441): nothing is lost when every variable it
+/// names was read for one of them.
+fn bound_by_items(k: &str, j: &Value, found: &[(String, &str)]) -> bool {
+    let (one, each) = match k {
+        "fills" | "textRangeFills" => ("fill", "fills/"),
+        "strokes" => ("stroke", "strokes/"),
+        "effects" => ("", "effects/"),
+        _ => return false,
+    };
+    let Some(list) = j.get("boundVariables").and_then(|b| b.get(k)) else { return false };
+    aliases(list).iter().all(|a| found.iter().any(|(f, x)| x == a && (f == one || f.starts_with(each))))
+}
+
+/// Every variable an alias, or a list of them (nested), names.
+fn aliases(v: &Value) -> Vec<&str> {
+    match v.as_array() {
+        Some(a) => a.iter().flat_map(aliases).collect(),
+        None => alias(v).into_iter().collect(),
+    }
 }
 
 /// The one variable every entry of a per-range list (or a single alias) names.

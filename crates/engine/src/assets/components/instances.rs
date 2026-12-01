@@ -1,5 +1,5 @@
 use super::cycles::{contains_itself_error, would_contain_itself};
-use super::diff::{binding_group, bindings_of};
+use super::diff::{VALUE_FIELDS, binding_group, bindings_of, own_layers, shown_value};
 use super::sync::{insert_linked, sync_instance_depth};
 use super::{
     Affine, BTreeMap, ChildLayout, DocError, Document, Node, NodeId, NodeKind, Value, default_instance_name, default_props, holds_content, is_slot,
@@ -24,7 +24,7 @@ pub fn create_instance_at(doc: &mut Document, component: NodeId, parent: NodeId,
     let mut root = comp.clone();
     root.id = id;
     root.name = default_instance_name(doc, component);
-    root.kind = NodeKind::Instance { component, props: default_props(&comp) };
+    root.kind = NodeKind::Instance { component, props: start_props(doc, &comp) };
     root.children.clear();
     root.parent = None;
     root.source = Some(component);
@@ -48,6 +48,29 @@ pub fn create_instance_at(doc: &mut Document, component: NodeId, parent: NodeId,
     Ok(id)
 }
 
+/// The property values a new instance of main `comp` starts with: what the main shows. That is
+/// the defaults, except that a text or instance swap property takes what `comp`'s own layer bound
+/// to it shows (the first, in layer order): a set's variants share one default, but each can show
+/// its own text or icon.
+fn start_props(doc: &Document, comp: &Node) -> BTreeMap<String, Value> {
+    let mut out = default_props(comp);
+    let mut taken = Vec::new();
+    for d in own_layers(doc, comp.id) {
+        let Some(n) = doc.node(d) else { continue };
+        for f in VALUE_FIELDS {
+            if let Some(name) = n.prop_refs.get(f)
+                && out.contains_key(name)
+                && !taken.contains(name)
+                && let Some(v) = shown_value(doc, n, f)
+            {
+                out.insert(name.clone(), v);
+                taken.push(name.clone());
+            }
+        }
+    }
+    out
+}
+
 /// Copy `id` within its own file under `parent` (at `index`), keeping its local transform. A file
 /// has one main per component, so a main component's copy is an instance of it; a variant copied
 /// into its set stays a new variant, and every other layer is deep-copied.
@@ -61,6 +84,59 @@ pub fn copy_in_file(doc: &mut Document, id: NodeId, parent: NodeId, index: Optio
     let instance = create_instance_at(doc, id, parent, 0.0, 0.0, index)?;
     doc.get_mut(instance)?.transform = transform;
     Ok(instance)
+}
+
+/// After a copy within the file (`map`: each copied layer → its copy), each main component or
+/// component set copied among the layers becomes an instance of the main it was copied from (a
+/// set: of its default variant); a variant copied into a set stays a variant. Copied instances that
+/// showed those copies show the originals again. Returns each replaced copy with its instance.
+pub fn mains_to_instances(doc: &mut Document, map: &BTreeMap<NodeId, NodeId>) -> Result<Vec<(NodeId, NodeId)>, DocError> {
+    let mut replace: Vec<(NodeId, NodeId)> = Vec::new();
+    for (&orig, &copy) in map {
+        let (Some(o), Some(c)) = (doc.node(orig), doc.node(copy)) else { continue };
+        let in_set = c.parent.and_then(|p| doc.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::ComponentSet { .. }));
+        let main = match (&o.kind, &c.kind) {
+            (NodeKind::Component { .. }, NodeKind::Component { .. }) if !in_set => Some(orig),
+            (NodeKind::ComponentSet { .. }, NodeKind::ComponentSet { .. }) => super::default_variant(doc, orig),
+            _ => None,
+        };
+        if let Some(m) = main {
+            replace.push((copy, m));
+        }
+    }
+    let copies: Vec<NodeId> = replace.iter().map(|(c, _)| *c).collect();
+    replace.retain(|(c, _)| !copies.iter().any(|a| a != c && doc.is_ancestor(*a, *c)));
+    let replaced = |d: &Document, i: NodeId| replace.iter().any(|(c, _)| d.is_ancestor(*c, i));
+    // Each layer of a copy about to go → its original, so instances of it can show the original.
+    let back: BTreeMap<NodeId, NodeId> = map.iter().filter(|(_, c)| replaced(doc, **c)).map(|(o, c)| (*c, *o)).collect();
+    let kept: Vec<NodeId> = map.values().copied().filter(|c| !replaced(doc, *c)).collect();
+    let mut relinked = Vec::new();
+    for copy in kept {
+        let Some(n) = doc.node_mut(copy) else { continue };
+        if let Some(s) = n.source.and_then(|s| back.get(&s)) {
+            n.source = Some(*s);
+        }
+        if let NodeKind::Instance { component, .. } = &mut n.kind
+            && let Some(o) = back.get(component)
+        {
+            *component = *o;
+            relinked.push(copy);
+        }
+    }
+    for i in relinked {
+        sync_instance(doc, i);
+    }
+    let mut out = Vec::new();
+    for (copy, main) in replace {
+        let n = doc.get(copy)?;
+        let (parent, transform) = (n.parent.ok_or(DocError::NoNode(copy))?, n.transform);
+        let index = doc.index_in_parent(copy);
+        doc.remove(copy)?;
+        let instance = create_instance_at(doc, main, parent, 0.0, 0.0, index)?;
+        doc.get_mut(instance)?.transform = transform;
+        out.push((copy, instance));
+    }
+    Ok(out)
 }
 
 /// Which part of the carried overrides to apply.

@@ -71,6 +71,15 @@ pub fn source(family: &str) -> Option<String> {
     index.family(family.trim()).and_then(|f| index.source_of(f)).map(|s| s.name.clone())
 }
 
+/// The families the font store has that aren't installed and have `query` in their name (any
+/// case), sorted by name, each once.
+pub fn downloadable(query: &str) -> Vec<String> {
+    let q = query.trim().to_lowercase();
+    let named: BTreeMap<String, &str> =
+        index().families().iter().map(|f| (f.family.to_lowercase(), f.family.as_str())).filter(|(k, _)| k.contains(&q)).collect();
+    named.into_values().filter(|f| !figcraft_text::has_family(f)).map(str::to_string).collect()
+}
+
 /// Whether the user turned downloading fonts on (the setting is the store's, shared by every
 /// Craft app).
 pub fn downloads_allowed() -> bool {

@@ -5,9 +5,10 @@
 //! A family the font store has (Google Fonts, Noto) gets a Download button (#754): the first
 //! one asks the user to turn downloading on, then `font.download` installs it on a thread of its
 //! own, and once it's installed the file's text fits the real font and the family leaves the list.
+//! Picking such a family from a font menu ([`fetch`]) opens the window on its download.
 
 use egui::RichText;
-use figcraft_engine::fonts::{Download, Missing, allow_downloads, downloads, downloads_allowed, missing};
+use figcraft_engine::fonts::{Download, Missing, allow_downloads, downloads, downloads_allowed, missing, source};
 use serde_json::{Value, json};
 
 use crate::FigApp;
@@ -151,15 +152,30 @@ fn body(ui: &mut egui::Ui, t: &Tokens, shown: &Shown) -> Clicks {
     clicks
 }
 
-/// Download starts at once while downloading is on, else asks the user first; their Allow turns
-/// it on (the only place that does) and starts it.
+/// The user picked `family` from a font menu: one the font store has that isn't installed
+/// downloads as its Download button would, in the window for the file in front (its progress
+/// shows there).
+pub fn fetch(app: &mut FigApp, family: &str) {
+    if !figcraft_text::has_family(family) && source(family).is_some() {
+        request(app);
+        download(app, family.to_string());
+    }
+}
+
+/// Download starts at once while downloading is on, else asks the user first.
+fn download(app: &mut FigApp, family: String) {
+    if downloads_allowed() {
+        start(app, &family);
+    } else if let Some(shown) = app.ui.missing_fonts.as_mut() {
+        shown.consent = Some(family);
+    }
+}
+
+/// Download (see [`download`]); the user's Allow turns downloading on (the only place that does)
+/// and starts it.
 fn act(app: &mut FigApp, clicks: Clicks) {
     if let Some(family) = clicks.download {
-        if downloads_allowed() {
-            start(app, &family);
-        } else if let Some(shown) = app.ui.missing_fonts.as_mut() {
-            shown.consent = Some(family);
-        }
+        download(app, family);
     }
     let Some(allow) = clicks.consent else { return };
     let Some(family) = app.ui.missing_fonts.as_mut().and_then(|m| m.consent.take()) else { return };

@@ -52,6 +52,10 @@ pub enum PickerTarget {
         id: String,
         index: usize,
     },
+    /// The ink a drawing tool's new strokes get (`tool.ink`).
+    Ink {
+        tool: figcraft_engine::ToolId,
+    },
     /// A colour field of a plugin's panel or parameters form. A drag only shows `pending`; the
     /// plugin hears of the colour when the drag ends.
     PluginField {
@@ -114,6 +118,10 @@ fn current_paint(app: &FigApp, target: &PickerTarget) -> Option<Paint> {
             _ => None,
         },
         PickerTarget::Style { id, index } => style_paints(doc, id)?.get(*index).cloned(),
+        PickerTarget::Ink { tool } => {
+            let ink = app.session.tool.ink(*tool)?;
+            Some(Paint::solid(ink.color.unwrap_or(figcraft_engine::tools::PENCIL_STROKE.0)))
+        }
         PickerTarget::PluginField { plugin, control, pending } => {
             let hex = match pending {
                 Some(hex) => hex.clone(),
@@ -157,6 +165,10 @@ fn paint_command(app: &FigApp, target: &PickerTarget, paint: &Paint) -> Option<(
                 *slot = paint.clone();
             }
             ("style.update", json!({"style": id, "value": paints}))
+        }
+        PickerTarget::Ink { tool } => {
+            let c = paint.solid_color().unwrap_or(Color::BLACK);
+            ("tool.ink", json!({"tool": tool.id(), "color": c.to_css_hex()}))
         }
     })
 }
@@ -560,7 +572,7 @@ fn alpha_slider(ui: &mut Ui, rect: Rect, color: Color) -> Option<(f32, bool)> {
 }
 
 /// The image files the picker offers.
-const IMAGE_FILES: [&str; 7] = ["png", "jpg", "jpeg", "webp", "gif", "tif", "tiff"];
+const IMAGE_FILES: [&str; 9] = ["png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "heic", "heif"];
 
 fn image_pending_id() -> Id {
     Id::unique("cp_image_pending")
@@ -628,7 +640,10 @@ fn picked_bytes(file: &serde_json::Value) -> Option<Vec<u8>> {
 /// Ask for an image file for `target`: layers' paints keep their fill mode, crop and position.
 fn upload_image(app: &mut FigApp, target: &PickerTarget) {
     let target = target.clone();
-    app.pick_file(tr("Choose image"), &IMAGE_FILES, true, move |app, file| {
+    // Camera raw files fill as the image they develop to; a video fills as a video.
+    let files: Vec<&str> =
+        IMAGE_FILES.iter().chain(figcraft_format::raw::openable_extensions()).chain(&figcraft_format::video::EXTENSIONS).copied().collect();
+    app.pick_file(tr("Choose image"), &files, true, move |app, file| {
         if let PickerTarget::Paint { fills, index, ids } = &target
             && !region_backed(app, &target)
         {
@@ -760,21 +775,6 @@ fn blend_row(ui: &mut Ui, app: &mut FigApp, target: &PickerTarget, paint: &mut P
     });
 }
 
-/// The layer and fill index to crop on the canvas (`image.crop`) when Crop is chosen for `target`:
-/// one layer's image fill as the Fill section shows it (a text's characters' shared fills
-/// included). Strokes, several layers at once and the regions selected in vector edit mode have
-/// no crop mode, so for them Crop only sets the paint's mode.
-pub(crate) fn crop_on_canvas(app: &FigApp, target: &PickerTarget) -> Option<(NodeId, usize)> {
-    let PickerTarget::Paint { fills: true, index, ids } = target else { return None };
-    let [id] = ids[..] else { return None };
-    if figcraft_engine::vectoredit::selected_region_fills(&app.session, id).is_some() {
-        return None;
-    }
-    let doc = app.session.doc().ok()?;
-    let shown = figcraft_engine::cmd::lists::character_fills(doc.node(id)?)?;
-    matches!(shown.get(*index)?.kind, PaintKind::Image(_)).then_some((id, *index))
-}
-
 /// The image paint's scale mode, rotation, colour profile, presets and filter sliders.
 fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &mut Paint, mut img: ImagePaint, t: &Tokens) {
     ui.horizontal(|ui| {
@@ -788,25 +788,18 @@ fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &
                 (tr("Tile"), ImageScaleMode::Tile),
             ] {
                 if crate::right::menu_item(ui, l, "") {
-                    match crop_on_canvas(app, target).filter(|_| m == ImageScaleMode::Crop) {
-                        // Crop for a layer's own image fill is Crop image (#2150): the picture keeps
-                        // its place and crop mode takes the canvas, closing the picker, so its
-                        // handles crop it as they do when crop mode comes from the menu.
-                        Some((id, index)) => {
-                            app.run("image.crop", json!({"ids": [id], "index": index}));
-                        }
-                        None => {
-                            img.scale_mode = m;
-                            paint.kind = PaintKind::Image(img.clone());
-                            write(app, target, paint, false);
-                        }
-                    }
+                    img.scale_mode = m;
+                    paint.kind = PaintKind::Image(img.clone());
+                    write(app, target, paint, false);
                     ui.close();
                 }
             }
         });
         if icons::button(ui, Icon::Rotate, 24.0, false, tr("Rotate 90°")).clicked() {
             img.rotation = (img.rotation + 1) % 4;
+            if img.scale_mode == ImageScaleMode::Crop {
+                img.crop = None;
+            }
             paint.kind = PaintKind::Image(img.clone());
             write(app, target, paint, false);
         }
@@ -999,6 +992,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     let stale = match &target {
         PickerTarget::Paint { ids, .. } | PickerTarget::Effect { ids, .. } => *ids != app.session.selection(),
         PickerTarget::TextRange { id, .. } => !app.session.selection().contains(id),
+        PickerTarget::Ink { tool } => *tool != app.session.tool.tool,
         _ => false,
     };
     let current = if stale { None } else { current_paint(app, &target) };
@@ -1041,7 +1035,8 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     let picking = app.session.tool.pick_only || app.session.tool.picked.is_some();
     // Nor may a press on the open gradient's handles or stops on the canvas: they are this picker's
     // controls, and the canvas took the press before the picker drew (#1852).
-    let own = picking || crate::handles::gradient_dragging(ctx);
+    // Nor may one on the crop of an image paint held in Crop mode (#2307).
+    let own = picking || crate::handles::gradient_dragging(ctx) || crate::handles::crop_dragging(ctx);
     pop = pop.close_on_outside(!own);
     // Only the opening control is held out: any other sidebar or canvas press dismisses it.
     let mut held: Vec<Rect> = app.ui.picker_button.into_iter().collect();
@@ -1055,14 +1050,22 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         // Paint type.
         if !matches!(
             target,
-            PickerTarget::Effect { .. } | PickerTarget::PageBackground | PickerTarget::Variable { .. } | PickerTarget::PluginField { .. }
+            PickerTarget::Effect { .. }
+                | PickerTarget::PageBackground
+                | PickerTarget::Variable { .. }
+                | PickerTarget::PluginField { .. }
+                | PickerTarget::Ink { .. }
         ) {
             paint_type_row(ui, app, &target, &mut paint);
         }
         // The paint's own blend mode, with the paints and layers under it.
         if !matches!(
             target,
-            PickerTarget::Effect { .. } | PickerTarget::PageBackground | PickerTarget::Variable { .. } | PickerTarget::PluginField { .. }
+            PickerTarget::Effect { .. }
+                | PickerTarget::PageBackground
+                | PickerTarget::Variable { .. }
+                | PickerTarget::PluginField { .. }
+                | PickerTarget::Ink { .. }
         ) {
             blend_row(ui, app, &target, &mut paint);
         }
@@ -1159,6 +1162,11 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             if done {
                 finish(app);
             }
+            if matches!(paint.kind, PaintKind::Solid { .. })
+                && let Some((id, at)) = contrast_layer(app, &target)
+            {
+                contrast_row(app, ui, id, at, &t);
+            }
         }
         // Colours used on this page.
         let doc_colors = page_colors(app, ui);
@@ -1239,6 +1247,73 @@ fn gamut_warning(ui: &mut Ui, t: &Tokens) {
     })
     .response
     .tip("sRGB screens and files can't show this Display P3 color: the canvas shows the nearest sRGB color, P3 exports keep it");
+}
+
+/// The layer (and character, for a text range) whose fill the picker edits, when it is one layer's
+/// own fill: what the contrast row compares with the colour behind it.
+fn contrast_layer(app: &FigApp, target: &PickerTarget) -> Option<(NodeId, Option<usize>)> {
+    match target {
+        PickerTarget::Paint { fills: true, ids, .. } if !region_backed(app, target) => match ids.as_slice() {
+            [id] => Some((*id, None)),
+            _ => None,
+        },
+        PickerTarget::TextRange { id, start, .. } => Some((*id, Some(*start))),
+        _ => None,
+    }
+}
+
+/// A ratio as the contrast row shows it: one decimal, rounded down ("4.4" for 4.48), no ".0".
+fn ratio_text(ratio: f32) -> String {
+    figcraft_engine::contrast::floor_to(ratio, 1).to_string()
+}
+
+/// The WCAG contrast of the edited fill against what is behind its layer, with a pass or fail mark
+/// (a check or a cross, not colour alone) for the level chosen beside it, kept in the preferences.
+fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, t: &Tokens) {
+    let contrast = app.session.doc().ok().and_then(|d| figcraft_engine::contrast::of_layer(d, id, at));
+    let aaa = app.session.prefs.contrast_aaa;
+    let level = if aaa { "AAA" } else { "AA" };
+    // What the row shows, its accessible name and description, and the pass or fail mark.
+    let (shown, name, why, mark) = match contrast {
+        Some(c) => {
+            let ratio = ratio_text(c.ratio);
+            let pass = c.passes(aaa);
+            let args: [(&str, &dyn std::fmt::Display); 2] = [("ratio", &ratio), ("level", &level)];
+            let name = if pass { trf("Contrast {ratio}:1, passes {level}", &args) } else { trf("Contrast {ratio}:1, fails {level}", &args) };
+            let needed = ratio_text(c.needed(aaa));
+            let why =
+                trf("{level} needs {needed}:1 against {backdrop}", &[("level", &level), ("needed", &needed), ("backdrop", &c.backdrop.to_css_hex())]);
+            let mark = if pass { (Icon::Check, t.icon) } else { (Icon::Close, t.danger) };
+            (trf("Contrast {ratio}:1", &[("ratio", &ratio)]), name, why, Some(mark))
+        }
+        None => {
+            let shown = tr("Contrast: no solid color behind").to_string();
+            let why = tr("The contrast can't be told when a gradient, image or blend mode is in this fill or behind the layer").to_string();
+            (shown.clone(), shown, why, None)
+        }
+    };
+    let mut chosen = None;
+    ui.horizontal(|ui| {
+        ui.add_space(16.0);
+        let color = if mark.is_some() { t.text } else { t.text_secondary };
+        let galley = ui.painter().layout_no_wrap(shown, regular(11.0), color);
+        let (r, resp) = ui.allocate_exact_size(vec2(galley.size().x + if mark.is_some() { 20.0 } else { 0.0 }, widgets::FIELD_H), Sense::hover());
+        ui.painter().galley(pos2(r.min.x, r.center().y - galley.size().y / 2.0), galley, color);
+        crate::a11y::status(&resp, &name, &why);
+        resp.tip(format!("{name}\n{why}"));
+        let Some((icon, tint)) = mark else { return };
+        icons::paint(ui.painter(), Rect::from_min_size(pos2(r.max.x - 14.0, r.center().y - 7.0), vec2(14.0, 14.0)), icon, tint);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(16.0);
+            ui.allocate_ui(vec2(72.0, widgets::FIELD_H), |ui| {
+                chosen = widgets::segmented_text(ui, &["AA", "AAA"], usize::from(aaa)).map(|i| i == 1);
+            });
+        });
+    });
+    if let Some(aaa) = chosen {
+        app.session.prefs.contrast_aaa = aaa;
+        app.services.save_prefs(&app.session.prefs);
+    }
 }
 
 /// Layers a pattern can tile: the file's components and the current page's top-level layers, but

@@ -48,6 +48,32 @@ fn row_jobs(src: &[[u8; 4]], dst: &mut [[u8; 4]], w: usize, job: impl Fn(&[[u8; 
     src.chunks(n).zip(dst.chunks_mut(n)).for_each(|(s, d)| job(s, d));
 }
 
+/// Division by a box's width `d` as a multiply and a shift, exact for every sum of `d` bytes (at
+/// most 255 × `d`, under `2^n` for `n` = 8 + ⌈log₂ d⌉): with `m` = ⌈2^(n + ⌈log₂ d⌉) / d⌉, the
+/// product overshoots the quotient by less than 1/d, which never reaches the next whole number.
+/// A divide per channel per pixel took about a third of a blur's time on one thread.
+#[derive(Clone, Copy)]
+struct ByWidth {
+    m: u64,
+    shift: u32,
+}
+
+impl ByWidth {
+    /// `None` for widths whose products could pass 64 bits (over 2^23 pixels: no box is that wide).
+    fn new(d: u32) -> Option<ByWidth> {
+        let log = u32::BITS - d.checked_sub(1)?.leading_zeros();
+        if log > 23 {
+            return None;
+        }
+        let shift = 8 + 2 * log;
+        Some(ByWidth { m: (1u64 << shift).div_ceil(u64::from(d)), shift })
+    }
+
+    fn of(self, sum: u32) -> u8 {
+        ((u64::from(sum) * self.m) >> self.shift) as u8
+    }
+}
+
 /// One row box-blurred by radius `r` (transparent past its ends) into `dst`, the same length.
 fn box_blur_row(src: &[[u8; 4]], dst: &mut [[u8; 4]], r: usize) {
     if r == 0 {
@@ -55,6 +81,14 @@ fn box_blur_row(src: &[[u8; 4]], dst: &mut [[u8; 4]], r: usize) {
         return;
     }
     let div = (2 * r + 1) as u32;
+    match ByWidth::new(div) {
+        Some(by) => box_sums(src, dst, r, |a| by.of(a)),
+        None => box_sums(src, dst, r, |a| (a / div) as u8),
+    }
+}
+
+/// [`box_blur_row`] with each window's sum divided by its width by `quotient`.
+fn box_sums(src: &[[u8; 4]], dst: &mut [[u8; 4]], r: usize, quotient: impl Fn(u32) -> u8) {
     let mut acc = [0u32; 4];
     for p in src.iter().take(r + 1) {
         for (a, c) in acc.iter_mut().zip(p) {
@@ -62,7 +96,7 @@ fn box_blur_row(src: &[[u8; 4]], dst: &mut [[u8; 4]], r: usize) {
         }
     }
     for (x, d) in dst.iter_mut().enumerate() {
-        *d = acc.map(|a| (a / div) as u8);
+        *d = acc.map(&quotient);
         if let Some(p) = src.get(x + r + 1) {
             for (a, c) in acc.iter_mut().zip(p) {
                 *a += u32::from(*c);
@@ -242,6 +276,90 @@ pub fn tint(p: &mut Pixmap, color: [f32; 4]) {
     }
 }
 
+/// What [`tint`] makes of each alpha: the premultiplied pixel of `color` at that coverage.
+pub fn tints(color: [f32; 4]) -> [[u8; 4]; 256] {
+    let [r, g, b, a] = color;
+    let mut out = [[0u8; 4]; 256];
+    for (i, px) in out.iter_mut().enumerate() {
+        let alpha = i as f32 / 255.0 * a;
+        let q = |c: f32| (c * alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+        *px = [q(r), q(g), q(b), (alpha * 255.0).round().clamp(0.0, 255.0) as u8];
+    }
+    out
+}
+
+/// `dst` from the alpha of `src`, tinted (see [`tints`]): `dst`'s pixel (0, 0) is `src`'s pixel
+/// `at`; past `src`'s edges is empty.
+pub fn copy_alpha(src: &Pixmap, dst: &mut Pixmap, at: (i32, i32), tints: &[[u8; 4]; 256]) {
+    let (sw, sh, dw) = (i64::from(src.width()), i64::from(src.height()), dst.width() as usize);
+    let s = src.data().as_chunks::<4>().0;
+    for (y, row) in dst.data_mut().as_chunks_mut::<4>().0.chunks_mut(dw.max(1)).enumerate() {
+        let sy = y as i64 + i64::from(at.1);
+        for (x, px) in row.iter_mut().enumerate() {
+            let sx = x as i64 + i64::from(at.0);
+            let a = if (0..sw).contains(&sx) && (0..sh).contains(&sy) { s.get((sy * sw + sx) as usize).map_or(0, |p| p[3]) } else { 0 };
+            *px = tints.get(usize::from(a)).copied().unwrap_or_default();
+        }
+    }
+}
+
+/// Steps between two samples of [`enlarge_alpha`] (a power of two: weights are whole numbers).
+const LERP_STEPS: i64 = 256;
+
+/// Where on a line of `len` samples position `at` lies: the sample before it and how far on to
+/// the next it is, in [`LERP_STEPS`]; `None` further than a sample past either end.
+fn lerp_at(at: f64, len: usize) -> Option<(i64, u32)> {
+    // Rounded to a step first: positions a float's noise apart then weigh the same.
+    let steps = (at * LERP_STEPS as f64).round();
+    if !(steps.is_finite() && steps >= -(LERP_STEPS as f64) && steps <= (len as f64) * LERP_STEPS as f64) {
+        return None;
+    }
+    let steps = steps as i64;
+    Some((steps.div_euclid(LERP_STEPS), steps.rem_euclid(LERP_STEPS) as u32))
+}
+
+/// `dst` from the alpha of `src` drawn larger, between its samples (bilinear), tinted (see
+/// [`tints`]): `dst`'s pixel (0, 0) lies at position `at` among `src`'s pixel centres and each
+/// pixel on is `step` of a `src` pixel further. Past `src`'s edges is empty.
+pub fn enlarge_alpha(src: &Pixmap, dst: &mut Pixmap, at: (f64, f64), step: f64, tints: &[[u8; 4]; 256]) {
+    let (sw, sh, dw) = (src.width() as usize, src.height() as usize, dst.width() as usize);
+    if sw == 0 || sh == 0 || dw == 0 {
+        return;
+    }
+    let s = src.data().as_chunks::<4>().0;
+    let cols: Vec<Option<(i64, u32)>> = (0..dw).map(|x| lerp_at(at.0 + x as f64 * step, sw)).collect();
+    // One row of `src` between its samples, for every column of `dst`, in 1/256ths of 255.
+    let line = |y: i64, out: &mut [u32]| {
+        let row = usize::try_from(y).ok().filter(|y| *y < sh).and_then(|y| s.get(y * sw..(y + 1) * sw));
+        let a = |x: i64| row.and_then(|r| usize::try_from(x).ok().and_then(|x| r.get(x))).map_or(0, |p| u32::from(p[3]));
+        for (o, c) in out.iter_mut().zip(&cols) {
+            *o = c.map_or(0, |(x, t)| a(x) * (LERP_STEPS as u32 - t) + a(x + 1) * t);
+        }
+    };
+    let (mut top, mut bottom) = (vec![0u32; dw], vec![0u32; dw]);
+    let mut held: Option<i64> = None;
+    for (y, row) in dst.data_mut().as_chunks_mut::<4>().0.chunks_mut(dw).enumerate() {
+        let Some((sy, t)) = lerp_at(at.1 + y as f64 * step, sh) else {
+            row.fill([0; 4]);
+            continue;
+        };
+        if held != Some(sy) {
+            if held == Some(sy - 1) {
+                std::mem::swap(&mut top, &mut bottom);
+            } else {
+                line(sy, &mut top);
+            }
+            line(sy + 1, &mut bottom);
+            held = Some(sy);
+        }
+        let half = (LERP_STEPS * LERP_STEPS / 2) as u32;
+        for ((px, a), b) in row.iter_mut().zip(&top).zip(&bottom) {
+            let v = (a * (LERP_STEPS as u32 - t) + b * t + half) / (LERP_STEPS * LERP_STEPS) as u32;
+            *px = tints.get(v.min(255) as usize).copied().unwrap_or_default();
+        }
+    }
+}
+
 /// Invert the alpha (premultiplied white with alpha 1-a): used for inner shadows.
 pub fn invert_alpha(p: &mut Pixmap) {
     for px in p.data_mut().as_chunks_mut::<4>().0 {
@@ -257,6 +375,22 @@ pub fn mask_by(p: &mut Pixmap, m: &Pixmap, invert: bool) {
         let ma = if invert { 255 - ma } else { ma };
         for c in px.iter_mut() {
             *c = ((u32::from(*c) * ma + 127) / 255) as u8;
+        }
+    }
+}
+
+/// Hide the drop shadow `p` behind a layer that covers `cover` and draws `over` (alpha, times
+/// `opacity`) on top of it, all the same size: a pixel keeps the part of the shadow outside the
+/// cover, scaled up by what the layer lets through there. The layer's own pixel already shows its
+/// share of a pixel along its edge, so cutting that share from the shadow as well would count the
+/// edge twice: a light line where the edge lies over the shadow.
+pub fn hide_behind(p: &mut Pixmap, cover: &Pixmap, over: &Pixmap, opacity: f32) {
+    let alpha = |px: &[u8]| f32::from(px.get(3).copied().unwrap_or(0)) / 255.0;
+    for ((px, c), o) in p.data_mut().as_chunks_mut::<4>().0.iter_mut().zip(cover.data().chunks_exact(4)).zip(over.data().chunks_exact(4)) {
+        let through = 1.0 - alpha(o) * opacity;
+        let keep = if through > 0.0 { ((1.0 - alpha(c)) / through).min(1.0) } else { 0.0 };
+        for v in px.iter_mut() {
+            *v = (f32::from(*v) * keep).round() as u8;
         }
     }
 }
@@ -288,6 +422,22 @@ pub(crate) fn overlap_rows(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, mut f
 /// `max(0, backdrop + source - 1)`, through the W3C general compositing formula), which
 /// tiny-skia lacks.
 pub fn plus_darker(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32) {
+    plus(dst, at, src, opacity, false);
+}
+
+/// Composite `src` at `opacity` onto `dst` (top-left at `at`) with plus-lighter as the reference
+/// tool draws it: the premultiplied colours add up (`min(1, cb + cs)` on an opaque backdrop, the
+/// source counted at its opacity) and the alphas combine as source-over does. tiny-skia's `Plus`
+/// adds the alphas too, so a fill stack over a translucent one came out opaque; the W3C general
+/// formula comes out darker where the sum saturates (a 60% `#444` over 80% grey: 0.92 instead of
+/// 0.96). Both checked on renders of synthetic files.
+pub fn plus_lighter(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32) {
+    plus(dst, at, src, opacity, true);
+}
+
+/// Linear dodge (`lighter`, see [`plus_lighter`]) or burn (the general formula, premultiplied:
+/// `cs (1 - ab) + cb (1 - as) + as ab B(Cb, Cs)`).
+fn plus(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32, lighter: bool) {
     let o = if opacity.is_finite() { opacity.clamp(0.0, 1.0) } else { 0.0 };
     overlap_rows(dst, at, src, |dp, sp, _, _| {
         for (d, s) in dp.chunks_exact_mut(4).zip(sp.chunks_exact(4)) {
@@ -297,12 +447,13 @@ pub fn plus_darker(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32)
                 continue;
             }
             let da = f(d[3]);
+            let alpha = (sa + da - sa * da).clamp(0.0, 1.0);
             for c in 0..3 {
                 let (sc, dc) = (f(s[c]) * o, f(d[c]));
-                let v = sc * (1.0 - da) + dc * (1.0 - sa) + (sa * dc + da * sc - sa * da).max(0.0);
+                let v = if lighter { (sc + dc).min(alpha) } else { sc * (1.0 - da) + dc * (1.0 - sa) + (sa * dc + da * sc - sa * da).max(0.0) };
                 d[c] = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
             }
-            d[3] = ((sa + da - sa * da).clamp(0.0, 1.0) * 255.0).round() as u8;
+            d[3] = (alpha * 255.0).round() as u8;
         }
     });
 }
@@ -484,6 +635,55 @@ mod tests {
                 assert!(fast.data() == slow.data(), "{w}×{h} r {r}");
             }
         }
+    }
+
+    /// Blur timings, the best of several runs: in parallel (a full render's blur) and on one
+    /// thread (a band of a parallel render, the browser). Run in release:
+    /// `cargo test --release -p figcraft-render --lib blur_timings -- --ignored --nocapture`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "timing: run in release with --ignored --nocapture"]
+    fn blur_timings() {
+        let one = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let best = |src: &Pixmap, sigma: f64, runs: u32, on_one: bool| {
+            (0..runs)
+                .map(|_| {
+                    let mut p = src.clone();
+                    let t = std::time::Instant::now();
+                    if on_one {
+                        one.install(|| blur(&mut p, sigma));
+                    } else {
+                        blur(&mut p, sigma);
+                    }
+                    t.elapsed().as_secs_f64() * 1000.0
+                })
+                .fold(f64::MAX, f64::min)
+        };
+        println!("| pixmap | sigma | parallel ms | one thread ms |\n|---|---:|---:|---:|");
+        for (w, h, sigma) in [(1700u32, 1200u32, 48.0), (1700, 1200, 12.0), (600, 400, 6.0)] {
+            let src = noise(w, h, 5);
+            println!("| {w} × {h} | {sigma} | {:.2} | {:.2} |", best(&src, sigma, 15, false), best(&src, sigma, 5, true));
+        }
+    }
+
+    /// The multiply and shift give every quotient a box's sums can have, for every box width up
+    /// to 4,001 pixels (radius 2,000) and for the widest ones.
+    #[test]
+    fn division_by_a_box_width_is_exact() {
+        let widths = (1..=4001u32).step_by(2).chain([65_535, 1_000_001, 2_000_001, (1 << 23) - 1, 1 << 23]);
+        for d in widths {
+            let by = ByWidth::new(d).unwrap();
+            let sums: Box<dyn Iterator<Item = u32>> = if d <= 4001 {
+                Box::new(0..=255 * d)
+            } else {
+                Box::new((0..=255u32).flat_map(move |q| [q * d, (q * d).saturating_sub(1), q * d + d - 1]).filter(move |s| *s <= 255 * d))
+            };
+            for s in sums {
+                assert_eq!(u32::from(by.of(s)), s / d, "{s} / {d}");
+            }
+        }
+        assert!(ByWidth::new((1 << 23) + 1).is_none());
+        assert!(ByWidth::new(0).is_none());
     }
 
     #[test]
