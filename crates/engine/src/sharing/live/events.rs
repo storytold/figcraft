@@ -144,8 +144,9 @@ impl Session {
     pub fn live_poll(&mut self) -> bool {
         let Some(link) = self.live.link.as_mut() else { return false };
         let events = link.poll();
-        let has_deferred = self.live.sessions.values().any(|l| !l.deferred.is_empty() && l.syncing());
-        if events.is_empty() && !has_deferred {
+        // This pass decides afresh whether time runs out with batches left.
+        let sliced = std::mem::take(&mut self.live.sliced);
+        if events.is_empty() && !sliced {
             return false;
         }
         for (id, e) in events {
