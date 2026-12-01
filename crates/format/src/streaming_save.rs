@@ -17,10 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use figcraft_doc::{Document, ImageData, ImageLoader};
 
-use crate::{
-    BRANCH_INDEX, Branch, BranchState, FormatError, NativeBranchEntry, NativeBranchIndex, NativeBranchState, Version, io_err, is_valid_version_id,
-    version_store,
-};
+use crate::{Branch, FormatError, Version, io_err, version_store};
 
 static STREAM_STAGING: AtomicU64 = AtomicU64::new(0);
 
@@ -116,7 +113,8 @@ fn create_staging(path: &Path) -> std::io::Result<(PathBuf, File)> {
 /// Write a `.figcraft` archive with history and branches directly to `path` via a sibling
 /// staging file and atomic rename, streaming image members without buffering the archive in
 /// memory. `before_replace` runs once the archive is written, right before it replaces `path`: an
-/// error leaves `path` alone, and what it returns (a lock) is held until `path` was replaced. Returns the final archive size in bytes.
+/// error leaves `path` alone, and what it returns (a lock) is held until `path` was replaced.
+/// Returns the final archive size in bytes.
 pub fn save_file_with_history<Held>(
     doc: &Document,
     path: &Path,
@@ -129,50 +127,7 @@ pub fn save_file_with_history<Held>(
     let (tmp, file) = create_staging(path).map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))?;
     let write_result = (|| -> Result<u64, FormatError> {
         let mut z = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, file));
-        version_store::write_json_entry(&mut z, "document.json", doc)?;
-
-        let mut written = BTreeSet::new();
-        let branch_images = branches.iter().flat_map(|b| [&b.base.images, &b.head.images].into_iter().chain(b.versions.iter().map(Version::images)));
-        for (hash, img) in std::iter::once(&doc.images).chain(versions.iter().map(Version::images)).chain(branch_images).flatten() {
-            if written.insert(hash.clone()) {
-                version_store::write_image_stream(&mut z, &format!("images/{hash}"), img)?;
-            }
-        }
-        if let Some(t) = thumbnail_png {
-            version_store::write_stored_bytes(&mut z, "thumbnail.png", t)?;
-        }
-        version_store::write_versions(&mut z, "versions", versions)?;
-        if !branches.is_empty() {
-            let mut ids = BTreeSet::new();
-            let mut index = Vec::with_capacity(branches.len());
-            for b in branches {
-                if !is_valid_version_id(&b.id) || !ids.insert(b.id.as_str()) {
-                    return Err(FormatError::Io(format!("invalid or duplicate branch id `{}`", b.id)));
-                }
-                version_store::write_json_entry(&mut z, &format!("branches/{}/base.json", b.id), &b.base)?;
-                version_store::write_json_entry(&mut z, &format!("branches/{}/head.json", b.id), &b.head)?;
-                version_store::write_versions(&mut z, &format!("branches/{}/versions", b.id), &b.versions)?;
-                let images = |d: &Document| d.images.keys().cloned().collect::<Vec<String>>();
-                index.push(NativeBranchEntry {
-                    id: b.id.clone(),
-                    name: b.name.clone(),
-                    time: b.time,
-                    client: b.client,
-                    state: match b.state {
-                        BranchState::Active => NativeBranchState::Active,
-                        BranchState::Merged => NativeBranchState::Merged,
-                        BranchState::Archived => NativeBranchState::Archived,
-                    },
-                    base_images: images(&b.base),
-                    head_images: images(&b.head),
-                });
-            }
-            let branch_bytes = craft_figcraft_format::write_branch_index(&NativeBranchIndex { branches: index }).map_err(io_err)?;
-            version_store::write_deflated_bytes(&mut z, BRANCH_INDEX, &branch_bytes)?;
-        }
-        if let Some(lib) = &doc.published {
-            version_store::write_library(&mut z, lib, &written)?;
-        }
+        version_store::write_archive(&mut z, doc, thumbnail_png, versions, branches)?;
         let mut buf = z.finish().map_err(io_err)?;
         buf.flush().map_err(io_err)?;
         let file = buf.into_inner().map_err(|e| io_err(e.into_error()))?;
