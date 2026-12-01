@@ -238,6 +238,8 @@ mod board_ink_lasso_tests;
 #[cfg(test)]
 mod board_link_tests;
 #[cfg(test)]
+mod board_mindmap_down_tests;
+#[cfg(test)]
 mod board_mindmap_sides_tests;
 #[cfg(test)]
 mod board_mindmap_tests;

@@ -731,8 +731,10 @@ one undo step and returns the ids it made:
   children, or a sibling right after it (the first node has none); the map lays itself out again.
   One undo step. With `edit: true` the app goes on typing in it. A child of the first node goes on
   the side its map grows on (on both sides, the side with fewer children; the right on a tie).
-- `board.mindMapLayout {id?, layout: right|left|both}` → `{id, layout}`: the sides of its first node
-  the map of the given (or selected, or edited) node grows on (`id` in the result: the first node).
+- `board.mindMapLayout {id?, layout: right|left|both|down}` → `{id, layout}`: the sides of its first
+  node the map of the given (or selected, or edited) node grows on, or `down` from it as an org chart
+  (`id` in the result: the first node). An org chart has a row per level under its parent and
+  right-angled lines; turning between columns and rows keeps every node's place among its siblings.
   On both sides the first half of the first node's children (right ones, then left ones, top to
   bottom) go right and the rest left; every node keeps its parent, deeper nodes follow their side,
   and the map lays itself out again. One undo step. The bar over a selected node has it as its

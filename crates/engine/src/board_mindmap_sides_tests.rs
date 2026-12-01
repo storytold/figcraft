@@ -67,7 +67,7 @@ fn a_map_on_both_sides_splits_its_first_nodes_children_and_new_ones_fill_the_sho
 fn a_layout_needs_a_mind_map_node_and_a_known_side() {
     let mut s = board();
     let (root, _, lines) = map(&mut s);
-    assert!(s.execute("board.mindMapLayout", &json!({"id": root, "layout": "down"})).is_err());
+    assert!(s.execute("board.mindMapLayout", &json!({"id": root, "layout": "up"})).is_err());
     assert!(s.execute("board.mindMapLayout", &json!({"id": root})).is_err());
     assert!(s.execute("board.mindMapLayout", &json!({"id": lines[0], "layout": "left"})).is_err());
     assert_eq!(mind_sides(s.doc().unwrap(), lines[0]), None);

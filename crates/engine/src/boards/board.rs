@@ -267,7 +267,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "board.mindMapLayout",
             "Mind map layout",
-            "{id? (a mind map node; default the selected or edited one), layout: right|left|both} → {id (the map's first node), layout}  the sides of the first node its map grows on: on both, the first half of its children (right ones then left ones, top to bottom) go on the right and the rest on the left; every node keeps its parent and the map lays itself out again",
+            "{id? (a mind map node; default the selected or edited one), layout: right|left|both|down} → {id (the map's first node), layout}  the sides of the first node its map grows on, or down from it as an org chart with right-angled lines: on both, the first half of its children (right ones then left ones, top to bottom) go on the right and the rest on the left; every node keeps its parent and its place among its siblings, and the map lays itself out again",
             true,
             mindmap::mind_map_layout
         ),
