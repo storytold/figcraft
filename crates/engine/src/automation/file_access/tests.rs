@@ -139,8 +139,14 @@ fn relative_paths_are_resolved_against_the_working_directory() {
     let f = Fixture::new("relative");
     // The refusal says what the relative path was taken as, since the working folder differs
     // between a headless server and the app it attaches to (#2524).
+    let taken_as = |p: &str| std::path::absolute(p).unwrap().to_string_lossy().into_owned();
     let e = f.rw().check(Path::new("Cargo.toml"), Access::Read).unwrap_err();
-    assert!(e.contains(&std::path::absolute("Cargo.toml").unwrap().to_string_lossy().into_owned()), "{e}");
+    assert!(e.contains(&taken_as("Cargo.toml")), "{e}");
+    // So does one refused inside a root: `..` below a folder that doesn't exist (Windows collapses
+    // `..` when it makes a path absolute, so there a stream name, which is no plain name, instead).
+    let inside = if cfg!(windows) { "missing/a:b" } else { "missing/../Cargo.toml" };
+    let e = here.check(Path::new(inside), Access::Read).unwrap_err();
+    assert!(e.contains(&taken_as(inside)), "{e}");
     // Relative roots too.
     assert_eq!(Roots::new(&[".".into()], &[]).unwrap(), here);
 }
