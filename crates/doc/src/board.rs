@@ -71,6 +71,9 @@ pub enum BoardItem {
         #[serde(default)]
         language: CodeLanguage,
     },
+    /// A card for a web page: a frame holding the page's picture (when it has one), title and
+    /// site, laid out top to bottom.
+    Link { url: String },
 }
 
 impl BoardItem {
@@ -86,6 +89,7 @@ impl BoardItem {
                 | BoardItem::Table
                 | BoardItem::MindNode
                 | BoardItem::CodeBlock { .. }
+                | BoardItem::Link { .. }
         )
     }
 
@@ -138,6 +142,7 @@ impl BoardItem {
             BoardItem::Table => "table",
             BoardItem::MindNode => "mindNode",
             BoardItem::CodeBlock { .. } => "codeBlock",
+            BoardItem::Link { .. } => "link",
         }
     }
 }
