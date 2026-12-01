@@ -473,21 +473,25 @@ impl TextStyle {
     /// Follow a text style's change from `old` to `new`: what these chars set unlike `old` (a
     /// local change) stays, the rest takes `new`'s value.
     pub fn follow_text_style(&mut self, old: &TextStyle, new: &TextStyle) {
-        // A local style name (Bold on a Regular style) implies its own weight, slant and italic:
-        // the style's axis values for those don't reach it, though its other axes do.
-        let own_axes = (self.font_style != old.font_style && self.variations == old.variations).then(|| self.variations.clone());
+        // Axes follow one by one, so a local value of one axis doesn't hold the others back. A
+        // local style name (Bold on a Regular style) implies its own weight, slant and italic: the
+        // style's values for those don't reach it, though its other axes do.
+        let own_style = self.font_style != old.font_style;
+        let mut variations = self.variations.clone();
+        for axis in old.variations.keys().chain(new.variations.keys()) {
+            if (own_style && STYLE_AXES.contains(&axis.as_str())) || variations.get(axis) != old.variations.get(axis) {
+                continue;
+            }
+            match new.variations.get(axis) {
+                Some(v) => variations.insert(axis.clone(), *v),
+                None => variations.remove(axis),
+            };
+        }
         macro_rules! follow {
             ($($f:ident $name:literal),*) => { $( if self.$f == old.$f { self.$f.clone_from(&new.$f); } )* };
         }
         text_style_fields!(follow);
-        if let Some(own) = own_axes {
-            for axis in STYLE_AXES {
-                match own.get(axis) {
-                    Some(v) => self.variations.insert(axis.to_string(), *v),
-                    None => self.variations.remove(axis),
-                };
-            }
-        }
+        self.variations = variations;
         if self.position == old.position && new.position != TextPosition::None {
             self.position = new.position;
         }

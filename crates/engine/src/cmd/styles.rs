@@ -524,8 +524,13 @@ fn apply_style(s: &mut Session, p: &Value) -> Result<Value> {
             let doc = s.doc_mut()?;
             match range {
                 Some((a, b)) => {
+                    // Fields bound to variables come resolved in this layer's modes, as on whole layers.
+                    let def = match crate::style_vars::kind_for(doc, &style, i).into_owned() {
+                        StyleKind::Text { style, .. } => style,
+                        _ => def.clone(),
+                    };
                     if let NodeKind::Text(t) = &mut doc.get_mut(i)?.kind {
-                        t.link_text_style(a, b, def, &style.id);
+                        t.link_text_style(a, b, &def, &style.id);
                         // The list goes to the paragraphs touched; the rest is the layer's.
                         t.take_paragraph_style_in(a, b, paragraph);
                     }

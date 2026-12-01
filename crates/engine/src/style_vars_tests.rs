@@ -268,6 +268,20 @@ fn text_of(s: &Session, n: NodeId) -> figcraft_doc::TextStyle {
 }
 
 #[test]
+fn resetting_some_chars_to_a_bound_style_takes_the_layers_mode() {
+    // #2435: Reset to style on a bolded word of a text in another mode gives the word that mode's
+    // size, as applying the style to the whole layer does.
+    let mut s = Session::new();
+    let (_, t2, body) = body_style(&mut s, None);
+    run(&mut s, "style.bind", json!({"style": body, "field": "fontSize", "variable": "size"}));
+    run(&mut s, "text.style", json!({"id": t2, "start": 0, "end": 2, "fontStyle": "Bold"}));
+    run(&mut s, "style.apply", json!({"ids": [t2], "style": body, "start": 0, "end": 2}));
+    let t = node(&s, t2).kind.text().unwrap().clone();
+    assert_eq!(t.style_at(0).font_style, "Regular");
+    assert_eq!(t.style_at(0).font_size, t.style_at(4).font_size, "the reset word takes the layer's mode, not the default");
+}
+
+#[test]
 fn a_bold_word_keeps_its_weight_as_a_bound_style_follows_modes() {
     // #2435: a word bolded on a text whose style binds its size takes each mode's size and stays
     // bold, in the editor, in a prototype and in a file read back.
