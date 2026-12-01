@@ -466,6 +466,8 @@ mod keymap_tests;
 #[cfg(test)]
 mod layout_suggest_tests;
 #[cfg(test)]
+mod layout_sweep_tests;
+#[cfg(test)]
 mod library_asset_counts_tests;
 #[cfg(test)]
 mod library_beacon_tests;
