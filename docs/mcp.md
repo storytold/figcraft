@@ -2286,6 +2286,19 @@ must not add slots to the gesture. Invalid or missing targets fail atomically. D
 detach bindings on changed paint values (opacity alone keeps the color binding); a text-range edit preserves the node bindings other
 characters still inherit. Each mutating command is one undo step (an interaction can group them).
 
+### Colour contrast
+
+`inspect.contrast {id, at?}` reads what the colour picker's contrast row shows: the WCAG 2 ratio of
+a layer's fills against the nearest solid colour behind it (a layer painted below it, its frame or
+the page). The fills are composited by their alpha, paint opacity and layer opacity first; `at` (a
+character index) reads a text range's fill and size. It returns `{ratio, color, backdrop, text,
+needed: {AA, AAA}, passes: {AA, AAA}}`: `ratio` rounded down to two decimals, `color` the fill as it
+shows, `text` `normal`, `large` (24 px, or 18.66 px at weight 700 or more) or null for a layer that
+isn't text. Text needs 4.5:1 at AA and 7:1 at AAA (large text 3:1 and 4.5:1); other layers 3:1 at
+both levels. When there is no single colour to compare (a gradient, image or blend mode in the fills
+or behind the layer, or characters in different colours) it fails instead of guessing. It changes
+nothing.
+
 ### Paint, effect and layout grid lists
 
 A layer's fills, strokes, effects and layout grids are lists kept **bottom first**: index 0 paints
