@@ -9,7 +9,9 @@
 
 use super::*;
 use crate::breaks::{break_between, grapheme_starts};
-use figcraft_doc::{LeadingTrim, LetterSpacing, LineHeight, ListStyle, ParaList, TextAlignH, TextAutoResize, TextData, TextDecoration, WordBreak};
+use figcraft_doc::{
+    LeadingTrim, LetterSpacing, LineHeight, ListStyle, ParaList, TextAlignH, TextAutoResize, TextData, TextDecoration, WordBreak, WrapStyle,
+};
 
 /// The default face once system fonts are indexed (a Latin face where the system has one, so CJK
 /// and emoji come from fallback faces), or None (skip) on a machine without fonts.
@@ -606,6 +608,24 @@ fn keep_all_still_breaks_a_word_wider_than_the_box() {
     let l = layout(&t, Some(fits + (next - fits) / 4.0), None);
     let got = line_texts(&t, &l);
     assert_eq!(got[0].chars().count(), 4, "an unbreakable word still breaks at the box: {got:?}");
+}
+
+#[test]
+fn keep_all_balance_and_pretty_keep_korean_words_whole() {
+    if face().is_none() {
+        return;
+    }
+    // Balance narrows only while no line ends inside a word; a narrower box would give
+    // "가나다 / 라 마" (two lines still), which breaks 가나다라 mid-word.
+    for style in [WrapStyle::Balance, WrapStyle::Pretty] {
+        let mut t = text("가나다라 마", TextAutoResize::Height);
+        t.word_break = WordBreak::KeepAll;
+        t.set_wrap_style(style);
+        let natural = layout(&t, None, None);
+        let (fits, next) = (natural.caret(5).0, natural.caret(6).0);
+        let l = layout(&t, Some(fits + (next - fits) / 4.0), None);
+        assert_eq!(line_texts(&t, &l), ["가나다라 ", "마"], "{style:?}");
+    }
 }
 
 #[test]
