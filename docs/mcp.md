@@ -729,7 +729,16 @@ one undo step and returns the ids it made:
 - `board.mindMapAdd {id?, relation?: child|sibling, text?, edit?}` → `{id, text, connector}`: a node
   of the map that the given (or selected, or edited) one belongs to: a child below its other
   children, or a sibling right after it (the first node has none); the map lays itself out again.
-  One undo step. With `edit: true` the app goes on typing in it.
+  One undo step. With `edit: true` the app goes on typing in it. A child of the first node goes on
+  the side its map grows on (on both sides, the side with fewer children; the right on a tie).
+- `board.mindMapLayout {id?, layout: right|left|both|down}` → `{id, layout}`: the sides of its first
+  node the map of the given (or selected, or edited) node grows on, or `down` from it as an org chart
+  (`id` in the result: the first node). An org chart has a row per level under its parent and
+  right-angled lines; turning between columns and rows keeps every node's place among its siblings.
+  On both sides the first half of the first node's children (right ones, then left ones, top to
+  bottom) go right and the rest left; every node keeps its parent, deeper nodes follow their side,
+  and the map lays itself out again. One undo step. The bar over a selected node has it as its
+  Layout menu (#2642).
 - `board.codeBlock {x?, y?, language?, text?, width?, parent?, edit?}` → `{id, text, language}`: a code
   block (`codeBlock` with its `language`): a dark panel holding monospace text (Liberation Mono 16 on a
   24 line where it is embedded or installed). `language` is `bash cpp css go graphql html javascript json

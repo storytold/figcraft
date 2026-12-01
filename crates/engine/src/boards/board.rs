@@ -77,7 +77,7 @@ pub use items::{CONNECTED_GAP, connected_place};
 pub use items::{STICKY_TEXT_SIZE, edit_text, owner_of_text, text_of};
 use items::{add_connected, ink_cmd, next_sticky, shape_cmd, stamp_cmd, sticky_cmd};
 pub(crate) use mindmap::settle_mind_maps;
-pub use mindmap::{mind_node_target, mind_sibling};
+pub use mindmap::{MindSides, mind_node_target, mind_sibling, mind_sides};
 pub(crate) use reshape::path_handle_at;
 pub use reshape::selected_connector_handles;
 
@@ -263,6 +263,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "{id? (a mind map node; default the selected or edited one), relation?: child|sibling (default child), text?, edit? (start typing in it; default false)} → {id, text, connector}  a child below the node's other children, or a sibling right after it; the map lays itself out again",
             true,
             mindmap::mind_map_add
+        ),
+        spec!(
+            "board.mindMapLayout",
+            "Mind map layout",
+            "{id? (a mind map node; default the selected or edited one), layout: right|left|both|down} → {id (the map's first node), layout}  the sides of the first node its map grows on, or down from it as an org chart with right-angled lines: on both, the first half of its children (right ones then left ones, top to bottom) go on the right and the rest on the left; every node keeps its parent and its place among its siblings, and the map lays itself out again",
+            true,
+            mindmap::mind_map_layout
         ),
         spec!(
             "board.codeBlock",
