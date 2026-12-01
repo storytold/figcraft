@@ -659,6 +659,7 @@ fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Infer direction, gap and padding from visible, non-absolute children, matching the layout flow.
+/// Layers lined up in rows and columns (two or more of each, one layer per cell) make a grid.
 fn infer_layout(doc: &Document, frame: NodeId) -> AutoLayout {
     let Some(f) = doc.node(frame) else { return AutoLayout::default() };
     let boxes: Vec<Rect> = figcraft_layout::flow_children(doc, frame)
@@ -668,6 +669,19 @@ fn infer_layout(doc: &Document, frame: NodeId) -> AutoLayout {
         .collect();
     if boxes.is_empty() {
         return AutoLayout { padding: [10.0; 4], gap: 10.0, ..Default::default() };
+    }
+    let all = boxes.iter().copied().reduce(|a, b| a.union(b)).unwrap_or_default();
+    let pad = [all.y0.max(0.0), (f.width - all.x1).max(0.0), (f.height - all.y1).max(0.0), all.x0.max(0.0)].map(f64::round);
+    if let Some((rows, columns, row_gap, column_gap)) = grid_of(&boxes) {
+        return AutoLayout {
+            mode: LayoutMode::Grid,
+            grid_rows: rows,
+            grid_columns: columns,
+            gap: column_gap,
+            cross_gap: row_gap,
+            padding: pad,
+            ..Default::default()
+        };
     }
     // A column's layers, taken top to bottom, overlap across (in x) more than a row's, taken left
     // to right, overlap in y. Only when that ties (no overlap either way) does the longer side win.
@@ -684,8 +698,6 @@ fn infer_layout(doc: &Document, frame: NodeId) -> AutoLayout {
     let gaps: Vec<f64> =
         sorted.windows(2).filter_map(|w| Some(if vertical { w.get(1)?.y0 - w.first()?.y1 } else { w.get(1)?.x0 - w.first()?.x1 })).collect();
     let gap = if gaps.is_empty() { 10.0 } else { (gaps.iter().sum::<f64>() / gaps.len() as f64).max(0.0).round() };
-    let all = boxes.iter().copied().reduce(|a, b| a.union(b)).unwrap_or_default();
-    let pad = [all.y0.max(0.0), (f.width - all.x1).max(0.0), (f.height - all.y1).max(0.0), all.x0.max(0.0)].map(f64::round);
     AutoLayout { mode: if vertical { LayoutMode::Vertical } else { LayoutMode::Horizontal }, gap, padding: pad, ..Default::default() }
 }
 
@@ -713,9 +725,49 @@ fn neighbour_overlap(boxes: &[Rect], vertical: bool) -> f64 {
         .sum()
 }
 
-/// Sort unmasked spans by position along the layout axis. Masks stay at their original indices;
+/// Each box's band (row for `rows`, else column) and the band count: sorted by centre, a box
+/// whose centre lies past the end of its band's first box starts the next band.
+fn bands_of(boxes: &[Rect], rows: bool) -> (Vec<usize>, usize) {
+    let span = |b: &Rect| if rows { (b.y0, b.y1) } else { (b.x0, b.x1) };
+    let centre = |b: &Rect| (span(b).0 + span(b).1) / 2.0;
+    let mut order: Vec<(usize, &Rect)> = boxes.iter().enumerate().collect();
+    order.sort_by(|a, b| centre(a.1).total_cmp(&centre(b.1)));
+    let mut band = vec![0; boxes.len()];
+    let (mut count, mut end) = (0, f64::NEG_INFINITY);
+    for (i, b) in order {
+        if centre(b) > end {
+            count += 1;
+            end = span(b).1;
+        }
+        if let Some(slot) = band.get_mut(i) {
+            *slot = count - 1;
+        }
+    }
+    (band, count)
+}
+
+/// Rows, columns, row gap and column gap when the boxes fill a grid of at least two rows and two
+/// columns with one box per cell; each gap is the rounded mean space between neighbouring bands.
+fn grid_of(boxes: &[Rect]) -> Option<(u32, u32, f64, f64)> {
+    let (row, rows) = bands_of(boxes, true);
+    let (column, columns) = bands_of(boxes, false);
+    let cells: std::collections::HashSet<(usize, usize)> = row.iter().copied().zip(column.iter().copied()).collect();
+    if rows < 2 || columns < 2 || rows * columns != boxes.len() || cells.len() != boxes.len() {
+        return None;
+    }
+    let gap = |band: &[usize], count: usize, lo: fn(&Rect) -> f64, hi: fn(&Rect) -> f64| {
+        let edge = |k: usize, pick: fn(&Rect) -> f64, init: f64, fold: fn(f64, f64) -> f64| {
+            boxes.iter().zip(band).filter(|(_, b)| **b == k).map(|(r, _)| pick(r)).fold(init, fold)
+        };
+        let sum: f64 = (1..count).map(|k| edge(k, lo, f64::MAX, f64::min) - edge(k - 1, hi, f64::MIN, f64::max)).sum();
+        (sum / (count - 1) as f64).max(0.0).round()
+    };
+    Some((u32::try_from(rows).ok()?, u32::try_from(columns).ok()?, gap(&row, rows, |r| r.y0, |r| r.y1), gap(&column, columns, |r| r.x0, |r| r.x1)))
+}
+
+/// Sort unmasked spans by position along the layout axis (a grid: by row, then across it). Masks stay at their original indices;
 /// each visible mask's following content keeps its paint order until the next mask, hidden or not.
-fn sort_layout_children(doc: &Document, kids: &mut [NodeId], vertical: bool) {
+fn sort_layout_children(doc: &Document, kids: &mut [NodeId], mode: LayoutMode) {
     let mut start = 0;
     let mut masked = false;
     for end in 0..=kids.len() {
@@ -724,11 +776,17 @@ fn sort_layout_children(doc: &Document, kids: &mut [NodeId], vertical: bool) {
             continue;
         }
         if !masked && let Some(span) = kids.get_mut(start..end) {
-            span.sort_by(|a, b| {
-                let pa = doc.node(*a).map(|n| figcraft_geom::transform_rect_bbox(n.transform, n.local_rect())).unwrap_or_default();
-                let pb = doc.node(*b).map(|n| figcraft_geom::transform_rect_bbox(n.transform, n.local_rect())).unwrap_or_default();
-                if vertical { pa.y0.total_cmp(&pb.y0) } else { pa.x0.total_cmp(&pb.x0) }
-            });
+            let boxes: Vec<Rect> = span
+                .iter()
+                .map(|id| doc.node(*id).map(|n| figcraft_geom::transform_rect_bbox(n.transform, n.local_rect())).unwrap_or_default())
+                .collect();
+            let rows = if mode == LayoutMode::Grid { bands_of(&boxes, true).0 } else { vec![0; boxes.len()] };
+            let mut keyed: Vec<(usize, f64, NodeId)> =
+                span.iter().zip(&boxes).zip(rows).map(|((id, b), row)| (row, if mode == LayoutMode::Vertical { b.y0 } else { b.x0 }, *id)).collect();
+            keyed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+            for (slot, (_, _, id)) in span.iter_mut().zip(keyed) {
+                *slot = id;
+            }
         }
         start = end + 1;
         masked = mask.is_some_and(|n| n.visible);
@@ -784,7 +842,10 @@ fn add_layout(doc: &Document, frame: NodeId, new_wrap: bool, group: bool, dir: O
     boxes.sort_by(|a, b| if vertical { a.y0.total_cmp(&b.y0) } else { a.x0.total_cmp(&b.x0) });
     let gaps: Vec<f64> =
         boxes.windows(2).filter_map(|w| Some(if vertical { w.get(1)?.y0 - w.first()?.y1 } else { w.get(1)?.x0 - w.first()?.x1 })).collect();
-    al.gap = if gaps.is_empty() { 10.0 } else { (gaps.iter().sum::<f64>() / gaps.len() as f64).max(0.0).round() };
+    if al.mode != LayoutMode::Grid {
+        // A grid keeps the row and column gaps `infer_layout` measured.
+        al.gap = if gaps.is_empty() { 10.0 } else { (gaps.iter().sum::<f64>() / gaps.len() as f64).max(0.0).round() };
+    }
     let all = boxes.iter().copied().reduce(|a, b| a.union(b)).unwrap_or_default();
     let (left, top) = (all.x0.max(0.0).round(), all.y0.max(0.0).round());
     al.padding = if wrapped { [0.0; 4] } else { [top, left, top, left] };
@@ -838,7 +899,7 @@ fn layout_add(s: &mut Session, p: &Value) -> Result<Value> {
         let plan = add_layout(doc, *f, !in_place, single_group, dir.as_deref());
         let al = plan.layout;
         let mut kids = doc.get(*f)?.children.clone();
-        sort_layout_children(doc, &mut kids, al.mode == LayoutMode::Vertical);
+        sort_layout_children(doc, &mut kids, al.mode);
         let empty = doc.node(*f).is_some_and(|n| n.children.iter().filter_map(|c| doc.node(*c)).all(|c| !c.visible || c.child_layout.absolute));
         let n = doc.get_mut(*f)?;
         n.children = kids;
