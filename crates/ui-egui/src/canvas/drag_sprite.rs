@@ -21,7 +21,7 @@ use std::sync::{Arc, Weak};
 
 use egui::{Color32, Rect, pos2};
 use figcraft_color::BlendMode;
-use figcraft_doc::{Document, NodeId, NodeKind};
+use figcraft_doc::{Document, EffectKind, NodeId, NodeKind};
 use web_time::Instant;
 
 use super::{CanvasState, FigApp};
@@ -242,11 +242,16 @@ fn ordinary(b: BlendMode) -> bool {
 }
 
 /// Whether layer `id` can be drawn apart from the rest: it blends normally and what it sits in is
-/// plain (its own effects are drawn with it).
+/// plain (its own effects are drawn with it, unless a shadow of it blends by another mode with
+/// what lies beneath, which the sprite doesn't hold).
 fn plain(doc: &Document, id: NodeId, clip: &mut Option<figcraft_geom::Rect>) -> bool {
     let Some(n) = doc.node(id) else { return false };
     // Its own effects are drawn into the sprite (backdrop ones read where it is: see [`Live`]).
-    if !ordinary(n.blend) || n.is_mask {
+    let blended_shadow = n
+        .effects
+        .iter()
+        .any(|e| e.visible && matches!(&e.kind, EffectKind::DropShadow(s) | EffectKind::InnerShadow(s) if !ordinary(s.blend) && s.color.a > 0.0));
+    if !ordinary(n.blend) || n.is_mask || blended_shadow {
         return false;
     }
     if n.parent.and_then(|p| doc.node(p)).is_none() {
@@ -514,6 +519,24 @@ mod plain_tests {
         assert!(super::plan(&ctx, &base, &[sec], of, 1.0, 1.0, 4096, 1e9).is_some(), "light: a sprite");
         crate::theme::apply(&ctx, crate::theme::Tokens::dark());
         assert!(super::plan(&ctx, &base, &[sec], of, 1.0, 1.0, 4096, 1e9).is_none(), "dark: the canvas draws its dark tones");
+    }
+
+    #[test]
+    fn a_layer_whose_shadow_blends_by_another_mode_is_not_plain() {
+        // A multiply shadow darkens what lies under it, which the sprite's transparent surface lacks.
+        let mut s = Session::new();
+        let r = rect(&mut s, 0.0);
+        let mut doc = s.doc().unwrap().clone();
+        for e in [figcraft_doc::Effect::drop_shadow(), figcraft_doc::Effect::inner_shadow()] {
+            doc.node_mut(r).unwrap().effects = vec![e];
+            assert!(plain(&doc, r, &mut None), "a normal shadow is drawn with the layer");
+            if let figcraft_doc::EffectKind::DropShadow(sh) | figcraft_doc::EffectKind::InnerShadow(sh) =
+                &mut doc.node_mut(r).unwrap().effects[0].kind
+            {
+                sh.blend = figcraft_color::BlendMode::Multiply;
+            }
+            assert!(!plain(&doc, r, &mut None), "a multiply shadow keeps the old way");
+        }
     }
 
     #[test]
