@@ -486,6 +486,8 @@ mod node_create_tree_tests;
 #[cfg(test)]
 mod node_find_tests;
 #[cfg(test)]
+mod node_link_tests;
+#[cfg(test)]
 mod node_set_refusals_tests;
 #[cfg(test)]
 mod normalize_guard_tests;

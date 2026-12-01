@@ -69,11 +69,11 @@ pub fn record_recent(app: &mut FigApp, key: &str) {
     r.truncate(figcraft_engine::MAX_RECENT_ACTIONS);
 }
 
-/// Put `id`'s link (`figcraft://node/<id>`) on the clipboard and say so. It goes through the
+/// Put `id`'s link ([`figcraft_doc::NodeId::link`]) on the clipboard and say so. It goes through the
 /// control-channel fence (`clipboard_set_text`): a synthetic gesture never replaces the user's
 /// clipboard.
 pub(crate) fn copy_link(app: &mut FigApp, id: figcraft_doc::NodeId) {
-    app.clipboard_set_text(&format!("figcraft://node/{}", id.0));
+    app.clipboard_set_text(&id.link());
     app.toast(tr("Link copied"));
 }
 
