@@ -45,6 +45,10 @@ impl LiveLink for Mock {
         self.0.lock().unwrap().automation_join_allowed && allowed_servers.iter().any(|server| link.contains(server))
     }
 
+    fn automation_server_allowed(&self, server: &str, allowed_servers: &[String]) -> bool {
+        self.0.lock().unwrap().automation_join_allowed && allowed_servers.iter().any(|allowed| server.starts_with(allowed.as_str()))
+    }
+
     fn host(&mut self, session: u64, opts: HostOptions) -> Result<SessionInfo, String> {
         let mut s = self.0.lock().unwrap();
         s.session = session;
@@ -111,7 +115,7 @@ impl LiveLink for Mock {
 }
 
 #[test]
-fn confined_headless_session_may_join_only_an_explicitly_allowed_server() {
+fn confined_headless_session_may_reach_only_an_explicitly_allowed_server() {
     let dir = std::env::temp_dir().join(format!("figcraft-join-allow-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let roots = Arc::new(
@@ -138,12 +142,20 @@ fn confined_headless_session_may_join_only_an_explicitly_allowed_server() {
             )
             .is_err()
         );
-        assert!(s.execute("collab.publish", &json!({"server": "wss://figcraft.example.com/"})).is_err());
+        // Publishing and sharing online reach the allowed server (its key stays in the address),
+        // and no other.
+        assert!(s.execute("collab.publish", &json!({"server": "wss://elsewhere.example.com/?key=k"})).is_err());
+        assert!(s.execute("collab.share", &json!({"via": "online", "server": "wss://elsewhere.example.com/"})).is_err());
+        assert!(s.execute("collab.publish", &json!({"server": "wss://figcraft.example.com/?key=k"})).is_ok());
+        assert!(s.execute("collab.share", &json!({"via": "online", "server": "wss://figcraft.example.com/"})).is_ok());
         assert!(s.execute("collab.host", &json!({})).is_err());
+        assert!(s.execute("collab.share", &json!({"via": "local"})).is_err());
         assert!(s.execute("plugin.directory.list", &json!({"server": "wss://figcraft.example.com/"})).is_err());
     });
     assert_eq!(script.lock().unwrap().joined.len(), 1);
-    assert!(script.lock().unwrap().published.is_empty());
+    let published: Vec<String> = script.lock().unwrap().published.iter().map(|o| o.server.clone()).collect();
+    assert_eq!(published, ["wss://figcraft.example.com/?key=k", "wss://figcraft.example.com/"]);
+    assert!(script.lock().unwrap().hosted.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

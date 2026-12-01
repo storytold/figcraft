@@ -150,14 +150,18 @@ pub(crate) fn reachable(addr: SocketAddr) -> SocketAddr {
     SocketAddr::new(ip, addr.port())
 }
 
+/// `server` is within one of the automation allowlist's servers (each without a query or key).
+fn allowed(server: &Endpoint, allowed_servers: &[String]) -> bool {
+    allowed_servers.iter().any(|allowed| Endpoint::parse(allowed).is_ok_and(|(endpoint, query)| query.is_empty() && server.is_within(&endpoint)))
+}
+
 impl LiveLink for NetLink {
     fn automation_join_allowed(&self, link: &str, allowed_servers: &[String]) -> bool {
-        let Ok((invite, _)) = Invite::parse_join(link) else {
-            return false;
-        };
-        allowed_servers
-            .iter()
-            .any(|allowed| Endpoint::parse(allowed).is_ok_and(|(endpoint, query)| query.is_empty() && invite.server.is_within(&endpoint)))
+        Invite::parse_join(link).is_ok_and(|(invite, _)| allowed(&invite.server, allowed_servers))
+    }
+
+    fn automation_server_allowed(&self, server: &str, allowed_servers: &[String]) -> bool {
+        Endpoint::parse(server).is_ok_and(|(endpoint, _)| allowed(&endpoint, allowed_servers))
     }
 
     /// Host the open file on `o.bind`: a join code's short secret when `o.short`, and a second,

@@ -251,7 +251,7 @@ fn attach_token(addr: &str, app: &craft_control::auth::App) -> Option<String> {
 
 /// The roots a headless MCP session is confined to: both kinds are required, and the servers in
 /// `allowed_servers` (ws:// or wss:// addresses without a query or key) are the only ones
-/// `collab.join` may reach.
+/// `collab.join`, `collab.publish` and `collab.share` may reach.
 fn mcp_roots(roots: &RootArgs, allowed_servers: &[String]) -> CliResult<figcraft_engine::file_access::Roots> {
     if roots.automation_read_root.is_empty() || roots.automation_write_root.is_empty() {
         return Err(CliError::Usage("headless mcp requires both --automation-read-root and --automation-write-root".into()));
