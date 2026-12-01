@@ -77,3 +77,39 @@ fn zero_size_frames_are_not_screens() {
     ex(&mut s, "edit.delete", json!({"ids": [a]}));
     assert!(s.execute("file.exportPrototypeHtml", &json!({})).is_err(), "only zero-size frames: nothing to show");
 }
+
+#[test]
+fn hidden_sections_hide_their_frames_and_unplayed_link_details_are_reported() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+    let b = idv(&ex(&mut s, "frame.create", json!({"x": 1000, "y": 0, "width": 100, "height": 100})));
+    let c = idv(&ex(&mut s, "frame.create", json!({"x": 2000, "y": 0, "width": 100, "height": 100})));
+    let shown = idv(&ex(&mut s, "node.create", json!({"type": "section", "x": 900, "y": -100, "width": 400, "height": 400})));
+    let hidden = idv(&ex(&mut s, "node.create", json!({"type": "section", "x": 1900, "y": -100, "width": 400, "height": 400})));
+    ex(&mut s, "node.reparent", json!({"ids": [b], "parent": shown}));
+    ex(&mut s, "node.reparent", json!({"ids": [c], "parent": hidden}));
+    ex(&mut s, "node.set", json!({"ids": [hidden], "visible": false}));
+    let go = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20, "parent": a})));
+    let later = idv(&ex(&mut s, "shape.rectangle", json!({"x": 50, "y": 50, "width": 20, "height": 20, "parent": a})));
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": go, "actions": [{"type": "navigate", "dest": shown}, {"type": "openUrl", "url": "https://example.com"}]}),
+    );
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": later, "trigger": {"type": "mouseDown"}, "delayMs": 500, "action": {"type": "navigate", "dest": b}}),
+    );
+    ex(&mut s, "proto.flow.add", json!({"start": c}));
+
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    assert_eq!(r["frames"], 2, "the frame in the hidden section is not a screen");
+    let html = html_of(&r);
+    assert!(screen(&html, 0).contains("class=\"s start\""), "a flow starting in a hidden section falls back to the first screen");
+    assert!(screen(&html, 0).contains("href=\"#s1\""), "the section link opens its frame");
+    let warnings = r["warnings"].to_string();
+    for w in ["after its first", "delays", "section"] {
+        assert!(warnings.contains(w), "{w}: {warnings}");
+    }
+}

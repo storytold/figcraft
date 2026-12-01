@@ -38,7 +38,7 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
     let frames: Vec<(NodeId, Rect)> = doc
         .top_frames(page)
         .into_iter()
-        .filter(|f| doc.node(*f).is_some_and(|n| n.visible))
+        .filter(|f| std::iter::once(*f).chain(doc.ancestors(*f)).all(|a| doc.node(a).is_some_and(|n| n.visible)))
         .filter_map(|f| doc.world_bounds(f).filter(|b| b.width() > 0.0 && b.height() > 0.0).map(|b| (f, b)))
         .collect();
     if frames.is_empty() {
@@ -109,18 +109,26 @@ fn link_of(doc: &Document, node: NodeId, index: &HashMap<NodeId, usize>, left_ou
             left_out.insert(format!("\u{201c}{}\u{201d} interactions", trigger_kind(&it.trigger)));
             continue;
         }
+        if it.delay_secs() > 0.0 {
+            left_out.insert("delays (links act at once)".into());
+        }
         if it.transition != Transition::Instant {
             left_out.insert("transitions (screens change instantly)".into());
         }
         for a in &it.actions {
             let found = match a {
-                Action::Navigate { dest, .. } => match crate::proto_run::navigate_target(doc, *dest, &HashMap::new()).and_then(|f| index.get(&f)) {
-                    Some(j) => Some(Link::Screen(*j)),
-                    None => {
-                        left_out.insert("links to frames on other pages or hidden frames".into());
-                        None
+                Action::Navigate { dest, .. } => {
+                    if doc.node(*dest).is_some_and(|n| matches!(n.kind, NodeKind::Section { .. })) {
+                        left_out.insert("returning to a section's last shown frame (links open its first)".into());
                     }
-                },
+                    match crate::proto_run::navigate_target(doc, *dest, &HashMap::new()).and_then(|f| index.get(&f)) {
+                        Some(j) => Some(Link::Screen(*j)),
+                        None => {
+                            left_out.insert("links to frames on other pages or hidden frames".into());
+                            None
+                        }
+                    }
+                }
                 Action::Back => Some(Link::Back),
                 Action::OpenUrl { url, new_tab } if is_web_link(url) => Some(Link::Url { url: url.clone(), new_tab: *new_tab }),
                 Action::OpenUrl { .. } => {
