@@ -107,6 +107,8 @@ fn import_text_styles(doc: &mut Document, entries: &Value, ids: &BTreeMap<Variab
     }
     let (mut added, mut updated) = (0, 0);
     let mut touched = Vec::new();
+    // The styles as they were: text that changed some chars on top of one keeps those changes.
+    let before = doc.styles.clone();
     for (i, e) in list.iter().take(MAX_TEXT_STYLES).enumerate() {
         let name = e.get("name").and_then(Value::as_str).and_then(super::variables::clean_name);
         let (Some(name), Some(style)) = (name, e.get("style").filter(|x| x.is_object())) else {
@@ -134,7 +136,8 @@ fn import_text_styles(doc: &mut Document, entries: &Value, ids: &BTreeMap<Variab
     }
     crate::style_vars::settle(doc);
     for sid in touched {
-        super::styles::propagate_style(doc, &sid);
+        let old = before.iter().find(|s| s.id == sid);
+        super::styles::propagate_style(doc, &sid, old);
     }
     (added, updated)
 }
