@@ -70,6 +70,8 @@ pub struct Job {
     pub dots: Option<figcraft_render::Dots>,
     /// The document's [`figcraft_engine::DocState::uid`]: images of other files are never shown.
     pub uid: u64,
+    /// A transient render belongs to this highlighter gesture, never to the page's stable image.
+    pub highlighter_generation: Option<u64>,
     /// A coarse preview may come first when the zoom changes (not in pixel preview, whose pixels
     /// are the point).
     pub zoom_preview: bool,
@@ -111,6 +113,7 @@ pub struct Done {
     /// What it is an image of ([`Job::uid`], [`Job::page`]).
     pub uid: u64,
     pub page: NodeId,
+    pub highlighter_generation: Option<u64>,
     /// A coarse preview, refined by a later image unless a newer request replaced it.
     pub coarse: bool,
     /// The image leaves out the layers of [`Job::skip`] (a drag's base render): not the page's complete image.
@@ -191,9 +194,10 @@ fn run(job: &Job, view: &View, retained: &mut Retained, coarse: bool) -> Option<
 
 /// The image `pix` of `view`, rendered for `job` in `ms`. With `patched`, only those areas of it
 /// (see [`Pixels::Patches`]): the caller knows the canvas holds the rest. A soft proof stripes the
-/// whole image, so it is always handed over whole.
+/// whole image, and a highlighter preview has a texture of its own, so both are always handed over whole.
 fn done(job: &Job, view: View, pix: &Pixmap, work: Work, ms: f64, coarse: bool, patched: Option<&[[u32; 4]]>) -> Done {
-    let patches = patched.filter(|_| !job.proof).and_then(|areas| screen_patches(pix, areas, job.doc.color_profile));
+    let patches =
+        patched.filter(|_| !job.proof && job.highlighter_generation.is_none()).and_then(|areas| screen_patches(pix, areas, job.doc.color_profile));
     let image = match patches {
         Some(parts) => Pixels::Patches(parts),
         None => {
@@ -204,7 +208,20 @@ fn done(job: &Job, view: View, pix: &Pixmap, work: Work, ms: f64, coarse: bool, 
             Pixels::Whole(image)
         }
     };
-    Done { image, frame: 0, view, ms, work, uid: job.uid, page: job.page, coarse, skipped: !job.skip.is_empty(), at: job.at, seq: 0 }
+    Done {
+        image,
+        frame: 0,
+        view,
+        ms,
+        work,
+        uid: job.uid,
+        page: job.page,
+        highlighter_generation: job.highlighter_generation,
+        coarse,
+        skipped: !job.skip.is_empty(),
+        at: job.at,
+        seq: 0,
+    }
 }
 
 /// The coarse image around the view is this many views wide and tall, centred on it.
@@ -327,6 +344,7 @@ struct Stepping {
 fn same_settings(a: &Job, b: &Job) -> bool {
     a.uid == b.uid
         && a.page == b.page
+        && a.highlighter_generation == b.highlighter_generation
         && a.view.scale.to_bits() == b.view.scale.to_bits()
         && (a.view.width, a.view.height) == (b.view.width, b.view.height)
         && a.outline == b.outline
@@ -789,7 +807,7 @@ impl Worker {
                 {
                     break;
                 }
-                if refined_job {
+                if refined_job && job.highlighter_generation.is_none() {
                     // Asked before the send (and before this request counts as done), so `in_flight`
                     // holds until the surround thread is done with it. Without that thread (it failed
                     // to start) the page colour shows past the edge.

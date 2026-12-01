@@ -135,6 +135,14 @@ pub struct BoardTool {
     pub highlighter_weight: f64,
 }
 
+impl BoardTool {
+    /// A board ink tool's current colour, stroke width and opacity.
+    pub fn ink_style(&self, highlighter: bool) -> (Color, f64, f32) {
+        let opacity = if highlighter { HIGHLIGHTER.1 } else { MARKER.1 };
+        if highlighter { (self.highlighter, self.highlighter_weight, opacity) } else { (self.marker, self.marker_weight, opacity) }
+    }
+}
+
 impl Default for BoardTool {
     fn default() -> Self {
         let first = BOARD_COLORS.first().map_or(Color::WHITE, |c| c.1);

@@ -524,12 +524,21 @@ fn pen_overlay(app: &FigApp, painter: &egui::Painter, zoom: f64) {
     let ov = &app.session.tool.overlay;
     if !ov.pen.is_empty() {
         let pts: Vec<Pos2> = ov.pen.iter().map(|[x, y]| app.to_screen(*x, *y)).collect();
-        if app.session.tool.tool == ToolId::Pencil {
-            // The stroke it will make, in its colour and weight (at least a point when zoomed out):
-            // white over a dark page or frame, as the stroke will be (#1741), or the ink chosen (#2395).
-            let weight = app.session.tool.pencil_ink.weight;
-            let color = ov.pen_color.unwrap_or(figcraft_engine::tools::PENCIL_STROKE.0);
-            painter.add(Shape::line(pts, stroke(doc_c32(painter.ctx(), color), ((weight * zoom) as f32).max(1.0))));
+        let ink = match app.session.tool.tool {
+            // The stroke it will make, in its colour and weight: white over a dark page or frame, as
+            // the stroke will be (#1741), or the ink chosen (#2395).
+            ToolId::Pencil => Some((ov.pen_color.unwrap_or(figcraft_engine::tools::PENCIL_STROKE.0), app.session.tool.pencil_ink.weight)),
+            ToolId::Marker => {
+                let (color, weight, opacity) = app.session.tool.board.ink_style(false);
+                Some((color.with_alpha(color.a * opacity), weight))
+            }
+            _ => None,
+        };
+        if let Some((color, weight)) = ink {
+            let width = (weight * zoom) as f32;
+            // The pencil's line is at least a point when zoomed out.
+            let width = if app.session.tool.tool == ToolId::Pencil { width.max(1.0) } else { width };
+            painter.add(Shape::line(pts, stroke(doc_c32(painter.ctx(), color), width)));
         } else {
             for [x0, y0, x1, y1] in &ov.pen_handles {
                 bezier_handle(painter, app.to_screen(*x0, *y0), app.to_screen(*x1, *y1), 3.5, Color32::WHITE);
