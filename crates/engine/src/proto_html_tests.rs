@@ -37,7 +37,7 @@ fn clicks_become_links_between_screens_and_the_rest_is_reported() {
     let (home, details) = (screen(&html, 0), screen(&html, 1));
     assert!(home.contains("href=\"#s1\""), "the click navigates to the other screen");
     assert!(home.contains("Go &lt;on&gt;") && !html.contains("<on>"), "layer names are escaped");
-    assert!(details.contains("history.back()"), "back goes back");
+    assert!(details.contains("if(history.state)history.back()"), "back only goes back to a screen the prototype showed");
     assert!(!html.contains("javascript:alert"), "only web links leave the prototype");
     assert!(details.contains("class=\"s start\""), "the flow's start shows first");
     assert!(html.find("id=\"s1\"").unwrap() > html.find("id=\"s0\"").unwrap(), "the start screen comes last, after the screens that hide it");

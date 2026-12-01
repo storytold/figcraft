@@ -16,6 +16,10 @@ use crate::dev::codegen::html::attr_escape;
 /// Longest image side: big desktop frames export below 2x rather than as huge files.
 const MAX_SIDE: f64 = 8192.0;
 
+/// Screen links mark the history entry they make, so Back never leaves the prototype for the page
+/// it was opened from (that entry, and a `#s…` URL followed from elsewhere, carry no mark).
+const NAV_SCRIPT: &str = "document.addEventListener('click',e=>{const a=e.target.closest('a[href^=\"#s\"]');if(a){e.preventDefault();if(a.hash!==location.hash){location.hash=a.hash;history.replaceState(1,'')}}})";
+
 /// What one hotspot does in the exported page.
 enum Link {
     Screen(usize),
@@ -62,9 +66,8 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
             let Some(link) = link_of(&doc, node, &index, &mut left_out) else { continue };
             let href = match &link {
                 Link::Screen(j) => format!("#s{j}"),
-                // Only back within this page: with no screen visited yet there is nothing to go back to.
-                // shortcut: a file opened with a `#s…` URL from another page counts that page as visited.
-                Link::Back => "javascript:if(location.hash)history.back()".into(),
+                // Only entries the page's own links made (see the script) go back to another screen.
+                Link::Back => "javascript:if(history.state)history.back()".into(),
                 Link::Url { url, .. } => attr_escape(url),
             };
             let target = if matches!(link, Link::Url { new_tab: true, .. }) { " target=\"_blank\" rel=\"noopener noreferrer\"" } else { "" };
@@ -90,7 +93,7 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
          html,body{{margin:0;height:100%}}body{{display:flex;align-items:center;justify-content:center;overflow:hidden;background:{}}}\
          .s{{display:none;position:relative;flex:none}}.s:target,.start{{display:block}}.s:target~.start{{display:none}}\
          .s img{{display:block;width:100%;height:100%}}.s a{{position:absolute}}.s a:focus-visible{{outline:2px solid #0d99ff;outline-offset:2px}}\
-         </style></head><body>{body}</body></html>",
+         </style></head><body>{body}<script>{NAV_SCRIPT}</script></body></html>",
         attr_escape(&doc.name),
         background.to_css_hex()
     );
