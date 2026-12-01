@@ -7,7 +7,7 @@ use crate::present_tests::{Ui, id, setup};
 
 const FILE_TAB: Pos2 = pos2(100.0, 20.0);
 
-fn click(u: &mut Ui, at: Pos2) {
+pub(crate) fn click(u: &mut Ui, at: Pos2) {
     u.button(at, true);
     u.button(at, false);
     u.frame(vec![]);
@@ -17,7 +17,7 @@ fn tabs(u: &Ui) -> Value {
     u.app.inspect()["presentTabs"].clone()
 }
 
-fn presenting(u: &Ui) -> bool {
+pub(crate) fn presenting(u: &Ui) -> bool {
     u.app.inspect()["presenting"] == json!(true)
 }
 
@@ -39,7 +39,7 @@ fn click_label(u: &mut Ui, label: &str) {
 }
 
 /// The presenter bar's Options button: it has no label, and sits right of Show comments.
-fn open_options(u: &mut Ui) {
+pub(crate) fn open_options(u: &mut Ui) {
     let all = nodes(u);
     let comments = all.iter().find(|n| n.label() == Some("Show comments (Shift+C)")).unwrap().bounds().unwrap();
     let options = all

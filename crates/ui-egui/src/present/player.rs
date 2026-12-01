@@ -23,6 +23,9 @@ pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrom
     let bg = crate::theme::doc_c32(ui.ctx(), p.doc.as_ref().map(|d| page_settings(d, p.current)).unwrap_or_default().background);
     let r = chrome.round;
     ui.painter().rect_filled(area, CornerRadius { nw: 0, ne: 0, sw: r, se: r }, bg);
+    // A menu open as the frame began (the bar's Options or flows, or any other) takes this frame's
+    // click and keys: a click outside it, or Escape, only closes it.
+    let menu_open = egui::Popup::is_any_open(&ctx);
     let action = if hidden { None } else { top_bar(p, ui, bar, now, chrome) };
     if action == Some(BarAction::Restart) {
         p.restart(p.start, now);
@@ -59,13 +62,13 @@ pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrom
     if let Some(l) = layout(p, area, chrome) {
         // The pane only takes the keyboard while the pointer is over it. While a link notice shows
         // the prototype takes neither keys nor the pointer (Escape there cancels the notice).
-        let keys = chrome.keys && p.link_notice.is_none() && (!chrome.pane || over);
+        let keys = chrome.keys && p.link_notice.is_none() && !menu_open && (!chrome.pane || over);
         input(
             p,
             &ctx,
             &l,
             InputMode {
-                over_area: over && p.link_notice.is_none(),
+                over_area: over && p.link_notice.is_none() && !menu_open,
                 clicks: !(p.view.comments && !chrome.pane),
                 keys_on: keys,
                 pane: chrome.pane,

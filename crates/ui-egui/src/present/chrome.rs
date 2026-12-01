@@ -43,6 +43,9 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     let now = ctx.input(|i| i.time);
     let view_only = app.ui.view_only.is_some();
     let Some(mut pres) = app.ui.present.take() else { return };
+    // Escape with a menu open (Options, the flows, the devices) closes the menu, not the
+    // presentation.
+    let menu_open = egui::Popup::is_any_open(&ctx);
     // A tab can play a file that is closed or not in front. Then it must not read or change
     // the file in front.
     let live = crate::tabs::present_owner_active(app);
@@ -116,6 +119,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
         && cu.open.is_none()
         && cu.draft.is_none()
         && !cu.mention.active()
+        && !menu_open
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
         pres.view.comments = false;
@@ -139,7 +143,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
         choose_device(app, &mut pres, &device);
     }
     app.ui.present = Some(pres);
-    let close = action == Some(BarAction::Close) || close_key || ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let close = action == Some(BarAction::Close) || close_key || (!menu_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)));
     if close && !view_only {
         if let Some(id) = app.ui.present_active {
             crate::tabs::close_present(app, id);
