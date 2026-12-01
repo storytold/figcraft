@@ -192,6 +192,44 @@ impl IdAlloc {
     }
 }
 
+/// Shared `Arc<Node>` wrapper whose `PartialEq` short-circuits on pointer identity.
+///
+/// `Node` contains `f64` fields so it implements `PartialEq` without `Eq`, which disables the
+/// stdlib `Arc::ptr_eq` specialization. Short-circuiting here makes `imbl::OrdMap::diff` skip
+/// untouched sibling nodes inside modified leaf chunks in O(1) instead of deep-comparing large
+/// `interactions` trees.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct NodeArc(pub(crate) Arc<Node>);
+
+impl NodeArc {
+    pub(crate) fn new(node: Node) -> Self {
+        Self(Arc::new(node))
+    }
+
+    pub(crate) fn as_arc(&self) -> &Arc<Node> {
+        &self.0
+    }
+
+    pub(crate) fn make_mut(&mut self) -> &mut Node {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl std::ops::Deref for NodeArc {
+    type Target = Node;
+
+    fn deref(&self) -> &Node {
+        &self.0
+    }
+}
+
+impl PartialEq for NodeArc {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
+
 /// A whole design file.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Document {
@@ -201,7 +239,7 @@ pub struct Document {
     pub kind: FileKind,
     /// Page ids in order.
     pub pages: Vec<NodeId>,
-    nodes: imbl::OrdMap<NodeId, Arc<Node>>,
+    nodes: imbl::OrdMap<NodeId, NodeArc>,
     /// Nodes touched since the last [`take_dirty`](Self::take_dirty) (edited, added or removed).
     #[serde(skip)]
     dirty: Dirty,
@@ -375,16 +413,16 @@ impl Document {
     }
 
     pub fn node(&self, id: NodeId) -> Option<&Node> {
-        self.nodes.get(&id).map(Arc::as_ref)
+        self.nodes.get(&id).map(|n| n.as_arc().as_ref())
     }
 
     pub fn node_arc(&self, id: NodeId) -> Option<&Arc<Node>> {
-        self.nodes.get(&id)
+        self.nodes.get(&id).map(NodeArc::as_arc)
     }
 
     /// Mutable access (copy-on-write when a snapshot shares the node).
     pub fn node_mut(&mut self, id: NodeId) -> Option<&mut Node> {
-        let n = self.nodes.get_mut(&id).map(Arc::make_mut);
+        let n = self.nodes.get_mut(&id).map(NodeArc::make_mut);
         if n.is_some() {
             self.dirty.touch(id);
         }
@@ -396,9 +434,9 @@ impl Document {
     /// leaves the dirty set. Returns whether it did.
     pub fn keep_if_unchanged(&mut self, old: Arc<Node>, was_dirty: bool) -> bool {
         let id = old.id;
-        let same = self.nodes.get(&id).is_some_and(|n| Arc::ptr_eq(n, &old) || **n == *old);
+        let same = self.nodes.get(&id).is_some_and(|n| Arc::ptr_eq(n.as_arc(), &old) || **n == *old);
         if same {
-            self.nodes.insert(id, old);
+            self.nodes.insert(id, NodeArc(old));
             if !was_dirty {
                 self.dirty.0.remove(&id);
             }
@@ -445,7 +483,7 @@ impl Document {
     }
 
     pub fn nodes(&self) -> impl Iterator<Item = &Node> + '_ {
-        self.nodes.values().map(Arc::as_ref)
+        self.nodes.values().map(|n| n.as_arc().as_ref())
     }
 
     /// Add a page at the end.
@@ -458,7 +496,7 @@ impl Document {
             0.0,
             0.0,
         );
-        self.nodes.insert(id, Arc::new(node));
+        self.nodes.insert(id, NodeArc::new(node));
         self.dirty.touch(id);
         self.pages.push(id);
         id
@@ -505,7 +543,7 @@ impl Document {
         }
         self.reserve_ids(id);
         node.parent = Some(parent);
-        self.nodes.insert(id, Arc::new(node));
+        self.nodes.insert(id, NodeArc::new(node));
         self.dirty.touch(id);
         let p = self.get_mut(parent)?;
         let at = index.unwrap_or(p.children.len()).min(p.children.len());
@@ -707,7 +745,7 @@ impl Document {
         self.reserve_ids(id);
         node.parent = None;
         node.children.clear();
-        self.nodes.insert(id, Arc::new(node));
+        self.nodes.insert(id, NodeArc::new(node));
         self.dirty.touch(id);
         self.pages.push(id);
         Ok(id)
@@ -1023,7 +1061,7 @@ impl Document {
                 }
             }
             self.reserve_ids(*new_id);
-            self.nodes.insert(*new_id, Arc::new(c));
+            self.nodes.insert(*new_id, NodeArc::new(c));
             self.dirty.touch(*new_id);
         }
         let p = self.get_mut(parent)?;
@@ -1234,7 +1272,7 @@ impl Document {
         let ids: Vec<NodeId> = self.nodes.keys().copied().collect();
         for id in &ids {
             if let Some(n) = self.nodes.get_mut(id) {
-                let n = Arc::make_mut(n);
+                let n = n.make_mut();
                 n.id = *id;
                 // Pages are roots.
                 if n.is_page() {
@@ -1252,7 +1290,7 @@ impl Document {
             if keep != n.children
                 && let Some(n) = self.nodes.get_mut(id)
             {
-                Arc::make_mut(n).children = keep;
+                n.make_mut().children = keep;
             }
         }
         // Nodes not under a page (orphans, detached subtrees, cycles) are removed.
@@ -1307,7 +1345,7 @@ impl Document {
         let ids: Vec<NodeId> = self.nodes.iter().filter(|(_, n)| legacy(n)).map(|(k, _)| *k).collect();
         for id in ids {
             let Some(n) = self.nodes.get_mut(&id) else { continue };
-            let n = Arc::make_mut(n);
+            let n = n.make_mut();
             let sid = n.styles.text.clone().unwrap_or_default();
             if let NodeKind::Text(t) = &mut n.kind {
                 if texts.contains(&sid) {

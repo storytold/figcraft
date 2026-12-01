@@ -351,7 +351,7 @@ impl Document {
             0.0,
             0.0,
         );
-        self.nodes.insert(id, Arc::new(node));
+        self.nodes.insert(id, crate::NodeArc::new(node));
         self.dirty.touch(id);
         Arc::make_mut(&mut self.libraries).store = Some(id);
         id

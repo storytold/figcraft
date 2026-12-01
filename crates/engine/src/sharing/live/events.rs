@@ -144,7 +144,8 @@ impl Session {
     pub fn live_poll(&mut self) -> bool {
         let Some(link) = self.live.link.as_mut() else { return false };
         let events = link.poll();
-        if events.is_empty() {
+        let has_deferred = self.live.sessions.values().any(|l| !l.deferred.is_empty() && l.syncing());
+        if events.is_empty() && !has_deferred {
             return false;
         }
         for (id, e) in events {
