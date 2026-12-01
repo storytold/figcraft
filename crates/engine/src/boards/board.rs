@@ -27,6 +27,7 @@ mod derived;
 mod edit;
 mod ink;
 mod items;
+mod link;
 mod mindmap;
 mod reshape;
 mod tools;
@@ -37,6 +38,7 @@ pub use connectors::{END_HANDLE_PX, selected_connector_ends};
 use connectors::{connector_cmd, reattach};
 pub use derived::route;
 pub(crate) use derived::{settle_routes, settle_stamps, settle_text, stamp_target};
+pub use link::web_address;
 
 /// The topmost sticky or shape at `p` on `page`, other than `except`, sections and frames looked
 /// into: what a "+" handle dragged onto it joins (#1919).
@@ -275,6 +277,27 @@ pub fn specs() -> Vec<CommandSpec> {
             "{id? | ids? (code blocks; default the selected ones, or the one being typed in), language} → {ids}",
             true,
             code::set_language
+        ),
+        spec!(
+            "board.link",
+            "Link card",
+            "{url (one http or https address), x?, y? (its top-left in the parent; default centred in the view), parent?} → {id, url}  a card naming the page by its address and site; board.linkPreview fills in its title and picture",
+            true,
+            link::link_cmd
+        ),
+        spec!(
+            "board.linkPreview",
+            "Link preview",
+            "{id? (a link card; default the selection)} → {id, title, site, picture}  reads the page (desktop app only; a few seconds at most) and shows its title, site and picture on the card; without the network it fails and the card stays as it was",
+            true,
+            link::preview_cmd
+        ),
+        spec!(
+            "board.openLink",
+            "Open link",
+            "{id? (a link card; default the selection)} → {id, url}  opens the card's page in the browser",
+            false,
+            link::open_cmd
         ),
         spec!("board.label", "Connector label", "{id (a connector; default the selection), text (empty removes it)} → {id, label}", true, label_cmd),
         spec!(

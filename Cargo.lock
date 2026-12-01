@@ -2880,6 +2880,7 @@ dependencies = [
  "rustls-pki-types",
  "serde_json",
  "tungstenite",
+ "ureq",
  "wasm-bindgen",
  "web-sys",
  "web-time",

@@ -342,6 +342,6 @@ pub(crate) fn background(job: u64, req: NetRequest) -> Option<Next> {
                 )
             }
         },
-        NetRequest::Upload(_) => return None,
+        NetRequest::Upload(_) | NetRequest::Web { .. } => return None,
     })
 }

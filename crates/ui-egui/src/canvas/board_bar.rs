@@ -124,6 +124,8 @@ struct Has {
     table: bool,
     /// The first selected code block's language: the bar ends in the language menu.
     code: Option<CodeLanguage>,
+    /// One link card selected: the bar offers to open its page.
+    link: Option<NodeId>,
 }
 
 /// The selected connectors' line as the bar shows it (the first one's), and their ids.
@@ -190,11 +192,12 @@ fn has(app: &FigApp) -> Option<Has> {
             Some(BoardItem::CodeBlock { language }) => {
                 h.code.get_or_insert(*language);
             }
-            Some(BoardItem::Stamp { .. }) | None => {}
+            Some(BoardItem::Link { .. }) if ds.selection.len() == 1 => h.link = Some(n.id),
+            Some(BoardItem::Stamp { .. } | BoardItem::Link { .. }) | None => {}
         }
     }
     h.only_lines = h.connector.is_some() && !others;
-    (h.color || h.text || h.connector.is_some() || h.table || h.code.is_some()).then_some(h)
+    (h.color || h.text || h.connector.is_some() || h.table || h.code.is_some() || h.link.is_some()).then_some(h)
 }
 
 const CELL: f32 = 28.0;
@@ -206,6 +209,8 @@ const PART_END: f32 = 8.0;
 const STICKY_W: f32 = 96.0;
 /// The language menu's width: its name ("JavaScript") and the chevron.
 const LANGUAGE_W: f32 = 104.0;
+/// The Open link button's width.
+const OPEN_W: f32 = 88.0;
 
 impl Has {
     /// The bar's width for these parts.
@@ -234,6 +239,9 @@ impl Has {
         }
         if self.code.is_some() {
             w += LANGUAGE_W + PART_END;
+        }
+        if self.link.is_some() {
+            w += OPEN_W;
         }
         w
     }
@@ -290,6 +298,9 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         }
         if let Some(line) = &h.connector {
             line_part(app, ui, line, pos2(x, cy), &t);
+        }
+        if let Some(id) = h.link {
+            open_part(app, ui, id, pos2(x, cy), &t);
         }
     });
 }
@@ -464,6 +475,21 @@ fn language_part(app: &mut FigApp, ui: &mut Ui, language: CodeLanguage, at: Pos2
         }
     });
     divider(ui, t, at.x + LANGUAGE_W, at.y)
+}
+
+/// The Open link button at `at` (its left edge and middle): `board.openLink` on card `id`.
+fn open_part(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Pos2, t: &Tokens) {
+    let r = Rect::from_min_size(pos2(at.x, at.y - CELL / 2.0), vec2(OPEN_W - 8.0, CELL));
+    let label = tr("Open link");
+    let resp = ui.interact(r, ui.scope_id().with("bb_open_link"), Sense::click());
+    a11y::button(&resp, label);
+    if resp.hovered() {
+        ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
+    }
+    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, label, semibold(11.0), t.text);
+    if resp.clicked() {
+        app.run("board.openLink", json!({"id": id}));
+    }
 }
 
 /// A start or end point menu's width: the end's picture and the menu's chevron.
