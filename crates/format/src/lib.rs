@@ -183,6 +183,8 @@ pub fn keeps_stored_orientation(bytes: &[u8]) -> bool {
 /// Pixel dimensions of encoded image `bytes` as they decode: as stored (without the EXIF
 /// orientation swap), a HEIF as shown ([`keeps_stored_orientation`]).
 fn stored_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
+    // The browser build has no HEIF reader: `add_image` refuses a HEIF there first (`desktop_image_format`).
+    #[cfg(not(target_arch = "wasm32"))]
     if !keeps_stored_orientation(bytes) {
         return craft_heif::probe(bytes).map(|info| (info.width, info.height)).map_err(|e| e.to_string());
     }
@@ -228,6 +230,7 @@ fn desktop_image_format(bytes: &[u8]) -> Option<craft_image_codecs::Format> {
                 | Format::Tga
                 | Format::Tiff
                 | Format::Xpm
+                | Format::Heif
         )
     })
 }

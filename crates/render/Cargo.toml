@@ -25,5 +25,6 @@ crc32fast = { workspace = true }
 log = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-craft-image-codecs = { workspace = true, features = ["default"] }
+# `heif`: iPhone and Mac photos (HEIC); desktop only, like the other codecs left out of the browser.
+craft-image-codecs = { workspace = true, features = ["default", "heif"] }
 rayon = "1"

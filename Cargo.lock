@@ -1482,7 +1482,7 @@ dependencies = [
 [[package]]
 name = "craft-heif"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=9949e08d6f29b6c4462f14af1d5007acac163dbf#9949e08d6f29b6c4462f14af1d5007acac163dbf"
+source = "git+https://github.com/storytold/craft-libs?rev=d00725a7ad5f9aeecf32686d600ea4ba376b83ed#d00725a7ad5f9aeecf32686d600ea4ba376b83ed"
 dependencies = [
  "heic-rs",
  "rayon",
