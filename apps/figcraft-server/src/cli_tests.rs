@@ -138,6 +138,10 @@ fn the_environment_overrides_the_config_file_and_flags_override_it() {
     let c = parse_env(&args(&["--config", file]), |name| (name == "FIGCRAFT_SERVER_LISTEN").then(|| " ".to_string())).unwrap().config;
     assert_eq!(c.listen, "127.0.0.1:1");
     // A value that isn't one is an error naming the variable.
-    let e = parse_env(&args(&[]), |name| (name == "FIGCRAFT_SERVER_MAX_FILES").then(|| "many".to_string())).unwrap_err();
+    let bad = |name: &str| (name == "FIGCRAFT_SERVER_MAX_FILES").then(|| "many".to_string());
+    let e = parse_env(&args(&[]), bad).unwrap_err();
     assert!(e.contains("FIGCRAFT_SERVER_MAX_FILES"), "{e}");
+    // Help and version still answer.
+    assert_eq!(parse_env(&args(&["--help"]), bad).unwrap().command, Command::Help);
+    assert_eq!(parse_env(&args(&["--version"]), bad).unwrap().command, Command::Version);
 }

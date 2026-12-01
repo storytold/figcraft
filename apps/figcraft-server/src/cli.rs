@@ -110,7 +110,8 @@ pub fn parse_env(args: &[String], var: impl Fn(&str) -> Option<String>) -> Resul
         Some(i) => Config::load(Path::new(args.get(i + 1).ok_or("--config needs a file")?))?,
         None => Config::default(),
     };
-    config.apply_env(var)?;
+    // Its error waits until after the flags, so `--help` and `--version` still answer.
+    let env = config.apply_env(var);
     let mut words = Vec::new();
     let mut access = None;
     let mut label = String::new();
@@ -146,6 +147,7 @@ pub fn parse_env(args: &[String], var: impl Fn(&str) -> Option<String>) -> Resul
             s => words.push(s.to_string()),
         }
     }
+    env?;
     let w: Vec<&str> = words.iter().map(String::as_str).collect();
     let command = match w.as_slice() {
         [] | ["serve"] => Command::Serve,
