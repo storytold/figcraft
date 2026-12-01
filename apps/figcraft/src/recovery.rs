@@ -225,16 +225,27 @@ impl Recovery {
                 let _ = h.join();
                 let _ = std::fs::remove_file(&path);
                 let _ = std::fs::remove_file(&note);
-            } else if let Ok(cleanup) = std::thread::Builder::new().name("recovery-cleanup".into()).spawn(move || {
-                let _ = h.join();
-                let _ = std::fs::remove_file(&path);
-                let _ = std::fs::remove_file(&note);
-            }) {
-                stale.push((uid, cleanup));
+            } else {
+                // The writer and its paths stay reachable here, not only inside the helper: if no
+                // helper thread can start, dropping them would detach a writer that can still
+                // remove a later copy of this document. Then this one rare case waits here.
+                let job = Arc::new(Mutex::new(Some((h, path, note))));
+                let bg = Arc::clone(&job);
+                match std::thread::Builder::new().name("recovery-cleanup".into()).spawn(move || end_cancelled(&bg)) {
+                    Ok(cleanup) => stale.push((uid, cleanup)),
+                    Err(_) => end_cancelled(&job),
+                }
             }
         } else {
             let _ = std::fs::remove_file(&path);
             let _ = std::fs::remove_file(&note);
+        }
+    }
+
+    /// Wait for every cancelled write's cleanup (quitting: nothing may outlive the process half done).
+    fn drain_stale(&mut self) {
+        for (_, h) in std::mem::take(&mut self.stale) {
+            let _ = h.join();
         }
     }
 
@@ -329,6 +340,12 @@ impl Recovery {
         self.written.insert(uid, Copy { done: None, flight: Some((vec![revision], Arc::new(AtomicBool::new(false)), writer)) });
     }
 
+    /// Test hook: whether a write of `uid` is in flight.
+    #[cfg(test)]
+    pub fn copying(&self, uid: u64) -> bool {
+        self.written.get(&uid).is_some_and(|w| w.flight.is_some())
+    }
+
     /// Quitting: a normal quit ([`finish`](Self::finish)) when the unsaved-changes question was
     /// `asked` or nothing is unsaved. Otherwise (macOS's Quit menu ends the app without asking) the
     /// unsaved documents are copied and the copies stay for the next start, as after a crash.
@@ -336,6 +353,9 @@ impl Recovery {
         if asked || !s.docs.iter().any(|d| needs_copy(s, d)) {
             return self.finish();
         }
+        // Saved or closed documents' cancelled writes end and are removed first: past the exit
+        // their copies would stay and reopen at the next start, as if unsaved.
+        self.drain_stale();
         self.write(s, true);
         self.settle(s);
     }
@@ -510,4 +530,14 @@ pub fn recover_all(root: &Path, s: &mut Session) -> Recovered {
         }
     }
     out
+}
+
+/// End a cancelled write: wait for it, then remove what it may have left (its copy and note).
+fn end_cancelled(job: &Mutex<Option<(JoinHandle<bool>, PathBuf, PathBuf)>>) {
+    let taken = job.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    if let Some((h, path, note)) = taken {
+        let _ = h.join();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&note);
+    }
 }

@@ -323,6 +323,35 @@ fn saving_or_closing_waits_for_a_slow_write_so_the_copy_does_not_come_back() {
 }
 
 #[test]
+fn quitting_without_asking_ends_a_closed_documents_cleanup_first() {
+    // A closed document's cancelled write is still running when Quit copies the unsaved one.
+    // Quit waits for that cleanup: past the exit, its copy would stay and reopen next start.
+    let root = root("quit-drain");
+    let s = edited();
+    let mut r = Recovery::start(&root).unwrap();
+    let dir = std::fs::read_dir(&root).unwrap().flatten().next().unwrap().path();
+    let closed = s.docs[0].uid + 1000;
+    let copy = dir.join(format!("{closed}.figcraft"));
+    let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (writer_copy, writer_ended) = (copy.clone(), std::sync::Arc::clone(&ended));
+    r.hold(
+        closed,
+        1,
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let ok = std::fs::write(writer_copy, b"stale").is_ok();
+            writer_ended.store(true, std::sync::atomic::Ordering::Release);
+            ok
+        }),
+    );
+    r.write(&s, false);
+    r.quit(&s, false);
+    assert!(ended.load(std::sync::atomic::Ordering::Acquire), "quit waited for the cancelled write");
+    assert!(!copy.exists(), "the closed document's copy was removed before the exit");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn an_edit_after_a_cancelled_write_is_not_removed_by_its_cleanup() {
     let root = root("slow-replace");
     let mut s = edited();
@@ -330,14 +359,26 @@ fn an_edit_after_a_cancelled_write_is_not_removed_by_its_cleanup() {
     let dir = std::fs::read_dir(&root).unwrap().flatten().next().unwrap().path();
     let uid = s.docs[0].uid;
     let copy = dir.join(format!("{uid}.figcraft"));
-    r.hold(uid, 1, slow_write(copy.clone()));
+    // The cancelled writer runs only once released, so the cleanup is surely pending below.
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let writer_copy = copy.clone();
+    r.hold(
+        uid,
+        1,
+        std::thread::spawn(move || {
+            let _ = gate.recv();
+            std::fs::write(writer_copy, b"stale").is_ok()
+        }),
+    );
     // Saved while the write runs: it is cancelled and cleaned up off the UI thread.
     s.ds_mut().unwrap().mark_saved();
     r.write(&s, false);
-    // Edited again before that cleanup ends: the new copy must outlive it.
+    // Edited again before that cleanup ends: no new copy starts while it is pending.
     s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 4, "height": 4})).unwrap();
     r.write(&s, false);
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    assert!(!r.copying(uid), "the replacement waits for the cleanup");
+    release.send(()).unwrap();
+    // The emergency write waits for the cleanup, then copies the edit.
     r.write(&s, true);
     assert!(std::fs::read(&copy).is_ok_and(|b| b != b"stale"), "the edit has a copy once the cleanup ended");
     let _ = std::fs::remove_dir_all(&root);
