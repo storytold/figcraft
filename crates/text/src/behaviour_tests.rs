@@ -570,6 +570,7 @@ fn keep_all_holds_whole_korean_words() {
         ("한.국", "000", "and after a period"),
         ("한국 漢字 あれ", "01000000", "Chinese and Japanese runs keep their breaks"),
         ("a한국", "001", "a Latin word ends before Hangul (the normal rule)"),
+        ("漢\u{1100}\u{1161}", "011", "Hangul written as jamo joins the Hanja beside it"),
     ];
     for (s, want, why) in cases {
         let chars: Vec<char> = s.chars().collect();
@@ -577,6 +578,28 @@ fn keep_all_holds_whole_korean_words() {
         assert_eq!(got, want, "{s}: {why}");
     }
     assert!(crate::breaks::keep_all_holds(&['漢', '字']).is_empty(), "no Hangul, nothing held");
+    // CSS keep-all holds every ideograph run, so it matches only text whose runs are Korean words.
+    for (s, want) in [("제출 하세요", true), ("漢字제출 하세요", true), ("Hi 한국", true), ("한국 漢字", false), ("한국 あれ", false)]
+    {
+        assert_eq!(crate::keep_all_matches_css(s), want, "{s}");
+    }
+}
+
+#[test]
+fn keep_all_moves_a_whole_hanja_korean_word_to_the_next_line() {
+    if face().is_none() {
+        return;
+    }
+    // 한漢字 fits a line of its own but not after 가: it goes down whole, not split inside 漢字.
+    let mut t = text("가 한漢字", TextAutoResize::Height);
+    t.word_break = WordBreak::KeepAll;
+    let natural = layout(&t, None, None);
+    let (fits, next) = (natural.caret(4).0, natural.caret(5).0);
+    let word = next - natural.caret(2).0;
+    let w = fits + (next - fits) / 4.0;
+    assert!(w > word, "the word fits a line of its own");
+    let l = layout(&t, Some(w), None);
+    assert_eq!(line_texts(&t, &l), ["가 ", "한漢字"]);
 }
 
 #[test]

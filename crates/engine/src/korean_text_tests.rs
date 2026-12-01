@@ -70,6 +70,18 @@ fn the_html_and_css_export_says_what_the_wrapping_does() {
     let code = s.execute("inspect.code", &json!({"id": plain, "language": "html"})).unwrap();
     let code = code["code"].as_str().unwrap();
     assert!(!code.contains("word-break"), "{code}");
+    // With Chinese or Japanese in the layer, CSS keep-all would also hold those runs whole, which
+    // the layer's wrapping doesn't: no rule rather than a different wrapping.
+    for (text, want, why) in [
+        ("제출하세요 漢字文", false, "a Chinese run"),
+        ("제출하세요 あれこれ", false, "a Japanese run"),
+        ("漢字제출 하세요", true, "Hanja inside a Korean word is the word's own"),
+    ] {
+        let v = s.execute("node.create", &json!({"type": "text", "x": 0, "y": 0, "text": text, "props": {"wordBreak": "keepAll"}})).unwrap();
+        let code = s.execute("inspect.code", &json!({"id": id(v), "language": "html"})).unwrap();
+        let code = code["code"].as_str().unwrap();
+        assert_eq!(code.contains("word-break: keep-all;"), want, "{why}: {code}");
+    }
 }
 
 #[test]

@@ -15,7 +15,7 @@ pub mod fontdb;
 mod layout;
 mod onpath;
 
-pub use breaks::{backspace_step, grapheme_step};
+pub use breaks::{backspace_step, grapheme_step, keep_all_matches_css};
 pub use color::{ColorBitmap, ColorInk, ColorLayer};
 pub use fontdb::{
     Axis, CRAFT_FONTS, Coords, EMOJI_FAMILIES, Face, FontDb, LocalFont, NamedInstance, Rescan, add_local_fonts, axis_label, db, face_with_char,

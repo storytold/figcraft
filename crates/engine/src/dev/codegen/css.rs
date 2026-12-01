@@ -360,8 +360,10 @@ fn text_decls(doc: &Document, n: &Node, tx: &figcraft_doc::TextData, t: &mut Tok
         TextAlignH::Right => put("text-align", "right".into()),
         TextAlignH::Justified => put("text-align", "justify".into()),
     }
-    if tx.word_break == WordBreak::KeepAll {
-        // What the layer's own wrapping does: words whole, a word wider than the box still breaks.
+    // What the layer's own wrapping does: words whole, a word wider than the box still breaks.
+    // shortcut: with Chinese or Japanese in the layer there's no rule (CSS would hold those runs
+    // whole too, so the Korean breaks between syllables in a browser); per-run spans would fix it.
+    if tx.word_break == WordBreak::KeepAll && figcraft_text::keep_all_matches_css(&tx.characters) {
         put("word-break", "keep-all".into());
         put("overflow-wrap", "break-word".into());
     }
