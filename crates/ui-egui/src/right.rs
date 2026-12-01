@@ -1576,7 +1576,9 @@ pub fn show_stroke_settings(app: &mut FigApp, ctx: &egui::Context) {
     // They close with the stroke row they open from: it shows only for one shared, non-empty
     // stroke list (a selection with mixed stroke lists has no row to edit).
     let row = common(&doc, &sel, |n| n.strokes.clone()).is_some_and(|l| !l.is_empty());
-    if sel.is_empty() || !row {
+    // The row shows only in the Design panel (not Prototype, Dev Mode or the frame presets).
+    let design = app.ui.right_tab == RightTab::Design && app.session.tool.tool != figcraft_engine::ToolId::Frame;
+    if sel.is_empty() || !row || !design {
         app.ui.stroke_settings_button = None;
         return;
     }
