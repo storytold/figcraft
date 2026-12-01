@@ -65,7 +65,12 @@ impl Session {
     /// `deep`: it reaches through a nested frame, component or instance where that has no
     /// visible fill (see [`figcraft_doc::geometry::HitOpts::deep`]).
     pub fn hit_pick(&self, doc: &Document, page: NodeId, p: Point, tol: f64, deep: bool) -> Option<NodeId> {
-        let opts = figcraft_doc::geometry::HitOpts { deep, ..Default::default() };
+        self.hit_pick_opts(doc, page, p, tol, figcraft_doc::geometry::HitOpts { deep, ..Default::default() })
+    }
+
+    /// [`Session::hit_pick`] with `opts`: a right-click reaches locked layers too, so its menu can
+    /// unlock the one under the pointer.
+    pub fn hit_pick_opts(&self, doc: &Document, page: NodeId, p: Point, tol: f64, opts: figcraft_doc::geometry::HitOpts) -> Option<NodeId> {
         let sel = self.selection();
         let result = crate::booleans::result_outline(doc, &sel);
         let image = |paint: &figcraft_color::ImagePaint, n: &figcraft_doc::Node, lp: Point| crate::canvas::image_hit::coverage(doc, paint, n, lp);
