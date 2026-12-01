@@ -74,9 +74,15 @@ fn make_node(doc: &mut Document, parent: NodeId, at: (f64, f64), text: &str, roo
     Ok((frame, label))
 }
 
+/// The sides a branch leaves its parent from and arrives at its child on (left of the parent when
+/// `left`).
+fn sides(left: bool) -> (Side, Side) {
+    if left { (Side::Left, Side::Right) } else { (Side::Right, Side::Left) }
+}
+
 /// The branch from `parent` to `child` (on its left side when `left`), on `page`.
 fn branch(doc: &mut Document, page: NodeId, parent: NodeId, child: NodeId, left: bool) -> Result<NodeId> {
-    let (out, back) = if left { (Side::Left, Side::Right) } else { (Side::Right, Side::Left) };
+    let (out, back) = sides(left);
     let c = Connector {
         from: End::Node { node: parent, side: out, at: None },
         to: End::Node { node: child, side: back, at: None },
@@ -142,6 +148,131 @@ fn map_side(bs: &[Branch], node: NodeId) -> bool {
         (at, left) = (b.parent, b.left);
     }
     left
+}
+
+/// The side a new child of `node` goes on: its own side, or for a first node the side its map
+/// grows on (with branches on both sides, the side with fewer of them; the right on a tie).
+fn child_side(bs: &[Branch], node: NodeId) -> bool {
+    if arriving(bs, node).is_some() {
+        return map_side(bs, node);
+    }
+    let count = |left: bool| bs.iter().filter(|b| b.parent == node && b.left == left).count();
+    let (right, left) = (count(false), count(true));
+    left > 0 && (right == 0 || left < right)
+}
+
+/// Which sides of its first node a mind map grows on (`board.mindMapLayout`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MindSides {
+    Right,
+    Left,
+    Both,
+}
+
+impl MindSides {
+    pub const ALL: [MindSides; 3] = [MindSides::Right, MindSides::Left, MindSides::Both];
+
+    /// Its name in commands.
+    pub fn id(self) -> &'static str {
+        match self {
+            MindSides::Right => "right",
+            MindSides::Left => "left",
+            MindSides::Both => "both",
+        }
+    }
+
+    /// Its name in the UI (English; the UI translates it).
+    pub fn label(self) -> &'static str {
+        match self {
+            MindSides::Right => "Right",
+            MindSides::Left => "Left",
+            MindSides::Both => "Both sides",
+        }
+    }
+
+    fn parse(s: &str) -> Option<MindSides> {
+        MindSides::ALL.into_iter().find(|m| m.id() == s)
+    }
+}
+
+/// The first node of the map `node` is in (`node` itself when no branch arrives at it). A loop of
+/// branches ends the walk after as many steps as there are branches.
+fn map_root(bs: &[Branch], node: NodeId) -> NodeId {
+    let mut at = node;
+    for _ in 0..=bs.len() {
+        let Some(b) = arriving(bs, at) else { break };
+        at = b.parent;
+    }
+    at
+}
+
+/// The sides the map of mind map node `node` grows on (one without children: the right).
+pub fn mind_sides(doc: &Document, node: NodeId) -> Option<MindSides> {
+    if !is_board(doc) || doc.node(node)?.board != Some(BoardItem::MindNode) {
+        return None;
+    }
+    let bs = branches(doc);
+    let root = map_root(&bs, node);
+    let on = |left: bool| !map_children(doc, &bs, root, left).is_empty();
+    Some(match (on(false), on(true)) {
+        (_, false) => MindSides::Right,
+        (false, true) => MindSides::Left,
+        (true, true) => MindSides::Both,
+    })
+}
+
+/// `board.mindMapLayout`: the first node's children, right ones then left ones, each top to
+/// bottom, go on the sides asked for (on both, the first half on the right), and every branch
+/// under each follows its side; the normalize pass lays the map out again.
+pub(super) fn mind_map_layout(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "board.mindMapLayout";
+    require(s, cmd)?;
+    let layout = string(p, "layout").ok_or_else(|| bad(cmd, "`layout` is right, left or both"))?;
+    let sides_asked = MindSides::parse(&layout).ok_or_else(|| bad(cmd, format!("`layout` is right, left or both, not `{layout}`")))?;
+    let doc = s.doc()?;
+    let from = id(p, "id").or_else(|| target(s)).ok_or_else(|| EngineError::Disabled(cmd.into(), "select a mind map node first".into()))?;
+    if doc.get(from)?.board != Some(BoardItem::MindNode) {
+        return Err(bad(cmd, "that isn't a mind map node"));
+    }
+    let bs = branches(doc);
+    let root = map_root(&bs, from);
+    let firsts: Vec<NodeId> = [false, true].into_iter().flat_map(|left| map_children(doc, &bs, root, left)).collect();
+    let half = firsts.len().div_ceil(2);
+    let (_, kids) = children_of(&bs);
+    // Every branch under each of the first node's children, with the side it goes on.
+    let (mut lines, mut seen) = (Vec::new(), BTreeSet::from([root]));
+    for (i, first) in firsts.iter().enumerate() {
+        let left = match sides_asked {
+            MindSides::Right => false,
+            MindSides::Left => true,
+            MindSides::Both => i >= half,
+        };
+        let Some(a) = arriving(&bs, *first) else { continue };
+        lines.push((a.line, left));
+        let mut todo = vec![*first];
+        while let Some(n) = todo.pop() {
+            for k in kids.get(&n).into_iter().flatten().filter(|k| seen.insert(k.child)) {
+                lines.push((k.line, left));
+                todo.push(k.child);
+            }
+        }
+    }
+    let doc = s.doc_mut()?;
+    for (line, left) in lines {
+        let (out, back) = sides(left);
+        if let Some(BoardItem::Connector(c)) = doc.node_mut(line).and_then(|n| n.board.as_mut()) {
+            set_side(&mut c.from, out);
+            set_side(&mut c.to, back);
+        }
+    }
+    Ok(json!({"id": root, "layout": sides_asked.id()}))
+}
+
+/// `end`'s side, when it is on a layer.
+fn set_side(end: &mut End, to: Side) {
+    if let End::Node { side, .. } = end {
+        *side = to;
+    }
 }
 
 /// The text `p` gives for `key`, a node's at most [`MIND_MAX_TEXT`] characters.
@@ -255,7 +386,7 @@ pub(super) fn mind_map_add(s: &mut Session, p: &Value) -> Result<Value> {
         // Its middle lands between this node and the next sibling, so the order puts it right after.
         (a.parent, a.left, Point::new(at.x0, at.y1 + MIND_GAP_Y / 2.0 - new_h / 2.0))
     } else {
-        let left = map_side(&bs, from);
+        let left = child_side(&bs, from);
         let last = map_children(doc, &bs, from, left).last().and_then(|l| doc.world_bounds(*l));
         let top = last.map_or(at.center().y - new_h / 2.0, |l| l.y1 + MIND_GAP_Y);
         (from, left, Point::new(if left { at.x0 - MIND_GAP_X - MIND_MIN_W } else { at.x1 + MIND_GAP_X }, top))
@@ -356,8 +487,7 @@ fn regraft(doc: &mut Document, before: &Document, touched: &BTreeSet<NodeId>) ->
             .filter(|t| *t != id && is_node(doc, *t) && doc.page_of(*t) == page && doc.world_bounds(*t).is_some_and(|r| r.contains(mid)))
             .find(|t| !hangs_under(&bs, *t, id));
         let Some(onto) = onto.filter(|t| *t != a.parent) else { continue };
-        let left = map_side(&bs, onto);
-        let (out, back) = if left { (Side::Left, Side::Right) } else { (Side::Right, Side::Left) };
+        let (out, back) = sides(child_side(&bs, onto));
         if let Some(BoardItem::Connector(c)) = doc.node_mut(a.line).and_then(|n| n.board.as_mut()) {
             c.from = End::Node { node: onto, side: out, at: None };
             c.to = End::Node { node: id, side: back, at: None };

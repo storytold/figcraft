@@ -14,7 +14,7 @@ use crate::layers_drag_tests::Ui;
 use crate::live_tests::{flat, has_text, text_center};
 use crate::shortcuts_tests::press;
 
-fn click(u: &mut Ui, p: Pos2) {
+pub(crate) fn click(u: &mut Ui, p: Pos2) {
     for pressed in [true, false] {
         u.frame(vec![Event::PointerMoved(p), Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
     }
@@ -26,7 +26,7 @@ fn id(v: &Value) -> NodeId {
 }
 
 /// The app on a new board.
-fn board() -> Ui {
+pub(crate) fn board() -> Ui {
     let mut s = Session::new();
     s.execute("file.newBoard", &json!({})).unwrap();
     let mut u = Ui::new(s);
@@ -476,7 +476,7 @@ fn cmd_while_moving_a_connector_end_places_it_on_the_object() {
 }
 
 /// `board.mindMap` at the page's origin: the first node, its three children and their branches.
-fn mind_map(u: &mut Ui) -> (NodeId, [NodeId; 3], [NodeId; 3]) {
+pub(crate) fn mind_map(u: &mut Ui) -> (NodeId, [NodeId; 3], [NodeId; 3]) {
     let out = u.app.run("board.mindMap", json!({"x": 0, "y": 0})).unwrap();
     u.frame(vec![]);
     u.frame(vec![]);
@@ -512,7 +512,7 @@ fn text_of_node(u: &Ui, n: NodeId) -> String {
     u.app.session.doc().unwrap().node(t).unwrap().kind.text().unwrap().characters.clone()
 }
 
-fn select(u: &mut Ui, ids: &[NodeId]) {
+pub(crate) fn select(u: &mut Ui, ids: &[NodeId]) {
     u.app.session.execute("select.set", &json!({"ids": ids})).unwrap();
     u.frame(vec![]);
     u.frame(vec![]);
@@ -614,7 +614,7 @@ fn the_bar_colours_and_sizes_a_node_and_restyles_a_branch_without_line_types() {
     let (_, [c0, c1, _], lines) = mind_map(&mut u);
     select(&mut u, &[c0]);
     let r = bar(&u).expect("the bar shows");
-    assert_eq!(r.width(), 336.0);
+    assert_eq!(r.width(), 436.0, "colours, text sizes, then the layout menu");
     let text = figcraft_engine::board::text_of(u.app.session.doc().unwrap(), c0).unwrap();
     let ink = u.app.session.doc().unwrap().node(text).unwrap().fills.clone();
     click(&mut u, pos2(r.min.x + 8.0 + 5.0 * 24.0 + 10.0, r.center().y));

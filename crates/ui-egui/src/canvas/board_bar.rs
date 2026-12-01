@@ -5,7 +5,7 @@
 use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_doc::{BOARD_COLORS, BoardItem, BoardShape, CodeLanguage, NodeId, NodeKind, Routing, Stamp, StrokeCap};
 use figcraft_engine::ToolId;
-use figcraft_engine::board::{BoardTool, STICKY_SIZES, TEXT_SIZES};
+use figcraft_engine::board::{BoardTool, MindSides, STICKY_SIZES, TEXT_SIZES};
 use figcraft_engine::board_grid::GridStyle;
 use serde_json::{Value, json};
 
@@ -126,6 +126,8 @@ struct Has {
     code: Option<CodeLanguage>,
     /// One link card selected: the bar offers to open its page.
     link: Option<NodeId>,
+    /// The sides the first selected mind map node's map grows on: the bar ends in the layout menu.
+    mind: Option<MindSides>,
 }
 
 /// The selected connectors' line as the bar shows it (the first one's), and their ids.
@@ -186,6 +188,7 @@ fn has(app: &FigApp) -> Option<Has> {
                 // A node's text takes the board colours as its colour.
                 h.color = true;
                 h.text = true;
+                h.mind = h.mind.or_else(|| figcraft_engine::board::mind_sides(&ds.doc, n.id));
             }
             Some(BoardItem::Label { .. }) => h.text = true,
             Some(BoardItem::Table) => h.table = true,
@@ -197,7 +200,7 @@ fn has(app: &FigApp) -> Option<Has> {
         }
     }
     h.only_lines = h.connector.is_some() && !others;
-    (h.color || h.text || h.connector.is_some() || h.table || h.code.is_some() || h.link.is_some()).then_some(h)
+    (h.color || h.text || h.connector.is_some() || h.table || h.code.is_some() || h.link.is_some() || h.mind.is_some()).then_some(h)
 }
 
 const CELL: f32 = 28.0;
@@ -211,6 +214,8 @@ const STICKY_W: f32 = 96.0;
 const LANGUAGE_W: f32 = 104.0;
 /// The Open link button's width.
 const OPEN_W: f32 = 88.0;
+/// The mind map layout menu's width: its name ("Both sides") and the chevron.
+const MIND_W: f32 = 92.0;
 
 impl Has {
     /// The bar's width for these parts.
@@ -242,6 +247,9 @@ impl Has {
         }
         if self.link.is_some() {
             w += OPEN_W;
+        }
+        if self.mind.is_some() {
+            w += MIND_W + PART_END;
         }
         w
     }
@@ -295,6 +303,9 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         }
         if let Some(language) = h.code {
             x = language_part(app, ui, language, pos2(x, cy), &t);
+        }
+        if let Some(sides) = h.mind {
+            x = mind_part(app, ui, sides, pos2(x, cy), &t);
         }
         if let Some(line) = &h.connector {
             line_part(app, ui, line, pos2(x, cy), &t);
@@ -432,16 +443,9 @@ fn sticky_size_label(size: f64) -> Option<&'static str> {
 /// The sticky text size menu at `at` (its left edge and middle), showing `size` by name, or as a
 /// number when no entry has it; `board.setStyle {fontSize}`; where the next part starts.
 fn sticky_size_part(app: &mut FigApp, ui: &mut Ui, size: f64, at: Pos2, t: &Tokens) -> f32 {
-    let r = Rect::from_min_size(pos2(at.x, at.y - CELL / 2.0), vec2(STICKY_W, CELL));
     let tip = tr("Text size");
-    let resp = ui.interact(r, ui.scope_id().with("bb_sticky_size"), Sense::click()).on_hover_text(tip);
-    a11y::menu_button(&resp, tip, a11y::menu_open(&resp));
-    if resp.hovered() {
-        ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
-    }
     let name = sticky_size_label(size).map_or_else(|| format!("{}", (size * 100.0).round() / 100.0), |l| tr(l).to_string());
-    ui.painter().text(pos2(r.min.x + 8.0, at.y), egui::Align2::LEFT_CENTER, name, semibold(11.0), t.text);
-    icons::paint(ui.painter(), Rect::from_center_size(pos2(r.max.x - 9.0, at.y), vec2(12.0, 12.0)), Icon::Chevron, t.icon_secondary);
+    let resp = menu_button(ui, (at, STICKY_W), "bb_sticky_size", (tip, tip), &name, t);
     crate::right::menu_popup(&resp).show(|ui| {
         for (name, value) in STICKY_SIZES {
             let label = sticky_size_label(value).unwrap_or(name);
@@ -457,15 +461,8 @@ fn sticky_size_part(app: &mut FigApp, ui: &mut Ui, size: f64, at: Pos2, t: &Toke
 /// The code language menu at `at` (its left edge and middle), showing `language`:
 /// `board.setLanguage` on the selected blocks; where the next part starts.
 fn language_part(app: &mut FigApp, ui: &mut Ui, language: CodeLanguage, at: Pos2, t: &Tokens) -> f32 {
-    let r = Rect::from_min_size(pos2(at.x, at.y - CELL / 2.0), vec2(LANGUAGE_W, CELL));
-    let tip = tr("Language");
-    let resp = ui.interact(r, ui.scope_id().with("bb_language"), Sense::click()).on_hover_text(tip);
-    a11y::menu_button(&resp, &format!("{tip} {}", tr(language.label())), a11y::menu_open(&resp));
-    if resp.hovered() {
-        ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
-    }
-    ui.painter().text(pos2(r.min.x + 8.0, at.y), egui::Align2::LEFT_CENTER, tr(language.label()), semibold(11.0), t.text);
-    icons::paint(ui.painter(), Rect::from_center_size(pos2(r.max.x - 9.0, at.y), vec2(12.0, 12.0)), Icon::Chevron, t.icon_secondary);
+    let (tip, name) = (tr("Language"), tr(language.label()));
+    let resp = menu_button(ui, (at, LANGUAGE_W), "bb_language", (tip, &format!("{tip} {name}")), name, t);
     crate::right::menu_popup(&resp).show(|ui| {
         for l in CodeLanguage::ALL {
             if crate::right::menu_check(ui, l == language, tr(l.label()), "") {
@@ -490,6 +487,36 @@ fn open_part(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Pos2, t: &Tokens) {
     if resp.clicked() {
         app.run("board.openLink", json!({"id": id}));
     }
+}
+
+/// The mind map layout menu at `at` (its left edge and middle), showing the sides `sides` the map
+/// grows on: `board.mindMapLayout` on the selected node's map; where the next part starts.
+fn mind_part(app: &mut FigApp, ui: &mut Ui, sides: MindSides, at: Pos2, t: &Tokens) -> f32 {
+    let (tip, name) = (tr("Layout"), tr(sides.label()));
+    let resp = menu_button(ui, (at, MIND_W), "bb_mind_layout", (tip, &format!("{tip} {name}")), name, t);
+    crate::right::menu_popup(&resp).show(|ui| {
+        for m in MindSides::ALL {
+            if crate::right::menu_check(ui, m == sides, tr(m.label()), "") {
+                app.run("board.mindMapLayout", json!({"layout": m.id()}));
+                ui.close();
+            }
+        }
+    });
+    divider(ui, t, at.x + MIND_W, at.y)
+}
+
+/// A menu button of the bar at `at` (its left edge and middle) and that wide, named `tip` on hover
+/// and `spoken` to a screen reader (which starts with `tip`), showing `name` and a chevron.
+fn menu_button(ui: &mut Ui, (at, w): (Pos2, f32), key: &str, (tip, spoken): (&str, &str), name: &str, t: &Tokens) -> egui::Response {
+    let r = Rect::from_min_size(pos2(at.x, at.y - CELL / 2.0), vec2(w, CELL));
+    let resp = ui.interact(r, ui.scope_id().with(key), Sense::click()).on_hover_text(tip);
+    a11y::menu_button(&resp, spoken, a11y::menu_open(&resp));
+    if resp.hovered() {
+        ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
+    }
+    ui.painter().text(pos2(r.min.x + 8.0, at.y), egui::Align2::LEFT_CENTER, name, semibold(11.0), t.text);
+    icons::paint(ui.painter(), Rect::from_center_size(pos2(r.max.x - 9.0, at.y), vec2(12.0, 12.0)), Icon::Chevron, t.icon_secondary);
+    resp
 }
 
 /// A start or end point menu's width: the end's picture and the menu's chevron.
