@@ -38,6 +38,7 @@ pub struct Cli {
 #[derive(Subcommand)]
 pub enum Command {
     Info(InfoArgs),
+    Diff(DiffArgs),
     Export(ExportArgs),
     Convert(ConvertArgs),
     Render(RenderArgs),
@@ -77,6 +78,26 @@ pub struct InfoArgs {
     #[arg(value_name = "FILE")]
     pub file: String,
     /// Print JSON
+    #[arg(long)]
+    pub json: bool,
+    #[command(flatten)]
+    pub roots: RootArgs,
+}
+
+/// Compare what two files hold, counted by kind (exit 1 when a count differs)
+///
+/// Counts layers by type, fills, strokes, effects, prototype interactions and flows, variable
+/// bindings, style links, styles by kind, variables, collections, modes, images and comments, and
+/// prints the counts that differ. Use it on a file and its round trip to see what a save kept.
+#[derive(Args)]
+pub struct DiffArgs {
+    /// The first document
+    #[arg(value_name = "A")]
+    pub a: String,
+    /// The second document
+    #[arg(value_name = "B")]
+    pub b: String,
+    /// Print JSON: both files' counts and the ones that differ
     #[arg(long)]
     pub json: bool,
     #[command(flatten)]
