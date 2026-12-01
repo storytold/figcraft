@@ -215,6 +215,7 @@ fn unset(key: &str) -> Option<Kv<'static>> {
         "leadingTrim" => e("NONE"),
         "hangingPunctuation" | "hangingList" => b(false),
         "hyperlink" => o(vec![("url", s(""))]),
+        "fontVariantPosition" => position(TextPosition::None),
         _ => return None,
     })
 }
