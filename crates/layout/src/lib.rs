@@ -479,12 +479,19 @@ fn flow_items(doc: &Document, kids: &[NodeId], horizontal: bool, hug_main: bool,
         let (w, h) = outer_size(doc, *child);
         let cl = &node.child_layout;
         let (sm, sc) = if horizontal { (cl.sizing_h, cl.sizing_v) } else { (cl.sizing_v, cl.sizing_h) };
+        // Items are sized in the parent's space (`resize_to_box`), so an axis-aligned scale or flip
+        // carries the child's own limits and insets there too.
+        let (sx, sy) = axis_scales(node).unwrap_or((1.0, 1.0));
+        let (km, kc) = if horizontal { (sx, sy) } else { (sy, sx) };
         let (min_main, max_main, min_cross, max_cross) =
             if horizontal { (cl.min_w, cl.max_w, cl.min_h, cl.max_h) } else { (cl.min_h, cl.max_h, cl.min_w, cl.max_w) };
-        let inset_main = node.layout.as_ref().map_or(0.0, |al| {
-            let (pt, pr, pb, pl) = insets(node, al);
-            if horizontal { pl + pr } else { pt + pb }
-        });
+        let (min_main, max_main) = (min_main.map(|v| v * km), max_main.map(|v| v * km));
+        let (min_cross, max_cross) = (min_cross.map(|v| v * kc), max_cross.map(|v| v * kc));
+        let inset_main = km
+            * node.layout.as_ref().map_or(0.0, |al| {
+                let (pt, pr, pb, pl) = insets(node, al);
+                if horizontal { pl + pr } else { pt + pb }
+            });
         let (main, cross) = if horizontal { (w, h) } else { (h, w) };
         let (fill_main, fill_cross) = (sm == Sizing::Fill && !hug_main, sc == Sizing::Fill && !cross_fill_off);
         let one_axis_fills_the_other_is_fixed = (fill_main && sc == Sizing::Fixed) || (fill_cross && sm == Sizing::Fixed);
@@ -582,17 +589,14 @@ fn axis_scales(n: &figcraft_doc::Node) -> Option<(f64, f64)> {
     (skew_y.abs() < 1e-9 && skew_x.abs() < 1e-9 && sx.is_finite() && sy.is_finite() && sx != 0.0 && sy != 0.0).then_some((sx.abs(), sy.abs()))
 }
 
-/// Express the local child bounds and insets in the same parent space as numerical trials.
+/// Add each fill child's padding floor (in parent space, as `flow_items` already put its limits)
+/// to the numerical trials; a rotated or collapsed child has no trial.
 fn constrain_trial_items(doc: &Document, items: &mut [Item], horizontal: bool) -> bool {
     for it in items.iter_mut().filter(|it| it.fill_main || it.fill_cross) {
         let Some(n) = doc.node(it.id) else { return false };
-        let Some((sx, sy)) = axis_scales(n) else { return false };
-        let (main_scale, cross_scale) = if horizontal { (sx, sy) } else { (sy, sx) };
-        it.min_main = it.min_main.map(|v| v * main_scale);
-        it.max_main = it.max_main.map(|v| v * main_scale);
-        it.min_cross = it.min_cross.map(|v| v * cross_scale);
-        it.max_cross = it.max_cross.map(|v| v * cross_scale);
-        it.inset_main *= main_scale;
+        if axis_scales(n).is_none() {
+            return false;
+        }
         if let Some(al) = &n.layout {
             let (pt, pr, pb, pl) = insets(n, al);
             let floor = figcraft_geom::transform_rect_bbox(linear(n.transform), Rect::new(0.0, 0.0, pl + pr, pt + pb));

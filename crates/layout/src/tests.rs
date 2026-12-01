@@ -798,3 +798,25 @@ fn fifth_review_scaled_fills_take_their_slot_and_keep_their_ratio() {
         assert_eq!((w, h), outer_size(&d, k[0]), "the next layout must keep the box");
     }
 }
+
+#[test]
+fn fifth_review_scaled_fills_keep_their_own_limits() {
+    // Two fills share a 300-wide row; the first is scaled 2× across, so its local limit of 100
+    // (or 60) is 200 (or 120) of the row.
+    for (min_w, max_w, expected) in [(Some(100.0), None, 100.0), (None, Some(60.0), 60.0)] {
+        let (mut d, f, k) = setup(LayoutMode::Horizontal);
+        let al = d.get_mut(f).unwrap().layout.as_mut().unwrap();
+        al.padding = [0.0; 4];
+        al.gap = 0.0;
+        for id in &k {
+            d.get_mut(*id).unwrap().child_layout.sizing_h = Sizing::Fill;
+        }
+        let n = d.get_mut(k[0]).unwrap();
+        n.transform = Affine::new([2.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        (n.child_layout.min_w, n.child_layout.max_w) = (min_w, max_w);
+        layout_frame(&mut d, f, &NoMeasure);
+        let (a, b) = (d.node(k[0]).unwrap().width, outer_size(&d, k[1]).0);
+        assert!((a - expected).abs() < 1e-6, "the scaled fill must keep its own limit: {a}");
+        assert!((2.0 * a + b - 300.0).abs() < 1e-6, "the other fill takes the rest of the row: {b}");
+    }
+}
