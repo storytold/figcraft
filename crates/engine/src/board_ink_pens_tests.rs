@@ -57,6 +57,8 @@ fn three_pens_at_most_saved_over_or_removed_by_slot() {
     assert!(s.execute("tool.pens", &json!({"save": true})).is_err());
     let r = pens(&mut s, json!({"save": 2}));
     assert_eq!((r["pens"].as_array().map(Vec::len), r["active"].as_i64()), (Some(3), Some(2)));
+    // The violet ink is pen 2 now: saving it over pen 3 too would make two slots alike.
+    assert!(s.execute("tool.pens", &json!({"save": 3})).is_err(), "no duplicate pens");
 
     let r = pens(&mut s, json!({"remove": 1}));
     let slots: Vec<_> = r["pens"].as_array().unwrap().iter().map(|p| p["slot"].as_i64()).collect();

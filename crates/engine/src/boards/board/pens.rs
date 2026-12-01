@@ -103,13 +103,16 @@ pub(super) fn pens_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             .and_then(|t| InkPen::of(&s.tool, t))
             .ok_or_else(|| bad(CMD, "a pen keeps the Marker's or Highlighter's ink: choose one of them or name it in `tool`"))?;
         let pens = &mut s.prefs.ink_pens;
-        match at {
-            Some(i) if i < pens.len() => pens[i] = pen,
-            Some(i) if i > pens.len() => {
+        let held = pens.iter().position(|p| *p == pen);
+        // An explicit slot is one in use (saved over) or the next free one, and two slots never
+        // keep the same ink.
+        match (at, held) {
+            (Some(i), _) if i > pens.len() => {
                 return Err(bad(CMD, format!("slot {} is empty and slots fill in order: save in slot {}", i + 1, pens.len() + 1)));
             }
-            Some(_) => pens.push(pen),
-            None if pens.contains(&pen) => {}
+            (Some(i), Some(j)) if j != i => return Err(bad(CMD, format!("pen {} already keeps this ink", j + 1))),
+            (Some(i), _) if i < pens.len() => pens[i] = pen,
+            (None, Some(_)) => {}
             _ if pens.len() >= MAX_PENS => {
                 return Err(bad(CMD, format!("all {MAX_PENS} pens are saved: remove one, or save over one with `save: 1` to `{MAX_PENS}`")));
             }

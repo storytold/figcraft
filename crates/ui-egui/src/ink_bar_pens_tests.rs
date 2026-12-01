@@ -61,3 +61,23 @@ fn the_ink_bar_sets_a_width_and_saves_and_uses_pens() {
     assert_eq!(u.app.session.prefs.ink_pens.len(), MAX_PENS);
     assert!(named(&mut u, "Save the current ink as a pen").is_none());
 }
+
+/// A canvas too narrow for the bar in one row: the widths go on a second row and every control
+/// stays on the canvas.
+#[test]
+fn a_narrow_canvas_keeps_every_ink_control_on_it() {
+    let mut s = Session::new();
+    s.execute("file.newBoard", &json!({})).unwrap();
+    let mut u = Ui::new(s);
+    u.screen = egui::vec2(800.0, 900.0);
+    u.app.run("tool.marker", json!({}));
+    for c in ["red", "green", "violet"] {
+        u.app.run("tool.ink", json!({"color": c}));
+        u.app.run("tool.pens", json!({"save": true}));
+    }
+    u.frame(vec![]);
+    for label in ["Pen 1: Marker", "Edit colour", "Extra fine", "Extra thick"] {
+        let at = named(&mut u, label).unwrap_or_else(|| panic!("{label} shows"));
+        assert!(u.app.canvas.rect.contains(at), "{label} at {at:?}, off the canvas {:?}", u.app.canvas.rect);
+    }
+}

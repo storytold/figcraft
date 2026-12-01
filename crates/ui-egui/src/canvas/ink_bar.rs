@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::FigApp;
 use crate::a11y::{self, Region};
-use crate::board_bar::{GAP, Mark, SWATCH, bar, color_label, divider, paint_choice, paint_wheel};
+use crate::board_bar::{GAP, Mark, SWATCH, bar, color_label, divider, paint_choice, paint_wheel, place};
 use crate::colorpicker::PickerTarget;
 use crate::i18n::{tr, tr_noop, trf};
 use crate::icons::Icon;
@@ -47,13 +47,17 @@ pub(crate) fn show(app: &mut FigApp, ui: &Ui, pill: Rect) {
     let pen_cells = pens.as_ref().map_or(0, |p| p.len() + usize::from(p.len() < MAX_PENS));
     let widths = ink_widths(tool);
     let pens_w = if pen_cells > 0 { group(pen_cells, CELL) + 8.0 } else { 0.0 };
-    let width = 8.0 + pens_w + group(chips, SWATCH) + 8.0 + group(widths.len(), CELL) + 8.0 + FIELD_W + 8.0;
-    let size = vec2(width, HEIGHT);
-    let at = pos2(pill.center().x - size.x / 2.0, pill.min.y - 8.0 - HEIGHT);
+    // The pens and colours, then the widths and the weight field: on a second row when one row
+    // doesn't fit the canvas, so every control stays on screen.
+    let (row1, row2) = (8.0 + pens_w + group(chips, SWATCH) + 8.0, group(widths.len(), CELL) + 8.0 + FIELD_W + 8.0);
+    let canvas = app.canvas.rect;
+    let wrap = row1 + row2 > canvas.width() - 16.0;
+    let size = if wrap { vec2(row1.max(8.0 + row2), HEIGHT * 2.0) } else { vec2(row1 + row2, HEIGHT) };
+    let at = pos2(place(pill, size, canvas).x, pill.min.y - 8.0 - size.y);
     egui::Area::new(Id::unique("ink_bar")).fixed_pos(at).order(egui::Order::Middle).show(ui.ctx(), |ui| {
         let rect = bar(ui, size, &t);
         a11y::area(&mut app.ui.nav, Region::Toolbar, rect);
-        let cy = rect.center().y;
+        let cy = rect.min.y + HEIGHT / 2.0;
         let mut x = rect.min.x + 8.0;
         if let Some(pens) = &pens {
             x = pen_slots(app, ui, &t, pens, x, cy);
@@ -99,7 +103,7 @@ pub(crate) fn show(app: &mut FigApp, ui: &Ui, pill: Rect) {
         if let Some(color) = chosen {
             app.run("tool.ink", json!({"tool": tool.id(), "color": color}));
         }
-        let mut x = divider(ui, &t, x - GAP, cy);
+        let (mut x, cy) = if wrap { (rect.min.x + 8.0, cy + HEIGHT) } else { (divider(ui, &t, x - GAP, cy), cy) };
         for (i, w) in widths.into_iter().enumerate() {
             let r = Rect::from_min_size(pos2(x, cy - CELL / 2.0), vec2(CELL, CELL));
             if choice(ui, &t, r, ("ink_width", i), tr(WIDTH_LABELS[i]), (ink.weight - w).abs() < 1e-9).clicked() {
@@ -168,7 +172,8 @@ fn pen_slots(app: &mut FigApp, ui: &mut Ui, t: &Tokens, pens: &[InkPen], mut x: 
             run = Some(json!({"use": i + 1}));
         }
         crate::right::context_popup(&resp).show(|ui| {
-            if crate::right::menu_item(ui, tr("Save the current ink here"), "") {
+            // The ink in hand already kept as a pen isn't saved twice.
+            if active.is_none() && crate::right::menu_item(ui, tr("Save the current ink here"), "") {
                 run = Some(json!({"save": i + 1}));
             }
             if crate::right::menu_item(ui, tr("Remove pen"), "") {
