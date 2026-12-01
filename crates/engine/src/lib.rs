@@ -29,6 +29,7 @@ mod selection;
 mod sharing;
 pub use assets::components;
 pub use assets::library;
+pub use assets::library_relink;
 pub use assets::library_server;
 pub use assets::library_swap;
 pub use assets::playground;
@@ -485,6 +486,8 @@ mod library_path_tests;
 mod library_range_styles_tests;
 #[cfg(test)]
 mod library_relative_link_tests;
+#[cfg(test)]
+mod library_relink_tests;
 #[cfg(test)]
 mod library_style_hops_tests;
 #[cfg(test)]
