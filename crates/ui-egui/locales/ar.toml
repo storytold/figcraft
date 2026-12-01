@@ -1924,6 +1924,7 @@ status = "draft — needs native review"
 "⌘ click" = "⌘ نقر"
 "⌘ scroll" = "⌘ تمرير"
 "⌥ drag" = "⌥ سحب"
+"Vectorize" = "تحويل إلى متجه"
 
 [commands]
 "align.bottom" = "محاذاة لأسفل"
@@ -2551,6 +2552,7 @@ status = "draft — needs native review"
 "widget.setText" = "تحرير حقل عنصر الواجهة"
 "window.focus" = "إحضار النافذة إلى المقدمة"
 "window.new" = "نافذة جديدة"
+"image.vectorize" = "تحويل إلى متجه"
 
 [menu]
 "bool.exclude" = "استبعاد"

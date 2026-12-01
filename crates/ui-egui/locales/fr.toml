@@ -1874,6 +1874,7 @@ status = "draft — needs native review"
 "⌘ click" = "⌘ clic"
 "⌘ scroll" = "⌘ défilement"
 "⌥ drag" = "⌥ glisser"
+"Vectorize" = "Vectoriser"
 
 [commands]
 "align.bottom" = "Aligner en bas"
@@ -2488,6 +2489,7 @@ status = "draft — needs native review"
 "widget.setText" = "Modifier le champ du widget"
 "window.focus" = "Mettre la fenêtre au premier plan"
 "window.new" = "Nouvelle fenêtre"
+"image.vectorize" = "Vectoriser"
 
 [menu]
 "bool.exclude" = "Exclure"

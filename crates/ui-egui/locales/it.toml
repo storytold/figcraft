@@ -2122,6 +2122,7 @@ status = "draft — needs native review"
 "⌥ double-click an edge of an auto layout child" = "⌥ doppio clic su un bordo di un elemento figlio in auto layout"
 "⌥ drag" = "⌥ trascina"
 "⌥⌘ ← ↑ → ↓" = "⌥⌘ ← ↑ → ↓"
+"Vectorize" = "Vettorializza"
 
 [commands]
 "align.bottom" = "Allinea in basso"
@@ -2802,6 +2803,7 @@ status = "draft — needs native review"
 "window.focus" = "Porta la finestra in primo piano"
 "window.new" = "Nuova finestra"
 "template.list" = "Elenca modelli"
+"image.vectorize" = "Vettorializza"
 
 [menu]
 "bool.exclude" = "Escludi"

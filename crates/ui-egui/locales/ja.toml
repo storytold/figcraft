@@ -1854,6 +1854,7 @@ status = "draft — needs native review"
 "⌘ click" = "⌘ クリック"
 "⌘ scroll" = "⌘ スクロール"
 "⌥ drag" = "⌥ ドラッグ"
+"Vectorize" = "ベクター化"
 
 [commands]
 "align.bottom" = "下揃え"
@@ -2463,6 +2464,7 @@ status = "draft — needs native review"
 "widget.setText" = "ウィジェットのフィールドを編集"
 "window.focus" = "ウィンドウを最前面に表示"
 "window.new" = "新しいウィンドウ"
+"image.vectorize" = "ベクター化"
 
 [menu]
 "bool.exclude" = "除外"

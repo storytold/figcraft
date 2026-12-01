@@ -2001,6 +2001,7 @@ status = "draft — needs native review"
 "⌥ double-click an edge of an auto layout child" = "⌥ + 按兩下 Auto Layout 子物件的邊緣"
 "⌥ drag" = "⌥ + 拖曳"
 "⌥⌘ ← ↑ → ↓" = "⌥⌘ ← ↑ → ↓"
+"Vectorize" = "向量化"
 
 [commands]
 "align.bottom" = "對齊底部"
@@ -2646,6 +2647,7 @@ status = "draft — needs native review"
 "widget.setText" = "編輯小工具欄位"
 "window.focus" = "將視窗移至最前"
 "window.new" = "新視窗"
+"image.vectorize" = "向量化"
 
 [menu]
 "bool.exclude" = "排除"

@@ -2127,6 +2127,7 @@ Update = "עדכון"
 "⌥ double-click an edge of an auto layout child" = "⌥+לחיצה כפולה על קצה של צאצא בפריסה אוטומטית"
 "⌥ drag" = "⌥ גרירה"
 "⌥⌘ ← ↑ → ↓" = "⌥⌘ ← ↑ → ↓"
+"Vectorize" = "המרה לווקטור"
 
 [commands]
 "align.bottom" = "יישור למטה"
@@ -2787,6 +2788,7 @@ Update = "עדכון"
 "widget.setText" = "עריכת שדה ווידג׳ט"
 "window.focus" = "הבאת חלון לחזית"
 "window.new" = "חלון חדש"
+"image.vectorize" = "המרה לווקטור"
 
 [menu]
 "bool.exclude" = "הוצאה מן הכלל"

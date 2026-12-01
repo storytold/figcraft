@@ -1894,6 +1894,7 @@ status = "draft — needs native review"
 "{month} {day}, {year}" = "{year}년 {month} {day}일"
 "{n} text layers" = { other = "텍스트 레이어 {n}개" }
 "{percent}%" = "{percent}%"
+"Vectorize" = "벡터화"
 
 [commands]
 "align.bottom" = "아래쪽 정렬"
@@ -2510,6 +2511,7 @@ status = "draft — needs native review"
 "text.refit" = "글꼴에 맞게 텍스트 조정"
 "template.list" = "템플릿 목록"
 "file.newFromTemplate" = "템플릿에서 새로 만들기"
+"image.vectorize" = "벡터화"
 
 [menu]
 "bool.exclude" = "제외"

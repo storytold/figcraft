@@ -2063,6 +2063,7 @@ status = "draft — needs native review"
 "{n} inserted" = { one = "{n} lisätty", other = "{n} lisätty" }
 "{period}: {counts}" = "{period}: {counts}"
 "{used} · {inserted}" = "{used} · {inserted}"
+"Vectorize" = "Vektoroi"
 
 [commands]
 "align.bottom" = "Tasaa alas"
@@ -2723,6 +2724,7 @@ status = "draft — needs native review"
 "text.wrapStyle" = "Rivitystyyli"
 "variable.extendCollection" = "Laajenna kokoelma"
 "view.minimize" = "Pienennä käyttöliittymä"
+"image.vectorize" = "Vektoroi"
 
 [menu]
 "bool.exclude" = "Jätä pois"

@@ -1787,6 +1787,7 @@ status = "draft — needs native review"
 "⌘ click" = "⌘ 点击"
 "⌘ scroll" = "⌘ 滚动"
 "⌥ drag" = "⌥ 拖动"
+"Vectorize" = "矢量化"
 
 [commands]
 "align.bottom" = "底部对齐"
@@ -2391,6 +2392,7 @@ status = "draft — needs native review"
 "widget.setText" = "编辑小组件字段"
 "window.focus" = "将窗口置于前台"
 "window.new" = "新建窗口"
+"image.vectorize" = "矢量化"
 
 [menu]
 "bool.exclude" = "排除"

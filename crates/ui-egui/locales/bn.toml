@@ -1867,6 +1867,7 @@ status = "draft — needs native review"
 "⌘ click" = "⌘ ক্লিক"
 "⌘ scroll" = "⌘ স্ক্রল"
 "⌥ drag" = "⌥ ড্র্যাগ"
+"Vectorize" = "ভেক্টরে রূপান্তর"
 
 
 [commands]
@@ -1903,3 +1904,4 @@ status = "draft — needs native review"
 "widget.menu" = "উইজেটের মেনু"
 "widget.setText" = "উইজেটের ঘর সম্পাদনা"
 "pref.scrollWheelZoom" = "স্ক্রল হুইল দিয়ে জুম"
+"image.vectorize" = "ভেক্টরে রূপান্তর"

@@ -1795,6 +1795,7 @@ status = "draft — needs native review"
 "⌘ click" = "⌘ nhấp"
 "⌘ scroll" = "⌘ cuộn"
 "⌥ drag" = "⌥ kéo"
+"Vectorize" = "Vector hóa"
 
 [commands]
 "align.bottom" = "Căn dưới"
@@ -2376,6 +2377,7 @@ status = "draft — needs native review"
 "widget.list" = "Danh sách tiện ích"
 "window.focus" = "Đưa cửa sổ lên trước"
 "window.new" = "Cửa sổ mới"
+"image.vectorize" = "Vector hóa"
 
 [menu]
 "bool.exclude" = "Loại trừ"

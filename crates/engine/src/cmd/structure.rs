@@ -189,6 +189,12 @@ pub(crate) fn wrap_boolean(s: &mut Session, p: &Value, cmd: &str, op: BoolOp) ->
 
 /// Wrap the selection in a new container at the topmost selected layer's place. Errors name `cmd`,
 /// the command that asked.
+/// Group `ids` under a group named `name`, in place of the topmost; the group's id.
+pub(crate) fn group(s: &mut Session, ids: &[NodeId], name: &str) -> Result<NodeId> {
+    let made = wrap(s, &json!({"ids": ids, "name": name}), "object.group", Wrap::Group)?;
+    id_of(&made["id"]).ok_or_else(|| bad("object.group", "no group made"))
+}
+
 fn wrap(s: &mut Session, p: &Value, cmd: &str, w: Wrap) -> Result<Value> {
     let ids = req_targets(cmd, s, p)?;
     let doc = s.doc_mut()?;

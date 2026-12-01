@@ -2065,6 +2065,7 @@ name = "Русский"
 "⌘ click a padding field" = "⌘ нажатие по полю внутреннего отступа"
 "⌥ double-click an edge of an auto layout child" = "⌥ двойное нажатие по краю дочернего объекта автолейаута"
 "⌥⌘ ← ↑ → ↓" = "⌥⌘ ← ↑ → ↓"
+"Vectorize" = "Векторизовать"
 
 [commands]
 "align.bottom" = "Выровнять по нижнему краю"
@@ -2719,6 +2720,7 @@ name = "Русский"
 "variable.extendCollection" = "Расширить коллекцию"
 "view.minimize" = "Свернуть интерфейс"
 "widget.hover" = "Виджет наведения"
+"image.vectorize" = "Векторизовать"
 
 [menu]
 "bool.exclude" = "Исключение"

@@ -2101,6 +2101,7 @@ name = "Svenska"
 "Without Cmd, Ctrl or Alt that key stays with the canvas." = "Without Cmd, Ctrl or Alt that key stays with the canvas."
 "{key} is the shortcut of {commands}." = "{key} is the shortcut of {commands}."
 "Scroll wheel changes number fields" = "Scroll wheel changes number fields"
+"Vectorize" = "Vektorisera"
 
 [commands]
 
@@ -2763,6 +2764,7 @@ name = "Svenska"
 "widget.setText" = "Redigera widgetfält"
 "window.focus" = "Placera fönstret längst fram"
 "window.new" = "Nytt fönster"
+"image.vectorize" = "Vektorisera"
 
 [menu]
 

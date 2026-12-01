@@ -1891,6 +1891,7 @@ status = "draft — needs native review"
 "{month} {day}, {year}" = "{day} de {month} de {year}"
 "{n} text layers" = { one = "{n} camada de texto", other = "{n} camadas de texto" }
 "{percent}%" = "{percent}%"
+"Vectorize" = "Vetorizar"
 
 [commands]
 "align.bottom" = "Alinhar embaixo"
@@ -2494,6 +2495,7 @@ status = "draft — needs native review"
 "widget.setText" = "Editar campo do widget"
 "window.focus" = "Trazer a janela para a frente"
 "window.new" = "Nova janela"
+"image.vectorize" = "Vetorizar"
 
 [menu]
 "bool.exclude" = "Excluir sobreposição"

@@ -1859,6 +1859,7 @@ status = "draft — needs native review"
 "⌘ click" = "⌘ คลิก"
 "⌘ scroll" = "⌘ เลื่อน"
 "⌥ drag" = "⌥ ลาก"
+"Vectorize" = "แปลงเป็นเวกเตอร์"
 
 [commands]
 "align.bottom" = "จัดแนวชิดล่าง"
@@ -2455,6 +2456,7 @@ status = "draft — needs native review"
 "widget.list" = "แสดงรายการวิดเจ็ต"
 "window.focus" = "นำหน้าต่างมาไว้ด้านหน้า"
 "window.new" = "หน้าต่างใหม่"
+"image.vectorize" = "แปลงเป็นเวกเตอร์"
 
 [menu]
 "bool.exclude" = "ยกเว้น"

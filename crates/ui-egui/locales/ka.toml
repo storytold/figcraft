@@ -2058,6 +2058,7 @@ status = "draft — reviewed by a native speaker, awaiting a maintainer's approv
 "instance swap properties whose default component was past the layer limit were skipped" = "ინსტანსის ჩანაცვლების თვისებები, რომელთა ნაგულისხმევი კომპონენტი შრეების ზღვარს მიღმა იყო, გამოტოვებულია"
 "instances whose component was past the layer limit were imported as frames" = "ინსტანსები, რომელთა კომპონენტი შრეების ზღვარს მიღმა იყო, ჩარჩოებად იმპორტირდა"
 "{key} is the shortcut of {commands}." = "{key} is the shortcut of {commands}."
+"Vectorize" = "ვექტორიზაცია"
 
 [commands]
 "align.bottom" = "ქვემოთ სწორება"
@@ -2715,6 +2716,7 @@ status = "draft — reviewed by a native speaker, awaiting a maintainer's approv
 "file.markSaved" = "შენახულად მარკირება"
 "text.fit" = "ტექსტის ჩატევა თავის საზღვრებში"
 "data.fill" = "ასლების მონაცემებით შევსება"
+"image.vectorize" = "ვექტორიზაცია"
 
 [menu]
 "bool.exclude" = "გამორიცხვა"

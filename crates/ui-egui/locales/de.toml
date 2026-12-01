@@ -1995,6 +1995,7 @@ status = "draft — needs native review"
 "{period}: {counts}" = "{period}: {counts}"
 "{used} · {detached}" = "{used} · {detached}"
 "{used} · {inserted}" = "{used} · {inserted}"
+"Vectorize" = "Vektorisieren"
 
 [commands]
 "align.bottom" = "Unten ausrichten"
@@ -2596,6 +2597,7 @@ status = "draft — needs native review"
 "widget.setText" = "Widget-Feld bearbeiten"
 "window.focus" = "Fenster in den Vordergrund holen"
 "window.new" = "Neues Fenster"
+"image.vectorize" = "Vektorisieren"
 
 [menu]
 "bool.exclude" = "Ausschließen"

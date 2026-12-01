@@ -1885,6 +1885,7 @@ name = "Polski"
 "⌘ click" = "⌘ kliknięcie"
 "⌘ scroll" = "⌘ przewijanie"
 "⌥ drag" = "⌥ przeciągnięcie"
+"Vectorize" = "Wektoryzuj"
 
 [commands]
 "align.bottom" = "Wyrównaj do dołu"
@@ -2499,6 +2500,7 @@ name = "Polski"
 "widget.setText" = "Edytuj pole widżetu"
 "window.focus" = "Przesuń okno na wierzch"
 "window.new" = "Nowe okno"
+"image.vectorize" = "Wektoryzuj"
 
 [menu]
 "bool.exclude" = "Wyklucz"

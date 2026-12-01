@@ -1918,6 +1918,7 @@ status = "draft — needs native review"
 "⌘ click" = "⌘ clic"
 "⌘ scroll" = "⌘ desplazar"
 "⌥ drag" = "⌥ arrastrar"
+"Vectorize" = "Vectorizar"
 
 [commands]
 "align.bottom" = "Alinear abajo"
@@ -2558,6 +2559,7 @@ status = "draft — needs native review"
 "window.focus" = "Traer la ventana al frente"
 "window.new" = "Nueva ventana"
 "template.list" = "Listar plantillas"
+"image.vectorize" = "Vectorizar"
 
 [menu]
 "bool.exclude" = "Excluir"

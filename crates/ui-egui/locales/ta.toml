@@ -2037,6 +2037,7 @@ status = "draft — needs native review"
 "⌥ double-click an edge of an auto layout child" = "ஆட்டோ லேஅவுட் சைல்டின் ஓரத்தை ⌥ இருமுறை கிளிக் செய்யவும்"
 "⌥ drag" = "⌥ இழு"
 "⌥⌘ ← ↑ → ↓" = "⌥⌘ ← ↑ → ↓"
+"Vectorize" = "வெக்டராக்கு"
 
 [commands]
 "align.bottom" = "கீழே சீரமை"
@@ -2670,6 +2671,7 @@ status = "draft — needs native review"
 "widget.setText" = "விட்ஜெட் புலத்தைத் திருத்து"
 "window.focus" = "சாளரத்தை முன்னே கொண்டுவா"
 "window.new" = "புதிய சாளரம்"
+"image.vectorize" = "வெக்டராக்கு"
 
 [menu]
 "bool.exclude" = "விலக்கு"
