@@ -69,6 +69,13 @@ fn any_other_library_or_plugin_is_refused() {
         assert_eq!(enabled(&s), 0, "{case}");
     }
 
+    // A declared library whose file is missing fails without telling the plugin where it looked.
+    let (dir, _) = kit("missing", &["Kit.figcraft", "Gone.figcraft"], |_| vec![("library.add", json!({"path": "Gone.figcraft"}))]);
+    let mut s = import(&dir);
+    let e = run_err(&mut s, ID);
+    assert!(e.contains("could not be enabled") && !e.contains("Gone.figcraft") && !e.contains("assets"), "{e}");
+    assert_eq!(enabled(&s), 0);
+
     // Without the permission, `library.add` stays closed.
     let (dir, _) = kit("none", &[], |_| vec![("library.add", json!({"path": "Kit.figcraft"}))]);
     let mut s = import(&dir);

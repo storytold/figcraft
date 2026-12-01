@@ -99,9 +99,11 @@ design system's components) as `.figcraft` library files in its `assets` folder,
 `permissions.libraries`. It may then enable one of them in the open file with
 `library.add {path: "<its file name>"}`, as Assets ▸ Libraries ▸ Add does, and use it with
 `library.place`, `library.applyStyle` and the other `library.*` commands; adding it is part of the
-run's undo step. FigCraft reads the file from the plugin's own `assets` folder: any other name, a
-path, a server link or a plugin without the permission is refused, and the plugin gets the
-library's id, name and assets but not where the file is. A plugin imported without its folder
+run's undo step. FigCraft reads the file from the plugin's own `assets` folder (past automation
+roots for a plugin installed from a directory, as its module is): any other name, a path, a server
+link, a link in that folder or a plugin without the permission is refused, and the plugin gets the
+library's id, name and assets but not where the file is (a file that can't be read fails with a
+fixed message). A plugin imported without its folder
 (`plugin.import {manifest, wasm}`, the browser) has no files to enable. It needs `write` access,
 since enabling a library changes the file; the libraries named allow `library.add` even when
 `permissions.commands` leaves it out. Manage plugins lists them under the plugin, the install

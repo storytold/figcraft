@@ -202,19 +202,38 @@ fn refusal(m: &Manifest, command: &str, params: &Value) -> Option<String> {
 }
 
 /// `library.add`'s parameters for a plugin: `path` must name one of the libraries its manifest
-/// declares, and becomes that file in the plugin's own `assets` folder (never any other file).
-fn shipped_library(s: &Session, m: &Manifest, params: &Value) -> std::result::Result<Value, String> {
+/// declares, and becomes that file in the plugin's own `assets` folder (never any other file, nor
+/// one a link there points at). Also whether the file is in the app's own install folder, which is
+/// read past automation roots as the plugin's module is.
+fn shipped_library(s: &Session, m: &Manifest, params: &Value) -> std::result::Result<(Value, bool), String> {
     let name = string(params, "path").unwrap_or_default();
     let name = name.trim();
     if !m.permissions.libraries.iter().any(|l| l == name) {
         return Err(format!("`{name}` isn't one of the libraries {} asked permission to enable (`permissions.libraries`)", m.name));
     }
-    let folder =
-        s.prefs.plugins.iter().find(|p| p.manifest.id == m.id).and_then(|p| p.path.as_deref()).map(std::path::Path::new).and_then(|f| f.parent());
-    let Some(folder) = folder else {
+    let installed = s.prefs.plugins.iter().find(|p| p.manifest.id == m.id);
+    let Some((p, folder)) = installed.and_then(|p| Some((p, std::path::Path::new(p.path.as_deref()?).parent()?))) else {
         return Err(format!("{} was imported without its folder, so it has no libraries to enable", m.name));
     };
-    Ok(json!({"path": folder.join(crate::plugin_directory::ASSETS).join(name).to_string_lossy()}))
+    let assets = folder.join(crate::plugin_directory::ASSETS);
+    let file = assets.join(name);
+    let own = app_installed(s, p, &file);
+    let linked = |path: &std::path::Path| crate::file_access::link_metadata(path).is_ok_and(|m| m.is_symlink());
+    if as_app(own, || linked(&assets) || linked(&file)) {
+        return Err(format!("`{name}` is a link: {} can only enable library files in its own folder", m.name));
+    }
+    Ok((json!({"path": file.to_string_lossy()}), own))
+}
+
+/// Whether `file` of plugin `p` lies in the app's own install folder (a plugin installed from a
+/// directory), not among the files automation roots confine.
+fn app_installed(s: &Session, p: &InstalledPlugin, file: &std::path::Path) -> bool {
+    p.source.is_some() && s.plugins.install_dir.as_deref().is_some_and(|d| crate::file_access::within_app_folder(file, d))
+}
+
+/// Run `f` past automation roots when `own` (the app's own files), else confined as usual.
+fn as_app<R>(own: bool, f: impl FnOnce() -> R) -> R {
+    if own { crate::file_access::app_owned(f) } else { f() }
 }
 
 /// Whether `params` set layer data (`pluginData`, anywhere in them) under a widget's own keys.
@@ -275,21 +294,23 @@ impl figcraft_plugin::Host for EngineHost<'_> {
         if let Some(why) = refusal(self.manifest, command, &params) {
             return Err(why);
         }
-        let params = if command == "library.add" { shipped_library(self.s, self.manifest, &params)? } else { params };
+        let (params, own) = if command == "library.add" { shipped_library(self.s, self.manifest, &params)? } else { (params, false) };
         let read_only = self.manifest.permissions.access == Access::Read;
         let ui_before = self.s.ui_requests.len();
-        let r = self.s.grouped(command, |s| {
-            let doc = s.ds()?.doc.clone();
-            let v = s.execute(command, &params)?;
-            let opened_ui = s.ui_requests.len() > ui_before;
-            s.ui_requests.truncate(ui_before);
-            if opened_ui {
-                return Err(EngineError::Disabled(command.into(), "it opens a dialog or panel, which plugins can't".into()));
-            }
-            if read_only && !Arc::ptr_eq(&doc, &s.ds()?.doc) {
-                return Err(EngineError::Disabled(command.into(), "it changed the document, and this plugin may only read it".into()));
-            }
-            Ok(v)
+        let r = as_app(own, || {
+            self.s.grouped(command, |s| {
+                let doc = s.ds()?.doc.clone();
+                let v = s.execute(command, &params)?;
+                let opened_ui = s.ui_requests.len() > ui_before;
+                s.ui_requests.truncate(ui_before);
+                if opened_ui {
+                    return Err(EngineError::Disabled(command.into(), "it opens a dialog or panel, which plugins can't".into()));
+                }
+                if read_only && !Arc::ptr_eq(&doc, &s.ds()?.doc) {
+                    return Err(EngineError::Disabled(command.into(), "it changed the document, and this plugin may only read it".into()));
+                }
+                Ok(v)
+            })
         });
         r.map(|mut v| {
             // A plugin gets the open files' and libraries' names, not where they are on disk or
@@ -318,7 +339,14 @@ impl figcraft_plugin::Host for EngineHost<'_> {
             }
             v.to_string()
         })
-        .map_err(|e| e.to_string())
+        // A failure's text may quote the file's path in the plugin's folder: a fixed message instead.
+        .map_err(|e| {
+            if command == "library.add" {
+                "the library could not be enabled: it is missing or isn't a published library".into()
+            } else {
+                e.to_string()
+            }
+        })
     }
 
     fn selection(&mut self) -> String {
@@ -444,11 +472,7 @@ pub(crate) fn module_of(s: &Session, p: &InstalledPlugin) -> Result<Arc<Vec<u8>>
 #[cfg(not(target_arch = "wasm32"))]
 fn module_from_disk(s: &Session, p: &InstalledPlugin, path: &str) -> Result<Arc<Vec<u8>>> {
     let file = std::path::Path::new(path);
-    let read = || module_file(file, &p.manifest).map(Arc::new);
-    // A plugin installed from a directory lives in the app's own install folder, not among the
-    // files automation roots confine.
-    let own = p.source.is_some() && s.plugins.install_dir.as_deref().is_some_and(|d| crate::file_access::within_app_folder(file, d));
-    if own { crate::file_access::app_owned(read) } else { read() }
+    as_app(app_installed(s, p, file), || module_file(file, &p.manifest).map(Arc::new))
 }
 
 #[cfg(target_arch = "wasm32")]

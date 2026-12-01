@@ -550,9 +550,9 @@ fn confirm_window(app: &mut FigApp, ctx: &Context, t: &Tokens) {
         if e.api >= 4 {
             asks.push(tr("offer files to save if it asks to (you choose where each one goes)").to_string());
         }
-        // shortcut: the same holds for `permissions.libraries` (API 8): every API 8 plugin says it
-        // may enable the libraries it comes with.
-        if e.api >= 8 {
+        // shortcut: the same holds for `permissions.libraries` (API 8, write access only): every
+        // such plugin says it may enable the libraries it comes with.
+        if e.api >= 8 && e.access == "write" {
             asks.push(tr("enable libraries that come with it in your files, if it asks to").to_string());
         }
         for a in asks {
