@@ -1,3 +1,10 @@
+//! The image adjustment popup follows the selected image layer (#618): retargeting, closing, and
+//! committing only its own colour interaction.
+
+use super::*;
+use crate::layers_drag_tests::Ui;
+use figcraft_engine::Session;
+
 fn image_layer(session: &mut Session, filters: ImageFilters) -> NodeId {
     image_layer_at(session, filters, 0.0)
 }

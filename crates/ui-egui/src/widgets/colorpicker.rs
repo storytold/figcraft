@@ -227,7 +227,9 @@ fn finish_with(app: &mut FigApp, record: bool) {
         app.ui.picker = Some(PickerTarget::PluginField { plugin, control, pending: None });
     }
     // Any open interaction counts for the recent colours: editing text holds an "Edit text" one, and
-    // the colour a drag ends on is still a choice. Only a colour interaction is committed here.
+    // the colour a drag ends on is still a choice. Closing the picker commits what it holds open (a
+    // gradient handle drag too); closing it because its layers changed commits only a colour
+    // interaction, leaving the press that changed them (a move) alone.
     let label = app.session.ds().ok().and_then(|d| d.interaction.as_ref().map(|interaction| interaction.label.clone()));
     if let Some(label) = label {
         if record
@@ -237,7 +239,7 @@ fn finish_with(app: &mut FigApp, record: bool) {
         {
             remember_recent(app, c);
         }
-        if label == "Color" {
+        if record || label == "Color" {
             let _ = app.session.commit_interaction();
         }
     }
@@ -1117,6 +1119,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         app.ui.picker_context = None;
         return;
     }
+    let before = app.ui.picker.clone();
     if !sync_picker_target(app) {
         if app.ui.picker.is_none() {
             app.session.tool.picked = None;
@@ -1127,6 +1130,8 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         return;
     }
     let Some(target) = app.ui.picker.clone() else { return };
+    // The press that selected another image this frame moved the image popup onto it.
+    let retargeted = before.as_ref() != Some(&target);
     // A layer's picker belongs to the selection it was opened for: once that changes, close it
     // rather than keep editing layers that are no longer selected. Image-adjustment paints are
     // retargeted first (`sync_picker_target`), and the same layers in another order stay open.
@@ -1177,8 +1182,9 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     let picking = app.session.tool.pick_only || app.session.tool.picked.is_some();
     // Nor may a press on the open gradient's handles or stops on the canvas: they are this picker's
     // controls, and the canvas took the press before the picker drew (#1852).
-    // Nor may one on the crop of an image paint held in Crop mode (#2307).
-    let own = picking || crate::handles::gradient_dragging(ctx) || crate::handles::crop_dragging(ctx);
+    // Nor may one on the crop of an image paint held in Crop mode (#2307), nor the press that
+    // selected another image and moved the image popup onto it (#618).
+    let own = picking || retargeted || crate::handles::gradient_dragging(ctx) || crate::handles::crop_dragging(ctx);
     pop = pop.close_on_outside(!own);
     // Only the opening control is held out: any other sidebar or canvas press dismisses it.
     let mut held: Vec<Rect> = app.ui.picker_button.into_iter().collect();
