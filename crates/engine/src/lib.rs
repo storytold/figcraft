@@ -642,6 +642,8 @@ mod selection_behaviour_tests;
 #[cfg(test)]
 mod selection_depth_tests;
 #[cfg(test)]
+mod server_files_tests;
+#[cfg(test)]
 mod server_kept_tests;
 #[cfg(test)]
 mod shape_handles_tests;

@@ -1048,9 +1048,11 @@ fn private_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens, share: &Share) {
         app.run_background(&ui.ctx().clone(), SHARE, json!({"via": "online"}), Box::new(|_, _, _| {}));
     }
     // Whoever published it without the server's key holds its owner token (in this session, or
-    // recorded with their online files): they can remove it.
+    // recorded with their online files), and with the key the address carries it goes as the
+    // server's operator: either can remove it.
     let removable = app.session.live().published.clone().map(|p| (share.server.clone(), p.file)).filter(|(server, file)| {
-        app.session.live().published.as_ref().is_some_and(|p| p.owner.is_some())
+        has_key(server)
+            || app.session.live().published.as_ref().is_some_and(|p| p.owner.is_some())
             || app.session.prefs.online_files.iter().any(|f| f.file == *file && figcraft_engine::online::same_server(&f.server, server))
     });
     join_and_advanced(app, ui, t, |app, ui, t| {
