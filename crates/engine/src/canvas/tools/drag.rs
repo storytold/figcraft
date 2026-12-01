@@ -501,8 +501,8 @@ impl Session {
                 self.connect_drag(ev, from, start);
                 return Ok(());
             }
-            Gesture::Erase { gone } => {
-                self.tool.gesture = Gesture::Erase { gone: gone.clone() };
+            Gesture::Erase { gone, path } => {
+                self.tool.gesture = Gesture::Erase { gone: gone.clone(), path: path.clone() };
                 return self.erase_at(ev);
             }
             Gesture::Reattach { id, from, start } => {

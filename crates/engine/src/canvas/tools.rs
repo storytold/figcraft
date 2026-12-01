@@ -544,9 +544,10 @@ pub(crate) enum Gesture {
         portion: usize,
         start: Point,
     },
-    /// The eraser: the strokes it took so far.
+    /// The eraser: the strokes it took so far, or (the point eraser) where it went, page points.
     Erase {
         gone: Vec<NodeId>,
+        path: Vec<Point>,
     },
     /// Shape builder: regions collected so far (handled in `shapebuilder`).
     ShapeBuild {
