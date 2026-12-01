@@ -41,6 +41,8 @@ impl FigApp {
             field_focus: false,
             panels_unsaved: false,
             control_queue: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            chat: crate::chat::Chat::default(),
             control_waits: Default::default(),
             control_input: Vec::new(),
             frame_stats: frame_stats::FrameStats::default(),
@@ -214,6 +216,19 @@ impl FigApp {
         // target/caret. Outgoing IME receipts run after mutation and cannot authorize it.
         let ime_input = shortcuts::ImeInputBaseline::capture(self);
         let t = theme::Tokens::get(&ctx);
+        // The agent's settings are read once, before the first frame lays out the panels: a
+        // window last left on the Agent tab opens on it.
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.chat.is_loaded() {
+            let path = self.services.agent_config_path();
+            self.chat.ensure_loaded(path);
+            if self.chat.agents.panel {
+                self.ui.left_tab = LeftTab::Agent;
+                self.ui.left_collapsed = false;
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::chat::shortcut(self, &ctx);
         // A field that had the keyboard when the frame began keeps its keys from the shortcuts
         // even if it lets go during the frame (Enter commits it), or as it began (egui drops the
         // focus on Escape before the frame, which cancels the field's edit and nothing else).
@@ -361,6 +376,7 @@ impl FigApp {
                         LeftTab::File => i18n::tr("Layers"),
                         LeftTab::Assets => i18n::tr("Assets"),
                         LeftTab::Plugins => i18n::tr("Plugins"),
+                        LeftTab::Agent => i18n::tr("Agent"),
                     };
                     a11y::region(&mut self.ui.nav, ui, a11y::Region::Layers, egui::accesskit::Role::Pane, label);
                     layers::left_panel(self, ui)

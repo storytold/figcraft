@@ -331,6 +331,8 @@ mod delivered_save_tests;
 #[cfg(test)]
 mod design_context_tests;
 #[cfg(test)]
+mod design_paste_relink_tests;
+#[cfg(test)]
 mod design_paste_tests;
 #[cfg(test)]
 mod dev_measurements_tests;

@@ -10,6 +10,11 @@ pub trait Services {
     fn joined_previews_dir(&self) -> Option<std::path::PathBuf> {
         None
     }
+    /// Where the in-app agent keeps `agents.json` (its providers and API keys): the app's
+    /// settings folder on the desktop. `None` in the browser, which keeps no keys.
+    fn agent_config_path(&self) -> Option<std::path::PathBuf> {
+        None
+    }
     fn pick_open(&mut self, _title: &str, _exts: &[&str]) -> DialogFuture {
         Box::pin(std::future::ready(None))
     }

@@ -497,6 +497,10 @@ impl Services for Desktop {
         Some(config_dir()?.join("joined-previews"))
     }
 
+    fn agent_config_path(&self) -> Option<std::path::PathBuf> {
+        crate::services::config_dir().map(|d| d.join("agents.json"))
+    }
+
     fn pick_open(&mut self, title: &str, exts: &[&str]) -> DialogFuture {
         let pick = picked(self.dialog_in_last_folder(title).add_filter("Supported files", exts).pick_file());
         remembering(self.last_folder.clone(), pick, false)
