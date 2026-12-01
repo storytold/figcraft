@@ -2,11 +2,10 @@
 //! disk ends with the newest snapshot and the tab is marked saved as of that snapshot.
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::time::{Duration, Instant};
-
 use figcraft_engine::Session;
 use serde_json::json;
 
+use crate::control_async::wait_for_saves as settle;
 use crate::{FigApp, NoServices};
 
 fn rectangles_in(path: &str) -> usize {
@@ -14,6 +13,71 @@ fn rectangles_in(path: &str) -> usize {
     t.execute("file.open", &json!({"path": path})).unwrap();
     let ds = t.ds().unwrap();
     ds.doc.get(ds.page).unwrap().children.len()
+}
+
+fn saved_app(name: &str) -> (FigApp, std::path::PathBuf, String) {
+    let dir = std::env::temp_dir().join(format!("figcraft-async-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("a.figcraft").to_string_lossy().to_string();
+    let mut app = FigApp::new(Session::new(), Box::new(NoServices));
+    app.session.execute("file.save", &json!({"path": path})).unwrap();
+    (app, dir, path)
+}
+
+fn rectangle(app: &mut FigApp, x: i32) {
+    app.session.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 10, "height": 10})).unwrap();
+}
+
+#[test]
+fn a_held_save_saves_its_own_document_after_a_tab_switch() {
+    let (mut app, dir, path) = saved_app("held-target");
+    let ctx = egui::Context::default();
+    rectangle(&mut app, 0);
+    app.save();
+    rectangle(&mut app, 20);
+    app.save();
+    let a = app.session.active;
+    // Another tab comes to the front before the held Save runs.
+    app.session.execute("file.new", &json!({})).unwrap();
+    let b = app.session.active;
+    assert_ne!(a, b);
+    settle(&mut app, &ctx);
+    assert_eq!(app.session.active, b, "the tab in front stays in front");
+    assert!(!app.session.docs[a].is_dirty(), "the held Save saved the document it was asked for");
+    assert_eq!(rectangles_in(&path), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_save_as_during_a_background_save_waits_for_it() {
+    let (mut app, dir, path) = saved_app("held-save-as");
+    let ctx = egui::Context::default();
+    rectangle(&mut app, 0);
+    app.save();
+    rectangle(&mut app, 20);
+    assert!(crate::control_async::hold_save_as(&mut app, &path), "Save As to the same file waits");
+    assert_eq!(crate::control_async::counts(&app), (1, 1));
+    settle(&mut app, &ctx);
+    assert_eq!(rectangles_in(&path), 2, "the newer Save As is the last write");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn quitting_waits_for_a_save_still_writing() {
+    let (mut app, dir, path) = saved_app("quit-wait");
+    let ctx = egui::Context::default();
+    rectangle(&mut app, 0);
+    app.save();
+    crate::windows::quit(&mut app, &ctx);
+    assert!(app.ui.quit);
+    assert!(
+        matches!(crate::windows::close_decision(&mut app, &ctx), craft_ui::shell::embed::CloseDecision::Hold),
+        "the window stays while the save writes"
+    );
+    settle(&mut app, &ctx);
+    assert!(matches!(crate::windows::close_decision(&mut app, &ctx), craft_ui::shell::embed::CloseDecision::Close));
+    assert_eq!(rectangles_in(&path), 1, "the accepted save reached disk");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -30,14 +94,9 @@ fn a_save_during_a_background_save_waits_and_writes_the_newest_snapshot() {
     assert!(app.async_control.writing(), "the first save writes in the background");
     app.session.execute("shape.rectangle", &json!({"x": 20, "y": 0, "width": 10, "height": 10})).unwrap();
     app.save();
-    assert!(app.async_control.has_in_flight(), "the second save is held, not started");
+    assert_eq!(crate::control_async::counts(&app), (1, 1), "the second save is held, not started");
 
-    let start = Instant::now();
-    while app.async_control.has_in_flight() || app.session.ds().unwrap().is_dirty() {
-        assert!(start.elapsed() < Duration::from_secs(20), "both saves finish");
-        crate::control_async::poll(&mut app, &ctx);
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    settle(&mut app, &ctx);
     assert_eq!(rectangles_in(&path), 2, "the file holds the newest snapshot");
     let _ = std::fs::remove_dir_all(&dir);
 }

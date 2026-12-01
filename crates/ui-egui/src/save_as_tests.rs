@@ -243,6 +243,9 @@ fn save_with_a_native_path_keeps_using_it_without_a_dialog() {
     app.run("shape.rectangle", json!({"width": 10, "height": 20})).unwrap();
     assert!(app.session.ds().unwrap().is_dirty());
     app.save();
+    // The Save writes in the background and commits once polled.
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::control_async::wait_for_saves(&mut app, &egui::Context::default());
     assert!(picks.lock().unwrap().is_empty());
     assert_eq!(app.session.ds().unwrap().path.as_deref(), path.to_str());
     assert!(!app.session.ds().unwrap().is_dirty());

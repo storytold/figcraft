@@ -9,6 +9,8 @@
 //! background save or an auto-save is in flight, a Save (`Cmd/Ctrl+S`) is held until it commits,
 //! a control `file.save` waits in the control queue, and auto-save waits its turn
 //! ([`saves_busy`]). Each held save then snapshots against the baseline the earlier one committed.
+//! A held Save or Save As keeps the document it was asked for and runs for that one (not the tab
+//! in front by then), and quitting waits until every accepted save is on disk.
 
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -37,21 +39,32 @@ pub(crate) struct AsyncControl {
     tx: Sender<DoneSave>,
     rx: Receiver<DoneSave>,
     in_flight: usize,
-    /// A Save held while another save was in flight, with the file-access roots it was asked
-    /// under (an agent's batch confines it as when it was pressed).
-    held_save: Option<Option<Arc<Roots>>>,
+    /// Saves held while another save was in flight, oldest first.
+    held: Vec<HeldSave>,
+    /// The app quits once nothing is writing or held ([`quit_after_saves`]).
+    quit_after_saves: bool,
+}
+
+/// A Save or Save As held while another save was in flight.
+struct HeldSave {
+    /// The document it was asked for (the tab in front then), by uid: it runs for that one.
+    uid: u64,
+    /// `None`: a Save to the file's own path; `Some`: a Save As to this path.
+    path: Option<String>,
+    /// The file-access roots it was asked under (an agent's batch confines it as when pressed).
+    roots: Option<Arc<Roots>>,
 }
 
 impl Default for AsyncControl {
     fn default() -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
-        Self { tx, rx, in_flight: 0, held_save: None }
+        Self { tx, rx, in_flight: 0, held: Vec::new(), quit_after_saves: false }
     }
 }
 
 impl AsyncControl {
     pub(crate) fn has_in_flight(&self) -> bool {
-        self.in_flight > 0 || self.held_save.is_some()
+        self.in_flight > 0 || !self.held.is_empty()
     }
 
     /// Whether a background save is writing now (a held Save is not yet writing).
@@ -73,11 +86,43 @@ pub(crate) fn save_must_wait(app: &FigApp, r: &ControlRequest) -> bool {
 
 /// Hold a Save until the save in flight commits. Returns `true` when it was held.
 pub(crate) fn hold_ui_save(app: &mut FigApp) -> bool {
+    hold(app, None)
+}
+
+/// Hold a Save As to `path` until the save in flight commits: written now, it could be
+/// overwritten by that older snapshot. Returns `true` when it was held.
+pub(crate) fn hold_save_as(app: &mut FigApp, path: &str) -> bool {
+    hold(app, Some(path.to_string()))
+}
+
+fn hold(app: &mut FigApp, path: Option<String>) -> bool {
     if !saves_busy(app) {
         return false;
     }
-    app.async_control.held_save = Some(figcraft_engine::file_access::current().or_else(|| app.automation_roots.clone()));
+    let Some(uid) = app.session.docs.get(app.session.active).map(|d| d.uid) else { return false };
+    let roots = figcraft_engine::file_access::current().or_else(|| app.automation_roots.clone());
+    let held = &mut app.async_control.held;
+    // Save pressed again for a document already waiting adds nothing: it snapshots when it runs.
+    if path.is_none() && held.iter().any(|h| h.uid == uid && h.path.is_none()) {
+        return true;
+    }
+    held.push(HeldSave { uid, path, roots });
     true
+}
+
+/// Quit once every accepted save is on disk: the process ending would cut off a save still
+/// writing, or one held behind it. Returns `true` when the quit waits (it goes on from [`poll`]).
+pub(crate) fn quit_after_saves(app: &mut FigApp) -> bool {
+    let wait = app.async_control.has_in_flight();
+    app.async_control.quit_after_saves |= wait;
+    wait
+}
+
+/// A save failed while a quit waited for it: stay open so the error is seen and the work kept.
+fn cancel_quit(app: &mut FigApp) {
+    if std::mem::take(&mut app.async_control.quit_after_saves) {
+        app.ui.quit = false;
+    }
 }
 
 /// Poll completed background saves on the UI thread, committing their saved state and delivering
@@ -95,6 +140,9 @@ pub(crate) fn poll(app: &mut FigApp, ctx: &Context) {
     for done in completed {
         match done {
             DoneSave::Control { id, reply, result } => {
+                if result.is_err() {
+                    cancel_quit(app);
+                }
                 let res = result.map(|saved| saved.commit(&mut app.session));
                 let _ = reply.send(ControlReply { id, result: res });
             }
@@ -103,6 +151,7 @@ pub(crate) fn poll(app: &mut FigApp, ctx: &Context) {
                 app.toast(i18n::tr("Saved"));
             }
             DoneSave::Ui(Err(err)) => {
+                cancel_quit(app);
                 app.show_error(err);
             }
         }
@@ -111,15 +160,51 @@ pub(crate) fn poll(app: &mut FigApp, ctx: &Context) {
     ctx.request_repaint();
 }
 
-/// Run the held Save once nothing else is saving, under the roots it was asked with.
+/// Run the held saves once nothing else is saving, each for its own document and under the
+/// roots it was asked with; then quit if a quit waited for them.
 fn run_held_save(app: &mut FigApp, ctx: &Context) {
-    if saves_busy(app) {
-        return;
-    }
-    if let Some(roots) = app.async_control.held_save.take() {
-        figcraft_engine::file_access::confined(roots.as_ref(), || app.save());
+    while !saves_busy(app) && !app.async_control.held.is_empty() {
+        let held = app.async_control.held.remove(0);
+        // Its document closed meanwhile: nothing is left to save.
+        let Some(i) = app.session.docs.iter().position(|d| d.uid == held.uid) else { continue };
+        // Saving works on the tab in front: put the held one there for the call (it snapshots
+        // synchronously), then give the front back to the tab the user is on.
+        let front = app.session.docs.get(app.session.active).map(|d| d.uid);
+        app.session.active = i;
+        figcraft_engine::file_access::confined(held.roots.as_ref(), || match &held.path {
+            None => app.save(),
+            Some(path) => {
+                if let Some(r) = app.run("file.saveAs", json!({"path": path})) {
+                    crate::dialogs::file_saved(app, &r);
+                }
+            }
+        });
+        if let Some(j) = front.and_then(|uid| app.session.docs.iter().position(|d| d.uid == uid)) {
+            app.session.active = j;
+        }
         ctx.request_repaint();
     }
+    if app.async_control.quit_after_saves && !app.async_control.has_in_flight() {
+        app.async_control.quit_after_saves = false;
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+    }
+}
+
+/// Test hook: poll until no save is writing or held (a background Save commits from [`poll`]).
+#[cfg(test)]
+pub(crate) fn wait_for_saves(app: &mut FigApp, ctx: &Context) {
+    let start = std::time::Instant::now();
+    while app.async_control.has_in_flight() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(20), "the saves finish");
+        poll(app, ctx);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Test hook: background saves writing, and saves held.
+#[cfg(test)]
+pub(crate) fn counts(app: &FigApp) -> (usize, usize) {
+    (app.async_control.in_flight, app.async_control.held.len())
 }
 
 /// Spawn a background native save for the UI Save action (`Cmd/Ctrl+S`). Returns `true` if handled

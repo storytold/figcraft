@@ -34,6 +34,12 @@ impl FigApp {
                 app.toast(i18n::tr("Use the .figcraft or .fig extension."));
                 return;
             }
+            // Another save in flight: this one waits for it, or that older snapshot could land
+            // on this file after it (see `control_async`).
+            #[cfg(not(target_arch = "wasm32"))]
+            if crate::control_async::hold_save_as(app, &p.to_string_lossy()) {
+                return;
+            }
             if let Some(r) = app.run("file.saveAs", json!({"path": p.to_string_lossy()})) {
                 dialogs::file_saved(app, &r);
             }

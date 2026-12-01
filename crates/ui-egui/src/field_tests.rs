@@ -1483,6 +1483,9 @@ fn prepared_save_cannot_enter_a_replacement(save_as: bool, discard: bool) {
     for _ in 0..3 {
         u.frame(vec![]);
     }
+    // The Save writes in the background and commits once polled.
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::control_async::wait_for_saves(&mut u.app, &u.ctx);
     assert_eq!(u.app.session.ds().unwrap().uid, other_uid);
     assert_eq!(saved_x(if save_as { &copy } else { &other }, b), 88.0, "a later valid save belongs to B");
     if save_as {

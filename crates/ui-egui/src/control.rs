@@ -1679,8 +1679,7 @@ fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Re
             in_document(app, p, |s| s.execute("file.export", &params).map_err(|e| e.to_string()))
         }
         "app.quit" => {
-            app.ui.quit = true;
-            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+            crate::windows::quit(app, ctx);
             Ok(json!({"ok": true}))
         }
         other => Err(format!("unknown method `{other}`")),

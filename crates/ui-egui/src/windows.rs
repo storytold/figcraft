@@ -439,6 +439,11 @@ pub fn on_close_request(app: &mut FigApp, ctx: &Context) {
 /// window is minimised.
 pub(crate) fn close_decision(app: &mut FigApp, ctx: &Context) -> CloseDecision {
     if app.ui.quit {
+        // Closed again while a quit waits for a save: it still waits (see [`quit`]).
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::control_async::quit_after_saves(app) {
+            return CloseDecision::Hold;
+        }
         return CloseDecision::Close;
     }
     let hold = !app.unsaved().is_empty() || !app.windows.list.is_empty();
@@ -694,14 +699,25 @@ fn save_then_close(app: &mut FigApp, ctx: &Context) {
     close_current(app, ctx);
 }
 
+/// End the app. A save accepted but still writing (or held behind one) finishes first: the
+/// process ending would cut its write off (`control_async::quit_after_saves`).
+pub(crate) fn quit(app: &mut FigApp, ctx: &Context) {
+    app.ui.quit = true;
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::control_async::quit_after_saves(app) {
+        ctx.request_repaint();
+        return;
+    }
+    ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
+}
+
 /// Before the main window draws: windows asked to close close, closed files leave their windows
 /// (a window left with none closes) and the main window shows one of its own files.
 pub(crate) fn begin(app: &mut FigApp, ctx: &Context) {
     app.windows.current = 0;
     for id in std::mem::take(&mut app.windows.closing) {
         if id == 0 && app.windows.list.is_empty() {
-            app.ui.quit = true;
-            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
+            quit(app, ctx);
             continue;
         }
         let files: Vec<u64> = app.session.docs.iter().filter(|d| app.windows.of(d.uid) == id).map(|d| d.uid).collect();
