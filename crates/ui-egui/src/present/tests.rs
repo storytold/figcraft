@@ -686,7 +686,7 @@ fn pane_bar_buttons_paint_16pt() {
     use crate::icons::Icon;
     let (d, a, ..) = device_doc();
     let mut p = player_on(d, a);
-    let pane = Chrome { pane: true, bar_h: 32.0, pad: 12.0, round: 8, keys: false };
+    let pane = Chrome { pane: true, bar_h: 32.0, pad: 12.0, round: 8, keys: false, view_only: false };
     let painted = painted_rects(None, |ui| {
         player(&mut p, ui, Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 500.0)), 0.0, pane);
     });

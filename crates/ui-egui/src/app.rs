@@ -244,15 +244,23 @@ impl FigApp {
         self.sync_dev_mode();
         self.end_pen_outside_design();
         tabs::relink_presents(self);
-        tabs::tab_bar(self, ui);
+        // A window that only presents has no tabs to go to (crate::view_only).
+        let view_only = self.ui.view_only.is_some();
+        if !view_only {
+            tabs::tab_bar(self, ui);
+        }
         // Control/window work and this pass's physical tab click may have replaced the owner.
         // A shared field ID in that replacement must never consume the old commit marker.
         let field_save = shortcuts::revalidate_field_save(self, &ctx, field_save);
-        if self.ui.present.is_some() {
+        if self.ui.present.is_some() || view_only {
             // A close request can arrive while the presenter fills the window. Let its unsaved
             // changes dialog take Escape and draw above the player just as it does in the editor.
             dialogs::keys(self, &ctx);
-            present::show(self, ui);
+            if view_only {
+                crate::view_only::show(self, ui);
+            } else {
+                present::show(self, ui);
+            }
             dialogs::show(self, &ctx);
             updates_ui::show(self, ui);
             // What went wrong while presenting (a widget's plugin failing) shows over it.

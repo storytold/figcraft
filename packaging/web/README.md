@@ -103,6 +103,27 @@ location /figcraft/ {
 
 Local test: `python3 -m http.server 8767` inside the folder, then open http://localhost:8767/.
 
+## Presenting a prototype from a link
+
+Put `.figcraft` files next to the web build (or anywhere on the same site) and link to
+`index.html#present=<file>&start=<frame>`: the page downloads that file, opens it and presents its
+prototype full-window, with no editor behind it. A static folder of the web build and its files is
+then a set of prototype links.
+
+- `present` is the file's path, relative to the page (`protos/App.figcraft`) or absolute on the
+  same site (`/protos/App.figcraft`); escape a `&` in it as `%26`. Only a file on the page's own
+  site, over HTTP(S), is fetched; the page's cookies go with the request, as for the page itself,
+  and a redirect to another site is refused.
+- `start` (optional) is the id of the frame to start at, as Cmd/Ctrl+L in the presenter gives it
+  (`figcraft://present/<id>`); without it, or when the file has no such frame (the user is told),
+  the prototype starts at the first flow of the page the file opens on, else its first frame.
+- The presenter is view only: no Close (Escape and Cmd/Ctrl+W do nothing), no comments, no device
+  or responsive choice. Scale, hotspot hints, Inspect, restart and stepping between frames stay.
+  Nothing is saved.
+- When the file can't be fetched or opened, or has nothing to present, the page says why.
+- The fragment isn't sent to the web host, but the address bar and history keep it. In host mode
+  (`?host=parent`, `data-host="page"`) the entry is ignored: the host sends the files.
+
 ## Embedding in a page (iframe)
 
 ```html
