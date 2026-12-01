@@ -200,6 +200,11 @@ pub(super) fn sync(app: &mut FigApp, ctx: &egui::Context, ppp: f32, max_side: u3
             None => app.canvas.sprite = None,
         }
     }
+    // Ending, it still asks for and shows a backdrop render of where it stopped until the canvas
+    // render takes over: one still on its way would leave it showing an older place's backdrop.
+    if let Some(s) = app.canvas.sprite.as_mut().filter(|s| s.ending) {
+        s.follow();
+    }
     let (base, _) = moved?;
     if app.canvas.sprite_declined.as_ref().is_some_and(|d| Weak::ptr_eq(d, &Arc::downgrade(&base))) || !view_ok {
         return None;
