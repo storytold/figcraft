@@ -94,7 +94,7 @@ pub struct Face {
     pub index: u32,
     /// 0 for a built-in or installed face; else the order it was loaded in with `text.loadFont`
     /// ([`FontDb::add_loaded`]). A loaded face wins over any other of its family and style, the
-    /// latest load over earlier ones, and an installed face over a built-in one (#2092,
+    /// latest load over earlier ones, and a built-in face over an installed one (#2888,
     /// [`Face::precedence`]).
     pub loaded: u32,
     pub upem: f64,
@@ -240,15 +240,15 @@ impl Face {
         })
     }
 
-    /// Whether the face's GSUB table has feature `tag` (e.g. `b"smcp"`).
     /// How this face ranks against others of its family and style, higher first: a loaded face
-    /// (the latest load first), then an installed one, then a built-in one (the only faces with
-    /// static bytes), so a document drawn with an installed or loaded version of a built-in family
-    /// measures with that version.
+    /// (the latest load first), then a built-in one (static bytes), then an installed one. An
+    /// installed version must not silently change bundled metrics on another computer (#2888);
+    /// `text.loadFont` can still explicitly choose that version (#2092).
     fn precedence(&self) -> (u32, bool) {
-        (self.loaded, !matches!(self.bytes, FontBytes::Static(_)))
+        (self.loaded, matches!(self.bytes, FontBytes::Static(_)))
     }
 
+    /// Whether the face's GSUB table has feature `tag` (e.g. `b"smcp"`).
     pub fn has_feature(&self, tag: &[u8; 4]) -> bool {
         self.gsub_features.binary_search(tag).is_ok()
     }
@@ -1045,8 +1045,8 @@ impl FontDb {
         let (family, style) = self.resolve(family, style);
         let (family, style) = (family.as_str(), style.as_str());
         self.load_family(family, None);
-        // A font the browser named is read one style at a time: the one asked for, unless a face
-        // read already has it and none installed of that style waits (an installed face wins).
+        // A font the browser named is read one style at a time. Keep discovering its installed
+        // styles even when a face already has that style; precedence decides which face draws.
         let key = self.key(family);
         let installed = self.waiting_local(&key).any(|e| norm_style(&e.style) == norm_style(style));
         if installed || (self.waiting_local(&key).next().is_some() && !self.best(family, style).is_some_and(|f| has_style(&f, style))) {
@@ -1302,7 +1302,8 @@ impl FontDb {
     /// Offer the families of the first walk of the font folders. A family already embedded keeps
     /// its faces, and the installed ones wait beside them: the styles it lacks (#1246: release
     /// builds embed Poppins Regular, Italic and Bold, so an installed Poppins SemiBold went unseen)
-    /// and those it has, which win over the embedded ones once read (#2092).
+    /// and those it has. Colliding installed faces remain available, but embedded metrics win
+    /// unless another version is explicitly loaded (#2888, #2092).
     fn merge_scan(&mut self, found: BTreeMap<String, (String, Vec<Pending>)>) {
         self.generation += 1;
         for (k, entry) in found {
