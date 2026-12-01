@@ -16,9 +16,10 @@
 //! (storytold/winit#17); this module goes when the pinned winit has it.
 //!
 //! The Windows calls go through safe `winsafe` wrappers (the workspace forbids `unsafe`). Which
-//! windows are ours is found by enumerating this process's top-level windows of winit's window
-//! class, so the main window and every other window opened later are covered alike, and a file
-//! dialog or message box of the same process is left alone.
+//! windows are ours is found by enumerating the UI thread's top-level windows of winit's window
+//! class: winit creates every window on its event-loop thread, the one that runs the step, so the
+//! main window and every other window opened later are covered alike, a file dialog or message box
+//! is left alone, and the rest of the desktop's windows are never visited (#2778).
 
 /// `WS_BORDER`.
 #[cfg(any(windows, test))]
@@ -67,28 +68,22 @@ mod platform {
     /// winit's window class (`WindowAttributes`' default `class_name`).
     const WINIT_CLASS: &str = "Window Class";
 
-    /// A step that strips the frame styles from this process's windows each call, or `None` when
-    /// the app uses the system title bar (the windows are decorated).
+    /// A step that strips the frame styles from the calling thread's winit windows each call, or
+    /// `None` when the app uses the system title bar (the windows are decorated).
     pub fn step(custom_titlebar: bool) -> Option<Box<dyn FnMut()>> {
         if !custom_titlebar {
             return None;
         }
-        let pid = std::process::id();
-        Some(Box::new(move || {
-            // The windows are handed over as real `HWND`s; nothing is wrapped from a raw handle.
-            let _ = winsafe::EnumWindows(|hwnd| {
-                strip_if_ours(&hwnd, pid);
+        Some(Box::new(|| {
+            // Only this thread's windows: enumerating the whole desktop each frame cost several
+            // percent of the UI thread (#2778). The windows are handed over as real `HWND`s.
+            let _ = winsafe::EnumThreadWindows(winsafe::GetCurrentThreadId(), |hwnd| {
+                if matches!(hwnd.GetClassName().as_deref(), Ok(WINIT_CLASS)) {
+                    strip(&hwnd);
+                }
                 true
             });
         }))
-    }
-
-    /// Strip `hwnd` when it is one of this process's winit windows.
-    fn strip_if_ours(hwnd: &HWND, pid: u32) {
-        if hwnd.GetWindowThreadProcessId().1 != pid || !matches!(hwnd.GetClassName().as_deref(), Ok(WINIT_CLASS)) {
-            return;
-        }
-        strip(hwnd);
     }
 
     /// Removes `WS_CAPTION`/`WS_BORDER` and has Windows recalculate the frame; a no-op once they
