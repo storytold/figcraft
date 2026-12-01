@@ -1113,11 +1113,33 @@ fn ui_key(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String> {
     }
 }
 
+/// A finger on a touch screen, as one sends it: the touch, and for the first finger (`finger` 0)
+/// the pointer following it, which goes away when it lifts.
+fn touch(events: &mut Vec<egui::Event>, e: &Value, at: egui::Pos2) -> Result<(), String> {
+    let phase = match e.get("phase").and_then(Value::as_str) {
+        Some("start") => egui::TouchPhase::Start,
+        Some("move") => egui::TouchPhase::Move,
+        Some("end") => egui::TouchPhase::End,
+        _ => return Err(format!("a touch needs `phase`: \"start\", \"move\" or \"end\" ({e})")),
+    };
+    let finger = e.get("finger").and_then(Value::as_u64).unwrap_or(0);
+    events.push(egui::Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId(finger), phase, pos: at, force: None });
+    if finger == 0 {
+        let button =
+            |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        match phase {
+            egui::TouchPhase::Start => events.extend([egui::Event::PointerMoved(at), button(true)]),
+            egui::TouchPhase::Move => events.push(egui::Event::PointerMoved(at)),
+            _ => events.extend([button(false), egui::Event::PointerGone]),
+        }
+    }
+    Ok(())
+}
+
 fn ui_input(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String> {
-    let list = p
-        .get("events")
-        .and_then(Value::as_array)
-        .ok_or("`events` required: [{move|down|up: [x, y]} | {key, shift?, alt?, cmd?} | {text} | {leave: true}]")?;
+    let list = p.get("events").and_then(Value::as_array).ok_or(
+        "`events` required: [{move|down|up: [x, y]} | {touch: [x, y], phase, finger?} | {key, shift?, alt?, cmd?} | {text} | {leave: true}]",
+    )?;
     let pos = |v: &Value| -> Option<egui::Pos2> {
         let a = v.as_array()?;
         let p = egui::pos2(a.first()?.as_f64()? as f32, a.get(1)?.as_f64()? as f32);
@@ -1140,6 +1162,8 @@ fn ui_input(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String>
             for pressed in [true, false] {
                 events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: mods });
             }
+        } else if let Some(at) = e.get("touch").and_then(pos) {
+            touch(&mut events, e, at)?;
         } else if let Some(t) = e.get("text").and_then(Value::as_str) {
             events.push(egui::Event::Text(t.to_string()));
         } else if let Some(d) = e.get("scroll").and_then(pos) {

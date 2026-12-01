@@ -665,7 +665,8 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 
 ### 20. Mobile apps
 - **Missing:** Figma's iOS and Android apps view and comment on files and mirror prototypes.
-  FigCraft's web build runs in mobile browsers but is not designed for touch.
+  FigCraft's web build runs in mobile browsers but is not designed for touch; only the
+  presenter takes touch as touch (a tap clicks, a swipe scrolls or drags, a pinch does nothing; #2540).
 - **Estimate:** 20–40 h for a touch-first viewer and mirror.
 
 ### 21. Menu items without a command (measured): none left
