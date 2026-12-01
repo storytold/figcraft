@@ -75,6 +75,7 @@ pub(super) fn to_rest_for(msg: &Kv, name: &str, max_nodes: usize, board: bool) -
     let mut mapped = rest::to_rest(msg, name, &options);
     snap_table_cells(msg, &mut mapped.json, &mut mapped.warnings);
     connector_label_pills(&mut mapped.json, max_nodes, &mut mapped.warnings);
+    library_keys(msg, &mut mapped.json);
     // Each network passes the importer's own checks, as the JSON's `vectorNetwork` does.
     let networks: Vec<Option<VectorNetwork>> =
         mapped.networks.into_iter().map(|n| serde_json::to_value(n?).ok().and_then(|v| crate::rest::network(&v))).collect();
@@ -84,6 +85,53 @@ pub(super) fn to_rest_for(msg: &Kv, name: &str, max_nodes: usize, board: bool) -
         uncount(&mut mapped.warnings, "connector layers import as vectors", native);
     }
     (mapped.json, mapped.warnings, networks)
+}
+
+/// The library key of each main the file holds (a component, or a component set's frame), on its
+/// mapped layer's source as `key`: a paste keeps it so instances pasted later find the main by it
+/// (#2022). Copies an instance expands are left alone. Walks the document and the cached library
+/// branches with an explicit stack, both already bounded by `max_nodes`.
+fn library_keys(msg: &Kv, json: &mut Value) {
+    let keys: std::collections::HashMap<String, &str> = msg
+        .get("nodeChanges")
+        .map(Kv::list)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|n| {
+            let main = match n.get("type").and_then(Kv::str)? {
+                "SYMBOL" => true,
+                "FRAME" => n.get("isStateGroup").and_then(Kv::bool) == Some(true),
+                _ => false,
+            };
+            let key = n.get("key").and_then(Kv::str).filter(|k| main && !k.is_empty() && k.len() <= 256)?;
+            Some((origin(n.get("guid")?)?, key))
+        })
+        .collect();
+    if keys.is_empty() {
+        return;
+    }
+    let Value::Object(fields) = json else { return };
+    let mut pending: Vec<&mut Value> = Vec::new();
+    for (name, value) in fields.iter_mut() {
+        if name == "document" {
+            pending.push(value);
+        } else if name == craft_fig::rest::FIG_LIBRARY_CONTEXTS_FIELD
+            && let Some(branches) = value.as_array_mut()
+        {
+            pending.extend(branches.iter_mut());
+        }
+    }
+    while let Some(layer) = pending.pop() {
+        if let Some(source) = layer.get_mut(craft_fig::rest::FIG_SOURCE_FIELD)
+            && source.get("expanded").and_then(Value::as_bool) == Some(false)
+            && let Some(key) = source.get("origin").and_then(Value::as_str).and_then(|o| keys.get(o))
+        {
+            source["key"] = Value::from(*key);
+        }
+        if let Some(children) = layer.get_mut("children").and_then(Value::as_array_mut) {
+            pending.extend(children.iter_mut());
+        }
+    }
 }
 
 /// Every layer of the mapped REST tree (already bounded by `max_nodes`), parents before their
