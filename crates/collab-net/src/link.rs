@@ -47,14 +47,18 @@ impl Active {
 /// proxy in front of a server that's down says otherwise). When it doesn't, whether this computer has a
 /// network tells a server that is down from being offline, without asking anyone else.
 fn probe(link: &str, limits: &NetLimits) -> Reach {
-    let answered = crate::invite::Invite::parse(link).ok().is_some_and(|invite| healthy(&invite.server, limits));
-    if answered {
+    let invite = crate::invite::Invite::parse(link).ok();
+    if invite.as_ref().is_some_and(|invite| healthy(&invite.server, limits)) {
         Reach::Online
-    } else if lan_ip().is_some() || crate::invite::Invite::parse(link).is_ok_and(|i| i.loopback()) {
-        Reach::ServerDown
     } else {
-        Reach::NoNetwork
+        unanswered(&[lan_ip(), lan_ip6()], invite.is_some_and(|i| i.loopback()))
     }
+}
+
+/// A server that didn't answer: down when this computer has a route of either family (`routes`)
+/// or the server is on this computer (`loopback`), else this computer is offline.
+fn unanswered(routes: &[Option<IpAddr>], loopback: bool) -> Reach {
+    if loopback || routes.iter().any(Option::is_some) { Reach::ServerDown } else { Reach::NoNetwork }
 }
 
 /// Read the start of an answer into `head`, however the network splits it: until `head` is full,
@@ -166,6 +170,12 @@ pub fn lan_ip() -> Option<IpAddr> {
     route_ip(Ipv4Addr::UNSPECIFIED.into(), &["192.0.2.1:9", "10.255.255.255:9"])
 }
 
+/// [`lan_ip`] for IPv6.
+fn lan_ip6() -> Option<IpAddr> {
+    // Documentation and unique local ranges, as for IPv4.
+    route_ip(Ipv6Addr::UNSPECIFIED.into(), &["[2001:db8::1]:9", "[fd00::1]:9"])
+}
+
 /// The address of `any`'s family that the route to the first of `probes` that has one leaves by
 /// (no packet is sent): never a loopback, unspecified or IPv6 link-local one, which others can't
 /// reach this machine at.
@@ -186,8 +196,7 @@ pub(crate) fn reachable(addr: SocketAddr) -> SocketAddr {
     let ip = match addr.ip() {
         ip if !ip.is_unspecified() => ip,
         IpAddr::V4(_) => lan_ip().unwrap_or(Ipv4Addr::LOCALHOST.into()),
-        // Documentation and unique local ranges, as for IPv4.
-        IpAddr::V6(_) => route_ip(Ipv6Addr::UNSPECIFIED.into(), &["[2001:db8::1]:9", "[fd00::1]:9"]).unwrap_or(Ipv6Addr::LOCALHOST.into()),
+        IpAddr::V6(_) => lan_ip6().unwrap_or(Ipv6Addr::LOCALHOST.into()),
     };
     SocketAddr::new(ip, addr.port())
 }
@@ -314,6 +323,10 @@ impl LiveLink for NetLink {
 
     fn web(&mut self, url: &str) -> Result<WebPage, String> {
         crate::fetch::web(url)
+    }
+
+    fn probe(&mut self, link: &str) -> Option<Reach> {
+        Some(probe(link, &self.limits))
     }
 
     fn background(&mut self, job: u64, req: NetRequest) -> bool {
@@ -517,6 +530,29 @@ mod probe_tests {
             assert_eq!(probe(&link(addr), &NetLimits::default()), Reach::ServerDown, "{answer}");
             t.join().unwrap();
         }
+    }
+
+    #[test]
+    fn a_network_of_either_family_makes_a_silent_server_down_not_offline() {
+        let v6: IpAddr = "2001:db8::5".parse().unwrap();
+        assert_eq!(unanswered(&[None, Some(v6)], false), Reach::ServerDown, "IPv6 only");
+        assert_eq!(unanswered(&[Some(Ipv4Addr::new(192, 168, 1, 5).into()), None], false), Reach::ServerDown);
+        assert_eq!(unanswered(&[None, None], false), Reach::NoNetwork);
+        assert_eq!(unanswered(&[None, None], true), Reach::ServerDown, "on this computer");
+    }
+
+    /// An agent's `collab.joinedFiles {refresh}` runs without the UI's background thread: it still
+    /// asks the server.
+    #[test]
+    fn a_refresh_outside_the_ui_asks_the_server_too() {
+        let (addr, t) = answering("HTTP/1.1 200 OK\r\n\r\nok");
+        let mut s = figcraft_engine::Session::new();
+        s.live.install(Box::new(NetLink::new(std::sync::Arc::new(|| {}))));
+        s.prefs.joined_files =
+            vec![figcraft_engine::joined::JoinedFile { address: addr.to_string(), file: "f".into(), link: link(addr), ..Default::default() }];
+        let listed = s.execute("collab.joinedFiles", &serde_json::json!({"refresh": true})).unwrap();
+        assert_eq!(listed["files"][0]["reach"], "online", "{listed}");
+        t.join().unwrap();
     }
 
     #[test]

@@ -69,6 +69,24 @@ fn a_remembered_session_joins_with_its_link_or_comes_to_the_front() {
 }
 
 #[test]
+fn a_confined_agent_joins_again_only_on_an_allowed_server() {
+    let (mut s, script) = session();
+    join(&mut s, &script, "Team file");
+    s.execute("collab.leave", &json!({})).unwrap();
+    script.lock().unwrap().automation_join_allowed = true;
+    let dir = std::env::temp_dir().join(format!("figcraft-joined-allow-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let roots = |server: &str| {
+        Arc::new(crate::file_access::Roots::new(&[], &[dir.to_string_lossy().into_owned()]).unwrap().with_allowed_servers(vec![server.into()]))
+    };
+    let elsewhere = crate::file_access::confined(Some(&roots("elsewhere.example.com")), || s.execute("collab.openJoined", &json!({"file": "f"})));
+    assert!(elsewhere.is_err());
+    let allowed = crate::file_access::confined(Some(&roots("127.0.0.1:47900")), || s.execute("collab.openJoined", &json!({"file": "f"})));
+    assert_eq!(allowed.unwrap()["status"], "connecting");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn forgetting_takes_it_off_the_list() {
     let (mut s, script) = session();
     join(&mut s, &script, "Team file");

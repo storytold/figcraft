@@ -563,10 +563,15 @@ pub trait LiveLink: Send {
     fn share(&mut self, _server: &str, _file: &str, _owner: &str, _revoke: &[String], _create: bool) -> std::result::Result<Option<Shared>, String> {
         Err(NO_HOSTING.into())
     }
+    /// Whether the server of invite link `link` can be reached ([`NetRequest::Probe`]); waits, a
+    /// few seconds at most. `None`: it can't be told from here.
+    fn probe(&mut self, _link: &str) -> Option<Reach> {
+        None
+    }
     /// Send `req` and wait for the answer (through the methods above).
     fn request(&mut self, req: NetRequest) -> NetReply {
         match req {
-            NetRequest::Probe { .. } => NetReply::Probe(None),
+            NetRequest::Probe { link } => NetReply::Probe(self.probe(&link)),
             NetRequest::Share { server, file, owner, revoke, create } => NetReply::Share(self.share(&server, &file, &owner, &revoke, create)),
             NetRequest::Plugins { server, req } => NetReply::Plugins(self.plugins(&server, req)),
             NetRequest::Library { link, req } => NetReply::Library(self.library(&link, req)),

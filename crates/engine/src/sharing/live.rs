@@ -353,7 +353,7 @@ impl Lives {
         let link = self.link.as_deref_mut().ok_or_else(|| unavailable(cmd))?;
         if let Some(roots) = crate::file_access::current() {
             let allowed = target.is_some_and(|t| match cmd {
-                "collab.join" => link.automation_join_allowed(t, roots.allowed_servers()),
+                "collab.join" | "collab.openJoined" => link.automation_join_allowed(t, roots.allowed_servers()),
                 "collab.publish" | "collab.share" => link.automation_server_allowed(t, roots.allowed_servers()),
                 _ => false,
             });
