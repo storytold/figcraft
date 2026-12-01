@@ -1837,6 +1837,7 @@ status = "draft — needs native review"
 "⌘ click" = "⌘ klik"
 "⌘ scroll" = "⌘ gulir"
 "⌥ drag" = "⌥ seret"
+"Vectorize" = "Vektorkan"
 
 [commands]
 "align.bottom" = "Ratakan bawah"
@@ -2444,6 +2445,7 @@ status = "draft — needs native review"
 "window.focus" = "Bawa jendela ke depan"
 "window.new" = "Jendela baru"
 "template.list" = "Daftar templat"
+"image.vectorize" = "Vektorkan"
 
 [menu]
 "bool.exclude" = "Kecualikan"

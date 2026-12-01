@@ -1875,6 +1875,7 @@ status = "draft — needs native review"
 "⌘ click" = "⌘ click"
 "⌘ scroll" = "⌘ scroll"
 "⌥ drag" = "⌥ drag"
+"Vectorize" = "Vectoriseren"
 
 [commands]
 "align.bottom" = "Onder uitlijnen"
@@ -2484,6 +2485,7 @@ status = "draft — needs native review"
 "widget.setText" = "Widgetveld bewerken"
 "window.focus" = "Venster naar voren brengen"
 "window.new" = "Nieuw venster"
+"image.vectorize" = "Vectoriseren"
 
 [menu]
 "bool.exclude" = "Exclude"

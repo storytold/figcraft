@@ -1954,6 +1954,7 @@ status = "draft — needs native review"
 "⌘ click" = "⌘ klik"
 "⌘ scroll" = "⌘ skrolanje"
 "⌥ drag" = "⌥ prevlačenje"
+"Vectorize" = "Vektoriziraj"
 
 [commands]
 
@@ -2589,6 +2590,7 @@ status = "draft — needs native review"
 "widget.setText" = "Uredi polje vidžeta"
 "window.focus" = "Dovedi prozor naprijed"
 "window.new" = "Novi prozor"
+"image.vectorize" = "Vektoriziraj"
 
 [menu]
 

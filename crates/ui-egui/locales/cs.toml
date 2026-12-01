@@ -1833,6 +1833,7 @@ status = "draft — needs native review"
 "⌘ click" = "⌘ kliknutí"
 "⌘ scroll" = "⌘ posouvání"
 "⌥ drag" = "⌥ tažení"
+"Vectorize" = "Vektorizovat"
 
 [commands]
 "align.bottom" = "Zarovnat dolů"
@@ -2440,6 +2441,7 @@ status = "draft — needs native review"
 "window.focus" = "Přenést okno do popředí"
 "window.new" = "Nové okno"
 "template.list" = "Vypsat šablony"
+"image.vectorize" = "Vektorizovat"
 
 [menu]
 "bool.exclude" = "Vyloučit"

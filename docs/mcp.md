@@ -355,6 +355,13 @@ ArtCraft Launcher's agents switch for FigCraft.
   `image.crop {ids?, index?}` (one layer) switches its top visible image fill (or fill `index`) to
   Crop, keeping the picture where it was, and returns `{id, index}`; the app also enters crop mode
   on the canvas. The crop itself is the paint's `crop` transform (`fill.set`).
+  `image.vectorize {ids?, colors? (1–32, default 8), detail? (0–1, default 0.5), keepOriginal?}`
+  traces each layer's visible image fills, as they draw in its box, into a group of filled vector
+  layers in its place, one per colour, the largest area at the bottom and each reaching under the
+  ones above it; transparent areas get none, and colours of under half a percent of the pixels (the
+  blend along an edge) go to the nearest one kept. `detail` traces more pixels, keeps smaller
+  specks and holds outlines closer to them. The layer is replaced, or hidden under the result with
+  `keepOriginal`; one undo step. Returns `{ids}` (the groups), which become the selection.
 - Text props (`fontFamily`, `fontStyle`, `fontSize`, `lineHeight`, `letterSpacing`, `textDecoration`,
   `textCase`, `textFills`, `fontVariations`…) apply to the whole layer, or to chars `start`..`end`
   when given (`text.style {id, start, end, …}` does the same). Styled ranges come back as
