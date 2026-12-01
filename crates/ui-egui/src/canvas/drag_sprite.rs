@@ -241,7 +241,8 @@ fn ordinary(b: BlendMode) -> bool {
     matches!(b, BlendMode::Normal | BlendMode::PassThrough)
 }
 
-/// Whether layer `id` can be drawn apart from the rest: it and what it sits in are plain.
+/// Whether layer `id` can be drawn apart from the rest: it blends normally and what it sits in is
+/// plain (its own effects are drawn with it).
 fn plain(doc: &Document, id: NodeId, clip: &mut Option<figcraft_geom::Rect>) -> bool {
     let Some(n) = doc.node(id) else { return false };
     // Its own effects are drawn into the sprite (backdrop ones read where it is: see [`Live`]).
@@ -306,11 +307,17 @@ fn plan(
     if sel.is_empty() || !zoom.is_finite() || zoom <= 0.0 {
         return None;
     }
-    // The sprite is an export-style render: on a dark interface a section in it would show its
-    // light colours, not the dark tones the canvas draws.
-    let dark = crate::theme::Tokens::get(ctx).dark;
-    if dark && sel.iter().flat_map(|i| base.subtree(*i)).any(|i| base.node(i).is_some_and(|n| matches!(n.kind, NodeKind::Section { .. }))) {
-        return None;
+    // The sprite is an export-style render: on a dark interface a section in it (or under a
+    // background blur or glass in it, which shows the page beneath) would show its light colours,
+    // not the dark tones the canvas draws.
+    if crate::theme::Tokens::get(ctx).dark {
+        let section = |i: NodeId| base.node(i).is_some_and(|n| matches!(n.kind, NodeKind::Section { .. }));
+        let dragged = || sel.iter().flat_map(|i| base.subtree(*i));
+        let reads_page = dragged().any(|i| base.node(i).is_some_and(figcraft_render::backdrop::has_effects));
+        let page = || base.page_of(sel[0]).map(|p| base.subtree(p)).unwrap_or_default();
+        if dragged().any(section) || (reads_page && page().into_iter().any(section)) {
+            return None;
+        }
     }
     let mut clip = None;
     // Layers under different clipping frames would need a clip each; one shared (intersected) clip
@@ -507,5 +514,24 @@ mod plain_tests {
         assert!(super::plan(&ctx, &base, &[sec], of, 1.0, 1.0, 4096, 1e9).is_some(), "light: a sprite");
         crate::theme::apply(&ctx, crate::theme::Tokens::dark());
         assert!(super::plan(&ctx, &base, &[sec], of, 1.0, 1.0, 4096, 1e9).is_none(), "dark: the canvas draws its dark tones");
+    }
+
+    #[test]
+    fn a_glass_drags_as_a_sprite_but_not_over_a_section_on_a_dark_interface() {
+        // #2853: the glass is drawn into the sprite from the page under it, which on a dark
+        // interface would show the section in its light colours.
+        let ctx = egui::Context::default();
+        let mut s = Session::new();
+        id(&s.execute("node.create", &json!({"type": "section", "x": 0, "y": 0, "width": 200, "height": 200})).unwrap());
+        let r = rect(&mut s, 300.0);
+        let plain_base = std::sync::Arc::new(s.doc().unwrap().clone());
+        s.execute("node.set", &json!({"id": r, "props": {"effects": [{"type": "glass"}]}})).unwrap();
+        let base = std::sync::Arc::new(s.doc().unwrap().clone());
+        assert!(!base.node(r).unwrap().effects.is_empty(), "the glass took");
+        let of = (0, base.page_of(r).unwrap());
+        assert!(super::plan(&ctx, &base, &[r], of, 1.0, 1.0, 4096, 1e9).is_some(), "light: a sprite");
+        crate::theme::apply(&ctx, crate::theme::Tokens::dark());
+        assert!(super::plan(&ctx, &plain_base, &[r], of, 1.0, 1.0, 4096, 1e9).is_some(), "dark, no backdrop effect: a sprite");
+        assert!(super::plan(&ctx, &base, &[r], of, 1.0, 1.0, 4096, 1e9).is_none(), "dark: the glass shows the section");
     }
 }

@@ -16,6 +16,8 @@ pub(crate) fn settle(u: &mut Ui) {
     for _ in 0..300 {
         u.frame(vec![]);
         if u.app.worker.as_ref().is_some_and(|w| !w.in_flight()) {
+            // A render that finished after this frame's poll is still waiting: show it before returning.
+            u.frame(vec![]);
             return;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -184,7 +186,7 @@ fn dragging_a_plain_frame_draws_its_sprite_with_the_outline() {
 }
 
 #[test]
-fn a_frame_with_a_shadow_on_itself_drags_as_a_sprite() {
+fn a_frame_with_effects_on_itself_drags_as_a_sprite_with_them() {
     // Its own effects are drawn into the sprite (#2853): the shadow moves with it.
     let (mut u, f, p) = frame_with_child(true);
     u.button(p, true);

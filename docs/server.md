@@ -368,7 +368,7 @@ are errors):
 | `open_publish` | false | Anyone may publish without the key ([a public server](#running-a-public-server)) |
 | `operator_contact` | (none) | How to reach you about abuse (an email address or a page), shown to people where they publish |
 | `terms_url` | (none) | Your terms of use (`https://…`), linked where people publish |
-| `trusted_proxy` | (none) | The reverse proxy's address (`127.0.0.1` for Caddy or nginx on the same machine): only its `X-Forwarded-For` is believed |
+| `trusted_proxy` | (none) | The reverse proxy's address (`127.0.0.1` for Caddy or nginx on the same machine), or a range of addresses for a proxy whose own address isn't fixed (`10.0.0.0/8` in a Docker Swarm overlay network, such as CapRover's): only its `X-Forwarded-For` is believed |
 | `idle_days` | 30 | Files published without the key are deleted after this many days nobody opened them (0: kept; fractions allowed) |
 | `max_total_mb` | 10240 | Publishing without the key stops while all files take this many MiB |
 | `max_files_per_ip` | 20 | Open: most files one address published without the key… |
@@ -379,6 +379,13 @@ are errors):
 | `messages_per_second` | 200 | Open: messages an address may send a second (a burst of four seconds' worth) |
 | `team_files` | (none) | The [team list](#the-team-list): everyone who reaches the server sees the files shared from it now and opens them with this access, `edit`, `comment` or `view` |
 | `web_url` | (none) | Where your browser build is served (`https://figcraft.example.com/app/`): the team list's browser links point there |
+
+Each key can also come from the environment, as `FIGCRAFT_SERVER_` and the key in capitals
+(`public_url` is `FIGCRAFT_SERVER_PUBLIC_URL`, `max_file_mb` is `FIGCRAFT_SERVER_MAX_FILE_MB`):
+convenient on a container platform, where the image's settings file stays as it is. The variables
+override the config file, flags override them, a variable that is empty counts as unset, and a value
+that doesn't fit its key (`FIGCRAFT_SERVER_MAX_FILES=many`) stops the server with an error naming the
+variable.
 
 With `listen` on every interface (`0.0.0.0`) and no `public_url`, links name this machine's
 network address. The limits marked *open* apply only with `open_publish = true`; a private server
