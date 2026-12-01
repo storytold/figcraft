@@ -722,7 +722,8 @@ fn a_jam_shape_whose_text_only_the_outer_node_carries_keeps_it() {
 }
 
 /// A synthetic whiteboard of two boxes and connectors: one joining them by named and automatic
-/// magnets, one from a box to a free point, and one inside a frame.
+/// magnets, one from a box to a free point, one inside a moved frame with a free end, and one to
+/// a layer the file doesn't have.
 fn connected_board() -> Vec<u8> {
     let box_at = |id, name: &str, x| node(id, Some((1, "*")), "RECTANGLE", name, vec![("size", xy(100.0, 100.0)), ("transform", at(x, 600.0))]);
     let joined = |id, name: &str, parent: u64, start: Kv<'static>, finish: Kv<'static>| {
@@ -750,8 +751,9 @@ fn connected_board() -> Vec<u8> {
                 box_at(61, "B", 300.0),
                 joined(62, "Joined", 1, on(60, "BOTTOM"), on(61, "AUTO")),
                 joined(63, "Loose", 1, on(60, "NONE"), o(vec![("position", xy(50.0, 900.0))])),
-                node(64, Some((1, "-")), "FRAME", "Frame", vec![("size", xy(400.0, 400.0)), ("transform", at(0.0, 0.0))]),
-                joined(65, "Framed", 64, on(60, "AUTO"), on(61, "AUTO")),
+                node(64, Some((1, "-")), "FRAME", "Frame", vec![("size", xy(400.0, 400.0)), ("transform", at(40.0, 30.0))]),
+                joined(65, "Framed", 64, on(60, "AUTO"), o(vec![("position", xy(10.0, 20.0))])),
+                joined(66, "Dangling", 1, on(60, "AUTO"), on(99, "AUTO")),
             ]),
         ),
         ("blobs", arr(vec![o(vec![("bytes", Kv::Bytes(triangle_blob()))])])),
@@ -762,7 +764,7 @@ fn connected_board() -> Vec<u8> {
 }
 
 /// #1808: on a whiteboard a connector is a native board connector attached to the layers it joins,
-/// so it follows them when they move; a free end keeps its point.
+/// so it follows them when they move; a free end keeps its point on the page, also inside a frame.
 #[test]
 fn a_jam_connector_is_attached_to_the_layers_it_joins() {
     use figcraft_doc::{BoardItem, End, Routing, Side};
@@ -778,7 +780,11 @@ fn a_jam_connector_is_attached_to_the_layers_it_joins() {
     assert!(matches!(loose.from, End::Node { node, .. } if node == a));
     assert_eq!(loose.to, End::Point { x: 50.0, y: 900.0 }, "a free end keeps its point on the page");
 
-    assert!(named(&doc, "Framed").board.is_none(), "one inside a frame stays a plain line");
+    let Some(BoardItem::Connector(framed)) = &named(&doc, "Framed").board else { panic!("one inside a frame is attached too") };
+    assert!(matches!(framed.from, End::Node { node, .. } if node == a));
+    assert_eq!(framed.to, End::Point { x: 50.0, y: 50.0 }, "a free end in a frame is placed on the page through the frame");
+
+    assert!(named(&doc, "Dangling").board.is_none(), "one to a missing layer stays a plain line");
     let note: Vec<_> = warnings.iter().filter(|w| w.starts_with("connector layers import as vectors")).collect();
     assert_eq!(note, ["connector layers import as vectors"], "only the one left a line is reported: {warnings:?}");
 }
