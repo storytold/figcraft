@@ -624,6 +624,8 @@ pub struct UiState {
     /// The window only presents one file, with no editor ([`view_only`]).
     pub view_only: Option<view_only::ViewOnly>,
     pub picker: Option<colorpicker::PickerTarget>,
+    /// The picker target and document/page it belongs to, for safe retargeting across tabs.
+    pub(crate) picker_context: Option<(colorpicker::PickerTarget, u64, NodeId, bool)>,
     /// Crop mode (`image.crop`): the layer and the index of the image fill whose crop handles
     /// show on the canvas until Enter, Escape or a click outside the image.
     pub crop: Option<(NodeId, usize)>,
@@ -853,6 +855,7 @@ impl Default for UiState {
             preview: None,
             view_only: None,
             picker: None,
+            picker_context: None,
             crop: None,
             picker_popover: None,
             picker_button: None,
