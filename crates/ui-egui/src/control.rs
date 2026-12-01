@@ -827,6 +827,14 @@ fn route_queued(app: &mut FigApp, ctx: &Context, viewport: egui::ViewportId, now
         app.control_queue.push(r);
         return;
     }
+    // A save while another is writing waits its turn here, before `begin` starts it (see
+    // `control_async`).
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::control_async::save_must_wait(app, &r) {
+        crate::repaint_in(ctx, 0.05);
+        app.control_queue.push(r);
+        return;
+    }
     if !r.begin() {
         return;
     }

@@ -98,8 +98,9 @@ impl FigApp {
             .and_then(|d| d.path.as_deref())
             .is_some_and(|path| !Path::new(path).extension().and_then(OsStr::to_str).is_some_and(|e| e.eq_ignore_ascii_case("fig")));
         if native_path {
+            // Another save in flight: this one waits for it (see `control_async`).
             #[cfg(not(target_arch = "wasm32"))]
-            if crate::control_async::spawn_ui_save(self) {
+            if crate::control_async::hold_ui_save(self) || crate::control_async::spawn_ui_save(self) {
                 return;
             }
             if self.run("file.save", json!({})).is_some() {
@@ -301,7 +302,8 @@ impl FigApp {
                     _ => now + if failed.is_some() { AUTO_SAVE_RETRY_SECS } else { AUTO_SAVE_SECS },
                 };
                 self.ui.auto_save_at = Some((at, changes));
-                if now < at || self.session.docs.iter().any(|d| d.interaction.is_some() || d.text_preview.is_some()) {
+                if now < at || self.session.docs.iter().any(|d| d.interaction.is_some() || d.text_preview.is_some()) || self.background_save_running()
+                {
                     // Due but busy: look again in a second.
                     repaint_in(ctx, if now < at { at - now } else { 1.0 });
                 } else {
@@ -335,7 +337,8 @@ impl FigApp {
 
     /// Write the files whose auto-save encoding finished; the first error, if one failed.
     fn auto_save_done(&mut self) -> Option<String> {
-        if self.ui.auto_saving.is_empty() {
+        // A background save in flight writes first: an encoded auto-save waits for its commit.
+        if self.ui.auto_saving.is_empty() || self.background_save_running() {
             return None;
         }
         let mut failed = None;
@@ -351,6 +354,16 @@ impl FigApp {
             }
         }
         failed
+    }
+}
+
+impl FigApp {
+    /// Whether a background save is writing now (auto-save waits for it; see `control_async`).
+    fn background_save_running(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.async_control.writing();
+        #[cfg(target_arch = "wasm32")]
+        false
     }
 }
 

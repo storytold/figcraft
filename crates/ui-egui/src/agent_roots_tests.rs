@@ -140,14 +140,28 @@ fn a_queued_shortcut_runs_confined_to_the_roots_of_the_request_that_sent_it() {
     let saved = std::fs::read(&file).unwrap();
     app.session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 50})).unwrap();
     save_shortcut(&ctx, &mut app, Some(roots), &mut time);
+    settle(&ctx, &mut app, &mut time);
     assert_eq!(std::fs::read(&file).unwrap(), saved, "an agent's shortcut doesn't write outside its roots");
     assert!(app.applied_roots.is_none(), "the roots end with the frame that applied the batch");
 
     save_shortcut(&ctx, &mut app, None, &mut time);
+    settle(&ctx, &mut app, &mut time);
     assert_ne!(std::fs::read(&file).unwrap(), saved, "the same shortcut without roots saves");
 
     let _ = std::fs::remove_dir_all(&inside);
     let _ = std::fs::remove_dir_all(&outside);
+}
+
+/// Run guarded frames until no save is writing in the background: Save writes on a worker thread
+/// and commits on a later frame.
+fn settle(ctx: &egui::Context, app: &mut FigApp, time: &mut f64) {
+    let start = std::time::Instant::now();
+    while app.async_control.has_in_flight() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(20), "the background save ends");
+        *time += 1.0 / 60.0;
+        guarded_frame(ctx, app, vec![], *time);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 /// An app whose open file was saved to `file`, after three guarded frames.
@@ -181,11 +195,13 @@ fn a_deferred_field_save_keeps_the_roots_of_the_input_that_pressed_it() {
     time += 1.0 / 60.0;
     guarded_frame(&ctx, &mut app, vec![], time);
     assert!(app.ui.after_field.is_none(), "the deferred save ran");
+    settle(&ctx, &mut app, &mut time);
     assert_eq!(std::fs::read(&file).unwrap(), saved, "it didn't write outside the agent's roots");
 
     app.ui.after_field = Some(crate::shortcuts::AfterFieldSave::deferred("file.save", document, 0, None));
     time += 1.0 / 60.0;
     guarded_frame(&ctx, &mut app, vec![], time);
+    settle(&ctx, &mut app, &mut time);
     assert_ne!(std::fs::read(&file).unwrap(), saved, "without roots the deferred save writes");
 
     let _ = std::fs::remove_dir_all(&inside);
