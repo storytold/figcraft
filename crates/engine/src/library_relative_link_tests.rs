@@ -46,3 +46,18 @@ fn a_saved_library_link_holds_no_absolute_path() {
     assert!(found.get("error").is_none_or(Value::is_null), "{list}");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn a_server_link_is_saved_as_it_is() {
+    let mut doc = Session::new().doc().unwrap().clone();
+    let server = "wss://example.test/library/abc".to_string();
+    doc.libraries_mut().enabled.push(figcraft_doc::LibraryLink {
+        path: server.clone(),
+        relative: "../old/Library.figcraft".into(),
+        ..Default::default()
+    });
+    crate::library::relate_links(&mut doc, &path_str(&std::env::temp_dir().join("Page.figcraft")));
+    let link = &doc.libraries.enabled[0];
+    assert_eq!(link.path, server, "a server link has no folder to be relative to");
+    assert!(link.relative.is_empty(), "the old relative copy goes");
+}
