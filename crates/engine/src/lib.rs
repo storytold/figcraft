@@ -242,6 +242,8 @@ mod board_reshape_tests;
 #[cfg(test)]
 mod board_route_around_tests;
 #[cfg(test)]
+mod board_table_columns_tests;
+#[cfg(test)]
 mod board_table_paste_tests;
 #[cfg(test)]
 mod board_tables_tests;
