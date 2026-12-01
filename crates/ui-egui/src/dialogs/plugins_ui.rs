@@ -550,6 +550,11 @@ fn confirm_window(app: &mut FigApp, ctx: &Context, t: &Tokens) {
         if e.api >= 4 {
             asks.push(tr("offer files to save if it asks to (you choose where each one goes)").to_string());
         }
+        // shortcut: the same holds for `permissions.libraries` (API 8, write access only): every
+        // such plugin says it may enable the libraries it comes with.
+        if e.api >= 8 && e.access == "write" {
+            asks.push(tr("enable libraries that come with it in your files, if it asks to").to_string());
+        }
         for a in asks {
             ui.add(egui::Label::new(RichText::new(format!("•  {a}")).font(regular(11.0)).color(t.text)).wrap());
         }
@@ -606,6 +611,9 @@ fn summary(p: &InstalledPlugin) -> String {
     parts.push(access.to_string());
     if m.permissions.save_file {
         parts.push(tr("can save files").to_string());
+    }
+    if !m.permissions.libraries.is_empty() {
+        parts.push(trf("can enable its libraries: {libraries}", &[("libraries", &m.permissions.libraries.join(", "))]));
     }
     parts.push(match (&p.source, &p.path) {
         (Some(server), _) => trf("from {server}", &[("server", server)]),

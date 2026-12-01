@@ -637,6 +637,16 @@ pub enum ConnectorPath {
     Bow { x: f64, y: f64 },
 }
 
+impl ConnectorPath {
+    /// The line style the path was shaped in.
+    pub fn routing(&self) -> Routing {
+        match self {
+            ConnectorPath::Runs { .. } => Routing::Elbow,
+            ConnectorPath::Bow { .. } => Routing::Curved,
+        }
+    }
+}
+
 /// What a connector joins and how it runs (its arrowheads are its stroke's caps).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Connector {

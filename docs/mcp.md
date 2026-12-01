@@ -46,6 +46,12 @@ command, and only the file it works in shows them. This is display only: no undo
 saved, nothing sent to a live session's other people, and nothing changes in what the agent may
 do.
 
+An attached agent's copies stay inside FigCraft: `edit.copy`, `edit.cut` and the other copy
+commands fill the app's own clipboard, which the agent's `edit.paste` uses, but never the system
+clipboard, so nothing the agent does replaces what the user copied (or reads it: the agent's paste
+never takes what another app put there). To hand layers to
+another app, export them (`export`, `file.export`) or let the user copy them in the window.
+
 Attached calls are never automatically replayed after a transport failure: the app may have
 applied the request before its reply was lost. The error reports that the operation may have
 completed; inspect the document before retrying an edit. The next explicit call reconnects.
@@ -107,8 +113,9 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   `plugin.import {path}`, a development plugin's module read again from disk,
   `plugin.directory.publish {path}` and its assets, `collab.recoverFile {path}`, and the headless
   `ui.render` / `ui.screenshot` with a `path`.
-- **How paths are resolved:** a relative path is made absolute against the server's working
-  directory, then its links are followed: the real path is what is compared and what is opened. For
+- **How paths are resolved:** a relative path is made absolute against the working directory of
+  the process that runs the command (the attached app's, not the server's, when attached; a
+  refusal says what the path was taken as), then its links are followed: the real path is what is compared and what is opened. For
   a file that doesn't exist yet, its nearest existing folder is resolved and the rest must be plain
   names, so `..` below a folder that doesn't exist is refused, and so is a link that leads nowhere
   (writing through it would create its target, wherever that is). A path outside the roots gets
@@ -796,7 +803,9 @@ one undo step and returns the ids it made:
   run gains an extra run to stay on its end), or a curve's middle (`portion` 0). The sides its ends
   leave by are kept from then on, and the shape travels with what it joins. Refused for a straight
   connector, a portion it doesn't have and a path of more than 64 runs. `board.setStyle {style}`
-  to another style goes back to routing itself.
+  keeps the bend in another style: a curve bends through the point halfway along the elbow, an
+  elbow runs through the curve's middle, and a straight line keeps it unused until the style bends
+  again.
 - `board.stamp {x, y, stamp: thumbsUp|heart|plusOne|star|question|check}` → `{id}`: a round badge
   centred there, with your name on it for hover.
 - `board.ink {path | points, highlighter?, color?, select? (default true)}` → `{id}`: a marker (or

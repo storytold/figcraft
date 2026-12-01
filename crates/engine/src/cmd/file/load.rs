@@ -437,8 +437,21 @@ fn installed_fonts_first() {
 }
 
 /// Gives `None` when `bytes` are not a `.fig` file. Then other readers can try.
+#[cfg(test)]
 pub(crate) fn load_fig(bytes: &[u8], name: &str) -> Option<Result<figcraft_format::Loaded>> {
     load_fig_with_budget(bytes, name, false).map(|r| r.map(|(loaded, _)| loaded))
+}
+
+/// A `.fig` read (`None` when `bytes` are not one) for layers pasted from the clipboard, whose mains keep their Figma identity so
+/// instances pasted later can link to them.
+pub(crate) fn load_fig_pasted(bytes: &[u8], name: &str) -> Option<Result<figcraft_format::Loaded>> {
+    let r = figcraft_format::fig::try_import_pasted(bytes, name)?;
+    Some(r.map_err(|e| EngineError::Other(e.to_string())).map(|(mut doc, warnings)| {
+        link_instances(&mut doc);
+        installed_fonts_first();
+        optical_size_follows_text_size(&mut doc);
+        figcraft_format::Loaded { issues: warnings, ..doc.into() }
+    }))
 }
 
 fn load_fig_with_budget(bytes: &[u8], name: &str, higher: bool) -> Option<Result<(figcraft_format::Loaded, bool)>> {

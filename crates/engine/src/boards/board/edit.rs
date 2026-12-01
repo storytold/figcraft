@@ -1,5 +1,5 @@
 use super::connectors::connector_of;
-use super::derived::ends_now;
+use super::derived::{ends_now, route_ends};
 use super::items::{add, add_text, shape_padding, text_of};
 use super::{
     Affine, AutoLayout, BTreeMap, BoardItem, BoardShape, Color, Connector, DocError, Document, End, INK, NodeId, NodeKind, Paint, Result, Routing,
@@ -153,13 +153,14 @@ impl Restyle {
     }
 
     fn restyle_connector(&self, doc: &mut Document, id: NodeId, mut c: Connector) -> Result<bool> {
-        let n = doc.get_mut(id)?;
         if let Some(r) = self.routing {
-            // A path shaped by hand is for the style it was shaped in.
-            c.path = c.path.filter(|_| c.routing == r);
+            // A path shaped by hand keeps its bend in the new style (#2642).
+            let ends = route_ends(doc, &c);
+            c.path = c.path.zip(ends).and_then(|(p, (from, to))| figcraft_doc::restyled(from, to, &p, r));
             c.routing = r;
-            n.board = Some(BoardItem::Connector(c));
+            doc.get_mut(id)?.board = Some(BoardItem::Connector(c));
         }
+        let n = doc.get_mut(id)?;
         if let Some(cap) = self.start {
             n.stroke.cap_start = cap;
         }

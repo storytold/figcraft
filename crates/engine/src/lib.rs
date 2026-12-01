@@ -332,6 +332,8 @@ mod delivered_save_tests;
 #[cfg(test)]
 mod design_context_tests;
 #[cfg(test)]
+mod design_paste_relink_tests;
+#[cfg(test)]
 mod design_paste_tests;
 #[cfg(test)]
 mod dev_measurements_tests;
@@ -593,6 +595,8 @@ mod plugin_clock_tests;
 mod plugin_data_tests;
 #[cfg(test)]
 mod plugin_directory_tests;
+#[cfg(test)]
+mod plugin_libraries_tests;
 #[cfg(test)]
 mod plugin_panels_tests;
 #[cfg(test)]

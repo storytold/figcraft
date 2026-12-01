@@ -16,6 +16,8 @@ pub use widget::{MenuItem, MenuKind, WidgetHover, WidgetKind, WidgetNode, Widget
 #[cfg(test)]
 mod bundle_tests;
 #[cfg(test)]
+mod libraries_tests;
+#[cfg(test)]
 mod placement_tests;
 #[cfg(test)]
 mod save_file_tests;
