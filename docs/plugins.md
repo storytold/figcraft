@@ -86,6 +86,13 @@ different plugins open side by side (leftwards from the first, three to a row);
 running a plugin again replaces its own panel. An open panel costs nothing while nobody uses it (no
 frames are drawn).
 
+**Docked panels.** A panel whose spec says `"placement": "sidebar"` shows in the left sidebar
+instead, under a Plugins tab on the rail beside File and Assets (the tab is there only while such a
+panel is open). A newly docked panel opens the sidebar on that tab; the panels of several plugins
+stack there, each under its title with a close button that ends its plugin's session, and their
+fields take the sidebar's width. Everything else is as for a floating panel. `"floating"` is the
+default; an older FigCraft ignores `placement` and floats the panel.
+
 **Widgets.** A widget is a frame on the canvas that belongs to its plugin. It moves, copies,
 deletes, exports and undoes like any layer, as one layer: the layers inside it are locked. Clicking
 one of its parts that the plugin made clickable (with the Move tool; the pointer turns into a hand
@@ -154,7 +161,7 @@ plugins: import them in the script.
 | `plugin.import` | `{path}` or `{manifest, wasm}` | `path` is a `figcraft-plugin.json` or its folder. Without files (the browser, tests), pass the manifest (an object or JSON text) and the module as base64 `wasm`; such a plugin lasts for the session only. A plugin with the same id is replaced. The module is checked first. |
 | `plugin.remove` | `{id}` | Uninstalls it. |
 | `plugin.run` | `{id, command?, params?, fuel?}` | Runs a command (default: the first) with its parameters checked against the manifest and the missing ones filled with their defaults; `fuel` lowers the instruction budget (for the panel's callbacks too). Returns `{plugin, command, output, logs, calls, fuel, panel}`; `output` is the plugin's result, parsed as JSON when it is JSON; `panel` is the plugin's open panel (as `plugin.ui` returns it) or null. |
-| `plugin.ui` | `{id?}` | Plugin `id`'s open panel: `{plugin, command, title, controls, values}` (`values`: every field's current value by name), or null. Without `id`, the panel opened last. |
+| `plugin.ui` | `{id?}` | Plugin `id`'s open panel: `{plugin, command, title, placement, controls, values}` (`values`: every field's current value by name), or null. Without `id`, the panel opened last. |
 | `plugin.event` | `{id, control, value?}` | Uses a control of plugin `id`'s open panel, as a click would: a button (no `value`), or a field set to `value` (checked like a parameter: a number is clamped, a list or menu value must be one of its options, a colour must be hex). The plugin is called back; returns like `plugin.run`. |
 | `plugin.close` | `{id}` | Closes plugin `id`'s panel and ends its session. `{closed}` says whether one was open. |
 | `plugins.runLast` | `{}` | Runs the last plugin command again. |
@@ -392,7 +399,7 @@ plugin is removed.
 ### Panel spec
 
 ```json
-{"title": "Swatch grid", "controls": [
+{"title": "Swatch grid", "placement": "floating", "controls": [
   {"type": "list", "name": "palette", "label": "Palette", "options": ["Sunset", "Ocean"], "value": "Ocean"},
   {"type": "note", "label": "#0A2463, #1E5AA8, #3E92CC"},
   {"type": "number", "name": "columns", "label": "Columns", "min": 1, "max": 24, "value": 3},
@@ -403,7 +410,8 @@ plugin is removed.
 ]}
 ```
 
-`title` defaults to the plugin's name. Controls are the manifest's parameter types (`text`,
+`title` defaults to the plugin's name. `placement` is `floating` (the default, a window over the
+canvas) or `sidebar` (docked in the left sidebar's Plugins tab). Controls are the manifest's parameter types (`text`,
 `number`, `boolean`, `select`, `list`, `slider`, `color`) plus `button`, `note` (text in `label`, up to
 1,000 characters, no `name` needed) and `image` (`data`: a PNG, JPEG, WebP, GIF, BMP or TIFF file as
 base64, at most 256 KB and 4,096 pixels on a side; `label` is what screen readers say, and what
