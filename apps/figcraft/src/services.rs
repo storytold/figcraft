@@ -1,6 +1,6 @@
 //! Desktop services: native file dialogs, clipboard, URLs, persisted preferences. On Android rfd
-//! and arboard have no backend for the target, so the dialogs answer cancelled and the clipboard
-//! beyond egui's text is desktop only.
+//! and arboard have no backend for the target, so the dialogs answer cancelled and the system
+//! clipboard is desktop only: copy and paste there stay inside the app (egui's own fallback).
 
 #[cfg(not(target_os = "android"))]
 use std::cell::RefCell;
@@ -727,6 +727,7 @@ impl Services for Desktop {
     fn clipboard_get_text(&mut self) -> Option<String> {
         #[cfg(target_os = "android")]
         {
+            log::info!("clipboard: no system clipboard on Android; paste uses only what was copied in the app");
             None
         }
         #[cfg(not(target_os = "android"))]

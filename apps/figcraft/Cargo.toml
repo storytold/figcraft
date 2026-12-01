@@ -106,7 +106,8 @@ wayland-client = "0.31"
 # there), so the dialog requests answer cancelled (the in-app file browser is a later step).
 [target.'cfg(not(target_os = "android"))'.dependencies]
 rfd = { workspace = true }
-# The system clipboard beyond egui's text (pictures, HTML): no backend for Android either.
+# The system clipboard (text, pictures, HTML): no backend for Android either, so there copy and
+# paste stay inside the app.
 arboard = { workspace = true, features = ["image-data", "wayland-data-control"] }
 # Not on Android: eframe only builds `accesskit` there with a desktop backend set, egui's clipboard
 # has no backend either, and Wayland and X11 don't exist on a phone.

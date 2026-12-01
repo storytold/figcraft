@@ -23,7 +23,8 @@
 //! automation roots, no files to open and no invite links — a first run shows the home screen. The
 //! NativeActivity entry point (a later step) calls [`run_android`], which hands eframe the activity
 //! handle its event loop needs. rfd and arboard have no backend for the target, so the system file
-//! dialogs and the system clipboard beyond egui's text stay desktop only.
+//! dialogs and the system clipboard stay desktop only: on Android copy and paste stay inside the
+//! app.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 // A missing Windows GNU flag re-enables the COM error-info lookup that crashes while AccessKit
