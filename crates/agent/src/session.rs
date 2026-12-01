@@ -84,6 +84,7 @@ impl Agent {
     pub fn new(provider: Provider, backend: crate::bridge::Remote) -> Self {
         let mut tools = figcraft_mcp::tool_definitions();
         tools.push(crate::skills::tool_definition());
+        tools.push(crate::brief::tool_definition());
         let session = format!("figcraft-{}", now_id());
         Self {
             provider,
@@ -346,6 +347,20 @@ impl Agent {
         if call.args.is_null() {
             return denied("the model sent arguments that are not valid JSON; try again".into());
         }
+        if call.name == crate::brief::TOOL_NAME {
+            let (text, ok) = crate::brief::call(&mut self.backend, &call.args);
+            if ok && (call.args.get("spec").is_some() || call.args.get("brief").is_some()) {
+                self.did_edit = true;
+            }
+            out(ChatEvent::ToolEnd {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                ok,
+                title: tool_title(&call.name, &call.args),
+                text: summarize(&text),
+            });
+            return Block::ToolResult { id: call.id, name: call.name, ok, text, images: vec![] };
+        }
         if call.name == crate::skills::TOOL_NAME {
             let (text, ok) = crate::skills::call(&self.skills, &call.args);
             out(ChatEvent::ToolEnd {
@@ -501,6 +516,7 @@ struct ContextFile {
 pub(crate) fn mutating(name: &str, args: &Value) -> bool {
     match name {
         "create_node" | "set_properties" | "batch" | "undo" | "redo" => true,
+        crate::brief::TOOL_NAME => args.get("spec").is_some() || args.get("brief").is_some(),
         "run_command" => {
             let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
             !(cmd.starts_with("inspect.")
@@ -545,6 +561,13 @@ pub(crate) fn summarize(text: &str) -> String {
 pub(crate) fn tool_title(name: &str, args: &Value) -> String {
     if name == crate::skills::TOOL_NAME {
         return format!("Skill: {}", args.get("name").and_then(Value::as_str).unwrap_or(""));
+    }
+    if name == crate::brief::TOOL_NAME {
+        return if args.get("spec").is_some() || args.get("brief").is_some() {
+            "Design system: make the 00 · Design System page".into()
+        } else {
+            "Design system: read the 00 · Design System page".into()
+        };
     }
     if name == "run_command"
         && let Some(cmd) = args.get("command").and_then(Value::as_str)
@@ -625,8 +648,25 @@ They see every change on the canvas as you make it.\n\
 - Work in small steps and verify with `screenshot` (or `design_context`) before claiming a screen is done.\n\
 - The user's current selection is given with each request; change that unless they name something else.\n\
 - Prefer auto layout, components and variables over absolutely placed copies.\n\
+- Read and change the file freely: every page and layer is yours to inspect (design_context, inspect_document, get_node, screenshot) \
+and to edit (create_node, set_properties, batch, run_command with any command: pages, layers, components, variables, styles, prototype). \
+Pages are part of the file's structure, like components: the request lists them with their frames. The design system lives on the page \
+'00 · Design System'; screens go on pages named by flow or area (create one with page.add when none fits). A page the user names with @ \
+means the frames on it.\n\
 - Keep the reply short: say what you changed and which frames it touched. Do not describe the tool calls one by one.\n\
-- If a tool is denied or fails, say so plainly and continue with what you can do."
+- If a tool is denied or fails, say so plainly and continue with what you can do.\n\
+\n\
+How you work on a design request (new screens, pages, flows or components; not small edits to existing layers):\n\
+1. Foundations first. The file must have the page '00 · Design System'. If the request's page list has none, call `design_system` (no arguments) to check, \
+then propose a design system from what the user said: product and platform, primary colour (and secondary or accent if it helps), greys, light/dark, \
+heading and body fonts, corners, shadows, an open-source icon set and its style, tone and copy language. Give it in a few short lines and ask the user \
+to confirm or change it; stop there. When the user confirms (or asked you to go ahead without asking), call `design_system` with the spec: it makes \
+the page, the variables, the styles and the guidelines. Then lay out the foundations and base components on that page (the `Design system setup` skill). \
+When the page exists, read it first (`design_system` with no arguments for its guidelines, design_context for its frames).\n\
+2. Design with the system: Theme colours as {$var: name}, Sizes for spacing and corners, the text and shadow styles, existing components; \
+icons drawn in the brief's set and style, never emoji. Add a raw value only when nothing fits, and say so.\n\
+3. Before you say it is done, load the `Design review` skill and follow it: `design.audit` on what you made, `design.fix` for what it can repair, \
+then a screenshot for what no rule measures; fix what is safe to fix."
         .to_string()
 }
 
@@ -648,6 +688,13 @@ mod tests {
         assert!(approval("run_command", &json!({"command": "collab.host"})).is_some());
         assert!(approval("save_file", &json!({})).is_some());
         assert!(approval("screenshot", &json!({})).is_none());
+        // Pages and the canvas are the agent's to read and change.
+        for cmd in
+            ["page.add", "page.select", "page.rename", "page.move", "page.delete", "object.moveToPage", "node.set", "variable.create", "design.fix"]
+        {
+            assert!(approval("run_command", &json!({"command": cmd})).is_none(), "{cmd}");
+        }
+        assert!(approval("design_system", &json!({"spec": {}})).is_none());
     }
 
     #[test]

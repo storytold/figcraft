@@ -12,6 +12,7 @@
 
 pub mod anthropic;
 pub mod bridge;
+pub mod brief;
 pub mod cli;
 pub mod config;
 pub mod http;

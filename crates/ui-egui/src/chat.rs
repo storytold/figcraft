@@ -181,8 +181,9 @@ pub enum Action {
     /// Take an attached skill off the next request.
     Unskill(String),
     OpenSkills,
-    /// Ask for the selection as code in this language (an `inspect.code` id, and its name).
-    ToCode(&'static str, &'static str),
+    /// Turn the screenshot check after every answer that changed the canvas on or off.
+    ToggleReview,
+
     RemoveImage(usize),
     PasteImage,
     AttachRender,
@@ -282,6 +283,10 @@ pub struct Chat {
     slash_hits: Vec<usize>,
     /// The skill list last told to this conversation (its hash).
     catalog_sent: Option<u64>,
+
+    /// The page list last told to this conversation (its hash).
+    pages_sent: Option<u64>,
+
     /// The composer's id, to move its cursor after an @ is picked.
     composer_id: Option<egui::Id>,
     /// The window and document the conversation works in, pinned when a request is sent: a turn
@@ -501,6 +506,7 @@ impl Chat {
         self.reset_turn();
         self.design_sent = None;
         self.catalog_sent = None;
+        self.pages_sent = None;
         self.mentioned.clear();
         self.window = None;
         self.document = None;
@@ -612,6 +618,7 @@ impl Chat {
         self.reset_turn();
         self.design_sent = None;
         self.catalog_sent = None;
+        self.pages_sent = None;
         self.mentioned.clear();
         self.usage = Usage::default();
         if let Some(w) = &self.worker {
@@ -700,6 +707,7 @@ impl Chat {
         self.reset_turn();
         self.design_sent = None;
         self.catalog_sent = None;
+        self.pages_sent = None;
         self.mentioned.clear();
         if let Some(w) = &self.worker {
             let _ = w.set_history(self.context_path());
@@ -1584,15 +1592,18 @@ impl Chat {
                                 *action = Some(Action::AttachRender);
                                 ui.close();
                             }
-                            if has_selection {
-                                ui.separator();
-                                ui.label(RichText::new(tr("Turn the selection into code")).font(regular(10.0)).color(t.text_tertiary));
-                                for (id, label) in CODE_LANGUAGES {
-                                    if crate::right::menu_item(ui, label, "") {
-                                        *action = Some(Action::ToCode(id, label));
-                                        ui.close();
-                                    }
-                                }
+                            ui.separator();
+                            let check = check_mark(self.agents.review, tr("Always check with a screenshot"));
+                            let resp = ui.add(egui::Button::new(check).frame(false));
+                            a11y::toggle(&resp, tr("Always check with a screenshot"), self.agents.review);
+                            if resp
+                                .on_hover_text(tr(
+                                    "On: after every answer that changed the canvas, the agent takes a screenshot, compares it with the request and fixes what is off (one more request). Off: it takes one only when it decides to.",
+                                ))
+                                .clicked()
+                            {
+                                *action = Some(Action::ToggleReview);
+                                ui.close();
                             }
                         });
                         self.model_chip(ui, t, action);
@@ -2759,7 +2770,10 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
             app.chat.reload_skills();
             app.chat.skills_open = true;
         }
-        Some(Action::ToCode(lang, label)) => to_code(app, ctx, lang, label),
+        Some(Action::ToggleReview) => {
+            app.chat.agents.review = !app.chat.agents.review;
+            app.chat.push_provider();
+        }
         Some(Action::Mention(i)) => app.chat.pick_mention(ctx, i),
         Some(Action::Rebuild) => {
             app.chat.draft = tr("Rebuild this screenshot as editable layers").to_string();
@@ -2905,7 +2919,7 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
         }
     }
     let mut context = selection_context(app, &layers);
-    for extra in [design_system(app), skills_catalog(&mut app.chat)].into_iter().flatten() {
+    for extra in [pages_context(app), design_system(app), skills_catalog(&mut app.chat)].into_iter().flatten() {
         context = Some(match context {
             Some(c) => format!("{extra}\n\n{c}"),
             None => extra,
@@ -2942,14 +2956,30 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
 
 /// What the agent is told about the open document: the design context of the layers attached to
 /// the request, or of the page when none are.
-fn selection_context(app: &mut FigApp, layers: &[LayerRef]) -> Option<String> {
+pub(crate) fn selection_context(app: &mut FigApp, layers: &[LayerRef]) -> Option<String> {
     let (params, intro) = if layers.is_empty() {
-        (json!({"scope": "page", "depth": 1, "maxNodes": 30, "maxBytes": 20000}), "No layers are attached: this is the current page.".to_string())
+        (json!({"scope": "page", "depth": 1, "maxNodes": 30}), "No layers are attached: this is the current page.".to_string())
     } else {
-        let names: Vec<String> = layers.iter().map(|l| format!("\"{}\" (id {})", l.name, l.id)).collect();
-        let ids: Vec<u64> = layers.iter().map(|l| l.id).collect();
+        // A page stands for the frames on it.
+        let doc = app.session.doc().ok()?;
+        let mut ids: Vec<u64> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        for l in layers {
+            let id = figcraft_doc::NodeId(l.id);
+            if doc.pages.contains(&id) {
+                let kids = doc.node(id).map(|n| n.children.clone()).unwrap_or_default();
+                names.push(format!("the page \"{}\" (id {}, {} top-level layers)", l.name, l.id, kids.len()));
+                ids.extend(kids.iter().map(|k| k.0));
+            } else {
+                names.push(format!("\"{}\" (id {})", l.name, l.id));
+                ids.push(l.id);
+            }
+        }
+        if ids.is_empty() {
+            return Some(format!("[Context from the open document. The user attached {}; it is empty.]", names.join(", ")));
+        }
         (
-            json!({"ids": ids, "depth": 1, "maxNodes": 30, "maxBytes": 20000}),
+            json!({"ids": ids, "depth": 1, "maxNodes": 30}),
             format!("The user attached these layers to the request: {}. Work on them unless the request says otherwise.", names.join(", ")),
         )
     };
@@ -3056,51 +3086,45 @@ fn mention_list(ui: &mut Ui, t: &Tokens, rows: &[(icons::Icon, String, String)],
     picked
 }
 
-/// The languages "Turn the selection into code" offers (`inspect.code` ids).
-const CODE_LANGUAGES: [(&str, &str); 7] = [
-    ("tailwind", "React + Tailwind"),
-    ("react", "React + CSS"),
-    ("html", "HTML + CSS"),
-    ("vue", "Vue"),
-    ("swiftui", "SwiftUI"),
-    ("compose", "Jetpack Compose"),
-    ("flutter", "Flutter"),
-];
-
-/// Ask the agent for the selected layer as code: the request carries the code FigCraft generates
-/// for it, to improve rather than write from nothing.
-fn to_code(app: &mut FigApp, ctx: &egui::Context, lang: &str, label: &str) {
-    let target = app
-        .chat
-        .selection
-        .iter()
-        .map(|(l, _)| l)
-        .find(|l| !app.chat.excluded.contains(&l.id))
-        .or(app.chat.mentioned.first().map(|(l, _)| l))
-        .cloned();
-    let Some(layer) = target else {
-        app.chat.error = Some(tr("Select a frame or component to turn into code.").to_string());
-        return;
-    };
-    let code = match app.session.execute("inspect.code", &json!({"id": layer.id, "language": lang})) {
-        Ok(v) => v.get("code").and_then(Value::as_str).unwrap_or("").to_string(),
-        Err(e) => {
-            app.chat.error = Some(trf("Can't generate code for {name}: {error}", &[("name", &layer.name), ("error", &e)]));
-            return;
-        }
-    };
-    let mut hidden = format!(
-        "[FigCraft's code generator made this {label} code for \"{}\" (id {}). Improve it into production-quality code; do not change the canvas.]\n```{lang}\n{}\n```",
-        layer.name,
-        layer.id,
-        figcraft_agent::neutral::clip(&code, 40_000)
+/// The file's pages and the frames on each, told once per conversation and again when they
+/// changed, so the agent can find, open and add pages the way it uses components.
+pub(crate) fn pages_context(app: &mut FigApp) -> Option<String> {
+    use std::hash::{Hash, Hasher};
+    const FRAMES: usize = 15;
+    let doc = app.session.doc().ok()?;
+    let current = app.session.page().ok();
+    let mut text = String::from(
+        "[The file's pages. Read one with design_context {ids: its frames}; open one with run_command page.select {id} (say so: the user sees the page in front); \
+add one with page.add {name}; move frames with object.moveToPage {ids, page}. Put new work on the page it belongs to, or a new page, not on top of other work.]",
     );
-    if let Some(sk) = app.chat.skills.iter().find(|s| s.name == "Design to code") {
-        hidden.push_str(&format!("\n\n[Skill \"{}\": follow it for this request.]\n{}", sk.name, sk.body));
+    for p in &doc.pages {
+        let Some(page) = doc.node(*p) else { continue };
+        if doc.is_divider(*p) {
+            continue;
+        }
+        let names: Vec<String> =
+            page.children.iter().filter_map(|c| doc.node(*c)).take(FRAMES).map(|n| format!("\"{}\" {}", n.name, n.id.0)).collect();
+        let more = page.children.len().saturating_sub(FRAMES);
+        text.push_str(&format!(
+            "\n- \"{}\" id {}{}: {}{}",
+            page.name,
+            p.0,
+            if Some(*p) == current { " (in front)" } else { "" },
+            if names.is_empty() { "empty".to_string() } else { names.join(", ") },
+            if more > 0 { format!(" and {more} more") } else { String::new() }
+        ));
     }
-    app.chat.draft = trf("Turn \"{name}\" into {language} code", &[("name", &layer.name), ("language", &label)]);
-    app.chat.hidden = Some(hidden);
-    send(app, ctx);
+    if !doc.pages.iter().any(|p| doc.node(*p).is_some_and(|n| figcraft_agent::brief::is_page(&n.name))) {
+        text.push_str(&format!("\nThis file has no '{}' page yet.", figcraft_agent::brief::PAGE));
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    let hash = h.finish();
+    if app.chat.pages_sent == Some(hash) {
+        return None;
+    }
+    app.chat.pages_sent = Some(hash);
+    Some(text)
 }
 
 /// The skills the model can load, told once per conversation and again when they changed.

@@ -199,21 +199,23 @@ pub fn builtins() -> Vec<Skill> {
             "Design review",
             "Checking a design for problems (contrast, spacing, alignment, consistency) and fixing them.",
             r#"
-1. Read the selection (or page) with design_context and take a screenshot.
-2. Check: text contrast at least 4.5:1 (3:1 for large text and controls); spacing on a 4 or 8 step and the same between siblings; alignment to a shared edge; at most 2 font families and a clear type hierarchy; touch targets at least 44; repeated elements that should be one component; colours not in the file's variables or styles.
-3. Report the problems as a short list, most important first, each with where it is.
-4. Fix the ones that are safe to fix (spacing, alignment, contrast), say what you changed, and leave the rest as suggestions.
+Measure first, then judge. FigCraft's own checker does the measuring; you do what it cannot.
+1. If the file has a design brief, its spacing step, corners, brand colours and contrast target are already the review settings (design.configure); otherwise run design.configure with the grid, radii and brand colours the design uses.
+2. run_command design.audit on the selection, or on the frames you made (ids), with the Theme mode you designed in (modes: {Theme: Light}). Read the score, the counts and each finding (rule, node, message, fixable).
+3. run_command design.fix with the same scope (dryRun first if many layers change): it repairs the fixable findings in one undo step. Then design.audit again to confirm.
+4. Fix the rest by hand where it is safe (text colour for contrast, a gap onto the step, a raw colour onto a Theme variable); leave content and naming to the user unless asked.
+5. Then look: a screenshot of the frames, compared with the request, for what no rule measures: hierarchy, balance, alignment between sections, empty or crowded areas, copy that does not fit.
+6. Report briefly: the score before and after, what you fixed, and what is left as a suggestion with where it is.
 "#,
         ),
         builtin(
             "Design system setup",
-            "Creating colour, type and spacing tokens and base components for a file that has none.",
+            "Making or completing the file's design system on the page '00 · Design System': tokens, styles, foundations and base components.",
             r#"
-- Colours: a variable collection "Primitives" (brand and neutral scales, 50-900) and "Semantic" (background, surface, text, text-muted, border, primary, primary-text, success, warning, danger) that refers to them; add a Dark mode to Semantic when asked.
-- Type: text styles Display, H1, H2, H3, Body, Body small, Caption, Label, with sizes on a scale (e.g. 12, 14, 16, 20, 24, 32, 48).
-- Spacing and radius: number variables 4, 8, 12, 16, 24, 32, 48 and radius 4, 8, 12, full.
-- Components: Button (variants primary, secondary, ghost; sizes; states default, hover, disabled), Input, Card, Badge, built with auto layout and the tokens above.
-- Put everything on a page named "Design system", laid out and labelled.
+- Everything goes on the page '00 · Design System', first in the file. `design_system` with a spec makes the page, the variables (Primitives, Theme with Light/Dark, Sizes), the text and shadow styles, the review settings and a 'Design guidelines' text; call it first when they are missing, and use what it made instead of a second set.
+- Lay the page out in sections side by side (frames with vertical auto layout, 80 apart, each with a heading in Heading 2): Colour (a swatch per Theme role, one frame per mode with variable.setMode), Type (a line per text style with its size and weight), Spacing and corners (bars and squares bound to the Sizes variables), Elevation (cards with Shadow/S, M, L), Icons (the set and style from the guidelines, with a few sample icons drawn as vectors on the icon grid), and the Design guidelines text.
+- Components on the same page, in a "Components" section: Button (Primary, Secondary, Ghost; Default, Hover, Disabled), Input (Default, Focus, Error), Card, Badge, Icon button, as component sets with auto layout, every colour, radius and gap bound to the variables (variable.bind, fill {$var}) and text in the text styles.
+- Check contrast of text on its background in both modes before finishing.
 "#,
         ),
         builtin(
@@ -224,18 +226,6 @@ pub fn builtins() -> Vec<Skill> {
 - Without variables, duplicate the frame beside the original, named "... / Dark", and recolour it.
 - Backgrounds near #0F1115-#1A1D23, surfaces a step lighter; text #E8EAED and muted #9AA0A6; keep 4.5:1 contrast.
 - Lower the saturation of bright brand colours a little; shadows become subtle borders or lighter surfaces.
-"#,
-        ),
-        builtin(
-            "Design to code",
-            "Turning a frame or component into front-end code.",
-            r#"
-- Start from the generated code the request carries (or run_command inspect.code with the layer and language), then improve it; do not change the canvas.
-- Semantic elements (header, nav, main, section, button, ul/li, label), real alt text and accessible names.
-- Layout with flex or grid from the auto layout; widths that can grow instead of fixed pixels where the design is fluid.
-- Colours, type and spacing from the file's variables as CSS variables or theme tokens, named like the variables.
-- Repeated parts become components with props; images as placeholders with their sizes.
-- Answer with the whole code in one fenced block with its language, then two or three lines on what to check (fonts, images, assumptions).
 "#,
         ),
     ]

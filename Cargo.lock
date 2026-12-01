@@ -2841,6 +2841,8 @@ name = "figcraft-agent"
 version = "0.19.0"
 dependencies = [
  "base64 0.22.1",
+ "figcraft-color",
+ "figcraft-engine",
  "figcraft-mcp",
  "log",
  "proptest",

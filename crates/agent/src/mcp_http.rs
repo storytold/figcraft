@@ -92,21 +92,23 @@ pub fn start(remote: Remote, gate: Gate) -> std::io::Result<Endpoint> {
 }
 
 fn serve_jobs(remote: Remote, gate: Gate, inbox: Receiver<Job>) {
+    let mut own = remote.clone();
     let mut server = figcraft_mcp::Server::new(Box::new(remote));
     while let Ok((msg, reply)) = inbox.recv() {
-        let answer = handle_gated(&mut server, &gate, msg);
+        let answer = handle_gated(&mut server, &mut own, &gate, msg);
         let _ = reply.send(answer);
     }
 }
 
 /// Run one message, with `tools/call` going through the Ask/Auto gate and reported to the panel.
-fn handle_gated(server: &mut figcraft_mcp::Server, gate: &Gate, msg: Value) -> Option<Value> {
+fn handle_gated(server: &mut figcraft_mcp::Server, own: &mut Remote, gate: &Gate, msg: Value) -> Option<Value> {
     match msg.get("method").and_then(Value::as_str) {
         Some("tools/call") => {}
         Some("tools/list") => {
             let mut answer = server.handle(msg)?;
             if let Some(tools) = answer.pointer_mut("/result/tools").and_then(Value::as_array_mut) {
                 tools.push(crate::skills::tool_definition());
+                tools.push(crate::brief::tool_definition());
             }
             return Some(answer);
         }
@@ -120,6 +122,20 @@ fn handle_gated(server: &mut figcraft_mcp::Server, gate: &Gate, msg: Value) -> O
     let refuse = |text: String| Some(json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": text}], "isError": true}}));
 
     (gate.sink)(ChatEvent::ToolStart { id: call_id.clone(), name: name.clone(), args: args.clone() });
+    if name == crate::brief::TOOL_NAME {
+        let (text, ok) = crate::brief::call(own, &args);
+        if ok && (args.get("spec").is_some() || args.get("brief").is_some()) {
+            gate.edited.store(true, Ordering::Relaxed);
+        }
+        (gate.sink)(ChatEvent::ToolEnd {
+            id: call_id,
+            name: name.clone(),
+            ok,
+            title: crate::session::tool_title(&name, &args),
+            text: crate::session::summarize(&text),
+        });
+        return Some(json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": text}], "isError": !ok}}));
+    }
     if name == crate::skills::TOOL_NAME {
         let (text, ok) = crate::skills::call(&gate.skills, &args);
         (gate.sink)(ChatEvent::ToolEnd {

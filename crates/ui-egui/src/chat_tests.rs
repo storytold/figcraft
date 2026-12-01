@@ -230,3 +230,54 @@ fn the_design_system_goes_once_per_conversation_until_it_changes() {
     node(&mut app.session, json!({"type": "component", "name": "Badge", "x": 0, "y": 60, "width": 40, "height": 20})).expect("created");
     assert!(crate::chat::design_system(&mut app).is_some_and(|t| t.contains("Badge")), "again once it changed");
 }
+
+#[test]
+fn the_brief_becomes_variables_and_styles_in_one_undo_step_and_again_without_copies() {
+    use figcraft_agent::brief::{Brief, Existing};
+    let mut s = figcraft_engine::Session::new();
+    let brief = Brief::default();
+    let run = |s: &mut figcraft_engine::Session| {
+        let existing =
+            Existing::from_lists(&s.execute("variable.list", &json!({})).expect("variables"), &s.execute("style.list", &json!({})).expect("styles"));
+        s.execute("command.batch", &json!({"label": "Design system", "commands": brief.steps(&existing)}))
+    };
+    let depth = s.undo_depth().0;
+    run(&mut s).expect("the steps run");
+    assert_eq!(s.undo_depth().0, depth + 1, "one undo step");
+    let vars = s.execute("variable.list", &json!({})).expect("variables");
+    let theme = vars["collections"].as_array().into_iter().flatten().find(|c| c["name"] == "Theme").expect("a Theme collection");
+    assert_eq!(theme["modes"].as_array().map(Vec::len), Some(2), "Light and Dark");
+    let count = |s: &mut figcraft_engine::Session| {
+        let v = s.execute("variable.list", &json!({})).expect("variables")["variables"].as_array().map_or(0, Vec::len);
+        let st = s.execute("style.list", &json!({})).expect("styles").as_array().map_or(0, Vec::len);
+        (v, st)
+    };
+    let made = count(&mut s);
+    assert!(made.0 > 40 && made.1 >= 13, "{made:?}");
+
+    run(&mut s).expect("running again works");
+    assert_eq!(count(&mut s), made, "no copies");
+
+    s.execute("edit.undo", &json!({})).expect("undo");
+    s.execute("edit.undo", &json!({})).expect("undo");
+    assert_eq!(count(&mut s), (0, 0), "one undo per run takes it all back");
+}
+
+#[test]
+fn the_agent_is_told_the_pages_and_a_named_page_means_its_frames() {
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    let home = node(&mut app.session, json!({"type": "frame", "name": "Home", "x": 0, "y": 0, "width": 390, "height": 844})).expect("created");
+    app.session.execute("page.add", &json!({"name": "Checkout"})).expect("a page");
+    let pages = app.session.execute("page.list", &json!({})).expect("pages");
+    let first = pages[0]["id"].as_u64().expect("an id");
+    let first_name = pages[0]["name"].as_str().unwrap_or_default().to_string();
+
+    let told = crate::chat::pages_context(&mut app).expect("the pages are told");
+    assert!(told.contains("Checkout") && told.contains("\"Home\""), "{told}");
+    assert!(crate::chat::pages_context(&mut app).is_none(), "not again while the same");
+
+    let page = crate::chat::LayerRef { id: first, name: first_name };
+    let context = crate::chat::selection_context(&mut app, &[page]).expect("context");
+    assert!(context.contains("the page"), "{context}");
+    assert!(context.contains(&home.to_string()), "the frames on it are what the agent reads");
+}

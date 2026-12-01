@@ -47,9 +47,43 @@ offers a few example requests, or the connection choices when nothing is connect
   and fix) that the bubble does not show.
 - **Time and tokens.** Under each answer: how long it took and the tokens it used (the turn's
   difference in the provider's count; no count, time only).
-- **Skills.** Named instructions for a kind of work (`crates/agent/src/skills.rs`). Six come
-  with the app (mobile app screen, landing page, design review, design system setup, dark mode,
-  design to code); the person's own are Markdown files in `agent-skills/` beside `agents.json`
+- **Pages.** A request carries the file's pages and the top-level frames on each (names and ids,
+  which one is in front), once per conversation and again when they changed, with how to read
+  one (`design_context` with its frames), open one (`page.select`, said aloud), add one
+  (`page.add`) and move frames (`object.moveToPage`). The rules put the design system on
+  `00 · Design System` and screens on pages named by flow; the list says when that page is missing. A page named with `@` stands
+  for the frames on it. (The selection context also stopped sending a `maxBytes` that
+  `inspect.designContext` refuses, which had left requests without it.)
+- **The design system page.** Every file's design system lives on the page `00 · Design System`,
+  first in the file. The agent's `design_system` tool (`crates/agent/src/brief.rs`) reads it (the
+  page, its *Design guidelines* text, the variable collections) or, with a spec (product,
+  platform, language; primary, secondary, accent, greys, status colours, light/dark; heading,
+  body and code fonts and a type scale; spacing step, corners, shadows, border; an open-source
+  icon set by name with style, stroke and size; tone, imagery, contrast, notes), makes or updates
+  it: the page, moved first; through `command.batch` in one undo step the Primitives collection
+  (ten-step OKLCH ramps), Theme (roles aliasing them, Light and Dark), Sizes (space, radius,
+  border, icon), ten text styles, three shadow styles and FigCraft's design review settings
+  (`design.configure`: grid, radii, brand colours, AA/AAA preset); and a *Design guidelines* text
+  on the page with the choices tokens can't hold. Running it again updates them instead of making
+  copies. Icons are never downloaded: the agent draws them in the named set's manner or the person
+  imports them.
+- **How the agent works.** Its rules (`app_rules` in `crates/agent/src/session.rs`) let it read
+  and change every page and layer (no approval for canvas, page, variable or style commands; only
+  files and the network ask), and give a design request three steps. (1) Foundations first: the
+  file must have `00 · Design System`. Without it the agent proposes a design system in a few
+  lines and waits for the person to confirm or change it, then calls `design_system` with the spec
+  and lays out the foundations and base components on that page (*Design system setup* skill).
+  With it, the agent reads it first. (2) Design with the system. (3) Before finishing, the *Design
+  review* skill: `design.audit`, `design.fix`, `design.audit` again, then a screenshot for what no
+  rule measures, with the score before and after. Small edits to existing layers skip step 1. The
+  idea of starting from a design library with variables and themes comes from pen.dev's public
+  documentation (docs.pencil.dev); nothing of its app was opened or copied (AGENTS.md, clean
+  room).
+- **Screenshot check.** The agent can take a screenshot whenever it needs to. **Always check with
+  a screenshot** in the composer's **+** menu (also Connections › Advanced) makes it take one
+  after every answer that changed the canvas and fix what differs from the request.
+- **Skills.** Named instructions for a kind of work (`crates/agent/src/skills.rs`). Five come
+  with the app (mobile app screen, landing page, design review, design system setup, dark mode); the person's own are Markdown files in `agent-skills/` beside `agents.json`
   (`---` header with `name` and `description`, then the instructions), and one with a built-in
   skill's name replaces it. The book icon in the header opens the Skills screen: the list, a
   read-only view of a built-in skill (*Make a copy to edit*), and an editor (name, when to use
@@ -58,11 +92,6 @@ offers a few example requests, or the connection choices when nothing is connect
   is told the list (names and descriptions, once per conversation and again when it changed) and
   loads one with the `load_skill` tool: the API-key loop answers it itself, and the loopback MCP
   endpoint adds it to FigCraft's tools for Claude Code, Codex and OpenCode.
-- **Design to code.** With a selection, the composer's **+** offers *Turn the selection into
-  code* in React + Tailwind, React + CSS, HTML + CSS, Vue, SwiftUI, Jetpack Compose or Flutter.
-  The request carries the code `inspect.code` generates for the first selected (or @-named)
-  layer and the *Design to code* skill; the model improves it without changing the canvas.
-  Fenced code in an answer shows in its own box (language, **Copy**, scrolling).
 - **Ask agent.** The canvas's context menu, for a selection, starts with *Ask agent…* (open the tab
   with the selection attached and the composer focused) and *Agent quick actions* (tidy up, make a
   component with variants, three variations, a contrast check), which send at once. ⌘⇧M

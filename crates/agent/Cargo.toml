@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 figcraft-mcp = { workspace = true }
+figcraft-color = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 base64 = { workspace = true }
@@ -18,4 +19,5 @@ log = { workspace = true }
 ureq = { workspace = true }
 
 [dev-dependencies]
+figcraft-engine = { workspace = true }
 proptest = { workspace = true }
