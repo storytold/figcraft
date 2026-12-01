@@ -1,23 +1,26 @@
-//! Whether an import left out an `<image>` (a linked file, never fetched, or a data URI that
-//! couldn't be read or was over budget), so the frame lacks some of what the document draws.
+//! Whether an import left out something the document draws: an `<image>` (a linked file, never
+//! fetched, or a data URI that couldn't be read or was over budget) or content the tree never
+//! holds, such as `<foreignObject>`, so the frame lacks some of the drawing.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use craft_svg::tree::{self, usvg};
 
-/// Whether `svg` has an `<image>` that usvg will drop before the resolver can say so: one linked
-/// by a path or URL (nested SVGs never ask the resolver for those), or one whose data URI doesn't
-/// decode (usvg decodes before it asks). Found by parsing the document, so a comment holding
-/// `<image>` or spaces around `=` don't count. A document that doesn't parse reports nothing,
-/// since usvg can't read it either.
+/// Whether `svg` draws something the import leaves out: visible content the tree never holds
+/// (`<foreignObject>`, `<canvas>`, `<iframe>`, `<video>`), or an `<image>` that usvg will drop
+/// before the resolver can say so: one linked by a path or URL (nested SVGs never ask the resolver
+/// for those), or one whose data URI doesn't decode (usvg decodes before it asks). The document
+/// passes craft-svg's bounded preflight (entities, nodes, depth) before it is read, so the scan
+/// costs no more than the import; one that fails it reports nothing, since the import refuses it
+/// too. Parsed, so a comment holding `<image>` or spaces around `=` don't count.
 ///
 /// It follows usvg where that is cheap: an element in the SVG namespace or none, the unprefixed
 /// `href` over `xlink:href`, and no image under `display="none"` (attribute or `style`). It goes no
 /// further: an image in `<defs>`, a `<symbol>` nothing uses, a `<use>` target, a mask or a pattern
-/// is still counted. Such a false omission errs the safe way, since it only makes a paste prefer
-/// the complete clipboard bitmap.
-pub(super) fn drops_images(svg: &[u8]) -> bool {
+/// is still counted, and so is left-out content anywhere. Such a false omission errs the safe way,
+/// since it only makes a paste prefer the complete clipboard bitmap.
+pub(super) fn drops_content(svg: &[u8], limits: &tree::Limits) -> bool {
     use usvg::roxmltree::{Document, Node, ParsingOptions};
     const SVG_NS: &str = "http://www.w3.org/2000/svg";
     const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
@@ -32,8 +35,18 @@ pub(super) fn drops_images(svg: &[u8]) -> bool {
     fn hidden(n: Node) -> bool {
         n.ancestors().any(|a| display(a) == Some("none"))
     }
+    // Drawn content the tree leaves out; text, animation and scripts aren't (FigCraft imports text,
+    // and the others draw nothing in a static copy).
+    const LEFT_OUT: &[&str] = &["canvas", "foreignObject", "iframe", "video"];
     let Ok(text) = std::str::from_utf8(svg) else { return false };
-    let Ok(doc) = Document::parse_with_options(text, ParsingOptions { allow_dtd: true, ..ParsingOptions::default() }) else { return false };
+    let Ok(checked) = tree::preflight(text, limits) else { return false };
+    if checked.unsupported_elements().iter().any(|(name, _)| LEFT_OUT.contains(name)) {
+        return true;
+    }
+    // The same text with the same options as the preflight that just passed, so this parse is bounded too.
+    let Ok(doc) = Document::parse_with_options(text, ParsingOptions { allow_dtd: limits.allow_dtd, ..ParsingOptions::default() }) else {
+        return false;
+    };
     doc.descendants()
         .filter(|n| n.is_element() && n.tag_name().name() == "image" && matches!(n.tag_name().namespace(), None | Some(SVG_NS)))
         .filter(|n| !hidden(*n))
@@ -58,7 +71,9 @@ pub(super) fn watch(inner: usvg::ImageHrefResolver<'static>, limits: tree::Limit
             let dropped = match &kind {
                 None => true,
                 // Already accepted within the budget, so reading its text again is bounded.
-                Some(usvg::ImageKind::SVG(_)) => craft_svg::svgz::text(&data, limits.embedded_bytes).is_ok_and(|t| drops_images(t.as_bytes())),
+                Some(usvg::ImageKind::SVG(_)) => {
+                    craft_svg::svgz::text(&data, limits.embedded_bytes).is_ok_and(|t| drops_content(t.as_bytes(), &limits))
+                }
                 Some(_) => false,
             };
             if dropped {

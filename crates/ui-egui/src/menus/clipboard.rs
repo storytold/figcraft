@@ -82,8 +82,9 @@ pub fn paste(app: &mut FigApp, event_text: Option<&str>, at: Option<(f64, f64)>)
         };
         // SVG markup is the copy's source and a picture beside it is only a rendering of it, so the
         // vectors win over the picture, and over a table on a board. Markup that doesn't import
-        // (cut short, say), or imports as an empty frame (only linked images, which aren't
-        // fetched) while a picture came with it, leaves the picture to paste.
+        // (cut short, say), imports as an empty frame, or leaves out part of the drawing (a linked
+        // image, which isn't fetched, or a `<foreignObject>`) while a picture came with it, leaves
+        // the picture to paste.
         let svg =
             sys_text.as_deref().filter(|t| !ours && !is_clipboard_marker(t)).and_then(|t| figcraft_engine::svg_import_has_layers(t).map(|l| (t, l)));
         if let Some((text, has_layers)) = svg

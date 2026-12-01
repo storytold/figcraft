@@ -111,6 +111,15 @@ fn svg_import_has_layers_needs_markup_the_importer_reads_and_says_whether_it_dra
 }
 
 #[test]
+fn content_the_tree_never_holds_is_left_out_but_text_and_scripts_are_not() {
+    use crate::svg_import_has_layers as layers;
+    let svg = |extra: &str| format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="4"><rect width="4" height="4"/>{extra}</svg>"#);
+    let foreign = svg(r#"<foreignObject x="4" width="4" height="4"><div xmlns="http://www.w3.org/1999/xhtml">Hi</div></foreignObject>"#);
+    assert_eq!(layers(&foreign), Some(false), "a foreignObject isn't imported, so the layers aren't the whole copy");
+    assert_eq!(layers(&svg("<script>1</script>")), Some(true), "a script draws nothing");
+}
+
+#[test]
 fn the_image_scan_takes_the_unprefixed_href_first_as_usvg_does() {
     use crate::svg_import_has_layers as layers;
     let both = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="8" height="4"><rect width="4" height="4"/><image width="4" height="4" xlink:href="https://x/y.png" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="/></svg>"#;
