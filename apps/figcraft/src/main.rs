@@ -29,6 +29,7 @@ mod args;
 mod build_channel;
 mod build_flavor;
 mod control_server;
+mod file_watch;
 mod gamepad;
 mod graphics;
 mod launch_profile;
@@ -73,6 +74,7 @@ struct App {
     title: String,
     /// Shared with the services, which write the copies after a panic.
     recovery: recovery::Shared,
+    files: Option<file_watch::Watch>,
     /// Keeps the custom title bar's undecorated windows borderless (Windows, #1343).
     window_frame: window_frame::WindowFrame,
     /// Documents and quit requests from Finder, the Dock and Open With.
@@ -114,6 +116,9 @@ impl eframe::App for App {
                 });
             }
             control_server::drain_queue(&self.queue, &mut fig.control_queue);
+            if let Some(files) = &mut self.files {
+                figcraft_ui_egui::windows::guard(fig, ctx, |fig| files.poll(fig, ctx));
+            }
             #[cfg(target_os = "macos")]
             if let Some(menu) = self.native_menu.as_mut() {
                 let modal = ctx.memory(|m| m.top_modal_layer().is_some());
@@ -321,6 +326,8 @@ fn open_startup_files(app: &mut FigApp, files: &[String]) {
     }
 }
 
+/// Start the desktop editor with native services, confined file watching and the optional
+/// control channel; all document refreshes continue through the engine command interface.
 fn main() -> eframe::Result {
     // The launch profile comes before the logger, the update helper, fonts and saved state.
     let Some(arguments) = prepare_launch() else { return Ok(()) };
@@ -462,6 +469,7 @@ fn main() -> eframe::Result {
         fig.set_startup_update_check(true);
     }
     let own_roots = roots.is_some();
+    let files = file_watch::Watch::start(wake(&ctx_slot), roots.clone());
     fig.automation_roots = roots;
     fig.ui.home = false;
     // Files named on the command line or reopened are the user's too: their missing fonts are
@@ -567,6 +575,7 @@ fn main() -> eframe::Result {
                 queue,
                 ctx_slot,
                 title: String::new(),
+                files,
                 recovery,
                 nightly: exit_record,
                 nightly_notice: exit_notice,

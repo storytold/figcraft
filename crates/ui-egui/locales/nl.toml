@@ -1884,6 +1884,7 @@ status = "draft — needs native review"
 "Vectorize" = "Vectoriseren"
 
 [commands]
+"file.refresh" = "Opgeslagen bestanden opnieuw laden"
 "align.bottom" = "Onder uitlijnen"
 "align.hcenter" = "Horizontale middens uitlijnen"
 "align.left" = "Links uitlijnen"

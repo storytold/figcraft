@@ -271,9 +271,10 @@ impl Presenter {
 
     /// The part of the frame `id` (its whole texture covering `whole`, page units) in view
     /// (`visible`) at the full pixel scale `px`, for a frame whose whole texture is capped below it
-    /// (see [`detail_plan`]). While the view moves (`moving`) it only returns a detail already
-    /// rendered, and only while it covers the whole view: past it the capped texture shows alone
-    /// (no sharp edge across the view) until the view settles and a detail for it is rendered.
+    /// (see [`detail_plan`]). It is rendered on a worker ([`super::detail`]) once the view is still
+    /// (not `moving`); until it arrives the last detail at this scale stands in while it covers the
+    /// whole view (a step behind after an edit or a GIF's next frame), else the capped texture
+    /// shows alone (no sharp edge across the view).
     pub(super) fn detail_texture(
         &mut self,
         ctx: &egui::Context,
@@ -292,24 +293,46 @@ impl Presenter {
         let (t, clock) = self.frame_clock(ctx, doc, id, now);
         let key = (self.rev, px.to_bits(), clock.map_or(0, |c| c.0));
         let covers = |b: &figcraft_geom::Rect| b.x0 <= visible.x0 && b.y0 <= visible.y0 && b.x1 >= visible.x1 && b.y1 >= visible.y1;
-        if let Some((did, d)) = &self.detail
-            && *did == id
-            && d.key == key
-            && covers(&d.bounds)
-        {
-            return Some(d.clone());
-        }
-        if moving {
-            return None;
-        }
+        self.take_detail(ctx);
+        let asked = self.detail_asked.is_some_and(|a| a.id == id && a.key == key && covers(&a.bounds));
         let side = ctx.input(|i| i.max_texture_side) as f64 - 2.0;
+        // No detail is needed (the frame now fits one texture, or none of it is in view): an
+        // earlier one at this scale must not stand in over the whole-frame texture.
         let rect = detail_plan(whole, visible, px, side)?;
-        let pix = figcraft_render::render_area_at(doc, &[id], rect, texture_scale_for(rect, px, side), t)?;
-        let img = crate::render_worker::screen_image(&pix, doc.color_profile);
-        let tex = ctx.load_texture(format!("present-detail-{}", id.0), img, egui::TextureOptions::LINEAR);
-        let ft = FrameTex { key, tex, bounds: rect };
-        self.detail = Some((id, ft.clone()));
-        Some(ft)
+        if !moving && !asked {
+            let ask = super::detail::Ask { doc: doc.clone(), id, rect, scale: texture_scale_for(rect, px, side), time: t };
+            let seq = self.detail_worker.get_or_insert_with(|| super::detail::DetailWorker::new(ctx)).submit(ask);
+            self.detail_asked = Some(super::detail::Asked { seq, id, key, bounds: rect });
+            self.take_detail(ctx);
+        }
+        self.detail.as_ref().filter(|(did, d)| *did == id && d.key.1 == key.1 && covers(&d.bounds)).map(|(_, d)| d.clone())
+    }
+
+    /// The worker's answer to the last detail asked, as the detail (none when it failed: the capped
+    /// texture then shows, and the same request is not asked again).
+    fn take_detail(&mut self, ctx: &egui::Context) {
+        if let Some(answer) = self.detail_worker.as_mut().and_then(super::detail::DetailWorker::poll) {
+            self.use_detail(ctx, answer);
+        }
+    }
+
+    fn use_detail(&mut self, ctx: &egui::Context, answer: super::detail::Answer) {
+        let Some(super::detail::Asked { seq, id, key, bounds }) = self.detail_asked else { return };
+        if answer.seq != seq {
+            return;
+        }
+        self.detail = answer.image.map(|img| {
+            let tex = ctx.load_texture(format!("present-detail-{}", id.0), img, egui::TextureOptions::LINEAR);
+            (id, FrameTex { key, tex, bounds })
+        });
+    }
+
+    /// Wait for the detail asked last and take it (tests: the worker renders on its own thread).
+    #[cfg(test)]
+    pub(super) fn settle_detail(&mut self, ctx: &egui::Context) {
+        if let Some(answer) = self.detail_worker.as_mut().and_then(super::detail::DetailWorker::wait) {
+            self.use_detail(ctx, answer);
+        }
     }
 
     pub(super) fn texture(&mut self, ctx: &egui::Context, doc: &Document, id: NodeId, px_scale: f64, now: f64) -> Option<FrameTex> {
