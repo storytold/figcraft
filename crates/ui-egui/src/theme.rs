@@ -235,8 +235,17 @@ pub fn apply_with(ctx: &Context, t: Tokens, reduce_motion: bool) {
         s.interaction.tooltip_delay = 0.4;
         s.animation_time = if reduce_motion { 0.0 } else { ANIMATION_TIME };
         s.scroll_animation = if reduce_motion { egui::style::ScrollAnimation::none() } else { egui::style::ScrollAnimation::default() };
+        // Scroll bars: a handle in a tone of the text colour over the panel, never a bright
+        // full-strength bar across the panels' controls. (egui's width: the window's resize edge
+        // covers the outer 5 points of the bar.)
+        s.spacing.scroll.active_handle_opacity = SCROLL_HANDLE_OPACITY;
+        s.spacing.scroll.interact_handle_opacity = SCROLL_HANDLE_HOVER_OPACITY;
     });
 }
+
+/// How strongly a scroll bar's handle shows over its panel, and while hovered or dragged.
+pub(crate) const SCROLL_HANDLE_OPACITY: f32 = 0.5;
+pub(crate) const SCROLL_HANDLE_HOVER_OPACITY: f32 = 0.7;
 
 /// egui visuals for tokens `t`.
 fn visuals(t: Tokens) -> Visuals {
