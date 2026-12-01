@@ -43,6 +43,8 @@ use open::append_pages;
 pub(crate) use open::open;
 use open::{import, open_recent, refresh, revert};
 pub(crate) use save::save_ends_preview;
+#[cfg(not(target_arch = "wasm32"))]
+pub use save::{CompletedNativeSave, PreparedNativeSave};
 pub use save::{FileSnapshot, file_bytes, file_bytes_at, thumbnail};
 use save::{color_profile, mark_saved, save, save_as};
 pub use version::MAX_AUTOSAVES;

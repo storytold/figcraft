@@ -267,6 +267,107 @@ pub(super) fn mark_saved(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({"saved": true}))
 }
 
+/// Snapshot and pinned backing stores prepared on the UI thread so the heavy thumbnail render,
+/// JSON serialization, Deflate compression, and atomic staging write can run on a worker thread
+/// without blocking the event loop.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct PreparedNativeSave {
+    snapshot: FileSnapshot,
+    path: String,
+    rename_doc: bool,
+    extra_stores: Vec<Arc<dyn figcraft_doc::ImageLoader>>,
+}
+
+/// Result of a completed background native save, ready to commit on the UI thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct CompletedNativeSave {
+    snapshot: FileSnapshot,
+    path: String,
+    rename_doc: bool,
+    bytes: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PreparedNativeSave {
+    /// Validate and snapshot a native `.figcraft` `file.save` on the UI thread. Returns `Ok(None)`
+    /// for cases that should fall through to synchronous handling (`.fig` exports, untitled files,
+    /// or version previews).
+    pub fn prepare(s: &mut Session, p: &Value) -> Result<Option<Self>> {
+        let i = crate::branches::file_tab(s);
+        let overwrite = p.get("overwrite").and_then(Value::as_bool) == Some(true);
+        let path = {
+            let ds = s.docs.get(i).ok_or(EngineError::NoDocument)?;
+            if ds.preview.is_some() {
+                return Ok(None);
+            }
+            match string(p, "path") {
+                Some(path) if ext(&path) == "fig" => return Ok(None),
+                Some(path) => path,
+                None => match ds.path.clone() {
+                    Some(path) if ext(&path) == "fig" => return Ok(None),
+                    Some(path) => path,
+                    None => return Ok(None),
+                },
+            }
+        };
+        if s.docs.iter().enumerate().any(|(j, d)| j != i && d.path.as_deref().is_some_and(|p| crate::file_access::same_file(p, &path))) {
+            return Err(EngineError::Other(format!("{} is already open in another tab: switch to it, or save under another name", file_stem(&path))));
+        }
+        let ds = s.docs.get_mut(i).ok_or(EngineError::NoDocument)?;
+        refuse_dropping_images(ds, &path)?;
+        if !overwrite && ds.path.as_deref().is_some_and(|p| crate::file_access::same_file(p, &path)) {
+            refuse_overwriting_changes(ds, &path)?;
+        }
+        let mut snapshot = FileSnapshot::of(ds);
+        let rename_doc = ds.path.as_deref() != Some(path.as_str());
+        if rename_doc {
+            Arc::make_mut(&mut snapshot.doc).name = file_stem(&path);
+        }
+        let live = figcraft_format::collect_live_images(&snapshot.doc, &snapshot.versions, &snapshot.branches);
+        let extra_stores = ds.pin_lazy_images_before_replace(&path, &live)?;
+        Ok(Some(Self { snapshot, path, rename_doc, extra_stores }))
+    }
+
+    /// Render the thumbnail and stream the `.figcraft` archive atomically to disk (safe on a
+    /// background worker thread).
+    pub fn write(self) -> Result<CompletedNativeSave> {
+        let (doc_to_save, thumb) = self.snapshot.prepared(Some(&self.path));
+        let written = crate::file_access::save_native_file(
+            &self.path,
+            &doc_to_save,
+            thumb.as_deref(),
+            &self.snapshot.versions,
+            &self.snapshot.branches,
+            &self.extra_stores,
+        )?;
+        let bytes = usize::try_from(written).unwrap_or(usize::MAX);
+        Ok(CompletedNativeSave { snapshot: self.snapshot, path: self.path, rename_doc: self.rename_doc, bytes })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CompletedNativeSave {
+    /// Update the tab's saved state on the UI thread without clobbering edits made while the
+    /// background write was in flight.
+    pub fn commit(mut self, s: &mut Session) -> Value {
+        if let Some(ds) = self.snapshot.tab(s) {
+            if self.rename_doc {
+                Arc::make_mut(&mut ds.doc).name = file_stem(&self.path);
+                ds.path = Some(self.path.clone());
+                self.snapshot.path = Some(self.path.clone());
+            }
+            ds.note_on_disk();
+        }
+        let _ = self.snapshot.saved_as_of(s);
+        remember(s, &self.path);
+        json!({"path": self.path, "bytes": self.bytes})
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+}
+
 /// Save to an explicit or current native path, retaining the explicit overwrite opt-in and
 /// requesting Save as when no usable native path exists.
 pub(super) fn save(s: &mut Session, p: &Value) -> Result<Value> {
