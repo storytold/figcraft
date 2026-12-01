@@ -40,6 +40,28 @@ fn the_gap_rows_button_opens_the_layout_settings_and_toggles_them_shut() {
 }
 
 #[test]
+fn the_layout_settings_close_when_the_selection_changes_without_a_press() {
+    let (mut h, _) = Harness::new();
+    let mut frame = |x: i32| {
+        let f = id(h.app.session.execute("frame.create", &json!({"x": x, "y": 0, "width": 100, "height": 100})).unwrap());
+        h.app.session.execute("layout.add", &json!({"ids": [f]})).unwrap();
+        f
+    };
+    let (a, b) = (frame(0), frame(300));
+    h.app.session.execute("select.set", &json!({"ids": [a]})).unwrap();
+    h.frames(3);
+    let btn = h.app.ui.layout_settings_button.expect("the gap row shows its settings button");
+    h.click(btn.center());
+    h.frames(2);
+    assert!(h.app.ui.layout_settings.is_some());
+    // Another auto layout frame selected by a command (a key, the automation interface): the
+    // popover must not go on to edit it.
+    h.app.session.execute("select.set", &json!({"ids": [b]})).unwrap();
+    h.frames(2);
+    assert!(h.app.ui.layout_settings.is_none(), "a new selection closes the settings opened for the old one");
+}
+
+#[test]
 fn an_instances_layout_settings_open_with_the_baselines_still_settable() {
     let (mut h, _) = Harness::new();
     let f = id(h.app.session.execute("frame.create", &json!({"x": 0, "y": 0, "width": 120, "height": 40})).unwrap());

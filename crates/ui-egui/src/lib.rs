@@ -684,7 +684,7 @@ pub struct UiState {
     pub prop_edit: Option<component_panel::PropEdit>,
     /// The auto layout section's settings popover (strokes, stacking, baselines), the gap row's
     /// button that toggles it (its rect as drawn this frame) and the top it opened at.
-    pub layout_settings: Option<popover::Popover>,
+    pub layout_settings: Option<layout_panel::Settings>,
     pub layout_settings_button: Option<egui::Rect>,
     pub layout_settings_anchor: Option<f32>,
     /// The style picker shows colour styles as a grid of swatches.

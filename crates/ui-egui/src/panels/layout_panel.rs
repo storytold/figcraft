@@ -418,6 +418,14 @@ fn alignment(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], l: &AutoLayout) {
     });
 }
 
+/// The open settings popover and what it edits: the document and the selection it was opened for.
+/// Another selection or file in front closes it, so its rows never edit layers it was not opened on.
+pub struct Settings {
+    pub pop: crate::popover::Popover,
+    doc: u64,
+    ids: Vec<NodeId>,
+}
+
 /// The layout settings' dots button: toggles the popover. It stays enabled inside an instance —
 /// the text baselines are the instance's own to set (the strokes and stacking rows inside the
 /// popover are the ones that go disabled).
@@ -435,7 +443,8 @@ fn settings_toggle(app: &mut FigApp, ui: &mut Ui) {
             None => {
                 app.ui.layout_settings_anchor = Some(more.rect.min.y);
                 crate::colorpicker::close(app);
-                Some(crate::popover::Popover::new("layout_settings", tr("Auto layout")).pad(12.0))
+                let pop = crate::popover::Popover::new("layout_settings", tr("Auto layout")).pad(12.0);
+                app.session.ds().ok().map(|d| d.uid).map(|doc| Settings { pop, doc, ids: app.session.selection() })
             }
         };
     }
@@ -615,12 +624,15 @@ fn settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], l: &AutoLayout, in_in
 }
 
 /// The settings popover, drawn once a frame while it is open. It closes on its X, Escape and a
-/// press outside (the gap row's button held out, so that button toggles it), and with the
-/// selection's auto layout.
+/// press outside (the gap row's button held out, so that button toggles it), with the selection's
+/// auto layout, and when the selection or the file in front is no longer the one it opened for.
 pub fn show(app: &mut FigApp, ctx: &egui::Context) {
-    let Some(mut pop) = app.ui.layout_settings.take() else { return };
+    let Some(mut s) = app.ui.layout_settings.take() else { return };
+    let Ok((uid, doc)) = app.session.ds().map(|d| (d.uid, d.doc.clone())) else { return };
     let ids = app.session.selection();
-    let Ok(doc) = app.session.ds().map(|d| d.doc.clone()) else { return };
+    if uid != s.doc || ids != s.ids {
+        return;
+    }
     let Some(Some(l)) = common(&doc, &ids, |n| n.layout.clone()) else { return };
     // The same test the section uses: an instance (or a layer in one) has its layout from the
     // main component — the popover stays, with its strokes and stacking rows disabled.
@@ -630,8 +642,8 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     let open = crate::colorpicker::beside_design_panel(app, screen, top);
     let holds: Vec<Rect> = app.ui.layout_settings_button.into_iter().collect();
     let hold = crate::popover::Hold { rects: &holds, escape: false };
-    if !pop.show(ctx, open, hold, |ui| settings(app, ui, &ids, &l, in_instance)) {
-        app.ui.layout_settings = Some(pop);
+    if !s.pop.show(ctx, open, hold, |ui| settings(app, ui, &ids, &l, in_instance)) {
+        app.ui.layout_settings = Some(s);
     }
 }
 

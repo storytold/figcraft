@@ -39,7 +39,7 @@ fn after_scrolling_the_button_still_toggles_and_the_popover_s_clicks_land() {
     assert!(h.app.ui.layout_settings.is_some(), "the button opens it again");
     // A click inside the popover keeps it open.
     let pop = h.app.ui.layout_settings.as_ref().expect("open");
-    let inside = pop.rect.center();
+    let inside = pop.pop.rect.center();
     h.click(inside);
     h.frames(2);
     assert!(h.app.ui.layout_settings.is_some(), "a click inside keeps it open");
