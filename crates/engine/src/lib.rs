@@ -240,6 +240,8 @@ mod board_grid_tests;
 #[cfg(test)]
 mod board_ink_lasso_tests;
 #[cfg(test)]
+mod board_ink_pens_tests;
+#[cfg(test)]
 mod board_link_tests;
 #[cfg(test)]
 mod board_mindmap_down_tests;
