@@ -479,7 +479,10 @@ fn uno(doc: &Document, colls: &[&Collection], warnings: &mut Vec<String>) -> Str
                     put(&mut themed[0], 0, Some(0), v, &l);
                     put(&mut themed[1], 1, Some(1), v, &d);
                 }
-                [Some(x), _] | [None, Some(x)] => put(&mut plain, 2, None, v, &x),
+                [Some(x), Some(_)] => put(&mut plain, 2, None, v, &x),
+                // Resolved in one theme only: the base dictionary would show it in the other too.
+                [Some(x), None] => put(&mut themed[0], 0, Some(0), v, &x),
+                [None, Some(x)] => put(&mut themed[1], 1, Some(1), v, &x),
                 [None, None] => {}
             }
         }
