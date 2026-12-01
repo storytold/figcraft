@@ -251,7 +251,10 @@ which other files use without anyone copying the library file around.
   newer version at once and then every 30 seconds (a few bytes when nothing changed) and shows
   **Library updates available**; accepting keeps instance overrides. While the server can't be
   reached, the last version fetched stays in use. The file keeps the link, token included:
-  sharing that file shares read access to the library.
+  sharing that file shares read access to the library. When the library file is on the server's
+  team list, its team-list link (`figcraft://join?…&team=1`, from **Your online files**) can be
+  added instead: the app asks the server for the file's link each time, so the file keeps no
+  token, and the library is reached only while the file stays shared (#2434).
 - **Only libraries you chose are checked by themselves.** The app asks only about team libraries
   you added or checked on this computer (kept as hashes of their links in the preferences). A file
   someone sent you that names another one contacts nothing when you open it: **Assets ▸ Libraries**

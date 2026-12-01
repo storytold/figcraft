@@ -79,4 +79,6 @@ mod session_tests;
 #[cfg(test)]
 mod sessions_tests;
 #[cfg(test)]
+mod team_library_tests;
+#[cfg(test)]
 mod tls_tests;

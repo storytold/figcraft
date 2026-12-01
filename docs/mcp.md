@@ -1222,7 +1222,9 @@ most when it can't be reached).
   access; with the server's address and key (`ws://host:47900/?key=…`, or `key`) the document is
   kept there as a new file first and the result has its `file`, `edit` and `view` links. A view
   link is refused. The document itself doesn't change (nothing to undo).
-- `library.add {path: <share link>}` enables it (a view link is enough); then `library.place`,
+- `library.add {path: <share link>}` enables it (a view link is enough; the file's team-list link,
+  `figcraft://join?…&file=…&team=1`, works too: the server is asked for the file's link each time,
+  so the document keeps no token, #2434); then `library.place`,
   `library.applyStyle`, `library.bindVariable`… work as for library files. `library.list` and
   `library.updates` ask the server for a newer version first (`"server": true` in the listing);
   `library.acceptUpdates` takes it, overrides kept. The app's own background checks ask only about

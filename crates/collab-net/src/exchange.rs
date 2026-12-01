@@ -20,7 +20,7 @@ use figcraft_collab::message::{
 };
 use figcraft_engine::live::{Event, NetReply, NetRequest, Shared, Status};
 
-use crate::invite::{Endpoint, Invite};
+use crate::invite::{Endpoint, Invite, Lookup};
 use crate::requests::{self, Publish, REFUSED};
 
 /// One managing connection to a server: what opens it, then requests answered in order.
@@ -44,6 +44,8 @@ pub(crate) struct Answers {
     /// The answer on a library or plugin directory connection.
     pub(crate) library: Option<LibraryReply>,
     pub(crate) plugins: Option<PluginReply>,
+    /// The server's answer about a file of its team list: the file and its link's token.
+    pub(crate) team: Option<(String, String)>,
 }
 
 /// What follows an exchange's answers (or why it failed).
@@ -79,6 +81,11 @@ impl Exchange {
     pub(crate) fn library(invite: Invite, req: LibraryReq) -> Self {
         let open = OpenLibrary { protocol: PROTOCOL, file: invite.file, token: invite.token, client_version: message::client_version() };
         Self::opened(invite.server, ClientMsg::OpenLibrary(open), VecDeque::from([ClientMsg::Library(req)]))
+    }
+
+    /// Ask the server of `invite` for the link of its file on the server's team list.
+    pub(crate) fn team(invite: &Invite) -> Self {
+        Self::opened(invite.server.clone(), crate::join::ask(invite, &Lookup::Team), VecDeque::new())
     }
 
     /// Ask the plugin directory of `server` one thing, with its `key` (empty: only browsing).
@@ -135,6 +142,10 @@ impl Exchange {
                 LibraryReply::Ready { .. } => self.ready = true,
                 other => return Err(format!("the server answered {other:?} instead of opening the library")),
             },
+            ServerMsg::Resolved { file, token } if !self.ready && matches!(self.open, ClientMsg::ResolveTeam(_)) => {
+                self.ready = true;
+                self.answers.team = Some((file, token));
+            }
             ServerMsg::Plugins(r) if self.asked => self.answers.plugins = Some(*r),
             ServerMsg::Plugins(r) if !self.ready => match *r {
                 PluginReply::Ready { .. } => self.ready = true,
@@ -249,6 +260,29 @@ fn library_reply(answers: Result<Answers, String>) -> Result<LibraryReply, Strin
     answers.and_then(|a| a.library.ok_or_else(|| "the server didn't answer".to_string()))
 }
 
+/// What [`ask_library`] hands the answer to.
+type LibraryThen = Box<dyn FnOnce(Result<LibraryReply, String>) -> Next>;
+
+/// Ask the library of the file behind `link` one thing (a file of a server's team list: its link
+/// first, on a connection of its own, as `manage::library` does); `then` gets the answer.
+fn ask_library(link: &str, req: LibraryReq, then: LibraryThen) -> Next {
+    let ask = |invite, req, then: LibraryThen| Next::Ask(Box::new(Exchange::library(invite, req)), Box::new(move |a| then(library_reply(a))));
+    match Invite::parse_library(link) {
+        Err(e) => then(Err(e)),
+        Ok((invite, false)) => ask(invite, req, then),
+        Ok((invite, true)) => Next::Ask(
+            Box::new(Exchange::team(&invite)),
+            Box::new(move |a| {
+                let team = a.and_then(|a| a.team.ok_or_else(|| "the server didn't answer".to_string()));
+                match team.and_then(|(file, token)| invite.with_team_token(&file, token)) {
+                    Ok(invite) => ask(invite, req, then),
+                    Err(e) => then(Err(e)),
+                }
+            }),
+        ),
+    }
+}
+
 /// Ask about the team libraries `jobs` `(link, request)`, in order, each on a connection of its
 /// own. A fetch's answer goes to the UI as it comes, before the next connection, as the desktop's
 /// does, so a slow or silent server further on holds no library back; the others' answers are left
@@ -259,15 +293,14 @@ pub(crate) fn libraries(mut jobs: VecDeque<(String, LibraryReq)>, fetching: Arc<
         return Next::Done(Vec::new(), None);
     };
     let fetch = matches!(req, LibraryReq::Fetch { .. });
-    let invite = Invite::parse(&link);
-    let then = move |reply: Result<LibraryReply, String>| {
-        let rest = libraries(jobs, fetching);
-        if fetch { Next::Tell(vec![Event::Library { link, reply }], Box::new(rest)) } else { rest }
-    };
-    match invite {
-        Err(e) => then(Err(e)),
-        Ok(invite) => Next::Ask(Box::new(Exchange::library(invite, req)), Box::new(move |answers| then(library_reply(answers)))),
-    }
+    ask_library(
+        &link.clone(),
+        req,
+        Box::new(move |reply| {
+            let rest = libraries(jobs, fetching);
+            if fetch { Next::Tell(vec![Event::Library { link, reply }], Box::new(rest)) } else { rest }
+        }),
+    )
 }
 
 /// Background request `req` (answered as [`Event::Net`] with `job`), for the requests the
@@ -297,10 +330,7 @@ pub(crate) fn background(job: u64, req: NetRequest) -> Option<Next> {
                 share_links(Sharing { server, key, file, owner, revoke, create }, Box::new(move |r| answer(NetReply::Share(r))))
             }
         },
-        NetRequest::Library { link, req } => match Invite::parse(&link) {
-            Err(e) => answer(NetReply::Library(Err(e))),
-            Ok(invite) => Next::Ask(Box::new(Exchange::library(invite, req)), Box::new(move |a| answer(NetReply::Library(library_reply(a))))),
-        },
+        NetRequest::Library { link, req } => ask_library(&link, req, Box::new(move |r| answer(NetReply::Library(r)))),
         NetRequest::Plugins { server, req } => match Endpoint::parse(&server) {
             Err(e) => answer(NetReply::Plugins(Err(e))),
             Ok((server, query)) => {

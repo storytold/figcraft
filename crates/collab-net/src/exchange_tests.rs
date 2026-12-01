@@ -21,8 +21,8 @@ use crate::invite::{Endpoint, Invite};
 use crate::join::GuestConfig;
 use crate::requests::Publish;
 
-const FILE: &str = "0123456789abcdef";
-const TOKEN: &str = "AbCdEfGhIjKlMnOpQrStUv";
+pub(crate) const FILE: &str = "0123456789abcdef";
+pub(crate) const TOKEN: &str = "AbCdEfGhIjKlMnOpQrStUv";
 const SERVER: &str = "ws://127.0.0.1:47910/";
 
 /// A socket that records what the driver does.
@@ -305,7 +305,7 @@ fn sharing_that_fails_still_joins_the_file() {
 }
 
 /// Run background request `req` to its answer against `answers` (one per message the driver sends).
-fn background(req: NetRequest, answers: &[ServerMsg]) -> (NetReply, Vec<ClientMsg>) {
+pub(crate) fn background(req: NetRequest, answers: &[ServerMsg]) -> (NetReply, Vec<ClientMsg>) {
     let t0 = Instant::now();
     let (mut d, inbox) = run(exchange::background(7, req).unwrap(), t0);
     let mut connections = 0;
@@ -350,7 +350,7 @@ fn background_requests_ask_about_hosting_and_sharing() {
     }
 }
 
-fn library(r: LibraryReply) -> ServerMsg {
+pub(crate) fn library(r: LibraryReply) -> ServerMsg {
     ServerMsg::Library(Box::new(r))
 }
 
