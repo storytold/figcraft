@@ -294,6 +294,34 @@ impl FigApp {
         });
     }
 
+    /// The navigation bar when it hides itself (`view.autoHideNavBar`): it comes out over the layers
+    /// panel (the canvas keeps its width) when the pointer reaches the window's edge in `room`, and
+    /// stays while the pointer is on it, the main menu it opened is open or one of its controls has
+    /// the keyboard. Pointer moves already draw frames, so this asks for none.
+    pub(super) fn nav_bar_peek(&mut self, ctx: &egui::Context, room: egui::Rect, mirrored: bool) {
+        /// How far in from the window's edge the pointer brings the bar out.
+        const EDGE: f32 = 4.0;
+        let at_edge = |w: f32| if mirrored { room.with_min_x(room.max.x - w) } else { room.with_max_x(room.min.x + w) };
+        let bar = at_edge(crate::layers::RAIL_WIDTH);
+        let (pointer, down) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.any_down()));
+        let over = |r: egui::Rect| pointer.is_some_and(|p| r.contains(p));
+        // A drag that reaches the edge (a layer row, a panel's edge) doesn't bring it out.
+        self.ui.nav_bar_out =
+            if self.ui.nav_bar_out { over(bar) || self.ui.main_menu || self.ui.nav_bar_focus } else { !down && over(at_edge(EDGE)) };
+        if !self.ui.nav_bar_out {
+            self.ui.nav_bar_focus = false;
+            return;
+        }
+        let t = theme::Tokens::get(ctx);
+        egui::Area::new(egui::Id::unique("nav_bar_peek")).order(egui::Order::Middle).fixed_pos(bar.min).show(ctx, |ui| {
+            ui.set_min_size(bar.size());
+            ui.set_max_size(bar.size());
+            ui.painter().rect(bar, 0.0, t.panel, egui::Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+            a11y::region(&mut self.ui.nav, ui, a11y::Region::Layers, egui::accesskit::Role::Navigation, i18n::tr("Sidebar"));
+            self.ui.nav_bar_focus = crate::layers::rail(self, ui);
+        });
+    }
+
     /// The way back from a minimized interface by mouse: a small Panels button at the top left of
     /// the canvas, where the navigation bar was (the shortcut works too).
     pub(super) fn expand_button(&mut self, ctx: &egui::Context, at: egui::Pos2) {

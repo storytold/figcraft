@@ -3,7 +3,7 @@
 //! imported connector runs as one drawn here, and takes the networks it hands over.
 
 use craft_fig::rest::{self, Geometry, RouteEnd, Routing, SavedRuns, Side};
-use figcraft_doc::geom::{Point, measure};
+use figcraft_doc::geom::{Affine, Point, measure};
 use figcraft_doc::{BoardShape, ConnectorPath, VectorNetwork};
 use serde_json::Value;
 
@@ -505,30 +505,47 @@ fn layer_origin(layer: &Value) -> Option<&str> {
     layer.get(craft_fig::rest::FIG_SOURCE_FIELD)?.get("origin")?.as_str()
 }
 
+/// The transform from layer `id`'s space to its page's, from the records' parent chain; `None`
+/// when the chain is broken, loops or doesn't reach a page.
+fn page_transform(records: &std::collections::HashMap<String, &Kv>, id: &str) -> Option<Affine> {
+    let mut to_page = Affine::IDENTITY;
+    let mut at = id.to_owned();
+    for _ in 0..records.len() {
+        let node = records.get(&at)?;
+        if node.get("type").and_then(Kv::str) == Some("CANVAS") {
+            return Some(to_page);
+        }
+        if let Some(t) = node.get("transform") {
+            let m = |k: &str| t.get(k).and_then(Kv::f64).filter(|v| v.is_finite());
+            to_page = Affine::new([m("m00")?, m("m10")?, m("m01")?, m("m11")?, m("m02")?, m("m12")?]) * to_page;
+        }
+        at = node.get("parentIndex")?.get("guid").and_then(origin)?;
+    }
+    None
+}
+
 /// A whiteboard file's connectors are native board connectors: the line the shared mapper drew
 /// stays, and the connector is attached to the layers it joins, so FigCraft routes it again when
-/// they move. Only a connector drawn as one line on the page itself is adapted: a free end's
-/// point is in its parent's space, the page's only there, and one with a label is a frame holding
-/// its line and label, which stays as it is.
+/// they move. A free end's point is in the connector's parent's space and becomes a page point;
+/// a labelled connector (a frame holding its line and label) becomes the line and a board label.
 /// Returns how many it attached.
 fn native_board_connectors(msg: &Kv, json: &mut Value) -> usize {
     let Some(changes) = msg.get("nodeChanges") else { return 0 };
-    let ty = |n: &Kv| n.get("type").and_then(Kv::str).map(str::to_owned);
-    let pages: std::collections::HashSet<String> =
-        changes.list().iter().filter(|n| ty(n).as_deref() == Some("CANVAS")).filter_map(|n| origin(n.get("guid")?)).collect();
+    let records: std::collections::HashMap<String, &Kv> = changes.list().iter().filter_map(|n| Some((origin(n.get("guid")?)?, n))).collect();
     let mut connectors = std::collections::HashMap::new();
     for node in changes.list() {
-        if ty(node).as_deref() != Some("CONNECTOR")
-            || node.get("parentIndex").and_then(|p| p.get("guid")).and_then(origin).is_none_or(|p| !pages.contains(&p))
-        {
+        if node.get("type").and_then(Kv::str) != Some("CONNECTOR") {
             continue;
         }
         let Some(id) = node.get("guid").and_then(origin) else { continue };
+        let parent = node.get("parentIndex").and_then(|p| p.get("guid")).and_then(origin);
+        let Some(to_page) = parent.and_then(|p| page_transform(&records, &p)) else { continue };
         let end = |key: &str| -> Option<Value> {
             let e = node.get(key)?;
             let Some(target) = e.get("endpointNodeID").and_then(origin) else {
                 let p = e.get("position")?;
-                return Some(serde_json::json!({"x": p.get("x").and_then(Kv::f64)?, "y": p.get("y").and_then(Kv::f64)?}));
+                let p = to_page * Point::new(p.get("x").and_then(Kv::f64)?, p.get("y").and_then(Kv::f64)?);
+                return Some(serde_json::json!({"x": p.x, "y": p.y}));
             };
             let magnet = e.get("magnet").and_then(Kv::str);
             let side = match magnet {
@@ -560,6 +577,18 @@ fn native_board_connectors(msg: &Kv, json: &mut Value) -> usize {
     if connectors.is_empty() {
         return 0;
     }
+    each_tree_layer(json, &mut |layer| {
+        let Some(children) = layer.get_mut("children").and_then(Value::as_array_mut) else { return };
+        let mut i = 0;
+        while i < children.len() {
+            let labelled = layer_origin(&children[i]).is_some_and(|o| connectors.contains_key(o));
+            if let Some([line, label]) = labelled.then(|| split_label(&children[i])).flatten() {
+                children.splice(i..=i, [line, label]);
+                i += 1;
+            }
+            i += 1;
+        }
+    });
     // The mapped layers' REST ids by origin: a connector's ends name the layers it joins by them.
     let mut ids = std::collections::HashMap::new();
     let mut attached = 0;
@@ -586,6 +615,93 @@ fn native_board_connectors(msg: &Kv, json: &mut Value) -> usize {
         attached += 1;
     });
     attached
+}
+
+/// A REST `relativeTransform` (`[[a, c, e], [b, d, f]]`) as an affine; `None` unless finite.
+fn rest_affine(rt: &Value) -> Option<Affine> {
+    let cell = |r: usize, c: usize| rt.get(r)?.get(c)?.as_f64().filter(|v| v.is_finite());
+    Some(Affine::new([cell(0, 0)?, cell(1, 0)?, cell(0, 1)?, cell(1, 1)?, cell(0, 2)?, cell(1, 2)?]))
+}
+
+/// `t` as a REST `relativeTransform`.
+fn rest_matrix(t: Affine) -> Value {
+    let [a, b, c, d, e, f] = t.as_coeffs();
+    serde_json::json!([[a, c, e], [b, d, f]])
+}
+
+/// A labelled connector the shared mapper drew as a frame holding its line (first), the label's
+/// background (if any) and its text, split into the line, in the frame's place and with its
+/// name, and a board label beside it that hugs the text on that background (the label's padding
+/// follows its font size, as the stand-in pill's does). `None` for anything else, or a label
+/// that is hidden or blank, which keeps the frame as it was.
+fn split_label(frame: &Value) -> Option<[Value; 2]> {
+    let id = frame.get("id")?.as_str()?;
+    let (line, rest) = frame.get("children")?.as_array()?.split_first()?;
+    let text = rest.iter().find(|c| c["type"] == "TEXT")?;
+    let background = rest.iter().find(|c| c["type"] == "RECTANGLE");
+    let shown = |v: &Value| v.get("visible").and_then(Value::as_bool) != Some(false);
+    let ok = frame["type"] == "FRAME"
+        && line["type"] == "VECTOR"
+        && line.get("id").and_then(Value::as_str).is_some_and(|l| l.strip_prefix(id).is_some_and(|l| l.starts_with(';')))
+        && rest.len() == 1 + usize::from(background.is_some())
+        && shown(text)
+        && text.get("characters").and_then(Value::as_str).is_some_and(|c| !c.trim().is_empty());
+    if !ok {
+        return None;
+    }
+    let frame_t = rest_affine(frame.get("relativeTransform")?)?;
+    let opacity = |v: &Value| v.get("opacity").and_then(Value::as_f64).unwrap_or(1.0);
+    let size = |v: &Value| Some((v.get("size")?.get("x")?.as_f64()?, v.get("size")?.get("y")?.as_f64()?));
+    let mut out_line = line.clone();
+    out_line["name"] = frame["name"].clone();
+    out_line["relativeTransform"] = rest_matrix(frame_t * rest_affine(line.get("relativeTransform")?)?);
+    out_line["opacity"] = serde_json::json!(opacity(frame) * opacity(line));
+    out_line["visible"] = serde_json::json!(shown(frame) && shown(line));
+    out_line[craft_fig::rest::FIG_SOURCE_FIELD] = frame[craft_fig::rest::FIG_SOURCE_FIELD].clone();
+
+    let font_size = text.get("style").and_then(|s| s.get("fontSize")).and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0);
+    let (pad_x, pad_y) = (font_size.unwrap_or(16.0) / 2.0, font_size.unwrap_or(16.0) / 4.0);
+    // The label sits where its background (or, without one, its text) was drawn.
+    let shown_background = background.filter(|b| shown(b));
+    let around = shown_background.unwrap_or(text);
+    let (around_w, around_h) = size(around)?;
+    let centre = frame_t * rest_affine(around.get("relativeTransform")?)? * Point::new(around_w / 2.0, around_h / 2.0);
+    let (w, h) = if shown_background.is_some() { (around_w, around_h) } else { (around_w + 2.0 * pad_x, around_h + 2.0 * pad_y) };
+    let mut label_text = text.clone();
+    label_text["relativeTransform"] = rest_matrix(Affine::translate((pad_x, pad_y)));
+    // Fitted inside its background until the label is laid out with the fonts at hand.
+    label_text["size"] = serde_json::json!({"x": (w - 2.0 * pad_x).max(1.0), "y": (h - 2.0 * pad_y).max(1.0)});
+    if let Some(style) = label_text.get_mut("style").and_then(Value::as_object_mut) {
+        style.insert("textAutoResize".into(), serde_json::json!("WIDTH_AND_HEIGHT"));
+        style.insert("textAlignHorizontal".into(), serde_json::json!("CENTER"));
+    }
+    let fills = shown_background.and_then(|b| b.get("fills").cloned()).unwrap_or_else(|| serde_json::json!([]));
+    let radius = background.and_then(|b| b.get("cornerRadius").cloned()).unwrap_or_else(|| serde_json::json!(4.0));
+    let label = serde_json::json!({
+        "id": format!("{id};boardLabel"),
+        "type": "FRAME",
+        "name": "Label",
+        "relativeTransform": rest_matrix(Affine::translate((centre.x - w / 2.0, centre.y - h / 2.0))),
+        "size": {"x": w, "y": h},
+        "opacity": opacity(frame),
+        "visible": shown(frame),
+        "fills": fills,
+        "strokes": [],
+        "cornerRadius": radius,
+        "clipsContent": false,
+        "layoutMode": "HORIZONTAL",
+        "primaryAxisAlignItems": "CENTER",
+        "counterAxisAlignItems": "CENTER",
+        "primaryAxisSizingMode": "AUTO",
+        "counterAxisSizingMode": "AUTO",
+        "paddingTop": pad_y,
+        "paddingRight": pad_x,
+        "paddingBottom": pad_y,
+        "paddingLeft": pad_x,
+        "children": [label_text],
+        "board": {"type": "label", "connector": out_line["id"].clone()}
+    });
+    Some([out_line, label])
 }
 
 /// Take `n` off the count of warning `what` (`what (×count)`, or `what` once), dropping it at none.

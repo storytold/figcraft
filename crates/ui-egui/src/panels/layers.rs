@@ -79,8 +79,9 @@ pub fn node_icon(doc: &Document, id: NodeId) -> Icon {
     }
 }
 
-/// The slim icon rail at the far left: main menu, File, Assets, Variables.
-pub fn rail(app: &mut FigApp, ui: &mut Ui) {
+/// The slim icon rail at the far left: main menu, File, Assets, Variables. Returns whether one of
+/// its controls has the keyboard.
+pub fn rail(app: &mut FigApp, ui: &mut Ui) -> bool {
     let t = Tokens::get(ui.ctx());
     let r = ui.max_rect();
     let mut y = r.min.y + 8.0;
@@ -91,6 +92,7 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) {
         ui.painter().rect_filled(lr, CornerRadius::same(6), t.hover);
     }
     icons::paint(ui.painter(), Rect::from_center_size(lr.center(), vec2(18.0, 18.0)), Icon::Logo, t.icon);
+    let mut focused = lresp.has_focus();
     if lresp.clicked() {
         app.ui.main_menu = !app.ui.main_menu;
     }
@@ -100,21 +102,22 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) {
     y += 44.0;
     ui.painter().line_segment([pos2(r.min.x + 18.0, y), pos2(r.max.x - 18.0, y)], Stroke::new(1.0, t.border));
     y += 12.0;
-    // The Agent sits with the file tabs on the desktop: it takes the whole panel while it is open.
-    #[cfg(not(target_arch = "wasm32"))]
-    let items = [
+    let mut items = vec![
         (Icon::Page, tr("File"), Some(LeftTab::File)),
         (Icon::Assets, tr("Assets"), Some(LeftTab::Assets)),
-        (Icon::Actions, tr("Agent"), Some(LeftTab::Agent)),
         (Icon::Styles, tr("Variables"), None),
     ];
-    #[cfg(target_arch = "wasm32")]
-    let items =
-        [(Icon::Page, tr("File"), Some(LeftTab::File)), (Icon::Assets, tr("Assets"), Some(LeftTab::Assets)), (Icon::Styles, tr("Variables"), None)];
+    // The Agent sits with the file tabs on the desktop: it takes the whole panel while it is open.
+    #[cfg(not(target_arch = "wasm32"))]
+    items.insert(2, (Icon::Comment, tr("Agent"), Some(LeftTab::Agent)));
+    if crate::dialogs::plugins_ui::any_docked(app) {
+        items.push((Icon::Actions, tr("Plugins"), Some(LeftTab::Plugins)));
+    }
     for (icon, label, tab) in items {
         let ir = Rect::from_center_size(pos2(r.center().x, y + 18.0), vec2(40.0, 36.0));
         let hit = Rect::from_min_max(pos2(r.min.x, y), pos2(r.max.x, y + 56.0));
         let resp = ui.interact(hit, ui.scope_id().with(("rail", label)), Sense::click()).tip(label);
+        focused |= resp.has_focus();
         let active = tab.is_some_and(|tb| tb == app.ui.left_tab && !app.ui.left_collapsed && !app.ui.versions.open);
         if tab.is_some() {
             a11y::tab(&resp, label, active);
@@ -149,6 +152,7 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) {
         }
         y += 68.0;
     }
+    focused
 }
 
 /// Draw the left panel: versions when open, otherwise the file/Assets header with in-place
@@ -172,8 +176,12 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
     let rtl = crate::widgets::rtl(ui);
     let align = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
     let fx = |x: f32| crate::widgets::flip_x(rtl, head, x);
-    if app.ui.left_tab == LeftTab::Assets {
-        ui.painter().text(pos2(fx(head.min.x + 16.0), head.min.y + 24.0), align, tr("Assets"), semibold(13.0), t.text);
+    if let Some(title) = match app.ui.left_tab {
+        LeftTab::Assets => Some(tr("Assets")),
+        LeftTab::Plugins => Some(tr("Plugins")),
+        LeftTab::File => None,
+    } {
+        ui.painter().text(pos2(fx(head.min.x + 16.0), head.min.y + 24.0), align, title, semibold(13.0), t.text);
     } else {
         let main_idx = figcraft_engine::branches::file_tab(&app.session);
         let on_branch = app.session.ds().ok().is_some_and(|d| d.branch_of.is_some());
@@ -218,6 +226,7 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
             layers(app, ui);
         }
         LeftTab::Assets => crate::assets_panel::show(app, ui),
+        LeftTab::Plugins => crate::dialogs::plugins_ui::docked(app, ui),
     }
 }
 

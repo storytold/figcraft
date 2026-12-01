@@ -70,6 +70,8 @@ pub static MENU: &[MenuItem] = &[
     m!("Edit", "Paste over selection", "edit.pasteOver"),
     m!("Edit", "Paste to replace", "edit.pasteReplace"),
     m!("Edit", "Duplicate", "edit.duplicate"),
+    // FigCraft's own (in `OWN`): a copy whose mains are instances of the originals.
+    m!("Edit", "Duplicate as instances", "edit.duplicateAsInstances"),
     m!("Edit", "Delete", "edit.delete"),
     m!("Edit", SEP, ""),
     m!("Edit", "Find and replace…", "edit.findReplace"),
@@ -109,6 +111,8 @@ pub static MENU: &[MenuItem] = &[
     m!("View", "Soft-proof sRGB", "view.proofSrgb"),
     m!("View", SEP, ""),
     m!("View/Panels", "Show/Hide UI", "view.toggleUi"),
+    // Not counted by `parity` (in `OWN`).
+    m!("View/Panels", "Auto-hide navigation bar", "view.autoHideNavBar"),
     // FigCraft's own: the window fills the screen (F11), for setups that hide the taskbar then.
     m!("View", "Full screen", "view.fullscreen"),
     m!("View/Panels", "Reset panel widths", "view.panelWidths"),
@@ -157,6 +161,7 @@ pub static MENU: &[MenuItem] = &[
     m!("Object", "Set as thumbnail", "object.setThumbnail"),
     // FigCraft's own (in `OWN`): the way into crop mode that the Design panel also offers.
     m!("Object", "Crop image", "image.crop"),
+    m!("Object", "Vectorize", "image.vectorize"),
     m!("Object", SEP, ""),
     m!("Object", "Bring to front", "arrange.front"),
     m!("Object", "Bring forward", "arrange.forward"),
@@ -301,8 +306,18 @@ pub fn items() -> impl Iterator<Item = &'static MenuItem> {
     MENU.iter().filter(|m| m.label != SEP)
 }
 
-/// Items of FigCraft's own that the parity count leaves out (as it does the `collab.` ones).
-const OWN: [&str; 6] = ["file.newFromTemplate", "file.newBoard", "help.gettingStarted", "text.missingFonts", "image.crop", "text.directionAuto"];
+/// Items the parity count leaves out (as it does the `collab.` ones): FigCraft's own, and the
+/// navigation bar's auto-hide, whose place in the reference menu isn't recorded here.
+const OWN: [&str; 8] = [
+    "edit.duplicateAsInstances",
+    "file.newFromTemplate",
+    "file.newBoard",
+    "help.gettingStarted",
+    "text.missingFonts",
+    "image.crop",
+    "text.directionAuto",
+    "view.autoHideNavBar",
+];
 
 /// Coverage: (implemented, total, missing ids). `extra` lists ids implemented by the UI layer.
 pub fn parity(extra: &[&str]) -> (usize, usize, Vec<&'static str>) {

@@ -202,34 +202,38 @@ fn superscript_native_or_synthesised_and_never_mixed() {
 
 #[test]
 fn title_case_across_runs() {
-    let Some(face) = inter() else { return };
+    if inter().is_none() {
+        return;
+    }
     let mut t = TextData::new("hello world");
     t.style.case = figcraft_doc::TextCase::Title;
     // "hel" bold, "lo world" regular: the word continues across the run boundary.
     t.restyle(0, 3, |s| s.font_style = "Bold".into());
     let l = layout(&t, None, None);
-    let gid_at = |i: usize| l.glyphs.iter().find(|g| g.char_start == i).map(|g| g.gid);
-    assert_eq!(gid_at(3), Some(face.glyph_for('l')), "mid-word char after a run boundary stays lower-case");
-    assert_eq!(gid_at(6), Some(face.glyph_for('W')));
+    assert!(drawn_as(&l, 3, 'l'), "mid-word char after a run boundary stays lower-case");
+    assert!(drawn_as(&l, 6, 'W'));
+}
+
+/// The glyph laid out for char `i` is `c` in its own face (an installed Inter of another version
+/// than the built-in one numbers its glyphs differently, and may draw only some styles).
+fn drawn_as(l: &TextLayout, i: usize, c: char) -> bool {
+    l.glyphs.iter().find(|g| g.char_start == i).is_some_and(|g| g.gid == g.face.glyph_for(c))
 }
 
 #[test]
 fn title_case_after_opening_apostrophe_on_canvas() {
-    let Some(face) = inter() else { return };
-    let glyph_chars = |s: &str, split: Option<usize>| {
-        let mut t = TextData::new(s);
-        t.style.case = figcraft_doc::TextCase::Title;
-        if let Some(n) = split {
-            t.restyle(0, n, |st| st.font_style = "Bold".into());
-        }
-        let l = layout(&t, None, None);
-        let chars: Vec<char> = s.chars().collect();
-        (0..chars.len()).map(|i| l.glyphs.iter().find(|g| g.char_start == i).map(|g| g.gid)).collect::<Vec<_>>()
-    };
+    if inter().is_none() {
+        return;
+    }
     let expect = |s: &str, want: &str| {
-        let got: Vec<Option<u32>> = want.chars().map(|c| Some(face.glyph_for(c))).collect();
         for split in [None, Some(1), Some(2)] {
-            assert_eq!(glyph_chars(s, split), got, "{s:?} split {split:?}");
+            let mut t = TextData::new(s);
+            t.style.case = figcraft_doc::TextCase::Title;
+            if let Some(n) = split {
+                t.restyle(0, n, |st| st.font_style = "Bold".into());
+            }
+            let l = layout(&t, None, None);
+            assert!(want.chars().enumerate().all(|(i, c)| drawn_as(&l, i, c)), "{s:?} split {split:?}");
         }
     };
     expect("'hello world'", "'Hello World'");

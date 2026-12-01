@@ -115,6 +115,7 @@ impl Session {
         }
         self.tool.tool = t;
         self.tool.gesture = Gesture::None;
+        self.tool.highlighter_preview = None;
         self.tool.pick_only = false;
         // The tool's cursor shows before the pointer moves.
         self.tool.overlay =
@@ -145,6 +146,7 @@ impl Session {
     /// as Escape does; the UI calls it when Dev Mode starts, where nothing may move.
     pub fn drop_gesture(&mut self) -> Result<()> {
         self.tool.gesture = Gesture::None;
+        self.tool.highlighter_preview = None;
         self.cancel_interaction()
     }
 
@@ -325,6 +327,9 @@ impl Session {
             crate::board::end_handle_at(&doc, &sel, ev.p(), ev.zoom).is_some() || crate::board::path_handle_at(&doc, &sel, ev.p(), ev.zoom).is_some();
         if tool == ToolId::Move && !self.tool.dev_mode && on_handle {
             cursor = Cursor::Grab;
+        }
+        if tool == ToolId::Move && !self.tool.dev_mode && crate::board_table::border_at(&doc, &sel, ev.p(), ev.zoom).is_some() {
+            cursor = Cursor::Resize(0.0);
         }
         self.tool.overlay.measure_box = measure_box;
         self.tool.overlay.cursor = cursor;

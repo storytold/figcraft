@@ -32,8 +32,8 @@ pub mod vector_regions;
 
 pub use board::*;
 pub use board_code::*;
-pub use board_mindmap::{MIND_GAP_X, MIND_GAP_Y, MIND_MAX_DEPTH, MIND_MAX_NODES, MindBox, mind_layout};
-pub use board_route::{END_GAP, MAX_RUNS, RouteEnd, attach_points, attached_sides, path_handles, reshaped, route_along, route_points};
+pub use board_mindmap::{MIND_GAP_X, MIND_GAP_Y, MIND_MAX_DEPTH, MIND_MAX_NODES, MindBox, mind_layout, mind_layout_down};
+pub use board_route::{END_GAP, MAX_RUNS, RouteEnd, attach_points, attached_sides, path_handles, reshaped, route_along, route_around, route_points};
 pub use colors::*;
 pub use comments::*;
 pub use design_review::{DesignPreset, DesignReview, GRID_MAX, GRID_MIN, MAX_BRAND_COLORS, MAX_DISABLED, MAX_RADII};
@@ -73,6 +73,17 @@ const MAX_RENDER_DEPTH: usize = 256;
 #[serde(transparent)]
 pub struct NodeId(pub u64);
 
+impl NodeId {
+    /// What a layer's link starts with: `figcraft://node/<id>`.
+    pub const LINK_PREFIX: &str = "figcraft://node/";
+
+    /// The layer's link, as Copy link to selection copies it: an agent given it can pass it
+    /// wherever a layer id goes, and read it as a resource.
+    pub fn link(self) -> String {
+        format!("{}{}", Self::LINK_PREFIX, self.0)
+    }
+}
+
 impl std::fmt::Display for NodeId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.0)
@@ -82,8 +93,9 @@ impl std::fmt::Display for NodeId {
 impl std::str::FromStr for NodeId {
     type Err = std::num::ParseIntError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        // Accept "12" and Figma-style "0:12".
+        // Accept "12", the "0:12" form other tools write and a layer's link ("figcraft://node/12").
         let t = s.trim();
+        let t = t.strip_prefix(Self::LINK_PREFIX).unwrap_or(t);
         let t = t.rsplit(':').next().unwrap_or(t);
         if t.starts_with('+') {
             // `u64::parse` accepts a leading '+'; ids are digits only.
@@ -1366,7 +1378,11 @@ mod blur_tests;
 #[cfg(test)]
 mod board_code_tests;
 #[cfg(test)]
+mod board_mindmap_down_tests;
+#[cfg(test)]
 mod board_mindmap_tests;
+#[cfg(test)]
+mod board_route_around_tests;
 #[cfg(test)]
 mod board_route_tests;
 #[cfg(test)]

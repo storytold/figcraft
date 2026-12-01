@@ -218,7 +218,7 @@ fn connector_mut<'a, 's>(message: &'a mut Kv<'s>, local_id: u64) -> Option<&'a m
     })
 }
 
-fn set_connector_field(message: &mut Kv<'_>, key: &'static str, value: Kv<'static>) {
+pub(super) fn set_connector_field(message: &mut Kv<'_>, key: &'static str, value: Kv<'static>) {
     let connector = connector_mut(message, 123).expect("synthetic connector");
     let Kv::Object(fields) = connector else { panic!("connector object") };
     if let Some((_, current)) = fields.iter_mut().find(|(name, _)| *name == key) {
@@ -276,7 +276,7 @@ fn a_routed_connector_keeps_its_own_empty_paints_and_dashes() {
     assert_eq!(connector["strokeWeight"], 4.0);
 }
 
-fn set_override_field(message: &mut Kv<'_>, field: &str, local_id: u64, key: &'static str, value: Kv<'static>) {
+pub(super) fn set_override_field(message: &mut Kv<'_>, field: &str, local_id: u64, key: &'static str, value: Kv<'static>) {
     let connector = connector_mut(message, 123).expect("synthetic connector");
     let section = field_mut(connector, field).expect("connector override section");
     let overrides = field_mut(section, "overrides").expect("override list");

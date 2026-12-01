@@ -474,9 +474,11 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 ### 12. Video fills; HEIC images
 - **Landed (2026-10-11):** animated GIF fills (the file kept as is, the first frame on the canvas
   and in exports, played in the presenter and the preview) and TIFF images.
+- **Landed (2026-11-24):** HEIC and HEIF images, upright, through craft-image-codecs' `heif`
+  feature (craft-heif over heic-rs, pure Rust); see [file-format-parity](file-format-parity.md).
 - **Missing:** Figma takes JPG, PNG, HEIC, WebP, GIF and TIFF images and MP4, MOV and WebM video
-  (help center, checked 2026-10-10). FigCraft decodes PNG, JPEG, WebP, GIF, TIFF and BMP; HEIC and
-  video need decoders that are C libraries (libheif, FFmpeg) or each platform's media framework.
+  (help center, checked 2026-10-10). FigCraft decodes all those images; video needs decoders that
+  are C libraries (FFmpeg) or each platform's media framework.
 - **Estimate:** 5–10 h (video playback in the presenter is most of it; it can reuse the GIF clock).
 
 ### 13. Vector tail: none left
@@ -703,6 +705,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-01 | minor | Gap 6, part of #2752: a plugin panel can dock in the left sidebar: `"placement": "sidebar"` in its spec shows it under a Plugins tab on the rail (there only while such a panel is open; a newly docked panel opens it), several plugins' panels stacked, each with a close button that ends its session, its fields as wide as the sidebar allows. `floating` stays the default; `plugin.ui` reports the placement. Letting a plugin enable the libraries it ships with is not done yet. Estimate unchanged. Tests: `placement_tests`, `docked_panel_tests` |
 | 2026-11-29 | minor | Gap 7: an edit inside a layer whose shadows are cast from its outline redraws the edited layer only (a frame after an edit close up 113 → 19 ms), and a layer whose only effect is such shadows, blended normally, draws without a layer of its own (#2734). Numbers unchanged |
 | 2026-11-28 | minor | Gap 1: connector labels without a saved snapshot get a stand-in background pill; table cells snap to their table's grid. Gap 3: a `.fig` fidelity and pixel-diff harness with a built-in round-trip corpus and a local real-file runner (not yet run on real files). Estimates unchanged |
 | 2026-11-28 | minor | Gap 24: code blocks from the toolbar's Text tools flyout and the `` ` `` key (`tool.codeBlock`), a language menu in the bar over a selected block, and handles on a block's left and right edges only (#2237, step 2); highlighting landed earlier the same day, so the line numbers and `.jam` import are what is missing. |

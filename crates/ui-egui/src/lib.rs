@@ -39,6 +39,7 @@ pub mod tabs;
 pub mod theme;
 pub mod toolbar;
 pub mod ui_scale;
+pub mod view_only;
 pub mod widgets;
 pub mod windows;
 
@@ -49,6 +50,10 @@ mod board_connect_tests;
 #[cfg(test)]
 mod board_line_tests;
 #[cfg(test)]
+mod board_mind_layout_ui_tests;
+#[cfg(test)]
+mod board_mind_outline_ui_tests;
+#[cfg(test)]
 mod board_picker_tests;
 #[cfg(test)]
 mod board_ui_tests;
@@ -56,6 +61,10 @@ mod board_ui_tests;
 mod chat_tests;
 #[cfg(test)]
 mod code_connect_panel_tests;
+#[cfg(test)]
+mod emoji_font_tests;
+#[cfg(test)]
+mod eraser_bar_tests;
 #[cfg(test)]
 mod theme_startup_tests;
 
@@ -83,6 +92,8 @@ mod canvas_hover_tests;
 mod canvas_image_rect_tests;
 #[cfg(test)]
 mod clipboard_fence_tests;
+#[cfg(test)]
+mod colorpicker_contrast_tests;
 #[cfg(test)]
 mod colorpicker_eyedropper_tests;
 #[cfg(test)]
@@ -120,6 +131,10 @@ mod devmode_tail_tests;
 #[cfg(test)]
 mod display_name_tests;
 #[cfg(test)]
+mod docked_panel_tests;
+#[cfg(test)]
+mod draw_mode_toolbar_tests;
+#[cfg(test)]
 mod drop_position_tests;
 #[cfg(test)]
 mod duplicate_paint_tests;
@@ -131,6 +146,8 @@ mod export_preview_tests;
 mod field_ellipsis_tests;
 #[cfg(test)]
 mod field_tests;
+#[cfg(test)]
+mod field_wheel_tests;
 #[cfg(test)]
 mod font_menu_regrow_tests;
 #[cfg(test)]
@@ -184,6 +201,8 @@ mod layers_wide_names_tests;
 #[cfg(test)]
 mod library_beacon_tests;
 #[cfg(test)]
+mod link_paste_tests;
+#[cfg(test)]
 mod live_chat_tests;
 #[cfg(test)]
 mod live_docs_tests;
@@ -191,6 +210,8 @@ mod live_docs_tests;
 mod live_join_tests;
 #[cfg(test)]
 mod live_joining_tests;
+#[cfg(test)]
+mod live_publish_to_tests;
 #[cfg(test)]
 mod live_server_tests;
 #[cfg(test)]
@@ -221,6 +242,8 @@ mod mirror_tests;
 mod missing_fonts_tests;
 #[cfg(test)]
 mod naming_tests;
+#[cfg(test)]
+mod nav_bar_tests;
 #[cfg(test)]
 mod online_tests;
 #[cfg(test)]
@@ -261,6 +284,8 @@ mod present_copy_link_tests;
 #[cfg(test)]
 mod present_links_tests;
 #[cfg(test)]
+mod present_options_tests;
+#[cfg(test)]
 mod present_tab_tests;
 #[cfg(test)]
 mod present_tests;
@@ -294,7 +319,11 @@ mod selection_colors_picker_tests;
 #[cfg(test)]
 mod selection_colors_tests;
 #[cfg(test)]
+mod server_files_tests;
+#[cfg(test)]
 mod shortcut_keys_tests;
+#[cfg(test)]
+mod shortcut_rebind_tests;
 #[cfg(test)]
 mod shortcuts_tests;
 #[cfg(test)]
@@ -352,6 +381,10 @@ mod vector_point_xy_tests;
 #[cfg(test)]
 mod vector_tail_ui_tests;
 #[cfg(test)]
+mod vectorize_menu_tests;
+#[cfg(test)]
+mod view_only_tests;
+#[cfg(test)]
 mod vote_history_ui_tests;
 #[cfg(test)]
 mod vote_voters_tests;
@@ -397,6 +430,7 @@ pub use panels::frame_presets;
 pub use panels::layers;
 pub use panels::layout_panel;
 pub use panels::list_drag;
+pub use panels::mind_outline;
 pub use panels::proto_editor;
 pub use panels::proto_panel;
 pub use panels::right;
@@ -534,6 +568,8 @@ pub struct UiState {
     /// The Keyboard shortcuts panel's tab and search text.
     pub shortcuts_tab: figcraft_engine::keymap::Group,
     pub shortcuts_query: String,
+    /// The command whose keys the panel is changing.
+    pub shortcut_rebind: Option<shortcuts_panel::Rebind>,
     /// An opacity digit just typed and when (a second one soon after makes an exact percentage).
     pub opacity_digit: Option<(u32, f64)>,
     pub home: bool,
@@ -555,6 +591,8 @@ pub struct UiState {
     pub present_view: present::PresentView,
     /// The prototype preview pane floating over the canvas, when open.
     pub preview: Option<present::Pane>,
+    /// The window only presents one file, with no editor ([`view_only`]).
+    pub view_only: Option<view_only::ViewOnly>,
     pub picker: Option<colorpicker::PickerTarget>,
     /// Crop mode (`image.crop`): the layer and the index of the image fill whose crop handles
     /// show on the canvas until Enter, Escape or a click outside the image.
@@ -597,6 +635,8 @@ pub struct UiState {
     pub tool_flyout: Option<&'static str>,
     /// On a board: the Design panel is shown (boards hide it until asked for).
     pub board_panel: bool,
+    /// The toolbar's Draw mode (the mode switcher's first): the drawing tools each get a button.
+    pub draw_mode: bool,
     pub last_error: Option<String>,
     /// Files dropped on the home screen or the canvas, opened once their card has been on screen
     /// ([`pending_open::pending_opens`]), and the frames it has been drawn.
@@ -642,6 +682,10 @@ pub struct UiState {
     /// The Rename layers dialog (several layers), while open.
     pub batch_rename: Option<dialogs::BatchRenameUi>,
     pub left_collapsed: bool,
+    /// The auto-hidden navigation bar shows over the layers panel (`view.autoHideNavBar`).
+    pub nav_bar_out: bool,
+    /// One of the shown navigation bar's controls has the keyboard: the bar stays out.
+    pub nav_bar_focus: bool,
     /// The side panel open in a narrow window (a phone), where only one shows at a time.
     pub mobile_panel: Option<MobilePanel>,
     /// The window was narrow (one side panel at a time) at the last frame.
@@ -695,6 +739,8 @@ pub struct UiState {
     pub plugins_manage: plugins_ui::PluginsWindow,
     /// A plugin command's parameters form, when open.
     pub plugin_form: Option<plugins_ui::PluginForm>,
+    /// The plugins whose docked panels were open last frame: a newly docked one shows its tab.
+    pub docked_plugins: Vec<String>,
     /// Live sessions: remote cursors as drawn, the Join dialog.
     pub live: live::LiveUi,
     /// Home ▸ Online.
@@ -750,6 +796,7 @@ impl Default for UiState {
             shortcuts_panel: false,
             shortcuts_tab: figcraft_engine::keymap::Group::Essential,
             shortcuts_query: String::new(),
+            shortcut_rebind: None,
             opacity_digit: None,
             home: false,
             home_view: home::Home::default(),
@@ -762,6 +809,7 @@ impl Default for UiState {
             present_next: 1,
             present_view: present::PresentView::default(),
             preview: None,
+            view_only: None,
             picker: None,
             crop: None,
             picker_popover: None,
@@ -781,6 +829,7 @@ impl Default for UiState {
             follow_system: false,
             tool_flyout: None,
             board_panel: false,
+            draw_mode: false,
             last_error: None,
             pending_opens: Vec::new(),
             pending_open_frames: 0,
@@ -808,6 +857,8 @@ impl Default for UiState {
             find: None,
             batch_rename: None,
             left_collapsed: false,
+            nav_bar_out: false,
+            nav_bar_focus: false,
             mobile_panel: None,
             narrow: false,
             mirrored: false,
@@ -831,6 +882,7 @@ impl Default for UiState {
             plugins_window: false,
             plugins_manage: plugins_ui::PluginsWindow::default(),
             plugin_form: None,
+            docked_plugins: Vec::new(),
             live: live::LiveUi::default(),
             online: online::OnlineUi::default(),
             confirm_close: false,

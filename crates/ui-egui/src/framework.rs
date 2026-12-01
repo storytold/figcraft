@@ -98,6 +98,13 @@ fn command_overrides() -> Arc<Overrides> {
         .clone()
 }
 
+/// The root values every frame starts from, made once: the runtime caches the theme it resolves for a root by its
+/// sizes' allocation, so a new `RootEnv` each frame resolved the whole theme again in every pass (#2778).
+fn base_root() -> RootEnv {
+    static ROOT: OnceLock<RootEnv> = OnceLock::new();
+    ROOT.get_or_init(RootEnv::new).clone()
+}
+
 /// The Alt+digit chords FigCraft's keymap binds (the panel keys, Alt+1 Layers and the rest). On Windows and Linux
 /// the runtime's Alt+numpad code entry takes every Alt+digit a canvas does not claim.
 fn alt_digit_claims() -> &'static [Chord] {
@@ -131,7 +138,7 @@ impl FigApp {
     fn frame_input(&mut self, _output: FrameOutput) -> FrameInput {
         let mode = if self.ui.dark { craft_theme::Mode::Dark } else { craft_theme::Mode::Light };
         let direction = if self.ui.mirrored { craft_i18n::Direction::Rtl } else { craft_i18n::Direction::Ltr };
-        let root = RootEnv::new().mode(mode).scale(Scale::new(self.ui.ui_scale.zoom)).direction(direction).ctrl_wheel_pinch(false);
+        let root = base_root().mode(mode).scale(Scale::new(self.ui.ui_scale.zoom)).direction(direction).ctrl_wheel_pinch(false);
         FrameInput::new(root).commands(CommandInput::new().overrides(command_overrides())).host(Arc::clone(&self.framework_host))
     }
 

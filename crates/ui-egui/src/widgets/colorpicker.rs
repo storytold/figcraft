@@ -572,7 +572,7 @@ fn alpha_slider(ui: &mut Ui, rect: Rect, color: Color) -> Option<(f32, bool)> {
 }
 
 /// The image files the picker offers.
-const IMAGE_FILES: [&str; 7] = ["png", "jpg", "jpeg", "webp", "gif", "tif", "tiff"];
+const IMAGE_FILES: [&str; 9] = ["png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "heic", "heif"];
 
 fn image_pending_id() -> Id {
     Id::unique("cp_image_pending")
@@ -1161,6 +1161,11 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             if done {
                 finish(app);
             }
+            if matches!(paint.kind, PaintKind::Solid { .. })
+                && let Some((id, at)) = contrast_layer(app, &target)
+            {
+                contrast_row(app, ui, id, at, &t);
+            }
         }
         // Colours used on this page.
         let doc_colors = page_colors(app, ui);
@@ -1241,6 +1246,73 @@ fn gamut_warning(ui: &mut Ui, t: &Tokens) {
     })
     .response
     .tip("sRGB screens and files can't show this Display P3 color: the canvas shows the nearest sRGB color, P3 exports keep it");
+}
+
+/// The layer (and character, for a text range) whose fill the picker edits, when it is one layer's
+/// own fill: what the contrast row compares with the colour behind it.
+fn contrast_layer(app: &FigApp, target: &PickerTarget) -> Option<(NodeId, Option<usize>)> {
+    match target {
+        PickerTarget::Paint { fills: true, ids, .. } if !region_backed(app, target) => match ids.as_slice() {
+            [id] => Some((*id, None)),
+            _ => None,
+        },
+        PickerTarget::TextRange { id, start, .. } => Some((*id, Some(*start))),
+        _ => None,
+    }
+}
+
+/// A ratio as the contrast row shows it: one decimal, rounded down ("4.4" for 4.48), no ".0".
+fn ratio_text(ratio: f32) -> String {
+    figcraft_engine::contrast::floor_to(ratio, 1).to_string()
+}
+
+/// The WCAG contrast of the edited fill against what is behind its layer, with a pass or fail mark
+/// (a check or a cross, not colour alone) for the level chosen beside it, kept in the preferences.
+fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, t: &Tokens) {
+    let contrast = app.session.doc().ok().and_then(|d| figcraft_engine::contrast::of_layer(d, id, at));
+    let aaa = app.session.prefs.contrast_aaa;
+    let level = if aaa { "AAA" } else { "AA" };
+    // What the row shows, its accessible name and description, and the pass or fail mark.
+    let (shown, name, why, mark) = match contrast {
+        Some(c) => {
+            let ratio = ratio_text(c.ratio);
+            let pass = c.passes(aaa);
+            let args: [(&str, &dyn std::fmt::Display); 2] = [("ratio", &ratio), ("level", &level)];
+            let name = if pass { trf("Contrast {ratio}:1, passes {level}", &args) } else { trf("Contrast {ratio}:1, fails {level}", &args) };
+            let needed = ratio_text(c.needed(aaa));
+            let why =
+                trf("{level} needs {needed}:1 against {backdrop}", &[("level", &level), ("needed", &needed), ("backdrop", &c.backdrop.to_css_hex())]);
+            let mark = if pass { (Icon::Check, t.icon) } else { (Icon::Close, t.danger) };
+            (trf("Contrast {ratio}:1", &[("ratio", &ratio)]), name, why, Some(mark))
+        }
+        None => {
+            let shown = tr("Contrast: no solid color behind").to_string();
+            let why = tr("The contrast can't be told when a gradient, image or blend mode is in this fill or behind the layer").to_string();
+            (shown.clone(), shown, why, None)
+        }
+    };
+    let mut chosen = None;
+    ui.horizontal(|ui| {
+        ui.add_space(16.0);
+        let color = if mark.is_some() { t.text } else { t.text_secondary };
+        let galley = ui.painter().layout_no_wrap(shown, regular(11.0), color);
+        let (r, resp) = ui.allocate_exact_size(vec2(galley.size().x + if mark.is_some() { 20.0 } else { 0.0 }, widgets::FIELD_H), Sense::hover());
+        ui.painter().galley(pos2(r.min.x, r.center().y - galley.size().y / 2.0), galley, color);
+        crate::a11y::status(&resp, &name, &why);
+        resp.tip(format!("{name}\n{why}"));
+        let Some((icon, tint)) = mark else { return };
+        icons::paint(ui.painter(), Rect::from_min_size(pos2(r.max.x - 14.0, r.center().y - 7.0), vec2(14.0, 14.0)), icon, tint);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(16.0);
+            ui.allocate_ui(vec2(72.0, widgets::FIELD_H), |ui| {
+                chosen = widgets::segmented_text(ui, &["AA", "AAA"], usize::from(aaa)).map(|i| i == 1);
+            });
+        });
+    });
+    if let Some(aaa) = chosen {
+        app.session.prefs.contrast_aaa = aaa;
+        app.services.save_prefs(&app.session.prefs);
+    }
 }
 
 /// Layers a pattern can tile: the file's components and the current page's top-level layers, but

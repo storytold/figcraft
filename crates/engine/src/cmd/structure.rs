@@ -189,6 +189,12 @@ pub(crate) fn wrap_boolean(s: &mut Session, p: &Value, cmd: &str, op: BoolOp) ->
 
 /// Wrap the selection in a new container at the topmost selected layer's place. Errors name `cmd`,
 /// the command that asked.
+/// Group `ids` under a group named `name`, in place of the topmost; the group's id.
+pub(crate) fn group(s: &mut Session, ids: &[NodeId], name: &str) -> Result<NodeId> {
+    let made = wrap(s, &json!({"ids": ids, "name": name}), "object.group", Wrap::Group)?;
+    id_of(&made["id"]).ok_or_else(|| bad("object.group", "no group made"))
+}
+
 fn wrap(s: &mut Session, p: &Value, cmd: &str, w: Wrap) -> Result<Value> {
     let ids = req_targets(cmd, s, p)?;
     let doc = s.doc_mut()?;
@@ -663,17 +669,48 @@ fn infer_layout(doc: &Document, frame: NodeId) -> AutoLayout {
     if boxes.is_empty() {
         return AutoLayout { padding: [10.0; 4], gap: 10.0, ..Default::default() };
     }
-    let span_x = boxes.iter().map(|b| b.x1).fold(f64::MIN, f64::max) - boxes.iter().map(|b| b.x0).fold(f64::MAX, f64::min);
-    let span_y = boxes.iter().map(|b| b.y1).fold(f64::MIN, f64::max) - boxes.iter().map(|b| b.y0).fold(f64::MAX, f64::min);
-    let vertical = span_y > span_x;
-    let mut sorted = boxes.clone();
-    sorted.sort_by(|a, b| if vertical { a.y0.total_cmp(&b.y0) } else { a.x0.total_cmp(&b.x0) });
+    // A column's layers, taken top to bottom, overlap across (in x) more than a row's, taken left
+    // to right, overlap in y. Only when that ties (no overlap either way) does the longer side win.
+    let (column, row) = (neighbour_overlap(&boxes, true), neighbour_overlap(&boxes, false));
+    let vertical = if column == row {
+        let span = |lo: fn(&Rect) -> f64, hi: fn(&Rect) -> f64| {
+            boxes.iter().map(hi).fold(f64::MIN, f64::max) - boxes.iter().map(lo).fold(f64::MAX, f64::min)
+        };
+        span(|b| b.y0, |b| b.y1) > span(|b| b.x0, |b| b.x1)
+    } else {
+        column > row
+    };
+    let sorted = sorted_along(&boxes, vertical);
     let gaps: Vec<f64> =
         sorted.windows(2).filter_map(|w| Some(if vertical { w.get(1)?.y0 - w.first()?.y1 } else { w.get(1)?.x0 - w.first()?.x1 })).collect();
     let gap = if gaps.is_empty() { 10.0 } else { (gaps.iter().sum::<f64>() / gaps.len() as f64).max(0.0).round() };
     let all = boxes.iter().copied().reduce(|a, b| a.union(b)).unwrap_or_default();
     let pad = [all.y0.max(0.0), (f.width - all.x1).max(0.0), (f.height - all.y1).max(0.0), all.x0.max(0.0)].map(f64::round);
     AutoLayout { mode: if vertical { LayoutMode::Vertical } else { LayoutMode::Horizontal }, gap, padding: pad, ..Default::default() }
+}
+
+/// The boxes by their leading edge along the axis (top for `vertical`, left otherwise), then by the
+/// other edge, so the layers' order in the tree never changes the result.
+fn sorted_along(boxes: &[Rect], vertical: bool) -> Vec<Rect> {
+    let mut sorted = boxes.to_vec();
+    let key = |r: &Rect| if vertical { (r.y0, r.x0) } else { (r.x0, r.y0) };
+    sorted.sort_by(|a, b| {
+        let (a, b) = (key(a), key(b));
+        a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
+    });
+    sorted
+}
+
+/// How much each box overlaps the next one across the axis, the boxes sorted along it: in x for
+/// `vertical` (sorted by top edge), in y otherwise.
+fn neighbour_overlap(boxes: &[Rect], vertical: bool) -> f64 {
+    sorted_along(boxes, vertical)
+        .windows(2)
+        .filter_map(|w| {
+            let (a, b) = (w.first()?, w.get(1)?);
+            Some(if vertical { a.x1.min(b.x1) - a.x0.max(b.x0) } else { a.y1.min(b.y1) - a.y0.max(b.y0) }.max(0.0))
+        })
+        .sum()
 }
 
 /// Sort unmasked spans by position along the layout axis. Masks stay at their original indices;
@@ -703,7 +740,7 @@ struct AddPlan {
     layout: AutoLayout,
     /// Width stays fixed (Figma fixes it in a vertical flow and with an Auto gap); otherwise it hugs.
     fixed_width: bool,
-    /// A converted frame in a vertical flow shrinks to its content plus padding.
+    /// In a vertical flow the frame is as wide as its widest layer plus padding.
     set_width: Option<f64>,
     /// A wrap of one layer: the frame grows by this much around the layer and stays put on the canvas.
     grow: f64,
@@ -751,12 +788,13 @@ fn add_layout(doc: &Document, frame: NodeId, new_wrap: bool, group: bool, dir: O
     let all = boxes.iter().copied().reduce(|a, b| a.union(b)).unwrap_or_default();
     let (left, top) = (all.x0.max(0.0).round(), all.y0.max(0.0).round());
     al.padding = if wrapped { [0.0; 4] } else { [top, left, top, left] };
-    let content_w = all.x1 - all.x0;
     if vertical {
         plan.fixed_width = true;
-        if !wrapped {
-            plan.set_width = Some(content_w + 2.0 * left);
-        }
+        // An inferred column lines up at the left, so the frame is as wide as its widest layer
+        // (not the selection, which a staggered column makes wider); a forced one keeps the width.
+        let across = if dir.is_some() { all.width() } else { boxes.iter().map(Rect::width).fold(0.0, f64::max) };
+        let (_, inset_right, _, inset_left) = figcraft_layout::insets(f, &al);
+        plan.set_width = Some(across + inset_left + inset_right);
     } else if al.mode == LayoutMode::Horizontal && boxes.len() == 2 {
         let narrower = boxes.iter().map(Rect::width).fold(f64::MAX, f64::min);
         let gap = gaps.first().copied().unwrap_or(0.0);

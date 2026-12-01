@@ -55,3 +55,5 @@ craft-update = { workspace = true }
 # The in-app agent: HTTP providers and a worker thread, so desktop only (the browser build shows
 # the panel's setup card through the stub in `panels/layers.rs`).
 figcraft-agent = { workspace = true }
+# Colour emoji (COLR, sbix, CBDT) in the UI from the system's emoji face; the web build has none.
+craft-ui = { workspace = true, features = ["color_fonts"] }

@@ -56,6 +56,8 @@ with severities; design.fix repairs the fixable ones as one undo step; design.ru
 presets; design.configure {preset, grid, radii, brand, disabled} sets the file's design system, and \
 design.assert {failOn, minScore} is a read-only CI gate. \
 Resources: figcraft://document, figcraft://node/{id}, figcraft://command/{id}, figcraft://comments. \
+A layer link the user copied (Copy link to selection, Cmd/Ctrl+L: figcraft://node/{id}) works wherever a layer id \
+goes, and as that layer's resource. \
 prompts/list has workflows, including fix_comments, design_review and implement_design (build the selected design in a codebase).";
 
 /// An MCP server bound to one backend.
@@ -245,7 +247,10 @@ impl Server {
         if r.allowed_servers().is_empty() {
             files
         } else {
-            format!("{files} Collaboration: may join only links on {}; other network requests are refused.", j["allowedServers"])
+            format!(
+                "{files} Collaboration: may only join links on {} and publish or share files there; other network requests are refused.",
+                j["allowedServers"]
+            )
         }
     }
 

@@ -43,6 +43,8 @@ pub(crate) mod slot_tests;
 #[cfg(test)]
 mod tests;
 mod text;
+#[cfg(test)]
+mod text_position_tests;
 mod variables;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -767,12 +769,17 @@ impl<'a> Ctx<'a> {
     }
 
     /// The `board` field (a FigCraft extension): what the object is on a board. A sticky or shape
-    /// is set at once, a connector (a vector) once every layer is in and its ends can be found;
-    /// anything else, or junk, is ignored with a warning.
+    /// is set at once, a connector (a vector) or a connector's label (a frame) once every layer is
+    /// in and what it names can be found; anything else, or junk, is ignored with a warning.
     fn board_item(&mut self, n: &mut Node, b: &'a Value) {
         // A sticky or shape is a frame holding its layers: on anything else it is ignored.
         let frame = n.kind.is_frame_like();
-        if text(b, "type") == Some("connector") && matches!(n.kind, NodeKind::Vector { .. }) {
+        let pending = match text(b, "type") {
+            Some("connector") => matches!(n.kind, NodeKind::Vector { .. }),
+            Some("label") => frame,
+            _ => false,
+        };
+        if pending {
             self.pending_boards.push((n.id, b));
             return;
         }
@@ -797,8 +804,12 @@ impl<'a> Ctx<'a> {
     /// A connector's `from` and `to` are each `{node: <REST id>, side?, at?: [x, y]}` (`at`: where
     /// on the layer, as fractions of its box) or a page point `{x, y}`; `routing` is straight,
     /// elbow or curved. One whose ends don't resolve is ignored with a warning (it stays a vector).
+    /// A label's `connector` is the REST id of a connector beside it; labels resolve after every
+    /// connector, and one whose connector isn't one is ignored with a warning.
     fn resolve_boards(&mut self) {
-        for (id, b) in std::mem::take(&mut self.pending_boards) {
+        let (labels, connectors): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.pending_boards).into_iter().partition(|(_, b)| text(b, "type") == Some("label"));
+        for (id, b) in connectors {
             let end = |e: &Value| -> Option<figcraft_doc::End> {
                 let Some(rest_id) = text(e, "node") else {
                     let (x, y) = (num(e, "x")?, num(e, "y")?);
@@ -815,14 +826,26 @@ impl<'a> Ctx<'a> {
             };
             let ends = b.get("from").and_then(end).zip(b.get("to").and_then(end));
             let routing = text(b, "routing").and_then(figcraft_doc::Routing::from_id).unwrap_or_default();
-            match (ends, self.doc.node_mut(id)) {
-                (Some((from, to)), Some(n)) => {
-                    n.board = Some(figcraft_doc::BoardItem::Connector(figcraft_doc::Connector { from, to, routing, path: None, branch: false }));
-                }
-                (_, n) => {
-                    let name = n.map(|n| n.name.clone()).unwrap_or_default();
-                    self.warn(format!("unknown board item on {name} was ignored"));
-                }
+            let item =
+                ends.map(|(from, to)| figcraft_doc::BoardItem::Connector(figcraft_doc::Connector { from, to, routing, path: None, branch: false }));
+            self.set_board(id, item);
+        }
+        for (id, b) in labels {
+            let connector = text(b, "connector").and_then(|c| self.ids.get(c)).copied().filter(|c| {
+                let (c, label) = (self.doc.node(*c), self.doc.node(id));
+                c.is_some_and(|c| matches!(c.board, Some(figcraft_doc::BoardItem::Connector(_))) && c.parent == label.and_then(|l| l.parent))
+            });
+            self.set_board(id, connector.map(|connector| figcraft_doc::BoardItem::Label { connector }));
+        }
+    }
+
+    /// Make layer `id` board item `item`; `None` (it didn't resolve) leaves it a plain layer, with a warning.
+    fn set_board(&mut self, id: NodeId, item: Option<figcraft_doc::BoardItem>) {
+        match (item, self.doc.node_mut(id)) {
+            (Some(item), Some(n)) => n.board = Some(item),
+            (_, n) => {
+                let name = n.map(|n| n.name.clone()).unwrap_or_default();
+                self.warn(format!("unknown board item on {name} was ignored"));
             }
         }
     }

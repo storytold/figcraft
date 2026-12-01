@@ -43,6 +43,7 @@ craft-font-catalog = { workspace = true }
 
 [dev-dependencies]
 zip = { workspace = true }
+craft-heif = { workspace = true, features = ["test-support"] }
 wat = { workspace = true }
 image = { workspace = true }
 # Writes the DNG files the camera raw tests open.

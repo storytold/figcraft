@@ -296,7 +296,8 @@ pub fn on_dark<R>(ui: &mut egui::Ui, f: impl FnOnce(&mut egui::Ui) -> R) -> R {
 /// otherwise egui's defaults. With
 /// `system`, also system faces for scripts those lack (Hebrew, joined Arabic, Ethiopic, the Indic
 /// scripts and the others [`crate::bidi::script_fallbacks`] names) so names in them show,
-/// and faces for the CJK scripts in `cjk` ([`crate::cjk`]).
+/// and faces for the CJK scripts in `cjk` ([`crate::cjk`]), and the colour emoji face with its
+/// [`crate::cjk::EMOJI`] bit, ahead of egui's monochrome emoji.
 ///
 /// The craft-fonts set embeds Noto Sans Arabic and Noto Sans Hebrew; with `system` off those
 /// built-in faces are the whole RTL fallback, so tests and releases do not depend on installed fonts.
@@ -360,20 +361,38 @@ pub fn install_fonts(ctx: &Context, system: bool, cjk: u8) {
         let mut taken = Vec::new();
         extra.extend(crate::bidi::script_fallbacks(&embedded, &mut taken));
         extra.extend(key_symbol_fallbacks(&embedded, &mut taken));
-        extra.extend(crate::cjk::faces(cjk, lang, &embedded).iter().map(|f| (format!("system-{}-{}", f.family, f.style), font_data(f))));
+        extra.extend(crate::cjk::faces(cjk, lang, &embedded).iter().map(|f| system_font(f)));
     }
     extra.extend(craft(true));
-    for (key, data) in extra {
+    let emoji = (system && cjk & crate::cjk::EMOJI != 0).then(color_emoji).flatten();
+    let emoji_key = emoji.as_ref().map(|(key, _)| key.clone());
+    for (key, data) in emoji.into_iter().chain(extra) {
         fonts.font_data.insert(key.clone(), Arc::new(data));
         for fam in [FontFamily::Proportional, FontFamily::Name("semibold".into())] {
             if let Some(list) = fonts.families.get_mut(&fam) {
-                list.push(key.clone());
+                // Colour emoji ahead of egui's monochrome ones; the other faces after everything.
+                let at = emoji_key.as_ref().filter(|k| **k == key).and_then(|_| list.iter().position(|n| n == "NotoEmoji-Regular"));
+                list.insert(at.unwrap_or(list.len()), key.clone());
             }
         }
     }
     // Through the runtime's font loader: it records what framework text reads of the definitions
     // (the semibold family FigCraft defines above), and a pass that installs them is laid out again.
     craft_ui::fonts::load(ctx, fonts);
+}
+
+/// The system's colour emoji face. Desktop only: the web build draws no colour glyphs, and Noto
+/// Color Emoji has no outlines to fall back on.
+fn color_emoji() -> Option<(String, FontData)> {
+    if cfg!(target_arch = "wasm32") {
+        return None;
+    }
+    figcraft_text::face_with_char('\u{1F600}', &figcraft_text::EMOJI_FAMILIES).map(|f| system_font(&f))
+}
+
+/// A system face's egui font name and data.
+fn system_font(face: &figcraft_text::Face) -> (String, FontData) {
+    (format!("system-{}-{}", face.family, face.style), font_data(face))
 }
 
 /// The glyphs macOS shortcuts are written with ([`figcraft_engine::keymap::display`]).
@@ -402,7 +421,7 @@ pub(crate) fn system_fallbacks(
             continue;
         }
         let Some(face) = figcraft_text::face_with_char(c, families) else { continue };
-        out.push((format!("system-{}-{}", face.family, face.style), font_data(&face)));
+        out.push(system_font(&face));
         taken.push(face);
     }
     out

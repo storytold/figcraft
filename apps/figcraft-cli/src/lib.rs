@@ -251,7 +251,7 @@ fn attach_token(addr: &str, app: &craft_control::auth::App) -> Option<String> {
 
 /// The roots a headless MCP session is confined to: both kinds are required, and the servers in
 /// `allowed_servers` (ws:// or wss:// addresses without a query or key) are the only ones
-/// `collab.join` may reach.
+/// `collab.join`, `collab.publish` and `collab.share` may reach.
 fn mcp_roots(roots: &RootArgs, allowed_servers: &[String]) -> CliResult<figcraft_engine::file_access::Roots> {
     if roots.automation_read_root.is_empty() || roots.automation_write_root.is_empty() {
         return Err(CliError::Usage("headless mcp requires both --automation-read-root and --automation-write-root".into()));
@@ -403,6 +403,29 @@ mod mcp_roots_tests {
         assert_eq!(live.read_roots, [std::path::PathBuf::from("in")]);
         assert_eq!(live.write_roots, [std::path::PathBuf::from("out"), std::path::PathBuf::from("more")], "every write root is kept");
         assert!(matches!(mcp_plan(&args(None, false, &[], &[]), &on), Ok(McpPlan::Live(_))));
+    }
+
+    // #2783: every client configuration docs/mcp.md shows starts without the launcher's switch;
+    // a placeholder folder that doesn't exist may fail, a missing flag may not.
+    #[test]
+    fn documented_client_configurations_start_without_the_launcher() {
+        let docs = include_str!("../../../docs/mcp.md");
+        let configs: Vec<Vec<String>> = docs
+            .split("\"args\": ")
+            .skip(1)
+            .map(|rest| serde_json::Deserializer::from_str(rest).into_iter::<Vec<String>>().next().unwrap().unwrap())
+            .chain(
+                docs.lines()
+                    .filter_map(|l| l.split_once("figcraft-cli mcp").filter(|_| l.starts_with("claude mcp add")))
+                    .map(|(_, rest)| std::iter::once("mcp").chain(rest.split_whitespace()).map(str::to_string).collect()),
+            )
+            .collect();
+        assert!(configs.len() >= 5, "{configs:?}");
+        for args in configs {
+            let argv = std::iter::once("figcraft-cli".to_string()).chain(args.iter().cloned()).map(Into::into).collect();
+            let Ok(crate::args::Cli { command: crate::args::Command::Mcp(a), .. }) = crate::args::parse(argv) else { panic!("{args:?}") };
+            assert!(!matches!(mcp_plan(&a, &|| false), Err(CliError::Usage(_))), "{args:?}");
+        }
     }
 
     fn token_folder() -> Option<std::path::PathBuf> {

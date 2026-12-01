@@ -125,7 +125,7 @@ pub(crate) fn decode_within(bytes: &[u8], target: ColorProfile, max_side: u32, m
     }
     let opts = craft_image_codecs::DecodeOptions {
         limits: craft_image_codecs::Limits::new(u32::MAX, u32::MAX, u64::MAX, max_bytes),
-        keep_orientation: true,
+        keep_orientation: figcraft_format::keeps_stored_orientation(bytes),
     };
     let img = craft_image_codecs::decode_with(bytes, &opts).ok()?;
     let source = crate::image_profile::Source::from_decoded(bytes, img.icc.as_deref());
@@ -555,10 +555,29 @@ pub fn animation_clock(doc: &Document, root: NodeId, t: f64) -> Option<(u64, f64
     clock
 }
 
-/// Image adjustments (approximations of exposure, contrast, saturation, temperature, tint,
+/// How sharply exposure's soft limit bends towards white.
+const EXPOSURE_KNEE: f64 = 3.5;
+
+/// `x` (0–1) through exposure's curve at `gain`: undone from the soft limit `u / (1 + u^k)^(1/k)`,
+/// scaled, and limited again, so white stays white and nothing clips.
+fn exposure_curve(x: f64, gain: f64) -> f64 {
+    let k = EXPOSURE_KNEE;
+    let y = x.clamp(0.0, 0.999_999);
+    let u = gain * y / (1.0 - y.powf(k)).powf(1.0 / k);
+    u / (1.0 + u.powf(k)).powf(1.0 / k)
+}
+
+/// Exposure `e` (-1–1) on an sRGB colour (0–1 channels), as the reference tool's renders measure
+/// it: each cube-rooted OKLab cone response (equal for grey, so grey stays grey) through
+/// [`exposure_curve`] at a gain of 2^(2e); brightened colours fade towards white.
+fn exposed(rgb: [f32; 3], e: f32) -> [f32; 3] {
+    let gain = 2f64.powf(f64::from(e.clamp(-1.0, 1.0)) * 2.0);
+    figcraft_color::srgb_from_oklab_cones(figcraft_color::oklab_cones(rgb).map(|c| exposure_curve(c, gain)))
+}
+
+/// Image adjustments (exposure, and approximations of contrast, saturation, temperature, tint,
 /// highlights and shadows) on a premultiplied pixmap.
 pub fn apply_filters(p: &mut Pixmap, f: &ImageFilters) {
-    let exposure = 2f32.powf(f.exposure.clamp(-1.0, 1.0) * 2.0);
     let contrast = 1.0 + f.contrast.clamp(-1.0, 1.0);
     let sat = 1.0 + f.saturation.clamp(-1.0, 1.0);
     let temp = f.temperature.clamp(-1.0, 1.0) * 0.15;
@@ -572,9 +591,9 @@ pub fn apply_filters(p: &mut Pixmap, f: &ImageFilters) {
         }
         let un = |i: usize| f32::from(px.get(i).copied().unwrap_or(0)) / 255.0 / a;
         let (mut r, mut g, mut b) = (un(0), un(1), un(2));
-        r *= exposure;
-        g *= exposure;
-        b *= exposure;
+        if f.exposure != 0.0 {
+            [r, g, b] = exposed([r, g, b], f.exposure);
+        }
         r = (r - 0.5) * contrast + 0.5;
         g = (g - 0.5) * contrast + 0.5;
         b = (b - 0.5) * contrast + 0.5;

@@ -903,7 +903,7 @@ impl<'a> Exporter<'a> {
                 _ => {
                     let decoded = craft_image_codecs::decode_with(
                         &data.bytes,
-                        &craft_image_codecs::DecodeOptions { keep_orientation: true, ..Default::default() },
+                        &craft_image_codecs::DecodeOptions { keep_orientation: crate::keeps_stored_orientation(&data.bytes), ..Default::default() },
                     )
                     .ok()?;
                     let rgba = decoded.converted(craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8);

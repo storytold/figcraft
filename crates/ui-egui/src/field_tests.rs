@@ -176,7 +176,7 @@ fn layout_add_button_requires_every_selected_container_to_have_no_layout() {
 }
 
 /// Rectangles A (10, 20, 40×30) and B (100, 50, 20×20); A is selected.
-fn setup() -> (Ui, NodeId, NodeId) {
+pub(crate) fn setup() -> (Ui, NodeId, NodeId) {
     let mut s = Session::new();
     let a = id(s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 40, "height": 30})).unwrap());
     let b = id(s.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 20, "height": 20})).unwrap());
@@ -228,7 +228,7 @@ fn paint_opacity_has_an_accessible_name() {
     assert_eq!(opacity_fields, 2, "both layer and fill opacity must have an accessible name");
 }
 
-fn geom(u: &Ui, n: NodeId) -> (f64, f64, f64, f64) {
+pub(crate) fn geom(u: &Ui, n: NodeId) -> (f64, f64, f64, f64) {
     let doc = u.app.session.doc().unwrap();
     let b = doc.world_bounds(n).unwrap();
     (b.x0, b.y0, b.width(), b.height())
@@ -245,7 +245,7 @@ fn key(u: &mut Ui, key: Key, modifiers: Modifiers) {
     u.frame(vec![]);
 }
 
-fn click(u: &mut Ui, p: Pos2) {
+pub(crate) fn click(u: &mut Ui, p: Pos2) {
     u.button(p, true);
     u.button(p, false);
     u.frame(vec![]);

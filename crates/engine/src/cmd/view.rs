@@ -68,6 +68,9 @@ pub(crate) fn apply_kept(prefs: &crate::Prefs, v: &mut ViewState) {
 /// Whether the View menu's toggle `id` is on (the menus show a check mark); `None` for a command
 /// that isn't one.
 pub fn checked(s: &Session, id: &str) -> Option<bool> {
+    if id == "view.autoHideNavBar" {
+        return Some(s.prefs.nav_bar_auto_hide);
+    }
     let mut v = s.ds().ok()?.view.clone();
     if id == "view.pixelPreview" {
         return Some(v.pixel_preview);
@@ -370,6 +373,16 @@ pub fn specs() -> Vec<CommandSpec> {
             false,
             |s, p| flag(s, p, |v| &mut v.ui_minimized)
         ),
+        spec!(
+            "view.autoHideNavBar",
+            "Auto-hide navigation bar",
+            "{on?}  hides the icon bar at the window's edge (Main menu, File, Assets, Variables): the canvas takes its width, and the bar shows over the layers panel while the pointer is at that edge; kept in the preferences → {on}",
+            false,
+            |s, p| {
+                s.prefs_unsaved = true;
+                pref(s, p, |x| &mut x.nav_bar_auto_hide)
+            }
+        ),
         spec!("view.fullscreen", "Full screen", "{on?}  the window fills the screen (the desktop app; a no-op headless)", false, |s, p| {
             s.request_ui("window.fullscreen", json!({"on": boolean(p, "on")}));
             ok()
@@ -448,6 +461,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "{on?}  reverses wheel zoom: Cmd/Ctrl+wheel, and a plain mouse wheel with Scroll wheel zoom on, zoom out where they would zoom in (a trackpad pinch and panning are unchanged) → {on}",
             false,
             |s, p| pref(s, p, |x| &mut x.invert_zoom)
+        ),
+        spec!(
+            "pref.wheelStepsFields",
+            "Scroll wheel changes number fields",
+            "{on?}  the scroll wheel over the number field that has the keyboard steps its value as the arrow keys do (up adds; Shift: the big step); off by default, when the wheel only scrolls the panels → {on}",
+            false,
+            |s, p| pref(s, p, |x| &mut x.wheel_steps_fields)
         ),
         spec!("pref.reduceMotion", "Reduce motion", "{on?}", false, |s, p| pref(s, p, |x| &mut x.reduce_motion)),
         spec!(

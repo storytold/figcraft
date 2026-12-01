@@ -34,6 +34,8 @@ mod guides_tests;
 #[cfg(test)]
 mod interop_tests;
 #[cfg(test)]
+mod jam_label_tests;
+#[cfg(test)]
 mod layer_cap_tests;
 mod map;
 #[cfg(test)]

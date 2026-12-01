@@ -69,7 +69,7 @@ fn language_of(cmd: &str, v: &str) -> Result<CodeLanguage> {
 }
 
 /// A coordinate from the params: given, it is a finite number within a billion of the origin.
-fn coord(cmd: &str, p: &Value, key: &str, default: f64) -> Result<f64> {
+pub(super) fn coord(cmd: &str, p: &Value, key: &str, default: f64) -> Result<f64> {
     let v = if get(p, key).is_none_or(Value::is_null) { Some(default) } else { num(p, key) };
     v.filter(|v| v.is_finite() && v.abs() <= CODE_MAX_COORD).ok_or_else(|| bad(cmd, format!("`{key}` is a position within a billion of the origin")))
 }

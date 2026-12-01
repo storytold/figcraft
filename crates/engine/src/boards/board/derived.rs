@@ -40,12 +40,17 @@ pub(crate) fn settle_routes(doc: &mut Document, before: &Document, touched: &BTr
         return;
     }
     let hit = |doc: &Document, id: NodeId| touched.contains(&id) || doc.ancestors(id).iter().any(|a| touched.contains(a));
+    let moved = moved_areas(doc, before, touched);
+    // An elbow near an object that moved, came or went can have it in its way now, or no longer.
+    let near_moved = |id: NodeId, c: &Connector| {
+        c.routing == Routing::Elbow && c.path.is_none() && doc.world_bounds(id).is_some_and(|b| moved.iter().any(|m| m.overlaps(b)))
+    };
     let (mut connectors, mut labels) = (Vec::new(), Vec::new());
     for n in doc.nodes() {
         match &n.board {
             Some(BoardItem::Connector(c)) => {
                 let ends = [c.from.node(), c.to.node()].into_iter().flatten();
-                if hit(doc, n.id) || ends.into_iter().any(|e| !doc.contains(e) || hit(doc, e)) {
+                if hit(doc, n.id) || ends.into_iter().any(|e| !doc.contains(e) || hit(doc, e)) || near_moved(n.id, c) {
                     connectors.push((n.id, c.clone()));
                 }
             }
@@ -68,6 +73,24 @@ pub(crate) fn settle_routes(doc: &mut Document, before: &Document, touched: &BTr
             place_label(doc, label, connector);
         }
     }
+}
+
+/// Where the objects an edit touched that elbows go around (or the sections and frames on the page
+/// holding them) were before it and are now (#1707).
+fn moved_areas(doc: &Document, before: &Document, touched: &BTreeSet<NodeId>) -> Vec<Rect> {
+    let mut out = Vec::new();
+    for &id in touched {
+        for d in [before, doc] {
+            let Some(n) = d.node(id) else { continue };
+            let on_page = n.board.is_none() && n.parent.and_then(|p| d.node(p)).is_some_and(|p| p.is_page());
+            if (is_obstacle(n.board.as_ref()) || on_page)
+                && let Some(b) = d.world_bounds(id)
+            {
+                out.push(b);
+            }
+        }
+    }
+    out
 }
 
 /// After layout: a stamp moves with the object it sits on; one moved by itself (a drag, a nudge)
@@ -278,10 +301,30 @@ pub(super) fn place_route(doc: &mut Document, id: NodeId, pts: &[Point], routing
 }
 
 /// The page points connector `c` runs through (see [`figcraft_doc::route_points`]): from the
-/// middle of the side of each attached layer facing the other end (or the side it names).
+/// middle of the side of each attached layer facing the other end (or the side it names); an elbow
+/// goes around the objects in its way (#1707, [`figcraft_doc::route_around`]).
 pub fn route(doc: &Document, c: &Connector) -> Option<Vec<Point>> {
     let (from, to) = route_ends(doc, c)?;
-    figcraft_doc::route_along(from, to, c.routing, c.path.as_ref())
+    let obstacles = if c.routing == Routing::Elbow && c.path.is_none() { obstacles(doc, c) } else { Vec::new() };
+    figcraft_doc::route_around(from, to, c.routing, c.path.as_ref(), &obstacles)
+}
+
+/// What an elbow connector keeps out of besides its ends: an object on the page that takes room
+/// (a sticky, a shape, a code block, a table; not ink, stamps, text or other connectors), shown,
+/// other than its ends and what holds them. Their boxes on the page.
+fn obstacles(doc: &Document, c: &Connector) -> Vec<Rect> {
+    let ends: Vec<NodeId> = [c.from.node(), c.to.node()].into_iter().flatten().collect();
+    let Some(page) = ends.first().and_then(|e| doc.page_of(*e)) else { return Vec::new() };
+    doc.nodes()
+        .filter(|n| n.visible && is_obstacle(n.board.as_ref()) && !ends.iter().any(|e| *e == n.id || doc.is_ancestor(n.id, *e)))
+        .filter(|n| doc.page_of(n.id) == Some(page))
+        .filter_map(|n| doc.world_bounds(n.id))
+        .collect()
+}
+
+/// A board object an elbow connector goes around (#1707).
+fn is_obstacle(b: Option<&BoardItem>) -> bool {
+    matches!(b, Some(BoardItem::Sticky { .. } | BoardItem::Shape { .. } | BoardItem::CodeBlock { .. } | BoardItem::Table))
 }
 
 /// Connector `c`'s ends as they are now.
