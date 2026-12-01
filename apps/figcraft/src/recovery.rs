@@ -22,6 +22,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
@@ -48,6 +49,9 @@ pub struct Recovery {
     _lock: File,
     /// What was copied of each document, and the write in flight.
     written: HashMap<u64, Copy>,
+    /// Cancelled in-flight writes whose cleanup runs on a tiny helper thread so the UI thread never
+    /// blocks on `join()`. Reaped non-blockingly in `tick()` and joined on `finish()`.
+    stale: Vec<JoinHandle<()>>,
     /// When (UI clock) the next copies are due.
     next: f64,
     /// Copies of online files from earlier runs, kept until their outcome is known.
@@ -59,21 +63,21 @@ pub struct Recovery {
 struct Copy {
     /// The [`stamp`] whose copy was written.
     done: Option<Vec<u64>>,
-    /// The write in flight: the stamp it copies, and whether it succeeded once it ends.
-    flight: Option<(Vec<u64>, JoinHandle<bool>)>,
+    /// The write in flight: the stamp it copies, cancellation signal, and completion handle.
+    flight: Option<(Vec<u64>, Arc<AtomicBool>, JoinHandle<bool>)>,
 }
 
 impl Copy {
     /// Take in the result of the write in flight once it ended; a failed one leaves its revision uncopied.
     fn reap(&mut self) {
-        if self.flight.as_ref().is_some_and(|f| f.1.is_finished()) {
+        if self.flight.as_ref().is_some_and(|f| f.2.is_finished()) {
             self.join();
         }
     }
 
     /// Wait for the write in flight and take in its result.
     fn join(&mut self) {
-        if let Some((stamp, h)) = self.flight.take()
+        if let Some((stamp, _, h)) = self.flight.take()
             && h.join().unwrap_or(false)
         {
             self.done = Some(stamp);
@@ -122,7 +126,7 @@ impl Recovery {
             let dir = root.join(if n == 0 { pid.to_string() } else { format!("{pid}-{n}") });
             std::fs::create_dir_all(&dir).ok()?;
             let lock = lock_folder(&dir).ok()?;
-            Some(Self { dir, _lock: lock, written: HashMap::new(), next: 0.0, waiting: Vec::new() })
+            Some(Self { dir, _lock: lock, written: HashMap::new(), stale: Vec::new(), next: 0.0, waiting: Vec::new() })
         })
     }
 
@@ -136,6 +140,7 @@ impl Recovery {
     /// an idle window can sleep).
     pub fn tick(&mut self, s: &Session, now: f64) -> Option<f64> {
         self.written.values_mut().for_each(Copy::reap);
+        self.reap_stale();
         self.settle(s);
         // A join on its way settles within its timeouts: look again soon. A copy waiting for this
         // run's own is looked at again with the next copies.
@@ -178,17 +183,52 @@ impl Recovery {
         !needs_copy(s, d) || self.written.get(&d.uid).is_some_and(|w| w.done.is_some() && w.flight.is_none())
     }
 
+    fn reap_stale(&mut self) {
+        let mut i = 0;
+        while i < self.stale.len() {
+            if self.stale[i].is_finished() {
+                let h = self.stale.swap_remove(i);
+                let _ = h.join();
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn cancel_in_flight(stale: &mut Vec<JoinHandle<()>>, mut w: Copy, path: PathBuf, note: PathBuf, wait: bool) {
+        if wait {
+            w.join();
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(&note);
+            return;
+        }
+        if let Some((_, cancel, h)) = w.flight.take() {
+            cancel.store(true, Ordering::Release);
+            if h.is_finished() {
+                let _ = h.join();
+                let _ = std::fs::remove_file(&path);
+                let _ = std::fs::remove_file(&note);
+            } else if let Ok(cleanup) = std::thread::Builder::new().name("recovery-cleanup".into()).spawn(move || {
+                let _ = h.join();
+                let _ = std::fs::remove_file(&path);
+                let _ = std::fs::remove_file(&note);
+            }) {
+                stale.push(cleanup);
+            }
+        } else {
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(&note);
+        }
+    }
+
     /// Copy every document with unsaved changes; `wait`: before returning (after a panic).
     pub fn write(&mut self, s: &Session, wait: bool) {
         for d in &s.docs {
             let path = self.dir.join(format!("{}.figcraft", d.uid));
             let note = path.with_extension(ONLINE);
             if !needs_copy(s, d) {
-                if let Some(mut w) = self.written.remove(&d.uid) {
-                    // A write still running would bring the copy back after it was removed.
-                    w.join();
-                    let _ = std::fs::remove_file(&path);
-                    let _ = std::fs::remove_file(&note);
+                if let Some(w) = self.written.remove(&d.uid) {
+                    Self::cancel_in_flight(&mut self.stale, w, path, note, wait);
                 }
                 continue;
             }
@@ -212,8 +252,20 @@ impl Recovery {
             // server's changes than its copy holds.
             let online =
                 s.online_of(d.uid).map(|(server, file, at)| format!("{server}\n{file}\n{} {} {} {}", at.session, at.client_id, at.seq, at.secret));
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_bg = Arc::clone(&cancel);
             let job = move || {
+                if cancel_bg.load(Ordering::Acquire) {
+                    let _ = std::fs::remove_file(&path);
+                    let _ = std::fs::remove_file(&note);
+                    return false;
+                }
                 if !write_atomic(&path, &doc, &versions, &branches) {
+                    return false;
+                }
+                if cancel_bg.load(Ordering::Acquire) {
+                    let _ = std::fs::remove_file(&path);
+                    let _ = std::fs::remove_file(&note);
                     return false;
                 }
                 let _ = match online {
@@ -221,6 +273,11 @@ impl Recovery {
                     Some(text) => write_private(&note, text.as_bytes()),
                     None => std::fs::remove_file(&note),
                 };
+                if cancel_bg.load(Ordering::Acquire) {
+                    let _ = std::fs::remove_file(&path);
+                    let _ = std::fs::remove_file(&note);
+                    return false;
+                }
                 true
             };
             // The stamp counts as copied only once its write succeeded.
@@ -229,27 +286,25 @@ impl Recovery {
                     entry.done = Some(stamp);
                 }
             } else {
-                entry.flight = std::thread::Builder::new().name("recovery".into()).spawn(job).ok().map(|h| (stamp, h));
+                entry.flight = std::thread::Builder::new().name("recovery".into()).spawn(job).ok().map(|h| (stamp, cancel, h));
             }
         }
         // Closed documents.
         let open: Vec<u64> = s.docs.iter().map(|d| d.uid).collect();
-        let dir = &self.dir;
-        self.written.retain(|uid, w| {
-            let keep = open.contains(uid);
-            if !keep {
-                w.join();
-                let _ = std::fs::remove_file(dir.join(format!("{uid}.figcraft")));
-                let _ = std::fs::remove_file(dir.join(format!("{uid}.{ONLINE}")));
+        let closed: Vec<u64> = self.written.keys().copied().filter(|uid| !open.contains(uid)).collect();
+        for uid in closed {
+            if let Some(w) = self.written.remove(&uid) {
+                let path = self.dir.join(format!("{uid}.figcraft"));
+                let note = self.dir.join(format!("{uid}.{ONLINE}"));
+                Self::cancel_in_flight(&mut self.stale, w, path, note, wait);
             }
-            keep
-        });
+        }
     }
 
     /// Test hook: pretend a write of `uid` at `revision` is in flight in `writer`.
     #[cfg(test)]
     pub fn hold(&mut self, uid: u64, revision: u64, writer: JoinHandle<bool>) {
-        self.written.insert(uid, Copy { done: None, flight: Some((vec![revision], writer)) });
+        self.written.insert(uid, Copy { done: None, flight: Some((vec![revision], Arc::new(AtomicBool::new(false)), writer)) });
     }
 
     /// Quitting: a normal quit ([`finish`](Self::finish)) when the unsaved-changes question was
@@ -266,11 +321,15 @@ impl Recovery {
     /// A normal quit: the documents were saved or their changes discarded on purpose. (Earlier
     /// runs' copies still waiting for their outcome stay for the next start.)
     pub fn finish(self) {
-        let Self { dir, _lock, written, waiting, .. } = self;
+        let Self { dir, _lock, written, stale, waiting, .. } = self;
         // The documents earlier runs' copies became were saved or discarded too.
         waiting.into_iter().filter(|w| matches!(w.until, Until::Copied(_))).for_each(remove_kept);
         // Windows removes a folder only once nothing in it is open: copies being written first.
-        for (_, h) in written.into_values().filter_map(|w| w.flight) {
+        for (_, cancel, h) in written.into_values().filter_map(|w| w.flight) {
+            cancel.store(true, Ordering::Release);
+            let _ = h.join();
+        }
+        for h in stale {
             let _ = h.join();
         }
         drop(_lock);
