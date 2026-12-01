@@ -4,13 +4,50 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 fn bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_figcraft-cli"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_figcraft-cli"));
+    // The ArtCraft Launcher's agents switch on this machine must not change what `mcp` does here.
+    command.env("CRAFT_FLAGS", "-AI-MCP");
+    command
 }
 
 fn tmp(name: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!("figcraft-cli-test-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
     d
+}
+
+/// Conversion and image commands must report the Penpot loader's notes too.
+#[test]
+fn penpot_import_notes_reach_convert_export_and_render() {
+    use figcraft_doc::proto::{Action, Easing, Interaction, Transition, Trigger};
+    use figcraft_doc::{Document, NodeKind};
+    let d = tmp("penpot-notes");
+    let mut doc = Document::new("Prototype");
+    let page = doc.first_page().unwrap();
+    let home = doc.create(page, NodeKind::Frame, "Home", 0.0, 0.0, 40.0, 40.0).unwrap();
+    let dest = doc.create(page, NodeKind::Frame, "Next", 60.0, 0.0, 40.0, 40.0).unwrap();
+    doc.node_mut(home).unwrap().interactions.push(Interaction {
+        trigger: Trigger::OnClick,
+        actions: vec![Action::Navigate { dest, preserve_scroll: false }],
+        transition: Transition::Instant,
+        duration_ms: 0,
+        easing: Easing::Linear,
+        delay_ms: 0,
+    });
+    let input = d.join("source.penpot");
+    std::fs::write(&input, figcraft_format::penpot::export(&doc).unwrap().0).unwrap();
+    for (command, name) in [("convert", "out.figcraft"), ("export", "out.svg"), ("render", "out.png")] {
+        let mut cmd = bin();
+        cmd.arg(command).arg(&input);
+        if command != "convert" {
+            cmd.arg("-o");
+        }
+        let out = cmd.arg(d.join(name)).output().unwrap();
+        let notes = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{command}: {notes}");
+        assert!(notes.contains("note: Imported 1 Penpot prototype connection"), "{command}: {notes}");
+    }
+    let _ = std::fs::remove_dir_all(d);
 }
 
 #[test]
@@ -31,8 +68,9 @@ fn option_terminator_allows_dash_prefixed_filenames() {
 
 #[test]
 fn global_font_flag_respects_option_values() {
-    for filter in ["--", "--no-system-fonts"] {
-        let output = bin().args(["commands", "--filter", filter, "--no-system-fonts", "--json"]).output().unwrap();
+    // A value starting with `-` is written with `=` (RFC-0012).
+    for filter in ["--filter=--", "--filter=--no-system-fonts"] {
+        let output = bin().args(["commands", filter, "--no-system-fonts", "--json"]).output().unwrap();
         assert!(output.status.success(), "{filter}: {}", String::from_utf8_lossy(&output.stderr));
         assert!(serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap().is_array());
     }
@@ -64,15 +102,31 @@ fn bad_arguments_exit_2_without_panicking() {
         let out = bin().args(args).output().unwrap();
         assert_eq!(out.status.code(), Some(2), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
         let err = String::from_utf8_lossy(&out.stderr);
-        assert!(err.contains("USAGE"), "{args:?}");
+        assert!(err.contains("Usage: figcraft-cli") || err.contains("try '--help'"), "{args:?}: {err}");
         assert!(!err.contains("panicked"));
     }
     let out = bin().args(["info", "/no/such/file.figcraft"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
 }
 
-/// `--help` / `-h` after a subcommand prints the usage on stdout and exits 0, as it does first
-/// (#1155), whatever else is on the line; nothing runs.
+#[test]
+fn post_parse_errors_escape_terminal_controls() {
+    let missing = format!("__figcraft_missing_diagnostic_{}_\u{1b}[31m\n.figcraft", std::process::id());
+    let failed = ["info", missing.as_str()];
+    let usage = ["connect", "publish", "invalid-\u{1b}[31m\n.txt"];
+    for (args, expected) in [(&failed[..], 1), (&usage[..], 2)] {
+        let out = bin().arg("--no-system-fonts").args(args).output().unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(expected), "{args:?}: {error:?}");
+        assert!(error.starts_with("error: "), "{args:?}: {error:?}");
+        assert!(!error.contains('\u{1b}'), "{args:?}: {error:?}");
+        assert!(error.contains(r"\u{1b}[31m\n"), "{args:?}: {error:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+}
+
+/// `--help` / `-h` after a subcommand prints that subcommand's help on stdout and exits 0, as it
+/// does first (#1155), whatever else is on the line; nothing runs.
 #[test]
 fn help_after_a_subcommand_prints_the_usage() {
     for args in [
@@ -96,13 +150,13 @@ fn help_after_a_subcommand_prints_the_usage() {
         let out = bin().args(args).stdin(Stdio::null()).output().unwrap();
         assert_eq!(out.status.code(), Some(0), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
         let text = String::from_utf8_lossy(&out.stdout);
-        assert!(text.contains("USAGE") && text.contains("figcraft-cli mcp"), "{args:?}: {text}");
+        assert!(text.contains("Usage: figcraft-cli"), "{args:?}: {text}");
         assert!(out.stderr.is_empty(), "{args:?}: nothing on stderr, got {}", String::from_utf8_lossy(&out.stderr));
     }
-    // A value that happens to be `-h` is still a value, not a request for help.
-    let out = bin().args(["commands", "--filter", "--help"]).output().unwrap();
+    // A value that happens to be `--help` is still a value, not a request for help.
+    let out = bin().args(["commands", "--filter=--help"]).output().unwrap();
     assert_eq!(out.status.code(), Some(0));
-    assert!(!String::from_utf8_lossy(&out.stdout).contains("USAGE"), "--filter took `--help` as its text");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("Usage:"), "--filter took `--help` as its text");
 }
 
 #[test]
@@ -193,7 +247,18 @@ fn run_takes_the_documented_gradient_shorthand() {
 
 #[test]
 fn mcp_over_stdio() {
-    let mut child = bin().arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let d = tmp("mcp-over-stdio");
+    let mut child = bin()
+        .arg("mcp")
+        .arg("--automation-read-root")
+        .arg(&d)
+        .arg("--automation-write-root")
+        .arg(&d)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
     {
         let stdin = child.stdin.as_mut().unwrap();
         writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-06-18"}}}}"#).unwrap();
@@ -210,6 +275,7 @@ fn mcp_over_stdio() {
     assert_eq!(lines[0]["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(lines[1]["error"]["code"], -32700);
     assert_eq!(lines[2]["result"]["isError"], false);
+    let _ = std::fs::remove_dir_all(d);
 }
 
 #[test]
@@ -219,8 +285,18 @@ fn mcp_over_stdio_confined_to_automation_roots() {
         std::fs::create_dir_all(d.join(sub)).unwrap();
     }
     let p = |rel: &str| d.join(rel).to_string_lossy().into_owned();
-    // A root that isn't a folder stops the server before it serves.
-    let out = bin().args(["mcp", "--automation-read-root", &p("missing")]).output().unwrap();
+    for args in [
+        vec!["mcp".to_owned()],
+        vec!["mcp".to_owned(), "--automation-read-root".to_owned(), p("in")],
+        vec!["mcp".to_owned(), "--automation-write-root".to_owned(), p("out")],
+    ] {
+        let out = bin().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("requires both --automation-read-root and --automation-write-root"));
+    }
+
+    // Both roots are required; a root that isn't a folder stops the server before it serves.
+    let out = bin().args(["mcp", "--automation-read-root", &p("missing"), "--automation-write-root", &p("out")]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("--automation-read-root"));
     let mut child = bin()

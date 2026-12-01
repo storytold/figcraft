@@ -147,7 +147,7 @@ fn text_hyperlinks_become_link_annotations() {
     linked.link = Some(URL.into());
     // "docs" (chars 9..13) links.
     td.runs = vec![StyleRun { start: 9, end: 13, style: linked }];
-    let t = d.create(f, NodeKind::Text(td), "T", 10.0, 10.0, 280.0, 40.0).unwrap();
+    let t = d.create(f, NodeKind::Text(td.into()), "T", 10.0, 10.0, 280.0, 40.0).unwrap();
     d.get_mut(t).unwrap().fills = vec![Paint::solid(Color::BLACK)];
     let Some((layout, _)) = figcraft_text::layout_node(d.node(t).unwrap()) else { return };
     if layout.glyphs.is_empty() {
@@ -183,7 +183,7 @@ fn hostile_links_are_skipped() {
         td.style.link = Some(url.to_string());
         // One off the page entirely.
         let x = if i == 2 { 500.0 } else { 0.0 };
-        d.create(f, NodeKind::Text(td), "T", x, 0.0, 80.0, 20.0).unwrap();
+        d.create(f, NodeKind::Text(td.into()), "T", x, 0.0, 80.0, 20.0).unwrap();
     }
     let pdf = export_pdf(&d, &[f], &PdfOptions::default()).unwrap();
     assert_eq!(text(&pdf).matches("/Subtype/Link").count(), 0);
@@ -196,7 +196,7 @@ fn hostile_links_are_skipped() {
 fn images_are_embedded_once() {
     let mut d = Document::new("dedupe");
     let p = d.first_page().unwrap_or(NodeId(0));
-    d.images.insert("same".into(), ImageData { bytes: Arc::new(png(16, 16)), width: 16, height: 16 });
+    d.images.insert("same".into(), ImageData::new(Arc::new(png(16, 16)), 16, 16));
     let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 400.0, 100.0).unwrap();
     for i in 0..4 {
         let r = d.create(f, NodeKind::Rectangle, "R", f64::from(i) * 100.0, 0.0, 90.0, 90.0).unwrap();
@@ -283,4 +283,21 @@ fn depth_samples() {
         let pix = figcraft_render::render_node(&d, f, 2.0).unwrap();
         std::fs::write(format!("{stem}-{name}.png"), figcraft_render::encode_png(&pix).unwrap()).unwrap();
     }
+}
+
+#[test]
+fn an_oversized_link_is_dropped_before_it_is_copied_per_line() {
+    // One link far past MAX_URL on text that wraps onto many lines: no annotation, and the
+    // destination is never copied once per line on the way to being refused.
+    let mut d = Document::new("long link");
+    let p = d.first_page().unwrap_or(NodeId(0));
+    let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 300.0, 4000.0).unwrap();
+    let words = "word ".repeat(2_000);
+    let mut td = TextData::new(words.trim_end());
+    td.style.font_size = 20.0;
+    td.style.link = Some("https://example.com/".to_string() + &"a".repeat(1 << 20));
+    let t = d.create(f, NodeKind::Text(td.into()), "T", 10.0, 10.0, 280.0, 3980.0).unwrap();
+    d.get_mut(t).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    let pdf = export_pdf(&d, &[f], &PdfOptions::default()).unwrap();
+    assert_eq!(text(&pdf).matches("/Subtype/Link").count(), 0);
 }

@@ -30,7 +30,9 @@
 //! With API 4 a widget can also have editable text fields (a text layer with a `field` name; an
 //! edit calls back with [`Widget::field`] and [`Widget::value`], and the value is already in the
 //! state under the field's name) and a property menu (`menu` beside `root`; choosing an item calls
-//! back with [`Widget::menu`] and, for a toggle or a colour, [`Widget::value`]).
+//! back with [`Widget::menu`] and, for a toggle or a colour, [`Widget::value`]). With API 5 a
+//! widget's callback can [`show_ui`]: the panel's callbacks then come with both [`Input::event`] and
+//! [`Input::widget`] (its state; no target, field or menu), and [`render_widget`] redraws it.
 //!
 //! The SDK is `no_std` (it needs `alloc`); outside WebAssembly every host call fails, so a plugin's
 //! own logic can still be unit-tested on the host. See `docs/plugins.md` for the ABI underneath.
@@ -61,6 +63,10 @@ pub struct Input {
     pub event: Option<Event>,
     /// Set when the plugin's widget is inserted or clicked.
     pub widget: Option<Widget>,
+    /// API 7: the time of the call in Unix milliseconds (UTC).
+    pub now_ms: Option<i64>,
+    /// API 7: the user's offset from UTC in minutes east (`-180` for UTC-3) at that time.
+    pub utc_offset_min: Option<i32>,
 }
 
 /// A widget being inserted (no `target`, `field` or `menu`), clicked, edited or given a menu item.
@@ -117,6 +123,8 @@ impl Input {
                     value: event("value").cloned().unwrap_or(Value::Null),
                 }
             }),
+            now_ms: v.get("nowMs").and_then(Value::as_i64),
+            utc_offset_min: v.get("utcOffsetMin").and_then(Value::as_i64).and_then(|m| i32::try_from(m).ok()),
         })
     }
 

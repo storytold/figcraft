@@ -12,7 +12,8 @@
 //!
 //! Only views at [`MAX_SCALE`] or below are approximated: 1:1 and closer previews are exact, and
 //! so are exports, thumbnails and every other render. Whatever LOD can't approximate faithfully
-//! (image paints, masks) takes the exact path at any scale.
+//! (image paints, masks) takes the exact path at any scale, except that previews draw a large image
+//! shown smaller than its pixels from a smaller copy ([`crate::images::shown`]).
 
 use figcraft_color::{BlendMode, Paint, PaintKind};
 use figcraft_doc::{Document, ListStyle, Node, NodeKind, StrokeAlign, TextAutoResize, TextData};
@@ -77,6 +78,9 @@ pub(crate) fn splattable_within<'a>(doc: &'a Document, n: &Node, depth: usize, m
     {
         return (ok, Some(levels));
     }
+    if matches!(&n.kind, NodeKind::Vector { network } if network.regions.iter().any(|r| r.fills.is_some() || r.paint_space.is_some())) {
+        return (false, Some(0));
+    }
     let image = |p: &Paint| p.visible && matches!(p.kind, PaintKind::Image(_) | PaintKind::Pattern(_));
     let own = match &n.kind {
         NodeKind::Text(t) => text_paints(n, t).any(image),
@@ -135,10 +139,15 @@ fn fill_share(n: &Node) -> f32 {
         NodeKind::Polygon { .. } => 0.6,
         NodeKind::Star { .. } | NodeKind::Vector { .. } | NodeKind::BooleanOp { .. } => 0.5,
         _ => {
-            // Rounded corners cut (4 − π) r² from the box.
-            let r = (n.corners.radii.iter().sum::<f64>() / 4.0).clamp(0.0, w.min(h) / 2.0);
+            use figcraft_geom::CornerStyle;
+            let cut = match n.corners.style {
+                CornerStyle::Round => 1.0 - std::f64::consts::FRAC_PI_4,
+                CornerStyle::Chamfer => 0.5,
+                CornerStyle::Concave => std::f64::consts::FRAC_PI_4,
+            };
+            let squared_radii: f64 = n.corners.radii.iter().map(|r| r.clamp(0.0, w.min(h) / 2.0).powi(2)).sum();
             let area = w * h;
-            if area > 0.0 { (1.0 - (4.0 - std::f64::consts::PI) * r * r / area).clamp(0.0, 1.0) as f32 } else { 1.0 }
+            if area > 0.0 { (1.0 - cut * squared_radii / area).clamp(0.0, 1.0) as f32 } else { 1.0 }
         }
     }
 }
@@ -199,6 +208,8 @@ pub fn splat_fills(pix: &mut Pixmap, n: &Node, xf: Affine) -> bool {
 /// Splat node `n` (whose transform is already in `xf`) and its subtree onto `pix`. `clip` is the
 /// device rectangle clipping frames above leave visible; `alpha` the opacity they multiply in.
 pub fn splat_subtree(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, clip: Option<Rect>, alpha: f32, depth: usize) {
+    let toned = crate::draw::toned(ctx, n);
+    let n = toned.as_deref().unwrap_or(n);
     if depth > 256 || ctx.skip.contains(&n.id) || !n.visible || n.is_mask {
         return;
     }

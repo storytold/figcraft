@@ -1,9 +1,10 @@
 //! The server's settings: defaults, then a TOML file (`--config server.toml`), then flags.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use figcraft_collab_net::{Endpoint, NetLimits};
+use figcraft_collab::message::Access;
+use figcraft_collab_net::{Endpoint, NetLimits, ProxyRange};
 use serde::Deserialize;
 
 use crate::abuse::AbuseConfig;
@@ -39,6 +40,9 @@ pub struct Config {
     pub compact_after: usize,
     /// …or once the log is this large (MiB).
     pub compact_mb: u64,
+    /// Most MiB of recent batches a file in use keeps in memory for apps that reconnect (one
+    /// further behind catches up with the whole file).
+    pub max_log_mb: u64,
     /// Most plugin versions the plugin directory keeps (0 turns it off).
     pub max_plugins: usize,
     /// Largest plugin bundle, in MiB.
@@ -69,6 +73,13 @@ pub struct Config {
     pub connects_per_minute: u32,
     pub publishes_per_hour: u32,
     pub messages_per_second: u32,
+    /// The team list: everyone who reaches the server sees the files shared from it now (a link of
+    /// theirs has a join code) and opens them with this access, `"edit"`, `"comment"` or `"view"`.
+    /// Empty (the default): no team list. Only for a server just your team reaches.
+    pub team_files: String,
+    /// Where the browser build is served for this server (`https://figcraft.example.com/app/`): the
+    /// team list's browser links point there. Empty: none.
+    pub web_url: String,
 }
 
 impl Default for Config {
@@ -84,6 +95,7 @@ impl Default for Config {
             max_people: 256,
             compact_after: 1000,
             compact_mb: 16,
+            max_log_mb: 64,
             max_plugins: 500,
             max_plugin_mb: 16,
             max_plugins_mb: 1024,
@@ -99,6 +111,8 @@ impl Default for Config {
             connects_per_minute: 30,
             publishes_per_hour: 10,
             messages_per_second: 200,
+            team_files: String::new(),
+            web_url: String::new(),
         }
     }
 }
@@ -108,6 +122,56 @@ impl Config {
     pub fn load(path: &Path) -> Result<Config, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("can't read {}: {e}", path.display()))?;
         toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// Take each setting from its environment variable where that is set and not empty:
+    /// `FIGCRAFT_SERVER_` and the key in capitals (`max_file_mb` is `FIGCRAFT_SERVER_MAX_FILE_MB`).
+    /// `var` reads one (`std::env::var` in the server, a table in tests). The variables override the
+    /// config file; flags override them.
+    pub fn apply_env(&mut self, var: impl Fn(&str) -> Option<String>) -> Result<(), String> {
+        macro_rules! from_env {
+            ($($key:ident),+ $(,)?) => {{
+                // Every key and no `..`: a key left out of the list below doesn't compile here.
+                let Config { $($key),+ } = self;
+                $(
+                    let name = concat!("FIGCRAFT_SERVER_", stringify!($key)).to_ascii_uppercase();
+                    if let Some(value) = var(&name).filter(|v| !v.trim().is_empty()) {
+                        EnvValue::set($key, value.trim()).map_err(|what| format!("`{name}` must be {what}, not `{value}`"))?;
+                    }
+                )+
+            }};
+        }
+        from_env!(
+            listen,
+            data,
+            public_url,
+            max_files,
+            max_file_mb,
+            max_links,
+            max_connections,
+            max_people,
+            compact_after,
+            compact_mb,
+            max_log_mb,
+            max_plugins,
+            max_plugin_mb,
+            max_plugins_mb,
+            open_publish,
+            operator_contact,
+            terms_url,
+            trusted_proxy,
+            idle_days,
+            max_total_mb,
+            max_files_per_ip,
+            max_mb_per_ip,
+            max_connections_per_ip,
+            connects_per_minute,
+            publishes_per_hour,
+            messages_per_second,
+            team_files,
+            web_url,
+        );
+        Ok(())
     }
 
     /// The listen address.
@@ -143,6 +207,14 @@ impl Config {
                 client_max - 1
             ));
         }
+        if self.people() < self.max_people {
+            out.push(format!(
+                "max_people is {}: the app keeps track of at most {} people in a file, so {} are let in",
+                self.max_people,
+                self.people(),
+                self.people()
+            ));
+        }
         if !self.open_publish {
             return out;
         }
@@ -167,10 +239,38 @@ impl Config {
         out
     }
 
-    /// The trusted proxy's address, when set.
-    pub fn proxy(&self) -> Result<Option<IpAddr>, String> {
+    /// Most people in one file at once: `max_people`, lowered to what the app keeps track of
+    /// ([`figcraft_collab::message::MAX_PEERS`]).
+    pub fn people(&self) -> usize {
+        self.max_people.min(figcraft_collab::message::MAX_PEERS)
+    }
+
+    /// What the team list lets people do with its files (`None`: there is no team list).
+    pub fn team(&self) -> Result<Option<Access>, String> {
+        let t = self.team_files.trim();
+        if t.is_empty() {
+            return Ok(None);
+        }
+        Access::parse(t).map(Some).ok_or_else(|| "`team_files` is \"edit\", \"comment\" or \"view\" (empty: no team list)".to_string())
+    }
+
+    /// The browser build's address for the team list's links, when set: an `https://` (or
+    /// `http://`) address without a query or fragment.
+    pub fn web(&self) -> Result<String, String> {
+        let w = self.web_url.trim();
+        let web = w.starts_with("https://") || w.starts_with("http://");
+        if w.is_empty() || (web && w.len() <= 500 && !w.contains(['?', '#']) && !w.contains(char::is_whitespace) && !w.contains(char::is_control)) {
+            return Ok(w.to_string());
+        }
+        Err("`web_url` must be a web address without a query (https://figcraft.example.com/app/), at most 500 characters".into())
+    }
+
+    /// The trusted proxy's address or range of addresses, when set.
+    pub fn proxy(&self) -> Result<Option<ProxyRange>, String> {
         let Some(p) = self.trusted_proxy.as_deref().map(str::trim).filter(|p| !p.is_empty()) else { return Ok(None) };
-        p.parse().map(Some).map_err(|_| "`trusted_proxy` must be an IP address, like 127.0.0.1".to_string())
+        ProxyRange::parse(p)
+            .map(Some)
+            .ok_or_else(|| "`trusted_proxy` must be an IP address, like 127.0.0.1, or a range of them, like 10.0.0.0/8".to_string())
     }
 
     /// Check everything (before starting).
@@ -178,6 +278,8 @@ impl Config {
         self.addr()?;
         self.public()?;
         self.proxy()?;
+        self.team()?;
+        self.web()?;
         if !self.idle_days.is_finite() || !(0.0..=3650.0).contains(&self.idle_days) {
             return Err("`idle_days` must be from 0 to 3650".into());
         }
@@ -209,6 +311,7 @@ impl Config {
             ("max_people", self.max_people as u64),
             ("compact_after", self.compact_after as u64),
             ("compact_mb", self.compact_mb),
+            ("max_log_mb", self.max_log_mb),
             ("max_plugin_mb", self.max_plugin_mb),
             ("max_plugins_mb", self.max_plugins_mb),
         ] {
@@ -216,7 +319,7 @@ impl Config {
                 return Err(format!("`{name}` must be at least 1"));
             }
         }
-        if self.file_mb() > 4096 || self.compact_mb > 4096 {
+        if self.file_mb() > 4096 || self.compact_mb > 4096 || self.max_log_mb > 4096 {
             return Err("sizes are in MiB and at most 4096".into());
         }
         // A bundle travels in one message (at most 64 MiB) next to its entry.
@@ -243,6 +346,9 @@ impl Config {
                 max_total_bytes: mib(self.max_total_mb),
                 max_files_per_ip: self.max_files_per_ip,
                 max_bytes_per_ip: mib(self.max_mb_per_ip),
+                // `check` refused anything else before the store is made.
+                team: self.team().ok().flatten(),
+                web: self.web().unwrap_or_default(),
                 abuse: AbuseConfig {
                     open: self.open_publish,
                     connects_per_minute: self.connects_per_minute,
@@ -274,17 +380,18 @@ impl Config {
         usize::try_from(self.file_mb().max(self.max_plugin_mb).saturating_add(1).saturating_mul(1 << 20)).unwrap_or(usize::MAX)
     }
 
-    /// The collaboration core's part: when open, messages as large as a file at most, and the
-    /// batches kept for reconnecting clients (in memory, and in the file's snapshot) at most a
-    /// quarter of a file's bytes (256 KiB at least).
+    /// The collaboration core's part: the batches kept for reconnecting clients (in memory, and
+    /// in the file's snapshot) at most `max_log_mb`; when open, messages as large as a file at
+    /// most, and those batches also at most a quarter of a file's bytes (256 KiB at least).
     fn core(&self) -> figcraft_collab::Limits {
-        let base = figcraft_collab::Limits { max_peers: self.max_people, ..figcraft_collab::Limits::default() };
+        let bytes = |mb: u64| usize::try_from(mb.saturating_mul(1 << 20)).unwrap_or(usize::MAX);
+        let base = figcraft_collab::Limits { max_peers: self.people(), max_log_bytes: bytes(self.max_log_mb), ..figcraft_collab::Limits::default() };
         if !self.open_publish {
             return figcraft_collab::Limits { max_message_bytes: base.max_message_bytes.max(self.open_message()), ..base };
         }
         let max = self.open_message();
-        let file = usize::try_from(self.file_mb().saturating_mul(1 << 20)).unwrap_or(usize::MAX);
-        figcraft_collab::Limits { max_message_bytes: max, max_log_bytes: (file / 4).max(256 << 10), ..base }
+        let log = (bytes(self.file_mb()) / 4).max(256 << 10).min(base.max_log_bytes);
+        figcraft_collab::Limits { max_message_bytes: max, max_log_bytes: log, ..base }
     }
 
     /// The transport's part. A private server keeps the defaults; open to the public, connections
@@ -316,5 +423,44 @@ impl Config {
             request_idle: std::time::Duration::from_secs(20),
             ..base
         }
+    }
+}
+
+/// A setting read from an environment variable: what it must be, when the text isn't one.
+trait EnvValue {
+    fn set(&mut self, text: &str) -> Result<(), &'static str>;
+}
+
+/// Settings written as their text.
+macro_rules! env_value {
+    ($($t:ty => $what:literal),+ $(,)?) => {$(
+        impl EnvValue for $t {
+            fn set(&mut self, text: &str) -> Result<(), &'static str> {
+                *self = text.parse().map_err(|_| $what)?;
+                Ok(())
+            }
+        }
+    )+};
+}
+
+env_value!(
+    String => "text",
+    PathBuf => "a path",
+    usize => "a whole number",
+    u64 => "a whole number",
+    u32 => "a whole number",
+    f64 => "a number",
+    bool => "true or false",
+);
+
+impl<T> EnvValue for Option<T>
+where
+    T: EnvValue + Default,
+{
+    fn set(&mut self, text: &str) -> Result<(), &'static str> {
+        let mut value = T::default();
+        value.set(text)?;
+        *self = Some(value);
+        Ok(())
     }
 }
