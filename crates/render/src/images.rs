@@ -547,7 +547,7 @@ fn player(hash: &str, data: Option<&ImageData>) -> Option<Arc<Mutex<Player>>> {
     if let Some(p) = players().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(hash) {
         return p.clone();
     }
-    let p = Clip::open(data?.bytes.clone()).and_then(Player::new).map(|p| Arc::new(Mutex::new(p)));
+    let p = data?.bytes().and_then(Clip::open).and_then(Player::new).map(|p| Arc::new(Mutex::new(p)));
     let mut c = players().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if c.values().flatten().count() >= MAX_PLAYERS || c.len() > 256 {
         c.clear();

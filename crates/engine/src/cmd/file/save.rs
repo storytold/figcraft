@@ -84,6 +84,14 @@ impl FileSnapshot {
     /// [`encode`](Self::encode) for the file at `path`: library links also say where their
     /// files are from its folder.
     fn encode_at(&self, path: Option<&str>) -> Result<Vec<u8>> {
+        let (doc, thumb) = self.prepared(path);
+        figcraft_format::save_bytes_with_history(&doc, thumb.as_deref(), &self.versions, &self.branches)
+            .map_err(|e| EngineError::Other(e.to_string()))
+    }
+
+    /// The document as written to the file at `path` (it opens on its opening page, library links
+    /// relative to its folder) and its thumbnail.
+    fn prepared(&self, path: Option<&str>) -> (Document, Option<Vec<u8>>) {
         let mut doc = (*self.doc).clone();
         let opening = doc.pages.iter().copied().find(|&p| matches!(doc.get(p).map(|n| &n.kind), Ok(NodeKind::Page { opening: true, .. })));
         doc.current_page = Some(opening.unwrap_or(self.page));
@@ -91,8 +99,7 @@ impl FileSnapshot {
             crate::library::relate_links(&mut doc, path);
         }
         let thumb = thumbnail(&doc);
-        figcraft_format::save_bytes_with_history(&doc, thumb.as_deref(), &self.versions, &self.branches)
-            .map_err(|e| EngineError::Other(e.to_string()))
+        (doc, thumb)
     }
 
     /// Write `bytes` (this snapshot's [`encode`](Self::encode)) to the document's file: it is saved
@@ -220,12 +227,7 @@ fn save_to(s: &mut Session, path: Option<String>) -> Result<Value> {
     };
     #[cfg(not(target_arch = "wasm32"))]
     let bytes_len = {
-        let mut doc_to_save = (*snapshot.doc).clone();
-        let opening =
-            doc_to_save.pages.iter().copied().find(|&p| matches!(doc_to_save.get(p).map(|n| &n.kind), Ok(NodeKind::Page { opening: true, .. })));
-        doc_to_save.current_page = Some(opening.unwrap_or(snapshot.page));
-        crate::library::relate_links(&mut doc_to_save, &path);
-        let thumb = thumbnail(&doc_to_save);
+        let (doc_to_save, thumb) = snapshot.prepared(Some(&path));
         let live_keys = figcraft_format::collect_live_image_keys(&doc_to_save, &snapshot.versions, &snapshot.branches);
         let extra_stores = ds.pin_lazy_images_before_replace(&path, &live_keys)?;
         let written =

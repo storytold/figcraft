@@ -63,10 +63,11 @@ impl PartialEq for ImageData {
         match (&self.source, &other.source) {
             (ImageSource::InMemory(a), ImageSource::InMemory(b)) => Arc::ptr_eq(a, b) || a == b,
             (ImageSource::Lazy { key: ka, loader: sa, .. }, ImageSource::Lazy { key: kb, loader: sb, .. }) => {
-                if sa.store_id() == sb.store_id() && ka == kb {
+                // A content-hash key is verified on load, so equal keys mean equal bytes.
+                if ka == kb && (sa.store_id() == sb.store_id() || Self::claims_content_hash(ka)) {
                     return true;
                 }
-                sa.load(ka) == sb.load(kb)
+                matches!((sa.load(ka), sb.load(kb)), (Some(a), Some(b)) if a == b)
             }
             (ImageSource::InMemory(mem), ImageSource::Lazy { key, byte_len, loader })
             | (ImageSource::Lazy { key, byte_len, loader }, ImageSource::InMemory(mem)) => {

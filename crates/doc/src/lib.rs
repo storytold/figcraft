@@ -1380,6 +1380,8 @@ mod handoff_tests;
 #[cfg(test)]
 mod ids_tests;
 #[cfg(test)]
+mod image_data_tests;
+#[cfg(test)]
 mod print_tests;
 #[cfg(test)]
 mod proto_expr_mode_tests;
