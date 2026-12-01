@@ -604,16 +604,19 @@ fn keep_placed_size(doc: &Document, root: &mut Node, new_component: NodeId, befo
     let unchanged = |other: &Node| (root.width - other.width).abs() <= 1e-6 && (root.height - other.height).abs() <= 1e-6;
     match previous_variant(doc, root, new_component).and_then(|id| doc.node(id)) {
         Some(prev) if unchanged(prev) => return,
-        None => {
-            if before.and_then(|b| b.node(new_component)).is_some_and(unchanged) || !authored_in_component(doc, root) {
-                return;
-            }
-        }
+        None if before.and_then(|b| b.node(new_component)).is_some_and(unchanged) || !authored_in_component(doc, root) => return,
         _ => {}
     }
     let abs = root.child_layout.absolute;
     let width = (abs || root.child_layout.sizing_h == Sizing::Fixed) && (root.width - comp.width).abs() > 1e-6;
     let height = (abs || root.child_layout.sizing_v == Sizing::Fixed) && (root.height - comp.height).abs() > 1e-6;
+    // The carried size is Fixed on that axis, so a main that hugs does not replace it.
+    if width {
+        root.child_layout.sizing_h = Sizing::Fixed;
+    }
+    if height {
+        root.child_layout.sizing_v = Sizing::Fixed;
+    }
     if width || height {
         root.overrides.insert("size".into());
     }

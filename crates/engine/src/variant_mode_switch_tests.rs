@@ -6,7 +6,7 @@
 use serde_json::{Value, json};
 
 use crate::Session;
-use figcraft_doc::{NodeId, NodeKind};
+use figcraft_doc::{NodeId, NodeKind, Sizing};
 
 fn ex(s: &mut Session, cmd: &str, p: Value) -> Value {
     match s.execute(cmd, &p) {
@@ -172,6 +172,40 @@ fn an_unresized_nested_instance_follows_its_main_while_a_stretched_one_keeps_its
     assert!(!plain_n.overrides.contains("size"), "following the main is not a size override");
     let stretched_n = doc.node(stretched).unwrap();
     assert!(stretched_n.width > 150.0, "the stretched copy keeps the component's size, got {}", stretched_n.width);
+}
+
+/// A placed instance under a hugging main, with no size or resizing override yet, keeps the size
+/// it was given and the Fixed sizing that holds it. The rebuild would otherwise take the main's Hug.
+#[test]
+fn a_placed_instance_under_a_hugging_main_keeps_its_fixed_size() {
+    let mut s = Session::new();
+    ex(&mut s, "file.new", json!({}));
+    let glass = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 48, "height": 48, "name": "Glass"})));
+    ex(&mut s, "node.set", json!({"id": glass, "props": {"layout": "horizontal", "padding": 0, "gap": 0, "sizingH": "hug", "sizingV": "hug"}}));
+    ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 48, "height": 48, "parent": glass, "name": "Fill"}));
+    ex(&mut s, "component.create", json!({"ids": [glass]}));
+    let main = {
+        let doc = s.doc().unwrap();
+        let n = doc.node(NodeId(glass)).unwrap();
+        if matches!(n.kind, NodeKind::Component { .. }) { glass } else { n.children[0].0 }
+    };
+    let bar = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 80, "width": 220, "height": 60, "name": "Bar"})));
+    let nested = id_of(&ex(&mut s, "instance.create", json!({"component": main, "x": 0, "y": 0, "parent": bar})));
+    ex(&mut s, "node.set", json!({"id": nested, "props": {"width": 200, "height": 44, "sizingH": "fixed", "sizingV": "fixed"}}));
+    ex(&mut s, "component.create", json!({"ids": [bar]}));
+    let inside = {
+        let doc = s.doc().unwrap();
+        doc.subtree(NodeId(bar)).into_iter().find(|i| doc.node(*i).is_some_and(|n| matches!(n.kind, NodeKind::Instance { .. }))).unwrap()
+    };
+    {
+        let n = s.doc_mut().unwrap().node_mut(inside).unwrap();
+        n.overrides.remove("size");
+        n.overrides.remove("resizing");
+    }
+    crate::components::sync_instance(s.doc_mut().unwrap(), inside);
+    let n = s.doc().unwrap().node(inside).unwrap();
+    assert!(n.width > 150.0 && n.height > 40.0, "the placed size stays, got {}×{}", n.width, n.height);
+    assert_eq!((n.child_layout.sizing_h, n.child_layout.sizing_v), (Sizing::Fixed, Sizing::Fixed), "Hug from the main does not replace it");
 }
 
 /// A glass pane the bar stretches over itself (a 48 variant placed at 244×62) keeps that size when
