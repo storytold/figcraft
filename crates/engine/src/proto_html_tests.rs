@@ -54,3 +54,22 @@ fn a_page_without_frames_is_refused() {
     let r = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})));
     assert!(s.execute("file.exportPrototypeHtml", &json!({"page": r})).is_err(), "not a page");
 }
+
+#[test]
+fn zero_size_frames_are_not_screens() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 200})));
+    let empty = idv(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 0, "height": 200})));
+    ex(&mut s, "proto.interaction.add", json!({"id": a, "dest": empty}));
+    ex(&mut s, "proto.flow.add", json!({"start": empty}));
+
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    assert_eq!(r["frames"], 1);
+    let html = html_of(&r);
+    assert!(screen(&html, 0).contains("class=\"s start\""), "a screen with an image shows first");
+    assert!(!html.contains("href=\"#s1\""), "no link to a screen that isn't there");
+    assert!(r["warnings"].to_string().contains("hidden frames"), "the dropped link is reported");
+
+    ex(&mut s, "edit.delete", json!({"ids": [a]}));
+    assert!(s.execute("file.exportPrototypeHtml", &json!({})).is_err(), "only zero-size frames: nothing to show");
+}

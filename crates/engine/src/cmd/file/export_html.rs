@@ -7,6 +7,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use figcraft_doc::proto::{Action, Transition, Trigger};
+use figcraft_geom::Rect;
 
 use super::export::export_bytes_with;
 use super::*;
@@ -29,11 +30,17 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
     let mut doc = doc.in_srgb().into_owned();
     // Instances play their main component's interactions, as in the player.
     crate::proto_run::play_interactions(&mut doc);
-    let frames: Vec<NodeId> = doc.top_frames(page).into_iter().filter(|f| doc.node(*f).is_some_and(|n| n.visible)).collect();
+    // Zero-size frames have no image, so they are not screens: nothing may start on or link to them.
+    let frames: Vec<(NodeId, Rect)> = doc
+        .top_frames(page)
+        .into_iter()
+        .filter(|f| doc.node(*f).is_some_and(|n| n.visible))
+        .filter_map(|f| doc.world_bounds(f).filter(|b| b.width() > 0.0 && b.height() > 0.0).map(|b| (f, b)))
+        .collect();
     if frames.is_empty() {
-        return Err(EngineError::Disabled(cmd.into(), "the page has no visible frames".into()));
+        return Err(EngineError::Disabled(cmd.into(), "the page has no visible frames with a size".into()));
     }
-    let index: HashMap<NodeId, usize> = frames.iter().enumerate().map(|(i, f)| (*f, i)).collect();
+    let index: HashMap<NodeId, usize> = frames.iter().enumerate().map(|(i, (f, _))| (*f, i)).collect();
     let (background, flows) = match &doc.get(page)?.kind {
         NodeKind::Page { prototype, flows, .. } => (prototype.background, flows.clone()),
         _ => return Err(bad(cmd, "`page` is not a page")),
@@ -41,8 +48,7 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
     let start = flows.iter().find_map(|f| doc.top_level_frame(f.start).and_then(|t| index.get(&t).copied())).unwrap_or(0);
     let mut left_out = BTreeSet::new();
     let mut screens = Vec::with_capacity(frames.len());
-    for (i, &frame) in frames.iter().enumerate() {
-        let Some(area) = doc.world_bounds(frame).filter(|b| b.width() > 0.0 && b.height() > 0.0) else { continue };
+    for (i, &(frame, area)) in frames.iter().enumerate() {
         let setting = ExportSetting { format: ExportFormat::Png, include_bounding_box: true, ..Default::default() };
         let png = export_bytes_with(&doc, &[frame], &setting, (MAX_SIDE / area.width().max(area.height())).min(2.0))?;
         let name = attr_escape(&doc.get(frame)?.name);
@@ -56,7 +62,9 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
             let Some(link) = link_of(&doc, node, &index, &mut left_out) else { continue };
             let href = match &link {
                 Link::Screen(j) => format!("#s{j}"),
-                Link::Back => "javascript:history.back()".into(),
+                // Only back within this page: with no screen visited yet there is nothing to go back to.
+                // shortcut: a file opened with a `#s…` URL from another page counts that page as visited.
+                Link::Back => "javascript:if(location.hash)history.back()".into(),
                 Link::Url { url, .. } => attr_escape(url),
             };
             let target = if matches!(link, Link::Url { new_tab: true, .. }) { " target=\"_blank\" rel=\"noopener noreferrer\"" } else { "" };
