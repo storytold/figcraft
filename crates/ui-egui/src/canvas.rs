@@ -70,6 +70,10 @@ pub struct CanvasState {
     /// Which of the worker's images the texture holds ([`render_worker::Done::frame`]), when it
     /// is one of them: what the next render may hand over patches of.
     tex_frame: Option<u64>,
+    /// The refined image shown before a coarse preview replaced it: drawn over the preview where
+    /// it is sharper (after a zoom out it covers the middle of the view at a finer scale), until
+    /// the refined image of the new view comes.
+    sharp: Option<(egui::TextureHandle, figcraft_render::View)>,
     /// Refined images of the files and pages shown before, newest first: switching back to one
     /// shows its image at once while it renders again, instead of a blank canvas (and, where
     /// renders are slow, a coarse preview).
@@ -166,6 +170,7 @@ impl Default for CanvasState {
             tex_seq: 0,
             highlighter: None,
             tex_frame: None,
+            sharp: None,
             kept: Vec::new(),
             surround: None,
             submitted: None,
@@ -264,6 +269,7 @@ impl CanvasState {
                 self.kept.insert(0, Kept { texture, view, of, seq: self.tex_seq });
             }
             self.tex_coarse = false;
+            self.sharp = None;
             // The worker's image is of the other file or page: this texture is none of its.
             self.tex_frame = None;
             self.tex_skipped = false;
@@ -279,6 +285,31 @@ impl CanvasState {
     /// this too: the canvas isn't shown there, and closing the last file leads to it.
     pub(crate) fn drop_closed(&mut self, open: impl Fn(u64) -> bool) {
         self.kept.retain(|k| open(k.of.0));
+    }
+
+    /// Show a finished render. A coarse preview over a refined image sets that image aside
+    /// ([`Self::sharp`]) on a texture of its own; a refined image drops it.
+    fn take_render(&mut self, ctx: &egui::Context, done: render_worker::Done, filter: egui::TextureOptions) {
+        if !done.coarse {
+            self.sharp = None;
+        } else if !self.tex_coarse
+            && let (Some(texture), Some(view)) = (self.texture.take(), self.tex_view.clone())
+        {
+            self.sharp = Some((texture, view));
+        }
+        self.take_pixels(ctx, done.image, filter);
+        self.tex_frame = (done.frame != 0 && !done.coarse).then_some(done.frame);
+        self.tex_view = Some(done.view);
+        self.tex_of = Some((done.uid, done.page));
+        self.tex_coarse = done.coarse;
+        self.tex_skipped = done.skipped;
+        self.tex_seq = done.seq;
+    }
+
+    /// The refined image to draw over the coarse preview shown, when it is sharper than that.
+    fn sharper(&self) -> Option<&(egui::TextureHandle, figcraft_render::View)> {
+        let preview = self.tex_view.as_ref().filter(|_| self.tex_coarse)?;
+        self.sharp.as_ref().filter(|(_, v)| v.scale > preview.scale)
     }
 
     /// Put a finished render's pixels on the texture, and on the copy kept of it
@@ -537,8 +568,13 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
         _ => None,
     };
     app.canvas.uncovered = background::paint(&painter, rect, bg, image.map(|(_, r)| r), surround);
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     if let Some((texture, image_rect)) = image {
-        painter.image(texture, image_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        painter.image(texture, image_rect, uv, Color32::WHITE);
+        if let Some((sharp, v)) = app.canvas.sharper() {
+            let zoom = app.session.ds().map(|d| d.view.zoom).unwrap_or(1.0);
+            painter.image(sharp.id(), presented_image_rect(app.to_screen(v.origin.0, v.origin.1), v, zoom, ppp, false), uv, Color32::WHITE);
+        }
     }
     drag_sprite::draw(app, &painter, ppp);
     crate::dev_mode::refresh_measurements(app);
@@ -629,14 +665,9 @@ fn accept_render(app: &mut FigApp, ctx: &egui::Context, done: Done, shown: Optio
             Some(HighlighterTexture { texture, view: done.view, of: (done.uid, done.page), generation, coarse: done.coarse, seq: done.seq });
         return;
     }
-    app.canvas.take_pixels(ctx, done.image, filter);
-    app.canvas.tex_frame = (done.frame != 0 && !done.coarse).then_some(done.frame);
-    app.canvas.tex_view = Some(done.view);
-    app.canvas.tex_of = Some((done.uid, done.page));
-    app.canvas.tex_coarse = done.coarse;
-    app.canvas.tex_skipped = done.skipped;
-    app.canvas.tex_seq = done.seq;
-    drag_sprite::arrived(&mut app.canvas, done.at, done.coarse);
+    let (done_at, coarse) = (done.at, done.coarse);
+    app.canvas.take_render(ctx, done, filter);
+    drag_sprite::arrived(&mut app.canvas, done_at, coarse);
 }
 
 /// The image's screen rect; align native-density renders to device pixels to avoid linear filtering
@@ -705,6 +736,9 @@ mod zoom_preview_tests;
 
 #[cfg(test)]
 mod surround_tests;
+
+#[cfg(test)]
+mod sharp_preview_tests;
 
 #[cfg(test)]
 mod tab_switch_tests;
