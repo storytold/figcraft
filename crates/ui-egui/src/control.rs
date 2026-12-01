@@ -1391,6 +1391,10 @@ fn ui_set_panels(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), Strin
         }
         _ => {}
     }
+    // The preview pane in an OS window of its own (true) or over the canvas (false).
+    if let Some(on) = p.get("previewWindow").and_then(Value::as_bool) {
+        app.ui.preview.as_mut().ok_or("no preview is open")?.window = on;
+    }
     // Scroll the presented screen (the full-window player, else the preview pane) to [x, y].
     if let Some(s) = p.get("presentScroll").and_then(Value::as_array) {
         let at = |i: usize| s.get(i).and_then(Value::as_f64).unwrap_or(0.0);

@@ -171,39 +171,45 @@ fn top_bar(p: &mut Presenter, ui: &mut Ui, bar: Rect, now: f64, chrome: Chrome) 
             (BarAction::Inspect, tr_noop("Inspect"), Icon::Code),
         ]
     };
+    // The pane's pop-out button sits next to Close (where the build can open another window).
+    let pop = chrome.pop.map(|windowed| {
+        let label = if windowed { tr_noop("Return preview to the editor") } else { tr_noop("Open preview in a new window") };
+        (BarAction::PopOut, label, if windowed { Icon::PopIn } else { Icon::PopOut })
+    });
+    let split = buttons.len().min(1);
     let mut x = bar.max.x - if chrome.pane { 6.0 } else { 8.0 };
-    for (act, label, icon) in buttons {
+    for (act, label, icon) in buttons[..split].iter().copied().chain(pop).chain(buttons[split..].iter().copied()) {
         let shown = tr(label);
         let w = if chrome.pane { 24.0 } else { ui.painter().layout_no_wrap(shown.to_string(), regular(11.5), text).size().x + 16.0 };
         let br = Rect::from_min_size(pos2(x - w, bar.center().y - 12.0), vec2(w, 24.0));
         x = br.min.x - if chrome.pane { 2.0 } else { 4.0 };
-        let mut resp = ui.interact(br, ui.scope_id().with(("pbar", *label)), Sense::click());
+        let mut resp = ui.interact(br, ui.scope_id().with(("pbar", label)), Sense::click());
         if chrome.pane {
             resp = resp.tip(shown);
         }
-        let on = (*act == BarAction::Comments && p.view.comments) || (*act == BarAction::Inspect && p.view.inspect);
+        let on = (act == BarAction::Comments && p.view.comments) || (act == BarAction::Inspect && p.view.inspect);
         if on {
             ui.painter().rect_filled(br, CornerRadius::same(5), t.accent);
         } else if resp.hovered() {
             ui.painter().rect_filled(br, CornerRadius::same(5), hover);
         }
-        if *act == BarAction::Comments {
+        if act == BarAction::Comments {
             resp = resp.tip(tr("Show comments (Shift+C)"));
         }
-        if *act == BarAction::Inspect {
+        if act == BarAction::Inspect {
             resp = resp.tip(tr("Inspect the layer under the pointer: size, colours, typography"));
         }
         if chrome.pane {
-            icons::paint(ui.painter(), crate::widgets::icon_glyph_rect(br), *icon, if on { t.accent_on } else { t.icon });
+            icons::paint(ui.painter(), crate::widgets::icon_glyph_rect(br), icon, if on { t.accent_on } else { t.icon });
         } else {
             ui.painter().text(br.center(), Align2::CENTER_CENTER, shown, regular(11.5), if on { t.accent_on } else { text });
         }
-        if *act == BarAction::Options {
+        if act == BarAction::Options {
             let menu =
                 crate::right::menu_popup(&resp).width(220.0).show(|ui| options_menu(p, ui, device, settings.responsive, !chrome.view_only, now));
             action = action.or(menu.and_then(|m| m.inner));
         } else if resp.clicked() {
-            action = Some(*act);
+            action = Some(act);
         }
     }
     // Left: the flow picker and the frame's name, clipped before the buttons.

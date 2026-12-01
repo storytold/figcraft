@@ -136,9 +136,13 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "proto.preview",
             "Open prototype preview",
-            "{start? (frame id; default as proto.present)}  a floating preview pane over the canvas that follows edits live",
+            "{start? (frame id; default as proto.present), window? (true: in an OS window of its own, for another screen, where the app can open one; default false)}  a floating preview pane over the canvas that follows edits live",
             false,
-            |s, p| open_player(s, p, "proto.preview", "preview")
+            |s, p| {
+                let start = start_frame(s, p, "proto.preview")?;
+                s.request_ui("preview", json!({"start": start, "window": boolean(p, "window").unwrap_or(false)}));
+                Ok(json!({"start": start}))
+            }
         ),
         spec!("proto.closePreview", "Close prototype preview", "{}", false, |s, _| {
             s.request_ui("preview.close", json!({}));
