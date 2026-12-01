@@ -1,10 +1,12 @@
 //! Saves and renders the window runs on worker threads answer as the commands they stand for.
 #![cfg(not(target_arch = "wasm32"))]
 
+use std::sync::Arc;
 use std::sync::mpsc::channel;
 
 use base64::Engine as _;
 use figcraft_engine::Session;
+use figcraft_engine::file_access::Roots;
 use serde_json::{Value, json};
 
 use crate::control::ControlRequest;
@@ -58,5 +60,27 @@ fn save_chosen_again_while_writing_saves_the_tab_it_was_chosen_in() {
     assert!(app.session.docs[1].is_dirty(), "B was never saved");
     assert_eq!(std::fs::read(&b).unwrap(), b_bytes, "B's file is untouched");
     assert_eq!(app.session.active, 1, "B stays in front");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn save_chosen_again_by_a_confined_request_keeps_its_roots() {
+    let dir = std::env::temp_dir().join(format!("figcraft-save-again-roots-{}", std::process::id()));
+    let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let file = outside.join("doc.figcraft");
+    let mut s = Session::new();
+    s.execute("file.saveAs", &json!({"path": file.to_string_lossy()})).unwrap();
+    let mut app = FigApp::new(s, Box::new(NoServices));
+    app.session.execute("shape.rectangle", &json!({"width": 10, "height": 10})).unwrap();
+    app.save_in_background();
+    // Edited, then Save chosen by a request confined to `inside` while the first save is written.
+    app.session.execute("shape.rectangle", &json!({"x": 50, "width": 10, "height": 10})).unwrap();
+    let inside_path = inside.display().to_string();
+    let roots = Arc::new(Roots::new(std::slice::from_ref(&inside_path), std::slice::from_ref(&inside_path)).unwrap());
+    figcraft_engine::file_access::confined(Some(&roots), || app.save_in_background());
+    crate::control_async::finish_saves(&mut app);
+    assert!(app.session.ds().unwrap().is_dirty(), "the confined Save didn't write outside its roots");
     let _ = std::fs::remove_dir_all(&dir);
 }

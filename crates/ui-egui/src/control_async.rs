@@ -13,6 +13,7 @@ use base64::Engine as _;
 use egui::Context;
 use figcraft_doc::{ExportFormat, ExportSize, NodeId};
 use figcraft_engine::cmd::file::{CompletedNativeSave, PreparedNativeSave, export_bytes, export_ids};
+use figcraft_engine::file_access::Roots;
 use serde_json::{Value, json};
 
 use crate::control::{ControlReply, ControlRequest, in_document};
@@ -30,8 +31,9 @@ pub(crate) struct AsyncControl {
     rx: Receiver<DoneSave>,
     in_flight: usize,
     /// The tabs Save was chosen in while a save was being written: each is saved in turn once
-    /// that one is committed, whichever tab is in front by then.
-    save_again: Vec<u64>,
+    /// that one is committed, whichever tab is in front by then, under the file access roots the
+    /// choice was made in (an agent's shortcut keeps its own).
+    save_again: Vec<(u64, Option<Arc<Roots>>)>,
 }
 
 impl Default for AsyncControl {
@@ -82,10 +84,10 @@ fn finish(app: &mut FigApp, done: DoneSave) {
         DoneSave::Ui(Err(err)) => app.show_error(err),
     }
     while !app.async_control.has_in_flight() && !app.async_control.save_again.is_empty() {
-        let uid = app.async_control.save_again.remove(0);
+        let (uid, roots) = app.async_control.save_again.remove(0);
         let Some(i) = app.session.docs.iter().position(|d| d.uid == uid) else { continue };
         let front = std::mem::replace(&mut app.session.active, i);
-        app.save_in_background();
+        figcraft_engine::file_access::confined(roots.as_ref(), || app.save_in_background());
         if front < app.session.docs.len() {
             app.session.active = front;
         }
@@ -103,7 +105,7 @@ pub(crate) fn waits_for_save(app: &FigApp, r: &ControlRequest) -> bool {
 }
 
 /// Write `prepared` (a panic is an error, so the save in flight always ends).
-fn write(prepared: PreparedNativeSave, roots: Option<&Arc<figcraft_engine::file_access::Roots>>) -> Result<CompletedNativeSave, String> {
+fn write(prepared: PreparedNativeSave, roots: Option<&Arc<Roots>>) -> Result<CompletedNativeSave, String> {
     figcraft_engine::file_access::confined(roots, || figcraft_engine::guard::run("file.save", || prepared.write())).map_err(|e| e.to_string())
 }
 
@@ -112,10 +114,12 @@ fn write(prepared: PreparedNativeSave, roots: Option<&Arc<figcraft_engine::file_
 /// Save As dialog.
 pub(crate) fn spawn_ui_save(app: &mut FigApp) -> bool {
     if app.async_control.has_in_flight() {
-        if let Ok(uid) = app.session.ds().map(|d| d.uid)
-            && !app.async_control.save_again.contains(&uid)
-        {
-            app.async_control.save_again.push(uid);
+        if let Ok(uid) = app.session.ds().map(|d| d.uid) {
+            let roots = figcraft_engine::file_access::current();
+            let same = |(u, r): &(u64, Option<Arc<Roots>>)| *u == uid && r.as_ref().map(Arc::as_ptr) == roots.as_ref().map(Arc::as_ptr);
+            if !app.async_control.save_again.iter().any(same) {
+                app.async_control.save_again.push((uid, roots));
+            }
         }
         return true;
     }
