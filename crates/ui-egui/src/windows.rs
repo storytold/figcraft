@@ -674,6 +674,15 @@ pub(crate) fn answer_close(app: &mut FigApp, ctx: &Context, answer: CloseAnswer)
 /// on when that dialog saved it ([`confirm_close`]). A save that fails shows why and keeps the
 /// window open.
 fn save_then_close(app: &mut FigApp, ctx: &Context) {
+    // A save writing or held: saving now could finish before it, and its older snapshot would
+    // land on the file after. Ask again each pass until it committed; the saves below then
+    // snapshot against that baseline, and closing goes on only once they succeeded.
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::control_async::save_waits(app) {
+        app.ui.save_on_close = true;
+        crate::repaint_in(ctx, 0.05);
+        return;
+    }
     let files: Vec<u64> = app.session.docs.iter().filter(|d| app.shows(d.uid) && d.is_dirty() && d.branch_of.is_none()).map(|d| d.uid).collect();
     for uid in files {
         let Some(i) = app.session.docs.iter().position(|d| d.uid == uid) else { continue };

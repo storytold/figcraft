@@ -13,7 +13,9 @@ impl FigApp {
         }
         let Ok(name) = self.session.doc().map(|d| d.name.clone()) else { return };
         self.pick_save(i18n::tr("Save as"), &format!("{name}.figcraft"), &["figcraft", "fig"], |app, mut p| {
-            if p.extension().is_none_or(OsStr::is_empty) {
+            // A name the system dialog confirmed (with its extension) may replace a file there.
+            let confirmed = p.extension().is_some_and(|e| !e.is_empty());
+            if !confirmed {
                 if !p.set_extension("figcraft") {
                     app.toast(i18n::tr("Use the .figcraft or .fig extension."));
                     return;
@@ -37,7 +39,7 @@ impl FigApp {
             // Another save in flight: this one waits for it, or that older snapshot could land
             // on this file after it (see `control_async`).
             #[cfg(not(target_arch = "wasm32"))]
-            if crate::control_async::hold_save_as(app, &p.to_string_lossy()) {
+            if crate::control_async::hold_save_as(app, &p.to_string_lossy(), confirmed) {
                 return;
             }
             if let Some(r) = app.run("file.saveAs", json!({"path": p.to_string_lossy()})) {

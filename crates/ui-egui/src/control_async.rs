@@ -51,6 +51,9 @@ struct HeldSave {
     uid: u64,
     /// `None`: a Save to the file's own path; `Some`: a Save As to this path.
     path: Option<String>,
+    /// A Save As whose path the system dialog confirmed (it may replace a file there). A name
+    /// typed without an extension was not: if a file appears there while it waits, it is refused.
+    confirmed: bool,
     /// The file-access roots it was asked under (an agent's batch confines it as when pressed).
     roots: Option<Arc<Roots>>,
 }
@@ -79,23 +82,36 @@ pub(crate) fn saves_busy(app: &FigApp) -> bool {
     app.async_control.in_flight > 0 || !app.ui.auto_saving.is_empty()
 }
 
-/// Whether control request `r` is a `file.save` that must wait for a save in flight.
+/// Whether control request `r` writes the document file (`file.save`, or a `file.saveAs` to a
+/// path) and must wait for a save in flight: written first, it could be overwritten by that
+/// older snapshot.
 pub(crate) fn save_must_wait(app: &FigApp, r: &ControlRequest) -> bool {
-    r.method == "engine.execute" && r.params.get("command").and_then(Value::as_str) == Some("file.save") && saves_busy(app)
+    let writes = match r.params.get("command").and_then(Value::as_str) {
+        Some("file.save") => true,
+        Some("file.saveAs") => r.params.get("params").and_then(|p| p.get("path")).is_some_and(|p| !p.is_null()),
+        _ => false,
+    };
+    r.method == "engine.execute" && writes && saves_busy(app)
+}
+
+/// Whether a save must wait before writing: one is writing, or saves are held to run first.
+pub(crate) fn save_waits(app: &FigApp) -> bool {
+    saves_busy(app) || app.async_control.has_in_flight()
 }
 
 /// Hold a Save until the save in flight commits. Returns `true` when it was held.
 pub(crate) fn hold_ui_save(app: &mut FigApp) -> bool {
-    hold(app, None)
+    hold(app, None, true)
 }
 
 /// Hold a Save As to `path` until the save in flight commits: written now, it could be
-/// overwritten by that older snapshot. Returns `true` when it was held.
-pub(crate) fn hold_save_as(app: &mut FigApp, path: &str) -> bool {
-    hold(app, Some(path.to_string()))
+/// overwritten by that older snapshot. `confirmed`: the system dialog confirmed the path (see
+/// [`HeldSave::confirmed`]). Returns `true` when it was held.
+pub(crate) fn hold_save_as(app: &mut FigApp, path: &str, confirmed: bool) -> bool {
+    hold(app, Some(path.to_string()), confirmed)
 }
 
-fn hold(app: &mut FigApp, path: Option<String>) -> bool {
+fn hold(app: &mut FigApp, path: Option<String>, confirmed: bool) -> bool {
     if !saves_busy(app) {
         return false;
     }
@@ -106,7 +122,7 @@ fn hold(app: &mut FigApp, path: Option<String>) -> bool {
     if path.is_none() && held.iter().any(|h| h.uid == uid && h.path.is_none()) {
         return true;
     }
-    held.push(HeldSave { uid, path, roots });
+    held.push(HeldSave { uid, path, confirmed, roots });
     true
 }
 
@@ -171,16 +187,13 @@ fn run_held_save(app: &mut FigApp, ctx: &Context) {
         // synchronously), then give the front back to the tab the user is on.
         let front = app.session.docs.get(app.session.active).map(|d| d.uid);
         app.session.active = i;
-        figcraft_engine::file_access::confined(held.roots.as_ref(), || match &held.path {
-            None => app.save(),
-            Some(path) => {
-                if let Some(r) = app.run("file.saveAs", json!({"path": path})) {
-                    crate::dialogs::file_saved(app, &r);
-                }
-            }
-        });
+        let ok = figcraft_engine::file_access::confined(held.roots.as_ref(), || run_held(app, &held));
         if let Some(j) = front.and_then(|uid| app.session.docs.iter().position(|d| d.uid == uid)) {
             app.session.active = j;
+        }
+        // A held save that failed (its error is shown) keeps a waiting quit from closing on it.
+        if !ok {
+            cancel_quit(app);
         }
         ctx.request_repaint();
     }
@@ -188,6 +201,34 @@ fn run_held_save(app: &mut FigApp, ctx: &Context) {
         app.async_control.quit_after_saves = false;
         ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
     }
+}
+
+/// Run one held save for the tab in front. Returns whether it saved or started writing (a
+/// background Save that fails later cancels a waiting quit from [`poll`]).
+fn run_held(app: &mut FigApp, held: &HeldSave) -> bool {
+    let Some(path) = &held.path else {
+        let writing = app.async_control.in_flight;
+        app.save();
+        return app.async_control.in_flight > writing || app.session.docs.iter().find(|d| d.uid == held.uid).is_some_and(|d| !d.is_dirty());
+    };
+    // A name typed without an extension was checked for an existing file when it was chosen,
+    // not since: check again, as then, before writing.
+    if !held.confirmed {
+        match std::path::Path::new(path).try_exists() {
+            Ok(false) => {}
+            Ok(true) => {
+                app.toast(crate::i18n::tr("A .figcraft file with this name already exists. Choose its full name to confirm replacement."));
+                return false;
+            }
+            Err(e) => {
+                app.toast(e.to_string());
+                return false;
+            }
+        }
+    }
+    let Some(r) = app.run("file.saveAs", json!({"path": path})) else { return false };
+    crate::dialogs::file_saved(app, &r);
+    true
 }
 
 /// Test hook: poll until no save is writing or held (a background Save commits from [`poll`]).

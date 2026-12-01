@@ -55,10 +55,86 @@ fn a_save_as_during_a_background_save_waits_for_it() {
     rectangle(&mut app, 0);
     app.save();
     rectangle(&mut app, 20);
-    assert!(crate::control_async::hold_save_as(&mut app, &path), "Save As to the same file waits");
+    assert!(crate::control_async::hold_save_as(&mut app, &path, true), "Save As to the same file waits");
     assert_eq!(crate::control_async::counts(&app), (1, 1));
     settle(&mut app, &ctx);
     assert_eq!(rectangles_in(&path), 2, "the newer Save As is the last write");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn control(command: &str, params: serde_json::Value) -> crate::control::ControlRequest {
+    crate::control::ControlRequest {
+        roots: None,
+        id: json!(1),
+        method: "engine.execute".into(),
+        params: json!({"command": command, "params": params}),
+        reply: std::sync::mpsc::channel().0,
+        state: Default::default(),
+    }
+}
+
+#[test]
+fn a_control_save_as_to_a_path_waits_for_a_save_in_flight() {
+    let (mut app, dir, path) = saved_app("control-save-as");
+    let ctx = egui::Context::default();
+    let save_as = control("file.saveAs", json!({"path": path}));
+    let download = control("file.saveAs", json!({"data": true}));
+    assert!(!crate::control_async::save_must_wait(&app, &save_as), "nothing in flight: it runs");
+    rectangle(&mut app, 0);
+    app.save();
+    assert!(crate::control_async::save_must_wait(&app, &save_as), "a write to disk waits its turn");
+    assert!(crate::control_async::save_must_wait(&app, &control("file.save", json!({}))));
+    assert!(!crate::control_async::save_must_wait(&app, &download), "a download writes no file");
+    settle(&mut app, &ctx);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_held_save_as_that_fails_keeps_a_waiting_quit_open() {
+    let (mut app, dir, path) = saved_app("held-fail");
+    let ctx = egui::Context::default();
+    rectangle(&mut app, 0);
+    app.save();
+    let nowhere = dir.join("missing-folder").join("b.figcraft").to_string_lossy().to_string();
+    assert!(crate::control_async::hold_save_as(&mut app, &nowhere, true));
+    crate::windows::quit(&mut app, &ctx);
+    settle(&mut app, &ctx);
+    assert!(!app.ui.quit, "the failed Save As keeps the app open so its error is seen");
+    assert_eq!(rectangles_in(&path), 1, "the background Save before it was written");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_held_save_as_to_an_unconfirmed_name_refuses_a_file_made_meanwhile() {
+    let (mut app, dir, _) = saved_app("held-unconfirmed");
+    let ctx = egui::Context::default();
+    rectangle(&mut app, 0);
+    app.save();
+    let typed = dir.join("typed.figcraft");
+    assert!(crate::control_async::hold_save_as(&mut app, &typed.to_string_lossy(), false));
+    // Another program makes that file while the Save As waits.
+    std::fs::write(&typed, b"theirs").unwrap();
+    settle(&mut app, &ctx);
+    assert_eq!(std::fs::read(&typed).unwrap(), b"theirs", "not replaced without a confirmation");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_close_prompts_save_waits_for_a_save_in_flight() {
+    let (mut app, dir, path) = saved_app("close-save");
+    let ctx = egui::Context::default();
+    rectangle(&mut app, 0);
+    app.save();
+    rectangle(&mut app, 20);
+    // Close, then Save in the unsaved-changes question, while the first Save still writes.
+    app.ui.save_on_close = true;
+    crate::windows::confirm_close(&mut app, &ctx);
+    assert!(app.ui.save_on_close, "it waits for the save in flight");
+    assert!(app.session.ds().unwrap().is_dirty());
+    settle(&mut app, &ctx);
+    crate::windows::confirm_close(&mut app, &ctx);
+    assert!(!app.ui.save_on_close);
+    assert_eq!(rectangles_in(&path), 2, "the newest snapshot is the last write");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

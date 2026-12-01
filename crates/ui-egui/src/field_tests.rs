@@ -606,6 +606,9 @@ fn the_save_shortcut_saves_from_a_field_with_what_was_typed() {
         for _ in 0..3 {
             u.frame(vec![]);
         }
+        // The Save writes in the background and commits once polled.
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::control_async::wait_for_saves(&mut u.app, &u.ctx);
         assert_eq!(geom(&u, a).0, x, "{shortcut}: what was typed is committed");
         assert!(!crate::a11y::field_focused(&u.ctx), "{shortcut}: the field let go");
         assert!(!u.app.session.ds().unwrap().is_dirty(), "{shortcut}: saved");
