@@ -4,7 +4,7 @@
 version: 'v0.0.3'
 workflows:
     '.github/workflows/cache-prune.yml':
-        - 'step-security/harden-runner@v2.22.4'
+        - 'step-security/harden-runner@v2.23.0'
         - 'storytold/craft-common-actions@main'
     '.github/workflows/ci.yml': []
     '.github/workflows/freebsd.yml': []
@@ -52,11 +52,6 @@ dependencies:
         commit: 'sha1-8dd607977d06adf4ed49b190381e74c17a9dd25f'
         owner_id: 88700172
         repo_id: 1249865941
-    'step-security/harden-runner@v2.22.4':
-        ref: 'v2.22.4'
-        commit: 'sha1-1d88384fd173af6ecb012dfd0264a306b711241a'
-        owner_id: 88700172
-        repo_id: 422287306
     'step-security/harden-runner@v2.23.0':
         ref: 'v2.23.0'
         commit: 'sha1-aebdcf6156ab6691adf63218240e476564a1ed4c'
@@ -64,7 +59,7 @@ dependencies:
         repo_id: 422287306
     'storytold/craft-common-actions@main':
         ref: 'main'
-        commit: 'sha1-be5bc5fc0f00cc0e20023f0d64f077de13e9da32'
+        commit: 'sha1-bc70e5d7f90828265b20708399a2265e62b9b7d6'
         owner_id: 76897702
         repo_id: 1414429108
         uses:
