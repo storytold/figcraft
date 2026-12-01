@@ -94,13 +94,13 @@ fn shown_text(doc: &Document, id: NodeId) -> String {
         .unwrap_or_default()
 }
 
-/// Publish the kit and save it in a folder of its own; its path.
-fn published_kit() -> String {
-    let dir = std::env::temp_dir().join(format!("figcraft-relink-{}", std::process::id()));
+/// Publish the kit (with `publish`'s params) and save it in a folder of its own; its path.
+fn published_kit(folder: &str, publish: Value) -> String {
+    let dir = std::env::temp_dir().join(format!("figcraft-relink-{folder}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut lib = Session::new();
     open(&mut lib, &kit(), "kit.json");
-    ex(&mut lib, "library.publish", json!({}));
+    ex(&mut lib, "library.publish", publish);
     let path = dir.join("kit.figcraft").to_string_lossy().into_owned();
     ex(&mut lib, "file.saveAs", json!({"path": path}));
     path
@@ -108,7 +108,7 @@ fn published_kit() -> String {
 
 #[test]
 fn frames_link_to_the_library_components_of_their_key() {
-    let kit = published_kit();
+    let kit = published_kit("all", json!({}));
     let mut s = Session::new();
     open(&mut s, &screen(), "screen.json");
     let err = s.execute("library.relink", &json!({})).unwrap_err().to_string();
@@ -150,4 +150,19 @@ fn frames_link_to_the_library_components_of_their_key() {
     ex(&mut s, "edit.undo", json!({}));
     let go = layer(s.doc().unwrap(), "Go", |_| true);
     assert!(matches!(go.kind, NodeKind::Frame) && go.plugin_data.contains_key(FIGMA_MAIN_KEY));
+}
+
+#[test]
+fn a_component_the_library_holds_only_as_a_dependency_is_not_linked() {
+    // The Button is left out of the publish, so it is in the snapshot only because the Card uses it.
+    let kit = published_kit("card-only", json!({"exclude": ["Button"]}));
+    let mut s = Session::new();
+    open(&mut s, &screen(), "screen.json");
+    ex(&mut s, "library.add", json!({"path": kit}));
+    ex(&mut s, "library.relink", json!({}));
+    healthy(&s);
+    let doc = s.doc().unwrap();
+    let go = layer(doc, "Go", |_| true);
+    assert!(matches!(go.kind, NodeKind::Frame) && go.plugin_data.contains_key(FIGMA_MAIN_KEY), "the library doesn't offer the Button");
+    assert!(main_of(layer(doc, "Promo", |_| true)).is_some_and(|c| doc.is_remote(c)), "it offers the Card");
 }

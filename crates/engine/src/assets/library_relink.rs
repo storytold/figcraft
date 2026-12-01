@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::Result;
 use crate::components::{MainPaths, inside_instance, rebase_instance_with, sync_instance};
-use crate::library::import;
+use crate::library::{asset_root, import};
 
 /// The frames of `doc` (not inside an instance) that wait for a library component: each with the
 /// key of that component.
@@ -29,11 +29,14 @@ pub fn unlinked(doc: &Document) -> usize {
     waiting(doc).len()
 }
 
-/// The components of library `lib` by their key.
+/// The components library `lib` offers, by their key: not those it holds only because an offered
+/// one uses them.
 fn keyed_components(lib: &PublishedLibrary) -> BTreeMap<&str, NodeId> {
+    let offered = |id| asset_root(&lib.doc, id).and_then(|r| lib.manifest.component(r)).is_some_and(|a| a.published);
     let mut out = BTreeMap::new();
     for n in lib.doc.nodes() {
         if matches!(n.kind, NodeKind::Component { .. })
+            && offered(n.id)
             && let Some(k) = n.plugin_data.get("fig.key")
         {
             out.entry(k.as_str()).or_insert(n.id);
