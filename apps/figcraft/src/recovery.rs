@@ -49,9 +49,9 @@ pub struct Recovery {
     _lock: File,
     /// What was copied of each document, and the write in flight.
     written: HashMap<u64, Copy>,
-    /// Cancelled in-flight writes whose cleanup runs on a tiny helper thread so the UI thread never
-    /// blocks on `join()`. Reaped non-blockingly in `tick()` and joined on `finish()`.
-    stale: Vec<JoinHandle<()>>,
+    /// Copies dropped while their write was in flight (by document): a helper thread waits for the
+    /// write and removes the copy, so the UI thread never waits on a slow write.
+    stale: Vec<(u64, JoinHandle<()>)>,
     /// When (UI clock) the next copies are due.
     next: f64,
     /// Copies of online files from earlier runs, kept until their outcome is known.
@@ -184,40 +184,30 @@ impl Recovery {
     }
 
     fn reap_stale(&mut self) {
-        let mut i = 0;
-        while i < self.stale.len() {
-            if self.stale[i].is_finished() {
-                let h = self.stale.swap_remove(i);
-                let _ = h.join();
-            } else {
-                i += 1;
-            }
+        for (_, h) in self.stale.extract_if(.., |(_, h)| h.is_finished()) {
+            let _ = h.join();
         }
     }
 
-    fn cancel_in_flight(stale: &mut Vec<JoinHandle<()>>, mut w: Copy, path: PathBuf, note: PathBuf, wait: bool) {
-        if wait {
-            w.join();
-            let _ = std::fs::remove_file(&path);
-            let _ = std::fs::remove_file(&note);
-            return;
-        }
-        if let Some((_, cancel, h)) = w.flight.take() {
+    /// Drop document `uid`'s copy: a write in flight is cancelled, and the copy is removed once it
+    /// ended (on a helper thread unless `wait`), so the write can't bring it back.
+    fn cancel_in_flight(stale: &mut Vec<(u64, JoinHandle<()>)>, uid: u64, mut w: Copy, path: PathBuf, note: PathBuf, wait: bool) {
+        let flight = w.flight.take();
+        let finished = flight.as_ref().is_none_or(|f| f.2.is_finished());
+        if let Some((_, cancel, _)) = &flight {
             cancel.store(true, Ordering::Release);
-            if h.is_finished() {
+        }
+        let cleanup = move || {
+            if let Some((_, _, h)) = flight {
                 let _ = h.join();
-                let _ = std::fs::remove_file(&path);
-                let _ = std::fs::remove_file(&note);
-            } else if let Ok(cleanup) = std::thread::Builder::new().name("recovery-cleanup".into()).spawn(move || {
-                let _ = h.join();
-                let _ = std::fs::remove_file(&path);
-                let _ = std::fs::remove_file(&note);
-            }) {
-                stale.push(cleanup);
             }
-        } else {
             let _ = std::fs::remove_file(&path);
             let _ = std::fs::remove_file(&note);
+        };
+        if wait || finished {
+            cleanup();
+        } else if let Ok(h) = std::thread::Builder::new().name("recovery-cleanup".into()).spawn(cleanup) {
+            stale.push((uid, h));
         }
     }
 
@@ -228,9 +218,16 @@ impl Recovery {
             let note = path.with_extension(ONLINE);
             if !needs_copy(s, d) {
                 if let Some(w) = self.written.remove(&d.uid) {
-                    Self::cancel_in_flight(&mut self.stale, w, path, note, wait);
+                    Self::cancel_in_flight(&mut self.stale, d.uid, w, path, note, wait);
                 }
                 continue;
+            }
+            // A dropped copy's cleanup would remove the new copy: it ends first.
+            if let Some(k) = self.stale.iter().position(|(uid, _)| *uid == d.uid) {
+                if !wait && !self.stale[k].1.is_finished() {
+                    continue;
+                }
+                let _ = self.stale.swap_remove(k).1.join();
             }
             let entry = self.written.entry(d.uid).or_default();
             // An emergency save must copy the newest revision: let the write in flight finish first.
@@ -296,7 +293,7 @@ impl Recovery {
             if let Some(w) = self.written.remove(&uid) {
                 let path = self.dir.join(format!("{uid}.figcraft"));
                 let note = self.dir.join(format!("{uid}.{ONLINE}"));
-                Self::cancel_in_flight(&mut self.stale, w, path, note, wait);
+                Self::cancel_in_flight(&mut self.stale, uid, w, path, note, wait);
             }
         }
     }
@@ -329,7 +326,7 @@ impl Recovery {
             cancel.store(true, Ordering::Release);
             let _ = h.join();
         }
-        for h in stale {
+        for (_, h) in stale {
             let _ = h.join();
         }
         drop(_lock);

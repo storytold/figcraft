@@ -140,6 +140,7 @@ impl Session {
         let mut changed_main = false;
         #[cfg(not(target_arch = "wasm32"))]
         let started = std::time::Instant::now();
+        #[cfg(not(target_arch = "wasm32"))]
         let mut processed = 0usize;
         while let Some(m) = waiting.next() {
             // Keep the UI event loop responsive when a peer sends a burst of large batches:
@@ -150,7 +151,10 @@ impl Session {
                 still_waiting.extend(waiting);
                 break;
             }
-            processed += 1;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                processed += 1;
+            }
             match m {
                 ServerMsg::Branches(list) => {
                     self.live_branches_welcome(id, list);

@@ -36,11 +36,7 @@ pub(crate) struct StoredVersion {
 impl StoredVersion {
     /// Copy an already-compressed member verbatim from `source` without decompressing or
     /// recompressing it. Returns `None` if the member is absent or cannot be raw-copied.
-    pub(crate) fn from_raw_zip<R: Read + Seek>(
-        source: &mut ZipArchive<R>,
-        name: &str,
-        images: BTreeMap<String, ImageData>,
-    ) -> Option<Self> {
+    pub(crate) fn from_raw_zip<R: Read + Seek>(source: &mut ZipArchive<R>, name: &str, images: BTreeMap<String, ImageData>) -> Option<Self> {
         let entry = source.by_name_raw(name.as_bytes()).ok()?;
         let mut cursor = Cursor::new(Vec::with_capacity(usize::try_from(entry.compressed_size()).unwrap_or(0).saturating_add(128)));
         {
@@ -99,10 +95,7 @@ pub(crate) fn deflate_options(large_file: bool) -> SimpleFileOptions {
 }
 
 pub(crate) fn stored_options(large_file: bool) -> SimpleFileOptions {
-    SimpleFileOptions::default()
-        .compression_method(CompressionMethod::Stored)
-        .last_modified_time(DateTime::default())
-        .large_file(large_file)
+    SimpleFileOptions::default().compression_method(CompressionMethod::Stored).last_modified_time(DateTime::default()).large_file(large_file)
 }
 
 /// Replaces the opening `{` of a serialized JSON object with `,` so it merges directly after

@@ -667,7 +667,7 @@ fn load_archive<R: std::io::Read + std::io::Seek>(
     }
     let mut budget = MAX_VERSION_BYTES;
     let versions = read_versions(z, raw.as_deref_mut(), "versions", &images, &mut issues, &mut budget, &mut unpacked);
-    let branches = read_branches(z, raw.as_deref_mut(), &images, &mut issues, &mut unpacked);
+    let branches = read_branches(z, raw, &images, &mut issues, &mut unpacked);
     // Images only the version history or branches use stay with them.
     let branch_images =
         branches.iter().flat_map(|b| b.base.images.keys().chain(b.head.images.keys()).chain(b.versions.iter().flat_map(|v| v.images().keys())));

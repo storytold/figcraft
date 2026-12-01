@@ -323,6 +323,35 @@ fn saving_or_closing_waits_for_a_slow_write_so_the_copy_does_not_come_back() {
 }
 
 #[test]
+fn a_copy_made_after_a_dropped_one_is_not_removed_with_it() {
+    let root = root("recopy");
+    let mut s = edited();
+    let mut r = Recovery::start(&root).unwrap();
+    let dir = std::fs::read_dir(&root).unwrap().flatten().next().unwrap().path();
+    let uid = s.docs[0].uid;
+    let copy = dir.join(format!("{uid}.figcraft"));
+    let (go, held) = std::sync::mpsc::channel::<()>();
+    let to = copy.clone();
+    r.hold(
+        uid,
+        1,
+        std::thread::spawn(move || {
+            let _ = held.recv();
+            std::fs::write(to, b"stale").is_ok()
+        }),
+    );
+    // Saved while its copy is still being written: the copy is dropped once that write ends.
+    s.ds_mut().unwrap().mark_saved();
+    r.write(&s, false);
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 0, "width": 10, "height": 10})).unwrap();
+    r.write(&s, false);
+    go.send(()).unwrap();
+    r.write(&s, true);
+    assert!(std::fs::read(&copy).is_ok_and(|b| b != b"stale"), "the new edit's copy is kept");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn an_emergency_save_waits_for_the_write_in_flight_and_copies_the_newest_revision() {
     let root = root("slow-emergency");
     let s = edited();

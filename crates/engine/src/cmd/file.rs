@@ -499,6 +499,9 @@ fn cycle_doc(s: &mut Session, dir: i64) -> Result<Value> {
 mod rest_import_tests;
 
 #[cfg(test)]
+mod background_save_tests;
+
+#[cfg(test)]
 mod staging_write_tests;
 
 #[cfg(test)]

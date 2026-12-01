@@ -827,6 +827,11 @@ fn route_queued(app: &mut FigApp, ctx: &Context, viewport: egui::ViewportId, now
         app.control_queue.push(r);
         return;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::control_async::waits_for_save(app, &r) {
+        app.control_queue.push(r);
+        return;
+    }
     if !r.begin() {
         return;
     }

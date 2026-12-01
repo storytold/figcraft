@@ -87,6 +87,16 @@ impl FigApp {
         self.show_error(i18n::trf("{name} wasn't saved: {why}", &[("name", &name), ("why", &why)]));
     }
 
+    /// [`save`](Self::save), writing a native file on another thread so a large one doesn't
+    /// freeze the window (Save in the menu and its shortcut).
+    pub fn save_in_background(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::control_async::spawn_ui_save(self) {
+            return;
+        }
+        self.save();
+    }
+
     pub fn save(&mut self) {
         // A branch tab saves its main file.
         let tab = figcraft_engine::branches::file_tab(&self.session);
@@ -98,10 +108,6 @@ impl FigApp {
             .and_then(|d| d.path.as_deref())
             .is_some_and(|path| !Path::new(path).extension().and_then(OsStr::to_str).is_some_and(|e| e.eq_ignore_ascii_case("fig")));
         if native_path {
-            #[cfg(not(target_arch = "wasm32"))]
-            if crate::control_async::spawn_ui_save(self) {
-                return;
-            }
             if self.run("file.save", json!({})).is_some() {
                 self.toast(i18n::tr("Saved"));
             }
