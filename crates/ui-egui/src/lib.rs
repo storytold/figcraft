@@ -123,6 +123,8 @@ mod display_name_tests;
 #[cfg(test)]
 mod draw_mode_toolbar_tests;
 #[cfg(test)]
+mod docked_panel_tests;
+#[cfg(test)]
 mod drop_position_tests;
 #[cfg(test)]
 mod duplicate_paint_tests;
@@ -722,6 +724,8 @@ pub struct UiState {
     pub plugins_manage: plugins_ui::PluginsWindow,
     /// A plugin command's parameters form, when open.
     pub plugin_form: Option<plugins_ui::PluginForm>,
+    /// The plugins whose docked panels were open last frame: a newly docked one shows its tab.
+    pub docked_plugins: Vec<String>,
     /// Live sessions: remote cursors as drawn, the Join dialog.
     pub live: live::LiveUi,
     /// Home ▸ Online.
@@ -863,6 +867,7 @@ impl Default for UiState {
             plugins_window: false,
             plugins_manage: plugins_ui::PluginsWindow::default(),
             plugin_form: None,
+            docked_plugins: Vec::new(),
             live: live::LiveUi::default(),
             online: online::OnlineUi::default(),
             confirm_close: false,

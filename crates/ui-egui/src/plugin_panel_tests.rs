@@ -27,8 +27,14 @@ pub(crate) fn panel_module() -> Vec<u8> {
         {"type": "image", "label": "Too wide", "data": png(5000, 1)},
         {"type": "slider", "name": "opacity", "label": "Opacity", "min": 0, "max": 100, "value": 0},
         {"type": "button", "name": "go", "label": "Go"}
-    ]})
-    .to_string();
+    ]});
+    module_showing(&spec)
+}
+
+/// A plugin whose first call shows panel `spec` and whose later calls (the panel's events) make a
+/// rectangle.
+pub(crate) fn module_showing(spec: &Value) -> Vec<u8> {
+    let spec = spec.to_string();
     let rect = r#"{"x":0,"y":0,"width":10,"height":10}"#;
     let wat = format!(
         r#"(module

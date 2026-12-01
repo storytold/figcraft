@@ -102,8 +102,14 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) -> bool {
     y += 44.0;
     ui.painter().line_segment([pos2(r.min.x + 18.0, y), pos2(r.max.x - 18.0, y)], Stroke::new(1.0, t.border));
     y += 12.0;
-    let items =
-        [(Icon::Page, tr("File"), Some(LeftTab::File)), (Icon::Assets, tr("Assets"), Some(LeftTab::Assets)), (Icon::Styles, tr("Variables"), None)];
+    let mut items = vec![
+        (Icon::Page, tr("File"), Some(LeftTab::File)),
+        (Icon::Assets, tr("Assets"), Some(LeftTab::Assets)),
+        (Icon::Styles, tr("Variables"), None),
+    ];
+    if crate::dialogs::plugins_ui::any_docked(app) {
+        items.push((Icon::Actions, tr("Plugins"), Some(LeftTab::Plugins)));
+    }
     for (icon, label, tab) in items {
         let ir = Rect::from_center_size(pos2(r.center().x, y + 18.0), vec2(40.0, 36.0));
         let hit = Rect::from_min_max(pos2(r.min.x, y), pos2(r.max.x, y + 56.0));
@@ -158,8 +164,12 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
     let rtl = crate::widgets::rtl(ui);
     let align = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
     let fx = |x: f32| crate::widgets::flip_x(rtl, head, x);
-    if app.ui.left_tab == LeftTab::Assets {
-        ui.painter().text(pos2(fx(head.min.x + 16.0), head.min.y + 24.0), align, tr("Assets"), semibold(13.0), t.text);
+    if let Some(title) = match app.ui.left_tab {
+        LeftTab::Assets => Some(tr("Assets")),
+        LeftTab::Plugins => Some(tr("Plugins")),
+        LeftTab::File => None,
+    } {
+        ui.painter().text(pos2(fx(head.min.x + 16.0), head.min.y + 24.0), align, title, semibold(13.0), t.text);
     } else {
         let main_idx = figcraft_engine::branches::file_tab(&app.session);
         let on_branch = app.session.ds().ok().is_some_and(|d| d.branch_of.is_some());
@@ -203,6 +213,7 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
             layers(app, ui);
         }
         LeftTab::Assets => crate::assets_panel::show(app, ui),
+        LeftTab::Plugins => crate::dialogs::plugins_ui::docked(app, ui),
     }
 }
 
