@@ -511,7 +511,7 @@ fn break_opportunities() {
         ('｟', '日', false, "kinsoku: a halfwidth opening parenthesis never ends a line"),
     ];
     for (a, b, want, why) in cases {
-        assert_eq!(break_between(a, b, false), want, "{a}{b}: {why}");
+        assert_eq!(break_between(a, b), want, "{a}{b}: {why}");
     }
 }
 
@@ -550,32 +550,59 @@ fn spaced_scripts_keep_their_words_whole_without_keep_all() {
     // break per the rules above (#1233's audit).
     let cases = [('к', 'о', "Cyrillic"), ('λ', 'ό', "Greek"), ('س', 'ل', "Arabic"), ('क', 'ि', "Devanagari with its vowel mark")];
     for (a, b, why) in cases {
-        assert!(!break_between(a, b, false), "{why}: no break inside a word");
+        assert!(!break_between(a, b), "{why}: no break inside a word");
     }
     // U+FF56 ｖ is a FULLWIDTH Latin letter (the halfwidth block holds only kana): UAX #14
     // classes the fullwidth forms as ideographs, so they break between them, as browsers do.
-    assert!(break_between('\u{FF56}', '\u{FF57}', false), "fullwidth letters are ideographs");
+    assert!(break_between('\u{FF56}', '\u{FF57}'), "fullwidth letters are ideographs");
 }
 
 #[test]
-fn keep_all_pairs() {
-    // With keep-all, no break between Hangul syllables, nor between them and the Hanja inside a
-    // Korean word (#1233); boundaries (spaces, punctuation) and other scripts keep their rules.
+fn keep_all_holds_whole_korean_words() {
+    // With keep-all, a Korean word holds together (#1233): its Hangul syllables and every Hanja
+    // inside it (all of 漢字 in 한漢字, not only the pair beside the Hangul). Spaces, punctuation
+    // and runs of other scripts keep their breaks. One digit per char: 1 = held to the one before.
     let cases = [
-        ('한', '국', false, "no break between Hangul syllables"),
-        ('출', '하', false, "nor inside a verb ending"),
-        ('한', '漢', false, "nor between Hangul and the Hanja of such a word"),
-        ('漢', '제', false, "from the Hanja side too"),
-        (' ', '한', true, "a word starts after a space"),
-        ('한', ' ', false, "a space hangs at its line's end"),
-        ('.', '한', true, "a word starts after a period"),
-        ('漢', '字', true, "Chinese keeps breaking between its characters"),
-        ('あ', 'れ', true, "so does Japanese"),
-        ('a', '한', true, "a Latin word ends before Hangul (the normal rule)"),
+        ("제출하세요", "01111", "no break between Hangul syllables"),
+        ("한漢字", "011", "nor anywhere in the Hanja of a Korean word"),
+        ("漢字제출", "0111", "from the Hanja side too"),
+        ("한국 사람", "01001", "a word starts after a space"),
+        ("한.국", "000", "and after a period"),
+        ("한국 漢字 あれ", "01000000", "Chinese and Japanese runs keep their breaks"),
+        ("a한국", "001", "a Latin word ends before Hangul (the normal rule)"),
     ];
-    for (a, b, want, why) in cases {
-        assert_eq!(break_between(a, b, true), want, "{a}{b}: {why}");
+    for (s, want, why) in cases {
+        let chars: Vec<char> = s.chars().collect();
+        let got: String = crate::breaks::keep_all_holds(&chars).iter().map(|h| if *h { '1' } else { '0' }).collect();
+        assert_eq!(got, want, "{s}: {why}");
     }
+    assert!(crate::breaks::keep_all_holds(&['漢', '字']).is_empty(), "no Hangul, nothing held");
+}
+
+#[test]
+fn keep_all_justifies_between_korean_words_not_inside_them() {
+    if face().is_none() {
+        return;
+    }
+    // Justified, the room goes into the space between the words, none between a word's letters.
+    let s = "한국 사람들 텍스트입니다";
+    let lay_out = |align| {
+        let mut t = text(s, TextAutoResize::Height);
+        t.word_break = WordBreak::KeepAll;
+        t.align_h = align;
+        t
+    };
+    let natural = layout(&lay_out(TextAlignH::Left), None, None);
+    let (fits, next) = (natural.caret(7).0, natural.caret(8).0);
+    let w = fits + (next - fits) / 4.0;
+    let left = layout(&lay_out(TextAlignH::Left), Some(w), None);
+    let just = layout(&lay_out(TextAlignH::Justified), Some(w), None);
+    assert_eq!(just.lines[0].char_end, 7, "{:?}", just.lines);
+    let x = |l: &TextLayout, c: usize| l.glyphs.iter().find(|g| g.char_start == c).map(|g| g.x).unwrap();
+    for (a, b) in [(0, 1), (3, 4), (4, 5)] {
+        assert!(((x(&just, b) - x(&just, a)) - (x(&left, b) - x(&left, a))).abs() < 1e-6, "chars {a} and {b} stay together");
+    }
+    assert!(x(&just, 3) - x(&left, 3) > 1.0, "the second word moves right: the room is in the space");
 }
 
 #[test]

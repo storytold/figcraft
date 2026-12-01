@@ -701,19 +701,24 @@ impl SavedStarts<'_> {
 
 /// Where a line may break beyond [`crate::breaks::break_between`]: at the word starts `words`
 /// marks (Thai, Lao, Khmer and Burmese words, #1219), and `keep_all` holds Korean words whole
-/// (#1233) — a word wider than the box still breaks.
+/// (#1233, [`crate::breaks::keep_all_holds`]) — a word wider than the box still breaks.
 #[derive(Clone, Copy)]
 struct BreakPolicy<'a> {
     words: &'a [bool],
-    keep_all: bool,
+    held: &'a [bool],
 }
 
 impl BreakPolicy<'_> {
+    /// Whether keep-all holds `b` to the char before it.
+    fn holds(self, b: &Item) -> bool {
+        self.held.get(b.char_start).copied().unwrap_or(false)
+    }
+
     /// Whether a line may break between `a` and the `b` after it. A word starts at `b` only if
     /// `b` starts a new cluster (marks are glyphs of their letter's cluster).
     fn allows(self, a: &Item, b: &Item) -> bool {
-        crate::breaks::break_between(a.ch, b.ch, self.keep_all)
-            || (a.char_end <= b.char_start && self.words.get(b.char_start).copied().unwrap_or(false))
+        !self.holds(b)
+            && (crate::breaks::break_between(a.ch, b.ch) || (a.char_end <= b.char_start && self.words.get(b.char_start).copied().unwrap_or(false)))
     }
 }
 
@@ -1271,7 +1276,8 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
         TextAutoResize::WidthAndHeight => None,
         _ => box_width.filter(|w| w.is_finite() && *w > 0.0),
     };
-    let policy = BreakPolicy { words: &word_breaks, keep_all: text.word_break == WordBreak::KeepAll };
+    let held = if text.word_break == WordBreak::KeepAll { crate::breaks::keep_all_holds(&chars) } else { Vec::new() };
+    let policy = BreakPolicy { words: &word_breaks, held: &held };
     let breaks = breaker(|wrap_of, saved| {
         break_lines(&items, &chars, &cluster_start, policy, wrap_of, &line_indent_of, &rtl_para_at, hang_start, hang_end, saved)
     });
@@ -1353,6 +1359,7 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
                             next.char_start > it.char_start
                                 && cluster_start.get(next.char_start).copied().unwrap_or(true)
                                 && crate::breaks::justify_between(it.ch, next.ch)
+                                && !policy.holds(next)
                         }))
             })
         };

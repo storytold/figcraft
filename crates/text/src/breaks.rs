@@ -68,16 +68,9 @@ fn hangul(c: char) -> bool {
     matches!(c, '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{A960}'..='\u{A97F}' | '\u{AC00}'..='\u{D7FF}')
 }
 
-/// Whether a line may break between `a` and the `b` after it (the break goes before `b`). With
-/// `keep_all`, a Korean word stays whole (#1233): no break between its Hangul syllables — or
-/// between them and the Hanja inside such a word — so lines break at the spaces between words
-/// (CSS `word-break: keep-all`). A word wider than the box still breaks: the line breaker falls
-/// back to an emergency break inside it, as for a long Latin word.
-pub(crate) fn break_between(a: char, b: char, keep_all: bool) -> bool {
+/// Whether a line may break between `a` and the `b` after it (the break goes before `b`).
+pub(crate) fn break_between(a: char, b: char) -> bool {
     use Class::*;
-    if keep_all && class(a) == Ideo && class(b) == Ideo && (hangul(a) || hangul(b)) {
-        return false;
-    }
     match (class(a), class(b)) {
         // Spaces hang at the end of the line before them; kinsoku: no closing mark starts a line,
         // no opening mark ends one; glue holds on both sides.
@@ -98,7 +91,28 @@ pub(crate) fn is_space(c: char) -> bool {
 /// gap before a closing mark or after an opening one).
 pub(crate) fn justify_between(a: char, b: char) -> bool {
     let (ca, cb) = (class(a), class(b));
-    (ca == Class::Ideo || cb == Class::Ideo) && ca != Class::Space && break_between(a, b, false)
+    (ca == Class::Ideo || cb == Class::Ideo) && ca != Class::Space && break_between(a, b)
+}
+
+/// For each char of `chars`, whether keep-all holds it to the char before it (#1233): both are in
+/// one Korean word, a run of ideographs with a Hangul letter in it (its syllables, and the Hanja
+/// written inside it: all of 漢字 in 한漢字), so lines break at the spaces between words (CSS
+/// `word-break: keep-all`) and justification leaves the word's letters together. Chinese and
+/// Japanese runs, with no Hangul, keep their breaks. A word wider than the box still breaks: the
+/// line breaker falls back to an emergency break inside it. Empty when the text has no Hangul.
+pub(crate) fn keep_all_holds(chars: &[char]) -> Vec<bool> {
+    if !chars.iter().copied().any(hangul) {
+        return Vec::new();
+    }
+    let mut held = vec![false; chars.len()];
+    let mut at = 0;
+    for run in chars.chunk_by(|a, b| class(*a) == Class::Ideo && class(*b) == Class::Ideo) {
+        if run.iter().copied().any(hangul) {
+            held.iter_mut().skip(at + 1).take(run.len().saturating_sub(1)).for_each(|h| *h = true);
+        }
+        at += run.len();
+    }
+    held
 }
 
 /// Whether `c` is in a script written without spaces between words that the line segmenter has
@@ -217,9 +231,9 @@ mod tests {
 
     #[test]
     fn figure_space_is_non_breaking() {
-        assert!(!break_between('\u{2007}', '0', false));
-        assert!(!break_between('1', '\u{2007}', false));
-        assert!(!break_between('日', '\u{2007}', false) && !break_between('\u{2007}', '日', false), "nor beside ideographs");
+        assert!(!break_between('\u{2007}', '0'));
+        assert!(!break_between('1', '\u{2007}'));
+        assert!(!break_between('日', '\u{2007}') && !break_between('\u{2007}', '日'), "nor beside ideographs");
         assert!(!is_space('\u{2007}'));
     }
 
