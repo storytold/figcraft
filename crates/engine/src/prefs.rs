@@ -7,6 +7,10 @@ pub const UI_SCALE_MIN: f64 = 0.75;
 pub const UI_SCALE_MAX: f64 = 3.0;
 
 /// `scale` kept between [`UI_SCALE_MIN`] and [`UI_SCALE_MAX`]; not a finite number: `None`.
+/// The interface sizes Preferences offers, relative to the system's scale (the keys step through
+/// them; `pref.uiScale` takes any size up to [`UI_SCALE_MAX`]).
+pub const UI_SCALE_SIZES: [f64; 8] = [0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
+
 pub fn clamp_ui_scale(scale: f64) -> Option<f64> {
     scale.is_finite().then(|| scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX))
 }
@@ -32,6 +36,12 @@ pub struct Prefs {
     /// A mouse wheel zooms the canvas about the pointer, and Cmd/Ctrl+wheel scrolls it (off: the
     /// other way round). Trackpads are unchanged.
     pub scroll_wheel_zoom: bool,
+    /// Wheel zoom goes the other way: Cmd/Ctrl+wheel (and a plain mouse wheel with Scroll wheel
+    /// zoom on) zooms out where it would zoom in. A trackpad pinch is unchanged.
+    pub invert_zoom: bool,
+    /// The scroll wheel over the number field that has the keyboard steps it as the arrow keys do
+    /// (Shift: the big step). Off: the wheel only scrolls the panels.
+    pub wheel_steps_fields: bool,
     /// "system" by default; an explicit "light" or "dark" choice stays saved.
     pub theme: String,
     /// The widths of the main window's left and right panels (the interface keeps them within its
@@ -48,6 +58,9 @@ pub struct Prefs {
     /// Reduce motion: the interface's own animations are off (the system's setting turns them off
     /// too). Prototype transitions still play.
     pub reduce_motion: bool,
+    /// The navigation bar at the window's edge (Main menu, File, Assets, Variables) hides: the
+    /// canvas takes its width, and it shows over the layers panel while the pointer is at that edge.
+    pub nav_bar_auto_hide: bool,
     /// How large the whole interface is drawn, relative to the system's display scale: 1.0 is the
     /// system's own size, 1.25 a quarter larger (kept between [`UI_SCALE_MIN`] and
     /// [`UI_SCALE_MAX`]). The canvas zoom is separate.
@@ -56,7 +69,8 @@ pub struct Prefs {
     /// Files that have a path are saved by themselves a few seconds after they change (the app's
     /// timer; off: only File ▸ Save writes them).
     pub auto_save: bool,
-    /// The desktop app starts on the Home screen instead of in a new file.
+    /// The desktop app starts on the Home screen instead of reopening the files open when it last
+    /// quit.
     pub start_on_home: bool,
     /// `figcraft://` invite links open this app (`collab.registerLinks`); `None`: on for installed
     /// builds, off for development builds.
@@ -78,6 +92,18 @@ pub struct Prefs {
     /// Recently opened or saved files, newest first (File ▸ Open recent; at most
     /// [`cmd::file::MAX_RECENT`]).
     pub recent_files: Vec<String>,
+    /// The files open when the desktop app last quit, in tab order: the next start opens them again
+    /// ([`Session::reopen_files`](crate::Session::reopen_files)).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub open_files: Vec<String>,
+    /// Which of [`open_files`](Self::open_files) was in front.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub front_file: Option<String>,
+    /// Where each file was left when its tab closed or the app quit, the most recently left first,
+    /// at most [`MAX_FILE_VIEWS`](crate::MAX_FILE_VIEWS): opening it again shows that page at that
+    /// view ([`Session::remember_views`](crate::Session::remember_views)).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub file_views: Vec<crate::FileView>,
     /// The files you put on a server without its key, with their owner tokens (passwords: see
     /// [`online`]), most recently opened first, at most [`online::MAX_ONLINE_FILES`].
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "online::read")]
@@ -98,10 +124,15 @@ pub struct Prefs {
     pub home_sort: String,
     /// Which way: `"desc"` (newest first, Z to A) or `"asc"`.
     pub home_order: String,
+    /// The colour picker's contrast row judges at AAA instead of AA.
+    pub contrast_aaa: bool,
     /// The View menu's toggles turned on or off (rulers, pixel grid, snapping…), by command id:
     /// files opened or made later start with them. Missing: the toggle's default.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub view: BTreeMap<String, bool>,
+    /// Design review ignores, by document path: whole rule ids and `rule@layer` entries.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub design_review_ignored: BTreeMap<String, Vec<String>>,
     /// The board canvas's background grid (`board.grid`).
     #[serde(deserialize_with = "crate::board_grid::read")]
     pub board_grid: crate::board_grid::BoardGrid,
@@ -116,6 +147,11 @@ pub struct Prefs {
     /// for updates by themselves. A file naming another one doesn't contact its server (#1097).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub team_libraries: Vec<String>,
+    /// The user's own keys, by command id (`pref.shortcut`): each list replaces the command's
+    /// default keys on every platform (`[]`: no shortcut). [`crate::keymap::set_custom`] puts them
+    /// in force.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "crate::keymap::read_custom")]
+    pub shortcuts: BTreeMap<String, Vec<String>>,
 }
 
 /// Recently run actions kept for the Actions palette (newest first).
@@ -132,12 +168,15 @@ impl Default for Prefs {
             number_keys_opacity: true,
             show_dimensions: true,
             scroll_wheel_zoom: false,
+            invert_zoom: false,
+            wheel_steps_fields: false,
             theme: "system".into(),
             panel_widths: (240.0, 240.0),
             pages_height: None,
             language: "system".into(),
             user_name: cmd::comment::DEFAULT_AUTHOR.into(),
             reduce_motion: false,
+            nav_bar_auto_hide: false,
             ui_scale: 1.0,
             auto_save: false,
             start_on_home: false,
@@ -147,16 +186,22 @@ impl Default for Prefs {
             plugin_directory: None,
             publish_server: live::DEFAULT_SERVER.into(),
             recent_files: Vec::new(),
+            open_files: Vec::new(),
+            front_file: None,
+            file_views: Vec::new(),
             online_files: Vec::new(),
             getting_started_dismissed: false,
             link_notice_skipped: false,
             home_views: BTreeMap::new(),
             home_sort: "modified".into(),
             home_order: "desc".into(),
+            contrast_aaa: false,
             view: BTreeMap::new(),
+            design_review_ignored: BTreeMap::new(),
             board_grid: Default::default(),
             recent_actions: Vec::new(),
             team_libraries: Vec::new(),
+            shortcuts: BTreeMap::new(),
         }
     }
 }
@@ -169,6 +214,18 @@ pub struct UiRequest {
     pub data: Value,
 }
 
+/// What Edit ▸ Set default properties keeps: the properties new layers drawn with the tools take,
+/// as Copy properties copies them (fills, strokes and their settings, effects, opacity, blend,
+/// corners; for text also the font, size, line height and letter spacing). One set for shapes
+/// (rectangles, ellipses, polygons and stars), set from any layer but text, and one for text.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DefaultProps {
+    /// For new rectangles, ellipses, polygons and stars.
+    pub shape: Option<Value>,
+    /// For new text.
+    pub text: Option<Value>,
+}
+
 /// Clipboard contents (internal; the UI mirrors to the system clipboard).
 #[derive(Clone, Debug, Default)]
 pub struct Clipboard {
@@ -177,6 +234,9 @@ pub struct Clipboard {
     pub images: std::collections::BTreeMap<String, figcraft_doc::ImageData>,
     /// Copied properties (Copy properties / Paste properties).
     pub props: Option<Value>,
+    /// The file the copied properties came from: their style and variable ids name its styles and
+    /// variables, and in another file the same ids can name unrelated ones.
+    pub props_source_doc: u64,
     /// A copied fill or stroke row (`fill.copy`, `stroke.copy`): whether it's a fill, and the paint.
     pub paint: Option<(bool, figcraft_color::Paint)>,
     /// The stroke settings (`weight`, alignment, sides…) copied with a stroke's paint.

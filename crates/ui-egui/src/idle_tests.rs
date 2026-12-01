@@ -30,7 +30,7 @@ impl Harness {
         // again: scanned here, before the first frame, rather than by whichever test happens to
         // run first while this one waits for idle (#333).
         figcraft_text::scan_system_fonts();
-        Self { ctx: egui::Context::default(), app: FigApp::new(s, Box::new(NoServices)), time: 0.0 }
+        Self { ctx: crate::framework::headless_context(), app: FigApp::new(s, Box::new(NoServices)), time: 0.0 }
     }
 
     /// One frame with `events`, 1/60 s after the last; returns the repaint delay it asked for.
@@ -40,6 +40,7 @@ impl Harness {
         let input =
             RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))), time: Some(self.time), events, ..Default::default() };
         let app = &mut self.app;
+        app.before_input(&self.ctx);
         let mut out = self.ctx.run_ui(input, |ui| app.ui(ui));
         out.textures_delta.clear();
         out.viewport_output.get(&ViewportId::ROOT).map_or(Duration::MAX, |v| v.repaint_delay)
@@ -237,7 +238,9 @@ fn a_finished_background_render_wakes_the_ui() {
         solo: None,
         proof: false,
         dots: None,
+        dark_sections: false,
         uid: 0,
+        highlighter_generation: None,
         zoom_preview: false,
         at: web_time::Instant::now(),
     });
@@ -258,6 +261,7 @@ fn control_requests_and_screenshots_wake_an_idle_ui() {
     // A request is answered in the next frame, which asks for one more to show its effect.
     let (tx, rx) = std::sync::mpsc::channel();
     h.app.control_queue.push(ControlRequest {
+        roots: None,
         id: json!(1),
         method: "ui.inspect".into(),
         params: json!({}),
@@ -270,7 +274,14 @@ fn control_requests_and_screenshots_wake_an_idle_ui() {
     // A screenshot keeps frames coming until the window delivers it, then the UI rests again.
     let path = std::env::temp_dir().join(format!("figcraft-idle-shot-{}.png", std::process::id()));
     let params = json!({"path": path.to_string_lossy()});
-    h.app.control_queue.push(ControlRequest { id: json!(2), method: "ui.screenshot".into(), params, reply: tx, state: Default::default() });
+    h.app.control_queue.push(ControlRequest {
+        roots: None,
+        id: json!(2),
+        method: "ui.screenshot".into(),
+        params,
+        reply: tx,
+        state: Default::default(),
+    });
     for _ in 0..5 {
         let delay = h.frame(vec![]);
         assert!(delay <= Duration::from_secs_f64(crate::control::SHOT_TIMEOUT), "waiting for the screenshot");
@@ -353,6 +364,7 @@ fn a_request_the_transport_gave_up_on_is_never_applied() {
     h.settle();
     let (tx, rx) = std::sync::mpsc::channel();
     let rename = |id: u64, name: &str| ControlRequest {
+        roots: None,
         id: json!(id),
         method: "engine.execute".into(),
         params: json!({"command": "node.set", "params": {"ids": [text.clone()], "props": {"name": name}}}),
@@ -402,6 +414,7 @@ fn a_hidden_window_answers_at_once() {
     h.app.clock.set_test_now(Some(h.time));
     let (tx, rx) = std::sync::mpsc::channel();
     let request = |id: u64, method: &str, params: Value| ControlRequest {
+        roots: None,
         id: json!(id),
         method: method.into(),
         params,
@@ -432,6 +445,54 @@ fn a_hidden_window_answers_at_once() {
     assert!(shot.result.unwrap_err().contains("didn't deliver a screenshot"), "a capture needs paint");
     assert!(h.app.capture.shots.is_empty(), "released after its deadline");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #1906: under Wayland a minimised window still reports itself visible (no `minimized`, no
+/// `occluded`) and draws no frames; eframe runs only its logic. A request waiting for that
+/// window's frame is answered from the logic passes once the window has drawn nothing for
+/// [`crate::control::NOT_DRAWING_AFTER`], instead of timing out after 60 s. A window that draws
+/// keeps answering from its frame.
+#[test]
+fn a_window_that_stopped_drawing_answers_from_its_logic_passes() {
+    let (mut h, text) = document();
+    h.settle();
+    h.time += 120.0;
+    h.app.clock.set_test_now(Some(h.time));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let rename = |id: u64, name: &str| ControlRequest {
+        roots: None,
+        id: json!(id),
+        method: "engine.execute".into(),
+        params: json!({"command": "node.set", "params": {"ids": [text.clone()], "props": {"name": name}}}),
+        reply: tx.clone(),
+        state: Default::default(),
+    };
+    let node = figcraft_doc::NodeId(text.as_u64().unwrap());
+    let name = |h: &Harness| h.app.session.doc().unwrap().node(node).unwrap().name.clone();
+    // What Wayland reports for a minimised window: nothing about its visibility.
+    let unknown = RawInput::default();
+    let ctx = h.ctx.clone();
+    h.app.control_queue.push(rename(1, "while minimised"));
+    let _ = ctx.run_logic(&unknown, |ctx| crate::control::background(&mut h.app, ctx));
+    assert!(rx.try_recv().is_err(), "a window that may still draw answers from its frame");
+    assert_eq!(h.app.control_queue.len(), 1);
+    // No frame comes: the next logic pass answers.
+    h.app.clock.set_test_now(Some(h.time + crate::control::NOT_DRAWING_AFTER + 0.05));
+    let _ = ctx.run_logic(&unknown, |ctx| crate::control::background(&mut h.app, ctx));
+    let reply = rx.try_recv().expect("answered while the window draws nothing");
+    assert_eq!(reply.id, json!(1));
+    assert!(reply.result.is_ok(), "{:?}", reply.result);
+    assert_eq!(name(&h), "while minimised");
+    assert!(h.app.control_queue.is_empty(), "nothing waits for the window");
+    // Back on screen: a frame drawn after the wait began starts it again, and the frame answers.
+    h.time += 1.0;
+    h.app.clock.set_test_now(Some(h.time));
+    h.app.control_queue.push(rename(2, "on screen"));
+    let _ = ctx.run_logic(&unknown, |ctx| crate::control::background(&mut h.app, ctx));
+    h.app.clock.set_test_now(Some(h.time + crate::control::NOT_DRAWING_AFTER + 0.05));
+    h.frame(vec![]);
+    let reply = rx.try_recv().expect("the frame answers");
+    assert_eq!((reply.id, name(&h)), (json!(2), "on screen".to_string()));
 }
 
 #[test]
@@ -502,6 +563,7 @@ fn a_discarded_sizing_pass_sets_up_and_counts_one_frame_only() {
         RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))), time: Some(h.time + 1.0 / 60.0), ..Default::default() };
     let mut passes = 0;
     let app = &mut h.app;
+    app.before_input(&h.ctx);
     let mut out = h.ctx.run_ui(input, |ui| {
         passes += 1;
         app.ui(ui);
@@ -512,4 +574,21 @@ fn a_discarded_sizing_pass_sets_up_and_counts_one_frame_only() {
     out.textures_delta.clear();
     assert_eq!(passes, 2, "egui reran the frame");
     assert_eq!(app.frame_stats.frames, frames + 1, "one frame was drawn, not one per pass");
+}
+
+#[test]
+fn a_rename_started_while_minimized_waits_for_the_layers_panel_quietly() {
+    let (mut h, _) = document();
+    let r = h.run("shape.rectangle", json!({"x": 500, "y": 500, "width": 40, "height": 40}));
+    h.run("view.minimize", json!({"on": true}));
+    h.settle();
+    // What Cmd/Ctrl+R leaves: the field opens when the layers panel next draws, which a minimized
+    // interface doesn't do; no frame is asked for meanwhile.
+    h.app.ui.rename = Some(crate::panels::layers::Rename { id: id(&r), start: true });
+    h.assert_idle("a rename started while the interface is minimized");
+    h.run("view.minimize", json!({"on": false}));
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    assert!(h.app.ui.rename.is_some_and(|r| !r.start), "the field opened once the interface expanded");
 }

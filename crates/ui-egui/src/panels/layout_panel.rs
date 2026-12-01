@@ -16,13 +16,19 @@ use crate::i18n::{tr, tr_noop};
 use crate::icons::{self, Icon};
 use crate::right::{block, common, menu_item, menu_popup, row};
 use crate::theme::{ACCENT, Tokens, regular};
-use crate::widgets::{self, FIELD_H, Lead};
+use crate::widgets::{self, FIELD_H, FieldEdit, Lead};
 
 /// Most tracks listed in the panel (the rest are still laid out; edit them through commands).
 const MAX_TRACK_ROWS: usize = 24;
 
 fn parent_of(doc: &Document, id: NodeId) -> Option<&Node> {
     doc.node(id).and_then(|n| n.parent).and_then(|p| doc.node(p))
+}
+
+/// A sizing mode's name, in the panel and on the canvas's size label. "Fill" here is the sizing
+/// (fill the container), not the paint.
+pub(crate) fn sizing_name(s: Sizing) -> &'static str {
+    if s == Sizing::Fill { tr("Fill|sizing") } else { tr(s.label()) }
 }
 
 /// Show selection sizing and layout controls; offer Add only when every selected container has
@@ -196,8 +202,7 @@ fn dimensions(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], has
             let cur = common(doc, sel, |n| if horizontal { n.child_layout.sizing_h } else { n.child_layout.sizing_v });
             let any_limit =
                 sel.iter().filter_map(|i| doc.node(*i)).any(|n| limit(n, horizontal, true).is_some() || limit(n, horizontal, false).is_some());
-            // "Fill" here is the sizing (fill the container), not the paint.
-            let label = cur.map(|s| if s == Sizing::Fill { tr("Fill|sizing") } else { tr(s.label()) }).unwrap_or(tr("Mixed"));
+            let label = cur.map(sizing_name).unwrap_or(tr("Mixed"));
             let icon = match cur {
                 Some(Sizing::Hug) => Icon::Hug,
                 Some(Sizing::Fill) => Icon::FillContainer,
@@ -219,7 +224,10 @@ fn dimensions(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], has
                 if has_al || is_text {
                     opts.push((tr("Hug contents"), "hug"));
                 }
-                if can_fill {
+                // Across a wrapping row that hugs this axis Fill is not offered, as Hug is not
+                // offered on a layer that can't hug.
+                let wrapped = sel.iter().any(|i| parent_of(doc, *i).is_some_and(|p| figcraft_layout::wrapping_row_hugs_across(p, horizontal)));
+                if can_fill && !wrapped {
                     opts.push((tr("Fill container"), "fill"));
                 }
                 for (l, v) in opts {
@@ -416,6 +424,15 @@ fn alignment(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], l: &AutoLayout) {
     }
 }
 
+/// Commit a padding field's edit: a value typed after a Cmd/Ctrl-click goes to all four sides
+/// (Guide to auto layout); otherwise to the field's own side or axis.
+fn padding_field(app: &mut FigApp, ui: &Ui, ids: &[NodeId], key: &str, id: Id, e: Option<FieldEdit>) {
+    match e {
+        Some(FieldEdit::Set(v)) if widgets::edit_began_with_command(ui, id) => app.set_props(ids, json!({"padding": v.max(0.0)})),
+        e => app.field(ids, key, e, |v| json!(v.max(0.0))),
+    }
+}
+
 /// The Spacing row: the H/V padding pair, or, with Individual padding on, two rows of one field
 /// per side (like Individual corners).
 fn spacing(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], l: &AutoLayout) {
@@ -439,9 +456,9 @@ fn spacing(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], l: &AutoLayout) {
         for (r, pair) in sides.chunks(2).enumerate() {
             row(ui, 32.0, |ui| {
                 for (key, name, icon, v, k) in pair {
-                    let e =
-                        crate::variable_ui::number_field(app, ui, ids, key, Id::unique(("padding", *k)), Lead::Icon(*icon, name), Some(*v), "", col);
-                    app.field(ids, key, e, |v| json!(v.max(0.0)));
+                    let id = Id::unique(("padding", *k));
+                    let e = crate::variable_ui::number_field(app, ui, ids, key, id, Lead::Icon(*icon, name), Some(*v), "", col);
+                    padding_field(app, ui, ids, key, id, e);
                 }
                 if r == 0 {
                     toggle(ui);
@@ -461,7 +478,7 @@ fn spacing(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], l: &AutoLayout) {
                 "",
                 col,
             );
-            app.field(ids, "paddingHorizontal", e, |v| json!(v.max(0.0)));
+            padding_field(app, ui, ids, "paddingHorizontal", Id::unique("al_padh"), e);
             let e = crate::variable_ui::number_field(
                 app,
                 ui,
@@ -473,7 +490,7 @@ fn spacing(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], l: &AutoLayout) {
                 "",
                 col,
             );
-            app.field(ids, "paddingVertical", e, |v| json!(v.max(0.0)));
+            padding_field(app, ui, ids, "paddingVertical", Id::unique("al_padv"), e);
             toggle(ui);
         });
     }

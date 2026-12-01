@@ -246,6 +246,11 @@ fn tail_message() -> Kv<'static> {
             "Grid",
             vec![("size", xy(100.0, 50.0)), ("transform", at(300.0, 400.0)), ("strokePaints", arr(vec![solid(0.0, 0.0, 0.0)]))],
         ),
+        // Its cells as a file may save them: one a pixel past its neighbour, one without a size.
+        table_cell(140, "!", "Cell A", (0.0, 0.0), Some((50.0, 25.0)), "A"),
+        table_cell(141, "\"", "Cell B", (49.0, 0.0), Some((52.0, 25.0)), "B"),
+        table_cell(142, "#", "Cell C", (0.0, 25.0), None, "C"),
+        table_cell(143, "$", "Cell D", (50.0, 26.0), Some((50.0, 24.0)), "D"),
         node(
             39,
             Some((1, ")")),
@@ -260,7 +265,19 @@ fn tail_message() -> Kv<'static> {
     o(vec![("nodeChanges", arr(nodes)), ("blobs", arr(blobs.into_iter().map(|b| o(vec![("bytes", Kv::Bytes(b))])).collect()))])
 }
 
-fn tail_canvas() -> Vec<u8> {
+/// A cell of the "Grid" table (37): grey, outlined, holding `text`.
+fn table_cell(id: u64, pos: &str, name: &str, (x, y): (f64, f64), size: Option<(f64, f64)>, text: &str) -> Kv<'static> {
+    let mut more = vec![
+        ("transform", at(x, y)),
+        ("fillPaints", arr(vec![solid(0.9, 0.9, 0.9)])),
+        ("strokePaints", arr(vec![solid(0.0, 0.0, 0.0)])),
+        ("textData", text_data(text)),
+    ];
+    more.extend(size.map(|(w, h)| ("size", xy(w, h))));
+    node(id, Some((37, pos)), "TABLE_CELL", name, more)
+}
+
+pub(in crate::fig) fn tail_canvas() -> Vec<u8> {
     canvas(&schema(), &tail_message())
 }
 
@@ -357,6 +374,28 @@ fn vector_region_missing_and_empty_paints_remain_distinct() {
     assert_eq!(network_of(&inherited, "Wave").regions[0].fills, None);
     let (empty, _) = import(&region_canvas(Some(Vec::new()), 1), "Empty region").unwrap();
     assert_eq!(network_of(&empty, "Wave").regions[0].fills, Some(Vec::new()));
+}
+
+#[test]
+fn vector_region_fills_survive_a_fig_export() {
+    let solid = o(vec![("type", e("SOLID")), ("color", o(vec![("r", f(0.2)), ("g", f(0.4)), ("b", f(0.8)), ("a", f(1.0))])), ("opacity", f(0.5))]);
+    let gradient = o(vec![
+        ("type", e("GRADIENT_LINEAR")),
+        (
+            "stops",
+            arr(vec![
+                o(vec![("position", f(0.0)), ("color", o(vec![("r", f(1.0)), ("g", f(0.0)), ("b", f(0.0)), ("a", f(1.0))]))]),
+                o(vec![("position", f(1.0)), ("color", o(vec![("r", f(0.0)), ("g", f(0.0)), ("b", f(1.0)), ("a", f(1.0))]))]),
+            ]),
+        ),
+    ]);
+    let (doc, _) = import(&region_canvas(Some(vec![solid, gradient]), 1), "Region fills").unwrap();
+    let first = network_of(&doc, "Wave").regions[0].fills.clone();
+    assert!(first.as_ref().is_some_and(|fills| fills.len() == 2), "{first:?}");
+    let (bytes, warnings) = crate::fig::export::export(&doc, None).unwrap();
+    assert!(!warnings.iter().any(|warning| warning.contains("region")), "{warnings:?}");
+    let (back, _) = import(&bytes, "Again").unwrap();
+    assert_eq!(network_of(&back, "Wave").regions[0].fills, first);
 }
 
 #[test]
@@ -522,6 +561,96 @@ fn network_of<'d>(doc: &'d figcraft_doc::Document, name: &str) -> &'d figcraft_d
 }
 
 #[test]
+fn vector_points_without_a_radius_of_their_own_take_the_layers() {
+    // A vector rounded from the layer's corner radius: the editor rounds every point whose
+    // style doesn't set a radius (no style, or one without `cornerRadius`) with the layer's,
+    // while a point's own radius, zero included, wins.
+    let mut message = tail_message();
+    let Kv::Array(nodes) = field_mut(&mut message, "nodeChanges").unwrap() else { panic!() };
+    let wave = nodes.iter_mut().find(|node| node.get("name").and_then(Kv::str) == Some("Wave")).unwrap();
+    let Kv::Object(fields) = wave else { panic!() };
+    fields.push(("cornerRadius", f(6.0)));
+    let vector_data = field_mut(wave, "vectorData").unwrap();
+    let Kv::Array(styles) = field_mut(vector_data, "styleOverrideTable").unwrap() else { panic!() };
+    let Kv::Object(sharp) = styles.get_mut(2).unwrap() else { panic!() };
+    sharp.push(("cornerRadius", f(0.0)));
+    let (doc, _) = import(&canvas(&schema(), &message), "Rounded").unwrap();
+    let radii: Vec<f64> = network_of(&doc, "Wave").vertices.iter().map(|v| v.radius).collect();
+    assert_eq!(radii, [6.0, 4.0, 6.0, 0.0], "no style, own radius, style without one, own zero");
+    // Without a layer radius, the points without one of their own stay sharp.
+    let (doc, _) = import(&tail_canvas(), "Tail").unwrap();
+    let radii: Vec<f64> = network_of(&doc, "Wave").vertices.iter().map(|v| v.radius).collect();
+    assert_eq!(radii, [0.0, 4.0, 0.0, 0.0]);
+}
+
+#[test]
+fn an_instance_that_rounds_a_vector_keeps_its_own_points() {
+    // An instance's copy shares its main's vector data; overriding the layer's radius must not
+    // reuse the main's network, nor hand the instance's to the main.
+    let mut message = tail_message();
+    let Kv::Array(nodes) = field_mut(&mut message, "nodeChanges").unwrap() else { panic!() };
+    let wave = nodes.iter_mut().find(|node| node.get("name").and_then(Kv::str) == Some("Wave")).unwrap();
+    *field_mut(wave, "parentIndex").unwrap() = o(vec![("guid", g(50)), ("position", s("!"))]);
+    *field_mut(wave, "transform").unwrap() = at(0.0, 0.0);
+    let rounded = o(vec![("guidPath", o(vec![("guids", arr(vec![g(30)]))])), ("cornerRadius", f(6.0))]);
+    nodes.push(node(50, Some((1, "~")), "SYMBOL", "Mark", vec![("size", xy(200.0, 100.0)), ("transform", at(700.0, 0.0))]));
+    nodes.push(node(
+        51,
+        Some((1, "~!")),
+        "INSTANCE",
+        "Rounded mark",
+        vec![
+            ("size", xy(200.0, 100.0)),
+            ("transform", at(700.0, 400.0)),
+            ("symbolData", o(vec![("symbolID", g(50)), ("symbolOverrides", arr(vec![rounded]))])),
+        ],
+    ));
+    let (doc, _) = import(&canvas(&schema(), &message), "Instance").unwrap();
+    let radii_under = |parent: &str| -> Vec<f64> {
+        let p = named(&doc, parent);
+        let wave = p.children.iter().map(|c| doc.node(*c).unwrap()).find(|n| n.name == "Wave").unwrap();
+        let NodeKind::Vector { network } = &wave.kind else { panic!() };
+        network.vertices.iter().map(|v| v.radius).collect()
+    };
+    assert_eq!(radii_under("Mark"), [0.0, 4.0, 0.0, 0.0]);
+    assert_eq!(radii_under("Rounded mark"), [6.0, 4.0, 6.0, 6.0]);
+}
+
+#[test]
+fn a_scaled_instance_scales_its_vectors_point_radii() {
+    // Point radii are lengths: an instance scaled with the Scale tool draws its main's, from a
+    // point's own style or from the layer, times the factor (#2091).
+    let mut message = tail_message();
+    let Kv::Array(nodes) = field_mut(&mut message, "nodeChanges").unwrap() else { panic!() };
+    let wave = nodes.iter_mut().find(|node| node.get("name").and_then(Kv::str) == Some("Wave")).unwrap();
+    *field_mut(wave, "parentIndex").unwrap() = o(vec![("guid", g(50)), ("position", s("!"))]);
+    *field_mut(wave, "transform").unwrap() = at(0.0, 0.0);
+    let Kv::Object(fields) = wave else { panic!() };
+    fields.push(("cornerRadius", f(3.0)));
+    nodes.push(node(50, Some((1, "~")), "SYMBOL", "Mark", vec![("size", xy(200.0, 100.0)), ("transform", at(700.0, 0.0))]));
+    nodes.push(node(
+        51,
+        Some((1, "~!")),
+        "INSTANCE",
+        "Big mark",
+        vec![
+            ("size", xy(400.0, 200.0)),
+            ("transform", at(700.0, 400.0)),
+            ("symbolData", o(vec![("symbolID", g(50)), ("uniformScaleFactor", f(2.0))])),
+        ],
+    ));
+    let (doc, _) = import(&canvas(&schema(), &message), "Scaled").unwrap();
+    let radii_under = |parent: &str| -> Vec<f64> {
+        let p = named(&doc, parent);
+        let wave = p.children.iter().map(|c| doc.node(*c).unwrap()).find(|n| n.name == "Wave").unwrap();
+        let NodeKind::Vector { network } = &wave.kind else { panic!() };
+        network.vertices.iter().map(|v| v.radius).collect()
+    };
+    assert_eq!(radii_under("Mark"), [3.0, 4.0, 3.0, 3.0]);
+    assert_eq!(radii_under("Big mark"), [6.0, 8.0, 6.0, 6.0]);
+}
+
+#[test]
 fn vectors_import_as_editable_networks() {
     let (doc, warnings) = import(&tail_canvas(), "Tail").unwrap();
     // Scaled from the normalized size (100 × 50) to the layer's (200 × 100), corner and handles kept.
@@ -619,12 +748,76 @@ fn other_layer_kinds_import_as_the_closest_layers() {
     let world = doc.world_transform(link.id);
     let ends: Vec<(f64, f64)> =
         network_of(&doc, "Link").vertices.iter().map(|v| world * figcraft_doc::geom::Point::new(v.x, v.y)).map(|p| (p.x, p.y)).collect();
-    assert_eq!(ends, [(0.0, 300.0), (200.0, 300.0), (200.0, 50.0), (400.0, 50.0)]);
+    assert_eq!(ends, [(0.0, 300.0), (198.0, 300.0), (198.0, 50.0), (396.0, 50.0)]);
     assert_eq!(link.stroke.cap_end, StrokeCap::TriangleArrow);
     // A table: a frame.
     assert!(matches!(named(&doc, "Grid").kind, NodeKind::Frame));
     for w in ["sticky layers import as frames", "shape with text layers", "connector layers import as vectors", "table layers", "elbowed"] {
         assert!(warnings.iter().any(|x| x.contains(w)), "{w}: {warnings:?}");
+    }
+}
+
+/// A table's cells as frames on its grid: the one saved a pixel off, the one without a size and
+/// the one past its neighbour take their row and column, and none overlaps another; their paint
+/// and text stay.
+#[test]
+fn table_cells_import_on_their_tables_grid() {
+    let (doc, warnings) = import(&tail_canvas(), "Tail").unwrap();
+    let grid = named(&doc, "Grid");
+    let cells: Vec<&figcraft_doc::Node> = grid.children.iter().map(|c| doc.node(*c).unwrap()).collect();
+    assert_eq!(cells.len(), 4);
+    let bounds: Vec<figcraft_doc::geom::Rect> = cells.iter().map(|c| doc.world_bounds(c.id).unwrap()).collect();
+    for (i, (cell, b)) in cells.iter().zip(&bounds).enumerate() {
+        assert!(b.width() > 0.0 && b.height() > 0.0, "{}: {b:?}", cell.name);
+        assert_eq!((cell.fills.len(), cell.strokes.len()), (1, 1), "{}", cell.name);
+        let text = doc.node(cell.children[0]).unwrap();
+        assert!(matches!(&text.kind, NodeKind::Text(t) if cell.name.ends_with(t.characters.as_str())), "{}", cell.name);
+        assert!(text.width <= cell.width && text.height <= cell.height, "{}: the text stays inside", cell.name);
+        for other in &bounds[i + 1..] {
+            assert!(b.intersect(*other).area() < 1e-9, "{}: {b:?} overlaps {other:?}", cell.name);
+        }
+    }
+    // Cells in one column share their left and right edges; cells in one row their top and bottom.
+    let by_name = |n: &str| bounds[cells.iter().position(|c| c.name == n).unwrap()];
+    let (a, b, c, d) = (by_name("Cell A"), by_name("Cell B"), by_name("Cell C"), by_name("Cell D"));
+    assert_eq!((a.x0, a.x1), (c.x0, c.x1));
+    assert_eq!((b.x0, b.x1), (d.x0, d.x1));
+    assert_eq!((a.y0, a.y1), (b.y0, b.y1));
+    assert_eq!((c.y0, c.y1), (d.y0, d.y1));
+    assert_eq!((a.x1, a.y1), (b.x0, c.y0), "the tracks meet without a gap");
+    assert!(warnings.iter().any(|w| w.starts_with("table cells were snapped")), "{warnings:?}");
+}
+
+/// Cells the grid can't be told from keep their saved bounds, and hostile ones never panic.
+#[test]
+fn table_cells_that_cannot_be_gridded_keep_their_saved_bounds() {
+    let with_cells = |cells: Vec<Kv<'static>>| {
+        let mut message = tail_message();
+        let Kv::Array(nodes) = field_mut(&mut message, "nodeChanges").unwrap() else { panic!() };
+        nodes.retain(|n| n.get("type").and_then(Kv::str) != Some("TABLE_CELL"));
+        nodes.extend(cells);
+        // Mapped as decoded, so values the encoder refuses (NaN) reach the mapping too.
+        let (json, mut warnings, networks) = map::to_rest(&message, "Tables", crate::rest::MAX_NODES);
+        let (doc, more) = crate::rest::import_with_networks(&json, &crate::rest::no_images, networks, crate::rest::MAX_NODES).unwrap();
+        warnings.extend(more);
+        (doc, warnings)
+    };
+    // Two cells in one slot.
+    let (doc, warnings) = with_cells(vec![
+        table_cell(140, "!", "Cell A", (0.0, 0.0), Some((50.0, 25.0)), "A"),
+        table_cell(141, "\"", "Cell B", (1.0, 0.0), Some((40.0, 25.0)), "B"),
+    ]);
+    assert_eq!(named(&doc, "Cell B").width, 40.0, "kept as saved");
+    assert!(warnings.iter().any(|w| w.contains("kept their cells' saved bounds")), "{warnings:?}");
+    // Non-finite and huge values, and a single sizeless cell with a sizeless table.
+    for (x, size) in [(f64::NAN, Some((10.0, 10.0))), (f64::INFINITY, None), (1e300, Some((1e300, 1e300))), (0.0, Some((f64::NAN, -1.0)))] {
+        let _ = with_cells(vec![table_cell(140, "!", "Cell A", (x, 0.0), size, "A"), table_cell(141, "\"", "Cell B", (0.0, 25.0), None, "B")]);
+    }
+    // A table as wide as the cell budget allows and past it.
+    for n in [64u64, map::MAX_TABLE_CELLS as u64 + 1] {
+        let cells =
+            (0..n).map(|i| table_cell(10_000 + i, "!", "Cell", ((i % 64) as f64 * 10.0, (i / 64) as f64 * 10.0), Some((10.0, 10.0)), "x")).collect();
+        let _ = with_cells(cells);
     }
 }
 
@@ -656,14 +849,62 @@ fn connectors_without_a_saved_path_follow_their_line_style() {
     // Curved: one curve from A's right side to B's left, leaving and arriving level.
     let curve = network_of(&doc, "Curve");
     let ends: Vec<_> = curve.vertices.iter().map(|v| world("Curve") * figcraft_doc::geom::Point::new(v.x, v.y)).collect();
-    assert_eq!(ends.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>(), [(100.0, 650.0), (300.0, 650.0)]);
+    assert_eq!(ends.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>(), [(104.0, 650.0), (296.0, 650.0)], "END_GAP outside the sides");
     assert_eq!(curve.segments.len(), 1);
-    assert_eq!((curve.segments[0].ta, curve.segments[0].tb), ((100.0, 0.0), (-100.0, 0.0)), "the curve leaves and arrives along the sides");
+    assert_eq!((curve.segments[0].ta, curve.segments[0].tb), ((96.0, 0.0), (-96.0, 0.0)), "the curve leaves and arrives along the sides");
     // Straight: unchanged, to the points the file gives on the layers.
     let line: Vec<_> =
         network_of(&doc, "Line").vertices.iter().map(|v| world("Line") * figcraft_doc::geom::Point::new(v.x, v.y)).map(|p| (p.x, p.y)).collect();
     assert_eq!(line, [(100.0, 650.0), (300.0, 650.0)]);
-    assert!(warnings.iter().any(|w| w.contains("FigCraft's own routing")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains("are routed afresh")), "{warnings:?}");
+}
+
+/// #1909: a connector end whose magnet is `AUTO` (FigJam picks the side when it draws) or `CENTER`
+/// (the end aims at the layer's middle) leaves the side facing the other end, as a board connector
+/// drawn here does, whatever `relativePosition` the file kept for it; a named magnet still wins.
+#[test]
+fn connectors_with_an_automatic_side_leave_the_side_facing_the_target() {
+    let mut message = tail_message();
+    let Kv::Array(nodes) = field_mut(&mut message, "nodeChanges").unwrap() else { panic!() };
+    let box_at = |id, name: &str, x| node(id, Some((1, "*")), "RECTANGLE", name, vec![("size", xy(100.0, 100.0)), ("transform", at(x, 600.0))]);
+    // The ends keep a stale point on the left of A and the right of B, as the reporter's file did.
+    let end = |node, magnet: &'static str, x| o(vec![("endpointNodeID", g(node)), ("magnet", e(magnet)), ("relativePosition", xy(x, 0.5))]);
+    let joined = |id, name: &str, style: &'static str, start: &'static str, finish: &'static str| {
+        node(
+            id,
+            Some((1, "+")),
+            "CONNECTOR",
+            name,
+            vec![
+                ("strokePaints", arr(vec![solid(0.0, 0.0, 0.0)])),
+                ("connectorStart", end(60, start, 0.0)),
+                ("connectorEnd", end(61, finish, 1.0)),
+                ("connectorLineStyle", e(style)),
+            ],
+        )
+    };
+    nodes.extend([
+        box_at(60, "A", 0.0),
+        box_at(61, "B", 300.0),
+        joined(62, "Elbow", "ELBOWED", "AUTO", "AUTO"),
+        joined(63, "Line", "STRAIGHT", "CENTER", "CENTER"),
+        joined(64, "Curve", "CURVED", "AUTO", "AUTO"),
+        joined(65, "Named", "ELBOWED", "BOTTOM", "AUTO"),
+    ]);
+    let (doc, _) = import(&canvas(&schema(), &message), "Sides").unwrap();
+    let ends = |name: &str| -> ((f64, f64), (f64, f64)) {
+        let world = doc.world_transform(named(&doc, name).id);
+        let pts: Vec<(f64, f64)> =
+            network_of(&doc, name).vertices.iter().map(|v| world * figcraft_doc::geom::Point::new(v.x, v.y)).map(|p| (p.x, p.y)).collect();
+        (pts[0], pts[pts.len() - 1])
+    };
+    // From A's right side (facing B) to B's left side (facing A), not from the stale left point; each
+    // end starts `END_GAP` (4) outside its side.
+    for name in ["Elbow", "Line", "Curve"] {
+        assert_eq!(ends(name), ((104.0, 650.0), (296.0, 650.0)), "{name}");
+    }
+    // A named magnet keeps its side: the bottom of A; the automatic end still faces A.
+    assert_eq!(ends("Named"), ((50.0, 704.0), (296.0, 650.0)));
 }
 
 /// A connector with a label but no saved snapshot: a frame holding its line and its label,
@@ -694,15 +935,37 @@ fn a_labelled_connector_without_a_snapshot_keeps_its_label() {
     assert!(matches!(says.kind, NodeKind::Frame), "{:?}", says.kind);
     assert!(says.fills.is_empty() && says.strokes.is_empty(), "the frame only holds the line and the label");
     let kids: Vec<&figcraft_doc::Node> = says.children.iter().map(|c| doc.node(*c).unwrap()).collect();
-    assert_eq!(kids.len(), 2);
+    assert_eq!(kids.len(), 3, "the line, the label's background pill and the label");
     assert!(matches!(kids[0].kind, NodeKind::Vector { .. }) && kids[0].strokes.len() == 1, "the line keeps its stroke");
-    assert!(matches!(&kids[1].kind, NodeKind::Text(t) if t.characters == "yes"), "{:?}", kids[1].kind);
-    assert_eq!(kids[1].fills.len(), 1, "black when the connector gives no paint");
+    assert!(matches!(&kids[2].kind, NodeKind::Text(t) if t.characters == "yes"), "{:?}", kids[2].kind);
+    assert_eq!(kids[2].fills.len(), 1, "black when the connector gives no paint");
     // Centred on the line's middle, (200, 650) on the page.
-    let label = doc.world_transform(kids[1].id) * figcraft_doc::geom::Point::new(kids[1].width / 2.0, kids[1].height / 2.0);
+    let centre = |n: &figcraft_doc::Node| doc.world_transform(n.id) * figcraft_doc::geom::Point::new(n.width / 2.0, n.height / 2.0);
+    let label = centre(kids[2]);
     assert!((label.x - 200.0).abs() < 1e-6 && (label.y - 650.0).abs() < 1e-6, "{label:?}");
-    assert!(warnings.iter().any(|w| w.contains("centred on the line")), "{warnings:?}");
+    // The pill sits under the label, centred on it, painted, fully rounded and padded around it.
+    let pill = kids[1];
+    assert!(matches!(pill.kind, NodeKind::Rectangle), "{:?}", pill.kind);
+    assert_eq!(pill.fills.len(), 1);
+    let middle = centre(pill);
+    assert!((middle.x - label.x).abs() < 1e-6 && (middle.y - label.y).abs() < 1e-6, "{middle:?}");
+    assert!(pill.height > kids[2].height, "padded top and bottom");
+    assert!(pill.width < kids[2].width, "as wide as the text, not its 200-unit box");
+    assert!(pill.corners.radii.iter().all(|r| (r - pill.height / 2.0).abs() < 1e-6), "{:?}", pill.corners);
+    assert!(warnings.iter().any(|w| w.contains("centred on the line") && w.contains("pill")), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("without their background")), "every label got its pill: {warnings:?}");
     assert!(!warnings.iter().any(|w| w.contains("connector labels were skipped")), "{warnings:?}");
+    // With no room left in the layer budget the label stays bare, and the note says so.
+    fn layers(v: &Value) -> usize {
+        1 + v["children"].as_array().map_or(0, |kids| kids.iter().map(layers).sum())
+    }
+    let (full, _, _) = map::to_rest(&message, "Labels", crate::rest::MAX_NODES);
+    let (json, warnings, _) = map::to_rest(&message, "Labels", layers(&full["document"]) - 1);
+    let frame = json["document"]["children"][0]["children"].as_array().unwrap().iter().find(|l| l["name"] == "Says").expect("connector frame");
+    assert_eq!(layers(&json["document"]), layers(&full["document"]) - 1, "everything else was mapped");
+    assert_eq!(frame["children"].as_array().map(Vec::len), Some(2), "{frame}");
+    assert!(warnings.iter().any(|w| w.contains("without their background")), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("pill")), "{warnings:?}");
 }
 
 #[test]
@@ -862,4 +1125,86 @@ fn write_fixture() {
     if let Ok(out) = std::env::var("FIG_FIXTURE_OUT") {
         std::fs::write(out, zip_file(&tail_canvas())).unwrap();
     }
+}
+
+/// An elbow connector saved with its path (#1910): FigJam's control points, one per run between
+/// the first and the last, each on its run with the run's axis, give the path the connector keeps;
+/// the first run leaves the start's side and the last arrives at the end's.
+#[test]
+fn an_elbow_connector_saved_with_its_path_keeps_it() {
+    let mut message = tail_message();
+    let Kv::Array(nodes) = field_mut(&mut message, "nodeChanges").unwrap() else { panic!() };
+    let box_at = |id, name: &str, x, y| node(id, Some((1, "*")), "RECTANGLE", name, vec![("size", xy(100.0, 100.0)), ("transform", at(x, y))]);
+    let point = |x, y, ax, ay| o(vec![("position", xy(x, y)), ("axis", xy(ax, ay))]);
+    // From A's bottom, across at y 740, down at x 200, into B's left: four runs.
+    let saved = node(
+        66,
+        Some((1, "+")),
+        "CONNECTOR",
+        "Saved",
+        vec![
+            ("strokePaints", arr(vec![solid(0.0, 0.0, 0.0)])),
+            ("connectorStart", o(vec![("endpointNodeID", g(64)), ("relativePosition", xy(0.5, 1.0))])),
+            ("connectorEnd", o(vec![("endpointNodeID", g(65)), ("relativePosition", xy(0.0, 0.5))])),
+            ("connectorLineStyle", e("ELBOWED")),
+            ("connectorControlPoints", arr(vec![point(150.0, 740.0, 1.0, 0.0), point(200.0, 800.0, 0.0, 1.0)])),
+        ],
+    );
+    nodes.extend([box_at(64, "A", 0.0, 600.0), box_at(65, "B", 300.0, 800.0), saved]);
+    let (doc, warnings) = import(&canvas(&schema(), &message), "Saved path").unwrap();
+    let world = doc.world_transform(named(&doc, "Saved").id);
+    let line: Vec<_> =
+        network_of(&doc, "Saved").vertices.iter().map(|v| world * figcraft_doc::geom::Point::new(v.x, v.y)).map(|p| (p.x, p.y)).collect();
+    // Each end starts `END_GAP` (4) outside its side's border.
+    assert_eq!(line, [(50.0, 704.0), (50.0, 740.0), (200.0, 740.0), (200.0, 850.0), (296.0, 850.0)]);
+    // The fixture's own Link, saved without a path, is routed here: the note counts it alone.
+    let routed: Vec<_> = warnings.iter().filter(|w| w.contains("are routed afresh")).collect();
+    assert_eq!(routed.len(), 1, "{warnings:?}");
+    assert!(!routed[0].contains('×'), "a connector with its path isn't counted among those routed here: {routed:?}");
+}
+
+/// Saved control points that don't make a path from the connector's sides (#1910): a first run
+/// that would leave the bottom sideways, a point off both axes, or two runs in a row the same way
+/// leave the connector to FigCraft's routing, as one saved without a path is.
+#[test]
+fn an_elbow_whose_saved_path_doesnt_fit_its_sides_is_routed_here() {
+    let mut message = tail_message();
+    let Kv::Array(nodes) = field_mut(&mut message, "nodeChanges").unwrap() else { panic!() };
+    let box_at = |id, name: &str, x, y| node(id, Some((1, "*")), "RECTANGLE", name, vec![("size", xy(100.0, 100.0)), ("transform", at(x, y))]);
+    let point = |x, y, ax, ay| o(vec![("position", xy(x, y)), ("axis", xy(ax, ay))]);
+    let elbow = |id, name: &str, points: Vec<Kv<'static>>| {
+        let mut fields = vec![
+            ("strokePaints", arr(vec![solid(0.0, 0.0, 0.0)])),
+            ("connectorStart", o(vec![("endpointNodeID", g(64)), ("relativePosition", xy(0.5, 1.0))])),
+            ("connectorEnd", o(vec![("endpointNodeID", g(65)), ("relativePosition", xy(0.0, 0.5))])),
+            ("connectorLineStyle", e("ELBOWED")),
+        ];
+        if !points.is_empty() {
+            fields.push(("connectorControlPoints", arr(points)));
+        }
+        node(id, Some((1, "+")), "CONNECTOR", name, fields)
+    };
+    nodes.extend([
+        box_at(64, "A", 0.0, 600.0),
+        box_at(65, "B", 300.0, 800.0),
+        elbow(66, "Plain", vec![]),
+        elbow(67, "Sideways", vec![point(100.0, 650.0, 0.0, 1.0)]),
+        elbow(68, "Askew", vec![point(150.0, 740.0, 1.0, 1.0)]),
+        elbow(69, "Repeated", vec![point(150.0, 740.0, 1.0, 0.0), point(150.0, 760.0, 1.0, 0.0)]),
+        // The first run would go up from A's bottom, through A; the last would arrive at B's left
+        // from inside B. Each run is at right angles to its side, so only the way it goes is wrong.
+        elbow(70, "Backwards", vec![point(100.0, 650.0, 1.0, 0.0), point(200.0, 740.0, 0.0, 1.0)]),
+        elbow(71, "Inside", vec![point(150.0, 740.0, 1.0, 0.0), point(350.0, 800.0, 0.0, 1.0)]),
+    ]);
+    let (doc, warnings) = import(&canvas(&schema(), &message), "Unfit paths").unwrap();
+    let line = |name: &str| -> Vec<(f64, f64)> {
+        let world = doc.world_transform(named(&doc, name).id);
+        network_of(&doc, name).vertices.iter().map(|v| world * figcraft_doc::geom::Point::new(v.x, v.y)).map(|p| (p.x, p.y)).collect()
+    };
+    let plain = line("Plain");
+    assert!(plain.len() >= 3, "routed in right angles: {plain:?}");
+    for name in ["Sideways", "Askew", "Repeated", "Backwards", "Inside"] {
+        assert_eq!(line(name), plain, "{name} is routed as one without a path");
+    }
+    assert!(warnings.iter().any(|w| w.contains("are routed afresh")), "{warnings:?}");
 }

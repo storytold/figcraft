@@ -17,7 +17,11 @@ pub(crate) struct Script {
     pub(crate) events: Vec<Event>,
     pub(crate) sent: Vec<Presence>,
     pub(crate) hosted: Vec<HostOptions>,
-    joined: Vec<String>,
+    pub(crate) joined: Vec<String>,
+    /// What the last join asked to resume as.
+    pub(crate) resumed: Option<crate::live::Resume>,
+    /// The sessions told to reconnect now, in order.
+    pub(crate) retried: Vec<u64>,
     pub(crate) left: usize,
     pub(crate) msgs: Vec<ClientMsg>,
     pub(crate) published: Vec<PublishOptions>,
@@ -30,11 +34,21 @@ pub(crate) struct Script {
     pub(crate) msgs_to: Vec<u64>,
     /// The people removed: `(session, client)`.
     pub(crate) removed: Vec<(u64, u32)>,
+    /// The scripted link's answer to an automation server allowlist check.
+    pub(crate) automation_join_allowed: bool,
 }
 
 pub(crate) struct Mock(pub(crate) Arc<Mutex<Script>>);
 
 impl LiveLink for Mock {
+    fn automation_join_allowed(&self, link: &str, allowed_servers: &[String]) -> bool {
+        self.0.lock().unwrap().automation_join_allowed && allowed_servers.iter().any(|server| link.contains(server))
+    }
+
+    fn automation_server_allowed(&self, server: &str, allowed_servers: &[String]) -> bool {
+        self.0.lock().unwrap().automation_join_allowed && allowed_servers.iter().any(|allowed| server.starts_with(allowed.as_str()))
+    }
+
     fn host(&mut self, session: u64, opts: HostOptions) -> Result<SessionInfo, String> {
         let mut s = self.0.lock().unwrap();
         s.session = session;
@@ -46,6 +60,16 @@ impl LiveLink for Mock {
         i.url = format!("ws://{}/?file=f&token=t", i.address);
         Ok(i)
     }
+
+    fn join_resuming(&mut self, session: u64, link: &str, name: &str, resume: Option<crate::live::Resume>) -> Result<(), String> {
+        self.0.lock().unwrap().resumed = resume;
+        self.join(session, link, name)
+    }
+
+    fn retry(&mut self, session: u64) {
+        self.0.lock().unwrap().retried.push(session);
+    }
+
     fn join(&mut self, session: u64, link: &str, _: &str) -> Result<(), String> {
         if !link.starts_with("figcraft://") {
             return Err("not an invite".into());
@@ -90,6 +114,52 @@ impl LiveLink for Mock {
     }
 }
 
+#[test]
+fn confined_headless_session_may_reach_only_an_explicitly_allowed_server() {
+    let dir = std::env::temp_dir().join(format!("figcraft-join-allow-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let roots = Arc::new(
+        crate::file_access::Roots::new(&[], &[dir.to_string_lossy().into_owned()])
+            .unwrap()
+            .with_allowed_servers(vec!["wss://figcraft.example.com/".into()]),
+    );
+    let script = Arc::new(Mutex::new(Script { automation_join_allowed: true, ..Script::default() }));
+    let mut s = Session::new();
+    s.live.install(Box::new(Mock(script.clone())));
+
+    crate::file_access::confined(Some(&roots), || {
+        assert!(
+            s.execute(
+                "collab.join",
+                &json!({"link": "figcraft://join?server=wss://figcraft.example.com/&file=0123456789abcdef&token=AbCdEfGhIjKlMnOpQrStUv"})
+            )
+            .is_ok()
+        );
+        assert!(
+            s.execute(
+                "collab.join",
+                &json!({"link": "figcraft://join?server=wss://elsewhere.example.com/&file=0123456789abcdef&token=AbCdEfGhIjKlMnOpQrStUv"})
+            )
+            .is_err()
+        );
+        // Publishing and sharing online reach the allowed server (its key stays in the address),
+        // and no other.
+        assert!(s.execute("collab.publish", &json!({"server": "wss://elsewhere.example.com/?key=k"})).is_err());
+        assert!(s.execute("collab.share", &json!({"via": "online", "server": "wss://elsewhere.example.com/"})).is_err());
+        assert!(s.execute("collab.publish", &json!({"server": "wss://figcraft.example.com/?key=k"})).is_ok());
+        assert!(s.execute("collab.share", &json!({"via": "online", "server": "wss://figcraft.example.com/"})).is_ok());
+        assert!(s.execute("collab.host", &json!({})).is_err());
+        assert!(s.execute("collab.share", &json!({"via": "local"})).is_err());
+        assert!(s.execute("plugin.directory.list", &json!({"server": "wss://figcraft.example.com/"})).is_err());
+    });
+    assert_eq!(script.lock().unwrap().joined.len(), 1);
+    let published: Vec<String> = script.lock().unwrap().published.iter().map(|o| o.server.clone()).collect();
+    assert_eq!(published, ["wss://figcraft.example.com/?key=k", "wss://figcraft.example.com/"]);
+    assert!(script.lock().unwrap().hosted.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A session you are in as `role`, as client `me`, everyone in it editing.
 pub(crate) fn info(role: Role, me: u32) -> SessionInfo {
     SessionInfo {
         role,
@@ -103,6 +173,7 @@ pub(crate) fn info(role: Role, me: u32) -> SessionInfo {
         address: "127.0.0.1:47900".into(),
         network: false,
         access: crate::live::Access::Edit,
+        view: None,
     }
 }
 
@@ -229,7 +300,7 @@ fn events_build_who_is_here() {
     assert_eq!(s.live_summary()["attempt"], 1);
     push(&script, vec![Event::Status(Status::Failed { reason: "Lost the connection".into() })]);
     s.live_poll();
-    assert!(s.live().info.is_none());
+    assert!(s.live().peers.is_empty() && !s.live().syncing());
     assert_eq!(s.live_summary()["reason"], "Lost the connection");
     assert_eq!(s.message.as_deref(), Some("Lost the connection"));
     assert!(!s.live_poll(), "nothing new");

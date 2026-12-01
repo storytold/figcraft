@@ -1,7 +1,36 @@
 use super::common::{
-    bool_data, changed, prop_type, resolved_alike, scaled, sort_position, symbol_data, text_data, text_value, var_data, variant_pairs,
+    bool_data, changed, layout_grid, prop_type, resolved_alike, scaled, sort_position, symbol_data, text_data, text_value, var_data, variant_pairs,
 };
-use super::{AUX, BTreeMap, Exporter, Fields, Kv, MAX_NODES, Node, NodeId, NodeKind, PropDef, Value, arr, b, e, fl, guid, o, s};
+use super::scale::main_equal_lengths;
+use super::{
+    AUX, BTreeMap, Bound, Exporter, Fields, Kv, LAYERS, MAX_NODES, Node, NodeId, NodeKind, PropDef, StyleKind, Value, arr, b, e, fl, guid, o, s,
+};
+use super::{MAX_SCALE_FACTOR, MIN_SCALE_FACTOR};
+
+/// A changed effect/grid style, and a payload only when it differs from that style's values.
+struct ListStyleOverride {
+    link: &'static str,
+    field: &'static str,
+    value: Option<Kv<'static>>,
+}
+
+/// Keep a changed style link below its deliberate payload. Putting both on one row makes the
+/// style beat the payload as a stale copy. Values equal to the new style need no override.
+fn separate_style_rows(of: &mut Fields, df: &mut Fields, styles: Vec<ListStyleOverride>) -> Fields {
+    let Some(path) = of.iter().find(|(k, _)| *k == "guidPath").cloned() else { return Vec::new() };
+    let mut links = vec![path];
+    for style in styles {
+        let Some(link) = of.iter().find(|(k, _)| *k == style.link).cloned() else { continue };
+        of.retain(|(k, _)| *k != style.field);
+        df.retain(|(k, _)| *k != style.field);
+        if let Some(value) = style.value {
+            of.retain(|(k, _)| *k != style.link);
+            links.push(link);
+            of.push((style.field, value));
+        }
+    }
+    links
+}
 
 impl<'d> Exporter<'d> {
     /// A component property definition of `owner` (a component, or a set), `index`-th in its list.
@@ -20,7 +49,16 @@ impl<'d> Exporter<'d> {
                 let main = self.guid_of(*default)?;
                 (o(vec![("guidValue", main.clone())]), symbol_data(main))
             }
-            PropDef::Variant { .. } | PropDef::Slot { .. } => return None,
+            // A slot has no scalar default: its content lives in a private frame assigned by each
+            // instance. `initialValue` and `varValue` stay empty, as readers of SLOT definitions do.
+            PropDef::Slot { preferred } => {
+                if !preferred.is_empty() {
+                    self.warn("preferred components of slot properties were left out");
+                }
+                (o(Vec::new()), o(Vec::new()))
+            }
+            // A variant's definitions are written on its set (`set_props`), not on the variant.
+            PropDef::Variant { .. } => return None,
         };
         Some(o(vec![
             ("id", guid(AUX, id)),
@@ -107,6 +145,7 @@ impl<'d> Exporter<'d> {
             "visible" => ("VISIBLE", "BOOL", "BOOLEAN"),
             "characters" => ("TEXT_DATA", "TEXT", "TEXT_DATA"),
             "mainComponent" => ("OVERRIDDEN_SYMBOL_ID", "INSTANCE_SWAP", "SYMBOL_ID"),
+            "slot" => ("SLOT_CONTENT_ID", "SLOT", "SLOT_CONTENT_ID"),
             _ => {
                 self.warn("slot layers were written as plain layers");
                 return None;
@@ -142,12 +181,17 @@ impl<'d> Exporter<'d> {
         let set = m.parent.and_then(|p| doc.node(p)).filter(|p| matches!(p.kind, NodeKind::ComponentSet { .. }));
         let named = set.is_none_or(|s| s.name != n.name);
         let root_mine: Fields = f.iter().filter(|(k, _)| !OWN.contains(k) && (named || *k != "name")).cloned().collect();
+        let scale_candidate = Some(n.width / m.width)
+            .filter(|k| (MIN_SCALE_FACTOR..=MAX_SCALE_FACTOR).contains(k) && (k - 1.0).abs() > 1e-6)
+            .filter(|k| (n.height / m.height - k).abs() <= 1e-6 * k.max(1.0));
         // Each layer below: its id path, the fields that differ from the main's layer, that layer's
         // fields, whether its size is its own (a nested instance, a size override) and the
         // component a nested instance was swapped for.
         struct Row {
             path: Kv<'static>,
             changed: Fields,
+            main_equal_lengths: Fields,
+            styles: Vec<ListStyleOverride>,
             theirs: Fields,
             sized: bool,
             swap: Option<Kv<'static>>,
@@ -157,6 +201,10 @@ impl<'d> Exporter<'d> {
         let mut seen = 0usize;
         while let Some((id, parent)) = stack.pop() {
             let Some(d) = doc.node(id) else { continue };
+            // Layers written as private slot content are not overrides of the main's layers.
+            if self.private_layers.contains(&id) {
+                continue;
+            }
             seen += 1;
             if seen > MAX_NODES {
                 break;
@@ -171,6 +219,15 @@ impl<'d> Exporter<'d> {
             let (mut mine, mut theirs) = (Vec::new(), Vec::new());
             self.layer(d, doc.node(parent), &mut mine, true);
             self.layer(src, src.parent.and_then(|p| doc.node(p)), &mut theirs, true);
+            // Property bindings belong to the main: an instance layer does not repeat them in the
+            // document. Inherit them for the diff, or `changed` writes an "unset" row for
+            // `parameterConsumptionMap` that clears the binding on import — including a slot's
+            // SLOT_CONTENT_ID reference, and with it the instance's own slot content.
+            for (k, v) in &theirs {
+                if matches!(*k, "parameterConsumptionMap" | "componentPropRefs") && !mine.iter().any(|(mk, _)| *mk == *k) {
+                    mine.push((*k, v.clone()));
+                }
+            }
             // A nested instance swapped for another component.
             let swap = match (&d.kind, &src.kind) {
                 (NodeKind::Instance { component, .. }, NodeKind::Instance { component: was, .. }) if component == was => None,
@@ -178,21 +235,23 @@ impl<'d> Exporter<'d> {
                 _ => None,
             };
             let sized = matches!(d.kind, NodeKind::Instance { .. }) || d.overrides.contains("size");
-            rows.push(Row { path: o(vec![("guids", arr(guids))]), changed: changed(mine, &theirs), theirs, sized, swap });
+            let main_equal_lengths = if scale_candidate.is_some() { main_equal_lengths(&mine, &theirs) } else { Vec::new() };
+            let styles = self.changed_list_styles(d, &mine, &theirs);
+            let mut changed = changed(mine, &theirs);
+            self.bound_override_interactions(d, &mut changed);
+            rows.push(Row { path: o(vec![("guids", arr(guids))]), main_equal_lengths, styles, changed, theirs, sized, swap });
         }
         // An instance scaled as a whole (the Scale tool) is `factor` times its main in every length:
         // sizes, places and stroke weights, its own and its layers'. A resized one keeps its weights.
         let field = |fields: &Fields, key: &str| fields.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone());
-        let factor = Some(n.width / m.width).filter(|k| k.is_finite() && *k > 0.0 && (k - 1.0).abs() > 1e-6).filter(|k| {
+        let factor = scale_candidate.filter(|k| {
             let grown = |mine: &Fields, theirs: &Fields| {
                 let weight = field(theirs, "strokeWeight").and_then(|w| w.f64()).unwrap_or(0.0);
                 (weight == 0.0 || field(mine, "strokeWeight").is_some_and(|w| scaled(&w, &fl(weight), *k, 0.0)))
                     && field(mine, "size").zip(field(theirs, "size")).is_some_and(|(a, b)| scaled(&a, &b, *k, 1.0))
                     && field(mine, "transform").zip(field(theirs, "transform")).is_none_or(|(a, b)| scaled(&a, &b, *k, 1.0))
             };
-            (n.height / m.height - k).abs() <= 1e-6 * k.max(1.0)
-                && grown(&changed(root_mine.clone(), &root_theirs), &root_theirs)
-                && rows.iter().all(|r| grown(&r.changed, &r.theirs))
+            grown(&changed(root_mine.clone(), &root_theirs), &root_theirs) && rows.iter().all(|r| grown(&r.changed, &r.theirs))
         });
         // What follows from the overrides goes with the derived data: a layer's size, place and
         // outline (a vector's network is the main's, drawn at the layer's size), the colours its
@@ -205,12 +264,22 @@ impl<'d> Exporter<'d> {
         let mut overrides = Vec::new();
         let mut derived = Vec::new();
         let mut of: Fields = vec![("guidPath", o(vec![("guids", arr(vec![symbol.clone()]))]))];
-        of.extend(changed(root_mine, &root_theirs).into_iter().filter(|(k, v)| *k == "size" || !follows(k, v, &root_theirs)));
+        // A main-equal length is an override of the scaled main, not a derived scaled value.
+        // Keep it out of `follows`, whose permissive equality also accepts dimensionless numbers.
+        if factor.is_some() {
+            of.extend(main_equal_lengths(&root_mine, &root_theirs));
+        }
+        let mut root_changed = changed(root_mine, &root_theirs);
+        self.bound_override_interactions(n, &mut root_changed);
+        of.extend(root_changed.into_iter().filter(|(k, v)| *k == "size" || !follows(k, v, &root_theirs)));
         if of.len() > 1 {
             overrides.push(o(of));
         }
         for r in rows {
             let (mut of, mut df): (Fields, Fields) = (vec![("guidPath", r.path.clone())], vec![("guidPath", r.path)]);
+            if factor.is_some() {
+                of.extend(r.main_equal_lengths);
+            }
             for (k, v) in r.changed {
                 let follows = follows(k, &v, &r.theirs);
                 // A nested instance's size is its own to set, as is a size the layer overrides.
@@ -218,6 +287,10 @@ impl<'d> Exporter<'d> {
                     of.push((k, v.clone()));
                 }
                 if follows { &mut df } else { &mut of }.push((k, v));
+            }
+            let links = separate_style_rows(&mut of, &mut df, r.styles);
+            if links.len() > 1 {
+                overrides.push(o(links));
             }
             if df.len() > 1 {
                 derived.push(o(df));
@@ -248,12 +321,62 @@ impl<'d> Exporter<'d> {
                 assignments.push(o(vec![("defID", guid(AUX, id)), ("value", value), ("varValue", var)]));
             }
         }
+        // A slot whose content is this instance's own names the private frame that holds it. The
+        // frame's GUID was reserved in `assign`; the importer resolves the property definition
+        // (a variant's copy included) and expands the frame's layers into the instance's slot.
+        for slot in self.instance_slots.get(&n.id).cloned().unwrap_or_default() {
+            let Some(info) = self.slot_frames.get(&slot) else { continue };
+            assignments.push(o(vec![
+                ("defID", guid(AUX, info.def)),
+                ("value", o(Vec::new())),
+                (
+                    "varValue",
+                    o(vec![
+                        ("value", o(vec![("slotContentIdValue", o(vec![("guid", guid(LAYERS, info.frame))]))])),
+                        ("dataType", e("SLOT_CONTENT_ID")),
+                        ("resolvedDataType", e("SLOT_CONTENT_ID")),
+                    ]),
+                ),
+            ]));
+        }
         if !assignments.is_empty() {
             f.push(("componentPropAssignments", arr(assignments)));
         }
-        if n.children.iter().filter_map(|c| doc.node(*c)).any(|c| c.source.is_none()) {
+        if n.children.iter().filter_map(|c| doc.node(*c)).any(|c| c.source.is_none() && !self.private_layers.contains(&c.id)) {
             self.warn("instance layers that don't come from their main component were left out");
         }
+    }
+
+    /// A changed list-style link is at the instance row's scale (1), not the inherited main's.
+    /// Compare with the same payload and bindings the asset writer emits. Preserve differing
+    /// effective values, including empty clears, but do not freeze values supplied by the style.
+    fn changed_list_styles(&mut self, n: &Node, mine: &Fields, theirs: &Fields) -> Vec<ListStyleOverride> {
+        let mut out = Vec::new();
+        let doc = self.doc;
+        for (link, field, id) in
+            [("styleIdForEffect", "effects", n.styles.effect.as_deref()), ("styleIdForGrid", "layoutGrids", n.styles.grid.as_deref())]
+        {
+            let current_link = mine.iter().find(|(k, _)| *k == link).map(|(_, v)| v);
+            if current_link.is_none() || current_link == theirs.iter().find(|(k, _)| *k == link).map(|(_, v)| v) {
+                continue;
+            }
+            let Some(style) = id.and_then(|id| doc.styles.iter().find(|style| style.id == id)) else { continue };
+            let bound = if style.bound.is_empty() {
+                Bound::default()
+            } else {
+                let mut sample = Node::new(NodeId(0), NodeKind::Rectangle, "", 0.0, 0.0);
+                sample.bound.clone_from(&style.bound);
+                self.bound(&sample)
+            };
+            let target = match (&style.kind, field) {
+                (StyleKind::Effect { effects }, "effects") => arr(effects.iter().enumerate().map(|(i, e)| self.effect(e, i, &bound)).collect()),
+                (StyleKind::Grid { grids }, "layoutGrids") => arr(grids.iter().enumerate().map(|(i, g)| layout_grid(g, i, &bound)).collect()),
+                _ => continue,
+            };
+            let current = mine.iter().find(|(k, _)| *k == field).map_or_else(|| arr(Vec::new()), |(_, v)| v.clone());
+            out.push(ListStyleOverride { link, field, value: (current != target).then_some(current) });
+        }
+        out
     }
 
     /// The main component layer an instance or instance layer mirrors (through nested instances),

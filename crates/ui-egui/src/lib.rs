@@ -17,14 +17,18 @@ pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
 pub mod a11y;
 pub mod bidi;
 pub mod canvas;
+pub mod channel;
 pub mod cjk;
+mod combo_menu;
 pub mod control;
 pub mod dialogs;
+pub mod framework;
 pub mod home;
 pub mod i18n;
 pub mod icons;
 pub mod live;
 pub mod menus;
+mod packed;
 pub mod pending_open;
 pub mod popover;
 pub mod present;
@@ -33,17 +37,34 @@ pub mod tabs;
 pub mod theme;
 pub mod toolbar;
 pub mod ui_scale;
+pub mod view_only;
 pub mod widgets;
 pub mod windows;
 
+#[cfg(test)]
+mod agent_roots_tests;
 #[cfg(test)]
 mod board_connect_tests;
 #[cfg(test)]
 mod board_line_tests;
 #[cfg(test)]
+mod board_mind_layout_ui_tests;
+#[cfg(test)]
+mod board_mind_outline_ui_tests;
+#[cfg(test)]
 mod board_picker_tests;
 #[cfg(test)]
 mod board_ui_tests;
+#[cfg(test)]
+mod cjk_ui_size_tests;
+#[cfg(test)]
+mod code_connect_panel_tests;
+#[cfg(test)]
+mod emoji_font_tests;
+#[cfg(test)]
+mod eraser_bar_tests;
+#[cfg(test)]
+mod scrollbar_tests;
 #[cfg(test)]
 mod theme_startup_tests;
 
@@ -54,7 +75,11 @@ mod async_dialog_tests;
 #[cfg(test)]
 mod blend_preview_tests;
 #[cfg(test)]
+mod bool_menu_icon_tests;
+#[cfg(test)]
 mod branch_ui_tests;
+#[cfg(test)]
+mod canvas_autopan_tests;
 #[cfg(test)]
 mod canvas_double_click_tests;
 #[cfg(test)]
@@ -68,11 +93,15 @@ mod canvas_image_rect_tests;
 #[cfg(test)]
 mod clipboard_fence_tests;
 #[cfg(test)]
+mod colorpicker_contrast_tests;
+#[cfg(test)]
 mod colorpicker_eyedropper_tests;
 #[cfg(test)]
 mod colorpicker_selection_tests;
 #[cfg(test)]
 mod comments_tests;
+#[cfg(test)]
+mod component_header_tests;
 #[cfg(test)]
 mod component_props_reorder_tests;
 #[cfg(test)]
@@ -82,9 +111,13 @@ mod component_swap_default_tests;
 #[cfg(test)]
 mod component_swap_search_tests;
 #[cfg(test)]
+mod context_menu_locked_tests;
+#[cfg(test)]
 mod context_menu_tests;
 #[cfg(test)]
 mod corner_individual_tests;
+#[cfg(test)]
+mod create_multiple_menu_tests;
 #[cfg(test)]
 mod crop_image_tests;
 #[cfg(test)]
@@ -100,19 +133,33 @@ mod devmode_tail_tests;
 #[cfg(test)]
 mod display_name_tests;
 #[cfg(test)]
+mod docked_panel_tests;
+#[cfg(test)]
+mod draw_mode_toolbar_tests;
+#[cfg(test)]
+mod drop_position_tests;
+#[cfg(test)]
 mod duplicate_paint_tests;
 #[cfg(test)]
 mod export_name_tests;
 #[cfg(test)]
 mod export_preview_tests;
 #[cfg(test)]
+mod field_ellipsis_tests;
+#[cfg(test)]
 mod field_tests;
+#[cfg(test)]
+mod field_wheel_tests;
 #[cfg(test)]
 mod font_menu_regrow_tests;
 #[cfg(test)]
 mod frame_label_tests;
 #[cfg(test)]
+mod frame_new_from_selection_tests;
+#[cfg(test)]
 mod gap_handle_tests;
+#[cfg(test)]
+mod glass_drag_tests;
 #[cfg(test)]
 mod gradient_shorthand_tests;
 #[cfg(test)]
@@ -120,9 +167,17 @@ mod guide_release_tests;
 #[cfg(test)]
 mod guide_snap_tests;
 #[cfg(test)]
+mod header_icon_size_tests;
+#[cfg(test)]
+mod hex_field_target_tests;
+#[cfg(test)]
 mod home_recents_tests;
 #[cfg(test)]
 mod home_tests;
+#[cfg(test)]
+mod host_save_tests;
+#[cfg(test)]
+mod icon_button_size_tests;
 #[cfg(test)]
 mod idle_tests;
 #[cfg(test)]
@@ -132,7 +187,11 @@ mod import_report_tests;
 #[cfg(test)]
 mod inspect_fields_tests;
 #[cfg(test)]
+mod instances_shared_props_tests;
+#[cfg(test)]
 mod layers_behaviour_tests;
+#[cfg(test)]
+mod layers_component_rows_tests;
 #[cfg(test)]
 mod layers_drag_tests;
 #[cfg(test)]
@@ -142,7 +201,11 @@ mod layers_keys_tests;
 #[cfg(test)]
 mod layers_rename_tests;
 #[cfg(test)]
+mod layers_wide_names_tests;
+#[cfg(test)]
 mod library_beacon_tests;
+#[cfg(test)]
+mod link_paste_tests;
 #[cfg(test)]
 mod live_chat_tests;
 #[cfg(test)]
@@ -151,6 +214,8 @@ mod live_docs_tests;
 mod live_join_tests;
 #[cfg(test)]
 mod live_joining_tests;
+#[cfg(test)]
+mod live_publish_to_tests;
 #[cfg(test)]
 mod live_server_tests;
 #[cfg(test)]
@@ -172,13 +237,25 @@ mod menu_contrast_tests;
 #[cfg(test)]
 mod menu_input_tests;
 #[cfg(test)]
+mod menu_overflow_tests;
+#[cfg(test)]
+mod menu_scroll_tests;
+#[cfg(test)]
+mod mirror_tests;
+#[cfg(test)]
 mod missing_fonts_tests;
+#[cfg(test)]
+mod naming_tests;
+#[cfg(test)]
+mod nav_bar_tests;
 #[cfg(test)]
 mod online_tests;
 #[cfg(test)]
 mod open_issues_tests;
 #[cfg(test)]
 mod padding_individual_tests;
+#[cfg(test)]
+mod page_variable_modes_tests;
 #[cfg(test)]
 mod palette_tests;
 #[cfg(test)]
@@ -195,6 +272,8 @@ mod pen_mode_tests;
 #[cfg(test)]
 mod perf_tests;
 #[cfg(test)]
+mod pixel_grid_tests;
+#[cfg(test)]
 mod plugin_panel_tests;
 #[cfg(test)]
 mod plugin_save_ui_tests;
@@ -205,7 +284,11 @@ mod popover_tests;
 #[cfg(test)]
 mod popup_width_tests;
 #[cfg(test)]
+mod present_copy_link_tests;
+#[cfg(test)]
 mod present_links_tests;
+#[cfg(test)]
+mod present_options_tests;
 #[cfg(test)]
 mod present_tab_tests;
 #[cfg(test)]
@@ -213,13 +296,22 @@ mod present_tests;
 #[cfg(test)]
 mod present_view_tests;
 #[cfg(test)]
+mod preview_window_tests;
+#[cfg(test)]
 mod property_menu_tests;
+mod property_rows;
+#[cfg(test)]
+mod property_rows_tests;
 #[cfg(test)]
 mod proto_editor_tests;
 #[cfg(test)]
 mod proto_reorder_tests;
 #[cfg(test)]
 mod proto_responsive_tests;
+#[cfg(test)]
+mod proto_variant_connect_tests;
+#[cfg(test)]
+mod region_fill_rows_tests;
 #[cfg(test)]
 mod resources_tests;
 #[cfg(test)]
@@ -229,7 +321,17 @@ mod save_as_tests;
 #[cfg(test)]
 mod select_all_tests;
 #[cfg(test)]
+mod selection_colors_picker_tests;
+#[cfg(test)]
+mod selection_colors_tests;
+#[cfg(test)]
+mod server_files_tests;
+#[cfg(test)]
 mod shortcut_keys_tests;
+#[cfg(test)]
+mod shortcut_rebind_tests;
+#[cfg(test)]
+mod shortcuts_panel_tests;
 #[cfg(test)]
 mod shortcuts_tests;
 #[cfg(test)]
@@ -243,23 +345,53 @@ mod table_paste_tests;
 #[cfg(test)]
 mod text_enter_tests;
 #[cfg(test)]
+mod text_link_tests;
+#[cfg(test)]
+mod text_mixed_fill_tests;
+#[cfg(test)]
+mod text_paste_style_tests;
+#[cfg(test)]
+mod tidy_tests;
+#[cfg(test)]
 mod titlebar_tests;
 #[cfg(test)]
 mod ui_params_tests;
 #[cfg(test)]
 mod ui_scale_tests;
 #[cfg(test)]
+mod usage_summary_tests;
+#[cfg(test)]
+mod variable_picker_tests;
+#[cfg(test)]
 mod variables_export_ui_tests;
+#[cfg(test)]
+mod variables_group_create_tests;
 #[cfg(test)]
 mod variables_rename_tests;
 #[cfg(test)]
+mod variables_select_tests;
+#[cfg(test)]
+mod variables_window_resize_tests;
+#[cfg(test)]
+mod variant_own_value_tests;
+#[cfg(test)]
 mod variants_discovery_tests;
+#[cfg(test)]
+mod vector_align_tests;
 #[cfg(test)]
 mod vector_keys_tests;
 #[cfg(test)]
 mod vector_panel_tests;
 #[cfg(test)]
+mod vector_point_radius_tests;
+#[cfg(test)]
+mod vector_point_xy_tests;
+#[cfg(test)]
 mod vector_tail_ui_tests;
+#[cfg(test)]
+mod vectorize_menu_tests;
+#[cfg(test)]
+mod view_only_tests;
 #[cfg(test)]
 mod vote_history_ui_tests;
 #[cfg(test)]
@@ -306,6 +438,7 @@ pub use panels::frame_presets;
 pub use panels::layers;
 pub use panels::layout_panel;
 pub use panels::list_drag;
+pub use panels::mind_outline;
 pub use panels::proto_editor;
 pub use panels::proto_panel;
 pub use panels::right;
@@ -348,8 +481,8 @@ pub(crate) use clock::repaint_in;
 pub use clock::{AUTO_SAVE_SECS, AUTOSAVE_SECS, FrameClock, ToastClock};
 pub(crate) use open::{drop_overlay, dropped_bytes, is_document, opens};
 pub use services::{
-    ContentsFuture, DialogFuture, MAX_CLIPBOARD_PNG_BYTES, NoServices, ReadFuture, Services, browser_can_read, browser_stopped, egui_copy_png,
-    egui_copy_text, unreadable,
+    ContentsFuture, Delivery, DialogFuture, MAX_CLIPBOARD_PNG_BYTES, NoServices, ReadFuture, Services, browser_can_read, browser_stopped,
+    egui_copy_png, egui_copy_text, save_forgotten_on_open, save_unconfirmed, unreadable,
 };
 use services::{DialogDone, PickFuture, Picked, RepaintWaker};
 pub use state::{
@@ -393,6 +526,9 @@ pub struct UiState {
     pub right_width: f32,
     /// The right sidebar as drawn this frame, after fitting the window.
     pub right_panel_rect: Option<egui::Rect>,
+    /// The layers the Design panel showed, and the pass it did, while one of its fields had the
+    /// keyboard (see `design_selection`).
+    pub field_selection: Option<(u64, Vec<figcraft_doc::NodeId>)>,
     pub right_tab: RightTab,
     /// The tab of the previous frame, to see the right panel change mode.
     pub last_right_tab: RightTab,
@@ -440,6 +576,8 @@ pub struct UiState {
     /// The Keyboard shortcuts panel's tab and search text.
     pub shortcuts_tab: figcraft_engine::keymap::Group,
     pub shortcuts_query: String,
+    /// The command whose keys the panel is changing.
+    pub shortcut_rebind: Option<shortcuts_panel::Rebind>,
     /// An opacity digit just typed and when (a second one soon after makes an exact percentage).
     pub opacity_digit: Option<(u32, f64)>,
     pub home: bool,
@@ -461,6 +599,8 @@ pub struct UiState {
     pub present_view: present::PresentView,
     /// The prototype preview pane floating over the canvas, when open.
     pub preview: Option<present::Pane>,
+    /// The window only presents one file, with no editor ([`view_only`]).
+    pub view_only: Option<view_only::ViewOnly>,
     pub picker: Option<colorpicker::PickerTarget>,
     /// Crop mode (`image.crop`): the layer and the index of the image fill whose crop handles
     /// show on the canvas until Enter, Escape or a click outside the image.
@@ -479,13 +619,19 @@ pub struct UiState {
     /// A selection box drawn from the keyboard (`select.area`), page `[x0, y0, x1, y1]` with the
     /// marquee's start at `x0, y0`.
     pub key_box: Option<[f64; 4]>,
+    /// Pick select (#1836): the layer the pink outline is on while the keys walk the layer tree
+    /// (Tab or the selection-box chord again while the box shows; Space selects it), with the uid
+    /// of its document: layer ids are only unique within a document, and the pick holds only on
+    /// the page shown ([`FigApp::picked`]).
+    pub pick: Option<(u64, NodeId)>,
     /// Layers panel search: open, the filter text, the shift-click range anchor and the selection
     /// the tree last revealed (ancestors expand and the row scrolls into view when it changes).
     pub layer_search: bool,
     pub layer_filter: String,
     pub layer_anchor: Option<NodeId>,
-    /// The layers panel has the keyboard: arrow keys move through its rows instead of nudging
-    /// (set by a click on a row, cleared by a press on the canvas).
+    /// A layer row was clicked last: Shift+F10 opens the context menu at its row (set by a click on
+    /// a row, cleared by a press on the canvas). Arrow keys still nudge; they move through the rows
+    /// only once F6 has put the keyboard on the layers panel.
     pub layers_focus: bool,
     /// The file (its `uid`) whose pages list has the keyboard: Delete with no layers selected deletes
     /// its current page (set by a click on a page row or the add-page button, cleared by a click on a
@@ -497,6 +643,8 @@ pub struct UiState {
     pub tool_flyout: Option<&'static str>,
     /// On a board: the Design panel is shown (boards hide it until asked for).
     pub board_panel: bool,
+    /// The toolbar's Draw mode (the mode switcher's first): the drawing tools each get a button.
+    pub draw_mode: bool,
     pub last_error: Option<String>,
     /// Files dropped on the home screen or the canvas, opened once their card has been on screen
     /// ([`pending_open::pending_opens`]), and the frames it has been drawn.
@@ -504,6 +652,7 @@ pub struct UiState {
     pub pending_open_frames: u8,
     /// The latest successful file import's summary and compatibility notes.
     pub import_report: Option<import_report::Report>,
+    pub(crate) fig_import_retries: std::collections::VecDeque<import_report::FigRetry>,
     /// Files the user opened whose fonts are yet to be checked (by document uid).
     pub font_checks: Vec<u64>,
     pub missing_fonts: Option<missing_fonts::Shown>,
@@ -523,6 +672,8 @@ pub struct UiState {
     pub style_picker: Option<style_picker::Picker>,
     /// The style picker's popover while it is open (its place survives a drag).
     pub style_picker_popover: Option<popover::Popover>,
+    /// The Edit property window of a component set's variant property, while it is open.
+    pub prop_edit: Option<component_panel::PropEdit>,
     /// The style picker shows colour styles as a grid of swatches.
     pub style_grid: bool,
     /// Style folders closed in the style picker.
@@ -539,10 +690,17 @@ pub struct UiState {
     /// The Rename layers dialog (several layers), while open.
     pub batch_rename: Option<dialogs::BatchRenameUi>,
     pub left_collapsed: bool,
+    /// The auto-hidden navigation bar shows over the layers panel (`view.autoHideNavBar`).
+    pub nav_bar_out: bool,
+    /// One of the shown navigation bar's controls has the keyboard: the bar stays out.
+    pub nav_bar_focus: bool,
     /// The side panel open in a narrow window (a phone), where only one shows at a time.
     pub mobile_panel: Option<MobilePanel>,
     /// The window was narrow (one side panel at a time) at the last frame.
     pub narrow: bool,
+    /// The window is mirrored for a right-to-left UI language: the icon rail and the layers panel
+    /// on the right, the Design panel on the left, popovers beside it on its right.
+    pub mirrored: bool,
     pub comments: comments::CommentUi,
     pub versions: versions::VersionUi,
     /// The branch review dialog, while open.
@@ -559,6 +717,13 @@ pub struct UiState {
     /// copy changes the engine clipboard without writing the OS clipboard; the generation then
     /// no longer matches, so the stale mirror is not mistaken for the user's own copy.
     pub last_copy_generation: u64,
+    /// The formatting of the characters last copied as text: a paste into a text edit of those
+    /// same characters keeps it.
+    pub text_copy: Option<figcraft_engine::textedit::RichText>,
+    /// The fill, stroke or effect row highlighted in the Design panel: Cmd/Ctrl+C copies it.
+    pub property_row: Option<property_rows::Highlight>,
+    /// A paint or effect copied from its row: Cmd/Ctrl+V pastes it while it's the last copy.
+    pub property_copy: Option<property_rows::Copied>,
     /// A save shortcut pressed while a panel field had the keyboard: the field lets go (which
     /// commits what was typed) and the command runs next frame for that document/window.
     pub after_field: Option<shortcuts::AfterFieldSave>,
@@ -582,12 +747,16 @@ pub struct UiState {
     pub plugins_manage: plugins_ui::PluginsWindow,
     /// A plugin command's parameters form, when open.
     pub plugin_form: Option<plugins_ui::PluginForm>,
+    /// The plugins whose docked panels were open last frame: a newly docked one shows its tab.
+    pub docked_plugins: Vec<String>,
     /// Live sessions: remote cursors as drawn, the Join dialog.
     pub live: live::LiveUi,
     /// Home ▸ Online.
     pub online: online::OnlineUi,
     /// The window was asked to close with unsaved changes: the question shows.
     pub confirm_close: bool,
+    /// A tab was asked to close with unsaved changes: the question for it, then its save.
+    pub close_tab: Option<windows::TabClose>,
     /// The file a Save as started from the unsaved-changes question is saving: the window closes
     /// once it is saved, and stays open if the dialog is cancelled or the save fails.
     pub close_after_save_as: Option<u64>,
@@ -605,6 +774,7 @@ impl Default for UiState {
             left_width: PANEL_DEFAULT,
             right_width: PANEL_DEFAULT,
             right_panel_rect: None,
+            field_selection: None,
             right_tab: RightTab::Design,
             last_right_tab: RightTab::Design,
             left_tab: LeftTab::File,
@@ -634,6 +804,7 @@ impl Default for UiState {
             shortcuts_panel: false,
             shortcuts_tab: figcraft_engine::keymap::Group::Essential,
             shortcuts_query: String::new(),
+            shortcut_rebind: None,
             opacity_digit: None,
             home: false,
             home_view: home::Home::default(),
@@ -646,6 +817,7 @@ impl Default for UiState {
             present_next: 1,
             present_view: present::PresentView::default(),
             preview: None,
+            view_only: None,
             picker: None,
             crop: None,
             picker_popover: None,
@@ -654,6 +826,7 @@ impl Default for UiState {
             context_menu: None,
             key_menu: false,
             key_box: None,
+            pick: None,
             layer_search: false,
             layer_filter: String::new(),
             layer_anchor: None,
@@ -664,10 +837,12 @@ impl Default for UiState {
             follow_system: false,
             tool_flyout: None,
             board_panel: false,
+            draw_mode: false,
             last_error: None,
             pending_opens: Vec::new(),
             pending_open_frames: 0,
             import_report: None,
+            fig_import_retries: Default::default(),
             font_checks: Vec::new(),
             missing_fonts: None,
             sampled_color: None,
@@ -680,6 +855,7 @@ impl Default for UiState {
             color_profile: None,
             style_picker: None,
             style_picker_popover: None,
+            prop_edit: None,
             style_grid: false,
             style_folds: BTreeSet::new(),
             text_preview: None,
@@ -689,8 +865,11 @@ impl Default for UiState {
             find: None,
             batch_rename: None,
             left_collapsed: false,
+            nav_bar_out: false,
+            nav_bar_focus: false,
             mobile_panel: None,
             narrow: false,
+            mirrored: false,
             comments: comments::CommentUi::default(),
             versions: versions::VersionUi::default(),
             branch_review: None,
@@ -698,6 +877,9 @@ impl Default for UiState {
 
             last_copy: None,
             last_copy_generation: 0,
+            text_copy: None,
+            property_row: None,
+            property_copy: None,
             after_field: None,
             held: egui::Modifiers::NONE,
             next_autosave: 0.0,
@@ -708,9 +890,11 @@ impl Default for UiState {
             plugins_window: false,
             plugins_manage: plugins_ui::PluginsWindow::default(),
             plugin_form: None,
+            docked_plugins: Vec::new(),
             live: live::LiveUi::default(),
             online: online::OnlineUi::default(),
             confirm_close: false,
+            close_tab: None,
             close_after_save_as: None,
             save_on_close: false,
         }
@@ -746,6 +930,9 @@ pub struct FigApp {
     panels_unsaved: bool,
     /// Control-channel requests waiting for the next frame.
     pub control_queue: Vec<ControlRequest>,
+    /// Windows a control request waits for: the window's pass count when the wait began and the
+    /// app-clock time it began, to tell a window that stopped drawing ([`control::background`]).
+    control_waits: std::collections::BTreeMap<u64, (u64, f64)>,
     /// Input events from the control channel (`ui.input`) for the next frame's raw input.
     pub control_input: Vec<egui::Event>,
     /// Frames drawn and what asked for them (`ui.inspect`).
@@ -779,6 +966,11 @@ pub struct FigApp {
     /// `handle("ui.input")` queued raw events whose acknowledgement waits for the applied pass
     /// (controller-only input is applied at once and needs no fence).
     pub(crate) control_input_queued: bool,
+    /// The roots of the agent request whose `ui.input` batch is queued (#2740), for the window
+    /// drawing now (each window's pane keeps its own, as with `control_input_doc`).
+    pub(crate) control_input_roots: Option<Arc<figcraft_engine::file_access::Roots>>,
+    /// Those roots while a frame applies the batch ([`windows::guard`] confines it to them).
+    pub(crate) applied_roots: Option<Arc<figcraft_engine::file_access::Roots>>,
     /// The viewport whose batch this frame took into its raw input (`applied_input`/`applied_acks`).
     pub(crate) applied_frame: Option<egui::ViewportId>,
     /// Monotonic time for background work and capture deadlines.
@@ -793,6 +985,10 @@ pub struct FigApp {
     pub(crate) ime: egui::ime_context::ImeContextTracker,
     /// The check for a newer release and its prompt (desktop; [`updates_ui`]).
     pub(crate) updates_rt: updates_ui::Runtime,
+    /// The framework dialogs (the update dialogs), run once per frame after the main window's UI.
+    pub framework_dialogs: craft_ui::dialog::DialogHost,
+    /// Who FigCraft is to the framework's dialogs ([`framework::host`]).
+    pub(crate) framework_host: std::sync::Arc<craft_host::Host>,
     /// Test-only count of the one IME observation each viewport pass makes.
     #[cfg(test)]
     pub(crate) ime_observations: u32,

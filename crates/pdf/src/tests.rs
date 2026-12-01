@@ -77,9 +77,30 @@ fn pdf_vector_region_paints_emit_independent_colors() {
             Region { loops: vec![vec![0, 1, 2, 3]], winding: WindingRule::NonZero, fills: Some(Vec::new()), ..Default::default() },
         ],
     };
-    let id = d.create(p, NodeKind::Vector { network }, "V", 0.0, 0.0, 20.0, 10.0).unwrap();
+    let id = d.create(p, NodeKind::Vector { network: network.into() }, "V", 0.0, 0.0, 20.0, 10.0).unwrap();
     let content = inflated(&export_pdf(&d, &[id], &PdfOptions::default()).unwrap());
     assert!(content.contains("1 0 0 rg") && content.contains("0 0 1 rg"), "{content}");
+}
+
+#[test]
+fn pdf_vector_region_paints_draw_smoothed_corners() {
+    // A closed vector with rounded points and paints on its region: corner smoothing changes the
+    // exported outline, as on the canvas.
+    let corners = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)].map(|(x, y)| figcraft_geom::Point::new(x, y));
+    let mut network = VectorNetwork::from_points(&corners, true);
+    for v in &mut network.vertices {
+        v.radius = 20.0;
+    }
+    network.regions[0].fills = Some(vec![Paint::solid(Color::from_hex("FF0000").unwrap())]);
+    let mut d = Document::new("smoothing");
+    let p = d.first_page().unwrap();
+    let id = d.create(p, NodeKind::Vector { network: network.into() }, "V", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let content = |d: &Document| inflated(&export_pdf(d, &[id], &PdfOptions::default()).unwrap());
+    let plain = content(&d);
+    d.get_mut(id).unwrap().corners.smoothing = 0.6;
+    let smoothed = content(&d);
+    assert!(smoothed.contains("1 0 0 rg"), "{smoothed}");
+    assert_ne!(smoothed, plain, "the region's outline takes the smoothing");
 }
 
 /// A page with two frames: shapes, gradients, an image, strokes, a mask, a boolean, effects, text.
@@ -118,13 +139,13 @@ pub(crate) fn sample_doc() -> (Document, Vec<NodeId>) {
     }
     // Image fill.
     let bytes = png(32, 24);
-    d.images.insert("img1".into(), ImageData { bytes: Arc::new(bytes), width: 32, height: 24 });
+    d.images.insert("img1".into(), ImageData::new(Arc::new(bytes), 32, 24));
     let im = d.create(f1, NodeKind::Rectangle, "Img", 140.0, 120.0, 80.0, 60.0).unwrap();
     d.get_mut(im).unwrap().fills = vec![Paint::image("img1", ImageScaleMode::Fill)];
     // Text.
     let mut td = TextData::new("Hello PDF");
     td.style.font_size = 24.0;
-    let t = d.create(f1, NodeKind::Text(td), "T", 16.0, 200.0, 280.0, 32.0).unwrap();
+    let t = d.create(f1, NodeKind::Text(td.into()), "T", 16.0, 200.0, 280.0, 32.0).unwrap();
     d.get_mut(t).unwrap().fills = vec![Paint::solid(Color::from_hex("111111").unwrap())];
     // A child sticking out of the frame (clipped).
     d.create(f1, NodeKind::Rectangle, "Out", 280.0, 200.0, 100.0, 100.0).unwrap();
@@ -209,7 +230,7 @@ fn nodes_on_one_page() {
 fn every_paint_and_scale_mode() {
     let mut d = Document::new("p");
     let p = d.first_page().unwrap();
-    d.images.insert("i".into(), ImageData { bytes: Arc::new(png(16, 16)), width: 16, height: 16 });
+    d.images.insert("i".into(), ImageData::new(Arc::new(png(16, 16)), 16, 16));
     let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 400.0, 100.0).unwrap();
     for (i, mode) in [ImageScaleMode::Fill, ImageScaleMode::Fit, ImageScaleMode::Tile, ImageScaleMode::Crop].into_iter().enumerate() {
         let r = d.create(f, NodeKind::Rectangle, "R", i as f64 * 100.0, 0.0, 90.0, 60.0).unwrap();
@@ -223,7 +244,7 @@ fn every_paint_and_scale_mode() {
         d.get_mut(r).unwrap().fills = vec![paint];
     }
     // A missing image and a corrupt one draw nothing.
-    d.images.insert("bad".into(), ImageData { bytes: Arc::new(vec![0x89, b'P', b'N', b'G', 1, 2, 3]), width: 9, height: 9 });
+    d.images.insert("bad".into(), ImageData::new(Arc::new(vec![0x89, b'P', b'N', b'G', 1, 2, 3]), 9, 9));
     let r = d.create(f, NodeKind::Rectangle, "Bad", 0.0, 70.0, 20.0, 20.0).unwrap();
     d.get_mut(r).unwrap().fills = vec![Paint::image("missing", ImageScaleMode::Fill), Paint::image("bad", ImageScaleMode::Fill)];
     let pdf = export_pdf(&d, &[f], &PdfOptions::default()).unwrap();
@@ -267,7 +288,7 @@ fn hostile_inputs_error_or_skip() {
             visible: true,
         }];
     }
-    let t = d.create(f, NodeKind::Text(TextData::new("x")), "T", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let t = d.create(f, NodeKind::Text(TextData::new("x").into()), "T", 0.0, 0.0, 10.0, 10.0).unwrap();
     if let NodeKind::Text(td) = &mut d.get_mut(t).unwrap().kind {
         td.style.font_size = f64::NAN;
     }

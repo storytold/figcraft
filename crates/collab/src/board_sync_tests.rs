@@ -18,26 +18,28 @@ fn a_boards_kind_and_its_objects_metadata_sync() {
     // A joiner's copy, built from the snapshot, is a board with the sticky's metadata.
     let snap = host.snapshot().unwrap();
     assert!(snap.iter().any(|c| matches!(c, Change::SetDoc { prop: DocProp::Kind, .. })));
-    let joiner = Replica::from_snapshot(&snap).unwrap();
+    let joiner = Replica::from_snapshot(snap).unwrap();
     assert_eq!(joiner.document().kind, FileKind::Board);
     assert_eq!(joiner.document().node(a).unwrap().board, host.document().node(a).unwrap().board);
     // Re-attaching a connector's end is one property write, the same after the wire.
     let mut edited = host.document().clone();
     let c = edited.create(page, NodeKind::Vector { network: Default::default() }, "Connector", 0.0, 0.0, 1.0, 1.0).unwrap();
     edited.node_mut(c).unwrap().board = Some(BoardItem::Connector(Connector {
-        from: End::Node { node: a, side: Side::Auto },
+        from: End::Node { node: a, side: Side::Auto, at: None },
         to: End::Point { x: 5.0, y: 5.0 },
         routing: Routing::Elbow,
         path: None,
+        branch: false,
     }));
     let mut r = host.clone();
     r.apply(&diff(&host, &edited).unwrap().changes, Mode::Strict).unwrap();
     let mut moved = r.document().clone();
     moved.node_mut(c).unwrap().board = Some(BoardItem::Connector(Connector {
-        from: End::Node { node: a, side: Side::Top },
+        from: End::Node { node: a, side: Side::Top, at: None },
         to: End::Point { x: 9.0, y: 1.0 },
         routing: Routing::Straight,
         path: None,
+        branch: false,
     }));
     let d = diff(&r, &moved).unwrap();
     assert!(matches!(d.changes.as_slice(), [Change::Set { prop: Prop::Board, .. }]), "{:?}", d.changes);

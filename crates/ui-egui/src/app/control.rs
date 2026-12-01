@@ -14,6 +14,7 @@ impl FigApp {
             // A queued batch belongs to the file that was open when it was injected; it cannot be
             // merged with one for the file showing now. Its acknowledgement says so.
             self.control_input.clear();
+            self.control_input_roots = None;
             let viewport = crate::windows::viewport(self.windows.current);
             crate::windows::fail_input_acks(self, viewport);
         }
@@ -53,7 +54,7 @@ impl FigApp {
             "reduceMotion": self.reduce_motion(),
             "presenting": self.ui.present.is_some(),
             "presenter": tabs::shown_or_paused(self).map(present::Presenter::inspect),
-            "presentOptions": {"scale": self.ui.present_view.scale.id(), "deviceFrame": self.ui.present_view.device_frame, "comments": self.ui.present_view.comments, "hotspotHints": self.ui.present_view.hotspot_hints, "inspect": self.ui.present_view.inspect},
+            "presentOptions": {"scale": self.ui.present_view.scale.id(), "deviceFrame": self.ui.present_view.device_frame, "comments": self.ui.present_view.comments, "hotspotHints": self.ui.present_view.hotspot_hints, "inspect": self.ui.present_view.inspect, "hideUi": self.ui.present_view.hide_ui},
             "preview": self.ui.preview.as_ref().map(|p| p.player.inspect()),
             "mainMenu": self.ui.main_menu,
             "palette": self.ui.palette.is_some(),
@@ -87,9 +88,11 @@ impl FigApp {
                     figcraft_render::Work::Partial { pixels } => json!({"kind": "partial", "pixels": pixels}),
                     figcraft_render::Work::Full => json!({"kind": "full"}),
                 }),
-                "quality": if self.canvas.tex_coarse { "preview" } else { "refined" },
+                "quality": if self.canvas.shown_coarse() { "preview" } else { "refined" },
                 "previewLatencyMs": self.canvas.preview_latency_ms,
                 "refineLatencyMs": self.canvas.refine_latency_ms,
+                // The share of the canvas only the page colour covered last frame (no render reached it).
+                "uncovered": self.canvas.uncovered,
             },
             "live": live::inspect(self),
             "window": self.windows.current,
@@ -101,12 +104,16 @@ impl FigApp {
             "lastError": self.ui.last_error,
             "importReport": self.ui.import_report.as_ref().map(import_report::Report::inspect),
         });
+        state["previewWindow"] = json!(self.ui.preview.as_ref().map(|p| p.window));
         state["homeSearch"] = json!(self.ui.home_view.file_query);
+        state["panels"]["minimized"] = json!(self.session.ds().is_ok_and(|d| d.view.ui_minimized));
+        state["navBar"] = json!({"autoHide": self.session.prefs.nav_bar_auto_hide, "out": self.ui.nav_bar_out});
         // Set apart from the literal above, which is at the macro recursion limit.
         state["uiScale"] = json!({"choice": self.session.prefs.ui_scale, "zoom": self.ui.ui_scale.zoom, "drawn": self.ui.ui_scale.drawn, "limited": self.ui.ui_scale.limited});
         state["pendingOpens"] = json!(self.ui.pending_opens.len());
         state["missingFonts"] = json!(self.ui.missing_fonts.as_ref().map(missing_fonts::Shown::inspect));
         state["presentTabs"] = tabs::present_tabs_inspect(self);
+        state["viewOnly"] = json!(self.ui.view_only.as_ref().map(crate::view_only::ViewOnly::inspect));
         state["frameTimes"] = self.frame_stats.times();
         state
     }

@@ -7,9 +7,7 @@ Nobody sees a draft until a maintainer publishes it.
 
 This is FigCraft's copy of the shared [release playbook](release-playbook.md) (PhotoCraft is the
 reference implementation). User-facing names say **FigCraft**. Files, binaries and ids stay
-lowercase (`figcraft-<version>-<platform>-<arch>.<ext>`, `ai.storyteller.figcraft`). The
-operational runbook (secrets, the `release` ruleset, runner group, promoting the draft) is
-craftrules `release/cut-a-release.md`.
+lowercase (`figcraft-<version>-<platform>-<arch>.<ext>`, `ai.storyteller.figcraft`).
 
 ## FigCraft's names
 
@@ -123,8 +121,11 @@ a missing required face, style or asset fails the required web build. Excluded A
 are skipped before resolving their asset paths.
 Native builds retain the permitted Latin presentation faces. Source Sans 3 and Source Serif 4
 are filtered on every target under FigCraft's asset policy. The web build keeps its smaller
-allowlist: Inter, Noto Sans Georgian and Archivo SemiBold when supplied. Packages carry each
-embedded font's licence as `OFL-<family>.txt`
+allowlist: Inter, Noto Sans Georgian and Archivo SemiBold when supplied. A distribution whose
+users write another script adds the manifest families it needs, comma-separated, with
+`FIGCRAFT_WEB_FONTS` (`FIGCRAFT_WEB_FONTS="Noto Sans Thai" trunk build --release`); a named family
+the build doesn't embed gets a warning, and each one adds its size to the wasm, which must stay
+under the size gate in `packaging/web/package.sh`. Packages carry each embedded font's licence as `OFL-<family>.txt`
 (`copy_font_licences` in `packaging/env.sh`; `Contents/Resources/Licenses` in the macOS app).
 
 ### macOS
@@ -135,10 +136,19 @@ embedded font's licence as `OFL-<family>.txt`
 `Info.plist.in`). The `.icns` is generated at packaging time with `iconutil` from the committed
 `assets/app-icon/figcraft-<size>.png` (made by `cargo xtask icon`); it is never committed.
 Signing goes inside-out with the hardened runtime and a timestamp (empty entitlements), then the
-app is notarized and stapled, put on a DMG with an `Applications` link (`hdiutil makehybrid` +
-`convert`), and the DMG is signed, notarized and stapled. The CLI is signed with the same
-identity and notarized as a zip. `packaging/macos/verify.sh` checks the artifacts as shipped
-(strict with secrets, warnings without).
+app is notarized and stapled, put on a DMG with an `Applications` link (`hdiutil create -fs HFS+`,
+with retries for transient device contention), and the DMG is signed, notarized and stapled.
+The CLI is signed with the same identity and notarized as a zip. `packaging/macos/verify.sh` checks the artifacts as shipped
+(signature integrity is always required; Developer ID and notarization checks require secrets).
+Both scripts mount the finished DMG read-only, verify `FigCraft.app` with `codesign --verify
+--deep --strict`, copy it out with `ditto`, and repeat the check. Notarized builds also validate
+the app's stapled ticket and Gatekeeper acceptance in both locations. The image is detached on
+success or failure; neither check repairs metadata. `makehybrid -hfs` is avoided because it adds
+FinderInfo to resources after signing (#387). `bash packaging/macos/dmg-test.sh` exercises this
+round trip with an ad-hoc signed fixture, rejects FinderInfo in either the image or installation
+copy, a missing app and a top-level app symlink, and checks mount cleanup. The release workflow runs it once
+in a separate `macOS DMG integrity` job, without signing secrets, before the shared release job.
+Local packaging runs only the real artifact checks, without repeating the fixture test.
 
 Locally (no certificates: ad-hoc signature, no notarization):
 
@@ -216,7 +226,7 @@ never repo or org secrets. Names (identical in every app): `APPLE_CERTIFICATE`,
 `WINDOWS_CERTIFICATE`, `WINDOWS_CERTIFICATE_PASSWORD`, `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`,
 `AZURE_CLIENT_SECRET`, `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_CERT_PROFILE`.
 Each is optional: a missing one gives an unsigned artifact and a `::warning::`. An org admin
-provisions the environment, ruleset and secrets with craftrules `release/signing-setup.md`, and
+provisions the environment, ruleset and secrets, and
 adds the repo to the org's Default runner group so `macos-15-xlarge` can pick up the job.
 
 ## Checks

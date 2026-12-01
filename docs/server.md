@@ -43,7 +43,7 @@ Releases also ship it ready-built for Linux (`figcraft-server-<version>-linux-x8
   tells everyone it is restarting. Every change it accepted is on disk before anyone is told about
   it, so even a hard kill loses nothing confirmed (a file's log is then folded into a new snapshot
   the next time everyone leaves it). Apps that were in a file keep editing and reconnect once the
-  server is back (for about a minute and a half), as the same participants.
+  server is back, as the same participants.
 
 ## Publishing a file
 
@@ -156,7 +156,10 @@ what commands return (`collab.files` says `hasOwnerToken: true`). Whoever can re
 manage your online files; a list of at most 200 files is kept (the one opened longest ago makes
 room). The files are the ones published **from this computer**: another computer of yours doesn't
 know them unless you manage them there with the token. A file published with the server's key has
-no owner token and belongs to the server's operator: it isn't listed.
+no owner token and belongs to the server's operator: it isn't listed. Its operator manages it with
+**Files on a server…** at the top of the list instead: with the server's address and key it lists
+every file the server keeps, and **Remove from server…** on one asks first, then deletes it and its
+links for everyone (whoever is in it is disconnected). The key stays in that window; it isn't saved.
 
 Scripts and agents use `collab.files {refresh?}`, `collab.openFile {file}`,
 `collab.forgetFile {file}` and `collab.manageFile {file, action}` ([MCP](mcp.md#live-sessions)).
@@ -222,6 +225,16 @@ comment link's batch only when every change in it touches comment threads. An ap
 comment links joins with one as a viewer. **Leave session** keeps the file open as your own copy,
 editable again.
 
+The server keeps the file, so a tab joined there has nothing to save on your computer once the
+server has confirmed every edit in it and no batch is deferred or held (during a preview, gesture
+or command group): closing the tab or quitting doesn't ask to save it, and the tab shows no unsaved
+mark. It still asks while an edit of yours hasn't reached the server (offline, say) or a batch is
+deferred or held, for a file with an expiry time (a [public server](#running-a-public-server) keeps
+no backups: keep a copy of your own), for a server older than hosting info (it never reports
+whether the file expires), for a tab saved to a file on this computer (that file would be behind),
+for branch tabs, for versions you made in the tab (they live only on this computer), and in a
+session a desktop app hosts on the local network (nothing keeps that file once the host leaves).
+
 ## Team libraries
 
 A file on the server can hold a **team library**: its published components, styles and variables,
@@ -241,7 +254,10 @@ which other files use without anyone copying the library file around.
   newer version at once and then every 30 seconds (a few bytes when nothing changed) and shows
   **Library updates available**; accepting keeps instance overrides. While the server can't be
   reached, the last version fetched stays in use. The file keeps the link, token included:
-  sharing that file shares read access to the library.
+  sharing that file shares read access to the library. When the library file is on the server's
+  team list, its team-list link (`figcraft://join?…&team=1`, from **Your online files**) can be
+  added instead: the app asks the server for the file's link each time, so the file keeps no
+  token, and the library is reached only while the file stays shared (#2434).
 - **Only libraries you chose are checked by themselves.** The app asks only about team libraries
   you added or checked on this computer (kept as hashes of their links in the preferences). A file
   someone sent you that names another one contacts nothing when you open it: **Assets ▸ Libraries**
@@ -254,8 +270,9 @@ which other files use without anyone copying the library file around.
   layers use each of the library's styles and variables. **Show usage** in the library file
   (`library.usage`) lists the files and the instances and detaches of each component, the
   insertions and detachments of the past 30 days, 90 days or year, and, by its Type choice, the
-  layers and files using each style and variable. Layers inside instances count for their
-  component. Files are
+  layers and files using each style and variable with their insertions and detachments. Applying
+  a style or variable, or copying or duplicating content that uses it, inserts it, and the Detach
+  button detaches it. Layers inside instances count for their component. Files are
   told apart by their names; a file's report changes only when its usage does. The server counts
   what a file's totals grow past their highest in the week it hears of it, keeps a year of weeks,
   and counts an undo and a redo once. A server from before these counts refuses the reports
@@ -268,7 +285,10 @@ send their requests on a thread of their own, show that they're on their way (wi
 finish when the answer arrives, acting on the file they started in. Scripts, the CLI and the MCP
 server run the same commands and wait for the answer.
 
-The browser build can't use team libraries yet (it has no library support of its own).
+The browser build uses team libraries through the same panel: adding one by its link, its styles
+and components, publishing a file that is on the server, Show usage and the reports a file sends.
+A browser can't keep a library file, and scripts through `window.figcraft` can't reach a server
+(commands there don't wait for it), so those stay with the desktop app, the CLI and MCP.
 
 ## Plugin directory
 
@@ -348,7 +368,7 @@ are errors):
 | `open_publish` | false | Anyone may publish without the key ([a public server](#running-a-public-server)) |
 | `operator_contact` | (none) | How to reach you about abuse (an email address or a page), shown to people where they publish |
 | `terms_url` | (none) | Your terms of use (`https://…`), linked where people publish |
-| `trusted_proxy` | (none) | The reverse proxy's address (`127.0.0.1` for Caddy or nginx on the same machine): only its `X-Forwarded-For` is believed |
+| `trusted_proxy` | (none) | The reverse proxy's address (`127.0.0.1` for Caddy or nginx on the same machine), or a range of addresses for a proxy whose own address isn't fixed (`10.0.0.0/8` in a Docker Swarm overlay network, such as CapRover's): only its `X-Forwarded-For` is believed |
 | `idle_days` | 30 | Files published without the key are deleted after this many days nobody opened them (0: kept; fractions allowed) |
 | `max_total_mb` | 10240 | Publishing without the key stops while all files take this many MiB |
 | `max_files_per_ip` | 20 | Open: most files one address published without the key… |
@@ -359,6 +379,13 @@ are errors):
 | `messages_per_second` | 200 | Open: messages an address may send a second (a burst of four seconds' worth) |
 | `team_files` | (none) | The [team list](#the-team-list): everyone who reaches the server sees the files shared from it now and opens them with this access, `edit`, `comment` or `view` |
 | `web_url` | (none) | Where your browser build is served (`https://figcraft.example.com/app/`): the team list's browser links point there |
+
+Each key can also come from the environment, as `FIGCRAFT_SERVER_` and the key in capitals
+(`public_url` is `FIGCRAFT_SERVER_PUBLIC_URL`, `max_file_mb` is `FIGCRAFT_SERVER_MAX_FILE_MB`):
+convenient on a container platform, where the image's settings file stays as it is. The variables
+override the config file, flags override them, a variable that is empty counts as unset, and a value
+that doesn't fit its key (`FIGCRAFT_SERVER_MAX_FILES=many`) stops the server with an error naming the
+variable.
 
 With `listen` on every interface (`0.0.0.0`) and no `public_url`, links name this machine's
 network address. The limits marked *open* apply only with `open_publish = true`; a private server
@@ -450,12 +477,15 @@ gives people `wss://` links (and browsers the `wss://` they need on an `https://
   so the proxy's access logs don't record them.
 
 The desktop app, `figcraft-cli` (and so agents through MCP) and the browser build all open
-`wss://` links. The desktop app and the CLI check the certificate against Mozilla's list of root
-authorities built into them (not the operating system's store), so a certificate from a public
-authority such as Let's Encrypt just works. For a certificate from a private authority (or a
-self-signed one, such as Caddy's `tls internal`), set the environment variable `FIGCRAFT_CA_FILE`
-to that authority's certificate (a PEM file) before starting the app: it is trusted in addition
-to the built-in list. There is no way to skip the check: a certificate that has expired, is for
+`wss://` links. The desktop app and the CLI check the certificate against a list of public root
+authorities built into them and the authorities the operating system trusts (its certificate
+store), so a
+certificate from a public authority such as Let's Encrypt just works, and so does one from a
+private authority once it is added to the computer's trusted certificates. Without that (or for a
+self-signed certificate, such as Caddy's `tls internal`), set the environment variable
+`FIGCRAFT_CA_FILE` to that authority's certificate (a PEM file) before starting the app: it is
+trusted in addition to the others. `FIGCRAFT_NO_SYSTEM_ROOTS=1` leaves the operating system's
+store out. There is no way to skip the check: a certificate that has expired, is for
 another name or comes from an unknown authority is refused, and the app says which.
 
 ## Running a public server
@@ -752,6 +782,18 @@ sudo -u figcraft figcraft-server --config /etc/figcraft-server/server.toml key
 
 The other commands ([Managing files and links](#managing-files-and-links)) run the same way, as
 the `figcraft` user with `--config /etc/figcraft-server/server.toml`.
+
+**Browser editor on the same hostname (optional).** The steps above install the collaboration
+server. To also serve the editor, copy the complete contents of the matching
+`figcraft-web-<version>/` release directory into `/srv/figcraft-web`, with `index.html` directly
+inside it; keep subdirectories such as `snippets/`. Use the commented browser-and-server block
+in [`packaging/server/Caddyfile`](../packaging/server/Caddyfile) in place of its active server-only
+block. Keep the loopback `listen`, `public_url` and `trusted_proxy` settings from steps 2 and 4.
+The editor opens at `https://figcraft.example.com/app/`; the hostname root remains the
+`wss://figcraft.example.com/` collaboration endpoint, not an editor homepage. Configure the
+browser's `figcraft-server` meta tag as described in the
+[web-hosting guide](../packaging/web/README.md#live-sessions), using the server address without a
+publishing key. That guide also covers browser requirements, fonts and static-file delivery.
 
 **In Docker instead of systemd.** [`packaging/server/Dockerfile`](../packaging/server/Dockerfile)
 builds a small image (the binary on a distroless base, no shell) that runs as an unprivileged

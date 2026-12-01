@@ -49,7 +49,7 @@ fn export_vector_region_paints_independently() {
             Region { loops: vec![vec![0, 1, 2, 3]], winding: WindingRule::NonZero, fills: Some(Vec::new()), ..Default::default() },
         ],
     };
-    let id = d.create(p, NodeKind::Vector { network }, "V", 0.0, 0.0, 20.0, 10.0).unwrap();
+    let id = d.create(p, NodeKind::Vector { network: network.into() }, "V", 0.0, 0.0, 20.0, 10.0).unwrap();
     let svg = export_svg(&d, &[id], &SvgOptions::default()).unwrap();
     assert!(svg.contains("#FF0000") && svg.contains("#0000FF"), "{svg}");
     assert_eq!(svg.matches("<path ").count(), 2, "empty region emits no path");
@@ -72,7 +72,7 @@ fn region_gradient_export_keeps_the_original_paint_box() {
     let mut network = VectorNetwork::from_path(&Rect::new(20.0, 10.0, 80.0, 40.0).to_path(0.1));
     network.regions[0].fills = Some(vec![Paint::gradient(Gradient::default_for(GradientKind::Linear, Color::BLACK))]);
     network.regions[0].paint_space = Some(RegionPaintSpace { width: 60.0, height: 30.0, transform: Affine::translate((20.0, 10.0)) });
-    let id = d.create(page, NodeKind::Vector { network }, "V", 0.0, 0.0, 120.0, 100.0).unwrap();
+    let id = d.create(page, NodeKind::Vector { network: network.into() }, "V", 0.0, 0.0, 120.0, 100.0).unwrap();
     let svg = export_svg(&d, &[id], &SvgOptions::default()).unwrap();
     assert!(svg.contains("x1=\"30\" y1=\"0\" x2=\"30\" y2=\"30\""), "{svg}");
 }
@@ -142,7 +142,7 @@ fn two_colour_text() -> (Document, figcraft_doc::NodeId) {
     style.fills = Some(vec![Paint::solid(Color::from_hex("00FF00").unwrap())]);
     text.runs.push(StyleRun { start: 1, end: 2, style });
     text.normalize();
-    let id = d.create(page, NodeKind::Text(text), "Text", 0.0, 0.0, 100.0, 40.0).unwrap();
+    let id = d.create(page, NodeKind::Text(text.into()), "Text", 0.0, 0.0, 100.0, 40.0).unwrap();
     d.get_mut(id).unwrap().fills = vec![Paint::solid(Color::BLACK)];
     (d, id)
 }
@@ -176,7 +176,7 @@ fn title_case_does_not_restart_words_across_fill_runs_in_live_text() {
     style.fills = Some(vec![Paint::solid(Color::from_hex("00FF00").unwrap())]);
     text.runs.push(StyleRun { start: 2, end: 3, style });
     text.normalize();
-    let id = d.create(page, NodeKind::Text(text), "Text", 0.0, 0.0, 200.0, 40.0).unwrap();
+    let id = d.create(page, NodeKind::Text(text.into()), "Text", 0.0, 0.0, 200.0, 40.0).unwrap();
     d.get_mut(id).unwrap().fills = vec![Paint::solid(Color::BLACK)];
     let svg = export_svg(&d, &[id], &SvgOptions { outline_text: false, ..SvgOptions::default() }).unwrap();
     assert!(svg.contains(">He</tspan>") && svg.contains(">l</tspan>") && svg.contains(">lo</tspan>"), "{svg}");
@@ -199,7 +199,7 @@ fn live_text_export_drops_xml_forbidden_control_characters() {
             text.runs.push(StyleRun { start: 5, end: 12, style });
             text.normalize();
         }
-        let id = d.create(page, NodeKind::Text(text), "Text", 0.0, 0.0, 600.0, 40.0).unwrap();
+        let id = d.create(page, NodeKind::Text(text.into()), "Text", 0.0, 0.0, 600.0, 40.0).unwrap();
         d.get_mut(id).unwrap().fills = vec![Paint::solid(Color::BLACK)];
         let svg = export_svg(&d, &[id], &SvgOptions { outline_text: false, ..SvgOptions::default() }).unwrap();
         assert!(!svg.contains('\u{b}') && !svg.contains('\u{1}'), "{svg:?}");
@@ -223,7 +223,7 @@ fn ids_and_font_families_drop_xml_forbidden_control_characters() {
     let mut text = TextData::new(format!("a{junk}b"));
     text.style.font_size = 24.0;
     text.style.font_family = format!("Font{junk}<&\"");
-    let id = d.create(page, NodeKind::Text(text), &format!("Layer{junk}"), 0.0, 0.0, 600.0, 40.0).unwrap();
+    let id = d.create(page, NodeKind::Text(text.into()), &format!("Layer{junk}"), 0.0, 0.0, 600.0, 40.0).unwrap();
     d.get_mut(id).unwrap().fills = vec![Paint::solid(Color::BLACK)];
     let svg = export_svg(&d, &[id], &SvgOptions { outline_text: false, include_ids: true, ..SvgOptions::default() }).unwrap();
     assert!(!svg.contains(forbidden), "{svg:?}");
@@ -267,7 +267,7 @@ fn point_joins_equal_to_the_layer_join_keep_a_plain_stroke() {
         }
         let mut d = Document::new("t");
         let p = d.first_page().unwrap();
-        let v = d.create(p, NodeKind::Vector { network }, "V", 0.0, 0.0, 100.0, 50.0).unwrap();
+        let v = d.create(p, NodeKind::Vector { network: network.into() }, "V", 0.0, 0.0, 100.0, 50.0).unwrap();
         let n = d.get_mut(v).unwrap();
         n.strokes = vec![Paint::solid(Color::from_hex("000000").unwrap())];
         n.stroke.weight = 2.0;
@@ -286,14 +286,15 @@ fn unique_id_is_linear_for_repeated_names() {
         doc: &d,
         roots: &[],
         page: Affine::IDENTITY,
-        defs: String::new(),
-        body: String::new(),
+        defs: SvgWriter::fragment(),
+        body: SvgWriter::fragment(),
         next: 0,
         opts: &opts,
         mask: None,
         clip: None,
         used_ids: Default::default(),
         next_suffix: Default::default(),
+        images: Default::default(),
     };
     assert_eq!(w.unique_id("a"), "a");
     assert_eq!(w.unique_id("a_3"), "a_3");
@@ -396,7 +397,7 @@ fn a_dash_cap_writes_the_line_cap_of_a_dashed_stroke() {
 fn a_dashed_line_exports_as_the_canvas_draws_it() {
     let line = Segment::line(0, 1);
     let open = VectorNetwork { vertices: vec![Vertex::new(0.0, 0.0), Vertex::new(107.0, 0.0)], segments: vec![line], ..Default::default() };
-    let svg = dashed(NodeKind::Vector { network: open }, vec![10.0, 10.0]);
+    let svg = dashed(NodeKind::Vector { network: open.into() }, vec![10.0, 10.0]);
     assert_eq!(dash_attrs(&svg), [("10.7 10.7".to_string(), Some("5.35".to_string()))], "{svg}");
 }
 
@@ -414,7 +415,7 @@ fn each_subpath_of_a_dashed_vector_exports_its_own_fit() {
         segments: vec![Segment::line(0, 1), Segment::line(2, 3)],
         ..Default::default()
     };
-    let svg = dashed(NodeKind::Vector { network: two }, vec![10.0, 10.0]);
+    let svg = dashed(NodeKind::Vector { network: two.into() }, vec![10.0, 10.0]);
     assert_eq!(dash_attrs(&svg).len(), 2, "{svg}");
 }
 
@@ -428,4 +429,119 @@ fn an_exported_dashed_line_opens_as_the_same_line() {
     let dashes: Vec<Vec<f64>> =
         d.subtree(frame).iter().filter_map(|i| d.node(*i)).filter(|n| !n.stroke.dashes.is_empty()).map(|n| n.stroke.dashes.clone()).collect();
     assert!(matches!(dashes.as_slice(), [d] if d.len() == 2 && d.iter().all(|v| (v - 10.7).abs() < 1e-4)), "{dashes:?}");
+}
+
+/// An ellipse drawn the other way round (a sweep of −2π) is as whole as one drawn forwards: its
+/// stroke inside or outside exports as a stroke, the same as the forward one's.
+#[test]
+fn a_whole_ellipse_drawn_backwards_keeps_its_simple_stroke() {
+    let export = |sweep: f64, align: figcraft_doc::StrokeAlign| {
+        let mut d = Document::new("backwards");
+        let p = d.first_page().unwrap();
+        let n = d.create(p, NodeKind::Ellipse { start: 0.0, sweep, inner: 0.0 }, "Ellipse", 0.0, 0.0, 100.0, 60.0).unwrap();
+        let node = d.get_mut(n).unwrap();
+        node.fills.clear();
+        node.strokes = vec![Paint::solid(Color::from_hex("000000").unwrap())];
+        (node.stroke.weight, node.stroke.align) = (8.0, align);
+        export_svg(&d, &[n], &SvgOptions { simplify_stroke: true, ..SvgOptions::default() }).unwrap()
+    };
+    for align in [figcraft_doc::StrokeAlign::Inside, figcraft_doc::StrokeAlign::Outside] {
+        let (forwards, backwards) = (export(std::f64::consts::TAU, align), export(-std::f64::consts::TAU, align));
+        assert!(forwards.contains("stroke-width=\"8\""), "{align:?}: {forwards}");
+        assert_eq!(backwards, forwards, "{align:?}");
+    }
+}
+
+#[test]
+fn shared_xml_escaping_keeps_markup_controls_and_attribute_whitespace() {
+    let input = "A<&\"'\t\n\r\u{1}\u{fffe}🦊";
+    assert_eq!(super::esc(input), "A&lt;&amp;&quot;'&#9;&#10;&#13;🦊");
+    let markup = format!("<svg label=\"{}\"/>", super::esc(input));
+    let root = craft_xml::parse(markup.as_bytes()).unwrap();
+    assert_eq!(root.attr("label"), Some("A<&\"'\t\n\r🦊"));
+    for c in ['\0', '\u{b}', '\u{fffe}', '\u{ffff}'] {
+        assert!(!super::xml_char(c));
+    }
+}
+
+#[test]
+fn path_writer_preserves_compact_rounding_and_all_commands() {
+    let mut p = BezPath::new();
+    p.move_to((-0.0, -0.0004));
+    p.line_to((1.2345, -1.2345));
+    p.quad_to((2.0004, 2.0006), (3.0, 4.0));
+    p.curve_to((5.0, 6.0), (7.0, 8.0), (9.0, 10.0));
+    p.close_path();
+    p.move_to((11.0, 12.0));
+    let d = path_d(&p);
+    assert_eq!(d, "M0 0L1.235 -1.235Q2 2.001 3 4C5 6 7 8 9 10ZM11 12");
+    let parsed = BezPath::from_svg(&d).unwrap();
+    assert_eq!(path_d(&parsed), d);
+    assert_eq!(path_d(&BezPath::new()), "");
+}
+
+#[test]
+fn path_writer_preserves_nonfinite_coordinate_policy() {
+    let mut p = BezPath::new();
+    p.move_to((f64::NAN, f64::INFINITY));
+    p.line_to((f64::NEG_INFINITY, -0.000_49));
+    assert_eq!(path_d(&p), "M0 0L0 0");
+}
+
+#[test]
+fn shared_path_writer_matches_legacy_bytes_across_coordinate_boundaries() {
+    use figcraft_geom::kurbo::PathEl::*;
+    use std::fmt::Write as _;
+    // Frozen pre-cutover serializer: byte compatibility, including the legacy finite-overflow
+    // spelling, is separate from changing Fig's coordinate validity policy.
+    fn legacy(p: &BezPath) -> String {
+        let mut s = String::new();
+        for el in p.elements() {
+            match *el {
+                MoveTo(a) => {
+                    let _ = write!(s, "M{} {}", num(a.x), num(a.y));
+                }
+                LineTo(a) => {
+                    let _ = write!(s, "L{} {}", num(a.x), num(a.y));
+                }
+                QuadTo(a, b) => {
+                    let _ = write!(s, "Q{} {} {} {}", num(a.x), num(a.y), num(b.x), num(b.y));
+                }
+                CurveTo(a, b, c) => {
+                    let _ = write!(s, "C{} {} {} {} {} {}", num(a.x), num(a.y), num(b.x), num(b.y), num(c.x), num(c.y));
+                }
+                ClosePath => s.push('Z'),
+            }
+        }
+        s
+    }
+    let values = [
+        0.0,
+        -0.0,
+        0.00049,
+        -0.00049,
+        0.0005,
+        -0.0005,
+        1.2345,
+        -1.2345,
+        1e-30,
+        -1e20,
+        f64::MAX,
+        f64::MIN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ];
+    for a in values {
+        for b in values {
+            let mut p = BezPath::new();
+            p.move_to((a, b));
+            p.line_to((b, a));
+            p.quad_to((a, b), (b, a));
+            p.curve_to((b, a), (a, b), (b, a));
+            p.close_path();
+            p.move_to((b, a));
+            assert_eq!(path_d(&p), legacy(&p));
+        }
+    }
 }

@@ -17,8 +17,10 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use figcraft_collab::message::{ClientMsg, Presence};
+use figcraft_collab::message::{ClientMsg, LibraryReq, Presence};
 use figcraft_engine::live::{Event, HostOptions, LiveLink, NO_SESSION, NetRequest, PublishOptions, SessionId, SessionInfo};
 use wasm_bindgen::JsCast as _;
 use wasm_bindgen::closure::Closure;
@@ -140,6 +142,11 @@ fn js_error(e: &wasm_bindgen::JsValue) -> String {
 /// Whether this page may reach `server`: an `https://` page can't open an unencrypted `ws://`
 /// connection, except to this machine.
 fn reachable(server: &Endpoint) -> Result<(), String> {
+    // A browser checks certificates against its authorities only: it can't hold a connection to
+    // the one certificate an app's invite pins.
+    if server.cert.is_some() {
+        return Err("that session is hosted by an app on its local network with its own certificate, which a browser can't check: join it from the desktop app".into());
+    }
     let secure_page = web_sys::window().and_then(|w| w.location().protocol().ok()).is_some_and(|p| p == "https:");
     if secure_page && !server.secure && !server.loopback() {
         return Err("this page was loaded over https, and browsers block unencrypted ws:// connections; use a wss:// address (a server behind TLS), open FigCraft from an http:// address (like http://localhost:8767), or use the desktop app".into());
@@ -163,19 +170,29 @@ fn socket() -> (u64, BrowserSocket) {
     (id, BrowserSocket { id, ws: None })
 }
 
-/// The browser's [`LiveLink`]: joins sessions and publishes files to servers; hosting a session
-/// needs the desktop app.
+/// The browser's [`LiveLink`]: joins sessions, publishes files to servers and asks them about team
+/// libraries and plugin directories; hosting a session needs the desktop app.
 pub struct NetLink {
     /// Each session's number in the thread-local table.
     sessions: Sessions<u64>,
     /// Answers to requests sent in the background (outlives sessions).
     background: Inbox,
+    /// A check of the team libraries is out.
+    fetching: Arc<AtomicBool>,
 }
 
 impl NetLink {
     /// `wake` is called whenever something arrives for the UI (egui's `request_repaint`).
     pub fn new(wake: Waker) -> Self {
-        Self { background: Inbox::new(wake.clone()), sessions: Sessions::new(wake) }
+        Self { background: Inbox::new(wake.clone()), sessions: Sessions::new(wake), fetching: Arc::default() }
+    }
+
+    /// Run `next` on a connection of its own, its answers for the background.
+    fn ask(&self, next: exchange::Next) {
+        let (id, sock) = socket();
+        // The exchanges name their own servers.
+        let cfg = GuestConfig::new(Invite::new("", "", ""), String::new());
+        run(id, Driver::asking(sock, cfg, next, self.background.clone(), Instant::now()));
     }
 
     /// Session `session` runs on connection `id` now (the one it had ends).
@@ -229,17 +246,24 @@ impl LiveLink for NetLink {
 
     fn background(&mut self, job: u64, req: NetRequest) -> bool {
         let Some(next) = exchange::background(job, req) else { return false };
-        let (id, sock) = socket();
-        // The exchanges name their own servers.
-        let cfg = GuestConfig::new(Invite::new("", "", ""), String::new());
-        run(id, Driver::asking(sock, cfg, next, self.background.clone(), Instant::now()));
+        self.ask(next);
         true
+    }
+
+    fn library_background(&mut self, jobs: Vec<(String, LibraryReq)>) {
+        if !jobs.is_empty() && !self.fetching.swap(true, Ordering::SeqCst) {
+            self.ask(exchange::libraries(jobs.into(), self.fetching.clone()));
+        }
     }
 
     fn leave(&mut self, session: SessionId) {
         if let Some(id) = self.sessions.remove(session) {
             with_driver(id, |d, now| d.leave(now));
         }
+    }
+
+    fn retry(&mut self, session: SessionId) {
+        self.with(session, |d, now| d.retry(now));
     }
 
     fn presence(&mut self, session: SessionId, p: &Presence) {

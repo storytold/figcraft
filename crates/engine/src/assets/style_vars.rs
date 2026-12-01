@@ -1,7 +1,8 @@
 //! Variables bound inside shared styles. A style's `bound` map names fields of its own value in
 //! the keys a layer's bindings use (`fills/<i>/color`, `fills/<i>/stops/<j>/color`,
 //! `effects/<i>/<field>`, `layoutGrids/<i>/<field>`, a text style's `fontSize`, `lineHeight`,
-//! `letterSpacing`, `fontFamily`, `fontStyle`). Each layer using the style sees those fields
+//! `letterSpacing`, `fontWeight`, `fontFamily`, `fontStyle`; a number weight and a style name set the
+//! same property, the weight wins). Each layer using the style sees those fields
 //! resolved in its own modes; the style itself stores them resolved in the default modes.
 
 use std::borrow::Cow;
@@ -29,18 +30,26 @@ pub fn field_type(kind: &StyleKind, key: &str) -> Option<VariableType> {
             };
             ok.then_some(Color)
         }
-        (StyleKind::Effect { effects }, Some((BoundList::Effects, i, field))) => match (&effects.get(i)?.kind, field) {
-            (EffectKind::DropShadow(_) | EffectKind::InnerShadow(_), "color") => Some(Color),
-            (EffectKind::DropShadow(_) | EffectKind::InnerShadow(_), "radius" | "spread" | "offsetX" | "offsetY") => Some(Number),
-            (EffectKind::LayerBlur(_) | EffectKind::BackgroundBlur(_), "radius" | "startRadius") => Some(Number),
-            _ => None,
-        },
+        (StyleKind::Effect { effects }, Some((BoundList::Effects, i, field))) => effect_field_type(&effects.get(i)?.kind, field),
         (StyleKind::Grid { grids }, Some((BoundList::Grids, i, "size" | "count" | "gutter" | "offset"))) => grids.get(i).map(|_| Number),
         (StyleKind::Text { .. }, None) => match key {
-            "fontSize" | "lineHeight" | "letterSpacing" => Some(Number),
+            "fontSize" | "lineHeight" | "letterSpacing" | "fontWeight" => Some(Number),
             "fontFamily" | "fontStyle" => Some(String),
             _ => None,
         },
+        _ => None,
+    }
+}
+
+/// The type of variable an effect of `kind` takes on `field` (the last part of an
+/// `effects/<i>/<field>` key), on a layer or in an effect style; None when it has no such field.
+pub fn effect_field_type(kind: &EffectKind, field: &str) -> Option<VariableType> {
+    use VariableType::{Color, Number};
+    match (kind, field) {
+        (EffectKind::DropShadow(_) | EffectKind::InnerShadow(_), "color") => Some(Color),
+        (EffectKind::DropShadow(_) | EffectKind::InnerShadow(_), "radius" | "spread" | "offsetX" | "offsetY") => Some(Number),
+        (EffectKind::LayerBlur(_) | EffectKind::BackgroundBlur(_), "radius" | "startRadius") => Some(Number),
+        (EffectKind::Glass(_), f) if figcraft_doc::Glass::BOUND_FIELDS.contains(&f) => Some(Number),
         _ => None,
     }
 }
@@ -62,6 +71,7 @@ pub fn field_scopes(kind: &StyleKind, key: &str) -> Option<&'static [&'static st
             "letterSpacing" => &["LETTER_SPACING"],
             "fontFamily" => &["FONT_FAMILY"],
             "fontStyle" => &["FONT_STYLE"],
+            "fontWeight" => &["FONT_WEIGHT"],
             _ => return None,
         },
         _ => return None,
@@ -103,6 +113,8 @@ pub fn from_layer(n: &Node, field: &str, kind: &StyleKind) -> BTreeMap<String, V
 /// `st`'s value with its bound fields resolved in `modes`.
 fn resolved(vars: &Variables, st: &Style, modes: &Modes) -> StyleKind {
     let mut kind = st.kind.clone();
+    // `bound` is a BTreeMap, so `fontStyle` applies before `fontWeight` and a weight wins when a file carries both
+    // (pinned by `font_weight_wins_over_font_style_when_a_file_carries_both`).
     for (key, var) in &st.bound {
         let Some(val) = vars.resolve(var, modes) else { continue };
         match (&mut kind, list_binding(key), &val) {
@@ -113,7 +125,7 @@ fn resolved(vars: &Variables, st: &Style, modes: &Modes) -> StyleKind {
             (StyleKind::Grid { grids }, Some((BoundList::Grids, i, field)), VariableValue::Number(x)) => {
                 crate::cmd::lists::set_grid_field(grids, i, field, *x);
             }
-            (StyleKind::Text { style }, None, _) => set_text_field(style, key, &val),
+            (StyleKind::Text { style, .. }, None, _) => set_text_field(style, key, &val),
             _ => {}
         }
     }
@@ -126,7 +138,14 @@ fn set_text_field(style: &mut TextStyle, key: &str, val: &VariableValue) {
         ("lineHeight", VariableValue::Number(x)) if x.is_finite() => style.line_height = LineHeight::Pixels(x.clamp(0.0, 100_000.0)),
         ("letterSpacing", VariableValue::Number(x)) if x.is_finite() => style.letter_spacing = LetterSpacing::Pixels(x.clamp(-10_000.0, 10_000.0)),
         ("fontFamily", VariableValue::String(f)) if !f.trim().is_empty() => style.font_family = f.clone(),
-        ("fontStyle", VariableValue::String(f)) if !f.trim().is_empty() => style.font_style = f.clone(),
+        ("fontStyle", VariableValue::String(f)) if !f.trim().is_empty() => style.set_font_style(f.clone()),
+        ("fontWeight", VariableValue::Number(x)) if x.is_finite() => {
+            // The face nearest the number (a static family) and the `wght` axis (a variable font).
+            let w = x.clamp(1.0, 1000.0);
+            let italic = style.italic();
+            style.set_font_style(crate::cmd::props::styled_name(crate::cmd::props::weight_name(w as u16), italic));
+            style.variations.insert("wght".to_string(), w);
+        }
         _ => {}
     }
 }
@@ -134,6 +153,19 @@ fn set_text_field(style: &mut TextStyle, key: &str, val: &VariableValue) {
 /// `st`'s value as layer `id` shows it: bound fields resolved in the layer's modes.
 pub fn kind_for<'a>(doc: &Document, st: &'a Style, id: NodeId) -> Cow<'a, StyleKind> {
     if st.bound.is_empty() { Cow::Borrowed(&st.kind) } else { Cow::Owned(resolved(&doc.variables, st, &doc.modes_for(id))) }
+}
+
+/// What chars `styles` of layer `id` set unlike the text styles they link to, as the layer sees
+/// them: their local changes on top of the styles, by field name.
+pub fn text_style_changes<'a>(doc: &Document, id: NodeId, styles: impl IntoIterator<Item = &'a TextStyle>) -> BTreeSet<&'static str> {
+    let mut out = BTreeSet::new();
+    for s in styles {
+        let Some(st) = s.style_id.as_deref().and_then(|sid| doc.style(sid)) else { continue };
+        if let StyleKind::Text { style, .. } = kind_for(doc, st, id).as_ref() {
+            out.extend(s.text_style_changes(style));
+        }
+    }
+    out
 }
 
 /// Each style with bindings stores its value resolved in the default modes (what pickers, exports
@@ -156,14 +188,27 @@ pub fn settle(doc: &mut Document) {
 /// A document just read from a file: styles with bindings hold their default-mode values and the
 /// layers using them show their own modes' (files give a styled layer the style's stored value).
 pub fn after_load(doc: &mut Document) {
-    settle(doc);
+    // Layers first, while the styles still hold the stored values their chars were written with.
     refresh(doc, None, None);
+    settle(doc);
 }
 
 /// The layers `only` (every layer when `None`) that use styles with bindings show them resolved in
 /// their own modes (only what changed, so unchanged layers stay shared). What an edit since
 /// `before` changed on a layer is left as edited: that unlinks it from the style instead.
 pub fn refresh(doc: &mut Document, before: Option<&Document>, only: Option<&BTreeSet<NodeId>>) {
+    refresh_in(doc, before, before, only);
+}
+
+/// [`refresh`] after variable values or modes changed with no edit to leave alone (a prototype
+/// action): `shown` is the document as layers showed it, whose text chars keep their local changes.
+pub fn follow_variables(doc: &mut Document, shown: &Document) {
+    refresh_in(doc, None, Some(shown), None);
+}
+
+/// [`refresh`], what an edit since `before` changed left as edited, and text chars following
+/// their styles from how they showed them in `shown` (their stored values when `None`).
+fn refresh_in(doc: &mut Document, before: Option<&Document>, shown: Option<&Document>, only: Option<&BTreeSet<NodeId>>) {
     let bound: BTreeSet<&str> = doc.styles.iter().filter(|s| !s.bound.is_empty()).map(|s| s.id.as_str()).collect();
     if bound.is_empty() {
         return;
@@ -206,8 +251,15 @@ pub fn refresh(doc: &mut Document, before: Option<&Document>, only: Option<&BTre
             && was.is_none_or(|w| w.kind == n.kind)
         {
             for st in doc.styles.iter().filter(|s| !s.bound.is_empty()) {
-                if let StyleKind::Text { style } = kind_for(doc, st, id).as_ref() {
-                    t.update_text_style(&st.id, style);
+                if let StyleKind::Text { style, .. } = kind_for(doc, st, id).as_ref() {
+                    // What the layer showed (else the stored value): what its chars set unlike
+                    // that stays theirs.
+                    let was = shown.and_then(|b| Some(kind_for(b, b.style(&st.id)?, id)));
+                    let old = match was.as_deref().unwrap_or(&st.kind) {
+                        StyleKind::Text { style, .. } => Some(style),
+                        _ => None,
+                    };
+                    t.update_text_style(&st.id, old, style);
                 }
             }
         }

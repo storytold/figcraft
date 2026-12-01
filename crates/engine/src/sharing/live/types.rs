@@ -119,9 +119,33 @@ pub struct SessionInfo {
     pub address: String,
     /// Reachable from other machines (the host listens on a network address, not loopback).
     pub network: bool,
-    /// What you may do: edit, only view (a server's view link), or view and comment (its comment
-    /// link).
+    /// What you may do: edit, only view (a view link or code), or view and comment (a server's
+    /// comment link).
     pub access: Access,
+    /// A session this app hosts with a way in for looking only ([`HostOptions::view`]): its
+    /// invite link and WebSocket URL, which carry the view secret (`None`: everyone who joins
+    /// edits, or you joined).
+    pub view: Option<WayIn>,
+}
+
+impl SessionInfo {
+    /// The invite link and WebSocket URL that let people into a session this app hosts with
+    /// `access` (its own link and URL edit). `None`: no way in gives that.
+    pub fn way_in(&self, access: Access) -> Option<(&str, &str)> {
+        match access {
+            Access::Edit => Some((&self.link, &self.url)),
+            Access::View => self.view.as_ref().map(|v| (v.link.as_str(), v.url.as_str())),
+            Access::Comment => None,
+        }
+    }
+}
+
+/// A way into a session this app hosts: an invite link and the WebSocket URL it connects to,
+/// which carry the same secret.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WayIn {
+    pub link: String,
+    pub url: String,
 }
 
 /// A file you published to a server: where, and its first share links (they carry their tokens:
@@ -310,6 +334,9 @@ pub enum NetRequest {
     /// Ask the server at `server` about its hosting and, with a file's owner token, manage that
     /// file ([`LiveLink::hosting`]).
     Hosting { server: String, file: String, owner: String, req: Option<Admin> },
+    /// A web page or picture at `url` (`http` or `https`), for a link card's preview
+    /// ([`LiveLink::web`]).
+    Web { url: String },
 }
 
 impl NetRequest {
@@ -319,6 +346,7 @@ impl NetRequest {
             NetRequest::Plugins { .. } => crate::plugin_directory::NO_DIRECTORY,
             NetRequest::Library { .. } | NetRequest::Upload(_) => NO_TEAM_LIBRARIES,
             NetRequest::Hosting { .. } | NetRequest::Share { .. } => NO_HOSTING,
+            NetRequest::Web { .. } => NO_WEB,
         }
     }
 
@@ -330,6 +358,7 @@ impl NetRequest {
             NetRequest::Upload(_) => |why| NetReply::Upload(Err(why)),
             NetRequest::Hosting { .. } => |why| NetReply::Hosting(Err(why)),
             NetRequest::Share { .. } => |why| NetReply::Share(Err(why)),
+            NetRequest::Web { .. } => |why| NetReply::Web(Err(why)),
         }
     }
 
@@ -347,6 +376,7 @@ impl NetRequest {
             (NetRequest::Share { server: a, file: f, create: x, .. }, NetRequest::Share { server: b, file: g, create: y, .. }) => {
                 a == b && f == g && x == y
             }
+            (NetRequest::Web { url: a }, NetRequest::Web { url: b }) => a == b,
             _ => false,
         }
     }
@@ -362,10 +392,24 @@ pub enum NetReply {
     Upload(std::result::Result<Published, String>),
     /// What the server says about its hosting, and its answer to the request, if one was sent.
     Hosting(std::result::Result<(HostInfo, Option<AdminReply>), String>),
+    Web(std::result::Result<WebPage, String>),
 }
 
 /// What a session without the network says about servers' hosting.
 pub const NO_HOSTING: &str = "publishing to a server needs the desktop app or the MCP server";
+/// What a session that doesn't fetch web pages says (the browser build, scripts without the network).
+pub const NO_WEB: &str = "link previews need the desktop app";
+/// The most of a web page or picture [`LiveLink::web`] reads.
+pub const MAX_WEB_BYTES: usize = 4 << 20;
+
+/// What [`LiveLink::web`] read: where it ended up after redirects, what it says it is and (at most
+/// [`MAX_WEB_BYTES`] of) its body.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WebPage {
+    pub url: String,
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
 
 /// Which network interface a hosted session listens on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -390,6 +434,9 @@ pub struct HostOptions {
     pub doc: Arc<Document>,
     /// Shared with a join code (`collab.share`): the session's secret is short enough to type.
     pub short: bool,
+    /// Also make a second secret whose holders only look: they see every change, and the session
+    /// refuses theirs ([`SessionInfo::view`]).
+    pub view: bool,
 }
 
 /// What [`LiveLink::publish`] needs to put the open file on a server.
@@ -418,6 +465,18 @@ pub trait LiveLink: Send {
     /// Sessions can be hosted here (the browser build can only join).
     fn can_host(&self) -> bool {
         true
+    }
+    /// Whether `link` names a collaboration server in the automation allowlist.
+    ///
+    /// Implementations must parse the invite and compare its endpoint; a string-prefix check
+    /// would let a crafted invite bypass the file/network boundary.
+    fn automation_join_allowed(&self, _link: &str, _allowed_servers: &[String]) -> bool {
+        false
+    }
+    /// Whether the server address `server` (its key, if any, aside) is in the automation
+    /// allowlist, for publishing a file to it. The same parsing as joins: never a string prefix.
+    fn automation_server_allowed(&self, _server: &str, _allowed_servers: &[String]) -> bool {
+        false
     }
     /// Start hosting session `session` for `opts.doc`.
     fn host(&mut self, session: SessionId, opts: HostOptions) -> std::result::Result<SessionInfo, String>;
@@ -457,6 +516,10 @@ pub trait LiveLink: Send {
     fn plugins(&mut self, _server: &str, _req: PluginReq) -> std::result::Result<PluginReply, String> {
         Err(crate::plugin_directory::NO_DIRECTORY.into())
     }
+    /// Read the web page or picture at `url` ([`NetRequest::Web`]); waits, a few seconds at most.
+    fn web(&mut self, _url: &str) -> std::result::Result<WebPage, String> {
+        Err(NO_WEB.into())
+    }
     /// What the server at `server` says about its hosting, and with a file's owner token
     /// (`file` and `owner`) its answer to `req` about that file; waits for the server. Errors
     /// never echo the token.
@@ -481,6 +544,7 @@ pub trait LiveLink: Send {
             NetRequest::Library { link, req } => NetReply::Library(self.library(&link, req)),
             NetRequest::Upload(o) => NetReply::Upload(self.upload(o)),
             NetRequest::Hosting { server, file, owner, req } => NetReply::Hosting(self.hosting(&server, &file, &owner, req)),
+            NetRequest::Web { url } => NetReply::Web(self.web(&url)),
         }
     }
     /// Send `req` on a thread of its own and return at once: the answer arrives as [`Event::Net`]
@@ -496,6 +560,8 @@ pub trait LiveLink: Send {
     /// End session `session` (stop hosting or leave); the others go on. Nothing for a session
     /// that is over already.
     fn leave(&mut self, session: SessionId);
+    /// Session `session` is waiting to reconnect: try now.
+    fn retry(&mut self, _session: SessionId) {}
     /// Your latest presence in `session` (the link throttles and coalesces).
     fn presence(&mut self, session: SessionId, p: &Presence);
     /// A message for `session`'s server (document changes), sent in order.
