@@ -167,6 +167,8 @@ icons! {
     Detach,
     Variable,
     Clock,
+    /// A branch of a file: a vertical stem with a second track forking off it.
+    Branch,
     Eraser,
     /// Variable width: a stroke swelling in the middle with a width handle above and below.
     VariableWidth,
@@ -232,6 +234,8 @@ icons! {
     CurvedConnector,
     Shapes,
     Stamp,
+    /// A mind map: a first node with two branches curving out to two lines of text.
+    MindMap,
     /// Running a board session: a stopwatch (the timer), two bars (pause) and a ballot going
     /// into a box (voting).
     Timer,
@@ -239,6 +243,10 @@ icons! {
     Vote,
     /// A measurement: a dimension line with arrowheads between two end ticks.
     Measure,
+    /// A box with an arrow leaving it at the top right (open in a window of its own), and with
+    /// one coming back into it (return it).
+    PopOut,
+    PopIn,
 }
 
 /// Points along a circular arc from angle `a0` to `a1` (radians, y down: increasing is clockwise).

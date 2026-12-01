@@ -166,7 +166,7 @@ pub(crate) fn palette_sections(app: &FigApp, q: &str, tab: PaletteTab) -> Vec<(S
         PaletteTab::Assets => asset_sections(app, q),
         PaletteTab::Plugins => Vec::new(),
     };
-    if tab != PaletteTab::Assets {
+    if tab != PaletteTab::Assets && super::PLUGINS_RUN {
         out.push((tr("Plugins").to_string(), plugin_rows(app, q)));
         out.push((tr("Widgets").to_string(), widget_rows(app, q)));
     }
@@ -241,9 +241,8 @@ fn draw_row(ui: &mut Ui, t: &Tokens, row: &ActionRow, highlighted: bool) -> egui
     resp
 }
 
-/// Whether `label` (or `extra`) matches the query, in any case.
-/// What a search reads besides the label in the UI's language: the English label, the id, and a
-/// name the feature had before it was renamed ([`figcraft_engine::catalog::SEARCH_ALIASES`]).
+/// The text a search reads besides the label in the UI's language: the English label, the id, and
+/// a name the feature had before it was renamed ([`figcraft_engine::catalog::SEARCH_ALIASES`]).
 fn search_text(english: &str, id: &str) -> String {
     let mut text = format!("{english} {id}");
     for (alias_id, alias) in figcraft_engine::catalog::SEARCH_ALIASES {
@@ -255,6 +254,7 @@ fn search_text(english: &str, id: &str) -> String {
     text
 }
 
+/// Whether `label` (or `extra`) matches the query, in any case.
 fn matches(q: &str, label: &str, extra: &str) -> bool {
     q.is_empty() || label.to_lowercase().contains(q) || extra.to_lowercase().contains(q)
 }
@@ -415,6 +415,10 @@ pub(crate) fn recent_row(app: &FigApp, key: &str, q: &str) -> Option<ActionRow> 
             return None;
         }
         return Some(command_row(id, label.into_owned()));
+    }
+    // No plugins in the browser version: nor do old plugin and widget entries come back as recents.
+    if !super::PLUGINS_RUN && (key.starts_with("plugin:") || key.starts_with("widget:")) {
+        return None;
     }
     if let Some(rest) = key.strip_prefix("plugin:") {
         let (pid, cid) = rest.split_once('/')?;

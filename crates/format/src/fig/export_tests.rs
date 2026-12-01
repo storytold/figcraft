@@ -331,10 +331,10 @@ impl Gen {
                 id
             }
             8 => {
-                let id = self.node(parent, NodeKind::Vector { network: VectorNetwork::default() }, "Vector");
+                let id = self.node(parent, NodeKind::Vector { network: VectorNetwork::default().into() }, "Vector");
                 let n = self.doc.node_mut(id).unwrap();
                 let net = network(&mut self.r, n.width, n.height);
-                n.kind = NodeKind::Vector { network: net };
+                n.kind = NodeKind::Vector { network: net.into() };
                 if self.r.chance(40) {
                     (n.stroke.cap_start, n.stroke.cap_end) = (StrokeCap::None, StrokeCap::LineArrow);
                 }
@@ -342,7 +342,7 @@ impl Gen {
             }
             9 => {
                 let td = text_data(&mut self.r);
-                self.node(parent, NodeKind::Text(td), "Text")
+                self.node(parent, NodeKind::Text(td.into()), "Text")
             }
             10 if on_page => {
                 let id = self.doc.alloc_id();
@@ -412,7 +412,7 @@ impl Gen {
     fn components(&mut self, page: NodeId) {
         let comp = self.node(page, NodeKind::Component { description: "A button".into(), props: BTreeMap::new(), prop_order: Vec::new() }, "Button");
         let icon = self.node(comp, NodeKind::Rectangle, "Icon");
-        let label = self.node(comp, NodeKind::Text(TextData::new("Label")), "Label");
+        let label = self.node(comp, NodeKind::Text(TextData::new("Label").into()), "Label");
         {
             let n = self.doc.node_mut(comp).unwrap();
             if let NodeKind::Component { props, .. } = &mut n.kind {
@@ -557,7 +557,7 @@ impl Gen {
 
 /// A random document: one or two pages of random layers, components and instances, flows and
 /// interactions.
-fn generate(seed: u64) -> Document {
+pub(super) fn generate(seed: u64) -> Document {
     let mut doc = Document::new(format!("Generated {seed}"));
     let (image, _, _) = crate::add_image(&mut doc, super::tests::png()).unwrap();
     let mut g = Gen { r: Lcg(seed.wrapping_mul(0x9E37_79B9).wrapping_add(17)), doc, image, frames: Vec::new(), layers: Vec::new() };
@@ -812,6 +812,21 @@ fn generated_documents_round_trip() {
 }
 
 #[test]
+fn a_boolean_groups_corner_radius_round_trips() {
+    let mut doc = Document::new("t");
+    let page = doc.first_page().unwrap();
+    let g = doc.create(page, NodeKind::BooleanOp { op: BoolOp::Union }, "G", 0.0, 0.0, 0.0, 0.0).unwrap();
+    doc.create(g, NodeKind::Rectangle, "A", 0.0, 0.0, 200.0, 100.0).unwrap();
+    doc.create(g, NodeKind::Rectangle, "B", 150.0, 0.0, 100.0, 200.0).unwrap();
+    doc.fit_to_children(g).unwrap();
+    doc.get_mut(g).unwrap().corners = Corners { radii: [20.0; 4], smoothing: 0.6, ..Corners::default() };
+    let (back, _) = round_trip(&doc, "boolean radius");
+    let n = back.nodes().find(|n| matches!(n.kind, NodeKind::BooleanOp { .. })).unwrap();
+    assert!(n.corners.radii.iter().all(|r| (r - 20.0).abs() < 1e-4), "{:?}", n.corners);
+    assert!((n.corners.smoothing - 0.6).abs() < 1e-4, "{:?}", n.corners);
+}
+
+#[test]
 fn round_trip_keeps_the_details() {
     let doc = generate(3);
     let (back, warnings) = round_trip(&doc, "seed 3");
@@ -828,21 +843,38 @@ fn round_trip_keeps_the_details() {
 }
 
 #[test]
-fn fig_export_warns_when_region_paints_are_left_out() {
-    let mut doc = generate(3);
-    let Some(id) = doc.nodes().find_map(|node| match &node.kind {
-        NodeKind::Vector { network } if !network.regions.is_empty() => Some(node.id),
-        _ => None,
-    }) else {
-        panic!("generated document has no filled vector");
-    };
-    let node = doc.node_mut(id).unwrap();
-    let NodeKind::Vector { network } = &mut node.kind else { panic!("expected vector fixture") };
-    let region = network.regions.first_mut().unwrap();
-    region.fills = Some(Vec::new());
+fn vector_region_paints_round_trip() {
+    let square = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)].map(|(x, y)| Point::new(x, y));
+    let mut doc = Document::new("regions");
+    let page = doc.first_page().unwrap();
+    let mut two = VectorNetwork::from_points(&square, true);
+    let again = two.regions[0].clone();
+    two.regions.push(again);
+    let mut half = Paint::solid(Color { r: 0.25, g: 0.5, b: 0.75, a: 1.0 });
+    half.opacity = 0.5;
+    let gradient = Paint::gradient(Gradient::default_for(GradientKind::Linear, Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }));
+    two.regions[0].fills = Some(vec![half, gradient]);
+    two.regions[1].fills = Some(Vec::new());
+    let id = doc.create(page, NodeKind::Vector { network: two.into() }, "Painted", 0.0, 0.0, 100.0, 100.0).unwrap();
+    doc.node_mut(id).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    let inherit = VectorNetwork::from_points(&square, true);
+    let id2 = doc.create(page, NodeKind::Vector { network: inherit.into() }, "Inherits", 0.0, 0.0, 100.0, 100.0).unwrap();
+    doc.node_mut(id2).unwrap().fills = vec![Paint::solid(Color::BLACK)];
 
-    let (_, warnings) = export(&doc, None).unwrap();
-    assert!(warnings.iter().any(|warning| warning == "vector region paints were left out of the .fig export"), "{warnings:?}");
+    let (back, warnings) = round_trip(&doc, "region paints");
+    assert!(!warnings.iter().any(|w| w.contains("region")), "{warnings:?}");
+    let regions_of = |d: &Document, name: &str| match d.nodes().find(|n| n.name == name).map(|n| &n.kind) {
+        Some(NodeKind::Vector { network }) => network.regions.clone(),
+        k => panic!("{name}: {k:?}"),
+    };
+    let painted = regions_of(&back, "Painted");
+    assert_eq!(painted.len(), 2);
+    let fills = painted[0].fills.as_ref().expect("the first region keeps its paints");
+    assert_eq!(fills.len(), 2);
+    assert!(matches!(&fills[0].kind, PaintKind::Solid { .. }) && (fills[0].opacity - 0.5).abs() < 1e-6);
+    assert!(matches!(&fills[1].kind, PaintKind::Gradient(_)));
+    assert_eq!(painted[1].fills, Some(Vec::new()), "an unfilled region stays unfilled");
+    assert_eq!(regions_of(&back, "Inherits")[0].fills, None, "a region with no paints of its own still shows the layer's");
 }
 
 #[test]
@@ -860,16 +892,18 @@ fn fig_export_warns_when_inherited_region_paints_have_a_paint_frame() {
     let region = network.regions.first_mut().unwrap();
     region.fills = None;
     region.paint_space = Some(RegionPaintSpace { width: 20.0, height: 10.0, transform: Affine::translate((4.0, 8.0)) });
+    let text = "vector region paint frames were left out (their gradients and images follow the layer's box)";
 
     let (_, warnings) = export(&doc, None).unwrap();
-    assert!(warnings.iter().any(|warning| warning == "vector region paints were left out of the .fig export"), "{warnings:?}");
+    assert!(warnings.iter().any(|warning| warning == text), "{warnings:?}");
 
     let mut plain = doc;
     let node = plain.node_mut(id).unwrap();
     let NodeKind::Vector { network } = &mut node.kind else { panic!("expected vector fixture") };
     network.regions[0].paint_space = None;
+    network.regions[0].fills = Some(vec![Paint::solid(Color::BLACK)]);
     let (_, warnings) = export(&plain, None).unwrap();
-    assert!(!warnings.iter().any(|warning| warning == "vector region paints were left out of the .fig export"), "{warnings:?}");
+    assert!(!warnings.iter().any(|warning| warning.contains("region paint")), "{warnings:?}");
 }
 
 #[test]
@@ -922,7 +956,7 @@ fn closed_vector_geometry_is_written_with_its_corner_smoothing() {
     for (v, r) in network.vertices.iter_mut().zip([20.0, 0.0, 10.0, 0.0]) {
         v.radius = r;
     }
-    let id = doc.create(page, NodeKind::Vector { network }, "V", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let id = doc.create(page, NodeKind::Vector { network: network.into() }, "V", 0.0, 0.0, 100.0, 100.0).unwrap();
     doc.node_mut(id).unwrap().strokes = vec![Paint::solid(Color::BLACK)];
     // The vector's written fill and stroke outlines.
     let outlines = |doc: &Document| -> Vec<Vec<u8>> {
@@ -953,6 +987,25 @@ fn closed_vector_geometry_is_written_with_its_corner_smoothing() {
     let NodeKind::Vector { network } = &v.kind else { panic!("vector") };
     let radii: Vec<f64> = network.vertices.iter().map(|x| x.radius).collect();
     assert_eq!(radii, vec![20.0, 0.0, 10.0, 0.0], "each point keeps its own radius");
+}
+
+#[test]
+fn sharp_points_on_a_rounded_vector_stay_sharp() {
+    // A point without a radius takes the layer's when read, so a sharp point on a vector with a
+    // layer radius is written with its own zero.
+    let mut doc = Document::new("sharp point");
+    let page = doc.first_page().unwrap();
+    let mut network = VectorNetwork::from_points(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)].map(|(x, y)| Point::new(x, y)), true);
+    for (v, r) in network.vertices.iter_mut().zip([8.0, 0.0, 8.0, 0.0]) {
+        v.radius = r;
+    }
+    let id = doc.create(page, NodeKind::Vector { network: network.into() }, "V", 0.0, 0.0, 100.0, 100.0).unwrap();
+    doc.node_mut(id).unwrap().corners.radii = [8.0; 4];
+    let (back, _) = round_trip(&doc, "sharp point");
+    let v = back.nodes().find(|n| matches!(n.kind, NodeKind::Vector { .. })).unwrap();
+    let NodeKind::Vector { network } = &v.kind else { panic!("vector") };
+    let radii: Vec<f64> = network.vertices.iter().map(|x| x.radius).collect();
+    assert_eq!(radii, vec![8.0, 0.0, 8.0, 0.0]);
 }
 
 #[test]
@@ -1327,7 +1380,8 @@ fn images_are_named_by_the_sha1_of_their_bytes() {
     assert_eq!(export::sha1_hex(&vec![b'a'; 1_000_000]), "34aa973cd4c4daa4f61eeb2bdbad27316534016f");
     let (bytes, _) = export(&generate(3), None).unwrap();
     let mut z = zip::ZipArchive::new(std::io::Cursor::new(&bytes[..])).unwrap();
-    let names: Vec<String> = z.file_names().filter(|n| n.starts_with("images/")).map(str::to_string).collect();
+    let names: Vec<String> =
+        z.file_names().map(|name| name.expect("ZIP member name")).filter(|n| n.starts_with("images/")).map(std::borrow::Cow::into_owned).collect();
     assert!(!names.is_empty());
     for name in names {
         let data = crate::read_member(&mut z, &name, 1 << 26).unwrap();
@@ -1421,7 +1475,7 @@ fn set_with_properties() -> (Document, NodeId) {
         let v = doc
             .create(set, NodeKind::Component { description: String::new(), props, prop_order: Vec::new() }, name, 0.0, 60.0 * i as f64, 120.0, 40.0)
             .unwrap();
-        let label = doc.create(v, NodeKind::Text(TextData::new("Button")), "Label", 0.0, 0.0, 60.0, 20.0).unwrap();
+        let label = doc.create(v, NodeKind::Text(TextData::new("Button").into()), "Label", 0.0, 0.0, 60.0, 20.0).unwrap();
         doc.node_mut(label).unwrap().prop_refs.insert("characters".into(), "Label".into());
         // The icon is an instance placed in the variant: like the editor's, its `source` is its
         // main, which the binding doesn't belong to.
@@ -1683,7 +1737,7 @@ fn text_with_thousands_of_distinct_styles_exports_in_linear_time() {
     td.runs = (0..20_000)
         .map(|i| StyleRun { start: i, end: i + 1, style: TextStyle { font_size: 8.0 + i as f64 / 100.0, ..TextStyle::default() } })
         .collect();
-    doc.create(p, NodeKind::Text(td), "T", 0.0, 0.0, 100.0, 100.0).unwrap();
+    doc.create(p, NodeKind::Text(td.into()), "T", 0.0, 0.0, 100.0, 100.0).unwrap();
     let start = std::time::Instant::now();
     let (bytes, _) = export(&doc, None).unwrap();
     assert!(!bytes.is_empty());

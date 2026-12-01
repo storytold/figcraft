@@ -549,6 +549,25 @@ fn image_opacity_and_adjustments() {
     }
 }
 
+/// Exposure against the reference tool's renders of grey and red ramps (its pixels, within a few
+/// levels): a curve that brightens the darks most and eases into white, never clipping it, and
+/// fades a brightened colour towards white.
+#[test]
+fn exposure_follows_the_reference_curve() {
+    let adjust = |c: [u8; 3], exposure: f32| {
+        let mut p = Pixmap::new(1, 1).unwrap();
+        p.fill(tiny_skia::Color::from_rgba8(c[0], c[1], c[2], 255));
+        images::apply_filters(&mut p, &ImageFilters { exposure, ..ImageFilters::NONE });
+        [p.data()[0], p.data()[1], p.data()[2]]
+    };
+    for (grey, exposure, want) in [(49, 0.5, 127), (123, 0.5, 219), (49, -0.5, 17), (123, -0.5, 46), (246, 0.5, 254)] {
+        let got = adjust([grey; 3], exposure)[0];
+        assert!(got.abs_diff(want) <= 5, "grey {grey} at {exposure}: {got}, the reference draws {want}");
+    }
+    let red = adjust([131, 0, 0], 0.5);
+    assert!(red[0] == 255 && red[1] > 40 && red[2] > 40, "red brightened: {red:?}, not fading towards white");
+}
+
 // ---- colour models ----
 
 #[test]
@@ -642,7 +661,7 @@ fn text_strokes_follow_their_alignment() {
         let (mut d, p) = page();
         let mut td = figcraft_doc::TextData::new("I");
         td.style.font_size = 120.0;
-        let t = d.create(p, NodeKind::Text(td), "T", 60.0, 30.0, 1.0, 1.0).unwrap();
+        let t = d.create(p, NodeKind::Text(td.into()), "T", 60.0, 30.0, 1.0, 1.0).unwrap();
         let n = d.get_mut(t).unwrap();
         n.fills.clear();
         n.strokes = vec![Paint::solid(hex("#000000"))];

@@ -3,7 +3,8 @@
 //! - An instance: its main component (with a swap menu), variant dropdowns, property values,
 //!   the selected layer's overrides, and Reset / Detach / Go to main / Push changes.
 //! - A component or component set: its properties (add, rename, default, delete), Add variant
-//!   (a lone main component becomes a set) and, for a set, the variant property matrix.
+//!   (a lone main component becomes a set) and, for a set, a row per variant property whose Edit
+//!   property window sets its default and renames and adds its values.
 //! - Several main components: Combine as variants.
 //! - A layer inside a component: bind its visibility / text / instance to a property, or make a
 //!   frame a slot.
@@ -14,8 +15,8 @@ use egui::{Id, Sense, Ui, vec2};
 use figcraft_doc::{Document, Node, NodeId, NodeKind, PropDef, VariableType};
 use figcraft_engine::cmd::component::{can_add_variant, can_combine_variants};
 use figcraft_engine::components::{
-    PROP_BINDING, default_variant, inside_instance, owning_component, owning_instance, prop_list, slot_def, slot_edited, slots_of, variant_conflicts,
-    variant_options, variant_props, variant_set,
+    PROP_BINDING, default_variant, inside_instance, instance_prop_list, owning_component, owning_instance, prop_list, slot_def, slot_edited,
+    slots_of, variant_conflicts, variant_name, variant_options, variant_props, variant_set,
 };
 use serde_json::{Value, json};
 
@@ -31,6 +32,7 @@ use crate::widgets;
 pub fn instance_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     let [id] = sel else {
         combine_ui(app, ui, doc, sel);
+        instances_ui(app, ui, doc, sel);
         return;
     };
     let Some(n) = doc.node(*id) else { return };
@@ -41,7 +43,10 @@ pub fn instance_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[No
             description_ui(app, ui, n.id, description);
         }
         NodeKind::Component { description, .. } => {
-            properties_ui(app, ui, doc, variant_set(doc, n.id).unwrap_or(n.id));
+            match variant_set(doc, n.id) {
+                Some(set) => current_variant_ui(app, ui, doc, n, set),
+                None => properties_ui(app, ui, doc, n.id),
+            }
             description_ui(app, ui, n.id, description);
         }
         _ => {}
@@ -207,16 +212,17 @@ fn slot_fill(app: &mut FigApp, ui: &mut Ui, doc: &Document, slot: NodeId, prefer
     });
 }
 
-/// The indent of a variant property's value lines (under its icon).
+/// The indent of a variant property's values line (under its name).
 const INDENT: f32 = 22.0;
-/// A variant value field.
-const VALUE_W: f32 = 62.0;
 /// The + and − buttons.
 const BUTTON: f32 = 22.0;
-/// A variant property's default dropdown.
-const DEFAULT_W: f32 = 70.0;
+/// A variant property's name field at most (its buttons take the rest of the row).
+const NAME_W: f32 = 150.0;
+/// The Edit property window, and the most its list of values takes before it scrolls.
+const EDIT_W: f32 = 240.0;
+const VALUES_H: f32 = 320.0;
 /// A shared property's default (a text field, a dropdown; a checkbox takes less).
-const SHARED_W: f32 = 84.0;
+const SHARED_W: f32 = 64.0;
 
 /// A property row's name field: `max` wide, less when the panel is narrow so that the type icon,
 /// `default_w` of default and the − button after it stay in view.
@@ -224,16 +230,70 @@ fn name_width(ui: &Ui, default_w: f32, max: f32) -> f32 {
     (ui.available_width() - default_w - BUTTON - 2.0 * widgets::GUTTER).clamp(48.0, max)
 }
 
+/// One variant of a set selected: a Current variant section, a dropdown of each variant property
+/// set to this variant's value; choosing another renames this variant only, so nothing moves
+/// (#2349). The set's properties are edited on the set, which the section's button selects (#2346).
+fn current_variant_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, variant: &Node, set: NodeId) {
+    let t = Tokens::get(ui.ctx());
+    widgets::separator(ui);
+    if widgets::section_header(ui, tr("Current variant"), &[(Icon::ComponentSet, tr("Select component set"))], false) == Some(0) {
+        app.run("select.set", json!({"ids": [set]}));
+    }
+    let pairs = variant_props(&variant.name);
+    let options = variant_options(doc, set);
+    let order: Vec<String> = options.iter().map(|(k, _)| k.clone()).collect();
+    for (k, vals) in &options {
+        let cur = pairs.get(k).cloned().unwrap_or_default();
+        row(ui, 32.0, |ui| {
+            prop_label(ui, k, Icon::ComponentSet);
+            let w = ui.available_width().max(60.0);
+            let resp = widgets::dropdown(ui, &cur, w, None).on_hover_text(tr("This variant's value"));
+            menu_popup(&resp).show(|ui| {
+                for v in vals {
+                    if menu_item(ui, v, "") {
+                        let mut pairs = pairs.clone();
+                        pairs.insert(k.clone(), v.clone());
+                        app.run("node.set", json!({"ids": [variant.id], "props": {"name": variant_name(&pairs, &order)}}));
+                        ui.close();
+                    }
+                }
+            });
+        });
+    }
+    if variant_conflicts(doc, set).iter().any(|g| g.contains(&variant.id)) {
+        widgets::note(ui, tr("Some variants have the same property values: give each one a unique combination"), t.warning);
+    }
+}
+
+/// Where `owner`'s shared (non-variant) properties are read: they live on every variant of a set,
+/// so its first one; a lone component's are its own.
+fn first_component(doc: &Document, owner: NodeId) -> Option<NodeId> {
+    match doc.node(owner).map(|n| &n.kind) {
+        Some(NodeKind::ComponentSet { .. }) => doc
+            .node(owner)
+            .and_then(|s| s.children.iter().copied().find(|c| matches!(doc.node(*c).map(|n| &n.kind), Some(NodeKind::Component { .. })))),
+        _ => Some(owner),
+    }
+}
+
+/// A property row's edit button: it opens the property's Edit property window, or closes it.
+fn edit_button(app: &mut FigApp, ui: &mut Ui, owner: NodeId, name: &str) {
+    let editing = app.ui.prop_edit.as_ref().is_some_and(|e| e.owner == owner && e.name == name);
+    let edit = icons::button(ui, Icon::Adjust, BUTTON, editing, tr("Edit property"));
+    if edit.clicked() {
+        let doc = app.session.ds().map_or(0, |d| d.uid);
+        app.ui.prop_edit = (!editing).then(|| PropEdit::new(doc, owner, name, edit.rect));
+    } else if editing && let Some(e) = app.ui.prop_edit.as_mut() {
+        // The window closes on a press outside it, except on the button that toggles it.
+        e.button = edit.rect;
+    }
+}
+
 /// Properties of a component or component set.
 fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
     let t = Tokens::get(ui.ctx());
     let is_set = matches!(doc.node(owner).map(|n| &n.kind), Some(NodeKind::ComponentSet { .. }));
-    // Shared (non-variant) properties live on every variant; read them from the first.
-    let first = if is_set {
-        doc.node(owner).and_then(|s| s.children.iter().copied().find(|c| matches!(doc.node(*c).map(|n| &n.kind), Some(NodeKind::Component { .. }))))
-    } else {
-        Some(owner)
-    };
+    let first = first_component(doc, owner);
     let defs = first.map(|c| prop_list(doc, c)).unwrap_or_default();
     let variants = if is_set { variant_options(doc, owner) } else { Vec::new() };
     let comps = local_components(app, ui, doc);
@@ -266,62 +326,38 @@ fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
     if is_set && !variant_conflicts(doc, owner).is_empty() {
         widgets::note(ui, tr("Some variants have the same property values: give each one a unique combination"), t.warning);
     }
-    let defaults = if is_set {
-        default_variant(doc, owner).and_then(|d| doc.node(d)).map(|n| variant_props(&n.name)).unwrap_or_default()
-    } else {
-        Default::default()
-    };
-    // Variant properties: name, values (the matrix), add value, delete. Dragged by their left
-    // margin to reorder them (only among themselves: the shared ones keep the engine's order).
+    // Variant properties, one row each: the name (renamed in place), the values, a button that
+    // opens Edit property (the default and the values) and delete. Dragged by their left margin to
+    // reorder them (only among themselves: the shared ones keep the engine's order).
     let mut drag = ListDrag::in_order(ui, ("variant_props", owner));
-    // As many value fields to a line as the panel fits (2 at its narrowest), with the + after them.
-    let inner = ui.available_width() - widgets::PAD - widgets::PAD_RIGHT;
-    let per_line = (((inner - INDENT - BUTTON - widgets::GUTTER) / (VALUE_W + widgets::GUTTER)).floor() as usize).max(1);
     for (i, (k, vals)) in variants.iter().enumerate() {
         let header = row_rect(ui, 32.0, |ui| {
             let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
             icons::paint(ui.painter(), ir, Icon::ComponentSet, COMPONENT);
-            // The name gives way first, so the default and the delete button stay in view.
-            let name_w = name_width(ui, DEFAULT_W, 110.0);
+            // The name gives way first, so the buttons stay in view.
+            let name_w = name_width(ui, BUTTON, NAME_W);
             if let Some(nn) = widgets::text_field(ui, Id::unique(("vprop_name", owner, k.as_str())), k, name_w, tr("Name")) {
-                app.run("component.editProperty", json!({"id": owner, "name": k, "newName": nn}));
+                rename_property(app, owner, k, &nn);
             }
-            let def = defaults.get(k).or(vals.first()).cloned().unwrap_or_default();
-            let resp = widgets::dropdown(ui, &def, DEFAULT_W, None).on_hover_text(tr("Default value (the top-left variant)"));
-            menu_popup(&resp).show(|ui| {
-                for v in vals {
-                    if menu_item(ui, v, "") {
-                        app.run("component.editProperty", json!({"id": owner, "name": k, "default": v}));
-                        ui.close();
-                    }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icons::button(ui, Icon::Minus, BUTTON, false, tr("Delete property")).clicked() {
+                    app.run("component.deleteProperty", json!({"id": owner, "name": k}));
                 }
+                edit_button(app, ui, owner, k);
             });
-            if icons::button(ui, Icon::Minus, BUTTON, false, tr("Delete property")).clicked() {
-                app.run("component.deleteProperty", json!({"id": owner, "name": k}));
+        });
+        // Its values on a line under the name, as text: they are edited in the window.
+        row(ui, 18.0, |ui| {
+            ui.add_space(INDENT);
+            let values = vals.join(", ");
+            let w = (ui.available_width() - widgets::PAD_RIGHT).max(0.0);
+            let (r, resp) = ui.allocate_exact_size(vec2(w, 16.0), Sense::hover());
+            let shown = widgets::elide(ui, &values, w);
+            ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, &shown, crate::theme::regular(11.0), t.text_secondary);
+            if shown != values {
+                resp.on_hover_text(&values);
             }
         });
-        // Values: rename inline; "+" adds a variant with a new value.
-        let mut vi = 0;
-        while vi < vals.len() {
-            let chunk: Vec<String> = vals.iter().skip(vi).take(per_line).cloned().collect();
-            let last = vi + chunk.len() >= vals.len();
-            row(ui, 30.0, |ui| {
-                ui.add_space(INDENT);
-                for v in &chunk {
-                    let field = widgets::text_field(ui, Id::unique(("vprop_val", owner, k.as_str(), v.as_str())), v, VALUE_W, "");
-                    if let Some(nv) = field
-                        && nv != *v
-                    {
-                        app.run("component.editProperty", json!({"id": owner, "name": k, "value": v, "newValue": nv}));
-                    }
-                }
-                if last && icons::button(ui, Icon::Plus, BUTTON, false, tr("Add variant with a new value")).clicked() {
-                    let nv = (vals.len() + 1..).map(|n| format!("Value {n}")).find(|n| !vals.contains(n)).unwrap_or_default();
-                    app.run("component.addVariant", json!({"id": owner, "property": k, "value": nv}));
-                }
-            });
-            vi += chunk.len().max(1);
-        }
         drag.row(ui, i, header, header.with_max_y(ui.cursor().min.y.max(header.max.y)), || k.clone());
     }
     if let Some((from, to)) = drag.finish(ui)
@@ -337,9 +373,9 @@ fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
         row(ui, 32.0, |ui| {
             let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
             icons::paint(ui.painter(), ir, type_icon(d), COMPONENT);
-            let name_w = name_width(ui, SHARED_W, 96.0);
+            let name_w = name_width(ui, SHARED_W + BUTTON + widgets::GUTTER, 96.0);
             if let Some(nn) = widgets::text_field(ui, Id::unique(("prop_name", owner, k.as_str())), k, name_w, tr("Name")) {
-                app.run("component.editProperty", json!({"id": owner, "name": k, "newName": nn}));
+                rename_property(app, owner, k, &nn);
             }
             match d {
                 PropDef::Boolean { default } => {
@@ -350,13 +386,13 @@ fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
                     }
                 }
                 PropDef::Text { default } => {
-                    if let Some(v) = widgets::text_field(ui, Id::unique(("prop_def", owner, k.as_str())), default, 84.0, tr("Default")) {
+                    if let Some(v) = widgets::text_field(ui, Id::unique(("prop_def", owner, k.as_str())), default, SHARED_W, tr("Default")) {
                         app.run("component.editProperty", json!({"id": owner, "name": k, "default": v}));
                     }
                 }
                 PropDef::InstanceSwap { default, .. } => {
                     let label = doc.node(*default).map(|n| n.name.clone()).unwrap_or_else(|| tr("Missing").into());
-                    let resp = widgets::dropdown(ui, &label, 84.0, None);
+                    let resp = widgets::dropdown(ui, &label, SHARED_W, None);
                     crate::a11y::combo(&resp, k, &label, crate::a11y::menu_open(&resp));
                     // A file with many components (an icon library) scrolls instead of running off the screen.
                     let all = || vec![(None, all_components(&comps))];
@@ -367,39 +403,12 @@ fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
                 PropDef::Variant { .. } | PropDef::Slot { .. } => {}
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if icons::button(ui, Icon::Minus, 22.0, false, tr("Delete property")).clicked() {
+                if icons::button(ui, Icon::Minus, BUTTON, false, tr("Delete property")).clicked() {
                     app.run("component.deleteProperty", json!({"id": owner, "name": k}));
                 }
+                edit_button(app, ui, owner, k);
             });
         });
-        // An instance swap or slot property's preferred components, on a row of their own.
-        if let PropDef::Slot { preferred } | PropDef::InstanceSwap { preferred, .. } = d {
-            let tip = if matches!(d, PropDef::Slot { .. }) {
-                tr("Offered first when filling the slot (any content is allowed)")
-            } else {
-                tr("Offered first when swapping the instance (any component is allowed)")
-            };
-            row(ui, 30.0, |ui| {
-                ui.add_space(22.0);
-                let label = match preferred.len() {
-                    0 => tr("No preferred components").to_string(),
-                    k => trn("{n} preferred components", k, &[]),
-                };
-                let w = (ui.available_width() - 8.0).max(60.0);
-                let resp = widgets::dropdown(ui, &label, w, None).on_hover_text(tip);
-                menu_popup(&resp).width(w.max(200.0)).show(|ui| {
-                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                        for (c, name) in comps.iter().filter(|(c, _)| *c != owner && first != Some(*c)) {
-                            let on = preferred.contains(c);
-                            if menu_item(ui, &format!("{}{name}", if on { "✓ " } else { "" }), "") {
-                                let next: Vec<u64> = preferred.iter().filter(|p| *p != c).map(|p| p.0).chain((!on).then_some(c.0)).collect();
-                                app.run("component.editProperty", json!({"id": owner, "name": k, "preferred": next}));
-                            }
-                        }
-                    });
-                });
-            });
-        }
     }
     // A lone main component too: Add variant makes it a set of itself and the new variant.
     if can_add_variant(doc, owner) {
@@ -408,6 +417,209 @@ fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
                 app.run("component.addVariant", json!({"id": owner}));
             }
         });
+    }
+}
+
+/// The Edit property window of one property (#2345), opened from its row beside the Design panel:
+/// its name, and a variant property's default and values, or another property's default and (an
+/// instance swap's or a slot's) preferred components.
+pub struct PropEdit {
+    /// The document it edits: another tab in front closes it.
+    doc: u64,
+    pub owner: NodeId,
+    pub name: String,
+    /// The row's button that opened it: the window opens level with it, and a press on it toggles
+    /// the window instead of closing it.
+    button: egui::Rect,
+    pop: crate::popover::Popover,
+}
+
+impl PropEdit {
+    fn new(doc: u64, owner: NodeId, name: &str, button: egui::Rect) -> Self {
+        let pop = crate::popover::Popover::new(("prop_edit", owner), tr("Edit property")).width(EDIT_W);
+        PropEdit { doc, owner, name: name.to_string(), button, pop }
+    }
+}
+
+/// Renames property `name` of `owner`; the Edit property window follows a renamed property.
+fn rename_property(app: &mut FigApp, owner: NodeId, name: &str, new_name: &str) {
+    if app.run("component.editProperty", json!({"id": owner, "name": name, "newName": new_name})).is_some()
+        && let Some(e) = app.ui.prop_edit.as_mut().filter(|e| e.owner == owner && e.name == name)
+    {
+        e.name = new_name.trim().to_string();
+    }
+}
+
+/// The property an Edit property window shows.
+enum Edited {
+    /// A variant property: its values and its default (the top-left variant's).
+    Variant { values: Vec<String>, default: String },
+    /// A boolean, text, instance swap or slot property.
+    Shared(PropDef),
+}
+
+/// What the Edit property window asked for this frame.
+enum PropAct {
+    Rename(String),
+    Default(Value),
+    Preferred(Vec<u64>),
+    RenameValue(String, String),
+    AddValue,
+}
+
+/// The Edit property window (call once per frame). It closes when its component is no longer the
+/// selection, another file is in front or the property is gone.
+pub fn prop_edit_window(app: &mut FigApp, ctx: &egui::Context) {
+    let Some(mut e) = app.ui.prop_edit.take() else { return };
+    let Ok((uid, doc)) = app.session.ds().map(|d| (d.uid, d.doc.clone())) else { return };
+    if uid != e.doc || app.session.selection() != [e.owner] {
+        return;
+    }
+    let edited = match variant_options(&doc, e.owner).into_iter().find(|(k, _)| *k == e.name) {
+        Some((_, values)) => {
+            let default = default_variant(&doc, e.owner).and_then(|d| doc.node(d)).and_then(|n| variant_props(&n.name).get(&e.name).cloned());
+            let default = default.or_else(|| values.first().cloned()).unwrap_or_default();
+            Edited::Variant { values, default }
+        }
+        None => {
+            let def = first_component(&doc, e.owner).and_then(|c| prop_list(&doc, c).into_iter().find(|(k, _)| *k == e.name));
+            let Some((_, def)) = def else { return };
+            Edited::Shared(def)
+        }
+    };
+    let t = Tokens::get(ctx);
+    let screen = ctx.content_rect();
+    // Beside the Design panel, level with the row's button.
+    let panel = if app.ui.mirrored {
+        app.ui.right_panel_rect.map_or_else(|| egui::Rangef::new(screen.min.x, screen.min.x + app.ui.right_width), |r| r.x_range())
+    } else {
+        egui::Rangef::new(screen.max.x - app.ui.right_width, screen.max.x)
+    };
+    let x = crate::popover::beside_panel(panel, EDIT_W, 8.0, app.ui.mirrored);
+    let (owner, name) = (e.owner, e.name.clone());
+    let first = first_component(&doc, owner);
+    let mut act = None;
+    let held = [e.button];
+    let hold = crate::popover::Hold { rects: &held, escape: crate::a11y::field_focused(ctx) };
+    let closed = e.pop.show(ctx, crate::popover::Open::At(egui::pos2(x, e.button.min.y - 8.0)), hold, |ui| {
+        let w = ui.available_width();
+        widgets::label(ui, tr("Name"), t.text_secondary);
+        if let Some(nn) = widgets::text_field(ui, Id::unique(("prop_edit_name", owner, name.as_str())), &name, w, tr("Name")) {
+            act = Some(PropAct::Rename(nn));
+        }
+        ui.add_space(4.0);
+        match &edited {
+            Edited::Variant { values, default } => {
+                widgets::label(ui, tr("Default value (the top-left variant)"), t.text_secondary);
+                let resp = widgets::dropdown(ui, default, w, None);
+                crate::a11y::combo(&resp, tr("Default value (the top-left variant)"), default, crate::a11y::menu_open(&resp));
+                menu_popup(&resp).width(w).show(|ui| {
+                    for v in values {
+                        if menu_item(ui, v, "") {
+                            act = Some(PropAct::Default(json!(v)));
+                            ui.close();
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                widgets::label(ui, tr("Values"), t.text_secondary);
+                // Many values scroll, so the button under them stays on the screen.
+                egui::ScrollArea::vertical().max_height(VALUES_H).auto_shrink([false, true]).show(ui, |ui| {
+                    for v in values {
+                        let id = Id::unique(("prop_edit_value", owner, name.as_str(), v.as_str()));
+                        if let Some(nv) = widgets::text_field(ui, id, v, w, tr("Value"))
+                            && nv != *v
+                        {
+                            act = Some(PropAct::RenameValue(v.clone(), nv));
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                if widgets::button(ui, tr("Add variant with a new value"), false, true).clicked() {
+                    act = Some(PropAct::AddValue);
+                }
+            }
+            Edited::Shared(def) => {
+                let comps = local_components(app, ui, &doc);
+                match def {
+                    PropDef::Boolean { default } => {
+                        widgets::label(ui, tr("Default"), t.text_secondary);
+                        let label = if *default { tr("True") } else { tr("False") };
+                        if widgets::checkbox(ui, *default, label) {
+                            act = Some(PropAct::Default(json!(!default)));
+                        }
+                    }
+                    PropDef::Text { default } => {
+                        widgets::label(ui, tr("Default"), t.text_secondary);
+                        if let Some(v) = widgets::text_field(ui, Id::unique(("prop_edit_default", owner, name.as_str())), default, w, tr("Default")) {
+                            act = Some(PropAct::Default(json!(v)));
+                        }
+                    }
+                    PropDef::InstanceSwap { default, .. } => {
+                        widgets::label(ui, tr("Default"), t.text_secondary);
+                        let label = doc.node(*default).map(|n| n.name.clone()).unwrap_or_else(|| tr("Missing").into());
+                        let resp = widgets::dropdown(ui, &label, w, None);
+                        crate::a11y::combo(&resp, &name, &label, crate::a11y::menu_open(&resp));
+                        // A file with many components (an icon library) scrolls instead of running off the screen.
+                        let all = || vec![(None, all_components(&comps))];
+                        if let Some(c) = component_menu(ui, &resp, w, all, |c| c == *default).filter(|c| c != default) {
+                            act = Some(PropAct::Default(json!(c.0)));
+                        }
+                    }
+                    PropDef::Variant { .. } | PropDef::Slot { .. } => {}
+                }
+                if let PropDef::Slot { preferred } | PropDef::InstanceSwap { preferred, .. } = def {
+                    ui.add_space(4.0);
+                    widgets::label(ui, tr("Preferred components"), t.text_secondary);
+                    let tip = if matches!(def, PropDef::Slot { .. }) {
+                        tr("Offered first when filling the slot (any content is allowed)")
+                    } else {
+                        tr("Offered first when swapping the instance (any component is allowed)")
+                    };
+                    let label = match preferred.len() {
+                        0 => tr("No preferred components").to_string(),
+                        k => trn("{n} preferred components", k, &[]),
+                    };
+                    let resp = widgets::dropdown(ui, &label, w, None).on_hover_text(tip);
+                    menu_popup(&resp).width(w.max(200.0)).show(|ui| {
+                        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                            for (c, cname) in comps.iter().filter(|(c, _)| *c != owner && first != Some(*c)) {
+                                let on = preferred.contains(c);
+                                if menu_item(ui, &format!("{}{cname}", if on { "✓ " } else { "" }), "") {
+                                    act = Some(PropAct::Preferred(
+                                        preferred.iter().filter(|p| *p != c).map(|p| p.0).chain((!on).then_some(c.0)).collect(),
+                                    ));
+                                }
+                            }
+                        });
+                    });
+                }
+            }
+        }
+    });
+    if !closed {
+        app.ui.prop_edit = Some(e);
+    }
+    match act {
+        Some(PropAct::Rename(nn)) => rename_property(app, owner, &name, &nn),
+        Some(PropAct::Default(v)) => {
+            app.run("component.editProperty", json!({"id": owner, "name": name, "default": v}));
+        }
+        Some(PropAct::Preferred(ids)) => {
+            app.run("component.editProperty", json!({"id": owner, "name": name, "preferred": ids}));
+        }
+        Some(PropAct::RenameValue(v, nv)) => {
+            app.run("component.editProperty", json!({"id": owner, "name": name, "value": v, "newValue": nv}));
+        }
+        Some(PropAct::AddValue) => {
+            let Edited::Variant { values, .. } = &edited else { return };
+            let nv = (values.len() + 1..).map(|n| format!("Value {n}")).find(|n| !values.contains(n)).unwrap_or_default();
+            // The new variant is selected; the window edits the set, so the set stays selected.
+            if app.run("component.addVariant", json!({"id": owner, "property": name, "value": nv})).is_some() {
+                app.run("select.set", json!({"ids": [owner]}));
+            }
+        }
+        None => {}
     }
 }
 
@@ -698,7 +910,7 @@ fn instance_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node) {
             }
         });
     }
-    instance_props(app, ui, doc, n, &comps);
+    instance_props(app, ui, doc, &[n.id], &comps);
     // Exposed nested instances: their properties, under their names.
     if !nested {
         for c in figcraft_engine::components::exposed_copies(doc, id) {
@@ -708,7 +920,7 @@ fn instance_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node) {
                 icons::paint(ui.painter(), r, Icon::Instance, crate::theme::COMPONENT);
                 ui.label(egui::RichText::new(&cn.name).font(semibold(11.0)).color(t.text));
             });
-            instance_props(app, ui, doc, cn, &comps);
+            instance_props(app, ui, doc, &[cn.id], &comps);
         }
     }
 }
@@ -718,38 +930,120 @@ fn nested_in_main(doc: &Document, id: NodeId) -> bool {
     !inside_instance(doc, id) && figcraft_engine::components::owning_component(doc, id).is_some_and(|c| c != id)
 }
 
-/// Variant and component property controls for instance `n`.
-fn instance_props(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node, comps: &[(NodeId, String)]) {
-    let NodeKind::Instance { component, props } = &n.kind else { return };
-    let id = n.id;
-    let set = variant_set(doc, *component);
-    let slots = slots_of(doc, id);
+/// The Instance section for a selection of two or more instances: the properties they share. A
+/// selection with any other layer shows nothing.
+fn instances_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
+    if sel.len() < 2 || !sel.iter().all(|id| matches!(doc.node(*id).map(|n| &n.kind), Some(NodeKind::Instance { .. }))) {
+        return;
+    }
+    let t = Tokens::get(ui.ctx());
+    let comps = local_components(app, ui, doc);
+    widgets::separator(ui);
+    row(ui, 36.0, |ui| {
+        ui.label(egui::RichText::new(tr("Instance")).font(semibold(11.0)).color(t.text));
+    });
+    instance_props(app, ui, doc, sel, &comps);
+}
+
+/// A variant property the selected instances share: the values every one of their sets has, and
+/// the current value, None when it differs between them (Mixed).
+struct SharedVariantProp {
+    name: String,
+    values: Vec<String>,
+    current: Option<String>,
+}
+
+/// A boolean, text, instance-swap or slot property the selected instances share, by name and type:
+/// its definition (the first instance's) and the value, None when it differs between them (Mixed).
+struct SharedProp {
+    name: String,
+    def: PropDef,
+    value: Option<Value>,
+}
+
+/// The variant and other properties of instance `id` with its own values (a property it doesn't
+/// set has its default). None when `id` isn't an instance.
+fn own_props(doc: &Document, id: NodeId) -> Option<(Vec<SharedVariantProp>, Vec<SharedProp>)> {
+    let Some(NodeKind::Instance { component, props }) = doc.node(id).map(|n| &n.kind) else { return None };
+    let current = doc.node(*component).map(|c| variant_props(&c.name)).unwrap_or_default();
+    let variants = variant_set(doc, *component)
+        .map(|set| variant_options(doc, set))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(name, values)| SharedVariantProp { current: Some(current.get(&name).cloned().unwrap_or_default()), name, values })
+        .collect();
+    let others = instance_prop_list(doc, *component)
+        .into_iter()
+        .map(|(name, def)| {
+            let value = props.get(&name).cloned().unwrap_or_else(|| figcraft_engine::components::prop_default_value(&def));
+            SharedProp { name, def, value: Some(value) }
+        })
+        .collect();
+    Some((variants, others))
+}
+
+/// The properties every instance in `ids` has, in the first one's order, with the values they share;
+/// nothing when any of `ids` isn't an instance.
+fn shared_props(doc: &Document, ids: &[NodeId]) -> (Vec<SharedVariantProp>, Vec<SharedProp>) {
+    let Some((first, rest)) = ids.split_first() else { return Default::default() };
+    let Some((mut variants, mut others)) = own_props(doc, *first) else { return Default::default() };
+    for id in rest {
+        let Some((own_variants, own_others)) = own_props(doc, *id) else { return Default::default() };
+        variants.retain_mut(|shared| {
+            let Some(own) = own_variants.iter().find(|o| o.name == shared.name) else { return false };
+            shared.values.retain(|v| own.values.contains(v));
+            if shared.current != own.current {
+                shared.current = None;
+            }
+            true
+        });
+        others.retain_mut(|shared| {
+            let Some(own) =
+                own_others.iter().find(|o| o.name == shared.name && std::mem::discriminant(&o.def) == std::mem::discriminant(&shared.def))
+            else {
+                return false;
+            };
+            if shared.value != own.value {
+                shared.value = None;
+            }
+            true
+        });
+    }
+    (variants, others)
+}
+
+/// Variant and component property controls for instances `ids`: the properties they share, set on
+/// all of them at once. Slots show only for a single instance.
+fn instance_props(app: &mut FigApp, ui: &mut Ui, doc: &Document, ids: &[NodeId], comps: &[(NodeId, String)]) {
+    let (variants, others) = shared_props(doc, ids);
+    let slots = match ids {
+        [id] => slots_of(doc, *id),
+        _ => Vec::new(),
+    };
     // Variant properties.
-    if let Some(set) = set {
-        let current = doc.node(*component).map(|c| variant_props(&c.name)).unwrap_or_default();
-        for (k, vals) in variant_options(doc, set) {
-            let cur = current.get(&k).cloned().unwrap_or_default();
-            row(ui, 32.0, |ui| {
-                prop_label(ui, &k, Icon::ComponentSet);
-                let w = ui.available_width().max(60.0);
-                // A string variable naming one of the values can choose it.
-                crate::variable_ui::bindable(app, ui, &[id], &format!("{PROP_BINDING}{k}"), VariableType::String, w, |app, ui| {
-                    let resp = widgets::dropdown(ui, &cur, w, None);
-                    menu_popup(&resp).show(|ui| {
-                        for v in &vals {
-                            if menu_item(ui, v, "") {
-                                app.run("instance.setProperties", json!({"ids": [id], "properties": {k.clone(): v}}));
-                                ui.close();
-                            }
+    for SharedVariantProp { name: k, values: vals, current } in variants {
+        row(ui, 32.0, |ui| {
+            prop_label(ui, &k, Icon::ComponentSet);
+            let w = ui.available_width().max(60.0);
+            // A string variable naming one of the values can choose it.
+            crate::variable_ui::bindable(app, ui, ids, &format!("{PROP_BINDING}{k}"), VariableType::String, w, |app, ui| {
+                let resp = widgets::dropdown(ui, current.as_deref().unwrap_or(tr("Mixed")), w, None);
+                menu_popup(&resp).show(|ui| {
+                    for v in &vals {
+                        if menu_item(ui, v, "") {
+                            app.run("instance.setProperties", json!({"ids": ids, "properties": {k.clone(): v}}));
+                            ui.close();
                         }
-                    });
+                    }
                 });
             });
-        }
+        });
     }
     // Boolean, text and instance-swap properties.
-    for (k, d) in prop_list(doc, *component) {
-        let v = props.get(&k).cloned().unwrap_or_else(|| figcraft_engine::components::prop_default_value(&d));
+    for SharedProp { name: k, def: d, value } in others {
+        if matches!(d, PropDef::Slot { .. }) && !slots.iter().any(|(_, name)| *name == k) {
+            continue;
+        }
         row(ui, 32.0, |ui| {
             prop_label(ui, &k, type_icon(&d));
             let w = ui.available_width().max(60.0);
@@ -757,26 +1051,28 @@ fn instance_props(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node, comps
             let bind_field = format!("{PROP_BINDING}{k}");
             match d {
                 PropDef::Boolean { .. } => {
-                    crate::variable_ui::bindable(app, ui, &[id], &bind_field, VariableType::Boolean, w, |app, ui| {
-                        let on = v.as_bool().unwrap_or(false);
-                        if widgets::checkbox(ui, on, "") {
-                            app.run("instance.setProperties", json!({"ids": [id], "properties": {k.clone(): !on}}));
+                    crate::variable_ui::bindable(app, ui, ids, &bind_field, VariableType::Boolean, w, |app, ui| {
+                        let state = value.as_ref().map(|v| v.as_bool().unwrap_or(false));
+                        if widgets::checkbox_tri(ui, state, "") {
+                            app.run("instance.setProperties", json!({"ids": ids, "properties": {k.clone(): !state.unwrap_or(false)}}));
                         }
                     });
                 }
                 PropDef::Text { .. } => {
-                    crate::variable_ui::bindable(app, ui, &[id], &bind_field, VariableType::String, w, |app, ui| {
-                        let cur = v.as_str().unwrap_or_default().to_string();
-                        if let Some(ns) = widgets::text_field(ui, Id::unique(("iprop", id, k.as_str())), &cur, w, "")
+                    crate::variable_ui::bindable(app, ui, ids, &bind_field, VariableType::String, w, |app, ui| {
+                        let cur = value.as_ref().and_then(Value::as_str).unwrap_or_default().to_string();
+                        let placeholder = if value.is_some() { "" } else { tr("Mixed") };
+                        if let Some(ns) = widgets::text_field(ui, Id::unique(("iprop", ids, k.as_str())), &cur, w, placeholder)
                             && ns != cur
                         {
-                            app.run("instance.setProperties", json!({"ids": [id], "properties": {k.clone(): ns}}));
+                            app.run("instance.setProperties", json!({"ids": ids, "properties": {k.clone(): ns}}));
                         }
                     });
                 }
                 PropDef::InstanceSwap { preferred, .. } => {
-                    if let Some(c) = swap_dropdown(ui, doc, figcraft_engine::params::id_of(&v), &preferred, comps, w, &k).1 {
-                        app.run("instance.setProperties", json!({"ids": [id], "properties": {k.clone(): c.0}}));
+                    let cur = value.as_ref().and_then(figcraft_engine::params::id_of);
+                    if let Some(c) = swap_dropdown(ui, doc, cur, value.is_none(), &preferred, comps, w, &k).1 {
+                        app.run("instance.setProperties", json!({"ids": ids, "properties": {k.clone(): c.0}}));
                     }
                 }
                 PropDef::Variant { .. } => {}
@@ -792,18 +1088,24 @@ fn instance_props(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node, comps
 
 /// The dropdown of an instance-swap property showing component `cur`: its menu lists the
 /// property's preferred components first (when it has any), then every component in the file. The
-/// dropdown, and the component picked (picking the current one picks nothing). `name` labels it for
-/// assistive technology.
+/// dropdown, and the component picked (picking the current one picks nothing). Without `cur` it reads
+/// "Mixed" when `mixed` (the selected instances swap in different components), else "None". `name`
+/// labels it for assistive technology.
 pub(crate) fn swap_dropdown(
     ui: &mut Ui,
     doc: &Document,
     cur: Option<NodeId>,
+    mixed: bool,
     preferred: &[NodeId],
     comps: &[(NodeId, String)],
     w: f32,
     name: &str,
 ) -> (egui::Response, Option<NodeId>) {
-    let label = cur.and_then(|c| doc.node(c)).map(|c| c.name.clone()).unwrap_or_else(|| tr("None").into());
+    let label = match cur.and_then(|c| doc.node(c)) {
+        Some(c) => c.name.clone(),
+        None if mixed => tr("Mixed").into(),
+        None => tr("None").into(),
+    };
     let resp = widgets::dropdown(ui, &label, w, Some(Icon::Instance));
     if !name.is_empty() {
         crate::a11y::combo(&resp, name, &label, crate::a11y::menu_open(&resp));
@@ -873,7 +1175,7 @@ fn component_menu<'a>(
     checked: impl Fn(NodeId) -> bool,
 ) -> Option<NodeId> {
     let opened = field.clicked();
-    craft_ui::combo::Menu::new(ui, field)
+    crate::combo_menu::Menu::new(ui, field)
         .height(COMP_MENU_HEIGHT)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .style(crate::right::menu_style)
@@ -968,8 +1270,12 @@ fn comp_rows(ui: &mut Ui, found: &CompSearch, checked: &impl Fn(NodeId) -> bool)
 
 fn prop_label(ui: &mut Ui, name: &str, icon: Icon) {
     let t = Tokens::get(ui.ctx());
-    let (r, _) = ui.allocate_exact_size(vec2(84.0, 20.0), Sense::hover());
+    let (r, resp) = ui.allocate_exact_size(vec2(84.0, 20.0), Sense::hover());
     icons::paint(ui.painter(), egui::Rect::from_min_size(egui::pos2(r.min.x, r.center().y - 6.0), vec2(12.0, 12.0)), icon, t.icon_secondary);
-    let g = ui.painter().layout(name.to_string(), crate::theme::regular(11.0), t.text_secondary, r.width() - 18.0);
+    let shown = widgets::elide(ui, name, r.width() - 18.0);
+    let g = ui.painter().layout_no_wrap(shown.clone(), crate::theme::regular(11.0), t.text_secondary);
     ui.painter().galley(egui::pos2(r.min.x + 18.0, r.center().y - g.size().y / 2.0), g, t.text_secondary);
+    if shown != name {
+        resp.on_hover_text(name);
+    }
 }

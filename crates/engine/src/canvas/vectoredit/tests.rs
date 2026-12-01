@@ -173,6 +173,46 @@ fn a_bend_click_curves_a_sharp_point_between_its_neighbours() {
     assert!(n.incident(v).iter().all(|(sg, st)| n.handle(*sg, *st) == Some((0.0, 0.0))));
 }
 
+/// #2166: with the Bend tool, or Cmd/Ctrl with Move, a press that wobbles a pixel or two before
+/// it lets go is a click: a sharp point curves between its neighbours as a still click does, and a
+/// segment stays as it is. Past the click slop the drag pulls the point's handles towards it.
+#[test]
+fn a_bend_click_that_wobbles_is_still_a_click() {
+    for cmd in [false, true] {
+        let mut s = Session::new();
+        let r = ex(&mut s, "vector.create", json!({"points": [[0, 0], [50, 30], [100, 0]], "closed": false}));
+        let id = crate::params::id_of(&r["id"]).unwrap();
+        ex(&mut s, "vector.edit.begin", json!({"id": id}));
+        if !cmd {
+            ex(&mut s, "vector.edit.tool", json!({"tool": "bend"}));
+        }
+        let v = vertex_at(&net(&s, id), 50.0, 30.0);
+        let gesture = |s: &mut Session, from: (f64, f64), to: (f64, f64)| {
+            for (kind, (x, y)) in [(PointerKind::Down, from), (PointerKind::Move, to), (PointerKind::Up, to)] {
+                let mut e = ev(kind, x, y);
+                e.cmd = cmd;
+                s.pointer(&e).unwrap();
+            }
+        };
+        let handles = |s: &Session| {
+            let n = net(s, id);
+            n.incident(v).iter().map(|(sg, st)| n.handle(*sg, *st).unwrap()).collect::<Vec<_>>()
+        };
+        // A segment pressed and wobbled is not bent.
+        let before = net(&s, id);
+        gesture(&mut s, (25.0, 15.0), (26.0, 16.0));
+        assert_eq!(net(&s, id).segments, before.segments, "cmd={cmd}: a wobble doesn't bend the segment");
+        // Pressed beside the point and wobbled: the click's curve, along the neighbours' line.
+        gesture(&mut s, (51.0, 30.0), (52.0, 31.0));
+        let hs = handles(&s);
+        assert!(hs.iter().all(|h| h.0.abs() > 1.0 && h.1.abs() < 1e-6), "cmd={cmd}: the automatic curve, not a handle drag: {hs:?}");
+        // Dragged down past the slop: the handles follow the pointer.
+        gesture(&mut s, (50.0, 30.0), (50.0, 60.0));
+        let hs = handles(&s);
+        assert!(hs.iter().all(|h| h.1.abs() > h.0.abs()), "cmd={cmd}: pulled towards the pointer: {hs:?}");
+    }
+}
+
 /// Between a handle's end and a point both within reach, the nearer on the page wins, also under a
 /// non-uniform scale (10× wide here), where local distances would pick the point.
 #[test]
@@ -188,7 +228,7 @@ fn a_handle_and_a_point_are_compared_on_the_page() {
         let mut seg = figcraft_doc::Segment::line(0, 1);
         seg.ta = (0.5, -0.9);
         n.segments.push(seg);
-        node.kind = figcraft_doc::NodeKind::Vector { network: n };
+        node.kind = figcraft_doc::NodeKind::Vector { network: n.into() };
         node.transform = figcraft_geom::Affine::scale_non_uniform(10.0, 1.0);
     }
     ex(&mut s, "vector.edit.begin", json!({"id": id}));
@@ -215,7 +255,7 @@ fn a_handle_on_another_point_is_still_the_handles() {
         let mut seg = figcraft_doc::Segment::line(0, 1);
         seg.ta = (10.0, 0.0);
         n.segments.push(seg);
-        node.kind = figcraft_doc::NodeKind::Vector { network: n };
+        node.kind = figcraft_doc::NodeKind::Vector { network: n.into() };
         node.transform = figcraft_geom::Affine::IDENTITY;
     }
     ex(&mut s, "vector.edit.begin", json!({"id": id}));
@@ -405,6 +445,24 @@ fn mirroring_position_and_join_commands() {
     // Outside edit mode, vector.join keeps its layer behaviour.
     ex(&mut s, "vector.edit.end", json!({}));
     assert!(s.execute("vector.join", &json!({"ids": [id]})).is_ok());
+}
+
+#[test]
+fn mirror_mode_on_sharp_points_is_one_undo_step() {
+    // #2110: a mirror mode turns sharp points smooth; the whole command undoes in one step.
+    let mut s = Session::new();
+    let r = ex(&mut s, "vector.create", json!({"points": [[-250, -174], [117, -174], [-67, 194]], "closed": false}));
+    let id = crate::params::id_of(&r["id"]).unwrap();
+    ex(&mut s, "vector.edit.begin", json!({"id": id}));
+    ex(&mut s, "vector.edit.select", json!({"vertices": [1]}));
+    ex(&mut s, "vector.edit.mirroring", json!({"mode": "angleAndLength"}));
+    let n = net(&s, id);
+    let (i, o) = (n.segments[0].tb, n.segments[1].ta);
+    assert!((o.0 - 86.24).abs() < 0.1 && (o.1 - 114.47).abs() < 0.1, "{o:?}");
+    assert!((i.0 + o.0).abs() < 1e-9 && (i.1 + o.1).abs() < 1e-9, "{i:?}");
+    s.undo().unwrap();
+    let n = net(&s, id);
+    assert!(n.segments.iter().all(|x| x.is_straight()), "one undo restores the sharp point");
 }
 
 #[test]
@@ -657,6 +715,27 @@ fn a_rounded_chamfer_made_other_ways_fills_along_its_arcs() {
     assert_eq!((n.vertices.len(), n.segments.len(), n.regions.len()), (5, 5, 1), "closed by the pen");
     ex(&mut s, "vector.edit.cornerRadius", json!({"radius": 43, "vertices": [0, 1, 2, 3, 4]}));
     fill_traces_stroke(&s, id, "drawn with the pen");
+}
+
+/// The reporter's sequence (#1951): a bridge drawn between the two new points while the corner is
+/// still there (both have two segments, so the region keeps its ring), then the corner deleted with
+/// Delete. The region's loop must close through the bridge, so the rounded fill traces the stroke.
+#[test]
+fn deleting_the_corner_behind_a_pen_bridge_closes_the_loop_through_the_bridge() {
+    let mut s = Session::new();
+    let id = rect(&mut s);
+    ex(&mut s, "vector.edit.addVertex", json!({"segment": 0, "t": 0.5}));
+    ex(&mut s, "vector.edit.addVertex", json!({"segment": 1, "t": 0.5}));
+    let n = net(&s, id);
+    let (top, right) = (vertex_at(&n, 50.0, 0.0), vertex_at(&n, 100.0, 50.0));
+    ex(&mut s, "vector.edit.connect", json!({"a": top, "b": right}));
+    let n = net(&s, id);
+    assert_eq!((n.segments.len(), n.regions[0].loops[0].len()), (7, 6), "bridged, the ring kept: {:?}", n.regions);
+    let corner = vertex_at(&n, 100.0, 0.0);
+    ex(&mut s, "vector.edit.select", json!({"vertices": [corner]}));
+    ex(&mut s, "vector.edit.delete", json!({}));
+    ex(&mut s, "vector.edit.cornerRadius", json!({"radius": 43, "vertices": [0, 1, 2, 3, 4]}));
+    fill_traces_stroke(&s, id, "bridged, then the corner deleted");
 }
 
 /// The rounded chamfered rectangle `id` (five points on the origin's 100×100 box, the top-right

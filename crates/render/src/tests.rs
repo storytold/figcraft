@@ -54,7 +54,7 @@ fn vector_regions_use_their_own_paints_and_empty_regions_do_not_erase() {
             Region { loops: vec![vec![0, 1, 2, 3]], winding: WindingRule::NonZero, fills: Some(vec![]), ..Default::default() },
         ],
     };
-    let id = d.create(page, NodeKind::Vector { network }, "V", 10.0, 10.0, 20.0, 10.0).unwrap();
+    let id = d.create(page, NodeKind::Vector { network: network.into() }, "V", 10.0, 10.0, 20.0, 10.0).unwrap();
     d.get_mut(id).unwrap().fills.clear();
     let pix = render_view(&d, page, &view(40, 30), &Options { background: Some(Color::WHITE), ..Default::default() }).unwrap();
     assert_eq!(px(&pix, 15, 15), [255, 0, 0, 255]);
@@ -106,7 +106,7 @@ fn region_paint_space_preserves_gradient_image_and_pattern_placement() {
             region.paint_space = Some(RegionPaintSpace { width: 60.0, height: 30.0, transform: frame });
         }
         let n = d.get_mut(id).unwrap();
-        n.kind = NodeKind::Vector { network };
+        n.kind = NodeKind::Vector { network: network.into() };
         n.transform = Affine::IDENTITY;
         n.width = 120.0;
         n.height = 100.0;
@@ -145,7 +145,7 @@ fn styled_vector_mask_unions_region_windings_and_excludes_unpainted_regions() {
         });
     }
     network.regions = regions;
-    let mask = d.create(group, NodeKind::Vector { network }, "Mask", 0.0, 0.0, 60.0, 20.0).unwrap();
+    let mask = d.create(group, NodeKind::Vector { network: network.into() }, "Mask", 0.0, 0.0, 60.0, 20.0).unwrap();
     {
         let n = d.get_mut(mask).unwrap();
         n.fills.clear();
@@ -182,7 +182,7 @@ fn inherited_paint_frames_keep_overlapping_regions_in_vector_masks() {
             paint_space: Some(figcraft_doc::RegionPaintSpace { width: 20.0, height: 20.0, transform: Affine::translate((x, 0.0)) }),
         });
     }
-    let mask = d.create(group, NodeKind::Vector { network }, "Mask", 0.0, 0.0, 30.0, 20.0).unwrap();
+    let mask = d.create(group, NodeKind::Vector { network: network.into() }, "Mask", 0.0, 0.0, 30.0, 20.0).unwrap();
     let n = d.get_mut(mask).unwrap();
     n.fills = vec![Paint::solid(Color::BLACK)];
     n.is_mask = true;
@@ -298,6 +298,30 @@ fn strokes_align() {
     let pix = render_view(&d, p, &view(100, 100), &Options::default()).unwrap();
     assert_eq!(px(&pix, 30, 12), [0, 0, 0, 255]);
     assert_eq!(px(&pix, 30, 8)[0], 0xF5);
+}
+
+#[test]
+fn cut_corners_clip_children_and_follow_individual_stroke_weights() {
+    use figcraft_geom::CornerStyle;
+    let mut d = figcraft_doc::Document::new("cut corners");
+    let p = d.first_page().unwrap();
+    let f = d.create(p, NodeKind::Frame, "Frame", 0.0, 0.0, 80.0, 80.0).unwrap();
+    let child = d.create(f, NodeKind::Rectangle, "Child", 0.0, 0.0, 80.0, 80.0).unwrap();
+    d.get_mut(child).unwrap().fills = vec![Paint::solid(Color::WHITE)];
+    for (style, inside) in [(CornerStyle::Chamfer, true), (CornerStyle::Concave, false)] {
+        let n = d.get_mut(f).unwrap();
+        n.clip = true;
+        n.corners.style = style;
+        n.corners.radii = [24.0; 4];
+        n.strokes = vec![Paint::solid(Color::BLACK)];
+        n.stroke.align = StrokeAlign::Inside;
+        n.stroke.sides = Some([4.0, 0.0, 0.0, 2.0]);
+        let pix = render_view(&d, p, &view(80, 80), &Options::default()).unwrap();
+        assert_eq!(px(&pix, 14, 14)[0] != 0xF5, inside);
+        assert_eq!(px(&pix, 40, 2), [0, 0, 0, 255]);
+        assert_eq!(px(&pix, 1, 40), [0, 0, 0, 255]);
+        assert_eq!(px(&pix, 40, 78), [255, 255, 255, 255]);
+    }
 }
 
 #[test]
@@ -432,7 +456,7 @@ fn text_renders_something() {
     let p = d.first_page().unwrap();
     let mut td = TextData::new("Hello");
     td.style.font_size = 32.0;
-    d.create(p, NodeKind::Text(td), "T", 0.0, 0.0, 200.0, 50.0).unwrap();
+    d.create(p, NodeKind::Text(td.into()), "T", 0.0, 0.0, 200.0, 50.0).unwrap();
     let pix = render_view(&d, p, &view(200, 60), &Options { background: Some(Color::WHITE), ..Default::default() }).unwrap();
     let dark = pix.data().as_chunks::<4>().0.iter().filter(|c| c[0] < 100).count();
     if figcraft_text::find_face("Inter", "Regular").is_some() {
@@ -455,7 +479,7 @@ fn colour_emoji_draw_their_pixels() {
     let mut td = TextData::new("\u{1F600}");
     (td.style.font_family, td.style.font_style) = (family.clone(), style.clone());
     td.style.font_size = 48.0;
-    d.create(p, NodeKind::Text(td), "T", 0.0, 0.0, 200.0, 64.0).unwrap();
+    d.create(p, NodeKind::Text(td.into()), "T", 0.0, 0.0, 200.0, 64.0).unwrap();
     let pix = render_view(&d, p, &view(100, 80), &Options { background: Some(Color::WHITE), ..Default::default() }).unwrap();
     // The emoji is the only thing in this document that paints saturated colour.
     let coloured = pix
@@ -583,5 +607,97 @@ fn rect_clip_frame_matches_same_rect_fill_on_fractional_edges() {
         for (px_x, px_y) in [(0, 0), (0, 5), (5, 0), (5, 5), (10, 5), (5, 10), (10, 10), (11, 11)] {
             assert_eq!(px(&a, px_x, px_y), px(&e, px_x, px_y), "frame {x},{y} {w}x{h} at ({px_x},{px_y})");
         }
+    }
+}
+
+#[test]
+fn jpeg_export_keeps_full_chroma() {
+    let mut pix = Pixmap::new(8, 8).unwrap();
+    pix.fill(tiny_skia::Color::from_rgba8(160, 64, 192, 255));
+    let jpeg = encode_export_with(&pix, ExportFormat::Jpg, ColorProfile::Srgb, 90).unwrap();
+
+    // SOF0 for the generated 8-bit, three-component baseline JPEG.
+    let header = [0xff, 0xc0, 0, 17, 8, 0, 8, 0, 8, 3];
+    let frame = jpeg.windows(19).find(|segment| segment.starts_with(&header)).expect("RGB JPEG frame");
+    assert_eq!([frame[11], frame[14], frame[17]], [0x11; 3], "JPEG component sampling factors");
+}
+
+#[test]
+fn export_output_and_icc_parity() {
+    use figcraft_color::ColorProfile;
+    use figcraft_doc::ExportFormat;
+    use image::ImageDecoder;
+
+    let has_png_chunk = |bytes: &[u8], kind: &[u8; 4], payload: &[u8]| {
+        bytes.windows(4).enumerate().any(|(i, w)| w == kind && bytes.get(i + 4..i + 4 + payload.len()) == Some(payload))
+    };
+
+    let mut pix = Pixmap::new(8, 8).unwrap();
+    // Premultiplied 50% alpha: `(100*255+64)/128 = 199`, `(50*255+64)/128 = 100`, `(25*255+64)/128 = 50`.
+    let straight = [199u8, 100, 50, 128];
+    let pm = tiny_skia::PremultipliedColorU8::from_rgba(100, 50, 25, 128).unwrap();
+    pix.pixels_mut().fill(pm);
+
+    // Untagged PNG and WebP preserve alpha and carry no ICC profile.
+    let raw_png = encode_png(&pix).unwrap();
+    assert!(image::codecs::png::PngDecoder::new(std::io::Cursor::new(&raw_png)).unwrap().icc_profile().unwrap().is_none());
+    assert_eq!(image::load_from_memory(&raw_png).unwrap().to_rgba8().get_pixel(4, 4).0, straight);
+
+    let raw_webp = encode_webp(&pix).unwrap();
+    assert!(image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(&raw_webp)).unwrap().icc_profile().unwrap().is_none());
+    assert_eq!(image::load_from_memory(&raw_webp).unwrap().to_rgba8().get_pixel(4, 4).0, straight);
+
+    // JPEG composites alpha over the given background and clamps quality to 1..=100.
+    let blue_bg = Color::from_hex("0000FF").unwrap();
+    let jpg_min = encode_jpeg(&pix, blue_bg, 0).unwrap();
+    assert_eq!(jpg_min, encode_jpeg(&pix, blue_bg, 1).unwrap());
+    let jpg_max = encode_jpeg(&pix, blue_bg, 200).unwrap();
+    assert_eq!(jpg_max, encode_jpeg(&pix, blue_bg, 100).unwrap());
+    let jpg_px = image::load_from_memory(&jpg_max).unwrap().to_rgb8().get_pixel(4, 4).0;
+    assert!(jpg_px[2] > 140 && jpg_px[0] > 80, "expected red+blue composite, got {jpg_px:?}");
+
+    for profile in ColorProfile::ALL {
+        let png = encode_export(&pix, ExportFormat::Png, profile).unwrap();
+        let png_icc = image::codecs::png::PngDecoder::new(std::io::Cursor::new(&png)).unwrap().icc_profile().unwrap();
+        if profile.is_srgb() {
+            assert_eq!(png_icc, None);
+            assert!(has_png_chunk(&png, b"sRGB", &[0]));
+            assert!(!has_png_chunk(&png, b"cICP", &[]));
+        } else {
+            assert_eq!(png_icc, Some(profile.icc()));
+            assert!(has_png_chunk(&png, b"cICP", &profile.cicp()));
+            assert!(!has_png_chunk(&png, b"sRGB", &[]));
+        }
+        assert_eq!(image::load_from_memory(&png).unwrap().to_rgba8().get_pixel(4, 4).0, straight);
+
+        let webp = encode_export(&pix, ExportFormat::Webp, profile).unwrap();
+        let webp_icc = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(&webp)).unwrap().icc_profile().unwrap();
+        assert_eq!(webp_icc, (!profile.is_srgb()).then(|| profile.icc()));
+        assert_eq!(image::load_from_memory(&webp).unwrap().to_rgba8().get_pixel(4, 4).0, straight);
+
+        let jpg = encode_export_with(&pix, ExportFormat::Jpg, profile, 90).unwrap();
+        let jpg_icc = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(&jpg)).unwrap().icc_profile().unwrap();
+        assert_eq!(jpg_icc, Some(profile.icc()));
+    }
+}
+
+#[test]
+fn export_display_p3_roundtrips_icc_through_decode() {
+    use figcraft_color::ColorProfile;
+    use figcraft_doc::ExportFormat;
+
+    // Saturated Display P3 red: `ColorProfile::Srgb` red [255, 0, 0] converted to Display P3 values.
+    let p3_red = ColorProfile::Srgb.conversion_to(ColorProfile::DisplayP3).apply(Color::new(1.0, 0.0, 0.0, 1.0)).to_rgba8();
+    let mut pix = Pixmap::new(8, 8).unwrap();
+    pix.fill(tiny_skia::Color::from_rgba8(p3_red[0], p3_red[1], p3_red[2], 255));
+
+    for format in [ExportFormat::Png, ExportFormat::Jpg, ExportFormat::Webp] {
+        let encoded = encode_export(&pix, format, ColorProfile::DisplayP3).unwrap();
+        let source = crate::image_profile::Source::of(&encoded);
+        assert!(source.name.as_deref().is_some_and(|n| n.contains("P3")), "{format:?}: {:?}", source.name);
+        let decoded = images::decode(&encoded).unwrap();
+        let px = decoded.pixel(4, 4).unwrap();
+        // Converting the Display P3 export back into sRGB restores sRGB red [255, 0, 0].
+        assert!(px.red() >= 250 && px.green() <= 5 && px.blue() <= 5, "{format:?}: {px:?}");
     }
 }

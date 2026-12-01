@@ -9,9 +9,12 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod board;
+mod board_code;
+mod board_mindmap;
 mod board_route;
 pub mod colors;
 pub mod comments;
+pub mod design_review;
 pub mod facilitation;
 pub mod geometry;
 pub mod handoff;
@@ -20,6 +23,8 @@ pub mod library;
 pub mod node;
 pub mod props;
 pub mod proto;
+mod section_tone;
+pub mod shared;
 pub mod styles;
 pub mod text;
 pub mod vector;
@@ -27,9 +32,12 @@ pub mod vector_faces;
 pub mod vector_regions;
 
 pub use board::*;
-pub use board_route::{END_GAP, MAX_RUNS, RouteEnd, attach_points, attached_sides, path_handles, reshaped, route_along, route_points};
+pub use board_code::*;
+pub use board_mindmap::{MIND_GAP_X, MIND_GAP_Y, MIND_MAX_DEPTH, MIND_MAX_NODES, MindBox, mind_layout, mind_layout_down};
+pub use board_route::{END_GAP, MAX_RUNS, RouteEnd, attach_points, attached_sides, path_handles, reshaped, route_along, route_around, route_points};
 pub use colors::*;
 pub use comments::*;
+pub use design_review::{DesignPreset, DesignReview, GRID_MAX, GRID_MIN, MAX_BRAND_COLORS, MAX_DISABLED, MAX_RADII};
 pub use facilitation::*;
 pub use figcraft_color as color;
 pub use figcraft_geom as geom;
@@ -37,6 +45,8 @@ pub use handoff::*;
 pub use library::*;
 pub use node::*;
 pub use props::*;
+pub use section_tone::{SECTION_COLORS, section_dark_tone};
+pub use shared::Shared;
 pub use styles::*;
 pub use text::*;
 pub use vector::*;
@@ -48,6 +58,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+/// A walk for [`Document::world_render_bounds_with`]: how many more nodes it may visit, and how it
+/// measures each.
+struct Walk<'a> {
+    left: std::cell::Cell<usize>,
+    own: &'a dyn Fn(&Node, Affine) -> Option<Rect>,
+    grow: &'a dyn Fn(&Node, Rect) -> Rect,
+}
+
 /// Deepest descendant [`Document::world_render_bounds`] follows: as deep as the renderer draws
 /// (`figcraft_render::MAX_EXPORT_DEPTH`), so a crafted chain can't overflow the stack (#1062).
 const MAX_RENDER_DEPTH: usize = 256;
@@ -56,6 +74,17 @@ const MAX_RENDER_DEPTH: usize = 256;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct NodeId(pub u64);
+
+impl NodeId {
+    /// What a layer's link starts with: `figcraft://node/<id>`.
+    pub const LINK_PREFIX: &str = "figcraft://node/";
+
+    /// The layer's link, as Copy link to selection copies it: an agent given it can pass it
+    /// wherever a layer id goes, and read it as a resource.
+    pub fn link(self) -> String {
+        format!("{}{}", Self::LINK_PREFIX, self.0)
+    }
+}
 
 impl std::fmt::Display for NodeId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -66,8 +95,9 @@ impl std::fmt::Display for NodeId {
 impl std::str::FromStr for NodeId {
     type Err = std::num::ParseIntError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        // Accept "12" and Figma-style "0:12".
+        // Accept "12", the "0:12" form other tools write and a layer's link ("figcraft://node/12").
         let t = s.trim();
+        let t = t.strip_prefix(Self::LINK_PREFIX).unwrap_or(t);
         let t = t.rsplit(':').next().unwrap_or(t);
         if t.starts_with('+') {
             // `u64::parse` accepts a leading '+'; ids are digits only.
@@ -229,6 +259,9 @@ pub struct Document {
     /// Image adjustment presets saved in this file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_presets: Vec<ImagePreset>,
+    /// The design system and rules this file's review follows (`design.configure`).
+    #[serde(default, skip_serializing_if = "DesignReview::is_default")]
+    pub design_review: DesignReview,
     /// Annotation categories (`None`: [`AnnotationCategory::defaults`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub annotation_categories: Option<Vec<AnnotationCategory>>,
@@ -285,6 +318,7 @@ impl Document {
             published: None,
             color_profile: ColorProfile::Srgb,
             image_presets: Vec::new(),
+            design_review: DesignReview::default(),
             annotation_categories: None,
             dev_snapshots: BTreeMap::new(),
             timer: None,
@@ -437,8 +471,13 @@ impl Document {
     /// Add a page at the end.
     pub fn add_page(&mut self, name: &str) -> NodeId {
         let id = self.alloc_id();
-        let node =
-            Node::new(id, NodeKind::Page { background: Color::DEFAULT_PAGE, flows: Vec::new(), prototype: Default::default() }, name, 0.0, 0.0);
+        let node = Node::new(
+            id,
+            NodeKind::Page { background: Color::DEFAULT_PAGE, flows: Vec::new(), prototype: Default::default(), opening: false },
+            name,
+            0.0,
+            0.0,
+        );
         self.nodes.insert(id, Arc::new(node));
         self.dirty.touch(id);
         self.pages.push(id);
@@ -767,37 +806,55 @@ impl Document {
     /// children only within their mask). A group, or an unclipped frame past its box, is what its
     /// children show grown by its effects, which apply to all of it.
     pub fn world_render_bounds(&self, id: NodeId) -> Option<Rect> {
-        // A tree visits each node once; a child list deserialized with repeats (a graph) is cut off
-        // after twice the document's node count rather than walked in full.
-        self.render_bounds_at(id, 0, &std::cell::Cell::new(self.nodes.len().saturating_mul(2).saturating_add(8)))
+        self.world_render_bounds_with(id, &|n, world| Some(n.own_paint_bounds(world)), &|n, kids| n.grow_by_effects(kids))
     }
 
-    fn render_bounds_at(&self, id: NodeId, depth: usize, left: &std::cell::Cell<usize>) -> Option<Rect> {
+    /// [`Document::world_render_bounds`] measured by the caller, for one that measures more
+    /// closely than [`Node::own_paint_bounds`] (an export measures the stroke itself and frames
+    /// shadows by their blur radius): `own` gives the page area a node paints itself under its
+    /// world transform (its children aside), `None` for one that doesn't count, and `grow` what a
+    /// group's or an unclipped frame's effects add round its children's area.
+    pub fn world_render_bounds_with(
+        &self,
+        id: NodeId,
+        own: &dyn Fn(&Node, Affine) -> Option<Rect>,
+        grow: &dyn Fn(&Node, Rect) -> Rect,
+    ) -> Option<Rect> {
+        // A tree visits each node once; a child list deserialized with repeats (a graph) is cut off
+        // after twice the document's node count rather than walked in full.
+        let left = std::cell::Cell::new(self.nodes.len().saturating_mul(2).saturating_add(8));
+        self.render_bounds_at(id, 0, &Walk { left, own, grow })
+    }
+
+    fn render_bounds_at(&self, id: NodeId, depth: usize, walk: &Walk) -> Option<Rect> {
         let n = self.node(id)?;
-        let own = n.own_paint_bounds(self.world_transform(id));
-        let visit = left.get();
-        left.set(visit.saturating_sub(1));
+        let own = (walk.own)(n, self.world_transform(id));
+        let visit = walk.left.get();
+        walk.left.set(visit.saturating_sub(1));
         if (n.clip && n.kind.is_frame_like() && !n.kind.bounds_follow_children()) || depth >= MAX_RENDER_DEPTH || visit == 0 {
-            return Some(own);
+            return own;
         }
-        Some(match (self.children_render_bounds(n, depth + 1, left), &n.kind) {
-            (Some(kids), NodeKind::Group) => n.grow_by_effects(kids),
+        match (self.children_render_bounds(n, depth + 1, walk), &n.kind) {
+            (Some(kids), NodeKind::Group) => Some((walk.grow)(n, kids)),
             // An unclipped frame's effects apply to its children too, past its box included.
-            (Some(kids), _) => own.union(n.grow_by_effects(kids)),
+            (Some(kids), _) => {
+                let kids = (walk.grow)(n, kids);
+                Some(own.map_or(kids, |o| o.union(kids)))
+            }
             (None, _) => own,
-        })
+        }
     }
 
     /// What `n`'s visible children show, together: each mask's run within the mask's bounds.
-    fn children_render_bounds(&self, n: &Node, depth: usize, left: &std::cell::Cell<usize>) -> Option<Rect> {
+    fn children_render_bounds(&self, n: &Node, depth: usize, walk: &Walk) -> Option<Rect> {
         let shown = |i: &NodeId| self.node(*i).is_some_and(|c| c.visible && !c.is_mask);
         let mut out: Option<Rect> = None;
         for run in self.paint_runs(n) {
             let ids = n.children.get(run).unwrap_or(&[]);
             let mask = ids.first().copied().filter(|m| self.node(*m).is_some_and(|c| c.is_mask && c.visible));
-            let r = ids.iter().filter(|i| shown(i)).filter_map(|i| self.render_bounds_at(*i, depth, left)).reduce(|a, b| a.union(b));
+            let r = ids.iter().filter(|i| shown(i)).filter_map(|i| self.render_bounds_at(*i, depth, walk)).reduce(|a, b| a.union(b));
             let r = match mask {
-                Some(m) => r.zip(self.render_bounds_at(m, depth, left)).map(|(a, b)| a.intersect(b)).filter(|x| x.width() > 0.0 && x.height() > 0.0),
+                Some(m) => r.zip(self.render_bounds_at(m, depth, walk)).map(|(a, b)| a.intersect(b)).filter(|x| x.width() > 0.0 && x.height() > 0.0),
                 None => r,
             };
             out = match (out, r) {
@@ -947,7 +1004,14 @@ impl Document {
                     pt.source = m.0;
                 }
             }
-            if let NodeKind::Vector { network } = &mut c.kind {
+            if let NodeKind::Vector { network } = &mut c.kind
+                && network
+                    .regions
+                    .iter()
+                    .filter_map(|r| r.fills.as_deref())
+                    .flatten()
+                    .any(|p| matches!(&p.kind, figcraft_color::PaintKind::Pattern(pt) if map.contains_key(&NodeId(pt.source))))
+            {
                 for p in network.regions.iter_mut().filter_map(|r| r.fills.as_mut()).flatten() {
                     if let figcraft_color::PaintKind::Pattern(pt) = &mut p.kind
                         && let Some(m) = map.get(&NodeId(pt.source))
@@ -1227,17 +1291,11 @@ impl Document {
     }
 
     /// Text layers linked to a text style whose chars carry no link (files from before per-char
-    /// links, importers that link layers): the chars showing the style link to it, and the layer
-    /// stays linked only if they all do.
+    /// links, importers that link layers): every char links to it, what it sets unlike the style
+    /// kept as a local change; a layer whose style is gone unlinks.
     pub fn link_layer_text_styles(&mut self) {
-        let defs: BTreeMap<String, TextStyle> = self
-            .styles
-            .iter()
-            .filter_map(|s| match &s.kind {
-                StyleKind::Text { style, .. } => Some((s.id.clone(), style.clone())),
-                _ => None,
-            })
-            .collect();
+        let texts: std::collections::BTreeSet<String> =
+            self.styles.iter().filter(|s| matches!(s.kind, StyleKind::Text { .. })).map(|s| s.id.clone()).collect();
         let legacy = |n: &Node| match &n.kind {
             NodeKind::Text(t) => n.styles.text.is_some() && t.spans().iter().all(|(_, _, s)| s.style_id.is_none()),
             _ => false,
@@ -1248,12 +1306,8 @@ impl Document {
             let n = Arc::make_mut(n);
             let sid = n.styles.text.clone().unwrap_or_default();
             if let NodeKind::Text(t) = &mut n.kind {
-                if let Some(def) = defs.get(&sid) {
-                    t.each_style(|s| {
-                        if s.shows_text_style(def) {
-                            s.style_id = Some(sid.clone());
-                        }
-                    });
+                if texts.contains(&sid) {
+                    t.each_style(|s| s.style_id = Some(sid.clone()));
                 }
                 n.styles.text = t.text_style_link().flatten().map(str::to_string);
             }
@@ -1314,6 +1368,14 @@ fn remap_action(a: &mut proto::Action, map: &BTreeMap<NodeId, NodeId>) {
 #[cfg(test)]
 mod blur_tests;
 #[cfg(test)]
+mod board_code_tests;
+#[cfg(test)]
+mod board_mindmap_down_tests;
+#[cfg(test)]
+mod board_mindmap_tests;
+#[cfg(test)]
+mod board_route_around_tests;
+#[cfg(test)]
 mod board_route_tests;
 #[cfg(test)]
 mod board_shape_tests;
@@ -1344,7 +1406,15 @@ mod proto_expr_tests;
 #[cfg(test)]
 mod proto_overlay_anchor_tests;
 #[cfg(test)]
+mod section_tone_tests;
+#[cfg(test)]
+mod shared_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod text_style_follow_tests;
+#[cfg(test)]
+mod vector_radius_tests;
 #[cfg(test)]
 mod vector_regions_tests;
 #[cfg(test)]

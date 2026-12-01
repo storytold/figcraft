@@ -12,11 +12,29 @@ use kurbo::ParamCurve;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 pub mod measure;
+mod simplify;
 mod transform;
+pub use simplify::simplify_path;
 pub use transform::*;
 
 /// Corner radii in clockwise order from the top-left: `[tl, tr, br, bl]`.
 pub type Radii = [f64; 4];
+
+/// How the outline joins two sides at a rectangle's corners.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CornerStyle {
+    #[default]
+    Round,
+    Chamfer,
+    Concave,
+}
+
+impl CornerStyle {
+    pub fn is_round(&self) -> bool {
+        *self == Self::Round
+    }
+}
 
 /// The largest magnitude a shape builder takes for a size, radius or angle. kurbo subdivides an
 /// arc in proportion to the sixth root of its radius, so an uncapped radius means an unbounded
@@ -61,7 +79,15 @@ fn number_past(d: &str, max: f64) -> bool {
         big
     }
     let (mut cur, mut dot, mut exp) = (String::new(), false, false);
+    // Whether the command is an arc, and how many numbers it has had: the 4th and 5th of each
+    // seven are flags, single `0`/`1` characters that may run into the next number unseparated.
+    let (mut arc, mut idx) = (false, 0usize);
     for c in d.chars() {
+        if cur.is_empty() && arc && matches!(idx % 7, 3 | 4) && matches!(c, '0' | '1') {
+            idx += 1;
+            (dot, exp) = (false, false);
+            continue;
+        }
         let continues = match c {
             '0'..='9' => true,
             '.' => !dot && !exp,
@@ -75,8 +101,12 @@ fn number_past(d: &str, max: f64) -> bool {
             cur.push(c);
             continue;
         }
+        idx += cur.chars().any(|c| c.is_ascii_digit()) as usize;
         if big(&mut cur, max) {
             return true;
+        }
+        if c.is_ascii_alphabetic() {
+            (arc, idx) = (matches!(c, 'A' | 'a'), 0);
         }
         (dot, exp) = (c == '.', false);
         if matches!(c, '+' | '-' | '.') {
@@ -96,13 +126,18 @@ fn finite(v: f64) -> f64 {
 /// Radii are clamped so adjacent corners never overlap; when smoothing doesn't fit, it is reduced
 /// first, then the radius.
 pub fn rounded_rect(width: f64, height: f64, radii: Radii, smoothing: f64) -> BezPath {
+    styled_rect(width, height, radii, smoothing, CornerStyle::Round)
+}
+
+/// A rectangle with editable corner cuts. Smoothing applies to round corners.
+pub fn styled_rect(width: f64, height: f64, radii: Radii, smoothing: f64, style: CornerStyle) -> BezPath {
     let w = bounded(width).max(0.0);
     let h = bounded(height).max(0.0);
     let mut path = BezPath::new();
     if w <= 0.0 && h <= 0.0 {
         return path;
     }
-    let s = bounded(smoothing).clamp(0.0, 1.0);
+    let s = if style.is_round() { bounded(smoothing).clamp(0.0, 1.0) } else { 0.0 };
     let max_r = w.min(h) / 2.0;
     let radii = radii.map(|r| bounded(r).clamp(0.0, max_r));
     if radii.iter().all(|r| *r <= 0.0) {
@@ -124,8 +159,22 @@ pub fn rounded_rect(width: f64, height: f64, radii: Radii, smoothing: f64) -> Be
     // Start on the top edge just after the top-left corner.
     path.move_to((first.p, 0.0));
     for (c, din, dout, r) in corners {
-        let prof = corner_profile(r, s, max_r);
-        append_corner(&mut path, c, din, dout, &prof);
+        if style.is_round() {
+            append_corner(&mut path, c, din, dout, &corner_profile(r, s, max_r));
+        } else if r == 0.0 {
+            path.line_to(c);
+        } else {
+            let from = c - din * r;
+            let to = c + dout * r;
+            path.line_to(from);
+            if style == CornerStyle::Chamfer {
+                path.line_to(to);
+            } else {
+                // An inward quarter circle centred on the original corner.
+                let handle = 0.552_284_749_830_793_6 * r;
+                path.curve_to(from + dout * handle, to - din * handle, to);
+            }
+        }
     }
     path.close_path();
     path
@@ -472,15 +521,29 @@ pub fn ellipse(width: f64, height: f64, start: f64, sweep: f64, inner: f64) -> B
     let mut path = BezPath::new();
     // A whole turn as an arc with these radii: kurbo's `Ellipse` recovers its radii from an
     // affine map, which overflows to infinity for radii near f64's limit (and infinite cubics).
-    let whole = |rx: f64, ry: f64| kurbo::Arc::new(c, (rx, ry), 0.0, TAU, 0.0);
+    // Four cubics through the right, bottom, left and top extremes (clockwise from 3 o'clock),
+    // the same four anchors an ellipse has when edited as a vector; an arc subdivided by
+    // tolerance would give five or six.
+    let whole = |rx: f64, ry: f64| {
+        const K: f64 = 0.552_284_749_830_793_4;
+        let (kx, ky) = (rx * K, ry * K);
+        let mut p = BezPath::new();
+        p.move_to(c + Vec2::new(rx, 0.0));
+        p.curve_to(c + Vec2::new(rx, ky), c + Vec2::new(kx, ry), c + Vec2::new(0.0, ry));
+        p.curve_to(c + Vec2::new(-kx, ry), c + Vec2::new(-rx, ky), c + Vec2::new(-rx, 0.0));
+        p.curve_to(c + Vec2::new(-rx, -ky), c + Vec2::new(-kx, -ry), c + Vec2::new(0.0, -ry));
+        p.curve_to(c + Vec2::new(kx, -ry), c + Vec2::new(rx, -ky), c + Vec2::new(rx, 0.0));
+        p.close_path();
+        p
+    };
     if full && inner <= 0.0 {
-        return whole(rx, ry).to_path(tol);
+        return whole(rx, ry);
     }
     if full {
         // A ring: outer clockwise, inner counter-clockwise.
-        path.extend(whole(rx, ry).path_elements(tol));
-        let inner_path = whole(rx * inner, ry * inner).to_path(tol);
-        path.extend(inner_path.reverse_subpaths());
+        path.extend(whole(rx, ry).elements().iter().copied());
+        let inner_path = whole(rx * inner, ry * inner);
+        path.extend(inner_path.reverse_subpaths().elements().iter().copied());
         return path;
     }
     let outer = kurbo::Arc::new(c, (rx, ry), start, sweep, 0.0);

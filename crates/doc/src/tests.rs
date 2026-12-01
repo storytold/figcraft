@@ -137,7 +137,7 @@ fn region_paints_participate_in_colors_images_and_pattern_remapping() {
         figcraft_color::Paint::image("region-image", figcraft_color::ImageScaleMode::Fill),
         figcraft_color::Paint::pattern(source.0),
     ]);
-    let vector = d.create(group, NodeKind::Vector { network }, "Vector", 0.0, 0.0, 20.0, 20.0).unwrap();
+    let vector = d.create(group, NodeKind::Vector { network: network.into() }, "Vector", 0.0, 0.0, 20.0, 20.0).unwrap();
     assert!(used_images(&d).contains("region-image"));
     let dup = d.duplicate_into(group, p, None).unwrap();
     let copied_children = d.node(dup).unwrap().children.clone();
@@ -306,12 +306,26 @@ fn collections_and_modes_resolve_stored_ids_never_by_name() {
 }
 
 #[test]
+fn corner_style_roundtrips_and_old_radii_default_to_round() {
+    use figcraft_geom::CornerStyle;
+    let legacy = serde_json::json!({"radii": [2.0, 4.0, 6.0, 8.0], "smoothing": 0.4});
+    let mut corners: crate::Corners = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(corners.style, CornerStyle::Round);
+    assert_eq!(serde_json::to_value(corners).unwrap(), legacy);
+    for style in [CornerStyle::Chamfer, CornerStyle::Concave] {
+        corners.style = style;
+        let saved = serde_json::to_value(corners).unwrap();
+        assert_eq!(serde_json::from_value::<crate::Corners>(saved).unwrap(), corners);
+    }
+}
+
+#[test]
 fn serde_roundtrip_and_repair() {
     let mut d = Document::new("x");
     let p = page(&d);
     let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 100.0, 100.0).unwrap();
     d.get_mut(f).unwrap().layout = Some(AutoLayout::default());
-    d.create(f, NodeKind::Text(TextData::new("Hi")), "Hi", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.create(f, NodeKind::Text(TextData::new("Hi").into()), "Hi", 0.0, 0.0, 10.0, 10.0).unwrap();
     d.create(f, NodeKind::Star { count: 5, inner_ratio: 0.4 }, "S", 0.0, 0.0, 10.0, 10.0).unwrap();
     let j = serde_json::to_string(&d).unwrap();
     let back: Document = serde_json::from_str(&j).unwrap();
@@ -394,6 +408,7 @@ fn auto_layout_loads_files_without_grid_tracks() {
 fn node_id_parse() {
     assert_eq!("12".parse::<NodeId>().unwrap(), NodeId(12));
     assert_eq!("0:12".parse::<NodeId>().unwrap(), NodeId(12));
+    assert_eq!(NodeId(12).link().parse::<NodeId>().unwrap(), NodeId(12));
     assert!("x".parse::<NodeId>().is_err());
 }
 
@@ -462,7 +477,7 @@ fn text_style_updates_merge_equal_runs() {
     t.link_text_style(2, 4, &def, "S");
     t.restyle(2, 4, |s| s.font_size = 24.0);
     assert_eq!(t.runs.len(), 2);
-    t.update_text_style("S", &TextStyle { font_size: 24.0, ..def.clone() });
+    t.update_text_style("S", Some(&def), &TextStyle { font_size: 24.0, ..def.clone() });
     let spans = t.spans();
     assert_eq!(spans.len(), 1);
     assert_eq!((spans[0].0, spans[0].1), (0, 4));
@@ -576,12 +591,12 @@ fn hit_test_even_odd_vector_hole_misses() {
     };
     let mut d = Document::new("x");
     let p = page(&d);
-    let eo = d.create(p, NodeKind::Vector { network: ring(WindingRule::EvenOdd) }, "V", 0.0, 0.0, 200.0, 200.0).unwrap();
+    let eo = d.create(p, NodeKind::Vector { network: ring(WindingRule::EvenOdd).into() }, "V", 0.0, 0.0, 200.0, 200.0).unwrap();
     assert_eq!(d.hit_test(p, Point::new(20.0, 100.0), 0.0, None), Some(eo));
     assert_eq!(d.hit_test(p, Point::new(100.0, 100.0), 0.0, None), None, "the hole is not filled");
     let mut d = Document::new("x");
     let p = page(&d);
-    let nz = d.create(p, NodeKind::Vector { network: ring(WindingRule::NonZero) }, "V", 0.0, 0.0, 200.0, 200.0).unwrap();
+    let nz = d.create(p, NodeKind::Vector { network: ring(WindingRule::NonZero).into() }, "V", 0.0, 0.0, 200.0, 200.0).unwrap();
     assert_eq!(d.hit_test(p, Point::new(100.0, 100.0), 0.0, None), Some(nz));
 }
 
@@ -832,7 +847,7 @@ fn clicks_on_a_smoothed_vector_corner_follow_the_drawn_fill() {
     let smoothed = net.rounded_smoothed(1.0).unwrap();
     let mut d = Document::new("x");
     let p = page(&d);
-    let v = d.create(p, NodeKind::Vector { network: net.clone() }, "V", 0.0, 0.0, 1000.0, 1000.0).unwrap();
+    let v = d.create(p, NodeKind::Vector { network: net.clone().into() }, "V", 0.0, 0.0, 1000.0, 1000.0).unwrap();
     let n = d.node_mut(v).unwrap();
     n.corners.smoothing = 1.0;
     n.strokes.clear();
@@ -900,6 +915,46 @@ fn a_chamfered_rectangles_rounded_fill_is_cut_at_every_point() {
             }
         }
     }
+}
+
+/// The reporter's network (#1951): a corner cut off by a segment drawn before the corner point was
+/// deleted, so the region's loop is the open chain of the other four segments and the cutting
+/// segment, joining the chain's two ends, is in no loop. Rounded, the fill and the region trace
+/// the stroke's outline, cut by an arc at the chain's ends as at every other point.
+#[test]
+fn a_rounded_loop_left_open_where_a_segment_joins_its_ends_follows_that_segment() {
+    open_loop_follows_the_segment_joining_its_ends([(0, 3), (1, 2), (2, 0), (4, 1), (3, 4)], vec![3, 1, 2, 0]);
+}
+
+/// The same network with the joining segment listed first, and with the loop walked the other way.
+#[test]
+fn an_open_loop_follows_the_segment_joining_its_ends_listed_first_or_walked_backwards() {
+    open_loop_follows_the_segment_joining_its_ends([(3, 4), (0, 3), (1, 2), (2, 0), (4, 1)], vec![4, 2, 3, 1]);
+    open_loop_follows_the_segment_joining_its_ends([(0, 3), (1, 2), (2, 0), (4, 1), (3, 4)], vec![0, 2, 1, 3]);
+}
+
+fn open_loop_follows_the_segment_joining_its_ends(segments: [(usize, usize); 5], open_loop: Vec<usize>) {
+    use figcraft_geom::BezPath;
+    use figcraft_geom::kurbo::{ParamCurveArclen, ParamCurveNearest};
+    let corners = [Point::new(0.0, 0.0), Point::new(525.0, 525.0), Point::new(0.0, 525.0), Point::new(333.0, 0.0), Point::new(525.0, 183.0)];
+    let mut net = VectorNetwork::from_points(&corners, false);
+    net.segments = segments.iter().map(|&(a, b)| Segment::line(a, b)).collect();
+    net.regions.push(Region { loops: vec![open_loop], winding: WindingRule::NonZero, fills: None, paint_space: None });
+    for v in &mut net.vertices {
+        v.radius = 125.0;
+    }
+    let keeps_off = |path: &BezPath, p: Point| path.segments().map(|s| s.nearest(p, 1e-9).distance_sq.sqrt()).fold(f64::INFINITY, f64::min);
+    let length = |path: &BezPath| path.segments().map(|s| s.arclen(1e-9)).sum::<f64>();
+    let stroke = net.stroke_path();
+    let fill = net.fill_path();
+    let region = net.rounded().unwrap().region_path(0).unwrap();
+    for (i, p) in corners.iter().enumerate() {
+        assert!(keeps_off(&stroke, *p) > 2.0, "the stroke is cut at point {i}");
+        assert!(keeps_off(&fill, *p) > 2.0, "the fill runs into point {i} ({:.2} from it)", keeps_off(&fill, *p));
+        assert!(keeps_off(&region, *p) > 2.0, "the region runs into point {i} ({:.2} from it)", keeps_off(&region, *p));
+    }
+    assert!((length(&fill) - length(&stroke)).abs() < 1e-6, "fill {} and stroke {} trace the same outline", length(&fill), length(&stroke));
+    assert!((length(&region) - length(&stroke)).abs() < 1e-6, "region {} and stroke {} trace the same outline", length(&region), length(&stroke));
 }
 
 #[test]

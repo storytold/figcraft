@@ -20,15 +20,25 @@
 #[cfg(all(target_os = "windows", target_env = "gnu", not(windows_slim_errors)))]
 compile_error!("Windows GNU builds must set windows_slim_errors to keep UI Automation responsive");
 
+mod agents;
 #[cfg(target_os = "macos")]
 mod apple_events;
 mod args;
+// The build script includes the same file for the icon and version it embeds.
+#[cfg(test)]
+mod build_channel;
+mod build_flavor;
 mod control_server;
 mod gamepad;
 mod graphics;
+mod launch_profile;
+mod nightly_session;
+mod process_identity;
+mod profile_root;
 mod recovery;
 mod services;
 mod startup;
+mod window_frame;
 
 #[cfg(all(test, target_os = "macos"))]
 mod apple_events_tests;
@@ -63,9 +73,26 @@ struct App {
     title: String,
     /// Shared with the services, which write the copies after a panic.
     recovery: recovery::Shared,
+    /// Keeps the custom title bar's undecorated windows borderless (Windows, #1343).
+    window_frame: window_frame::WindowFrame,
     /// Documents and quit requests from Finder, the Dock and Open With.
     #[cfg(target_os = "macos")]
     apple_events: fmv_macos_events::Inbox,
+    /// Native macOS menu bar (app menu with guarded Quit + Window menu for macOS tiling).
+    #[cfg(target_os = "macos")]
+    native_menu: Option<craft_menu::NativeMenu>,
+    /// The Nightly session record this window owns: finished on the controlled exit, where macOS
+    /// ends the process and `run_native` never returns.
+    nightly: crate::nightly_session::Shared,
+    /// Set once this window drew the interrupted-session notice in a frame.
+    nightly_notice: Arc<std::sync::atomic::AtomicBool>,
+    /// The interrupted-session notice is queued but no frame has drawn it yet. Until one does, the
+    /// earlier session's record stays for the next start to report (a renderer failure before the
+    /// first frame must not acknowledge it).
+    nightly_notice_pending: bool,
+    /// The ArtCraft Launcher's agents switch and the listener it turns on and off (#2740); `None`
+    /// in a Nightly, which never opens the control channel, or with no settings folder.
+    agents: Option<agents::Agents>,
 }
 
 impl eframe::App for App {
@@ -80,15 +107,27 @@ impl eframe::App for App {
             }
         }
         let title = with_app(|fig| {
+            if let Some(agents) = self.agents.as_mut() {
+                let (queue, slot, events) = (&self.queue, &self.ctx_slot, &fig.session.events);
+                agents.tick(&mut |listener, token, roots| {
+                    control_server::serve_listener(listener, token, roots, queue.clone(), slot.clone(), events.clone())
+                });
+            }
             control_server::drain_queue(&self.queue, &mut fig.control_queue);
+            #[cfg(target_os = "macos")]
+            if let Some(menu) = self.native_menu.as_mut() {
+                let modal = ctx.memory(|m| m.top_modal_layer().is_some());
+                menu.set_gate(craft_menu::Gate::default().modal(modal));
+                let _ = menu.sync_with(&(), macos_menu_layout);
+                for cmd in menu.take_clicks(ctx) {
+                    figcraft_ui_egui::windows::guard(fig, ctx, |fig| figcraft_ui_egui::menus::invoke(fig, &cmd.id));
+                }
+            }
             // Phase-safe background work: control queues, autosave/recovery deadlines, live polling.
             // It runs on logic-only callbacks too, so it never reads UI input.
             figcraft_ui_egui::windows::guard(fig, ctx, |fig| fig.background_tick(ctx));
             #[cfg(target_os = "macos")]
             apple_events::poll(&self.apple_events, fig, ctx);
-            // Closing the window asks about unsaved changes (and keeps the app running while other
-            // windows are open).
-            figcraft_ui_egui::windows::on_close_request(fig, ctx);
             fig.title()
         });
         // Window title follows the document.
@@ -108,22 +147,47 @@ impl eframe::App for App {
         {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
         }
+        // Last: closing the main window asks about unsaved changes (and keeps the app running
+        // while other windows are open), through the runtime's close path.
+        with_app(|fig| fig.close_path(ctx));
     }
 
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // winit gives an undecorated window its caption back when it changes the window's flags
+        // (maximize, restore, ...): take it off again before the frame is laid out (#1343).
+        self.window_frame.run();
+        #[cfg(target_os = "macos")]
+        if let Some(menu) = self.native_menu.as_mut() {
+            // Key equivalents go back to egui as key presses; clicks wait for `take_clicks` in
+            // `logic`, after `set_gate`.
+            menu.poll(ctx);
+        }
         // Pointer and key events sent over the control channel (`ui.input`), for the window
         // about to draw.
-        if let Some(events) = with_app(|fig| figcraft_ui_egui::windows::take_input(fig, raw_input.viewport_id)) {
+        if let Some(events) = with_app(|fig| {
+            fig.before_input(ctx);
+            figcraft_ui_egui::windows::take_input(fig, raw_input.viewport_id)
+        }) {
             raw_input.events.extend(events);
         }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        figcraft_ui_egui::framework::before_ui(&ctx, &*frame);
         services::parented(frame, || with_app(|fig| figcraft_ui_egui::windows::guard(fig, &ctx, |fig| fig.ui(ui))));
+        // This frame drew the queued interrupted-session notice: the interruption is now reported.
+        if self.nightly_notice_pending {
+            self.nightly_notice_pending = false;
+            self.nightly_notice.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     fn on_exit(&mut self) {
+        // Agents can't reach a closing app: its connection file goes first.
+        if let Some(agents) = self.agents.as_mut() {
+            agents.stop();
+        }
         // With the app out of reach (busy), its recovery copies stay for the next start.
         let copies = recovery::lock(&self.recovery).take();
         with_app(|fig| {
@@ -132,6 +196,10 @@ impl eframe::App for App {
             // thread-local, and the process can end without dropping it.
             fig.start_pending_update();
         });
+        // The controlled exit: on macOS this is the only path that runs (Cmd+Q ends the process
+        // inside AppKit after `on_exit`), so the Nightly session record is finished here. The
+        // call after `run_native` is the no-op fallback for a start that created no window.
+        crate::nightly_session::finish_once(&self.nightly, self.nightly_notice.load(std::sync::atomic::Ordering::Relaxed));
         // Everything is kept: end before the windows' teardown, where AppKit's Touch Bar support
         // throws on the content view AccessKit restores (craft-libs#3, #781).
         #[cfg(target_os = "macos")]
@@ -139,15 +207,154 @@ impl eframe::App for App {
     }
 }
 
+/// The Windows taskbar identity of the Nightly: distinct from stable's, so both can be open.
+const NIGHTLY_WINDOW_ID: &str = "ai.storyteller.figcraft.nightly-v1";
+
+/// The window and Wayland/X11 app id: the Nightly's own, so its window is not the stable app's.
+fn window_app_id() -> &'static str {
+    if launch_profile::current().is_nightly() { NIGHTLY_WINDOW_ID } else { "ai.storyteller.figcraft" }
+}
+
+/// Whether a desktop session can show a dialog (a headless run has no one to ask).
+fn desktop_session() -> bool {
+    cfg!(windows)
+        || cfg!(target_os = "macos")
+        || (cfg!(target_os = "linux") && ["DISPLAY", "WAYLAND_DISPLAY"].into_iter().any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty())))
+}
+
+fn initialize_nightly_identity() -> Result<(), String> {
+    process_identity::initialize(build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1, NIGHTLY_WINDOW_ID)
+}
+
+/// Whether a refusal may also open a native message box. Standard error always carries the reason;
+/// this only adds a box where one renders without the app's event loop. Never on macOS: rfd's alert
+/// there needs the AppKit run loop this start has not reached, so a refused nightly launch hung in
+/// an invisible modal instead of exiting (GridCraft Mac smoke, 2026-11-26).
+fn refusal_dialog(flavor: build_flavor::BuildFlavor, desktop_session: bool, macos: bool) -> bool {
+    build_flavor::needs_native_error(flavor, desktop_session) && !macos
+}
+
+/// Say why a launch profile was refused: in a dialog for a Nightly started from a Windows or
+/// X11/Wayland desktop (its release build has no console), and on standard error in every case (macOS
+/// included: a modal there before the event loop never appears). Always exits 2.
+fn report_launch_profile_error(error: &str) -> ! {
+    eprintln!("FigCraft launch profile: {error}");
+    if refusal_dialog(build_flavor::COMPILED, desktop_session(), cfg!(target_os = "macos")) {
+        if let Err(error) = initialize_nightly_identity() {
+            eprintln!("FigCraft launch profile: {error}");
+        } else {
+            let _ = rfd::MessageDialog::new()
+                .set_title("FigCraft Nightly")
+                .set_description(error)
+                .set_level(rfd::MessageLevel::Error)
+                .set_buttons(rfd::MessageButtons::Ok)
+                .show();
+        }
+    }
+    std::process::exit(2)
+}
+
+/// Whether `argv` begins with explicit `--launch-profile`/`--profile-root` flags followed
+/// immediately by `--` (which `craft-nightly` strips from `passthrough_args`).
+fn has_launcher_delimiter(argv: &[std::ffi::OsString]) -> bool {
+    let mut i = 0;
+    let mut saw_flag = false;
+    while let Some(arg) = argv.get(i).and_then(|a| a.to_str()) {
+        if arg == craft_nightly::LAUNCH_PROFILE_FLAG || arg == craft_nightly::PROFILE_ROOT_FLAG {
+            saw_flag = true;
+            i += 2;
+        } else if arg.starts_with("--launch-profile=") || arg.starts_with("--profile-root=") {
+            saw_flag = true;
+            i += 1;
+        } else {
+            return saw_flag && arg == "--";
+        }
+    }
+    false
+}
+
+/// Select the immutable launch profile before any startup service or side effect, and answer the
+/// version query first: `None` means the query did (there is nothing left to start).
+///
+/// Stable keeps its arguments and its directory policy untouched; a Nightly build self-isolates
+/// into `craft_nightly::canonical_profile_root("figcraft")` on direct launch or uses the
+/// Launcher's `--launch-profile nightly-v1 --profile-root <dir>` override.
+fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
+    let argv: Vec<_> = std::env::args_os().skip(1).collect();
+    let nightly_build = build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1;
+    // A bare version query must not resolve HOME or LOCALAPPDATA.
+    if nightly_build && matches!(argv.as_slice(), [arg] if arg == "--version" || arg == "-V") {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), "FigCraft {}", build_flavor::version(build_flavor::COMPILED, env!("FIGCRAFT_BUILT_VERSION")));
+        return None;
+    }
+    let launcher_delimited = nightly_build && has_launcher_delimiter(&argv);
+    let early = launch_profile::prepare(build_flavor::COMPILED, argv).unwrap_or_else(|error| report_launch_profile_error(&error.to_string()));
+    if nightly_build && early.is_version_query() {
+        // Before root validation, logging, the update helper, fonts or any window: a runner reads
+        // this line and the process ends. Nothing else may be printed here.
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), "FigCraft {}", build_flavor::version(build_flavor::COMPILED, env!("FIGCRAFT_BUILT_VERSION")));
+        return None;
+    }
+    if let Err(error) = initialize_nightly_identity() {
+        report_launch_profile_error(&error);
+    }
+    if let Some(root) = launch_profile::current().root() {
+        // Everything that names or finds the app now names the Nightly, from the first frame on.
+        figcraft_ui_egui::channel::install_nightly(env!("FIGCRAFT_BUILT_VERSION"), option_env!("FIGCRAFT_BUILD_SHA"));
+        // The suite's font store is shared with the stable app: the Nightly installs and reads its
+        // fonts inside its own profile instead.
+        figcraft_engine::fonts::download::use_store_dir(root.join("Fonts"));
+    }
+    let args = if launcher_delimited {
+        std::iter::once(std::ffi::OsString::from("--")).chain(early.passthrough_args).collect()
+    } else {
+        early.passthrough_args
+    };
+    Some(args)
+}
+
+fn open_startup_files(app: &mut FigApp, files: &[String]) {
+    for path in files {
+        app.run_user("file.open", json!({"path": path}));
+    }
+}
+
 fn main() -> eframe::Result {
-    // Windows: the update helper is a copy of this program started with `--finish-update`.
+    // The launch profile comes before the logger, the update helper, fonts and saved state.
+    let Some(arguments) = prepare_launch() else { return Ok(()) };
+    let nightly = launch_profile::current().is_nightly();
+    // Windows: the update helper is a copy of this program started with `--finish-update`. The
+    // Nightly has none: the Launcher owns its version.
     #[cfg(windows)]
-    if let Some(result) = craft_update::self_update::finish(&figcraft_ui_egui::UPDATE_APP, &std::env::args_os().skip(1).collect::<Vec<_>>()) {
+    if !nightly
+        && let Some(result) = craft_update::self_update::finish(&figcraft_ui_egui::UPDATE_APP, &std::env::args_os().skip(1).collect::<Vec<_>>())
+    {
         std::process::exit(i32::from(result.is_err()));
     }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--version" || a == "-V") {
+    let args: Vec<String> = if nightly {
+        // The launcher hands these over after `--`, which `parse` takes as file names verbatim (that
+        // is what keeps a file called `--screenshot` a file). "Open with" and a drop onto the
+        // launcher pass `file://` URLs (`%U`), so decode those here as a plain argument would be;
+        // every other name stays exactly as given.
+        arguments
+            .iter()
+            .map(|a| {
+                let arg = a.to_string_lossy();
+                match args::file_url_path(&arg) {
+                    Some(path) => path,
+                    None => arg.into_owned(),
+                }
+            })
+            .collect()
+    } else {
+        std::env::args().skip(1).collect()
+    };
+    // A stable build answers `--version` anywhere, as it always did; the Nightly's forms were
+    // answered before any startup effect (`prepare_launch`).
+    if !nightly && args.iter().any(|a| a == "--version" || a == "-V") {
         println!(
             "FigCraft {}{}",
             env!("CARGO_PKG_VERSION"),
@@ -173,7 +380,9 @@ fn main() -> eframe::Result {
             std::process::exit(2);
         }
     };
-    let port = args.control.or_else(|| std::env::var("FIGCRAFT_CONTROL_PORT").ok().and_then(|p| p.parse().ok()));
+    // The control channel is the stable app's (agents, automation): a Nightly never opens one,
+    // and never inherits the environment variable that would.
+    let port = if nightly { None } else { args.control.or_else(|| std::env::var("FIGCRAFT_CONTROL_PORT").ok().and_then(|p| p.parse().ok())) };
     // System fonts: index them in the background, then wake the UI (an idle window draws no frames)
     // to lay text out again with them.
     let ctx_slot: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
@@ -194,26 +403,26 @@ fn main() -> eframe::Result {
     let mut session = Session::empty();
     // Live sessions: the network threads wake the window when something arrives.
     session.live.install(Box::new(figcraft_collab_net::NetLink::new(Arc::new(wake(&ctx_slot)))));
-    // A file that won't open is said in the window too: it may have been double-clicked.
-    let mut failed_open = None;
-    for f in &args.files {
-        if let Err(e) = session.execute("file.open", &json!({"path": f})) {
-            log::error!("{f}: {e}");
-            let name = std::path::Path::new(f).file_name().map_or_else(|| f.into(), |n| n.to_string_lossy());
-            failed_open = Some(format!("{name}: {e}"));
-        }
-    }
-    let opened: Vec<u64> = session.docs.iter().map(|d| d.uid).collect();
-    // Documents a crashed or killed run left unsaved come back; this run keeps its own copies.
-    let recovery_root = services::config_dir().map(|d| d.join("Recovery"));
-    // The preferences first: they hold the online files a recovered document may be one of.
+    // The preferences first: a file named on the command line opens where it was left and goes to
+    // the top of the recent files, and they hold the online files a recovered document may be one of.
     let recovery = recovery::Shared::default();
     let svc = services::Desktop::load(recovery.clone());
     svc.follow_system_dark(wake(&ctx_slot));
     if let Some(prefs) = svc.prefs.clone() {
         session.prefs = prefs;
     }
-    let recovered = recovery_root.as_deref().map(|r| recovery::recover_all(r, &mut session)).unwrap_or_default();
+    figcraft_engine::keymap::set_custom(&session.prefs.shortcuts);
+    let first_run = svc.prefs.is_none() && args.join.is_none();
+    // Initialise the interface language before opening files, as startup can now show an import
+    // report or retry prompt just like File > Open.
+    figcraft_ui_egui::i18n::set(&session.prefs.language, figcraft_ui_egui::Services::system_language(&svc).as_deref());
+    let mut fig = FigApp::new(session, Box::new(svc));
+    open_startup_files(&mut fig, &args.files);
+    let session = &mut fig.session;
+    let mut opened: Vec<u64> = session.docs.iter().map(|d| d.uid).collect();
+    // Documents a crashed or killed run left unsaved come back; this run keeps its own copies.
+    let recovery_root = services::config_dir().map(|d| d.join("Recovery"));
+    let recovered = recovery_root.as_deref().map(|r| recovery::recover_all(r, session)).unwrap_or_default();
     let mut copies = recovery_root.as_deref().and_then(recovery::Recovery::start);
     // Copies of online files stay until their files arrive from their servers.
     if let Some(r) = copies.as_mut() {
@@ -223,21 +432,40 @@ fn main() -> eframe::Result {
     // Plugins installed from a server's plugin directory live with the user's settings.
     session.plugins.install_dir = services::config_dir().map(|d| d.join("Plugins"));
     // Invite links open this app (Windows registers per user at run time; installed builds by
-    // default, never a build from source unless asked).
-    session.live.links = figcraft_collab_net::links::system();
-    session.invite_links_startup();
-    let first_run = svc.prefs.is_none() && args.join.is_none();
-    if session.docs.is_empty() && opens_new_file(first_run, session.prefs.start_on_home, port.is_some()) {
+    // default, never a build from source unless asked). Registering is the stable app's, so a
+    // Nightly links nothing and never touches the registration.
+    if !nightly {
+        session.live.links = figcraft_collab_net::links::system();
+        session.invite_links_startup();
+    }
+    let mut failed_open = None;
+    if reopens_files(first_run, session.prefs.start_on_home) {
+        let before: Vec<u64> = session.docs.iter().map(|d| d.uid).collect();
+        for (path, e) in session.reopen_files() {
+            log::error!("{path}: {e}");
+            let name = std::path::Path::new(&path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
+            failed_open = Some(format!("{name}: {e}"));
+        }
+        // A file named on the command line stays in front.
+        if let Some(i) = opened.last().and_then(|uid| session.docs.iter().position(|d| d.uid == *uid)) {
+            session.active = i;
+        }
+        opened.extend(session.docs.iter().map(|d| d.uid).filter(|u| !before.contains(u)));
+    }
+    if session.docs.is_empty() && opens_new_file(first_run, port.is_some()) {
         let _ = session.execute("file.new", &json!({}));
     }
-    // The interface language from the first frame on, and for the message when the window can't
-    // open (no frame then).
-    figcraft_ui_egui::i18n::set(&session.prefs.language, figcraft_ui_egui::Services::system_language(&svc).as_deref());
-    let mut fig = FigApp::new(session, Box::new(svc));
-    fig.set_startup_update_check(true);
+    if nightly {
+        // The Launcher keeps the Nightly on the version it installed.
+        fig.disable_updates();
+    } else {
+        fig.set_startup_update_check(true);
+    }
+    let own_roots = roots.is_some();
     fig.automation_roots = roots;
     fig.ui.home = false;
-    // Files named on the command line are the user's too: their missing fonts are listed.
+    // Files named on the command line or reopened are the user's too: their missing fonts are
+    // listed.
     fig.ui.font_checks = opened;
     fig.note_recovered(recovered.copies);
     if let Some(message) = failed_open {
@@ -248,14 +476,23 @@ fn main() -> eframe::Result {
     }
     let queue: Arc<Mutex<Vec<ControlRequest>>> = Arc::new(Mutex::new(Vec::new()));
     if let Some(p) = port {
-        control_server::start(p, graphics::port_wait(), queue.clone(), ctx_slot.clone(), fig.session.events.clone());
+        let (q, slot, events) = (queue.clone(), ctx_slot.clone(), fig.session.events.clone());
+        match agents::serve_port(p, graphics::port_wait(), &mut |listener, token, roots| {
+            control_server::serve_listener(listener, token, roots, q.clone(), slot.clone(), events.clone())
+        }) {
+            Ok(_) => eprintln!("FigCraft control server listening on 127.0.0.1:{p}"),
+            Err(e) => {
+                log::error!("control server: {e}");
+                eprintln!("FigCraft control server on port {p}: {e}");
+            }
+        }
     }
     let icon = services::window_icon();
     // The app id is the Wayland app_id and the X11 window class on Linux: the desktop entry's name
     // and StartupWMClass (FreeBSD's package matches the binary's name instead).
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("FigCraft")
-        .with_app_id("ai.storyteller.figcraft")
+        .with_title(figcraft_ui_egui::channel::name())
+        .with_app_id(window_app_id())
         .with_inner_size([1440.0, 900.0])
         .with_min_inner_size([800.0, 500.0])
         .with_drag_and_drop(true);
@@ -268,6 +505,7 @@ fn main() -> eframe::Result {
     // the old bespoke xdg-decoration probe that always drew FigCraft's custom title bar on KDE.
     fig.ui.title_bar = desktop_title_bar();
     viewport = window_chrome(viewport, fig.ui.title_bar);
+    let custom_titlebar = fig.ui.title_bar == figcraft_ui_egui::TitleBar::Custom;
     if let Some(icon) = icon {
         viewport = viewport.with_icon(icon);
     }
@@ -276,6 +514,34 @@ fn main() -> eframe::Result {
     // Counts the frames drawn, which tells a window that failed starting up from one that ran.
     let window = ctx_slot.clone();
     figcraft_ui_egui::windows::install(fig);
+    // Nightly session health: written before the window loop and finished on the controlled exit.
+    // A secondary window of the same profile records nothing (no document names or diagnostics).
+    let (nightly_record, health_warning) = match nightly_session::Session::begin_with_health(
+        launch_profile::current().root(),
+        env!("FIGCRAFT_BUILT_VERSION"),
+        option_env!("FIGCRAFT_BUILD_SHA").filter(|sha| !sha.is_empty()),
+    ) {
+        Ok(state) => state,
+        Err(error) => {
+            log::warn!("Nightly session health is unavailable: {error}");
+            (None, true)
+        }
+    };
+    let previous_unclean = nightly_record.as_ref().is_some_and(nightly_session::Session::previous_unclean);
+    let nightly_notice = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if previous_unclean || health_warning {
+        let message = if previous_unclean {
+            "The previous FigCraft Nightly session did not finish normally. You can report a problem from About. No diagnostics have been sent."
+        } else {
+            "FigCraft Nightly could not record its session health in its private profile. You can still edit, but detecting an abnormal exit is unavailable."
+        };
+        with_app(|fig| fig.toast(message));
+    }
+    // Acknowledged only when a frame draws the notice (`App::ui`), never by queueing it here.
+    let nightly_notice_pending = previous_unclean;
+    let nightly_record: nightly_session::Shared = Arc::new(Mutex::new(nightly_record));
+    let exit_record = nightly_record.clone();
+    let exit_notice = nightly_notice.clone();
     // Registered before the event loop starts, so it catches the Finder event that launched the app
     // as well as later ones. Lives until the event loop returns; the app creator only borrows it.
     #[cfg(target_os = "macos")]
@@ -283,44 +549,69 @@ fn main() -> eframe::Result {
     #[cfg(target_os = "macos")]
     let apple_events = &apple_events;
     let result = eframe::run_native(
-        "FigCraft",
+        figcraft_ui_egui::channel::name(),
         options,
         Box::new(|cc| {
+            // The UI runtime FigCraft's egui UI is hosted by, before the first pass.
+            figcraft_ui_egui::framework::install(&cc.egui_ctx)?;
             if let Some(state) = &cc.wgpu_render_state {
-                graphics.opened(&state.adapter.get_info());
+                graphics.opened(&state.adapter.get_info())?;
             }
             with_app(|fig| fig.services.set_egui_context(&cc.egui_ctx));
-            // winit's own Quit (⌘Q) ends the process through `terminate:` without ever asking the
-            // app, so unsaved changes are lost with no warning (issue #857). This menu's Quit
-            // sends the root window a close request instead, and the unsaved-changes question
-            // asks just as it does for the close button. Failure keeps winit's menu: the app
-            // runs, but ⌘Q ends it without asking.
+            // Install the macOS app and Window menus through craft-menu: Quit (⌘Q) still asks the app
+            // before closing (#857), and registering the Window menu lets AppKit attach Move & Resize
+            // (Fn+Ctrl+Arrow window tiling) and the live window list.
             #[cfg(target_os = "macos")]
-            if let Err(e) = craft_menu::mac::install_app_menu(&cc.egui_ctx, "FigCraft") {
-                log::warn!("app menu: kept winit's Quit, which ends the app without asking: {e}");
-            }
+            let native_menu = install_macos_menu(&cc.egui_ctx);
             Ok(Box::new(App {
                 queue,
                 ctx_slot,
                 title: String::new(),
                 recovery,
+                nightly: exit_record,
+                nightly_notice: exit_notice,
+                nightly_notice_pending,
+                agents: if nightly {
+                    None
+                } else {
+                    services::config_dir().map(|dir| {
+                        let ctx = cc.egui_ctx.clone();
+                        agents::Agents::watch(dir, own_roots, move || ctx.request_repaint())
+                    })
+                },
+                // The custom title bar's undecorated window must stay borderless, or its caption
+                // and border offset the content and the pointer on some Windows systems (#1343).
+                window_frame: window_frame::WindowFrame::new(custom_titlebar),
                 #[cfg(target_os = "macos")]
                 apple_events: apple_events.connect(&cc.egui_ctx),
+                #[cfg(target_os = "macos")]
+                native_menu,
             }))
         }),
     );
     let frames = window.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().map_or(0, egui::Context::cumulative_frame_nr);
+    // The fallback for a start that never reached `on_exit`; elsewhere the exit hook did it. It runs
+    // before the graphics handoff: on Unix the fallback `exec`s the restarted window from inside
+    // `graphics.finish`, so a record finished after it would never be written and the restarted
+    // window would report an unclean exit (and a Windows restart races the lease instead). A
+    // renderer handoff is a controlled completion (`nightly_session::complete`).
+    nightly_session::finish_once(&nightly_record, nightly_notice.load(std::sync::atomic::Ordering::Relaxed));
     // Start again on other graphics, or say why instead of quitting silently: release builds on
-    // Windows have no console.
+    // Windows have no console. A handoff start does not reach the window here.
     graphics.finish(result, frames, port.is_some())
 }
 
-/// With nothing to open, whether the window starts in a new file rather than on the home screen.
-/// A first run (no settings kept yet) shows the home screen's tips and templates, and later runs
-/// start in a new file unless the preference asks for Home, which `--control` overrides: its
-/// callers expect a document to act on.
-fn opens_new_file(first_run: bool, start_on_home: bool, control: bool) -> bool {
-    !first_run && (!start_on_home || control)
+/// Whether the files open when the app last quit open again: not on a first run (no settings kept
+/// yet), nor when the preference asks for the Home screen.
+fn reopens_files(first_run: bool, start_on_home: bool) -> bool {
+    !first_run && !start_on_home
+}
+
+/// With nothing open, whether the window starts in a new file rather than on the home screen: only
+/// with a control port open (`--control`), whose callers expect a document to act on. A first run
+/// shows the home screen's tips and templates whatever the port.
+fn opens_new_file(first_run: bool, control: bool) -> bool {
+    !first_run && control
 }
 
 /// The title bar FigCraft starts with, decided by the shared craft-window crate so every Craft app
@@ -361,6 +652,35 @@ fn window_chrome(viewport: egui::ViewportBuilder, title_bar: figcraft_ui_egui::T
         TitleBar::Native => viewport.with_decorations(true),
         TitleBar::Custom => viewport.with_decorations(false),
     }
+}
+
+/// Minimal native macOS menu bar: the FigCraft app menu (About, Services, Hide, guarded Quit)
+/// and AppKit's Window menu (Minimize, Zoom, Bring All to Front, plus OS-injected Move & Resize
+/// window tiling).
+#[cfg(target_os = "macos")]
+fn macos_menu_layout() -> craft_menu::Layout {
+    // The build channel's name, so the Nightly's menus say "FigCraft Nightly".
+    let name = figcraft_ui_egui::channel::name();
+    let mut bar = craft_menu::MenuBar::default();
+    bar.menus.push(craft_menu::Menu::new(
+        name,
+        vec![craft_menu::Item::new("help.about", format!("About {name}")).role(craft_menu::ItemRole::About).into()],
+    ));
+    craft_menu::mac_layout(&bar, &craft_menu::LayoutOptions::new(name))
+}
+
+/// Install the native macOS app + Window menu bar, falling back to the app-only menu on failure.
+#[cfg(target_os = "macos")]
+fn install_macos_menu(ctx: &egui::Context) -> Option<craft_menu::NativeMenu> {
+    let layout = macos_menu_layout();
+    if let Some(menu) = craft_menu::mac::install(ctx, &layout.bar) {
+        return Some(menu);
+    }
+    log::warn!("macOS menu bar: could not install Window menu; falling back to app menu only");
+    if let Err(e) = craft_menu::mac::install_app_menu(ctx, figcraft_ui_egui::channel::name()) {
+        log::warn!("app menu: kept winit's Quit, which ends the app without asking: {e}");
+    }
+    None
 }
 
 #[cfg(test)]
@@ -416,13 +736,80 @@ mod title_bar_tests {
 
 #[cfg(test)]
 mod start_tests {
-    use super::opens_new_file;
+    use super::{opens_new_file, reopens_files};
 
     #[test]
-    fn the_home_preference_starts_on_home_except_for_control_callers() {
-        assert!(opens_new_file(false, false, false), "a new file by default");
-        assert!(!opens_new_file(false, true, false), "Home when the preference asks");
-        assert!(opens_new_file(false, true, true), "--control still starts with a document");
-        assert!(!opens_new_file(true, false, false), "a first run shows the home screen");
+    fn the_last_files_reopen_unless_the_home_preference_asks_or_on_a_first_run() {
+        assert!(reopens_files(false, false), "by default");
+        assert!(!reopens_files(false, true), "Home when the preference asks");
+        assert!(!reopens_files(true, false), "a first run has nothing to reopen");
+    }
+
+    #[test]
+    fn with_nothing_open_only_control_callers_start_in_a_new_file() {
+        assert!(!opens_new_file(false, false), "the home screen, not an empty file");
+        assert!(opens_new_file(false, true), "--control starts with a document");
+        assert!(!opens_new_file(true, true), "a first run shows the home screen");
+    }
+}
+
+#[cfg(test)]
+mod refusal_dialog_tests {
+    use super::refusal_dialog;
+    use crate::build_flavor::BuildFlavor;
+
+    #[test]
+    fn a_refusal_never_blocks_on_a_modal_before_the_event_loop_on_macos() {
+        assert!(refusal_dialog(BuildFlavor::NightlyV1, true, false), "a desktop refusal still shows the box where one renders");
+        assert!(!refusal_dialog(BuildFlavor::NightlyV1, true, true), "macOS has no run loop yet: the modal would hang");
+        assert!(!refusal_dialog(BuildFlavor::NightlyV1, false, false), "a headless session has no box");
+        assert!(!refusal_dialog(BuildFlavor::Stable, true, false), "only a nightly refusal explains itself in a box");
+    }
+}
+
+#[cfg(test)]
+mod launcher_delimiter_tests {
+    use std::ffi::OsString;
+
+    use super::has_launcher_delimiter;
+
+    fn args(values: &[&str]) -> Vec<OsString> {
+        values.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn recognizes_delimiter_immediately_after_nightly_header_flags() {
+        assert!(has_launcher_delimiter(&args(&["--launch-profile", "nightly-v1", "--profile-root", "/tmp/p", "--", "a.figcraft"])));
+        assert!(has_launcher_delimiter(&args(&["--launch-profile=nightly-v1", "--profile-root=/tmp/p", "--"])));
+        assert!(!has_launcher_delimiter(&args(&["--launch-profile", "nightly-v1", "--profile-root", "/tmp/p", "a.figcraft", "--", "b.figcraft"])));
+        assert!(!has_launcher_delimiter(&args(&["--launch-profile", "nightly-v1", "--profile-root", "/tmp/p"])));
+        assert!(!has_launcher_delimiter(&args(&["--", "a.figcraft"])));
+        assert!(!has_launcher_delimiter(&args(&[])));
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_menu_tests {
+    use craft_menu::{Builtin, MenuRole, Node, Standard};
+
+    #[test]
+    fn macos_menu_includes_app_menu_and_window_menu() {
+        let layout = super::macos_menu_layout();
+        assert!(layout.clashes.is_empty(), "unexpected shortcut clashes: {:?}", layout.clashes);
+
+        let app_menu = layout.bar.menu(MenuRole::App).expect("macOS menu bar has an App menu");
+        assert!(
+            app_menu.children.iter().any(|n| matches!(n, Node::Item(it) if Builtin::of(&it.command) == Some(Builtin::Quit))),
+            "App menu keeps craft-menu's guarded Quit item"
+        );
+        assert!(app_menu.children.iter().any(|n| matches!(n, Node::Item(it) if it.command.id == "help.about")), "App menu keeps About FigCraft");
+
+        let window_menu = layout.bar.menu(MenuRole::Window).expect("macOS menu bar registers a Window menu for OS tiling");
+        for kind in [Standard::Minimize, Standard::Zoom, Standard::BringAllToFront] {
+            assert!(
+                window_menu.children.iter().any(|n| matches!(n, Node::Standard { kind: k, .. } if *k == kind)),
+                "Window menu missing standard item {kind:?}"
+            );
+        }
     }
 }
