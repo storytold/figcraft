@@ -739,20 +739,29 @@ fn relative_to(doc_path: &str, lib: &str) -> Option<String> {
     up.chain(down).collect::<Option<Vec<_>>>().map(|parts| parts.join("/"))
 }
 
-/// Before saving the document to `doc_path`: each library file link also says where the file is
-/// from the document's folder ([`LibraryLink::relative`]).
+/// Before saving the document to `doc_path`: a library file link says where the file is from the
+/// document's folder instead of its absolute path, which would carry this computer's folders (and
+/// the user's name) into every copy of the file (#2794). Only a library with no relative path to it
+/// (on another drive) keeps its absolute path.
 pub fn relate_links(doc: &mut Document, doc_path: &str) {
     if doc.libraries.enabled.is_empty() {
         return;
     }
     for l in &mut doc.libraries_mut().enabled {
-        l.relative = if crate::library_server::is_server_link(&l.path) { None } else { relative_to(doc_path, &l.path) }.unwrap_or_default();
+        if let Some(relative) =
+            Some(&l.path).filter(|p| !p.is_empty() && !crate::library_server::is_server_link(p)).and_then(|p| relative_to(doc_path, p))
+        {
+            l.path = relative;
+        }
+        // Files from before kept both; `path` says it all now.
+        l.relative.clear();
     }
 }
 
 /// After opening the document at `doc_path`: library file links go by its folder. A library
-/// found at its [relative](LibraryLink::relative) place is followed (the folder was moved or
-/// cloned), and a relative `path` is taken from the document's folder, not the working directory.
+/// found at its [relative](LibraryLink::relative) place (files saved before #2794) is followed (the
+/// folder was moved or cloned), and a relative `path` is taken from the document's folder, not the
+/// working directory.
 /// The open document keeps only the absolute `path`.
 pub fn resolve_links(doc: &mut Document, doc_path: &str) {
     if doc.libraries.enabled.iter().all(|l| crate::library_server::is_server_link(&l.path) && l.relative.is_empty()) {
