@@ -207,19 +207,20 @@ impl DocState {
         self.images_left_in_file.as_ref().filter(|(file, _)| file_access::same_file(file, path)).map(|(_, count)| *count)
     }
 
-    /// Before replacing `path` on disk with a newly streamed archive holding `live_keys`, pin
+    /// Before replacing `path` on disk with a newly streamed archive holding `live`, pin
     /// (materialize into memory) any lazy image held in undo/redo/saved/preview snapshots whose
-    /// backing store points to `path` and is absent from `live_keys`, and return all matching
+    /// backing store points to `path` and that the new file won't hold the same bytes for under
+    /// its key (absent from `live`, or replaced there), and return all matching
     /// backing stores so their open file handles can be released across the atomic rename (#1313).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn pin_lazy_images_before_replace(
         &mut self,
         path: &str,
-        live_keys: &BTreeSet<String>,
+        live: &BTreeMap<String, figcraft_doc::ImageData>,
     ) -> crate::Result<Vec<Arc<dyn figcraft_doc::ImageLoader>>> {
         let mut seen = BTreeSet::new();
         let mut stores = Vec::new();
-        let mut pinned_cache: BTreeMap<String, figcraft_doc::ImageData> = BTreeMap::new();
+        let mut pinned_cache: BTreeMap<(u64, String), figcraft_doc::ImageData> = BTreeMap::new();
         let mut pin_doc = |doc_arc: &mut Arc<Document>| -> crate::Result<()> {
             let mut to_pin: Vec<(String, figcraft_doc::ImageData)> = Vec::new();
             for (k, img) in &doc_arc.images {
@@ -230,14 +231,14 @@ impl DocState {
                     if seen.insert(loader.store_id()) {
                         stores.push(Arc::clone(loader));
                     }
-                    if !live_keys.contains(k) {
-                        let pinned = if let Some(cached) = pinned_cache.get(k) {
+                    if live.get(k) != Some(img) {
+                        let pinned = if let Some(cached) = pinned_cache.get(&(loader.store_id(), k.clone())) {
                             cached.clone()
                         } else {
                             let materialized = img.materialize().ok_or_else(|| {
                                 crate::EngineError::Other(format!("failed to read image '{k}' from '{path}' to preserve undo history before saving"))
                             })?;
-                            pinned_cache.insert(k.clone(), materialized.clone());
+                            pinned_cache.insert((loader.store_id(), k.clone()), materialized.clone());
                             materialized
                         };
                         to_pin.push((k.clone(), pinned));

@@ -40,7 +40,7 @@ pub use density::{pixel_density, placed_size};
 pub use image_store::{DEFAULT_ENCODED_CACHE_BYTES, ZipImageStore};
 pub use library::{is_valid_library_id, read_library, read_library_within};
 #[cfg(not(target_arch = "wasm32"))]
-pub use streaming_save::{collect_live_image_keys, save_file_with_history};
+pub use streaming_save::{collect_live_images, save_file_with_history};
 
 mod density;
 
@@ -1177,7 +1177,10 @@ fn load_archive_lazy(path: &std::path::Path, mut z: LocalZipArchive, total: u64,
     // Stream-verify each image member's ZIP integrity and actual unpacked size using one reusable
     // 64 KiB scratch buffer (zero image bytes retained in RAM), so damaged members are caught and
     // reported on open just like the eager loader.
-    let mut member_entries: Vec<(String, u64)> = Vec::new();
+    // (hash, unpacked size, verified on open). Verification shares the eager loader's archive-wide
+    // expansion limit; members past it open unverified and are bounded per read when used.
+    let mut member_entries: Vec<(String, u64, bool)> = Vec::new();
+    let mut verify_left = total.saturating_sub(text.len() as u64);
     let mut unread: Vec<(String, FormatError)> = Vec::new();
     let mut hashes: Vec<String> =
         z.names().into_iter().filter_map(|n| n.strip_prefix("images/").map(str::to_owned)).filter(|h| !h.is_empty()).collect();
@@ -1200,15 +1203,22 @@ fn load_archive_lazy(path: &std::path::Path, mut z: LocalZipArchive, total: u64,
             unread.push((hash, FormatError::Corrupt(format!("{name} is too large"))));
             continue;
         }
+        if declared > verify_left {
+            member_entries.push((hash, declared, false));
+            continue;
+        }
         match verify_zip_member_bounded(&mut z.0, &name, MAX_MEMBER, &mut verify_buf) {
-            Ok(actual_len) => member_entries.push((hash, actual_len)),
+            Ok(actual_len) => {
+                verify_left = verify_left.saturating_sub(actual_len);
+                member_entries.push((hash, actual_len, true));
+            }
             Err(e) => unread.push((hash, e)),
         }
     }
 
     // Read library, version history, and branches while the archive is still in `z`.
     let placeholder_keys: BTreeMap<String, ImageData> =
-        member_entries.iter().map(|(h, _)| (h.clone(), ImageData::new(Arc::new(Vec::new()), 0, 0))).collect();
+        member_entries.iter().map(|(h, _, _)| (h.clone(), ImageData::new(Arc::new(Vec::new()), 0, 0))).collect();
     match library::read(&mut z, &placeholder_keys, &mut unpacked) {
         Ok(lib) => doc.published = lib.map(Arc::new),
         Err(e) => issues.push(format!("the published library was skipped: {e}")),
@@ -1222,10 +1232,11 @@ fn load_archive_lazy(path: &std::path::Path, mut z: LocalZipArchive, total: u64,
     let store: Arc<dyn figcraft_doc::ImageLoader> = ZipImageStore::new(path.to_path_buf(), z.0, cache_bytes);
 
     let mut images: BTreeMap<String, ImageData> = BTreeMap::new();
-    for (hash, declared) in member_entries {
+    for (hash, declared, verified) in member_entries {
         let (w, h) = match index_dims.get(&hash).copied() {
             Some((w, h)) if w > 0 && h > 0 => (w, h),
-            _ => store.load(&hash).and_then(|b| stored_dimensions(&b).ok()).unwrap_or((0, 0)),
+            _ if verified => store.load(&hash).and_then(|b| stored_dimensions(&b).ok()).unwrap_or((0, 0)),
+            _ => (0, 0),
         };
         images.insert(hash.clone(), ImageData::lazy(hash, declared, w, h, Arc::clone(&store)));
     }

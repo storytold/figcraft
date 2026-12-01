@@ -228,8 +228,8 @@ fn save_to(s: &mut Session, path: Option<String>) -> Result<Value> {
     #[cfg(not(target_arch = "wasm32"))]
     let bytes_len = {
         let (doc_to_save, thumb) = snapshot.prepared(Some(&path));
-        let live_keys = figcraft_format::collect_live_image_keys(&doc_to_save, &snapshot.versions, &snapshot.branches);
-        let extra_stores = ds.pin_lazy_images_before_replace(&path, &live_keys)?;
+        let live = figcraft_format::collect_live_images(&doc_to_save, &snapshot.versions, &snapshot.branches);
+        let extra_stores = ds.pin_lazy_images_before_replace(&path, &live)?;
         let written =
             crate::file_access::save_native_file(&path, &doc_to_save, thumb.as_deref(), &snapshot.versions, &snapshot.branches, &extra_stores)?;
         usize::try_from(written).unwrap_or(usize::MAX)

@@ -8,7 +8,7 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -88,17 +88,18 @@ fn put_library(w: &mut craft_zip::Writer<BufWriter<File>>, lib: &PublishedLibrar
     Ok(())
 }
 
-/// Collect the deduplicated set of image keys written for `(doc, versions, branches, published)`.
-pub fn collect_live_image_keys(doc: &Document, versions: &[Version], branches: &[Branch]) -> BTreeSet<String> {
-    let mut keys = BTreeSet::new();
+/// The image written under each key for `(doc, versions, branches, published)`: the first one
+/// in the order [`save_file_with_history`] writes them.
+pub fn collect_live_images(doc: &Document, versions: &[Version], branches: &[Branch]) -> BTreeMap<String, ImageData> {
+    let mut keys = BTreeMap::new();
     let branch_images = branches.iter().flat_map(|b| [&b.base.images, &b.head.images].into_iter().chain(b.versions.iter().map(Version::images)));
-    for (hash, _) in std::iter::once(&doc.images).chain(versions.iter().map(Version::images)).chain(branch_images).flatten() {
-        keys.insert(hash.clone());
+    for (hash, img) in std::iter::once(&doc.images).chain(versions.iter().map(Version::images)).chain(branch_images).flatten() {
+        keys.entry(hash.clone()).or_insert_with(|| img.clone());
     }
     if let Some(lib) = &doc.published {
-        for hash in lib.doc.images.keys() {
+        for (hash, img) in &lib.doc.images {
             if ImageData::is_valid_key(hash) {
-                keys.insert(hash.clone());
+                keys.entry(hash.clone()).or_insert_with(|| img.clone());
             }
         }
     }

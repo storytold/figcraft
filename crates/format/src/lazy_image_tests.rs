@@ -378,3 +378,52 @@ fn streaming_save_handles_long_destination_filename_near_name_max() {
     assert!(loaded.doc.images.contains_key(&hash));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn lazy_open_stops_verifying_images_past_the_archive_wide_limit() {
+    let dir = temp_dir("verify-budget");
+    let path = dir.join("budget.figcraft");
+    let mut doc = Document::new("Budget");
+    let (good_raw, bad_raw) = (png(1, 2, 3), png(200, 100, 50));
+    let (good, _, _) = add_image(&mut doc, good_raw.clone()).unwrap();
+    let (bad, _, _) = add_image(&mut doc, bad_raw.clone()).unwrap();
+    save_file(&doc, &path, None).unwrap();
+
+    // Rewrite stored, then flip a byte of one image inside the archive so its ZIP checksum fails.
+    let orig = std::fs::read(&path).unwrap();
+    let mut reader = zip::ZipArchive::new(std::io::Cursor::new(&orig)).unwrap();
+    let json_len = reader.by_name("document.json").unwrap().size();
+    let names: Vec<String> = reader.file_names().filter_map(Result::ok).map(std::borrow::Cow::into_owned).collect();
+    let mut out = Vec::new();
+    {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut out));
+        let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for name in names {
+            let mut data = Vec::new();
+            std::io::Read::read_to_end(&mut reader.by_name(&name).unwrap(), &mut data).unwrap();
+            writer.start_file(&name, stored).unwrap();
+            writer.write_all(&data).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let at = out.windows(bad_raw.len()).position(|w| w == bad_raw.as_slice()).unwrap() + bad_raw.len() / 2;
+    out[at] ^= 0xff;
+    std::fs::write(&path, out).unwrap();
+
+    let open = |total: u64| {
+        let file = std::fs::File::open(&path).unwrap();
+        let len = file.metadata().unwrap().len();
+        let z = LocalZipArchive(craft_zip::SeekableArchive::open(file, image_store::SEEKABLE_ARCHIVE_LIMITS).unwrap());
+        load_archive_lazy(&path, z, total, len, DEFAULT_ENCODED_CACHE_BYTES).unwrap()
+    };
+    // Within the limit, the damaged member is caught on open.
+    let checked = open(MAX_UNPACKED);
+    assert!(!checked.doc.images.contains_key(&bad) && !checked.issues.is_empty());
+    // With the limit spent on the document, open reads no image bytes: both stay listed and the
+    // damaged one fails only when it is used.
+    let deferred = open(json_len);
+    assert!(deferred.issues.is_empty(), "{:?}", deferred.issues);
+    assert!(deferred.doc.images.get(&bad).unwrap().bytes().is_none());
+    assert_eq!(deferred.doc.images.get(&good).unwrap().bytes().as_deref().map(Vec::as_slice), Some(good_raw.as_slice()));
+    let _ = std::fs::remove_dir_all(&dir);
+}

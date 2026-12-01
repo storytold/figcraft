@@ -137,3 +137,35 @@ fn in_place_save_aborts_if_undo_only_lazy_image_cannot_be_pinned() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn in_place_save_pins_an_undo_image_whose_key_now_holds_other_bytes() {
+    let dir = std::env::temp_dir().join(format!("figcraft-engine-lazy-rekey-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("rekey.figcraft");
+    let path_str = path.to_string_lossy().to_string();
+
+    // A key that isn't a content hash, so equal keys don't promise equal bytes.
+    let (old, new) = (png(10, 20, 30), png(200, 100, 50));
+    let mut init_doc = figcraft_doc::Document::new("Rekey");
+    init_doc.images.insert("logo".into(), figcraft_doc::ImageData::new(Arc::new(old.clone()), 4, 3));
+    figcraft_format::save_file(&init_doc, &path, None).unwrap();
+
+    let mut s = Session::empty();
+    s.execute("file.open", &json!({"path": path_str})).unwrap();
+    assert!(s.doc().unwrap().images["logo"].is_lazy());
+
+    // Replace the image under the same key, keeping the lazy original in undo history.
+    let before = s.ds().unwrap().doc.clone();
+    let page = s.ds().unwrap().page;
+    s.ds_mut().unwrap().history.undo.push(crate::HistoryEntry { label: "replace image".into(), doc: before, selection: Vec::new(), page });
+    Arc::make_mut(&mut s.ds_mut().unwrap().doc).images.insert("logo".into(), figcraft_doc::ImageData::new(Arc::new(new.clone()), 4, 3));
+    s.execute("file.save", &json!({})).unwrap();
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    let restored = &s.doc().unwrap().images["logo"];
+    assert_eq!(restored.bytes().as_deref().map(Vec::as_slice), Some(old.as_slice()), "undo must bring back the original bytes");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
