@@ -1300,12 +1300,14 @@ fn width_profile_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], profile: Opt
         Some(Some(p)) => p.preset().map_or(tr("Custom"), |w| tr(w.label())),
     };
     widgets::setting_row(ui, tr("Width profile"), |ui| {
-        let resp = widgets::dropdown(ui, label, 88.0, None);
-        if let Some(p) = &profile {
-            let r = resp.rect;
-            let art = Rect::from_min_max(pos2(r.max.x - 12.0 - 32.0, r.center().y - 5.0), pos2(r.max.x - 12.0, r.center().y + 5.0));
-            profile_art(ui.painter(), art, p.as_ref(), t.icon_secondary);
-        }
+        // The dropdown and the flip share the control's width. The closed dropdown shows the
+        // profile's shape across its whole label area (its name is on hover), so the two never
+        // overlap; a mixed selection has no single shape and reads "Mixed".
+        let width = widgets::SETTING_CONTROL - 24.0 - ui.spacing().item_spacing.x;
+        let resp = match &profile {
+            Some(p) => widgets::dropdown_art(ui, label, width, |pt, r| profile_art(pt, r, p.as_ref(), t.icon_secondary)),
+            None => widgets::dropdown(ui, label, width, None),
+        };
         menu_popup(&resp).show(|ui| {
             for preset in WidthPreset::ALL {
                 let prof = preset.profile();

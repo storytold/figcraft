@@ -70,3 +70,35 @@ fn escape_in_a_popover_field_ends_the_edit_and_leaves_the_popover_open() {
     h.frame(escape());
     assert!(h.app.ui.stroke_settings.is_none(), "Escape then closes the popover");
 }
+
+#[test]
+fn the_width_profile_dropdown_shows_its_shape_with_nothing_drawn_over_it() {
+    let (mut h, _) = Harness::new();
+    let rect = id(h.app.session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
+    h.app.session.execute("stroke.add", &json!({"ids": [rect]})).unwrap();
+    // The longest preset name: it used to run under the shape drawn on top of it.
+    h.app.session.execute("stroke.widthProfile", &json!({"ids": [rect], "preset": "taper"})).unwrap();
+    h.app.session.execute("select.set", &json!({"ids": [rect]})).unwrap();
+    h.frames(3);
+    let btn = h.app.ui.stroke_settings_button.expect("the stroke row shows its advanced settings button");
+    h.click(btn.center());
+    h.frames(2);
+    assert!(h.app.ui.stroke_settings.is_some(), "the settings are open");
+    let shapes = h.frames(1);
+    // The profile's shape is the popover's only mesh no taller than a row's text.
+    let previews: Vec<egui::Rect> = shapes
+        .iter()
+        .filter_map(|s| match s {
+            egui::Shape::Mesh(m) => Some(m.calc_bounds()),
+            _ => None,
+        })
+        .filter(|b| b.height() <= 12.0 && b.width() > 0.0)
+        .collect();
+    let [preview] = previews.as_slice() else { panic!("one width profile preview is drawn, got {previews:?}") };
+    assert!(preview.width() >= 50.0, "the shape has the dropdown's label area to itself: {preview:?}");
+    for s in &shapes {
+        if let egui::Shape::Text(t) = s {
+            assert!(!t.visual_bounding_rect().intersects(*preview), "{:?} is drawn over the width profile's shape", t.galley.text());
+        }
+    }
+}
