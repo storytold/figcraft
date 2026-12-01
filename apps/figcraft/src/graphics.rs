@@ -27,6 +27,13 @@
 //! Direct3D 12 compiles with FXC, which is part of Windows, and the validation shaders are left
 //! out: FigCraft draws nothing indirectly, so they would check nothing.
 //!
+//! Direct3D 12 presents through a composition visual rather than a swap chain on the window
+//! itself (#1915, #2339). The window draws its own frame, and while it is not maximized the system
+//! keeps its client area a pixel shorter than the window's surface; a window swap chain stretches
+//! the picture to fit, which blurs every line of text and every hairline. A visual shows the
+//! picture pixel for pixel (its last row falls outside the window), so a restored window is as sharp
+//! as a maximized one.
+//!
 //! When the graphics still fail before the window's first frame, the app starts again with the
 //! next of its [`attempts`]: on Windows Vulkan, then OpenGL; elsewhere OpenGL; then the first
 //! backends again with lower requirements on the power-saving GPU (macOS has no OpenGL in wgpu, so
@@ -36,15 +43,15 @@
 //! shows names what was tried.
 //!
 //! `WGPU_BACKEND` (`dx12`, `vulkan`, `gl`, `metal`) still names the backend on every system, and
-//! is then the one attempt. `WGPU_DX12_COMPILER` and `WGPU_VALIDATION_INDIRECT_CALL` still choose
-//! the compiler and the validation.
+//! is then the one attempt. `WGPU_DX12_COMPILER`, `WGPU_DX12_PRESENTATION_SYSTEM` and
+//! `WGPU_VALIDATION_INDIRECT_CALL` still choose the compiler, the presentation and the validation.
 
 use std::cell::Cell;
 use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup};
-use eframe::wgpu::{self, Backends, Dx12Compiler, InstanceFlags, Limits, PowerPreference};
+use eframe::wgpu::{self, Backends, Dx12Compiler, Dx12SwapchainKind, InstanceFlags, Limits, PowerPreference};
 
 /// Which of the [`attempts`] this start is: set by the app itself when it starts again.
 pub const ATTEMPT_ENV: &str = "FIGCRAFT_GRAPHICS_ATTEMPT";
@@ -128,6 +135,7 @@ pub fn apply(options: &mut WgpuConfiguration, attempt: Attempt) {
     let instance = &mut create.instance_descriptor;
     instance.backends = attempt.backends;
     instance.backend_options.dx12.shader_compiler = Dx12Compiler::from_env().unwrap_or(Dx12Compiler::Fxc);
+    instance.backend_options.dx12.presentation_system = Dx12SwapchainKind::from_env().unwrap_or(Dx12SwapchainKind::DxgiFromVisual);
     instance.flags = instance.flags.difference(InstanceFlags::VALIDATION_INDIRECT_CALL).with_env();
     if attempt.lower {
         create.power_preference = PowerPreference::from_env().unwrap_or(PowerPreference::LowPower);

@@ -7,7 +7,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuError, WgpuSetup, WgpuSetupCreateNew};
-use eframe::wgpu::{AdapterInfo, Backend, Backends, DeviceType, Dx12Compiler, InstanceFlags, PowerPreference};
+use eframe::wgpu::{AdapterInfo, Backend, Backends, DeviceType, Dx12Compiler, Dx12SwapchainKind, InstanceFlags, PowerPreference};
 
 use crate::control_server::bind;
 use crate::graphics::{ATTEMPT_ENV, Attempt, Plan, STARTUP_FRAMES, WARP_ENV, apply, attempts, current, names, next, port_wait, restart_command};
@@ -116,6 +116,10 @@ fn every_attempt_compiles_with_fxc_and_leaves_the_indirect_validation_out() {
         assert_eq!(create.instance_descriptor.backends, attempt.backends);
         if std::env::var_os("WGPU_DX12_COMPILER").is_none() {
             assert!(matches!(create.instance_descriptor.backend_options.dx12.shader_compiler, Dx12Compiler::Fxc));
+        }
+        if std::env::var_os("WGPU_DX12_PRESENTATION_SYSTEM").is_none() {
+            // A window swap chain stretches a restored window's picture a pixel shorter (#1915).
+            assert_eq!(create.instance_descriptor.backend_options.dx12.presentation_system, Dx12SwapchainKind::DxgiFromVisual);
         }
         if std::env::var_os("WGPU_VALIDATION_INDIRECT_CALL").is_none() {
             assert!(!create.instance_descriptor.flags.contains(InstanceFlags::VALIDATION_INDIRECT_CALL));
