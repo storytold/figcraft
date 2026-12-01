@@ -125,6 +125,7 @@ interaction feel only partly compared: the interactions measured so far, case by
 | Dragging a layer inside a group keeps it in the group | done | frames and auto layout take other drops |
 | Frames and sections drawn around layers take those fully inside; sections never drop into frames | done | not in auto layout frames |
 | Resizing a section leaves its contents in place | done | |
+| Sections on a dark interface | done | while the interface is dark the canvas draws white sections, the section colour presets and the default border in dark tones of their colour, and the Section color swatches show those tones; a custom colour draws as it is. The stored colour stays, so the light theme, exports and thumbnails are unchanged; a theme change redraws the canvas (#2837) |
 | Masks: what a mask hides doesn't take clicks; a mask group's box is the mask's | done | |
 | Layout grids (Ctrl+G) | done | columns, rows and grid; stretch, left, centre, right; Auto count; several per frame; styles; not shown or snapped on a rotated frame; a nested frame's grids snap but only top-level frames draw them |
 | Gamut warnings for Display P3 files | done | colour picker note; View ▸ Soft-proof sRGB stripes what sRGB can't show (the canvas itself is sRGB) |

@@ -23,6 +23,7 @@ pub mod library;
 pub mod node;
 pub mod props;
 pub mod proto;
+mod section_tone;
 pub mod shared;
 pub mod styles;
 pub mod text;
@@ -44,6 +45,7 @@ pub use handoff::*;
 pub use library::*;
 pub use node::*;
 pub use props::*;
+pub use section_tone::{SECTION_COLORS, section_dark_tone};
 pub use shared::Shared;
 pub use styles::*;
 pub use text::*;
@@ -1413,6 +1415,8 @@ mod proto_expr_parse_tests;
 mod proto_expr_tests;
 #[cfg(test)]
 mod proto_overlay_anchor_tests;
+#[cfg(test)]
+mod section_tone_tests;
 #[cfg(test)]
 mod shared_tests;
 #[cfg(test)]

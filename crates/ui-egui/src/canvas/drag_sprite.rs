@@ -239,6 +239,12 @@ fn plan(
     if sel.is_empty() || !zoom.is_finite() || zoom <= 0.0 {
         return None;
     }
+    // The sprite is an export-style render: on a dark interface a section in it would show its
+    // light colours, not the dark tones the canvas draws.
+    let dark = crate::theme::Tokens::get(ctx).dark;
+    if dark && sel.iter().flat_map(|i| base.subtree(*i)).any(|i| base.node(i).is_some_and(|n| matches!(n.kind, NodeKind::Section { .. }))) {
+        return None;
+    }
     let mut clip = None;
     // Layers under different clipping frames would need a clip each; one shared (intersected) clip
     // could hide both, so the sprite stands aside.
@@ -404,5 +410,17 @@ mod plain_tests {
         let of = (0, base.page_of(a).unwrap());
         assert!(super::plan(&ctx, &base, &[a], of, 1.0, 1.0, 4096, 1e9).is_some(), "one clipping frame: a sprite");
         assert!(super::plan(&ctx, &base, &[a, b], of, 1.0, 1.0, 4096, 1e9).is_none(), "two: no shared clip");
+    }
+
+    #[test]
+    fn a_section_declines_the_sprite_on_a_dark_interface() {
+        let ctx = egui::Context::default();
+        let mut s = Session::new();
+        let sec = id(&s.execute("node.create", &json!({"type": "section", "x": 0, "y": 0, "width": 200, "height": 200})).unwrap());
+        let base = std::sync::Arc::new(s.doc().unwrap().clone());
+        let of = (0, base.page_of(sec).unwrap());
+        assert!(super::plan(&ctx, &base, &[sec], of, 1.0, 1.0, 4096, 1e9).is_some(), "light: a sprite");
+        crate::theme::apply(&ctx, crate::theme::Tokens::dark());
+        assert!(super::plan(&ctx, &base, &[sec], of, 1.0, 1.0, 4096, 1e9).is_none(), "dark: the canvas draws its dark tones");
     }
 }

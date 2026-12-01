@@ -16,6 +16,7 @@ pub(super) struct JobKey {
     fonts: u64,
     proof: bool,
     dots: Option<figcraft_render::Dots>,
+    dark_sections: bool,
     pub(super) highlighter_generation: Option<u64>,
 }
 
@@ -86,6 +87,7 @@ pub(super) fn request_render(
     let outlined = if ds.view.outlines_selection { ds.selection.clone() } else { vec![] };
     let proof = ds.view.proof_srgb && !doc.color_profile.is_srgb();
     let outline_extras = figcraft_render::Outline { hidden: ds.view.outline_hidden, bounds: ds.view.outline_bounds, light: false };
+    let dark_sections = crate::theme::Tokens::get(ctx).dark;
     // Render beyond the visible viewport. During a pan the previous texture then still covers
     // the screen while the worker renders newly exposed content. Request a new buffer before the
     // visible area reaches its edge, rather than exposing an empty strip each pointer move.
@@ -108,6 +110,7 @@ pub(super) fn request_render(
         fonts: figcraft_text::layout_generation(),
         proof,
         dots,
+        dark_sections,
         highlighter_generation,
     };
     if let Some(previous) = &app.canvas.submitted {
@@ -132,6 +135,7 @@ pub(super) fn request_render(
         solo: key.solo,
         proof,
         dots,
+        dark_sections,
         uid: ds.uid,
         highlighter_generation,
         zoom_preview: ds.view.pixel_preview_scale().is_none(),
