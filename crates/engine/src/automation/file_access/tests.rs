@@ -141,6 +141,10 @@ fn relative_paths_are_resolved_against_the_working_directory() {
     // between a headless server and the app it attaches to (#2524).
     let e = f.rw().check(Path::new("Cargo.toml"), Access::Read).unwrap_err();
     assert!(e.contains(&std::path::absolute("Cargo.toml").unwrap().to_string_lossy().into_owned()), "{e}");
+    // So does a refusal inside a root (`..` below a missing folder; Windows folds it away by name).
+    if let Err(e) = here.check(Path::new("missing/../Cargo.toml"), Access::Read) {
+        assert!(e.contains(&std::path::absolute("missing/../Cargo.toml").unwrap().to_string_lossy().into_owned()), "{e}");
+    }
     // Relative roots too.
     assert_eq!(Roots::new(&[".".into()], &[]).unwrap(), here);
 }

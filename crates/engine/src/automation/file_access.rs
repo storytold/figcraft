@@ -72,7 +72,7 @@ impl Roots {
 
     /// The resolved path to use for `access` to `path`, or why it is refused.
     pub fn check(&self, path: &Path, access: Access) -> std::result::Result<PathBuf, String> {
-        let asked = path.display();
+        let asked = taken_as(path);
         let (roots, what) = match access {
             Access::Read => ([self.read.as_slice(), self.write.as_slice()].concat(), "read"),
             Access::Write => (self.write.clone(), "written"),
@@ -86,7 +86,7 @@ impl Roots {
                 }
                 Some(Unresolved::Spelled(_)) => return Err(format!("automation path rejected: {asked} names a device, not a file")),
                 // Where a link leads is only told by the usual message: it would say what is there.
-                Some(Unresolved::Linked) => return Err(outside(path, &roots, what)),
+                Some(Unresolved::Linked) => return Err(outside(&asked, &roots, what)),
                 None => {}
             }
         }
@@ -97,7 +97,7 @@ impl Roots {
             Err(why) if inside_as_far_as_it_exists(path, &roots) => return Err(format!("automation path rejected: {asked}: {why}")),
             Err(_) => {}
         }
-        Err(outside(path, &roots, what))
+        Err(outside(&asked, &roots, what))
     }
 
     /// The folders as JSON, resolved: `{read: [every folder that may be read], write: [the write roots]}`.
@@ -111,15 +111,20 @@ impl Roots {
     }
 }
 
-/// Why `path` is refused: it is outside every one of `roots`, the folders that may be `what`
-/// ("read" or "written"). The message lists those folders, or says that no folder may be `what`
-/// when `roots` is empty. A relative path also says what it was taken as: it is made absolute
+/// `path` as a refusal names it. A relative path also says what it was taken as: it is made absolute
 /// against the working folder, which differs between a headless server and an app it attaches to.
-fn outside(path: &Path, roots: &[PathBuf], what: &str) -> String {
-    let asked = match std::path::absolute(path) {
+/// That is done by name, so it tells nothing about what is on disk.
+fn taken_as(path: &Path) -> String {
+    match std::path::absolute(path) {
         Ok(abs) if path.is_relative() => format!("{} (taken as {})", path.display(), shown(&abs)),
         _ => path.display().to_string(),
-    };
+    }
+}
+
+/// Why `asked` is refused: it is outside every one of `roots`, the folders that may be `what`
+/// ("read" or "written"). The message lists those folders, or says that no folder may be `what`
+/// when `roots` is empty.
+fn outside(asked: &str, roots: &[PathBuf], what: &str) -> String {
     if roots.is_empty() {
         return format!("automation path rejected: no folder may be {what} (no root for it was given): {asked}");
     }
