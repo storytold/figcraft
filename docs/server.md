@@ -380,6 +380,13 @@ are errors):
 | `team_files` | (none) | The [team list](#the-team-list): everyone who reaches the server sees the files shared from it now and opens them with this access, `edit`, `comment` or `view` |
 | `web_url` | (none) | Where your browser build is served (`https://figcraft.example.com/app/`): the team list's browser links point there |
 
+Each key can also come from the environment, as `FIGCRAFT_SERVER_` and the key in capitals
+(`public_url` is `FIGCRAFT_SERVER_PUBLIC_URL`, `max_file_mb` is `FIGCRAFT_SERVER_MAX_FILE_MB`):
+convenient on a container platform, where the image's settings file stays as it is. The variables
+override the config file, flags override them, a variable that is empty counts as unset, and a value
+that doesn't fit its key (`FIGCRAFT_SERVER_MAX_FILES=many`) stops the server with an error naming the
+variable.
+
 With `listen` on every interface (`0.0.0.0`) and no `public_url`, links name this machine's
 network address. The limits marked *open* apply only with `open_publish = true`; a private server
 behaves as before (blocked addresses, report rates and the limits on
