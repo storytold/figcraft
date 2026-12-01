@@ -23,6 +23,8 @@ pub(super) enum BarAction {
     Inspect,
     /// Hide UI: hide or show the bars (the Options menu, Cmd/Ctrl+\).
     HideUi,
+    /// Move the preview pane into a window of its own, or back over the canvas.
+    PopOut,
 }
 
 pub struct PresentTab {
@@ -411,14 +413,17 @@ pub(super) fn layer_at(doc: &Document, root: NodeId, place: &Place, q: Pos2) -> 
     hit
 }
 
-/// The prototype preview pane: the player in a floating, resizable window over the canvas. It
-/// follows edits live, and selecting another top-level frame in the editor shows that frame.
+/// The prototype preview pane: the player in a floating, resizable window over the canvas, or in
+/// an OS window of its own (for another screen). It follows edits live, and selecting another
+/// top-level frame in the editor shows that frame.
 pub struct Pane {
     pub player: Presenter,
     /// The open file it previews (another tab closes it).
     doc_uid: u64,
     /// The top-level frame last selected in the editor.
     selected: Option<NodeId>,
+    /// Shown in its own OS window (where the build has more than one, see [`pops_out`]).
+    pub window: bool,
 }
 
 /// The top-level frame of the editor's first selected layer.
@@ -429,8 +434,20 @@ fn selected_frame(ds: &figcraft_engine::DocState) -> Option<NodeId> {
 impl Pane {
     pub fn new(start: NodeId, session: &figcraft_engine::Session) -> Self {
         let (doc_uid, selected) = session.ds().map(|ds| (ds.uid, selected_frame(ds))).unwrap_or((0, None));
-        Pane { player: Presenter::new(start), doc_uid, selected }
+        Pane { player: Presenter::new(start), doc_uid, selected, window: false }
     }
+}
+
+/// Whether the preview can move into its own OS window: not in a one-window build (the browser),
+/// and not while a screen reader runs (eframe gives only the main window an AccessKit tree, as
+/// for [`crate::windows::open`]).
+pub fn pops_out(ctx: &egui::Context) -> bool {
+    !ctx.embed_viewports() && !crate::a11y::active(ctx)
+}
+
+/// The preview's own OS window.
+fn pane_viewport() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("proto_preview_window")
 }
 
 /// The preview pane's window id (its position and size persist under it).
@@ -460,23 +477,47 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
     let canvas = app.canvas.rect;
     let style = ctx.global_style();
     let typing = ds.text_edit.is_some() || crate::a11y::field_focused(ctx);
-    let chrome = Chrome { pane: true, bar_h: 36.0, pad: 12.0, round: style.visuals.window_corner_radius.nw, keys: !typing, view_only: false };
+    let can_pop = pops_out(ctx);
+    let windowed = pane.window && can_pop;
+    let chrome = Chrome {
+        pane: true,
+        bar_h: 36.0,
+        pad: 12.0,
+        round: if windowed { 0 } else { style.visuals.window_corner_radius.nw },
+        keys: windowed || !typing,
+        view_only: false,
+        pop: can_pop.then_some(windowed),
+    };
     poll_pads(app, &mut pane.player, ctx);
     let mut action = None;
-    egui::Window::new(tr("Prototype preview"))
-        .id(pane_id())
-        .title_bar(false)
-        .collapsible(false)
-        .resizable(true)
-        .default_size(vec2(320.0, 600.0))
-        .min_size(vec2(220.0, 260.0))
-        .default_pos(pos2(canvas.max.x - 336.0, canvas.min.y + 16.0))
-        .constrain_to(ctx.content_rect())
-        .frame(egui::Frame::window(&style).fill(t.panel).inner_margin(egui::Margin::same(0)))
-        .show(ctx, |ui| {
+    if windowed {
+        let size = ctx.memory(|m| m.area_rect(pane_id())).map_or(vec2(360.0, 640.0), |r| r.size());
+        let builder =
+            egui::ViewportBuilder::default().with_title(tr("Prototype preview")).with_inner_size(size).with_min_inner_size(vec2(220.0, 260.0));
+        ctx.show_viewport_immediate(pane_viewport(), builder, |ui, _| {
             let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
             action = player(&mut pane.player, ui, rect, now, chrome);
+            // Closing the window puts the preview back over the canvas.
+            if ui.input(|i| i.viewport().close_requested()) {
+                action = Some(BarAction::PopOut);
+            }
         });
+    } else {
+        egui::Window::new(tr("Prototype preview"))
+            .id(pane_id())
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(true)
+            .default_size(vec2(320.0, 600.0))
+            .min_size(vec2(220.0, 260.0))
+            .default_pos(pos2(canvas.max.x - 336.0, canvas.min.y + 16.0))
+            .constrain_to(ctx.content_rect())
+            .frame(egui::Frame::window(&style).fill(t.panel).inner_margin(egui::Margin::same(0)))
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+                action = player(&mut pane.player, ui, rect, now, chrome);
+            });
+    }
     finish(app, &mut pane.player);
     link_notice(app, &mut pane.player, ctx, pane_id().with("link_notice"));
     match action {
@@ -485,6 +526,10 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
             let start = pane.player.current;
             app.ui.preview = Some(pane);
             app.run("proto.present", json!({"start": start}));
+        }
+        Some(BarAction::PopOut) => {
+            pane.window = !windowed;
+            app.ui.preview = Some(pane);
         }
         _ => app.ui.preview = Some(pane),
     }

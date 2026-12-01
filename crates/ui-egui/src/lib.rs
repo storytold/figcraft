@@ -282,6 +282,8 @@ mod present_tests;
 #[cfg(test)]
 mod present_view_tests;
 #[cfg(test)]
+mod preview_window_tests;
+#[cfg(test)]
 mod property_menu_tests;
 mod property_rows;
 #[cfg(test)]

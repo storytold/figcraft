@@ -104,6 +104,7 @@ impl FigApp {
             "lastError": self.ui.last_error,
             "importReport": self.ui.import_report.as_ref().map(import_report::Report::inspect),
         });
+        state["previewWindow"] = json!(self.ui.preview.as_ref().map(|p| p.window));
         state["homeSearch"] = json!(self.ui.home_view.file_query);
         state["panels"]["minimized"] = json!(self.session.ds().is_ok_and(|d| d.view.ui_minimized));
         state["navBar"] = json!({"autoHide": self.session.prefs.nav_bar_auto_hide, "out": self.ui.nav_bar_out});

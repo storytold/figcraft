@@ -243,6 +243,10 @@ icons! {
     Vote,
     /// A measurement: a dimension line with arrowheads between two end ticks.
     Measure,
+    /// A box with an arrow leaving it at the top right (open in a window of its own), and with
+    /// one coming back into it (return it).
+    PopOut,
+    PopIn,
 }
 
 /// Points along a circular arc from angle `a0` to `a1` (radians, y down: increasing is clockwise).
