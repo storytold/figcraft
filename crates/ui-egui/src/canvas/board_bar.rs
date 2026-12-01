@@ -501,6 +501,12 @@ fn mind_part(app: &mut FigApp, ui: &mut Ui, sides: MindSides, at: Pos2, t: &Toke
                 ui.close();
             }
         }
+        ui.separator();
+        // The map's outline is a section of the board's side panel.
+        if crate::right::menu_check(ui, app.ui.board_panel, tr("Outline"), "") {
+            app.run("view.design", json!({}));
+            ui.close();
+        }
     });
     divider(ui, t, at.x + MIND_W, at.y)
 }
