@@ -121,9 +121,9 @@ mod devmode_tail_tests;
 #[cfg(test)]
 mod display_name_tests;
 #[cfg(test)]
-mod draw_mode_toolbar_tests;
-#[cfg(test)]
 mod docked_panel_tests;
+#[cfg(test)]
+mod draw_mode_toolbar_tests;
 #[cfg(test)]
 mod drop_position_tests;
 #[cfg(test)]
