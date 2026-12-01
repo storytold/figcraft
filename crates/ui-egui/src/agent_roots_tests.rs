@@ -303,3 +303,77 @@ fn a_queued_control_save_as_lands_after_a_background_save() {
     assert_eq!(ds.doc.get(ds.page).unwrap().children.len(), 2, "the file holds the newest snapshot");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Run frames, as the desktop app does, until `rx` has the reply (background workers answer on
+/// a later frame).
+fn reply_of(ctx: &egui::Context, app: &mut FigApp, rx: &Receiver<ControlReply>) -> Result<Value, String> {
+    let start = std::time::Instant::now();
+    loop {
+        assert!(start.elapsed() < std::time::Duration::from_secs(20), "the request is answered");
+        logic(ctx, app);
+        app.before_input(ctx);
+        let mut out = ctx.run_ui(RawInput::default(), |ui| app.ui(ui));
+        out.textures_delta.clear();
+        if let Ok(reply) = rx.try_recv() {
+            return reply.result;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// The pixel width of a PNG answered as base64 `data`.
+fn png_width(reply: &Value) -> u32 {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(reply["data"].as_str().unwrap()).unwrap();
+    u32::from_be_bytes(bytes[16..20].try_into().unwrap())
+}
+
+/// An agent's `ui.render` renders on a worker: without ids it renders the selection (else the
+/// page), as the synchronous path does; a missing layer is an error; a path writes inside the roots.
+#[test]
+fn an_agent_render_runs_in_the_background_and_renders_the_selection() {
+    let dir = folder("render-async");
+    let roots = Arc::new(Roots::new(&[dir.display().to_string()], &[dir.display().to_string()]).unwrap());
+    let ctx = crate::framework::headless_context();
+    let mut app = FigApp::new(Session::new(), Box::new(NoServices));
+    let small = app.session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+    app.session.execute("shape.rectangle", &json!({"x": 400, "y": 0, "width": 20, "height": 20})).unwrap();
+    let small = small["id"].clone();
+    app.session.execute("select.set", &json!({"ids": [small]})).unwrap();
+
+    let rx = request(&mut app, "ui.render", json!({}), &roots);
+    let selection = reply_of(&ctx, &mut app, &rx).unwrap();
+    app.session.execute("select.set", &json!({"ids": []})).unwrap();
+    let rx = request(&mut app, "ui.render", json!({}), &roots);
+    let page = reply_of(&ctx, &mut app, &rx).unwrap();
+    assert!(png_width(&selection) < png_width(&page), "the selection alone is narrower than the page");
+
+    let rx = request(&mut app, "ui.render", json!({"ids": ["999:999"]}), &roots);
+    assert!(reply_of(&ctx, &mut app, &rx).is_err(), "a missing layer is an error");
+
+    let shot = dir.join("render.png");
+    let rx = request(&mut app, "ui.render", json!({"path": shot.display().to_string()}), &roots);
+    assert!(reply_of(&ctx, &mut app, &rx).is_ok());
+    assert!(shot.exists(), "the render is written inside the roots");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An agent's `file.save` writes on a worker and commits on a later frame: the reply comes once
+/// the file is on disk and the tab is saved.
+#[test]
+fn an_agent_file_save_runs_in_the_background_and_commits() {
+    let dir = folder("save-async");
+    let roots = Arc::new(Roots::new(&[dir.display().to_string()], &[dir.display().to_string()]).unwrap());
+    let file = dir.join("doc.figcraft");
+    let ctx = crate::framework::headless_context();
+    let mut time = 0.0;
+    let mut app = app_with_file(&ctx, &file, &mut time);
+    let before = std::fs::read(&file).unwrap();
+    app.session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    assert!(app.session.ds().unwrap().is_dirty());
+    let rx = request(&mut app, "engine.execute", json!({"command": "file.save", "params": {}}), &roots);
+    assert!(reply_of(&ctx, &mut app, &rx).is_ok());
+    assert!(!app.session.ds().unwrap().is_dirty(), "the tab is saved once the reply comes");
+    assert_ne!(std::fs::read(&file).unwrap(), before, "the edit is on disk");
+    let _ = std::fs::remove_dir_all(&dir);
+}
