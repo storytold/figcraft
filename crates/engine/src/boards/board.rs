@@ -29,6 +29,7 @@ mod ink;
 mod items;
 mod link;
 mod mindmap;
+mod pens;
 mod reshape;
 mod tools;
 
@@ -39,6 +40,8 @@ use connectors::{connector_cmd, reattach};
 pub use derived::route;
 pub(crate) use derived::{settle_routes, settle_stamps, settle_text, stamp_target};
 pub use link::web_address;
+pub(crate) use pens::read as read_pens;
+pub use pens::{InkPen, MAX_PENS, active_pen};
 
 /// The topmost sticky or shape at `p` on `page`, other than `except`, sections and frames looked
 /// into: what a "+" handle dragged onto it joins (#1919).
@@ -115,6 +118,12 @@ pub const INK_COLORS: [(&str, Color); 8] = [
 ];
 /// The stroke weights `tool.ink` takes.
 pub const INK_WEIGHTS: std::ops::RangeInclusive<f64> = 0.1..=100.0;
+
+/// The five stroke widths the ink bar offers for `tool` (#2641), finest first: each tool's own
+/// weight at first is among them.
+pub fn ink_widths(tool: ToolId) -> [f64; 5] {
+    if tool == ToolId::Highlighter { [8.0, 12.0, HIGHLIGHTER.0, 32.0, 48.0] } else { [1.0, 2.0, MARKER.0, 8.0, 16.0] }
+}
 /// How far the eraser reaches around the pointer (screen pixels).
 pub const ERASER_PX: f64 = 8.0;
 /// The point eraser's sizes (`tool.eraser {size}`): name and how far it reaches around the pointer
@@ -392,9 +401,16 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "tool.ink",
             "Ink",
-            "{tool? (pencil|marker|highlighter; default the current one), color? (black|gray|red|orange|yellow|green|blue|violet or any colour; the Pencil also takes auto: black, or white on a dark page or frame), weight? (0.1 to 100)} → {tool, color, weight}  the ink that tool's new strokes get (omit color and weight to read it)",
+            "{tool? (pencil|marker|highlighter; default the current one), color? (black|gray|red|orange|yellow|green|blue|violet or any colour; the Pencil also takes auto: black, or white on a dark page or frame), weight? (0.1 to 100)} → {tool, color, weight, widths (the five the ink bar offers)}  the ink that tool's new strokes get (omit color and weight to read it)",
             false,
             tool_ink
+        ),
+        spec!(
+            "tool.pens",
+            "Saved pens",
+            "{save? (true: keep the Marker's or Highlighter's ink as a pen, in the next free of 3 slots; or a slot, 1–3, to save over), tool? (marker|highlighter: whose ink `save` keeps; default the current tool), use? (1–3: draw with that pen, its tool and ink), remove? (1–3)} → {pens: [{slot, tool, color, weight}], active?}  pens kept with the preferences; omit all to list them",
+            false,
+            pens::pens_cmd
         ),
         spec!(
             "tool.inkLasso",
@@ -497,6 +513,19 @@ fn tool_ink(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let weight = weight_param(cmd, p)?;
+    set_ink(s, tool, color, weight);
+    let ink = s.tool.ink(tool).unwrap_or_default();
+    Ok(json!({
+        "tool": tool.id(),
+        "color": ink.color.map_or_else(|| "auto".to_string(), |c| c.to_css_hex()),
+        "weight": ink.weight,
+        "widths": ink_widths(tool),
+    }))
+}
+
+/// Set the ink `tool` draws with: its colour (`Some(None)`: the Pencil's own) and weight, each
+/// when given.
+fn set_ink(s: &mut Session, tool: ToolId, color: Option<Option<Color>>, weight: Option<f64>) {
     let b = &mut s.tool.board;
     match tool {
         ToolId::Marker => {
@@ -513,8 +542,6 @@ fn tool_ink(s: &mut Session, p: &Value) -> Result<Value> {
             ink.weight = weight.unwrap_or(ink.weight);
         }
     }
-    let ink = s.tool.ink(tool).unwrap_or_default();
-    Ok(json!({"tool": tool.id(), "color": ink.color.map_or_else(|| "auto".to_string(), |c| c.to_css_hex()), "weight": ink.weight}))
 }
 
 fn shape_of(cmd: &str, v: &str) -> Result<BoardShape> {
