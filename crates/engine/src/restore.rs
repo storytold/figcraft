@@ -211,7 +211,8 @@ pub struct State {
     pub last: Option<SavedSession>,
     /// `last` stays the session kept until it is restored: this run started without it because
     /// the last one never got through restoring it, so the windows this run opens meanwhile must
-    /// not replace it (a quit or another crash before Restore would lose it).
+    /// not replace it (a quit or another crash before Restore would lose it). Any restore that
+    /// opens windows ends it.
     pub hold: bool,
     /// The windows `session.restore` opened the tabs of, until the interface places them, and
     /// how many files were gone.
@@ -379,6 +380,9 @@ fn restore(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let out = json!({"windows": windows.len(), "opened": opened, "joining": joining, "missing": missing});
     if !windows.is_empty() {
+        // Windows restored now (the offer's, or a session given here) are this run's: they are
+        // what is kept from here on.
+        s.restore.hold = false;
         s.restore.placing = Some((windows, missing.len()));
         s.request_ui(CMD, json!({}));
     }

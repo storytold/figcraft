@@ -122,6 +122,33 @@ fn a_run_that_never_got_through_restoring_is_not_tried_again() {
 }
 
 #[test]
+fn a_session_restored_by_hand_after_a_guarded_start_is_the_one_kept() {
+    let dir = root("guard-given");
+    left_open(&dir, &["A", "B"]);
+    let other_dir = root("guard-given-other");
+    let other = left_open(&other_dir, &["C"]).remove(0);
+    mark_restoring(&dir, true);
+    let mut s = next(&dir);
+    assert_eq!(start_session(Some(&dir), &mut s, false), Start::Guarded);
+    let mut app = FigApp::new(s, Box::new(Desktop::load_from(Some(dir.clone()), Arc::new(Mutex::new(None)))));
+    // Another session given to `session.restore` (the control channel, MCP) instead of the
+    // offer: its windows are this run's, so they are kept from then on, not the offer.
+    app.run("session.restore", json!({"session": {"windows": [{"tabs": [{"path": other}]}]}}));
+    app.handle_ui_requests();
+    let ctx = egui::Context::default();
+    for i in 0..4 {
+        let input = egui::RawInput { time: Some(f64::from(i)), ..Default::default() };
+        ctx.run_ui(input, |ui| app.ui(ui)).textures_delta.clear();
+    }
+    assert_eq!(names(&app.session), ["C"]);
+    let kept = |s: &Session| s.prefs.session.windows.iter().flat_map(|w| &w.tabs).filter_map(|t| t.path.clone()).collect::<Vec<_>>();
+    assert_eq!(kept(&app.session), [other.as_str()], "a quit keeps the windows open now");
+    assert_eq!(kept(&next(&dir)), [other], "and so does a crash");
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(other_dir);
+}
+
+#[test]
 fn the_preference_off_and_fresh_start_without_restoring() {
     let given: Vec<String> = ["--fresh", "a.figcraft"].iter().map(|a| a.to_string()).collect();
     let args = crate::args::parse(&given);
