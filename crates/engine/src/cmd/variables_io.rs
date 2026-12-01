@@ -18,7 +18,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "variable.export",
             "Export variables",
-            "{collections? [ids or names; default every collection of this file, not library copies], format? (json (default): the local variables JSON that variable.import reads, colour calculations as the colour they show in each mode with other collections in their default modes | css: custom properties, the default mode on :root and each other mode on [data-<collection>=\"<mode>\"], colour calculations as the colour they show in that mode with other collections in their default modes; numbers in px unless layers or scopes use them as opacity or font weight | tailwind: a Tailwind CSS v4 stylesheet, the default mode as an @theme block named the way inspect.code's tailwind utilities read them: --color-*, --radius-*, --text-*, --spacing-*, --font-*, unique per file; each other mode as in css; colour calculations as the colour they show in that mode, other collections in their default modes) | dart: a Dart file for Flutter, a class of constants per collection and mode (Color, double, String, bool), aliases and colour calculations resolved | uno: a C# file for Uno Platform, a ResourceDictionary class whose Light and Dark theme dictionaries hold the collections of two or more modes (the modes named Light and Dark, else the first two; other modes left out with a warning) and which holds collections of one mode itself; colours as SolidColorBrush and corner radii as CornerRadius (other numbers double, strings string, booleans bool); keys are PascalCase variable names unique per file; aliases and colour calculations resolved in each theme | dtcg: design tokens in the DTCG format (2025.10), a group per collection and a token per variable (color, dimension in px or number where layers use it unitless, aliases as {group.token}, colour calculations as the colour they show), strings, booleans and every mode's value under $extensions, which variable.import reads back), mode? (dtcg: the mode whose values are the tokens' $value, by name; collections without it, and every collection by default, in their default mode), path? (write it there)}  → {text, warnings? (dtcg, uno: what was left out)}, or {path, warnings?} when written; the json format adds a top-level `textStyles` array (this file's text styles as style.list returns them, `bound` holding the ids `meta.variables` is keyed by), a FigCraft extension beside the REST-compatible `meta`",
+            "{collections? [ids or names; default every collection of this file, not library copies], format? (json (default): the local variables JSON that variable.import reads, colour calculations as the colour they show in each mode with other collections in their default modes | css: custom properties, the default mode on :root and each other mode on [data-<collection>=\"<mode>\"], colour calculations as the colour they show in that mode with other collections in their default modes; numbers in px unless layers or scopes use them as opacity or font weight | tailwind: a Tailwind CSS v4 stylesheet, the default mode as an @theme block named the way inspect.code's tailwind utilities read them: --color-*, --radius-*, --text-*, --spacing-*, --font-*, unique per file; each other mode as in css; colour calculations as the colour they show in that mode, other collections in their default modes) | dart: a Dart file for Flutter, a class of constants per collection and mode (Color, double, String, bool), aliases and colour calculations resolved | uno: a C# file for Uno Platform, a ResourceDictionary class whose Light and Dark theme dictionaries hold the collections of two or more modes (the modes named Light and Dark, else the first two; other modes left out with a warning) and which holds collections of one mode itself (a variable of one that reads a themed variable goes in both themes); colours as SolidColorBrush and corner radii as CornerRadius (other numbers double, strings string, booleans bool); keys are PascalCase variable names unique per file; aliases and colour calculations resolved in each theme; warnings name what was left out or cut | dtcg: design tokens in the DTCG format (2025.10), a group per collection and a token per variable (color, dimension in px or number where layers use it unitless, aliases as {group.token}, colour calculations as the colour they show), strings, booleans and every mode's value under $extensions, which variable.import reads back), mode? (dtcg: the mode whose values are the tokens' $value, by name; collections without it, and every collection by default, in their default mode), path? (write it there)}  → {text, warnings? (dtcg, uno: what was left out)}, or {path, warnings?} when written; the json format adds a top-level `textStyles` array (this file's text styles as style.list returns them, `bound` holding the ids `meta.variables` is keyed by), a FigCraft extension beside the REST-compatible `meta`",
             false,
             export
         ),
@@ -391,11 +391,12 @@ fn uno_themes(c: &Collection) -> Option<[&Mode; 2]> {
 /// Each collection's variables as Uno Platform theme resources: one C# `ResourceDictionary`
 /// class. A collection of two or more modes fills the Light and Dark theme dictionaries
 /// ([`uno_themes`]; other modes are left out with a warning), one of a single mode the dictionary
-/// itself. Colours are `SolidColorBrush`es, radii `CornerRadius`, other numbers `double`; keys are
+/// itself, except a variable that differs by theme (an alias into a themed collection), which goes
+/// in both themes. Colours are `SolidColorBrush`es, radii `CornerRadius`, other numbers `double`; keys are
 /// PascalCase variable names, unique per file; aliases and colour calculations are resolved in
 /// each theme, every collection in its mode for that theme.
 fn uno(doc: &Document, colls: &[&Collection], warnings: &mut Vec<String>) -> String {
-    use crate::codegen::{comment_name, cs_color, cs_ident, cs_literal, cs_unique};
+    use crate::codegen::{MAX_LITERAL, comment_name, cs_color, cs_ident, cs_literal, cs_unique};
     use crate::token_roles::{NumberRole, Roles};
     let vars = &doc.variables;
     let roles = Roles::new(doc);
@@ -406,41 +407,84 @@ fn uno(doc: &Document, colls: &[&Collection], warnings: &mut Vec<String>) -> Str
     // Light and Dark: every themed collection in its mode for that theme, the others in their default.
     let theme_modes: [BTreeMap<CollectionId, ModeId>; 2] =
         [0, 1].map(|t| vars.collections.iter().filter_map(|c| uno_themes(c).map(|m| (c.id.clone(), m[t].id.clone()))).collect());
-    let entry = |out: &mut String, dict: &str, v: &Variable, modes: &BTreeMap<CollectionId, ModeId>| {
-        let value = match vars.resolve(&v.id, modes) {
+    // What a value can't carry, once per variable however many themes meet it.
+    let mut notes = BTreeSet::new();
+    let mut value = |v: &Variable, t: usize| {
+        let value = match vars.resolve(&v.id, &theme_modes[t]) {
             Some(VariableValue::Color(col)) => format!("new SolidColorBrush({})", cs_color(col)),
-            Some(VariableValue::Number(x)) if !x.is_finite() => return,
-            Some(VariableValue::Number(x)) if roles.role(v) == NumberRole::Radius => format!("new CornerRadius({}d)", dart_number(x)),
-            Some(VariableValue::Number(x)) => format!("{}d", dart_number(x)),
-            Some(VariableValue::String(t)) => cs_literal(&t),
+            Some(VariableValue::Number(x)) if x.is_finite() && roles.role(v) == NumberRole::Radius => {
+                format!("new CornerRadius({}d)", dart_number(x))
+            }
+            Some(VariableValue::Number(x)) if x.is_finite() => format!("{}d", dart_number(x)),
+            Some(VariableValue::String(t)) => {
+                if t.chars().nth(MAX_LITERAL).is_some() {
+                    notes.insert(format!("`{}`: cut to {MAX_LITERAL} characters", v.name));
+                }
+                cs_literal(&t)
+            }
             Some(VariableValue::Boolean(b)) => b.to_string(),
-            _ => return,
+            _ => {
+                notes.insert(format!("`{}`: doesn't resolve to a value in the {} theme: left out", v.name, ["Light", "Dark"][t]));
+                return None;
+            }
         };
-        out.push_str(&format!("        {dict}[{}] = {value};\n", cs_literal(&keys[&v.id])));
+        Some(value)
     };
-    let header =
-        |out: &mut String, c: &Collection, m: &Mode| out.push_str(&format!("        // {} · {}\n", comment_name(&c.name), comment_name(&m.name)));
+    let line = |out: &mut String, t: Option<usize>, v: &Variable, value: &str| {
+        let dict = t.map_or("this", |t| ["light", "dark"][t]);
+        out.push_str(&format!(
+            "        {dict}[{}] = {value};
+",
+            cs_literal(&keys[&v.id])
+        ));
+    };
+    let header = |out: &mut String, c: &Collection, m: &Mode| {
+        out.push_str(&format!(
+            "        // {} · {}
+",
+            comment_name(&c.name),
+            comment_name(&m.name)
+        ))
+    };
     let (mut plain, mut themed) = (String::new(), [String::new(), String::new()]);
     for c in colls {
         let in_c = || vars.variables.iter().filter(|v| v.collection == c.id);
-        match uno_themes(c) {
-            Some(pair) => {
-                for (t, m) in pair.iter().enumerate() {
-                    header(&mut themed[t], c, m);
-                    in_c().for_each(|v| entry(&mut themed[t], ["light", "dark"][t], v, &theme_modes[t]));
-                }
-                let rest: Vec<&str> = c.modes.iter().filter(|m| pair.iter().all(|p| p.id != m.id)).map(|m| m.name.as_str()).collect();
-                if !rest.is_empty() {
-                    warnings.push(format!("`{}`: modes {} have no theme dictionary: left out", c.name, rest.join(", ")));
+        if let Some(pair) = uno_themes(c) {
+            for (t, m) in pair.iter().enumerate() {
+                header(&mut themed[t], c, m);
+                for v in in_c() {
+                    if let Some(x) = value(v, t) {
+                        line(&mut themed[t], Some(t), v, &x);
+                    }
                 }
             }
-            None => {
-                let Some(m) = c.modes.first() else { continue };
-                header(&mut plain, c, m);
-                in_c().for_each(|v| entry(&mut plain, "this", v, &theme_modes[0]));
+            let rest: Vec<&str> = c.modes.iter().filter(|m| pair.iter().all(|p| p.id != m.id)).map(|m| m.name.as_str()).collect();
+            if !rest.is_empty() {
+                warnings.push(format!("`{}`: modes {} have no theme dictionary: left out", c.name, rest.join(", ")));
+            }
+            continue;
+        }
+        let Some(m) = c.modes.first() else { continue };
+        let mut headed = [false; 3];
+        let mut put = |out: &mut String, i: usize, t: Option<usize>, v: &Variable, x: &str| {
+            if !std::mem::replace(&mut headed[i], true) {
+                header(out, c, m);
+            }
+            line(out, t, v, x);
+        };
+        for v in in_c() {
+            match [value(v, 0), value(v, 1)] {
+                // An alias into a themed collection differs by theme: it goes in both.
+                [Some(l), Some(d)] if l != d => {
+                    put(&mut themed[0], 0, Some(0), v, &l);
+                    put(&mut themed[1], 1, Some(1), v, &d);
+                }
+                [Some(x), _] | [None, Some(x)] => put(&mut plain, 2, None, v, &x),
+                [None, None] => {}
             }
         }
     }
+    warnings.extend(notes);
     let mut out = String::from(
         "// Variables exported from FigCraft as Uno Platform theme resources. Merge them into the app's\n\
          // resources: Resources.MergedDictionaries.Add(new VariableResources());\n\
@@ -448,7 +492,7 @@ fn uno(doc: &Document, colls: &[&Collection], warnings: &mut Vec<String>) -> Str
          public sealed class VariableResources : ResourceDictionary\n{\n    public VariableResources()\n    {\n",
     );
     out.push_str(&plain);
-    if colls.iter().any(|c| uno_themes(c).is_some()) {
+    if themed.iter().any(|t| !t.is_empty()) {
         for (t, name) in ["Light", "Dark"].iter().enumerate() {
             let local = name.to_ascii_lowercase();
             out.push_str(&format!(

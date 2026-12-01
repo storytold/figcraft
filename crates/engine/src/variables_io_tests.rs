@@ -629,12 +629,17 @@ fn variables_export_as_uno_theme_resources() {
     ex(&mut s, "variable.create", json!({"collection": "Brand", "name": "ink", "type": "color", "value": {"alias": "color/primary"}}));
     ex(&mut s, "variable.createCollection", json!({"name": "Spacing"}));
     ex(&mut s, "variable.create", json!({"collection": "Spacing", "name": "gap", "type": "number", "value": 8}));
+    ex(&mut s, "variable.create", json!({"collection": "Spacing", "name": "tint", "type": "color", "value": {"alias": "color/primary"}}));
+    ex(&mut s, "variable.create", json!({"collection": "Spacing", "name": "long", "type": "string", "value": "x".repeat(10_001)}));
     let r = ex(&mut s, "variable.export", json!({"format": "uno"}));
     let cs = r["text"].as_str().unwrap();
     let (base, themes) = cs.split_once("var light").unwrap();
     let (light, dark) = themes.split_once("var dark").unwrap();
     // A collection of one mode is in the dictionary itself, the others in each theme.
     assert!(base.contains("this[\"Gap\"] = 8d;"), "{cs}");
+    // A one-mode variable that reads a themed one differs by theme, so it is in each theme.
+    assert!(!base.contains("[\"Tint\"]") && dark.contains("dark[\"Tint\"] = new SolidColorBrush(Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));"), "{cs}");
+    assert!(light.contains("light[\"Tint\"] = new SolidColorBrush(Color.FromArgb(0x80, 0x00, 0x00, 0xFF));"), "{cs}");
     for want in [
         "[\"ColorPrimary\"] = new SolidColorBrush(Color.FromArgb(0x80, 0x00, 0x00, 0xFF));",
         "[\"Radius\"] = new CornerRadius(4d);",
@@ -654,11 +659,12 @@ fn variables_export_as_uno_theme_resources() {
     ] {
         assert!(dark.contains(want), "{want:?} in\n{dark}");
     }
-    assert!(r["warnings"][0].as_str().unwrap().contains("Contrast"), "{r}");
-    // Keys stay the same when only some collections are exported, and a file without themed
-    // collections writes no theme dictionaries.
+    let warned = |what: &str| r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains(what));
+    // A third mode and a string longer than C# literals are written are both reported.
+    assert!(warned("Contrast") && warned("`long`: cut"), "{r}");
+    // Keys stay the same when only some collections are exported; an alias still reads its theme.
     let only = ex(&mut s, "variable.export", json!({"format": "uno", "collections": ["Spacing"]}))["text"].as_str().unwrap().to_string();
-    assert!(only.contains("this[\"Gap\"] = 8d;") && !only.contains("ThemeDictionaries"), "{only}");
+    assert!(only.contains("this[\"Gap\"] = 8d;") && only.contains("dark[\"Tint\"]") && !only.contains("Radius"), "{only}");
 }
 
 #[test]

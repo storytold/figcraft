@@ -1578,10 +1578,13 @@ identifiers kept apart, aliases are resolved to their value in that mode) or as 
 resources (`format: "uno"`: one C# file, a `VariableResources` class deriving from `ResourceDictionary`
 for `Resources.MergedDictionaries`; a collection of two or more modes fills the `Light` and `Dark`
 theme dictionaries with the modes of those names, else its first two, other modes left out with a
-warning, and a collection of one mode the dictionary itself; colours as `SolidColorBrush`, numbers
+warning, and a collection of one mode the dictionary itself, except a variable whose value differs
+by theme (an alias into a themed collection), which goes in both themes; colours as `SolidColorBrush`, numbers
 that measure corner radii as `CornerRadius` and other numbers as `double`, strings and `bool`s; keys
 are the variable names in PascalCase, unique per file whatever `collections` exports; aliases and
-colour calculations are resolved in each theme, every collection in its mode for that theme) or as DTCG design tokens
+colour calculations are resolved in each theme, every collection in its mode for that theme;
+`warnings` names a variable that resolves to no value, left out, and a string cut at 10,000
+characters) or as DTCG design tokens
 (`format: "dtcg"`, format 2025.10: a group per collection, a token per variable nested by the `/`
 parts of its name, colours as `colorSpace`/`components` objects, numbers as px dimensions or plain
 numbers, aliases as `{group.token}`; strings, booleans, every mode's value and scopes under
