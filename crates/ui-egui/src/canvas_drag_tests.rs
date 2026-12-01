@@ -12,7 +12,7 @@ use serde_json::json;
 use crate::layers_drag_tests::Ui;
 
 /// Frames until the render worker has nothing in flight (a few seconds at most).
-fn settle(u: &mut Ui) {
+pub(crate) fn settle(u: &mut Ui) {
     for _ in 0..300 {
         u.frame(vec![]);
         if u.app.worker.as_ref().is_some_and(|w| !w.in_flight()) {
@@ -139,7 +139,7 @@ fn frame_with_child(effects: bool) -> (Ui, figcraft_doc::NodeId, egui::Pos2) {
     (u, f, p)
 }
 
-fn drag_frames(u: &mut Ui, p: egui::Pos2, n: u32) {
+pub(crate) fn drag_frames(u: &mut Ui, p: egui::Pos2, n: u32) {
     for k in 1..=n {
         u.frame(vec![Event::PointerMoved(p + vec2(k as f32 * 7.0, k as f32 * 3.0))]);
     }
@@ -184,12 +184,16 @@ fn dragging_a_plain_frame_draws_its_sprite_with_the_outline() {
 }
 
 #[test]
-fn a_frame_with_effects_on_itself_keeps_the_old_path() {
-    let (mut u, _f, p) = frame_with_child(true);
+fn a_frame_with_a_shadow_on_itself_drags_as_a_sprite() {
+    // Its own effects are drawn into the sprite (#2853): the shadow moves with it.
+    let (mut u, f, p) = frame_with_child(true);
     u.button(p, true);
     drag_frames(&mut u, p, 4);
-    assert!(u.app.canvas.sprite_rect(&u.app).is_none());
-    assert_eq!(u.app.canvas.submitted_skip(), Some(&[][..]));
+    let sprite = u.app.canvas.sprite_rect(&u.app).expect("a sprite");
+    let zoom = u.app.session.ds().unwrap().view.zoom;
+    assert!(f64::from(sprite.height()) > 200.0 * zoom + 8.0, "the shadow below the frame is in it: {sprite:?}");
+    assert_eq!(u.app.canvas.submitted_skip(), Some(&[f][..]));
+    assert_eq!(u.app.canvas.sprite_shown_shift(&u.app), None, "nothing in it reads what lies under it");
     u.button(p + vec2(30.0, 10.0), false);
 }
 

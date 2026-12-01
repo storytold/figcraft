@@ -513,10 +513,17 @@ pub fn render_area_at(doc: &Document, ids: &[NodeId], b: Rect, scale: f64, time:
 /// them on that page, clipped to the area (#2213). Only `ids` are drawn; the layers above stay
 /// out. Without such an effect it is [`render_area`].
 pub fn render_area_over(doc: &Document, ids: &[NodeId], page_layers: &[NodeId], b: Rect, scale: f64) -> Option<Pixmap> {
-    area_at(doc, ids, Some(page_layers), b, scale, 0.0)
+    area_at(doc, ids, Some((page_layers, (0.0, 0.0))), b, scale, 0.0)
 }
 
-fn area_at(doc: &Document, ids: &[NodeId], page_layers: Option<&[NodeId]>, b: Rect, scale: f64, time: f64) -> Option<Pixmap> {
+/// [`render_area_over`] for layers on their way `by` (page units) from where `doc` has them (a
+/// drag): they are drawn as they are in `doc`, over area `b`, but their background blur or glass
+/// reads what lies under them `by` away, so the image shows them as they look there, moved back.
+pub fn render_area_moved(doc: &Document, ids: &[NodeId], page_layers: &[NodeId], b: Rect, scale: f64, by: (f64, f64)) -> Option<Pixmap> {
+    area_at(doc, ids, Some((page_layers, by)), b, scale, 0.0)
+}
+
+fn area_at(doc: &Document, ids: &[NodeId], over: Option<(&[NodeId], (f64, f64))>, b: Rect, scale: f64, time: f64) -> Option<Pixmap> {
     let scale = if scale.is_finite() && scale > 0.0 { scale.min(64.0) } else { 1.0 };
     let w = (b.width() * scale - 1e-6).ceil().max(1.0);
     let h = (b.height() * scale - 1e-6).ceil().max(1.0);
@@ -526,7 +533,7 @@ fn area_at(doc: &Document, ids: &[NodeId], page_layers: Option<&[NodeId]>, b: Re
     let view = View { origin: (b.x0, b.y0), scale, width: w as u32, height: h as u32 };
     let mut pix = new_pixmap(view.width, view.height)?;
     // What the backdrop effects read: the page under the first layer, with the margin they reach.
-    let reach = page_layers.and_then(|_| {
+    let reach = over.and_then(|_| {
         ids.iter()
             .flat_map(|i| doc.subtree(*i))
             .filter_map(|i| doc.node(i))
@@ -534,12 +541,12 @@ fn area_at(doc: &Document, ids: &[NodeId], page_layers: Option<&[NodeId]>, b: Re
             .map(|n| backdrop::pad(n, scale))
             .max()
     });
-    let beneath = match (page_layers, ids.first(), reach) {
-        (Some(layers), Some(first), Some(m)) => {
+    let beneath = match (over, ids.first(), reach) {
+        (Some((layers, by)), Some(first), Some(m)) => {
             let m = i32::try_from(m).unwrap_or(0);
             let p = f64::from(m) / scale;
             let around = View {
-                origin: (b.x0 - p, b.y0 - p),
+                origin: (b.x0 + by.0 - p, b.y0 + by.1 - p),
                 scale,
                 width: view.width.saturating_add(m.unsigned_abs() * 2),
                 height: view.height.saturating_add(m.unsigned_abs() * 2),
@@ -711,6 +718,8 @@ pub fn png_insert_chunk(png: Vec<u8>, kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
     out
 }
 
+#[cfg(test)]
+mod area_moved_tests;
 #[cfg(test)]
 mod backdrop_shadow_tests;
 #[cfg(test)]

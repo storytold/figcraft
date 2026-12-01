@@ -155,6 +155,11 @@ impl CanvasState {
     pub(crate) fn sprite_rect(&self, app: &FigApp) -> Option<Rect> {
         drag_sprite::screen_rect(app, 1.0)
     }
+
+    /// The shift the drag sprite's texture shows its layers at, when it is rendered again as it moves.
+    pub(crate) fn sprite_shown_shift(&self, app: &FigApp) -> Option<(f64, f64)> {
+        drag_sprite::shown_shift(app)
+    }
 }
 
 impl Default for CanvasState {
