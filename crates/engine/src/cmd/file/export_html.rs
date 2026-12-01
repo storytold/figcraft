@@ -132,8 +132,12 @@ fn link_of(doc: &Document, node: NodeId, index: &HashMap<NodeId, usize>, left_ou
                     None
                 }
             };
-            if link.is_none() {
-                link = found;
+            match (&link, found) {
+                (None, found) => link = found,
+                (Some(_), Some(_)) => {
+                    left_out.insert("a click's links after its first".into());
+                }
+                (Some(_), None) => {}
             }
         }
     }
