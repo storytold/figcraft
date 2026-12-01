@@ -536,8 +536,10 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             // The UI runtime FigCraft's egui UI is hosted by, before the first pass.
             figcraft_ui_egui::framework::install(&cc.egui_ctx)?;
-            if let Some(state) = &cc.wgpu_render_state {
-                graphics.opened(&state.adapter.get_info());
+            if let Some(state) = &cc.wgpu_render_state
+                && graphics.opened(&state.adapter.get_info())
+            {
+                return Err("Direct3D 12 drew on the processor (WARP): starting again with OpenGL offered".into());
             }
             with_app(|fig| fig.services.set_egui_context(&cc.egui_ctx));
             // winit's own Quit (⌘Q) ends the process through `terminate:` without ever asking the

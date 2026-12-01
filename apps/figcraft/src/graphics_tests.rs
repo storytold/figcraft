@@ -6,10 +6,10 @@
 use std::time::Duration;
 
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuError, WgpuSetup, WgpuSetupCreateNew};
-use eframe::wgpu::{Backends, Dx12Compiler, InstanceFlags, PowerPreference};
+use eframe::wgpu::{AdapterInfo, Backend, Backends, DeviceType, Dx12Compiler, InstanceFlags, PowerPreference};
 
 use crate::control_server::bind;
-use crate::graphics::{ATTEMPT_ENV, Attempt, Plan, STARTUP_FRAMES, apply, attempts, current, names, next, port_wait};
+use crate::graphics::{ATTEMPT_ENV, Attempt, Plan, STARTUP_FRAMES, WARP_ENV, apply, attempts, current, names, next, port_wait};
 
 /// What eframe offers when `WGPU_BACKEND` isn't set.
 const DEFAULTS: Backends = Backends::PRIMARY.union(Backends::GL);
@@ -155,4 +155,19 @@ fn a_failure_that_starts_nothing_again_ends_with_the_error() {
     assert!(plan.finish(Err(eframe::Error::AppCreation("no app".into())), 0, true).is_err());
     let graphics = eframe::Error::Wgpu(WgpuError::NoSurfaceFormatsAvailable);
     assert!(plan.finish(Err(graphics), STARTUP_FRAMES, true).is_err());
+}
+
+#[test]
+fn only_a_window_on_direct3d_software_starts_again_and_only_on_windows() {
+    if [ATTEMPT_ENV, WARP_ENV, "WGPU_BACKEND"].iter().any(|v| std::env::var_os(v).is_some()) {
+        return;
+    }
+    let plan = Plan::configure(&mut WgpuConfiguration::default());
+    assert_eq!(plan.opened(&AdapterInfo::new(DeviceType::Cpu, Backend::Dx12)), cfg!(windows), "WARP draws on the processor");
+    for gpu in [DeviceType::DiscreteGpu, DeviceType::IntegratedGpu, DeviceType::Other] {
+        assert!(!plan.opened(&AdapterInfo::new(gpu, Backend::Dx12)), "a Direct3D 12 GPU stays: {gpu:?}");
+    }
+    assert!(!plan.opened(&AdapterInfo::new(DeviceType::Cpu, Backend::Gl)), "another backend's software renderer has nothing better to go to");
+    // The last answer is the one `finish` acts on: a window on a GPU starts nothing again.
+    assert!(plan.finish(Err(eframe::Error::AppCreation("no app".into())), 0, true).is_err());
 }
