@@ -40,7 +40,10 @@ pub fn start() {
         // the canvas. `?save=managed` (or `data-save="managed"` on the canvas) opts the host in to
         // confirmed saves: a document save waits for its `saved` (`host_saves`).
         let confirms_saves = crate::query::confirms_saves(&query(), canvas.get_attribute("data-save").as_deref());
-        let bridge = crate::host::Bridge::connect(&canvas, confirms_saves);
+        // The server the page names for itself: the default for sharing, and the only one a host's
+        // `figcraft:publish` goes to.
+        let page_server = page_meta("figcraft-server").as_deref().and_then(crate::query::page_server);
+        let bridge = crate::host::Bridge::connect(&canvas, confirms_saves, page_server.clone());
         let app_bridge = bridge.clone();
         let mut options = eframe::WebOptions::default();
         // `?webgl`: force the WebGL2 backend (troubleshooting, and headless browsers whose WebGPU
@@ -66,7 +69,7 @@ pub fn start() {
                     // starts with one new document.
                     let mut session = if app_bridge.is_some() { Session::empty() } else { Session::new() };
                     // The host names its own server: the default for sharing, codes and the team list.
-                    if let Some(server) = page_meta("figcraft-server").as_deref().and_then(crate::query::page_server) {
+                    if let Some(server) = page_server {
                         session.prefs.publish_server = server;
                     }
                     crate::kept::restore_name(&mut session, local_storage().and_then(|s| s.get_item(NAME_KEY).ok().flatten()));

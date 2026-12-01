@@ -143,6 +143,8 @@ unsaved changes. Two opt-in transports carry the same messages:
 | `figcraft:saved` | page → app | `id`: the page stored the `figcraft:save` that carried this `id` (only with confirmed saves) |
 | `figcraft:dirty` | app → page | `dirty`: unsaved changes appeared or went away |
 | `figcraft:failed` | app → page | `error`, and `id` for a save the page didn't confirm in time: the app couldn't start (no WebGPU or WebGL2, for example), or that save counts as not stored |
+| `figcraft:publish` | page → app | `name` (optional): publish the open file to the server the page names in `<meta name="figcraft-server">` (below) |
+| `figcraft:published` | app → page | `file`, `name`, `edit`, `view` once the server has the file (its id, its name there, and the links to edit and to view it), or `error` |
 
 Files reach the page through the app's download service, the path this web build saves by: Save As
 (and a Save of a document with no file yet), the `.fig` copy, the export panel and its dialog,
@@ -175,6 +177,26 @@ must say so itself. A page that wants the app to wait opts in with `&save=manage
 There is no message yet for a page to refuse a save with a reason; until the shared contract has
 one, a page that can't store a file leaves it unconfirmed and the save fails at the timeout.
 
+### Publishing to the page's server
+
+A page served beside its own `figcraft-server` (named in `<meta name="figcraft-server">`, see Live
+sessions) can ask for the open file to be put on that server, so the team finds it there: send
+`figcraft:open`, then `figcraft:publish` (`{ name }`, or `{}` for the file's own name); a publish
+sent while that file is still opening waits for it.
+
+- The app opens File ▸ Publish to server… for the file in front, addressed to the page's server
+  and with that name. **The user still presses Publish**: the page can't publish without them, as
+  in the app. The dialog asks the server whether it is open to the public and shows its terms; a
+  server that needs its key takes it only when the user types it into the address.
+- The page gets `figcraft:published` with `file`, `name`, `edit` and `view` once the server has the
+  file. A file put on an open server without the key also shows the user its owner token, once,
+  as the dialog always does; the page never gets the token.
+- Otherwise it gets `{ error }`, and nothing was published to its server: `"cancelled"` when the
+  user closed the dialog (or switched files) without publishing; the reason when the page names no
+  server, no file is open, another `figcraft:publish` still waits, the publish failed, or the
+  user changed the address to another server (that file's links aren't sent to the page).
+- Only the server in the page's meta tag is ever used: a server or URL in the message is ignored.
+
 ### Same-document host mode
 
 The host application loads the wasm-bindgen module itself and gives FigCraft one of its own
@@ -188,9 +210,10 @@ canvas — the exact value `page` — and the canvas keeps the id the app looks 
 
 The page and the app then talk with DOM `CustomEvent`s on the canvas instead of `postMessage`. The
 app dispatches the same messages it would post to a parent — `figcraft:ready`, `figcraft:save`,
-`figcraft:dirty`, `figcraft:failed` — with the message fields (without the type) as the event's
-`detail`, and it opens a document when the page dispatches a `figcraft:open` event with
-`detail: { name, bytes }`. Events do not bubble, so listen on the canvas itself (two editors on
+`figcraft:dirty`, `figcraft:failed`, `figcraft:published` — with the message fields (without the
+type) as the event's `detail`, and it opens a document when the page dispatches a `figcraft:open`
+event with `detail: { name, bytes }` (and offers to publish it on `figcraft:publish` with
+`detail: { name }`). Events do not bubble, so listen on the canvas itself (two editors on
 one page can't hear each other).
 
 Add the listeners before `init`: the app announces itself with `figcraft:ready` while `init` is
@@ -234,13 +257,13 @@ await init({ module_or_path: "./figcraft-web-<hash>_bg.wasm" });
   present it takes precedence, so a same-origin framed page uses the parent bridge, while an
   unframed or cross-origin page gets no bridge and keeps normal downloads.
 
-The messages and both transports are the shared contract of [`craft-web-host`](https://github.com/storytold/craft-libs/tree/main/crates/web-host) (storytold/craft-libs#420), the same for every Craft app: its README lists every message, including `saved`, with the compatibility notes. In `figcraft:ready`, `version` is the contract's (`"1"`) and `appVersion` is this app's release. FigCraft reads bytes, so a host sends `bytes`, not a `File`.
+The messages and both transports are the shared contract of [`craft-web-host`](https://github.com/storytold/craft-libs/tree/main/crates/web-host) (storytold/craft-libs#420), the same for every Craft app: its README lists every message, including `saved`, with the compatibility notes. In `figcraft:ready`, `version` is the contract's (`"1"`) and `appVersion` is this app's release. FigCraft reads bytes, so a host sends `bytes`, not a `File`. `figcraft:publish` and `figcraft:published` are FigCraft's own (the contract has no message for a server): they travel the same way, with the same checks.
 
 ### Trust and limits
 
-- **Who is trusted.** In page host mode the page and FigCraft share one document, so any script on the page can drive the app: open files in it and receive what it saves. Use this mode only for a page you control. The iframe mode (`?host=parent`) answers only the parent window, on the page's own origin.
+- **Who is trusted.** In page host mode the page and FigCraft share one document, so any script on the page can drive the app: open files in it, receive what it saves and offer to publish the open file to the page's server (the user still confirms). Use this mode only for a page you control. The iframe mode (`?host=parent`) answers only the parent window, on the page's own origin.
 - **Files from the host are untrusted input.** An opened file goes through the same reading as one picked with File ▸ Open or dropped on the window, with the same format limits; before it is copied into the app's memory, its size is checked against the host open limit (512 MB) and a larger file is refused, and a name is cut to 255 characters.
-- **The event and message names are the interface.** `figcraft:ready`, `figcraft:open`, `figcraft:save`, `figcraft:saved`, `figcraft:dirty` and `figcraft:failed`, and the fields they carry (the same as the `?host=parent` messages), stay stable; changing one is a breaking change.
+- **The event and message names are the interface.** `figcraft:ready`, `figcraft:open`, `figcraft:save`, `figcraft:saved`, `figcraft:dirty`, `figcraft:failed`, `figcraft:publish` and `figcraft:published`, and the fields they carry (the same as the `?host=parent` messages), stay stable; changing one is a breaking change.
 
 ## Renderer selection and fallback flags
 

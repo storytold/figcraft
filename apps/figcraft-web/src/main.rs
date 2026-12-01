@@ -22,7 +22,8 @@
 //! - host mode: `?host=parent` (a same-origin page embedding FigCraft in an `<iframe>`) or
 //!   `data-host="page"` on the canvas (the page's own document) hands the page the app's files
 //!   instead of downloading them and reports unsaved changes (`host`); with `?save=managed` (or
-//!   `data-save="managed"`) a document save waits for the page's confirmation (`host_saves`);
+//!   `data-save="managed"`) a document save waits for the page's confirmation (`host_saves`); the
+//!   page can ask for the open file to be published to its own server (`host_publish`);
 //!
 //! URL query flags: `?webgl` forces the WebGL2 backend instead of WebGPU; `?control` installs
 //! `window.figcraft`, the page's control channel (`api.rs`), which is off without it; `?host=parent`
@@ -39,6 +40,10 @@
 mod api;
 #[cfg(target_arch = "wasm32")]
 mod host;
+#[cfg(any(target_arch = "wasm32", test))]
+mod host_publish;
+#[cfg(test)]
+mod host_publish_tests;
 #[cfg(any(target_arch = "wasm32", test))]
 mod host_saves;
 #[cfg(any(target_arch = "wasm32", test))]
