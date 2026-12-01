@@ -871,8 +871,7 @@ impl Ctx<'_> {
         if !ratio.is_finite() {
             return;
         }
-        let large = size >= 24.0 || (size >= 18.0 && weight >= 700);
-        let need = if large { 3.0 } else { 4.5 };
+        let need = super::contrast::needed(Some(super::contrast::large_text(size, weight)), false);
         if ratio >= need {
             return;
         }
@@ -1131,7 +1130,8 @@ fn border_is_strong(doc: &Document, n: &Node) -> bool {
     }
 }
 
-fn blend(fg: Color, bg: Color) -> Color {
+/// `fg` composited over an opaque `bg` by its alpha.
+pub(super) fn blend(fg: Color, bg: Color) -> Color {
     let a = fg.a;
     Color::new(fg.r * a + bg.r * (1.0 - a), fg.g * a + bg.g * (1.0 - a), fg.b * a + bg.b * (1.0 - a), 1.0)
 }
