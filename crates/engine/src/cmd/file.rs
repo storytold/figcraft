@@ -34,8 +34,8 @@ use export::{export, export_frames_pdf, export_layers, pdf_bytes};
 use load::font_report;
 pub use load::{MAX_DOCUMENT_FILE, load, load_bytes, load_path};
 #[cfg(test)]
-pub(crate) use load::{installed_family, sketch_line};
-pub(crate) use load::{load_fig, read_capped, recovered, recovered_from, variables_param, write};
+pub(crate) use load::{installed_family, load_fig, sketch_line};
+pub(crate) use load::{load_fig_pasted, read_capped, recovered, recovered_from, variables_param, write};
 pub use open::MAX_RECENT;
 pub use open::RefreshFailure;
 #[cfg(test)]

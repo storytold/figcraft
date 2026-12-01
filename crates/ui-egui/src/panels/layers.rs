@@ -107,6 +107,9 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) -> bool {
         (Icon::Assets, tr("Assets"), Some(LeftTab::Assets)),
         (Icon::Styles, tr("Variables"), None),
     ];
+    // The Agent sits with the file tabs on the desktop: it takes the whole panel while it is open.
+    #[cfg(not(target_arch = "wasm32"))]
+    items.insert(2, (Icon::Comment, tr("Agent"), Some(LeftTab::Agent)));
     if crate::dialogs::plugins_ui::any_docked(app) {
         items.push((Icon::Actions, tr("Plugins"), Some(LeftTab::Plugins)));
     }
@@ -138,6 +141,9 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) -> bool {
                         app.ui.open_left_panel();
                     }
                     app.ui.versions = Default::default();
+                    // Remember whether the window should open on the Agent tab next time.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    app.chat.remember_tab(tb == LeftTab::Agent && !app.ui.left_collapsed);
                 }
                 None => {
                     app.ui.variables.get_or_insert_with(Default::default);
@@ -156,6 +162,12 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
         crate::versions::panel(app, ui);
         return;
     }
+    // The Agent tab is the conversation alone: no file header, Pages or Layers.
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.ui.left_tab == LeftTab::Agent {
+        crate::chat::panel(app, ui);
+        return;
+    }
     let t = Tokens::get(ui.ctx());
     let full = ui.max_rect();
     // Header: file name (or "Assets") + branch menu + collapse.
@@ -167,6 +179,8 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
     if let Some(title) = match app.ui.left_tab {
         LeftTab::Assets => Some(tr("Assets")),
         LeftTab::Plugins => Some(tr("Plugins")),
+        // Reached only in the browser build, where the tab has no conversation.
+        LeftTab::Agent => Some(tr("Agent")),
         LeftTab::File => None,
     } {
         ui.painter().text(pos2(fx(head.min.x + 16.0), head.min.y + 24.0), align, title, semibold(13.0), t.text);
@@ -208,7 +222,8 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
     }
     ui.painter().line_segment([head.left_bottom(), head.right_bottom()], Stroke::new(1.0, t.border));
     match app.ui.left_tab {
-        LeftTab::File => {
+        // The browser build has no agent: its tab shows the file.
+        LeftTab::File | LeftTab::Agent => {
             pages(app, ui);
             layers(app, ui);
         }

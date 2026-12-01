@@ -18,6 +18,8 @@ pub mod a11y;
 pub mod bidi;
 pub mod canvas;
 pub mod channel;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod chat;
 pub mod cjk;
 mod combo_menu;
 pub mod control;
@@ -28,6 +30,7 @@ pub mod i18n;
 pub mod icons;
 pub mod live;
 pub mod menus;
+pub mod motion;
 mod packed;
 pub mod pending_open;
 pub mod popover;
@@ -55,6 +58,8 @@ mod board_mind_outline_ui_tests;
 mod board_picker_tests;
 #[cfg(test)]
 mod board_ui_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod chat_tests;
 #[cfg(test)]
 mod cjk_ui_size_tests;
 #[cfg(test)]
@@ -244,6 +249,10 @@ mod menu_scroll_tests;
 mod mirror_tests;
 #[cfg(test)]
 mod missing_fonts_tests;
+#[cfg(test)]
+mod motion_animation_tests;
+#[cfg(test)]
+mod motion_timeline_tests;
 #[cfg(test)]
 mod naming_tests;
 #[cfg(test)]
@@ -532,6 +541,11 @@ pub struct UiState {
     pub right_tab: RightTab,
     /// The tab of the previous frame, to see the right panel change mode.
     pub last_right_tab: RightTab,
+    /// The Motion timeline under the canvas: open, and its playhead and selection.
+    pub motion_open: bool,
+    pub motion: motion::MotionUi,
+    /// The right panel's width before Motion mode widened it to the inspector.
+    pub motion_right_width: Option<f32>,
     pub left_tab: LeftTab,
     pub pages_open: bool,
     /// Pages panel search: open, and the case-insensitive name filter.
@@ -777,6 +791,9 @@ impl Default for UiState {
             field_selection: None,
             right_tab: RightTab::Design,
             last_right_tab: RightTab::Design,
+            motion_open: false,
+            motion: motion::MotionUi::default(),
+            motion_right_width: None,
             left_tab: LeftTab::File,
             pages_open: true,
             page_search: false,
@@ -930,6 +947,9 @@ pub struct FigApp {
     panels_unsaved: bool,
     /// Control-channel requests waiting for the next frame.
     pub control_queue: Vec<ControlRequest>,
+    /// The in-app agent's panel: its conversation, the provider settings and the worker thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub chat: chat::Chat,
     /// Windows a control request waits for: the window's pass count when the wait began and the
     /// app-clock time it began, to tell a window that stopped drawing ([`control::background`]).
     control_waits: std::collections::BTreeMap<u64, (u64, f64)>,

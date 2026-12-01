@@ -41,6 +41,8 @@ mod map;
 #[cfg(test)]
 mod missing_image_tests;
 #[cfg(test)]
+mod paste_relink_tests;
+#[cfg(test)]
 mod paste_style_tests;
 #[cfg(test)]
 mod prop_value_tests;
@@ -73,14 +75,14 @@ use std::collections::BTreeMap;
 
 use figcraft_doc::{Document, FileKind};
 
-pub use export::export;
+pub use export::{SCHEMA as EXPORT_SCHEMA, export, pack_canvas};
 
 use crate::FormatError;
 #[cfg(test)]
 use craft_fig::rest::MAX_FIG_NODES;
 pub(crate) use craft_fig::rest::layer_budget;
-use craft_fig::{Archive, Limits, decode_canvas, embedded_aliases, embedded_copies, kiwi};
-pub use craft_fig::{JAM_HEADER, is_fig};
+use craft_fig::{Archive, Limits, decode_canvas, embedded_aliases, embedded_copies};
+pub use craft_fig::{JAM_HEADER, is_fig, kiwi};
 #[cfg(test)]
 use craft_fig::{MAX_CANVAS, chunks, network};
 pub(crate) use craft_figma_rest::style_name;
@@ -106,6 +108,14 @@ pub fn import(bytes: &[u8], name: &str) -> Result<(Document, Vec<String>), Forma
     import_with_budget(bytes, name, false).map(|imported| (imported.doc, imported.warnings)).map_err(|e| e.error)
 }
 
+/// [`try_import`] for layers pasted from the clipboard: each main also keeps the identity it had in
+/// the design app (`fig.guid`, `fig.key`; instances keep `fig.main`) in its plugin data, so
+/// instances pasted later can link to it (#2022). A file that is opened carries none.
+pub fn try_import_pasted(bytes: &[u8], name: &str) -> Option<Result<(Document, Vec<String>), FormatError>> {
+    is_fig(bytes)
+        .then(|| import_inner(bytes, name, MAX_IMAGE_BYTES, false, true).map(|imported| (imported.doc, imported.warnings)).map_err(|e| e.error))
+}
+
 /// Information about an import that reached a limit where a larger budget is available.
 #[derive(Debug)]
 pub struct ImportFailure {
@@ -127,12 +137,12 @@ pub struct Imported {
 
 /// Try the same import with more room within the existing ceilings, on a 64-bit host.
 pub fn import_with_budget(bytes: &[u8], name: &str, higher: bool) -> Result<Imported, ImportFailure> {
-    import_inner(bytes, name, MAX_IMAGE_BYTES, higher)
+    import_inner(bytes, name, MAX_IMAGE_BYTES, higher, false)
 }
 
 #[cfg(test)]
 fn import_with_image_limit(bytes: &[u8], name: &str, image_limit: u64) -> Result<(Document, Vec<String>), FormatError> {
-    import_inner(bytes, name, image_limit, false).map(|imported| (imported.doc, imported.warnings)).map_err(|e| e.error)
+    import_inner(bytes, name, image_limit, false, false).map(|imported| (imported.doc, imported.warnings)).map_err(|e| e.error)
 }
 
 /// More room for this file only, kept within the decoder and mapper's hard caps.
@@ -147,7 +157,7 @@ fn budgets(packed: usize) -> ((usize, usize), (usize, usize)) {
     }
 }
 
-fn import_inner(bytes: &[u8], name: &str, image_limit: u64, higher: bool) -> Result<Imported, ImportFailure> {
+fn import_inner(bytes: &[u8], name: &str, image_limit: u64, higher: bool, identity: bool) -> Result<Imported, ImportFailure> {
     let mut archive = Archive::open_with(bytes, Limits { max_image: MAX_IMAGE, max_image_total: image_limit }).map_err(fig_err)?;
     // The budgets follow the compressed canvas, which the file itself bounds (its zip member may
     // inflate too).
@@ -176,7 +186,11 @@ fn import_inner(bytes: &[u8], name: &str, image_limit: u64, higher: bool) -> Res
         canonical_image_refs(&mut json, &aliases);
     }
     let images = |r: &str| archive.image(r).or_else(|| embedded.get(r).map(|b| b.to_vec()));
-    let (mut doc, more) = crate::rest::import_with_networks(&json, &images, networks, max_nodes)?;
+    let (mut doc, more) = if identity {
+        crate::rest::import_with_identity(&json, &images, networks, max_nodes)?
+    } else {
+        crate::rest::import_with_networks(&json, &images, networks, max_nodes)?
+    };
     let skipped = archive.images_skipped();
     if skipped > 0 {
         warnings.push(format!("{skipped} ZIP image(s) skipped by the total ZIP image byte budget ({image_limit} bytes)"));

@@ -1,6 +1,7 @@
 //! Nodes: one struct with the properties every node can have, and a kind with per-type data.
 
 use crate::NodeId;
+use crate::anim::motion::NodeMotion;
 use crate::props::{
     AutoLayout, ChildLayout, Constraints, Corners, Effect, EffectKind, ExportSetting, LayoutGrid, SPREAD_MITER_LIMIT, Shadow, StrokeAlign, StrokeCap,
     StrokeProps,
@@ -149,6 +150,7 @@ pub enum NodeKind {
 fn page_bg() -> Color {
     Color::DEFAULT_PAGE
 }
+
 fn tau() -> f64 {
     std::f64::consts::TAU
 }
@@ -514,6 +516,9 @@ pub struct Node {
     pub exports: Vec<ExportSetting>,
     #[serde(default, skip_serializing_if = "is_default")]
     pub interactions: Vec<Interaction>,
+    /// Motion (keyframe) animation: property tracks and clips. Empty for most nodes.
+    #[serde(default, skip_serializing_if = "NodeMotion::is_empty")]
+    pub motion: NodeMotion,
     #[serde(default, skip_serializing_if = "is_default")]
     pub overflow: Overflow,
     #[serde(default, skip_serializing_if = "is_default")]
@@ -694,7 +699,24 @@ mod guides_key {
     }
 }
 
+/// The plugin-data keys that tie a main to the file it was pasted from (`fig.guid`, `fig.key`,
+/// `fig.file`); `fig.main` (an instance's pointer at its main) is not among them.
+pub const FIGMA_IDENTITY_KEYS: [&str; 3] = ["fig.guid", "fig.key", "fig.file"];
+
 impl Node {
+    /// Drop the Figma identity of a pasted main from this layer: a copy FigCraft makes is not that
+    /// main, and a second layer holding the identity would take later pastes. Keeps `fig.main`.
+    pub fn drop_figma_identity(&mut self) {
+        for k in FIGMA_IDENTITY_KEYS {
+            self.plugin_data.remove(k);
+        }
+    }
+
+    /// Whether this layer carries a Figma identity (see [`Node::drop_figma_identity`]).
+    pub fn has_figma_identity(&self) -> bool {
+        FIGMA_IDENTITY_KEYS.iter().any(|k| self.plugin_data.contains_key(*k))
+    }
+
     /// A node with Figma's defaults for its kind.
     pub fn new(id: NodeId, kind: NodeKind, name: impl Into<String>, width: f64, height: f64) -> Self {
         let fills = match &kind {
@@ -750,6 +772,7 @@ impl Node {
             guides: Vec::new(),
             exports: Vec::new(),
             interactions: Vec::new(),
+            motion: NodeMotion::default(),
             overflow: Default::default(),
             scroll_position: Default::default(),
             styles: StyleRefs::default(),
