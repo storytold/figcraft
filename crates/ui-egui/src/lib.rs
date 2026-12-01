@@ -119,6 +119,8 @@ mod devmode_tail_tests;
 #[cfg(test)]
 mod display_name_tests;
 #[cfg(test)]
+mod draw_mode_toolbar_tests;
+#[cfg(test)]
 mod drop_position_tests;
 #[cfg(test)]
 mod duplicate_paint_tests;
@@ -608,6 +610,8 @@ pub struct UiState {
     pub tool_flyout: Option<&'static str>,
     /// On a board: the Design panel is shown (boards hide it until asked for).
     pub board_panel: bool,
+    /// The toolbar's Draw mode (the mode switcher's first): the drawing tools each get a button.
+    pub draw_mode: bool,
     pub last_error: Option<String>,
     /// Files dropped on the home screen or the canvas, opened once their card has been on screen
     /// ([`pending_open::pending_opens`]), and the frames it has been drawn.
@@ -798,6 +802,7 @@ impl Default for UiState {
             follow_system: false,
             tool_flyout: None,
             board_panel: false,
+            draw_mode: false,
             last_error: None,
             pending_opens: Vec::new(),
             pending_open_frames: 0,
