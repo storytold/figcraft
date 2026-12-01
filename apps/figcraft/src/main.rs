@@ -537,7 +537,7 @@ fn main() -> eframe::Result {
             // The UI runtime FigCraft's egui UI is hosted by, before the first pass.
             figcraft_ui_egui::framework::install(&cc.egui_ctx)?;
             if let Some(state) = &cc.wgpu_render_state {
-                graphics.opened(&state.adapter.get_info());
+                graphics.opened(&state.adapter.get_info())?;
             }
             with_app(|fig| fig.services.set_egui_context(&cc.egui_ctx));
             // winit's own Quit (⌘Q) ends the process through `terminate:` without ever asking the
