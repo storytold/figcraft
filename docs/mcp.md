@@ -689,11 +689,14 @@ one undo step and returns the ids it made:
   the node's next sibling, as `board.mindMapAdd {relation: sibling}`.
   On a code block it makes the next code block 128 units beside it (`side`, default right), as wide and
   in the same language, not joined (`{id, text, language}`).
-- `board.addConnected {id?, side?: right|below|left|above, edit?}` → `{id, text, connector}`: the
+- `board.addConnected {id?, side?: right|below|left|above, at?, shape?, edit?}` → `{id, text, connector}`: the
   next sticky or shape of the same kind, size and colour on that side of the selected (or edited)
   one, 80 units away, joined to it by a connector the way the Connector tool makes one; one undo
   step. With `edit: true` the app goes on typing in it (the "+" beside a selected sticky or shape
-  in the app does both).
+  in the app does both). `at: [x, y]` (a point of the page) centres it there instead. `shape`
+  (`sticky` or a `board.shape` kind) makes that kind instead: a shape after a shape keeps its
+  size, a shape after a sticky is a new shape's size (the app's picker on a "+" let go on empty
+  board).
 - `board.mindMap {x?, y?, text?, children?, parent?, edit?}` → `{id, text, children: [{id, text, connector}]}`:
   a mind map: a first node (`mindNode`, bold 24, no box; `text` defaults to `Topic`, `x`/`y` to the
   view's centre, in the parent's coordinates) with up to 20 `children` (texts; default `Idea 1`, `Idea 2`, `Idea 3`)

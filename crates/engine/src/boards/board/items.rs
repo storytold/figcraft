@@ -199,8 +199,9 @@ pub fn connected_place(at: (f64, f64), size: (f64, f64), next: (f64, f64), side:
     })
 }
 
-/// `board.addConnected`: the next sticky or shape on a side of one, of the same kind, size and
-/// colour, joined to it by a connector the way the connector tool makes one; one undo step.
+/// `board.addConnected`: the next sticky or shape on a side of one, of the same kind (or the one
+/// asked for), size and colour, joined to it by a connector the way the connector tool makes one;
+/// one undo step.
 pub(super) fn add_connected(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "board.addConnected";
     require(s, cmd)?;
@@ -211,18 +212,30 @@ pub(super) fn add_connected(s: &mut Session, p: &Value) -> Result<Value> {
         .or_else(|| s.selection().first().copied().map(|i| owner_of_text(doc, i).unwrap_or(i)))
         .ok_or_else(|| EngineError::Disabled(cmd.into(), "select a sticky or a shape first".into()))?;
     let n = doc.get(from)?;
-    let shape = match &n.board {
+    let source = match &n.board {
         Some(BoardItem::Sticky { .. }) => None,
         Some(BoardItem::Shape { shape }) => Some(*shape),
         _ => return Err(bad(cmd, "that isn't a sticky or a shape")),
+    };
+    // The next one is of the same kind unless another is asked for (the picker on a drop, #1919).
+    let shape = match string(p, "shape").as_deref() {
+        None => source,
+        Some("sticky") => None,
+        Some(v) => Some(shape_of(cmd, v)?),
     };
     let side = string(p, "side").unwrap_or_else(|| "right".into());
     let parent = n.parent.ok_or_else(|| bad(cmd, "that object has no parent"))?;
     let at = n.transform.translation();
     let colour_of = |n: &Node| n.fills.iter().find_map(Paint::solid_color);
-    let (next, color) = match shape {
-        None => ((STICKY, STICKY), colour_of(n)),
-        Some(_) => ((n.width, n.height), n.children.first().and_then(|c| doc.node(*c)).and_then(colour_of)),
+    let color = match source {
+        None => colour_of(n),
+        Some(_) => n.children.first().and_then(|c| doc.node(*c)).and_then(colour_of),
+    };
+    // A shape after a shape takes its size; a shape after a sticky, a new shape's.
+    let next = match (shape, source) {
+        (None, _) => (STICKY, STICKY),
+        (Some(_), Some(_)) => (n.width, n.height),
+        (Some(_), None) => (SHAPE, SHAPE),
     };
     let color = color.unwrap_or(s.tool.board.sticky);
     let (to_at, from_side, to_side) = connected_place((at.x, at.y), (n.width, n.height), next, &side)
