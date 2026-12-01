@@ -355,7 +355,7 @@ pub fn install_fonts(ctx: &Context, system: bool, cjk: u8) {
         figcraft_text::CRAFT_FONTS
             .iter()
             .filter(move |f| f.family != "Inter" && f.style == "Regular" && BUILT_IN.contains(&f.family) && late(f.family) == last)
-            .map(|f| (format!("craft-{}", f.family), FontData::from_static(f.bytes)))
+            .map(|f| (format!("craft-{}", f.family), crate::cjk::ui_font(f.family, FontData::from_static(f.bytes))))
     };
     let mut extra: Vec<(String, FontData)> = craft(false).collect();
     if system {
@@ -370,7 +370,10 @@ pub fn install_fonts(ctx: &Context, system: bool, cjk: u8) {
         let mut taken = Vec::new();
         extra.extend(crate::bidi::script_fallbacks(&embedded, &mut taken));
         extra.extend(key_symbol_fallbacks(&embedded, &mut taken));
-        extra.extend(crate::cjk::faces(cjk, lang, &embedded).iter().map(|f| system_font(f)));
+        extra.extend(crate::cjk::faces(cjk, lang, &embedded).iter().map(|f| {
+            let (key, data) = system_font(f);
+            (key, crate::cjk::ui_font(&f.family, data))
+        }));
     }
     extra.extend(craft(true));
     let emoji = (system && cjk & crate::cjk::EMOJI != 0).then(color_emoji).flatten();

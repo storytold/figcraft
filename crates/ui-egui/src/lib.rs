@@ -56,6 +56,8 @@ mod board_picker_tests;
 #[cfg(test)]
 mod board_ui_tests;
 #[cfg(test)]
+mod cjk_ui_size_tests;
+#[cfg(test)]
 mod code_connect_panel_tests;
 #[cfg(test)]
 mod emoji_font_tests;
