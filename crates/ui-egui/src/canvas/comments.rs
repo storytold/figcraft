@@ -238,7 +238,7 @@ impl Pin {
             author: c.first.author.clone(),
             resolved: c.resolved,
             unread: c.is_unread_as(me, legacy_user),
-            mine: c.first.author == me || legacy_user.is_some_and(|legacy| c.first.author == legacy),
+            mine: cc::written_by(&c.first.author, me, legacy_user),
             at,
         }
     }
@@ -696,7 +696,7 @@ fn message(
             let when = if m.edited > 0 { trf("{when} · edited", &[("when", &ago(m.created))]) } else { ago(m.created) };
             ui.label(egui::RichText::new(when).font(regular(11.0)).color(t.text_tertiary));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if m.author == cx.me || cx.legacy_user.is_some_and(|legacy| m.author == legacy) {
+                if cc::written_by(&m.author, cx.me, cx.legacy_user) {
                     let menu = Id::unique(("comment_msg_more_menu", id, i));
                     let more = hover_button(
                         ui,
@@ -956,9 +956,7 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
                             act = Some(Act::Run("comment.resolve", json!({"id": id, "resolved": !c.resolved})));
                             ui.close();
                         }
-                        if (c.first.author == me || legacy.is_some_and(|default| c.first.author == default))
-                            && crate::right::menu_item(ui, tr("Delete thread"), "")
-                        {
+                        if cc::written_by(&c.first.author, &me, legacy) && crate::right::menu_item(ui, tr("Delete thread"), "") {
                             act = Some(Act::Run("comment.delete", json!({"id": id})));
                             ui.close();
                         }

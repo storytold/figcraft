@@ -299,10 +299,10 @@ pub fn legacy_default(s: &Session, who: &str) -> Option<&'static str> {
     (s.agent.is_none() && who == user_name(s) && who != DEFAULT_AUTHOR).then_some(DEFAULT_AUTHOR)
 }
 
-/// Whether `m` is `who`'s message in this session, including a placeholder-authored message the
-/// local person wrote before their real name arrived.
-pub fn is_own(s: &Session, m: &Message, who: &str) -> bool {
-    m.author == who || legacy_default(s, who).is_some_and(|default| m.author == default)
+/// Whether a message signed `author` is `who`'s, counting `legacy_user` ([`legacy_default`]) as
+/// `who`: a placeholder-authored message the local person wrote before their real name arrived.
+pub fn written_by(author: &str, who: &str, legacy_user: Option<&str>) -> bool {
+    author == who || legacy_user == Some(author)
 }
 
 /// A new message by `who`, marked as an agent's when the command runs for one.
@@ -320,7 +320,7 @@ fn text(cmd: &str, p: &Value) -> crate::Result<String> {
 
 /// Refuse to change someone else's message.
 fn own(cmd: &str, m: &Message, who: &str, legacy_user: Option<&str>, what: &str) -> crate::Result<()> {
-    if m.author == who || legacy_user.is_some_and(|legacy| m.author == legacy) {
+    if written_by(&m.author, who, legacy_user) {
         return Ok(());
     }
     Err(bad(cmd, format!("only {} can {what} (acting as {who}; pass `author` to act as someone else)", m.author)))
