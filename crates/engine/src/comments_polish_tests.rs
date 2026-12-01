@@ -157,6 +157,15 @@ fn a_reaction_left_as_you_follows_the_rename() {
 }
 
 #[test]
+fn a_thread_mentioning_you_stays_mine_after_the_rename() {
+    let mut s = Session::new();
+    let c = add(&mut s, 0.0, 0.0, "Can @You check this?", "Sam");
+    s.execute("pref.userName", &json!({"name": "Ada"})).unwrap();
+    assert_eq!(list(&mut s, json!({"page": "all", "filter": "mine"})), [c], "@You still names the renamed person");
+    assert!(list(&mut s, json!({"page": "all", "filter": "mine", "author": "Lee"})).is_empty(), "nobody else is @You");
+}
+
+#[test]
 fn reactions_toggle_per_person() {
     let mut s = Session::new();
     let c = add(&mut s, 0.0, 0.0, "Ship it?", "You");

@@ -170,11 +170,12 @@ impl Comment {
         self.involves_as(user, None)
     }
 
-    /// [`Self::involves`], with `legacy_user` counting as `user` too. An old default author can be
-    /// claimed this way after the local person's real name replaces the placeholder, without
-    /// rewriting the messages in the file.
+    /// [`Self::involves`], with `legacy_user` counting as `user` too, as an author and as an
+    /// @mention. An old default author can be claimed this way after the local person's real name
+    /// replaces the placeholder, without rewriting the messages in the file.
     pub fn involves_as(&self, user: &str, legacy_user: Option<&str>) -> bool {
-        self.messages().any(|m| is_user(&m.author, user, legacy_user) || !mention_ranges(&m.text, &[user]).is_empty())
+        let names: Vec<&str> = std::iter::once(user).chain(legacy_user).collect();
+        self.messages().any(|m| is_user(&m.author, user, legacy_user) || !mention_ranges(&m.text, &names).is_empty())
     }
 
     /// The thread has something `user` hasn't read.
