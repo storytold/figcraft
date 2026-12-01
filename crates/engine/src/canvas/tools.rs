@@ -71,10 +71,11 @@ pub enum ToolId {
     Stamp,
     MindMap,
     CodeBlock,
+    InkLasso,
 }
 
 impl ToolId {
-    pub const ALL: [ToolId; 29] = [
+    pub const ALL: [ToolId; 30] = [
         ToolId::Move,
         ToolId::Scale,
         ToolId::Hand,
@@ -104,6 +105,7 @@ impl ToolId {
         ToolId::Stamp,
         ToolId::MindMap,
         ToolId::CodeBlock,
+        ToolId::InkLasso,
     ];
     pub fn id(self) -> &'static str {
         match self {
@@ -136,6 +138,7 @@ impl ToolId {
             ToolId::Stamp => "stamp",
             ToolId::MindMap => "mindMap",
             ToolId::CodeBlock => "codeBlock",
+            ToolId::InkLasso => "inkLasso",
         }
     }
     /// Whether Developer Mode keeps this tool: it only inspects, so the tools that edit leave it.
@@ -177,6 +180,7 @@ impl ToolId {
             ToolId::Stamp => "Stamp",
             ToolId::MindMap => "Mind map",
             ToolId::CodeBlock => "Code block",
+            ToolId::InkLasso => "Lasso select",
         }
     }
 
@@ -190,6 +194,7 @@ impl ToolId {
                 | ToolId::Marker
                 | ToolId::Highlighter
                 | ToolId::Eraser
+                | ToolId::InkLasso
                 | ToolId::Stamp
                 | ToolId::MindMap
                 | ToolId::CodeBlock
@@ -544,9 +549,14 @@ pub(crate) enum Gesture {
         portion: usize,
         start: Point,
     },
-    /// The eraser: the strokes it took so far.
+    /// The lasso for ink (#2641): the loop drawn so far, page points.
+    InkLasso {
+        points: Vec<Point>,
+    },
+    /// The eraser: the strokes it took so far, or (the point eraser) where it went, page points.
     Erase {
         gone: Vec<NodeId>,
+        path: Vec<Point>,
     },
     /// Shape builder: regions collected so far (handled in `shapebuilder`).
     ShapeBuild {

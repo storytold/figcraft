@@ -348,7 +348,7 @@ impl Session {
     pub fn ink_tip(&self, p: figcraft_geom::Point, zoom: f64) -> Option<(Option<figcraft_color::Color>, f64)> {
         let tool = self.tool.tool;
         if tool == ToolId::Eraser {
-            return Some((None, 2.0 * crate::board::ERASER_PX));
+            return Some((None, 2.0 * self.tool.board.eraser_reach()));
         }
         let ink = self.tool.ink(tool)?;
         let color = if tool == ToolId::Pencil { self.pencil_color_at(p).ok() } else { ink.color };
