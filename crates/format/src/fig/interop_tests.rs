@@ -203,6 +203,36 @@ fn text_carries_its_layout_settings_and_a_line_per_paragraph() {
 }
 
 #[test]
+fn superscript_and_subscript_are_written_per_style() {
+    let s = Schema::parse(export::SCHEMA).unwrap();
+    let def = |n: &str| s.defs.iter().find(|d| d.name == n).unwrap();
+    assert_eq!(def("NodeChange").fields.iter().find(|x| x.name == "fontVariantPosition").unwrap().value, 137);
+    let values: Vec<_> = def("FontVariantPosition").fields.iter().map(|x| (x.name.as_str(), x.value)).collect();
+    assert_eq!(values, [("NORMAL", 0), ("SUB", 1), ("SUPER", 2)]);
+
+    // A plain text carries no position and no warning about one.
+    with_changes(&sample(), |of, _| assert!(of("TEXT").get("fontVariantPosition").is_none()));
+    // A raised layer with one run back on the line and one lowered: each style says where it sits.
+    let mut doc = sample();
+    let text = doc.ids().find(|id| doc.node(*id).is_some_and(|n| n.kind.text().is_some())).unwrap();
+    if let Some(NodeKind::Text(td)) = doc.node_mut(text).map(|n| &mut n.kind) {
+        td.style.position = TextPosition::Superscript;
+        let run = |start, end, position| StyleRun { start, end, style: TextStyle { position, ..td.style.clone() } };
+        td.runs = vec![run(0, 3, TextPosition::None), run(4, 7, TextPosition::Subscript)];
+    }
+    with_changes(&doc, |of, _| {
+        let t = of("TEXT");
+        assert_eq!(name(&t, "fontVariantPosition"), "SUPER");
+        let table = t.get("textData").and_then(|d| d.get("styleOverrideTable")).map(Kv::list).unwrap_or_default();
+        let mut positions: Vec<_> = table.iter().map(|st| name(st, "fontVariantPosition")).collect();
+        positions.sort_unstable();
+        assert_eq!(positions, ["NORMAL", "SUB"]);
+    });
+    let (_, warnings) = export(&doc, None).unwrap();
+    assert!(warnings.iter().all(|w| !w.contains("superscript")), "{warnings:?}");
+}
+
+#[test]
 fn font_styles_are_written_as_words_and_both_spellings_read_back_the_same() {
     for (ours, written) in [
         ("SemiBold", "Semi Bold"),
