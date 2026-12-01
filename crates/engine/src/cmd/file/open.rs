@@ -125,8 +125,9 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
 pub struct RefreshFailure {
     /// The failed destination; a changed Save as path starts a separate failure.
     pub path: String,
-    /// The replacement that failed, distinct from the document's saved baseline.
-    pub stamp: crate::file_access::Stamp,
+    /// The replacement that failed, distinct from the document's saved baseline; none when the
+    /// file itself couldn't be read (missing, moved or access denied).
+    pub stamp: Option<crate::file_access::Stamp>,
     /// What to report once for this file and replacement, while logging each failed attempt.
     pub message: String,
     /// Monotonic deadline for the next automatic attempt; explicit refresh bypasses it.
@@ -149,15 +150,25 @@ pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
             failures.push((i, None));
             continue;
         };
-        let Ok(stamp) = crate::library::stat(path) else {
-            failures.push((i, None));
-            continue;
+        let stamp = match crate::library::stat(path) {
+            Ok(stamp) => stamp,
+            Err(e) => {
+                // Keep a retryable failure: the user hears of it once, and recovery is noticed.
+                let previous = ds.refresh_failure.as_ref().filter(|f| f.path == *path && f.stamp.is_none());
+                if automatic && previous.is_some_and(|f| f.retry_at > now) {
+                    continue;
+                }
+                let message = format!("{} couldn't be refreshed: {e}", file_stem(path));
+                errors.push(message.clone());
+                failures.push((i, Some(RefreshFailure { path: path.clone(), stamp: None, message, retry_at })));
+                continue;
+            }
         };
         if stamp == *was {
             failures.push((i, None));
             continue;
         }
-        let previous = ds.refresh_failure.as_ref().filter(|f| f.path == *path && f.stamp == stamp);
+        let previous = ds.refresh_failure.as_ref().filter(|f| f.path == *path && f.stamp.as_ref() == Some(&stamp));
         if ds.branch_of.is_some()
             || ds.interaction.is_some()
             || ds.text_edit.is_some()
@@ -194,7 +205,7 @@ pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
             Err(e) => {
                 let message = e.to_string();
                 errors.push(message.clone());
-                failures.push((i, Some(RefreshFailure { path: path.clone(), stamp, message, retry_at })));
+                failures.push((i, Some(RefreshFailure { path: path.clone(), stamp: Some(stamp), message, retry_at })));
                 continue;
             }
         };

@@ -12,7 +12,7 @@ use figcraft_ui_egui::FigApp;
 use serde_json::json;
 
 type Stamp = Option<file_access::Stamp>;
-type ShownError = (String, file_access::Stamp, String);
+type ShownError = (String, Option<file_access::Stamp>, String);
 
 struct Watching {
     paths: Vec<String>,
@@ -234,7 +234,7 @@ mod tests {
         assert!(file.app.ui.toast.is_some());
         file.app.ui.toast = None;
         file.replace_in_place(&file.valid);
-        assert_eq!(failure.stamp, file_access::stamp(&file.path).unwrap());
+        assert_eq!(failure.stamp, file_access::stamp(&file.path).ok());
         let revision = file.app.session.ds().unwrap().revision;
         watch.poll(&mut file.app, &ctx);
         assert!(file.app.session.ds().unwrap().refresh_failure.is_some(), "same-stamp recovery waits for the bounded retry");

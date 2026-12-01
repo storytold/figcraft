@@ -189,6 +189,28 @@ fn missing_or_broken_replacements_leave_the_open_document_intact() {
 }
 
 #[test]
+fn an_unreadable_file_keeps_a_retryable_failure_until_it_is_back() {
+    let path = temp_file("refresh-missing");
+    let (_, mut second) = two_windows(&path);
+    let away = format!("{path}.away");
+    std::fs::rename(&path, &away).unwrap();
+    let failed = second.execute("file.refresh", &json!({"automatic": true})).unwrap();
+    assert_eq!(failed["errors"].as_array().unwrap().len(), 1, "the user hears that the file can't be read");
+    let failure = second.ds().unwrap().refresh_failure.clone().unwrap();
+    assert!(failure.stamp.is_none());
+    assert!(failure.retry_at > web_time::Instant::now(), "a deadline keeps the watcher retrying");
+    let waiting = second.execute("file.refresh", &json!({"automatic": true})).unwrap();
+    assert_eq!(waiting["errors"], json!([]), "automatic retries wait for the deadline");
+    assert!(second.ds().unwrap().refresh_failure.is_some());
+    std::fs::rename(&away, &path).unwrap();
+    let back = second.execute("file.refresh", &json!({})).unwrap();
+    assert_eq!(back["errors"], json!([]));
+    assert!(second.ds().unwrap().refresh_failure.is_none(), "the file is back: the failure clears");
+    assert!(!second.ds().unwrap().is_dirty());
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn opening_a_path_alias_reuses_the_tab_and_save_as_cannot_overwrite_an_open_tab() {
     let path = temp_file("path-alias");
     let (mut first, _) = two_windows(&path);
@@ -283,7 +305,7 @@ fn automatic_refresh_backs_off_but_explicit_refresh_bypasses_the_deadline() {
     let failed = reader.ds().unwrap().refresh_failure.clone().unwrap();
     std::fs::write(&path, valid).unwrap();
     reset_time();
-    assert_eq!(failed.stamp, crate::file_access::stamp(&path).unwrap(), "recovery does not change the observed stamp");
+    assert_eq!(failed.stamp, crate::file_access::stamp(&path).ok(), "recovery does not change the observed stamp");
     let suppressed = reader.execute("file.refresh", &json!({"automatic": true})).unwrap();
     assert_eq!(suppressed["refreshed"], json!([]));
     assert_eq!(suppressed["errors"], json!([]));
@@ -305,7 +327,7 @@ fn a_new_stamp_bypasses_backoff_and_busy_failures_do_not_spin() {
     writer.execute("file.save", &json!({"overwrite": true})).unwrap();
     assert_eq!(reader.execute("file.refresh", &json!({"automatic": true})).unwrap()["refreshed"].as_array().unwrap().len(), 1);
     assert!(reader.ds().unwrap().refresh_failure.is_none());
-    assert_ne!(before.stamp, reader.ds().unwrap().on_disk.clone().unwrap());
+    assert_ne!(before.stamp, reader.ds().unwrap().on_disk.clone());
     std::fs::write(&path, b"broken again").unwrap();
     reader.execute("file.refresh", &json!({"automatic": true})).unwrap();
     reader.ds_mut().unwrap().refresh_failure.as_mut().unwrap().retry_at = web_time::Instant::now() - std::time::Duration::from_secs(1);
