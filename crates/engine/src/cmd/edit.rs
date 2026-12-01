@@ -26,7 +26,7 @@ mod nudge_rotated_parent_tests;
 mod vector_clipboard_tests;
 
 pub(crate) use clipboard::apply_copied_props;
-pub use clipboard::{CLIP_CLOSE, CLIP_OPEN, copy_to_clipboard, design_clipboard_buffer, paste_into};
+pub use clipboard::{CLIP_CLOSE, CLIP_OPEN, copy_to_clipboard, design_clipboard_buffer, design_clipboard_file, paste_into};
 use clipboard::{copy, copy_props, copy_props_of, cut, paste, paste_design_layers, paste_over, paste_props, paste_replace};
 use props::{
     batch_rename, effect_add, effect_copy, effect_paste, find_replace, paint_copy, paint_list, paint_paste, paint_set, pattern_fill, reparent, set,
@@ -157,7 +157,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "edit.pasteDesignLayers",
             "Paste design layers",
-            "{html (the clipboard's HTML) | data (base64 of the clipboard's design data, at most 256 MB), parent?, x?, y?}  layers copied from another design app (a .fig canvas in the clipboard's HTML), read like a .fig file (best effort, with `warnings`), pasted as edit.paste pastes; `missingImages`: the names of pasted layers whose image the clipboard didn't carry (they show the missing-image placeholder)",
+            "{html (the clipboard's HTML) | data (base64 of the clipboard's design data, at most 256 MB), fileKey? (the Figma file the copy came from, with `data`; `html` carries it in its metadata; without one only a library key links instances to mains pasted earlier), parent?, x?, y?}  layers copied from another design app (a .fig canvas in the clipboard's HTML), read like a .fig file (best effort, with `warnings`), pasted as edit.paste pastes; `missingImages`: the names of pasted layers whose image the clipboard didn't carry (they show the missing-image placeholder)",
             true,
             paste_design_layers
         ),
@@ -758,8 +758,9 @@ impl Duplicated {
     }
 }
 
-/// What Duplicate repeats: a move of the copies' centre in the page frame, then a turn about the
-/// centre of the new copies. Size is not part of it.
+/// What Duplicate repeats: the move of the copies' centre in the page frame, turned by `angle` (the
+/// last copies' turn carries the move with it), then a turn about the centre of the new copies.
+/// Size is not part of it.
 #[derive(Clone, Copy, Debug)]
 struct Step {
     dx: f64,
@@ -801,6 +802,8 @@ fn duplicate_as(cmd: &str, s: &mut Session, p: &Value, as_instances: bool) -> Re
     let ds = s.ds()?;
     let roots_now = z_sorted(&ds.doc, &roots(&ds.doc, &ids));
     let repeat = ds.last_duplicate.as_ref().filter(|d| !explicit && d.is_selection(&roots_now)).and_then(|d| d.step(&ds.doc));
+    // The step is rigid, so its move turns with it: a move and a turn repeat round a ring (#2862).
+    let repeat_move = repeat.map(|st| figcraft_geom::rotate_about(Affine::IDENTITY, Point::ORIGIN, st.angle) * Point::new(st.dx, st.dy));
     let doc = s.doc_mut()?;
     let ids = roots_now;
     let mut out = Vec::new();
@@ -818,8 +821,8 @@ fn duplicate_as(cmd: &str, s: &mut Session, p: &Value, as_instances: bool) -> Re
             _ if top_frame => (w + 100.0, 0.0),
             _ => (0.0, 0.0),
         };
-        match repeat {
-            Some(st) => super::arrange::move_world(doc, nid, st.dx, st.dy)?,
+        match repeat_move {
+            Some(m) => super::arrange::move_world(doc, nid, m.x, m.y)?,
             None => {
                 let nn = doc.get_mut(nid)?;
                 nn.transform = Affine::translate((dx, dy)) * nn.transform;

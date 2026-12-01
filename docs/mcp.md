@@ -46,6 +46,12 @@ command, and only the file it works in shows them. This is display only: no undo
 saved, nothing sent to a live session's other people, and nothing changes in what the agent may
 do.
 
+An attached agent's copies stay inside FigCraft: `edit.copy`, `edit.cut` and the other copy
+commands fill the app's own clipboard, which the agent's `edit.paste` uses, but never the system
+clipboard, so nothing the agent does replaces what the user copied (or reads it: the agent's paste
+never takes what another app put there). To hand layers to
+another app, export them (`export`, `file.export`) or let the user copy them in the window.
+
 Attached calls are never automatically replayed after a transport failure: the app may have
 applied the request before its reply was lost. The error reports that the operation may have
 completed; inspect the document before retrying an edit. The next explicit call reconnects.
@@ -107,8 +113,9 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   `plugin.import {path}`, a development plugin's module read again from disk,
   `plugin.directory.publish {path}` and its assets, `collab.recoverFile {path}`, and the headless
   `ui.render` / `ui.screenshot` with a `path`.
-- **How paths are resolved:** a relative path is made absolute against the server's working
-  directory, then its links are followed: the real path is what is compared and what is opened. For
+- **How paths are resolved:** a relative path is made absolute against the working directory of
+  the process that runs the command (the attached app's, not the server's, when attached; a
+  refusal says what the path was taken as), then its links are followed: the real path is what is compared and what is opened. For
   a file that doesn't exist yet, its nearest existing folder is resolved and the rest must be plain
   names, so `..` below a folder that doesn't exist is refused, and so is a link that leads nowhere
   (writing through it would create its target, wherever that is). A path outside the roots gets
@@ -801,7 +808,9 @@ one undo step and returns the ids it made:
   run gains an extra run to stay on its end), or a curve's middle (`portion` 0). The sides its ends
   leave by are kept from then on, and the shape travels with what it joins. Refused for a straight
   connector, a portion it doesn't have and a path of more than 64 runs. `board.setStyle {style}`
-  to another style goes back to routing itself.
+  keeps the bend in another style: a curve bends through the point halfway along the elbow, an
+  elbow runs through the curve's middle, and a straight line keeps it unused until the style bends
+  again.
 - `board.stamp {x, y, stamp: thumbsUp|heart|plusOne|star|question|check}` → `{id}`: a round badge
   centred there, with your name on it for hover.
 - `board.ink {path | points, highlighter?, color?, select? (default true)}` → `{id}`: a marker (or
@@ -824,7 +833,7 @@ one undo step and returns the ids it made:
   with it, and each column keeps at least 40); `id` may be the table or any layer in it.
 - Tools for `pointer`: `tool.sticky {color?}`, `tool.shape {shape?}`, `tool.connector {style?: straight|elbow|curved}`
   (drag from one object to another), `tool.marker {color?}`, `tool.highlighter {color?}`,
-  `tool.inkLasso` (draw a loop around marker and highlighter strokes to select them, Shift adding to the selection; the Move tool then takes over), `tool.eraser {mode?, size?}` (drag over strokes: `mode: stroke`, the default, takes each stroke it touches whole; `mode: point` cuts only the part under it, `size` small, medium or large; the mode and size stay for the session; returns `{tool, mode, size}`), `tool.stamp {stamp?}`, `tool.mindMap` (a click places a mind map, the first node's text starting
+  `tool.pens {save?, tool?, use?, remove?}` (up to three saved Marker or Highlighter inks, kept with the preferences: `save: true` keeps the ink in hand in the next free slot, `save: 1`–`3` into that slot (one in use, which it replaces, or the next free one; the ink another pen keeps is refused), `tool` naming whose ink; `use: n` takes up that pen's tool and ink; `remove: n`; returns `{pens: [{slot, tool, color, weight}], active?}`), `tool.inkLasso` (draw a loop around marker and highlighter strokes to select them, Shift adding to the selection; the Move tool then takes over), `tool.eraser {mode?, size?}` (drag over strokes: `mode: stroke`, the default, takes each stroke it touches whole; `mode: point` cuts only the part under it, `size` small, medium or large; the mode and size stay for the session; returns `{tool, mode, size}`), `tool.stamp {stamp?}`, `tool.mindMap` (a click places a mind map, the first node's text starting
   there, and types in it), `tool.codeBlock` (a click places a code block centred there and types in
   it); Text and Section are the usual tools.
 
@@ -1323,6 +1332,15 @@ most when it can't be reached).
   dropped: [`from`'s copies nothing used before the swap, which it removed rather than moved: a
   component imported but not placed, or whose instances were deleted; a variable imported but not
   bound], removed (nothing of `from` was left, so it was removed)}`.
+- `library.relink {library? (an enabled library; all of them when omitted)}` links the frames a REST
+  import made of instances of library components: each keeps its component's library key, and
+  becomes an instance of the component with that key in the library (published from a REST import
+  of the library file, which keeps its mains' keys), copied in; overrides are found by comparing
+  values and the instance's text and boolean values come back as property values. One undo step →
+  `{linked, unlinked (frames no enabled library has), skipped: [{id, name, error}] (libraries that
+  couldn't be read)}`; refused while no library is enabled. A build pipeline does it in one step:
+  `figcraft-cli run relink.json --in screen.json --out screen.figcraft`, the script holding a
+  `library.add {path}` step and a `library.relink` step.
 
 ### Overrides and variants
 
@@ -2070,7 +2088,7 @@ permissions: without it nothing is downloaded); `plugin.directory.publish {path 
   unless desktop has the same cap: a fixed-size layer such as a badge keeps `max-w-[48px]` at every
   width), and layers only on desktop `hidden` plus `lg:flex`
   (auto layout frames) or `lg:block` (other layers).
-- **Component code:** `inspect.code {id, language: react|leptos|vue|swiftui|compose|arkui|flutter}` on a component,
+- **Component code:** `inspect.code {id, language: react|leptos|vue|swiftui|compose|arkui|flutter|uno}` on a component,
   a component set or a variant writes the component as a reusable unit: React (TSX) with a props
   interface, Leptos with a `#[component]` function (`#[prop]` defaults, `view!` markup), Vue as a
   single-file component (`<template>`, a `<script setup>` with `defineProps` and its defaults, a
@@ -2121,10 +2139,21 @@ permissions: without it nothing is downloaded); `plugin.directory.publish {path 
   solid `Stroke`; gradients, several fills or strokes, effects and bigger outlines are an `Image` on `ms-appx:///Assets/<name>.png` with a
   comment to export it. Image fills are an `ImageBrush` on `<name>.png` (names lowercase ASCII, unique in the snippet; the files are not
   written). Shadows, blurs, blend modes, masks, gradients beyond the first stop, pattern fills, stroke alignment other than inside,
-  corner smoothing and arcs are `// not mapped: …` comments. Components and instances are written as the frames they are;
-  `inspect.componentCode` and code connect do not take `uno` yet.
+  corner smoothing and arcs are `// not mapped: …` comments. A component (or set) is a `public sealed partial class Card :
+  UserControl` whose constructor takes its properties as optional named parameters: text `string`, boolean `bool`, a variant
+  property a `public enum CardSize { Small, Large }` (component and property name), an instance swap a `FrameworkElement?` that
+  defaults to its component (`icon ??= new HeartIcon();`), a slot a `Func<IEnumerable<FrameworkElement>>?` whose elements replace
+  the slot layer's own children (`if (content is not null) … else …`). Bound layers read the parameter: `.Text(title)`,
+  `.Visibility(showDot ? Visibility.Visible : Visibility.Collapsed)`, and the swapped element in place of the nested instance.
+  An instance is `new Card(title: "Buy")`, passing only the values it changes (slot content as a lambda that builds the elements
+  and returns them, `() => { …; return [badge]; }`); in a layer tree it is placed like any element and its layers are not spelled
+  out. A parameter that is a C# keyword is written verbatim (`@event`), a class that would hide a WinUI type the code uses takes
+  `Component` (`GridComponent`), and locals never take a parameter's name. `inspect.componentCode {language: uno}` returns the
+  same parts as for the other languages; `inspect.code` on an instance writes its call as a comment above the namespace, since
+  no statement may come before a file-scoped namespace.
 - **Code connect:** link a component (a variant links its set) to the code component it is built
-  as, per language (`react`, `leptos`, `vue`, `swiftui`, `compose`, `arkui`, `flutter`, `raw`): `codeConnect.set {id?, language?, importPath?,
+  as, per language (`react`, `leptos`, `vue`, `swiftui`, `compose`, `arkui`, `flutter`, `uno`, `raw`; Uno's import path is a C#
+  namespace, `importPath: "Acme.Ui"` giving `using Acme.Ui;`, its default template `new AcmeCard(title: {title})`): `codeConnect.set {id?, language?, importPath?,
   name?, template?}` (undoable; fields left out keep their value; the defaults are the generated
   name and a call passing every property) → `{component, language, code, unknown}`. Templates are
   text, never executed: `{property}` (its name or parameter name) is the instance's value escaped

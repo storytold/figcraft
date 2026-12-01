@@ -29,6 +29,7 @@ mod args;
 mod build_channel;
 mod build_flavor;
 mod control_server;
+mod file_watch;
 mod gamepad;
 mod graphics;
 mod launch_profile;
@@ -73,6 +74,7 @@ struct App {
     title: String,
     /// Shared with the services, which write the copies after a panic.
     recovery: recovery::Shared,
+    files: Option<file_watch::Watch>,
     /// Keeps the custom title bar's undecorated windows borderless (Windows, #1343).
     window_frame: window_frame::WindowFrame,
     /// Documents and quit requests from Finder, the Dock and Open With.
@@ -114,6 +116,9 @@ impl eframe::App for App {
                 });
             }
             control_server::drain_queue(&self.queue, &mut fig.control_queue);
+            if let Some(files) = &mut self.files {
+                figcraft_ui_egui::windows::guard(fig, ctx, |fig| files.poll(fig, ctx));
+            }
             #[cfg(target_os = "macos")]
             if let Some(menu) = self.native_menu.as_mut() {
                 let modal = ctx.memory(|m| m.top_modal_layer().is_some());
@@ -321,6 +326,8 @@ fn open_startup_files(app: &mut FigApp, files: &[String]) {
     }
 }
 
+/// Start the desktop editor with native services, confined file watching and the optional
+/// control channel; all document refreshes continue through the engine command interface.
 fn main() -> eframe::Result {
     // The launch profile comes before the logger, the update helper, fonts and saved state.
     let Some(arguments) = prepare_launch() else { return Ok(()) };
@@ -462,6 +469,7 @@ fn main() -> eframe::Result {
         fig.set_startup_update_check(true);
     }
     let own_roots = roots.is_some();
+    let files = file_watch::Watch::start(wake(&ctx_slot), roots.clone());
     fig.automation_roots = roots;
     fig.ui.home = false;
     // Files named on the command line or reopened are the user's too: their missing fonts are
@@ -503,7 +511,9 @@ fn main() -> eframe::Result {
     // Hyprland, COSMIC) or an X11 window manager keeps the native frame, while GNOME's Mutter —
     // which draws no server-side frame — leaves it to the app's own custom title bar. This replaces
     // the old bespoke xdg-decoration probe that always drew FigCraft's custom title bar on KDE.
-    fig.ui.title_bar = desktop_title_bar();
+    let frame = desktop_frame();
+    fig.ui.title_bar = title_bar_for(&frame);
+    fig.ui.captions = captions_for(&frame);
     viewport = window_chrome(viewport, fig.ui.title_bar);
     let custom_titlebar = fig.ui.title_bar == figcraft_ui_egui::TitleBar::Custom;
     if let Some(icon) = icon {
@@ -567,6 +577,7 @@ fn main() -> eframe::Result {
                 queue,
                 ctx_slot,
                 title: String::new(),
+                files,
                 recovery,
                 nightly: exit_record,
                 nightly_notice: exit_notice,
@@ -614,14 +625,13 @@ fn opens_new_file(first_run: bool, control: bool) -> bool {
     !first_run && control
 }
 
-/// The title bar FigCraft starts with, decided by the shared craft-window crate so every Craft app
+/// The window frame FigCraft starts with, decided by the shared craft-window crate so every Craft app
 /// agrees on who draws the frame per desktop. The override variable is `FIGCRAFT_TITLEBAR`
 /// (`app` / `system`). macOS keeps its inset traffic lights unchanged (craft-window returns the
 /// desktop frame there); Windows keeps the system frame; on Linux the compositor/window manager
 /// decides (KDE/Sway/Hyprland/COSMIC and X11 keep the native frame, GNOME gets the custom one).
-fn desktop_title_bar() -> figcraft_ui_egui::TitleBar {
-    let choice = craft_window::Choice::probe(craft_window::Prefix::new("FIGCRAFT"));
-    title_bar_for(choice.into_frame())
+fn desktop_frame() -> craft_window::Frame {
+    craft_window::Choice::probe(craft_window::Prefix::new("FIGCRAFT")).into_frame()
 }
 
 /// Map craft-window's [`craft_window::Frame`] onto FigCraft's own [`figcraft_ui_egui::TitleBar`].
@@ -633,7 +643,7 @@ fn desktop_title_bar() -> figcraft_ui_egui::TitleBar {
 ///   the plain native frame, and craft-window returning `Desktop` on Windows must not change that.
 /// - Linux and the BSDs: the compositor's native frame (`TitleBar::Native`). This is the only
 ///   behaviour change: KDE and the other server-side-decoration compositors now keep their frame.
-fn title_bar_for(frame: craft_window::Frame) -> figcraft_ui_egui::TitleBar {
+fn title_bar_for(frame: &craft_window::Frame) -> figcraft_ui_egui::TitleBar {
     use figcraft_ui_egui::TitleBar;
     match frame {
         craft_window::Frame::Desktop if cfg!(target_os = "macos") => TitleBar::Inset,
@@ -642,6 +652,17 @@ fn title_bar_for(frame: craft_window::Frame) -> figcraft_ui_egui::TitleBar {
         craft_window::Frame::Desktop => TitleBar::Native,
         // The app draws the frame (GNOME's Wayland session, or a `FIGCRAFT_TITLEBAR=app` override).
         craft_window::Frame::App(_) => TitleBar::Custom,
+    }
+}
+
+/// The window buttons FigCraft's own title bar draws: on Linux and the BSDs, where the app draws the frame only on a
+/// desktop that leaves it to the app (GNOME), GNOME's round buttons in the desktop's `button-layout` (#2277);
+/// elsewhere the Windows buttons, all three at the right.
+fn captions_for(frame: &craft_window::Frame) -> craft_window::policy::Captions {
+    use craft_window::policy::{CaptionFamily, Captions};
+    match frame.layout() {
+        Some(layout) if !cfg!(target_os = "windows") => Captions { family: CaptionFamily::Adwaita, layout: layout.clone() },
+        _ => Captions { family: CaptionFamily::Windows, layout: craft_window::Layout::default() },
     }
 }
 
@@ -693,10 +714,25 @@ mod title_bar_tests {
     #[test]
     fn the_app_frame_maps_to_the_custom_title_bar() {
         let layout = craft_window::Layout::default();
-        let bar = super::title_bar_for(craft_window::Frame::App(layout));
+        let bar = super::title_bar_for(&craft_window::Frame::App(layout));
         assert_eq!(bar, TitleBar::Custom);
         let viewport = super::window_chrome(egui::ViewportBuilder::default(), bar);
         assert_eq!(viewport.decorations, Some(false));
+    }
+
+    /// The app frame's window-button layout reaches FigCraft's bar: GNOME's round buttons in the desktop's order on
+    /// Linux (#2277), the Windows buttons on Windows; a desktop-drawn frame needs none of FigCraft's.
+    #[test]
+    fn the_app_frame_keeps_the_desktop_button_layout() {
+        use craft_window::policy::CaptionFamily;
+        let layout = craft_window::Layout::parse("close:");
+        let captions = super::captions_for(&craft_window::Frame::App(layout.clone()));
+        if cfg!(target_os = "windows") {
+            assert_eq!(captions.family, CaptionFamily::Windows);
+        } else {
+            assert_eq!(captions.family, CaptionFamily::Adwaita);
+            assert_eq!(captions.layout, layout);
+        }
     }
 
     /// craft-window's desktop frame keeps each platform's existing look: macOS its inset traffic
@@ -705,7 +741,7 @@ mod title_bar_tests {
     /// server-side-decoration compositors now keep their native frame.
     #[test]
     fn the_desktop_frame_is_mapped_per_platform() {
-        let bar = super::title_bar_for(craft_window::Frame::Desktop);
+        let bar = super::title_bar_for(&craft_window::Frame::Desktop);
         if cfg!(target_os = "macos") {
             assert_eq!(bar, TitleBar::Inset);
         } else if cfg!(target_os = "windows") {
@@ -726,7 +762,7 @@ mod title_bar_tests {
     #[test]
     #[cfg(target_os = "macos")]
     fn macos_keeps_its_inset_title_bar() {
-        let bar = super::desktop_title_bar();
+        let bar = super::title_bar_for(&super::desktop_frame());
         assert_eq!(bar, TitleBar::Inset);
         let viewport = super::window_chrome(egui::ViewportBuilder::default(), bar);
         assert_eq!(viewport.fullsize_content_view, Some(true));

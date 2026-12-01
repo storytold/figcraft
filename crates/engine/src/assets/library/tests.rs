@@ -629,17 +629,17 @@ fn a_file_stamp_from_the_moment_it_was_read_does_not_prove_it_unchanged() {
     use std::time::{Duration, SystemTime};
     let read_at = SystemTime::now();
     let entry = |modified: SystemTime| Entry {
-        stamp: Some(Stamp { len: 10, modified: Some(modified) }),
+        stamp: Some(Stamp { len: 10, modified: Some(modified), identity: None }),
         read_at: Some(read_at),
         result: Err("unused".into()),
     };
     // Written in the same coarse tick as the read: a same-length rewrite would keep this stamp.
     let fresh = entry(read_at);
-    assert!(!fresh.still_valid(&Stamp { len: 10, modified: Some(read_at) }));
+    assert!(!fresh.still_valid(&Stamp { len: 10, modified: Some(read_at), identity: None }));
     // Written well before the read: an unchanged stamp means an unchanged file.
     let old = read_at - Duration::from_secs(10);
-    assert!(entry(old).still_valid(&Stamp { len: 10, modified: Some(old) }));
-    assert!(!entry(old).still_valid(&Stamp { len: 11, modified: Some(old) }));
+    assert!(entry(old).still_valid(&Stamp { len: 10, modified: Some(old), identity: None }));
+    assert!(!entry(old).still_valid(&Stamp { len: 11, modified: Some(old), identity: None }));
 }
 
 /// Library `lid` is listed without an error, and `library.updates` reports no errors.
@@ -694,6 +694,50 @@ fn library_links_follow_a_moved_folder() {
     ex(&mut s, "file.open", json!({"path": path_str(&b.join("pages").join("Hand.figcraft"))}));
     link_found(&mut s, &lid);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A component with a layer, both carrying the identity a paste from a design app records.
+fn identified(d: &mut Document, name: &str, file: &str, main: &str, layer: &str, key: Option<&str>) -> (NodeId, NodeId) {
+    let page = d.pages[0];
+    let kind = || NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new() };
+    let c = d.create(page, kind(), name, 0.0, 0.0, 40.0, 20.0).unwrap();
+    let l = d.create(c, NodeKind::Frame, "Face", 0.0, 0.0, 40.0, 20.0).unwrap();
+    for (id, guid) in [(c, main), (l, layer)] {
+        let n = d.get_mut(id).unwrap();
+        n.plugin_data.insert("fig.guid".into(), guid.into());
+        n.plugin_data.insert("fig.file".into(), file.into());
+    }
+    if let Some(k) = key {
+        d.get_mut(c).unwrap().plugin_data.insert("fig.key".into(), k.into());
+    }
+    (c, l)
+}
+
+#[test]
+fn a_main_matched_by_library_key_maps_layers_by_guid_only_within_one_file() {
+    let relink = |their_file: &str, their_main: &str, extra: bool| {
+        let mut doc = Document::new("mine");
+        let (mine, my_face) = identified(&mut doc, "Button", "F1", "1:20", "1:21", Some("btn"));
+        let mut src = Document::new("theirs");
+        // Their layer carries the guid of `mine`'s main: unrelated layers in another file.
+        let (theirs, their_face) = identified(&mut src, "Button", their_file, their_main, "1:20", Some("btn"));
+        if extra {
+            src.create(theirs, NodeKind::Frame, "Badge", 0.0, 0.0, 4.0, 4.0).unwrap();
+        }
+        let mut remote = BTreeMap::new();
+        relink_by_identity(&doc, &src, &BTreeSet::from([theirs]), &BTreeMap::new(), &mut remote);
+        (remote, mine, my_face, theirs, their_face)
+    };
+    let (remote, mine, my_face, theirs, their_face) = relink("F2", "1:19", false);
+    assert_eq!(remote.get(&theirs), Some(&mine), "the library key still links the main");
+    assert_eq!(remote.get(&their_face), Some(&my_face), "another file: the layer in the same place, not the guid's");
+    let (remote, mine, my_face, theirs, their_face) = relink("F2", "1:19", true);
+    assert_eq!(remote.get(&theirs), Some(&mine), "a main of another shape still links");
+    assert_eq!(remote.get(&their_face), Some(&my_face), "and so does the layer both have");
+    assert_eq!(remote.len(), 2, "the layer only theirs has pairs with nothing");
+    let (remote, mine, _, theirs, their_face) = relink("F1", "1:19", false);
+    assert_eq!(remote.get(&theirs), Some(&mine));
+    assert_eq!(remote.get(&their_face), Some(&mine), "the same file: the guid is the layer");
 }
 
 /// A main component copied from a library file and pasted into another file is an instance of it

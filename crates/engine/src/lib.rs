@@ -29,6 +29,7 @@ mod selection;
 mod sharing;
 pub use assets::components;
 pub use assets::library;
+pub use assets::library_relink;
 pub use assets::library_server;
 pub use assets::library_swap;
 pub use assets::playground;
@@ -240,6 +241,8 @@ mod board_grid_tests;
 #[cfg(test)]
 mod board_ink_lasso_tests;
 #[cfg(test)]
+mod board_ink_pens_tests;
+#[cfg(test)]
 mod board_link_tests;
 #[cfg(test)]
 mod board_mindmap_down_tests;
@@ -329,6 +332,8 @@ mod default_props_tests;
 mod delivered_save_tests;
 #[cfg(test)]
 mod design_context_tests;
+#[cfg(test)]
+mod design_paste_relink_tests;
 #[cfg(test)]
 mod design_paste_tests;
 #[cfg(test)]
@@ -484,6 +489,8 @@ mod library_range_styles_tests;
 #[cfg(test)]
 mod library_relative_link_tests;
 #[cfg(test)]
+mod library_relink_tests;
+#[cfg(test)]
 mod library_style_hops_tests;
 #[cfg(test)]
 mod library_variables_tests;
@@ -593,6 +600,8 @@ mod plugin_clock_tests;
 mod plugin_data_tests;
 #[cfg(test)]
 mod plugin_directory_tests;
+#[cfg(test)]
+mod plugin_libraries_tests;
 #[cfg(test)]
 mod plugin_panels_tests;
 #[cfg(test)]
@@ -735,6 +744,8 @@ mod transform_behaviour_tests;
 mod unknown_params_tests;
 #[cfg(test)]
 mod uno_codegen_tests;
+#[cfg(test)]
+mod uno_component_tests;
 #[cfg(test)]
 mod variable_props_tests;
 #[cfg(test)]

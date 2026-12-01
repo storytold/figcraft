@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 /// The manifest's file name.
 pub const MANIFEST_FILE: &str = "figcraft-plugin.json";
 /// The plugin API version this build implements (`api` in the manifest).
-pub const API_VERSION: u32 = 7;
+pub const API_VERSION: u32 = 8;
 /// Largest manifest read.
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 
@@ -45,7 +45,7 @@ pub struct Manifest {
     /// The WebAssembly module, relative to the manifest (`plugin.wasm`).
     pub main: String,
     /// The plugin API version the plugin was written for (1 when not given; panels and settings
-    /// need 2, widgets 3, `saveFile`, widget fields and property menus 4).
+    /// need 2, widgets 3, `saveFile`, widget fields and property menus 4, the time 7, `libraries` 8).
     #[serde(default = "api_version", deserialize_with = "api_from_number_or_string")]
     pub api: u32,
     #[serde(default)]
@@ -97,6 +97,11 @@ pub struct Permissions {
     /// never sees a path.
     #[serde(default, rename = "saveFile", skip_serializing_if = "std::ops::Not::not")]
     pub save_file: bool,
+    /// API 8: libraries the plugin ships, by file name in its `assets` folder (`.figcraft` files),
+    /// which it may enable in the open file with `library.add` (allowed by this list even when
+    /// `commands` leaves it out; needs `write` access). No other library, and no path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub libraries: Vec<String>,
 }
 
 impl Permissions {
@@ -329,6 +334,33 @@ impl Manifest {
         }
     }
 
+    /// `permissions.libraries`: API 8, a few plain `.figcraft` file names of the plugin's assets.
+    fn check_libraries(&self) -> Result<(), String> {
+        let libs = &self.permissions.libraries;
+        if libs.is_empty() {
+            return Ok(());
+        }
+        if self.api < 8 {
+            return Err("libraries need plugin API 8 (`\"api\": 8`)".into());
+        }
+        if self.permissions.access != Access::Write {
+            return Err("enabling libraries edits the file: `permissions.libraries` needs `\"access\": \"write\"`".into());
+        }
+        if libs.len() > crate::bundle::MAX_ASSETS {
+            return Err(format!("more than {} entries in `permissions.libraries`", crate::bundle::MAX_ASSETS));
+        }
+        for l in libs {
+            crate::bundle::check_asset_name(l)
+                .ok()
+                .filter(|()| l.to_ascii_lowercase().ends_with(".figcraft"))
+                .ok_or_else(|| format!("`{}` in `permissions.libraries` isn't a .figcraft file name of the plugin's assets", truncate(l)))?;
+        }
+        match first_duplicate(libs.iter().map(String::as_str)) {
+            Some(dup) => Err(format!("`{}` is in `permissions.libraries` twice", truncate(dup))),
+            None => Ok(()),
+        }
+    }
+
     /// Check every field and fill in the defaults (a `run` command when there is none).
     fn validated(mut self) -> Result<Manifest, String> {
         self.check().map_err(|e| format!("manifest: {e}"))?;
@@ -363,6 +395,7 @@ impl Manifest {
         if self.permissions.save_file && self.api < 4 {
             return Err("saveFile needs plugin API 4 (`\"api\": 4`)".into());
         }
+        self.check_libraries()?;
         if self.commands.is_empty() && !self.widget {
             self.commands.push(PluginCommand { id: "run".into(), label: "Run".into(), params: Vec::new() });
         }

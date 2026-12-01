@@ -15,78 +15,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use craft_zip::Compression;
-use figcraft_doc::{Document, ImageData, ImageLoader, PublishedLibrary};
+use figcraft_doc::{Document, ImageData, ImageLoader};
 
-use crate::{
-    BRANCH_INDEX, Branch, BranchState, FiniteValue, FormatError, NativeBranchEntry, NativeBranchIndex, NativeBranchState, NativeVersionEntry,
-    NativeVersionIndex, Snapshot, Version, io_err, is_valid_version_id, library, native_image_index,
-};
+use crate::{Branch, FormatError, Version, io_err, version_store};
 
 static STREAM_STAGING: AtomicU64 = AtomicU64::new(0);
-
-const JSON_COMPRESSION: Compression = Compression::Level(3);
-
-fn put_json(w: &mut craft_zip::Writer<BufWriter<File>>, name: &str, doc: &Document) -> Result<(), FormatError> {
-    w.add_with(name, JSON_COMPRESSION, |dst| {
-        craft_figcraft_format::write_document_json(&FiniteValue(doc), &native_image_index(doc), dst).map_err(|e| std::io::Error::other(e.to_string()))
-    })
-    .map_err(io_err)
-}
-
-fn put_bytes(w: &mut craft_zip::Writer<BufWriter<File>>, name: &str, compression: Compression, bytes: &[u8]) -> Result<(), FormatError> {
-    w.add(name, bytes, compression).map_err(io_err)
-}
-
-fn put_image(w: &mut craft_zip::Writer<BufWriter<File>>, name: &str, img: &ImageData) -> Result<(), FormatError> {
-    w.add_with(name, Compression::Stored, |dst| match img.stream_to(dst)? {
-        true => Ok(()),
-        false => Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("{name}: image data unavailable in backing archive"))),
-    })
-    .map_err(io_err)
-}
-
-fn put_versions(w: &mut craft_zip::Writer<BufWriter<File>>, dir: &str, versions: &[Version]) -> Result<(), FormatError> {
-    if versions.is_empty() {
-        return Ok(());
-    }
-    let mut ids = BTreeSet::new();
-    let mut index = Vec::with_capacity(versions.len());
-    for v in versions {
-        if !is_valid_version_id(&v.id) || !ids.insert(v.id.as_str()) {
-            return Err(FormatError::Io(format!("invalid or duplicate version id `{}`", v.id)));
-        }
-        let name = format!("{dir}/{}.json", v.id);
-        match &v.snapshot {
-            Snapshot::Doc(d) => put_json(w, &name, d)?,
-            Snapshot::Stored { json, .. } => put_bytes(w, &name, JSON_COMPRESSION, json)?,
-        }
-        index.push(NativeVersionEntry {
-            id: v.id.clone(),
-            name: v.name.clone(),
-            description: v.description.clone(),
-            time: v.time,
-            auto: v.auto,
-            images: v.images().keys().cloned().collect(),
-        });
-    }
-    let index_bytes = craft_figcraft_format::write_version_index(&NativeVersionIndex { versions: index }).map_err(io_err)?;
-    put_bytes(w, &format!("{dir}/index.json"), JSON_COMPRESSION, &index_bytes)
-}
-
-fn put_library(w: &mut craft_zip::Writer<BufWriter<File>>, lib: &PublishedLibrary, written: &BTreeSet<String>) -> Result<(), FormatError> {
-    let manifest_bytes = craft_figcraft_format::library::write_manifest(&library::to_native_manifest(&lib.manifest)).map_err(io_err)?;
-    put_bytes(w, craft_figcraft_format::library::MANIFEST, JSON_COMPRESSION, &manifest_bytes)?;
-    put_json(w, craft_figcraft_format::library::DOCUMENT, &lib.doc)?;
-    for (hash, img) in &lib.doc.images {
-        if written.contains(hash) || !ImageData::is_valid_key(hash) {
-            continue;
-        }
-        let member = format!("{}{hash}", craft_figcraft_format::library::IMAGES_PREFIX);
-        put_image(w, &member, img)?;
-    }
-    Ok(())
-}
 
 /// The image written under each key for `(doc, versions, branches, published)`: the first one
 /// in the order [`save_file_with_history`] writes them.
@@ -190,52 +123,9 @@ pub fn save_file_with_history(
 ) -> Result<u64, FormatError> {
     let (tmp, file) = create_staging(path).map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))?;
     let write_result = (|| -> Result<u64, FormatError> {
-        let mut z = craft_zip::Writer::to_writer(BufWriter::with_capacity(256 * 1024, file));
-        put_json(&mut z, "document.json", doc)?;
-
-        let mut written = BTreeSet::new();
-        let branch_images = branches.iter().flat_map(|b| [&b.base.images, &b.head.images].into_iter().chain(b.versions.iter().map(Version::images)));
-        for (hash, img) in std::iter::once(&doc.images).chain(versions.iter().map(Version::images)).chain(branch_images).flatten() {
-            if written.insert(hash.clone()) {
-                put_image(&mut z, &format!("images/{hash}"), img)?;
-            }
-        }
-        if let Some(t) = thumbnail_png {
-            put_bytes(&mut z, "thumbnail.png", Compression::Stored, t)?;
-        }
-        put_versions(&mut z, "versions", versions)?;
-        if !branches.is_empty() {
-            let mut ids = BTreeSet::new();
-            let mut index = Vec::with_capacity(branches.len());
-            for b in branches {
-                if !is_valid_version_id(&b.id) || !ids.insert(b.id.as_str()) {
-                    return Err(FormatError::Io(format!("invalid or duplicate branch id `{}`", b.id)));
-                }
-                put_json(&mut z, &format!("branches/{}/base.json", b.id), &b.base)?;
-                put_json(&mut z, &format!("branches/{}/head.json", b.id), &b.head)?;
-                put_versions(&mut z, &format!("branches/{}/versions", b.id), &b.versions)?;
-                let images = |d: &Document| d.images.keys().cloned().collect::<Vec<String>>();
-                index.push(NativeBranchEntry {
-                    id: b.id.clone(),
-                    name: b.name.clone(),
-                    time: b.time,
-                    client: b.client,
-                    state: match b.state {
-                        BranchState::Active => NativeBranchState::Active,
-                        BranchState::Merged => NativeBranchState::Merged,
-                        BranchState::Archived => NativeBranchState::Archived,
-                    },
-                    base_images: images(&b.base),
-                    head_images: images(&b.head),
-                });
-            }
-            let branch_bytes = craft_figcraft_format::write_branch_index(&NativeBranchIndex { branches: index }).map_err(io_err)?;
-            put_bytes(&mut z, BRANCH_INDEX, JSON_COMPRESSION, &branch_bytes)?;
-        }
-        if let Some(lib) = &doc.published {
-            put_library(&mut z, lib, &written)?;
-        }
-        let mut buf = z.finish_into().map_err(io_err)?;
+        let mut z = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, file));
+        version_store::write_archive(&mut z, doc, thumbnail_png, versions, branches)?;
+        let mut buf = z.finish().map_err(io_err)?;
         buf.flush().map_err(io_err)?;
         let file = buf.into_inner().map_err(|e| io_err(e.into_error()))?;
         let len = file.metadata().map_err(io_err)?.len();
