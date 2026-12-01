@@ -45,6 +45,20 @@ fn keyed_components(lib: &PublishedLibrary) -> BTreeMap<&str, NodeId> {
     out
 }
 
+/// The layers under `root` that are its own: not those inside a nested instance or a frame waiting
+/// for one, which bind their own component's properties.
+fn own_layers(doc: &Document, root: NodeId) -> Vec<&figcraft_doc::Node> {
+    let mut own = Vec::new();
+    let mut stack: Vec<NodeId> = doc.node(root).map(|n| n.children.clone()).unwrap_or_default();
+    while let Some(n) = stack.pop().and_then(|i| doc.node(i)) {
+        own.push(n);
+        if !matches!(n.kind, NodeKind::Instance { .. }) && !n.plugin_data.contains_key(FIGMA_MAIN_KEY) {
+            stack.extend(n.children.iter().copied());
+        }
+    }
+    own
+}
+
 /// The property values frame `frame` kept ([`FIGMA_MAIN_PROPS`]) that main `main` defines, named
 /// as `main` names them: the same name, else the one property whose name without its `#id` suffix
 /// is the same. A text or boolean value is read from the frame's layer bound to the property (else
@@ -58,23 +72,15 @@ fn props_for(doc: &Document, frame: NodeId, main: NodeId) -> BTreeMap<String, Va
         _ => serde_json::Map::new(),
     };
     let short = figcraft_format::rest::short_prop_name;
-    let mains = path_map(doc, main, false);
+    let main_own: BTreeSet<NodeId> = own_layers(doc, main).iter().map(|n| n.id).collect();
+    let mains: Vec<(NodeId, String)> = path_map(doc, main, false).into_iter().filter(|(m, _)| main_own.contains(m)).collect();
     let frame_at: BTreeMap<String, NodeId> = path_map(doc, frame, false).into_iter().map(|(id, p)| (p, id)).collect();
     let value = |field: &str, layer: &figcraft_doc::Node| match (field, &layer.kind) {
         ("characters", NodeKind::Text(t)) => Some(Value::String(t.characters.clone())),
         ("visible", _) => Some(Value::Bool(layer.visible)),
         _ => None,
     };
-    // The frame's own layers: not those inside a nested instance or frame waiting for one, which
-    // bind their own component's properties.
-    let mut own = Vec::new();
-    let mut stack: Vec<NodeId> = doc.node(frame).map(|n| n.children.clone()).unwrap_or_default();
-    while let Some(n) = stack.pop().and_then(|i| doc.node(i)) {
-        own.push(n);
-        if !matches!(n.kind, NodeKind::Instance { .. }) && !n.plugin_data.contains_key(FIGMA_MAIN_KEY) {
-            stack.extend(n.children.iter().copied());
-        }
-    }
+    let own = own_layers(doc, frame);
     // The frame's current value of property `prop` (as `main` names it), if a layer shows it: the
     // layer the import left bound to it (whatever it is named now), else the one at the place of
     // the main's bound layer.
