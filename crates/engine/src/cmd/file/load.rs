@@ -130,7 +130,9 @@ fn load_any(
             font_notes.append(&mut notes); // Show missing-font details first in the UI toast.
             Ok((figcraft_format::Loaded { issues: font_notes, ..doc.into() }, true, false))
         }
-        e if matches!(e, "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff") || figcraft_format::raw::is_extension(e) => {
+        e if matches!(e, "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "heif")
+            || figcraft_format::raw::is_extension(e) =>
+        {
             let mut doc = Document::new(file_stem(name_hint));
             let page = doc.first_page().ok_or(EngineError::NoDocument)?;
             let (hash, w, h) = crate::cmd::create::add_readable_image(&mut doc, bytes.to_vec()).map_err(EngineError::Other)?;

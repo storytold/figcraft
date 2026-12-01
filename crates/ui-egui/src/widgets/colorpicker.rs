@@ -572,7 +572,7 @@ fn alpha_slider(ui: &mut Ui, rect: Rect, color: Color) -> Option<(f32, bool)> {
 }
 
 /// The image files the picker offers.
-const IMAGE_FILES: [&str; 7] = ["png", "jpg", "jpeg", "webp", "gif", "tif", "tiff"];
+const IMAGE_FILES: [&str; 9] = ["png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "heic", "heif"];
 
 fn image_pending_id() -> Id {
     Id::unique("cp_image_pending")

@@ -82,6 +82,8 @@ craft-figcraft-format = { git = "https://github.com/storytold/craft-libs", rev =
 craft-figma-rest = { git = "https://github.com/storytold/craft-libs", rev = "d00725a7ad5f9aeecf32686d600ea4ba376b83ed" }
 craft-jpeg = { git = "https://github.com/storytold/craft-libs", rev = "d00725a7ad5f9aeecf32686d600ea4ba376b83ed" }
 craft-image-codecs = { git = "https://github.com/storytold/craft-libs", rev = "d00725a7ad5f9aeecf32686d600ea4ba376b83ed", default-features = false, features = ["webp"] }
+# The size a HEIF photo shows at (after its rotation, mirror and crop), read from the container alone.
+craft-heif = { git = "https://github.com/storytold/craft-libs", rev = "d00725a7ad5f9aeecf32686d600ea4ba376b83ed" }
 # Camera raw files (craft-libs): the container decoders, and the shared develop stages that turn
 # sensor data into a picture (demosaic, white balance, colour matrices, tone).
 craft-raw = { git = "https://github.com/storytold/craft-libs", rev = "d00725a7ad5f9aeecf32686d600ea4ba376b83ed" }

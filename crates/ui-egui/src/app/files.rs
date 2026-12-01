@@ -120,9 +120,9 @@ impl FigApp {
 
     pub fn import_dialog(&mut self, place: bool) {
         let exts: &[&str] = if place {
-            &["png", "jpg", "jpeg", "webp", "gif", "tif", "tiff"]
+            &["png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "heic", "heif"]
         } else {
-            &["penpot", "svg", "png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "figcraft", "fig", "jam", "sketch"]
+            &["penpot", "svg", "png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "heic", "heif", "figcraft", "fig", "jam", "sketch"]
         };
         // Camera raw files place as the image they develop to.
         let exts: Vec<&str> = exts.iter().chain(figcraft_format::raw::openable_extensions()).copied().collect();

@@ -171,12 +171,27 @@ pub fn image_hash(bytes: &[u8]) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Stored pixel dimensions of encoded image `bytes` (without EXIF orientation swap).
-fn stored_dimensions(bytes: &[u8]) -> Result<(u32, u32), craft_image_codecs::CodecError> {
+/// Whether decoding image `bytes` keeps their pixels as stored. FigCraft draws a JPEG, PNG or
+/// TIFF as stored, whatever its EXIF orientation says; a HEIF photo's rotation, mirror and crop
+/// are part of the picture (the container's `irot`, `imir` and `clap`, which its EXIF only
+/// mirrors), so a HEIF decodes as a viewer shows it. Every decode of a document's images and
+/// [`add_image`]'s size go by this, so the size a layer gets and the pixels drawn in it agree.
+pub fn keeps_stored_orientation(bytes: &[u8]) -> bool {
+    craft_image_codecs::detect(bytes) != Some(craft_image_codecs::Format::Heif)
+}
+
+/// Pixel dimensions of encoded image `bytes` as they decode: as stored (without the EXIF
+/// orientation swap), a HEIF as shown ([`keeps_stored_orientation`]).
+fn stored_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
+    // The browser build has no HEIF reader: `add_image` refuses a HEIF there first (`desktop_image_format`).
+    #[cfg(not(target_arch = "wasm32"))]
+    if !keeps_stored_orientation(bytes) {
+        return craft_heif::probe(bytes).map(|info| (info.width, info.height)).map_err(|e| e.to_string());
+    }
     match craft_image_codecs::probe_stored_size(bytes, &craft_image_codecs::Limits::default()) {
         Ok(dims) => Ok(dims),
-        Err(craft_image_codecs::CodecError::Unsupported { .. }) => craft_image_codecs::probe_allocation_size(bytes),
-        Err(e) => Err(e),
+        Err(craft_image_codecs::CodecError::Unsupported { .. }) => craft_image_codecs::probe_allocation_size(bytes).map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -215,6 +230,7 @@ fn desktop_image_format(bytes: &[u8]) -> Option<craft_image_codecs::Format> {
                 | Format::Tga
                 | Format::Tiff
                 | Format::Xpm
+                | Format::Heif
         )
     })
 }

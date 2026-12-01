@@ -474,9 +474,11 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 ### 12. Video fills; HEIC images
 - **Landed (2026-10-11):** animated GIF fills (the file kept as is, the first frame on the canvas
   and in exports, played in the presenter and the preview) and TIFF images.
+- **Landed (2026-11-24):** HEIC and HEIF images, upright, through craft-image-codecs' `heif`
+  feature (craft-heif over heic-rs, pure Rust); see [file-format-parity](file-format-parity.md).
 - **Missing:** Figma takes JPG, PNG, HEIC, WebP, GIF and TIFF images and MP4, MOV and WebM video
-  (help center, checked 2026-10-10). FigCraft decodes PNG, JPEG, WebP, GIF, TIFF and BMP; HEIC and
-  video need decoders that are C libraries (libheif, FFmpeg) or each platform's media framework.
+  (help center, checked 2026-10-10). FigCraft decodes all those images; video needs decoders that
+  are C libraries (FFmpeg) or each platform's media framework.
 - **Estimate:** 5–10 h (video playback in the presenter is most of it; it can reuse the GIF clock).
 
 ### 13. Vector tail: none left
