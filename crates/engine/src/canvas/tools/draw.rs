@@ -20,7 +20,8 @@ impl Session {
             }
             _ => frame_at(&doc, page, ev.p(), &[]).unwrap_or(page),
         };
-        let targets = Targets::gather(&doc, page, &[]);
+        // What the new layer will sit among: its parent frame's edges, layout grids and layers.
+        let targets = Targets::gather_inside(&doc, page, parent, &[]);
         self.begin_interaction(self.tool.tool.label())?;
         self.tool.gesture = Gesture::Draw { start: ev.p(), id: None, parent, targets };
         Ok(())

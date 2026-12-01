@@ -412,6 +412,8 @@ mod gesture_preview_tests;
 #[cfg(test)]
 mod gradient_shorthand_tests;
 #[cfg(test)]
+mod grid_object_snap_tests;
+#[cfg(test)]
 mod group_panic_tests;
 #[cfg(test)]
 mod guide_snap_tests;
