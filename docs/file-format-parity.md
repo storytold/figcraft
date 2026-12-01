@@ -130,7 +130,9 @@ scales and empty-style clears; they have not been checked in other software.
   scopes) as nodes on a hidden page, the variables bound to
   paints, gradient stops, effect and layout grid fields and to layer and text fields (size, gaps,
   padding, radii, stroke weights, opacity, visibility, characters, font and paragraph settings), and
-  the modes frames and pages set; shared paint, text, effect and grid styles as nodes on that page
+  the modes frames and pages set; a variant property bound to a string variable (a kit's Light/Dark `Mode`,
+  one `RESOLVE_VARIANT` map); glass effects with their light angle and intensity, refraction, bevel,
+  dispersion and frost; shared paint, text, effect and grid styles as nodes on that page
   with the links from the layers that use them (unused styles too); variable-width strokes (each
   point's reach on either side of the path as a share of the stroke weight, half of it for the
   full weight; a stroke wider on one side, on a shape that shows nothing else, as a vector filled
@@ -142,13 +144,13 @@ scales and empty-style clears; they have not been checked in other software.
   curves included), scrolling and fixed layers, flow starting points.
 - **Left out, with a warning each:** colour calculations that resolve to nothing (an operand
   missing, or more than 32 variables to read), variable bindings the format has no field for (component
-  properties, arc fields, font weight: written as the values they give), text styles on part of a
+  properties other than a variant property, arc fields, font weight: written as the values they give), text styles on part of a
   text (written as values), the paint frames of vector regions, variables' publishing, code syntax and inheritance settings, extended
   collections (written as collections of their own), comments, Developer Mode annotations, statuses,
   resources, measurements and code links, plugin data, a page's prototype device settings (device, rotation, colour, custom size, responsive), the opacity of a page's prototype background (written opaque), brush
   strokes (written plain), strokes wider on one side of their path (written as filled outlines, or
   with the width on both sides when the shape has a fill too), pattern fills, WebP export settings (written as PNG),
-  glass settings other than frost, springs other than Gentle (written as ease
+  a glass effect's splay and tint (the light, refraction, bevel, dispersion and frost are written), springs other than Gentle (written as ease
   out), prototype actions with unsupported values or references (including expressions
   that read the current mode of a collection) or nesting beyond the Kiwi limit, which instance
   overrides reach two levels sooner, scroll-to offsets, text decoration
@@ -208,6 +210,7 @@ scales and empty-style clears; they have not been checked in other software.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-03 | minor | M6: `.fig` export writes a glass effect's light, refraction, bevel and dispersion, and a variant property bound to a string variable as `RESOLVE_VARIANT`, so a kit's Color Scheme and panes survive a round trip. A glass pane a component stretches past its variant keeps that size. Tests: `export_tests::assets::glass_light_refraction_and_bevel_round_trip`, `export_tests::assets::a_mode_binding_and_a_stretched_pane_round_trip`. Numbers unchanged |
 | 2026-12-03 | minor | M6: a `.fig` kit's Light/Dark `Mode` (`RESOLVE_VARIANT`) is bound on import, so switching Color Scheme shows that mode's variant instead of the light one recolored. A fixed size the enclosing component gave the instance stays across the switch and when the file is opened as a library (the glass behind a tab bar stays stretched, instead of snapping back to the variant). A glass effect keeps its light angle, intensity, refraction, bevel and dispersion. Tests: `fig::map::variant_binding_tests`, `fig::map::glass_settings_tests`, `variant_mode_switch_tests::a_stretched_nested_variant_keeps_its_placed_size_when_the_mode_switches`. Numbers unchanged |
 | 2026-12-03 | patch | M6, #2936: `.fig` export wrote a scaled instance's final size as an override on its root, and the final size of layers whose size is their own (nested instances, size overrides), next to `uniformScaleFactor`. A reader applies the factor to override values as well, so a 48 px component's instance scaled to 56 px opened at 65.3 px elsewhere; our own import read it at 56. With a scale factor every size is already the main's times it, so the export now leaves those sizes to the instance's own `size` and its derived rows. Tests: `fig::export_tests::assets::instances_keep_their_own_size_and_lay_their_layers_out_for_it`. Numbers unchanged |
 | 2026-12-03 | patch | M6, #2952: resizing an imported SVG's frame left its drawing at its old size. The importer now gives the frame's layers Scale constraints, so the drawing stretches with the frame as the SVG does with its viewport. As with any Scale constraint, stroke weights and font sizes stay as set; the Scale tool (K, `transform.scale`) scales them with the rest. Tests: `svg_import_tests`. Numbers unchanged |
