@@ -26,7 +26,7 @@ pub(crate) use batch_rename::batch_rename_params;
 pub(crate) use batch_rename::open_batch_rename;
 use color_profile::color_profile_dialog;
 use export::export_dialog;
-pub(crate) use export::file_saved;
+pub(crate) use export::{fig_exported, file_saved};
 pub use menu_input::MenuInput;
 use menu_input::menu_input_dialog;
 pub mod branch_ui;

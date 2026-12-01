@@ -22,7 +22,7 @@ mod arkui;
 mod compose;
 mod css;
 mod flutter;
-mod html;
+pub(crate) mod html;
 mod swift;
 mod uno;
 
