@@ -370,11 +370,17 @@ pub(super) fn apply_prop(doc: &Document, n: &mut Node, field: &str, val: &Value)
 /// Rebuild instance `inst` from its main component, keeping ids, overrides and the content of its
 /// slots. An instance whose main component was deleted keeps its layers as they are.
 pub fn sync_instance(doc: &mut Document, inst: NodeId) {
+    sync_instance_from(doc, inst, None);
+}
+
+/// [`sync_instance`], with `before` the document before this edit so a nested instance that still
+/// has its main's previous size follows the main instead of keeping that size.
+pub(super) fn sync_instance_from(doc: &mut Document, inst: NodeId, before: Option<&Document>) {
     // Layers the rebuild leaves as they were keep their shared snapshot (and aren't edits).
     let old: Vec<(std::sync::Arc<Node>, bool)> =
         doc.subtree(inst).into_iter().filter_map(|i| doc.node_arc(i).map(|a| (a.clone(), doc.dirty().contains(&i)))).collect();
     let kept = slot_content(doc, inst);
-    sync_instance_depth(doc, inst, 0, BTreeMap::new());
+    sync_instance_depth(doc, inst, 0, BTreeMap::new(), before);
     restore_slot_content(doc, kept);
     for (a, was_dirty) in old {
         doc.keep_if_unchanged(a, was_dirty);

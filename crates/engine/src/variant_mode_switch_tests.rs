@@ -133,6 +133,47 @@ fn rebuilding_a_component_keeps_a_nested_instance_stretched_past_its_variant() {
     assert!(f.width > 150.0, "its fill stretches with it, got {}", f.width);
 }
 
+/// An unresized nested instance still has its main's previous size, so growing the main reaches it.
+/// One the enclosing component stretched keeps that size. A full rebuild is what a size edit falls
+/// back to when another copy of the main no longer matches it.
+#[test]
+fn an_unresized_nested_instance_follows_its_main_while_a_stretched_one_keeps_its_size() {
+    let mut s = Session::new();
+    ex(&mut s, "file.new", json!({}));
+    let glass = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 48, "height": 48, "name": "Glass"})));
+    ex(&mut s, "component.create", json!({"ids": [glass]}));
+    let main = {
+        let doc = s.doc().unwrap();
+        let n = doc.node(NodeId(glass)).unwrap();
+        if matches!(n.kind, NodeKind::Component { .. }) { glass } else { n.children[0].0 }
+    };
+    let mut hold = |name: &str, y: f64, resize: bool| {
+        let bar = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": y, "width": 220, "height": 60, "name": name})));
+        let nested = id_of(&ex(&mut s, "instance.create", json!({"component": main, "x": 0, "y": 0, "parent": bar})));
+        if resize {
+            ex(
+                &mut s,
+                "node.set",
+                json!({"id": nested, "props": {"width": 200, "height": 48, "absolute": true, "constraints": {"horizontal": "leftRight", "vertical": "topBottom"}}}),
+            );
+        }
+        ex(&mut s, "component.create", json!({"ids": [bar]}));
+        let doc = s.doc().unwrap();
+        doc.subtree(NodeId(bar)).into_iter().find(|i| doc.node(*i).is_some_and(|n| matches!(n.kind, NodeKind::Instance { .. }))).unwrap()
+    };
+    let plain = hold("Plain", 80.0, false);
+    let stretched = hold("Stretched", 180.0, true);
+    crate::components::FULL_REBUILD.with(|f| f.set(true));
+    ex(&mut s, "node.set", json!({"id": main, "props": {"width": 80, "height": 70}}));
+    crate::components::FULL_REBUILD.with(|f| f.set(false));
+    let doc = s.doc().unwrap();
+    let plain_n = doc.node(plain).unwrap();
+    assert!(plain_n.width > 70.0 && plain_n.height > 60.0, "the unresized copy follows the main, got {}×{}", plain_n.width, plain_n.height);
+    assert!(!plain_n.overrides.contains("size"), "following the main is not a size override");
+    let stretched_n = doc.node(stretched).unwrap();
+    assert!(stretched_n.width > 150.0, "the stretched copy keeps the component's size, got {}", stretched_n.width);
+}
+
 /// A glass pane the bar stretches over itself (a 48 variant placed at 244×62) keeps that size when
 /// its Mode variable switches variant. The variant's own size would leave a small square.
 #[test]
