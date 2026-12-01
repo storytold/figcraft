@@ -383,6 +383,8 @@ impl FigApp {
                 });
         }
         self.ui.right_panel_rect = None;
+        // Set again only by a Design panel that draws the button, so another tab's press dismisses.
+        self.ui.layout_settings_button = None;
         if right_open {
             if !narrow {
                 let (x, grows) = edge(ui, false, right_w);
