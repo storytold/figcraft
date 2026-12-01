@@ -38,6 +38,8 @@ pub struct Gate {
     pub sink: Arc<dyn Fn(ChatEvent) + Send + Sync>,
     /// Set by Stop: calls still arriving are refused.
     pub cancel: Arc<AtomicBool>,
+    /// Set when a call changed the document, so the turn can end with a look at the canvas.
+    pub edited: Arc<AtomicBool>,
 }
 
 /// A running endpoint; dropping it stops the listener.
@@ -125,6 +127,9 @@ fn handle_gated(server: &mut figcraft_mcp::Server, gate: &Gate, msg: Value) -> O
     let answer = server.handle(msg);
     let result = answer.as_ref().and_then(|a| a.get("result"));
     let ok = result.is_some_and(|r| !r.get("isError").and_then(Value::as_bool).unwrap_or(false));
+    if ok && crate::session::mutating(&name, &args) {
+        gate.edited.store(true, Ordering::Relaxed);
+    }
     let text = result
         .and_then(|r| r.get("content"))
         .and_then(Value::as_array)

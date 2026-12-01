@@ -35,6 +35,9 @@ pub enum Entry {
         title: String,
         summary: String,
         state: ToolState,
+        /// The layers this step added or changed (its own changes, not the layers around them).
+        #[serde(default)]
+        layers: Vec<u64>,
     },
     Note(String),
     /// A turn that failed (network, provider, sign-in), shown with a way to fix the connection.
@@ -44,6 +47,19 @@ pub enum Entry {
     Refs {
         layers: Vec<LayerRef>,
         images: Vec<String>,
+    },
+    /// What an answer changed on the canvas, after it: the layers, and the undo steps it took.
+    Changes {
+        layers: Vec<u64>,
+        steps: usize,
+        /// The undo depth right after the answer; undoing it is offered only while nothing else
+        /// was done since.
+        depth: usize,
+        #[serde(default)]
+        undone: bool,
+        /// Made in this run of the app (undo history is not kept across launches).
+        #[serde(skip)]
+        live: bool,
     },
 }
 
@@ -86,7 +102,11 @@ pub enum Action {
     /// Send this text (a suggestion) as the request.
     SendText(String),
     Stop,
-    Undo,
+    /// Undo, or redo, the canvas changes of the answer at this entry.
+    UndoChanges(usize),
+    RedoChanges(usize),
+    /// Select these layers and bring them into view.
+    ShowLayers(Vec<u64>),
     NewChat,
     OpenSettings,
     CloseSettings,
@@ -166,10 +186,17 @@ pub struct Chat {
     pub running: bool,
     pub auto: bool,
     pub usage: Usage,
-    /// Canvas changes made in this turn, for "Undo turn".
-    turn_steps: usize,
     /// The undo depth the turn started at.
     turn_mark: Option<usize>,
+    /// The document as the turn found it, and as the last finished step left it: comparing
+    /// them with the document now tells which layers an answer, or a step, changed.
+    turn_doc: Option<Arc<figcraft_doc::Document>>,
+    step_doc: Option<Arc<figcraft_doc::Document>>,
+    /// The tool card that just finished, waiting for its changed layers.
+    last_ended: Option<usize>,
+    /// The document on screen and its undo and redo depth, read each frame for the answers'
+    /// Undo and Redo buttons.
+    history_now: Option<(u64, (usize, usize))>,
     /// The window and document the conversation works in, pinned when a request is sent: a turn
     /// must not follow the person to another tab or window halfway through.
     window: Option<u64>,
@@ -285,23 +312,23 @@ impl Chat {
                 if matches!(self.entries.last(), Some(Entry::Assistant(t)) if t.trim().is_empty()) {
                     self.entries.pop();
                 }
-                self.entries.push(Entry::Tool { title, summary: String::new(), state: ToolState::Running });
+                self.entries.push(Entry::Tool { title, summary: String::new(), state: ToolState::Running, layers: Vec::new() });
             }
             ChatEvent::ToolEnd { ok, title, text, .. } => {
                 let state = if ok { ToolState::Ok } else { ToolState::Failed };
-                let mut updated = false;
-                if let Some(Entry::Tool { state: s, summary, title: t }) =
-                    self.entries.iter_mut().rev().find(|e| matches!(e, Entry::Tool { state: ToolState::Running, .. }))
+                let running = self.entries.iter().rposition(|e| matches!(e, Entry::Tool { state: ToolState::Running, .. }));
+                if let Some(i) = running
+                    && let Some(Entry::Tool { state: s, summary, title: t, .. }) = self.entries.get_mut(i)
                 {
                     *s = state;
-                    *summary = text.clone();
+                    *summary = text;
                     if !title.is_empty() {
-                        *t = title.clone();
+                        *t = title;
                     }
-                    updated = true;
-                }
-                if !updated {
-                    self.entries.push(Entry::Tool { title, summary: text, state });
+                    self.last_ended = Some(i);
+                } else {
+                    self.entries.push(Entry::Tool { title, summary: text, state, layers: Vec::new() });
+                    self.last_ended = Some(self.entries.len() - 1);
                 }
             }
             ChatEvent::Permission { id: _, name, args, reason, reply } => {
@@ -367,8 +394,7 @@ impl Chat {
     fn clear_conversation(&mut self) {
         self.entries.clear();
         self.approvals.clear();
-        self.turn_steps = 0;
-        self.turn_mark = None;
+        self.reset_turn();
         self.window = None;
         self.document = None;
         self.usage = Usage::default();
@@ -476,8 +502,7 @@ impl Chat {
         self.entries = self.load_entries();
         self.approvals.clear();
         self.queue.clear();
-        self.turn_steps = 0;
-        self.turn_mark = None;
+        self.reset_turn();
         self.usage = Usage::default();
         if let Some(w) = &self.worker {
             let _ = w.set_history(self.context_path());
@@ -562,8 +587,7 @@ impl Chat {
         self.entries = self.load_entries();
         self.queue.clear();
         self.approvals.clear();
-        self.turn_steps = 0;
-        self.turn_mark = None;
+        self.reset_turn();
         if let Some(w) = &self.worker {
             let _ = w.set_history(self.context_path());
         }
@@ -591,12 +615,74 @@ impl Chat {
 
     /// Once a turn is over, work out how many undo steps it added, for "Undo turn".
     pub fn finish_turn(&mut self, session: &figcraft_engine::Session) {
+        self.history_now = session.ds().ok().map(|d| (d.uid, session.undo_depth()));
         if self.running {
             return;
         }
-        if let Some(mark) = self.turn_mark.take() {
-            let now = session.ds().map(|d| d.history.undo.len()).unwrap_or(mark);
-            self.turn_steps = now.saturating_sub(mark);
+        let Some(before) = self.turn_doc.take() else { return };
+        let mark = self.turn_mark.take();
+        self.step_doc = None;
+        let Some(now) = doc_of(session, self.document) else { return };
+        let layers = changed_layers(&before, &now);
+        // Undo steps count only on the document the turn worked in, while it is in front.
+        let (steps, depth) = match (mark, self.history_now) {
+            (Some(mark), Some((uid, (depth, _)))) if Some(uid) == self.document => (depth.saturating_sub(mark), depth),
+            _ => (0, 0),
+        };
+        if steps > 0 || !layers.is_empty() {
+            self.entries.push(Entry::Changes { layers, steps, depth, undone: false, live: true });
+        }
+    }
+
+    /// A tool card just finished: note the layers its step changed.
+    pub fn record_step(&mut self, session: &figcraft_engine::Session) {
+        let Some(i) = self.last_ended.take() else { return };
+        let Some(now) = doc_of(session, self.document) else { return };
+        let before = self.step_doc.replace(now.clone()).or_else(|| self.turn_doc.clone());
+        if let (Some(before), Some(Entry::Tool { layers, .. })) = (before, self.entries.get_mut(i)) {
+            *layers = changed_layers(&before, &now);
+        }
+    }
+
+    /// A request goes out: pin the document in front, and note it as it is now, to tell later
+    /// what the answer changed.
+    pub(crate) fn begin_turn(&mut self, session: &figcraft_engine::Session) {
+        self.reset_turn();
+        self.running = true;
+        self.document = session.ds().ok().map(|d| d.uid);
+        self.turn_doc = session.ds().ok().map(|d| d.doc.clone());
+        self.turn_mark = Some(session.undo_depth().0);
+    }
+
+    fn reset_turn(&mut self) {
+        self.turn_mark = None;
+        self.turn_doc = None;
+        self.step_doc = None;
+        self.last_ended = None;
+    }
+
+    /// Whether the answer's changes at entry `i` can be undone now: the last answer with changes,
+    /// made in this run, on the document in front, with nothing done since.
+    pub(crate) fn can_undo(&self, i: usize) -> bool {
+        let last = self.entries.iter().rposition(|e| matches!(e, Entry::Changes { .. }));
+        match self.entries.get(i) {
+            Some(Entry::Changes { steps, depth, undone: false, live: true, .. }) => {
+                !self.running
+                    && last == Some(i)
+                    && *steps > 0
+                    && self.history_now.is_some_and(|(uid, (d, _))| Some(uid) == self.document && d == *depth)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the undone changes at entry `i` can come back: nothing was done since the undo.
+    fn can_redo(&self, i: usize) -> bool {
+        match self.entries.get(i) {
+            Some(Entry::Changes { steps, depth, undone: true, live: true, .. }) => {
+                !self.running && self.history_now.is_some_and(|(uid, (d, r))| Some(uid) == self.document && d + steps == *depth && r >= *steps)
+            }
+            _ => false,
         }
     }
 
@@ -912,7 +998,9 @@ impl Chat {
                 Entry::Tool { .. } => {
                     // Consecutive tool calls read as one line of work, opened on demand.
                     let end = self.entries[i..].iter().position(|e| !matches!(e, Entry::Tool { .. })).map_or(self.entries.len(), |n| i + n);
-                    tool_group(ui, t, i, &self.entries[i..end]);
+                    if let Some(layers) = tool_group(ui, t, i, &self.entries[i..end]) {
+                        *action = Some(Action::ShowLayers(layers));
+                    }
                     i = end;
                     continue;
                 }
@@ -949,6 +1037,11 @@ impl Chat {
                     }
                 }
                 Entry::Note(text) => note(ui, t, text),
+                entry @ Entry::Changes { .. } => {
+                    if let Some(a) = changes_row(ui, t, entry, self.can_undo(i), self.can_redo(i), i) {
+                        *action = Some(a);
+                    }
+                }
                 Entry::Error(text) => match error_card(ui, t, text, last_user.is_some() && !self.running) {
                     Some(true) => *action = Some(Action::Retry),
                     Some(false) => *action = Some(Action::OpenSettings),
@@ -967,14 +1060,6 @@ impl Chat {
                     let resp = ui.label(RichText::new(tr("Working…")).font(regular(11.0)).color(t.text_secondary));
                     a11y::status(&resp, tr("Working…"), tr("The agent is working on the canvas"));
                 });
-            });
-        } else if self.turn_steps > 0 && last_user.is_some() {
-            inset(ui, |ui| {
-                let resp =
-                    ui.add(egui::Button::new(RichText::new(tr("Undo this turn")).font(regular(10.5)).color(t.text_secondary)).small().frame(false));
-                if resp.on_hover_text(tr("Undo every change the agent made in its last answer")).clicked() {
-                    *action = Some(Action::Undo);
-                }
             });
         }
     }
@@ -1619,7 +1704,8 @@ fn assistant_text(ui: &mut Ui, t: &Tokens, text: &str) {
 }
 
 /// A run of tool calls as one line ("5 steps"), opened to show each.
-fn tool_group(ui: &mut Ui, t: &Tokens, start: usize, tools: &[Entry]) {
+fn tool_group(ui: &mut Ui, t: &Tokens, start: usize, tools: &[Entry]) -> Option<Vec<u64>> {
+    let mut show = None;
     let running = tools.iter().any(|e| matches!(e, Entry::Tool { state: ToolState::Running, .. }));
     let failed = tools.iter().filter(|e| matches!(e, Entry::Tool { state: ToolState::Failed, .. })).count();
     let id = ui.scope_id().with(("agent-tools", start));
@@ -1671,7 +1757,7 @@ fn tool_group(ui: &mut Ui, t: &Tokens, start: usize, tools: &[Entry]) {
         }
         if open {
             for e in tools {
-                let Entry::Tool { title, summary, state } = e else { continue };
+                let Entry::Tool { title, summary, state, layers } = e else { continue };
                 let (c, m) = match state {
                     ToolState::Running => (t.text_secondary, "…"),
                     ToolState::Ok => (t.success, "✓"),
@@ -1686,12 +1772,118 @@ fn tool_group(ui: &mut Ui, t: &Tokens, start: usize, tools: &[Entry]) {
                             let shown: String = summary.chars().take(160).collect();
                             ui.add(egui::Label::new(RichText::new(shown).font(regular(10.0)).color(t.text_tertiary)).wrap());
                         }
+                        if !layers.is_empty()
+                            && quiet_button(ui, t, &layer_count(layers.len()), tr("Select the layers this step changed and zoom to them"))
+                        {
+                            show = Some(layers.clone());
+                        }
                     });
                 });
             }
         }
     });
     ui.add_space(8.0);
+    show
+}
+
+/// "Show 3 layers": the button that selects what an answer or a step changed.
+fn layer_count(n: usize) -> String {
+    if n == 1 { tr("Show 1 layer").to_string() } else { trf("Show {count} layers", &[("count", &n)]) }
+}
+
+/// The line after an answer that changed the canvas: what it changed, Show, and Undo or Redo.
+fn changes_row(ui: &mut Ui, t: &Tokens, entry: &Entry, can_undo: bool, can_redo: bool, i: usize) -> Option<Action> {
+    let Entry::Changes { layers, steps, undone, .. } = entry else { return None };
+    let (steps, undone) = (*steps, *undone);
+    let mut picked = None;
+    inset(ui, |ui| {
+        egui::Frame::NONE.fill(t.field).corner_radius(CornerRadius::same(6)).inner_margin(Margin::symmetric(8, 5)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                let what = if undone {
+                    tr("Changes undone").to_string()
+                } else if layers.is_empty() {
+                    tr("Changed the file").to_string()
+                } else if layers.len() == 1 {
+                    tr("Changed 1 layer").to_string()
+                } else {
+                    trf("Changed {count} layers", &[("count", &layers.len())])
+                };
+                let resp = ui.label(RichText::new(&what).font(regular(10.5)).color(t.text_secondary));
+                a11y::label(&resp, &what);
+                if !undone && !layers.is_empty() && quiet_button(ui, t, tr("Show"), tr("Select the changed layers and zoom to them")) {
+                    picked = Some(Action::ShowLayers(layers.to_vec()));
+                }
+                if undone {
+                    if can_redo && quiet_button(ui, t, tr("Redo"), tr("Bring this answer's changes back")) {
+                        picked = Some(Action::RedoChanges(i));
+                    }
+                } else if steps > 0 {
+                    let hint = if can_undo {
+                        tr("Undo every change this answer made")
+                    } else {
+                        tr("Only the last answer can be undone here, while nothing else changed since. Use Edit > Undo for single steps.")
+                    };
+                    let resp = ui.add_enabled(
+                        can_undo,
+                        egui::Button::new(RichText::new(tr("Undo")).font(regular(10.0)).color(t.text_tertiary)).small().frame(false),
+                    );
+                    a11y::named_button(&resp, tr("Undo"));
+                    if resp.on_hover_text(hint).on_disabled_hover_text(hint).clicked() {
+                        picked = Some(Action::UndoChanges(i));
+                    }
+                }
+            });
+        });
+    });
+    ui.add_space(8.0);
+    picked
+}
+
+/// The document with uid `uid`, open in the session.
+fn doc_of(session: &figcraft_engine::Session, uid: Option<u64>) -> Option<Arc<figcraft_doc::Document>> {
+    let uid = uid?;
+    session.docs.iter().find(|d| d.uid == uid).map(|d| d.doc.clone())
+}
+
+/// The layers on pages that are new or edited in `after`, at the level a person thinks of: a new
+/// card, not each of its children; the edited child, not the frame that only took it in.
+pub(crate) fn changed_layers(before: &figcraft_doc::Document, after: &figcraft_doc::Document) -> Vec<u64> {
+    use std::collections::{HashMap, HashSet};
+    const MAX: usize = 500;
+    if std::ptr::eq(before, after) {
+        return Vec::new();
+    }
+    let pages: HashSet<figcraft_doc::NodeId> = after.pages.iter().copied().collect();
+    // Each changed layer, and whether it is new.
+    let mut changed: Vec<(figcraft_doc::NodeId, bool)> = Vec::new();
+    for n in after.nodes() {
+        if pages.contains(&n.id) || !after.page_of(n.id).is_some_and(|p| pages.contains(&p)) {
+            continue;
+        }
+        match (before.node_arc(n.id), after.node_arc(n.id)) {
+            (None, _) => changed.push((n.id, true)),
+            (Some(a), Some(b)) if !Arc::ptr_eq(a, b) && a != b => changed.push((n.id, false)),
+            _ => {}
+        }
+    }
+    let is_new: HashMap<figcraft_doc::NodeId, bool> = changed.iter().copied().collect();
+    let mut holds_change: HashSet<figcraft_doc::NodeId> = HashSet::new();
+    let mut under_new: HashSet<figcraft_doc::NodeId> = HashSet::new();
+    for (id, _) in &changed {
+        for a in after.ancestors(*id) {
+            match is_new.get(&a) {
+                Some(true) => {
+                    under_new.insert(*id);
+                }
+                Some(false) => {
+                    holds_change.insert(a);
+                }
+                None => {}
+            }
+        }
+    }
+    changed.into_iter().filter(|(id, new)| !under_new.contains(id) && (*new || !holds_change.contains(id))).map(|(id, _)| id.0).take(MAX).collect()
 }
 
 fn note(ui: &mut Ui, t: &Tokens, text: &str) {
@@ -1982,7 +2174,11 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
     let was_running = app.chat.running;
     let events: Vec<ChatEvent> = app.chat.worker.as_ref().map(|w| w.events.try_iter().collect()).unwrap_or_default();
     for e in events {
+        let ended = matches!(e, ChatEvent::ToolEnd { .. });
         app.chat.apply(e);
+        if ended {
+            app.chat.record_step(&app.session);
+        }
     }
     app.chat.finish_turn(&app.session);
     let ctx = ui.ctx().clone();
@@ -2021,14 +2217,9 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
             send(app, &ctx);
         }
         Some(Action::Stop) => app.chat.stop_all(),
-        Some(Action::Undo) => {
-            let steps = app.chat.turn_steps.min(20);
-            for _ in 0..steps {
-                app.run("edit.undo", json!({}));
-            }
-            app.chat.turn_steps = 0;
-            app.chat.note(tr("Undid this turn's changes."));
-        }
+        Some(Action::UndoChanges(i)) => undo_changes(app, i, true),
+        Some(Action::RedoChanges(i)) => undo_changes(app, i, false),
+        Some(Action::ShowLayers(ids)) => show_layers(app, &ids),
         Some(Action::NewChat) => {
             app.chat.stop_all();
             app.chat.new_conversation();
@@ -2177,10 +2368,8 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
     app.chat.entries.push(Entry::User(text.clone()));
     app.chat.entries.push(Entry::Assistant(String::new()));
     app.chat.running = true;
-    app.chat.turn_steps = 0;
-    app.chat.turn_mark = app.session.ds().ok().map(|d| d.history.undo.len());
     app.chat.window = Some(app.windows.focused);
-    app.chat.document = app.session.ds().ok().map(|d| d.uid);
+    app.chat.begin_turn(&app.session);
     let variants = app.chat.agents.variants.clamp(1, 3);
     let mut model_text = text;
     if variants > 1 {
@@ -2254,6 +2443,43 @@ fn paste_image(app: &mut FigApp, ctx: &egui::Context, quiet: bool) {
         None if !quiet => app.chat.error = Some(tr("The clipboard holds no image.").to_string()),
         None => {}
     }
+}
+
+/// Undo (or redo) the canvas changes of the answer at entry `i`, all its steps at once.
+fn undo_changes(app: &mut FigApp, i: usize, undo: bool) {
+    app.chat.finish_turn(&app.session);
+    if !(if undo { app.chat.can_undo(i) } else { app.chat.can_redo(i) }) {
+        return;
+    }
+    let Some(Entry::Changes { steps, .. }) = app.chat.entries.get(i) else { return };
+    let steps = *steps;
+    let id = if undo { "edit.undo" } else { "edit.redo" };
+    for _ in 0..steps {
+        app.run(id, json!({}));
+    }
+    let depth = app.session.undo_depth().0;
+    if let Some(Entry::Changes { undone, depth: d, .. }) = app.chat.entries.get_mut(i) {
+        *undone = undo;
+        if !undo {
+            *d = depth;
+        }
+    }
+    app.chat.save_entries();
+}
+
+/// Select the layers an answer or a step changed (those still in the file, on the page of the
+/// first) and zoom to them.
+fn show_layers(app: &mut FigApp, ids: &[u64]) {
+    let Ok(doc) = app.session.doc() else { return };
+    let present: Vec<u64> = ids.iter().copied().filter(|id| doc.contains(figcraft_doc::NodeId(*id))).collect();
+    let page = present.first().and_then(|id| doc.page_of(figcraft_doc::NodeId(*id)));
+    let on_page: Vec<u64> = present.into_iter().filter(|id| doc.page_of(figcraft_doc::NodeId(*id)) == page).collect();
+    if on_page.is_empty() {
+        app.chat.error = Some(tr("Those layers are no longer in this file.").to_string());
+        return;
+    }
+    app.run("select.set", json!({"ids": on_page}));
+    app.run("view.zoomSelection", json!({}));
 }
 
 /// Attach a render of the selected layers.

@@ -74,6 +74,8 @@ pub struct Agent {
     cli_session: Option<(ApiKind, String)>,
     /// FigCraft's tools served to a command-line agent, started on its first turn.
     endpoint: Option<crate::mcp_http::Endpoint>,
+    /// Set by the endpoint when the command-line agent changed the document this turn.
+    cli_edited: Arc<AtomicBool>,
 }
 
 impl Agent {
@@ -97,6 +99,7 @@ impl Agent {
             workdir: None,
             cli_session: None,
             endpoint: None,
+            cli_edited: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -224,12 +227,46 @@ impl Agent {
         out: &dyn Fn(ChatEvent),
         cancel: &Arc<AtomicBool>,
     ) -> Result<(), String> {
+        self.cli_edited.store(false, Ordering::Relaxed);
+        if self.cli_pass(prompt, images, out, cancel)? {
+            out(ChatEvent::Done { stopped: true });
+            return Ok(());
+        }
+        // One look at the canvas after a turn that changed it, as the API connections do: the
+        // program gets the picture in the same conversation and fixes what it sees.
+        if self.review.load(Ordering::Relaxed)
+            && self.cli_edited.load(Ordering::Relaxed)
+            && !cancel.load(Ordering::Relaxed)
+            && let Some(image) = self.look(out)
+        {
+            // The request itself is done; a model that can't take the picture leaves it at that.
+            match self.cli_pass(REVIEW_PROMPT, &[image], out, cancel) {
+                Ok(true) => {
+                    out(ChatEvent::Done { stopped: true });
+                    return Ok(());
+                }
+                Ok(false) => {}
+                Err(e) => out(ChatEvent::Text(format!("(The check of the result did not run: {})", crate::neutral::clip(&e, 200)))),
+            }
+        }
+        out(ChatEvent::Done { stopped: false });
+        Ok(())
+    }
+
+    /// Run the command-line agent once; `true` when the person stopped it.
+    fn cli_pass(
+        &mut self,
+        prompt: &str,
+        images: &[crate::neutral::Image],
+        out: &dyn Fn(ChatEvent),
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<bool, String> {
         let kind = self.provider.kind;
         let program = crate::cli::locate(kind)
             .ok_or_else(|| format!("{} is not installed on this computer; install it or pick another connection", kind.label()))?;
         if self.endpoint.is_none() {
             let sink = self.sink.clone().ok_or_else(|| "the agent has no panel to report to".to_string())?;
-            let gate = crate::mcp_http::Gate { permission: self.permission.clone(), sink, cancel: cancel.clone() };
+            let gate = crate::mcp_http::Gate { permission: self.permission.clone(), sink, cancel: cancel.clone(), edited: self.cli_edited.clone() };
             let endpoint = crate::mcp_http::start(self.backend.clone(), gate).map_err(|e| format!("can't serve FigCraft's tools: {e}"))?;
             self.endpoint = Some(endpoint);
         }
@@ -258,14 +295,12 @@ impl Agent {
         self.usage.output = self.usage.output.saturating_add(outcome.usage.output);
         out(ChatEvent::Usage(self.usage));
         if outcome.stopped {
-            out(ChatEvent::Done { stopped: true });
-            return Ok(());
+            return Ok(true);
         }
-        if let Some(e) = outcome.error {
-            return Err(e);
+        match outcome.error {
+            Some(e) => Err(e),
+            None => Ok(false),
         }
-        out(ChatEvent::Done { stopped: false });
-        Ok(())
     }
 
     fn stream(&mut self, out: &dyn Fn(ChatEvent), cancel: &Arc<AtomicBool>) -> Result<Step, String> {
@@ -349,25 +384,30 @@ impl Agent {
         if cancel.load(Ordering::Relaxed) {
             return false;
         }
-        let id = "self-review".to_string();
-        out(ChatEvent::ToolStart { id: id.clone(), name: "screenshot".into(), args: json!({}) });
-        let result = figcraft_mcp::call_tool(&mut self.backend, "screenshot", &json!({}));
-        let (text, images) = crate::neutral::tool_output(&result);
-        let image = images.into_iter().next();
-        out(ChatEvent::ToolEnd {
-            id,
-            name: "screenshot".into(),
-            ok: image.is_some() && !result.is_error,
-            title: "screenshot".into(),
-            text: if image.is_some() { "Looking at the canvas".into() } else { crate::neutral::clip(&text, 200) },
-        });
-        match image {
+        match self.look(out) {
             Some(image) => {
                 self.messages.push(Message { role: Role::User, blocks: vec![Block::Text(REVIEW_PROMPT.into()), Block::Image(image)] });
                 true
             }
             None => false,
         }
+    }
+
+    /// Capture the page for a review, shown as a step in the panel.
+    fn look(&mut self, out: &dyn Fn(ChatEvent)) -> Option<crate::neutral::Image> {
+        let id = "self-review".to_string();
+        out(ChatEvent::ToolStart { id: id.clone(), name: "screenshot".into(), args: json!({}) });
+        let result = figcraft_mcp::call_tool(&mut self.backend, "screenshot", &json!({}));
+        let (text, images) = crate::neutral::tool_output(&result);
+        let image = images.into_iter().next().filter(|_| !result.is_error);
+        out(ChatEvent::ToolEnd {
+            id,
+            name: "screenshot".into(),
+            ok: image.is_some(),
+            title: "Checking the result".into(),
+            text: if image.is_some() { "Looking at the canvas".into() } else { crate::neutral::clip(&text, 200) },
+        });
+        image
     }
 
     /// Save the model's conversation beside the document's chat.
@@ -437,7 +477,7 @@ struct ContextFile {
 }
 
 /// Whether a tool call can change what the canvas looks like (so a look at it is worth a review).
-fn mutating(name: &str, args: &Value) -> bool {
+pub(crate) fn mutating(name: &str, args: &Value) -> bool {
     match name {
         "create_node" | "set_properties" | "batch" | "undo" | "redo" => true,
         "run_command" => {

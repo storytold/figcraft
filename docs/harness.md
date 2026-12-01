@@ -153,11 +153,15 @@ while it works and signs the comments it makes.
 
 ## Self-review
 
-When a turn changed the canvas, the model reads images and **Look at the canvas after each change**
-is on (Connections › Advanced, on by default), the loop takes one screenshot through the `screenshot`
-tool, hands it back with a short instruction, and continues: the model fixes what it sees or
-replies. One pass per turn, so the cost is one extra request with one image. Turning the setting
-off (or a model whose **Reads images** is off) skips it.
+When a turn changed the canvas and **Look at the canvas after each change** is on (Connections ›
+Advanced, on by default), the agent takes one screenshot through the `screenshot` tool (a step
+named *Checking the result*), hands it back with a short instruction, and the model fixes what it
+sees or replies. One pass per turn, so the cost is one extra request with one image.
+
+- API key: the loop continues with the picture; skipped when the model's **Reads images** is off.
+- Command-line agent: the endpoint notes when a tool call changed the document; after the run, the
+  same conversation is resumed once with the picture (`--resume` / `--session`). A failed check is
+  a line in the answer, not a failed request.
 
 ## Reasoning effort
 
@@ -204,13 +208,19 @@ Each request carries a short `inspect.designContext` of the selection (or the pa
 selected), so "make this bigger" applies to what the person is looking at. The model reads more
 with the tools. Older tool output is shortened once the conversation passes 600 000 characters.
 
-## Undo
+## What an answer changed
 
-Each tool call is one undo step (like a person's edits). *Undo turn* walks back the edits the turn
-made, up to 20 (*Undo this turn* under the last answer).
+The panel keeps the document as each turn found it and as each step left it, and compares them
+(`changed_layers`): a new layer counts once (not each child), an edited child counts without the
+frame that only holds it, pages and library copies are left out.
 
-Self-review applies to the API-key loop. A command-line agent runs its own loop and is told to
-check its work with `screenshot`.
+- Each step in the opened *N steps* list has **Show N layers**: it selects them (on the page of the
+  first) and zooms to them.
+- After an answer that changed the canvas, a line says *Changed N layers* with **Show** and
+  **Undo**. Undo walks back every undo step the answer made at once, and is offered only for the
+  last answer, made in this run of the app, on the document in front, while nothing else changed
+  since (otherwise its hint points to Edit › Undo). After it, **Redo** brings the changes back on
+  the same terms.
 
 ## The seams: every line this module adds to upstream files
 

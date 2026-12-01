@@ -29,7 +29,7 @@ fn streamed_text_and_tool_cards_fold_into_the_conversation() {
         _ => panic!("the streamed text is one assistant message"),
     }
     match &chat.entries[1] {
-        Entry::Tool { title, summary, state } => {
+        Entry::Tool { title, summary, state, .. } => {
             assert_eq!(title, "frame.create");
             assert_eq!(summary, "created frame 12");
             assert_eq!(*state, ToolState::Ok);
@@ -146,4 +146,49 @@ fn a_new_chat_keeps_the_last_one_in_the_history_and_it_opens_again() {
     chat.switch_conversation(first);
     assert!(matches!(chat.entries.first(), Some(Entry::User(t)) if t == "first request"), "the old chat comes back");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn node(s: &mut figcraft_engine::Session, params: serde_json::Value) -> Option<u64> {
+    s.execute("node.create", &params).ok()?["id"].as_u64()
+}
+
+#[test]
+fn a_new_layer_counts_once_and_an_edited_child_counts_without_its_frame() {
+    let mut s = figcraft_engine::Session::new();
+    let frame = node(&mut s, json!({"type": "frame", "x": 0, "y": 0, "width": 200, "height": 200})).expect("created");
+    let child = node(&mut s, json!({"type": "rectangle", "parent": frame, "x": 10, "y": 10, "width": 20, "height": 20})).expect("created");
+    let before = s.ds().expect("a document").doc.clone();
+
+    let card = node(&mut s, json!({"type": "frame", "x": 300, "y": 0, "width": 120, "height": 80})).expect("created");
+    node(&mut s, json!({"type": "rectangle", "parent": card, "x": 0, "y": 0, "width": 10, "height": 10})).expect("created");
+    s.execute("node.set", &json!({"ids": [child], "width": 40})).expect("resized");
+    let after = s.ds().expect("a document").doc.clone();
+
+    let changed = crate::chat::changed_layers(&before, &after);
+    assert!(changed.contains(&card), "the new card");
+    assert!(changed.contains(&child), "the edited child");
+    assert!(!changed.contains(&frame), "not the frame that only holds the edit");
+    assert_eq!(changed.len(), 2, "not each child of the new card: {changed:?}");
+    assert!(crate::chat::changed_layers(&after, &after).is_empty());
+}
+
+#[test]
+fn an_answer_can_be_undone_only_while_nothing_else_changed_after_it() {
+    let mut s = figcraft_engine::Session::new();
+    let mut chat = Chat::default();
+    chat.begin_turn(&s);
+    node(&mut s, json!({"type": "rectangle", "x": 0, "y": 0, "width": 20, "height": 20})).expect("created");
+    node(&mut s, json!({"type": "ellipse", "x": 40, "y": 0, "width": 20, "height": 20})).expect("created");
+    chat.apply(ChatEvent::Done { stopped: false });
+    chat.finish_turn(&s);
+    let at = chat.entries.iter().position(|e| matches!(e, Entry::Changes { .. })).expect("a changes line after the answer");
+    let Entry::Changes { layers, steps, .. } = &chat.entries[at] else { panic!("a changes line") };
+    assert_eq!(layers.len(), 2);
+    assert_eq!(*steps, 2, "both edits are undone together");
+    assert!(chat.can_undo(at));
+
+    // The person edits after the answer: undoing the answer now would undo their edit first.
+    node(&mut s, json!({"type": "rectangle", "x": 80, "y": 0, "width": 20, "height": 20})).expect("created");
+    chat.finish_turn(&s);
+    assert!(!chat.can_undo(at));
 }
