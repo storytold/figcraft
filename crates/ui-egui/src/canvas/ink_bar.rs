@@ -44,23 +44,25 @@ pub(crate) fn show(app: &mut FigApp, ui: &Ui, pill: Rect) {
     // Saved pens are board ink: the Marker's and Highlighter's bar shows them, then a cell that
     // saves the ink in hand while a slot is free.
     let pens = (tool != ToolId::Pencil).then(|| app.session.prefs.ink_pens.clone());
-    let pen_cells = pens.as_ref().map_or(0, |p| p.len() + usize::from(p.len() < MAX_PENS));
     let widths = ink_widths(tool);
-    let pens_w = if pen_cells > 0 { group(pen_cells, CELL) + 8.0 } else { 0.0 };
-    // The pens and colours, then the widths and the weight field: on a second row when one row
-    // doesn't fit the canvas, so every control stays on screen.
-    let (row1, row2) = (8.0 + pens_w + group(chips, SWATCH) + 8.0, group(widths.len(), CELL) + 8.0 + FIELD_W + 8.0);
+    // The pens, the colours, then the widths and the weight field: each group goes on a row of its
+    // own when it doesn't fit the canvas beside the one before, so every control stays on screen.
+    let mut groups = Vec::with_capacity(3);
+    if let Some(p) = &pens {
+        groups.push(group(p.len() + usize::from(p.len() < MAX_PENS), CELL));
+    }
+    groups.extend([group(chips, SWATCH), group(widths.len(), CELL) + 8.0 + FIELD_W]);
     let canvas = app.canvas.rect;
-    let wrap = row1 + row2 > canvas.width() - 16.0;
-    let size = if wrap { vec2(row1.max(8.0 + row2), HEIGHT * 2.0) } else { vec2(row1 + row2, HEIGHT) };
+    let (rows, width) = flow(&groups, canvas.width() - 16.0);
+    let size = vec2(width, HEIGHT * rows.last().map_or(1.0, |r| *r as f32 + 1.0));
     let at = pos2(place(pill, size, canvas).x, pill.min.y - 8.0 - size.y);
     egui::Area::new(Id::unique("ink_bar")).fixed_pos(at).order(egui::Order::Middle).show(ui.ctx(), |ui| {
         let rect = bar(ui, size, &t);
         a11y::area(&mut app.ui.nav, Region::Toolbar, rect);
-        let cy = rect.min.y + HEIGHT / 2.0;
-        let mut x = rect.min.x + 8.0;
+        let (mut x, mut cy) = next_group(ui, &t, rect, &rows, 0, 0.0);
         if let Some(pens) = &pens {
             x = pen_slots(app, ui, &t, pens, x, cy);
+            (x, cy) = next_group(ui, &t, rect, &rows, 1, x);
         }
         // One swatch from `x`: hovered it lifts, the ink's own is ringed.
         let mut chip = |ui: &mut Ui, key: usize, label: &str, on: bool| {
@@ -103,7 +105,7 @@ pub(crate) fn show(app: &mut FigApp, ui: &Ui, pill: Rect) {
         if let Some(color) = chosen {
             app.run("tool.ink", json!({"tool": tool.id(), "color": color}));
         }
-        let (mut x, cy) = if wrap { (rect.min.x + 8.0, cy + HEIGHT) } else { (divider(ui, &t, x - GAP, cy), cy) };
+        let (mut x, cy) = next_group(ui, &t, rect, &rows, groups.len() - 1, x);
         for (i, w) in widths.into_iter().enumerate() {
             let r = Rect::from_min_size(pos2(x, cy - CELL / 2.0), vec2(CELL, CELL));
             if choice(ui, &t, r, ("ink_width", i), tr(WIDTH_LABELS[i]), (ink.weight - w).abs() < 1e-9).clicked() {
@@ -144,6 +146,36 @@ fn group(n: usize, w: f32) -> f32 {
     n as f32 * (w + GAP) - GAP
 }
 
+/// Rows for groups `groups` wide, each row padded 8 at its ends and 8 between its groups: a group
+/// goes on the next row when it would make its row wider than `room`. Each group's row, and the
+/// widest row's width.
+fn flow(groups: &[f32], room: f32) -> (Vec<usize>, f32) {
+    let mut rows = Vec::with_capacity(groups.len());
+    // `end`: where the row's last group ends, from the bar's left edge.
+    let (mut row, mut end, mut widest) = (0, 0.0_f32, 0.0_f32);
+    for (i, g) in groups.iter().enumerate() {
+        let start = if i == 0 { 8.0 } else { end + 8.0 };
+        if i > 0 && start + g + 8.0 > room {
+            row += 1;
+            end = 8.0 + g;
+        } else {
+            end = start + g;
+        }
+        rows.push(row);
+        widest = widest.max(end + 8.0);
+    }
+    (rows, widest)
+}
+
+/// Where group `k` of the bar at `rect` starts, the one before it ending at `x` (its last cell
+/// and the gap after it): after a divider on the same row, or at the start of its own row. With
+/// the row's middle.
+fn next_group(ui: &Ui, t: &Tokens, rect: Rect, rows: &[usize], k: usize, x: f32) -> (f32, f32) {
+    let row = rows.get(k).copied().unwrap_or(0);
+    let cy = rect.min.y + HEIGHT * (row as f32 + 0.5);
+    if k > 0 && rows.get(k - 1) == Some(&row) { (divider(ui, t, x - GAP, cy), cy) } else { (rect.min.x + 8.0, cy) }
+}
+
 /// A choice cell at `r`: ringed in the accent while `on`, lit while hovered.
 fn choice(ui: &mut Ui, t: &Tokens, r: Rect, salt: impl egui::AsIdSalt, label: &str, on: bool) -> egui::Response {
     let resp = ui.interact(r, ui.scope_id().with(salt), Sense::click()).on_hover_text(label);
@@ -157,7 +189,7 @@ fn choice(ui: &mut Ui, t: &Tokens, r: Rect, salt: impl egui::AsIdSalt, label: &s
 }
 
 /// The saved pens from `x` (the one in hand ringed), then a cell that saves the ink in hand while
-/// a slot is free, and a divider; where the next part starts. A pen's context menu saves the ink in
+/// a slot is free; where the next cell would start. A pen's context menu saves the ink in
 /// hand over it or removes it.
 fn pen_slots(app: &mut FigApp, ui: &mut Ui, t: &Tokens, pens: &[InkPen], mut x: f32, cy: f32) -> f32 {
     let active = active_pen(pens, &app.session.tool);
@@ -192,7 +224,7 @@ fn pen_slots(app: &mut FigApp, ui: &mut Ui, t: &Tokens, pens: &[InkPen], mut x: 
     if let Some(params) = run {
         app.run("tool.pens", params);
     }
-    divider(ui, t, x - GAP, cy)
+    x
 }
 
 /// A saved pen in the cell `r`: a dot in its colour (a Highlighter's square and see-through, as its

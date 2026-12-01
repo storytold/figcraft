@@ -1,7 +1,7 @@
 //! The ink bar's widths and saved pens (#2641), drawn headless: a width dot sets the stroke
 //! weight, the "+" cell saves the ink in hand as a pen, and a pen brings back its tool and ink.
 
-use egui::{Event, Modifiers, PointerButton, Pos2, pos2};
+use egui::{Event, Modifiers, PointerButton, Pos2, Rect, pos2};
 use figcraft_engine::Session;
 use figcraft_engine::ToolId;
 use figcraft_engine::board::{MAX_PENS, ink_widths};
@@ -16,13 +16,18 @@ fn click(u: &mut Ui, p: Pos2) {
     u.frame(vec![]);
 }
 
-/// The centre of the control named `label` in the AccessKit tree, if it shows.
-fn named(u: &mut Ui, label: &str) -> Option<Pos2> {
+/// The box of the control named `label` in the AccessKit tree, if it shows.
+fn bounds(u: &mut Ui, label: &str) -> Option<Rect> {
     u.ctx.enable_accesskit();
     u.frame(vec![]);
     let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
     let b = nodes.iter().find(|(_, n)| n.label() == Some(label))?.1.bounds()?;
-    Some(pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+    Some(Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)))
+}
+
+/// The centre of the control named `label`, if it shows.
+fn named(u: &mut Ui, label: &str) -> Option<Pos2> {
+    bounds(u, label).map(|r| r.center())
 }
 
 #[test]
@@ -62,22 +67,24 @@ fn the_ink_bar_sets_a_width_and_saves_and_uses_pens() {
     assert!(named(&mut u, "Save the current ink as a pen").is_none());
 }
 
-/// A canvas too narrow for the bar in one row: the widths go on a second row and every control
-/// stays on the canvas.
+/// Canvases too narrow for the bar in one row (two rows beside the panels, three on a phone):
+/// every control stays whole on the canvas.
 #[test]
 fn a_narrow_canvas_keeps_every_ink_control_on_it() {
     let mut s = Session::new();
     s.execute("file.newBoard", &json!({})).unwrap();
     let mut u = Ui::new(s);
-    u.screen = egui::vec2(800.0, 900.0);
     u.app.run("tool.marker", json!({}));
     for c in ["red", "green", "violet"] {
         u.app.run("tool.ink", json!({"color": c}));
         u.app.run("tool.pens", json!({"save": true}));
     }
-    u.frame(vec![]);
-    for label in ["Pen 1: Marker", "Edit colour", "Extra fine", "Extra thick"] {
-        let at = named(&mut u, label).unwrap_or_else(|| panic!("{label} shows"));
-        assert!(u.app.canvas.rect.contains(at), "{label} at {at:?}, off the canvas {:?}", u.app.canvas.rect);
+    for w in [800.0, 300.0] {
+        u.screen = egui::vec2(w, 900.0);
+        u.frame(vec![]);
+        for label in ["Pen 1: Marker", "Pen 3: Marker", "Edit colour", "Extra fine", "Extra thick"] {
+            let at = bounds(&mut u, label).unwrap_or_else(|| panic!("{label} shows"));
+            assert!(u.app.canvas.rect.contains_rect(at), "{label} at {at:?}, off the {w} wide screen's canvas {:?}", u.app.canvas.rect);
+        }
     }
 }
