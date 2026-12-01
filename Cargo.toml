@@ -91,6 +91,11 @@ craft-develop = { git = "https://github.com/storytold/craft-libs", rev = "d45308
 craft-color-transform = { git = "https://github.com/storytold/craft-libs", rev = "d45308b704a4c60e3538c38294b911ba6fa514f0" }
 craft-geom = { git = "https://github.com/storytold/craft-libs", rev = "d45308b704a4c60e3538c38294b911ba6fa514f0" }
 craft-gif = { git = "https://github.com/storytold/craft-libs", rev = "d45308b704a4c60e3538c38294b911ba6fa514f0", features = ["frames"] }
+# Video fills (figcraft-format's `video`): the MP4 and MOV reader, the H.264 decoder, and the
+# Y'CbCr to RGB conversion its pictures need.
+craft-media = { git = "https://github.com/storytold/craft-libs", rev = "d45308b704a4c60e3538c38294b911ba6fa514f0", default-features = false, features = ["isobmff"] }
+craft-video = { git = "https://github.com/storytold/craft-libs", rev = "d45308b704a4c60e3538c38294b911ba6fa514f0", features = ["h264-decode"] }
+craft-color = { git = "https://github.com/storytold/craft-libs", rev = "d45308b704a4c60e3538c38294b911ba6fa514f0" }
 
 # foundation
 kurbo = { version = "0.13", features = ["serde"] }

@@ -25,7 +25,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 | 9 | Figma Draw: pen pressure on macOS/Linux tablets (multi-edit, brushes, pressure, text on a path and pattern fills landed) | Feature | 1–3 | [target-app-parity](target-app-parity.md) |
 | 10 | Team libraries: no team-wide lists or accounts; analytics don't count modes | Feature | 4–8 | [components-parity](components-parity.md) |
 | 11 | Spell check | Feature | 4–8 | [target-app-parity](target-app-parity.md) |
-| 12 | Video fills; HEIC images | File format | 5–10 | [file-format-parity](file-format-parity.md) |
+| 12 | Video fills; HEIC images | File format | 3–6 | [file-format-parity](file-format-parity.md) |
 | 13 | Vector tail: none left (boolean hit testing on the result landed 2026-10-11) | Feature | — | [target-app-parity](target-app-parity.md) |
 | 14 | Variables: extended collections checked on real libraries (the tail landed 2026-10-12) | Feature | 0–1 | [components-parity](components-parity.md) |
 | 15 | Prototyping: media triggers and actions; controllers on macOS, Linux and FreeBSD (controller buttons on key/gamepad triggers, widgets in prototypes landed) | Feature | 2–5 | [prototyping-parity](prototyping-parity.md) |
@@ -476,10 +476,14 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   and in exports, played in the presenter and the preview) and TIFF images.
 - **Landed (2026-11-24):** HEIC and HEIF images, upright, through craft-image-codecs' `heif`
   feature (craft-heif over heic-rs, pure Rust); see [file-format-parity](file-format-parity.md).
-- **Missing:** Figma takes JPG, PNG, HEIC, WebP, GIF and TIFF images and MP4, MOV and WebM video
-  (help center, checked 2026-10-10). FigCraft decodes all those images; video needs decoders that
-  are C libraries (FFmpeg) or each platform's media framework.
-- **Estimate:** 5–10 h (video playback in the presenter is most of it; it can reuse the GIF clock).
+- **Landed (2026-12-01):** video fills from MP4 and MOV files with H.264 video, decoded in pure
+  Rust (craft-libs' `craft-media` and `craft-video`): placed, imported, dropped or chosen in the fill
+  picker, kept as the file itself, the first frame on the canvas and in exports, played muted and
+  looping in the presenter and the preview (one frame decoded at a time, on the GIF clock).
+- **Missing:** WebM and HEVC/VP9 video; sound; the fill's play, scrub and timestamp controls; the
+  autoplay, loop and mute options and the media triggers and actions (#15); a play icon in the
+  layers panel; `.fig` video fills (#856).
+- **Estimate:** 3–6 h.
 
 ### 13. Vector tail: none left
 - **Landed (2026-11-10):** a boolean group takes a corner radius (and smoothing) that rounds every sharp
