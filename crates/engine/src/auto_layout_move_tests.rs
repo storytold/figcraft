@@ -44,16 +44,16 @@ fn moving_an_auto_layout_frame_leaves_its_contents_alone() {
 
 #[test]
 fn a_frame_moved_inside_auto_layout_still_moves_its_siblings() {
-    // A stack and a rectangle side by side in an outer auto layout frame: the outer layout still
+    // A stack and a rectangle under it in an outer auto layout frame: the outer layout still
     // follows when the stack grows.
     let (mut s, inner, [first, _]) = stack();
-    let other = id_of(&s.execute("shape.rectangle", &json!({"x": 150, "y": 0, "width": 100, "height": 40})).unwrap()["id"]).unwrap();
+    let other = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 150, "width": 100, "height": 40})).unwrap()["id"]).unwrap();
     s.execute("select.set", &json!({"ids": [inner.0, other.0]})).unwrap();
     s.execute("layout.add", &json!({})).unwrap();
     let outer = s.doc().unwrap().node(inner).and_then(|n| n.parent).unwrap();
     assert!(s.doc().unwrap().node(outer).unwrap().layout.is_some());
     let before = s.doc().unwrap().world_bounds(other).unwrap();
-    s.execute("node.set", &json!({"ids": [first.0], "props": {"width": 200}})).unwrap();
+    s.execute("node.set", &json!({"ids": [first.0], "props": {"height": 200}})).unwrap();
     let after = s.doc().unwrap().world_bounds(other).unwrap();
-    assert!(after.x0 > before.x0, "the outer layout followed the inner frame's growth: {before:?} {after:?}");
+    assert!(after.y0 > before.y0, "the outer layout followed the inner frame's growth: {before:?} {after:?}");
 }

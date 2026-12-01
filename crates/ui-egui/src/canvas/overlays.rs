@@ -7,7 +7,7 @@ use super::{
     Align2, COMPONENT, Color32, CornerRadius, Document, FigApp, NodeId, NodeKind, Point, Pos2, Rect, Shape, Stroke, StrokeKind, Tokens, ToolId,
     doc_c32, pos2, selection_box, selection_frame, semibold, tr, vec2,
 };
-use figcraft_doc::{HConstraint, VConstraint};
+use figcraft_doc::{HConstraint, Sizing, VConstraint};
 
 /// Everything drawn over the rendered page; returns the frame labels drawn (frame, corners on the
 /// page) for the engine to hit-test.
@@ -366,6 +366,27 @@ fn shown_geometry(
     }
 }
 
+/// "W × H" under the selection; one selected auto layout frame or child of one that hugs or fills
+/// on an axis names that mode there instead of the number ("Fill × 48"). Text outside auto layout
+/// keeps its numbers.
+fn dimensions_label(doc: &Document, sel: &[NodeId], w: f64, h: f64) -> String {
+    // A child in its parent's flow hugs or fills; an auto layout frame hugs its contents wherever it is. An absolute
+    // child, or a layer moved out of the flow with its Fill kept, has no Fill there.
+    let sizing = match sel {
+        [id] => doc.node(*id).and_then(|n| {
+            let in_flow = !n.child_layout.absolute && n.parent.and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some());
+            let shown = |s: Sizing| if s == Sizing::Fill && !in_flow { Sizing::Fixed } else { s };
+            (in_flow || n.layout.is_some()).then(|| (shown(n.child_layout.sizing_h), shown(n.child_layout.sizing_v)))
+        }),
+        _ => None,
+    };
+    let axis = |v: f64, s: Option<Sizing>| match s {
+        Some(s @ (Sizing::Hug | Sizing::Fill)) => crate::panels::layout_panel::sizing_name(s).to_owned(),
+        _ => fmt(v),
+    };
+    format!("{} × {}", axis(w, sizing.map(|s| s.0)), axis(h, sizing.map(|s| s.1)))
+}
+
 /// The selection's outlines, transform box and handles; returns the size label's box.
 fn selection_overlay(
     app: &FigApp,
@@ -399,7 +420,7 @@ fn selection_overlay(
         let is_line = sel.len() == 1 && matches!(sel.first().and_then(|i| doc.node(*i)).map(|n| &n.kind), Some(NodeKind::Line));
         // A selected connector's handles are its two ends (drag one onto another object).
         let connector = figcraft_engine::board::selected_connector_ends(doc, sel).map(|(_, ends)| ends);
-        let mut label = if is_line { fmt(w) } else { format!("{} × {}", fmt(w), fmt(h)) };
+        let mut label = if is_line { fmt(w) } else { dimensions_label(doc, sel, w, h) };
         let scale = app.session.tool.overlay.scale;
         if let Some(hint) = scale {
             label = format!("{label} · {}x", fmt(hint.factor.abs()));
@@ -954,5 +975,42 @@ mod caret_tests {
         let mut hidden = Paint::solid(hex("#FF0000"));
         hidden.visible = false;
         assert_eq!(caret_fill(&text("Caret", vec![hidden]), 2), None);
+    }
+}
+
+#[cfg(test)]
+mod dimensions_label_tests {
+    use super::{NodeId, Sizing, dimensions_label, tr};
+    use figcraft_engine::Session;
+    use serde_json::json;
+
+    fn id(v: serde_json::Value) -> NodeId {
+        figcraft_engine::params::id_of(&v["id"]).unwrap()
+    }
+
+    /// #2784: a hugging auto layout frame and a child filling its width name those modes; a plain
+    /// layer and a multi-selection keep their numbers.
+    #[test]
+    fn hug_and_fill_axes_name_their_mode() {
+        let mut s = Session::new();
+        let f = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 100})).unwrap());
+        s.execute("node.set", &json!({"id": f, "props": {"layout": "horizontal", "sizingH": "hug", "sizingV": "hug"}})).unwrap();
+        let a = id(s.execute("shape.rectangle", &json!({"parent": f, "x": 0, "y": 0, "width": 40, "height": 48})).unwrap());
+        let plain = id(s.execute("shape.rectangle", &json!({"x": 400, "y": 0, "width": 40, "height": 48})).unwrap());
+        let hug = tr("Hug");
+        assert_eq!(dimensions_label(s.doc().unwrap(), &[f], 40.0, 48.0), format!("{hug} × {hug}"));
+        s.execute("node.set", &json!({"id": a, "props": {"sizingH": "fill"}})).unwrap();
+        let doc = s.doc().unwrap();
+        assert_eq!(dimensions_label(doc, &[a], 40.0, 48.0), format!("{} × 48", tr("Fill|sizing")));
+        assert_eq!(dimensions_label(doc, &[plain], 40.0, 48.0), "40 × 48");
+        assert_eq!(dimensions_label(doc, &[a, plain], 40.0, 48.0), "40 × 48");
+        // Taken out of the flow, the child keeps its numbers.
+        s.execute("node.set", &json!({"id": a, "props": {"absolute": true}})).unwrap();
+        assert_eq!(dimensions_label(s.doc().unwrap(), &[a], 40.0, 48.0), "40 × 48");
+        // An auto layout frame on the page with a Fill kept from an earlier parent (commands refuse to set one there):
+        // the Fill no longer applies.
+        let mut stale = s.doc().unwrap().clone();
+        stale.node_mut(f).unwrap().child_layout.sizing_h = Sizing::Fill;
+        assert_eq!(dimensions_label(&stale, &[f], 40.0, 48.0), format!("40 × {hug}"));
     }
 }

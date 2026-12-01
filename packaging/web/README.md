@@ -18,6 +18,20 @@ The editor runs entirely on the visitor's device. The web build starts with one 
 there is no desktop TCP control server, and native file dialogs aren't wired up yet. A browser
 with WebGPU or WebGL2 and WebAssembly SIMD is required (any current browser; Safari 16.4 or later).
 
+## File and image formats
+
+Sketch import and Penpot import/export require the desktop app. To use those documents in the
+browser, open them on desktop and save as `.figcraft`. Browser conversion requests report this
+requirement instead of producing an incomplete document. Native `.figcraft`, `.fig`, SVG and PDF
+support is retained.
+
+The browser package keeps PNG, JPEG, WebP, GIF and the common bitmap codecs. Less-common
+formats (TIFF, OpenEXR, JPEG 2000, JPEG-LS, DDS, DICOM, DPX/Cineon, FITS, IFF, Netpbm, TGA and XPM)
+require the desktop app. Convert those images to PNG, JPEG or WebP before importing them in the
+browser. Existing native documents keep their original image bytes and stored dimensions when saved in the browser;
+images in these omitted formats require the desktop app to display. Desktop format support is
+unchanged.
+
 ## Fonts
 
 The web build draws text with the fonts it was built with. In browsers with Local Font Access
@@ -49,7 +63,7 @@ Measured on the 0.1.0 build (`trunk build --release`; gzip `-9`, Brotli quality 
 
 Per-file upload limits: Cloudflare Pages and Workers static assets reject any file over
 **25 MiB** (26,214,400 bytes). `packaging/web/package.sh` fails the build if the wasm ever grows
-past 24 MiB, so a release can't ship a file a common host refuses.
+past 25 MiB, so a release can't ship a file a common host refuses.
 
 ## Any path works
 

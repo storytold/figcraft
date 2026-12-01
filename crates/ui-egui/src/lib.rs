@@ -80,6 +80,8 @@ mod canvas_image_rect_tests;
 #[cfg(test)]
 mod clipboard_fence_tests;
 #[cfg(test)]
+mod colorpicker_contrast_tests;
+#[cfg(test)]
 mod colorpicker_eyedropper_tests;
 #[cfg(test)]
 mod colorpicker_selection_tests;

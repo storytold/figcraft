@@ -17,7 +17,16 @@ pub fn current() -> &'static Profile {
 
 pub fn prepare(flavor: crate::build_flavor::BuildFlavor, args: impl IntoIterator<Item = OsString>) -> Result<Launch, ProfileError> {
     let spec = crate::profile_root::spec();
-    craft_nightly::prepare_launch(flavor, &spec, args, &StartupOptions::new())
+    let args: Vec<OsString> = args.into_iter().collect();
+    let options = StartupOptions::new();
+    // Refused before `prepare_launch` makes the root: a portable stable copy's folders stay untouched.
+    let parsed = craft_nightly::parse_startup(flavor, &spec, args.clone(), &options)?;
+    if let (false, Profile::NightlyV1(root)) = (parsed.is_version_query(), &parsed.profile)
+        && let Some(copy) = crate::profile_root::portable_copy_around(root)
+    {
+        return Err(ProfileError::ForbiddenRootOverlap { profile_root: root.clone(), forbidden_root: copy });
+    }
+    craft_nightly::prepare_launch(flavor, &spec, args, &options)
 }
 
 #[cfg(test)]

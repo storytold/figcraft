@@ -777,6 +777,39 @@ fn to_page(ctx: &Ctx, xf: Affine) -> Affine {
     if ctx.scale.is_finite() && ctx.scale > 0.0 { Affine::scale(1.0 / ctx.scale) * xf } else { xf }
 }
 
+/// Whether drop shadows are all that asks for a layer of `n`'s own (see [`needs_layer`]): it is
+/// opaque, blends as its parent does and has no other effect, and its shadows blend normally
+/// (or add nothing). Shadows that blend by another mode are a group among themselves first,
+/// which the layer's path makes.
+fn shadows_only(n: &Node) -> bool {
+    n.opacity >= 0.999
+        && matches!(n.blend, BlendMode::Normal | BlendMode::PassThrough)
+        && !n.isolates_children()
+        && n.effects
+            .iter()
+            .filter(|e| e.visible)
+            .all(|e| matches!(&e.kind, EffectKind::DropShadow(s) if s.blend == BlendMode::Normal || s.color.a <= 0.0))
+}
+
+/// Whether the drop shadows of `n` that hide behind it (cast from its outline, see
+/// [`shadow::outline_caster`]) show nowhere on a `size` pixmap it is drawn onto at `xf`: a
+/// box with a fill that takes in the whole pixmap (close up, a band or patch inside a card).
+fn shadows_hidden(n: &Node, xf: Affine, size: (u32, u32)) -> bool {
+    // Round corners only: `clip_covers` takes a corner for an arc, and a chamfered or concave
+    // one cuts off more.
+    (n.kind.is_frame_like() || matches!(n.kind, NodeKind::Rectangle))
+        && n.corners.style.is_round()
+        && n.fills.iter().any(|f| f.visible)
+        && clip_covers(n, xf, size)
+}
+
+/// The outlines the drop shadows of `n` are cast from in a render (`lod`: one that draws small
+/// layers as stand-ins, [`Ctx::lod`]), or `None` when they come from the layer's pixels. The
+/// retained renderer asks too: what an edit inside `n` redraws depends on it.
+pub(crate) fn outline_cast(doc: &Document, n: &Node, lod: bool) -> Option<Vec<shadow::Outline>> {
+    if lod || backdrop::has_effects(n) { None } else { shadow::outline_caster(doc, n) }
+}
+
 fn needs_layer(n: &Node) -> bool {
     n.opacity < 0.999
         || !matches!(n.blend, BlendMode::Normal | BlendMode::PassThrough)
@@ -896,7 +929,23 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     // above or left of the pixmap came out short by the margin (a band missing at its far edge).
     // Drop shadows cast from the layer's outline need none of its pixels: the layer then ends
     // where the pixmap does (plus what its other effects read), however far the shadows reach.
-    let cast_outline = if ctx.lod || backdrop::has_effects(n) { None } else { shadow::outline_caster(ctx.doc, n) };
+    let cast_outline = outline_cast(ctx.doc, n, ctx.lod);
+    if let Some(outlines) = &cast_outline
+        && shadows_only(n)
+    {
+        // Nothing else asks for a layer: the shadows go onto the pixmap and the node over them.
+        let cover = shadow::hiding_cover(ctx.doc, n);
+        let hidden = shadows_hidden(n, xf, (pw, ph));
+        for s in n.effects.iter().filter(|e| e.visible).filter_map(|e| if let EffectKind::DropShadow(s) = &e.kind { Some(s) } else { None }) {
+            if (!hidden || s.show_behind)
+                && let Some((sh, at)) = shadow::outline_drop_shadow(outlines, cover.as_deref().unwrap_or(outlines), s, xf, ctx.scale, (pw, ph), 1.0)
+            {
+                composite(pix, at, &sh, 1.0, s.blend);
+            }
+        }
+        draw_content(ctx, pix, n, xf, depth, None);
+        return;
+    }
     let view = match &cast_outline {
         Some(_) => {
             let m = (margin_of(n, false) * ctx.scale).min(MAX_EFFECT_MARGIN_PX);
@@ -978,12 +1027,14 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     if !casts {
         layer_effects(ctx, &mut layer, n, id, lxf);
     }
-    // Drop shadows go under the layer, in effect-list order. They blend by their own modes among
-    // themselves, then lie under the layer as one (two linear-burn shadows darken where they
-    // overlap, not the backdrop under them). A shadow that adds nothing (fully transparent)
-    // doesn't make the others a group. Past the layer budget they lie under the layer one by one.
-    let blended =
-        n.effects.iter().any(|e| e.visible && matches!(&e.kind, EffectKind::DropShadow(s) if s.blend != BlendMode::Normal && s.color.a > 0.0));
+    // Drop shadows go under the layer, in effect-list order. A layer in a blend mode of its own
+    // (Normal included) is a group: its shadows blend by their own modes among themselves, then
+    // lie under it as one (two linear-burn shadows darken where they overlap, not the backdrop
+    // under them). A pass-through layer's blend by their modes with the backdrop. A shadow that
+    // adds nothing (fully transparent) doesn't make the others a group. Past the layer budget
+    // they lie under the layer one by one.
+    let blended = n.blend != BlendMode::PassThrough
+        && n.effects.iter().any(|e| e.visible && matches!(&e.kind, EffectKind::DropShadow(s) if s.blend != BlendMode::Normal && s.color.a > 0.0));
     if let Some(outlines) = &cast_outline {
         let cover = shadow::hiding_cover(ctx.doc, n);
         let shadows: Vec<_> = n
