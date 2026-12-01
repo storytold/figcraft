@@ -78,7 +78,7 @@ fn a_code_block_is_a_dark_panel_576_by_128_holding_one_monospace_text() {
     assert_eq!((l.mode, l.padding), (LayoutMode::Vertical, [16.0, 16.0, 16.0, 64.0]));
     assert_eq!(n.child_layout.sizing_v, Sizing::Hug);
     assert_eq!((n.child_layout.min_h, n.child_layout.min_w), (Some(128.0), Some(210.0)));
-    assert_eq!(n.children, vec![t]);
+    assert_eq!(n.children.first(), Some(&t), "its code first, then its line numbers");
     let tr = bx(&s, t);
     assert_eq!((tr.x0, tr.y0, tr.width()), (164.0, 216.0, 496.0));
     let d = td(&s, f);
