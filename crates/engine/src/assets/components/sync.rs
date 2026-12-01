@@ -470,6 +470,10 @@ fn fresh_root(doc: &Document, root: &mut Node, comp: &Node, inst: NodeId, compon
         root.overrides.retain(|g| g == "name" || !differs.contains(&g.as_str()));
         follow_variant_resizing(&mut fresh.child_layout, &prev.child_layout, &comp.child_layout);
     }
+    // A size the enclosing component gave this instance (the glass behind a tab bar is a small
+    // variant stretched over the bar) is not the variant's own size. Switching theme keeps it;
+    // a size that was only the previous variant's follows the new one.
+    keep_placed_size(doc, root, component);
     carry_overrides(root, &mut fresh, Carry::Root);
     fresh
 }
@@ -537,6 +541,31 @@ fn take(layer: &mut Node, held: &BTreeMap<String, std::sync::Arc<Node>>) {
         if layer.overrides.insert(g.clone()) {
             copy_group(from, layer, g);
         }
+    }
+}
+
+/// The component `root` was showing before this rebuild, when that component and `new_component`
+/// are two variants of one set.
+fn previous_variant(doc: &Document, root: &Node, new_component: NodeId) -> Option<NodeId> {
+    let source = root.source.and_then(|id| doc.node(id))?;
+    let old = match &source.kind {
+        NodeKind::Component { .. } => source.id,
+        NodeKind::Instance { component, .. } => *component,
+        _ => return None,
+    };
+    sibling_variants(doc, old, new_component).then_some(old)
+}
+
+/// Keep `root`'s size across a variant switch when a fixed axis isn't the previous variant's size.
+/// Fill and hug axes stay with the layout.
+fn keep_placed_size(doc: &Document, root: &mut Node, new_component: NodeId) {
+    let Some(prev) = previous_variant(doc, root, new_component).and_then(|id| doc.node(id)) else { return };
+    let fixed = |axis: Sizing, absolute: bool| axis == Sizing::Fixed || absolute;
+    let abs = root.child_layout.absolute;
+    let width = fixed(root.child_layout.sizing_h, abs) && (root.width - prev.width).abs() > 1e-6;
+    let height = fixed(root.child_layout.sizing_v, abs) && (root.height - prev.height).abs() > 1e-6;
+    if width || height {
+        root.overrides.insert("size".into());
     }
 }
 

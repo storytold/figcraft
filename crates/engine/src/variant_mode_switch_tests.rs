@@ -94,6 +94,80 @@ fn a_nested_variant_bound_to_a_mode_keeps_its_mains_overrides_when_the_mode_swit
     assert_dark_with_red_tint(&s, used);
 }
 
+/// A glass pane the bar stretches over itself (a 48 variant placed at 244×62) keeps that size when
+/// its Mode variable switches variant. The variant's own size would leave a small square.
+#[test]
+fn a_stretched_nested_variant_keeps_its_placed_size_when_the_mode_switches() {
+    let mut s = Session::new();
+    ex(&mut s, "file.new", json!({}));
+    ex(&mut s, "variable.createCollection", json!({"name": "Scheme", "modes": ["Light", "Dark"]}));
+    ex(&mut s, "variable.create", json!({"collection": "Scheme", "name": "Mode", "type": "string", "values": {"Light": "Light", "Dark": "Dark"}}));
+    let mut pane = |name: &str, x: f64| {
+        let f = id_of(&ex(&mut s, "frame.create", json!({"x": x, "y": 0, "width": 48, "height": 48, "name": name})));
+        ex(
+            &mut s,
+            "shape.rectangle",
+            json!({"x": 0, "y": 0, "width": 48, "height": 48, "parent": f, "name": "Fill", "props": {"constraints": {"horizontal": "leftRight", "vertical": "topBottom"}}}),
+        );
+        f
+    };
+    let light = pane("Mode=Light", 0.0);
+    let dark = pane("Mode=Dark", 80.0);
+    for f in [light, dark] {
+        ex(&mut s, "component.create", json!({"ids": [f]}));
+    }
+    let comps: Vec<u64> = [light, dark]
+        .iter()
+        .map(|f| {
+            let doc = s.doc().unwrap();
+            let n = doc.node(NodeId(*f)).unwrap();
+            if matches!(n.kind, NodeKind::Component { .. }) { *f } else { n.children[0].0 }
+        })
+        .collect();
+    ex(&mut s, "component.combineVariants", json!({"ids": comps}));
+    let bar = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 120, "width": 236, "height": 54, "name": "Bar"})));
+    ex(&mut s, "node.set", json!({"id": bar, "props": {"layout": "horizontal"}}));
+    let glass = id_of(&ex(&mut s, "instance.create", json!({"component": comps[0], "x": 0, "y": 0, "parent": bar})));
+    ex(
+        &mut s,
+        "node.set",
+        json!({"id": glass, "props": {"x": -4, "y": -4, "width": 244, "height": 62, "absolute": true, "constraints": {"horizontal": "leftRight", "vertical": "topBottom"}}}),
+    );
+    ex(&mut s, "component.create", json!({"ids": [bar]}));
+    let glass_in_main = {
+        let doc = s.doc().unwrap();
+        let light = NodeId(comps[0]);
+        let dark = NodeId(comps[1]);
+        doc.subtree(NodeId(bar))
+            .into_iter()
+            .find(|i| doc.node(*i).is_some_and(|n| matches!(n.kind, NodeKind::Instance { component, .. } if component == light || component == dark)))
+            .unwrap()
+    };
+    ex(&mut s, "variable.bind", json!({"ids": [glass_in_main.0], "field": "componentProperties/Mode", "variable": "Mode"}));
+    let screen = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 300, "width": 300, "height": 80, "name": "Screen"})));
+    let main_bar = {
+        let doc = s.doc().unwrap();
+        doc.nodes().find(|n| n.name == "Bar" && matches!(n.kind, NodeKind::Component { .. })).unwrap().id
+    };
+    let used = id_of(&ex(&mut s, "instance.create", json!({"component": main_bar.0, "x": 10, "y": 10, "parent": screen})));
+    ex(&mut s, "variable.setMode", json!({"ids": [screen], "collection": "Scheme", "mode": "Dark"}));
+    let doc = s.doc().unwrap();
+    let pane = doc
+        .subtree(NodeId(used))
+        .into_iter()
+        .find(|i| {
+            doc.node(*i).is_some_and(
+                |n| matches!(n.kind, NodeKind::Instance { component, .. } if doc.node(component).is_some_and(|c| c.name.starts_with("Mode="))),
+            )
+        })
+        .unwrap();
+    let n = doc.node(pane).unwrap();
+    assert!(n.width > 200.0 && n.height > 50.0, "the stretched glass stays over the bar, got {}×{}", n.width, n.height);
+    let fill = doc.subtree(pane).into_iter().find(|i| doc.node(*i).is_some_and(|c| c.name == "Fill")).unwrap();
+    let f = doc.node(fill).unwrap();
+    assert!(f.width > 200.0 && f.height > 50.0, "its fill stretches with it, got {}×{}", f.width, f.height);
+}
+
 /// An opened file settles the same way: its layers inherit the main's overrides (as a `.fig`
 /// file's instances do) when the variant switches on load.
 #[test]
