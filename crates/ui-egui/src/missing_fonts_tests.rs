@@ -152,7 +152,7 @@ fn placing_images_or_clearing_recents_does_not_bring_it_back() {
 }
 
 /// The middle of the button labelled `label` in the window, from the AccessKit tree.
-fn click_button(u: &mut Ui, label: &str) {
+pub(crate) fn click_button(u: &mut Ui, label: &str) {
     u.ctx.enable_accesskit();
     u.frame(vec![]);
     let update = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update");

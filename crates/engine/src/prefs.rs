@@ -144,6 +144,11 @@ pub struct Prefs {
     /// for updates by themselves. A file naming another one doesn't contact its server (#1097).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub team_libraries: Vec<String>,
+    /// The user's own keys, by command id (`pref.shortcut`): each list replaces the command's
+    /// default keys on every platform (`[]`: no shortcut). [`crate::keymap::set_custom`] puts them
+    /// in force.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "crate::keymap::read_custom")]
+    pub shortcuts: BTreeMap<String, Vec<String>>,
 }
 
 /// Recently run actions kept for the Actions palette (newest first).
@@ -192,6 +197,7 @@ impl Default for Prefs {
             board_grid: Default::default(),
             recent_actions: Vec::new(),
             team_libraries: Vec::new(),
+            shortcuts: BTreeMap::new(),
         }
     }
 }
