@@ -550,6 +550,14 @@ impl Default for Shadow {
 /// meet in a mitre up to this many times the spread from the corner, then bevel.
 pub const SPREAD_MITER_LIMIT: f64 = 4.0;
 
+impl Shadow {
+    /// How far outside its layer's bounds this drop shadow can paint when it grows by `spread`
+    /// (see [`Effect::reach`]).
+    pub fn reach(&self, spread: f64) -> f64 {
+        self.radius.abs() * 1.5 + spread.max(0.0) + self.offset.0.abs().max(self.offset.1.abs())
+    }
+}
+
 /// How many colours noise grains take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -939,7 +947,7 @@ impl Effect {
             return 0.0;
         }
         match &self.kind {
-            EffectKind::DropShadow(s) => s.radius.abs() * 1.5 + s.spread.max(0.0) + s.offset.0.abs().max(s.offset.1.abs()),
+            EffectKind::DropShadow(s) => s.reach(s.spread),
             EffectKind::LayerBlur(b) => b.max_radius() * 1.5,
             EffectKind::Texture(t) if !t.clip_to_shape => t.radius.abs(),
             _ => 0.0,

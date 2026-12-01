@@ -507,6 +507,9 @@ impl W<'_> {
         if !n.visible || (n.is_mask && self.mask != Some(id)) {
             return;
         }
+        // Its drop shadows as the renderer draws them: an unclipped frame's without their spread.
+        let cast = n.without_ignored_spread();
+        let n = cast.as_deref().unwrap_or(n);
         let xf = xf * n.transform;
         let id_val = self.opts.include_ids.then(|| self.unique_id(&n.name));
         if self.raster_whole(id, n, id_val.as_deref()) {
@@ -1337,3 +1340,5 @@ mod pattern_depth_tests;
 mod raster_fx_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod unclipped_spread_tests;

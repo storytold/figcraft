@@ -3,8 +3,9 @@
 //! Spread moves a shadow's outline out (or in) by the spread: the shape is filled and its outline
 //! stroked twice the spread wide with mitred joins, drawn over it to grow and cut away to shrink.
 //! Ellipses stay ellipses, stars keep their points, text keeps its letterforms, and a rectangle's
-//! corner radii grow with the spread. Layers whose pixels aren't one outline (groups, frames that
-//! don't clip, ...) spread their pixels instead (a square neighbourhood).
+//! corner radii grow with the spread. Layers whose pixels aren't one outline (groups, layers with
+//! image fills, ...) spread their pixels instead (a square neighbourhood). A frame that doesn't
+//! clip its content ignores the spread ([`figcraft_doc::Node::shadows_spread`]).
 //!
 //! The canvas, PNG/JPG/WebP exports and the PDF export's shadow images all come from here.
 
@@ -338,9 +339,9 @@ pub fn outline_caster(doc: &Document, n: &Node) -> Option<Vec<Outline>> {
     if !(shape && plain && fills && strokes && figcraft_doc::geometry::is_closed(n)) {
         return None;
     }
-    // A frame that doesn't clip is its outline too while its children stay inside it. Its
-    // shadows spread as its pixels do (see the module docs), not as an outline: those stay.
-    let within = n.kind.is_frame_like() && !n.clip && drop_shadows(n).all(|s| s.spread == 0.0) && children_within(doc, n);
+    // A frame that doesn't clip is its outline too while its children stay inside it (its
+    // shadows ignore their spread).
+    let within = n.kind.is_frame_like() && !n.clip && children_within(doc, n);
     outlines_with(doc, n, |f| f.visible && f.opacity > 0.0, within)
 }
 
