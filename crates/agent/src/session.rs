@@ -702,8 +702,11 @@ fn command_reason(cmd: &str) -> Option<String> {
     if cmd.starts_with("collab.") {
         return Some("reaches a collaboration server".into());
     }
-    if cmd.starts_with("plugin.") || cmd.starts_with("library.") {
-        return Some("installs or reaches a plugin or library server".into());
+    if ["plugin.", "plugins.", "library.", "libraries."].iter().any(|p| cmd.starts_with(p)) {
+        return Some("installs or runs a plugin, or reaches a library server".into());
+    }
+    if cmd == "pref.publishServer" {
+        return Some("changes where shared files are sent".into());
     }
     if cmd.starts_with("font.download") {
         return Some("downloads a font".into());
@@ -770,6 +773,9 @@ mod tests {
         assert!(approval("run_command", &json!({"command": "file.save"})).is_some());
         assert!(approval("run_command", &json!({"command": "collab.host"})).is_some());
         assert!(approval("save_file", &json!({})).is_some());
+        for cmd in ["plugins.runLast", "libraries.publish", "pref.publishServer"] {
+            assert!(approval("run_command", &json!({"command": cmd})).is_some(), "{cmd}");
+        }
         assert!(approval("screenshot", &json!({})).is_none());
         // Pages and the canvas are the agent's to read and change.
         for cmd in

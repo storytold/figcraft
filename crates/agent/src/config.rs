@@ -91,7 +91,8 @@ pub enum Permission {
     /// waits for the person's Allow.
     #[default]
     AskFiles,
-    /// Everything runs at once. The automation roots still confine file access.
+    /// Everything runs at once. File access is confined only when the app was started with
+    /// automation roots; a window opened normally has none.
     Auto,
 }
 

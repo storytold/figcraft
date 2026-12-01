@@ -205,7 +205,7 @@ images; Anthropic: `tool_result` blocks, images inside them).
 
 Two permission modes, toggled in the composer:
 
-| Mode | Canvas edits | Files, network, plugins, fonts |
+| Mode | Canvas edits | Files, network, plugins, fonts, the share server |
 |---|---|---|
 | **Ask** (default) | run at once | ask: a card names the tool and why |
 | **Auto** | run at once | run at once |
