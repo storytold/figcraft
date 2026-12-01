@@ -81,20 +81,27 @@ impl Targets {
     /// layout grids, excluding the moving nodes and their descendants. Inside a rotated frame they
     /// are gathered in its space.
     pub fn gather(doc: &Document, page: NodeId, moving: &[NodeId]) -> Targets {
-        let parent = parent_of(doc, page, moving);
+        Self::gather_inside(doc, page, parent_of(doc, page, moving), moving)
+    }
+
+    /// [`Self::gather`] for layers in `parent` (a layer being drawn there has no node yet).
+    pub fn gather_inside(doc: &Document, page: NodeId, parent: NodeId, moving: &[NodeId]) -> Targets {
         let xf = doc.world_transform(parent);
         let space = if parent != page && !guides::axis_aligned(xf) { xf } else { Affine::IDENTITY };
-        Self::gather_in(doc, page, moving, space)
+        Self::gather_at(doc, page, parent, moving, space)
     }
 
     /// [`Self::gather`] in snap space `space` (page ← snap space; the page's is the identity).
     /// Lines that don't run along its axes are left out.
     pub fn gather_in(doc: &Document, page: NodeId, moving: &[NodeId], space: Affine) -> Targets {
+        Self::gather_at(doc, page, parent_of(doc, page, moving), moving, space)
+    }
+
+    fn gather_at(doc: &Document, page: NodeId, parent: NodeId, moving: &[NodeId], space: Affine) -> Targets {
         let to = space.inverse();
         // A layer's box in snap space.
         let bbox = |id: NodeId| doc.node(id).map(|n| transform_rect_bbox(to * doc.world_transform(id), n.local_rect())).filter(|b| b.is_finite());
         let mut t = Targets { space, moving: moving.iter().filter_map(|m| bbox(*m)).reduce(|a, b| a.union(b)), ..Default::default() };
-        let parent = parent_of(doc, page, moving);
         // The parent frame's own box (and its layout grids).
         if parent != page
             && let Some(b) = bbox(parent)
