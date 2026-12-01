@@ -209,6 +209,10 @@ pub struct State {
     /// The session of the last run, when this run started without restoring it: what
     /// `session.restore` brings back (once).
     pub last: Option<SavedSession>,
+    /// `last` stays the session kept until it is restored: this run started without it because
+    /// the last one never got through restoring it, so the windows this run opens meanwhile must
+    /// not replace it (a quit or another crash before Restore would lose it).
+    pub hold: bool,
     /// The windows `session.restore` opened the tabs of, until the interface places them, and
     /// how many files were gone.
     pub placing: Option<(Vec<Placed>, usize)>,

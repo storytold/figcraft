@@ -97,9 +97,17 @@ fn a_run_that_never_got_through_restoring_is_not_tried_again() {
     assert_eq!(start_session(Some(&dir), &mut s, false), Start::Guarded);
     assert!(s.docs.is_empty() && !marked(&dir));
     assert_eq!(s.restore.last.as_ref().map(figcraft_engine::restore::SavedSession::tabs), Some(2), "on offer instead");
+    // Drawn on the home screen without restoring, then gone again (a crash, or a quit): the
+    // session on offer is still the one kept, so the next run has it.
+    let ctx = egui::Context::default();
+    let mut app = FigApp::new(s, Box::new(Desktop::load_from(Some(dir.clone()), Arc::new(Mutex::new(None)))));
+    for _ in 0..3 {
+        ctx.run_ui(egui::RawInput::default(), |ui| app.ui(ui)).textures_delta.clear();
+    }
+    assert_eq!(next(&dir).prefs.session.tabs(), 2, "a crash before Restore keeps it");
+    assert_eq!(app.session.prefs.session.tabs(), 2, "a quit (which writes these preferences) before Restore keeps it");
     // The home screen's button restores it, with the mark up meanwhile; a crash then is
     // guarded the same way.
-    let mut app = FigApp::new(s, Box::new(Desktop::load_from(Some(dir.clone()), Arc::new(Mutex::new(None)))));
     assert!(app.restore_offered());
     app.restore_last();
     assert!(marked(&dir));

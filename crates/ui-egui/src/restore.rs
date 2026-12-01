@@ -187,8 +187,9 @@ pub(crate) fn keep(app: &mut FigApp, ctx: &Context) {
             crate::repaint_in(ctx, at - now);
         }
     }
-    // A window on its way out isn't how the app was left.
-    if app.ui.quit || app.session.restore.placing.is_some() {
+    // A window on its way out isn't how the app was left; a session on offer after a guarded
+    // start stays the one kept until it is restored.
+    if app.ui.quit || app.session.restore.placing.is_some() || (app.session.restore.hold && app.restore_offered()) {
         return;
     }
     let session = snapshot(app);

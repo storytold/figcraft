@@ -183,6 +183,7 @@ pub fn start_session(dir: Option<&Path>, session: &mut Session, fresh: bool) -> 
     }
     if crashed || fresh || !session.prefs.restore_session {
         session.restore.last = Some(saved);
+        session.restore.hold = crashed;
         return if crashed { Start::Guarded } else { Start::Fresh };
     }
     if let Some(d) = dir {
