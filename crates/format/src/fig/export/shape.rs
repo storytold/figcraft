@@ -1,8 +1,8 @@
-use super::common::{style_fields, unsupported_decoration_look};
+use super::common::{position, style_fields, unsupported_decoration_look};
 use super::{
     Affine, BezPath, Bound, Exporter, Fields, Kv, ListStyle, MAX_CANVAS, MAX_CHARS, MAX_NETWORK, Node, NodeKind, Paint, StrokeAlign, StrokeCap,
-    StrokeJoin, TextAlignH, TextAlignV, TextAutoResize, TextData, TextDirection, TextStyle, VectorNetwork, WindingRule, arr, b, cap_name, e, finite,
-    fl, int, join_name, network, o, path_blob, s, u, xy,
+    StrokeJoin, TextAlignH, TextAlignV, TextAutoResize, TextData, TextDirection, TextPosition, TextStyle, VectorNetwork, WindingRule, arr, b,
+    cap_name, e, finite, fl, int, join_name, network, o, path_blob, s, u, xy,
 };
 
 impl<'d> Exporter<'d> {
@@ -117,6 +117,10 @@ impl<'d> Exporter<'d> {
                     if st.link.is_none() && td.style.link.is_some() {
                         ef.push(("hyperlink", o(vec![("url", s(""))])));
                     }
+                    // Likewise a run back on the line under a raised or lowered text says so.
+                    if st.position == TextPosition::None && td.style.position != TextPosition::None {
+                        ef.push(("fontVariantPosition", position(TextPosition::None)));
+                    }
                     if let Some(p) = st.fills.as_deref().or(td.style.fills.as_ref().map(|_| fills)) {
                         ef.push(("fillPaints", self.paints(p, true, &Bound::default())));
                     }
@@ -169,15 +173,12 @@ impl<'d> Exporter<'d> {
         if (0..td.paragraph_count()).any(|p| td.para_list(p).indent > 0) {
             self.warn("nested list levels were written as the first level");
         }
-        let styles = std::iter::once(&td.style).chain(td.runs.iter().map(|r| &r.style));
-        if styles.clone().any(|st| unsupported_decoration_look(st) || !st.variations.is_empty()) {
+        let mut styles = std::iter::once(&td.style).chain(td.runs.iter().map(|r| &r.style));
+        if styles.any(|st| unsupported_decoration_look(st) || !st.variations.is_empty()) {
             self.warn("text decoration looks and variable font settings were left out");
         }
         if !td.features.is_empty() {
             self.warn("OpenType features were left out");
-        }
-        if styles.clone().any(|st| st.position != figcraft_doc::TextPosition::None) {
-            self.warn("superscript and subscript were left out");
         }
     }
 

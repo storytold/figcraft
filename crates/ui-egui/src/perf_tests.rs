@@ -357,7 +357,9 @@ fn prototype_sources_follow_edits_and_undo() {
     let after = s.ds().unwrap().doc.clone();
     assert_eq!(*crate::proto_canvas::sources(&ctx, &after, page), vec![a]);
     assert!(Arc::ptr_eq(&crate::proto_canvas::sources(&ctx, &after, page), &crate::proto_canvas::sources(&ctx, &after, page)));
+    assert_eq!(*crate::proto_canvas::noodle_edges(&ctx, &after, page), vec![(a, 0, b)]);
     s.undo().unwrap();
     let undone = s.ds().unwrap().doc.clone();
     assert!(crate::proto_canvas::sources(&ctx, &undone, page).is_empty());
+    assert!(crate::proto_canvas::noodle_edges(&ctx, &undone, page).is_empty());
 }
