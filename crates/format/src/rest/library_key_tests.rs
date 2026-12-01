@@ -63,5 +63,5 @@ fn an_instance_of_a_library_component_keeps_its_key_and_values() {
     let other = named(&doc, "Elsewhere");
     assert!(other.plugin_data.is_empty(), "a component without a key leaves nothing: {:?}", other.plugin_data);
     assert!(warnings.iter().any(|w| w.contains("aren't in the file")), "{warnings:?}");
-    assert!(warnings.iter().any(|w| w.starts_with(KEPT_KEYS)), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains("keep their component's key")), "{warnings:?}");
 }

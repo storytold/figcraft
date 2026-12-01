@@ -82,8 +82,6 @@ pub(crate) use craft_figma_rest::MAX_WARNINGS;
 pub(crate) use craft_figma_rest::Warnings;
 /// Longest component key kept.
 const MAX_KEY: usize = 128;
-/// The note for instances imported as frames that keep their library component's key.
-const KEPT_KEYS: &str = "instances of library components imported as frames keep their component's key, so Link instances to library links them once the library is added";
 /// Most shared style definitions read.
 const MAX_STYLES: usize = 10_000;
 /// Image key used for image fills without an `imageRef`.
@@ -1375,7 +1373,9 @@ impl<'a> Ctx<'a> {
                 None => {
                     self.warn("instances of components that aren't in the file were imported as frames");
                     if self.keep_main_key(inst, main, j) {
-                        self.warn(KEPT_KEYS);
+                        self.warn(
+                            "instances of library components imported as frames keep their component's key, so Link instances to library links them once the library is added",
+                        );
                     }
                 }
                 Some(c) if self.doc.is_ancestor(c, inst) => self.warn("instances inside their own main component were imported as frames"),
