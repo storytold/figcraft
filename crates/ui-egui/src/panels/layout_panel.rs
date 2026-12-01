@@ -1,8 +1,8 @@
 //! The Design panel's layout section: auto layout direction and wrap, W/H with their sizing (Fixed /
-//! Hug / Fill) and min/max limits, alignment (including text baselines), fixed or auto gaps,
-//! padding, strokes in layout and canvas stacking, grid tracks, a grid child's cell, spans and
-//! alignment in its cell, and clip content. Everything goes through `node.set` props or `layout.*`
-//! commands.
+//! Hug / Fill) and min/max limits, alignment, fixed or auto gaps, padding, the settings popover off
+//! the gap row (strokes in layout, canvas stacking, text baselines), grid tracks, a grid child's
+//! cell, spans and alignment in its cell, and clip content. Everything goes through `node.set`
+//! props or `layout.*` commands.
 
 use std::sync::Arc;
 
@@ -65,14 +65,9 @@ pub fn layout_section(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, sel: &
     if let Some(Some(l)) = &al {
         alignment(app, ui, &ids, l);
         spacing(app, ui, &ids, l);
-        ui.add_enabled_ui(!in_instance, |ui| {
-            advanced(app, ui, &ids, l);
-            if l.mode == LayoutMode::Grid && sel.len() == 1 {
-                tracks(app, ui, doc, &ids);
-            }
-        })
-        .response
-        .on_disabled_hover_text(from_main);
+        if l.mode == LayoutMode::Grid && sel.len() == 1 {
+            ui.add_enabled_ui(!in_instance, |ui| tracks(app, ui, doc, &ids)).response.on_disabled_hover_text(from_main);
+        }
     }
     crate::selection_spacing::panel(app, ui, sel);
     let grid_parent = sel.iter().all(|i| parent_of(doc, *i).and_then(|p| p.layout.as_ref()).is_some_and(|l| l.mode == LayoutMode::Grid));
@@ -369,25 +364,33 @@ fn alignment(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], l: &AutoLayout) {
                 );
                 app.field(ids, "columnGap", e, |v| json!(v.max(0.0)));
                 ui.add_space(8.0);
-                let e = crate::variable_ui::number_field(
-                    app,
-                    ui,
-                    ids,
-                    "rowGap",
-                    Id::unique("al_rowgap"),
-                    Lead::Icon(Icon::DistributeV, tr("Row gap")),
-                    Some(l.cross_gap),
-                    "",
-                    w,
-                );
-                app.field(ids, "rowGap", e, |v| json!(v.max(0.0)));
+                ui.horizontal(|ui| {
+                    let e = crate::variable_ui::number_field(
+                        app,
+                        ui,
+                        ids,
+                        "rowGap",
+                        Id::unique("al_rowgap"),
+                        Lead::Icon(Icon::DistributeV, tr("Row gap")),
+                        Some(l.cross_gap),
+                        "",
+                        w,
+                    );
+                    app.field(ids, "rowGap", e, |v| json!(v.max(0.0)));
+                    settings_toggle(app, ui);
+                });
                 return;
             }
             let auto = l.main_align.is_auto_gap();
             let gap_icon = if l.mode == LayoutMode::Vertical { Icon::DistributeV } else { Icon::Gap };
             let (shown, lead) = ((!auto).then_some(l.gap), Lead::Icon(gap_icon, tr("Gap between items")));
-            let e = crate::variable_ui::number_field_or(app, ui, ids, "gap", Id::unique("al_gap"), shown, w, tr("Auto"), lead, "");
-            app.field(ids, "gap", e, |v| json!(v));
+            // The gap, with the rest of the layout's settings (strokes in layout, canvas stacking,
+            // text baselines) opening from the button in the column after it.
+            ui.horizontal(|ui| {
+                let e = crate::variable_ui::number_field_or(app, ui, ids, "gap", Id::unique("al_gap"), shown, w, tr("Auto"), lead, "");
+                app.field(ids, "gap", e, |v| json!(v));
+                settings_toggle(app, ui);
+            });
             ui.add_space(8.0);
             let label = match l.main_align {
                 MainAlign::SpaceBetween => tr("Space between"),
@@ -413,15 +416,44 @@ fn alignment(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], l: &AutoLayout) {
             });
         });
     });
-    // Text baselines: horizontal stacks only.
-    if l.mode == LayoutMode::Horizontal {
-        let on = l.cross_align == CrossAlign::Baseline;
-        row(ui, 28.0, |ui| {
-            if widgets::checkbox(ui, on, tr("Align text baselines")) {
-                app.set_props(ids, json!({"crossAlign": if on { "min" } else { "baseline" }}));
+}
+
+/// The open settings popover and what it edits: the document and the selection it was opened for.
+/// Another selection or file in front closes it, so its rows never edit layers it was not opened on.
+pub struct Settings {
+    pub pop: crate::popover::Popover,
+    doc: u64,
+    ids: Vec<NodeId>,
+}
+
+/// The layout settings' dots button: toggles the popover. It stays enabled inside an instance —
+/// the text baselines are the instance's own to set (the strokes and stacking rows inside the
+/// popover are the ones that go disabled).
+fn settings_toggle(app: &mut FigApp, ui: &mut Ui) {
+    let open = app.ui.layout_settings.is_some();
+    let more = icons::button(ui, Icon::Dots, 24.0, open, tr("Advanced"));
+    crate::a11y::toggle(&more, tr("Advanced"), open);
+    // The button's rect is live every frame: the outside-press hold follows the button when the
+    // panel scrolls, so a click on it at its new place toggles the popover shut. The opening
+    // anchor is taken once, on the press, so the popover keeps its place as the panel scrolls.
+    app.ui.layout_settings_button = Some(more.rect);
+    if more.clicked() {
+        app.ui.layout_settings = match app.ui.layout_settings.take() {
+            Some(_) => None,
+            None => {
+                app.ui.layout_settings_anchor = Some(more.rect.min.y);
+                crate::colorpicker::close(app);
+                let pop = crate::popover::Popover::new("layout_settings", tr("Auto layout")).pad(12.0);
+                app.session.ds().ok().map(|d| d.uid).map(|doc| Settings { pop, doc, ids: app.session.selection() })
             }
-        });
+        };
     }
+}
+
+/// Escape with the settings popover open closes it (the selection stays); false when it was not
+/// open, so the key goes on to the binding that deselects.
+pub fn close_settings(app: &mut FigApp) -> bool {
+    app.ui.layout_settings.take().is_some()
 }
 
 /// Commit a padding field's edit: a value typed after a Cmd/Ctrl-click goes to all four sides
@@ -541,41 +573,78 @@ fn spacing(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], l: &AutoLayout) {
     }
 }
 
-/// Whether the frame's inside stroke takes up space, and which child paints on top where children
-/// overlap (canvas stacking; the layer order stays).
-fn advanced(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], l: &AutoLayout) {
-    let col = widgets::col_width(ui.available_width());
-    widgets::sublabels(ui, tr("Strokes"), Some(tr("Canvas stacking")));
-    row(ui, 32.0, |ui| {
-        // (value, menu item, the field's shorter label)
-        let menus = [
-            (
-                "strokesIncluded",
-                tr("Strokes"),
-                l.strokes_included,
-                [(true, tr("Included in layout"), tr("Included")), (false, tr("Excluded from layout"), tr("Excluded"))],
-            ),
-            (
-                "reverseZ",
-                tr("Canvas stacking"),
-                l.reverse_z,
-                [(false, tr("Last on top"), tr("Last on top")), (true, tr("First on top"), tr("First on top"))],
-            ),
-        ];
+/// The advanced layout settings, in one popover: whether the frame's inside stroke takes up
+/// space, which child paints on top where children overlap (canvas stacking; the layer order
+/// stays), and text baselines on horizontal stacks — in that order. Inside an instance the first
+/// two come from the main component, so they read disabled; the baselines stay the instance's own.
+fn settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], l: &AutoLayout, in_instance: bool) {
+    // (key, the row's name, its value, the menu: (value, item, the field's shorter label))
+    let menus = [
+        (
+            "strokesIncluded",
+            tr("Strokes"),
+            l.strokes_included,
+            [(true, tr("Included in layout"), tr("Included")), (false, tr("Excluded from layout"), tr("Excluded"))],
+        ),
+        (
+            "reverseZ",
+            tr("Canvas stacking"),
+            l.reverse_z,
+            [(false, tr("Last on top"), tr("Last on top")), (true, tr("First on top"), tr("First on top"))],
+        ),
+    ];
+    ui.add_enabled_ui(!in_instance, |ui| {
         for (key, name, cur, options) in menus {
             let label = options.iter().find(|o| o.0 == cur).map_or("", |o| o.2);
-            let resp = widgets::dropdown(ui, label, col, None);
-            crate::a11y::combo(&resp, name, label, crate::a11y::menu_open(&resp));
-            menu_popup(&resp).show(|ui| {
-                for (v, l, _) in options {
-                    if menu_item(ui, l, "") {
-                        app.set_props(ids, json!({key: v}));
-                        ui.close();
+            widgets::setting_row(ui, name, |ui| {
+                let resp = widgets::dropdown(ui, label, widgets::SETTING_CONTROL, None);
+                crate::a11y::combo(&resp, name, label, crate::a11y::menu_open(&resp));
+                menu_popup(&resp).show(|ui| {
+                    for (v, l, _) in options {
+                        if menu_item(ui, l, "") {
+                            app.set_props(ids, json!({key: v}));
+                            ui.close();
+                        }
                     }
-                }
+                });
             });
         }
-    });
+    })
+    .response
+    .on_disabled_hover_text(tr("In an instance, this comes from the main component"));
+    // Text baselines only mean something on a horizontal stack.
+    if l.mode == LayoutMode::Horizontal {
+        let on = l.cross_align == CrossAlign::Baseline;
+        ui.horizontal(|ui| {
+            if widgets::checkbox(ui, on, tr("Align text baselines")) {
+                app.set_props(ids, json!({"crossAlign": if on { "min" } else { "baseline" }}));
+            }
+        });
+    }
+}
+
+/// The settings popover, drawn once a frame while it is open. It closes on its X, Escape and a
+/// press outside (the gap row's button held out, so that button toggles it), with the selection's
+/// auto layout, and when the selection or the file in front is no longer the one it opened for.
+pub fn show(app: &mut FigApp, ctx: &egui::Context) {
+    let Some(mut s) = app.ui.layout_settings.take() else { return };
+    let Ok((uid, doc)) = app.session.ds().map(|d| (d.uid, d.doc.clone())) else { return };
+    let ids = app.session.selection();
+    if uid != s.doc || ids != s.ids {
+        return;
+    }
+    let Some(Some(l)) = common(&doc, &ids, |n| n.layout.clone()) else { return };
+    // The same test the section uses: an instance (or a layer in one) has its layout from the
+    // main component — the popover stays, with its strokes and stacking rows disabled.
+    let in_instance = crate::right::in_instance(ctx, &doc, &ids).any;
+    let screen = ctx.content_rect();
+    let top = app.ui.layout_settings_anchor.unwrap_or(screen.min.y + 160.0);
+    let open = crate::colorpicker::beside_design_panel(app, screen, top);
+    let holds: Vec<Rect> = app.ui.layout_settings_button.into_iter().collect();
+    let hold = crate::popover::Hold { rects: &holds, escape: false };
+    if !s.pop.show(ctx, open, hold, |ui| settings(app, ui, &ids, &l, in_instance)) {
+        app.ui.layout_settings = Some(s);
+    }
 }
 
 /// Track sizes of a single grid frame: one row per column / row with its size and sizing.

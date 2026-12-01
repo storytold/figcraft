@@ -803,7 +803,9 @@ one undo step and returns the ids it made:
   run gains an extra run to stay on its end), or a curve's middle (`portion` 0). The sides its ends
   leave by are kept from then on, and the shape travels with what it joins. Refused for a straight
   connector, a portion it doesn't have and a path of more than 64 runs. `board.setStyle {style}`
-  to another style goes back to routing itself.
+  keeps the bend in another style: a curve bends through the point halfway along the elbow, an
+  elbow runs through the curve's middle, and a straight line keeps it unused until the style bends
+  again.
 - `board.stamp {x, y, stamp: thumbsUp|heart|plusOne|star|question|check}` → `{id}`: a round badge
   centred there, with your name on it for hover.
 - `board.ink {path | points, highlighter?, color?, select? (default true)}` → `{id}`: a marker (or
