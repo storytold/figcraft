@@ -98,13 +98,19 @@ pub struct Cli {
     pub command: Command,
 }
 
-/// Read the arguments (after the program name).
+/// Read the arguments (after the program name) and the environment.
 pub fn parse(args: &[String]) -> Result<Cli, String> {
-    // The config file first: flags override it.
+    parse_env(args, |name| std::env::var(name).ok())
+}
+
+/// Read the arguments, with `var` reading an environment variable.
+pub fn parse_env(args: &[String], var: impl Fn(&str) -> Option<String>) -> Result<Cli, String> {
+    // The config file first, then the environment, then the flags: each overrides the one before.
     let mut config = match args.iter().position(|a| a == "--config") {
         Some(i) => Config::load(Path::new(args.get(i + 1).ok_or("--config needs a file")?))?,
         None => Config::default(),
     };
+    config.apply_env(var)?;
     let mut words = Vec::new();
     let mut access = None;
     let mut label = String::new();

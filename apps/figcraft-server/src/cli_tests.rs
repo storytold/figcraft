@@ -5,7 +5,7 @@ use figcraft_collab::Replica;
 use figcraft_collab::message::Access;
 use figcraft_doc::Document;
 
-use crate::cli::{self, Cli, Command, Sort, date, parse};
+use crate::cli::{self, Cli, Command, Sort, date, parse, parse_env};
 use crate::config::Config;
 use crate::store::Store;
 use crate::test_util::{TempDir, config};
@@ -104,4 +104,40 @@ fn dates() {
     assert_eq!(date(0), "1970-01-01 00:00 UTC");
     assert_eq!(date(951_782_400), "2000-02-29 00:00 UTC");
     assert_eq!(date(1_791_986_580), "2026-10-14 14:03 UTC");
+}
+
+#[test]
+fn the_environment_overrides_the_config_file_and_flags_override_it() {
+    let dir = TempDir::new("env");
+    let file = dir.path().join("server.toml");
+    std::fs::write(&file, "listen = \"127.0.0.1:1\"\npublic_url = \"wss://file.example.com/\"\nmax_files = 5\n").unwrap();
+    let file = file.to_str().unwrap();
+    let env = |name: &str| {
+        let value = match name {
+            "FIGCRAFT_SERVER_LISTEN" => "0.0.0.0:47900",
+            "FIGCRAFT_SERVER_PUBLIC_URL" => "wss://env.example.com/",
+            "FIGCRAFT_SERVER_TRUSTED_PROXY" => "10.0.0.1",
+            "FIGCRAFT_SERVER_MAX_FILE_MB" => "8",
+            "FIGCRAFT_SERVER_OPEN_PUBLISH" => "true",
+            "FIGCRAFT_SERVER_IDLE_DAYS" => "0.5",
+            // Another program's variable with the same prefix is left alone.
+            "FIGCRAFT_SERVER_KEY" => "not a setting",
+            _ => return None,
+        };
+        Some(value.to_string())
+    };
+    let c = parse_env(&args(&["--config", file]), env).unwrap().config;
+    assert_eq!((c.listen.as_str(), c.public_url.as_deref()), ("0.0.0.0:47900", Some("wss://env.example.com/")));
+    assert_eq!((c.trusted_proxy.as_deref(), c.max_file_mb, c.open_publish), (Some("10.0.0.1"), Some(8), true));
+    assert!(c.idle_days < 1.0);
+    assert_eq!(c.max_files, 5, "a key without its variable keeps the file's value");
+    assert!(c.check().is_ok());
+    let c = parse_env(&args(&["--config", file, "--listen", "127.0.0.1:2"]), env).unwrap().config;
+    assert_eq!(c.listen, "127.0.0.1:2", "flags win");
+    // Empty counts as unset.
+    let c = parse_env(&args(&["--config", file]), |name| (name == "FIGCRAFT_SERVER_LISTEN").then(|| " ".to_string())).unwrap().config;
+    assert_eq!(c.listen, "127.0.0.1:1");
+    // A value that isn't one is an error naming the variable.
+    let e = parse_env(&args(&[]), |name| (name == "FIGCRAFT_SERVER_MAX_FILES").then(|| "many".to_string())).unwrap_err();
+    assert!(e.contains("FIGCRAFT_SERVER_MAX_FILES"), "{e}");
 }
