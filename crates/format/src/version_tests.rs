@@ -141,6 +141,38 @@ fn oversized_and_excess_versions_are_skipped() {
 }
 
 #[test]
+fn version_budget_counts_compressed_bytes() {
+    // History stays compressed in RAM, so snapshots that inflate past the budget but compress
+    // well under it all load. Counting inflated JSON dropped the newest versions of large files
+    // on open, and the next save deleted them.
+    let mut snap = doc_json("Snap");
+    snap.extend(std::iter::repeat_n(b' ', 64 * 1024));
+    let index = serde_json::to_vec(&serde_json::json!({"versions": [
+        {"id": "a", "name": "A"}, {"id": "b", "name": "B"}, {"id": "c", "name": "C"},
+    ]}))
+    .unwrap();
+    let doc = doc_json("D");
+    let bytes = zip_of(&[
+        ("document.json", &doc),
+        ("versions/index.json", &index),
+        ("versions/a.json", &snap),
+        ("versions/b.json", &snap),
+        ("versions/c.json", &snap),
+    ]);
+    let limits = craft_figcraft_format::ArchiveLimits { max_entries: u64::MAX, max_total_bytes: u64::MAX };
+    let mut z = craft_figcraft_format::Archive::open(&bytes, limits).unwrap();
+    let mut raw = zip::ZipArchive::new(std::io::Cursor::new(bytes.as_slice())).ok();
+    let mut issues = Vec::new();
+    let start = snap.len() as u64;
+    let mut budget = start;
+    let mut unpacked = Unpacked::new(MAX_UNPACKED);
+    let kept = read_versions(&mut z, raw.as_mut(), "versions", &std::collections::BTreeMap::new(), &mut issues, &mut budget, &mut unpacked);
+    assert_eq!(kept.len(), 3, "{issues:?}");
+    assert!(budget < start, "kept versions are charged to the budget");
+    assert_eq!(kept[2].document().unwrap().name, "Snap");
+}
+
+#[test]
 fn saving_refuses_bad_version_ids() {
     let d = Arc::new(Document::new("x"));
     assert!(save_bytes_with_versions(&d, None, &[Version::new("a/b", "n", "", 0, d.clone())]).is_err());

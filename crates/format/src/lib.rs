@@ -550,51 +550,7 @@ pub fn save_bytes_with_history(
     branches: &[Branch],
 ) -> Result<Vec<u8>, FormatError> {
     let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    version_store::write_json_entry(&mut z, "document.json", doc)?;
-    // Every image once, whether the document, a version or a branch uses it.
-    let mut written = BTreeSet::new();
-    let branch_images = branches.iter().flat_map(|b| [&b.base.images, &b.head.images].into_iter().chain(b.versions.iter().map(Version::images)));
-    for (hash, img) in std::iter::once(&doc.images).chain(versions.iter().map(Version::images)).chain(branch_images).flatten() {
-        if written.insert(hash.clone()) {
-            let bytes = img.bytes().ok_or_else(|| FormatError::Io(format!("images/{hash}: image data unavailable in backing archive")))?;
-            version_store::write_stored_bytes(&mut z, &format!("images/{hash}"), bytes.as_slice())?;
-        }
-    }
-    if let Some(t) = thumbnail_png {
-        version_store::write_stored_bytes(&mut z, "thumbnail.png", t)?;
-    }
-    version_store::write_versions(&mut z, "versions", versions)?;
-    if !branches.is_empty() {
-        let mut ids = BTreeSet::new();
-        let mut index = Vec::with_capacity(branches.len());
-        for b in branches {
-            if !is_valid_version_id(&b.id) || !ids.insert(b.id.as_str()) {
-                return Err(FormatError::Io(format!("invalid or duplicate branch id `{}`", b.id)));
-            }
-            version_store::write_json_entry(&mut z, &format!("branches/{}/base.json", b.id), &b.base)?;
-            version_store::write_json_entry(&mut z, &format!("branches/{}/head.json", b.id), &b.head)?;
-            version_store::write_versions(&mut z, &format!("branches/{}/versions", b.id), &b.versions)?;
-            let images = |d: &Document| d.images.keys().cloned().collect::<Vec<String>>();
-            index.push(NativeBranchEntry {
-                id: b.id.clone(),
-                name: b.name.clone(),
-                time: b.time,
-                client: b.client,
-                state: match b.state {
-                    BranchState::Active => NativeBranchState::Active,
-                    BranchState::Merged => NativeBranchState::Merged,
-                    BranchState::Archived => NativeBranchState::Archived,
-                },
-                base_images: images(&b.base),
-                head_images: images(&b.head),
-            });
-        }
-        let branch_bytes = craft_figcraft_format::write_branch_index(&NativeBranchIndex { branches: index }).map_err(io_err)?;
-        version_store::write_deflated_bytes(&mut z, BRANCH_INDEX, &branch_bytes)?;
-    }
-    if let Some(lib) = &doc.published {
-        version_store::write_library(&mut z, lib, &written)?;
-    }
+    version_store::write_archive(&mut z, doc, thumbnail_png, versions, branches)?;
     Ok(z.finish().map_err(io_err)?.into_inner())
 }
 
@@ -667,7 +623,7 @@ fn load_archive<R: std::io::Read + std::io::Seek>(
     }
     let mut budget = MAX_VERSION_BYTES;
     let versions = read_versions(z, raw.as_deref_mut(), "versions", &images, &mut issues, &mut budget, &mut unpacked);
-    let branches = read_branches(z, raw.as_deref_mut(), &images, &mut issues, &mut unpacked);
+    let branches = read_branches(z, raw, &images, &mut issues, &mut unpacked);
     // Images only the version history or branches use stay with them.
     let branch_images =
         branches.iter().flat_map(|b| b.base.images.keys().chain(b.head.images.keys()).chain(b.versions.iter().flat_map(|v| v.images().keys())));
@@ -788,9 +744,9 @@ fn report_lost_images(
     }
 }
 
-/// The version history kept under `dir` in an archive (none when it has no index), reading at
-/// most `budget` bytes of snapshots. Damaged entries are skipped and reported in `issues`; nothing
-/// here fails the load.
+/// The version history kept under `dir` in an archive (none when it has no index), keeping at
+/// most `budget` compressed bytes of snapshots. Damaged entries are skipped and reported in
+/// `issues`; nothing here fails the load.
 fn read_versions<R: std::io::Read + std::io::Seek>(
     z: &mut impl craft_figcraft_format::NativeArchive,
     mut raw: Option<&mut zip::ZipArchive<R>>,
@@ -826,14 +782,23 @@ fn read_versions<R: std::io::Read + std::io::Seek>(
             continue;
         }
         let member_name = format!("{dir}/{id}.json");
-        let json = match unpacked.read(z, &member_name, (*budget).min(MAX_MEMBER)) {
+        // `budget` bounds what history keeps in RAM, and a loaded version stays compressed, so it
+        // counts compressed bytes. Counting the inflated JSON (as before compressed storage)
+        // skipped the newest snapshots of large files on open, and the next save then deleted
+        // them for good. Each member is still inflated once here, within MAX_MEMBER and the
+        // archive-wide `unpacked` limit, so a damaged version fails now.
+        let packed = z.compressed_size(&member_name).unwrap_or(0);
+        if packed > *budget {
+            issues.push(format!("version `{id}` was skipped: the version history is over {MAX_VERSION_BYTES} bytes"));
+            continue;
+        }
+        let json = match unpacked.read(z, &member_name, MAX_MEMBER) {
             Ok(j) => j,
             Err(err) => {
                 issues.push(format!("version `{id}` was skipped: {err}"));
                 continue;
             }
         };
-        *budget = budget.saturating_sub(json.len() as u64);
         let version_images: BTreeMap<String, ImageData> = e.images.iter().filter_map(|h| images.get(h).map(|i| (h.clone(), i.clone()))).collect();
         // Keep the verified version compressed in RAM (raw-copied from the source archive when
         // available so we neither retain uncompressed JSON nor re-deflate on save).
@@ -848,6 +813,7 @@ fn read_versions<R: std::io::Read + std::io::Seek>(
             },
         };
         drop(json);
+        *budget = budget.saturating_sub(stored.compressed_len());
         out.push(Version {
             id: id.to_string(),
             name: clip(&e.name, MAX_VERSION_NAME),
@@ -1104,9 +1070,14 @@ pub fn load_file_from(path: &std::path::Path, mut file: std::fs::File, archive_l
         file.read_to_end(&mut bytes).map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))?;
         return load_bytes_with_versions(&bytes);
     }
+    // The raw version copy reads a duplicate of this handle, never `path` again: reopening by
+    // name could reach a different file if one is renamed over `path` meanwhile. The duplicate
+    // shares the cursor, which is safe because both readers seek to an absolute offset before
+    // each member and never read members interleaved.
+    let raw_file = file.try_clone().ok();
     let archive = craft_zip::SeekableArchive::open(file, image_store::SEEKABLE_ARCHIVE_LIMITS).map_err(|e| FormatError::Corrupt(e.to_string()))?;
     let z = LocalZipArchive(archive);
-    load_archive_lazy(path, z, MAX_UNPACKED, archive_len, cache_bytes)
+    load_archive_lazy(path, z, raw_file, MAX_UNPACKED, archive_len, cache_bytes)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1134,7 +1105,14 @@ fn verify_zip_member_bounded(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn load_archive_lazy(path: &std::path::Path, mut z: LocalZipArchive, total: u64, archive_len: u64, cache_bytes: u64) -> Result<Loaded, FormatError> {
+fn load_archive_lazy(
+    path: &std::path::Path,
+    mut z: LocalZipArchive,
+    raw_file: Option<std::fs::File>,
+    total: u64,
+    archive_len: u64,
+    cache_bytes: u64,
+) -> Result<Loaded, FormatError> {
     use craft_figcraft_format::NativeArchive as _;
 
     let packed = z.compressed_size("document.json").unwrap_or(0);
@@ -1196,7 +1174,7 @@ fn load_archive_lazy(path: &std::path::Path, mut z: LocalZipArchive, total: u64,
 
     let mut ver_budget = MAX_VERSION_BYTES;
     let has_history = z.contains("versions/index.json") || z.contains(BRANCH_INDEX);
-    let mut raw = if has_history { std::fs::File::open(path).ok().and_then(|f| zip::ZipArchive::new(f).ok()) } else { None };
+    let mut raw = if has_history { raw_file.and_then(|f| zip::ZipArchive::new(f).ok()) } else { None };
     let mut versions = read_versions(&mut z, raw.as_mut(), "versions", &placeholder_keys, &mut issues, &mut ver_budget, &mut unpacked);
     let mut branches = read_branches(&mut z, raw.as_mut(), &placeholder_keys, &mut issues, &mut unpacked);
     // Drop the temporary raw-copy handle before handing `z.0` to ZipImageStore so Windows never
