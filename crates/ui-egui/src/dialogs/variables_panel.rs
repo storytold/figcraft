@@ -326,6 +326,7 @@ fn header(app: &mut FigApp, ui: &mut Ui, open: &mut bool) {
             (tr("Design tokens (DTCG)…"), "dtcg"),
             (tr("CSS custom properties…"), "css"),
             (tr("Dart constants for Flutter…"), "dart"),
+            (tr("Uno Platform theme resources…"), "uno"),
         ] {
             if menu_item(ui, label, "") {
                 export_dialog(app, format);
@@ -353,7 +354,11 @@ fn header(app: &mut FigApp, ui: &mut Ui, open: &mut bool) {
 /// no save dialogs (the browser).
 pub(crate) fn export_dialog(app: &mut FigApp, format: &str) {
     // Design tokens files are named `.tokens.json`, as the DTCG format suggests.
-    let (kind, ext) = if format == "dtcg" { ("tokens", "json") } else { ("variables", format) };
+    let (kind, ext) = match format {
+        "dtcg" => ("tokens", "json"),
+        "uno" => ("variables", "cs"),
+        _ => ("variables", format),
+    };
     let name = app.session.doc().map(|d| format!("{}.{kind}.{ext}", d.name)).unwrap_or_else(|_| format!("{kind}.{ext}"));
     if app.services.downloads() {
         let Some(r) = app.run("variable.export", json!({"format": format})) else { return };

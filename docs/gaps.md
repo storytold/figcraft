@@ -587,8 +587,8 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   grid auto layout (`AutoLayout`, `Grid`; sizing per axis, absolute children, first-on-top order), frames without auto layout
   (`Border` with a `Canvas`, one warning per view), groups, rectangles, ellipses, text (also mixed styles, with the half-leading of
   explicit line heights), vectors and booleans as `Path` data, and PNG assets for what a path cannot draw. Children are added with
-  `Children.Add` / `Child =`. Still to do: wrapping layouts (`FlexPanel`, needs Uno Toolkit 10), variables as theme resources,
-  components, variants and code connect for Uno, a folder export that writes the asset files.
+  `Children.Add` / `Child =`. Variables export as theme resources (`variable.export {format: "uno"}`, #2170). Still to do:
+  wrapping layouts (`FlexPanel`, needs Uno Toolkit 10), layer code that reads those resources (#2169), components, variants and code connect for Uno, a folder export that writes the asset files.
 - **Landed (2026-10-30):** `figcraft-cli connect publish <file.figcraft> [--mappings
   figcraft.connect.json] [--dry-run]` publishes a code repository's mappings to a design file, so
   code owners keep them with the code and publish them from CI ([cli.md](cli.md)).

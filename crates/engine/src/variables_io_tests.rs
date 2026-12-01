@@ -621,6 +621,47 @@ fn variables_export_as_dart_constants_for_flutter() {
 }
 
 #[test]
+fn variables_export_as_uno_theme_resources() {
+    let mut s = Session::new();
+    theme(&mut s);
+    // Dark listed first and a third mode: the modes go by name, the third is left out.
+    ex(&mut s, "variable.createCollection", json!({"name": "Brand", "modes": ["Dark", "Light", "Contrast"]}));
+    ex(&mut s, "variable.create", json!({"collection": "Brand", "name": "ink", "type": "color", "value": {"alias": "color/primary"}}));
+    ex(&mut s, "variable.createCollection", json!({"name": "Spacing"}));
+    ex(&mut s, "variable.create", json!({"collection": "Spacing", "name": "gap", "type": "number", "value": 8}));
+    let r = ex(&mut s, "variable.export", json!({"format": "uno"}));
+    let cs = r["text"].as_str().unwrap();
+    let (base, themes) = cs.split_once("var light").unwrap();
+    let (light, dark) = themes.split_once("var dark").unwrap();
+    // A collection of one mode is in the dictionary itself, the others in each theme.
+    assert!(base.contains("this[\"Gap\"] = 8d;"), "{cs}");
+    for want in [
+        "[\"ColorPrimary\"] = new SolidColorBrush(Color.FromArgb(0x80, 0x00, 0x00, 0xFF));",
+        "[\"Radius\"] = new CornerRadius(4d);",
+        "[\"Label\"] = \"Say \\\"hi\\\"\";",
+        "[\"On\"] = false;",
+        "[\"Accent\"] = new SolidColorBrush(Color.FromArgb(0xFF, 0x00, 0x00, 0x00));",
+        // An alias into another collection reads it in the same theme.
+        "[\"Ink\"] = new SolidColorBrush(Color.FromArgb(0x80, 0x00, 0x00, 0xFF));",
+        "ThemeDictionaries[\"Light\"] = light;",
+    ] {
+        assert!(light.contains(want), "{want:?} in\n{light}");
+    }
+    for want in [
+        "dark[\"Radius\"] = new CornerRadius(6.5d);",
+        "dark[\"Accent\"] = new SolidColorBrush(Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));",
+        "dark[\"Ink\"] = new SolidColorBrush(Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));",
+    ] {
+        assert!(dark.contains(want), "{want:?} in\n{dark}");
+    }
+    assert!(r["warnings"][0].as_str().unwrap().contains("Contrast"), "{r}");
+    // Keys stay the same when only some collections are exported, and a file without themed
+    // collections writes no theme dictionaries.
+    let only = ex(&mut s, "variable.export", json!({"format": "uno", "collections": ["Spacing"]}))["text"].as_str().unwrap().to_string();
+    assert!(only.contains("this[\"Gap\"] = 8d;") && !only.contains("ThemeDictionaries"), "{only}");
+}
+
+#[test]
 fn dart_export_names_are_valid_dart() {
     let mut s = Session::new();
     ex(&mut s, "variable.createCollection", json!({"name": "2 brand-tokens", "modes": ["Default", "high contrast"]}));

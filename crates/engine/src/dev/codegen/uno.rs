@@ -220,7 +220,7 @@ pub(crate) fn cs_color(c: Color) -> String {
 }
 
 /// A layer name for a comment line: one line, cut.
-fn comment_name(name: &str) -> String {
+pub(crate) fn comment_name(name: &str) -> String {
     let one = one_line(name);
     let cut: String = one.chars().take(MAX_COMMENT).collect();
     if cut.chars().count() < one.chars().count() { format!("{cut}…") } else { cut }
