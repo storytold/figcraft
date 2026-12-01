@@ -30,6 +30,7 @@ pub mod i18n;
 pub mod icons;
 pub mod live;
 pub mod menus;
+pub mod motion;
 mod packed;
 pub mod pending_open;
 pub mod popover;
@@ -209,6 +210,10 @@ mod layers_rename_tests;
 #[cfg(test)]
 mod layers_wide_names_tests;
 #[cfg(test)]
+mod layout_scroll_click_tests;
+#[cfg(test)]
+mod layout_settings_tests;
+#[cfg(test)]
 mod library_beacon_tests;
 #[cfg(test)]
 mod link_paste_tests;
@@ -250,6 +255,10 @@ mod menu_scroll_tests;
 mod mirror_tests;
 #[cfg(test)]
 mod missing_fonts_tests;
+#[cfg(test)]
+mod motion_animation_tests;
+#[cfg(test)]
+mod motion_timeline_tests;
 #[cfg(test)]
 mod naming_tests;
 #[cfg(test)]
@@ -538,6 +547,11 @@ pub struct UiState {
     pub right_tab: RightTab,
     /// The tab of the previous frame, to see the right panel change mode.
     pub last_right_tab: RightTab,
+    /// The Motion timeline under the canvas: open, and its playhead and selection.
+    pub motion_open: bool,
+    pub motion: motion::MotionUi,
+    /// The right panel's width before Motion mode widened it to the inspector.
+    pub motion_right_width: Option<f32>,
     pub left_tab: LeftTab,
     pub pages_open: bool,
     /// Pages panel search: open, and the case-insensitive name filter.
@@ -680,6 +694,11 @@ pub struct UiState {
     pub style_picker_popover: Option<popover::Popover>,
     /// The Edit property window of a component set's variant property, while it is open.
     pub prop_edit: Option<component_panel::PropEdit>,
+    /// The auto layout section's settings popover (strokes, stacking, baselines), the gap row's
+    /// button that toggles it (its rect as drawn this frame) and the top it opened at.
+    pub layout_settings: Option<layout_panel::Settings>,
+    pub layout_settings_button: Option<egui::Rect>,
+    pub layout_settings_anchor: Option<f32>,
     /// The style picker shows colour styles as a grid of swatches.
     pub style_grid: bool,
     /// Style folders closed in the style picker.
@@ -783,6 +802,9 @@ impl Default for UiState {
             field_selection: None,
             right_tab: RightTab::Design,
             last_right_tab: RightTab::Design,
+            motion_open: false,
+            motion: motion::MotionUi::default(),
+            motion_right_width: None,
             left_tab: LeftTab::File,
             pages_open: true,
             page_search: false,
@@ -862,6 +884,9 @@ impl Default for UiState {
             style_picker: None,
             style_picker_popover: None,
             prop_edit: None,
+            layout_settings: None,
+            layout_settings_button: None,
+            layout_settings_anchor: None,
             style_grid: false,
             style_folds: BTreeSet::new(),
             text_preview: None,

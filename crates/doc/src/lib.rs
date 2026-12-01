@@ -8,6 +8,7 @@
 //! live in higher crates.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod anim;
 pub mod board;
 mod board_code;
 mod board_mindmap;
@@ -35,7 +36,9 @@ pub mod vector_regions;
 pub use board::*;
 pub use board_code::*;
 pub use board_mindmap::{MIND_GAP_X, MIND_GAP_Y, MIND_MAX_DEPTH, MIND_MAX_NODES, MindBox, mind_layout, mind_layout_down};
-pub use board_route::{END_GAP, MAX_RUNS, RouteEnd, attach_points, attached_sides, path_handles, reshaped, route_along, route_around, route_points};
+pub use board_route::{
+    END_GAP, MAX_RUNS, RouteEnd, attach_points, attached_sides, path_handles, reshaped, restyled, route_along, route_around, route_points,
+};
 pub use colors::*;
 pub use comments::*;
 pub use design_review::{DesignPreset, DesignReview, GRID_MAX, GRID_MIN, MAX_BRAND_COLORS, MAX_DISABLED, MAX_RADII};
@@ -255,6 +258,10 @@ pub struct Document {
     /// Ended votes' results kept in the file, oldest first (at most [`VOTE_HISTORY_MAX`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vote_history: Vec<VoteRecord>,
+    /// Motion timeline settings per page: duration, fps and loop. A page is the unit played and
+    /// exported, and pages at their defaults are left out of the file.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub timelines: BTreeMap<NodeId, crate::anim::motion::TimelineSettings>,
 }
 
 impl Default for Document {
@@ -299,6 +306,7 @@ impl Document {
             vote: None,
             votes: BTreeMap::new(),
             vote_history: Vec::new(),
+            timelines: BTreeMap::new(),
         }
     }
 
@@ -571,6 +579,9 @@ impl Document {
                 return Err(DocError::Invalid("a file needs at least one page".into()));
             }
             self.pages.retain(|p| *p != id);
+            // A page's timeline settings go with the page: leaving the entry behind would keep it
+            // in the saved and synchronized document until `repair` ran.
+            self.timelines.remove(&id);
             if self.current_page == Some(id) {
                 self.current_page = self.pages.first().copied();
             }
@@ -1265,6 +1276,8 @@ impl Document {
         // A page listed twice would be imported, exported and walked once per listing.
         let mut listed = std::collections::BTreeSet::new();
         self.pages.retain(|p| self.nodes.get(p).is_some_and(|n| n.is_page()) && Some(*p) != store && listed.insert(*p));
+        // Timeline settings belong to a page: the settings of a page that is gone are dropped.
+        self.timelines.retain(|k, _| self.nodes.get(k).is_some_and(|n| n.is_page()));
         // Unlisted pages join the list; a set keeps many pages from making this quadratic (#1078).
         for (k, n) in self.nodes.iter() {
             if n.is_page() && Some(*k) != store && listed.insert(*k) {
