@@ -409,6 +409,34 @@ mod tests {
     use crate::anim::motion::Ease;
     use figcraft_geom::Vec2;
 
+    #[test]
+    fn every_kind_and_direction_rests_on_the_layer_at_its_end() {
+        for kind in ClipKind::ALL {
+            assert!(!kind.properties().is_empty(), "{kind:?} drives a property");
+            let dirs: Vec<ClipDirection> = if kind.directions().is_empty() { vec![ClipDirection::Both] } else { kind.directions().to_vec() };
+            for mode in [ClipMode::In, ClipMode::Out] {
+                assert_ne!(mode.label(kind), ClipMode::Custom.label(kind));
+                let labels: std::collections::HashSet<String> = dirs.iter().map(|d| d.label(mode)).collect();
+                assert_eq!(labels.len(), dirs.len(), "{kind:?}: each direction has its own label");
+                for d in &dirs {
+                    let c = Clip::new(kind, mode).dir(*d).ease(Ease::Linear).dur(1000);
+                    // In arrives at the layer; Out leaves from it.
+                    let rest = if mode == ClipMode::In { c.value_at(1000.0) } else { c.value_at(0.0) };
+                    let n = kind.neutral();
+                    assert!((rest.x - n.x).abs() < 1e-6 && (rest.y - n.y).abs() < 1e-6, "{kind:?} {mode:?} {d:?}: {rest:?}");
+                    let away = if mode == ClipMode::In { c.value_at(0.0) } else { c.value_at(1000.0) };
+                    assert!(away != rest, "{kind:?} {mode:?} {d:?} moves the layer");
+                }
+            }
+        }
+        // Each position direction points its own way.
+        let vectors: Vec<Vec2> = ClipKind::Position.directions().iter().map(ClipDirection::vector).collect();
+        for (i, a) in vectors.iter().enumerate() {
+            assert!((a.hypot() - 1.0).abs() < 1e-9);
+            assert!(vectors.iter().skip(i + 1).all(|b| b != a));
+        }
+    }
+
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-3
     }

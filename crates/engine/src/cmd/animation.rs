@@ -345,6 +345,45 @@ mod tests {
     }
 
     #[test]
+    fn keyframes_clips_and_tracks_edit_through_their_commands() {
+        let mut s = Session::new();
+        let id = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).expect("rect")["id"].clone();
+        let node = figcraft_doc::NodeId(id.as_u64().expect("id"));
+        for t in [0, 500, 1000] {
+            s.execute("motion.keyframe", &json!({"ids": [id], "property": "Opacity", "time": t, "value": {"Scalar": 0.5}})).expect("key");
+        }
+        let all = s.execute("motion.keyframe", &json!({"ids": [id], "all": true, "time": 250})).expect("all");
+        assert_eq!(all["added"], 1, "`all` keys every track the layer has");
+        // A key moves only between its neighbours.
+        let moved = s.execute("motion.keyframeMove", &json!({"node": id, "property": "Opacity", "time": 500, "to": 5000})).expect("move");
+        let to = moved["time"].as_u64().expect("time");
+        assert!(to > 500 && to < 1000, "stopped before the next key: {to}");
+        let eased = s.execute("motion.keyframeEase", &json!({"node": id, "property": "Opacity", "time": 0, "ease": "EaseIn"})).expect("ease");
+        assert_eq!(eased["eased"], true);
+        let delete = json!({"node": id, "property": "Opacity", "time": 0});
+        assert_eq!(s.execute("motion.keyframeDelete", &delete).expect("delete")["removed"], true);
+        assert_eq!(s.execute("motion.keyframeDelete", &delete).expect("delete again")["removed"], false);
+
+        assert!(s.execute("motion.clip", &json!({"ids": [id], "kind": "Wobble"})).is_err());
+        assert!(s.execute("motion.clip", &json!({"ids": [id], "kind": "Scale", "mode": "Sideways"})).is_err());
+        let added = s.execute("motion.clip", &json!({"ids": [id], "kind": "Scale", "mode": "Custom", "time": 100})).expect("clip");
+        let clip_id = added["clips"][0]["id"].clone();
+        let mut clip = s.doc().expect("doc").node(node).expect("node").motion.clips[0].clone();
+        clip.duration_ms = 900;
+        s.execute("motion.clipUpdate", &json!({"node": id, "id": clip_id, "clip": clip})).expect("update");
+        assert_eq!(s.doc().expect("doc").node(node).expect("node").motion.clips[0].duration_ms, 900);
+        assert!(s.execute("motion.clipUpdate", &json!({"node": id, "id": 99, "clip": clip})).is_err());
+
+        assert_eq!(s.execute("motion.track", &json!({"node": id, "property": "Opacity"})).expect("flip")["visible"], false);
+        assert_eq!(s.execute("motion.track", &json!({"node": id, "property": "Opacity", "visible": true})).expect("show")["visible"], true);
+        assert!(s.execute("motion.track", &json!({"node": id, "property": "Rotation"})).is_err(), "no such track");
+
+        let remove = json!({"node": id, "id": clip_id});
+        assert_eq!(s.execute("motion.clipDelete", &remove).expect("remove")["removed"], true);
+        assert_eq!(s.execute("motion.clipDelete", &remove).expect("remove again")["removed"], false);
+    }
+
+    #[test]
     fn a_timeline_is_only_set_on_a_page() {
         let mut s = Session::new();
         let layer = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).expect("rect")["id"].clone();

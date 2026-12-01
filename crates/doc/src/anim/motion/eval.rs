@@ -326,7 +326,7 @@ mod tests {
     use super::super::clip::{Clip, ClipKind, ClipMode, ClipRepeat};
     use super::super::track::Keyframe;
     use super::super::value::AnimProperty;
-    use super::{AnimValue, Document, NodeId, Vec2, base_position, evaluate, evaluate_node};
+    use super::{AnimValue, Color, Document, Effect, NodeId, Vec2, base_position, base_value, evaluate, evaluate_node};
     use crate::NodeKind;
 
     fn doc_with_rect() -> (Document, NodeId, NodeId) {
@@ -362,6 +362,34 @@ mod tests {
         assert!(o.opacity > 0.0 && o.opacity < 1.0, "{}", o.opacity);
         let end = evaluate(&d, page, 2000.0);
         assert!((end.node(id).unwrap().opacity - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn every_property_lands_on_its_last_keyframe() {
+        let (mut d, page, id) = doc_with_rect();
+        let n = d.node_mut(id).unwrap();
+        n.fills = vec![figcraft_color::Paint::solid(Color::new(1.0, 0.0, 0.0, 1.0))];
+        n.strokes = vec![figcraft_color::Paint::solid(Color::new(0.0, 0.0, 1.0, 1.0))];
+        n.stroke.weight = 2.0;
+        n.effects = vec![Effect::drop_shadow(), Effect::layer_blur()];
+        for prop in AnimProperty::ALL {
+            let from = base_value(n, prop).unwrap_or_else(|| panic!("{prop:?} reads back from the layer"));
+            let to = match from {
+                AnimValue::Scalar(v) => AnimValue::Scalar(v * 0.5 + 0.1),
+                AnimValue::Vec2(v) => AnimValue::Vec2(Vec2::new(v.x + 10.0, v.y + 10.0)),
+                AnimValue::Color(_) => AnimValue::Color(Color::new(0.1, 0.6, 0.3, 1.0)),
+            };
+            let tr = n.motion.ensure_track(prop);
+            tr.set_key(0, from, None);
+            tr.set_key(1000, to, None);
+        }
+        let out = evaluate(&d, page, 1000.0);
+        let (before, after) = (d.node(id).unwrap(), out.node(id).unwrap());
+        // Scale reads back as 1 against the layer's own transform, so it has no base to compare.
+        for prop in AnimProperty::ALL.into_iter().filter(|p| *p != AnimProperty::Scale) {
+            assert_ne!(base_value(before, prop), base_value(after, prop), "{prop:?} moved to its key");
+        }
+        assert_eq!(base_value(before, AnimProperty::Opacity), Some(AnimValue::Scalar(1.0)), "the base is untouched");
     }
 
     #[test]
