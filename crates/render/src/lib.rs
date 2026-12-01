@@ -88,6 +88,9 @@ pub struct Options {
     /// A dot grid over the background, under the layers (a board's canvas; drawn only where the
     /// background is).
     pub dots: Option<Dots>,
+    /// The interface is dark: sections draw their preset colours in dark tones (see
+    /// [`figcraft_doc::section_dark_tone`]). The canvas only; the stored colours are unchanged.
+    pub dark_sections: bool,
 }
 
 pub(crate) fn new_pixmap(w: u32, h: u32) -> Option<Pixmap> {
@@ -339,6 +342,7 @@ fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Opti
         under: None,
         time: 0.0,
         casting: false,
+        dark_sections: opts.dark_sections,
         bounds: &bounds,
     };
     let xf = view.transform();
@@ -375,6 +379,7 @@ fn nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap, tim
         under,
         time,
         casting: false,
+        dark_sections: false,
         bounds: &bounds,
     };
     // 0, but inside an exporter's [`at_layer_depth`] its depth: one cap for both (#1082).
@@ -784,6 +789,8 @@ mod retained_page_tests;
 mod retained_tests;
 #[cfg(test)]
 mod rtl_list_tests;
+#[cfg(test)]
+mod section_tone_tests;
 #[cfg(test)]
 mod shadow_silhouette_tests;
 #[cfg(test)]

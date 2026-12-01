@@ -208,6 +208,8 @@ pub fn splat_fills(pix: &mut Pixmap, n: &Node, xf: Affine) -> bool {
 /// Splat node `n` (whose transform is already in `xf`) and its subtree onto `pix`. `clip` is the
 /// device rectangle clipping frames above leave visible; `alpha` the opacity they multiply in.
 pub fn splat_subtree(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, clip: Option<Rect>, alpha: f32, depth: usize) {
+    let toned = crate::draw::toned(ctx, n);
+    let n = toned.as_deref().unwrap_or(n);
     if depth > 256 || ctx.skip.contains(&n.id) || !n.visible || n.is_mask {
         return;
     }

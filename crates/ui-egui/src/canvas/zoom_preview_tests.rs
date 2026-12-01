@@ -91,6 +91,7 @@ pub(super) fn job(doc: &Arc<Document>, page: NodeId, uid: u64, view: View) -> Jo
         solo: None,
         proof: false,
         dots: None,
+        dark_sections: false,
         uid,
         highlighter_generation: None,
         zoom_preview: true,

@@ -779,7 +779,7 @@ impl Node {
     /// rounded, contents unclipped).
     pub fn new_section(id: NodeId, name: impl Into<String>, width: f64, height: f64) -> Self {
         let mut n = Self::new(id, NodeKind::Section { contents_hidden: false }, name, width, height);
-        n.strokes = vec![Paint::solid(Color::from_rgb8_const(0xE6, 0xE6, 0xE6))];
+        n.strokes = vec![Paint::solid(crate::section_tone::SECTION_BORDER.0)];
         n.corners.radii = [2.0; 4];
         n.clip = false;
         n

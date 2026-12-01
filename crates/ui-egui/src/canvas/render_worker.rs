@@ -68,6 +68,8 @@ pub struct Job {
     pub proof: bool,
     /// A board's dot grid under the layers.
     pub dots: Option<figcraft_render::Dots>,
+    /// The interface is dark: sections draw in dark tones ([`figcraft_render::Options::dark_sections`]).
+    pub dark_sections: bool,
     /// The document's [`figcraft_engine::DocState::uid`]: images of other files are never shown.
     pub uid: u64,
     /// A transient render belongs to this highlighter gesture, never to the page's stable image.
@@ -181,6 +183,7 @@ fn options(job: &Job) -> figcraft_render::Options {
         lod: true,
         magnified_image_pixels: true,
         dots: job.dots,
+        dark_sections: job.dark_sections,
         ..Default::default()
     }
 }
