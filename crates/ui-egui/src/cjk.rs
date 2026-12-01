@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use egui::FontData;
 use figcraft_text::Face;
 
 pub const KANA: u8 = 1;
@@ -195,6 +196,21 @@ pub fn faces(need: u8, lang: &str, have: &dyn Fn(char) -> bool) -> Vec<Arc<Face>
         }
     }
     out
+}
+
+/// How much larger than the UI's text size its Chinese, Japanese and Korean glyphs draw: one
+/// pixel more at the 11 px body text. Ideographs pack many strokes into the same em as a Latin
+/// letter, so at 10-11 px their thin strokes read faint, most of all dark on light (#936). The
+/// Latin text keeps its size.
+const CJK_UI_SCALE: f32 = 12.0 / 11.0;
+
+/// `data`, a UI fallback face of `family`, drawn larger when it is a Chinese, Japanese or Korean
+/// face ([`CJK_UI_SCALE`]).
+pub fn ui_font(family: &str, mut data: FontData) -> FontData {
+    if [JAPANESE, KOREAN, CHINESE, TRADITIONAL_CHINESE].iter().any(|l| l.contains(&family)) {
+        data.tweak.scale *= CJK_UI_SCALE;
+    }
+    data
 }
 
 #[cfg(test)]
