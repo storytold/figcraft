@@ -296,10 +296,10 @@ impl Presenter {
         self.take_detail(ctx);
         let asked = self.detail_asked.is_some_and(|a| a.id == id && a.key == key && covers(&a.bounds));
         let side = ctx.input(|i| i.max_texture_side) as f64 - 2.0;
-        if !moving
-            && !asked
-            && let Some(rect) = detail_plan(whole, visible, px, side)
-        {
+        // No detail is needed (the frame now fits one texture, or none of it is in view): an
+        // earlier one at this scale must not stand in over the whole-frame texture.
+        let rect = detail_plan(whole, visible, px, side)?;
+        if !moving && !asked {
             let ask = super::detail::Ask { doc: doc.clone(), id, rect, scale: texture_scale_for(rect, px, side), time: t };
             let seq = self.detail_worker.get_or_insert_with(|| super::detail::DetailWorker::new(ctx)).submit(ask);
             self.detail_asked = Some(super::detail::Asked { seq, id, key, bounds: rect });

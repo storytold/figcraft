@@ -561,6 +561,22 @@ fn a_view_a_rounding_error_past_the_frame_keeps_its_detail() {
     assert_eq!(p.detail_asked.map(|a| a.seq), asked, "instead of asking for a new one");
 }
 
+/// A tall frame made short enough for one texture at device scale needs no detail: the last one,
+/// still covering the view at that scale, does not stand in over the new whole-frame texture.
+#[test]
+fn a_frame_that_no_longer_needs_a_detail_drops_its_last_one() {
+    let mut ui = tall_hidpi(16_384);
+    let ctx = ui.ctx.clone();
+    let doc = ui.app.session.doc().unwrap().clone();
+    let now = ui.time;
+    let p = ui.app.ui.present.as_mut().unwrap();
+    let id = p.current;
+    let view = figcraft_geom::Rect::new(0.0, 0.0, 1440.0, 860.0);
+    detail_now(p, &ctx, &doc, figcraft_geom::Rect::new(0.0, 0.0, 1440.0, 9701.0), view, now).expect("a detail");
+    let short = figcraft_geom::Rect::new(0.0, 0.0, 1440.0, 900.0);
+    assert!(p.detail_texture(&ctx, &doc, id, 2.0, short, view, false, now).is_none());
+}
+
 /// A change of scale (a zoom, a resize, a move to another display) is motion too (#2187): the frame
 /// it happens in renders no detail, and once the view is still a detail for it is rendered.
 #[test]
