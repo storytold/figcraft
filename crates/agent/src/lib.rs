@@ -19,6 +19,7 @@ pub mod mcp_http;
 pub mod neutral;
 pub mod openai;
 pub mod session;
+pub mod skills;
 pub mod sse;
 
 use std::sync::Arc;
@@ -85,6 +86,8 @@ pub struct Worker {
     pub permission: Arc<AtomicU8>,
     /// Whether a turn that changes the canvas ends with a look at it.
     pub review: Arc<AtomicBool>,
+    /// The skills the model can load; the panel keeps it current.
+    pub skills: skills::SkillBook,
     /// False once the thread ended (a panic included), so the panel can say so.
     alive: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -107,6 +110,8 @@ impl Worker {
         let cancel = Arc::new(AtomicBool::new(false));
         let permission = Arc::new(AtomicU8::new(0));
         let review = Arc::new(AtomicBool::new(true));
+        let skills: skills::SkillBook = Arc::new(std::sync::RwLock::new(skills::builtins()));
+        let thread_skills = skills.clone();
         let alive = Arc::new(AtomicBool::new(true));
         let thread_cancel = cancel.clone();
         let thread_permission = permission.clone();
@@ -117,6 +122,7 @@ impl Worker {
             let mut agent = Agent::new(provider, backend);
             agent.permission = thread_permission;
             agent.review = thread_review;
+            agent.skills = thread_skills;
             let mut history: Option<std::path::PathBuf> = None;
             // Every event wakes the window: it is idle between frames and would otherwise show
             // the answer only on the next mouse move.
@@ -168,7 +174,7 @@ impl Worker {
                 }
             }
         });
-        Self { commands, events, cancel, permission, review, alive, handle: handle.ok() }
+        Self { commands, events, cancel, permission, review, skills, alive, handle: handle.ok() }
     }
 
     pub fn send_turn(&self, text: String, context: Option<String>) -> Result<(), String> {

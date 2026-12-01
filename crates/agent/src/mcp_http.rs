@@ -40,6 +40,8 @@ pub struct Gate {
     pub cancel: Arc<AtomicBool>,
     /// Set when a call changed the document, so the turn can end with a look at the canvas.
     pub edited: Arc<AtomicBool>,
+    /// The skills `load_skill` answers from (a tool this endpoint adds to FigCraft's own).
+    pub skills: crate::skills::SkillBook,
 }
 
 /// A running endpoint; dropping it stops the listener.
@@ -99,8 +101,16 @@ fn serve_jobs(remote: Remote, gate: Gate, inbox: Receiver<Job>) {
 
 /// Run one message, with `tools/call` going through the Ask/Auto gate and reported to the panel.
 fn handle_gated(server: &mut figcraft_mcp::Server, gate: &Gate, msg: Value) -> Option<Value> {
-    if msg.get("method").and_then(Value::as_str) != Some("tools/call") {
-        return server.handle(msg);
+    match msg.get("method").and_then(Value::as_str) {
+        Some("tools/call") => {}
+        Some("tools/list") => {
+            let mut answer = server.handle(msg)?;
+            if let Some(tools) = answer.pointer_mut("/result/tools").and_then(Value::as_array_mut) {
+                tools.push(crate::skills::tool_definition());
+            }
+            return Some(answer);
+        }
+        _ => return server.handle(msg),
     }
     let id = msg.get("id").cloned().unwrap_or(Value::Null);
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
@@ -110,6 +120,17 @@ fn handle_gated(server: &mut figcraft_mcp::Server, gate: &Gate, msg: Value) -> O
     let refuse = |text: String| Some(json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": text}], "isError": true}}));
 
     (gate.sink)(ChatEvent::ToolStart { id: call_id.clone(), name: name.clone(), args: args.clone() });
+    if name == crate::skills::TOOL_NAME {
+        let (text, ok) = crate::skills::call(&gate.skills, &args);
+        (gate.sink)(ChatEvent::ToolEnd {
+            id: call_id,
+            name: name.clone(),
+            ok,
+            title: crate::session::tool_title(&name, &args),
+            text: crate::session::summarize(&text),
+        });
+        return Some(json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": text}], "isError": !ok}}));
+    }
     if gate.cancel.load(Ordering::Relaxed) {
         (gate.sink)(ChatEvent::ToolEnd { id: call_id, name: name.clone(), ok: false, title: name, text: "Stopped by the user".into() });
         return refuse("Not run: the user stopped the agent".into());

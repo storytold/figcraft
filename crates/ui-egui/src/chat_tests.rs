@@ -195,11 +195,13 @@ fn an_answer_can_be_undone_only_while_nothing_else_changed_after_it() {
 
 #[test]
 fn an_at_sign_starts_a_mention_only_at_a_word_start_and_before_the_cursor() {
-    use crate::chat::mention_query;
-    assert_eq!(mention_query("fix @But", 8), Some((4, "But".to_string())));
-    assert_eq!(mention_query("@", 1), Some((0, String::new())));
-    assert_eq!(mention_query("mail me@home", 12), None, "inside a word it is text");
-    assert_eq!(mention_query("fix @Button now", 15), None, "the cursor moved past it");
+    use crate::chat::token_query;
+    assert_eq!(token_query("fix @But", 8, '@'), Some((4, "But".to_string())));
+    assert_eq!(token_query("@", 1, '@'), Some((0, String::new())));
+    assert_eq!(token_query("mail me@home", 12, '@'), None, "inside a word it is text");
+    assert_eq!(token_query("fix @Button now", 15, '@'), None, "the cursor moved past it");
+    assert_eq!(token_query("/land", 5, '/'), Some((0, "land".to_string())), "a skill");
+    assert_eq!(token_query("and/or", 6, '/'), None, "a slash inside a word is text");
 }
 
 #[test]

@@ -1,0 +1,283 @@
+//! Skills: named instructions for a kind of work (a mobile screen, a landing page, a review…).
+//!
+//! A skill is a Markdown file with a small header:
+//!
+//! ```text
+//! ---
+//! name: Landing page
+//! description: When to use it, in one line (the model reads this to decide).
+//! ---
+//! The instructions.
+//! ```
+//!
+//! The app ships a few (built in, read-only); the person's own live in `agent-skills/` beside
+//! `agents.json`, and one with the same name as a built-in one replaces it. The person attaches a
+//! skill to a request with `/` in the composer; the model sees the list (names and descriptions)
+//! and loads one it needs with the `load_skill` tool, so only the skills used cost tokens.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use serde_json::{Value, json};
+
+/// The tool the model loads a skill with.
+pub const TOOL_NAME: &str = "load_skill";
+
+/// The longest skill body kept (a skill is instructions, not a document).
+const MAX_BODY: usize = 20_000;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Skill {
+    pub name: String,
+    pub description: String,
+    pub body: String,
+    /// Shipped with the app (read-only).
+    pub builtin: bool,
+    /// The person's file, for one of their own.
+    pub file: Option<PathBuf>,
+}
+
+/// The skills the agent can load, shared between the panel (which keeps it current) and the agent
+/// thread (which answers `load_skill`).
+pub type SkillBook = Arc<RwLock<Vec<Skill>>>;
+
+/// Read a skill file's text: its header's name and description, and the body after it.
+pub fn parse(text: &str) -> Option<(String, String, String)> {
+    let text = text.trim_start_matches('\u{feff}');
+    let rest = text.strip_prefix("---")?;
+    let end = rest.find("\n---")?;
+    let (head, body) = (&rest[..end], &rest[end + 4..]);
+    let field = |key: &str| {
+        head.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            (k.trim().eq_ignore_ascii_case(key)).then(|| v.trim().trim_matches('"').to_string())
+        })
+    };
+    let name = field("name").filter(|n| !n.is_empty())?;
+    let description = field("description").unwrap_or_default();
+    let body = body.trim_start_matches(['\r', '\n']).trim_end().to_string();
+    Some((name, description, body))
+}
+
+/// A skill as the text of its file.
+pub fn to_text(name: &str, description: &str, body: &str) -> String {
+    let one_line = |s: &str| s.replace(['\r', '\n'], " ").trim().to_string();
+    format!("---\nname: {}\ndescription: {}\n---\n{}\n", one_line(name), one_line(description), body.trim())
+}
+
+/// The built-in skills and the person's own from `dir` (theirs replace a built-in one of the same
+/// name), sorted by name.
+pub fn load(dir: Option<&Path>) -> Vec<Skill> {
+    let mut skills = builtins();
+    let mut own = Vec::new();
+    if let Some(dir) = dir
+        && let Ok(entries) = std::fs::read_dir(dir)
+    {
+        for e in entries.flatten() {
+            let path = e.path();
+            if path.extension().and_then(|x| x.to_str()) != Some("md") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            if let Some((name, description, body)) = parse(&text) {
+                let body = crate::neutral::clip(&body, MAX_BODY);
+                own.push(Skill { name, description, body, builtin: false, file: Some(path) });
+            }
+        }
+    }
+    for s in own {
+        skills.retain(|b| !b.name.eq_ignore_ascii_case(&s.name));
+        skills.push(s);
+    }
+    skills.sort_by_key(|s| s.name.to_lowercase());
+    skills
+}
+
+/// Write one of the person's skills to `dir` (replacing `old`, its file before a rename).
+pub fn save(dir: &Path, name: &str, description: &str, body: &str, old: Option<&Path>) -> Result<PathBuf, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("a skill needs a name".into());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
+    let path = dir.join(format!("{}.md", slug(name)));
+    std::fs::write(&path, to_text(name, description, body)).map_err(|e| format!("can't write {}: {e}", path.display()))?;
+    if let Some(old) = old
+        && old != path
+    {
+        let _ = std::fs::remove_file(old);
+    }
+    Ok(path)
+}
+
+/// A file name for a skill's name.
+fn slug(name: &str) -> String {
+    let s: String = name.chars().map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+    let s = s.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
+    if s.is_empty() { "skill".into() } else { s.chars().take(60).collect() }
+}
+
+/// The skill named `name` (case does not matter).
+pub fn find(book: &SkillBook, name: &str) -> Option<Skill> {
+    let name = name.trim().trim_start_matches('/');
+    book.read().ok()?.iter().find(|s| s.name.eq_ignore_ascii_case(name)).cloned()
+}
+
+/// What the model is told about the skills it can load.
+pub fn catalog(skills: &[Skill]) -> Option<String> {
+    if skills.is_empty() {
+        return None;
+    }
+    let mut text = format!(
+        "[Skills: instructions for kinds of work. When one fits the request, call `{TOOL_NAME}` with its name before you start, and follow it.]"
+    );
+    for s in skills {
+        text.push_str(&format!("\n- {}: {}", s.name, s.description));
+    }
+    Some(text)
+}
+
+/// The `load_skill` tool, as the tool list has it.
+pub fn tool_definition() -> Value {
+    json!({
+        "name": TOOL_NAME,
+        "description": "Load a skill: instructions for a kind of work (the list of skills comes with the request). Call it before starting work that a skill fits.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"name": {"type": "string", "description": "The skill's name, as listed"}},
+            "required": ["name"]
+        }
+    })
+}
+
+/// Answer a `load_skill` call: the skill's instructions, or why not (`false`).
+pub fn call(book: &SkillBook, args: &Value) -> (String, bool) {
+    let name = args.get("name").and_then(Value::as_str).unwrap_or("");
+    match find(book, name) {
+        Some(s) => (format!("Skill \"{}\":\n{}", s.name, s.body), true),
+        None => {
+            let names: Vec<String> = book.read().map(|b| b.iter().map(|s| s.name.clone()).collect()).unwrap_or_default();
+            (format!("No skill named \"{name}\". Skills: {}", names.join(", ")), false)
+        }
+    }
+}
+
+fn builtin(name: &str, description: &str, body: &str) -> Skill {
+    Skill { name: name.into(), description: description.into(), body: body.trim().into(), builtin: true, file: None }
+}
+
+/// The skills that come with the app (our own wording).
+pub fn builtins() -> Vec<Skill> {
+    vec![
+        builtin(
+            "Mobile app screen",
+            "Designing a phone app screen or flow (iOS or Android).",
+            r#"
+- One frame per screen, 390 x 844, named after the screen. Several screens sit in a row, 80 apart.
+- Vertical auto layout for the screen; leave 47 at the top (status bar) and 34 at the bottom (home indicator).
+- Padding 16 or 20 at the sides; spacing in steps of 4 (8, 12, 16, 24, 32).
+- Touch targets at least 44 high; primary action at the bottom, full width, within thumb reach.
+- Type: title 28-34 bold, section 17-20 semibold, body 15-17, caption 12-13. At most three sizes per screen.
+- Navigation: a top bar with title and back, or a bottom tab bar with 3-5 items (icon and label).
+- Use the file's variables, styles and components first; make a component for anything repeated.
+- Real copy, not lorem ipsum, in the language the user writes in.
+"#,
+        ),
+        builtin(
+            "Landing page",
+            "Designing a marketing website page or section (desktop first).",
+            r#"
+- A 1440 wide frame, content at most 1200 wide and centred; vertical auto layout, sections 96-128 apart.
+- Order: navigation, hero (headline, one-line value, primary and secondary action, visual), proof (logos or numbers), features (3-6, icon, title, one sentence), how it works or a showcase, testimonials, pricing if asked, FAQ, final call to action, footer.
+- Hero headline 56-72, section titles 36-44, body 18. One primary colour for actions only.
+- Each section is its own frame named after it, so it can be moved or reused.
+- Real, specific copy for the product the user describes; no lorem ipsum.
+- When asked for mobile too, add a 390 wide frame with the same section names, stacked to one column.
+"#,
+        ),
+        builtin(
+            "Design review",
+            "Checking a design for problems (contrast, spacing, alignment, consistency) and fixing them.",
+            r#"
+1. Read the selection (or page) with design_context and take a screenshot.
+2. Check: text contrast at least 4.5:1 (3:1 for large text and controls); spacing on a 4 or 8 step and the same between siblings; alignment to a shared edge; at most 2 font families and a clear type hierarchy; touch targets at least 44; repeated elements that should be one component; colours not in the file's variables or styles.
+3. Report the problems as a short list, most important first, each with where it is.
+4. Fix the ones that are safe to fix (spacing, alignment, contrast), say what you changed, and leave the rest as suggestions.
+"#,
+        ),
+        builtin(
+            "Design system setup",
+            "Creating colour, type and spacing tokens and base components for a file that has none.",
+            r#"
+- Colours: a variable collection "Primitives" (brand and neutral scales, 50-900) and "Semantic" (background, surface, text, text-muted, border, primary, primary-text, success, warning, danger) that refers to them; add a Dark mode to Semantic when asked.
+- Type: text styles Display, H1, H2, H3, Body, Body small, Caption, Label, with sizes on a scale (e.g. 12, 14, 16, 20, 24, 32, 48).
+- Spacing and radius: number variables 4, 8, 12, 16, 24, 32, 48 and radius 4, 8, 12, full.
+- Components: Button (variants primary, secondary, ghost; sizes; states default, hover, disabled), Input, Card, Badge, built with auto layout and the tokens above.
+- Put everything on a page named "Design system", laid out and labelled.
+"#,
+        ),
+        builtin(
+            "Dark mode",
+            "Making a dark version of a design or adding a dark theme.",
+            r#"
+- Prefer variables: add a Dark mode to the colour collection and set each semantic colour; switch the frame's mode instead of repainting layers.
+- Without variables, duplicate the frame beside the original, named "... / Dark", and recolour it.
+- Backgrounds near #0F1115-#1A1D23, surfaces a step lighter; text #E8EAED and muted #9AA0A6; keep 4.5:1 contrast.
+- Lower the saturation of bright brand colours a little; shadows become subtle borders or lighter surfaces.
+"#,
+        ),
+        builtin(
+            "Design to code",
+            "Turning a frame or component into front-end code.",
+            r#"
+- Start from the generated code the request carries (or run_command inspect.code with the layer and language), then improve it; do not change the canvas.
+- Semantic elements (header, nav, main, section, button, ul/li, label), real alt text and accessible names.
+- Layout with flex or grid from the auto layout; widths that can grow instead of fixed pixels where the design is fluid.
+- Colours, type and spacing from the file's variables as CSS variables or theme tokens, named like the variables.
+- Repeated parts become components with props; images as placeholders with their sizes.
+- Answer with the whole code in one fenced block with its language, then two or three lines on what to check (fonts, images, assumptions).
+"#,
+        ),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_skill_file_reads_back_as_it_was_written() {
+        let text = to_text("Brand voice", "Writing copy\nfor us", "- Friendly\n- Short");
+        let (name, description, body) = parse(&text).expect("a skill");
+        assert_eq!(name, "Brand voice");
+        assert_eq!(description, "Writing copy for us", "the description stays one line");
+        assert_eq!(body, "- Friendly\n- Short");
+        assert!(parse("no header here").is_none());
+        assert!(parse("---\ndescription: x\n---\nbody").is_none(), "a skill needs a name");
+    }
+
+    #[test]
+    fn the_persons_skill_replaces_a_builtin_one_of_the_same_name() {
+        let dir = std::env::temp_dir().join(format!("figcraft-skills-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        save(&dir, "landing PAGE", "Ours", "Our rules", None).expect("saved");
+        let skills = load(Some(&dir));
+        let landing: Vec<&Skill> = skills.iter().filter(|s| s.name.eq_ignore_ascii_case("landing page")).collect();
+        assert_eq!(landing.len(), 1);
+        assert!(!landing[0].builtin);
+        assert_eq!(landing[0].body, "Our rules");
+        assert!(skills.iter().any(|s| s.builtin), "the other built-in skills stay");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_skill_answers_with_the_instructions_or_the_names_there_are() {
+        let book: SkillBook = Arc::new(RwLock::new(builtins()));
+        let (text, ok) = call(&book, &json!({"name": "dark mode"}));
+        assert!(ok);
+        assert!(text.contains("variables"));
+        let (text, ok) = call(&book, &json!({"name": "nope"}));
+        assert!(!ok);
+        assert!(text.contains("Dark mode"), "it lists what there is");
+    }
+}

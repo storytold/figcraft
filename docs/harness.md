@@ -47,6 +47,22 @@ offers a few example requests, or the connection choices when nothing is connect
   and fix) that the bubble does not show.
 - **Time and tokens.** Under each answer: how long it took and the tokens it used (the turn's
   difference in the provider's count; no count, time only).
+- **Skills.** Named instructions for a kind of work (`crates/agent/src/skills.rs`). Six come
+  with the app (mobile app screen, landing page, design review, design system setup, dark mode,
+  design to code); the person's own are Markdown files in `agent-skills/` beside `agents.json`
+  (`---` header with `name` and `description`, then the instructions), and one with a built-in
+  skill's name replaces it. The book icon in the header opens the Skills screen: the list, a
+  read-only view of a built-in skill (*Make a copy to edit*), and an editor (name, when to use
+  it, instructions; Save, Delete). Typing `/` at the start of a word lists the skills; the pick
+  becomes a chip and its instructions go with the request (the bubble shows `/Name`). The model
+  is told the list (names and descriptions, once per conversation and again when it changed) and
+  loads one with the `load_skill` tool: the API-key loop answers it itself, and the loopback MCP
+  endpoint adds it to FigCraft's tools for Claude Code, Codex and OpenCode.
+- **Design to code.** With a selection, the composer's **+** offers *Turn the selection into
+  code* in React + Tailwind, React + CSS, HTML + CSS, Vue, SwiftUI, Jetpack Compose or Flutter.
+  The request carries the code `inspect.code` generates for the first selected (or @-named)
+  layer and the *Design to code* skill; the model improves it without changing the canvas.
+  Fenced code in an answer shows in its own box (language, **Copy**, scrolling).
 - **Ask agent.** The canvas's context menu, for a selection, starts with *Ask agent…* (open the tab
   with the selection attached and the composer focused) and *Agent quick actions* (tidy up, make a
   component with variants, three variations, a contrast check), which send at once. ⌘⇧M

@@ -76,11 +76,14 @@ pub struct Agent {
     endpoint: Option<crate::mcp_http::Endpoint>,
     /// Set by the endpoint when the command-line agent changed the document this turn.
     cli_edited: Arc<AtomicBool>,
+    /// The skills `load_skill` answers from.
+    pub skills: crate::skills::SkillBook,
 }
 
 impl Agent {
     pub fn new(provider: Provider, backend: crate::bridge::Remote) -> Self {
-        let tools = figcraft_mcp::tool_definitions();
+        let mut tools = figcraft_mcp::tool_definitions();
+        tools.push(crate::skills::tool_definition());
         let session = format!("figcraft-{}", now_id());
         Self {
             provider,
@@ -100,6 +103,7 @@ impl Agent {
             cli_session: None,
             endpoint: None,
             cli_edited: Arc::new(AtomicBool::new(false)),
+            skills: Arc::new(std::sync::RwLock::new(crate::skills::builtins())),
         }
     }
 
@@ -266,7 +270,13 @@ impl Agent {
             .ok_or_else(|| format!("{} is not installed on this computer; install it or pick another connection", kind.label()))?;
         if self.endpoint.is_none() {
             let sink = self.sink.clone().ok_or_else(|| "the agent has no panel to report to".to_string())?;
-            let gate = crate::mcp_http::Gate { permission: self.permission.clone(), sink, cancel: cancel.clone(), edited: self.cli_edited.clone() };
+            let gate = crate::mcp_http::Gate {
+                permission: self.permission.clone(),
+                sink,
+                cancel: cancel.clone(),
+                edited: self.cli_edited.clone(),
+                skills: self.skills.clone(),
+            };
             let endpoint = crate::mcp_http::start(self.backend.clone(), gate).map_err(|e| format!("can't serve FigCraft's tools: {e}"))?;
             self.endpoint = Some(endpoint);
         }
@@ -335,6 +345,17 @@ impl Agent {
         };
         if call.args.is_null() {
             return denied("the model sent arguments that are not valid JSON; try again".into());
+        }
+        if call.name == crate::skills::TOOL_NAME {
+            let (text, ok) = crate::skills::call(&self.skills, &call.args);
+            out(ChatEvent::ToolEnd {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                ok,
+                title: tool_title(&call.name, &call.args),
+                text: summarize(&text),
+            });
+            return Block::ToolResult { id: call.id, name: call.name, ok, text, images: vec![] };
         }
         if let Some(reason) = approval(&call.name, &call.args)
             && self.permission() == Permission::AskFiles
@@ -522,6 +543,9 @@ pub(crate) fn summarize(text: &str) -> String {
 
 /// The card's title: the tool's own name plus what it acted on.
 pub(crate) fn tool_title(name: &str, args: &Value) -> String {
+    if name == crate::skills::TOOL_NAME {
+        return format!("Skill: {}", args.get("name").and_then(Value::as_str).unwrap_or(""));
+    }
     if name == "run_command"
         && let Some(cmd) = args.get("command").and_then(Value::as_str)
     {

@@ -47,6 +47,9 @@ pub enum Entry {
     Refs {
         layers: Vec<LayerRef>,
         images: Vec<String>,
+        /// Skills attached with `/`.
+        #[serde(default)]
+        skills: Vec<String>,
     },
     /// How long an answer took and the tokens it used.
     Stats {
@@ -73,6 +76,17 @@ pub enum Entry {
 pub struct LayerRef {
     pub id: u64,
     pub name: String,
+}
+
+/// A skill open in the editor. `file`: the person's skill it replaces (none for a new one).
+#[derive(Clone, Debug, Default)]
+struct SkillDraft {
+    name: String,
+    description: String,
+    body: String,
+    file: Option<PathBuf>,
+    /// A built-in skill, shown read-only until copied.
+    builtin: bool,
 }
 
 /// A layer offered for the @ being typed.
@@ -162,6 +176,13 @@ pub enum Action {
     Mention(usize),
     /// Rebuild the attached screenshot as editable layers.
     Rebuild,
+    /// Attach the skill offered at this index for the `/` being typed.
+    PickSkill(usize),
+    /// Take an attached skill off the next request.
+    Unskill(String),
+    OpenSkills,
+    /// Ask for the selection as code in this language (an `inspect.code` id, and its name).
+    ToCode(&'static str, &'static str),
     RemoveImage(usize),
     PasteImage,
     AttachRender,
@@ -247,7 +268,20 @@ pub struct Chat {
     /// when it changed.
     design_sent: Option<u64>,
     /// Instructions for the model that go with the next request without showing in its bubble.
-    hidden: Option<&'static str>,
+    hidden: Option<String>,
+    /// The skills: built in and the person's own (`agent-skills/` beside `agents.json`).
+    pub(crate) skills: Vec<figcraft_agent::skills::Skill>,
+    skills_dir: Option<PathBuf>,
+    /// The Skills screen is showing, and the skill being edited there.
+    pub skills_open: bool,
+    skill_edit: Option<SkillDraft>,
+    /// Skills attached to the next request with `/`, by name.
+    pub(crate) picked_skills: Vec<String>,
+    /// The `/` being typed and the skills it matches (indices into `skills`).
+    slash: Option<(usize, String)>,
+    slash_hits: Vec<usize>,
+    /// The skill list last told to this conversation (its hash).
+    catalog_sent: Option<u64>,
     /// The composer's id, to move its cursor after an @ is picked.
     composer_id: Option<egui::Id>,
     /// The window and document the conversation works in, pinned when a request is sent: a turn
@@ -310,9 +344,25 @@ impl Chat {
         self.agents = file;
         self.auto = self.agents.permission == figcraft_agent::Permission::Auto;
         self.chats_dir = path.as_deref().and_then(Path::parent).map(|d| d.join("agent-chats"));
+        self.skills_dir = path.as_deref().and_then(Path::parent).map(|d| d.join("agent-skills"));
+        self.reload_skills();
         self.path = path;
         if let Some(e) = error {
             self.error = Some(e);
+        }
+    }
+
+    /// Read the skills again (built in and the person's own) and hand them to the agent.
+    pub(crate) fn reload_skills(&mut self) {
+        self.skills = figcraft_agent::skills::load(self.skills_dir.as_deref());
+        self.share_skills();
+    }
+
+    fn share_skills(&self) {
+        if let Some(w) = &self.worker
+            && let Ok(mut book) = w.skills.write()
+        {
+            book.clone_from(&self.skills);
         }
     }
 
@@ -441,6 +491,7 @@ impl Chat {
             let _ = worker.set_history(Some(path));
         }
         self.worker = Some(worker);
+        self.share_skills();
         true
     }
 
@@ -449,6 +500,7 @@ impl Chat {
         self.approvals.clear();
         self.reset_turn();
         self.design_sent = None;
+        self.catalog_sent = None;
         self.mentioned.clear();
         self.window = None;
         self.document = None;
@@ -559,6 +611,7 @@ impl Chat {
         self.queue.clear();
         self.reset_turn();
         self.design_sent = None;
+        self.catalog_sent = None;
         self.mentioned.clear();
         self.usage = Usage::default();
         if let Some(w) = &self.worker {
@@ -646,6 +699,7 @@ impl Chat {
         self.approvals.clear();
         self.reset_turn();
         self.design_sent = None;
+        self.catalog_sent = None;
         self.mentioned.clear();
         if let Some(w) = &self.worker {
             let _ = w.set_history(self.context_path());
@@ -733,6 +787,174 @@ impl Chat {
         self.mention_hits.clear();
         self.mention_pick = 0;
         self.focus_composer = true;
+    }
+
+    /// Attach the skill offered at `i` for the `/` being typed; what was typed after the / goes.
+    pub(crate) fn pick_skill(&mut self, ctx: &egui::Context, i: usize) {
+        let (Some((at, query)), Some(name)) = (self.slash.take(), self.slash_hits.get(i).and_then(|i| self.skills.get(*i)).map(|s| s.name.clone()))
+        else {
+            return;
+        };
+        let chars: Vec<char> = self.draft.chars().collect();
+        let end = (at + 1 + query.chars().count()).min(chars.len());
+        let mut text: String = chars[..at].iter().collect();
+        text.extend(chars[end..].iter().skip_while(|c| **c == ' '));
+        self.draft = text;
+        if let Some(id) = self.composer_id
+            && let Some(mut state) = egui::TextEdit::load_state(ctx, id)
+        {
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(at))));
+            state.store(ctx, id);
+        }
+        if !self.picked_skills.contains(&name) {
+            self.picked_skills.push(name);
+        }
+        self.slash_hits.clear();
+        self.mention_pick = 0;
+        self.focus_composer = true;
+    }
+
+    /// The Skills screen: the list, or the skill being edited.
+    pub fn skills_ui(&mut self, ui: &mut Ui) -> Option<Action> {
+        let mut action = None;
+        self.header(ui, &mut action);
+        let t = Tokens::get(ui.ctx());
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.add_space(12.0);
+            if let Some(e) = &self.error {
+                inset(ui, |ui| {
+                    ui.label(RichText::new(e.as_str()).font(regular(10.5)).color(t.danger));
+                });
+            }
+            if self.skill_edit.is_some() {
+                self.skill_editor(ui, &t);
+                return;
+            }
+            heading(
+                ui,
+                &t,
+                tr("Skills"),
+                tr("Instructions the agent follows for a kind of work. Type / in the box to add one to a request; the agent also loads one when it fits."),
+            );
+            inset(ui, |ui| {
+                if ui.button(tr("New skill")).clicked() {
+                    self.skill_edit = Some(SkillDraft::default());
+                }
+            });
+            ui.add_space(8.0);
+            let mut open = None;
+            for (i, sk) in self.skills.iter().enumerate() {
+                inset(ui, |ui| {
+                    let w = ui.available_width();
+                    let desc = ui.painter().layout(sk.description.clone(), regular(10.5), t.text_secondary, w - 20.0);
+                    let (rect, resp) = ui.allocate_exact_size(vec2(w, desc.size().y + 30.0), Sense::click());
+                    let fill = if resp.hovered() { t.hover } else { t.panel };
+                    ui.painter().rect(rect, CornerRadius::same(8), fill, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+                    ui.painter().text(rect.min + vec2(10.0, 8.0), egui::Align2::LEFT_TOP, &sk.name, semibold(11.5), t.text);
+                    if sk.builtin {
+                        ui.painter().text(pos2(rect.max.x - 10.0, rect.min.y + 9.0), egui::Align2::RIGHT_TOP, tr("Built in"), regular(9.5), t.text_tertiary);
+                    }
+                    ui.painter().galley(rect.min + vec2(10.0, 24.0), desc, t.text_secondary);
+                    let name = format!("{}: {}", sk.name, sk.description);
+                    a11y::named_button(&resp, &name);
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        open = Some(i);
+                    }
+                });
+                ui.add_space(6.0);
+            }
+            if let Some(sk) = open.and_then(|i| self.skills.get(i)) {
+                self.skill_edit = Some(SkillDraft {
+                    name: sk.name.clone(),
+                    description: sk.description.clone(),
+                    body: sk.body.clone(),
+                    file: sk.file.clone(),
+                    builtin: sk.builtin,
+                });
+            }
+        });
+        action
+    }
+
+    fn skill_editor(&mut self, ui: &mut Ui, t: &Tokens) {
+        let Some(draft) = self.skill_edit.as_mut() else { return };
+        let editable = !draft.builtin;
+        let mut save = false;
+        let mut delete = false;
+        let mut copy = false;
+        inset(ui, |ui| {
+            if !editable {
+                ui.label(
+                    RichText::new(tr("A built-in skill. Make a copy to change it; your copy replaces it."))
+                        .font(regular(10.5))
+                        .color(t.text_secondary),
+                );
+                ui.add_space(6.0);
+            }
+            ui.label(RichText::new(tr("Name")).font(regular(10.5)).color(t.text_secondary));
+            let r = ui.add_enabled(editable, egui::TextEdit::singleline(&mut draft.name).desired_width(f32::INFINITY));
+            a11y::label(&r, tr("Name"));
+            ui.add_space(6.0);
+            ui.label(RichText::new(tr("When to use it")).font(regular(10.5)).color(t.text_secondary));
+            let r = ui.add_enabled(
+                editable,
+                egui::TextEdit::singleline(&mut draft.description)
+                    .hint_text(tr("One line: the agent reads it to decide"))
+                    .desired_width(f32::INFINITY),
+            );
+            a11y::label(&r, tr("When to use it"));
+            ui.add_space(6.0);
+            ui.label(RichText::new(tr("Instructions")).font(regular(10.5)).color(t.text_secondary));
+            let r = ui.add_enabled(
+                editable,
+                egui::TextEdit::multiline(&mut draft.body).font(egui::FontId::monospace(10.5)).desired_rows(14).desired_width(f32::INFINITY),
+            );
+            a11y::label(&r, tr("Instructions"));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if editable {
+                    save = ui.add_enabled(!draft.name.trim().is_empty(), egui::Button::new(tr("Save"))).clicked();
+                    if draft.file.is_some() {
+                        delete = ui.button(tr("Delete")).clicked();
+                    }
+                } else {
+                    copy = ui.button(tr("Make a copy to edit")).clicked();
+                }
+            });
+        });
+        if copy {
+            draft.builtin = false;
+            draft.file = None;
+            return;
+        }
+        let Some(dir) = self.skills_dir.clone() else {
+            if save || delete {
+                self.error = Some(tr("Skills can't be saved: the app has no settings folder.").to_string());
+            }
+            return;
+        };
+        if save {
+            let draft = draft.clone();
+            match figcraft_agent::skills::save(&dir, &draft.name, &draft.description, &draft.body, draft.file.as_deref()) {
+                Ok(_) => {
+                    self.skill_edit = None;
+                    self.error = None;
+                    self.reload_skills();
+                    self.catalog_sent = None;
+                }
+                Err(e) => self.error = Some(e),
+            }
+        } else if delete {
+            if let Some(file) = draft.file.clone()
+                && let Err(e) = std::fs::remove_file(&file)
+            {
+                self.error = Some(trf("Can't delete {path}: {error}", &[("path", &file.display()), ("error", &e)]));
+                return;
+            }
+            self.skill_edit = None;
+            self.reload_skills();
+            self.catalog_sent = None;
+        }
     }
 
     /// A request goes out: pin the document in front, and note it as it is now, to tell later
@@ -973,7 +1195,17 @@ impl Chat {
         let t = Tokens::get(ui.ctx());
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
         let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(PAD - 4.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
-        if self.settings_open {
+        if self.skills_open {
+            if icon_button(&mut row, icons::Icon::ChevronLeft, tr("Back")) {
+                if self.skill_edit.is_some() {
+                    self.skill_edit = None;
+                } else {
+                    self.skills_open = false;
+                    self.focus_composer = true;
+                }
+            }
+            row.label(RichText::new(tr("Skills")).font(semibold(13.0)).color(t.text));
+        } else if self.settings_open {
             if icon_button(&mut row, icons::Icon::ChevronLeft, tr("Back")) {
                 *action = Some(Action::CloseSettings);
             }
@@ -984,6 +1216,9 @@ impl Chat {
             row.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if icon_button(ui, icons::Icon::Dots, tr("Connections")) {
                     *action = Some(Action::OpenSettings);
+                }
+                if icon_button(ui, icons::Icon::Library, tr("Skills")) {
+                    *action = Some(Action::OpenSkills);
                 }
                 let history = icon_response(ui, icons::Icon::Clock, tr("Chat history"));
                 if history.clicked() {
@@ -1111,14 +1346,16 @@ impl Chat {
                         ui.add_space(4.0);
                     }
                 }
-                Entry::Refs { layers, images } => {
-                    if let Some(id) = refs_row(ui, t, layers, images) {
+                Entry::Refs { layers, images, skills } => {
+                    if let Some(id) = refs_row(ui, t, layers, images, skills) {
                         *action = Some(Action::SelectLayer(id));
                     }
                 }
                 Entry::Assistant(text) => {
                     if !text.trim().is_empty() {
-                        assistant_text(ui, t, text);
+                        if let Some(code) = assistant_text(ui, t, text) {
+                            *action = Some(Action::CopyText(code));
+                        }
                         let streaming = self.running && i + 1 == self.entries.len();
                         if !streaming {
                             inset(ui, |ui| {
@@ -1202,7 +1439,7 @@ impl Chat {
                     let layers: Vec<&(LayerRef, icons::Icon)> = self.selection.iter().filter(|(l, _)| !self.excluded.contains(&l.id)).collect();
                     let mentioned: Vec<&(LayerRef, icons::Icon)> =
                         self.mentioned.iter().filter(|(m, _)| !layers.iter().any(|(l, _)| l.id == m.id)).collect();
-                    if !layers.is_empty() || !mentioned.is_empty() || !self.images.is_empty() {
+                    if !layers.is_empty() || !mentioned.is_empty() || !self.images.is_empty() || !self.picked_skills.is_empty() {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
                             for (l, icon) in layers.iter().take(4) {
@@ -1215,6 +1452,12 @@ impl Chat {
                             if layers.len() > 4 {
                                 let more = trf("+{count} more", &[("count", &(layers.len() - 4))]);
                                 ui.label(RichText::new(more).font(regular(10.0)).color(t.text_secondary));
+                            }
+                            for name in &self.picked_skills {
+                                match layer_chip(ui, t, &format!("/{name}"), icons::Icon::Library, true) {
+                                    ChipClick::Remove => *action = Some(Action::Unskill(name.clone())),
+                                    ChipClick::Body | ChipClick::None => {}
+                                }
                             }
                             for (l, icon) in &mentioned {
                                 match layer_chip(ui, t, &format!("@{}", l.name), *icon, true) {
@@ -1253,11 +1496,25 @@ impl Chat {
                     }
                     let id = ui.scope_id().with("agent-composer");
                     self.composer_id = Some(id);
-                    // The layers an @ names: arrows move, Enter or Tab picks, Escape closes.
-                    let listing = self.mention.is_some() && !self.mention_hits.is_empty() && self.composer_focused;
+                    // The layers an @ names, or the skills a / names: arrows move, Enter or Tab
+                    // picks, Escape closes.
+                    let naming_layers = self.mention.is_some() && !self.mention_hits.is_empty();
+                    let rows: Vec<(icons::Icon, String, String)> = if naming_layers {
+                        self.mention_hits.iter().map(|h| (h.icon, h.layer.name.clone(), tr(h.kind).to_string())).collect()
+                    } else if self.slash.is_some() {
+                        self.slash_hits
+                            .iter()
+                            .filter_map(|i| self.skills.get(*i))
+                            .map(|s| (icons::Icon::Library, s.name.clone(), s.description.clone()))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let pick = |i: usize| if naming_layers { Action::Mention(i) } else { Action::PickSkill(i) };
+                    let listing = !rows.is_empty() && self.composer_focused;
                     if listing {
-                        self.mention_pick = self.mention_pick.min(self.mention_hits.len() - 1);
-                        let n = self.mention_hits.len();
+                        self.mention_pick = self.mention_pick.min(rows.len() - 1);
+                        let n = rows.len();
                         let key = |ui: &mut Ui, k: egui::Key| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
                         if key(ui, egui::Key::ArrowDown) {
                             self.mention_pick = (self.mention_pick + 1) % n;
@@ -1266,17 +1523,18 @@ impl Chat {
                             self.mention_pick = (self.mention_pick + n - 1) % n;
                         }
                         if key(ui, egui::Key::Enter) || key(ui, egui::Key::Tab) {
-                            *action = Some(Action::Mention(self.mention_pick));
+                            *action = Some(pick(self.mention_pick));
                         }
                         if key(ui, egui::Key::Escape) {
-                            self.mention_closed = self.mention.as_ref().map(|(at, _)| *at);
+                            self.mention_closed = self.mention.as_ref().or(self.slash.as_ref()).map(|(at, _)| *at);
                         }
-                        if let Some(i) = mention_list(ui, t, &self.mention_hits, self.mention_pick) {
-                            *action = Some(Action::Mention(i));
+                        if let Some(i) = mention_list(ui, t, &rows, self.mention_pick) {
+                            *action = Some(pick(i));
                         }
                         ui.add_space(4.0);
                     }
-                    let hint = if self.ready() { tr("Describe what to design… Type @ to name a layer") } else { tr("Connect a model to start") };
+                    let hint =
+                        if self.ready() { tr("Describe what to design… @ names a layer, / adds a skill") } else { tr("Connect a model to start") };
                     let response = ui.add_enabled(
                         self.ready(),
                         egui::TextEdit::multiline(&mut self.draft)
@@ -1291,12 +1549,16 @@ impl Chat {
                     self.composer_focused = response.has_focus();
                     // Which @ is being typed, from the cursor.
                     let cursor = egui::TextEdit::load_state(ui.ctx(), id).and_then(|s| s.cursor.char_range()).map(|r| r.primary.index.0);
-                    let typed = cursor.filter(|_| response.has_focus()).and_then(|c| mention_query(&self.draft, c));
-                    if typed.as_ref().map(|(at, _)| *at) != self.mention.as_ref().map(|(at, _)| *at) {
+                    let cursor = cursor.filter(|_| response.has_focus());
+                    let typed = cursor.and_then(|c| token_query(&self.draft, c, '@'));
+                    let slashed = cursor.and_then(|c| token_query(&self.draft, c, '/'));
+                    let anchor = |q: &Option<(usize, String)>| q.as_ref().map(|(at, _)| *at);
+                    if anchor(&typed).or(anchor(&slashed)) != anchor(&self.mention).or(anchor(&self.slash)) {
                         self.mention_pick = 0;
                     }
                     self.mention = typed.filter(|(at, _)| self.mention_closed != Some(*at));
-                    if self.mention.is_none() && typed_closed_gone(&self.draft, self.mention_closed) {
+                    self.slash = slashed.filter(|(at, _)| self.mention_closed != Some(*at));
+                    if self.mention.is_none() && self.slash.is_none() && typed_closed_gone(&self.draft, self.mention_closed) {
                         self.mention_closed = None;
                     }
                     if std::mem::take(&mut self.focus_composer) && self.ready() {
@@ -1321,6 +1583,16 @@ impl Chat {
                             if has_selection && crate::right::menu_item(ui, tr("Attach the selection as an image"), "") {
                                 *action = Some(Action::AttachRender);
                                 ui.close();
+                            }
+                            if has_selection {
+                                ui.separator();
+                                ui.label(RichText::new(tr("Turn the selection into code")).font(regular(10.0)).color(t.text_tertiary));
+                                for (id, label) in CODE_LANGUAGES {
+                                    if crate::right::menu_item(ui, label, "") {
+                                        *action = Some(Action::ToCode(id, label));
+                                        ui.close();
+                                    }
+                                }
                             }
                         });
                         self.model_chip(ui, t, action);
@@ -1839,10 +2111,31 @@ fn user_bubble(ui: &mut Ui, t: &Tokens, text: &str) {
 }
 
 /// The agent's answer, with the little Markdown models write (headings, lists, bold) made plain.
-fn assistant_text(ui: &mut Ui, t: &Tokens, text: &str) {
+/// An answer, with light Markdown: headings, bullets, and fenced code in its own box with Copy.
+/// Returns the code whose Copy was clicked.
+fn assistant_text(ui: &mut Ui, t: &Tokens, text: &str) -> Option<String> {
+    let mut copy = None;
     inset(ui, |ui| {
+        let mut code: Option<(String, Vec<&str>)> = None;
+        let mut blocks = 0;
         for line in text.trim().lines() {
             let trimmed = line.trim_start();
+            if let Some(rest) = trimmed.strip_prefix("```") {
+                match code.take() {
+                    Some((lang, lines)) => {
+                        if let Some(c) = code_block(ui, t, &lang, &lines.join("\n"), blocks) {
+                            copy = Some(c);
+                        }
+                        blocks += 1;
+                    }
+                    None => code = Some((rest.trim().to_string(), Vec::new())),
+                }
+                continue;
+            }
+            if let Some((_, lines)) = &mut code {
+                lines.push(line);
+                continue;
+            }
             if trimmed.is_empty() {
                 ui.add_space(5.0);
                 continue;
@@ -1864,8 +2157,41 @@ fn assistant_text(ui: &mut Ui, t: &Tokens, text: &str) {
                 ui.add(egui::Label::new(RichText::new(body).font(font).color(t.text)).wrap().selectable(true));
             }
         }
+        // A block still streaming (no closing fence yet).
+        if let Some((lang, lines)) = code
+            && let Some(c) = code_block(ui, t, &lang, &lines.join("\n"), blocks)
+        {
+            copy = Some(c);
+        }
     });
     ui.add_space(10.0);
+    copy
+}
+
+/// Fenced code: its language and Copy above, the code in monospace, scrolling both ways.
+fn code_block(ui: &mut Ui, t: &Tokens, lang: &str, code: &str, n: usize) -> Option<String> {
+    let mut copy = None;
+    ui.add_space(4.0);
+    egui::Frame::NONE.fill(t.field).stroke(Stroke::new(1.0, t.border)).corner_radius(CornerRadius::same(6)).inner_margin(Margin::same(8)).show(
+        ui,
+        |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let label = if lang.is_empty() { tr("Code").to_string() } else { lang.to_string() };
+                ui.label(RichText::new(label).font(regular(9.5)).color(t.text_tertiary));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if quiet_button(ui, t, tr("Copy"), tr("Copy this code")) {
+                        copy = Some(code.to_string());
+                    }
+                });
+            });
+            egui::ScrollArea::both().id_salt(("agent-code", n, code.len())).max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new(code).font(egui::FontId::monospace(10.5)).color(t.text)).extend().selectable(true));
+            });
+        },
+    );
+    ui.add_space(4.0);
+    copy
 }
 
 /// A run of tool calls as one line ("5 steps"), opened to show each.
@@ -2188,11 +2514,14 @@ fn image_name_chip(ui: &mut Ui, t: &Tokens, name: &str) {
 }
 
 /// What a request carried, above its bubble; the layer clicked, if any.
-fn refs_row(ui: &mut Ui, t: &Tokens, layers: &[LayerRef], images: &[String]) -> Option<u64> {
+fn refs_row(ui: &mut Ui, t: &Tokens, layers: &[LayerRef], images: &[String], skills: &[String]) -> Option<u64> {
     let mut clicked = None;
     inset(ui, |ui| {
         ui.with_layout(Layout::right_to_left(Align::Min).with_main_wrap(true), |ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+            for s in skills.iter().rev() {
+                let _ = layer_chip(ui, t, &format!("/{s}"), icons::Icon::Library, false);
+            }
             for img in images.iter().rev() {
                 image_name_chip(ui, t, img);
             }
@@ -2332,6 +2661,22 @@ fn icon_button(ui: &mut Ui, icon: icons::Icon, name: &str) -> bool {
 
 /// The Agent tab, filling the left panel.
 pub fn panel(app: &mut FigApp, ui: &mut Ui) {
+    let ctx = ui.ctx().clone();
+    prepare(app, ui, &ctx);
+    let action = if app.chat.skills_open {
+        app.chat.skills_ui(ui)
+    } else if app.chat.settings_open {
+        app.chat.settings_ui(ui)
+    } else {
+        app.chat.ui(ui)
+    };
+
+    dispatch(app, &ctx, action);
+}
+
+/// Each frame before the panel draws: the agent's events, the queue, the selection, what an @ or
+/// a / matches, dropped and pasted images, and a worker that ended.
+fn prepare(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
     let path = app.services.agent_config_path();
     app.chat.ensure_loaded(path);
     app.chat.sync_document(document_key(app));
@@ -2346,7 +2691,6 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
         }
     }
     app.chat.finish_turn(&app.session);
-    let ctx = ui.ctx().clone();
     if was_running && !app.chat.running {
         app.chat.save_entries();
         // The next queued request goes once this one is over (not after a failure: the person
@@ -2354,18 +2698,25 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
         let failed = matches!(app.chat.entries.last(), Some(Entry::Error(_)));
         if !failed && !app.chat.queue.is_empty() {
             app.chat.draft = app.chat.queue.remove(0);
-            send(app, &ctx);
+            send(app, ctx);
         }
     }
     refresh_selection(app);
+    app.chat.slash_hits = match &app.chat.slash {
+        Some((_, q)) => {
+            let q = q.to_lowercase();
+            app.chat.skills.iter().enumerate().filter(|(_, s)| s.name.to_lowercase().contains(&q)).map(|(i, _)| i).take(8).collect()
+        }
+        None => Vec::new(),
+    };
     app.chat.mention_hits = match (&app.chat.mention, app.session.doc()) {
         (Some((_, q)), Ok(doc)) => mention_candidates(doc, q),
         _ => Vec::new(),
     };
-    take_dropped_images(app, &ctx, ui.max_rect());
+    take_dropped_images(app, ctx, ui.max_rect());
     if app.chat.composer_focused && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)) || is_paste_key(e))) {
         // Pasting into the composer attaches an image on the clipboard; text pastes as text.
-        paste_image(app, &ctx, true);
+        paste_image(app, ctx, true);
     }
 
     // A worker whose thread ended (a panic included) must not leave the panel "working" forever.
@@ -2377,13 +2728,15 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
         app.chat.worker = None;
         app.chat.bridge = None;
     }
-    let action = if app.chat.settings_open { app.chat.settings_ui(ui) } else { app.chat.ui(ui) };
+}
 
+/// What the person did in the panel.
+fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
     match action {
-        Some(Action::Send) => send(app, &ctx),
+        Some(Action::Send) => send(app, ctx),
         Some(Action::SendText(text)) => {
             app.chat.draft = text;
-            send(app, &ctx);
+            send(app, ctx);
         }
         Some(Action::Stop) => app.chat.stop_all(),
         Some(Action::UndoChanges(i)) => undo_changes(app, i, true),
@@ -2400,17 +2753,24 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
         }
         Some(Action::Exclude(id)) => app.chat.excluded.push(id),
         Some(Action::Unmention(id)) => app.chat.mentioned.retain(|(l, _)| l.id != id),
-        Some(Action::Mention(i)) => app.chat.pick_mention(&ctx, i),
+        Some(Action::PickSkill(i)) => app.chat.pick_skill(ctx, i),
+        Some(Action::Unskill(name)) => app.chat.picked_skills.retain(|n| *n != name),
+        Some(Action::OpenSkills) => {
+            app.chat.reload_skills();
+            app.chat.skills_open = true;
+        }
+        Some(Action::ToCode(lang, label)) => to_code(app, ctx, lang, label),
+        Some(Action::Mention(i)) => app.chat.pick_mention(ctx, i),
         Some(Action::Rebuild) => {
             app.chat.draft = tr("Rebuild this screenshot as editable layers").to_string();
-            app.chat.hidden = Some(REBUILD_PROMPT);
-            send(app, &ctx);
+            app.chat.hidden = Some(REBUILD_PROMPT.to_string());
+            send(app, ctx);
         }
         Some(Action::RemoveImage(i)) if i < app.chat.images.len() => {
             app.chat.images.remove(i);
         }
-        Some(Action::PasteImage) => paste_image(app, &ctx, false),
-        Some(Action::AttachRender) => attach_render(app, &ctx),
+        Some(Action::PasteImage) => paste_image(app, ctx, false),
+        Some(Action::AttachRender) => attach_render(app, ctx),
         Some(Action::CopyText(text)) => ctx.copy_text(text),
         Some(Action::EditLast) => {
             if let Some(text) = app.chat.entries.iter().rev().find_map(|e| if let Entry::User(t) = e { Some(t.clone()) } else { None }) {
@@ -2421,7 +2781,7 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
         Some(Action::Retry) => {
             if let Some(text) = app.chat.entries.iter().rev().find_map(|e| if let Entry::User(t) = e { Some(t.clone()) } else { None }) {
                 app.chat.draft = text;
-                send(app, &ctx);
+                send(app, ctx);
             }
         }
         Some(Action::Unqueue(i)) if i < app.chat.queue.len() => {
@@ -2439,9 +2799,9 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
         }
         Some(Action::OpenSettings) => {
             app.chat.settings_open = true;
-            app.chat.refresh_cli(&ctx);
+            app.chat.refresh_cli(ctx);
         }
-        Some(Action::FetchModels) => app.chat.fetch_models(&ctx),
+        Some(Action::FetchModels) => app.chat.fetch_models(ctx),
         Some(Action::CloseSettings) => {
             app.chat.settings_open = false;
             app.chat.key_card = None;
@@ -2474,7 +2834,7 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
         }
         Some(Action::RefreshCli) => {
             app.chat.cli.clear();
-            app.chat.refresh_cli(&ctx);
+            app.chat.refresh_cli(ctx);
         }
         Some(Action::ConnectCli(kind)) => {
             if let Some(preset) = SUBSCRIPTIONS.iter().find(|s| s.kind == kind) {
@@ -2488,13 +2848,13 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
                 }
                 app.chat.connect(provider);
                 if kind == ApiKind::OpenCode {
-                    app.chat.fetch_models(&ctx);
+                    app.chat.fetch_models(ctx);
                 }
                 app.chat.settings_open = false;
                 app.chat.focus_composer = true;
             }
         }
-        Some(Action::ConnectKey(i)) => app.chat.try_key(i, &ctx),
+        Some(Action::ConnectKey(i)) => app.chat.try_key(i, ctx),
         Some(Action::Use(i)) if i < app.chat.agents.providers.len() => {
             app.chat.agents.active = i;
             app.chat.push_provider();
@@ -2537,12 +2897,18 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
             layers.push(l);
         }
     }
-    let hidden = app.chat.hidden.take();
+    let mut hidden = app.chat.hidden.take().unwrap_or_default();
+    let skill_names = std::mem::take(&mut app.chat.picked_skills);
+    for name in &skill_names {
+        if let Some(sk) = app.chat.skills.iter().find(|s| &s.name == name) {
+            hidden.push_str(&format!("\n\n[Skill \"{}\": follow it for this request.]\n{}", sk.name, sk.body));
+        }
+    }
     let mut context = selection_context(app, &layers);
-    if let Some(ds) = design_system(app) {
+    for extra in [design_system(app), skills_catalog(&mut app.chat)].into_iter().flatten() {
         context = Some(match context {
-            Some(c) => format!("{ds}\n\n{c}"),
-            None => ds,
+            Some(c) => format!("{extra}\n\n{c}"),
+            None => extra,
         });
     }
     let attachments = std::mem::take(&mut app.chat.images);
@@ -2550,8 +2916,8 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
     let images: Vec<figcraft_agent::neutral::Image> = attachments.into_iter().map(|a| a.image).collect();
     app.chat.draft.clear();
     app.chat.error = None;
-    if !layers.is_empty() || !image_names.is_empty() {
-        app.chat.entries.push(Entry::Refs { layers, images: image_names });
+    if !layers.is_empty() || !image_names.is_empty() || !skill_names.is_empty() {
+        app.chat.entries.push(Entry::Refs { layers, images: image_names, skills: skill_names });
     }
     app.chat.entries.push(Entry::User(text.clone()));
     app.chat.entries.push(Entry::Assistant(String::new()));
@@ -2560,9 +2926,9 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
     app.chat.begin_turn(&app.session);
     let variants = app.chat.agents.variants.clamp(1, 3);
     let mut model_text = text;
-    if let Some(h) = hidden {
+    if !hidden.trim().is_empty() {
         model_text.push_str("\n\n");
-        model_text.push_str(h);
+        model_text.push_str(hidden.trim());
     }
     if variants > 1 {
         model_text.push_str(&variant_instruction(variants));
@@ -2655,30 +3021,32 @@ fn ask_row(ui: &mut Ui, t: &Tokens, text: &str) -> bool {
 
 /// Whether the @ the person closed is gone from the draft (so a new one opens the list again).
 fn typed_closed_gone(draft: &str, closed: Option<usize>) -> bool {
-    closed.is_some_and(|at| draft.chars().nth(at) != Some('@'))
+    closed.is_some_and(|at| !matches!(draft.chars().nth(at), Some('@' | '/')))
 }
 
-/// The list of layers an @ names; the index clicked.
-fn mention_list(ui: &mut Ui, t: &Tokens, hits: &[MentionHit], pick: usize) -> Option<usize> {
+/// The list an @ or a / opens (icon, name, what it is); the index clicked.
+fn mention_list(ui: &mut Ui, t: &Tokens, rows: &[(icons::Icon, String, String)], pick: usize) -> Option<usize> {
     let mut picked = None;
     egui::Frame::NONE.fill(t.panel).stroke(Stroke::new(1.0, t.border)).corner_radius(CornerRadius::same(6)).inner_margin(Margin::same(3)).show(
         ui,
         |ui| {
             ui.set_width(ui.available_width());
-            for (i, h) in hits.iter().enumerate() {
+            for (i, (icon, name, kind)) in rows.iter().enumerate() {
                 let w = ui.available_width();
                 let (rect, resp) = ui.allocate_exact_size(vec2(w, 22.0), Sense::click());
                 if i == pick || resp.hovered() {
                     ui.painter().rect_filled(rect, CornerRadius::same(4), t.hover);
                 }
-                let icon = egui::Rect::from_center_size(pos2(rect.min.x + 11.0, rect.center().y), vec2(12.0, 12.0));
-                icons::paint(ui.painter(), icon, h.icon, t.icon_secondary);
-                let kind = tr(h.kind);
-                let kind_w = 70.0;
-                let name = widgets::elide_font(ui, &h.layer.name, (w - 24.0 - kind_w).max(30.0), regular(11.0));
-                ui.painter().text(pos2(rect.min.x + 22.0, rect.center().y), egui::Align2::LEFT_CENTER, name, regular(11.0), t.text);
-                ui.painter().text(pos2(rect.max.x - 6.0, rect.center().y), egui::Align2::RIGHT_CENTER, kind, regular(10.0), t.text_tertiary);
-                a11y::list_item(&resp, &format!("{} ({kind})", h.layer.name), i == pick);
+                let icon_rect = egui::Rect::from_center_size(pos2(rect.min.x + 11.0, rect.center().y), vec2(12.0, 12.0));
+                icons::paint(ui.painter(), icon_rect, *icon, t.icon_secondary);
+                let name_w = (w - 24.0) * 0.55;
+                let shown = widgets::elide_font(ui, name, name_w.max(30.0), regular(11.0));
+                let used = ui.painter().layout_no_wrap(shown.clone(), regular(11.0), t.text).size().x;
+                ui.painter().text(pos2(rect.min.x + 22.0, rect.center().y), egui::Align2::LEFT_CENTER, shown, regular(11.0), t.text);
+                let kind_w = (w - 34.0 - used).max(20.0);
+                let kind_shown = widgets::elide_font(ui, kind, kind_w, regular(10.0));
+                ui.painter().text(pos2(rect.max.x - 6.0, rect.center().y), egui::Align2::RIGHT_CENTER, kind_shown, regular(10.0), t.text_tertiary);
+                a11y::list_item(&resp, &format!("{name} ({kind})"), i == pick);
                 if resp.clicked() {
                     picked = Some(i);
                 }
@@ -2686,6 +3054,67 @@ fn mention_list(ui: &mut Ui, t: &Tokens, hits: &[MentionHit], pick: usize) -> Op
         },
     );
     picked
+}
+
+/// The languages "Turn the selection into code" offers (`inspect.code` ids).
+const CODE_LANGUAGES: [(&str, &str); 7] = [
+    ("tailwind", "React + Tailwind"),
+    ("react", "React + CSS"),
+    ("html", "HTML + CSS"),
+    ("vue", "Vue"),
+    ("swiftui", "SwiftUI"),
+    ("compose", "Jetpack Compose"),
+    ("flutter", "Flutter"),
+];
+
+/// Ask the agent for the selected layer as code: the request carries the code FigCraft generates
+/// for it, to improve rather than write from nothing.
+fn to_code(app: &mut FigApp, ctx: &egui::Context, lang: &str, label: &str) {
+    let target = app
+        .chat
+        .selection
+        .iter()
+        .map(|(l, _)| l)
+        .find(|l| !app.chat.excluded.contains(&l.id))
+        .or(app.chat.mentioned.first().map(|(l, _)| l))
+        .cloned();
+    let Some(layer) = target else {
+        app.chat.error = Some(tr("Select a frame or component to turn into code.").to_string());
+        return;
+    };
+    let code = match app.session.execute("inspect.code", &json!({"id": layer.id, "language": lang})) {
+        Ok(v) => v.get("code").and_then(Value::as_str).unwrap_or("").to_string(),
+        Err(e) => {
+            app.chat.error = Some(trf("Can't generate code for {name}: {error}", &[("name", &layer.name), ("error", &e)]));
+            return;
+        }
+    };
+    let mut hidden = format!(
+        "[FigCraft's code generator made this {label} code for \"{}\" (id {}). Improve it into production-quality code; do not change the canvas.]\n```{lang}\n{}\n```",
+        layer.name,
+        layer.id,
+        figcraft_agent::neutral::clip(&code, 40_000)
+    );
+    if let Some(sk) = app.chat.skills.iter().find(|s| s.name == "Design to code") {
+        hidden.push_str(&format!("\n\n[Skill \"{}\": follow it for this request.]\n{}", sk.name, sk.body));
+    }
+    app.chat.draft = trf("Turn \"{name}\" into {language} code", &[("name", &layer.name), ("language", &label)]);
+    app.chat.hidden = Some(hidden);
+    send(app, ctx);
+}
+
+/// The skills the model can load, told once per conversation and again when they changed.
+fn skills_catalog(chat: &mut Chat) -> Option<String> {
+    use std::hash::{Hash, Hasher};
+    let text = figcraft_agent::skills::catalog(&chat.skills)?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    let hash = h.finish();
+    if chat.catalog_sent == Some(hash) {
+        return None;
+    }
+    chat.catalog_sent = Some(hash);
+    Some(text)
 }
 
 /// "12 s · 3.4k tokens": the line under an answer.
@@ -2762,14 +3191,14 @@ shadows with effectStyle, existing components with instance.create. Add a raw va
     Some(text)
 }
 
-/// The @ being typed before the cursor at char `cursor`: where it is and what follows it.
-pub(crate) fn mention_query(text: &str, cursor: usize) -> Option<(usize, String)> {
+/// The `trigger` (@ or /) being typed before the cursor at char `cursor`, at the start of a word.
+pub(crate) fn token_query(text: &str, cursor: usize, trigger: char) -> Option<(usize, String)> {
     let chars: Vec<char> = text.chars().collect();
     let cursor = cursor.min(chars.len());
     let mut i = cursor;
     while i > 0 {
         let c = chars[i - 1];
-        if c == '@' {
+        if c == trigger {
             let at = i - 1;
             if at == 0 || chars[at - 1].is_whitespace() {
                 return Some((at, chars[i..cursor].iter().collect()));
