@@ -43,6 +43,8 @@ pub(crate) mod slot_tests;
 #[cfg(test)]
 mod tests;
 mod text;
+#[cfg(test)]
+mod text_position_tests;
 mod variables;
 
 use std::collections::{BTreeMap, BTreeSet};
