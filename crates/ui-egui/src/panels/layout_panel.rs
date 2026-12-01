@@ -25,6 +25,12 @@ fn parent_of(doc: &Document, id: NodeId) -> Option<&Node> {
     doc.node(id).and_then(|n| n.parent).and_then(|p| doc.node(p))
 }
 
+/// A sizing mode's name, in the panel and on the canvas's size label. "Fill" here is the sizing
+/// (fill the container), not the paint.
+pub(crate) fn sizing_name(s: Sizing) -> &'static str {
+    if s == Sizing::Fill { tr("Fill|sizing") } else { tr(s.label()) }
+}
+
 /// Show selection sizing and layout controls; offer Add only when every selected container has
 /// no auto layout and the selection is editable outside an instance.
 pub fn layout_section(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, sel: &[NodeId]) {
@@ -196,8 +202,7 @@ fn dimensions(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], has
             let cur = common(doc, sel, |n| if horizontal { n.child_layout.sizing_h } else { n.child_layout.sizing_v });
             let any_limit =
                 sel.iter().filter_map(|i| doc.node(*i)).any(|n| limit(n, horizontal, true).is_some() || limit(n, horizontal, false).is_some());
-            // "Fill" here is the sizing (fill the container), not the paint.
-            let label = cur.map(|s| if s == Sizing::Fill { tr("Fill|sizing") } else { tr(s.label()) }).unwrap_or(tr("Mixed"));
+            let label = cur.map(sizing_name).unwrap_or(tr("Mixed"));
             let icon = match cur {
                 Some(Sizing::Hug) => Icon::Hug,
                 Some(Sizing::Fill) => Icon::FillContainer,
