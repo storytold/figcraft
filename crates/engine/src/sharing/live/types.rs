@@ -453,6 +453,11 @@ pub trait LiveLink: Send {
     fn automation_join_allowed(&self, _link: &str, _allowed_servers: &[String]) -> bool {
         false
     }
+    /// Whether the server address `server` (its key, if any, aside) is in the automation
+    /// allowlist, for publishing a file to it. The same parsing as joins: never a string prefix.
+    fn automation_server_allowed(&self, _server: &str, _allowed_servers: &[String]) -> bool {
+        false
+    }
     /// Start hosting session `session` for `opts.doc`.
     fn host(&mut self, session: SessionId, opts: HostOptions) -> std::result::Result<SessionInfo, String>;
     /// Start joining the session behind an invite link, as session `session`. Errors are for

@@ -326,8 +326,9 @@ They apply to the headless session only, and that is why `--attach` refuses them
 is confined by the app it attaches to, from the flags that app was started with. With `--attach`,
 `--timeout SECONDS` (1–600, default 60) is how long the app may take over each request. The headless
 session can join a shared file on an explicitly allowed server with `--automation-allow-server
-wss://host/`; the file must already have been published and the agent needs its edit link. That
-flag only permits `collab.join` to the named server. Other network commands remain disabled; without
+wss://host/` (the agent needs the file's edit link), and publish or share its open file there
+(`collab.publish`, `collab.share`; the server key, if one is needed, goes in the publish address, not
+the flag). That flag only permits those commands, to the named server. Other network commands remain disabled; without
 the flag, all network commands remain disabled as well. See [Confining file access](mcp.md#confining-file-access).
 The one-shot `run` has no network link.
 

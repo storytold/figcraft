@@ -247,7 +247,10 @@ impl Server {
         if r.allowed_servers().is_empty() {
             files
         } else {
-            format!("{files} Collaboration: may join only links on {}; other network requests are refused.", j["allowedServers"])
+            format!(
+                "{files} Collaboration: may only join links on {} and publish or share files there; other network requests are refused.",
+                j["allowedServers"]
+            )
         }
     }
 

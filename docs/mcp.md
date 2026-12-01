@@ -123,8 +123,8 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   (`\Device\…`, `\??\…`, `\GLOBAL??\…`) is refused as a device path, and so is a name that ends in a period or a space, in a
   path or as a link's target, since Windows trims it where it looks a name up.
 - **The network:** confined calls cannot reach a FigCraft or plugin server, except for headless
-  MCP's `collab.join` to a server explicitly allowed with `--automation-allow-server` (below).
-  Hosting, publishing and sharing a file (`collab.host`, `collab.publish`, `collab.share` …), team
+  MCP's `collab.join`, `collab.publish` and `collab.share` to a server explicitly allowed with
+  `--automation-allow-server` (below). Hosting a file (`collab.host`, `collab.share {via: "local"}`), team
   libraries on a server (`library.check` refuses, and `library.updates` / `library.list` report the
   refusal for each instead of the last version fetched) and plugin directories remain refused with
   `automation roots are set: commands don't reach the network …`. The app started with the flags
@@ -132,16 +132,21 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   share (a UNC path such as `\\server\share\…`, or a mounted network drive) is still a root, so
   reading and writing inside it reaches that file server, and saving there sends the document to
   it. Give only roots you would let the agent's files go to.
-- **Joining one approved server (headless only):** add one or more
+- **Joining and publishing on one approved server (headless only):** add one or more
   `--automation-allow-server wss://figcraft.example.com/` flags. Each URL must be a `ws://` or
-  `wss://` server address with no query or key. A join link is accepted only when its parsed
-  scheme, host and port match an allowed server and its path is within that server's path prefix.
-  The only newly permitted network operation is `collab.join` to such a server. Hosting, publishing
-  a new file, team libraries and plugin directories remain blocked; the server's administrative
-  key is not needed or accepted in the allowlist. Without this flag the network remains blocked,
-  as before.
+  `wss://` server address with no query or key. A join link, or the server address of
+  `collab.publish {server}` and `collab.share {via: "online", server?}`, is accepted only when its
+  parsed scheme, host and port match an allowed server and its path is within that server's path
+  prefix. These are the only newly permitted network operations. A server that takes files only
+  with its key gets it in the publish address (`wss://figcraft.example.com/?key=…`) or in `key`,
+  never in the allowlist. Hosting on this computer or the local network, team libraries and plugin
+  directories remain blocked. Without this flag the network remains blocked, as before.
 
-  This lets an agent join a file that was published once from the desktop app. Give headless MCP
+  A confined session publishes the document it has open, which it can only have opened from inside
+  its read roots: `open_file`, then `collab.publish {server: "wss://figcraft.example.com/?key=…"}`,
+  and `collab.peers` has the new file's edit and view links once the upload is done.
+
+  It also lets an agent join a file that was published once from the desktop app. Give headless MCP
   the file's **edit link**, then call `collab.join` with it. The server-hosted document is the shared
   source of truth: the agent's edits sync to the server and other clients in the live session, and
   the server keeps confirmed edits after everyone disconnects. A later headless MCP process can
