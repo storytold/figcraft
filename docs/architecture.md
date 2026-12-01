@@ -50,7 +50,7 @@ undo with one step per gesture.
 
 ## Commands: one path for every surface
 
-Every user-visible behaviour is a command in `crates/engine/src/cmd/*` (655 ids; the 10 motion commands in `crates/engine/src/cmd/animation.rs` bring the engine from 645 to 655)
+Every user-visible behaviour is a command in `crates/engine/src/cmd/*` (697 ids; the 10 motion commands in `crates/engine/src/cmd/animation.rs` bring the engine from 687 to 697)
 with an id, label, parameter docs and undo flag. The menus (generated from the catalog), keyboard
 shortcuts, Actions palette, CLI (`figcraft-cli run`), JSON control channel (`--control <port>`) and
 MCP server all dispatch the same ids, so agents can do anything a person can; WebAssembly plugins call them too, within their manifest's permissions. Commands never open

@@ -304,6 +304,10 @@ fn motion_timeline(s: &mut Session, p: &Value) -> Result<Value> {
         Some(page) => page,
         None => s.page()?,
     };
+    // Settings belong to a page: an entry under any other id would sit in the file until `repair`.
+    if !s.doc()?.node(page).is_some_and(|n| n.is_page()) {
+        return Err(bad("motion.timeline", format!("{} is not a page", page.0)));
+    }
     let mut settings = s.doc()?.timelines.get(&page).copied().unwrap_or_default();
     if let Some(d) = num(p, "duration") {
         settings.duration_ms = d.max(0.0) as u32;
@@ -338,5 +342,13 @@ mod tests {
         assert!(s.doc().expect("doc").timelines.contains_key(&page));
         s.execute("motion.timeline", &json!({"duration": 2000, "fps": 60, "loop": false})).expect("reset");
         assert!(!s.doc().expect("doc").timelines.contains_key(&page), "a page at its defaults stays out of the file");
+    }
+
+    #[test]
+    fn a_timeline_is_only_set_on_a_page() {
+        let mut s = Session::new();
+        let layer = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).expect("rect")["id"].clone();
+        assert!(s.execute("motion.timeline", &json!({"page": layer, "duration": 5000})).is_err());
+        assert!(s.doc().expect("doc").timelines.is_empty());
     }
 }
