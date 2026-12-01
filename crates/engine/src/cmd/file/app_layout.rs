@@ -1,0 +1,110 @@
+//! `file.exportLayers {layout}` (#1689): layers exported as PNGs in the folders an app project
+//! reads images from, so they drop into a Flutter, iOS or Android project as they are.
+//!
+//! - Flutter: resolution-aware assets, the 1x file at `name.png` and the others in `2.0x/` and
+//!   `3.0x/` folders beside it (Flutter docs, "Adding assets and images").
+//! - iOS: an asset catalog image set, `name.imageset/` with `name.png`, `name@2x.png`,
+//!   `name@3x.png` and the `Contents.json` that lists them (Apple's Asset Catalog Format Reference).
+//! - Android: one `drawable-<density>/name.png` per density, mdpi (1x), hdpi (1.5x), xhdpi (2x),
+//!   xxhdpi (3x) and xxxhdpi (4x) (Android docs, "Support different pixel densities").
+//!
+//! Names are lower snake case (`Home Icon` → `home_icon`): Android resource names allow only
+//! `a-z`, `0-9` and `_` and start with a letter, and Flutter's style asks for the same.
+
+use std::collections::BTreeSet;
+
+use figcraft_doc::{Document, ExportFormat, ExportSetting, ExportSize, NodeId};
+use serde_json::{Value, json};
+
+use super::export::ExportJob;
+use crate::params::string;
+use crate::{Result, bad};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum AppLayout {
+    Flutter,
+    Ios,
+    Android,
+}
+
+/// `layout`: `flat` (or none) for the layers' own export settings, else an app layout.
+pub(super) fn layout_param(cmd: &str, p: &Value) -> Result<Option<AppLayout>> {
+    match string(p, "layout").as_deref() {
+        None | Some("flat") => Ok(None),
+        Some("flutter") => Ok(Some(AppLayout::Flutter)),
+        Some("ios") => Ok(Some(AppLayout::Ios)),
+        Some("android") => Ok(Some(AppLayout::Android)),
+        Some(o) => Err(bad(cmd, format!("layout: flat, flutter, ios or android, not {o:?}"))),
+    }
+}
+
+impl AppLayout {
+    /// Each scale with the file it writes, for asset `name` (folders kept for Flutter only).
+    fn files(self, name: &str) -> Vec<(f64, String)> {
+        match self {
+            Self::Flutter => {
+                let (dir, file) = name.rsplit_once('/').map_or((String::new(), name), |(d, f)| (format!("{d}/"), f));
+                [1.0, 2.0, 3.0].map(|k| (k, if k == 1.0 { format!("{name}.png") } else { format!("{dir}{k:.1}x/{file}.png") })).to_vec()
+            }
+            Self::Ios => [(1.0, ""), (2.0, "@2x"), (3.0, "@3x")].map(|(k, at)| (k, format!("{name}.imageset/{name}{at}.png"))).to_vec(),
+            Self::Android => [("mdpi", 1.0), ("hdpi", 1.5), ("xhdpi", 2.0), ("xxhdpi", 3.0), ("xxxhdpi", 4.0)]
+                .map(|(d, k)| (k, format!("drawable-{d}/{name}.png")))
+                .to_vec(),
+        }
+    }
+}
+
+/// A layer name as an asset name: lower snake case ASCII, words split at spaces, punctuation and
+/// lower-to-upper case changes; with `folders`, each `/` keeps its folder, else joins with `_`.
+/// Never empty, and it starts with a letter.
+pub(super) fn asset_name(layer: &str, folders: bool) -> String {
+    let word = |seg: &str| {
+        let mut out = String::new();
+        let mut prev_lower = false;
+        for c in seg.chars() {
+            if c.is_ascii_alphanumeric() {
+                if c.is_ascii_uppercase() && prev_lower {
+                    out.push('_');
+                }
+                out.push(c.to_ascii_lowercase());
+                prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+            } else {
+                if !out.is_empty() && !out.ends_with('_') {
+                    out.push('_');
+                }
+                prev_lower = false;
+            }
+        }
+        out.trim_end_matches('_').to_string()
+    };
+    let parts: Vec<String> = layer.split('/').map(word).filter(|s| !s.is_empty()).take(32).collect();
+    let name = parts.join(if folders { "/" } else { "_" });
+    if name.starts_with(|c: char| c.is_ascii_lowercase()) { name } else { format!("image_{name}").trim_end_matches('_').to_string() }
+}
+
+/// The PNGs exporting `ids` in `layout` makes (one per scale, under `limit` files), and the extra
+/// files it needs: each iOS image set's `Contents.json`. Repeated names get `_2`, `_3`….
+pub(super) fn layout_jobs(doc: &Document, ids: &[NodeId], layout: AppLayout, limit: usize) -> (Vec<ExportJob>, Vec<(String, Vec<u8>)>) {
+    let mut used = BTreeSet::new();
+    let (mut jobs, mut extra) = (Vec::new(), Vec::new());
+    for &id in ids {
+        let Some(n) = doc.node(id) else { continue };
+        let base = asset_name(&n.name, layout == AppLayout::Flutter);
+        let Some(name) = (1..).map(|k| if k == 1 { base.clone() } else { format!("{base}_{k}") }).find(|f| used.insert(f.clone())) else { continue };
+        let files = layout.files(&name);
+        if jobs.len() + files.len() > limit {
+            break;
+        }
+        if layout == AppLayout::Ios {
+            let images: Vec<Value> =
+                files.iter().map(|(k, f)| json!({"filename": f.rsplit('/').next(), "idiom": "universal", "scale": format!("{k}x")})).collect();
+            let contents = json!({"images": images, "info": {"author": "figcraft", "version": 1}});
+            extra.push((format!("{name}.imageset/Contents.json"), serde_json::to_vec_pretty(&contents).unwrap_or_default()));
+        }
+        for (k, file) in files {
+            let setting = ExportSetting { size: ExportSize::Scale { value: k }, format: ExportFormat::Png, ..Default::default() };
+            jobs.push(ExportJob { id, setting, file });
+        }
+    }
+    (jobs, extra)
+}
