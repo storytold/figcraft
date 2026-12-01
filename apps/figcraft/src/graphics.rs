@@ -158,28 +158,47 @@ impl Plan {
             WgpuSetup::CreateNew(create) => create.instance_descriptor.backends,
             WgpuSetup::Existing(_) => Backends::all(),
         };
-        let requested = Backends::from_env();
-        let mut attempts = attempts(requested, cfg!(windows), cfg!(target_os = "macos"), defaults);
-        let current = current(std::env::var(ATTEMPT_ENV).ok().as_deref(), attempts.len());
-        let unchosen = cfg!(windows) && requested.is_none();
-        let after_warp = std::env::var_os(WARP_ENV).is_some();
+        let attempt = std::env::var(ATTEMPT_ENV).ok();
+        let plan = Self::new(
+            Backends::from_env(),
+            cfg!(windows),
+            cfg!(target_os = "macos"),
+            defaults,
+            attempt.as_deref(),
+            std::env::var_os(WARP_ENV).is_some(),
+        );
+        if let Some(attempt) = plan.attempt() {
+            apply(options, attempt);
+        }
+        plan
+    }
+
+    /// The [`attempts`] for `requested`, `windows`, `macos` and `defaults` (as there), which one
+    /// [`ATTEMPT_ENV`] (`attempt`) names, and whether this start follows a window on WARP
+    /// (`after_warp`, [`WARP_ENV`]): OpenGL is then offered beside Direct3D 12 at first.
+    pub fn new(requested: Option<Backends>, windows: bool, macos: bool, defaults: Backends, attempt: Option<&str>, after_warp: bool) -> Self {
+        let mut attempts = attempts(requested, windows, macos, defaults);
+        let current = current(attempt, attempts.len());
+        let unchosen = windows && requested.is_none();
         if unchosen
             && after_warp
             && let Some(first) = attempts.first_mut()
         {
             first.backends |= Backends::GL;
         }
-        if let Some(attempt) = attempts.get(current) {
-            apply(options, *attempt);
-        }
         Self { attempts, current, leaves_warp: unchosen && !after_warp && current == 0, on_warp: Cell::new(false) }
     }
 
+    /// This start's attempt.
+    pub fn attempt(&self) -> Option<Attempt> {
+        self.attempts.get(self.current).copied()
+    }
+
     /// The window opened on `adapter`: which GPU draws is the first question in every report.
-    /// Whether the app starts again with OpenGL offered beside Direct3D 12, because Direct3D 12
-    /// drew on WARP (see the module docs): the window's creation then ends, and [`Self::finish`]
-    /// starts the app again.
-    pub fn opened(&self, adapter: &wgpu::AdapterInfo) -> bool {
+    /// An error when the app starts again with OpenGL offered beside Direct3D 12, because
+    /// Direct3D 12 drew on WARP (see the module docs): the window's creation then ends, and
+    /// [`Self::finish`] starts the app again.
+    pub fn opened(&self, adapter: &wgpu::AdapterInfo) -> Result<(), &'static str> {
         let text =
             format!("graphics: drawing with {:?} on {} ({:?}, driver {})", adapter.backend, adapter.name.trim(), adapter.device_type, adapter.driver);
         if self.current == 0 {
@@ -189,7 +208,7 @@ impl Plan {
         }
         let on_warp = self.leaves_warp && adapter.backend == wgpu::Backend::Dx12 && adapter.device_type == wgpu::DeviceType::Cpu;
         self.on_warp.set(on_warp);
-        on_warp
+        if on_warp { Err("Direct3D 12 drew on the processor (WARP): starting again with OpenGL offered") } else { Ok(()) }
     }
 
     /// After the window's run (`result`, after `frames` frames): start again with OpenGL offered
@@ -197,6 +216,18 @@ impl Plan {
     /// window was starting up; otherwise say why it failed ([`crate::startup::failed`], `quiet` as
     /// there).
     pub fn finish(&self, result: eframe::Result, frames: u64, quiet: bool) -> eframe::Result {
+        self.finish_with(result, frames, quiet, restart)
+    }
+
+    /// [`Self::finish`], starting the app again with `restart` (the attempt, and whether after a
+    /// window on WARP).
+    pub fn finish_with(
+        &self,
+        result: eframe::Result,
+        frames: u64,
+        quiet: bool,
+        mut restart: impl FnMut(usize, bool) -> std::io::Result<()>,
+    ) -> eframe::Result {
         let Err(error) = &result else { return result };
         if self.on_warp.get() {
             log::warn!("graphics: Direct3D 12 has no GPU here, only WARP; starting again with OpenGL beside it");
@@ -219,17 +250,23 @@ impl Plan {
     }
 }
 
-/// Start the app again with the same arguments as attempt `attempt`, and after a window on WARP
-/// (`warp`) with [`WARP_ENV`]. On Unix the new app replaces this process (an AppImage keeps its
-/// files mounted), and this returns only on failure; elsewhere it starts beside this one, which then
-/// exits.
-fn restart(attempt: usize, warp: bool) -> std::io::Result<()> {
-    log::logger().flush();
+/// The app with the same arguments as attempt `attempt`, and after a window on WARP (`warp`) with
+/// [`WARP_ENV`].
+pub fn restart_command(attempt: usize, warp: bool) -> std::io::Result<std::process::Command> {
     let mut command = std::process::Command::new(std::env::current_exe()?);
     command.args(std::env::args_os().skip(1)).env(ATTEMPT_ENV, attempt.to_string());
     if warp {
         command.env(WARP_ENV, "1");
     }
+    Ok(command)
+}
+
+/// Start [`restart_command`]. On Unix the new app replaces this process (an AppImage keeps its
+/// files mounted), and this returns only on failure; elsewhere it starts beside this one, which then
+/// exits.
+fn restart(attempt: usize, warp: bool) -> std::io::Result<()> {
+    log::logger().flush();
+    let mut command = restart_command(attempt, warp)?;
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
