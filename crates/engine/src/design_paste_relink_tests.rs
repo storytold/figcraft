@@ -159,6 +159,71 @@ fn the_same_library_key_links_whatever_the_guids() {
     assert!(!s.doc().unwrap().node(face).unwrap().visible, "an edit to the main reaches the instance");
 }
 
+/// A paste from file `file` of an instance of library main `btn` whose layers are `layers` (name,
+/// kind), in that order: the main there is another version of the one pasted first.
+fn versioned(s: &mut Session, file: &str, layers: &[(&str, &'static str)]) -> NodeId {
+    let mut v = vec![
+        node(0, None, "DOCUMENT", "Document", vec![]),
+        node(1, Some((0, "!")), "CANVAS", "Page", vec![]),
+        node(2, Some((0, "~")), "CANVAS", "Internal", vec![("internalOnly", Kv::Bool(true))]),
+        node(30, Some((1, "!")), "INSTANCE", "Copy", vec![("size", xy(40.0, 20.0)), ("symbolData", o(vec![("symbolID", g(70))]))]),
+        node(70, Some((2, "!")), "SYMBOL", "Button", vec![("size", xy(40.0, 20.0)), ("key", Kv::Str("btn".into()))]),
+    ];
+    for (i, (name, kind)) in layers.iter().enumerate() {
+        let at = ["!", "\"", "#"][i];
+        v.push(node(71 + i as u64, Some((70, at)), kind, name, vec![("size", xy(10.0, 10.0))]));
+    }
+    ids(&paste(s, html(v, file)))[0]
+}
+
+/// Each layer of instance `copy` by name, with the name of the main layer it mirrors (`None` when
+/// that layer is not in the document).
+fn mirrored(s: &Session, copy: NodeId, main: NodeId) -> Vec<(String, Option<String>)> {
+    let doc = s.doc().unwrap();
+    doc.node(copy)
+        .unwrap()
+        .children
+        .iter()
+        .map(|c| {
+            let n = doc.node(*c).unwrap();
+            let src = n.source.and_then(|id| doc.node(id)).filter(|m| doc.is_ancestor(main, m.id));
+            (n.name.clone(), src.map(|m| m.name.clone()))
+        })
+        .collect()
+}
+
+#[test]
+fn layers_of_another_version_of_a_library_main_link_by_name() {
+    let two = [("Icon", "FRAME"), ("Label", "FRAME")];
+    let mut first = vec![
+        node(0, None, "DOCUMENT", "Document", vec![]),
+        node(1, Some((0, "!")), "CANVAS", "Page", vec![]),
+        node(20, Some((1, "!")), "SYMBOL", "Button", vec![("size", xy(40.0, 20.0)), ("key", Kv::Str("btn".into()))]),
+    ];
+    for (i, (name, kind)) in two.iter().enumerate() {
+        first.push(node(21 + i as u64, Some((20, ["!", "\""][i])), kind, name, vec![("size", xy(10.0, 10.0))]));
+    }
+    let mut s = Session::new();
+    let main = ids(&paste(&mut s, html(first, "F1")))[0];
+    // The same layers in the other order: each still mirrors its namesake, not the one in its place.
+    let swapped = versioned(&mut s, "F2", &[("Label", "FRAME"), ("Icon", "FRAME")]);
+    assert_eq!(instance_main(&s, swapped), main);
+    for (name, src) in mirrored(&s, swapped, main) {
+        assert_eq!(src.as_deref(), Some(name.as_str()), "{name}");
+    }
+    // A layer the main here doesn't have: the others still link; none points outside the main.
+    let more = versioned(&mut s, "F3", &[("Icon", "FRAME"), ("Label", "FRAME"), ("Badge", "FRAME")]);
+    assert_eq!(instance_main(&s, more), main);
+    let layers = mirrored(&s, more, main);
+    assert!(layers.iter().all(|(name, src)| src.as_deref() == Some(name.as_str())), "{layers:?}");
+    assert!(layers.iter().any(|(name, _)| name == "Label"), "{layers:?}");
+    let doc = s.doc().unwrap();
+    let label = doc.node(more).unwrap().children.iter().copied().find(|c| doc.node(*c).is_some_and(|n| n.name == "Label")).unwrap();
+    let source = doc.node(label).unwrap().source.unwrap();
+    s.execute("node.set", &json!({"ids": [source], "props": {"visible": false}})).unwrap();
+    assert!(!s.doc().unwrap().node(label).unwrap().visible, "an edit to the main reaches the instance");
+}
+
 #[test]
 fn an_instance_whose_main_never_arrives_stays_as_today() {
     let mut s = Session::new();

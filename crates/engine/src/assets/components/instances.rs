@@ -288,7 +288,7 @@ pub(crate) fn copy_group(from: &Node, to: &mut Node, g: &str) {
 /// Layer name paths below `root` ("Frame/Label", with `#n` for same-named siblings). With
 /// `src_names` (an instance's layers), layers are named after the main layer they mirror (renames
 /// don't break matching), and the content of slots holding the instance's own is left out.
-pub(super) fn path_map(doc: &Document, root: NodeId, src_names: bool) -> BTreeMap<NodeId, String> {
+pub(crate) fn path_map(doc: &Document, root: NodeId, src_names: bool) -> BTreeMap<NodeId, String> {
     let mut out = BTreeMap::new();
     let mut stack = vec![(root, String::new())];
     while let Some((id, prefix)) = stack.pop() {

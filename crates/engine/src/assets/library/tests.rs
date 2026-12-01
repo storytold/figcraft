@@ -731,9 +731,10 @@ fn a_main_matched_by_library_key_maps_layers_by_guid_only_within_one_file() {
     let (remote, mine, my_face, theirs, their_face) = relink("F2", "1:19", false);
     assert_eq!(remote.get(&theirs), Some(&mine), "the library key still links the main");
     assert_eq!(remote.get(&their_face), Some(&my_face), "another file: the layer in the same place, not the guid's");
-    let (remote, mine, _, theirs, their_face) = relink("F2", "1:19", true);
+    let (remote, mine, my_face, theirs, their_face) = relink("F2", "1:19", true);
     assert_eq!(remote.get(&theirs), Some(&mine), "a main of another shape still links");
-    assert_eq!(remote.get(&their_face), None, "its layers are left to the instance sync's name paths");
+    assert_eq!(remote.get(&their_face), Some(&my_face), "and so does the layer both have");
+    assert_eq!(remote.len(), 2, "the layer only theirs has pairs with nothing");
     let (remote, mine, _, theirs, their_face) = relink("F1", "1:19", false);
     assert_eq!(remote.get(&theirs), Some(&mine));
     assert_eq!(remote.get(&their_face), Some(&mine), "the same file: the guid is the layer");
