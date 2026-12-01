@@ -122,9 +122,16 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "edit.duplicate",
             "Duplicate",
-            "{ids?, dx?, dy? (page offset; default: the offset of the last duplicate when ids are its copies, still selected; else top-level frames to the right with a 100 gap, everything else in place), map? (true: also return `map`, each original layer's id, descendants included, → its copy's id)}  a main component's copy is an instance of it (a variant stays a new variant in its set)",
+            "{ids?, dx?, dy? (page offset; default: the offset of the last duplicate when ids are its copies, still selected; else top-level frames to the right with a 100 gap, everything else in place), map? (true: also return `map`, each original layer's id, descendants included, → its copy's id), mains? (\"copies\" default | \"instances\": main components and component sets inside the copied layers become instances of the originals, a set's of its default variant, and copied instances of them stay linked to the originals)}  a main component's copy is an instance of it (a variant stays a new variant in its set)",
             true,
             duplicate
+        ),
+        spec!(
+            "edit.duplicateAsInstances",
+            "Duplicate as instances",
+            "{ids?, dx?, dy?, map?}  edit.duplicate with mains: \"instances\"",
+            true,
+            |s, p| duplicate_as("edit.duplicateAsInstances", s, p, true)
         ),
         spec!(
             "edit.copy",
@@ -143,7 +150,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "edit.paste",
             "Paste",
-            "{parent?, x?, y? (page coordinates of the pasted top-left; give both or neither, one alone is refused)}  in vector edit mode (and no parent): the copied vectors' segments and the outlines of shapes, booleans and lines join the edited vector's network (at x/y when given, else in place), their points selected, as one undo step; layers with no outline (text, images, instances, frames, groups) are skipped and named in `skipped` (present only when some were), and when none has an outline the paste is refused (Disabled), as it is past 500,000 segments in one vector. Returns {ids: [] (always empty: no layer is created), edited (the vector's id), vertices (points added), skipped?}, unlike a paste outside edit mode, which returns the new layers' `ids`; a copied main component pastes as an instance of it within its file (cut ones, and pastes into other files, keep the component)",
+            "{parent?, x?, y? (page coordinates of the pasted top-left; give both or neither, one alone is refused), mains? (\"copies\" default | \"instances\": as edit.duplicate, for layers copied in this file whose mains still exist)}  in vector edit mode (and no parent): the copied vectors' segments and the outlines of shapes, booleans and lines join the edited vector's network (at x/y when given, else in place), their points selected, as one undo step; layers with no outline (text, images, instances, frames, groups) are skipped and named in `skipped` (present only when some were), and when none has an outline the paste is refused (Disabled), as it is past 500,000 segments in one vector. Returns {ids: [] (always empty: no layer is created), edited (the vector's id), vertices (points added), skipped?}, unlike a paste outside edit mode, which returns the new layers' `ids`; a copied main component pastes as an instance of it within its file (cut ones, and pastes into other files, keep the component)",
             true,
             paste
         ),
@@ -771,8 +778,24 @@ fn turn_centre(doc: &Document, ids: &[NodeId]) -> Option<Point> {
     Some(Point::new(q.iter().map(|c| c.x).sum::<f64>() / 4.0, q.iter().map(|c| c.y).sum::<f64>() / 4.0))
 }
 
+/// `mains: "instances"` (#2186): main components copied among the layers become instances of the
+/// originals; `"copies"` (the default) keeps them new mains.
+pub(super) fn mains_as_instances(cmd: &str, p: &Value) -> Result<bool> {
+    match string(p, "mains").as_deref() {
+        None | Some("copies") => Ok(false),
+        Some("instances") => Ok(true),
+        Some(o) => Err(bad(cmd, format!("`mains` is \"copies\" or \"instances\", not {o:?}"))),
+    }
+}
+
 fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
-    let ids = req_targets("edit.duplicate", s, p)?;
+    let as_instances = mains_as_instances("edit.duplicate", p)?;
+    duplicate_as("edit.duplicate", s, p, as_instances)
+}
+
+/// Duplicate for `cmd`; with `as_instances`, copied mains become instances of the originals.
+fn duplicate_as(cmd: &str, s: &mut Session, p: &Value, as_instances: bool) -> Result<Value> {
+    let ids = req_targets(cmd, s, p)?;
     let rename = s.prefs.rename_duplicates;
     let explicit = num(p, "dx").is_some() || num(p, "dy").is_some();
     let ds = s.ds()?;
@@ -783,7 +806,7 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let mut out = Vec::new();
     for i in ids.iter().copied() {
         let n = doc.get(i)?;
-        let parent = n.parent.ok_or_else(|| bad("edit.duplicate", "pages are duplicated with page.duplicate"))?;
+        let parent = n.parent.ok_or_else(|| bad(cmd, "pages are duplicated with page.duplicate"))?;
         let top_frame = doc.node(parent).is_some_and(Node::is_page) && n.kind.is_frame_like();
         let idx = doc.index_in_parent(i).map(|x| x + 1);
         let w = n.width;
@@ -817,9 +840,16 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
             super::arrange::rotate_world(doc, nid, c, st.angle)?;
         }
     }
-    crate::library::count_inserted(doc, &out);
     // Board connectors copied with what they join join the copies.
-    let map = crate::board::copy_map(doc, &ids, &out);
+    let mut map = crate::board::copy_map(doc, &ids, &out);
+    if as_instances {
+        for (copy, instance) in crate::components::mains_to_instances(doc, &map)? {
+            out.iter_mut().filter(|c| **c == copy).for_each(|c| *c = instance);
+            map.values_mut().filter(|c| **c == copy).for_each(|c| *c = instance);
+        }
+        map.retain(|_, c| doc.contains(*c));
+    }
+    crate::library::count_inserted(doc, &out);
     crate::board::rejoin(doc, &crate::board::copied_items(doc, &map), &map, false);
     s.set_selection(out.clone());
     s.ds_mut()?.last_duplicate = Some(Duplicated { sources: ids, copies: out.clone() });
