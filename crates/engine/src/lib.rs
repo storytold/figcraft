@@ -63,6 +63,7 @@ pub use content::synthetic;
 pub use content::synthetic_ds;
 pub use content::templates;
 pub use content::textfit;
+pub use design::contrast;
 pub use dev::annotations;
 pub use dev::asset_handoff;
 pub use dev::code_connect;
@@ -190,6 +191,8 @@ mod agent_presence_tests;
 mod al_behaviour_tests;
 #[cfg(test)]
 mod al_content_align_tests;
+#[cfg(test)]
+mod al_direction_tests;
 #[cfg(test)]
 mod al_drag_tests;
 #[cfg(test)]
