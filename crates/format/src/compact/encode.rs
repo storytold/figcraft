@@ -35,6 +35,12 @@ impl<'a> CompactDocument<'a> {
         enforce_reload_budget(doc, &mut mirrors, &mut vectors, &mut vector_refs);
         Self { doc, mirrors, vectors, vector_refs }
     }
+
+    /// Whether this serialization emits any compact-only structures (mirrored deltas or hoisted
+    /// `"vectors"` entries). When `false`, the emitted JSON is byte-compatible with legacy readers.
+    pub(crate) fn is_compact(&self) -> bool {
+        !self.mirrors.is_empty() || !self.vectors.is_empty()
+    }
 }
 
 /// Identifies every node whose `source` pointer chain reaches a live non-cyclic root.

@@ -63,6 +63,7 @@ struct CompactDocWire {
     kind: FileKind,
     pages: Vec<NodeId>,
     nodes: BTreeMap<NodeId, CompactNodeEntry>,
+    nodes_parsed_bytes: usize,
     vectors_raw: Option<Value>,
     next_id: NodeId,
     styles: Vec<Style>,
@@ -134,7 +135,7 @@ struct DocParseState {
     name: Option<String>,
     kind: Option<FileKind>,
     pages: Option<Vec<NodeId>>,
-    nodes: Option<BTreeMap<NodeId, CompactNodeEntry>>,
+    nodes: Option<(BTreeMap<NodeId, CompactNodeEntry>, usize)>,
     vectors_raw: Option<Value>,
     next_id: Option<NodeId>,
     styles: Option<Vec<Style>>,
@@ -156,11 +157,13 @@ struct DocParseState {
 
 impl DocParseState {
     fn finish<E: DeError>(self) -> Result<CompactDocWire, E> {
+        let (nodes, nodes_parsed_bytes) = self.nodes.ok_or_else(|| E::missing_field("nodes"))?;
         Ok(CompactDocWire {
             name: self.name.ok_or_else(|| E::missing_field("name"))?,
             kind: self.kind.unwrap_or_default(),
             pages: self.pages.ok_or_else(|| E::missing_field("pages"))?,
-            nodes: self.nodes.ok_or_else(|| E::missing_field("nodes"))?,
+            nodes,
+            nodes_parsed_bytes,
             vectors_raw: self.vectors_raw,
             next_id: self.next_id.ok_or_else(|| E::missing_field("next_id"))?,
             styles: self.styles.unwrap_or_default(),
@@ -217,7 +220,7 @@ struct NodesMapSeed {
 }
 
 impl<'de> DeserializeSeed<'de> for NodesMapSeed {
-    type Value = BTreeMap<NodeId, CompactNodeEntry>;
+    type Value = (BTreeMap<NodeId, CompactNodeEntry>, usize);
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         deserializer.deserialize_map(NodesMapVisitor { budget: self.budget })
@@ -229,7 +232,7 @@ struct NodesMapVisitor {
 }
 
 impl<'de> Visitor<'de> for NodesMapVisitor {
-    type Value = BTreeMap<NodeId, CompactNodeEntry>;
+    type Value = (BTreeMap<NodeId, CompactNodeEntry>, usize);
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a map of node ids to nodes")
@@ -253,7 +256,7 @@ impl<'de> Visitor<'de> for NodesMapVisitor {
             }
             nodes.insert(id, entry);
         }
-        Ok(nodes)
+        Ok((nodes, charged))
     }
 }
 
@@ -458,7 +461,11 @@ fn materialize(wire: CompactDocWire, budget: usize) -> Result<Document, FormatEr
     } else {
         Vec::new()
     };
-    let mut charged: usize = vectors.iter().map(|v| est_vector_bytes(v)).fold(0usize, usize::saturating_add);
+    // Carry forward the live raw-node subtotal from `NodesMapVisitor` so parsed nodes + vectors
+    // cannot together exceed `budget` before resolution begins; resolution below then charges only
+    // the incremental growth when each raw entry is replaced by its materialized node.
+    let vectors_charge: usize = vectors.iter().map(|v| est_vector_bytes(v)).fold(0usize, usize::saturating_add);
+    let mut charged: usize = wire.nodes_parsed_bytes.saturating_add(vectors_charge);
     if charged > budget {
         return Err(FormatError::Corrupt("document vectors exceed materialized memory budget".into()));
     }
@@ -544,14 +551,11 @@ fn resolve_chain(
         let Some(entry) = raw.remove(&id) else { continue };
         let node = match entry {
             CompactNodeEntry::Full { mut node, vector_ref } => {
+                // `est_node_bytes(&node)` was already charged in `NodesMapVisitor`.
                 if let Some(idx) = vector_ref {
                     let net = lookup_vector(vectors, idx)?;
-                    let base_charge = est_node_bytes(&node);
-                    let net_charge = est_vector_bytes(net);
-                    charge_budget(charged, base_charge.saturating_add(net_charge), budget)?;
+                    charge_budget(charged, est_vector_bytes(net), budget)?;
                     node.kind = NodeKind::Vector { network: net.clone() };
-                } else {
-                    charge_budget(charged, est_node_bytes(&node), budget)?;
                 }
                 *node
             }
@@ -562,9 +566,11 @@ fn resolve_chain(
                     Some(idx) => Some(lookup_vector(vectors, idx)?),
                     None => None,
                 };
-                // Charge before cloning the source node or vector network to prevent OOM spikes.
+                // `size_of::<Node>()` was already charged in `NodesMapVisitor`; charge the
+                // incremental pre-clone cost before cloning to prevent OOM spikes.
                 let pre_charge = est_node_bytes(src).saturating_add(vref_net.map_or(0, |v| est_vector_bytes(v)));
-                charge_budget(charged, pre_charge, budget)?;
+                let raw_mirror_charge = std::mem::size_of::<Node>();
+                charge_budget(charged, pre_charge.saturating_sub(raw_mirror_charge), budget)?;
                 let mut node = (**src).clone();
                 node.id = m.id;
                 node.source = Some(m.source);
@@ -576,7 +582,8 @@ fn resolve_chain(
                     node.kind = NodeKind::Vector { network: net.clone() };
                 }
                 apply_mirror_patch(&mut node, m.patch);
-                let extra = est_node_bytes(&node).saturating_sub(pre_charge);
+                let accounted = pre_charge.max(raw_mirror_charge);
+                let extra = est_node_bytes(&node).saturating_sub(accounted);
                 charge_budget(charged, extra, budget)?;
                 node
             }

@@ -436,3 +436,42 @@ fn mirrored_instance_corner_style_override_roundtrips() {
     assert_docs_exact(&doc, &back);
     assert_eq!(back.node(target_id).unwrap().corners.style, figcraft_doc::geom::CornerStyle::Chamfer);
 }
+
+#[test]
+fn legacy_active_document_keeps_version_and_branch_snapshots_legacy() {
+    let active = Document::new("PlainActive");
+    let rich = build_component_instances_doc(2, 4, 5);
+    let versions = [Version::new("v1", "RichVersion", "", 1, Arc::new(rich.clone()))];
+    let branches = [Branch {
+        id: "b1".into(),
+        name: "Feature".into(),
+        time: 2,
+        client: 0,
+        state: BranchState::Active,
+        base: Arc::new(rich.clone()),
+        head: Arc::new(rich),
+        versions: Vec::new(),
+    }];
+    let archive_bytes = save_bytes_with_history(&active, None, &versions, &branches).unwrap();
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(&archive_bytes)).unwrap();
+    for member in ["versions/v1.json", "branches/b1/base.json", "branches/b1/head.json"] {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut z.by_name(member).unwrap(), &mut text).unwrap();
+        assert!(!text.contains("\"mirror\""), "{member} must stay legacy when document.json is legacy");
+        assert!(!text.contains("\"vectors\""), "{member} must stay legacy when document.json is legacy");
+    }
+    let loaded = load_bytes_with_versions(&archive_bytes).unwrap();
+    assert!(loaded.issues.is_empty());
+    assert_eq!(loaded.versions.len(), 1);
+    assert_eq!(loaded.branches.len(), 1);
+}
+
+#[test]
+fn set_raw_nodes_keeps_active_client_id_space() {
+    let mut doc = Document::new("ClientScoped");
+    doc.set_client_id(7);
+    let raw_nodes: Vec<(figcraft_doc::NodeId, Arc<figcraft_doc::Node>)> = doc.nodes().map(|n| (n.id, Arc::new(n.clone()))).collect();
+    doc.set_raw_nodes(raw_nodes, figcraft_doc::NodeId(5));
+    let next = doc.alloc_id();
+    assert_eq!(next.0 >> 32, 7, "allocated id must stay in client 7's space");
+}
