@@ -295,6 +295,11 @@ fn author(s: &Session, p: &Value) -> String {
 /// The old default author, when it still identifies `who` in this session: `who` is the local
 /// person (not an AI agent acting for them) whose real name has replaced `You`. Other people and
 /// agents get no claim on placeholder-authored messages.
+///
+/// A file can't say which `You` wrote a message: every person signed so before names came from the
+/// account. This grants nothing new: clearing Preferences ▸ Your name makes anyone `You` again, and
+/// `author` lets any caller act as any name, so authorship is attribution, not access control.
+/// Without the alias, a renamed person would lose their own old messages and reactions.
 pub fn legacy_default(s: &Session, who: &str) -> Option<&'static str> {
     (s.agent.is_none() && who == user_name(s) && who != DEFAULT_AUTHOR).then_some(DEFAULT_AUTHOR)
 }
