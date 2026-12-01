@@ -25,7 +25,7 @@ fn props_set_and_read_the_word_break() {
     let t2 = text_layer(&mut s, "keep-all");
     let got = s.execute("node.get", &json!({"id": t2})).unwrap();
     assert_eq!(got["wordBreak"], "keepAll", "the kebab-case spelling works");
-    // The default isn't reported, so old files inspect as they always did.
+    // The default is reported too, like textAlign and textAutoResize.
     let v = s.execute("node.create", &json!({"type": "text", "x": 0, "y": 0, "text": "Hi"})).unwrap();
     let t3 = id(v);
     let got = s.execute("node.get", &json!({"id": t3})).unwrap();
@@ -79,8 +79,7 @@ fn instances_follow_the_main_and_keep_their_own_choice() {
     // walks the font-fallback scan inside a component rebuild and deadlocks the test harness
     // on a machine without a scanned font cache — see the PR notes).
     let text = id(s.execute("node.create", &json!({"type": "text", "x": 0, "y": 0, "text": "Label"})).unwrap());
-    let main = id(s.execute("component.create", &json!({"ids": [text]})).unwrap());
-    let _ = main;
+    s.execute("component.create", &json!({"ids": [text]})).unwrap();
     // Duplicating a main makes a linked instance whose text follows it (#892).
     let dup = s.execute("edit.duplicate", &json!({})).unwrap();
     let instance = dup["ids"][0].as_u64().unwrap();
@@ -103,8 +102,7 @@ fn instances_follow_the_main_and_keep_their_own_choice() {
 fn an_instances_word_break_override_survives_the_main_changing_it() {
     let mut s = Session::new();
     let text = id(s.execute("node.create", &json!({"type": "text", "x": 0, "y": 0, "text": "Label"})).unwrap());
-    let main = id(s.execute("component.create", &json!({"ids": [text]})).unwrap());
-    let _ = main;
+    s.execute("component.create", &json!({"ids": [text]})).unwrap();
     let dup = s.execute("edit.duplicate", &json!({})).unwrap();
     let instance = dup["ids"][0].as_u64().unwrap();
     let v = s.execute("node.get", &json!({"id": instance})).unwrap();
