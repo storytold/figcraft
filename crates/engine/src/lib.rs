@@ -29,6 +29,7 @@ mod selection;
 mod sharing;
 pub use assets::components;
 pub use assets::library;
+pub use assets::library_relink;
 pub use assets::library_server;
 pub use assets::library_swap;
 pub use assets::playground;
@@ -239,6 +240,8 @@ mod board_eraser_tests;
 mod board_grid_tests;
 #[cfg(test)]
 mod board_ink_lasso_tests;
+#[cfg(test)]
+mod board_ink_pens_tests;
 #[cfg(test)]
 mod board_link_tests;
 #[cfg(test)]
@@ -485,6 +488,8 @@ mod library_path_tests;
 mod library_range_styles_tests;
 #[cfg(test)]
 mod library_relative_link_tests;
+#[cfg(test)]
+mod library_relink_tests;
 #[cfg(test)]
 mod library_style_hops_tests;
 #[cfg(test)]
@@ -739,6 +744,8 @@ mod transform_behaviour_tests;
 mod unknown_params_tests;
 #[cfg(test)]
 mod uno_codegen_tests;
+#[cfg(test)]
+mod uno_component_tests;
 #[cfg(test)]
 mod variable_props_tests;
 #[cfg(test)]

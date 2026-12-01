@@ -69,6 +69,8 @@ mod emoji_font_tests;
 #[cfg(test)]
 mod eraser_bar_tests;
 #[cfg(test)]
+mod ink_bar_pens_tests;
+#[cfg(test)]
 mod scrollbar_tests;
 #[cfg(test)]
 mod theme_startup_tests;
@@ -603,6 +605,8 @@ pub struct UiState {
     pub home_view: home::Home,
     /// How the window's title bar is drawn (the desktop app sets it when it opens the window).
     pub title_bar: TitleBar,
+    /// The window buttons of a [`TitleBar::Custom`] bar: their look and the desktop's order of them.
+    pub captions: craft_window::policy::Captions,
     /// Every icon on one screen, for reviewing the set (control channel `ui.set {iconGallery}`).
     pub icon_gallery: bool,
     /// A message at the bottom of the window and how long it has been showing.
@@ -835,6 +839,10 @@ impl Default for UiState {
             home: false,
             home_view: home::Home::default(),
             title_bar: TitleBar::Native,
+            captions: craft_window::policy::Captions {
+                family: craft_window::policy::CaptionFamily::Windows,
+                layout: craft_window::Layout::default(),
+            },
             icon_gallery: false,
             toast: None,
             present: None,

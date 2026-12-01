@@ -1846,6 +1846,7 @@ status = "draft — needs native review"
 "Vectorize" = "Vektorkan"
 
 [commands]
+"file.refresh" = "Muat ulang file tersimpan"
 "align.bottom" = "Ratakan bawah"
 "align.hcenter" = "Ratakan tengah horizontal"
 "align.left" = "Rata kiri"

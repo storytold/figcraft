@@ -21,8 +21,7 @@ fn uno_is_a_code_language() {
         assert_eq!(CodeLang::from_id(alias), Some(CodeLang::Uno), "{alias}");
     }
     assert!(!CodeLang::Uno.is_web() && !CodeLang::Uno.escapes_dollar());
-    // Not connectable to code until components are mapped.
-    assert!(crate::code_connect::language("uno").is_none());
+    assert_eq!(crate::code_connect::language("uno"), Some(CodeLang::Uno), "connectable to code");
 }
 
 #[test]
@@ -329,16 +328,6 @@ fn asset_names_are_lowercase_ascii_starting_with_a_letter_and_unique() {
     assert_eq!(asset_name("", "", &mut used), "image");
     let long = asset_name(&"segment ".repeat(20), "Vector", &mut used);
     assert!(long.len() <= 40 && !long.ends_with('_') && long.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'), "{long}");
-}
-
-#[test]
-fn instances_and_components_are_walked_as_frames() {
-    let mut s = Session::new();
-    let f = frame(&mut s, "Card", 100.0, 50.0);
-    let c = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
-    let code = uno(&mut s, c);
-    assert!(code.contains("internal sealed partial class CardView : UserControl"), "{code}");
-    assert!(!code.contains("export default") && !code.contains("function "), "{code}");
 }
 
 fn rect(s: &mut Session, parent: NodeId, w: f64, h: f64, name: &str) -> NodeId {

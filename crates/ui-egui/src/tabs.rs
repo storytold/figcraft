@@ -113,8 +113,8 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     egui::Panel::top("tab_bar").exact_size(HEIGHT).frame(egui::Frame::NONE.fill(t.tab_bar)).show(ui, |ui| {
         let rect = ui.max_rect();
-        let buttons_w = if app.ui.title_bar == TitleBar::Custom { window_buttons(app, ui, rect) } else { 0.0 };
-        let mut x = rect.min.x + if app.ui.title_bar == TitleBar::Inset { 76.0 } else { 8.0 };
+        let (left_w, buttons_w) = if app.ui.title_bar == TitleBar::Custom { window_buttons(app, ui, rect) } else { (0.0, 0.0) };
+        let mut x = rect.min.x + left_w + if app.ui.title_bar == TitleBar::Inset { 76.0 } else { 8.0 };
         x += home_tab(app, ui, &t, x, rect);
         ui.painter().line_segment([pos2(x, rect.min.y), pos2(x, rect.max.y)], Stroke::new(1.0, t.border));
         let document_tabs: Vec<usize> = app.session.docs.iter().enumerate().filter_map(|(i, d)| app.shows(d.uid).then_some(i)).collect();
@@ -334,7 +334,8 @@ fn close_tab(app: &mut FigApp, ui: &Ui, i: usize) {
 /// The Home tab at `x`; returns its width. Without inset window buttons its divider continues the
 /// icon rail's edge below (a mirrored window has the rail on the right: no edge to continue).
 fn home_tab(app: &mut FigApp, ui: &mut Ui, t: &Tokens, x: f32, rect: Rect) -> f32 {
-    let w = if app.ui.title_bar == TitleBar::Inset || app.ui.mirrored { 44.0 } else { rect.min.x + crate::layers::RAIL_WIDTH - x };
+    // Window buttons at the left end push Home past the rail, so it keeps its own width there.
+    let w = if app.ui.title_bar == TitleBar::Inset || app.ui.mirrored { 44.0 } else { (rect.min.x + crate::layers::RAIL_WIDTH - x).max(44.0) };
     let hr = Rect::from_min_size(pos2(x, rect.min.y), vec2(w, HEIGHT));
     let hresp = ui.interact(hr, ui.scope_id().with("home"), Sense::click()).tip(tr("Home"));
     let home_active = (app.ui.home || !app.has_files()) && app.ui.present.is_none();
@@ -706,26 +707,40 @@ pub fn live_lost(app: &FigApp, uid: u64) -> bool {
     live.disconnected() && live.doc_uid == Some(uid)
 }
 
-/// Minimise, maximise/restore and close at the right end of the title bar; returns their width.
-fn window_buttons(app: &mut FigApp, ui: &mut Ui, bar: Rect) -> f32 {
-    const W: f32 = 46.0;
+/// The window buttons at the title bar's ends, in the desktop's order and look (`UiState::captions`): square
+/// Windows buttons, or GNOME's round ones in its `button-layout` (#2277). Returns the widths taken at the left and
+/// right ends.
+fn window_buttons(app: &mut FigApp, ui: &mut Ui, bar: Rect) -> (f32, f32) {
+    use craft_ui::shell::{Caption, CaptionFamily, CaptionPlan};
+    /// The round buttons' disc, as libadwaita's.
+    const DISC: f32 = 24.0;
     let t = Tokens::get(ui.ctx());
     let max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
-    let buttons = [
-        (Icon::WinMinimize, tr("Minimize"), egui::ViewportCommand::Minimized(true)),
-        (
-            if max { Icon::WinRestore } else { Icon::WinMaximize },
-            if max { tr("Restore") } else { tr("Maximize") },
-            egui::ViewportCommand::Maximized(!max),
-        ),
-        (Icon::Close, tr("Close"), egui::ViewportCommand::Close),
-    ];
-    for (k, (icon, tip, cmd)) in buttons.into_iter().enumerate() {
-        let r = Rect::from_min_size(pos2(bar.max.x - W * (3 - k) as f32, bar.min.y), vec2(W, bar.height()));
-        let resp = ui.interact(r, ui.scope_id().with(("window_button", k)), Sense::click()).tip(tip);
-        let close = k == 2;
+    let round = app.ui.captions.family != CaptionFamily::Windows;
+    let plan = CaptionPlan::new(&app.ui.captions, false);
+    for slot in plan.place(bar, bar.min.x, bar.max.x) {
+        let (icon, tip, cmd) = match slot.caption {
+            Caption::Minimize => (Icon::WinMinimize, tr("Minimize"), egui::ViewportCommand::Minimized(true)),
+            Caption::Maximize if max => (Icon::WinRestore, tr("Restore"), egui::ViewportCommand::Maximized(false)),
+            Caption::Maximize => (Icon::WinMaximize, tr("Maximize"), egui::ViewportCommand::Maximized(true)),
+            Caption::Close => (Icon::Close, tr("Close"), egui::ViewportCommand::Close),
+            _ => continue,
+        };
+        let r = slot.rect;
+        let resp = ui.interact(r, ui.scope_id().with(("window_button", slot.caption)), Sense::click()).tip(tip);
+        let close = slot.caption == Caption::Close;
         let mut col = t.icon;
-        if resp.hovered() {
+        if round {
+            // A faint disc that darkens under the pointer, as GNOME's header bar buttons.
+            let tint = if resp.is_pointer_button_down_on() {
+                0.3
+            } else if resp.hovered() {
+                0.15
+            } else {
+                0.1
+            };
+            ui.painter().circle_filled(r.center(), DISC / 2.0, t.text.gamma_multiply(tint));
+        } else if resp.hovered() {
             // Closing turns the button red, the others take the hover tint.
             let fill = if close { Color32::from_rgb(0xE8, 0x11, 0x23) } else { t.hover };
             ui.painter().rect_filled(r, CornerRadius::ZERO, fill);
@@ -742,7 +757,7 @@ fn window_buttons(app: &mut FigApp, ui: &mut Ui, bar: Rect) -> f32 {
             }
         }
     }
-    W * 3.0
+    (plan.left_width(), plan.right_width())
 }
 
 /// Invisible strips along a frameless window's edges and corners that resize it.
