@@ -188,7 +188,7 @@ pub(super) fn share(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// `server` with `key` in its query (`?key=…`), escaped so any key reads back the same. It replaces
 /// a key the address carries: the one given is the one the file was published with.
-fn with_key(server: &str, key: &str) -> String {
+pub fn with_key(server: &str, key: &str) -> String {
     let escaped: String = key
         .bytes()
         .map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { char::from(b).to_string() } else { format!("%{b:02X}") })
@@ -270,10 +270,42 @@ pub(super) fn server_info(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(hosting_json(&info))
 }
 
+/// The `server` of `p` with the server's key (in `key`, or in the address itself), if it has one.
+fn keyed_server(p: &Value) -> Option<String> {
+    let server = string(p, "server")?.trim().to_string();
+    match string(p, "key").map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) {
+        Some(key) => Some(with_key(&server, &key)),
+        None => carries_key(&server).then_some(server),
+    }
+}
+
+/// `server` carries a server key (`?key=…`).
+fn carries_key(server: &str) -> bool {
+    server.split_once('?').is_some_and(|(_, q)| q.split('&').any(|kv| kv.strip_prefix("key=").is_some_and(|k| !k.trim().is_empty())))
+}
+
+/// `collab.serverFiles`: every file the server keeps, asked with its key.
+pub(super) fn server_files(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "collab.serverFiles";
+    req_string(CMD, p, "server")?;
+    let server =
+        keyed_server(p).ok_or_else(|| bad(CMD, "the server's key is needed (`key`, or ?key=… in `server`; `figcraft-server key` prints it)"))?;
+    match hosting_request(s, CMD, &server, "", "", Some(Admin::Files))?.1 {
+        Some(AdminReply::Files(files)) => Ok(json!({"files": files.iter().map(|f| json!({
+            "file": f.id, "name": f.name, "created": f.created, "updated": f.updated, "people": f.people, "bytes": f.bytes
+        })).collect::<Vec<_>>()})),
+        _ => Err(bad(CMD, "the server answered something else")),
+    }
+}
+
 pub(super) fn manage_file(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "collab.manageFile";
     let file = req_string(CMD, p, "file")?.trim().to_string();
-    let (server, owner) = crate::online::manager(s, CMD, p, &file)?;
+    // With the server's key and no owner token: as the server's operator, any file on it.
+    let (server, owner) = match keyed_server(p).filter(|_| string(p, "owner").is_none()) {
+        Some(server) => (server, String::new()),
+        None => crate::online::manager(s, CMD, p, &file)?,
+    };
     let action = req_string(CMD, p, "action")?;
     let mut renamed = None;
     let req = match action.trim() {

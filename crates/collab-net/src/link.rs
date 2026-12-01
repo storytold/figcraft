@@ -377,8 +377,15 @@ fn upload(o: PublishOptions, limits: &NetLimits) -> Result<Published, String> {
 
 /// What the server at `server` says about its hosting, and its answer to `req` about `file` with
 /// its owner token (see [`LiveLink::hosting`]). A new link comes back whole, in place of its token.
+/// A request without an owner token whose address carries the server's key goes as the server's
+/// operator instead, on a connection that says nothing about the hosting.
 fn hosting(server: &str, file: &str, owner: &str, req: Option<Admin>, limits: &NetLimits) -> Result<(HostInfo, Option<AdminReply>), String> {
-    let (endpoint, _) = Endpoint::parse(server)?;
+    let (endpoint, query) = Endpoint::parse(server)?;
+    if let Some(key) = requests::operator_key(owner, req.as_ref(), query) {
+        requests::key_over_tls(&endpoint, Some(&key))?;
+        let replies = manage::request(&endpoint, &key, req.into_iter().collect(), limits, CONNECT)?;
+        return Ok((HostInfo::default(), requests::hosted(&endpoint, replies.into_iter().next())));
+    }
     let (info, replies) = manage::hosting(&endpoint, file, owner, req.into_iter().collect(), limits, CONNECT)?;
     Ok((info, requests::hosted(&endpoint, replies.into_iter().next())))
 }

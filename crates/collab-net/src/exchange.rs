@@ -311,16 +311,29 @@ pub(crate) fn background(job: u64, req: NetRequest) -> Option<Next> {
     Some(match req {
         NetRequest::Hosting { server, file, owner, req } => match Endpoint::parse(&server) {
             Err(e) => answer(NetReply::Hosting(Err(e))),
-            Ok((server, _)) => Next::Ask(
-                Box::new(Exchange::new(server.clone(), None, &file, &owner, req.into_iter().collect())),
-                Box::new(move |answers| {
-                    let r = answers.and_then(|a| {
-                        let info = a.hosting.ok_or("the server didn't say about its hosting")?;
-                        Ok((info, requests::hosted(&server, a.replies.into_iter().next())))
-                    });
-                    answer(NetReply::Hosting(r))
-                }),
-            ),
+            Ok((server, query)) => {
+                // As the server's operator (see `link::hosting`): that connection says nothing
+                // about the hosting.
+                let key = requests::operator_key(&owner, req.as_ref(), query);
+                if let Err(e) = requests::key_over_tls(&server, key.as_deref()) {
+                    return Some(answer(NetReply::Hosting(Err(e))));
+                }
+                let keyed = key.is_some();
+                Next::Ask(
+                    Box::new(Exchange::new(server.clone(), key.as_deref(), &file, &owner, req.into_iter().collect())),
+                    Box::new(move |answers| {
+                        let r = answers.and_then(|a| {
+                            let info = match a.hosting {
+                                Some(info) => info,
+                                None if keyed => HostInfo::default(),
+                                None => return Err("the server didn't say about its hosting".into()),
+                            };
+                            Ok((info, requests::hosted(&server, a.replies.into_iter().next())))
+                        });
+                        answer(NetReply::Hosting(r))
+                    }),
+                )
+            }
         },
         NetRequest::Share { server, file, owner, revoke, create } => match Endpoint::parse(&server) {
             Err(e) => answer(NetReply::Share(Err(e))),

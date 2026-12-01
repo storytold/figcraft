@@ -156,7 +156,10 @@ what commands return (`collab.files` says `hasOwnerToken: true`). Whoever can re
 manage your online files; a list of at most 200 files is kept (the one opened longest ago makes
 room). The files are the ones published **from this computer**: another computer of yours doesn't
 know them unless you manage them there with the token. A file published with the server's key has
-no owner token and belongs to the server's operator: it isn't listed.
+no owner token and belongs to the server's operator: it isn't listed. Its operator manages it with
+**Files on a server…** at the top of the list instead: with the server's address and key it lists
+every file the server keeps, and **Remove from server…** on one asks first, then deletes it and its
+links for everyone (whoever is in it is disconnected). The key stays in that window; it isn't saved.
 
 Scripts and agents use `collab.files {refresh?}`, `collab.openFile {file}`,
 `collab.forgetFile {file}` and `collab.manageFile {file, action}` ([MCP](mcp.md#live-sessions)).

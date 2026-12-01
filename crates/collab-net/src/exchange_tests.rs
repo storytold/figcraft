@@ -350,6 +350,22 @@ fn background_requests_ask_about_hosting_and_sharing() {
     }
 }
 
+#[test]
+fn a_file_request_with_the_server_key_goes_as_its_operator() {
+    let keyed = |server: &str, r| NetRequest::Hosting { server: format!("{server}?key=k3y"), file: String::new(), owner: String::new(), req: r };
+    let (reply, sent) = background(keyed(SERVER, Some(Admin::Files)), &[admin(AdminReply::Ready), admin(AdminReply::Files(Vec::new()))]);
+    assert!(matches!(reply, NetReply::Hosting(Ok((_, Some(AdminReply::Files(f))))) if f.is_empty()));
+    assert!(matches!(sent.as_slice(), [ClientMsg::Manage(m), ClientMsg::Admin(Admin::Files)] if m.key == "k3y"));
+    // Only asking about the hosting needs no key: it isn't sent.
+    let (_, sent) = background(keyed(SERVER, None), &[hosting()]);
+    assert!(matches!(sent.as_slice(), [ClientMsg::OpenHosting(_)]));
+    // Never in the clear to another machine.
+    let Some(Next::Done(events, None)) = exchange::background(1, keyed("ws://10.0.0.9:47910/", Some(Admin::Files))) else {
+        panic!("not answered at once")
+    };
+    assert!(matches!(events.as_slice(), [Event::Net { reply, .. }] if matches!(&**reply, NetReply::Hosting(Err(e)) if e.contains("wss://"))));
+}
+
 pub(crate) fn library(r: LibraryReply) -> ServerMsg {
     ServerMsg::Library(Box::new(r))
 }

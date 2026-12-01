@@ -67,7 +67,7 @@ mod sync;
 mod types;
 
 use host::unavailable;
-pub use host::{MAX_REPORT, hosting_json};
+pub use host::{MAX_REPORT, hosting_json, with_key};
 pub(crate) use host::{clean_shared, share_answer};
 pub(crate) use join::start_join;
 pub use join::{can_remove_people, specs};
