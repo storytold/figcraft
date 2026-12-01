@@ -305,14 +305,20 @@ impl FigApp {
         // right, the "right" (Design) panel on the left. Their ids and widths stay as they are.
         let mirrored = self.ui.mirrored;
         let side = |start: bool, id: &'static str| if start != mirrored { egui::Panel::left(id) } else { egui::Panel::right(id) };
-        if !hidden && !minimized && (!narrow || mobile == Some(MobilePanel::Left)) {
+        let rail_shown = !hidden && !minimized && (!narrow || mobile == Some(MobilePanel::Left));
+        if rail_shown && self.session.prefs.nav_bar_auto_hide {
+            self.nav_bar_peek(&ctx, ui.available_rect_before_wrap(), mirrored);
+        } else {
+            self.ui.nav_bar_out = false;
+        }
+        if rail_shown && !self.session.prefs.nav_bar_auto_hide {
             side(true, "left_rail")
                 .exact_size(layers::RAIL_WIDTH)
                 .resizable(false)
                 .frame(egui::Frame::NONE.fill(t.panel).stroke(egui::Stroke::new(1.0, t.border)))
                 .show(ui, |ui| {
                     a11y::region(&mut self.ui.nav, ui, a11y::Region::Layers, egui::accesskit::Role::Navigation, i18n::tr("Sidebar"));
-                    layers::rail(self, ui)
+                    layers::rail(self, ui);
                 });
         }
         // The panels are as wide as asked, less in a window too small for them and the canvas.

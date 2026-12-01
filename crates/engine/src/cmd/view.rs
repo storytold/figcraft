@@ -68,6 +68,9 @@ pub(crate) fn apply_kept(prefs: &crate::Prefs, v: &mut ViewState) {
 /// Whether the View menu's toggle `id` is on (the menus show a check mark); `None` for a command
 /// that isn't one.
 pub fn checked(s: &Session, id: &str) -> Option<bool> {
+    if id == "view.autoHideNavBar" {
+        return Some(s.prefs.nav_bar_auto_hide);
+    }
     let mut v = s.ds().ok()?.view.clone();
     if id == "view.pixelPreview" {
         return Some(v.pixel_preview);
@@ -369,6 +372,16 @@ pub fn specs() -> Vec<CommandSpec> {
             "{on?}  collapses the navigation bar and both sidebars and keeps the toolbar (Shift+Cmd/Ctrl+\\, the Minimize button by the file name); the right sidebar shows while something is selected",
             false,
             |s, p| flag(s, p, |v| &mut v.ui_minimized)
+        ),
+        spec!(
+            "view.autoHideNavBar",
+            "Auto-hide navigation bar",
+            "{on?}  hides the icon bar at the window's edge (Main menu, File, Assets, Variables): the canvas takes its width, and the bar shows over the layers panel while the pointer is at that edge; kept in the preferences → {on}",
+            false,
+            |s, p| {
+                s.prefs_unsaved = true;
+                pref(s, p, |x| &mut x.nav_bar_auto_hide)
+            }
         ),
         spec!("view.fullscreen", "Full screen", "{on?}  the window fills the screen (the desktop app; a no-op headless)", false, |s, p| {
             s.request_ui("window.fullscreen", json!({"on": boolean(p, "on")}));
