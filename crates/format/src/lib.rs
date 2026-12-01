@@ -596,10 +596,12 @@ fn save_history(
     let mut written = BTreeSet::new();
     let branch_images = branches.iter().flat_map(|b| [&b.base.images, &b.head.images].into_iter().chain(b.versions.iter().map(Version::images)));
     for (hash, img) in std::iter::once(&doc.images).chain(versions.iter().map(Version::images)).chain(branch_images).flatten() {
+        // A deferred image stays a reference; only a written member marks its hash done, so a
+        // snapshot holding the same image's bytes still stores them.
+        if references_only && img.asset.is_some() && img.bytes.is_empty() {
+            continue;
+        }
         if written.insert(hash) {
-            if references_only && img.asset.is_some() && img.bytes.is_empty() {
-                continue;
-            }
             let bytes = figcraft_assets::require(&img.bytes, img.asset.as_ref()).map_err(FormatError::Io)?;
             put(&mut z, &format!("images/{hash}"), stored, &bytes)?;
         }

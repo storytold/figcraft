@@ -202,6 +202,24 @@ fn review_ordinary_save_strips_scopes_from_main_versions_and_branches() {
     assert!(doc.images[&key].asset.is_some(), "saving must not mutate the source");
 }
 
+/// A deferred image in the document must not stop a version that holds the same image's bytes
+/// from writing them: that version has no remote reference to fall back on.
+#[test]
+fn recovery_keeps_resident_bytes_shared_with_a_deferred_image() {
+    let mut resident = Document::new("Synthetic resident version");
+    let (key, _, _) = add_image(&mut resident, png()).unwrap();
+    let mut doc = resident.clone();
+    let image = doc.images.get_mut(&key).unwrap();
+    let mut asset = image.reference();
+    asset.scope = figcraft_assets::file_scope("wss://recovery.example/", "file");
+    image.asset = Some(asset);
+    image.bytes = Arc::new(Vec::new());
+    let version = Version::new("snapshot", "V", "", 0, Arc::new(resident.clone()));
+    let recovery = save_recovery_bytes_with_history(&doc, &[version], &[]).unwrap();
+    let loaded = load_recovery_bytes_with_versions(&recovery).unwrap();
+    assert_eq!(loaded.versions[0].document().unwrap().images[&key].bytes, resident.images[&key].bytes, "{:?}", loaded.issues);
+}
+
 #[test]
 fn review_followup_recovery_cannot_introduce_path_like_image_keys() {
     let asset = figcraft_assets::AssetRef::of(b"synthetic recovery image");
