@@ -9,7 +9,7 @@ use figcraft_collab::code;
 use figcraft_collab::message::{Access, Admin, AdminReply, ClientMsg, LibraryReply, LibraryReq, PluginReply, PluginReq};
 use figcraft_engine::live::{
     Bind, Event, HostInfo, HostOptions, LiveLink, NO_SESSION, NetReply, NetRequest, PageInfo, Presence, PublishOptions, Published, Resume, Role,
-    SessionId, SessionInfo, Shared, WayIn,
+    SessionId, SessionInfo, Shared, WayIn, WebPage,
 };
 
 use crate::guest::{Guest, GuestConfig, Publish, upload_file};
@@ -150,7 +150,20 @@ pub(crate) fn reachable(addr: SocketAddr) -> SocketAddr {
     SocketAddr::new(ip, addr.port())
 }
 
+/// `server` is within one of the automation allowlist's servers (each without a query or key).
+fn allowed(server: &Endpoint, allowed_servers: &[String]) -> bool {
+    allowed_servers.iter().any(|allowed| Endpoint::parse(allowed).is_ok_and(|(endpoint, query)| query.is_empty() && server.is_within(&endpoint)))
+}
+
 impl LiveLink for NetLink {
+    fn automation_join_allowed(&self, link: &str, allowed_servers: &[String]) -> bool {
+        Invite::parse_join(link).is_ok_and(|(invite, _)| allowed(&invite.server, allowed_servers))
+    }
+
+    fn automation_server_allowed(&self, server: &str, allowed_servers: &[String]) -> bool {
+        Endpoint::parse(server).is_ok_and(|(endpoint, _)| allowed(&endpoint, allowed_servers))
+    }
+
     /// Host the open file on `o.bind`: a join code's short secret when `o.short`, and a second,
     /// view-only secret with its invite link when `o.view`.
     fn host(&mut self, session: SessionId, o: HostOptions) -> Result<SessionInfo, String> {
@@ -179,12 +192,19 @@ impl LiveLink for NetLink {
             name: o.name,
             limits: self.limits,
             core: figcraft_collab::Limits::default(),
+            // Reachable from other machines: the token mustn't cross the network in the clear, so
+            // the session serves TLS to its own certificate, which its links pin. A session with a
+            // join code stays plain: a code has no room for the pin, and the code's joiners would
+            // fail against TLS (and share the token with the link's).
+            tls: !ip.is_loopback() && !o.short,
         };
         let host = Host::start(cfg, inbox.clone()).map_err(|e| format!("can't listen on {ip}: {e}"))?;
         // Listening on every interface (`0.0.0.0`, `::`), the links name an address others reach.
         let at = reachable(host.addr()).to_string();
-        let view = view_token.map(|v| Invite::new(at.clone(), file.clone(), v)).map(|v| WayIn { link: v.link(), url: v.url() });
-        let invite = Invite::new(at.clone(), file, token);
+        let server = host.endpoint(at.clone());
+        let view =
+            view_token.map(|v| Invite { server: server.clone(), file: file.clone(), token: v }).map(|v| WayIn { link: v.link(), url: v.url() });
+        let invite = Invite { server, file, token };
         let info = SessionInfo {
             role: Role::Host,
             me: host.me().client_id,
@@ -250,6 +270,10 @@ impl LiveLink for NetLink {
         share(server, file, owner, revoke, create, &self.limits)
     }
 
+    fn web(&mut self, url: &str) -> Result<WebPage, String> {
+        crate::fetch::web(url)
+    }
+
     fn background(&mut self, job: u64, req: NetRequest) -> bool {
         let (inbox, limits) = (self.libraries.clone(), self.limits);
         let (failed, failure) = (inbox.clone(), req.failure());
@@ -260,6 +284,7 @@ impl LiveLink for NetLink {
                 NetRequest::Upload(o) => NetReply::Upload(upload(o, &limits)),
                 NetRequest::Hosting { server, file, owner, req } => NetReply::Hosting(hosting(&server, &file, &owner, req, &limits)),
                 NetRequest::Share { server, file, owner, revoke, create } => NetReply::Share(share(&server, &file, &owner, &revoke, create, &limits)),
+                NetRequest::Web { url } => NetReply::Web(crate::fetch::web(&url)),
             };
             inbox.push(Event::Net { job, reply: Box::new(reply) });
         });
@@ -277,7 +302,10 @@ impl LiveLink for NetLink {
         let spawned = std::thread::Builder::new().name("library-fetch".into()).spawn(move || {
             for (link, req) in jobs {
                 // A report's answer says nothing about the library (and an older server refuses it).
-                let report = matches!(req, LibraryReq::ReportDetached(_) | LibraryReq::ReportInserted(_) | LibraryReq::ReportAssets(_));
+                let report = matches!(
+                    req,
+                    LibraryReq::ReportDetached(_) | LibraryReq::ReportInserted(_) | LibraryReq::ReportAssets(_) | LibraryReq::ReportAssetActions(_)
+                );
                 let reply = manage::library(&link, req, &limits, CONNECT);
                 if !report {
                     inbox.push(Event::Library { link, reply });
@@ -349,8 +377,15 @@ fn upload(o: PublishOptions, limits: &NetLimits) -> Result<Published, String> {
 
 /// What the server at `server` says about its hosting, and its answer to `req` about `file` with
 /// its owner token (see [`LiveLink::hosting`]). A new link comes back whole, in place of its token.
+/// A request without an owner token whose address carries the server's key goes as the server's
+/// operator instead, on a connection that says nothing about the hosting.
 fn hosting(server: &str, file: &str, owner: &str, req: Option<Admin>, limits: &NetLimits) -> Result<(HostInfo, Option<AdminReply>), String> {
-    let (endpoint, _) = Endpoint::parse(server)?;
+    let (endpoint, query) = Endpoint::parse(server)?;
+    if let Some(key) = requests::operator_key(owner, req.as_ref(), query) {
+        requests::key_over_tls(&endpoint, Some(&key))?;
+        let replies = manage::request(&endpoint, &key, req.into_iter().collect(), limits, CONNECT)?;
+        return Ok((HostInfo::default(), requests::hosted(&endpoint, replies.into_iter().next())));
+    }
     let (info, replies) = manage::hosting(&endpoint, file, owner, req.into_iter().collect(), limits, CONNECT)?;
     Ok((info, requests::hosted(&endpoint, replies.into_iter().next())))
 }

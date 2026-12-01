@@ -62,27 +62,46 @@ pub fn paste(app: &mut FigApp, event_text: Option<&str>, at: Option<(f64, f64)>)
     // user's own text is pasted instead of the programmatic selection.
     let ours = sys_text.is_some() && sys_text == app.ui.last_copy && app.ui.last_copy_generation == app.session.clipboard.layers_generation;
     let (cx, cy) = at.or_else(|| app.session.ds().ok().map(|d| (d.view.cx, d.view.cy))).unwrap_or((0.0, 0.0));
-    if !ours {
+    let file = app.services.clipboard_image_file();
+    if file.is_some() || !ours {
+        // Finder also offers a filename and a TIFF icon. A copied image file supplies its own
+        // pixels; a read error must not turn it into a successful paste of the icon.
+        let image = if let Some(path) = file {
+            let read = figcraft_engine::file_access::read_capped(&path, figcraft_doc::ImageData::MAX_BYTES)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| with_pixel_size(bytes).ok_or_else(|| crate::unreadable(&path.to_string_lossy())));
+            match read {
+                Ok(image) => Some(image),
+                Err(why) => {
+                    app.toast(why);
+                    return;
+                }
+            }
+        } else {
+            clipboard_pixels(app)
+        };
         // SVG markup is the copy's source and a picture beside it is only a rendering of it, so the
         // vectors win over the picture, and over a table on a board. Markup that doesn't import
         // (cut short, say), or imports as an empty frame (only linked images, which aren't
         // fetched) while a picture came with it, leaves the picture to paste.
-        let svg = sys_text.as_deref().filter(|t| !is_clipboard_marker(t)).and_then(|t| figcraft_engine::svg_import_has_layers(t).map(|l| (t, l)));
-        let picture = clipboard_png(app);
+        let svg =
+            sys_text.as_deref().filter(|t| !ours && !is_clipboard_marker(t)).and_then(|t| figcraft_engine::svg_import_has_layers(t).map(|l| (t, l)));
         if let Some((text, has_layers)) = svg
-            && (has_layers || picture.is_none())
+            && (has_layers || image.is_none())
         {
             if !dev_mode_refuses(app, "edit.paste") {
                 paste_svg(app, text, (cx, cy), at.is_none());
             }
             return;
         }
-        if let Some((png, w, h)) = picture {
+        if let Some((bytes, (w, h))) = image {
             if dev_mode_refuses(app, "edit.paste") {
                 return;
             }
             use base64::Engine as _;
-            let b64 = base64::engine::general_purpose::STANDARD.encode(png);
+            let density = figcraft_format::pixel_density(&bytes);
+            let (w, h) = figcraft_format::placed_size(w, h, density, figcraft_engine::cmd::create::PLACED_IMAGE_MAX_SIDE);
+            let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
             // One selected layer that can have fills takes the image as its top fill.
             if let [target] = app.session.selection()[..]
                 && at.is_none()
@@ -119,12 +138,14 @@ fn is_clipboard_marker(text: &str) -> bool {
 }
 
 /// Paste text from another app at `(cx, cy)` (`center`: centred there): a comment's link opens its
-/// thread, SVG imports, spreadsheet cells on a board make a table, anything else becomes a text
-/// layer.
+/// thread, a prototype's link presents it, SVG imports, spreadsheet cells on a board make a table,
+/// a web address on a board makes a link card, anything else becomes a text layer.
 fn paste_text(app: &mut FigApp, text: &str, (cx, cy): (f64, f64), center: bool) {
     let board = app.session.doc().is_ok_and(figcraft_engine::board::is_board);
     if text.trim().starts_with("figcraft://comment/") {
         app.run("comment.open", json!({"link": text.trim()}));
+    } else if text.trim().starts_with(figcraft_engine::cmd::proto::PRESENT_LINK) {
+        app.run("proto.present", json!({"link": text.trim()}));
     } else if dev_mode_refuses(app, "edit.paste") {
         // Dev Mode: the note says why nothing was pasted.
     } else if let Some((cells, more)) = board.then(|| figcraft_engine::board_table::spreadsheet_cells(text)).flatten() {
@@ -139,6 +160,19 @@ fn paste_text(app: &mut FigApp, text: &str, (cx, cy): (f64, f64), center: bool) 
                 "A table takes at most {rows} rows and {columns} columns: the rest wasn't pasted",
                 &[("rows", &rows.to_string()), ("columns", &columns.to_string())],
             ));
+        }
+    } else if let Some(url) = board.then(|| figcraft_engine::board::web_address(text)).flatten() {
+        // A card at once (centred in the view, or its top-left at the point), its preview when the
+        // page answers: offline it stays a card naming the address and site.
+        let mut params = json!({"url": url});
+        if !center {
+            (params["x"], params["y"]) = (json!(cx), json!(cy));
+        }
+        if let Some(card) = app.run("board.link", params) {
+            let started = app.session.start_background("board.linkPreview", json!({"id": card["id"]}));
+            if let Err(e) = started {
+                app.failed("board.linkPreview", &e);
+            }
         }
     } else if figcraft_engine::looks_like_svg(text) {
         // Markup that doesn't import (a paste of one that does never gets here): the import says why.
@@ -155,16 +189,13 @@ fn paste_svg(app: &mut FigApp, text: &str, (cx, cy): (f64, f64), center: bool) {
     app.run_user("file.import", json!({"data": b64, "name": "Pasted SVG.svg", "x": cx, "y": cy, "center": center}));
 }
 
-/// The system clipboard's image as PNG bytes, with its size.
-fn clipboard_png(app: &mut FigApp) -> Option<(Vec<u8>, f64, f64)> {
-    let clipboard_png = app.services.clipboard_get_png().filter(|png| png.len() <= crate::MAX_CLIPBOARD_PNG_BYTES);
-    let (png, (w, h)) = match clipboard_png.and_then(with_pixel_size) {
-        Some(readable) => readable,
-        None => with_pixel_size(encoded_clipboard_image(app)?)?,
-    };
-    let density = figcraft_format::pixel_density(&png);
-    let (w, h) = figcraft_format::placed_size(w, h, density, figcraft_engine::cmd::create::PLACED_IMAGE_MAX_SIDE);
-    Some((png, w, h))
+/// The clipboard's encoded image and its pixel dimensions.
+fn clipboard_pixels(app: &mut FigApp) -> Option<(Vec<u8>, (u32, u32))> {
+    app.services
+        .clipboard_get_png()
+        .filter(|png| png.len() <= crate::MAX_CLIPBOARD_PNG_BYTES)
+        .and_then(with_pixel_size)
+        .or_else(|| with_pixel_size(encoded_clipboard_image(app)?))
 }
 
 const MAX_PASTED_IMAGE_PIXELS: u64 = 100_000_000;

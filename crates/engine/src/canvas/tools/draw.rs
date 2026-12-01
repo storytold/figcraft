@@ -1,7 +1,8 @@
 use super::handles::SNAP_PX;
 use super::pen::take_enclosed;
 use super::{
-    Affine, Cursor, Gesture, Node, NodeId, NodeKind, Point, PointerEvent, Rect, Result, Session, StrokeCap, Targets, ToolId, Vec2, frame_at, textedit,
+    Affine, Cursor, Gesture, Node, NodeId, NodeKind, Point, PointerEvent, Rect, Result, Session, StrokeCap, Targets, ToolId, Vec2, frame_at,
+    pencil_add, textedit,
 };
 
 impl Session {
@@ -19,7 +20,8 @@ impl Session {
             }
             _ => frame_at(&doc, page, ev.p(), &[]).unwrap_or(page),
         };
-        let targets = Targets::gather(&doc, page, &[]);
+        // What the new layer will sit among: its parent frame's edges, layout grids and layers.
+        let targets = Targets::gather_inside(&doc, page, parent, &[]);
         self.begin_interaction(self.tool.tool.label())?;
         self.tool.gesture = Gesture::Draw { start: ev.p(), id: None, parent, targets };
         Ok(())
@@ -29,7 +31,10 @@ impl Session {
         let tool = self.tool.tool;
         let mut p = ev.p();
         let mut guides = Vec::new();
-        let pixel = self.ds().map(|d| d.view.snap_pixel).unwrap_or(true);
+        // Frames and sections land on whole pixels whatever the setting, also where a layer they
+        // snap to doesn't (see `snap::always_on_pixels`).
+        let board = matches!(tool, ToolId::Frame | ToolId::Section);
+        let pixel = board || self.ds().map(|d| d.view.snap_pixel).unwrap_or(true);
         // The pixel grid first: snapping to layers comes after, so it wins on the axes it snaps.
         if pixel {
             p = Point::new(p.x.round(), p.y.round());
@@ -39,6 +44,9 @@ impl Session {
             p.x += dx;
             p.y += dy;
             guides = g;
+        }
+        if board {
+            p = Point::new(p.x.round(), p.y.round());
         }
         let mut created = id;
         let page = self.page()?;
@@ -99,6 +107,9 @@ impl Session {
                 n.transform = pw.inverse() * Affine::translate((r.x0, r.y0));
             }
             doc.insert(n, parent, None)?;
+            if board {
+                crate::snap::settle_on_pixels(doc, nid)?;
+            }
             if let Some(d) = &defaults {
                 // Best effort: a default the shape can't take leaves it as drawn.
                 let _ = crate::cmd::edit::apply_copied_props("edit.setDefaultProperties", doc, nid, d);
@@ -155,6 +166,11 @@ impl Session {
                             }
                             // A layer can't go into itself; it stays where it is.
                             let _ = d.reparent(*m, target, None);
+                            // Frames, sections and components land on whole pixels of the frame
+                            // they are dropped into too.
+                            if d.node(*m).is_some_and(crate::snap::always_on_pixels) {
+                                crate::snap::settle_on_pixels(d, *m)?;
+                            }
                         }
                         crate::normalize(ds.doc_mut(), &before);
                     }
@@ -176,10 +192,11 @@ impl Session {
                         let sel = self.selection().into_iter().filter(|x| *x != d).collect();
                         self.set_selection(sel);
                     } else if let Some(k) = keep {
-                        // A click (not a drag) on one layer of a multi-selection selects just it.
+                        // A click (not a drag) on one layer of a multi-selection, or on a layer
+                        // inside a selected one, selects just it.
                         let doc = self.doc()?.clone();
                         let sel = self.selection();
-                        if sel.len() > 1 && (sel.contains(&k) || sel.iter().any(|s| doc.is_ancestor(*s, k))) {
+                        if sel.as_slice() != [k] && (sel.contains(&k) || sel.iter().any(|s| doc.is_ancestor(*s, k))) {
                             self.set_selection(vec![k]);
                         }
                     }
@@ -238,17 +255,17 @@ impl Session {
             Gesture::Pencil { mut points, mut pressure } => {
                 self.tool.overlay.pen.clear();
                 self.tool.overlay.pen_color = None;
+                self.tool.highlighter_preview = None;
                 // The stroke ends where the button came up, even without a move to get there.
-                if points.last().is_none_or(|l| (*l - ev.p()).hypot() > 0.5 / ev.zoom.max(1e-6)) {
-                    points.push(ev.p());
-                    pressure.push(ev.pressure);
-                }
+                pencil_add(&mut points, &mut pressure, ev);
                 self.pencil_finish(&points, &pressure)?;
             }
             Gesture::Connect { from, start } => self.connect_up(ev, from, start)?,
             Gesture::Erase { .. } => self.erase_up()?,
+            Gesture::InkLasso { points } => self.ink_lasso_up(ev, points)?,
             Gesture::Reattach { id, from, start } => self.reattach_up(ev, id, from, start)?,
             Gesture::Reshape { id, portion, start } => self.reshape_up(ev, id, portion, start)?,
+            Gesture::TableBorder(b, start) => self.table_border_up(ev, b, start)?,
             Gesture::TextSelect { .. } | Gesture::TextBox { .. } | Gesture::Marquee { .. } | Gesture::None => {}
             Gesture::PenDrag { .. } | Gesture::ShapeBuild { .. } | Gesture::Origin => {}
             Gesture::Vector(_) => self.commit_interaction()?,

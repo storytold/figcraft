@@ -27,12 +27,14 @@ finish-args:
   - --share=ipc
   # GPU access for the wgpu renderer (Vulkan, or GL as a fallback).
   - --device=dri
-  # Open/Save dialogs go through the file-chooser portal (rfd's xdg-portal backend) and
-  # drag-and-drop through the document portal, so picked files work anywhere without broad
-  # filesystem access. Pictures and Documents are granted so files passed by path (the command
-  # line, Open Recent, "Save" next to the original) work in the usual places.
+  # Open/Save dialogs go through the file-chooser portal (rfd's xdg-portal backend), so picked
+  # files work anywhere without broad filesystem access. Files passed by path need a grant: the
+  # command line, Open Recent, "Save" next to the original, and drag-and-drop, whose drop hands
+  # over the host path (winit reads only text/uri-list, not the document portal). Pictures,
+  # Documents and Downloads, where images are usually dragged from, are granted.
   - --filesystem=xdg-pictures
   - --filesystem=xdg-documents
+  - --filesystem=xdg-download
   # Network: update checks reach GitHub. The optional --control server still listens on
   # 127.0.0.1 in the sandbox. Home/host filesystem access is not granted.
   - --share=network

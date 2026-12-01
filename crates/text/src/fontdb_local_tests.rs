@@ -3,8 +3,6 @@
 //! once, only for the style text uses; when they come the face draws under the name it was
 //! offered with, and one that can't be read is dropped.
 
-use std::sync::Arc;
-
 use super::{CRAFT_FONTS, Face, FontBytes, FontDb, LocalFont, add_local_fonts, load_local_font, local_only, take_wanted_local_fonts};
 
 fn local(id: usize, family: &str, style: &str) -> LocalFont {
@@ -58,10 +56,11 @@ fn a_font_that_cant_be_read_is_dropped() {
 #[test]
 fn a_local_font_draws_under_the_name_it_was_offered_with() {
     // An embedded font stands in for the one on the computer (CI builds have craft-fonts).
-    let Some(bytes) = CRAFT_FONTS.first().map(|f| f.bytes.to_vec()) else {
+    let Some(embedded) = CRAFT_FONTS.first().map(|f| f.bytes) else {
         eprintln!("skipping: no embedded font to stand in for an installed one");
         return;
     };
+    let bytes = embedded.to_vec();
     let mut db = offered();
     db.find("Shop Sans", "Regular");
     assert_eq!(db.load_local(1, bytes.clone()).as_deref(), Some("Shop Sans"));
@@ -72,16 +71,20 @@ fn a_local_font_draws_under_the_name_it_was_offered_with() {
     // The family keeps its other styles waiting.
     let styles = db.styles("Shop Sans");
     assert!(styles.iter().any(|s| s == "Bold") && styles.iter().any(|s| s == "Light Italic"), "{styles:?}");
-    // A family the app has keeps its faces; the computer's styles it lacks wait beside them.
+    // A family the app has keeps its faces, and the computer's wait beside them: the styles it
+    // lacks, and those it has, which are asked for since an installed face wins (#2092).
     let mut db = FontDb::default();
-    let Some(mut face) = Face::from_bytes(FontBytes::Shared(Arc::new(bytes)), 0, Some("Brand Sans"), Some("Regular")) else { panic!("not a font") };
+    let Some(mut face) = Face::from_bytes(FontBytes::Static(embedded), 0, Some("Brand Sans"), Some("Regular")) else { panic!("not a font") };
     // A variable stand-in's named instances aren't this family's styles.
     face.instances.clear();
     db.add(face);
     assert!(db.add_local(vec![local(5, "Brand Sans", "Regular"), local(6, "Brand Sans", "Bold")]).is_empty(), "not a new family");
-    assert!(db.find("Brand Sans", "Regular").is_some() && db.wanted.is_empty());
+    assert!(db.find("Brand Sans", "Regular").is_some(), "the built-in face draws until the installed one comes");
+    assert_eq!(db.wanted, [5]);
+    assert_eq!(db.load_local(5, bytes).as_deref(), Some("Brand Sans"));
+    assert!(db.find("Brand Sans", "Regular").is_some_and(|f| !matches!(f.bytes, FontBytes::Static(_))), "the installed face wins");
     db.find("Brand Sans", "Bold");
-    assert_eq!(db.wanted, [6]);
+    assert_eq!(db.wanted, [5, 6]);
 }
 
 #[test]

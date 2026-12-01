@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 /// The manifest's file name.
 pub const MANIFEST_FILE: &str = "figcraft-plugin.json";
 /// The plugin API version this build implements (`api` in the manifest).
-pub const API_VERSION: u32 = 6;
+pub const API_VERSION: u32 = 7;
 /// Largest manifest read.
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 
@@ -401,8 +401,21 @@ impl Manifest {
 pub struct Panel {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
+    /// Where it shows; an older FigCraft ignores it and floats the panel.
+    #[serde(default)]
+    pub placement: Placement,
     #[serde(default)]
     pub controls: Vec<Param>,
+}
+
+/// Where a plugin's panel shows: a floating window over the canvas, or docked in the left
+/// sidebar, beside the File and Assets tabs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Placement {
+    #[default]
+    Floating,
+    Sidebar,
 }
 
 impl Panel {
