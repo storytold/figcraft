@@ -16,6 +16,8 @@ fn settle(u: &mut Ui) {
     for _ in 0..300 {
         u.frame(vec![]);
         if u.app.worker.as_ref().is_some_and(|w| !w.in_flight()) {
+            // A render that finished after this frame's poll is still waiting: show it before returning.
+            u.frame(vec![]);
             return;
         }
         std::thread::sleep(Duration::from_millis(10));
