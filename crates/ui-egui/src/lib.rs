@@ -131,6 +131,8 @@ mod field_ellipsis_tests;
 #[cfg(test)]
 mod field_tests;
 #[cfg(test)]
+mod field_wheel_tests;
+#[cfg(test)]
 mod font_menu_regrow_tests;
 #[cfg(test)]
 mod frame_label_tests;
