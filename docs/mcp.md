@@ -227,6 +227,10 @@ ArtCraft Launcher's agents switch for FigCraft.
 ## Conventions agents must know
 
 - Coordinates are **page units** (1 unit = 1 px at 100% zoom), x right, **y down**.
+- A layer id is its number (`12`), the `0:12` form, or the layer's link as Copy link to selection
+  (Cmd/Ctrl+L, also in the layer's right-click menu under Copy as) copies it: `figcraft://node/12`.
+  A user can paste that link into a prompt and it works as any tool's `id`/`ids`, and as the
+  layer's resource (#2295). It names the layer in the file in front (or the `document` given).
 - `create_node` and `set_properties` take `x`/`y` **relative to the parent frame** (the page when
   there is none, so they are page coordinates then). Groups and boolean groups have no coordinate
   space of their own: a layer in a group is placed in the frame (or on the page) the group is in.
@@ -2439,7 +2443,7 @@ A name a tool or command doesn't take (`run_command {args}` for `params`, a step
 | `figcraft://document` | The active document (like `inspect_document` at depth 8). |
 | `figcraft://commands` | The command catalog. |
 | `figcraft://comments` | Every open comment thread on every page, as JSON. |
-| `figcraft://node/{id}` (template) | One layer with children to depth 2. |
+| `figcraft://node/{id}` (template) | One layer with children to depth 2; the link Copy link to selection copies. |
 | `figcraft://command/{id}` (template) | One command's docs, e.g. `figcraft://command/layout.add`. |
 
 ## Prompts
