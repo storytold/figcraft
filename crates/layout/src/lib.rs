@@ -549,7 +549,7 @@ fn stretch_fill_across_hug_line(
         let cross = clamp_size(line_cross, it.min_cross, it.max_cross);
         let main = it.main_for_cross(cross, it.main);
         let (w, h) = if horizontal { (main, cross) } else { (cross, main) };
-        resize_child(doc, it.id, w, h, m);
+        resize_to_box(doc, it.id, w, h, m);
         let (w, h) = outer_size(doc, it.id);
         let (main, cross) = if horizontal { (w, h) } else { (h, w) };
         main_changed |= (main - it.main).abs() > 1e-9;
@@ -563,7 +563,7 @@ fn stretch_fill_across_hug_line(
 fn resize_fill_main_item(doc: &mut Document, it: &mut Item, cross: f64, horizontal: bool, m: &dyn Measure) {
     let cross = it.cross_for_main(it.main, cross);
     let (w, h) = if horizontal { (it.main, cross) } else { (cross, it.main) };
-    resize_child(doc, it.id, w, h, m);
+    resize_to_box(doc, it.id, w, h, m);
     let (w, h) = outer_size(doc, it.id);
     it.cross = if horizontal { h } else { w };
 }
@@ -577,7 +577,7 @@ struct HugStretch<'a> {
 }
 
 /// Scale magnitudes of an axis-aligned, non-collapsed child, in its parent's coordinates.
-fn trial_scales(n: &figcraft_doc::Node) -> Option<(f64, f64)> {
+fn axis_scales(n: &figcraft_doc::Node) -> Option<(f64, f64)> {
     let [sx, skew_y, skew_x, sy, _, _] = n.transform.as_coeffs();
     (skew_y.abs() < 1e-9 && skew_x.abs() < 1e-9 && sx.is_finite() && sy.is_finite() && sx != 0.0 && sy != 0.0).then_some((sx.abs(), sy.abs()))
 }
@@ -586,7 +586,7 @@ fn trial_scales(n: &figcraft_doc::Node) -> Option<(f64, f64)> {
 fn constrain_trial_items(doc: &Document, items: &mut [Item], horizontal: bool) -> bool {
     for it in items.iter_mut().filter(|it| it.fill_main || it.fill_cross) {
         let Some(n) = doc.node(it.id) else { return false };
-        let Some((sx, sy)) = trial_scales(n) else { return false };
+        let Some((sx, sy)) = axis_scales(n) else { return false };
         let (main_scale, cross_scale) = if horizontal { (sx, sy) } else { (sy, sx) };
         it.min_main = it.min_main.map(|v| v * main_scale);
         it.max_main = it.max_main.map(|v| v * main_scale);
@@ -616,7 +616,7 @@ fn constrain_trial_items(doc: &Document, items: &mut [Item], horizontal: bool) -
 /// A parent-space trial as local dimensions, only when the real resize can retain it.
 fn trial_local_size(doc: &Document, id: NodeId, w: f64, h: f64) -> Option<(f64, f64)> {
     let n = doc.node(id)?;
-    let (sx, sy) = trial_scales(n)?;
+    let (sx, sy) = axis_scales(n)?;
     let (w, h) = (w / sx, h / sy);
     if !w.is_finite() || !h.is_finite() || w < 0.0 || h < 0.0 {
         return None;
@@ -741,10 +741,6 @@ fn stretch_hug_line(
 ) {
     let (frame, cross_pads) = st.frame;
     let (inner_main, gap, auto_gap) = st.flow;
-    if settle_locked_hug_line(doc, items, lines, st, m) {
-        *line_extents = flow_line_extents(items, lines, gap);
-        return;
-    }
     let line = line_extents.first().map_or(0.0, |l| l.1);
     if !stretch_fill_across_hug_line(doc, items, line, (frame, cross_pads), st.horizontal, m) {
         return;
@@ -782,7 +778,7 @@ fn place_flow_line(doc: &mut Document, items: &[Item], line: &[usize], al: &Auto
         };
         if it.fill_cross && wraps {
             let (w, h) = if horizontal { (it.main, cross_size) } else { (cross_size, it.main) };
-            resize_child(doc, it.id, w, h, m);
+            resize_to_box(doc, it.id, w, h, m);
         }
         let (x, y) = if horizontal { (pos, cross_pos + off) } else { (cross_pos + off, pos) };
         place(doc, it.id, x, y);
@@ -858,7 +854,7 @@ pub fn layout_frame(doc: &mut Document, frame: NodeId, m: &dyn Measure) {
             let cross = clamp_size(inner_cross_fixed, it.min_cross, it.max_cross);
             let main = it.main_for_cross(cross, it.main);
             let (w, h) = if horizontal { (main, cross) } else { (cross, main) };
-            resize_child(doc, it.id, w, h, m);
+            resize_to_box(doc, it.id, w, h, m);
             let (w, h) = outer_size(doc, it.id);
             it.main = if horizontal { w } else { h };
         }
@@ -869,18 +865,24 @@ pub fn layout_frame(doc: &mut Document, frame: NodeId, m: &dyn Measure) {
 
     // Share each line's free space among its fill children.
     distribute_flow_lines(&mut items, &lines, inner_main_fixed, gap, auto_gap);
-    // Fill children take their main size now, so their cross size (wrapped text, a hugging frame)
-    // is final before the lines and the frame are sized.
-    for it in items.iter_mut().filter(|it| it.fill_main) {
-        let cross = if it.fill_cross && !wraps && !hug_cross { clamp_size(inner_cross_fixed, it.min_cross, it.max_cross) } else { it.cross };
-        resize_fill_main_item(doc, it, cross, horizontal, m);
+    let cross_pads = if horizontal { pt + pb } else { pl + pr };
+    let stretch = (hug_cross && !wraps).then_some(HugStretch { frame: (&fcl, cross_pads), horizontal, flow: (inner_main_fixed, gap, auto_gap) });
+    // Coupled ratio-locked children settle from their original geometry, before any of them is
+    // resized: an intermediate size (zero wide, say) would flatten a vector's path or clamp a
+    // nested layer's constraints for good.
+    if baseline && stretch.is_some() {
+        set_baselines(doc, &mut items, m);
     }
-    if baseline {
-        // A layer without a text baseline (an icon, a shape, a frame holding no text) sits on the
-        // line with its bottom edge: "the bottoms of the icon and the word home are aligned on the
-        // red line" (Use the horizontal and vertical flows in auto layout; #1825).
-        for it in items.iter_mut().filter(|it| !it.fill_cross) {
-            it.baseline = item_baseline(doc, it.id, m, 0).or(Some(it.cross));
+    let settled = stretch.as_ref().is_some_and(|st| settle_locked_hug_line(doc, &mut items, &lines, st, m));
+    if !settled {
+        // Fill children take their main size now, so their cross size (wrapped text, a hugging
+        // frame) is final before the lines and the frame are sized.
+        for it in items.iter_mut().filter(|it| it.fill_main) {
+            let cross = if it.fill_cross && !wraps && !hug_cross { clamp_size(inner_cross_fixed, it.min_cross, it.max_cross) } else { it.cross };
+            resize_fill_main_item(doc, it, cross, horizontal, m);
+        }
+        if baseline {
+            set_baselines(doc, &mut items, m);
         }
     }
 
@@ -889,10 +891,8 @@ pub fn layout_frame(doc: &mut Document, frame: NodeId, m: &dyn Measure) {
     // A hugging frame's single line: children filling the cross axis take its size now (the
     // largest child that doesn't fill, a fill child's min counted, the frame's own min/max
     // applied). A text that reflows at its new width changes the main sizes, so measure again.
-    let cross_pads = if horizontal { pt + pb } else { pl + pr };
-    if hug_cross && !wraps {
-        let stretch = HugStretch { frame: (&fcl, cross_pads), horizontal, flow: (inner_main_fixed, gap, auto_gap) };
-        stretch_hug_line(doc, &mut items, &lines, &mut line_extents, &stretch, m);
+    if let Some(st) = stretch.as_ref().filter(|_| !settled) {
+        stretch_hug_line(doc, &mut items, &lines, &mut line_extents, st, m);
     }
 
     // Container size (on a hugging axis fill children can't fill: they count with their own size).
@@ -984,6 +984,22 @@ fn distribute(items: &mut [Item], mut open: Vec<usize>, free: f64) {
         free = free.max(0.0);
         open = sized.into_iter().filter(|(_, want, v)| !frozen(*want, *v)).map(|(i, _, _)| i).collect();
     }
+}
+
+/// Baseline alignment: a layer without a text baseline (an icon, a shape, a frame holding no text)
+/// sits on the line with its bottom edge: "the bottoms of the icon and the word home are aligned
+/// on the red line" (Use the horizontal and vertical flows in auto layout; #1825).
+fn set_baselines(doc: &Document, items: &mut [Item], m: &dyn Measure) {
+    for it in items.iter_mut().filter(|it| !it.fill_cross) {
+        it.baseline = item_baseline(doc, it.id, m, 0).or(Some(it.cross));
+    }
+}
+
+/// Resize a flow child so its box in the parent comes out `w` × `h`: an axis-aligned scale or
+/// flip is divided out of its own size. A rotated child takes the box as its own size, as before.
+fn resize_to_box(doc: &mut Document, id: NodeId, w: f64, h: f64, m: &dyn Measure) {
+    let (w, h) = doc.node(id).and_then(axis_scales).map_or((w, h), |(sx, sy)| (w / sx, h / sy));
+    resize_child(doc, id, w, h, m);
 }
 
 fn resize_child(doc: &mut Document, id: NodeId, w: f64, h: f64, m: &dyn Measure) {

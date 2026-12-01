@@ -734,3 +734,67 @@ fn fourth_review_scaled_coupled_children_commit_the_trial_in_local_space() {
         }
     }
 }
+
+/// A 300-wide row hugging its height: a ratio-locked `first` filling the width, and a 300 × 300
+/// ratio-locked rectangle filling the height that leaves `first` no width before they settle.
+fn zero_width_coupled_row(first: NodeKind) -> (Document, NodeId, NodeId) {
+    let (mut d, f, k) = setup(LayoutMode::Horizontal);
+    let parent = d.get_mut(f).unwrap();
+    parent.child_layout.sizing_v = Sizing::Hug;
+    let al = parent.layout.as_mut().unwrap();
+    al.padding = [0.0; 4];
+    al.gap = 0.0;
+    for (i, id) in k.iter().enumerate() {
+        let n = d.get_mut(*id).unwrap();
+        (n.width, n.height) = if i == 0 { (100.0, 100.0) } else { (300.0, 300.0) };
+        n.constrain_proportions = true;
+        (n.child_layout.sizing_h, n.child_layout.sizing_v) = if i == 0 { (Sizing::Fill, Sizing::Fixed) } else { (Sizing::Fixed, Sizing::Fill) };
+    }
+    d.get_mut(k[0]).unwrap().kind = first;
+    (d, f, k[0])
+}
+
+#[test]
+fn fifth_review_coupled_fills_settle_from_their_original_geometry() {
+    let square = [Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 100.0), Point::new(0.0, 100.0)];
+    let (mut d, f, a) = zero_width_coupled_row(NodeKind::Vector { network: figcraft_doc::VectorNetwork::from_points(&square, true) });
+    layout_frame(&mut d, f, &NoMeasure);
+    let n = d.node(a).unwrap();
+    let b = match &n.kind {
+        NodeKind::Vector { network } => network.bounds(),
+        _ => None,
+    }
+    .unwrap();
+    assert!(n.width > 0.0 && (b.width() - n.width).abs() < 1e-6, "the path must follow the settled size, not collapse: {b:?} in {}", n.width);
+
+    let (mut d, f, a) = zero_width_coupled_row(NodeKind::Frame);
+    let c = d.create(a, NodeKind::Rectangle, "Pinned", 0.0, 40.0, 100.0, 20.0).unwrap();
+    d.get_mut(c).unwrap().constraints = figcraft_doc::Constraints { horizontal: HConstraint::LeftRight, vertical: VConstraint::TopBottom };
+    layout_frame(&mut d, f, &NoMeasure);
+    let (fw, fh) = (d.node(a).unwrap().width, d.node(a).unwrap().height);
+    let (_, y, w, h) = pos(&d, c);
+    assert!((y - 40.0).abs() < 1e-6 && (fh - y - h - 40.0).abs() < 1e-6, "both vertical margins must hold: {y} {h} in {fh}");
+    assert!((fw - w).abs() < 1e-6, "no intermediate size may clamp the pinned child: {w} in {fw}");
+}
+
+#[test]
+fn fifth_review_scaled_fills_take_their_slot_and_keep_their_ratio() {
+    for locked in [false, true] {
+        let (mut d, f, k) = setup(LayoutMode::Horizontal);
+        let parent = d.get_mut(f).unwrap();
+        parent.layout.as_mut().unwrap().padding = [0.0; 4];
+        parent.layout.as_mut().unwrap().gap = 0.0;
+        d.get_mut(k[1]).unwrap().width = 0.0;
+        let n = d.get_mut(k[0]).unwrap();
+        (n.width, n.height) = (100.0, 100.0);
+        n.transform = Affine::new([2.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        n.constrain_proportions = locked;
+        n.child_layout.sizing_h = Sizing::Fill;
+        layout_frame(&mut d, f, &NoMeasure);
+        let (w, h) = outer_size(&d, k[0]);
+        assert!((w - 300.0).abs() < 1e-6, "the scaled box must fill its slot, not twice it: {w}");
+        assert!((h - if locked { 150.0 } else { 100.0 }).abs() < 1e-6, "the box keeps its ratio when locked: {h}");
+        layout_frame(&mut d, f, &NoMeasure);
+        assert_eq!((w, h), outer_size(&d, k[0]), "the next layout must keep the box");
+    }
+}
