@@ -109,7 +109,9 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         "plugin.import" => crate::plugins_ui::import_dialog(app),
         "file.import" => app.import_dialog(false),
         "file.placeImage" => app.import_dialog(true),
-        "file.save" => app.save(),
+        "file.save" => {
+            app.save();
+        }
         "file.saveAs" => app.save_as_dialog(),
         "file.openRecent" => {
             app.ui.home = true;

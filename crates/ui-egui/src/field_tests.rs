@@ -1262,6 +1262,9 @@ fn a_deferred_field_save_keeps_its_document_when_the_next_input_switches_tabs() 
         for _ in 0..3 {
             u.frame(vec![]);
         }
+        // The Save writes in the background and commits once polled.
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::control_async::wait_for_saves(&mut u.app, &u.ctx);
         assert_eq!(u.app.session.ds().unwrap().uid, other_uid, "saving A restores the front tab B");
         assert!(u.app.session.ds().unwrap().is_dirty(), "B was not saved");
         assert_eq!(std::fs::read(&other).unwrap(), other_bytes, "B's file was not overwritten");

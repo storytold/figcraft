@@ -255,3 +255,39 @@ fn a_windows_queued_input_keeps_its_own_roots() {
     assert!(app.applied_roots.is_some(), "the other window's agent batch keeps its roots");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A control Save As to the file a background Save is still writing waits in the control queue
+/// for it, then writes: the newest snapshot is the one left on disk.
+#[test]
+fn a_queued_control_save_as_lands_after_a_background_save() {
+    let dir = folder("queued-save-as");
+    let roots = Arc::new(Roots::new(&[dir.display().to_string()], &[dir.display().to_string()]).unwrap());
+    let file = dir.join("doc.figcraft");
+    let ctx = crate::framework::headless_context();
+    let mut time = 0.0;
+    let mut app = app_with_file(&ctx, &file, &mut time);
+    app.session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    app.save();
+    assert!(app.async_control.writing(), "the Save writes in the background");
+    app.session.execute("shape.rectangle", &json!({"x": 20, "y": 0, "width": 10, "height": 10})).unwrap();
+    let rx = request(&mut app, "engine.execute", json!({"command": "file.saveAs", "params": {"path": file.display().to_string()}}), &roots);
+    let start = std::time::Instant::now();
+    let reply = loop {
+        assert!(start.elapsed() < std::time::Duration::from_secs(20), "the Save As is answered");
+        logic(&ctx, &mut app);
+        app.before_input(&ctx);
+        let mut out = ctx.run_ui(RawInput::default(), |ui| app.ui(ui));
+        out.textures_delta.clear();
+        if let Ok(reply) = rx.try_recv() {
+            break reply.result;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert!(reply.is_ok(), "{reply:?}");
+    assert!(!app.async_control.has_in_flight(), "the background Save committed before the Save As ran");
+    let mut reopened = Session::empty();
+    reopened.execute("file.open", &json!({"path": file.display().to_string()})).unwrap();
+    let ds = reopened.ds().unwrap();
+    assert_eq!(ds.doc.get(ds.page).unwrap().children.len(), 2, "the file holds the newest snapshot");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -139,6 +139,41 @@ fn the_close_prompts_save_waits_for_a_save_in_flight() {
 }
 
 #[test]
+fn a_held_save_that_fails_on_a_clean_document_keeps_a_waiting_quit_open() {
+    let (mut app, dir, path) = saved_app("held-save-fail");
+    let ctx = egui::Context::default();
+    // Another program changed the file: a Save of this (clean) document now refuses to write
+    // over it, and says so.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(&path, b"changed elsewhere, and longer than before").unwrap();
+    crate::control_async::hold_for_test(&mut app);
+    crate::windows::quit(&mut app, &ctx);
+    assert!(app.ui.quit, "the quit waits for the held Save");
+    settle(&mut app, &ctx);
+    assert!(!app.ui.quit, "the failed Save keeps the app open so its error is seen");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn closing_a_tab_with_save_waits_for_a_save_in_flight() {
+    let (mut app, dir, path) = saved_app("tab-close-save");
+    let ctx = egui::Context::default();
+    rectangle(&mut app, 0);
+    app.save();
+    rectangle(&mut app, 20);
+    let uid = app.session.docs[app.session.active].uid;
+    app.ui.close_tab = Some(crate::windows::TabClose::Save(uid));
+    crate::windows::confirm_close_tab(&mut app, &ctx);
+    assert!(app.ui.close_tab.is_some(), "it waits for the save in flight");
+    assert!(app.session.docs.iter().any(|d| d.uid == uid), "the tab stays open meanwhile");
+    settle(&mut app, &ctx);
+    crate::windows::confirm_close_tab(&mut app, &ctx);
+    assert!(app.ui.close_tab.is_none());
+    assert_eq!(rectangles_in(&path), 2, "the newest snapshot is the last write");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn quitting_waits_for_a_save_still_writing() {
     let (mut app, dir, path) = saved_app("quit-wait");
     let ctx = egui::Context::default();

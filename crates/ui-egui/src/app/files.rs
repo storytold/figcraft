@@ -95,7 +95,9 @@ impl FigApp {
         self.show_error(i18n::trf("{name} wasn't saved: {why}", &[("name", &name), ("why", &why)]));
     }
 
-    pub fn save(&mut self) {
+    /// Save the file in front. Returns `false` when the save failed (its error is shown); `true`
+    /// when it saved, started writing, waits behind another save, or asked where (Save as).
+    pub fn save(&mut self) -> bool {
         // A branch tab saves its main file.
         let tab = figcraft_engine::branches::file_tab(&self.session);
         // A path ending in .fig is never saved over silently: a .fig destination is an export copy.
@@ -108,18 +110,25 @@ impl FigApp {
         if native_path {
             // Another save in flight: this one waits for it (see `control_async`).
             #[cfg(not(target_arch = "wasm32"))]
-            if crate::control_async::hold_ui_save(self) || crate::control_async::spawn_ui_save(self) {
-                return;
+            {
+                if crate::control_async::hold_ui_save(self) {
+                    return true;
+                }
+                if let Some(started) = crate::control_async::spawn_ui_save(self) {
+                    return started;
+                }
             }
-            if self.run("file.save", json!({})).is_some() {
-                self.toast(i18n::tr("Saved"));
+            if self.run("file.save", json!({})).is_none() {
+                return false;
             }
+            self.toast(i18n::tr("Saved"));
         } else if let Some(name) = self.services.host_file().filter(|n| is_document_file(n)) {
             // A host-opened document is saved as the file the host gave: the host updates that file.
             self.save_download(Some(&name));
         } else {
             self.save_as_dialog();
         }
+        true
     }
 
     pub fn open_dialog(&mut self) {

@@ -89,7 +89,9 @@ fn save_as_menu_and_first_save_open_the_platform_picker_directly_with_both_exten
         match action {
             "direct" => app.save_as_dialog(),
             "menu" => crate::menus::invoke(&mut app, "file.saveAs"),
-            "first" => app.save(),
+            "first" => {
+                app.save();
+            }
             _ => panic!("unknown save action {action}"),
         }
         app.poll_dialog(&egui::Context::default());

@@ -622,12 +622,20 @@ pub(crate) fn confirm_close_tab(app: &mut FigApp, ctx: &Context) {
             }
         }
         TabClose::Save(_) => {
-            app.ui.close_tab = None;
-            // Saving acts on the file shown.
-            app.session.active = i;
             let native = app.session.docs.get(i).and_then(|d| d.path.as_deref()).is_some_and(|p| {
                 !std::path::Path::new(p).extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| e.eq_ignore_ascii_case("fig"))
             });
+            // A save writing or held: saving now could finish before it, and its older snapshot
+            // would land on the file after. The step stays and is asked again each pass until
+            // that save committed; the tab closes only once this save succeeded.
+            #[cfg(not(target_arch = "wasm32"))]
+            if native && crate::control_async::save_waits(app) {
+                crate::repaint_in(ctx, 0.05);
+                return;
+            }
+            app.ui.close_tab = None;
+            // Saving acts on the file shown.
+            app.session.active = i;
             if !native {
                 app.ui.close_tab = Some(TabClose::AfterSaveAs(uid));
                 app.save_as_dialog();

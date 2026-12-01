@@ -206,11 +206,7 @@ fn run_held_save(app: &mut FigApp, ctx: &Context) {
 /// Run one held save for the tab in front. Returns whether it saved or started writing (a
 /// background Save that fails later cancels a waiting quit from [`poll`]).
 fn run_held(app: &mut FigApp, held: &HeldSave) -> bool {
-    let Some(path) = &held.path else {
-        let writing = app.async_control.in_flight;
-        app.save();
-        return app.async_control.in_flight > writing || app.session.docs.iter().find(|d| d.uid == held.uid).is_some_and(|d| !d.is_dirty());
-    };
+    let Some(path) = &held.path else { return app.save() };
     // A name typed without an extension was checked for an existing file when it was chosen,
     // not since: check again, as then, before writing.
     if !held.confirmed {
@@ -242,16 +238,23 @@ pub(crate) fn wait_for_saves(app: &mut FigApp, ctx: &Context) {
     }
 }
 
+/// Test hook: hold a Save of the tab in front as if another save were writing.
+#[cfg(test)]
+pub(crate) fn hold_for_test(app: &mut FigApp) {
+    let uid = app.session.docs[app.session.active].uid;
+    app.async_control.held.push(HeldSave { uid, path: None, confirmed: true, roots: None });
+}
+
 /// Test hook: background saves writing, and saves held.
 #[cfg(test)]
 pub(crate) fn counts(app: &FigApp) -> (usize, usize) {
     (app.async_control.in_flight, app.async_control.held.len())
 }
 
-/// Spawn a background native save for the UI Save action (`Cmd/Ctrl+S`). Returns `true` if handled
-/// (either spawned or failed with an error toast), or `false` to fall back to synchronous save /
-/// Save As dialog.
-pub(crate) fn spawn_ui_save(app: &mut FigApp) -> bool {
+/// Spawn a background native save for the UI Save action (`Cmd/Ctrl+S`). Returns `Some(true)`
+/// when it started writing, `Some(false)` when it failed (the error is shown), or `None` to fall
+/// back to a synchronous save or the Save As dialog.
+pub(crate) fn spawn_ui_save(app: &mut FigApp) -> Option<bool> {
     // The scope the Save runs in: the window's automation roots, or the roots of the agent batch
     // that pressed it (the same roots `windows::guard` applies), so the worker's write stays
     // confined as a synchronous save would.
@@ -271,15 +274,15 @@ pub(crate) fn spawn_ui_save(app: &mut FigApp) -> bool {
             match spawned {
                 Ok(_) => {
                     app.async_control.in_flight += 1;
-                    true
+                    Some(true)
                 }
-                Err(_) => false,
+                Err(_) => None,
             }
         }
-        Ok(None) => false,
+        Ok(None) => None,
         Err(err) => {
             app.show_error(err.to_string());
-            true
+            Some(false)
         }
     }
 }
