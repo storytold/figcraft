@@ -156,7 +156,10 @@ what commands return (`collab.files` says `hasOwnerToken: true`). Whoever can re
 manage your online files; a list of at most 200 files is kept (the one opened longest ago makes
 room). The files are the ones published **from this computer**: another computer of yours doesn't
 know them unless you manage them there with the token. A file published with the server's key has
-no owner token and belongs to the server's operator: it isn't listed.
+no owner token and belongs to the server's operator: it isn't listed. Its operator manages it with
+**Files on a server…** at the top of the list instead: with the server's address and key it lists
+every file the server keeps, and **Remove from server…** on one asks first, then deletes it and its
+links for everyone (whoever is in it is disconnected). The key stays in that window; it isn't saved.
 
 Scripts and agents use `collab.files {refresh?}`, `collab.openFile {file}`,
 `collab.forgetFile {file}` and `collab.manageFile {file, action}` ([MCP](mcp.md#live-sessions)).
@@ -251,7 +254,10 @@ which other files use without anyone copying the library file around.
   newer version at once and then every 30 seconds (a few bytes when nothing changed) and shows
   **Library updates available**; accepting keeps instance overrides. While the server can't be
   reached, the last version fetched stays in use. The file keeps the link, token included:
-  sharing that file shares read access to the library.
+  sharing that file shares read access to the library. When the library file is on the server's
+  team list, its team-list link (`figcraft://join?…&team=1`, from **Your online files**) can be
+  added instead: the app asks the server for the file's link each time, so the file keeps no
+  token, and the library is reached only while the file stays shared (#2434).
 - **Only libraries you chose are checked by themselves.** The app asks only about team libraries
   you added or checked on this computer (kept as hashes of their links in the preferences). A file
   someone sent you that names another one contacts nothing when you open it: **Assets ▸ Libraries**

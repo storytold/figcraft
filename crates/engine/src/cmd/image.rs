@@ -8,6 +8,8 @@ use super::{CommandSpec, ok};
 use crate::params::{f64_of, get, req_index, req_string, req_targets, string, targets};
 use crate::{EngineError, Result, Session, bad, spec};
 
+mod vectorize;
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         spec!(
@@ -47,6 +49,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "{ids? (one layer), index? (an image fill; default its top visible one)} → {id, index}: the image fill switches to Crop, keeping the picture where it was, and the canvas enters crop mode on it",
             true,
             crop
+        ),
+        spec!(
+            "image.vectorize",
+            "Vectorize",
+            "{ids?, colors? (1–32, default 8), detail? (0–1, default 0.5: more pixels traced, smaller specks kept, outlines closer to them), keepOriginal? (default false: the layer is replaced; true hides it under the result)} → {ids}: each layer's visible image fills, as they draw in its box, traced into a group of filled vector layers in its place, one per colour, the largest area at the bottom and each reaching under the ones above it; transparent areas get none. Layers without an image fill are refused",
+            true,
+            vectorize::vectorize
         ),
         spec!("image.presets", "Image presets", "{} → {builtIn: [{id, label, filters}], saved: [{name, filters}]}", false, |s, _| {
             let built_in: Vec<Value> = ImageFilters::PRESETS.iter().map(|(id, label, f)| json!({"id": id, "label": label, "filters": f})).collect();

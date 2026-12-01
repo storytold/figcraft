@@ -272,6 +272,15 @@ fn list_commands_filters() {
     let some = some.as_str().unwrap();
     assert!(some.contains("align.left") && !some.contains("file.save"));
     assert!(c.ok("list_commands", json!({"filter": "zzzzzz"})).as_str().unwrap().contains("no command"));
+    // Brief (#2534): every command, a fraction of the size; the filter skips parameter docs.
+    let brief = c.ok("list_commands", json!({"brief": true}));
+    let brief = brief.as_str().unwrap();
+    assert_eq!(brief.lines().count(), all.lines().count(), "the same commands");
+    assert!(brief.len() * 2 < all.len(), "much smaller: {} vs {}", brief.len(), all.len());
+    let by_params = c.ok("list_commands", json!({"filter": "rootFontSize"}));
+    assert!(by_params.as_str().unwrap().contains("inspect.code"), "a full listing matches parameter docs");
+    assert!(c.ok("list_commands", json!({"filter": "rootFontSize", "brief": true})).as_str().unwrap().contains("no command"));
+    assert!(c.err("list_commands", json!({"brief": "yes"})).contains("brief"));
 }
 
 #[test]

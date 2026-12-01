@@ -225,14 +225,15 @@ pub(super) fn cut(s: &mut Session, p: &Value) -> Result<Value> {
 /// copied main is pasted as an instance of it; in another file, as an instance of it from the
 /// library the source file publishes, and as a copy of it when that library doesn't offer it.
 pub fn paste_into(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>) -> Result<Vec<NodeId>> {
-    paste_layers(s, parent, at, false)
+    paste_layers(s, parent, at, false, false)
 }
 
 /// [`paste_into`]. With `as_variants`, copied variants pasted into `parent`, their own set, are
 /// deep copies (new variants, as Duplicate makes) and the set grows to hold them. Only a plain
 /// paste with that set, or a layer in it, selected asks for this; every other paste of a copied
-/// main, into another set too, still makes an instance.
-fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_variants: bool) -> Result<Vec<NodeId>> {
+/// main, into another set too, still makes an instance. With `mains_as_instances`, mains copied
+/// inside the layers also paste as instances of the originals, within the file they were copied in.
+fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_variants: bool, mains_as_instances: bool) -> Result<Vec<NodeId>> {
     let clip = s.clipboard.clone();
     if clip.nodes.is_empty() {
         return Err(EngineError::Disabled("edit.paste".into(), "the clipboard is empty".into()));
@@ -283,6 +284,12 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
         keep_a_cropped_images_proportions(doc, pasted, into);
         out.push(pasted);
         all.extend(map);
+    }
+    if mains_as_instances && copy_local {
+        for (copy, instance) in crate::components::mains_to_instances(doc, &all)? {
+            out.iter_mut().filter(|c| **c == copy).for_each(|c| *c = instance);
+        }
+        all.retain(|_, c| doc.contains(*c));
     }
     if into_set {
         crate::cmd::component::fit_set(doc, parent);
@@ -388,7 +395,7 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     };
-    let ids = paste_layers(s, parent, at, variants_set.is_some())?;
+    let ids = paste_layers(s, parent, at, variants_set.is_some(), super::mains_as_instances("edit.paste", p)?)?;
     if let Some(sel) = sibling_of {
         let above = s.doc()?.index_in_parent(sel).map(|ix| ix + 1);
         move_above(s, &ids, parent, above)?;

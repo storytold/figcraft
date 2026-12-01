@@ -63,6 +63,7 @@ pub use content::synthetic;
 pub use content::synthetic_ds;
 pub use content::templates;
 pub use content::textfit;
+pub use design::contrast;
 pub use dev::annotations;
 pub use dev::asset_handoff;
 pub use dev::code_connect;
@@ -191,7 +192,11 @@ mod al_behaviour_tests;
 #[cfg(test)]
 mod al_content_align_tests;
 #[cfg(test)]
+mod al_direction_tests;
+#[cfg(test)]
 mod al_drag_tests;
+#[cfg(test)]
+mod al_grid_tests;
 #[cfg(test)]
 mod al_keys_tests;
 #[cfg(test)]
@@ -221,17 +226,35 @@ mod batch_undo_snapshot_tests;
 #[cfg(test)]
 mod binding_lists_tests;
 #[cfg(test)]
+mod board_code_gutter_tests;
+#[cfg(test)]
 mod board_code_tests;
 #[cfg(test)]
 mod board_connected_tests;
 #[cfg(test)]
 mod board_connector_tests;
 #[cfg(test)]
+mod board_eraser_tests;
+#[cfg(test)]
 mod board_grid_tests;
+#[cfg(test)]
+mod board_ink_lasso_tests;
+#[cfg(test)]
+mod board_link_tests;
+#[cfg(test)]
+mod board_mindmap_down_tests;
+#[cfg(test)]
+mod board_mindmap_outline_tests;
+#[cfg(test)]
+mod board_mindmap_sides_tests;
 #[cfg(test)]
 mod board_mindmap_tests;
 #[cfg(test)]
 mod board_reshape_tests;
+#[cfg(test)]
+mod board_route_around_tests;
+#[cfg(test)]
+mod board_table_columns_tests;
 #[cfg(test)]
 mod board_table_paste_tests;
 #[cfg(test)]
@@ -293,6 +316,8 @@ mod convert_container_tests;
 #[cfg(test)]
 mod cursor_tests;
 #[cfg(test)]
+mod custom_keys_tests;
+#[cfg(test)]
 mod dark_page_text_tests;
 #[cfg(test)]
 mod dash_cap_tests;
@@ -329,6 +354,8 @@ mod double_click_tests;
 #[cfg(test)]
 mod draw_tools_tests;
 #[cfg(test)]
+mod duplicate_as_instances_tests;
+#[cfg(test)]
 mod duplicate_map_tests;
 #[cfg(test)]
 mod duplicate_spacing_tests;
@@ -342,6 +369,8 @@ mod export_behaviour_tests;
 mod export_bench_tests;
 #[cfg(test)]
 mod export_depth_tests;
+#[cfg(test)]
+mod export_layout_tests;
 #[cfg(test)]
 mod export_profile_tests;
 #[cfg(test)]
@@ -383,9 +412,13 @@ mod gesture_preview_tests;
 #[cfg(test)]
 mod gradient_shorthand_tests;
 #[cfg(test)]
+mod grid_object_snap_tests;
+#[cfg(test)]
 mod group_panic_tests;
 #[cfg(test)]
 mod guide_snap_tests;
+#[cfg(test)]
+mod heic_import_tests;
 #[cfg(test)]
 mod hide_publishing_tests;
 #[cfg(test)]
@@ -402,6 +435,8 @@ mod image_crop_tests;
 mod image_hit_tests;
 #[cfg(test)]
 mod image_readable_tests;
+#[cfg(test)]
+mod image_vectorize_tests;
 #[cfg(test)]
 mod images_left_in_file_tests;
 #[cfg(test)]
@@ -433,6 +468,8 @@ mod keymap_tests;
 #[cfg(test)]
 mod layout_suggest_tests;
 #[cfg(test)]
+mod layout_sweep_tests;
+#[cfg(test)]
 mod library_asset_counts_tests;
 #[cfg(test)]
 mod library_beacon_tests;
@@ -440,6 +477,8 @@ mod library_beacon_tests;
 mod library_path_tests;
 #[cfg(test)]
 mod library_range_styles_tests;
+#[cfg(test)]
+mod library_relative_link_tests;
 #[cfg(test)]
 mod library_style_hops_tests;
 #[cfg(test)]
@@ -477,11 +516,15 @@ mod move_shortcut_tests;
 #[cfg(test)]
 mod moved_by_tests;
 #[cfg(test)]
+mod multi_select_depth_tests;
+#[cfg(test)]
 mod nested_override_tests;
 #[cfg(test)]
 mod node_create_tree_tests;
 #[cfg(test)]
 mod node_find_tests;
+#[cfg(test)]
+mod node_link_tests;
 #[cfg(test)]
 mod node_set_refusals_tests;
 #[cfg(test)]
@@ -616,6 +659,8 @@ mod select_area_tests;
 mod selection_behaviour_tests;
 #[cfg(test)]
 mod selection_depth_tests;
+#[cfg(test)]
+mod server_files_tests;
 #[cfg(test)]
 mod server_kept_tests;
 #[cfg(test)]

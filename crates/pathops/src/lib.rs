@@ -36,6 +36,9 @@ mod round_tests;
 mod rounded_side_strokes_tests;
 #[cfg(test)]
 mod sides_tests;
+pub mod trace;
+#[cfg(test)]
+mod trace_tests;
 pub mod width;
 #[cfg(test)]
 mod width_tests;

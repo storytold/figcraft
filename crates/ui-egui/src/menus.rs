@@ -69,11 +69,11 @@ pub fn record_recent(app: &mut FigApp, key: &str) {
     r.truncate(figcraft_engine::MAX_RECENT_ACTIONS);
 }
 
-/// Put `id`'s link (`figcraft://node/<id>`) on the clipboard and say so. It goes through the
+/// Put `id`'s link ([`figcraft_doc::NodeId::link`]) on the clipboard and say so. It goes through the
 /// control-channel fence (`clipboard_set_text`): a synthetic gesture never replaces the user's
 /// clipboard.
 pub(crate) fn copy_link(app: &mut FigApp, id: figcraft_doc::NodeId) {
-    app.clipboard_set_text(&format!("figcraft://node/{}", id.0));
+    app.clipboard_set_text(&id.link());
     app.toast(tr("Link copied"));
 }
 
@@ -513,10 +513,13 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                     .ok()
                     .filter(|doc| figcraft_engine::cmd::component::can_combine_variants(doc, &app.session.selection()))
                     .map(|_| i18n::command("component.combineVariants", "Combine as variants"));
-                // One layer with an image fill can be cropped (judged on the selection, as above).
-                let crop = app.session.doc().ok().is_some_and(|doc| {
-                    matches!(app.session.selection().as_slice(), [id] if doc.node(*id).and_then(figcraft_engine::cmd::image::top_image_fill).is_some())
+                // Layers with an image fill can be vectorized, and one of them cropped (judged on the
+                // selection, as above).
+                let sel = app.session.selection();
+                let images = app.session.doc().ok().is_some_and(|doc| {
+                    !sel.is_empty() && sel.iter().all(|id| doc.node(*id).and_then(figcraft_engine::cmd::image::top_image_fill).is_some())
                 });
+                let crop = images && sel.len() == 1;
                 let copy_link = i18n::command("edit.copyLink", "Copy link to selection");
                 let mut entries: Vec<(&str, &str)> = if has_sel {
                     vec![
@@ -578,8 +581,11 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                 {
                     entries.insert(at + 1, (label, "component.combineVariants"));
                 }
-                if crop && let Some(at) = entries.iter().position(|e| e.1 == "object.mask") {
-                    entries.insert(at + 1, (tr("Crop image"), "image.crop"));
+                if images && let Some(at) = entries.iter().position(|e| e.1 == "object.mask") {
+                    entries.insert(at + 1, (tr("Vectorize"), "image.vectorize"));
+                    if crop {
+                        entries.insert(at + 1, (tr("Crop image"), "image.crop"));
+                    }
                 }
                 // An instance's actions reach its main component: replace "Create component" with
                 // "Go to main component" (as in Figma's context menu).

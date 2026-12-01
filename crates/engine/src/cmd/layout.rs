@@ -1,5 +1,8 @@
 //! Auto layout commands beyond `layout.add` / `layout.remove` (in `structure`) and the layout
-//! keys of `node.set` (gap, padding, alignment, sizing, min/max, absolute, grid cells): grid tracks.
+//! keys of `node.set` (gap, padding, alignment, sizing, min/max, absolute, grid cells): grid tracks
+//! and the tidy sweep.
+
+mod sweep;
 
 use figcraft_doc::{GridTrack, LayoutMode, Sizing};
 use serde_json::Value;
@@ -10,13 +13,29 @@ use crate::params::{get, num, req_num, req_targets, string};
 use crate::{Result, Session, bad, spec};
 
 pub fn specs() -> Vec<CommandSpec> {
-    vec![spec!(
-        "layout.setTrack",
-        "Set grid track size",
-        "{ids?, axis: columns|rows, index (0-based), sizing: fixed|hug|fill, value? (fixed: px, default the track's current size; fill: fr, default 1)}",
-        true,
-        set_track
-    )]
+    vec![
+        spec!(
+            "layout.setTrack",
+            "Set grid track size",
+            "{ids?, axis: columns|rows, index (0-based), sizing: fixed|hug|fill, value? (fixed: px, default the track's current size; fill: fr, default 1)}",
+            true,
+            set_track
+        ),
+        spec!(
+            "layout.fixSweep",
+            "Tidy auto layout",
+            "{ids?} — in these layers and everything inside them: auto layout gap and padding to whole pixels (not where a variable sets them), then `layout.detachAbsolutes`; skips instance contents; returns {rounded: [frame ids], detached: [layer ids]}; a second run changes nothing",
+            true,
+            sweep::fix_sweep
+        ),
+        spec!(
+            "layout.detachAbsolutes",
+            "Return absolute layers to the flow",
+            "{ids?} — in these layers and everything inside them: visible absolute layers of auto layout frames that already sit where the flow would place them (within half a pixel) go back into the flow; others stay; no layer changes parent; returns {rounded: [], detached: [layer ids]}",
+            true,
+            sweep::detach_absolutes
+        ),
+    ]
 }
 
 /// Same cap the layout pass applies to grid track counts.

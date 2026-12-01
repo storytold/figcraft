@@ -39,6 +39,9 @@ pub struct Prefs {
     /// Wheel zoom goes the other way: Cmd/Ctrl+wheel (and a plain mouse wheel with Scroll wheel
     /// zoom on) zooms out where it would zoom in. A trackpad pinch is unchanged.
     pub invert_zoom: bool,
+    /// The scroll wheel over the number field that has the keyboard steps it as the arrow keys do
+    /// (Shift: the big step). Off: the wheel only scrolls the panels.
+    pub wheel_steps_fields: bool,
     /// "system" by default; an explicit "light" or "dark" choice stays saved.
     pub theme: String,
     /// The widths of the main window's left and right panels (the interface keeps them within its
@@ -55,6 +58,9 @@ pub struct Prefs {
     /// Reduce motion: the interface's own animations are off (the system's setting turns them off
     /// too). Prototype transitions still play.
     pub reduce_motion: bool,
+    /// The navigation bar at the window's edge (Main menu, File, Assets, Variables) hides: the
+    /// canvas takes its width, and it shows over the layers panel while the pointer is at that edge.
+    pub nav_bar_auto_hide: bool,
     /// How large the whole interface is drawn, relative to the system's display scale: 1.0 is the
     /// system's own size, 1.25 a quarter larger (kept between [`UI_SCALE_MIN`] and
     /// [`UI_SCALE_MAX`]). The canvas zoom is separate.
@@ -118,6 +124,8 @@ pub struct Prefs {
     pub home_sort: String,
     /// Which way: `"desc"` (newest first, Z to A) or `"asc"`.
     pub home_order: String,
+    /// The colour picker's contrast row judges at AAA instead of AA.
+    pub contrast_aaa: bool,
     /// The View menu's toggles turned on or off (rulers, pixel grid, snapping…), by command id:
     /// files opened or made later start with them. Missing: the toggle's default.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -139,6 +147,11 @@ pub struct Prefs {
     /// for updates by themselves. A file naming another one doesn't contact its server (#1097).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub team_libraries: Vec<String>,
+    /// The user's own keys, by command id (`pref.shortcut`): each list replaces the command's
+    /// default keys on every platform (`[]`: no shortcut). [`crate::keymap::set_custom`] puts them
+    /// in force.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "crate::keymap::read_custom")]
+    pub shortcuts: BTreeMap<String, Vec<String>>,
 }
 
 /// Recently run actions kept for the Actions palette (newest first).
@@ -156,12 +169,14 @@ impl Default for Prefs {
             show_dimensions: true,
             scroll_wheel_zoom: false,
             invert_zoom: false,
+            wheel_steps_fields: false,
             theme: "system".into(),
             panel_widths: (240.0, 240.0),
             pages_height: None,
             language: "system".into(),
             user_name: cmd::comment::DEFAULT_AUTHOR.into(),
             reduce_motion: false,
+            nav_bar_auto_hide: false,
             ui_scale: 1.0,
             auto_save: false,
             start_on_home: false,
@@ -180,11 +195,13 @@ impl Default for Prefs {
             home_views: BTreeMap::new(),
             home_sort: "modified".into(),
             home_order: "desc".into(),
+            contrast_aaa: false,
             view: BTreeMap::new(),
             design_review_ignored: BTreeMap::new(),
             board_grid: Default::default(),
             recent_actions: Vec::new(),
             team_libraries: Vec::new(),
+            shortcuts: BTreeMap::new(),
         }
     }
 }

@@ -11,6 +11,7 @@ use crate::theme::{Tokens, regular, semibold};
 pub(crate) mod board_picker;
 pub mod colorpicker;
 pub mod field_math;
+pub mod field_wheel;
 pub mod font_preview;
 pub mod style_picker;
 
@@ -494,7 +495,9 @@ fn number_field_impl(
     // The keyboard is on the field (also in a window that isn't in front: keys reach one only
     // through the control channel then).
     let on_field = ui.memory(|m| m.has_focus(field_resp.id));
-    // What ArrowUp or ArrowDown pressed this frame steps by (Shift: the big step).
+    let over = ui.rect_contains_pointer(rect);
+    // What ArrowUp or ArrowDown pressed this frame steps by (Shift: the big step), or the scroll
+    // wheel over the field when Preferences ask for it.
     let arrow_step = |ui: &Ui| {
         ui.input(|i| {
             i.events.iter().find_map(|e| match e {
@@ -505,6 +508,7 @@ fn number_field_impl(
                 _ => None,
             })
         })
+        .or_else(|| over.then(|| field_wheel::step(ui, id, key_step, key_big)).flatten())
     };
     // A relative edit of no single value goes to each layer's own.
     let set = |v: f64| Edit::All(FieldEdit::Set(v));

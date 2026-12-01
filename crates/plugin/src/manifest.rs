@@ -401,8 +401,21 @@ impl Manifest {
 pub struct Panel {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
+    /// Where it shows; an older FigCraft ignores it and floats the panel.
+    #[serde(default)]
+    pub placement: Placement,
     #[serde(default)]
     pub controls: Vec<Param>,
+}
+
+/// Where a plugin's panel shows: a floating window over the canvas, or docked in the left
+/// sidebar, beside the File and Assets tabs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Placement {
+    #[default]
+    Floating,
+    Sidebar,
 }
 
 impl Panel {

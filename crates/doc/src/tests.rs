@@ -408,6 +408,7 @@ fn auto_layout_loads_files_without_grid_tracks() {
 fn node_id_parse() {
     assert_eq!("12".parse::<NodeId>().unwrap(), NodeId(12));
     assert_eq!("0:12".parse::<NodeId>().unwrap(), NodeId(12));
+    assert_eq!(NodeId(12).link().parse::<NodeId>().unwrap(), NodeId(12));
     assert!("x".parse::<NodeId>().is_err());
 }
 

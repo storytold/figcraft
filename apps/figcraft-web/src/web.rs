@@ -40,7 +40,10 @@ pub fn start() {
         // the canvas. `?save=managed` (or `data-save="managed"` on the canvas) opts the host in to
         // confirmed saves: a document save waits for its `saved` (`host_saves`).
         let confirms_saves = crate::query::confirms_saves(&query(), canvas.get_attribute("data-save").as_deref());
-        let bridge = crate::host::Bridge::connect(&canvas, confirms_saves);
+        // The server the page names for itself: the default for sharing, and the only one a host's
+        // `figcraft:publish` goes to.
+        let page_server = page_meta("figcraft-server").as_deref().and_then(crate::query::page_server);
+        let bridge = crate::host::Bridge::connect(&canvas, confirms_saves, page_server.clone());
         let app_bridge = bridge.clone();
         let mut options = eframe::WebOptions::default();
         // `?webgl`: force the WebGL2 backend (troubleshooting, and headless browsers whose WebGPU
@@ -61,16 +64,22 @@ pub fn start() {
                         log::info!("figcraft-web: wgpu backend {:?}", rs.adapter.get_info().backend);
                     }
                     let reduce_motion = web_sys::window().and_then(|w| w.match_media("(prefers-reduced-motion: reduce)").ok().flatten());
+                    let hash = web_sys::window().and_then(|w| w.location().hash().ok()).unwrap_or_default();
+                    // `#present=<file>&start=<frame>`: the page only presents that file (not in host
+                    // mode, where the host sends the files).
+                    let present =
+                        crate::query::present_entry(&hash).filter(|_| app_bridge.is_none()).map(|(file, start)| (decoded(file), start.map(decoded)));
                     // Host mode: the host sends the file to edit, so start with no document (the
-                    // home screen), as the desktop app does without a file; otherwise the session
-                    // starts with one new document.
-                    let mut session = if app_bridge.is_some() { Session::empty() } else { Session::new() };
+                    // home screen), as the desktop app does without a file; so does a page that
+                    // only presents. Otherwise the session starts with one new document.
+                    let mut session = if app_bridge.is_some() || present.is_some() { Session::empty() } else { Session::new() };
                     // The host names its own server: the default for sharing, codes and the team list.
-                    if let Some(server) = page_meta("figcraft-server").as_deref().and_then(crate::query::page_server) {
+                    if let Some(server) = page_server {
                         session.prefs.publish_server = server;
                     }
                     crate::kept::restore_name(&mut session, local_storage().and_then(|s| s.get_item(NAME_KEY).ok().flatten()));
-                    let recovered = restore_unsaved(&mut session);
+                    // A page that only presents leaves the files the last page kept for the editor.
+                    let recovered = if present.is_some() { 0 } else { restore_unsaved(&mut session) };
                     // Live sessions: the browser joins sessions and publishes files to servers;
                     // whatever arrives on the socket wakes the page for a frame.
                     let ctx = cc.egui_ctx.clone();
@@ -87,11 +96,13 @@ pub fn start() {
                     {
                         crate::host::Bridge::set_author(&mut fig, &author);
                     }
-                    // `#join=<link>`: join that session, as opening an invite link does on the desktop.
-                    let hash = web_sys::window().and_then(|w| w.location().hash().ok()).unwrap_or_default();
-                    if let Some(link) = crate::query::join_link(&hash) {
-                        let link = js_sys::decode_uri_component(link).ok().and_then(|s| s.as_string()).unwrap_or_else(|| link.to_string());
-                        figcraft_ui_egui::live::open_invite(&mut fig, &link);
+                    // `#present=`: open the file and present it; `#join=<link>`: join that session, as
+                    // opening an invite link does on the desktop.
+                    if let Some((file, start)) = present {
+                        let (name, read) = fetch_prototype(&file);
+                        figcraft_ui_egui::view_only::open(&mut fig, &name, read, start);
+                    } else if let Some(link) = crate::query::join_link(&hash) {
+                        figcraft_ui_egui::live::open_invite(&mut fig, &decoded(link));
                     }
                     // `?control`: `window.figcraft`, the page's control channel (crate::api), opt-in.
                     if crate::query::control(&query()) {
@@ -157,6 +168,48 @@ fn show_stopped(text: &str) {
     el.set_id(STOPPED_ID);
     el.set_text_content(Some(text));
     let _ = body.append_child(&el);
+}
+
+/// `escaped`, unescaped (as it is when it can't be).
+fn decoded(escaped: &str) -> String {
+    js_sys::decode_uri_component(escaped).ok().and_then(|s| s.as_string()).unwrap_or_else(|| escaped.to_string())
+}
+
+/// The prototype file `file` names (a path or URL, unescaped) and its contents on their way. Only a
+/// file on this page's own site is fetched ([`crate::query::same_site`]).
+fn fetch_prototype(file: &str) -> (String, figcraft_ui_egui::ReadFuture) {
+    let location = web_sys::window().map(|w| w.location());
+    let base = location.as_ref().and_then(|l| l.href().ok()).unwrap_or_default();
+    let page_origin = location.as_ref().and_then(|l| l.origin().ok()).unwrap_or_default();
+    let url = web_sys::Url::new_with_base(file, &base).ok().filter(|u| crate::query::same_site(&u.protocol(), &u.origin(), &page_origin));
+    let Some(url) = url else {
+        let why = figcraft_ui_egui::view_only::elsewhere(file);
+        return (crate::query::file_name(file), Box::pin(std::future::ready(Err(why))));
+    };
+    let name = crate::query::file_name(&decoded(&url.pathname()));
+    (name.clone(), Box::pin(fetch_bytes(url.href(), name)))
+}
+
+/// The file at `href` (on this page's site), named `name` in what the user is told.
+async fn fetch_bytes(href: String, name: String) -> Result<Vec<u8>, String> {
+    use wasm_bindgen_futures::JsFuture;
+    let failed = |why: &str| figcraft_ui_egui::view_only::not_downloaded(&name, why);
+    let js = |e: wasm_bindgen::JsValue| failed(&e.as_string().unwrap_or_else(|| format!("{e:?}")));
+    let window = web_sys::window().ok_or_else(|| failed("no window"))?;
+    let init = web_sys::RequestInit::new();
+    // This site only, its redirects too; its cookies go along, as they do for the page.
+    init.set_mode(web_sys::RequestMode::SameOrigin);
+    init.set_credentials(web_sys::RequestCredentials::SameOrigin);
+    let response: web_sys::Response = JsFuture::from(window.fetch_with_str_and_init(&href, &init)).await.map_err(js)?.dyn_into().map_err(js)?;
+    if !response.ok() {
+        return Err(failed(&format!("{} {}", response.status(), response.status_text())));
+    }
+    // Refused before it is read when the site says it is too large, and after if it said nothing.
+    let said = response.headers().get("content-length").ok().flatten().and_then(|l| l.parse::<f64>().ok()).unwrap_or(0.0);
+    figcraft_ui_egui::browser_can_read(&name, said)?;
+    let body = js_sys::Uint8Array::new(&JsFuture::from(response.array_buffer().map_err(js)?).await.map_err(js)?);
+    figcraft_ui_egui::browser_can_read(&name, f64::from(body.length()))?;
+    Ok(body.to_vec())
 }
 
 /// The page's local storage (`None` where the browser keeps none, e.g. storage turned off).

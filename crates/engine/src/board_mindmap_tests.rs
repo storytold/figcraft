@@ -12,7 +12,7 @@ use crate::board_tests::{board, connector, drawn, id, near, node};
 use crate::collab_live_tests::Room;
 use crate::tools::{PointerEvent, PointerKind, ToolId};
 
-fn bx(s: &Session, id: NodeId) -> Rect {
+pub(crate) fn bx(s: &Session, id: NodeId) -> Rect {
     s.doc().unwrap().world_bounds(id).unwrap()
 }
 
@@ -21,7 +21,7 @@ fn same(a: f64, b: f64) -> bool {
 }
 
 /// `board.mindMap` at (100, 200): the first node, its three children and their branches.
-fn map(s: &mut Session) -> (NodeId, [NodeId; 3], [NodeId; 3]) {
+pub(crate) fn map(s: &mut Session) -> (NodeId, [NodeId; 3], [NodeId; 3]) {
     let out = s.execute("board.mindMap", &json!({"x": 100, "y": 200})).unwrap();
     let kids: Vec<Value> = out["children"].as_array().unwrap().clone();
     let (c, k): (Vec<NodeId>, Vec<NodeId>) = kids.iter().map(|v| (id(v, "id"), id(v, "connector"))).unzip();
