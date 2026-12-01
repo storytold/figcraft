@@ -22,6 +22,7 @@ fn reset_for_reconnect(live: &mut Live) {
     live.presence.clear();
     live.sent = None;
     live.signals = false;
+    live.shared_branches = false;
     live.chats.clear();
     live.chat.clear();
     live.spotlight = None;
@@ -153,6 +154,7 @@ impl Session {
         for id in self.live.sessions.keys().copied().collect::<Vec<_>>() {
             self.live_deferred(id);
             self.live_follow_apply(id);
+            self.live_kept(id);
         }
         self.online_recoveries();
         true

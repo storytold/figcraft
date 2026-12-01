@@ -119,9 +119,19 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "proto.present",
             "Present",
-            "{start? (frame id; default: the selected frame, else the first flow, else the first frame)}",
+            "{start? (frame id; default: the selected frame, else the first flow, else the first frame), link? (a prototype link, `figcraft://present/<frame id>` as proto.link gives it: starts at its frame)}",
             false,
             |s, p| { open_player(s, p, "proto.present", "present") }
+        ),
+        spec!(
+            "proto.link",
+            "Copy prototype link",
+            "{start? (frame id; default as proto.present)}  → {link, start}: a link to the prototype from that frame (`figcraft://present/<frame id>`); proto.present {link} or pasting it in the file presents from there",
+            false,
+            |s, p| {
+                let start = start_frame(s, p, "proto.link")?;
+                Ok(json!({"link": present_link(start), "start": start}))
+            }
         ),
         spec!(
             "proto.preview",
@@ -310,11 +320,37 @@ fn rotation_of(v: &Value) -> Option<DeviceRotation> {
     }
 }
 
-/// Ask the UI to present (full screen or in the preview pane) from `start`, else the selected
-/// top-level frame, the page's first flow or its first frame.
+/// Links to a prototype from one of its frames: `figcraft://present/<frame id>`.
+pub const PRESENT_LINK: &str = "figcraft://present/";
+
+/// The link to the prototype from `frame` (Cmd/Ctrl+L in the presenter, `proto.link`).
+pub fn present_link(frame: NodeId) -> String {
+    format!("{PRESENT_LINK}{}", frame.0)
+}
+
+/// The frame a prototype link starts at (`None` for anything else).
+pub fn parse_present_link(s: &str) -> Option<NodeId> {
+    let digits = s.trim().strip_prefix(PRESENT_LINK)?.trim_end_matches('/');
+    // Digits only: `u64::parse` would also accept a leading '+'.
+    digits.bytes().all(|b| b.is_ascii_digit()).then_some(digits)?.parse().ok().map(NodeId)
+}
+
+/// Ask the UI to present (full screen or in the preview pane) from [`start_frame`].
 fn open_player(s: &mut Session, p: &Value, cmd: &str, ui: &str) -> Result<Value> {
+    let start = start_frame(s, p, cmd)?;
+    s.request_ui(ui, json!({"start": start}));
+    Ok(json!({"start": start}))
+}
+
+/// The frame a presentation starts at: `link`'s or `start`'s top-level frame, else the selected
+/// frame, else the page's first flow, else its first frame.
+fn start_frame(s: &Session, p: &Value, cmd: &str) -> Result<NodeId> {
     let ds = s.ds()?;
-    let start = match id(p, "start") {
+    let link = match string(p, "link") {
+        Some(l) => Some(parse_present_link(&l).ok_or_else(|| bad(cmd, "link: a prototype link, figcraft://present/<frame id>"))?),
+        None => None,
+    };
+    Ok(match link.or_else(|| id(p, "start")) {
         // A layer inside a frame presents its top-level frame.
         Some(f) => ds.doc.top_level_frame(f).ok_or_else(|| bad(cmd, "`start` isn't a frame or inside one"))?,
         None => ds
@@ -327,9 +363,7 @@ fn open_player(s: &mut Session, p: &Value, cmd: &str, ui: &str) -> Result<Value>
             })
             .or_else(|| ds.doc.top_frames(ds.page).first().copied())
             .ok_or_else(|| bad(cmd, "no frame to present"))?,
-    };
-    s.request_ui(ui, json!({"start": start}));
-    Ok(json!({"start": start}))
+    })
 }
 
 /// Every node an action points at must exist.

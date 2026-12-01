@@ -45,6 +45,9 @@ impl<'de> Deserialize<'de> for Json {
                 f.write_str("JSON text")
             }
             fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Json, E> {
+                // A full snapshot holds one of these per property: while one is read, on the web
+                // the heap grows in large steps ([`crate::heap`]).
+                crate::heap::keep_ahead();
                 // serde_json caps nesting depth, so hostile input can't overflow the stack.
                 serde_json::from_str(v).map(Json).map_err(E::custom)
             }
@@ -183,6 +186,7 @@ node_props! {
     DevResources => dev_resources,
     Measurements => measurements,
     Board => board,
+    ScaleFactor => scale_factor,
 }
 
 /// A document-level property. Lists of entries with ids (styles, comments, variable collections,
@@ -229,6 +233,11 @@ pub enum DocProp {
     Vote,
     /// Ended votes' results kept in the file, oldest first (whole).
     VoteHistory,
+    /// The file's design review settings (`design.configure`).
+    ///
+    /// Kept last: the wire encodes a variant's position, so adding one before it would shift the
+    /// existing properties.
+    DesignReview,
 }
 
 /// A document-level entry, by id.
@@ -329,6 +338,19 @@ impl Change {
             Change::SetDoc { prop, .. } => matches!(prop.list(), Some(Ok(Family::Comments) | Err(Family::Comments))),
             Change::Create { .. } | Change::Set { .. } | Change::Delete { .. } => false,
         }
+    }
+
+    /// Whether this writes the file's design review settings: a batch carrying one can't be read
+    /// by a peer that doesn't announce [`crate::message::DESIGN_REVIEW`], so the server keeps it
+    /// out of what it sends them ([`Self::without_design_review`]).
+    pub(crate) fn is_design_review(&self) -> bool {
+        matches!(self, Change::SetDoc { prop: DocProp::DesignReview, .. })
+    }
+
+    /// `changes` without the review-setting edits: what an older peer reads of a batch (its other
+    /// edits, order kept), or of a catch-up delta or snapshot.
+    pub(crate) fn without_design_review(changes: Vec<Self>) -> Vec<Self> {
+        changes.into_iter().filter(|c| !c.is_design_review()).collect()
     }
 }
 

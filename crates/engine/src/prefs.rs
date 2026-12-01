@@ -55,6 +55,9 @@ pub struct Prefs {
     /// Reduce motion: the interface's own animations are off (the system's setting turns them off
     /// too). Prototype transitions still play.
     pub reduce_motion: bool,
+    /// The navigation bar at the window's edge (Main menu, File, Assets, Variables) hides: the
+    /// canvas takes its width, and it shows over the layers panel while the pointer is at that edge.
+    pub nav_bar_auto_hide: bool,
     /// How large the whole interface is drawn, relative to the system's display scale: 1.0 is the
     /// system's own size, 1.25 a quarter larger (kept between [`UI_SCALE_MIN`] and
     /// [`UI_SCALE_MAX`]). The canvas zoom is separate.
@@ -63,7 +66,8 @@ pub struct Prefs {
     /// Files that have a path are saved by themselves a few seconds after they change (the app's
     /// timer; off: only File ▸ Save writes them).
     pub auto_save: bool,
-    /// The desktop app starts on the Home screen instead of in a new file.
+    /// The desktop app starts on the Home screen instead of reopening the files open when it last
+    /// quit.
     pub start_on_home: bool,
     /// `figcraft://` invite links open this app (`collab.registerLinks`); `None`: on for installed
     /// builds, off for development builds.
@@ -85,6 +89,18 @@ pub struct Prefs {
     /// Recently opened or saved files, newest first (File ▸ Open recent; at most
     /// [`cmd::file::MAX_RECENT`]).
     pub recent_files: Vec<String>,
+    /// The files open when the desktop app last quit, in tab order: the next start opens them again
+    /// ([`Session::reopen_files`](crate::Session::reopen_files)).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub open_files: Vec<String>,
+    /// Which of [`open_files`](Self::open_files) was in front.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub front_file: Option<String>,
+    /// Where each file was left when its tab closed or the app quit, the most recently left first,
+    /// at most [`MAX_FILE_VIEWS`](crate::MAX_FILE_VIEWS): opening it again shows that page at that
+    /// view ([`Session::remember_views`](crate::Session::remember_views)).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub file_views: Vec<crate::FileView>,
     /// The files you put on a server without its key, with their owner tokens (passwords: see
     /// [`online`]), most recently opened first, at most [`online::MAX_ONLINE_FILES`].
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "online::read")]
@@ -105,10 +121,15 @@ pub struct Prefs {
     pub home_sort: String,
     /// Which way: `"desc"` (newest first, Z to A) or `"asc"`.
     pub home_order: String,
+    /// The colour picker's contrast row judges at AAA instead of AA.
+    pub contrast_aaa: bool,
     /// The View menu's toggles turned on or off (rulers, pixel grid, snapping…), by command id:
     /// files opened or made later start with them. Missing: the toggle's default.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub view: BTreeMap<String, bool>,
+    /// Design review ignores, by document path: whole rule ids and `rule@layer` entries.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub design_review_ignored: BTreeMap<String, Vec<String>>,
     /// The board canvas's background grid (`board.grid`).
     #[serde(deserialize_with = "crate::board_grid::read")]
     pub board_grid: crate::board_grid::BoardGrid,
@@ -146,6 +167,7 @@ impl Default for Prefs {
             language: "system".into(),
             user_name: cmd::comment::DEFAULT_AUTHOR.into(),
             reduce_motion: false,
+            nav_bar_auto_hide: false,
             ui_scale: 1.0,
             auto_save: false,
             start_on_home: false,
@@ -155,13 +177,18 @@ impl Default for Prefs {
             plugin_directory: None,
             publish_server: live::DEFAULT_SERVER.into(),
             recent_files: Vec::new(),
+            open_files: Vec::new(),
+            front_file: None,
+            file_views: Vec::new(),
             online_files: Vec::new(),
             getting_started_dismissed: false,
             link_notice_skipped: false,
             home_views: BTreeMap::new(),
             home_sort: "modified".into(),
             home_order: "desc".into(),
+            contrast_aaa: false,
             view: BTreeMap::new(),
+            design_review_ignored: BTreeMap::new(),
             board_grid: Default::default(),
             recent_actions: Vec::new(),
             team_libraries: Vec::new(),
@@ -197,6 +224,9 @@ pub struct Clipboard {
     pub images: std::collections::BTreeMap<String, figcraft_doc::ImageData>,
     /// Copied properties (Copy properties / Paste properties).
     pub props: Option<Value>,
+    /// The file the copied properties came from: their style and variable ids name its styles and
+    /// variables, and in another file the same ids can name unrelated ones.
+    pub props_source_doc: u64,
     /// A copied fill or stroke row (`fill.copy`, `stroke.copy`): whether it's a fill, and the paint.
     pub paint: Option<(bool, figcraft_color::Paint)>,
     /// The stroke settings (`weight`, alignment, sides…) copied with a stroke's paint.

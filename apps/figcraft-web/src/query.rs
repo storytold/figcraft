@@ -22,7 +22,14 @@ pub fn join_link(fragment: &str) -> Option<&str> {
 pub fn page_server(content: &str) -> Option<String> {
     let c = content.trim();
     let scheme = c.starts_with("wss://") || c.starts_with("ws://");
-    (scheme && c.len() <= 512 && !c.contains(|ch: char| ch.is_whitespace() || ch.is_control() || ch == '?' || ch == '#')).then(|| c.to_string())
+    // Invalid metadata must not replace a usable default with an endpoint sharing cannot reach.
+    (scheme
+        && c.len() <= 512
+        && !c.contains(|ch: char| ch.is_whitespace() || ch.is_control() || ch == '?' || ch == '#')
+        // Endpoint parsing strips pasted-link delimiters; metadata must retain its spelling.
+        && !c.ends_with(['<', '>', '"', '\''])
+        && figcraft_collab_net::Endpoint::parse(c).is_ok())
+    .then(|| c.to_string())
 }
 
 /// Whether `search` (`location.search`, with or without its `?`) has a `control` entry (`?control`,
@@ -30,4 +37,12 @@ pub fn page_server(content: &str) -> Option<String> {
 /// when it is asked for.
 pub fn control(search: &str) -> bool {
     search.strip_prefix('?').unwrap_or(search).split('&').any(|entry| entry.split('=').next() == Some("control"))
+}
+
+/// Whether the host confirms saves ([`crate::host_saves`]): `search` (`location.search`, with or
+/// without its `?`) has exactly `save=managed`, or the canvas has `data-save="managed"` (a page
+/// running FigCraft in its own document). Without either, a file counts as saved once it is
+/// handed to the host, as before.
+pub fn confirms_saves(search: &str, data_save: Option<&str>) -> bool {
+    search.strip_prefix('?').unwrap_or(search).split('&').any(|entry| entry == "save=managed") || data_save == Some("managed")
 }

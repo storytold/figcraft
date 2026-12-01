@@ -14,6 +14,7 @@ impl FigApp {
             // A queued batch belongs to the file that was open when it was injected; it cannot be
             // merged with one for the file showing now. Its acknowledgement says so.
             self.control_input.clear();
+            self.control_input_roots = None;
             let viewport = crate::windows::viewport(self.windows.current);
             crate::windows::fail_input_acks(self, viewport);
         }
@@ -105,6 +106,7 @@ impl FigApp {
         });
         state["homeSearch"] = json!(self.ui.home_view.file_query);
         state["panels"]["minimized"] = json!(self.session.ds().is_ok_and(|d| d.view.ui_minimized));
+        state["navBar"] = json!({"autoHide": self.session.prefs.nav_bar_auto_hide, "out": self.ui.nav_bar_out});
         // Set apart from the literal above, which is at the macro recursion limit.
         state["uiScale"] = json!({"choice": self.session.prefs.ui_scale, "zoom": self.ui.ui_scale.zoom, "drawn": self.ui.ui_scale.drawn, "limited": self.ui.ui_scale.limited});
         state["pendingOpens"] = json!(self.ui.pending_opens.len());

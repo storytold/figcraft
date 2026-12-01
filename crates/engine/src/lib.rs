@@ -16,6 +16,7 @@ mod canvas;
 pub mod catalog;
 pub mod cmd;
 mod content;
+mod design;
 mod dev;
 pub mod events;
 mod extensions;
@@ -48,6 +49,7 @@ pub use canvas::booleans;
 pub use canvas::distance;
 pub use canvas::drop;
 pub use canvas::guides;
+pub use canvas::image_hit;
 pub use canvas::rotation_origin;
 pub use canvas::shape_handles;
 pub use canvas::shapebuilder;
@@ -61,7 +63,9 @@ pub use content::synthetic;
 pub use content::synthetic_ds;
 pub use content::templates;
 pub use content::textfit;
+pub use design::contrast;
 pub use dev::annotations;
+pub use dev::asset_handoff;
 pub use dev::code_connect;
 pub use dev::codegen;
 pub use dev::component_codegen;
@@ -70,7 +74,9 @@ pub use dev::dev_measurements;
 pub use dev::dev_resources;
 pub use dev::devcompare;
 pub use dev::devinspect;
+pub use dev::responsive;
 pub use dev::tailwind;
+pub use dev::visual_compare;
 pub use extensions::plugin_directory;
 pub use extensions::plugins;
 pub use extensions::widgets;
@@ -105,13 +111,16 @@ use serde_json::{Value, json};
 mod derived;
 mod doc_state;
 mod error;
+mod file_views;
 mod prefs;
+mod reopen;
 mod session;
 mod view_state;
 
 pub use derived::{changed_nodes, normalize};
 pub use doc_state::{DocState, History, HistoryEntry, Interaction, PREVIEW_READ_ONLY, Preedit, TextEdit, VersionPreview};
 pub use error::{EngineError, Result, bad};
+pub use file_views::{FileView, MAX_FILE_VIEWS, PageView};
 pub use prefs::{Clipboard, DefaultProps, MAX_RECENT_ACTIONS, Prefs, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_SIZES, UiRequest, clamp_ui_scale};
 pub use session::Forward;
 pub use view_state::ViewState;
@@ -120,6 +129,8 @@ pub use view_state::ViewState;
 pub struct Session {
     pub docs: Vec<DocState>,
     pub active: usize,
+    /// Explicit file-selection revision; command rollback restores it along with the selection.
+    document_selection_revision: u64,
     pub clipboard: Clipboard,
     /// Edit ▸ Set default properties: what new shapes and text drawn with the tools take.
     pub default_props: DefaultProps,
@@ -181,6 +192,8 @@ mod al_behaviour_tests;
 #[cfg(test)]
 mod al_content_align_tests;
 #[cfg(test)]
+mod al_direction_tests;
+#[cfg(test)]
 mod al_drag_tests;
 #[cfg(test)]
 mod al_keys_tests;
@@ -194,6 +207,8 @@ mod annotations_tests;
 mod arc_fields_tests;
 #[cfg(test)]
 mod arc_handles_tests;
+#[cfg(test)]
+mod asset_handoff_tests;
 #[cfg(test)]
 mod auto_layout_move_tests;
 #[cfg(test)]
@@ -247,7 +262,9 @@ mod brush_tests;
 #[cfg(test)]
 mod canvas_fixes_tests;
 #[cfg(test)]
-mod code_connect_tests;
+mod code_connect_raw_tests;
+#[cfg(test)]
+pub(crate) mod code_connect_tests;
 #[cfg(test)]
 mod collab_ids_tests;
 #[cfg(test)]
@@ -286,6 +303,8 @@ mod dash_cap_tests;
 mod datafill_tests;
 #[cfg(test)]
 mod default_props_tests;
+#[cfg(test)]
+mod delivered_save_tests;
 #[cfg(test)]
 mod design_context_tests;
 #[cfg(test)]
@@ -335,6 +354,8 @@ mod eyedropper_create_tests;
 #[cfg(test)]
 mod eyedropper_image_tests;
 #[cfg(test)]
+mod eyedropper_stroke_tests;
+#[cfg(test)]
 mod facilitate_tests;
 #[cfg(test)]
 mod fig_export_assets_tests;
@@ -344,6 +365,8 @@ mod fig_export_tests;
 mod fig_font_names_tests;
 #[cfg(test)]
 mod fig_import_tests;
+#[cfg(test)]
+mod fig_optical_size_tests;
 #[cfg(test)]
 mod fill_none_tests;
 #[cfg(test)]
@@ -379,6 +402,8 @@ mod id_params_behaviour_tests;
 #[cfg(test)]
 mod image_crop_tests;
 #[cfg(test)]
+mod image_hit_tests;
+#[cfg(test)]
 mod image_readable_tests;
 #[cfg(test)]
 mod images_left_in_file_tests;
@@ -402,6 +427,8 @@ mod interaction_rollback_tests;
 mod invite_links_tests;
 #[cfg(test)]
 mod jam_open_tests;
+#[cfg(test)]
+mod join_bench_tests;
 #[cfg(test)]
 mod jpg_export_tests;
 #[cfg(test)]
@@ -437,6 +464,8 @@ mod live_tests;
 #[cfg(test)]
 mod lock_behaviour_tests;
 #[cfg(test)]
+mod locked_ratio_layout_tests;
+#[cfg(test)]
 mod marquee_behaviour_tests;
 #[cfg(test)]
 mod mask_tests;
@@ -453,6 +482,8 @@ mod moved_by_tests;
 #[cfg(test)]
 mod nested_override_tests;
 #[cfg(test)]
+mod node_create_tree_tests;
+#[cfg(test)]
 mod node_find_tests;
 #[cfg(test)]
 mod node_set_refusals_tests;
@@ -464,6 +495,8 @@ mod online_tests;
 mod open_issues_tests;
 #[cfg(test)]
 mod outline_options_tests;
+#[cfg(test)]
+mod page_background_variable_tests;
 #[cfg(test)]
 mod page_clipboard_tests;
 #[cfg(test)]
@@ -482,6 +515,8 @@ mod paint_tests;
 mod panels_behaviour_tests;
 #[cfg(test)]
 mod paste_missing_image_tests;
+#[cfg(test)]
+mod paste_over_tests;
 #[cfg(test)]
 mod paste_sibling_tests;
 #[cfg(test)]
@@ -509,6 +544,8 @@ mod placed_image_size_tests;
 #[cfg(test)]
 mod playground_tests;
 #[cfg(test)]
+mod plugin_clock_tests;
+#[cfg(test)]
 mod plugin_data_tests;
 #[cfg(test)]
 mod plugin_directory_tests;
@@ -529,6 +566,8 @@ mod proto_conditional_tests;
 #[cfg(test)]
 mod proto_delay_tests;
 #[cfg(test)]
+mod proto_link_tests;
+#[cfg(test)]
 mod proto_multi_tests;
 #[cfg(test)]
 mod proto_overlay_anchor_tests;
@@ -542,6 +581,12 @@ mod proto_responsive_tests;
 mod proto_run_tests;
 #[cfg(test)]
 mod proto_tail_tests;
+#[cfg(test)]
+mod raw_tests;
+#[cfg(test)]
+mod reopen_tests;
+#[cfg(test)]
+mod responsive_tests;
 #[cfg(test)]
 mod rest_slot_tests;
 #[cfg(test)]
@@ -557,11 +602,15 @@ mod save_disk_changes_tests;
 #[cfg(test)]
 mod save_format_tests;
 #[cfg(test)]
+mod scale_bound_values_tests;
+#[cfg(test)]
 mod scale_tool_tests;
 #[cfg(test)]
 mod scaled_instance_tests;
 #[cfg(test)]
 mod section_contents_tests;
+#[cfg(test)]
+mod section_marquee_tests;
 #[cfg(test)]
 mod section_tests;
 #[cfg(test)]
@@ -571,6 +620,8 @@ mod selection_behaviour_tests;
 #[cfg(test)]
 mod selection_depth_tests;
 #[cfg(test)]
+mod server_kept_tests;
+#[cfg(test)]
 mod shape_handles_tests;
 #[cfg(test)]
 mod shapebuilder_strokes_tests;
@@ -578,6 +629,8 @@ mod shapebuilder_strokes_tests;
 mod shapebuilder_tests;
 #[cfg(test)]
 mod shapes_behaviour_tests;
+#[cfg(test)]
+mod shift_double_click_tests;
 #[cfg(test)]
 mod shortcut_parity_tests;
 #[cfg(test)]
@@ -617,6 +670,8 @@ mod text_motion_tests;
 #[cfg(test)]
 mod text_style_picker_tests;
 #[cfg(test)]
+mod text_tab_tests;
+#[cfg(test)]
 mod text_tail_tests;
 #[cfg(test)]
 mod text_weight_step_tests;
@@ -633,6 +688,8 @@ mod transform_behaviour_tests;
 #[cfg(test)]
 mod unknown_params_tests;
 #[cfg(test)]
+mod uno_codegen_tests;
+#[cfg(test)]
 mod variable_props_tests;
 #[cfg(test)]
 mod variable_tests;
@@ -646,6 +703,10 @@ mod variables_editor_tests;
 mod variables_import_shapes_tests;
 #[cfg(test)]
 mod variables_io_tests;
+#[cfg(test)]
+mod variant_binding_import_tests;
+#[cfg(test)]
+mod variant_mode_switch_tests;
 #[cfg(test)]
 mod variant_shared_props_tests;
 #[cfg(test)]
@@ -686,8 +747,14 @@ mod widget_shapes_tests;
 mod widgets_tests;
 
 #[cfg(test)]
+mod export_bounds_tests;
+#[cfg(test)]
 mod page_view_tests;
+#[cfg(test)]
+mod paste_properties_tests;
 #[cfg(test)]
 mod selection_reorder_tests;
 #[cfg(test)]
 mod selection_spacing_tests;
+#[cfg(test)]
+mod visual_compare_tests;
