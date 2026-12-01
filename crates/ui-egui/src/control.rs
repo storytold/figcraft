@@ -1519,11 +1519,10 @@ pub fn handle(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Resul
     #[cfg(not(target_arch = "wasm32"))]
     {
         let ours = app.chat.running && p.get("agent").and_then(Value::as_str) == Some(figcraft_agent::AGENT_NAME);
-        let depth = |app: &FigApp| app.session.ds().ok().filter(|d| Some(d.uid) == app.chat.document).map(|_| app.session.undo_depth().0);
-        let before = if ours { depth(app) } else { None };
+        let before = if ours { app.chat.before_agent_call(&app.session) } else { None };
         let r = handle_method(app, ctx, method, p);
-        if let (Some(before), Some(after)) = (before, depth(app)) {
-            app.chat.agent_steps += after as i64 - before as i64;
+        if let Some(before) = before {
+            app.chat.after_agent_call(&app.session, before);
         }
         r
     }

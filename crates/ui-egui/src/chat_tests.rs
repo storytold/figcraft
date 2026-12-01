@@ -139,12 +139,17 @@ fn a_new_chat_keeps_the_last_one_in_the_history_and_it_opens_again() {
     assert!(chat.entries.is_empty(), "the new chat starts empty");
     chat.entries.push(Entry::User("second request".into()));
     chat.save_entries();
+    chat.queue.push("typed while it worked".into());
     chat.list_conversations();
     let titles: Vec<&str> = chat.past.iter().map(|p| p.title.as_str()).collect();
     assert!(titles.contains(&"first request") && titles.contains(&"second request"), "{titles:?}");
     let first = chat.past.iter().find(|p| p.title == "first request").map(|p| p.key.clone()).expect("the first chat is listed");
+    let second = chat.past.iter().find(|p| p.title == "second request").map(|p| p.key.clone()).expect("the second chat is listed");
     chat.switch_conversation(first);
     assert!(matches!(chat.entries.first(), Some(Entry::User(t)) if t == "first request"), "the old chat comes back");
+    assert!(chat.queue.is_empty(), "the queued request waits for its own chat");
+    chat.switch_conversation(second);
+    assert_eq!(chat.queue, ["typed while it worked"], "and is there again when that chat opens");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -172,15 +177,21 @@ fn a_new_layer_counts_once_and_an_edited_child_counts_without_its_frame() {
     assert!(crate::chat::changed_layers(&after, &after).is_empty());
 }
 
+/// One of the agent's calls, counted as the control handler counts it.
+fn agent_node(chat: &mut Chat, s: &mut figcraft_engine::Session, params: serde_json::Value) -> Option<u64> {
+    let before = chat.before_agent_call(s)?;
+    let id = node(s, params);
+    chat.after_agent_call(s, before);
+    id
+}
+
 #[test]
 fn an_answer_can_be_undone_only_while_nothing_else_changed_after_it() {
     let mut s = figcraft_engine::Session::new();
     let mut chat = Chat::default();
     chat.begin_turn(&s);
-    node(&mut s, json!({"type": "rectangle", "x": 0, "y": 0, "width": 20, "height": 20})).expect("created");
-    node(&mut s, json!({"type": "ellipse", "x": 40, "y": 0, "width": 20, "height": 20})).expect("created");
-    // Both were the agent's calls (the control handler counts them).
-    chat.agent_steps = 2;
+    agent_node(&mut chat, &mut s, json!({"type": "rectangle", "x": 0, "y": 0, "width": 20, "height": 20})).expect("created");
+    agent_node(&mut chat, &mut s, json!({"type": "ellipse", "x": 40, "y": 0, "width": 20, "height": 20})).expect("created");
     chat.apply(ChatEvent::Done { stopped: false });
     chat.finish_turn(&s);
     let at = chat.entries.iter().position(|e| matches!(e, Entry::Changes { .. })).expect("a changes line after the answer");
@@ -200,14 +211,29 @@ fn an_answer_mixed_with_the_persons_edits_is_not_offered_for_undo() {
     let mut s = figcraft_engine::Session::new();
     let mut chat = Chat::default();
     chat.begin_turn(&s);
-    node(&mut s, json!({"type": "rectangle", "x": 0, "y": 0, "width": 20, "height": 20})).expect("created");
+    agent_node(&mut chat, &mut s, json!({"type": "rectangle", "x": 0, "y": 0, "width": 20, "height": 20})).expect("created");
+    // The person adds a layer while it works.
     node(&mut s, json!({"type": "ellipse", "x": 40, "y": 0, "width": 20, "height": 20})).expect("created");
-    // One step was the agent's; the other one the person made while it worked.
-    chat.agent_steps = 1;
     chat.apply(ChatEvent::Done { stopped: false });
     chat.finish_turn(&s);
     let at = chat.entries.iter().position(|e| matches!(e, Entry::Changes { .. })).expect("the changes are still listed");
     assert!(!chat.can_undo(at), "undoing the answer would take the person's edit too");
+}
+
+#[test]
+fn an_agent_step_the_person_undid_and_replaced_is_not_offered_for_undo() {
+    let mut s = figcraft_engine::Session::new();
+    let mut chat = Chat::default();
+    chat.begin_turn(&s);
+    agent_node(&mut chat, &mut s, json!({"type": "rectangle", "x": 0, "y": 0, "width": 20, "height": 20})).expect("created");
+    // The person undoes it and makes an edit of their own: the undo depth is back where the
+    // agent left it, but the step there is theirs.
+    s.execute("edit.undo", &json!({})).expect("undone");
+    node(&mut s, json!({"type": "ellipse", "x": 40, "y": 0, "width": 20, "height": 20})).expect("created");
+    chat.apply(ChatEvent::Done { stopped: false });
+    chat.finish_turn(&s);
+    let offered = chat.entries.iter().enumerate().any(|(i, e)| matches!(e, Entry::Changes { .. }) && chat.can_undo(i));
+    assert!(!offered, "Undo answer would undo the person's edit");
 }
 
 #[test]

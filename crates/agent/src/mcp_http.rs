@@ -10,8 +10,6 @@
 //! header, or a `Host` that is not loopback). Tool calls pass the same Ask/Auto gate as the in-app
 //! loop, and report to the panel the same way.
 
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
@@ -67,7 +65,7 @@ type Job = (Value, Sender<Option<Value>>);
 pub fn start(remote: Remote, gate: Gate) -> std::io::Result<Endpoint> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let port = listener.local_addr()?.port();
-    let token = new_token();
+    let token = new_token().map_err(std::io::Error::other)?;
     let stop = Arc::new(AtomicBool::new(false));
 
     // The MCP server is not `Send` (its backend is a trait object), so it lives on one thread and
@@ -382,16 +380,11 @@ fn write_response(out: &mut impl Write, r: &Response) -> std::io::Result<()> {
     out.flush()
 }
 
-/// 128 random bits as hex, from the standard library's per-process random hash keys.
-fn new_token() -> String {
-    let mut out = String::new();
-    for i in 0..2u64 {
-        let mut h = RandomState::new().build_hasher();
-        h.write_u64(i);
-        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
-        out.push_str(&format!("{:016x}", h.finish()));
-    }
-    out
+/// 128 random bits as hex, from the operating system's secure random number generator.
+fn new_token() -> Result<String, String> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|e| format!("no secure random numbers: {e}"))?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
 #[cfg(test)]
@@ -460,6 +453,6 @@ mod tests {
     #[test]
     fn tokens_differ() {
         assert_ne!(new_token(), new_token());
-        assert_eq!(new_token().len(), 32);
+        assert_eq!(new_token().map(|t| t.len()), Ok(32));
     }
 }

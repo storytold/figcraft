@@ -101,14 +101,25 @@ pub fn save(dir: &Path, name: &str, description: &str, body: &str, old: Option<&
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
     let path = dir.join(format!("{}.md", slug(name)));
-    // Two names can share a file name ("Brand voice", "Brand-voice"): never overwrite another skill.
-    if old != Some(path.as_path())
-        && let Ok(text) = std::fs::read_to_string(&path)
-        && parse(&text).is_some_and(|(other, _, _)| !other.eq_ignore_ascii_case(name))
-    {
-        return Err(format!("another skill is saved as {}; give this one a different name", path.display()));
+    let text = to_text(name, description, body);
+    let write_err = |e: std::io::Error| format!("can't write {}: {e}", path.display());
+    // Two names can share a file name ("Brand voice", "Brand-voice"): only this skill's own file is
+    // replaced; any other file there, unreadable or not a skill included, is left alone.
+    let own = old == Some(path.as_path())
+        || std::fs::read_to_string(&path).ok().and_then(|t| parse(&t)).is_some_and(|(other, _, _)| other.eq_ignore_ascii_case(name));
+    if own {
+        std::fs::write(&path, text).map_err(write_err)?;
+    } else {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                format!("another file is saved as {}; give this skill a different name", path.display())
+            } else {
+                write_err(e)
+            }
+        })?;
+        file.write_all(text.as_bytes()).map_err(write_err)?;
     }
-    std::fs::write(&path, to_text(name, description, body)).map_err(|e| format!("can't write {}: {e}", path.display()))?;
     if let Some(old) = old
         && old != path
     {
@@ -276,6 +287,10 @@ mod tests {
         save(&dir, "brand voice", "", "Edited", None).expect("the same skill saves again");
         save(&dir, "Brand voice", "", "Again", Some(&first)).expect("editing it in place");
         assert!(load(Some(&dir)).iter().any(|s| s.body == "Again"));
+        let notes = dir.join("notes.md");
+        std::fs::write(&notes, "not a skill").expect("write");
+        assert!(save(&dir, "Notes", "", "Mine", None).is_err(), "a file that is not a skill stays");
+        assert_eq!(std::fs::read_to_string(&notes).ok().as_deref(), Some("not a skill"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

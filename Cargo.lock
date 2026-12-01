@@ -2846,6 +2846,7 @@ dependencies = [
  "figcraft-color",
  "figcraft-engine",
  "figcraft-mcp",
+ "getrandom 0.4.3",
  "log",
  "proptest",
  "serde",

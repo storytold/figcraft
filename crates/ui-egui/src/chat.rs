@@ -356,7 +356,12 @@ pub struct Chat {
     retry: Option<SentRequest>,
     /// Undo steps the agent's own calls added this turn (minus the ones they undid); anything
     /// else that changed the undo history was the person's.
-    pub(crate) agent_steps: i64,
+    agent_steps: i64,
+    /// The document as the agent's last call left it. Another one in its place means the person
+    /// changed it in between, even where the undo depth came out the same (undo, then a new edit).
+    agent_doc: Option<Arc<figcraft_doc::Document>>,
+    /// The person changed the document between the agent's calls this turn.
+    mixed: bool,
     /// The conversation on screen, when it is not the document's first one (`<slug>-<time>`).
     conv_key: Option<String>,
     /// The document's conversations, listed when the history menu opens.
@@ -641,13 +646,14 @@ impl Chat {
     /// Show conversation `key` of this document (a new one when it has no files yet).
     pub(crate) fn switch_conversation(&mut self, key: String) {
         self.save_entries();
+        self.park_queue();
         self.conv_key = (Some(&key) != self.doc_key.as_ref()).then_some(key.clone());
         if let Some(path) = self.current_path() {
             let _ = figcraft_agent::config::write_private(&path, key.as_bytes());
         }
         self.entries = self.load_entries();
         self.approvals.clear();
-        self.queue.clear();
+        self.unpark_queue();
         self.reset_turn();
         self.design_sent = None;
         self.catalog_sent = None;
@@ -711,6 +717,7 @@ impl Chat {
                 self.switch_conversation(format!("{doc}-{stamp}"));
             }
         }
+        self.parked.remove(key);
         self.past.retain(|p| p.key != key);
     }
 
@@ -727,12 +734,7 @@ impl Chat {
             return;
         }
         self.save_entries();
-        // Requests queued in this conversation wait for it, not for the next file's.
-        if let Some(conv) = self.conv()
-            && !self.queue.is_empty()
-        {
-            self.parked.insert(conv, (std::mem::take(&mut self.queue), self.turn_failed));
-        }
+        self.park_queue();
         self.doc_key = key;
         // The document may have moved on to a newer conversation.
         self.conv_key = self
@@ -741,7 +743,7 @@ impl Chat {
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty() && Some(k) != self.doc_key.as_ref() && !k.contains(['/', '\\', '.']));
         self.entries = self.load_entries();
-        (self.queue, self.turn_failed) = self.conv().and_then(|c| self.parked.remove(&c)).unwrap_or_default();
+        self.unpark_queue();
         self.approvals.clear();
         self.reset_turn();
         self.design_sent = None;
@@ -751,6 +753,21 @@ impl Chat {
         if let Some(w) = &self.worker {
             let _ = w.set_history(self.context_path());
         }
+    }
+
+    /// Requests queued in the conversation on screen wait for it, not for the next one shown.
+    fn park_queue(&mut self) {
+        if let Some(conv) = self.conv()
+            && !self.queue.is_empty()
+        {
+            self.parked.insert(conv, (std::mem::take(&mut self.queue), self.turn_failed));
+        }
+        self.queue.clear();
+    }
+
+    /// The requests that waited for the conversation now on screen.
+    fn unpark_queue(&mut self) {
+        (self.queue, self.turn_failed) = self.conv().and_then(|c| self.parked.remove(&c)).unwrap_or_default();
     }
 
     /// Keep the conversation on disk (the last 200 lines), beside the agent's own context.
@@ -798,7 +815,8 @@ impl Chat {
         // Undo answer takes back only the agent's steps: when the person also changed the
         // history during the turn, the steps are mixed, and it is not offered.
         let moved = depth as i64 - mark.unwrap_or(depth) as i64;
-        if steps > 0 && moved != self.agent_steps {
+        self.check_agent_doc(session);
+        if steps > 0 && (moved != self.agent_steps || self.mixed) {
             steps = 0;
             self.note(tr("You edited the file while the agent worked, so Undo answer is off for this turn; use Edit › Undo."));
         }
@@ -1020,9 +1038,35 @@ impl Chat {
         self.turn_doc = session.ds().ok().map(|d| d.doc.clone());
         self.turn_mark = Some(session.undo_depth().0);
         self.agent_steps = 0;
+        self.agent_doc = self.turn_doc.clone();
+        self.mixed = false;
         self.turn_failed = false;
         self.turn_started = Some(std::time::Instant::now());
         self.usage_before = self.usage;
+    }
+
+    /// Note that the document changed since the agent last left it (the person's edit).
+    fn check_agent_doc(&mut self, session: &figcraft_engine::Session) {
+        if let (Some(left), Some(now)) = (&self.agent_doc, doc_of(session, self.document))
+            && !Arc::ptr_eq(left, &now)
+        {
+            self.mixed = true;
+        }
+    }
+
+    /// One of the agent's calls is about to run: its undo depth on the turn's document while that
+    /// is in front, for [`after_agent_call`](Self::after_agent_call).
+    pub(crate) fn before_agent_call(&mut self, session: &figcraft_engine::Session) -> Option<usize> {
+        self.check_agent_doc(session);
+        session.ds().ok().filter(|d| Some(d.uid) == self.document).map(|_| session.undo_depth().0)
+    }
+
+    /// The agent's call ran: count its undo steps and keep the document as it left it.
+    pub(crate) fn after_agent_call(&mut self, session: &figcraft_engine::Session, before: usize) {
+        if session.ds().ok().is_some_and(|d| Some(d.uid) == self.document) {
+            self.agent_steps += session.undo_depth().0 as i64 - before as i64;
+        }
+        self.agent_doc = doc_of(session, self.document);
     }
 
     fn reset_turn(&mut self) {
