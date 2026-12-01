@@ -348,6 +348,10 @@ impl FigApp {
             }
             self.background_done(ctx);
         }
+        // A pass applies others' batches for a limited time: the rest come next frame.
+        if self.session.live_backlog() {
+            ctx.request_repaint();
+        }
         // Files that arrived without a command (joined, recovered) take the kept View toggles too.
         self.session.apply_view_prefs();
         let now = self.clock.now();

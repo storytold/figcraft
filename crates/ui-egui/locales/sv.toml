@@ -2113,6 +2113,7 @@ name = "Svenska"
 "Vectorize" = "Vektorisera"
 
 [commands]
+"file.refresh" = "Läs in sparade filer igen"
 
 "align.bottom" = "Justera nederkant"
 "align.hcenter" = "Justera horisontella mittpunkter"
