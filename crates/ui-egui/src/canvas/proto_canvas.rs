@@ -87,7 +87,7 @@ struct NoodleEdges {
     edges: Arc<Vec<(NodeId, usize, NodeId)>>,
 }
 
-fn noodle_edges(ctx: &egui::Context, doc: &Arc<Document>, page: NodeId) -> Arc<Vec<(NodeId, usize, NodeId)>> {
+pub(crate) fn noodle_edges(ctx: &egui::Context, doc: &Arc<Document>, page: NodeId) -> Arc<Vec<(NodeId, usize, NodeId)>> {
     let srcs = sources(ctx, doc, page);
     ctx.data_mut(|d| {
         let c = d.get_temp_mut_or_default::<NoodleEdges>(Id::unique("proto_canvas_noodle_edges"));
