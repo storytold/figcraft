@@ -350,7 +350,9 @@ text tool).
 Raw window input for the next frame, as if from the mouse and keyboard: it reaches the panels,
 popovers and fields (`ui.pointer` and `ui.key` drive the canvas tools and shortcuts instead).
 `events` is a list of `{move: [x, y]}`, `{down: [x, y], button?: "secondary"}`,
-`{up: [x, y], button?}`, `{key, shift?, alt?, cmd?}` (pressed and released; egui key names such as
+`{up: [x, y], button?}`, `{touch: [x, y], phase: "start" | "move" | "end", finger?}` (a finger on
+a touch screen, 0 by default; finger 0 also moves, presses and lifts the pointer, which then goes
+away, as a touch screen does), `{key, shift?, alt?, cmd?}` (pressed and released; egui key names such as
 `ArrowLeft`, `Escape`, `A`), `{text}` (typed text), `{scroll: [dx, dy], shift?, alt?, cmd?}` (a
 mouse wheel at the pointer: the content moves by that many points, so a negative `dy` scrolls down)
 `{leave: true}` (the pointer left the window), `{hold: {alt?, shift?, cmd?}}` (keep those modifier

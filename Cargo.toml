@@ -182,12 +182,23 @@ unreachable = "deny"
 # Workspace crates keep file:line in panic backtraces; dependencies carry no debug info. Both make
 # the test build faster and the target dir smaller.
 [profile.dev]
-opt-level = 1
+opt-level = 0
 debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 2
 debug = false
+
+# These crates keep opt-level 1: their hot loops are slow unoptimised, and their deep recursion
+# (render, .fig import, the plug-in host) overflows the fixed thread stacks at opt-level 0.
+[profile.dev.package.figcraft-render]
+opt-level = 1
+
+[profile.dev.package.figcraft-format]
+opt-level = 1
+
+[profile.dev.package.figcraft-plugin]
+opt-level = 1
 
 [profile.release]
 lto = "thin"

@@ -159,6 +159,8 @@ mod frame_new_from_selection_tests;
 #[cfg(test)]
 mod gap_handle_tests;
 #[cfg(test)]
+mod glass_drag_tests;
+#[cfg(test)]
 mod gradient_shorthand_tests;
 #[cfg(test)]
 mod guide_release_tests;
