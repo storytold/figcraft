@@ -184,12 +184,16 @@ fn dragging_a_plain_frame_draws_its_sprite_with_the_outline() {
 }
 
 #[test]
-fn a_frame_with_effects_on_itself_keeps_the_old_path() {
-    let (mut u, _f, p) = frame_with_child(true);
+fn a_frame_with_effects_on_itself_drags_as_a_sprite_with_them() {
+    // #2853: a layer's own effects are drawn into the sprite, so it moves with the outline.
+    let (mut u, f, p) = frame_with_child(true);
     u.button(p, true);
     drag_frames(&mut u, p, 4);
-    assert!(u.app.canvas.sprite_rect(&u.app).is_none());
-    assert_eq!(u.app.canvas.submitted_skip(), Some(&[][..]));
+    assert_eq!(u.app.canvas.submitted_skip(), Some(&[f][..]), "the base render leaves the dragged layer out");
+    let sprite = u.app.canvas.sprite_rect(&u.app).expect("the sprite exists");
+    // The shadow reaches past the frame's 300 x 200: the sprite holds it too.
+    let zoom = u.app.session.ds().unwrap().view.zoom;
+    assert!(f64::from(sprite.width()) > 300.0 * zoom + 1.5 && f64::from(sprite.height()) > 200.0 * zoom + 1.5, "{sprite:?}");
     u.button(p + vec2(30.0, 10.0), false);
 }
 
