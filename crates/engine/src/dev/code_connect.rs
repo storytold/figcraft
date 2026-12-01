@@ -526,6 +526,9 @@ pub fn check(c: &Component, link: &CodeLink, lang: CodeLang) -> std::result::Res
     {
         return Err(format!("name: the code component's name (letters, digits, _ $ and ., up to {MAX_NAME})"));
     }
+    if lang == CodeLang::Uno && !crate::codegen::cs_qualified(name) {
+        return Err("name: a C# class name (letters, digits, _ and ., no keyword)".into());
+    }
     let path = &link.import_path;
     let path_ok = match lang {
         CodeLang::React | CodeLang::ArkUi => !path.chars().any(|ch| ch.is_control() || ch == '"' || ch == '\\'),
@@ -533,6 +536,7 @@ pub fn check(c: &Component, link: &CodeLink, lang: CodeLang) -> std::result::Res
         CodeLang::Vue => path.chars().all(|ch| ch.is_ascii_alphanumeric() || "_./@-".contains(ch)),
         CodeLang::Flutter => path.chars().all(|ch| ch.is_ascii_alphanumeric() || "_./:-".contains(ch)),
         CodeLang::Raw => path.is_empty(),
+        CodeLang::Uno => path.is_empty() || crate::codegen::cs_qualified(path),
         _ => path.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.'),
     };
     if path.chars().count() > MAX_IMPORT || !path_ok {
@@ -542,7 +546,7 @@ pub fn check(c: &Component, link: &CodeLink, lang: CodeLang) -> std::result::Res
             CodeLang::Leptos => format!("importPath: a Rust module path (letters, digits, _ and ::), up to {MAX_IMPORT} characters"),
             CodeLang::Vue => format!("importPath: a module path (letters, digits, _ . / @ and -), up to {MAX_IMPORT} characters"),
             CodeLang::Raw => "importPath: a raw template has no import line; leave it empty".into(),
-            CodeLang::Uno => format!("importPath: a C# namespace (letters, digits, _ and .), up to {MAX_IMPORT} characters"),
+            CodeLang::Uno => format!("importPath: a C# namespace (letters, digits, _ and ., no keyword), up to {MAX_IMPORT} characters"),
             CodeLang::Flutter => {
                 format!("importPath: a Dart import (package:acme/card.dart; letters, digits, _ . / : and -), up to {MAX_IMPORT} characters")
             }

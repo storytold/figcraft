@@ -153,5 +153,8 @@ fn code_connect_accepts_uno_with_a_using_line() {
     let tree = code(&mut s, screen, "uno");
     assert!(tree.starts_with("using Acme.Ui;\n") && tree.contains("var card = new AcmeCard(showDot: true, title: \"Hello\")"), "{tree}");
     // An import path that isn't a namespace is refused.
-    assert!(s.execute("codeConnect.set", &json!({"id": c, "language": "uno", "importPath": "Acme Ui;"})).is_err());
+    for bad in ["Acme Ui;", "Acme.class", "Acme..Ui"] {
+        assert!(s.execute("codeConnect.set", &json!({"id": c, "language": "uno", "importPath": bad})).is_err(), "{bad}");
+    }
+    assert!(s.execute("codeConnect.set", &json!({"id": c, "language": "uno", "name": "Card$View"})).is_err(), "not a C# name");
 }

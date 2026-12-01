@@ -447,6 +447,7 @@ const UNO_TYPES: &[&str] = &[
     "Thickness",
     "Uno",
     "UserControl",
+    "VerticalAlignment",
     "Visibility",
     "Windows",
 ];

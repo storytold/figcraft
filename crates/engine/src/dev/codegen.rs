@@ -39,7 +39,7 @@ pub(crate) use html::{Markup, Names, class_name};
 pub(crate) use swift::swift;
 #[cfg(test)]
 pub(crate) use uno::{asset_name, cs_ident, cs_unique, path_data};
-pub(crate) use uno::{cs_literal, cs_param, uno, uno_class, uno_slot};
+pub(crate) use uno::{cs_literal, cs_param, cs_qualified, uno, uno_class, uno_slot};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![spec!(

@@ -185,6 +185,16 @@ pub(crate) fn cs_ident(name: &str, pascal: bool, kind: &str) -> String {
     out
 }
 
+/// Whether `s` is a dotted C# name (`Acme.Ui.Card`): each part an identifier, none a keyword.
+pub(crate) fn cs_qualified(s: &str) -> bool {
+    s.split('.').all(|part| {
+        let mut cs = part.chars();
+        cs.next().is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
+            && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !CS_KEYWORDS.contains(&part)
+    })
+}
+
 /// A parameter name in C#: a camelCase identifier that is a C# keyword is written verbatim
 /// (`@event`), so the name a call passes stays the property's.
 pub(crate) fn cs_param(ident: &str) -> String {
