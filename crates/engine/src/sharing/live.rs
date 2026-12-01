@@ -59,6 +59,7 @@ use crate::params::{get, num, req_string, string};
 use crate::tools::ToolId;
 use crate::{DocState, EngineError, Result, Session, TextEdit, ViewState, bad, spec};
 
+mod branches;
 mod events;
 mod host;
 mod join;
@@ -66,14 +67,14 @@ mod sync;
 mod types;
 
 use host::unavailable;
-pub use host::{MAX_REPORT, hosting_json};
+pub use host::{MAX_REPORT, hosting_json, with_key};
 pub(crate) use host::{clean_shared, share_answer};
 pub(crate) use join::start_join;
 pub use join::{can_remove_people, specs};
 pub use types::{
-    Bind, DEFAULT_SERVER, Event, HostOptions, LiveLink, MAX_NAME, MAX_PEERS, MAX_SELECTION, NO_HOSTING, NO_SESSION, NetReply, NetRequest, ONLINE_OFF,
-    PEOPLE, PageInfo, PublishOptions, Published, Role, SessionId, SessionInfo, Share, Shared, SharedLink, Status, TOO_LARGE_TO_JOIN, Via, WayIn,
-    join_target, parse_color,
+    Bind, DEFAULT_SERVER, Event, HostOptions, LiveLink, MAX_NAME, MAX_PEERS, MAX_SELECTION, MAX_WEB_BYTES, NO_HOSTING, NO_SESSION, NO_WEB, NetReply,
+    NetRequest, ONLINE_OFF, PEOPLE, PageInfo, PublishOptions, Published, Role, SessionId, SessionInfo, Share, Shared, SharedLink, Status,
+    TOO_LARGE_TO_JOIN, Via, WayIn, WebPage, join_target, parse_color,
 };
 
 /// The view a follow last applied: any other view means the user moved.
@@ -140,6 +141,15 @@ pub struct Live {
     /// The branches of the session's file made or last updated from main in this session: every
     /// layer of their base was in it (see [`crate::branches`]).
     branch_bases: BTreeSet<String>,
+    /// The server supports shared branches (it sent [`ServerMsg::Branches`] after the welcome).
+    pub shared_branches: bool,
+    /// Synced replicas of each shared branch on this client.
+    branch_replicas: BTreeMap<String, branches::SyncedBranch>,
+    /// Shared-branch merges waiting for their main `ClientMsg::Changes` batch (`batch_id`) to be
+    /// accepted by the server before marking the branch `Merged` (`batch_id` -> `branch_id`).
+    pending_merges: BTreeMap<u64, String>,
+    /// Batch id of the most recent main-document `ClientMsg::Changes` sent in this session.
+    last_batch: Option<u64>,
     /// You were in this session and aren't now: what joining it again takes (`collab.reconnect`).
     stranded: Option<Stranded>,
 }
@@ -334,11 +344,20 @@ impl Lives {
     }
 
     /// Start a session on the link for command `cmd`: `start` gets the link and the new
-    /// session's id, which comes back with what it returned.
-    fn start<T>(&mut self, cmd: &str, start: impl FnOnce(&mut dyn LiveLink, SessionId) -> Result<T>) -> Result<(SessionId, T)> {
+    /// session's id, which comes back with what it returned. `target` is what the session reaches:
+    /// the invite link of a join, the server address a file is published to; while automation
+    /// roots confine the work, only one on a server they allow may be reached.
+    fn start<T>(&mut self, cmd: &str, target: Option<&str>, start: impl FnOnce(&mut dyn LiveLink, SessionId) -> Result<T>) -> Result<(SessionId, T)> {
         let link = self.link.as_deref_mut().ok_or_else(|| unavailable(cmd))?;
-        if let Some(why) = crate::file_access::network_refused() {
-            return Err(EngineError::Disabled(cmd.to_string(), why));
+        if let Some(roots) = crate::file_access::current() {
+            let allowed = target.is_some_and(|t| match cmd {
+                "collab.join" => link.automation_join_allowed(t, roots.allowed_servers()),
+                "collab.publish" | "collab.share" => link.automation_server_allowed(t, roots.allowed_servers()),
+                _ => false,
+            });
+            if !allowed {
+                return Err(EngineError::Disabled(cmd.to_string(), crate::file_access::NETWORK_REFUSED.into()));
+            }
         }
         let id = self.last.saturating_add(1);
         let out = start(link, id)?;

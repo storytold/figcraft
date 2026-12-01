@@ -1,7 +1,7 @@
 use super::load::{ext, write};
 use super::save::thumbnail;
 use super::*;
-use crate::params::f64_of;
+use crate::params::{f64_of, req_targets};
 
 /// Encode `ids` (or the page) in `format` at `scale`.
 pub fn export_bytes(doc: &Document, ids: &[NodeId], format: ExportFormat, scale: f64) -> Result<Vec<u8>> {
@@ -55,6 +55,12 @@ pub fn drawn_layers(doc: &Document, ids: &[NodeId], setting: &ExportSetting) -> 
     crate::cmd::edit::z_sorted(doc, &crate::cmd::edit::roots(doc, &own))
 }
 
+/// The top-level layers of the page of `ids`, bottom to top: what a background blur or glass in an
+/// export of `ids` reads from (empty when `ids` are on no page).
+pub fn backdrop_layers(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    ids.first().and_then(|i| doc.page_of(*i)).and_then(|p| doc.node(p)).map(|p| p.children.clone()).unwrap_or_default()
+}
+
 /// The frame or group a slice sits in: None on the page or in a section.
 fn slice_container(doc: &Document, slice: NodeId) -> Option<NodeId> {
     let parent = doc.node(slice)?.parent?;
@@ -86,7 +92,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
         _ => {}
     }
     let doc = s.doc()?;
-    let mut ids = targets(s, p);
+    let mut ids = export_targets(cmd, s, p)?;
     if ids.is_empty() {
         ids = doc.get(s.page()?)?.children.clone();
     }
@@ -289,7 +295,7 @@ pub fn jobs_for(items: impl IntoIterator<Item = (NodeId, Vec<ExportSetting>)>, d
             if out.len() >= MAX_EXPORT_FILES {
                 return out;
             }
-            let stem = format!("{base}{}", safe_file_name(&e.file_suffix()));
+            let stem = crate::file_access::escape_device_names(&format!("{base}{}", safe_file_name(&e.file_suffix())));
             let ext = e.format.ext();
             let file =
                 (1..).map(|k| if k == 1 { format!("{stem}.{ext}") } else { format!("{stem} {k}.{ext}") }).find(|f| used.insert(f.to_lowercase()));
@@ -325,15 +331,53 @@ pub fn exportable_layers(doc: &Document, page: NodeId) -> Vec<NodeId> {
     doc.subtree(page).into_iter().skip(1).filter(|i| doc.node(*i).is_some_and(|n| !n.exports.is_empty())).collect()
 }
 
+/// Named layers (`ids` / `id`), checked like other commands; empty when none are named, so the
+/// caller can fall back to its default instead of silently dropping a bad id.
+fn export_targets(cmd: &str, s: &Session, p: &Value) -> Result<Vec<NodeId>> {
+    let named = match get(p, "ids") {
+        Some(Value::Array(a)) if !a.is_empty() => true,
+        Some(Value::Array(_) | Value::Null) | None => get(p, "id").is_some_and(|v| !v.is_null()),
+        Some(_) => true,
+    };
+    if named { req_targets(cmd, s, p) } else { Ok(targets(s, p)) }
+}
+
+/// Write `bytes` as `name` into `dir`, keep it for the zip, or put it in `f` as base64 `data`.
+fn deliver<'a>(dir: Option<&str>, zip: bool, members: &mut Vec<(&'a str, Vec<u8>)>, name: &'a str, bytes: Vec<u8>, f: &mut Value) -> Result<()> {
+    match dir {
+        Some(d) => {
+            let path = std::path::Path::new(d).join(name);
+            // A layer name with slashes (or a layout) exports into folders.
+            if let Some(parent) = path.parent() {
+                let _ = crate::file_access::create_dir_all(parent);
+            }
+            let path = path.to_string_lossy().to_string();
+            write(&path, &bytes)?;
+            f["path"] = json!(path);
+        }
+        None if zip => add_member(members, name, bytes, MAX_ZIP_BYTES)?,
+        None => f["data"] = json!(base64::engine::general_purpose::STANDARD.encode(&bytes)),
+    }
+    Ok(())
+}
+
 pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.exportLayers";
     let doc = s.doc()?;
     let assets = boolean(p, "assets").unwrap_or(false);
-    let mut ids = targets(s, p);
+    let mut ids = export_targets(cmd, s, p)?;
     if ids.is_empty() {
         ids = if assets { vec![s.page()?] } else { exportable_layers(doc, s.page()?) };
     }
-    let jobs = if assets { crate::devinspect::asset_jobs(doc, &ids) } else { export_jobs(doc, &ids) };
+    let layout = super::app_layout::layout_param(cmd, p)?;
+    if assets && layout.is_some() {
+        return Err(bad(cmd, "assets and layout don't go together: pick the layers to export with ids"));
+    }
+    let (jobs, extra) = match layout {
+        Some(l) => super::app_layout::layout_jobs(doc, &ids, l, MAX_EXPORT_FILES),
+        None if assets => (crate::devinspect::asset_jobs(doc, &ids), Vec::new()),
+        None => (export_jobs(doc, &ids), Vec::new()),
+    };
     if jobs.is_empty() {
         return Err(EngineError::Disabled(cmd.into(), "no export settings (add one with export.add)".into()));
     }
@@ -361,20 +405,13 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
         if setting.format == ExportFormat::VectorDrawable {
             f["warnings"] = json!(warnings);
         }
-        match &dir {
-            Some(d) => {
-                let path = std::path::Path::new(d).join(&job.file);
-                // A layer name with slashes exports into folders.
-                if let Some(parent) = path.parent() {
-                    let _ = crate::file_access::create_dir_all(parent);
-                }
-                let path = path.to_string_lossy().to_string();
-                write(&path, &bytes)?;
-                f["path"] = json!(path);
-            }
-            None if zip => add_member(&mut members, job.file.as_str(), bytes, MAX_ZIP_BYTES)?,
-            None => f["data"] = json!(base64::engine::general_purpose::STANDARD.encode(&bytes)),
-        }
+        deliver(dir.as_deref(), zip, &mut members, &job.file, bytes, &mut f)?;
+        files.push(f);
+    }
+    // Files a layout adds beside the images (an iOS image set's Contents.json).
+    for (name, bytes) in &extra {
+        let mut f = json!({"name": name, "bytes": bytes.len()});
+        deliver(dir.as_deref(), zip, &mut members, name, bytes.clone(), &mut f)?;
         files.push(f);
     }
     let with_settings: std::collections::BTreeSet<NodeId> = jobs.iter().map(|j| j.id).collect();
@@ -420,5 +457,33 @@ pub(super) fn export_frames_pdf(s: &mut Session, p: &Value) -> Result<Value> {
             Ok(json!({"path": path, "bytes": bytes.len(), "pages": pages}))
         }
         None => Ok(json!({"format": "pdf", "pages": pages, "data": base64::engine::general_purpose::STANDARD.encode(&bytes)})),
+    }
+}
+
+#[cfg(test)]
+mod filename_tests {
+    use super::*;
+
+    #[test]
+    fn export_jobs_escape_device_names_after_suffixes_and_before_numbering() {
+        let mut doc = Document::new("Export names");
+        let page = doc.first_page().unwrap();
+        let cases = [
+            ("C", "ON", "_CON.png"),
+            ("_con", "", "_con 2.png"),
+            ("CON/icon", "", "_CON/icon.png"),
+            ("Home", "CON", "HomeCON.png"),
+            ("COM", "1", "_COM1.png"),
+            ("COM1", "@2x", "COM1@2x.png"),
+        ];
+        let items: Vec<_> = cases
+            .iter()
+            .map(|(name, suffix, _)| {
+                let id = doc.create(page, NodeKind::Frame, name, 0.0, 0.0, 10.0, 10.0).unwrap();
+                (id, vec![ExportSetting { suffix: (*suffix).into(), ..Default::default() }])
+            })
+            .collect();
+        let files: Vec<_> = jobs_for(items, &doc).into_iter().map(|job| job.file).collect();
+        assert_eq!(files, cases.map(|(_, _, expected)| expected));
     }
 }

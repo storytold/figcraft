@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use figcraft_doc::{
     DecorationLength, DecorationStyle, LeadingTrim, LetterSpacing, LineHeight, ListStyle, ParaList, TextAlignH, TextAutoResize, TextCase, TextData,
-    TextDecoration, TextDirection, TextStyle, WordBreak, WrapStyle, color::PaintKind, valid_feature_tag,
+    TextDecoration, TextDirection, TextPosition, TextStyle, WordBreak, WrapStyle, color::PaintKind, valid_feature_tag,
 };
 use figcraft_geom::{Affine, BezPath, Rect};
 use harfrust::{Direction, Feature, ShapeOptions, ShaperInstance, Tag, UnicodeBuffer, Variation};
@@ -221,10 +221,18 @@ fn natural_ratio(face: &Face) -> f64 {
     ((face.ascent + face.descent + face.line_gap.max(0.0)) / face.upem).max(0.5)
 }
 
-/// A line's height: whole pixels (halves round up), whatever unit it was given in. Heights under a
-/// pixel stay as they are, so tiny text keeps its lines apart.
-fn whole_px(line_height: f64) -> f64 {
-    if line_height >= 1.0 { (line_height + 0.5).floor() } else { line_height }
+/// A line's height: one given in pixels as it is (22.5 px lines stay 22.5 apart, as the reference
+/// tool lays them out), one worked out from the font (Auto or a percentage) in whole pixels, halves
+/// rounding up. Heights under a pixel stay as they are, so tiny text keeps its lines apart.
+fn line_px(line_height: LineHeight, size: f64, natural: f64) -> f64 {
+    let h = line_height.resolve(size, natural);
+    if matches!(line_height, LineHeight::Pixels(_)) || h < 1.0 { h } else { (h + 0.5).floor() }
+}
+
+/// A text box's height: the lines' height rounded up to a whole pixel (lines a fraction of a pixel
+/// tall add up to that), as the reference tool sizes it. Under a pixel it stays as it is.
+fn box_px(h: f64) -> f64 {
+    if h >= 1.0 { (h - 1e-6).ceil() } else { h }
 }
 
 /// Advances sit on a grid of this many steps per em, then scale with the font size.
@@ -510,7 +518,7 @@ fn shape_text(text: &TextData) -> ShapedText {
     let mut faces: Vec<Option<Arc<Face>>> = Vec::with_capacity(styles.len());
     let mut style_fallbacks: Vec<Vec<Arc<Face>>> = Vec::with_capacity(styles.len());
     for s in &styles {
-        faces.push(dbw.find(&s.font_family, &s.font_style).or_else(|| dbw.default_face()));
+        faces.push(dbw.find_or_stand_in(&s.font_family, &s.font_style));
         style_fallbacks.push(dbw.fallbacks_for(&s.font_style));
     }
     // Colour emoji are their own, large faces (Apple Color Emoji is ~180 MB): they are read only
@@ -700,7 +708,6 @@ struct BreakPolicy<'a> {
     keep_all: bool,
 }
 
-/// The lines (item range, paragraph end, paragraph), wrapped by measure or at `saved` line starts;
 /// The lines (item range, paragraph end, paragraph), wrapped to `wrap_of` (the width for each line
 /// of each paragraph; None: no wrapping) or at `saved` line starts;
 /// None when a saved line would overflow its box by more than [`SAVED_LINE_SLACK`]. Lines break
@@ -879,7 +886,7 @@ fn line_width(items: &[Item], (start, end, _, _): LineRange) -> f64 {
 /// to give a word to the lines after it ("keeps each line full, but adjusts the last four lines to
 /// avoid an orphan"). `rebreak` lays the text out again with a width per paragraph and line.
 fn restyle_breaks(
-    style: WrapStyle,
+    style_of: &dyn Fn(usize) -> WrapStyle,
     w: f64,
     lines: Vec<LineRange>,
     items: &[Item],
@@ -915,7 +922,7 @@ fn restyle_breaks(
         }
         // Words wider than the box break where they must; the re-breaking adds no such break.
         let base = emergency_breaks(items, word_breaks, &para);
-        match style {
+        match style_of(p) {
             WrapStyle::Auto => {}
             WrapStyle::Balance => {
                 // The narrowest width that still gives `n` lines, to half a pixel.
@@ -1002,8 +1009,8 @@ fn wrapped_lines(
     let lines = from_saved.or_else(|| breaks(&|_, _| wrap, None)).unwrap_or_default();
     // Balance and Pretty re-break the paragraphs at narrower widths (never saved breaks).
     match wrap {
-        Some(w) if !followed && text.wrap_style != WrapStyle::Auto => {
-            restyle_breaks(text.wrap_style, w, lines, items, word_breaks, line_indent_of, hung_of, &|wrap_of| {
+        Some(w) if !followed && (0..text.paragraph_count()).any(|p| text.para_wrap_style(p) != WrapStyle::Auto) => {
+            restyle_breaks(&|p| text.para_wrap_style(p), w, lines, items, word_breaks, line_indent_of, hung_of, &|wrap_of| {
                 breaks(wrap_of, None).unwrap_or_default()
             })
         }
@@ -1058,7 +1065,8 @@ fn truncate_layout(out: &mut TextLayout, finish: &LayoutFinish<'_>) {
             let gend = out.lines.last().map(|l| l.glyph_end).unwrap_or(0);
             out.glyphs.truncate(gend);
             out.truncated = true;
-            out.height = out.lines.last().map_or(0.0, bottom);
+            // Rounded up as the self-sizing box is (cap-height trimmed text ends at its baseline).
+            out.height = out.lines.last().map_or(0.0, |l| if trim { l.baseline } else { box_px(l.top + l.height) });
         }
     }
     if out.truncated {
@@ -1115,7 +1123,7 @@ fn finish_layout(out: &mut TextLayout, finish: LayoutFinish<'_>) {
             g.y -= shift;
         }
     }
-    let bottom = |l: &Line| if trim { l.baseline } else { l.top + l.height };
+    let bottom = |l: &Line| if trim { l.baseline } else { box_px(l.top + l.height) };
     out.height = out.lines.last().map_or(flow_height, bottom).max(0.0);
 
     truncate_layout(out, &finish);
@@ -1281,9 +1289,9 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
         match faces.get(st_idx).and_then(Option::as_ref).or(default_face.as_ref()) {
             Some(f) => {
                 let k = size / f.upem;
-                [f.ascent * k, f.descent * k, whole_px(st.line_height.resolve(size, natural_ratio(f))), f.cap_height * k]
+                [f.ascent * k, f.descent * k, line_px(st.line_height, size, natural_ratio(f)), f.cap_height * k]
             }
-            None => [size * 0.8, size * 0.2, whole_px(st.line_height.resolve(size, 1.2)), size * 0.7],
+            None => [size * 0.8, size * 0.2, line_px(st.line_height, size, 1.2), size * 0.7],
         }
     };
     let mut first_cap = 0.0;
@@ -1480,25 +1488,27 @@ pub(crate) fn list_markers(lists: &[ParaList]) -> Vec<String> {
     // "Figma bullets will keep the same styling at all levels of indentation." (Create bulleted
     // and numbered lists)
     const BULLET: &str = "\u{2022}";
-    let mut count = [(ListStyle::None, 0usize); figcraft_doc::MAX_LIST_INDENT as usize + 1];
+    let starts = figcraft_doc::list_item_starts_counting(lists);
+    let mut count = [0usize; figcraft_doc::MAX_LIST_INDENT as usize + 1];
     lists
         .iter()
-        .map(|pl| {
+        .zip(starts)
+        .map(|(pl, starts)| {
             if pl.list == ListStyle::None {
-                count.fill((ListStyle::None, 0));
+                count.fill(0);
                 return String::new();
             }
             let d = usize::from(pl.indent).min(count.len() - 1);
             for c in count.iter_mut().skip(d + 1) {
-                *c = (ListStyle::None, 0);
+                *c = 0;
             }
             let Some(c) = count.get_mut(d) else { return String::new() };
             let first = usize::try_from(pl.start_offset).unwrap_or(usize::MAX).saturating_add(1);
-            *c = if c.0 == pl.list { (pl.list, c.1.saturating_add(1)) } else { (pl.list, first) };
+            *c = if starts { first } else { c.saturating_add(1) };
             match (pl.list, d % 3) {
-                (ListStyle::Numbered, 1) => format!("{}.", alpha(c.1)),
-                (ListStyle::Numbered, 2) => format!("{}.", roman(c.1)),
-                (ListStyle::Numbered, _) => format!("{}.", c.1),
+                (ListStyle::Numbered, 1) => format!("{}.", alpha(*c)),
+                (ListStyle::Numbered, 2) => format!("{}.", roman(*c)),
+                (ListStyle::Numbered, _) => format!("{}.", *c),
                 _ => BULLET.to_string(),
             }
         })
@@ -1717,6 +1727,16 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
     }
     let small_at = |src: usize| src.checked_sub(start).and_then(|i| small.get(i)).copied().unwrap_or(false);
     let mut feats: Vec<Feature> = features.to_vec();
+    // These chars' own position wins over the layer's `sups` / `subs` (#2338).
+    let run_script = match style.position {
+        TextPosition::None => None,
+        TextPosition::Superscript => Some(b"sups"),
+        TextPosition::Subscript => Some(b"subs"),
+    };
+    if let Some(tag) = run_script {
+        feats.retain(|f| f.tag != Tag::new(b"sups") && f.tag != Tag::new(b"subs"));
+        feats.push(Feature::new(Tag::new(tag), 1, ..));
+    }
     if native_smcp {
         feats.push(Feature::new(Tag::new(b"smcp"), 1, ..));
     }

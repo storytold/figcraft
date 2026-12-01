@@ -206,9 +206,9 @@ fn deleting_a_used_style_keeps_the_values() {
 #[test]
 fn editing_a_styled_property_detaches_that_style_only() {
     // Docs silent on direct edits (the panel shows the style until it's detached); pinned: a value
-    // of the layer's own is no longer the style's, so that link goes (text styles already unlink
-    // the chars edited) and later style edits don't overwrite it. Other links and unrelated edits
-    // keep the link.
+    // of the layer's own is no longer the style's, so that link goes and later style edits don't
+    // overwrite it. A text style keeps its link, the edit a local change on top of it (#2435).
+    // Other links and unrelated edits keep the link.
     let mut s = Session::new();
     let rows = styled(&mut s);
     let r = rows[0].0;
@@ -227,7 +227,8 @@ fn editing_a_styled_property_detaches_that_style_only() {
     for (kind, props) in edits {
         let (layer, st, _) = rows.iter().find(|x| x.2 == kind).unwrap().clone();
         run(&mut s, "node.set", json!({"id": layer, "props": props}));
-        assert_eq!(link(&s, layer, kind), None, "{kind}: the edited property's link goes");
+        let kept = (kind == "text").then_some(st.as_str());
+        assert_eq!(link(&s, layer, kind).as_deref(), kept, "{kind}: the edited property's link goes (a text style's stays)");
         let after = shown(&s, layer, kind);
         let value = if kind == "text" {
             json!({"fontSize": 9})
@@ -253,7 +254,8 @@ fn editing_a_styled_property_detaches_that_style_only() {
 fn a_style_link_wins_over_values_in_the_same_call() {
     // Docs silent on one call setting both (a linked layer shows its style's values; editing one
     // detaches it); pinned: the link wins whatever the keys are called, on node.create and
-    // node.set, and a deviation set in a later call unlinks as before.
+    // node.set, and a deviation set in a later call unlinks as before (a text style stays linked,
+    // the deviation a local change on top of it, #2435).
     let mut s = Session::new();
     let rows = styled(&mut s);
     let pairs: [(&str, &str, Value); 12] = [
@@ -282,7 +284,8 @@ fn a_style_link_wins_over_values_in_the_same_call() {
             assert_eq!(shown(&s, layer, kind), shown(&s, source, kind), "{how} `{key}` + `{link_key}`: the style's values");
         }
         run(&mut s, "node.set", json!({"id": set, "props": {key: value}}));
-        assert_eq!(link(&s, set, kind), None, "`{key}` in a later call unlinks");
+        let kept = (kind == "text").then_some(st.as_str());
+        assert_eq!(link(&s, set, kind).as_deref(), kept, "`{key}` in a later call unlinks (a text style stays linked)");
         assert_ne!(shown(&s, set, kind), shown(&s, source, kind), "`{key}` in a later call applies");
     }
 }
@@ -416,6 +419,51 @@ fn text_styles_carry_paragraph_spacing_indent_lists_and_features() {
     assert!(matches!(&s.doc().unwrap().style(&st2).unwrap().kind, StyleKind::Text { paragraph, .. } if **paragraph == want));
     assert!(s.execute("style.create", &json!({"type": "text", "name": "Bad", "value": {"listStyle": "dotted"}})).is_err());
     assert!(s.execute("style.create", &json!({"type": "text", "name": "Bad", "value": {"paragraphSpacing": "wide"}})).is_err());
+}
+
+#[test]
+fn text_styles_carry_the_wrap_style() {
+    // Explore text properties: a wrap style can be set on the text layer, a paragraph or a text
+    // style. A style made from a text takes its wrap style, applying it sets it,
+    // editing it on a styled text unlinks it.
+    use figcraft_doc::WrapStyle::{Auto, Balance, Pretty};
+    let mut s = Session::new();
+    let td = |s: &Session, n: NodeId| -> TextData { node(s, n).kind.text().unwrap().clone() };
+    let t = text(&mut s, 0.0);
+    run(&mut s, "node.set", json!({"id": t, "props": {"characters": "One\nTwo", "wrapStyle": "balance"}}));
+    let st = sid(run(&mut s, "style.create", json!({"type": "text", "name": "Even", "from": t})));
+    let listed = run(&mut s, "style.list", json!({"type": "text"}));
+    let even = listed.as_array().unwrap().iter().find(|x| x["id"] == json!(st)).unwrap();
+    assert_eq!(even["paragraph"]["wrap_style"], json!("balance"), "{even}");
+    // Applying it sets the layer's wrap style, with no paragraph overrides, and links the layer.
+    let t2 = text(&mut s, 300.0);
+    run(&mut s, "node.set", json!({"id": t2, "props": {"characters": "A\nB"}}));
+    run(&mut s, "style.apply", json!({"ids": [t2], "style": st}));
+    let d = td(&s, t2);
+    assert_eq!(d.wrap_style, Balance);
+    assert!(d.paragraphs.iter().all(|p| p.wrap.is_none()), "{:?}", d.paragraphs);
+    assert_eq!(node(&s, t2).styles.text.as_deref(), Some(st.as_str()));
+    // Redefining the style moves the layer and keeps the link.
+    run(&mut s, "style.update", json!({"style": st, "value": {"wrapStyle": "pretty"}}));
+    let d = td(&s, t2);
+    assert_eq!((d.para_wrap_style(0), d.para_wrap_style(1)), (Pretty, Pretty));
+    assert_eq!(node(&s, t2).styles.text.as_deref(), Some(st.as_str()), "still linked after the update");
+    // Editing the wrap style on the styled text unlinks it.
+    run(&mut s, "node.set", json!({"id": t2, "props": {"wrapStyle": "auto"}}));
+    assert_eq!(td(&s, t2).wrap_style, Auto);
+    assert_eq!(node(&s, t2).styles.text, None, "wrap style edited: unlinked");
+    // On a range, the paragraphs touched take it as their own and the layer keeps its style.
+    let t3 = text(&mut s, 600.0);
+    run(&mut s, "node.set", json!({"id": t3, "props": {"characters": "A\nB"}}));
+    run(&mut s, "style.apply", json!({"ids": [t3], "style": st, "start": 0, "end": 1}));
+    let d = td(&s, t3);
+    assert_eq!((d.wrap_style, d.para_wrap_style(0), d.para_wrap_style(1)), (Auto, Pretty, Auto));
+    // A definition given as a value takes the node.set spellings; junk is refused.
+    let st2 = sid(run(&mut s, "style.create", json!({"type": "text", "name": "Note", "value": {"wrapStyle": "balance"}})));
+    let want = ParagraphStyle { wrap_style: Balance, ..Default::default() };
+    assert!(matches!(&s.doc().unwrap().style(&st2).unwrap().kind, StyleKind::Text { paragraph, .. } if **paragraph == want));
+    assert!(s.execute("style.create", &json!({"type": "text", "name": "Bad", "value": {"wrapStyle": "zigzag"}})).is_err());
+    assert!(s.execute("style.create", &json!({"type": "text", "name": "Bad", "value": {"textWrap": 3}})).is_err());
 }
 
 #[test]

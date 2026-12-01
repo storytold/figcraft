@@ -9,6 +9,11 @@
 //! `PageDown`, `Home`, `End`, `ArrowLeft`/`Right`/`Up`/`Down`, `F1`…`F12`. Shifted symbols
 //! (`?`, `+`, `<`, `>`, `{`, `}`, `|`, `!`) stand for the unshifted key with Shift held.
 
+mod custom;
+
+pub use custom::{MAX_KEYS, active, canonical, command_id, custom, holders, is_custom, reserved, set_custom};
+pub(crate) use custom::{read as read_custom, specs};
+
 /// Which platform's keys to use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum Platform {
@@ -87,7 +92,7 @@ pub enum Context {
 }
 
 /// One command's default keys.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Binding {
     pub group: Group,
     /// The command id (an engine command or one the UI handles).
@@ -161,7 +166,7 @@ pub static KEYS: &[Binding] = &[
     // Essential
     k(Essential, "app.actions", &["Cmd+K", "Cmd+/"]).label("Actions…"),
     k(Essential, "help.shortcuts", &["Ctrl+Shift+?"]).both(),
-    k(Essential, "view.toggleUi", &["Cmd+\\"]),
+    k(Essential, "view.toggleUi", &["Cmd+\\", "Cmd+."]),
     k(Essential, "view.fullscreen", &["Ctrl+Cmd+F"]).win(&["F11"]),
     k(Essential, "edit.pickColor", &["I", "Ctrl+C"]).win(&["I"]),
     k(Essential, "app.preferences", &["Cmd+,"]),
@@ -192,6 +197,7 @@ pub static KEYS: &[Binding] = &[
     k(Tools, "tool.pencil", &["Shift+P"]),
     k(Tools, "tool.text", &["T"]),
     k(Tools, "tool.comment", &["C"]),
+    k(Tools, "tool.annotation", &["Shift+T"]),
     k(Tools, "tool.shapeBuilder", &["Shift+M"]),
     // Board tools (on boards only), on keys nothing else uses.
     k(Tools, "tool.sticky", &["Q"]),
@@ -201,7 +207,11 @@ pub static KEYS: &[Binding] = &[
     k(Tools, "tool.highlighter", &["U"]),
     k(Tools, "tool.eraser", &["E"]),
     k(Tools, "tool.stamp", &["W"]),
-    k(Tools, "board.nextSticky", &["Shift+Cmd+Enter"]).label("Board: a new sticky beside the selected one, or the next shape joined to it").both(),
+    k(Tools, "tool.codeBlock", &["`"]),
+    k(Tools, "board.nextSticky", &["Shift+Cmd+Enter"])
+        .label("Board: a new sticky beside the selected one, the next shape joined to it, or a mind map node's next sibling")
+        .both(),
+    k(Tools, "board.mindMapAdd", &["Cmd+Enter"]).label("Board: a child of the selected mind map node").both(),
     // View
     // The documentation gives both keys for the pixel grid in different places.
     k(View, "view.pixelGrid", &["Shift+'", "Cmd+'"]),
@@ -224,7 +234,7 @@ pub static KEYS: &[Binding] = &[
     k(View, "view.design", &["Alt+8"]).label("Design panel"),
     k(View, "view.prototype", &["Alt+9"]).label("Prototype panel"),
     k(View, "view.designPrototype", &["Shift+E"]),
-    k(View, "view.devMode", &["Shift+D"]).label("Dev Mode on/off"),
+    k(View, "view.devMode", &["Shift+D"]).label("Developer Mode on/off"),
     k(View, "view.minimize", &["Shift+Cmd+\\"]),
     k(View, "view.nextRegion", &["F6"]).win(&["F6", "Ctrl+F6"]).label("Focus the next region (toolbar, layers, canvas, properties)").both(),
     k(View, "view.previousRegion", &["Shift+F6"]).label("Focus the previous region").both(),
@@ -312,6 +322,7 @@ pub static KEYS: &[Binding] = &[
     k(Edit, "edit.copyProperties", &["Alt+Cmd+C"]),
     k(Edit, "edit.pasteProperties", &["Alt+Cmd+V"]),
     k(Edit, "edit.copyAsPng", &["Shift+Cmd+C"]),
+    k(Edit, "edit.copyLink", &["Cmd+L"]),
     k(Edit, "file.export", &["Shift+Cmd+E"]),
     k(Edit, "file.import", &["Shift+Cmd+I"]),
     // Transform
@@ -364,6 +375,7 @@ pub static GESTURES: &[(Group, &str, &str, &str)] = &[
     (Selection, "Pick select: next or previous layer", "⇥ / ⇧⇥", "Tab / Shift+Tab"),
     (Selection, "Pick select: into a layer, out to its parent", "↵ / ⇧↵", "Enter / Shift+Enter"),
     (Selection, "Pick select: select the picked layer", "Space", "Space"),
+    (Text, "While editing text: next or previous text layer", "⇥ / ⇧⇥", "Tab / Shift+Tab"),
     (Edit, "Duplicate by dragging", "⌥ drag", "Alt+drag"),
     (Transform, "Nudge (Shift: big nudge)", "← ↑ → ↓", "← ↑ → ↓"),
     (Transform, "Resize by the nudge amount", "⌘ arrows", "Ctrl+arrows"),
@@ -385,7 +397,7 @@ pub static GESTURES: &[(Group, &str, &str, &str)] = &[
     (Prototype, "Presenting: cycle the size options", "Z", "Z"),
     (Prototype, "Presenting: comments", "C or ⇧C", "C or Shift+C"),
     (Prototype, "Presenting: full screen", "F", "F"),
-    (View, "Next or previous control in the focused region", "⇥ / ⇧⇥", "Tab / Shift+Tab"),
+    (View, "Next or previous control", "⇥ / ⇧⇥", "Tab / Shift+Tab"),
     (View, "Move along the toolbar or the layer rows", "← → ↑ ↓", "← → ↑ ↓"),
     (View, "Back to the canvas from a focused region", "Esc", "Esc"),
 ];
@@ -499,14 +511,16 @@ pub fn matches(spec: &str, platform: Platform, key: &str, mods: Mods) -> bool {
     parse(spec).is_some_and(|(want, k)| k.eq_ignore_ascii_case(key) && same_mods(platform, want, mods))
 }
 
-/// The binding `key` with these modifiers fires in `context` on `platform`.
+/// The binding `key` with these modifiers fires in `context` on `platform` (the user's own keys
+/// in place of a command's defaults).
 pub fn lookup(platform: Platform, context: Context, key: &str, mods: Mods) -> Option<&'static Binding> {
-    KEYS.iter().filter(|b| b.live_in(context)).find(|b| b.keys(platform).iter().any(|s| matches(s, platform, key, mods)))
+    active().filter(|b| b.live_in(context)).find(|b| b.keys(platform).iter().any(|s| matches(s, platform, key, mods)))
 }
 
-/// A command's keys on `platform` (all its bindings, the menu's first).
+/// A command's keys on `platform` (all its bindings, the menu's first; the user's own if they chose
+/// some).
 pub fn bindings(id: &str, platform: Platform) -> impl Iterator<Item = &'static str> {
-    KEYS.iter().filter(move |b| b.id == id).flat_map(move |b| b.keys(platform).iter().copied())
+    active().filter(move |b| b.id == id).flat_map(move |b| b.keys(platform).iter().copied())
 }
 
 /// The key a menu shows for a command on `platform`.

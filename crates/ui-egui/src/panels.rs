@@ -7,6 +7,7 @@ pub mod frame_presets;
 pub mod layers;
 pub mod layout_panel;
 pub mod list_drag;
+pub mod mind_outline;
 pub mod proto_editor;
 pub mod proto_panel;
 pub mod right;

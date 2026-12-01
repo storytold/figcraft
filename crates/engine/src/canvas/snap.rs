@@ -4,12 +4,31 @@
 //! guide lines (with spacing labels) for the canvas to draw in red. Vector points also snap to
 //! other points (see `vectoredit::snap`); landing on one shows a marker (a zero-length guide).
 
-use figcraft_doc::{BoardItem, Document, NodeId};
+use figcraft_doc::{BoardItem, Document, Node, NodeId, NodeKind};
 use figcraft_geom::{Affine, Point, Rect, Vec2, transform_rect_bbox};
 use serde::Serialize;
 
 use crate::guides;
-use crate::tools::SNAP_PX;
+use crate::tools::UNMEASURED_SNAP_PX;
+
+/// Whether `n` lands on whole pixels when dragged whatever Snap to pixel grid says: frames,
+/// sections, components, component sets and instances. Figma's help: they "always snap to the
+/// pixel grid, even if Snap to pixel grid is disabled". Other layers follow the setting.
+pub fn always_on_pixels(n: &Node) -> bool {
+    n.kind.is_frame_like() || matches!(n.kind, NodeKind::Section { .. })
+}
+
+/// Put `id`'s position in its parent on whole pixels when its axes are its parent's: returns
+/// whether it moved. A layer turned off its parent's axes keeps its position.
+pub fn settle_on_pixels(doc: &mut Document, id: NodeId) -> crate::Result<bool> {
+    let n = doc.get_mut(id)?;
+    let [a, b, c, d, e, f] = n.transform.as_coeffs();
+    if !guides::axis_aligned(n.transform) || (e.round() == e && f.round() == f) {
+        return Ok(false);
+    }
+    n.transform = Affine::new([a, b, c, d, e.round(), f.round()]);
+    Ok(true)
+}
 
 /// A guide line to draw: from (x0, y0) to (x1, y1) in page coordinates, with an optional label
 /// (a distance) at its middle; `dashed` marks a measurement's extension line.
@@ -62,20 +81,27 @@ impl Targets {
     /// layout grids, excluding the moving nodes and their descendants. Inside a rotated frame they
     /// are gathered in its space.
     pub fn gather(doc: &Document, page: NodeId, moving: &[NodeId]) -> Targets {
-        let parent = parent_of(doc, page, moving);
+        Self::gather_inside(doc, page, parent_of(doc, page, moving), moving)
+    }
+
+    /// [`Self::gather`] for layers in `parent` (a layer being drawn there has no node yet).
+    pub fn gather_inside(doc: &Document, page: NodeId, parent: NodeId, moving: &[NodeId]) -> Targets {
         let xf = doc.world_transform(parent);
         let space = if parent != page && !guides::axis_aligned(xf) { xf } else { Affine::IDENTITY };
-        Self::gather_in(doc, page, moving, space)
+        Self::gather_at(doc, page, parent, moving, space)
     }
 
     /// [`Self::gather`] in snap space `space` (page ← snap space; the page's is the identity).
     /// Lines that don't run along its axes are left out.
     pub fn gather_in(doc: &Document, page: NodeId, moving: &[NodeId], space: Affine) -> Targets {
+        Self::gather_at(doc, page, parent_of(doc, page, moving), moving, space)
+    }
+
+    fn gather_at(doc: &Document, page: NodeId, parent: NodeId, moving: &[NodeId], space: Affine) -> Targets {
         let to = space.inverse();
         // A layer's box in snap space.
         let bbox = |id: NodeId| doc.node(id).map(|n| transform_rect_bbox(to * doc.world_transform(id), n.local_rect())).filter(|b| b.is_finite());
         let mut t = Targets { space, moving: moving.iter().filter_map(|m| bbox(*m)).reduce(|a, b| a.union(b)), ..Default::default() };
-        let parent = parent_of(doc, page, moving);
         // The parent frame's own box (and its layout grids).
         if parent != page
             && let Some(b) = bbox(parent)
@@ -438,14 +464,14 @@ impl Targets {
 }
 
 /// Snap a guide on `owner` (a page or a top-level frame) to the nearest layer edge or centre along
-/// its own axis, within `SNAP_PX` screen pixels at `zoom`. Returns the new offset in `owner`'s
+/// its own axis, within `UNMEASURED_SNAP_PX` screen pixels at `zoom`. Returns the new offset in `owner`'s
 /// coordinates, or `None` when nothing is in reach.
 pub fn snap_guide(doc: &Document, page: NodeId, owner: NodeId, vertical: bool, offset: f64, zoom: f64) -> Option<f64> {
     // The guide moves along the owner's own axis (x for a vertical guide, y for a horizontal one),
     // which the owner's transform may scale: convert the screen-pixel reach into owner units.
     let [a, b, c, d, _, _] = doc.world_transform(owner).as_coeffs();
     let axis = if vertical { a.hypot(b) } else { c.hypot(d) };
-    let threshold = SNAP_PX / (zoom.max(1e-6) * axis.max(1e-6));
+    let threshold = UNMEASURED_SNAP_PX / (zoom.max(1e-6) * axis.max(1e-6));
     Targets::gather_for_guide(doc, page, owner).snap_axis(vertical, offset, threshold).map(|d| offset + d).filter(|v| v.is_finite())
 }
 

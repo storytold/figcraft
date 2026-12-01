@@ -2,8 +2,8 @@
 
 use figcraft_color::{Color, Paint};
 use figcraft_doc::{
-    AutoLayout, BoolOp, Corners, Document, LayoutMode, Node, NodeId, NodeKind, Region, RegionPaintSpace, Segment, Sizing, StrokeAlign, StrokeJoin,
-    StrokeProps, VectorNetwork, WindingRule, proto,
+    AutoLayout, BoolOp, Corners, Document, LayoutMode, MainAlign, Node, NodeId, NodeKind, Region, RegionPaintSpace, Segment, Sizing, StrokeAlign,
+    StrokeJoin, StrokeProps, VectorNetwork, WindingRule, proto,
 };
 use figcraft_geom::{Affine, BezPath, Rect, Shape};
 use serde_json::{Value, json};
@@ -189,6 +189,12 @@ pub(crate) fn wrap_boolean(s: &mut Session, p: &Value, cmd: &str, op: BoolOp) ->
 
 /// Wrap the selection in a new container at the topmost selected layer's place. Errors name `cmd`,
 /// the command that asked.
+/// Group `ids` under a group named `name`, in place of the topmost; the group's id.
+pub(crate) fn group(s: &mut Session, ids: &[NodeId], name: &str) -> Result<NodeId> {
+    let made = wrap(s, &json!({"ids": ids, "name": name}), "object.group", Wrap::Group)?;
+    id_of(&made["id"]).ok_or_else(|| bad("object.group", "no group made"))
+}
+
 fn wrap(s: &mut Session, p: &Value, cmd: &str, w: Wrap) -> Result<Value> {
     let ids = req_targets(cmd, s, p)?;
     let doc = s.doc_mut()?;
@@ -238,6 +244,7 @@ fn wrap(s: &mut Session, p: &Value, cmd: &str, w: Wrap) -> Result<Value> {
     }
     if let Wrap::Frame = w {
         g.clip = true;
+        g.fills.clear();
     }
     // Insert the container where the topmost layer is.
     doc.insert(g, parent, index)?;
@@ -444,7 +451,7 @@ fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     net.translate(-bb.x0, -bb.y0);
     let vid = doc.alloc_id();
     let name = first.as_ref().map(|f| f.name.clone()).unwrap_or_else(|| "Vector".into());
-    let mut v = Node::new(vid, NodeKind::Vector { network: net }, name, bb.width(), bb.height());
+    let mut v = Node::new(vid, NodeKind::Vector { network: net.into() }, name, bb.width(), bb.height());
     v.transform = Affine::translate((bb.x0, bb.y0));
     if let Some(f) = first {
         v.fills = output_fills;
@@ -496,7 +503,9 @@ fn collect_flatten_parts(
     }
     let part = match &node.kind {
         NodeKind::Vector { network } => {
-            let mut part = network.clone();
+            // Rounded points bake into the path (the arc's end points joined by curves), drawn the way
+            // the layer draws them, so the shape looks the same and the box fits the real geometry.
+            let mut part = figcraft_doc::geometry::drawn_network(network, node.corners.smoothing).into_owned();
             if !part.regions.is_empty() && part.regions.iter().all(|region| region.fills.is_none() && region.paint_space.is_none()) {
                 let winding = if part.regions.iter().any(|region| region.winding == WindingRule::EvenOdd) {
                     WindingRule::EvenOdd
@@ -575,6 +584,21 @@ fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {
         let doc = s.doc_mut()?;
         let n = doc.get(i)?.clone();
         if !n.has_visible_stroke() {
+            // A text without a stroke outlines its glyphs (#2405): flattened in place, filled as it was.
+            if matches!(n.kind, NodeKind::Text(_)) {
+                match flatten(s, &json!({"ids": [i]})) {
+                    Ok(r) => {
+                        if let Some(v) = id_of(&r["id"]) {
+                            let o = s.doc_mut()?.get_mut(v)?;
+                            (o.styles.fill, o.styles.effect) = (n.styles.fill, n.styles.effect);
+                            (o.constraints, o.child_layout, o.visible, o.locked) = (n.constraints, n.child_layout, n.visible, n.locked);
+                            out.push(v);
+                        }
+                    }
+                    Err(EngineError::Disabled(..)) => {} // no glyphs (empty, or no font): nothing to outline
+                    Err(e) => return Err(e),
+                }
+            }
             continue;
         }
         let closed = figcraft_doc::geometry::is_closed(&n);
@@ -602,7 +626,7 @@ fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {
         let parent = n.parent.ok_or_else(|| bad("vector.outlineStroke", "page"))?;
         let idx = doc.index_in_parent(i);
         let vid = doc.alloc_id();
-        let mut v = Node::new(vid, NodeKind::Vector { network: net }, n.name.clone(), bb.width(), bb.height());
+        let mut v = Node::new(vid, NodeKind::Vector { network: net.into() }, n.name.clone(), bb.width(), bb.height());
         v.transform = n.transform * Affine::translate((bb.x0, bb.y0));
         // The stroke's paints (and its colour style) fill the outline.
         v.fills = n.strokes.clone();
@@ -635,6 +659,7 @@ fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Infer direction, gap and padding from visible, non-absolute children, matching the layout flow.
+/// Layers lined up in rows and columns (two or more of each, one layer per cell) make a grid.
 fn infer_layout(doc: &Document, frame: NodeId) -> AutoLayout {
     let Some(f) = doc.node(frame) else { return AutoLayout::default() };
     let boxes: Vec<Rect> = figcraft_layout::flow_children(doc, frame)
@@ -645,22 +670,104 @@ fn infer_layout(doc: &Document, frame: NodeId) -> AutoLayout {
     if boxes.is_empty() {
         return AutoLayout { padding: [10.0; 4], gap: 10.0, ..Default::default() };
     }
-    let span_x = boxes.iter().map(|b| b.x1).fold(f64::MIN, f64::max) - boxes.iter().map(|b| b.x0).fold(f64::MAX, f64::min);
-    let span_y = boxes.iter().map(|b| b.y1).fold(f64::MIN, f64::max) - boxes.iter().map(|b| b.y0).fold(f64::MAX, f64::min);
-    let vertical = span_y > span_x;
-    let mut sorted = boxes.clone();
-    sorted.sort_by(|a, b| if vertical { a.y0.total_cmp(&b.y0) } else { a.x0.total_cmp(&b.x0) });
+    let all = boxes.iter().copied().reduce(|a, b| a.union(b)).unwrap_or_default();
+    let pad = [all.y0.max(0.0), (f.width - all.x1).max(0.0), (f.height - all.y1).max(0.0), all.x0.max(0.0)].map(f64::round);
+    if let Some((rows, columns, row_gap, column_gap)) = grid_of(&boxes) {
+        return AutoLayout {
+            mode: LayoutMode::Grid,
+            grid_rows: rows,
+            grid_columns: columns,
+            gap: column_gap,
+            cross_gap: row_gap,
+            padding: pad,
+            ..Default::default()
+        };
+    }
+    // A column's layers, taken top to bottom, overlap across (in x) more than a row's, taken left
+    // to right, overlap in y. Only when that ties (no overlap either way) does the longer side win.
+    let (column, row) = (neighbour_overlap(&boxes, true), neighbour_overlap(&boxes, false));
+    let vertical = if column == row {
+        let span = |lo: fn(&Rect) -> f64, hi: fn(&Rect) -> f64| {
+            boxes.iter().map(hi).fold(f64::MIN, f64::max) - boxes.iter().map(lo).fold(f64::MAX, f64::min)
+        };
+        span(|b| b.y0, |b| b.y1) > span(|b| b.x0, |b| b.x1)
+    } else {
+        column > row
+    };
+    let sorted = sorted_along(&boxes, vertical);
     let gaps: Vec<f64> =
         sorted.windows(2).filter_map(|w| Some(if vertical { w.get(1)?.y0 - w.first()?.y1 } else { w.get(1)?.x0 - w.first()?.x1 })).collect();
     let gap = if gaps.is_empty() { 10.0 } else { (gaps.iter().sum::<f64>() / gaps.len() as f64).max(0.0).round() };
-    let all = boxes.iter().copied().reduce(|a, b| a.union(b)).unwrap_or_default();
-    let pad = [all.y0.max(0.0), (f.width - all.x1).max(0.0), (f.height - all.y1).max(0.0), all.x0.max(0.0)].map(f64::round);
     AutoLayout { mode: if vertical { LayoutMode::Vertical } else { LayoutMode::Horizontal }, gap, padding: pad, ..Default::default() }
 }
 
-/// Sort unmasked spans by position along the layout axis. Masks stay at their original indices;
+/// The boxes by their leading edge along the axis (top for `vertical`, left otherwise), then by the
+/// other edge, so the layers' order in the tree never changes the result.
+fn sorted_along(boxes: &[Rect], vertical: bool) -> Vec<Rect> {
+    let mut sorted = boxes.to_vec();
+    let key = |r: &Rect| if vertical { (r.y0, r.x0) } else { (r.x0, r.y0) };
+    sorted.sort_by(|a, b| {
+        let (a, b) = (key(a), key(b));
+        a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
+    });
+    sorted
+}
+
+/// How much each box overlaps the next one across the axis, the boxes sorted along it: in x for
+/// `vertical` (sorted by top edge), in y otherwise.
+fn neighbour_overlap(boxes: &[Rect], vertical: bool) -> f64 {
+    sorted_along(boxes, vertical)
+        .windows(2)
+        .filter_map(|w| {
+            let (a, b) = (w.first()?, w.get(1)?);
+            Some(if vertical { a.x1.min(b.x1) - a.x0.max(b.x0) } else { a.y1.min(b.y1) - a.y0.max(b.y0) }.max(0.0))
+        })
+        .sum()
+}
+
+/// Each box's band (row for `rows`, else column) and the band count: sorted by centre, a box
+/// whose centre lies past the end of its band's first box starts the next band.
+fn bands_of(boxes: &[Rect], rows: bool) -> (Vec<usize>, usize) {
+    let span = |b: &Rect| if rows { (b.y0, b.y1) } else { (b.x0, b.x1) };
+    let centre = |b: &Rect| (span(b).0 + span(b).1) / 2.0;
+    let mut order: Vec<(usize, &Rect)> = boxes.iter().enumerate().collect();
+    order.sort_by(|a, b| centre(a.1).total_cmp(&centre(b.1)));
+    let mut band = vec![0; boxes.len()];
+    let (mut count, mut end) = (0, f64::NEG_INFINITY);
+    for (i, b) in order {
+        if centre(b) > end {
+            count += 1;
+            end = span(b).1;
+        }
+        if let Some(slot) = band.get_mut(i) {
+            *slot = count - 1;
+        }
+    }
+    (band, count)
+}
+
+/// Rows, columns, row gap and column gap when the boxes fill a grid of at least two rows and two
+/// columns with one box per cell; each gap is the rounded mean space between neighbouring bands.
+fn grid_of(boxes: &[Rect]) -> Option<(u32, u32, f64, f64)> {
+    let (row, rows) = bands_of(boxes, true);
+    let (column, columns) = bands_of(boxes, false);
+    let cells: std::collections::HashSet<(usize, usize)> = row.iter().copied().zip(column.iter().copied()).collect();
+    if rows < 2 || columns < 2 || rows * columns != boxes.len() || cells.len() != boxes.len() {
+        return None;
+    }
+    let gap = |band: &[usize], count: usize, lo: fn(&Rect) -> f64, hi: fn(&Rect) -> f64| {
+        let edge = |k: usize, pick: fn(&Rect) -> f64, init: f64, fold: fn(f64, f64) -> f64| {
+            boxes.iter().zip(band).filter(|(_, b)| **b == k).map(|(r, _)| pick(r)).fold(init, fold)
+        };
+        let sum: f64 = (1..count).map(|k| edge(k, lo, f64::MAX, f64::min) - edge(k - 1, hi, f64::MIN, f64::max)).sum();
+        (sum / (count - 1) as f64).max(0.0).round()
+    };
+    Some((u32::try_from(rows).ok()?, u32::try_from(columns).ok()?, gap(&row, rows, |r| r.y0, |r| r.y1), gap(&column, columns, |r| r.x0, |r| r.x1)))
+}
+
+/// Sort unmasked spans by position along the layout axis (a grid: by row, then across it). Masks stay at their original indices;
 /// each visible mask's following content keeps its paint order until the next mask, hidden or not.
-fn sort_layout_children(doc: &Document, kids: &mut [NodeId], vertical: bool) {
+fn sort_layout_children(doc: &Document, kids: &mut [NodeId], mode: LayoutMode) {
     let mut start = 0;
     let mut masked = false;
     for end in 0..=kids.len() {
@@ -669,15 +776,97 @@ fn sort_layout_children(doc: &Document, kids: &mut [NodeId], vertical: bool) {
             continue;
         }
         if !masked && let Some(span) = kids.get_mut(start..end) {
-            span.sort_by(|a, b| {
-                let pa = doc.node(*a).map(|n| figcraft_geom::transform_rect_bbox(n.transform, n.local_rect())).unwrap_or_default();
-                let pb = doc.node(*b).map(|n| figcraft_geom::transform_rect_bbox(n.transform, n.local_rect())).unwrap_or_default();
-                if vertical { pa.y0.total_cmp(&pb.y0) } else { pa.x0.total_cmp(&pb.x0) }
-            });
+            let boxes: Vec<Rect> = span
+                .iter()
+                .map(|id| doc.node(*id).map(|n| figcraft_geom::transform_rect_bbox(n.transform, n.local_rect())).unwrap_or_default())
+                .collect();
+            let rows = if mode == LayoutMode::Grid { bands_of(&boxes, true).0 } else { vec![0; boxes.len()] };
+            let mut keyed: Vec<(usize, f64, NodeId)> =
+                span.iter().zip(&boxes).zip(rows).map(|((id, b), row)| (row, if mode == LayoutMode::Vertical { b.y0 } else { b.x0 }, *id)).collect();
+            keyed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+            for (slot, (_, _, id)) in span.iter_mut().zip(keyed) {
+                *slot = id;
+            }
         }
         start = end + 1;
         masked = mask.is_some_and(|n| n.visible);
     }
+}
+
+/// What "Add auto layout" settled on for one frame, beyond the layout itself.
+struct AddPlan {
+    layout: AutoLayout,
+    /// Width stays fixed (Figma fixes it in a vertical flow and with an Auto gap); otherwise it hugs.
+    fixed_width: bool,
+    /// In a vertical flow the frame is as wide as its widest layer plus padding.
+    set_width: Option<f64>,
+    /// A wrap of one layer: the frame grows by this much around the layer and stays put on the canvas.
+    grow: f64,
+}
+
+/// The layout "Add auto layout" gives a frame (measured in Figma's web app with synthetic
+/// rectangles, 2026-11-09): height hugs; the width is fixed in a vertical flow and with an Auto
+/// gap (main align Space between: two children, a gap at least the narrower child, and for a
+/// converted frame equal left and right offsets), and hugs otherwise; a converted frame takes its
+/// left and top offsets as padding, a wrap of several layers has none, a wrap of one layer pads 10.
+fn add_layout(doc: &Document, frame: NodeId, new_wrap: bool, group: bool, dir: Option<&str>) -> AddPlan {
+    let wrapped = new_wrap || group;
+    let flow = figcraft_layout::flow_children(doc, frame);
+    let mut al = infer_layout(doc, frame);
+    let mut plan = AddPlan { layout: AutoLayout::default(), fixed_width: false, set_width: None, grow: 0.0 };
+    if let Some(d) = dir {
+        al.mode = match d.to_ascii_lowercase().as_str() {
+            "vertical" | "column" => LayoutMode::Vertical,
+            "grid" => LayoutMode::Grid,
+            _ => LayoutMode::Horizontal,
+        };
+    }
+    let Some(f) = doc.node(frame) else {
+        plan.layout = al;
+        return plan;
+    };
+    if flow.is_empty() || (!wrapped && flow.len() == 1) {
+        plan.layout = al;
+        return plan;
+    }
+    if new_wrap && flow.len() == 1 {
+        al.padding = [10.0; 4];
+        al.gap = 10.0;
+        plan.grow = 10.0;
+        plan.layout = al;
+        return plan;
+    }
+    let mut boxes: Vec<Rect> =
+        flow.iter().filter_map(|c| doc.node(*c)).map(|c| figcraft_geom::transform_rect_bbox(c.transform, c.local_rect())).collect();
+    let vertical = al.mode == LayoutMode::Vertical;
+    boxes.sort_by(|a, b| if vertical { a.y0.total_cmp(&b.y0) } else { a.x0.total_cmp(&b.x0) });
+    let gaps: Vec<f64> =
+        boxes.windows(2).filter_map(|w| Some(if vertical { w.get(1)?.y0 - w.first()?.y1 } else { w.get(1)?.x0 - w.first()?.x1 })).collect();
+    if al.mode != LayoutMode::Grid {
+        // A grid keeps the row and column gaps `infer_layout` measured.
+        al.gap = if gaps.is_empty() { 10.0 } else { (gaps.iter().sum::<f64>() / gaps.len() as f64).max(0.0).round() };
+    }
+    let all = boxes.iter().copied().reduce(|a, b| a.union(b)).unwrap_or_default();
+    let (left, top) = (all.x0.max(0.0).round(), all.y0.max(0.0).round());
+    al.padding = if wrapped { [0.0; 4] } else { [top, left, top, left] };
+    if vertical {
+        plan.fixed_width = true;
+        // An inferred column lines up at the left, so the frame is as wide as its widest layer
+        // (not the selection, which a staggered column makes wider); a forced one keeps the width.
+        let across = if dir.is_some() { all.width() } else { boxes.iter().map(Rect::width).fold(0.0, f64::max) };
+        let (_, inset_right, _, inset_left) = figcraft_layout::insets(f, &al);
+        plan.set_width = Some(across + inset_left + inset_right);
+    } else if al.mode == LayoutMode::Horizontal && boxes.len() == 2 {
+        let narrower = boxes.iter().map(Rect::width).fold(f64::MAX, f64::min);
+        let gap = gaps.first().copied().unwrap_or(0.0);
+        let centred = wrapped || ((all.x0) - (f.width - all.x1)).abs() <= 0.5;
+        if gap > 0.0 && gap >= narrower && centred {
+            al.main_align = MainAlign::SpaceBetween;
+            plan.fixed_width = true;
+        }
+    }
+    plan.layout = al;
+    plan
 }
 
 /// Add inferred auto layout to existing frames or one group converted in place; wrap other
@@ -707,28 +896,32 @@ fn layout_add(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let doc = s.doc_mut()?;
     for f in &targets {
-        let mut al = infer_layout(doc, *f);
-        if let Some(d) = &dir {
-            al.mode = match d.to_ascii_lowercase().as_str() {
-                "vertical" | "column" => LayoutMode::Vertical,
-                "grid" => LayoutMode::Grid,
-                _ => LayoutMode::Horizontal,
-            };
-        }
+        let plan = add_layout(doc, *f, !in_place, single_group, dir.as_deref());
+        let al = plan.layout;
         let mut kids = doc.get(*f)?.children.clone();
-        sort_layout_children(doc, &mut kids, al.mode == LayoutMode::Vertical);
+        sort_layout_children(doc, &mut kids, al.mode);
         let empty = doc.node(*f).is_some_and(|n| n.children.iter().filter_map(|c| doc.node(*c)).all(|c| !c.visible || c.child_layout.absolute));
         let n = doc.get_mut(*f)?;
         n.children = kids;
         n.layout = Some(al);
+        if single_group {
+            n.fills.clear();
+            n.clip = false;
+        }
+        if plan.grow > 0.0 {
+            n.transform = Affine::translate((-plan.grow, -plan.grow)) * n.transform;
+        }
         if !in_place || !empty {
             // A frame wrapped around the selection hugs it; an existing frame with no flow
             // children keeps its size instead of collapsing to its padding.
             if !single_group || n.child_layout.sizing_h != Sizing::Fill {
-                n.child_layout.sizing_h = Sizing::Hug;
+                n.child_layout.sizing_h = if plan.fixed_width { Sizing::Fixed } else { Sizing::Hug };
             }
             if !single_group || n.child_layout.sizing_v != Sizing::Fill {
                 n.child_layout.sizing_v = Sizing::Hug;
+            }
+            if let Some(w) = plan.set_width {
+                n.width = w;
             }
         }
     }
@@ -799,7 +992,7 @@ fn simplify(s: &mut Session, p: &Value) -> Result<Value> {
                     WindingRule::NonZero
                 };
                 let path = drawn.fill_path();
-                let path = figcraft_geom::kurbo::simplify::simplify_bezpath(path.iter(), tol, &Default::default());
+                let path = figcraft_geom::simplify_path(&path, tol);
                 let (path, output_winding) = match figcraft_pathops::simplify_with_rule(&path, winding == WindingRule::EvenOdd) {
                     Ok(path) => (path, WindingRule::EvenOdd),
                     Err(_) => (path, winding),
@@ -809,7 +1002,7 @@ fn simplify(s: &mut Session, p: &Value) -> Result<Value> {
             } else {
                 for (index, region) in source.regions.iter().enumerate() {
                     let Some(path) = drawn.region_path(index) else { continue };
-                    let path = figcraft_geom::kurbo::simplify::simplify_bezpath(path.iter(), tol, &Default::default());
+                    let path = figcraft_geom::simplify_path(&path, tol);
                     let path = figcraft_pathops::simplify_with_rule(&path, region.winding == WindingRule::EvenOdd).unwrap_or(path);
                     append_region_path(&mut net, &path, region, region.winding);
                 }
@@ -826,7 +1019,7 @@ fn simplify(s: &mut Session, p: &Value) -> Result<Value> {
                 open.regions.clear();
                 if !open.segments.is_empty() {
                     let path = open.stroke_path();
-                    let simplified = figcraft_geom::kurbo::simplify::simplify_bezpath(path.iter(), tol, &Default::default());
+                    let simplified = figcraft_geom::simplify_path(&path, tol);
                     let mut loose = VectorNetwork::from_path(&simplified);
                     loose.regions.clear();
                     append_network(&mut net, loose);
@@ -834,11 +1027,11 @@ fn simplify(s: &mut Session, p: &Value) -> Result<Value> {
             }
             if source.regions.is_empty() {
                 let path = source.stroke_path();
-                let simplified = figcraft_geom::kurbo::simplify::simplify_bezpath(path.iter(), tol, &Default::default());
+                let simplified = figcraft_geom::simplify_path(&path, tol);
                 net = VectorNetwork::from_path(&simplified);
                 net.regions.clear();
             }
-            *network = net;
+            *network = net.into();
         }
     }
     ok()
@@ -870,7 +1063,7 @@ fn offset_path(s: &mut Session, p: &Value) -> Result<Value> {
             let bounds = result.bounding_box();
             result.apply_affine(Affine::translate((-bounds.x0, -bounds.y0)));
             let node = doc.get_mut(i)?;
-            node.kind = NodeKind::Vector { network: VectorNetwork::from_path(&result) };
+            node.kind = NodeKind::Vector { network: VectorNetwork::from_path(&result).into() };
             node.transform *= Affine::translate((bounds.x0, bounds.y0));
             node.width = bounds.width();
             node.height = bounds.height();
@@ -890,7 +1083,7 @@ fn offset_path(s: &mut Session, p: &Value) -> Result<Value> {
             let bb = res.bounding_box();
             res.apply_affine(Affine::translate((-bb.x0, -bb.y0)));
             let nm = doc.get_mut(i)?;
-            nm.kind = NodeKind::Vector { network: VectorNetwork::from_path(&res) };
+            nm.kind = NodeKind::Vector { network: VectorNetwork::from_path(&res).into() };
             nm.transform *= Affine::translate((bb.x0, bb.y0));
             nm.width = bb.width();
             nm.height = bb.height();
@@ -941,14 +1134,14 @@ fn offset_path(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let Some(bb) = net.bounds() else {
             let nm = doc.get_mut(i)?;
-            nm.kind = NodeKind::Vector { network: net };
+            nm.kind = NodeKind::Vector { network: net.into() };
             nm.width = 0.0;
             nm.height = 0.0;
             continue;
         };
         net.translate(-bb.x0, -bb.y0);
         let nm = doc.get_mut(i)?;
-        nm.kind = NodeKind::Vector { network: net };
+        nm.kind = NodeKind::Vector { network: net.into() };
         nm.transform *= Affine::translate((bb.x0, bb.y0));
         nm.width = bb.width();
         nm.height = bb.height();

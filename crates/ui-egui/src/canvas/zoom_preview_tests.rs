@@ -20,11 +20,21 @@ use super::{CanvasState, shows};
 use figcraft_render::Retained;
 
 use crate::render_worker::{
-    Done, Inline, Job, PREVIEW_AFTER_MS, PREVIEW_FACTOR, Refined, Renders, SETTLE_MS, Worker, better, coarse_view, preview_with, render_now,
+    Done, Inline, Job, PREVIEW_AFTER_MS, PREVIEW_FACTOR, Pixels, Refined, Renders, SETTLE_MS, Worker, better, coarse_view, preview_with, render_now,
 };
 
-/// A page of ellipses with a rectangle on top; the session and the rectangle.
-fn document() -> (Session, NodeId) {
+/// The whole image a render handed over (these all are: nothing here tells the worker what the
+/// canvas holds).
+fn whole(d: &Done) -> &egui::ColorImage {
+    d.image.whole().expect("a whole image")
+}
+
+/// A page of ellipses with a rectangle on top; the session and the rectangle. The system fonts are
+/// scanned first (once per process, and a concurrent caller waits for it): the scan another test
+/// starts bumps the global font generation, and a render kept from before it is stale, so a pan
+/// or an edit meanwhile would redraw in full instead of patching.
+pub(super) fn document() -> (Session, NodeId) {
+    figcraft_text::scan_system_fonts();
     let mut s = Session::new();
     for k in 0..12 {
         let k = f64::from(k);
@@ -65,11 +75,11 @@ fn slow_scene(views: &[View], ms: f64) -> Session {
 }
 
 /// A `w` × `h` device-pixel view at `scale` centred on page point `c`.
-fn view_at(c: (f64, f64), scale: f64, w: u32, h: u32) -> View {
+pub(super) fn view_at(c: (f64, f64), scale: f64, w: u32, h: u32) -> View {
     View { origin: (c.0 - f64::from(w) / scale / 2.0, c.1 - f64::from(h) / scale / 2.0), scale, width: w, height: h }
 }
 
-fn job(doc: &Arc<Document>, page: NodeId, uid: u64, view: View) -> Job {
+pub(super) fn job(doc: &Arc<Document>, page: NodeId, uid: u64, view: View) -> Job {
     Job {
         doc: doc.clone(),
         page,
@@ -81,7 +91,9 @@ fn job(doc: &Arc<Document>, page: NodeId, uid: u64, view: View) -> Job {
         solo: None,
         proof: false,
         dots: None,
+        dark_sections: false,
         uid,
+        highlighter_generation: None,
         zoom_preview: true,
         at: Instant::now(),
     }
@@ -89,17 +101,17 @@ fn job(doc: &Arc<Document>, page: NodeId, uid: u64, view: View) -> Job {
 
 /// Every pixel of `a` and `b` alike.
 fn same_pixels(a: &Done, b: &Done) -> bool {
-    a.image.size == b.image.size && a.image.pixels == b.image.pixels
+    whole(a).size == whole(b).size && whole(a).pixels == whole(b).pixels
 }
 
 /// The same image up to where render bands meet ([`figcraft_render::Steps`] and the desktop's
 /// parallel bands cut the view in different places): on each row, under a quarter of a level on
 /// average and at most one pixel in twenty off.
 fn close_pixels(a: &Done, b: &Done) -> bool {
-    let [w, h] = a.image.size;
-    a.image.size == b.image.size
+    let [w, h] = whole(a).size;
+    whole(a).size == whole(b).size
         && (0..h).all(|y| {
-            let row = |d: &Done| d.image.pixels[y * w..(y + 1) * w].to_vec();
+            let row = |d: &Done| whole(d).pixels[y * w..(y + 1) * w].to_vec();
             let (ra, rb) = (row(a), row(b));
             let diffs: Vec<u32> =
                 ra.iter().zip(&rb).map(|(p, q)| p.to_array().iter().zip(q.to_array()).map(|(x, y)| u32::from(x.abs_diff(y))).sum()).collect();
@@ -131,7 +143,7 @@ fn refined_at(w: &mut Inline, now: Instant) -> Option<Done> {
 /// Refine `job` through `r` with no time to spare (a band a call); the image and how many calls.
 fn stepped(r: &mut Renders, job: &Job) -> (Option<Done>, usize) {
     for n in 1..1000 {
-        match r.refine_for(job, 0.0) {
+        match r.refine_for(job, 0.0, None) {
             Refined::Done(d) => return (d, n),
             Refined::Shown(_) | Refined::More => {}
         }
@@ -158,7 +170,7 @@ fn a_zoom_out_previews_the_whole_view_then_refines_to_a_fresh_render() {
     let p = r.preview(&out).expect("a preview first");
     assert!(p.coarse && (p.uid, p.page) == (ds.uid, ds.page));
     assert!(covers(&p.view, &out.view), "the preview shows the whole view asked for");
-    let pixels = |d: &Done| d.image.size[0] * d.image.size[1];
+    let pixels = |d: &Done| whole(d).size[0] * whole(d).size[1];
     let fresh = render_now(&out).unwrap();
     assert!(
         (pixels(&p) as f64) * PREVIEW_FACTOR * PREVIEW_FACTOR < 1.5 * pixels(&fresh) as f64,
@@ -167,6 +179,47 @@ fn a_zoom_out_previews_the_whole_view_then_refines_to_a_fresh_render() {
     let refined = r.refine(&out).unwrap();
     assert!(!refined.coarse && refined.work == Work::Full);
     assert!(same_pixels(&refined, &fresh), "the settled image is a render from scratch");
+}
+
+#[test]
+fn a_zoom_in_shows_the_kept_image_until_a_preview_would_be_sharper() {
+    let (s, _) = document();
+    let ds = s.ds().unwrap();
+    let at = |scale: f64| job(&ds.doc, ds.page, ds.uid, view_at((300.0, 200.0), scale, 400, 300));
+    let mut r = Renders::with_threshold(0.0);
+    r.refine(&at(1.0)).unwrap();
+    for scale in [1.08, 2.0, PREVIEW_FACTOR] {
+        assert!(r.preview(&at(scale)).is_none(), "{scale}x: the kept image, enlarged, is as sharp as a preview");
+        assert!(!r.wants_late_preview(&at(scale)), "{scale}x: no preview beside the render either");
+    }
+    assert!(r.preview(&at(PREVIEW_FACTOR * 1.5)).is_some(), "enlarged past a preview's sharpness");
+    assert!(r.preview(&at(0.5)).is_some(), "a zoom out");
+    let mut aside = at(2.0);
+    aside.view.origin.0 += 10_000.0;
+    assert!(r.preview(&aside).is_some(), "a zoom in where the kept image isn't");
+    r.refine(&at(2.0)).unwrap();
+    assert!(r.preview(&at(2.0 * PREVIEW_FACTOR)).is_none(), "measured from the image refined last");
+}
+
+#[test]
+fn a_zoom_in_after_an_unrefined_zoom_out_is_measured_from_the_preview_on_screen() {
+    let (s, _) = document();
+    let ds = s.ds().unwrap();
+    let at = |scale: f64| job(&ds.doc, ds.page, ds.uid, view_at((300.0, 200.0), scale, 400, 300));
+    let mut r = Renders::with_threshold(0.0);
+    r.refine(&at(1.0)).unwrap();
+    assert!(r.preview(&at(0.25)).is_some_and(|d| d.coarse), "a zoom out shows its preview");
+    assert!(r.preview(&at(2.0)).is_some(), "the preview on screen is coarser than this zoom's preview");
+    assert!(r.preview(&at(2.0)).is_none(), "the same zoom again: the preview on screen is as sharp as another");
+
+    let mut w = waiting(Duration::from_secs(3600));
+    w.submit(at(1.0));
+    assert!(refined(&mut w).is_some_and(|d| !d.coarse && d.view.scale == 1.0));
+    let now = Instant::now();
+    w.submit(at(0.25));
+    assert!(w.poll_at(now).is_some_and(|d| d.coarse), "the browser shows the zoom out's preview");
+    w.submit(at(2.0));
+    assert!(w.poll_at(now).is_some_and(|d| d.coarse && d.view.scale == 2.0 / PREVIEW_FACTOR), "and previews the zoom in that follows it");
 }
 
 /// Zoom, pan and edit with `r`; whether each step was previewed, and the pan's and the edit's
@@ -237,7 +290,7 @@ fn previews_cover_the_view_for_any_zoom_and_density() {
     let (s, _) = document();
     let ds = s.ds().unwrap();
     let mut r = Renders::with_threshold(0.0);
-    r.refine(&job(&ds.doc, ds.page, ds.uid, view_at((0.0, 0.0), 0.37, 64, 64))).unwrap();
+    let kept = job(&ds.doc, ds.page, ds.uid, view_at((0.0, 0.0), 0.37, 64, 64));
     let mut n = 0;
     // Zooms from 2% to 6400% at 1x, 1.5x and 2x displays, odd sizes, centres off the pixel grid.
     for zoom in [0.02, 0.1, 0.333, 1.0, 2.5, 8.0, 64.0] {
@@ -246,6 +299,7 @@ fn previews_cover_the_view_for_any_zoom_and_density() {
                 let v = view_at((123.456, -78.9), zoom * ppp, w, h);
                 let c = coarse_view(&v);
                 assert!(covers(&c, &v), "coarse view of {v:?}");
+                r.refine(&kept).unwrap();
                 let p = r.preview(&job(&ds.doc, ds.page, ds.uid, v.clone())).expect("a preview");
                 assert!(covers(&p.view, &v), "preview of {v:?} shows {:?}", p.view);
                 n += 1;
@@ -339,7 +393,7 @@ fn renders_from_scratch_with_nothing_to_go_by_get_a_late_preview() {
     let first = at(&doc, page, uid, 1.0);
     assert!(r.wants_late_preview(&first) && r.preview(&first).is_none(), "the first render");
     r.refine(&first).unwrap();
-    assert!(r.wants_late_preview(&at(&doc, page, uid, 4.0)), "a zoom after quick renders");
+    assert!(r.wants_late_preview(&at(&doc, page, uid, 0.25)), "a zoom after quick renders");
     assert!(r.wants_late_preview(&at(&doc, page, uid + 1, 1.0)), "another file");
     let mut panned = first.clone();
     panned.view.origin.0 += 5.0;
@@ -353,7 +407,7 @@ fn renders_from_scratch_with_nothing_to_go_by_get_a_late_preview() {
     // Renders that have been slow: the preview comes first instead.
     let mut slow = Renders::with_threshold(0.0);
     slow.refine(&first).unwrap();
-    let zoom = at(&doc, page, uid, 4.0);
+    let zoom = at(&doc, page, uid, 0.25);
     assert!(!slow.wants_late_preview(&zoom) && slow.preview(&zoom).is_some());
 }
 
@@ -370,6 +424,60 @@ fn drain(w: &mut Worker) -> Vec<(u64, bool)> {
     }
     got.extend(w.poll().map(|d| (d.seq, d.coarse)));
     got
+}
+
+#[test]
+fn a_highlighter_render_delivered_after_escape_cannot_enter_the_page_cache() {
+    use figcraft_engine::tools::{PointerEvent, PointerKind};
+
+    let mut s = Session::new();
+    s.execute("file.newBoard", &json!({})).unwrap();
+    let mut app = crate::FigApp::new(s, Box::new(crate::NoServices));
+    app.canvas.rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 64.0));
+    let ds = app.session.ds().unwrap();
+    let (uid, page) = (ds.uid, ds.page);
+    let shown = Some((uid, page));
+    let ctx = egui::Context::default();
+    let mut worker = Worker::new(ctx.clone());
+    let queued = |w: &mut Worker| {
+        let start = std::time::Instant::now();
+        while w.in_flight() {
+            assert!(start.elapsed() < Duration::from_secs(10), "the render never finished");
+            std::thread::yield_now();
+        }
+        w.poll().expect("a finished render in the queue")
+    };
+    let submit = |app: &mut crate::FigApp, w: &mut Worker| super::request_render(app, w, &ctx, 1.0, 256, None);
+    submit(&mut app, &mut worker);
+    let clean = queued(&mut worker);
+    let clean_seq = clean.seq;
+    super::accept_render(&mut app, &ctx, clean, shown);
+    let _ = worker.surround();
+
+    app.session.execute("tool.highlighter", &json!({})).unwrap();
+    app.session.pointer(&PointerEvent::at(PointerKind::Down, 10.0, 20.0, 1.0)).unwrap();
+    app.session.pointer(&PointerEvent::at(PointerKind::Move, 30.0, 20.0, 1.0)).unwrap();
+    submit(&mut app, &mut worker);
+    let active_preview = queued(&mut worker);
+    let generation = active_preview.highlighter_generation.expect("the stroke's generation");
+    super::accept_render(&mut app, &ctx, active_preview, shown);
+    assert_eq!(app.canvas.shown_highlighter().map(|p| p.generation), Some(generation));
+    assert_eq!(app.canvas.tex_seq, clean_seq, "the page's stable image stays separate during the stroke");
+
+    app.session.pointer(&PointerEvent::at(PointerKind::Move, 60.0, 20.0, 1.0)).unwrap();
+    submit(&mut app, &mut worker);
+    let late = queued(&mut worker);
+    assert_eq!(late.highlighter_generation, Some(generation));
+    assert!(worker.surround().is_none(), "a transient request does not enter the surround cache");
+    app.session.escape().unwrap();
+    submit(&mut app, &mut worker);
+    app.canvas.switch_texture(shown, |_| true);
+    super::accept_render(&mut app, &ctx, late, shown);
+    assert!(app.canvas.shown_highlighter().is_none(), "Escape also drops any preview already on screen");
+    assert_eq!(app.canvas.tex_seq, clean_seq, "the late preview must never replace the clean image");
+    app.canvas.switch_texture(Some((uid, NodeId(page.0 + 1))), |_| true);
+    app.canvas.switch_texture(shown, |_| true);
+    assert_eq!(app.canvas.tex_seq, clean_seq, "the page cache must return the clean image");
 }
 
 #[test]
@@ -399,6 +507,34 @@ fn a_slow_first_render_gets_a_preview_beside_it_and_a_quick_one_none() {
     let mut w = Worker::new(egui::Context::default());
     w.submit(job(&ds.doc, ds.page, ds.uid, view_at((300.0, 200.0), 0.5, 120, 90)));
     assert_eq!(drain(&mut w), [(1, false)], "done before the threshold: no preview");
+}
+
+#[test]
+fn the_render_thread_refines_a_zoom_only_once_it_pauses() {
+    // A full render can't be stopped: a zoom step's started as soon as its preview was out held the
+    // next step up for as long as it took. The next step coming while the preview shows skips it.
+    let views: Vec<View> = [1.0, 0.5, 0.25].into_iter().map(|s| view_at((300.0, 200.0), s, 1200, 1200)).collect();
+    let s = slow_scene(&views, 4.0 * PREVIEW_AFTER_MS);
+    let ds = s.ds().unwrap();
+    let at = |i: usize| job(&ds.doc, ds.page, ds.uid, views[i].clone());
+    let mut w = Worker::new(egui::Context::default());
+    w.submit(at(0));
+    drain(&mut w);
+    // A zoom out: its preview, then the next step while that preview is on screen.
+    w.submit(at(1));
+    let start = std::time::Instant::now();
+    let preview = loop {
+        assert!(start.elapsed() < Duration::from_secs(60), "no preview came");
+        if let Some(d) = w.poll() {
+            break d;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!((preview.seq, preview.coarse), (2, true));
+    w.submit(at(2));
+    let got = drain(&mut w);
+    assert!(!got.contains(&(2, false)), "the step zoomed past is never refined: {got:?}");
+    assert_eq!(got.last(), Some(&(3, false)), "the last step is: {got:?}");
 }
 
 #[test]
@@ -586,7 +722,7 @@ fn the_browser_draws_a_full_render_band_by_band() {
     assert!(n > 2 && !r.stepping(), "several calls, then done ({n})");
     assert!(close_pixels(&d, &render_now(&at(300.0)).unwrap()));
     // Kept: a pan now patches it at once.
-    assert!(matches!(r.refine_for(&at(320.0), 0.0), Refined::Done(Some(d)) if d.work != Work::Full));
+    assert!(matches!(r.refine_for(&at(320.0), 0.0, None), Refined::Done(Some(d)) if d.work != Work::Full));
 }
 
 #[test]
@@ -596,14 +732,14 @@ fn a_pan_while_drawing_finishes_the_render_then_patches_it_and_a_zoom_drops_it()
     let ds = s.ds().unwrap();
     let at = |x, scale| job(&ds.doc, ds.page, ds.uid, view(x, scale));
     let mut r = Renders::default();
-    assert!(matches!(r.refine_for(&at(300.0, 1.0), 0.0), Refined::More));
+    assert!(matches!(r.refine_for(&at(300.0, 1.0), 0.0, None), Refined::More));
     // Panned meanwhile: the same render goes on, and what comes is the panned view.
     let (d, _) = stepped(&mut r, &at(330.0, 1.0));
     let d = d.expect("drawn");
     assert!(close_pixels(&d, &render_now(&at(330.0, 1.0)).unwrap()), "the panned view");
     // Zoomed meanwhile: the render under way is dropped for one of the new zoom.
     let mut r = Renders::default();
-    assert!(matches!(r.refine_for(&at(300.0, 1.0), 0.0), Refined::More));
+    assert!(matches!(r.refine_for(&at(300.0, 1.0), 0.0, None), Refined::More));
     let (d, _) = stepped(&mut r, &at(300.0, 2.0));
     assert_eq!(d.expect("drawn").view.scale, 2.0);
 }
@@ -617,7 +753,7 @@ fn an_edit_while_drawing_shows_in_what_comes() {
         (ds.doc.clone(), ds.page, ds.uid)
     };
     let mut r = Renders::default();
-    assert!(matches!(r.refine_for(&job(&doc, page, uid, v.clone()), 0.0), Refined::More));
+    assert!(matches!(r.refine_for(&job(&doc, page, uid, v.clone()), 0.0, None), Refined::More));
     // Edited meanwhile, the view unchanged: the render goes on and what comes shows the edit.
     s.execute("shape.rectangle", &json!({"x": 100, "y": 0, "width": 400, "height": 400})).unwrap();
     let edited = job(&s.ds().unwrap().doc, page, uid, v);
@@ -631,11 +767,11 @@ fn a_render_overtaken_by_a_long_pan_is_shown_then_drawn_again() {
     let s = slow_scene(std::slice::from_ref(&v), 3.0 * PREVIEW_AFTER_MS);
     let ds = s.ds().unwrap();
     let mut r = Renders::default();
-    assert!(matches!(r.refine_for(&job(&ds.doc, ds.page, ds.uid, v.clone()), 0.0), Refined::More));
+    assert!(matches!(r.refine_for(&job(&ds.doc, ds.page, ds.uid, v.clone()), 0.0, None), Refined::More));
     // Panned more than a view meanwhile: nothing to patch. What was drawn shows, then the new view.
     let far = job(&ds.doc, ds.page, ds.uid, view_at((1500.0, 200.0), 1.0, 600, 600));
     let mut shown = vec![];
-    let last = (0..1000).find_map(|_| match r.refine_for(&far, 0.0) {
+    let last = (0..1000).find_map(|_| match r.refine_for(&far, 0.0, None) {
         Refined::More => None,
         Refined::Shown(d) => {
             shown.push(d);
@@ -677,7 +813,7 @@ fn a_change_of_options_while_drawing_drops_the_render() {
     outlined.outline = true;
     let (_, alone) = stepped(&mut Renders::default(), &outlined);
     let mut r = Renders::default();
-    assert!(matches!(r.refine_for(&plain, 0.0), Refined::More));
+    assert!(matches!(r.refine_for(&plain, 0.0, None), Refined::More));
     let (d, n) = stepped(&mut r, &outlined);
     assert!(d.is_some_and(|d| !d.coarse));
     assert!(n <= alone + 1, "the old render's bands are dropped: {n} calls against {alone} alone");
@@ -694,6 +830,154 @@ fn a_render_dropped_while_drawing_leaves_its_time_as_the_measure() {
     let at = |scale| job(&ds.doc, ds.page, ds.uid, view(scale));
     // Previews once renders have taken any time at all: a band has, where no measure (0 ms) hasn't.
     let mut r = Renders::with_threshold(1e-9);
-    assert!(matches!(r.refine_for(&at(1.0), 0.0), Refined::More));
+    assert!(matches!(r.refine_for(&at(1.0), 0.0, None), Refined::More));
     assert!(r.preview(&at(2.0)).is_some(), "the zoom gets a preview by the dropped render's measure");
+}
+
+/// `parts` put on `image` at their positions, as the canvas puts them on its texture.
+fn patched(image: &egui::ColorImage, parts: &[([usize; 2], egui::ColorImage)]) -> egui::ColorImage {
+    let mut out = image.clone();
+    let w = out.size[0];
+    for ([x, y], part) in parts {
+        for (r, row) in part.pixels.chunks(part.size[0]).enumerate() {
+            out.pixels[(y + r) * w + x..(y + r) * w + x + row.len()].copy_from_slice(row);
+        }
+    }
+    out
+}
+
+/// An edit redraws a part of the view. Told which image the canvas holds, the worker hands over
+/// that part only; put on that image, it makes the new one. Converting and uploading the whole
+/// image again after every edit cost more than drawing the part.
+#[test]
+fn an_edit_hands_over_only_what_changed_of_the_image_the_canvas_holds() {
+    let (mut s, rect) = document();
+    let view = view_at((300.0, 250.0), 1.0, 700, 600);
+    let now = |s: &Session| {
+        let ds = s.ds().unwrap();
+        job(&ds.doc, ds.page, ds.uid, view.clone())
+    };
+    let widen = |s: &mut Session, w: u32| s.execute("node.set", &json!({"id": rect, "width": w})).unwrap();
+    let mut r = Renders::default();
+    let first = stepped(&mut r, &now(&s)).0.expect("drawn");
+    assert_ne!(first.frame, 0, "a numbered image");
+    // Not told what the canvas holds: the whole image.
+    widen(&mut s, 280);
+    let Refined::Done(Some(second)) = r.refine_for(&now(&s), 0.0, None) else { panic!("a patch is done at once") };
+    assert!(matches!(second.work, Work::Partial { .. }) && second.image.whole().is_some());
+    // Told it holds that image: the changed part only, and with it the canvas has the new image.
+    widen(&mut s, 240);
+    let Refined::Done(Some(third)) = r.refine_for(&now(&s), 0.0, Some(second.frame)) else { panic!("a patch is done at once") };
+    let Pixels::Patches(parts) = &third.image else { panic!("patches of the image the canvas holds") };
+    let handed: usize = parts.iter().map(|(_, p)| p.pixels.len()).sum();
+    let all = whole(&second).pixels.len();
+    assert!(handed > 0 && handed * 4 < all, "{handed} of {all} pixels handed over");
+    let fresh = stepped(&mut Renders::default(), &now(&s)).0.expect("drawn");
+    let have = Done { image: Pixels::Whole(patched(whole(&second), parts)), ..render_now(&now(&s)).unwrap() };
+    assert!(close_pixels(&have, &fresh), "the patched image is the new one");
+    assert!(!close_pixels(&second, &fresh), "and the one before it is not");
+    // A canvas that holds an older image (it showed none of the last) gets the whole one.
+    widen(&mut s, 200);
+    let Refined::Done(Some(fourth)) = r.refine_for(&now(&s), 0.0, Some(second.frame)) else { panic!("a patch is done at once") };
+    assert!(fourth.image.whole().is_some(), "whole for a canvas an image behind");
+    // Nothing changed: nothing to hand over.
+    let Refined::Done(Some(same)) = r.refine_for(&now(&s), 0.0, Some(fourth.frame)) else { panic!("reused at once") };
+    assert!(matches!(&same.image, Pixels::Patches(parts) if parts.is_empty()) && same.work == Work::Reused);
+    // A pan moves every pixel: whole.
+    let ds = s.ds().unwrap();
+    let panned = job(&ds.doc, ds.page, ds.uid, view_at((320.0, 250.0), 1.0, 700, 600));
+    let Refined::Done(Some(moved)) = r.refine_for(&panned, 0.0, Some(same.frame)) else { panic!("a pan is patched at once") };
+    assert!(moved.image.whole().is_some(), "whole after a pan");
+}
+
+/// A soft proof stripes the image handed over, not the renderer's own. With the proof turned off
+/// and nothing else changed, the renderer has nothing to redraw: the canvas still gets the whole
+/// image, or the stripes would stay on its texture.
+#[test]
+fn turning_soft_proof_off_hands_over_the_whole_image() {
+    let (mut s, rect) = document();
+    let view = view_at((300.0, 250.0), 1.0, 700, 600);
+    let now = |s: &Session, proof: bool| {
+        let ds = s.ds().unwrap();
+        Job { proof, ..job(&ds.doc, ds.page, ds.uid, view.clone()) }
+    };
+    let mut r = Renders::default();
+    let proofed = stepped(&mut r, &now(&s, true)).0.expect("drawn");
+    assert!(proofed.image.whole().is_some());
+    let Refined::Done(Some(plain)) = r.refine_for(&now(&s, false), 0.0, Some(proofed.frame)) else { panic!("reused at once") };
+    assert!(plain.image.whole().is_some(), "the whole image without the stripes");
+    // From there on, edits are patches again.
+    s.execute("node.set", &json!({"id": rect, "width": 240})).unwrap();
+    let Refined::Done(Some(edited)) = r.refine_for(&now(&s, false), 0.0, Some(plain.frame)) else { panic!("a patch is done at once") };
+    assert!(matches!(&edited.image, Pixels::Patches(parts) if !parts.is_empty()));
+}
+
+fn until_late_preview_of(w: &mut Worker, seq: u64) -> Vec<(u64, bool)> {
+    let start = std::time::Instant::now();
+    let mut got = vec![];
+    while !got.contains(&(seq, true)) {
+        assert!(start.elapsed() < Duration::from_secs(30), "no late preview of request {seq}: {got:?}");
+        got.extend(w.poll().map(|d| (d.seq, d.coarse)));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    got
+}
+
+fn until_idle(w: &mut Worker) -> Vec<(u64, bool)> {
+    let start = std::time::Instant::now();
+    let mut got = vec![];
+    while w.in_flight() {
+        assert!(start.elapsed() < Duration::from_secs(60), "the render never finished");
+        got.extend(w.poll().map(|d| (d.seq, d.coarse)));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    got.extend(w.poll().map(|d| (d.seq, d.coarse)));
+    got
+}
+
+#[test]
+fn a_zoom_in_after_a_late_preview_left_on_screen_is_measured_from_that_preview() {
+    let zoomed_out = view_at((300.0, 200.0), 0.5, 1200, 1200);
+    let zoomed_in = view_at((300.0, 200.0), 2.0, 200, 150);
+    let held = [zoomed_out.scale.to_bits(), zoomed_in.scale.to_bits()];
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = std::sync::Mutex::new(released);
+    let gate = Arc::new(move |job: &Job, done: Option<Done>| {
+        if !held.contains(&job.view.scale.to_bits()) {
+            return done;
+        }
+        let _ = released.lock().unwrap().recv_timeout(Duration::from_secs(60));
+        done.filter(|_| job.view.scale.to_bits() != held[0])
+    });
+    let (s, _) = document();
+    let ds = s.ds().unwrap();
+    let mut w = Worker::with_renders(egui::Context::default(), Renders::with_threshold(f64::INFINITY).with_refine_gate(gate));
+    w.submit(job(&ds.doc, ds.page, ds.uid, view_at((300.0, 200.0), 1.0, 120, 90)));
+    assert!(drain(&mut w).contains(&(1, false)), "a sharp image at 1x");
+    w.submit(job(&ds.doc, ds.page, ds.uid, zoomed_out));
+    let mut got = until_late_preview_of(&mut w, 2);
+    release.send(()).unwrap();
+    got.extend(until_idle(&mut w));
+    assert_eq!(got, [(2, true)], "the watchdog's preview, and no refined image after it");
+    w.submit(job(&ds.doc, ds.page, ds.uid, zoomed_in));
+    let mut got = until_late_preview_of(&mut w, 3);
+    release.send(()).unwrap();
+    got.extend(until_idle(&mut w));
+    assert_eq!(got, [(3, true), (3, false)], "the 1x image is gone from the screen: the zoom in gets its late preview");
+}
+
+/// The canvas keeps a copy of its texture's pixels for the eyedropper. Patches put on the texture
+/// go on that copy too: a colour picked where an edit redrew is the one shown, not the one before.
+#[test]
+fn the_colour_read_from_the_canvas_is_the_patched_one() {
+    let ctx = egui::Context::default();
+    let (red, blue) = (egui::Color32::from_rgb(255, 0, 0), egui::Color32::from_rgb(0, 0, 255));
+    let of = Some((1, NodeId(1)));
+    let mut canvas = CanvasState { tex_view: Some(view_at((20.0, 15.0), 1.0, 40, 30)), tex_of: of, ..Default::default() };
+    let under = |c: &CanvasState, x: f64, y: f64| c.pixel_under(figcraft_geom::Point::new(x, y), of, egui::Color32::WHITE);
+    let filter = egui::TextureOptions::NEAREST;
+    canvas.take_pixels(&ctx, Pixels::Whole(egui::ColorImage::filled([40, 30], red)), filter);
+    assert_eq!(under(&canvas, 12.5, 8.5), Some(red));
+    canvas.take_pixels(&ctx, Pixels::Patches(vec![([10, 5], egui::ColorImage::filled([6, 4], blue))]), filter);
+    assert_eq!((under(&canvas, 12.5, 8.5), under(&canvas, 9.5, 8.5), under(&canvas, 12.5, 9.5)), (Some(blue), Some(red), Some(red)));
 }
