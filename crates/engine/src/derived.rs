@@ -1,13 +1,9 @@
 use super::{Arc, BTreeSet, Document, Node, NodeId, board, cmd, components, measure, style_vars};
 
-/// Nodes whose `Arc` differs from `before` (new or edited).
+/// Nodes added or modified since `before`, using `Document::changed_ids` so shared B-tree
+/// subtrees are skipped in O(changed) instead of scanning every node in the document.
 pub fn changed_nodes(doc: &Document, before: &Document) -> Vec<NodeId> {
-    doc.ids()
-        .filter(|id| match (doc.node_arc(*id), before.node_arc(*id)) {
-            (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
-            _ => true,
-        })
-        .collect()
+    doc.changed_ids(before, usize::MAX).unwrap_or_default().into_iter().filter(|id| doc.contains(*id)).collect()
 }
 
 #[cfg(test)]

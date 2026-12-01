@@ -532,6 +532,10 @@ fn request_paint(app: &FigApp, ctx: &Context) {
     if let Some(d) = app.capture.shots.iter().map(|r| r.deadline).reduce(f64::min) {
         crate::repaint_in(ctx, (d - app.clock.now()).clamp(0.0, SHOT_TIMEOUT));
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.async_control.has_in_flight() {
+        crate::repaint_in(ctx, 0.05);
+    }
 }
 
 /// Work a logic-only callback can do safely: expire deadlines, admit or park screenshot requests,
@@ -541,6 +545,7 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
     // automation roots apply exactly as they do for an attached MCP client.
     #[cfg(not(target_arch = "wasm32"))]
     {
+        crate::control_async::poll(app, ctx);
         let roots = app.automation_roots.clone();
         let calls = app.chat.take_bridge_calls(roots);
         app.control_queue.extend(calls);
@@ -628,6 +633,8 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
 /// The UI phase's control work: drain completed captures, admit and settle queued screenshots
 /// against this pass's geometry, and run state-only requests for the window drawing now.
 pub fn drain(app: &mut FigApp, ctx: &Context) {
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::control_async::poll(app, ctx);
     let now = app.clock.now();
     let viewport = ctx.viewport_id();
     // This pass's geometry defines the epoch: a resize, DPI change or zoom change (back or not)
@@ -823,6 +830,11 @@ fn route_queued(app: &mut FigApp, ctx: &Context, viewport: egui::ViewportId, now
     if !r.begin() {
         return;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    let Some(r) = crate::control_async::try_dispatch(app, ctx, r) else {
+        ctx.request_repaint();
+        return;
+    };
     // Every control-channel gesture is fenced from the user's system clipboard (the flag is
     // restored so a batch already in a frame's raw input keeps its own provenance).
     let before = app.control_synthetic;
@@ -1522,7 +1534,7 @@ fn document_of(p: &Value) -> Option<&Value> {
 
 /// Run `f` with the request's `document` in front and the user's tab back afterwards, else on the
 /// tab in front (the same swap a command run in the background makes).
-fn in_document<T>(app: &mut FigApp, p: &Value, f: impl FnOnce(&mut Session) -> Result<T, String>) -> Result<T, String> {
+pub(crate) fn in_document<T>(app: &mut FigApp, p: &Value, f: impl FnOnce(&mut Session) -> Result<T, String>) -> Result<T, String> {
     let Some(target) = document_of(p) else { return f(&mut app.session) };
     let forward = app.session.bring_forward(target).map_err(|e| e.to_string())?;
     let r = f(&mut app.session);
