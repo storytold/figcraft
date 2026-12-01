@@ -6,7 +6,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
-use figcraft_doc::proto::{Action, Transition, Trigger};
+use figcraft_doc::proto::{Action, Overflow, Transition, Trigger};
 use figcraft_geom::Rect;
 
 use super::export::export_bytes_with;
@@ -53,6 +53,9 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
     let mut left_out = BTreeSet::new();
     let mut screens = Vec::with_capacity(frames.len());
     for (i, &(frame, area)) in frames.iter().enumerate() {
+        if doc.subtree(frame).iter().any(|n| doc.node(*n).is_some_and(|n| n.overflow != Overflow::None)) {
+            left_out.insert("scrolling (screens show at their own size)".into());
+        }
         let setting = ExportSetting { format: ExportFormat::Png, include_bounding_box: true, ..Default::default() };
         let png = export_bytes_with(&doc, &[frame], &setting, (MAX_SIDE / area.width().max(area.height())).min(2.0))?;
         let name = attr_escape(&doc.get(frame)?.name);

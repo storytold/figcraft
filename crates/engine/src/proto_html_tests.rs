@@ -113,3 +113,12 @@ fn hidden_sections_hide_their_frames_and_unplayed_link_details_are_reported() {
         assert!(warnings.contains(w), "{w}: {warnings}");
     }
 }
+
+#[test]
+fn scrolling_frames_are_reported() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+    assert!(!ex(&mut s, "file.exportPrototypeHtml", json!({}))["warnings"].to_string().contains("scrolling"));
+    ex(&mut s, "node.set", json!({"ids": [a], "props": {"overflow": "vertical"}}));
+    assert!(ex(&mut s, "file.exportPrototypeHtml", json!({}))["warnings"].to_string().contains("scrolling"));
+}
