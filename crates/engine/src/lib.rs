@@ -594,6 +594,8 @@ mod plugin_data_tests;
 #[cfg(test)]
 mod plugin_directory_tests;
 #[cfg(test)]
+mod plugin_libraries_tests;
+#[cfg(test)]
 mod plugin_panels_tests;
 #[cfg(test)]
 pub(crate) mod plugins_tests;

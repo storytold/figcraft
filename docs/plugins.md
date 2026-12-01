@@ -24,7 +24,8 @@ permissions its manifest asks for, and nothing more.
   can open its plugin's panel, whose buttons and fields redraw it, and since API 6 it can draw
   lines and SVG pictures.
 - **Permissions.** The manifest says whether the plugin only reads the document or may edit it, and
-  can narrow the commands it may call. FigCraft enforces both.
+  can narrow the commands it may call. FigCraft enforces both. Since API 8 it can also name
+  libraries it ships, which it may then enable in the open file.
 - **Distribution.** A team's own `figcraft-server` can keep a plugin directory: plugins are
   published to it with the server's key, browsed and installed from Plugins ▸ Manage plugins, and
   updated when a newer version is published (see [Plugin directories](#plugin-directories)). No
@@ -92,6 +93,26 @@ panel is open). A newly docked panel opens the sidebar on that tab; the panels o
 stack there, each under its title with a close button that ends its plugin's session, and their
 fields take the sidebar's width. Everything else is as for a floating panel. `"floating"` is the
 default; an older FigCraft ignores `placement` and floats the panel.
+
+**Libraries a plugin ships (API 8).** A plugin can bring libraries with it (icon sets, logos, a
+design system's components) as `.figcraft` library files in its `assets` folder, and name them in
+`permissions.libraries`. It may then enable one of them in the open file with
+`library.add {path: "<its file name>"}`, as Assets ▸ Libraries ▸ Add does, and use it with
+`library.place`, `library.applyStyle` and the other `library.*` commands; adding it is part of the
+run's undo step. FigCraft reads the file from the plugin's own `assets` folder (past automation
+roots for a plugin installed from a directory, as its module is): any other name, a path, a server
+link, a link in that folder or a plugin without the permission is refused, and the plugin gets the
+library's id, name and assets but not where the file is (a file that can't be read fails with a
+fixed message). A plugin imported without its folder
+(`plugin.import {manifest, wasm}`, the browser) has no files to enable. It needs `write` access,
+since enabling a library changes the file; the libraries named allow `library.add` even when
+`permissions.commands` leaves it out. Manage plugins lists them under the plugin, the install
+confirmation says an API 8 plugin may enable libraries that come with it, and publishing to a
+directory refuses a plugin whose `assets` folder lacks one it names.
+
+```json
+"permissions": {"access": "write", "commands": ["library.place", "library.list"], "libraries": ["icons.figcraft"]}
+```
 
 **Widgets.** A widget is a frame on the canvas that belongs to its plugin. It moves, copies,
 deletes, exports and undoes like any layer, as one layer: the layers inside it are locked. Clicking
@@ -262,11 +283,12 @@ does, but there is no folder to keep a plugin in, so it lasts as long as the pag
 | `version`, `description` | Optional text. A plugin published to a [directory](#plugin-directories) needs a `version` of one to four numbers (`1.2.0`), each version newer than the last. |
 | `author` | Optional: who made it, as you type it (64 characters at most); plugin directories show it. |
 | `main` | Required. The module, a `.wasm` path relative to the manifest, inside its folder. |
-| `api` | The plugin API version the plugin was written for: `1` (the default), `2` (panels and settings), `3` (widgets), `4` (saving files, widget fields and property menus) or `5` (panels from widgets). A manifest asking for a newer one than FigCraft runs is refused, so a plugin that needs panels, widgets or `saveFile` fails clearly on an older FigCraft. |
+| `api` | The plugin API version the plugin was written for: `1` (the default), `2` (panels and settings), `3` (widgets), `4` (saving files, widget fields and property menus), `5` (panels from widgets), `6` (widget lines and SVG), `7` (the time) or `8` (libraries it ships). A manifest asking for a newer one than FigCraft runs is refused, so a plugin that needs panels, widgets, `saveFile` or `libraries` fails clearly on an older FigCraft. |
 | `permissions.saveFile` | API 4: `true` lets the plugin offer a file to save (an exporter's output). FigCraft asks the user where it goes with its own Save dialog (a download in the browser); the plugin never gets a path. Manage plugins lists it ("can save files"). A plugin directory's entries don't carry it (their wire format stays as it is), so installing any API 4 plugin from one says it may offer files to save. |
 | `widget` | API 3: `true` when the plugin draws a widget (it's listed in Plugins ▸ Widgets). |
 | `permissions.access` | `read` (the default): commands that leave the document as it is; such plugins also run from Developer Mode's Inspect tab. `write`: edits too. |
 | `permissions.commands` | Optional allowlist: exact command ids or prefixes ending in `*` (`node.*`). Empty: any command the access allows. |
+| `permissions.libraries` | API 8, with `write` access: up to 32 `.figcraft` file names in the plugin's `assets` folder (plain names, no folders) that it may enable with `library.add` (see [Libraries a plugin ships](#using-plugins)). |
 | `commands` | The menu commands, each `{id, label, params?}`. Without any, the plugin has one, `run`, unless it's a widget (a widget needs no command). |
 | `params[]` | `{name, label?, type, default?, options?, min?, max?}`; `type` is `text`, `number` (clamped to `min`/`max`), `boolean`, `select` (one of `options`, a menu), `list` (one of `options`, shown as a list), `slider` (a number between `min` and `max`, both required, shown as a slider with its value beside it) or `color` (hex, `#RRGGBB` or `#RRGGBBAA`). A default that doesn't fit is dropped. |
 
@@ -278,7 +300,8 @@ it can handle):
 - read or write files: a plugin never gets a path or the disk. With `permissions.saveFile` it can
   only hand FigCraft a file (one per run, 16 MB at most, a plain file name) for the user to save
   through FigCraft's own dialog; the user can cancel it;
-- files and the app: `file.*`, `app.*`, `pref.*`, `help.*`, `library.add`, `libraries.*`,
+- files and the app: `file.*`, `app.*`, `pref.*`, `help.*`, `library.add` (except the libraries its
+  `permissions.libraries` names, from its own folder), `libraries.*`,
   `image.place` with a `path` (pass the image as base64 `data` instead), `variable.export`,
   `codeConnect.export` and `component.playground` with a `path` (leave it out to get the result
   back), `codeConnect.import` with a `path` and `variable.import` with a file path instead of JSON,
@@ -557,7 +580,9 @@ inserted or clicked, and `render_widget(&json!({"state": ..., "root": ...}))` to
 `"api": 4`, `input.widget` also has `field` or `menu` and the `value` that came with it, and the
 description may have fields and a `menu`; with `"permissions": {"saveFile": true}` too,
 `save_file(name, mime, &bytes)` offers a file; FigCraft asks the user where it goes and the plugin
-never learns a path. With `"api": 7`, `input.now_ms` and `input.utc_offset_min`. Outside
+never learns a path. With `"api": 7`, `input.now_ms` and `input.utc_offset_min`. With `"api": 8`
+and `"permissions": {"libraries": [...]}`, `call("library.add", &json!({"path": "icons.figcraft"}))`
+enables a library from its `assets` folder. Outside
 WebAssembly every host call fails, so the plugin's own logic can be unit-tested with `cargo test`.
 
 Any language that compiles to WebAssembly works the same way: export `memory` and `figcraft_run`,
@@ -574,6 +599,8 @@ import what you need from `figcraft`.
   is plain text (no placeholder, length or single-line setting), and their layers are frames, text, rectangles, ellipses and images only (no
   vectors, components or variables).
 - Panels: no free layout inside a panel; images can't be clicked.
+- Libraries: a plugin enables only library files it ships; it can't enable a team library on a
+  server, which would need the network.
 - Data in the document: plugins keep data on layers (pages included) with `node.set {props:
   {pluginData: {key: value}}}` (a `null` value removes a key) and read it back with `node.get`, which
   reports `pluginData: {key: value}` (values as strings) when a layer has any; there is no separate
