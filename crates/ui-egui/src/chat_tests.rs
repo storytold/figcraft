@@ -204,6 +204,14 @@ fn an_answer_can_be_undone_only_while_nothing_else_changed_after_it() {
     node(&mut s, json!({"type": "rectangle", "x": 80, "y": 0, "width": 20, "height": 20})).expect("created");
     chat.finish_turn(&s);
     assert!(!chat.can_undo(at));
+
+    // They undo their edit and the answer's last step, then make an edit of their own: the undo
+    // depth is back where the answer left it, but the last step there is theirs.
+    s.execute("edit.undo", &json!({})).expect("undone");
+    s.execute("edit.undo", &json!({})).expect("undone");
+    node(&mut s, json!({"type": "rectangle", "x": 120, "y": 0, "width": 20, "height": 20})).expect("created");
+    chat.finish_turn(&s);
+    assert!(!chat.can_undo(at), "Undo answer would undo the person's edit");
 }
 
 #[test]

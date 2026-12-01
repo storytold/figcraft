@@ -269,6 +269,12 @@ pub struct Chat {
     /// The document on screen and its undo and redo depth, read each frame for the answers'
     /// Undo and Redo buttons.
     history_now: Option<(u64, (usize, usize))>,
+    /// The turn's document as it is now, read with `history_now`.
+    doc_now: Option<Arc<figcraft_doc::Document>>,
+    /// The answer entry whose Undo or Redo ran last (or that just finished), and the document it
+    /// left: its buttons work only while the document is still that one. The undo depth alone
+    /// can come back to the same number after the person undid a step and made one of their own.
+    answer_doc: Option<(usize, Arc<figcraft_doc::Document>)>,
     /// When the turn started and the tokens used before it, for the line under the answer.
     turn_started: Option<std::time::Instant>,
     usage_before: Usage,
@@ -793,6 +799,7 @@ impl Chat {
     /// Once a turn is over, work out how many undo steps it added, for "Undo turn".
     pub fn finish_turn(&mut self, session: &figcraft_engine::Session) {
         self.history_now = session.ds().ok().map(|d| (d.uid, session.undo_depth()));
+        self.doc_now = doc_of(session, self.document);
         if self.running {
             return;
         }
@@ -821,6 +828,7 @@ impl Chat {
             self.note(tr("You edited the file while the agent worked, so Undo answer is off for this turn; use Edit › Undo."));
         }
         if steps > 0 || !layers.is_empty() {
+            self.answer_doc = Some((self.entries.len(), now));
             self.entries.push(Entry::Changes { layers, steps, depth, undone: false, live: true });
         }
     }
@@ -1086,17 +1094,26 @@ impl Chat {
                 !self.running
                     && last == Some(i)
                     && *steps > 0
+                    && self.left_by(i)
                     && self.history_now.is_some_and(|(uid, (d, _))| Some(uid) == self.document && d == *depth)
             }
             _ => false,
         }
     }
 
+    /// Whether the document is still the one the answer at entry `i` (or its last Undo or Redo)
+    /// left: nothing else changed it since.
+    fn left_by(&self, i: usize) -> bool {
+        matches!((&self.answer_doc, &self.doc_now), (Some((at, left)), Some(now)) if *at == i && Arc::ptr_eq(left, now))
+    }
+
     /// Whether the undone changes at entry `i` can come back: nothing was done since the undo.
     fn can_redo(&self, i: usize) -> bool {
         match self.entries.get(i) {
             Some(Entry::Changes { steps, depth, undone: true, live: true, .. }) => {
-                !self.running && self.history_now.is_some_and(|(uid, (d, r))| Some(uid) == self.document && d + steps == *depth && r >= *steps)
+                !self.running
+                    && self.left_by(i)
+                    && self.history_now.is_some_and(|(uid, (d, r))| Some(uid) == self.document && d + steps == *depth && r >= *steps)
             }
             _ => false,
         }
@@ -3471,6 +3488,7 @@ fn undo_changes(app: &mut FigApp, i: usize, undo: bool) {
         app.run(id, json!({}));
     }
     let depth = app.session.undo_depth().0;
+    app.chat.answer_doc = doc_of(&app.session, app.chat.document).map(|d| (i, d));
     if let Some(Entry::Changes { undone, depth: d, .. }) = app.chat.entries.get_mut(i) {
         *undone = undo;
         if !undo {
