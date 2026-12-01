@@ -94,7 +94,8 @@ pub struct Face {
     pub index: u32,
     /// 0 for a built-in or installed face; else the order it was loaded in with `text.loadFont`
     /// ([`FontDb::add_loaded`]). A loaded face wins over any other of its family and style, the
-    /// latest load over earlier ones (#2092).
+    /// latest load over earlier ones, and an installed face over a built-in one (#2092,
+    /// [`Face::precedence`]).
     pub loaded: u32,
     pub upem: f64,
     /// Ascent and descent in font units, both positive.
@@ -240,6 +241,14 @@ impl Face {
     }
 
     /// Whether the face's GSUB table has feature `tag` (e.g. `b"smcp"`).
+    /// How this face ranks against others of its family and style, higher first: a loaded face
+    /// (the latest load first), then an installed one, then a built-in one (the only faces with
+    /// static bytes), so a document drawn with an installed or loaded version of a built-in family
+    /// measures with that version.
+    fn precedence(&self) -> (u32, bool) {
+        (self.loaded, !matches!(self.bytes, FontBytes::Static(_)))
+    }
+
     pub fn has_feature(&self, tag: &[u8; 4]) -> bool {
         self.gsub_features.binary_search(tag).is_ok()
     }
@@ -1037,8 +1046,10 @@ impl FontDb {
         let (family, style) = (family.as_str(), style.as_str());
         self.load_family(family, None);
         // A font the browser named is read one style at a time: the one asked for, unless a face
-        // read already has it.
-        if self.waiting_local(&self.key(family)).next().is_some() && !self.best(family, style).is_some_and(|f| has_style(&f, style)) {
+        // read already has it and none installed of that style waits (an installed face wins).
+        let key = self.key(family);
+        let installed = self.waiting_local(&key).any(|e| norm_style(&e.style) == norm_style(style));
+        if installed || (self.waiting_local(&key).next().is_some() && !self.best(family, style).is_some_and(|f| has_style(&f, style))) {
             self.load_family(family, Some(style));
         }
         self.best(family, style)
@@ -1060,10 +1071,13 @@ impl FontDb {
     fn best(&self, family: &str, style: &str) -> Option<Arc<Face>> {
         let (_, idx) = self.families.get(&self.key(family))?;
         let mut faces: Vec<&Arc<Face>> = idx.iter().filter_map(|i| self.faces.get(*i)).collect();
-        // A loaded font comes first (the latest load first): of faces as near, the first wins.
-        faces.sort_by_key(|f| std::cmp::Reverse(f.loaded));
+        // The face that ranks first comes first ([`Face::precedence`]): of faces as near, the
+        // first wins, and a style by name, its own or a named instance's, beats a nearer weight.
+        faces.sort_by_key(|f| std::cmp::Reverse(f.precedence()));
         let want = norm_style(style);
-        if let Some(f) = faces.iter().find(|f| norm_style(&f.style) == want).or_else(|| faces.iter().find(|f| has_style(f, style))) {
+        if let Some(f) =
+            faces.iter().filter(|f| has_style(f, style)).min_by_key(|f| (std::cmp::Reverse(f.precedence()), norm_style(&f.style) != want))
+        {
             return Some((*f).clone());
         }
         let want_w = i32::from(figcraft_doc::style_weight(style));
@@ -1204,7 +1218,7 @@ impl FontDb {
     }
 
     /// Offer the fonts the browser named: they join the families by name (a family the app has
-    /// keeps its faces, and the styles it lacks wait beside them). The families that were unknown.
+    /// keeps its faces, and the installed ones wait beside them). The families that were unknown.
     pub fn add_local(&mut self, fonts: Vec<LocalFont>) -> Vec<String> {
         self.generation += 1;
         let before: std::collections::BTreeSet<String> = self.families().into_iter().collect();
@@ -1286,19 +1300,13 @@ impl FontDb {
     }
 
     /// Offer the families of the first walk of the font folders. A family already embedded keeps
-    /// its faces, which win, and the installed styles it lacks wait beside them (#1246: release
-    /// builds embed Poppins Regular, Italic and Bold, so an installed Poppins SemiBold went unseen).
+    /// its faces, and the installed ones wait beside them: the styles it lacks (#1246: release
+    /// builds embed Poppins Regular, Italic and Bold, so an installed Poppins SemiBold went unseen)
+    /// and those it has, which win over the embedded ones once read (#2092).
     fn merge_scan(&mut self, found: BTreeMap<String, (String, Vec<Pending>)>) {
         self.generation += 1;
-        for (k, (display, mut entries)) in found {
-            if let Some((_, idx)) = self.families.get(&k) {
-                let have: Vec<&Arc<Face>> = idx.iter().filter_map(|i| self.faces.get(*i)).collect();
-                entries.retain(|e| !have.iter().any(|f| norm_style(&f.style) == norm_style(&e.style) || f.instance(&e.style).is_some()));
-                if entries.is_empty() {
-                    continue;
-                }
-            }
-            self.pending.entry(k).or_insert((display, entries));
+        for (k, entry) in found {
+            self.pending.entry(k).or_insert(entry);
         }
     }
 }
@@ -1749,3 +1757,7 @@ mod names_tests;
 #[cfg(test)]
 #[path = "fontdb_fallback_tests.rs"]
 mod fallback_tests;
+
+#[cfg(test)]
+#[path = "fontdb_precedence_tests.rs"]
+mod precedence_tests;
