@@ -2,7 +2,7 @@ use super::{Arc, CanvasState, Done, FigApp, Job, NodeId, Worker};
 
 #[derive(Clone, PartialEq)]
 pub(super) struct JobKey {
-    doc: usize,
+    pub(super) doc: usize,
     page: NodeId,
     origin: (i64, i64),
     scale: i64,
@@ -62,9 +62,16 @@ pub(super) fn request_render(
     dots: Option<figcraft_render::Dots>,
     preview: Option<Arc<figcraft_doc::Document>>,
 ) {
+    // Redraw layers while dragging off: a move shows the document it started from, so only the
+    // selection outline follows the pointer and nothing is rendered until the drag ends.
+    let held = if app.session.prefs.live_drag || preview.is_some() {
+        None
+    } else {
+        app.session.ds().ok().and_then(crate::selection_cache::moved).map(|(base, _)| base)
+    };
     // A dragged layer drawn as a sprite: the render is of the document the drag started from, without it.
     // Motion's preview draws every layer at the playhead, the dragged ones too, so it takes no sprite.
-    let sprite = if preview.is_some() {
+    let sprite = if preview.is_some() || held.is_some() {
         app.canvas.sprite = None;
         None
     } else {
@@ -93,10 +100,13 @@ pub(super) fn request_render(
             Some(text) => (Arc::new(figcraft_doc::anim::motion::evaluate(&text.doc, ds.page, app.ui.motion.playhead_ms)), vec![], None),
             None => (motion, vec![], None),
         },
-        (None, None) => {
-            let (doc, generation) = app.canvas_document(ds);
-            (doc, vec![], generation)
-        }
+        (None, None) => match held {
+            Some(base) => (base, vec![], None),
+            None => {
+                let (doc, generation) = app.canvas_document(ds);
+                (doc, vec![], generation)
+            }
+        },
     };
     let outlined = if ds.view.outlines_selection { ds.selection.clone() } else { vec![] };
     let proof = ds.view.proof_srgb && !doc.color_profile.is_srgb();

@@ -258,6 +258,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                 (tr("Rename duplicated layers"), prefs.rename_duplicates, "pref.renameDuplicates"),
                 (tr("Show dimensions on objects"), prefs.show_dimensions, "pref.showDimensions"),
                 (tr("Use number keys for opacity"), prefs.number_keys_opacity, "pref.numberKeysOpacity"),
+                (tr("Redraw layers while dragging"), prefs.live_drag, "pref.liveDrag"),
                 (tr("Scroll wheel zoom"), prefs.scroll_wheel_zoom, "pref.scrollWheelZoom"),
                 (tr("Invert zoom direction"), prefs.invert_zoom, "pref.invertZoom"),
                 (tr("Scroll wheel changes number fields"), prefs.wheel_steps_fields, "pref.wheelStepsFields"),

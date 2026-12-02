@@ -22,12 +22,12 @@ fn press_with(u: &mut Ui, key: Key, physical_key: Option<Key>, modifiers: Modifi
     u.frame_with(vec![ev(true), ev(false)], modifiers)
 }
 
-fn press(u: &mut Ui, key: Key, modifiers: Modifiers) -> egui::FullOutput {
+pub(crate) fn press(u: &mut Ui, key: Key, modifiers: Modifiers) -> egui::FullOutput {
     press_with(u, key, None, modifiers)
 }
 
 /// Cmd on macOS, Ctrl elsewhere, as egui reports it.
-fn cmd() -> Modifiers {
+pub(crate) fn cmd() -> Modifiers {
     if crate::shortcuts::platform() == Platform::Mac { Modifiers::MAC_CMD | Modifiers::COMMAND } else { Modifiers::CTRL | Modifiers::COMMAND }
 }
 

@@ -125,7 +125,7 @@ fn a_drag_released_off_the_window_ends_where_the_pointer_was_last_seen_and_later
 }
 
 /// A frame with a child, selected, and the screen point of an empty spot in it.
-fn frame_with_child(effects: bool) -> (Ui, figcraft_doc::NodeId, egui::Pos2) {
+pub(crate) fn frame_with_child(effects: bool) -> (Ui, figcraft_doc::NodeId, egui::Pos2) {
     let mut s = Session::new();
     let id = |v: serde_json::Value| figcraft_engine::params::id_of(&v["id"]).unwrap();
     let f = id(s.execute("frame.create", &json!({"x": 100, "y": 100, "width": 300, "height": 200})).unwrap());

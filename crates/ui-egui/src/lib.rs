@@ -102,6 +102,8 @@ mod canvas_hover_tests;
 #[cfg(test)]
 mod canvas_image_rect_tests;
 #[cfg(test)]
+mod canvas_live_drag_tests;
+#[cfg(test)]
 mod clipboard_fence_tests;
 #[cfg(test)]
 mod colorpicker_contrast_tests;

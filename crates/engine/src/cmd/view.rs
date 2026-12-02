@@ -68,8 +68,10 @@ pub(crate) fn apply_kept(prefs: &crate::Prefs, v: &mut ViewState) {
 /// Whether the View menu's toggle `id` is on (the menus show a check mark); `None` for a command
 /// that isn't one.
 pub fn checked(s: &Session, id: &str) -> Option<bool> {
-    if id == "view.autoHideNavBar" {
-        return Some(s.prefs.nav_bar_auto_hide);
+    match id {
+        "view.autoHideNavBar" => return Some(s.prefs.nav_bar_auto_hide),
+        "pref.liveDrag" => return Some(s.prefs.live_drag),
+        _ => {}
     }
     let mut v = s.ds().ok()?.view.clone();
     if id == "view.pixelPreview" {
@@ -448,6 +450,13 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("pref.renameDuplicates", "Rename duplicated layers", "{on?}", false, |s, p| pref(s, p, |x| &mut x.rename_duplicates)),
         spec!("pref.showDimensions", "Show dimensions on objects", "{on?}", false, |s, p| pref(s, p, |x| &mut x.show_dimensions)),
         spec!("pref.numberKeysOpacity", "Use number keys for opacity", "{on?}", false, |s, p| pref(s, p, |x| &mut x.number_keys_opacity)),
+        spec!(
+            "pref.liveDrag",
+            "Redraw layers while dragging",
+            "{on?}  on (the default), moved layers are drawn where the pointer takes them; off, only their selection outline follows the pointer and the canvas draws them at their new place when the drag ends, so moving in a heavy file stays smooth (Shift+Cmd/Ctrl+D) → {on}",
+            false,
+            |s, p| pref(s, p, |x| &mut x.live_drag)
+        ),
         spec!(
             "pref.scrollWheelZoom",
             "Scroll wheel zoom",

@@ -236,6 +236,7 @@ pub static KEYS: &[Binding] = &[
     k(View, "view.designPrototype", &["Shift+E"]),
     k(View, "view.devMode", &["Shift+D"]).label("Developer Mode on/off"),
     k(View, "view.minimize", &["Shift+Cmd+\\"]),
+    k(View, "pref.liveDrag", &["Shift+Cmd+D"]),
     k(View, "view.nextRegion", &["F6"]).win(&["F6", "Ctrl+F6"]).label("Focus the next region (toolbar, layers, canvas, properties)").both(),
     k(View, "view.previousRegion", &["Shift+F6"]).label("Focus the previous region").both(),
     k(View, "view.contextMenu", &["Shift+F10", "Menu"]).label("Context menu of the selection (the focused layer row or the canvas)"),
