@@ -110,6 +110,9 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) -> bool {
     // The Agent sits with the file tabs on the desktop: it takes the whole panel while it is open.
     #[cfg(not(target_arch = "wasm32"))]
     items.insert(2, (Icon::Comment, tr("Agent"), Some(LeftTab::Agent)));
+    // Icon libraries are downloaded, so the browser build has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    items.insert(2, (Icon::Star, tr("Icons"), Some(LeftTab::Icons)));
     if crate::dialogs::plugins_ui::any_docked(app) {
         items.push((Icon::Actions, tr("Plugins"), Some(LeftTab::Plugins)));
     }
@@ -181,6 +184,7 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
         LeftTab::Plugins => Some(tr("Plugins")),
         // Reached only in the browser build, where the tab has no conversation.
         LeftTab::Agent => Some(tr("Agent")),
+        LeftTab::Icons => Some(tr("Icons")),
         LeftTab::File => None,
     } {
         ui.painter().text(pos2(fx(head.min.x + 16.0), head.min.y + 24.0), align, title, semibold(13.0), t.text);
@@ -227,6 +231,11 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
             pages(app, ui);
             layers(app, ui);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        LeftTab::Icons => crate::icons_panel::show(app, ui),
+        // Never chosen in the browser build, which has no icon libraries.
+        #[cfg(target_arch = "wasm32")]
+        LeftTab::Icons => {}
         LeftTab::Assets => crate::assets_panel::show(app, ui),
         LeftTab::Plugins => crate::dialogs::plugins_ui::docked(app, ui),
     }
