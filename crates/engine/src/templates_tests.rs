@@ -206,6 +206,11 @@ fn junk_never_panics_or_opens_anything() {
 /// unoptimised build on a busy machine (a release build takes a few milliseconds).
 #[test]
 fn building_stays_within_its_time_budget() {
+    // Coverage instrumentation (cargo llvm-cov sets this) on shared runners makes wall-clock
+    // time meaningless, so the budget is checked only in ordinary builds.
+    if std::env::var_os("LLVM_PROFILE_FILE").is_some() {
+        return;
+    }
     // Indexing the fonts (in `built`) is not part of the budget.
     built("icon-set");
     for t in TEMPLATES {
