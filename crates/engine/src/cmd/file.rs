@@ -16,6 +16,7 @@ use crate::{DocState, EngineError, Result, Session, bad, spec};
 
 mod app_layout;
 mod export;
+mod export_html;
 mod import_ids;
 mod load;
 mod open;
@@ -31,6 +32,7 @@ pub use export::{
     exportable_layers, fig_bytes, frames_pdf, jobs_for, penpot_bytes, safe_file_name,
 };
 use export::{export, export_frames_pdf, export_layers, pdf_bytes};
+use export_html::export_prototype_html;
 use load::font_report;
 pub use load::{MAX_DOCUMENT_FILE, load, load_bytes, load_path};
 #[cfg(test)]
@@ -155,6 +157,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "{path?, page? (page id, default the current page), bleed? (PDF: points, or with a unit: \"3mm\", \"0.125in\", \"9pt\"), cropMarks?, bleedMarks?, cmyk? (PDF print options)}  every top-level frame in reading order, one PDF page each; returns base64 `data` without a path",
             false,
             export_frames_pdf
+        ),
+        spec!(
+            "file.exportPrototypeHtml",
+            "Export prototype as HTML",
+            "{path?, page? (page id, default the current page)}  one self-contained HTML file that plays the page's prototype in any browser, offline: every visible top-level frame as an image (starting at the first flow, else the first frame), click interactions that navigate, go back or open a web link as links; returns {frames, warnings (what was left out: other triggers, overlays, scrolling, variables, transitions)} and base64 `data` without a path",
+            false,
+            export_prototype_html
         ),
         spec!(
             "file.import",
