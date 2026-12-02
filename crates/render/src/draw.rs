@@ -1361,8 +1361,9 @@ pub(crate) fn snapped_box(ctx: &Ctx, n: &Node, xf: Affine) -> Option<Rect> {
     let c = to_dev.as_coeffs();
     let sides = sides(b);
     let opaque = opaque_box(n);
-    // Some(whether to round to the nearest pixel) for a side that meets others; None otherwise.
-    let rounding: [Option<bool>; 4] = {
+    // For a side that meets others: Some(the line, in parent space, that it and the sides it
+    // matches all round to the nearest pixel), or None to round outward. None for one that doesn't.
+    let rounding: [Option<Option<f64>>; 4] = {
         let mut cache = ctx.bounds.edges.borrow_mut();
         let edges =
             cache.entry(parent).or_insert_with(|| ctx.bounds.node(ctx.doc, parent).map(|p| box_edges(ctx.doc, ctx.bounds, p)).unwrap_or_default());
@@ -1373,7 +1374,9 @@ pub(crate) fn snapped_box(ctx: &Ctx, n: &Node, xf: Affine) -> Option<Rect> {
             let theirs = covering(edges, (side + 2) % 4, at, along, tol)?;
             let ours = covering(edges, side, at, along, tol);
             let matched = ours.is_some_and(|o| (o.lo - theirs.lo).abs() <= EDGE_EPS && (o.hi - theirs.hi).abs() <= EDGE_EPS);
-            (matched || opaque && theirs.opaque).then_some(matched)
+            // Both sides of the line pick the same one, so a hair apart they still round alike.
+            let line = matched.then(|| ours.map_or(at, |o| o.at_lo).min(theirs.at_lo));
+            (matched || opaque && theirs.opaque).then_some(line)
         })
     };
     if rounding.iter().all(Option::is_none) {
@@ -1389,9 +1392,10 @@ pub(crate) fn snapped_box(ctx: &Ctx, n: &Node, xf: Affine) -> Option<Rect> {
         let v = dev[side];
         match rounding[side] {
             None => v,
-            Some(true) => v.round(),
-            Some(false) if v < dev[(side + 2) % 4] => v.floor(),
-            Some(false) => v.ceil(),
+            Some(Some(line)) if side % 2 == 0 => (to_dev * figcraft_geom::Point::new(line, 0.0)).x.round(),
+            Some(Some(line)) => (to_dev * figcraft_geom::Point::new(0.0, line)).y.round(),
+            Some(None) if v < dev[(side + 2) % 4] => v.floor(),
+            Some(None) => v.ceil(),
         }
     });
     let s = Rect::new(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));

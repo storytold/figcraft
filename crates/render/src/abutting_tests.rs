@@ -90,3 +90,14 @@ fn boxes_a_hair_apart_keep_the_gap_between_them() {
     assert_eq!((row[0], row[11]), (0, 0), "the boxes: {row:?}");
     assert!(row[5] > 0 && row[5] < 255, "the gap shows in part: {row:?}");
 }
+
+#[test]
+fn boxes_a_hair_apart_across_a_half_pixel_still_meet() {
+    // 1/50 of a pixel apart, the left box's side just before the middle of pixel 5 and the right
+    // one's just after it: each rounded on its own, they would leave pixel 5 empty.
+    let scale = 1000.0;
+    let gap = 0.02 / scale;
+    let pix = render(&[(10.0, 10.0, 20.0, 20.0), (30.0 + gap, 10.0, 20.0, 20.0)], (30.0 - 5.49 / scale, 20.0), scale, 12, false);
+    let row: Vec<u8> = (0..pix.width()).map(|x| pix.pixel(x, 0).unwrap().red()).collect();
+    assert!(row.iter().all(|&r| r == 0), "{row:?}");
+}
