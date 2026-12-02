@@ -16,7 +16,8 @@ pub fn missing() -> bool {
         |n| std::env::var_os(n),
         |name| {
             let theme = xcursor::CursorTheme::load(name);
-            move |icon: &str| theme.load_icon(icon).is_some()
+            // A file that doesn't parse fails in winit too.
+            move |icon: &str| theme.load_icon(icon).and_then(|p| std::fs::read(p).ok()).is_some_and(|d| xcursor::parser::parse_xcursor(&d).is_some())
         },
     );
     if missing {
