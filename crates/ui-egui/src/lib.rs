@@ -33,6 +33,7 @@ pub mod icons;
 pub mod live;
 pub mod menus;
 pub mod motion;
+pub mod notices;
 mod packed;
 pub mod pending_open;
 pub mod popover;
@@ -619,6 +620,8 @@ pub struct UiState {
     pub icon_gallery: bool,
     /// A message at the bottom of the window and how long it has been showing.
     pub toast: Option<(String, ToastClock)>,
+    /// Every message shown as a toast this session, and the bell's list.
+    pub notices: notices::Notices,
     pub present: Option<present::Presenter>,
     pub presents: Vec<present::PresentTab>,
     /// The tab shown last. It is on screen while `present` has a value.
@@ -855,6 +858,7 @@ impl Default for UiState {
             },
             icon_gallery: false,
             toast: None,
+            notices: notices::Notices::default(),
             present: None,
             presents: Vec::new(),
             present_active: None,
