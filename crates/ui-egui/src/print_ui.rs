@@ -173,7 +173,7 @@ pub(crate) fn show(app: &mut FigApp, ctx: &Context) {
     if selected.is_empty() {
         printing.selection = false;
     }
-    let response = egui::Modal::new(Id::new("figcraft_print")).show(ctx, |ui| {
+    let response = egui::Modal::new(Id::unique("figcraft_print")).show(ctx, |ui| {
         ui.set_width((ui.ctx().content_rect().width() - 32.0).clamp(0.0, 440.0));
         ui.heading(tr("Print"));
         ui.add_enabled_ui(!printing.state.busy(), |ui| layout(ui, printing, all.len(), selected.len()));
@@ -228,7 +228,7 @@ fn layout(ui: &mut Ui, printing: &mut PrintUi, all: usize, selected: usize) {
         let paper = printing.paper;
         let paper_label = printing.paper().map_or_else(|| tr("Frame size"), |paper| tr(paper.label));
         let label = ui.label(tr("Paper"));
-        craft_ui::ComboBox::from_id_salt("paper")
+        egui::ComboBox::from_id_salt("paper")
             .selected_text(paper_label)
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut printing.paper, None, tr("Frame size"));
@@ -273,7 +273,7 @@ fn choice_row<T: Copy + PartialEq>(ui: &mut Ui, id: &str, label: &str, value: &m
     let response = ui.label(label);
     let shown = choices.iter().find(|(choice, _)| *choice == *value).map_or("", |(_, label)| *label);
     ui.add_enabled_ui(enabled, |ui| {
-        craft_ui::ComboBox::from_id_salt(id)
+        egui::ComboBox::from_id_salt(id)
             .selected_text(shown)
             .show_ui(ui, |ui| {
                 for (choice, label) in choices {
