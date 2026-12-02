@@ -53,9 +53,17 @@ fn a_name_another_document_uses_for_a_picture_keeps_the_image_mark() {
     assert_eq!(node_icon(&video_doc, a), Icon::Video);
 }
 
-/// A store holding one picture that counts how often it is loaded whole.
+/// A store holding one picture (`head`, padded to 1 MB) that counts how often it is loaded whole.
 #[derive(Debug)]
-struct Counting(AtomicUsize);
+struct Counting(Vec<u8>, AtomicUsize);
+
+impl Counting {
+    fn new(head: &[u8]) -> Self {
+        let mut bytes = head.to_vec();
+        bytes.resize(1 << 20, 0);
+        Self(bytes, 0.into())
+    }
+}
 
 impl ImageLoader for Counting {
     fn store_id(&self) -> u64 {
@@ -63,22 +71,24 @@ impl ImageLoader for Counting {
     }
 
     fn load(&self, _: &str) -> Option<Arc<Vec<u8>>> {
-        self.0.fetch_add(1, Ordering::Relaxed);
-        Some(Arc::new(vec![0x89; 1 << 20]))
+        self.1.fetch_add(1, Ordering::Relaxed);
+        Some(Arc::new(self.0.clone()))
     }
 
     fn stream_to(&self, _: &str, out: &mut dyn std::io::Write) -> std::io::Result<bool> {
-        out.write_all(&[0x89; 1 << 20])?;
+        out.write_all(&self.0)?;
         Ok(true)
     }
 }
 
 #[test]
 fn telling_a_lazy_picture_from_a_video_does_not_load_it() {
-    let store = Arc::new(Counting(0.into()));
-    let lazy = ImageData::lazy("lazy-picture".into(), 1 << 20, 1, 1, store.clone());
-    let (d, id) = rect_with("lazy-picture", lazy);
+    let photos: [(&str, &[u8]); 2] = [("lazy-png", b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"), ("lazy-heic", b"\0\0\0\x18ftypheic\0\0\0\0mif1heic")];
+    for (key, head) in photos {
+        let store = Arc::new(Counting::new(head));
+        let (d, id) = rect_with(key, ImageData::lazy(key.into(), 1 << 20, 1, 1, store.clone()));
 
-    assert_eq!(node_icon(&d, id), Icon::Image);
-    assert_eq!(store.0.load(Ordering::Relaxed), 0);
+        assert_eq!(node_icon(&d, id), Icon::Image, "{key}");
+        assert_eq!(store.1.load(Ordering::Relaxed), 0, "{key} was loaded whole");
+    }
 }
