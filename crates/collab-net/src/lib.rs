@@ -84,3 +84,5 @@ mod sessions_tests;
 mod team_library_tests;
 #[cfg(test)]
 mod tls_tests;
+#[cfg(test)]
+mod upload_progress_tests;

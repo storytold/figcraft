@@ -580,6 +580,17 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   reconnect resumes as the same
   client: the guest's connection keeps the session id, client id and last sequence number from
   the messages it read and sends them in its next `Hello` (see Offline and reconnect).
+- Upload status (#2945): a session you joined or published says where your changes stand, and
+  calls them saved only once the server has confirmed them (a live connection or a saved local
+  file says nothing about that). Publishing goes Preparing, Uploading, Waiting for the server to
+  confirm, then saved when the server answers with the file's links; an edit is waiting until the
+  server orders the batch. The Share popover shows the stage, bytes sent of the total with a bar
+  while they go out, the changes the server hasn't confirmed while reconnecting, and when it last
+  confirmed everything; a tab whose changes have been on their way for a second shows a thin bar
+  and the same line on hover. The desktop app and the MCP server count what the connection writes
+  (a large change in 256 KiB pieces, `Sending` in `crates/collab-net/src/net.rs`, reported as
+  `Event::Upload`); the browser can't see what its socket has sent and shows waiting instead.
+  `collab.peers` reports it as `upload {stage, …}` and `confirmedAt`.
 - The browser build joins and publishes to a server (see *Built (the browser client)*); hosting
   needs the desktop app.
 

@@ -514,6 +514,8 @@ mod live_signal_tests;
 #[cfg(test)]
 mod live_tests;
 #[cfg(test)]
+mod live_upload_tests;
+#[cfg(test)]
 mod lock_behaviour_tests;
 #[cfg(test)]
 mod locked_ratio_layout_tests;
