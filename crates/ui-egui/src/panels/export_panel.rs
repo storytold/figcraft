@@ -470,28 +470,37 @@ pub(crate) fn export_layers(app: &mut FigApp, ids: &[NodeId], assets: bool) {
 /// Run `file.exportLayers` with `params` into a folder the user picks. No folders in the browser,
 /// and it lets a page start one download at a time: the files arrive together as one zip (#969).
 pub(crate) fn export_files(app: &mut FigApp, mut params: Value) {
+    let layout = params.get("layout").is_some();
     if app.services.downloads() {
         let name = format!("{}.zip", app.session.doc().map_or("Export", |d| d.name.as_str()));
         params["zip"] = json!(true);
         if let Some(r) = app.run("file.exportLayers", params)
             && app.download(&name, &r)
         {
-            app.toast(trn("Exported {n} files", r["files"].as_array().map_or(0, Vec::len), &[]));
+            exported_toast(app, &r, layout);
         }
         return;
     }
     app.pick_folder(tr("Export"), move |app, dir| {
         params["dir"] = json!(dir.to_string_lossy());
         if let Some(r) = app.run("file.exportLayers", params) {
-            let files = r["files"].as_array().cloned().unwrap_or_default();
-            // Android Vector Drawables say what they changed or left out.
-            let changed = files.iter().any(|f| f["warnings"].as_array().is_some_and(|w| !w.is_empty()));
-            app.toast(if changed {
-                trn("Exported {n} files; some content was changed or left out", files.len(), &[])
-            } else {
-                trn("Exported {n} files", files.len(), &[])
-            });
+            exported_toast(app, &r, layout);
         }
+    });
+}
+
+/// What a `file.exportLayers` result `r` wrote. With a `layout`, the layers the engine's file
+/// limit left out come first; Android Vector Drawables say what they changed or left out.
+fn exported_toast(app: &mut FigApp, r: &Value, layout: bool) {
+    let files = r["files"].as_array().map_or(&[][..], Vec::as_slice);
+    let left_out = if layout { r["skipped"].as_u64().unwrap_or(0) as usize } else { 0 };
+    let changed = files.iter().any(|f| f["warnings"].as_array().is_some_and(|w| !w.is_empty()));
+    app.toast(if left_out > 0 {
+        trn("{n} layers were left out: too many files for one export", left_out, &[])
+    } else if changed {
+        trn("Exported {n} files; some content was changed or left out", files.len(), &[])
+    } else {
+        trn("Exported {n} files", files.len(), &[])
     });
 }
 

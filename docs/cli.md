@@ -187,8 +187,10 @@ are identical.
   (`Home Icon` → `home_icon`): `flutter` writes `name.png`, `2.0x/name.png` and `3.0x/name.png`;
   `ios` an image set, `name.imageset/` with `name.png`, `name@2x.png`, `name@3x.png` and its
   `Contents.json`; `android` `drawable-mdpi/` to `drawable-xxxhdpi/` at 1x, 1.5x, 2x, 3x and 4x.
-  `flat` (the default) is the usual export. `<out>` must be a folder, and `--format` and `--scale`
-  don't go with it. It is `file.exportLayers {layout}` (see `docs/mcp.md`).
+  `flat` (the default) is the usual export. `<out>` must be a folder (an image, `.fig` or `.penpot`
+  name is a usage error), and `--format` and `--scale` don't go with it. One export writes at most
+  1000 files: past that, the error says how many layers were left out and the exit code is 1. It is
+  `file.exportLayers {layout}` (see `docs/mcp.md`).
 - The format comes from `--format`, else `<out>`'s extension, else png. `--scale` (default 1, max 64)
   applies to raster formats.
 - SVG/PDF/XML exports with visible descendants more than 256 levels below an exported root fail with

@@ -309,6 +309,13 @@ fn folder_ids(doc: &Document, page: NodeId, target: Option<NodeId>) -> Vec<NodeI
 }
 
 pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> {
+    let layout = t.layout.as_deref().filter(|l| *l != "flat");
+    // A layout writes a folder: an image, `.fig` or `.penpot` file name would write something else.
+    if let Some(layout) = layout
+        && (image_format(&ext(out)).is_some() || matches!(ext(out).as_str(), "fig" | "penpot"))
+    {
+        return Err(CliError::Usage(format!("--layout {layout} writes a folder: give --out a folder, not {out}")));
+    }
     let doc = load(file, io)?;
     // `.fig`: the whole file.
     if t.format.as_deref().map_or(ext(out) == "fig", |f| f.eq_ignore_ascii_case("fig")) {
@@ -330,10 +337,7 @@ pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> 
     };
     let target = node.map(|q| find_node(&doc, page, q)).transpose()?;
     let single = image_format(&ext(out)).is_some();
-    if let Some(layout) = t.layout.as_deref().filter(|l| *l != "flat") {
-        if single {
-            return Err(CliError::Usage(format!("--layout {layout} writes a folder: give --out a folder, not {out}")));
-        }
+    if let Some(layout) = layout {
         let ids = folder_ids(&doc, page, target);
         if ids.is_empty() {
             return Err(CliError::Failed("the page is empty: nothing to export".into()));
@@ -342,6 +346,14 @@ pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> 
         let r = s.execute("file.exportLayers", &json!({"ids": ids, "layout": layout, "dir": out})).map_err(|e| CliError::Failed(e.to_string()))?;
         for f in r["files"].as_array().into_iter().flatten() {
             outln!(io, "{}", f["path"].as_str().unwrap_or_default());
+        }
+        // The engine stops at its file limit; the layers past it were not written.
+        let skipped = r["skipped"].as_u64().unwrap_or(0);
+        if skipped > 0 {
+            return Err(CliError::Failed(format!(
+                "{skipped} of {} layers weren't written: too many files for one export (pick fewer with --node)",
+                ids.len()
+            )));
         }
         return Ok(0);
     }

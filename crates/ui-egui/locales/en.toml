@@ -598,6 +598,7 @@ name = "English"
 "{m} min {s} s" = "{m} min {s} s"
 "{name} is not an image this app reads: {error}" = "{name} is not an image this app reads: {error}"
 "{n} layers as PNGs in an app project's folders" = { one = "{n} layer as PNGs in an app project's folders", other = "{n} layers as PNGs in an app project's folders" }
+"{n} layers were left out: too many files for one export" = { one = "{n} layer was left out: too many files for one export", other = "{n} layers were left out: too many files for one export" }
 "{n} s" = "{n} s"
 "≈ ${cost} at API rates" = "≈ ${cost} at API rates"
 "⌘ click a padding field" = "⌘ click a padding field"

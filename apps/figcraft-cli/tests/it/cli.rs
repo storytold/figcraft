@@ -241,8 +241,10 @@ fn export_layout_writes_an_app_projects_folders() {
         assert!(png.is_file(), "{png:?}");
     }
     assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), densities.len(), "one line per file written");
-    let one = bin().arg("export").arg(&file).arg("-o").arg(d.join("icon.png")).args(["--layout", "ios"]).output().unwrap();
-    assert!(!one.status.success() && !d.join("icon.png").exists(), "an image file is no folder for an image set");
+    for one in ["icon.png", "icons.fig", "icons.penpot"] {
+        let r = bin().arg("export").arg(&file).arg("-o").arg(d.join(one)).args(["--layout", "ios"]).output().unwrap();
+        assert!(!r.status.success() && !d.join(one).exists(), "{one} is no folder for an image set");
+    }
     std::fs::remove_dir_all(&d).ok();
 }
 
