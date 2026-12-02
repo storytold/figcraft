@@ -158,6 +158,15 @@ packaging/macos/verify.sh --arch aarch64
 hdiutil attach -nobrowse -readonly dist/release/figcraft-*-macos-aarch64.dmg   # inspect, then detach
 ```
 
+Homebrew users install with `brew install --cask figcraft`. The cask lives in the official
+[Homebrew/homebrew-cask](https://github.com/Homebrew/homebrew-cask/blob/HEAD/Casks/f/figcraft.rb)
+repository, not here: it installs the universal DMG on macOS and the AppImage on Linux, and
+Homebrew's autobump opens a `figcraft <version>` pull request there when a stable release is
+published, so a release needs no extra step. The cask builds its URLs from the asset names
+(`figcraft-<version>-macos-universal.dmg`, `figcraft-<version>-linux-<arch>.AppImage`) and finds
+new versions from the `v<version>` tags, so renaming those breaks it; fix the cask upstream in
+the same release.
+
 ### Windows
 
 `packaging/windows/package.ps1 -Arch x64|x86|arm64` builds with `+crt-static` (no VC++
