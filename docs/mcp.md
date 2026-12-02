@@ -1593,7 +1593,17 @@ opacity or a font weight, so `border-radius: var(--radius)` reads `12px`) or as
 Dart constants for Flutter (`format: "dart"`: an `abstract final class` per collection and mode, the
 default mode's named after the collection and the others after the collection and the mode, with a
 `static const` `Color`, `double`, `String` or `bool` per variable; names become camelCase Dart
-identifiers kept apart, aliases are resolved to their value in that mode) or as DTCG design tokens
+identifiers kept apart, aliases are resolved to their value in that mode) or as Uno Platform theme
+resources (`format: "uno"`: one C# file, a `VariableResources` class deriving from `ResourceDictionary`
+for `Resources.MergedDictionaries`; a collection of two or more modes fills the `Light` and `Dark`
+theme dictionaries, each with the mode of its name, else the first mode the other theme doesn't take; other modes left out with a
+warning, and a collection of one mode the dictionary itself, except a variable whose value differs
+by theme (an alias into a themed collection), which goes in both themes; colours as `SolidColorBrush`, numbers
+that measure corner radii as `CornerRadius` and other numbers as `double`, strings and `bool`s; keys
+are the variable names in PascalCase, unique per file whatever `collections` exports; aliases and
+colour calculations are resolved in each theme, every collection in its mode for that theme;
+`warnings` names a variable that resolves to no value, left out, and a string cut at 10,000
+characters) or as DTCG design tokens
 (`format: "dtcg"`, format 2025.10: a group per collection, a token per variable nested by the `/`
 parts of its name, colours as `colorSpace`/`components` objects, numbers as px dimensions or plain
 numbers, aliases as `{group.token}`; strings, booleans, every mode's value and scopes under
