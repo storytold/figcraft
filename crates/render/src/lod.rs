@@ -144,6 +144,7 @@ fn fill_share(n: &Node) -> f32 {
                 CornerStyle::Round => 1.0 - std::f64::consts::FRAC_PI_4,
                 CornerStyle::Chamfer => 0.5,
                 CornerStyle::Concave => std::f64::consts::FRAC_PI_4,
+                CornerStyle::Notch => 1.0,
             };
             let squared_radii: f64 = n.corners.radii.iter().map(|r| r.clamp(0.0, w.min(h) / 2.0).powi(2)).sum();
             let area = w * h;
