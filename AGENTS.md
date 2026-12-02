@@ -74,6 +74,7 @@ FigCraft is an open-source, pure-Rust (egui) design app (Figma-class): interface
 
 ### Checks
 For the crates you changed: `cargo fmt`, `cargo clippy -p <crate> --all-targets`, `cargo test -p <crate>`. Repository-wide steps when they apply: `cargo xtask layers`, `cargo xtask assets`, `cargo xtask wasm`, `cargo xtask parity`. `cargo xtask ci` runs them together.
+- GitHub CI does not start on push or pull request. When a branch is ready, start it yourself: `gh workflow run ci.yml --ref <branch>` (and `sonarcloud.yml`, `lockfile.yml`, or a workflow that covers what you changed), then wait with `gh run watch`.
 
 ### Paths and conventions
 - `unsafe`: none in the workspace; `Cargo.toml` sets `unsafe_code = "forbid"`. The plug-in SDK in `plugins/sdk` is outside the workspace and uses `unsafe` for the WebAssembly host calls. `figcraft_engine::guard` catches a panic at every engine entry point.
