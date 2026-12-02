@@ -378,8 +378,8 @@ fn dart(vars: &Variables, colls: &[&Collection]) -> String {
     out
 }
 
-/// A collection's Light and Dark modes: those of these names, else its first two (the first that
-/// isn't Dark as Light). None for a collection of one mode.
+/// A collection's Light and Dark modes: each the mode of its name, else the first mode the other
+/// theme doesn't take (Light before Dark). None for a collection of one mode.
 fn uno_themes(c: &Collection) -> Option<[&Mode; 2]> {
     let named = |n: &str| c.modes.iter().find(|m| m.name.trim().eq_ignore_ascii_case(n));
     let dark_named = named("dark");
@@ -400,10 +400,14 @@ fn uno(doc: &Document, colls: &[&Collection], warnings: &mut Vec<String>) -> Str
     use crate::token_roles::{NumberRole, Roles};
     let vars = &doc.variables;
     let roles = Roles::new(doc);
-    // Keys over the whole file, so a variable's key doesn't change with the collections exported.
+    // `Color.FromArgb` reads sRGB channels.
+    let srgb = doc.color_profile.conversion_to(figcraft_color::ColorProfile::Srgb);
+    // Keys over the whole file, so a variable's key doesn't change with the collections exported,
+    // and suffixed in id order, so reordering variables doesn't swap two names' suffixes.
     let mut used = BTreeSet::new();
+    let by_id: BTreeMap<&VariableId, &Variable> = vars.variables.iter().map(|v| (&v.id, v)).collect();
     let keys: BTreeMap<&VariableId, String> =
-        vars.variables.iter().map(|v| (&v.id, cs_unique(&cs_ident(&v.name, true, "Variable"), &mut used))).collect();
+        by_id.into_iter().map(|(id, v)| (id, cs_unique(&cs_ident(&v.name, true, "Variable"), &mut used))).collect();
     // Light and Dark: every themed collection in its mode for that theme, the others in their default.
     let theme_modes: [BTreeMap<CollectionId, ModeId>; 2] =
         [0, 1].map(|t| vars.collections.iter().filter_map(|c| uno_themes(c).map(|m| (c.id.clone(), m[t].id.clone()))).collect());
@@ -411,7 +415,7 @@ fn uno(doc: &Document, colls: &[&Collection], warnings: &mut Vec<String>) -> Str
     let mut notes = BTreeSet::new();
     let mut value = |v: &Variable, t: usize| {
         let value = match vars.resolve(&v.id, &theme_modes[t]) {
-            Some(VariableValue::Color(col)) => format!("new SolidColorBrush({})", cs_color(col)),
+            Some(VariableValue::Color(col)) => format!("new SolidColorBrush({})", cs_color(srgb.apply(col))),
             Some(VariableValue::Number(x)) if x.is_finite() && roles.role(v) == NumberRole::Radius => {
                 format!("new CornerRadius({}d)", dart_number(x))
             }
@@ -432,20 +436,10 @@ fn uno(doc: &Document, colls: &[&Collection], warnings: &mut Vec<String>) -> Str
     };
     let line = |out: &mut String, t: Option<usize>, v: &Variable, value: &str| {
         let dict = t.map_or("this", |t| ["light", "dark"][t]);
-        out.push_str(&format!(
-            "        {dict}[{}] = {value};
-",
-            cs_literal(&keys[&v.id])
-        ));
+        out.push_str(&format!("        {dict}[{}] = {value};\n", cs_literal(&keys[&v.id])));
     };
-    let header = |out: &mut String, c: &Collection, m: &Mode| {
-        out.push_str(&format!(
-            "        // {} · {}
-",
-            comment_name(&c.name),
-            comment_name(&m.name)
-        ))
-    };
+    let header =
+        |out: &mut String, c: &Collection, m: &Mode| out.push_str(&format!("        // {} · {}\n", comment_name(&c.name), comment_name(&m.name)));
     let (mut plain, mut themed) = (String::new(), [String::new(), String::new()]);
     for c in colls {
         let in_c = || vars.variables.iter().filter(|v| v.collection == c.id);

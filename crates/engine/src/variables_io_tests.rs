@@ -665,6 +665,31 @@ fn variables_export_as_uno_theme_resources() {
     // Keys stay the same when only some collections are exported; an alias still reads its theme.
     let only = ex(&mut s, "variable.export", json!({"format": "uno", "collections": ["Spacing"]}))["text"].as_str().unwrap().to_string();
     assert!(only.contains("this[\"Gap\"] = 8d;") && only.contains("dark[\"Tint\"]") && !only.contains("Radius"), "{only}");
+    // A Display P3 file's colours are written as the sRGB that `Color.FromArgb` reads.
+    ex(&mut s, "variable.create", json!({"collection": "Spacing", "name": "tone", "type": "color", "value": "#cc6633"}));
+    let spacing =
+        |s: &mut Session| ex(s, "variable.export", json!({"format": "uno", "collections": ["Spacing"]}))["text"].as_str().unwrap().to_string();
+    let tone = |cs: &str| cs.lines().find(|l| l.contains("\"Tone\"")).unwrap_or_default().to_string();
+    let srgb = spacing(&mut s);
+    ex(&mut s, "file.colorProfile", json!({"profile": "displayP3", "convert": false}));
+    let p3 = spacing(&mut s);
+    assert!(!tone(&srgb).is_empty() && tone(&srgb) != tone(&p3), "{srgb}\n{p3}");
+}
+
+#[test]
+fn uno_keys_of_names_that_collide_survive_a_reorder() {
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "Size"}));
+    ex(&mut s, "variable.create", json!({"collection": "Size", "name": "a b", "type": "number", "value": 1}));
+    ex(&mut s, "variable.create", json!({"collection": "Size", "name": "a-b", "type": "number", "value": 2}));
+    let export = |s: &mut Session| ex(s, "variable.export", json!({"format": "uno"}))["text"].as_str().unwrap().to_string();
+    let before = export(&mut s);
+    ex(&mut s, "variable.move", json!({"variables": ["a-b"], "before": "a b"}));
+    let after = export(&mut s);
+    // Each value keeps its key; only the line order may change.
+    for line in before.lines().filter(|l| l.contains("this[")) {
+        assert!(after.contains(line), "{line:?} in\n{after}");
+    }
 }
 
 #[test]
