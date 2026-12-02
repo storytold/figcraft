@@ -98,7 +98,7 @@ impl Store {
         fits: &dyn Fn(u64) -> Result<(), String>,
     ) -> Result<(FileInfo, NewLink, NewLink, Option<String>), String> {
         if self.files.len() >= self.cfg.max_files {
-            return Err(format!("the server keeps at most {} files", self.cfg.max_files));
+            return Err(format!("this server is full: it keeps at most {} files (try again later, or another server)", self.cfg.max_files));
         }
         if let Some(why) = self.low_disk() {
             return Err(why);
