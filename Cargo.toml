@@ -155,6 +155,8 @@ wat = "1.261"
 # The agent's HTTP client: blocking, rustls (the TLS provider collab-net already uses), pure Rust
 # and forbidden from `unsafe`. Already in the lock through craft-update.
 ureq = { version = "3.5", features = ["json"] }
+# Icon libraries (#1300) come as npm archives (.tgz): read entries only, no extended attributes.
+tar = { version = "0.4", default-features = false }
 
 # ui
 egui = "0.37"

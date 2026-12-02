@@ -700,5 +700,17 @@ pub fn create_dir_all(path: impl AsRef<Path>) -> Result<()> {
     std::fs::create_dir_all(allow(path, Access::Write)?).map_err(io(path))
 }
 
+/// Remove folder `path` and everything in it.
+pub fn remove_dir_all(path: impl AsRef<Path>) -> Result<()> {
+    let path = path.as_ref();
+    std::fs::remove_dir_all(allow(path, Access::Write)?).map_err(io(path))
+}
+
+/// Rename `from` to `to` (both written).
+pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
+    let from = from.as_ref();
+    std::fs::rename(allow(from, Access::Write)?, allow(to, Access::Write)?).map_err(io(from))
+}
+
 #[cfg(test)]
 mod tests;

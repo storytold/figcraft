@@ -419,6 +419,18 @@ ArtCraft Launcher's agents switch for FigCraft.
   `textPosition` (`none`, `superscript`, `subscript`) is one as well, so `text.style` with
   `start`/`end` raises or lowers only those chars; it wins over the layer's `sups` / `subs`
   features, which move onto the chars the first time a position is set.
+- **Icon libraries** (desktop): `icons.libraries` lists the openly licensed icon sets FigCraft
+  can download (Phosphor Icons and Bootstrap Icons, both MIT), whether each is downloaded, and
+  whether downloading them is allowed (`{allowed, libraries: [{id, name, licence, variants,
+  installed, state?}]}`). `icons.download {library}` downloads one in the background: a pinned npm
+  archive, checked against its size and sha256, unpacked into FigCraft's icons folder. Like
+  `font.download`, it works only after the user allowed it with Download in the Icons tab, which
+  no command can do. Call it again or call `icons.libraries` for progress. `icons.search {query?,
+  library?, variant?, limit?}` finds icons by name (`{icons: [{library, variant, name}], total}`),
+  and `icons.insert {library, name, variant?, size?, color?, x?, y?}` places one as a frame of
+  vector layers centred on the point (default: the middle of the view), `size` px wide (default
+  24) and drawn in `color` (default black), and selects it (`{id}`). Variants: Phosphor
+  `regular`, `thin`, `light`, `bold`, `fill`, `duotone`; Bootstrap `regular`, `fill`.
 - **Wrap style** (`auto`, `balance`, `pretty`) works at three levels: `wrapStyle` on `node.set`
   sets the layer (every paragraph); with `start`/`end` it sets the paragraphs those chars touch,
   and a paragraph's own style beats the layer's. `text.wrapStyle` sets the selected paragraphs while
