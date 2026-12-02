@@ -1267,6 +1267,14 @@ fn snapping_box(n: &Node) -> Option<Rect> {
     (b.width() > 1e-3 && b.height() > 1e-3).then_some(b)
 }
 
+/// Whether `n` covers its box at full alpha, normally blended: drawn twice over a strip, it looks
+/// the same.
+fn opaque_box(n: &Node) -> bool {
+    use figcraft_color::BlendMode as B;
+    let fills = || n.fills.iter().filter(|p| p.visible);
+    n.opacity >= 1.0 && matches!(n.blend, B::Normal | B::PassThrough) && fills().all(|p| p.blend == B::Normal) && fills().any(crate::shadow::opaque)
+}
+
 /// A box's sides (left, top, right, bottom): where each lies and the stretch along it.
 fn sides(b: Rect) -> [(f64, (f64, f64)); 4] {
     [(b.x0, (b.y0, b.y1)), (b.y0, (b.x0, b.x1)), (b.x1, (b.y0, b.y1)), (b.y1, (b.x0, b.x1))]
@@ -1276,13 +1284,15 @@ fn sides(b: Rect) -> [(f64, (f64, f64)); 4] {
 /// meeting: float noise in stored positions, not a gap anyone drew.
 const EDGE_EPS: f64 = 1.0 / 4096.0;
 
-/// A stretch of a line covered by box sides, merged, and where across the line they lie.
+/// A stretch of a line covered by box sides, merged, where across the line they lie, and whether
+/// all their boxes are [`opaque_box`]es.
 #[derive(Clone, Copy)]
 struct Span {
     lo: f64,
     hi: f64,
     at_lo: f64,
     at_hi: f64,
+    opaque: bool,
 }
 
 /// Sides of boxes by which side they are and where they lie (to [`EDGE_EPS`]): the stretches
@@ -1296,9 +1306,11 @@ fn edge_key(side: usize, at: f64) -> (usize, i64) {
 /// The sides of `parent`'s children's [`snapping_box`]es.
 fn box_edges<'a>(doc: &'a Document, bounds: &Bounds<'a>, parent: &Node) -> Edges {
     let mut edges = Edges::new();
-    for b in parent.children.iter().filter_map(|&c| bounds.node(doc, c)).filter_map(snapping_box) {
+    for n in parent.children.iter().filter_map(|&c| bounds.node(doc, c)) {
+        let Some(b) = snapping_box(n) else { continue };
+        let opaque = opaque_box(n);
         for (side, (at, (lo, hi))) in sides(b).into_iter().enumerate() {
-            edges.entry(edge_key(side, at)).or_default().push(Span { lo, hi, at_lo: at, at_hi: at });
+            edges.entry(edge_key(side, at)).or_default().push(Span { lo, hi, at_lo: at, at_hi: at, opaque });
         }
     }
     for spans in edges.values_mut() {
@@ -1310,6 +1322,7 @@ fn box_edges<'a>(doc: &'a Document, bounds: &Bounds<'a>, parent: &Node) -> Edges
                     last.hi = last.hi.max(s.hi);
                     last.at_lo = last.at_lo.min(s.at_lo);
                     last.at_hi = last.at_hi.max(s.at_hi);
+                    last.opaque &= s.opaque;
                 }
                 _ => merged.push(s),
             }
@@ -1335,7 +1348,8 @@ fn covering(edges: &Edges, side: usize, at: f64, (lo, hi): (f64, f64), tol: f64)
 /// Each covering part of the pixels along their shared edge, two layers would let a hairline of
 /// what lies under them show through (#544). Sides whose stretches match round to the nearest
 /// pixel alike; a side meeting part of a longer one, which keeps its place, rounds outward over
-/// it. A side, or part of one, meeting nothing keeps its exact coverage.
+/// it when both are [`opaque_box`]es (translucent, the strip drawn twice would show darker) and
+/// stays put otherwise. A side, or part of one, meeting nothing keeps its exact coverage.
 pub(crate) fn snapped_box(ctx: &Ctx, n: &Node, xf: Affine) -> Option<Rect> {
     let b = snapping_box(n)?;
     let parent = n.parent?;
@@ -1346,6 +1360,7 @@ pub(crate) fn snapped_box(ctx: &Ctx, n: &Node, xf: Affine) -> Option<Rect> {
     let to_dev = xf * n.transform.inverse();
     let c = to_dev.as_coeffs();
     let sides = sides(b);
+    let opaque = opaque_box(n);
     // Some(whether to round to the nearest pixel) for a side that meets others; None otherwise.
     let rounding: [Option<bool>; 4] = {
         let mut cache = ctx.bounds.edges.borrow_mut();
@@ -1357,7 +1372,8 @@ pub(crate) fn snapped_box(ctx: &Ctx, n: &Node, xf: Affine) -> Option<Rect> {
             let tol = EDGE_EPS.min(1.0 / 16.0 / c[if side % 2 == 0 { 0 } else { 3 }].abs());
             let theirs = covering(edges, (side + 2) % 4, at, along, tol)?;
             let ours = covering(edges, side, at, along, tol);
-            Some(ours.is_some_and(|o| (o.lo - theirs.lo).abs() <= EDGE_EPS && (o.hi - theirs.hi).abs() <= EDGE_EPS))
+            let matched = ours.is_some_and(|o| (o.lo - theirs.lo).abs() <= EDGE_EPS && (o.hi - theirs.hi).abs() <= EDGE_EPS);
+            (matched || opaque && theirs.opaque).then_some(matched)
         })
     };
     if rounding.iter().all(Option::is_none) {

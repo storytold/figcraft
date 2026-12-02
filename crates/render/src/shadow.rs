@@ -302,7 +302,7 @@ fn inner_from(mut big: Pixmap, pad: u32, cover: &Pixmap, scale: f64, s: &Shadow)
 
 /// Whether `p` paints every pixel it covers at full alpha: a visible, opaque solid colour or a
 /// gradient of opaque colours.
-fn opaque(p: &Paint) -> bool {
+pub(crate) fn opaque(p: &Paint) -> bool {
     p.visible
         && p.opacity >= 1.0
         && p.blend == figcraft_color::BlendMode::Normal

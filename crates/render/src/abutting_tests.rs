@@ -7,18 +7,23 @@ use figcraft_doc::{Document, NodeKind};
 
 use super::*;
 
-/// Black rectangles `(x, y, w, h)` on a white page, drawn at `scale` from `origin` into a square
-/// `size` pixels wide (`lod`: as the zoomed-out canvas preview does).
-fn render(rects: &[(f64, f64, f64, f64)], origin: (f64, f64), scale: f64, size: u32, lod: bool) -> Pixmap {
+/// Rectangles `(x, y, w, h)` filled with `fill` on a white page, drawn at `scale` from `origin`
+/// into a square `size` pixels wide (`lod`: as the zoomed-out canvas preview does).
+fn render_with(fill: &Paint, rects: &[(f64, f64, f64, f64)], origin: (f64, f64), scale: f64, size: u32, lod: bool) -> Pixmap {
     let mut d = Document::new("abutting");
     let page = d.first_page().unwrap();
     for &(x, y, w, h) in rects {
         let n = d.create(page, NodeKind::Rectangle, "Box", x, y, w, h).unwrap();
-        d.get_mut(n).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+        d.get_mut(n).unwrap().fills = vec![fill.clone()];
     }
     let view = View { origin, scale, width: size, height: size };
     let opts = Options { background: Some(Color::WHITE), lod, ..Default::default() };
     render_view_single(&d, page, &view, &opts).unwrap()
+}
+
+/// [`render_with`] black.
+fn render(rects: &[(f64, f64, f64, f64)], origin: (f64, f64), scale: f64, size: u32, lod: bool) -> Pixmap {
+    render_with(&Paint::solid(Color::BLACK), rects, origin, scale, size, lod)
 }
 
 /// The red values along row `y` (in units) of `pix` drawn at `scale`.
@@ -59,6 +64,20 @@ fn a_short_box_against_a_long_one_moves_only_where_they_touch() {
         // Above the short box the tall one's side still cuts its pixel.
         let alone = row(&pix, 15.0, scale);
         assert!(alone[seam] > 0 && alone[seam] < 255, "scale {scale}: the side alone holds {}", alone[seam]);
+    }
+}
+
+#[test]
+fn translucent_boxes_touching_in_part_draw_no_darker_strip() {
+    let mut fill = Paint::solid(Color::BLACK);
+    fill.opacity = 0.5;
+    let boxes = [(10.0, 10.0, 20.0, 40.0), (30.0, 25.0, 20.0, 10.0)];
+    for scale in [1.35, 0.75, 2.25] {
+        let pix = render_with(&fill, &boxes, (0.0, 0.0), scale, (60.0 * scale).ceil() as u32, false);
+        let row = row(&pix, 30.0, scale);
+        let inside = row[(20.0 * scale) as usize];
+        let seam = (30.0 * scale).floor() as usize;
+        assert!(row[seam] >= inside, "scale {scale}: the seam holds {}, inside {inside}", row[seam]);
     }
 }
 
