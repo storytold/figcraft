@@ -271,6 +271,8 @@ mod naming_tests;
 #[cfg(test)]
 mod nav_bar_tests;
 #[cfg(test)]
+mod notices_tests;
+#[cfg(test)]
 mod online_tests;
 #[cfg(test)]
 mod open_issues_tests;
