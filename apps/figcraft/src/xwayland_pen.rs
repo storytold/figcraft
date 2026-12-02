@@ -158,11 +158,12 @@ fn bit_set(bitmap: &str, bit: u32) -> bool {
 /// Are the libraries an X11 window needs installed? The linker cache (`ldconfig -p`) or the usual
 /// library directories must list each; one that can't be found counts as missing.
 fn x11_libraries_available() -> bool {
-    let cache = linker_cache();
-    let dirs = library_dirs(std::env::var("LD_LIBRARY_PATH").ok().as_deref());
-    X11_LIBRARIES
-        .iter()
-        .all(|soname| cache.as_deref().is_some_and(|cache| ldconfig_has(cache, soname)) || dirs.iter().any(|dir| dir.join(soname).exists()))
+    libraries_found(linker_cache().as_deref(), &library_dirs(std::env::var("LD_LIBRARY_PATH").ok().as_deref()))
+}
+
+/// [`x11_libraries_available`] from the linker cache's listing and the library directories
+fn libraries_found(cache: Option<&str>, dirs: &[PathBuf]) -> bool {
+    X11_LIBRARIES.iter().all(|soname| cache.is_some_and(|cache| ldconfig_has(cache, soname)) || dirs.iter().any(|dir| dir.join(soname).exists()))
 }
 
 /// `ldconfig -p` in English (it is parsed), from where distributions put it
@@ -315,6 +316,22 @@ mod tests {
         let dirs = library_dirs(Some("/opt/x11::/opt/more"));
         assert_eq!(dirs[..2], [PathBuf::from("/opt/x11"), PathBuf::from("/opt/more")], "LD_LIBRARY_PATH comes first, empty entries dropped");
         assert!(dirs.contains(&PathBuf::from("/usr/lib")));
+    }
+
+    #[test]
+    fn each_x11_library_is_found_in_the_linker_cache_or_a_library_directory() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("figcraft-xwayland-libs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let (first, rest) = X11_LIBRARIES.split_first().unwrap_or((&"", &[]));
+        for soname in rest {
+            std::fs::write(dir.join(soname), b"")?;
+        }
+        let dirs = [dir.clone()];
+        let cached = format!("\t{first} (libc6,x86-64,AArch64) => /usr/lib/{first}\n");
+        let found = [libraries_found(Some(&cached), &dirs), libraries_found(None, &dirs), libraries_found(Some(&cached), &[])];
+        std::fs::remove_dir_all(&dir)?;
+        assert_eq!(found, [true, false, false], "the cache and the directories together, not either alone");
+        Ok(())
     }
 
     #[test]
