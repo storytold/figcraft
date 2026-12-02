@@ -57,6 +57,13 @@ pub fn specs() -> Vec<CommandSpec> {
             true,
             vectorize::vectorize
         ),
+        spec!(
+            "image.data",
+            "Image data",
+            "{image (the key a paint's `image` names) | ids? (one layer), target? (fill|stroke, default fill), index? (default its top image paint)} → {image, format (png|jpg|gif|webp|tiff|bmp), width, height, bytes, data (base64 of the file's original bytes)}  reads an image the document holds, never re-encoded",
+            false,
+            data
+        ),
         spec!("image.presets", "Image presets", "{} → {builtIn: [{id, label, filters}], saved: [{name, filters}]}", false, |s, _| {
             let built_in: Vec<Value> = ImageFilters::PRESETS.iter().map(|(id, label, f)| json!({"id": id, "label": label, "filters": f})).collect();
             Ok(json!({"builtIn": built_in, "saved": s.doc()?.image_presets}))
@@ -203,6 +210,48 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, if index.is_some() { "no paint at that index" } else { "the layers have no image paints" }));
     }
     Ok(json!({"image": image, "width": width, "height": height, "changed": changed}))
+}
+
+/// The key of the image `image.data` reads for `p`, without loading it (so a caller with a reply
+/// limit can refuse it first).
+pub(crate) fn data_key(s: &Session, p: &Value) -> Result<String> {
+    let cmd = "image.data";
+    Ok(match string(p, "image") {
+        Some(key) => key,
+        None => {
+            let [id] = req_targets(cmd, s, p)?[..] else { return Err(bad(cmd, "pass `image`, or one layer")) };
+            let n = s.doc()?.get(id)?;
+            // A text's fills are its characters' when they all share one list (the Fill section's rows).
+            let fills;
+            let list = if strokes(cmd, p)? {
+                &n.strokes
+            } else {
+                fills = crate::cmd::lists::character_fills(n).ok_or_else(|| bad(cmd, "the characters have different fills"))?;
+                &fills
+            };
+            let at = match get(p, "index") {
+                None | Some(Value::Null) => list.iter().rposition(|x| matches!(x.kind, PaintKind::Image(_))),
+                Some(_) => Some(req_index(cmd, p, "index")?),
+            };
+            match at.and_then(|i| list.get(i)).map(|x| &x.kind) {
+                Some(PaintKind::Image(img)) => img.image.clone(),
+                _ => return Err(bad(cmd, "no image paint there")),
+            }
+        }
+    })
+}
+
+/// `image.data`'s reply for image `key` of `bytes` encoded bytes, with `data` its base64.
+pub(crate) fn data_reply(key: &str, format: &str, image: &figcraft_doc::ImageData, bytes: usize, data: String) -> Value {
+    json!({"image": key, "format": format, "width": image.width, "height": image.height, "bytes": bytes, "data": data})
+}
+
+fn data(s: &mut Session, p: &Value) -> Result<Value> {
+    let key = data_key(s, p)?;
+    let file = crate::asset_handoff::image_file(s.doc()?, &key).map_err(|why| bad("image.data", why))?;
+    use base64::Engine as _;
+    let data = base64::engine::general_purpose::STANDARD.encode(file.bytes.as_slice());
+    Ok(data_reply(&key, file.ext, file.data, file.bytes.len(), data))
 }
 
 /// The index of a layer's top visible image fill among the fills it shows (fills paint bottom to
