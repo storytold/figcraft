@@ -127,7 +127,10 @@ pub(crate) fn request(app: &mut FigApp) {
         app.toast(tr("System printing is unavailable. Export the frames to PDF to print them."));
         return;
     };
-    let viewport = app.ui_context.as_ref().map_or(egui::ViewportId::ROOT, Context::viewport_id);
+    let viewport = crate::windows::viewport(app.windows.current);
+    if printing.draft.as_ref().is_some_and(|draft| (draft.document, draft.page, draft.viewport) == (document.uid, document.page, viewport)) {
+        return;
+    }
     printing.draft = Some(Draft { document: document.uid, page: document.page, viewport, previous_focus: None });
     printing.error = None;
     printing.state.refresh(&printing.discover);
