@@ -307,6 +307,23 @@ pub(crate) fn opaque(hash: &str, pm: &Pixmap) -> bool {
     o
 }
 
+/// Whether image `hash` is a video that plays (`false` while its bytes can't be read). Cached.
+pub fn is_video(hash: &str, data: Option<&ImageData>) -> bool {
+    static C: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    let c = C.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(v) = c.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(hash) {
+        return *v;
+    }
+    let Some(bytes) = data.and_then(ImageData::bytes) else { return false };
+    let v = figcraft_format::video::size(&bytes).is_some();
+    let mut c = c.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if c.len() > 4096 {
+        c.clear();
+    }
+    c.insert(hash.to_string(), v);
+    v
+}
+
 fn profile_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
     static C: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
     C.get_or_init(|| Mutex::new(HashMap::new()))

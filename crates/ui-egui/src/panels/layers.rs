@@ -36,6 +36,16 @@ pub fn node_icon(doc: &Document, id: NodeId) -> Icon {
     if let Some(op) = figcraft_engine::booleans::distinct_op(doc, id) {
         return op_icon(op);
     }
+    // A shape filled with a video shows the video mark.
+    let shape =
+        matches!(n.kind, NodeKind::Rectangle | NodeKind::Ellipse { .. } | NodeKind::Polygon { .. } | NodeKind::Star { .. } | NodeKind::Vector { .. });
+    if shape
+        && n.fills.iter().any(
+            |f| matches!(&f.kind, figcraft_color::PaintKind::Image(img) if figcraft_render::images::is_video(&img.image, doc.images.get(&img.image))),
+        )
+    {
+        return Icon::Video;
+    }
     match &n.kind {
         NodeKind::Page { .. } => Icon::Page,
         NodeKind::Frame if figcraft_engine::components::is_slot(doc, id) => Icon::Slot,
