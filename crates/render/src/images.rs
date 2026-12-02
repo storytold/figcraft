@@ -92,6 +92,15 @@ impl PixmapCache {
         self.bytes = self.bytes.saturating_add(size);
     }
 
+    /// [`Self::insert`] within [`MAX_CACHED_BYTES`], marking `p` approximate when made for `from`
+    /// [`Reuse::AnyLarger`] (the canvas).
+    fn insert_for(&mut self, key: Key, p: Arc<Pixmap>, from: Reuse) {
+        self.insert(key.clone(), p, MAX_CACHED_BYTES);
+        if from == Reuse::AnyLarger {
+            self.approx.insert(key);
+        }
+    }
+
     fn remove(&mut self, key: &Key) {
         self.approx.remove(key);
         if let Some((p, _)) = self.map.remove(key) {
@@ -498,11 +507,7 @@ fn get_from(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, profil
     }
     if let Some(p) = image_stats::time(Step::FromLarger, || from_larger(&key, data, from)) {
         let p = Arc::new(p);
-        let mut c = cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        c.insert(key.clone(), p.clone(), MAX_CACHED_BYTES);
-        if from == Reuse::AnyLarger {
-            c.approx.insert(key);
-        }
+        cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert_for(key, p.clone(), from);
         return Some(p);
     }
     let bytes = data?.bytes()?;
@@ -878,13 +883,16 @@ fn padded_cache() -> &'static Mutex<PixmapCache> {
     C.get_or_init(|| Mutex::new(PixmapCache::default()))
 }
 
-/// `pm` with a transparent 1-pixel border (cached; a smaller copy of the image apart).
-pub fn padded(hash: &str, filters: &ImageFilters, profile: ColorProfile, pm: &Pixmap) -> Option<Arc<Pixmap>> {
+/// `pm` with a transparent 1-pixel border (cached; a smaller copy of the image apart). For the
+/// canvas (`preview`), `pm` may be a copy [`shown`] averaged from a larger one: an export passes
+/// by what the canvas padded and pads its own exact copy.
+pub fn padded(hash: &str, filters: &ImageFilters, profile: ColorProfile, pm: &Pixmap, preview: bool) -> Option<Arc<Pixmap>> {
     let key = (hash.to_string(), fkey(filters), profile, pm.width().max(pm.height()));
-    if let Some(p) = padded_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
+    let from = if preview { Reuse::AnyLarger } else { Reuse::Full };
+    if let Some(p) = padded_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_for(&key, from) {
         return Some(p);
     }
     let out = Arc::new(pad(pm)?);
-    padded_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, out.clone(), MAX_CACHED_BYTES);
+    padded_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert_for(key, out.clone(), from);
     Some(out)
 }
