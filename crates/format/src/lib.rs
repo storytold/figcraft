@@ -35,6 +35,7 @@ mod streaming_save;
 pub mod thumbnail;
 mod version_store;
 pub mod video;
+pub mod xd;
 
 pub use density::{pixel_density, placed_size};
 #[cfg(not(target_arch = "wasm32"))]
