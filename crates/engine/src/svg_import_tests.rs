@@ -65,3 +65,22 @@ fn clipboard_text_is_recognised_as_svg() {
         assert!(!crate::looks_like_svg(no), "{no}");
     }
 }
+
+#[test]
+fn resizing_an_imported_svg_scales_its_drawing() {
+    let mut s = Session::new();
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><path d="M0 0 L40 10 L0 20 Z" fill="#000"/><g><rect x="20" y="5" width="10" height="10" fill="red"/><rect x="32" y="5" width="4" height="4" fill="red"/></g></svg>"##;
+    let r = s.execute("file.import", &json!({"data": data(svg), "name": "icon.svg"})).unwrap();
+    let id = id_of(&r["id"]).unwrap();
+    let bounds = |s: &Session| {
+        let doc = s.doc().unwrap();
+        doc.node(id).unwrap().children.iter().map(|c| doc.world_bounds(*c).unwrap()).collect::<Vec<_>>()
+    };
+    let before = bounds(&s);
+    s.execute("node.set", &json!({"ids": [id], "props": {"width": 80, "height": 60}})).unwrap();
+    let frame = s.doc().unwrap().world_bounds(id).unwrap();
+    for (a, b) in before.iter().zip(bounds(&s)) {
+        assert!(b.width() > a.width() * 1.9 && b.height() > a.height() * 2.9, "{a:?} → {b:?}");
+        assert!(frame.contains(b.origin()) && b.x1 <= frame.x1 + 1e-6 && b.y1 <= frame.y1 + 1e-6, "{b:?} outside {frame:?}");
+    }
+}
