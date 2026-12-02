@@ -301,11 +301,12 @@ mod tests {
 
     #[test]
     fn the_linker_cache_counts_a_library_built_for_this_architecture() {
-        let cache = "3 libs found in cache `/etc/ld.so.cache'
-	libXi.so.6 (libc6,x86-64) => /lib/x86_64-linux-gnu/libXi.so.6
-	libXi.so.6 (libc6,AArch64) => /lib/aarch64-linux-gnu/libXi.so.6
-	libX11.so.6 (libc6) => /usr/lib32/libX11.so.6
-";
+        let cache = concat!(
+            "3 libs found in cache `/etc/ld.so.cache'\n",
+            "\tlibXi.so.6 (libc6,x86-64) => /lib/x86_64-linux-gnu/libXi.so.6\n",
+            "\tlibXi.so.6 (libc6,AArch64) => /lib/aarch64-linux-gnu/libXi.so.6\n",
+            "\tlibX11.so.6 (libc6) => /usr/lib32/libX11.so.6\n",
+        );
         assert!(ldconfig_has(cache, "libXi.so.6"));
         assert!(!ldconfig_has(cache, "libXcursor.so.1"), "not installed");
         if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
@@ -314,5 +315,14 @@ mod tests {
         let dirs = library_dirs(Some("/opt/x11::/opt/more"));
         assert_eq!(dirs[..2], [PathBuf::from("/opt/x11"), PathBuf::from("/opt/more")], "LD_LIBRARY_PATH comes first, empty entries dropped");
         assert!(dirs.contains(&PathBuf::from("/usr/lib")));
+    }
+
+    #[test]
+    #[cfg(target_env = "gnu")]
+    fn the_system_linker_cache_reads_as_the_lookup_expects() {
+        // Where ldconfig runs, its real listing must parse: a glibc build's libc is in every one.
+        if let Some(cache) = linker_cache() {
+            assert!(ldconfig_has(&cache, "libc.so.6"), "libc missing from `ldconfig -p`");
+        }
     }
 }
