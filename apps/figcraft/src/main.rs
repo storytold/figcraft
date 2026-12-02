@@ -417,7 +417,12 @@ fn main() -> eframe::Result {
     // The preferences first: a file named on the command line opens where it was left and goes to
     // the top of the recent files, and they hold the online files a recovered document may be one of.
     let recovery = recovery::Shared::default();
-    let svc = services::Desktop::load(recovery.clone());
+    // A pen reaches the window only through XWayland while winit has no Wayland tablet input (#1180).
+    #[cfg(target_os = "linux")]
+    let xwayland = xwayland_pen::opens_through_xwayland();
+    #[cfg(not(target_os = "linux"))]
+    let xwayland = false;
+    let svc = services::Desktop::load(recovery.clone(), xwayland);
     svc.follow_system_dark(wake(&ctx_slot));
     if let Some(prefs) = svc.prefs.clone() {
         session.prefs = prefs;
@@ -515,11 +520,6 @@ fn main() -> eframe::Result {
     // Hyprland, COSMIC) or an X11 window manager keeps the native frame, while GNOME's Mutter —
     // which draws no server-side frame — leaves it to the app's own custom title bar. This replaces
     // the old bespoke xdg-decoration probe that always drew FigCraft's custom title bar on KDE.
-    // A pen reaches the window only through XWayland while winit has no Wayland tablet input (#1180).
-    #[cfg(target_os = "linux")]
-    let xwayland = xwayland_pen::opens_through_xwayland();
-    #[cfg(not(target_os = "linux"))]
-    let xwayland = false;
     let frame = desktop_frame(xwayland);
     fig.ui.title_bar = title_bar_for(&frame);
     fig.ui.captions = captions_for(&frame);
