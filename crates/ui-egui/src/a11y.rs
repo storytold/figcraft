@@ -620,7 +620,7 @@ pub(crate) fn blocked(app: &FigApp) -> bool {
 
 /// Menus the app draws itself (Escape closes them, and the keyboard stays put).
 fn menus_open(app: &FigApp) -> bool {
-    app.ui.main_menu || app.ui.tool_flyout.is_some() || app.ui.context_menu.is_some()
+    app.ui.main_menu || app.ui.tool_flyout.is_some() || app.ui.context_menu.is_some() || app.ui.notices.is_open()
 }
 
 /// The region `step` regions on from the current one, skipping regions not shown.

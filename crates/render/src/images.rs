@@ -385,6 +385,87 @@ pub(crate) fn known_opaque(hash: &str) -> Option<(bool, u32, u32)> {
     opaque_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(hash).copied()
 }
 
+/// Where an image's bytes come from, so a key another document reuses for other bytes isn't
+/// taken for the same file. A content-hash key names its bytes wherever it is used.
+enum Origin {
+    Hash,
+    Store(u64),
+    /// Holding the `Weak` keeps the address from being reused while the entry lasts.
+    Memory(std::sync::Weak<Vec<u8>>),
+}
+
+impl Origin {
+    fn of(hash: &str, data: &ImageData) -> Self {
+        if ImageData::claims_content_hash(hash) {
+            return Origin::Hash;
+        }
+        match (data.as_in_memory(), data.loader()) {
+            (Some(b), _) => Origin::Memory(Arc::downgrade(b)),
+            (None, Some(l)) => Origin::Store(l.store_id()),
+            (None, None) => Origin::Hash,
+        }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Origin::Hash, Origin::Hash) => true,
+            (Origin::Store(a), Origin::Store(b)) => a == b,
+            (Origin::Memory(a), Origin::Memory(b)) => a.ptr_eq(b),
+            _ => false,
+        }
+    }
+}
+
+/// Keeps the first bytes written to it, then stops the writer.
+struct Head(Vec<u8>);
+
+impl std::io::Write for Head {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = buf.len().min(HEAD_BYTES - self.0.len());
+        self.0.extend_from_slice(&buf[..n]);
+        if self.0.len() == HEAD_BYTES { Err(std::io::ErrorKind::WriteZero.into()) } else { Ok(buf.len()) }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// How much of a file [`is_video`] reads before deciding it can't be a movie.
+const HEAD_BYTES: usize = 16;
+
+/// Whether image `hash` is a video that plays (`false` while its bytes can't be read). Cached.
+/// Only the first bytes of a file that isn't a movie are read, so a lazily loaded picture isn't
+/// loaded to tell.
+pub fn is_video(hash: &str, data: Option<&ImageData>) -> bool {
+    static C: OnceLock<Mutex<HashMap<String, (Origin, bool)>>> = OnceLock::new();
+    let c = C.get_or_init(|| Mutex::new(HashMap::new()));
+    let Some(data) = data else { return false };
+    let origin = Origin::of(hash, data);
+    if let Some((o, v)) = c.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(hash)
+        && o.same(&origin)
+    {
+        return *v;
+    }
+    let mut head = Head(Vec::with_capacity(HEAD_BYTES));
+    let read = data.stream_to(&mut head);
+    let v = if figcraft_format::video::looks_like_movie(&head.0) {
+        let Some(bytes) = data.bytes() else { return false };
+        figcraft_format::video::size(&bytes).is_some()
+    } else if head.0.len() == HEAD_BYTES || matches!(read, Ok(true)) {
+        false
+    } else {
+        // Unreadable for now: not cached, so it is asked again once the bytes load.
+        return false;
+    };
+    let mut c = c.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if c.len() > 4096 {
+        c.clear();
+    }
+    c.insert(hash.to_string(), (origin, v));
+    v
+}
+
 fn profile_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
     static C: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
     C.get_or_init(|| Mutex::new(HashMap::new()))

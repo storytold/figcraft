@@ -44,6 +44,7 @@ brotli = { workspace = true }
 toml = "1"
 
 [dev-dependencies]
+figcraft-format = { workspace = true, features = ["test-support"] }
 brotli = { workspace = true }
 wat = { workspace = true }
 # Keep the test font features explicit; production uses the same bundled fallback faces.

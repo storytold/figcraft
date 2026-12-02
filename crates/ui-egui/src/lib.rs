@@ -33,6 +33,7 @@ pub mod icons;
 pub mod live;
 pub mod menus;
 pub mod motion;
+pub mod notices;
 mod packed;
 pub mod pending_open;
 pub mod popover;
@@ -272,6 +273,8 @@ mod naming_tests;
 #[cfg(test)]
 mod nav_bar_tests;
 #[cfg(test)]
+mod notices_tests;
+#[cfg(test)]
 mod online_tests;
 #[cfg(test)]
 mod open_issues_tests;
@@ -416,6 +419,8 @@ mod vector_tail_ui_tests;
 #[cfg(test)]
 mod vectorize_menu_tests;
 #[cfg(test)]
+mod video_layer_icon_tests;
+#[cfg(test)]
 mod view_only_tests;
 #[cfg(test)]
 mod vote_history_ui_tests;
@@ -460,6 +465,8 @@ pub use panels::dev_compare;
 pub use panels::dev_mode;
 pub use panels::export_panel;
 pub use panels::frame_presets;
+#[cfg(not(target_arch = "wasm32"))]
+pub use panels::icons_panel;
 pub use panels::layers;
 pub use panels::layout_panel;
 pub use panels::list_drag;
@@ -621,6 +628,8 @@ pub struct UiState {
     pub icon_gallery: bool,
     /// A message at the bottom of the window and how long it has been showing.
     pub toast: Option<(String, ToastClock)>,
+    /// Every message shown as a toast this session, and the bell's list.
+    pub notices: notices::Notices,
     pub present: Option<present::Presenter>,
     pub presents: Vec<present::PresentTab>,
     /// The tab shown last. It is on screen while `present` has a value.
@@ -857,6 +866,7 @@ impl Default for UiState {
             },
             icon_gallery: false,
             toast: None,
+            notices: notices::Notices::default(),
             present: None,
             presents: Vec::new(),
             present_active: None,

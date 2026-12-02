@@ -488,9 +488,10 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   Rust (craft-libs' `craft-media` and `craft-video`): placed, imported, dropped or chosen in the fill
   picker, kept as the file itself, the first frame on the canvas and in exports, played muted and
   looping in the presenter and the preview (one frame decoded at a time, on the GIF clock).
+- **Landed (2026-12-02):** a shape filled with a video shows a video mark (a frame with a play triangle) in the layers panel.
 - **Missing:** WebM and HEVC/VP9 video; sound; the fill's play, scrub and timestamp controls; the
-  autoplay, loop and mute options and the media triggers and actions (#15); a play icon in the
-  layers panel; `.fig` video fills (#856).
+  autoplay, loop and mute options and the media triggers and actions (#15); `.fig` video fills
+  (#856).
 - **Estimate:** 3–6 h.
 
 ### 13. Vector tail: none left
