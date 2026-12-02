@@ -19,7 +19,7 @@ pub const MAX_SIDE: u32 = 8192;
 
 /// Whether `bytes` start like an MP4 or MOV file. HEIF and AVIF photos start with `ftyp` too;
 /// [`Clip::open`] tells them apart by their tracks (a still has no H.264 track).
-fn looks_like_movie(bytes: &[u8]) -> bool {
+pub fn looks_like_movie(bytes: &[u8]) -> bool {
     matches!(bytes.get(4..8), Some(b"ftyp" | b"moov" | b"mdat" | b"free" | b"wide"))
 }
 
