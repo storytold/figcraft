@@ -300,12 +300,19 @@ impl figcraft_plugin::Host for EngineHost<'_> {
         if let Some(why) = refusal(self.manifest, command, &params) {
             return Err(why);
         }
-        // An image (up to 256 MB) whose base64 couldn't fit in a reply is refused before encoding it.
+        // An image (up to 256 MB) whose reply couldn't fit is refused before it is loaded or encoded.
         if command == "image.data" {
-            let (_, file) = crate::cmd::image::data_file(self.s, &params).map_err(|e| e.to_string())?;
-            let max = Limits::default().max_message;
-            if file.bytes.len().div_ceil(3) * 4 > max {
-                return Err(format!("the image is {} bytes, too large for a reply of at most {max} bytes once encoded", file.bytes.len()));
+            let key = crate::cmd::image::data_key(self.s, &params).map_err(|e| e.to_string())?;
+            // A key the file doesn't hold is the command's to refuse.
+            if let Some(image) = self.s.doc().ok().and_then(|d| d.images.get(&key)) {
+                let len = usize::try_from(image.byte_len()).unwrap_or(usize::MAX);
+                // The reply without its data (with the longest format name), then the data's
+                // base64, which JSON never escapes.
+                let shell = crate::cmd::image::data_reply(&key, "webp", image, len, String::new()).to_string().len();
+                let max = Limits::default().max_message;
+                if shell.saturating_add(len.div_ceil(3).saturating_mul(4)) > max {
+                    return Err(format!("the image is {len} bytes, too large for a reply of at most {max} bytes once encoded"));
+                }
             }
         }
         let (params, own) = if command == "library.add" { shipped_library(self.s, self.manifest, &params)? } else { (params, false) };
@@ -910,13 +917,33 @@ mod tests {
             b.resize(len, 0);
             figcraft_doc::ImageData::new(Arc::new(b), 1, 1)
         };
+        /// A store that fails the test if anything loads from it.
+        #[derive(Debug)]
+        struct NeverLoad;
+        impl figcraft_doc::ImageLoader for NeverLoad {
+            fn store_id(&self) -> u64 {
+                1
+            }
+            fn load(&self, _: &str) -> Option<Arc<Vec<u8>>> {
+                panic!("an oversized image was loaded")
+            }
+            fn stream_to(&self, _: &str, _: &mut dyn std::io::Write) -> std::io::Result<bool> {
+                panic!("an oversized image was loaded")
+            }
+        }
         let max = Limits::default().max_message;
         let images = &mut s.doc_mut().unwrap().images;
-        images.insert("small".into(), png(64));
-        images.insert("big".into(), png(max / 4 * 3 + 3));
+        images.insert("under".into(), png(max / 4 * 3 - 300));
+        // Its base64 alone is the whole limit, so the reply's other fields pass it.
+        images.insert("at".into(), png(max / 4 * 3));
+        let huge = figcraft_doc::ImageData::MAX_BYTES;
+        images.insert("lazy".into(), figcraft_doc::ImageData::lazy("lazy".into(), huge, 1, 1, Arc::new(NeverLoad)));
         let m = Manifest::parse(r#"{"id":"x.y","name":"X","main":"plugin.wasm"}"#).unwrap();
         let mut host = EngineHost { s: &mut s, manifest: &m, saves: 0, requests: 0 };
-        assert!(host.call("image.data", r#"{"image":"small"}"#).is_ok());
-        assert!(host.call("image.data", r#"{"image":"big"}"#).is_err_and(|why| why.contains("too large")));
+        assert!(host.call("image.data", r#"{"image":"under"}"#).is_ok_and(|reply| reply.len() <= max), "fits, fields and all");
+        for key in ["at", "lazy"] {
+            let refused = host.call("image.data", &json!({"image": key}).to_string());
+            assert!(refused.is_err_and(|why| why.contains("too large")), "{key}");
+        }
     }
 }

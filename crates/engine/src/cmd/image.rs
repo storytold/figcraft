@@ -212,11 +212,11 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"image": image, "width": width, "height": height, "changed": changed}))
 }
 
-/// The image `image.data` reads for `p`: its key and file (not yet encoded, so a caller with a
-/// reply limit can refuse it first).
-pub(crate) fn data_file<'a>(s: &'a Session, p: &Value) -> Result<(String, crate::asset_handoff::HandedImage<'a>)> {
+/// The key of the image `image.data` reads for `p`, without loading it (so a caller with a reply
+/// limit can refuse it first).
+pub(crate) fn data_key(s: &Session, p: &Value) -> Result<String> {
     let cmd = "image.data";
-    let key = match string(p, "image") {
+    Ok(match string(p, "image") {
         Some(key) => key,
         None => {
             let [id] = req_targets(cmd, s, p)?[..] else { return Err(bad(cmd, "pass `image`, or one layer")) };
@@ -238,16 +238,20 @@ pub(crate) fn data_file<'a>(s: &'a Session, p: &Value) -> Result<(String, crate:
                 _ => return Err(bad(cmd, "no image paint there")),
             }
         }
-    };
-    let file = crate::asset_handoff::image_file(s.doc()?, &key).map_err(|why| bad(cmd, why))?;
-    Ok((key, file))
+    })
+}
+
+/// `image.data`'s reply for image `key` of `bytes` encoded bytes, with `data` its base64.
+pub(crate) fn data_reply(key: &str, format: &str, image: &figcraft_doc::ImageData, bytes: usize, data: String) -> Value {
+    json!({"image": key, "format": format, "width": image.width, "height": image.height, "bytes": bytes, "data": data})
 }
 
 fn data(s: &mut Session, p: &Value) -> Result<Value> {
-    let (key, file) = data_file(s, p)?;
+    let key = data_key(s, p)?;
+    let file = crate::asset_handoff::image_file(s.doc()?, &key).map_err(|why| bad("image.data", why))?;
     use base64::Engine as _;
     let data = base64::engine::general_purpose::STANDARD.encode(file.bytes.as_slice());
-    Ok(json!({"image": key, "format": file.ext, "width": file.data.width, "height": file.data.height, "bytes": file.bytes.len(), "data": data}))
+    Ok(data_reply(&key, file.ext, file.data, file.bytes.len(), data))
 }
 
 /// The index of a layer's top visible image fill among the fills it shows (fills paint bottom to
