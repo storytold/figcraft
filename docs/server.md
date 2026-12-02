@@ -37,7 +37,9 @@ Releases also ship it ready-built for Linux (`figcraft-server-<version>-linux-x8
   lines (`event=published file=… bytes=… ip=… by=public`, `event=refused ip=… reason=…`,
   `event=report`, `event=expired`, `event=blocked`).
 - `GET /healthz` on the same port answers `200 ok` (on any path ending in `/healthz`), for uptime
-  checks; nothing else listens.
+  checks; nothing else listens. `figcraft-server healthcheck` asks the server on the `listen`
+  address for it and exits 0 when it answers, for a container's health check where there is no
+  `curl`.
 - Stop it like any service (Ctrl+C, `systemctl stop`, `docker stop`, `kill`): on SIGTERM, SIGINT
   or SIGHUP (Ctrl+C or closing the console on Windows) it saves and compacts the open files and
   tells everyone it is restarting. Every change it accepted is on disk before anyone is told about
@@ -327,6 +329,7 @@ port as everything else; no other service is involved.
 |---|---|
 | `figcraft-server key [--rotate]` | The address to publish to, with the key; `--rotate` makes a new key (the server must be stopped) |
 | `figcraft-server check` | Check the settings (after editing the `--config` file) |
+| `figcraft-server healthcheck` | Exit 0 if the server on the `listen` address answers `/healthz`, 1 if not |
 | `figcraft-server files [list] [--sort size\|age\|idle]` | The files: id, name, people in it now, size, created, days unused, expiry, reports, and who published it (`key`, or the address of a file published without it); biggest, oldest or longest unused first |
 | `figcraft-server files remove FILE` | Remove a file and its links for good (whoever is in it is disconnected) |
 | `figcraft-server links list FILE` | A file's links: id, access, created, label |
@@ -812,6 +815,30 @@ docker run -d --name figcraft-server --restart unless-stopped -p 127.0.0.1:47900
 docker exec figcraft-server /usr/local/bin/figcraft-server --config /etc/figcraft-server/server.toml key
 ```
 
+The image checks its own health (`figcraft-server healthcheck`, every 30 seconds), so
+`docker ps` shows it `healthy` once it serves.
+
+**With Docker Compose.** [`packaging/server/docker-compose.yml`](../packaging/server/docker-compose.yml)
+builds the same image and takes its settings from the environment instead of a settings file
+(each key as `FIGCRAFT_SERVER_` and the key in capitals, see [Configuration](#configuration)).
+It publishes the port on the loopback interface for the proxy from step 4 and trusts that
+proxy's connections from Docker's address range (`172.16.0.0/12`; set
+`FIGCRAFT_SERVER_TRUSTED_PROXY` to change it):
+
+```sh
+cd packaging/server
+FIGCRAFT_SERVER_PUBLIC_URL=wss://figcraft.example.com/ docker compose up -d --build
+docker compose exec figcraft-server figcraft-server --config /etc/figcraft-server/server.toml key
+```
+
+On a platform that puts its own proxy in front of containers and ends TLS there, give the
+server the platform's `https://` address as `wss://` in `FIGCRAFT_SERVER_PUBLIC_URL`, set
+`FIGCRAFT_SERVER_TRUSTED_PROXY` to the range the proxy connects from, and point the platform's
+health check at `/healthz` or `figcraft-server healthcheck`. The proxy must pass WebSocket
+upgrades through and allow connections that stay open (apps ping every 15 seconds). The server
+key is made on the first start and kept in the data volume; `figcraft-server key` (run in the
+container as above) prints the address to publish to.
+
 **Upgrading.** Install the new binary as in step 1, then restart: the restart is graceful and apps
 reconnect on their own. An app speaking another protocol version is refused with a message saying
 so: upgrade apps and server together when the release notes say the protocol changed.
@@ -821,7 +848,7 @@ sudo systemctl restart figcraft-server
 ```
 
 With Docker: rebuild the image, then `docker rm -f figcraft-server` and the `docker run` above
-again (the volume keeps the files).
+again (the volume keeps the files); with Compose, `docker compose up -d --build`.
 
 **Backups.** See [Backups](#backups); with systemd, for example:
 

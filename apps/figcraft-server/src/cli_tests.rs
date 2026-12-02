@@ -145,3 +145,14 @@ fn the_environment_overrides_the_config_file_and_flags_override_it() {
     assert_eq!(parse_env(&args(&["--help"]), bad).unwrap().command, Command::Help);
     assert_eq!(parse_env(&args(&["--version"]), bad).unwrap().command, Command::Version);
 }
+
+#[test]
+fn healthcheck_needs_a_server_answering() {
+    let dir = TempDir::new("healthcheck");
+    let mut server = crate::start(&config(dir.path())).unwrap();
+    let cfg = Config { listen: server.addr().to_string(), ..config(dir.path()) };
+    let check = || cli::run(&Cli { config: cfg.clone(), command: Command::Healthcheck });
+    assert!(check().is_ok());
+    server.stop();
+    assert!(check().is_err());
+}
