@@ -130,7 +130,7 @@ fn linked_doc() -> Option<(figcraft_doc::Document, figcraft_doc::NodeId)> {
     let mut linked = td.style.clone();
     linked.link = Some("https://example.com/figcraft".into());
     td.runs = vec![StyleRun { start: 9, end: 13, style: linked }];
-    let t = d.create(f, NodeKind::Text(td), "T", 10.0, 10.0, 280.0, 40.0).ok()?;
+    let t = d.create(f, NodeKind::Text(td.into()), "T", 10.0, 10.0, 280.0, 40.0).ok()?;
     d.get_mut(t).ok()?.fills = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
     let (layout, _) = figcraft_text::layout_node(d.node(t)?)?;
     (!layout.glyphs.is_empty()).then_some((d, f))
