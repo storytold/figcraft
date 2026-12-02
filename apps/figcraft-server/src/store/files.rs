@@ -8,7 +8,18 @@ use super::{
 impl Store {
     /// Keep a document (its snapshot) as a new file with an edit link and a view link.
     pub fn publish(&mut self, name: &str, snapshot: &[Change]) -> Result<(FileInfo, NewLink, NewLink), String> {
-        self.keep(name, snapshot, None, &|_| Ok(())).map(|(info, edit, view, _)| (info, edit, view))
+        self.keep(name, snapshot, None, false, &|_| Ok(())).map(|(info, edit, view, _)| (info, edit, view))
+    }
+
+    /// Keep a document published without the key by someone who reaches a server whose team list
+    /// takes files (`team_publish`): on the team list from the start, never expiring, with an owner
+    /// token for whoever published it (to share, rename or remove it as on a public server).
+    pub fn publish_team(&mut self, name: &str, snapshot: &[Change]) -> Result<(FileInfo, NewLink, NewLink, String), String> {
+        if !self.cfg.hosting.team_publish {
+            return Err(KEY_ONLY.into());
+        }
+        let (info, edit, view, owner) = self.keep(name, snapshot, None, true, &|_| Ok(()))?;
+        Ok((info, edit, view, owner.unwrap_or_default()))
     }
 
     /// For each block the address `ip` counts in ([`ip_blocks`]), how many times one address's
@@ -71,17 +82,19 @@ impl Store {
             }
             Ok(())
         };
-        let (info, edit, view, owner) = self.keep(name, snapshot, Some(ip), &fits)?;
+        let (info, edit, view, owner) = self.keep(name, snapshot, Some(ip), false, &fits)?;
         Ok((info, edit, view, owner.unwrap_or_default()))
     }
 
     /// Keep a document as a new file: published without the key from `ip` (it gets an owner
-    /// token), else by the operator. `fits` checks its size against the caps that apply.
+    /// token), else by the operator, or for the team list (`team`). `fits` checks its size against
+    /// the caps that apply.
     fn keep(
         &mut self,
         name: &str,
         snapshot: &[Change],
         ip: Option<IpAddr>,
+        team: bool,
         fits: &dyn Fn(u64) -> Result<(), String>,
     ) -> Result<(FileInfo, NewLink, NewLink, Option<String>), String> {
         if self.files.len() >= self.cfg.max_files {
@@ -117,9 +130,18 @@ impl Store {
         let t = now();
         let (edit, edit_token) = new_link(Access::Edit, "Published (edit)", t)?;
         let (view, view_token) = new_link(Access::View, "Published (view)", t)?;
-        let owner = ip.map(|_| token::secret()).transpose()?;
-        let meta =
-            Meta { name, created: t, updated: t, seq: 0, library: None, owner: owner.as_deref().map(hash), ip: ip.map(|i| i.to_string()), opened: 0 };
+        let owner = (ip.is_some() || team).then(token::secret).transpose()?;
+        let meta = Meta {
+            name,
+            created: t,
+            updated: t,
+            seq: 0,
+            library: None,
+            owner: owner.as_deref().map(hash),
+            ip: ip.map(|i| i.to_string()),
+            opened: 0,
+            team,
+        };
         let dir = self.dir(&id);
         let written = fs::create_dir_all(&dir)
             .map_err(|e| e.to_string())
@@ -142,7 +164,7 @@ impl Store {
         let info = self.files.get(&id).map(|e| self.info(&id, e, None)).ok_or("the file vanished")?;
         match ip {
             Some(ip) => log::info!("event=published file={id} bytes={} ip={ip} by=public", bytes.len()),
-            None => log::info!("event=published file={id} bytes={} by=key", bytes.len()),
+            None => log::info!("event=published file={id} bytes={} by={}", bytes.len(), if team { "team" } else { "key" }),
         }
         Ok((info, NewLink { link: edit.info(&id), token: edit_token }, NewLink { link: view.info(&id), token: view_token }, owner))
     }
@@ -306,7 +328,17 @@ impl Store {
     pub(super) fn host_info(&self, file: Option<&str>) -> HostInfo {
         let h = &self.cfg.hosting;
         let expires = file.and_then(|f| self.files.get(f)).and_then(|e| self.expires(&e.meta));
-        HostInfo { open: h.open, operator: h.operator.clone(), terms: h.terms.clone(), idle_secs: h.idle_secs, max_file_mb: h.max_file_mb, expires }
+        // A workspace (`team_publish`) takes files without the key too, and never expires them: an
+        // app then publishes and shares there as on a public server.
+        let idle_secs = if h.team_publish { 0 } else { h.idle_secs };
+        HostInfo {
+            open: h.open || h.team_publish,
+            operator: h.operator.clone(),
+            terms: h.terms.clone(),
+            idle_secs,
+            max_file_mb: h.max_file_mb,
+            expires,
+        }
     }
 
     /// Block or unblock an address (an IPv6 address: its /64); the address as kept.

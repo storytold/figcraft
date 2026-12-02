@@ -33,6 +33,10 @@ pub struct Prefs {
     pub highlight_on_hover: bool,
     pub number_keys_opacity: bool,
     pub show_dimensions: bool,
+    /// Layers being moved are drawn where the pointer takes them on every frame. Off: only their
+    /// selection outline follows the pointer, and the canvas shows them where they were until the
+    /// drag ends, so a move in a heavy file asks for no render while it lasts (`pref.liveDrag`).
+    pub live_drag: bool,
     /// A mouse wheel zooms the canvas about the pointer, and Cmd/Ctrl+wheel scrolls it (off: the
     /// other way round). Trackpads are unchanged.
     pub scroll_wheel_zoom: bool,
@@ -170,6 +174,7 @@ impl Default for Prefs {
             highlight_on_hover: true,
             number_keys_opacity: true,
             show_dimensions: true,
+            live_drag: true,
             scroll_wheel_zoom: false,
             invert_zoom: false,
             wheel_steps_fields: false,

@@ -569,6 +569,8 @@ fn keep_all_holds_whole_korean_words() {
         ("한국 사람", "01001", "a word starts after a space"),
         ("한.국", "000", "and after a period"),
         ("한국 漢字 あれ", "01000000", "Chinese and Japanese runs keep their breaks"),
+        ("한국あれ", "0100", "kana keeps its breaks even right beside Hangul"),
+        ("ｱ한", "00", "half-width katakana too"),
         ("a한국", "001", "a Latin word ends before Hangul (the normal rule)"),
         ("漢\u{1100}\u{1161}", "011", "Hangul written as jamo joins the Hanja beside it"),
     ];
@@ -579,7 +581,8 @@ fn keep_all_holds_whole_korean_words() {
     }
     assert!(crate::breaks::keep_all_holds(&['漢', '字']).is_empty(), "no Hangul, nothing held");
     // CSS keep-all holds every ideograph run, so it matches only text whose runs are Korean words.
-    for (s, want) in [("제출 하세요", true), ("漢字제출 하세요", true), ("Hi 한국", true), ("한국 漢字", false), ("한국 あれ", false)]
+    for (s, want) in
+        [("제출 하세요", true), ("漢字제출 하세요", true), ("Hi 한국", true), ("한국 漢字", false), ("한국 あれ", false), ("한국あれ", false)]
     {
         assert_eq!(crate::keep_all_matches_css(s), want, "{s}");
     }

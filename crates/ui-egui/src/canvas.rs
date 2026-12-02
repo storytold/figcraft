@@ -126,6 +126,11 @@ impl CanvasState {
         self.submitted.as_ref().map(|k| k.skip.as_slice())
     }
 
+    /// The address of the document the last submitted canvas job renders.
+    pub(crate) fn submitted_doc(&self) -> Option<usize> {
+        self.submitted.as_ref().map(|k| k.doc)
+    }
+
     /// Whether the canvas shows a finished render that leaves no layer out.
     pub(crate) fn shows_whole_render(&self) -> bool {
         self.texture.is_some() && !self.tex_skipped

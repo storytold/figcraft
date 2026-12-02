@@ -1003,6 +1003,11 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   its value as the arrow keys do (up adds, Shift the big step; a trackpad steps every 24 points);
   off by default, when the wheel only scrolls the panels. A field without the keyboard never takes
   the wheel (#286).
+- `pref.liveDrag {on?}`: Redraw layers while dragging (on by default; Shift+Cmd/Ctrl+D in the
+  app). Off, a move leaves the layers where they were on the canvas and moves only their selection
+  outline, asking for no render until the release, when they are drawn at their new place; the
+  document itself moves as before, so `node.get` and the result of a scripted drag are unchanged
+  (#1569). Returns `{on}`.
 - `pref.reduceMotion {on?}`: reduced motion (the interface's own animations off; the system's
   accessibility setting turns it on too). Prototype transitions still play.
 - `pref.uiScale {scale?}`: how large the whole interface is drawn, relative to the system's display
@@ -1593,7 +1598,17 @@ opacity or a font weight, so `border-radius: var(--radius)` reads `12px`) or as
 Dart constants for Flutter (`format: "dart"`: an `abstract final class` per collection and mode, the
 default mode's named after the collection and the others after the collection and the mode, with a
 `static const` `Color`, `double`, `String` or `bool` per variable; names become camelCase Dart
-identifiers kept apart, aliases are resolved to their value in that mode) or as DTCG design tokens
+identifiers kept apart, aliases are resolved to their value in that mode) or as Uno Platform theme
+resources (`format: "uno"`: one C# file, a `VariableResources` class deriving from `ResourceDictionary`
+for `Resources.MergedDictionaries`; a collection of two or more modes fills the `Light` and `Dark`
+theme dictionaries, each with the mode of its name, else the first mode the other theme doesn't take; other modes left out with a
+warning, and a collection of one mode the dictionary itself, except a variable whose value differs
+by theme (an alias into a themed collection), which goes in both themes; colours as `SolidColorBrush`, numbers
+that measure corner radii as `CornerRadius` and other numbers as `double`, strings and `bool`s; keys
+are the variable names in PascalCase, unique per file whatever `collections` exports; aliases and
+colour calculations are resolved in each theme, every collection in its mode for that theme;
+`warnings` names a variable that resolves to no value, left out, and a string cut at 10,000
+characters) or as DTCG design tokens
 (`format: "dtcg"`, format 2025.10: a group per collection, a token per variable nested by the `/`
 parts of its name, colours as `colorSpace`/`components` objects, numbers as px dimensions or plain
 numbers, aliases as `{group.token}`; strings, booleans, every mode's value and scopes under
@@ -1890,8 +1905,10 @@ only: a host stops hosting it, a guest leaves it.
   On a server open to the public ([`server.md`](server.md#running-a-public-server)) `server` needs no
   key (`wss://figcraft.example.com/`): `published` then also has `owner` (the owner token, shown this
   once: keep it) and `expires` (when the server deletes the file unless someone opens it, seconds
-  since 1970), and `hosting` says who runs the server. A server that isn't open answers that it
-  takes files only with its key (`reason` in `collab.peers`).
+  since 1970), and `hosting` says who runs the server. So does a server that keeps a workspace for
+  its team ([`server.md`](server.md#a-workspace-for-the-team), `team_publish`), with `expires` null:
+  the file is on its team list (`collab.files {refresh: true}`, `team`) for everyone at once. A
+  server that isn't open answers that it takes files only with its key (`reason` in `collab.peers`).
 - `collab.serverInfo {server}` → `{open, operator, terms, idleDays, maxFileMb, expires}`: what a
   server says about its hosting, before publishing (`open`: no key needed; `idleDays`: how long
   files published without the key are kept unopened, null when they are kept). A server older

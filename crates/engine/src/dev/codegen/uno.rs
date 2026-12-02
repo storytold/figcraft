@@ -17,7 +17,7 @@ use super::swift::one_line;
 use super::{CodeLang, Ctx, MAX_CHILDREN, first_fill, num, stroke_color};
 
 /// Longest string literal written (characters); the rest is cut.
-const MAX_LITERAL: usize = 10_000;
+pub(crate) const MAX_LITERAL: usize = 10_000;
 /// Longest layer name written into a comment (characters).
 const MAX_COMMENT: usize = 80;
 /// Longest identifier or asset name written (characters).
@@ -238,7 +238,7 @@ pub(crate) fn cs_color(c: Color) -> String {
 }
 
 /// A layer name for a comment line: one line, cut.
-fn comment_name(name: &str) -> String {
+pub(crate) fn comment_name(name: &str) -> String {
     let one = one_line(name);
     let cut: String = one.chars().take(MAX_COMMENT).collect();
     if cut.chars().count() < one.chars().count() { format!("{cut}…") } else { cut }

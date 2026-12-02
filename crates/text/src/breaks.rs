@@ -115,10 +115,16 @@ pub(crate) fn keep_all_holds(chars: &[char]) -> Vec<bool> {
     held
 }
 
-/// The runs of `chars` a Korean word can span: ideographs and Hangul jamo (written decomposed, the
-/// jamo are not ideographs), each other char a run of its own.
+/// Whether `c` is Japanese kana (hiragana, katakana, their extensions and half-width katakana).
+fn kana(c: char) -> bool {
+    matches!(c, '\u{3040}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' | '\u{FF65}'..='\u{FF9F}')
+}
+
+/// The runs of `chars` a Korean word can span: ideographs other than kana (Japanese, which keeps
+/// its breaks even beside Hangul) and Hangul jamo (written decomposed, the jamo are not
+/// ideographs), each other char a run of its own.
 fn korean_runs(chars: &[char]) -> impl Iterator<Item = &[char]> {
-    let joins = |c: char| class(c) == Class::Ideo || hangul(c);
+    let joins = |c: char| (class(c) == Class::Ideo && !kana(c)) || hangul(c);
     chars.chunk_by(move |a, b| joins(*a) && joins(*b))
 }
 
