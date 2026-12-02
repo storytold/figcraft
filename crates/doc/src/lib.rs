@@ -17,6 +17,7 @@ pub mod colors;
 pub mod comments;
 pub mod design_review;
 pub mod facilitation;
+pub mod font_record;
 pub mod geometry;
 pub mod handoff;
 pub mod ids;
@@ -45,6 +46,7 @@ pub use design_review::{DesignPreset, DesignReview, GRID_MAX, GRID_MIN, MAX_BRAN
 pub use facilitation::*;
 pub use figcraft_color as color;
 pub use figcraft_geom as geom;
+pub use font_record::FontRecord;
 pub use handoff::*;
 pub use image_data::{ImageData, ImageLoader};
 pub use library::*;
@@ -300,6 +302,10 @@ pub struct Document {
     /// exported, and pages at their defaults are left out of the file.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub timelines: BTreeMap<NodeId, crate::anim::motion::TimelineSettings>,
+    /// The fonts the text is set in, as they were when the file was last saved (see
+    /// [`font_record`]); written when the file is saved, by family and style.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fonts: Vec<FontRecord>,
 }
 
 impl Default for Document {
@@ -345,6 +351,7 @@ impl Document {
             votes: BTreeMap::new(),
             vote_history: Vec::new(),
             timelines: BTreeMap::new(),
+            fonts: Vec::new(),
         }
     }
 

@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use figcraft_doc::{Document, NodeId, NodeKind, StyleKind, VariableValue, Variables};
+use figcraft_doc::{Document, NodeId, NodeKind, StyleKind, VariableId, VariableValue, Variables};
 use serde_json::{Value, json};
 
 use crate::cmd::CommandSpec;
@@ -27,46 +27,49 @@ pub struct Missing {
 /// installed fonts are indexed in the background: ask once that's done
 /// (`figcraft_text::installed_fonts_known`), or every installed family counts as missing.
 pub fn missing(doc: &Document) -> Vec<Missing> {
-    // Lower-case family → (spelling, layers).
-    let mut used: BTreeMap<String, (String, usize)> = BTreeMap::new();
-    let mut add = |family: &str, layer: bool| {
+    // Lower-case family → (spelling, the text layers that use it).
+    let mut used: BTreeMap<String, (String, BTreeSet<NodeId>)> = BTreeMap::new();
+    each_font(doc, |family, _, layer| {
+        let e = used.entry(family.to_lowercase()).or_insert_with(|| (family.to_string(), BTreeSet::new()));
+        e.1.extend(layer);
+    });
+    used.into_values()
+        .filter(|(family, _)| !figcraft_text::has_family(family))
+        .map(|(family, layers)| Missing { source: source(&family), family, layers: layers.len() })
+        .collect()
+}
+
+/// Calls `f` with each font `doc` names, family trimmed and not empty: text layers and their
+/// styled ranges (with their style and layer), text styles (with their style), and the string
+/// values of variables bound to a font family (family only).
+fn each_font(doc: &Document, mut f: impl FnMut(&str, Option<&str>, Option<NodeId>)) {
+    let mut named = |family: &str, style: Option<&str>, layer: Option<NodeId>| {
         let family = family.trim();
-        if family.is_empty() {
-            return;
+        if !family.is_empty() {
+            f(family, style.map(str::trim), layer);
         }
-        let e = used.entry(family.to_lowercase()).or_insert_with(|| (family.to_string(), 0));
-        e.1 += usize::from(layer);
     };
+    let bound_families =
+        |bound: &BTreeMap<String, VariableId>| bound.get("fontFamily").map(|var| string_values(&doc.variables, var)).unwrap_or_default();
     for n in doc.nodes() {
         if let NodeKind::Text(t) = &n.kind {
-            let mut families: Vec<&str> = t.spans().into_iter().map(|(_, _, st)| st.font_family.as_str()).collect();
-            families.push(&t.style.font_family);
-            families.sort_by_key(|f| f.trim().to_lowercase());
-            families.dedup_by_key(|f| f.trim().to_lowercase());
-            for f in families {
-                add(f, true);
+            named(&t.style.font_family, Some(&t.style.font_style), Some(n.id));
+            for (_, _, st) in t.spans() {
+                named(&st.font_family, Some(&st.font_style), Some(n.id));
             }
         }
-        if let Some(var) = n.bound.get("fontFamily") {
-            for f in string_values(&doc.variables, var) {
-                add(&f, false);
-            }
+        for family in bound_families(&n.bound) {
+            named(&family, None, None);
         }
     }
     for st in &doc.styles {
         if let StyleKind::Text { style, .. } = &st.kind {
-            add(&style.font_family, false);
+            named(&style.font_family, Some(&style.font_style), None);
         }
-        if let Some(var) = st.bound.get("fontFamily") {
-            for f in string_values(&doc.variables, var) {
-                add(&f, false);
-            }
+        for family in bound_families(&st.bound) {
+            named(&family, None, None);
         }
     }
-    used.into_values()
-        .filter(|(family, _)| !figcraft_text::has_family(family))
-        .map(|(family, layers)| Missing { source: source(&family), family, layers })
-        .collect()
 }
 
 /// What to tell a script that set `family` when no installed or built-in font provides it (#2935):
@@ -210,6 +213,13 @@ pub fn specs() -> Vec<CommandSpec> {
             missing_fonts
         ),
         spec!(
+            "text.usedFonts",
+            "Used fonts",
+            "{}  each family and style the open document's text is set in, with what the file recorded about it when it was opened (the face it was saved with and where to download it; saving writes a new record to the file, not to the open document) and how the face here compares → {fonts: [{family, style, recorded: {postscript, version, source}, here: {postscript, version} or null, match: exact|otherVersion|installed (nothing recorded to compare)|missing}]}",
+            false,
+            record::used_fonts
+        ),
+        spec!(
             "text.refit",
             "Fit text to fonts",
             "{ids? (these layers and the text in them; default: the whole document)}  auto-sizing text measures its box again, e.g. a box measured in a fallback font while its family was missing → {refitted: [ids whose size changed]}",
@@ -224,6 +234,10 @@ pub fn specs() -> Vec<CommandSpec> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod download;
+pub mod record;
+pub use record::{FontMatch, UsedFont, record, used};
 
+#[cfg(test)]
+mod record_tests;
 #[cfg(test)]
 mod tests;

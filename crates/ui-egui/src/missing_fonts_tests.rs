@@ -219,3 +219,38 @@ fn picking_a_font_the_store_has_opens_the_window_on_its_download() {
     assert!(listed(&u)["families"].as_array().unwrap().iter().any(|f| f["family"] == store));
     assert!(figcraft_engine::fonts::downloads().is_empty(), "nothing downloads before the user allows it");
 }
+
+/// #1025: a font installed in another version than the file recorded when it was saved is listed
+/// under its own heading (the text draws, but may wrap or space differently).
+#[test]
+fn a_font_installed_in_another_version_than_the_file_was_saved_with_is_listed() {
+    if !fonts_indexed() {
+        eprintln!("skipped: system fonts opted out");
+        return;
+    }
+    let versioned = figcraft_text::family_names().into_iter().find_map(|family| {
+        let style = figcraft_text::family_styles(&family)
+            .into_iter()
+            .find(|style| figcraft_text::face_identity(&family, style).is_some_and(|i| i.version.is_some()))?;
+        Some((family, style))
+    });
+    let Some((family, style)) = versioned else {
+        eprintln!("skipped: no font with a version");
+        return;
+    };
+    let mut s = Session::new();
+    s.execute("text.create", &json!({"text": "Hamburgefonstiv", "x": 0, "y": 0, "props": {"fontFamily": family, "fontStyle": style}})).unwrap();
+    let mut doc = s.doc().unwrap().clone();
+    doc.fonts = vec![figcraft_doc::FontRecord { version: Some("FigCraft test version".into()), ..figcraft_doc::FontRecord::named(&family, &style) }];
+    let path = std::env::temp_dir().join(format!("figcraft-missing-fonts-versions-{}.figcraft", std::process::id()));
+    figcraft_format::save_file(&doc, &path, None).unwrap();
+
+    let mut u = Ui::new(Session::new());
+    u.app.run("file.open", json!({"path": path.to_string_lossy()}));
+    std::fs::remove_file(&path).unwrap();
+    assert!(u.app.run("text.missingFonts", json!({})).is_some());
+    assert_eq!(listed(&u)["otherVersions"], json!([{"family": family, "style": style}]));
+    u.frame(vec![]);
+    let shown = crate::import_report_tests::shown_texts(u.frame_output(vec![]).shapes);
+    assert!(shown.iter().any(|t| t == "Other versions installed"), "{shown:?}");
+}

@@ -90,7 +90,7 @@ impl FileSnapshot {
     }
 
     /// The document as written to the file at `path` (it opens on its opening page, library links
-    /// relative to its folder) and its thumbnail.
+    /// relative to its folder, the faces its text is set in recorded) and its thumbnail.
     fn prepared(&self, path: Option<&str>) -> (Document, Option<Vec<u8>>) {
         let mut doc = (*self.doc).clone();
         let opening = doc.pages.iter().copied().find(|&p| matches!(doc.get(p).map(|n| &n.kind), Ok(NodeKind::Page { opening: true, .. })));
@@ -98,6 +98,7 @@ impl FileSnapshot {
         if let Some(path) = path {
             crate::library::relate_links(&mut doc, path);
         }
+        crate::fonts::record(&mut doc);
         let thumb = thumbnail(&doc);
         (doc, thumb)
     }

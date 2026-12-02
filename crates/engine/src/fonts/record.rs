@@ -1,0 +1,114 @@
+//! The fonts a file records (#1025, [`figcraft_doc::font_record`]): saving writes, for each family
+//! and style the text is set in, the face this computer draws it in (PostScript name and version)
+//! and the font store source it downloads from. A font this computer doesn't have keeps what the
+//! file recorded, so saving on a computer without it doesn't lose that. [`used`] compares the file's
+//! record with the fonts here: the same face, another version of it, or none.
+
+use std::collections::BTreeMap;
+
+use figcraft_doc::{Document, FontRecord};
+use figcraft_text::FaceIdentity;
+use serde_json::{Value, json};
+
+use super::{each_font, source};
+use crate::{Result, Session};
+
+/// How the face this computer draws a font in compares with the one the file recorded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontMatch {
+    /// The same PostScript name and version.
+    Exact,
+    /// Another version or face of that family and style.
+    OtherVersion,
+    /// Here, but the file recorded nothing to compare it with (saved before fonts were recorded,
+    /// or on a computer without the font).
+    Installed,
+    /// Not here in that style: its text draws in a near style or a fallback font.
+    Missing,
+}
+
+impl FontMatch {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::OtherVersion => "otherVersion",
+            Self::Installed => "installed",
+            Self::Missing => "missing",
+        }
+    }
+}
+
+/// A family and style the document's text uses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsedFont {
+    /// What the file recorded for it when it was opened (only its names when nothing was).
+    pub recorded: FontRecord,
+    /// The face this computer has in that very style.
+    pub here: Option<FaceIdentity>,
+}
+
+impl UsedFont {
+    pub fn matches(&self) -> FontMatch {
+        let Some(here) = &self.here else { return FontMatch::Missing };
+        let r = &self.recorded;
+        if r.postscript.is_none() && r.version.is_none() {
+            return FontMatch::Installed;
+        }
+        let differs = |a: &Option<String>, b: &Option<String>| a.is_some() && b.is_some() && a != b;
+        if differs(&r.postscript, &here.postscript) || differs(&r.version, &here.version) { FontMatch::OtherVersion } else { FontMatch::Exact }
+    }
+
+    /// What saving the file records for it now: the face here, else what the file had.
+    fn saved(self) -> FontRecord {
+        let Self { mut recorded, here } = self;
+        if let Some(here) = here {
+            recorded.postscript = here.postscript;
+            recorded.version = here.version;
+        }
+        recorded.source = source(&recorded.family).or(recorded.source);
+        recorded
+    }
+}
+
+/// Each family and style the text of `doc` (its layers, styled ranges and text styles) is set in,
+/// once (names compare ignoring case), sorted.
+pub fn used(doc: &Document) -> Vec<UsedFont> {
+    let mut named: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
+    each_font(doc, |family, style, _| {
+        if let Some(style) = style {
+            named.entry((family.to_lowercase(), style.to_lowercase())).or_insert_with(|| (family.to_string(), style.to_string()));
+        }
+    });
+    named
+        .into_values()
+        .map(|(family, style)| {
+            let before = doc.fonts.iter().find(|r| r.is(&family, &style)).cloned().unwrap_or_default();
+            let here = figcraft_text::face_identity(&family, &style);
+            UsedFont { recorded: FontRecord { family, style, ..before }, here }
+        })
+        .collect()
+}
+
+/// Sets what `doc` (a copy being saved) records of its fonts ([`UsedFont::saved`]); fonts no text
+/// uses any more are dropped.
+pub fn record(doc: &mut Document) {
+    doc.fonts = used(doc).into_iter().map(UsedFont::saved).collect();
+}
+
+/// `text.usedFonts`.
+pub(super) fn used_fonts(s: &mut Session, _: &Value) -> Result<Value> {
+    let fonts: Vec<Value> = used(s.doc()?)
+        .into_iter()
+        .map(|u| {
+            let r = &u.recorded;
+            json!({
+                "family": r.family,
+                "style": r.style,
+                "recorded": {"postscript": r.postscript, "version": r.version, "source": r.source},
+                "here": u.here.as_ref().map(|h| json!({"postscript": h.postscript, "version": h.version})),
+                "match": u.matches().name(),
+            })
+        })
+        .collect();
+    Ok(json!({ "fonts": fonts }))
+}

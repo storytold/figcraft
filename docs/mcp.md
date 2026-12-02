@@ -436,7 +436,13 @@ ArtCraft Launcher's agents switch for FigCraft.
   undo step; it returns `{calculated: [{id, text}], skipped: [{id, reason}]}` and is refused when
   none of the text is an expression.
   `text.missingFonts` lists the families the document names that aren't installed
-  (`{families: [{family, layers, source}]}`); their text draws in a fallback font. On the desktop,
+  (`{families: [{family, layers, source}]}`); their text draws in a fallback font.
+  `text.usedFonts` lists each family and style the text is set in, with what the file recorded
+  about it, as the file was when it was opened (`recorded: {postscript, version, source}`), the face here (`here`,
+  null when this computer lacks that style) and how they compare (`match`: `exact`,
+  `otherVersion`, `installed` when the file recorded nothing to compare, or `missing`). Saving
+  writes a new record to the file for every font the text uses (the open document keeps the one
+  it was opened with); a font this computer lacks keeps what the file had (#1025). On the desktop,
   `font.download {family}` installs a family whose `source` isn't null (Google Fonts, Noto) from
   the font store, in the background: pinned, checksum-verified files into the Craft apps' shared
   font folder. It works only while the user has allowed downloading fonts, which only the user can
