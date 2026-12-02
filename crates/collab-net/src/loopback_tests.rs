@@ -675,6 +675,57 @@ fn quiet_guests_stay_and_silent_connections_are_dropped() {
     host.stop();
 }
 
+/// A relay to `upstream` passing what the client sends at about `rate` bytes a second (a slow
+/// uplink), and what comes back at full speed.
+fn slow_uplink(upstream: SocketAddr, rate: usize) -> SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for mut client in listener.incoming().flatten() {
+            let Ok(mut up) = TcpStream::connect(upstream) else { return };
+            let (mut back, mut to) = (up.try_clone().unwrap(), client.try_clone().unwrap());
+            std::thread::spawn(move || std::io::copy(&mut back, &mut to));
+            std::thread::spawn(move || {
+                let mut buf = vec![0u8; rate / 20];
+                while let Ok(n @ 1..) = client.read(&mut buf) {
+                    if up.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_secs_f64(n as f64 / rate as f64));
+                }
+                let _ = up.shutdown(std::net::Shutdown::Write);
+            });
+        }
+    });
+    addr
+}
+
+/// A change that takes longer to upload than the idle timeout doesn't drop the connection: the
+/// host has nothing to say until it is whole (#1382).
+#[test]
+fn a_slow_upload_outlasts_the_idle_timeout() {
+    let (mut host, mut hp, invite) = start();
+    let addr: SocketAddr = invite.server.host.parse().unwrap();
+    let slow = Invite { server: crate::invite::Endpoint::plain(slow_uplink(addr, 1 << 20).to_string()), ..invite };
+    let mut cfg = quick(GuestConfig::new(slow, "Ada".into()));
+    cfg.limits.idle_timeout = Duration::from_secs(1);
+    cfg.limits.keepalive = Duration::from_millis(200);
+    let probe = Probe::new();
+    let g = Guest::start(cfg, probe.inbox.clone()).unwrap();
+    let mut gp = probe;
+    // Ready: it sends now (a message given while it is still joining is left to the sync client).
+    gp.wait("ready", |e| e.iter().any(|e| matches!(e, Event::Signal(_, s) if s.kind == Signal::READY)));
+    let ada = gp.me();
+    // About three seconds' worth on this link (the host reads it whole, then drops it as
+    // oversized); what follows it on the same connection arrives only if that connection lasted.
+    g.send(ClientMsg::Signal(Signal::chat(&"x".repeat(3 << 20))));
+    g.send(ClientMsg::Signal(Signal::chat("hi")));
+    hp.wait("what followed the upload", |e| e.iter().any(|e| matches!(e, Event::Signal(id, s) if *id == ada && s.text == "hi")));
+    gp.events.extend(gp.inbox.drain());
+    assert!(!gp.events.iter().any(|e| matches!(e, Event::Status(Status::Reconnecting { .. }))), "{:?}", gp.events);
+    host.stop();
+}
+
 /// The document in a welcome is compressed only for a client whose hello says it reads that; a
 /// client from before gets it as it always did (#1665).
 #[test]

@@ -1052,8 +1052,9 @@ chooses to share on the network; the default is the invite link with a random to
   from a reverse proxy in front of it.
 - **Limits.** At most 64 open sockets (joined or not) and the core's 256 people; a connection must
   finish the WebSocket handshake and say hello within 10 s, and one silent for 45 s is dropped
-  (clients ping every 15 s); client messages are at most 16 MiB (what the host sends keeps the
-  core's 64 MiB cap: a welcome carries the whole document); a client sending more than 100
+  (clients ping every 15 s; the desktop app doesn't count the host's silence while it is still
+  sending a change, which on a slow link can take longer, nor for up to 45 s after, #1382);
+  client messages are at most 16 MiB (what the host sends keeps the core's 64 MiB cap: a welcome carries the whole document); a client sending more than 100
   messages a second on average (bursts of 400) is disconnected, and so is one whose 1,024-message
   outgoing queue fills (it can't keep up); names are cut to 64 characters without control
   characters; presence numbers must be finite and selections are cut to 10,000 ids; signals are
