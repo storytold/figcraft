@@ -33,6 +33,10 @@ pub struct Prefs {
     pub highlight_on_hover: bool,
     pub number_keys_opacity: bool,
     pub show_dimensions: bool,
+    /// Layers being moved are drawn where the pointer takes them on every frame. Off: only their
+    /// selection outline follows the pointer, and the canvas shows them where they were until the
+    /// drag ends, so a move in a heavy file asks for no render while it lasts (`pref.liveDrag`).
+    pub live_drag: bool,
     /// A mouse wheel zooms the canvas about the pointer, and Cmd/Ctrl+wheel scrolls it (off: the
     /// other way round). Trackpads are unchanged.
     pub scroll_wheel_zoom: bool,
@@ -140,6 +144,9 @@ pub struct Prefs {
     /// The board canvas's background grid (`board.grid`).
     #[serde(deserialize_with = "crate::board_grid::read")]
     pub board_grid: crate::board_grid::BoardGrid,
+    /// The saved pens for board ink (`tool.pens`), at most [`crate::board::MAX_PENS`].
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::board::read_pens")]
+    pub ink_pens: Vec<crate::board::InkPen>,
     /// Recently run actions (the Actions palette's Recents), newest first, at most
     /// [`MAX_RECENT_ACTIONS`]. Entries are `command:<id>`, `plugin:<plugin>/<command>` or
     /// `widget:<plugin>`.
@@ -171,6 +178,7 @@ impl Default for Prefs {
             highlight_on_hover: true,
             number_keys_opacity: true,
             show_dimensions: true,
+            live_drag: true,
             scroll_wheel_zoom: false,
             invert_zoom: false,
             wheel_steps_fields: false,
@@ -204,6 +212,7 @@ impl Default for Prefs {
             view: BTreeMap::new(),
             design_review_ignored: BTreeMap::new(),
             board_grid: Default::default(),
+            ink_pens: Vec::new(),
             recent_actions: Vec::new(),
             team_libraries: Vec::new(),
             shortcuts: BTreeMap::new(),

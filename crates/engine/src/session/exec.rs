@@ -72,6 +72,11 @@ impl Session {
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
         crate::cmd::refuse_unknown_params(id, params)?;
+        // A disk refresh manages its own saved baselines and skips busy/live documents. Running
+        // edit bookkeeping here would end previews, normalise replacements and mark them dirty.
+        if id == "file.refresh" {
+            return guard::run(id, || (spec.run)(self, params));
+        }
         board::refuse_on_board(self, id)?;
         // Revert replaces the document's uid: refuse before ending previews or syncing branches.
         if id == "file.revert" && self.live().doc_uid.is_some() {
@@ -264,6 +269,10 @@ impl Session {
         let edit = !Arc::ptr_eq(&ds.doc, &bdoc) && ds.interaction.is_none();
         ds.clean_selection();
         ds.revision += 1;
+        // A table cell picked with a click lasts only while the selection stays put.
+        if ds.selection != bsel {
+            self.tool.table_cell = None;
+        }
         if edit {
             self.record(uid, spec.history.then_some(spec.label), bdoc, bsel, bpage);
         }

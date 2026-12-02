@@ -221,6 +221,21 @@ pub fn save_file(name: &str, mime: &str, data: &[u8]) -> Result<()> {
     if host::save_file(name.as_bytes(), mime.as_bytes(), data) == 0 { Ok(()) } else { Err(String::from_utf8_lossy(&host::reply()).into_owned()) }
 }
 
+/// Read `url` with `method` (`GET` or `HEAD`): `{status, url, contentType, location?, body |
+/// bodyBase64}` (`body` when it's text). FigCraft makes the request; redirects aren't followed
+/// (`location` says where to). Needs `"api": 9` and the address's host and method in
+/// `permissions.network`. A refusal (another host or method, not HTTPS, too many requests in one
+/// run, a confined session) or a failure (unreachable, over 4 MB) is an error.
+pub fn http_request(method: &str, url: &str) -> Result<Value> {
+    let req = serde_json::to_string(&serde_json::json!({"method": method, "url": url})).map_err(|e| e.to_string())?;
+    let status = host::http_request(req.as_bytes());
+    let reply = String::from_utf8(host::reply()).map_err(|_| "the reply isn't UTF-8".to_string())?;
+    if status != 0 {
+        return Err(reply);
+    }
+    serde_json::from_str(&reply).map_err(|e| e.to_string())
+}
+
 /// The body of `figcraft_run` (use [`entry!`]): read the input, run `f`, hand back its output.
 pub fn run_plugin(input_len: i32, f: fn(Input) -> Result<Value>) -> i32 {
     let input = host::reply();
@@ -273,6 +288,7 @@ mod host {
             pub fn setting_delete(key: *const u8, key_len: usize);
             pub fn widget_render(ptr: *const u8, len: usize) -> i32;
             pub fn save_file(name: *const u8, name_len: usize, mime: *const u8, mime_len: usize, data: *const u8, data_len: usize) -> i32;
+            pub fn http_request(ptr: *const u8, len: usize) -> i32;
         }
     }
 
@@ -321,6 +337,9 @@ mod host {
     pub fn save_file(name: &[u8], mime: &[u8], data: &[u8]) -> i32 {
         unsafe { sys::save_file(name.as_ptr(), name.len(), mime.as_ptr(), mime.len(), data.as_ptr(), data.len()) }
     }
+    pub fn http_request(s: &[u8]) -> i32 {
+        unsafe { sys::http_request(s.as_ptr(), s.len()) }
+    }
 }
 
 /// Outside WebAssembly (a plugin's own unit tests) every host call fails.
@@ -355,6 +374,9 @@ mod host {
         1
     }
     pub fn save_file(_name: &[u8], _mime: &[u8], _data: &[u8]) -> i32 {
+        1
+    }
+    pub fn http_request(_s: &[u8]) -> i32 {
         1
     }
 }

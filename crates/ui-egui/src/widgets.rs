@@ -1642,6 +1642,26 @@ pub fn take_tab(ui: &Ui) -> Option<bool> {
     Some(back)
 }
 
+/// The width of a settings row's control column.
+pub const SETTING_CONTROL: f32 = 120.0;
+
+/// A row in a settings popover: its label on the left, as wide as the row leaves, and one control
+/// on the right, [`SETTING_CONTROL`] points wide (the sides swap in a mirrored window). Rows stack
+/// vertically; this is the horizontal part only.
+pub fn setting_row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
+    let t = Tokens::get(ui.ctx());
+    let rtl = rtl(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+    let control = Rect::from_min_size(pos2(rect.max.x - SETTING_CONTROL, rect.center().y - FIELD_H / 2.0), vec2(SETTING_CONTROL, FIELD_H));
+    let shown = elide_font(ui, label, (control.min.x - rect.min.x - 8.0).max(0.0), regular(11.0));
+    let (at, align) = if rtl { (rect.max.x, Align2::RIGHT_CENTER) } else { (rect.min.x, Align2::LEFT_CENTER) };
+    ui.painter().text(pos2(at, rect.center().y), align, shown, regular(11.0), t.text_secondary);
+    let control = flip_rect(rtl, rect, control);
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(control).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    child.spacing_mut().item_spacing = vec2(8.0, 0.0);
+    add(&mut child);
+}
+
 /// A short secondary note (an empty list's hint) that wraps inside the panel's side padding.
 pub fn note(ui: &mut Ui, text: &str, color: Color32) {
     egui::Frame::NONE.inner_margin(egui::Margin::symmetric(PAD as i8, 6)).show(ui, |ui| {

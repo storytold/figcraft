@@ -729,6 +729,13 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   in the desktop app and the browser alike. A file that isn't listed, or a server without a list,
   is `Refused` with the reason; an answer naming another file than the one asked about is taken
   for none.
+- **Publishing to the list.** With `team_publish` (only beside `team_files = "edit"`, never with
+  `open_publish`), `Admin publish` on an `OpenHosting` connection without the key answers
+  `AdminReply::Hosted` with an owner token and no expiry, and marks the file `team` in its
+  `meta.json`: it counts as shared for the list, its team link and admission until it is removed,
+  and the idle sweep skips it. `Hosting` then says `open: true` with `idle_secs: 0`, so apps publish
+  and share there as on an open server; no message changed. Without the setting the request is
+  refused as before.
 - **Revoking.** Revoking a link (`Admin revoke`) that leaves the file without a coded link revokes
   its team links too, in the same answer (`Handled::revoked` names every link revoked), so whoever
   joined with one is disconnected. Admission refuses a team link while the list is off, gives

@@ -169,6 +169,27 @@ fn mirror_delta_preserves_paint_color_alpha_and_signed_zero() {
 }
 
 #[test]
+fn a_mirror_keeps_its_own_motion() {
+    use figcraft_doc::anim::motion::{AnimProperty, AnimValue};
+    let mut doc = Document::new("Motion");
+    let page = doc.first_page().unwrap();
+    let src = doc.create(page, NodeKind::Rectangle, "Src", 0.0, 0.0, 100.0, 50.0).unwrap();
+    let mut mirror = doc.node(src).unwrap().clone();
+    mirror.id = doc.alloc_id();
+    mirror.parent = None;
+    mirror.source = Some(src);
+    mirror.motion.ensure_track(AnimProperty::Opacity).set_key(500, AnimValue::Scalar(0.25), None);
+    let id = mirror.id;
+    doc.insert(mirror, page, None).unwrap();
+    doc.take_dirty();
+
+    let replica = Replica::new(doc);
+    let decoded = decode_delta_snapshot(&encode_delta_snapshot(&replica).unwrap(), 16 << 20, Limits::default().max_nodes).unwrap();
+    assert!(!decoded.document().node(id).unwrap().motion.is_empty(), "the instance's own motion survives");
+    assert_docs_json_eq(replica.document(), decoded.document(), "exact structural equality");
+}
+
+#[test]
 fn corrupt_hash_image_matches_legacy_join_parity() {
     let mut doc = Document::new("BadImage");
     let page = doc.first_page().unwrap();

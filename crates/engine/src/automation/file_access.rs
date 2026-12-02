@@ -72,7 +72,7 @@ impl Roots {
 
     /// The resolved path to use for `access` to `path`, or why it is refused.
     pub fn check(&self, path: &Path, access: Access) -> std::result::Result<PathBuf, String> {
-        let asked = path.display();
+        let asked = taken_as(path);
         let (roots, what) = match access {
             Access::Read => ([self.read.as_slice(), self.write.as_slice()].concat(), "read"),
             Access::Write => (self.write.clone(), "written"),
@@ -86,7 +86,7 @@ impl Roots {
                 }
                 Some(Unresolved::Spelled(_)) => return Err(format!("automation path rejected: {asked} names a device, not a file")),
                 // Where a link leads is only told by the usual message: it would say what is there.
-                Some(Unresolved::Linked) => return Err(outside(asked, &roots, what)),
+                Some(Unresolved::Linked) => return Err(outside(&asked, &roots, what)),
                 None => {}
             }
         }
@@ -97,7 +97,7 @@ impl Roots {
             Err(why) if inside_as_far_as_it_exists(path, &roots) => return Err(format!("automation path rejected: {asked}: {why}")),
             Err(_) => {}
         }
-        Err(outside(asked, &roots, what))
+        Err(outside(&asked, &roots, what))
     }
 
     /// The folders as JSON, resolved: `{read: [every folder that may be read], write: [the write roots]}`.
@@ -111,10 +111,20 @@ impl Roots {
     }
 }
 
+/// `path` as a refusal names it. A relative path also says what it was taken as: it is made absolute
+/// against the working folder, which differs between a headless server and an app it attaches to.
+/// That is done by name, so it tells nothing about what is on disk.
+fn taken_as(path: &Path) -> String {
+    match std::path::absolute(path) {
+        Ok(abs) if path.is_relative() => format!("{} (taken as {})", path.display(), shown(&abs)),
+        _ => path.display().to_string(),
+    }
+}
+
 /// Why `asked` is refused: it is outside every one of `roots`, the folders that may be `what`
 /// ("read" or "written"). The message lists those folders, or says that no folder may be `what`
 /// when `roots` is empty.
-fn outside(asked: std::path::Display<'_>, roots: &[PathBuf], what: &str) -> String {
+fn outside(asked: &str, roots: &[PathBuf], what: &str) -> String {
     if roots.is_empty() {
         return format!("automation path rejected: no folder may be {what} (no root for it was given): {asked}");
     }
@@ -465,7 +475,7 @@ pub fn network_refused() -> Option<String> {
 }
 
 /// What a confined command that would reach the network says.
-pub const NETWORK_REFUSED: &str = "automation roots are set: commands don't reach the network (publishing, live sessions, team libraries, plugin directories and link previews are off)";
+pub const NETWORK_REFUSED: &str = "automation roots are set: commands don't reach the network (publishing, live sessions, team libraries, plugin directories, link previews and plugin web requests are off)";
 
 /// The path to use for `access` to `path`: resolved when confined, else as given.
 pub fn allow(path: impl AsRef<Path>, access: Access) -> Result<PathBuf> {
@@ -610,20 +620,32 @@ pub fn load_native_file(path: impl AsRef<Path>, max: u64) -> Result<Option<figcr
 }
 
 /// Stream a `.figcraft` archive with history and branches directly to `path` through a sibling
-/// staging file and atomic rename, enforcing automation write roots (#1313). Returns bytes written.
+/// staging file and atomic rename, enforcing automation write roots (#1313). `before_replace` runs
+/// right before the rename and can still refuse it; what it returns is held until the rename is
+/// done. Returns bytes written.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn save_native_file(
+pub fn save_native_file<Held>(
     path: impl AsRef<Path>,
     doc: &figcraft_doc::Document,
     thumbnail_png: Option<&[u8]>,
     versions: &[figcraft_format::Version],
     branches: &[figcraft_format::Branch],
     extra_stores: &[Arc<dyn figcraft_doc::ImageLoader>],
+    before_replace: impl FnOnce() -> Result<Held>,
 ) -> Result<u64> {
     let path = path.as_ref();
     let dest = allow(path, Access::Write)?;
-    figcraft_format::save_file_with_history(doc, &dest, thumbnail_png, versions, branches, extra_stores)
-        .map_err(|e| EngineError::Other(e.to_string()))
+    let mut refused = None;
+    let check = || {
+        before_replace().map_err(|e| {
+            let format_error = figcraft_format::FormatError::Io(e.to_string());
+            refused = Some(e);
+            format_error
+        })
+    };
+    let written = figcraft_format::save_file_with_history(doc, &dest, thumbnail_png, versions, branches, extra_stores, check);
+    // The refusal keeps its own error, not the format crate's wording of it.
+    refused.map_or_else(|| written.map_err(|e| EngineError::Other(e.to_string())), Err)
 }
 
 /// Write `bytes` to `path` through a uniquely named staging file and one atomic rename (see
@@ -641,6 +663,35 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(target_arch = "wasm32")]
 fn write_atomic(_: &Path, _: &[u8]) -> std::io::Result<()> {
     Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no file system in the browser"))
+}
+
+/// A file's saved generation. Identity distinguishes atomic replacements made within the same
+/// filesystem timestamp tick, even when the encoded files have the same length (#1388).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stamp {
+    pub(crate) len: u64,
+    pub(crate) modified: Option<std::time::SystemTime>,
+    pub(crate) identity: Option<u64>,
+}
+
+/// Read a confined file's size, modification time and native identity without retaining an open
+/// descriptor. Non-files and paths outside the active read roots are refused.
+pub fn stamp(path: impl AsRef<Path>) -> Result<Stamp> {
+    use std::hash::{Hash, Hasher};
+
+    let path = allow(path, Access::Read)?;
+    let metadata = std::fs::metadata(&path).map_err(io(&path))?;
+    if !metadata.is_file() {
+        return Err(EngineError::Other(format!("{} is not a file", path.display())));
+    }
+    // same-file hashes its platform's file identity (device/inode or volume/file index). Drop
+    // the handle here: watching many files must not keep one descriptor open for each of them.
+    let identity = same_file::Handle::from_path(&path).ok().map(|handle| {
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        handle.hash(&mut hash);
+        hash.finish()
+    });
+    Ok(Stamp { len: metadata.len(), modified: metadata.modified().ok(), identity })
 }
 
 /// Create folder `path` and the folders above it that are missing.

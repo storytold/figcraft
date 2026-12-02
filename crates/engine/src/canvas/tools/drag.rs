@@ -75,8 +75,11 @@ impl Session {
             };
             return Ok(());
         }
-        if edits && let Some(b) = crate::board_table::border_at(&doc, &sel, ev.p(), ev.zoom) {
-            return self.table_border_down(b, ev.p());
+        if edits {
+            if let Some(b) = crate::board_table::border_at(&doc, &sel, ev.p(), ev.zoom) {
+                return self.table_border_down(b, ev.p());
+            }
+            self.table_press(&sel, ev.p());
         }
         // A frame's name label picks the frame itself. The background of a top-level frame with
         // layers in it is like the canvas (a press starts a marquee inside it) unless the frame is

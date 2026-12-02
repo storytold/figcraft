@@ -116,9 +116,11 @@ pub struct DocState {
     /// The file on disk as this tab last read or wrote it: a save refuses to replace what another
     /// app (figcraft-cli, say) wrote to it since (#1330).
     pub(crate) on_disk: Option<library::Stamp>,
+    /// A failed external refresh and its next automatic retry (transient, never saved).
+    pub refresh_failure: Option<cmd::file::RefreshFailure>,
     /// Where each page's view was left in this session (its centre and zoom; see
     /// [`Self::open_page`]; not saved).
-    page_views: BTreeMap<NodeId, (f64, f64, f64)>,
+    pub(crate) page_views: BTreeMap<NodeId, (f64, f64, f64)>,
     /// The canvas fits the page's content when it first gets its size. Off when the view was
     /// restored from where the file was left ([`Session::restore_view`]).
     pub fit_when_sized: bool,
@@ -186,6 +188,7 @@ impl DocState {
             last_duplicate: None,
             images_left_in_file: None,
             on_disk: None,
+            refresh_failure: None,
             page_views: BTreeMap::new(),
             fit_when_sized: true,
         };
@@ -198,9 +201,10 @@ impl DocState {
         self
     }
 
-    /// The tab's file now holds what this tab read or wrote.
+    /// The tab's file now holds what this tab read or wrote; any failed refresh is obsolete.
     pub(crate) fn note_on_disk(&mut self) {
         self.on_disk = self.path.as_deref().and_then(|p| library::stat(p).ok());
+        self.refresh_failure = None;
     }
 
     pub fn images_lost_saving_to(&self, path: &str) -> Option<usize> {

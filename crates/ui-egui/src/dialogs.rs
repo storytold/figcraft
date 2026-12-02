@@ -26,7 +26,7 @@ pub(crate) use batch_rename::batch_rename_params;
 pub(crate) use batch_rename::open_batch_rename;
 use color_profile::color_profile_dialog;
 use export::export_dialog;
-pub(crate) use export::file_saved;
+pub(crate) use export::{fig_exported, file_saved};
 pub use menu_input::MenuInput;
 use menu_input::menu_input_dialog;
 pub mod branch_ui;
@@ -258,6 +258,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                 (tr("Rename duplicated layers"), prefs.rename_duplicates, "pref.renameDuplicates"),
                 (tr("Show dimensions on objects"), prefs.show_dimensions, "pref.showDimensions"),
                 (tr("Use number keys for opacity"), prefs.number_keys_opacity, "pref.numberKeysOpacity"),
+                (tr("Redraw layers while dragging"), prefs.live_drag, "pref.liveDrag"),
                 (tr("Scroll wheel zoom"), prefs.scroll_wheel_zoom, "pref.scrollWheelZoom"),
                 (tr("Invert zoom direction"), prefs.invert_zoom, "pref.invertZoom"),
                 (tr("Scroll wheel changes number fields"), prefs.wheel_steps_fields, "pref.wheelStepsFields"),

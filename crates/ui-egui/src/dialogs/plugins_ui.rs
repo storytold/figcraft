@@ -43,8 +43,8 @@ impl PluginsTab {
     }
 }
 
-/// The Manage plugins window's state: its tab, the Browse tab's fields and the plugin waiting for
-/// the user to confirm its install (by id).
+/// The Manage plugins window's state: its tab, the Browse tab's fields, the plugin waiting for the
+/// user to confirm its install (by id) and the imported one that asks for network access.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PluginsWindow {
     pub tab: PluginsTab,
@@ -52,6 +52,9 @@ pub struct PluginsWindow {
     pub server: Option<String>,
     pub query: String,
     pub confirm: Option<String>,
+    /// A manifest picked to import whose network access the user hasn't approved yet (checked, not
+    /// installed).
+    pub import: Option<InstalledPlugin>,
 }
 
 /// Width of the plugin windows' fields.
@@ -157,13 +160,68 @@ fn run(app: &mut FigApp, cmd: &str, params: Value) {
     }
 }
 
-/// Plugins ▸ Development ▸ Import plugin from manifest…: pick a `figcraft-plugin.json`.
+/// Plugins ▸ Development ▸ Import plugin from manifest…: pick a `figcraft-plugin.json`. One that
+/// asks for network access is checked first and waits for the user's approval.
 pub fn import_dialog(app: &mut FigApp) {
-    app.pick_open(tr("Import plugin from manifest"), &["json"], |app, p| {
-        if let Some(v) = app.run("plugin.import", json!({"path": p.to_string_lossy()})) {
-            app.toast(trf("Imported {name}", &[("name", &v["name"].as_str().unwrap_or(tr("the plugin")))]));
+    app.pick_open(tr("Import plugin from manifest"), &["json"], |app, p| picked(app, p.to_string_lossy().into_owned()));
+}
+
+/// The manifest at `path` was picked: import it, or ask first when it reads the web.
+pub(crate) fn picked(app: &mut FigApp, path: String) {
+    let Some(v) = app.run("plugin.import", json!({"path": path, "check": true})) else { return };
+    match serde_json::from_value::<figcraft_engine::plugins::Manifest>(v) {
+        Ok(manifest) if manifest.permissions.network.is_some() => {
+            app.ui.plugins_manage.import = Some(InstalledPlugin { manifest, path: Some(path), source: None });
         }
+        _ => import(app, &path, Value::Bool(false)),
+    }
+}
+
+/// Import the plugin whose manifest is at `path`; `confirm` is the network access the user approved
+/// (the engine refuses a manifest that now asks for other access).
+fn import(app: &mut FigApp, path: &str, confirm: Value) {
+    if let Some(v) = app.run("plugin.import", json!({"path": path, "confirm": confirm})) {
+        app.toast(trf("Imported {name}", &[("name", &v["name"].as_str().unwrap_or(tr("the plugin")))]));
+    }
+}
+
+/// The approval an imported plugin that asks for network access needs: the hosts it may read from
+/// and its other permissions, then Import or Cancel.
+fn import_confirm_window(app: &mut FigApp, ctx: &Context) {
+    let Some(p) = app.ui.plugins_manage.import.clone() else { return };
+    let Some(net) = &p.manifest.permissions.network else { return };
+    let t = Tokens::get(ctx);
+    let (mut open, mut import_it, mut cancel) = (true, false, false);
+    window(tr("Import plugin"), ctx).id(Id::unique("plugin_import_confirm")).open(&mut open).show(ctx, |ui| {
+        ui.set_width(340.0);
+        ui.label(RichText::new(&p.manifest.name).font(semibold(13.0)).color(t.text));
+        widgets::label(ui, &summary(&p), t.text_secondary);
+        ui.add_space(10.0);
+        ui.label(RichText::new(tr("It asks permission to read from the web:")).font(semibold(11.0)).color(t.text));
+        for host in &net.allowed_domains {
+            ui.add(egui::Label::new(RichText::new(format!("•  https://{host}")).font(regular(11.0)).color(t.text)).wrap());
+        }
+        ui.add_space(8.0);
+        widgets::label(
+            ui,
+            &trf(
+                "FigCraft makes each request for it ({methods}), without your cookies or sign-ins, and follows no redirects. What it reads can reach your document. Import only plugins you trust.",
+                &[("methods", &net.methods.join(", "))],
+            ),
+            t.text_secondary,
+        );
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            import_it = widgets::button(ui, tr("Import"), true, true).clicked();
+            cancel = widgets::button(ui, tr("Cancel"), false, true).clicked();
+        });
     });
+    if !open || cancel || import_it {
+        app.ui.plugins_manage.import = None;
+    }
+    if import_it && let Some(path) = &p.path {
+        import(app, path, json!(net));
+    }
 }
 
 /// The installed plugins at the top of the Plugins menu: a plugin with one command is an item, one
@@ -221,6 +279,9 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     }
     if app.ui.plugin_form.is_some() {
         form_window(app, ctx);
+    }
+    if app.ui.plugins_manage.import.is_some() {
+        import_confirm_window(app, ctx);
     }
     show_docked_tab(app);
     if app.session.plugins.panels.iter().any(|p| !is_docked(p)) {
@@ -550,6 +611,11 @@ fn confirm_window(app: &mut FigApp, ctx: &Context, t: &Tokens) {
         if e.api >= 4 {
             asks.push(tr("offer files to save if it asks to (you choose where each one goes)").to_string());
         }
+        // shortcut: the same holds for `permissions.libraries` (API 8, write access only): every
+        // such plugin says it may enable the libraries it comes with.
+        if e.api >= 8 && e.access == "write" {
+            asks.push(tr("enable libraries that come with it in your files, if it asks to").to_string());
+        }
         for a in asks {
             ui.add(egui::Label::new(RichText::new(format!("•  {a}")).font(regular(11.0)).color(t.text)).wrap());
         }
@@ -606,6 +672,12 @@ fn summary(p: &InstalledPlugin) -> String {
     parts.push(access.to_string());
     if m.permissions.save_file {
         parts.push(tr("can save files").to_string());
+    }
+    if !m.permissions.libraries.is_empty() {
+        parts.push(trf("can enable its libraries: {libraries}", &[("libraries", &m.permissions.libraries.join(", "))]));
+    }
+    if let Some(net) = &m.permissions.network {
+        parts.push(trf("reads from the web: {hosts}", &[("hosts", &net.allowed_domains.join(", "))]));
     }
     parts.push(match (&p.source, &p.path) {
         (Some(server), _) => trf("from {server}", &[("server", server)]),

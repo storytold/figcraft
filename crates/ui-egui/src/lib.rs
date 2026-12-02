@@ -23,6 +23,8 @@ pub mod chat;
 pub mod cjk;
 mod combo_menu;
 pub mod control;
+#[cfg(not(target_arch = "wasm32"))]
+mod control_async;
 pub mod dialogs;
 pub mod framework;
 pub mod home;
@@ -30,6 +32,7 @@ pub mod i18n;
 pub mod icons;
 pub mod live;
 pub mod menus;
+pub mod motion;
 mod packed;
 pub mod pending_open;
 pub mod popover;
@@ -64,9 +67,13 @@ mod cjk_ui_size_tests;
 #[cfg(test)]
 mod code_connect_panel_tests;
 #[cfg(test)]
+mod control_async_tests;
+#[cfg(test)]
 mod emoji_font_tests;
 #[cfg(test)]
 mod eraser_bar_tests;
+#[cfg(test)]
+mod ink_bar_pens_tests;
 #[cfg(test)]
 mod scrollbar_tests;
 #[cfg(test)]
@@ -94,6 +101,8 @@ mod canvas_fixes_tests;
 mod canvas_hover_tests;
 #[cfg(test)]
 mod canvas_image_rect_tests;
+#[cfg(test)]
+mod canvas_live_drag_tests;
 #[cfg(test)]
 mod clipboard_fence_tests;
 #[cfg(test)]
@@ -207,6 +216,10 @@ mod layers_rename_tests;
 #[cfg(test)]
 mod layers_wide_names_tests;
 #[cfg(test)]
+mod layout_scroll_click_tests;
+#[cfg(test)]
+mod layout_settings_tests;
+#[cfg(test)]
 mod library_beacon_tests;
 #[cfg(test)]
 mod link_paste_tests;
@@ -249,6 +262,10 @@ mod mirror_tests;
 #[cfg(test)]
 mod missing_fonts_tests;
 #[cfg(test)]
+mod motion_animation_tests;
+#[cfg(test)]
+mod motion_timeline_tests;
+#[cfg(test)]
 mod naming_tests;
 #[cfg(test)]
 mod nav_bar_tests;
@@ -277,6 +294,8 @@ mod pen_mode_tests;
 mod perf_tests;
 #[cfg(test)]
 mod pixel_grid_tests;
+#[cfg(test)]
+mod plugin_import_tests;
 #[cfg(test)]
 mod plugin_panel_tests;
 #[cfg(test)]
@@ -536,6 +555,11 @@ pub struct UiState {
     pub right_tab: RightTab,
     /// The tab of the previous frame, to see the right panel change mode.
     pub last_right_tab: RightTab,
+    /// The Motion timeline under the canvas: open, and its playhead and selection.
+    pub motion_open: bool,
+    pub motion: motion::MotionUi,
+    /// The right panel's width before Motion mode widened it to the inspector.
+    pub motion_right_width: Option<f32>,
     pub left_tab: LeftTab,
     pub pages_open: bool,
     /// Pages panel search: open, and the case-insensitive name filter.
@@ -589,6 +613,8 @@ pub struct UiState {
     pub home_view: home::Home,
     /// How the window's title bar is drawn (the desktop app sets it when it opens the window).
     pub title_bar: TitleBar,
+    /// The window buttons of a [`TitleBar::Custom`] bar: their look and the desktop's order of them.
+    pub captions: craft_window::policy::Captions,
     /// Every icon on one screen, for reviewing the set (control channel `ui.set {iconGallery}`).
     pub icon_gallery: bool,
     /// A message at the bottom of the window and how long it has been showing.
@@ -606,6 +632,8 @@ pub struct UiState {
     /// The window only presents one file, with no editor ([`view_only`]).
     pub view_only: Option<view_only::ViewOnly>,
     pub picker: Option<colorpicker::PickerTarget>,
+    /// The picker target and document/page it belongs to, for safe retargeting across tabs.
+    pub(crate) picker_context: Option<(colorpicker::PickerTarget, u64, NodeId, bool)>,
     /// Crop mode (`image.crop`): the layer and the index of the image fill whose crop handles
     /// show on the canvas until Enter, Escape or a click outside the image.
     pub crop: Option<(NodeId, usize)>,
@@ -678,6 +706,11 @@ pub struct UiState {
     pub style_picker_popover: Option<popover::Popover>,
     /// The Edit property window of a component set's variant property, while it is open.
     pub prop_edit: Option<component_panel::PropEdit>,
+    /// The auto layout section's settings popover (strokes, stacking, baselines), the gap row's
+    /// button that toggles it (its rect as drawn this frame) and the top it opened at.
+    pub layout_settings: Option<layout_panel::Settings>,
+    pub layout_settings_button: Option<egui::Rect>,
+    pub layout_settings_anchor: Option<f32>,
     /// The style picker shows colour styles as a grid of swatches.
     pub style_grid: bool,
     /// Style folders closed in the style picker.
@@ -781,6 +814,9 @@ impl Default for UiState {
             field_selection: None,
             right_tab: RightTab::Design,
             last_right_tab: RightTab::Design,
+            motion_open: false,
+            motion: motion::MotionUi::default(),
+            motion_right_width: None,
             left_tab: LeftTab::File,
             pages_open: true,
             page_search: false,
@@ -813,6 +849,10 @@ impl Default for UiState {
             home: false,
             home_view: home::Home::default(),
             title_bar: TitleBar::Native,
+            captions: craft_window::policy::Captions {
+                family: craft_window::policy::CaptionFamily::Windows,
+                layout: craft_window::Layout::default(),
+            },
             icon_gallery: false,
             toast: None,
             present: None,
@@ -823,6 +863,7 @@ impl Default for UiState {
             preview: None,
             view_only: None,
             picker: None,
+            picker_context: None,
             crop: None,
             picker_popover: None,
             picker_button: None,
@@ -860,6 +901,9 @@ impl Default for UiState {
             style_picker: None,
             style_picker_popover: None,
             prop_edit: None,
+            layout_settings: None,
+            layout_settings_button: None,
+            layout_settings_anchor: None,
             style_grid: false,
             style_folds: BTreeSet::new(),
             text_preview: None,
@@ -934,6 +978,9 @@ pub struct FigApp {
     panels_unsaved: bool,
     /// Control-channel requests waiting for the next frame.
     pub control_queue: Vec<ControlRequest>,
+    /// Off-UI-thread workers for slow control requests (`file.save` and `ui.render`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async_control: control_async::AsyncControl,
     /// The in-app agent's panel: its conversation, the provider settings and the worker thread.
     #[cfg(not(target_arch = "wasm32"))]
     pub chat: chat::Chat,

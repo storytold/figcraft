@@ -214,7 +214,7 @@ figcraft-cli export app.figcraft -o handoff.fig
 ### `convert <in> <out> [--in-place] [--strict]`
 
 By extension. Inputs: `.figcraft`, `.json` (FigCraft or REST API file JSON), `.fig` (best effort), `.sketch` (Sketch 48 or newer, best effort),
-`.penpot` (Penpot 2.x archive, best effort), `.svg` (an editable frame: groups,
+`.xd` (Adobe XD, best effort), `.penpot` (Penpot 2.x archive, best effort), `.svg` (an editable frame: groups,
 shapes, text, gradients, masks and effects; `info` lists what it left out as `note:` lines), `.png/.jpg/.webp/.gif/.tif/.bmp`
 (an image layer), camera raw files (`.rw2`, `.cr2`, `.cr3`, `.nef`, `.arw`, `.raf`, `.orf`, `.dng` and the other
 containers craft-raw reads: an image layer of the picture developed with the camera's as-shot white balance and a

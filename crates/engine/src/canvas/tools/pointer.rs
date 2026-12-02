@@ -328,8 +328,8 @@ impl Session {
         if tool == ToolId::Move && !self.tool.dev_mode && on_handle {
             cursor = Cursor::Grab;
         }
-        if tool == ToolId::Move && !self.tool.dev_mode && crate::board_table::border_at(&doc, &sel, ev.p(), ev.zoom).is_some() {
-            cursor = Cursor::Resize(0.0);
+        if let Some(b) = crate::board_table::border_at(&doc, &sel, ev.p(), ev.zoom).filter(|_| tool == ToolId::Move && !self.tool.dev_mode) {
+            cursor = Cursor::Resize(if b.column { 0.0 } else { 90.0 });
         }
         self.tool.overlay.measure_box = measure_box;
         self.tool.overlay.cursor = cursor;

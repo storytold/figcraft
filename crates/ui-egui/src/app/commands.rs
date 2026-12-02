@@ -27,17 +27,20 @@ impl FigApp {
         // screenshot admitted on the old file cannot accept pixels from the new one.
         self.observe_presentation();
         if let Ok(v) = &r {
-            self.note_snapping(id, v);
+            self.note_toggle(id, v);
         }
         r
     }
 
-    /// Snap to pixel grid turned on or off says which at the bottom, as in Figma: its shortcut
-    /// (Shift+Cmd/Ctrl+') changes nothing on the canvas until the next drag.
-    fn note_snapping(&mut self, id: &str, result: &Value) {
+    /// Snap to pixel grid and Redraw layers while dragging turned on or off say which at the
+    /// bottom, as in Figma for the first: their shortcuts (Shift+Cmd/Ctrl+' and +D) change nothing
+    /// on the canvas until the next drag.
+    fn note_toggle(&mut self, id: &str, result: &Value) {
         let msg = match (id, result.get("on").and_then(Value::as_bool)) {
             ("view.snapPixel", Some(true)) => crate::i18n::tr("Snap to pixel grid on"),
             ("view.snapPixel", Some(false)) => crate::i18n::tr("Snap to pixel grid off"),
+            ("pref.liveDrag", Some(true)) => crate::i18n::tr("Redraw layers while dragging on"),
+            ("pref.liveDrag", Some(false)) => crate::i18n::tr("Redraw layers while dragging off: only the outline moves"),
             _ => return,
         };
         self.toast(msg);
@@ -347,6 +350,10 @@ impl FigApp {
                 self.toast(live::failure_text(&m));
             }
             self.background_done(ctx);
+        }
+        // A pass applies others' batches for a limited time: the rest come next frame.
+        if self.session.live_backlog() {
+            ctx.request_repaint();
         }
         // Files that arrived without a command (joined, recovered) take the kept View toggles too.
         self.session.apply_view_prefs();

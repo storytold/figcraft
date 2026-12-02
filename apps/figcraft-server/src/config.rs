@@ -77,6 +77,10 @@ pub struct Config {
     /// theirs has a join code) and opens them with this access, `"edit"`, `"comment"` or `"view"`.
     /// Empty (the default): no team list. Only for a server just your team reaches.
     pub team_files: String,
+    /// Everyone who reaches the server may publish files without the key, straight to the team
+    /// list (which must give `"edit"`): a workspace the whole team browses and edits. Off by
+    /// default, and refused on a server open to the public.
+    pub team_publish: bool,
     /// Where the browser build is served for this server (`https://figcraft.example.com/app/`): the
     /// team list's browser links point there. Empty: none.
     pub web_url: String,
@@ -112,6 +116,7 @@ impl Default for Config {
             publishes_per_hour: 10,
             messages_per_second: 200,
             team_files: String::new(),
+            team_publish: false,
             web_url: String::new(),
         }
     }
@@ -169,6 +174,7 @@ impl Config {
             publishes_per_hour,
             messages_per_second,
             team_files,
+            team_publish,
             web_url,
         );
         Ok(())
@@ -280,6 +286,9 @@ impl Config {
         self.proxy()?;
         self.team()?;
         self.web()?;
+        if self.team_publish && (self.open_publish || self.team()? != Some(Access::Edit)) {
+            return Err("`team_publish` needs `team_files = \"edit\"` and a server that isn't open to the public (`open_publish`)".into());
+        }
         if !self.idle_days.is_finite() || !(0.0..=3650.0).contains(&self.idle_days) {
             return Err("`idle_days` must be from 0 to 3650".into());
         }
@@ -348,6 +357,7 @@ impl Config {
                 max_bytes_per_ip: mib(self.max_mb_per_ip),
                 // `check` refused anything else before the store is made.
                 team: self.team().ok().flatten(),
+                team_publish: self.team_publish,
                 web: self.web().unwrap_or_default(),
                 abuse: AbuseConfig {
                     open: self.open_publish,

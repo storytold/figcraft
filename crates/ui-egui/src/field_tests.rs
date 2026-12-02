@@ -606,6 +606,7 @@ fn the_save_shortcut_saves_from_a_field_with_what_was_typed() {
         for _ in 0..3 {
             u.frame(vec![]);
         }
+        crate::control_async::finish_saves(&mut u.app);
         assert_eq!(geom(&u, a).0, x, "{shortcut}: what was typed is committed");
         assert!(!crate::a11y::field_focused(&u.ctx), "{shortcut}: the field let go");
         assert!(!u.app.session.ds().unwrap().is_dirty(), "{shortcut}: saved");
@@ -1259,6 +1260,7 @@ fn a_deferred_field_save_keeps_its_document_when_the_next_input_switches_tabs() 
         for _ in 0..3 {
             u.frame(vec![]);
         }
+        crate::control_async::finish_saves(&mut u.app);
         assert_eq!(u.app.session.ds().unwrap().uid, other_uid, "saving A restores the front tab B");
         assert!(u.app.session.ds().unwrap().is_dirty(), "B was not saved");
         assert_eq!(std::fs::read(&other).unwrap(), other_bytes, "B's file was not overwritten");
@@ -1483,6 +1485,7 @@ fn prepared_save_cannot_enter_a_replacement(save_as: bool, discard: bool) {
     for _ in 0..3 {
         u.frame(vec![]);
     }
+    crate::control_async::finish_saves(&mut u.app);
     assert_eq!(u.app.session.ds().unwrap().uid, other_uid);
     assert_eq!(saved_x(if save_as { &copy } else { &other }, b), 88.0, "a later valid save belongs to B");
     if save_as {

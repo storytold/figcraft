@@ -27,11 +27,15 @@ use crate::{EngineError, Result, Session, bad, spec};
 
 /// Why there's no plugin directory here (the browser build, sessions without the network).
 pub const NO_DIRECTORY: &str = "plugin directories on a server need the desktop app, figcraft-cli or the MCP server";
+/// Why a plugin that asks for network access isn't published to or installed from a directory.
+// shortcut: an entry can't carry the hosts (its postcard wire format), so the install confirmation
+// couldn't show them; allow such plugins once the directory protocol negotiates new fields.
+const NO_NETWORK: &str = "it asks for network access, which a plugin directory can't show yet: import it from its manifest instead";
 /// Largest bundle downloaded or published (a server's own cap is at most this).
 pub const MAX_BUNDLE: usize = 32 << 20;
 /// The module's file name in an installed plugin's folder, and the folder its assets go in.
 const MODULE: &str = "module.wasm";
-const ASSETS: &str = "assets";
+pub(crate) const ASSETS: &str = "assets";
 
 /// A directory as it was listed last.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -136,6 +140,9 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
         && (manifest.permissions.commands.is_empty() || manifest.permissions.commands.iter().any(|c| !entry.commands.contains(c)))
     {
         return Err(fail("its manifest asks for commands the directory didn't show"));
+    }
+    if manifest.permissions.network.is_some() {
+        return Err(fail(NO_NETWORK));
     }
     let source = address(&server);
     let path = save(s, &mut manifest, &bundle).map_err(|e| fail(&e))?;
@@ -285,7 +292,9 @@ fn publish(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None) => return Err(bad(cmd, "pass `path` (a plugin folder or its figcraft-plugin.json) or `plugin` (an installed plugin's id)")),
     };
     // Checked here too, for a clear message before anything is sent.
-    bundle.check().map_err(|e| bad(cmd, e))?;
+    if bundle.check().map_err(|e| bad(cmd, e))?.permissions.network.is_some() {
+        return Err(bad(cmd, NO_NETWORK));
+    }
     let bytes = bundle.encode();
     if bytes.len() > MAX_BUNDLE {
         return Err(bad(cmd, format!("the plugin is larger than {} MiB", MAX_BUNDLE >> 20)));

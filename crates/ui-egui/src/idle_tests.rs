@@ -300,7 +300,7 @@ fn control_requests_and_screenshots_wake_an_idle_ui() {
 }
 
 /// A synthetic animated GIF: red, then green, 100 ms each.
-fn animated_gif() -> String {
+pub(crate) fn animated_gif() -> String {
     use base64::Engine as _;
     use image::codecs::gif::{GifEncoder, Repeat};
     let mut out = Vec::new();

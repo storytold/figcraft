@@ -92,10 +92,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
         _ => {}
     }
     let doc = s.doc()?;
-    let mut ids = export_targets(cmd, s, p)?;
-    if ids.is_empty() {
-        ids = doc.get(s.page()?)?.children.clone();
-    }
+    let ids = export_ids(s, p)?;
     let mut setting = export_setting(cmd, ExportSetting::default(), p)?;
     if string(p, "format").is_none()
         && let Some(f) = string(p, "path").and_then(|pp| ExportFormat::from_ext(&ext(&pp)))
@@ -333,6 +330,16 @@ pub fn exportable_layers(doc: &Document, page: NodeId) -> Vec<NodeId> {
 
 /// Named layers (`ids` / `id`), checked like other commands; empty when none are named, so the
 /// caller can fall back to its default instead of silently dropping a bad id.
+/// The layers an export of `p` draws: its `ids`, else the selection, else the page's top-level
+/// layers (`file.export`, and the window's `ui.render`).
+pub fn export_ids(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
+    let ids = export_targets("file.export", s, p)?;
+    if !ids.is_empty() {
+        return Ok(ids);
+    }
+    Ok(s.doc()?.get(s.page()?)?.children.clone())
+}
+
 fn export_targets(cmd: &str, s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     let named = match get(p, "ids") {
         Some(Value::Array(a)) if !a.is_empty() => true,

@@ -132,6 +132,59 @@ pub fn reshaped(from: RouteEnd, to: RouteEnd, routing: Routing, path: Option<&Co
     }
 }
 
+/// A path shaped by hand, carried over to line style `routing` (#2642): the point its bend runs
+/// through (a curve's middle, or halfway along an elbow) stays on the new route. A straight line
+/// keeps the path unused, so the bend comes back with a style that bends. `None` when the bend
+/// can't be carried over (an end isn't finite, or an elbow would take too many runs).
+pub fn restyled(from: RouteEnd, to: RouteEnd, path: &ConnectorPath, routing: Routing) -> Option<ConnectorPath> {
+    let shaped_in = path.routing();
+    if routing == shaped_in || routing == Routing::Straight {
+        return Some(path.clone());
+    }
+    let pts = route_along(from, to, shaped_in, Some(path))?;
+    let bend = if shaped_in == Routing::Curved { curve_middle(&pts)? } else { halfway(&pts)? };
+    if routing == Routing::Curved {
+        return reshaped(from, to, routing, None, 0, bend);
+    }
+    // The unbent elbow with one run moved through the bend, or two (one across and one up or down
+    // reach any point): the one nearest it, then the fewest runs, then the fewest moves.
+    let route = |p: Option<&ConnectorPath>| route_along(from, to, routing, p);
+    let moves = |p: Option<&ConnectorPath>| -> Vec<ConnectorPath> {
+        let runs = route(p).map_or(0, |r| r.len().saturating_sub(1));
+        (0..runs).filter_map(|i| reshaped(from, to, routing, p, i, bend)).collect()
+    };
+    let once = moves(None);
+    let twice: Vec<ConnectorPath> = once.iter().flat_map(|p| moves(Some(p))).collect();
+    // Within half a unit is through it: rounding doesn't buy a path more runs.
+    let miss = |p: &ConnectorPath| route(Some(p)).map_or(f64::INFINITY, |r| distance_to(&r, bend)).max(0.5);
+    let size = |p: &ConnectorPath| if let ConnectorPath::Runs { at, .. } = p { at.len() } else { 0 };
+    once.into_iter().chain(twice).map(|p| (miss(&p), size(&p), p)).min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))).map(|(.., p)| p)
+}
+
+/// The point halfway along the line through `pts`.
+fn halfway(pts: &[Point]) -> Option<Point> {
+    let mut left = pts.windows(2).map(|w| (w[1] - w[0]).hypot()).sum::<f64>() / 2.0;
+    for w in pts.windows(2) {
+        let len = (w[1] - w[0]).hypot();
+        if len >= left && len > 0.0 {
+            return Some(w[0].lerp(w[1], left / len));
+        }
+        left -= len;
+    }
+    pts.first().copied()
+}
+
+/// How far `p` is from the line through `pts`.
+fn distance_to(pts: &[Point], p: Point) -> f64 {
+    pts.windows(2)
+        .map(|w| {
+            let d = w[1] - w[0];
+            let t = ((p - w[0]).dot(d) / d.hypot2().max(1e-12)).clamp(0.0, 1.0);
+            (p - w[0].lerp(w[1], t)).hypot()
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
 /// A path of more runs than this can't be made by hand: [`reshaped`] refuses another, and an
 /// importer leaves a saved one to the router.
 pub const MAX_RUNS: usize = 64;

@@ -226,6 +226,17 @@ fn viewport(page: NodeId, x: f64, y: f64, w: f64, h: f64) -> Presence {
     Presence { viewport: Some((page, x, y, w, h)), ..Presence::default() }
 }
 
+/// A pass that ran out of time with batches left asks for one more; the next pass clears that
+/// even when network events arrive with it (the headless drain would otherwise poll on).
+#[test]
+fn a_backlog_from_a_cut_short_pass_ends_with_the_next_poll() {
+    let (mut s, script) = session();
+    s.live.sliced = true;
+    push(&script, vec![Event::Status(Status::Connecting)]);
+    assert!(s.live_poll());
+    assert!(!s.live_backlog());
+}
+
 #[test]
 fn without_a_link_live_sessions_are_unavailable() {
     let mut s = Session::new();
