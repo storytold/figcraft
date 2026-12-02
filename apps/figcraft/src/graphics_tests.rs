@@ -110,7 +110,6 @@ fn create_new(options: &WgpuConfiguration) -> Option<&WgpuSetupCreateNew> {
 fn every_attempt_compiles_with_fxc_and_leaves_the_indirect_validation_out() {
     for attempt in [normal(Backends::DX12), lower(Backends::METAL)] {
         let mut options = WgpuConfiguration::default();
-        let power = create_new(&options).map(|c| c.power_preference);
         apply(&mut options, attempt);
         let create = create_new(&options).expect("eframe creates the instance");
         assert_eq!(create.instance_descriptor.backends, attempt.backends);
@@ -125,8 +124,8 @@ fn every_attempt_compiles_with_fxc_and_leaves_the_indirect_validation_out() {
             assert!(!create.instance_descriptor.flags.contains(InstanceFlags::VALIDATION_INDIRECT_CALL));
         }
         if std::env::var_os("WGPU_POWER_PREF").is_none() {
-            let want = if attempt.lower { Some(PowerPreference::LowPower) } else { power };
-            assert_eq!(Some(create.power_preference), want);
+            // The high-performance GPU of a laptop with two drew garbage under nouveau (#316).
+            assert_eq!(create.power_preference, PowerPreference::LowPower);
         }
     }
 }
