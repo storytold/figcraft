@@ -246,26 +246,73 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_pen_keeps_wayland_when_the_x_server_rejects_the_client() -> std::io::Result<()> {
-        use x11rb_protocol::protocol::xproto::{Screen, Setup, SetupFailed};
+    const BYTES_PER_X11_WORD: usize = 4;
+
+    /// An X server's setup reply accepting the client, with one screen
+    fn accepted_setup() -> Vec<u8> {
+        use x11rb_protocol::protocol::xproto::{Screen, Setup};
         use x11rb_protocol::x11_utils::Serialize as _;
 
         const REPLY_HEADER_BYTES: usize = 8;
-        const BYTES_PER_X11_WORD: usize = 4;
+        let mut accepted = Setup { status: 1, protocol_major_version: 11, roots: vec![Screen::default()], ..Default::default() };
+        accepted.length = u16::try_from((accepted.serialize().len() - REPLY_HEADER_BYTES) / BYTES_PER_X11_WORD).unwrap_or(u16::MAX);
+        accepted.serialize()
+    }
+
+    #[test]
+    fn a_pen_keeps_wayland_when_the_x_server_rejects_the_client() -> std::io::Result<()> {
+        use x11rb_protocol::protocol::xproto::SetupFailed;
+        use x11rb_protocol::x11_utils::Serialize as _;
+
         let reason = b"Setup denied".to_vec();
         let length = u16::try_from(reason.len() / BYTES_PER_X11_WORD).unwrap_or(u16::MAX);
         let rejected = SetupFailed { protocol_major_version: 11, length, reason, ..Default::default() };
-        let mut accepted = Setup { status: 1, protocol_major_version: 11, roots: vec![Screen::default()], ..Default::default() };
-        accepted.length = u16::try_from((accepted.serialize().len() - REPLY_HEADER_BYTES) / BYTES_PER_X11_WORD).unwrap_or(u16::MAX);
 
         // (reply, screen asked for, opens through XWayland)
-        for (reply, screen, opens) in [(rejected.serialize(), 0, false), (accepted.serialize(), 1, false), (accepted.serialize(), 0, true)] {
+        for (reply, screen, opens) in [(rejected.serialize(), 0, false), (accepted_setup(), 1, false), (accepted_setup(), 0, true)] {
             let (client, mut server) = UnixStream::pair()?;
             server.write_all(&reply)?;
             let (setup, request) = Connect::with_authorization(Vec::new(), Vec::new());
             assert_eq!(exchange_x11_setup(client, setup, &request, screen), opens);
         }
         Ok(())
+    }
+
+    #[test]
+    fn the_probe_reaches_an_x_server_on_the_display_socket() -> std::io::Result<()> {
+        use std::os::linux::net::SocketAddrExt as _;
+        use std::os::unix::net::{SocketAddr, UnixListener};
+
+        // An abstract socket, the first one the probe tries, so the test touches no files.
+        let display = 4000 + u16::try_from(std::process::id() % 1000).unwrap_or(0);
+        let listener = UnixListener::bind_addr(&SocketAddr::from_abstract_name(format!("/tmp/.X11-unix/X{display}"))?)?;
+        let server = std::thread::spawn(move || -> std::io::Result<()> {
+            let (mut client, _) = listener.accept()?;
+            client.write_all(&accepted_setup())?;
+            // Stay open until the probe has read the reply and hung up.
+            std::io::copy(&mut client, &mut std::io::sink()).map(drop)
+        });
+        assert!(x_server_accepts(&format!(":{display}")));
+        server.join().map_err(|_| std::io::Error::other("the fake X server panicked"))??;
+        assert!(!x_server_accepts(&format!(":{}", display + 1000)), "no X server on that display");
+        assert!(!x_server_accepts("remote:0"), "only a local display is probed");
+        Ok(())
+    }
+
+    #[test]
+    fn the_linker_cache_counts_a_library_built_for_this_architecture() {
+        let cache = "3 libs found in cache `/etc/ld.so.cache'
+	libXi.so.6 (libc6,x86-64) => /lib/x86_64-linux-gnu/libXi.so.6
+	libXi.so.6 (libc6,AArch64) => /lib/aarch64-linux-gnu/libXi.so.6
+	libX11.so.6 (libc6) => /usr/lib32/libX11.so.6
+";
+        assert!(ldconfig_has(cache, "libXi.so.6"));
+        assert!(!ldconfig_has(cache, "libXcursor.so.1"), "not installed");
+        if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+            assert!(!ldconfig_has(cache, "libX11.so.6"), "a 32-bit copy can't load into this build");
+        }
+        let dirs = library_dirs(Some("/opt/x11::/opt/more"));
+        assert_eq!(dirs[..2], [PathBuf::from("/opt/x11"), PathBuf::from("/opt/more")], "LD_LIBRARY_PATH comes first, empty entries dropped");
+        assert!(dirs.contains(&PathBuf::from("/usr/lib")));
     }
 }
