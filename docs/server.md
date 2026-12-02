@@ -528,16 +528,19 @@ data directory on your disk, and nobody else can reach it once you stop the tunn
 that forwards a public `https://` address to a local port and passes WebSocket upgrades through
 will do; cloudflared's quick tunnel needs no account, no domain and no open port:
 
+Each step runs in its own terminal; the first two keep running. Put the address the tunnel
+prints, with `wss://` in place of `https://`, where these show `<random-words>`:
+
 ```sh
-# 1. The tunnel. It prints its address: https://<random-words>.trycloudflare.com
+# Terminal 1, the tunnel. It prints its address: https://<random-words>.trycloudflare.com
 cloudflared tunnel --url http://127.0.0.1:47900
 
-# 2. The server, on this machine only (the tunnel reaches it there)
-TUNNEL=wss://<random-words>.trycloudflare.com/
-FIGCRAFT_SERVER_TRUSTED_PROXY=127.0.0.1 figcraft-server --data ~/figcraft-share --public-url $TUNNEL
+# Terminal 2, the server, on this machine only (the tunnel reaches it there)
+FIGCRAFT_SERVER_TRUSTED_PROXY=127.0.0.1 figcraft-server --data ~/figcraft-share \
+  --public-url wss://<random-words>.trycloudflare.com/
 
-# 3. In another terminal: the address to publish to, wss://<random-words>.trycloudflare.com:443/?key=…
-figcraft-server --data ~/figcraft-share --public-url $TUNNEL key
+# Terminal 3: the address to publish to, wss://<random-words>.trycloudflare.com:443/?key=…
+figcraft-server --data ~/figcraft-share --public-url wss://<random-words>.trycloudflare.com/ key
 ```
 
 - **Sharing.** Use the tunnel's address in the app too, never `ws://127.0.0.1:47900/`: links name
