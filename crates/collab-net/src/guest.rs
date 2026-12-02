@@ -11,9 +11,8 @@
 
 use std::io;
 use std::net::TcpStream;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -267,9 +266,9 @@ fn session(
     attempt: &mut u32,
 ) -> Outcome {
     let Conn { reader, mut writer, sock } = c;
-    let sending = Arc::new(AtomicBool::new(false));
+    let upload = Arc::new(Mutex::new(Upload::default()));
     let reader = {
-        let ctx = ReaderCtx { inbox: inbox.clone(), tx: me.clone(), epoch, cfg: cfg.clone(), resume: resume.clone(), sending: sending.clone() };
+        let ctx = ReaderCtx { inbox: inbox.clone(), tx: me.clone(), epoch, cfg: cfg.clone(), resume: resume.clone(), upload: upload.clone() };
         match std::thread::Builder::new().name("live-guest-read".into()).spawn(move || read_loop(reader, &ctx)) {
             Ok(t) => t,
             Err(e) => {
@@ -316,11 +315,18 @@ fn session(
             }
             let now = Instant::now();
             let mut sent = true;
-            sending.store(true, Ordering::Relaxed);
+            upload_lock(&upload).sending = true;
             while sent && let Some(m) = paced.take_due(now) {
                 sent = send(&mut writer, &m);
             }
-            sending.store(false, Ordering::Relaxed);
+            // An upload that held up a ping held up the host's answer too: excuse its silence for
+            // one more idle period, the host may still be taking the change in (#1382).
+            let mut u = upload_lock(&upload);
+            u.sending = false;
+            if now.elapsed() >= cfg.limits.keepalive {
+                u.ended = Some(Instant::now());
+            }
+            drop(u);
             if !sent {
                 break Outcome::Retry("the connection dropped".into());
             }
@@ -376,18 +382,35 @@ struct ReaderCtx {
     epoch: u64,
     cfg: GuestConfig,
     resume: Arc<Resuming>,
-    /// The writer is sending a change: a large one on a slow link keeps it busy for longer than
-    /// the idle timeout, and the host has nothing to say until it is whole (#1382). The write
-    /// timeout still ends a connection that stops taking it.
-    sending: Arc<AtomicBool>,
+    upload: Arc<Mutex<Upload>>,
+}
+
+/// The writer's uploads, which excuse the host's silence: a large change on a slow link keeps the
+/// writer busy for longer than the idle timeout, and the host has nothing to say until it is whole
+/// (#1382). The write timeout still ends a connection that stops taking it.
+#[derive(Default)]
+struct Upload {
+    sending: bool,
+    /// When the last upload long enough to hold up a ping ended.
+    ended: Option<Instant>,
+}
+
+fn upload_lock(u: &Mutex<Upload>) -> std::sync::MutexGuard<'_, Upload> {
+    u.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Upload {
+    /// Whether the host's silence at this moment is excused: an upload is under way or ended less
+    /// than `idle` ago (the host may still be taking it in).
+    fn excuses(&self, idle: Duration) -> bool {
+        self.sending || self.ended.is_some_and(|t| t.elapsed() < idle)
+    }
 }
 
 fn read_loop(mut ws: WebSocket<Duplex>, ctx: &ReaderCtx) {
     let mut seen = Seen::default();
-    let mut grace = false;
     let outcome = loop {
-        // Heard from the host: its next silence counts again.
-        match ws.read().inspect(|_| grace = false) {
+        match ws.read() {
             Ok(Message::Binary(b)) => match message::decode_server(&b, ctx.cfg.limits.max_server_message) {
                 Ok(m) => {
                     let welcomed = || {
@@ -404,13 +427,11 @@ fn read_loop(mut ws: WebSocket<Duplex>, ctx: &ReaderCtx) {
             Ok(Message::Text(_)) => break Outcome::Refused("the host sent a text message".into()),
             Ok(_) => {}
             Err(tungstenite::Error::Capacity(_)) => break too_large(&ctx.cfg.limits),
-            // Quiet while our own upload is under way, and for one idle period after it (the host
-            // takes it in before it answers): keep waiting, the read resumes where it was.
+            // Quiet while our own upload is under way, or just after it: keep waiting, the read
+            // resumes where it was.
             Err(tungstenite::Error::Io(e))
-                if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) && (grace || ctx.sending.load(Ordering::Relaxed)) =>
-            {
-                grace = ctx.sending.load(Ordering::Relaxed);
-            }
+                if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+                    && upload_lock(&ctx.upload).excuses(ctx.cfg.limits.idle_timeout) => {}
             Err(e) => break Outcome::Retry(e.to_string()),
         }
     };
