@@ -3,7 +3,8 @@
 //! disconnects whoever joined with it at once); otherwise they change the directory themselves.
 
 use std::fmt::Write as _;
-use std::net::{IpAddr, SocketAddr};
+use std::io::{Read as _, Write as _};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -26,6 +27,7 @@ Usage:
   figcraft-server [serve] [--listen ADDR] [--data DIR] [--public-url URL] [--config FILE]
   figcraft-server key [--rotate]                 the address to publish to, with the server key
   figcraft-server check                          check the settings (after editing the --config file)
+  figcraft-server healthcheck                    exit 0 if the server on the listen address answers /healthz
   figcraft-server files [list] [--sort size|age|idle]  the files kept (biggest, oldest or longest unopened first)
   figcraft-server files remove FILE              remove a file and its links for good
   figcraft-server links list FILE                a file's share links
@@ -84,6 +86,7 @@ pub enum Command {
     RemovePlugin { id: String, version: Option<String> },
     Reports,
     Check,
+    Healthcheck,
     Block { ip: String },
     Unblock { ip: String },
     Blocked,
@@ -163,6 +166,7 @@ pub fn parse_env(args: &[String], var: impl Fn(&str) -> Option<String>) -> Resul
         ["plugins", "remove", id] => Command::RemovePlugin { id: id.to_string(), version },
         ["reports"] => Command::Reports,
         ["check"] => Command::Check,
+        ["healthcheck"] => Command::Healthcheck,
         ["block-ip", ip] => Command::Block { ip: ip.to_string() },
         ["unblock-ip", ip] => Command::Unblock { ip: ip.to_string() },
         ["blocked"] => Command::Blocked,
@@ -220,6 +224,7 @@ pub fn run(cli: &Cli) -> Result<String, String> {
         Command::Check => {
             Ok(format!("The settings are fine{}.\n", if cfg.open_publish { ": open to the public (anyone may publish without the key)" } else { "" }))
         }
+        Command::Healthcheck => healthcheck(cfg),
         Command::Reports => match admin(cfg, Admin::Reports)? {
             AdminReply::Reports(reports) => Ok(reports_table(&reports)),
             other => unexpected(other),
@@ -334,6 +339,19 @@ fn admin(cfg: &Config, req: Admin) -> Result<AdminReply, String> {
             replies.into_iter().next().ok_or_else(|| "the server didn't answer".to_string())
         }
     }
+}
+
+/// Ask the server on `listen` for `/healthz`: a container's health check, as the image has no curl.
+fn healthcheck(cfg: &Config) -> Result<String, String> {
+    let addr = reachable(cfg.addr()?);
+    let fail = |e: std::io::Error| format!("no answer from {addr}: {e}");
+    let wait = Duration::from_secs(5);
+    let mut s = TcpStream::connect_timeout(&addr, wait).map_err(fail)?;
+    s.set_read_timeout(Some(wait)).map_err(fail)?;
+    s.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").map_err(fail)?;
+    let mut reply = Vec::new();
+    s.take(64).read_to_end(&mut reply).map_err(fail)?;
+    if reply.starts_with(b"HTTP/1.1 200") { Ok("ok\n".into()) } else { Err(format!("{addr} isn't a healthy figcraft-server")) }
 }
 
 /// The address to publish to, with the key.
