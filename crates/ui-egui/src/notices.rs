@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use egui::{Rect, Sense, Ui, Vec2, pos2, vec2};
 use serde_json::{Value, json};
 
-use crate::a11y::Tip;
+use crate::a11y;
 use crate::i18n::{tr, trf};
 use crate::icons::{self, Icon};
 use crate::popover::{Hold, Open, Popover};
@@ -81,7 +81,7 @@ pub fn bell(app: &mut FigApp, ui: &mut Ui, t: &Tokens, center: egui::Pos2, size:
     let r = Rect::from_center_size(center, Vec2::splat(size));
     let unread = app.ui.notices.unread();
     let tip = if unread == 0 { tr("Notifications").to_owned() } else { trf("Notifications, {n} unread", &[("n", &unread)]) };
-    let resp = ui.interact(r, ui.scope_id().with("notices"), Sense::click()).tip(&tip);
+    let resp = ui.interact(r, ui.scope_id().with("notices"), Sense::click()).on_hover_text(tip.as_str());
     if resp.hovered() || app.ui.notices.is_open() {
         ui.painter().rect_filled(r, egui::CornerRadius::same(5), t.hover);
     }
@@ -94,6 +94,7 @@ pub fn bell(app: &mut FigApp, ui: &mut Ui, t: &Tokens, center: egui::Pos2, size:
         let open = !app.ui.notices.is_open();
         app.ui.notices.set_open(open);
     }
+    a11y::menu_button(&resp, &tip, app.ui.notices.is_open());
     list(app, ui.ctx(), t, r);
     r
 }

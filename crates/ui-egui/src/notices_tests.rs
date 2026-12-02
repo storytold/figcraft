@@ -5,6 +5,7 @@
 use std::sync::{Arc, Mutex};
 
 use egui::Pos2;
+use egui::accesskit::HasPopup;
 use figcraft_engine::Session;
 use serde_json::json;
 
@@ -33,9 +34,12 @@ fn the_bell_lists_missed_messages_copies_one_and_clears_them() {
     u.app.toast("Second thing");
     u.frame(vec![]);
 
+    let expanded = |u: &mut Ui| named(u, "Notifications, 2 unread").first().map(|n| (n.has_popup(), n.is_expanded()));
+    assert_eq!(expanded(&mut u), Some((Some(HasPopup::Menu), Some(false))), "the bell opens a popup, closed for now");
     let bell = at(&mut u, "Notifications, 2 unread");
     click(&mut u, bell);
     assert!(u.app.ui.notices.is_open());
+    assert_eq!(expanded(&mut u), Some((Some(HasPopup::Menu), Some(true))), "and says when its list is open");
 
     let clipboard = Arc::new(Mutex::new(None));
     u.app.services = Box::new(Clipboard(clipboard.clone()));
