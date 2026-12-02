@@ -27,4 +27,10 @@ fn image_data_returns_the_original_bytes_by_layer_and_by_key() {
     let rect = s.execute("node.create", &json!({"type": "rectangle", "width": 10, "height": 10})).unwrap();
     assert!(s.execute("image.data", &json!({"ids": [rect["id"]]})).is_err(), "no image paint");
     assert!(s.execute("image.data", &json!({"image": "nope"})).is_err(), "unknown key");
+
+    // A text shows its characters' fills, not the layer's.
+    let text = s.execute("text.create", &json!({"text": "Hi", "x": 0, "y": 0})).unwrap();
+    s.execute("fill.set", &json!({"ids": [text["id"]], "color": "#FF0000"})).unwrap();
+    s.execute("text.style", &json!({"id": text["id"], "start": 0, "end": 2, "textFills": [{"type": "image", "image": placed["image"]}]})).unwrap();
+    assert_eq!(s.execute("image.data", &json!({"ids": [text["id"]]})).unwrap(), by_layer, "the characters' image fill");
 }

@@ -331,8 +331,8 @@ does, but there is no folder to keep a plugin in, so it lasts as long as the pag
 A plugin can't read files, but it can read the images the document holds: `image.data {image}` (the
 key a paint's `image` names in `node.get`) or `image.data {ids: [id], target?, index?}` (a layer's
 top image paint, or the one at `index`) returns `{image, format, width, height, bytes, data}`, where
-`data` is base64 of the original file, never re-encoded. It needs only read access. A result over 16
-MB (an image of about 12 MB) is refused like any other. `image.replace` with `data` puts an image
+`data` is base64 of the original file, never re-encoded. It needs only read access. An image over
+about 12 MB (16 MB once encoded, the largest reply) is refused before it is read. `image.replace` with `data` puts an image
 back, keeping the paint's fill mode, crop and adjustments.
 
 ## What a plugin can't do

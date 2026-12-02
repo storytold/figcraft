@@ -212,15 +212,23 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"image": image, "width": width, "height": height, "changed": changed}))
 }
 
-fn data(s: &mut Session, p: &Value) -> Result<Value> {
+/// The image `image.data` reads for `p`: its key and file (not yet encoded, so a caller with a
+/// reply limit can refuse it first).
+pub(crate) fn data_file<'a>(s: &'a Session, p: &Value) -> Result<(String, crate::asset_handoff::HandedImage<'a>)> {
     let cmd = "image.data";
     let key = match string(p, "image") {
         Some(key) => key,
         None => {
             let [id] = req_targets(cmd, s, p)?[..] else { return Err(bad(cmd, "pass `image`, or one layer")) };
-            let stroke = strokes(cmd, p)?;
             let n = s.doc()?.get(id)?;
-            let list = if stroke { &n.strokes } else { &n.fills };
+            // A text's fills are its characters' when they all share one list (the Fill section's rows).
+            let fills;
+            let list = if strokes(cmd, p)? {
+                &n.strokes
+            } else {
+                fills = crate::cmd::lists::character_fills(n).ok_or_else(|| bad(cmd, "the characters have different fills"))?;
+                &fills
+            };
             let at = match get(p, "index") {
                 None | Some(Value::Null) => list.iter().rposition(|x| matches!(x.kind, PaintKind::Image(_))),
                 Some(_) => Some(req_index(cmd, p, "index")?),
@@ -232,6 +240,11 @@ fn data(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let file = crate::asset_handoff::image_file(s.doc()?, &key).map_err(|why| bad(cmd, why))?;
+    Ok((key, file))
+}
+
+fn data(s: &mut Session, p: &Value) -> Result<Value> {
+    let (key, file) = data_file(s, p)?;
     use base64::Engine as _;
     let data = base64::engine::general_purpose::STANDARD.encode(file.bytes.as_slice());
     Ok(json!({"image": key, "format": file.ext, "width": file.data.width, "height": file.data.height, "bytes": file.bytes.len(), "data": data}))

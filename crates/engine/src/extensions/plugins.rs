@@ -300,6 +300,14 @@ impl figcraft_plugin::Host for EngineHost<'_> {
         if let Some(why) = refusal(self.manifest, command, &params) {
             return Err(why);
         }
+        // An image (up to 256 MB) whose base64 couldn't fit in a reply is refused before encoding it.
+        if command == "image.data" {
+            let (_, file) = crate::cmd::image::data_file(self.s, &params).map_err(|e| e.to_string())?;
+            let max = Limits::default().max_message;
+            if file.bytes.len().div_ceil(3) * 4 > max {
+                return Err(format!("the image is {} bytes, too large for a reply of at most {max} bytes once encoded", file.bytes.len()));
+            }
+        }
         let (params, own) = if command == "library.add" { shipped_library(self.s, self.manifest, &params)? } else { (params, false) };
         let read_only = self.manifest.permissions.access == Access::Read;
         let ui_before = self.s.ui_requests.len();
@@ -890,5 +898,25 @@ mod tests {
         let text = format!("{}{{\"pluginData\":{{\"{}x\":1}}}}{}", "{\"a\":".repeat(depth), crate::widgets::DATA_PREFIX, "}".repeat(depth));
         let v: Value = serde_json::from_str(&text).unwrap();
         assert!(writes_widget_data(&v, 0));
+    }
+
+    #[test]
+    fn an_image_too_large_for_a_reply_is_refused_before_it_is_encoded() {
+        use figcraft_plugin::Host as _;
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let png = |len: usize| {
+            let mut b = b"\x89PNG\r\n\x1a\n".to_vec();
+            b.resize(len, 0);
+            figcraft_doc::ImageData::new(Arc::new(b), 1, 1)
+        };
+        let max = Limits::default().max_message;
+        let images = &mut s.doc_mut().unwrap().images;
+        images.insert("small".into(), png(64));
+        images.insert("big".into(), png(max / 4 * 3 + 3));
+        let m = Manifest::parse(r#"{"id":"x.y","name":"X","main":"plugin.wasm"}"#).unwrap();
+        let mut host = EngineHost { s: &mut s, manifest: &m, saves: 0, requests: 0 };
+        assert!(host.call("image.data", r#"{"image":"small"}"#).is_ok());
+        assert!(host.call("image.data", r#"{"image":"big"}"#).is_err_and(|why| why.contains("too large")));
     }
 }
