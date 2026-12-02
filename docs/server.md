@@ -559,8 +559,8 @@ figcraft-server --data ~/figcraft-share --public-url $TUNNEL key
   comes back.
 - **Privacy.** The file is never stored anywhere but your disk, but it is not end-to-end
   encrypted: the tunnel's operator ends TLS on its network, so the file, every edit and the server
-  key pass through it readable. Keep the key to yourself, and don't turn on `open_publish` here: anyone with
-  the address could then put files on your disk.
+  key pass through it readable. Keep the key to yourself, and don't turn on `open_publish` here:
+  anyone with the address could then put files on your disk.
 
 ## Running a public server
 
