@@ -560,7 +560,13 @@ fn shape_text(text: &TextData) -> ShapedText {
         let Some(Some(primary)) = faces.get(st_idx) else { continue };
         let size = sanitize_size(style.font_size);
         let spacing = style.letter_spacing.resolve(size);
-        let span_fallbacks = style_fallbacks.get(st_idx).unwrap_or(&fallbacks);
+        let mut span_fallbacks = std::borrow::Cow::Borrowed(style_fallbacks.get(st_idx).unwrap_or(&fallbacks).as_slice());
+        if let Some(i) = ideograph_face(chars.get(*start..*end).unwrap_or(&[]), primary, &span_fallbacks, |f, c| f.has_char(c))
+            && i > 0
+        {
+            span_fallbacks.to_mut()[..=i].rotate_right(1);
+        }
+        let span_fallbacks = span_fallbacks.as_ref();
         // The face for the grapheme cluster starting at `i` (clipped to the span).
         let face_at = |i: usize| {
             let to = (i + 1..*end).find(|&j| cluster_start.get(j).copied().unwrap_or(true)).unwrap_or(*end);
@@ -647,6 +653,26 @@ pub(crate) fn pick_cluster_face<'a, F>(
     // No face has the whole cluster: the letter's own face, as for a lone letter.
     let own = || if has(primary, c) { Some(primary) } else { fallbacks.iter().find(|f| has(f, c)) };
     fallbacks.iter().find(|f| covers(f)).or_else(own).unwrap_or(primary)
+}
+
+/// Of `fallbacks`, the one to try first for a span's `chars`: the face with the most of the CJK
+/// ideographs its own face lacks, the earliest of those as good (#1223). Tried one by one, the
+/// first fallback with each ideograph mixed fonts within a word: a Japanese face has 灯 and 置
+/// but not the simplified 组 and 设, which then came from a Chinese face of another design.
+/// `None` when the own face has them all.
+pub(crate) fn ideograph_face<F>(chars: &[char], primary: &F, fallbacks: &[F], has: impl Fn(&F, char) -> bool) -> Option<usize> {
+    let lacking: Vec<char> = chars.iter().copied().filter(|&c| is_ideograph(c) && !has(primary, c)).collect();
+    if lacking.is_empty() {
+        return None;
+    }
+    let count = |f: &F| lacking.iter().filter(|&&c| has(f, c)).count();
+    let (i, n) = fallbacks.iter().map(count).enumerate().min_by_key(|&(i, n)| (std::cmp::Reverse(n), i))?;
+    (n > 0).then_some(i)
+}
+
+/// A Han ideograph (the CJK Unified Ideographs and compatibility blocks).
+fn is_ideograph(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{3FFFF}')
 }
 
 fn line_break_after(items: &[Item], end: usize) -> bool {

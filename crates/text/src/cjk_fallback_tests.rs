@@ -1,0 +1,39 @@
+//! Chinese text in a font without ideographs (#1223): a span's ideographs come from one fallback
+//! face, not each from the first fallback that has it. Checked with stand-in faces, so it runs on
+//! any machine whatever fonts it has.
+
+use crate::layout::ideograph_face;
+
+fn has(f: &&str, c: char) -> bool {
+    f.contains(c)
+}
+
+fn chars(s: &str) -> Vec<char> {
+    s.chars().collect()
+}
+
+#[test]
+fn a_spans_ideographs_take_the_fallback_that_has_them_all() {
+    let latin = "0123456789 ";
+    // A Japanese face (first, as on macOS) has 灯 and 置 but not the simplified 组 and 设.
+    let fallbacks = ["灯置", "灯组设置"];
+    assert_eq!(ideograph_face(&chars("灯组 1"), &latin, &fallbacks, has), Some(1));
+    assert_eq!(ideograph_face(&chars("设置"), &latin, &fallbacks, has), Some(1));
+    // As good: the earlier one keeps its place.
+    assert_eq!(ideograph_face(&chars("灯置"), &latin, &fallbacks, has), Some(0));
+}
+
+#[test]
+fn without_a_face_for_them_all_the_one_with_most_comes_first() {
+    let fallbacks = ["灯", "组设", "灯"];
+    assert_eq!(ideograph_face(&chars("灯组设"), &"", &fallbacks, has), Some(1));
+}
+
+#[test]
+fn text_its_own_face_draws_keeps_the_fallback_order() {
+    let fallbacks = ["灯置", "灯组设置"];
+    // The own face has the ideographs, or there are none, or no fallback has any.
+    assert_eq!(ideograph_face(&chars("灯组"), &"灯组", &fallbacks, has), None);
+    assert_eq!(ideograph_face(&chars("Settings ⌖"), &"", &fallbacks, has), None);
+    assert_eq!(ideograph_face(&chars("灯组"), &"", &["ABC"], has), None);
+}
