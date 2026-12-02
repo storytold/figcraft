@@ -196,6 +196,7 @@ impl eframe::App for App {
         // With the app out of reach (busy), its recovery copies stay for the next start.
         let copies = recovery::lock(&self.recovery).take();
         with_app(|fig| {
+            fig.finish_printing();
             services::shutdown(fig, services::config_dir().as_deref(), copies);
             // An update that waits for the app to close installs now: the app lives in a
             // thread-local, and the process can end without dropping it.
@@ -329,6 +330,10 @@ fn open_startup_files(app: &mut FigApp, files: &[String]) {
 /// Start the desktop editor with native services, confined file watching and the optional
 /// control channel; all document refreshes continue through the engine command interface.
 fn main() -> eframe::Result {
+    #[cfg(windows)]
+    if let Some(code) = craft_print::spool::isolated::helper_main() {
+        std::process::exit(code);
+    }
     // The launch profile comes before the logger, the update helper, fonts and saved state.
     let Some(arguments) = prepare_launch() else { return Ok(()) };
     let nightly = launch_profile::current().is_nightly();

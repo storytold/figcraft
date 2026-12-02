@@ -493,6 +493,10 @@ pub(crate) fn remembering(last: Arc<Mutex<Option<PathBuf>>>, pick: DialogFuture,
 }
 
 impl Services for Desktop {
+    fn print_spool(&self) -> Option<craft_print::spool::Spool> {
+        Some(craft_print::spool::Spool::new(std::sync::Arc::new(craft_host::ThreadJobs)))
+    }
+
     fn agent_config_path(&self) -> Option<std::path::PathBuf> {
         crate::services::config_dir().map(|d| d.join("agents.json"))
     }
