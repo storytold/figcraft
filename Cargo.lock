@@ -2852,6 +2852,7 @@ dependencies = [
  "winit",
  "winresource",
  "winsafe",
+ "xcursor",
  "zbus",
 ]
 

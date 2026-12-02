@@ -29,6 +29,7 @@ mod args;
 mod build_channel;
 mod build_flavor;
 mod control_server;
+mod cursor_theme;
 mod file_watch;
 mod gamepad;
 mod graphics;
