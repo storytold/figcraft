@@ -5,8 +5,7 @@ pub const MAX_CLIPBOARD_PNG_BYTES: usize = 256 * 1024 * 1024;
 
 /// Platform services the app crate provides (file dialogs, clipboard, URLs).
 pub trait Services {
-    /// The desktop platform queue. Its workers are supplied by the desktop host.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// The platform print service. Browser hosts hand the PDF to their print dialog.
     fn print_spool(&self) -> Option<craft_print::spool::Spool> {
         None
     }

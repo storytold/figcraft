@@ -13,6 +13,8 @@ workspace = true
 # one craft-libs revision every craft-libs dependency uses (see the root Cargo.toml).
 craft-ui = { workspace = true }
 craft-host = { workspace = true }
+figcraft-pdf = { workspace = true }
+craft-print = { workspace = true, features = ["ui"] }
 craft-i18n = { workspace = true }
 craft-keymap = { workspace = true }
 craft-theme = { workspace = true }
@@ -51,9 +53,7 @@ wat = { workspace = true }
 egui = { workspace = true, features = ["default_fonts", "monochrome_emoji_fonts"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-craft-print = { workspace = true, features = ["ui"] }
 craft-update = { workspace = true }
-figcraft-pdf = { workspace = true }
 # The in-app agent: HTTP providers and a worker thread, so desktop only (the browser build shows
 # the panel's setup card through the stub in `panels/layers.rs`).
 figcraft-agent = { workspace = true }

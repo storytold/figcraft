@@ -303,6 +303,10 @@ struct WebServices {
 }
 
 impl Services for WebServices {
+    fn print_spool(&self) -> Option<craft_print::spool::Spool> {
+        Some(craft_print::spool::Spool::new(std::sync::Arc::new(craft_host::InlineJobs)))
+    }
+
     /// An `<input type="file">` taking `exts`, clicked; its file is read once picked.
     fn pick_open_contents(&mut self, _title: &str, exts: &[&str]) -> Option<ContentsFuture> {
         let accept = exts.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join(",");

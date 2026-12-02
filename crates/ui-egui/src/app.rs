@@ -29,7 +29,6 @@ impl FigApp {
         let (left_width, right_width) = (within(left_width, LEFT_PANEL), within(right_width, RIGHT_PANEL));
         let pages_height = session.prefs.pages_height;
         Self {
-            #[cfg(not(target_arch = "wasm32"))]
             printing: services.print_spool().map(crate::print_ui::PrintUi::new),
             ui: UiState { left_width, right_width, pages_height, ..UiState::default() },
             session,

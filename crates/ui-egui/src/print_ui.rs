@@ -73,12 +73,19 @@ impl PrintUi {
         self.paper().map(|paper| Fit { paper: paper.points, orientation: self.orientation, scale: self.scale, margin: MARGIN })
     }
 
+    fn ready(&self) -> bool {
+        if self.spool.chooses_printer() { self.state.ready() } else { !self.state.busy() }
+    }
+
     fn job(&self, title: &str) -> Option<Job> {
         let settings = &self.state.settings;
-        let Destination::Printer(printer) = &settings.destination else { return None };
-        if !self.state.ready() {
+        if !self.ready() {
             return None;
         }
+        if !self.spool.chooses_printer() {
+            return Some(Job { title: title.to_owned(), grayscale: settings.grayscale, grey_pages: settings.grayscale, ..Default::default() });
+        }
+        let Destination::Printer(printer) = &settings.destination else { return None };
         let paper = self.paper().filter(|_| self.paper_chosen);
         Some(Job {
             printer: Some(printer.clone()),
@@ -133,7 +140,9 @@ pub(crate) fn request(app: &mut FigApp) {
     }
     printing.draft = Some(Draft { document: document.uid, page: document.page, viewport, previous_focus: None });
     printing.error = None;
-    printing.state.refresh(&printing.discover);
+    if printing.spool.chooses_printer() {
+        printing.state.refresh(&printing.discover);
+    }
 }
 
 pub(crate) fn is_open(app: &FigApp, ctx: &Context) -> bool {
@@ -144,7 +153,7 @@ pub(crate) fn show(app: &mut FigApp, ctx: &Context) {
     let Some(printing) = &mut app.printing else { return };
     let was_busy = printing.state.busy();
     printing.state.poll(ctx);
-    let message = printing.state.message.as_ref().map(feedback);
+    let message = printing.state.message.as_ref().map(|message| feedback(message, printing.spool.chooses_printer()));
     if printing.draft.is_none() {
         if was_busy
             && !printing.state.busy()
@@ -177,7 +186,11 @@ pub(crate) fn show(app: &mut FigApp, ctx: &Context) {
         ui.set_width((ui.ctx().content_rect().width() - 32.0).clamp(0.0, 440.0));
         ui.heading(tr("Print"));
         ui.add_enabled_ui(!printing.state.busy(), |ui| layout(ui, printing, all.len(), selected.len()));
-        printing.state.run(ui, &printing.discover);
+        if printing.spool.chooses_printer() {
+            printing.state.run(ui, &printing.discover);
+        } else {
+            ui.add_enabled_ui(!printing.state.busy(), |ui| ui.checkbox(&mut printing.state.settings.grayscale, tr("Grayscale")));
+        }
         if let Some(error) = &printing.error {
             ui.label(trf("Could not prepare printing: {error}", &[("error", error)]));
         } else if let Some(message) = &message {
@@ -192,7 +205,7 @@ pub(crate) fn show(app: &mut FigApp, ctx: &Context) {
                 }
                 close.request_focus();
             }
-            let send = ui.add_enabled(!frames.is_empty() && printing.state.ready(), egui::Button::new(tr("Print")));
+            let send = ui.add_enabled(!frames.is_empty() && printing.ready(), egui::Button::new(tr("Print")));
             (close.clicked(), send.clicked())
         })
         .inner
@@ -286,12 +299,13 @@ fn choice_row<T: Copy + PartialEq>(ui: &mut Ui, id: &str, label: &str, value: &m
     ui.end_row();
 }
 
-fn feedback(feedback: &Feedback) -> String {
+fn feedback(feedback: &Feedback, native_queue: bool) -> String {
     match feedback {
         Feedback::FindingPrinters => tr("Finding printers…").to_owned(),
         Feedback::NoPrinters => tr("No printers were found.").to_owned(),
         Feedback::DiscoveryFailed => tr("Printer discovery stopped.").to_owned(),
         Feedback::Submitting => tr("Submitting print job…").to_owned(),
+        Feedback::Submitted(_) if !native_queue => tr("The PDF is ready to print.").to_owned(),
         Feedback::Submitted(_) => tr("Print job submitted.").to_owned(),
         Feedback::Failed(error) => trf("Print failed: {error}", &[("error", error)]),
         Feedback::WorkerStopped => tr("The print worker stopped.").to_owned(),
@@ -321,6 +335,67 @@ mod tests {
             self.0.lock().unwrap().push((pdf, job));
             Pending { cancel: Box::new(|| false), run: Box::new(|| Ok("test job".into())), waits_after_cancel: false }
         }
+    }
+
+    #[derive(Default)]
+    struct Browser {
+        attempts: std::sync::atomic::AtomicUsize,
+        accepted: Mutex<Vec<(Vec<u8>, Job)>>,
+    }
+
+    impl SpoolBackend for Browser {
+        fn chooses_printer(&self) -> bool {
+            false
+        }
+
+        fn printers(&self) -> Option<Vec<craft_print::Printer>> {
+            panic!("browser printing must never enumerate system printers")
+        }
+
+        fn prepare(&self, pdf: Vec<u8>, job: Job) -> Pending {
+            let refused = self.attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            if !refused {
+                self.accepted.lock().unwrap().push((pdf, job));
+            }
+            Pending {
+                cancel: Box::new(|| false),
+                run: Box::new(move || if refused { Err(craft_print::Error::Spool("popup blocked".into())) } else { Ok(String::new()) }),
+                waits_after_cancel: false,
+            }
+        }
+    }
+
+    #[test]
+    fn browser_print_retries_the_selected_frame_without_a_native_queue() {
+        let browser = Arc::new(Browser::default());
+        let (mut h, _) = Harness::new();
+        h.app.printing = Some(PrintUi::new(Spool::with_backend(Arc::new(craft_host::InlineJobs), browser.clone())));
+        for x in [0, 300] {
+            h.app.session.execute("frame.create", &json!({"x": x, "y": 0, "width": 200, "height": 120})).unwrap();
+        }
+        let selected = h.app.session.selection();
+        crate::menus::invoke(&mut h.app, "file.print");
+        let shapes = h.frames(3);
+        h.click(text_center(&shapes, "The selected frames (1)"));
+        let shapes = h.frames(2);
+        h.click(text_center(&shapes, "Grayscale"));
+        let click_print = |h: &mut Harness| {
+            let shapes = h.frames(2);
+            let (_, pos, size) = texts(&shapes).into_iter().rfind(|(text, _, _)| text == "Print").expect("Print button");
+            h.click(pos + size / 2.0);
+            h.frames(2);
+        };
+        click_print(&mut h);
+        assert!(is_open(&h.app, &h.ctx));
+        assert!(matches!(h.app.printing.as_ref().unwrap().state.message.as_ref(), Some(Feedback::Failed(error)) if error.contains("popup blocked")));
+        assert!(browser.accepted.lock().unwrap().is_empty());
+        click_print(&mut h);
+        let jobs = browser.accepted.lock().unwrap();
+        let [(pdf, job)] = jobs.as_slice() else { panic!("expected exactly one accepted browser PDF") };
+        assert_eq!(String::from_utf8_lossy(pdf).matches("/MediaBox[").count(), 1);
+        assert!(job.printer.is_none());
+        assert!(job.grayscale && job.grey_pages);
+        assert_eq!(h.app.session.selection(), selected);
     }
 
     #[test]

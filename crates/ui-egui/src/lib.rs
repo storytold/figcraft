@@ -37,7 +37,6 @@ mod packed;
 pub mod pending_open;
 pub mod popover;
 pub mod present;
-#[cfg(not(target_arch = "wasm32"))]
 mod print_ui;
 pub mod shortcuts;
 pub mod tabs;
@@ -961,7 +960,6 @@ pub(crate) struct PendingAck {
 
 /// The whole FigCraft UI.
 pub struct FigApp {
-    #[cfg(not(target_arch = "wasm32"))]
     printing: Option<print_ui::PrintUi>,
     pub session: Session,
     pub ui: UiState,
