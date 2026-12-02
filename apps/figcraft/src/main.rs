@@ -12,6 +12,8 @@
 //! app's own folders (settings, recovery copies, installed plugins) and opening the files given on
 //! the command line are not. A root that isn't an existing folder stops the app at startup, and so
 //! does any flag the app doesn't know (a mistyped root flag must not start the app unconfined).
+//! Confined, the app reaches no network, except that `--automation-allow-server <url>`
+//! (repeatable) lets live sessions join, publish to and share on a server within that address.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -372,17 +374,13 @@ fn main() -> eframe::Result {
     let args = args::parse(&args);
     if let Some(flag) = args.unknown.first() {
         eprintln!(
-            "FigCraft: unknown option {flag}\nUsage: figcraft [--control PORT] [--automation-read-root DIR]... [--automation-write-root DIR]... [FILE | figcraft://join?...]..."
+            "FigCraft: unknown option {flag}\nUsage: figcraft [--control PORT] [--automation-read-root DIR]... [--automation-write-root DIR]... [--automation-allow-server URL]... [FILE | figcraft://join?...]..."
         );
         std::process::exit(2);
     }
-    let roots = match (
-        args.read_roots.is_empty() && args.write_roots.is_empty(),
-        figcraft_engine::file_access::Roots::new(&args.read_roots, &args.write_roots),
-    ) {
-        (true, _) => None,
-        (false, Ok(r)) => Some(Arc::new(r)),
-        (false, Err(e)) => {
+    let roots = match args.roots() {
+        Ok(r) => r.map(Arc::new),
+        Err(e) => {
             eprintln!("FigCraft: {e}");
             std::process::exit(2);
         }

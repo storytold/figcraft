@@ -123,7 +123,10 @@ stops the app before its window opens, and so does any option the app doesn't kn
 flag such as `--automation-write-roots` exits with `unknown option`, never starts unconfined).
 Confined work reaches no FigCraft or plugin server either: hosting, joining, publishing and
 sharing files, team libraries on a server and plugin directories are refused (`automation roots
-are set: commands don't reach the network …`). A root on a network share (a UNC path such as
+are set: commands don't reach the network …`). `--automation-allow-server <url>` (repeatable) lets joining, publishing
+and sharing through one named server back in: a `ws://` or `wss://` address without a query, matched
+by scheme, host, port and path prefix as `docs/mcp.md` › Confining file access describes. It only
+applies with a root, and a malformed one stops the app at startup. A root on a network share (a UNC path such as
 `\\server\share\…`, or a mounted network drive) is the exception: files read and written inside it,
 documents saved there included, go to that file server. Without the flags nothing changes. The flags arrived in FigCraft 0.7.0: 0.6.0 and earlier ignore
 them and confine nothing.
