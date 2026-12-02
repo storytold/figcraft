@@ -94,3 +94,21 @@ fn an_export_stays_exact_after_the_canvas_showed_a_larger_copy() {
     let direct = images::thumbnail_u8((direct.width(), direct.height()), (dw, dh), false, direct.data().to_vec()).unwrap();
     assert_eq!(exported.data(), &direct[..], "an export's copy depends on what the canvas showed before");
 }
+
+#[test]
+fn an_export_passes_by_a_canvas_copy_under_the_same_key() {
+    // Smaller than every display side, so the canvas and an export ask for the same side (50).
+    let hash = "reuse-same-key";
+    let (png, data) = striped(200, 120);
+    let f = filters();
+    images::shown(hash, Some(&data), &f, ColorProfile::Srgb, 100.0).unwrap();
+    let shown = images::shown(hash, Some(&data), &f, ColorProfile::Srgb, 40.0).unwrap();
+    let exported = images::filtered(hash, Some(&data), &f, ColorProfile::Srgb, 40.0).unwrap();
+    assert_eq!((shown.width(), shown.height()), (exported.width(), exported.height()), "not the same key");
+    let (mut direct, _) = images::decode_within(&png, ColorProfile::Srgb, 16_384, u64::MAX).unwrap();
+    images::apply_filters(&mut direct, &f);
+    let (dw, dh) = images::thumbnail_size(direct.width(), direct.height(), exported.width().max(exported.height())).unwrap();
+    let direct = images::thumbnail_u8((direct.width(), direct.height()), (dw, dh), false, direct.data().to_vec()).unwrap();
+    assert_ne!(shown.data(), &direct[..], "the canvas copy is exact: this test shows nothing");
+    assert_eq!(exported.data(), &direct[..], "an export took the canvas's averaged copy");
+}

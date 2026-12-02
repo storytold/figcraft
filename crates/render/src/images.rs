@@ -15,7 +15,7 @@
 //! Videos are kept the same way (see [`figcraft_format::video`]): their first frame is the image
 //! everywhere, and the presenter plays them, decoding one frame at a time ([`frame_at`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use craft_image_codecs::{ChannelLayout, SampleType};
@@ -54,11 +54,22 @@ pub const DISPLAY_SIDES: [u32; 6] = [256, 512, 1024, 2048, 4096, 8192];
 pub(crate) struct PixmapCache {
     /// Each pixmap and when it was last used.
     map: HashMap<Key, (Arc<Pixmap>, u64)>,
+    /// The entries averaged down from a larger copy ([`Reuse::AnyLarger`]): not what decoding at
+    /// their side gives, so exact requests pass them by.
+    approx: HashSet<Key>,
     bytes: u64,
     tick: u64,
 }
 
 impl PixmapCache {
+    /// [`Self::get`], passing by an approximate entry unless `from` allows it.
+    fn get_for(&mut self, key: &Key, from: Reuse) -> Option<Arc<Pixmap>> {
+        if from == Reuse::Full && self.approx.contains(key) {
+            return None;
+        }
+        self.get(key)
+    }
+
     pub(crate) fn get(&mut self, key: &Key) -> Option<Arc<Pixmap>> {
         self.tick += 1;
         let tick = self.tick;
@@ -82,6 +93,7 @@ impl PixmapCache {
     }
 
     fn remove(&mut self, key: &Key) {
+        self.approx.remove(key);
         if let Some((p, _)) = self.map.remove(key) {
             self.bytes = self.bytes.saturating_sub(p.data().len() as u64);
         }
@@ -89,8 +101,8 @@ impl PixmapCache {
 
     /// The smallest pixmap held of `key`'s image, filters and profile at a larger side than
     /// `key`'s that is the image decoded at `full` and scaled to that side (so its proportions
-    /// are the ones a decode gives) and that is at least `want` each way.
-    fn covering(&mut self, key: &Key, full: (u32, u32), want: (u32, u32)) -> Option<Arc<Pixmap>> {
+    /// are the ones a decode gives), that is at least `want` each way and that `from` allows.
+    fn covering(&mut self, key: &Key, full: (u32, u32), want: (u32, u32), from: Reuse) -> Option<Arc<Pixmap>> {
         let found = self
             .map
             .iter()
@@ -99,6 +111,7 @@ impl PixmapCache {
                     && k.1 == key.1
                     && k.2 == key.2
                     && k.3 > key.3
+                    && (from == Reuse::AnyLarger || !self.approx.contains(*k))
                     && p.width() >= want.0
                     && p.height() >= want.1
                     && thumbnail_size(full.0, full.1, k.3) == Some((p.width(), p.height()))
@@ -462,7 +475,7 @@ fn from_larger(key: &Key, data: Option<&ImageData>, from: Reuse) -> Option<Pixma
     let full = thumbnail_size(d.width, d.height, MAX_SIDE)?;
     let want = thumbnail_size(full.0, full.1, key.3)?;
     let at_least = if from == Reuse::Full { full } else { want };
-    let larger = cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).covering(key, full, at_least)?;
+    let larger = cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).covering(key, full, at_least, from)?;
     let pixels = if (larger.width(), larger.height()) == want {
         larger.data().to_vec()
     } else {
@@ -480,12 +493,16 @@ fn get_within(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, prof
 /// [`get_within`], made from the copies `from` allows when the cache has one.
 fn get_from(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, profile: ColorProfile, max_side: u32, from: Reuse) -> Option<Arc<Pixmap>> {
     let key = (hash.to_string(), fkey(filters), profile, max_side);
-    if let Some(p) = cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
+    if let Some(p) = cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_for(&key, from) {
         return Some(p);
     }
     if let Some(p) = image_stats::time(Step::FromLarger, || from_larger(&key, data, from)) {
         let p = Arc::new(p);
-        cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, p.clone(), MAX_CACHED_BYTES);
+        let mut c = cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        c.insert(key.clone(), p.clone(), MAX_CACHED_BYTES);
+        if from == Reuse::AnyLarger {
+            c.approx.insert(key);
+        }
         return Some(p);
     }
     let bytes = data?.bytes()?;
