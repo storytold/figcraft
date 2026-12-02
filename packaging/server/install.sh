@@ -303,6 +303,16 @@ if [[ ! -f "$CONFIG" ]]; then
   as_server "$BIN" --config "$CONFIG.new" check >/dev/null || { rm -f "$CONFIG.new"; die "the new settings don't read (see above)"; }
   mv -f "$CONFIG.new" "$CONFIG"
   CHANGED=true
+elif ! grep -Eq '^[[:space:]]*max_files[[:space:]]*=' "$CONFIG"; then
+  # Settings from before max_files was written kept the 1000-file default (#1402); an operator's own value stays.
+  say "Adding max_files = 50000 to $CONFIG"
+  # At the top, so it can't land inside a [table] the operator added.
+  { printf 'max_files = 50000\n'; cat "$CONFIG"; } >"$CONFIG.new"
+  chown --reference="$CONFIG" "$CONFIG.new"
+  chmod --reference="$CONFIG" "$CONFIG.new"
+  as_server "$BIN" --config "$CONFIG.new" check >/dev/null || { rm -f "$CONFIG.new"; die "the updated settings don't read (see above)"; }
+  mv -f "$CONFIG.new" "$CONFIG"
+  CHANGED=true
 fi
 as_server "$BIN" --config "$CONFIG" check >/dev/null ||
   die "$CONFIG isn't right for this figcraft-server (see above; a release older than open hosting needs --from-source)"

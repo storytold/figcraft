@@ -666,7 +666,8 @@ run it). It installs the binary of the release archive it comes in, or builds th
 source it sits in, or else downloads the latest release for the machine (checked against
 `SHA256SUMS.txt`) or builds a fresh clone (`--from-source`); a build adds a temporary 2 GB swap
 file on a machine with less than 2 GB of memory, so it isn't killed. It makes the `figcraft` user, the
-data directory and `/etc/figcraft-server/server.toml` (only when missing: your edits are kept),
+data directory and `/etc/figcraft-server/server.toml` (only when missing: your edits are kept; settings without
+`max_files` get `max_files = 50000` added at the top),
 installs the systemd units and its Caddy site (`/etc/caddy/figcraft-server.caddy`, imported from
 the main Caddyfile, whose other sites it leaves alone), opens the SSH ports `sshd` listens on, 80
 and 443 in `ufw`, and turns `ufw` on unless other services listen on the machine (then it says
