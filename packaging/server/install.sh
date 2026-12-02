@@ -76,10 +76,21 @@ caddy_main() { # caddy_main FILE EMAIL: the main Caddyfile to install, on stdout
   fi
 }
 
+settings_upgrade() { # settings_upgrade FILE: the settings to keep, on stdout
+  # Settings written before install.sh set max_files kept the 1000-file default (#1402). An
+  # operator's own value stays, bare or quoted; the line goes at the top, outside any [table].
+  if ! grep -qE "^[[:space:]]*(max_files|\"max_files\"|'max_files')[[:space:]]*=" "$1"; then
+    printf 'max_files = 50000\n'
+  fi
+  cat "$1"
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     # For tests (packaging/server/install-test.sh): print the Caddyfile this script would write.
     --caddy-main) caddy_main "${2:-}" "${3:-}"; exit 0 ;;
+    # For tests: print the settings an upgrade keeps (settings_upgrade).
+    --settings-upgrade) settings_upgrade "${2:-}"; exit 0 ;;
     --host) HOST="${2:-}"; shift 2 ;;
     --email) EMAIL="${2:-}"; shift 2 ;;
     --terms) TERMS="${2:-}"; shift 2 ;;
@@ -303,16 +314,19 @@ if [[ ! -f "$CONFIG" ]]; then
   as_server "$BIN" --config "$CONFIG.new" check >/dev/null || { rm -f "$CONFIG.new"; die "the new settings don't read (see above)"; }
   mv -f "$CONFIG.new" "$CONFIG"
   CHANGED=true
-elif ! grep -Eq '^[[:space:]]*max_files[[:space:]]*=' "$CONFIG"; then
-  # Settings from before max_files was written kept the 1000-file default (#1402); an operator's own value stays.
-  say "Adding max_files = 50000 to $CONFIG"
-  # At the top, so it can't land inside a [table] the operator added.
-  { printf 'max_files = 50000\n'; cat "$CONFIG"; } >"$CONFIG.new"
-  chown --reference="$CONFIG" "$CONFIG.new"
-  chmod --reference="$CONFIG" "$CONFIG.new"
-  as_server "$BIN" --config "$CONFIG.new" check >/dev/null || { rm -f "$CONFIG.new"; die "the updated settings don't read (see above)"; }
-  mv -f "$CONFIG.new" "$CONFIG"
-  CHANGED=true
+else
+  settings_upgrade "$CONFIG" >"$CONFIG.new"
+  if cmp -s "$CONFIG" "$CONFIG.new"; then
+    rm -f "$CONFIG.new"
+  elif chown --reference="$CONFIG" "$CONFIG.new" && chmod --reference="$CONFIG" "$CONFIG.new" &&
+    as_server "$BIN" --config "$CONFIG.new" check >/dev/null; then
+    say "Added max_files = 50000 to $CONFIG"
+    mv -f "$CONFIG.new" "$CONFIG"
+    CHANGED=true
+  else
+    rm -f "$CONFIG.new"
+    warn "$CONFIG is kept as it is; add max_files = 50000 to it yourself (docs/server.md)"
+  fi
 fi
 as_server "$BIN" --config "$CONFIG" check >/dev/null ||
   die "$CONFIG isn't right for this figcraft-server (see above; a release older than open hosting needs --from-source)"
