@@ -15,6 +15,7 @@ pub mod fx;
 pub mod glass;
 pub mod grain;
 pub mod image_profile;
+mod image_stats;
 pub mod images;
 mod layer_budget;
 pub mod lod;
@@ -779,6 +780,8 @@ mod image_budget_tests;
 #[cfg(test)]
 mod image_profile_tests;
 #[cfg(test)]
+mod image_reuse_tests;
+#[cfg(test)]
 mod image_shadow_tests;
 #[cfg(test)]
 mod join_tests;
@@ -802,6 +805,8 @@ mod paint_behaviour_tests;
 mod pan_bench_tests;
 #[cfg(test)]
 mod progressive_tests;
+#[cfg(test)]
+mod real_file_bench_tests;
 #[cfg(test)]
 mod render_depth_tests;
 #[cfg(test)]
