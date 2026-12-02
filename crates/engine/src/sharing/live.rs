@@ -72,9 +72,9 @@ pub(crate) use host::{clean_shared, share_answer};
 pub(crate) use join::start_join;
 pub use join::{can_remove_people, specs};
 pub use types::{
-    Bind, DEFAULT_SERVER, Event, HostOptions, LiveLink, MAX_NAME, MAX_PEERS, MAX_SELECTION, MAX_WEB_BYTES, NO_HOSTING, NO_SESSION, NO_WEB, NetReply,
-    NetRequest, ONLINE_OFF, PEOPLE, PageInfo, PublishOptions, Published, Role, SessionId, SessionInfo, Share, Shared, SharedLink, Status,
-    TOO_LARGE_TO_JOIN, Via, WayIn, WebPage, join_target, parse_color,
+    Bind, DEFAULT_SERVER, Event, HostOptions, HttpResponse, LiveLink, MAX_NAME, MAX_PEERS, MAX_SELECTION, MAX_WEB_BYTES, NO_HOSTING, NO_HTTP,
+    NO_SESSION, NO_WEB, NetReply, NetRequest, ONLINE_OFF, PEOPLE, PageInfo, PublishOptions, Published, Role, SessionId, SessionInfo, Share, Shared,
+    SharedLink, Status, TOO_LARGE_TO_JOIN, Via, WayIn, WebPage, join_target, parse_color,
 };
 
 /// The view a follow last applied: any other view means the user moved.

@@ -2,8 +2,8 @@
 //! memory cap, and sees the outside world only through the host functions below. There is no WASI:
 //! no file system, network, clock or randomness.
 //!
-//! # ABI (version 4; version 1 is the first seven imports, version 2 adds panels and settings,
-//! version 3 widgets, version 4 `save_file`)
+//! # ABI (version 9; version 1 is the first seven imports, version 2 adds panels and settings,
+//! version 3 widgets, version 4 `save_file`, version 9 `http_request`)
 //!
 //! The module exports its `memory` and `figcraft_run(input_len: i32) -> i32`. Host functions are
 //! imported from the module `figcraft`; strings are UTF-8 `(ptr, len)` pairs in the plugin's memory.
@@ -24,6 +24,7 @@
 //! | `setting_delete` | `(key_ptr, key_len)` | Forgets a setting. |
 //! | `widget_render` | `(ptr, len) -> i32` | Draws the widget being called back: a [`WidgetRender`] as JSON. 1: invalid, the reply says why. |
 //! | `save_file` | `(name_ptr, name_len, mime_ptr, mime_len, data_ptr, data_len) -> i32` | Offers a file to save (needs `permissions.saveFile`). The host asks the user where it goes; the plugin never gets a path. 0: accepted, 1: refused, the reply says why. |
+//! | `http_request` | `(ptr, len) -> i32` | Reads a web address the manifest allows (`permissions.network`): `{"url", "method"}` as JSON. 0: the reply holds the response JSON; 1: refused or failed, the reply says why. |
 //!
 //! When `figcraft_run` starts, the reply holds the input JSON (`input_len` bytes):
 //! `{"api", "command", "params", "selection"}`, plus `event` and `values` when a panel calls the
@@ -63,6 +64,7 @@ const IMPORTS: &[(&str, usize, usize)] = &[
     ("setting_delete", 2, 0),
     ("widget_render", 2, 1),
     ("save_file", 6, 1),
+    ("http_request", 2, 1),
 ];
 
 /// What a run may use.
@@ -149,6 +151,10 @@ pub trait Host {
     fn save_file(&mut self, _name: &str, _mime: &str, _data: &[u8]) -> Result<(), String> {
         Err("saving files isn't available here".into())
     }
+    /// Make the web request `request` (`{"url", "method"}` JSON): the response JSON, or why not.
+    fn http(&mut self, _request: &str) -> Result<String, String> {
+        Err("network requests aren't available here".into())
+    }
 }
 
 /// What a run asked of the panel.
@@ -187,6 +193,7 @@ enum Request {
     SettingSet(String, String),
     SettingDelete(String),
     SaveFile(String, String, Vec<u8>),
+    Http(String),
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -209,6 +216,16 @@ impl State {
         1
     }
 
+    /// Make a host answer the reply: 0 with its result, 1 with why it was refused.
+    fn status(&mut self, answer: Result<String, String>) -> i32 {
+        let (status, reply) = match answer {
+            Ok(v) => (0, v),
+            Err(m) => (1, m),
+        };
+        self.set_reply(reply.into_bytes());
+        status
+    }
+
     /// Make `bytes` the reply; returns its length.
     fn set_reply(&mut self, bytes: Vec<u8>) -> i32 {
         let max = self.limits.max_message;
@@ -221,14 +238,8 @@ impl State {
     /// Answer a paused host call; the host function's result, if it has one.
     fn answer(&mut self, host: &mut dyn Host, request: Request) -> Option<i32> {
         match request {
-            Request::Call(cmd, params) => {
-                let (status, reply) = match host.call(&cmd, &params) {
-                    Ok(v) => (0, v),
-                    Err(m) => (1, m),
-                };
-                self.set_reply(reply.into_bytes());
-                Some(status)
-            }
+            Request::Call(cmd, params) => Some(self.status(host.call(&cmd, &params))),
+            Request::Http(req) => Some(self.status(host.http(&req))),
             Request::Selection => Some(self.set_reply(host.selection().into_bytes())),
             Request::Log(line) => {
                 host.log(&line);
@@ -634,6 +645,12 @@ fn linker(engine: &Engine) -> Result<Linker<State>, PluginError> {
         }
         let data = read_bytes(&mut c, dp, dl)?;
         Err(ask(&mut c, Request::SaveFile(name, mime, data)))
+    })
+    .map_err(err)?;
+    l.func_wrap(IMPORT_MODULE, "http_request", |mut c: Ctx<'_>, ptr: i32, len: i32| -> Result<i32, wasmi::Error> {
+        charge(&mut c)?;
+        let req = read_str(&mut c, ptr, len)?;
+        Err(ask(&mut c, Request::Http(req)))
     })
     .map_err(err)?;
     Ok(l)

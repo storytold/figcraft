@@ -255,6 +255,8 @@ struct EngineHost<'s> {
     manifest: &'s Manifest,
     /// Files offered for saving in this call.
     saves: u32,
+    /// Web requests made in this call.
+    requests: u32,
 }
 
 /// Longest file name a plugin may suggest, in characters.
@@ -265,6 +267,10 @@ const MAX_SAVE_MIME: usize = 100;
 const MAX_SAVE_BYTES: usize = 16 * 1024 * 1024;
 /// Files a plugin may offer per call.
 const MAX_SAVES: u32 = 1;
+/// Web requests a plugin may make per call.
+// shortcut: each request waits (the app too, 10 s at most each); run them in the background if
+// plugins need more or slower ones.
+const MAX_REQUESTS: u32 = 8;
 
 /// A file name a plugin suggested, cleaned up: a bare name without folders, drive letters, `..` or
 /// characters no file system takes. `None` when nothing usable is left.
@@ -417,6 +423,40 @@ impl figcraft_plugin::Host for EngineHost<'_> {
         self.s.request_ui("dialog.pluginSave", json!({"plugin": self.manifest.id, "name": name, "mime": sanitize_mime(mime), "data": data}));
         Ok(())
     }
+
+    fn http(&mut self, request: &str) -> std::result::Result<String, String> {
+        let m = self.manifest;
+        let Some(net) = &m.permissions.network else {
+            return Err(format!("{} didn't ask permission to reach the network (`permissions.network`)", m.name));
+        };
+        let req: Value = serde_json::from_str(request).map_err(|e| format!("a request must be JSON: {e}"))?;
+        let url = string(&req, "url").ok_or("a request needs a `url`")?;
+        let method = string(&req, "method").unwrap_or_else(|| "GET".into()).to_ascii_uppercase();
+        if let Some(why) = net.refusal(&method, &url) {
+            return Err(why);
+        }
+        if self.requests >= MAX_REQUESTS {
+            return Err(format!("a plugin can make {MAX_REQUESTS} web requests per run"));
+        }
+        self.requests += 1;
+        let r = match self.s.net(crate::live::NetRequest::Http { url: url.clone(), method }) {
+            Ok((crate::live::NetReply::Http(r), _)) => r?,
+            Ok(_) => return Err("the request got another answer".into()),
+            Err(e) => return Err(e.to_string()),
+        };
+        let mut out = json!({"status": r.status, "url": url, "contentType": r.content_type});
+        if !r.location.is_empty() {
+            out["location"] = json!(r.location);
+        }
+        match String::from_utf8(r.body) {
+            Ok(text) => out["body"] = json!(text),
+            Err(e) => {
+                use base64::Engine as _;
+                out["bodyBase64"] = json!(base64::engine::general_purpose::STANDARD.encode(e.as_bytes()));
+            }
+        }
+        Ok(out.to_string())
+    }
 }
 
 /// The installed plugin `id`.
@@ -533,6 +573,26 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     };
     figcraft_plugin::check_module(&wasm, &Limits::default()).map_err(|e| plugin_error(&manifest.name, e))?;
     let mut out = describe(s, &InstalledPlugin { manifest: manifest.clone(), path: path.clone(), source: None });
+    if get(p, "check") == Some(&Value::Bool(true)) {
+        out["loaded"] = json!(false);
+        out["imported"] = json!(false);
+        return Ok(out);
+    }
+    if let Some(net) = &manifest.permissions.network {
+        // `true`, or the network permission that was shown: a manifest changed since then asks again.
+        let confirmed = match get(p, "confirm") {
+            Some(Value::Bool(true)) => true,
+            Some(shown @ Value::Object(_)) => serde_json::to_value(net).ok().as_ref() == Some(shown),
+            _ => false,
+        };
+        if !confirmed {
+            let (hosts, methods) = (net.allowed_domains.join(", "), net.methods.join(", "));
+            return Err(bad(
+                cmd,
+                format!("{} asks to reach {hosts} ({methods}): check that (`check: true`) and pass `confirm: true`", manifest.name),
+            ));
+        }
+    }
     out["replaced"] = json!(register(s, InstalledPlugin { manifest, path, source: None }, wasm));
     out["loaded"] = json!(true);
     Ok(out)
@@ -631,7 +691,7 @@ pub(crate) fn call_plugin(
     let ui_before = s.ui_requests.len();
     let r = s
         .grouped(label, |s| {
-            let mut host = EngineHost { s, manifest: m, saves: 0 };
+            let mut host = EngineHost { s, manifest: m, saves: 0, requests: 0 };
             instance.call(input, &mut host).map_err(|e| {
                 usable = matches!(e, PluginError::Failed(_));
                 plugin_error(&m.name, e)
@@ -753,7 +813,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "plugin.import",
             "Import plugin from manifest…",
-            "{path (figcraft-plugin.json or its folder) | manifest (object or JSON text), wasm (base64)} replaces a plugin with the same id",
+            "{path (figcraft-plugin.json or its folder) | manifest (object or JSON text), wasm (base64), check? (true: only report what it asks for), confirm? (true, or the `permissions.network` shown: required when it asks for network access)} replaces a plugin with the same id",
             false,
             import
         ),

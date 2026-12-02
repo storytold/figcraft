@@ -8,7 +8,8 @@ permissions its manifest asks for, and nothing more.
 - **Sandboxed.** Plugins run in [wasmi](https://github.com/wasmi-labs/wasmi), a pure-Rust
   WebAssembly interpreter (no JIT), in the desktop app and in the browser build alike. There is no
   WASI: no file system, network, clock or randomness (since API 7 the host hands each call its
-  time instead, see below). A run has an instruction budget (fuel) and a
+  time instead, and since API 9 FigCraft can make web requests for it to the hosts its manifest
+  names, see below). A run has an instruction budget (fuel) and a
   memory cap, so an endless loop or a runaway allocation fails that run, not the app.
 - **One undo step.** Everything a run does is one step in the undo history, named after the plugin;
   so is everything one callback from its panel does. When a run or a callback fails (the plugin
@@ -25,7 +26,8 @@ permissions its manifest asks for, and nothing more.
   lines and SVG pictures.
 - **Permissions.** The manifest says whether the plugin only reads the document or may edit it, and
   can narrow the commands it may call. FigCraft enforces both. Since API 8 it can also name
-  libraries it ships, which it may then enable in the open file.
+  libraries it ships, which it may then enable in the open file, and since API 9 web hosts it may
+  read from.
 - **Distribution.** A team's own `figcraft-server` can keep a plugin directory: plugins are
   published to it with the server's key, browsed and installed from Plugins ▸ Manage plugins, and
   updated when a newer version is published (see [Plugin directories](#plugin-directories)). No
@@ -113,6 +115,37 @@ directory refuses a plugin whose `assets` folder lacks one it names.
 ```json
 "permissions": {"access": "write", "commands": ["library.place", "library.list"], "libraries": ["icons.figcraft"]}
 ```
+
+**Reading the web (API 9).** A plugin that needs fresh data (an icon or token catalogue, a
+translation table, a template list) can name the hosts it reads from in `permissions.network`, and
+then ask FigCraft for an address on one of them with `http_request`. Nothing else reaches the
+network: there are no sockets, and the commands that do (`collab.*`, team libraries, plugin
+directories) stay closed to plugins.
+
+```json
+"permissions": {"access": "write", "network": {"allowedDomains": ["catalogue.example.org"], "methods": ["GET"]}}
+```
+
+- Hosts are exact names (up to 16): no wildcards, ports, schemes or paths. Methods are `GET` and
+  `HEAD` (`GET` when none is given).
+- Only `https://` addresses on exactly those hosts, on the default port and without user info, are
+  requested; any other is refused before anything is sent.
+- FigCraft sends the request itself, with no cookies, sign-ins or other credentials of yours, and
+  follows no redirects: the plugin gets the redirect (`status` and `location`) and may ask for the
+  new address, which is checked again.
+- No proxy is used, and an address that resolves to this computer or the local network is refused
+  when it connects (a host name, not an IP address, goes in the manifest).
+- A run (and each panel or widget callback) makes 8 requests at most. Each waits 10 seconds at
+  most, and the app waits with it. A response over 4 MB fails.
+- The plugin gets `{status, url, contentType, location?, body}`, with `bodyBase64` instead of `body`
+  when the response isn't text.
+- Importing such a plugin asks first: Plugins ▸ Import plugin from manifest shows the hosts and
+  **Import** installs it if the manifest still asks for exactly those hosts (`plugin.import` needs
+  `confirm: true`, or the `permissions.network` that was shown; `check: true` reports what a
+  manifest asks for without installing it). Manage plugins lists the hosts under the plugin. A plugin
+  directory can't show the hosts yet, so it neither publishes nor installs such plugins.
+- A session confined to automation roots (`figcraft-cli mcp`) makes no requests, as it reaches no
+  server. The browser build runs no plugins.
 
 **Widgets.** A widget is a frame on the canvas that belongs to its plugin. It moves, copies,
 deletes, exports and undoes like any layer, as one layer: the layers inside it are locked. Clicking
@@ -283,12 +316,13 @@ does, but there is no folder to keep a plugin in, so it lasts as long as the pag
 | `version`, `description` | Optional text. A plugin published to a [directory](#plugin-directories) needs a `version` of one to four numbers (`1.2.0`), each version newer than the last. |
 | `author` | Optional: who made it, as you type it (64 characters at most); plugin directories show it. |
 | `main` | Required. The module, a `.wasm` path relative to the manifest, inside its folder. |
-| `api` | The plugin API version the plugin was written for: `1` (the default), `2` (panels and settings), `3` (widgets), `4` (saving files, widget fields and property menus), `5` (panels from widgets), `6` (widget lines and SVG), `7` (the time) or `8` (libraries it ships). A manifest asking for a newer one than FigCraft runs is refused, so a plugin that needs panels, widgets, `saveFile` or `libraries` fails clearly on an older FigCraft. |
+| `api` | The plugin API version the plugin was written for: `1` (the default), `2` (panels and settings), `3` (widgets), `4` (saving files, widget fields and property menus), `5` (panels from widgets), `6` (widget lines and SVG), `7` (the time), `8` (libraries it ships) or `9` (reading the web). A manifest asking for a newer one than FigCraft runs is refused, so a plugin that needs panels, widgets, `saveFile`, `libraries` or `network` fails clearly on an older FigCraft. |
 | `permissions.saveFile` | API 4: `true` lets the plugin offer a file to save (an exporter's output). FigCraft asks the user where it goes with its own Save dialog (a download in the browser); the plugin never gets a path. Manage plugins lists it ("can save files"). A plugin directory's entries don't carry it (their wire format stays as it is), so installing any API 4 plugin from one says it may offer files to save. |
 | `widget` | API 3: `true` when the plugin draws a widget (it's listed in Plugins ▸ Widgets). |
 | `permissions.access` | `read` (the default): commands that leave the document as it is; such plugins also run from Developer Mode's Inspect tab. `write`: edits too. |
 | `permissions.commands` | Optional allowlist: exact command ids or prefixes ending in `*` (`node.*`). Empty: any command the access allows. |
 | `permissions.libraries` | API 8, with `write` access: up to 32 `.figcraft` file names in the plugin's `assets` folder (plain names, no folders) that it may enable with `library.add` (see [Libraries a plugin ships](#using-plugins)). |
+| `permissions.network` | API 9: `{allowedDomains, methods?}`, the exact hosts (1–16) the plugin may read from over HTTPS and the methods it uses (`GET`, `HEAD`; `GET` by default). Importing it needs the user's approval (see [Reading the web](#using-plugins)). |
 | `commands` | The menu commands, each `{id, label, params?}`. Without any, the plugin has one, `run`, unless it's a widget (a widget needs no command). |
 | `params[]` | `{name, label?, type, default?, options?, min?, max?}`; `type` is `text`, `number` (clamped to `min`/`max`), `boolean`, `select` (one of `options`, a menu), `list` (one of `options`, shown as a list), `slider` (a number between `min` and `max`, both required, shown as a slider with its value beside it) or `color` (hex, `#RRGGBB` or `#RRGGBBAA`). A default that doesn't fit is dropped. |
 
@@ -307,6 +341,8 @@ it can handle):
   back), `codeConnect.import` with a `path` and `variable.import` with a file path instead of JSON,
   `window.*` (new windows open files), `view.theme*`;
 - live sessions and online files: `collab.*`;
+- the network, except `https://` requests through `http_request` to the hosts and with the methods
+  its `permissions.network` names;
 - other documents and the version history: `doc.*` and `version.*` (except `doc.list`, which gives a
   plugin the open files' names but not their paths, and `version.list`);
 - the undo history and nesting: `edit.undo`, `edit.redo`, `edit.repeat`, `command.batch` (a run is
@@ -333,11 +369,11 @@ allocation or copy. This also applies when the configured per-call overhead is z
 read is charged for the bytes actually returned, not the requested buffer size. `calls` counts
 every ABI import, including calls which only query the reply length.
 
-## ABI (version 6)
+## ABI (version 9)
 
 Version 2 adds panels and settings to version 1, version 3 adds widgets, version 4 adds
 `save_file` and widget fields and property menus (new keys in the widget description and new
-widget events), version 5 lets a widget open its plugin's panel (no new imports), and version 6 adds lines and SVG to the widget description; a module written for an older version runs unchanged and gets the input it always
+widget events), version 5 lets a widget open its plugin's panel (no new imports), and version 6 adds lines and SVG to the widget description, version 9 adds `http_request`; a module written for an older version runs unchanged and gets the input it always
 got. A widget description with a field or a menu from a plugin whose manifest says `3` is refused, as
 is one with a line or an SVG from a manifest that says less than `6`,
 and a FigCraft that runs an older API refuses a manifest that asks for `4` when it's imported. Strings are UTF-8 `(ptr, len)` pairs in the plugin's linear memory; all values
@@ -413,6 +449,7 @@ included, is refused when the plugin is imported):
 | `setting_set` | `(key_ptr, key_len, value_ptr, value_len) -> status` | API 2. Stores JSON under the key, for this plugin only, kept with the preferences. `1`: refused (not JSON, a bad key, over 64 KB), the reply says why. |
 | `setting_delete` | `(key_ptr, key_len)` | API 2. Forgets a setting. |
 | `save_file` | `(name_ptr, name_len, mime_ptr, mime_len, data_ptr, data_len) -> status` | API 4, needs `permissions.saveFile`. Offers a file to save; FigCraft asks the user where it goes once the run succeeds. `1`: refused (no permission, a bad file name, over 16 MB, a second file in one run), the reply says why. |
+| `http_request` | `(ptr, len) -> status` | API 9, needs `permissions.network`. Reads a web address: `{"url", "method"?}` as JSON (`GET` by default). `0`: the reply holds `{status, url, contentType, location?, body \| bodyBase64}`; `1`: refused (no permission, another host or method, not HTTPS, a ninth request in one run, a confined session) or failed (unreachable, over 4 MB), the reply says why. |
 | `widget_render` | `(ptr, len) -> status` | API 3. Draws the widget being inserted or clicked, or (API 5) the widget whose panel called back (the widget description below, as JSON). `1`: the description is invalid, the reply says why. A widget call that doesn't draw keeps the widget as it was (inserting one must draw it). |
 
 A pointer or length outside the plugin's memory traps, which fails the run. Host functions can only
@@ -582,7 +619,8 @@ description may have fields and a `menu`; with `"permissions": {"saveFile": true
 `save_file(name, mime, &bytes)` offers a file; FigCraft asks the user where it goes and the plugin
 never learns a path. With `"api": 7`, `input.now_ms` and `input.utc_offset_min`. With `"api": 8`
 and `"permissions": {"libraries": [...]}`, `call("library.add", &json!({"path": "icons.figcraft"}))`
-enables a library from its `assets` folder. Outside
+enables a library from its `assets` folder. With `"api": 9` and `"permissions": {"network": {...}}`,
+`http_request("GET", "https://catalogue.example.org/icons.json")` reads it. Outside
 WebAssembly every host call fails, so the plugin's own logic can be unit-tested with `cargo test`.
 
 Any language that compiles to WebAssembly works the same way: export `memory` and `figcraft_run`,
@@ -600,7 +638,10 @@ import what you need from `figcraft`.
   vectors, components or variables).
 - Panels: no free layout inside a panel; images can't be clicked.
 - Libraries: a plugin enables only library files it ships; it can't enable a team library on a
-  server, which would need the network.
+  server.
+- The web: only `GET` and `HEAD` without a body or headers of the plugin's own, one request at a
+  time while the app waits, and no plugin that reads the web in a plugin directory yet (an entry
+  can't show its hosts).
 - Data in the document: plugins keep data on layers (pages included) with `node.set {props:
   {pluginData: {key: value}}}` (a `null` value removes a key) and read it back with `node.get`, which
   reports `pluginData: {key: value}` (values as strings) when a layer has any; there is no separate

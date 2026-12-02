@@ -136,7 +136,7 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   MCP's `collab.join`, `collab.publish` and `collab.share` to a server explicitly allowed with
   `--automation-allow-server` (below). Hosting a file (`collab.host`, `collab.share {via: "local"}`), team
   libraries on a server (`library.check` refuses, and `library.updates` / `library.list` report the
-  refusal for each instead of the last version fetched) and plugin directories remain refused with
+  refusal for each instead of the last version fetched), plugin directories and plugins' web requests remain refused with
   `automation roots are set: commands don't reach the network …`. The app started with the flags
   confines its own window too, so its sharing is off as well. One exception: a root on a network
   share (a UNC path such as `\\server\share\…`, or a mounted network drive) is still a root, so
