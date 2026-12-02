@@ -59,8 +59,10 @@ team (id 19837241), leaving out `echelon-robot`; update it by PR in both places 
 
 **Admission timing.** The candidate check reads the newest CI run on the candidate commit and
 main's latest finished Sonar analysis, so when to dispatch matters:
-- Pick a quiet `main`, wait for its CI and SonarCloud analysis to finish green, then dispatch the
-  producer and, once it succeeds, the signer, before another `main` push lands a newer analysis.
+- Pick a quiet `main`, start its CI and SonarCloud analysis (`gh workflow run ci.yml --ref main`,
+  `gh workflow run sonarcloud.yml --ref main`; neither starts on a push), wait for both to finish
+  green, then dispatch the producer and, once it succeeds, the signer, before a newer `main`
+  analysis lands.
 
 **Platform rows.** The producer caller lists
 `platforms: '["windows-x86_64","linux-x86_64","macos-aarch64"]'` on its single job: one producer
@@ -78,7 +80,7 @@ there is no separate Linux or macOS caller job and the signer caller has no plat
 | `manual_actors` / `automatic_signer_actors` | the five release managers / `[]` | release-managers team (id 19837241) members; equals the producer caller's `manual-actors` |
 | `max_age_seconds`, `max_artifact_bytes` | `86400`, `2147483648` | Go-live checklist |
 | `platforms` | three rows | Storytold stable signing identities (`windows-x86_64`, `linux-x86_64`, `macos-aarch64`) |
-| `candidate_policy.required_workflows` | CI (`ci.yml`, workflow `379864519`), `gate / gate (ubuntu-24.04)` | Workflow list API and latest `main` push CI run |
+| `candidate_policy.required_workflows` | CI (`ci.yml`, workflow `379864519`), `gate / gate (artcraft-k8s-main)` | Workflow list API and latest `main` CI run |
 | `candidate_policy.sonar` | `storytold` / `storytold_figcraft`, app `12526` | `sonar-project.properties` |
 | Sonar `issue_types` / `debt` | `VULNERABILITY` / `[]` | Refresh from SonarCloud before promoting policy to `release` |
 
