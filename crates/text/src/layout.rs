@@ -659,8 +659,13 @@ pub(crate) fn pick_cluster_face<'a, F>(
 /// ideographs its own face lacks, the earliest of those as good (#1223). Tried one by one, the
 /// first fallback with each ideograph mixed fonts within a word: a Japanese face has 灯 and 置
 /// but not the simplified 组 and 设, which then came from a Chinese face of another design.
-/// `None` when the own face has them all.
+/// `None` when the own face has them all, or when the span has kana or hangul: Japanese or Korean
+/// text keeps the fallback order, so one Chinese-only character can't hand the ideographs it
+/// shares with them to a Chinese design.
 pub(crate) fn ideograph_face<F>(chars: &[char], primary: &F, fallbacks: &[F], has: impl Fn(&F, char) -> bool) -> Option<usize> {
+    if chars.iter().any(|&c| is_kana_or_hangul(c)) {
+        return None;
+    }
     let lacking: Vec<char> = chars.iter().copied().filter(|&c| is_ideograph(c) && !has(primary, c)).collect();
     if lacking.is_empty() {
         return None;
@@ -673,6 +678,11 @@ pub(crate) fn ideograph_face<F>(chars: &[char], primary: &F, fallbacks: &[F], ha
 /// A Han ideograph (the CJK Unified Ideographs and compatibility blocks).
 fn is_ideograph(c: char) -> bool {
     matches!(c, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{3FFFF}')
+}
+
+/// Kana (Japanese) or hangul (Korean): text with them isn't Chinese.
+fn is_kana_or_hangul(c: char) -> bool {
+    matches!(c, '\u{3040}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' | '\u{FF66}'..='\u{FF9F}' | '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{AC00}'..='\u{D7AF}')
 }
 
 fn line_break_after(items: &[Item], end: usize) -> bool {

@@ -37,3 +37,12 @@ fn text_its_own_face_draws_keeps_the_fallback_order() {
     assert_eq!(ideograph_face(&chars("Settings ⌖"), &"", &fallbacks, has), None);
     assert_eq!(ideograph_face(&chars("灯组"), &"", &["ABC"], has), None);
 }
+
+#[test]
+fn japanese_text_keeps_the_fallback_order_despite_a_chinese_only_character() {
+    // A Japanese face first; a Chinese face that also has the simplified 设.
+    let fallbacks = ["日本語設定", "日本語设定"];
+    assert_eq!(ideograph_face(&chars("日本語の设定"), &"", &fallbacks, has), None);
+    // Without kana the same ideographs are taken as Chinese.
+    assert_eq!(ideograph_face(&chars("日本语设定"), &"", &fallbacks, has), Some(1));
+}
