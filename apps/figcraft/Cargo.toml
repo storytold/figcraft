@@ -77,3 +77,7 @@ winresource = "0.1"
 # Use vector window controls without a title-font renderer or embedded Cantarell. The compositor
 # probe that used to need raw-window-handle and wayland-client here now lives in craft-window.
 winit = { version = "0.30", default-features = false, features = ["wayland-csd-adwaita-notitle"] }
+# The cursor-theme lookup winit's Wayland pointer uses, to tell whether its arrow can load (#1578).
+xcursor = "0.3"
+# Whether the compositor offers the cursor-shape protocol, so winit never loads the theme (#1578).
+wayland-client = "0.31"

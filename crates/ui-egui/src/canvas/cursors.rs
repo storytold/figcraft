@@ -131,8 +131,10 @@ impl Shown {
     }
 
     /// Ask for the system cursor and draw the glyph, if it is one, at `at` over everything else.
-    pub fn show(self, ctx: &egui::Context, at: Pos2) {
-        ctx.set_cursor_icon(self.icon());
+    /// Without `hide_pointer` the system's arrow stays under the glyph.
+    pub fn show(self, ctx: &egui::Context, at: Pos2, hide_pointer: bool) {
+        let icon = self.icon();
+        ctx.set_cursor_icon(if icon == CursorIcon::None && !hide_pointer { CursorIcon::Default } else { icon });
         if let Shown::Drawn(g) = self {
             paint(&ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("canvas_cursor"))), at, g);
         }

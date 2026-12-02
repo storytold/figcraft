@@ -744,7 +744,10 @@ impl<'a> Ctx<'a> {
         props::stroke_props(j, &mut n.stroke);
         n.effects = props::effects(self, j);
         if n.kind.has_corner_radius() {
-            props::corners(j, &mut n.corners.radii, &mut n.corners.smoothing);
+            props::corners(j, &mut n.corners);
+            if !n.kind.has_independent_corners() {
+                n.corners.style = Default::default();
+            }
         }
         if let Some(c) = props::constraints(j) {
             n.constraints = c;
@@ -1611,7 +1614,8 @@ fn override_group(field: &str) -> Option<&'static str> {
         | "topRightRadius"
         | "bottomLeftRadius"
         | "bottomRightRadius"
-        | "cornerSmoothing" => "corners",
+        | "cornerSmoothing"
+        | "cornerStyle" => "corners",
         "characters" => "characters",
         "fontName"
         | "fontFamily"

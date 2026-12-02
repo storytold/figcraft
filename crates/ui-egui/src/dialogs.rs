@@ -10,7 +10,7 @@ use figcraft_engine::cmd::file::{export_jobs, exportable_layers};
 use serde_json::{Value, json};
 
 use crate::FigApp;
-use crate::export_panel::{export_layers, save_one, suggested_name};
+use crate::export_panel::{export_files, export_layers, save_one, suggested_name};
 use crate::i18n::{self, tr, tr_noop, trf, trn};
 use crate::theme::{Tokens, regular, semibold};
 

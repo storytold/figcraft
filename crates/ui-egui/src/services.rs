@@ -81,6 +81,11 @@ pub trait Services {
     fn reduce_motion(&self) -> bool {
         false
     }
+    /// The canvas may hide the system pointer under a cursor it draws. Not where the pointer
+    /// wouldn't come back (Wayland without a cursor theme, #1578): it stays beside the drawing.
+    fn can_hide_pointer(&self) -> bool {
+        true
+    }
     /// The system asks for the dark interface (the freedesktop colour scheme): for platforms whose
     /// windowing stack doesn't report a theme (winit gives none on Linux and the BSDs).
     fn system_dark(&self) -> Option<bool> {

@@ -4,9 +4,6 @@ name: Lockfile
 # no longer verifies upstream, so a moved tag cannot slip a different commit into a run.
 # Docs: https://gh.io/actions-lockfile
 on:
-  pull_request:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:

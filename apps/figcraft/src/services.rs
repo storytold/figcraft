@@ -25,6 +25,8 @@ pub struct Desktop {
     recovery: crate::recovery::Shared,
     /// The folder of the last file or folder a dialog picked, where the next one starts.
     last_folder: Arc<Mutex<Option<PathBuf>>>,
+    /// Wayland can't bring a hidden pointer back ([`crate::cursor_theme::missing`]).
+    no_cursor_theme: bool,
 }
 
 /// The settings folder's name in the platform folder, as it always was (the suite keeps existing
@@ -121,6 +123,7 @@ impl Desktop {
             language: system_language(),
             recovery,
             last_folder: Arc::default(),
+            no_cursor_theme: crate::cursor_theme::missing(),
         }
     }
 
@@ -575,6 +578,9 @@ impl Services for Desktop {
     }
     fn reduce_motion(&self) -> bool {
         self.reduce_motion.load(Ordering::Relaxed)
+    }
+    fn can_hide_pointer(&self) -> bool {
+        !self.no_cursor_theme
     }
     fn system_dark(&self) -> Option<bool> {
         match self.dark.load(Ordering::Relaxed) {

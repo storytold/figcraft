@@ -101,12 +101,13 @@ pub(super) fn appearance(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[N
                 CornerStyle::Round => tr("Round|corner"),
                 CornerStyle::Chamfer => tr("Chamfered|corner"),
                 CornerStyle::Concave => tr("Concave|corner"),
+                CornerStyle::Notch => tr("Notched|corner"),
             };
             widgets::sublabels(ui, tr("Corner style"), None);
             row(ui, 32.0, |ui| {
                 let resp = widgets::dropdown(ui, style.map(label).unwrap_or(tr("Mixed")), col * 2.0 + 8.0, Some(Icon::CornerRadius));
                 menu_popup(&resp).show(|ui| {
-                    for choice in [CornerStyle::Round, CornerStyle::Chamfer, CornerStyle::Concave] {
+                    for choice in [CornerStyle::Round, CornerStyle::Chamfer, CornerStyle::Concave, CornerStyle::Notch] {
                         if menu_check(ui, style == Some(choice), label(choice), "") {
                             app.set_props(&ids, json!({"cornerStyle": choice}));
                             ui.close();
