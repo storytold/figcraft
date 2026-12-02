@@ -1272,29 +1272,46 @@ fn sides(b: Rect) -> [(f64, (f64, f64)); 4] {
     [(b.x0, (b.y0, b.y1)), (b.y0, (b.x0, b.x1)), (b.x1, (b.y0, b.y1)), (b.y1, (b.x0, b.x1))]
 }
 
-/// Sides of boxes by which side they are and where they lie (to 1/4096 of a unit): the stretches
+/// How near, in units, sides lie to count as on one line, and stretches along it to count as
+/// meeting: float noise in stored positions, not a gap anyone drew.
+const EDGE_EPS: f64 = 1.0 / 4096.0;
+
+/// A stretch of a line covered by box sides, merged, and where across the line they lie.
+#[derive(Clone, Copy)]
+struct Span {
+    lo: f64,
+    hi: f64,
+    at_lo: f64,
+    at_hi: f64,
+}
+
+/// Sides of boxes by which side they are and where they lie (to [`EDGE_EPS`]): the stretches
 /// along that line they cover, merged and in order.
-type Edges = HashMap<(usize, i64), Vec<(f64, f64)>>;
+type Edges = HashMap<(usize, i64), Vec<Span>>;
 
 fn edge_key(side: usize, at: f64) -> (usize, i64) {
-    (side, (at * 4096.0).round() as i64)
+    (side, (at / EDGE_EPS).round() as i64)
 }
 
 /// The sides of `parent`'s children's [`snapping_box`]es.
 fn box_edges<'a>(doc: &'a Document, bounds: &Bounds<'a>, parent: &Node) -> Edges {
     let mut edges = Edges::new();
     for b in parent.children.iter().filter_map(|&c| bounds.node(doc, c)).filter_map(snapping_box) {
-        for (side, (at, along)) in sides(b).into_iter().enumerate() {
-            edges.entry(edge_key(side, at)).or_default().push(along);
+        for (side, (at, (lo, hi))) in sides(b).into_iter().enumerate() {
+            edges.entry(edge_key(side, at)).or_default().push(Span { lo, hi, at_lo: at, at_hi: at });
         }
     }
     for spans in edges.values_mut() {
-        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut merged: Vec<(f64, f64)> = Vec::with_capacity(spans.len());
-        for &(lo, hi) in spans.iter() {
+        spans.sort_by(|a, b| a.lo.total_cmp(&b.lo));
+        let mut merged: Vec<Span> = Vec::with_capacity(spans.len());
+        for &s in spans.iter() {
             match merged.last_mut() {
-                Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
-                _ => merged.push((lo, hi)),
+                Some(last) if s.lo <= last.hi + EDGE_EPS => {
+                    last.hi = last.hi.max(s.hi);
+                    last.at_lo = last.at_lo.min(s.at_lo);
+                    last.at_hi = last.at_hi.max(s.at_hi);
+                }
+                _ => merged.push(s),
             }
         }
         *spans = merged;
@@ -1302,38 +1319,65 @@ fn box_edges<'a>(doc: &'a Document, bounds: &Bounds<'a>, parent: &Node) -> Edges
     edges
 }
 
-/// `n`'s box drawn at `xf`, in device pixels, its sides that meet a sibling's box (both
-/// [`snapping_box`]es) moved to the nearest whole pixel; None when no side meets one. Each
-/// covering part of the pixels along their shared edge, two layers would let a hairline of what
-/// lies under them show through (#544); a side meeting nothing keeps its exact coverage.
+/// The merged stretch of `side` sides, all within `tol` (at most [`EDGE_EPS`]) of the line at
+/// `at`, that covers the whole of `lo..hi`.
+fn covering(edges: &Edges, side: usize, at: f64, (lo, hi): (f64, f64), tol: f64) -> Option<Span> {
+    let (_, k) = edge_key(side, at);
+    (k.saturating_sub(1)..=k.saturating_add(1)).find_map(|k| {
+        let spans = edges.get(&(side, k))?;
+        let s = spans[..spans.partition_point(|s| s.lo <= lo + EDGE_EPS)].last()?;
+        (s.hi >= hi - EDGE_EPS && (s.at_lo - at).abs() <= tol && (s.at_hi - at).abs() <= tol).then_some(*s)
+    })
+}
+
+/// `n`'s box drawn at `xf`, in device pixels, its sides that meet sibling boxes (all
+/// [`snapping_box`]es) along their whole length moved to a whole pixel; None when no side does.
+/// Each covering part of the pixels along their shared edge, two layers would let a hairline of
+/// what lies under them show through (#544). Sides whose stretches match round to the nearest
+/// pixel alike; a side meeting part of a longer one, which keeps its place, rounds outward over
+/// it. A side, or part of one, meeting nothing keeps its exact coverage.
 pub(crate) fn snapped_box(ctx: &Ctx, n: &Node, xf: Affine) -> Option<Rect> {
     let b = snapping_box(n)?;
     let parent = n.parent?;
     if !lod::axis_aligned(xf) {
         return None;
     }
-    let shared: [bool; 4] = {
+    // Parent space to device: unrotated, perhaps flipped.
+    let to_dev = xf * n.transform.inverse();
+    let c = to_dev.as_coeffs();
+    let sides = sides(b);
+    // Some(whether to round to the nearest pixel) for a side that meets others; None otherwise.
+    let rounding: [Option<bool>; 4] = {
         let mut cache = ctx.bounds.edges.borrow_mut();
         let edges =
             cache.entry(parent).or_insert_with(|| ctx.bounds.node(ctx.doc, parent).map(|p| box_edges(ctx.doc, ctx.bounds, p)).unwrap_or_default());
         std::array::from_fn(|side| {
-            let (at, (lo, hi)) = sides(b)[side];
-            // The opposite side of another box, on the same line, along some of this one.
-            let Some(spans) = edges.get(&edge_key((side + 2) % 4, at)) else { return false };
-            let before = spans.partition_point(|s| s.0 < hi);
-            before.checked_sub(1).and_then(|i| spans.get(i)).is_some_and(|s| s.1 > lo)
+            let (at, along) = sides[side];
+            // A real gap or overlap a sixteenth of a device pixel wide or more is not a shared edge.
+            let tol = EDGE_EPS.min(1.0 / 16.0 / c[if side % 2 == 0 { 0 } else { 3 }].abs());
+            let theirs = covering(edges, (side + 2) % 4, at, along, tol)?;
+            let ours = covering(edges, side, at, along, tol);
+            Some(ours.is_some_and(|o| (o.lo - theirs.lo).abs() <= EDGE_EPS && (o.hi - theirs.hi).abs() <= EDGE_EPS))
         })
     };
-    if !shared.contains(&true) {
+    if rounding.iter().all(Option::is_none) {
         return None;
     }
-    // Parent space to device: unrotated, perhaps flipped.
-    let to_dev = xf * n.transform.inverse();
-    let snap = |v: f64, side: usize| if shared[side] { v.round() } else { v };
-    let x0 = snap((to_dev * figcraft_geom::Point::new(b.x0, 0.0)).x, 0);
-    let y0 = snap((to_dev * figcraft_geom::Point::new(0.0, b.y0)).y, 1);
-    let x1 = snap((to_dev * figcraft_geom::Point::new(b.x1, 0.0)).x, 2);
-    let y1 = snap((to_dev * figcraft_geom::Point::new(0.0, b.y1)).y, 3);
+    let dev = [
+        (to_dev * figcraft_geom::Point::new(b.x0, 0.0)).x,
+        (to_dev * figcraft_geom::Point::new(0.0, b.y0)).y,
+        (to_dev * figcraft_geom::Point::new(b.x1, 0.0)).x,
+        (to_dev * figcraft_geom::Point::new(0.0, b.y1)).y,
+    ];
+    let [x0, y0, x1, y1] = std::array::from_fn(|side| {
+        let v = dev[side];
+        match rounding[side] {
+            None => v,
+            Some(true) => v.round(),
+            Some(false) if v < dev[(side + 2) % 4] => v.floor(),
+            Some(false) => v.ceil(),
+        }
+    });
     let s = Rect::new(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
     (s.is_finite() && s.width() > 0.0 && s.height() > 0.0).then_some(s)
 }
