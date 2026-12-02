@@ -16,7 +16,6 @@ fn tgz(files: &[(&str, &str)]) -> Vec<u8> {
     for (path, text) in files {
         let mut header = tar::Header::new_gnu();
         header.set_size(text.len() as u64);
-        header.set_mode(0o644);
         header.set_cksum();
         tar.append_data(&mut header, path, text.as_bytes()).unwrap();
     }
