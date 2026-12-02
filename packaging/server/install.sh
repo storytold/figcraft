@@ -290,6 +290,8 @@ if [[ ! -f "$CONFIG" ]]; then
     printf 'max_plugin_mb = 8\n'
     printf '# All files together (leave room for the nightly backups on the same disk), and per address.\n'
     printf 'max_total_mb = 6144\n'
+    printf '# Most files kept: small files reach the default 1000 long before they fill max_total_mb.\n'
+    printf 'max_files = 50000\n'
     printf 'max_files_per_ip = 20\n'
     printf 'max_mb_per_ip = 256\n'
     printf '# Per address: an office behind one address shares these (see docs/server.md for every limit).\n'

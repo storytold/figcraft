@@ -628,7 +628,7 @@ are larger.
 | Team libraries | Only files published with the key hold one on a public server; an archive is at most `max_file_mb` and everything it unpacks to counts against the same cap (*always*), so a zip bomb is refused before it expands |
 | Usage reports | Kept in memory, written at most once a minute per library and when the server stops; at most 1,000 components per file and 200 files per library (*always*) |
 | Disk writes | A batch is confirmed only once it is on disk; when its log can't be written, nobody hears it was accepted: the file closes, everyone in it reconnects and their apps send again what wasn't confirmed. Below 1 GiB (or two of the largest files) free, changes and new files are refused with "the server's disk is nearly full" instead (*always*, where the free space can be told: Unix). The server keeps the last 200 problems for the operator |
-| Storage | `max_files`, `max_total_mb` (10240), `max_files_per_ip` (20), `max_mb_per_ip` (256), and idle expiry (`idle_days`, 30) for files published without the key. Size `max_total_mb` to the disk: the files, a compaction's copy of the largest, the nightly backups (each about the data's size, seven kept unless you move them off) and 1 GiB to spare |
+| Storage | `max_files` (1000; refused as "this server is full…"), `max_total_mb` (10240), `max_files_per_ip` (20), `max_mb_per_ip` (256), and idle expiry (`idle_days`, 30) for files published without the key. Size `max_total_mb` to the disk: the files, a compaction's copy of the largest, the nightly backups (each about the data's size, seven kept unless you move them off) and 1 GiB to spare |
 | The service | systemd caps it at 60% (slows down) and 75% (stopped and restarted) of the machine's memory, and only lets it talk to this machine (the proxy) |
 
 The settings for a public server, as `install.sh` writes them:
@@ -645,6 +645,7 @@ idle_days = 30
 max_file_mb = 8
 max_plugin_mb = 8
 max_total_mb = 6144
+max_files = 50000
 max_files_per_ip = 20
 max_mb_per_ip = 256
 messages_per_second = 600
@@ -653,7 +654,8 @@ connects_per_minute = 60
 
 These are the recommended values for a small public server (2 GB of memory, a 25-50 GB disk with
 the nightly backups on it): files up to 8 MiB keep a whole office's welcomes within the queues,
-6 GiB of files leaves room for a week of backups, and the per-address rates leave room for an
+6 GiB of files leaves room for a week of backups (50,000 files, so a
+public server fills by bytes, not by the default 1,000-file count), and the per-address rates leave room for an
 office behind one address.
 
 ### On a fresh Ubuntu server with install.sh
