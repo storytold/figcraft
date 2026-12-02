@@ -306,8 +306,8 @@ impl figcraft_plugin::Host for EngineHost<'_> {
             // A key the file doesn't hold is the command's to refuse.
             if let Some(image) = self.s.doc().ok().and_then(|d| d.images.get(&key)) {
                 let len = usize::try_from(image.byte_len()).unwrap_or(usize::MAX);
-                // The reply without its data (with the longest format name), then the data's
-                // base64, which JSON never escapes.
+                // The reply without its data (with a longest format name: "webp" and "tiff" are
+                // both 4 bytes), then the data's base64, which JSON never escapes.
                 let shell = crate::cmd::image::data_reply(&key, "webp", image, len, String::new()).to_string().len();
                 let max = Limits::default().max_message;
                 if shell.saturating_add(len.div_ceil(3).saturating_mul(4)) > max {
@@ -912,11 +912,12 @@ mod tests {
         use figcraft_plugin::Host as _;
         let mut s = Session::new();
         s.execute("file.new", &json!({})).unwrap();
-        let png = |len: usize| {
-            let mut b = b"\x89PNG\r\n\x1a\n".to_vec();
+        let image = |signature: &[u8], len: usize| {
+            let mut b = signature.to_vec();
             b.resize(len, 0);
             figcraft_doc::ImageData::new(Arc::new(b), 1, 1)
         };
+        let (png, tiff) = (|len| image(b"\x89PNG\r\n\x1a\n", len), |len| image(b"II*\0", len));
         /// A store that fails the test if anything loads from it.
         #[derive(Debug)]
         struct NeverLoad;
@@ -932,16 +933,23 @@ mod tests {
             }
         }
         let max = Limits::default().max_message;
+        // The largest TIFF (the longest format name, with webp) whose whole reply fits.
+        let reply = |len: usize| {
+            r#"{"bytes":,"data":"","format":"tiff","height":1,"image":"t","width":1}"#.len() + len.to_string().len() + len.div_ceil(3) * 4
+        };
+        let fits = (0..=max / 4 * 3).rev().find(|&len| reply(len) <= max).unwrap();
         let images = &mut s.doc_mut().unwrap().images;
-        images.insert("under".into(), png(max / 4 * 3 - 300));
+        images.insert("t".into(), tiff(fits));
+        images.insert("t+".into(), tiff(fits + 3));
         // Its base64 alone is the whole limit, so the reply's other fields pass it.
         images.insert("at".into(), png(max / 4 * 3));
         let huge = figcraft_doc::ImageData::MAX_BYTES;
         images.insert("lazy".into(), figcraft_doc::ImageData::lazy("lazy".into(), huge, 1, 1, Arc::new(NeverLoad)));
         let m = Manifest::parse(r#"{"id":"x.y","name":"X","main":"plugin.wasm"}"#).unwrap();
         let mut host = EngineHost { s: &mut s, manifest: &m, saves: 0, requests: 0 };
-        assert!(host.call("image.data", r#"{"image":"under"}"#).is_ok_and(|reply| reply.len() <= max), "fits, fields and all");
-        for key in ["at", "lazy"] {
+        let fitted = host.call("image.data", r#"{"image":"t"}"#).unwrap();
+        assert!(fitted.contains(r#""format":"tiff""#) && fitted.len() <= max, "fits, fields and all");
+        for key in ["t+", "at", "lazy"] {
             let refused = host.call("image.data", &json!({"image": key}).to_string());
             assert!(refused.is_err_and(|why| why.contains("too large")), "{key}");
         }
