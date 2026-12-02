@@ -29,3 +29,15 @@ jobs:
       packages: >-
         libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev
         libgtk-3-dev
+      # Temporary QA branch for #611. The production branch keeps the regular gate.
+      command: |
+        set -euo pipefail
+        cargo xtask parity
+        cat docs/parity-checklist.md
+        cargo test --locked -p figcraft-pdf --lib print_tests
+        cargo test --locked -p figcraft-pdf --lib without_annotations_the_pdf_has_no_links_and_the_page_is_the_same
+        cargo test --locked -p figcraft-engine --lib pdf_print_tests
+        cargo test --locked -p figcraft-ui-egui --lib print_ui::tests
+        cargo check --locked -p figcraft
+      artifact-name: figcraft-print-parity
+      artifact-path: docs/parity-checklist.md
