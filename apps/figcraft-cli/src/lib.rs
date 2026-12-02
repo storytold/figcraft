@@ -105,6 +105,7 @@ fn dispatch(cli: Cli, io: &mut Io) -> CliResult<i32> {
                 page: a.page,
                 node: a.node,
                 strict: a.strict,
+                layout: a.layout,
             };
             confined(&a.roots, || files::export(&a.file, &a.out, &target, io))
         }
