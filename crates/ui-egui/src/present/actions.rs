@@ -357,6 +357,11 @@ impl Presenter {
 /// window, are drawn from a smaller texture scaled up).
 const MAX_TEXTURE_PIXELS: f64 = 16_777_216.0;
 
+/// The most pixels a detail's margin grows it to (see [`detail_plan`]): half the whole-frame cap,
+/// since the whole texture, the detail texture and the worker's render and its converted image of
+/// the detail are held at once (#2879).
+const MAX_DETAIL_PIXELS: f64 = MAX_TEXTURE_PIXELS / 2.0;
+
 /// The pixel scale, at most `px`, at which `bounds` makes a texture the GPU takes (no side past
 /// its limit) of at most [`MAX_TEXTURE_PIXELS`].
 pub(super) fn texture_scale(ctx: &egui::Context, bounds: figcraft_geom::Rect, px: f64) -> f64 {
@@ -372,9 +377,10 @@ pub(super) fn texture_scale_for(bounds: figcraft_geom::Rect, px: f64, side: f64)
 
 /// The page area to draw at the full pixel scale `px` over the whole frame's capped texture, when
 /// that texture is below `px`: the part in `visible` with a margin (a quarter of its size each
-/// way, shrunk until the area makes a texture the GPU takes), inside `bounds`. `None` when the
-/// whole frame is already at `px`, or nothing of it is in view. When the view alone is past the
-/// caps it is returned all the same, and drawn at the scale [`texture_scale_for`] gives it.
+/// way, shrunk until the area makes a texture the GPU takes of at most [`MAX_DETAIL_PIXELS`]),
+/// inside `bounds`. `None` when the whole frame is already at `px`, or nothing of it is in view.
+/// When the view alone is past the caps it is returned all the same, and drawn at the scale
+/// [`texture_scale_for`] gives it (so a view up to [`MAX_TEXTURE_PIXELS`] stays at `px`).
 pub(super) fn detail_plan(bounds: figcraft_geom::Rect, visible: figcraft_geom::Rect, px: f64, side: f64) -> Option<figcraft_geom::Rect> {
     if texture_scale_for(bounds, px, side) >= px || !(px.is_finite() && px > 0.0) {
         return None;
@@ -383,7 +389,7 @@ pub(super) fn detail_plan(bounds: figcraft_geom::Rect, visible: figcraft_geom::R
     if !(view.width() > 0.0 && view.height() > 0.0 && view.width().is_finite() && view.height().is_finite()) {
         return None;
     }
-    let fits = |r: &figcraft_geom::Rect| r.width() * px <= side && r.height() * px <= side && r.area() * px * px <= MAX_TEXTURE_PIXELS;
+    let fits = |r: &figcraft_geom::Rect| r.width() * px <= side && r.height() * px <= side && r.area() * px * px <= MAX_DETAIL_PIXELS;
     let mut margin = 0.25;
     for _ in 0..8 {
         let r = view.inflate(view.width() * margin, view.height() * margin).intersect(bounds);

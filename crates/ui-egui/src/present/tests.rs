@@ -690,9 +690,15 @@ fn detail_plan_edge_cases() {
     // Partly outside: the part inside.
     let r = actions::detail_plan(bounds, R::new(0.0, -500.0, 1440.0, 360.0), 2.0, side).unwrap();
     assert!(r.y0 == 0.0 && r.y1 >= 360.0, "{r:?}");
-    // A view whose quarter margin passes the pixel cap gets a smaller margin that fits.
-    let r = actions::detail_plan(bounds, R::new(0.0, 3000.0, 1440.0, 5000.0), 2.0, side).unwrap();
-    assert!(r.height() > 2000.0 && r.height() < 3000.0 && r.width() * r.height() * 4.0 <= 16_777_216.0, "{r:?}");
+    // A view whose quarter margin passes the detail's pixel cap gets a smaller margin that fits,
+    // well under the whole frame's cap.
+    let r = actions::detail_plan(bounds, R::new(0.0, 3000.0, 1440.0, 4000.0), 2.0, side).unwrap();
+    assert!(r.height() > 1000.0 && r.height() < 1500.0 && r.width() * r.height() * 4.0 < 16_777_216.0 / 1.5, "{r:?}");
+    // A view past the detail's cap but not the whole frame's gets no margin, and is still drawn at
+    // device scale.
+    let big = R::new(0.0, 1000.0, 1440.0, 3000.0);
+    assert_eq!(actions::detail_plan(bounds, big, 2.0, side), Some(big));
+    assert_eq!(actions::texture_scale_for(big, 2.0, side), 2.0);
     // A view past the caps by itself is returned as it is.
     let tall = R::new(0.0, 1000.0, 1440.0, 5000.0);
     assert_eq!(actions::detail_plan(bounds, tall, 2.0, side), Some(tall));
