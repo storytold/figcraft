@@ -364,7 +364,7 @@ pub(crate) fn export_dialog(app: &mut FigApp, format: &str) {
         let Some(r) = app.run("variable.export", json!({"format": format})) else { return };
         let text = r["text"].as_str().unwrap_or_default();
         if app.services.download(&name, text.as_bytes()) {
-            app.toast(trf("Exported {file}", &[("file", &name)]));
+            exported(app, &name, &r);
         } else {
             app.toast(tr("Couldn't download the variables"));
         }
@@ -373,10 +373,23 @@ pub(crate) fn export_dialog(app: &mut FigApp, format: &str) {
     let format = format.to_owned();
     let ext = ext.to_owned();
     app.pick_save(tr("Export variables"), &name, &[&ext], move |app, p| {
-        if app.run("variable.export", json!({"format": format, "path": p.to_string_lossy()})).is_some() {
+        if let Some(r) = app.run("variable.export", json!({"format": format, "path": p.to_string_lossy()})) {
             let file = p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-            app.toast(trf("Exported {file}", &[("file", &file)]));
+            exported(app, &file, &r);
         }
+    });
+}
+
+/// Say the export is done and, when the engine left something out, how much and the first thing.
+fn exported(app: &mut FigApp, file: &str, r: &Value) {
+    let warnings = r["warnings"].as_array().map(Vec::as_slice).unwrap_or_default();
+    app.toast(match warnings.first() {
+        None => trf("Exported {file}", &[("file", &file)]),
+        Some(first) => trn(
+            "Exported {file} with {n} warnings, first: {warning}",
+            warnings.len(),
+            &[("file", &file), ("warning", &first.as_str().unwrap_or_default())],
+        ),
     });
 }
 

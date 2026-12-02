@@ -790,6 +790,7 @@ name = "English"
 "Export {name}" = "Export {name}"
 "Export {n} layers" = { one = "Export {n} layer", other = "Export {n} layers" }
 "Exported {file}" = "Exported {file}"
+"Exported {file} with {n} warnings, first: {warning}" = { one = "Exported {file} with {n} warning: {warning}", other = "Exported {file} with {n} warnings, first: {warning}" }
 "Exported {name}" = "Exported {name}"
 "Exported {name}; {n} kinds of content were changed or left out" = { one = "Exported {name}; {n} kind of content was changed or left out", other = "Exported {name}; {n} kinds of content were changed or left out" }
 "Exported {name}; {n} kinds of content were left out" = { one = "Exported {name}; {n} kind of content was left out", other = "Exported {name}; {n} kinds of content were left out" }
