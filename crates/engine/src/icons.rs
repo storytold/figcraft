@@ -321,9 +321,11 @@ fn download(_: &mut Session, p: &Value) -> Result<Value> {
 /// `icons.search`: icon names matching a query, in the installed libraries.
 fn search_cmd(_: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "icons.search";
-    let libs: Vec<&'static Library> = match p.get("library") {
-        Some(_) => vec![lib_param(CMD, p)?],
-        None => LIBRARIES.iter().filter(|l| installed(l)).collect(),
+    // Without a library, a variant only some libraries have searches just those.
+    let libs: Vec<&'static Library> = match (p.get("library"), string(p, "variant")) {
+        (Some(_), _) => vec![lib_param(CMD, p)?],
+        (None, Some(v)) => LIBRARIES.iter().filter(|l| installed(l) && l.variants.contains(&v.as_str())).collect(),
+        (None, None) => LIBRARIES.iter().filter(|l| installed(l)).collect(),
     };
     let query = string(p, "query").unwrap_or_default();
     let limit = num(p, "limit").map_or(200, |n| n.clamp(1.0, 2000.0) as usize);
