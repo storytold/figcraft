@@ -23,6 +23,7 @@ fn exact_hosts_and_read_only_methods_from_api_9() {
         json!({"allowedDomains": ["https://example.org"]}),
         json!({"allowedDomains": ["example.org/path"]}),
         json!({"allowedDomains": ["localhost"]}),
+        json!({"allowedDomains": ["10.0.0.5"]}),
         json!({"allowedDomains": ["-bad.example.org"]}),
         json!({"allowedDomains": ["example.org", "EXAMPLE.org"]}),
         json!({"allowedDomains": ["example.org"], "methods": ["POST"]}),

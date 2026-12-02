@@ -144,7 +144,13 @@ fn importing_a_plugin_that_reads_the_web_needs_confirmation() {
     let checked = import(&mut s, &m, &[], json!({"check": true})).unwrap();
     assert_eq!(checked["permissions"]["network"]["methods"], json!(["GET", "HEAD"]), "{checked}");
     assert!(s.prefs.plugins.is_empty(), "neither refusal nor check installs it");
-    import(&mut s, &m, &[], json!({"confirm": true})).unwrap();
+    // Approving what was shown imports only that: other hosts ask again.
+    let shown = checked["permissions"]["network"].clone();
+    let mut other = shown.clone();
+    other["allowedDomains"] = json!(["other.example.org"]);
+    assert!(import(&mut s, &m, &[], json!({"confirm": other})).is_err());
+    assert!(s.prefs.plugins.is_empty());
+    import(&mut s, &m, &[], json!({"confirm": shown})).unwrap();
     assert_eq!(s.prefs.plugins.len(), 1);
 }
 

@@ -173,12 +173,13 @@ pub(crate) fn picked(app: &mut FigApp, path: String) {
         Ok(manifest) if manifest.permissions.network.is_some() => {
             app.ui.plugins_manage.import = Some(InstalledPlugin { manifest, path: Some(path), source: None });
         }
-        _ => import(app, &path, false),
+        _ => import(app, &path, Value::Bool(false)),
     }
 }
 
-/// Import the plugin whose manifest is at `path`; `confirm` approves the network access it asks for.
-fn import(app: &mut FigApp, path: &str, confirm: bool) {
+/// Import the plugin whose manifest is at `path`; `confirm` is the network access the user approved
+/// (the engine refuses a manifest that now asks for other access).
+fn import(app: &mut FigApp, path: &str, confirm: Value) {
     if let Some(v) = app.run("plugin.import", json!({"path": path, "confirm": confirm})) {
         app.toast(trf("Imported {name}", &[("name", &v["name"].as_str().unwrap_or(tr("the plugin")))]));
     }
@@ -219,7 +220,7 @@ fn import_confirm_window(app: &mut FigApp, ctx: &Context) {
         app.ui.plugins_manage.import = None;
     }
     if import_it && let Some(path) = &p.path {
-        import(app, path, true);
+        import(app, path, json!(net));
     }
 }
 

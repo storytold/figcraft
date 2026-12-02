@@ -157,7 +157,9 @@ impl Network {
                     && !l.ends_with('-')
                     && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
             };
-            if d.len() > 253 || !d.contains('.') || !d.split('.').all(label) {
+            // A name, not an address: its last label has a letter (so `10.0.0.5` isn't one).
+            let named = d.rsplit('.').next().is_some_and(|tld| tld.bytes().any(|b| b.is_ascii_alphabetic()));
+            if d.len() > 253 || !d.contains('.') || !named || !d.split('.').all(label) {
                 return Err(format!(
                     "`{}` in `permissions.network.allowedDomains` isn't an exact host name like catalogue.example.org (no wildcards, ports or paths)",
                     truncate(d)

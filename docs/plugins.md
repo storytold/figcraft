@@ -133,13 +133,16 @@ directories) stay closed to plugins.
 - FigCraft sends the request itself, with no cookies, sign-ins or other credentials of yours, and
   follows no redirects: the plugin gets the redirect (`status` and `location`) and may ask for the
   new address, which is checked again.
+- No proxy is used, and an address that resolves to this computer or the local network is refused
+  when it connects (a host name, not an IP address, goes in the manifest).
 - A run (and each panel or widget callback) makes 8 requests at most. Each waits 10 seconds at
   most, and the app waits with it. A response over 4 MB fails.
 - The plugin gets `{status, url, contentType, location?, body}`, with `bodyBase64` instead of `body`
   when the response isn't text.
 - Importing such a plugin asks first: Plugins ▸ Import plugin from manifest shows the hosts and
-  **Import** installs it (`plugin.import` needs `confirm: true`; `check: true` reports what a manifest
-  asks for without installing it). Manage plugins lists the hosts under the plugin. A plugin
+  **Import** installs it if the manifest still asks for exactly those hosts (`plugin.import` needs
+  `confirm: true`, or the `permissions.network` that was shown; `check: true` reports what a
+  manifest asks for without installing it). Manage plugins lists the hosts under the plugin. A plugin
   directory can't show the hosts yet, so it neither publishes nor installs such plugins.
 - A session confined to automation roots (`figcraft-cli mcp`) makes no requests, as it reaches no
   server. The browser build runs no plugins.

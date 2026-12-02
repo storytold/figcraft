@@ -573,15 +573,25 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     };
     figcraft_plugin::check_module(&wasm, &Limits::default()).map_err(|e| plugin_error(&manifest.name, e))?;
     let mut out = describe(s, &InstalledPlugin { manifest: manifest.clone(), path: path.clone(), source: None });
-    let flag = |key| get(p, key) == Some(&Value::Bool(true));
-    if flag("check") {
+    if get(p, "check") == Some(&Value::Bool(true)) {
         out["loaded"] = json!(false);
         out["imported"] = json!(false);
         return Ok(out);
     }
-    if let Some(net) = manifest.permissions.network.as_ref().filter(|_| !flag("confirm")) {
-        let (hosts, methods) = (net.allowed_domains.join(", "), net.methods.join(", "));
-        return Err(bad(cmd, format!("{} asks to reach {hosts} ({methods}): check that (`check: true`) and pass `confirm: true`", manifest.name)));
+    if let Some(net) = &manifest.permissions.network {
+        // `true`, or the network permission that was shown: a manifest changed since then asks again.
+        let confirmed = match get(p, "confirm") {
+            Some(Value::Bool(true)) => true,
+            Some(shown @ Value::Object(_)) => serde_json::to_value(net).ok().as_ref() == Some(shown),
+            _ => false,
+        };
+        if !confirmed {
+            let (hosts, methods) = (net.allowed_domains.join(", "), net.methods.join(", "));
+            return Err(bad(
+                cmd,
+                format!("{} asks to reach {hosts} ({methods}): check that (`check: true`) and pass `confirm: true`", manifest.name),
+            ));
+        }
     }
     out["replaced"] = json!(register(s, InstalledPlugin { manifest, path, source: None }, wasm));
     out["loaded"] = json!(true);
@@ -803,7 +813,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "plugin.import",
             "Import plugin from manifest…",
-            "{path (figcraft-plugin.json or its folder) | manifest (object or JSON text), wasm (base64), check? (true: only report what it asks for), confirm? (true: required when it asks for network access)} replaces a plugin with the same id",
+            "{path (figcraft-plugin.json or its folder) | manifest (object or JSON text), wasm (base64), check? (true: only report what it asks for), confirm? (true, or the `permissions.network` shown: required when it asks for network access)} replaces a plugin with the same id",
             false,
             import
         ),
