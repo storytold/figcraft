@@ -26,6 +26,8 @@ fn reset_for_reconnect(live: &mut Live) {
     live.chats.clear();
     live.chat.clear();
     live.spotlight = None;
+    // What the dropped connection had waiting goes again once it is back.
+    live.upload_bytes = (0, 0);
     if let Some(c) = live.client.as_mut() {
         c.disconnect();
     }
@@ -238,6 +240,9 @@ impl Session {
                 }
                 let server = live.server.clone();
                 live.published = Some(p.clone());
+                // The server has the file: its answer is the confirmation.
+                live.confirmed_at = Some(crate::cmd::comment::now_secs());
+                live.unconfirmed_since = None;
                 self.online_published(&server, &p);
             }
             Event::Shared(Ok(links)) => {
@@ -253,6 +258,7 @@ impl Session {
             }
             Event::Shared(Err(why)) => self.message = Some(format!("The file is on the server, but couldn't be shared: {why}")),
             Event::Hosting(info) => live.hosting = Some(clean_hosting(info)),
+            Event::Upload { sent, total } => live.upload_bytes = (sent, total),
             Event::Reported(error) => {
                 self.message =
                     Some(error.map_or_else(|| "Your report was sent to the server's operator".into(), |e| format!("The report wasn't sent: {e}")));
