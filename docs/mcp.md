@@ -1586,7 +1586,7 @@ default mode's named after the collection and the others after the collection an
 identifiers kept apart, aliases are resolved to their value in that mode) or as Uno Platform theme
 resources (`format: "uno"`: one C# file, a `VariableResources` class deriving from `ResourceDictionary`
 for `Resources.MergedDictionaries`; a collection of two or more modes fills the `Light` and `Dark`
-theme dictionaries with the modes of those names, else its first two, other modes left out with a
+theme dictionaries, each with the mode of its name, else the first mode the other theme doesn't take; other modes left out with a
 warning, and a collection of one mode the dictionary itself, except a variable whose value differs
 by theme (an alias into a themed collection), which goes in both themes; colours as `SolidColorBrush`, numbers
 that measure corner radii as `CornerRadius` and other numbers as `double`, strings and `bool`s; keys
