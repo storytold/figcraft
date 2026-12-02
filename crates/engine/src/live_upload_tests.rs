@@ -41,6 +41,19 @@ fn publishing_goes_from_preparing_to_saved_only_when_the_server_answers() {
 }
 
 #[test]
+fn a_publish_that_fails_before_the_server_answers_says_so() {
+    let (mut s, script) = session();
+    s.execute("collab.publish", &json!({"server": "ws://127.0.0.1:1/?key=k"})).unwrap();
+    push(&script, vec![Event::Status(Status::Connecting), Event::Upload { sent: 400, total: 1000 }]);
+    s.live_poll();
+    assert_eq!(stage(&s), "uploading");
+    push(&script, vec![Event::Status(Status::Failed { reason: "gone".into() })]);
+    s.live_poll();
+    assert_eq!(s.live_summary()["upload"], json!({"stage": "failed", "reason": "gone"}));
+    assert!(s.live_summary()["confirmedAt"].is_null(), "the server never had the file");
+}
+
+#[test]
 fn an_edit_waits_for_the_server_and_a_dropped_connection_keeps_it_waiting() {
     let (mut s, script) = session();
     let mut doc = figcraft_doc::Document::new("Team file");

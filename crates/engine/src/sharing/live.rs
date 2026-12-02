@@ -158,6 +158,8 @@ pub struct Live {
     pub confirmed_at: Option<u64>,
     /// Since when something of yours has been on its way and not confirmed.
     unconfirmed_since: Option<web_time::Instant>,
+    /// A publish stopped before the server had the file: its failure is the upload's.
+    publish_failed: bool,
 }
 
 /// What's kept of a session you joined once it can't go on by itself. The tab stays yours to work
@@ -212,7 +214,12 @@ impl Live {
     /// is; any other goes back to no session.
     fn strand(&mut self) {
         self.hold();
-        let Some(held) = self.stranded.take() else { return self.reset() };
+        let Some(held) = self.stranded.take() else {
+            let publishing = self.publishing();
+            self.reset();
+            self.publish_failed = publishing;
+            return;
+        };
         *self = Live {
             id: self.id,
             tab: self.tab,
@@ -254,9 +261,8 @@ impl Live {
     pub fn upload(&self) -> Option<Upload> {
         let changes = self.client.as_ref().map_or(0, Client::pending);
         let (sent, total) = self.upload_bytes;
-        // Connecting with a tab already chosen and nobody's welcome yet: a publish.
-        let publishing = self.status == Status::Connecting && self.info.is_none() && self.doc_uid.is_some();
-        let joined = self.role() == Some(Role::Guest) || publishing || self.published.is_some();
+        let publishing = self.publishing();
+        let joined = self.role() == Some(Role::Guest) || publishing || self.published.is_some() || self.publish_failed;
         let viewing = self.info.as_ref().is_some_and(|i| i.access == Access::View);
         match &self.status {
             _ if !joined || viewing => None,
@@ -270,6 +276,11 @@ impl Live {
             _ if changes > 0 => Some(Upload::Waiting { changes }),
             _ => Some(Upload::Saved),
         }
+    }
+
+    /// Connecting with a tab already chosen and nobody's welcome yet: a publish.
+    fn publishing(&self) -> bool {
+        self.status == Status::Connecting && self.info.is_none() && self.doc_uid.is_some()
     }
 
     /// How long something of yours has been on its way to the server unconfirmed.
