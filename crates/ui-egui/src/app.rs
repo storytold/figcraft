@@ -42,6 +42,8 @@ impl FigApp {
             panels_unsaved: false,
             control_queue: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
+            async_control: crate::control_async::AsyncControl::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             chat: crate::chat::Chat::default(),
             control_waits: Default::default(),
             control_input: Vec::new(),

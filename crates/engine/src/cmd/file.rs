@@ -27,8 +27,8 @@ pub(crate) use export::FORBIDDEN_FILE_NAME_CHARS;
 use export::add_member;
 pub(super) use export::export_setting;
 pub use export::{
-    ExportJob, backdrop_layers, copy_png, drawn_layers, export_area, export_bytes, export_bytes_with, export_jobs, export_scale, exportable_layers,
-    fig_bytes, frames_pdf, jobs_for, penpot_bytes, safe_file_name,
+    ExportJob, backdrop_layers, copy_png, drawn_layers, export_area, export_bytes, export_bytes_with, export_ids, export_jobs, export_scale,
+    exportable_layers, fig_bytes, frames_pdf, jobs_for, penpot_bytes, safe_file_name,
 };
 use export::{export, export_frames_pdf, export_layers, pdf_bytes};
 use load::font_report;
@@ -43,8 +43,10 @@ use open::append_pages;
 pub(crate) use open::open;
 use open::{import, open_recent, refresh, revert};
 pub(crate) use save::save_ends_preview;
+#[cfg(not(target_arch = "wasm32"))]
+pub use save::{CompletedNativeSave, PreparedNativeSave};
 pub use save::{FileSnapshot, file_bytes, file_bytes_at, thumbnail};
-use save::{color_profile, mark_saved, save, save_as};
+use save::{cancel_saves, color_profile, mark_saved, save, save_as};
 pub use version::MAX_AUTOSAVES;
 pub(crate) use version::{add_version, keep_in_history, read_version, unique_id};
 use version::{autosave, restore_version, save_version, version_index, version_json, version_list};
@@ -471,6 +473,7 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Disabled("file.close".into(), "the document has unsaved changes (pass force: true to discard)".into()));
     }
     let uid = ds.uid;
+    cancel_saves(s, uid);
     let active_uid = s.docs.get(s.active).map(|d| d.uid);
     s.remember_view(i);
     s.remove_tabs(|d| d.uid == uid);
@@ -495,6 +498,9 @@ fn cycle_doc(s: &mut Session, dir: i64) -> Result<Value> {
 
 #[cfg(test)]
 mod rest_import_tests;
+
+#[cfg(test)]
+mod background_save_tests;
 
 #[cfg(test)]
 mod staging_write_tests;

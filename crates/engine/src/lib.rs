@@ -171,6 +171,9 @@ pub struct Session {
     pub events: Arc<events::EventLog>,
     /// Events recorded inside a group: (kind, document, path, data).
     pending_events: Vec<(String, String, Option<String>, Value)>,
+    /// Each background save still to replace a tab's file (the tab's uid): reverting or closing
+    /// the tab shuts its gate, so the file keeps what the tab went back to (`cmd::file::cancel_saves`).
+    pub(crate) save_gates: Vec<(u64, std::sync::Weak<std::sync::Mutex<bool>>)>,
     /// The AI agent the running command is for ([`Session::execute_as`]), as comments are signed
     /// (`"Claude (agent)"`); `None` for the user.
     pub agent: Option<String>,

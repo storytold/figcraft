@@ -23,6 +23,8 @@ pub mod chat;
 pub mod cjk;
 mod combo_menu;
 pub mod control;
+#[cfg(not(target_arch = "wasm32"))]
+mod control_async;
 pub mod dialogs;
 pub mod framework;
 pub mod home;
@@ -64,6 +66,8 @@ mod chat_tests;
 mod cjk_ui_size_tests;
 #[cfg(test)]
 mod code_connect_panel_tests;
+#[cfg(test)]
+mod control_async_tests;
 #[cfg(test)]
 mod emoji_font_tests;
 #[cfg(test)]
@@ -970,6 +974,9 @@ pub struct FigApp {
     panels_unsaved: bool,
     /// Control-channel requests waiting for the next frame.
     pub control_queue: Vec<ControlRequest>,
+    /// Off-UI-thread workers for slow control requests (`file.save` and `ui.render`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async_control: control_async::AsyncControl,
     /// The in-app agent's panel: its conversation, the provider settings and the worker thread.
     #[cfg(not(target_arch = "wasm32"))]
     pub chat: chat::Chat,
