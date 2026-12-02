@@ -50,6 +50,8 @@ pub static MENU: &[MenuItem] = &[
     // FigCraft's own (in `OWN`): the prototype as one HTML file to open offline.
     m!("File", "Export prototype as HTML…", "file.exportPrototypeHtml"),
     m!("File", "Export selection as SVG…", "file.exportSvg"),
+    // FigCraft's own for now: the reference menu's Print is the browser's.
+    m!("File", "Print…", "file.print"),
     m!("File", SEP, ""),
     m!("File", "Duplicate", "file.duplicate"),
     m!("File", "Rename", "file.rename"),

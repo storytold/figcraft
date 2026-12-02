@@ -28,10 +28,10 @@ pub(crate) use export::FORBIDDEN_FILE_NAME_CHARS;
 use export::add_member;
 pub(super) use export::export_setting;
 pub use export::{
-    ExportJob, backdrop_layers, copy_png, drawn_layers, export_area, export_bytes, export_bytes_with, export_ids, export_jobs, export_scale,
-    exportable_layers, fig_bytes, frames_pdf, jobs_for, penpot_bytes, safe_file_name,
+    ExportJob, PrintPlan, PrintSheet, backdrop_layers, copy_png, drawn_layers, export_area, export_bytes, export_bytes_with, export_ids, export_jobs,
+    export_scale, exportable_layers, fig_bytes, frames_pdf, jobs_for, penpot_bytes, print_plan, printable_frames, safe_file_name,
 };
-use export::{export, export_frames_pdf, export_layers, pdf_bytes};
+use export::{export, export_frames_pdf, export_layers, pdf_bytes, print_dialog};
 use export_html::export_prototype_html;
 use load::font_report;
 pub use load::{MAX_DOCUMENT_FILE, load, load_bytes, load_path};
@@ -223,6 +223,13 @@ pub fn specs() -> Vec<CommandSpec> {
             s.doc_mut()?.name = name;
             ok()
         }),
+        spec!(
+            "file.print",
+            "Print",
+            "{}  opens the Print dialog (programmatic calls never print: choose a printer and confirm in the dialog); returns {frames: how many frames the page would print}",
+            false,
+            print_dialog
+        ),
         spec!(
             "file.colorProfile",
             "Color profile",
