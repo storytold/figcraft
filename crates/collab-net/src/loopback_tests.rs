@@ -675,9 +675,11 @@ fn quiet_guests_stay_and_silent_connections_are_dropped() {
     host.stop();
 }
 
-/// A relay to `upstream` passing what the client sends at about `rate` bytes a second (a slow
-/// uplink), and what comes back at full speed.
-fn slow_uplink(upstream: SocketAddr, rate: usize) -> SocketAddr {
+/// A relay to `upstream` that holds up what the client sends for `stall` once `after` bytes of it
+/// have gone (an uplink busy with them), then passes everything at full speed; what comes back
+/// always goes at full speed. Holding it up, rather than trickling it, keeps the client's writer
+/// waiting however much the system buffers for it: Linux takes a few MiB before a send blocks.
+fn stalled_uplink(upstream: SocketAddr, after: usize, stall: Duration) -> SocketAddr {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {
@@ -686,12 +688,15 @@ fn slow_uplink(upstream: SocketAddr, rate: usize) -> SocketAddr {
             let (mut back, mut to) = (up.try_clone().unwrap(), client.try_clone().unwrap());
             std::thread::spawn(move || std::io::copy(&mut back, &mut to));
             std::thread::spawn(move || {
-                let mut buf = vec![0u8; rate / 20];
+                let (mut buf, mut passed) = (vec![0u8; 64 << 10], 0);
                 while let Ok(n @ 1..) = client.read(&mut buf) {
+                    if passed < after && passed + n >= after {
+                        std::thread::sleep(stall);
+                    }
+                    passed += n;
                     if up.write_all(&buf[..n]).is_err() {
                         break;
                     }
-                    std::thread::sleep(Duration::from_secs_f64(n as f64 / rate as f64));
                 }
                 let _ = up.shutdown(std::net::Shutdown::Write);
             });
@@ -706,7 +711,8 @@ fn slow_uplink(upstream: SocketAddr, rate: usize) -> SocketAddr {
 fn a_slow_upload_outlasts_the_idle_timeout() {
     let (mut host, mut hp, invite) = start();
     let addr: SocketAddr = invite.server.host.parse().unwrap();
-    let slow = Invite { server: crate::invite::Endpoint::plain(slow_uplink(addr, 1 << 20).to_string()), ..invite };
+    let slow = stalled_uplink(addr, 1 << 20, Duration::from_secs(3));
+    let slow = Invite { server: crate::invite::Endpoint::plain(slow.to_string()), ..invite };
     let mut cfg = quick(GuestConfig::new(slow, "Ada".into()));
     cfg.limits.idle_timeout = Duration::from_secs(1);
     cfg.limits.keepalive = Duration::from_millis(200);
@@ -716,9 +722,10 @@ fn a_slow_upload_outlasts_the_idle_timeout() {
     // Ready: it sends now (a message given while it is still joining is left to the sync client).
     gp.wait("ready", |e| e.iter().any(|e| matches!(e, Event::Signal(_, s) if s.kind == Signal::READY)));
     let ada = gp.me();
-    // About three seconds' worth on this link (the host reads it whole, then drops it as
-    // oversized); what follows it on the same connection arrives only if that connection lasted.
-    g.send(ClientMsg::Signal(Signal::chat(&"x".repeat(3 << 20))));
+    // Held up for three idle timeouts, and larger than what the system buffers, so the writer is
+    // still sending it (the host reads it whole, then drops it as oversized); what follows it on
+    // the same connection arrives only if that connection lasted.
+    g.send(ClientMsg::Signal(Signal::chat(&"x".repeat(15 << 20))));
     g.send(ClientMsg::Signal(Signal::chat("hi")));
     hp.wait("what followed the upload", |e| e.iter().any(|e| matches!(e, Event::Signal(id, s) if *id == ada && s.text == "hi")));
     gp.events.extend(gp.inbox.drain());

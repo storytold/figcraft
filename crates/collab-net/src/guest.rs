@@ -386,7 +386,8 @@ fn read_loop(mut ws: WebSocket<Duplex>, ctx: &ReaderCtx) {
     let mut seen = Seen::default();
     let mut grace = false;
     let outcome = loop {
-        match ws.read() {
+        // Heard from the host: its next silence counts again.
+        match ws.read().inspect(|_| grace = false) {
             Ok(Message::Binary(b)) => match message::decode_server(&b, ctx.cfg.limits.max_server_message) {
                 Ok(m) => {
                     let welcomed = || {
