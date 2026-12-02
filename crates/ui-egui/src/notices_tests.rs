@@ -1,13 +1,24 @@
 //! The tab bar's notifications (#2946), drawn headless: the bell names its unread count and opens
-//! the list, a message's Copy puts its text on the clipboard, closing marks them read and Clear
-//! all empties the list; the control channel does the same.
+//! the list, a message's Copy puts its text on the clipboard (never from an injected click),
+//! closing marks them read and Clear all empties the list; the control channel does the same.
 
-use egui::{Event, Modifiers, PointerButton, Pos2};
+use std::sync::{Arc, Mutex};
+
+use egui::Pos2;
 use figcraft_engine::Session;
 use serde_json::json;
 
 use crate::layers_drag_tests::Ui;
 use crate::plugins_browse_tests::{centre, click, named};
+
+/// Services whose system clipboard is a string.
+struct Clipboard(Arc<Mutex<Option<String>>>);
+
+impl crate::Services for Clipboard {
+    fn clipboard_set_text(&mut self, s: &str) {
+        *self.0.lock().unwrap() = Some(s.to_owned());
+    }
+}
 
 fn at(u: &mut Ui, label: &str) -> Pos2 {
     centre(named(u, label).first().unwrap_or_else(|| panic!("{label} shows")))
@@ -26,17 +37,15 @@ fn the_bell_lists_missed_messages_copies_one_and_clears_them() {
     click(&mut u, bell);
     assert!(u.app.ui.notices.is_open());
 
+    let clipboard = Arc::new(Mutex::new(None));
+    u.app.services = Box::new(Clipboard(clipboard.clone()));
     let copy = at(&mut u, "Copy");
-    u.frame(vec![
-        Event::PointerMoved(copy),
-        Event::PointerButton { pos: copy, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
-    ]);
-    let up = Event::PointerButton { pos: copy, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
-    let out = u.frame_output(vec![up]);
-    assert!(
-        out.platform_output.commands.contains(&egui::OutputCommand::CopyText("Second thing".into())),
-        "the newest message's Copy copies its text"
-    );
+    u.app.control_synthetic = true;
+    click(&mut u, copy);
+    assert_eq!(*clipboard.lock().unwrap(), None, "an injected click leaves the system clipboard alone");
+    u.app.control_synthetic = false;
+    click(&mut u, copy);
+    assert_eq!(clipboard.lock().unwrap().as_deref(), Some("Second thing"), "the newest message's Copy copies its text");
 
     // The bell again closes the list, and what it showed is read.
     click(&mut u, bell);
@@ -61,6 +70,8 @@ fn the_control_channel_opens_closes_and_clears_the_list() {
     assert_eq!(open["notices"]["items"][0]["text"], json!("Saved"));
     let closed = set(&mut u, json!(false)).unwrap();
     assert_eq!(closed["notices"]["unread"], json!(0), "closing marks them read");
+    u.app.toast("Exported");
+    assert_eq!(set(&mut u, json!(false)).unwrap()["notices"]["unread"], json!(0), "closing a closed list marks them read too");
     assert!(set(&mut u, json!(3)).is_err(), "anything else is refused");
     let cleared = set(&mut u, json!("clear")).unwrap();
     assert_eq!(cleared["notices"]["items"], json!([]));

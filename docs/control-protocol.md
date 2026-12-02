@@ -433,7 +433,8 @@ was marked ready for dev), `devCompareMode` (`sideBySide|overlay`) and `devCompa
 overlay slider, 0–1), `annotationFilter` (`all`, `none` for uncategorised, or a category id or name:
 the annotations the canvas shows). `resetFrameStats` (true: start `framesDrawn`,
 `frameTimes` and `repaintCauses` over). `notices` (true opens the tab bar's notifications list,
-false closes it and marks every message read, `"clear"` empties it). Returns `ui.inspect` (which reports `stylePicker`,
+refused in a view-only window, which has no tab bar; false closes it and marks every message read,
+`"clear"` empties it). Returns `ui.inspect` (which reports `stylePicker`,
 `stylePickerView`, `comments`: `open`, `draft`, `filter`, `sort`, `search`, `editing` and the
 `mentions` the picker offers, `devCompare` (`{id, mode, split, version}` or `null`), `devFocus` (the frame the
 focus view shows, or `null`), `annotationFilter` and `notices`: `{open, unread, items}`, the

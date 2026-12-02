@@ -1421,6 +1421,7 @@ fn ui_set_panels(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), Strin
     }
     // The notifications list: true opens it, false closes it (marking them read), "clear" empties it.
     match p.get("notices") {
+        Some(Value::Bool(true)) if app.ui.view_only.is_some() => return Err("a view-only window has no notifications list".into()),
         Some(Value::Bool(open)) => app.ui.notices.set_open(*open),
         Some(Value::String(s)) if s == "clear" => app.ui.notices.clear(),
         Some(v) => return Err(format!("`notices` takes true, false or \"clear\", not {v}")),

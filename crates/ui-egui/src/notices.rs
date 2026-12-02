@@ -36,14 +36,12 @@ pub struct Notices {
 }
 
 impl Notices {
-    /// Keep `text`, shown at `at`. The same message again (a retry, a repeated click) moves the
-    /// newest entry's time instead of filling the list with copies.
+    /// Keep `text`, shown at `at`. The same message again (a retry, a repeated click) moves its
+    /// entry to the top instead of filling the list with copies.
     pub fn push(&mut self, text: &str, at: u64) {
-        if let Some(last) = self.list.back_mut().filter(|n| n.text == text) {
-            (last.at, last.read) = (at, false);
-            return;
-        }
-        if self.list.len() == KEEP {
+        if let Some(i) = self.list.iter().position(|n| n.text == text) {
+            self.list.remove(i);
+        } else if self.list.len() == KEEP {
             self.list.pop_front();
         }
         self.list.push_back(Notice { text: text.to_owned(), at, read: false });
@@ -57,16 +55,13 @@ impl Notices {
         self.pop.is_some()
     }
 
-    /// Open or close the list; closing it marks every message read.
+    /// Open or close the list; closing it (also when it was closed) marks every message read.
     pub fn set_open(&mut self, open: bool) {
-        if open == self.is_open() {
-            return;
-        }
-        if open {
-            self.pop = Some(Popover::new("notices", tr("Notifications")).width(WIDTH).pad(12.0));
-        } else {
+        if !open {
             self.pop = None;
             self.list.iter_mut().for_each(|n| n.read = true);
+        } else if self.pop.is_none() {
+            self.pop = Some(Popover::new("notices", tr("Notifications")).width(WIDTH).pad(12.0));
         }
     }
 
@@ -109,6 +104,7 @@ fn list(app: &mut FigApp, ctx: &egui::Context, t: &Tokens, anchor: Rect) {
     let at = pos2((anchor.max.x - WIDTH).max(8.0), anchor.max.y + 4.0);
     let notices = &mut app.ui.notices;
     let mut clear = false;
+    let mut copy = None;
     let close = pop.show(ctx, Open::At(at), Hold { rects: &[anchor], escape: false }, |ui| {
         if notices.list.is_empty() {
             ui.label(egui::RichText::new(tr("No notifications")).color(t.text_secondary));
@@ -116,13 +112,20 @@ fn list(app: &mut FigApp, ctx: &egui::Context, t: &Tokens, anchor: Rect) {
         }
         egui::ScrollArea::vertical().max_height(LIST_HEIGHT).auto_shrink([false, true]).show(ui, |ui| {
             for (i, n) in notices.list.iter().enumerate().rev() {
-                row(ui, t, i, n);
+                if row(ui, t, i, n) {
+                    copy = Some(n.text.clone());
+                }
             }
         });
         ui.add_space(8.0);
         clear = widgets::button(ui, tr("Clear all"), false, true).clicked();
     });
     notices.pop = Some(pop);
+    if let Some(text) = copy {
+        // Through the app, which keeps an injected (control channel) click off the system clipboard.
+        app.clipboard_set_text(&text);
+    }
+    let notices = &mut app.ui.notices;
     if clear {
         notices.clear();
     }
@@ -131,8 +134,10 @@ fn list(app: &mut FigApp, ctx: &egui::Context, t: &Tokens, anchor: Rect) {
     }
 }
 
-/// A message: a dot while unread, its text (selectable), when it showed, and a Copy button.
-fn row(ui: &mut Ui, t: &Tokens, i: usize, n: &Notice) {
+/// A message: a dot while unread, its text (selectable), when it showed, and a Copy link; true
+/// when Copy was clicked.
+fn row(ui: &mut Ui, t: &Tokens, i: usize, n: &Notice) -> bool {
+    let mut copy = false;
     ui.push_id(i, |ui| {
         ui.horizontal_top(|ui| {
             let (dot, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
@@ -144,14 +149,13 @@ fn row(ui: &mut Ui, t: &Tokens, i: usize, n: &Notice) {
                 ui.add(egui::Label::new(egui::RichText::new(&n.text).font(regular(12.0)).color(t.text)).selectable(true).wrap());
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(crate::canvas::comments::ago_long(n.at)).font(regular(11.0)).color(t.text_secondary));
-                    if ui.link(egui::RichText::new(tr("Copy")).font(regular(11.0))).clicked() {
-                        ui.ctx().copy_text(n.text.clone());
-                    }
+                    copy = ui.link(egui::RichText::new(tr("Copy")).font(regular(11.0))).clicked();
                 });
             });
         });
         ui.add_space(6.0);
     });
+    copy
 }
 
 #[cfg(test)]
@@ -164,9 +168,11 @@ mod tests {
         n.push("a", 1);
         n.set_open(true);
         n.set_open(false);
-        n.push("a", 2);
-        assert_eq!(n.list.len(), 1, "the same message again is one entry");
-        assert_eq!(n.unread(), 1, "shown again, it is unread again");
+        n.push("b", 2);
+        n.push("a", 3);
+        assert_eq!(n.list.len(), 2, "the same message again is one entry");
+        assert_eq!(n.list.back().map(|x| x.text.as_str()), Some("a"), "and it moves to the top");
+        assert_eq!(n.unread(), 2, "shown again, it is unread again");
         for i in 0..KEEP + 5 {
             n.push(&i.to_string(), 3);
         }
