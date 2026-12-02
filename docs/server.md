@@ -206,6 +206,34 @@ someone in, so keep it off on a server open to anyone.
 - **Upgrade note.** An app older than the team list shows no list and can't open its links (it
   names no token); a server older than it answers that it has no team list.
 
+### A workspace for the team
+
+With `team_publish = true` beside `team_files = "edit"`, the server is a workspace the whole team
+keeps its files in: everyone who reaches it publishes without the key, and what they publish is on
+the team list at once, for everyone, until it is removed. There is nothing to share and no link to
+keep: **File ▸ Publish to server…** with the server's plain address (`wss://figcraft.example.com/`,
+no `?key=`) puts the open file there, and from any computer or browser that reaches the server,
+**Home ▸ Online** lists it under **Shared by your team on …**; a click opens it, and every edit is
+kept on the server as it is made. In a browser build whose page names the server
+(`<meta name="figcraft-server">`), the Publish dialog already has its address.
+
+- **Who may publish.** Reaching the server is all it takes, so turn it on only for a server just
+  your team reaches (a private network, an allowlist or a sign-in in front of it). It is refused
+  with `open_publish`, and the server doesn't start with it unless `team_files` is `"edit"`.
+- **How files are kept.** A file published this way never expires (`idle_days` doesn't apply),
+  within `max_files`, `max_file_mb` and the free space. Whoever published it gets its **owner
+  token**, as on a public server: their app lists it under **Your online files**, where they
+  rename or remove it and share it with a code; Stop sharing doesn't take it off the team list.
+  The others open and edit it from the list; the operator renames or removes any file
+  (`figcraft-server files`). Files published with the key stay off the list until they are shared,
+  as before.
+- **What apps are told.** The server says it takes files without the key and keeps them unopened
+  for ever, so the Publish dialog reads "no key needed" for its plain address (in its words for a
+  server open to the public: an app can't tell the two apart yet), and the app asks no save for a
+  file it keeps. Apps of any version publish there.
+- **Turning it off** stops publishing without the key at once; files already published that way
+  stay on the list while `team_files` is on.
+
 ## Joining
 
 A [join code](#sharing-with-a-join-code) is the short way in. Share links look like the desktop
@@ -381,6 +409,7 @@ are errors):
 | `publishes_per_hour` | 10 | Open: files an address may publish without the key an hour |
 | `messages_per_second` | 200 | Open: messages an address may send a second (a burst of four seconds' worth) |
 | `team_files` | (none) | The [team list](#the-team-list): everyone who reaches the server sees the files shared from it now and opens them with this access, `edit`, `comment` or `view` |
+| `team_publish` | false | Everyone who reaches the server publishes without the key, straight to the team list, and those files never expire ([a workspace for the team](#a-workspace-for-the-team)); needs `team_files = "edit"`, refused with `open_publish` |
 | `web_url` | (none) | Where your browser build is served (`https://figcraft.example.com/app/`): the team list's browser links point there |
 
 Each key can also come from the environment, as `FIGCRAFT_SERVER_` and the key in capitals

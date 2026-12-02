@@ -154,6 +154,9 @@ pub struct HostingConfig {
     pub abuse: AbuseConfig,
     /// The team list (`team_files`): what its links let people do; `None`: no team list.
     pub team: Option<Access>,
+    /// Everyone who reaches the server may publish to the team list without the key
+    /// (`team_publish`).
+    pub team_publish: bool,
     /// Where the browser build is served (`web_url`; empty: not said).
     pub web: String,
 }
@@ -171,6 +174,7 @@ impl Default for HostingConfig {
             max_bytes_per_ip: u64::MAX,
             abuse: AbuseConfig { open: false, connects_per_minute: 30, publishes_per_hour: 10, messages_per_second: 200 },
             team: None,
+            team_publish: false,
             web: String::new(),
         }
     }
@@ -195,6 +199,9 @@ struct Meta {
     /// When someone last opened it (seconds since 1970).
     #[serde(default)]
     opened: u64,
+    /// Published without the key for the team list (`team_publish`): on the list while it is kept.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    team: bool,
 }
 
 impl Meta {
@@ -656,7 +663,7 @@ impl Store {
     /// When a file published without the key is deleted unless someone opens it.
     fn expires(&self, meta: &Meta) -> Option<u64> {
         let idle = self.cfg.hosting.idle_secs;
-        (meta.owner.is_some() && idle > 0).then(|| meta.used().saturating_add(idle))
+        (meta.owner.is_some() && !meta.team && idle > 0).then(|| meta.used().saturating_add(idle))
     }
 
     fn info(&self, id: &str, e: &Entry, open: Option<OpenFile>) -> FileInfo {

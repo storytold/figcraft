@@ -1890,8 +1890,10 @@ only: a host stops hosting it, a guest leaves it.
   On a server open to the public ([`server.md`](server.md#running-a-public-server)) `server` needs no
   key (`wss://figcraft.example.com/`): `published` then also has `owner` (the owner token, shown this
   once: keep it) and `expires` (when the server deletes the file unless someone opens it, seconds
-  since 1970), and `hosting` says who runs the server. A server that isn't open answers that it
-  takes files only with its key (`reason` in `collab.peers`).
+  since 1970), and `hosting` says who runs the server. So does a server that keeps a workspace for
+  its team ([`server.md`](server.md#a-workspace-for-the-team), `team_publish`), with `expires` null:
+  the file is on its team list (`collab.files {refresh: true}`, `team`) for everyone at once. A
+  server that isn't open answers that it takes files only with its key (`reason` in `collab.peers`).
 - `collab.serverInfo {server}` → `{open, operator, terms, idleDays, maxFileMb, expires}`: what a
   server says about its hosting, before publishing (`open`: no key needed; `idleDays`: how long
   files published without the key are kept unopened, null when they are kept). A server older

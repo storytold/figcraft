@@ -3,7 +3,9 @@
 //! asks for it and keeps (its token readable, unlike other links') while the file stays shared. A
 //! file is shared while a link of its own (not a team link) has a join code: Share ▸ Start sharing
 //! makes such links, Stop sharing revokes them, and with the last of them the team links go too
-//! (whoever joined with one is disconnected, as with the links themselves).
+//! (whoever joined with one is disconnected, as with the links themselves). With `team_publish`,
+//! anyone who reaches the server may also publish without the key: such a file is on the list
+//! from the start until it is removed.
 
 use figcraft_collab::message::{MAX_TEAM, TeamFile};
 
@@ -20,9 +22,10 @@ fn label(access: Access) -> String {
     format!("Team ({})", access.id())
 }
 
-/// Whether `entry` is shared now: a link of its own has a join code.
+/// Whether `entry` is shared now: it was published for the team list, or a link of its own has a
+/// join code.
 fn shared(entry: &Entry) -> bool {
-    entry.links.iter().any(|l| l.team.is_none() && l.code.is_some())
+    entry.meta.team || entry.links.iter().any(|l| l.team.is_none() && l.code.is_some())
 }
 
 impl Store {
