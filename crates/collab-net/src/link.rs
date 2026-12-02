@@ -66,12 +66,13 @@ fn probe(link: &str, limits: &NetLimits) -> Reach {
     }
 }
 
-/// The address the route to `host` (`host:port`) leaves by, if this computer has one: a network
-/// with no default route still reaches a server on it.
+/// The address the route to any of `host`'s (`host:port`) addresses leaves by, if this computer
+/// has one: a network with no default route still reaches a server on it.
 fn route_to(host: &str) -> Option<IpAddr> {
-    let addr = std::net::ToSocketAddrs::to_socket_addrs(host).ok()?.next()?;
-    let any = if addr.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
-    route_ip(any, &[&addr.to_string()])
+    std::net::ToSocketAddrs::to_socket_addrs(host).ok()?.find_map(|addr| {
+        let any = if addr.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
+        route_ip(any, &[&addr.to_string()])
+    })
 }
 
 /// A server that didn't answer: down when this computer has a route (`routes`: to the server, or
@@ -579,14 +580,30 @@ mod probe_tests {
         t.join().unwrap();
     }
 
-    /// A refresh of many silent servers takes as long as one, not all of them in turn.
+    /// A refresh doesn't wait for one server before asking the next: these answer only once all
+    /// of them have been asked, so checked in turn the first would time out.
     #[test]
-    fn silent_servers_are_checked_at_once() {
-        let silent: Vec<_> = (0..3).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
-        let links: Vec<String> = silent.iter().map(|l| link(l.local_addr().unwrap())).collect();
-        let started = std::time::Instant::now();
-        assert_eq!(probe_all(&links, &NetLimits::default()), vec![Some(Reach::ServerDown); 3]);
-        assert!(started.elapsed() < CONNECT * 2, "{:?}", started.elapsed());
+    fn servers_are_checked_at_once() {
+        let all_asked = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let links: Vec<String> = (0..3)
+            .map(|_| {
+                let l = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = l.local_addr().unwrap();
+                let all_asked = all_asked.clone();
+                std::thread::spawn(move || {
+                    let (mut s, _) = l.accept().unwrap();
+                    let _ = s.read(&mut [0u8; 512]);
+                    all_asked.wait();
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK
+
+ok",
+                    );
+                });
+                link(addr)
+            })
+            .collect();
+        assert_eq!(probe_all(&links, &NetLimits::default()), vec![Some(Reach::Online); 3]);
     }
 
     #[test]
