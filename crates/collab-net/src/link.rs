@@ -43,6 +43,16 @@ impl Active {
     }
 }
 
+/// [`probe`] each of `links` at once, each on a thread of its own: as long as the slowest one,
+/// not all of them together. A link whose thread can't start can't be told.
+fn probe_all(links: &[String], limits: &NetLimits) -> Vec<Option<Reach>> {
+    std::thread::scope(|scope| {
+        let checks: Vec<_> =
+            links.iter().map(|link| std::thread::Builder::new().name("probe".into()).spawn_scoped(scope, || probe(link, limits)).ok()).collect();
+        checks.into_iter().map(|check| check?.join().ok()).collect()
+    })
+}
+
 /// Whether the server of invite link `link` can be reached: it answers `/healthz` with `200` (a
 /// proxy in front of a server that's down says otherwise). When it doesn't, whether this computer has a
 /// network tells a server that is down from being offline, without asking anyone else.
@@ -51,12 +61,21 @@ fn probe(link: &str, limits: &NetLimits) -> Reach {
     if invite.as_ref().is_some_and(|invite| healthy(&invite.server, limits)) {
         Reach::Online
     } else {
-        unanswered(&[lan_ip(), lan_ip6()], invite.is_some_and(|i| i.loopback()))
+        let server = invite.as_ref().and_then(|i| route_to(&i.server.host));
+        unanswered(&[server, lan_ip(), lan_ip6()], invite.is_some_and(|i| i.loopback()))
     }
 }
 
-/// A server that didn't answer: down when this computer has a route of either family (`routes`)
-/// or the server is on this computer (`loopback`), else this computer is offline.
+/// The address the route to `host` (`host:port`) leaves by, if this computer has one: a network
+/// with no default route still reaches a server on it.
+fn route_to(host: &str) -> Option<IpAddr> {
+    let addr = std::net::ToSocketAddrs::to_socket_addrs(host).ok()?.next()?;
+    let any = if addr.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
+    route_ip(any, &[&addr.to_string()])
+}
+
+/// A server that didn't answer: down when this computer has a route (`routes`: to the server, or
+/// of either family) or the server is on this computer (`loopback`), else this computer is offline.
 fn unanswered(routes: &[Option<IpAddr>], loopback: bool) -> Reach {
     if loopback || routes.iter().any(Option::is_some) { Reach::ServerDown } else { Reach::NoNetwork }
 }
@@ -329,8 +348,8 @@ impl LiveLink for NetLink {
         crate::fetch::http(url, method)
     }
 
-    fn probe(&mut self, link: &str) -> Option<Reach> {
-        Some(probe(link, &self.limits))
+    fn probe(&mut self, links: &[String]) -> Vec<Option<Reach>> {
+        probe_all(links, &self.limits)
     }
 
     fn background(&mut self, job: u64, req: NetRequest) -> bool {
@@ -338,7 +357,7 @@ impl LiveLink for NetLink {
         let (failed, failure) = (inbox.clone(), req.failure());
         let spawned = std::thread::Builder::new().name("server-request".into()).spawn(move || {
             let reply = match req {
-                NetRequest::Probe { link } => NetReply::Probe(Some(probe(&link, &limits))),
+                NetRequest::Probe { links } => NetReply::Probe(probe_all(&links, &limits)),
                 NetRequest::Plugins { server, req } => NetReply::Plugins(plugins(&server, req, &limits)),
                 NetRequest::Library { link, req } => NetReply::Library(manage::library(&link, req, &limits, CONNECT)),
                 NetRequest::Upload(o) => NetReply::Upload(upload(o, &limits)),
@@ -558,6 +577,16 @@ mod probe_tests {
         let listed = s.execute("collab.joinedFiles", &serde_json::json!({"refresh": true})).unwrap();
         assert_eq!(listed["files"][0]["reach"], "online", "{listed}");
         t.join().unwrap();
+    }
+
+    /// A refresh of many silent servers takes as long as one, not all of them in turn.
+    #[test]
+    fn silent_servers_are_checked_at_once() {
+        let silent: Vec<_> = (0..3).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
+        let links: Vec<String> = silent.iter().map(|l| link(l.local_addr().unwrap())).collect();
+        let started = std::time::Instant::now();
+        assert_eq!(probe_all(&links, &NetLimits::default()), vec![Some(Reach::ServerDown); 3]);
+        assert!(started.elapsed() < CONNECT * 2, "{:?}", started.elapsed());
     }
 
     #[test]
