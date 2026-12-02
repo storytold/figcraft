@@ -133,6 +133,10 @@ impl FileSnapshot {
 
     /// Mark the tab (and its branch tabs) saved as of this snapshot; false when [`tab`](Self::tab)
     /// finds none.
+    ///
+    /// A branch tab can be edited while the file is written, so each is saved only as of its branch
+    /// in the snapshot: [`branch_tabs_saved`] would lose those edits. Its `versions_changed` stays,
+    /// as [`crate::branches::sync`] clears it once its versions are in the branch.
     fn saved_as_of(self, s: &mut Session) -> bool {
         let Some(ds) = self.tab(s) else { return false };
         // The history or branches may have changed since: then they still count as unsaved.
@@ -141,7 +145,12 @@ impl FileSnapshot {
         }
         ds.saved_doc = self.doc;
         ds.revision += 1;
-        branch_tabs_saved(s, self.uid);
+        for tab in &mut s.docs {
+            let Some((_, id)) = tab.branch_of.as_ref().filter(|(main, _)| *main == self.uid) else { continue };
+            if let Some(branch) = self.branches.iter().find(|b| b.id == *id) {
+                tab.saved_doc = branch.head.clone();
+            }
+        }
         true
     }
 }
@@ -167,7 +176,8 @@ fn refuse_overwriting_changes(on_disk: Option<&crate::library::Stamp>, path: &st
     }
 }
 
-/// The branch tabs of the file in tab `uid` were saved with it.
+/// The branch tabs of the file in tab `uid` were saved with it, as they are now (a save finishing
+/// later is [`FileSnapshot::saved_as_of`]).
 fn branch_tabs_saved(s: &mut Session, uid: u64) {
     for tab in s.docs.iter_mut().filter(|d| d.branch_of.as_ref().is_some_and(|(m, _)| *m == uid)) {
         tab.mark_saved();
