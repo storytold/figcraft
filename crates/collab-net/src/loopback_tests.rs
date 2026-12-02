@@ -723,27 +723,27 @@ fn stalled_uplink(upstream: SocketAddr, after: usize, stall: Duration, hold: Dur
 /// host has nothing to say until it is whole (#1382).
 #[test]
 fn a_slow_upload_outlasts_the_idle_timeout() {
-    upload_keeps_the_connection(Duration::from_secs(1), Duration::from_secs(3), Duration::ZERO);
+    upload_keeps_the_connection(Duration::from_secs(1), Duration::from_millis(200), Duration::from_secs(3), Duration::ZERO);
 }
 
-/// An upload that ends just before the idle timeout leaves the host an idle period to take it in
-/// and answer, though its silence by then has outlasted the timeout (#1382).
+/// An upload, even one too short to hold up a ping, leaves the host an idle period after it to
+/// take it in and answer, though its silence outlasts the timeout meanwhile (#1382).
 #[test]
 fn the_host_has_an_idle_period_to_answer_an_upload() {
-    upload_keeps_the_connection(Duration::from_secs(3), Duration::from_millis(1500), Duration::from_secs(2));
+    upload_keeps_the_connection(Duration::from_secs(3), Duration::from_secs(1), Duration::from_millis(500), Duration::from_secs(3));
 }
 
-/// A guest with an `idle` timeout, whose uplink stalls for `stall` partway through a large change
-/// and whose host's answers are then held for `hold`, sends what follows that change and hears the
-/// host's answer on the same connection.
-fn upload_keeps_the_connection(idle: Duration, stall: Duration, hold: Duration) {
+/// A guest with an `idle` timeout and a `keepalive` interval, whose uplink stalls for `stall`
+/// partway through a large change and whose host's answers are then held for `hold`, sends what
+/// follows that change and hears the host's answer on the same connection.
+fn upload_keeps_the_connection(idle: Duration, keepalive: Duration, stall: Duration, hold: Duration) {
     let (mut host, mut hp, invite) = start();
     let addr: SocketAddr = invite.server.host.parse().unwrap();
     let slow = stalled_uplink(addr, 1 << 20, stall, hold);
     let slow = Invite { server: crate::invite::Endpoint::plain(slow.to_string()), ..invite };
     let mut cfg = quick(GuestConfig::new(slow, "Ada".into()));
     cfg.limits.idle_timeout = idle;
-    cfg.limits.keepalive = Duration::from_millis(200);
+    cfg.limits.keepalive = keepalive;
     let probe = Probe::new();
     let g = Guest::start(cfg, probe.inbox.clone()).unwrap();
     let mut gp = probe;

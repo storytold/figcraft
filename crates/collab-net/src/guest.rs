@@ -315,15 +315,15 @@ fn session(
             }
             let now = Instant::now();
             let mut sent = true;
+            let mut uploaded = false;
             upload_lock(&upload).sending = true;
             while sent && let Some(m) = paced.take_due(now) {
                 sent = send(&mut writer, &m);
+                uploaded = true;
             }
-            // An upload that held up a ping held up the host's answer too: excuse its silence for
-            // one more idle period, the host may still be taking the change in (#1382).
             let mut u = upload_lock(&upload);
             u.sending = false;
-            if now.elapsed() >= cfg.limits.keepalive {
+            if uploaded {
                 u.ended = Some(Instant::now());
             }
             drop(u);
@@ -391,7 +391,7 @@ struct ReaderCtx {
 #[derive(Default)]
 struct Upload {
     sending: bool,
-    /// When the last upload long enough to hold up a ping ended.
+    /// When the last upload ended.
     ended: Option<Instant>,
 }
 
@@ -400,17 +400,25 @@ fn upload_lock(u: &Mutex<Upload>) -> std::sync::MutexGuard<'_, Upload> {
 }
 
 impl Upload {
-    /// Whether the host's silence at this moment is excused: an upload is under way or ended less
-    /// than `idle` ago (the host may still be taking it in).
-    fn excuses(&self, idle: Duration) -> bool {
-        self.sending || self.ended.is_some_and(|t| t.elapsed() < idle)
+    /// Whether the host's silence at this moment is excused: an upload is under way, or one ended
+    /// less than `idle` ago (the host may still be taking it in) and this silence hasn't been
+    /// excused that way yet (`once`, which hearing from the host clears): a steady stream of
+    /// small changes doesn't keep a dead connection open.
+    fn excuses(&self, idle: Duration, once: &mut bool) -> bool {
+        if self.sending {
+            return true;
+        }
+        let after = !*once && self.ended.is_some_and(|t| t.elapsed() < idle);
+        *once |= after;
+        after
     }
 }
 
 fn read_loop(mut ws: WebSocket<Duplex>, ctx: &ReaderCtx) {
     let mut seen = Seen::default();
+    let mut excused = false;
     let outcome = loop {
-        match ws.read() {
+        match ws.read().inspect(|_| excused = false) {
             Ok(Message::Binary(b)) => match message::decode_server(&b, ctx.cfg.limits.max_server_message) {
                 Ok(m) => {
                     let welcomed = || {
@@ -431,7 +439,7 @@ fn read_loop(mut ws: WebSocket<Duplex>, ctx: &ReaderCtx) {
             // resumes where it was.
             Err(tungstenite::Error::Io(e))
                 if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
-                    && upload_lock(&ctx.upload).excuses(ctx.cfg.limits.idle_timeout) => {}
+                    && upload_lock(&ctx.upload).excuses(ctx.cfg.limits.idle_timeout, &mut excused) => {}
             Err(e) => break Outcome::Retry(e.to_string()),
         }
     };
