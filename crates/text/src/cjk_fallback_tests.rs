@@ -46,3 +46,14 @@ fn japanese_text_keeps_the_fallback_order_despite_a_chinese_only_character() {
     // Without kana the same ideographs are taken as Chinese.
     assert_eq!(ideograph_face(&chars("日本语设定"), &"", &fallbacks, has), Some(1));
 }
+
+#[test]
+fn each_run_of_cjk_text_in_a_span_takes_its_own_fallback() {
+    use crate::layout::ideograph_runs;
+    let fallbacks = ["日本語設定", "日本語设定置组"];
+    // A Japanese sentence keeps the order; the Chinese label after it, in the same style, doesn't.
+    let text = chars("日本語の设定\n设置 1");
+    assert_eq!(ideograph_runs(&text, &"", &fallbacks, has), vec![(7..9, 1)]);
+    // Ideographs-only runs split by Latin decide alone: 日本語 has all it needs in the first face.
+    assert_eq!(ideograph_runs(&chars("日本語 OK 灯组"), &"", &["日本語灯", "灯组"], has), vec![(7..9, 1)]);
+}

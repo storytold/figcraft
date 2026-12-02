@@ -2,6 +2,7 @@
 //! alignment and decorations.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use figcraft_doc::{
@@ -560,17 +561,22 @@ fn shape_text(text: &TextData) -> ShapedText {
         let Some(Some(primary)) = faces.get(st_idx) else { continue };
         let size = sanitize_size(style.font_size);
         let spacing = style.letter_spacing.resolve(size);
-        let mut span_fallbacks = std::borrow::Cow::Borrowed(style_fallbacks.get(st_idx).unwrap_or(&fallbacks).as_slice());
-        if let Some(i) = ideograph_face(chars.get(*start..*end).unwrap_or(&[]), primary, &span_fallbacks, |f, c| f.has_char(c))
-            && i > 0
-        {
-            span_fallbacks.to_mut()[..=i].rotate_right(1);
-        }
-        let span_fallbacks = span_fallbacks.as_ref();
+        let span_fallbacks = style_fallbacks.get(st_idx).unwrap_or(&fallbacks).as_slice();
+        // CJK runs whose ideographs come from one fallback moved to the front (#1223).
+        let cjk_runs: Vec<(Range<usize>, Vec<Arc<Face>>)> =
+            ideograph_runs(chars.get(*start..*end).unwrap_or(&[]), primary, span_fallbacks, |f, c| f.has_char(c))
+                .into_iter()
+                .map(|(r, i)| {
+                    let mut order = span_fallbacks.to_vec();
+                    order.get_mut(..=i).into_iter().for_each(|s| s.rotate_right(1));
+                    (r.start + start..r.end + start, order)
+                })
+                .collect();
         // The face for the grapheme cluster starting at `i` (clipped to the span).
         let face_at = |i: usize| {
             let to = (i + 1..*end).find(|&j| cluster_start.get(j).copied().unwrap_or(true)).unwrap_or(*end);
-            cluster_face(chars.get(i..to).unwrap_or(&[]), primary, &emoji, span_fallbacks)
+            let order = cjk_runs.iter().find(|(r, _)| r.contains(&i)).map_or(span_fallbacks, |(_, o)| o.as_slice());
+            cluster_face(chars.get(i..to).unwrap_or(&[]), primary, &emoji, order)
         };
         // Segment by face.
         let mut seg_start = *start;
@@ -655,11 +661,30 @@ pub(crate) fn pick_cluster_face<'a, F>(
     fallbacks.iter().find(|f| covers(f)).or_else(own).unwrap_or(primary)
 }
 
-/// Of `fallbacks`, the one to try first for a span's `chars`: the face with the most of the CJK
+/// The runs of CJK text in `chars` (ideographs, kana, hangul and CJK punctuation, ended by any
+/// other char) whose ideographs take another fallback than the first, with that fallback's index
+/// ([`ideograph_face`]). Each run decides alone, so a Japanese sentence and a Chinese label in one
+/// style each keep their own design.
+pub(crate) fn ideograph_runs<F>(chars: &[char], primary: &F, fallbacks: &[F], has: impl Fn(&F, char) -> bool) -> Vec<(Range<usize>, usize)> {
+    let mut runs = Vec::new();
+    let mut at = 0;
+    for run in chars.chunk_by(|&a, &b| is_cjk(a) == is_cjk(b)) {
+        if run.first().is_some_and(|&c| is_cjk(c))
+            && let Some(i) = ideograph_face(run, primary, fallbacks, &has)
+            && i > 0
+        {
+            runs.push((at..at + run.len(), i));
+        }
+        at += run.len();
+    }
+    runs
+}
+
+/// Of `fallbacks`, the one to try first for a run of CJK `chars`: the face with the most of the
 /// ideographs its own face lacks, the earliest of those as good (#1223). Tried one by one, the
 /// first fallback with each ideograph mixed fonts within a word: a Japanese face has 灯 and 置
 /// but not the simplified 组 and 设, which then came from a Chinese face of another design.
-/// `None` when the own face has them all, or when the span has kana or hangul: Japanese or Korean
+/// `None` when the own face has them all, or when the run has kana or hangul: Japanese or Korean
 /// text keeps the fallback order, so one Chinese-only character can't hand the ideographs it
 /// shares with them to a Chinese design.
 pub(crate) fn ideograph_face<F>(chars: &[char], primary: &F, fallbacks: &[F], has: impl Fn(&F, char) -> bool) -> Option<usize> {
@@ -683,6 +708,11 @@ fn is_ideograph(c: char) -> bool {
 /// Kana (Japanese) or hangul (Korean): text with them isn't Chinese.
 fn is_kana_or_hangul(c: char) -> bool {
     matches!(c, '\u{3040}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' | '\u{FF66}'..='\u{FF9F}' | '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{AC00}'..='\u{D7AF}')
+}
+
+/// A char of CJK text: an ideograph, kana, hangul, or CJK or full-width punctuation.
+fn is_cjk(c: char) -> bool {
+    is_ideograph(c) || is_kana_or_hangul(c) || matches!(c, '\u{3000}'..='\u{303F}' | '\u{FF00}'..='\u{FFEF}')
 }
 
 fn line_break_after(items: &[Item], end: usize) -> bool {
