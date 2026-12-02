@@ -588,3 +588,38 @@ fn a_drag_started_transition_follows_the_pointer() {
     u.frames(30, Vec::new);
     assert_eq!(progress(&u), None, "finished");
 }
+
+#[test]
+fn a_nested_instance_changed_back_shows_its_variant() {
+    let mut s = Session::new();
+    let variants: Vec<NodeId> = [("Default", "#000000"), ("Focus", "#FF0000")]
+        .iter()
+        .enumerate()
+        .map(|(k, (state, stroke))| {
+            let f = id(&ex(
+                &mut s,
+                "frame.create",
+                json!({"x": k as f64 * 150.0, "y": 600, "width": 100, "height": 40, "name": format!("State={state}")}),
+            ));
+            ex(&mut s, "node.set", json!({"id": f, "props": {"stroke": stroke, "strokeWeight": 3}}));
+            id(&ex(&mut s, "component.create", json!({"ids": [f]})))
+        })
+        .collect();
+    let set = id(&ex(&mut s, "component.combineVariants", json!({"ids": variants.clone()})));
+    let instant = json!({"type": "instant"});
+    on(&mut s, variants[0], json!({"type": "mouseEnter"}), json!({"type": "changeTo", "dest": variants[1]}), instant.clone(), 0);
+    on(&mut s, variants[1], json!({"type": "mouseLeave"}), json!({"type": "changeTo", "dest": variants[0]}), instant, 0);
+    // Inside another main, so the placed copy's source is a layer, not a variant.
+    let wrapper = id(&ex(&mut s, "frame.create", json!({"x": 0, "y": 800, "width": 200, "height": 100, "name": "Wrapper"})));
+    ex(&mut s, "instance.create", json!({"component": set, "x": 20, "y": 20, "parent": wrapper}));
+    let wrapper = id(&ex(&mut s, "component.create", json!({"ids": [wrapper]})));
+    let screen = frame(&mut s, "Screen", 0.0, 400.0, 300.0);
+    let placed = id(&ex(&mut s, "instance.create", json!({"component": wrapper, "x": 20, "y": 20, "parent": screen})));
+    let copy = s.doc().unwrap().node(placed).unwrap().children[0];
+    let mut p = player(s.doc().unwrap().clone(), screen);
+    let strokes = |p: &Presenter, n: NodeId| p.doc.as_ref().and_then(|d| d.node(n)).map(|n| n.strokes.clone());
+    assert!(p.fire(copy, 0, None, 1.0), "enter");
+    assert_eq!(strokes(&p, copy), strokes(&p, variants[1]), "entered: Focus");
+    assert!(p.fire(copy, 0, None, 2.0), "leave");
+    assert_eq!(strokes(&p, copy), strokes(&p, variants[0]), "left: Default again");
+}
