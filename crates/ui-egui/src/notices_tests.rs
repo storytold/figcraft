@@ -55,7 +55,7 @@ fn the_control_channel_opens_closes_and_clears_the_list() {
     let mut u = Ui::new(Session::new());
     u.app.toast("Saved");
     let ctx = u.ctx.clone();
-    let mut set = |u: &mut Ui, v| crate::control::handle(&mut u.app, &ctx, "ui.set", &json!({"notices": v}));
+    let set = |u: &mut Ui, v| crate::control::handle(&mut u.app, &ctx, "ui.set", &json!({"notices": v}));
     let open = set(&mut u, json!(true)).unwrap();
     assert_eq!(open["notices"]["open"], json!(true));
     assert_eq!(open["notices"]["items"][0]["text"], json!("Saved"));
