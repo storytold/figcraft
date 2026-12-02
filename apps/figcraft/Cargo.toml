@@ -19,6 +19,8 @@ figcraft-text = { workspace = true }
 # Shared decision of who draws the window frame on Linux (compositor vs. app), replacing the
 # bespoke Wayland xdg-decoration probe. The `rev` is set in `[workspace.dependencies]`.
 craft-window = { workspace = true }
+craft-host = { workspace = true }
+craft-print = { workspace = true }
 # The suite's settings folder: `FIGCRAFT_CONFIG_DIR`, a portable marker, then the platform folder.
 craft-settings = { workspace = true }
 # Shared nightly profile isolation, launch protocol, and security fence.

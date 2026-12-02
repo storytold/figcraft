@@ -594,6 +594,10 @@ fn tab_mode(app: &FigApp) -> bool {
 /// A dialog, the palette, the presenter, a menu or a popup is open, or a closing menu is about to
 /// give the keyboard back to its button.
 fn overlay_open(app: &FigApp, ctx: &Context) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::print_ui::is_open(app, ctx) {
+        return true;
+    }
     blocked(app)
         || menus_open(app)
         || app.ui.nav.opener.is_some()

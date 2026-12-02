@@ -115,6 +115,10 @@ pub(crate) fn handle_input(
     field_save: Option<AfterFieldSave>,
 ) {
     note_platform(ctx);
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::print_ui::is_open(app, ctx) {
+        return;
+    }
     // egui reruns a discarded pass with the same `RawInput`. The first pass already applied its
     // keys and text (to our own editor state, not to a widget that re-reads the event): applying
     // them again would insert text twice or run a command twice. The rerun is layout only, so it
