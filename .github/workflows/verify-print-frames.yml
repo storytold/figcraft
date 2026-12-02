@@ -1,0 +1,76 @@
+name: Verify FigCraft browser and desktop print frames
+on:
+  push:
+    branches: [verify/figcraft-browser-frames-4859]
+permissions:
+  contents: read
+jobs:
+  frames:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: storytold/craft-common-actions/actions/checkout-craft-fonts@58848078cd09e3ca182891a8b76ee979f1eb6e1c
+        with:
+          ref: 37827adc41fd165f9a9234ac40f94dbad353aa69
+      - uses: storytold/craft-common-actions/actions/install-apt-packages@58848078cd09e3ca182891a8b76ee979f1eb6e1c
+        with:
+          packages: libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
+      - name: Check printer discovery and browser refusal with selected frames
+        run: |
+          set -euo pipefail
+          cargo test --locked -p figcraft-ui-egui --lib print_ui::tests | tee "$RUNNER_TEMP/frames.log"
+          grep -E 'browser_print_retries_the_selected_frame_without_a_native_queue .*ok' "$RUNNER_TEMP/frames.log"
+          grep -E 'the_print_dialog_submits_only_the_selected_frames .*ok' "$RUNNER_TEMP/frames.log"
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CRAFT_FONTS_REQUIRED: '1'
+      CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: storytold/craft-common-actions/actions/checkout-craft-fonts@58848078cd09e3ca182891a8b76ee979f1eb6e1c
+        with:
+          ref: 37827adc41fd165f9a9234ac40f94dbad353aa69
+      - uses: storytold/craft-common-actions/actions/install-trunk@58848078cd09e3ca182891a8b76ee979f1eb6e1c
+      - uses: storytold/craft-common-actions/actions/install-apt-packages@58848078cd09e3ca182891a8b76ee979f1eb6e1c
+        with:
+          packages: xvfb xauth tesseract-ocr python3-selenium python3-pil poppler-utils qpdf
+      - name: Use the verified shared browser implementation with FigCraft's locked framework
+        shell: python
+        run: |
+          import json, pathlib, subprocess
+          graph=json.loads(subprocess.check_output(["cargo","metadata","--locked","--format-version","1","--filter-platform","wasm32-unknown-unknown"]))
+          package,=(p for p in graph["packages"] if p["name"]=="craft-print")
+          repo=pathlib.Path(subprocess.check_output(["git","rev-parse","--show-toplevel"],cwd=pathlib.Path(package["manifest_path"]).parent,text=True).strip())
+          assert subprocess.check_output(["git","rev-parse","HEAD"],cwd=repo,text=True).strip()=="d45308b704a4c60e3538c38294b911ba6fa514f0"
+          agreed="d75e3d9636e6ec2c34f7253638aaeb21db9fe1bc"
+          subprocess.run(["git","fetch","--depth=1","https://github.com/storytold/craft-libs.git",agreed],cwd=repo,check=True)
+          subprocess.run(["git","restore","--source",agreed,"--worktree","--","crates/print/Cargo.toml","crates/print/src/browser.rs","crates/print/src/browser/safari.rs"],cwd=repo,check=True)
+      - name: Build the release web package and enforce the existing uncompressed Wasm budget
+        run: |
+          set -euo pipefail
+          rustup target add wasm32-unknown-unknown
+          bash packaging/web/package.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: figcraft-web-print-candidate
+          path: dist/release/*web*.zip
+          if-no-files-found: error
+      - name: Print one selected colored frame from the packaged editor in Chromium
+        run: xvfb-run -a /usr/bin/python3 .github/qa/verify-frame-output.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: figcraft-browser-print-output
+          path: evidence
+          if-no-files-found: warn
