@@ -57,6 +57,13 @@ pub fn specs() -> Vec<CommandSpec> {
             true,
             vectorize::vectorize
         ),
+        spec!(
+            "image.data",
+            "Image data",
+            "{image (the key a paint's `image` names) | ids? (one layer), target? (fill|stroke, default fill), index? (default its top image paint)} → {image, format (png|jpg|gif|webp|tiff|bmp), width, height, bytes, data (base64 of the file's original bytes)}  reads an image the document holds, never re-encoded",
+            false,
+            data
+        ),
         spec!("image.presets", "Image presets", "{} → {builtIn: [{id, label, filters}], saved: [{name, filters}]}", false, |s, _| {
             let built_in: Vec<Value> = ImageFilters::PRESETS.iter().map(|(id, label, f)| json!({"id": id, "label": label, "filters": f})).collect();
             Ok(json!({"builtIn": built_in, "saved": s.doc()?.image_presets}))
@@ -203,6 +210,31 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, if index.is_some() { "no paint at that index" } else { "the layers have no image paints" }));
     }
     Ok(json!({"image": image, "width": width, "height": height, "changed": changed}))
+}
+
+fn data(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "image.data";
+    let key = match string(p, "image") {
+        Some(key) => key,
+        None => {
+            let [id] = req_targets(cmd, s, p)?[..] else { return Err(bad(cmd, "pass `image`, or one layer")) };
+            let stroke = strokes(cmd, p)?;
+            let n = s.doc()?.get(id)?;
+            let list = if stroke { &n.strokes } else { &n.fills };
+            let at = match get(p, "index") {
+                None | Some(Value::Null) => list.iter().rposition(|x| matches!(x.kind, PaintKind::Image(_))),
+                Some(_) => Some(req_index(cmd, p, "index")?),
+            };
+            match at.and_then(|i| list.get(i)).map(|x| &x.kind) {
+                Some(PaintKind::Image(img)) => img.image.clone(),
+                _ => return Err(bad(cmd, "no image paint there")),
+            }
+        }
+    };
+    let file = crate::asset_handoff::image_file(s.doc()?, &key).map_err(|why| bad(cmd, why))?;
+    use base64::Engine as _;
+    let data = base64::engine::general_purpose::STANDARD.encode(file.bytes.as_slice());
+    Ok(json!({"image": key, "format": file.ext, "width": file.data.width, "height": file.data.height, "bytes": file.bytes.len(), "data": data}))
 }
 
 /// The index of a layer's top visible image fill among the fills it shows (fills paint bottom to

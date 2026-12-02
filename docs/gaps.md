@@ -296,6 +296,8 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   Reading the web (#1883, 2026-12-02): a plugin can read the exact hosts its manifest names
   (`permissions.network`, plugin API 9) over HTTPS with `GET` or `HEAD`, through FigCraft, after
   the user approves them on import.
+  Reading images (#2944, 2026-12-03): `image.data` returns an image the document holds as its
+  original bytes, so a read-only plugin can inspect or re-encode images itself.
 - **Missing:** a public catalogue and Community files, publisher accounts and signatures, ratings
   and install counts, background update checks, keeping plugins installed in the browser past the
   page (the directory works there since 2026-10-31); widgets have no
@@ -723,6 +725,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-03 | minor | Gap 6, #2944: plugins can read the images a document holds: `image.data {image}` or `{ids?, target?, index?}` → `{image, format, width, height, bytes, data}` (base64 of the original file), allowed with read access and bounded by the 16 MB message limit; also through MCP `run_command`. Estimate unchanged. Tests: `image_data_tests`, `refusal_tests::read_only_plugin_can_read_image_bytes` |
 | 2026-12-02 | minor | Gap 6, #1883: a plugin can read the web hosts its manifest names: `permissions.network` (plugin API 9) lists exact hosts and `GET`/`HEAD`, and `http_request` asks FigCraft for an `https://` address on one of them (no redirects followed, no credentials sent, 8 requests per run, 4 MB per response). Importing such a plugin needs the user's approval (`plugin.import` `confirm: true`, `check: true` to look first); Manage plugins lists the hosts; plugin directories refuse such plugins until an entry can show them; confined sessions make no requests. Estimate unchanged. Tests: `network_tests`, `plugin_network_tests` |
 | 2026-12-01 | minor | Gap 24: M12, #1736: as the help describes, dragging the border between two rows of the selected board table sizes the row above it (it keeps at least that height, and still grows with its text), in one undo step through `board.tableEdit {action: resizeRow, index, size}`. A click in the selected table picks a cell (it shows an outline), and the bar's colours go on that cell, or on every cell with the table selected; `board.setColor` takes a cell's text id from `board.table`'s `cells`, or the table's id. Every cell is as tall as its row, so a colour reaches the row's line. Not built: the row and column grabbers, picking several cells, Tab between cells. Numbers unchanged. Tests: `board_table_size_tests`. |
 | 2026-12-01 | minor | Gap 18, #1392: bounded automatic retries recover same-stamp read failures; warnings are deduplicated per file and failed replacement, clearing on recovery or a new stamp. No parity or estimate changes |

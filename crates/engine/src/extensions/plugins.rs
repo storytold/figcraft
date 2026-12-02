@@ -866,6 +866,12 @@ mod refusal_tests {
     }
 
     #[test]
+    fn read_only_plugin_can_read_image_bytes() {
+        let m = Manifest::parse(r#"{"id":"x.y","name":"X","main":"plugin.wasm"}"#).unwrap();
+        assert!(refusal(&m, "image.data", &json!({"image": "k"})).is_none());
+    }
+
+    #[test]
     fn plugins_cannot_compare_against_a_saved_version() {
         let m = Manifest::parse(r#"{"id":"x.y","name":"X","main":"plugin.wasm","permissions":{"access":"write"}}"#).unwrap();
         assert!(refusal(&m, "dev.compare", &json!({"version": "v1"})).is_some());
