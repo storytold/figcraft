@@ -12,17 +12,20 @@
 #[cfg(target_os = "linux")]
 pub fn missing() -> bool {
     // The lookup winit's Wayland pointer makes (wayland-cursor over xcursor).
-    let missing = missing_with(
-        |n| std::env::var_os(n),
-        |name| {
-            let theme = xcursor::CursorTheme::load(name);
-            move |icon: &str| theme.load_icon(icon).and_then(|p| std::fs::read(p).ok()).is_some_and(|d| usable(&d))
-        },
-    ) && !shapes_offered();
+    // `connect_to_env` would take over an inherited socket that winit needs.
+    let missing = missing_with(|n| std::env::var_os(n), theme_has)
+        && (std::env::var_os("WAYLAND_SOCKET").is_some() || !shapes_offered(|| wayland_client::Connection::connect_to_env().ok()));
     if missing {
         log::warn!("the cursor theme lacks system cursors: the canvas keeps the system pointer visible beside its drawn cursors");
     }
     missing
+}
+
+/// Whether the installed theme `name` has a cursor file winit can show for each icon name.
+#[cfg(target_os = "linux")]
+fn theme_has(name: &str) -> impl Fn(&str) -> bool + use<> {
+    let theme = xcursor::CursorTheme::load(name);
+    move |icon| theme.load_icon(icon).and_then(|p| std::fs::read(p).ok()).is_some_and(|d| usable(&d))
 }
 
 /// Can winit show the cursor file `data`? One that doesn't parse fails there too, and one with no
@@ -33,10 +36,10 @@ fn usable(data: &[u8]) -> bool {
 }
 
 /// Does the compositor offer the cursor-shape protocol (`wp_cursor_shape_manager_v1`)? Then winit
-/// names each cursor to the compositor and never loads the theme. Read on a fresh connection, as
-/// craft-window's decoration probe does; `false` when it can't tell within 500 ms.
+/// names each cursor to the compositor and never loads the theme. Read on a fresh connection from
+/// `connect`, as craft-window's decoration probe does; `false` when it can't tell within 500 ms.
 #[cfg(target_os = "linux")]
-fn shapes_offered() -> bool {
+fn shapes_offered(connect: impl FnOnce() -> Option<wayland_client::Connection> + Send + 'static) -> bool {
     use wayland_client::globals::{GlobalListContents, registry_queue_init};
     use wayland_client::protocol::wl_registry::{Event, WlRegistry};
     use wayland_client::{Connection, Dispatch, QueueHandle};
@@ -47,14 +50,9 @@ fn shapes_offered() -> bool {
         fn event(_: &mut Self, _: &WlRegistry, _: Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
     }
 
-    // `connect_to_env` would take over an inherited socket that winit needs.
-    if std::env::var_os("WAYLAND_SOCKET").is_some() {
-        return false;
-    }
     let (send, receive) = std::sync::mpsc::sync_channel(1);
     let probe = move || {
-        let offered = Connection::connect_to_env()
-            .ok()
+        let offered = connect()
             .and_then(|conn| registry_queue_init::<Registry>(&conn).ok())
             .is_some_and(|(globals, _)| globals.contents().with_list(|list| list.iter().any(|g| g.interface == "wp_cursor_shape_manager_v1")));
         let _ = send.send(offered);
@@ -114,8 +112,26 @@ fn missing_with<F: Fn(&str) -> bool>(var: impl Fn(&str) -> Option<std::ffi::OsSt
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::{missing_with, usable};
+    use super::{missing_with, shapes_offered, theme_has, usable};
     use std::ffi::OsString;
+    use std::os::unix::net::UnixStream;
+    use wayland_client::Connection;
+
+    #[test]
+    fn a_theme_that_isnt_installed_has_no_cursors() {
+        assert!(!theme_has("figcraft-no-such-cursor-theme")("default"));
+    }
+
+    #[test]
+    fn a_compositor_that_doesnt_answer_offers_no_cursor_shapes() {
+        assert!(!shapes_offered(|| None), "no compositor");
+        let (ours, theirs) = UnixStream::pair().expect("socket pair");
+        drop(theirs);
+        assert!(!shapes_offered(|| Connection::from_socket(ours).ok()), "a closed connection");
+        // A compositor that never replies mustn't hold up startup.
+        let (ours, _silent) = UnixStream::pair().expect("socket pair");
+        assert!(!shapes_offered(|| Connection::from_socket(ours).ok()), "a stalled compositor");
+    }
 
     #[test]
     fn a_cursor_file_without_an_image_isnt_usable() {
