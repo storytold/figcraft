@@ -29,6 +29,7 @@ mod args;
 mod build_channel;
 mod build_flavor;
 mod control_server;
+mod cursor_theme;
 mod file_watch;
 mod gamepad;
 mod graphics;
@@ -311,6 +312,7 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
         // The suite's font store is shared with the stable app: the Nightly installs and reads its
         // fonts inside its own profile instead.
         figcraft_engine::fonts::download::use_store_dir(root.join("Fonts"));
+        figcraft_engine::icons::use_dir(root.join("Icons"));
     }
     let args = if launcher_delimited {
         std::iter::once(std::ffi::OsString::from("--")).chain(early.passthrough_args).collect()

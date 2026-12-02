@@ -155,6 +155,8 @@ mod drop_position_tests;
 #[cfg(test)]
 mod duplicate_paint_tests;
 #[cfg(test)]
+mod export_layout_ui_tests;
+#[cfg(test)]
 mod export_name_tests;
 #[cfg(test)]
 mod export_preview_tests;
@@ -461,6 +463,8 @@ pub use panels::dev_compare;
 pub use panels::dev_mode;
 pub use panels::export_panel;
 pub use panels::frame_presets;
+#[cfg(not(target_arch = "wasm32"))]
+pub use panels::icons_panel;
 pub use panels::layers;
 pub use panels::layout_panel;
 pub use panels::list_drag;

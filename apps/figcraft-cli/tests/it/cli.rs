@@ -224,6 +224,30 @@ fn export_file_names_keep_what_the_app_keeps() {
     std::fs::remove_dir_all(&d).ok();
 }
 
+/// `export --layout` writes the folders an app project reads (#1689), and only into a folder.
+#[test]
+fn export_layout_writes_an_app_projects_folders() {
+    let d = tmp("layout");
+    let script = d.join("s.json");
+    std::fs::write(&script, r#"[{"command":"frame.create","params":{"x":0,"y":0,"width":24,"height":24,"name":"Home Icon"}}]"#).unwrap();
+    let file = d.join("doc.figcraft");
+    assert!(bin().arg("run").arg(&script).arg("--out").arg(&file).output().unwrap().status.success());
+    let dir = d.join("res");
+    let out = bin().arg("export").arg(&file).arg("-o").arg(&dir).args(["--layout", "android"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let densities = ["mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi"];
+    for density in densities {
+        let png = dir.join(format!("drawable-{density}")).join("home_icon.png");
+        assert!(png.is_file(), "{png:?}");
+    }
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), densities.len(), "one line per file written");
+    for one in ["icon.png", "icons.fig", "icons.penpot"] {
+        let r = bin().arg("export").arg(&file).arg("-o").arg(d.join(one)).args(["--layout", "ios"]).output().unwrap();
+        assert!(!r.status.success() && !d.join(one).exists(), "{one} is no folder for an image set");
+    }
+    std::fs::remove_dir_all(&d).ok();
+}
+
 #[test]
 fn run_takes_the_documented_gradient_shorthand() {
     // #252: only MCP used to accept it; `run` said "`fills` must be paints or colours".

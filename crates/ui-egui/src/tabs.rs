@@ -186,9 +186,11 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
             }
             let branch_parent =
                 d.branch_of.as_ref().and_then(|(main, _)| app.session.docs.iter().find(|m| m.uid == *main)).map(|m| m.doc.name.as_str());
+            let upload = crate::live::tab_upload(app, ui.ctx(), d.uid);
             let label =
                 if lost { trf("{name}, disconnected from its live session", &[("name", name)]) } else { tab_label(name, branch_parent, live) };
-            let resp = if live.is_some() || lost || branch_parent.is_some() { resp.on_hover_text(&label) } else { resp };
+            let label = crate::live::with_upload(label, upload.as_ref());
+            let resp = if live.is_some() || lost || branch_parent.is_some() || upload.is_some() { resp.on_hover_text(&label) } else { resp };
             crate::a11y::tab(&resp, &label, active);
             let progress = open_progress(&opening, d.uid, now);
             let tab = TabPaint {
@@ -200,6 +202,7 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
                 state: [active, resp.hovered(), cresp.hovered(), dirty],
                 live,
                 lost,
+                upload: upload.map(|(_, done)| done),
                 progress,
             };
             paint_tab(ui, &t, &tab);
@@ -487,13 +490,16 @@ struct TabPaint<'a> {
     live: Option<bool>,
     /// Disconnected from its live session.
     lost: bool,
+    /// Its changes on their way to the server: how far (`Some(None)`: a stage without a measure).
+    upload: Option<Option<f32>>,
     /// How far the opening animation is (0..=1).
     progress: f32,
 }
 
 /// Draws a document tab: background, icon, name, live mark, unsaved dot and close button.
 fn paint_tab(ui: &Ui, t: &Tokens, tab: &TabPaint) {
-    let TabPaint { name, kind, branch, rects: [r, close_r], width: w, state: [active, hovered, close_hovered, dirty], live, lost, progress } = *tab;
+    let TabPaint { name, kind, branch, rects: [r, close_r], width: w, state: [active, hovered, close_hovered, dirty], live, lost, upload, progress } =
+        *tab;
     let mark_w = if live.is_some() || lost { LIVE_MARK_WIDTH } else { 0.0 };
     let paint_r = r.translate(vec2(-28.0 * (1.0 - progress).powi(2), 0.0));
     let painter = ui.painter().with_clip_rect(r);
@@ -525,6 +531,10 @@ fn paint_tab(ui: &Ui, t: &Tokens, tab: &TabPaint) {
     }
     if dirty {
         painter.text(pos2(shown.max.x + 4.0, paint_r.center().y), Align2::LEFT_CENTER, "•", regular(12.0), t.text.linear_multiply(progress));
+    }
+    if let Some(done) = upload {
+        let bar = Rect::from_min_max(pos2(paint_r.min.x + 8.0, paint_r.max.y - 4.0), pos2(paint_r.max.x - 8.0, paint_r.max.y - 2.0));
+        crate::live::paint_upload_bar(&painter, bar, done, t);
     }
     let cr = Rect::from_center_size(close_r.center() + vec2(paint_r.min.x - r.min.x, 0.0), Vec2::splat(20.0));
     // The close target never overlaps the draggable body, including on inactive tabs.

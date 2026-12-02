@@ -376,6 +376,9 @@ ArtCraft Launcher's agents switch for FigCraft.
   `image.replace {ids?, target?: fill|stroke, index?, data | path}` puts another image in a paint
   (by default each layer's top image paint), keeping its fill mode, crop, position and adjustments;
   a paint at `index` that isn't an image becomes one, filling the layer.
+  `image.data {image | ids?, target?, index?}` reads an image the file holds, by its key (a paint's
+  `image`) or a layer's paint, as `{image, format, width, height, bytes, data}`: `data` is base64 of
+  the original file, never re-encoded. Plugins with read access may call it.
   `image.savePreset {name, filters?}` saves the current (or given) adjustments in the file,
   `image.deletePreset {name}` removes one and `image.presets` lists both kinds.
   `image.crop {ids?, index?}` (one layer) switches its top visible image fill (or fill `index`) to
@@ -419,6 +422,18 @@ ArtCraft Launcher's agents switch for FigCraft.
   `textPosition` (`none`, `superscript`, `subscript`) is one as well, so `text.style` with
   `start`/`end` raises or lowers only those chars; it wins over the layer's `sups` / `subs`
   features, which move onto the chars the first time a position is set.
+- **Icon libraries** (desktop): `icons.libraries` lists the openly licensed icon sets FigCraft
+  can download (Phosphor Icons and Bootstrap Icons, both MIT), whether each is downloaded, and
+  whether downloading them is allowed (`{allowed, libraries: [{id, name, licence, variants,
+  installed, state?}]}`). `icons.download {library}` downloads one in the background: a pinned npm
+  archive, checked against its size and sha256, unpacked into FigCraft's icons folder. Like
+  `font.download`, it works only after the user allowed it with Download in the Icons tab, which
+  no command can do. Call it again or call `icons.libraries` for progress. `icons.search {query?,
+  library?, variant?, limit?}` finds icons by name (`{icons: [{library, variant, name}], total}`),
+  and `icons.insert {library, name, variant?, size?, color?, x?, y?}` places one as a frame of
+  vector layers centred on the point (default: the middle of the view), `size` px wide (default
+  24) and drawn in `color` (default black), and selects it (`{id}`). Variants: Phosphor
+  `regular`, `thin`, `light`, `bold`, `fill`, `duotone`; Bootstrap `regular`, `fill`.
 - **Wrap style** (`auto`, `balance`, `pretty`) works at three levels: `wrapStyle` on `node.set`
   sets the layer (every paragraph); with `start`/`end` it sets the paragraphs those chars touch,
   and a paragraph's own style beats the layer's. `text.wrapStyle` sets the selected paragraphs while
