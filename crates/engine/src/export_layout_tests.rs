@@ -100,3 +100,15 @@ fn an_unknown_layout_or_one_with_assets_is_refused() {
     // `flat` is the layers' own settings, as before: none here.
     assert!(s.execute("file.exportLayers", &json!({"ids": [id], "layout": "flat"})).is_err());
 }
+
+#[test]
+fn an_ios_image_sets_contents_list_counts_toward_the_file_limit() {
+    // 251 image sets of four files each pass the 1000-file limit only with their Contents.json.
+    let mut s = Session::new();
+    let ids: Vec<NodeId> =
+        (0..251).map(|i| id_of(&ex(&mut s, "shape.rectangle", json!({"x": i * 12, "y": 0, "width": 10, "height": 10}))["id"]).unwrap()).collect();
+    let r = ex(&mut s, "file.exportLayers", json!({"ids": ids, "layout": "ios", "zip": true}));
+    let (files, skipped) = (names(&r).len(), r["skipped"].as_u64().unwrap() as usize);
+    assert!(skipped > 0 && files <= 1000, "{files} files, {skipped} layers left out");
+    assert_eq!(files, 4 * (ids.len() - skipped), "every image set written is whole");
+}
