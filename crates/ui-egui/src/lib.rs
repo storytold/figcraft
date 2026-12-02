@@ -23,6 +23,8 @@ pub mod chat;
 pub mod cjk;
 mod combo_menu;
 pub mod control;
+#[cfg(not(target_arch = "wasm32"))]
+mod control_async;
 pub mod dialogs;
 pub mod framework;
 pub mod home;
@@ -64,6 +66,8 @@ mod chat_tests;
 mod cjk_ui_size_tests;
 #[cfg(test)]
 mod code_connect_panel_tests;
+#[cfg(test)]
+mod control_async_tests;
 #[cfg(test)]
 mod emoji_font_tests;
 #[cfg(test)]
@@ -605,6 +609,8 @@ pub struct UiState {
     pub home_view: home::Home,
     /// How the window's title bar is drawn (the desktop app sets it when it opens the window).
     pub title_bar: TitleBar,
+    /// The window buttons of a [`TitleBar::Custom`] bar: their look and the desktop's order of them.
+    pub captions: craft_window::policy::Captions,
     /// Every icon on one screen, for reviewing the set (control channel `ui.set {iconGallery}`).
     pub icon_gallery: bool,
     /// A message at the bottom of the window and how long it has been showing.
@@ -622,6 +628,8 @@ pub struct UiState {
     /// The window only presents one file, with no editor ([`view_only`]).
     pub view_only: Option<view_only::ViewOnly>,
     pub picker: Option<colorpicker::PickerTarget>,
+    /// The picker target and document/page it belongs to, for safe retargeting across tabs.
+    pub(crate) picker_context: Option<(colorpicker::PickerTarget, u64, NodeId, bool)>,
     /// Crop mode (`image.crop`): the layer and the index of the image fill whose crop handles
     /// show on the canvas until Enter, Escape or a click outside the image.
     pub crop: Option<(NodeId, usize)>,
@@ -837,6 +845,10 @@ impl Default for UiState {
             home: false,
             home_view: home::Home::default(),
             title_bar: TitleBar::Native,
+            captions: craft_window::policy::Captions {
+                family: craft_window::policy::CaptionFamily::Windows,
+                layout: craft_window::Layout::default(),
+            },
             icon_gallery: false,
             toast: None,
             present: None,
@@ -847,6 +859,7 @@ impl Default for UiState {
             preview: None,
             view_only: None,
             picker: None,
+            picker_context: None,
             crop: None,
             picker_popover: None,
             picker_button: None,
@@ -961,6 +974,9 @@ pub struct FigApp {
     panels_unsaved: bool,
     /// Control-channel requests waiting for the next frame.
     pub control_queue: Vec<ControlRequest>,
+    /// Off-UI-thread workers for slow control requests (`file.save` and `ui.render`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async_control: control_async::AsyncControl,
     /// The in-app agent's panel: its conversation, the provider settings and the worker thread.
     #[cfg(not(target_arch = "wasm32"))]
     pub chat: chat::Chat,

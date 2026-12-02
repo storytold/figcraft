@@ -48,7 +48,8 @@ fn an_instance_of_a_library_component_keeps_its_key_and_values() {
         json!([
             {"id": "5:1", "name": "Save", "type": "INSTANCE", "componentId": "9:1", "relativeTransform": at(0.0, 0.0), "size": {"x": 80, "y": 40},
              "componentProperties": {"Label#1:9": {"type": "TEXT", "value": "Save"}, "Icon#2:0": {"type": "BOOLEAN", "value": false},
-                                     "State": {"type": "VARIANT", "value": "Default"}}},
+                                     "State": {"type": "VARIANT", "value": "Default"}, "Glyph#3:0": {"type": "INSTANCE_SWAP", "value": "7:1"}}},
+            {"id": "7:1", "name": "Star", "type": "COMPONENT", "relativeTransform": at(200.0, 0.0), "size": {"x": 24, "y": 24}},
             {"id": "6:1", "name": "Elsewhere", "type": "INSTANCE", "componentId": "9:2", "relativeTransform": at(0.0, 100.0), "size": {"x": 10, "y": 10}}
         ]),
         json!({"9:1": {"key": "button-key", "remote": true}}),
@@ -59,7 +60,11 @@ fn an_instance_of_a_library_component_keeps_its_key_and_values() {
     assert!(matches!(save.kind, NodeKind::Frame));
     assert_eq!(save.plugin_data.get(FIGMA_MAIN_KEY).map(String::as_str), Some("button-key"));
     let props: Value = serde_json::from_str(&save.plugin_data[FIGMA_MAIN_PROPS]).unwrap();
-    assert_eq!(props, json!({"Label#1:9": "Save", "Icon#2:0": false}), "variant values come with the key");
+    assert_eq!(
+        props,
+        json!({"Label#1:9": "Save", "Icon#2:0": false}),
+        "variant values come with the key, and a swap value names a layer only this file has"
+    );
     let other = named(&doc, "Elsewhere");
     assert!(other.plugin_data.is_empty(), "a component without a key leaves nothing: {:?}", other.plugin_data);
     assert!(warnings.iter().any(|w| w.contains("aren't in the file")), "{warnings:?}");

@@ -413,8 +413,9 @@ fn lazy_open_stops_verifying_images_past_the_archive_wide_limit() {
     let open = |total: u64| {
         let file = std::fs::File::open(&path).unwrap();
         let len = file.metadata().unwrap().len();
+        let raw = file.try_clone().ok();
         let z = LocalZipArchive(craft_zip::SeekableArchive::open(file, image_store::SEEKABLE_ARCHIVE_LIMITS).unwrap());
-        load_archive_lazy(&path, z, total, len, DEFAULT_ENCODED_CACHE_BYTES).unwrap()
+        load_archive_lazy(&path, z, raw, total, len, DEFAULT_ENCODED_CACHE_BYTES).unwrap()
     };
     // Within the limit, the damaged member is caught on open.
     let checked = open(MAX_UNPACKED);

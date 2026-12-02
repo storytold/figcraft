@@ -315,6 +315,7 @@ pub fn open(app: &mut FigApp, ctx: &Context, index: Option<usize>, path: Option<
             // list height.
             ui: UiState {
                 title_bar: app.ui.title_bar,
+                captions: app.ui.captions.clone(),
                 right_tab: app.ui.right_tab,
                 left_tab: app.ui.left_tab,
                 left_width: app.ui.left_width,

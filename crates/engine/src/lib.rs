@@ -171,6 +171,9 @@ pub struct Session {
     pub events: Arc<events::EventLog>,
     /// Events recorded inside a group: (kind, document, path, data).
     pending_events: Vec<(String, String, Option<String>, Value)>,
+    /// Each background save still to replace a tab's file (the tab's uid): reverting or closing
+    /// the tab shuts its gate, so the file keeps what the tab went back to (`cmd::file::cancel_saves`).
+    pub(crate) save_gates: Vec<(u64, std::sync::Weak<std::sync::Mutex<bool>>)>,
     /// The AI agent the running command is for ([`Session::execute_as`]), as comments are signed
     /// (`"Claude (agent)"`); `None` for the user.
     pub agent: Option<String>,
@@ -260,6 +263,8 @@ mod board_route_around_tests;
 mod board_table_columns_tests;
 #[cfg(test)]
 mod board_table_paste_tests;
+#[cfg(test)]
+mod board_table_size_tests;
 #[cfg(test)]
 mod board_tables_tests;
 #[cfg(test)]
@@ -470,6 +475,8 @@ mod join_bench_tests;
 mod jpg_export_tests;
 #[cfg(test)]
 mod keymap_tests;
+#[cfg(test)]
+mod korean_text_tests;
 #[cfg(test)]
 mod layout_suggest_tests;
 #[cfg(test)]
@@ -742,6 +749,8 @@ mod transform_behaviour_tests;
 mod unknown_params_tests;
 #[cfg(test)]
 mod uno_codegen_tests;
+#[cfg(test)]
+mod uno_component_tests;
 #[cfg(test)]
 mod variable_props_tests;
 #[cfg(test)]

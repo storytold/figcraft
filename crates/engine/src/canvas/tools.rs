@@ -543,7 +543,7 @@ pub(crate) enum Gesture {
         from: bool,
         start: Point,
     },
-    /// Dragging the border between two columns of the selected table (pressed at the point).
+    /// Dragging the border between two columns or two rows of the selected table (pressed at the point).
     TableBorder(crate::board_table::Border, Point),
     /// Dragging the selected connector `id`'s path handle for `portion` (pressed at `start`).
     Reshape {
@@ -669,6 +669,9 @@ pub struct ToolState {
     pub pencil_ink: Ink,
     /// The board tools' colours and choices.
     pub board: crate::board::BoardTool,
+    /// The table cell colours apply to, and where the press that may pick another one was.
+    pub(crate) table_cell: Option<NodeId>,
+    pub(crate) table_press: Option<Point>,
     /// The eyedropper samples for a colour picker (`edit.pickColor` with `apply: false`): the
     /// colour goes to `picked`, for the picker to write to the paint it edits, not to the fill.
     pub pick_only: bool,

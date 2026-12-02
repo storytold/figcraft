@@ -42,6 +42,8 @@ impl FigApp {
             panels_unsaved: false,
             control_queue: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
+            async_control: crate::control_async::AsyncControl::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             chat: crate::chat::Chat::default(),
             control_waits: Default::default(),
             control_input: Vec::new(),
@@ -496,6 +498,9 @@ impl FigApp {
         // changed), from the window with its file.
         let windows = &self.windows;
         self.session.live_sync_in(|uid| uid.map_or(0, |u| windows.of(u)) == windows.current);
+        if self.session.live_backlog() {
+            ctx.request_repaint();
+        }
         // The canvas editor's IME context is observed exactly once per pass, after every command
         // this pass ran (shortcuts, menus, dialogs, window requests and live sync). A focused panel
         // field or an open palette owns the platform IME instead; the early `home`/present paths

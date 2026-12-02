@@ -46,11 +46,14 @@ command, and only the file it works in shows them. This is display only: no undo
 saved, nothing sent to a live session's other people, and nothing changes in what the agent may
 do.
 
-An attached agent's copies stay inside FigCraft: `edit.copy`, `edit.cut` and the other copy
-commands fill the app's own clipboard, which the agent's `edit.paste` uses, but never the system
-clipboard, so nothing the agent does replaces what the user copied (or reads it: the agent's paste
-never takes what another app put there). To hand layers to
-another app, export them (`export`, `file.export`) or let the user copy them in the window.
+An attached agent's copies stay inside FigCraft: `edit.copy` and `edit.cut` fill the app's own
+clipboard, which the agent's `edit.paste` uses, but never the system clipboard, so nothing the
+agent does replaces what the user copied (or reads it: the agent's paste never takes what another
+app put there). The Copy as commands (`edit.copyAsText`, `edit.copyAsCss`, `edit.copyAsSvg`,
+`edit.copyAsPng`, `edit.copyLink`) write only the system clipboard, so for an agent they put
+nothing anywhere: read the CSS with `inspect.code` (`language: "css"`) and write SVG or PNG with
+`file.exportSvg` or `file.export`. To hand layers to another app, export them or let the user
+copy them in the window.
 
 Attached calls are never automatically replayed after a transport failure: the app may have
 applied the request before its reply was lost. The error reports that the operation may have
@@ -250,6 +253,11 @@ ArtCraft Launcher's agents switch for FigCraft.
   `inspect_document` reports `x`/`y` the same way, plus `absoluteBounds` in page coordinates.
   In `props`, `fill` and `stroke` also accept `"none"` (either case) or `null` as no paint, the
   same as an empty `fills`/`strokes` list, so an outline-only shape can be made in one call.
+  `wordBreak` (`normal` | `keepAll`, also on `text.wordBreak`; `keep-all` accepted as input,
+  output always `keepAll`) wraps Korean word by word instead of between syllables; a word wider
+  than the box still breaks. Chinese and Japanese text in the same layer keeps breaking between
+  its characters, so HTML/CSS code export writes `word-break: keep-all` only for layers without
+  it (CSS would hold those runs whole too).
 - Frames, groups, sections and masks: drawing a frame or section with the `pointer` tool around
   layers puts those fully inside it in it; sections go only on the page or in sections (moves,
   drags, pastes and new sections elsewhere are refused or land on the page); resizing a section
@@ -822,10 +830,10 @@ one undo step and returns the ids it made:
   3 × 3, at most 50 × 20; `cells` is `[["Name", "Role"], …]` row by row and sets the size when
   `rows`/`columns` are left out). It is an auto layout frame of row frames holding cell frames, each
   with one text layer; `cells` in the answer holds those text layers' ids row by row, so
-  `node.set {id, props: {characters}}` changes a cell. A cell's row grows with its text. `board.tableEdit {id?, action: addRow|addColumn|removeRow|removeColumn|resizeColumn,
+  `node.set {id, props: {characters}}` changes a cell. A cell's row grows with its text. `board.tableEdit {id?, action: addRow|addColumn|removeRow|removeColumn|resizeColumn|resizeRow,
   index?, size?}` → the same answer: `index` is where the new row or column goes, which one goes or
   which column `resizeColumn` sizes to `size` wide (default the last; the table grows or shrinks
-  with it, and each column keeps at least 40); `id` may be the table or any layer in it.
+  with it, and each column keeps at least 40), or which row `resizeRow` makes at least `size` tall (the line under it included; it still grows with its text, and keeps at least 41); `id` may be the table or any layer in it. `board.setColor {ids, color}` colours a cell through its text id from `cells`, or every cell through the table's id.
 - Tools for `pointer`: `tool.sticky {color?}`, `tool.shape {shape?}`, `tool.connector {style?: straight|elbow|curved}`
   (drag from one object to another), `tool.marker {color?}`, `tool.highlighter {color?}`,
   `tool.pens {save?, tool?, use?, remove?}` (up to three saved Marker or Highlighter inks, kept with the preferences: `save: true` keeps the ink in hand in the next free slot, `save: 1`–`3` into that slot (one in use, which it replaces, or the next free one; the ink another pen keeps is refused), `tool` naming whose ink; `use: n` takes up that pen's tool and ink; `remove: n`; returns `{pens: [{slot, tool, color, weight}], active?}`), `tool.inkLasso` (draw a loop around marker and highlighter strokes to select them, Shift adding to the selection; the Move tool then takes over), `tool.eraser {mode?, size?}` (drag over strokes: `mode: stroke`, the default, takes each stroke it touches whole; `mode: point` cuts only the part under it, `size` small, medium or large; the mode and size stay for the session; returns `{tool, mode, size}`), `tool.stamp {stamp?}`, `tool.mindMap` (a click places a mind map, the first node's text starting
@@ -1331,9 +1339,11 @@ most when it can't be reached).
   import made of instances of library components: each keeps its component's library key, and
   becomes an instance of the component with that key in the library (published from a REST import
   of the library file, which keeps its mains' keys), copied in; overrides are found by comparing
-  values and the instance's text and boolean values come back as property values. One undo step →
-  `{linked, unlinked (frames no enabled library has), skipped: [{id, name, error}] (libraries that
-  couldn't be read)}`; refused while no library is enabled. A build pipeline does it in one step:
+  values, and the instance's text and boolean values come back as property values (read from the
+  frame's layers, so an edit made after the import stays). One undo step → `{linked, unlinked,
+  skipped: [{id, name, error}] (libraries that couldn't be read)}`; `unlinked` counts the frames
+  still waiting once the libraries it ran on are done, so with one library named it includes frames
+  another enabled library has. Refused while no library is enabled. A build pipeline does it in one step:
   `figcraft-cli run relink.json --in screen.json --out screen.figcraft`, the script holding a
   `library.add {path}` step and a `library.relink` step.
 
@@ -2083,7 +2093,7 @@ permissions: without it nothing is downloaded); `plugin.directory.publish {path 
   unless desktop has the same cap: a fixed-size layer such as a badge keeps `max-w-[48px]` at every
   width), and layers only on desktop `hidden` plus `lg:flex`
   (auto layout frames) or `lg:block` (other layers).
-- **Component code:** `inspect.code {id, language: react|leptos|vue|swiftui|compose|arkui|flutter}` on a component,
+- **Component code:** `inspect.code {id, language: react|leptos|vue|swiftui|compose|arkui|flutter|uno}` on a component,
   a component set or a variant writes the component as a reusable unit: React (TSX) with a props
   interface, Leptos with a `#[component]` function (`#[prop]` defaults, `view!` markup), Vue as a
   single-file component (`<template>`, a `<script setup>` with `defineProps` and its defaults, a
@@ -2134,10 +2144,21 @@ permissions: without it nothing is downloaded); `plugin.directory.publish {path 
   solid `Stroke`; gradients, several fills or strokes, effects and bigger outlines are an `Image` on `ms-appx:///Assets/<name>.png` with a
   comment to export it. Image fills are an `ImageBrush` on `<name>.png` (names lowercase ASCII, unique in the snippet; the files are not
   written). Shadows, blurs, blend modes, masks, gradients beyond the first stop, pattern fills, stroke alignment other than inside,
-  corner smoothing and arcs are `// not mapped: …` comments. Components and instances are written as the frames they are;
-  `inspect.componentCode` and code connect do not take `uno` yet.
+  corner smoothing and arcs are `// not mapped: …` comments. A component (or set) is a `public sealed partial class Card :
+  UserControl` whose constructor takes its properties as optional named parameters: text `string`, boolean `bool`, a variant
+  property a `public enum CardSize { Small, Large }` (component and property name), an instance swap a `FrameworkElement?` that
+  defaults to its component (`icon ??= new HeartIcon();`), a slot a `Func<IEnumerable<FrameworkElement>>?` whose elements replace
+  the slot layer's own children (`if (content is not null) … else …`). Bound layers read the parameter: `.Text(title)`,
+  `.Visibility(showDot ? Visibility.Visible : Visibility.Collapsed)`, and the swapped element in place of the nested instance.
+  An instance is `new Card(title: "Buy")`, passing only the values it changes (slot content as a lambda that builds the elements
+  and returns them, `() => { …; return [badge]; }`); in a layer tree it is placed like any element and its layers are not spelled
+  out. A parameter that is a C# keyword is written verbatim (`@event`), a class that would hide a WinUI type the code uses takes
+  `Component` (`GridComponent`), and locals never take a parameter's name. `inspect.componentCode {language: uno}` returns the
+  same parts as for the other languages; `inspect.code` on an instance writes its call as a comment above the namespace, since
+  no statement may come before a file-scoped namespace.
 - **Code connect:** link a component (a variant links its set) to the code component it is built
-  as, per language (`react`, `leptos`, `vue`, `swiftui`, `compose`, `arkui`, `flutter`, `raw`): `codeConnect.set {id?, language?, importPath?,
+  as, per language (`react`, `leptos`, `vue`, `swiftui`, `compose`, `arkui`, `flutter`, `uno`, `raw`; Uno's import path is a C#
+  namespace, `importPath: "Acme.Ui"` giving `using Acme.Ui;`, its default template `new AcmeCard(title: {title})`): `codeConnect.set {id?, language?, importPath?,
   name?, template?}` (undoable; fields left out keep their value; the defaults are the generated
   name and a call passing every property) → `{component, language, code, unknown}`. Templates are
   text, never executed: `{property}` (its name or parameter name) is the instance's value escaped

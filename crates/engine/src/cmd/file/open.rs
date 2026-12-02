@@ -248,6 +248,7 @@ pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
 /// Replace the active tab's document with its file as saved (`file.revert`, `file.open {reload}`).
 pub(super) fn revert(s: &mut Session) -> Result<()> {
     let path = s.ds()?.path.clone().ok_or_else(|| EngineError::Disabled("file.revert".into(), "the file was never saved".into()))?;
+    super::cancel_saves(s, s.ds()?.uid);
     // Stamped before reading: a change made during the read makes the next save refuse.
     let on_disk = crate::library::stat(&path).ok();
     let (loaded, _) = load_path(&path, None)?;

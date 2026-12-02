@@ -49,10 +49,8 @@ pub struct Recovery {
     _lock: File,
     /// What was copied of each document, and the write in flight.
     written: HashMap<u64, Copy>,
-    /// Cancelled in-flight writes whose cleanup runs on a tiny helper thread so the UI thread never
-    /// blocks on `join()`, by document. Reaped non-blockingly in `tick()` and joined on `finish()`.
-    /// Invariant: no new write for a document starts while its cleanup is pending, since the
-    /// cleanup removes the same `{uid}.figcraft` and `{uid}.online` the new write would create.
+    /// Copies dropped while their write was in flight (by document): a helper thread waits for the
+    /// write and removes the copy, so the UI thread never waits on a slow write.
     stale: Vec<(u64, JoinHandle<()>)>,
     /// When (UI clock) the next copies are due.
     next: f64,
@@ -89,6 +87,24 @@ impl Copy {
     /// Whether `stamp` has neither been copied nor is being copied.
     fn pending(&self, stamp: &[u64]) -> bool {
         self.done.as_deref() != Some(stamp) && self.flight.as_ref().is_none_or(|f| f.0 != stamp)
+    }
+}
+
+/// A dropped copy's removal: when dropped, waits for its write in flight, then removes the copy and
+/// its note, so the write can't bring them back.
+struct Cleanup {
+    flight: Option<JoinHandle<bool>>,
+    path: PathBuf,
+    note: PathBuf,
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        if let Some(h) = self.flight.take() {
+            let _ = h.join();
+        }
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(&self.note);
     }
 }
 
@@ -186,66 +202,25 @@ impl Recovery {
     }
 
     fn reap_stale(&mut self) {
-        let mut i = 0;
-        while i < self.stale.len() {
-            if self.stale[i].1.is_finished() {
-                let (_, h) = self.stale.swap_remove(i);
-                let _ = h.join();
-            } else {
-                i += 1;
-            }
-        }
-    }
-
-    /// Whether document `uid` still has a cancelled write being cleaned up; `wait`: wait for it
-    /// instead (an emergency save must copy the newest revision).
-    fn cleaning(&mut self, uid: u64, wait: bool) -> bool {
-        self.reap_stale();
-        if !wait {
-            return self.stale.iter().any(|(u, _)| *u == uid);
-        }
-        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.stale).into_iter().partition(|(u, _)| *u == uid);
-        self.stale = rest;
-        mine.into_iter().for_each(|(_, h)| {
+        for (_, h) in self.stale.extract_if(.., |(_, h)| h.is_finished()) {
             let _ = h.join();
-        });
-        false
+        }
     }
 
+    /// Drop document `uid`'s copy: a write in flight is cancelled, and the copy is removed once it
+    /// ended (on a helper thread unless `wait`), so the write can't bring it back.
     fn cancel_in_flight(stale: &mut Vec<(u64, JoinHandle<()>)>, uid: u64, mut w: Copy, path: PathBuf, note: PathBuf, wait: bool) {
-        if wait {
-            w.join();
-            let _ = std::fs::remove_file(&path);
-            let _ = std::fs::remove_file(&note);
-            return;
-        }
-        if let Some((_, cancel, h)) = w.flight.take() {
+        let flight = w.flight.take();
+        let finished = flight.as_ref().is_none_or(|f| f.2.is_finished());
+        if let Some((_, cancel, _)) = &flight {
             cancel.store(true, Ordering::Release);
-            if h.is_finished() {
-                let _ = h.join();
-                let _ = std::fs::remove_file(&path);
-                let _ = std::fs::remove_file(&note);
-            } else {
-                // The writer and its paths stay reachable here, not only inside the helper: if no
-                // helper thread can start, dropping them would detach a writer that can still
-                // remove a later copy of this document. Then this one rare case waits here.
-                let job = Arc::new(Mutex::new(Some((h, path, note))));
-                let bg = Arc::clone(&job);
-                match std::thread::Builder::new().name("recovery-cleanup".into()).spawn(move || end_cancelled(&bg)) {
-                    Ok(cleanup) => stale.push((uid, cleanup)),
-                    Err(_) => end_cancelled(&job),
-                }
-            }
-        } else {
-            let _ = std::fs::remove_file(&path);
-            let _ = std::fs::remove_file(&note);
         }
-    }
-
-    /// Wait for every cancelled write's cleanup (quitting: nothing may outlive the process half done).
-    fn drain_stale(&mut self) {
-        for (_, h) in std::mem::take(&mut self.stale) {
-            let _ = h.join();
+        let cleanup = Cleanup { flight: flight.map(|(_, _, h)| h), path, note };
+        if wait || finished {
+            drop(cleanup);
+        // A helper that can't start drops the cleanup, which then runs here.
+        } else if let Ok(h) = std::thread::Builder::new().name("recovery-cleanup".into()).spawn(move || drop(cleanup)) {
+            stale.push((uid, h));
         }
     }
 
@@ -260,10 +235,12 @@ impl Recovery {
                 }
                 continue;
             }
-            // A cancelled write of this document is still being cleaned up: its cleanup would
-            // remove the new copy. Copy it at the next turn instead.
-            if self.cleaning(d.uid, wait) {
-                continue;
+            // A dropped copy's cleanup would remove the new copy: it ends first.
+            if let Some(k) = self.stale.iter().position(|(uid, _)| *uid == d.uid) {
+                if !wait && !self.stale[k].1.is_finished() {
+                    continue;
+                }
+                let _ = self.stale.swap_remove(k).1.join();
             }
             let entry = self.written.entry(d.uid).or_default();
             // An emergency save must copy the newest revision: let the write in flight finish first.
@@ -355,7 +332,9 @@ impl Recovery {
         }
         // Saved or closed documents' cancelled writes end and are removed first: past the exit
         // their copies would stay and reopen at the next start, as if unsaved.
-        self.drain_stale();
+        for (_, h) in std::mem::take(&mut self.stale) {
+            let _ = h.join();
+        }
         self.write(s, true);
         self.settle(s);
     }
@@ -530,14 +509,4 @@ pub fn recover_all(root: &Path, s: &mut Session) -> Recovered {
         }
     }
     out
-}
-
-/// End a cancelled write: wait for it, then remove what it may have left (its copy and note).
-fn end_cancelled(job: &Mutex<Option<(JoinHandle<bool>, PathBuf, PathBuf)>>) {
-    let taken = job.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-    if let Some((h, path, note)) = taken {
-        let _ = h.join();
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(&note);
-    }
 }

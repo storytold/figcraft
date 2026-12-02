@@ -463,6 +463,7 @@ fn presenting_a_tall_frame_on_a_hidpi_display_draws_the_view_at_device_scale() {
     ui.run("proto.present", json!({"start": frame}));
     ui.app.ui.present.as_mut().unwrap().view.scale = PresentScale::FitWidth;
     ui.frames(2, Vec::new);
+    settle_detail(&mut ui);
 
     let textures = ui.ctx.tex_manager();
     let textures = textures.read();
@@ -485,11 +486,39 @@ fn tall_hidpi(side: usize) -> Ui {
     ui.run("proto.present", json!({"start": frame}));
     ui.app.ui.present.as_mut().unwrap().view.scale = PresentScale::FitWidth;
     ui.frames(2, Vec::new);
+    settle_detail(&mut ui);
     ui
+}
+
+/// The detail asked for so far arrives (it renders on the worker's thread), and a frame shows it.
+fn settle_detail(ui: &mut Ui) {
+    let ctx = ui.ctx.clone();
+    ui.app.ui.present.as_mut().unwrap().settle_detail(&ctx);
+    ui.frame(vec![]);
 }
 
 fn detail_bounds(ui: &Ui) -> Option<figcraft_geom::Rect> {
     ui.app.ui.present.as_ref().and_then(|p| p.detail.as_ref().map(|(_, d)| d.bounds))
+}
+
+/// The number of the last detail render asked of the worker.
+fn detail_asked(ui: &Ui) -> Option<u64> {
+    ui.app.ui.present.as_ref().and_then(|p| p.detail_asked.map(|a| a.seq))
+}
+
+/// [`Presenter::detail_texture`] for a still view once the render it asks for has arrived.
+fn detail_now(
+    p: &mut Presenter,
+    ctx: &egui::Context,
+    doc: &Document,
+    whole: figcraft_geom::Rect,
+    view: figcraft_geom::Rect,
+    now: f64,
+) -> Option<FrameTex> {
+    let id = p.current;
+    p.detail_texture(ctx, doc, id, 2.0, whole, view, false, now);
+    p.settle_detail(ctx);
+    p.detail_texture(ctx, doc, id, 2.0, whole, view, false, now)
 }
 
 #[test]
@@ -502,12 +531,15 @@ fn the_detail_is_kept_while_nothing_changes_and_made_again_when_the_frame_does()
         bounds.x0 == 0.0 && bounds.y0 == 0.0 && bounds.x1 == 1440.0 && bounds.y1 > 860.0 && bounds.y1 < 9701.0,
         "the view and a margin: {bounds:?}"
     );
+    let asked = detail_asked(&ui);
     ui.frames(5, Vec::new);
     assert_eq!(tex_id(&ui), Some(first), "the same view makes no new render");
+    assert_eq!(detail_asked(&ui), asked, "nor asks for one");
     let rect = ui.app.session.doc().unwrap().node(ui.app.session.doc().unwrap().first_page().unwrap()).unwrap().children[0];
     let child = ui.app.session.doc().unwrap().node(rect).unwrap().children[0];
     ui.run("node.set", json!({"id": child, "props": {"x": 120}}));
     ui.frames(3, Vec::new);
+    settle_detail(&mut ui);
     assert_ne!(tex_id(&ui), Some(first), "an edit renders the detail again");
 }
 
@@ -522,9 +554,27 @@ fn a_view_a_rounding_error_past_the_frame_keeps_its_detail() {
     let whole = figcraft_geom::Rect::new(0.0, 0.0, 1440.0, 9701.0);
     // The screen-to-page round trip can put the view a hair outside the frame.
     let view = figcraft_geom::Rect::new(-1e-9, 0.0, 1440.0 + 1e-9, 860.0);
-    let first = p.detail_texture(&ctx, &doc, id, 2.0, whole, view, false, now).expect("a detail").tex.id();
+    let first = detail_now(p, &ctx, &doc, whole, view, now).expect("a detail").tex.id();
+    let asked = p.detail_asked.map(|a| a.seq);
     let again = p.detail_texture(&ctx, &doc, id, 2.0, whole, view, false, now).expect("a detail").tex.id();
-    assert_eq!(again, first, "the same view reuses its detail instead of rendering a new one");
+    assert_eq!(again, first, "the same view reuses its detail");
+    assert_eq!(p.detail_asked.map(|a| a.seq), asked, "instead of asking for a new one");
+}
+
+/// A tall frame made short enough for one texture at device scale needs no detail: the last one,
+/// still covering the view at that scale, does not stand in over the new whole-frame texture.
+#[test]
+fn a_frame_that_no_longer_needs_a_detail_drops_its_last_one() {
+    let mut ui = tall_hidpi(16_384);
+    let ctx = ui.ctx.clone();
+    let doc = ui.app.session.doc().unwrap().clone();
+    let now = ui.time;
+    let p = ui.app.ui.present.as_mut().unwrap();
+    let id = p.current;
+    let view = figcraft_geom::Rect::new(0.0, 0.0, 1440.0, 860.0);
+    detail_now(p, &ctx, &doc, figcraft_geom::Rect::new(0.0, 0.0, 1440.0, 9701.0), view, now).expect("a detail");
+    let short = figcraft_geom::Rect::new(0.0, 0.0, 1440.0, 900.0);
+    assert!(p.detail_texture(&ctx, &doc, id, 2.0, short, view, false, now).is_none());
 }
 
 /// A change of scale (a zoom, a resize, a move to another display) is motion too (#2187): the frame
@@ -538,6 +588,7 @@ fn a_change_of_scale_renders_the_detail_once_the_view_is_still() {
     ui.frames(1, Vec::new);
     assert_eq!(tex_id(&ui), Some(first), "the frame the scale changes renders no detail");
     ui.frames(2, Vec::new);
+    settle_detail(&mut ui);
     assert_ne!(tex_id(&ui), Some(first), "once still, a detail at the new scale");
 }
 
@@ -555,7 +606,7 @@ fn a_moving_view_past_its_detail_shows_the_capped_frame_alone_until_it_settles()
     let id = p.current;
     let whole = R::new(0.0, 0.0, 1440.0, 9701.0);
     let covers = |b: R, v: R| b.x0 <= v.x0 && b.y0 <= v.y0 && b.x1 >= v.x1 && b.y1 >= v.y1;
-    let first = p.detail_texture(&ctx, &doc, id, 2.0, whole, R::new(0.0, 0.0, 1440.0, 860.0), false, now).expect("a detail");
+    let first = detail_now(p, &ctx, &doc, whole, R::new(0.0, 0.0, 1440.0, 860.0), now).expect("a detail");
     // Moving within the detail's margin: it is reused.
     let shift = (first.bounds.y1 - 860.0) / 2.0;
     assert!(shift > 0.0, "{:?}", first.bounds);
@@ -567,9 +618,35 @@ fn a_moving_view_past_its_detail_shows_the_capped_frame_alone_until_it_settles()
     assert!(!covers(first.bounds, past));
     assert!(p.detail_texture(&ctx, &doc, id, 2.0, whole, past, true, now).is_none(), "the old detail is not drawn over part of the view");
     // Settled there: a new detail for that view.
-    let settled = p.detail_texture(&ctx, &doc, id, 2.0, whole, past, false, now).expect("a new detail");
+    let settled = detail_now(p, &ctx, &doc, whole, past, now).expect("a new detail");
     assert_ne!(settled.tex.id(), first.tex.id());
     assert!(covers(settled.bounds, past), "{:?} covers {past:?}", settled.bounds);
+}
+
+/// An animated GIF in a tall frame: when it moves on to its next frame, the detail over it is
+/// rendered again at that frame (#2187).
+#[test]
+fn an_animated_gif_in_a_tall_frame_gets_a_new_detail_at_its_next_frame() {
+    let mut session = figcraft_engine::Session::new();
+    let frame = id(&session.execute("node.create", &json!({"type": "frame", "width": 1440, "height": 9701})).unwrap());
+    session
+        .execute("image.place", &json!({"data": crate::idle_tests::animated_gif(), "parent": frame, "x": 10, "y": 10, "width": 400, "height": 400}))
+        .unwrap();
+    let mut ui = Ui::new(session);
+    ui.hidpi = Some((2.0, 16_384));
+    ui.run("proto.present", json!({"start": frame}));
+    ui.app.ui.present.as_mut().unwrap().view.scale = PresentScale::FitWidth;
+    ui.frames(2, Vec::new);
+    settle_detail(&mut ui);
+    let detail = |ui: &Ui| ui.app.ui.present.as_ref().and_then(|p| p.detail.as_ref().map(|(_, d)| (d.tex.id(), d.key.2)));
+    let (first, gif_frame) = detail(&ui).expect("a detail is drawn");
+    // The GIF shows each frame for 100 ms.
+    ui.time += 0.1;
+    ui.frame(vec![]);
+    settle_detail(&mut ui);
+    let (next, next_frame) = detail(&ui).expect("a detail is drawn");
+    assert_ne!(next_frame, gif_frame, "the GIF moved on");
+    assert_ne!(next, first, "a new detail shows its next frame");
 }
 
 #[test]
@@ -586,11 +663,14 @@ fn a_still_view_keeps_its_detail_at_fractional_scales() {
         ui.run("proto.present", json!({"start": frame}));
         ui.app.ui.present.as_mut().unwrap().view.scale = PresentScale::FitWidth;
         ui.frames(2, Vec::new);
+        settle_detail(&mut ui);
         let tex_id = |ui: &Ui| ui.app.ui.present.as_ref().and_then(|p| p.detail.as_ref().map(|(_, d)| d.tex.id()));
         let Some(first) = tex_id(&ui) else { continue };
         with_detail += 1;
+        let asked = detail_asked(&ui);
         ui.frames(4, Vec::new);
         assert_eq!(tex_id(&ui), Some(first), "width {w}: a still view keeps its detail");
+        assert_eq!(detail_asked(&ui), asked, "width {w}: and asks for no new one");
     }
     assert!(with_detail >= 3, "most of these widths need a detail texture: {with_detail}");
 }
@@ -635,6 +715,7 @@ fn the_detail_replaces_the_whole_frame_texture_instead_of_drawing_over_it() {
     ui.run("proto.present", json!({"start": frame}));
     ui.app.ui.present.as_mut().unwrap().view.scale = PresentScale::FitWidth;
     ui.frames(2, Vec::new);
+    settle_detail(&mut ui);
 
     // The pixel's alpha is the rectangle's 0.5 in the whole-frame render and in the detail render.
     let doc = ui.app.session.doc().unwrap();

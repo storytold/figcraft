@@ -119,6 +119,12 @@ impl Session {
         did
     }
 
+    /// Whether others' batches are left over because a pass ran out of time: the next
+    /// [`live_poll`](Self::live_poll) takes more of them (the UI asks for another frame).
+    pub fn live_backlog(&self) -> bool {
+        self.live.sliced
+    }
+
     /// Apply the server's batches that waited in session `id` (none while a gesture or preview
     /// shows on its document).
     pub(super) fn live_deferred(&mut self, id: SessionId) {
@@ -138,19 +144,35 @@ impl Session {
         let mut still_waiting = Vec::new();
         let mut out = Vec::new();
         let mut changed_main = false;
+        let started = web_time::Instant::now();
+        let mut processed = 0usize;
         while let Some(m) = waiting.next() {
+            // A branch event for a busy tab waits, unchanged, for the gesture there to end. It is
+            // not progress: counted as processed, a long run of them could cut every pass short
+            // with nothing applied, and the headless drain (`while live_poll && live_backlog`)
+            // would spin until that gesture ends, which only a later call can do.
+            if let ServerMsg::Branch(ev) = &m
+                && crate::branches::tab_of(self, uid, ev.id()).and_then(|ti| self.docs.get(ti)).is_some_and(busy)
+            {
+                still_waiting.push(m);
+                continue;
+            }
+            // Keep the UI event loop responsive when a peer sends a burst of large batches:
+            // apply at least one batch per frame, then yield the rest to the next tick.
+            if processed > 0 && started.elapsed() >= std::time::Duration::from_millis(12) {
+                still_waiting.push(m);
+                still_waiting.extend(waiting);
+                self.live.sliced = true;
+                break;
+            }
+            processed += 1;
             match m {
                 ServerMsg::Branches(list) => {
                     self.live_branches_welcome(id, list);
                     continue;
                 }
                 ServerMsg::Branch(ev) => {
-                    let tab_busy = crate::branches::tab_of(self, uid, ev.id()).and_then(|ti| self.docs.get(ti)).is_some_and(busy);
-                    if tab_busy {
-                        still_waiting.push(ServerMsg::Branch(ev));
-                    } else {
-                        self.live_branch_event(id, *ev);
-                    }
+                    self.live_branch_event(id, *ev);
                     continue;
                 }
                 _ => {}

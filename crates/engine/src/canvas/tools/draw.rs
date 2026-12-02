@@ -130,6 +130,7 @@ impl Session {
             self.drag(ev)?;
         }
         let g = std::mem::take(&mut self.tool.gesture);
+        self.table_release(ev);
         self.tool.overlay.marquee = None;
         self.tool.overlay.guides.clear();
         self.tool.overlay.scale = None;

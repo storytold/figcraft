@@ -152,7 +152,8 @@ pub fn write_doc(doc: &Document, page: NodeId, out: &str, strict: bool, io: &mut
             figcraft_engine::file_access::create_dir_all(dir).map_err(|e| CliError::Failed(e.to_string()))?;
         }
         let thumb = figcraft_engine::cmd::file::thumbnail(doc);
-        figcraft_engine::file_access::save_native_file(out, doc, thumb.as_deref(), &[], &[], &[]).map_err(|e| CliError::Failed(e.to_string()))?;
+        figcraft_engine::file_access::save_native_file(out, doc, thumb.as_deref(), &[], &[], &[], || Ok(()))
+            .map_err(|e| CliError::Failed(e.to_string()))?;
         return Ok(());
     }
     let bytes = match e.as_str() {

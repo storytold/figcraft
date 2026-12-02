@@ -352,35 +352,32 @@ fn quitting_without_asking_ends_a_closed_documents_cleanup_first() {
 }
 
 #[test]
-fn an_edit_after_a_cancelled_write_is_not_removed_by_its_cleanup() {
-    let root = root("slow-replace");
+fn a_copy_made_after_a_dropped_one_is_not_removed_with_it() {
+    let root = root("recopy");
     let mut s = edited();
     let mut r = Recovery::start(&root).unwrap();
     let dir = std::fs::read_dir(&root).unwrap().flatten().next().unwrap().path();
     let uid = s.docs[0].uid;
     let copy = dir.join(format!("{uid}.figcraft"));
-    // The cancelled writer runs only once released, so the cleanup is surely pending below.
-    let (release, gate) = std::sync::mpsc::channel::<()>();
-    let writer_copy = copy.clone();
+    let (go, held) = std::sync::mpsc::channel::<()>();
+    let to = copy.clone();
     r.hold(
         uid,
         1,
         std::thread::spawn(move || {
-            let _ = gate.recv();
-            std::fs::write(writer_copy, b"stale").is_ok()
+            let _ = held.recv();
+            std::fs::write(to, b"stale").is_ok()
         }),
     );
-    // Saved while the write runs: it is cancelled and cleaned up off the UI thread.
+    // Saved while its copy is still being written: the copy is dropped once that write ends.
     s.ds_mut().unwrap().mark_saved();
     r.write(&s, false);
-    // Edited again before that cleanup ends: no new copy starts while it is pending.
-    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 4, "height": 4})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 0, "width": 10, "height": 10})).unwrap();
     r.write(&s, false);
     assert!(!r.copying(uid), "the replacement waits for the cleanup");
-    release.send(()).unwrap();
-    // The emergency write waits for the cleanup, then copies the edit.
+    go.send(()).unwrap();
     r.write(&s, true);
-    assert!(std::fs::read(&copy).is_ok_and(|b| b != b"stale"), "the edit has a copy once the cleanup ended");
+    assert!(std::fs::read(&copy).is_ok_and(|b| b != b"stale"), "the new edit's copy is kept");
     let _ = std::fs::remove_dir_all(&root);
 }
 
