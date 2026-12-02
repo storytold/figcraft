@@ -16,14 +16,20 @@ pub fn missing() -> bool {
         |n| std::env::var_os(n),
         |name| {
             let theme = xcursor::CursorTheme::load(name);
-            // A file that doesn't parse fails in winit too.
-            move |icon: &str| theme.load_icon(icon).and_then(|p| std::fs::read(p).ok()).is_some_and(|d| xcursor::parser::parse_xcursor(&d).is_some())
+            move |icon: &str| theme.load_icon(icon).and_then(|p| std::fs::read(p).ok()).is_some_and(|d| usable(&d))
         },
     );
     if missing {
         log::warn!("the cursor theme lacks system cursors: the canvas keeps the system pointer visible beside its drawn cursors");
     }
     missing
+}
+
+/// Can winit show the cursor file `data`? One that doesn't parse fails there too, and one with no
+/// image panics in wayland-cursor's nearest-size pick.
+#[cfg(target_os = "linux")]
+fn usable(data: &[u8]) -> bool {
+    xcursor::parser::parse_xcursor(data).is_some_and(|images| !images.is_empty())
 }
 
 /// Elsewhere the system pointer always comes back.
@@ -76,8 +82,17 @@ fn missing_with<F: Fn(&str) -> bool>(var: impl Fn(&str) -> Option<std::ffi::OsSt
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::missing_with;
+    use super::{missing_with, usable};
     use std::ffi::OsString;
+
+    #[test]
+    fn a_cursor_file_without_an_image_isnt_usable() {
+        // A valid header ("Xcur", header size, version) with an empty table of contents.
+        let empty = [b"Xcur".as_slice(), &16u32.to_le_bytes(), &0x1_0000u32.to_le_bytes(), &0u32.to_le_bytes()].concat();
+        assert!(xcursor::parser::parse_xcursor(&empty).is_some(), "it parses");
+        assert!(!usable(&empty), "but has nothing to show");
+        assert!(!usable(b"not a cursor"), "garbage");
+    }
 
     fn wayland(n: &str) -> Option<OsString> {
         (n == "WAYLAND_DISPLAY").then(|| "wayland-0".into())
