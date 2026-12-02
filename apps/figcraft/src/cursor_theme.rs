@@ -37,8 +37,9 @@ pub fn missing() -> bool {
 #[cfg(target_os = "linux")]
 fn missing_with<F: Fn(&str) -> bool>(var: impl Fn(&str) -> Option<std::ffi::OsString>, theme: impl FnOnce(&str) -> F) -> bool {
     use winit::window::CursorIcon as C;
-    // The system cursors the canvas and panels ask for (egui's, as egui-winit names them).
-    const ASKED: [C; 14] = [
+    // Every system cursor the interface asks for (egui's, as egui-winit names them), the frame's
+    // edge strips' eight resize arrows among them.
+    const ASKED: [C; 23] = [
         C::Default,
         C::Move,
         C::EwResize,
@@ -53,6 +54,15 @@ fn missing_with<F: Fn(&str) -> bool>(var: impl Fn(&str) -> Option<std::ffi::OsSt
         C::NotAllowed,
         C::ZoomIn,
         C::ZoomOut,
+        C::Crosshair,
+        C::NResize,
+        C::SResize,
+        C::EResize,
+        C::WResize,
+        C::NeResize,
+        C::NwResize,
+        C::SeResize,
+        C::SwResize,
     ];
     let var = |n: &str| var(n).filter(|v| !v.is_empty());
     if var("WAYLAND_DISPLAY").is_none() && var("WAYLAND_SOCKET").is_none() {
