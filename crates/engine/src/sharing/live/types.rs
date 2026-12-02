@@ -337,6 +337,9 @@ pub enum NetRequest {
     /// A web page or picture at `url` (`http` or `https`), for a link card's preview
     /// ([`LiveLink::web`]).
     Web { url: String },
+    /// A plugin's request to an address its manifest allows (`https`, `GET` or `HEAD`), with no
+    /// redirects followed ([`LiveLink::http`]).
+    Http { url: String, method: String },
 }
 
 impl NetRequest {
@@ -347,6 +350,7 @@ impl NetRequest {
             NetRequest::Library { .. } | NetRequest::Upload(_) => NO_TEAM_LIBRARIES,
             NetRequest::Hosting { .. } | NetRequest::Share { .. } => NO_HOSTING,
             NetRequest::Web { .. } => NO_WEB,
+            NetRequest::Http { .. } => NO_HTTP,
         }
     }
 
@@ -359,6 +363,7 @@ impl NetRequest {
             NetRequest::Hosting { .. } => |why| NetReply::Hosting(Err(why)),
             NetRequest::Share { .. } => |why| NetReply::Share(Err(why)),
             NetRequest::Web { .. } => |why| NetReply::Web(Err(why)),
+            NetRequest::Http { .. } => |why| NetReply::Http(Err(why)),
         }
     }
 
@@ -377,6 +382,7 @@ impl NetRequest {
                 a == b && f == g && x == y
             }
             (NetRequest::Web { url: a }, NetRequest::Web { url: b }) => a == b,
+            (NetRequest::Http { url: a, method: x }, NetRequest::Http { url: b, method: y }) => a == b && x == y,
             _ => false,
         }
     }
@@ -393,6 +399,7 @@ pub enum NetReply {
     /// What the server says about its hosting, and its answer to the request, if one was sent.
     Hosting(std::result::Result<(HostInfo, Option<AdminReply>), String>),
     Web(std::result::Result<WebPage, String>),
+    Http(std::result::Result<HttpResponse, String>),
 }
 
 /// What a session without the network says about servers' hosting.
@@ -401,6 +408,20 @@ pub const NO_HOSTING: &str = "publishing to a server needs the desktop app or th
 pub const NO_WEB: &str = "link previews need the desktop app";
 /// The most of a web page or picture [`LiveLink::web`] reads.
 pub const MAX_WEB_BYTES: usize = 4 << 20;
+
+/// What a session without plugin web requests says (the browser build, scripts without the network).
+pub const NO_HTTP: &str = "plugin web requests need the desktop app";
+
+/// A plugin's web response ([`LiveLink::http`]): its status, the content type and redirect target
+/// it names, and (at most [`MAX_WEB_BYTES`] of) its body.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub content_type: String,
+    /// The `Location` of a redirect (which isn't followed), else empty.
+    pub location: String,
+    pub body: Vec<u8>,
+}
 
 /// What [`LiveLink::web`] read: where it ended up after redirects, what it says it is and (at most
 /// [`MAX_WEB_BYTES`] of) its body.
@@ -520,6 +541,11 @@ pub trait LiveLink: Send {
     fn web(&mut self, _url: &str) -> std::result::Result<WebPage, String> {
         Err(NO_WEB.into())
     }
+    /// A plugin's `method` request to `url` ([`NetRequest::Http`]); waits, a few seconds at most.
+    /// The caller has checked both against the plugin's manifest.
+    fn http(&mut self, _url: &str, _method: &str) -> std::result::Result<HttpResponse, String> {
+        Err(NO_HTTP.into())
+    }
     /// What the server at `server` says about its hosting, and with a file's owner token
     /// (`file` and `owner`) its answer to `req` about that file; waits for the server. Errors
     /// never echo the token.
@@ -545,6 +571,7 @@ pub trait LiveLink: Send {
             NetRequest::Upload(o) => NetReply::Upload(self.upload(o)),
             NetRequest::Hosting { server, file, owner, req } => NetReply::Hosting(self.hosting(&server, &file, &owner, req)),
             NetRequest::Web { url } => NetReply::Web(self.web(&url)),
+            NetRequest::Http { url, method } => NetReply::Http(self.http(&url, &method)),
         }
     }
     /// Send `req` on a thread of its own and return at once: the answer arrives as [`Event::Net`]
