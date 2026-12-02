@@ -154,6 +154,8 @@ mod drop_position_tests;
 #[cfg(test)]
 mod duplicate_paint_tests;
 #[cfg(test)]
+mod export_layout_ui_tests;
+#[cfg(test)]
 mod export_name_tests;
 #[cfg(test)]
 mod export_preview_tests;

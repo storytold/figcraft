@@ -28,7 +28,7 @@ use crate::invite::{Endpoint, Invite};
 pub use crate::join::GuestConfig;
 use crate::join::{Next, Outcome, Resuming, Seen, Taken, after, closed, hello, resolved, take, too_large, unresolved};
 use crate::manage;
-use crate::net::{Duplex, NetLimits, config, open, shutdown};
+use crate::net::{Duplex, NetLimits, Sending, config, open, shutdown};
 use crate::requests;
 pub use crate::requests::Publish;
 use crate::throttle::{PRESENCE_INTERVAL, Paced, Throttle, earliest};
@@ -87,7 +87,7 @@ impl Guest {
         let me = tx.clone();
         let thread = std::thread::Builder::new().name("live-publish".into()).spawn(move || {
             inbox.push(Event::Status(Status::Connecting));
-            let (cfg, published, hosting) = match upload(&job, cfg) {
+            let (cfg, published, hosting) = match Sending::new(inbox.clone()).count(|| upload(&job, cfg)) {
                 Ok(done) => done,
                 Err(e) => return inbox.push(Event::Status(Status::Failed { reason: format!("Couldn't publish to the server: {e}") })),
             };
@@ -283,15 +283,23 @@ fn session(
     let hello = hello(cfg, resume);
     let mut welcomed = false;
     let mut throttle = Throttle::new(PRESENCE_INTERVAL);
-    // Sync messages waiting their turn (a long queue from while offline).
-    let mut paced: Paced<ClientMsg> = Paced::new(Instant::now());
+    // Sync messages waiting their turn (a long queue from while offline), encoded.
+    let mut paced: Paced<Vec<u8>> = Paced::new(Instant::now());
+    // What of them went out: the upload progress the app shows.
+    let sending = Sending::new(inbox.clone());
     let outcome = if send(&mut writer, &hello) {
         loop {
             let ping_at = last_ping + cfg.limits.keepalive;
             let wake = earliest([throttle.due(), Some(ping_at), paced.due()]).unwrap_or(ping_at);
             let mut out = None;
             match rx.recv_timeout(wake.saturating_duration_since(Instant::now())) {
-                Ok(Cmd::Send(m)) if welcomed => paced.push(m),
+                Ok(Cmd::Send(m)) if welcomed => match message::encode(&m) {
+                    Ok(b) => {
+                        sending.queued(b.len());
+                        paced.push(b);
+                    }
+                    Err(_) => break Outcome::Retry("the connection dropped".into()),
+                },
                 // Made for the previous connection (the sync client sends again what the server
                 // didn't get once it has caught up with this connection's welcome).
                 Ok(Cmd::Send(_)) => {}
@@ -318,7 +326,7 @@ fn session(
             let mut uploaded = false;
             upload_lock(&upload).sending = true;
             while sent && let Some(m) = paced.take_due(now) {
-                sent = send(&mut writer, &m);
+                sent = sending.count(|| send_bytes(&mut writer, m));
                 uploaded = true;
             }
             let mut u = upload_lock(&upload);
@@ -329,6 +337,9 @@ fn session(
             drop(u);
             if !sent {
                 break Outcome::Retry("the connection dropped".into());
+            }
+            if paced.due().is_none() {
+                sending.clear();
             }
             let out = out.or_else(|| throttle.take_due(now));
             let ok = out.is_none_or(|p| send(&mut writer, &ClientMsg::Presence(p)));
@@ -344,6 +355,8 @@ fn session(
     } else {
         Outcome::Retry("the connection dropped".into())
     };
+    // What this connection had waiting is gone with it: no progress outlives it.
+    sending.clear();
     shutdown(&sock);
     let _ = reader.join();
     outcome
@@ -352,7 +365,7 @@ fn session(
 /// Send what was waiting its turn before leaving, at its pace, for at most [`LEAVE_DRAIN`]: nothing
 /// waits for this thread (the app has moved on), and going faster would get the rest refused. What
 /// doesn't go is left to the sync client, which says so when you leave.
-fn leave_paced(writer: &mut WebSocket<Duplex>, paced: &mut Paced<ClientMsg>) {
+fn leave_paced(writer: &mut WebSocket<Duplex>, paced: &mut Paced<Vec<u8>>) {
     let give_up = Instant::now() + LEAVE_DRAIN;
     loop {
         let now = Instant::now();
@@ -360,7 +373,7 @@ fn leave_paced(writer: &mut WebSocket<Duplex>, paced: &mut Paced<ClientMsg>) {
             return;
         }
         if let Some(m) = paced.take_due(now) {
-            if !send(writer, &m) {
+            if !send_bytes(writer, m) {
                 return;
             }
         } else if let Some(at) = paced.due().filter(|at| *at < give_up) {
@@ -373,7 +386,12 @@ fn leave_paced(writer: &mut WebSocket<Duplex>, paced: &mut Paced<ClientMsg>) {
 
 /// Send one message; false when the connection is gone.
 fn send(ws: &mut WebSocket<Duplex>, msg: &ClientMsg) -> bool {
-    message::encode(msg).is_ok_and(|b| ws.send(Message::Binary(Bytes::from(b))).is_ok())
+    message::encode(msg).is_ok_and(|b| send_bytes(ws, b))
+}
+
+/// [`send`] an encoded message.
+fn send_bytes(ws: &mut WebSocket<Duplex>, bytes: Vec<u8>) -> bool {
+    ws.send(Message::Binary(Bytes::from(bytes))).is_ok()
 }
 
 struct ReaderCtx {

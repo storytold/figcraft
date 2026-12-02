@@ -23,6 +23,12 @@ finish-args:
   # Display: Wayland first; X11 only when no Wayland compositor is running.
   - --socket=wayland
   - --socket=fallback-x11
+  # Cursor theme: without the cursor-shape protocol (GNOME 46, for one) winit loads the pointer
+  # from an Xcursor theme itself. The sandbox sets no XCURSOR_PATH and the runtime ships no cursor
+  # themes, so once the canvas hides the pointer under a cursor it draws (rotate, crosshair) it
+  # never comes back (#1578). The host's themes are mounted under /run/host; ~/.icons stays first,
+  # as in the default search path, and the sandbox's own folders are searched last.
+  - --env=XCURSOR_PATH=~/.icons:/run/host/user-share/icons:/run/host/share/icons:/app/share/icons:/usr/share/icons:/usr/share/runtime/share/icons:~/.cursors
   # X11 shared memory (MIT-SHM). Without it the X11 fallback is slow or fails.
   - --share=ipc
   # GPU access for the wgpu renderer (Vulkan, or GL as a fallback).

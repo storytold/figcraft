@@ -569,7 +569,8 @@ fn access_text(access: &str) -> &'static str {
     if access == "write" { tr("can edit the document") } else { tr("reads the document") }
 }
 
-fn size(bytes: u64) -> String {
+/// `bytes` for people to read: "512 B", "12 KB", "3.4 MB".
+pub(crate) fn size(bytes: u64) -> String {
     match bytes {
         b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / f64::from(1 << 20)),
         b if b >= 1 << 10 => format!("{} KB", b.div_ceil(1 << 10)),
