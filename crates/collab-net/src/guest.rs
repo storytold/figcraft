@@ -345,6 +345,8 @@ fn session(
     } else {
         Outcome::Retry("the connection dropped".into())
     };
+    // What this connection had waiting is gone with it: no progress outlives it.
+    sending.clear();
     shutdown(&sock);
     let _ = reader.join();
     outcome
