@@ -88,7 +88,8 @@ fn resizing_an_imported_svg_scales_its_drawing() {
     let id = import_drawing(&mut s);
     let bounds = |s: &Session| {
         let doc = s.doc().unwrap();
-        doc.node(id).unwrap().children.iter().map(|c| doc.world_bounds(*c).unwrap()).collect::<Vec<_>>()
+        let text = |c: &figcraft_doc::NodeId| doc.node(*c).is_some_and(|n| matches!(n.kind, figcraft_doc::NodeKind::Text(_)));
+        doc.node(id).unwrap().children.iter().map(|c| (text(c), doc.world_bounds(*c).unwrap())).collect::<Vec<_>>()
     };
     let before = bounds(&s);
     let kept = lengths(&s, id);
@@ -97,9 +98,15 @@ fn resizing_an_imported_svg_scales_its_drawing() {
     assert!(!kept.0.is_empty() && kept.1.len() == usize::from(has_text), "the drawing's stroke and text: {kept:?}");
     s.execute("node.set", &json!({"ids": [id], "props": {"width": 80, "height": 60}})).unwrap();
     let frame = s.doc().unwrap().world_bounds(id).unwrap();
-    for (a, b) in before.iter().zip(bounds(&s)) {
-        // The stroked line is a horizontal path, with no height to scale.
-        assert!(b.width() > a.width() * 1.9 && (a.height() < 1e-6 || b.height() > a.height() * 2.9), "{a:?} → {b:?}");
+    let origin = frame.origin();
+    for ((text, a), (_, b)) in before.iter().zip(bounds(&s)) {
+        if *text {
+            // An auto-sized text fits its box to its text again, so it moves with the frame.
+            assert!(b.x0 - origin.x > (a.x0 - origin.x) * 1.9 && b.y0 - origin.y > (a.y0 - origin.y) * 2.9, "{a:?} → {b:?}");
+        } else {
+            // The stroked line is a horizontal path, with no height to scale.
+            assert!(b.width() > a.width() * 1.9 && (a.height() < 1e-6 || b.height() > a.height() * 2.9), "{a:?} → {b:?}");
+        }
         assert!(frame.contains(b.origin()) && b.x1 <= frame.x1 + 1e-6 && b.y1 <= frame.y1 + 1e-6, "{b:?} outside {frame:?}");
     }
     // Scale constraints scale layers' boxes, as in the reference app; their stroke weights and font
