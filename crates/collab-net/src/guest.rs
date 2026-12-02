@@ -11,8 +11,8 @@
 
 use std::io;
 use std::net::TcpStream;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -266,8 +266,9 @@ fn session(
     attempt: &mut u32,
 ) -> Outcome {
     let Conn { reader, mut writer, sock } = c;
+    let upload = Arc::new(Mutex::new(Upload::default()));
     let reader = {
-        let ctx = ReaderCtx { inbox: inbox.clone(), tx: me.clone(), epoch, cfg: cfg.clone(), resume: resume.clone() };
+        let ctx = ReaderCtx { inbox: inbox.clone(), tx: me.clone(), epoch, cfg: cfg.clone(), resume: resume.clone(), upload: upload.clone() };
         match std::thread::Builder::new().name("live-guest-read".into()).spawn(move || read_loop(reader, &ctx)) {
             Ok(t) => t,
             Err(e) => {
@@ -322,9 +323,18 @@ fn session(
             }
             let now = Instant::now();
             let mut sent = true;
+            let mut uploaded = false;
+            upload_lock(&upload).sending = true;
             while sent && let Some(m) = paced.take_due(now) {
                 sent = sending.count(|| send_bytes(&mut writer, m));
+                uploaded = true;
             }
+            let mut u = upload_lock(&upload);
+            u.sending = false;
+            if uploaded {
+                u.ended = Some(Instant::now());
+            }
+            drop(u);
             if !sent {
                 break Outcome::Retry("the connection dropped".into());
             }
@@ -390,12 +400,43 @@ struct ReaderCtx {
     epoch: u64,
     cfg: GuestConfig,
     resume: Arc<Resuming>,
+    upload: Arc<Mutex<Upload>>,
+}
+
+/// The writer's uploads, which excuse the host's silence: a large change on a slow link keeps the
+/// writer busy for longer than the idle timeout, and the host has nothing to say until it is whole
+/// (#1382). The write timeout still ends a connection that stops taking it.
+#[derive(Default)]
+struct Upload {
+    sending: bool,
+    /// When the last upload ended.
+    ended: Option<Instant>,
+}
+
+fn upload_lock(u: &Mutex<Upload>) -> std::sync::MutexGuard<'_, Upload> {
+    u.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Upload {
+    /// Whether the host's silence at this moment is excused: an upload is under way, or one ended
+    /// less than `idle` ago (the host may still be taking it in) and this silence hasn't been
+    /// excused that way yet (`once`, which hearing from the host clears): a steady stream of
+    /// small changes doesn't keep a dead connection open.
+    fn excuses(&self, idle: Duration, once: &mut bool) -> bool {
+        if self.sending {
+            return true;
+        }
+        let after = !*once && self.ended.is_some_and(|t| t.elapsed() < idle);
+        *once |= after;
+        after
+    }
 }
 
 fn read_loop(mut ws: WebSocket<Duplex>, ctx: &ReaderCtx) {
     let mut seen = Seen::default();
+    let mut excused = false;
     let outcome = loop {
-        match ws.read() {
+        match ws.read().inspect(|_| excused = false) {
             Ok(Message::Binary(b)) => match message::decode_server(&b, ctx.cfg.limits.max_server_message) {
                 Ok(m) => {
                     let welcomed = || {
@@ -412,6 +453,11 @@ fn read_loop(mut ws: WebSocket<Duplex>, ctx: &ReaderCtx) {
             Ok(Message::Text(_)) => break Outcome::Refused("the host sent a text message".into()),
             Ok(_) => {}
             Err(tungstenite::Error::Capacity(_)) => break too_large(&ctx.cfg.limits),
+            // Quiet while our own upload is under way, or just after it: keep waiting, the read
+            // resumes where it was.
+            Err(tungstenite::Error::Io(e))
+                if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+                    && upload_lock(&ctx.upload).excuses(ctx.cfg.limits.idle_timeout, &mut excused) => {}
             Err(e) => break Outcome::Retry(e.to_string()),
         }
     };
