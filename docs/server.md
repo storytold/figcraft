@@ -819,15 +819,17 @@ The image checks its own health (`figcraft-server healthcheck`, every 30 seconds
 `docker ps` shows it `healthy` once it serves.
 
 **With Docker Compose.** [`packaging/server/docker-compose.yml`](../packaging/server/docker-compose.yml)
-builds the same image and takes its settings from the environment instead of a settings file
-(each key as `FIGCRAFT_SERVER_` and the key in capitals, see [Configuration](#configuration)).
-It publishes the port on the loopback interface for the proxy from step 4 and trusts that
+builds the same image and takes its settings from a `.env` file beside it instead of a settings
+file: one variable a line, each key as `FIGCRAFT_SERVER_` and the key in capitals (see
+[Configuration](#configuration)), for example `FIGCRAFT_SERVER_TEAM_FILES=view`. Compose refuses
+to start without the file, and upgrades read it again. It publishes the port on the loopback interface for the proxy from step 4 and trusts that
 proxy's connections from Docker's address range (`172.16.0.0/12`; set
 `FIGCRAFT_SERVER_TRUSTED_PROXY` to change it):
 
 ```sh
 cd packaging/server
-FIGCRAFT_SERVER_PUBLIC_URL=wss://figcraft.example.com/ docker compose up -d --build
+echo FIGCRAFT_SERVER_PUBLIC_URL=wss://figcraft.example.com/ > .env
+docker compose up -d --build
 docker compose exec figcraft-server figcraft-server --config /etc/figcraft-server/server.toml key
 ```
 
@@ -848,7 +850,8 @@ sudo systemctl restart figcraft-server
 ```
 
 With Docker: rebuild the image, then `docker rm -f figcraft-server` and the `docker run` above
-again (the volume keeps the files); with Compose, `docker compose up -d --build`.
+again (the volume keeps the files); with Compose, `docker compose up -d --build` in
+`packaging/server` (it reads `.env` again).
 
 **Backups.** See [Backups](#backups); with systemd, for example:
 

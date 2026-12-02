@@ -1,10 +1,12 @@
 # figcraft-server with Docker Compose; setup in docs/server.md ("With Docker Compose"). From this
 # directory, with a TLS reverse proxy on this machine in front of port 47900:
 #
-#   FIGCRAFT_SERVER_PUBLIC_URL=wss://figcraft.example.com/ docker compose up -d --build
+#   echo FIGCRAFT_SERVER_PUBLIC_URL=wss://figcraft.example.com/ > .env
+#   docker compose up -d --build
 #   docker compose exec figcraft-server figcraft-server --config /etc/figcraft-server/server.toml key
 #
-# Any setting can be added as a FIGCRAFT_SERVER_* variable (docs/server.md, "Configuration").
+# .env holds the settings, one FIGCRAFT_SERVER_* variable a line (docs/server.md, "Configuration");
+# upgrades read it again.
 # The image's health check asks the server for /healthz.
 services:
   figcraft-server:
@@ -13,9 +15,8 @@ services:
       dockerfile: packaging/server/Dockerfile
     image: figcraft-server
     restart: unless-stopped
+    env_file: .env
     environment:
-      # The address people use: the proxy's wss:// URL.
-      FIGCRAFT_SERVER_PUBLIC_URL: ${FIGCRAFT_SERVER_PUBLIC_URL:-}
       # Where the proxy's connections come from (the containers' address range), so the limits
       # per address count the people behind it.
       FIGCRAFT_SERVER_TRUSTED_PROXY: ${FIGCRAFT_SERVER_TRUSTED_PROXY:-172.16.0.0/12}
