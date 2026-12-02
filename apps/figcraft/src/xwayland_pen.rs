@@ -88,8 +88,9 @@ fn auth_hostname() -> Vec<u8> {
         .unwrap_or_else(|| std::fs::read_to_string("/proc/sys/kernel/hostname").map(|name| name.trim().as_bytes().to_vec()).unwrap_or_default())
 }
 
-/// The display and screen of a local X server such as `:0`, `:0.0` or `unix:0`.
+/// The display and screen of a local X server such as `:0`, `:0.0`, `unix:0` or `unix/:0`.
 fn local_display(display: &str) -> Option<(u16, usize)> {
+    let display = display.strip_prefix("unix/").unwrap_or(display);
     let local = display.strip_prefix(':').or_else(|| display.strip_prefix("unix:"))?;
     let (display_number, screen) = local.split_once('.').unwrap_or((local, "0"));
     Some((display_number.parse().ok()?, screen.parse().ok()?))
@@ -239,7 +240,10 @@ mod tests {
             !pen_needs_xwayland(env(&[("DISPLAY", ":0")]), || panic!("probed off Wayland"), |_| panic!("probed off Wayland")),
             "X11 already has the pen"
         );
-        assert_eq!([":1.2", "unix:0", "remote:0", ":0.bad"].map(local_display), [Some((1, 2)), Some((0, 0)), None, None]);
+        assert_eq!(
+            [":1.2", "unix:0", "unix/:1", "remote:0", "unix/remote:0", "tcp/:0", ":0.bad"].map(local_display),
+            [Some((1, 2)), Some((0, 0)), Some((1, 0)), None, None, None, None]
+        );
     }
 
     #[test]
