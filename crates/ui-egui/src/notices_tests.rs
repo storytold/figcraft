@@ -4,6 +4,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use egui::Key;
 use egui::Pos2;
 use egui::accesskit::HasPopup;
 use figcraft_engine::Session;
@@ -23,6 +24,11 @@ impl crate::Services for Clipboard {
 
 fn at(u: &mut Ui, label: &str) -> Pos2 {
     centre(named(u, label).first().unwrap_or_else(|| panic!("{label} shows")))
+}
+
+fn press_key(u: &mut Ui, key: Key) {
+    let e = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    u.frame(vec![e(true), e(false)]);
 }
 
 #[test]
@@ -61,6 +67,28 @@ fn the_bell_lists_missed_messages_copies_one_and_clears_them() {
     let clear = at(&mut u, "Clear all");
     click(&mut u, clear);
     assert_eq!(u.app.ui.notices.inspect()["items"], json!([]));
+}
+
+#[test]
+fn the_keyboard_moves_into_the_list_and_back_to_the_bell() {
+    let mut u = Ui::new(Session::new());
+    u.app.run("file.new", json!({}));
+    u.app.toast("Saved");
+    u.frame(vec![]);
+    u.app.ui.nav.keyboard = true;
+    u.ctx.memory_mut(|m| m.request_focus(crate::notices::bell_id()));
+    u.frame(vec![]);
+    press_key(&mut u, Key::Enter);
+    u.frame(vec![]);
+    u.frame(vec![]);
+    assert!(u.app.ui.notices.is_open());
+    let focused = u.ctx.memory(|m| m.focused());
+    assert!(focused.is_some_and(|f| f != crate::notices::bell_id()), "opening the list moves the keyboard into it");
+    press_key(&mut u, Key::Escape);
+    u.frame(vec![]);
+    u.frame(vec![]);
+    assert!(!u.app.ui.notices.is_open());
+    assert_eq!(u.ctx.memory(|m| m.focused()), Some(crate::notices::bell_id()), "closing it returns the keyboard to the bell");
 }
 
 #[test]

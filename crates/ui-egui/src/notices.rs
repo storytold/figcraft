@@ -20,6 +20,16 @@ const KEEP: usize = 200;
 const WIDTH: f32 = 320.0;
 const LIST_HEIGHT: f32 = 360.0;
 
+/// The bell's widget id.
+pub(crate) fn bell_id() -> egui::Id {
+    egui::Id::unique("notices_bell")
+}
+
+/// The list's egui area.
+fn list_id() -> egui::Id {
+    egui::Id::unique("notices")
+}
+
 /// One message and when it was shown (Unix seconds).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Notice {
@@ -61,7 +71,7 @@ impl Notices {
             self.pop = None;
             self.list.iter_mut().for_each(|n| n.read = true);
         } else if self.pop.is_none() {
-            self.pop = Some(Popover::new("notices", tr("Notifications")).width(WIDTH).pad(12.0));
+            self.pop = Some(Popover::with_id(list_id(), tr("Notifications")).width(WIDTH).pad(12.0));
         }
     }
 
@@ -81,7 +91,7 @@ pub fn bell(app: &mut FigApp, ui: &mut Ui, t: &Tokens, center: egui::Pos2, size:
     let r = Rect::from_center_size(center, Vec2::splat(size));
     let unread = app.ui.notices.unread();
     let tip = if unread == 0 { tr("Notifications").to_owned() } else { trf("Notifications, {n} unread", &[("n", &unread)]) };
-    let resp = ui.interact(r, ui.scope_id().with("notices"), Sense::click()).on_hover_text(tip.as_str());
+    let resp = ui.interact(r, bell_id(), Sense::click()).on_hover_text(tip.as_str());
     if resp.hovered() || app.ui.notices.is_open() {
         ui.painter().rect_filled(r, egui::CornerRadius::same(5), t.hover);
     }
@@ -95,6 +105,10 @@ pub fn bell(app: &mut FigApp, ui: &mut Ui, t: &Tokens, center: egui::Pos2, size:
         app.ui.notices.set_open(open);
     }
     a11y::menu_button(&resp, &tip, app.ui.notices.is_open());
+    if app.ui.notices.is_open() {
+        // A keyboard user who opened the list moves into it, and back to the bell when it closes.
+        a11y::popup(&mut app.ui.nav, resp.id, list_id());
+    }
     list(app, ui.ctx(), t, r);
     r
 }
