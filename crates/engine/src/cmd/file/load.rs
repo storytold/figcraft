@@ -285,6 +285,8 @@ fn xd_point_text(doc: &mut Document) {
         {
             n.transform *= figcraft_doc::geom::Affine::translate((shift, down));
         }
+        // The groups around it were fitted to the guess.
+        doc.fit_ancestors(id);
     }
 }
 

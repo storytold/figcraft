@@ -141,7 +141,7 @@ impl Cx<'_> {
     }
 
     /// One layer, with `parent` taking its parent's space to the enclosing frame's. (Nesting is
-    /// bounded by the JSON reader's own depth limit.)
+    /// bounded by the JSON reader's own depth limit: clip paths add only shapes.)
     fn node(&mut self, j: &Value, parent: Affine) -> Option<Value> {
         if self.nodes >= self.max_nodes {
             self.warn("the file has more layers than the import handles; the rest were skipped");
@@ -236,8 +236,13 @@ impl Cx<'_> {
         if let Some(r) = clip_ref {
             let resources = self.resources;
             let shapes = resources.get("resources").and_then(|r| r.get("clipPaths")).and_then(|c| c.get(r)).map_or(&[][..], |c| list(c, "children"));
+            // Only plain shapes clip, so a clip path naming itself (or another one) can't recurse.
+            if shapes.iter().any(|s| str_of(s, "type") != Some("shape")) {
+                self.warn("clip paths made of anything but shapes were skipped");
+            }
             let masks: Vec<Value> = shapes
                 .iter()
+                .filter(|s| str_of(s, "type") == Some("shape"))
                 .filter_map(|s| self.node(s, m))
                 .map(|mut s| {
                     // Only the outline clips: opaque, whatever the clip shape's own fill.
@@ -324,7 +329,7 @@ impl Cx<'_> {
         o.insert("characters".into(), characters.into());
         o.insert("style".into(), Value::Object(s));
         let ranges = j.get("meta").and_then(|m| m.get("ux")).map_or(&[][..], |u| list(u, "rangedStyles"));
-        if ranges.len() > 1 {
+        if !ranges.is_empty() {
             self.ranges(ranges, characters, size, &mut o);
         }
         self.paints(style, &mut o);

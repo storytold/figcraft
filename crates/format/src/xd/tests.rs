@@ -104,7 +104,11 @@ fn gradients_images_clips_shadows_and_ranged_text_come_across() {
              {"length": 6, "fontFamily": "Sans", "fontStyle": "Regular", "fontSize": 20, "charSpacing": 0, "fill": {"value": 4278190080_u64}}
          ]}},
          "style": {"fill": solid(0, 0, 0), "font": {"family": "Sans", "style": "Regular", "size": 20}, "textAttributes": {"paragraphAlign": "center", "letterSpacing": 50}},
-         "text": {"frame": {"type": "positioned"}, "paragraphs": [{"lines": [[{"x": -50, "y": 0, "from": 0, "to": 10}]]}], "rawText": "Big plain\n"}}
+         "text": {"frame": {"type": "positioned"}, "paragraphs": [{"lines": [[{"x": -50, "y": 0, "from": 0, "to": 10}]]}], "rawText": "Big plain\n"}},
+        {"type": "text", "name": "Link", "transform": at(0.0, 300.0),
+         "meta": {"ux": {"rangedStyles": [{"length": 4, "fontFamily": "Sans", "fontSize": 12, "underline": true, "fill": {"value": 4278190080_u64}}]}},
+         "style": {"fill": solid(0, 0, 0), "font": {"family": "Sans", "style": "Regular", "size": 12}},
+         "text": {"frame": {"type": "area", "width": 100, "height": 20}, "paragraphs": [], "rawText": "Docs"}}
     ]);
     let resources = json!({
         "gradients": {"g1": {"type": "linear", "stops": [
@@ -127,6 +131,10 @@ fn gradients_images_clips_shadows_and_ranged_text_come_across() {
     assert_eq!(t.characters, "Big plain", "the closing line break is dropped");
     assert!(t.runs.len() >= 2, "each styled range keeps its style: {:?}", t.runs);
     assert!(t.style.letter_spacing.resolve(20.0) > 0.0, "character spacing is a share of the size");
+    // One range over the whole text keeps what only ranges carry.
+    let NodeKind::Text(link) = &named(&doc, "Link").kind else { panic!("not text") };
+    let underlined = |st: &figcraft_doc::TextStyle| st.decoration == figcraft_doc::TextDecoration::Underline;
+    assert!(underlined(&link.style) || link.runs.iter().any(|r| underlined(&r.style)), "{link:?}");
     // Centred point text sits centred on its anchor.
     let o = origin(&doc, "Title");
     assert!((o.x + title.width / 2.0 - 200.0).abs() < 1e-6 && o.y < 100.0, "{o:?} width {}", title.width);
@@ -188,4 +196,11 @@ fn damaged_and_hostile_files_fail_cleanly() {
     let (doc, warnings) = import(&one_board(0.0, 0.0, junk, json!({"clipPaths": 4})), "x").unwrap();
     assert!(warnings.iter().any(|w| w.contains("path data")), "{warnings:?}");
     assert!(doc.nodes().count() > 1);
+    // A clip path whose group is clipped by that same clip path doesn't recurse.
+    let looped = json!({"type": "group", "style": {"clipPath": {"ref": "c"}}, "group": {"children": [
+        {"type": "shape", "shape": {"type": "rect", "width": 5, "height": 5}}]}});
+    let clips = json!({"clipPaths": {"c": {"children": [looped.clone(), {"type": "shape", "shape": {"type": "rect", "width": 2, "height": 2}}]}}});
+    let (doc, warnings) = import(&one_board(0.0, 0.0, json!([looped]), clips), "x").unwrap();
+    assert!(warnings.iter().any(|w| w.contains("anything but shapes")), "{warnings:?}");
+    assert!(doc.nodes().any(|n| n.is_mask), "the clip path's own shape still clips");
 }
