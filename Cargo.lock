@@ -2847,6 +2847,7 @@ dependencies = [
  "rfd",
  "serde_json",
  "wat",
+ "wayland-client",
  "webbrowser",
  "windows",
  "winit",

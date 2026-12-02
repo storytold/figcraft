@@ -18,7 +18,7 @@ pub fn missing() -> bool {
             let theme = xcursor::CursorTheme::load(name);
             move |icon: &str| theme.load_icon(icon).and_then(|p| std::fs::read(p).ok()).is_some_and(|d| usable(&d))
         },
-    );
+    ) && !shapes_offered();
     if missing {
         log::warn!("the cursor theme lacks system cursors: the canvas keeps the system pointer visible beside its drawn cursors");
     }
@@ -30,6 +30,38 @@ pub fn missing() -> bool {
 #[cfg(target_os = "linux")]
 fn usable(data: &[u8]) -> bool {
     xcursor::parser::parse_xcursor(data).is_some_and(|images| !images.is_empty())
+}
+
+/// Does the compositor offer the cursor-shape protocol (`wp_cursor_shape_manager_v1`)? Then winit
+/// names each cursor to the compositor and never loads the theme. Read on a fresh connection, as
+/// craft-window's decoration probe does; `false` when it can't tell within 500 ms.
+#[cfg(target_os = "linux")]
+fn shapes_offered() -> bool {
+    use wayland_client::globals::{GlobalListContents, registry_queue_init};
+    use wayland_client::protocol::wl_registry::{Event, WlRegistry};
+    use wayland_client::{Connection, Dispatch, QueueHandle};
+
+    /// The registry roundtrip needs a `Dispatch`, but no event carries state here.
+    struct Registry;
+    impl Dispatch<WlRegistry, GlobalListContents> for Registry {
+        fn event(_: &mut Self, _: &WlRegistry, _: Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
+    }
+
+    // `connect_to_env` would take over an inherited socket that winit needs.
+    if std::env::var_os("WAYLAND_SOCKET").is_some() {
+        return false;
+    }
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    let probe = move || {
+        let offered = Connection::connect_to_env()
+            .ok()
+            .and_then(|conn| registry_queue_init::<Registry>(&conn).ok())
+            .is_some_and(|(globals, _)| globals.contents().with_list(|list| list.iter().any(|g| g.interface == "wp_cursor_shape_manager_v1")));
+        let _ = send.send(offered);
+    };
+    // A stalled compositor mustn't hold up startup.
+    std::thread::Builder::new().name("cursor-shape-probe".into()).spawn(probe).is_ok()
+        && receive.recv_timeout(std::time::Duration::from_millis(500)).unwrap_or(false)
 }
 
 /// Elsewhere the system pointer always comes back.
