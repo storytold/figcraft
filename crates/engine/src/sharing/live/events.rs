@@ -499,10 +499,7 @@ impl Session {
             return Err(crate::bad(cmd, "this file has no live session to join again"));
         };
         self.live.leave(id);
-        if let Some(why) = crate::file_access::network_refused() {
-            return Err(EngineError::Disabled(cmd.to_string(), why));
-        }
-        let Some(net) = self.live.link() else { return Err(super::unavailable(cmd)) };
+        let net = self.live.reach(cmd, Some(&link))?;
         // As the client you were when the server still knows it, so the layers you made are yours to
         // send; the whole document is asked for (no change is "after" this number).
         net.join_resuming(id, &link, &name, Some(Resume { seq: u64::MAX, ..resume })).map_err(|e| crate::bad(cmd, e))?;

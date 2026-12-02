@@ -351,10 +351,21 @@ impl Lives {
     /// the invite link of a join, the server address a file is published to; while automation
     /// roots confine the work, only one on a server they allow may be reached.
     fn start<T>(&mut self, cmd: &str, target: Option<&str>, start: impl FnOnce(&mut dyn LiveLink, SessionId) -> Result<T>) -> Result<(SessionId, T)> {
+        let id = self.last.saturating_add(1);
+        let link = self.reach(cmd, target)?;
+        let out = start(link, id)?;
+        self.last = id;
+        Ok((id, out))
+    }
+
+    /// The link, for command `cmd` to reach `target` (the invite link of a join or of a session
+    /// joined again, the server address a file is published to). While automation roots confine
+    /// the work, only one on a server they allow may be reached.
+    fn reach(&mut self, cmd: &str, target: Option<&str>) -> Result<&mut dyn LiveLink> {
         let link = self.link.as_deref_mut().ok_or_else(|| unavailable(cmd))?;
         if let Some(roots) = crate::file_access::current() {
             let allowed = target.is_some_and(|t| match cmd {
-                "collab.join" => link.automation_join_allowed(t, roots.allowed_servers()),
+                "collab.join" | "collab.reconnect" => link.automation_join_allowed(t, roots.allowed_servers()),
                 "collab.publish" | "collab.share" => link.automation_server_allowed(t, roots.allowed_servers()),
                 _ => false,
             });
@@ -362,10 +373,7 @@ impl Lives {
                 return Err(EngineError::Disabled(cmd.to_string(), crate::file_access::NETWORK_REFUSED.into()));
             }
         }
-        let id = self.last.saturating_add(1);
-        let out = start(link, id)?;
-        self.last = id;
-        Ok((id, out))
+        Ok(link)
     }
 
     /// Session `live` started on the link: it takes its tab over from what was there (a session
