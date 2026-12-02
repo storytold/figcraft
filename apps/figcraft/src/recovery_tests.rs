@@ -323,6 +323,35 @@ fn saving_or_closing_waits_for_a_slow_write_so_the_copy_does_not_come_back() {
 }
 
 #[test]
+fn quitting_without_asking_ends_a_closed_documents_cleanup_first() {
+    // A closed document's cancelled write is still running when Quit copies the unsaved one.
+    // Quit waits for that cleanup: past the exit, its copy would stay and reopen next start.
+    let root = root("quit-drain");
+    let s = edited();
+    let mut r = Recovery::start(&root).unwrap();
+    let dir = std::fs::read_dir(&root).unwrap().flatten().next().unwrap().path();
+    let closed = s.docs[0].uid + 1000;
+    let copy = dir.join(format!("{closed}.figcraft"));
+    let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (writer_copy, writer_ended) = (copy.clone(), std::sync::Arc::clone(&ended));
+    r.hold(
+        closed,
+        1,
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let ok = std::fs::write(writer_copy, b"stale").is_ok();
+            writer_ended.store(true, std::sync::atomic::Ordering::Release);
+            ok
+        }),
+    );
+    r.write(&s, false);
+    r.quit(&s, false);
+    assert!(ended.load(std::sync::atomic::Ordering::Acquire), "quit waited for the cancelled write");
+    assert!(!copy.exists(), "the closed document's copy was removed before the exit");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn a_copy_made_after_a_dropped_one_is_not_removed_with_it() {
     let root = root("recopy");
     let mut s = edited();
@@ -345,6 +374,7 @@ fn a_copy_made_after_a_dropped_one_is_not_removed_with_it() {
     r.write(&s, false);
     s.execute("shape.rectangle", &json!({"x": 20, "y": 0, "width": 10, "height": 10})).unwrap();
     r.write(&s, false);
+    assert!(!r.copying(uid), "the replacement waits for the cleanup");
     go.send(()).unwrap();
     r.write(&s, true);
     assert!(std::fs::read(&copy).is_ok_and(|b| b != b"stale"), "the new edit's copy is kept");

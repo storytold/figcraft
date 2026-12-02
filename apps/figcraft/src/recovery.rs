@@ -317,12 +317,23 @@ impl Recovery {
         self.written.insert(uid, Copy { done: None, flight: Some((vec![revision], Arc::new(AtomicBool::new(false)), writer)) });
     }
 
+    /// Test hook: whether a write of `uid` is in flight.
+    #[cfg(test)]
+    pub fn copying(&self, uid: u64) -> bool {
+        self.written.get(&uid).is_some_and(|w| w.flight.is_some())
+    }
+
     /// Quitting: a normal quit ([`finish`](Self::finish)) when the unsaved-changes question was
     /// `asked` or nothing is unsaved. Otherwise (macOS's Quit menu ends the app without asking) the
     /// unsaved documents are copied and the copies stay for the next start, as after a crash.
     pub fn quit(mut self, s: &Session, asked: bool) {
         if asked || !s.docs.iter().any(|d| needs_copy(s, d)) {
             return self.finish();
+        }
+        // Saved or closed documents' cancelled writes end and are removed first: past the exit
+        // their copies would stay and reopen at the next start, as if unsaved.
+        for (_, h) in std::mem::take(&mut self.stale) {
+            let _ = h.join();
         }
         self.write(s, true);
         self.settle(s);
