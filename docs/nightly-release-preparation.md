@@ -59,8 +59,10 @@ team (id 19837241), leaving out `echelon-robot`; update it by PR in both places 
 
 **Admission timing.** The candidate check reads the newest CI run on the candidate commit and
 main's latest finished Sonar analysis, so when to dispatch matters:
-- Pick a quiet `main`, wait for its CI and SonarCloud analysis to finish green, then dispatch the
-  producer and, once it succeeds, the signer, before another `main` push lands a newer analysis.
+- Pick a quiet `main`, start its CI and SonarCloud analysis (`gh workflow run ci.yml --ref main`,
+  `gh workflow run sonarcloud.yml --ref main`; neither starts on a push), wait for both to finish
+  green, then dispatch the producer and, once it succeeds, the signer, before a newer `main`
+  analysis lands.
 
 **Platform rows.** The producer caller lists
 `platforms: '["windows-x86_64","linux-x86_64","macos-aarch64"]'` on its single job: one producer
