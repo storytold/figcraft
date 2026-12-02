@@ -485,7 +485,8 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 - **Landed (2026-12-01):** video fills from MP4 and MOV files with H.264 video, decoded in pure
   Rust (craft-libs' `craft-media` and `craft-video`): placed, imported, dropped or chosen in the fill
   picker, kept as the file itself, the first frame on the canvas and in exports, played muted and
-  looping in the presenter and the preview (one frame decoded at a time, on the GIF clock).
+  looping in the presenter and the preview (one frame decoded at a time, on the GIF clock);
+  desktop only, the browser version leaves the decoder out to stay under its wasm size gate (#2720).
 - **Missing:** WebM and HEVC/VP9 video; sound; the fill's play, scrub and timestamp controls; the
   autoplay, loop and mute options and the media triggers and actions (#15); a play icon in the
   layers panel; `.fig` video fills (#856).

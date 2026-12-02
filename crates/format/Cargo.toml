@@ -34,12 +34,12 @@ craft-jpeg = { workspace = true }
 craft-image-codecs = { workspace = true }
 # Recognises camera raw files on every target; only native builds develop them (src/raw.rs).
 craft-raw = { workspace = true }
+
+# Camera raw development (src/raw.rs) and video fills (src/video.rs); the browser build leaves them out (#2720).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 craft-media = { workspace = true }
 craft-video = { workspace = true }
 craft-color = { workspace = true }
-
-# Camera raw development (src/raw.rs); the browser build leaves it out (#2720).
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # `heif`: iPhone and Mac photos (HEIC); desktop only, like the other codecs left out of the browser.
 craft-image-codecs = { workspace = true, features = ["default", "heif"] }
 craft-develop = { workspace = true }
