@@ -184,7 +184,7 @@ fn text_share(t: &TextData, w: f64, h: f64) -> f32 {
 /// Fill a small rectangle (frame, component, instance…) by splatting: axis-aligned, its corners
 /// rounded by less than [`SQUARE_CORNER_PX`] and only solid, normally blended fills, where a box
 /// filter is what anti-aliasing computes anyway, without a path. Returns whether it did.
-pub fn splat_fills(pix: &mut Pixmap, n: &Node, xf: Affine) -> bool {
+pub fn splat_fills(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine) -> bool {
     use NodeKind as K;
     if !matches!(n.kind, K::Rectangle | K::Frame | K::Component { .. } | K::ComponentSet { .. } | K::Instance { .. } | K::Section { .. })
         || !axis_aligned(xf)
@@ -199,6 +199,8 @@ pub fn splat_fills(pix: &mut Pixmap, n: &Node, xf: Affine) -> bool {
     if !(radius * c[0].abs().max(c[3].abs()) < SQUARE_CORNER_PX && dev.area().abs() <= SMALL_AREA && n.fills.iter().all(simple)) {
         return false;
     }
+    // Sides it shares with a sibling on whole pixels, as drawn exactly (#544).
+    let dev = crate::draw::snapped_box(ctx, n, xf).unwrap_or(dev);
     for color in n.fills.iter().filter_map(paint_color) {
         splat(pix, dev, color);
     }
@@ -294,7 +296,7 @@ pub fn greek_text(pix: &mut Pixmap, n: &Node, xf: Affine, limit: Rect) {
 }
 
 /// Whether `xf` keeps rectangles axis-aligned (no rotation or skew).
-fn axis_aligned(xf: Affine) -> bool {
+pub(crate) fn axis_aligned(xf: Affine) -> bool {
     let c = xf.as_coeffs();
     c[1] == 0.0 && c[2] == 0.0
 }
