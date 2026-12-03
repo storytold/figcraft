@@ -334,7 +334,16 @@ impl<'d> Exporter<'d> {
     pub(super) fn bound(&mut self, n: &Node) -> Bound {
         const BAKED: &str = "variables bound to properties the format has no field for were written as their values";
         let mut out = Bound::default();
+        let mut variants: Vec<(String, String)> = Vec::new();
         for (key, var) in &n.bound {
+            if let Some(name) = key.strip_prefix("componentProperties/") {
+                if self.variant_prop(n, name) {
+                    variants.push((name.to_string(), var.clone()));
+                } else {
+                    self.warn(BAKED);
+                }
+                continue;
+            }
             let parts: Vec<&str> = key.split('/').collect();
             let index = |i: &str| i.parse::<usize>().ok().filter(|_| i.bytes().all(|c| c.is_ascii_digit()));
             let fields: &[&'static str] = match (parts.as_slice(), key.as_str()) {
@@ -427,6 +436,41 @@ impl<'d> Exporter<'d> {
                 }
             }
         }
+        if let Some(entry) = self.variant_binding(&variants) {
+            out.entries.push(entry);
+        }
         out
+    }
+
+    /// Whether `name` is a variant property of the component instance `n` shows.
+    fn variant_prop(&self, n: &Node, name: &str) -> bool {
+        let NodeKind::Instance { component, .. } = &n.kind else { return false };
+        let Some(comp) = self.doc.node(*component) else { return false };
+        let named = |node: &Node| variant_pairs(&node.name).iter().any(|(p, _)| p == name);
+        if named(comp) {
+            return true;
+        }
+        comp.parent
+            .and_then(|p| self.doc.node(p))
+            .filter(|p| matches!(p.kind, NodeKind::ComponentSet { .. }))
+            .is_some_and(|set| set.children.iter().any(|c| self.doc.node(*c).is_some_and(named)))
+    }
+
+    /// One `RESOLVE_VARIANT` entry: variant properties bound to string variables, as a kit writes
+    /// a Light/Dark `Mode`.
+    fn variant_binding(&mut self, pairs: &[(String, String)]) -> Option<Kv<'static>> {
+        let mut values = Vec::new();
+        for (name, var) in pairs {
+            let Some(alias) = self.alias(var) else { continue };
+            values.push(o(vec![("key", s(name)), ("value", alias)]));
+        }
+        if values.is_empty() {
+            return None;
+        }
+        let argument =
+            o(vec![("value", o(vec![("mapValue", o(vec![("values", arr(values))]))])), ("dataType", e("MAP")), ("resolvedDataType", e("MAP"))]);
+        let expr = o(vec![("expressionFunction", e("RESOLVE_VARIANT")), ("expressionArguments", arr(vec![argument]))]);
+        let data = o(vec![("value", o(vec![("expressionValue", expr)])), ("dataType", e("EXPRESSION")), ("resolvedDataType", e("STRING"))]);
+        Some(o(vec![("variableData", data), ("variableField", e("VARIANT_PROPERTIES"))]))
     }
 }

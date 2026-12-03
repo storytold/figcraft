@@ -8,7 +8,13 @@ use super::{
 
 /// `spare`: layers the outer rebuild didn't reuse that were below `inst` (a swapped nested
 /// instance): its layers the outer main doesn't have, matched here so they keep ids and overrides.
-pub(super) fn sync_instance_depth(doc: &mut Document, inst: NodeId, depth: usize, spare: BTreeMap<NodeId, std::sync::Arc<Node>>) {
+pub(super) fn sync_instance_depth(
+    doc: &mut Document,
+    inst: NodeId,
+    depth: usize,
+    spare: BTreeMap<NodeId, std::sync::Arc<Node>>,
+    before: Option<&Document>,
+) {
     if depth > MAX_DEPTH {
         return;
     }
@@ -43,7 +49,7 @@ pub(super) fn sync_instance_depth(doc: &mut Document, inst: NodeId, depth: usize
             p.children.retain(|c| *c != id);
         }
     }
-    let fresh = fresh_root(doc, &mut root, &comp, inst, component, &map);
+    let fresh = fresh_root(doc, &mut root, &comp, inst, component, &map, before);
     if let Some(r) = doc.node_mut(inst) {
         *r = fresh;
     }
@@ -55,7 +61,7 @@ pub(super) fn sync_instance_depth(doc: &mut Document, inst: NodeId, depth: usize
     }
     follow_geometry_overrides(doc, &src, &map, &old, &mut remeasure);
     remeasure_text(doc, remeasure);
-    rebuild_nested(doc, nested, &old, &used, depth);
+    rebuild_nested(doc, nested, &old, &used, depth, before);
 }
 
 /// Which instance layer each main layer a rebuild copies becomes.
@@ -288,7 +294,14 @@ fn follow_geometry_overrides(
 
 /// Nested instances showing another main than the main's copy (swapped): rebuild from it,
 /// with the old layers below them this rebuild didn't reuse.
-fn rebuild_nested(doc: &mut Document, nested: Vec<NodeId>, old: &BTreeMap<NodeId, std::sync::Arc<Node>>, used: &BTreeSet<NodeId>, depth: usize) {
+fn rebuild_nested(
+    doc: &mut Document,
+    nested: Vec<NodeId>,
+    old: &BTreeMap<NodeId, std::sync::Arc<Node>>,
+    used: &BTreeSet<NodeId>,
+    depth: usize,
+    before: Option<&Document>,
+) {
     let unused: BTreeMap<NodeId, std::sync::Arc<Node>> =
         old.iter().filter(|(i, _)| !used.contains(*i) && !doc.contains(**i)).map(|(i, x)| (*i, x.clone())).collect();
     for n in nested {
@@ -308,7 +321,7 @@ fn rebuild_nested(doc: &mut Document, nested: Vec<NodeId>, old: &BTreeMap<NodeId
             .map(|(i, x)| (*i, x.clone()))
             .collect();
         take_placing_overrides(doc, n, old, &mut below);
-        sync_instance_depth(doc, n, depth + 1, below);
+        sync_instance_depth(doc, n, depth + 1, below, before);
     }
 }
 
@@ -418,7 +431,15 @@ fn instance_child_layout(doc: &Document, root: &Node, comp: &Node) -> figcraft_d
 }
 
 /// The rebuilt root of instance `inst` of `comp`.
-fn fresh_root(doc: &Document, root: &mut Node, comp: &Node, inst: NodeId, component: NodeId, map: &BTreeMap<NodeId, NodeId>) -> Node {
+fn fresh_root(
+    doc: &Document,
+    root: &mut Node,
+    comp: &Node,
+    inst: NodeId,
+    component: NodeId,
+    map: &BTreeMap<NodeId, NodeId>,
+    before: Option<&Document>,
+) -> Node {
     // Root: follows the main except its own placement, name, size and overrides.
     let order: Vec<NodeId> = comp.children.iter().filter_map(|c| map.get(c).copied()).filter(|c| doc.contains(*c)).collect();
     let mut fresh = comp.clone();
@@ -470,6 +491,10 @@ fn fresh_root(doc: &Document, root: &mut Node, comp: &Node, inst: NodeId, compon
         root.overrides.retain(|g| g == "name" || !differs.contains(&g.as_str()));
         follow_variant_resizing(&mut fresh.child_layout, &prev.child_layout, &comp.child_layout);
     }
+    // A size the enclosing component gave this instance (the glass behind a tab bar is a small
+    // variant stretched over the bar) is not the variant's own size. Switching theme keeps it;
+    // a size that was only the previous variant's follows the new one.
+    keep_placed_size(doc, root, component, before);
     carry_overrides(root, &mut fresh, Carry::Root);
     fresh
 }
@@ -538,6 +563,74 @@ fn take(layer: &mut Node, held: &BTreeMap<String, std::sync::Arc<Node>>) {
             copy_group(from, layer, g);
         }
     }
+}
+
+/// The component `root` was showing before this rebuild, when that component and `new_component`
+/// are two variants of one set.
+fn previous_variant(doc: &Document, root: &Node, new_component: NodeId) -> Option<NodeId> {
+    let source = root.source.and_then(|id| doc.node(id))?;
+    let old = match &source.kind {
+        NodeKind::Component { .. } => source.id,
+        NodeKind::Instance { component, .. } => *component,
+        _ => return None,
+    };
+    sibling_variants(doc, old, new_component).then_some(old)
+}
+
+/// Whether `root` is a layer of a component, rather than of an instance or the page. A component
+/// that stretches a nested instance past that instance's own main authored that size.
+fn authored_in_component(doc: &Document, root: &Node) -> bool {
+    let mut cur = root.parent;
+    while let Some(id) = cur {
+        let Some(n) = doc.node(id) else { return false };
+        match &n.kind {
+            NodeKind::Instance { .. } => return false,
+            NodeKind::Component { .. } | NodeKind::ComponentSet { .. } => return true,
+            _ => cur = n.parent,
+        }
+    }
+    false
+}
+
+/// Keep `root`'s size on each fixed or absolute axis that isn't the size of the component it is
+/// rebuilt from, when the enclosing component set that size. Loading a file as a library rebuilds
+/// every instance of a component that just arrived, which used to snap a glass pane a bar had
+/// stretched (491×44 of a 48 variant) back to the variant. An axis still equal to the previous
+/// variant's, or to the main's before this edit (`before`), was not set by the enclosing component:
+/// it follows the main. A top-level instance with no size of its own does too. Fill and hug axes
+/// stay with the layout.
+fn keep_placed_size(doc: &Document, root: &mut Node, new_component: NodeId, before: Option<&Document>) {
+    let Some(comp) = doc.node(new_component) else { return };
+    if root.overrides.contains("size") {
+        return;
+    }
+    let reference = match previous_variant(doc, root, new_component).and_then(|id| doc.node(id)) {
+        Some(prev) => Some(prev),
+        None if !authored_in_component(doc, root) => return,
+        None => before.and_then(|b| b.node(new_component)),
+    };
+    let differs = |a: f64, b: f64| (a - b).abs() > 1e-6;
+    let placed = |size: f64, main: f64, own: Option<f64>, sizing: Sizing| {
+        (root.child_layout.absolute || sizing == Sizing::Fixed) && differs(size, main) && own.is_none_or(|own| differs(size, own))
+    };
+    let width = placed(root.width, comp.width, reference.map(|r| r.width), root.child_layout.sizing_h);
+    let height = placed(root.height, comp.height, reference.map(|r| r.height), root.child_layout.sizing_v);
+    if !(width || height) {
+        return;
+    }
+    // The carried size is Fixed on a placed axis, so a main that hugs does not replace it; the
+    // other axis takes the main's, as the override carries both.
+    if width {
+        root.child_layout.sizing_h = Sizing::Fixed;
+    } else {
+        root.width = comp.width;
+    }
+    if height {
+        root.child_layout.sizing_v = Sizing::Fixed;
+    } else {
+        root.height = comp.height;
+    }
+    root.overrides.insert("size".into());
 }
 
 /// Whether main components `a` and `b` are two variants of one set.

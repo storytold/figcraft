@@ -2,8 +2,8 @@ use super::cycles::{contains_itself_error, would_contain_itself};
 use super::diff::{VALUE_FIELDS, binding_group, bindings_of, own_layers, shown_value};
 use super::sync::{insert_linked, sync_instance_depth};
 use super::{
-    Affine, BTreeMap, ChildLayout, DocError, Document, Node, NodeId, NodeKind, Value, default_instance_name, default_props, holds_content, is_slot,
-    slot_edited,
+    Affine, BTreeMap, ChildLayout, DocError, Document, Node, NodeId, NodeKind, Sizing, Value, default_instance_name, default_props, holds_content,
+    is_slot, slot_edited,
 };
 
 /// Create an instance of `component` under `parent` at `(x, y)` (parent space).
@@ -259,8 +259,18 @@ pub(crate) fn copy_group(from: &Node, to: &mut Node, g: &str) {
         "exports" => to.exports = from.exports.clone(),
         "interactions" => to.interactions = from.interactions.clone(),
         "size" => {
+            // An axis whose placed size differs from the main's stays Fixed. The rebuild has
+            // already given `to` the main's Hug, which would drop that size on the next layout.
+            let keep = |placed: f64, main: f64| (placed - main).abs() > 1e-6;
+            let (keep_w, keep_h) = (keep(from.width, to.width), keep(from.height, to.height));
             to.width = from.width;
             to.height = from.height;
+            if keep_w && from.child_layout.sizing_h == Sizing::Fixed {
+                to.child_layout.sizing_h = Sizing::Fixed;
+            }
+            if keep_h && from.child_layout.sizing_v == Sizing::Fixed {
+                to.child_layout.sizing_v = Sizing::Fixed;
+            }
             if let (NodeKind::Text(a), NodeKind::Text(b)) = (&from.kind, &mut to.kind) {
                 b.auto_resize = a.auto_resize;
             }
@@ -370,11 +380,17 @@ pub(super) fn apply_prop(doc: &Document, n: &mut Node, field: &str, val: &Value)
 /// Rebuild instance `inst` from its main component, keeping ids, overrides and the content of its
 /// slots. An instance whose main component was deleted keeps its layers as they are.
 pub fn sync_instance(doc: &mut Document, inst: NodeId) {
+    sync_instance_from(doc, inst, None);
+}
+
+/// [`sync_instance`], with `before` the document before this edit so a nested instance that still
+/// has its main's previous size follows the main instead of keeping that size.
+pub(super) fn sync_instance_from(doc: &mut Document, inst: NodeId, before: Option<&Document>) {
     // Layers the rebuild leaves as they were keep their shared snapshot (and aren't edits).
     let old: Vec<(std::sync::Arc<Node>, bool)> =
         doc.subtree(inst).into_iter().filter_map(|i| doc.node_arc(i).map(|a| (a.clone(), doc.dirty().contains(&i)))).collect();
     let kept = slot_content(doc, inst);
-    sync_instance_depth(doc, inst, 0, BTreeMap::new());
+    sync_instance_depth(doc, inst, 0, BTreeMap::new(), before);
     restore_slot_content(doc, kept);
     for (a, was_dirty) in old {
         doc.keep_if_unchanged(a, was_dirty);
