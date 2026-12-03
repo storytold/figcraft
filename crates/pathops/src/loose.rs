@@ -17,6 +17,9 @@ enum Place {
     Within,
     /// Outside the fill: filled on neither side.
     Beyond,
+    /// On its own region's outline, but under another region's fill: shapes laid over one another
+    /// (a flattened selection) are one shape, outlined where the fill ends (#2982).
+    Covered,
 }
 
 /// The stroke of `net` aligned `align` (Inside or Outside) at `props`' weight, or `None` when every
@@ -36,6 +39,24 @@ pub(crate) fn outline(net: &VectorNetwork, props: &StrokeProps, align: StrokeAli
     // A segment is placed by what is filled beside its middle, a little way off to either side:
     // the loops alone don't say (a loop inside another of the same direction bounds nothing).
     let uses = loop_uses(net);
+    // Each region's own outline and fill rule, by the segments in it, when there are several.
+    let regions: Vec<Option<(BezPath, bool)>> = if net.regions.len() > 1 {
+        (0..net.regions.len()).map(|r| net.region_path(r).map(|p| (p, net.regions[r].winding == WindingRule::EvenOdd))).collect()
+    } else {
+        Vec::new()
+    };
+    let mut owner = vec![None; net.segments.len()];
+    for (r, i) in net.regions.iter().enumerate().flat_map(|(r, region)| region.loops.iter().flatten().map(move |i| (r, *i))) {
+        if let Some(o @ None) = owner.get_mut(i) {
+            *o = Some(r);
+        }
+    }
+    // Whether segment `i`'s region alone is filled on one side of it only (`a`, `b`).
+    let own_edge = |i: usize, a: Point, b: Point| {
+        let Some(Some((path, eo))) = owner.get(i).copied().flatten().and_then(|r| regions.get(r)) else { return false };
+        let filled = |p: Point| if *eo { path.winding(p) % 2 != 0 } else { path.winding(p) != 0 };
+        filled(a) != filled(b)
+    };
     let beside = |rows: &Rows| -> Vec<Place> {
         let filled = |w: i32| if even_odd { w % 2 != 0 } else { w != 0 };
         (0..net.segments.len())
@@ -61,6 +82,7 @@ pub(crate) fn outline(net: &VectorNetwork, props: &StrokeProps, align: StrokeAli
                     let (one, other) = (rows.winding(at + side), rows.winding(at - side));
                     if (one - other).rem_euclid(2) as usize == used % 2 {
                         return match (filled(one), filled(other)) {
+                            (true, true) if used % 2 == 1 && own_edge(i, at + side, at - side) => Place::Covered,
                             (true, true) => Place::Within,
                             (false, false) => Place::Beyond,
                             _ => Place::Edge,
@@ -112,9 +134,16 @@ pub(crate) fn outline(net: &VectorNetwork, props: &StrokeProps, align: StrokeAli
         crate::centred(&net.stroke_path(), styled.as_ref(), width, props)
     };
     let op = if align == StrokeAlign::Inside { linesweeper::BinaryOp::Intersection } else { linesweeper::BinaryOp::Difference };
-    let edge = crate::clip(centred(&part(&|p| p == Place::Edge), w * 2.0), &fill, even_odd, op);
+    // Regions over one another: their edges cross, so the outline is the fill's own, wherever they
+    // cross (the points' own caps and joins are not kept on it).
+    let outline = places.contains(&Place::Covered).then(|| crate::simplify_with_rule(&fill, even_odd).ok()).flatten();
+    let aligned = match &outline {
+        Some(o) => crate::centred(o, None, w * 2.0, props),
+        None => centred(&part(&|p| matches!(p, Place::Edge | Place::Covered)), w * 2.0),
+    };
+    let edge = crate::clip(aligned, &fill, even_odd, op);
     // The other segments are stroked together, so a join between two of them stays a join.
-    let others = centred(&part(&|p| p != Place::Edge), w);
+    let others = centred(&part(&|p| matches!(p, Place::Within | Place::Beyond)), w);
     let lines = if align == StrokeAlign::Inside { trimmed(net, &places, &others, &fill, even_odd, &centred, props) } else { others };
     // One area without overlaps, as the even-odd rule the aligned strokes are filled by needs.
     let joined =
@@ -176,7 +205,7 @@ fn trimmed(
         VectorNetwork { vertices, segments, regions: Vec::new() }
     };
     let touching = centred(&part(&|i| touches.get(i) == Some(&true)), w);
-    let rest = centred(&part(&|i| touches.get(i) == Some(&false) && places.get(i) != Some(&Place::Edge)), w);
+    let rest = centred(&part(&|i| touches.get(i) == Some(&false) && matches!(places.get(i), Some(Place::Within | Place::Beyond))), w);
     use linesweeper::BinaryOp::{Difference, Intersection};
     let past = if even_odd {
         crate::simplify(&touching).and_then(|s| crate::binary_by(&s, fill, linesweeper::FillRule::EvenOdd, Difference))
