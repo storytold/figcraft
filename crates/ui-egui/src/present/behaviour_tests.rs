@@ -589,8 +589,9 @@ fn a_drag_started_transition_follows_the_pointer() {
     assert_eq!(progress(&u), None, "finished");
 }
 
-#[test]
-fn a_nested_instance_changed_back_shows_its_variant() {
+/// A Button set (Default ↔ Focus on mouse enter/leave) inside a Wrapper main, placed on Screen;
+/// `delete_main` deletes the Wrapper main first. Fires enter then leave on the nested copy.
+fn nested_change_to_and_back(delete_main: bool) {
     let mut s = Session::new();
     let variants: Vec<NodeId> = [("Default", "#000000"), ("Focus", "#FF0000")]
         .iter()
@@ -616,10 +617,23 @@ fn a_nested_instance_changed_back_shows_its_variant() {
     let screen = frame(&mut s, "Screen", 0.0, 400.0, 300.0);
     let placed = id(&ex(&mut s, "instance.create", json!({"component": wrapper, "x": 20, "y": 20, "parent": screen})));
     let copy = s.doc().unwrap().node(placed).unwrap().children[0];
+    if delete_main {
+        ex(&mut s, "edit.delete", json!({"ids": [wrapper]}));
+    }
     let mut p = player(s.doc().unwrap().clone(), screen);
     let strokes = |p: &Presenter, n: NodeId| p.doc.as_ref().and_then(|d| d.node(n)).map(|n| n.strokes.clone());
     assert!(p.fire(copy, 0, None, 1.0), "enter");
     assert_eq!(strokes(&p, copy), strokes(&p, variants[1]), "entered: Focus");
     assert!(p.fire(copy, 0, None, 2.0), "leave");
     assert_eq!(strokes(&p, copy), strokes(&p, variants[0]), "left: Default again");
+}
+
+#[test]
+fn a_nested_instance_changed_back_shows_its_variant() {
+    nested_change_to_and_back(false);
+}
+
+#[test]
+fn a_nested_instance_whose_outer_main_is_deleted_still_changes_and_back() {
+    nested_change_to_and_back(true);
 }
