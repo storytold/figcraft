@@ -15,7 +15,8 @@ pub const EXTENSIONS: [&str; 0] = [];
 /// Why a video doesn't place in the browser.
 pub const UNAVAILABLE: &str = "video fills require the desktop app; the browser version can't play videos";
 
-pub use crate::movie::is_movie;
+#[doc(inline)]
+pub use crate::movie::looks_like_movie;
 
 /// A video's file; never made in the browser.
 pub struct Clip(());
@@ -67,4 +68,45 @@ impl Player {
 /// No video has a first frame in the browser.
 pub fn poster(_bytes: &[u8]) -> Option<Picture> {
     None
+}
+
+#[cfg(test)]
+impl Clip {
+    fn for_tests() -> Clip {
+        Clip(())
+    }
+}
+
+#[cfg(test)]
+impl Player {
+    fn for_tests() -> Player {
+        Player { clip: Clip::for_tests() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Clip, EXTENSIONS, MAX_SIDE, Picture, Player, UNAVAILABLE, looks_like_movie, poster, size};
+    use std::sync::Arc;
+
+    const MP4: &[u8] = b"\0\0\0\x18ftypisom\0\0\x02\0isomiso2";
+
+    #[test]
+    fn the_browser_stub_decodes_nothing() {
+        assert!(EXTENSIONS.is_empty());
+        assert!(MAX_SIDE > 0);
+        assert!(UNAVAILABLE.contains("desktop app"));
+        assert!(looks_like_movie(MP4));
+        assert!(Clip::open(Arc::new(MP4.to_vec())).is_none());
+        assert!(size(MP4).is_none());
+        assert!(poster(MP4).is_none());
+        assert!(Player::new(Clip::for_tests()).is_none());
+        let clip = Clip::for_tests();
+        assert_eq!(clip.timing(), (0.0, f64::INFINITY));
+        let mut player = Player::for_tests();
+        assert!(player.frame_at(0.0).is_none());
+        let _ = player.clip();
+        let picture = Picture { width: 1, height: 2, rgba: Arc::new(vec![1, 2, 3, 4]) };
+        assert_eq!((picture.width, picture.height, picture.rgba.len()), (1, 2, 4));
+    }
 }

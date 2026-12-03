@@ -23,7 +23,6 @@ pub mod fig;
 pub mod image_store;
 pub mod jpeg;
 pub mod library;
-#[cfg(any(target_arch = "wasm32", test))]
 mod movie;
 #[cfg_attr(target_arch = "wasm32", path = "penpot_web.rs")]
 pub mod penpot;
@@ -223,7 +222,7 @@ pub fn add_image(doc: &mut Document, bytes: Vec<u8>) -> Result<(String, u32, u32
         return Err(FormatError::Corrupt(format!("{} images require the desktop app; convert to PNG, JPEG or WebP for the browser", format.name())));
     }
     #[cfg(target_arch = "wasm32")]
-    if video::is_movie(&bytes) {
+    if video::looks_like_movie(&bytes) {
         return Err(FormatError::Corrupt(video::UNAVAILABLE.to_string()));
     }
     let (w, h) = stored_dimensions(&bytes).map_err(|e| FormatError::Corrupt(format!("unsupported image: {e}")))?;
@@ -1290,6 +1289,9 @@ mod unpacked_total_tests;
 mod version_tests;
 #[cfg(test)]
 mod video_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "video_web.rs"]
+mod video_web_stub;
 
 #[cfg(test)]
 mod tests {
