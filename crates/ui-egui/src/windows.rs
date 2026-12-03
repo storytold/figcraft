@@ -12,6 +12,7 @@ use std::cell::RefCell;
 
 use craft_ui::shell::embed::CloseDecision;
 use egui::{Context, Key, KeyboardShortcut, Modifiers, Pos2, Vec2, ViewportBuilder, ViewportCommand, ViewportId};
+use figcraft_engine::branches::needs_copy;
 use figcraft_engine::{DocState, Session};
 use serde_json::{Value, json};
 
@@ -231,9 +232,16 @@ impl FigApp {
         title_of(self.session.ds().ok().filter(|d| self.shows(d.uid)))
     }
 
-    /// Files in this window with unsaved changes (a branch tab's edits live on in its file).
+    /// Files in this window with unsaved changes. A branch tab's edits count as its file's, from
+    /// the tab itself: they reach the file only when the next command runs, and closing the window
+    /// may come first.
+    fn unsaved_files(&self) -> impl Iterator<Item = &DocState> {
+        self.session.docs.iter().filter(|d| self.shows(d.uid) && needs_copy(&self.session, d))
+    }
+
+    /// The names of [`Self::unsaved_files`].
     fn unsaved(&self) -> Vec<String> {
-        self.session.docs.iter().filter(|d| self.shows(d.uid) && d.is_dirty() && d.branch_of.is_none()).map(|d| d.doc.name.clone()).collect()
+        self.unsaved_files().map(|d| d.doc.name.clone()).collect()
     }
 }
 
@@ -493,7 +501,7 @@ pub(crate) fn confirm_close(app: &mut FigApp, ctx: &Context) {
         }
         app.ui.close_after_save_as = None;
         // Saved: go on with the other files, then close.
-        if app.session.docs.iter().find(|d| d.uid == uid).is_none_or(|d| !d.is_dirty()) {
+        if app.session.docs.iter().find(|d| d.uid == uid).is_none_or(|d| !needs_copy(&app.session, d)) {
             save_then_close(app, ctx);
         }
         return;
@@ -670,7 +678,7 @@ pub(crate) fn answer_close(app: &mut FigApp, ctx: &Context, answer: CloseAnswer)
 /// on when that dialog saved it ([`confirm_close`]). A save that fails shows why and keeps the
 /// window open.
 fn save_then_close(app: &mut FigApp, ctx: &Context) {
-    let files: Vec<u64> = app.session.docs.iter().filter(|d| app.shows(d.uid) && d.is_dirty() && d.branch_of.is_none()).map(|d| d.uid).collect();
+    let files: Vec<u64> = app.unsaved_files().map(|d| d.uid).collect();
     for uid in files {
         let Some(i) = app.session.docs.iter().position(|d| d.uid == uid) else { continue };
         app.session.active = i;
