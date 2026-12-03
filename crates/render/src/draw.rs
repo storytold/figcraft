@@ -1303,10 +1303,10 @@ fn edge_key(side: usize, at: f64) -> (usize, i64) {
     (side, (at / EDGE_EPS).round() as i64)
 }
 
-/// The sides of `parent`'s children's [`snapping_box`]es.
-fn box_edges<'a>(doc: &'a Document, bounds: &Bounds<'a>, parent: &Node) -> Edges {
+/// The sides of `parent`'s children's [`snapping_box`]es, but for those in `skip` (not drawn here).
+fn box_edges<'a>(doc: &'a Document, bounds: &Bounds<'a>, parent: &Node, skip: &[NodeId]) -> Edges {
     let mut edges = Edges::new();
-    for n in parent.children.iter().filter_map(|&c| bounds.node(doc, c)) {
+    for n in parent.children.iter().filter(|c| !skip.contains(c)).filter_map(|&c| bounds.node(doc, c)) {
         let Some(b) = snapping_box(n) else { continue };
         let opaque = opaque_box(n);
         for (side, (at, (lo, hi))) in sides(b).into_iter().enumerate() {
@@ -1365,8 +1365,9 @@ pub(crate) fn snapped_box(ctx: &Ctx, n: &Node, xf: Affine) -> Option<Rect> {
     // matches all round to the nearest pixel), or None to round outward. None for one that doesn't.
     let rounding: [Option<Option<f64>>; 4] = {
         let mut cache = ctx.bounds.edges.borrow_mut();
-        let edges =
-            cache.entry(parent).or_insert_with(|| ctx.bounds.node(ctx.doc, parent).map(|p| box_edges(ctx.doc, ctx.bounds, p)).unwrap_or_default());
+        let edges = cache
+            .entry(parent)
+            .or_insert_with(|| ctx.bounds.node(ctx.doc, parent).map(|p| box_edges(ctx.doc, ctx.bounds, p, ctx.skip)).unwrap_or_default());
         std::array::from_fn(|side| {
             let (at, along) = sides[side];
             // A real gap or overlap a sixteenth of a device pixel wide or more is not a shared edge.
