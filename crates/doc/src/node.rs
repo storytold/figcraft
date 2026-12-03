@@ -905,6 +905,12 @@ impl Node {
         self.strokes.iter().any(|p| p.visible) && self.stroke.weight > 0.0
     }
 
+    /// A frame that doesn't clip its content paints its strokes under its children, so a child
+    /// can cover its border (#2931); a clipping frame strokes over them.
+    pub fn strokes_under_children(&self) -> bool {
+        !self.clip && self.kind.is_frame_like()
+    }
+
     /// Maximum distance painting can reach outside the node box: strokes and glyphs (local units)
     /// and effects (page units, see [`Node::effect_paint_reach`]), the same when the node's
     /// transform doesn't scale.

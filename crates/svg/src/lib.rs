@@ -610,19 +610,30 @@ impl W<'_> {
         if let Some(o) = &outline {
             self.inner_shadows(n, o, xf);
         }
+        let strokes_under = n.strokes_under_children();
+        if strokes_under {
+            self.stroke(n, xf, outline.as_ref(), closed, paint_clip.as_deref());
+        }
         if !matches!(n.kind, NodeKind::BooleanOp { .. }) && !n.children.is_empty() {
             self.children(n, xf, depth, outline.as_ref(), kid_clip, inherited);
         }
+        if !strokes_under {
+            self.stroke(n, xf, outline.as_ref(), closed, paint_clip.as_deref());
+        }
+        self.body.raw(&grains);
+    }
+
+    /// `n`'s strokes, if it has any.
+    fn stroke(&mut self, n: &Node, xf: Affine, outline: Option<&(BezPath, figcraft_render::FillRule)>, closed: bool, paint_clip: Option<&str>) {
         if n.has_visible_stroke()
             && let Some(simple) = self.opts.simplify_stroke.then(|| self.simple_stroke(n, xf)).flatten()
         {
-            self.open_clip(paint_clip.as_deref());
+            self.open_clip(paint_clip);
             self.body.raw(&simple);
-            self.close_clip(paint_clip.as_deref());
+            self.close_clip(paint_clip);
         } else if n.has_visible_stroke() {
-            self.stroke_paths(n, xf, outline.as_ref(), closed, paint_clip.as_deref());
+            self.stroke_paths(n, xf, outline, closed, paint_clip);
         }
-        self.body.raw(&grains);
     }
 
     /// Paints the children of `n`, each mask layer wrapping the layers it covers.

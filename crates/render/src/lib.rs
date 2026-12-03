@@ -768,6 +768,8 @@ mod fig_round_trip_tests;
 #[cfg(test)]
 mod fill_blend_tests;
 #[cfg(test)]
+mod frame_stroke_order_tests;
+#[cfg(test)]
 mod gif_tests;
 #[cfg(test)]
 mod glass_bench_tests;

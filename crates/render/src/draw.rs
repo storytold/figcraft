@@ -1509,14 +1509,10 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
             if let Some(f) = over_fills {
                 f(pix);
             }
-            if !matches!(n.kind, NodeKind::BooleanOp { .. }) && !n.children.is_empty() && !n.hides_contents() {
-                if clips {
-                    draw_children_clipped(ctx, pix, n, xf, depth, outline.as_ref().map(|(p, _)| p));
-                } else {
-                    draw_children(ctx, pix, n, xf, depth);
+            let stroke = |pix: &mut Pixmap| {
+                if !n.has_visible_stroke() {
+                    return;
                 }
-            }
-            if n.has_visible_stroke() {
                 let geom = match &n.kind {
                     NodeKind::BooleanOp { .. } => outline.as_ref().map(|(p, _)| p.clone()),
                     _ => figcraft_doc::geometry::stroke_geometry(n),
@@ -1527,6 +1523,20 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
                         fill_with(pix, &tp, &n.strokes, w, h, xf, stroke_rule(n, closed), ctx, isolates_paints(n));
                     }
                 }
+            };
+            let strokes_under = n.strokes_under_children();
+            if strokes_under {
+                stroke(pix);
+            }
+            if !matches!(n.kind, NodeKind::BooleanOp { .. }) && !n.children.is_empty() && !n.hides_contents() {
+                if clips {
+                    draw_children_clipped(ctx, pix, n, xf, depth, outline.as_ref().map(|(p, _)| p));
+                } else {
+                    draw_children(ctx, pix, n, xf, depth);
+                }
+            }
+            if !strokes_under {
+                stroke(pix);
             }
         }
     }
