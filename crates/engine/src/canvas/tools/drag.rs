@@ -44,7 +44,7 @@ impl Session {
             && !on_corner_square(&doc, &sel, ev.p(), ev.zoom)
             && let Some((id, handle)) = crate::shape_handles::hit(&doc, &sel, ev.p(), ev.zoom)
         {
-            self.begin_interaction("Corner radius")?;
+            self.begin_interaction(if handle == crate::shape_handles::ShapeHandle::FontSize { "Font size" } else { "Corner radius" })?;
             self.tool.gesture = Gesture::Shape { id, handle };
             self.tool.overlay.shape = shape_hint(&doc, id, handle, ev.zoom);
             return Ok(());
@@ -466,7 +466,9 @@ impl Session {
             Gesture::Shape { id, handle } => {
                 let (id, handle) = (*id, *handle);
                 let doc = self.doc()?.clone();
-                if let Some(props) = crate::shape_handles::drag(&doc, id, handle, ev.p(), ev.alt) {
+                if handle == crate::shape_handles::ShapeHandle::FontSize {
+                    self.preview(|doc, _| crate::shape_handles::scale_text(doc, id, ev.p(), ev.zoom))?;
+                } else if let Some(props) = crate::shape_handles::drag(&doc, id, handle, ev.p(), ev.alt) {
                     self.preview(|doc, _| crate::cmd::props::apply("node.set", doc, id, &props))?;
                 }
                 self.tool.overlay.shape = shape_hint(self.doc()?, id, handle, ev.zoom);

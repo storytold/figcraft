@@ -202,3 +202,61 @@ fn a_rotated_polygons_count_angle_is_measured_in_its_own_frame() {
         assert_eq!(count_of(&s, poly), want, "{deg} degrees in the shape's frame");
     }
 }
+
+fn text_style(s: &Session, id: NodeId) -> (f64, figcraft_doc::LineHeight, Point) {
+    let n = s.doc().unwrap().node(id).unwrap();
+    let NodeKind::Text(t) = &n.kind else { panic!("text") };
+    (t.style.font_size, t.style.line_height, s.doc().unwrap().world_transform(id) * Point::ZERO)
+}
+
+fn size_handle(s: &Session, id: NodeId) -> [f64; 2] {
+    let hs = handles(s.doc().unwrap(), &[id], 1.0);
+    assert_eq!(hs.len(), 1, "a text has just its size handle: {hs:?}");
+    assert_eq!(hs[0].0, ShapeHandle::FontSize);
+    hs[0].1
+}
+
+#[test]
+fn the_text_size_handle_scales_the_font_and_line_height_together() {
+    let mut s = Session::new();
+    let id = create(&mut s, "text.create", json!({"text": "Hello", "x": 100, "y": 100, "props": {"fontSize": 20, "lineHeight": 24}}));
+    let (_, _, top_left) = text_style(&s, id);
+    let h = size_handle(&s, id);
+    let b = s.doc().unwrap().world_bounds(id).unwrap();
+    assert!((h[0] - b.center().x).abs() < 1e-6 && (h[1] - b.y1).abs() < 1e-6, "on the middle of the bottom edge: {h:?} {b:?}");
+    // Down: the bottom edge follows the pointer, twice as far from the top doubles everything.
+    drag(&mut s, (h[0], h[1]), (h[0] + 30.0, 100.0 + (h[1] - 100.0) * 2.0), false);
+    let (size, line, at) = text_style(&s, id);
+    assert_eq!(size, 40.0);
+    assert_eq!(line, figcraft_doc::LineHeight::Pixels(48.0), "the line height keeps its share of the size");
+    assert!((at - top_left).hypot() < 1e-6, "the top-left corner stays");
+    s.undo().unwrap();
+    assert_eq!(text_style(&s, id).0, 20.0, "one undo step");
+    // Up: smaller, on whole pixels, never under 1 px even past the top.
+    drag(&mut s, (h[0], h[1]), (h[0], 100.0 + (h[1] - 100.0) * 0.52), false);
+    assert_eq!(text_style(&s, id).0, 10.0);
+    s.undo().unwrap();
+    drag(&mut s, (h[0], h[1]), (h[0], 0.0), false);
+    assert_eq!(text_style(&s, id).0, 1.0);
+}
+
+#[test]
+fn a_press_on_the_text_size_handle_without_a_drag_changes_nothing() {
+    let mut s = Session::new();
+    let id = create(&mut s, "text.create", json!({"text": "Hello", "x": 0, "y": 0, "props": {"fontSize": 13.5, "lineHeight": 20}}));
+    let h = size_handle(&s, id);
+    drag(&mut s, (h[0], h[1]), (h[0] + 1.0, h[1] + 1.0), false);
+    assert_eq!(text_style(&s, id).0, 13.5, "a wobble leaves an odd size alone");
+    assert!(!s.undo_labels(10).iter().any(|l| l == "Font size"), "and records no step");
+}
+
+#[test]
+fn the_text_size_handle_shows_only_for_one_text_big_enough_to_grab() {
+    let mut s = Session::new();
+    let a = create(&mut s, "text.create", json!({"text": "One", "x": 0, "y": 0, "props": {"fontSize": 20}}));
+    let b = create(&mut s, "text.create", json!({"text": "Two", "x": 0, "y": 100, "props": {"fontSize": 20}}));
+    assert!(handles(s.doc().unwrap(), &[a, b], 1.0).is_empty(), "not on a multi-selection");
+    assert!(handles(s.doc().unwrap(), &[a], 0.1).is_empty(), "not on a text too small on screen to press without it");
+    s.execute("node.set", &json!({"ids": [a], "props": {"locked": true}})).unwrap();
+    assert!(handles(s.doc().unwrap(), &[a], 1.0).is_empty(), "not on a locked text");
+}

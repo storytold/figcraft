@@ -739,8 +739,8 @@ fn arc_overlay(app: &FigApp, painter: &egui::Painter, col: Color32) {
     }
 }
 
-/// The selected shape's corner radius handles and a star's ratio handle (the hovered or dragged
-/// one larger) and, while one is dragged, its value beside it.
+/// The selected shape's corner radius handles, a star's ratio handle or a text's size handle (the
+/// hovered or dragged one larger) and, while one is dragged, its value beside it.
 fn shape_overlay(app: &FigApp, painter: &egui::Painter, col: Color32) {
     use figcraft_engine::shape_handles::ShapeHandle;
     let ov = &app.session.tool.overlay;
@@ -756,8 +756,12 @@ fn shape_overlay(app: &FigApp, painter: &egui::Painter, col: Color32) {
             ShapeHandle::Radius { .. } => format!("{} {}", tr("Radius"), hint.value),
             ShapeHandle::Ratio => format!("{} {}%", tr("Ratio"), hint.value),
             ShapeHandle::Count => format!("{} {}", tr("Count"), hint.value),
+            ShapeHandle::FontSize => format!("{} {}", tr("Font size"), hint.value),
         };
-        pill(painter, c + vec2(12.0, 12.0), Align2::LEFT_TOP, text, col);
+        // The text size handle sits on the bottom edge, over the "W × H" label: read out below it.
+        let (at, align) =
+            if hint.handle == ShapeHandle::FontSize { (c + vec2(0.0, 30.0), Align2::CENTER_TOP) } else { (c + vec2(12.0, 12.0), Align2::LEFT_TOP) };
+        pill(painter, at, align, text, col);
     }
 }
 

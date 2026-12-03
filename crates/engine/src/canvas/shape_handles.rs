@@ -12,11 +12,15 @@
 //!   polygon's maximum wasn't read).
 //! - **Ratio**: a star's sits on its first inner point; dragging it towards or away from the
 //!   centre sets the inner radius as a share of the outer one.
+//! - **FontSize**: a text layer's sits on the middle of its box's bottom edge; dragging it down
+//!   makes the text bigger and up smaller, scaling it about its top-left corner as the Scale tool
+//!   does (font size, pixel line height and letter spacing together), the font size on whole
+//!   pixels.
 //!
 //! Positions are in page coordinates and work for rotated and flipped layers at any zoom; the
-//! handles hide on layers smaller than [`MIN_PX`] on screen. The Move tool's gesture (`tools.rs`)
-//! writes the result through `node.set` (`cornerRadius`, `topLeftRadius`…, `innerRadius`, `pointCount`), one
-//! undo step per drag.
+//! handles hide on layers smaller than [`MIN_PX`] on screen (text: [`crate::tools::SMALL_BOX_PX`]).
+//! The Move tool's gesture (`tools.rs`) writes the result through `node.set` (`cornerRadius`,
+//! `topLeftRadius`…, `innerRadius`, `pointCount`; text: [`scale_text`]), one undo step per drag.
 
 use figcraft_doc::{Document, Node, NodeId, NodeKind};
 use figcraft_geom::{Affine, Point, Vec2};
@@ -24,13 +28,14 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 /// One shape handle: a corner's radius (corner index: tl, tr, br, bl; 0 for a polygon's or
-/// star's top point), a star's ratio or a polygon's or star's point count.
+/// star's top point), a star's ratio, a polygon's or star's point count or a text's size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum ShapeHandle {
     Radius { corner: usize },
     Ratio,
     Count,
+    FontSize,
 }
 
 /// Layers smaller than this on screen (either side, in pixels) show no shape handles.
@@ -116,6 +121,42 @@ fn target<'a>(doc: &'a Document, sel: &[NodeId], zoom: f64) -> Option<(NodeId, &
         .then(|| (*id, n, t, INSET_PX / (zoom * s)))
 }
 
+/// The selected text whose size handle shows (only it, unlocked, visible, at least
+/// [`crate::tools::SMALL_BOX_PX`] tall on screen so a press on a short text still moves it), with
+/// its local → page transform.
+fn text_target<'a>(doc: &'a Document, sel: &[NodeId], zoom: f64) -> Option<(&'a Node, Affine)> {
+    let [id] = sel else { return None };
+    let n = doc.node(*id)?;
+    let t = doc.world_transform(*id);
+    let s = t.determinant().abs().sqrt();
+    let ok = !n.locked && n.visible && matches!(n.kind, NodeKind::Text(_)) && zoom.is_finite() && zoom > 0.0 && s.is_finite() && s > 1e-9;
+    (ok && n.height * s * zoom >= crate::tools::SMALL_BOX_PX).then_some((n, t))
+}
+
+/// Scale text `id` (in the drag's starting document) for its size handle dragged to page point
+/// `p` at `zoom`: the bottom edge follows the pointer, the top-left corner stays, and the font
+/// size lands on whole pixels from 1 to 5000 (every run keeps its share of it). Within
+/// [`crate::tools::DRAG_SLOP_PX`] of the handle nothing changes, so an unsteady press keeps an odd
+/// size.
+pub fn scale_text(doc: &mut Document, id: NodeId, p: Point, zoom: f64) -> crate::Result<()> {
+    let Some(n) = doc.node(id) else { return Ok(()) };
+    let NodeKind::Text(t) = &n.kind else { return Ok(()) };
+    let world = doc.world_transform(id);
+    if (p - world * Point::new(n.width / 2.0, n.height)).hypot() * zoom < crate::tools::DRAG_SLOP_PX {
+        return Ok(());
+    }
+    let q = world.inverse() * p;
+    let sizes = || std::iter::once(&t.style).chain(t.runs.iter().map(|r| &r.style)).map(|s| s.font_size);
+    let (lo, hi, base) = (sizes().fold(f64::INFINITY, f64::min), sizes().fold(0.0, f64::max), t.style.font_size);
+    let size = base * q.y / n.height;
+    if !(size.is_finite() && lo > 0.0 && base > 0.0) {
+        return Ok(());
+    }
+    // Not `clamp`: runs far apart in size can make the bounds cross.
+    let k = (size.round() / base).max(1.0 / lo).min(5000.0 / hi);
+    crate::cmd::arrange::scale_node(doc, id, k)
+}
+
 /// A star's ratio handle (local) for `ratio`.
 fn ratio_point(n: &Node, count: u32, ratio: f64) -> Option<Point> {
     figcraft_geom::star_points(n.width, n.height, count, ratio).get(1).copied()
@@ -152,6 +193,10 @@ fn count_at(n: &Node, q: Point) -> Option<f64> {
 /// The shape handles of the selection at `zoom` (screen pixels per page unit): each handle and
 /// where it is (page coordinates).
 pub fn handles(doc: &Document, sel: &[NodeId], zoom: f64) -> Vec<(ShapeHandle, [f64; 2])> {
+    if let Some((n, t)) = text_target(doc, sel, zoom) {
+        let q = t * Point::new(n.width / 2.0, n.height);
+        return vec![(ShapeHandle::FontSize, [q.x, q.y])];
+    }
     let Some((_, n, t, inset)) = target(doc, sel, zoom) else { return vec![] };
     let pt = |p: Point| {
         let q = t * p;
@@ -212,15 +257,19 @@ pub fn drag(doc: &Document, id: NodeId, h: ShapeHandle, p: Point, alt: bool) -> 
             let k = Vec2::new(q.x / rx - 1.0, q.y / ry - 1.0).dot(ray) / ray.hypot2().max(1e-12);
             k.is_finite().then(|| Map::from_iter([("innerRadius".to_string(), json!(k.clamp(0.001, 1.0)))]))
         }
+        // A scale, not one property: see `scale_text`.
+        ShapeHandle::FontSize => None,
     }
 }
 
-/// The live readout while dragging `h` of `id`: the corner's radius, the star's ratio in percent or the point count.
+/// The live readout while dragging `h` of `id`: the corner's radius, the star's ratio in percent,
+/// the point count or the font size.
 pub fn value(doc: &Document, id: NodeId, h: ShapeHandle) -> Option<f64> {
     let n = doc.node(id)?;
     let v = match (h, &n.kind) {
         (ShapeHandle::Ratio, NodeKind::Star { inner_ratio, .. }) => inner_ratio * 100.0,
         (ShapeHandle::Count, NodeKind::Polygon { count }) | (ShapeHandle::Count, NodeKind::Star { count, .. }) => f64::from(*count),
+        (ShapeHandle::FontSize, NodeKind::Text(t)) => t.style.font_size,
         (ShapeHandle::Radius { corner }, _) => corners(n).into_iter().nth(corner).map(|(c, r)| r.clamp(0.0, c.max_r))?,
         _ => return None,
     };

@@ -27,7 +27,7 @@ mod keys;
 mod pen;
 mod pointer;
 
-use handles::DRAG_SLOP_PX;
+pub(crate) use handles::DRAG_SLOP_PX;
 #[cfg(test)]
 pub(crate) use handles::scale_factor;
 pub use handles::{

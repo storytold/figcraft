@@ -287,6 +287,9 @@ impl Session {
             None
         };
         self.tool.overlay.shape_hover = shape_hover;
+        if shape_hover == Some(crate::shape_handles::ShapeHandle::FontSize) {
+            cursor = Cursor::Resize(90.0);
+        }
         if matches!(tool, ToolId::Move | ToolId::Scale) && on_edited {
             cursor = Cursor::Text;
         } else if matches!(tool, ToolId::Move | ToolId::Scale) && arc_hover.is_none() && shape_hover.is_none() {
