@@ -153,11 +153,15 @@ pub fn layout_node(n: &Node) -> Option<(std::sync::Arc<TextLayout>, f64)> {
     Some((l, dy))
 }
 
-/// The box size a text node should have after its content or style changed, per its resize mode.
+/// The box size a text node should have after its content or style changed, per its resize mode:
+/// the size its file saved while the text is as saved ([`TextData::saved_size_for`]).
 pub fn auto_size(n: &Node) -> Option<(f64, f64)> {
     let NodeKind::Text(t) = &n.kind else { return None };
     if t.path.is_some() {
         return None;
+    }
+    if let Some(saved) = t.saved_size_for(n.width) {
+        return Some(saved);
     }
     match t.auto_resize {
         TextAutoResize::WidthAndHeight => {
