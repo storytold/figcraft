@@ -144,20 +144,20 @@ fn panels(ui: &mut UiState, saved: &SavedWindow) {
 /// The windows and tabs open now (the main window draws: `app.ui` is its own).
 pub(crate) fn snapshot(app: &FigApp) -> SavedSession {
     let wins = &app.windows;
-    // Online files still on their way back stay tabs of their windows (of the main window, when
-    // theirs is gone).
-    let joining = |id: u64| app.session.restore.joining().filter(move |(k, _)| wins.restored(*k) == id).map(|(_, tab)| tab.clone());
     let window = |id: u64, geo: &Geometry, ui: &UiState, active: Option<u64>| {
-        let open = app.session.docs.iter().filter(|d| wins.of(d.uid) == id).filter_map(|d| Some((d.uid, app.session.saved_tab(d)?)));
-        let (uids, mut tabs): (Vec<u64>, Vec<SavedTab>) = open.unzip();
-        tabs.extend(joining(id));
+        let open: Vec<(u64, SavedTab)> =
+            app.session.docs.iter().filter(|d| wins.of(d.uid) == id).filter_map(|d| Some((d.uid, app.session.saved_tab(d)?))).collect();
+        let front = open.iter().find(|(uid, _)| Some(*uid) == active).map(|(_, tab)| tab.clone());
+        // Online files still on their way back stay tabs of their windows, in their places (of the
+        // main window, when theirs is gone).
+        let mut tabs = app.session.restore.with_joining(open, |k| wins.restored(k) == id);
         tabs.truncate(figcraft_engine::restore::MAX_TABS);
         SavedWindow {
             rect: geo.rect(),
             maximized: geo.maximized,
             fullscreen: geo.fullscreen,
             monitor: geo.rect().and_then(|r| monitor_of(r, &app.monitors)),
-            front: uids.iter().position(|u| Some(*u) == active).unwrap_or(0),
+            front: tabs.iter().position(|t| Some(t) == front.as_ref()).unwrap_or(0),
             tabs,
             left_tab: left_id(ui.left_tab).into(),
             right_tab: right_id(ui.right_tab).into(),

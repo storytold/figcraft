@@ -367,7 +367,7 @@ fn online_files_are_joined_again_and_take_their_place_when_they_arrive() {
 }
 
 #[test]
-fn online_files_after_the_same_tab_keep_their_order_whichever_arrives_first() {
+fn online_files_keep_their_saved_order_whichever_arrives_first_and_in_a_session_saved_meanwhile() {
     let (dir, paths) = files("online-order", &["A"]);
     let online = |file: &str| SavedTab { server: Some(SERVER.into()), file: Some(file.into()), ..SavedTab::default() };
     let saved = SavedSession { windows: vec![window(vec![tab(&paths[0]), online("f1"), online("f2"), online("f3")], 0)] };
@@ -377,18 +377,23 @@ fn online_files_after_the_same_tab_keep_their_order_whichever_arrives_first() {
     s.live.install(Box::new(Link(script.clone())));
     s.execute("session.restore", &json!({})).unwrap();
     let joined = script.lock().unwrap().joined.clone();
-    let file_of =
-        |s: &Session| s.docs.iter().map(|d| s.saved_tab(d).and_then(|t| t.file.or(t.path.map(|_| "A".into()))).unwrap()).collect::<Vec<_>>();
-    // The second and third arrive together, then the first.
-    arrive(&script, joined[1].0, "f2");
-    arrive(&script, joined[2].0, "f3");
-    s.live_poll();
-    assert_eq!(s.restore_arrivals().len(), 2);
-    assert_eq!(file_of(&s), ["A", "f2", "f3"]);
-    arrive(&script, joined[0].0, "f1");
-    s.live_poll();
-    assert_eq!(s.restore_arrivals().len(), 1);
+    let name = |t: SavedTab| t.file.or(t.path.map(|_| "A".into())).unwrap();
+    let file_of = |s: &Session| s.docs.iter().map(|d| name(s.saved_tab(d).unwrap())).collect::<Vec<_>>();
+    // The session saved meanwhile: the open tabs with those on their way in their places.
+    let snapshot = |s: &Session| {
+        let open = s.docs.iter().map(|d| (d.uid, s.saved_tab(d).unwrap())).collect();
+        s.restore.with_joining(open, |k| k == 0).into_iter().map(name).collect::<Vec<_>>()
+    };
+    assert_eq!(snapshot(&s), ["A", "f1", "f2", "f3"]);
+    // The third arrives, then the second, then the first.
+    for (k, file) in [(2, "f3"), (1, "f2"), (0, "f1")] {
+        arrive(&script, joined[k].0, file);
+        s.live_poll();
+        assert_eq!(s.restore_arrivals().len(), 1);
+        assert_eq!(snapshot(&s), ["A", "f1", "f2", "f3"], "kept in the saved order after {file} arrived");
+    }
     assert_eq!(file_of(&s), ["A", "f1", "f2", "f3"], "the saved order");
+    assert!(s.restore.with_joining(vec![], |_| true).is_empty(), "nothing left on its way");
     let _ = std::fs::remove_dir_all(dir);
 }
 
