@@ -556,9 +556,9 @@ impl Services for Desktop {
             ctx.request_repaint_after(CLIPBOARD_TIMEOUT);
         }
         Box::pin(std::future::poll_fn(move |_| match rx.try_recv() {
-            Ok(text) => Poll::Ready(text),
+            Ok(text) => Poll::Ready(Ok(text)),
             Err(TryRecvError::Empty) if std::time::Instant::now() < until => Poll::Pending,
-            Err(_) => Poll::Ready(None),
+            Err(_) => Poll::Ready(Err(())),
         }))
     }
     fn clipboard_get_html(&mut self) -> Option<String> {
