@@ -536,3 +536,19 @@ fn stored_compact_version_normalizes_to_legacy_when_active_doc_is_legacy() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn full_text_layer_keeps_every_text_field_in_a_compact_document() {
+    let mut doc = build_component_instances_doc(1, 4, 5);
+    let page = doc.first_page().unwrap();
+    let mut text = TextData::new("keep all");
+    text.word_break = figcraft_doc::WordBreak::KeepAll;
+    let id = doc.create(page, NodeKind::Text(text.into()), "Body", 0.0, 0.0, 80.0, 20.0).unwrap();
+
+    let mut json = Vec::new();
+    write_json(&doc, &mut json).unwrap();
+    assert!(String::from_utf8_lossy(&json).contains("\"mirror\":true"), "document should use the compact path");
+    let (back, _) = from_json(std::str::from_utf8(&json).unwrap()).unwrap();
+    let NodeKind::Text(t) = &back.node(id).unwrap().kind else { panic!("text layer lost its kind") };
+    assert_eq!(t.word_break, figcraft_doc::WordBreak::KeepAll);
+}

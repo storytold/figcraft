@@ -319,46 +319,6 @@ struct NodeAccumulator {
     patch: MirrorPatch,
 }
 
-fn is_kind_field(key: &str) -> bool {
-    matches!(
-        key,
-        "background"
-            | "flows"
-            | "prototype"
-            | "opening"
-            | "contents_hidden"
-            | "start"
-            | "sweep"
-            | "inner"
-            | "count"
-            | "inner_ratio"
-            | "characters"
-            | "style"
-            | "runs"
-            | "auto_resize"
-            | "align_h"
-            | "align_v"
-            | "paragraph_spacing"
-            | "paragraph_indent"
-            | "list"
-            | "paragraphs"
-            | "list_spacing"
-            | "hanging_punctuation"
-            | "hanging_list"
-            | "leading_trim"
-            | "max_lines"
-            | "wrap_style"
-            | "features"
-            | "path"
-            | "saved_breaks"
-            | "op"
-            | "description"
-            | "props"
-            | "prop_order"
-            | "component"
-    )
-}
-
 fn read_node_key<'de, A: MapAccess<'de>>(key: &str, map: &mut A, acc: &mut NodeAccumulator) -> Result<(), A::Error> {
     match key {
         "mirror" => acc.is_mirror = map.next_value()?,
@@ -374,12 +334,9 @@ fn read_node_key<'de, A: MapAccess<'de>>(key: &str, map: &mut A, acc: &mut NodeA
             if deserialize_patch_field(other, map, &mut acc.patch)? {
                 return Ok(());
             }
-            if is_kind_field(other) {
-                let val = map.next_value::<Value>()?;
-                acc.kind_extra.get_or_insert_with(serde_json::Map::new).insert(other.to_owned(), val);
-            } else {
-                let _ = map.next_value::<IgnoredAny>()?;
-            }
+            // Any other key belongs to the kind (or is unknown); `NodeKind`'s own serde keeps what it knows.
+            let val = map.next_value::<Value>()?;
+            acc.kind_extra.get_or_insert_with(serde_json::Map::new).insert(other.to_owned(), val);
         }
     }
     Ok(())
