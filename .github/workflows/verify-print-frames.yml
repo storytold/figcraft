@@ -1,7 +1,7 @@
 name: Verify FigCraft browser and desktop print frames
 on:
   push:
-    branches: [verify/figcraft-print-size-comparison-4859]
+    branches: [verify/figcraft-print-web-native-controls-4859]
 permissions:
   contents: read
 jobs:
@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [baseline, print]
+        variant: [print]
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
