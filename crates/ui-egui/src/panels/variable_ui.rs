@@ -453,7 +453,6 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
     let Some(p) = ctx.data(|d| d.get_temp::<Picker>(picker_id())) else { return };
     let Ok(doc) = app.session.ds().map(|d| d.doc.clone()) else { return };
     let libs = libraries(app, &doc);
-    let missing = unconnected_libraries(app, &doc);
     let t = Tokens::get(ctx);
     let query_id = Id::unique("variable_picker_query");
     let mut query: String = ctx.data(|d| d.get_temp(query_id)).unwrap_or_default();
@@ -472,6 +471,8 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
     };
     // Prototypes and styles use this file's variables.
     let local_only = matches!(p.target, Target::Proto(_) | Target::Style { .. } | Target::StyleWeight { .. });
+    // A picker offering only this file's variables has no library to warn about.
+    let missing = if local_only { Vec::new() } else { unconnected_libraries(app, &doc) };
     let weight_target = matches!(p.target, Target::StyleWeight { .. });
     let field = match &p.target {
         Target::Bind { field, .. } => Some(field.as_str()),

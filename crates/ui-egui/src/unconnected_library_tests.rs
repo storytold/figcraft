@@ -11,9 +11,9 @@ use crate::layers_drag_tests::Ui;
 use crate::style_picker::StyleSlot;
 
 /// A selected rectangle in a file that enabled the library "Kit", whose file no longer publishes
-/// one; the library's folder, to remove afterwards.
-fn file_with_a_gone_library() -> (Ui, NodeId, std::path::PathBuf) {
-    let dir = std::env::temp_dir().join(format!("figcraft-unconnected-library-{}", std::process::id()));
+/// one; the library's folder (one per `tag`, as tests run in parallel), to remove afterwards.
+fn file_with_a_gone_library(tag: &str) -> (Ui, NodeId, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("figcraft-unconnected-library-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("kit.figcraft");
     let mut kit = Session::new();
@@ -44,7 +44,7 @@ fn warnings(u: &mut Ui) -> Vec<String> {
 
 #[test]
 fn the_style_picker_says_a_library_isnt_connected() {
-    let (mut u, _, dir) = file_with_a_gone_library();
+    let (mut u, _, dir) = file_with_a_gone_library("style");
     assert!(warnings(&mut u).is_empty(), "nothing is said until a picker opens");
     crate::style_picker::open_for_selection(&mut u.app, StyleSlot::Fill, None);
     let said = warnings(&mut u);
@@ -56,7 +56,7 @@ fn the_style_picker_says_a_library_isnt_connected() {
 
 #[test]
 fn the_variable_picker_says_a_library_isnt_connected() {
-    let (mut u, r, dir) = file_with_a_gone_library();
+    let (mut u, r, dir) = file_with_a_gone_library("variable");
     let screen = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))), ..Default::default() };
     let _ = u.ctx.run_ui(screen, |ui| crate::variable_ui::open(ui, &[r], "fills/0/color", figcraft_doc::VariableType::Color, pos2(500.0, 180.0)));
     let said = warnings(&mut u);
