@@ -611,7 +611,9 @@ fn overrides(inst: &Value) -> (BTreeMap<u64, Vec<String>>, BTreeMap<u64, Vec<Str
 
 #[test]
 fn instances_keep_their_own_size_and_lay_their_layers_out_for_it() {
-    let (doc, _) = sized();
+    let (mut doc, insts) = sized();
+    let scaled_box = doc.node(insts[2]).unwrap().children[0];
+    doc.node_mut(scaled_box).unwrap().overrides.insert("size".into());
     let nodes = written(&doc);
     let id = |name: &str| named(&nodes, name)["guid"]["localID"].as_u64().unwrap();
     let (main, boxed, label) = (id("Card"), id("Box"), id("Label"));
@@ -629,10 +631,13 @@ fn instances_keep_their_own_size_and_lay_their_layers_out_for_it() {
     assert_eq!(resized["derivedSymbolData"][0]["size"], json!({"x": 80.0, "y": 80.0}));
     assert_eq!(resized["symbolData"]["uniformScaleFactor"], 1.0);
     // Scaled: the factor says it; what it makes of the main's values is derived, not overridden.
+    // A reader scales size overrides by the factor, so none is written, even for a layer whose
+    // size is marked as its own (#2936).
     let scaled = named(&nodes, "Scaled");
+    assert_eq!(scaled["size"], json!({"x": 150.0, "y": 90.0}));
     assert_eq!(scaled["symbolData"]["uniformScaleFactor"], 1.5);
     let (over, derived) = overrides(scaled);
-    assert_eq!(over, BTreeMap::from([(main, vec!["name".to_string(), "size".to_string()])]));
+    assert_eq!(over, BTreeMap::from([(main, vec!["name".to_string()])]));
     assert!(derived[&boxed].contains(&"strokeWeight".to_string()) && derived[&label].contains(&"fontSize".to_string()), "{derived:?}");
     // All of it reads back.
     let warnings = same_after_round_trip(&doc, "sized");
