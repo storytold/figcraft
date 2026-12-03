@@ -552,3 +552,33 @@ fn full_text_layer_keeps_every_text_field_in_a_compact_document() {
     let NodeKind::Text(t) = &back.node(id).unwrap().kind else { panic!("text layer lost its kind") };
     assert_eq!(t.word_break, figcraft_doc::WordBreak::KeepAll);
 }
+
+#[test]
+fn many_small_layers_and_long_text_mirrors_reopen_after_save() {
+    // Small full layers (well under 128 encoded bytes each) next to many mirrors of one long text:
+    // the materialized size must be judged against the bytes actually written, not a guess.
+    let (small, mirrors, chars) = (2_500u64, 4_096u64, 24 * 1024);
+    let bare = |id: u64, kind: NodeKind| {
+        let mut n = figcraft_doc::Node::new(figcraft_doc::NodeId(id), kind, "", 0.0, 0.0);
+        n.fills.clear();
+        n.strokes.clear();
+        n
+    };
+    let text_id = small + 1;
+    let text = bare(text_id, NodeKind::Text(TextData::new("x".repeat(chars)).into()));
+    let mut nodes: Vec<figcraft_doc::Node> = (1..=small).map(|id| bare(id, NodeKind::Group)).collect();
+    for id in text_id + 1..=text_id + mirrors {
+        let mut m = text.clone();
+        m.id = figcraft_doc::NodeId(id);
+        m.source = Some(figcraft_doc::NodeId(text_id));
+        nodes.push(m);
+    }
+    nodes.push(text);
+    let mut doc = Document::without_pages("Dense");
+    doc.set_raw_nodes(nodes.into_iter().map(|n| (n.id, std::sync::Arc::new(n))), figcraft_doc::NodeId(text_id + mirrors + 1));
+
+    let mut json = Vec::new();
+    write_json(&doc, &mut json).unwrap();
+    // The layers have no page, so validation drops them afterwards; what matters is that it opens.
+    from_json(std::str::from_utf8(&json).unwrap()).expect("a saved document reopens");
+}

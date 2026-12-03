@@ -14,10 +14,10 @@ use serde::{Serialize, Serializer};
 use super::decode::materialized_budget;
 use super::fields::{est_node_bytes, est_vector_bytes, exact_kind_eq, exact_vector_network_eq, serialize_mirror_diff_fields, vector_fingerprint};
 
-/// Conservative lower bound on encoded bytes for a compact mirror record.
-const MIN_MIRROR_JSON_BYTES: usize = 36;
-/// Conservative lower bound on encoded bytes for a full node record.
-const MIN_FULL_JSON_BYTES: usize = 128;
+/// Proven lower bound on the encoded bytes of one `nodes` entry: the shortest mirror record,
+/// `"1":{"mirror":true,"id":1,"source":2}`, is 37 bytes; a full record (with `name`, `type`,
+/// `width` and `height`) is longer.
+const MIN_RECORD_JSON_BYTES: usize = 32;
 
 /// Serializable view of a [`Document`] that writes mirrored layers as deltas against their
 /// `source` and hoists repeated `VectorNetwork`s into `"vectors"`.
@@ -30,10 +30,15 @@ pub(crate) struct CompactDocument<'a> {
 
 impl<'a> CompactDocument<'a> {
     pub(crate) fn new(doc: &'a Document) -> Self {
-        let mut mirrors = find_acyclic_mirrors(doc);
-        let (mut vectors, mut vector_refs) = build_vector_table(doc, &mirrors);
-        enforce_reload_budget(doc, &mut mirrors, &mut vectors, &mut vector_refs);
-        Self { doc, mirrors, vectors, vector_refs }
+        let mirrors = find_acyclic_mirrors(doc);
+        let (vectors, vector_refs) = build_vector_table(doc, &mirrors);
+        let mut compact = Self { doc, mirrors, vectors, vector_refs };
+        if !compact.reloads_within_budget() {
+            compact.mirrors.clear();
+            compact.vectors.clear();
+            compact.vector_refs.clear();
+        }
+        compact
     }
 
     /// Whether this serialization emits any compact-only structures (mirrored deltas or hoisted
@@ -143,44 +148,59 @@ fn build_vector_table<'a>(doc: &'a Document, mirrors: &BTreeSet<NodeId>) -> (Vec
     (vectors, vector_refs)
 }
 
-/// Ensures an honest document never compacts below the decoder's amplification budget.
-///
-/// Mirrors the decoder's per-record pre-clone and post-patch charge so shrinking overrides
-/// (e.g. long source text overridden with a short string) are accounted identically to `decode.rs`.
-fn enforce_reload_budget(doc: &Document, mirrors: &mut BTreeSet<NodeId>, vectors: &mut Vec<&VectorNetwork>, vector_refs: &mut BTreeMap<NodeId, u32>) {
-    if mirrors.is_empty() && vectors.is_empty() {
-        return;
+impl CompactDocument<'_> {
+    /// Whether the decoder's amplification budget, which follows the input's byte length, admits
+    /// this compact encoding, so an honest save always reopens.
+    ///
+    /// Mirrors the decoder's per-record pre-clone and post-patch charge so shrinking overrides
+    /// (e.g. long source text overridden with a short string) are accounted identically to `decode.rs`.
+    fn reloads_within_budget(&self) -> bool {
+        let (doc, mirrors, vectors) = (self.doc, &self.mirrors, &self.vectors);
+        if mirrors.is_empty() && vectors.is_empty() {
+            return true;
+        }
+        let nodes_charge: usize = doc
+            .nodes()
+            .map(|node| {
+                let own = est_node_bytes(node);
+                if mirrors.contains(&node.id)
+                    && let Some(src) = node.source.and_then(|id| doc.node(id))
+                {
+                    let vref_extra = self
+                        .vector_refs
+                        .get(&node.id)
+                        .and_then(|&idx| usize::try_from(idx).ok())
+                        .and_then(|i| vectors.get(i))
+                        .map_or(0, |v| est_vector_bytes(v));
+                    let pre = est_node_bytes(src).saturating_add(vref_extra);
+                    pre.max(own)
+                } else {
+                    own
+                }
+            })
+            .fold(0usize, usize::saturating_add);
+        let vecs_charge: usize = vectors.iter().map(|v| est_vector_bytes(v)).fold(0usize, usize::saturating_add);
+        let total_materialized = nodes_charge.saturating_add(vecs_charge);
+        if total_materialized <= materialized_budget(doc.node_count().saturating_mul(MIN_RECORD_JSON_BYTES)) {
+            return true;
+        }
+        // The lower bound is not enough: measure the encoded bytes (a lower bound of the whole file).
+        let mut counter = ByteCounter(0);
+        serde_json::to_writer(&mut counter, &crate::FiniteValue(self)).is_ok() && total_materialized <= materialized_budget(counter.0)
     }
-    let nodes_charge: usize = doc
-        .nodes()
-        .map(|node| {
-            let own = est_node_bytes(node);
-            if mirrors.contains(&node.id)
-                && let Some(src) = node.source.and_then(|id| doc.node(id))
-            {
-                let vref_extra = vector_refs
-                    .get(&node.id)
-                    .and_then(|&idx| usize::try_from(idx).ok())
-                    .and_then(|i| vectors.get(i))
-                    .map_or(0, |v| est_vector_bytes(v));
-                let pre = est_node_bytes(src).saturating_add(vref_extra);
-                pre.max(own)
-            } else {
-                own
-            }
-        })
-        .fold(0usize, usize::saturating_add);
-    let vecs_charge: usize = vectors.iter().map(|v| est_vector_bytes(v)).fold(0usize, usize::saturating_add);
-    let total_materialized = nodes_charge.saturating_add(vecs_charge);
-    let est_compact = doc
-        .node_count()
-        .saturating_sub(mirrors.len())
-        .saturating_mul(MIN_FULL_JSON_BYTES)
-        .saturating_add(mirrors.len().saturating_mul(MIN_MIRROR_JSON_BYTES));
-    if total_materialized > materialized_budget(est_compact) {
-        mirrors.clear();
-        vectors.clear();
-        vector_refs.clear();
+}
+
+/// Counts the bytes written to it.
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
