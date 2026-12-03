@@ -66,6 +66,13 @@ fn handle_frame(g: &Gradient, w: f64, h: f64) -> Transform {
     Transform::from_row((t.0 - f.0) as f32, (t.1 - f.1) as f32, (k.0 - f.0) as f32, (k.1 - f.1) as f32, f.0 as f32, f.1 as f32)
 }
 
+/// The side a paint's unit box takes for a layer side `v`: a straight line's zero width (or
+/// height) stands in as a sliver, so the box stays invertible. Canvas handles use the same, so a
+/// handle shows where its stop paints (#2967).
+pub fn paint_side(v: f64) -> f64 {
+    v.max(1e-6)
+}
+
 /// What a paint needs beyond a shader: an owned pixmap backing an image/diamond pattern.
 pub enum Prepared {
     Shader(Shader<'static>),
@@ -121,7 +128,7 @@ pub fn prepare_at(paint: &Paint, w: f64, h: f64, scale: f64, doc: &Document, tim
             (c.a > 0.0).then(|| Prepared::Shader(Shader::SolidColor(ts_color(c))))
         }
         PaintKind::Gradient(g) => {
-            let frame = handle_frame(g, w.max(1e-6), h.max(1e-6));
+            let frame = handle_frame(g, paint_side(w), paint_side(h));
             let st = stops(g, op);
             let shader = match g.kind {
                 GradientKind::Linear => {

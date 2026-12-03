@@ -235,6 +235,7 @@ pub fn invoke(app: &mut FigApp, id: &str) {
             }
         }
         "edit.paste" => paste(app, None, None),
+        "edit.pasteReplace" => clipboard::paste_replace(app),
         "file.close" if app.session.ds().is_ok_and(|d| d.is_dirty() && d.branch_of.is_none()) => {
             crate::windows::ask_close_tab(app, app.session.active);
         }

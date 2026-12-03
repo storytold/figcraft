@@ -119,7 +119,7 @@ impl Session {
         }
         pen.points.push((p, Vec2::ZERO, Vec2::ZERO));
         pen.undone.clear();
-        self.tool.gesture = Gesture::PenDrag { anchor: p };
+        self.tool.gesture = Gesture::PenDrag { anchor: p, press: ev.p() };
         self.pen_update()
     }
 
