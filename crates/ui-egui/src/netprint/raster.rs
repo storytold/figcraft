@@ -15,9 +15,10 @@ use figcraft_engine::cmd::file::PrintSheet;
 
 use super::{ConvertContext, Document, DocumentConverter, DocumentFormat, Duplex, ErrorKind, OwnedDocument, PrintError, pwg};
 
-/// The most pixels all the sheets of one job may hold (3 bytes each in colour): a job larger than
-/// this at the chosen resolution is refused rather than exhausting memory.
-const MAX_PIXELS: u64 = 400_000_000;
+/// The most bytes of sheet pixels one job may hold (every sheet is kept until the PWG encoder takes
+/// them all; 1 byte a pixel in grey, 3 in colour): a job larger than this at the chosen resolution is
+/// refused rather than exhausting memory. 256 MiB is about ten colour or 30 grey A4 sheets at 300 dpi.
+const MAX_BYTES: u64 = 256 << 20;
 /// The most pixels a canvas side can have.
 const MAX_SIDE: u64 = 16_384;
 
@@ -62,8 +63,8 @@ impl DocumentConverter for FramesToRaster {
         if let Some(index) = self.sheets.iter().position(|s| side_px(s.sheet.0, top) > MAX_SIDE || side_px(s.sheet.1, top) > MAX_SIDE) {
             return Err(failed(format!("sheet {} is more than {MAX_SIDE} pixels on a side at {top} dpi: lower the resolution", index + 1)));
         }
-        let total: u64 = self.sheets.iter().map(|s| pixels(s.sheet, top)).sum();
-        if total > MAX_PIXELS {
+        let total: u64 = self.sheets.iter().map(|s| pixels(s.sheet, top) * bpp as u64).sum();
+        if total > MAX_BYTES {
             return Err(failed(format!("the sheets are too large to render at {top} dpi: lower the resolution")));
         }
         let mut pages = Vec::with_capacity(self.sheets.len());
@@ -158,9 +159,8 @@ fn resample(pixels: &[u8], bpp: usize, (sw, sh): (u32, u32), (tw, th): (u32, u32
 mod tests {
     #[test]
     fn a_sheet_with_a_side_past_the_canvas_limit_is_seen_before_it_is_cut() {
-        // A3 at 1200 dpi is 14 031 x 19 843 px: under the area limit, over the side limit.
+        // A3 at 1200 dpi is 14 031 x 19 843 px: over the side limit.
         assert!(super::side_px(1190.55, 1200) > super::MAX_SIDE);
-        assert!(super::pixels((841.89, 1190.55), 1200) < super::MAX_PIXELS);
         assert!(super::side_px(595.28, 600) < super::MAX_SIDE, "A4 at 600 dpi fits");
     }
 
@@ -238,5 +238,24 @@ mod tests {
         let ctx = ConvertContext::new(super::super::Resolution::square(1200), true);
         let e = converter.convert(Document::new(DocumentFormat::Pdf, b"%PDF"), DocumentFormat::PwgRaster, &ctx).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Failed);
+    }
+
+    #[test]
+    fn a_job_past_the_byte_budget_is_refused_before_any_sheet_is_rendered() {
+        let (d, f) = red_frame();
+        let a4 = PrintSheet {
+            frame: f,
+            bounds: figcraft_geom::Rect::new(0.0, 0.0, 200.0, 100.0),
+            sheet: (595.28, 841.89),
+            scale: 1.0,
+            offset: (0.0, 0.0),
+        };
+        // Eleven colour A4 sheets at 300 dpi are about 287 MB of pixels; each sheet fits on its own.
+        assert!(pixels(a4.sheet, 300) * 3 * 11 > MAX_BYTES);
+        let converter = FramesToRaster::new(Arc::new(d), vec![a4; 11]);
+        let ctx = ConvertContext::new(super::super::Resolution::square(300), true);
+        let e = converter.convert(Document::new(DocumentFormat::Pdf, b"%PDF"), DocumentFormat::PwgRaster, &ctx).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Failed);
+        assert!(e.message().contains("too large"), "{}", e.message());
     }
 }
