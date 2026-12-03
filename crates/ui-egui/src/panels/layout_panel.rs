@@ -297,7 +297,8 @@ fn add_slot(ui: &mut Ui, label: &str, tip: &str, width: f32) -> egui::Response {
 }
 
 /// Draw the 3×3 main/cross alignment grid, auto-gap modes, grid column/row gaps and the
-/// horizontal baseline checkbox.
+/// horizontal baseline checkbox. A click on a cell aligns there (an auto gap keeps its mode and
+/// takes the cell's cross alignment); a double-click switches between an auto gap and the cell.
 fn alignment(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], l: &AutoLayout) {
     let t = Tokens::get(ui.ctx());
     let grid_mode = l.mode == LayoutMode::Grid;
@@ -336,9 +337,14 @@ fn alignment(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], l: &AutoLayout) {
                 } else {
                     ui.painter().circle_filled(c, if resp.hovered() { 2.5 } else { 1.5 }, if resp.hovered() { ACCENT } else { t.text_tertiary });
                 }
-                if resp.clicked() {
-                    let m = ["min", "center", "max"][main_i];
-                    let cr = ["min", "center", "max"][cross_i];
+                let m = ["min", "center", "max"][main_i];
+                let cr = ["min", "center", "max"][cross_i];
+                if resp.double_clicked() && !grid_mode {
+                    // A double-click switches between an auto gap and this cell: an auto gap
+                    // packs the items at the cell, packed items spread out with space between.
+                    let main = if l.main_align.is_auto_gap() { json!(m) } else { json!("spaceBetween") };
+                    app.set_props(ids, json!({"mainAlign": main, "crossAlign": cr}));
+                } else if resp.clicked() {
                     // An auto gap keeps its mode: the cells pick the cross alignment.
                     let main = if l.main_align.is_auto_gap() && !grid_mode { json!(l.main_align) } else { json!(m) };
                     app.set_props(ids, json!({"mainAlign": main, "crossAlign": cr}));
