@@ -4,11 +4,13 @@ import http.server
 import io
 import json
 import pathlib
+import shutil
 import subprocess
 import threading
 import time
 from PIL import Image
 from selenium import webdriver
+from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.support.ui import WebDriverWait
 
 out = pathlib.Path("evidence").resolve()
@@ -22,7 +24,11 @@ for flag in ("--kiosk-printing", "--no-first-run", "--force-device-scale-factor=
 options.add_experimental_option("prefs", {"savefile.default_directory": str(out), "download.default_directory": str(out),
     "printing.print_preview_sticky_settings.appState": json.dumps({"version":2, "recentDestinations":[{"id":"Save as PDF","origin":"local"}],"selectedDestinationId":"Save as PDF"})})
 options.set_capability("goog:loggingPrefs", {"browser":"ALL"})
-with webdriver.Chrome(options=options) as driver:
+chrome = shutil.which("google-chrome")
+chromedriver = shutil.which("chromedriver")
+assert chrome and chromedriver, "the hosted image must provide a matching Chrome and chromedriver"
+options.binary_location = chrome
+with webdriver.Chrome(service=Service(chromedriver), options=options) as driver:
     driver.set_script_timeout(40)
     def call(method, params):
         result = driver.execute_async_script("""
