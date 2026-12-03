@@ -5,7 +5,7 @@
 //! reads equally thick.
 
 use figcraft_doc::{StrokeAlign, StrokeProps, VectorNetwork, WindingRule};
-use figcraft_geom::kurbo::{BezPath, Circle, ParamCurve as _, ParamCurveDeriv as _, Point, Shape as _, Vec2};
+use figcraft_geom::kurbo::{BezPath, Circle, ParamCurve as _, ParamCurveArclen as _, ParamCurveDeriv as _, Point, Shape as _, Vec2};
 
 /// Where a segment lies relative to the network's fill.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -114,7 +114,10 @@ pub(crate) fn outline(net: &VectorNetwork, props: &StrokeProps, align: StrokeAli
             })
             .collect(),
     };
-    if places.iter().all(|p| *p == Place::Edge) {
+    // Regions over one another (#2982): their outlines run through the fill where they overlap,
+    // wholly or in part, so the fill's own outline is the one aligned.
+    let merged = if net.regions.len() > 1 { merged_outline(net, &places, &fill, even_odd) } else { None };
+    if merged.is_none() && places.iter().all(|p| *p == Place::Edge) {
         return None;
     }
     let part = |keep: &dyn Fn(Place) -> bool| -> VectorNetwork {
@@ -134,11 +137,8 @@ pub(crate) fn outline(net: &VectorNetwork, props: &StrokeProps, align: StrokeAli
         crate::centred(&net.stroke_path(), styled.as_ref(), width, props)
     };
     let op = if align == StrokeAlign::Inside { linesweeper::BinaryOp::Intersection } else { linesweeper::BinaryOp::Difference };
-    // Regions over one another: their edges cross, so the outline is the fill's own, wherever they
-    // cross (the points' own caps and joins are not kept on it).
-    let outline = places.contains(&Place::Covered).then(|| crate::simplify_with_rule(&fill, even_odd).ok()).flatten();
-    let aligned = match &outline {
-        Some(o) => crate::centred(o, None, w * 2.0, props),
+    let aligned = match &merged {
+        Some(o) => centred(&with_joins_of(net, o), w * 2.0),
         None => centred(&part(&|p| matches!(p, Place::Edge | Place::Covered)), w * 2.0),
     };
     let edge = crate::clip(aligned, &fill, even_odd, op);
@@ -154,6 +154,43 @@ pub(crate) fn outline(net: &VectorNetwork, props: &StrokeProps, align: StrokeAli
         all
     }))
 }
+
+/// The outline of `fill` when the network's regions overlap: when a segment lies under another
+/// region's fill, or the outline is shorter than the segments placed on it (one of them runs
+/// under another region for part of its length). `None` when the regions don't overlap.
+fn merged_outline(net: &VectorNetwork, places: &[Place], fill: &BezPath, even_odd: bool) -> Option<BezPath> {
+    let outline = crate::simplify_with_rule(fill, even_odd).ok()?;
+    if places.contains(&Place::Covered) {
+        return Some(outline);
+    }
+    let edges: f64 = places.iter().zip(0..).filter(|(p, _)| **p == Place::Edge).filter_map(|(_, i)| net.cubic(i)).map(|c| c.arclen(LENGTH)).sum();
+    (outline.perimeter(LENGTH) < edges * (1.0 - SHORTER)).then_some(outline)
+}
+
+/// `outline` as a network whose points take the join of a point of `net` they lie on, so a corner
+/// that stays on the outline keeps its own join (where regions cross, the layer's).
+fn with_joins_of(net: &VectorNetwork, outline: &BezPath) -> VectorNetwork {
+    let mut out = VectorNetwork::from_path(outline);
+    for v in net.vertices.iter().filter(|v| v.join.is_some()) {
+        let p = v.point();
+        let near = p.x.abs().max(p.y.abs()).max(1.0) * NEAR;
+        for o in out.vertices.iter_mut().filter(|o| (o.point() - p).hypot() <= near) {
+            o.join = v.join;
+        }
+    }
+    out
+}
+
+/// How closely lengths are measured to tell whether regions overlap.
+const LENGTH: f64 = 1e-6;
+
+/// How much shorter than its segments the fill's outline is, as a share of them, when regions
+/// overlap (less is taken for the outline being worked out again).
+/// shortcut: an overlap shorter than this share of the outline is not seen; its buried stroke is as short.
+const SHORTER: f64 = 1e-6;
+
+/// How close, as a share of its coordinates, an outline point is to a network point it stands for.
+const NEAR: f64 = 1e-9;
 
 /// `others` (the stroke of the segments that are not the outline) for an inside stroke: without
 /// what shows past the outline where a line in the fill ends on it. Only that: a line may leave

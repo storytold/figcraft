@@ -263,3 +263,44 @@ fn a_wide_line_ending_on_the_outline_does_not_show_past_it() {
     assert!(!painted(&area, -10.0, 50.0), "past the outline");
     assert!(painted(&area, 20.0, 60.0), "the branch, 40 wide");
 }
+
+/// Rectangles `at` (x, y, width, height), each its own region, as flatten leaves them.
+fn regions(at: &[(f64, f64, f64, f64)]) -> VectorNetwork {
+    apart(rectangles(at))
+}
+
+/// `net` with each loop of its one region a region of its own.
+fn apart(mut net: VectorNetwork) -> VectorNetwork {
+    let loops = std::mem::take(&mut net.regions[0].loops);
+    net.regions = loops.into_iter().map(|lp| Region { loops: vec![lp], ..Default::default() }).collect();
+    net
+}
+
+#[test]
+fn regions_over_one_another_at_a_corner_stroke_their_shared_outline() {
+    // Each square's corner is under the other's: no edge has its middle there.
+    let net = regions(&[(0.0, 0.0, 100.0, 100.0), (90.0, 90.0, 100.0, 100.0)]);
+    let area = stroke(&net, StrokeAlign::Inside);
+    assert!(!painted(&area, 98.0, 97.0) && !painted(&area, 97.0, 98.0), "an edge under the other square is stroked");
+    assert!(painted(&area, 98.0, 50.0) && painted(&area, 50.0, 98.0), "the outline is stroked");
+}
+
+#[test]
+fn regions_apart_with_curves_stroke_each_outline_on_its_own() {
+    let mut path = figcraft_geom::kurbo::Circle::new((0.0, 0.0), 50.0).to_path(0.1);
+    path.extend(figcraft_geom::kurbo::Circle::new((200.0, 0.0), 50.0).to_path(0.1));
+    let net = apart(VectorNetwork::from_path(&path));
+    let props = StrokeProps { weight: 4.0, align: StrokeAlign::Inside, ..Default::default() };
+    assert!(crate::loose::outline(&net, &props, StrokeAlign::Inside).is_none());
+}
+
+#[test]
+fn regions_over_one_another_keep_a_corners_own_join() {
+    use figcraft_doc::StrokeJoin;
+    let mut net = regions(&[(0.0, 0.0, 100.0, 100.0), (0.0, 30.0, 100.0, 100.0)]);
+    net.vertices[0].join = Some(StrokeJoin::Round);
+    let props = StrokeProps { weight: 10.0, align: StrokeAlign::Outside, join: StrokeJoin::Miter, ..Default::default() };
+    let area = crate::stroke_outline_of(&net.stroke_path(), &props, true, Some(&net));
+    assert!(painted(&area, -5.0, -5.0) && !painted(&area, -8.0, -8.0), "the corner's round join");
+    assert!(painted(&area, 108.0, -8.0), "the layer's mitre at a corner without a join of its own");
+}
