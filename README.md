@@ -306,9 +306,7 @@ know what sharing does:
 - **It is not end-to-end encrypted.** The connection to the server is encrypted (TLS), but the
   server stores the file unencrypted and whoever runs the server can read it. Don't share
   confidential work through a server you don't trust; run your own
-  ([`docs/server.md`](docs/server.md), or on your own computer
-  [through a tunnel](docs/server.md#from-your-own-computer-through-a-tunnel)) or share on the
-  local network instead.
+  ([`docs/server.md`](docs/server.md)) or share on the local network instead.
 - **The code or link is the access.** There are no accounts: anyone who has an edit code or link
   can open and change the file, anyone with a view code or link can open it. Stop sharing revokes
   them and disconnects everyone else.
