@@ -218,6 +218,8 @@ codegen-units = 4
 # The browser build only (apps/figcraft-web/index.html: data-cargo-profile). Optimised for size:
 # packaging/web/package.sh fails a .wasm over 25 MiB (Cloudflare's per-file cap).
 # wasm32-unknown-unknown always aborts on panic, so panic = "abort" changes nothing there.
+# packaging/web/package.sh also builds it with -Zlocation-detail=none (no file:line in panic
+# messages), and index.html gives wasm-opt the extra size passes; both are worth about 1.2 MB (#2720).
 [profile.web-release]
 inherits = "release"
 # "z", not "s": 1.9 MB smaller (24.0 MiB -> 22.2 MiB after wasm-opt, 0.11.1), back under the gate.
