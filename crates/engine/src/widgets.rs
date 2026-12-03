@@ -297,7 +297,8 @@ pub fn next_timer(s: &Session) -> Option<f64> {
 
 /// Fire the active document's widget timers that are due: each calls its widget's plugin back
 /// (`widget.fireTimer`). Timers whose widget is gone, was drawn again by someone else or undone
-/// past are dropped; while the document is busy (a drag, text being typed) they wait; a document
+/// past are dropped; while the document is busy (a drag, text being typed, a version shown) they
+/// wait; a document
 /// you can't edit runs none. Returns what went wrong, to show.
 pub fn run_timers(s: &mut Session) -> Vec<String> {
     let now = Instant::now();
@@ -305,7 +306,7 @@ pub fn run_timers(s: &mut Session) -> Vec<String> {
     if !ds.widget_timers.iter().any(|t| t.due <= now) {
         return Vec::new();
     }
-    if s.active_read_only().is_some() || ds.preview.is_some() {
+    if s.active_read_only().is_some() {
         if let Ok(ds) = s.ds_mut() {
             ds.widget_timers.clear();
         }
@@ -313,7 +314,7 @@ pub fn run_timers(s: &mut Session) -> Vec<String> {
     }
     // The hover look steps aside for the callback and comes back where the pointer still is.
     let Ok(ds) = s.ds_mut() else { return Vec::new() };
-    if ds.interaction.is_some() || ds.text_edit.is_some() || ds.text_previewing() {
+    if ds.interaction.is_some() || ds.text_edit.is_some() || ds.text_previewing() || ds.preview.is_some() {
         ds.widget_timers.iter_mut().filter(|t| t.due <= now).for_each(|t| t.due = now + TIMER_RETRY);
         return Vec::new();
     }

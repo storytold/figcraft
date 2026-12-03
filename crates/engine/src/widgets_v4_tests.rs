@@ -376,6 +376,22 @@ fn a_timer_that_waits_for_a_drag_keeps_the_hover_look() {
 }
 
 #[test]
+fn a_timer_due_while_a_version_is_shown_fires_once_the_preview_ends() {
+    let mut s = session();
+    let (w, _) = insert(&mut s);
+    ex(&mut s, "file.saveVersion", json!({"name": "Before"}));
+    ex(&mut s, "widget.click", json!({"id": w, "target": "start"}));
+    ex(&mut s, "version.preview", json!({"index": 0}));
+    std::thread::sleep(std::time::Duration::from_millis(130));
+    assert!(run_timers(&mut s).is_empty());
+    assert!(next_timer(&s).is_some_and(|t| t > 0.1), "it waits for the preview to end");
+    ex(&mut s, "version.exitPreview", json!({}));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(run_timers(&mut s).is_empty());
+    assert_eq!(state(&mut s, w), json!({"n": 3}), "the timer fired once the file was back");
+}
+
+#[test]
 fn timers_are_bounded_and_need_api_4() {
     let ask = |ms: i64| {
         move |w: &mut W| {
