@@ -208,7 +208,7 @@ pub(crate) fn put(key: Key, root: Arc<Node>, layer: Arc<Layer>) {
 /// (a collaborative image entry, an import finishing), or hold other bytes under a key a document
 /// named before they arrived — both change what a fill draws without changing a node, so a kept
 /// layer has to see them.
-pub(crate) fn images_id(doc: &Document) -> u64 {
+pub fn images_id(doc: &Document) -> u64 {
     let mut h = DefaultHasher::new();
     for (key, data) in &doc.images {
         key.hash(&mut h);

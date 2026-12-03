@@ -223,14 +223,18 @@ pub fn plan(doc: &Document, page: NodeId) -> Result<Vec<Step>, Unsupported> {
 /// The key of a step's own pixels (`Step::Nodes`): its nodes and everything under them, the view
 /// and the zoom — plus the document's shape and text layout, as a shadow's key — so a drag re-draws
 /// only the steps it changed. The nodes' own placements are part of it: a step's pixels move with
-/// them (a layer's *texture* may not, see [`content_hash`]).
+/// them (a layer's *texture* may not, see [`content_hash`]). What the nodes draw from outside
+/// their subtrees is part of it too: the document's images and their pattern fills' sources.
 pub fn step_key(doc: &Document, view: &View, ids: &[NodeId]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut sources = std::collections::HashSet::new();
     for id in ids {
         if let Some(n) = doc.node(*id) {
             node_hash(doc, n, 0, true).hash(&mut h);
+            hash_pattern_sources(doc, n, 0, &mut sources, &mut h);
         }
     }
+    figcraft_render::images_id(doc).hash(&mut h);
     (doc.next_id(), doc.node_count()).hash(&mut h);
     figcraft_text::layout_generation().hash(&mut h);
     doc.color_profile.hash(&mut h);
@@ -239,6 +243,33 @@ pub fn step_key(doc: &Document, view: &View, ids: &[NodeId]) -> u64 {
     }
     (view.width, view.height).hash(&mut h);
     h.finish()
+}
+
+/// Hash the source of every pattern `n`'s subtree paints with (fills, strokes, a text run's own
+/// fills), and their sources in turn: an edit there changes the pixels without changing `n`.
+/// `seen` hashes each source once, so sources that pattern each other end.
+fn hash_pattern_sources(doc: &Document, n: &Node, depth: usize, seen: &mut std::collections::HashSet<NodeId>, h: &mut impl Hasher) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    let spans = if let NodeKind::Text(t) = &n.kind { t.spans() } else { Vec::new() };
+    let runs = spans.iter().filter_map(|(_, _, s)| s.fills.as_deref()).flatten();
+    for p in n.fills.iter().chain(&n.strokes).chain(runs) {
+        if let PaintKind::Pattern(pt) = &p.kind
+            && seen.insert(NodeId(pt.source))
+        {
+            pt.source.hash(h);
+            if let Some(src) = doc.node(NodeId(pt.source)) {
+                node_hash(doc, src, 0, true).hash(h);
+                hash_pattern_sources(doc, src, depth + 1, seen, h);
+            }
+        }
+    }
+    for c in &n.children {
+        if let Some(cn) = doc.node(*c) {
+            hash_pattern_sources(doc, cn, depth + 1, seen, h);
+        }
+    }
 }
 
 /// Whether a visible backdrop effect (glass, background blur) is nested somewhere under `n`.

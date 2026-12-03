@@ -620,6 +620,35 @@ fn recoloured(d: &Document, id: figcraft_doc::NodeId, hex: &str) -> Document {
 }
 
 #[test]
+fn a_kept_scene_sees_its_pattern_sources_and_the_documents_images() {
+    let mut d = Document::new("keys");
+    let p = d.first_page().unwrap();
+    let source = d.create(p, NodeKind::Rectangle, "source", 400.0, 0.0, 20.0, 20.0).unwrap();
+    let nested = d.create(p, NodeKind::Rectangle, "nested", 500.0, 0.0, 20.0, 20.0).unwrap();
+    d.get_mut(source).unwrap().fills = vec![Paint::pattern(nested.0)];
+    // Each fills the other with a pattern: the key still ends.
+    d.get_mut(nested).unwrap().fills = vec![Paint::pattern(source.0)];
+    let filled = d.create(p, NodeKind::Rectangle, "filled", 0.0, 0.0, 200.0, 100.0).unwrap();
+    d.get_mut(filled).unwrap().fills = vec![Paint::pattern(source.0)];
+    let view = View { origin: (0.0, 0.0), scale: 1.0, width: 300, height: 200 };
+    let key = |d: &Document| (scene::step_key(d, &view, &[filled]), scene::node_scene_key(d, &view, filled));
+    let before = key(&d);
+    assert!(before.1.is_some(), "a pattern fill alone keeps its scene");
+    assert_eq!(key(&d.clone()), before, "an unchanged document keeps its keys");
+    // An edit to the source, or to the source's own pattern source, outside the filled layer.
+    assert_ne!(key(&recoloured(&d, source, "102030")), before, "the pattern's source changed");
+    assert_ne!(key(&recoloured(&d, nested, "102030")), before, "the source's own source changed");
+    // An image arriving in the store, then other bytes under the same key.
+    let mut arrived = d.clone();
+    let image = figcraft_doc::ImageData { bytes: Arc::new(vec![1, 2, 3]), width: 1, height: 1 };
+    arrived.images.insert("hash".into(), image.clone());
+    assert_ne!(key(&arrived), before, "an image arrived");
+    let mut replaced = arrived.clone();
+    replaced.images.insert("hash".into(), figcraft_doc::ImageData { bytes: Arc::new(vec![4, 5, 6]), ..image });
+    assert_ne!(key(&replaced), key(&arrived), "other bytes under the same key");
+}
+
+#[test]
 fn the_gpu_keeps_an_unchanged_step_between_frames() {
     let Some((device, queue)) = device() else {
         eprintln!("no GPU adapter: skipping");

@@ -30,6 +30,7 @@ pub use draw::{
 };
 pub use export_depth::{ExportDepthError, MAX_EXPORT_DEPTH, check_export_depth};
 pub use fx::{Accelerator, GlassPaint, set_accelerator};
+pub use layers::images_id;
 pub use retained::{Begun, Retained, Steps, Work};
 pub use tiny_skia::{FillRule, Pixmap};
 
