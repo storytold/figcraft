@@ -2,7 +2,7 @@
 
 use figcraft_engine::Session;
 use figcraft_engine::cmd::file::FileSnapshot;
-use figcraft_ui_egui::{ContentsFuture, Delivery, FigApp, Services};
+use figcraft_ui_egui::{ContentsFuture, Delivery, FigApp, Services, TextFuture};
 use wasm_bindgen::JsCast as _;
 
 const CANVAS_ID: &str = "figcraft_canvas";
@@ -321,8 +321,8 @@ impl eframe::App for WebShell {
 /// Browser services. Files are opened and imported through the browser's file picker, which hands
 /// over their contents (pickers that need a path return nothing, the trait's defaults); files are
 /// saved as downloads, or handed to the host page in host mode. Copies go to the system clipboard
-/// through egui's output; pastes arrive as paste events with their text or image (a page can't
-/// read the clipboard when it likes).
+/// through egui's output; pastes arrive as paste events with their text or image. A command with no
+/// paste event (Paste to replace) asks the browser for the text, which may ask the user first.
 struct WebServices {
     /// `prefers-reduced-motion: reduce` (it follows the setting while the page is open).
     reduce_motion: Option<web_sys::MediaQueryList>,
@@ -385,6 +385,14 @@ impl Services for WebServices {
     }
     fn clipboard_get_png(&mut self) -> Option<Vec<u8>> {
         crate::pasted::take_png()
+    }
+    /// A page served over plain HTTP, or an older browser, can't read the clipboard, and a read the
+    /// browser (or the user) refuses fails: both are failed reads, never an empty clipboard.
+    fn clipboard_read_text(&mut self) -> TextFuture {
+        let clipboard = web_sys::window().map(|w| w.navigator().clipboard()).filter(|c| js_sys::Reflect::has(c, &"readText".into()).unwrap_or(false));
+        let Some(clipboard) = clipboard else { return Box::pin(std::future::ready(Err(()))) };
+        let read = clipboard.read_text();
+        Box::pin(async move { wasm_bindgen_futures::JsFuture::from(read).await.map(|t| t.as_string()).map_err(|_| ()) })
     }
     fn open_url(&mut self, url: &str) {
         let Some(window) = web_sys::window() else { return };

@@ -124,11 +124,46 @@ fn our_copy(app: &FigApp, text: &str) -> bool {
 }
 
 /// Paste to replace: SVG another app put on the system clipboard replaces the selection (#2967);
-/// otherwise our copied layers do. The control channel never reads the system clipboard.
+/// otherwise our copied layers do. The control channel never reads the system clipboard. No paste
+/// event brings the text, so it's read without holding up the window ([`Services::clipboard_read_text`])
+/// and the replace runs once it's there, in the file it was asked in, on the layers selected when
+/// it was asked. A read that fails replaces nothing: our copy may be older than what the user
+/// meant to paste.
+///
+/// [`Services::clipboard_read_text`]: crate::Services::clipboard_read_text
 pub fn paste_replace(app: &mut FigApp) {
-    let svg = if app.control_synthetic { None } else { app.services.clipboard_get_text() }
-        .filter(|t| !our_copy(app, t) && figcraft_engine::looks_like_svg(t));
-    app.run("edit.pasteReplace", svg.map_or(json!({}), |svg| json!({"svg": svg})));
+    if app.control_synthetic {
+        app.run("edit.pasteReplace", json!({}));
+        return;
+    }
+    use crate::services::Picked;
+    let ids = app.session.selection().to_vec();
+    app.start_pick(
+        |services| -> crate::services::PickFuture {
+            let read = services.clipboard_read_text();
+            // Always picked: a clipboard with no text still replaces with our copied layers.
+            Box::pin(async move {
+                Some(read.await.map_or_else(
+                    |()| Picked::Unreadable(crate::i18n::tr("Couldn't read the clipboard, so nothing was replaced.").to_string()),
+                    |text| Picked::Contents(String::new(), text.unwrap_or_default().into_bytes()),
+                ))
+            })
+        },
+        true,
+        move |app, picked| {
+            let text = match picked {
+                Picked::Contents(_, text) => text,
+                Picked::Unreadable(why) => return app.toast(why),
+                Picked::Path(_) => return,
+            };
+            let svg = String::from_utf8(text).ok().filter(|t| !our_copy(app, t) && figcraft_engine::looks_like_svg(t));
+            let mut params = json!({"ids": ids});
+            if let Some(svg) = svg {
+                params["svg"] = json!(svg);
+            }
+            app.run("edit.pasteReplace", params);
+        },
+    );
 }
 
 /// The marker FigCraft puts on the system clipboard for copied layers with no text/SVG mirror.
