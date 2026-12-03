@@ -54,10 +54,11 @@ fn style(s: &mut Session, p: &Value, f: impl Fn(&mut TextStyle)) -> Result<Value
 /// layer's modes. Text that isn't one is left as it was and listed in `skipped`.
 fn calculate(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "text.calculate";
-    textedit::end(s)?;
     let ids = req_targets(CMD, s, p)?;
-    let doc = s.doc_mut()?;
-    let ids: Vec<NodeId> = ids.into_iter().flat_map(|i| doc.subtree(i)).collect();
+    let doc = s.doc()?;
+    // A selected frame and a layer inside it reach that layer once.
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<NodeId> = ids.into_iter().flat_map(|i| doc.subtree(i)).filter(|i| seen.insert(*i)).collect();
     let mut results = Vec::new();
     let mut skipped = Vec::new();
     for i in ids {
@@ -74,6 +75,9 @@ fn calculate(s: &mut Session, p: &Value) -> Result<Value> {
         let why = skipped.first().and_then(|s| s["reason"].as_str()).unwrap_or("nothing selected is text");
         return Err(crate::EngineError::Disabled(CMD.into(), format!("no selected text is math ({why})")));
     }
+    // Refused above without ending text editing; typing is already in the document.
+    textedit::end(s)?;
+    let doc = s.doc_mut()?;
     let before = super::styles::bound_before(doc, &results.iter().map(|r| r.0).collect::<Vec<_>>());
     for (i, v) in &results {
         let mut m = Map::new();

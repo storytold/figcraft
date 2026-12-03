@@ -2295,6 +2295,7 @@ name = "English"
 "{n} replies" = { one = "{n} reply", other = "{n} replies" }
 "{n} rows" = { one = "{n} row", other = "{n} rows" }
 "{n} styles" = { one = "{n} style", other = "{n} styles" }
+"{n} text layers aren't math and stayed as they were" = { one = "{n} text layer isn't math and stayed as it was", other = "{n} text layers aren't math and stayed as they were" }
 "{n} text layers" = { one = "{n} text layer", other = "{n} text layers" }
 "{n} variables" = { one = "{n} variable", other = "{n} variables" }
 "{n} votes" = { one = "{n} vote", other = "{n} votes" }

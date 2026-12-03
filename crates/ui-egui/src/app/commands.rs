@@ -52,7 +52,7 @@ impl FigApp {
     fn note_skipped(&mut self, id: &str, result: &Value) {
         let n = result.get("skipped").and_then(Value::as_array).map_or(0, Vec::len);
         if id == "text.calculate" && n > 0 {
-            self.toast(crate::i18n::trf("{n} text layers aren't math and stayed as they were", &[("n", &n)]));
+            self.toast(crate::i18n::trn("{n} text layers aren't math and stayed as they were", n, &[]));
         }
     }
 

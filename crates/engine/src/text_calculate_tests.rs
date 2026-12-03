@@ -53,8 +53,9 @@ fn variables_read_in_the_layers_mode() {
     ex(&mut s, "variable.setMode", json!({"ids": [frame], "collection": "Spacing", "mode": "Roomy"}));
     let outside = text(&mut s, "gap * 2", None);
     let inside = text(&mut s, "gap * 2", Some(frame));
-    // Selecting the frame reaches the text inside it.
-    ex(&mut s, "text.calculate", json!({"ids": [outside, frame]}));
+    // Selecting the frame reaches the text inside it, once even when it is selected too.
+    let r = ex(&mut s, "text.calculate", json!({"ids": [outside, frame, inside]}));
+    assert_eq!(r["calculated"].as_array().map(Vec::len), Some(2), "{r}");
     assert_eq!(chars(&s, outside), "16");
     assert_eq!(chars(&s, inside), "40");
 }
