@@ -242,11 +242,40 @@ fn current_variant_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, variant: &N
     let pairs = variant_props(&variant.name);
     let options = variant_options(doc, set);
     let order: Vec<String> = options.iter().map(|(k, _)| k.clone()).collect();
-    for (k, vals) in &options {
+    // A variant just added beside another types its first value in a field (Enter or a click
+    // elsewhere renames it, Escape keeps the name it was given).
+    let editing = app.ui.variant_value_edit.filter(|(id, _)| *id == variant.id).map(|(_, focused)| focused);
+    for (i, (k, vals)) in options.iter().enumerate() {
         let cur = pairs.get(k).cloned().unwrap_or_default();
         row(ui, 32.0, |ui| {
             prop_label(ui, k, Icon::ComponentSet);
             let w = ui.available_width().max(60.0);
+            if i == 0
+                && let Some(focused) = editing
+            {
+                let id = Id::unique(("variant_value_edit", variant.id));
+                let mut text = ui.data(|d| d.get_temp::<String>(id.with("text"))).unwrap_or_else(|| cur.clone());
+                let resp = ui
+                    .add(egui::TextEdit::singleline(&mut text).id(id).desired_width(w).font(crate::theme::regular(11.0)))
+                    .on_hover_text(tr("This variant's value"));
+                if !focused {
+                    resp.request_focus();
+                    app.ui.variant_value_edit = Some((variant.id, true));
+                }
+                widgets::select_all_on_focus(ui, &resp, &text);
+                ui.data_mut(|d| d.insert_temp(id.with("text"), text.clone()));
+                if resp.lost_focus() {
+                    let value = text.trim();
+                    if !ui.input(|inp| inp.key_pressed(egui::Key::Escape)) && !value.is_empty() && !value.contains([',', '=']) && value != cur {
+                        let mut pairs = pairs.clone();
+                        pairs.insert(k.clone(), value.to_string());
+                        app.run("node.set", json!({"ids": [variant.id], "props": {"name": variant_name(&pairs, &order)}}));
+                    }
+                    app.ui.variant_value_edit = None;
+                    ui.data_mut(|d| d.remove::<String>(id.with("text")));
+                }
+                return;
+            }
             let resp = widgets::dropdown(ui, &cur, w, None).on_hover_text(tr("This variant's value"));
             menu_popup(&resp).show(|ui| {
                 for v in vals {
