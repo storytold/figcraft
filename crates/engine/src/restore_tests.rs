@@ -365,3 +365,58 @@ fn online_files_are_joined_again_and_take_their_place_when_they_arrive() {
     assert_eq!(s.docs.len(), 3);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn online_files_after_the_same_tab_keep_their_order_whichever_arrives_first() {
+    let (dir, paths) = files("online-order", &["A"]);
+    let online = |file: &str| SavedTab { server: Some(SERVER.into()), file: Some(file.into()), ..SavedTab::default() };
+    let saved = SavedSession { windows: vec![window(vec![tab(&paths[0]), online("f1"), online("f2"), online("f3")], 0)] };
+    let mut s = run_with(saved);
+    s.prefs.online_files = serde_json::from_value::<Prefs>(json!({"online_files": [record("f1"), record("f2"), record("f3")]})).unwrap().online_files;
+    let script = Arc::new(Mutex::new(Script::default()));
+    s.live.install(Box::new(Link(script.clone())));
+    s.execute("session.restore", &json!({})).unwrap();
+    let joined = script.lock().unwrap().joined.clone();
+    let file_of =
+        |s: &Session| s.docs.iter().map(|d| s.saved_tab(d).and_then(|t| t.file.or(t.path.map(|_| "A".into()))).unwrap()).collect::<Vec<_>>();
+    // The second and third arrive together, then the first.
+    arrive(&script, joined[1].0, "f2");
+    arrive(&script, joined[2].0, "f3");
+    s.live_poll();
+    assert_eq!(s.restore_arrivals().len(), 2);
+    assert_eq!(file_of(&s), ["A", "f2", "f3"]);
+    arrive(&script, joined[0].0, "f1");
+    s.live_poll();
+    assert_eq!(s.restore_arrivals().len(), 1);
+    assert_eq!(file_of(&s), ["A", "f1", "f2", "f3"], "the saved order");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_branch_tab_comes_back_after_a_restart() {
+    let (dir, paths) = files("branch", &["A"]);
+    let mut s = Session::empty();
+    s.execute("file.open", &json!({"path": paths[0]})).unwrap();
+    let id = s.execute("branch.create", &json!({"name": "Try"})).unwrap()["id"].as_str().unwrap().to_string();
+    s.execute("page.select", &json!({"index": 1})).unwrap();
+    s.execute("doc.switch", &json!({"index": 0})).unwrap();
+    s.execute("file.save", &json!({})).unwrap();
+    let tabs: Vec<SavedTab> = s.docs.iter().filter_map(|d| s.saved_tab(d)).collect();
+    assert_eq!(tabs.len(), 2, "the branch tab is kept");
+    assert_eq!((tabs[1].path.as_deref(), tabs[1].branch.as_deref(), tabs[1].page), (Some(paths[0].as_str()), Some(id.as_str()), 1));
+
+    // The next run: the file and its branch, in their tabs, the branch in front on its page.
+    let mut s = run_with(SavedSession { windows: vec![window(tabs, 1)] });
+    let r = s.execute("session.restore", &json!({})).unwrap();
+    assert_eq!(r, json!({"windows": 1, "opened": 2, "joining": 0, "missing": []}));
+    let main = s.docs[0].uid;
+    assert_eq!(s.docs.iter().map(|d| d.branch_of.clone()).collect::<Vec<_>>(), [None, Some((main, id.clone()))]);
+    let front = s.ds().unwrap();
+    assert_eq!((front.branch_of.is_some(), front.doc.pages.iter().position(|p| *p == front.page)), (true, Some(1)));
+
+    // A branch that is gone is a missing tab, not a crash.
+    let gone = json!({"windows": [{"tabs": [{"path": paths[0], "branch": "nope"}]}]});
+    let r = Session::empty().execute("session.restore", &json!({"session": gone})).unwrap();
+    assert_eq!(r["missing"], json!(["A.figcraft"]));
+    let _ = std::fs::remove_dir_all(dir);
+}

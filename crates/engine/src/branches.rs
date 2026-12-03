@@ -257,7 +257,7 @@ pub const CREATED: &str = "Branch created";
 pub const UPDATED: &str = "Updated from main";
 
 /// Open branch `id` of the file in the tab with uid `main` in a tab, or switch to its tab.
-fn open_tab(s: &mut Session, main: u64, id: &str) -> Result<usize> {
+pub(crate) fn open_tab(s: &mut Session, main: u64, id: &str) -> Result<usize> {
     if let Some(i) = tab_of(s, main, id) {
         s.active = i;
         return Ok(i);

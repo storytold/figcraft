@@ -3,7 +3,8 @@
 //! The interface keeps a [`SavedSession`] with the preferences ([`Prefs::session`](crate::Prefs)),
 //! written whenever it changes: each window's place on screen and panels, its tabs in order and
 //! the one in front. A tab is a saved file (its path) or one of your online files (its server and
-//! id, never a token: it is joined again through the record, `collab.openFile`). Documents that
+//! id, never a token: it is joined again through the record, `collab.openFile`), or a branch of a
+//! saved file (the file's path and the branch's id). Documents that
 //! were never saved aren't in it: unsaved work is the recovery copies' job.
 //!
 //! `session.restore` opens the tabs again and asks the interface to put them in their windows.
@@ -51,11 +52,14 @@ pub struct SavedWindow {
     pub panel_widths: Option<[f32; 2]>,
 }
 
-/// A tab: a saved file, or one of your online files.
+/// A tab: a saved file, one of your online files, or a branch of a saved file.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct SavedTab {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// The branch of the file at `path` the tab shows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     /// An online file's server (`wss://host/`, never with a key) and id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
@@ -88,25 +92,31 @@ fn text(v: Option<&Value>, max: usize) -> Option<String> {
     v?.as_str().filter(|s| !s.is_empty() && s.len() <= max && !s.contains(char::is_control)).map(str::to_string)
 }
 
+/// An id: letters, digits, `-` and `_`, at most 64 of them.
+fn id(v: Option<&Value>) -> Option<String> {
+    text(v, 64).filter(|f| f.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+}
+
 impl SavedTab {
     fn read(v: &Value) -> Option<Self> {
         let path = text(v.get("path"), 4096);
         let server = text(v.get("server"), 512).filter(|s| s.starts_with("ws://") || s.starts_with("wss://"));
-        let file = text(v.get("file"), 64).filter(|f| f.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
-        let (server, file) = server.zip(file).unzip();
+        let (server, file) = server.zip(id(v.get("file"))).unzip();
+        // Branches are of saved files only (a live session's file has none).
+        let branch = id(v.get("branch")).filter(|_| path.is_some());
         if path.is_none() && file.is_none() {
             return None;
         }
         let page = v.get("page").and_then(Value::as_u64).map_or(0, |p| p.min(100_000) as usize);
         let far = |n: f64| n.clamp(-1e9, 1e9);
         let view = numbers::<3>(v.get("view")).map(|[x, y, z]| [far(x), far(y), z.clamp(ViewState::MIN_ZOOM, ViewState::MAX_ZOOM)]);
-        Some(Self { path, server, file, page, view })
+        Some(Self { path, branch, server, file, page, view })
     }
 
-    /// The same file as `other`.
+    /// The same file (and branch) as `other`.
     fn is(&self, other: &SavedTab) -> bool {
         match (&self.path, &other.path) {
-            (Some(a), Some(b)) => a == b,
+            (Some(a), Some(b)) => a == b && self.branch == other.branch,
             (None, None) => self.file == other.file && self.server == other.server,
             _ => false,
         }
@@ -239,18 +249,21 @@ fn show(ds: &mut DocState, tab: &SavedTab) {
 
 impl Session {
     /// Open document `d` as a tab of a saved session (`None`: one that was never saved, or a
-    /// branch's tab, which opens from its file).
+    /// branch of one).
     pub fn saved_tab(&self, d: &DocState) -> Option<SavedTab> {
-        if d.branch_of.is_some() {
-            return None;
+        let page = d.doc.pages.iter().position(|p| *p == d.page).unwrap_or(0);
+        let view = Some([d.view.cx, d.view.cy, d.view.zoom]);
+        if let Some((main, branch)) = &d.branch_of {
+            // A branch tab opens again from its file.
+            let path = self.docs.iter().find(|m| m.uid == *main)?.path.clone()?;
+            return Some(SavedTab { path: Some(path), branch: Some(branch.clone()), page, view, ..SavedTab::default() });
         }
         let online = || self.online_of(d.uid).map(|(server, file, _)| (server, file));
         let (server, file) = if d.path.is_some() { (None, None) } else { online().unzip() };
         if d.path.is_none() && file.is_none() {
             return None;
         }
-        let page = d.doc.pages.iter().position(|p| *p == d.page).unwrap_or(0);
-        Some(SavedTab { path: d.path.clone(), server, file, page, view: Some([d.view.cx, d.view.cy, d.view.zoom]) })
+        Some(SavedTab { path: d.path.clone(), branch: None, server, file, page, view })
     }
 
     /// Move open document `uid` to just after document `after` (`None`: before every other).
@@ -271,7 +284,9 @@ impl Session {
     /// with a message. The interface puts them in their windows.
     pub fn restore_arrivals(&mut self) -> Vec<Arrival> {
         let mut out = Vec::new();
-        for p in std::mem::take(&mut self.restore.pending) {
+        // In saved order: the ones still to look at follow `p` in its window.
+        let mut rest = std::collections::VecDeque::from(std::mem::take(&mut self.restore.pending));
+        while let Some(p) = rest.pop_front() {
             let live = self.live.get(p.session).map(|l| (l.doc_uid, l.status.clone()));
             match live {
                 Some((Some(uid), _)) if self.docs.iter().any(|d| d.uid == uid) => {
@@ -279,8 +294,9 @@ impl Session {
                     if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) {
                         show(ds, &p.tab);
                     }
-                    // The tabs that follow it there come after it.
-                    for later in self.restore.pending.iter_mut().filter(|l| l.window == p.window && l.after == p.after) {
+                    // The tabs that follow it there come after it (those before it, still on their
+                    // way, keep their place ahead of it).
+                    for later in rest.iter_mut().filter(|l| l.window == p.window && l.after == p.after) {
                         later.after = Some(uid);
                     }
                     out.push(Arrival { uid, window: p.window, front: p.front });
@@ -307,8 +323,14 @@ fn open(s: &mut Session, tab: &SavedTab) -> Opened {
     let uid_at =
         |s: &Session, r: &Value| r.get("index").or(r.get("document")).and_then(Value::as_u64).and_then(|i| s.docs.get(i as usize)).map(|d| d.uid);
     if let Some(path) = &tab.path {
-        return match crate::cmd::file::open(s, &json!({"path": path})) {
-            Ok(r) => uid_at(s, &r).map_or(Opened::Missing, Opened::Doc),
+        let opened = crate::cmd::file::open(s, &json!({"path": path})).and_then(|r| {
+            let Some(main) = uid_at(s, &r) else { return Ok(None) };
+            let Some(branch) = &tab.branch else { return Ok(Some(main)) };
+            let i = crate::branches::open_tab(s, main, branch)?;
+            Ok(s.docs.get(i).map(|d| d.uid))
+        });
+        return match opened {
+            Ok(uid) => uid.map_or(Opened::Missing, Opened::Doc),
             Err(e) => {
                 log::info!("session restore: {e}");
                 Opened::Missing
@@ -333,7 +355,7 @@ fn restore(s: &mut Session, p: &Value) -> Result<Value> {
     let saved = match p.get("session") {
         None | Some(Value::Null) => s.restore.last.take().unwrap_or_else(|| s.prefs.session.clone()),
         Some(v) if v.is_object() => SavedSession::read(v),
-        Some(_) => return Err(bad(CMD, "`session` must be a saved session: {windows: [{tabs: [{path} | {server, file}]}]}")),
+        Some(_) => return Err(bad(CMD, "`session` must be a saved session: {windows: [{tabs: [{path, branch?} | {server, file}]}]}")),
     };
     let was_open: Vec<u64> = s.docs.iter().map(|d| d.uid).collect();
     let (mut windows, mut missing, mut joining, mut opened) = (Vec::new(), Vec::new(), 0, 0);
@@ -386,7 +408,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "session.restore",
             "Restore last session",
-            "{session? (a saved session, as the control channel's `ui.inspect` gives it under `session.saved`: {windows: [{tabs: [{path} | {server, file}, page?, view?: [cx, cy, zoom]], front?, rect?: [x, y, width, height], maximized?, fullscreen?}]}; default: the one kept with the preferences, or the last run's when this run started without it)} → {windows, opened (tabs opened now), joining (your online files on their way from their servers), missing: [names of files that are gone]}: opens the saved windows' tabs again in order, with their page and view (a file that is open already is used as it is), and the app puts them in their windows where they were (a window that would be off every screen moves onto one). Headless (CLI, MCP): the tabs only",
+            "{session? (a saved session, as the control channel's `ui.inspect` gives it under `session.saved`: {windows: [{tabs: [{path, branch?} | {server, file}, page?, view?: [cx, cy, zoom]], front?, rect?: [x, y, width, height], maximized?, fullscreen?}]}; default: the one kept with the preferences, or the last run's when this run started without it)} → {windows, opened (tabs opened now), joining (your online files on their way from their servers), missing: [names of files that are gone]}: opens the saved windows' tabs again in order, with their page and view (a file that is open already is used as it is), and the app puts them in their windows where they were (a window that would be off every screen moves onto one). Headless (CLI, MCP): the tabs only",
             false,
             restore
         ),

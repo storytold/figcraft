@@ -926,7 +926,7 @@ Headless (one session, no windows) and in the browser the two commands do nothin
 **Session restore.** The desktop app opens the windows and tabs it was left with at the next
 start. `run_command` with `session.restore {session?}` does it on demand: without `session` it
 restores the last run's session when this run started without it (else the one kept with the
-preferences); with one, `{windows: [{tabs: [{path} | {server, file}, page?, view?: [cx, cy,
+preferences); with one, `{windows: [{tabs: [{path, branch?} | {server, file}, page?, view?: [cx, cy,
 zoom]], front?, rect?, maximized?, fullscreen?}]}`, it opens those tabs in that order with their
 page and view. It returns `{windows, opened, joining (your online files on their way from their
 servers), missing (the names of files that are gone)}`; a file that is open already is used as it
