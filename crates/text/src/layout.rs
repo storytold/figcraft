@@ -2,7 +2,6 @@
 //! alignment and decorations.
 
 use std::collections::HashMap;
-use std::ops::Range;
 use std::sync::Arc;
 
 use figcraft_doc::{
@@ -562,20 +561,21 @@ fn shape_text(text: &TextData) -> ShapedText {
         let size = sanitize_size(style.font_size);
         let spacing = style.letter_spacing.resolve(size);
         let span_fallbacks = style_fallbacks.get(st_idx).unwrap_or(&fallbacks).as_slice();
-        // CJK runs whose ideographs come from one fallback moved to the front (#1223).
-        let cjk_runs: Vec<(Range<usize>, Vec<Arc<Face>>)> =
-            ideograph_runs(chars.get(*start..*end).unwrap_or(&[]), primary, span_fallbacks, |f, c| f.has_char(c))
-                .into_iter()
-                .map(|(r, i)| {
-                    let mut order = span_fallbacks.to_vec();
-                    order.get_mut(..=i).into_iter().for_each(|s| s.rotate_right(1));
-                    (r.start + start..r.end + start, order)
-                })
-                .collect();
+        // Each char's fallback order: a CJK run's ideographs come from one fallback, moved to the
+        // front (#1223). One order per moved fallback, looked up by char, so lookups stay constant.
+        let first_face = ideograph_faces(chars.get(*start..*end).unwrap_or(&[]), primary, span_fallbacks, |f, c| f.has_char(c));
+        let mut orders: HashMap<usize, Vec<Arc<Face>>> = HashMap::new();
+        for &i in first_face.iter().flatten() {
+            orders.entry(i).or_insert_with(|| {
+                let mut order = span_fallbacks.to_vec();
+                order.get_mut(..=i).into_iter().for_each(|s| s.rotate_right(1));
+                order
+            });
+        }
         // The face for the grapheme cluster starting at `i` (clipped to the span).
         let face_at = |i: usize| {
             let to = (i + 1..*end).find(|&j| cluster_start.get(j).copied().unwrap_or(true)).unwrap_or(*end);
-            let order = cjk_runs.iter().find(|(r, _)| r.contains(&i)).map_or(span_fallbacks, |(_, o)| o.as_slice());
+            let order = first_face.get(i - start).copied().flatten().and_then(|k| orders.get(&k)).map_or(span_fallbacks, Vec::as_slice);
             cluster_face(chars.get(i..to).unwrap_or(&[]), primary, &emoji, order)
         };
         // Segment by face.
@@ -661,23 +661,17 @@ pub(crate) fn pick_cluster_face<'a, F>(
     fallbacks.iter().find(|f| covers(f)).or_else(own).unwrap_or(primary)
 }
 
-/// The runs of CJK text in `chars` (ideographs, kana, hangul and CJK punctuation, ended by any
-/// other char) whose ideographs take another fallback than the first, with that fallback's index
-/// ([`ideograph_face`]). Each run decides alone, so a Japanese sentence and a Chinese label in one
-/// style each keep their own design.
-pub(crate) fn ideograph_runs<F>(chars: &[char], primary: &F, fallbacks: &[F], has: impl Fn(&F, char) -> bool) -> Vec<(Range<usize>, usize)> {
-    let mut runs = Vec::new();
-    let mut at = 0;
+/// For each of `chars`, the fallback its run of CJK text (ideographs, kana, hangul and CJK
+/// punctuation, ended by any other char) takes its ideographs from when that isn't the first
+/// ([`ideograph_face`]), else `None`. Each run decides alone, so a Japanese sentence and a Chinese
+/// label in one style each keep their own design.
+pub(crate) fn ideograph_faces<F>(chars: &[char], primary: &F, fallbacks: &[F], has: impl Fn(&F, char) -> bool) -> Vec<Option<usize>> {
+    let mut faces = Vec::with_capacity(chars.len());
     for run in chars.chunk_by(|&a, &b| is_cjk(a) == is_cjk(b)) {
-        if run.first().is_some_and(|&c| is_cjk(c))
-            && let Some(i) = ideograph_face(run, primary, fallbacks, &has)
-            && i > 0
-        {
-            runs.push((at..at + run.len(), i));
-        }
-        at += run.len();
+        let face = run.first().is_some_and(|&c| is_cjk(c)).then(|| ideograph_face(run, primary, fallbacks, &has)).flatten().filter(|&i| i > 0);
+        faces.extend(std::iter::repeat_n(face, run.len()));
     }
-    runs
+    faces
 }
 
 /// Of `fallbacks`, the one to try first for a run of CJK `chars`: the face with the most of the

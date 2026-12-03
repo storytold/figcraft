@@ -2,7 +2,7 @@
 //! face, not each from the first fallback that has it. Checked with stand-in faces, so it runs on
 //! any machine whatever fonts it has.
 
-use crate::layout::ideograph_face;
+use crate::layout::{ideograph_face, ideograph_faces};
 
 fn has(f: &&str, c: char) -> bool {
     f.contains(c)
@@ -49,11 +49,21 @@ fn japanese_text_keeps_the_fallback_order_despite_a_chinese_only_character() {
 
 #[test]
 fn each_run_of_cjk_text_in_a_span_takes_its_own_fallback() {
-    use crate::layout::ideograph_runs;
     let fallbacks = ["日本語設定", "日本語设定置组"];
     // A Japanese sentence keeps the order; the Chinese label after it, in the same style, doesn't.
-    let text = chars("日本語の设定\n设置 1");
-    assert_eq!(ideograph_runs(&text, &"", &fallbacks, has), vec![(7..9, 1)]);
+    let picked = ideograph_faces(&chars("日本語の设定\n设置 1"), &"", &fallbacks, has);
+    let moved: Vec<usize> = (0..picked.len()).filter(|&i| picked[i].is_some()).collect();
+    assert_eq!(moved, [7, 8]);
     // Ideographs-only runs split by Latin decide alone: 日本語 has all it needs in the first face.
-    assert_eq!(ideograph_runs(&chars("日本語 OK 灯组"), &"", &["日本語灯", "灯组"], has), vec![(7..9, 1)]);
+    let picked = ideograph_faces(&chars("日本語 OK 灯组"), &"", &["日本語灯", "灯组"], has);
+    assert!(picked[..3].iter().all(Option::is_none) && picked[7..].iter().all(|&f| f == Some(1)));
+}
+
+#[test]
+fn text_alternating_cjk_and_latin_gets_a_face_for_every_char() {
+    // Every other char starts a run: each still gets its own entry, in one pass.
+    let text: Vec<char> = "组a".chars().cycle().take(200_000).collect();
+    let picked = ideograph_faces(&text, &"a", &["灯", "组"], has);
+    assert_eq!(picked.len(), text.len());
+    assert!(picked.iter().step_by(2).all(|&f| f == Some(1)) && picked.iter().skip(1).step_by(2).all(Option::is_none));
 }
