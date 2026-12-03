@@ -28,6 +28,7 @@ impl FigApp {
         self.observe_presentation();
         if let Ok(v) = &r {
             self.note_toggle(id, v);
+            self.note_skipped(id, v);
         }
         r
     }
@@ -44,6 +45,15 @@ impl FigApp {
             _ => return,
         };
         self.toast(msg);
+    }
+
+    /// Replace math with result says how many of the selected text layers weren't math and stayed
+    /// as they were.
+    fn note_skipped(&mut self, id: &str, result: &Value) {
+        let n = result.get("skipped").and_then(Value::as_array).map_or(0, Vec::len);
+        if id == "text.calculate" && n > 0 {
+            self.toast(crate::i18n::trf("{n} text layers aren't math and stayed as they were", &[("n", &n)]));
+        }
     }
 
     /// A programmatic command that changed the engine clipboard never wrote the system clipboard:
