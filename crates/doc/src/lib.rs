@@ -394,6 +394,23 @@ impl Document {
         NodeId(self.next_id.next)
     }
 
+    /// Replace the document's raw node map and `next_id` counter (used by compact format loaders
+    /// before [`Self::validate`] / [`Self::repair`]).
+    ///
+    /// On a fresh single-user document (`client_id() == 0`) the saved `next_id` is preserved; on a
+    /// document bound to a collaboration client the counter is normalized into that client's ID
+    /// space so [`Self::alloc_id`] never emits cross-client IDs.
+    pub fn set_raw_nodes(&mut self, nodes: impl IntoIterator<Item = (NodeId, Arc<Node>)>, next_id: NodeId) {
+        self.nodes = nodes.into_iter().map(|(id, node)| (id, NodeArc(node))).collect();
+        let client = self.next_id.client;
+        if client == 0 {
+            self.next_id.next = next_id.0;
+        } else {
+            self.set_client_id(client);
+        }
+        self.dirty = Dirty::default();
+    }
+
     /// The collaboration client ids are allocated for (0: none, a single-user document).
     pub fn client_id(&self) -> u32 {
         self.next_id.client
