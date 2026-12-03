@@ -276,9 +276,16 @@ impl eframe::App for WebShell {
         }
         figcraft_ui_egui::windows::guard(&mut self.fig, ctx, |fig| fig.background_tick(ctx));
         if let Some(workspace) = &mut self.workspace {
-            let front = self.fig.session.ds().ok().map(|d| d.uid);
-            if let Some(params) = workspace.step(front, self.fig.session.live.iter()) {
+            let s = &self.fig.session;
+            // `collab.publish` publishes the file in front: bring the chosen one there for it (a
+            // recovered file may be behind), then put back the one you had.
+            if let Some((uid, params)) = workspace.step(s.docs.iter().map(|d| d.uid), s.live.iter())
+                && let Some(index) = s.docs.iter().position(|d| d.uid == uid)
+            {
+                let front = s.active;
+                self.fig.run("doc.switch", serde_json::json!({ "index": index }));
                 self.fig.run("collab.publish", params);
+                self.fig.run("doc.switch", serde_json::json!({ "index": front }));
             }
         }
         // The host hears when unsaved changes appear or go away (crate::host).
