@@ -18,6 +18,8 @@ const RECOVERY_KEY: &str = "figcraft.recovery";
 thread_local! {
     /// The files with unsaved changes as of the last frame, for the panic hook ([`crate::recovery`]).
     static UNSAVED: std::cell::RefCell<crate::recovery::Unsaved> = std::cell::RefCell::default();
+    /// Whether this page is a host's (`?host=parent`, `data-host="page"`): it keeps no recovery copies in local storage.
+    static HOST_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub fn start() {
@@ -52,6 +54,7 @@ pub fn start() {
             .filter(|_| bridge.is_none() && page_meta("figcraft-workspace").is_some_and(|c| c.trim().eq_ignore_ascii_case("on")))
             .map(crate::workspace::Workspace::new);
         let app_bridge = bridge.clone();
+        HOST_MODE.with(|h| h.set(bridge.is_some()));
         let mut options = eframe::WebOptions::default();
         // `?webgl`: force the WebGL2 backend (troubleshooting, and headless browsers whose WebGPU
         // adapter request returns nothing).
@@ -89,8 +92,9 @@ pub fn start() {
                         session.prefs.publish_server = server;
                     }
                     crate::kept::restore_name(&mut session, local_storage().and_then(|s| s.get_item(NAME_KEY).ok().flatten()));
-                    // A page that only presents leaves the files the last page kept for the editor.
-                    let recovered = if present.is_some() { 0 } else { restore_unsaved(&mut session) };
+                    // A page that only presents leaves the files the last page kept for the editor, and so
+                    // does a host's page: the host keeps its files, and the copies are the origin's.
+                    let recovered = crate::recovery::reopen(&mut session, app_bridge.is_none() && present.is_none(), take_unsaved);
                     // Live sessions: the browser joins sessions and publishes files to servers;
                     // whatever arrives on the socket wakes the page for a frame.
                     let ctx = cc.egui_ctx.clone();
@@ -161,20 +165,22 @@ fn keep_unsaved_on_panic() {
         // Callbacks that run after the page stopped can panic again: the files are kept once.
         ONCE.call_once(|| {
             let (unsaved, files) = UNSAVED.with(|u| u.try_borrow().map(|u| (u.count(), u.files())).unwrap_or_default());
-            let kept = local_storage().map_or(0, |s| crate::recovery::store(files, |v| s.set_item(RECOVERY_KEY, v).is_ok()));
+            // A host page keeps the files itself (it hears `dirty`); copies here would open in whichever document starts next.
+            let kept = (!HOST_MODE.with(|h| h.get()))
+                .then(|| local_storage().map_or(0, |s| crate::recovery::store(files, |v| s.set_item(RECOVERY_KEY, v).is_ok())));
             show_stopped(&figcraft_ui_egui::browser_stopped(unsaved, kept));
         });
     }));
 }
 
-/// Open the files the last page kept when it stopped; how many came back.
-fn restore_unsaved(session: &mut Session) -> usize {
-    let Some(storage) = local_storage() else { return 0 };
+/// The files the last page kept when it stopped, removed from the storage.
+fn take_unsaved() -> Option<String> {
+    let storage = local_storage()?;
     let kept = storage.get_item(RECOVERY_KEY).ok().flatten();
     // Gone before they open: a copy that stops the page again must not come back on every reload
     // (once a frame ran, the files it opened are followed as any unsaved file).
     let _ = storage.remove_item(RECOVERY_KEY);
-    crate::recovery::restore(session, kept)
+    kept
 }
 
 /// Say on the page that it stopped (the canvas stays as it was).

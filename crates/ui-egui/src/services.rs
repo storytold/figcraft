@@ -192,16 +192,15 @@ pub fn save_forgotten_on_open() -> String {
 }
 
 /// What the page says once the browser build stopped on an internal error (in the browser a panic
-/// ends the page): `unsaved` files had unsaved changes and `kept` of them fitted in its storage.
-pub fn browser_stopped(unsaved: usize, kept: usize) -> String {
-    let next = if unsaved == 0 {
-        i18n::tr("Reload the page to start again.")
-    } else if kept >= unsaved {
-        i18n::tr("Reload the page to get your unsaved files back.")
-    } else if kept == 0 {
-        i18n::tr("Your unsaved files were too large for the browser to keep.")
-    } else {
-        i18n::tr("Reload the page to get back the unsaved files the browser had room for.")
+/// ends the page): `unsaved` files had unsaved changes and `kept` of them fitted in its storage
+/// (`None`: the page keeps no copies, as in host mode).
+pub fn browser_stopped(unsaved: usize, kept: Option<usize>) -> String {
+    let next = match kept {
+        _ if unsaved == 0 => i18n::tr("Reload the page to start again."),
+        None => i18n::tr("Unsaved changes were not kept. Reload the page to start again."),
+        Some(kept) if kept >= unsaved => i18n::tr("Reload the page to get your unsaved files back."),
+        Some(0) => i18n::tr("Your unsaved files were too large for the browser to keep."),
+        Some(_) => i18n::tr("Reload the page to get back the unsaved files the browser had room for."),
     };
     format!("{} {next}", i18n::tr("FigCraft stopped because of an internal error."))
 }
