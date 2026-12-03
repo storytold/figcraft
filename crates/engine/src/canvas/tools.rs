@@ -27,7 +27,7 @@ mod keys;
 mod pen;
 mod pointer;
 
-use handles::DRAG_SLOP_PX;
+pub(crate) use handles::DRAG_SLOP_PX;
 #[cfg(test)]
 pub(crate) use handles::scale_factor;
 pub use handles::{
@@ -528,6 +528,8 @@ pub(crate) enum Gesture {
     Shape {
         id: NodeId,
         handle: ShapeHandle,
+        /// Where it was pressed (page point).
+        start: Point,
     },
     /// Dragging the rotation origin handle (see [`crate::rotation_origin`]).
     Origin,
