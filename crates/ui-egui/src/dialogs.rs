@@ -175,7 +175,6 @@ fn about_body(ui: &mut egui::Ui, t: &Tokens) {
 /// shortcuts see it (it doesn't deselect), like a system dialog: from one of its fields too. A menu
 /// open over the dialog (Preferences ▸ Interface size) takes the first Escape and closes alone.
 pub fn keys(app: &mut FigApp, ctx: &Context) {
-    #[cfg(not(target_arch = "wasm32"))]
     if crate::print_ui::is_open(app, ctx) {
         return;
     }
@@ -233,7 +232,6 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     crate::import_report::show(app, ctx);
     crate::missing_fonts::show(app, ctx);
     crate::sampled_color::show(app, ctx);
-    #[cfg(not(target_arch = "wasm32"))]
     crate::print_ui::show(app, ctx);
     let t = Tokens::get(ctx);
     if app.ui.about {

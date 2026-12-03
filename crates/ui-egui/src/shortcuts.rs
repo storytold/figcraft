@@ -115,7 +115,6 @@ pub(crate) fn handle_input(
     field_save: Option<AfterFieldSave>,
 ) {
     note_platform(ctx);
-    #[cfg(not(target_arch = "wasm32"))]
     if crate::print_ui::is_open(app, ctx) {
         return;
     }

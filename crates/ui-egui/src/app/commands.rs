@@ -157,10 +157,7 @@ impl FigApp {
                     self.ui.about_tab = dialogs::AboutTab::About;
                 }
                 "dialog.preferences" => self.ui.preferences = true,
-                #[cfg(not(target_arch = "wasm32"))]
                 "dialog.print" => crate::print_ui::request(self),
-                #[cfg(target_arch = "wasm32")]
-                "dialog.print" => self.toast(i18n::tr("Export the frames to PDF to print them in your browser.")),
                 "dialog.missingFonts" => missing_fonts::request(self),
                 "dialog.createFromColor" => crate::sampled_color::request(self, &r.data),
                 "panel.shortcuts" => self.ui.shortcuts_panel = !self.ui.shortcuts_panel,
