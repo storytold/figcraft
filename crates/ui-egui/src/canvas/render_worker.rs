@@ -336,9 +336,10 @@ impl Renders {
     /// With `coarse`, the frame is drawn at [`GPU_PREVIEW_FACTOR`] times fewer pixels each way,
     /// into the canvas's top-left corner; the returned frame says so (`coarse`, and its `view` is
     /// the smaller one), and the screen's `uv` shows just that part. A frame at the screen's own
-    /// resolution follows once the interaction stops (see [`Job::refine`]).
+    /// resolution follows once the interaction stops (see [`Job::refine`]). The frame answers
+    /// request `seq`, so [`better`] can tell it from older ones still queued.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn gpu(&mut self, job: &Job, coarse: bool) -> Option<Done> {
+    pub fn gpu(&mut self, job: &Job, seq: u64, coarse: bool) -> Option<Done> {
         let t0 = Instant::now();
         let view = if coarse { gpu_preview_view(&job.view) } else { job.view.clone() };
         let frame = gpu_frame(job, &view)?;
@@ -354,7 +355,7 @@ impl Renders {
             revision: job.revision,
             coarse,
             at: job.at,
-            seq: 0,
+            seq,
         };
         if !coarse {
             self.last = Some((job.uid, job.page, job.view.scale));
@@ -601,7 +602,7 @@ impl Worker {
                 {
                     let preview = renders.gpu_wants_preview(&job);
                     let mut drawn = false;
-                    if preview && let Some(d) = renders.gpu(&job, true) {
+                    if preview && let Some(d) = renders.gpu(&job, seq, true) {
                         if done_tx.send(d).is_err() {
                             break;
                         }
@@ -610,7 +611,7 @@ impl Worker {
                     }
                     // A quick page (and the UI's refine) is drawn at the screen's resolution. A
                     // preview is left alone: the next job supersedes it while the drag goes on.
-                    if !preview && let Some(d) = renders.gpu(&job, false) {
+                    if !preview && let Some(d) = renders.gpu(&job, seq, false) {
                         if done_tx.send(d).is_err() {
                             break;
                         }
