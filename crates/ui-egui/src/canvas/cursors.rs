@@ -15,6 +15,11 @@ pub enum Glyph {
     /// centre to the corner.
     Rotate(f32),
     Pen(PenCursor),
+    /// An arrow over a Bezier handle: filled for the handle and the one across its point, outlined
+    /// (`one`, Alt) for this handle alone.
+    Handle {
+        one: bool,
+    },
     Eyedropper,
     Comment,
     /// A plus open at the centre, for the shape and Text tools (the system's follows the
@@ -71,6 +76,7 @@ pub fn of(cursor: Cursor) -> Shown {
         // The canvas gives it the tool's colour and width (`ink_tip`).
         Cursor::Ink => ink((Some(figcraft_color::Color::BLACK), 0.0)),
         Cursor::NotAllowed => System(CursorIcon::NotAllowed),
+        Cursor::Handle { one } => Drawn(Glyph::Handle { one }),
     }
 }
 
@@ -96,7 +102,8 @@ impl Shown {
 
     /// A name for it (`ui.inspect`): the CSS cursor names where there is one ("default",
     /// "nwse-resize", "copy"), and "rotate" (with its angle), "pen", "pen-close", "pen-add",
-    /// "pen-bend", "eyedropper", "comment", "crosshair" and "ink" for the drawn ones.
+    /// "pen-bend", "pen-delete", "handle", "handle-one", "eyedropper", "comment", "crosshair" and
+    /// "ink" for the drawn ones.
     pub fn name(self) -> String {
         match self {
             Shown::System(i) => match i {
@@ -123,6 +130,9 @@ impl Shown {
             Shown::Drawn(Glyph::Pen(PenCursor::Close)) => "pen-close".into(),
             Shown::Drawn(Glyph::Pen(PenCursor::Add)) => "pen-add".into(),
             Shown::Drawn(Glyph::Pen(PenCursor::Bend)) => "pen-bend".into(),
+            Shown::Drawn(Glyph::Pen(PenCursor::Delete)) => "pen-delete".into(),
+            Shown::Drawn(Glyph::Handle { one: false }) => "handle".into(),
+            Shown::Drawn(Glyph::Handle { one: true }) => "handle-one".into(),
             Shown::Drawn(Glyph::Eyedropper) => "eyedropper".into(),
             Shown::Drawn(Glyph::Comment) => "comment".into(),
             Shown::Drawn(Glyph::Crosshair) => "crosshair".into(),
@@ -244,7 +254,17 @@ pub fn paint(painter: &Painter, at: Pos2, glyph: Glyph) {
                     line(painter, &[b - vec2(0.0, 3.5), b + vec2(0.0, 3.5)]);
                 }
                 PenCursor::Bend => line(painter, &arc(b + vec2(-3.5, 3.5), 7.0, -std::f32::consts::FRAC_PI_2, 0.0)),
+                PenCursor::Delete => line(painter, &[b - vec2(3.5, 0.0), b + vec2(3.5, 0.0)]),
             }
+        }
+        Glyph::Handle { one } => {
+            // A triangle with its tip on the pointer, leaning left; filled dark, or outlined.
+            let arrow: Vec<Pos2> = [vec2(0.0, 0.0), vec2(0.0, 13.5), vec2(9.5, 9.5)].iter().map(|d| at + *d).collect();
+            let fill = if one { EDGE } else { INK };
+            painter.add(Shape::convex_polygon(arrow.clone(), fill, Stroke::new(2.5, EDGE)));
+            let mut outline = arrow;
+            outline.push(at);
+            painter.add(Shape::line(outline, Stroke::new(1.0, INK)));
         }
         // The dropper's tip and the pin's tail, at the bottom left of their icons, are the hot spots.
         Glyph::Dot { color: Some(c), radius } => {

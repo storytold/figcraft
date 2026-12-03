@@ -398,6 +398,10 @@ impl Session {
             (VTool::Bend, _) => Cursor::Pen(PenCursor::Bend),
             (VTool::Move, Some(_)) if ev.cmd => Cursor::Pen(PenCursor::Bend),
             (VTool::Move, _) if ev.cmd => Cursor::Crosshair,
+            // Alt on a point deletes it (see `vector_down`); on a handle (with the Move tool or the
+            // pen), drags that handle alone.
+            (VTool::Move | VTool::Pen, Some(VHit::Vertex { .. })) if ev.alt && !ev.shift && ve.anchor.is_none() => Cursor::Pen(PenCursor::Delete),
+            (VTool::Move | VTool::Pen, Some(VHit::Handle { .. })) => Cursor::Handle { one: ev.alt },
             (VTool::Move, Some(VHit::Segment { .. })) if ev.alt => Cursor::Pen(PenCursor::Add),
             // On a segment's midpoint the arrow turns into the pen: a press adds a point there.
             (VTool::Move, Some(VHit::Segment { .. })) if add.is_some_and(|a| a.on) => Cursor::Pen(PenCursor::Add),
@@ -570,6 +574,17 @@ impl Session {
         self.tool.overlay.vector_add = None;
         self.tool.overlay.face.clear();
         self.tool.overlay.guides.clear();
+        // Alt on a point, with the Move tool or a pen not drawing a path: delete it, its
+        // neighbours joined, as Shift+Delete does.
+        if matches!(ve.tool, VTool::Move | VTool::Pen)
+            && ev.alt
+            && !(ev.cmd || ev.shift)
+            && ve.anchor.is_none()
+            && let Some(VHit::Vertex { index }) = h
+        {
+            self.execute("vector.deleteHeal", &serde_json::json!({"vertices": [index]}))?;
+            return Ok(true);
+        }
         let tool = if ev.cmd && ve.tool == VTool::Move { VTool::Bend } else { ve.tool };
         let id = ve.id;
         let w = doc.world_transform(id);
@@ -762,6 +777,14 @@ impl Session {
                 }
                 None => self.vgesture(VGesture::Marquee { start: ev.p(), base: Self::select_base(ve, ev.shift), leave: None }),
             },
+            // The pen on a Bezier handle drags it as the Move tool does (Alt: that handle alone);
+            // a path being drawn goes on from its last point afterwards.
+            VTool::Pen if let Some(VHit::Handle { seg, start }) = h => {
+                let g = self.handle_gesture(id, seg, start, ev.alt, &[(seg, start)])?;
+                set_state(self, |e| e.handles = vec![(seg, start)])?;
+                self.begin_interaction("Edit handle")?;
+                self.vgesture(g);
+            }
             VTool::Pen => {
                 let at = if h.is_none() && !ev.shift { self.snap_pen(ev, Some(id), &[])?.0 } else { ev.p() };
                 let Some(plan) = self.pen_plan(ve, h, w.inverse() * at, ev.shift) else { return Ok(true) };
