@@ -37,6 +37,10 @@ fn parsing() {
         Command::CreateLink { file: "f1".into(), access: Access::View, label: "Client".into() }
     );
     assert_eq!(parse(&args(&["files"])).unwrap().command, Command::Files { sort: Sort::Id });
+    assert_eq!(
+        parse(&args(&["files", "add", "d.figcraft", "--name", "Home"])).unwrap().command,
+        Command::AddFile { path: "d.figcraft".into(), name: Some("Home".into()) }
+    );
     assert_eq!(parse(&args(&["key", "--rotate"])).unwrap().command, Command::Key { rotate: true });
     assert_eq!(parse(&args(&["-h"])).unwrap().command, Command::Help);
     for bad in
@@ -97,6 +101,28 @@ fn managing_through_the_running_server() {
     server.stop();
     // Stopped: the directory is free again.
     assert!(run(dir.path(), Command::Files { sort: Sort::Id }).unwrap().contains("Board"));
+}
+
+#[test]
+fn adding_a_file_from_disk() {
+    let dir = TempDir::new("cli-add");
+    let design = dir.path().join("Landing page.figcraft");
+    figcraft_format::save_file(&Document::new("Landing"), &design, None).unwrap();
+    let add = |name: Option<&str>| run(dir.path(), Command::AddFile { path: design.clone(), name: name.map(str::to_string) });
+    // On the directory: named after the file.
+    let out = add(None).unwrap();
+    assert!(out.contains("Landing page") && out.contains("New edit link") && out.contains("New view link"), "{out}");
+    // Through the running server, with the name given.
+    let mut server = crate::start(&config(dir.path())).unwrap();
+    let out = add(Some("Pricing")).unwrap();
+    assert!(out.contains(&format!("host={}", server.addr())), "links name the running server: {out}");
+    let list = run(dir.path(), Command::Files { sort: Sort::Id }).unwrap();
+    assert!(list.contains("Landing page") && list.contains("Pricing"), "{list}");
+    server.stop();
+    // Not a design: refused, nothing kept.
+    std::fs::write(&design, b"not a design").unwrap();
+    assert!(add(None).unwrap_err().contains("can't open"));
+    assert_eq!(run(dir.path(), Command::Files { sort: Sort::Id }).unwrap().lines().count(), 3, "a header and two files");
 }
 
 #[test]
