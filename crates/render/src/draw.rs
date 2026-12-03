@@ -60,6 +60,8 @@ pub struct Bounds<'a> {
     paint: std::cell::RefCell<IdMap<BoundsKey, (Rect, usize)>>,
     pub(crate) splat: std::cell::RefCell<IdMap<NodeId, (bool, usize)>>,
     nodes: std::cell::RefCell<IdMap<NodeId, Option<&'a Node>>>,
+    /// Each parent's children's box sides ([`snapped_box`]).
+    edges: std::cell::RefCell<IdMap<NodeId, Edges>>,
 }
 
 impl<'a> Bounds<'a> {
@@ -1251,6 +1253,156 @@ fn fill_vector_regions(ctx: &Ctx, pix: &mut Pixmap, n: &Node, network: &figcraft
     }
 }
 
+/// `n`'s box in its parent's space, when its fill can meet a sibling's along an edge with nothing
+/// else drawn against it: a visible, unrotated, square-cornered rectangle or frame with a fill and
+/// no stroke, effect or children.
+fn snapping_box(n: &Node) -> Option<Rect> {
+    let boxed = matches!(n.kind, NodeKind::Rectangle | NodeKind::Frame) && n.corners.uniform() == Some(0.0);
+    let filled = n.fills.iter().any(|p| p.visible && p.opacity > 0.0);
+    let bare = !n.has_visible_stroke() && n.children.is_empty() && !n.effects.iter().any(|e| e.visible);
+    if !(boxed && filled && bare && n.visible && !n.is_mask && n.opacity > 0.0 && lod::axis_aligned(n.transform)) {
+        return None;
+    }
+    let b = figcraft_geom::transform_rect_bbox(n.transform, n.local_rect());
+    (b.width() > 1e-3 && b.height() > 1e-3).then_some(b)
+}
+
+/// Whether `n` covers its box at full alpha, normally blended: drawn twice over a strip, it looks
+/// the same.
+fn opaque_box(n: &Node) -> bool {
+    use figcraft_color::BlendMode as B;
+    let fills = || n.fills.iter().filter(|p| p.visible);
+    n.opacity >= 1.0 && matches!(n.blend, B::Normal | B::PassThrough) && fills().all(|p| p.blend == B::Normal) && fills().any(crate::shadow::opaque)
+}
+
+/// A box's sides (left, top, right, bottom): where each lies and the stretch along it.
+fn sides(b: Rect) -> [(f64, (f64, f64)); 4] {
+    [(b.x0, (b.y0, b.y1)), (b.y0, (b.x0, b.x1)), (b.x1, (b.y0, b.y1)), (b.y1, (b.x0, b.x1))]
+}
+
+/// How near, in units, sides lie to count as on one line, and stretches along it to count as
+/// meeting: float noise in stored positions, not a gap anyone drew.
+const EDGE_EPS: f64 = 1.0 / 4096.0;
+
+/// A stretch of a line covered by box sides, merged, where across the line they lie, and whether
+/// all their boxes are [`opaque_box`]es.
+#[derive(Clone, Copy)]
+struct Span {
+    lo: f64,
+    hi: f64,
+    at_lo: f64,
+    at_hi: f64,
+    opaque: bool,
+}
+
+/// Sides of boxes by which side they are and where they lie (to [`EDGE_EPS`]): the stretches
+/// along that line they cover, merged and in order.
+type Edges = HashMap<(usize, i64), Vec<Span>>;
+
+fn edge_key(side: usize, at: f64) -> (usize, i64) {
+    (side, (at / EDGE_EPS).round() as i64)
+}
+
+/// The sides of `parent`'s children's [`snapping_box`]es, but for those in `skip` (not drawn here).
+fn box_edges<'a>(doc: &'a Document, bounds: &Bounds<'a>, parent: &Node, skip: &[NodeId]) -> Edges {
+    let mut edges = Edges::new();
+    for n in parent.children.iter().filter(|c| !skip.contains(c)).filter_map(|&c| bounds.node(doc, c)) {
+        let Some(b) = snapping_box(n) else { continue };
+        let opaque = opaque_box(n);
+        for (side, (at, (lo, hi))) in sides(b).into_iter().enumerate() {
+            edges.entry(edge_key(side, at)).or_default().push(Span { lo, hi, at_lo: at, at_hi: at, opaque });
+        }
+    }
+    for spans in edges.values_mut() {
+        spans.sort_by(|a, b| a.lo.total_cmp(&b.lo));
+        let mut merged: Vec<Span> = Vec::with_capacity(spans.len());
+        for &s in spans.iter() {
+            match merged.last_mut() {
+                Some(last) if s.lo <= last.hi + EDGE_EPS => {
+                    last.hi = last.hi.max(s.hi);
+                    last.at_lo = last.at_lo.min(s.at_lo);
+                    last.at_hi = last.at_hi.max(s.at_hi);
+                    last.opaque &= s.opaque;
+                }
+                _ => merged.push(s),
+            }
+        }
+        *spans = merged;
+    }
+    edges
+}
+
+/// The merged stretch of `side` sides, all within `tol` (at most [`EDGE_EPS`]) of the line at
+/// `at`, that covers the whole of `lo..hi`.
+fn covering(edges: &Edges, side: usize, at: f64, (lo, hi): (f64, f64), tol: f64) -> Option<Span> {
+    let (_, k) = edge_key(side, at);
+    (k.saturating_sub(1)..=k.saturating_add(1)).find_map(|k| {
+        let spans = edges.get(&(side, k))?;
+        let s = spans[..spans.partition_point(|s| s.lo <= lo + EDGE_EPS)].last()?;
+        (s.hi >= hi - EDGE_EPS && (s.at_lo - at).abs() <= tol && (s.at_hi - at).abs() <= tol).then_some(*s)
+    })
+}
+
+/// `n`'s box drawn at `xf`, in device pixels, its sides that meet sibling boxes (all
+/// [`snapping_box`]es) along their whole length moved to a whole pixel; None when no side does.
+/// Each covering part of the pixels along their shared edge, two layers would let a hairline of
+/// what lies under them show through (#544). Sides whose stretches match round to the nearest
+/// pixel alike; a side meeting part of a longer one, which keeps its place, rounds outward over
+/// it when both are [`opaque_box`]es (translucent, the strip drawn twice would show darker) and
+/// stays put otherwise. A side, or part of one, meeting nothing keeps its exact coverage.
+pub(crate) fn snapped_box(ctx: &Ctx, n: &Node, xf: Affine) -> Option<Rect> {
+    let b = snapping_box(n)?;
+    let parent = n.parent?;
+    if !lod::axis_aligned(xf) {
+        return None;
+    }
+    // Parent space to device: unrotated, perhaps flipped.
+    let to_dev = xf * n.transform.inverse();
+    let c = to_dev.as_coeffs();
+    let sides = sides(b);
+    let opaque = opaque_box(n);
+    // For a side that meets others: Some(the line, in parent space, that it and the sides it
+    // matches all round to the nearest pixel), or None to round outward. None for one that doesn't.
+    let rounding: [Option<Option<f64>>; 4] = {
+        let mut cache = ctx.bounds.edges.borrow_mut();
+        let edges = cache
+            .entry(parent)
+            .or_insert_with(|| ctx.bounds.node(ctx.doc, parent).map(|p| box_edges(ctx.doc, ctx.bounds, p, ctx.skip)).unwrap_or_default());
+        std::array::from_fn(|side| {
+            let (at, along) = sides[side];
+            // A real gap or overlap a sixteenth of a device pixel wide or more is not a shared edge.
+            let tol = EDGE_EPS.min(1.0 / 16.0 / c[if side % 2 == 0 { 0 } else { 3 }].abs());
+            let theirs = covering(edges, (side + 2) % 4, at, along, tol)?;
+            let ours = covering(edges, side, at, along, tol);
+            let matched = ours.is_some_and(|o| (o.lo - theirs.lo).abs() <= EDGE_EPS && (o.hi - theirs.hi).abs() <= EDGE_EPS);
+            // Both sides of the line pick the same one, so a hair apart they still round alike.
+            let line = matched.then(|| ours.map_or(at, |o| o.at_lo).min(theirs.at_lo));
+            (matched || opaque && theirs.opaque).then_some(line)
+        })
+    };
+    if rounding.iter().all(Option::is_none) {
+        return None;
+    }
+    let dev = [
+        (to_dev * figcraft_geom::Point::new(b.x0, 0.0)).x,
+        (to_dev * figcraft_geom::Point::new(0.0, b.y0)).y,
+        (to_dev * figcraft_geom::Point::new(b.x1, 0.0)).x,
+        (to_dev * figcraft_geom::Point::new(0.0, b.y1)).y,
+    ];
+    let [x0, y0, x1, y1] = std::array::from_fn(|side| {
+        let v = dev[side];
+        match rounding[side] {
+            None => v,
+            Some(Some(line)) if side % 2 == 0 => (to_dev * figcraft_geom::Point::new(line, 0.0)).x.round(),
+            Some(Some(line)) => (to_dev * figcraft_geom::Point::new(0.0, line)).y.round(),
+            Some(None) if v < dev[(side + 2) % 4] => v.floor(),
+            Some(None) => v.ceil(),
+        }
+    });
+    let s = Rect::new(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
+    (s.is_finite() && s.width() > 0.0 && s.height() > 0.0).then_some(s)
+}
+
 /// Fills `n`'s closed outline `path` (by `rule`, drawn at `xf`) with `paints`, out to the middle of
 /// a stroke that hides it ([`fill_to_stroke_middle`]).
 fn fill_outline(ctx: &Ctx, pix: &mut Pixmap, n: &Node, paints: &[Paint], path: &BezPath, rule: FillRule, xf: Affine) {
@@ -1340,7 +1492,7 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
         }
         _ => {
             let closed = figcraft_doc::geometry::is_closed(n) || matches!(n.kind, NodeKind::BooleanOp { .. });
-            let splatted = ctx.lod && closed && lod::splat_fills(pix, n, xf);
+            let splatted = ctx.lod && closed && lod::splat_fills(ctx, pix, n, xf);
             let clips = n.clip && n.kind.is_frame_like() && !n.children.is_empty();
             let styled_network = region_painted(n);
             // The outline fills, clips children to rounded corners and strokes booleans.
@@ -1350,7 +1502,8 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
                 if let Some(network) = styled_network {
                     fill_vector_regions(ctx, pix, n, network, xf);
                 } else if let Some((path, rule)) = &outline {
-                    fill_outline(ctx, pix, n, &n.fills, path, *rule, xf);
+                    let snapped = snapped_box(ctx, n, xf).map(|s| figcraft_geom::transform_rect_bbox(xf.inverse(), s).to_path(0.1));
+                    fill_outline(ctx, pix, n, &n.fills, snapped.as_ref().unwrap_or(path), *rule, xf);
                 }
             }
             if let Some(f) = over_fills {
