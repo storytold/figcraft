@@ -286,14 +286,24 @@ impl FigApp {
                 "contextMenu" => self.ui.key_menu = true,
                 "selectArea" => self.start_key_box(),
                 "image.crop" => {
-                    // Crop mode takes the canvas: an open colour picker would edit the same paint.
-                    self.ui.picker = None;
-                    self.ui.crop = r
+                    let target = r
                         .data
                         .get("id")
                         .and_then(figcraft_engine::params::id_of)
                         .zip(r.data.get("index").and_then(Value::as_u64))
                         .map(|(id, i)| (id, i as usize));
+                    if r.data.get("picker").and_then(Value::as_bool) == Some(true) {
+                        // A double-click on the image: its fill opens in the colour picker, which
+                        // shows the Crop paint's handles on the canvas (crop mode would close it).
+                        self.ui.crop = None;
+                        if let Some((id, index)) = target {
+                            self.open_picker(crate::colorpicker::PickerTarget::Paint { fills: true, index, ids: vec![id] }, None);
+                        }
+                    } else {
+                        // Crop mode takes the canvas: an open colour picker would edit the same paint.
+                        self.ui.picker = None;
+                        self.ui.crop = target;
+                    }
                 }
                 "canvas.renameLabel" => {
                     self.ui.rename_label = r.data.get("id").and_then(figcraft_engine::params::id_of).map(|id| layers::Rename { id, start: true });
