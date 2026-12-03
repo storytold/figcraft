@@ -159,15 +159,31 @@ pub(crate) fn outline(net: &VectorNetwork, props: &StrokeProps, align: StrokeAli
 
 /// Whether two of `regions`' bounding boxes meet (touching counts), swept left to right.
 pub(crate) fn boxes_meet(regions: &[Option<(BezPath, bool)>]) -> bool {
+    use std::cmp::Reverse;
+    // A number as an integer in the order `total_cmp` gives (-0 as 0).
+    let ord = |v: f64| {
+        let b = (v + 0.0).to_bits() as i64;
+        b ^ (((b >> 63) as u64) >> 1) as i64
+    };
     let mut boxes: Vec<Rect> = regions.iter().flatten().map(|(p, _)| p.bounding_box()).collect();
     boxes.sort_by(|a, b| a.x0.total_cmp(&b.x0));
-    let mut open: Vec<Rect> = Vec::new();
+    // The boxes the sweep is in, bottom by top. None of them meet yet, so they are apart up and
+    // down too: only the one with the last top above a new box's bottom can reach it.
+    let mut open = std::collections::BTreeMap::new();
+    let mut ends = std::collections::BinaryHeap::new();
     for b in boxes {
-        open.retain(|o| o.x1 >= b.x0);
-        if open.iter().any(|o| o.y0 <= b.y1 && b.y0 <= o.y1) {
+        while let Some(&Reverse((x1, y0))) = ends.peek() {
+            if x1 >= ord(b.x0) {
+                break;
+            }
+            ends.pop();
+            open.remove(&y0);
+        }
+        if open.range(..=ord(b.y1)).next_back().is_some_and(|(_, y1)| *y1 >= b.y0) {
             return true;
         }
-        open.push(b);
+        open.insert(ord(b.y0), b.y1);
+        ends.push(Reverse((ord(b.x1), ord(b.y0))));
     }
     false
 }

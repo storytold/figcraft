@@ -348,3 +348,17 @@ fn regions_apart_by_the_thousand_are_not_unioned() {
     over.push((625.0, 1245.0, 10.0, 10.0));
     assert!(crate::loose::boxes_meet(&boxes(&regions(&over))));
 }
+
+#[test]
+fn boxes_in_a_column_by_the_thousand_are_apart_until_one_meets_another() {
+    let boxes = |at: &[(f64, f64, f64, f64)]| -> Vec<_> {
+        at.iter().map(|&(x, y, w, h)| Some((figcraft_geom::kurbo::Rect::new(x, y, x + w, y + h).to_path(0.1), false))).collect()
+    };
+    // Each box shares the sweep with every other: a sweep that looks at all of them is too slow.
+    let mut column: Vec<(f64, f64, f64, f64)> = (0..100_000).map(|i| (0.0, f64::from(i) * 20.0, 10.0, 10.0)).collect();
+    assert!(!crate::loose::boxes_meet(&boxes(&column)));
+    // One further right reaching a box in the middle, and one only touching another.
+    column.push((5.0, 1_000_005.0, 10.0, 10.0));
+    assert!(crate::loose::boxes_meet(&boxes(&column)));
+    assert!(crate::loose::boxes_meet(&boxes(&[(0.0, 0.0, 10.0, 10.0), (0.0, 50.0, 10.0, 10.0), (10.0, 30.0, 10.0, 10.0), (-20.0, 60.0, 20.0, 5.0)])));
+}
