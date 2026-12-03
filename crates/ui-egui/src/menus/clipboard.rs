@@ -60,7 +60,7 @@ pub fn paste(app: &mut FigApp, event_text: Option<&str>, at: Option<(f64, f64)>)
     // while the engine clipboard is the one we mirrored. A control-channel copy changes the engine
     // clipboard without writing the system clipboard, so its generation no longer matches and the
     // user's own text is pasted instead of the programmatic selection.
-    let ours = sys_text.is_some() && sys_text == app.ui.last_copy && app.ui.last_copy_generation == app.session.clipboard.layers_generation;
+    let ours = sys_text.as_deref().is_some_and(|t| our_copy(app, t));
     let (cx, cy) = at.or_else(|| app.session.ds().ok().map(|d| (d.view.cx, d.view.cy))).unwrap_or((0.0, 0.0));
     let file = app.services.clipboard_image_file();
     if file.is_some() || !ours {
@@ -116,6 +116,19 @@ pub fn paste(app: &mut FigApp, event_text: Option<&str>, at: Option<(f64, f64)>)
     if !dev_mode_refuses(app, "edit.paste") {
         app.run("edit.paste", at.map_or(json!({}), |(x, y)| json!({"x": x, "y": y})));
     }
+}
+
+/// Whether `text` is what we mirrored to the system clipboard for the engine's current copy.
+fn our_copy(app: &FigApp, text: &str) -> bool {
+    app.ui.last_copy.as_deref() == Some(text) && app.ui.last_copy_generation == app.session.clipboard.layers_generation
+}
+
+/// Paste to replace: SVG another app put on the system clipboard replaces the selection (#2967);
+/// otherwise our copied layers do. The control channel never reads the system clipboard.
+pub fn paste_replace(app: &mut FigApp) {
+    let svg = if app.control_synthetic { None } else { app.services.clipboard_get_text() }
+        .filter(|t| !our_copy(app, t) && figcraft_engine::looks_like_svg(t));
+    app.run("edit.pasteReplace", svg.map_or(json!({}), |svg| json!({"svg": svg})));
 }
 
 /// The marker FigCraft puts on the system clipboard for copied layers with no text/SVG mirror.
