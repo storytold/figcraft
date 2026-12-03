@@ -40,6 +40,7 @@ pub fn start() {
         // the canvas. `?save=managed` (or `data-save="managed"` on the canvas) opts the host in to
         // confirmed saves: a document save waits for its `saved` (`host_saves`).
         let confirms_saves = crate::query::confirms_saves(&query(), canvas.get_attribute("data-save").as_deref());
+        let control_attribute = canvas.has_attribute("data-control");
         // The server the page names for itself: the default for sharing, and the only one a host's
         // `figcraft:publish` goes to.
         let page_server = page_meta("figcraft-server").as_deref().and_then(crate::query::page_server);
@@ -118,8 +119,9 @@ pub fn start() {
                     } else if let Some(link) = crate::query::join_link(&hash) {
                         figcraft_ui_egui::live::open_invite(&mut fig, &decoded(link));
                     }
-                    // `?control`: `window.figcraft`, the page's control channel (crate::api), opt-in.
-                    if crate::query::control(&query()) {
+                    // `?control` (or `data-control` on the canvas): `window.figcraft`, the page's control channel
+                    // (crate::api), opt-in.
+                    if crate::query::control(&query(), control_attribute) {
                         crate::api::connect(cc.egui_ctx.clone());
                         if let Err(e) = crate::api::install() {
                             log::error!("couldn't install window.figcraft: {e:?}");
