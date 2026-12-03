@@ -215,6 +215,10 @@ pub fn splat_subtree(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, clip: Op
     if depth > 256 || ctx.skip.contains(&n.id) || !n.visible || n.is_mask {
         return;
     }
+    // Sides shared with a sibling on whole pixels, as drawn exactly (#544); not under a
+    // translucent parent, whose opacity each layer here takes on its own, so a strip two of them
+    // cover would show darker.
+    let snapped = if alpha >= 1.0 { crate::draw::snapped_box(ctx, n, xf).map(|s| figcraft_geom::transform_rect_bbox(xf.inverse(), s)) } else { None };
     let alpha = alpha * n.opacity.clamp(0.0, 1.0);
     if alpha <= 0.0 {
         return;
@@ -230,7 +234,7 @@ pub fn splat_subtree(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, clip: Op
         NodeKind::Text(t) => paint(pix, local, &mut text_paints(n, t), text_share(t, n.width, n.height)),
         _ => {
             if figcraft_doc::geometry::is_closed(n) {
-                paint(pix, local, &mut n.fills.iter(), fill_share(n));
+                paint(pix, snapped.unwrap_or(local), &mut n.fills.iter(), fill_share(n));
             }
         }
     }

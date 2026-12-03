@@ -37,7 +37,8 @@ fn touching_squares_leave_no_gap_where_they_meet() {
     // A 2×2 block of 20-unit squares at (10, 10); the scales put the shared edges (30 units in)
     // and the outer ones (10 and 50 units in) inside device pixels.
     let block = [(10.0, 10.0, 20.0, 20.0), (30.0, 10.0, 20.0, 20.0), (10.0, 30.0, 20.0, 20.0), (30.0, 30.0, 20.0, 20.0)];
-    let cases = [(1.35, false), (0.75, false), (2.25, false), (0.45, true), (0.35, true)];
+    // The last two draw each square under two pixels wide, through the tiny-layer splat.
+    let cases = [(1.35, false), (0.75, false), (2.25, false), (0.45, true), (0.35, true), (0.075, true), (0.09, true)];
     for (scale, lod) in cases {
         let pix = render(&block, (0.0, 0.0), scale, (60.0 * scale).ceil() as u32, lod);
         // Through the squares' shared horizontal edge too.
