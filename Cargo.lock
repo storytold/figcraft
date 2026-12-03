@@ -947,12 +947,12 @@ source = "git+https://github.com/storytold/craft-libs?rev=92d392cff132eaf53e13af
 [[package]]
 name = "craft-fonts-build"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=refs%2Fpull%2F112%2Fhead#b291f191a942c13d55a5e790fa176316c050e06a"
+source = "git+https://github.com/storytold/craft-libs?rev=b291f191a942c13d55a5e790fa176316c050e06a#b291f191a942c13d55a5e790fa176316c050e06a"
 
 [[package]]
 name = "craft-i18n"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=refs%2Fpull%2F112%2Fhead#b291f191a942c13d55a5e790fa176316c050e06a"
+source = "git+https://github.com/storytold/craft-libs?rev=b291f191a942c13d55a5e790fa176316c050e06a#b291f191a942c13d55a5e790fa176316c050e06a"
 dependencies = [
  "fixed_decimal",
  "icu_decimal",
@@ -975,12 +975,12 @@ dependencies = [
 [[package]]
 name = "craft-job"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=refs%2Fpull%2F116%2Fhead#13fef4eff5428760920295e493a770f96aadeb00"
+source = "git+https://github.com/storytold/craft-libs?rev=13fef4eff5428760920295e493a770f96aadeb00#13fef4eff5428760920295e493a770f96aadeb00"
 
 [[package]]
 name = "craft-print"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=refs%2Fpull%2F116%2Fhead#13fef4eff5428760920295e493a770f96aadeb00"
+source = "git+https://github.com/storytold/craft-libs?rev=13fef4eff5428760920295e493a770f96aadeb00#13fef4eff5428760920295e493a770f96aadeb00"
 dependencies = [
  "craft-job",
  "craft-winprint-gdi",
@@ -995,7 +995,7 @@ dependencies = [
 [[package]]
 name = "craft-ui"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=refs%2Fpull%2F112%2Fhead#b291f191a942c13d55a5e790fa176316c050e06a"
+source = "git+https://github.com/storytold/craft-libs?rev=b291f191a942c13d55a5e790fa176316c050e06a#b291f191a942c13d55a5e790fa176316c050e06a"
 dependencies = [
  "craft-fonts-build",
  "craft-i18n",
@@ -1056,7 +1056,7 @@ dependencies = [
 [[package]]
 name = "craft-wsd"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=refs%2Fpull%2F116%2Fhead#13fef4eff5428760920295e493a770f96aadeb00"
+source = "git+https://github.com/storytold/craft-libs?rev=13fef4eff5428760920295e493a770f96aadeb00#13fef4eff5428760920295e493a770f96aadeb00"
 dependencies = [
  "roxmltree 0.21.2",
  "thiserror 2.0.21",
