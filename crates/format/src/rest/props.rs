@@ -410,18 +410,22 @@ pub(super) fn stroke_props(v: &Value, sp: &mut StrokeProps) {
     }
 }
 
-/// `[tl, tr, br, bl]` radii and smoothing, when the node sets them.
-pub(super) fn corners(v: &Value, radii: &mut [f64; 4], smoothing: &mut f64) {
+/// `[tl, tr, br, bl]` radii, smoothing and (FigCraft's own `cornerStyle`, which `.sketch` import
+/// writes) the corner style, when the node sets them.
+pub(super) fn corners(v: &Value, c: &mut figcraft_doc::Corners) {
     if let Some(r) = len(v, "cornerRadius") {
-        *radii = [r; 4];
+        c.radii = [r; 4];
     }
     let each: Vec<f64> =
         list(v, "rectangleCornerRadii").iter().filter_map(Value::as_f64).filter(|r| r.is_finite()).map(|r| r.clamp(0.0, MAX_SIZE)).collect();
-    if let [a, b, c, d] = each.as_slice() {
-        *radii = [*a, *b, *c, *d];
+    if let [a, b, c_, d] = each.as_slice() {
+        c.radii = [*a, *b, *c_, *d];
     }
     if let Some(s) = num(v, "cornerSmoothing") {
-        *smoothing = s.clamp(0.0, 1.0);
+        c.smoothing = s.clamp(0.0, 1.0);
+    }
+    if let Some(style) = v.get("cornerStyle").and_then(|s| serde_json::from_value(s.clone()).ok()) {
+        c.style = style;
     }
 }
 

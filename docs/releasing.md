@@ -158,6 +158,15 @@ packaging/macos/verify.sh --arch aarch64
 hdiutil attach -nobrowse -readonly dist/release/figcraft-*-macos-aarch64.dmg   # inspect, then detach
 ```
 
+Homebrew users install with `brew install --cask figcraft`. The cask lives in the official
+[Homebrew/homebrew-cask](https://github.com/Homebrew/homebrew-cask/blob/HEAD/Casks/f/figcraft.rb)
+repository, not here: it installs the universal DMG on macOS and the AppImage on Linux, and
+Homebrew's autobump opens a `figcraft <version>` pull request there when a stable release is
+published, so a release needs no extra step. The cask builds its URLs from the asset names
+(`figcraft-<version>-macos-universal.dmg`, `figcraft-<version>-linux-<arch>.AppImage`) and finds
+new versions from the `v<version>` tags, so renaming those breaks it; fix the cask upstream in
+the same release.
+
 ### Windows
 
 `packaging/windows/package.ps1 -Arch x64|x86|arm64` builds with `+crt-static` (no VC++
@@ -231,9 +240,10 @@ adds the repo to the org's Default runner group so `macos-15-xlarge` can pick up
 
 ## Checks
 
-- `.github/workflows/ci.yml` (PRs and `main`, Linux only): fmt, clippy `-D warnings`, tests,
-  layering, asset attribution, wasm32 check. No macOS in CI (playbook).
-- `.github/workflows/packaging-lint.yml` (changes to `packaging/` or workflows): actionlint,
-  shellcheck, the AppRun test, a PowerShell parse, the MSI icon check, the FreeBSD dry run, a
-  grep for other products' names, xmllint, `desktop-file-validate`, `appstreamcli validate` and
-  the Flatpak manifest agreement check.
+- `.github/workflows/ci.yml` (started by hand: `gh workflow run ci.yml --ref <branch>`; Linux
+  only): fmt, clippy `-D warnings`, tests, layering, asset attribution, wasm32 check. No macOS in
+  CI (playbook).
+- `.github/workflows/packaging-lint.yml` (started by hand for changes to `packaging/` or
+  workflows): actionlint, shellcheck, the AppRun test, a PowerShell parse, the MSI icon check,
+  the FreeBSD dry run, a grep for other products' names, xmllint, `desktop-file-validate`,
+  `appstreamcli validate` and the Flatpak manifest agreement check.

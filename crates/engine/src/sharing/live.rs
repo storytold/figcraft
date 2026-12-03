@@ -74,7 +74,7 @@ pub use join::{can_remove_people, specs};
 pub use types::{
     Bind, DEFAULT_SERVER, Event, HostOptions, HttpResponse, LiveLink, MAX_NAME, MAX_PEERS, MAX_SELECTION, MAX_WEB_BYTES, NO_HOSTING, NO_HTTP,
     NO_SESSION, NO_WEB, NetReply, NetRequest, ONLINE_OFF, PEOPLE, PageInfo, PublishOptions, Published, Role, SessionId, SessionInfo, Share, Shared,
-    SharedLink, Status, TOO_LARGE_TO_JOIN, Via, WayIn, WebPage, join_target, parse_color,
+    SharedLink, Status, TOO_LARGE_TO_JOIN, Upload, Via, WayIn, WebPage, join_target, parse_color,
 };
 
 /// The view a follow last applied: any other view means the user moved.
@@ -152,6 +152,14 @@ pub struct Live {
     last_batch: Option<u64>,
     /// You were in this session and aren't now: what joining it again takes (`collab.reconnect`).
     stranded: Option<Stranded>,
+    /// Bytes the connection has sent of what it was handed ([`Event::Upload`]).
+    upload_bytes: (u64, u64),
+    /// When the server last confirmed everything you did (seconds since 1970).
+    pub confirmed_at: Option<u64>,
+    /// Since when something of yours has been on its way and not confirmed.
+    unconfirmed_since: Option<web_time::Instant>,
+    /// A publish stopped before the server had the file: its failure is the upload's.
+    publish_failed: bool,
 }
 
 /// What's kept of a session you joined once it can't go on by itself. The tab stays yours to work
@@ -206,7 +214,12 @@ impl Live {
     /// is; any other goes back to no session.
     fn strand(&mut self) {
         self.hold();
-        let Some(held) = self.stranded.take() else { return self.reset() };
+        let Some(held) = self.stranded.take() else {
+            let publishing = self.publishing();
+            self.reset();
+            self.publish_failed = publishing;
+            return;
+        };
         *self = Live {
             id: self.id,
             tab: self.tab,
@@ -216,6 +229,7 @@ impl Live {
             published: self.published.take(),
             share: self.share.take(),
             stranded: Some(held),
+            confirmed_at: self.confirmed_at,
             ..Live::default()
         };
     }
@@ -240,6 +254,54 @@ impl Live {
     /// Document changes are syncing (the welcome arrived).
     pub fn syncing(&self) -> bool {
         self.client.is_some()
+    }
+
+    /// Where your changes stand on their way to the server; `None` when nothing of yours goes to
+    /// one (no session, a session this app hosts, or one you only view).
+    pub fn upload(&self) -> Option<Upload> {
+        let changes = self.client.as_ref().map_or(0, Client::pending);
+        let (sent, total) = self.upload_bytes;
+        let publishing = self.publishing();
+        let joined = self.role() == Some(Role::Guest) || publishing || self.published.is_some() || self.publish_failed;
+        let viewing = self.info.as_ref().is_some_and(|i| i.access == Access::View);
+        match &self.status {
+            _ if !joined || viewing => None,
+            Status::Off => None,
+            Status::Failed { reason } => Some(Upload::Failed { reason: reason.clone() }),
+            Status::Reconnecting { attempt } => Some(Upload::Retrying { attempt: *attempt, changes }),
+            _ if sent < total => Some(Upload::Uploading { sent, total }),
+            Status::Connecting if publishing && self.published.is_none() => {
+                Some(if total == 0 { Upload::Preparing } else { Upload::Waiting { changes: 0 } })
+            }
+            _ if changes > 0 => Some(Upload::Waiting { changes }),
+            _ => Some(Upload::Saved),
+        }
+    }
+
+    /// Connecting with a tab already chosen and nobody's welcome yet: a publish.
+    fn publishing(&self) -> bool {
+        self.status == Status::Connecting && self.info.is_none() && self.doc_uid.is_some()
+    }
+
+    /// How long something of yours has been on its way to the server unconfirmed.
+    pub fn unconfirmed_for(&self) -> Option<std::time::Duration> {
+        self.unconfirmed_since.map(|t| t.elapsed())
+    }
+
+    /// Note when the server confirmed everything ([`confirmed_at`](Self::confirmed_at)) and since
+    /// when it hasn't.
+    fn note_confirmed(&mut self) {
+        match self.upload() {
+            Some(Upload::Saved) if self.syncing() => {
+                if self.unconfirmed_since.take().is_some() || self.confirmed_at.is_none() {
+                    self.confirmed_at = Some(crate::cmd::comment::now_secs());
+                }
+            }
+            Some(Upload::Preparing | Upload::Uploading { .. } | Upload::Waiting { .. }) => {
+                self.unconfirmed_since.get_or_insert_with(web_time::Instant::now);
+            }
+            _ => {}
+        }
     }
 
     /// What the file's tab says about its session: `Some(true)` others get in (a session this app
@@ -351,10 +413,21 @@ impl Lives {
     /// the invite link of a join, the server address a file is published to; while automation
     /// roots confine the work, only one on a server they allow may be reached.
     fn start<T>(&mut self, cmd: &str, target: Option<&str>, start: impl FnOnce(&mut dyn LiveLink, SessionId) -> Result<T>) -> Result<(SessionId, T)> {
+        let id = self.last.saturating_add(1);
+        let link = self.reach(cmd, target)?;
+        let out = start(link, id)?;
+        self.last = id;
+        Ok((id, out))
+    }
+
+    /// The link, for command `cmd` to reach `target` (the invite link of a join or of a session
+    /// joined again, the server address a file is published to). While automation roots confine
+    /// the work, only one on a server they allow may be reached.
+    fn reach(&mut self, cmd: &str, target: Option<&str>) -> Result<&mut dyn LiveLink> {
         let link = self.link.as_deref_mut().ok_or_else(|| unavailable(cmd))?;
         if let Some(roots) = crate::file_access::current() {
             let allowed = target.is_some_and(|t| match cmd {
-                "collab.join" => link.automation_join_allowed(t, roots.allowed_servers()),
+                "collab.join" | "collab.reconnect" => link.automation_join_allowed(t, roots.allowed_servers()),
                 "collab.publish" | "collab.share" => link.automation_server_allowed(t, roots.allowed_servers()),
                 _ => false,
             });
@@ -362,10 +435,7 @@ impl Lives {
                 return Err(EngineError::Disabled(cmd.to_string(), crate::file_access::NETWORK_REFUSED.into()));
             }
         }
-        let id = self.last.saturating_add(1);
-        let out = start(link, id)?;
-        self.last = id;
-        Ok((id, out))
+        Ok(link)
     }
 
     /// Session `live` started on the link: it takes its tab over from what was there (a session

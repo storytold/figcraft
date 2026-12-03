@@ -633,7 +633,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
         {
             shown = crate::cursors::ink(tip);
         }
-        shown.show(&ctx, at);
+        shown.show(&ctx, at, app.services.can_hide_pointer());
         if shown == crate::cursors::Shown::Drawn(crate::cursors::Glyph::Eyedropper)
             && let Some(c) = app.canvas.pixel_under(app.to_page(at), app.session.ds().ok().map(|ds| (ds.uid, ds.page)), bg)
         {

@@ -170,7 +170,7 @@ pub fn prepare_at(paint: &Paint, w: f64, h: f64, scale: f64, doc: &Document, tim
             // A GIF's later frames each show once per loop: not worth caching padded.
             let padded = match moving {
                 Some(_) => Arc::new(crate::images::pad(&pm)?),
-                None => crate::images::padded(&img.image, &img.filters, doc.color_profile, &pm)?,
+                None => crate::images::padded(&img.image, &img.filters, doc.color_profile, &pm, preview)?,
             };
             let transform = Transform::from_translate(-1.0, -1.0).post_concat(transform);
             Some(Prepared::Pattern { pixmap: padded, mode: SpreadMode::Pad, quality: FilterQuality::Bicubic, opacity: op, transform })
@@ -207,9 +207,15 @@ pub(crate) fn max_stretch(a: f64, b: f64, c: f64, d: f64) -> f64 {
 
 /// Whether image paint `img` paints its whole `w` × `h` box opaque: an image without transparent
 /// pixels that covers the box (or tiles it).
-/// shortcut: always looks at the image itself (exact, also on the canvas), so a large image with
-/// shadows still decodes in full there; pass the canvas scale here if that turns up (#1483).
+/// Exact, also on the canvas: the image is looked at in full once ([`crate::images::opaque`]),
+/// and after that its opacity and size are remembered.
 pub(crate) fn fills_box_opaque(doc: &Document, img: &ImagePaint, w: f64, h: f64) -> bool {
+    // Once the image has been looked at in full, its opacity and size are all this needs: asking
+    // for the full image again decoded it again whenever the cache had let it go, and the full
+    // image took room in the cache from the copies the canvas draws.
+    if let Some((opaque, iw, ih)) = crate::images::known_opaque(&img.image) {
+        return opaque && (img.scale_mode == ImageScaleMode::Tile || covers_box(img, f64::from(iw), f64::from(ih), w, h));
+    }
     let Some(pm) = crate::images::get(&img.image, doc.images.get(&img.image), &img.filters, doc.color_profile) else { return false };
     (img.scale_mode == ImageScaleMode::Tile || covers_box(img, f64::from(pm.width()), f64::from(pm.height()), w, h))
         && crate::images::opaque(&img.image, &pm)

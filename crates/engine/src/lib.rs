@@ -22,6 +22,8 @@ pub mod events;
 mod extensions;
 pub mod fonts;
 pub mod guard;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod icons;
 pub mod keymap;
 pub mod measure;
 pub mod proto_run;
@@ -442,6 +444,8 @@ mod id_params_behaviour_tests;
 #[cfg(test)]
 mod image_crop_tests;
 #[cfg(test)]
+mod image_data_tests;
+#[cfg(test)]
 mod image_hit_tests;
 #[cfg(test)]
 mod image_readable_tests;
@@ -513,6 +517,8 @@ mod live_share_tests;
 mod live_signal_tests;
 #[cfg(test)]
 mod live_tests;
+#[cfg(test)]
+mod live_upload_tests;
 #[cfg(test)]
 mod lock_behaviour_tests;
 #[cfg(test)]

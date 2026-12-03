@@ -433,8 +433,18 @@ pub fn export_file(doc: &Document, ids: &[NodeId], setting: &ExportSetting, scal
             // Layers exported on their own still read the page beneath them for a background blur
             // or glass (#2213); a "contents only" off export already draws the whole page.
             let page = if setting.contents_only { backdrop_layers(doc, ids) } else { Vec::new() };
-            let mut pix = figcraft_render::render_area_over(doc, &drawn, &page, area, scale)
-                .ok_or_else(|| EngineError::Other("render failed (empty or too large)".into()))?;
+            let mut pix = figcraft_render::render_area_over(doc, &drawn, &page, area, scale).ok_or_else(|| {
+                let (w, h) = figcraft_render::area_pixels(area, scale);
+                let max = figcraft_render::MAX_AREA_SIDE;
+                EngineError::Other(if w > f64::from(max) || h > f64::from(max) {
+                    format!(
+                        "{} export is limited to {max} px per side; this one is {w} x {h} px. Use a smaller scale, or export as PDF or SVG",
+                        setting.format.label()
+                    )
+                } else {
+                    "render failed".into()
+                })
+            })?;
             // The render is in the document's profile; the setting's profile converts the pixels
             // (out-of-gamut colors clip) and tags the file.
             let profile = setting.color_profile.resolve(doc.color_profile);

@@ -31,6 +31,10 @@
 //! and stores what FigCraft saves. `&author=` names the user for comments and board notes in either
 //! host mode, and `&save=managed` makes document saves wait for the host's `saved`.
 //!
+//! Workspace mode: a page that names its server and says `<meta name="figcraft-workspace"
+//! content="on">` starts on Home ▸ Online and publishes every file it makes or opens to that server
+//! once (`workspace`), so with the server's `team_publish` the team's files are all on the list.
+//!
 //! URL fragment: `#join=<invite link or join code>` joins that live session once the page has
 //! loaded, so a bookmark opens a shared file. `join` takes the rest of the fragment: put it last.
 //! The link carries the session's secret; a fragment is never sent to the web host, but the address
@@ -72,6 +76,8 @@ mod recovery_tests;
 mod saved_files;
 #[cfg(target_arch = "wasm32")]
 mod web;
+#[cfg(any(target_arch = "wasm32", test))]
+mod workspace;
 
 #[cfg(target_arch = "wasm32")]
 fn main() {

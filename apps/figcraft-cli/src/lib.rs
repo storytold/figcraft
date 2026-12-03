@@ -105,6 +105,7 @@ fn dispatch(cli: Cli, io: &mut Io) -> CliResult<i32> {
                 page: a.page,
                 node: a.node,
                 strict: a.strict,
+                layout: a.layout,
             };
             confined(&a.roots, || files::export(&a.file, &a.out, &target, io))
         }
@@ -264,19 +265,10 @@ fn mcp_roots(roots: &RootArgs, allowed_servers: &[String]) -> CliResult<figcraft
 
 /// `--automation-allow-server`: ws:// or wss:// server URLs without a query or key.
 fn allowed_servers(allowed_servers: &[String]) -> CliResult<Vec<String>> {
-    let mut servers = Vec::with_capacity(allowed_servers.len());
-    for server in allowed_servers {
-        if server.contains('?') {
-            return Err(CliError::Usage("--automation-allow-server must not contain a query or key".into()));
-        }
-        let (endpoint, query) = figcraft_collab_net::Endpoint::parse(server)
-            .map_err(|_| CliError::Usage("--automation-allow-server must be a ws:// or wss:// server URL".into()))?;
-        if !query.is_empty() {
-            return Err(CliError::Usage("--automation-allow-server must not contain a query or key".into()));
-        }
-        servers.push(endpoint.url());
-    }
-    Ok(servers)
+    allowed_servers
+        .iter()
+        .map(|server| figcraft_collab_net::Endpoint::allowlisted(server).map_err(|why| CliError::Usage(format!("--automation-allow-server {why}"))))
+        .collect()
 }
 
 /// What the arguments can't say alone: an output that would replace its input needs `--in-place`.
