@@ -422,6 +422,11 @@ impl DocState {
         &mut self.branches
     }
 
+    /// A text preview shows that isn't a widget part's hover look (text being typed, a font tried).
+    pub(crate) fn text_previewing(&self) -> bool {
+        self.text_preview.is_some() && self.widget_hover.is_none()
+    }
+
     /// Take a widget part's hover look off (see [`widgets::set_hover`]): the document shows as it
     /// is. Returns the page point the pointer was at, to put the look back for.
     pub(crate) fn end_widget_hover(&mut self) -> Option<figcraft_geom::Point> {

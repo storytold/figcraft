@@ -1323,10 +1323,11 @@ impl Session {
         let Some(live) = self.live.sessions.get(&id).filter(|l| !l.deferred.is_empty() && l.syncing()) else { return };
         let Some(uid) = live.doc_uid else { return };
         // A widget's hover look is no reason to wait: it steps aside and comes back after.
-        let hover = self.docs.iter_mut().find(|d| d.uid == uid).and_then(DocState::end_widget_hover);
-        if self.docs.iter().find(|d| d.uid == uid).is_none_or(busy) {
+        let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
+        if ds.interaction.is_some() || ds.preview.is_some() || ds.text_previewing() {
             return;
         }
+        let hover = ds.end_widget_hover();
         // Your own edits first: the client replays them over what others did.
         self.live_edit(uid, None);
         let Some(live) = self.live.sessions.get_mut(&id) else { return };

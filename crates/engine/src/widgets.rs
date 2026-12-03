@@ -313,11 +313,11 @@ pub fn run_timers(s: &mut Session) -> Vec<String> {
     }
     // The hover look steps aside for the callback and comes back where the pointer still is.
     let Ok(ds) = s.ds_mut() else { return Vec::new() };
-    let hover = ds.end_widget_hover();
-    if ds.interaction.is_some() || ds.text_edit.is_some() || ds.text_preview.is_some() {
+    if ds.interaction.is_some() || ds.text_edit.is_some() || ds.text_previewing() {
         ds.widget_timers.iter_mut().filter(|t| t.due <= now).for_each(|t| t.due = now + TIMER_RETRY);
         return Vec::new();
     }
+    let hover = ds.end_widget_hover();
     let due: Vec<NodeId> = ds.widget_timers.iter().filter(|t| t.due <= now).map(|t| t.widget).collect();
     let mut errors = Vec::new();
     for w in due {

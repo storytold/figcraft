@@ -4,7 +4,7 @@
 //! fit modes are built; panels get sliders, images, progress bars, dividers, sections, disabled
 //! controls and validation messages. Everything is kept through save, reload, duplicating and
 //! export, syncs in a live session (where a timer runs for whoever started it last), works on a
-//! prototype's copy, is refused for plugins written for API 1–3, and junk never panics.
+//! prototype's copy, is refused for plugins written for API 1ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Å“3, and junk never panics.
 //! Test plugins are WAT (see `widgets_tests`): they output their input, then draw what it asks.
 
 use std::sync::{Arc, Mutex};
@@ -26,7 +26,7 @@ use crate::{EngineError, Session};
 
 const CARD: &str = "org.test.card";
 const TIMER: &str = r#"(import "figcraft" "widget_timer" (func $timer (param i32) (result i32)))"#;
-/// A 1×1 PNG.
+/// A 1ÃƒÆ’Ã¢â‚¬â€1 PNG.
 const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
 fn menu() -> Value {
@@ -357,6 +357,25 @@ fn a_timer_calls_back_once_due_and_a_run_of_ticks_is_one_undo_step() {
 }
 
 #[test]
+fn a_timer_that_waits_for_a_drag_keeps_the_hover_look() {
+    let mut s = session();
+    let (w, _) = insert(&mut s);
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    ex(&mut s, "widget.click", json!({"id": w, "target": "start"}));
+    let start = part(&s, w, "Start");
+    pointer(&mut s, PointerKind::Move, start);
+    let ds = s.ds_mut().unwrap();
+    assert!(ds.widget_hover.is_some());
+    ds.interaction = Some(crate::Interaction { label: "Move".into(), doc: ds.doc.clone(), selection: ds.selection.clone() });
+    std::thread::sleep(std::time::Duration::from_millis(130));
+    assert!(run_timers(&mut s).is_empty());
+    let ds = s.ds().unwrap();
+    assert!(ds.widget_hover.is_some() && ds.text_preview.is_some(), "the timer waited and the hover look stayed");
+    assert_eq!(node(&s, start).fills[0].solid_color().unwrap().to_css_hex(), "#00FF00");
+    assert!(next_timer(&s).is_some_and(|t| t > 0.1), "it tries again a little later");
+}
+
+#[test]
 fn timers_are_bounded_and_need_api_4() {
     let ask = |ms: i64| {
         move |w: &mut W| {
@@ -394,7 +413,7 @@ fn richer_layers_are_built() {
     assert_eq!(r["targets"], json!(["start", "stop"]));
     let root = node(&s, w);
     let PaintKind::Gradient(g) = &root.fills[0].kind else { panic!("{:?}", root.fills) };
-    assert_eq!((g.stops.len(), g.from, g.to), (2, (0.0, 0.5), (1.0, 0.5)), "0° runs left to right");
+    assert_eq!((g.stops.len(), g.from, g.to), (2, (0.0, 0.5), (1.0, 0.5)), "0Ãƒâ€šÃ‚Â° runs left to right");
     let EffectKind::DropShadow(shadow) = &root.effects[0].kind else { panic!("{:?}", root.effects) };
     assert_eq!((shadow.offset, shadow.radius), ((1.0, 2.0), 6.0));
     assert_eq!(root.corners.radii, [1.0, 2.0, 3.0, 4.0]);
@@ -414,7 +433,7 @@ fn richer_layers_are_built() {
     let NodeKind::Vector { network } = &vector.kind else { panic!("{:?}", vector.kind) };
     assert!(
         network.vertices.len() >= 3 && (vector.width - 20.0).abs() < 1e-6 && (vector.height - 8.0).abs() < 1e-6,
-        "{} × {}",
+        "{} ÃƒÆ’Ã¢â‚¬â€ {}",
         vector.width,
         vector.height
     );
@@ -683,12 +702,24 @@ fn in_a_live_session_updates_sync_and_a_timer_runs_for_whoever_started_it_last()
     assert_eq!(state(&mut peers[a].0, w), json!({"n": 0}));
     let start = part(&peers[b].0, w, "Start");
     assert_eq!(server.document().node(start).unwrap().fills[0].solid_color().unwrap().to_css_hex(), "#0D99FF");
+    // An update that waits for A's drag leaves the hover look on, and shows once the drag ends.
+    point(&mut peers[a].0, PointerKind::Move, w, "Start");
+    assert!(peers[a].0.ds().unwrap().widget_hover.is_some());
+    let ds = peers[a].0.ds_mut().unwrap();
+    ds.interaction = Some(crate::Interaction { label: "Move".into(), doc: ds.doc.clone(), selection: ds.selection.clone() });
+    ex(&mut peers[b].0, "widget.click", json!({"id": w, "target": "start"}));
+    pump(&mut server, &mut peers);
+    let ds = peers[a].0.ds().unwrap();
+    assert!(ds.widget_hover.is_some() && ds.text_preview.is_some(), "the deferred update kept the hover look");
+    peers[a].0.ds_mut().unwrap().interaction = None;
+    pump(&mut server, &mut peers);
+    assert_eq!(state(&mut peers[a].0, w), json!({"n": 2}), "the update shows once the drag ends");
     // Someone who may only view can't use the widget and runs no timers.
     let v = &mut peers[viewer].0;
     assert!(v.execute("widget.click", &json!({"id": w, "target": "start"})).is_err());
     assert!(v.execute("widget.setText", &json!({"id": w, "input": "title", "text": "no"})).is_err());
     assert!(run_timers(v).is_empty() && next_timer(v).is_none());
-    assert_eq!(state(v, w), json!({"n": 0}));
+    assert_eq!(state(v, w), json!({"n": 2}));
 }
 
 #[test]
