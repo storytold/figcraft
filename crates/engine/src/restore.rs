@@ -235,8 +235,9 @@ impl State {
     /// A window's tabs for a saved session: its open tabs (`open`: each with its document, in
     /// order) and, each in its saved place among them, the online files still on their way to the
     /// restored windows `here` says are this one. One whose tab before it was closed meanwhile goes
-    /// last.
-    pub fn with_joining(&self, open: Vec<(u64, SavedTab)>, here: impl Fn(usize) -> bool) -> Vec<SavedTab> {
+    /// last. With it, which of them is to be in front: one on its way that was (it comes to the
+    /// front when it arrives).
+    pub fn with_joining(&self, open: Vec<(u64, SavedTab)>, here: impl Fn(usize) -> bool) -> (Vec<SavedTab>, Option<usize>) {
         let mine: Vec<&Pending> = self.pending.iter().filter(|p| here(p.window)).collect();
         let waiting = |after: Option<u64>| mine.iter().filter(move |p| p.after == after).map(|p| p.tab.clone());
         let placed: Vec<u64> = open.iter().map(|(uid, _)| *uid).collect();
@@ -246,7 +247,8 @@ impl State {
             tabs.extend(waiting(Some(uid)));
         }
         tabs.extend(mine.iter().filter(|p| p.after.is_some_and(|a| !placed.contains(&a))).map(|p| p.tab.clone()));
-        tabs
+        let front = mine.iter().find(|p| p.front).and_then(|p| tabs.iter().position(|t| *t == p.tab));
+        (tabs, front)
     }
 }
 

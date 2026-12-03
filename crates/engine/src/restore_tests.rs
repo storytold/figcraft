@@ -343,6 +343,11 @@ fn online_files_are_joined_again_and_take_their_place_when_they_arrive() {
     let waiting: Vec<(usize, Option<String>)> = s.restore.joining().map(|(k, t)| (k, t.file.clone())).collect();
     assert_eq!(waiting, [(0, Some("f1".into())), (1, Some("f2".into()))]);
     assert!(s.restore_arrivals().is_empty());
+    // A session saved meanwhile keeps f1 between A and B, and in front of its window, though A shows.
+    let open = s.docs.iter().map(|d| (d.uid, s.saved_tab(d).unwrap())).collect();
+    let (tabs, front) = s.restore.with_joining(open, |k| k == 0);
+    assert_eq!(tabs.iter().map(|t| t.file.is_some()).collect::<Vec<_>>(), [false, true, false]);
+    assert_eq!(front, Some(1), "the tab in front is the one on its way");
 
     // The first arrives: between A and B, in front of its window, with its view.
     arrive(&script, joined[0].0, "f1");
@@ -382,7 +387,7 @@ fn online_files_keep_their_saved_order_whichever_arrives_first_and_in_a_session_
     // The session saved meanwhile: the open tabs with those on their way in their places.
     let snapshot = |s: &Session| {
         let open = s.docs.iter().map(|d| (d.uid, s.saved_tab(d).unwrap())).collect();
-        s.restore.with_joining(open, |k| k == 0).into_iter().map(name).collect::<Vec<_>>()
+        s.restore.with_joining(open, |k| k == 0).0.into_iter().map(name).collect::<Vec<_>>()
     };
     assert_eq!(snapshot(&s), ["A", "f1", "f2", "f3"]);
     // The third arrives, then the second, then the first.
@@ -393,7 +398,7 @@ fn online_files_keep_their_saved_order_whichever_arrives_first_and_in_a_session_
         assert_eq!(snapshot(&s), ["A", "f1", "f2", "f3"], "kept in the saved order after {file} arrived");
     }
     assert_eq!(file_of(&s), ["A", "f1", "f2", "f3"], "the saved order");
-    assert!(s.restore.with_joining(vec![], |_| true).is_empty(), "nothing left on its way");
+    assert_eq!(s.restore.with_joining(vec![], |_| true), (vec![], None), "nothing left on its way");
     let _ = std::fs::remove_dir_all(dir);
 }
 

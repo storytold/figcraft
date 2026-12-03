@@ -150,14 +150,14 @@ pub(crate) fn snapshot(app: &FigApp) -> SavedSession {
         let front = open.iter().find(|(uid, _)| Some(*uid) == active).map(|(_, tab)| tab.clone());
         // Online files still on their way back stay tabs of their windows, in their places (of the
         // main window, when theirs is gone).
-        let mut tabs = app.session.restore.with_joining(open, |k| wins.restored(k) == id);
+        let (mut tabs, waiting_front) = app.session.restore.with_joining(open, |k| wins.restored(k) == id);
         tabs.truncate(figcraft_engine::restore::MAX_TABS);
         SavedWindow {
             rect: geo.rect(),
             maximized: geo.maximized,
             fullscreen: geo.fullscreen,
             monitor: geo.rect().and_then(|r| monitor_of(r, &app.monitors)),
-            front: tabs.iter().position(|t| Some(t) == front.as_ref()).unwrap_or(0),
+            front: waiting_front.or_else(|| tabs.iter().position(|t| Some(t) == front.as_ref())).filter(|i| *i < tabs.len()).unwrap_or(0),
             tabs,
             left_tab: left_id(ui.left_tab).into(),
             right_tab: right_id(ui.right_tab).into(),
