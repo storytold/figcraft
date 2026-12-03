@@ -97,6 +97,10 @@ fn bad_arguments_exit_2_without_panicking() {
         // An attached app confines itself: roots go to `figcraft --control`.
         &["mcp", "--attach", "7979", "--automation-read-root", "."],
         &["mcp", "--automation-write-root"],
+        // `--when-closed` is about the open window: a headless or attached session has none.
+        &["mcp", "--when-closed", "sometimes"],
+        &["mcp", "--headless", "--when-closed", "error"],
+        &["mcp", "--attach", "7979", "--when-closed", "launch"],
         &["convert", "a"],
     ] {
         let out = bin().args(args).output().unwrap();

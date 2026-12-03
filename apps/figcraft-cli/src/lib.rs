@@ -205,6 +205,7 @@ fn mcp_plan(a: &McpArgs, allowed: &dyn Fn() -> bool) -> CliResult<McpPlan> {
                 servers,
                 timeout,
                 launch,
+                when_closed: a.when_closed,
                 consent: Box::new(live::launcher_allows),
             }))
         }
@@ -215,6 +216,10 @@ fn mcp_plan(a: &McpArgs, allowed: &dyn Fn() -> bool) -> CliResult<McpPlan> {
 fn mcp(plan: McpPlan, io: &mut Io) -> CliResult<i32> {
     let (backend, roots): (Box<dyn figcraft_mcp::Backend>, _) = match plan {
         McpPlan::Attach { addr, timeout } => {
+            errln!(
+                io,
+                "figcraft-cli: `mcp --attach` is deprecated and goes in a future release: plain `figcraft-cli mcp` finds the open FigCraft window while the ArtCraft Launcher lets agents use it"
+            );
             let no_app = |e: std::io::Error| format!("can't reach the FigCraft app at {addr}: {e} (start it with `figcraft --control PORT`)");
             let mut b = figcraft_mcp::Attached::connect(&addr).map_err(no_app)?;
             if let Some(token) = attach_token(&addr, &live::control_app()) {
@@ -376,6 +381,7 @@ mod mcp_roots_tests {
         McpArgs {
             attach: attach.map(str::to_string),
             headless,
+            when_closed: None,
             timeout: None,
             automation_allow_servers: Vec::new(),
             roots: RootArgs { automation_read_root: own(read), automation_write_root: own(write) },
@@ -397,6 +403,11 @@ mod mcp_roots_tests {
         assert_eq!(live.read_roots, [std::path::PathBuf::from("in")]);
         assert_eq!(live.write_roots, [std::path::PathBuf::from("out"), std::path::PathBuf::from("more")], "every write root is kept");
         assert!(matches!(mcp_plan(&args(None, false, &[], &[]), &on), Ok(McpPlan::Live(_))));
+        // `--when-closed` overrides the app's setting for this session.
+        let mut closed = args(None, false, &[], &[]);
+        closed.when_closed = Some(figcraft_engine::WhenAppClosed::Error);
+        let Ok(McpPlan::Live(live)) = mcp_plan(&closed, &on) else { panic!("live") };
+        assert_eq!(live.when_closed, Some(figcraft_engine::WhenAppClosed::Error));
     }
 
     // #2783: every client configuration docs/mcp.md shows starts without the launcher's switch;

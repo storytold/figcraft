@@ -49,6 +49,10 @@ craft-window = { git = "https://github.com/storytold/craft-libs", rev = "d45308b
 # the connection file the app publishes and the `figcraft-cli mcp` side that finds the open window
 # (craft-libs; #2740).
 craft-control = { git = "https://github.com/storytold/craft-libs", rev = "d45308b704a4c60e3538c38294b911ba6fa514f0", features = ["agents"] }
+# The window side of agents in the open window: the control server, token and connection file the
+# launcher's switch turns on and off (`AgentLink`), the Agents page of Preferences, and the challenge
+# sign-in `figcraft-cli mcp` answers it with (craft-libs; #2963). Features are chosen per crate.
+craft-automation = { git = "https://github.com/storytold/craft-libs", rev = "d45308b704a4c60e3538c38294b911ba6fa514f0" }
 # craft-update: app-specific pretend versions apply to startup and manual checks.
 craft-update = { git = "https://github.com/storytold/craft-libs", version = "=0.1.0", rev = "d45308b704a4c60e3538c38294b911ba6fa514f0", features = ["ui"] }
 # The suite's font store: exact lookup of a missing font in the pinned Google Fonts and Noto

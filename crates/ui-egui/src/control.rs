@@ -1637,11 +1637,19 @@ fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Re
         }
         "window.list" => Ok(crate::windows::list(app)),
         "window.focus" => crate::windows::focus(app, ctx, p.get("id").and_then(Value::as_u64).ok_or("`id` required")?),
+        // The folders this request may open from and save to (`figcraft-cli mcp`'s `agent_folders`).
+        #[cfg(not(target_arch = "wasm32"))]
+        "agent.folders" => Ok(figcraft_engine::file_access::folders_answer(figcraft_engine::file_access::current().as_deref())),
         "ui.inspect" => {
             let mut v = app.inspect();
             // The name of the control with the keyboard (what a screen reader announces).
             if let Some(f) = v.get_mut("focus") {
                 f["control"] = json!(crate::a11y::focused_name(ctx));
+            }
+            // Where the agents link stands: the port agents connect on, or why they can't.
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(agents) = &app.agents {
+                v["agentLink"] = json!(agents.status());
             }
             Ok(v)
         }

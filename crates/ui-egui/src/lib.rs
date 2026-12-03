@@ -15,6 +15,8 @@ pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
 };
 
 pub mod a11y;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod agents;
 pub mod bidi;
 pub mod canvas;
 pub mod channel;
@@ -49,6 +51,8 @@ pub mod windows;
 
 #[cfg(test)]
 mod agent_roots_tests;
+#[cfg(test)]
+mod agents_preferences_tests;
 #[cfg(test)]
 mod board_connect_tests;
 #[cfg(test)]
@@ -602,6 +606,8 @@ pub struct UiState {
     /// The tab the About window shows.
     pub about_tab: dialogs::AboutTab,
     pub preferences: bool,
+    /// The AI agents window, opened from Preferences (desktop, with the suite's `AI-MCP` flag).
+    pub agent_settings: bool,
     /// A menu command that needs a value before the engine can run it.
     pub menu_input: Option<dialogs::MenuInput>,
     /// File ▸ Rename: the file name in the left panel starts its inline rename on the next frame.
@@ -849,6 +855,7 @@ impl Default for UiState {
             about: false,
             about_tab: dialogs::AboutTab::About,
             preferences: false,
+            agent_settings: false,
             menu_input: None,
             rename_file: false,
             ui_scale: ui_scale::plan(1.0, None, None),
@@ -1016,6 +1023,10 @@ pub struct FigApp {
     /// The automation roots the app was started with: every frame and control request runs
     /// confined to them ([`windows::guard`]).
     pub automation_roots: Option<Arc<figcraft_engine::file_access::Roots>>,
+    /// Agents in the open window through the ArtCraft Launcher's switch (#2963); `None` in a
+    /// Nightly, which never opens the control channel, and in tests.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub agents: Option<agents::Agents>,
     /// The active-document id when synthetic input was queued: a batch is dropped when the file
     /// changed before a UI pass applied it.
     pub(crate) control_input_doc: Option<u64>,

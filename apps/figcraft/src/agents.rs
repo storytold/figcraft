@@ -1,32 +1,38 @@
-//! AI agents in the open window, through the ArtCraft Launcher's switch (#2740): while the
-//! launcher's *Let AI agents use Craft apps* names FigCraft (with the suite's `AI-MCP` flag), the
-//! app serves its control channel on a free loopback port with a token in an owner-only file and
-//! publishes `agent-connection.json` in its settings folder, where `figcraft-cli mcp` finds it.
-//! When the switch turns off, the listener stops and the file goes, with no restart. FigCraft has
-//! no agents switch of its own: the launcher's is the person's consent for every Craft app. What
-//! agents ask for there is confined to the agent folder (`Documents/ArtCraft/Agents/FigCraft`),
-//! unless the app was started with automation roots of its own, which then apply.
+//! The control channel's tokens, and agents in the open window through the ArtCraft Launcher's
+//! switch (#2963).
 //!
-//! `--control PORT` still opens the channel on that port for scripts ([`serve_port`]), with a token
-//! too.
+//! While the launcher's *Let AI agents use Craft apps* names FigCraft (with the suite's `AI-MCP`
+//! flag), the framework's link (`figcraft_ui_egui::agents`, over `craft_automation::agents::AgentLink`)
+//! serves an agents channel on loopback with a token, the challenge handshake and
+//! `agent-connection.json` in the settings folder, where `figcraft-cli mcp` finds it; it stops, and
+//! the file goes, when the switch turns off. FigCraft only forwards its requests to its own control
+//! methods ([`link`]), each confined to the agent folders (`Documents/ArtCraft/Agents/FigCraft`
+//! unless Preferences name others), or to the app's own automation roots when it was started with
+//! some. FigCraft has no agents switch of its own: the launcher's is the person's consent for every
+//! Craft app.
+//!
+//! `--control PORT` still opens FigCraft's own channel on that port for scripts ([`serve_port`]),
+//! with a token too; such a window takes no agents through the switch.
 
 use std::ffi::OsString;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use craft_control::agents::{self, AgentSwitch, Connection};
+use craft_control::agents::AgentSwitch;
 use craft_control::auth;
+use figcraft_engine::events::EventLog;
 use figcraft_engine::file_access::Roots;
+use figcraft_ui_egui::ControlRequest;
+use figcraft_ui_egui::agents::{Agents, Folders, LAUNCHER_APP_ID};
 
-use crate::control_server::Running;
+use crate::control_server::{self, Running};
 
-/// FigCraft's id in the ArtCraft Launcher's catalog and app list.
-pub const LAUNCHER_APP_ID: &str = "figcraft";
-/// The app's name in the connection file and in messages.
+/// The app's name in messages.
 const APP_NAME: &str = "FigCraft";
-/// The port in messages about `--control`; agents get any free port, named in the connection file.
+/// The port in messages about `--control`; agents get the port Preferences name (any free one by
+/// default), written in the connection file.
 const DEFAULT_PORT: u16 = 7979;
 
 /// Where FigCraft's token files live and which environment it reads (`FIGCRAFT_CONTROL_DIR`,
@@ -84,117 +90,36 @@ fn serve_port_with(app: &auth::App, write_token: WriteToken, port: u16, busy: Du
     serve(listener, token, None).map_err(|e| format!("can't start the control server: {e}"))
 }
 
-/// The listener the launcher's switch turns on and off.
-struct Listening {
-    running: Running,
-    token_file: PathBuf,
-    token: String,
+/// Where agent requests go in this app: the UI's control queue, woken through `ctx`, with the
+/// session's event log for `events.poll`.
+pub struct Sink {
+    pub queue: Arc<Mutex<Vec<ControlRequest>>>,
+    pub ctx: Arc<Mutex<Option<egui::Context>>>,
+    pub events: Arc<EventLog>,
 }
 
-/// The launcher's switch for FigCraft and the listener it governs.
-pub struct Agents {
-    switch: AgentSwitch,
-    /// The settings folder: connection file and token file.
-    dir: PathBuf,
-    listening: Option<Listening>,
-    /// The last start failed: tried again only after the switch has been off.
-    failed: bool,
-    write_token: WriteToken,
-    /// The folder agents' requests are confined to; `None` when the app was started with
-    /// automation roots of its own, which apply instead.
-    folder: Option<PathBuf>,
-    /// The app has no roots of its own, and no agent folder could be found: agents stay out.
-    no_folder: bool,
-}
-
-impl Agents {
-    /// Watch the launcher's switch, removing a connection file a crashed launch left in `dir`;
-    /// `wake` asks the window for a frame, where [`Self::tick`] sees the change. `own_roots`: the
-    /// app was started with automation roots, which confine agents too.
-    pub fn watch(dir: PathBuf, own_roots: bool, wake: impl Fn() + Send + 'static) -> Self {
-        agents::remove_stale_connection(&dir);
-        let mut agents = Self::with_switch(dir, AgentSwitch::watch(LAUNCHER_APP_ID, wake));
-        if !own_roots {
-            agents.folder = agents::default_folder(APP_NAME);
-            agents.no_folder = agents.folder.is_none();
-        }
-        agents
-    }
-
-    fn with_switch(dir: PathBuf, switch: AgentSwitch) -> Self {
-        Self { switch, dir, listening: None, failed: false, write_token: owner_only, folder: None, no_folder: false }
-    }
-
-    /// The roots agents' requests are confined to: the agent folder, made when missing.
-    fn roots(&self) -> Result<Option<Arc<Roots>>, String> {
-        if self.no_folder {
-            return Err("no Documents folder for the agent folder, so agents stay out".into());
-        }
-        let Some(folder) = &self.folder else { return Ok(None) };
-        std::fs::create_dir_all(folder).map_err(|e| format!("can't make the agent folder {}: {e}", folder.display()))?;
-        let folder = [folder.display().to_string()];
-        Ok(Some(Arc::new(Roots::new(&folder, &folder)?)))
-    }
-
-    /// Follow the switch: start listening when it allows agents, stop when it doesn't. Cheap
-    /// enough for every frame (one atomic read while nothing changes).
-    pub fn tick(&mut self, serve: Serve) {
-        let allowed = self.switch.allows(false);
-        if !allowed {
-            self.failed = false;
-            self.stop();
-        } else if self.listening.is_none() && !self.failed {
-            match self.start(serve) {
-                Ok(l) => {
-                    log::info!("agents: listening on 127.0.0.1:{} for the ArtCraft Launcher's agents", l.running.port());
-                    self.listening = Some(l);
-                }
-                Err(e) => {
-                    log::error!("agents: {e}");
-                    self.failed = true;
-                }
-            }
-        }
-    }
-
-    fn start(&self, serve: Serve) -> Result<Listening, String> {
-        let roots = self.roots()?;
-        let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| format!("can't listen on loopback: {e}"))?;
-        let port = listener.local_addr().map_err(|e| format!("the listener has no port: {e}"))?.port();
-        let app = control_app();
-        let token = launch_token(&app).ok_or("no random token could be made")?;
-        let token_file = self.dir.join(agents::TOKEN_FILE);
-        (self.write_token)(&app, &token_file, &token).map_err(|e| format!("can't write the token file {}: {e}", token_file.display()))?;
-        let running = match serve(listener, token.clone(), roots) {
-            Ok(r) => r,
+/// The window's agents link: it keeps its token and connection file in `settings_dir`, follows
+/// `switch`, and hands the requests of each server it starts to [`control_server::forward_agents`].
+/// Each request runs confined to the agent folders, or with `own_roots` (the app was started with
+/// automation roots) to the app's own roots, as before.
+pub fn link(settings_dir: Option<PathBuf>, switch: AgentSwitch, own_roots: bool, sink: Sink) -> Agents {
+    let version = format!("{APP_NAME} {}", env!("CARGO_PKG_VERSION"));
+    let forward = move |requests, folders: Folders| -> Option<Box<dyn std::any::Any>> {
+        let roots = move || (!own_roots).then(|| folders.lock().unwrap_or_else(PoisonError::into_inner).clone());
+        match control_server::forward_agents(requests, roots, sink.queue.clone(), sink.ctx.clone(), sink.events.clone()) {
+            Ok(forwarding) => Some(Box::new(forwarding)),
             Err(e) => {
-                auth::remove_token_file(&token_file, &token);
-                return Err(format!("can't start the control server: {e}"));
+                log::error!("agents: can't forward the agents channel's requests: {e}");
+                None
             }
-        };
-        if let Err(e) = agents::write_connection(&self.dir, &Connection::new(port, token_file.clone(), APP_NAME)) {
-            running.stop();
-            auth::remove_token_file(&token_file, &token);
-            return Err(format!("can't write {}: {e}", self.dir.join(agents::CONNECTION_FILE).display()));
         }
-        Ok(Listening { running, token_file, token })
-    }
-
-    /// Stop listening and remove this launch's connection file and token file.
-    pub fn stop(&mut self) {
-        if let Some(l) = self.listening.take() {
-            l.running.stop();
-            agents::remove_connection(&self.dir, std::process::id());
-            auth::remove_token_file(&l.token_file, &l.token);
-            log::info!("agents: stopped listening");
-        }
-    }
+    };
+    Agents::new(settings_dir, version, switch, Box::new(forward))
 }
 
-impl Drop for Agents {
-    fn drop(&mut self) {
-        self.stop();
-    }
+/// The launcher's switch for FigCraft; `wake` asks the window for a frame when it changes.
+pub fn switch(wake: impl Fn() + Send + 'static) -> AgentSwitch {
+    AgentSwitch::watch(LAUNCHER_APP_ID, wake)
 }
 
 #[cfg(test)]

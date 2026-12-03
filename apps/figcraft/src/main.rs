@@ -71,6 +71,8 @@ use serde_json::json;
 /// The app state lives in [`figcraft_ui_egui::windows`] (other windows draw it too).
 struct App {
     queue: Arc<Mutex<Vec<ControlRequest>>>,
+    /// The control server `--control PORT` started, stopped when the app closes.
+    control: Option<control_server::Running>,
     ctx_slot: Arc<Mutex<Option<egui::Context>>>,
     /// The window title last sent: a viewport command asks for another frame, so it's only sent
     /// when the title changes (sending it every frame kept an idle window redrawing).
@@ -95,9 +97,6 @@ struct App {
     /// earlier session's record stays for the next start to report (a renderer failure before the
     /// first frame must not acknowledge it).
     nightly_notice_pending: bool,
-    /// The ArtCraft Launcher's agents switch and the listener it turns on and off (#2740); `None`
-    /// in a Nightly, which never opens the control channel, or with no settings folder.
-    agents: Option<agents::Agents>,
 }
 
 impl eframe::App for App {
@@ -112,12 +111,6 @@ impl eframe::App for App {
             }
         }
         let title = with_app(|fig| {
-            if let Some(agents) = self.agents.as_mut() {
-                let (queue, slot, events) = (&self.queue, &self.ctx_slot, &fig.session.events);
-                agents.tick(&mut |listener, token, roots| {
-                    control_server::serve_listener(listener, token, roots, queue.clone(), slot.clone(), events.clone())
-                });
-            }
             control_server::drain_queue(&self.queue, &mut fig.control_queue);
             if let Some(files) = &mut self.files {
                 figcraft_ui_egui::windows::guard(fig, ctx, |fig| files.poll(fig, ctx));
@@ -192,9 +185,10 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
-        // Agents can't reach a closing app: its connection file goes first.
-        if let Some(agents) = self.agents.as_mut() {
-            agents.stop();
+        // Agents and scripts can't reach a closing app: its connection file goes first.
+        with_app(|fig| fig.agents = None);
+        if let Some(control) = self.control.take() {
+            control.stop();
         }
         // With the app out of reach (busy), its recovery copies stay for the next start.
         let copies = recovery::lock(&self.recovery).take();
@@ -483,18 +477,23 @@ fn main() -> eframe::Result {
         figcraft_ui_egui::live::open_invite(&mut fig, link);
     }
     let queue: Arc<Mutex<Vec<ControlRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut control = None;
     if let Some(p) = port {
         let (q, slot, events) = (queue.clone(), ctx_slot.clone(), fig.session.events.clone());
         match agents::serve_port(p, graphics::port_wait(), &mut |listener, token, roots| {
             control_server::serve_listener(listener, token, roots, q.clone(), slot.clone(), events.clone())
         }) {
-            Ok(_) => eprintln!("FigCraft control server listening on 127.0.0.1:{p}"),
+            Ok(running) => {
+                eprintln!("FigCraft control server listening on 127.0.0.1:{}", running.port());
+                control = Some(running);
+            }
             Err(e) => {
                 log::error!("control server: {e}");
                 eprintln!("FigCraft control server on port {p}: {e}");
             }
         }
     }
+    let (agent_queue, agent_slot) = (queue.clone(), ctx_slot.clone());
     let icon = services::window_icon();
     // The app id is the Wayland app_id and the X11 window class on Linux: the desktop entry's name
     // and StartupWMClass (FreeBSD's package matches the binary's name instead).
@@ -568,6 +567,21 @@ fn main() -> eframe::Result {
                 graphics.opened(&state.adapter.get_info())?;
             }
             with_app(|fig| fig.services.set_egui_context(&cc.egui_ctx));
+            // Agents in the open window, through the ArtCraft Launcher's switch: not in a Nightly,
+            // which never opens the control channel; a window started with `--control` keeps that
+            // channel for the whole run and takes no agents through the switch.
+            if !nightly {
+                let ctx = cc.egui_ctx.clone();
+                let switch = agents::switch(move || ctx.request_repaint());
+                with_app(|fig| {
+                    let sink = agents::Sink { queue: agent_queue.clone(), ctx: agent_slot.clone(), events: fig.session.events.clone() };
+                    let link = agents::link(services::config_dir(), switch, own_roots, sink);
+                    fig.agents = Some(match port {
+                        Some(p) => link.launched_with_control(p),
+                        None => link,
+                    });
+                });
+            }
             // Install the macOS app and Window menus through craft-menu: Quit (⌘Q) still asks the app
             // before closing (#857), and registering the Window menu lets AppKit attach Move & Resize
             // (Fn+Ctrl+Arrow window tiling) and the live window list.
@@ -575,6 +589,7 @@ fn main() -> eframe::Result {
             let native_menu = install_macos_menu(&cc.egui_ctx);
             Ok(Box::new(App {
                 queue,
+                control,
                 ctx_slot,
                 title: String::new(),
                 files,
@@ -582,14 +597,6 @@ fn main() -> eframe::Result {
                 nightly: exit_record,
                 nightly_notice: exit_notice,
                 nightly_notice_pending,
-                agents: if nightly {
-                    None
-                } else {
-                    services::config_dir().map(|dir| {
-                        let ctx = cc.egui_ctx.clone();
-                        agents::Agents::watch(dir, own_roots, move || ctx.request_repaint())
-                    })
-                },
                 // The custom title bar's undecorated window must stay borderless, or its caption
                 // and border offset the content and the pointer on some Windows systems (#1343).
                 window_frame: window_frame::WindowFrame::new(custom_titlebar),

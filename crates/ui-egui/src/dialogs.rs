@@ -372,11 +372,21 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                 let note = trf("{language}: draft translation, waiting for a native speaker's review.", &[("language", &lang.name)]);
                 crate::widgets::label(ui, &note, t.text_secondary);
             }
+            // What agents the ArtCraft Launcher's switch lets in may do, in a window of its own.
+            #[cfg(not(target_arch = "wasm32"))]
+            if app.agents.as_ref().is_some_and(crate::agents::Agents::mcp_flag) {
+                ui.add_space(8.0);
+                if crate::widgets::button(ui, tr("AI agents…"), false, true).clicked() {
+                    app.ui.agent_settings = true;
+                }
+            }
         });
         if !open {
             app.ui.preferences = false;
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    agent_settings(app, ctx);
     crate::shortcuts_panel::show(app, ctx);
     if let Some((mut find, mut replace)) = app.ui.find.clone() {
         let mut open = true;
@@ -432,6 +442,46 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     crate::windows::confirm_close(app, ctx);
     crate::windows::confirm_close_tab(app, ctx);
     crate::import_report::show_retry(app, ctx);
+}
+
+/// Preferences › AI agents…: the shared Agents page over the saved agent settings, shown with the
+/// suite's `AI-MCP` flag (the ArtCraft Launcher's switch decides; the page has no switch of its
+/// own). A change runs `pref.agents`, which keeps it in the preferences, where `figcraft-cli mcp`
+/// reads it too.
+#[cfg(not(target_arch = "wasm32"))]
+fn agent_settings(app: &mut FigApp, ctx: &Context) {
+    use craft_automation::ui::agents::AgentsPage;
+    use craft_ui::patterns::preferences::SettingsDraft;
+    const PAGE: &str = "agents";
+    let Some(status) = app.agents.as_ref().filter(|a| a.mcp_flag()).map(|a| a.status().clone()) else {
+        app.ui.agent_settings = false;
+        return;
+    };
+    if !app.ui.agent_settings {
+        return;
+    }
+    let settings = app.session.prefs.agents.clone();
+    let mut next = None;
+    let mut open = true;
+    window(tr("AI agents"), ctx).open(&mut open).show(ctx, |ui| {
+        ui.set_width(420.0);
+        let mut draft = SettingsDraft::default();
+        if draft.replace(&json!({ PAGE: &settings })).is_err() {
+            return;
+        }
+        if AgentsPage::new(PAGE, &mut draft, &status).mcp_flag(true).show(ui).changed {
+            next = draft.get::<figcraft_engine::AgentSettings>(PAGE).filter(|next| *next != settings);
+        }
+    });
+    if let Some(next) = next {
+        app.run(
+            "pref.agents",
+            json!({"controlPort": next.control_port, "readRoot": next.read_root, "writeRoot": next.write_root, "whenAppClosed": next.when_app_closed}),
+        );
+    }
+    if !open {
+        app.ui.agent_settings = false;
+    }
 }
 
 /// Preferences ▸ Interface size: a size relative to the system's display scale (100 % is the

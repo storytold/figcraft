@@ -59,6 +59,11 @@ impl Roots {
         Ok(Self { read: resolve("--automation-read-root", read)?, write: resolve("--automation-write-root", write)?, allowed_servers: Vec::new() })
     }
 
+    /// Roots that let nothing be read or written: for agents whose folders couldn't be opened.
+    pub fn none() -> Self {
+        Self { read: Vec::new(), write: Vec::new(), allowed_servers: Vec::new() }
+    }
+
     /// Also allow headless collaboration joins to explicitly approved servers.
     pub fn with_allowed_servers(mut self, servers: Vec<String>) -> Self {
         self.allowed_servers = servers;
@@ -109,6 +114,29 @@ impl Roots {
             "allowedServers": self.allowed_servers
         })
     }
+
+    /// The folder files may be opened from (the first read root, else the first write root) and
+    /// the one they may be saved to (the first write root): what `agent_folders` names.
+    pub fn folders(&self) -> (Option<&Path>, Option<&Path>) {
+        let write = self.write.first().map(PathBuf::as_path);
+        (self.read.first().map(PathBuf::as_path).or(write), write)
+    }
+}
+
+/// The `agent_folders` answer (`agent.folders`) for requests confined to `roots`: the suite's
+/// `{read_folder, write_folder}` (`null` for a direction they may not use) with `confined`
+/// (`false`: not confined, as on the `--control` channel of an app started without roots).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn folders_answer(roots: Option<&Roots>) -> serde_json::Value {
+    let mut folders = craft_control::agents::AgentFolders::default();
+    // As the person typed them, without the `\\?\` a resolved Windows path carries.
+    if let Some((read, write)) = roots.map(Roots::folders) {
+        folders.read = read.map(|p| PathBuf::from(shown(p)));
+        folders.write = write.map(|p| PathBuf::from(shown(p)));
+    }
+    let mut answer = craft_control::agents::folders_answer(&folders);
+    answer["confined"] = serde_json::json!(roots.is_some());
+    answer
 }
 
 /// `path` as a refusal names it. A relative path also says what it was taken as: it is made absolute
