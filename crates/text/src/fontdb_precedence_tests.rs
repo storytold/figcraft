@@ -119,10 +119,7 @@ fn installing_another_version_does_not_reflow_fixed_width_text() {
 /// a near style drawn in its place is no record of the font the file names.
 #[test]
 fn a_style_has_an_identity_only_when_its_own_face_or_named_instance_is_here() {
-    let Some(bytes) = stand_in() else {
-        eprintln!("skipping: no font to stand in");
-        return;
-    };
+    let bytes = stand_in();
     let mut db = FontDb::default();
     db.add(face(bytes, false, "Regular", "Brand-Regular"));
     let regular = db.identity("Brand Sans", "Regular").map(|i| i.postscript);
