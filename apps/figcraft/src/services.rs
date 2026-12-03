@@ -442,11 +442,23 @@ const CLIPBOARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2)
 /// timeout of its own, so an app that hangs must not hang the window too.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn read_clipboard<T: Send + 'static>(_: &mut arboard::Clipboard, read: fn(&mut arboard::Clipboard) -> Option<T>) -> Option<T> {
+    read_on_helper(read, None).recv_timeout(CLIPBOARD_TIMEOUT).ok().flatten()
+}
+
+/// Read the clipboard on a helper thread with its own handle; `ctx` repaints once it's read.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn read_on_helper<T: Send + 'static>(
+    read: fn(&mut arboard::Clipboard) -> Option<T>,
+    ctx: Option<egui::Context>,
+) -> std::sync::mpsc::Receiver<Option<T>> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(arboard::Clipboard::new().ok().and_then(|mut c| read(&mut c)));
+        if let Some(ctx) = ctx {
+            ctx.request_repaint();
+        }
     });
-    rx.recv_timeout(CLIPBOARD_TIMEOUT).ok().flatten()
+    rx
 }
 
 /// Read the clipboard (the system's own reads don't wait on the app that copied).
@@ -530,6 +542,24 @@ impl Services for Desktop {
     }
     fn clipboard_get_text(&mut self) -> Option<String> {
         read_clipboard(self.clipboard.as_mut()?, |c| c.get_text().ok())
+    }
+    /// The window keeps running while the helper reads: when this app copied, only it can hand
+    /// the text over, and a wait here would hold it up for the whole timeout (#2021).
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn clipboard_read_text(&mut self) -> figcraft_ui_egui::TextFuture {
+        use std::sync::mpsc::TryRecvError;
+        use std::task::Poll;
+        let rx = read_on_helper(|c| c.get_text().ok(), self.egui_ctx.clone());
+        // A read that never answers gives up as `read_clipboard` does: a frame comes then to say so.
+        let until = std::time::Instant::now() + CLIPBOARD_TIMEOUT;
+        if let Some(ctx) = &self.egui_ctx {
+            ctx.request_repaint_after(CLIPBOARD_TIMEOUT);
+        }
+        Box::pin(std::future::poll_fn(move |_| match rx.try_recv() {
+            Ok(text) => Poll::Ready(text),
+            Err(TryRecvError::Empty) if std::time::Instant::now() < until => Poll::Pending,
+            Err(_) => Poll::Ready(None),
+        }))
     }
     fn clipboard_get_html(&mut self) -> Option<String> {
         read_clipboard(self.clipboard.as_mut()?, |c| c.get().html().ok())

@@ -53,6 +53,12 @@ pub trait Services {
     fn clipboard_get_text(&mut self) -> Option<String> {
         None
     }
+    /// The system clipboard's text, read without holding up the window: a command that brings no
+    /// paste event (Paste to replace) reads it here. The browser can't read it any other way, and
+    /// where a read waits on the app that copied, that app can be this one.
+    fn clipboard_read_text(&mut self) -> TextFuture {
+        Box::pin(std::future::ready(self.clipboard_get_text()))
+    }
     fn clipboard_get_html(&mut self) -> Option<String> {
         None
     }
@@ -129,6 +135,10 @@ pub enum Delivery {
 }
 
 pub type DialogFuture = Pin<Box<dyn Future<Output = Option<PathBuf>>>>;
+
+/// The clipboard's text once it's read ([`Services::clipboard_read_text`]); `None` when it holds
+/// none or couldn't be read.
+pub type TextFuture = Pin<Box<dyn Future<Output = Option<String>>>>;
 
 /// A picked file's name and contents ([`Services::pick_open_contents`]); `None` when the picker
 /// was cancelled, `Err` with what to tell the user when the file couldn't be read.

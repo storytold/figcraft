@@ -212,7 +212,12 @@ impl FigApp {
     }
 
     /// [`FigApp::start_dialog`] for any kind of pick.
-    fn start_pick(&mut self, start: impl FnOnce(&mut dyn Services) -> PickFuture, pin: bool, done: impl FnOnce(&mut FigApp, Picked) + 'static) {
+    pub(crate) fn start_pick(
+        &mut self,
+        start: impl FnOnce(&mut dyn Services) -> PickFuture,
+        pin: bool,
+        done: impl FnOnce(&mut FigApp, Picked) + 'static,
+    ) {
         if self.pending_dialog.is_some() {
             return;
         }
