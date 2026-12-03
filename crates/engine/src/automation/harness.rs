@@ -394,13 +394,15 @@ fn merge_json_config(existing: Option<&str>, cli_bin: &str, port: Option<u16>) -
     let obj = root.as_object_mut().ok_or_else(|| "existing config root is not a JSON object".to_string())?;
     let servers = obj.entry("mcpServers").or_insert_with(|| json!({}));
     let servers_obj = servers.as_object_mut().ok_or_else(|| "`mcpServers` in config is not a JSON object".to_string())?;
-    servers_obj.insert(
-        "figcraft".to_string(),
-        json!({
-            "command": cli_bin,
-            "args": mcp_args_for(cli_bin, port),
-        }),
-    );
+    // Only `command` and `args` are ours: keep the user's `env`, `cwd`, timeouts and the rest.
+    let entry = servers_obj.entry("figcraft").or_insert_with(|| json!({}));
+    if !entry.is_object() {
+        *entry = json!({});
+    }
+    if let Some(entry) = entry.as_object_mut() {
+        entry.insert("command".to_string(), json!(cli_bin));
+        entry.insert("args".to_string(), json!(mcp_args_for(cli_bin, port)));
+    }
     let mut out = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
     out.push('\n');
     Ok(out)
@@ -415,8 +417,15 @@ fn merge_codex_toml(existing: Option<&str>, cli_bin: &str, port: Option<u16>) ->
     let mut out_lines: Vec<&str> = Vec::new();
     let mut in_figcraft = false;
     let mut replaced = false;
+    // Bracket depth of a multi-line `args = [...]` being dropped.
+    // shortcut: brackets inside quoted args are counted too; switch to a TOML parser if that bites.
+    let mut skip_depth = 0i32;
     for line in text.lines() {
         let trimmed = line.trim();
+        if skip_depth > 0 {
+            skip_depth += bracket_depth(trimmed);
+            continue;
+        }
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             if trimmed == "[mcp_servers.figcraft]" {
                 in_figcraft = true;
@@ -431,9 +440,18 @@ fn merge_codex_toml(existing: Option<&str>, cli_bin: &str, port: Option<u16>) ->
                 in_figcraft = false;
             }
         }
-        if !in_figcraft {
-            out_lines.push(line);
+        if in_figcraft {
+            // Only `command` and `args` are ours: keep the user's `env`, `cwd`, timeouts and the rest.
+            match trimmed.split_once('=').map(|(k, v)| (k.trim(), v.trim())) {
+                Some(("command", _)) => continue,
+                Some(("args", value)) => {
+                    skip_depth = bracket_depth(value);
+                    continue;
+                }
+                _ => {}
+            }
         }
+        out_lines.push(line);
     }
     let mut result = out_lines.join("\n");
     if !result.ends_with('\n') {
@@ -446,6 +464,17 @@ fn merge_codex_toml(existing: Option<&str>, cli_bin: &str, port: Option<u16>) ->
         result.push_str(&block);
     }
     result
+}
+
+/// Net `[` minus `]` on a line, to follow a TOML array across lines.
+fn bracket_depth(text: &str) -> i32 {
+    text.chars()
+        .map(|c| match c {
+            '[' => 1,
+            ']' => -1,
+            _ => 0,
+        })
+        .sum()
 }
 
 #[cfg(test)]
@@ -496,6 +525,49 @@ args = ["serve"]
         let (ok2, port2) = inspect_codex_toml(&updated);
         assert!(ok2);
         assert_eq!(port2, Some(47999));
+    }
+
+    #[test]
+    fn merges_codex_toml_keeping_the_users_figcraft_settings() {
+        let existing = r#"[mcp_servers.figcraft]
+command = "/old/figcraft-cli"
+args = [
+  "mcp",
+  "--attach",
+  "1",
+]
+cwd = "/work"
+startup_timeout_sec = 30
+
+[mcp_servers.figcraft.env]
+FOO = "bar"
+"#;
+        let merged = merge_codex_toml(Some(existing), "/bin/figcraft-cli", Some(47800));
+        assert!(merged.contains("cwd = \"/work\""), "{merged}");
+        assert!(merged.contains("startup_timeout_sec = 30"), "{merged}");
+        assert!(
+            merged.contains(
+                "[mcp_servers.figcraft.env]
+FOO = \"bar\""
+            ),
+            "{merged}"
+        );
+        assert!(!merged.contains("/old/figcraft-cli"), "{merged}");
+        assert!(!merged.contains("\"1\""), "{merged}");
+        assert_eq!(merged.matches("command =").count(), 1, "{merged}");
+        assert_eq!(merged.matches("args =").count(), 1, "{merged}");
+        assert_eq!(inspect_codex_toml(&merged), (true, Some(47800)));
+    }
+
+    #[test]
+    fn merges_json_keeping_the_users_figcraft_settings() {
+        let existing = r#"{"mcpServers": {"figcraft": {"command": "/old", "args": [], "env": {"FOO": "bar"}, "cwd": "/work"}}}"#;
+        let merged = merge_json_config(Some(existing), "/bin/figcraft-cli", Some(47800)).unwrap();
+        let val: Value = serde_json::from_str(&merged).unwrap();
+        let entry = &val["mcpServers"]["figcraft"];
+        assert_eq!(entry["command"], "/bin/figcraft-cli");
+        assert_eq!(entry["env"]["FOO"], "bar");
+        assert_eq!(entry["cwd"], "/work");
     }
 
     #[test]
