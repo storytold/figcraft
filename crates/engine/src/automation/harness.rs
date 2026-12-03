@@ -240,58 +240,38 @@ fn inspect_json(text: &str) -> (bool, Option<u16>) {
         return (false, None);
     };
     let has_cmd = entry.get("command").and_then(Value::as_str).is_some_and(|c| !c.is_empty());
-    let mut attached_port = None;
-    if let Some(args) = entry.get("args").and_then(Value::as_array) {
-        let mut iter = args.iter().filter_map(Value::as_str);
-        while let Some(arg) = iter.next() {
-            if arg == "--attach"
-                && let Some(p) = iter.next().and_then(|v| v.parse::<u16>().ok())
-            {
-                attached_port = Some(p);
-            } else if let Some(rest) = arg.strip_prefix("--attach=")
-                && let Ok(p) = rest.parse::<u16>()
-            {
-                attached_port = Some(p);
-            }
-        }
-    }
-    (has_cmd, attached_port)
+    let args: Vec<&str> = entry.get("args").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    (has_cmd, attached_port(&args))
 }
 
 /// Inspect a Codex TOML config (`[mcp_servers.figcraft]`) and return `(configured, attached_port)`.
 fn inspect_codex_toml(text: &str) -> (bool, Option<u16>) {
-    let mut in_section = false;
-    let mut has_cmd = false;
-    let mut attached_port = None;
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.starts_with('[') && line.ends_with(']') {
-            in_section = line == "[mcp_servers.figcraft]";
-            continue;
-        }
-        if !in_section || line.starts_with('#') {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            let k = k.trim();
-            let v = v.trim();
-            if k == "command" && v.len() >= 2 {
-                has_cmd = true;
-            } else if k == "args" {
-                // Parse port after "--attach" if present.
-                let tokens: Vec<&str> =
-                    v.trim_start_matches('[').trim_end_matches(']').split(',').map(|t| t.trim().trim_matches('"').trim_matches('\'')).collect();
-                for pair in tokens.windows(2) {
-                    if pair[0] == "--attach"
-                        && let Ok(p) = pair[1].parse::<u16>()
-                    {
-                        attached_port = Some(p);
-                    }
-                }
-            }
+    let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
+        return (false, None);
+    };
+    let Some(entry) = doc.get("mcp_servers").and_then(|s| s.get("figcraft")) else {
+        return (false, None);
+    };
+    let has_cmd = entry.get("command").and_then(toml_edit::Item::as_str).is_some_and(|c| !c.is_empty());
+    let args: Vec<&str> =
+        entry.get("args").and_then(toml_edit::Item::as_array).map(|a| a.iter().filter_map(toml_edit::Value::as_str).collect()).unwrap_or_default();
+    (has_cmd, attached_port(&args))
+}
+
+/// The port in `--attach <port>` or `--attach=<port>` among `args` (the last one wins).
+fn attached_port(args: &[&str]) -> Option<u16> {
+    let mut port = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if *arg == "--attach"
+            && let Some(p) = iter.next().and_then(|v| v.parse::<u16>().ok())
+        {
+            port = Some(p);
+        } else if let Some(p) = arg.strip_prefix("--attach=").and_then(|v| v.parse::<u16>().ok()) {
+            port = Some(p);
         }
     }
-    (has_cmd, attached_port)
+    port
 }
 
 /// Inspect all supported harnesses using the current user's platform config paths.
@@ -345,7 +325,7 @@ pub fn install_at(kind: HarnessKind, path: &Path, cli_bin: &str, port: Option<u1
     };
     let updated = match kind {
         HarnessKind::Antigravity | HarnessKind::ClaudeCode | HarnessKind::ClaudeDesktop => merge_json_config(existing.as_deref(), cli_bin, port)?,
-        HarnessKind::Codex => merge_codex_toml(existing.as_deref(), cli_bin, port),
+        HarnessKind::Codex => merge_codex_toml(existing.as_deref(), cli_bin, port)?,
     };
     static NEXT_TMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = NEXT_TMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -406,46 +386,28 @@ fn merge_json_config(existing: Option<&str>, cli_bin: &str, port: Option<u16>) -
     Ok(out)
 }
 
-/// Merge `[mcp_servers.figcraft]` into a Codex TOML configuration while preserving other sections.
-fn merge_codex_toml(existing: Option<&str>, cli_bin: &str, port: Option<u16>) -> String {
-    let block = snippet(HarnessKind::Codex, cli_bin, port);
-    let Some(text) = existing.filter(|s| !s.trim().is_empty()) else {
-        return block;
-    };
-    let mut out_lines: Vec<&str> = Vec::new();
-    let mut in_figcraft = false;
-    let mut replaced = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            if trimmed == "[mcp_servers.figcraft]" {
-                in_figcraft = true;
-                if !replaced {
-                    for bl in block.trim_end().lines() {
-                        out_lines.push(bl);
-                    }
-                    replaced = true;
-                }
-                continue;
-            } else {
-                in_figcraft = false;
-            }
-        }
-        if !in_figcraft {
-            out_lines.push(line);
-        }
-    }
-    let mut result = out_lines.join("\n");
-    if !result.ends_with('\n') {
-        result.push('\n');
-    }
-    if !replaced {
-        if !result.ends_with("\n\n") {
-            result.push('\n');
-        }
-        result.push_str(&block);
-    }
-    result
+/// Set `command` and `args` of `[mcp_servers.figcraft]` in a Codex TOML configuration, keeping
+/// everything else as written: other tables, comments, and the entry's own other settings
+/// (`enabled`, `env`, timeouts…). A config that isn't valid TOML is refused, not overwritten.
+fn merge_codex_toml(existing: Option<&str>, cli_bin: &str, port: Option<u16>) -> Result<String, String> {
+    let mut doc = existing.unwrap_or_default().parse::<toml_edit::DocumentMut>().map_err(|e| format!("existing config is not valid TOML: {e}"))?;
+    let servers = doc
+        .entry("mcp_servers")
+        .or_insert_with(|| {
+            let mut t = toml_edit::Table::new();
+            t.set_implicit(true);
+            toml_edit::Item::Table(t)
+        })
+        .as_table_like_mut()
+        .ok_or_else(|| "`mcp_servers` in config is not a table".to_string())?;
+    let entry = servers
+        .entry("figcraft")
+        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
+        .as_table_like_mut()
+        .ok_or_else(|| "`mcp_servers.figcraft` in config is not a table".to_string())?;
+    entry.insert("command", toml_edit::value(cli_bin));
+    entry.insert("args", toml_edit::value(mcp_args_for(cli_bin, port).into_iter().collect::<toml_edit::Array>()));
+    Ok(doc.to_string())
 }
 
 #[cfg(test)]
@@ -482,7 +444,7 @@ mod tests {
 command = "other"
 args = ["serve"]
 "#;
-        let merged = merge_codex_toml(Some(existing), "/bin/figcraft-cli", Some(47800));
+        let merged = merge_codex_toml(Some(existing), "/bin/figcraft-cli", Some(47800)).unwrap();
         assert!(merged.contains("model = \"o3\""));
         assert!(merged.contains("[mcp_servers.other]"));
         assert!(merged.contains("[mcp_servers.figcraft]"));
@@ -491,11 +453,45 @@ args = ["serve"]
         assert_eq!(port, Some(47800));
 
         // Updating again replaces the section in place without duplicating it.
-        let updated = merge_codex_toml(Some(&merged), "/bin/figcraft-cli", Some(47999));
+        let updated = merge_codex_toml(Some(&merged), "/bin/figcraft-cli", Some(47999)).unwrap();
         assert_eq!(updated.matches("[mcp_servers.figcraft]").count(), 1);
         let (ok2, port2) = inspect_codex_toml(&updated);
         assert!(ok2);
         assert_eq!(port2, Some(47999));
+    }
+
+    #[test]
+    fn updating_codex_entry_keeps_its_other_settings_and_neighbours() {
+        let existing = r#"# my config
+[mcp_servers.figcraft] # added by FigCraft
+command = "/old/figcraft-cli"
+args = ["mcp", "--attach", "1"]
+enabled = false
+startup_timeout_sec = 30
+
+[mcp_servers.figcraft.env]
+TOKEN = "x"
+
+[mcp_servers.other] # keep me
+command = "other"
+"#;
+        let merged = merge_codex_toml(Some(existing), "/bin/figcraft-cli", Some(47800)).unwrap();
+        let doc: toml_edit::DocumentMut = merged.parse().unwrap();
+        let fig = &doc["mcp_servers"]["figcraft"];
+        assert_eq!(fig["command"].as_str(), Some("/bin/figcraft-cli"));
+        assert_eq!(fig["enabled"].as_bool(), Some(false));
+        assert_eq!(fig["startup_timeout_sec"].as_integer(), Some(30));
+        assert_eq!(fig["env"]["TOKEN"].as_str(), Some("x"));
+        assert_eq!(doc["mcp_servers"]["other"]["command"].as_str(), Some("other"));
+        assert!(merged.contains("# my config") && merged.contains("# keep me"));
+        assert_eq!(inspect_codex_toml(&merged), (true, Some(47800)));
+
+        // A quoted header names the same table: it's updated, not duplicated.
+        let quoted = merge_codex_toml(Some("[mcp_servers.\"figcraft\"]\ncommand = \"x\"\n"), "/bin/figcraft-cli", Some(1)).unwrap();
+        assert_eq!(quoted.parse::<toml_edit::DocumentMut>().unwrap()["mcp_servers"]["figcraft"]["command"].as_str(), Some("/bin/figcraft-cli"));
+
+        // Invalid TOML is refused rather than overwritten.
+        assert!(merge_codex_toml(Some("[mcp_servers.figcraft\n"), "/bin/figcraft-cli", Some(1)).is_err());
     }
 
     #[test]
@@ -550,8 +546,9 @@ args = ["serve"]
         assert_eq!(win_val["mcpServers"]["figcraft"]["command"], win_bin);
         assert_eq!(inspect_json(&win_json), (true, Some(47800)));
 
-        let win_toml = merge_codex_toml(None, win_bin, Some(47800));
-        assert!(win_toml.contains(r#"command = "C:\\Program Files\\FigCraft\\figcraft-cli.exe""#));
+        let win_toml = merge_codex_toml(None, win_bin, Some(47800)).unwrap();
+        let win_doc: toml_edit::DocumentMut = win_toml.parse().unwrap();
+        assert_eq!(win_doc["mcp_servers"]["figcraft"]["command"].as_str(), Some(win_bin));
         assert_eq!(inspect_codex_toml(&win_toml), (true, Some(47800)));
     }
 

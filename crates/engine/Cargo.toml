@@ -32,6 +32,8 @@ regex = { workspace = true }
 deunicode = { workspace = true }
 same-file = { workspace = true }
 web-time = "1.1.0"
+# Editing Codex's config.toml in place (comments and other settings kept).
+toml_edit = "0.25"
 
 # Downloading a missing font (desktop only; the web keeps its built-in fonts). The bundled index
 # (~620 KB) lets the Missing fonts window tell which fonts can be downloaded without a request.
