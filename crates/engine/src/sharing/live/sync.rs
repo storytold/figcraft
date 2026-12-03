@@ -107,7 +107,7 @@ impl Session {
         };
         let (u, r) = client.history_len();
         let did = if back { r > redo } else { u > undo };
-        let doc = Arc::new(client.document().clone());
+        let doc = super::events::with_own_library(&self.docs, uid, client.document().clone());
         if did {
             live.synced = Some(doc.clone());
         }
@@ -232,7 +232,7 @@ impl Session {
         if changed_main {
             let Some(live) = self.live.sessions.get_mut(&id) else { return };
             let Some(client) = live.client.as_mut() else { return };
-            let doc = Arc::new(client.document().clone());
+            let doc = super::events::with_own_library(&self.docs, uid, client.document().clone());
             // Edits the server refused were rolled back: say why (the UI's toast).
             let notices: Vec<String> = client.take_notices().iter().map(figcraft_collab::Notice::message).collect();
             live.synced = Some(doc.clone());
