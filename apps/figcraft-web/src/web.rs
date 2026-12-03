@@ -44,6 +44,12 @@ pub fn start() {
         // `figcraft:publish` goes to.
         let page_server = page_meta("figcraft-server").as_deref().and_then(crate::query::page_server);
         let bridge = crate::host::Bridge::connect(&canvas, confirms_saves, page_server.clone());
+        // Workspace mode (`crate::workspace`): every file the page makes or opens is kept on its
+        // server. Not in host mode, where the host keeps the files.
+        let workspace = page_server
+            .clone()
+            .filter(|_| bridge.is_none() && page_meta("figcraft-workspace").is_some_and(|c| c.trim().eq_ignore_ascii_case("on")))
+            .map(crate::workspace::Workspace::new);
         let app_bridge = bridge.clone();
         let mut options = eframe::WebOptions::default();
         // `?webgl`: force the WebGL2 backend (troubleshooting, and headless browsers whose WebGPU
@@ -69,10 +75,14 @@ pub fn start() {
                     // mode, where the host sends the files).
                     let present =
                         crate::query::present_entry(&hash).filter(|_| app_bridge.is_none()).map(|(file, start)| (decoded(file), start.map(decoded)));
+                    // A page that only presents keeps its file off the workspace.
+                    let workspace = workspace.filter(|_| present.is_none());
                     // Host mode: the host sends the file to edit, so start with no document (the
                     // home screen), as the desktop app does without a file; so does a page that
-                    // only presents. Otherwise the session starts with one new document.
-                    let mut session = if app_bridge.is_some() || present.is_some() { Session::empty() } else { Session::new() };
+                    // only presents, and a workspace, whose files are on its server. Otherwise the
+                    // session starts with one new document.
+                    let empty = app_bridge.is_some() || present.is_some() || workspace.is_some();
+                    let mut session = if empty { Session::empty() } else { Session::new() };
                     // The host names its own server: the default for sharing, codes and the team list.
                     if let Some(server) = page_server {
                         session.prefs.publish_server = server;
@@ -86,6 +96,10 @@ pub fn start() {
                     session.live.install(Box::new(figcraft_collab_net::NetLink::new(std::sync::Arc::new(move || ctx.request_repaint()))));
                     let mut fig = FigApp::new(session, Box::new(WebServices { reduce_motion, ctx: cc.egui_ctx.clone(), host: app_bridge.clone() }));
                     fig.note_recovered(recovered);
+                    // A workspace opens on its files: Home ▸ Online lists the team's.
+                    if workspace.is_some() {
+                        fig.ui.home_view.section = figcraft_ui_egui::home::Section::Online;
+                    }
                     if let Err(e) = crate::pasted::install(cc.egui_ctx.clone()) {
                         log::error!("couldn't listen for pasted images: {e:?}");
                     }
@@ -115,7 +129,7 @@ pub fn start() {
                     if let Some(bridge) = &app_bridge {
                         bridge.listen(cc.egui_ctx.clone());
                     }
-                    Ok(Box::new(WebShell { fig, host: app_bridge }))
+                    Ok(Box::new(WebShell { fig, host: app_bridge, workspace }))
                 }),
             )
             .await;
@@ -241,6 +255,8 @@ struct WebShell {
     fig: FigApp,
     /// The host bridge, when the page hosts the app (`?host=parent` or `data-host="page"`).
     host: Option<crate::host::Bridge>,
+    /// Workspace mode: new files go to the page's server (`crate::workspace`).
+    workspace: Option<crate::workspace::Workspace>,
 }
 
 impl eframe::App for WebShell {
@@ -259,6 +275,19 @@ impl eframe::App for WebShell {
             bridge.frame(&mut self.fig, ctx, now_ms());
         }
         figcraft_ui_egui::windows::guard(&mut self.fig, ctx, |fig| fig.background_tick(ctx));
+        if let Some(workspace) = &mut self.workspace {
+            let s = &self.fig.session;
+            // `collab.publish` publishes the file in front: bring the chosen one there for it (a
+            // recovered file may be behind), then put back the one you had.
+            if let Some((uid, params)) = workspace.step(s.docs.iter().map(|d| d.uid), s.live.iter())
+                && let Some(index) = s.docs.iter().position(|d| d.uid == uid)
+            {
+                let front = s.active;
+                self.fig.run("doc.switch", serde_json::json!({ "index": index }));
+                self.fig.run("collab.publish", params);
+                self.fig.run("doc.switch", serde_json::json!({ "index": front }));
+            }
+        }
         // The host hears when unsaved changes appear or go away (crate::host).
         if let Some(bridge) = &self.host {
             bridge.set_dirty(self.fig.session.docs.iter().any(|d| d.is_dirty()));

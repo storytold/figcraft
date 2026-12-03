@@ -15,6 +15,7 @@ pub mod fx;
 pub mod glass;
 pub mod grain;
 pub mod image_profile;
+mod image_stats;
 pub mod images;
 mod layer_budget;
 pub mod lod;
@@ -523,11 +524,25 @@ pub fn render_area_moved(doc: &Document, ids: &[NodeId], page_layers: &[NodeId],
     area_at(doc, ids, Some((page_layers, by)), b, scale, 0.0)
 }
 
+/// The most pixels a side of a [`render_area`] image can have.
+pub const MAX_AREA_SIDE: u32 = 16_384;
+
+/// The pixel size (width, height) [`render_area`] gives page area `b` at `scale`, before the
+/// [`MAX_AREA_SIDE`] check: an export that fails can say what it asked for.
+pub fn area_pixels(b: Rect, scale: f64) -> (f64, f64) {
+    let scale = area_scale(scale);
+    ((b.width() * scale - 1e-6).ceil().max(1.0), (b.height() * scale - 1e-6).ceil().max(1.0))
+}
+
+fn area_scale(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 { scale.min(64.0) } else { 1.0 }
+}
+
 fn area_at(doc: &Document, ids: &[NodeId], over: Option<(&[NodeId], (f64, f64))>, b: Rect, scale: f64, time: f64) -> Option<Pixmap> {
-    let scale = if scale.is_finite() && scale > 0.0 { scale.min(64.0) } else { 1.0 };
-    let w = (b.width() * scale - 1e-6).ceil().max(1.0);
-    let h = (b.height() * scale - 1e-6).ceil().max(1.0);
-    if !(w <= 16_384.0 && h <= 16_384.0 && b.x0.is_finite() && b.y0.is_finite()) {
+    let (w, h) = area_pixels(b, scale);
+    let scale = area_scale(scale);
+    let max = f64::from(MAX_AREA_SIDE);
+    if !(w <= max && h <= max && b.x0.is_finite() && b.y0.is_finite()) {
         return None;
     }
     let view = View { origin: (b.x0, b.y0), scale, width: w as u32, height: h as u32 };
@@ -719,6 +734,8 @@ pub fn png_insert_chunk(png: Vec<u8>, kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
 }
 
 #[cfg(test)]
+mod abutting_tests;
+#[cfg(test)]
 mod area_moved_tests;
 #[cfg(test)]
 mod backdrop_shadow_tests;
@@ -765,6 +782,8 @@ mod image_budget_tests;
 #[cfg(test)]
 mod image_profile_tests;
 #[cfg(test)]
+mod image_reuse_tests;
+#[cfg(test)]
 mod image_shadow_tests;
 #[cfg(test)]
 mod join_tests;
@@ -788,6 +807,8 @@ mod paint_behaviour_tests;
 mod pan_bench_tests;
 #[cfg(test)]
 mod progressive_tests;
+#[cfg(test)]
+mod real_file_bench_tests;
 #[cfg(test)]
 mod render_depth_tests;
 #[cfg(test)]

@@ -12,6 +12,8 @@
 //! app's own folders (settings, recovery copies, installed plugins) and opening the files given on
 //! the command line are not. A root that isn't an existing folder stops the app at startup, and so
 //! does any flag the app doesn't know (a mistyped root flag must not start the app unconfined).
+//! Confined, the app reaches no network, except that `--automation-allow-server <url>`
+//! (repeatable) lets live sessions join, publish to and share on a server within that address.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -29,6 +31,7 @@ mod args;
 mod build_channel;
 mod build_flavor;
 mod control_server;
+mod cursor_theme;
 mod file_watch;
 mod gamepad;
 mod graphics;
@@ -40,6 +43,8 @@ mod recovery;
 mod services;
 mod startup;
 mod window_frame;
+#[cfg(target_os = "linux")]
+mod xwayland_pen;
 
 #[cfg(all(test, target_os = "macos"))]
 mod apple_events_tests;
@@ -311,6 +316,7 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
         // The suite's font store is shared with the stable app: the Nightly installs and reads its
         // fonts inside its own profile instead.
         figcraft_engine::fonts::download::use_store_dir(root.join("Fonts"));
+        figcraft_engine::icons::use_dir(root.join("Icons"));
     }
     let args = if launcher_delimited {
         std::iter::once(std::ffi::OsString::from("--")).chain(early.passthrough_args).collect()
@@ -372,17 +378,13 @@ fn main() -> eframe::Result {
     let args = args::parse(&args);
     if let Some(flag) = args.unknown.first() {
         eprintln!(
-            "FigCraft: unknown option {flag}\nUsage: figcraft [--control PORT] [--automation-read-root DIR]... [--automation-write-root DIR]... [FILE | figcraft://join?...]..."
+            "FigCraft: unknown option {flag}\nUsage: figcraft [--control PORT] [--automation-read-root DIR]... [--automation-write-root DIR]... [--automation-allow-server URL]... [FILE | figcraft://join?...]..."
         );
         std::process::exit(2);
     }
-    let roots = match (
-        args.read_roots.is_empty() && args.write_roots.is_empty(),
-        figcraft_engine::file_access::Roots::new(&args.read_roots, &args.write_roots),
-    ) {
-        (true, _) => None,
-        (false, Ok(r)) => Some(Arc::new(r)),
-        (false, Err(e)) => {
+    let roots = match args.roots() {
+        Ok(r) => r.map(Arc::new),
+        Err(e) => {
             eprintln!("FigCraft: {e}");
             std::process::exit(2);
         }
@@ -413,7 +415,12 @@ fn main() -> eframe::Result {
     // The preferences first: a file named on the command line opens where it was left and goes to
     // the top of the recent files, and they hold the online files a recovered document may be one of.
     let recovery = recovery::Shared::default();
-    let svc = services::Desktop::load(recovery.clone());
+    // A pen reaches the window only through XWayland while winit has no Wayland tablet input (#1180).
+    #[cfg(target_os = "linux")]
+    let xwayland = xwayland_pen::opens_through_xwayland();
+    #[cfg(not(target_os = "linux"))]
+    let xwayland = false;
+    let svc = services::Desktop::load(recovery.clone(), xwayland);
     svc.follow_system_dark(wake(&ctx_slot));
     if let Some(prefs) = svc.prefs.clone() {
         session.prefs = prefs;
@@ -511,7 +518,7 @@ fn main() -> eframe::Result {
     // Hyprland, COSMIC) or an X11 window manager keeps the native frame, while GNOME's Mutter —
     // which draws no server-side frame — leaves it to the app's own custom title bar. This replaces
     // the old bespoke xdg-decoration probe that always drew FigCraft's custom title bar on KDE.
-    let frame = desktop_frame();
+    let frame = desktop_frame(xwayland);
     fig.ui.title_bar = title_bar_for(&frame);
     fig.ui.captions = captions_for(&frame);
     viewport = window_chrome(viewport, fig.ui.title_bar);
@@ -520,6 +527,13 @@ fn main() -> eframe::Result {
         viewport = viewport.with_icon(icon);
     }
     let mut options = eframe::NativeOptions { viewport, renderer: eframe::Renderer::Wgpu, ..Default::default() };
+    #[cfg(target_os = "linux")]
+    if xwayland {
+        use winit::platform::x11::EventLoopBuilderExtX11 as _;
+        options.event_loop_builder = Some(Box::new(|builder| {
+            builder.with_x11();
+        }));
+    }
     let graphics = graphics::Plan::configure(&mut options.wgpu_options);
     // Counts the frames drawn, which tells a window that failed starting up from one that ran.
     let window = ctx_slot.clone();
@@ -630,8 +644,10 @@ fn opens_new_file(first_run: bool, control: bool) -> bool {
 /// (`app` / `system`). macOS keeps its inset traffic lights unchanged (craft-window returns the
 /// desktop frame there); Windows keeps the system frame; on Linux the compositor/window manager
 /// decides (KDE/Sway/Hyprland/COSMIC and X11 keep the native frame, GNOME gets the custom one).
-fn desktop_frame() -> craft_window::Frame {
-    craft_window::Choice::probe(craft_window::Prefix::new("FIGCRAFT")).into_frame()
+/// A window opened through XWayland is an X11 window, which every desktop frames, GNOME's included.
+fn desktop_frame(xwayland: bool) -> craft_window::Frame {
+    let choice = craft_window::Choice::probe(craft_window::Prefix::new("FIGCRAFT"));
+    if xwayland && choice.overridden().is_none() { craft_window::Frame::Desktop } else { choice.into_frame() }
 }
 
 /// Map craft-window's [`craft_window::Frame`] onto FigCraft's own [`figcraft_ui_egui::TitleBar`].
@@ -762,7 +778,7 @@ mod title_bar_tests {
     #[test]
     #[cfg(target_os = "macos")]
     fn macos_keeps_its_inset_title_bar() {
-        let bar = super::title_bar_for(&super::desktop_frame());
+        let bar = super::title_bar_for(&super::desktop_frame(false));
         assert_eq!(bar, TitleBar::Inset);
         let viewport = super::window_chrome(egui::ViewportBuilder::default(), bar);
         assert_eq!(viewport.fullsize_content_view, Some(true));

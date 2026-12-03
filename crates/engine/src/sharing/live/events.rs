@@ -26,6 +26,8 @@ fn reset_for_reconnect(live: &mut Live) {
     live.chats.clear();
     live.chat.clear();
     live.spotlight = None;
+    // What the dropped connection had waiting goes again once it is back.
+    live.upload_bytes = (0, 0);
     if let Some(c) = live.client.as_mut() {
         c.disconnect();
     }
@@ -238,6 +240,9 @@ impl Session {
                 }
                 let server = live.server.clone();
                 live.published = Some(p.clone());
+                // The server has the file: its answer is the confirmation.
+                live.confirmed_at = Some(crate::cmd::comment::now_secs());
+                live.unconfirmed_since = None;
                 self.online_published(&server, &p);
             }
             Event::Shared(Ok(links)) => {
@@ -253,6 +258,7 @@ impl Session {
             }
             Event::Shared(Err(why)) => self.message = Some(format!("The file is on the server, but couldn't be shared: {why}")),
             Event::Hosting(info) => live.hosting = Some(clean_hosting(info)),
+            Event::Upload { sent, total } => live.upload_bytes = (sent, total),
             Event::Reported(error) => {
                 self.message =
                     Some(error.map_or_else(|| "Your report was sent to the server's operator".into(), |e| format!("The report wasn't sent: {e}")));
@@ -499,10 +505,7 @@ impl Session {
             return Err(crate::bad(cmd, "this file has no live session to join again"));
         };
         self.live.leave(id);
-        if let Some(why) = crate::file_access::network_refused() {
-            return Err(EngineError::Disabled(cmd.to_string(), why));
-        }
-        let Some(net) = self.live.link() else { return Err(super::unavailable(cmd)) };
+        let net = self.live.reach(cmd, Some(&link))?;
         // As the client you were when the server still knows it, so the layers you made are yours to
         // send; the whole document is asked for (no change is "after" this number).
         net.join_resuming(id, &link, &name, Some(Resume { seq: u64::MAX, ..resume })).map_err(|e| crate::bad(cmd, e))?;

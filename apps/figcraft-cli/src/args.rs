@@ -151,6 +151,11 @@ pub struct ExportArgs {
     /// content. For fig, penpot and xml, the formats that report what they can't hold
     #[arg(long)]
     pub strict: bool,
+    /// Write PNGs in the folders an app project reads, at the scales it wants: flat (one file per
+    /// layer, the default), flutter (name.png, 2.0x/ and 3.0x/), ios (name.imageset/ with its
+    /// Contents.json) or android (drawable-mdpi/ to drawable-xxxhdpi/). <OUT> is a folder
+    #[arg(long, value_name = "flat|flutter|ios|android", value_parser = layout, conflicts_with_all = ["format", "scale"])]
+    pub layout: Option<String>,
     #[command(flatten)]
     pub roots: RootArgs,
 }
@@ -343,6 +348,8 @@ enum ValueError {
     VdCompat,
     #[error("expected png, jpg, svg, webp, pdf, xml, fig or penpot")]
     Format,
+    #[error("expected flat, flutter, ios or android")]
+    Layout,
     #[error("expected whole numbers, like 1000,10_000")]
     WholeNumber,
     #[error("expected a port number or host:port")]
@@ -381,6 +388,12 @@ fn format(s: &str) -> Result<String, ValueError> {
         "png" | "jpg" | "jpeg" | "svg" | "webp" | "pdf" | "xml" | "fig" | "penpot" => Ok(f),
         _ => Err(ValueError::Format),
     }
+}
+
+/// `--layout`, any case; `file.exportLayers` reads the same names.
+fn layout(s: &str) -> Result<String, ValueError> {
+    let l = s.to_ascii_lowercase();
+    matches!(l.as_str(), "flat" | "flutter" | "ios" | "android").then_some(l).ok_or(ValueError::Layout)
 }
 
 fn whole_number(s: &str) -> Result<usize, ValueError> {
@@ -506,7 +519,9 @@ mod tests {
         // The defaults, and `--out` for `-o`.
         let Command::Export(a) = ok(&["export", "app.figcraft", "--out=exports/"]) else { panic!("export") };
         assert_eq!((a.out.as_str(), a.format.as_deref(), a.scale.scale, a.print().bleed), ("exports/", None, 1.0, 0.0));
-        assert_eq!(a.vd_compat, figcraft_doc::VdCompat::default());
+        assert_eq!((a.vd_compat, a.layout.as_deref()), (figcraft_doc::VdCompat::default(), None));
+        let Command::Export(a) = ok(&["export", "app.figcraft", "-o", "assets/", "--layout", "iOS"]) else { panic!("export") };
+        assert_eq!(a.layout.as_deref(), Some("ios"));
     }
 
     #[test]
@@ -600,6 +615,10 @@ mod tests {
             (&["export", "a", "-o", "b", "--bleed", "3in"], ValueValidation),
             (&["export", "a", "-o", "b", "--vd-compat", "sloppy"], ValueValidation),
             (&["export", "a", "-o", "b", "--format", "bmp"], ValueValidation),
+            (&["export", "a", "-o", "b", "--layout", "windows"], ValueValidation),
+            // A layout picks the format and the scales itself.
+            (&["export", "a", "-o", "b", "--layout", "ios", "--format", "svg"], ArgumentConflict),
+            (&["export", "a", "-o", "b", "--layout", "android", "--scale", "2"], ArgumentConflict),
             (&["export", "a", "-o", "b", "--page", "A", "--page", "B"], ArgumentConflict),
             (&["perf", "--shapes", "lots"], UnknownArgument),
             (&["perf", "--layers", "10,x"], ValueValidation),

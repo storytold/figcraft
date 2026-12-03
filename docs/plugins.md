@@ -326,6 +326,15 @@ does, but there is no folder to keep a plugin in, so it lasts as long as the pag
 | `commands` | The menu commands, each `{id, label, params?}`. Without any, the plugin has one, `run`, unless it's a widget (a widget needs no command). |
 | `params[]` | `{name, label?, type, default?, options?, min?, max?}`; `type` is `text`, `number` (clamped to `min`/`max`), `boolean`, `select` (one of `options`, a menu), `list` (one of `options`, shown as a list), `slider` (a number between `min` and `max`, both required, shown as a slider with its value beside it) or `color` (hex, `#RRGGBB` or `#RRGGBBAA`). A default that doesn't fit is dropped. |
 
+## Reading images
+
+A plugin can't read files, but it can read the images the document holds: `image.data {image}` (the
+key a paint's `image` names in `node.get`) or `image.data {ids: [id], target?, index?}` (a layer's
+top image paint, or the one at `index`) returns `{image, format, width, height, bytes, data}`, where
+`data` is base64 of the original file, never re-encoded. It needs only read access. An image over
+about 12 MB (16 MB once encoded, the largest reply) is refused before it is read. `image.replace` with `data` puts an image
+back, keeping the paint's fill mode, crop and adjustments.
+
 ## What a plugin can't do
 
 Whatever its manifest says, FigCraft refuses these calls (the plugin gets the refusal as an error

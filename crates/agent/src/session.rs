@@ -650,7 +650,7 @@ pub(crate) fn tool_title(name: &str, args: &Value) -> String {
 /// Why a tool needs the person's Allow, or `None` when it only changes the canvas.
 ///
 /// Canvas edits (layers, styles, variables, components, layout, selection, undo) run at once; a
-/// tool that reads or writes a file, joins a server, installs a plugin or downloads a font asks.
+/// tool that reads or writes a file, joins a server, installs a plugin or downloads a font or an icon library asks.
 pub fn approval(tool: &str, args: &Value) -> Option<String> {
     match tool {
         "open_file" => Some("reads a file".into()),
@@ -710,6 +710,9 @@ fn command_reason(cmd: &str) -> Option<String> {
     }
     if cmd.starts_with("font.download") {
         return Some("downloads a font".into());
+    }
+    if cmd == "icons.download" {
+        return Some("downloads an icon library".into());
     }
     if cmd.starts_with("variable.import") || cmd.starts_with("variable.export") || cmd.starts_with("codeConnect.") {
         return Some("reads or writes a file".into());

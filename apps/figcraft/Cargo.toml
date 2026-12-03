@@ -76,4 +76,11 @@ winresource = "0.1"
 [target.'cfg(target_os = "linux")'.dependencies]
 # Use vector window controls without a title-font renderer or embedded Cantarell. The compositor
 # probe that used to need raw-window-handle and wayland-client here now lives in craft-window.
-winit = { version = "0.30", default-features = false, features = ["wayland-csd-adwaita-notitle"] }
+# `x11`: with a pen attached on a Wayland session the window opens through XWayland, where the pen
+# works (src/xwayland_pen.rs, #1180); x11rb-protocol checks first that XWayland accepts a client.
+winit = { version = "0.30", default-features = false, features = ["wayland-csd-adwaita-notitle", "x11"] }
+x11rb-protocol = { version = "0.13", default-features = false, features = ["std"] }
+# The cursor-theme lookup winit's Wayland pointer uses, to tell whether its arrow can load (#1578).
+xcursor = "0.3"
+# Whether the compositor offers the cursor-shape protocol, so winit never loads the theme (#1578).
+wayland-client = "0.31"

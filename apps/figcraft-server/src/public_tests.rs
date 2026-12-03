@@ -137,6 +137,13 @@ fn caps_per_address_and_for_everyone() {
     let e = store.publish_open(ip("203.0.113.3"), "Big", &snapshot("Big")).unwrap_err();
     assert!(e.contains("server is full"), "{e}");
     drop(store);
+    // Files for everyone (#1402): the count says the server is full too.
+    let mut few = c.store();
+    few.max_files = 2;
+    let mut store = Store::open(dir.path(), few).unwrap();
+    let e = store.publish_open(ip("203.0.113.3"), "Third", &snapshot("Third")).unwrap_err();
+    assert!(e.contains("server is full"), "{e}");
+    drop(store);
     // Publishing too often.
     let mut c3 = open(dir.path());
     c3.publishes_per_hour = 1;

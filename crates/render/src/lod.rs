@@ -144,6 +144,7 @@ fn fill_share(n: &Node) -> f32 {
                 CornerStyle::Round => 1.0 - std::f64::consts::FRAC_PI_4,
                 CornerStyle::Chamfer => 0.5,
                 CornerStyle::Concave => std::f64::consts::FRAC_PI_4,
+                CornerStyle::Notch => 1.0,
             };
             let squared_radii: f64 = n.corners.radii.iter().map(|r| r.clamp(0.0, w.min(h) / 2.0).powi(2)).sum();
             let area = w * h;
@@ -184,7 +185,7 @@ fn text_share(t: &TextData, w: f64, h: f64) -> f32 {
 /// Fill a small rectangle (frame, component, instance…) by splatting: axis-aligned, its corners
 /// rounded by less than [`SQUARE_CORNER_PX`] and only solid, normally blended fills, where a box
 /// filter is what anti-aliasing computes anyway, without a path. Returns whether it did.
-pub fn splat_fills(pix: &mut Pixmap, n: &Node, xf: Affine) -> bool {
+pub fn splat_fills(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine) -> bool {
     use NodeKind as K;
     if !matches!(n.kind, K::Rectangle | K::Frame | K::Component { .. } | K::ComponentSet { .. } | K::Instance { .. } | K::Section { .. })
         || !axis_aligned(xf)
@@ -199,6 +200,8 @@ pub fn splat_fills(pix: &mut Pixmap, n: &Node, xf: Affine) -> bool {
     if !(radius * c[0].abs().max(c[3].abs()) < SQUARE_CORNER_PX && dev.area().abs() <= SMALL_AREA && n.fills.iter().all(simple)) {
         return false;
     }
+    // Sides it shares with a sibling on whole pixels, as drawn exactly (#544).
+    let dev = crate::draw::snapped_box(ctx, n, xf).unwrap_or(dev);
     for color in n.fills.iter().filter_map(paint_color) {
         splat(pix, dev, color);
     }
@@ -213,6 +216,10 @@ pub fn splat_subtree(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, clip: Op
     if depth > 256 || ctx.skip.contains(&n.id) || !n.visible || n.is_mask {
         return;
     }
+    // Sides shared with a sibling on whole pixels, as drawn exactly (#544); not under a
+    // translucent parent, whose opacity each layer here takes on its own, so a strip two of them
+    // cover would show darker.
+    let snapped = if alpha >= 1.0 { crate::draw::snapped_box(ctx, n, xf).map(|s| figcraft_geom::transform_rect_bbox(xf.inverse(), s)) } else { None };
     let alpha = alpha * n.opacity.clamp(0.0, 1.0);
     if alpha <= 0.0 {
         return;
@@ -228,7 +235,7 @@ pub fn splat_subtree(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, clip: Op
         NodeKind::Text(t) => paint(pix, local, &mut text_paints(n, t), text_share(t, n.width, n.height)),
         _ => {
             if figcraft_doc::geometry::is_closed(n) {
-                paint(pix, local, &mut n.fills.iter(), fill_share(n));
+                paint(pix, snapped.unwrap_or(local), &mut n.fills.iter(), fill_share(n));
             }
         }
     }
@@ -294,7 +301,7 @@ pub fn greek_text(pix: &mut Pixmap, n: &Node, xf: Affine, limit: Rect) {
 }
 
 /// Whether `xf` keeps rectangles axis-aligned (no rotation or skew).
-fn axis_aligned(xf: Affine) -> bool {
+pub(crate) fn axis_aligned(xf: Affine) -> bool {
     let c = xf.as_coeffs();
     c[1] == 0.0 && c[2] == 0.0
 }
