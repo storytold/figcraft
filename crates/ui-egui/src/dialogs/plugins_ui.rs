@@ -528,7 +528,7 @@ fn installed_tab(app: &mut FigApp, ui: &mut Ui, t: &Tokens) -> Option<Manage> {
     let mut asked = None;
     let plugins = &app.session.prefs.plugins;
     if plugins.is_empty() {
-        widgets::label(ui, tr("No plugins yet. Browse the Built-in Store, or import/create a development plugin."), t.text_secondary);
+        widgets::label(ui, tr("No plugins yet. Browse a plugin folder or server, or import/create a development plugin."), t.text_secondary);
     }
     for (i, p) in plugins.iter().enumerate() {
         if i > 0 {
@@ -561,11 +561,6 @@ fn installed_tab(app: &mut FigApp, ui: &mut Ui, t: &Tokens) -> Option<Manage> {
         if widgets::button(ui, tr("New plugin…"), false, true).clicked() {
             asked = Some(Manage::SwitchTab(PluginsTab::Development));
         }
-        if widgets::button(ui, tr("Built-in Store"), false, true).clicked() {
-            app.ui.plugins_manage.server = Some("builtin".to_string());
-            app.ui.plugins_manage.tab = PluginsTab::Browse;
-            asked = Some(Manage::Browse("builtin".to_string()));
-        }
     });
     asked
 }
@@ -586,7 +581,7 @@ fn browse_tab(app: &mut FigApp, ui: &mut Ui, t: &Tokens) -> Option<Manage> {
             Id::unique("plugin_directory_server"),
             &server,
             (avail_w - 90.0).max(120.0),
-            tr("Server address (builtin, folder, or ws://host:47900/)"),
+            tr("Server address (folder or ws://host:47900/)"),
         ) {
             enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
             server = s.clone();
@@ -603,10 +598,6 @@ fn browse_tab(app: &mut FigApp, ui: &mut Ui, t: &Tokens) -> Option<Manage> {
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
         widgets::label(ui, tr("Sources:"), t.text_secondary);
-        if widgets::button(ui, tr("Built-in Store"), server.trim() == "builtin", !loading).clicked() {
-            app.ui.plugins_manage.server = Some("builtin".to_string());
-            asked = Some(Manage::Browse("builtin".to_string()));
-        }
         if widgets::button(ui, tr("Local Folder…"), false, !loading).clicked() {
             asked = Some(Manage::BrowseLocalFolder);
         }
@@ -618,7 +609,7 @@ fn browse_tab(app: &mut FigApp, ui: &mut Ui, t: &Tokens) -> Option<Manage> {
     }
     let Some(listing) = app.session.plugins.directory.as_ref() else {
         ui.add_space(8.0);
-        widgets::label(ui, tr("Click Built-in Store, pick a Local Folder, or enter a figcraft-server address and press Browse."), t.text_secondary);
+        widgets::label(ui, tr("Pick a Local Folder, or enter a figcraft-server address and press Browse."), t.text_secondary);
         return asked;
     };
     ui.add_space(8.0);

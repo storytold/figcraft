@@ -304,19 +304,13 @@ fn a_bundle_asking_for_more_than_the_directory_showed_is_not_installed() {
     assert!(err.contains("commands"), "{err}");
 }
 
-/// Verifies listing and installing builtin example plugins offline.
+/// No directory lists placeholder copies of the example plugins: with no server given or
+/// remembered, listing asks for one, and `builtin` is just a (missing) folder.
 #[test]
-fn builtin_store_lists_and_installs_without_network() {
+fn there_is_no_stub_builtin_directory() {
     let mut s = Session::new();
-    let r = s.execute("plugin.directory.list", &json!({"server": "builtin"})).unwrap();
-    assert_eq!(r["server"], "builtin");
-    let plugins = r["plugins"].as_array().unwrap();
-    assert!(plugins.len() >= 4, "builtin store has all 4 example plugins");
-    assert!(plugins.iter().any(|p| p["id"] == "org.figcraft.examples.tidy-names"));
-    assert!(plugins.iter().any(|p| p["id"] == "org.figcraft.examples.counter" && p["widget"] == true));
-
-    let installed =
-        s.execute("plugin.directory.install", &json!({"id": "org.figcraft.examples.tidy-names", "server": "builtin", "confirm": true})).unwrap();
-    assert_eq!(installed["installed"], "org.figcraft.examples.tidy-names");
-    assert!(s.execute("plugin.run", &json!({"id": "org.figcraft.examples.tidy-names"})).is_ok());
+    let err = s.execute("plugin.directory.list", &json!({})).unwrap_err().to_string();
+    assert!(err.contains("`server` required"), "{err}");
+    let err = s.execute("plugin.directory.list", &json!({"server": "builtin"})).unwrap_err().to_string();
+    assert!(err.contains("no plugin directory"), "{err}");
 }

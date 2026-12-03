@@ -65,9 +65,8 @@ large data instead of logging it in full.
   Ctrl+Alt+P is Pixel preview) runs the last plugin command again with the same parameters.
 - **Plugins ▸ Manage plugins…** has four tabs. **Installed** lists the installed plugins (version,
   access, where each comes from: its manifest path or the server it was installed from) with
-  Run, Reload (for development plugins) and Remove buttons for each, plus Import, New plugin… and
-  Built-in Store buttons. **Browse** shows the **Built-in Store** (`builtin`), a **Local Folder**
-  of plugins on disk, or a remote `figcraft-server`'s plugin directory, with category filters
+  Run, Reload (for development plugins) and Remove buttons for each, plus Import and New plugin…
+  buttons. **Browse** shows a **Local Folder** of plugins on disk, or a remote `figcraft-server`'s plugin directory, with category filters
   (All, Commands, Widgets) and Install, Update and Remove (see [Plugin directories](#plugin-directories)).
   **Development** scaffolds new plugins from templates (`command`, `panel`, `widget`, `exporter`),
   manages local development plugins (Run, Reload, Build & Reload, Show in Folder), and provides the
@@ -176,18 +175,17 @@ plugins: import them in the script.
 | `widget.menu` | `{id, item, value?, fuel?}` | Uses item `item` of widget `id`'s property menu, as its bar would: an action takes no `value`; a toggle takes `true` or `false` (default: the opposite of now); a colour takes one of its options (hex, any case). The plugin is called back. One undo step; returns like `widget.insert`. |
 | `widget.hover` | `{ids?}` | Shows the hover styles of widget layers `ids`, as the canvas does while the pointer is over them: a live preview with no undo step, which the next command (or no `ids`) ends. Returns `{hovering}`. |
 | `widget.list` | `{}` | `{widgets: [{id, plugin, name, page, state, targets, fields, menu}]}`: every widget in the file. |
-| `plugin.directory.list` | `{server?, query?}` | The plugin directory at `server` (`"builtin"`, a local folder path, or `ws://host:port/`; default: the one browsed last, or `"builtin"`): `{server, plugins: [{id, name, version, description, author, api, access, commands, widget, bytes, sha256, published, versions, installed, update}]}`, the latest version of each plugin whose id, name, description or author contains `query`. `installed` is the installed version (or null), `update` whether the listed one is newer. |
+| `plugin.directory.list` | `{server?, query?}` | The plugin directory at `server` (a local folder path, or `ws://host:port/`; default: the one browsed last): `{server, plugins: [{id, name, version, description, author, api, access, commands, widget, bytes, sha256, published, versions, installed, update}]}`, the latest version of each plugin whose id, name, description or author contains `query`. `installed` is the installed version (or null), `update` whether the listed one is newer. |
 | `plugin.directory.install` | `{id, version?, confirm, server?, sha256?}` | Downloads version `version` (default: the latest) and installs it, or updates the installed one. `confirm` must be `true` (installing runs the plugin's code: show its permissions first); without it nothing is downloaded. The download must match the SHA-256 the directory lists (and `sha256`, the one shown, when given). Returns `{installed, name, version, permissions, sha256, path, source, replaced}`. |
 | `plugin.directory.publish` | `{path \| plugin, server}` | Publishes a plugin folder (or its `figcraft-plugin.json`), or an installed plugin, as a new version. `server` carries the server's key: `ws://host:port/?key=…`. Returns `{published, server}`. |
 | `plugin.directory.unpublish` | `{id, version?, server}` | Removes one version (default: every version) from the directory; needs the key. Returns `{id, removed}`. |
 
 ## Plugin directories
 
-Plugins can be browsed and installed from three directory sources in **Plugins ▸ Manage plugins… ▸ Browse** or through `plugin.directory.list` / `plugin.directory.install`:
+Plugins can be browsed and installed from two directory sources in **Plugins ▸ Manage plugins… ▸ Browse** or through `plugin.directory.list` / `plugin.directory.install`:
 
-1. **Built-in Store (`builtin`)**: works offline out of the box with no server required, offering the built-in starter and example plugins (`Tidy names`, `Swatch grid`, `Counter`, `Export names`).
-2. **Local Folder**: any folder path on disk containing plugin subfolders (each with `figcraft-plugin.json` and its `.wasm` module) or a single plugin folder.
-3. **Team Server (`ws://host:47900/` or `wss://…`)**: a `figcraft-server` ([`server.md`](server.md#plugin-directory)) can keep a directory of plugins for a team. Anyone who can reach the server may browse it and install from it; only whoever has the server's key may publish to it or unpublish from it. There are no accounts: the server's operator decides who gets the key and moderates what's there.
+1. **Local Folder**: any folder path on disk containing plugin subfolders (each with `figcraft-plugin.json` and its built `.wasm` module) or a single plugin folder. `cargo xtask plugins` builds the example plugins into one, `target/plugins/dist`.
+2. **Team Server (`ws://host:47900/` or `wss://…`)**: a `figcraft-server` ([`server.md`](server.md#plugin-directory)) can keep a directory of plugins for a team. Anyone who can reach the server may browse it and install from it; only whoever has the server's key may publish to it or unpublish from it. There are no accounts: the server's operator decides who gets the key and moderates what's there.
 
 **Installing.** In **Plugins ▸ Manage plugins… ▸ Browse**, type the server's address
 (`ws://host:47900/`, or `wss://…` behind TLS) and press **Browse**: nothing is fetched before that.

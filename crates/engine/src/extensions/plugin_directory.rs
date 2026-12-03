@@ -25,8 +25,6 @@ use crate::params::{get, string};
 use crate::plugins::{InstalledPlugin, MANIFEST_FILE, Manifest, installed, register};
 use crate::{EngineError, Result, Session, bad, spec};
 
-/// Built-in plugin directory identifier (works offline with bundled plugins).
-pub const BUILTIN_SERVER: &str = "builtin";
 /// Why there's no plugin directory here (the browser build, sessions without the network).
 pub const NO_DIRECTORY: &str = "plugin directories on a server need the desktop app, figcraft-cli or the MCP server";
 /// Largest bundle downloaded or published (a server's own cap is at most this).
@@ -62,15 +60,16 @@ fn describe(s: &Session, e: &PluginEntry) -> Value {
     v
 }
 
-/// `server`, or the directory browsed last (defaults to `"builtin"` when neither is set).
-fn server(s: &Session, _cmd: &str, p: &Value) -> Result<String> {
-    Ok(string(p, "server")
+/// `server`, or the directory browsed last.
+fn server(s: &Session, cmd: &str, p: &Value) -> Result<String> {
+    string(p, "server")
         .filter(|v| !v.trim().is_empty())
         .or_else(|| s.prefs.plugin_directory.clone())
-        .unwrap_or_else(|| BUILTIN_SERVER.to_string()))
+        .ok_or_else(|| bad(cmd, "`server` required: a local plugin folder, or a server's address like ws://host:47900/"))
 }
 
 /// Append an unsigned 32-bit integer encoded as unsigned LEB128 to `out`.
+#[cfg(not(target_arch = "wasm32"))]
 fn push_leb_u32(out: &mut Vec<u8>, mut val: u32) {
     loop {
         let mut byte = (val & 0x7f) as u8;
@@ -86,6 +85,7 @@ fn push_leb_u32(out: &mut Vec<u8>, mut val: u32) {
 }
 
 /// Append a signed 32-bit integer encoded as signed LEB128 to `out`.
+#[cfg(not(target_arch = "wasm32"))]
 fn push_leb_i32(out: &mut Vec<u8>, mut val: i32) {
     loop {
         let byte = (val as u8) & 0x7f;
@@ -100,6 +100,7 @@ fn push_leb_i32(out: &mut Vec<u8>, mut val: i32) {
 }
 
 /// Append a WebAssembly binary section with `id` and `body` to `out`.
+#[cfg(not(target_arch = "wasm32"))]
 fn push_section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
     out.push(id);
     push_leb_u32(out, body.len() as u32);
@@ -107,6 +108,7 @@ fn push_section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
 }
 
 /// Append a length-prefixed UTF-8 name to a WebAssembly section buffer.
+#[cfg(not(target_arch = "wasm32"))]
 fn push_name(out: &mut Vec<u8>, s: &str) {
     push_leb_u32(out, s.len() as u32);
     out.extend_from_slice(s.as_bytes());
@@ -114,6 +116,7 @@ fn push_name(out: &mut Vec<u8>, s: &str) {
 
 /// Encode a minimal valid WebAssembly plugin module (`memory` + `figcraft_run(i32) -> i32`)
 /// that optionally invokes one `(ptr: i32, len: i32)` host import with `payload`.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn encode_wasm_module(host_call: Option<(&str, bool, &[u8])>) -> Vec<u8> {
     let mut out = Vec::from(&b"\0asm\x01\0\0\0"[..]);
 
@@ -187,6 +190,7 @@ pub(crate) fn encode_wasm_module(host_call: Option<(&str, bool, &[u8])>) -> Vec<
 }
 
 /// Validate `bundle`, encode it, and build its directory `PluginEntry` metadata and raw bytes.
+#[cfg(not(target_arch = "wasm32"))]
 fn entry_from_bundle(bundle: &Bundle) -> Option<(PluginEntry, Vec<u8>)> {
     let m = bundle.check().ok()?;
     let bytes = bundle.encode();
@@ -213,48 +217,8 @@ fn entry_from_bundle(bundle: &Bundle) -> Option<(PluginEntry, Vec<u8>)> {
     Some((entry, bytes))
 }
 
-/// Host import call specification `(import_name, returns_i32, payload_bytes)` for built-in modules.
+/// Host import call specification `(import_name, returns_i32, payload_bytes)` for template stub modules.
 pub(crate) type FallbackCall = (&'static str, bool, &'static [u8]);
-
-/// Build the offline `"builtin"` plugin directory entries and bundles.
-fn builtin_bundles() -> Vec<(PluginEntry, Vec<u8>)> {
-    let specs: [(&str, Option<FallbackCall>); 4] = [
-        (
-            include_str!("../../../../plugins/examples/tidy-names/figcraft-plugin.json"),
-            Some(("set_output", false, br#"{"tidied":0}"#)),
-        ),
-        (
-            include_str!("../../../../plugins/examples/swatch-grid/figcraft-plugin.json"),
-            Some((
-                "ui_show",
-                true,
-                br##"{"title":"Swatch Grid","controls":[{"name":"base","label":"Base color","type":"color","default":"#02da96"},{"name":"make","label":"Create grid","type":"button"}]}"##,
-            )),
-        ),
-        (
-            include_str!("../../../../plugins/examples/counter/figcraft-plugin.json"),
-            Some((
-                "widget_render",
-                true,
-                br##"{"state":{"count":0},"root":{"type":"frame","name":"Counter","layout":"horizontal","padding":12,"gap":12,"fill":"#ffffff","stroke":"#d8d8d8","radius":12,"children":[{"type":"frame","name":"Minus","target":"decrement","layout":"horizontal","justify":"center","align":"center","width":32,"height":32,"fill":"#f0f0f0","radius":8,"children":[{"type":"text","text":"-","size":16,"bold":true}]},{"type":"text","name":"Value","text":"0","size":22,"bold":true,"color":"#1e1e1e"},{"type":"frame","name":"Plus","target":"increment","layout":"horizontal","justify":"center","align":"center","width":32,"height":32,"fill":"#f0f0f0","radius":8,"children":[{"type":"text","text":"+","size":16,"bold":true}]}]}}"##,
-            )),
-        ),
-        (
-            include_str!("../../../../plugins/examples/export-names/figcraft-plugin.json"),
-            Some(("set_output", false, br#"{"exported":0}"#)),
-        ),
-    ];
-
-    let mut list = Vec::new();
-    for (manifest_json, fallback_call) in specs {
-        let wasm = encode_wasm_module(fallback_call);
-        let bundle = Bundle { manifest: manifest_json.to_string(), wasm, assets: Vec::new() };
-        if let Some(pair) = entry_from_bundle(&bundle) {
-            list.push(pair);
-        }
-    }
-    list
-}
 
 /// Load plugin directory entries and bundles from a local filesystem folder at `path`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -296,15 +260,11 @@ fn is_remote_server(server: &str) -> bool {
     s.starts_with("ws://") || s.starts_with("wss://")
 }
 
-/// One request to the directory at `server` (remote `ws://` server, `"builtin"`, or local folder path).
+/// One request to the directory at `server` (remote `ws://` server or local folder path).
 fn request(s: &mut Session, cmd: &str, server: &str, req: PluginReq) -> Result<PluginReply> {
     let trimmed = server.trim();
-    if trimmed.eq_ignore_ascii_case(BUILTIN_SERVER) || trimmed.eq_ignore_ascii_case("local") || !is_remote_server(trimmed) {
-        let bundles = if trimmed.eq_ignore_ascii_case(BUILTIN_SERVER) || trimmed.eq_ignore_ascii_case("local") {
-            builtin_bundles()
-        } else {
-            local_bundles(cmd, trimmed)?
-        };
+    if !is_remote_server(trimmed) {
+        let bundles = local_bundles(cmd, trimmed)?;
         return match req {
             PluginReq::List { query } => {
                 let q = query.trim().to_lowercase();
@@ -566,14 +526,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "plugin.directory.list",
             "Browse plugin directory",
-            "{server? (`builtin`, a local folder path, or ws://host:port/; default: the one browsed last, or `builtin`), query?} → {server, plugins: [{id, name, version, description, author, api, access, commands, widget, bytes, sha256, published, versions, installed, update}]}",
+            "{server? (a local folder path, or ws://host:port/; default: the one browsed last), query?} → {server, plugins: [{id, name, version, description, author, api, access, commands, widget, bytes, sha256, published, versions, installed, update}]}",
             false,
             list
         ),
         spec!(
             "plugin.directory.install",
             "Install plugin from directory",
-            "{id, version? (default: the latest), confirm: true (required: installing runs the plugin's code), server? (`builtin`, a local folder path, or ws://host:port/; default: the one browsed last, or `builtin`), sha256? (the one shown)} downloads, checks the SHA-256 and installs or updates it → {installed, name, version, permissions, sha256, path, source, replaced}",
+            "{id, version? (default: the latest), confirm: true (required: installing runs the plugin's code), server? (a local folder path, or ws://host:port/; default: the one browsed last), sha256? (the one shown)} downloads, checks the SHA-256 and installs or updates it → {installed, name, version, permissions, sha256, path, source, replaced}",
             false,
             install
         ),
