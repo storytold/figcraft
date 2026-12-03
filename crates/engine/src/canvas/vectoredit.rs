@@ -10,6 +10,8 @@
 #[cfg(test)]
 mod align_tests;
 pub mod ops;
+#[cfg(test)]
+mod pen_wobble_tests;
 pub(crate) mod point_snap;
 mod pointer;
 #[cfg(test)]
