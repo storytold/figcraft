@@ -91,16 +91,9 @@ pub fn start() {
                         session.prefs.publish_server = server;
                     }
                     crate::kept::restore_name(&mut session, local_storage().and_then(|s| s.get_item(NAME_KEY).ok().flatten()));
-                    // A page that only presents leaves the files the last page kept for the editor.
-                    // Nor does a host page's: the host keeps the files, and the copies are the origin's (every document the host serves).
-                    let recovered = if app_bridge.is_some() {
-                        drop_unsaved_copies();
-                        0
-                    } else if present.is_some() {
-                        0
-                    } else {
-                        restore_unsaved(&mut session)
-                    };
+                    // A page that only presents leaves the files the last page kept for the editor, and so
+                    // does a host's page: the host keeps its files, and the copies are the origin's.
+                    let recovered = crate::recovery::reopen(&mut session, app_bridge.is_none() && present.is_none(), take_unsaved);
                     // Live sessions: the browser joins sessions and publishes files to servers;
                     // whatever arrives on the socket wakes the page for a frame.
                     let ctx = cc.egui_ctx.clone();
@@ -178,21 +171,14 @@ fn keep_unsaved_on_panic() {
     }));
 }
 
-/// Forget the copies an earlier page kept: in host mode none are opened, and a later page outside it must not find them either.
-fn drop_unsaved_copies() {
-    if let Some(storage) = local_storage() {
-        let _ = storage.remove_item(RECOVERY_KEY);
-    }
-}
-
-/// Open the files the last page kept when it stopped; how many came back.
-fn restore_unsaved(session: &mut Session) -> usize {
-    let Some(storage) = local_storage() else { return 0 };
+/// The files the last page kept when it stopped, removed from the storage.
+fn take_unsaved() -> Option<String> {
+    let storage = local_storage()?;
     let kept = storage.get_item(RECOVERY_KEY).ok().flatten();
     // Gone before they open: a copy that stops the page again must not come back on every reload
     // (once a frame ran, the files it opened are followed as any unsaved file).
     let _ = storage.remove_item(RECOVERY_KEY);
-    crate::recovery::restore(session, kept)
+    kept
 }
 
 /// Say on the page that it stopped (the canvas stays as it was).

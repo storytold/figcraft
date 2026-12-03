@@ -5,7 +5,7 @@ use figcraft_engine::Session;
 use figcraft_ui_egui::browser_stopped;
 use serde_json::json;
 
-use crate::recovery::{Unsaved, restore, store};
+use crate::recovery::{Unsaved, reopen, restore, store};
 
 fn edited(name: &str) -> Session {
     let mut s = Session::new();
@@ -115,4 +115,23 @@ fn a_copy_taken_while_a_version_is_previewed_is_of_the_file() {
     let d = next.ds().unwrap();
     assert_eq!(d.doc.name, "Later", "the file comes back, not the version shown");
     assert_eq!(d.versions.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["v1"]);
+}
+
+#[test]
+fn a_host_page_leaves_the_editors_copies_for_the_editor() {
+    let mut u = Unsaved::default();
+    u.follow(&edited("Poster"));
+    let storage = std::cell::RefCell::new(stored(&u));
+    let take = || storage.borrow_mut().take();
+    // The editor page stopped; a host page on the same origin starts before the editor comes back.
+    let mut host = Session::new();
+    let before = host.docs.len();
+    assert_eq!(reopen(&mut host, false, take), 0);
+    assert_eq!(host.docs.len(), before, "the host page opens none of them");
+    assert!(storage.borrow().is_some(), "and leaves them stored");
+    // The editor page then gets its file back.
+    let mut editor = Session::new();
+    assert_eq!(reopen(&mut editor, true, take), 1);
+    assert!(editor.docs.iter().any(|d| d.doc.name == "Poster" && d.is_dirty()));
+    assert!(storage.borrow().is_none(), "taken once");
 }
