@@ -162,7 +162,14 @@ pub(crate) fn outline(net: &VectorNetwork, props: &StrokeProps, align: StrokeAli
 fn merged_outline(net: &VectorNetwork, places: &[Place], fill: &BezPath, even_odd: bool) -> Option<VectorNetwork> {
     let mut merged = VectorNetwork::from_path(&crate::simplify_with_rule(fill, even_odd).ok()?);
     let key = |p: Point| ((p.x + 0.0).to_bits(), (p.y + 0.0).to_bits());
-    let joins: std::collections::HashMap<_, _> = net.vertices.iter().map(|v| (key(v.point()), v.join)).collect();
+    // Points of several regions at one place: the one with a join of its own gives it.
+    let mut joins = std::collections::HashMap::new();
+    for v in &net.vertices {
+        let join = joins.entry(key(v.point())).or_insert(None);
+        if v.join.is_some() {
+            *join = v.join;
+        }
+    }
     let mut crossed = places.contains(&Place::Covered);
     for v in &mut merged.vertices {
         match joins.get(&key(v.point())) {

@@ -312,6 +312,17 @@ fn regions_over_one_another_keep_a_corners_own_join() {
 }
 
 #[test]
+fn a_corner_regions_share_keeps_the_join_one_of_them_gives_it() {
+    use figcraft_doc::StrokeJoin;
+    // The second square's first point is the first's, without a join of its own.
+    let mut net = regions(&[(0.0, 0.0, 100.0, 100.0), (0.0, 0.0, 50.0, 150.0)]);
+    net.vertices[0].join = Some(StrokeJoin::Round);
+    let props = StrokeProps { weight: 10.0, align: StrokeAlign::Outside, join: StrokeJoin::Miter, ..Default::default() };
+    let area = crate::stroke_outline_of(&net.stroke_path(), &props, true, Some(&net));
+    assert!(painted(&area, -5.0, -5.0) && !painted(&area, -8.0, -8.0), "the shared corner's round join");
+}
+
+#[test]
 fn a_join_of_a_point_under_the_fill_stays_off_a_corner_close_by() {
     use figcraft_doc::StrokeJoin;
     // Far out, the second square's corner is half a unit inside the first's.
