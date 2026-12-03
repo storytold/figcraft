@@ -1,33 +1,16 @@
 name: Verify FigCraft browser and desktop print frames
 on:
   push:
-    branches: [verify/figcraft-browser-frames-4859]
+    branches: [verify/figcraft-print-size-comparison-4859]
 permissions:
   contents: read
 jobs:
-  frames:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    env:
-      CARGO_PROFILE_TEST_DEBUG: '0'
-      CARGO_INCREMENTAL: '0'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: storytold/craft-common-actions/actions/checkout-craft-fonts@58848078cd09e3ca182891a8b76ee979f1eb6e1c
-        with:
-          ref: 37827adc41fd165f9a9234ac40f94dbad353aa69
-      - uses: storytold/craft-common-actions/actions/install-apt-packages@58848078cd09e3ca182891a8b76ee979f1eb6e1c
-        with:
-          packages: libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
-      - name: Check printer discovery and browser refusal with selected frames
-        run: |
-          set -euo pipefail
-          cargo test --locked -p figcraft-ui-egui --lib print_ui::tests | tee "$RUNNER_TEMP/frames.log"
-          grep -E 'browser_print_retries_the_selected_frame_without_a_native_queue .*ok' "$RUNNER_TEMP/frames.log"
-          grep -E 'the_print_dialog_submits_only_the_selected_frames .*ok' "$RUNNER_TEMP/frames.log"
   browser:
+    name: Web size and output / ${{ matrix.variant }}
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, print]
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -38,6 +21,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          ref: ${{ matrix.variant == 'baseline' && 'c2d599bc76f409f6842c634d276f7d785a149216' || github.sha }}
       - uses: storytold/craft-common-actions/actions/checkout-craft-fonts@58848078cd09e3ca182891a8b76ee979f1eb6e1c
         with:
           ref: 37827adc41fd165f9a9234ac40f94dbad353aa69
@@ -46,6 +30,7 @@ jobs:
         with:
           packages: xvfb xauth tesseract-ocr python3-selenium python3-pil poppler-utils qpdf
       - name: Use the verified shared browser implementation with FigCraft's locked framework
+        if: matrix.variant == 'print'
         shell: python
         run: |
           import json, pathlib, subprocess
@@ -56,21 +41,28 @@ jobs:
           agreed="d75e3d9636e6ec2c34f7253638aaeb21db9fe1bc"
           subprocess.run(["git","fetch","--depth=1","https://github.com/storytold/craft-libs.git",agreed],cwd=repo,check=True)
           subprocess.run(["git","restore","--source",agreed,"--worktree","--","crates/print/Cargo.toml","crates/print/src/browser.rs","crates/print/src/browser/safari.rs"],cwd=repo,check=True)
-      - name: Build the release web package and enforce the existing uncompressed Wasm budget
+      - name: Build and measure the release WebAssembly
         run: |
           set -euo pipefail
           rustup target add wasm32-unknown-unknown
-          bash packaging/web/package.sh
+          (cd apps/figcraft-web && trunk build --release)
+          mkdir -p evidence
+          wc -c dist/web/*.wasm | tee evidence/wasm-bytes.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: matrix.variant == 'print'
         with:
-          name: figcraft-web-print-candidate
-          path: dist/release/*web*.zip
+          name: figcraft-size-investigation-site
+          path: dist/web/
           if-no-files-found: error
-      - name: Print one selected colored frame from the packaged editor in Chromium
+      - name: Print a selected frame in the actual editor
+        if: matrix.variant == 'print'
         run: xvfb-run -a /usr/bin/python3 .github/qa/verify-frame-output.py
+      - name: Enforce the production release package size
+        if: ${{ !cancelled() && hashFiles('dist/web/*.wasm') != '' }}
+        run: bash packaging/web/package.sh --skip-build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: figcraft-browser-print-output
+          name: figcraft-browser-evidence-${{ matrix.variant }}
           path: evidence
           if-no-files-found: warn
