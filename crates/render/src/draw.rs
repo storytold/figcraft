@@ -1329,13 +1329,19 @@ pub(crate) fn snapped_box(ctx: &Ctx, n: &Node, xf: Affine) -> Option<Rect> {
     }
     // Parent space to device: unrotated, perhaps flipped.
     let to_dev = xf * n.transform.inverse();
-    let snap = |v: f64, side: usize| if shared[side] { v.round() } else { v };
-    let x0 = snap((to_dev * figcraft_geom::Point::new(b.x0, 0.0)).x, 0);
-    let y0 = snap((to_dev * figcraft_geom::Point::new(0.0, b.y0)).y, 1);
-    let x1 = snap((to_dev * figcraft_geom::Point::new(b.x1, 0.0)).x, 2);
-    let y1 = snap((to_dev * figcraft_geom::Point::new(0.0, b.y1)).y, 3);
+    let device = |side: usize, v: f64| {
+        let p = to_dev * if side.is_multiple_of(2) { figcraft_geom::Point::new(v, 0.0) } else { figcraft_geom::Point::new(0.0, v) };
+        if side.is_multiple_of(2) { p.x } else { p.y }
+    };
+    let exact: [f64; 4] = std::array::from_fn(|side| device(side, sides(b)[side].0));
+    // A shared side rounds from the line both boxes share (sides a hair apart either side of a
+    // pixel's middle would round a whole pixel apart from their own).
+    let [x0, y0, x1, y1]: [f64; 4] =
+        std::array::from_fn(|side| if shared[side] { device(side, edge_key(side, sides(b)[side].0).1 as f64 / 4096.0).round() } else { exact[side] });
+    // A box under a pixel across could round inside out or flat: it stays as it is.
+    let kept = |a: f64, z: f64, ea: f64, ez: f64| (z - a) * (ez - ea) > 0.0;
     let s = Rect::new(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
-    (s.is_finite() && s.width() > 0.0 && s.height() > 0.0).then_some(s)
+    (s.is_finite() && kept(x0, x1, exact[0], exact[2]) && kept(y0, y1, exact[1], exact[3])).then_some(s)
 }
 
 /// Fills `n`'s closed outline `path` (by `rule`, drawn at `xf`) with `paints`, out to the middle of

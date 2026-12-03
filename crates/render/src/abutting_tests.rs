@@ -41,3 +41,20 @@ fn touching_squares_leave_no_gap_where_they_meet() {
         }
     }
 }
+
+/// Sides a hair apart on either side of the middle of a pixel meet on one pixel boundary, not
+/// one each (a whole pixel apart).
+#[test]
+fn squares_a_hair_apart_across_the_middle_of_a_pixel_meet_on_one_boundary() {
+    let mut d = Document::new("hair");
+    let page = d.first_page().unwrap();
+    for (x, w) in [(10.0, 20.4999), (30.5001, 20.0)] {
+        let n = d.create(page, NodeKind::Rectangle, "Square", x, 10.0, w, 20.0).unwrap();
+        d.get_mut(n).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    }
+    let view = View { origin: (0.0, 0.0), scale: 1.0, width: 60, height: 40 };
+    let opts = Options { background: Some(Color::WHITE), ..Default::default() };
+    let pix = render_view_single(&d, page, &view, &opts).unwrap();
+    let row: Vec<u8> = (11..50).map(|x| pix.pixel(x, 20).unwrap().red()).collect();
+    assert!(row.iter().all(|&r| r == 0), "between the squares {row:?}");
+}
