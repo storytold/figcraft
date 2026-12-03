@@ -523,6 +523,51 @@ trusted in addition to the others. `FIGCRAFT_NO_SYSTEM_ROOTS=1` leaves the opera
 store out. There is no way to skip the check: a certificate that has expired, is for
 another name or comes from an unknown authority is refused, and the app says which.
 
+## From your own computer, through a tunnel
+
+To share online without renting a server or putting the file on someone else's, run the server
+on your own computer and let a tunnel give it a public `wss://` address. The file stays in the
+data directory on your disk, and nobody else can reach it once you stop the tunnel. Any tunnel
+that forwards a public `https://` address to a local port and passes WebSocket upgrades through
+will do; cloudflared's quick tunnel needs no account, no domain and no open port:
+
+Each step runs in its own terminal; the first two keep running. Put the address the tunnel
+prints, with `wss://` in place of `https://`, where these show `<random-words>`:
+
+```sh
+# Terminal 1, the tunnel. It prints its address: https://<random-words>.trycloudflare.com
+cloudflared tunnel --url http://127.0.0.1:47900
+
+# Terminal 2, the server, on this machine only (the tunnel reaches it there)
+FIGCRAFT_SERVER_TRUSTED_PROXY=127.0.0.1 figcraft-server --data ~/figcraft-share \
+  --public-url wss://<random-words>.trycloudflare.com/
+
+# Terminal 3: the address to publish to, wss://<random-words>.trycloudflare.com:443/?key=…
+figcraft-server --data ~/figcraft-share --public-url wss://<random-words>.trycloudflare.com/ key
+```
+
+- **Sharing.** Use the tunnel's address in the app too, never `ws://127.0.0.1:47900/`: links name
+  the address the file was published to. Either put `wss://<random-words>.trycloudflare.com/` in
+  **Preferences ▸ Server for online sharing** and the key from step 3 under **Share ▸ Advanced ▸
+  Server key**, then **Start sharing** hands out [join codes](#sharing-with-a-join-code); or paste
+  the whole address from step 3 into **Share ▸ Advanced ▸ Publish to another server…** for an edit
+  and a view link.
+- **Joining.** Others open a link, or put the same `wss://` address in their **Preferences ▸ Server
+  for online sharing** and type the code. The browser build joins too.
+- **`trusted_proxy`.** Through the tunnel every connection comes from `127.0.0.1`; with it set, the
+  server counts each person by the address the tunnel forwards, so one person's wrong join codes
+  don't lock everyone out.
+- **The address changes** every time a quick tunnel starts: restart the server with the new
+  `public_url`, and tell the others the new address (links handed out before name the old one).
+  A named tunnel, on a domain of yours, keeps one address.
+- **Your computer is the server**: it has to stay on, awake and online while others work. When the
+  server or the tunnel stops, everyone is disconnected; they keep their copy, and reconnect if it
+  comes back.
+- **Privacy.** The file is never stored anywhere but your disk, but it is not end-to-end
+  encrypted: the tunnel's operator ends TLS on its network, so the file, every edit and the server
+  key pass through it readable. Keep the key to yourself, and don't turn on `open_publish` here:
+  anyone with the address could then put files on your disk.
+
 ## Running a public server
 
 A server **open to the public** (`open_publish = true`) lets anyone publish a file without the
