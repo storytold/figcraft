@@ -76,6 +76,11 @@ pub fn ask_reveal(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(reveal_id(), true));
 }
 
+/// Drop a pending [`ask_reveal`], so rows drawn before the one to reveal don't take it.
+pub fn cancel_reveal(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove_temp::<bool>(reveal_id()));
+}
+
 /// Scroll `rect` (the row in use) to the middle of its list when the picker has just opened, at
 /// once rather than animated, so the list opens there. A popup's first pass only measures it, so
 /// the request waits for the pass that is shown.

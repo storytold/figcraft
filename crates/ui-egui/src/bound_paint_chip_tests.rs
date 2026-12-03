@@ -106,3 +106,23 @@ fn the_picker_opens_scrolled_to_the_variable_in_use() {
     assert!(top > search && bottom < search + 360.0, "the row in use is in view below the search field: {top}..{bottom}, search ends at {search}");
     assert!(marked(&mut u, "text/secondary"));
 }
+
+#[test]
+fn with_a_style_linked_too_the_picker_opens_at_the_variable() {
+    let (mut u, r) = bound_rect(1);
+    for i in 0..40 {
+        u.app.run("style.create", json!({"type": "paint", "name": format!("Swatch {i:02}"), "value": "#00ff00"}));
+    }
+    // The first style, at the list's top, links the paint while the variable stays bound to it,
+    // as a file can have them (the commands keep one or the other).
+    let v = u.app.session.doc().unwrap().node(r).unwrap().bound["fill"].clone();
+    u.app.run("style.apply", json!({"ids": [r], "style": "Swatch 00", "target": "fill"}));
+    u.app.session.doc_mut().unwrap().get_mut(r).unwrap().bound.insert("fill".into(), v);
+    let n = u.app.session.doc().unwrap().node(r).unwrap().clone();
+    assert!(n.styles.fill.is_some() && !n.bound.is_empty(), "both links: {:?} {:?}", n.styles.fill, n.bound);
+    let p = chip(&mut u, "text/secondary");
+    click(&mut u, p);
+    u.frame(vec![]);
+    let (top, bottom, search) = row_under_search(&mut u, "text/secondary");
+    assert!(top > search && bottom < search + 360.0, "the variable's row is in view: {top}..{bottom}, search ends at {search}");
+}

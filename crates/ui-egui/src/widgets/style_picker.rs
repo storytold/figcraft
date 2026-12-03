@@ -733,10 +733,18 @@ fn listing(app: &FigApp, ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut 
     } else {
         Vec::new()
     };
-    if p.reveal {
+    let reveal = p.reveal;
+    // A popup's first pass only measures it: the shown pass asks again.
+    p.reveal = reveal && ui.is_sizing_pass();
+    // The variable in use is revealed over the style in use (its chip opened the picker), so the
+    // request waits for its row, after the styles.
+    let reveal_var =
+        reveal && colors.iter().any(|(lib, _, vars)| vars.iter().any(|v| crate::variable_ui::is_current(doc, current.as_deref(), *lib, v)));
+    if reveal_var {
+        // The measuring pass's request is still pending: the style rows mustn't take it.
+        crate::variable_ui::cancel_reveal(ui.ctx());
+    } else if reveal {
         crate::variable_ui::ask_reveal(ui.ctx());
-        // A popup's first pass only measures it: the shown pass asks again.
-        p.reveal = ui.is_sizing_pass();
     }
     egui::ScrollArea::vertical().id_salt("style_picker_scroll").max_height(320.0).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -802,6 +810,9 @@ fn listing(app: &FigApp, ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut 
         if !colors.is_empty() {
             ui.add_space(6.0);
             caption(ui, tr("Color variables"));
+        }
+        if reveal_var {
+            crate::variable_ui::ask_reveal(ui.ctx());
         }
         for (lib, c, vars) in &colors {
             crate::variable_ui::group_caption(ui, *lib, c);
