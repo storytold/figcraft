@@ -208,25 +208,25 @@ fn a_placed_instance_under_a_hugging_main_keeps_its_fixed_size() {
     assert_eq!((n.child_layout.sizing_h, n.child_layout.sizing_v), (Sizing::Fixed, Sizing::Fixed), "Hug from the main does not replace it");
 }
 
-/// A glass pane the bar stretches over itself (a 48 variant placed at 244×62) keeps that size when
-/// its Mode variable switches variant. The variant's own size would leave a small square.
-#[test]
-fn a_stretched_nested_variant_keeps_its_placed_size_when_the_mode_switches() {
+/// A 48×48 Light glass variant and a `dark_width`×48 Dark one, a Bar main placing the Light one at
+/// `placed` with its Mode bound to the variable, and a Bar instance in a frame switched to Dark.
+/// Returns the session and the glass pane in that instance.
+fn switched_pane(dark_width: f64, placed: (f64, f64)) -> (Session, NodeId) {
     let mut s = Session::new();
     ex(&mut s, "file.new", json!({}));
     ex(&mut s, "variable.createCollection", json!({"name": "Scheme", "modes": ["Light", "Dark"]}));
     ex(&mut s, "variable.create", json!({"collection": "Scheme", "name": "Mode", "type": "string", "values": {"Light": "Light", "Dark": "Dark"}}));
-    let mut pane = |name: &str, x: f64| {
-        let f = id_of(&ex(&mut s, "frame.create", json!({"x": x, "y": 0, "width": 48, "height": 48, "name": name})));
+    let mut pane = |name: &str, x: f64, width: f64| {
+        let f = id_of(&ex(&mut s, "frame.create", json!({"x": x, "y": 0, "width": width, "height": 48, "name": name})));
         ex(
             &mut s,
             "shape.rectangle",
-            json!({"x": 0, "y": 0, "width": 48, "height": 48, "parent": f, "name": "Fill", "props": {"constraints": {"horizontal": "leftRight", "vertical": "topBottom"}}}),
+            json!({"x": 0, "y": 0, "width": width, "height": 48, "parent": f, "name": "Fill", "props": {"constraints": {"horizontal": "leftRight", "vertical": "topBottom"}}}),
         );
         f
     };
-    let light = pane("Mode=Light", 0.0);
-    let dark = pane("Mode=Dark", 80.0);
+    let light = pane("Mode=Light", 0.0, 48.0);
+    let dark = pane("Mode=Dark", 80.0, dark_width);
     for f in [light, dark] {
         ex(&mut s, "component.create", json!({"ids": [f]}));
     }
@@ -245,7 +245,7 @@ fn a_stretched_nested_variant_keeps_its_placed_size_when_the_mode_switches() {
     ex(
         &mut s,
         "node.set",
-        json!({"id": glass, "props": {"x": -4, "y": -4, "width": 244, "height": 62, "absolute": true, "constraints": {"horizontal": "leftRight", "vertical": "topBottom"}}}),
+        json!({"id": glass, "props": {"x": -4, "y": -4, "width": placed.0, "height": placed.1, "absolute": true, "constraints": {"horizontal": "leftRight", "vertical": "topBottom"}}}),
     );
     ex(&mut s, "component.create", json!({"ids": [bar]}));
     let glass_in_main = {
@@ -275,11 +275,30 @@ fn a_stretched_nested_variant_keeps_its_placed_size_when_the_mode_switches() {
             )
         })
         .unwrap();
+    (s, pane)
+}
+
+/// A glass pane the bar stretches over itself (a 48 variant placed at 244×62) keeps that size when
+/// its Mode variable switches variant. The variant's own size would leave a small square.
+#[test]
+fn a_stretched_nested_variant_keeps_its_placed_size_when_the_mode_switches() {
+    let (s, pane) = switched_pane(48.0, (244.0, 62.0));
+    let doc = s.doc().unwrap();
     let n = doc.node(pane).unwrap();
     assert!(n.width > 200.0 && n.height > 50.0, "the stretched glass stays over the bar, got {}×{}", n.width, n.height);
     let fill = doc.subtree(pane).into_iter().find(|i| doc.node(*i).is_some_and(|c| c.name == "Fill")).unwrap();
     let f = doc.node(fill).unwrap();
     assert!(f.width > 200.0 && f.height > 50.0, "its fill stretches with it, got {}×{}", f.width, f.height);
+}
+
+/// A pane the bar stretches only in height keeps that height, and its width follows the Dark
+/// variant, which is wider than the Light one it was placed from.
+#[test]
+fn a_nested_variant_stretched_on_one_axis_follows_the_new_variant_on_the_other() {
+    let (s, pane) = switched_pane(72.0, (48.0, 62.0));
+    let n = s.doc().unwrap().node(pane).unwrap();
+    assert!(n.height > 50.0, "the stretched height stays, got {}", n.height);
+    assert!(n.width > 60.0, "the width follows the wider Dark variant, got {}", n.width);
 }
 
 /// An opened file settles the same way: its layers inherit the main's overrides (as a `.fig`

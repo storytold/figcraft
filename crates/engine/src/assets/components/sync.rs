@@ -592,34 +592,45 @@ fn authored_in_component(doc: &Document, root: &Node) -> bool {
     false
 }
 
-/// Keep `root`'s size when a fixed or absolute axis isn't the size of the component it is rebuilt
-/// from, and the enclosing component set that size. Loading a file as a library rebuilds every
-/// instance of a component that just arrived, which used to snap a glass pane a bar had stretched
-/// (491×44 of a 48 variant) back to the variant. A size still equal to the previous variant, or to
-/// the main's size before this edit (`before`), was not set by the enclosing component: it follows
-/// the main. A top-level instance with no size of its own does too. Fill and hug axes stay with
-/// the layout.
+/// Keep `root`'s size on each fixed or absolute axis that isn't the size of the component it is
+/// rebuilt from, when the enclosing component set that size. Loading a file as a library rebuilds
+/// every instance of a component that just arrived, which used to snap a glass pane a bar had
+/// stretched (491×44 of a 48 variant) back to the variant. An axis still equal to the previous
+/// variant's, or to the main's before this edit (`before`), was not set by the enclosing component:
+/// it follows the main. A top-level instance with no size of its own does too. Fill and hug axes
+/// stay with the layout.
 fn keep_placed_size(doc: &Document, root: &mut Node, new_component: NodeId, before: Option<&Document>) {
     let Some(comp) = doc.node(new_component) else { return };
-    let unchanged = |other: &Node| (root.width - other.width).abs() <= 1e-6 && (root.height - other.height).abs() <= 1e-6;
-    match previous_variant(doc, root, new_component).and_then(|id| doc.node(id)) {
-        Some(prev) if unchanged(prev) => return,
-        None if before.and_then(|b| b.node(new_component)).is_some_and(unchanged) || !authored_in_component(doc, root) => return,
-        _ => {}
+    if root.overrides.contains("size") {
+        return;
     }
-    let abs = root.child_layout.absolute;
-    let width = (abs || root.child_layout.sizing_h == Sizing::Fixed) && (root.width - comp.width).abs() > 1e-6;
-    let height = (abs || root.child_layout.sizing_v == Sizing::Fixed) && (root.height - comp.height).abs() > 1e-6;
-    // The carried size is Fixed on that axis, so a main that hugs does not replace it.
+    let reference = match previous_variant(doc, root, new_component).and_then(|id| doc.node(id)) {
+        Some(prev) => Some(prev),
+        None if !authored_in_component(doc, root) => return,
+        None => before.and_then(|b| b.node(new_component)),
+    };
+    let differs = |a: f64, b: f64| (a - b).abs() > 1e-6;
+    let placed = |size: f64, main: f64, own: Option<f64>, sizing: Sizing| {
+        (root.child_layout.absolute || sizing == Sizing::Fixed) && differs(size, main) && own.is_none_or(|own| differs(size, own))
+    };
+    let width = placed(root.width, comp.width, reference.map(|r| r.width), root.child_layout.sizing_h);
+    let height = placed(root.height, comp.height, reference.map(|r| r.height), root.child_layout.sizing_v);
+    if !(width || height) {
+        return;
+    }
+    // The carried size is Fixed on a placed axis, so a main that hugs does not replace it; the
+    // other axis takes the main's, as the override carries both.
     if width {
         root.child_layout.sizing_h = Sizing::Fixed;
+    } else {
+        root.width = comp.width;
     }
     if height {
         root.child_layout.sizing_v = Sizing::Fixed;
+    } else {
+        root.height = comp.height;
     }
-    if width || height {
-        root.overrides.insert("size".into());
-    }
+    root.overrides.insert("size".into());
 }
 
 /// Whether main components `a` and `b` are two variants of one set.
