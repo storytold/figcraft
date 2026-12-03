@@ -297,7 +297,8 @@ fn add_slot(ui: &mut Ui, label: &str, tip: &str, width: f32) -> egui::Response {
 }
 
 /// Draw the 3×3 main/cross alignment grid, auto-gap modes, grid column/row gaps and the
-/// horizontal baseline checkbox.
+/// horizontal baseline checkbox. A click on a cell aligns there (an auto gap keeps its mode and
+/// takes the cell's cross alignment); a double-click switches between an auto gap and the cell.
 fn alignment(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], l: &AutoLayout) {
     let t = Tokens::get(ui.ctx());
     let grid_mode = l.mode == LayoutMode::Grid;
@@ -336,12 +337,37 @@ fn alignment(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], l: &AutoLayout) {
                 } else {
                     ui.painter().circle_filled(c, if resp.hovered() { 2.5 } else { 1.5 }, if resp.hovered() { ACCENT } else { t.text_tertiary });
                 }
-                if resp.clicked() {
-                    let m = ["min", "center", "max"][main_i];
-                    let cr = ["min", "center", "max"][cross_i];
+                let m = ["min", "center", "max"][main_i];
+                let cr = ["min", "center", "max"][cross_i];
+                // The document the last click left and when, if that click changed it: a change
+                // outside a gesture is an undo step, however full the history is.
+                let click_step = Id::unique("al_grid_click_step");
+                let now = ui.input(|i| i.time);
+                let doc_now = |app: &FigApp| app.session.ds().ok().filter(|d| d.interaction.is_none()).map(|d| d.doc.clone());
+                if resp.double_clicked() && !grid_mode {
+                    // A double-click switches between an auto gap and this cell: an auto gap
+                    // packs the items at the cell, packed items spread out with space between.
+                    // Its first click's step is taken back so the gesture is one undo step (that
+                    // click keeps an auto gap an auto gap, so `l` still says which way to switch).
+                    let first = ui.data_mut(|d| d.remove_temp::<(Arc<Document>, f64)>(click_step));
+                    let current = doc_now(app);
+                    if first.is_some_and(|(doc, at)| current.is_some_and(|c| Arc::ptr_eq(&doc, &c)) && now - at < 1.0) {
+                        let _ = app.session.undo();
+                    }
+                    let main = if l.main_align.is_auto_gap() { json!(m) } else { json!("spaceBetween") };
+                    app.set_props(ids, json!({"mainAlign": main, "crossAlign": cr}));
+                } else if resp.clicked() {
                     // An auto gap keeps its mode: the cells pick the cross alignment.
                     let main = if l.main_align.is_auto_gap() && !grid_mode { json!(l.main_align) } else { json!(m) };
+                    let before = doc_now(app);
                     app.set_props(ids, json!({"mainAlign": main, "crossAlign": cr}));
+                    let after = doc_now(app).filter(|a| before.is_some_and(|b| !Arc::ptr_eq(&b, a)));
+                    ui.data_mut(|d| {
+                        d.remove_temp::<(Arc<Document>, f64)>(click_step);
+                        if let Some(after) = after {
+                            d.insert_temp(click_step, (after, now));
+                        }
+                    });
                 }
             }
         }

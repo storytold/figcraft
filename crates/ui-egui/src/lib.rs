@@ -54,6 +54,8 @@ mod agent_roots_tests;
 #[cfg(test)]
 mod agents_preferences_tests;
 #[cfg(test)]
+mod align_grid_double_click_tests;
+#[cfg(test)]
 mod board_connect_tests;
 #[cfg(test)]
 mod board_line_tests;
