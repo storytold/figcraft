@@ -15,10 +15,13 @@ use figcraft_engine::cmd::file::PrintSheet;
 
 use super::{ConvertContext, Document, DocumentConverter, DocumentFormat, Duplex, ErrorKind, OwnedDocument, PrintError, pwg};
 
-/// The most bytes of sheet pixels one job may hold (every sheet is kept until the PWG encoder takes
-/// them all; 1 byte a pixel in grey, 3 in colour): a job larger than this at the chosen resolution is
-/// refused rather than exhausting memory. 256 MiB is about ten colour or 30 grey A4 sheets at 300 dpi.
-const MAX_BYTES: u64 = 256 << 20;
+/// The most bytes of pixels one sheet may hold (1 byte a pixel in grey, 3 in colour). Sheets are
+/// rendered and encoded one at a time, so this bounds the peak memory of a job of any length; a
+/// sheet larger than this at the chosen resolution is refused. 128 MiB holds an A4 sheet at 600 dpi
+/// in colour.
+const MAX_SHEET_BYTES: u64 = 128 << 20;
+/// Where TotalPageCount sits in a PWG page header (PWG 5102.4, byte 452).
+const TOTAL_PAGES_AT: usize = 452;
 /// The most pixels a canvas side can have.
 const MAX_SIDE: u64 = 16_384;
 
@@ -63,11 +66,20 @@ impl DocumentConverter for FramesToRaster {
         if let Some(index) = self.sheets.iter().position(|s| side_px(s.sheet.0, top) > MAX_SIDE || side_px(s.sheet.1, top) > MAX_SIDE) {
             return Err(failed(format!("sheet {} is more than {MAX_SIDE} pixels on a side at {top} dpi: lower the resolution", index + 1)));
         }
-        let total: u64 = self.sheets.iter().map(|s| pixels(s.sheet, top) * bpp as u64).sum();
-        if total > MAX_BYTES {
-            return Err(failed(format!("the sheets are too large to render at {top} dpi: lower the resolution")));
+        if let Some(index) = self.sheets.iter().position(|s| pixels(s.sheet, top) * bpp as u64 > MAX_SHEET_BYTES) {
+            return Err(failed(format!("sheet {} is too large to render at {top} dpi: lower the resolution", index + 1)));
         }
-        let mut pages = Vec::with_capacity(self.sheets.len());
+        let total = u32::try_from(self.sheets.len())
+            .ok()
+            .filter(|&n| n as usize <= pwg::MAX_PAGES)
+            .ok_or_else(|| failed(format!("the print has more than {} sheets", pwg::MAX_PAGES)))?;
+        let duplex = match context.duplex {
+            None | Some(Duplex::Off) => pwg::Duplex::Off,
+            Some(Duplex::LongEdge) => pwg::Duplex::LongEdge,
+            Some(Duplex::ShortEdge) => pwg::Duplex::ShortEdge,
+        };
+        let options = pwg::PwgOptions { dpi: (dx, dy), duplex };
+        let mut raster = Vec::new();
         for (index, sheet) in self.sheets.iter().enumerate() {
             if context.cancel.is_cancelled() {
                 return Err(PrintError::new(ErrorKind::Cancelled, "the print job was cancelled while the document was rendered"));
@@ -75,21 +87,35 @@ impl DocumentConverter for FramesToRaster {
             let (pw, ph, pixels) =
                 render_sheet(&self.doc, sheet, top, gray).ok_or_else(|| failed(format!("sheet {} could not be rendered", index + 1)))?;
             let target = |points: f64, dpi: u32| ((points * f64::from(dpi) / 72.0).ceil() as u32).max(1);
-            pages.push(if dx == dy {
+            let page = if dx == dy {
                 pwg::RasterPage { width: pw, height: ph, gray, pixels }
             } else {
                 let (tw, th) = (target(sheet.sheet.0, dx), target(sheet.sheet.1, dy));
                 pwg::RasterPage { width: tw, height: th, gray, pixels: resample(&pixels, bpp, (pw, ph), (tw, th)) }
-            });
+            };
+            // Each sheet is encoded as soon as it is drawn and its pixels dropped, so only one is held.
+            let one = pwg::encode(std::slice::from_ref(&page), &options).map_err(|e| failed(e.to_string()))?;
+            append_page(&mut raster, &one, total).ok_or_else(|| failed("the PWG encoder returned a malformed page"))?;
+            if raster.len() > pwg::MAX_STREAM_BYTES {
+                return Err(failed(format!("the raster stream is over {} bytes: lower the resolution", pwg::MAX_STREAM_BYTES)));
+            }
         }
-        let duplex = match context.duplex {
-            None | Some(Duplex::Off) => pwg::Duplex::Off,
-            Some(Duplex::LongEdge) => pwg::Duplex::LongEdge,
-            Some(Duplex::ShortEdge) => pwg::Duplex::ShortEdge,
-        };
-        let raster = pwg::encode(&pages, &pwg::PwgOptions { dpi: (dx, dy), duplex }).map_err(|e| failed(e.to_string()))?;
         Ok(OwnedDocument::new(DocumentFormat::PwgRaster, raster))
     }
+}
+
+/// Append the one-page PWG stream `one` to `stream`: the sync word only before the first page, and
+/// the page header's TotalPageCount set to the job's `total` (the encoder wrote 1). The headers are
+/// otherwise the same as one `pwg::encode` call over every page would write.
+fn append_page(stream: &mut Vec<u8>, one: &[u8], total: u32) -> Option<()> {
+    let (sync, page) = (one.get(..4)?, one.get(4..)?);
+    if stream.is_empty() {
+        stream.extend_from_slice(sync);
+    }
+    let at = stream.len() + TOTAL_PAGES_AT;
+    stream.extend_from_slice(page);
+    stream.get_mut(at..at + 4)?.copy_from_slice(&total.to_be_bytes());
+    Some(())
 }
 
 /// One side of a sheet in pixels at `dpi`.
@@ -241,7 +267,7 @@ mod tests {
     }
 
     #[test]
-    fn a_job_past_the_byte_budget_is_refused_before_any_sheet_is_rendered() {
+    fn a_sheet_past_the_byte_budget_is_refused_before_any_sheet_is_rendered() {
         let (d, f) = red_frame();
         let a4 = PrintSheet {
             frame: f,
@@ -250,12 +276,35 @@ mod tests {
             scale: 1.0,
             offset: (0.0, 0.0),
         };
-        // Eleven colour A4 sheets at 300 dpi are about 287 MB of pixels; each sheet fits on its own.
-        assert!(pixels(a4.sheet, 300) * 3 * 11 > MAX_BYTES);
-        let converter = FramesToRaster::new(Arc::new(d), vec![a4; 11]);
-        let ctx = ConvertContext::new(super::super::Resolution::square(300), true);
+        // A4 at 1200 dpi in colour is about 418 MB: inside the side limit, over the sheet budget.
+        assert!(side_px(a4.sheet.1, 1200) <= MAX_SIDE);
+        assert!(pixels(a4.sheet, 1200) * 3 > MAX_SHEET_BYTES);
+        assert!(pixels(a4.sheet, 600) * 3 <= MAX_SHEET_BYTES, "A4 at 600 dpi in colour fits");
+        let converter = FramesToRaster::new(Arc::new(d), vec![a4]);
+        let ctx = ConvertContext::new(super::super::Resolution::square(1200), true);
         let e = converter.convert(Document::new(DocumentFormat::Pdf, b"%PDF"), DocumentFormat::PwgRaster, &ctx).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Failed);
         assert!(e.message().contains("too large"), "{}", e.message());
+    }
+
+    #[test]
+    fn sheets_encoded_one_at_a_time_make_the_same_stream_as_all_at_once() {
+        let (d, f) = red_frame();
+        let sheet =
+            |offset| PrintSheet { frame: f, bounds: figcraft_geom::Rect::new(0.0, 0.0, 200.0, 100.0), sheet: (200.0, 300.0), scale: 1.0, offset };
+        let sheets = vec![sheet((0.0, 0.0)), sheet((0.0, 100.0)), sheet((0.0, 200.0))];
+        let pages: Vec<_> = sheets
+            .iter()
+            .map(|s| {
+                let (width, height, pixels) = render_sheet(&d, s, 72, false).unwrap();
+                pwg::RasterPage { width, height, gray: false, pixels }
+            })
+            .collect();
+        let whole = pwg::encode(&pages, &pwg::PwgOptions { dpi: (72, 72), duplex: pwg::Duplex::LongEdge }).unwrap();
+        let converter = FramesToRaster::new(Arc::new(d), sheets);
+        let mut ctx = ConvertContext::new(super::super::Resolution::square(72), true);
+        ctx.duplex = Some(Duplex::LongEdge);
+        let out = converter.convert(Document::new(DocumentFormat::Pdf, b"%PDF"), DocumentFormat::PwgRaster, &ctx).unwrap();
+        assert!(out.bytes == whole, "the streamed job matches one encode over every page");
     }
 }
