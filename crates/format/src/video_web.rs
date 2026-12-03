@@ -94,7 +94,7 @@ mod tests {
     #[test]
     fn the_browser_stub_decodes_nothing() {
         assert!(EXTENSIONS.is_empty());
-        assert!(MAX_SIDE > 0);
+        const { assert!(MAX_SIDE > 0) };
         assert!(UNAVAILABLE.contains("desktop app"));
         assert!(looks_like_movie(MP4));
         assert!(Clip::open(Arc::new(MP4.to_vec())).is_none());
