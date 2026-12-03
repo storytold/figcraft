@@ -121,7 +121,7 @@ fn target<'a>(doc: &'a Document, sel: &[NodeId], zoom: f64) -> Option<(NodeId, &
         .then(|| (*id, n, t, INSET_PX / (zoom * s)))
 }
 
-/// The selected text whose size handle shows (only it, unlocked, visible, at least
+/// The selected text whose size handle shows (only it, not locked nor in a locked layer, visible, at least
 /// [`crate::tools::SMALL_BOX_PX`] tall on screen so a press on a short text still moves it), with
 /// its local → page transform.
 fn text_target<'a>(doc: &'a Document, sel: &[NodeId], zoom: f64) -> Option<(&'a Node, Affine)> {
@@ -129,7 +129,13 @@ fn text_target<'a>(doc: &'a Document, sel: &[NodeId], zoom: f64) -> Option<(&'a 
     let n = doc.node(*id)?;
     let t = doc.world_transform(*id);
     let s = t.determinant().abs().sqrt();
-    let ok = !n.locked && n.visible && matches!(n.kind, NodeKind::Text(_)) && zoom.is_finite() && zoom > 0.0 && s.is_finite() && s > 1e-9;
+    let ok = !crate::tools::locked_in(doc, *id)
+        && n.visible
+        && matches!(n.kind, NodeKind::Text(_))
+        && zoom.is_finite()
+        && zoom > 0.0
+        && s.is_finite()
+        && s > 1e-9;
     (ok && n.height * s * zoom >= crate::tools::SMALL_BOX_PX).then_some((n, t))
 }
 
@@ -157,7 +163,19 @@ pub fn scale_text(doc: &mut Document, id: NodeId, start: Point, p: Point, zoom: 
     if !(size.is_finite() && lo > 0.0 && base > 0.0 && min <= max) {
         return Ok(());
     }
-    crate::cmd::arrange::scale_node(doc, id, size.round().clamp(min, max) / base)
+    let target = size.round().clamp(min, max);
+    let before: Vec<f64> = sizes().collect();
+    crate::cmd::arrange::scale_node(doc, id, target / base)?;
+    // `base * (target / base)` can miss `target` by a rounding error (49 to 1 gives 0.999…): pin
+    // what was the base size to `target` and keep every run within 1 to 5000.
+    if let NodeKind::Text(t) = &mut doc.get_mut(id)?.kind {
+        let pin = |st: &mut figcraft_doc::TextStyle, b: f64| st.font_size = if b == base { target } else { st.font_size.clamp(1.0, 5000.0) };
+        pin(&mut t.style, base);
+        for (r, b) in t.runs.iter_mut().zip(before.into_iter().skip(1)) {
+            pin(&mut r.style, b);
+        }
+    }
+    Ok(())
 }
 
 /// A star's ratio handle (local) for `ratio`.

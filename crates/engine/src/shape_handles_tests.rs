@@ -290,3 +290,21 @@ fn a_smaller_run_bounds_the_text_size_drag_on_a_whole_pixel() {
     assert!(t.style.font_size < 12.0 && t.style.font_size.fract() == 0.0, "the base size lands on a whole pixel: {}", t.style.font_size);
     assert!(t.runs.iter().all(|r| r.style.font_size >= 1.0), "and no run goes under 1 px");
 }
+
+#[test]
+fn the_text_size_handle_lands_exactly_on_whole_pixels() {
+    let mut s = Session::new();
+    let id = create(&mut s, "text.create", json!({"text": "Hi", "x": 0, "y": 0, "props": {"fontSize": 49, "lineHeight": 60}}));
+    let h = size_handle(&s, id);
+    drag(&mut s, (h[0], h[1]), (h[0], -1000.0), false);
+    assert_eq!(text_style(&s, id).0, 1.0, "49 down to exactly 1, not a rounding error below it");
+}
+
+#[test]
+fn no_text_size_handle_inside_a_locked_frame() {
+    let mut s = Session::new();
+    let f = create(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 300, "height": 200}));
+    let t = create(&mut s, "text.create", json!({"text": "Hi", "x": 10, "y": 10, "parent": f, "props": {"fontSize": 20}}));
+    s.execute("node.set", &json!({"ids": [f], "props": {"locked": true}})).unwrap();
+    assert!(handles(s.doc().unwrap(), &[t], 1.0).is_empty(), "the frame's lock covers the text in it");
+}
