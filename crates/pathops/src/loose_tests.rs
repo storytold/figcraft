@@ -278,11 +278,17 @@ fn apart(mut net: VectorNetwork) -> VectorNetwork {
 
 #[test]
 fn regions_over_one_another_at_a_corner_stroke_their_shared_outline() {
-    // Each square's corner is under the other's: no edge has its middle there.
-    let net = regions(&[(0.0, 0.0, 100.0, 100.0), (90.0, 90.0, 100.0, 100.0)]);
-    let area = stroke(&net, StrokeAlign::Inside);
-    assert!(!painted(&area, 98.0, 97.0) && !painted(&area, 97.0, 98.0), "an edge under the other square is stroked");
-    assert!(painted(&area, 98.0, 50.0) && painted(&area, 50.0, 98.0), "the outline is stroked");
+    // Each square's corner is under the other's: no edge has its middle there, however small the
+    // overlap is beside the squares. (Size, overlap, weight.)
+    for (size, by, weight) in [(100.0, 10.0, 4.0), (1e6, 0.5, 0.1)] {
+        let net = regions(&[(0.0, 0.0, size, size), (size - by, size - by, size, size)]);
+        let props = StrokeProps { weight, align: StrokeAlign::Inside, ..Default::default() };
+        let area = crate::stroke_outline_of(&net.stroke_path(), &props, true, Some(&net));
+        // Beside the buried edge, further than the weight from where the edges cross.
+        let (near, along) = (weight / 5.0, (by - weight) / 2.0);
+        assert!(!painted(&area, size - near, size - along) && !painted(&area, size - along, size - near), "{size}: an edge under the other square");
+        assert!(painted(&area, size - near, size / 2.0) && painted(&area, size / 2.0, size - near), "{size}: the outline");
+    }
 }
 
 #[test]
@@ -303,4 +309,16 @@ fn regions_over_one_another_keep_a_corners_own_join() {
     let area = crate::stroke_outline_of(&net.stroke_path(), &props, true, Some(&net));
     assert!(painted(&area, -5.0, -5.0) && !painted(&area, -8.0, -8.0), "the corner's round join");
     assert!(painted(&area, 108.0, -8.0), "the layer's mitre at a corner without a join of its own");
+}
+
+#[test]
+fn a_join_of_a_point_under_the_fill_stays_off_a_corner_close_by() {
+    use figcraft_doc::StrokeJoin;
+    // Far out, the second square's corner is half a unit inside the first's.
+    let at = 1e9;
+    let mut net = regions(&[(at, at, 100.0, 100.0), (at + 0.5, at + 0.5, 100.0, 100.0)]);
+    net.vertices[4].join = Some(StrokeJoin::Round);
+    let props = StrokeProps { weight: 10.0, align: StrokeAlign::Outside, join: StrokeJoin::Miter, ..Default::default() };
+    let area = crate::stroke_outline_of(&net.stroke_path(), &props, true, Some(&net));
+    assert!(painted(&area, at - 8.0, at - 8.0), "the first square's corner keeps the layer's mitre");
 }
