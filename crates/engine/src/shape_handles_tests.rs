@@ -260,3 +260,31 @@ fn the_text_size_handle_shows_only_for_one_text_big_enough_to_grab() {
     s.execute("node.set", &json!({"ids": [a], "props": {"locked": true}})).unwrap();
     assert!(handles(s.doc().unwrap(), &[a], 1.0).is_empty(), "not on a locked text");
 }
+
+#[test]
+fn the_text_size_drag_counts_from_where_the_handle_was_pressed() {
+    let mut s = Session::new();
+    let id = create(&mut s, "text.create", json!({"text": "Hello", "x": 0, "y": 0, "props": {"fontSize": 13.5, "lineHeight": 20}}));
+    // Wide enough that the box's corner squares are clear of the handle.
+    s.execute("node.set", &json!({"ids": [id], "props": {"textAutoResize": "height", "width": 200}})).unwrap();
+    let h = size_handle(&s, id);
+    // Pressed a little off the handle, then barely moved: nothing jumps.
+    drag(&mut s, (h[0], h[1] + 4.0), (h[0], h[1] + 4.1), false);
+    assert_eq!(text_style(&s, id).0, 13.5);
+    // The bottom edge moves by as much as the pointer, not to where the pointer is.
+    drag(&mut s, (h[0], h[1] + 4.0), (h[0], h[1] + 24.0), false);
+    assert!(text_style(&s, id).0 > 13.5 && (text_style(&s, id).0 - 27.0).abs() <= 0.5, "{}", text_style(&s, id).0);
+}
+
+#[test]
+fn a_smaller_run_bounds_the_text_size_drag_on_a_whole_pixel() {
+    let mut s = Session::new();
+    let id = create(&mut s, "text.create", json!({"text": "Hello world", "x": 0, "y": 0, "props": {"fontSize": 12, "lineHeight": 20}}));
+    s.execute("text.style", &json!({"id": id, "start": 6, "end": 11, "fontSize": 7})).unwrap();
+    let h = size_handle(&s, id);
+    drag(&mut s, (h[0], h[1]), (h[0], -1000.0), false);
+    let n = s.doc().unwrap().node(id).unwrap();
+    let NodeKind::Text(t) = &n.kind else { panic!("text") };
+    assert!(t.style.font_size < 12.0 && t.style.font_size.fract() == 0.0, "the base size lands on a whole pixel: {}", t.style.font_size);
+    assert!(t.runs.iter().all(|r| r.style.font_size >= 1.0), "and no run goes under 1 px");
+}

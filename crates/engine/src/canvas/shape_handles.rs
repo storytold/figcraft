@@ -133,28 +133,29 @@ fn text_target<'a>(doc: &'a Document, sel: &[NodeId], zoom: f64) -> Option<(&'a 
     (ok && n.height * s * zoom >= crate::tools::SMALL_BOX_PX).then_some((n, t))
 }
 
-/// Scale text `id` (in the drag's starting document) for its size handle dragged to page point
-/// `p` at `zoom`: the bottom edge follows the pointer, the top-left corner stays, and the font
-/// size lands on whole pixels from 1 to 5000 (every run keeps its share of it). Within
-/// [`crate::tools::DRAG_SLOP_PX`] of the handle nothing changes, so an unsteady press keeps an odd
-/// size.
-pub fn scale_text(doc: &mut Document, id: NodeId, p: Point, zoom: f64) -> crate::Result<()> {
+/// Scale text `id` (in the drag's starting document) for its size handle pressed at page point
+/// `start` and dragged to `p` at `zoom`: the bottom edge moves with the pointer, the top-left corner
+/// stays, and the font size lands on whole pixels, as far as every run stays within 1 to 5000 (each
+/// keeps its share of it). Within [`crate::tools::DRAG_SLOP_PX`] of the press nothing changes, so
+/// an unsteady press keeps an odd size.
+pub fn scale_text(doc: &mut Document, id: NodeId, start: Point, p: Point, zoom: f64) -> crate::Result<()> {
     let Some(n) = doc.node(id) else { return Ok(()) };
     let NodeKind::Text(t) = &n.kind else { return Ok(()) };
-    let world = doc.world_transform(id);
-    if (p - world * Point::new(n.width / 2.0, n.height)).hypot() * zoom < crate::tools::DRAG_SLOP_PX {
+    if (p - start).hypot() * zoom < crate::tools::DRAG_SLOP_PX {
         return Ok(());
     }
-    let q = world.inverse() * p;
+    let inv = doc.world_transform(id).inverse();
+    let dy = (inv * p).y - (inv * start).y;
     let sizes = || std::iter::once(&t.style).chain(t.runs.iter().map(|r| &r.style)).map(|s| s.font_size);
     let (lo, hi, base) = (sizes().fold(f64::INFINITY, f64::min), sizes().fold(0.0, f64::max), t.style.font_size);
-    let size = base * q.y / n.height;
-    if !(size.is_finite() && lo > 0.0 && base > 0.0) {
+    let size = base * (n.height + dy) / n.height;
+    // The whole sizes the base can take with every run inside 1 to 5000 (none when runs are too far
+    // apart in size to fit together).
+    let (min, max) = ((base / lo).ceil(), (base * 5000.0 / hi).floor());
+    if !(size.is_finite() && lo > 0.0 && base > 0.0 && min <= max) {
         return Ok(());
     }
-    // Not `clamp`: runs far apart in size can make the bounds cross.
-    let k = (size.round() / base).max(1.0 / lo).min(5000.0 / hi);
-    crate::cmd::arrange::scale_node(doc, id, k)
+    crate::cmd::arrange::scale_node(doc, id, size.round().clamp(min, max) / base)
 }
 
 /// A star's ratio handle (local) for `ratio`.

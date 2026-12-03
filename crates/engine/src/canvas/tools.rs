@@ -528,6 +528,8 @@ pub(crate) enum Gesture {
     Shape {
         id: NodeId,
         handle: ShapeHandle,
+        /// Where it was pressed (page point).
+        start: Point,
     },
     /// Dragging the rotation origin handle (see [`crate::rotation_origin`]).
     Origin,
