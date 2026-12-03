@@ -18,14 +18,24 @@ reply:    {"id": 1, "ok": true, "result": ...}
 
 **The token.** Each launch makes a random token and writes it to a file only the user can read:
 `<settings folder>/control/<port>.token` for `--control PORT` (`FIGCRAFT_CONTROL_DIR` names another
-folder), `<settings folder>/agent-control.token` for the port the ArtCraft Launcher's agents switch
-opens (named, with the port, in `agent-connection.json`). `FIGCRAFT_CONTROL_TOKEN` (at least 32
-characters) sets it instead, for harnesses and sandboxes whose clients can't read the file. A
-connection's first request carries it as `"token"`; later ones may. A first request without it, or
-with another, gets an error and the connection ends before anything is queued; so does a connection
-that sends nothing for 5 s. The port is bound before the file is written, so a second launch on a
-taken port leaves the running app's token alone, and an app that can't write the file doesn't
-listen.
+folder). `FIGCRAFT_CONTROL_TOKEN` (at least 32 characters) sets it instead, for harnesses and
+sandboxes whose clients can't read the file. A connection's first request carries it as `"token"`;
+later ones may. A first request without it, or with another, gets an error and the connection ends
+before anything is queued; so does a connection that sends nothing for 5 s. The port is bound before
+the file is written, so a second launch on a taken port leaves the running app's token alone, and an
+app that can't write the file doesn't listen.
+
+**The agents channel.** While the ArtCraft Launcher's agents switch names FigCraft, the window also
+serves the same methods on a second loopback port, the suite's agents channel (craft-libs
+`craft_automation::agents::AgentLink`, the same in every Craft app): the port and the token file
+(`<settings folder>/agent-control.token`, kept across launches) are named in
+`<settings folder>/agent-connection.json`. A connection there signs in first, within 10 s: with the
+challenge handshake (`auth.challenge {clientNonce}` answered with `{serverNonce, serverProof}`, then
+`auth {proof}`; the token never crosses the wire, and the client checks the window's proof before it
+sends its own), or with `auth {token}`. Requests are the lines above without `"token"`, at most
+1 MiB; replies at most 8 MiB. Each request runs confined to the agent folders (see *Confining file
+access*); `agent.folders {}` answers which. A window started with `--control` has no agents channel.
+`figcraft-cli mcp` is its client (`docs/mcp.md`).
 
 Requests are queued and run on the UI thread at the start of the next frame, so replies reflect the
 real UI state. A request that the UI doesn't answer within 60 s gets a timeout error that says what
@@ -487,6 +497,13 @@ command does the same.
 Closing a window closes its files, asking first when one has unsaved changes; the main window
 closing while others are open takes over one of them, and closing the last window quits.
 
+### `agent.folders {}`
+
+The folders this connection's requests may open files from and save them to:
+`{read_folder, write_folder, confined}`. On the agents channel these are the agent folders; on
+`--control` the app's own automation roots, or `confined: false` (and `null` folders) for an app
+started without any. `figcraft-cli mcp`'s `agent_folders` tool asks this.
+
 ### `app.quit {}`
 
 Close the app (every window, without asking about unsaved changes).
@@ -505,8 +522,8 @@ echo '{"id":2,"method":"ui.screenshot","params":{"path":"/tmp/figcraft.png"}}' >
 read -r reply <&3; echo "$reply"
 ```
 
-For agents, prefer the MCP server (`figcraft-cli mcp --attach 7979`, see `docs/mcp.md`): it wraps
-these methods in documented tools and returns images inline.
+For agents, prefer the MCP server (plain `figcraft-cli mcp` with the ArtCraft Launcher's agents
+switch on, see `docs/mcp.md`): it wraps these methods in documented tools and returns images inline.
 
 ## In the browser: `window.figcraft`
 

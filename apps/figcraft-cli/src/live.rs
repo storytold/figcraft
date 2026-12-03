@@ -1,16 +1,17 @@
-//! `figcraft-cli mcp` with the ArtCraft Launcher's agents switch on (#2740): each tool call goes to
-//! the open FigCraft window, found through the connection file it publishes, and otherwise to a
-//! session without a window ([`craft_control::agents::Live`] decides, before every call). The MCP
-//! client's configuration holds no port and no token, and the app may start, quit or move to
-//! another port while the client stays connected. A session without a window is confined to the
-//! folders given to the command, or, while the switch lets agents in, the agent folders
-//! (`Documents/ArtCraft/Agents/FigCraft` unless the person picked their own).
+//! `figcraft-cli mcp` with the ArtCraft Launcher's agents switch on (#2740, #2963): each tool call
+//! goes to the open FigCraft window, found through the connection file it publishes and signed in
+//! with the challenge handshake, and otherwise follows *When FigCraft is closed* (start it, a
+//! session without a window, or an error; [`craft_control::agents::Live`] decides, before every
+//! call). The MCP client's configuration holds no port and no token, and the app may start, quit or
+//! move to another port while the client stays connected. A session without a window is confined
+//! to the folders given to the command, or, while the switch lets agents in, the agent folders
+//! (`Documents/ArtCraft/Agents/FigCraft` unless the person picked their own in Preferences).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use craft_control::agents::{self, AgentSettings, Consent, HeadlessFolders, Live, LiveConfig, Route, Window};
+use craft_control::agents::{self, AgentSettings, Consent, HeadlessFolders, Live, LiveConfig, Route, WhenAppClosed, Window};
 use craft_control::auth;
 use figcraft_engine::file_access::{Roots, confined};
 use figcraft_mcp::{Attached, Backend, Headless};
@@ -61,6 +62,19 @@ fn utc(secs: u64) -> String {
     format!("{secs} s after 1970")
 }
 
+/// The file the app keeps its preferences in, in its settings folder (`apps/figcraft/src/services.rs`).
+const STATE_FILE: &str = "state.json";
+
+/// The agent settings saved in `dir` (the app's `prefs.agents`, set in Preferences); the defaults
+/// when nothing is saved or the file can't be read: the CLI doesn't fail over the app's settings.
+pub fn agent_settings(dir: &Path) -> AgentSettings {
+    std::fs::read_to_string(dir.join(STATE_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|state| serde_json::from_value(state.get("prefs")?.get("agents")?.clone()).ok())
+        .unwrap_or_default()
+}
+
 /// Whether the launcher's switch lets agents use FigCraft now. FigCraft has no consent of its own
 /// from before the switch.
 pub fn launcher_allows() -> bool {
@@ -105,6 +119,9 @@ pub struct Options {
     pub timeout: Option<std::time::Duration>,
     /// Starts the app when a call finds it closed; `None` where this install can't.
     pub launch: Option<agents::LaunchFn>,
+    /// `--when-closed`: what a call does while agents may use FigCraft but it is closed; `None`:
+    /// the app's *When FigCraft is closed* setting.
+    pub when_closed: Option<WhenAppClosed>,
     /// What the person allows, read before every call.
     pub consent: Box<dyn Fn() -> bool + Send + Sync>,
 }
@@ -116,18 +133,17 @@ pub struct LiveBackend {
 
 impl LiveBackend {
     pub fn new(o: Options) -> Self {
-        let Options { config_dir, read_roots, write_roots, servers, timeout, launch, consent } = o;
+        let Options { config_dir, read_roots, write_roots, servers, timeout, launch, when_closed, consent } = o;
         let write_root = write_roots.first().cloned();
         let default_folder = agents::default_folder(APP_NAME);
         let headless_default = default_folder.clone();
         let mut cfg = LiveConfig::new(
             APP_NAME,
             config_dir,
-            move |_: &Path| Consent::new(consent(), AgentSettings::default()),
+            move |dir: &Path| Consent::new(consent(), agent_settings(dir)),
             move |w: &Window| {
-                let a = Attached::connect(&w.addr())
-                    .map_err(|e| format!("can't reach the FigCraft window at {}: {e}", w.addr()))?
-                    .with_token(w.token.clone());
+                let a =
+                    Attached::signed_in(&w.addr(), w.token.clone()).map_err(|e| format!("can't reach the FigCraft window at {}: {e}", w.addr()))?;
                 let a = match timeout {
                     Some(t) => a.with_timeout(t).map_err(|e| format!("can't reach the FigCraft window at {}: {e}", w.addr()))?,
                     None => a,
@@ -140,6 +156,7 @@ impl LiveBackend {
         cfg.write_root = write_root;
         cfg.default_folder = default_folder;
         cfg.launch = launch;
+        cfg.when_closed = when_closed;
         Self { live: Live::new(cfg) }
     }
 
@@ -180,6 +197,10 @@ impl Backend for LiveBackend {
 
     fn window_png(&mut self, window: u64) -> Result<Vec<u8>, String> {
         self.route(|w| w.window_png(window), |h| h.window_png(window))
+    }
+
+    fn agent_folders(&mut self) -> Result<Value, String> {
+        self.route(Backend::agent_folders, Backend::agent_folders)
     }
 }
 

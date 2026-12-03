@@ -14,25 +14,38 @@ The server lives in `crates/mcp` (`figcraft-mcp`) and is started by the CLI:
 
 | Command | Backend |
 |---|---|
-| `figcraft-cli mcp` | **The open app, through the ArtCraft Launcher**: while the launcher's *Settings › AI agents › Let AI agents use Craft apps* names FigCraft, each call goes to the open FigCraft window (it is started when closed), otherwise headless. Without the switch: headless. |
+| `figcraft-cli mcp` | **The open app, through the ArtCraft Launcher**: while the launcher's *Settings › AI agents › Let AI agents use Craft apps* names FigCraft, each call goes to the open FigCraft window; while FigCraft is closed, *When FigCraft is closed* in Preferences decides (start it, headless, or an error). Without the switch: headless. |
+| `figcraft-cli mcp --when-closed launch\|headless\|error` | The same, with this choice instead of the one in Preferences while FigCraft is closed. |
 | `figcraft-cli mcp --headless` | **Headless**: an in-process engine session with one untitled document. No window; renders with the CPU renderer. |
-| `figcraft-cli mcp --attach <port>` | **Attached**: drives a running FigCraft app through its control channel (`figcraft --control <port>`). The user sees every change live. |
+| `figcraft-cli mcp --attach <port>` | **Attached** (deprecated, goes in a future release; it prints a line saying so): drives a running FigCraft app through its control channel (`figcraft --control <port>`). The user sees every change live. |
 
 **Through the ArtCraft Launcher.** The launcher's switch is the one place a person lets agents use
 the Craft apps; FigCraft has no agents switch of its own, and only the launcher writes MCP client
 configurations (its one `ArtCraft` entry reaches every app). While the switch names FigCraft (with
-the suite's `AI-MCP` flag on), the app listens on a free loopback port with a per-launch token and
-publishes `agent-connection.json` in its settings folder; `figcraft-cli mcp` reads that file before
-every call, so the client's configuration holds no port and no token, and the app may start, quit or
-restart while the client stays connected. Turning the switch off stops the listener and removes the
-file, with no restart. A Nightly never listens. What agents ask the window to read or write is confined
-to the agent folder (`Documents/ArtCraft/Agents/FigCraft`, made when missing), unless the app was
-started with automation roots of its own, which apply instead. A call that finds no window starts
-FigCraft and waits for it. A session without a window uses the automation roots given to the command, or else the agent
-folders (`Documents/ArtCraft/Agents/FigCraft`). Without the switch, plain `mcp` runs headless and
-needs both roots, as before.
+the suite's `AI-MCP` flag on), the app serves an agents channel on loopback (any free port, or the
+Control Port set in Preferences) with a token kept in an owner-only file in its settings folder, and
+publishes `agent-connection.json` there; `figcraft-cli mcp` reads that file before every call and
+signs in with the challenge handshake (the window proves it holds the token first, and the token
+never crosses the wire), so the client's configuration holds no port and no token, and the app may
+start, quit or restart while the client stays connected. Turning the switch off stops the channel,
+cancels requests still waiting for the window and removes the file, with no restart; a port that is
+taken is tried again every few seconds. A Nightly never listens, and neither does a window started
+with `--control` (that channel is for scripts). The link, the handshake and the connection file are
+the suite's (craft-libs `craft_automation::agents::AgentLink`), the same in every Craft app. The agents
+channel takes requests of up to 1 MiB and answers with up to 8 MiB: put large images in a file in the
+agent folder and open it rather than sending them inline.
 
-`--attach` also takes `host:port`. The control channel only listens on 127.0.0.1, and every
+What agents ask the window to read or write is confined to the agent folders: the folders set in
+*Preferences › AI agents* (shown with the launcher's switch, as every Craft app shows it), or
+`Documents/ArtCraft/Agents/FigCraft` (made when missing) for an empty one, unless the app was started
+with automation roots of its own, which apply instead. Agents can't change these settings
+(`pref.agents` refuses a request confined to automation roots). A call that finds no window follows
+*When FigCraft is closed*: start FigCraft and wait for it (the default), a session without a window,
+or an error that asks to open FigCraft. A session without a window uses the automation roots given
+to the command, or else the agent folders. Without the switch, plain `mcp` runs headless and needs
+both roots, as before. The `agent_folders` tool tells an agent which folders it may use.
+
+`--attach` (deprecated) also takes `host:port`. The control channel only listens on 127.0.0.1, and every
 connection shows the app's per-launch token first: `--attach` reads it from the token file the app
 wrote for that port (or `FIGCRAFT_CONTROL_TOKEN`; see [control-protocol.md](control-protocol.md)). The app takes up
 to 60 s over each request; `--timeout SECONDS` (1–600) raises that for a client that sends big
@@ -214,7 +227,8 @@ The Linux AppImage bundles the CLI: `FigCraft.AppImage cli <args>` runs `figcraf
 ```sh
 # headless (or, with the ArtCraft Launcher's agents switch on, the open app)
 claude mcp add figcraft -- /path/to/figcraft-cli mcp --automation-read-root DIR --automation-write-root DIR
-# drive the running app (start it with: figcraft --control 7979)
+# drive the running app (start it with: figcraft --control 7979); deprecated: plain `mcp` with the
+# launcher's switch on finds the open window
 claude mcp add figcraft-app -- /path/to/figcraft-cli mcp --attach 7979
 ```
 
@@ -551,6 +565,7 @@ a later step can use `{"$step": 0, "field": "ids/0"}` to target the first match.
 | `type_text {text, id?}` | Type into the text being edited, or replace the contents of text layer `id`. |
 | `inspect_ui {}` | Tool, view and status (and panels, timings and the app's `windows` when attached). |
 | `wait_for_changes {after?, timeoutMs?, topics?, limit?}` | Wait for new comment events in the attached app; returns pending events at once, else waits up to `timeoutMs` (default 20 s, max 25 s). Pass the returned `cursor` back to keep watching. Headless returns immediately. |
+| `agent_folders {}` | Where FigCraft opens and saves files for agents: `{read_folder, write_folder, confined}`, the folders this session's file access is confined to (the window's answer while it is open, otherwise the headless session's); `null` for a direction it may not use, `confined: false` for a window attached with `--attach` that has no roots. |
 
 ### Design context
 

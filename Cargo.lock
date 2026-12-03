@@ -1240,6 +1240,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-automation"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=d45308b704a4c60e3538c38294b911ba6fa514f0#d45308b704a4c60e3538c38294b911ba6fa514f0"
+dependencies = [
+ "base64 0.23.1",
+ "craft-behavior",
+ "craft-control",
+ "craft-host",
+ "craft-keymap",
+ "craft-platform",
+ "craft-theme",
+ "craft-ui",
+ "egui",
+ "getrandom 0.3.4",
+ "hmac",
+ "log",
+ "png 0.17.16",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "web-time",
+]
+
+[[package]]
 name = "craft-behavior"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=d45308b704a4c60e3538c38294b911ba6fa514f0#d45308b704a4c60e3538c38294b911ba6fa514f0"
@@ -1560,7 +1585,7 @@ dependencies = [
  "image",
  "image-webp",
  "jpeg-encoder",
- "png",
+ "png 0.18.1",
  "rayon",
  "serde_json",
  "thiserror 2.0.21",
@@ -2276,6 +2301,7 @@ checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
 dependencies = [
  "block-buffer 0.10.4",
  "crypto-common 0.1.7",
+ "subtle",
 ]
 
 [[package]]
@@ -2825,6 +2851,7 @@ version = "0.19.0"
 dependencies = [
  "arboard",
  "chrono",
+ "craft-automation",
  "craft-control",
  "craft-menu",
  "craft-nightly",
@@ -2881,6 +2908,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "clap_mangen",
+ "craft-automation",
  "craft-control",
  "craft-settings",
  "figcraft-collab-net",
@@ -2967,6 +2995,7 @@ version = "0.19.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "craft-control",
  "craft-docpath",
  "craft-font-catalog",
  "craft-font-store",
@@ -3056,6 +3085,8 @@ name = "figcraft-mcp"
 version = "0.19.0"
 dependencies = [
  "base64 0.22.1",
+ "craft-automation",
+ "craft-control",
  "figcraft-collab-net",
  "figcraft-doc",
  "figcraft-engine",
@@ -3123,7 +3154,7 @@ dependencies = [
  "image",
  "log",
  "moxcms",
- "png",
+ "png 0.18.1",
  "rayon",
  "tiny-skia 0.12.0",
 ]
@@ -3184,7 +3215,7 @@ dependencies = [
  "icu_segmenter",
  "log",
  "objc2 0.6.5",
- "png",
+ "png 0.18.1",
  "skrifa 0.47.0",
  "unicode-bidi",
  "unicode-segmentation",
@@ -3198,6 +3229,8 @@ dependencies = [
  "brotli",
  "brotli-decompressor 6.3.2",
  "chrono",
+ "craft-automation",
+ "craft-control",
  "craft-host",
  "craft-i18n",
  "craft-keymap",
@@ -3631,7 +3664,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "log",
  "peniko",
- "png",
+ "png 0.18.1",
  "skrifa 0.44.0",
  "smallvec",
  "vello_common",
@@ -3845,6 +3878,15 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
+name = "hmac"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
+dependencies = [
+ "digest 0.10.7",
+]
 
 [[package]]
 name = "http"
@@ -4205,7 +4247,7 @@ dependencies = [
  "image-webp",
  "moxcms",
  "num-traits",
- "png",
+ "png 0.18.1",
  "qoi",
  "tiff",
  "zune-core",
@@ -4672,7 +4714,7 @@ dependencies = [
  "imagesize 0.14.0",
  "indexmap",
  "pdf-writer",
- "png",
+ "png 0.18.1",
  "rustc-hash 2.1.3",
  "rustybuzz",
  "siphasher",
@@ -4948,7 +4990,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
- "png",
+ "png 0.18.1",
  "thiserror 2.0.21",
  "windows-sys 0.61.2",
 ]
@@ -5887,6 +5929,19 @@ dependencies = [
  "quick-xml 0.42.0",
  "serde",
  "time",
+]
+
+[[package]]
+name = "png"
+version = "0.17.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82151a2fc869e011c153adc57cf2789ccb8d9906ce52c0b39a6b5697749d7526"
+dependencies = [
+ "bitflags 1.3.2",
+ "crc32fast",
+ "fdeflate",
+ "flate2",
+ "miniz_oxide 0.8.9",
 ]
 
 [[package]]
@@ -7246,7 +7301,7 @@ dependencies = [
  "bytemuck",
  "cfg-if",
  "log",
- "png",
+ "png 0.18.1",
  "tiny-skia-path 0.12.0",
 ]
 
@@ -7670,7 +7725,7 @@ dependencies = [
  "guillotiere",
  "log",
  "peniko",
- "png",
+ "png 0.18.1",
  "smallvec",
  "thiserror 2.0.21",
 ]
@@ -7684,7 +7739,7 @@ dependencies = [
  "bytemuck",
  "glifo",
  "hashbrown 0.17.1",
- "png",
+ "png 0.18.1",
  "vello_common",
 ]
 
