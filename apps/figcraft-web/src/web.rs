@@ -386,11 +386,11 @@ impl Services for WebServices {
     fn clipboard_get_png(&mut self) -> Option<Vec<u8>> {
         crate::pasted::take_png()
     }
-    /// A page served over plain HTTP, or an older browser, has no clipboard to read: no text then,
-    /// as before it could. A read the browser (or the user) refuses is a failed read.
+    /// A page served over plain HTTP, or an older browser, can't read the clipboard, and a read the
+    /// browser (or the user) refuses fails: both are failed reads, never an empty clipboard.
     fn clipboard_read_text(&mut self) -> TextFuture {
         let clipboard = web_sys::window().map(|w| w.navigator().clipboard()).filter(|c| js_sys::Reflect::has(c, &"readText".into()).unwrap_or(false));
-        let Some(clipboard) = clipboard else { return Box::pin(std::future::ready(Ok(None))) };
+        let Some(clipboard) = clipboard else { return Box::pin(std::future::ready(Err(()))) };
         let read = clipboard.read_text();
         Box::pin(async move { wasm_bindgen_futures::JsFuture::from(read).await.map(|t| t.as_string()).map_err(|_| ()) })
     }
