@@ -65,6 +65,8 @@ mod board_mind_outline_ui_tests;
 mod board_picker_tests;
 #[cfg(test)]
 mod board_ui_tests;
+#[cfg(test)]
+mod bound_paint_chip_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod chat_tests;
 #[cfg(test)]
