@@ -391,6 +391,8 @@ mod ui_params_tests;
 #[cfg(test)]
 mod ui_scale_tests;
 #[cfg(test)]
+mod unconnected_library_tests;
+#[cfg(test)]
 mod usage_summary_tests;
 #[cfg(test)]
 mod variable_picker_tests;

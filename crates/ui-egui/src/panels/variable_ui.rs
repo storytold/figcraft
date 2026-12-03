@@ -14,7 +14,7 @@ use serde_json::json;
 
 use crate::FigApp;
 use crate::a11y::Tip;
-use crate::i18n::tr;
+use crate::i18n::{tr, trf};
 use crate::icons::{self, Icon};
 use crate::theme::{Tokens, regular, semibold};
 use crate::widgets::{self, BindEvent, Edit, Empty, FieldEdit, Lead};
@@ -78,6 +78,41 @@ pub fn bind(app: &mut FigApp, ids: &[NodeId], field: &str, pick: &Pick) {
 /// The enabled libraries this session has read, for pickers and the Variables editor.
 pub fn libraries(app: &FigApp, doc: &Document) -> Vec<Arc<PublishedLibrary>> {
     library::read_libraries(&app.session.libraries, doc).map(|(_, lib)| lib.clone()).collect()
+}
+
+/// The libraries enabled in `doc` that pickers can't list, by name, with why: a library file that
+/// can't be read (gone, or no longer publishing a library), or one that now holds another library.
+/// A library not read yet isn't listed: it is on its way.
+pub fn unconnected_libraries(app: &FigApp, doc: &Document) -> Vec<(String, String)> {
+    doc.libraries
+        .enabled
+        .iter()
+        .filter_map(|l| match app.session.libraries.cached(&l.path) {
+            Some(Ok(lib)) if lib.manifest.id == l.id => None,
+            Some(Ok(_)) => Some((l.name.clone(), tr("The file now holds another library").to_string())),
+            Some(Err(e)) => Some((l.name.clone(), e.to_string())),
+            None => None,
+        })
+        .collect()
+}
+
+/// A warning per library in `missing` (from [`unconnected_libraries`]), `width` wide: a picker
+/// says why a library's styles and variables aren't in it instead of leaving them out silently.
+pub fn unconnected_rows(ui: &mut Ui, missing: &[(String, String)], width: f32) {
+    if missing.is_empty() {
+        return;
+    }
+    let t = Tokens::get(ui.ctx());
+    // Bounded, so many libraries or long reasons can't push the picker's list off the window.
+    egui::ScrollArea::vertical().id_salt("unconnected_libraries").max_height(80.0).show(ui, |ui| {
+        for (name, why) in missing {
+            let text = trf("{library} isn't connected, so its styles and variables aren't listed: {reason}", &[("library", name), ("reason", why)]);
+            let galley = ui.painter().layout(text.clone(), regular(10.0), t.danger, width - 8.0);
+            let (r, resp) = ui.allocate_exact_size(vec2(width, galley.size().y + 8.0), Sense::hover());
+            ui.painter().galley(pos2(r.min.x + 4.0, r.min.y + 4.0), galley, t.danger);
+            crate::a11y::label(&resp, &text);
+        }
+    });
 }
 
 /// A variable group a picker lists: its library (None: this file), its collection and the
@@ -442,6 +477,8 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
     };
     // Prototypes and styles use this file's variables.
     let local_only = matches!(p.target, Target::Proto(_) | Target::Style { .. } | Target::StyleWeight { .. });
+    // A picker offering only this file's variables has no library to warn about.
+    let missing = if local_only { Vec::new() } else { unconnected_libraries(app, &doc) };
     let weight_target = matches!(p.target, Target::StyleWeight { .. });
     let field = match &p.target {
         Target::Bind { field, .. } => Some(field.as_str()),
@@ -480,6 +517,7 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
                 r.request_focus();
             }
             ui.add_space(4.0);
+            unconnected_rows(ui, &missing, 224.0);
             egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
                 for (lib, c, vars) in &groups {
                     group_caption(ui, *lib, c);
