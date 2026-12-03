@@ -259,12 +259,8 @@ fn variant_bindings(msg: &Kv, json: &mut Value) {
         return;
     }
     each_tree_layer(json, &mut |layer| {
-        let Some(id) = layer.get("id").and_then(Value::as_str).map(str::to_string) else { return };
-        let Some(props) = by_id
-            .iter()
-            .find(|(origin, _)| id == origin.as_str() || id.strip_suffix(origin.as_str()).is_some_and(|p| p.ends_with(';')))
-            .map(|(_, props)| props.clone())
-        else {
+        // An expanded copy's id is its path of guids joined by `;`, the component layer's last.
+        let Some(props) = layer.get("id").and_then(Value::as_str).and_then(|id| by_id.get(id.rsplit(';').next().unwrap_or(id))).cloned() else {
             return;
         };
         let Some(object) = layer.as_object_mut() else { return };
