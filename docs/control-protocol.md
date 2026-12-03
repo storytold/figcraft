@@ -531,7 +531,8 @@ The web build has no TCP server (a page can't listen on a socket), so it offers 
 page itself, as promises on `window.figcraft` (`apps/figcraft-web/src/api.rs`). An agent driving FigCraft in a
 browser tab, or a host app showing it in an `<iframe>`, uses the commands it would send to the desktop
 app. It is opt-in: the page installs `window.figcraft` only when its URL has a `control` query entry
-(`index.html?control`, which can be combined with other flags: `?webgl&control`).
+(`index.html?control`, which can be combined with other flags: `?webgl&control`), or when the canvas has a
+`data-control` attribute (a page that runs FigCraft in its own document, `data-host="page"`, cannot always choose its URL).
 
 | Call | |
 |---|---|
