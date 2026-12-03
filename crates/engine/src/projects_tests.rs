@@ -369,7 +369,7 @@ fn a_folder_on_disk_is_mirrored_without_touching_its_files() {
     let mut s = Session::empty();
     // A file the user already put in a folder keeps it.
     let kept = s.projects.create_folder("Mine", None, 0).unwrap();
-    let brand = root.join("Northwind/brand.figcraft").to_string_lossy().into_owned();
+    let brand = root.join("Northwind").join("brand.figcraft").to_string_lossy().into_owned();
     s.projects.move_files(std::slice::from_ref(&brand), Some(&kept), 0).unwrap();
     let r = run(&mut s, "projects.importFolder", json!({"path": root.to_string_lossy()}));
     assert_eq!((r["folders"].as_u64(), r["files"].as_u64(), r["capped"].as_bool()), (Some(3), Some(2), Some(false)));
@@ -378,7 +378,7 @@ fn a_folder_on_disk_is_mirrored_without_touching_its_files() {
     let names = |parent: &str| s.projects.children(Some(parent)).iter().map(|f| f.name.clone()).collect::<Vec<_>>();
     assert_eq!(names(top), ["Northwind"], "no folder for one without design files, none for hidden ones");
     assert_eq!(s.projects.file(&brand).unwrap().folder.as_deref(), Some(kept.as_str()));
-    let post = root.join("Northwind/Social/post.fig").to_string_lossy().into_owned();
+    let post = root.join("Northwind").join("Social").join("post.fig").to_string_lossy().into_owned();
     assert_eq!(s.projects.folder_path(s.projects.file(&post).unwrap().folder.as_deref().unwrap()), "CLIENTS / Northwind / Social");
     // The files on disk are as they were.
     assert_eq!(std::fs::read(root.join("Northwind/Social/post.fig")).unwrap(), b"bytes");

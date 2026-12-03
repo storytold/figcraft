@@ -27,13 +27,15 @@
 //! - `app.quit {}`
 //!
 //! Any method takes `window` (an id from `window.list`) to run in that window, with its tabs and
-//! panels; without it, requests go to the window last in front.
+//! panels; without it, requests go to the window last in front. `engine.execute`,
+//! `document.inspect`, `node.get` and `ui.render` also take `document` (an `id` from `doc.list`,
+//! or an open file's path) to act on that file without bringing its tab to the front.
 
 use std::sync::{Arc, Mutex};
 
 use egui::Context;
 use figcraft_engine::cmd::comment::{Filter, Sort};
-use figcraft_engine::{PointerEvent, PointerKind};
+use figcraft_engine::{PointerEvent, PointerKind, Session};
 use serde_json::{Value, json};
 
 use crate::FigApp;
@@ -46,8 +48,8 @@ pub struct ControlReply {
 /// Which side has finished a control request.
 ///
 /// The transport and the UI race to settle one request: while it is `Open`, either may cancel it
-/// (the transport's timeout) or commit it (the UI's final reply). Once settled, neither side may
-/// change it.
+/// (the transport's timeout) or commit it (the UI's final reply) or, for a request the UI answers
+/// at once, start it (`Running`). Once settled or started, the transport can't cancel it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RequestState {
     #[default]
@@ -56,6 +58,9 @@ pub enum RequestState {
     Cancelled,
     /// The UI wrote the file (if any) and queued the reply before releasing the gate.
     Replied,
+    /// The UI started a request it answers at once (an edit, an inspection); the transport can no
+    /// longer cancel it, so a timeout now means "still running, it will take effect" (#1673).
+    Running,
 }
 
 /// The gate the transport's timeout and the UI's final reply share for one request.
@@ -100,6 +105,17 @@ impl RequestGate {
         *state
     }
 
+    /// Start a request the UI answers at once, unless the transport already gave up on it: then
+    /// it must not run at all. `false` when it was cancelled (or already settled).
+    pub fn start(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *state != RequestState::Open {
+            return false;
+        }
+        *state = RequestState::Running;
+        true
+    }
+
     /// Run the final commit (file write and reply enqueue) only while the request is still open,
     /// then mark it replied before releasing the gate. `None` means the transport cancelled it or
     /// it was already committed; the closure must not have run then.
@@ -122,12 +138,22 @@ pub struct ControlRequest {
     /// The transport stops waiting after its timeout; discard requests still queued then. The UI
     /// passes the same gate to its screenshot's final commit.
     pub state: RequestGate,
+    /// The folders this request's files are confined to: an agent's, let in by the ArtCraft
+    /// Launcher's switch (#2740). `None`: the app's own roots, if it was started with any.
+    pub roots: Option<std::sync::Arc<figcraft_engine::file_access::Roots>>,
 }
 
 impl ControlRequest {
     /// Whether this request's gate is `Cancelled`.
     pub fn is_cancelled(&self) -> bool {
         self.state.is_cancelled()
+    }
+
+    /// Mark the request started just before the UI runs it; `false` when the transport timed out
+    /// first, and then it must not run. `ui.input` is acknowledged by a later frame, so it stays
+    /// open (cancellable) like a screenshot.
+    fn begin(&self) -> bool {
+        self.method == "ui.input" || self.state.start()
     }
 }
 
@@ -250,6 +276,8 @@ pub struct ShotRequest {
     pub id: Value,
     /// Where to write the PNG; `None`: return it as data.
     pub path: Option<String>,
+    /// The request's roots: the write is checked against them again when it happens.
+    pub roots: Option<std::sync::Arc<figcraft_engine::file_access::Roots>>,
     pub reply: std::sync::mpsc::Sender<ControlReply>,
     /// The transport's timeout and this request's final write share this gate.
     pub state: RequestGate,
@@ -347,7 +375,7 @@ fn reply(r: &mut ShotRequest, result: Result<Value, String>) {
 /// geometry from a stale pass.
 fn admit(app: &mut FigApp, r: ControlRequest, window: u64, now: f64) {
     let canceled = r.is_cancelled();
-    let ControlRequest { id, method: _, params, reply: tx, state } = r;
+    let ControlRequest { id, method: _, params, reply: tx, state, roots } = r;
     if app.capture.shots.len() >= MAX_SHOTS {
         if !canceled {
             let _ = tx.send(ControlReply { id, result: Err(format!("too many screenshots are pending (at most {MAX_SHOTS})")) });
@@ -355,10 +383,30 @@ fn admit(app: &mut FigApp, r: ControlRequest, window: u64, now: f64) {
         return;
     }
     let path = params.get("path").and_then(Value::as_str).map(str::to_string);
+    // The file is written frames later, outside the request's confinement: checked now.
+    let path = match (path, &roots) {
+        (Some(p), Some(roots)) => match roots.check(std::path::Path::new(&p), figcraft_engine::file_access::Access::Write) {
+            Ok(resolved) => Some(resolved.display().to_string()),
+            Err(e) => {
+                if !canceled {
+                    let _ = tx.send(ControlReply { id, result: Err(e) });
+                }
+                return;
+            }
+        },
+        (path, _) => path,
+    };
     let (document, presentation) = app.windows.presentation(&app.session, window);
+    if let Err(e) = front_only(&app.session, Some(document), "ui.screenshot", &params) {
+        if !canceled {
+            let _ = tx.send(ControlReply { id, result: Err(e) });
+        }
+        return;
+    }
     app.capture.shots.push(ShotRequest {
         id,
         path,
+        roots,
         reply: tx,
         state,
         deadline: now + SHOT_TIMEOUT,
@@ -425,6 +473,24 @@ fn hidden(ctx: &Context, id: u64) -> bool {
     visibility(ctx, id) == Some(false)
 }
 
+/// How long, in seconds, a window may draw no frame while a control request waits for it before
+/// [`background`] answers the request as it answers one for a hidden window. eframe runs the app's
+/// logic for a window whose redraw is 0.25 s overdue, so the second such pass answers.
+pub const NOT_DRAWING_AFTER: f64 = 0.2;
+
+/// Whether window `id` has drawn no frame for [`NOT_DRAWING_AFTER`] while a request waited for it.
+/// The platform may still call it visible: under Wayland an app can't tell that its window is
+/// minimised, and the compositor then stops asking it to draw. The wait starts again whenever the
+/// window draws.
+fn stopped_drawing(app: &mut FigApp, ctx: &Context, id: u64, now: f64) -> bool {
+    let pass = ctx.cumulative_pass_nr_for(crate::windows::viewport(id));
+    let wait = app.control_waits.entry(id).or_insert((pass, now));
+    if wait.0 != pass {
+        *wait = (pass, now);
+    }
+    now - wait.1 >= NOT_DRAWING_AFTER
+}
+
 /// Send `RequestPaintWhileHidden` for work that needs a real UI pass (a queued capture or
 /// synthetic input), and schedule a wakeup for the next capture deadline. Native eframe honours
 /// this command; the shared web runner does not implement it yet, so a hidden browser tab remains
@@ -466,11 +532,24 @@ fn request_paint(app: &FigApp, ctx: &Context) {
     if let Some(d) = app.capture.shots.iter().map(|r| r.deadline).reduce(f64::min) {
         crate::repaint_in(ctx, (d - app.clock.now()).clamp(0.0, SHOT_TIMEOUT));
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.async_control.has_in_flight() {
+        crate::repaint_in(ctx, 0.05);
+    }
 }
 
 /// Work a logic-only callback can do safely: expire deadlines, admit or park screenshot requests,
 /// and answer state-only control requests for hidden windows. Input/geometry are never read here.
 pub fn background(app: &mut FigApp, ctx: &Context) {
+    // The in-app agent's tool calls join the control queue, so routing, screenshots and the
+    // automation roots apply exactly as they do for an attached MCP client.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        crate::control_async::poll(app, ctx);
+        let roots = app.automation_roots.clone();
+        let calls = app.chat.take_bridge_calls(roots);
+        app.control_queue.extend(calls);
+    }
     let now = app.clock.now();
     expire(app, ctx, now);
     for r in std::mem::take(&mut app.control_queue) {
@@ -482,7 +561,7 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
             let _ = r.reply.send(ControlReply { id: r.id, result: Err(format!("no window {target}")) });
             continue;
         }
-        let is_hidden = hidden(ctx, target);
+        let is_hidden = hidden(ctx, target) || stopped_drawing(app, ctx, target, now);
         if r.method == "ui.screenshot" && visibility(ctx, target) != Some(true) {
             // Hidden, minimised, or with visibility the platform has not reported: admit it now
             // so the request gets its deadline and a forced paint. Waiting for a frame that may
@@ -501,8 +580,9 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
             app.control_queue.push(r);
             continue;
         }
-        if r.method == "ui.input" {
-            // Keep one synthetic batch until a real UI pass consumes it.
+        if r.method == "ui.input" || app.applied_frame == Some(crate::windows::viewport(target)) {
+            // Keep one synthetic batch until a real UI pass consumes it, and what was queued behind
+            // a batch already taken until the pass that applies it has presented.
             app.control_queue.push(r);
             continue;
         }
@@ -511,25 +591,50 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
             let _ = r.reply.send(ControlReply { id: r.id, result: Err(error) });
             continue;
         }
+        if !r.begin() {
+            continue;
+        }
         // Outside a frame, so outside the frame's guard: within the window's swap, a panic still
         // ends in recovery copies and leaves every window its own state.
+        let prefs = app.session.prefs.clone();
         let res = crate::windows::as_window(app, target, |app| {
             let mut res = Err("internal error".to_string());
             // Every control-channel gesture is fenced from the user's system clipboard.
             let before = app.control_synthetic;
             app.control_synthetic = true;
-            crate::windows::guard(app, ctx, |app| res = handle(app, ctx, &r.method, &r.params));
+            crate::windows::guard(app, ctx, |app| {
+                res = figcraft_engine::file_access::confined(r.roots.as_ref(), || handle(app, ctx, &r.method, &r.params));
+            });
             app.control_synthetic = before;
             res
         });
+        // A preference the command changed (the interface size, the theme) applies as each
+        // window's next frame begins; no frame's end-of-frame check ran here, so ask every window.
+        if app.session.prefs != prefs {
+            for id in std::iter::once(0).chain(app.windows.list.iter().map(|w| w.id)) {
+                ctx.request_repaint_of(crate::windows::viewport(id));
+            }
+        }
         let _ = r.reply.send(ControlReply { id: r.id, result: res.unwrap_or_else(|| Err(format!("no window {target}"))) });
     }
+    // A window a request still waits for is checked again soon: if it draws, its frame answers;
+    // if it doesn't (minimised under Wayland), the next logic pass does.
+    let waiting: std::collections::BTreeSet<u64> =
+        app.control_queue.iter().map(|r| r.params.get("window").and_then(Value::as_u64).unwrap_or(app.windows.focused)).collect();
+    app.control_waits.retain(|id, _| waiting.contains(id));
+    if !waiting.is_empty() {
+        crate::repaint_in(ctx, NOT_DRAWING_AFTER);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    app.chat.pump();
     request_paint(app, ctx);
 }
 
 /// The UI phase's control work: drain completed captures, admit and settle queued screenshots
 /// against this pass's geometry, and run state-only requests for the window drawing now.
 pub fn drain(app: &mut FigApp, ctx: &Context) {
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::control_async::poll(app, ctx);
     let now = app.clock.now();
     let viewport = ctx.viewport_id();
     // This pass's geometry defines the epoch: a resize, DPI change or zoom change (back or not)
@@ -557,6 +662,9 @@ pub fn drain(app: &mut FigApp, ctx: &Context) {
     // not when its discarded sizing pass runs. Passes after the first (`current_pass_index > 0`)
     // belong to such a frame and never add another count.
     settle_and_issue(app, ctx, viewport, now, epoch, spec);
+    // Answers for the agent's tool calls arrived in this pass: hand them to its thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    app.chat.pump();
     request_paint(app, ctx);
 }
 
@@ -681,7 +789,8 @@ fn settle_arrival(app: &mut FigApp, ctx: &Context, viewport: egui::ViewportId, n
     // fresh clock read and final write happen under the gate, so a timeout that arrives while the
     // image is being encoded either wins (no file, no reply) or finds the committed reply.
     let encoded = encode_shot(image, r.path.as_deref());
-    commit_shot(&r.state, &r.id, &r.reply, r.deadline, &app.clock, encoded);
+    // A folder on the path may have become a link since admission: the write is checked again.
+    figcraft_engine::file_access::confined(r.roots.as_ref(), || commit_shot(&r.state, &r.id, &r.reply, r.deadline, &app.clock, encoded));
 }
 
 /// Admit queued captures for the window drawing now; other windows keep waiting for their frame.
@@ -711,13 +820,38 @@ fn route_queued(app: &mut FigApp, ctx: &Context, viewport: egui::ViewportId, now
         admit(app, r, target, now);
         return;
     }
+    if app.applied_frame == Some(viewport) {
+        // This pass applies an injected batch: what was queued behind it runs next frame, so a
+        // file switch can't send the batch's keys or pointer into another document (#1503).
+        ctx.request_repaint();
+        app.control_queue.push(r);
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::control_async::waits_for_save(app, &r) {
+        app.control_queue.push(r);
+        return;
+    }
+    if !r.begin() {
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let Some(r) = crate::control_async::try_dispatch(app, ctx, r) else {
+        ctx.request_repaint();
+        return;
+    };
     // Every control-channel gesture is fenced from the user's system clipboard (the flag is
     // restored so a batch already in a frame's raw input keeps its own provenance).
     let before = app.control_synthetic;
     app.control_synthetic = true;
-    let res = handle(app, ctx, &r.method, &r.params);
+    let res = figcraft_engine::file_access::confined(r.roots.as_ref(), || handle(app, ctx, &r.method, &r.params));
     app.control_synthetic = before;
     if r.method == "ui.input" && std::mem::take(&mut app.control_input_queued) {
+        // The frame that applies the batch runs confined to its roots: a queued shortcut (Save)
+        // must not reach a file outside them. Batches merged into one frame keep any roots given.
+        if r.roots.is_some() {
+            app.control_input_roots = r.roots.clone();
+        }
         // Acknowledge once the pass that applies the batch is presented, never from a sizing
         // pass whose input is thrown away.
         app.input_acks.push(crate::PendingAck { viewport, tx: r.reply, reply: ControlReply { id: r.id, result: res } });
@@ -924,14 +1058,563 @@ fn b(p: &Value, k: &str) -> bool {
     p.get(k).and_then(Value::as_bool).unwrap_or(false)
 }
 
+fn ui_key(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String> {
+    let key = p.get("key").and_then(Value::as_str).ok_or("`key` required")?;
+    let m = figcraft_engine::keymap::Mods { shift: b(p, "shift"), alt: b(p, "alt"), cmd: b(p, "cmd"), ctrl: b(p, "ctrl") };
+    let platform = crate::shortcuts::platform();
+    use figcraft_engine::keymap::{Context, lookup, normalize};
+    // Text editing keys go to the editor (after the shortcuts live while editing).
+    if app.session.ds().map(|d| d.text_edit.is_some()).unwrap_or(false) {
+        if let Some(bd) = lookup(platform, Context::Text, key, m).filter(|bd| (m.cmd || m.alt || m.ctrl) && crate::shortcuts::applies(app, bd)) {
+            crate::menus::invoke(app, bd.id);
+            return Ok(json!({"command": bd.id}));
+        }
+        let (word, line) = figcraft_engine::keymap::text_motion(platform, key, m);
+        figcraft_engine::textedit::key(&mut app.session, key, m.shift, word, line).map_err(|e| e.to_string())?;
+        return Ok(json!({"ok": true}));
+    }
+    // The keyboard selection box and pick select take their keys first, as on the keyboard.
+    if let Some(k) = normalize(key).and_then(|(name, _)| egui::Key::from_name(name)) {
+        let mods = egui::Modifiers { alt: m.alt, ctrl: m.ctrl, shift: m.shift, mac_cmd: false, command: m.cmd || m.ctrl };
+        if crate::shortcuts::key_pick(app, k, mods) || crate::shortcuts::key_box(app, k, mods) {
+            return Ok(json!({"ok": true}));
+        }
+    }
+    // Vector edit mode and shape builder keys (tools, nudging points, delete, join, Enter).
+    if app.session.tool_key(key, m.shift, m.alt, m.cmd).map_err(|e| e.to_string())? {
+        return Ok(json!({"ok": true}));
+    }
+    // The Comment tool's arrows step through the comment threads.
+    if app.session.tool.tool == figcraft_engine::ToolId::Comment && m.is_none() && matches!(key, "ArrowUp" | "ArrowDown" | "Up" | "Down") {
+        let r = crate::comments::step(app, ctx, if matches!(key, "ArrowUp" | "Up") { -1 } else { 1 });
+        return Ok(json!({"comment": r.and_then(|v| v.get("id").cloned())}));
+    }
+    if let Some(bd) = lookup(platform, Context::Canvas, key, m).filter(|bd| crate::shortcuts::applies(app, bd)) {
+        crate::shortcuts::run_binding(app, bd.id);
+        return Ok(json!({"command": bd.id}));
+    }
+    let (name, _) = normalize(key).ok_or_else(|| format!("unknown key `{key}`"))?;
+    match name {
+        "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" => {
+            let (dx, dy) = match name {
+                "ArrowLeft" => (-1, 0),
+                "ArrowRight" => (1, 0),
+                "ArrowUp" => (0, -1),
+                _ => (0, 1),
+            };
+            // A shape or frame tool chosen and nothing selected: the arrows show and move the
+            // placement crosshair, as the window's key path does.
+            if app.session.selection().is_empty() && app.session.tool.tool.draws_shape() && !app.session.tool.dev_mode && !(m.cmd || m.ctrl || m.alt)
+            {
+                return app.session.execute("tool.crosshair", &json!({"dx": dx, "dy": dy, "big": m.shift})).map_err(|e| e.to_string());
+            }
+            // Otherwise, with nothing selected the arrows pan the view, as the window's own key path does.
+            let (cmd, params) = if app.session.selection().is_empty() {
+                ("view.pan", json!({"dx": dx, "dy": dy, "big": m.shift}))
+            } else if (m.cmd || m.ctrl) && m.alt {
+                // Rotate a degree, 15 with Shift: down and right clockwise, up and left back, about
+                // the selection's rotation origin; nothing while points are being edited.
+                if app.session.ds().is_ok_and(|d| d.vector_edit.is_some()) {
+                    return Ok(json!({}));
+                }
+                let step = if m.shift { 15.0 } else { 1.0 };
+                let origin = app.session.ds().ok().and_then(|d| d.origin_point());
+                ("transform.rotate", json!({"degrees": if dx + dy < 0 { -step } else { step }, "cx": origin.map(|o| o.x), "cy": origin.map(|o| o.y)}))
+            } else if m.cmd || m.ctrl {
+                ("transform.nudgeSize", json!({"dw": dx, "dh": dy, "big": m.shift}))
+            } else {
+                ("transform.nudge", json!({"dx": dx, "dy": dy, "big": m.shift}))
+            };
+            // Dev Mode only inspects, as the window's key path says.
+            if crate::menus::dev_mode_refuses(app, cmd) {
+                return Err("Developer Mode only inspects: switch to Design to edit".into());
+            }
+            app.session.execute(cmd, &params).map_err(|e| e.to_string())
+        }
+        _ => {
+            // Number keys: opacity (two in quick succession make an exact percentage). A
+            // hidden window's logic tick has a stale `ctx.input(i.time)`.
+            let now = app.clock.now();
+            match egui::Key::from_name(name) {
+                Some(k) if m.is_none() && crate::shortcuts::opacity_digit(app, k, now) => Ok(json!({"opacity": true})),
+                _ => Err(format!("no shortcut `{key}`")),
+            }
+        }
+    }
+}
+
+/// A finger on a touch screen, as one sends it: the touch, and for the first finger (`finger` 0)
+/// the pointer following it, which goes away when it lifts.
+fn touch(events: &mut Vec<egui::Event>, e: &Value, at: egui::Pos2) -> Result<(), String> {
+    let phase = match e.get("phase").and_then(Value::as_str) {
+        Some("start") => egui::TouchPhase::Start,
+        Some("move") => egui::TouchPhase::Move,
+        Some("end") => egui::TouchPhase::End,
+        _ => return Err(format!("a touch needs `phase`: \"start\", \"move\" or \"end\" ({e})")),
+    };
+    let finger = e.get("finger").and_then(Value::as_u64).unwrap_or(0);
+    events.push(egui::Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId(finger), phase, pos: at, force: None });
+    if finger == 0 {
+        let button =
+            |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        match phase {
+            egui::TouchPhase::Start => events.extend([egui::Event::PointerMoved(at), button(true)]),
+            egui::TouchPhase::Move => events.push(egui::Event::PointerMoved(at)),
+            _ => events.extend([button(false), egui::Event::PointerGone]),
+        }
+    }
+    Ok(())
+}
+
+fn ui_input(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String> {
+    let list = p.get("events").and_then(Value::as_array).ok_or(
+        "`events` required: [{move|down|up: [x, y]} | {touch: [x, y], phase, finger?} | {key, shift?, alt?, cmd?} | {text} | {leave: true}]",
+    )?;
+    let pos = |v: &Value| -> Option<egui::Pos2> {
+        let a = v.as_array()?;
+        let p = egui::pos2(a.first()?.as_f64()? as f32, a.get(1)?.as_f64()? as f32);
+        p.is_finite().then_some(p)
+    };
+    let mut events = Vec::new();
+    let mut pads = Vec::new();
+    for e in list.iter().take(256) {
+        let button =
+            if e.get("button").and_then(Value::as_str) == Some("secondary") { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
+        let command = b(e, "cmd") || b(e, "ctrl");
+        let mods = egui::Modifiers { alt: b(e, "alt"), ctrl: command, shift: b(e, "shift"), mac_cmd: false, command };
+        if let Some(p) = e.get("move").and_then(pos) {
+            events.push(egui::Event::PointerMoved(p));
+        } else if let Some((p, pressed)) = e.get("down").and_then(pos).map(|p| (p, true)).or_else(|| e.get("up").and_then(pos).map(|p| (p, false))) {
+            events.push(egui::Event::PointerMoved(p));
+            events.push(egui::Event::PointerButton { pos: p, button, pressed, modifiers: mods });
+        } else if let Some(k) = e.get("key").and_then(Value::as_str) {
+            let key = egui::Key::from_name(k).ok_or_else(|| format!("unknown key `{k}`"))?;
+            for pressed in [true, false] {
+                events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: mods });
+            }
+        } else if let Some(at) = e.get("touch").and_then(pos) {
+            touch(&mut events, e, at)?;
+        } else if let Some(t) = e.get("text").and_then(Value::as_str) {
+            events.push(egui::Event::Text(t.to_string()));
+        } else if let Some(d) = e.get("scroll").and_then(pos) {
+            // Content moves by `d` points (negative y scrolls down, like a wheel turned towards you).
+            events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                source: egui::MouseWheelSource::Wheel,
+                delta: d.to_vec2(),
+                phase: egui::TouchPhase::Move,
+                modifiers: mods,
+            });
+        } else if let Some(g) = e.get("gamepad") {
+            let names = figcraft_doc::proto::GAMEPAD_BUTTONS.join(", ");
+            pads.push(pad_name(g).ok_or_else(|| format!("unknown controller button {g} (an index 0-16 or one of {names})"))?.to_string());
+        } else if b(e, "leave") {
+            events.push(egui::Event::PointerGone);
+        } else if let Some(h) = e.get("hold") {
+            let held = egui::Modifiers {
+                alt: b(h, "alt"),
+                ctrl: b(h, "cmd") || b(h, "ctrl"),
+                shift: b(h, "shift"),
+                mac_cmd: false,
+                command: b(h, "cmd") || b(h, "ctrl"),
+            };
+            events.push(egui::Event::ModifiersChanged(held));
+        } else {
+            return Err(format!("unknown input event {e}"));
+        }
+    }
+    // Controller buttons go straight to the prototype playing (its next frame takes them).
+    if !pads.is_empty() {
+        match (app.ui.present.as_mut(), app.ui.preview.as_mut()) {
+            (Some(p), _) => p.pads.extend(pads),
+            (None, Some(pane)) => pane.player.pads.extend(pads),
+            (None, None) => return Err("controller buttons go to a prototype that is playing: run proto.present or proto.preview".into()),
+        }
+    }
+    app.control_input_queued = app.push_control_input(events);
+    ctx.request_repaint();
+    Ok(json!({"queued": list.len().min(256)}))
+}
+
+fn ui_set_view(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), String> {
+    if let Some(t) = p.get("rightTab").and_then(Value::as_str) {
+        app.ui.right_tab = match t {
+            "prototype" => crate::RightTab::Prototype,
+            "inspect" => crate::RightTab::Inspect,
+            _ => crate::RightTab::Design,
+        };
+    }
+    if let Some(t) = p.get("leftTab").and_then(Value::as_str) {
+        app.ui.left_tab = match t {
+            "assets" => crate::LeftTab::Assets,
+            "plugins" => crate::LeftTab::Plugins,
+            #[cfg(not(target_arch = "wasm32"))]
+            "agent" => crate::LeftTab::Agent,
+            #[cfg(not(target_arch = "wasm32"))]
+            "icons" => crate::LeftTab::Icons,
+            _ => crate::LeftTab::File,
+        };
+    }
+    if let Some(t) = p.get("theme").and_then(Value::as_str) {
+        app.session.prefs.theme = t.to_string();
+    }
+    if let Some(h) = p.get("home").and_then(Value::as_bool) {
+        app.ui.home = h;
+    }
+    if let Some(section) = p.get("homeSection").and_then(Value::as_str).and_then(crate::home::Section::parse) {
+        app.ui.home_view.section = section;
+    }
+    if let Some(query) = p.get("homeSearch").and_then(Value::as_str) {
+        app.ui.home_view.file_query = query.chars().take(256).collect();
+    }
+    // A folder of the project library: its page shows.
+    if let Some(id) = p.get("homeFolder").and_then(Value::as_str).filter(|id| app.session.projects.folder(id).is_some()) {
+        crate::home_projects::open_folder(app, id);
+    }
+    if let Some(kind) = p.get("homeProjectsKind").and_then(Value::as_str).and_then(crate::home_projects::KindFilter::parse) {
+        app.ui.home_view.projects.kind = kind;
+    }
+    if let Some(filter) = p.get("homeProjectsFilter").and_then(Value::as_str) {
+        app.ui.home_view.projects.filter = filter.chars().take(256).collect();
+    }
+    if let Some(view) = p.get("homeProjectsView").and_then(Value::as_str).and_then(crate::home_recents::View::parse) {
+        view.store_section(&mut app.session.prefs, "projects");
+    }
+    if let Some(view) = p.get("homeRecentsView").and_then(Value::as_str).and_then(crate::home_recents::View::parse) {
+        view.store(&mut app.session.prefs);
+    }
+    if let Some(key) = p.get("homeRecentsSort").and_then(Value::as_str).and_then(crate::home_recents::SortKey::parse) {
+        crate::home_recents::Sort::by(key).store(&mut app.session.prefs);
+    }
+    if let Some(order) = p.get("homeRecentsOrder").and_then(Value::as_str).filter(|o| matches!(*o, "asc" | "desc")) {
+        let sort = crate::home_recents::Sort::of(&app.session.prefs);
+        crate::home_recents::Sort { descending: order == "desc", ..sort }.store(&mut app.session.prefs);
+    }
+    if let Some(h) = p.get("palette").and_then(Value::as_bool) {
+        crate::menus::set_palette(&mut app.ui, h);
+    }
+    // true / false, or a top-level menu to open it at ("Plugins").
+    match p.get("mainMenu") {
+        Some(Value::Bool(h)) => app.ui.main_menu = *h,
+        Some(Value::String(top)) => {
+            app.ui.main_menu = true;
+            crate::menus::open_main_menu(ctx, top);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn ui_set_plugins(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), String> {
+    if let Some(h) = p.get("pluginsWindow").and_then(Value::as_bool) {
+        app.ui.plugins_window = h;
+    }
+    // The Plugins window's tab ("installed", "browse"), and the plugin of the listed
+    // directory whose install asks for confirmation (null: none).
+    if let Some(tab) = p.get("pluginsTab").and_then(Value::as_str) {
+        app.ui.plugins_manage.tab = if tab == "browse" { crate::plugins_ui::PluginsTab::Browse } else { crate::plugins_ui::PluginsTab::Installed };
+    }
+    match p.get("pluginConfirm") {
+        Some(Value::String(id)) => app.ui.plugins_manage.confirm = Some(id.clone()),
+        Some(Value::Null) => app.ui.plugins_manage.confirm = None,
+        _ => {}
+    }
+    // A plugin command's parameters form: {id, command?}; null closes it.
+    match p.get("pluginForm") {
+        Some(Value::Null) => app.ui.plugin_form = None,
+        Some(v @ Value::Object(_)) => {
+            let id = v.get("id").and_then(Value::as_str).ok_or("pluginForm: {id, command?}")?;
+            let command = v.get("command").and_then(Value::as_str).unwrap_or_default();
+            crate::plugins_ui::start(app, id, command);
+        }
+        _ => {}
+    }
+    // Give a region the keyboard as F6 would: toolbar, layers, canvas or properties.
+    if let Some(r) = p.get("focusRegion").and_then(Value::as_str) {
+        app.ui.nav.go(crate::a11y::Region::parse(r).ok_or_else(|| format!("unknown region `{r}`"))?);
+    }
+    // A right-click on the canvas at screen [sx, sy] (null closes the menu);
+    // `contextSelectLayer` opens its Select layer submenu.
+    match p.get("contextMenu") {
+        Some(Value::Array(at)) => {
+            let (x, y) = (at.first().and_then(Value::as_f64).unwrap_or(0.0), at.get(1).and_then(Value::as_f64).unwrap_or(0.0));
+            crate::canvas::open_context_menu(app, egui::pos2(x as f32, y as f32), b(p, "cmd"));
+        }
+        Some(Value::Null) => app.ui.context_menu = None,
+        _ => {}
+    }
+    if let Some(v) = p.get("contextSelectLayer").and_then(Value::as_bool) {
+        crate::menus::open_select_layer(ctx, v);
+    }
+    if let Some(h) = p.get("iconGallery").and_then(Value::as_bool) {
+        app.ui.icon_gallery = h;
+    }
+    Ok(())
+}
+
+fn ui_set_comments(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), String> {
+    // Comment thread popover: an id opens it, null closes it.
+    if let Some(v) = p.get("commentOpen") {
+        match v.as_u64() {
+            Some(id) => {
+                // Pins are drawn for the current page only: reveal the thread's page first.
+                let page = app.session.doc().ok().and_then(|d| d.comment(id)).map(|c| c.page);
+                if let Some(page) = page.filter(|p| app.session.page().is_ok_and(|cur| cur != *p)) {
+                    app.session.execute("page.select", &json!({"id": page.0})).map_err(|e| e.to_string())?;
+                }
+                app.ui.comments.show(id);
+            }
+            None => app.ui.comments.close(),
+        }
+    }
+    if let Some(v) = p.get("commentDraft") {
+        match (v.get("x").and_then(Value::as_f64), v.get("y").and_then(Value::as_f64)) {
+            (Some(x), Some(y)) => crate::comments::start_draft(app, x, y),
+            _ => app.ui.comments.draft = None,
+        }
+    }
+    if let Some(v) = p.get("showResolvedComments").and_then(Value::as_bool) {
+        app.ui.comments.filter = if v { Filter::All } else { Filter::Open };
+    }
+    if let Some(v) = p.get("commentFilter").and_then(Value::as_str) {
+        app.ui.comments.filter = Filter::parse(v).ok_or("commentFilter: open|resolved|mine|unread|all")?;
+    }
+    if let Some(v) = p.get("commentSort").and_then(Value::as_str) {
+        app.ui.comments.sort = Sort::parse(v).ok_or("commentSort: date|page")?;
+    }
+    if let Some(v) = p.get("commentSearch").and_then(Value::as_str) {
+        app.ui.comments.search = v.to_string();
+    }
+    // The open thread's reply field, with the cursor at its end (an `@` there offers names).
+    if let Some(v) = p.get("commentReply").and_then(Value::as_str) {
+        app.ui.comments.reply = v.to_string();
+        if let Some(id) = app.ui.comments.open {
+            crate::comments::focus_reply(ctx, id, v.chars().count());
+        }
+    }
+    // Edit a message of the open thread: its index (0: the first message); null stops.
+    if let Some(v) = p.get("commentEdit") {
+        app.ui.comments.editing = match (app.ui.comments.open, v.as_u64()) {
+            (Some(id), Some(i)) => {
+                let text = app.session.doc().ok().and_then(|d| d.comment(id)).and_then(|c| c.message(i as usize)).map(|m| m.text.clone());
+                Some((id, i as usize, text.ok_or("commentEdit: no such message")?))
+            }
+            _ => None,
+        };
+    }
+    if let Some(v) = p.get("presentComments").and_then(Value::as_bool) {
+        app.ui.present_view.comments = v;
+        if let Some(pres) = app.ui.present.as_mut() {
+            pres.view.comments = v;
+        }
+    }
+    Ok(())
+}
+
+fn ui_set_panels(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), String> {
+    // Colour picker on the selection's paint `{fills?, index?}`; null closes it.
+    if let Some(v) = p.get("colorPicker") {
+        app.ui.picker = v.is_object().then(|| crate::colorpicker::PickerTarget::Paint {
+            fills: v.get("fills").and_then(Value::as_bool).unwrap_or(true),
+            index: v.get("index").and_then(Value::as_u64).unwrap_or(0).min(1000) as usize,
+            ids: app.session.selection(),
+        });
+    }
+    // The Variables editor: true / a collection (id or name) / {library, collection?} (an
+    // enabled library's, by id or name) opens it, false closes it.
+    match p.get("variables") {
+        Some(Value::Bool(open)) => app.ui.variables = open.then(Default::default),
+        Some(Value::String(c)) => app.ui.variables = Some(crate::variables_panel::Editor::on(Some(c.clone()))),
+        Some(v @ Value::Object(_)) => {
+            let text = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+            app.ui.variables = Some(match text("library") {
+                Some(lib) => crate::variables_panel::Editor::in_library(lib, text("collection")),
+                None => crate::variables_panel::Editor::on(text("collection")),
+            });
+        }
+        _ => {}
+    }
+    // The notifications list: true opens it, false closes it (marking them read), "clear" empties it.
+    match p.get("notices") {
+        Some(Value::Bool(true)) if app.ui.view_only.is_some() => return Err("a view-only window has no notifications list".into()),
+        Some(Value::Bool(open)) => app.ui.notices.set_open(*open),
+        Some(Value::String(s)) if s == "clear" => app.ui.notices.clear(),
+        Some(v) => return Err(format!("`notices` takes true, false or \"clear\", not {v}")),
+        None => {}
+    }
+    // Layers panel search: a string opens it with that filter, null closes it.
+    if let Some(v) = p.get("layerFilter") {
+        app.ui.layer_search = v.is_string();
+        app.ui.layer_filter = v.as_str().unwrap_or_default().chars().take(200).collect();
+    }
+    if p.get("collapseLayers").and_then(Value::as_bool) == Some(true) {
+        app.ui.expanded.clear();
+    }
+    // The interaction editor popover in the Prototype panel: [layer id, index]; null closes it.
+    match p.get("protoEditor") {
+        Some(Value::Null) => crate::proto_panel::open_editor(ctx, None),
+        Some(Value::Array(a)) => {
+            let id = a.first().and_then(Value::as_u64).ok_or("protoEditor: [layer id, interaction index]")?;
+            let k = a.get(1).and_then(Value::as_u64).unwrap_or(0) as usize;
+            crate::proto_panel::open_editor(ctx, Some((figcraft_doc::NodeId(id), k)));
+        }
+        _ => {}
+    }
+    // The prototype preview pane: true / a frame id opens it, false or null closes it.
+    match p.get("preview") {
+        Some(Value::Bool(false) | Value::Null) => app.ui.preview = None,
+        Some(v @ (Value::Bool(true) | Value::Number(_))) => {
+            let params = if v.is_number() { json!({"start": v}) } else { json!({}) };
+            app.session.execute("proto.preview", &params).map_err(|e| e.to_string())?;
+            app.handle_ui_requests();
+        }
+        _ => {}
+    }
+    // The preview pane in an OS window of its own (true) or over the canvas (false).
+    if let Some(on) = p.get("previewWindow").and_then(Value::as_bool) {
+        app.ui.preview.as_mut().ok_or("no preview is open")?.window = on;
+    }
+    // Scroll the presented screen (the full-window player, else the preview pane) to [x, y].
+    if let Some(s) = p.get("presentScroll").and_then(Value::as_array) {
+        let at = |i: usize| s.get(i).and_then(Value::as_f64).unwrap_or(0.0);
+        let player = match (app.ui.present.as_mut(), app.ui.preview.as_mut()) {
+            (Some(p), _) => Some(p),
+            (None, Some(pane)) => Some(&mut pane.player),
+            _ => None,
+        };
+        player.ok_or("nothing is presented")?.scroll_to(at(0), at(1));
+    }
+    Ok(())
+}
+
+fn ui_set_styles(app: &mut FigApp, p: &Value) -> Result<(), String> {
+    // The style picker: a slot (fill, stroke, effect, grid, text) opens it for the selection, null
+    // closes it; `stylePickerEdit` (a style id or name) opens its editor; `stylePickerView`
+    // is `list` or `grid`.
+    if let Some(v) = p.get("stylePicker") {
+        match v.as_str().and_then(crate::style_picker::StyleSlot::parse) {
+            Some(slot) => crate::style_picker::open_for_selection(app, slot, p.get("stylePickerEdit").and_then(Value::as_str)),
+            None => app.ui.style_picker = None,
+        }
+    }
+    if let Some(v) = p.get("stylePickerView").and_then(Value::as_str) {
+        app.ui.style_grid = v == "grid";
+    }
+    // The Color profile dialog: a profile id opens it with that profile chosen, null closes it.
+    if let Some(v) = p.get("colorProfileDialog") {
+        app.ui.color_profile = v.as_str().and_then(figcraft_color::ColorProfile::parse);
+    }
+    if let Some(v) = p.get("exportPreview").and_then(Value::as_bool) {
+        app.ui.export_thumb = v;
+    }
+    // Dev Mode's compare view: a frame or section opens it, null closes it; `devCompareVersion`
+    // the saved version it compares with (null: when it was marked ready for dev),
+    // `devCompareMode` is sideBySide or overlay, `devCompareSplit` the overlay slider (0–1).
+    if let Some(v) = p.get("devCompare") {
+        app.ui.dev.compare = figcraft_engine::params::id_of(v).map(|id| crate::dev_compare::CompareView::new(id, None));
+    }
+    if let Some(c) = app.ui.dev.compare.as_mut() {
+        if let Some(v) = p.get("devCompareVersion") {
+            c.version = v.as_str().map(str::to_string);
+        }
+        match p.get("devCompareMode").and_then(Value::as_str) {
+            Some("overlay") => c.mode = crate::dev_compare::Mode::Overlay,
+            Some("sideBySide") => c.mode = crate::dev_compare::Mode::SideBySide,
+            Some(_) => return Err("devCompareMode: sideBySide|overlay".into()),
+            None => {}
+        }
+        if let Some(x) = p.get("devCompareSplit").and_then(Value::as_f64).filter(|x| x.is_finite()) {
+            c.split = x.clamp(0.0, 1.0) as f32;
+        }
+    }
+    // The branch review dialog: a branch id opens it, null closes it; `branchReviewPicks`
+    // chooses sides ({<conflict key>: "branch" | "main"}).
+    if let Some(v) = p.get("branchReview") {
+        match v.as_str() {
+            Some(id) => crate::branch_ui::open(app, Some(id)),
+            None => app.ui.branch_review = None,
+        }
+    }
+    if let (Some(r), Some(picks)) = (app.ui.branch_review.as_mut(), p.get("branchReviewPicks").and_then(Value::as_object)) {
+        for (k, v) in picks {
+            let side = v.as_str().and_then(figcraft_engine::branches::Side::parse).ok_or("branchReviewPicks: \"branch\" or \"main\"")?;
+            r.picks.insert(k.clone(), side);
+        }
+    }
+    // Which annotations the canvas shows: all, none (uncategorised) or a category.
+    if let Some(v) = p.get("annotationFilter").and_then(Value::as_str) {
+        let doc = app.session.doc().map_err(|e| e.to_string())?;
+        app.ui.dev.categories = crate::dev_mode::CategoryFilter::parse(doc, v).ok_or("annotationFilter: all|none|a category id or name")?;
+    }
+    if b(p, "resetFrameStats") {
+        app.frame_stats.reset();
+    }
+    Ok(())
+}
+
+/// The methods whose `document` may name a file behind the tab in front.
+const DOCUMENT_METHODS: &[&str] = &["engine.execute", "document.inspect", "node.get", "ui.render"];
+
+/// The request's `document` (an `id` from `doc.list`, or an open file's path), when it names one.
+fn document_of(p: &Value) -> Option<&Value> {
+    p.get("document").filter(|d| !d.is_null())
+}
+
+/// Run `f` with the request's `document` in front and the user's tab back afterwards, else on the
+/// tab in front (the same swap a command run in the background makes).
+pub(crate) fn in_document<T>(app: &mut FigApp, p: &Value, f: impl FnOnce(&mut Session) -> Result<T, String>) -> Result<T, String> {
+    let Some(target) = document_of(p) else { return f(&mut app.session) };
+    let forward = app.session.bring_forward(target).map_err(|e| e.to_string())?;
+    let r = f(&mut app.session);
+    app.session.put_back(forward);
+    r
+}
+
+/// A method that acts on the tab in front (`front`, a document uid) refuses a `document` naming
+/// another file instead of quietly acting on the wrong one.
+fn front_only(session: &Session, front: Option<u64>, method: &str, p: &Value) -> Result<(), String> {
+    let Some(target) = document_of(p) else { return Ok(()) };
+    if Some(session.document_uid(target).map_err(|e| e.to_string())?) == front {
+        return Ok(());
+    }
+    Err(format!("`{method}` acts on the tab in front: `document` can name another open file only for {}", DOCUMENT_METHODS.join(", ")))
+}
+
 /// Handle one control method (also used by tests and the headless snapshot tool).
 pub fn handle(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Result<Value, String> {
+    // The in-app agent's calls on the file its turn works in count their undo steps, so the
+    // panel can tell its steps from the person's (Undo answer takes back only the agent's).
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let ours = app.chat.running && p.get("agent").and_then(Value::as_str) == Some(figcraft_agent::AGENT_NAME);
+        let before = if ours { app.chat.before_agent_call(&app.session) } else { None };
+        let r = handle_method(app, ctx, method, p);
+        if let Some(before) = before {
+            app.chat.after_agent_call(&app.session, before);
+        }
+        r
+    }
+    #[cfg(target_arch = "wasm32")]
+    handle_method(app, ctx, method, p)
+}
+
+fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Result<Value, String> {
+    if !DOCUMENT_METHODS.contains(&method) {
+        front_only(&app.session, app.session.ds().ok().map(|d| d.uid), method, p)?;
+    }
     match method {
         "engine.execute" => {
             let cmd = p.get("command").and_then(Value::as_str).ok_or("`command` required")?;
             let params = p.get("params").cloned().unwrap_or(json!({}));
             let layers_generation = app.session.clipboard.layers_generation;
-            let r = app.session.execute(cmd, &params).map_err(|e| e.to_string());
+            let agent = p.get("agent").and_then(Value::as_str);
+            let selection_before = app.session.document_selection_revision();
+            let r = in_document(app, p, |s| s.execute_as(agent, cmd, &params).map_err(|e| e.to_string()));
+            // Like clicking a tab, explicitly selecting a file moves the presenter out of the foreground.
+            if r.is_ok() && app.session.document_selection_revision() != selection_before {
+                crate::tabs::pause_present(app);
+                app.ui.home = false;
+            }
             app.clear_comment_draft_after_tool_set(cmd, r.is_ok());
             app.invalidate_synthetic_copy(layers_generation);
             // Programmatic calls never open dialogs.
@@ -950,12 +1633,16 @@ pub fn handle(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Resul
         )),
         "document.inspect" => {
             let depth = p.get("depth").and_then(Value::as_u64).unwrap_or(8).min(64) as usize;
-            Ok(figcraft_engine::inspect::document(&app.session, depth, b(p, "allPages")))
+            let options = figcraft_engine::inspect::InspectOptions::parse(p)?;
+            in_document(app, p, |s| Ok(figcraft_engine::inspect::document_with_options(s, depth, b(p, "allPages"), &options)))
         }
         "node.get" => {
             let id = p.get("id").and_then(figcraft_engine::params::id_of).ok_or("`id` required")?;
             let depth = p.get("depth").and_then(Value::as_u64).unwrap_or(1) as usize;
-            app.session.doc().map(|d| figcraft_engine::inspect::node_json(d, id, depth)).map_err(|e| e.to_string())
+            let options = figcraft_engine::inspect::InspectOptions::parse(p)?;
+            in_document(app, p, |s| {
+                s.doc().map(|d| figcraft_engine::inspect::node_json_with_options(d, id, depth, &options)).map_err(|e| e.to_string())
+            })
         }
         "window.new" => {
             let index = p.get("index").and_then(Value::as_u64).map(|i| i as usize);
@@ -963,143 +1650,25 @@ pub fn handle(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Resul
         }
         "window.list" => Ok(crate::windows::list(app)),
         "window.focus" => crate::windows::focus(app, ctx, p.get("id").and_then(Value::as_u64).ok_or("`id` required")?),
+        // The folders this request may open from and save to (`figcraft-cli mcp`'s `agent_folders`).
+        #[cfg(not(target_arch = "wasm32"))]
+        "agent.folders" => Ok(figcraft_engine::file_access::folders_answer(figcraft_engine::file_access::current().as_deref())),
         "ui.inspect" => {
             let mut v = app.inspect();
             // The name of the control with the keyboard (what a screen reader announces).
             if let Some(f) = v.get_mut("focus") {
                 f["control"] = json!(crate::a11y::focused_name(ctx));
             }
+            // Where the agents link stands: the port agents connect on, or why they can't.
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(agents) = &app.agents {
+                v["agentLink"] = json!(agents.status());
+            }
             Ok(v)
         }
         "ui.pointer" => pointer(app, p),
-        "ui.key" => {
-            let key = p.get("key").and_then(Value::as_str).ok_or("`key` required")?;
-            let m = figcraft_engine::keymap::Mods { shift: b(p, "shift"), alt: b(p, "alt"), cmd: b(p, "cmd"), ctrl: b(p, "ctrl") };
-            let platform = crate::shortcuts::platform();
-            use figcraft_engine::keymap::{Context, lookup, normalize};
-            // Text editing keys go to the editor (after the shortcuts live while editing).
-            if app.session.ds().map(|d| d.text_edit.is_some()).unwrap_or(false) {
-                if let Some(bd) = lookup(platform, Context::Text, key, m).filter(|_| m.cmd || m.alt || m.ctrl) {
-                    crate::menus::invoke(app, bd.id);
-                    return Ok(json!({"command": bd.id}));
-                }
-                let (word, line) = figcraft_engine::keymap::text_motion(platform, key, m);
-                figcraft_engine::textedit::key(&mut app.session, key, m.shift, word, line).map_err(|e| e.to_string())?;
-                return Ok(json!({"ok": true}));
-            }
-            // Vector edit mode and shape builder keys (tools, nudging points, delete, join, Enter).
-            if app.session.tool_key(key, m.shift, m.alt, m.cmd).map_err(|e| e.to_string())? {
-                return Ok(json!({"ok": true}));
-            }
-            // The Comment tool's arrows step through the comment threads.
-            if app.session.tool.tool == figcraft_engine::ToolId::Comment && m.is_none() && matches!(key, "ArrowUp" | "ArrowDown" | "Up" | "Down") {
-                let r = crate::comments::step(app, ctx, if matches!(key, "ArrowUp" | "Up") { -1 } else { 1 });
-                return Ok(json!({"comment": r.and_then(|v| v.get("id").cloned())}));
-            }
-            if let Some(bd) = lookup(platform, Context::Canvas, key, m) {
-                crate::shortcuts::run_binding(app, bd.id);
-                return Ok(json!({"command": bd.id}));
-            }
-            let (name, _) = normalize(key).ok_or_else(|| format!("unknown key `{key}`"))?;
-            match name {
-                "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" => {
-                    let (dx, dy) = match name {
-                        "ArrowLeft" => (-1, 0),
-                        "ArrowRight" => (1, 0),
-                        "ArrowUp" => (0, -1),
-                        _ => (0, 1),
-                    };
-                    let (cmd, params) = if m.cmd || m.ctrl {
-                        ("transform.nudgeSize", json!({"dw": dx, "dh": dy, "big": m.shift}))
-                    } else {
-                        ("transform.nudge", json!({"dx": dx, "dy": dy, "big": m.shift}))
-                    };
-                    app.session.execute(cmd, &params).map_err(|e| e.to_string())
-                }
-                _ => {
-                    // Number keys: opacity (two in quick succession make an exact percentage). A
-                    // hidden window's logic tick has a stale `ctx.input(i.time)`.
-                    let now = app.clock.now();
-                    match egui::Key::from_name(name) {
-                        Some(k) if m.is_none() && crate::shortcuts::opacity_digit(app, k, now) => Ok(json!({"opacity": true})),
-                        _ => Err(format!("no shortcut `{key}`")),
-                    }
-                }
-            }
-        }
-        "ui.input" => {
-            let list = p
-                .get("events")
-                .and_then(Value::as_array)
-                .ok_or("`events` required: [{move|down|up: [x, y]} | {key, shift?, alt?, cmd?} | {text} | {leave: true}]")?;
-            let pos = |v: &Value| -> Option<egui::Pos2> {
-                let a = v.as_array()?;
-                let p = egui::pos2(a.first()?.as_f64()? as f32, a.get(1)?.as_f64()? as f32);
-                p.is_finite().then_some(p)
-            };
-            let mut events = Vec::new();
-            let mut pads = Vec::new();
-            for e in list.iter().take(256) {
-                let button = if e.get("button").and_then(Value::as_str) == Some("secondary") {
-                    egui::PointerButton::Secondary
-                } else {
-                    egui::PointerButton::Primary
-                };
-                let command = b(e, "cmd") || b(e, "ctrl");
-                let mods = egui::Modifiers { alt: b(e, "alt"), ctrl: command, shift: b(e, "shift"), mac_cmd: false, command };
-                if let Some(p) = e.get("move").and_then(pos) {
-                    events.push(egui::Event::PointerMoved(p));
-                } else if let Some((p, pressed)) =
-                    e.get("down").and_then(pos).map(|p| (p, true)).or_else(|| e.get("up").and_then(pos).map(|p| (p, false)))
-                {
-                    events.push(egui::Event::PointerMoved(p));
-                    events.push(egui::Event::PointerButton { pos: p, button, pressed, modifiers: mods });
-                } else if let Some(k) = e.get("key").and_then(Value::as_str) {
-                    let key = egui::Key::from_name(k).ok_or_else(|| format!("unknown key `{k}`"))?;
-                    for pressed in [true, false] {
-                        events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: mods });
-                    }
-                } else if let Some(t) = e.get("text").and_then(Value::as_str) {
-                    events.push(egui::Event::Text(t.to_string()));
-                } else if let Some(d) = e.get("scroll").and_then(pos) {
-                    // Content moves by `d` points (negative y scrolls down, like a wheel turned towards you).
-                    events.push(egui::Event::MouseWheel {
-                        unit: egui::MouseWheelUnit::Point,
-                        source: egui::MouseWheelSource::Wheel,
-                        delta: d.to_vec2(),
-                        phase: egui::TouchPhase::Move,
-                        modifiers: mods,
-                    });
-                } else if let Some(g) = e.get("gamepad") {
-                    let names = figcraft_doc::proto::GAMEPAD_BUTTONS.join(", ");
-                    pads.push(pad_name(g).ok_or_else(|| format!("unknown controller button {g} (an index 0-16 or one of {names})"))?.to_string());
-                } else if b(e, "leave") {
-                    events.push(egui::Event::PointerGone);
-                } else if let Some(h) = e.get("hold") {
-                    let held = egui::Modifiers {
-                        alt: b(h, "alt"),
-                        ctrl: b(h, "cmd") || b(h, "ctrl"),
-                        shift: b(h, "shift"),
-                        mac_cmd: false,
-                        command: b(h, "cmd") || b(h, "ctrl"),
-                    };
-                    events.push(egui::Event::ModifiersChanged(held));
-                } else {
-                    return Err(format!("unknown input event {e}"));
-                }
-            }
-            // Controller buttons go straight to the prototype playing (its next frame takes them).
-            if !pads.is_empty() {
-                match (app.ui.present.as_mut(), app.ui.preview.as_mut()) {
-                    (Some(p), _) => p.pads.extend(pads),
-                    (None, Some(pane)) => pane.player.pads.extend(pads),
-                    (None, None) => return Err("controller buttons go to a prototype that is playing: run proto.present or proto.preview".into()),
-                }
-            }
-            app.control_input_queued = app.push_control_input(events);
-            ctx.request_repaint();
-            Ok(json!({"queued": list.len().min(256)}))
-        }
+        "ui.key" => ui_key(app, ctx, p),
+        "ui.input" => ui_input(app, ctx, p),
         "ui.type" => {
             let text = p.get("text").and_then(Value::as_str).ok_or("`text` required")?;
             figcraft_engine::textedit::insert(&mut app.session, text).map_err(|e| e.to_string())?;
@@ -1111,282 +1680,16 @@ pub fn handle(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Resul
             Ok(json!({"ok": true, "lastError": app.ui.last_error}))
         }
         "ui.set" => {
-            if let Some(t) = p.get("rightTab").and_then(Value::as_str) {
-                app.ui.right_tab = match t {
-                    "prototype" => crate::RightTab::Prototype,
-                    "inspect" => crate::RightTab::Inspect,
-                    _ => crate::RightTab::Design,
-                };
+            ui_set_view(app, ctx, p)?;
+            ui_set_plugins(app, ctx, p)?;
+            ui_set_comments(app, ctx, p)?;
+            ui_set_panels(app, ctx, p)?;
+            ui_set_styles(app, p)?;
+            if let Some(on) = p.get("motion").and_then(Value::as_bool) {
+                crate::motion::set_open(app, on);
             }
-            if let Some(t) = p.get("leftTab").and_then(Value::as_str) {
-                app.ui.left_tab = if t == "assets" { crate::LeftTab::Assets } else { crate::LeftTab::File };
-            }
-            if let Some(t) = p.get("theme").and_then(Value::as_str) {
-                app.session.prefs.theme = t.to_string();
-            }
-            if let Some(h) = p.get("home").and_then(Value::as_bool) {
-                app.ui.home = h;
-            }
-            if let Some(section) = p.get("homeSection").and_then(Value::as_str).and_then(crate::home::Section::parse) {
-                app.ui.home_view.section = section;
-            }
-            if let Some(query) = p.get("homeSearch").and_then(Value::as_str) {
-                app.ui.home_view.file_query = query.chars().take(256).collect();
-            }
-            // A folder of the project library: its page shows.
-            if let Some(id) = p.get("homeFolder").and_then(Value::as_str).filter(|id| app.session.projects.folder(id).is_some()) {
-                crate::home_projects::open_folder(app, id);
-            }
-            if let Some(kind) = p.get("homeProjectsKind").and_then(Value::as_str).and_then(crate::home_projects::KindFilter::parse) {
-                app.ui.home_view.projects.kind = kind;
-            }
-            if let Some(filter) = p.get("homeProjectsFilter").and_then(Value::as_str) {
-                app.ui.home_view.projects.filter = filter.chars().take(256).collect();
-            }
-            if let Some(view) = p.get("homeProjectsView").and_then(Value::as_str).and_then(crate::home_recents::View::parse) {
-                view.store_section(&mut app.session.prefs, "projects");
-            }
-            if let Some(view) = p.get("homeRecentsView").and_then(Value::as_str).and_then(crate::home_recents::View::parse) {
-                view.store(&mut app.session.prefs);
-            }
-            if let Some(key) = p.get("homeRecentsSort").and_then(Value::as_str).and_then(crate::home_recents::SortKey::parse) {
-                crate::home_recents::Sort::by(key).store(&mut app.session.prefs);
-            }
-            if let Some(order) = p.get("homeRecentsOrder").and_then(Value::as_str).filter(|o| matches!(*o, "asc" | "desc")) {
-                let sort = crate::home_recents::Sort::of(&app.session.prefs);
-                crate::home_recents::Sort { descending: order == "desc", ..sort }.store(&mut app.session.prefs);
-            }
-            if let Some(h) = p.get("palette").and_then(Value::as_bool) {
-                crate::menus::set_palette(&mut app.ui, h);
-            }
-            // true / false, or a top-level menu to open it at ("Plugins").
-            match p.get("mainMenu") {
-                Some(Value::Bool(h)) => app.ui.main_menu = *h,
-                Some(Value::String(top)) => {
-                    app.ui.main_menu = true;
-                    crate::menus::open_main_menu(ctx, top);
-                }
-                _ => {}
-            }
-            if let Some(h) = p.get("pluginsWindow").and_then(Value::as_bool) {
-                app.ui.plugins_window = h;
-            }
-            // The Plugins window's tab ("installed", "browse"), and the plugin of the listed
-            // directory whose install asks for confirmation (null: none).
-            if let Some(tab) = p.get("pluginsTab").and_then(Value::as_str) {
-                app.ui.plugins_manage.tab =
-                    if tab == "browse" { crate::plugins_ui::PluginsTab::Browse } else { crate::plugins_ui::PluginsTab::Installed };
-            }
-            match p.get("pluginConfirm") {
-                Some(Value::String(id)) => app.ui.plugins_manage.confirm = Some(id.clone()),
-                Some(Value::Null) => app.ui.plugins_manage.confirm = None,
-                _ => {}
-            }
-            // A plugin command's parameters form: {id, command?}; null closes it.
-            match p.get("pluginForm") {
-                Some(Value::Null) => app.ui.plugin_form = None,
-                Some(v @ Value::Object(_)) => {
-                    let id = v.get("id").and_then(Value::as_str).ok_or("pluginForm: {id, command?}")?;
-                    let command = v.get("command").and_then(Value::as_str).unwrap_or_default();
-                    crate::plugins_ui::start(app, id, command);
-                }
-                _ => {}
-            }
-            // Give a region the keyboard as F6 would: toolbar, layers, canvas or properties.
-            if let Some(r) = p.get("focusRegion").and_then(Value::as_str) {
-                app.ui.nav.go(crate::a11y::Region::parse(r).ok_or_else(|| format!("unknown region `{r}`"))?);
-            }
-            // A right-click on the canvas at screen [sx, sy] (null closes the menu);
-            // `contextSelectLayer` opens its Select layer submenu.
-            match p.get("contextMenu") {
-                Some(Value::Array(at)) => {
-                    let (x, y) = (at.first().and_then(Value::as_f64).unwrap_or(0.0), at.get(1).and_then(Value::as_f64).unwrap_or(0.0));
-                    crate::canvas::open_context_menu(app, egui::pos2(x as f32, y as f32), b(p, "cmd"));
-                }
-                Some(Value::Null) => app.ui.context_menu = None,
-                _ => {}
-            }
-            if let Some(v) = p.get("contextSelectLayer").and_then(Value::as_bool) {
-                crate::menus::open_select_layer(ctx, v);
-            }
-            if let Some(h) = p.get("iconGallery").and_then(Value::as_bool) {
-                app.ui.icon_gallery = h;
-            }
-            // Comment thread popover: an id opens it, null closes it.
-            if let Some(v) = p.get("commentOpen") {
-                match v.as_u64() {
-                    Some(id) => {
-                        // Pins are drawn for the current page only: reveal the thread's page first.
-                        let page = app.session.doc().ok().and_then(|d| d.comment(id)).map(|c| c.page);
-                        if let Some(page) = page.filter(|p| app.session.page().is_ok_and(|cur| cur != *p)) {
-                            app.session.execute("page.select", &json!({"id": page.0})).map_err(|e| e.to_string())?;
-                        }
-                        app.ui.comments.show(id);
-                    }
-                    None => app.ui.comments.close(),
-                }
-            }
-            if let Some(v) = p.get("commentDraft") {
-                match (v.get("x").and_then(Value::as_f64), v.get("y").and_then(Value::as_f64)) {
-                    (Some(x), Some(y)) => crate::comments::start_draft(app, x, y),
-                    _ => app.ui.comments.draft = None,
-                }
-            }
-            if let Some(v) = p.get("showResolvedComments").and_then(Value::as_bool) {
-                app.ui.comments.filter = if v { Filter::All } else { Filter::Open };
-            }
-            if let Some(v) = p.get("commentFilter").and_then(Value::as_str) {
-                app.ui.comments.filter = Filter::parse(v).ok_or("commentFilter: open|resolved|mine|unread|all")?;
-            }
-            if let Some(v) = p.get("commentSort").and_then(Value::as_str) {
-                app.ui.comments.sort = Sort::parse(v).ok_or("commentSort: date|page")?;
-            }
-            if let Some(v) = p.get("commentSearch").and_then(Value::as_str) {
-                app.ui.comments.search = v.to_string();
-            }
-            // The open thread's reply field, with the cursor at its end (an `@` there offers names).
-            if let Some(v) = p.get("commentReply").and_then(Value::as_str) {
-                app.ui.comments.reply = v.to_string();
-                if let Some(id) = app.ui.comments.open {
-                    crate::comments::focus_reply(ctx, id, v.chars().count());
-                }
-            }
-            // Edit a message of the open thread: its index (0: the first message); null stops.
-            if let Some(v) = p.get("commentEdit") {
-                app.ui.comments.editing = match (app.ui.comments.open, v.as_u64()) {
-                    (Some(id), Some(i)) => {
-                        let text = app.session.doc().ok().and_then(|d| d.comment(id)).and_then(|c| c.message(i as usize)).map(|m| m.text.clone());
-                        Some((id, i as usize, text.ok_or("commentEdit: no such message")?))
-                    }
-                    _ => None,
-                };
-            }
-            if let Some(v) = p.get("presentComments").and_then(Value::as_bool) {
-                app.ui.present_view.comments = v;
-                if let Some(pres) = app.ui.present.as_mut() {
-                    pres.view.comments = v;
-                }
-            }
-            // Colour picker on the selection's paint `{fills?, index?}`; null closes it.
-            if let Some(v) = p.get("colorPicker") {
-                app.ui.picker = v.is_object().then(|| crate::colorpicker::PickerTarget::Paint {
-                    fills: v.get("fills").and_then(Value::as_bool).unwrap_or(true),
-                    index: v.get("index").and_then(Value::as_u64).unwrap_or(0).min(1000) as usize,
-                    ids: app.session.selection(),
-                });
-            }
-            // The Variables editor: true / a collection (id or name) / {library, collection?} (an
-            // enabled library's, by id or name) opens it, false closes it.
-            match p.get("variables") {
-                Some(Value::Bool(open)) => app.ui.variables = open.then(Default::default),
-                Some(Value::String(c)) => app.ui.variables = Some(crate::variables_panel::Editor::on(Some(c.clone()))),
-                Some(v @ Value::Object(_)) => {
-                    let text = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
-                    app.ui.variables = Some(match text("library") {
-                        Some(lib) => crate::variables_panel::Editor::in_library(lib, text("collection")),
-                        None => crate::variables_panel::Editor::on(text("collection")),
-                    });
-                }
-                _ => {}
-            }
-            // Layers panel search: a string opens it with that filter, null closes it.
-            if let Some(v) = p.get("layerFilter") {
-                app.ui.layer_search = v.is_string();
-                app.ui.layer_filter = v.as_str().unwrap_or_default().chars().take(200).collect();
-            }
-            if p.get("collapseLayers").and_then(Value::as_bool) == Some(true) {
-                app.ui.expanded.clear();
-            }
-            // The interaction editor popover in the Prototype panel: [layer id, index]; null closes it.
-            match p.get("protoEditor") {
-                Some(Value::Null) => crate::proto_panel::open_editor(ctx, None),
-                Some(Value::Array(a)) => {
-                    let id = a.first().and_then(Value::as_u64).ok_or("protoEditor: [layer id, interaction index]")?;
-                    let k = a.get(1).and_then(Value::as_u64).unwrap_or(0) as usize;
-                    crate::proto_panel::open_editor(ctx, Some((figcraft_doc::NodeId(id), k)));
-                }
-                _ => {}
-            }
-            // The prototype preview pane: true / a frame id opens it, false or null closes it.
-            match p.get("preview") {
-                Some(Value::Bool(false) | Value::Null) => app.ui.preview = None,
-                Some(v @ (Value::Bool(true) | Value::Number(_))) => {
-                    let params = if v.is_number() { json!({"start": v}) } else { json!({}) };
-                    app.session.execute("proto.preview", &params).map_err(|e| e.to_string())?;
-                    app.handle_ui_requests();
-                }
-                _ => {}
-            }
-            // Scroll the presented screen (the full-window player, else the preview pane) to [x, y].
-            if let Some(s) = p.get("presentScroll").and_then(Value::as_array) {
-                let at = |i: usize| s.get(i).and_then(Value::as_f64).unwrap_or(0.0);
-                let player = match (app.ui.present.as_mut(), app.ui.preview.as_mut()) {
-                    (Some(p), _) => Some(p),
-                    (None, Some(pane)) => Some(&mut pane.player),
-                    _ => None,
-                };
-                player.ok_or("nothing is presented")?.scroll_to(at(0), at(1));
-            }
-            // The style picker: a slot (fill, stroke, effect, grid, text) opens it for the selection, null
-            // closes it; `stylePickerEdit` (a style id or name) opens its editor; `stylePickerView`
-            // is `list` or `grid`.
-            if let Some(v) = p.get("stylePicker") {
-                match v.as_str().and_then(crate::style_picker::StyleSlot::parse) {
-                    Some(slot) => crate::style_picker::open_for_selection(app, slot, p.get("stylePickerEdit").and_then(Value::as_str)),
-                    None => app.ui.style_picker = None,
-                }
-            }
-            if let Some(v) = p.get("stylePickerView").and_then(Value::as_str) {
-                app.ui.style_grid = v == "grid";
-            }
-            // The Color profile dialog: a profile id opens it with that profile chosen, null closes it.
-            if let Some(v) = p.get("colorProfileDialog") {
-                app.ui.color_profile = v.as_str().and_then(figcraft_color::ColorProfile::parse);
-            }
-            if let Some(v) = p.get("exportPreview").and_then(Value::as_bool) {
-                app.ui.export_thumb = v;
-            }
-            // Dev Mode's compare view: a frame or section opens it, null closes it; `devCompareVersion`
-            // the saved version it compares with (null: when it was marked ready for dev),
-            // `devCompareMode` is sideBySide or overlay, `devCompareSplit` the overlay slider (0–1).
-            if let Some(v) = p.get("devCompare") {
-                app.ui.dev.compare = figcraft_engine::params::id_of(v).map(|id| crate::dev_compare::CompareView::new(id, None));
-            }
-            if let Some(c) = app.ui.dev.compare.as_mut() {
-                if let Some(v) = p.get("devCompareVersion") {
-                    c.version = v.as_str().map(str::to_string);
-                }
-                match p.get("devCompareMode").and_then(Value::as_str) {
-                    Some("overlay") => c.mode = crate::dev_compare::Mode::Overlay,
-                    Some("sideBySide") => c.mode = crate::dev_compare::Mode::SideBySide,
-                    Some(_) => return Err("devCompareMode: sideBySide|overlay".into()),
-                    None => {}
-                }
-                if let Some(x) = p.get("devCompareSplit").and_then(Value::as_f64).filter(|x| x.is_finite()) {
-                    c.split = x.clamp(0.0, 1.0) as f32;
-                }
-            }
-            // The branch review dialog: a branch id opens it, null closes it; `branchReviewPicks`
-            // chooses sides ({<conflict key>: "branch" | "main"}).
-            if let Some(v) = p.get("branchReview") {
-                match v.as_str() {
-                    Some(id) => crate::branch_ui::open(app, Some(id)),
-                    None => app.ui.branch_review = None,
-                }
-            }
-            if let (Some(r), Some(picks)) = (app.ui.branch_review.as_mut(), p.get("branchReviewPicks").and_then(Value::as_object)) {
-                for (k, v) in picks {
-                    let side = v.as_str().and_then(figcraft_engine::branches::Side::parse).ok_or("branchReviewPicks: \"branch\" or \"main\"")?;
-                    r.picks.insert(k.clone(), side);
-                }
-            }
-            // Which annotations the canvas shows: all, none (uncategorised) or a category.
-            if let Some(v) = p.get("annotationFilter").and_then(Value::as_str) {
-                let doc = app.session.doc().map_err(|e| e.to_string())?;
-                app.ui.dev.categories = crate::dev_mode::CategoryFilter::parse(doc, v).ok_or("annotationFilter: all|none|a category id or name")?;
-            }
-            if b(p, "resetFrameStats") {
-                app.frame_stats.reset();
+            if let Some(t) = p.get("playhead").and_then(Value::as_f64) {
+                app.ui.motion.playhead_ms = t.max(0.0);
             }
             Ok(app.inspect())
         }
@@ -1401,7 +1704,7 @@ pub fn handle(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Resul
             if !ids.is_empty() {
                 params["ids"] = json!(ids);
             }
-            app.session.execute("file.export", &params).map_err(|e| e.to_string())
+            in_document(app, p, |s| s.execute("file.export", &params).map_err(|e| e.to_string()))
         }
         "app.quit" => {
             app.ui.quit = true;
@@ -1474,9 +1777,10 @@ fn pointer(app: &mut FigApp, p: &Value) -> Result<Value, String> {
 }
 
 #[cfg(test)]
-#[path = "control_roots_tests.rs"]
 mod roots_tests;
 
 #[cfg(test)]
-#[path = "control_capture_tests.rs"]
 mod capture_tests;
+
+#[cfg(test)]
+mod document_tests;

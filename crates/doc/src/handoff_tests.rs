@@ -85,3 +85,38 @@ fn validate_is_linear_in_a_wide_parent() {
     doc.get_mut(page).unwrap().children.retain(|c| *c != kid);
     assert!(doc.validate().iter().any(|m| m.contains("not listed in parent")));
 }
+
+/// Repair lists every unlisted page once, by set lookups rather than a scan of the page list per
+/// page (#1078: a file with many pages made repair quadratic).
+#[test]
+fn repair_relists_many_unlisted_pages_once_each() {
+    let mut doc = Document::new("d");
+    for i in 0..5_000 {
+        doc.add_page(&format!("P{i}"));
+    }
+    let all: Vec<_> = doc.pages.clone();
+    // Half the pages fall off the list.
+    doc.pages.retain(|p| p.0 % 2 == 0);
+    doc.repair();
+    let mut listed = doc.pages.clone();
+    listed.sort_unstable();
+    let mut want = all;
+    want.sort_unstable();
+    assert_eq!(listed, want, "every page is listed again, once");
+    assert!(doc.validate().is_empty());
+}
+
+/// Timeline settings belong to a page: repair drops the settings of a page that is gone, and keeps
+/// those of the pages that are there.
+#[test]
+fn repair_drops_timeline_settings_of_pages_that_are_gone() {
+    use crate::NodeId;
+    use crate::anim::motion::TimelineSettings;
+    let mut doc = Document::new("d");
+    let page = doc.first_page().unwrap();
+    doc.timelines.insert(page, TimelineSettings { duration_ms: 3_000, fps: 30, looping: true });
+    doc.timelines.insert(NodeId(9_999), TimelineSettings::default());
+    doc.repair();
+    assert!(doc.timelines.contains_key(&page), "a page that is there keeps its timeline");
+    assert!(!doc.timelines.contains_key(&NodeId(9_999)), "a page that is gone loses its timeline");
+}

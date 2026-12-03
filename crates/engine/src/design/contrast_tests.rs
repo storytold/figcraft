@@ -1,0 +1,100 @@
+//! `inspect.contrast`: the ratio of a layer's fill against what is behind it, and the level it needs.
+
+use figcraft_doc::NodeId;
+use serde_json::{Value, json};
+
+use super::contrast::{large_text, needed};
+use crate::Session;
+use crate::params::id_of;
+
+fn ex(s: &mut Session, cmd: &str, p: Value) -> Value {
+    s.execute(cmd, &p).unwrap()
+}
+
+fn id(v: &Value) -> NodeId {
+    id_of(&v["id"]).unwrap()
+}
+
+/// A 300×200 frame filled with `fill`.
+fn frame(s: &mut Session, fill: &str) -> NodeId {
+    id(&ex(s, "node.create", json!({"type": "frame", "x": 0, "y": 0, "width": 300, "height": 200, "props": {"fill": fill}})))
+}
+
+fn contrast(s: &mut Session, node: NodeId) -> Value {
+    ex(s, "inspect.contrast", json!({"id": node}))
+}
+
+#[test]
+fn grey_text_on_a_white_frame_fails_normal_text_and_passes_large() {
+    let mut s = Session::new();
+    let f = frame(&mut s, "#FFFFFF");
+    let t = id(&ex(&mut s, "text.create", json!({"text": "Grey", "x": 20, "y": 20, "parent": f, "props": {"fontSize": 16, "fill": "#777777"}})));
+    let r = contrast(&mut s, t);
+    let ratio = r["ratio"].as_f64().unwrap();
+    assert!(ratio > 4.4 && ratio < 4.5, "#777 on white is just under 4.5:1: {r}");
+    assert_eq!((r["backdrop"].as_str(), r["text"].as_str(), r["passes"]["AA"].as_bool()), (Some("#FFFFFF"), Some("normal"), Some(false)), "{r}");
+    ex(&mut s, "node.set", json!({"id": t, "props": {"fontSize": 24}}));
+    let r = contrast(&mut s, t);
+    assert_eq!((r["text"].as_str(), r["passes"]["AA"].as_bool(), r["passes"]["AAA"].as_bool()), (Some("large"), Some(true), Some(false)), "{r}");
+}
+
+#[test]
+fn black_on_white_is_the_full_range_and_shapes_need_three_to_one() {
+    let mut s = Session::new();
+    let f = frame(&mut s, "#FFFFFF");
+    let rect = id(&ex(
+        &mut s,
+        "node.create",
+        json!({"type": "rectangle", "parent": f, "x": 10, "y": 10, "width": 20, "height": 20, "props": {"fill": "#000000"}}),
+    ));
+    let r = contrast(&mut s, rect);
+    assert!((r["ratio"].as_f64().unwrap() - 21.0).abs() < 0.01, "{r}");
+    assert!(r["text"].is_null() && r["needed"]["AA"] == r["needed"]["AAA"], "a shape needs the same ratio at both levels: {r}");
+}
+
+#[test]
+fn a_translucent_fill_is_composited_over_its_backdrop() {
+    let mut s = Session::new();
+    let f = frame(&mut s, "#000000");
+    let rect = id(&ex(
+        &mut s,
+        "node.create",
+        json!({"type": "rectangle", "parent": f, "x": 10, "y": 10, "width": 20, "height": 20, "props": {"fill": "#FFFFFF"}}),
+    ));
+    let opaque = contrast(&mut s, rect)["ratio"].as_f64().unwrap();
+    ex(&mut s, "node.set", json!({"id": rect, "props": {"opacity": 0.5}}));
+    let r = contrast(&mut s, rect);
+    let half = r["ratio"].as_f64().unwrap();
+    assert!(half > 1.0 && half < opaque, "half-transparent white on black reads as grey: {r}");
+    assert_ne!(r["color"].as_str(), Some("#FFFFFF"), "{r}");
+}
+
+#[test]
+fn no_number_without_a_solid_backdrop() {
+    let mut s = Session::new();
+    let f = frame(&mut s, "#FFFFFF");
+    ex(&mut s, "node.set", json!({"id": f, "fills": [{"type": "linearGradient", "stops": ["#ff0000", "#0000ff"]}]}));
+    let t = id(&ex(&mut s, "text.create", json!({"text": "On a gradient", "x": 20, "y": 20, "parent": f, "props": {"fill": "#000000"}})));
+    assert!(s.execute("inspect.contrast", &json!({"id": t})).is_err(), "a gradient behind the text has no single ratio");
+}
+
+#[test]
+fn large_text_is_by_size_or_bold_weight() {
+    assert!(large_text(24.0, 400) && large_text(18.66, 700));
+    assert!(!large_text(18.0, 700) && !large_text(23.0, 400));
+    assert!(needed(Some(false), false) < needed(Some(false), true), "AAA asks more of text");
+    assert!(needed(Some(true), false) < needed(Some(false), false), "large text needs less");
+    assert_eq!(needed(None, false), needed(None, true));
+}
+
+#[test]
+fn a_text_range_is_read_at_its_character_and_mixed_colours_have_no_single_ratio() {
+    let mut s = Session::new();
+    let f = frame(&mut s, "#FFFFFF");
+    let t = id(&ex(&mut s, "text.create", json!({"text": "Grey", "x": 20, "y": 20, "parent": f, "props": {"fontSize": 16, "fill": "#777777"}})));
+    ex(&mut s, "text.style", json!({"id": t, "start": 0, "end": 2, "textFills": ["#000000"]}));
+    let black = ex(&mut s, "inspect.contrast", json!({"id": t, "at": 0}))["ratio"].as_f64().unwrap();
+    let grey = ex(&mut s, "inspect.contrast", json!({"id": t, "at": 3}))["ratio"].as_f64().unwrap();
+    assert!(black > grey, "each range is read in its own colour: {black} vs {grey}");
+    assert!(s.execute("inspect.contrast", &json!({"id": t})).is_err(), "the whole layer has no single colour");
+}

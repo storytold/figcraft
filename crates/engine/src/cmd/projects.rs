@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use super::{CommandSpec, ok};
 use crate::file_access::{Access, allow, allowed};
-use crate::params::*;
+use crate::params::{boolean, get, req_string, string};
 use crate::projects::{Favorite, Projects};
 use crate::{Result, Session, bad, spec};
 
@@ -294,21 +294,21 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "projects.moveFiles",
             "Move to folder",
-            "{paths: [path] | path, folder? (an id; null or missing: in no folder)} → {moved, folder}: puts files in a folder of the library (added when new); the files stay where they are on disk",
+            "{paths (a list of paths) | path, folder? (an id; null or missing: in no folder)} → {moved, folder}: puts files in a folder of the library (added when new); the files stay where they are on disk",
             false,
             move_files
         ),
         spec!(
             "projects.removeFiles",
             "Remove from projects",
-            "{paths: [path] | path} → {removed}: forgets files in the library (and their favourites); the files stay on disk",
+            "{paths (a list of paths) | path} → {removed}: forgets files in the library (and their favourites); the files stay on disk",
             false,
             remove_files
         ),
         spec!(
             "projects.favorite",
             "Add to favorites",
-            "{folder: id | path, on? (default: toggle)} → {favorite}: adds a folder or file to Favorites or takes it out (a shortcut: nothing is copied or moved)",
+            "{folder (an id) | path, on? (default: toggle)} → {favorite}: adds a folder or file to Favorites or takes it out (a shortcut: nothing is copied or moved)",
             false,
             favorite
         ),

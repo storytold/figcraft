@@ -1,12 +1,14 @@
-//! Image paints: adjustment presets, built in and saved in the file.
+//! Image paints: adjustment presets, built in and saved in the file, and Crop image.
 
-use figcraft_color::{ImageFilters, PaintKind};
-use figcraft_doc::{Document, ImagePreset};
+use figcraft_color::{ImageFilters, ImageScaleMode, Paint, PaintKind};
+use figcraft_doc::{Document, ImagePreset, Node};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, ok};
-use crate::params::*;
-use crate::{Result, Session, bad, spec};
+use crate::params::{f64_of, get, req_index, req_string, req_targets, string, targets};
+use crate::{EngineError, Result, Session, bad, spec};
+
+mod vectorize;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -16,6 +18,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "{ids?, target? (fill|stroke, default fill), index? (default every image paint), preset? (vivid|muted|warm|cool|blackAndWhite|fade|reset, or the name of a preset saved in the file), filters? ({exposure, contrast, saturation, temperature, tint, highlights, shadows}: each -1..1, applied over the preset)}  sets the adjustments of the layers' image paints; returns {changed}",
             true,
             adjust
+        ),
+        spec!(
+            "image.replace",
+            "Replace image",
+            "{ids?, target? (fill|stroke, default fill), index? (default each layer's top image paint), data (base64) | path}  puts the image in the paint, keeping its fill mode, crop, position and adjustments; a paint at `index` that isn't an image becomes one, filling the layer; returns {image, width, height, changed}",
+            true,
+            replace
         ),
         spec!(
             "image.savePreset",
@@ -34,6 +43,27 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             ok()
         }),
+        spec!(
+            "image.crop",
+            "Crop image",
+            "{ids? (one layer), index? (an image fill; default its top visible one)} → {id, index}: the image fill switches to Crop, keeping the picture where it was, and the canvas enters crop mode on it",
+            true,
+            crop
+        ),
+        spec!(
+            "image.vectorize",
+            "Vectorize",
+            "{ids?, colors? (1–32, default 8), detail? (0–1, default 0.5: more pixels traced, smaller specks kept, outlines closer to them), keepOriginal? (default false: the layer is replaced; true hides it under the result)} → {ids}: each layer's visible image fills, as they draw in its box, traced into a group of filled vector layers in its place, one per colour, the largest area at the bottom and each reaching under the ones above it; transparent areas get none. Layers without an image fill are refused",
+            true,
+            vectorize::vectorize
+        ),
+        spec!(
+            "image.data",
+            "Image data",
+            "{image (the key a paint's `image` names) | ids? (one layer), target? (fill|stroke, default fill), index? (default its top image paint)} → {image, format (png|jpg|gif|webp|tiff|bmp), width, height, bytes, data (base64 of the file's original bytes)}  reads an image the document holds, never re-encoded",
+            false,
+            data
+        ),
         spec!("image.presets", "Image presets", "{} → {builtIn: [{id, label, filters}], saved: [{name, filters}]}", false, |s, _| {
             let built_in: Vec<Value> = ImageFilters::PRESETS.iter().map(|(id, label, f)| json!({"id": id, "label": label, "filters": f})).collect();
             Ok(json!({"builtIn": built_in, "saved": s.doc()?.image_presets}))
@@ -97,14 +127,26 @@ fn adjust(s: &mut Session, p: &Value) -> Result<Value> {
     if preset.is_none() && values.is_none() {
         return Err(bad(cmd, "pass `preset` or `filters`"));
     }
+    let has_target =
+        |paints: &[Paint]| paints.iter().enumerate().any(|(i, paint)| index.is_none_or(|k| k == i) && matches!(paint.kind, PaintKind::Image(_)));
     let doc = s.doc_mut()?;
     let mut changed = 0;
     for id in ids {
         let n = doc.get(id)?;
-        if !if stroke { &n.strokes } else { &n.fills }.iter().any(|x| matches!(x.kind, PaintKind::Image(_))) {
+        let character_fills = !stroke && crate::cmd::lists::has_character_fills(n);
+        let has_image = if character_fills {
+            crate::cmd::lists::character_fills(n).is_some_and(|fills| has_target(&fills))
+        } else {
+            has_target(if stroke { &n.strokes } else { &n.fills })
+        };
+        if !has_image {
             continue;
         }
         let n = doc.get_mut(id)?;
+        // A text fill row edits the list all characters show.
+        if character_fills {
+            crate::cmd::lists::take_character_fills(n);
+        }
         let list = if stroke { &mut n.strokes } else { &mut n.fills };
         let mut touched = false;
         for (i, paint) in list.iter_mut().enumerate() {
@@ -135,6 +177,128 @@ fn adjust(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"changed": changed}))
 }
 
+fn replace(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "image.replace";
+    let ids = req_targets(cmd, s, p)?;
+    let stroke = strokes(cmd, p)?;
+    let index = match get(p, "index") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(req_index(cmd, p, "index")?),
+    };
+    let bytes = super::create::image_bytes(cmd, p)?;
+    let doc = s.doc_mut()?;
+    let (image, width, height) = crate::cmd::create::add_readable_image(doc, bytes).map_err(|e| bad(cmd, e))?;
+    let mut changed = 0;
+    for id in ids {
+        let n = doc.get_mut(id)?;
+        let list = if stroke { &mut n.strokes } else { &mut n.fills };
+        let at = index.or_else(|| list.iter().rposition(|x| matches!(x.kind, PaintKind::Image(_))));
+        let Some(paint) = at.and_then(|i| list.get_mut(i)) else { continue };
+        match &mut paint.kind {
+            PaintKind::Image(img) => img.image.clone_from(&image),
+            kind => *kind = Paint::image(image.clone(), ImageScaleMode::Fill).kind,
+        }
+        // Like any paint edit, the layer leaves its paint style.
+        if stroke {
+            n.styles.stroke = None;
+        } else {
+            n.styles.fill = None;
+        }
+        changed += 1;
+    }
+    if changed == 0 {
+        return Err(bad(cmd, if index.is_some() { "no paint at that index" } else { "the layers have no image paints" }));
+    }
+    Ok(json!({"image": image, "width": width, "height": height, "changed": changed}))
+}
+
+/// The key of the image `image.data` reads for `p`, without loading it (so a caller with a reply
+/// limit can refuse it first).
+pub(crate) fn data_key(s: &Session, p: &Value) -> Result<String> {
+    let cmd = "image.data";
+    Ok(match string(p, "image") {
+        Some(key) => key,
+        None => {
+            let [id] = req_targets(cmd, s, p)?[..] else { return Err(bad(cmd, "pass `image`, or one layer")) };
+            let n = s.doc()?.get(id)?;
+            // A text's fills are its characters' when they all share one list (the Fill section's rows).
+            let fills;
+            let list = if strokes(cmd, p)? {
+                &n.strokes
+            } else {
+                fills = crate::cmd::lists::character_fills(n).ok_or_else(|| bad(cmd, "the characters have different fills"))?;
+                &fills
+            };
+            let at = match get(p, "index") {
+                None | Some(Value::Null) => list.iter().rposition(|x| matches!(x.kind, PaintKind::Image(_))),
+                Some(_) => Some(req_index(cmd, p, "index")?),
+            };
+            match at.and_then(|i| list.get(i)).map(|x| &x.kind) {
+                Some(PaintKind::Image(img)) => img.image.clone(),
+                _ => return Err(bad(cmd, "no image paint there")),
+            }
+        }
+    })
+}
+
+/// `image.data`'s reply for image `key` of `bytes` encoded bytes, with `data` its base64.
+pub(crate) fn data_reply(key: &str, format: &str, image: &figcraft_doc::ImageData, bytes: usize, data: String) -> Value {
+    json!({"image": key, "format": format, "width": image.width, "height": image.height, "bytes": bytes, "data": data})
+}
+
+fn data(s: &mut Session, p: &Value) -> Result<Value> {
+    let key = data_key(s, p)?;
+    let file = crate::asset_handoff::image_file(s.doc()?, &key).map_err(|why| bad("image.data", why))?;
+    use base64::Engine as _;
+    let data = base64::engine::general_purpose::STANDARD.encode(file.bytes.as_slice());
+    Ok(data_reply(&key, file.ext, file.data, file.bytes.len(), data))
+}
+
+/// The index of a layer's top visible image fill among the fills it shows (fills paint bottom to
+/// top): a text's characters' shared list, so none while they are coloured differently.
+pub fn top_image_fill(n: &Node) -> Option<usize> {
+    crate::cmd::lists::character_fills(n)?.iter().rposition(|f| f.visible && matches!(f.kind, PaintKind::Image(_)))
+}
+
+fn crop(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "image.crop";
+    let ids = req_targets(cmd, s, p)?;
+    // A selection with nothing to crop is refused as unavailable, not as bad input.
+    let refuse = |why: &str| EngineError::Disabled(cmd.into(), why.into());
+    let [id] = ids[..] else { return Err(refuse("select one layer to crop its image")) };
+    let doc = s.doc()?;
+    let n = doc.get(id)?;
+    // A text's fills are its characters' (the Design panel's rows): the crop edits that list, and
+    // characters coloured differently have no row to crop ("Click + to replace mixed content").
+    let shown =
+        crate::cmd::lists::character_fills(n).ok_or_else(|| refuse("the characters have different fills, so there is no one fill to crop"))?;
+    let index = match get(p, "index") {
+        None | Some(Value::Null) => top_image_fill(n).ok_or_else(|| refuse("the layer has no image fill to crop"))?,
+        Some(_) => req_index(cmd, p, "index")?,
+    };
+    let mut paint = shown.get(index).cloned().ok_or_else(|| bad(cmd, "no fill at that index"))?;
+    let PaintKind::Image(img) = &mut paint.kind else { return Err(bad(cmd, "that fill is not an image")) };
+    // An image already in Crop mode only enters crop mode: no edit, no undo step.
+    if img.scale_mode != ImageScaleMode::Crop {
+        let data = doc.images.get(&img.image).ok_or_else(|| bad(cmd, "the image's data is missing"))?;
+        img.crop = Some(img.placement_crop(f64::from(data.width), f64::from(data.height), n.width, n.height));
+        img.scale_mode = ImageScaleMode::Crop;
+        let n = s.doc_mut()?.get_mut(id)?;
+        // The characters' shared list becomes the layer's, so the crop shows on every one of them.
+        crate::cmd::lists::take_character_fills(n);
+        if let Some(f) = n.fills.get_mut(index) {
+            *f = paint;
+        }
+        // Like any paint edit, the layer leaves its paint style.
+        n.styles.fill = None;
+    }
+    if s.ds()?.vector_edit.is_some() {
+        crate::vectoredit::end(s)?;
+    }
+    s.request_ui(cmd, json!({"id": id, "index": index}));
+    Ok(json!({"id": id, "index": index}))
+}
+
 fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "image.savePreset";
     let name: String = req_string(cmd, p, "name")?.trim().chars().filter(|c| !c.is_control()).take(MAX_NAME).collect();
@@ -145,7 +309,10 @@ fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => with_values(cmd, ImageFilters::NONE, v)?,
         None => {
             let stroke = strokes(cmd, p)?;
-            let index = num(p, "index").filter(|k| k.is_finite() && *k >= 0.0).map(|k| k as usize);
+            let index = match get(p, "index") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(req_index(cmd, p, "index")?),
+            };
             let doc = s.doc()?;
             targets(s, p)
                 .iter()

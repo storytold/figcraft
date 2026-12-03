@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use figcraft_color::{BlendMode, Color, Gradient, GradientKind, ImagePaint, ImageScaleMode, Paint, PaintKind};
-use figcraft_doc::Document;
+use figcraft_doc::{Document, ImageData};
 use tiny_skia::{FilterQuality, GradientStop, Pixmap, Point, Shader, SpreadMode, Transform};
 
 pub fn ts_color(c: Color) -> tiny_skia::Color {
@@ -16,7 +16,8 @@ pub fn ts_blend(b: BlendMode) -> tiny_skia::BlendMode {
         BlendMode::PassThrough | BlendMode::Normal => T::SourceOver,
         BlendMode::Darken => T::Darken,
         BlendMode::Multiply => T::Multiply,
-        // Plus darker has no tiny-skia mode: `composite` draws it; elsewhere the nearest one.
+        // Plus darker has no tiny-skia mode and plus lighter's (`Plus`) adds the alphas too:
+        // `composite` draws both (see [`own_blend`]); elsewhere the nearest one.
         BlendMode::PlusDarker => T::Multiply,
         BlendMode::ColorBurn => T::ColorBurn,
         BlendMode::Lighten => T::Lighten,
@@ -35,10 +36,17 @@ pub fn ts_blend(b: BlendMode) -> tiny_skia::BlendMode {
     }
 }
 
+/// The blend modes [`composite`] draws itself rather than through a tiny-skia mode.
+pub fn own_blend(b: BlendMode) -> bool {
+    matches!(b, BlendMode::PlusDarker | BlendMode::PlusLighter)
+}
+
 /// Draw `src` (top-left at `at`) onto `dst` at `opacity`, blended by `blend`.
 pub fn composite(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, opacity: f32, blend: BlendMode) {
     if blend == BlendMode::PlusDarker {
         crate::fx::plus_darker(dst, at, src, opacity);
+    } else if blend == BlendMode::PlusLighter {
+        crate::fx::plus_lighter(dst, at, src, opacity);
     } else {
         let paint = tiny_skia::PixmapPaint { opacity, blend_mode: ts_blend(blend), ..Default::default() };
         dst.draw_pixmap(at.0, at.1, src.as_ref(), &paint, Transform::identity(), None);
@@ -56,6 +64,13 @@ fn handle_frame(g: &Gradient, w: f64, h: f64) -> Transform {
     let t = (g.to.0 * w, g.to.1 * h);
     let k = (g.width.0 * w, g.width.1 * h);
     Transform::from_row((t.0 - f.0) as f32, (t.1 - f.1) as f32, (k.0 - f.0) as f32, (k.1 - f.1) as f32, f.0 as f32, f.1 as f32)
+}
+
+/// The side a paint's unit box takes for a layer side `v`: a straight line's zero width (or
+/// height) stands in as a sliver, so the box stays invertible. Canvas handles use the same, so a
+/// handle shows where its stop paints (#2967).
+pub fn paint_side(v: f64) -> f64 {
+    v.max(1e-6)
 }
 
 /// What a paint needs beyond a shader: an owned pixmap backing an image/diamond pattern.
@@ -79,11 +94,13 @@ fn diamond_pixmap(g: &Gradient, opacity: f32) -> Option<Arc<Pixmap>> {
     const N: u32 = 256;
     let mut p = Pixmap::new(N, N)?;
     let half = f64::from(N) / 2.0;
+    // Sorted once for the 65 536 samples below, not once per sample.
+    let stops = g.sorted_stops();
     for (i, px) in p.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let x = ((i as u32 % N) as f64 + 0.5 - half) / half;
         let y = ((i as u32 / N) as f64 + 0.5 - half) / half;
         let t = (x.abs() + y.abs()) as f32;
-        let c = g.sample(t);
+        let c = figcraft_color::sample_sorted(&stops, t);
         let a = c.a * opacity;
         let q = |v: f32| (v * a * 255.0).round().clamp(0.0, 255.0) as u8;
         px.copy_from_slice(&[q(c.r), q(c.g), q(c.b), (a * 255.0).round().clamp(0.0, 255.0) as u8]);
@@ -95,11 +112,12 @@ fn diamond_pixmap(g: &Gradient, opacity: f32) -> Option<Arc<Pixmap>> {
 /// (the resolution pattern tiles are drawn at). Returns `None` when the paint draws nothing
 /// (invisible, fully transparent, missing image or pattern source).
 pub fn prepare(paint: &Paint, w: f64, h: f64, scale: f64, doc: &Document) -> Option<Prepared> {
-    prepare_at(paint, w, h, scale, doc, 0.0)
+    prepare_at(paint, w, h, scale, doc, 0.0, false)
 }
 
-/// [`prepare`] `time` seconds into animated GIFs (0: their first frame).
-pub fn prepare_at(paint: &Paint, w: f64, h: f64, scale: f64, doc: &Document, time: f64) -> Option<Prepared> {
+/// [`prepare`] `time` seconds into animated GIFs (0: their first frame); on the canvas (`preview`)
+/// a large image shown smaller than its pixels draws from a smaller copy (see [`still`]).
+pub fn prepare_at(paint: &Paint, w: f64, h: f64, scale: f64, doc: &Document, time: f64, preview: bool) -> Option<Prepared> {
     if !paint.visible || paint.opacity <= 0.0 {
         return None;
     }
@@ -110,7 +128,7 @@ pub fn prepare_at(paint: &Paint, w: f64, h: f64, scale: f64, doc: &Document, tim
             (c.a > 0.0).then(|| Prepared::Shader(Shader::SolidColor(ts_color(c))))
         }
         PaintKind::Gradient(g) => {
-            let frame = handle_frame(g, w.max(1e-6), h.max(1e-6));
+            let frame = handle_frame(g, paint_side(w), paint_side(h));
             let st = stops(g, op);
             let shader = match g.kind {
                 GradientKind::Linear => {
@@ -140,28 +158,74 @@ pub fn prepare_at(paint: &Paint, w: f64, h: f64, scale: f64, doc: &Document, tim
             let moving = crate::images::frame_at(&img.image, data, &img.filters, doc.color_profile, time);
             let pm = match &moving {
                 Some(f) => f.clone(),
-                None => crate::images::get(&img.image, data, &img.filters, doc.color_profile)?,
+                None => still(img, data, w, h, scale, doc, preview)?,
             };
-            let transform = image_transform(img, f64::from(pm.width()), f64::from(pm.height()), w, h);
+            let (pw, ph) = (f64::from(pm.width()), f64::from(pm.height()));
             if img.scale_mode == ImageScaleMode::Tile {
+                let transform = image_transform(img, pw, ph, w, h);
                 return Some(Prepared::Pattern { pixmap: pm, mode: SpreadMode::Repeat, quality: FilterQuality::Bicubic, opacity: op, transform });
             }
+            // A smaller copy goes where the image itself would.
+            let (iw, ih) = crate::images::source_size(data, &pm);
+            let transform = Transform::from_scale((iw / pw) as f32, (ih / ph) as f32).post_concat(image_transform(img, iw, ih, w, h));
             // An image covering the whole box fills it to its edges (a transparent border would
             // fade them where the image is scaled up).
-            if covers_box(img, f64::from(pm.width()), f64::from(pm.height()), w, h) {
+            if covers_box(img, iw, ih, w, h) {
                 return Some(Prepared::Pattern { pixmap: pm, mode: SpreadMode::Pad, quality: FilterQuality::Bicubic, opacity: op, transform });
             }
             // Fit/Crop: a transparent 1-px border so Pad spreads transparency, not edge pixels.
             // A GIF's later frames each show once per loop: not worth caching padded.
             let padded = match moving {
                 Some(_) => Arc::new(crate::images::pad(&pm)?),
-                None => crate::images::padded(&img.image, &img.filters, doc.color_profile, &pm)?,
+                None => crate::images::padded(&img.image, &img.filters, doc.color_profile, &pm, preview)?,
             };
             let transform = Transform::from_translate(-1.0, -1.0).post_concat(transform);
             Some(Prepared::Pattern { pixmap: padded, mode: SpreadMode::Pad, quality: FilterQuality::Bicubic, opacity: op, transform })
         }
         PaintKind::Pattern(pt) => crate::pattern::prepare(doc, pt, w, h, scale, time, op),
     }
+}
+
+/// The pixmap image paint `img` draws in a `w` × `h` box at `scale` device pixels per unit: on the
+/// canvas (`preview`) a copy no larger than the image shows ([`crate::images::shown`]), else the
+/// image itself, scaled down where it shows at half its size or less ([`crate::images::filtered`]).
+/// Tiles keep the image: their size is in its pixels.
+/// shortcut: tiles shown much smaller can still alias; scale their transform with the copy if that turns up.
+fn still(img: &ImagePaint, data: Option<&ImageData>, w: f64, h: f64, scale: f64, doc: &Document, preview: bool) -> Option<Arc<Pixmap>> {
+    let (iw, ih) = data.map_or((0, 0), |d| (d.width, d.height));
+    if img.scale_mode != ImageScaleMode::Tile && iw > 0 && ih > 0 {
+        let t = image_transform(img, f64::from(iw), f64::from(ih), w, h);
+        // `scale` is the layer's largest stretch, so the product bounds what any direction shows.
+        let stretch = max_stretch(t.sx.into(), t.ky.into(), t.kx.into(), t.sy.into());
+        let side = scale * stretch * f64::from(iw.max(ih));
+        let pick = if preview { crate::images::shown } else { crate::images::filtered };
+        return pick(&img.image, data, &img.filters, doc.color_profile, side);
+    }
+    crate::images::get(&img.image, data, &img.filters, doc.color_profile)
+}
+
+/// The most the linear map `[a c; b d]` stretches any direction (its largest singular value): the
+/// scale for uniform scaling and rotation, the longer axis for a squeeze.
+pub(crate) fn max_stretch(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    let sum = a * a + b * b + c * c + d * d;
+    let det = a * d - b * c;
+    ((sum + (sum * sum - 4.0 * det * det).max(0.0).sqrt()) / 2.0).sqrt()
+}
+
+/// Whether image paint `img` paints its whole `w` × `h` box opaque: an image without transparent
+/// pixels that covers the box (or tiles it).
+/// Exact, also on the canvas: the image is looked at in full once ([`crate::images::opaque`]),
+/// and after that its opacity and size are remembered.
+pub(crate) fn fills_box_opaque(doc: &Document, img: &ImagePaint, w: f64, h: f64) -> bool {
+    // Once the image has been looked at in full, its opacity and size are all this needs: asking
+    // for the full image again decoded it again whenever the cache had let it go, and the full
+    // image took room in the cache from the copies the canvas draws.
+    if let Some((opaque, iw, ih)) = crate::images::known_opaque(&img.image) {
+        return opaque && (img.scale_mode == ImageScaleMode::Tile || covers_box(img, f64::from(iw), f64::from(ih), w, h));
+    }
+    let Some(pm) = crate::images::get(&img.image, doc.images.get(&img.image), &img.filters, doc.color_profile) else { return false };
+    (img.scale_mode == ImageScaleMode::Tile || covers_box(img, f64::from(pm.width()), f64::from(pm.height()), w, h))
+        && crate::images::opaque(&img.image, &pm)
 }
 
 /// Whether an image paint covers its whole `w` × `h` box: Fill always, Crop when its frame does.

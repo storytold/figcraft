@@ -1,0 +1,957 @@
+//! Plugins: WebAssembly modules that act on the document through the same commands as the menus,
+//! CLI and MCP server, inside the sandbox of `figcraft-plugin`. This module is the policy: which
+//! commands a plugin may call (its manifest's permissions, and never files, other documents, the
+//! undo history, dialogs or plugins), one undo step per run or panel callback, the panels plugins
+//! keep open, their settings and the installed-plugin list kept in the preferences. Widgets (plugin
+//! layers on the canvas) are in [`crate::widgets`], installing from a server's plugin directory in
+//! [`crate::plugin_directory`]. See `docs/plugins.md`.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use figcraft_plugin::{Instance, Limits, PluginError, RunOutput, UiChange};
+use serde::{Deserialize, Serialize, Serializer};
+use serde_json::{Map, Value, json};
+
+use crate::cmd::{CommandSpec, find_command};
+use crate::params::{get, num, string};
+use crate::{EngineError, Result, Session, bad, spec};
+
+pub use figcraft_plugin::{Access, MANIFEST_FILE, Manifest, Panel, Param, ParamKind, Placement};
+
+/// What one plugin may keep in its settings (keys and JSON values, in bytes), and its longest key.
+const MAX_SETTINGS_BYTES: usize = 64 * 1024;
+const MAX_SETTING_KEY: usize = 128;
+
+/// An installed plugin (in the preferences).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InstalledPlugin {
+    pub manifest: Manifest,
+    /// Its manifest file; `None` when it was imported without one (its module then lives in this
+    /// session only and isn't saved with the preferences).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The plugin directory it was installed from (`ws://host:port/`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+/// Saves only the plugins imported from a manifest file (the others can't be loaded again).
+pub(crate) fn persisted<S: Serializer>(list: &[InstalledPlugin], s: S) -> std::result::Result<S::Ok, S::Error> {
+    s.collect_seq(list.iter().filter(|p| p.path.is_some()))
+}
+
+/// Per-session plugin state.
+#[derive(Debug, Default)]
+pub struct Runtime {
+    /// Modules of plugins imported without a manifest file, by plugin id.
+    pub(crate) modules: HashMap<String, Arc<Vec<u8>>>,
+    /// The last run (plugin id, command id, params): "Run last plugin".
+    pub last: Option<(String, String, Value)>,
+    /// The open plugin panels, one per plugin, in the order they opened.
+    pub panels: Vec<OpenPanel>,
+    /// Where plugins installed from a directory are kept (the app sets a folder of the user's;
+    /// without one, such plugins last for the session only).
+    pub install_dir: Option<std::path::PathBuf>,
+    /// The plugin directory listed last (Plugins ▸ Manage plugins ▸ Browse shows it).
+    pub directory: Option<crate::plugin_directory::Listing>,
+    /// The installed plugins or their settings changed since the app last saved the preferences
+    /// (it saves them at once, so a crash keeps them).
+    pub unsaved: bool,
+}
+
+impl Runtime {
+    /// Plugin `id`'s open panel.
+    pub fn panel(&self, id: &str) -> Option<&OpenPanel> {
+        self.panels.iter().find(|o| o.manifest.id == id)
+    }
+}
+
+/// A plugin's open panel: the running module (its memory lasts from one callback to the next),
+/// the panel it showed and the values entered.
+#[derive(Debug)]
+pub struct OpenPanel {
+    pub manifest: Manifest,
+    /// The command that opened it, its parameters and its undo step's name.
+    pub command: String,
+    params: Value,
+    label: String,
+    pub panel: Panel,
+    pub values: Map<String, Value>,
+    instance: Instance,
+    /// API 5: the widget whose callback opened the panel; its callbacks can redraw it.
+    pub widget: Option<figcraft_doc::NodeId>,
+}
+
+/// Show `panel` as plugin `m`'s one open panel (replacing any it has), keeping `instance` loaded
+/// for its callbacks. `opener` is the command that opened it, its parameters and its undo step's name.
+pub(crate) fn open_panel(
+    s: &mut Session,
+    m: &Manifest,
+    opener: (&str, Value, String),
+    panel: Panel,
+    instance: Instance,
+    widget: Option<figcraft_doc::NodeId>,
+) {
+    let (command, params, label) = opener;
+    let values = panel.values(&Map::new());
+    close_panel(s, &m.id);
+    s.plugins.panels.push(OpenPanel { manifest: m.clone(), command: command.into(), params, label, panel, values, instance, widget });
+}
+
+impl OpenPanel {
+    /// The panel's title: its own, else the plugin's name.
+    pub fn title(&self) -> &str {
+        if self.panel.title.is_empty() { &self.manifest.name } else { &self.panel.title }
+    }
+
+    fn describe(&self) -> Value {
+        let p = &self.panel;
+        json!({"plugin": self.manifest.id, "command": self.command, "title": self.title(), "placement": p.placement, "controls": p.controls, "values": self.values})
+    }
+}
+
+/// Command prefixes no plugin may call, whatever its permissions: files and the app (plugins get
+/// no file system), other documents, version history, the undo history, plugins themselves and
+/// nested batches (a run already is one undo step), widgets (only a click calls one back).
+const DENIED: &[&str] = &[
+    "widget.",
+    "file.",
+    "doc.",
+    "version.",
+    "app.",
+    "pref.",
+    "help.",
+    "plugin.",
+    "plugins.",
+    "libraries.",
+    "library.add",
+    // Contacts the servers a file names, and remembers them as yours (#1097).
+    "library.check",
+    // Uploads the open document to a server.
+    "library.publishToServer",
+    "edit.undo",
+    "edit.redo",
+    "edit.repeat",
+    "command.batch",
+    // Runs other commands inside (duplicate, edit, export), past this policy, like a batch.
+    "data.fill",
+    // Network sessions, online files and their recovery copies on disk.
+    "collab.",
+    // Opens files in new windows.
+    "window.",
+    "view.theme",
+];
+/// Read-only exceptions to [`DENIED`].
+const ALLOWED: &[&str] = &["doc.list", "version.list"];
+
+/// Why a plugin may not call `command` with `params` (before running it), if it may not. A plugin
+/// with `permissions.libraries` may call `library.add`, whose `path` [`shipped_library`] replaces.
+fn refusal(m: &Manifest, command: &str, params: &Value) -> Option<String> {
+    let ships_libraries = command == "library.add" && !m.permissions.libraries.is_empty();
+    if DENIED.iter().any(|p| command.starts_with(p)) && !ALLOWED.contains(&command) && !ships_libraries {
+        return Some(format!("`{command}` isn't available to plugins"));
+    }
+    // A preview runs its inner command, which the plugin's permissions and the denied list must cover too.
+    // An inner command that can't be previewed (a nested preview) is refused by the preview itself,
+    // before it runs: descending into its parameters first would only rescan them.
+    if command == "text.preview"
+        && let Some(inner) = get(params, "command").and_then(Value::as_str)
+        && crate::textpreview::PREVIEWABLE.contains(&inner)
+        && let Some(why) = refusal(m, inner, get(params, "params").unwrap_or(&Value::Null))
+    {
+        return Some(why);
+    }
+    // A widget's own data is FigCraft's to write, so no plugin can forge or retarget a widget.
+    if writes_widget_data(params, 0) {
+        return Some(format!("plugins can't write `{}…` layer data", crate::widgets::DATA_PREFIX));
+    }
+    if command == "image.place" && get(params, "path").is_some() {
+        return Some("plugins can't read files: pass the image as `data`".into());
+    }
+    if command == "text.loadFont" && get(params, "path").is_some() {
+        return Some("plugins can't read files: pass the font as `data`".into());
+    }
+    // `path` here is a file on disk (elsewhere it is a vector path or an action's place).
+    if matches!(command, "variable.export" | "codeConnect.export" | "component.playground") && get(params, "path").is_some() {
+        return Some("plugins can't write files: leave out `path` to get the result back".into());
+    }
+    if command == "codeConnect.import" && get(params, "path").is_some() {
+        return Some("plugins can't read files: pass the connections as `json`".into());
+    }
+    // Variables JSON may be given as a path: only objects and JSON text for plugins.
+    if command == "variable.import" && get(params, "variables").and_then(Value::as_str).is_some_and(|t| !t.trim_start().starts_with('{')) {
+        return Some("plugins can't read files: pass the variables JSON itself".into());
+    }
+    // A saved version is the file's history, which plugins can't read (`version.` is denied).
+    if command == "dev.compare" && get(params, "version").is_some_and(|v| !v.is_null()) {
+        return Some("plugins can't read saved versions: leave out `version`".into());
+    }
+    if !m.permissions.allows(command) && !ships_libraries {
+        return Some(format!("`{command}` isn't in the commands {} asked permission for", m.name));
+    }
+    if m.permissions.access == Access::Read && find_command(command).is_some_and(|c| c.history) {
+        return Some(format!("`{command}` edits the document, and {} may only read it", m.name));
+    }
+    // Branches live beside the document (not in its undo history or its `Arc`), so the write
+    // checks below don't see them change.
+    if m.permissions.access == Access::Read && matches!(command, "branch.create" | "branch.updateFromMain" | "branch.merge" | "branch.archive") {
+        return Some(format!("`{command}` changes the file's branches, and {} may only read it", m.name));
+    }
+    None
+}
+
+/// `library.add`'s parameters for a plugin: `path` must name one of the libraries its manifest
+/// declares, and becomes that file in the plugin's own `assets` folder (never any other file, nor
+/// one a link there points at). Also whether the file is in the app's own install folder, which is
+/// read past automation roots as the plugin's module is.
+fn shipped_library(s: &Session, m: &Manifest, params: &Value) -> std::result::Result<(Value, bool), String> {
+    let name = string(params, "path").unwrap_or_default();
+    let name = name.trim();
+    if !m.permissions.libraries.iter().any(|l| l == name) {
+        return Err(format!("`{name}` isn't one of the libraries {} asked permission to enable (`permissions.libraries`)", m.name));
+    }
+    let installed = s.prefs.plugins.iter().find(|p| p.manifest.id == m.id);
+    let Some((p, folder)) = installed.and_then(|p| Some((p, std::path::Path::new(p.path.as_deref()?).parent()?))) else {
+        return Err(format!("{} was imported without its folder, so it has no libraries to enable", m.name));
+    };
+    let assets = folder.join(crate::plugin_directory::ASSETS);
+    let file = assets.join(name);
+    let own = app_installed(s, p, &file);
+    let linked = |path: &std::path::Path| crate::file_access::link_metadata(path).is_ok_and(|m| m.is_symlink());
+    if as_app(own, || linked(&assets) || linked(&file)) {
+        return Err(format!("`{name}` is a link: {} can only enable library files in its own folder", m.name));
+    }
+    Ok((json!({"path": file.to_string_lossy()}), own))
+}
+
+/// Whether `file` of plugin `p` lies in the app's own install folder (a plugin installed from a
+/// directory), not among the files automation roots confine.
+fn app_installed(s: &Session, p: &InstalledPlugin, file: &std::path::Path) -> bool {
+    p.source.is_some() && s.plugins.install_dir.as_deref().is_some_and(|d| crate::file_access::within_app_folder(file, d))
+}
+
+/// Run `f` past automation roots when `own` (the app's own files), else confined as usual.
+fn as_app<R>(own: bool, f: impl FnOnce() -> R) -> R {
+    if own { crate::file_access::app_owned(f) } else { f() }
+}
+
+/// Whether `params` set layer data (`pluginData`, anywhere in them) under a widget's own keys.
+fn writes_widget_data(params: &Value, depth: usize) -> bool {
+    let own = |data: &Value| data.as_object().is_some_and(|m| m.keys().any(|k| k.starts_with(crate::widgets::DATA_PREFIX)));
+    // serde_json refuses nesting past 128, so nothing deeper can reach here.
+    depth < 128
+        && match params {
+            Value::Object(m) => m.iter().any(|(k, v)| (k == "pluginData" && own(v)) || writes_widget_data(v, depth + 1)),
+            Value::Array(a) => a.iter().any(|v| writes_widget_data(v, depth + 1)),
+            _ => false,
+        }
+}
+
+/// The sandbox's view of the session: commands go through [`refusal`] and run as nested groups,
+/// so a refused one leaves nothing behind.
+struct EngineHost<'s> {
+    s: &'s mut Session,
+    manifest: &'s Manifest,
+    /// Files offered for saving in this call.
+    saves: u32,
+    /// Web requests made in this call.
+    requests: u32,
+}
+
+/// Longest file name a plugin may suggest, in characters.
+const MAX_SAVE_NAME: usize = 128;
+/// Longest MIME type a plugin may name, in bytes.
+const MAX_SAVE_MIME: usize = 100;
+/// Largest file a plugin may offer for saving, in bytes (the sandbox's message limit).
+const MAX_SAVE_BYTES: usize = 16 * 1024 * 1024;
+/// Files a plugin may offer per call.
+const MAX_SAVES: u32 = 1;
+/// Web requests a plugin may make per call.
+// shortcut: each request waits (the app too, 10 s at most each); run them in the background if
+// plugins need more or slower ones.
+const MAX_REQUESTS: u32 = 8;
+
+/// A file name a plugin suggested, cleaned up: a bare name without folders, drive letters, `..` or
+/// characters no file system takes. `None` when nothing usable is left.
+pub(crate) fn sanitize_save_name(name: &str) -> Option<String> {
+    let name = name.trim();
+    let bad = name.is_empty()
+        || name.chars().count() > MAX_SAVE_NAME
+        || name == "."
+        || name.contains("..")
+        || name.chars().any(|c| c.is_control() || crate::cmd::file::FORBIDDEN_FILE_NAME_CHARS.contains(c));
+    if bad { None } else { Some(name.to_string()) }
+}
+
+/// `mime` when it looks like `type/subtype` in ASCII, else the generic binary type.
+fn sanitize_mime(mime: &str) -> String {
+    let mime = mime.trim();
+    let token = |t: &str| !t.is_empty() && t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-' | '_'));
+    match mime.split_once('/') {
+        Some((a, b)) if mime.len() <= MAX_SAVE_MIME && token(a) && token(b) => mime.to_ascii_lowercase(),
+        _ => "application/octet-stream".into(),
+    }
+}
+
+impl figcraft_plugin::Host for EngineHost<'_> {
+    fn call(&mut self, command: &str, params: &str) -> std::result::Result<String, String> {
+        let params: Value = serde_json::from_str(params).map_err(|e| format!("params for `{command}` aren't JSON: {e}"))?;
+        if let Some(why) = refusal(self.manifest, command, &params) {
+            return Err(why);
+        }
+        // An image (up to 256 MB) whose reply couldn't fit is refused before it is loaded or encoded.
+        if command == "image.data" {
+            let key = crate::cmd::image::data_key(self.s, &params).map_err(|e| e.to_string())?;
+            // A key the file doesn't hold is the command's to refuse.
+            if let Some(image) = self.s.doc().ok().and_then(|d| d.images.get(&key)) {
+                let len = usize::try_from(image.byte_len()).unwrap_or(usize::MAX);
+                // The reply without its data (with a longest format name: "webp" and "tiff" are
+                // both 4 bytes), then the data's base64, which JSON never escapes.
+                let shell = crate::cmd::image::data_reply(&key, "webp", image, len, String::new()).to_string().len();
+                let max = Limits::default().max_message;
+                if shell.saturating_add(len.div_ceil(3).saturating_mul(4)) > max {
+                    return Err(format!("the image is {len} bytes, too large for a reply of at most {max} bytes once encoded"));
+                }
+            }
+        }
+        let (params, own) = if command == "library.add" { shipped_library(self.s, self.manifest, &params)? } else { (params, false) };
+        let read_only = self.manifest.permissions.access == Access::Read;
+        let ui_before = self.s.ui_requests.len();
+        let r = as_app(own, || {
+            self.s.grouped(command, |s| {
+                let doc = s.ds()?.doc.clone();
+                let v = s.execute(command, &params)?;
+                let opened_ui = s.ui_requests.len() > ui_before;
+                s.ui_requests.truncate(ui_before);
+                if opened_ui {
+                    return Err(EngineError::Disabled(command.into(), "it opens a dialog or panel, which plugins can't".into()));
+                }
+                if read_only && !Arc::ptr_eq(&doc, &s.ds()?.doc) {
+                    return Err(EngineError::Disabled(command.into(), "it changed the document, and this plugin may only read it".into()));
+                }
+                Ok(v)
+            })
+        });
+        r.map(|mut v| {
+            // A plugin gets the open files' and libraries' names, not where they are on disk or
+            // the share links (with their tokens) that reach them (#1117).
+            if command == "library.add"
+                && let Some(lib) = v.as_object_mut()
+            {
+                lib.remove("path");
+            }
+            if matches!(command, "doc.list" | "library.list" | "library.updates") {
+                // `doc.list` is a list; `library.list` keeps its list under `libraries`, and
+                // `library.updates` its failures under `errors`.
+                let list = match command {
+                    "library.list" => v.get_mut("libraries"),
+                    "library.updates" => v.get_mut("errors"),
+                    _ => Some(&mut v),
+                };
+                for e in list.and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut) {
+                    e.remove("path");
+                    // A failure's text may quote the path, a token or another form of it: the
+                    // plugin gets a fixed message.
+                    if let Some(err) = e.get_mut("error").filter(|v| v.is_string()) {
+                        *err = json!("the library could not be read");
+                    }
+                }
+            }
+            v.to_string()
+        })
+        // A failure's text may quote the file's path in the plugin's folder: a fixed message instead.
+        .map_err(|e| {
+            if command == "library.add" {
+                "the library could not be enabled: it is missing or isn't a published library".into()
+            } else {
+                e.to_string()
+            }
+        })
+    }
+
+    fn selection(&mut self) -> String {
+        json!(self.s.selection()).to_string()
+    }
+
+    fn notify(&mut self, message: &str) {
+        self.s.message = Some(message.to_string());
+    }
+
+    fn log(&mut self, line: &str) {
+        log::info!("plugin {}: {line}", self.manifest.id);
+    }
+
+    fn setting(&mut self, key: &str) -> Option<String> {
+        Some(self.s.prefs.plugin_settings.get(&self.manifest.id)?.get(key)?.to_string())
+    }
+
+    fn set_setting(&mut self, key: &str, value: Option<&str>) -> std::result::Result<(), String> {
+        let (all, id) = (&mut self.s.prefs.plugin_settings, &self.manifest.id);
+        let Some(text) = value else {
+            if let Some(mine) = all.get_mut(id)
+                && mine.remove(key).is_some()
+            {
+                if mine.is_empty() {
+                    all.remove(id);
+                }
+                self.s.plugins.unsaved = true;
+            }
+            return Ok(());
+        };
+        if key.is_empty() || key.chars().count() > MAX_SETTING_KEY || key.chars().any(char::is_control) {
+            return Err(format!("a setting's key must be 1–{MAX_SETTING_KEY} characters without control characters"));
+        }
+        let too_big = || format!("a plugin's settings are limited to {} KB", MAX_SETTINGS_BYTES / 1024);
+        if key.len() + text.len() > MAX_SETTINGS_BYTES {
+            return Err(too_big());
+        }
+        let v: Value = serde_json::from_str(text).map_err(|e| format!("a setting must be JSON: {e}"))?;
+        let others: usize =
+            all.get(id).map_or(0, |mine| mine.iter().filter(|(k, _)| k.as_str() != key).map(|(k, v)| k.len() + v.to_string().len()).sum());
+        if others + key.len() + v.to_string().len() > MAX_SETTINGS_BYTES {
+            return Err(too_big());
+        }
+        if all.entry(id.clone()).or_default().insert(key.to_string(), v.clone()).as_ref() != Some(&v) {
+            self.s.plugins.unsaved = true;
+        }
+        Ok(())
+    }
+
+    fn save_file(&mut self, name: &str, mime: &str, data: &[u8]) -> std::result::Result<(), String> {
+        if !self.manifest.permissions.save_file {
+            return Err(format!("{} didn't ask permission to save files (`permissions.saveFile`)", self.manifest.name));
+        }
+        let name = sanitize_save_name(name).ok_or_else(|| {
+            format!("not a usable file name: use a plain name of 1–{MAX_SAVE_NAME} characters without folders or `/ \\ : .. < > \" | ? *`")
+        })?;
+        if data.len() > MAX_SAVE_BYTES {
+            return Err(format!("a file to save is limited to {} MB", MAX_SAVE_BYTES / (1024 * 1024)));
+        }
+        if self.saves >= MAX_SAVES {
+            return Err("a plugin can offer one file per run".into());
+        }
+        self.saves += 1;
+        use base64::Engine as _;
+        let data = base64::engine::general_purpose::STANDARD.encode(data);
+        // The app asks the user where it goes; programmatic callers drop the request.
+        self.s.request_ui("dialog.pluginSave", json!({"plugin": self.manifest.id, "name": name, "mime": sanitize_mime(mime), "data": data}));
+        Ok(())
+    }
+
+    fn http(&mut self, request: &str) -> std::result::Result<String, String> {
+        let m = self.manifest;
+        let Some(net) = &m.permissions.network else {
+            return Err(format!("{} didn't ask permission to reach the network (`permissions.network`)", m.name));
+        };
+        let req: Value = serde_json::from_str(request).map_err(|e| format!("a request must be JSON: {e}"))?;
+        let url = string(&req, "url").ok_or("a request needs a `url`")?;
+        let method = string(&req, "method").unwrap_or_else(|| "GET".into()).to_ascii_uppercase();
+        if let Some(why) = net.refusal(&method, &url) {
+            return Err(why);
+        }
+        if self.requests >= MAX_REQUESTS {
+            return Err(format!("a plugin can make {MAX_REQUESTS} web requests per run"));
+        }
+        self.requests += 1;
+        let r = match self.s.net(crate::live::NetRequest::Http { url: url.clone(), method }) {
+            Ok((crate::live::NetReply::Http(r), _)) => r?,
+            Ok(_) => return Err("the request got another answer".into()),
+            Err(e) => return Err(e.to_string()),
+        };
+        let mut out = json!({"status": r.status, "url": url, "contentType": r.content_type});
+        if !r.location.is_empty() {
+            out["location"] = json!(r.location);
+        }
+        match String::from_utf8(r.body) {
+            Ok(text) => out["body"] = json!(text),
+            Err(e) => {
+                use base64::Engine as _;
+                out["bodyBase64"] = json!(base64::engine::general_purpose::STANDARD.encode(e.as_bytes()));
+            }
+        }
+        Ok(out.to_string())
+    }
+}
+
+/// The installed plugin `id`.
+pub(crate) fn installed<'a>(s: &'a Session, cmd: &str, id: &str) -> Result<&'a InstalledPlugin> {
+    s.prefs.plugins.iter().find(|p| p.manifest.id == id).ok_or_else(|| bad(cmd, format!("no plugin `{id}` is installed")))
+}
+
+/// Read a file of at most `max` bytes.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_file(path: &std::path::Path, max: usize) -> Result<Vec<u8>> {
+    crate::file_access::read_capped(path, max as u64)
+}
+
+/// The manifest at `path` (the file, or the folder holding `figcraft-plugin.json`), its absolute
+/// path and its module.
+#[cfg(not(target_arch = "wasm32"))]
+fn load_from_disk(cmd: &str, path: &str) -> Result<(Manifest, String, Vec<u8>)> {
+    let mut file = std::path::PathBuf::from(crate::library::absolute_path(path.trim()));
+    if crate::file_access::is_dir(&file) {
+        file.push(MANIFEST_FILE);
+    }
+    let text = read_file(&file, figcraft_plugin::manifest::MAX_MANIFEST_BYTES)?;
+    let text = String::from_utf8(text).map_err(|_| bad(cmd, "the manifest isn't UTF-8 text"))?;
+    let manifest = Manifest::parse(&text).map_err(|e| bad(cmd, e))?;
+    let wasm = module_file(&file, &manifest)?;
+    Ok((manifest, file.to_string_lossy().into_owned(), wasm))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn load_from_disk(cmd: &str, _path: &str) -> Result<(Manifest, String, Vec<u8>)> {
+    Err(bad(cmd, "there are no files in the browser: pass `manifest` and `wasm` (base64)"))
+}
+
+/// The module a manifest at `manifest_file` names.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn module_file(manifest_file: &std::path::Path, m: &Manifest) -> Result<Vec<u8>> {
+    let dir = manifest_file.parent().unwrap_or(std::path::Path::new("."));
+    read_file(&dir.join(&m.main), Limits::default().module_bytes)
+}
+
+/// The module of an installed plugin: from the session, else read again from disk (so a rebuilt
+/// development plugin runs its new code).
+pub(crate) fn module_of(s: &Session, p: &InstalledPlugin) -> Result<Arc<Vec<u8>>> {
+    if let Some(m) = s.plugins.modules.get(&p.manifest.id) {
+        return Ok(m.clone());
+    }
+    let Some(path) = &p.path else {
+        return Err(EngineError::Other(format!("{} was imported without a manifest file: import it again", p.manifest.name)));
+    };
+    module_from_disk(s, p, path)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn module_from_disk(s: &Session, p: &InstalledPlugin, path: &str) -> Result<Arc<Vec<u8>>> {
+    let file = std::path::Path::new(path);
+    as_app(app_installed(s, p, file), || module_file(file, &p.manifest).map(Arc::new))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn module_from_disk(_: &Session, _: &InstalledPlugin, path: &str) -> Result<Arc<Vec<u8>>> {
+    Err(EngineError::Other(format!("{path}: there are no files in the browser")))
+}
+
+/// The sandbox limits for a run, with `fuel` lowering the instruction budget.
+pub(crate) fn limits(fuel: Option<f64>) -> Limits {
+    let mut limits = Limits::default();
+    if let Some(f) = fuel.filter(|f| f.is_finite()) {
+        limits.fuel = (f.max(1000.0) as u64).min(limits.fuel);
+    }
+    limits
+}
+
+pub(crate) fn plugin_error(name: &str, e: PluginError) -> EngineError {
+    EngineError::Other(format!("{name}: {e}"))
+}
+
+/// A plugin as `plugin.list` reports it.
+fn describe(s: &Session, p: &InstalledPlugin) -> Value {
+    let mut v = serde_json::to_value(&p.manifest).unwrap_or_else(|_| json!({"id": p.manifest.id}));
+    v["path"] = json!(p.path);
+    v["source"] = json!(p.source);
+    v["loaded"] = json!(p.path.is_some() || s.plugins.modules.contains_key(&p.manifest.id));
+    v
+}
+
+fn list(s: &mut Session, _p: &Value) -> Result<Value> {
+    let plugins: Vec<Value> = s.prefs.plugins.iter().map(|p| describe(s, p)).collect();
+    let last = s.plugins.last.as_ref().map(|(id, command, _)| json!({"id": id, "command": command}));
+    Ok(json!({"plugins": plugins, "last": last}))
+}
+
+fn import(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "plugin.import";
+    let (manifest, path, wasm) = match (string(p, "path"), get(p, "manifest")) {
+        (Some(path), _) => {
+            let (m, path, wasm) = load_from_disk(cmd, &path)?;
+            (m, Some(path), wasm)
+        }
+        (None, Some(m)) => {
+            let m = match m {
+                Value::String(text) => Manifest::parse(text),
+                other => Manifest::from_value(other),
+            }
+            .map_err(|e| bad(cmd, e))?;
+            use base64::Engine as _;
+            let b64 = string(p, "wasm").ok_or_else(|| bad(cmd, "pass the module as `wasm` (base64) with `manifest`"))?;
+            if b64.len() > Limits::default().module_bytes / 3 * 4 + 4 {
+                return Err(bad(cmd, "the module is too large"));
+            }
+            let wasm = base64::engine::general_purpose::STANDARD.decode(b64.trim()).map_err(|e| bad(cmd, format!("`wasm`: {e}")))?;
+            (m, None, wasm)
+        }
+        (None, None) => return Err(bad(cmd, "pass `path` (a figcraft-plugin.json or its folder), or `manifest` and `wasm`")),
+    };
+    figcraft_plugin::check_module(&wasm, &Limits::default()).map_err(|e| plugin_error(&manifest.name, e))?;
+    let mut out = describe(s, &InstalledPlugin { manifest: manifest.clone(), path: path.clone(), source: None });
+    if get(p, "check") == Some(&Value::Bool(true)) {
+        out["loaded"] = json!(false);
+        out["imported"] = json!(false);
+        return Ok(out);
+    }
+    if let Some(net) = &manifest.permissions.network {
+        // `true`, or the network permission that was shown: a manifest changed since then asks again.
+        let confirmed = match get(p, "confirm") {
+            Some(Value::Bool(true)) => true,
+            Some(shown @ Value::Object(_)) => serde_json::to_value(net).ok().as_ref() == Some(shown),
+            _ => false,
+        };
+        if !confirmed {
+            let (hosts, methods) = (net.allowed_domains.join(", "), net.methods.join(", "));
+            return Err(bad(
+                cmd,
+                format!("{} asks to reach {hosts} ({methods}): check that (`check: true`) and pass `confirm: true`", manifest.name),
+            ));
+        }
+    }
+    out["replaced"] = json!(register(s, InstalledPlugin { manifest, path, source: None }, wasm));
+    out["loaded"] = json!(true);
+    Ok(out)
+}
+
+/// Install `entry` (its module `wasm` is kept in the session when it has no manifest file),
+/// replacing a plugin with the same id (whose panel closes); whether one was replaced.
+pub(crate) fn register(s: &mut Session, entry: InstalledPlugin, wasm: Vec<u8>) -> bool {
+    let id = entry.manifest.id.clone();
+    if entry.path.is_none() {
+        s.plugins.modules.insert(id.clone(), Arc::new(wasm));
+    } else {
+        s.plugins.modules.remove(&id);
+    }
+    close_panel(s, &id);
+    s.plugins.unsaved = true;
+    let list = &mut s.prefs.plugins;
+    match list.iter_mut().find(|x| x.manifest.id == id) {
+        Some(slot) => {
+            *slot = entry;
+            s.prefs.plugin_settings.remove(&id);
+            true
+        }
+        None => {
+            list.push(entry);
+            false
+        }
+    }
+}
+
+fn remove(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "plugin.remove";
+    let id = string(p, "id").ok_or_else(|| bad(cmd, "`id` required"))?;
+    let p = installed(s, cmd, &id)?.clone();
+    crate::plugin_directory::delete_installed(s, &p);
+    s.prefs.plugins.retain(|x| x.manifest.id != id);
+    s.prefs.plugin_settings.remove(&id);
+    s.plugins.unsaved = true;
+    s.plugins.modules.remove(&id);
+    close_panel(s, &id);
+    if s.plugins.last.as_ref().is_some_and(|(last, ..)| *last == id) {
+        s.plugins.last = None;
+    }
+    Ok(json!({"removed": id}))
+}
+
+/// Run plugin `id`'s `command` with `params` as one undo step.
+pub fn run(s: &mut Session, id: &str, command: Option<&str>, params: &Value, fuel: Option<f64>) -> Result<Value> {
+    let cmd = "plugin.run";
+    let mut p = installed(s, cmd, id)?.clone();
+    // Checked again: the preferences file may have been edited by hand.
+    p.manifest = Manifest::from_value(&json!(p.manifest)).map_err(|e| bad(cmd, e))?;
+    let m = &p.manifest;
+    let c = m.command(command).ok_or_else(|| bad(cmd, format!("{} has no command `{}`", m.name, command.unwrap_or_default())))?;
+    let params = c.resolve_params(params).map_err(|e| bad(cmd, e))?;
+    let wasm = module_of(s, &p)?;
+    let limits = limits(fuel);
+    // The API the plugin was written for: a v1 plugin gets the input it always got.
+    let input = with_clock(m.api, json!({"api": m.api, "command": c.id, "params": params, "selection": s.selection()})).to_string();
+    s.plugins.last = Some((m.id.clone(), c.id.clone(), params.clone()));
+    let label = if m.commands.len() > 1 { format!("{}: {}", m.name, c.label.trim_end_matches(['…', '.'])) } else { m.name.clone() };
+    let mut instance = Instance::new(&wasm, &limits).map_err(|e| plugin_error(&m.name, e))?;
+    let mut out = call_plugin(s, m, &label, &mut instance, &input).map_err(|(e, _)| e)?;
+    match out.ui.take() {
+        Some(UiChange::Show(panel)) => open_panel(s, m, (&c.id, params, label), panel, instance, None),
+        Some(UiChange::Close) => close_panel(s, &m.id),
+        None => {}
+    }
+    Ok(report(s, &m.id, &c.id, out))
+}
+
+/// From plugin API 7 the input carries the time of the call, which the sandbox has no clock to read:
+/// `nowMs` (Unix milliseconds, UTC) and `utcOffsetMin` (minutes east of UTC in the user's zone then).
+pub(crate) fn with_clock(api: u32, mut input: Value) -> Value {
+    if api >= 7
+        && let Some(o) = input.as_object_mut()
+    {
+        let now = chrono::Local::now();
+        o.insert("nowMs".into(), json!(now.timestamp_millis()));
+        o.insert("utcOffsetMin".into(), json!(now.offset().local_minus_utc() / 60));
+    }
+    input
+}
+
+/// Call the plugin with `input` as one undo step (none when it changed nothing), rolled back when
+/// it fails. On failure, also whether the module is still fit for more calls: it returned an
+/// error itself rather than trapping or running out of fuel or memory.
+pub(crate) fn call_plugin(
+    s: &mut Session,
+    m: &Manifest,
+    label: &str,
+    instance: &mut Instance,
+    input: &str,
+) -> std::result::Result<RunOutput, (EngineError, bool)> {
+    let mut usable = false;
+    let ui_before = s.ui_requests.len();
+    let r = s
+        .grouped(label, |s| {
+            let mut host = EngineHost { s, manifest: m, saves: 0, requests: 0 };
+            instance.call(input, &mut host).map_err(|e| {
+                usable = matches!(e, PluginError::Failed(_));
+                plugin_error(&m.name, e)
+            })
+        })
+        .map_err(|e| (e, usable));
+    // A failed run opens no dialog (a file it offered to save is dropped with it).
+    if r.is_err() {
+        s.ui_requests.truncate(ui_before);
+    }
+    r
+}
+
+/// What `plugin.run` and `plugin.event` return.
+fn report(s: &Session, id: &str, command: &str, out: RunOutput) -> Value {
+    let output = serde_json::from_str::<Value>(&out.output).unwrap_or(Value::String(out.output));
+    let panel = s.plugins.panel(id).map(OpenPanel::describe);
+    json!({"plugin": id, "command": command, "output": output, "logs": out.logs, "calls": out.calls, "fuel": out.fuel, "panel": panel})
+}
+
+/// Close plugin `id`'s panel, if it has one open.
+pub(crate) fn close_panel(s: &mut Session, id: &str) {
+    s.plugins.panels.retain(|o| o.manifest.id != id);
+}
+
+fn ui(s: &mut Session, p: &Value) -> Result<Value> {
+    let open = match string(p, "id") {
+        Some(id) => s.plugins.panel(&id),
+        None => s.plugins.panels.last(),
+    };
+    Ok(open.map_or(Value::Null, OpenPanel::describe))
+}
+
+/// A button press or a changed value in a plugin's panel: the plugin is called back with the
+/// event and every value, as one undo step.
+fn event(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "plugin.event";
+    let id = string(p, "id").ok_or_else(|| bad(cmd, "`id` required (the plugin whose panel is open)"))?;
+    let control = string(p, "control").ok_or_else(|| bad(cmd, "`control` required (a control's name)"))?;
+    let at = s.plugins.panels.iter().position(|o| o.manifest.id == id).ok_or_else(|| bad(cmd, format!("`{id}` has no panel open")))?;
+    let open = s.plugins.panels.get(at).ok_or_else(|| bad(cmd, "no panel is open"))?;
+    let c = open
+        .panel
+        .control(&control)
+        .filter(|c| !matches!(c.kind, ParamKind::Note | ParamKind::Image))
+        .ok_or_else(|| bad(cmd, format!("the panel has no control `{control}`")))?;
+    let field = c.is_field();
+    let value = if field { c.coerce(get(p, "value").unwrap_or(&Value::Null)).map_err(|e| bad(cmd, e))? } else { Value::Null };
+    let mut open = s.plugins.panels.remove(at);
+    if field {
+        open.values.insert(control.clone(), value.clone());
+    }
+    let command = open.command.clone();
+    let event = json!({"control": control, "value": value});
+    let input = with_clock(
+        open.manifest.api,
+        json!({"api": open.manifest.api, "command": open.command, "params": open.params, "selection": s.selection(), "event": event, "values": open.values}),
+    );
+    let called = match open.widget {
+        Some(w) => crate::widgets::panel_callback(s, &open.manifest, &open.label, &mut open.instance, input, w),
+        None => call_plugin(s, &open.manifest, &open.label, &mut open.instance, &input.to_string()),
+    };
+    let mut out = match called {
+        Ok(out) => out,
+        Err((e, usable)) => {
+            // A plugin that returned an error keeps its panel; one that crashed loses it.
+            if usable {
+                keep(s, at, open);
+            }
+            return Err(e);
+        }
+    };
+    match out.ui.take() {
+        Some(UiChange::Show(panel)) => {
+            open.values = panel.values(&open.values);
+            open.panel = panel;
+            keep(s, at, open);
+        }
+        Some(UiChange::Close) => {}
+        None => keep(s, at, open),
+    }
+    Ok(report(s, &id, &command, out))
+}
+
+/// Put a panel taken out for a callback back in its place among the open ones.
+fn keep(s: &mut Session, at: usize, open: OpenPanel) {
+    let at = at.min(s.plugins.panels.len());
+    s.plugins.panels.insert(at, open);
+}
+
+fn close(s: &mut Session, p: &Value) -> Result<Value> {
+    let id = string(p, "id").ok_or_else(|| bad("plugin.close", "`id` required"))?;
+    let closed = s.plugins.panel(&id).is_some();
+    close_panel(s, &id);
+    Ok(json!({"closed": closed}))
+}
+
+fn run_cmd(s: &mut Session, p: &Value) -> Result<Value> {
+    let id = string(p, "id").ok_or_else(|| bad("plugin.run", "`id` required (see plugin.list)"))?;
+    let command = string(p, "command");
+    run(s, &id, command.as_deref(), get(p, "params").unwrap_or(&Value::Null), num(p, "fuel"))
+}
+
+fn run_last(s: &mut Session, _p: &Value) -> Result<Value> {
+    let Some((id, command, params)) = s.plugins.last.clone() else {
+        return Err(EngineError::Disabled("plugins.runLast".into(), "no plugin has run yet".into()));
+    };
+    run(s, &id, Some(&command), &params, None)
+}
+
+fn manage(s: &mut Session, p: &Value) -> Result<Value> {
+    s.request_ui("dialog.plugins", json!({}));
+    list(s, p)
+}
+
+pub fn specs() -> Vec<CommandSpec> {
+    vec![
+        spec!("plugin.list", "List plugins", "{} → {plugins: [{id, name, version, main, permissions, commands, path, loaded}], last}", false, list),
+        spec!(
+            "plugin.import",
+            "Import plugin from manifest…",
+            "{path (figcraft-plugin.json or its folder) | manifest (object or JSON text), wasm (base64), check? (true: only report what it asks for), confirm? (true, or the `permissions.network` shown: required when it asks for network access)} replaces a plugin with the same id",
+            false,
+            import
+        ),
+        spec!("plugin.remove", "Remove plugin", "{id}", false, remove),
+        spec!(
+            "plugin.run",
+            "Run plugin",
+            "{id, command? (default: the first), params? (the command's parameters), fuel? (lower instruction budget)} one undo step → {output, logs, calls, fuel, panel}",
+            false,
+            run_cmd
+        ),
+        spec!(
+            "plugin.ui",
+            "Plugin panel",
+            "{id?} → plugin id's open panel (without id: the one opened last) {plugin, command, title, controls, values}, or null",
+            false,
+            ui
+        ),
+        spec!(
+            "plugin.event",
+            "Use plugin panel control",
+            "{id, control, value? (a field's new value)} presses a button or sets a field in the plugin's open panel; the plugin is called back as one undo step → like plugin.run",
+            false,
+            event
+        ),
+        spec!("plugin.close", "Close plugin panel", "{id} → {closed}", false, close),
+        spec!("plugins.runLast", "Run last plugin", "{}", false, run_last),
+        spec!("plugins.manage", "Manage plugins…", "{}  opens the plugins window; returns the list like `plugin.list`", false, manage),
+    ]
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    #[test]
+    fn read_only_plugin_cannot_publish_to_server() {
+        let m = Manifest::parse(r#"{"id":"x.y","name":"X","main":"plugin.wasm"}"#).unwrap();
+        let r = refusal(&m, "library.publishToServer", &json!({}));
+        assert!(r.is_some(), "library.publishToServer uploads the document and must be refused");
+    }
+
+    #[test]
+    fn read_only_plugin_cannot_change_branches() {
+        let m = Manifest::parse(r#"{"id":"x.y","name":"X","main":"plugin.wasm"}"#).unwrap();
+        for cmd in ["branch.archive", "branch.updateFromMain", "branch.merge", "branch.create"] {
+            assert!(refusal(&m, cmd, &json!({})).is_some(), "{cmd} changes persisted branch state");
+        }
+        assert!(refusal(&m, "branch.list", &json!({})).is_none());
+    }
+
+    #[test]
+    fn read_only_plugin_can_read_image_bytes() {
+        let m = Manifest::parse(r#"{"id":"x.y","name":"X","main":"plugin.wasm"}"#).unwrap();
+        assert!(refusal(&m, "image.data", &json!({"image": "k"})).is_none());
+    }
+
+    #[test]
+    fn plugins_cannot_compare_against_a_saved_version() {
+        let m = Manifest::parse(r#"{"id":"x.y","name":"X","main":"plugin.wasm","permissions":{"access":"write"}}"#).unwrap();
+        assert!(refusal(&m, "dev.compare", &json!({"version": "v1"})).is_some());
+        assert!(refusal(&m, "dev.compare", &json!({"version": null})).is_none());
+        assert!(refusal(&m, "dev.compare", &json!({})).is_none());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn widget_data_is_found_at_any_depth_serde_accepts() {
+        let depth = 100;
+        let text = format!("{}{{\"pluginData\":{{\"{}x\":1}}}}{}", "{\"a\":".repeat(depth), crate::widgets::DATA_PREFIX, "}".repeat(depth));
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert!(writes_widget_data(&v, 0));
+    }
+
+    #[test]
+    fn an_image_too_large_for_a_reply_is_refused_before_it_is_encoded() {
+        use figcraft_plugin::Host as _;
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let image = |signature: &[u8], len: usize| {
+            let mut b = signature.to_vec();
+            b.resize(len, 0);
+            figcraft_doc::ImageData::new(Arc::new(b), 1, 1)
+        };
+        let (png, tiff) = (|len| image(b"\x89PNG\r\n\x1a\n", len), |len| image(b"II*\0", len));
+        /// A store that fails the test if anything loads from it.
+        #[derive(Debug)]
+        struct NeverLoad;
+        impl figcraft_doc::ImageLoader for NeverLoad {
+            fn store_id(&self) -> u64 {
+                1
+            }
+            fn load(&self, _: &str) -> Option<Arc<Vec<u8>>> {
+                panic!("an oversized image was loaded")
+            }
+            fn stream_to(&self, _: &str, _: &mut dyn std::io::Write) -> std::io::Result<bool> {
+                panic!("an oversized image was loaded")
+            }
+        }
+        let max = Limits::default().max_message;
+        // The largest TIFF (the longest format name, with webp) whose whole reply fits.
+        let reply = |len: usize| {
+            r#"{"bytes":,"data":"","format":"tiff","height":1,"image":"t","width":1}"#.len() + len.to_string().len() + len.div_ceil(3) * 4
+        };
+        let fits = (0..=max / 4 * 3).rev().find(|&len| reply(len) <= max).unwrap();
+        let images = &mut s.doc_mut().unwrap().images;
+        images.insert("t".into(), tiff(fits));
+        images.insert("t+".into(), tiff(fits + 3));
+        // Its base64 alone is the whole limit, so the reply's other fields pass it.
+        images.insert("at".into(), png(max / 4 * 3));
+        let huge = figcraft_doc::ImageData::MAX_BYTES;
+        images.insert("lazy".into(), figcraft_doc::ImageData::lazy("lazy".into(), huge, 1, 1, Arc::new(NeverLoad)));
+        let m = Manifest::parse(r#"{"id":"x.y","name":"X","main":"plugin.wasm"}"#).unwrap();
+        let mut host = EngineHost { s: &mut s, manifest: &m, saves: 0, requests: 0 };
+        let fitted = host.call("image.data", r#"{"image":"t"}"#).unwrap();
+        assert!(fitted.contains(r#""format":"tiff""#) && fitted.len() <= max, "fits, fields and all");
+        for key in ["t+", "at", "lazy"] {
+            let refused = host.call("image.data", &json!({"image": key}).to_string());
+            assert!(refused.is_err_and(|why| why.contains("too large")), "{key}");
+        }
+    }
+}

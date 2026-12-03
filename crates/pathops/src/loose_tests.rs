@@ -1,0 +1,265 @@
+//! Inside and outside strokes of networks with lines that are not the fill's outline.
+
+use figcraft_doc::{Region, Segment, StrokeAlign, StrokeProps, VectorNetwork, Vertex};
+use figcraft_geom::kurbo::{BezPath, Point, Shape as _};
+
+/// A filled square of 100 with a bent line across it through its centre (bottom left corner to
+/// the centre to the top right corner), `spoke`: a third line from the centre to the bottom right
+/// corner, `tail`: a line that leaves the square from its top right corner.
+fn crossed_square(spoke: bool, tail: bool) -> VectorNetwork {
+    let mut vertices: Vec<Vertex> =
+        [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0), (50.0, 50.0)].iter().map(|(x, y)| Vertex::new(*x, *y)).collect();
+    let mut segments =
+        vec![Segment::line(0, 1), Segment::line(1, 2), Segment::line(2, 3), Segment::line(3, 0), Segment::line(3, 4), Segment::line(4, 1)];
+    if spoke {
+        segments.push(Segment::line(4, 2));
+    }
+    if tail {
+        vertices.push(Vertex::new(160.0, -60.0));
+        segments.push(Segment::line(1, 5));
+    }
+    VectorNetwork { vertices, segments, regions: vec![Region { loops: vec![vec![0, 1, 2, 3]], ..Default::default() }] }
+}
+
+fn stroke(net: &VectorNetwork, align: StrokeAlign) -> BezPath {
+    let props = StrokeProps { weight: 4.0, align, ..Default::default() };
+    crate::stroke_outline_of(&net.stroke_path(), &props, true, Some(net))
+}
+
+/// Painted by the even-odd rule, as the renderer fills an aligned stroke.
+fn painted(area: &BezPath, x: f64, y: f64) -> bool {
+    area.winding(Point::new(x, y)) % 2 != 0
+}
+
+/// A point `off` away from the middle of the line from the bottom left corner to the centre.
+fn beside_line(off: f64) -> (f64, f64) {
+    let d = off / std::f64::consts::SQRT_2;
+    (25.0 + d, 75.0 + d)
+}
+
+#[test]
+fn a_line_across_the_fill_is_as_thick_as_the_outline() {
+    for spoke in [false, true] {
+        for align in [StrokeAlign::Inside, StrokeAlign::Outside] {
+            let area = stroke(&crossed_square(spoke, false), align);
+            let (near, far) = (beside_line(1.4), beside_line(3.2));
+            assert!(painted(&area, near.0, near.1), "{align:?} spoke {spoke}: the line is missing");
+            assert!(!painted(&area, far.0, far.1), "{align:?} spoke {spoke}: the line is thicker than its weight");
+            // The outline keeps its side, at the weight.
+            let (within, beyond) = (painted(&area, 30.0, 2.0), painted(&area, 30.0, -2.0));
+            assert_eq!((within, beyond), (align == StrokeAlign::Inside, align == StrokeAlign::Outside), "{align:?} spoke {spoke}");
+            assert!(!painted(&area, 30.0, 6.0) && !painted(&area, 30.0, -6.0), "{align:?} spoke {spoke}: the outline is too thick");
+            // The faces between the lines stay clear.
+            assert!(!painted(&area, 50.0, 20.0) && !painted(&area, 20.0, 50.0) && !painted(&area, 80.0, 60.0), "{align:?} spoke {spoke}");
+        }
+    }
+}
+
+#[test]
+fn a_line_that_leaves_the_fill_is_drawn_with_an_inside_stroke() {
+    let area = stroke(&crossed_square(false, true), StrokeAlign::Inside);
+    assert!(painted(&area, 130.0, -30.0));
+    assert!(!painted(&area, 130.0, -26.0));
+}
+
+#[test]
+fn a_line_ending_on_the_outline_does_not_show_past_it_with_an_inside_stroke() {
+    // Beside the bottom left corner, where the square end of the line from it would lie.
+    let area = stroke(&crossed_square(false, false), StrokeAlign::Inside);
+    assert!(!painted(&area, -0.5, 99.2));
+    assert!(painted(&area, 3.0, 96.5), "the line starts in the corner");
+}
+
+/// The square of 100 with one more line, from `a` to `b`, that is in no loop.
+fn square_and_line(a: (f64, f64), b: (f64, f64)) -> VectorNetwork {
+    let vertices: Vec<Vertex> = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0), a, b].iter().map(|(x, y)| Vertex::new(*x, *y)).collect();
+    let segments = vec![Segment::line(0, 1), Segment::line(1, 2), Segment::line(2, 3), Segment::line(3, 0), Segment::line(4, 5)];
+    VectorNetwork { vertices, segments, regions: vec![Region { loops: vec![vec![0, 1, 2, 3]], ..Default::default() }] }
+}
+
+#[test]
+fn a_line_through_the_fill_keeps_its_parts_outside_it() {
+    for align in [StrokeAlign::Inside, StrokeAlign::Outside] {
+        let area = stroke(&square_and_line((-20.0, 50.0), (120.0, 50.0)), align);
+        for x in [-10.0, 50.0, 110.0] {
+            assert!(painted(&area, x, 51.4), "{align:?}: the line is missing at {x}");
+            assert!(!painted(&area, x, 53.2), "{align:?}: the line is thicker than its weight at {x}");
+        }
+    }
+}
+
+#[test]
+fn a_line_close_to_the_outline_keeps_its_whole_stroke() {
+    // One unit inside the top edge, at a weight of 4: a unit of the stroke lies outside the square.
+    let area = stroke(&square_and_line((20.0, 1.0), (80.0, 1.0)), StrokeAlign::Inside);
+    assert!(painted(&area, 50.0, -0.5));
+    assert!(!painted(&area, 50.0, -1.5) && !painted(&area, 10.0, -0.5));
+}
+
+#[test]
+fn a_loop_the_fill_rule_does_not_cut_out_is_a_line_in_the_fill() {
+    // Two squares that turn the same way, one in the other: the non-zero rule fills both, so the
+    // inner one bounds nothing. And a tail, so not every segment is in a loop once.
+    let at = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0), (30.0, 30.0), (70.0, 30.0), (70.0, 70.0), (30.0, 70.0), (160.0, -60.0)];
+    let vertices: Vec<Vertex> = at.iter().map(|(x, y)| Vertex::new(*x, *y)).collect();
+    let mut segments: Vec<Segment> =
+        [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4)].iter().map(|(a, b)| Segment::line(*a, *b)).collect();
+    for tail in [false, true] {
+        if tail {
+            segments.push(Segment::line(1, 8));
+        }
+        let net = VectorNetwork {
+            vertices: vertices.clone(),
+            segments: segments.clone(),
+            regions: vec![Region { loops: vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]], ..Default::default() }],
+        };
+        assert_ne!(net.fill_path().winding(Point::new(50.0, 50.0)), 0, "the inner square is filled");
+        for align in [StrokeAlign::Inside, StrokeAlign::Outside] {
+            let area = stroke(&net, align);
+            // The inner square's top edge, at y = 30.
+            assert!(painted(&area, 50.0, 28.6) && painted(&area, 50.0, 31.4), "{align:?}, tail {tail}: the inner line is missing");
+            assert!(!painted(&area, 50.0, 26.8) && !painted(&area, 50.0, 33.2), "{align:?}, tail {tail}: the inner line is too thick");
+            // The outer square keeps its side.
+            assert_eq!((painted(&area, 30.0, 2.0), painted(&area, 30.0, -2.0)), (align == StrokeAlign::Inside, align == StrokeAlign::Outside));
+        }
+    }
+}
+
+/// The square of 100 and more points and lines: `extra` points after the square's four, and
+/// `lines` between points by number.
+fn square_with(extra: &[(f64, f64)], lines: &[(usize, usize)]) -> VectorNetwork {
+    let mut vertices: Vec<Vertex> = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)].iter().map(|(x, y)| Vertex::new(*x, *y)).collect();
+    vertices.extend(extra.iter().map(|(x, y)| Vertex::new(*x, *y)));
+    let mut segments = vec![Segment::line(0, 1), Segment::line(1, 2), Segment::line(2, 3), Segment::line(3, 0)];
+    segments.extend(lines.iter().map(|(a, b)| Segment::line(*a, *b)));
+    VectorNetwork { vertices, segments, regions: vec![Region { loops: vec![vec![0, 1, 2, 3]], ..Default::default() }] }
+}
+
+#[test]
+fn shapes_far_apart_keep_their_aligned_strokes() {
+    // Two squares of 10, two million units apart: what lies beside an edge is looked for a
+    // little way off by the edge's own length, not by the size of the whole network.
+    let far = 2_000_000.0;
+    let at = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (far, 0.0), (far + 10.0, 0.0), (far + 10.0, 10.0), (far, 10.0)];
+    let vertices: Vec<Vertex> = at.iter().map(|(x, y)| Vertex::new(*x, *y)).collect();
+    let segments: Vec<Segment> =
+        [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4)].iter().map(|(a, b)| Segment::line(*a, *b)).collect();
+    let net = VectorNetwork { vertices, segments, regions: vec![Region { loops: vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]], ..Default::default() }] };
+    for align in [StrokeAlign::Inside, StrokeAlign::Outside] {
+        let area = stroke(&net, align);
+        for x in [5.0, far + 5.0] {
+            assert_eq!(
+                (painted(&area, x, 1.0), painted(&area, x, -1.0)),
+                (align == StrokeAlign::Inside, align == StrokeAlign::Outside),
+                "{align:?} at {x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn lines_that_are_not_the_outline_keep_the_join_between_them() {
+    // From the middle out through the right edge and up: the corner at (105, 50) lies outside
+    // the fill, between a line that starts in it and one that doesn't.
+    let net = square_with(&[(50.0, 50.0), (105.0, 50.0), (105.0, -50.0)], &[(4, 5), (5, 6)]);
+    let props = StrokeProps { weight: 4.0, align: StrokeAlign::Inside, join: figcraft_doc::StrokeJoin::Round, ..Default::default() };
+    let area = crate::stroke_outline_of(&net.stroke_path(), &props, true, Some(&net));
+    assert!(painted(&area, 106.0, 51.0), "the round join");
+    assert!(!painted(&area, 107.5, 52.5), "and no more than it");
+}
+
+#[test]
+fn a_line_ending_on_the_outline_leaves_another_lines_stroke_whole() {
+    // A branch from a point on the left edge, and a short line just inside that edge beside it,
+    // a unit of whose stroke lies outside the square.
+    let mut net = square_with(&[(0.0, 50.0), (40.0, 50.0), (1.0, 45.0), (1.0, 55.0)], &[(4, 5), (6, 7)]);
+    // The point (0, 50) is on the outline: the left edge goes through it.
+    net.segments[3] = Segment::line(3, 4);
+    net.segments.push(Segment::line(4, 0));
+    net.regions[0].loops = vec![vec![0, 1, 2, 3, 6]];
+    let with_branch = stroke(&net, StrokeAlign::Inside);
+    assert!(painted(&with_branch, -0.5, 50.0), "the short line's stroke beside the branch's end");
+    assert!(painted(&with_branch, 20.0, 51.4) && !painted(&with_branch, 20.0, 53.2), "the branch");
+}
+
+#[test]
+fn the_rows_give_the_fills_own_winding_numbers() {
+    // A ring and a curved blob beside it, asked at a grid of points.
+    let mut fill = figcraft_geom::kurbo::Circle::new((40.0, 40.0), 35.0).to_path(0.1);
+    fill.extend(figcraft_geom::kurbo::Circle::new((40.0, 40.0), 12.0).to_path(0.1).reverse_subpaths());
+    fill.extend(figcraft_geom::kurbo::Ellipse::new((130.0, 20.0), (30.0, 55.0), 0.4).to_path(0.1));
+    let rows = crate::loose::Rows::new(&fill, 3000).unwrap();
+    for i in 0..60 {
+        for j in 0..50 {
+            let p = Point::new(-10.0 + f64::from(i) * 3.37, -45.0 + f64::from(j) * 2.91);
+            assert_eq!(rows.winding(p), fill.winding(p), "at {p:?}");
+        }
+    }
+}
+
+/// Rectangles `at` (x, y, width, height), all turning the same way, as one region's loops.
+fn rectangles(at: &[(f64, f64, f64, f64)]) -> VectorNetwork {
+    let (mut vertices, mut segments, mut loops) = (Vec::new(), Vec::new(), Vec::new());
+    for (x, y, w, h) in at {
+        let (v, s) = (vertices.len(), segments.len());
+        vertices.extend([(*x, *y), (x + w, *y), (x + w, y + h), (*x, y + h)].iter().map(|(x, y)| Vertex::new(*x, *y)));
+        segments.extend([(0, 1), (1, 2), (2, 3), (3, 0)].iter().map(|(a, b)| Segment::line(v + a, v + b)));
+        loops.push(vec![s, s + 1, s + 2, s + 3]);
+    }
+    VectorNetwork { vertices, segments, regions: vec![Region { loops, ..Default::default() }] }
+}
+
+#[test]
+fn thin_and_long_shapes_keep_their_aligned_strokes() {
+    // Long and far across with another above it, and thin beside a far one: neither the
+    // network's size, nor an edge's length, nor how far from the origin it lies says how thick
+    // the shape beside the edge is. (x, the rectangle's thickness, the weight.)
+    let long = rectangles(&[(0.0, 0.0, 2_000_000.0, 10.0), (0.0, 100.0, 2_000_000.0, 10.0)]);
+    let flat = rectangles(&[(0.0, 0.0, 2_000_000.0, 0.1), (0.0, 100.0, 2_000_000.0, 0.1)]);
+    let thin = rectangles(&[(0.0, 0.0, 10.0, 0.004), (2_000_000.0, 0.0, 10.0, 0.004)]);
+    for (net, weight, x) in [(&long, 4.0, 1_000_000.0), (&flat, 0.04, 1_000_000.0), (&thin, 0.002, 5.0), (&thin, 0.002, 2_000_005.0)] {
+        for align in [StrokeAlign::Inside, StrokeAlign::Outside] {
+            let props = StrokeProps { weight, align, ..Default::default() };
+            let area = crate::stroke_outline_of(&net.stroke_path(), &props, true, Some(net));
+            let (within, beyond) = (painted(&area, x, weight / 4.0), painted(&area, x, -weight / 4.0));
+            assert_eq!((within, beyond), (align == StrokeAlign::Inside, align == StrokeAlign::Outside), "{align:?}, weight {weight} at {x}");
+        }
+    }
+}
+
+#[test]
+fn shapes_level_with_one_another_by_the_thousand_are_placed_by_their_loops() {
+    // Every point would look at every side of every square: too many looks, and no rows.
+    let squares: Vec<(f64, f64, f64, f64)> = (0..4000).map(|i| (f64::from(i) * 20.0, 0.0, 10.0, 10.0)).collect();
+    let net = rectangles(&squares);
+    assert!(crate::loose::Rows::new(&net.fill_path(), net.segments.len() * 2).is_none());
+    // All of them outline by their loops: the plain clip aligns them.
+    let props = StrokeProps { weight: 4.0, align: StrokeAlign::Inside, ..Default::default() };
+    assert!(crate::loose::outline(&net, &props, StrokeAlign::Inside).is_none());
+    // A few hundred get their rows, each square's sides in its own.
+    let grid: Vec<(f64, f64, f64, f64)> = (0..400).map(|i| (f64::from(i % 20) * 20.0, f64::from(i / 20) * 20.0, 10.0, 10.0)).collect();
+    let net = rectangles(&grid);
+    assert!(crate::loose::Rows::new(&net.fill_path(), net.segments.len() * 2).is_some());
+}
+
+#[test]
+fn a_wide_line_ending_on_the_outline_does_not_show_past_it() {
+    // A branch from a point on the left edge, ten times its weight wide with square ends: its
+    // end reaches 20 units past the edge.
+    let mut net = square_with(&[(0.0, 50.0), (40.0, 50.0)], &[(4, 5)]);
+    net.segments[3] = Segment::line(3, 4);
+    net.segments.push(Segment::line(4, 0));
+    net.regions[0].loops = vec![vec![0, 1, 2, 3, 5]];
+    let wide = figcraft_doc::WidthProfile { points: [0.0, 1.0].iter().map(|t| figcraft_doc::WidthPoint { t: *t, scale: 10.0, bias: 0.0 }).collect() };
+    let props = StrokeProps {
+        weight: 4.0,
+        align: StrokeAlign::Inside,
+        cap_start: figcraft_doc::StrokeCap::Square,
+        cap_end: figcraft_doc::StrokeCap::Square,
+        width_profile: Some(wide),
+        ..Default::default()
+    };
+    let area = crate::stroke_outline_of(&net.stroke_path(), &props, true, Some(&net));
+    assert!(!painted(&area, -10.0, 50.0), "past the outline");
+    assert!(painted(&area, 20.0, 60.0), "the branch, 40 wide");
+}

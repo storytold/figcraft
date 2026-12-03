@@ -16,7 +16,7 @@ fn ex(s: &mut Session, cmd: &str, p: Value) -> Value {
 
 fn net(s: &Session, id: NodeId) -> VectorNetwork {
     match &s.doc().unwrap().node(id).unwrap().kind {
-        NodeKind::Vector { network } => network.clone(),
+        NodeKind::Vector { network } => (**network).clone(),
         other => panic!("not a vector: {other:?}"),
     }
 }
@@ -46,7 +46,7 @@ fn vector_layer(s: &mut Session, network: VectorNetwork) -> NodeId {
     {
         let doc = s.doc_mut().unwrap();
         match &mut doc.get_mut(id).unwrap().kind {
-            NodeKind::Vector { network: net } => *net = network,
+            NodeKind::Vector { network: net } => *net = network.into(),
             other => panic!("not a vector: {other:?}"),
         }
     }
@@ -88,8 +88,8 @@ fn two_squares() -> VectorNetwork {
             Segment::line(3, 4),
         ],
         regions: vec![
-            Region { loops: vec![vec![0, 1, 2, 3]], winding: WindingRule::NonZero },
-            Region { loops: vec![vec![4, 5, 6, 1]], winding: WindingRule::NonZero },
+            Region { loops: vec![vec![0, 1, 2, 3]], winding: WindingRule::NonZero, ..Default::default() },
+            Region { loops: vec![vec![4, 5, 6, 1]], winding: WindingRule::NonZero, ..Default::default() },
         ],
     }
 }
@@ -114,8 +114,8 @@ fn two_lenses() -> VectorNetwork {
             Segment { a: 0, b: 1, ta: (0.0, 50.0), tb: (0.0, 50.0) },
         ],
         regions: vec![
-            Region { loops: vec![vec![0, 1]], winding: WindingRule::NonZero },
-            Region { loops: vec![vec![2, 0]], winding: WindingRule::NonZero },
+            Region { loops: vec![vec![0, 1]], winding: WindingRule::NonZero, ..Default::default() },
+            Region { loops: vec![vec![2, 0]], winding: WindingRule::NonZero, ..Default::default() },
         ],
     }
 }
@@ -131,7 +131,10 @@ fn one_shared_segment() -> VectorNetwork {
     VectorNetwork {
         vertices: vec![Vertex::new(0.0, 0.0), Vertex::new(100.0, 0.0)],
         segments: vec![Segment { a: 0, b: 1, ta: (0.0, -60.0), tb: (0.0, -60.0) }],
-        regions: vec![Region { loops: vec![vec![0]], winding: WindingRule::NonZero }, Region { loops: vec![vec![0]], winding: WindingRule::NonZero }],
+        regions: vec![
+            Region { loops: vec![vec![0]], winding: WindingRule::NonZero, ..Default::default() },
+            Region { loops: vec![vec![0]], winding: WindingRule::NonZero, ..Default::default() },
+        ],
     }
 }
 
@@ -180,7 +183,7 @@ fn the_rule_switches_every_area_or_only_the_one_asked_for() {
     {
         let doc = s.doc_mut().unwrap();
         match &mut doc.get_mut(id).unwrap().kind {
-            NodeKind::Vector { network } => *network = two,
+            NodeKind::Vector { network } => *network = two.into(),
             other => panic!("not a vector: {other:?}"),
         }
     }

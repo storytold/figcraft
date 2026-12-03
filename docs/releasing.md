@@ -7,9 +7,7 @@ Nobody sees a draft until a maintainer publishes it.
 
 This is FigCraft's copy of the shared [release playbook](release-playbook.md) (PhotoCraft is the
 reference implementation). User-facing names say **FigCraft**. Files, binaries and ids stay
-lowercase (`figcraft-<version>-<platform>-<arch>.<ext>`, `ai.storyteller.figcraft`). The
-operational runbook (secrets, the `release` ruleset, runner group, promoting the draft) is
-craftrules `release/cut-a-release.md`.
+lowercase (`figcraft-<version>-<platform>-<arch>.<ext>`, `ai.storyteller.figcraft`).
 
 ## FigCraft's names
 
@@ -19,7 +17,7 @@ craftrules `release/cut-a-release.md`.
 | Packages / binaries | `figcraft` (app), `figcraft-cli` (headless CLI), `figcraft-web` (browser) |
 | Bundle / app id | `ai.storyteller.figcraft` (CLI signing identifier `ai.storyteller.figcraft-cli`) |
 | Native document | `.figcraft`, MIME `application/x-figcraft`, UTI `ai.storyteller.figcraft.document` |
-| Also opens | `.svg`, `.png`, `.jpg`/`.jpeg` ("Open with", never the default app) |
+| Also opens | `.svg`, `.png`, `.jpg`/`.jpeg`, `.sketch`, `.fig`, `.jam` ("Open with", never the default app; `.fig` and `.jam` are claimed by extension, as "Design File" / `application/x-fig-design` and `application/x-jam-board`) |
 | WiX UpgradeCode | `7F8B9827-D065-41B7-A514-2A454B21F484` (fixed forever; never reuse it in another app) |
 | Linux categories | `Graphics;2DGraphics;VectorGraphics;X-Design;` (`Design` isn't a registered freedesktop category, so `desktop-file-validate` rejects it) |
 
@@ -123,8 +121,11 @@ a missing required face, style or asset fails the required web build. Excluded A
 are skipped before resolving their asset paths.
 Native builds retain the permitted Latin presentation faces. Source Sans 3 and Source Serif 4
 are filtered on every target under FigCraft's asset policy. The web build keeps its smaller
-allowlist: Inter, Noto Sans Georgian and Archivo SemiBold when supplied. Packages carry each
-embedded font's licence as `OFL-<family>.txt`
+allowlist: Inter, Noto Sans Georgian and Archivo SemiBold when supplied. A distribution whose
+users write another script adds the manifest families it needs, comma-separated, with
+`FIGCRAFT_WEB_FONTS` (`FIGCRAFT_WEB_FONTS="Noto Sans Thai" trunk build --release`); a named family
+the build doesn't embed gets a warning, and each one adds its size to the wasm, which must stay
+under the size gate in `packaging/web/package.sh`. Packages carry each embedded font's licence as `OFL-<family>.txt`
 (`copy_font_licences` in `packaging/env.sh`; `Contents/Resources/Licenses` in the macOS app).
 
 ### macOS
@@ -135,10 +136,19 @@ embedded font's licence as `OFL-<family>.txt`
 `Info.plist.in`). The `.icns` is generated at packaging time with `iconutil` from the committed
 `assets/app-icon/figcraft-<size>.png` (made by `cargo xtask icon`); it is never committed.
 Signing goes inside-out with the hardened runtime and a timestamp (empty entitlements), then the
-app is notarized and stapled, put on a DMG with an `Applications` link (`hdiutil makehybrid` +
-`convert`), and the DMG is signed, notarized and stapled. The CLI is signed with the same
-identity and notarized as a zip. `packaging/macos/verify.sh` checks the artifacts as shipped
-(strict with secrets, warnings without).
+app is notarized and stapled, put on a DMG with an `Applications` link (`hdiutil create -fs HFS+`,
+with retries for transient device contention), and the DMG is signed, notarized and stapled.
+The CLI is signed with the same identity and notarized as a zip. `packaging/macos/verify.sh` checks the artifacts as shipped
+(signature integrity is always required; Developer ID and notarization checks require secrets).
+Both scripts mount the finished DMG read-only, verify `FigCraft.app` with `codesign --verify
+--deep --strict`, copy it out with `ditto`, and repeat the check. Notarized builds also validate
+the app's stapled ticket and Gatekeeper acceptance in both locations. The image is detached on
+success or failure; neither check repairs metadata. `makehybrid -hfs` is avoided because it adds
+FinderInfo to resources after signing (#387). `bash packaging/macos/dmg-test.sh` exercises this
+round trip with an ad-hoc signed fixture, rejects FinderInfo in either the image or installation
+copy, a missing app and a top-level app symlink, and checks mount cleanup. The release workflow runs it once
+in a separate `macOS DMG integrity` job, without signing secrets, before the shared release job.
+Local packaging runs only the real artifact checks, without repeating the fixture test.
 
 Locally (no certificates: ad-hoc signature, no notarization):
 
@@ -147,6 +157,15 @@ packaging/macos/package.sh --arch aarch64     # quick, host-only; omit --arch fo
 packaging/macos/verify.sh --arch aarch64
 hdiutil attach -nobrowse -readonly dist/release/figcraft-*-macos-aarch64.dmg   # inspect, then detach
 ```
+
+Homebrew users install with `brew install --cask figcraft`. The cask lives in the official
+[Homebrew/homebrew-cask](https://github.com/Homebrew/homebrew-cask/blob/HEAD/Casks/f/figcraft.rb)
+repository, not here: it installs the universal DMG on macOS and the AppImage on Linux, and
+Homebrew's autobump opens a `figcraft <version>` pull request there when a stable release is
+published, so a release needs no extra step. The cask builds its URLs from the asset names
+(`figcraft-<version>-macos-universal.dmg`, `figcraft-<version>-linux-<arch>.AppImage`) and finds
+new versions from the `v<version>` tags, so renaming those breaks it; fix the cask upstream in
+the same release.
 
 ### Windows
 
@@ -195,9 +214,13 @@ tar -xzf figcraft-<v>-freebsd-x86_64.tar.gz --strip-components 1 -C /usr/local
 ### Web
 
 `packaging/web/package.sh` runs `trunk build --release` in `apps/figcraft-web` (`Trunk.toml`:
-`public_url = "./"`, output `dist/web`), fails if a `.wasm` exceeds 24 MiB, and zips the site
+`public_url = "./"`, output `dist/web`) with `-Zlocation-detail=none` (no file:line in panic
+messages; `RUSTC_BOOTSTRAP=1` for that build only), fails if a `.wasm` exceeds 25 MiB, and zips the site
 with sample `_headers`/`.htaccess` and the hosting guide. The app uses WebGPU with a WebGL2
 fallback; `?webgl` forces WebGL2. 0.1.0: wasm 17.7 MiB raw, 6.7 MiB gzip, 4.4 MiB Brotli.
+`apps/figcraft-web/.cargo/config.toml` builds it with wasm SIMD (`+simd128`), which keeps the
+glyph rasterizer's scalar fallback out of the module. A plain `trunk build --release` lacks the
+location flag and is over the gate: use it for local testing, and `package.sh` for any site you deploy.
 
 The wasm is built with the size-optimised `web-release` Cargo profile (`opt-level = "s"`, fat
 LTO, one codegen unit; `data-cargo-profile` in `apps/figcraft-web/index.html`) and then
@@ -214,14 +237,15 @@ never repo or org secrets. Names (identical in every app): `APPLE_CERTIFICATE`,
 `WINDOWS_CERTIFICATE`, `WINDOWS_CERTIFICATE_PASSWORD`, `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`,
 `AZURE_CLIENT_SECRET`, `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_CERT_PROFILE`.
 Each is optional: a missing one gives an unsigned artifact and a `::warning::`. An org admin
-provisions the environment, ruleset and secrets with craftrules `release/signing-setup.md`, and
+provisions the environment, ruleset and secrets, and
 adds the repo to the org's Default runner group so `macos-15-xlarge` can pick up the job.
 
 ## Checks
 
-- `.github/workflows/ci.yml` (PRs and `main`, Linux only): fmt, clippy `-D warnings`, tests,
-  layering, asset attribution, wasm32 check. No macOS in CI (playbook).
-- `.github/workflows/packaging-lint.yml` (changes to `packaging/` or workflows): actionlint,
-  shellcheck, the AppRun test, a PowerShell parse, the MSI icon check, the FreeBSD dry run, a
-  grep for other products' names, xmllint, `desktop-file-validate`, `appstreamcli validate` and
-  the Flatpak manifest agreement check.
+- `.github/workflows/ci.yml` (started by hand: `gh workflow run ci.yml --ref <branch>`; Linux
+  only): fmt, clippy `-D warnings`, tests, layering, asset attribution, wasm32 check. No macOS in
+  CI (playbook).
+- `.github/workflows/packaging-lint.yml` (started by hand for changes to `packaging/` or
+  workflows): actionlint, shellcheck, the AppRun test, a PowerShell parse, the MSI icon check,
+  the FreeBSD dry run, a grep for other products' names, xmllint, `desktop-file-validate`,
+  `appstreamcli validate` and the Flatpak manifest agreement check.

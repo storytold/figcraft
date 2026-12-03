@@ -9,7 +9,9 @@
 
 use super::*;
 use crate::breaks::{break_between, grapheme_starts};
-use figcraft_doc::{LeadingTrim, LetterSpacing, LineHeight, TextAlignH, TextAutoResize, TextData, TextDecoration};
+use figcraft_doc::{
+    LeadingTrim, LetterSpacing, LineHeight, ListStyle, ParaList, TextAlignH, TextAutoResize, TextData, TextDecoration, WordBreak, WrapStyle,
+};
 
 /// The default face once system fonts are indexed (a Latin face where the system has one, so CJK
 /// and emoji come from fallback faces), or None (skip) on a machine without fonts.
@@ -98,6 +100,36 @@ fn letter_spacing_percent_and_pixels() {
         let w = layout(&t, None, None).width;
         assert!((w - plain - extra).abs() < 1e-3, "{why}: {w} vs {plain} + {extra}");
     }
+}
+
+/// "Use Backspace or Delete at the beginning of a list item to delete the counter, but keep the
+/// same level of indentation" (Create bulleted and numbered lists): a plain paragraph at a list
+/// level starts where that level's item text starts, even once no list is left; a plain
+/// paragraph at level 0 starts at the box as always.
+#[test]
+fn a_plain_paragraph_at_a_list_level_starts_where_the_items_text_does() {
+    if face().is_none() {
+        return;
+    }
+    let level = |list: ListStyle, indent: u8| ParaList { list, indent, start_offset: 0, ..ParaList::default() };
+    let mut t = text("a\nb\nc", TextAutoResize::WidthAndHeight);
+    t.paragraphs = vec![level(ListStyle::Bulleted, 1), level(ListStyle::None, 1), level(ListStyle::None, 0)];
+    let l = layout(&t, None, None);
+    // Where a line's text starts: its first character's glyph (the indent is in the glyphs); a
+    // list marker shares that character and sits in the gutter to its left, so the text is the
+    // rightmost of them.
+    let text_x = |l: &TextLayout, li: usize| {
+        l.glyphs.iter().filter(|g| g.char_start == l.lines[li].char_start).map(|g| g.x).fold(f64::NAN, |a, b| if a.is_nan() { b } else { a.max(b) })
+    };
+    let (x0, x1, x2) = (text_x(&l, 0), text_x(&l, 1), text_x(&l, 2));
+    assert!((x1 - x0).abs() < EPS, "the plain paragraph keeps the item's text start: {x1} vs {x0}");
+    assert!(x0 > 20.0, "a nested item's text starts two gutters in: {x0}");
+    assert!(x2.abs() < EPS, "a level-0 plain paragraph starts at the box: {x2}");
+    // No list left at all: the level still indents, by the same gutters.
+    let mut alone = text("b", TextAutoResize::WidthAndHeight);
+    alone.paragraphs = vec![level(ListStyle::None, 1)];
+    let a = layout(&alone, None, None);
+    assert!((text_x(&a, 0) - x1).abs() < EPS, "{} vs {x1}", text_x(&a, 0));
 }
 
 #[test]
@@ -335,6 +367,91 @@ fn thai_comes_from_a_thai_font_when_one_is_installed() {
 }
 
 #[test]
+fn thai_emergency_break_can_back_up_to_the_first_letter() {
+    // #1219: in "กเม" the overflow lands between the leading vowel and its consonant; the only
+    // safe break is right after the first letter, so the vowel moves down with "ม".
+    let s = "กเม";
+    let thai = ["Noto Sans Thai", "Noto Sans Thai UI", "Leelawadee UI", "Thonburi", "Tahoma"];
+    if face().is_none() || !thai.iter().any(|t| find_face(t, "Regular").is_some_and(|t| s.chars().all(|c| t.has_char(c)))) {
+        return;
+    }
+    let mut t = text(s, TextAutoResize::Height);
+    t.style.font_size = 16.0;
+    let two = layout(&t, None, None).caret(2).0;
+    let lines = layout(&t, Some(two + 0.5), None).lines;
+    assert_eq!(lines.get(1).map(|l| l.char_start), Some(1), "the leading vowel stays with its consonant");
+}
+
+#[test]
+fn thai_emergency_breaks_keep_marks_and_leading_vowels_with_their_letter() {
+    // #1219: Thai writes no spaces between words, so a paragraph is one run with no break
+    // opportunity and wraps where it overflows. Even that emergency break must not start a line
+    // with a mark (it belongs to the letter before it) or end one with a leading vowel (it is
+    // written before the consonant it is read with). Skips without a Thai face.
+    let s = "ระบบช่วยให้ทีมพัฒนาซอฟต์แวร์จัดทำเอกสารที่มีโครงสร้างได้ในที่เดียว";
+    let chars: Vec<char> = s.chars().collect();
+    let thai = ["Noto Sans Thai", "Noto Sans Thai UI", "Leelawadee UI", "Thonburi", "Tahoma"];
+    if face().is_none() {
+        return;
+    }
+    if !thai.iter().any(|t| find_face(t, "Regular").is_some_and(|t| chars.iter().all(|c| t.has_char(*c)))) {
+        return;
+    }
+    let mut t = text(s, TextAutoResize::Height);
+    t.style.font_size = 16.0;
+    let total = layout(&t, None, None).caret(chars.len()).0;
+    let is_mark = |c: char| matches!(c, '\u{0E31}' | '\u{0E34}'..='\u{0E3A}' | '\u{0E47}'..='\u{0E4E}');
+    let is_leading_vowel = |c: char| ('\u{0E40}'..='\u{0E44}').contains(&c);
+    let mut breaks = 0;
+    for k in 1..40 {
+        let width = total * f64::from(k) / 40.0;
+        for line in layout(&t, Some(width), None).lines.iter().skip(1) {
+            let (Some(start), Some(&first)) = (line.char_start.checked_sub(1), chars.get(line.char_start)) else { continue };
+            let Some(&before) = chars.get(start) else { continue };
+            assert!(!is_mark(first), "at {width:.1} px a line starts with U+{:04X}: {s}", first as u32);
+            assert!(!is_leading_vowel(before), "at {width:.1} px a line ends with {before:?} before {first:?}: {s}");
+            breaks += 1;
+        }
+    }
+    assert!(breaks > 0, "the sentence wraps at least once across these widths");
+}
+
+/// Wrapped Thai lines start words at every width that fits the widest word (#1219).
+#[test]
+fn thai_lines_break_between_words() {
+    // #1219: Thai writes no spaces, so lines break where a word starts (ICU4X's word data), never
+    // inside a word that fits on a line: at every width from the widest word's to the sentence's,
+    // each wrapped line starts a word. Font-free: without a Thai face, missing glyphs measure too.
+    let words = ["ระบบ", "ช่วย", "ให้", "ทีม", "พัฒนา", "ซอฟต์แวร์", "จัด", "ทำ", "เอกสาร", "ที่", "มี", "โครงสร้าง", "ได้", "ใน", "ที่", "เดียว"];
+    if face().is_none() {
+        return;
+    }
+    let starts: Vec<usize> = words
+        .iter()
+        .scan(0, |at, w| {
+            let start = *at;
+            *at += w.chars().count();
+            Some(start)
+        })
+        .collect();
+    let s = words.concat();
+    let width = |s: &str| layout(&text(s, TextAutoResize::WidthAndHeight), None, None).caret(s.chars().count()).0;
+    let widest = words.iter().map(|w| width(w)).fold(0.0, f64::max) + 1.0;
+    let total = width(&s);
+    let t = text(&s, TextAutoResize::Height);
+    let mut wraps = 0;
+    for k in 0..20 {
+        let box_width = widest + (total - widest) * f64::from(k) / 20.0;
+        let l = layout(&t, Some(box_width), None);
+        for line in l.lines.iter().skip(1) {
+            assert!(starts.contains(&line.char_start), "at {box_width:.1} px a line starts inside a word: {:?}", line_texts(&t, &l));
+            wraps += 1;
+        }
+    }
+    assert!(wraps >= 20, "the sentence wraps at every width below its own");
+}
+
+#[test]
 fn symbols_come_from_a_symbol_font_when_one_is_installed() {
     // ⌖ (U+2316) and ⤒ (U+2912) are in no Latin text face. With a symbol font that has them (Apple
     // Symbols on macOS, Segoe UI Symbol on Windows, Noto Sans Symbols 2 and Noto Sans Math on
@@ -423,6 +540,144 @@ fn cjk_lines_wrap_between_ideographs_with_kinsoku() {
         let got = line_texts(&t, &l);
         assert_eq!(got[0], first, "{why}");
         assert!(got[1].starts_with(second), "{why}: {got:?}");
+    }
+}
+
+#[test]
+fn spaced_scripts_keep_their_words_whole_without_keep_all() {
+    // Only Korean needed keep-all: every other script that writes words with spaces already
+    // never breaks inside them (its letters are not ideographs), and the scripts without spaces
+    // break per the rules above (#1233's audit).
+    let cases = [('к', 'о', "Cyrillic"), ('λ', 'ό', "Greek"), ('س', 'ل', "Arabic"), ('क', 'ि', "Devanagari with its vowel mark")];
+    for (a, b, why) in cases {
+        assert!(!break_between(a, b), "{why}: no break inside a word");
+    }
+    // U+FF56 ｖ is a FULLWIDTH Latin letter (the halfwidth block holds only kana): UAX #14
+    // classes the fullwidth forms as ideographs, so they break between them, as browsers do.
+    assert!(break_between('\u{FF56}', '\u{FF57}'), "fullwidth letters are ideographs");
+}
+
+#[test]
+fn keep_all_holds_whole_korean_words() {
+    // With keep-all, a Korean word holds together (#1233): its Hangul syllables and every Hanja
+    // inside it (all of 漢字 in 한漢字, not only the pair beside the Hangul). Spaces, punctuation
+    // and runs of other scripts keep their breaks. One digit per char: 1 = held to the one before.
+    let cases = [
+        ("제출하세요", "01111", "no break between Hangul syllables"),
+        ("한漢字", "011", "nor anywhere in the Hanja of a Korean word"),
+        ("漢字제출", "0111", "from the Hanja side too"),
+        ("한국 사람", "01001", "a word starts after a space"),
+        ("한.국", "000", "and after a period"),
+        ("한국 漢字 あれ", "01000000", "Chinese and Japanese runs keep their breaks"),
+        ("한국あれ", "0100", "kana keeps its breaks even right beside Hangul"),
+        ("ｱ한", "00", "half-width katakana too"),
+        ("a한국", "001", "a Latin word ends before Hangul (the normal rule)"),
+        ("漢\u{1100}\u{1161}", "011", "Hangul written as jamo joins the Hanja beside it"),
+    ];
+    for (s, want, why) in cases {
+        let chars: Vec<char> = s.chars().collect();
+        let got: String = crate::breaks::keep_all_holds(&chars).iter().map(|h| if *h { '1' } else { '0' }).collect();
+        assert_eq!(got, want, "{s}: {why}");
+    }
+    assert!(crate::breaks::keep_all_holds(&['漢', '字']).is_empty(), "no Hangul, nothing held");
+    // CSS keep-all holds every ideograph run, so it matches only text whose runs are Korean words.
+    for (s, want) in
+        [("제출 하세요", true), ("漢字제출 하세요", true), ("Hi 한국", true), ("한국 漢字", false), ("한국 あれ", false), ("한국あれ", false)]
+    {
+        assert_eq!(crate::keep_all_matches_css(s), want, "{s}");
+    }
+}
+
+#[test]
+fn keep_all_moves_a_whole_hanja_korean_word_to_the_next_line() {
+    if face().is_none() {
+        return;
+    }
+    // 한漢字 fits a line of its own but not after 가: it goes down whole, not split inside 漢字.
+    let mut t = text("가 한漢字", TextAutoResize::Height);
+    t.word_break = WordBreak::KeepAll;
+    let natural = layout(&t, None, None);
+    let (fits, next) = (natural.caret(4).0, natural.caret(5).0);
+    let word = next - natural.caret(2).0;
+    let w = fits + (next - fits) / 4.0;
+    assert!(w > word, "the word fits a line of its own");
+    let l = layout(&t, Some(w), None);
+    assert_eq!(line_texts(&t, &l), ["가 ", "한漢字"]);
+}
+
+#[test]
+fn keep_all_justifies_between_korean_words_not_inside_them() {
+    if face().is_none() {
+        return;
+    }
+    // Justified, the room goes into the space between the words, none between a word's letters.
+    let s = "한국 사람들 텍스트입니다";
+    let lay_out = |align| {
+        let mut t = text(s, TextAutoResize::Height);
+        t.word_break = WordBreak::KeepAll;
+        t.align_h = align;
+        t
+    };
+    let natural = layout(&lay_out(TextAlignH::Left), None, None);
+    let (fits, next) = (natural.caret(7).0, natural.caret(8).0);
+    let w = fits + (next - fits) / 4.0;
+    let left = layout(&lay_out(TextAlignH::Left), Some(w), None);
+    let just = layout(&lay_out(TextAlignH::Justified), Some(w), None);
+    assert_eq!(just.lines[0].char_end, 7, "{:?}", just.lines);
+    let x = |l: &TextLayout, c: usize| l.glyphs.iter().find(|g| g.char_start == c).map(|g| g.x).unwrap();
+    for (a, b) in [(0, 1), (3, 4), (4, 5)] {
+        assert!(((x(&just, b) - x(&just, a)) - (x(&left, b) - x(&left, a))).abs() < 1e-6, "chars {a} and {b} stay together");
+    }
+    assert!(x(&just, 3) - x(&left, 3) > 1.0, "the second word moves right: the room is in the space");
+}
+
+#[test]
+fn keep_all_wraps_korean_word_by_word() {
+    if face().is_none() {
+        return;
+    }
+    // The width fits "한국어 텍" but not the next syllable: keep-all ends the line at the space.
+    let mut t = text("한국어 텍스트입니다", TextAutoResize::Height);
+    t.word_break = WordBreak::KeepAll;
+    let natural = layout(&t, None, None);
+    let (fits, next) = (natural.caret(5).0, natural.caret(6).0);
+    assert!(next > fits, "chars need advances");
+    let l = layout(&t, Some(fits + (next - fits) / 4.0), None);
+    let got = line_texts(&t, &l);
+    assert_eq!(got[0], "한국어 ", "the line ends at the space, not inside 텍스트");
+    assert!(got[1].starts_with("텍스트"), "the word starts the next line whole: {got:?}");
+}
+
+#[test]
+fn keep_all_still_breaks_a_word_wider_than_the_box() {
+    if face().is_none() {
+        return;
+    }
+    // One word with no space to break at: the emergency break inside it, as for a long Latin word.
+    let mut t = text("제출하세요감사합니다", TextAutoResize::Height);
+    t.word_break = WordBreak::KeepAll;
+    let natural = layout(&t, None, None);
+    let (fits, next) = (natural.caret(4).0, natural.caret(5).0);
+    let l = layout(&t, Some(fits + (next - fits) / 4.0), None);
+    let got = line_texts(&t, &l);
+    assert_eq!(got[0].chars().count(), 4, "an unbreakable word still breaks at the box: {got:?}");
+}
+
+#[test]
+fn keep_all_balance_and_pretty_keep_korean_words_whole() {
+    if face().is_none() {
+        return;
+    }
+    // Balance narrows only while no line ends inside a word; a narrower box would give
+    // "가나다 / 라 마" (two lines still), which breaks 가나다라 mid-word.
+    for style in [WrapStyle::Balance, WrapStyle::Pretty] {
+        let mut t = text("가나다라 마", TextAutoResize::Height);
+        t.word_break = WordBreak::KeepAll;
+        t.set_wrap_style(style);
+        let natural = layout(&t, None, None);
+        let (fits, next) = (natural.caret(5).0, natural.caret(6).0);
+        let l = layout(&t, Some(fits + (next - fits) / 4.0), None);
+        assert_eq!(line_texts(&t, &l), ["가나다라 ", "마"], "{style:?}");
     }
 }
 
