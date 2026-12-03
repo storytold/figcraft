@@ -64,3 +64,15 @@ fn the_variable_picker_says_a_library_isnt_connected() {
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].starts_with("Kit isn't connected"), "{}", said[0]);
 }
+
+#[test]
+fn many_unconnected_libraries_leave_room_for_the_list() {
+    let missing: Vec<(String, String)> = (0..20).map(|i| (format!("Kit {i}"), "The file now holds another library".to_string())).collect();
+    let (mut one, mut all) = (0.0, 0.0);
+    let mut out = egui::Context::default().run_ui(RawInput::default(), |ui| {
+        one = ui.scope(|ui| crate::variable_ui::unconnected_rows(ui, &missing[..1], 224.0)).response.rect.height();
+        all = ui.scope(|ui| crate::variable_ui::unconnected_rows(ui, &missing, 224.0)).response.rect.height();
+    });
+    out.textures_delta.clear();
+    assert!(one > 0.0 && all < one * 5.0, "twenty warnings take {all} pt, one {one} pt");
+}

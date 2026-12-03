@@ -99,14 +99,20 @@ pub fn unconnected_libraries(app: &FigApp, doc: &Document) -> Vec<(String, Strin
 /// A warning per library in `missing` (from [`unconnected_libraries`]), `width` wide: a picker
 /// says why a library's styles and variables aren't in it instead of leaving them out silently.
 pub fn unconnected_rows(ui: &mut Ui, missing: &[(String, String)], width: f32) {
-    let t = Tokens::get(ui.ctx());
-    for (name, why) in missing {
-        let text = trf("{library} isn't connected, so its styles and variables aren't listed: {reason}", &[("library", name), ("reason", why)]);
-        let galley = ui.painter().layout(text.clone(), regular(10.0), t.danger, width - 8.0);
-        let (r, resp) = ui.allocate_exact_size(vec2(width, galley.size().y + 8.0), Sense::hover());
-        ui.painter().galley(pos2(r.min.x + 4.0, r.min.y + 4.0), galley, t.danger);
-        crate::a11y::label(&resp, &text);
+    if missing.is_empty() {
+        return;
     }
+    let t = Tokens::get(ui.ctx());
+    // Bounded, so many libraries or long reasons can't push the picker's list off the window.
+    egui::ScrollArea::vertical().id_salt("unconnected_libraries").max_height(80.0).show(ui, |ui| {
+        for (name, why) in missing {
+            let text = trf("{library} isn't connected, so its styles and variables aren't listed: {reason}", &[("library", name), ("reason", why)]);
+            let galley = ui.painter().layout(text.clone(), regular(10.0), t.danger, width - 8.0);
+            let (r, resp) = ui.allocate_exact_size(vec2(width, galley.size().y + 8.0), Sense::hover());
+            ui.painter().galley(pos2(r.min.x + 4.0, r.min.y + 4.0), galley, t.danger);
+            crate::a11y::label(&resp, &text);
+        }
+    });
 }
 
 /// A variable group a picker lists: its library (None: this file), its collection and the
