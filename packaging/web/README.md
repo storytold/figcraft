@@ -52,6 +52,16 @@ A site served beside its own `figcraft-server` can name it in `index.html`:
 address without a query). The page then uses it as the server for online sharing, join codes and
 the server's team list (Home ▸ Online), without anyone setting it in Preferences.
 
+Add `<meta name="figcraft-workspace" content="on">` beside it to make the page a workspace on that
+server: it opens on Home ▸ Online instead of a blank file, and every file made or opened in it
+(a new design, a file from the computer, one kept from a stopped page) is published to the server
+once, by itself, as File ▸ Publish to server… does. Pair it with the server's `team_publish = true`
+([A workspace for the team](../../docs/server.md#a-workspace-for-the-team)): each new design is
+then on the team list for everyone at once and every edit is kept there, with no link to keep.
+A file opened from the server is never published again as a copy. If the server refuses (it has no
+`team_publish`), the file stays in the page unsaved and the notifications say why. Host mode and
+`#present=` pages ignore it.
+
 ## Sizes
 
 Measured on the 0.1.0 build (`trunk build --release`; gzip `-9`, Brotli quality 11):

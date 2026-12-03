@@ -215,7 +215,10 @@ keep: **File ▸ Publish to server…** with the server's plain address (`wss://
 no `?key=`) puts the open file there, and from any computer or browser that reaches the server,
 **Home ▸ Online** lists it under **Shared by your team on …**; a click opens it, and every edit is
 kept on the server as it is made. In a browser build whose page names the server
-(`<meta name="figcraft-server">`), the Publish dialog already has its address.
+(`<meta name="figcraft-server">`), the Publish dialog already has its address, and with
+`<meta name="figcraft-workspace" content="on">` beside it there is no Publish step at all: the
+page opens on **Home ▸ Online**, and every file made or opened there goes to the server by itself
+(see [packaging/web/README.md](../packaging/web/README.md#live-sessions)).
 
 - **Who may publish.** Reaching the server is all it takes, so turn it on only for a server just
   your team reaches (a private network, an allowlist or a sign-in in front of it). It is refused
