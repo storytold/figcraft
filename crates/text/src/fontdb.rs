@@ -1552,8 +1552,8 @@ pub fn apple_alias(key: &str) -> Option<&'static str> {
 
 /// Installed families of similar design and width to draw a well-known UI family with when it
 /// isn't installed (`key` lowercase), best first (#1237): the platform UI and code families that
-/// designs use most and other systems lack. Text still names the family it asked for, which stays
-/// reported as missing.
+/// designs use most and other systems lack, and CJK families ([`cjk_stand_ins`]). Text still names
+/// the family it asked for, which stays reported as missing.
 fn stand_ins(key: &str) -> &'static [&'static str] {
     const MONO: &[&str] = &["Cascadia Mono", "Consolas", "SF Mono", "Menlo", "DejaVu Sans Mono", "Liberation Mono", "Courier New"];
     let key = key.trim_start_matches('.');
@@ -1566,7 +1566,55 @@ fn stand_ins(key: &str) -> &'static [&'static str] {
     } else if key.starts_with("euclid") {
         &["DM Sans", "Inter"]
     } else {
-        &[]
+        cjk_stand_ins(key)
+    }
+}
+
+/// Installed sans families of the same language as a missing CJK family (#1223), told by the
+/// region tag its name ends with (Noto Sans SC, Source Han Sans TW) or its own name. Without one,
+/// the default Latin face drew the Latin letters and each ideograph came from the first fallback
+/// font with it, a Japanese design for a Chinese text.
+fn cjk_stand_ins(key: &str) -> &'static [&'static str] {
+    const SC: &[&str] = &[
+        "Noto Sans SC",
+        "Noto Sans CJK SC",
+        "Source Han Sans SC",
+        "Source Han Sans CN",
+        "PingFang SC",
+        "Microsoft YaHei",
+        "Hiragino Sans GB",
+        "Heiti SC",
+    ];
+    const TC: &[&str] =
+        &["Noto Sans TC", "Noto Sans CJK TC", "Source Han Sans TC", "Source Han Sans TW", "PingFang TC", "Microsoft JhengHei", "Heiti TC"];
+    const HK: &[&str] = &[
+        "Noto Sans HK",
+        "Noto Sans CJK HK",
+        "Source Han Sans HK",
+        "PingFang HK",
+        "Noto Sans TC",
+        "Noto Sans CJK TC",
+        "PingFang TC",
+        "Microsoft JhengHei",
+    ];
+    const JP: &[&str] = &[
+        "Noto Sans JP",
+        "Noto Sans CJK JP",
+        "Source Han Sans JP",
+        "Hiragino Sans",
+        "Hiragino Kaku Gothic ProN",
+        "Yu Gothic",
+        "Meiryo",
+        "BIZ UDPGothic",
+    ];
+    const KR: &[&str] = &["Noto Sans KR", "Noto Sans CJK KR", "Source Han Sans KR", "Apple SD Gothic Neo", "Malgun Gothic"];
+    match key.rsplit(' ').next().unwrap_or_default() {
+        "sc" | "cn" | "gb" | "yahei" | "dengxian" | "simhei" | "simsun" => SC,
+        "tc" | "tw" | "jhenghei" | "mingliu" | "pmingliu" => TC,
+        "hk" => HK,
+        "jp" | "meiryo" => JP,
+        "kr" => KR,
+        _ => &[],
     }
 }
 
