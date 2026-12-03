@@ -67,3 +67,10 @@ fn text_alternating_cjk_and_latin_gets_a_face_for_every_char() {
     assert_eq!(picked.len(), text.len());
     assert!(picked.iter().step_by(2).all(|&f| f == Some(1)) && picked.iter().skip(1).step_by(2).all(Option::is_none));
 }
+
+#[test]
+fn a_full_stop_ends_a_run_so_sentences_of_two_languages_decide_alone() {
+    let fallbacks = ["日本語設定", "日本語设定置"];
+    let picked = ideograph_faces(&chars("日本語の設定。设置"), &"", &fallbacks, has);
+    assert!(picked[..7].iter().all(Option::is_none) && picked[7..].iter().all(|&f| f == Some(1)));
+}

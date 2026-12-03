@@ -662,12 +662,12 @@ pub(crate) fn pick_cluster_face<'a, F>(
 }
 
 /// For each of `chars`, the fallback its run of CJK text (ideographs, kana, hangul and CJK
-/// punctuation, ended by any other char) takes its ideographs from when that isn't the first
-/// ([`ideograph_face`]), else `None`. Each run decides alone, so a Japanese sentence and a Chinese
-/// label in one style each keep their own design.
+/// punctuation, ended by any other char or after 。, ！ or ？) takes its ideographs from when
+/// that isn't the first ([`ideograph_face`]), else `None`. Each run decides alone, so a Japanese
+/// sentence and a Chinese one in one style each keep their own design.
 pub(crate) fn ideograph_faces<F>(chars: &[char], primary: &F, fallbacks: &[F], has: impl Fn(&F, char) -> bool) -> Vec<Option<usize>> {
     let mut faces = Vec::with_capacity(chars.len());
-    for run in chars.chunk_by(|&a, &b| is_cjk(a) == is_cjk(b)) {
+    for run in chars.chunk_by(|&a, &b| is_cjk(a) == is_cjk(b) && !matches!(a, '。' | '！' | '？' | '｡')) {
         let face = run.first().is_some_and(|&c| is_cjk(c)).then(|| ideograph_face(run, primary, fallbacks, &has)).flatten().filter(|&i| i > 0);
         faces.extend(std::iter::repeat_n(face, run.len()));
     }
