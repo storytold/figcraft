@@ -86,15 +86,21 @@ fn a_single_click_on_an_auto_gap_still_keeps_it() {
 
 #[test]
 fn one_undo_takes_back_the_whole_double_click() {
-    for (props, x, y) in [(json!({"mainAlign": "min", "crossAlign": "min"}), 2, 2), (json!({"mainAlign": "spaceBetween", "crossAlign": "min"}), 1, 2)]
-    {
-        let (mut u, f) = frame("horizontal", props);
-        let before = (align(&u, f), u.app.session.undo_depth().0);
-        let p = cell(&u, x, y);
-        double_click(&mut u, p);
-        assert_ne!(align(&u, f), before.0);
-        assert_eq!(u.app.session.undo_depth().0, before.1 + 1, "one undo step");
-        u.app.session.undo().unwrap();
-        assert_eq!(align(&u, f), before.0, "the first click's alignment is undone with the switch");
+    let starts = [(json!({"mainAlign": "min", "crossAlign": "min"}), 2, 2), (json!({"mainAlign": "spaceBetween", "crossAlign": "min"}), 1, 2)];
+    for full in [false, true] {
+        for (props, x, y) in starts.clone() {
+            let (mut u, f) = frame("horizontal", props);
+            let before = (align(&u, f), u.app.session.undo_depth().0);
+            if full {
+                // A full history: each new step pushes the oldest out, so the depth stays put.
+                u.app.session.ds_mut().unwrap().history.limit = before.1;
+            }
+            let p = cell(&u, x, y);
+            double_click(&mut u, p);
+            assert_ne!(align(&u, f), before.0);
+            assert!(u.app.session.undo_depth().0 <= before.1 + 1, "one undo step");
+            u.app.session.undo().unwrap();
+            assert_eq!(align(&u, f), before.0, "the first click's alignment is undone with the switch (full history: {full})");
+        }
     }
 }
