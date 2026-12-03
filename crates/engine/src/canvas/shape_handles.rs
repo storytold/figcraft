@@ -136,16 +136,18 @@ fn text_target<'a>(doc: &'a Document, sel: &[NodeId], zoom: f64) -> Option<(&'a 
 /// Scale text `id` (in the drag's starting document) for its size handle pressed at page point
 /// `start` and dragged to `p` at `zoom`: the bottom edge moves with the pointer, the top-left corner
 /// stays, and the font size lands on whole pixels, as far as every run stays within 1 to 5000 (each
-/// keeps its share of it). Within [`crate::tools::DRAG_SLOP_PX`] of the press nothing changes, so
-/// an unsteady press keeps an odd size.
+/// keeps its share of it). Within [`crate::tools::DRAG_SLOP_PX`] of the press along the text's
+/// height nothing changes, so an unsteady press or a sideways drag keeps an odd size.
 pub fn scale_text(doc: &mut Document, id: NodeId, start: Point, p: Point, zoom: f64) -> crate::Result<()> {
     let Some(n) = doc.node(id) else { return Ok(()) };
     let NodeKind::Text(t) = &n.kind else { return Ok(()) };
-    if (p - start).hypot() * zoom < crate::tools::DRAG_SLOP_PX {
+    let world = doc.world_transform(id);
+    let (a, b) = (world.inverse() * start, world.inverse() * p);
+    let dy = b.y - a.y;
+    // Only travel along the text's height counts: a sideways drag keeps an odd size too.
+    if (world * Point::new(a.x, b.y) - world * a).hypot() * zoom < crate::tools::DRAG_SLOP_PX {
         return Ok(());
     }
-    let inv = doc.world_transform(id).inverse();
-    let dy = (inv * p).y - (inv * start).y;
     let sizes = || std::iter::once(&t.style).chain(t.runs.iter().map(|r| &r.style)).map(|s| s.font_size);
     let (lo, hi, base) = (sizes().fold(f64::INFINITY, f64::min), sizes().fold(0.0, f64::max), t.style.font_size);
     let size = base * (n.height + dy) / n.height;

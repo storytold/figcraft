@@ -248,6 +248,8 @@ fn a_press_on_the_text_size_handle_without_a_drag_changes_nothing() {
     drag(&mut s, (h[0], h[1]), (h[0] + 1.0, h[1] + 1.0), false);
     assert_eq!(text_style(&s, id).0, 13.5, "a wobble leaves an odd size alone");
     assert!(!s.undo_labels(10).iter().any(|l| l == "Font size"), "and records no step");
+    drag(&mut s, (h[0], h[1]), (h[0] + 40.0, h[1]), false);
+    assert_eq!(text_style(&s, id).0, 13.5, "a sideways drag leaves it alone too");
 }
 
 #[test]
