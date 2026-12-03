@@ -379,6 +379,13 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
         if let Some(b) = s.docs.get_mut(mi).and_then(|m| m.branches_mut().get_mut(bi)) {
             b.base = main;
             b.head = doc.clone();
+            // A full history makes room as `add_version` does on the open tab: the oldest autosave goes.
+            if !open
+                && b.versions.len() >= figcraft_format::MAX_VERSIONS
+                && let Some(oldest) = b.versions.iter().position(|v| v.auto)
+            {
+                b.versions.remove(oldest);
+            }
             if !open && b.versions.len() < figcraft_format::MAX_VERSIONS {
                 let id = crate::cmd::file::unique_id(|id| b.versions.iter().any(|v| v.id == id));
                 b.versions.push(figcraft_format::Version::new(id, UPDATED, "", crate::cmd::comment::now_secs(), doc));

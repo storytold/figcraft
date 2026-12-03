@@ -96,3 +96,25 @@ fn a_closed_branch_gets_its_entry_too_and_the_history_saves_with_the_file() {
     assert_eq!(names(&mut t), [CREATED, UPDATED]);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn a_closed_branch_with_a_full_history_makes_room_for_its_update_as_an_open_one_does() {
+    use figcraft_format::{MAX_VERSIONS, Version};
+    let (mut s, id, _) = branched();
+    ok(&mut s, "file.close", json!({"index": 1, "force": true}));
+    // Fill the branch's history with autosaves after its creation entry.
+    let b = s.docs[0].branches_mut().iter_mut().find(|b| b.id == id).unwrap();
+    let head = b.head.clone();
+    while b.versions.len() < MAX_VERSIONS {
+        let mut v = Version::new(format!("auto{}", b.versions.len()), "Autosave", "", 1, head.clone());
+        v.auto = true;
+        b.versions.push(v);
+    }
+    ok(&mut s, "shape.rectangle", json!({"x": 900, "y": 900, "width": 10, "height": 10}));
+    assert_eq!(ok(&mut s, "branch.updateFromMain", json!({"id": id}))["updated"], true);
+    let b = s.docs[0].branches.iter().find(|b| b.id == id).unwrap();
+    assert_eq!(b.versions.len(), MAX_VERSIONS);
+    assert_eq!(b.versions.first().map(|v| v.name.as_str()), Some(CREATED), "the creation entry stays");
+    assert_eq!(b.versions.get(1).map(|v| v.id.as_str()), Some("auto2"), "the oldest autosave made room");
+    assert_eq!(b.versions.last().map(|v| v.name.as_str()), Some(UPDATED));
+}
