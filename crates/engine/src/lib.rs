@@ -513,6 +513,8 @@ mod live_access_tests;
 #[cfg(test)]
 mod live_docs_tests;
 #[cfg(test)]
+mod live_library_tests;
+#[cfg(test)]
 mod live_peer_cap_tests;
 #[cfg(test)]
 mod live_share_tests;
@@ -582,6 +584,8 @@ mod panels_behaviour_tests;
 mod paste_missing_image_tests;
 #[cfg(test)]
 mod paste_over_tests;
+#[cfg(test)]
+mod paste_place_tests;
 #[cfg(test)]
 mod paste_sibling_tests;
 #[cfg(test)]

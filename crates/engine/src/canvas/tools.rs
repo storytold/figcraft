@@ -515,6 +515,8 @@ pub(crate) enum Gesture {
     },
     PenDrag {
         anchor: Point,
+        /// Where the pointer went down: the anchor may have snapped away from it.
+        press: Point,
     },
     /// Vector edit mode gestures (handled in `vectoredit`).
     Vector(crate::vectoredit::VGesture),

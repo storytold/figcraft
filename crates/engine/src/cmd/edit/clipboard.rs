@@ -428,14 +428,22 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         _ => {
             let b = s.clipboard.bounds;
             match (target, b) {
-                (Some(t), Some(b)) => {
-                    let tb = doc.world_bounds(t);
-                    match tb {
-                        Some(tb) if tb.contains(b.origin()) && tb.contains(figcraft_geom::Point::new(b.x1, b.y1)) => None,
-                        Some(tb) => Some((tb.center().x - b.width() / 2.0, tb.center().y - b.height() / 2.0)),
-                        None => None,
+                (Some(t), Some(b)) => match doc.world_bounds(t) {
+                    Some(tb) => {
+                        let fits = |(x, y): (f64, f64)| {
+                            tb.contains(figcraft_geom::Point::new(x, y)) && tb.contains(figcraft_geom::Point::new(x + b.width(), y + b.height()))
+                        };
+                        // Copied from inside a frame: the same place in this one, when it fits (#2967).
+                        let same_place =
+                            copied_frame_origin(&s.clipboard).map(|(fx, fy)| (tb.x0 + b.x0 - fx, tb.y0 + b.y0 - fy)).filter(|at| fits(*at));
+                        match same_place {
+                            Some(at) => Some(at),
+                            None if fits((b.x0, b.y0)) => None,
+                            None => Some((tb.center().x - b.width() / 2.0, tb.center().y - b.height() / 2.0)),
+                        }
                     }
-                }
+                    None => None,
+                },
                 (None, Some(b)) => {
                     // Off-screen originals paste at the viewport centre.
                     let v = &s.ds()?.view;
@@ -454,6 +462,19 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.set_selection(ids.clone());
     Ok(json!({"ids": ids}))
+}
+
+/// The page-space top-left of the frame the copied layers sat in when copied, when they all sat
+/// directly in the same one.
+fn copied_frame_origin(clip: &crate::Clipboard) -> Option<(f64, f64)> {
+    let src = clip.source.as_ref()?;
+    let mut parents = clip.nodes.iter().map(|(root, _)| src.node(*root).and_then(|n| n.parent));
+    let first = parents.next()??;
+    let in_frame = src.node(first).is_some_and(|n| !n.is_page() && n.kind.is_frame_like());
+    if !in_frame || !parents.all(|p| p == Some(first)) {
+        return None;
+    }
+    src.world_bounds(first).map(|b| (b.x0, b.y0))
 }
 
 /// The one selected layer a plain paste goes next to: not a page-level layer, not inside an instance
@@ -547,6 +568,20 @@ fn last_seen(doc: &Document, sel: &[NodeId]) -> Option<(NodeId, Option<(f64, f64
 }
 
 pub(super) fn paste_replace(s: &mut Session, p: &Value) -> Result<Value> {
+    // SVG from another app replaces the selection as copied layers do, and our own copy stays (#2967).
+    if let Some(svg) = string(p, "svg") {
+        let mut scratch = Document::new("svg");
+        let page = scratch.first_page().ok_or_else(|| bad("edit.pasteReplace", "no page"))?;
+        let frame = figcraft_svg::import_svg(&mut scratch, svg.as_bytes(), page, 0.0, 0.0, "Pasted SVG")
+            .map_err(|e| bad("edit.pasteReplace", e.to_string()))?;
+        let (nodes, images, bounds) = copied(&scratch, &[frame]);
+        let ours = std::mem::replace(&mut s.clipboard, crate::Clipboard { nodes, images, bounds, ..Default::default() });
+        let mut p = p.clone();
+        p.as_object_mut().map(|o| o.remove("svg"));
+        let out = paste_replace(s, &p);
+        s.clipboard = ours;
+        return out;
+    }
     let targets = req_targets("edit.pasteReplace", s, p)?;
     let mut out = Vec::new();
     for t in targets {

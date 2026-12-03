@@ -51,6 +51,17 @@ fn welcome_in(live: &mut Live, mut info: SessionInfo, peers: Vec<Peer>) {
     live.sent = None;
 }
 
+/// A session's copy `doc` of the shared file, for tab `uid`: with the published library the tab
+/// had. The shared file leaves a published library out (it is the file's own, kept on disk or put
+/// on a server separately), so without this the tab would lose it and saving the tab to its file
+/// would remove it from the file.
+pub(super) fn with_own_library(docs: &[DocState], uid: u64, mut doc: Document) -> Arc<Document> {
+    if doc.published.is_none() {
+        doc.published = docs.iter().find(|d| d.uid == uid).and_then(|d| d.doc.published.clone());
+    }
+    Arc::new(doc)
+}
+
 impl Session {
     /// The active document (`None`: no document is open).
     pub(super) fn tab(&self) -> Option<u64> {
@@ -411,7 +422,7 @@ impl Session {
             (Some(Role::Guest), Some(uid)) => {
                 // Joining again in this tab, or the file you published arriving from the server.
                 merged = self.live_merge_offline_work(id, uid, &mut client);
-                let doc = Arc::new(client.document().clone());
+                let doc = with_own_library(&self.docs, uid, client.document().clone());
                 let was_dirty = self.docs.iter().find(|d| d.uid == uid).is_some_and(DocState::is_dirty);
                 self.apply_remote(uid, doc.clone());
                 if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) {

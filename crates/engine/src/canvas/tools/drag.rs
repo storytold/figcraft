@@ -533,9 +533,9 @@ impl Session {
                 self.table_border_drag(ev, b, start);
                 return Ok(());
             }
-            Gesture::PenDrag { anchor } => {
-                // A click's wobble pulls out no handle.
-                let out = if within_slop(ev, *anchor) { Vec2::ZERO } else { ev.p() - *anchor };
+            Gesture::PenDrag { anchor, press } => {
+                // A click's wobble pulls out no handle, also when the anchor snapped (#2967).
+                let out = if within_slop(ev, *press) { Vec2::ZERO } else { ev.p() - *anchor };
                 if let Some(pen) = self.tool.pen.as_mut()
                     && let Some(last) = pen.points.last_mut()
                 {

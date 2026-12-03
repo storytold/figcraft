@@ -678,6 +678,7 @@ fn listing(app: &FigApp, ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut 
         source_menu(ui, &libs, &mut p.source);
         ui.add_space(4.0);
     }
+    crate::variable_ui::unconnected_rows(ui, &crate::variable_ui::unconnected_libraries(app, doc), W);
     if let Source::Library(id) = &p.source
         && !libs.iter().any(|l| l.manifest.id == *id)
     {
