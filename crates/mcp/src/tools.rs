@@ -384,7 +384,7 @@ fn tools() -> Vec<Value> {
                 }),
                 &[],
             ),
-            true,
+            false,
         ),
         tool(
             "screenshot",
