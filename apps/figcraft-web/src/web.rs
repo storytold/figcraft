@@ -171,11 +171,8 @@ fn keep_unsaved_on_panic() {
         ONCE.call_once(|| {
             let (unsaved, files) = UNSAVED.with(|u| u.try_borrow().map(|u| (u.count(), u.files())).unwrap_or_default());
             // A host page keeps the files itself (it hears `dirty`); copies here would open in whichever document starts next.
-            let kept = if HOST_MODE.with(|h| h.get()) {
-                0
-            } else {
-                local_storage().map_or(0, |s| crate::recovery::store(files, |v| s.set_item(RECOVERY_KEY, v).is_ok()))
-            };
+            let kept = (!HOST_MODE.with(|h| h.get()))
+                .then(|| local_storage().map_or(0, |s| crate::recovery::store(files, |v| s.set_item(RECOVERY_KEY, v).is_ok())));
             show_stopped(&figcraft_ui_egui::browser_stopped(unsaved, kept));
         });
     }));

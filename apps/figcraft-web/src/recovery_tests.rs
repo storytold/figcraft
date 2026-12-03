@@ -91,10 +91,13 @@ fn the_stopped_page_says_what_was_kept() {
         let text = browser_stopped(unsaved, kept);
         assert!(text.starts_with("FigCraft stopped because of an internal error. ") && text.contains(what), "{text}");
     };
-    says(0, 0, "start again");
-    says(2, 2, "get your unsaved files back");
-    says(2, 0, "too large for the browser to keep");
-    says(3, 1, "the browser had room for");
+    says(0, Some(0), "start again");
+    says(2, Some(2), "get your unsaved files back");
+    says(2, Some(0), "too large for the browser to keep");
+    says(3, Some(1), "the browser had room for");
+    // A host page keeps no copies: it must not blame their size.
+    says(2, None, "not kept");
+    says(0, None, "start again");
 }
 
 #[test]
