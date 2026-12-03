@@ -288,6 +288,38 @@ fn blurred_doc() -> Document {
 }
 
 #[test]
+fn a_kept_effect_layer_sees_its_pattern_source_and_the_documents_images() {
+    let mut d = blurred_doc();
+    let p = d.first_page().unwrap();
+    let source = d.create(p, NodeKind::Rectangle, "source", 560.0, 300.0, 20.0, 20.0).unwrap();
+    d.get_mut(source).unwrap().fills = vec![Paint::solid(Color::from_hex("20C060").unwrap_or(Color::WHITE))];
+    let card = d.node(p).and_then(|n| n.children.get(1).copied()).unwrap();
+    d.get_mut(card).unwrap().fills = vec![Paint::pattern(source.0)];
+    let key = |d: &Document| scene::layer_key_for(d, d.node(card).unwrap(), 1, figcraft_geom::Affine::IDENTITY);
+    let edited = recoloured(&d, source, "102030");
+    assert_ne!(key(&edited), key(&d), "the pattern's source changed");
+    let mut arrived = d.clone();
+    arrived.images.insert("hash".into(), figcraft_doc::ImageData { bytes: Arc::new(vec![1, 2, 3]), width: 1, height: 1 });
+    assert_ne!(key(&arrived), key(&d), "an image arrived");
+    let Some((device, queue)) = device() else {
+        eprintln!("no GPU adapter: skipping");
+        return;
+    };
+    // Drawn twice (the blurred layer is kept), then with the source edited: the frame matches one
+    // from a canvas that never drew the old source.
+    let (w, h) = PARITY;
+    let view = View { origin: (0.0, 0.0), scale: 1.0, width: w, height: h };
+    let mut canvas = CanvasGpu::new(&device, w, h).unwrap();
+    let first = segmented_pixels(&mut canvas, &device, &queue, &d, &view).expect("drawn");
+    segmented_pixels(&mut canvas, &device, &queue, &d, &view).expect("drawn");
+    let changed = segmented_pixels(&mut canvas, &device, &queue, &edited, &view).expect("drawn");
+    let mut fresh = CanvasGpu::new(&device, w, h).unwrap();
+    let expected = segmented_pixels(&mut fresh, &device, &queue, &edited, &view).expect("drawn");
+    assert_ne!(first.data(), expected.data(), "the edit shows");
+    assert_eq!(changed.data(), expected.data(), "the blurred layer is not taken from the old source");
+}
+
+#[test]
 fn the_gpu_layer_blur_matches_the_cpu_render() {
     let Some((device, queue)) = device() else {
         eprintln!("no GPU adapter: skipping");

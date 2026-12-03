@@ -2125,6 +2125,9 @@ pub(crate) fn layer_rect_for(doc: &Document, id: NodeId, view: &View) -> Option<
 fn layer_key(doc: &Document, n: &Node, index: u64, xf: Affine) -> (u64, u64) {
     let mut first = std::collections::hash_map::DefaultHasher::new();
     content_hash(doc, n, 0).hash(&mut first);
+    // What the layer draws from outside its subtree, as in [`step_key`].
+    hash_pattern_sources(doc, n, 0, &mut std::collections::HashSet::new(), &mut first);
+    figcraft_render::images_id(doc).hash(&mut first);
     index.hash(&mut first);
     doc.pages.hash(&mut first);
     (doc.next_id(), doc.node_count()).hash(&mut first);
