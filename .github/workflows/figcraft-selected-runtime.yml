@@ -16,7 +16,7 @@ jobs:
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
         with:
           name: figcraft-size-investigation-site
-          run-id: 46999731355
+          run-id: 47001318253
           github-token: ${{ github.token }}
           path: dist/web
       - uses: storytold/craft-common-actions/actions/install-apt-packages@58848078cd09e3ca182891a8b76ee979f1eb6e1c
