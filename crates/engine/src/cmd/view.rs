@@ -272,6 +272,8 @@ fn pref_agents(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(CMD, "agents can't change the agent settings: the person sets them in Preferences"));
         }
         s.prefs.agents = next;
+        // Kept at once: `figcraft-cli mcp` reads them from the saved preferences.
+        s.prefs_unsaved = true;
     }
     serde_json::to_value(&s.prefs.agents).map_err(|e| bad(CMD, e.to_string()))
 }
@@ -799,7 +801,9 @@ mod pref_agents_tests {
         assert!(s.prefs.agents.write_root.is_empty() && s.prefs.agents.control_port == 0, "nothing changed");
         assert!(confined(Some(&agent), || s.execute("pref.agents", &json!({}))).is_ok(), "reading them is fine");
 
+        assert!(!s.prefs_unsaved, "a refused change leaves nothing to save");
         let set = s.execute("pref.agents", &json!({"writeRoot": "/work", "whenAppClosed": "error"})).unwrap();
+        assert!(s.prefs_unsaved, "kept at once, where the CLI reads them");
         assert_eq!(set["writeRoot"], "/work");
         assert_eq!(s.prefs.agents.when_app_closed, crate::WhenAppClosed::Error);
         assert!(s.execute("pref.agents", &json!({"whenAppClosed": "sometimes"})).is_err());

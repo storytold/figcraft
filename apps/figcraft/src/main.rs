@@ -494,6 +494,9 @@ fn main() -> eframe::Result {
         }
     }
     let (agent_queue, agent_slot) = (queue.clone(), ctx_slot.clone());
+    // Only a `--control` server that started manages the channel; one that failed leaves the window
+    // to the launcher's switch.
+    let control_port = control.as_ref().map(control_server::Running::port);
     let icon = services::window_icon();
     // The app id is the Wayland app_id and the X11 window class on Linux: the desktop entry's name
     // and StartupWMClass (FreeBSD's package matches the binary's name instead).
@@ -576,7 +579,7 @@ fn main() -> eframe::Result {
                 with_app(|fig| {
                     let sink = agents::Sink { queue: agent_queue.clone(), ctx: agent_slot.clone(), events: fig.session.events.clone() };
                     let link = agents::link(services::config_dir(), switch, own_roots, sink);
-                    fig.agents = Some(match port {
+                    fig.agents = Some(match control_port {
                         Some(p) => link.launched_with_control(p),
                         None => link,
                     });
