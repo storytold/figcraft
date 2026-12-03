@@ -73,8 +73,14 @@ impl PrintUi {
         self.paper().map(|paper| Fit { paper: paper.points, orientation: self.orientation, scale: self.scale, margin: MARGIN })
     }
 
+    fn uses_native_queue(&self) -> bool {
+        // The browser owns printer selection. Keep the desktop queue widgets and their
+        // translations out of the web binary even though the spool uses dynamic dispatch.
+        cfg!(not(target_arch = "wasm32")) && self.spool.chooses_printer()
+    }
+
     fn ready(&self) -> bool {
-        if self.spool.chooses_printer() { self.state.ready() } else { !self.state.busy() }
+        if self.uses_native_queue() { self.state.ready() } else { !self.state.busy() }
     }
 
     fn job(&self, title: &str) -> Option<Job> {
@@ -82,7 +88,7 @@ impl PrintUi {
         if !self.ready() {
             return None;
         }
-        if !self.spool.chooses_printer() {
+        if !self.uses_native_queue() {
             return Some(Job { title: title.to_owned(), grayscale: settings.grayscale, grey_pages: settings.grayscale, ..Default::default() });
         }
         let Destination::Printer(printer) = &settings.destination else { return None };
@@ -140,7 +146,7 @@ pub(crate) fn request(app: &mut FigApp) {
     }
     printing.draft = Some(Draft { document: document.uid, page: document.page, viewport, previous_focus: None });
     printing.error = None;
-    if printing.spool.chooses_printer() {
+    if printing.uses_native_queue() {
         printing.state.refresh(&printing.discover);
     }
 }
@@ -153,7 +159,7 @@ pub(crate) fn show(app: &mut FigApp, ctx: &Context) {
     let Some(printing) = &mut app.printing else { return };
     let was_busy = printing.state.busy();
     printing.state.poll(ctx);
-    let message = printing.state.message.as_ref().map(|message| feedback(message, printing.spool.chooses_printer()));
+    let message = printing.state.message.as_ref().map(|message| feedback(message, printing.uses_native_queue()));
     if printing.draft.is_none() {
         if was_busy
             && !printing.state.busy()
@@ -186,7 +192,7 @@ pub(crate) fn show(app: &mut FigApp, ctx: &Context) {
         ui.set_width((ui.ctx().content_rect().width() - 32.0).clamp(0.0, 440.0));
         ui.heading(tr("Print"));
         ui.add_enabled_ui(!printing.state.busy(), |ui| layout(ui, printing, all.len(), selected.len()));
-        if printing.spool.chooses_printer() {
+        if printing.uses_native_queue() {
             printing.state.run(ui, &printing.discover);
         } else {
             ui.add_enabled_ui(!printing.state.busy(), |ui| ui.checkbox(&mut printing.state.settings.grayscale, tr("Grayscale")));
