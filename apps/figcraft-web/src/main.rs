@@ -2,7 +2,9 @@
 //!
 //! Runs the same [`figcraft_ui_egui::FigApp`] as the desktop app through eframe's web runner
 //! (wgpu: WebGPU where available, WebGL2 otherwise). Build with `trunk build --release` from this
-//! directory; the site lands in `dist/web` (see `packaging/web/README.md`).
+//! directory to test locally; the site lands in `dist/web`. A site to deploy is built with
+//! `packaging/web/package.sh`, which adds the flags that keep the wasm under the hosts' 25 MiB
+//! file cap (see `packaging/web/README.md`).
 //!
 //! Differences from the desktop app:
 //! - no TCP control server (browsers can't listen on sockets);
