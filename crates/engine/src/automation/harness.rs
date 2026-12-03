@@ -345,7 +345,7 @@ pub fn install_at(kind: HarnessKind, path: &Path, cli_bin: &str, port: Option<u1
     };
     let updated = match kind {
         HarnessKind::Antigravity | HarnessKind::ClaudeCode | HarnessKind::ClaudeDesktop => merge_json_config(existing.as_deref(), cli_bin, port)?,
-        HarnessKind::Codex => merge_codex_toml(existing.as_deref(), cli_bin, port),
+        HarnessKind::Codex => merge_codex_toml(existing.as_deref(), cli_bin, port)?,
     };
     static NEXT_TMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = NEXT_TMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -409,21 +409,23 @@ fn merge_json_config(existing: Option<&str>, cli_bin: &str, port: Option<u16>) -
 }
 
 /// Merge `[mcp_servers.figcraft]` into a Codex TOML configuration while preserving other sections.
-fn merge_codex_toml(existing: Option<&str>, cli_bin: &str, port: Option<u16>) -> String {
+fn merge_codex_toml(existing: Option<&str>, cli_bin: &str, port: Option<u16>) -> Result<String, String> {
     let block = snippet(HarnessKind::Codex, cli_bin, port);
     let Some(text) = existing.filter(|s| !s.trim().is_empty()) else {
-        return block;
+        return Ok(block);
     };
     let mut out_lines: Vec<&str> = Vec::new();
     let mut in_figcraft = false;
     let mut replaced = false;
-    // Bracket depth of a multi-line `args = [...]` being dropped.
-    // shortcut: brackets inside quoted args are counted too; switch to a TOML parser if that bites.
-    let mut skip_depth = 0i32;
+    // The old `args = [...]` value being dropped, which may span several lines.
+    let mut skipping: Option<TomlValueScan> = None;
     for line in text.lines() {
         let trimmed = line.trim();
-        if skip_depth > 0 {
-            skip_depth += bracket_depth(trimmed);
+        if let Some(scan) = skipping.as_mut() {
+            scan.feed(line);
+            if scan.done() {
+                skipping = None;
+            }
             continue;
         }
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
@@ -445,7 +447,9 @@ fn merge_codex_toml(existing: Option<&str>, cli_bin: &str, port: Option<u16>) ->
             match trimmed.split_once('=').map(|(k, v)| (k.trim(), v.trim())) {
                 Some(("command", _)) => continue,
                 Some(("args", value)) => {
-                    skip_depth = bracket_depth(value);
+                    let mut scan = TomlValueScan::default();
+                    scan.feed(value);
+                    skipping = (!scan.done()).then_some(scan);
                     continue;
                 }
                 _ => {}
@@ -463,18 +467,68 @@ fn merge_codex_toml(existing: Option<&str>, cli_bin: &str, port: Option<u16>) ->
         }
         result.push_str(&block);
     }
-    result
+    if skipping.is_some() {
+        // Writing now would drop the rest of the file along with the unfinished value.
+        return Err("couldn't read the existing `args` in [mcp_servers.figcraft]; the config was left unchanged".to_string());
+    }
+    Ok(result)
 }
 
-/// Net `[` minus `]` on a line, to follow a TOML array across lines.
-fn bracket_depth(text: &str) -> i32 {
-    text.chars()
-        .map(|c| match c {
-            '[' => 1,
-            ']' => -1,
-            _ => 0,
-        })
-        .sum()
+/// Follows one TOML value across lines: array brackets, ignoring those inside strings and comments.
+#[derive(Default)]
+struct TomlValueScan {
+    depth: i32,
+    /// The open string's delimiter: `"`, `'`, `"""` or `'''`.
+    quote: Option<&'static str>,
+}
+
+impl TomlValueScan {
+    fn feed(&mut self, line: &str) {
+        let mut rest = line;
+        while let Some(c) = rest.chars().next() {
+            if let Some(q) = self.quote {
+                if c == '\\' && q.starts_with('"') {
+                    // Skip the escaped character with it.
+                    let mut it = rest.chars();
+                    it.next();
+                    it.next();
+                    rest = it.as_str();
+                    continue;
+                }
+                if let Some(after) = rest.strip_prefix(q) {
+                    self.quote = None;
+                    rest = after;
+                    continue;
+                }
+            } else {
+                for q in ["\"\"\"", "'''", "\"", "'"] {
+                    if rest.starts_with(q) {
+                        self.quote = Some(q);
+                        break;
+                    }
+                }
+                if let Some(q) = self.quote {
+                    rest = rest.get(q.len()..).unwrap_or("");
+                    continue;
+                }
+                match c {
+                    '#' => break,
+                    '[' => self.depth += 1,
+                    ']' => self.depth -= 1,
+                    _ => {}
+                }
+            }
+            rest = rest.get(c.len_utf8()..).unwrap_or("");
+        }
+        // A one-line string ends with its line; only triple-quoted strings run on.
+        if matches!(self.quote, Some("\"") | Some("'")) {
+            self.quote = None;
+        }
+    }
+
+    fn done(&self) -> bool {
+        self.depth <= 0 && self.quote.is_none()
+    }
 }
 
 #[cfg(test)]
@@ -511,7 +565,7 @@ mod tests {
 command = "other"
 args = ["serve"]
 "#;
-        let merged = merge_codex_toml(Some(existing), "/bin/figcraft-cli", Some(47800));
+        let merged = merge_codex_toml(Some(existing), "/bin/figcraft-cli", Some(47800)).unwrap();
         assert!(merged.contains("model = \"o3\""));
         assert!(merged.contains("[mcp_servers.other]"));
         assert!(merged.contains("[mcp_servers.figcraft]"));
@@ -520,7 +574,7 @@ args = ["serve"]
         assert_eq!(port, Some(47800));
 
         // Updating again replaces the section in place without duplicating it.
-        let updated = merge_codex_toml(Some(&merged), "/bin/figcraft-cli", Some(47999));
+        let updated = merge_codex_toml(Some(&merged), "/bin/figcraft-cli", Some(47999)).unwrap();
         assert_eq!(updated.matches("[mcp_servers.figcraft]").count(), 1);
         let (ok2, port2) = inspect_codex_toml(&updated);
         assert!(ok2);
@@ -542,7 +596,7 @@ startup_timeout_sec = 30
 [mcp_servers.figcraft.env]
 FOO = "bar"
 "#;
-        let merged = merge_codex_toml(Some(existing), "/bin/figcraft-cli", Some(47800));
+        let merged = merge_codex_toml(Some(existing), "/bin/figcraft-cli", Some(47800)).unwrap();
         assert!(merged.contains("cwd = \"/work\""), "{merged}");
         assert!(merged.contains("startup_timeout_sec = 30"), "{merged}");
         assert!(
@@ -557,6 +611,35 @@ FOO = \"bar\""
         assert_eq!(merged.matches("command =").count(), 1, "{merged}");
         assert_eq!(merged.matches("args =").count(), 1, "{merged}");
         assert_eq!(inspect_codex_toml(&merged), (true, Some(47800)));
+    }
+
+    #[test]
+    fn merges_codex_toml_ignoring_brackets_in_strings_and_comments() {
+        let existing = r#"[mcp_servers.figcraft]
+command = "/old"
+args = ["a[b", 'c[[', "d\"[", # [ comment
+  """e[
+f[""",
+]
+cwd = "/work"
+
+[mcp_servers.other]
+command = "other"
+"#;
+        let merged = merge_codex_toml(Some(existing), "/bin/figcraft-cli", Some(47800)).unwrap();
+        assert!(merged.contains("cwd = \"/work\""), "{merged}");
+        assert!(merged.contains("[mcp_servers.other]\ncommand = \"other\""), "{merged}");
+        assert!(!merged.contains("a[b") && !merged.contains("f["), "{merged}");
+        assert_eq!(inspect_codex_toml(&merged), (true, Some(47800)));
+
+        // One-line values with brackets in strings end on their own line.
+        let one_line = "[mcp_servers.figcraft]\nargs = [\"a[b\"]\ncwd = \"/w\"\n\n[x]\ny = 1\n";
+        let merged = merge_codex_toml(Some(one_line), "/bin/figcraft-cli", None).unwrap();
+        assert!(merged.contains("cwd = \"/w\"") && merged.contains("[x]\ny = 1"), "{merged}");
+
+        // An array that never closes is refused instead of eating the rest of the file.
+        let broken = "[mcp_servers.figcraft]\nargs = [\"a\",\n\n[x]\ny = 1\n";
+        assert!(merge_codex_toml(Some(broken), "/bin/figcraft-cli", None).is_err());
     }
 
     #[test]
@@ -622,7 +705,7 @@ FOO = \"bar\""
         assert_eq!(win_val["mcpServers"]["figcraft"]["command"], win_bin);
         assert_eq!(inspect_json(&win_json), (true, Some(47800)));
 
-        let win_toml = merge_codex_toml(None, win_bin, Some(47800));
+        let win_toml = merge_codex_toml(None, win_bin, Some(47800)).unwrap();
         assert!(win_toml.contains(r#"command = "C:\\Program Files\\FigCraft\\figcraft-cli.exe""#));
         assert_eq!(inspect_codex_toml(&win_toml), (true, Some(47800)));
     }
