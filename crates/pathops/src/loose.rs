@@ -5,7 +5,7 @@
 //! reads equally thick.
 
 use figcraft_doc::{StrokeAlign, StrokeProps, VectorNetwork, WindingRule};
-use figcraft_geom::kurbo::{BezPath, Circle, ParamCurve as _, ParamCurveDeriv as _, Point, Shape as _, Vec2};
+use figcraft_geom::kurbo::{BezPath, Circle, ParamCurve as _, ParamCurveDeriv as _, Point, Rect, Shape as _, Vec2};
 
 /// Where a segment lies relative to the network's fill.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -103,8 +103,9 @@ pub(crate) fn outline(net: &VectorNetwork, props: &StrokeProps, align: StrokeAli
     // Where asking the fill that often would cost too much (thousands of shapes level with one
     // another), the loops place the segments: once in them the outline, more often a line
     // shared by regions, in none a line that is stroked on its centre and never cut.
-    let places: Vec<Place> = match Rows::new(&fill, net.segments.len() * 2) {
-        Some(rows) => beside(&rows),
+    let rows = Rows::new(&fill, net.segments.len() * 2);
+    let places: Vec<Place> = match &rows {
+        Some(rows) => beside(rows),
         None => uses
             .iter()
             .map(|u| match u {
@@ -115,8 +116,9 @@ pub(crate) fn outline(net: &VectorNetwork, props: &StrokeProps, align: StrokeAli
             .collect(),
     };
     // Regions over one another (#2982): their outlines run through the fill where they overlap,
-    // wholly or in part, so the fill's own outline is the one aligned.
-    let merged = if net.regions.len() > 1 { merged_outline(net, &places, &fill, even_odd) } else { None };
+    // wholly or in part, so the fill's own outline is the one aligned. Only regions whose boxes
+    // meet can overlap, and not past the rows' budget: the union sweeps the whole fill.
+    let merged = if rows.is_some() && boxes_meet(&regions) { merged_outline(net, &places, &fill, even_odd) } else { None };
     if merged.is_none() && places.iter().all(|p| *p == Place::Edge) {
         return None;
     }
@@ -153,6 +155,21 @@ pub(crate) fn outline(net: &VectorNetwork, props: &StrokeProps, align: StrokeAli
         all.extend(lines.elements().iter().copied());
         all
     }))
+}
+
+/// Whether two of `regions`' bounding boxes meet (touching counts), swept left to right.
+pub(crate) fn boxes_meet(regions: &[Option<(BezPath, bool)>]) -> bool {
+    let mut boxes: Vec<Rect> = regions.iter().flatten().map(|(p, _)| p.bounding_box()).collect();
+    boxes.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+    let mut open: Vec<Rect> = Vec::new();
+    for b in boxes {
+        open.retain(|o| o.x1 >= b.x0);
+        if open.iter().any(|o| o.y0 <= b.y1 && b.y0 <= o.y1) {
+            return true;
+        }
+        open.push(b);
+    }
+    false
 }
 
 /// The outline of `fill` as a network, when the network's regions overlap: a segment lies under

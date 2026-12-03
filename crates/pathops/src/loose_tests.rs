@@ -333,3 +333,18 @@ fn a_join_of_a_point_under_the_fill_stays_off_a_corner_close_by() {
     let area = crate::stroke_outline_of(&net.stroke_path(), &props, true, Some(&net));
     assert!(painted(&area, at - 8.0, at - 8.0), "the first square's corner keeps the layer's mitre");
 }
+
+#[test]
+fn regions_apart_by_the_thousand_are_not_unioned() {
+    // Squares apart, each its own region: no two boxes meet, so no union of the whole fill.
+    let squares: Vec<(f64, f64, f64, f64)> = (0..4000).map(|i| (f64::from(i % 64) * 20.0, f64::from(i / 64) * 20.0, 10.0, 10.0)).collect();
+    let net = regions(&squares);
+    let boxes = |net: &VectorNetwork| (0..net.regions.len()).map(|r| net.region_path(r).map(|p| (p, false))).collect::<Vec<_>>();
+    assert!(!crate::loose::boxes_meet(&boxes(&net)));
+    let props = StrokeProps { weight: 4.0, align: StrokeAlign::Inside, ..Default::default() };
+    assert!(crate::loose::outline(&net, &props, StrokeAlign::Inside).is_none());
+    // One more square over the last: two boxes meet.
+    let mut over = squares.clone();
+    over.push((625.0, 1245.0, 10.0, 10.0));
+    assert!(crate::loose::boxes_meet(&boxes(&regions(&over))));
+}
