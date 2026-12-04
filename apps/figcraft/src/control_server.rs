@@ -134,17 +134,19 @@ impl ControlInner {
     }
 
     /// End every connection accepted before the current generation: shut its socket, which wakes a
-    /// read blocked on it, and cancel the request it queued if the UI has not started it yet.
+    /// read blocked on it, and cancel the request it queued if the UI has not started it yet. A
+    /// connection whose request the UI already started (the `pref.mcp` that turned the server off
+    /// or moved it, say) keeps its socket until its worker has written that reply and closes it.
     fn revoke_stale(&self) {
         let current = self.generation.load(Ordering::SeqCst);
         let stale: Vec<Arc<Connection>> = self.connections().iter().filter(|c| c.generation != current).cloned().collect();
         for connection in stale {
             let pending = connection.pending();
-            if let Some(gate) = pending.as_ref() {
-                gate.cancel_if_open();
-            }
+            let answering = pending.as_ref().is_some_and(|gate| matches!(gate.cancel_if_open(), RequestState::Running | RequestState::Replied));
             drop(pending);
-            let _ = connection.stream.shutdown(std::net::Shutdown::Both);
+            if !answering {
+                let _ = connection.stream.shutdown(std::net::Shutdown::Both);
+            }
         }
     }
 }
@@ -194,6 +196,11 @@ impl Lease {
         }
         *pending = Some(gate.clone());
         Some(pending)
+    }
+
+    /// The UI has answered the request, or the wait for it ended: nothing is pending any more.
+    fn settle(&self) {
+        *self.connection.pending() = None;
     }
 }
 
@@ -419,7 +426,11 @@ fn serve_with_events(
                 if let Some(c) = ctx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
                     c.request_repaint();
                 }
-                match wait_for_reply(&rx, &gate, waits) {
+                let answer = wait_for_reply(&rx, &gate, waits);
+                if let Some(lease) = lease {
+                    lease.settle();
+                }
+                match answer {
                     Ok(r) => match r.result {
                         Ok(res) => json!({"id": r.id, "ok": true, "result": res}),
                         Err(e) => json!({"id": r.id, "ok": false, "error": e}),
@@ -436,6 +447,10 @@ fn serve_with_events(
             }
         };
         writeln!(out, "{reply}")?;
+        // A request that revoked this connection (or ran while it was revoked) still got its reply.
+        if lease.is_some_and(Lease::revoked) {
+            break;
+        }
     }
     Ok(())
 }

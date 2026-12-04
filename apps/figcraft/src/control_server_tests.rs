@@ -611,3 +611,21 @@ fn applying_the_same_port_again_keeps_the_server_listening() {
     let (_client, _reader) = connected(&control, port);
     control.apply(false, port, Duration::from_secs(2));
 }
+
+#[test]
+fn a_request_that_turns_the_server_off_still_gets_its_reply() {
+    // `pref.mcp` turns the server off from inside the request it answers: the caller must read
+    // that reply, and only then is the connection closed.
+    let (control, pending, port) = started();
+    let (mut client, mut reader) = connected(&control, port);
+    client.write_all(b"{\"id\":2,\"method\":\"engine.execute\",\"params\":{\"command\":\"pref.mcp\"}}\n").unwrap();
+    wait_until("the request is queued", || pending.lock().unwrap().len() == 1);
+    let request = pending.lock().unwrap().pop().unwrap();
+    assert!(request.state.start(), "the UI starts it");
+    control.apply(false, port, Duration::from_secs(2));
+    request.reply.send(ControlReply { id: request.id.clone(), result: Ok(json!({"enabled": false})) }).unwrap();
+    let answer = reply(&mut reader);
+    assert_eq!((answer["id"].clone(), answer["ok"].clone()), (json!(2), json!(true)), "{answer}");
+    assert_eq!(rest(&mut reader), "", "then the connection closes");
+    wait_until("the connection is gone", || control.status().1 == 0);
+}
