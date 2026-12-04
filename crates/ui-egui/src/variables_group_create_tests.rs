@@ -180,3 +180,36 @@ fn a_long_table_creates_from_its_top_and_shows_the_new_row() {
     let field = text_center(&flat(&u.frame_output(vec![]).shapes), "Number");
     assert!(on_screen(field), "the new row being named is scrolled into view at {field:?}");
 }
+
+/// At the window's narrowest, the search field gives way: + Create variable above the table sits
+/// whole beside the sort dropdown, inside the window.
+#[test]
+fn the_top_create_button_fits_a_narrow_window() {
+    let mut u = window_with_groups();
+    let ctx = u.ctx.clone();
+    ctx.enable_accesskit();
+    let window = |u: &Ui| u.ctx.memory(|m| m.area_rect(egui::Id::unique("variables_window"))).expect("the variables window is open");
+    let corner = window(&u).right_bottom();
+    u.drag_to(corner, corner - egui::vec2(2000.0, 0.0));
+    let to = corner - egui::vec2(2000.0, 0.0);
+    u.frame(vec![Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+    settle(&mut u);
+    let w = window(&u);
+    assert!(w.width() < 700.0, "the window shrank to its narrowest: {w:?}");
+    let nodes = crate::component_swap_default_tests::tree(&mut u);
+    // Only the table's controls: the app behind the window has dropdowns of its own.
+    let in_table = |b: &egui::accesskit::Rect| (f64::from(w.min.x) + 200.0..f64::from(w.max.x)).contains(&b.x0) && b.y0 >= f64::from(w.min.y);
+    let bounds = |role, label: Option<&str>| {
+        nodes
+            .iter()
+            .filter(|n| n.role() == role && label.is_none_or(|l| n.label() == Some(l)))
+            .filter_map(|n| n.bounds())
+            .filter(in_table)
+            .min_by(|a, b| a.y0.total_cmp(&b.y0))
+            .unwrap_or_else(|| panic!("{role:?} {label:?} in the tree"))
+    };
+    let sort = bounds(egui::accesskit::Role::ComboBox, None);
+    let create = bounds(egui::accesskit::Role::Button, Some("+ Create variable"));
+    assert!(create.x0 >= sort.x1, "the button {create:?} clears the sort dropdown {sort:?}");
+    assert!(create.x1 <= f64::from(w.max.x), "the button {create:?} is inside the window {w:?}");
+}

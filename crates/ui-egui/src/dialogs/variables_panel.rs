@@ -931,7 +931,11 @@ fn table(app: &mut FigApp, ui: &mut Ui, view: &View, st: &mut Editor) {
     };
     // Search.
     let (sr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
-    let field = Rect::from_min_size(pos2(sr.min.x + 16.0, sr.center().y - 12.0), vec2(220.0, 24.0));
+    // The search field gives way in a narrow window, so + Create variable keeps its room beside the sort.
+    let create_w =
+        if view.editable() { ui.painter().layout_no_wrap(tr("+ Create variable").to_string(), regular(11.0), t.text).size().x + 24.0 } else { 0.0 };
+    let field_w = (sr.width() - (16.0 + 8.0 + 120.0 + 16.0 + 16.0) - create_w).clamp(80.0, 220.0);
+    let field = Rect::from_min_size(pos2(sr.min.x + 16.0, sr.center().y - 12.0), vec2(field_w, 24.0));
     ui.painter().rect_filled(field, CornerRadius::same(5), t.field);
     icons::paint(ui.painter(), Rect::from_center_size(pos2(field.min.x + 13.0, field.center().y), vec2(12.0, 12.0)), Icon::Search, t.icon_secondary);
     let mut child = ui.new_child(
