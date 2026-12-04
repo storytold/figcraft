@@ -368,7 +368,8 @@ pub fn install(kind: HarnessKind, cli_bin: &str, port: Option<u16>) -> Result<Ha
 }
 
 /// Merge `figcraft` into a JSON `mcpServers` object while preserving all other keys, including the
-/// existing `figcraft` entry's own settings other than `command` and `args`.
+/// existing `figcraft` entry's own settings other than `command` and `args`. An HTTP transport on
+/// the entry (`url`, `serverUrl`, `headers`, `type`) is replaced by the stdio one.
 fn merge_json_config(existing: Option<&str>, cli_bin: &str, port: Option<u16>) -> Result<String, String> {
     let mut root = match existing {
         Some(s) if !s.trim().is_empty() => serde_json::from_str::<Value>(s).map_err(|e| format!("existing config is not valid JSON: {e}"))?,
@@ -383,6 +384,13 @@ fn merge_json_config(existing: Option<&str>, cli_bin: &str, port: Option<u16>) -
         *entry = json!({});
     }
     if let Some(entry) = entry.as_object_mut() {
+        // An HTTP/SSE transport on the entry would conflict with the stdio bridge, so it is replaced.
+        for key in ["url", "serverUrl", "headers"] {
+            entry.remove(key);
+        }
+        if entry.contains_key("type") {
+            entry.insert("type".to_string(), json!("stdio"));
+        }
         entry.insert("command".to_string(), json!(cli_bin));
         entry.insert("args".to_string(), json!(mcp_args_for(cli_bin, port)));
     }
@@ -460,6 +468,20 @@ mod tests {
         assert_eq!(entry["args"], json!(["mcp", "--attach", "47800"]));
         assert_eq!(entry["env"]["PATH"], "/opt/bin");
         assert_eq!(entry["type"], "stdio");
+    }
+
+    #[test]
+    fn merges_json_replacing_an_http_figcraft_entry() {
+        let existing = r#"{"mcpServers":{"figcraft":{"type":"http","url":"http://127.0.0.1:9/mcp","serverUrl":"http://127.0.0.1:9/mcp","headers":{"X":"1"},"env":{"A":"b"}}}}"#;
+        let merged = merge_json_config(Some(existing), "/bin/figcraft-cli", Some(47800)).unwrap();
+        let val: Value = serde_json::from_str(&merged).unwrap();
+        let entry = val["mcpServers"]["figcraft"].as_object().unwrap();
+        assert_eq!(entry["type"], "stdio");
+        assert_eq!(entry["command"], "/bin/figcraft-cli");
+        assert_eq!(entry["env"]["A"], "b");
+        for key in ["url", "serverUrl", "headers"] {
+            assert!(!entry.contains_key(key), "{key} is removed");
+        }
     }
 
     #[test]
