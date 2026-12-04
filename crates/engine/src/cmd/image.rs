@@ -29,14 +29,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "image.editInPhotoCraft",
             "Edit in PhotoCraft",
-            "{ids? (one layer), index? (an image fill; default its top one), path? (where to write the image; default a folder among the system's temporary files)} → {path, image, format}: writes the fill's image as its original file and links the file to the fill, so each save of it updates the fill (`image.syncEdits`, which the desktop app runs when it notices the save). The desktop app opens the file in PhotoCraft; figcraft-cli and MCP only write and link it",
+            "{ids? (one layer), index? (an image fill; default its top one), path? (where to write the image; default a new file in a folder only this user can reach)} → {path, image, format}: writes the fill's image as its original file and links the file to the fill, so each save of it updates the fill (`image.syncEdits`, which the desktop app runs when it notices the save). The desktop app opens the file in PhotoCraft; figcraft-cli and MCP only write and link it",
             false,
             edit_in_photocraft
         ),
         spec!(
             "image.syncEdits",
             "Update edited images",
-            "{} → {updated: [{id, path}], errors, busy?}: puts each file linked by `image.editInPhotoCraft` that was saved since into its fill, in one undo step, keeping the fill's mode, crop and adjustments. A file that was moved or deleted is unlinked (an error says so); one that can't be read yet is read again at its next save. `busy`: a gesture, a text edit or an earlier version is on the canvas, so nothing was read",
+            "{} → {updated: [{id, path}], errors, busy?}: puts each file linked by `image.editInPhotoCraft` that was saved since into its fill, in one undo step, keeping the fill's mode, crop and adjustments. A missing file keeps its link until it is saved again; a removed fill unlinks it; when several fills show the image and the linked one can't be told apart, the save waits until the fill is linked again (an error says each). One that can't be read yet is read again at its next save. `busy`: a gesture, a text edit or an earlier version is on the canvas, so nothing was read",
             true,
             sync_edits
         ),
@@ -234,17 +234,89 @@ fn put_image(doc: &mut Document, ids: &[NodeId], stroke: bool, index: Option<usi
 }
 
 /// An image fill whose file is being edited in another app (`image.editInPhotoCraft`; not saved):
-/// each save of `path` goes into the fill of layer `id` that is still `paint`, else fill `index`.
+/// each save of `path` goes into that fill of layer `id`. Paints have no identity of their own, so
+/// the fill is told apart by what this link knows of it ([`linked_fill`]).
 #[derive(Clone, Debug)]
 pub struct ImageEdit {
     id: NodeId,
+    /// Where the fill was when last put or linked.
     index: usize,
-    /// The fill as last put (or written out): paints have no identity of their own, so this tells it
-    /// from another fill of the same image after a reorder.
+    /// The fill as last put or linked.
     paint: Paint,
+    /// Every image this link put in the fill, or found there: an undo can bring back any of them.
+    images: Vec<String>,
+    /// When last put or linked, another fill showed one of `images` (`shared`), or was `paint` itself
+    /// (`twin`): then only an unmoved, unchanged fill is surely this one.
+    shared: bool,
+    twin: bool,
+    /// A save waits, as the fill couldn't be told apart: linking the fill again puts it in.
+    held: bool,
     path: String,
-    /// The file as last put in the fill (or written); `None` once it can't be read.
+    /// The file as last put in the fill (or written); `None` while it's missing.
     stamp: Option<crate::file_access::Stamp>,
+}
+
+impl ImageEdit {
+    /// Mark fill `index` of `fills` as this link's fill, as it is now.
+    fn relink(&mut self, fills: &[Paint], index: usize) {
+        let Some(fill) = fills.get(index) else { return };
+        if let Some(key) = image_key(fill)
+            && !self.images.iter().any(|k| k == key)
+        {
+            self.images.push(key.to_string());
+        }
+        let others = || fills.iter().enumerate().filter(move |(i, _)| *i != index).map(|(_, p)| p);
+        self.shared = others().any(|p| image_key(p).is_some_and(|k| self.images.iter().any(|i| i == k)));
+        self.twin = others().any(|p| p == fill);
+        (self.index, self.paint, self.held) = (index, fill.clone(), false);
+    }
+}
+
+fn image_key(p: &Paint) -> Option<&str> {
+    match &p.kind {
+        PaintKind::Image(i) => Some(&i.image),
+        _ => None,
+    }
+}
+
+/// Where a link's fill is now ([`linked_fill`]).
+#[derive(Debug, PartialEq)]
+enum Found {
+    At(usize),
+    /// No fill shows an image of the link: the fill was removed or replaced.
+    Gone,
+    /// Several fills could be it.
+    Unclear,
+}
+
+/// The fill of `fills` that `edit` links: the only one showing one of its images, unless another
+/// did when it was linked; else the one unchanged at its place; else the only one unchanged
+/// anywhere (a reorder), unless another was its twin. Anything else is unclear, and no fill is
+/// guessed.
+fn linked_fill(fills: &[Paint], edit: &ImageEdit) -> Found {
+    let ours: Vec<usize> = (0..fills.len()).filter(|&i| image_key(&fills[i]).is_some_and(|k| edit.images.iter().any(|i| i == k))).collect();
+    let unchanged: Vec<usize> = ours.iter().copied().filter(|&i| fills[i] == edit.paint).collect();
+    match (&ours[..], &unchanged[..]) {
+        ([], _) => Found::Gone,
+        ([only], _) if !edit.shared => Found::At(*only),
+        _ if unchanged.contains(&edit.index) => Found::At(edit.index),
+        (_, [only]) if !edit.twin => Found::At(*only),
+        _ => Found::Unclear,
+    }
+}
+
+/// The folder Edit in PhotoCraft writes images to, which only this user can reach: on Linux and
+/// the BSDs, where the temporary folder is shared by every user, the user's runtime or cache folder.
+fn edits_dir() -> std::path::PathBuf {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|d| d.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir);
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    let base = std::env::temp_dir();
+    base.join("FigCraft image edits")
 }
 
 fn edit_in_photocraft(s: &mut Session, p: &Value) -> Result<Value> {
@@ -256,55 +328,68 @@ fn edit_in_photocraft(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => fills.iter().rposition(|x| matches!(x.kind, PaintKind::Image(_))),
         Some(_) => Some(req_index(cmd, p, "index")?),
     };
-    let Some((index, fill, PaintKind::Image(paint))) = index.and_then(|i| fills.get(i).map(|f| (i, f, &f.kind))) else {
+    let Some((index, Some(image))) = index.and_then(|i| fills.get(i).map(|f| (i, image_key(f)))) else {
         return Err(bad(cmd, "the layer has no image fill there"));
     };
-    let file = crate::asset_handoff::image_file(doc, &paint.image).map_err(|why| bad(cmd, why))?;
+    let file = crate::asset_handoff::image_file(doc, image).map_err(|why| bad(cmd, why))?;
     let ds = s.ds()?;
-    let linked = ds.image_edits.iter().find(|e| e.id == id && e.index == index);
+    // This fill's link, wherever a reorder left it; or one waiting because it lost track of its fill.
+    let linked = ds.image_edits.iter().position(|e| e.id == id && linked_fill(fills, e) == Found::At(index)).or_else(|| {
+        ds.image_edits
+            .iter()
+            .position(|e| e.id == id && (e.held || linked_fill(fills, e) != Found::At(e.index)) && e.images.iter().any(|k| k == image))
+    });
     let path = match (string(p, "path"), linked) {
         (Some(path), _) => path,
-        (None, Some(link)) => link.path.clone(),
+        (None, Some(i)) => ds.image_edits[i].path.clone(),
         (None, None) => {
-            let dir = std::env::temp_dir().join("FigCraft image edits");
+            let dir = edits_dir();
             crate::file_access::create_dir_all(&dir)?;
-            // One file per app, document, layer and fill, so two fills edited at once never share one.
-            let stem = crate::asset_handoff::file_stem(&file.hash);
-            let name = format!("{stem}-{}-{}-{}-{index}.{}", std::process::id(), ds.uid, id.0, file.ext);
-            dir.join(name).to_string_lossy().into_owned()
+            // A file of its own, never one left by another run: an editor may still have it open.
+            let stem = format!("{}-{}-{}-{index}", crate::asset_handoff::file_stem(&file.hash), ds.uid, id.0);
+            let taken = |p: &str| crate::file_access::exists(p) || ds.image_edits.iter().any(|e| e.path == p);
+            (0..)
+                .map(|n| {
+                    dir.join(if n == 0 { format!("{stem}.{}", file.ext) } else { format!("{stem}-{n}.{}", file.ext) }).to_string_lossy().into_owned()
+                })
+                .find(|p| !taken(p))
+                .unwrap_or_default()
         }
     };
-    let (image, format) = (paint.image.clone(), file.ext);
-    // Editing the same fill again reopens its file: writing over it would lose a save not taken in yet.
-    let (paint_linked, stamp) = match linked.filter(|link| link.path == path && crate::file_access::exists(&path)) {
-        Some(link) => (link.paint.clone(), link.stamp.clone()),
-        None => {
-            crate::file_access::write(&path, &file.bytes)?;
-            (fill.clone(), crate::file_access::stamp(&path).ok())
+    let (image, format, bytes) = (image.to_string(), file.ext, file.bytes.clone());
+    let fills = fills.clone();
+    let mut edits = std::mem::take(&mut s.ds_mut()?.image_edits);
+    let mut edit = match linked.map(|i| edits.remove(i)) {
+        // Editing the same fill again reopens its file: writing over it would lose a save not taken in
+        // yet, and one held back goes in now.
+        Some(mut link) if link.path == path && crate::file_access::exists(&path) => {
+            if link.held {
+                link.stamp = None;
+            }
+            link
+        }
+        _ => {
+            crate::file_access::write(&path, &bytes)?;
+            let stamp = crate::file_access::stamp(&path).ok();
+            ImageEdit {
+                id,
+                index,
+                paint: fills[index].clone(),
+                images: Vec::new(),
+                shared: false,
+                twin: false,
+                held: false,
+                path: path.clone(),
+                stamp,
+            }
         }
     };
-    let edits = &mut s.ds_mut()?.image_edits;
-    edits.retain(|e| e.id != id || e.index != index);
-    edits.push(ImageEdit { id, index, paint: paint_linked, path: path.clone(), stamp });
+    edit.relink(&fills, index);
+    edits.retain(|e| e.path != path);
+    edits.push(edit);
+    s.ds_mut()?.image_edits = edits;
     s.request_ui("open.photocraft", json!({"path": path}));
     Ok(json!({"path": path, "image": image, "format": format}))
-}
-
-/// The fill of `fills` that `edit` links: the one still as it was last put, at its place first, then
-/// wherever a reorder moved it; else one showing the same image (its settings changed since); else
-/// the image fill at its place (an undo put an older image there).
-fn linked_fill(fills: &[Paint], edit: &ImageEdit) -> Option<usize> {
-    fn key(p: &Paint) -> Option<&str> {
-        match &p.kind {
-            PaintKind::Image(i) => Some(i.image.as_str()),
-            _ => None,
-        }
-    }
-    let linked = key(&edit.paint);
-    let at = |test: &dyn Fn(&Paint) -> bool| fills.get(edit.index).filter(|p| test(p)).map(|_| edit.index).or_else(|| fills.iter().position(test));
-    at(&|p| *p == edit.paint)
-        .or_else(|| at(&|p| key(p).is_some() && key(p) == linked))
-        .or_else(|| fills.get(edit.index).filter(|p| key(p).is_some()).map(|_| edit.index))
 }
 
 /// The files the active document's image fills are being edited in (`image.editInPhotoCraft`).
@@ -312,7 +397,7 @@ pub fn edit_paths(s: &Session) -> Vec<String> {
     s.ds().map(|d| d.image_edits.iter().map(|e| e.path.clone()).collect()).unwrap_or_default()
 }
 
-/// Whether a file of [`edit_paths`] was saved, moved or deleted since it was last put in its fill.
+/// Whether a file of [`edit_paths`] was saved, removed or brought back since it was last put in its fill.
 pub fn edits_saved(s: &Session) -> bool {
     s.ds().is_ok_and(|d| d.image_edits.iter().any(|e| crate::file_access::stamp(&e.path).ok() != e.stamp))
 }
@@ -337,18 +422,30 @@ fn sync_edits(s: &mut Session, _: &Value) -> Result<Value> {
         if stamp == edit.stamp {
             return true;
         }
+        // A save may remove the file before writing the new one: the link waits for it to come back.
         if stamp.is_none() {
-            errors.push(format!("{} was moved or deleted: saving it no longer updates the layer", edit.path));
-            return false;
+            edit.stamp = None;
+            errors.push(format!("{} is missing: the layer updates when the image is saved there again", edit.path));
+            return true;
         }
         // A half-written save fails here and is read again once the editor finishes it (a new stamp).
         edit.stamp = stamp;
         let fills = ds.doc.node(edit.id).map(|n| &n.fills[..]).unwrap_or_default();
-        let Some(index) = linked_fill(fills, edit) else {
-            errors.push(format!("{}: the layer no longer has that image fill, so saving it no longer updates the layer", edit.path));
-            return false;
+        let index = match linked_fill(fills, edit) {
+            Found::At(index) => index,
+            Found::Gone => {
+                errors.push(format!("{}: the layer no longer has that image fill, so saving it no longer updates the layer", edit.path));
+                return false;
+            }
+            Found::Unclear => {
+                edit.held = true;
+                errors.push(format!(
+                    "{}: the layer shows this image in more than one fill and they changed, so the save waits: choose Edit in PhotoCraft on the fill again to put it there",
+                    edit.path
+                ));
+                return true;
+            }
         };
-        edit.index = index;
         let doc = ds.doc_mut();
         let put = super::create::read_path(&edit.path)
             .map_err(|e| e.to_string())
@@ -356,8 +453,8 @@ fn sync_edits(s: &mut Session, _: &Value) -> Result<Value> {
             .and_then(|(image, ..)| put_image(doc, &[edit.id], false, Some(index), &image).map_err(|e| e.to_string()));
         match put {
             Ok(_) => {
-                if let Some(fill) = doc.node(edit.id).and_then(|n| n.fills.get(index)) {
-                    edit.paint = fill.clone();
+                if let Some(n) = doc.node(edit.id) {
+                    edit.relink(&n.fills, index);
                 }
                 updated.push(json!({"id": edit.id, "path": edit.path}));
             }

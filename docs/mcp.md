@@ -415,13 +415,15 @@ ArtCraft Launcher's agents switch for FigCraft.
   specks and holds outlines closer to them. The layer is replaced, or hidden under the result with
   `keepOriginal`; one undo step. Returns `{ids}` (the groups), which become the selection.
   `image.editInPhotoCraft {ids? (one layer), index?, path?}` (Edit in PhotoCraft) writes the
-  layer's top image fill (or fill `index`) as its original file to `path` (default a folder among
-  the system's temporary files, which the write root must allow) and links the file to that fill;
-  it returns `{path, image, format}`. The desktop app opens the file in PhotoCraft; over MCP the
+  layer's top image fill (or fill `index`) as its original file to `path` (default a new file in
+  a `FigCraft image edits` folder only this user can reach: the temporary folder, or on Linux and the BSDs the runtime folder (`XDG_RUNTIME_DIR`) or `~/.cache`, which the write root must allow) and links the file to that fill;
+  it returns `{path, image, format}`. Linking the same fill again reopens its file. The desktop app opens the file in PhotoCraft; over MCP the
   agent edits the file itself. `image.syncEdits` then puts every linked file saved since into its
   fill, one undo step, keeping the fill's mode, crop and adjustments, and returns
-  `{updated: [{id, path}], errors}`: a file that was moved or deleted is unlinked, one that can't
-  be decoded yet is read again at its next save. The desktop app runs it when it notices the save.
+  `{updated: [{id, path}], errors}`. A missing file keeps its link until it is saved again; a
+  removed fill unlinks its file; when several fills show the image and the linked one changed or
+  moved so it can't be told apart, no fill is guessed: the save waits until that fill is linked
+  again. A file that can't be decoded yet is read again at its next save. The desktop app runs it when it notices the save.
 - Text props (`fontFamily`, `fontStyle`, `fontSize`, `lineHeight`, `letterSpacing`, `textDecoration`,
   `textCase`, `textFills`, `fontVariations`…) apply to the whole layer, or to chars `start`..`end`
   when given (`text.style {id, start, end, …}` does the same). Styled ranges come back as

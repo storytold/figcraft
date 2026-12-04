@@ -98,7 +98,7 @@ fn each_save_of_the_edited_file_updates_the_same_fill_as_one_undo_step() {
 }
 
 #[test]
-fn a_damaged_save_waits_for_the_next_and_a_removed_file_is_unlinked() {
+fn a_damaged_save_waits_for_the_next_and_a_missing_file_keeps_its_link() {
     let dir = folder("damaged");
     let (mut s, id) = placed();
     let path = dir.join("edit.png").to_string_lossy().into_owned();
@@ -115,11 +115,48 @@ fn a_damaged_save_waits_for_the_next_and_a_removed_file_is_unlinked() {
     save(&path, &png(2));
     assert_eq!(sync(&mut s)["updated"].as_array().unwrap().len(), 1);
 
+    // An editor that removes the file before writing the new one.
     std::fs::remove_file(&path).unwrap();
     let r = sync(&mut s);
-    assert!(r["errors"][0].as_str().unwrap().contains("moved or deleted"), "{r}");
-    assert!(edit_paths(&s).is_empty(), "the link goes");
+    assert!(r["errors"][0].as_str().unwrap().contains("missing"), "{r}");
+    assert_eq!(edit_paths(&s), std::slice::from_ref(&path), "the link waits for the file");
+    assert!(sync(&mut s)["errors"].as_array().unwrap().is_empty(), "and says so once");
+    save(&path, &png(3));
+    assert_eq!(sync(&mut s)["updated"].as_array().unwrap().len(), 1, "the file that came back is taken in");
+    assert_eq!(shown(&s, id), figcraft_format::image_hash(&png(3)));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_removed_fill_unlinks_its_file_and_no_other_fill_takes_the_save() {
+    let dir = folder("removed-fill");
+    let (mut s, id) = placed();
+    let path = dir.join("edit.png").to_string_lossy().into_owned();
+    s.execute("image.editInPhotoCraft", &json!({"ids": [id], "path": path})).unwrap();
+    s.execute("fill.add", &json!({"ids": [id], "color": "#FF0000"})).unwrap();
+    s.execute("fill.remove", &json!({"ids": [id], "index": 0})).unwrap();
+    let fills = s.doc().unwrap().node(id).unwrap().fills.clone();
+    save(&path, &png(2));
+    let r = sync(&mut s);
+    assert!(r["errors"][0].as_str().unwrap().contains("no longer has that image fill"), "{r}");
+    assert_eq!(s.doc().unwrap().node(id).unwrap().fills, fills, "the colour fill is left alone");
+    assert!(edit_paths(&s).is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_file_already_in_the_folder_is_never_written_over() {
+    let (mut s, id) = placed();
+    let first = s.execute("image.editInPhotoCraft", &json!({"ids": [id]})).unwrap()["path"].as_str().unwrap().to_string();
+    // As if another run left that file, still open in an editor with a save in it.
+    save(&first, &png(9));
+    s.ds_mut().unwrap().image_edits.clear();
+    let second = s.execute("image.editInPhotoCraft", &json!({"ids": [id]})).unwrap()["path"].as_str().unwrap().to_string();
+    assert_ne!(first, second);
+    assert_eq!(std::fs::read(&first).unwrap(), png(9), "the other file keeps its save");
+    for p in [first, second] {
+        let _ = std::fs::remove_file(p);
+    }
 }
 
 #[test]
@@ -212,4 +249,58 @@ fn a_fill_moved_past_another_of_the_same_image_keeps_its_saves() {
     assert_eq!(top.image, figcraft_format::image_hash(&png(2)), "and took the save");
     assert_eq!(images(&s, id)[0], original[0], "the plain fill now at its old place is left alone");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn when_two_fills_of_one_image_can_t_be_told_apart_the_save_waits_for_the_fill_to_be_chosen() {
+    let (mut s, id) = placed();
+    let top = s.doc().unwrap().node(id).unwrap().fills[0].clone();
+    s.execute("fill.add", &json!({"ids": [id], "paint": top})).unwrap();
+    let path = s.execute("image.editInPhotoCraft", &json!({"ids": [id], "index": 1})).unwrap()["path"].as_str().unwrap().to_string();
+    // The linked fill changes: the two fills no longer say which one was linked.
+    s.execute("image.adjust", &json!({"ids": [id], "index": 1, "preset": "vivid"})).unwrap();
+    let original = images(&s, id);
+    save(&path, &png(2));
+    let r = sync(&mut s);
+    assert!(r["errors"][0].as_str().unwrap().contains("the save waits"), "{r}");
+    assert_eq!(images(&s, id), original, "no fill is guessed");
+    let again = s.execute("image.editInPhotoCraft", &json!({"ids": [id], "index": 1})).unwrap()["path"].as_str().unwrap().to_string();
+    assert_eq!(again, path, "choosing the fill reopens its file");
+    assert_eq!(std::fs::read(&path).unwrap(), png(2), "with the save in it");
+    assert_eq!(sync(&mut s)["updated"].as_array().unwrap().len(), 1);
+    assert_eq!(images(&s, id), [original[0].clone(), figcraft_format::image_hash(&png(2))], "and the save goes into the chosen fill");
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn a_changed_fill_moved_past_another_of_its_image_takes_no_save_by_guess() {
+    let dir = folder("changed-moved");
+    let (mut s, id) = two_fills_of_one_image();
+    let path = dir.join("edit.png").to_string_lossy().into_owned();
+    s.execute("image.editInPhotoCraft", &json!({"ids": [id], "index": 0, "path": path})).unwrap();
+    s.execute("image.adjust", &json!({"ids": [id], "index": 0, "filters": {"contrast": 0.5}})).unwrap();
+    s.execute("fill.move", &json!({"ids": [id], "from": 0, "to": 1})).unwrap();
+    let original = images(&s, id);
+    save(&path, &png(2));
+    assert!(sync(&mut s)["errors"][0].as_str().unwrap().contains("the save waits"));
+    assert_eq!(images(&s, id), original, "the plain fill now at its old place isn't overwritten");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn reopening_a_moved_fill_opens_its_own_file() {
+    let (mut s, id) = two_fills_of_one_image();
+    let vivid = s.execute("image.editInPhotoCraft", &json!({"ids": [id], "index": 0})).unwrap()["path"].as_str().unwrap().to_string();
+    let plain = s.execute("image.editInPhotoCraft", &json!({"ids": [id], "index": 1})).unwrap()["path"].as_str().unwrap().to_string();
+    s.execute("fill.move", &json!({"ids": [id], "from": 0, "to": 1})).unwrap();
+    let reopened = s.execute("image.editInPhotoCraft", &json!({"ids": [id], "index": 1})).unwrap()["path"].as_str().unwrap().to_string();
+    assert_eq!(reopened, vivid, "the vivid fill, now on top, keeps its file");
+    save(&reopened, &png(2));
+    sync(&mut s);
+    let fills = &s.doc().unwrap().node(id).unwrap().fills;
+    let PaintKind::Image(top) = &fills[1].kind else { panic!() };
+    assert_eq!(top.image, figcraft_format::image_hash(&png(2)), "its save goes into it");
+    for p in [vivid, plain] {
+        let _ = std::fs::remove_file(p);
+    }
 }
