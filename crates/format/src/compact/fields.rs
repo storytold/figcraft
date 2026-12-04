@@ -542,6 +542,7 @@ fn eq_text_data(a: &TextData, b: &TextData) -> bool {
         && eq_vec_exact(&a.runs, &b.runs)
         && eq_opt_exact(&a.path, &b.path)
         && eq_opt_exact(&a.saved_breaks, &b.saved_breaks)
+        && eq_opt_exact(&a.saved_size, &b.saved_size)
 }
 
 pub(super) fn exact_kind_eq(a: &NodeKind, b: &NodeKind) -> bool {
