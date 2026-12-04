@@ -15,6 +15,13 @@ pub(super) fn remember(s: &mut Session, path: &str) {
     r.truncate(MAX_RECENT);
 }
 
+/// Take the recent files `drop` picks off the list, noting them as forgotten.
+fn forget(s: &mut Session, drop: impl Fn(&String) -> bool) {
+    let (gone, kept): (Vec<_>, _) = std::mem::take(&mut s.prefs.recent_files).into_iter().partition(|r| drop(r));
+    s.prefs.recent_files = kept;
+    s.prefs.forgotten_recents.extend(gone);
+}
+
 pub(super) fn open_recent(s: &mut Session, p: &Value) -> Result<Value> {
     use crate::file_access::{Access, allow, allowed};
     const CMD: &str = "file.openRecent";
@@ -22,10 +29,10 @@ pub(super) fn open_recent(s: &mut Session, p: &Value) -> Result<Value> {
     // or named: `index` counts the files listed.
     let listed = |r: &String| allowed(r, Access::Read);
     if p.get("clear").and_then(Value::as_bool) == Some(true) {
-        s.prefs.recent_files.retain(|r| !listed(r));
+        forget(s, listed);
     }
     if let Some(gone) = string(p, "remove") {
-        s.prefs.recent_files.retain(|r| *r != gone || !listed(r));
+        forget(s, |r| *r == gone && listed(r));
     }
     let path = match (string(p, "path"), num(p, "index")) {
         (Some(path), _) => {
@@ -40,7 +47,7 @@ pub(super) fn open_recent(s: &mut Session, p: &Value) -> Result<Value> {
     };
     if let Some(path) = path {
         if !crate::file_access::exists(&path) {
-            s.prefs.recent_files.retain(|r| *r != path);
+            forget(s, |r| *r == path);
             return Err(bad(CMD, format!("{path} no longer exists")));
         }
         return open(s, &json!({"path": path, "higherFigLimits": boolean(p, "higherFigLimits").unwrap_or(false)}));

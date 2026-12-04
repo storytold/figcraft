@@ -119,6 +119,25 @@ fn quitting_keeps_the_preferences_and_ends_the_live_sessions() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #3029: two app windows open at once each keep the list they read at start. The one that quits
+/// last keeps the other's new recent files, and doesn't bring back one it removed itself.
+#[test]
+fn a_second_window_quitting_keeps_the_first_ones_recent_files() {
+    let dir = root("recents");
+    let (old, new) = ("C:/designs/Old.figcraft".to_string(), "C:/designs/New.figcraft".to_string());
+    let mut first = start(&dir);
+    first.session.prefs.recent_files = vec![old.clone()];
+    crate::services::shutdown(&mut first, Some(&dir), None);
+
+    let (mut a, mut b) = (start(&dir), start(&dir));
+    assert!(a.run("file.openRecent", json!({"remove": old})).is_some());
+    b.session.prefs.recent_files.insert(0, new.clone());
+    crate::services::shutdown(&mut b, Some(&dir), None);
+    crate::services::shutdown(&mut a, Some(&dir), None);
+    assert_eq!(start(&dir).session.prefs.recent_files, [new], "the other window's file stays; the removed one stays gone");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #1290: the Linux portal opens every dialog where it likes, so the app keeps the folder itself.
 #[test]
 fn the_next_dialog_starts_in_the_folder_of_the_last_pick() {
