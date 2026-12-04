@@ -372,6 +372,12 @@ fn edit_in_photocraft(s: &mut Session, p: &Value) -> Result<Value> {
     let written = match reopen {
         Some(_) => None,
         None => {
+            let now = crate::file_access::stamp(&path).ok();
+            // Another spelling of the same file (relative, `..`, a link) counts as that file.
+            let held = |e: &ImageEdit| crate::file_access::same_file(&e.path, &path) && (e.held || now != e.stamp);
+            if now.is_some() && ds.image_edits.iter().any(held) {
+                return Err(bad(cmd, format!("{path} has a save that isn't in its fill yet: choose another file")));
+            }
             crate::file_access::write(&path, &file.bytes)?;
             Some(crate::file_access::stamp(&path).ok())
         }

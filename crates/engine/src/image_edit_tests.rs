@@ -434,7 +434,24 @@ fn a_file_a_failed_batch_wrote_is_not_taken_in_as_a_save() {
 }
 
 #[test]
-fn a_failed_batch_s_write_over_a_waiting_save_is_not_taken_in_either() {
+fn a_waiting_save_is_not_written_over_through_another_spelling_of_its_path() {
+    let dir = folder("spelling");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let (mut s, id) = placed();
+    let path = dir.join("edit.png").to_string_lossy().into_owned();
+    let other = dir.join("sub").join("..").join("edit.png").to_string_lossy().into_owned();
+    s.execute("image.editInPhotoCraft", &json!({"ids": [id], "path": path})).unwrap();
+    let original = shown(&s, id);
+    save(&path, &png(2));
+    assert!(s.execute("image.editInPhotoCraft", &json!({"ids": [id], "path": other})).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), png(2), "the waiting save is kept");
+    assert_eq!(sync(&mut s)["updated"].as_array().unwrap().len(), 1, "and still goes in");
+    assert_ne!(shown(&s, id), original);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_waiting_save_is_never_written_over_and_goes_in_after_a_failed_batch() {
     let dir = folder("batch-held");
     let (mut s, id) = two_identical_fills();
     let path = dir.join("edit.png").to_string_lossy().into_owned();
@@ -453,9 +470,11 @@ fn a_failed_batch_s_write_over_a_waiting_save_is_not_taken_in_either() {
         ]}),
     );
     assert!(failed.is_err());
-    assert_eq!(std::fs::read(&path).unwrap(), png(3), "the batch wrote over the waiting save");
-    assert!(!edits_saved(&s), "and its write is no save of the user's");
-    assert!(sync(&mut s)["updated"].as_array().unwrap().is_empty());
-    assert_eq!(images(&s, id), original, "so the rolled-back image doesn't come back");
+    assert_eq!(std::fs::read(&path).unwrap(), png(2), "the waiting save is never written over");
+    assert_eq!(images(&s, id), original, "the batch rolled back");
+    assert!(edits_saved(&s));
+    assert_eq!(sync(&mut s)["updated"].as_array().unwrap().len(), 1, "the waiting save still goes in");
+    let now = images(&s, id);
+    assert!(now[0] != original[0] && now[1] == original[1], "into its own fill");
     let _ = std::fs::remove_dir_all(dir);
 }
