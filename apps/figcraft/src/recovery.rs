@@ -439,6 +439,19 @@ pub fn recover(root: &Path, s: &mut Session) -> usize {
     recover_all(root, s).copies
 }
 
+/// Test hook: wait, up to a deadline, until no folder under `root` looks held. Another test's
+/// child between its `fork` and its `exec` can hold an ended run's lock for longer than
+/// `LOCK_WAIT` on a loaded machine (#3015).
+#[cfg(test)]
+pub fn wait_for_ended_runs(root: &Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let held =
+        || std::fs::read_dir(root).into_iter().flatten().flatten().any(|e| matches!(lock_folder(&e.path()), Err(std::fs::TryLockError::WouldBlock)));
+    while held() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Open the copies left by runs that ended without closing (folders under `root` whose lock is
 /// free, and copies directly in `root` from older versions) as unsaved documents. Each is kept
 /// until this run has its own copy of the document ([`Recovered::waiting`]); a copy of one of your

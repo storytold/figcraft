@@ -12,7 +12,7 @@ use figcraft_engine::Session;
 use figcraft_ui_egui::FigApp;
 use serde_json::json;
 
-use crate::recovery::{Recovery, recover};
+use crate::recovery::{Recovery, recover, wait_for_ended_runs};
 use crate::services::{Desktop, Start, mark_restoring, start_session};
 
 fn root(name: &str) -> PathBuf {
@@ -205,6 +205,7 @@ fn after_a_crash_unsaved_documents_come_back_beside_the_restored_tabs_and_a_quit
     r.write(&s, true);
     // Killed: the lock goes with the process. The next start gets both back, and the tab.
     drop(r);
+    wait_for_ended_runs(&recovery);
     let mut killed = next(&dir);
     assert_eq!(recover(&recovery, &mut killed), 2);
     assert_eq!(start_session(Some(&dir), &mut killed, false), Start::Restore);
@@ -212,7 +213,9 @@ fn after_a_crash_unsaved_documents_come_back_beside_the_restored_tabs_and_a_quit
     assert_eq!(killed.docs.iter().filter(|d| d.path.as_deref() == Some(paths[0].as_str()) && !d.is_dirty()).count(), 1, "the tab, as saved");
     mark_restoring(&dir, false);
     // A normal quit instead (Don't save was the answer, or there was nothing to ask): the
-    // copies go, and the saved file is all that comes back.
+    // copies go, and the saved file is all that comes back. (This run takes back the folder the
+    // recover above let go of, once it is free.)
+    wait_for_ended_runs(&recovery);
     let mut r = Recovery::start(&recovery).unwrap();
     r.write(&s, true);
     r.finish();
