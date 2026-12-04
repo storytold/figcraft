@@ -426,6 +426,10 @@ fn main() -> eframe::Result {
     // an agent started it. Nothing has been commented or drawn yet, so the name is in place before
     // anything can be signed.
     use_system_user_name(&mut session, asks_for_user_name(svc.has_settings(), port.is_some()), user_name::system);
+    if svc.prefs.is_none() {
+        // A first start never signed anything as "You", so no "You" message is this profile's.
+        session.prefs.was_default_name = false;
+    }
     figcraft_engine::keymap::set_custom(&session.prefs.shortcuts);
     let first_run = svc.prefs.is_none() && args.join.is_none();
     // Initialise the interface language before opening files, as startup can now show an import

@@ -293,15 +293,16 @@ fn author(s: &Session, p: &Value) -> String {
 }
 
 /// The old default author, when it still identifies `who` in this session: `who` is the local
-/// person (not an AI agent acting for them) whose real name has replaced `You`. Other people and
+/// person (not an AI agent acting for them) whose profile signed as `You` until a real name
+/// replaced it (`Prefs::was_default_name`). A profile that always had a name, other people and
 /// agents get no claim on placeholder-authored messages.
 ///
 /// A file can't say which `You` wrote a message: every person signed so before names came from the
-/// account. This grants nothing new: clearing Preferences ▸ Your name makes anyone `You` again, and
-/// `author` lets any caller act as any name, so authorship is attribution, not access control.
-/// Without the alias, a renamed person would lose their own old messages and reactions.
+/// account. The renamed person keeps exactly what they had as `You`, no more: `author` lets any
+/// caller act as any name, so authorship is attribution, not access control. Without the alias, a
+/// renamed person would lose their own old messages and reactions.
 pub fn legacy_default(s: &Session, who: &str) -> Option<&'static str> {
-    (s.agent.is_none() && who == user_name(s) && who != DEFAULT_AUTHOR).then_some(DEFAULT_AUTHOR)
+    (s.prefs.was_default_name && s.agent.is_none() && who == user_name(s) && who != DEFAULT_AUTHOR).then_some(DEFAULT_AUTHOR)
 }
 
 /// A new message by `who`, marked as an agent's when the command runs for one.
@@ -391,13 +392,15 @@ fn listed<'s>(cmd: &str, s: &'s Session, p: &Value, who: &str, people: &[&str]) 
         .collect())
 }
 
-/// Add the names `text` @mentions to `named` as `{name, known, you}`, each once.
-fn push_mentions(named: &mut Vec<Value>, text: &str, people: &[&str], user: &str) {
+/// Add the names `text` @mentions to `named` as `{name, known, you}`, each once; `you` counts
+/// `legacy_user` ([`legacy_default`]) as `user` too.
+fn push_mentions(named: &mut Vec<Value>, text: &str, people: &[&str], user: &str, legacy_user: Option<&str>) {
     // `known` and `you` follow from the name, so the name alone tells a repeat.
     let mut seen: std::collections::BTreeSet<String> = named.iter().filter_map(|v| v.get("name")?.as_str().map(str::to_string)).collect();
     for (name, known) in mentioned(text, people) {
         if seen.insert(name.to_string()) {
-            named.push(json!({"name": name, "known": known, "you": known && name.eq_ignore_ascii_case(user)}));
+            let you = [Some(user), legacy_user].into_iter().flatten().any(|u| name.eq_ignore_ascii_case(u));
+            named.push(json!({"name": name, "known": known, "you": known && you}));
         }
     }
 }
@@ -428,9 +431,9 @@ fn people_and_mentioned(doc: &Document, you: &str) -> Vec<String> {
 
 /// A message as JSON, with the names it @mentions: `{name, known, you}` each, resolved against
 /// `people` (`mentionable`); `known: false` is a name nobody in the file has.
-fn message_json(m: &Message, people: &[&str], user: &str) -> Value {
+fn message_json(m: &Message, people: &[&str], user: &str, legacy_user: Option<&str>) -> Value {
     let mut named: Vec<Value> = Vec::new();
-    push_mentions(&mut named, &m.text, people, user);
+    push_mentions(&mut named, &m.text, people, user, legacy_user);
     json!({
         "author": m.author, "agent": m.agent, "text": m.text, "created": m.created, "edited": m.edited,
         "reactions": m.reactions.iter().map(|r| json!({"emoji": r.emoji, "users": r.users})).collect::<Vec<_>>(),
@@ -443,13 +446,13 @@ fn message_json(m: &Message, people: &[&str], user: &str) -> Value {
 pub fn comment_json(doc: &Document, c: &Comment, user: &str, people: &[&str], legacy_user: Option<&str>) -> Value {
     let (x, y) = c.position(doc);
     let frame = frame_of(doc, c);
-    let mut v = message_json(&c.first, people, user);
+    let mut v = message_json(&c.first, people, user, legacy_user);
     let extra = json!({
         "id": c.id, "page": c.page, "pageName": doc.node(c.page).map(|n| n.name.as_str()),
         "x": x, "y": y, "anchor": c.anchor,
         "frame": frame, "frameName": frame.and_then(|f| doc.node(f)).map(|n| n.name.as_str()),
         "resolved": c.resolved, "unread": c.is_unread_as(user, legacy_user), "link": link(c.id),
-        "replies": c.replies.iter().map(|m| message_json(m, people, user)).collect::<Vec<_>>(),
+        "replies": c.replies.iter().map(|m| message_json(m, people, user, legacy_user)).collect::<Vec<_>>(),
     });
     if let (Some(m), Value::Object(e)) = (v.as_object_mut(), extra) {
         m.extend(e);
@@ -465,7 +468,7 @@ fn comment_brief_json(doc: &Document, c: &Comment, user: &str, people: &[&str], 
     // The names the whole thread @mentions, as `comment.list` reports them per message.
     let mut named = Vec::new();
     for m in c.messages() {
-        push_mentions(&mut named, &m.text, people, user);
+        push_mentions(&mut named, &m.text, people, user, legacy_user);
         if named.len() >= PROMPT_MAX_MENTIONS {
             break;
         }

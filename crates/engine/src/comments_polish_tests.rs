@@ -166,6 +166,35 @@ fn a_thread_mentioning_you_stays_mine_after_the_rename() {
 }
 
 #[test]
+fn an_at_you_mention_reports_the_renamed_person_as_you() {
+    let mut s = Session::new();
+    let c = add(&mut s, 0.0, 0.0, "Can @You check this?", "You");
+    s.execute("pref.userName", &json!({"name": "Ada"})).unwrap();
+    let listed = s.execute("comment.list", &json!({"page": "all"})).unwrap();
+    assert_eq!(listed["comments"][0]["mentions"][0]["you"], true, "comment.list: @You is the renamed person");
+    let prompt = s.execute("comment.prompt", &json!({"ids": [c]})).unwrap();
+    assert_eq!(prompt["comments"][0]["mentions"][0]["you"], true, "comment.prompt: the same");
+    let other = s.execute("comment.list", &json!({"page": "all", "author": "Lee"})).unwrap();
+    assert_eq!(other["comments"][0]["mentions"][0]["you"], false, "nobody else is @You");
+}
+
+#[test]
+fn a_profile_that_always_had_a_name_has_no_claim_on_you_messages() {
+    // Opening a shared file whose comments were signed with the default: someone who never signed
+    // as "You" in this profile cannot edit, delete or count them as theirs.
+    let mut s = Session::new();
+    let c = add(&mut s, 0.0, 0.0, "Can @You check this?", "You");
+    s.prefs.user_name = "Grace".into();
+    assert!(!s.prefs.was_default_name);
+    assert!(list(&mut s, json!({"page": "all", "filter": "mine"})).is_empty(), "not Mine");
+    assert!(s.execute("comment.edit", &json!({"id": c, "text": "No"})).is_err());
+    assert!(s.execute("comment.delete", &json!({"id": c})).is_err());
+    // A later rename keeps it that way: the profile still never was the default.
+    s.execute("pref.userName", &json!({"name": "Grace Hopper"})).unwrap();
+    assert!(s.execute("comment.edit", &json!({"id": c, "text": "No"})).is_err());
+}
+
+#[test]
 fn reactions_toggle_per_person() {
     let mut s = Session::new();
     let c = add(&mut s, 0.0, 0.0, "Ship it?", "You");
