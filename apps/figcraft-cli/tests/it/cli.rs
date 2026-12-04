@@ -391,3 +391,24 @@ fn an_unconfined_write_follows_a_symbolic_link() {
     assert!(written.starts_with(b"\x89PNG"), "the target holds the render, not the placeholder");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// `mcp --install` on a fresh setup, where the app's local server is off: the client is configured,
+/// and the CLI says that nothing listens on the port and how to turn the server on.
+#[test]
+fn installing_a_client_with_no_server_listening_says_how_to_turn_it_on() {
+    let d = tmp("mcp-install-first-run");
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let out = bin()
+        .args(["mcp", "--install", "codex", "--port", &port.to_string()])
+        .env("CODEX_HOME", &d)
+        .env("HOME", &d)
+        .env("USERPROFILE", &d)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let config = std::fs::read_to_string(d.join("config.toml")).unwrap();
+    assert!(config.contains(&port.to_string()), "{config}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains(&format!("Nothing is listening on 127.0.0.1:{port}")) && err.contains("turn on"), "{err}");
+    let _ = std::fs::remove_dir_all(&d);
+}

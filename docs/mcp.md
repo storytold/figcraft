@@ -128,13 +128,14 @@ built-in fonts. Attached, the app's own fonts apply. The browser build has no sy
 
 ## Configure a client
 
-By default, the desktop app starts its local control listener on `127.0.0.1:47800` when `prefs.mcp_enabled` is on (controlled from **Plugins ▸ Manage plugins… ▸ MCP**, **File ▸ Local MCP server…**, or the `app.mcp` / `pref.mcp` commands). You can configure LLM harnesses either from the **MCP** tab in **Plugins ▸ Manage plugins…** / **Local MCP server…** in the app (1-click **Configure** / **Update** / **Configure All** for **Antigravity**, **Claude Code**, **Claude Desktop**, and **Codex** on macOS, Linux, and Windows), or from the CLI:
+The desktop app starts its local control listener on `127.0.0.1:47800` when `prefs.mcp_enabled` is on. It is off on a fresh installation (controlled from **Plugins ▸ Manage plugins… ▸ MCP**, **Plugins ▸ Local MCP server…**, or the `app.mcp` / `pref.mcp` commands). You can configure LLM harnesses either from the **MCP** tab in **Plugins ▸ Manage plugins…** / **Local MCP server…** in the app (1-click **Configure** / **Update** / **Configure All** for **Antigravity**, **Claude Code**, **Claude Desktop**, and **Codex** on macOS, Linux, and Windows; configuring a harness there also turns the listener on), or from the CLI. The CLI can't turn on a running app's listener: when nothing answers on the port, `mcp --install` says so and how to turn it on.
 
 ```sh
 # Inspect harness MCP configuration status across macOS, Linux, and Windows
 figcraft-cli mcp --status
 
-# Automatically register/update FigCraft MCP in one or all harnesses (attached on port 47800 by default)
+# Automatically register/update FigCraft MCP in one or all harnesses (attached on port 47800 by default;
+# the app's local MCP server must be on for them to connect)
 figcraft-cli mcp --install antigravity
 figcraft-cli mcp --install claude-code
 figcraft-cli mcp --install claude-desktop

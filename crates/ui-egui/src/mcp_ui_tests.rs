@@ -209,3 +209,19 @@ fn development_tab_shows_and_clears_plugin_console_logs() {
     click(&mut u, clear);
     assert!(u.app.session.plugins.history.is_empty());
 }
+
+/// First run: the server is off by default, so configuring a client turns it on (started and saved)
+/// on the port the client was pointed at; when it's already on, nothing is restarted.
+#[test]
+fn configuring_a_client_turns_the_server_on() {
+    let log = Arc::new(Mutex::new(McpLog::default()));
+    let mut u = Ui::new(Session::new());
+    u.app.services = Box::new(MockMcpServices(log.clone()));
+    assert!(!u.app.session.prefs.mcp_enabled);
+    crate::dialogs::mcp_ui::serve_configured(&mut u.app);
+    assert!(u.app.session.prefs.mcp_enabled);
+    assert_eq!(log.lock().unwrap().applied, vec![(true, figcraft_engine::DEFAULT_MCP_PORT)]);
+    assert_eq!(log.lock().unwrap().saved.last().map(|p| p.mcp_enabled), Some(true));
+    crate::dialogs::mcp_ui::serve_configured(&mut u.app);
+    assert_eq!(log.lock().unwrap().applied.len(), 1);
+}

@@ -53,6 +53,14 @@ fn refresh_harness_cache(ui: &mut egui::Ui, cache_id: egui::Id, active_port: u16
     cache
 }
 
+/// A configured client attaches to the local server, so configuring one turns the server on
+/// (it is off by default) rather than leaving the client pointed at a port nothing listens on.
+pub(crate) fn serve_configured(app: &mut FigApp) {
+    if !app.session.prefs.mcp_enabled {
+        app.run("pref.mcp", json!({"enabled": true}));
+    }
+}
+
 /// Draw the responsive Local MCP Server controls and LLM harness cards inside `ui`.
 pub(crate) fn body(app: &mut FigApp, ui: &mut egui::Ui, t: &Tokens) {
     let avail_w = ui.available_width();
@@ -191,6 +199,9 @@ pub(crate) fn body(app: &mut FigApp, ui: &mut egui::Ui, t: &Tokens) {
                         Err(e) => last_err = Some(e),
                     }
                 }
+                if ok_count > 0 {
+                    serve_configured(app);
+                }
                 cache = refresh_harness_cache(ui, cache_id, active_port);
                 if let Some(e) = last_err {
                     app.show_error(e);
@@ -232,6 +243,7 @@ pub(crate) fn body(app: &mut FigApp, ui: &mut egui::Ui, t: &Tokens) {
                         match install(kind, &cli_bin, Some(active_port)) {
                             Ok(res) => {
                                 installed_any = true;
+                                serve_configured(app);
                                 app.toast(trf("Configured {name} ({path})", &[("name", &h.label), ("path", &res.config_path.display())]));
                             }
                             Err(e) => app.show_error(e),

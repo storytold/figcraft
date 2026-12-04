@@ -199,6 +199,15 @@ fn mcp_harness(status: bool, install_target: Option<&str>, port: u16) -> CliResu
             let res = install(kind, &cli, opt_port).map_err(CliError::Failed)?;
             println!("Configured {} ({}) -> {}", kind.label(), kind.id(), res.config_path.display());
         }
+        // The app's local server is off by default and only the app can turn it on: say so when
+        // nothing answers, rather than leave the clients pointed at a closed port.
+        if let Some(port) = opt_port
+            && std::net::TcpStream::connect_timeout(&(std::net::Ipv4Addr::LOCALHOST, port).into(), std::time::Duration::from_millis(500)).is_err()
+        {
+            eprintln!(
+                "Nothing is listening on 127.0.0.1:{port} yet. In FigCraft, open Plugins > Local MCP server and turn on the local MCP control server (on port {port}), or start the app with `figcraft --control {port}`."
+            );
+        }
     }
     if status || install_target.is_none() {
         let statuses = inspect_all(&cli, opt_port);
