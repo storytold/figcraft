@@ -12,6 +12,10 @@
 //! along the projected ring: a ring with projected area follows its curve, while a ring seen
 //! nearly edge on follows the pointer's movement along its line. The press begins one interaction
 //! and the release commits it, so a whole drag is one undo step.
+//!
+//! At rest each ring's back half (the part behind the layer's plane) is dimmed, and a 3D-panel
+//! edit keeps the gizmo on screen. While a ring is dragged it is drawn alone, with its glow, until
+//! the release.
 
 use egui::{Color32, Pos2, Shape, Stroke, Vec2};
 use figcraft_doc::{Document, EffectKind, Node, NodeId, Transform3D};
@@ -109,6 +113,10 @@ pub(crate) struct Geometry {
     pub centre: Pos2,
     /// The X, Y and Z rings' screen points; each closes back to its first point.
     pub rings: [Vec<Pos2>; 3],
+    /// Each point's height out of the layer's plane, in ring radii, positive toward the viewer at
+    /// rest. The X and Y rings cross the plane, so their halves can be shaded; the Z ring lies in
+    /// it and is always at zero.
+    pub depths: [Vec<f64>; 3],
 }
 
 impl Geometry {
@@ -241,21 +249,28 @@ pub(crate) fn projected(app: &FigApp, doc: &Document, id: NodeId) -> Option<Geom
     };
     let centre = to_screen(Point::new(origin.x + depth_offset.0, origin.y + depth_offset.1));
     let ring = |axis: Axis| {
-        (0..RING_POINTS)
-            .map(|i| {
-                let angle = std::f64::consts::TAU * i as f64 / RING_POINTS as f64;
-                let (sin, cos) = angle.sin_cos();
-                let p = match axis {
-                    Axis::X => [0.0, cos, sin],
-                    Axis::Y => [cos, 0.0, sin],
-                    Axis::Z => [cos, sin, 0.0],
-                };
-                let q = rotated(&rotation, p);
-                to_screen(Point::new(origin.x + depth_offset.0 + q[0] * radius, origin.y + depth_offset.1 + q[1] * radius))
-            })
-            .collect()
+        let mut points = Vec::with_capacity(RING_POINTS);
+        let mut depths = Vec::with_capacity(RING_POINTS);
+        for i in 0..RING_POINTS {
+            let angle = std::f64::consts::TAU * i as f64 / RING_POINTS as f64;
+            let (sin, cos) = angle.sin_cos();
+            let p = match axis {
+                Axis::X => [0.0, cos, sin],
+                Axis::Y => [cos, 0.0, sin],
+                Axis::Z => [cos, sin, 0.0],
+            };
+            let q = rotated(&rotation, p);
+            points.push(to_screen(Point::new(origin.x + depth_offset.0 + q[0] * radius, origin.y + depth_offset.1 + q[1] * radius)));
+            // The point's height out of the layer's plane: the X and Y rings cross it, the Z ring
+            // lies in it.
+            depths.push(p[2]);
+        }
+        (points, depths)
     };
-    Some(Geometry { centre, rings: [ring(Axis::X), ring(Axis::Y), ring(Axis::Z)] })
+    let (x, x_depth) = ring(Axis::X);
+    let (y, y_depth) = ring(Axis::Y);
+    let (z, z_depth) = ring(Axis::Z);
+    Some(Geometry { centre, rings: [x, y, z], depths: [x_depth, y_depth, z_depth] })
 }
 
 /// The gizmo's shapes for layer `id`: the X, Y and Z rings, with `highlight` drawn as the active
@@ -265,25 +280,96 @@ pub(crate) fn gizmo_shapes(app: &FigApp, doc: &Document, id: NodeId, highlight: 
     shapes(app, doc, id, &tokens, highlight)
 }
 
-/// [`gizmo_shapes`] with the colours the canvas draws with now. The active ring goes last, with a
-/// wide translucent glow under a thicker stroke, so it stays on top of the other two.
+/// [`gizmo_shapes`] with the colours the canvas draws with now. A resting ring's back half is
+/// dimmed; the active ring goes last, with a wide translucent glow under a thicker stroke. While
+/// a ring is dragged, only it and its glow show.
 fn shapes(app: &FigApp, doc: &Document, id: NodeId, tokens: &Tokens, highlight: Option<Axis>) -> Vec<Shape> {
     let Some(g) = projected(app, doc, id) else { return Vec::new() };
-    let mut out = Vec::with_capacity(5);
-    let mut active = None;
-    for (axis, ring) in Axis::ALL.into_iter().zip(g.rings) {
+    let drag = app.canvas.gizmo3d.map(|d| d.axis);
+    let active = drag.or(highlight);
+    let mut out = Vec::with_capacity(8);
+    let mut lit = None;
+    for axis in Axis::ALL {
+        if active == Some(axis) {
+            lit = Some(axis);
+            continue;
+        }
+        // The other rings step aside while the pointer owns one.
+        if drag.is_some() {
+            continue;
+        }
         let colour = ring_colour(axis, tokens);
-        if highlight == Some(axis) {
-            active = Some((ring, colour));
-        } else {
-            out.push(Shape::closed_line(ring, Stroke::new(WIDTH, colour)));
+        let (front, back) = ring_runs(g.ring(axis), &g.depths[axis.index()]);
+        // The back half first, so the front half wins where the two overlap at rest.
+        for run in back {
+            out.push(Shape::line(run, Stroke::new(WIDTH, dim(colour, tokens))));
+        }
+        for run in front {
+            out.push(Shape::line(run, Stroke::new(WIDTH, colour)));
         }
     }
-    if let Some((ring, colour)) = active {
+    if let Some(axis) = lit {
+        let colour = ring_colour(axis, tokens);
+        let ring = g.ring(axis).to_vec();
         out.push(Shape::closed_line(ring.clone(), Stroke::new(GLOW_WIDTH, colour.gamma_multiply(GLOW_ALPHA))));
         out.push(Shape::closed_line(ring, Stroke::new(ACTIVE_WIDTH, colour)));
     }
     out
+}
+
+/// The segments of a closed ring on each side of the layer plane: the runs in front of it and the
+/// runs behind it. A ring that never leaves the plane (the Z ring) comes back as one closed front
+/// run. Segments join at their shared point, so the halves meet without a gap.
+fn ring_runs(points: &[Pos2], depths: &[f64]) -> (Vec<Vec<Pos2>>, Vec<Vec<Pos2>>) {
+    let n = points.len();
+    if n < 2 || depths.len() != n {
+        return (Vec::new(), Vec::new());
+    }
+    // A segment belongs to the side its midpoint is on. Depth zero counts as in front, so the Z
+    // ring stays at full colour.
+    let front = |i: usize| (depths[i] + depths[(i + 1) % n]) * 0.5 >= 0.0;
+    let Some(start) = (0..n).find(|&i| front(i) != front((i + n - 1) % n)) else {
+        let mut all = points.to_vec();
+        all.push(points[0]);
+        return if front(0) { (vec![all], Vec::new()) } else { (Vec::new(), vec![all]) };
+    };
+    let mut front_runs: Vec<Vec<Pos2>> = Vec::new();
+    let mut back_runs: Vec<Vec<Pos2>> = Vec::new();
+    let mut run = vec![points[start]];
+    let mut side = front(start);
+    for k in 0..n {
+        let i = (start + k) % n;
+        if front(i) != side {
+            let done = std::mem::take(&mut run);
+            if side {
+                front_runs.push(done)
+            } else {
+                back_runs.push(done)
+            };
+            run.push(points[i]);
+            side = front(i);
+        }
+        run.push(points[(i + 1) % n]);
+    }
+    let done = std::mem::take(&mut run);
+    if side {
+        front_runs.push(done)
+    } else {
+        back_runs.push(done)
+    };
+    (front_runs, back_runs)
+}
+
+/// A resting ring's back half: its colour blended toward the theme's neutral secondary text tone,
+/// so it reads as less saturated rather than merely translucent.
+fn dim(colour: Color32, tokens: &Tokens) -> Color32 {
+    const DIM: f32 = 0.55;
+    let mix = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * DIM).round() as u8;
+    Color32::from_rgb(
+        mix(colour.r(), tokens.text_secondary.r()),
+        mix(colour.g(), tokens.text_secondary.g()),
+        mix(colour.b(), tokens.text_secondary.b()),
+    )
 }
 
 /// The theme colour of ring `axis`.
@@ -296,22 +382,25 @@ fn ring_colour(axis: Axis, tokens: &Tokens) -> Color32 {
 }
 
 /// Whether the selection's chrome shows right now (the gizmo appears only with it). A gizmo drag
-/// keeps its own interaction open, which is not the selection drag this hides for.
+/// and a 3D-panel edit keep their interaction open, which is not the selection drag this hides
+/// for. A field scrub hides the rest of the selection chrome, but a 3D edit keeps the gizmo: it is
+/// what shows the rotation being scrubbed.
 fn chrome_shown(app: &FigApp, ctx: &egui::Context) -> bool {
     if app.session.tool.dev_mode {
         return false;
     }
     let Ok(ds) = app.session.ds() else { return false };
+    let editing_3d = ds.interaction.as_ref().is_some_and(|it| matches!(it.label.as_str(), "3D transform" | "Effect"));
     ds.selection.len() == 1
         && ds.text_edit.is_none()
         && ds.vector_edit.is_none()
-        && (ds.interaction.is_none() || app.canvas.gizmo3d.is_some())
+        && (ds.interaction.is_none() || editing_3d || app.canvas.gizmo3d.is_some())
         && app.session.tool.overlay.measure_box.is_none()
-        && !app.hides_selection(ctx)
+        && (!app.hides_selection(ctx) || editing_3d)
 }
 
 /// The one selected layer whose gizmo shows right now, if any.
-fn shown_layer(app: &FigApp, ctx: &egui::Context) -> Option<NodeId> {
+pub(crate) fn shown_layer(app: &FigApp, ctx: &egui::Context) -> Option<NodeId> {
     if !chrome_shown(app, ctx) {
         return None;
     }

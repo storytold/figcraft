@@ -182,10 +182,12 @@ filled sphere, only the rings. Dragging a ring rotates the layer about that ring
 projected ring curve: X ring → world X, Y ring → world Y, Z ring → world Z. At identity that changes
 only the matching field; once the layer is rotated the same drag composes a world-axis rotation, so
 all three panel values can change. Dragging across the curve rather than along it contributes little
-or nothing. The ring under the pointer, or the ring being dragged, draws thicker with a soft glow so
-the axis that will rotate is clear. The drag is one undo step and consumes the press, so it does not
-also start a selection drag. The gizmo is hidden in Dev Mode, while editing text or vectors, while
-measuring, while the selection is hidden, and while a selection drag is in progress.
+or nothing. The half of each resting ring behind the layer plane is dimmed and desaturated; the
+front half keeps the full colour. The ring under the pointer, or the ring being dragged, draws
+thicker with a soft glow, and during the drag only that ring is shown. The drag is one undo step and
+consumes the press, so it does not also start a selection drag. Editing the rotation from the panel
+or its cube keeps the gizmo visible; it is hidden in Dev Mode, while editing text or vectors, while
+measuring, while the selection is hidden, and during a selection drag.
 
 The solid hover and selection outline follows the projected shape, including paths such as ellipses
 and vectors. The dashed transform box, the corner handles and the size badge stay on the layer's 2D
@@ -270,7 +272,9 @@ session in the running app. The automated tests are:
   the three true projected rings and their identity/rotated orientations, hover/active glow and
   thickness, ring drags that follow the projected curve and compose a world-axis rotation, the
   observed `[60,60,0]` pink-drag result, perpendicular movement contributing nothing, one undo step,
-  the projected solid outline versus the 2D transform box, and shaped outlines such as ellipses.
+  depth-dimmed back halves, only the active ring during a drag, the gizmo staying visible through
+  panel edits, the projected solid outline versus the 2D transform box, and shaped outlines such as
+  ellipses.
 - The doc marquee tests cover a projected diamond corner outside the 2D box and a back-face-off
   layer.
 

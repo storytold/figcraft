@@ -7,7 +7,7 @@ use figcraft_engine::Session;
 use figcraft_geom::Point;
 use serde_json::{Value, json};
 
-use super::gizmo3d::{Axis, Geometry, gizmo_shapes, highlighted_ring, projected};
+use super::gizmo3d::{Axis, Geometry, gizmo_shapes, highlighted_ring, projected, shown_layer};
 use crate::layers_drag_tests::Ui;
 
 fn id(v: Value) -> NodeId {
@@ -99,23 +99,82 @@ fn a_hidden_layer_has_no_gizmo() {
     assert!(gizmo_shapes(&u.app, &doc, n, None).is_empty(), "a hidden layer draws no gizmo");
 }
 
-/// The gizmo draws one closed ring for each rotation axis.
+/// The gizmo draws all three rings, with the X and Y rings split into their two depth runs.
 #[test]
-fn a_layer_with_a_3d_effect_gets_three_rings() {
+fn a_layer_with_a_3d_effect_draws_three_depth_shaded_rings() {
+    let mut s = Session::new();
+    let n = rectangle(&mut s);
+    transform(&mut s, n, [45.0, 0.0, 0.0], [50.0, 50.0]);
+    s.execute("select.set", &json!({"ids": [n]})).unwrap();
+    let u = Ui::new(s);
+    let g = geometry(&u, n);
+    assert_eq!(g.rings.len(), 3, "one ring for each axis");
+    for (i, ring) in g.rings.iter().enumerate() {
+        assert!(ring.len() > 8, "ring {i} is a smooth closed line");
+    }
+    let doc = u.app.session.doc().unwrap().clone();
+    let shapes = gizmo_shapes(&u.app, &doc, n, None);
+    // The X and Y rings cross the layer plane once each way, so each is two runs; the Z ring
+    // lies in the plane and stays one closed line.
+    assert_eq!(shapes.len(), 5, "two depth runs for X and Y, one ring for Z");
+    for (i, ring) in shapes.iter().enumerate() {
+        match ring {
+            Shape::Path(path) => assert!(path.points.len() > 8, "shape {i} is a smooth run"),
+            other => panic!("shape {i} is a line, got {other:?}"),
+        }
+    }
+}
+
+/// A resting ring's back half is dimmer and less saturated than its front half; the Z ring, which
+/// lies in the layer's plane, keeps its full colour.
+#[test]
+fn a_resting_ring_dims_its_back_half() {
     let mut s = Session::new();
     let n = rectangle(&mut s);
     transform(&mut s, n, [45.0, 0.0, 0.0], [50.0, 50.0]);
     s.execute("select.set", &json!({"ids": [n]})).unwrap();
     let u = Ui::new(s);
     let doc = u.app.session.doc().unwrap().clone();
+    let g = geometry(&u, n);
+    let plain = gizmo_shapes(&u.app, &doc, n, None);
+    // The X ring is still edge on: its two depth runs are the shapes on the vertical line.
+    let line: Vec<egui::Color32> = plain
+        .iter()
+        .filter(|s| matches!(s, Shape::Path(path) if path.points.iter().all(|p| (p.x - g.centre.x).abs() < 0.01)))
+        .map(stroke_colour)
+        .collect();
+    assert_eq!(line.len(), 2, "the X ring's front and back halves are both drawn");
+    let x_lit = gizmo_shapes(&u.app, &doc, n, Some(Axis::X));
+    let front = stroke_colour(&x_lit[x_lit.len() - 1]);
+    assert!(line.contains(&front), "the front half keeps the ring's colour");
+    let back = *line.iter().find(|c| **c != front).expect("a dimmed back half");
+    let chroma = |c: egui::Color32| c.r().max(c.g()).max(c.b()) - c.r().min(c.g()).min(c.b());
+    assert!(chroma(back) < chroma(front), "the back half is less saturated: {back:?} against {front:?}");
+
+    // The Z ring lies in the layer's plane, so it never dims.
+    let z_lit = gizmo_shapes(&u.app, &doc, n, Some(Axis::Z));
+    let full = stroke_colour(&z_lit[z_lit.len() - 1]);
+    let z = plain.iter().find(|s| matches!(s, Shape::Path(path) if path.points.len() > 90)).expect("the Z ring is drawn whole");
+    assert_eq!(stroke_colour(z), full, "the Z ring stays at full colour");
+}
+
+/// At identity the X and Y rings project onto themselves, so both halves overlap; drawing them
+/// must not trip over the shared points.
+#[test]
+fn identity_ring_halves_overlap_without_a_problem() {
+    let mut s = Session::new();
+    let n = rectangle(&mut s);
+    transform(&mut s, n, [0.0; 3], [50.0, 50.0]);
+    s.execute("select.set", &json!({"ids": [n]})).unwrap();
+    let u = Ui::new(s);
+    let doc = u.app.session.doc().unwrap().clone();
+    let g = geometry(&u, n);
     let shapes = gizmo_shapes(&u.app, &doc, n, None);
-    assert_eq!(shapes.len(), 3, "one ring for each axis");
-    for (i, ring) in shapes.iter().enumerate() {
-        match ring {
-            Shape::Path(path) => assert!(path.points.len() > 8, "ring {i} is a smooth closed line"),
-            other => panic!("ring {i} is a closed line, got {other:?}"),
-        }
-    }
+    assert_eq!(shapes.len(), 5, "each edge-on ring keeps its two overlapping halves");
+    let x_runs: Vec<&Shape> =
+        shapes.iter().filter(|s| matches!(s, Shape::Path(path) if path.points.iter().all(|p| (p.x - g.centre.x).abs() < 0.01))).collect();
+    assert_eq!(x_runs.len(), 2, "the X ring is drawn as its front and back run");
+    assert_ne!(stroke_colour(x_runs[0]), stroke_colour(x_runs[1]), "the overlapping halves still shade differently");
 }
 
 /// The path stroke of a ring shape.
@@ -146,18 +205,18 @@ fn a_highlighted_ring_draws_a_glow_and_a_thicker_stroke() {
     let doc = u.app.session.doc().unwrap().clone();
     let plain = gizmo_shapes(&u.app, &doc, n, None);
     let lit = gizmo_shapes(&u.app, &doc, n, Some(Axis::X));
-    assert_eq!(plain.len(), 3, "three rings at rest");
-    assert_eq!(lit.len(), 4, "the active ring adds its glow beside its thicker stroke");
+    assert_eq!(plain.len(), 5, "the X and Y rings split into front and back runs; the Z ring stays whole");
+    assert_eq!(lit.len(), plain.len(), "the active ring's two runs become its glow and its thicker stroke");
     let widest_plain = plain.iter().map(|s| stroke(s).width).fold(0.0, f32::max);
     // The active ring is drawn last: its glow, then its stroke.
-    let glow = stroke(&lit[2]);
-    let active = stroke(&lit[3]);
+    let glow = stroke(&lit[lit.len() - 2]);
+    let active = stroke(&lit[lit.len() - 1]);
     assert!(glow.width > active.width, "the glow is wider than the active stroke: {} then {}", glow.width, active.width);
     assert!(active.width > widest_plain, "the active stroke is wider than a resting ring: {} then {widest_plain}", active.width);
-    assert!(stroke_colour(&lit[2]).a() < 255, "the glow is translucent");
-    assert_eq!(stroke_colour(&lit[3]).a(), 255, "the active stroke keeps the ring's colour");
+    assert!(stroke_colour(&lit[lit.len() - 2]).a() < 255, "the glow is translucent");
+    assert_eq!(stroke_colour(&lit[lit.len() - 1]).a(), 255, "the active stroke keeps the ring's colour");
     let g = geometry(&u, n);
-    for shape in &lit[2..] {
+    for shape in &lit[lit.len() - 2..] {
         match shape {
             Shape::Path(path) => assert_eq!(path.points, g.rings[0], "the highlight is on the X ring"),
             other => panic!("a ring is a closed line, got {other:?}"),
@@ -205,6 +264,53 @@ fn the_active_drag_ring_stays_highlighted() {
     u.frame(vec![egui::Event::PointerMoved(y_ring)]);
     let doc = u.app.session.doc().unwrap().clone();
     assert_eq!(highlighted_ring(&u.app, &doc, n, &u.ctx), Some(Axis::Y), "after the release the highlight follows the pointer");
+}
+
+/// While a ring is dragged it is the only one drawn, with its glow; the others come back on
+/// release.
+#[test]
+fn a_gizmo_drag_draws_only_the_active_ring() {
+    let mut s = Session::new();
+    let n = rectangle(&mut s);
+    transform(&mut s, n, [0.0; 3], [50.0, 50.0]);
+    s.execute("select.set", &json!({"ids": [n]})).unwrap();
+    let mut u = Ui::new(s);
+    let g = geometry(&u, n);
+    let start = g.rings[2][12];
+    u.button(start, true);
+    let doc = u.app.session.doc().unwrap().clone();
+    let during = gizmo_shapes(&u.app, &doc, n, None);
+    assert_eq!(during.len(), 2, "the drag shows its ring and its glow only");
+    let glow = stroke(&during[0]);
+    let active = stroke(&during[1]);
+    assert!(glow.width > active.width, "the glow is under the active ring");
+    match &during[1] {
+        Shape::Path(path) => assert_eq!(path.points, g.rings[2], "only the dragged Z ring is drawn"),
+        other => panic!("a ring is a closed line, got {other:?}"),
+    }
+
+    u.button(start, false);
+    let doc = u.app.session.doc().unwrap().clone();
+    let after = gizmo_shapes(&u.app, &doc, n, None);
+    assert_eq!(after.len(), 5, "the other rings return on release");
+}
+
+/// A panel 3D edit keeps the gizmo while its interaction is open; a selection drag still hides it.
+#[test]
+fn panel_3d_edits_keep_the_gizmo_visible() {
+    let mut s = Session::new();
+    let n = rectangle(&mut s);
+    transform(&mut s, n, [0.0; 3], [50.0, 50.0]);
+    s.execute("select.set", &json!({"ids": [n]})).unwrap();
+    let mut u = Ui::new(s);
+    for label in ["3D transform", "Effect"] {
+        u.app.session.begin_interaction(label).unwrap();
+        assert_eq!(shown_layer(&u.app, &u.ctx), Some(n), "a {label} interaction keeps the gizmo");
+        u.app.session.commit_interaction().unwrap();
+    }
+    u.app.session.begin_interaction("Move").unwrap();
+    assert_eq!(shown_layer(&u.app, &u.ctx), None, "a Move gesture hides the gizmo");
+    u.app.session.commit_interaction().unwrap();
 }
 
 /// At rest the X and Y rings are edge on: a vertical and a horizontal line through the origin,
