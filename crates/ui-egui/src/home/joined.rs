@@ -68,9 +68,11 @@ pub(crate) fn prune_previews(dir: &Path, files: &[JoinedFile]) {
     for e in entries.flatten() {
         let path = e.path();
         // Only a file named as these previews are: anything else there isn't this list's to remove.
-        let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().into_owned()) else { continue };
+        let name = e.file_name().to_string_lossy().into_owned();
+        // A `.json.tmp` is what a write that never finished left behind (`write_private`), holding pixels too.
+        let Some(stem) = name.strip_suffix(".png").or_else(|| name.strip_suffix(".json.tmp")) else { continue };
         let ours = stem.len() == 16 && stem.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-        if ours && path.extension().is_some_and(|x| x == "png") && !files.iter().any(|f| f.preview_key() == stem) {
+        if ours && !files.iter().any(|f| f.preview_key() == stem) {
             let _ = std::fs::remove_file(path);
         }
     }
