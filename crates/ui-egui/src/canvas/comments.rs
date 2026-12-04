@@ -232,8 +232,15 @@ struct Pin {
 }
 
 impl Pin {
-    fn of(c: &Comment, me: &str, at: Pos2) -> Self {
-        Pin { id: c.id, author: c.first.author.clone(), resolved: c.resolved, unread: c.is_unread(me), mine: c.first.author == me, at }
+    fn of(c: &Comment, me: &str, legacy_user: Option<&str>, at: Pos2) -> Self {
+        Pin {
+            id: c.id,
+            author: c.first.author.clone(),
+            resolved: c.resolved,
+            unread: c.is_unread(me),
+            mine: figcraft_doc::is_user(&c.first.author, me, legacy_user),
+            at,
+        }
     }
 }
 
@@ -242,9 +249,10 @@ impl Pin {
 fn pins(app: &FigApp) -> Vec<Pin> {
     let Ok(ds) = app.session.ds() else { return Vec::new() };
     let me = me(app);
+    let legacy = cc::legacy_default(&app.session, &me);
     let cu = &app.ui.comments;
     let q = Query { page: Some(ds.page), filter: cu.filter, ..Query::default() };
-    let mut list = cc::query(&ds.doc, &q, &me);
+    let mut list = cc::query(&ds.doc, &q, &me, legacy);
     list.reverse();
     if let Some(c) = cu.open.and_then(|o| ds.doc.comment(o)).filter(|c| c.page == ds.page && !list.iter().any(|x| x.id == c.id)) {
         list.push(c);
@@ -260,7 +268,7 @@ fn pins(app: &FigApp) -> Vec<Pin> {
                     app.to_screen(x, y)
                 }
             };
-            Pin::of(c, &me, at)
+            Pin::of(c, &me, legacy, at)
         })
         .collect()
 }
@@ -1078,6 +1086,7 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
     let page = ds.page;
     let doc = ds.doc.clone();
     let me = me(app);
+    let legacy = cc::legacy_default(&app.session, &me);
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.add_space(16.0);
@@ -1136,7 +1145,7 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
     ui.add_space(8.0);
     let search = app.ui.comments.search.clone();
     let q = Query { page: None, frame: None, filter: app.ui.comments.filter, sort: app.ui.comments.sort, text: &search };
-    let list = cc::query(&doc, &q, &me);
+    let list = cc::query(&doc, &q, &me, legacy);
     if list.is_empty() {
         let (title, sub) = if doc.comments.iter().any(|c| doc.pages.contains(&c.page)) {
             (tr("No matching comments"), tr("Try another search or filter."))
@@ -1230,16 +1239,17 @@ pub fn presenter(app: &mut FigApp, ctx: &egui::Context, frame: NodeId, place: cr
     let doc = ds.doc.clone();
     let Some(fb) = doc.world_bounds(frame) else { return };
     let me = me(app);
+    let legacy = cc::legacy_default(&app.session, &me);
     let open = app.ui.comments.open;
     // The frame as designed maps onto the frame as presented.
     let to_screen = |(x, y): (f64, f64)| place.pt(place.page_min.0 + x - fb.x0, place.page_min.1 + y - fb.y0);
     let q = Query { frame: Some(frame), filter: app.ui.comments.filter, ..Query::default() };
-    let mut list = cc::query(&doc, &q, &me);
+    let mut list = cc::query(&doc, &q, &me, legacy);
     list.reverse();
     if let Some(c) = open.and_then(|o| doc.comment(o)).filter(|c| cc::frame_of(&doc, c) == Some(frame) && !list.iter().any(|x| x.id == c.id)) {
         list.push(c);
     }
-    let pins: Vec<Pin> = list.iter().map(|c| Pin::of(c, &me, to_screen(c.position(&doc)))).filter(|p| clip.contains(p.at)).collect();
+    let pins: Vec<Pin> = list.iter().map(|c| Pin::of(c, &me, legacy, to_screen(c.position(&doc)))).filter(|p| clip.contains(p.at)).collect();
     let mut clicked = None;
     for p in &pins {
         let r = pin_rect(p.at);
