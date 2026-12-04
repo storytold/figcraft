@@ -233,7 +233,7 @@ fn each_fill_of_one_image_has_its_own_file_and_takes_only_its_saves() {
 }
 
 #[test]
-fn a_fill_moved_past_another_of_the_same_image_keeps_its_saves() {
+fn a_fill_moved_past_another_of_its_image_waits_then_takes_the_save_once_chosen() {
     let dir = folder("same-image-moved");
     let (mut s, id) = two_fills_of_one_image();
     let path = dir.join("edit.png").to_string_lossy().into_owned();
@@ -242,12 +242,19 @@ fn a_fill_moved_past_another_of_the_same_image_keeps_its_saves() {
     s.execute("fill.move", &json!({"ids": [id], "from": 0, "to": 1})).unwrap();
     let original = images(&s, id);
     save(&path, &png(2));
-    sync(&mut s);
+    assert!(sync(&mut s)["errors"][0].as_str().unwrap().contains("the save waits"));
+    assert_eq!(images(&s, id), original, "the plain fill now at its old place is left alone");
+    assert_eq!(
+        s.execute("image.editInPhotoCraft", &json!({"ids": [id], "index": 1})).unwrap()["path"],
+        path.as_str(),
+        "choosing it reopens its file"
+    );
+    assert_eq!(sync(&mut s)["updated"].as_array().unwrap().len(), 1);
     let fills = &s.doc().unwrap().node(id).unwrap().fills;
     let PaintKind::Image(top) = &fills[1].kind else { panic!() };
     assert_ne!(top.filters, figcraft_color::ImageFilters::default(), "the vivid fill is on top");
     assert_eq!(top.image, figcraft_format::image_hash(&png(2)), "and took the save");
-    assert_eq!(images(&s, id)[0], original[0], "the plain fill now at its old place is left alone");
+    assert_eq!(images(&s, id)[0], original[0]);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -288,19 +295,96 @@ fn a_changed_fill_moved_past_another_of_its_image_takes_no_save_by_guess() {
 }
 
 #[test]
-fn reopening_a_moved_fill_opens_its_own_file() {
+fn reopening_one_of_two_moved_fills_never_opens_the_others_file() {
     let (mut s, id) = two_fills_of_one_image();
     let vivid = s.execute("image.editInPhotoCraft", &json!({"ids": [id], "index": 0})).unwrap()["path"].as_str().unwrap().to_string();
     let plain = s.execute("image.editInPhotoCraft", &json!({"ids": [id], "index": 1})).unwrap()["path"].as_str().unwrap().to_string();
     s.execute("fill.move", &json!({"ids": [id], "from": 0, "to": 1})).unwrap();
+    // Both links lost track of their fills: the vivid one, now on top, gets a file of its own.
     let reopened = s.execute("image.editInPhotoCraft", &json!({"ids": [id], "index": 1})).unwrap()["path"].as_str().unwrap().to_string();
-    assert_eq!(reopened, vivid, "the vivid fill, now on top, keeps its file");
+    assert_ne!(reopened, plain);
     save(&reopened, &png(2));
     sync(&mut s);
     let fills = &s.doc().unwrap().node(id).unwrap().fills;
     let PaintKind::Image(top) = &fills[1].kind else { panic!() };
     assert_eq!(top.image, figcraft_format::image_hash(&png(2)), "its save goes into it");
-    for p in [vivid, plain] {
+    assert_ne!(images(&s, id)[0], top.image, "and not into the other");
+    for p in [vivid, plain, reopened] {
         let _ = std::fs::remove_file(p);
     }
+}
+
+/// A layer showing the same image in two fills alike in every way.
+fn two_identical_fills() -> (Session, figcraft_doc::NodeId) {
+    let (mut s, id) = placed();
+    let top = s.doc().unwrap().node(id).unwrap().fills[0].clone();
+    s.execute("fill.add", &json!({"ids": [id], "paint": top})).unwrap();
+    (s, id)
+}
+
+#[test]
+fn when_the_linked_fill_is_removed_an_identical_one_doesn_t_take_its_save() {
+    let dir = folder("identical-removed");
+    let (mut s, id) = two_identical_fills();
+    let path = dir.join("edit.png").to_string_lossy().into_owned();
+    s.execute("image.editInPhotoCraft", &json!({"ids": [id], "index": 0, "path": path})).unwrap();
+    s.execute("fill.remove", &json!({"ids": [id], "index": 0})).unwrap();
+    let original = images(&s, id);
+    save(&path, &png(2));
+    assert!(!sync(&mut s)["errors"].as_array().unwrap().is_empty());
+    assert_eq!(images(&s, id), original, "the remaining fill keeps its image");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn settings_traded_between_two_fills_of_one_image_make_the_save_wait() {
+    let dir = folder("traded");
+    let (mut s, id) = placed();
+    let top = s.doc().unwrap().node(id).unwrap().fills[0].clone();
+    s.execute("fill.add", &json!({"ids": [id], "paint": top})).unwrap();
+    s.execute("image.adjust", &json!({"ids": [id], "index": 1, "preset": "vivid"})).unwrap();
+    let path = dir.join("edit.png").to_string_lossy().into_owned();
+    s.execute("image.editInPhotoCraft", &json!({"ids": [id], "index": 1, "path": path})).unwrap();
+    s.execute("image.adjust", &json!({"ids": [id], "index": 1, "preset": "muted"})).unwrap();
+    s.execute("image.adjust", &json!({"ids": [id], "index": 0, "preset": "vivid"})).unwrap();
+    let original = images(&s, id);
+    save(&path, &png(2));
+    assert!(sync(&mut s)["errors"][0].as_str().unwrap().contains("the save waits"));
+    assert_eq!(images(&s, id), original, "the fill that took the old settings isn't taken for it");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_refused_write_keeps_the_other_links() {
+    let dir = folder("refused");
+    let (mut s, id) = placed();
+    let path = dir.join("edit.png").to_string_lossy().into_owned();
+    s.execute("image.editInPhotoCraft", &json!({"ids": [id], "path": path})).unwrap();
+    let other = id_of(&s.execute("image.place", &json!({"data": base64::engine::general_purpose::STANDARD.encode(png(4))})).unwrap()["id"]).unwrap();
+    // A folder can't be written as a file.
+    assert!(s.execute("image.editInPhotoCraft", &json!({"ids": [other], "path": dir.to_string_lossy()})).is_err());
+    assert_eq!(edit_paths(&s), std::slice::from_ref(&path), "the first link stays");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_failed_batch_leaves_its_save_to_be_taken_in_again() {
+    let dir = folder("batch");
+    let (mut s, id) = placed();
+    let path = dir.join("edit.png").to_string_lossy().into_owned();
+    s.execute("image.editInPhotoCraft", &json!({"ids": [id], "path": path})).unwrap();
+    let original = shown(&s, id);
+    save(&path, &png(2));
+    let failed = s.execute(
+        "command.batch",
+        &json!({"commands": [
+            {"command": "image.syncEdits", "params": {}},
+            {"command": "node.set", "params": {"id": 999999, "props": {"name": "must fail"}}}
+        ]}),
+    );
+    assert!(failed.is_err());
+    assert_eq!(shown(&s, id), original, "the batch rolled the save back");
+    assert!(edits_saved(&s), "so the file still counts as saved");
+    assert_eq!(sync(&mut s)["updated"].as_array().unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(dir);
 }
