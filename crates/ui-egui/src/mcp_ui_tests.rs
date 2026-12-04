@@ -229,7 +229,8 @@ fn configuring_a_client_turns_the_server_on() {
 }
 
 /// Started with `--control 7979` and the setting off, the dialog configures clients for 7979:
-/// configuring one keeps that listener instead of rebinding the server to the saved port.
+/// configuring one keeps that listener running (no rebind) and saves the server as on at 7979, so
+/// the app listens there again after a restart without `--control`.
 #[test]
 fn configuring_a_client_keeps_the_control_port_it_was_pointed_at() {
     let log = Arc::new(Mutex::new(McpLog { listening: Some(7979), ..McpLog::default() }));
@@ -237,6 +238,14 @@ fn configuring_a_client_keeps_the_control_port_it_was_pointed_at() {
     u.app.services = Box::new(MockMcpServices(log.clone()));
     crate::dialogs::mcp_ui::serve_configured(&mut u.app, 7979);
     assert!(log.lock().unwrap().applied.is_empty(), "the --control listener is left as it is");
-    assert!(!u.app.session.prefs.mcp_enabled);
-    assert_eq!(u.app.session.prefs.mcp_port, figcraft_engine::DEFAULT_MCP_PORT);
+    assert_eq!((u.app.session.prefs.mcp_enabled, u.app.session.prefs.mcp_port), (true, 7979));
+    // A restart reads the saved preferences: they start the server on the client's port.
+    let saved = log.lock().unwrap().saved.last().cloned().expect("the setting is saved");
+    let restarted: figcraft_engine::Prefs = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+    assert_eq!((restarted.mcp_enabled, restarted.mcp_port), (true, 7979));
+    // Configuring again changes nothing.
+    let saves = log.lock().unwrap().saved.len();
+    crate::dialogs::mcp_ui::serve_configured(&mut u.app, 7979);
+    let log = log.lock().unwrap();
+    assert_eq!((log.applied.len(), log.saved.len()), (0, saves));
 }

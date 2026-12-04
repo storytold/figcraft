@@ -54,12 +54,22 @@ fn refresh_harness_cache(ui: &mut egui::Ui, cache_id: egui::Id, active_port: u16
 }
 
 /// A configured client attaches to the local server on `port`, so configuring one turns the server
-/// on there (it is off by default) rather than leaving the client pointed at a port nothing listens
-/// on. A server already listening on `port` (the app started with `--control`) is left as it is.
+/// on there and keeps it on for later starts (it is off by default), rather than leaving the
+/// client pointed at a port nothing listens on. A server already listening on `port` (the app
+/// started with `--control`) keeps running: only the setting is saved, since rebinding would end
+/// its connections.
 pub(crate) fn serve_configured(app: &mut FigApp, port: u16) {
-    let listening = app.services.mcp_server_status().is_some_and(|(p, _, _)| p == port);
-    if !listening && !app.session.prefs.mcp_enabled {
-        app.run("pref.mcp", json!({"enabled": true, "port": port}));
+    let prefs = &app.session.prefs;
+    if prefs.mcp_enabled && prefs.mcp_port == port {
+        return;
+    }
+    let params = json!({"enabled": true, "port": port});
+    if app.services.mcp_server_status().is_some_and(|(p, _, _)| p == port) {
+        if app.session.execute("pref.mcp", &params).is_ok() {
+            app.services.save_prefs(&app.session.prefs);
+        }
+    } else {
+        app.run("pref.mcp", params);
     }
 }
 
