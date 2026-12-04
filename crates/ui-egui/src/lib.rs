@@ -294,6 +294,8 @@ mod padding_individual_tests;
 #[cfg(test)]
 mod page_variable_modes_tests;
 #[cfg(test)]
+mod pages_scroll_tests;
+#[cfg(test)]
 mod palette_tests;
 #[cfg(test)]
 mod panel_remove_tests;
