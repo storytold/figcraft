@@ -72,37 +72,22 @@ pub(super) fn rebound_groups(n: &Node, src: &Node) -> Vec<&'static str> {
 
 /// Property groups that differ between two versions of a node.
 pub fn diff_groups(a: &Node, b: &Node) -> Vec<&'static str> {
-    let mut out = Vec::new();
-    if a.fills != b.fills {
-        out.push("fills");
-    }
-    if a.strokes != b.strokes || a.stroke != b.stroke {
-        out.push("strokes");
-    }
-    if a.effects != b.effects {
-        out.push("effects");
-    }
-    if a.opacity != b.opacity || a.blend != b.blend {
-        out.push("opacity");
-    }
-    if a.visible != b.visible {
-        out.push("visible");
-    }
-    if a.name != b.name {
-        out.push("name");
-    }
-    if a.corners != b.corners {
-        out.push("corners");
-    }
-    if (a.width - b.width).abs() > 1e-6 || (a.height - b.height).abs() > 1e-6 {
-        out.push("size");
-    }
-    if resizing(a) != resizing(b) {
-        out.push("resizing");
-    }
-    if a.transform != b.transform {
-        out.push("position");
-    }
+    let mut out: Vec<&'static str> = [
+        (a.fills != b.fills, "fills"),
+        (a.strokes != b.strokes || a.stroke != b.stroke, "strokes"),
+        (a.effects != b.effects, "effects"),
+        (a.opacity != b.opacity || a.blend != b.blend, "opacity"),
+        (a.visible != b.visible, "visible"),
+        (a.locked != b.locked, "locked"),
+        (a.name != b.name, "name"),
+        (a.corners != b.corners, "corners"),
+        ((a.width - b.width).abs() > 1e-6 || (a.height - b.height).abs() > 1e-6, "size"),
+        (resizing(a) != resizing(b), "resizing"),
+        (a.transform != b.transform, "position"),
+    ]
+    .into_iter()
+    .filter_map(|(differs, g)| differs.then_some(g))
+    .collect();
     if let (NodeKind::Text(x), NodeKind::Text(y)) = (&a.kind, &b.kind) {
         if x.characters != y.characters {
             out.push("characters");

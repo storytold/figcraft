@@ -76,6 +76,7 @@ pub const OVERRIDE_GROUPS: &[&str] = &[
     "effects",
     "opacity",
     "visible",
+    "locked",
     "name",
     "corners",
     "characters",

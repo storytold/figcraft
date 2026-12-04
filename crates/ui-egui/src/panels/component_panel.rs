@@ -820,6 +820,7 @@ fn group_label(g: &str) -> String {
         "effects" => tr("Effects"),
         "opacity" => tr("Opacity & blend"),
         "visible" => tr("Visibility"),
+        "locked" => tr("Locked"),
         "name" => tr("Layer name"),
         "corners" => tr("Corner radius"),
         "characters" => tr("Text content"),
