@@ -578,6 +578,8 @@ mod page_clipboard_tests;
 #[cfg(test)]
 mod page_copy_navigation_tests;
 #[cfg(test)]
+mod page_delete_neighbour_tests;
+#[cfg(test)]
 mod page_opening_tests;
 #[cfg(test)]
 mod page_target_tests;
