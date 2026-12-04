@@ -480,8 +480,10 @@ pub(crate) fn unique(base: &str, taken: impl Fn(&str) -> bool) -> String {
 fn sidebar(app: &mut FigApp, ui: &mut Ui, views: &[View], local: &Variables, st: &mut Editor) {
     let (hr, _) = ui.allocate_exact_size(vec2(SIDEBAR_W, 40.0), Sense::hover());
     // The header sorts this file's collections (only them, not their variables), A to Z then Z to A.
+    // Its arrow reads the collections listed here, not the hidden copies of library collections.
+    let own = &views[0].collections;
     let sorted_by = |descending: bool| {
-        local.collections.is_sorted_by(|a, b| {
+        own.is_sorted_by(|a, b| {
             let o = natural_cmp(&a.name, &b.name);
             (if descending { o.reverse() } else { o }).is_le()
         })
@@ -492,7 +494,7 @@ fn sidebar(app: &mut FigApp, ui: &mut Ui, views: &[View], local: &Variables, st:
         _ => None,
     };
     let cell = Rect::from_min_max(pos2(hr.min.x + 8.0, hr.min.y + 6.0), pos2(hr.max.x - 36.0, hr.max.y - 6.0));
-    if widgets::sort_header(ui, cell, Id::unique("vars_sort_collections"), tr("Collections"), 8.0, sorted).clicked() && local.collections.len() > 1 {
+    if widgets::sort_header(ui, cell, Id::unique("vars_sort_collections"), tr("Collections"), 8.0, sorted).clicked() && own.len() > 1 {
         app.run("variable.sortCollections", json!({"descending": sorted == Some(false)}));
     }
     if widgets::icon_button_at(
