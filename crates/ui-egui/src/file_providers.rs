@@ -40,6 +40,8 @@ pub(crate) struct Capture {
     pub name: String,
     intent: String,
     destination: String,
+    // The resource a regular Save asked the host to overwrite; its ack must name the same one.
+    target: Option<String>,
     bytes: Option<Vec<u8>>,
 }
 pub(crate) enum Action {
@@ -266,7 +268,10 @@ impl Host {
         let request = s.next("dialog")?;
         let intent = if save_as { "saveAs" } else { "save" }.to_string();
         s.event(json!({"type":"saveDialog","requestId":request,"documentId":doc.to_string(),"revision":revision.to_string(),"intent":intent,"filename":name}), None);
-        s.dialogs.insert(request.clone(), Capture { doc, revision, snapshots, name, intent, destination: String::new(), bytes: Some(bytes) });
+        s.dialogs.insert(
+            request.clone(),
+            Capture { doc, revision, snapshots, name, intent, destination: String::new(), target: None, bytes: Some(bytes) },
+        );
         Ok(request)
     }
     pub fn resolve_dialog(&self, request: &str, destination: &str, name: &str) -> Result<(), String> {
@@ -287,6 +292,7 @@ impl Host {
         capture.name = name.into();
         capture.destination = destination.into();
         let resource = if capture.intent == "save" { s.bindings.get(&capture.doc).cloned() } else { None };
+        capture.target = resource.clone();
         let bytes = capture.bytes.take();
         s.event(json!({"type":"save","requestId":request,"documentId":capture.doc.to_string(),"revision":capture.revision.to_string(),"intent":capture.intent,"filename":name,"resourceId":resource,"destination":destination}), bytes);
         s.pending.insert(request.into(), capture);
@@ -305,6 +311,9 @@ impl Host {
         }
         if status == "saved" && capture.intent == "saveAs" && s.bindings.get(&capture.doc) == Some(&resource) {
             return Err("Save As must produce a distinct resource".into());
+        }
+        if status == "saved" && capture.target.as_ref().is_some_and(|target| *target != resource) {
+            return Err("Save must acknowledge the resource it overwrote".into());
         }
         if s.actions.len() >= MAX_PENDING {
             return Err("provider command queue is full".into());

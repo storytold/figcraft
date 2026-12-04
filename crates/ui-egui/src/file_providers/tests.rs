@@ -67,6 +67,17 @@ fn replies_preserve_destination_and_admit_a_durable_resource_overwrite() {
     assert!(h.bound_filename(uid).is_none());
 }
 #[test]
+fn save_ack_must_name_the_resource_it_overwrote() {
+    let h = host();
+    let (request, uid) = capture(&h, false);
+    h.state().bindings.insert(uid, "file-a".into());
+    h.resolve_dialog(&request, "provider", "a.figcraft").unwrap();
+    assert!(h.result(request.clone(), "saved".into(), "file-b".into()).is_err());
+    assert!(h.take_actions().is_empty());
+    h.result(request, "saved".into(), "file-a".into()).unwrap();
+    assert!(matches!(h.take_actions().as_slice(), [Action::Save { resource, .. }] if resource == "file-a"));
+}
+#[test]
 fn unregister_clears_cached_account_documents_before_reconnect() {
     let h = host();
     h.state().bindings.insert(42, "account-a-resource".into());

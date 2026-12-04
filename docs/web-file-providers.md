@@ -71,8 +71,8 @@ captured state while the choice is open, so changing tabs or editing cannot sile
 No save happens merely because a dialog was opened or a byte capture was produced.
 
 Choosing provider emits save with the immutable native bytes, filename, intent, documentId, revision,
-providerId, namespace, connectionId and requestId. Save includes a previously bound resourceId;
-Save As requests a distinct resource. The provider must finish its durable write before returning
+providerId, namespace, connectionId and requestId. Save includes a previously bound resourceId,
+and its saved result must return that same resourceId; Save As requests a distinct resource. The provider must finish its durable write before returning
 saveResult(requestId, saved, resourceId). An ACK cannot nominate a document or revision, cannot be
 replayed, and refers only to its captured document. A durable overwrite unbinds any previous open
 owner of that resource and marks its main and branch checkpoints unsaved, including when both
