@@ -192,7 +192,10 @@ pub(crate) fn keep(app: &mut FigApp, ctx: &Context) {
         return;
     }
     let session = snapshot(app);
-    if session != app.session.prefs.session {
+    // While the last run's session is on offer, a run with no tabs of its own keeps it: a quit
+    // before the offer is taken mustn't lose it. Opening a file (or the offer) replaces it.
+    let keeps_offer = session.tabs() == 0 && app.restore_offered();
+    if session != app.session.prefs.session && !keeps_offer {
         app.session.prefs.session = session;
         app.restore.unsaved = true;
     }

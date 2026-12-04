@@ -342,7 +342,14 @@ fn the_home_screen_offers_the_last_session_with_the_crash_guard_up() {
     assert!(r.app.restore_offered());
     let inspect = r.app.inspect();
     assert_eq!((&inspect["session"]["offered"], &inspect["home"]), (&json!(true), &json!(true)));
-    assert!(r.app.session.prefs.session.tabs() == 0, "this run's own session is what is kept now");
+    assert_eq!(r.app.session.prefs.session.tabs(), 2, "the offer is kept until it is taken");
+    // Quitting (or a crash) before taking it: the next run still has it to offer.
+    let mut again = next_run(&r.app.session.prefs);
+    again.app.session.restore.last = Some(again.app.session.prefs.session.clone());
+    again.app.ui.home = true;
+    let again = again.up();
+    assert!(again.app.restore_offered());
+    assert_eq!(again.app.session.prefs.session.tabs(), 2);
     // The button: the guard is up before anything opens, and down once it settled.
     r.app.restore_last();
     assert_eq!(r.asked.lock().unwrap().marks, [true]);
@@ -352,6 +359,22 @@ fn the_home_screen_offers_the_last_session_with_the_crash_guard_up() {
     r.frame(1.5);
     assert_eq!(r.asked.lock().unwrap().marks, [true, false]);
     assert_eq!(r.app.session.prefs.session.tabs(), 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_run_that_opens_files_of_its_own_replaces_the_offered_session() {
+    let (dir, s, paths) = open_files("offer-replaced", &["A", "B", "C"]);
+    let mut prefs = s.prefs.clone();
+    prefs.session = SavedSession { windows: vec![SavedWindow { tabs: vec![tab(&paths[0]), tab(&paths[1])], ..SavedWindow::default() }] };
+    let mut s = Session::empty();
+    s.prefs = prefs;
+    s.restore.last = Some(s.prefs.session.clone());
+    s.execute("file.open", &json!({"path": paths[2]})).unwrap();
+    let r = Run::new(s).up();
+    assert!(r.app.restore_offered(), "still on offer in this run");
+    let kept: Vec<_> = r.app.session.prefs.session.windows[0].tabs.iter().map(|t| t.path.clone()).collect();
+    assert_eq!(kept, [Some(paths[2].clone())], "this run's own tabs are kept now");
     let _ = std::fs::remove_dir_all(dir);
 }
 
