@@ -459,9 +459,10 @@ fn create_layer(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     keep_fixed_text_height(cmd, doc, nid, p)?;
-    // A `fontStyle` the family lacks draws in its nearest face, the same as `node.set` says.
+    // A family that isn't installed, or a `fontStyle` it lacks, draws in another face, the same as
+    // `node.set` says.
     let warnings = match get(p, "props") {
-        Some(Value::Object(props)) if doc.node(nid).is_some_and(|n| n.kind.text().is_some()) => super::edit::font_style_warnings(doc, &[nid], props),
+        Some(Value::Object(props)) if doc.node(nid).is_some_and(|n| n.kind.text().is_some()) => super::edit::font_warnings(doc, &[nid], props),
         _ => Vec::new(),
     };
     if boolean(p, "select").unwrap_or(true) {

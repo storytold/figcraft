@@ -69,6 +69,24 @@ pub fn missing(doc: &Document) -> Vec<Missing> {
         .collect()
 }
 
+/// What to tell a script that set `family` when no installed or built-in font provides it (#2935):
+/// its text draws in a fallback font, and where to get the font, if the font store has it. `None`
+/// while the installed fonts aren't indexed yet, so an installed family never counts as missing.
+pub fn missing_warning(family: &str) -> Option<String> {
+    let family = family.trim();
+    if family.is_empty() || figcraft_text::has_family(family) || !figcraft_text::installed_fonts_known() {
+        return None;
+    }
+    let next = match source(family) {
+        Some(src) if downloads_allowed() => format!("It is on {src}: `font.download {{\"family\": \"{family}\"}}` installs it"),
+        Some(src) => format!(
+            "It is on {src}, but downloading fonts is off: ask the user to allow downloads in Text ▸ Missing fonts, then run `font.download {{\"family\": \"{family}\"}}`"
+        ),
+        None => "No font source has it: install it on this computer, or check the name".to_string(),
+    };
+    Some(format!("{family} isn't installed: its text draws in a fallback font. {next}"))
+}
+
 /// A family's download ([`downloads`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Download {
