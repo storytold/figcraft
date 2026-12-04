@@ -174,10 +174,9 @@ fn an_unresized_nested_instance_follows_its_main_while_a_stretched_one_keeps_its
     assert!(stretched_n.width > 150.0, "the stretched copy keeps the component's size, got {}", stretched_n.width);
 }
 
-/// A nested instance the user sized keeps that size while its main grows to it and then past it:
-/// meeting the main's size once does not hand the size back to the main.
-#[test]
-fn a_users_nested_size_stays_after_the_main_reaches_it_and_moves_on() {
+/// A 48×48 Glass main and a Bar component holding an instance of it sized 120×48; returns the
+/// session, the Glass main and that nested instance.
+fn bar_with_wide_glass() -> (Session, u64, NodeId) {
     let mut s = Session::new();
     ex(&mut s, "file.new", json!({}));
     let glass = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 48, "height": 48, "name": "Glass"})));
@@ -195,12 +194,36 @@ fn a_users_nested_size_stays_after_the_main_reaches_it_and_moves_on() {
         doc.nodes().find(|n| matches!(n.kind, NodeKind::Instance { component, .. } if component == NodeId(main))).unwrap().id
     };
     ex(&mut s, "node.set", json!({"id": nested.0, "props": {"width": 120, "height": 48}}));
+    (s, main, nested)
+}
+
+/// The Glass main grows to the nested instance's 120 and then shrinks to 80.
+fn pass_main_through_120(s: &mut Session, main: u64) {
     for width in [120, 80] {
-        ex(&mut s, "node.set", json!({"id": main, "props": {"width": width}}));
+        ex(s, "node.set", json!({"id": main, "props": {"width": width}}));
     }
+}
+
+/// A nested instance the user sized keeps that size while its main grows to it and then past it:
+/// meeting the main's size once does not hand the size back to the main.
+#[test]
+fn a_users_nested_size_stays_after_the_main_reaches_it_and_moves_on() {
+    let (mut s, main, nested) = bar_with_wide_glass();
+    pass_main_through_120(&mut s, main);
     let n = s.doc().unwrap().node(nested).unwrap();
     assert!(n.width > 100.0, "the user's width stays, got {}", n.width);
     assert!(n.overrides.contains("size"), "the size is still the user's override");
+}
+
+/// The same with a size the component placed and no override recorded (as a file can carry it):
+/// the first edit sees the width differ from the main's old one, so the second keeps it too.
+#[test]
+fn a_placed_nested_size_stays_after_the_main_passes_through_it() {
+    let (mut s, main, nested) = bar_with_wide_glass();
+    s.doc_mut().unwrap().node_mut(nested).unwrap().overrides.clear();
+    pass_main_through_120(&mut s, main);
+    let n = s.doc().unwrap().node(nested).unwrap();
+    assert!(n.width > 100.0, "the placed width stays, got {}", n.width);
 }
 
 /// A placed instance under a hugging main, with no size or resizing override yet, keeps the size

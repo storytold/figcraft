@@ -416,7 +416,8 @@ fn copy_layers(doc: &mut Document, src: NodeId, parent: NodeId) -> Option<NodeId
 
 /// Carry value-only edits of main-component layers (`seeds`: layer, groups) to every copy, through
 /// copies of copies, except where a copy overrides the group. Returns false (leaving a partial
-/// patch for the caller to rebuild over) when a copy can't follow exactly.
+/// patch for the caller to rebuild over) when a copy can't follow exactly. `before`: the document
+/// before the edit.
 fn patch_copies(doc: &mut Document, before: &Document, seeds: &[(NodeId, Vec<&'static str>)]) -> bool {
     let copies = copies_index(doc);
     let text = |g: &str| matches!(g, "characters" | "textStyle");
@@ -440,7 +441,13 @@ fn patch_copies(doc: &mut Document, before: &Document, seeds: &[(NodeId, Vec<&'s
             // name follows the main's unless renamed; a resized one lays its layers out against
             // the main's size.
             let root = matches!(pn.kind, NodeKind::Component { .. });
-            if root && ((groups.contains(&"name") && !cn.overrides.contains("name")) || (groups.contains(&"size") && cn.overrides.contains("size"))) {
+            // A copy that wasn't its main's size before the edit (one a component placed) is sized
+            // by the rebuild, which tells that size from the main's.
+            let placed = || before.node(p).is_some_and(|b| (b.width - cn.width).abs() > 1e-6 || (b.height - cn.height).abs() > 1e-6);
+            if root
+                && ((groups.contains(&"name") && !cn.overrides.contains("name"))
+                    || (groups.contains(&"size") && (cn.overrides.contains("size") || placed())))
+            {
                 return false;
             }
             // A scaled instance's layers carry the scale in their geometry, strokes and effects:
