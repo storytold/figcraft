@@ -3,10 +3,17 @@ use super::{
     export_jobs, export_layers, exportable_layers, json, regular, save_one, suggested_name, tr, tr_noop, trf, trn, vec2, window,
 };
 
-/// A `.fig` Save as result is an export; only native saves report that the document was saved.
+/// A `.fig` Save as result is an export; only native saves report that the document was saved
+/// (and when its font record may be incomplete).
 pub(crate) fn file_saved(app: &mut FigApp, result: &Value) {
     if result["format"] == "fig" {
         fig_exported(app, result);
+    } else if result["warnings"].as_array().is_some_and(|w| !w.is_empty()) {
+        // A native save warns only that its font record may be incomplete (#1025).
+        app.toast(trf(
+            "Saved {name}. Some fonts may be missing from the file's font record: text is bound to font variables in too many mode combinations.",
+            &[("name", &result_file_name(result))],
+        ));
     } else {
         app.toast(trf("Saved {name}", &[("name", &result_file_name(result))]));
     }
