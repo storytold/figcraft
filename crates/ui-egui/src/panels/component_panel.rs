@@ -232,7 +232,8 @@ fn name_width(ui: &Ui, default_w: f32, max: f32) -> f32 {
 
 /// One variant of a set selected: a Current variant section, a dropdown of each variant property
 /// set to this variant's value; choosing another renames this variant only, so nothing moves
-/// (#2349). The set's properties are edited on the set, which the section's button selects (#2346).
+/// (#2349), then the set's other properties at their defaults (#3020). The set's properties are
+/// edited on the set, which the section's button selects (#2346).
 fn current_variant_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, variant: &Node, set: NodeId) {
     let t = Tokens::get(ui.ctx());
     widgets::separator(ui);
@@ -279,6 +280,26 @@ fn current_variant_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, variant: &N
     }
     if variant_conflicts(doc, set).iter().any(|g| g.contains(&variant.id)) {
         widgets::note(ui, tr("Some variants have the same property values: give each one a unique combination"), t.warning);
+    }
+    // The set's other properties apply to this variant too, at their defaults: listed so they
+    // don't look missing (#3020), edited on the set like the variant properties.
+    for (k, d) in prop_list(doc, variant.id) {
+        let value = match &d {
+            PropDef::Variant { .. } => continue,
+            PropDef::Boolean { default } => (if *default { tr("True") } else { tr("False") }).to_string(),
+            PropDef::Text { default } => default.clone(),
+            PropDef::InstanceSwap { default, .. } => doc.node(*default).map(|n| n.name.clone()).unwrap_or_else(|| tr("Missing").into()),
+            PropDef::Slot { .. } => String::new(),
+        };
+        row(ui, 32.0, |ui| {
+            prop_label(ui, &k, type_icon(&d));
+            let w = (ui.available_width() - widgets::PAD_RIGHT).max(0.0);
+            let shown = widgets::elide(ui, &value, w);
+            let resp = ui.label(egui::RichText::new(&shown).font(crate::theme::regular(11.0)).color(t.text));
+            if shown != value {
+                resp.on_hover_text(&value);
+            }
+        });
     }
 }
 

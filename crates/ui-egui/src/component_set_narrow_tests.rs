@@ -227,3 +227,16 @@ fn the_window_sets_the_default_of_a_text_boolean_or_instance_swap_property_and_i
     u.frame(vec![]);
     assert_eq!(def(&mut u, "Icon")["preferred"], json!([star.0]));
 }
+
+#[test]
+fn a_selected_variant_lists_the_sets_boolean_and_text_properties() {
+    // #3020: a boolean added to the set looked missing with one variant selected.
+    let (mut u, _, variants) = button_set();
+    u.app.session.execute("select.set", &json!({"ids": [variants[1]]})).unwrap();
+    u.frame(vec![]);
+    let nodes = tree(&mut u);
+    let shown: Vec<String> = nodes.iter().filter(|n| n.bounds().is_some()).map(label).collect();
+    assert!(shown.iter().any(|l| l == "True") && shown.iter().any(|l| l == "Continue"), "the set's defaults: {shown:?}");
+    // Still edited on the set only (#2346).
+    assert!(!shown.iter().any(|l| l == "Delete property" || l == "Edit property"), "no set editor: {shown:?}");
+}
