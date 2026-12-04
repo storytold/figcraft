@@ -46,16 +46,37 @@ fn rotation(u: &Ui, n: NodeId) -> [f64; 3] {
     u.app.session.doc().unwrap().node(n).unwrap().transform_3d().unwrap().rotation
 }
 
-/// `p` turned a quarter turn clockwise around `centre` on screen.
-fn clockwise(p: Pos2, centre: Pos2) -> Pos2 {
-    let arm = p - centre;
-    centre + vec2(-arm.y, arm.x)
-}
-
 /// Press at `from`, drag to `to` in steps and release.
 fn drag(u: &mut Ui, from: Pos2, to: Pos2) {
     u.drag_to(from, to);
     u.button(to, false);
+}
+
+/// The point at fractional index `s` along a closed ring.
+fn ring_point(ring: &[Pos2], s: f64) -> Pos2 {
+    let n = ring.len();
+    let s = s.rem_euclid(n as f64);
+    let i = s.floor() as usize % n;
+    ring[i] + (ring[(i + 1) % n] - ring[i]) * (s - s.floor()) as f32
+}
+
+/// The ring's radius on screen: its farthest point from the gizmo centre.
+fn radius(g: &Geometry, axis: usize) -> f32 {
+    g.rings[axis].iter().map(|p| (*p - g.centre).length()).fold(0.0, f32::max)
+}
+
+/// Press `from` points around ring `axis`, follow the ring by `by` points per frame for `steps`
+/// frames (the gizmo turns with the layer), then release.
+fn drag_along_ring(u: &mut Ui, n: NodeId, axis: usize, from: f64, by: f64, steps: usize) {
+    let g = geometry(u, n);
+    let mut at = ring_point(&g.rings[axis], from);
+    u.button(at, true);
+    for k in 1..=steps {
+        let g = geometry(u, n);
+        at = ring_point(&g.rings[axis], from + by * k as f64);
+        u.frame(vec![egui::Event::PointerMoved(at)]);
+    }
+    u.button(at, false);
 }
 
 #[test]
@@ -276,55 +297,97 @@ fn a_tiny_layer_keeps_the_ring_radius_floor() {
     assert!(w >= 2.0 * 12.0 - 1.0 && h >= 2.0 * 12.0 - 1.0, "the ring keeps the 12-point radius floor: {w} by {h}");
 }
 
-/// A clockwise quarter turn of the X ring turns Rotation X only.
+/// At identity the X ring is a vertical line: dragging it up turns Rotation X alone.
 #[test]
-fn dragging_the_x_ring_turns_only_rotation_x() {
+fn an_identity_pink_drag_turns_only_rotation_x() {
     let mut s = Session::new();
     let n = rectangle(&mut s);
-    transform(&mut s, n, [10.0, 20.0, 30.0], [50.0, 50.0]);
+    transform(&mut s, n, [0.0; 3], [50.0, 50.0]);
     s.execute("select.set", &json!({"ids": [n]})).unwrap();
     let mut u = Ui::new(s);
     let g = geometry(&u, n);
     let start = g.rings[0][12];
-    drag(&mut u, start, clockwise(start, g.centre));
+    drag(&mut u, start, start - vec2(0.0, radius(&g, 0) / 2.0));
 
     let r = rotation(&u, n);
-    assert!((r[0] - 100.0).abs() < 1.0, "a clockwise quarter turn adds 90° to Rotation X: {r:?}");
-    assert_eq!([r[1], r[2]], [20.0, 30.0], "Rotation Y and Z are untouched: {r:?}");
+    assert!(r[0] > 10.0, "an upward pink drag turns Rotation X up: {r:?}");
+    assert_eq!([r[1], r[2]], [0.0, 0.0], "only Rotation X turns: {r:?}");
 }
 
-/// A clockwise quarter turn of the Y ring turns Rotation Y only.
+/// At identity the Y ring is a horizontal line: dragging it right turns Rotation Y alone.
 #[test]
-fn dragging_the_y_ring_turns_only_rotation_y() {
+fn an_identity_green_drag_turns_only_rotation_y() {
     let mut s = Session::new();
     let n = rectangle(&mut s);
-    transform(&mut s, n, [10.0, 20.0, 30.0], [50.0, 50.0]);
+    transform(&mut s, n, [0.0; 3], [50.0, 50.0]);
     s.execute("select.set", &json!({"ids": [n]})).unwrap();
     let mut u = Ui::new(s);
     let g = geometry(&u, n);
     let start = g.rings[1][12];
-    drag(&mut u, start, clockwise(start, g.centre));
+    drag(&mut u, start, start + vec2(radius(&g, 1) / 2.0, 0.0));
 
     let r = rotation(&u, n);
-    assert!((r[1] - 110.0).abs() < 1.0, "a clockwise quarter turn adds 90° to Rotation Y: {r:?}");
-    assert_eq!([r[0], r[2]], [10.0, 30.0], "Rotation X and Z are untouched: {r:?}");
+    assert!(r[1] > 10.0, "a rightward green drag turns Rotation Y up: {r:?}");
+    assert_eq!([r[0], r[2]], [0.0, 0.0], "only Rotation Y turns: {r:?}");
 }
 
-/// A clockwise quarter turn of the Z ring turns Rotation Z only.
+/// At identity the Z ring is a circle: following it counter-clockwise turns Rotation Z alone.
 #[test]
-fn dragging_the_z_ring_turns_only_rotation_z() {
+fn an_identity_blue_drag_turns_only_rotation_z() {
     let mut s = Session::new();
     let n = rectangle(&mut s);
-    transform(&mut s, n, [10.0, 20.0, 30.0], [50.0, 50.0]);
+    transform(&mut s, n, [0.0; 3], [50.0, 50.0]);
     s.execute("select.set", &json!({"ids": [n]})).unwrap();
     let mut u = Ui::new(s);
-    let g = geometry(&u, n);
-    let start = g.rings[2][12];
-    drag(&mut u, start, clockwise(start, g.centre));
+    drag_along_ring(&mut u, n, 2, 12.0, -2.0, 12);
 
     let r = rotation(&u, n);
-    assert!((r[2] - 120.0).abs() < 1.0, "a clockwise quarter turn adds 90° to Rotation Z: {r:?}");
-    assert_eq!([r[0], r[1]], [10.0, 20.0], "Rotation X and Y are untouched: {r:?}");
+    assert!((r[2] - 90.0).abs() < 1.0, "a counter-clockwise quarter turn adds 90° to Rotation Z: {r:?}");
+    assert_eq!([r[0], r[1]], [0.0, 0.0], "only Rotation Z turns: {r:?}");
+}
+
+/// From X 60 / Y 60, following the projected pink ring turns the layer about world X, so all
+/// three panel values change. The captured drag swept -199.2° about world X.
+#[test]
+fn a_pink_drag_at_a_rotated_state_turns_all_three_axes() {
+    let mut s = Session::new();
+    let n = rectangle(&mut s);
+    transform(&mut s, n, [60.0, 60.0, 0.0], [50.0, 50.0]);
+    s.execute("select.set", &json!({"ids": [n]})).unwrap();
+    let mut u = Ui::new(s);
+    let per_step = -199.2 / 10.0 / (360.0 / 96.0);
+    drag_along_ring(&mut u, n, 0, 12.0, per_step, 10);
+
+    let r = rotation(&u, n);
+    for (got, want) in r.iter().zip([-154.86, -54.87, -29.67]) {
+        assert!((got - want).abs() < 1.0, "the pink drag lands on the observed panel reading {want}: {r:?}");
+    }
+}
+
+/// Pointer movement across a ring's curve turns the layer much less than movement along it.
+#[test]
+fn a_perpendicular_drag_turns_much_less_than_an_along_curve_drag() {
+    fn turned(along: bool) -> [f64; 3] {
+        let mut s = Session::new();
+        let n = rectangle(&mut s);
+        transform(&mut s, n, [60.0, 60.0, 0.0], [50.0, 50.0]);
+        s.execute("select.set", &json!({"ids": [n]})).unwrap();
+        let mut u = Ui::new(s);
+        let g = geometry(&u, n);
+        let start = ring_point(&g.rings[0], 12.0);
+        let along_target = ring_point(&g.rings[0], 20.0);
+        let tangent = ring_point(&g.rings[0], 13.0) - ring_point(&g.rings[0], 11.0);
+        let normal = vec2(-tangent.y, tangent.x).normalized();
+        let target = if along { along_target } else { start + normal * (along_target - start).length() };
+        drag(&mut u, start, target);
+        rotation(&u, n)
+    }
+
+    let along = turned(true);
+    let across = turned(false);
+    let change = |r: [f64; 3]| (r[0] - 60.0).abs() + (r[1] - 60.0).abs() + r[2].abs();
+    assert!(change(along) > 5.0, "the along-curve drag turned the layer: {along:?}");
+    assert!(change(across) * 4.0 < change(along), "the perpendicular drag turns much less: {across:?} against {along:?}");
 }
 
 /// The whole drag is one interaction: one undo step puts the rotation back.
@@ -338,7 +401,7 @@ fn one_gizmo_drag_is_one_undo_step() {
     let before = u.app.session.undo_depth().0;
     let g = geometry(&u, n);
     let start = g.rings[0][12];
-    drag(&mut u, start, clockwise(start, g.centre));
+    drag(&mut u, start, start - vec2(0.0, radius(&g, 0) / 2.0));
     assert!(rotation(&u, n)[0] > 5.0, "the drag turned the layer");
     assert_eq!(u.app.session.undo_depth().0, before + 1, "the drag's frames are one undo step");
 
@@ -358,10 +421,10 @@ fn a_drag_keeps_the_effects_other_values() {
     let mut u = Ui::new(s);
     let g = geometry(&u, n);
     let start = g.rings[0][12];
-    drag(&mut u, start, clockwise(start, g.centre));
+    drag(&mut u, start, start - vec2(0.0, radius(&g, 0) / 2.0));
 
     let t = u.app.session.doc().unwrap().node(n).unwrap().transform_3d().unwrap().clone();
-    assert!(t.rotation[0] > 45.0, "the drag turned Rotation X: {:?}", t.rotation);
+    assert!(t.rotation[0] > 20.0, "the drag turned Rotation X: {:?}", t.rotation);
     assert_eq!([t.rotation[1], t.rotation[2]], [0.0, 0.0], "the other rotations are untouched: {:?}", t.rotation);
     assert_eq!(t.depth, 40.0, "depth stays");
     assert_eq!(t.origin, [25.0, 75.0], "the origin stays");
@@ -396,13 +459,13 @@ fn a_gizmo_drag_released_off_the_canvas_commits() {
     s.execute("select.set", &json!({"ids": [n]})).unwrap();
     let mut u = Ui::new(s);
     let g = geometry(&u, n);
-    let start = g.rings[0][12];
+    let start = g.rings[1][12];
     let outside = egui::pos2(u.app.canvas.rect.max.x + 20.0, start.y);
     u.button(start, true);
     u.frame(vec![egui::Event::PointerMoved(outside)]);
     u.button(outside, false);
 
-    assert!(rotation(&u, n)[0] != 0.0, "the drag kept turning the layer off the canvas");
+    assert!(rotation(&u, n)[1] != 0.0, "the drag kept turning the layer off the canvas");
     assert!(u.app.session.ds().unwrap().interaction.is_none(), "the release committed the drag");
     assert!(u.app.canvas.gizmo3d.is_none(), "the drag ended");
 }
@@ -419,7 +482,7 @@ fn a_multi_selection_does_not_drag_one_layer() {
     let mut u = Ui::new(s);
     let g = geometry(&u, first);
     let start = g.rings[0][12];
-    drag(&mut u, start, clockwise(start, g.centre));
+    drag(&mut u, start, start + vec2(0.0, -20.0));
 
     assert_eq!(rotation(&u, first), [0.0; 3], "the first layer keeps its rotation");
     assert_eq!(rotation(&u, second), [5.0, 10.0, 15.0], "the second keeps its own values");
@@ -439,7 +502,7 @@ fn a_drag_edits_the_3d_effect_after_another_effect() {
     let mut u = Ui::new(s);
     let g = geometry(&u, n);
     let start = g.rings[0][12];
-    drag(&mut u, start, clockwise(start, g.centre));
+    drag(&mut u, start, start + vec2(0.0, -20.0));
 
     assert!(rotation(&u, n)[0] > 5.0, "the 3D effect after the drop shadow turned");
     assert_eq!(u.app.session.doc().unwrap().node(n).unwrap().effects.len(), 2, "the drop shadow stays");

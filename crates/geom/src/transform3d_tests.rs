@@ -14,6 +14,21 @@ fn assert_point_near(actual: Point, expected: Point, what: &str) {
     assert!(distance <= tolerance, "{what}: expected {expected:?}, got {actual:?}");
 }
 
+fn assert_euler_near(actual: [f64; 3], expected: [f64; 3], what: &str) {
+    for ((axis, got), want) in ["X", "Y", "Z"].iter().zip(actual).zip(expected) {
+        assert!((got - want).abs() <= 0.1, "{what}: {axis} expected {want}, got {got} (all {actual:?})");
+    }
+}
+
+fn assert_matrix_near(actual: [[f64; 3]; 3], expected: [[f64; 3]; 3], what: &str) {
+    for (row, (got_row, want_row)) in actual.iter().zip(expected).enumerate() {
+        for (column, (got, want)) in got_row.iter().zip(want_row).enumerate() {
+            let tolerance = 1e-9 * want.abs().max(1.0);
+            assert!((got - want).abs() <= tolerance, "{what}: [{row}][{column}] expected {want}, got {got}");
+        }
+    }
+}
+
 fn box_bounds(xf: Affine) -> Rect {
     transform_rect_bbox(xf, Rect::new(0.0, 0.0, W, H))
 }
@@ -73,6 +88,15 @@ fn z_rotation_turns_the_layer_in_plane() {
     assert!(bounds.width() > W + 1.0, "turned box is wider than the layer: {}", bounds.width());
     assert!(bounds.height() > H + 1.0, "turned box is taller than the layer: {}", bounds.height());
     assert_point_near(xf * Point::new(W / 2.0, H / 2.0), Point::new(W / 2.0, H / 2.0), "centre pivot");
+    // Positive Z is counter-clockwise on screen: the top-right corner swings up and left.
+    assert!(top_right.y < H / 2.0, "positive Z lifts the right edge: {}", top_right.y);
+    assert!(top_right.x < W, "positive Z pulls the right edge left: {}", top_right.x);
+
+    // The same convention in the matrix: a quarter turn sends +x to screen-up (-y in the y-down
+    // projection frame).
+    let quarter = rotation_matrix([0.0, 0.0, 90.0]);
+    assert_near(quarter[0][0], 0.0, "a quarter turn sends x to y");
+    assert_near(quarter[1][0], -1.0, "a quarter turn sends x to screen-up");
 }
 
 #[test]
@@ -312,6 +336,61 @@ fn non_finite_rotation_matrix_angles_fall_back_to_zero() {
     for rotation in [[f64::NAN, 0.0, 0.0], [0.0, f64::INFINITY, 0.0], [0.0, 0.0, f64::NEG_INFINITY], [f64::NAN, f64::INFINITY, f64::NEG_INFINITY]] {
         assert_eq!(rotation_matrix(rotation), identity, "non-finite angles count as zero");
     }
+}
+
+#[test]
+fn world_rotation_matches_the_observed_panel_evidence() {
+    // Behaviour note captures 06 and 07: from X 60 / Y 60 / Z 0, dragging the pink (X) handle
+    // along its projected curve, then a short second drag, gives these panel readings.
+    let first = rotate_euler_world([60.0, 60.0, 0.0], [1.0, 0.0, 0.0], -199.2);
+    assert_euler_near(first, [-154.86, -54.87, -29.67], "first pink-handle drag");
+    let second = rotate_euler_world([-154.86, -54.87, -29.67], [1.0, 0.0, 0.0], -16.35);
+    assert_euler_near(second, [-175.02, -44.79, -45.2], "second pink-handle drag");
+}
+
+#[test]
+fn world_rotation_at_rest_turns_only_its_own_axis() {
+    assert_euler_near(rotate_euler_world([0.0; 3], [1.0, 0.0, 0.0], 60.0), [60.0, 0.0, 0.0], "world X");
+    assert_euler_near(rotate_euler_world([0.0; 3], [0.0, 1.0, 0.0], 60.0), [0.0, 60.0, 0.0], "world Y");
+    assert_euler_near(rotate_euler_world([0.0; 3], [0.0, 0.0, 1.0], 60.0), [0.0, 0.0, 60.0], "world Z");
+}
+
+#[test]
+fn world_rotation_keeps_gimbal_lock_and_non_finite_input_finite() {
+    // Y = ±90 collapses X and Z onto one axis. Every result must stay finite and normalised.
+    let inputs = [
+        ([0.0, 90.0, 45.0], [1.0, 0.0, 0.0], 30.0),
+        ([10.0, -90.0, -45.0], [0.0, 0.0, 1.0], -30.0),
+        ([90.0, 90.0, 90.0], [0.0, 1.0, 0.0], 720.0),
+        ([f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], f64::INFINITY),
+        ([0.0, f64::INFINITY, 0.0], [0.0, 0.0, 0.0], 30.0),
+        ([0.0; 3], [f64::NAN, 0.0, 0.0], 30.0),
+        ([0.0; 3], [f64::INFINITY, 0.0, 0.0], 30.0),
+        ([0.0; 3], [1.0, 0.0, 0.0], f64::NAN),
+    ];
+    for (rotation, axis, angle) in inputs {
+        let result = rotate_euler_world(rotation, axis, angle);
+        assert!(result.iter().all(|v| v.is_finite()), "angles stay finite for {rotation:?}, {axis:?}, {angle}");
+        assert!(result.iter().all(|v| *v > -180.0 && *v <= 180.0), "angles are normalised for {rotation:?}, {axis:?}, {angle}: {result:?}");
+    }
+
+    // At the lock the matrix round-trips: the chosen X/Z split gives back the same orientation.
+    for rotation in [[0.0, 90.0, 45.0], [0.0, -90.0, -45.0]] {
+        let split = rotate_euler_world(rotation, [1.0, 0.0, 0.0], 0.0);
+        assert_matrix_near(rotation_matrix(split), rotation_matrix(rotation), "gimbal split round-trips");
+    }
+
+    // A whole turn leaves the orientation where it started.
+    let whole = rotate_euler_world([30.0, 20.0, 10.0], [1.0, 0.0, 0.0], 360.0);
+    assert_euler_near(whole, [30.0, 20.0, 10.0], "a whole turn is no turn");
+}
+
+#[test]
+fn world_rotation_uses_the_counter_clockwise_z_sense() {
+    // Two quarter turns about world Z are a half turn, with positive Z matching the panel's
+    // counter-clockwise convention.
+    let half = rotate_euler_world([0.0, 0.0, 90.0], [0.0, 0.0, 1.0], 90.0);
+    assert_euler_near(half, [0.0, 0.0, 180.0], "two quarter turns make a half turn");
 }
 
 #[test]

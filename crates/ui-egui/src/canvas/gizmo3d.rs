@@ -8,14 +8,15 @@
 //! edited, while a measurement is shown, while the selection is hidden, or during a selection
 //! drag (the drag's own preview covers it).
 //!
-//! Dragging a ring turns the layer about that ring's axis by the angle swept around the origin: the
-//! X ring turns Rotation X, the Y ring Rotation Y and the Z ring Rotation Z. The press begins one
-//! interaction and the release commits it, so a whole drag is one undo step.
+//! Dragging a ring turns the layer about that ring's world axis by the angle the pointer sweeps
+//! along the projected ring: a ring with projected area follows its curve, while a ring seen
+//! nearly edge on follows the pointer's movement along its line. The press begins one interaction
+//! and the release commits it, so a whole drag is one undo step.
 
-use egui::{Color32, Pos2, Shape, Stroke};
+use egui::{Color32, Pos2, Shape, Stroke, Vec2};
 use figcraft_doc::{Document, EffectKind, Node, NodeId, Transform3D};
 use figcraft_engine::tools::ToolId;
-use figcraft_geom::{Point, rotation_matrix};
+use figcraft_geom::{Point, rotate_euler_world, rotation_matrix};
 use serde_json::json;
 
 use super::handles::PINK;
@@ -52,13 +53,53 @@ pub(crate) enum Axis {
 impl Axis {
     /// The rings in [`Geometry::rings`] order.
     const ALL: [Axis; 3] = [Axis::X, Axis::Y, Axis::Z];
+
+    /// This ring's index in [`Geometry::rings`].
+    fn index(self) -> usize {
+        match self {
+            Axis::X => 0,
+            Axis::Y => 1,
+            Axis::Z => 2,
+        }
+    }
+
+    /// The world axis a drag of this ring turns the layer about.
+    fn world_axis(self) -> [f64; 3] {
+        match self {
+            Axis::X => [1.0, 0.0, 0.0],
+            Axis::Y => [0.0, 1.0, 0.0],
+            Axis::Z => [0.0, 0.0, 1.0],
+        }
+    }
+
+    /// The sign from a step along the ring's parameter to a positive rotation about the world
+    /// axis. The X ring's parameter grows with positive X; Y and Z run the other way because of
+    /// the Euler order `Rz(-z) * Ry * Rx` and the counter-clockwise Z convention.
+    fn parameter_sign(self) -> f64 {
+        match self {
+            Axis::X => 1.0,
+            Axis::Y | Axis::Z => -1.0,
+        }
+    }
 }
 
-/// A gizmo drag: the ring under the press and the pointer position it was last applied from.
+/// A gizmo drag: the ring under the press, the pointer position it was last applied from, and
+/// where on a ring with projected area the pointer last mapped to. An edge-on ring drags by the
+/// pointer movement along its line, so it leaves the parameter at `None`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Drag {
     pub axis: Axis,
     pub last: Pos2,
+    pub last_parameter: Option<f64>,
+}
+
+/// A point on a ring's closed polyline nearest to a screen position.
+#[derive(Clone, Copy, Debug)]
+struct Nearest {
+    /// The fractional point index around the ring, in `0..points.len()`.
+    parameter: f64,
+    /// Its distance from the screen position, in points.
+    distance: f32,
 }
 
 /// The gizmo's screen geometry: drawing and hit testing both read it, so they cannot disagree
@@ -71,44 +112,90 @@ pub(crate) struct Geometry {
 }
 
 impl Geometry {
+    /// Ring `axis`'s screen points.
+    fn ring(&self, axis: Axis) -> &[Pos2] {
+        &self.rings[axis.index()]
+    }
+
     /// The ring nearest to `at` within `threshold` screen points. Ties go to the earlier ring.
     fn hit(&self, at: Pos2, threshold: f32) -> Option<Axis> {
         Axis::ALL
             .into_iter()
-            .zip(&self.rings)
-            .map(|(axis, ring)| (axis, distance_to_polyline(ring, at)))
+            .map(|axis| (axis, nearest_on_polyline(self.ring(axis), at).distance))
             .filter(|(_, distance)| *distance <= threshold)
             .min_by(|(_, a), (_, b)| a.total_cmp(b))
             .map(|(axis, _)| axis)
     }
-}
 
-/// The shortest distance from `at` to the closed polyline through `points`.
-fn distance_to_polyline(points: &[Pos2], at: Pos2) -> f32 {
-    points.iter().zip(points.iter().cycle().skip(1)).map(|(a, b)| distance_to_segment(*a, *b, at)).fold(f32::INFINITY, f32::min)
-}
-
-/// The shortest distance from `at` to the segment a→b.
-fn distance_to_segment(a: Pos2, b: Pos2, at: Pos2) -> f32 {
-    let ab = b - a;
-    let length2 = ab.length_sq();
-    if length2 <= f32::EPSILON {
-        return (at - a).length();
+    /// Whether the ring projects wide enough to follow as a curve rather than as a line: its
+    /// projected minor axis is at least two screen points and at least a fiftieth of the major.
+    fn has_area(&self, axis: Axis) -> bool {
+        let ring = self.ring(axis);
+        let major = ring.iter().map(|p| f64::from((*p - self.centre).length())).fold(0.0, f64::max);
+        if major <= f64::EPSILON {
+            return false;
+        }
+        let minor = enclosed_area(ring) / (std::f64::consts::PI * major);
+        minor > 2.0 && minor > 0.02 * major
     }
-    let t = ((at - a).dot(ab) / length2).clamp(0.0, 1.0);
-    (at - (a + ab * t)).length()
+
+    /// The parameter of the ring point nearest to `at`.
+    fn nearest(&self, axis: Axis, at: Pos2) -> Nearest {
+        nearest_on_polyline(self.ring(axis), at)
+    }
+
+    /// The screen direction of a positive rotation for an edge-on ring, and the ring's radius in
+    /// screen points. The longest step between neighbouring points is the tangent where the
+    /// projection moves fastest, so its direction is the parameter's; the sign matches positive
+    /// rotation about the ring's world axis.
+    fn line(&self, axis: Axis) -> (Vec2, f32) {
+        let ring = self.ring(axis);
+        let n = ring.len();
+        let mut direction = Vec2::X;
+        let mut longest = 0.0;
+        let mut radius: f32 = 0.0;
+        for (i, point) in ring.iter().enumerate() {
+            radius = radius.max((*point - self.centre).length());
+            let step = ring[(i + 1) % n] - ring[(i + n - 1) % n];
+            if step.length() > longest {
+                longest = step.length();
+                direction = step / longest;
+            }
+        }
+        (direction * axis.parameter_sign() as f32, radius)
+    }
 }
 
-/// The angle swept from `from` to `to` around `centre`, in degrees: positive clockwise on screen,
-/// the sign every ring adds, taking the short way round. 0 when either point is on `centre`.
-fn swept_degrees(centre: Pos2, from: Pos2, to: Pos2) -> f64 {
-    let (a, b) = (from - centre, to - centre);
-    if a.length_sq() < 1.0 || b.length_sq() < 1.0 {
+/// The point on the closed polyline through `points` nearest to `at`, and its distance.
+fn nearest_on_polyline(points: &[Pos2], at: Pos2) -> Nearest {
+    let mut best = Nearest { parameter: 0.0, distance: f32::INFINITY };
+    for (i, (a, b)) in points.iter().zip(points.iter().cycle().skip(1)).enumerate() {
+        let ab = *b - *a;
+        let length2 = ab.length_sq();
+        let t = if length2 <= f32::EPSILON { 0.0 } else { ((at - *a).dot(ab) / length2).clamp(0.0, 1.0) };
+        let distance = (at - (*a + ab * t)).length();
+        if distance < best.distance {
+            best = Nearest { parameter: i as f64 + f64::from(t), distance };
+        }
+    }
+    best
+}
+
+/// The area a closed polyline encloses on screen, by the shoelace formula. Zero for a line.
+fn enclosed_area(points: &[Pos2]) -> f64 {
+    let twice: f64 =
+        points.iter().zip(points.iter().cycle().skip(1)).map(|(a, b)| f64::from(a.x) * f64::from(b.y) - f64::from(b.x) * f64::from(a.y)).sum();
+    twice.abs() / 2.0
+}
+
+/// The shortest step from parameter `from` to `to` around a ring of `n` points, in points.
+fn wrapped_step(from: f64, to: f64, n: usize) -> f64 {
+    if n == 0 {
         return 0.0;
     }
-    let turn = f64::from(b.angle() - a.angle());
-    let turn = (turn + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
-    turn.to_degrees()
+    let n = n as f64;
+    let step = (to - from).rem_euclid(n);
+    if step > n / 2.0 { step - n } else { step }
 }
 
 /// `m * p`, a row-major 3×3 matrix times a point.
@@ -288,8 +375,8 @@ pub(crate) fn dragging(app: &mut FigApp, ctx: &egui::Context, hover: Option<Pos2
     if let Some(at) = hover
         && at != drag.last
     {
-        apply(app, drag, at);
-        app.canvas.gizmo3d = Some(Drag { last: at, ..drag });
+        let last_parameter = apply(app, drag, at);
+        app.canvas.gizmo3d = Some(Drag { last: at, last_parameter, ..drag });
     }
     if !ctx.input(|i| i.pointer.primary_down()) {
         let _ = app.session.commit_interaction();
@@ -319,14 +406,14 @@ pub(crate) fn press(app: &mut FigApp, ctx: &egui::Context, hover: Option<Pos2>, 
     if !can_start(app) {
         return false;
     }
-    let Some(axis) = hit(app, ctx, pressed_at) else { return false };
+    let Some((axis, last_parameter)) = grab(app, ctx, pressed_at) else { return false };
     if app.session.begin_interaction("3D transform").is_err() {
         return false;
     }
-    let drag = Drag { axis, last: pressed_at };
+    let drag = Drag { axis, last: pressed_at, last_parameter };
     if let Some(at) = hover.filter(|at| *at != pressed_at) {
-        apply(app, drag, at);
-        app.canvas.gizmo3d = Some(Drag { last: at, ..drag });
+        let last_parameter = apply(app, drag, at);
+        app.canvas.gizmo3d = Some(Drag { last: at, last_parameter, ..drag });
     } else {
         app.canvas.gizmo3d = Some(drag);
     }
@@ -340,11 +427,15 @@ pub(crate) fn press(app: &mut FigApp, ctx: &egui::Context, hover: Option<Pos2>, 
     true
 }
 
-/// The ring under screen point `at`, when the gizmo shows for the one selected layer.
-fn hit(app: &FigApp, ctx: &egui::Context, at: Pos2) -> Option<Axis> {
+/// The ring under `at` and, for a ring with projected area, the parameter the pointer maps to.
+/// An edge-on ring turns by pointer movement along its line, so it has no parameter to remember.
+fn grab(app: &FigApp, ctx: &egui::Context, at: Pos2) -> Option<(Axis, Option<f64>)> {
     let id = shown_layer(app, ctx)?;
     let ds = app.session.ds().ok()?;
-    projected(app, &ds.doc, id)?.hit(at, HIT_PX)
+    let geometry = projected(app, &ds.doc, id)?;
+    let axis = geometry.hit(at, HIT_PX)?;
+    let parameter = geometry.has_area(axis).then(|| geometry.nearest(axis, at).parameter);
+    Some((axis, parameter))
 }
 
 /// The index of the effect the layer's 3D transform comes from: the first visible one, as
@@ -353,24 +444,34 @@ fn transform_index(n: &Node) -> Option<usize> {
     n.effects.iter().position(|e| e.visible && matches!(e.kind, EffectKind::Transform3D(_)))
 }
 
-/// Turn the one selected layer's own 3D effect about `drag.axis` by the angle swept since
-/// `drag.last` around the gizmo's centre.
-fn apply(app: &mut FigApp, drag: Drag, at: Pos2) {
-    let Ok(ds) = app.session.ds() else { return };
-    let [id] = ds.selection.as_slice() else { return };
+/// Turn the one selected layer's own 3D effect about `drag.axis` by the pointer's move since the
+/// drag's last state, and return the ring parameter to remember. A ring with projected area uses
+/// the shortest step between the pointer's old and new parameters; an edge-on ring uses the
+/// pointer movement along its line, divided by its radius.
+fn apply(app: &mut FigApp, drag: Drag, at: Pos2) -> Option<f64> {
+    let Ok(ds) = app.session.ds() else { return drag.last_parameter };
+    let [id] = ds.selection.as_slice() else { return drag.last_parameter };
     let id = *id;
-    let Some(n) = ds.doc.node(id) else { return };
-    let Some(i) = transform_index(n) else { return };
-    let Some(mut effect) = n.effects.get(i).cloned() else { return };
-    let Some(geometry) = projected(app, &ds.doc, id) else { return };
-    let turn = swept_degrees(geometry.centre, drag.last, at);
-    let EffectKind::Transform3D(t) = &mut effect.kind else { return };
-    match drag.axis {
-        Axis::X => t.rotation[0] += turn,
-        Axis::Y => t.rotation[1] += turn,
-        Axis::Z => t.rotation[2] += turn,
-    }
+    let Some(n) = ds.doc.node(id) else { return drag.last_parameter };
+    let Some(i) = transform_index(n) else { return drag.last_parameter };
+    let Some(mut effect) = n.effects.get(i).cloned() else { return drag.last_parameter };
+    let Some(geometry) = projected(app, &ds.doc, id) else { return drag.last_parameter };
+    let (angle, parameter) = if geometry.has_area(drag.axis) {
+        let points = geometry.ring(drag.axis).len();
+        let to = geometry.nearest(drag.axis, at).parameter;
+        let from = drag.last_parameter.unwrap_or_else(|| geometry.nearest(drag.axis, drag.last).parameter);
+        let step = wrapped_step(from, to, points) / points as f64 * 360.0;
+        (step * drag.axis.parameter_sign(), Some(to))
+    } else {
+        let (direction, radius) = geometry.line(drag.axis);
+        let distance = (at - drag.last).dot(direction);
+        let angle = if radius > 0.5 { f64::from(distance / radius).to_degrees() } else { 0.0 };
+        (angle, None)
+    };
+    let EffectKind::Transform3D(t) = &mut effect.kind else { return parameter };
+    t.rotation = rotate_euler_world(t.rotation, drag.axis.world_axis(), angle);
     if let Err(e) = app.session.execute("effect.set", &json!({"ids": [id], "index": i, "effect": effect})) {
         app.failed("effect.set", &e);
     }
+    parameter
 }

@@ -166,7 +166,7 @@ fn hit_testing_reaches_a_projected_corner_outside_the_2d_box() {
     let flat = d.world_bounds(r).unwrap();
     d.get_mut(r).unwrap().effects.push(effect(rotation(0.0, 0.0, 45.0)));
     // The diamond's right corner sticks out past the unrotated box, where the 2D box test misses.
-    let vertex = d.world_render_transform(r) * Point::new(200.0, 0.0);
+    let vertex = d.world_render_transform(r) * Point::new(200.0, 100.0);
     let centre = flat.center();
     let inside = Point::new(vertex.x + (centre.x - vertex.x) * 0.05, vertex.y + (centre.y - vertex.y) * 0.05);
     assert!(inside.x > flat.x1, "the point is inside the projection but outside the 2D box");
@@ -205,7 +205,7 @@ fn a_marquee_uses_the_projected_box_and_outline() {
     assert_eq!(d.world_bounds(r).unwrap(), flat);
 
     // The diamond's right corner sticks out past the 2D box, where a small marquee touches it...
-    let vertex = d.world_render_transform(r) * Point::new(200.0, 0.0);
+    let vertex = d.world_render_transform(r) * Point::new(200.0, 100.0);
     assert!(vertex.x > flat.x1, "the corner is outside the 2D box");
     let hit = Rect::new(vertex.x - 2.0, vertex.y - 2.0, vertex.x + 2.0, vertex.y + 2.0);
     assert_eq!(geometry::marquee(&d, page, hit, None), vec![r]);

@@ -42,7 +42,7 @@ With y-down screen coordinates and z towards the viewer, the sign convention is:
 
 - positive **X** turns the top edge away from the viewer;
 - positive **Y** turns the right edge away;
-- positive **Z** turns the layer clockwise on screen.
+- positive **Z** turns the layer counter-clockwise on screen, matching Figma's panel sign.
 
 **Depth** moves the plane along its own Z axis. Because the projection is orthographic, Depth changes
 the layer's on-screen position only when X or Y rotation is non-zero, and it never changes the
@@ -176,10 +176,12 @@ three rings in the layer's local X, Y and Z planes, projected through the layer'
 At `0/0/0` that is the blue Z circle with the pink X vertical line and green Y horizontal line; once
 the layer turns, the same rings become the tilted ellipses that show its orientation. There is no
 filled sphere, only the rings. Dragging a ring rotates the layer about that ring's axis by the
-screen angle swept around the origin: X ring → Rotation X, Y ring → Rotation Y, Z ring → Rotation Z.
-The ring under the pointer, or the ring being dragged, draws thicker with a soft glow so the axis
-that will rotate is clear. The drag is one undo step and consumes the press, so it does not also
-start a selection drag. The gizmo is hidden in Dev Mode, while editing text or vectors, while
+projected ring curve: X ring → world X, Y ring → world Y, Z ring → world Z. At identity that changes
+only the matching field; once the layer is rotated the same drag composes a world-axis rotation, so
+all three panel values can change. Dragging across the curve rather than along it contributes little
+or nothing. The ring under the pointer, or the ring being dragged, draws thicker with a soft glow so
+the axis that will rotate is clear. The drag is one undo step and consumes the press, so it does not
+also start a selection drag. The gizmo is hidden in Dev Mode, while editing text or vectors, while
 measuring, while the selection is hidden, and while a selection drag is in progress.
 
 The solid hover and selection outline follows the projected shape, including paths such as ellipses
@@ -238,7 +240,8 @@ This page was written from the implementation and its tests in this branch, not 
 session in the running app. The automated tests are:
 
 - `crates/geom/src/transform3d_tests.rs`: the projection, pivot, edge-on and back-face determinants,
-  projected Z, Depth and non-finite inputs.
+  projected Z, Depth, non-finite inputs, and `rotate_euler_world` against the observed
+  `[60,60,0]` + world-X `-199.2° → [-154.86,-54.87,-29.67]` and the following `-16.35°` step.
 - `crates/doc/src/transform3d_tests.rs`: the render transform staying separate from the 2D transform,
   2D rotation composing outside the effect, hidden back faces, render bounds, page render bounds, a
   parent carrying its children, projected hit testing and marquee selection, and depth-aware
@@ -262,8 +265,9 @@ session in the running app. The automated tests are:
   drag, origin-on-face placement, identity face and taller layout.
 - `crates/ui-egui/src/canvas/gizmo3d_tests.rs` and `crates/ui-egui/src/canvas/outline_tests.rs`:
   the three true projected rings and their identity/rotated orientations, hover/active glow and
-  thickness, dragging each ring (and its one undo step), the projected solid outline versus the 2D
-  transform box, and shaped outlines such as ellipses.
+  thickness, ring drags that follow the projected curve and compose a world-axis rotation, the
+  observed `[60,60,0]` pink-drag result, perpendicular movement contributing nothing, one undo step,
+  the projected solid outline versus the 2D transform box, and shaped outlines such as ellipses.
 - The doc marquee tests cover a projected diamond corner outside the 2D box and a back-face-off
   layer.
 
