@@ -578,7 +578,7 @@ pub(crate) const PEN_STEP: f64 = std::f64::consts::PI / 12.0;
 
 /// Where Shift puts the next point: as far from `last` as `p` is, at the nearest multiple of
 /// `step` (radians).
-fn at_angle_step(last: Point, p: Point, step: f64) -> Point {
+pub(crate) fn at_angle_step(last: Point, p: Point, step: f64) -> Point {
     let v = p - last;
     let ang = (v.atan2() / step).round() * step;
     last + Vec2::from_angle(ang) * v.hypot()
