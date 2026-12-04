@@ -416,7 +416,13 @@ fn a_branch_tab_comes_back_after_a_restart() {
 
     // A branch that is gone is a missing tab, not a crash.
     let gone = json!({"windows": [{"tabs": [{"path": paths[0], "branch": "nope"}]}]});
-    let r = Session::empty().execute("session.restore", &json!({"session": gone})).unwrap();
+    let mut s = Session::empty();
+    let r = s.execute("session.restore", &json!({"session": gone})).unwrap();
     assert_eq!(r["missing"], json!(["A.figcraft"]));
+    assert!(s.docs.is_empty(), "its file, opened only for the branch, doesn't stay open");
+    // A file that was open already stays open.
+    s.execute("file.open", &json!({"path": paths[0]})).unwrap();
+    s.execute("session.restore", &json!({"session": gone})).unwrap();
+    assert_eq!(names(&s), ["A"]);
     let _ = std::fs::remove_dir_all(dir);
 }

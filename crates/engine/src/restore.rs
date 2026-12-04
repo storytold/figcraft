@@ -338,11 +338,22 @@ fn open(s: &mut Session, tab: &SavedTab) -> Opened {
     let uid_at =
         |s: &Session, r: &Value| r.get("index").or(r.get("document")).and_then(Value::as_u64).and_then(|i| s.docs.get(i as usize)).map(|d| d.uid);
     if let Some(path) = &tab.path {
+        let was_open: Vec<u64> = s.docs.iter().map(|d| d.uid).collect();
         let opened = crate::cmd::file::open(s, &json!({"path": path})).and_then(|r| {
             let Some(main) = uid_at(s, &r) else { return Ok(None) };
             let Some(branch) = &tab.branch else { return Ok(Some(main)) };
-            let i = crate::branches::open_tab(s, main, branch)?;
-            Ok(s.docs.get(i).map(|d| d.uid))
+            match crate::branches::open_tab(s, main, branch) {
+                Ok(i) => Ok(s.docs.get(i).map(|d| d.uid)),
+                Err(e) => {
+                    // The file was opened only for its branch: it isn't a tab of the session.
+                    if !was_open.contains(&main) {
+                        let active = s.docs.get(s.active).map(|d| d.uid).filter(|u| *u != main);
+                        s.docs.retain(|d| d.uid != main);
+                        s.active = active.and_then(|u| s.docs.iter().position(|d| d.uid == u)).unwrap_or(s.docs.len().saturating_sub(1));
+                    }
+                    Err(e)
+                }
+            }
         });
         return match opened {
             Ok(uid) => uid.map_or(Opened::Missing, Opened::Doc),
