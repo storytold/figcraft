@@ -251,11 +251,15 @@ fn other_versions(ui: &mut egui::Ui, t: &Tokens, fonts: &[UsedFont]) {
         for u in fonts {
             let r = &u.recorded;
             let here = u.here.as_ref();
-            let name = |version: Option<&String>, postscript: Option<&String>| {
-                version.or(postscript).cloned().unwrap_or_else(|| tr("an unknown version").to_string())
+            // The field that differs: the versions, else the PostScript names (same version).
+            let here_version = here.and_then(|h| h.version.as_ref());
+            let (saved, installed) = if r.version.as_ref() == here_version {
+                (r.postscript.as_ref(), here.and_then(|h| h.postscript.as_ref()))
+            } else {
+                (r.version.as_ref(), here_version)
             };
-            let saved = name(r.version.as_ref(), r.postscript.as_ref());
-            let installed = name(here.and_then(|h| h.version.as_ref()), here.and_then(|h| h.postscript.as_ref()));
+            let shown = |v: Option<&String>| v.cloned().unwrap_or_else(|| tr("an unknown version").to_string());
+            let (saved, installed) = (shown(saved), shown(installed));
             ui.label(RichText::new(format!("{} {}", r.family, r.style)).strong());
             ui.add(
                 egui::Label::new(
