@@ -42,8 +42,9 @@ pub fn missing(doc: &Document) -> Vec<Missing> {
 /// Calls `f` with each font `doc` names, family trimmed and not empty: text layers and their
 /// styled ranges (with their style and layer), text styles (with their style), the string values
 /// of variables bound to a font family (family only), and the family and style a layer or text
-/// style bound to font variables is set in, in each of their modes.
-fn each_font(doc: &Document, mut f: impl FnMut(&str, Option<&str>, Option<NodeId>)) {
+/// style bound to font variables is set in, in each of their modes. False when a binding had more
+/// mode combinations than are tried ([`MODE_COMBINATIONS`]), so some of those weren't named.
+fn each_font(doc: &Document, mut f: impl FnMut(&str, Option<&str>, Option<NodeId>)) -> bool {
     let mut named = |family: &str, style: Option<&str>, layer: Option<NodeId>| {
         let family = family.trim();
         if !family.is_empty() {
@@ -52,14 +53,31 @@ fn each_font(doc: &Document, mut f: impl FnMut(&str, Option<&str>, Option<NodeId
     };
     let bound_families =
         |bound: &BTreeMap<String, VariableId>| bound.get("fontFamily").map(|var| string_values(&doc.variables, var)).unwrap_or_default();
+    // Layers usually share their bindings: each distinct set is resolved once.
+    let mut resolved: BTreeMap<(Bindings, String, String), (Fonts, bool)> = BTreeMap::new();
+    let mut complete = true;
+    let mut moded = |style: &TextStyle, bound: &BTreeMap<String, VariableId>| -> Fonts {
+        let fonts: Bindings = bound
+            .iter()
+            .filter(|(k, _)| matches!(k.as_str(), "fontFamily" | "fontStyle" | "fontWeight"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if fonts.is_empty() {
+            return Vec::new();
+        }
+        let key = (fonts, style.font_family.clone(), style.font_style.clone());
+        let (pairs, all) = resolved.entry(key).or_insert_with_key(|(fonts, ..)| in_each_mode(&doc.variables, style, fonts));
+        complete &= *all;
+        pairs.clone()
+    };
     for n in doc.nodes() {
         if let NodeKind::Text(t) = &n.kind {
             named(&t.style.font_family, Some(&t.style.font_style), Some(n.id));
             for (_, _, st) in t.spans() {
                 named(&st.font_family, Some(&st.font_style), Some(n.id));
             }
-            for st in in_each_mode(&doc.variables, &t.style, &n.bound) {
-                named(&st.font_family, Some(&st.font_style), None);
+            for (family, style) in moded(&t.style, &n.bound) {
+                named(&family, Some(&style), None);
             }
         }
         for family in bound_families(&n.bound) {
@@ -69,14 +87,15 @@ fn each_font(doc: &Document, mut f: impl FnMut(&str, Option<&str>, Option<NodeId
     for st in &doc.styles {
         if let StyleKind::Text { style, .. } = &st.kind {
             named(&style.font_family, Some(&style.font_style), None);
-            for s in in_each_mode(&doc.variables, style, &st.bound) {
-                named(&s.font_family, Some(&s.font_style), None);
+            for (family, s) in moded(style, &st.bound) {
+                named(&family, Some(&s), None);
             }
         }
         for family in bound_families(&st.bound) {
             named(&family, None, None);
         }
     }
+    complete
 }
 
 /// What to tell a script that set `family` when no installed or built-in font provides it (#2935):
@@ -97,18 +116,21 @@ pub fn missing_warning(family: &str) -> Option<String> {
     Some(format!("{family} isn't installed: its text draws in a fallback font. {next}"))
 }
 
-/// Mode combinations [`in_each_mode`] tries at most.
-const MODE_COMBINATIONS: usize = 64;
+/// A layer's or text style's font bindings, by field.
+type Bindings = Vec<(String, VariableId)>;
 
-/// `style` with its font bindings (`fontFamily`, `fontStyle`, `fontWeight`) resolved in each
-/// combination of the modes of the collections they read, aliases included; none without them.
-// shortcut: past MODE_COMBINATIONS combinations the rest are skipped; enumerate lazily if files need more.
-fn in_each_mode(vars: &Variables, style: &TextStyle, bound: &BTreeMap<String, VariableId>) -> Vec<TextStyle> {
-    let fonts: Vec<(&str, &VariableId)> =
-        bound.iter().filter(|(k, _)| matches!(k.as_str(), "fontFamily" | "fontStyle" | "fontWeight")).map(|(k, v)| (k.as_str(), v)).collect();
-    if fonts.is_empty() {
-        return Vec::new();
-    }
+/// Families and styles, each with its style.
+type Fonts = Vec<(String, String)>;
+
+/// Mode combinations [`in_each_mode`] tries at most for one set of bindings: 64 modes in each of
+/// two collections. It bounds the work a file with many collections and modes can cause.
+const MODE_COMBINATIONS: usize = 4096;
+
+/// Each family and style (once) that `style` with its font bindings `fonts` (`fontFamily`,
+/// `fontStyle`, `fontWeight`) resolves to in each combination of the modes of the collections
+/// they read, aliases included. False when there were more than [`MODE_COMBINATIONS`]
+/// combinations: only that many were tried.
+fn in_each_mode(vars: &Variables, style: &TextStyle, fonts: &[(String, VariableId)]) -> (Fonts, bool) {
     let mut collections = BTreeSet::new();
     let mut seen = BTreeSet::new();
     let mut todo: Vec<String> = fonts.iter().map(|(_, v)| v.to_string()).collect();
@@ -117,8 +139,10 @@ fn in_each_mode(vars: &Variables, style: &TextStyle, bound: &BTreeMap<String, Va
         collections.insert(var.collection.clone());
         todo.extend(var.values.values().filter_map(|v| if let VariableValue::Alias(a) = v { Some(a.clone()) } else { None }));
     }
+    let collections: Vec<_> = collections.iter().filter_map(|c| vars.collection_by_id(c)).collect();
+    let all = collections.iter().try_fold(1usize, |n, c| n.checked_mul(c.modes.len().max(1))).is_some_and(|n| n <= MODE_COMBINATIONS);
     let mut combos = vec![BTreeMap::new()];
-    for coll in collections.iter().filter_map(|c| vars.collection_by_id(c)) {
+    for coll in collections {
         combos = combos
             .iter()
             .flat_map(|m| {
@@ -131,18 +155,17 @@ fn in_each_mode(vars: &Variables, style: &TextStyle, bound: &BTreeMap<String, Va
             .take(MODE_COMBINATIONS)
             .collect();
     }
-    combos
-        .iter()
-        .map(|modes| {
-            let mut s = style.clone();
-            for (key, var) in &fonts {
-                if let Some(val) = vars.resolve(var, modes) {
-                    crate::style_vars::set_text_field(&mut s, key, &val);
-                }
+    let mut pairs = BTreeSet::new();
+    for modes in &combos {
+        let mut s = style.clone();
+        for (key, var) in fonts {
+            if let Some(val) = vars.resolve(var, modes) {
+                crate::style_vars::set_text_field(&mut s, key, &val);
             }
-            s
-        })
-        .collect()
+        }
+        pairs.insert((s.font_family, s.font_style));
+    }
+    (pairs.into_iter().collect(), all)
 }
 
 /// A family's download ([`downloads`]).
@@ -270,7 +293,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "text.usedFonts",
             "Used fonts",
-            "{}  each family and style the open document's text is set in, with what the file recorded about it when it was opened (the face it was saved with and where to download it; saving writes a new record to the file, not to the open document) and how the face here compares → {fonts: [{family, style, recorded: {postscript, version, source}, here: {postscript, version} or null, match: exact|otherVersion|installed (nothing recorded to compare)|missing}]}",
+            "{}  each family and style the open document's text is set in, with what the file recorded about it when it was opened (the face it was saved with and where to download it; saving writes a new record to the file, not to the open document) and how the face here compares → {fonts: [{family, style, recorded: {postscript, version, source}, here: {postscript, version} or null, match: exact|otherVersion|installed (nothing recorded to compare)|missing}], complete: false when bindings had too many mode combinations to try them all}",
             false,
             record::used_fonts
         ),

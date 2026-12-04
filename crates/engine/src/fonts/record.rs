@@ -75,31 +75,46 @@ impl UsedFont {
 /// Each family and style the text of `doc` (its layers, styled ranges and text styles) is set in,
 /// once (names compare ignoring case), sorted.
 pub fn used(doc: &Document) -> Vec<UsedFont> {
+    used_all(doc).0
+}
+
+/// [`used`], and whether that is every one: false when a layer or text style is bound to font
+/// variables in more mode combinations than are tried, so some fonts it uses may be absent.
+fn used_all(doc: &Document) -> (Vec<UsedFont>, bool) {
     let mut named: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
-    each_font(doc, |family, style, _| {
+    let complete = each_font(doc, |family, style, _| {
         if let Some(style) = style {
             named.entry((family.to_lowercase(), style.to_lowercase())).or_insert_with(|| (family.to_string(), style.to_string()));
         }
     });
-    named
+    let used = named
         .into_values()
         .map(|(family, style)| {
             let before = doc.fonts.iter().find(|r| r.is(&family, &style)).cloned().unwrap_or_default();
             let here = figcraft_text::face_identity(&family, &style);
             UsedFont { recorded: FontRecord { family, style, ..before }, here }
         })
-        .collect()
+        .collect();
+    (used, complete)
 }
 
 /// Sets what `doc` (a copy being saved) records of its fonts ([`UsedFont::saved`]); fonts no text
-/// uses any more are dropped.
+/// uses any more are dropped, unless not every font could be told ([`used_all`]): then the file's
+/// other records are kept, as they may still be used.
 pub fn record(doc: &mut Document) {
-    doc.fonts = used(doc).into_iter().map(UsedFont::saved).collect();
+    let (used, complete) = used_all(doc);
+    let mut fonts: Vec<FontRecord> = used.into_iter().map(UsedFont::saved).collect();
+    if !complete {
+        let kept: Vec<FontRecord> = doc.fonts.iter().filter(|r| !fonts.iter().any(|f| f.is(&r.family, &r.style))).cloned().collect();
+        fonts.extend(kept);
+    }
+    doc.fonts = fonts;
 }
 
 /// `text.usedFonts`.
 pub(super) fn used_fonts(s: &mut Session, _: &Value) -> Result<Value> {
-    let fonts: Vec<Value> = used(s.doc()?)
+    let (used, complete) = used_all(s.doc()?);
+    let fonts: Vec<Value> = used
         .into_iter()
         .map(|u| {
             let r = &u.recorded;
@@ -112,5 +127,5 @@ pub(super) fn used_fonts(s: &mut Session, _: &Value) -> Result<Value> {
             })
         })
         .collect();
-    Ok(json!({ "fonts": fonts }))
+    Ok(json!({ "fonts": fonts, "complete": complete }))
 }

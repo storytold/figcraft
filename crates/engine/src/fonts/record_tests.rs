@@ -125,3 +125,44 @@ fn a_recorded_field_the_face_here_lacks_is_no_exact_match() {
     assert_eq!(used(Some("Brand-Bold"), None).matches(), FontMatch::OtherVersion);
     assert_eq!(used(None, Some("Version 2")).matches(), FontMatch::OtherVersion);
 }
+
+/// A text layer bound to a family variable in collection `Families` and a style variable in
+/// collection `Styles`, each with `modes` modes: mode `i` names family `Family i` and style `Style i`.
+fn bound_across_collections(modes: usize) -> Session {
+    let mut s = Session::new();
+    text(&mut s, "Family 0", "Style 0");
+    for (collection, var, key) in [("Families", "Family", "fontFamily"), ("Styles", "Style", "fontStyle")] {
+        let names: Vec<String> = (0..modes).map(|i| format!("M{i}")).collect();
+        s.execute("variable.createCollection", &json!({"name": collection, "modes": names})).unwrap();
+        s.execute("variable.create", &json!({"collection": collection, "name": var, "type": "string", "value": format!("{var} 0")})).unwrap();
+        for i in 1..modes {
+            s.execute("variable.set", &json!({"variable": var, "mode": format!("M{i}"), "value": format!("{var} {i}")})).unwrap();
+        }
+        let id = s.doc().unwrap().variables.get(var).unwrap().id.clone();
+        let layer = s.doc().unwrap().nodes().find(|n| matches!(n.kind, NodeKind::Text(_))).unwrap().id;
+        s.doc_mut().unwrap().get_mut(layer).unwrap().bound.insert(key.into(), id);
+    }
+    s
+}
+
+#[test]
+fn every_mode_combination_of_bindings_in_separate_collections_is_used() {
+    let mut s = bound_across_collections(9);
+    let r = s.execute("text.usedFonts", &json!({})).unwrap();
+    assert_eq!(r["complete"], json!(true));
+    let fonts = r["fonts"].as_array().unwrap();
+    for (f, st) in [(0, 0), (8, 8), (3, 7), (8, 0)] {
+        let (family, style) = (format!("Family {f}"), format!("Style {st}"));
+        assert!(fonts.iter().any(|u| u["family"] == json!(family) && u["style"] == json!(style)), "{family} {style}");
+    }
+    assert!(fonts.len() >= 81, "{}", fonts.len());
+}
+
+#[test]
+fn too_many_mode_combinations_say_so_and_keep_the_files_other_records() {
+    let mut s = bound_across_collections(65);
+    let kept = FontRecord { version: Some("Version 1".into()), ..FontRecord::named("FigCraft Kept Sans", "Regular") };
+    s.doc_mut().unwrap().fonts = vec![kept.clone()];
+    assert_eq!(s.execute("text.usedFonts", &json!({})).unwrap()["complete"], json!(false));
+    assert!(saved_fonts(&s).contains(&kept), "a record that may still be used survives the save");
+}

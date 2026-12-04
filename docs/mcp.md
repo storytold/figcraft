@@ -443,7 +443,9 @@ ArtCraft Launcher's agents switch for FigCraft.
   null when this computer lacks that style) and how they compare (`match`: `exact` when every
   field the file recorded is the same here, `otherVersion` when one differs or can't be read here, `installed` when the file recorded nothing to compare, or `missing`). Saving
   writes a new record to the file for every font the text uses (the open document keeps the one
-  it was opened with); a font this computer lacks keeps what the file had (#1025). On the desktop,
+  it was opened with); a font this computer lacks keeps what the file had (#1025). `complete` is
+  false when a layer or text style's font variables have more than 4,096 mode combinations: only
+  that many are tried, so the list may be short, and saving then keeps the file's other records. On the desktop,
   `font.download {family}` installs a family whose `source` isn't null (Google Fonts, Noto) from
   the font store, in the background: pinned, checksum-verified files into the Craft apps' shared
   font folder. It works only while the user has allowed downloading fonts, which only the user can
