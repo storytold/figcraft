@@ -339,3 +339,41 @@ fn a_local_folder_is_remembered_by_its_whole_path() {
     assert!(e.contains("ws://"), "{e}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A folder or manifest named on purpose reports what's wrong with it instead of an empty
+/// listing; a folder of plugins still skips the broken ones.
+#[test]
+fn a_named_local_plugin_reports_why_it_cannot_be_listed() {
+    let mut s = Session::new();
+    let root = temp("named");
+    let missing = root.join("figcraft-plugin.json");
+    assert!(s.execute("plugin.directory.list", &json!({"server": missing.to_string_lossy()})).is_err());
+    std::fs::write(root.join("tiny.wasm"), wasm()).unwrap();
+    std::fs::write(&missing, manifest(ID, "next")).unwrap();
+    let e = s.execute("plugin.directory.list", &json!({"server": root.to_string_lossy()})).unwrap_err().to_string();
+    assert!(e.contains("version"), "{e}");
+    let parent = root.parent().unwrap().join(format!("figcraft-plugdir-named-parent-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&parent);
+    std::fs::create_dir_all(&parent).unwrap();
+    std::fs::rename(&root, parent.join("broken")).unwrap();
+    let r = s.execute("plugin.directory.list", &json!({"server": parent.to_string_lossy()})).unwrap();
+    assert_eq!(r["plugins"].as_array().map(Vec::len), Some(0));
+    let _ = std::fs::remove_dir_all(&parent);
+}
+
+/// Assets that each fit but together pass the bundle limit are refused while they're read.
+#[test]
+fn a_local_plugin_over_the_bundle_limit_is_refused_while_reading() {
+    use crate::extensions::plugin_directory::MAX_BUNDLE;
+    let mut s = Session::new();
+    let root = temp("budget");
+    std::fs::create_dir_all(root.join("assets")).unwrap();
+    std::fs::write(root.join("tiny.wasm"), wasm()).unwrap();
+    std::fs::write(root.join("figcraft-plugin.json"), manifest(ID, "1.0.0")).unwrap();
+    let half = vec![0u8; MAX_BUNDLE / 2 + 1];
+    std::fs::write(root.join("assets").join("a.bin"), &half).unwrap();
+    assert!(s.execute("plugin.directory.list", &json!({"server": root.to_string_lossy()})).is_ok());
+    std::fs::write(root.join("assets").join("b.bin"), &half).unwrap();
+    assert!(s.execute("plugin.directory.list", &json!({"server": root.to_string_lossy()})).is_err());
+    let _ = std::fs::remove_dir_all(&root);
+}

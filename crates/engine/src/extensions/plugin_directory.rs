@@ -228,8 +228,12 @@ pub(crate) type FallbackCall = (&'static str, bool, &'static [u8]);
 fn local_bundles(cmd: &str, path: &str) -> Result<impl Iterator<Item = (PluginEntry, Vec<u8>)>> {
     let root = std::path::PathBuf::from(crate::library::absolute_path(path.trim()));
     let mut dirs = Vec::new();
+    let mut named = None;
     if crate::file_access::exists(root.join(MANIFEST_FILE)) || root.file_name().is_some_and(|n| n == MANIFEST_FILE) {
-        dirs.push(root);
+        // One plugin named on purpose: its read or check error is the answer, not an empty listing.
+        let bundle = bundle_from_disk(cmd, &root.to_string_lossy())?;
+        bundle.check().map_err(|e| bad(cmd, e))?;
+        named = entry_from_bundle(&bundle);
     } else if let Ok(entries) = crate::file_access::read_dir(&root) {
         for entry in entries {
             if crate::file_access::exists(entry.join(MANIFEST_FILE)) {
@@ -241,7 +245,9 @@ fn local_bundles(cmd: &str, path: &str) -> Result<impl Iterator<Item = (PluginEn
         return Err(bad(cmd, format!("no plugin directory or manifest found at `{path}`")));
     }
     let cmd = cmd.to_string();
-    Ok(dirs.into_iter().filter_map(move |d| bundle_from_disk(&cmd, &d.to_string_lossy()).ok().and_then(|b| entry_from_bundle(&b))))
+    Ok(named
+        .into_iter()
+        .chain(dirs.into_iter().filter_map(move |d| bundle_from_disk(&cmd, &d.to_string_lossy()).ok().and_then(|b| entry_from_bundle(&b)))))
 }
 
 /// Stub for local folder plugin directories on `wasm32` where local filesystem access is unavailable.
@@ -448,7 +454,9 @@ fn bundle_from_disk(cmd: &str, path: &str) -> Result<Bundle> {
     if dir.as_ref().is_some_and(|d| linked(d)) {
         return Err(bad(cmd, format!("the {ASSETS} folder is a link: only files inside the plugin's folder are published")));
     }
-    if let Some(entries) = dir.as_ref().and_then(|d| crate::file_access::read_dir(d).ok()) {
+    // The folder is optional, but one that exists and can't be read is an error, not an empty one.
+    if let Some(d) = dir.as_ref().filter(|d| crate::file_access::link_metadata(d).is_ok()) {
+        let entries = crate::file_access::read_dir(d)?;
         let mut names: Vec<(String, std::path::PathBuf)> = Vec::new();
         for p in entries {
             let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -463,9 +471,13 @@ fn bundle_from_disk(cmd: &str, path: &str) -> Result<Bundle> {
         if names.len() > MAX_ASSETS {
             return Err(bad(cmd, format!("a plugin's assets folder holds at most {MAX_ASSETS} files")));
         }
+        // The bundle's whole size is capped while reading, before anything is encoded.
+        let mut room = MAX_BUNDLE.saturating_sub(text.len().saturating_add(wasm.len()));
         for (name, path) in names {
             check_asset_name(&name).map_err(|e| bad(cmd, e))?;
-            assets.push(Asset { name, data: read_file(&path, MAX_BUNDLE)? });
+            let data = read_file(&path, room)?;
+            room = room.saturating_sub(data.len());
+            assets.push(Asset { name, data });
         }
     }
     Ok(Bundle { manifest: text, wasm, assets })
