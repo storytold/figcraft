@@ -311,11 +311,24 @@ pub(crate) fn section(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
     if let Some(f) = forget {
         app.run("collab.forgetJoined", json!({"file": f.file, "address": f.address}));
         app.services.save_prefs(&app.session.prefs);
-        if let Some(dir) = dir {
-            let mut forgotten = app.ui.online.joined.forgotten.lock().unwrap_or_else(PoisonError::into_inner);
-            forgotten.insert(f.preview_key());
-            let _ = std::fs::remove_file(preview_file(&dir, &f.preview_key()));
+    }
+}
+
+/// Remove the previews of sessions forgotten since the last frame, by any surface (the Home card,
+/// the control channel, an agent), so a forgotten document's pixels don't stay on disk.
+pub(crate) fn drop_forgotten(app: &mut FigApp) {
+    if app.session.live.forgotten_previews.is_empty() {
+        return;
+    }
+    let keys = std::mem::take(&mut app.session.live.forgotten_previews);
+    let dir = app.services.joined_previews_dir();
+    let state = &mut app.ui.online.joined;
+    for key in keys {
+        if let Some(dir) = &dir {
+            let mut forgotten = state.forgotten.lock().unwrap_or_else(PoisonError::into_inner);
+            forgotten.insert(key.clone());
+            let _ = std::fs::remove_file(preview_file(dir, &key));
         }
-        app.ui.online.joined.pictures.remove(&f.preview_key());
+        state.pictures.remove(&key);
     }
 }

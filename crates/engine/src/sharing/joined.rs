@@ -197,6 +197,7 @@ fn open_joined(s: &mut Session, p: &Value) -> Result<Value> {
 fn forget_joined(s: &mut Session, p: &Value) -> Result<Value> {
     let i = s.joined_named("collab.forgetJoined", p)?;
     let f = s.prefs.joined_files.remove(i);
+    s.live.forgotten_previews.push(f.preview_key());
     s.live.unsaved = true;
     Ok(json!({"forgotten": true, "file": f.file, "address": f.address}))
 }
@@ -220,7 +221,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "collab.forgetJoined",
             "Forget joined session",
-            "{file, address?} → {forgotten, file, address}: takes it off this computer's list. The file stays on its server, and its link still works",
+            "{file, address?} → {forgotten, file, address}: takes it off this computer's list, and the app removes its cached preview. The file stays on its server, and its link still works",
             false,
             forget_joined
         ),

@@ -91,8 +91,10 @@ fn forgetting_takes_it_off_the_list() {
     let (mut s, script) = session();
     join(&mut s, &script, "Team file");
     s.live.unsaved = false;
+    let key = s.prefs.joined_files[0].preview_key();
     s.execute("collab.forgetJoined", &json!({"file": "f"})).unwrap();
     assert!(s.prefs.joined_files.is_empty() && s.live.unsaved);
+    assert!(s.live.forgotten_previews.contains(&key), "its preview is for the app to remove, whoever forgot it");
     assert!(s.execute("collab.forgetJoined", &json!({"file": "f"})).is_err());
 }
 

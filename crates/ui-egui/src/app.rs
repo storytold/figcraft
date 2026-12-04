@@ -195,6 +195,7 @@ impl FigApp {
         // its acknowledgement for the presented pass but never replays the input (its side effects
         // already happened and would otherwise duplicate).
         self.end_input_frame(&ctx);
+        crate::home::joined::drop_forgotten(self);
         // Plugins installed, removed or set up are kept at once: a crash doesn't lose them.
         // So are the owner tokens of files put online, and preferences a command keeps at once.
         if std::mem::take(&mut self.session.plugins.unsaved)

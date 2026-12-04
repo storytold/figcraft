@@ -1,6 +1,6 @@
 # Parity checklist
 
-> **Generated:** 2026-12-03 by `cargo xtask parity`. Do not edit by hand.
+> **Generated:** 2026-12-04 by `cargo xtask parity`. Do not edit by hand.
 
 FigCraft commands registered for the incumbent's main menu and toolbar (714 commands in the engine).
 

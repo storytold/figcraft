@@ -344,6 +344,9 @@ pub struct Lives {
     pub team: Option<crate::team::Team>,
     /// Whether each server of a session you joined could be reached when last asked, by address.
     pub reach: BTreeMap<String, Reach>,
+    /// Preview keys of joined sessions forgotten since the app last removed their cached
+    /// previews (`collab.forgetJoined`, from any surface).
+    pub forgotten_previews: Vec<String>,
     /// Recovery copies of your online files waiting for their file to arrive from its server
     /// (`collab.recoverFile`).
     pub(crate) recovering: Vec<crate::online::Recovering>,
