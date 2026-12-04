@@ -14,7 +14,7 @@ use crate::FigApp;
 use crate::a11y::Tip;
 use crate::i18n::{tr, tr_noop};
 use crate::icons::{self, Icon};
-use crate::right::{block, common, menu_item, menu_popup, row};
+use crate::right::{block, common, menu_icon_item, menu_item, menu_popup, row};
 use crate::theme::{ACCENT, Tokens, regular};
 use crate::widgets::{self, FIELD_H, FieldEdit, Lead};
 
@@ -215,18 +215,20 @@ fn dimensions(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], has
             let current = first.map(|n| if horizontal { n.width } else { n.height }).unwrap_or(0.0);
             let ids2 = ids.clone();
             menu_popup(&resp).width(200.0).show(|ui| {
-                let mut opts = vec![(tr("Fixed"), "fixed")];
+                // Each sizing leads with its icon (the one the dropdown shows), the current one
+                // ticked; the limit entries line up with them.
+                let mut opts = vec![(tr("Fixed"), "fixed", Sizing::Fixed, Icon::Fixed)];
                 if has_al || is_text {
-                    opts.push((tr("Hug contents"), "hug"));
+                    opts.push((tr("Hug contents"), "hug", Sizing::Hug, Icon::Hug));
                 }
                 // Across a wrapping row that hugs this axis Fill is not offered, as Hug is not
                 // offered on a layer that can't hug.
                 let wrapped = sel.iter().any(|i| parent_of(doc, *i).is_some_and(|p| figcraft_layout::wrapping_row_hugs_across(p, horizontal)));
                 if can_fill && !wrapped {
-                    opts.push((tr("Fill container"), "fill"));
+                    opts.push((tr("Fill container"), "fill", Sizing::Fill, Icon::FillContainer));
                 }
-                for (l, v) in opts {
-                    if menu_item(ui, l, "") {
+                for (l, v, sizing, icon) in opts {
+                    if menu_icon_item(ui, Some(icon), Some(cur == Some(sizing)), l, "") {
                         app.set_props(&ids2, json!({axis.sizing: v}));
                         ui.close();
                     }
@@ -234,15 +236,15 @@ fn dimensions(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], has
                 if can_limit {
                     ui.separator();
                     let (min, max) = (first.and_then(|n| limit(n, horizontal, true)), first.and_then(|n| limit(n, horizontal, false)));
-                    if min.is_none() && menu_item(ui, tr(axis.add_min), "") {
+                    if min.is_none() && menu_icon_item(ui, Some(Icon::MinSize), None, tr(axis.add_min), "") {
                         app.set_props(&ids2, json!({axis.min: current}));
                         ui.close();
                     }
-                    if max.is_none() && menu_item(ui, tr(axis.add_max), "") {
+                    if max.is_none() && menu_icon_item(ui, Some(Icon::MaxSize), None, tr(axis.add_max), "") {
                         app.set_props(&ids2, json!({axis.max: current}));
                         ui.close();
                     }
-                    if any_limit && menu_item(ui, tr("Remove min and max"), "") {
+                    if any_limit && menu_icon_item(ui, Some(Icon::Close), None, tr("Remove min and max"), "") {
                         app.set_props(&ids2, json!({axis.min: null, axis.max: null}));
                         ui.close();
                     }

@@ -793,6 +793,22 @@ fn draw(p: &P, icon: Icon) {
             p.line(13.5, 4.0, 13.5, 11.0);
             p.line(3.0, 7.5, 13.0, 7.5);
         }
+        MinSize => {
+            // At least this long: a fixed span, then dots where it may run on.
+            p.line(2.5, 4.0, 2.5, 11.0);
+            p.line(8.5, 4.0, 8.5, 11.0);
+            p.line(3.0, 7.5, 8.0, 7.5);
+            p.dot(11.0, 7.5, 0.85);
+            p.dot(13.5, 7.5, 0.85);
+        }
+        MaxSize => {
+            // At most this long: a span that may grow (dots) up to the cap at its end.
+            p.line(2.5, 4.0, 2.5, 11.0);
+            p.line(3.0, 7.5, 6.5, 7.5);
+            p.dot(8.75, 7.5, 0.85);
+            p.dot(11.0, 7.5, 0.85);
+            p.line(13.5, 4.0, 13.5, 11.0);
+        }
         PaddingH => {
             // Horizontal padding: bars down the padded left and right sides in their frame.
             p.rect(2.5, 2.5, 13.5, 13.5, 1.0);

@@ -502,6 +502,11 @@ pub(super) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
             stroke_settings(app, ui, doc, sel);
         }
     }
+    // Room under the last row before the divider, so the rows sit as far from it as the title
+    // sits from the line above. An empty section is its title alone, centred already.
+    if !empty {
+        ui.add_space(8.0);
+    }
 }
 
 /// Paint `i`'s row (swatch, colour or kind, opacity, visibility, remove); returns its area.

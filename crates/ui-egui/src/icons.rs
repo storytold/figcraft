@@ -155,6 +155,10 @@ icons! {
     Hug,
     FillContainer,
     Fixed,
+    /// A minimum size: a fixed span that may run on (dots after its end).
+    MinSize,
+    /// A maximum size: a span that may grow (dots) up to a cap.
+    MaxSize,
     PaddingH,
     PaddingV,
     /// Individual padding sides: a frame with the controlled side filled.
