@@ -399,9 +399,11 @@ impl Session {
             (VTool::Move, Some(_)) if ev.cmd => Cursor::Pen(PenCursor::Bend),
             (VTool::Move, _) if ev.cmd => Cursor::Crosshair,
             // Alt on a point deletes it (see `vector_down`); on a handle (with the Move tool or the
-            // pen), drags that handle alone.
+            // pen), drags that handle alone, as does any drag where its point keeps no mirroring.
             _ if Self::alt_deletes(ve, ev, h).is_some() => Cursor::Pen(PenCursor::Delete),
-            (VTool::Move | VTool::Pen, Some(VHit::Handle { .. })) => Cursor::Handle { one: ev.alt },
+            (VTool::Move | VTool::Pen, Some(VHit::Handle { seg, start })) => {
+                Cursor::Handle { one: ev.alt || network(&doc, ve.id).is_none_or(|n| ops::moves_alone(n, seg, start)) }
+            }
             (VTool::Move, Some(VHit::Segment { .. })) if ev.alt => Cursor::Pen(PenCursor::Add),
             // On a segment's midpoint the arrow turns into the pen: a press adds a point there.
             (VTool::Move, Some(VHit::Segment { .. })) if add.is_some_and(|a| a.on) => Cursor::Pen(PenCursor::Add),

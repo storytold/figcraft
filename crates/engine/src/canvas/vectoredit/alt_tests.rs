@@ -87,6 +87,9 @@ fn a_handle_shows_an_arrow_and_alt_drags_it_alone() {
     let n = net(&s, id);
     assert_ne!(end(&n, s0, st0), e0, "the handle moved");
     assert_eq!(n.handle(s1, st1).unwrap(), other, "the one across the point stayed");
+    // That broke the point's mirroring: without Alt a drag now moves this handle alone too.
+    let e1 = end(&n, s0, st0);
+    assert_eq!(hover(&mut s, e1.x, e1.y, false), Cursor::Handle { one: true }, "no mirroring left");
     // Without Alt the handle across the point follows, on one line with the handle taken.
     s.undo().unwrap();
     let n = net(&s, id);
