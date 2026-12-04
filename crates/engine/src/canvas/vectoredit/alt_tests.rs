@@ -99,6 +99,20 @@ fn a_handle_shows_an_arrow_and_alt_drags_it_alone() {
     let (a, b) = (n.handle(s0, st0).unwrap(), n.handle(s1, st1).unwrap());
     assert_ne!(b, before, "the handle across the point followed");
     assert!((a.0 * b.1 - a.1 * b.0).abs() < 1e-6 && a.0 * b.0 + a.1 * b.1 < 0.0, "on one line through the point: {a:?} {b:?}");
+    // Shift-click the other handle too: a press on either drags both, so even Alt shows the
+    // filled arrow.
+    let (e0, e1) = (end(&n, s0, st0), end(&n, s1, st1));
+    s.pointer(&{
+        let mut e = at(PointerKind::Down, e1.x, e1.y, false);
+        e.shift = true;
+        e
+    })
+    .unwrap();
+    s.pointer(&at(PointerKind::Up, e1.x, e1.y, false)).unwrap();
+    assert_eq!(hover(&mut s, e0.x, e0.y, true), Cursor::Handle { one: false }, "two handles selected");
+    let other = net(&s, id).handle(s1, st1).unwrap();
+    drag(&mut s, (e0.x, e0.y), (e0.x + 15.0, e0.y), true);
+    assert_ne!(net(&s, id).handle(s1, st1).unwrap(), other, "the other selected handle moved too");
 }
 
 #[test]

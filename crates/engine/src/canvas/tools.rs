@@ -313,7 +313,8 @@ pub enum Cursor {
     NotAllowed,
     /// Over a Bezier handle in vector edit mode: a drag moves it with the handle across its point
     /// as the point's mirroring keeps them (a filled arrow), or with `one` (Alt, or a point
-    /// without mirroring) this handle alone (an outlined arrow).
+    /// without mirroring) this handle alone (an outlined arrow). A drag of several selected handles
+    /// is never `one`.
     Handle {
         one: bool,
     },

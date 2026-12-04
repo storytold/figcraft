@@ -399,10 +399,13 @@ impl Session {
             (VTool::Move, Some(_)) if ev.cmd => Cursor::Pen(PenCursor::Bend),
             (VTool::Move, _) if ev.cmd => Cursor::Crosshair,
             // Alt on a point deletes it (see `vector_down`); on a handle (with the Move tool or the
-            // pen), drags that handle alone, as does any drag where its point keeps no mirroring.
+            // pen), drags that handle alone, as does any drag where its point keeps no mirroring;
+            // a press on one of several selected handles (Move tool) drags them all.
             _ if Self::alt_deletes(ve, ev, h).is_some() => Cursor::Pen(PenCursor::Delete),
             (VTool::Move | VTool::Pen, Some(VHit::Handle { seg, start })) => {
-                Cursor::Handle { one: ev.alt || network(&doc, ve.id).is_none_or(|n| ops::moves_alone(n, seg, start)) }
+                let hs = if ve.tool == VTool::Move { Self::pressed_handles(ve, (seg, start), ev.shift) } else { vec![] };
+                let group = hs.len() > 1 && hs.contains(&(seg, start));
+                Cursor::Handle { one: !group && (ev.alt || network(&doc, ve.id).is_none_or(|n| ops::moves_alone(n, seg, start))) }
             }
             (VTool::Move, Some(VHit::Segment { .. })) if ev.alt => Cursor::Pen(PenCursor::Add),
             // On a segment's midpoint the arrow turns into the pen: a press adds a point there.
@@ -552,6 +555,25 @@ impl Session {
         }
     }
 
+    /// The handles selected after a Move-tool press on handle `key`: Shift adds or takes it out, a
+    /// press on a selected one keeps them all (and drags them), any other press selects it alone.
+    /// The press drags them only when `key` is among them.
+    fn pressed_handles(ve: &VectorEdit, key: (usize, bool), shift: bool) -> Vec<(usize, bool)> {
+        if shift {
+            let mut hs = ve.handles.clone();
+            if let Some(i) = hs.iter().position(|x| *x == key) {
+                hs.remove(i);
+            } else {
+                hs.push(key);
+            }
+            hs
+        } else if ve.handles.contains(&key) {
+            ve.handles.clone()
+        } else {
+            vec![key]
+        }
+    }
+
     /// Another edited layer under the press (or, with the paint bucket, whose area it is in).
     fn pressed_layer(doc: &Document, ve: &VectorEdit, ev: &PointerEvent, tol: f64) -> Option<NodeId> {
         match hit_any(doc, ve, ev.p(), tol) {
@@ -635,21 +657,8 @@ impl Session {
         match tool {
             VTool::Move => match h {
                 Some(VHit::Handle { seg, start }) => {
-                    // Shift-click adds or takes out a handle; a press on a selected one drags them all.
                     let key = (seg, start);
-                    let handles = if ev.shift {
-                        let mut hs = ve.handles.clone();
-                        if let Some(i) = hs.iter().position(|x| *x == key) {
-                            hs.remove(i);
-                        } else {
-                            hs.push(key);
-                        }
-                        hs
-                    } else if ve.handles.contains(&key) {
-                        ve.handles.clone()
-                    } else {
-                        vec![key]
-                    };
+                    let handles = Self::pressed_handles(ve, key, ev.shift);
                     let grabbed = handles.contains(&key);
                     let g = self.handle_gesture(id, seg, start, ev.alt, &handles)?;
                     set_state(self, |e| e.handles = handles)?;
