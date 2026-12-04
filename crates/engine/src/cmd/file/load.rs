@@ -150,7 +150,7 @@ fn load_any(
             xd_point_text(&mut doc);
             Ok((figcraft_format::Loaded { issues: notes, ..doc.into() }, true, false))
         }
-        e if matches!(e, "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "heif")
+        e if matches!(e, "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "heif" | "avif")
             || figcraft_format::raw::is_extension(e) =>
         {
             let mut doc = Document::new(file_stem(name_hint));

@@ -55,6 +55,6 @@ fn edit_in_photocraft_without_photocraft_says_how_to_edit_the_file() {
     u.button(at, false);
     let paths = figcraft_engine::cmd::image::edit_paths(&u.app.session);
     assert!(matches!(paths.as_slice(), [p] if std::path::Path::new(p).is_file()), "the image is written and linked");
-    assert!(u.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("PhotoCraft wasn't found")), "the user is told");
+    assert!(u.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("PhotoCraft couldn't be started")), "the user is told");
     let _ = std::fs::remove_file(&paths[0]);
 }

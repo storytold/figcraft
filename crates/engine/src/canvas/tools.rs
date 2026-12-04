@@ -573,10 +573,14 @@ pub(crate) enum Gesture {
     },
 }
 
-/// Where Shift puts the Pen's next point: as far from `last` as `p` is, at the nearest 45° step.
-fn at_45_degrees(last: Point, p: Point) -> Point {
+/// The angle step Shift keeps the Pen's segments to: 15°, six in a quarter turn.
+pub(crate) const PEN_STEP: f64 = std::f64::consts::PI / 12.0;
+
+/// Where Shift puts the next point: as far from `last` as `p` is, at the nearest multiple of
+/// `step` (radians).
+pub(crate) fn at_angle_step(last: Point, p: Point, step: f64) -> Point {
     let v = p - last;
-    let ang = (v.atan2() / (std::f64::consts::PI / 4.0)).round() * std::f64::consts::PI / 4.0;
+    let ang = (v.atan2() / step).round() * step;
     last + Vec2::from_angle(ang) * v.hypot()
 }
 
@@ -588,7 +592,7 @@ fn pencil_add(points: &mut Vec<Point>, pressure: &mut Vec<Option<f32>>, ev: &Poi
     if ev.shift
         && let (Some(&start), Some(&first)) = (points.first(), pressure.first())
     {
-        let end = at_45_degrees(start, ev.p());
+        let end = at_angle_step(start, ev.p(), std::f64::consts::FRAC_PI_4);
         points.truncate(1);
         pressure.truncate(1);
         if (end - start).hypot() > min {

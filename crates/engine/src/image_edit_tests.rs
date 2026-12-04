@@ -131,3 +131,45 @@ fn only_one_layer_with_an_image_fill_can_be_edited() {
     assert!(s.execute("image.editInPhotoCraft", &json!({"ids": [id], "index": 5})).is_err(), "no fill there");
     assert!(edit_paths(&s).is_empty());
 }
+
+#[test]
+fn a_moved_fill_keeps_its_link_and_the_fill_now_in_its_place_is_left_alone() {
+    let dir = folder("moved");
+    let (mut s, id) = placed();
+    let path = dir.join("edit.png").to_string_lossy().into_owned();
+    s.execute("image.editInPhotoCraft", &json!({"ids": [id], "path": path})).unwrap();
+    s.execute("fill.add", &json!({"ids": [id], "color": "#FF0000"})).unwrap();
+    s.execute("fill.move", &json!({"ids": [id], "from": 0, "to": 1})).unwrap();
+    save(&path, &png(2));
+    assert_eq!(sync(&mut s)["updated"].as_array().unwrap().len(), 1);
+    let fills = &s.doc().unwrap().node(id).unwrap().fills;
+    assert!(matches!(fills[0].kind, PaintKind::Solid { .. }), "the colour now at the old place stays a colour");
+    assert!(matches!(&fills[1].kind, PaintKind::Image(i) if i.image == figcraft_format::image_hash(&png(2))), "the moved fill took the save");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn editing_again_reopens_the_file_without_losing_a_save_not_taken_in() {
+    let dir = folder("again");
+    let (mut s, id) = placed();
+    let path = dir.join("edit.png").to_string_lossy().into_owned();
+    s.execute("image.editInPhotoCraft", &json!({"ids": [id], "path": path})).unwrap();
+    save(&path, &png(2));
+    s.execute("image.editInPhotoCraft", &json!({"ids": [id]})).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), png(2), "the save is still on disk");
+    assert_eq!(sync(&mut s)["updated"].as_array().unwrap().len(), 1, "and is taken in");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn two_fills_with_the_same_image_get_files_of_their_own() {
+    let (mut s, id) = placed();
+    let top = s.doc().unwrap().node(id).unwrap().fills[0].clone();
+    s.execute("fill.add", &json!({"ids": [id], "paint": top})).unwrap();
+    let a = s.execute("image.editInPhotoCraft", &json!({"ids": [id], "index": 0})).unwrap()["path"].clone();
+    let b = s.execute("image.editInPhotoCraft", &json!({"ids": [id], "index": 1})).unwrap()["path"].clone();
+    assert_ne!(a, b);
+    for p in [a, b] {
+        let _ = std::fs::remove_file(p.as_str().unwrap());
+    }
+}

@@ -60,7 +60,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "image.crop",
             "Crop image",
-            "{ids? (one layer), index? (an image fill; default its top visible one)} → {id, index}: the image fill switches to Crop, keeping the picture where it was, and the canvas enters crop mode on it",
+            "{ids? (one layer), index? (an image fill; default its top visible one), picker? (true: open the fill in the colour picker, whose crop handles show on the canvas, instead of crop mode)} → {id, index}: the image fill switches to Crop, keeping the picture where it was, and the canvas enters crop mode on it",
             true,
             crop
         ),
@@ -234,11 +234,13 @@ fn put_image(doc: &mut Document, ids: &[NodeId], stroke: bool, index: Option<usi
 }
 
 /// An image fill whose file is being edited in another app (`image.editInPhotoCraft`; not saved):
-/// each save of `path` goes into fill `index` of layer `id`.
+/// each save of `path` goes into the fill of layer `id` that shows `image`, else fill `index`.
 #[derive(Clone, Debug)]
 pub struct ImageEdit {
     id: NodeId,
     index: usize,
+    /// The image last put in the fill (or written out): it finds the fill after a reorder.
+    image: String,
     path: String,
     /// The file as last put in the fill (or written); `None` once it can't be read.
     stamp: Option<crate::file_access::Stamp>,
@@ -257,21 +259,31 @@ fn edit_in_photocraft(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "the layer has no image fill there"));
     };
     let file = crate::asset_handoff::image_file(doc, &paint.image).map_err(|why| bad(cmd, why))?;
-    let path = match string(p, "path") {
-        Some(path) => path,
-        None => {
+    let ds = s.ds()?;
+    let linked = ds.image_edits.iter().find(|e| e.id == id && e.index == index);
+    let path = match (string(p, "path"), linked) {
+        (Some(path), _) => path,
+        (None, Some(link)) => link.path.clone(),
+        (None, None) => {
             let dir = std::env::temp_dir().join("FigCraft image edits");
             crate::file_access::create_dir_all(&dir)?;
-            // One file per layer and image, so two layers edited at once never share a file.
-            dir.join(format!("{}-{}.{}", crate::asset_handoff::file_stem(&file.hash), id.0, file.ext)).to_string_lossy().into_owned()
+            // One file per document, layer and fill, so two fills edited at once never share one.
+            let name = format!("{}-{}-{}-{index}.{}", crate::asset_handoff::file_stem(&file.hash), ds.uid, id.0, file.ext);
+            dir.join(name).to_string_lossy().into_owned()
         }
     };
-    crate::file_access::write(&path, &file.bytes)?;
     let (image, format) = (paint.image.clone(), file.ext);
-    let stamp = crate::file_access::stamp(&path).ok();
+    // Editing the same fill again reopens its file: writing over it would lose a save not taken in yet.
+    let (image_linked, stamp) = match linked.filter(|link| link.path == path && crate::file_access::exists(&path)) {
+        Some(link) => (link.image.clone(), link.stamp.clone()),
+        None => {
+            crate::file_access::write(&path, &file.bytes)?;
+            (image.clone(), crate::file_access::stamp(&path).ok())
+        }
+    };
     let edits = &mut s.ds_mut()?.image_edits;
     edits.retain(|e| e.id != id || e.index != index);
-    edits.push(ImageEdit { id, index, path: path.clone(), stamp });
+    edits.push(ImageEdit { id, index, image: image_linked, path: path.clone(), stamp });
     s.request_ui("open.photocraft", json!({"path": path}));
     Ok(json!({"path": path, "image": image, "format": format}))
 }
@@ -287,9 +299,11 @@ pub fn edits_saved(s: &Session) -> bool {
 }
 
 fn sync_edits(s: &mut Session, _: &Value) -> Result<Value> {
+    // A gesture, text edit or shown version owns the canvas now, or the document is read-only:
+    // a call after that ends picks the save up.
+    let read_only = s.live_read_only(s.ds()?.uid).is_some();
     let ds = s.ds_mut()?;
-    // A gesture, text edit or shown version owns the canvas now; a call after it ends picks the save up.
-    if ds.interaction.is_some() || ds.text_edit.is_some() || ds.preview.is_some() {
+    if ds.interaction.is_some() || ds.text_edit.is_some() || ds.preview.is_some() || read_only {
         return Ok(json!({"updated": [], "errors": [], "busy": true}));
     }
     let mut edits = std::mem::take(&mut ds.image_edits);
@@ -310,14 +324,26 @@ fn sync_edits(s: &mut Session, _: &Value) -> Result<Value> {
         }
         // A half-written save fails here and is read again once the editor finishes it (a new stamp).
         edit.stamp = stamp;
+        // The fill still showing the linked image, wherever a reorder put it; else the one at its place.
+        let fills = ds.doc.node(edit.id).map(|n| &n.fills[..]).unwrap_or_default();
+        let shows = |p: &Paint, key: Option<&str>| matches!(&p.kind, PaintKind::Image(i) if key.is_none_or(|k| i.image == k));
+        let Some(index) =
+            fills.iter().position(|p| shows(p, Some(&edit.image))).or_else(|| fills.get(edit.index).filter(|p| shows(p, None)).map(|_| edit.index))
+        else {
+            errors.push(format!("{}: the layer no longer has that image fill, so saving it no longer updates the layer", edit.path));
+            return false;
+        };
+        edit.index = index;
         let doc = ds.doc_mut();
         let put = super::create::read_path(&edit.path)
             .map_err(|e| e.to_string())
             .and_then(|bytes| super::create::add_readable_image(doc, bytes))
-            .and_then(|(image, ..)| put_image(doc, &[edit.id], false, Some(edit.index), &image).map_err(|e| e.to_string()));
+            .and_then(|(image, ..)| put_image(doc, &[edit.id], false, Some(index), &image).map(|_| image).map_err(|e| e.to_string()));
         match put {
-            Ok(n) if n > 0 => updated.push(json!({"id": edit.id, "path": edit.path})),
-            Ok(_) => errors.push(format!("{}: the layer no longer has that fill", edit.path)),
+            Ok(image) => {
+                edit.image = image;
+                updated.push(json!({"id": edit.id, "path": edit.path}));
+            }
             Err(e) => errors.push(format!("{}: {e}", edit.path)),
         }
         true
@@ -413,7 +439,8 @@ fn crop(s: &mut Session, p: &Value) -> Result<Value> {
     if s.ds()?.vector_edit.is_some() {
         crate::vectoredit::end(s)?;
     }
-    s.request_ui(cmd, json!({"id": id, "index": index}));
+    let picker = get(p, "picker").and_then(Value::as_bool).unwrap_or(false);
+    s.request_ui(cmd, if picker { json!({"id": id, "index": index, "picker": true}) } else { json!({"id": id, "index": index}) });
     Ok(json!({"id": id, "index": index}))
 }
 

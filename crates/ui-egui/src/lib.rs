@@ -82,6 +82,8 @@ mod emoji_font_tests;
 #[cfg(test)]
 mod eraser_bar_tests;
 #[cfg(test)]
+mod image_double_click_tests;
+#[cfg(test)]
 mod ink_bar_pens_tests;
 #[cfg(test)]
 mod scrollbar_tests;
@@ -413,6 +415,8 @@ mod variables_select_tests;
 #[cfg(test)]
 mod variables_window_resize_tests;
 #[cfg(test)]
+mod variant_add_tests;
+#[cfg(test)]
 mod variant_own_value_tests;
 #[cfg(test)]
 mod variants_discovery_tests;
@@ -460,6 +464,7 @@ pub use canvas::measure_overlay;
 pub use canvas::proto_canvas;
 pub use canvas::render_worker;
 use canvas::selection_spacing;
+pub use canvas::variant_add;
 pub use canvas::widget_bar;
 pub use dialogs::branch_ui;
 pub use dialogs::credits;
@@ -573,6 +578,10 @@ pub struct UiState {
     /// The layers the Design panel showed, and the pass it did, while one of its fields had the
     /// keyboard (see `design_selection`).
     pub field_selection: Option<(u64, Vec<figcraft_doc::NodeId>)>,
+    /// A variant just added beside another (the canvas "+" under a selected variant): the Design
+    /// panel's Current variant section edits its first value in a field, and whether that field
+    /// has been given the keyboard yet.
+    pub variant_value_edit: Option<(figcraft_doc::NodeId, bool)>,
     pub right_tab: RightTab,
     /// The tab of the previous frame, to see the right panel change mode.
     pub last_right_tab: RightTab,
@@ -837,6 +846,7 @@ impl Default for UiState {
             right_width: PANEL_DEFAULT,
             right_panel_rect: None,
             field_selection: None,
+            variant_value_edit: None,
             right_tab: RightTab::Design,
             last_right_tab: RightTab::Design,
             motion_open: false,

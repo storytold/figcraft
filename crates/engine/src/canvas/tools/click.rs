@@ -95,6 +95,19 @@ impl Session {
         // With Cmd/Ctrl, the pick reaches through an unfilled overlay as a Cmd/Ctrl-click does, so
         // the layer under it is edited at once.
         let hit_here = self.hit_pick(&doc, page, ev.p(), ev.tol() * 2.0, ev.cmd);
+        // A double-click on the one selected shape with an image fill crops the image, as Crop
+        // image does, and opens the image fill in the colour picker beside it.
+        if edits
+            && matches!(self.tool.tool, ToolId::Move | ToolId::Scale)
+            && !(ev.shift || ev.cmd || ev.alt)
+            && let [id] = sel[..]
+            && doc.node(id).is_some_and(|n| n.kind.is_shape() && crate::cmd::image::top_image_fill(n).is_some())
+            && doc.world_bounds(id).is_some_and(|b| b.contains(ev.p()))
+            && hit_here.is_none_or(|h| h == id || doc.is_ancestor(id, h))
+        {
+            self.execute("image.crop", &serde_json::json!({"ids": [id], "picker": true}))?;
+            return Ok(());
+        }
         // A double-click anywhere on the one selected shape edits its points, like Enter: also
         // inside a hollow (unfilled) closed shape, where the hit test finds nothing under the
         // pointer (an open path or a line has no inside: only its stroke counts).

@@ -652,8 +652,17 @@ impl Services for Desktop {
     fn open_in_photocraft(&mut self, path: &Path) -> bool {
         let Some(mut command) = photocraft_command(path) else { return false };
         match command.spawn() {
-            // Waited for off this thread so it leaves no zombie; PhotoCraft keeps running.
-            Ok(mut child) => std::thread::Builder::new().name("figcraft-photocraft".into()).spawn(move || child.wait()).is_ok(),
+            // Waited for off this thread so it leaves no zombie; PhotoCraft keeps running. A failure
+            // after the start (macOS `open` refusing the bundle) can only be logged: the bundle was
+            // found, so it is rare.
+            Ok(mut child) => std::thread::Builder::new()
+                .name("figcraft-photocraft".into())
+                .spawn(move || match child.wait() {
+                    Ok(status) if !status.success() => log::warn!("edit in PhotoCraft: the launcher ended with {status}"),
+                    Err(e) => log::warn!("edit in PhotoCraft: {e}"),
+                    Ok(_) => {}
+                })
+                .is_ok(),
             Err(e) => {
                 log::info!("edit in PhotoCraft: can't start it: {e}");
                 false

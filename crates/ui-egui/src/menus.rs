@@ -273,8 +273,13 @@ pub fn available(id: &str) -> bool {
     !id.is_empty()
         && (figcraft_engine::find_command(id).is_some() || UI_COMMANDS.contains(&id))
         && (PLUGINS_RUN || !is_plugin_command(id))
-        // The browser can neither start another app nor see the file it saves.
-        && (!cfg!(target_arch = "wasm32") || id != "image.editInPhotoCraft")
+        && !platform_hides(id)
+}
+
+/// Commands this platform can't run, left out of its menus: the browser can neither start another
+/// app nor see the file it saves.
+fn platform_hides(id: &str) -> bool {
+    cfg!(target_arch = "wasm32") && id == "image.editInPhotoCraft"
 }
 
 /// Whether this build runs plugins. The browser version has no plugin runtime (#2720): its main
@@ -303,6 +308,9 @@ fn menu_level(app: &mut FigApp, ui: &mut Ui, prefix: &str) -> bool {
                     separator(ui);
                     last_sep = true;
                 }
+                continue;
+            }
+            if platform_hides(m.id) {
                 continue;
             }
             last_sep = false;
