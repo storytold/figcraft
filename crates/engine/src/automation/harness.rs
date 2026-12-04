@@ -252,7 +252,9 @@ fn inspect_codex_toml(text: &str) -> (bool, Option<u16>) {
     let Some(entry) = doc.get("mcp_servers").and_then(|s| s.get("figcraft")) else {
         return (false, None);
     };
-    let has_cmd = entry.get("command").and_then(toml_edit::Item::as_str).is_some_and(|c| !c.is_empty());
+    // Codex skips an entry with `enabled = false`, so that one isn't configured.
+    let enabled = entry.get("enabled").and_then(toml_edit::Item::as_bool) != Some(false);
+    let has_cmd = enabled && entry.get("command").and_then(toml_edit::Item::as_str).is_some_and(|c| !c.is_empty());
     let args: Vec<&str> =
         entry.get("args").and_then(toml_edit::Item::as_array).map(|a| a.iter().filter_map(toml_edit::Value::as_str).collect()).unwrap_or_default();
     (has_cmd, attached_port(&args))
@@ -387,9 +389,10 @@ fn merge_json_config(existing: Option<&str>, cli_bin: &str, port: Option<u16>) -
 }
 
 /// Set `command` and `args` of `[mcp_servers.figcraft]` in a Codex TOML configuration, keeping
-/// everything else as written: other tables, comments, and the entry's own other settings
-/// (`enabled`, `env`, timeouts…). An HTTP transport on the entry is replaced by the stdio one. A
-/// config that isn't valid TOML is refused, not overwritten.
+/// everything else as written: other tables, comments, and the entry's own other settings (`env`,
+/// timeouts…). An entry switched off with `enabled = false` is switched on, since Codex skips it,
+/// and an HTTP transport on the entry is replaced by the stdio one. A config that isn't valid TOML
+/// is refused, not overwritten.
 fn merge_codex_toml(existing: Option<&str>, cli_bin: &str, port: Option<u16>) -> Result<String, String> {
     let mut doc = existing.unwrap_or_default().parse::<toml_edit::DocumentMut>().map_err(|e| format!("existing config is not valid TOML: {e}"))?;
     let servers = doc
@@ -409,6 +412,9 @@ fn merge_codex_toml(existing: Option<&str>, cli_bin: &str, port: Option<u16>) ->
     // Codex refuses an entry with both transports, so an HTTP one (`url` and its settings) is replaced.
     for key in ["url", "bearer_token_env_var", "http_headers", "env_http_headers"] {
         entry.remove(key);
+    }
+    if entry.contains_key("enabled") {
+        entry.insert("enabled", toml_edit::value(true));
     }
     entry.insert("command", toml_edit::value(cli_bin));
     entry.insert("args", toml_edit::value(mcp_args_for(cli_bin, port).into_iter().collect::<toml_edit::Array>()));
@@ -484,12 +490,13 @@ command = "other"
         let doc: toml_edit::DocumentMut = merged.parse().unwrap();
         let fig = &doc["mcp_servers"]["figcraft"];
         assert_eq!(fig["command"].as_str(), Some("/bin/figcraft-cli"));
-        assert_eq!(fig["enabled"].as_bool(), Some(false));
+        assert_eq!(fig["enabled"].as_bool(), Some(true), "Codex skips a disabled entry, so configuring switches it on");
         assert_eq!(fig["startup_timeout_sec"].as_integer(), Some(30));
         assert_eq!(fig["env"]["TOKEN"].as_str(), Some("x"));
         assert_eq!(doc["mcp_servers"]["other"]["command"].as_str(), Some("other"));
         assert!(merged.contains("# my config") && merged.contains("# keep me"));
         assert_eq!(inspect_codex_toml(&merged), (true, Some(47800)));
+        assert!(!inspect_codex_toml(existing).0, "a disabled entry isn't reported as configured");
 
         // A quoted header names the same table: it's updated, not duplicated.
         let quoted = merge_codex_toml(Some("[mcp_servers.\"figcraft\"]\ncommand = \"x\"\n"), "/bin/figcraft-cli", Some(1)).unwrap();
