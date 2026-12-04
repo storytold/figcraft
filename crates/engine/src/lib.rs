@@ -409,6 +409,8 @@ mod fig_import_tests;
 #[cfg(test)]
 mod fig_optical_size_tests;
 #[cfg(test)]
+mod fig_saved_size_tests;
+#[cfg(test)]
 mod fill_none_tests;
 #[cfg(test)]
 mod finite_geometry_tests;
@@ -736,6 +738,8 @@ mod templates_tests;
 mod tests;
 #[cfg(test)]
 mod text_behaviour_tests;
+#[cfg(test)]
+mod text_calculate_tests;
 #[cfg(test)]
 mod text_fill_tests;
 #[cfg(test)]

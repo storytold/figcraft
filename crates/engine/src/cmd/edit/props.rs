@@ -128,7 +128,7 @@ pub(super) fn set(s: &mut Session, p: &Value) -> Result<Value> {
             .collect(),
         None => Vec::new(),
     };
-    let mut warnings = font_style_warnings(&s.ds()?.doc, &ids, &props);
+    let mut warnings = font_warnings(&s.ds()?.doc, &ids, &props);
     // Type-specific keys go to the layers that take them and are skipped, with a warning, on the
     // others: auto layout keys to frame-like layers, `path` to vectors. With none among the targets
     // that take them, the first refuses them (`props::layout_mut`, `props::apply`).
@@ -236,11 +236,18 @@ fn clipped_variants(doc: &figcraft_doc::Document, ids: &[NodeId]) -> Vec<String>
         .collect()
 }
 
+/// A `fontFamily` that isn't installed draws in a fallback font: say so, and where to get it
+/// ([`crate::fonts::missing_warning`]). Then the `fontStyle` warnings.
+pub(crate) fn font_warnings(doc: &figcraft_doc::Document, ids: &[NodeId], props: &serde_json::Map<String, Value>) -> Vec<String> {
+    let missing = props.get("fontFamily").and_then(Value::as_str).and_then(crate::fonts::missing_warning);
+    missing.into_iter().chain(font_style_warnings(doc, ids, props)).collect()
+}
+
 /// A `fontStyle` draws in the family's face nearest to it, as a text layer resolves it. When that
 /// face has another weight or slant than the name asks for ("Black" on a family whose heaviest is
 /// Bold), say which face it is. Families that aren't installed, and names that match a style or a
 /// named instance (spelled any way: "SemiBold", "Semi Bold"), say nothing.
-pub(crate) fn font_style_warnings(doc: &figcraft_doc::Document, ids: &[NodeId], props: &serde_json::Map<String, Value>) -> Vec<String> {
+fn font_style_warnings(doc: &figcraft_doc::Document, ids: &[NodeId], props: &serde_json::Map<String, Value>) -> Vec<String> {
     let Some(style) = props.get("fontStyle").and_then(Value::as_str) else { return Vec::new() };
     let mut families: Vec<String> = match props.get("fontFamily").and_then(Value::as_str) {
         Some(f) => vec![f.to_string()],
