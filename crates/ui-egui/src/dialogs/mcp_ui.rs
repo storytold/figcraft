@@ -57,19 +57,26 @@ fn refresh_harness_cache(ui: &mut egui::Ui, cache_id: egui::Id, active_port: u16
 /// on there and keeps it on for later starts (it is off by default), rather than leaving the
 /// client pointed at a port nothing listens on. A server already listening on `port` (the app
 /// started with `--control`) keeps running: only the setting is saved, since rebinding would end
-/// its connections.
-pub(crate) fn serve_configured(app: &mut FigApp, port: u16) {
+/// its connections. A setting that can't be saved is shown as an error and returns `false`.
+pub(crate) fn serve_configured(app: &mut FigApp, port: u16) -> bool {
+    let listening = app.services.mcp_server_status().is_some_and(|(p, _, _)| p == port);
     let prefs = &app.session.prefs;
-    if prefs.mcp_enabled && prefs.mcp_port == port {
-        return;
+    if listening && prefs.mcp_enabled && prefs.mcp_port == port {
+        return true;
     }
     let params = json!({"enabled": true, "port": port});
-    if app.services.mcp_server_status().is_some_and(|(p, _, _)| p == port) {
-        if app.session.execute("pref.mcp", &params).is_ok() {
+    if !listening {
+        return app.run("pref.mcp", params).is_some();
+    }
+    match app.session.execute("pref.mcp", &params) {
+        Ok(_) => {
             app.services.save_prefs(&app.session.prefs);
+            true
         }
-    } else {
-        app.run("pref.mcp", params);
+        Err(e) => {
+            app.failed("pref.mcp", &e);
+            false
+        }
     }
 }
 
@@ -211,13 +218,11 @@ pub(crate) fn body(app: &mut FigApp, ui: &mut egui::Ui, t: &Tokens) {
                         Err(e) => last_err = Some(e),
                     }
                 }
-                if ok_count > 0 {
-                    serve_configured(app, active_port);
-                }
+                let served = ok_count > 0 && serve_configured(app, active_port);
                 cache = refresh_harness_cache(ui, cache_id, active_port);
                 if let Some(e) = last_err {
                     app.show_error(e);
-                } else {
+                } else if served {
                     app.toast(trn("Configured {n} MCP harnesses", ok_count, &[]));
                 }
             }
@@ -255,8 +260,9 @@ pub(crate) fn body(app: &mut FigApp, ui: &mut egui::Ui, t: &Tokens) {
                         match install(kind, &cli_bin, Some(active_port)) {
                             Ok(res) => {
                                 installed_any = true;
-                                serve_configured(app, active_port);
-                                app.toast(trf("Configured {name} ({path})", &[("name", &h.label), ("path", &res.config_path.display())]));
+                                if serve_configured(app, active_port) {
+                                    app.toast(trf("Configured {name} ({path})", &[("name", &h.label), ("path", &res.config_path.display())]));
+                                }
                             }
                             Err(e) => app.show_error(e),
                         }

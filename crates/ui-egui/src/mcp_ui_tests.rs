@@ -29,7 +29,9 @@ impl crate::Services for MockMcpServices {
     }
 
     fn mcp_server_apply(&mut self, enabled: bool, port: u16) {
-        self.0.lock().unwrap().applied.push((enabled, port));
+        let mut log = self.0.lock().unwrap();
+        log.applied.push((enabled, port));
+        log.listening = Some(if enabled { port } else { 0 });
     }
 
     fn save_prefs(&mut self, prefs: &figcraft_engine::Prefs) {
@@ -248,4 +250,30 @@ fn configuring_a_client_keeps_the_control_port_it_was_pointed_at() {
     crate::dialogs::mcp_ui::serve_configured(&mut u.app, 7979);
     let log = log.lock().unwrap();
     assert_eq!((log.applied.len(), log.saved.len()), (0, saves));
+}
+
+/// The setting is on at the port but the listener isn't running (its bind failed): configuring a
+/// client starts it again instead of reporting a server nothing listens on.
+#[test]
+fn configuring_a_client_restarts_a_listener_that_failed_to_bind() {
+    let log = Arc::new(Mutex::new(McpLog { listening: Some(0), ..McpLog::default() }));
+    let mut u = Ui::new(Session::new());
+    u.app.services = Box::new(MockMcpServices(log.clone()));
+    u.app.session.execute("pref.mcp", &serde_json::json!({"enabled": true, "port": 7979})).unwrap();
+    assert!(crate::dialogs::mcp_ui::serve_configured(&mut u.app, 7979));
+    assert_eq!(log.lock().unwrap().applied, vec![(true, 7979)]);
+}
+
+/// A `--control` listener on a port the setting can't hold: the failure is shown and reported, so
+/// the dialog doesn't announce a client configured for a server that won't start next time.
+#[test]
+fn configuring_a_client_reports_a_port_that_cannot_be_saved() {
+    let log = Arc::new(Mutex::new(McpLog { listening: Some(80), ..McpLog::default() }));
+    let mut u = Ui::new(Session::new());
+    u.app.services = Box::new(MockMcpServices(log.clone()));
+    assert!(!crate::dialogs::mcp_ui::serve_configured(&mut u.app, 80));
+    assert!(u.app.ui.last_error.as_deref().is_some_and(|e| e.contains("1024")), "{:?}", u.app.ui.last_error);
+    assert!(!u.app.session.prefs.mcp_enabled);
+    let log = log.lock().unwrap();
+    assert_eq!((log.applied.len(), log.saved.len()), (0, 0));
 }
