@@ -8,7 +8,8 @@
 //! commands, so it's undoable and the same over MCP.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Weak};
 
 use egui::{Align2, Context, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
 use figcraft_doc::{Collection, Document, PublishedLibrary, Variable, VariableType, VariableValue, Variables, scopes_for};
@@ -84,6 +85,8 @@ pub struct Editor {
     /// The order before the last click on a mode's header: a double-click there renames the mode
     /// and leaves the order as it was.
     sort_before: Option<Sort>,
+    /// The values a sort by a mode orders rows by, read once per document change.
+    sort_keys: Option<SortKeys>,
     /// The variables the compact "Edit variables" editor is open on (empty = closed).
     bulk_edit: Vec<String>,
     /// That editor's tab: 0 Details, 1 Scope.
@@ -211,6 +214,8 @@ impl Editor {
 /// What the editor lists for one source: this file's variables (editable, never library copies)
 /// or an enabled library's published ones (read-only).
 struct View<'a> {
+    /// The document `vars` belong to (this file's, or the library's).
+    doc: &'a Arc<Document>,
     vars: &'a Variables,
     /// The library's (id, name); None for this file.
     library: Option<(&'a str, &'a str)>,
@@ -219,8 +224,9 @@ struct View<'a> {
 }
 
 impl<'a> View<'a> {
-    fn local(doc: &'a Document) -> Self {
+    fn local(doc: &'a Arc<Document>) -> Self {
         View {
+            doc,
             vars: &doc.variables,
             library: None,
             collections: library::local_collections(doc).collect(),
@@ -230,6 +236,7 @@ impl<'a> View<'a> {
 
     fn of(lib: &'a PublishedLibrary) -> Self {
         View {
+            doc: &lib.doc,
             vars: &lib.doc.variables,
             library: Some((&lib.manifest.id, &lib.manifest.name)),
             collections: library::published_collections(lib).collect(),
@@ -810,29 +817,50 @@ fn sort_menu(ui: &mut Ui, coll: &Collection, st: &mut Editor) {
     });
 }
 
-/// Order the table's rows `list` (variables of `coll`) by `sort`, within their groups; the stored
-/// order within each group when None.
-fn sort_rows(list: &mut [&Variable], vars: &Variables, coll: &Collection, sort: Option<&Sort>) {
+/// The values a sort by `mode` of `coll` orders rows by (variable id → its value there, resolved),
+/// kept while the document they were read from is unchanged.
+#[derive(Clone)]
+struct SortKeys {
+    /// Weak, so it doesn't keep the document alive; an edit moves the document (copy on write), so
+    /// a changed one never has this address.
+    doc: Weak<Document>,
+    coll: String,
+    mode: String,
+    keys: HashMap<String, Option<VariableValue>>,
+}
+
+/// The keys of a sort by `mode` of `coll` in `doc` (`vars`, its variables or a library's): those
+/// in `cache` when they were read from this document, else read now and kept there. Resolving
+/// looks each reference up by id, so doing it for every row on every frame would grow quadratic.
+fn sort_keys<'c>(
+    cache: &'c mut Option<SortKeys>,
+    doc: &Arc<Document>,
+    vars: &Variables,
+    coll: &Collection,
+    mode: &str,
+) -> &'c HashMap<String, Option<VariableValue>> {
+    let kept = cache.take().filter(|k| std::ptr::eq(k.doc.as_ptr(), Arc::as_ptr(doc)) && k.coll == coll.id && k.mode == mode);
+    let keys = kept.unwrap_or_else(|| {
+        let modes = BTreeMap::from([(coll.id.clone(), mode.to_string())]);
+        let keys = vars.variables.iter().filter(|v| v.collection == coll.id).map(|v| (v.id.clone(), vars.resolve(&v.id, &modes))).collect();
+        SortKeys { doc: Arc::downgrade(doc), coll: coll.id.clone(), mode: mode.to_string(), keys }
+    });
+    &cache.insert(keys).keys
+}
+
+/// Order the table's rows `list` by `sort`, within their groups; the stored order within each
+/// group when None. `keys` are the values a sort by a mode orders by ([`sort_keys`]).
+fn sort_rows(list: &mut [&Variable], sort: Option<&Sort>, keys: &HashMap<String, Option<VariableValue>>) {
     let flip = |o: Ordering| if sort.is_some_and(|s| s.descending) { o.reverse() } else { o };
-    match sort.map(|s| s.mode.as_deref()) {
+    match sort.map(|s| s.mode.is_some()) {
         None => list.sort_by(|a, b| group_of(&a.name).cmp(group_of(&b.name))),
-        Some(None) => list.sort_by(|a, b| {
+        Some(false) => list.sort_by(|a, b| {
             let leaf = |v: &Variable| v.name.rsplit('/').next().unwrap_or_default().to_string();
             flip(natural_cmp(group_of(&a.name), group_of(&b.name)).then_with(|| natural_cmp(&leaf(a), &leaf(b))))
         }),
-        Some(Some(mode)) => {
-            let modes = BTreeMap::from([(coll.id.clone(), mode.to_string())]);
-            // A literal in the mode is its own key; only references pay for a resolve (each one
-            // looks the variable up by id, which every row doing per frame would grow quadratic).
-            let key = |v: &Variable| match v.values.get(mode) {
-                Some(val) if val.type_of().is_some() => Some(val.clone()),
-                _ => vars.resolve(&v.id, &modes),
-            };
-            let mut keyed: Vec<(&Variable, Option<VariableValue>)> = list.iter().map(|v| (*v, key(v))).collect();
-            keyed.sort_by(|(a, x), (b, y)| group_of(&a.name).cmp(group_of(&b.name)).then_with(|| flip(value_cmp(x.as_ref(), y.as_ref()))));
-            for (slot, (v, _)) in list.iter_mut().zip(keyed) {
-                *slot = v;
-            }
+        Some(true) => {
+            let key = |v: &Variable| keys.get(&v.id).and_then(Option::as_ref);
+            list.sort_by(|a, b| group_of(&a.name).cmp(group_of(&b.name)).then_with(|| flip(value_cmp(key(a), key(b)))));
         }
     }
 }
@@ -942,7 +970,10 @@ fn table(app: &mut FigApp, ui: &mut Ui, view: &View, st: &mut Editor) {
         view.in_collection(&coll.id).filter(|v| in_group(v) && (q.is_empty() || v.name.to_lowercase().contains(&q))).collect();
     // A sort by a mode another collection has (picked there) falls back to the stored order.
     st.sort = st.sort.take().filter(|s| s.mode.as_ref().is_none_or(|m| coll.modes.iter().any(|x| &x.id == m)));
-    sort_rows(&mut list, view.vars, coll, st.sort.as_ref());
+    match st.sort.as_ref().and_then(|s| s.mode.clone()) {
+        Some(mode) => sort_rows(&mut list, st.sort.as_ref(), sort_keys(&mut st.sort_keys, view.doc, view.vars, coll, &mode)),
+        None => sort_rows(&mut list, st.sort.as_ref(), &HashMap::new()),
+    }
     st.order = list.iter().map(|v| v.id.clone()).collect();
     let order = st.order.clone();
     st.selected.retain(|id| order.contains(id));
@@ -1562,21 +1593,49 @@ fn bulk_details(app: &mut FigApp, ctx: &Context, vars: &Variables, st: &mut Edit
 
 #[cfg(test)]
 mod tests {
-    use super::{Sort, group_renames, groups, sort_rows, tri};
+    use super::{Sort, SortKeys, group_renames, groups, sort_keys, sort_rows, tri};
+    use figcraft_engine::Session;
+    use serde_json::json;
 
-    /// The names of collection "Theme"'s rows, made from `(name, value)` numbers, ordered by `sort`.
-    fn sorted(rows: &[(&str, f64)], sort: Option<Sort>) -> Vec<String> {
-        let mut s = figcraft_engine::Session::new();
-        s.execute("variable.createCollection", &serde_json::json!({"name": "Theme"})).unwrap();
+    /// A file with collection "Theme" of `(name, value)` numbers.
+    fn theme(rows: &[(&str, f64)]) -> Session {
+        let mut s = Session::new();
+        s.execute("variable.createCollection", &json!({"name": "Theme"})).unwrap();
         for (n, v) in rows {
-            s.execute("variable.create", &serde_json::json!({"collection": "Theme", "name": n, "type": "number", "value": v})).unwrap();
+            s.execute("variable.create", &json!({"collection": "Theme", "name": n, "type": "number", "value": v})).unwrap();
         }
-        let vars = &s.doc().unwrap().variables;
+        s
+    }
+
+    /// The names of `s`'s "Theme" rows ordered by `sort` (any mode named: the first), its value
+    /// keys read through `cache`.
+    fn rows_of(s: &Session, sort: Option<Sort>, cache: &mut Option<SortKeys>) -> Vec<String> {
+        let doc = s.ds().unwrap().doc.clone();
+        let vars = &doc.variables;
         let coll = &vars.collections[0];
         let sort = sort.map(|s| Sort { mode: s.mode.map(|_| coll.modes[0].id.clone()), ..s });
         let mut list: Vec<_> = vars.variables.iter().collect();
-        sort_rows(&mut list, vars, coll, sort.as_ref());
+        let empty = Default::default();
+        let keys = match sort.as_ref().and_then(|s| s.mode.as_deref()) {
+            Some(mode) => sort_keys(cache, &doc, vars, coll, mode),
+            None => &empty,
+        };
+        sort_rows(&mut list, sort.as_ref(), keys);
         list.iter().map(|v| v.name.clone()).collect()
+    }
+
+    fn sorted(rows: &[(&str, f64)], sort: Option<Sort>) -> Vec<String> {
+        rows_of(&theme(rows), sort, &mut None)
+    }
+
+    #[test]
+    fn a_value_sort_reads_the_values_again_after_an_edit() {
+        let mut s = theme(&[("a", 1.0), ("b", 2.0)]);
+        let by_value = || Some(Sort { mode: Some(String::new()), descending: false });
+        let mut cache = None;
+        assert_eq!(rows_of(&s, by_value(), &mut cache), ["a", "b"]);
+        s.execute("variable.set", &json!({"variable": "a", "value": 3})).unwrap();
+        assert_eq!(rows_of(&s, by_value(), &mut cache), ["b", "a"]);
     }
 
     #[test]
