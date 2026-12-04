@@ -108,7 +108,7 @@ fn list_when_known(app: &mut FigApp) {
         }
         if !app.ui.font_checks.is_empty() && app.ui.import_report.is_none() && app.ui.missing_fonts.is_none() {
             let uid = app.ui.font_checks.remove(0);
-            if list(app, uid).is_some_and(|f| f.is_empty()) {
+            if list(app, uid).is_some_and(|f| f.is_empty()) && app.ui.missing_fonts.as_ref().is_some_and(|m| m.other_versions.is_empty()) {
                 app.ui.missing_fonts = None;
             }
         }
@@ -251,7 +251,9 @@ fn other_versions(ui: &mut egui::Ui, t: &Tokens, fonts: &[UsedFont]) {
         for u in fonts {
             let r = &u.recorded;
             let here = u.here.as_ref();
-            let name = |version: Option<&String>, postscript: Option<&String>| version.or(postscript).cloned().unwrap_or_default();
+            let name = |version: Option<&String>, postscript: Option<&String>| {
+                version.or(postscript).cloned().unwrap_or_else(|| tr("an unknown version").to_string())
+            };
             let saved = name(r.version.as_ref(), r.postscript.as_ref());
             let installed = name(here.and_then(|h| h.version.as_ref()), here.and_then(|h| h.postscript.as_ref()));
             ui.label(RichText::new(format!("{} {}", r.family, r.style)).strong());

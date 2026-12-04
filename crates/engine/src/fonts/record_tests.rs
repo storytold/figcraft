@@ -89,3 +89,34 @@ fn used_fonts_tells_another_version_from_the_same_face_and_a_missing_one() {
         assert!(other.contains(&(family.clone(), "otherVersion".into())), "{other:?}");
     }
 }
+
+#[test]
+fn a_family_bound_through_a_variable_is_recorded_in_every_mode() {
+    let mut s = Session::new();
+    text(&mut s, "FigCraft Bound Light", "Heavy");
+    s.execute("variable.createCollection", &json!({"name": "Type", "modes": ["Light", "Dark"]})).unwrap();
+    s.execute("variable.create", &json!({"collection": "Type", "name": "Family", "type": "string", "value": "FigCraft Bound Light"})).unwrap();
+    s.execute("variable.set", &json!({"variable": "Family", "mode": "Dark", "value": "FigCraft Bound Dark"})).unwrap();
+    let var = s.doc().unwrap().variables.get("Family").unwrap().id.clone();
+    let layer = s.doc().unwrap().nodes().find(|n| matches!(n.kind, NodeKind::Text(_))).unwrap().id;
+    s.doc_mut().unwrap().get_mut(layer).unwrap().bound.insert("fontFamily".into(), var);
+    let dark = FontRecord { version: Some("Version 3".into()), ..FontRecord::named("FigCraft Bound Dark", "Heavy") };
+    s.doc_mut().unwrap().fonts = vec![dark.clone()];
+
+    let listed: Vec<(String, String)> =
+        used_fonts(&mut s).iter().map(|f| (f["family"].as_str().unwrap().to_string(), f["style"].as_str().unwrap().to_string())).collect();
+    assert!(listed.contains(&("FigCraft Bound Dark".into(), "Heavy".into())), "the other mode's family, in the layer's style: {listed:?}");
+    assert!(saved_fonts(&s).contains(&dark), "its record survives a save");
+}
+
+#[test]
+fn a_recorded_field_the_face_here_lacks_is_no_exact_match() {
+    let recorded = FontRecord { postscript: Some("Brand-Bold".into()), version: Some("Version 2".into()), ..FontRecord::named("Brand", "Bold") };
+    let used = |postscript: Option<&str>, version: Option<&str>| UsedFont {
+        recorded: recorded.clone(),
+        here: Some(figcraft_text::FaceIdentity { postscript: postscript.map(Into::into), version: version.map(Into::into) }),
+    };
+    assert_eq!(used(Some("Brand-Bold"), Some("Version 2")).matches(), FontMatch::Exact);
+    assert_eq!(used(Some("Brand-Bold"), None).matches(), FontMatch::OtherVersion);
+    assert_eq!(used(None, Some("Version 2")).matches(), FontMatch::OtherVersion);
+}

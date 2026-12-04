@@ -2096,6 +2096,7 @@ name = "English"
 "Zoom tool: click to zoom in, drag an area" = "Zoom tool: click to zoom in, drag an area"
 "Zoom tool: zoom out" = "Zoom tool: zoom out"
 "and {n} more" = { one = "and {n} more", other = "and {n} more" }
+"an unknown version" = "an unknown version"
 "bleed marks" = "bleed marks"
 "by {author}" = "by {author}"
 "call any command its access allows" = "call any command its access allows"

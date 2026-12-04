@@ -245,10 +245,12 @@ fn a_font_installed_in_another_version_than_the_file_was_saved_with_is_listed() 
     let path = std::env::temp_dir().join(format!("figcraft-missing-fonts-versions-{}.figcraft", std::process::id()));
     figcraft_format::save_file(&doc, &path, None).unwrap();
 
+    // Nothing is missing, but opening the file still shows the window.
     let mut u = Ui::new(Session::new());
-    u.app.run("file.open", json!({"path": path.to_string_lossy()}));
+    u.app.run_user("file.open", json!({"path": path.to_string_lossy()}));
     std::fs::remove_file(&path).unwrap();
-    assert!(u.app.run("text.missingFonts", json!({})).is_some());
+    u.frame(vec![]);
+    assert_eq!(listed(&u)["families"], json!([]));
     assert_eq!(listed(&u)["otherVersions"], json!([{"family": family, "style": style}]));
     u.frame(vec![]);
     let shown = crate::import_report_tests::shown_texts(u.frame_output(vec![]).shapes);

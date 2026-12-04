@@ -41,7 +41,8 @@ pub fn missing(doc: &Document) -> Vec<Missing> {
 
 /// Calls `f` with each font `doc` names, family trimmed and not empty: text layers and their
 /// styled ranges (with their style and layer), text styles (with their style), and the string
-/// values of variables bound to a font family (family only).
+/// values of variables bound to a font family (in every mode, with the style of the layer or text
+/// style they're bound on).
 fn each_font(doc: &Document, mut f: impl FnMut(&str, Option<&str>, Option<NodeId>)) {
     let mut named = |family: &str, style: Option<&str>, layer: Option<NodeId>| {
         let family = family.trim();
@@ -58,16 +59,20 @@ fn each_font(doc: &Document, mut f: impl FnMut(&str, Option<&str>, Option<NodeId
                 named(&st.font_family, Some(&st.font_style), Some(n.id));
             }
         }
+        let style = if let NodeKind::Text(t) = &n.kind { Some(t.style.font_style.as_str()) } else { None };
         for family in bound_families(&n.bound) {
-            named(&family, None, None);
+            named(&family, style, None);
         }
     }
     for st in &doc.styles {
-        if let StyleKind::Text { style, .. } = &st.kind {
+        let style = if let StyleKind::Text { style, .. } = &st.kind {
             named(&style.font_family, Some(&style.font_style), None);
-        }
+            Some(style.font_style.as_str())
+        } else {
+            None
+        };
         for family in bound_families(&st.bound) {
-            named(&family, None, None);
+            named(&family, style, None);
         }
     }
 }

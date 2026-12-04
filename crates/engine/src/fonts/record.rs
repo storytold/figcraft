@@ -16,9 +16,10 @@ use crate::{Result, Session};
 /// How the face this computer draws a font in compares with the one the file recorded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FontMatch {
-    /// The same PostScript name and version.
+    /// The same PostScript name and version (each that the file recorded).
     Exact,
-    /// Another version or face of that family and style.
+    /// Another version or face of that family and style, or one that can't be told to be the
+    /// recorded one (the face here lacks a name or version the file recorded).
     OtherVersion,
     /// Here, but the file recorded nothing to compare it with (saved before fonts were recorded,
     /// or on a computer without the font).
@@ -54,7 +55,8 @@ impl UsedFont {
         if r.postscript.is_none() && r.version.is_none() {
             return FontMatch::Installed;
         }
-        let differs = |a: &Option<String>, b: &Option<String>| a.is_some() && b.is_some() && a != b;
+        // A recorded field the face here can't confirm counts as a difference.
+        let differs = |recorded: &Option<String>, here: &Option<String>| recorded.is_some() && recorded != here;
         if differs(&r.postscript, &here.postscript) || differs(&r.version, &here.version) { FontMatch::OtherVersion } else { FontMatch::Exact }
     }
 
