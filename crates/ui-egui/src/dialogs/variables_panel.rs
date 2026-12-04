@@ -931,10 +931,9 @@ fn table(app: &mut FigApp, ui: &mut Ui, view: &View, st: &mut Editor) {
     };
     // Search.
     let (sr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
-    // The search field gives way in a narrow window, so + Create variable keeps its room beside the sort.
     let create_w =
         if view.editable() { ui.painter().layout_no_wrap(tr("+ Create variable").to_string(), regular(11.0), t.text).size().x + 24.0 } else { 0.0 };
-    let field_w = (sr.width() - (16.0 + 8.0 + 120.0 + 16.0 + 16.0) - create_w).clamp(80.0, 220.0);
+    let (field_w, top_create) = header_widths(sr.width(), create_w);
     let field = Rect::from_min_size(pos2(sr.min.x + 16.0, sr.center().y - 12.0), vec2(field_w, 24.0));
     ui.painter().rect_filled(field, CornerRadius::same(5), t.field);
     icons::paint(ui.painter(), Rect::from_center_size(pos2(field.min.x + 13.0, field.center().y), vec2(12.0, 12.0)), Icon::Search, t.icon_secondary);
@@ -953,7 +952,7 @@ fn table(app: &mut FigApp, ui: &mut Ui, view: &View, st: &mut Editor) {
     sort_menu(&mut ui.new_child(UiBuilder::new().max_rect(menu)), coll, st);
     let note = Rect::from_min_max(pos2(menu.max.x + 16.0, sr.min.y + 8.0), pos2(sr.max.x - 16.0, sr.max.y - 8.0));
     let mut bar = ui.new_child(UiBuilder::new().max_rect(note).layout(egui::Layout::right_to_left(egui::Align::Center)));
-    if view.editable() {
+    if view.editable() && top_create {
         create_button(app, &mut bar, view, coll, st);
         bar.add_space(8.0);
     }
@@ -1413,6 +1412,17 @@ fn create_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
     ui.add_space(12.0);
 }
 
+/// The search field's width in the table's header row, `row` wide, and whether + Create variable
+/// (`create` wide) fits to the right of the sort. The field narrows to make room; when even its
+/// narrowest leaves too little (a small screen, a long translation) the button shows only below
+/// the rows, instead of over the sort.
+fn header_widths(row: f32, create: f32) -> (f32, bool) {
+    // The paddings at both ends, the gaps beside the sort and the sort itself.
+    let fixed = 16.0 + 8.0 + 120.0 + 16.0 + 16.0;
+    let field = (row - fixed - create).clamp(80.0, 220.0);
+    (field, row - fixed - field >= create)
+}
+
 /// The "+ Create variable" button and its menu of types. It shows both above the table and below
 /// its rows, so a long list needs no scroll to reach it.
 fn create_button(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st: &mut Editor) {
@@ -1611,7 +1621,7 @@ fn bulk_details(app: &mut FigApp, ctx: &Context, vars: &Variables, st: &mut Edit
 
 #[cfg(test)]
 mod tests {
-    use super::{Sort, SortKeys, group_renames, groups, sort_keys, sort_rows, tri};
+    use super::{Sort, SortKeys, group_renames, groups, header_widths, sort_keys, sort_rows, tri};
     use figcraft_engine::Session;
     use serde_json::json;
 
@@ -1676,6 +1686,29 @@ mod tests {
         assert_eq!(tri(&[&a, &a], |v| *v), Some(true));
         assert_eq!(tri(&[&b, &b], |v| *v), Some(false));
         assert_eq!(tri(&[&a, &b], |v| *v), None);
+    }
+
+    /// The top + Create variable never overlaps the sort or runs past the row: the search field
+    /// narrows first, and a button that still doesn't fit (a small screen, a long translation) is left out.
+    #[test]
+    fn the_top_create_button_fits_beside_the_sort_or_is_left_out() {
+        let mut shown = Vec::new();
+        for row in (100..1200).step_by(10).map(|r| r as f32) {
+            for create in [100.0, 180.0, 320.0] {
+                let (field, fits) = header_widths(row, create);
+                let right_of_sort = 16.0 + field + 8.0 + 120.0 + 16.0;
+                if fits {
+                    assert!(right_of_sort + create + 16.0 <= row + 0.01, "row {row}, button {create}");
+                }
+                shown.push(((row, create), fits, field));
+            }
+        }
+        // A wide row keeps the full search field and shows even a long label; a narrow one shows no top button.
+        assert!(shown.iter().any(|&((_, c), fits, field)| c == 320.0 && fits && field == 220.0));
+        assert!(shown.iter().any(|&((r, _), fits, _)| r < 300.0 && !fits));
+        // The 600-point window's table (399 points) shows the English-sized button, with a narrower field.
+        let (field, fits) = header_widths(399.0, 110.0);
+        assert!(fits && field < 220.0, "{field} {fits}");
     }
 
     #[test]
