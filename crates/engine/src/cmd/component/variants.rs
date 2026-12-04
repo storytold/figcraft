@@ -248,7 +248,8 @@ pub(super) fn add_variant(s: &mut Session, p: &Value) -> Result<Value> {
     let boxes: Vec<figcraft_geom::Rect> =
         doc.get(set)?.children.iter().filter_map(|c| doc.node(*c)).map(|n| figcraft_geom::transform_rect_bbox(n.transform, n.local_rect())).collect();
     let bottom = boxes.iter().map(|b| b.y1).fold(0.0f64, f64::max);
-    let flows = doc.get(set)?.layout.is_some();
+    // An absolutely positioned variant stays out of the flow, and so does its copy: that one is placed.
+    let flows = doc.get(set)?.layout.is_some() && !doc.get(base)?.child_layout.absolute;
     // Beside the variant: next in the set's order (an auto layout set places it there), and in a
     // set without one 20 px to its right when no variant is in the way.
     let index = if beside { doc.get(set)?.children.iter().position(|c| *c == base).map(|i| i + 1) } else { None };

@@ -1007,3 +1007,13 @@ fn in_an_auto_layout_set_the_copy_follows_its_variant() {
     assert!(world(&s, copy).x0 > world(&s, v[0]).x1 && world(&s, copy).x1 < world(&s, v[1]).x0 + 1.0, "laid out between them");
     healthy(&s);
 }
+
+#[test]
+fn an_absolutely_positioned_variants_copy_is_placed_off_it_in_an_auto_layout_set() {
+    let (mut s, _, v) = icon_set(true);
+    ex(&mut s, "node.set", json!({"ids": [v[2]], "props": {"absolute": true}}));
+    let copy = idv(&ex(&mut s, "component.addVariant", json!({"id": v[2], "beside": true})));
+    let (b, c) = (world(&s, v[2]), world(&s, copy));
+    assert!(c.x0 >= b.x1 || c.y0 >= b.y1, "out of the flow like its variant, but not on top of it");
+    healthy(&s);
+}
