@@ -414,13 +414,20 @@ fn save(s: &Session, m: &mut Manifest, b: &Bundle) -> std::result::Result<Option
 }
 
 /// Put folder `new` in place of `dest`. The old `dest` is moved aside first and put back if the
-/// move fails, so a failed update leaves the installed version working.
+/// move fails, so a failed update leaves the installed version working. A backup left alone by an
+/// update that was cut off between the two moves is the installed version: it's restored first.
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn replace_dir(new: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
     use std::fs;
     let old = dest.with_extension("old");
-    let _ = fs::remove_dir_all(&old);
+    if old.exists() {
+        if dest.exists() {
+            fs::remove_dir_all(&old)?;
+        } else {
+            fs::rename(&old, dest)?;
+        }
+    }
     let had = dest.exists();
     if had {
         fs::rename(dest, &old)?;

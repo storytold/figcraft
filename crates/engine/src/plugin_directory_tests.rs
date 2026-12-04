@@ -395,5 +395,12 @@ fn a_failed_replacement_keeps_the_installed_folder() {
     replace_dir(&new, &dest).unwrap();
     assert_eq!(std::fs::read(dest.join("module.wasm")).unwrap(), b"new");
     assert!(!new.exists() && !dest.with_extension("old").exists());
+
+    // An update cut off after moving the installed folder aside: the next one restores it first,
+    // so it survives that update failing too.
+    std::fs::rename(&dest, dest.with_extension("old")).unwrap();
+    assert!(replace_dir(&root.join("missing.partial"), &dest).is_err());
+    assert_eq!(std::fs::read(dest.join("module.wasm")).unwrap(), b"new");
+    assert!(!dest.with_extension("old").exists());
     let _ = std::fs::remove_dir_all(&root);
 }
