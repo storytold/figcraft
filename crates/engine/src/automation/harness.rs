@@ -367,7 +367,8 @@ pub fn install(kind: HarnessKind, cli_bin: &str, port: Option<u16>) -> Result<Ha
     install_at(kind, &path, cli_bin, port)
 }
 
-/// Merge `figcraft` into a JSON `mcpServers` object while preserving all other keys.
+/// Merge `figcraft` into a JSON `mcpServers` object while preserving all other keys, including the
+/// existing `figcraft` entry's own settings other than `command` and `args`.
 fn merge_json_config(existing: Option<&str>, cli_bin: &str, port: Option<u16>) -> Result<String, String> {
     let mut root = match existing {
         Some(s) if !s.trim().is_empty() => serde_json::from_str::<Value>(s).map_err(|e| format!("existing config is not valid JSON: {e}"))?,
@@ -376,13 +377,15 @@ fn merge_json_config(existing: Option<&str>, cli_bin: &str, port: Option<u16>) -
     let obj = root.as_object_mut().ok_or_else(|| "existing config root is not a JSON object".to_string())?;
     let servers = obj.entry("mcpServers").or_insert_with(|| json!({}));
     let servers_obj = servers.as_object_mut().ok_or_else(|| "`mcpServers` in config is not a JSON object".to_string())?;
-    servers_obj.insert(
-        "figcraft".to_string(),
-        json!({
-            "command": cli_bin,
-            "args": mcp_args_for(cli_bin, port),
-        }),
-    );
+    // Only `command` and `args` change: the entry's other settings (`env`, …) may be needed to launch the CLI.
+    let entry = servers_obj.entry("figcraft").or_insert_with(|| json!({}));
+    if !entry.is_object() {
+        *entry = json!({});
+    }
+    if let Some(entry) = entry.as_object_mut() {
+        entry.insert("command".to_string(), json!(cli_bin));
+        entry.insert("args".to_string(), json!(mcp_args_for(cli_bin, port)));
+    }
     let mut out = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
     out.push('\n');
     Ok(out)
@@ -445,6 +448,18 @@ mod tests {
         let (ok, port) = inspect_json(&merged);
         assert!(ok);
         assert_eq!(port, Some(47800));
+    }
+
+    #[test]
+    fn merges_json_keeping_the_figcraft_entry_settings() {
+        let existing = r#"{"mcpServers":{"figcraft":{"command":"old","args":["x"],"env":{"PATH":"/opt/bin"},"type":"stdio"}}}"#;
+        let merged = merge_json_config(Some(existing), "/bin/figcraft-cli", Some(47800)).unwrap();
+        let val: Value = serde_json::from_str(&merged).unwrap();
+        let entry = &val["mcpServers"]["figcraft"];
+        assert_eq!(entry["command"], "/bin/figcraft-cli");
+        assert_eq!(entry["args"], json!(["mcp", "--attach", "47800"]));
+        assert_eq!(entry["env"]["PATH"], "/opt/bin");
+        assert_eq!(entry["type"], "stdio");
     }
 
     #[test]
