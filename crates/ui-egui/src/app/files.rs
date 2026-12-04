@@ -362,16 +362,28 @@ impl FigApp {
             return None;
         }
         let mut failed = None;
+        // A written file whose font record may be incomplete says so, as a Save does (#1025).
+        let mut incomplete = None;
         let done: Vec<_> = self.ui.auto_saving.extract_if(.., |(_, h)| h.is_finished()).collect();
         for (_, h) in done {
             let saved = match h.join() {
-                Ok((snapshot, Ok(bytes))) => snapshot.save(&mut self.session, &bytes).map(|_| ()).map_err(|e| e.to_string()),
+                Ok((snapshot, Ok(bytes))) => {
+                    let result = snapshot.with_font_warning(json!({}));
+                    let saved = snapshot.save(&mut self.session, &bytes).map_err(|e| e.to_string());
+                    if saved == Ok(true) && result.get("warnings").is_some() {
+                        incomplete = Some(result);
+                    }
+                    saved.map(|_| ())
+                }
                 Ok((_, Err(e))) => Err(e.to_string()),
                 Err(_) => Err("the file couldn't be encoded".to_string()),
             };
             if let Err(e) = saved {
                 failed.get_or_insert(e);
             }
+        }
+        if let Some(result) = incomplete {
+            self.toast_saved(&result);
         }
         failed
     }

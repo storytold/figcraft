@@ -54,14 +54,15 @@ fn each_font(doc: &Document, mut f: impl FnMut(&str, Option<&str>, Option<NodeId
     let bound_families =
         |bound: &BTreeMap<String, VariableId>| bound.get("fontFamily").map(|var| string_values(&doc.variables, var)).unwrap_or_default();
     // Layers usually share their bindings: each distinct set is resolved once.
-    let mut resolved: BTreeMap<(Bindings, String, String), (Fonts, bool)> = BTreeMap::new();
+    // The key holds all a binding reads of the style: a weight keeps it italic or not (#1025).
+    let mut resolved: BTreeMap<(Bindings, String, String, bool), (Fonts, bool)> = BTreeMap::new();
     let mut complete = true;
     let mut moded = |style: &TextStyle, bound: &BTreeMap<String, VariableId>| -> Fonts {
         let fonts = font_bindings(bound);
         if fonts.is_empty() {
             return Vec::new();
         }
-        let key = (fonts, style.font_family.clone(), style.font_style.clone());
+        let key = (fonts, style.font_family.clone(), style.font_style.clone(), style.italic());
         let (pairs, all) = resolved.entry(key).or_insert_with_key(|(fonts, ..)| in_each_mode(&doc.variables, style, fonts));
         complete &= *all;
         pairs.clone()

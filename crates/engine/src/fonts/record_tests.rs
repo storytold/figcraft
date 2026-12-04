@@ -176,3 +176,36 @@ fn too_many_mode_combinations_say_so_and_keep_the_files_other_records() {
     assert!(saved_fonts(&s).contains(&kept), "a record that may still be used survives the save");
     assert!(save_warnings(&mut s, "too-many-modes").as_array().is_some_and(|w| !w.is_empty()), "the save says its record may be incomplete");
 }
+
+/// Two layers in one family and style name bound to the same weight variable, one slanted by its
+/// `ital` axis, resolve to different styles: the slanted one is set in the italic (#1025 review).
+#[test]
+fn a_weight_binding_keeps_each_layers_slant() {
+    let mut s = Session::new();
+    text(&mut s, "FigCraft Slant Sans", "Regular");
+    text(&mut s, "FigCraft Slant Sans", "Regular");
+    s.execute("variable.createCollection", &json!({"name": "Type", "modes": ["Base"]})).unwrap();
+    s.execute("variable.create", &json!({"collection": "Type", "name": "Weight", "type": "number", "value": 700})).unwrap();
+    let var = s.doc().unwrap().variables.get("Weight").unwrap().id.clone();
+    let layers: Vec<NodeId> = s.doc().unwrap().nodes().filter(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| n.id).collect();
+    for (i, id) in layers.iter().enumerate() {
+        let n = s.doc_mut().unwrap().get_mut(*id).unwrap();
+        n.bound.insert("fontWeight".into(), var.clone());
+        if let (1, NodeKind::Text(t)) = (i, &mut n.kind) {
+            t.style.variations.insert("ital".into(), 1.0);
+        }
+    }
+    let styles: Vec<String> = used_fonts(&mut s).iter().map(|f| f["style"].as_str().unwrap().to_string()).collect();
+    assert!(styles.iter().any(|st| st.contains("Italic")) && styles.iter().any(|st| !st.contains("Italic") && st != "Regular"), "{styles:?}");
+}
+
+/// A record names its font in any case: one spelt with other capitals, in any script, is kept.
+#[test]
+fn a_record_spelt_in_other_capitals_is_kept() {
+    let mut s = Session::new();
+    text(&mut s, "école Sans FigCraft", "Regular");
+    let recorded = FontRecord { version: Some("Version 2".into()), ..FontRecord::named("École Sans FigCraft", "REGULAR") };
+    s.doc_mut().unwrap().fonts = vec![recorded];
+    let fonts = saved_fonts(&s);
+    assert_eq!(fonts.iter().find(|r| r.is("école Sans FigCraft", "Regular")).and_then(|r| r.version.as_deref()), Some("Version 2"), "{fonts:?}");
+}

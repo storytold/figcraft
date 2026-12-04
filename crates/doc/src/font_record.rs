@@ -30,8 +30,10 @@ impl FontRecord {
         Self { family: family.into(), style: style.into(), ..Self::default() }
     }
 
-    /// Whether this records `family` and `style` (names compare ignoring case and outer spaces).
+    /// Whether this records `family` and `style` (names compare ignoring outer spaces and case, in
+    /// any script, as the fonts a document uses are told apart).
     pub fn is(&self, family: &str, style: &str) -> bool {
-        self.family.trim().eq_ignore_ascii_case(family.trim()) && self.style.trim().eq_ignore_ascii_case(style.trim())
+        let same = |a: &str, b: &str| a.trim().to_lowercase() == b.trim().to_lowercase();
+        same(&self.family, family) && same(&self.style, style)
     }
 }
