@@ -123,18 +123,23 @@ fn quitting_keeps_the_preferences_and_ends_the_live_sessions() {
 /// last keeps the other's new recent files, and doesn't bring back one it removed itself.
 #[test]
 fn a_second_window_quitting_keeps_the_first_ones_recent_files() {
+    use crate::services::write_prefs;
     let dir = root("recents");
+    // A window's session as it starts, without the interface: quitting only writes its preferences.
+    let window = || {
+        let mut s = Session::empty();
+        s.prefs = Desktop::load_from(Some(dir.clone()), Arc::new(Mutex::new(None))).prefs.unwrap_or_default();
+        s
+    };
     let (old, new) = ("C:/designs/Old.figcraft".to_string(), "C:/designs/New.figcraft".to_string());
-    let mut first = start(&dir);
-    first.session.prefs.recent_files = vec![old.clone()];
-    crate::services::shutdown(&mut first, Some(&dir), None);
+    write_prefs(&dir, &figcraft_engine::Prefs { recent_files: vec![old.clone()], ..Default::default() });
 
-    let (mut a, mut b) = (start(&dir), start(&dir));
-    assert!(a.run("file.openRecent", json!({"remove": old})).is_some());
-    b.session.prefs.recent_files.insert(0, new.clone());
-    crate::services::shutdown(&mut b, Some(&dir), None);
-    crate::services::shutdown(&mut a, Some(&dir), None);
-    assert_eq!(start(&dir).session.prefs.recent_files, [new], "the other window's file stays; the removed one stays gone");
+    let (mut a, mut b) = (window(), window());
+    a.execute("file.openRecent", &json!({"remove": old})).unwrap();
+    b.prefs.recent_files.insert(0, new.clone());
+    write_prefs(&dir, &b.prefs);
+    write_prefs(&dir, &a.prefs);
+    assert_eq!(window().prefs.recent_files, [new], "the other window's file stays; the removed one stays gone");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
