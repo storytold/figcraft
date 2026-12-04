@@ -213,7 +213,9 @@ fn after_a_crash_unsaved_documents_come_back_beside_the_restored_tabs_and_a_quit
     assert_eq!(killed.docs.iter().filter(|d| d.path.as_deref() == Some(paths[0].as_str()) && !d.is_dirty()).count(), 1, "the tab, as saved");
     mark_restoring(&dir, false);
     // A normal quit instead (Don't save was the answer, or there was nothing to ask): the
-    // copies go, and the saved file is all that comes back.
+    // copies go, and the saved file is all that comes back. (This run takes back the folder the
+    // recover above let go of, once it is free.)
+    wait_for_ended_runs(&recovery);
     let mut r = Recovery::start(&recovery).unwrap();
     r.write(&s, true);
     r.finish();
