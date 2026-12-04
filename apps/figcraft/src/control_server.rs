@@ -233,8 +233,18 @@ impl ControlHandle {
 
     /// Start, rebind, or stop the localhost TCP control listener. The connections the previous
     /// listener accepted end here too: a client connected before the server was turned off or
-    /// moved can't go on sending requests.
+    /// moved can't go on sending requests. A move to a port that can't be bound keeps the running
+    /// server and its connections, and reports the error.
     pub fn apply(&self, enabled: bool, port: u16, busy: Duration) {
+        let current = self.inner.listening_port.load(Ordering::SeqCst);
+        let moved = if enabled && port != 0 && current != 0 && current != port {
+            match bind(port, busy) {
+                Ok(listener) => Some(listener),
+                Err(e) => return self.bind_failed(port, &e),
+            }
+        } else {
+            None
+        };
         let old_port = self.inner.listening_port.swap(0, Ordering::SeqCst);
         let next_gen = self.inner.generation.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         self.inner.revoke_stale();
@@ -257,17 +267,9 @@ impl ControlHandle {
         let Some((queue, ctx, events)) = self.inner.deps.lock().ok().and_then(|d| d.clone()) else {
             return;
         };
-        let listener = match bind(port, busy) {
+        let listener = match moved.map_or_else(|| bind(port, busy), Ok) {
             Ok(l) => l,
-            Err(e) => {
-                let msg = format!("can't bind 127.0.0.1:{port}: {e}");
-                log::error!("control server: {msg} (another app may own it; pick another port)");
-                eprintln!("FigCraft control server failed to bind port {port}: {e}");
-                if let Ok(mut err) = self.inner.last_error.lock() {
-                    *err = Some(msg);
-                }
-                return;
-            }
+            Err(e) => return self.bind_failed(port, &e),
         };
         self.inner.listening_port.store(port, Ordering::SeqCst);
         eprintln!("FigCraft control server listening on 127.0.0.1:{port}");
@@ -297,6 +299,16 @@ impl ControlHandle {
                     *err = Some(format!("can't start the server thread: {e}"));
                 }
             }
+        }
+    }
+
+    /// Report that `port` couldn't be bound.
+    fn bind_failed(&self, port: u16, e: &std::io::Error) {
+        let msg = format!("can't bind 127.0.0.1:{port}: {e}");
+        log::error!("control server: {msg} (another app may own it; pick another port)");
+        eprintln!("FigCraft control server failed to bind port {port}: {e}");
+        if let Ok(mut err) = self.inner.last_error.lock() {
+            *err = Some(msg);
         }
     }
 }

@@ -587,6 +587,24 @@ fn moving_the_server_to_another_port_ends_the_old_connections() {
 }
 
 #[test]
+fn moving_the_server_to_a_taken_port_keeps_it_on_the_old_one() {
+    let (control, _pending, port) = started();
+    let (mut client, mut reader) = connected(&control, port);
+    let taken = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let taken_port = taken.local_addr().unwrap().port();
+    control.apply(true, taken_port, Duration::ZERO);
+    let (listening, active, error) = control.status();
+    assert_eq!((listening, active), (port, 1), "still listening, connection kept");
+    assert!(error.is_some_and(|e| e.contains(&taken_port.to_string())));
+    client.write_all(b"{\"id\":2,\"method\":\"events.poll\",\"params\":{\"timeoutMs\":0}}\n").unwrap();
+    assert_eq!(reply(&mut reader)["ok"], true, "the old connection is still served");
+    drop((client, reader));
+    wait_until("the old connection is gone", || control.status().1 == 0);
+    let (_client, _reader) = connected(&control, port);
+    control.apply(false, port, Duration::from_secs(2));
+}
+
+#[test]
 fn a_request_still_waiting_for_the_ui_is_cancelled_when_the_server_is_turned_off() {
     let (control, pending, port) = started();
     let (mut client, mut reader) = connected(&control, port);
