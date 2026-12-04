@@ -388,7 +388,8 @@ fn merge_json_config(existing: Option<&str>, cli_bin: &str, port: Option<u16>) -
 
 /// Set `command` and `args` of `[mcp_servers.figcraft]` in a Codex TOML configuration, keeping
 /// everything else as written: other tables, comments, and the entry's own other settings
-/// (`enabled`, `env`, timeouts…). A config that isn't valid TOML is refused, not overwritten.
+/// (`enabled`, `env`, timeouts…). An HTTP transport on the entry is replaced by the stdio one. A
+/// config that isn't valid TOML is refused, not overwritten.
 fn merge_codex_toml(existing: Option<&str>, cli_bin: &str, port: Option<u16>) -> Result<String, String> {
     let mut doc = existing.unwrap_or_default().parse::<toml_edit::DocumentMut>().map_err(|e| format!("existing config is not valid TOML: {e}"))?;
     let servers = doc
@@ -405,6 +406,10 @@ fn merge_codex_toml(existing: Option<&str>, cli_bin: &str, port: Option<u16>) ->
         .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
         .as_table_like_mut()
         .ok_or_else(|| "`mcp_servers.figcraft` in config is not a table".to_string())?;
+    // Codex refuses an entry with both transports, so an HTTP one (`url` and its settings) is replaced.
+    for key in ["url", "bearer_token_env_var", "http_headers", "env_http_headers"] {
+        entry.remove(key);
+    }
     entry.insert("command", toml_edit::value(cli_bin));
     entry.insert("args", toml_edit::value(mcp_args_for(cli_bin, port).into_iter().collect::<toml_edit::Array>()));
     Ok(doc.to_string())
@@ -489,6 +494,17 @@ command = "other"
         // A quoted header names the same table: it's updated, not duplicated.
         let quoted = merge_codex_toml(Some("[mcp_servers.\"figcraft\"]\ncommand = \"x\"\n"), "/bin/figcraft-cli", Some(1)).unwrap();
         assert_eq!(quoted.parse::<toml_edit::DocumentMut>().unwrap()["mcp_servers"]["figcraft"]["command"].as_str(), Some("/bin/figcraft-cli"));
+
+        // An HTTP transport is replaced: Codex refuses `url` next to `command`.
+        let http = "[mcp_servers.figcraft]
+url = \"http://x/mcp\"
+bearer_token_env_var = \"T\"
+tool_timeout_sec = 5
+";
+        let stdio = merge_codex_toml(Some(http), "/bin/figcraft-cli", Some(1)).unwrap().parse::<toml_edit::DocumentMut>().unwrap();
+        let fig = &stdio["mcp_servers"]["figcraft"];
+        assert!(fig.get("url").is_none() && fig.get("bearer_token_env_var").is_none());
+        assert_eq!(fig["tool_timeout_sec"].as_integer(), Some(5));
 
         // Invalid TOML is refused rather than overwritten.
         assert!(merge_codex_toml(Some("[mcp_servers.figcraft\n"), "/bin/figcraft-cli", Some(1)).is_err());
