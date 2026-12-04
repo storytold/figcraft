@@ -985,8 +985,9 @@ mod system_name_tests {
 
     #[test]
     fn comments_saved_as_you_stay_mine_after_the_system_name_arrives() {
-        // The upgrade regression: a file written under the old default keeps its authors on disk,
-        // and the renamed person keeps edit, delete, Mine and read state for those threads.
+        // The upgrade regression: a file written under the old default keeps its authors on disk, and
+        // its threads stay in the renamed person's Mine. Nothing more: a file can't say which "You"
+        // wrote a message, so changing one still takes the name it was signed with.
         let dir = std::env::temp_dir().join(format!("figcraft-system-name-upgrade-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1004,15 +1005,12 @@ mod system_name_tests {
         let saved = s.doc().unwrap().comment(c).unwrap().clone();
         assert_eq!(saved.first.author, DEFAULT, "opening the file does not rewrite its author");
         assert_eq!(saved.replies[0].author, DEFAULT, "nor its replies");
-        assert!(!saved.is_unread_as("Ada Lovelace", Some(DEFAULT)), "read under You stays read");
 
         let mine = s.execute("comment.list", &json!({"page": "all", "filter": "mine"})).unwrap();
         assert!(mine["comments"].as_array().unwrap().iter().any(|comment| comment["id"] == c), "the old thread is Mine");
-        assert!(s.execute("comment.edit", &json!({"id": c, "text": "Not yours", "author": "Sam"})).is_err());
-        s.execute("comment.edit", &json!({"id": c, "text": "Updated"})).unwrap();
-        s.execute("comment.edit", &json!({"id": c, "reply": 0, "text": "Updated reply"})).unwrap();
-        s.execute("comment.delete", &json!({"id": c, "reply": 0})).unwrap();
-        s.execute("comment.delete", &json!({"id": c})).unwrap();
+        assert!(s.execute("comment.edit", &json!({"id": c, "text": "Updated"})).is_err());
+        assert!(s.execute("comment.delete", &json!({"id": c})).is_err());
+        s.execute("comment.edit", &json!({"id": c, "text": "Updated", "author": DEFAULT})).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

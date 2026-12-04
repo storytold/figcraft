@@ -6,9 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Document, NodeId};
 
-/// Whether `name` (a message's author, a reader, a reactor) is `user`, counting `legacy_user` as
-/// `user` too: the old default name the local person wrote, read and reacted under before their
-/// real name replaced it.
+/// Whether `name` (a message's author or an @mentioned name) is `user`, counting `legacy_user` as
+/// `user` too: the old default name the local person may have written under before their real name
+/// replaced it. For views only (Mine): a file can't say which "You" wrote a message, so the alias
+/// never grants a change.
 pub fn is_user(name: &str, user: &str, legacy_user: Option<&str>) -> bool {
     name == user || legacy_user == Some(name)
 }
@@ -52,25 +53,13 @@ impl Message {
 
     /// `user` left the `emoji` reaction.
     pub fn reacted(&self, emoji: &str, user: &str) -> bool {
-        self.reacted_as(emoji, user, None)
-    }
-
-    /// [`Self::reacted`], with `legacy_user` counting as `user` too ([`is_user`]).
-    pub fn reacted_as(&self, emoji: &str, user: &str, legacy_user: Option<&str>) -> bool {
-        self.reactions.iter().any(|r| r.emoji == emoji && r.users.iter().any(|u| is_user(u, user, legacy_user)))
+        self.reactions.iter().any(|r| r.emoji == emoji && r.users.iter().any(|u| u == user))
     }
 
     /// Add `user`'s `emoji` reaction, or take it back (`on`: None toggles). True when it changed.
     pub fn react(&mut self, emoji: &str, user: &str, on: Option<bool>) -> bool {
-        self.react_as(emoji, user, on, None)
-    }
-
-    /// [`Self::react`], with `legacy_user` counting as `user` too: a reaction left under the old
-    /// default name is the renamed person's, so taking it back removes it rather than adding theirs.
-    pub fn react_as(&mut self, emoji: &str, user: &str, on: Option<bool>, legacy_user: Option<&str>) -> bool {
-        let has = self.reacted_as(emoji, user, legacy_user);
-        let want = on.unwrap_or(!has);
-        if want == has {
+        let want = on.unwrap_or(!self.reacted(emoji, user));
+        if want == self.reacted(emoji, user) {
             return false;
         }
         match self.reactions.iter().position(|r| r.emoji == emoji) {
@@ -81,7 +70,7 @@ impl Message {
             }
             Some(i) => {
                 if let Some(r) = self.reactions.get_mut(i) {
-                    r.users.retain(|u| !is_user(u, user, legacy_user));
+                    r.users.retain(|u| u != user);
                     if r.users.is_empty() {
                         self.reactions.remove(i);
                     }
@@ -170,9 +159,8 @@ impl Comment {
         self.involves_as(user, None)
     }
 
-    /// [`Self::involves`], with `legacy_user` counting as `user` too, as an author and as an
-    /// @mention. An old default author can be claimed this way after the local person's real name
-    /// replaces the placeholder, without rewriting the messages in the file.
+    /// [`Self::involves`], with `legacy_user` counting as `user` too ([`is_user`]), as an author and
+    /// as an @mention.
     pub fn involves_as(&self, user: &str, legacy_user: Option<&str>) -> bool {
         let names: Vec<&str> = std::iter::once(user).chain(legacy_user).collect();
         self.messages().any(|m| is_user(&m.author, user, legacy_user) || !mention_ranges(&m.text, &names).is_empty())
@@ -180,31 +168,16 @@ impl Comment {
 
     /// The thread has something `user` hasn't read.
     pub fn is_unread(&self, user: &str) -> bool {
-        self.is_unread_as(user, None)
-    }
-
-    /// [`Self::is_unread`], with `legacy_user` counting as `user` too: a thread read under the old
-    /// default name stays read when that person is renamed.
-    pub fn is_unread_as(&self, user: &str, legacy_user: Option<&str>) -> bool {
-        self.read_by.as_ref().is_some_and(|r| !r.iter().any(|u| is_user(u, user, legacy_user)))
+        self.read_by.as_ref().is_some_and(|r| !r.iter().any(|u| u == user))
     }
 
     /// Mark the thread read or unread for `user`. True when it changed.
     pub fn set_read(&mut self, user: &str, read: bool) -> bool {
-        self.set_read_as(user, read, None)
-    }
-
-    /// [`Self::set_read`], with `legacy_user` counting as `user` too. Marking the renamed person
-    /// unread drops the old default name from the readers; marking them read needs no write when
-    /// the old default name already recorded that they had read it.
-    pub fn set_read_as(&mut self, user: &str, read: bool, legacy_user: Option<&str>) -> bool {
-        if read != self.is_unread_as(user, legacy_user) {
+        if read != self.is_unread(user) {
             return false;
         }
         if read {
-            if let Some(r) = self.read_by.as_mut()
-                && !r.iter().any(|u| u == user)
-            {
+            if let Some(r) = self.read_by.as_mut() {
                 r.push(user.to_string());
             }
             return true;
@@ -214,7 +187,7 @@ impl Comment {
             self.read_by = Some(self.participants().into_iter().map(String::from).collect());
         }
         if let Some(r) = self.read_by.as_mut() {
-            r.retain(|u| !is_user(u, user, legacy_user));
+            r.retain(|u| u != user);
         }
         true
     }

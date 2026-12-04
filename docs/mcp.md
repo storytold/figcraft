@@ -1702,9 +1702,10 @@ param still wins. In the app, comments act as the name from Preferences (`pref.u
 default "You"); only a message's author can edit or delete it. A first desktop start takes the
 operating system account's name into that preference instead of "You"; the CLI, this server and a
 `--control` run never ask the account (a `--control` run keeps a name already saved in Preferences),
-so what an agent signs is the same on every machine. Messages, reads, reactions and `@You` mentions from before a profile
-took a real name stay that person's; a profile that always had a name, and an agent, get no claim
-on a "You" message. `@Name` in a
+so what an agent signs is the same on every machine. Threads signed or `@You`-mentioned from before a profile took a real
+name stay in that person's Mine filter (and `@You` reports `you`); a file can't say which "You"
+wrote a message, so editing, deleting, reacting and read marks still go by the name a message was
+signed with. `@Name` in a
 message mentions someone (`comment.people` lists the names used in the file: everyone who wrote or
 reacted, and every name a message @mentions, once each in any case; and, as `you`, who is acting).
 

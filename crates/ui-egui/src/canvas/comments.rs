@@ -237,7 +237,7 @@ impl Pin {
             id: c.id,
             author: c.first.author.clone(),
             resolved: c.resolved,
-            unread: c.is_unread_as(me, legacy_user),
+            unread: c.is_unread(me),
             mine: figcraft_doc::is_user(&c.first.author, me, legacy_user),
             at,
         }
@@ -666,8 +666,6 @@ struct ThreadCtx<'a> {
     c: &'a Comment,
     me: &'a str,
     people: &'a [String],
-    /// The old default author that still counts as `me` after a real name arrives.
-    legacy_user: Option<&'a str>,
 }
 
 /// One message: author, time, its buttons on hover (react; edit and delete when it's yours), the
@@ -696,7 +694,7 @@ fn message(
             let when = if m.edited > 0 { trf("{when} · edited", &[("when", &ago(m.created))]) } else { ago(m.created) };
             ui.label(egui::RichText::new(when).font(regular(11.0)).color(t.text_tertiary));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if figcraft_doc::is_user(&m.author, cx.me, cx.legacy_user) {
+                if m.author == cx.me {
                     let menu = Id::unique(("comment_msg_more_menu", id, i));
                     let more = hover_button(
                         ui,
@@ -727,7 +725,7 @@ fn message(
                 crate::right::menu_popup(&react).id(menu).show(|ui| {
                     ui.horizontal(|ui| {
                         for e in REACTIONS {
-                            let on = m.reacted_as(e, cx.me, cx.legacy_user);
+                            let on = m.reacted(e, cx.me);
                             let (r, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
                             if on || resp.hovered() {
                                 ui.painter().rect_filled(r, CornerRadius::same(6), if on { t.selected_row } else { t.hover });
@@ -773,7 +771,7 @@ fn message(
                 ui.add_space(indent);
                 ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
                 for r in &m.reactions {
-                    let on = r.users.iter().any(|u| figcraft_doc::is_user(u, cx.me, cx.legacy_user));
+                    let on = r.users.iter().any(|u| u == cx.me);
                     // The emoji a size up from its count.
                     let mut job = LayoutJob::default();
                     job.append(
@@ -919,15 +917,14 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
     };
     let people = ds.doc.comment_people();
     let me = me(app);
-    let legacy = cc::legacy_default(&app.session, &me);
-    if c.is_unread_as(&me, legacy) && !previewing {
+    if c.is_unread(&me) && !previewing {
         app.run("comment.markRead", json!({"id": id}));
     }
     let mut reply = std::mem::take(&mut app.ui.comments.reply);
     let mut editing = app.ui.comments.editing.take().filter(|e| e.0 == id && c.message(e.1).is_some());
     let mut pick = std::mem::take(&mut app.ui.comments.mention);
     let mut act: Option<Act> = None;
-    let cx = ThreadCtx { c: &c, me: &me, people: &people, legacy_user: legacy };
+    let cx = ThreadCtx { c: &c, me: &me, people: &people };
     egui::Area::new(Id::unique("comment_thread")).order(egui::Order::Foreground).fixed_pos(popover_pos(anchor, bounds)).show(ctx, |ui| {
         popover_frame(&t).show(ui, |ui| {
             ui.set_width(POPOVER_W - 24.0);
@@ -956,7 +953,7 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
                             act = Some(Act::Run("comment.resolve", json!({"id": id, "resolved": !c.resolved})));
                             ui.close();
                         }
-                        if figcraft_doc::is_user(&c.first.author, &me, legacy) && crate::right::menu_item(ui, tr("Delete thread"), "") {
+                        if c.first.author == me && crate::right::menu_item(ui, tr("Delete thread"), "") {
                             act = Some(Act::Run("comment.delete", json!({"id": id})));
                             ui.close();
                         }
@@ -1190,7 +1187,7 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
         } else if resp.hovered() {
             ui.painter().rect_filled(r, CornerRadius::ZERO, t.hover);
         }
-        let unread = c.is_unread_as(&me, legacy);
+        let unread = c.is_unread(&me);
         if unread {
             ui.painter().circle_filled(pos2(r.min.x + 8.0, r.min.y + 22.0), 3.5, ACCENT);
         }

@@ -3,8 +3,9 @@
 //! Messages are addressed by `reply` (an index into the replies; omitted: the thread's first
 //! message). `author` is who is acting (default: the AI agent the command runs for, else the name
 //! from Preferences, `pref.userName`): only a message's author edits or deletes it, and only the
-//! thread's author deletes the thread. A message signed with the old default `You` remains the
-//! local person's after their real name arrives, without rewriting the file's author string.
+//! thread's author deletes the thread. A thread signed or @mentioning the old default `You` still
+//! shows as Mine after the local person's real name arrives; editing or deleting it takes the name
+//! it was signed with, since a file can't say which `You` wrote it.
 
 use std::fmt::Write as _;
 
@@ -106,7 +107,7 @@ impl Filter {
             Filter::Open => !c.resolved,
             Filter::Resolved => c.resolved,
             Filter::Mine => c.involves_as(user, legacy_user),
-            Filter::Unread => c.is_unread_as(user, legacy_user),
+            Filter::Unread => c.is_unread(user),
         }
     }
 }
@@ -292,15 +293,13 @@ fn author(s: &Session, p: &Value) -> String {
     string(p, "author").map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).unwrap_or_else(|| acting_name(s))
 }
 
-/// The old default author, when it still identifies `who` in this session: `who` is the local
-/// person (not an AI agent acting for them) whose profile signed as `You` until a real name
-/// replaced it (`Prefs::was_default_name`). A profile that always had a name, other people and
-/// agents get no claim on placeholder-authored messages.
+/// The old default author, when it may still name `who` in this session: `who` is the local person
+/// (not an AI agent acting for them) whose profile signed as `You` until a real name replaced it
+/// (`Prefs::was_default_name`). A profile that always had a name, other people and agents get none.
 ///
-/// A file can't say which `You` wrote a message: every person signed so before names came from the
-/// account. The renamed person keeps exactly what they had as `You`, no more: `author` lets any
-/// caller act as any name, so authorship is attribution, not access control. Without the alias, a
-/// renamed person would lose their own old messages and reactions.
+/// Views only: threads signed or @mentioning `You` stay in Mine, and `@You` reports `you`. A file
+/// can't say which `You` wrote a message, so the alias never lets anyone edit, delete, react or
+/// mark read under it; those act under the name they are given.
 pub fn legacy_default(s: &Session, who: &str) -> Option<&'static str> {
     (s.prefs.was_default_name && s.agent.is_none() && who == user_name(s) && who != DEFAULT_AUTHOR).then_some(DEFAULT_AUTHOR)
 }
@@ -319,8 +318,8 @@ fn text(cmd: &str, p: &Value) -> crate::Result<String> {
 }
 
 /// Refuse to change someone else's message.
-fn own(cmd: &str, m: &Message, who: &str, legacy_user: Option<&str>, what: &str) -> crate::Result<()> {
-    if figcraft_doc::is_user(&m.author, who, legacy_user) {
+fn own(cmd: &str, m: &Message, who: &str, what: &str) -> crate::Result<()> {
+    if m.author == who {
         return Ok(());
     }
     Err(bad(cmd, format!("only {} can {what} (acting as {who}; pass `author` to act as someone else)", m.author)))
@@ -451,7 +450,7 @@ pub fn comment_json(doc: &Document, c: &Comment, user: &str, people: &[&str], le
         "id": c.id, "page": c.page, "pageName": doc.node(c.page).map(|n| n.name.as_str()),
         "x": x, "y": y, "anchor": c.anchor,
         "frame": frame, "frameName": frame.and_then(|f| doc.node(f)).map(|n| n.name.as_str()),
-        "resolved": c.resolved, "unread": c.is_unread_as(user, legacy_user), "link": link(c.id),
+        "resolved": c.resolved, "unread": c.is_unread(user), "link": link(c.id),
         "replies": c.replies.iter().map(|m| message_json(m, people, user, legacy_user)).collect::<Vec<_>>(),
     });
     if let (Some(m), Value::Object(e)) = (v.as_object_mut(), extra) {
@@ -484,7 +483,7 @@ fn comment_brief_json(doc: &Document, c: &Comment, user: &str, people: &[&str], 
         "pageName": doc.node(c.page).map(|n| clip_chars(&n.name, 80)),
         "x": x, "y": y, "anchor": c.anchor,
         "frame": frame, "frameName": frame.and_then(|f| doc.node(f)).map(|n| clip_chars(&n.name, 80)),
-        "resolved": c.resolved, "unread": c.is_unread_as(user, legacy_user), "link": link(c.id),
+        "resolved": c.resolved, "unread": c.is_unread(user), "link": link(c.id),
         "author": clip_chars(&c.first.author, 80), "agent": c.first.agent, "preview": clip_chars(&c.first.text, 160),
         "replies": c.replies.len(), "mentions": named,
     })
@@ -525,10 +524,10 @@ fn reveal(s: &mut Session, id: u64, how: &str) -> crate::Result<()> {
 fn open(s: &mut Session, id: u64, how: &str, who: &str) -> crate::Result<Value> {
     let legacy = legacy_default(s, who);
     reveal(s, id, how)?;
-    if s.doc()?.comment(id).is_some_and(|c| c.is_unread_as(who, legacy))
+    if s.doc()?.comment(id).is_some_and(|c| c.is_unread(who))
         && let Some(c) = s.doc_mut()?.comment_mut(id)
     {
-        c.set_read_as(who, true, legacy);
+        c.set_read(who, true);
     }
     s.request_ui("comment.open", json!({"id": id}));
     let doc = s.doc()?;
@@ -739,12 +738,11 @@ pub fn specs() -> Vec<CommandSpec> {
             let id = req_comment("comment.edit", s, p)?;
             let t = text("comment.edit", p)?;
             let who = author(s, p);
-            let legacy = legacy_default(s, &who);
             let (i, same) = {
                 let c = s.doc()?.comment(id).ok_or_else(|| bad("comment.edit", "no comment"))?;
                 let i = message_index("comment.edit", c, p)?;
                 let m = c.message(i).ok_or_else(|| bad("comment.edit", "no message"))?;
-                own("comment.edit", m, &who, legacy, "edit this message")?;
+                own("comment.edit", m, &who, "edit this message")?;
                 (i, m.text == t)
             };
             // The same text is no edit (and no undo step).
@@ -766,16 +764,15 @@ pub fn specs() -> Vec<CommandSpec> {
                     return Err(bad("comment.react", "`emoji` must be one emoji"));
                 }
                 let who = author(s, p);
-                let legacy = legacy_default(s, &who);
                 let c = s.doc()?.comment(id).ok_or_else(|| bad("comment.react", "no comment"))?;
                 let i = message_index("comment.react", c, p)?;
-                let has = c.message(i).is_some_and(|m| m.reacted_as(&emoji, &who, legacy));
+                let has = c.message(i).is_some_and(|m| m.reacted(&emoji, &who));
                 let on = boolean(p, "on").unwrap_or(!has);
                 // Already so: no edit (and no undo step).
                 if on != has
                     && let Some(m) = s.doc_mut()?.comment_mut(id).and_then(|c| c.message_mut(i))
                 {
-                    m.react_as(&emoji, &who, Some(on), legacy);
+                    m.react(&emoji, &who, Some(on));
                 }
                 Ok(json!({"on": on}))
             }
@@ -814,17 +811,16 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 let id = req_comment("comment.delete", s, p)?;
                 let who = author(s, p);
-                let legacy = legacy_default(s, &who);
                 let doc = s.doc_mut()?;
                 let c = doc.comment_mut(id).ok_or_else(|| bad("comment.delete", "no comment"))?;
                 match message_index("comment.delete", c, p)? {
                     0 => {
-                        own("comment.delete", &c.first, &who, legacy, "delete this thread")?;
+                        own("comment.delete", &c.first, &who, "delete this thread")?;
                         doc.comments.retain(|c| c.id != id);
                     }
                     i => {
                         let m = c.message(i).ok_or_else(|| bad("comment.delete", "no message"))?;
-                        own("comment.delete", m, &who, legacy, "delete this reply")?;
+                        own("comment.delete", m, &who, "delete this reply")?;
                         c.replies.remove(i - 1);
                     }
                 }
@@ -840,15 +836,14 @@ pub fn specs() -> Vec<CommandSpec> {
                 let read = boolean(p, "read").unwrap_or(true);
                 let who = author(s, p);
                 let only = if get(p, "id").is_some() || get(p, "link").is_some() { Some(req_comment("comment.markRead", s, p)?) } else { None };
-                let legacy = legacy_default(s, &who);
-                let wants = |c: &Comment| only.is_none_or(|i| c.id == i) && c.is_unread_as(&who, legacy) == read;
+                let wants = |c: &Comment| only.is_none_or(|i| c.id == i) && c.is_unread(&who) == read;
                 // The document is left alone when nothing changes (no unsaved changes for nothing).
                 if !s.doc()?.comments.iter().any(wants) {
                     return Ok(json!({"changed": 0}));
                 }
                 let mut n = 0;
                 for c in s.doc_mut()?.comments.iter_mut().filter(|c| only.is_none_or(|i| c.id == i)) {
-                    n += usize::from(c.set_read_as(&who, read, legacy));
+                    n += usize::from(c.set_read(&who, read));
                 }
                 Ok(json!({"changed": n}))
             }

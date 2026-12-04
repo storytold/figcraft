@@ -90,70 +90,42 @@ fn only_authors_edit_and_delete_their_messages() {
     assert_eq!(comment(&s, c).replies[0].text, "Second!");
     s.execute("comment.delete", &json!({"id": c, "reply": 0, "author": "Sam"})).unwrap();
     assert!(comment(&s, c).replies.is_empty());
-    // Your name from Preferences signs and owns your comments, including ones the old default
-    // signed before the real name arrived.
+    // Your name from Preferences signs and owns your comments.
     s.execute("pref.userName", &json!({"name": "  Ada  "})).unwrap();
     let d = s.execute("comment.add", &json!({"x": 0, "y": 0, "text": "Mine"})).unwrap()["id"].as_u64().unwrap();
     assert_eq!(comment(&s, d).first.author, "Ada");
-    s.execute("comment.delete", &json!({"id": c})).unwrap();
-    assert!(s.doc().unwrap().comment(c).is_none());
+    assert!(s.execute("comment.delete", &json!({"id": c})).is_err());
     s.execute("comment.delete", &json!({"id": d})).unwrap();
     s.execute("pref.userName", &json!({"name": " "})).unwrap();
     assert_eq!(s.prefs.user_name, "You");
 }
 
 #[test]
-fn default_authored_comments_stay_mine_after_the_person_is_renamed() {
+fn a_renamed_person_sees_you_threads_as_mine_but_changes_nothing_under_you() {
+    // A shared file's "You" messages may be anyone's: the file can't say which "You" wrote them.
+    // Renaming from the default (the normal `pref.userName` path) keeps them in Mine, and nothing
+    // more: edits, deletes, reactions and read marks act under the real name only.
     let mut s = Session::new();
     let c = add(&mut s, 0.0, 0.0, "First", "You");
-    s.execute("comment.reply", &json!({"id": c, "text": "Mine too"})).unwrap();
-
-    // The desktop start-up hook fills in the real name; the saved message authors stay as they
-    // were, so ownership has to recognize the old placeholder.
-    s.execute("pref.userName", &json!({"name": "Ada"})).unwrap();
-    let mine = list(&mut s, json!({"page": "all", "filter": "mine"}));
-    assert_eq!(mine, vec![c], "a legacy You thread is still Mine for the renamed person");
-    assert!(!comment(&s, c).is_unread_as("Ada", Some("You")), "read under You stays read");
-
-    // Neither another named person nor an AI agent inherits the placeholder's messages.
-    assert!(s.execute("comment.edit", &json!({"id": c, "text": "No", "author": "Sam"})).is_err());
-    s.agent = Some("Claude".into());
-    assert!(s.execute("comment.edit", &json!({"id": c, "text": "No"})).is_err());
-    s.agent = None;
-
-    s.execute("comment.edit", &json!({"id": c, "text": "First, edited"})).unwrap();
-    s.execute("comment.edit", &json!({"id": c, "reply": 0, "text": "Mine too, edited"})).unwrap();
-    s.execute("comment.delete", &json!({"id": c, "reply": 0})).unwrap();
-
-    // Marking the renamed person unread does not resurrect the placeholder as a separate reader.
-    s.execute("comment.markRead", &json!({"id": c, "read": false})).unwrap();
-    assert!(comment(&s, c).is_unread_as("Ada", Some("You")));
-    s.execute("comment.markRead", &json!({"id": c})).unwrap();
-    assert!(!comment(&s, c).is_unread_as("Ada", Some("You")));
-
-    s.execute("comment.delete", &json!({"id": c})).unwrap();
-    assert!(s.doc().unwrap().comment(c).is_none());
-}
-
-#[test]
-fn a_reaction_left_as_you_follows_the_rename() {
-    let mut s = Session::new();
-    let c = add(&mut s, 0.0, 0.0, "First", "You");
+    s.execute("comment.reply", &json!({"id": c, "text": "A reply"})).unwrap();
     s.execute("comment.react", &json!({"id": c, "emoji": "👍"})).unwrap();
-    s.execute("comment.react", &json!({"id": c, "emoji": "👍", "author": "Sam"})).unwrap();
     s.execute("pref.userName", &json!({"name": "Ada"})).unwrap();
-    let users = |s: &Session| comment(s, c).first.reactions.iter().flat_map(|r| r.users.clone()).collect::<Vec<_>>();
+    assert!(s.prefs.was_default_name);
+    assert_eq!(list(&mut s, json!({"page": "all", "filter": "mine"})), vec![c], "still Mine");
 
-    // Turning it on again is no change: the person already reacted, under the old name.
-    assert_eq!(s.execute("comment.react", &json!({"id": c, "emoji": "👍", "on": true})).unwrap()["on"], true);
-    assert_eq!(users(&s), ["You", "Sam"], "no second reaction from the new name");
-    // A toggle takes theirs back, leaving everyone else's.
-    assert_eq!(s.execute("comment.react", &json!({"id": c, "emoji": "👍"})).unwrap()["on"], false);
-    assert_eq!(users(&s), ["Sam"]);
-    // Another named person has no claim on the old default's reaction.
-    s.execute("comment.react", &json!({"id": c, "emoji": "🎉", "author": "You"})).unwrap();
-    s.execute("comment.react", &json!({"id": c, "emoji": "🎉", "author": "Sam"})).unwrap();
-    assert!(comment(&s, c).first.reacted("🎉", "You"), "Sam's toggle adds Sam's, not removes You's");
+    assert!(s.execute("comment.edit", &json!({"id": c, "text": "No"})).is_err());
+    assert!(s.execute("comment.edit", &json!({"id": c, "reply": 0, "text": "No"})).is_err());
+    assert!(s.execute("comment.delete", &json!({"id": c, "reply": 0})).is_err());
+    assert!(s.execute("comment.delete", &json!({"id": c})).is_err());
+    assert_eq!(comment(&s, c).first.text, "First");
+
+    // A toggle adds Ada's reaction and leaves the one signed "You".
+    assert_eq!(s.execute("comment.react", &json!({"id": c, "emoji": "👍"})).unwrap()["on"], true);
+    assert_eq!(comment(&s, c).first.reactions[0].users, ["You", "Ada"]);
+    // Marking unread for Ada leaves the "You" reader alone.
+    s.execute("comment.markRead", &json!({"id": c})).unwrap();
+    s.execute("comment.markRead", &json!({"id": c, "read": false})).unwrap();
+    assert!(!comment(&s, c).is_unread("You"));
 }
 
 #[test]
@@ -181,7 +153,7 @@ fn an_at_you_mention_reports_the_renamed_person_as_you() {
 #[test]
 fn a_profile_that_always_had_a_name_has_no_claim_on_you_messages() {
     // Opening a shared file whose comments were signed with the default: someone who never signed
-    // as "You" in this profile cannot edit, delete or count them as theirs.
+    // as "You" in this profile doesn't see them as theirs (nor edits or deletes them).
     let mut s = Session::new();
     let c = add(&mut s, 0.0, 0.0, "Can @You check this?", "You");
     s.prefs.user_name = "Grace".into();
