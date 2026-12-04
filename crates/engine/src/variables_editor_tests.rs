@@ -234,6 +234,28 @@ fn moving_variables_reorders_their_collection_only_and_undoes() {
 }
 
 #[test]
+fn sorting_collections_reorders_only_the_collections_and_undoes() {
+    let mut s = Session::new();
+    for c in ["Spacing 10", "brand", "Spacing 2"] {
+        ex(&mut s, "variable.createCollection", json!({"name": c}));
+    }
+    for n in ["b", "a"] {
+        ex(&mut s, "variable.create", json!({"collection": "brand", "name": n, "type": "number", "value": 1}));
+    }
+    let collections = |s: &Session| s.doc().unwrap().variables.collections.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+    let before = collections(&s);
+    ex(&mut s, "variable.sortCollections", json!({}));
+    assert_eq!(collections(&s), ["brand", "Spacing 2", "Spacing 10"]);
+    ex(&mut s, "variable.sortCollections", json!({"descending": true}));
+    assert_eq!(collections(&s), ["Spacing 10", "Spacing 2", "brand"]);
+    // The variables keep their order.
+    assert_eq!(names_in(&s, "brand"), ["b", "a"]);
+    ex(&mut s, "edit.undo", json!({}));
+    ex(&mut s, "edit.undo", json!({}));
+    assert_eq!(collections(&s), before);
+}
+
+#[test]
 fn sorting_orders_numbers_by_value_within_the_group_asked() {
     let mut s = Session::new();
     ex(&mut s, "variable.createCollection", json!({"name": "Palette"}));
