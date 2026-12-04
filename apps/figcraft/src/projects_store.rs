@@ -9,7 +9,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use figcraft_engine::projects::Projects;
+use figcraft_engine::projects::{MAX_BYTES, Projects};
 use figcraft_ui_egui::ProjectsNotice;
 
 pub const FILE: &str = "projects.json";
@@ -39,23 +39,29 @@ fn aside(dir: &Path, name: &str) -> PathBuf {
         .unwrap_or_else(|| dir.join(format!("{name}-{stamp}-x")))
 }
 
+/// The file's bytes, one byte past [`MAX_BYTES`] at most: a larger file is never held in memory,
+/// and [`parse`] refuses it.
+fn read_capped(path: &Path) -> std::io::Result<Vec<u8>> {
+    let limit = u64::try_from(MAX_BYTES).unwrap_or(u64::MAX).saturating_add(1);
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(limit).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn parse(bytes: Vec<u8>) -> Result<(Projects, usize), String> {
+    String::from_utf8(bytes).map_err(|e| e.to_string()).and_then(|text| Projects::from_json(&text))
+}
+
 /// The backup's library, when it reads as one.
 fn backup(dir: &Path) -> Option<Projects> {
-    let text = std::fs::read_to_string(dir.join(BACKUP)).ok()?;
-    Projects::from_json(&text).ok().map(|(p, _)| p)
+    parse(read_capped(&dir.join(BACKUP)).ok()?).ok().map(|(p, _)| p)
 }
 
 /// Read the library kept in `dir`.
 pub fn read(dir: &Path) -> Loaded {
     let path = dir.join(FILE);
-    // Read one byte past the cap at most: a larger file is never held in memory, and is set aside
-    // as damaged (`from_json` refuses it).
-    let limit = u64::try_from(figcraft_engine::projects::MAX_BYTES).unwrap_or(u64::MAX).saturating_add(1);
-    let bytes = std::fs::File::open(&path).and_then(|f| {
-        let mut bytes = Vec::new();
-        f.take(limit).read_to_end(&mut bytes).map(|_| bytes)
-    });
-    let bytes = match bytes {
+    // A file past the cap is set aside as damaged.
+    let bytes = match read_capped(&path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // Gone with its backup still there (removed by hand): the backup comes back.
@@ -73,8 +79,7 @@ pub fn read(dir: &Path) -> Loaded {
             return Loaded { projects: None, notice: Some(ProjectsNotice::Unreadable { error: why.clone() }), blocked: Some(why) };
         }
     };
-    let parsed = String::from_utf8(bytes).map_err(|e| e.to_string()).and_then(|text| Projects::from_json(&text));
-    match parsed {
+    match parse(bytes) {
         Ok((mut p, 0)) => {
             p.unsaved = false;
             Loaded { projects: Some(p), notice: None, blocked: None }
@@ -115,6 +120,11 @@ pub fn read(dir: &Path) -> Loaded {
 /// Keep `projects` in `dir`: the old file becomes the backup, the new one takes its place whole.
 pub fn write(dir: &Path, projects: &Projects) -> Result<(), String> {
     let path = dir.join(FILE);
+    let text = projects.to_json();
+    // Never write what the next start would refuse: the last good file stays.
+    if text.len() > MAX_BYTES {
+        return Err(format!("the library is larger than {} MiB: remove some files from it", MAX_BYTES / (1024 * 1024)));
+    }
     let fail = |e: std::io::Error| format!("{}: {e}", path.display());
     std::fs::create_dir_all(dir).map_err(fail)?;
     if path.exists() {
@@ -122,7 +132,7 @@ pub fn write(dir: &Path, projects: &Projects) -> Result<(), String> {
     }
     let tmp = dir.join(format!("{FILE}.tmp-{}", std::process::id()));
     let staged = std::fs::File::create(&tmp).and_then(|mut f| {
-        f.write_all(projects.to_json().as_bytes())?;
+        f.write_all(text.as_bytes())?;
         f.sync_all()
     });
     if let Err(e) = staged.and_then(|()| std::fs::rename(&tmp, &path)) {

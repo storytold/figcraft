@@ -176,3 +176,53 @@ fn a_repair_whose_original_cant_be_kept_is_never_saved() {
     }
     let _ = std::fs::remove_dir_all(d);
 }
+
+/// A library of files with long paths whose saved form is exactly `len` bytes.
+fn of_size(len: usize) -> Projects {
+    use figcraft_engine::projects::ProjectFile;
+    let file = |i: usize, pad: usize| ProjectFile { path: format!("/w/{i:06}-{}.figcraft", "x".repeat(pad)), ..Default::default() };
+    let mut p = Projects::default();
+    let base = p.to_json().len();
+    p.files.push(file(0, 4_000));
+    let each = p.to_json().len() - base;
+    let n = (len - base) / each - 1;
+    p.files = (0..n).map(|i| file(i, 4_000)).collect();
+    // The last file's path takes up what is left.
+    p.files.push(file(n, 0));
+    let short = p.to_json().len();
+    *p.files.last_mut().unwrap() = file(n, len - short);
+    assert_eq!(p.to_json().len(), len);
+    p
+}
+
+#[test]
+fn a_library_saved_at_the_size_cap_reads_back_whole() {
+    let d = dir("at-cap");
+    let p = of_size(figcraft_engine::projects::MAX_BYTES);
+    write(&d, &p).unwrap();
+    let back = read(&d);
+    assert!(back.notice.is_none(), "{:?}", back.notice);
+    assert_eq!(back.projects.unwrap().files, p.files);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn a_library_past_the_size_cap_isnt_saved_and_the_last_good_file_stays() {
+    let d = dir("past-cap");
+    write(&d, &library()).unwrap();
+    assert!(write(&d, &of_size(figcraft_engine::projects::MAX_BYTES + 1)).is_err());
+    let back = read(&d);
+    assert!(back.notice.is_none(), "{:?}", back.notice);
+    assert_eq!(back.projects.unwrap().files, library().files);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn a_backup_past_the_size_cap_is_not_restored() {
+    let d = dir("huge-backup");
+    let cap = u64::try_from(figcraft_engine::projects::MAX_BYTES).unwrap();
+    std::fs::File::create(d.join(BACKUP)).unwrap().set_len(cap + 1).unwrap();
+    let back = read(&d);
+    assert!(back.projects.is_none() && back.notice.is_none(), "no library and nothing restored: {:?}", back.notice);
+    let _ = std::fs::remove_dir_all(d);
+}
