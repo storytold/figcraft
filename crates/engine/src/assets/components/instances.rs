@@ -406,6 +406,8 @@ pub(super) fn sync_instance_from(doc: &mut Document, inst: NodeId, before: Optio
         main(shown).map_or(1.0, |m| drawn_scale(shown, inst, m))
     };
     let rescale = (factor - 1.0).abs() > 1e-9;
+    // `scale_node` caps glass frost, so the way back would lose a frost past the cap over `factor`.
+    let capped = if rescale { capped_frost(doc, inst, 1.0 / factor) } else { Vec::new() };
     if rescale {
         let snapshot = was.is_none().then(|| doc.clone());
         let _ = crate::cmd::arrange::scale_node(doc, inst, 1.0 / factor);
@@ -420,6 +422,14 @@ pub(super) fn sync_instance_from(doc: &mut Document, inst: NodeId, before: Optio
         let _ = crate::cmd::arrange::scale_node(doc, inst, factor);
         if let Some(n) = doc.node_mut(inst) {
             n.scale_factor = stored;
+        }
+        // A frost the rebuild kept (slot content put back, an override kept) comes back capped,
+        // scaled again: it takes its own value back. Effects taken from the other main stay.
+        for (i, e, frost, owned) in capped {
+            let Some(n) = doc.node_mut(i).filter(|n| owned || n.overrides.contains("effects")) else { continue };
+            if let Some(figcraft_doc::EffectKind::Glass(g)) = n.effects.get_mut(e).map(|fx| &mut fx.kind) {
+                g.frost = frost;
+            }
         }
     }
     for (a, was_dirty) in old {
@@ -471,6 +481,25 @@ fn drop_scale_overrides(doc: &mut Document, inst: NodeId, shown: &Document) {
             }
         }
     }
+}
+
+/// The glass frosts of `inst`'s own (its slot content, or overridden) that scaling by `k` would
+/// cap: each layer, effect index, frost and whether the layer is slot content.
+fn capped_frost(doc: &Document, inst: NodeId, k: f64) -> Vec<(NodeId, usize, f64, bool)> {
+    let content: std::collections::BTreeSet<NodeId> = slot_content(doc, inst).into_iter().flat_map(|(_, nodes)| nodes).map(|n| n.id).collect();
+    let mut out = Vec::new();
+    for i in doc.subtree(inst) {
+        let owned = content.contains(&i);
+        let Some(n) = doc.node(i).filter(|n| owned || n.overrides.contains("effects")) else { continue };
+        for (e, fx) in n.effects.iter().enumerate() {
+            if let figcraft_doc::EffectKind::Glass(g) = &fx.kind
+                && g.sanitized().frost * k > figcraft_doc::Glass::MAX_FROST * (1.0 + 1e-9)
+            {
+                out.push((i, e, g.frost, owned));
+            }
+        }
+    }
+    out
 }
 
 /// The scale instance `inst` shows main `main` at: its scale factor, or, for a scaled instance

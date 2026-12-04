@@ -83,8 +83,7 @@ fn a_scaled_instance_swapped_to_another_main_keeps_its_scale() {
 fn a_scaled_instance_of_a_library_set_keeps_its_scale_in_another_variant() {
     let (mut kit, _, kit_variants) = scaled_icon();
     ex(&mut kit, "library.publish", json!({}));
-    let dir = std::env::temp_dir().join(format!("figcraft-variant-scale-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = own_temp_dir("variant-scale");
     let path = dir.join("icons.figcraft");
     ex(&mut kit, "file.saveAs", json!({"path": path}));
     let mut s = Session::new();
@@ -123,10 +122,9 @@ fn a_resized_instance_whose_layers_kept_their_size_shows_the_other_variant_unsca
 /// added at 2, 10, in the library (with or without its scale factor kept) or in its own file.
 fn after_main_edit(library: bool, factor_kept: bool) -> Vec<Layer> {
     let (mut kit, local, kit_variants) = scaled_icon();
-    let dir = std::env::temp_dir().join(format!("figcraft-variant-scale-update-{}-{library}-{factor_kept}", std::process::id()));
+    let dir = if library { own_temp_dir("variant-scale-update") } else { std::path::PathBuf::new() };
     let (mut s, i) = if library {
         ex(&mut kit, "library.publish", json!({}));
-        std::fs::create_dir_all(&dir).unwrap();
         ex(&mut kit, "file.saveAs", json!({"path": dir.join("icons.figcraft")}));
         let mut s = Session::new();
         let lib = ex(&mut s, "library.add", json!({"path": dir.join("icons.figcraft")}))["id"].clone();
@@ -185,4 +183,76 @@ fn a_scaled_instance_follows_its_main_at_its_scale() {
             layers[1]
         );
     }
+}
+
+#[test]
+fn a_frost_past_the_cap_over_the_scale_survives_another_variant() {
+    let (mut s, i, _) = scaled_icon();
+    // 90 at 0.75 is 120 at the main's scale, past the cap of 100.
+    ex(&mut s, "effect.add", json!({"ids": [i], "effect": {"type": "glass", "frost": 90}}));
+    assert_eq!(glass_frost(&s, i), Some(90.0));
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"name": "cards"}}));
+    let f = glass_frost(&s, i).expect("the instance keeps its glass");
+    assert!((f - 90.0).abs() < 1e-9, "the frost stays as it was set: {f}");
+}
+
+#[test]
+fn a_frost_override_the_other_variant_drops_shows_that_variants_frost() {
+    let (mut s, i, variants) = scaled_icon();
+    // The variants' own frosts differ, so switching drops the instance's frost override.
+    ex(&mut s, "effect.add", json!({"ids": [variants[0]], "effect": {"type": "glass", "frost": 40}}));
+    ex(&mut s, "effect.add", json!({"ids": [variants[1]], "effect": {"type": "glass", "frost": 100}}));
+    ex(&mut s, "effect.set", json!({"ids": [i], "index": 0, "effect": {"type": "glass", "frost": 90}}));
+    assert_eq!(glass_frost(&s, i), Some(90.0));
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"name": "cards"}}));
+    let f = glass_frost(&s, i).expect("the other variant's glass");
+    assert!((f - 75.0).abs() < 1e-9, "the other variant's frost at the instance's scale: {f}");
+}
+
+#[test]
+fn slot_content_keeps_a_frost_past_the_cap_over_the_scale_in_another_variant() {
+    let mut s = Session::new();
+    // Two 300 × 200 variants, each with a "Content" slot, the same property for the set.
+    let mut variants = Vec::new();
+    let mut slots = Vec::new();
+    for (k, state) in ["Default", "Hover"].iter().enumerate() {
+        let f = id_of(
+            &ex(&mut s, "frame.create", json!({"x": k as f64 * 400.0, "y": 0, "width": 300, "height": 200, "name": format!("State={state}")}))["id"],
+        )
+        .unwrap();
+        slots.push(
+            id_of(&ex(&mut s, "frame.create", json!({"x": 10, "y": 50, "width": 280, "height": 140, "parent": f, "name": "Content"}))["id"]).unwrap(),
+        );
+        variants.push(id_of(&ex(&mut s, "component.create", json!({"ids": [f]}))["id"]).unwrap());
+    }
+    let set = id_of(&ex(&mut s, "component.combineVariants", json!({"ids": variants}))["id"]).unwrap();
+    ex(&mut s, "component.addProperty", json!({"id": set, "name": "Body", "type": "slot", "layer": slots[0]}));
+    ex(&mut s, "component.bindProperty", json!({"layer": slots[1], "property": "Body"}));
+    let i = id_of(&ex(&mut s, "instance.create", json!({"component": variants[0], "x": 0, "y": 600}))["id"]).unwrap();
+    ex(&mut s, "transform.scale", json!({"ids": [i], "factor": 0.75}));
+    let islot = s.doc().unwrap().node(i).unwrap().children[0];
+    let r = id_of(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10, "parent": islot}))["id"]).unwrap();
+    // 90 at 0.75 is 120 at the main's scale, past the cap of 100.
+    ex(&mut s, "effect.add", json!({"ids": [r], "effect": {"type": "glass", "frost": 90}}));
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"State": "Hover"}}));
+    assert_eq!(s.doc().unwrap().node(i).unwrap().children.len(), 1);
+    let f = glass_frost(&s, r).expect("the slot content is put back with its glass");
+    assert!((f - 90.0).abs() < 1e-9, "the content's frost stays as it was set: {f}");
+}
+
+/// The frost of node `id`'s first glass effect.
+fn glass_frost(s: &Session, id: NodeId) -> Option<f64> {
+    s.doc().unwrap().node(id).unwrap().effects.iter().find_map(|e| match &e.kind {
+        figcraft_doc::EffectKind::Glass(g) => Some(g.frost),
+        _ => None,
+    })
+}
+
+/// A new folder in the temp folder, made by this call (`create_dir` refuses one that is there),
+/// so removing it after removes nothing else.
+fn own_temp_dir(tag: &str) -> std::path::PathBuf {
+    (0..1000)
+        .map(|n| std::env::temp_dir().join(format!("figcraft-{tag}-{}-{n}", std::process::id())))
+        .find(|d| std::fs::create_dir(d).is_ok())
+        .expect("a new temp folder")
 }
