@@ -358,6 +358,11 @@ the flag). That flag only permits those commands, to the named server. Other net
 the flag, all network commands remain disabled as well. See [Confining file access](mcp.md#confining-file-access).
 The one-shot `run` has no network link.
 
+The desktop app's own command line is `figcraft [--control PORT] [--fresh] [files…]
+[figcraft://join?…]`: files and an invite link open in front of the windows and tabs from last
+time, which open again by themselves (unless Preferences ▸ Start on the Home screen); `--fresh`
+starts without them once (`session.restore` still brings them back in that run).
+
 ### `plugin publish <folder> --server ws://host:port/[?key=KEY] [--key KEY]`
 
 Publishes a plugin folder (`figcraft-plugin.json`, the module its `main` names, an optional `assets/`

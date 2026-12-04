@@ -108,6 +108,9 @@ pub struct Prefs {
     /// Which of [`open_files`](Self::open_files) was in front.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub front_file: Option<String>,
+    /// The windows and tabs open now, kept as they change: the next start opens them again
+    /// ([`restore`](crate::restore)), unless [`start_on_home`](Self::start_on_home).
+    pub session: crate::restore::SavedSession,
     /// Where each file was left when its tab closed or the app quit, the most recently left first,
     /// at most [`MAX_FILE_VIEWS`](crate::MAX_FILE_VIEWS): opening it again shows that page at that
     /// view ([`Session::remember_views`](crate::Session::remember_views)).
@@ -222,6 +225,7 @@ impl Default for Prefs {
             recent_files: Vec::new(),
             open_files: Vec::new(),
             front_file: None,
+            session: Default::default(),
             file_views: Vec::new(),
             online_files: Vec::new(),
             getting_started_dismissed: false,

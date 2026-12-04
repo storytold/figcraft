@@ -1,7 +1,10 @@
 //! FigCraft desktop app.
 //!
-//! Usage: `figcraft [--control <port>] [files…] [figcraft://join?…]` (an invite link joins that
-//! live session; the app registers itself as the opener of such links: `collab.registerLinks`).
+//! Usage: `figcraft [--control <port>] [--fresh] [files…] [figcraft://join?…]` (an invite link
+//! joins that live session; the app registers itself as the opener of such links:
+//! `collab.registerLinks`). The windows and tabs from last time open again (unless Preferences ▸
+//! Start on the Home screen; `--fresh` starts without them once), and files and links given here
+//! open in front of them.
 //!
 //! `--control <port>` (or `FIGCRAFT_CONTROL_PORT`) starts a localhost JSON-lines control server:
 //! `{"id":1,"method":"engine.execute","params":{"command":"shape.rectangle","params":{"x":0,"y":0,"width":100,"height":100}}}`
@@ -58,6 +61,8 @@ mod recovery_online_tests;
 #[cfg(test)]
 mod recovery_tests;
 #[cfg(test)]
+mod restore_tests;
+#[cfg(test)]
 mod services_tests;
 #[cfg(test)]
 mod settings_dir_tests;
@@ -100,13 +105,33 @@ struct App {
     /// earlier session's record stays for the next start to report (a renderer failure before the
     /// first frame must not acknowledge it).
     nightly_notice_pending: bool,
+    /// When (app clock) the screens are looked up next.
+    monitors_at: f64,
+}
+
+/// How often the screens are looked up, in frames drawn anyway (seconds).
+const MONITORS_EVERY: f64 = 2.0;
+
+/// The screens there are, `[x, y, width, height]` in the window's points.
+// shortcut: every screen is measured with this window's scale, so on screens of different
+// scales a window can come back a little off; upgrade when a per-screen scale is needed.
+fn monitors(frame: &eframe::Frame, pixels_per_point: f32) -> Vec<[f32; 4]> {
+    let Some(window) = frame.winit_window().filter(|_| pixels_per_point.is_finite() && pixels_per_point > 0.0) else { return Vec::new() };
+    let points = |px: f64| (px / f64::from(pixels_per_point)) as f32;
+    window
+        .available_monitors()
+        .map(|m| {
+            let (at, size) = (m.position(), m.size());
+            [points(f64::from(at.x)), points(f64::from(at.y)), points(f64::from(size.width)), points(f64::from(size.height))]
+        })
+        .collect()
 }
 
 impl eframe::App for App {
     /// Native eframe logic callback: store the first context, drain control requests, run
     /// guarded background work, poll macOS open events, handle close requests and title
     /// changes, and schedule recovery repaints on the app clock.
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         {
             let mut slot = self.ctx_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if slot.is_none() {
@@ -114,6 +139,12 @@ impl eframe::App for App {
             }
         }
         let title = with_app(|fig| {
+            // Before the first frame draws: restored windows open on the screens there are.
+            let now = fig.now_secs();
+            if now >= self.monitors_at {
+                self.monitors_at = now + MONITORS_EVERY;
+                fig.monitors = monitors(frame, ctx.pixels_per_point());
+            }
             control_server::drain_queue(&self.queue, &mut fig.control_queue);
             if let Some(files) = &mut self.files {
                 figcraft_ui_egui::windows::guard(fig, ctx, |fig| files.poll(fig, ctx));
@@ -458,20 +489,31 @@ fn main() -> eframe::Result {
         session.invite_links_startup();
     }
     let mut failed_open = None;
-    if reopens_files(first_run, session.prefs.start_on_home) {
-        let before: Vec<u64> = session.docs.iter().map(|d| d.uid).collect();
-        for (path, e) in session.reopen_files() {
-            log::error!("{path}: {e}");
-            let name = std::path::Path::new(&path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
-            failed_open = Some(format!("{name}: {e}"));
+    // The windows and tabs from last time; preferences kept before windows were have only the
+    // open files.
+    let saved_main = session.prefs.session.windows.first().cloned();
+    let before: Vec<u64> = session.docs.iter().map(|d| d.uid).collect();
+    let start = if saved_main.is_some() {
+        services::start_session(services::config_dir().as_deref(), session, args.fresh)
+    } else {
+        if reopens_files(first_run, session.prefs.start_on_home || args.fresh) {
+            for (path, e) in session.reopen_files() {
+                log::error!("{path}: {e}");
+                let name = std::path::Path::new(&path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
+                failed_open = Some(format!("{name}: {e}"));
+            }
         }
-        // A file named on the command line stays in front.
-        if let Some(i) = opened.last().and_then(|uid| session.docs.iter().position(|d| d.uid == *uid)) {
-            session.active = i;
-        }
-        opened.extend(session.docs.iter().map(|d| d.uid).filter(|u| !before.contains(u)));
+        services::Start::Fresh
+    };
+    // A file named on the command line stays in front.
+    if let Some(i) = opened.last().and_then(|uid| session.docs.iter().position(|d| d.uid == *uid)) {
+        session.active = i;
     }
-    if session.docs.is_empty() && opens_new_file(first_run, port.is_some()) {
+    opened.extend(session.docs.iter().map(|d| d.uid).filter(|u| !before.contains(u)));
+    // The home screen offers the last session after a run that didn't get through restoring it;
+    // a restored online file on its way from its server is this run's file.
+    let offered = start == services::Start::Guarded;
+    if session.docs.is_empty() && opens_new_file(first_run, port.is_some()) && !offered && session.restore.joining().next().is_none() {
         let _ = session.execute("file.new", &json!({}));
     }
     if nightly {
@@ -483,7 +525,7 @@ fn main() -> eframe::Result {
     let own_roots = roots.is_some();
     let files = file_watch::Watch::start(wake(&ctx_slot), roots.clone());
     fig.automation_roots = roots;
-    fig.ui.home = false;
+    fig.ui.home = offered;
     // Files named on the command line or reopened are the user's too: their missing fonts are
     // listed.
     fig.ui.font_checks = opened;
@@ -524,6 +566,13 @@ fn main() -> eframe::Result {
         .with_inner_size([1440.0, 900.0])
         .with_min_inner_size([800.0, 500.0])
         .with_drag_and_drop(true);
+    // The main window opens where it was (the first frame moves it onto a screen if none shows it).
+    if let Some(w) = saved_main.filter(|_| start == services::Start::Restore) {
+        if let Some([x, y, width, height]) = w.rect {
+            viewport = viewport.with_position([x, y]).with_inner_size([width, height]);
+        }
+        viewport = viewport.with_maximized(w.maximized).with_fullscreen(w.fullscreen);
+    }
     // Who draws the window frame is decided once, before the viewport is built, by the shared
     // craft-window crate (the rest of the Craft suite uses it too). On macOS the system frame is
     // kept with FigCraft's inset traffic lights; on Windows it is the system frame; on Linux the
@@ -625,6 +674,7 @@ fn main() -> eframe::Result {
                 nightly: exit_record,
                 nightly_notice: exit_notice,
                 nightly_notice_pending,
+                monitors_at: 0.0,
                 // The custom title bar's undecorated window must stay borderless, or its caption
                 // and border offset the content and the pointer on some Windows systems (#1343).
                 window_frame: window_frame::WindowFrame::new(custom_titlebar),

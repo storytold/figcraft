@@ -106,6 +106,7 @@ impl FigApp {
         });
         state["previewWindow"] = json!(self.ui.preview.as_ref().map(|p| p.window));
         state["homeSearch"] = json!(self.ui.home_view.file_query);
+        state["session"] = self.inspect_session();
         state["panels"]["minimized"] = json!(self.session.ds().is_ok_and(|d| d.view.ui_minimized));
         state["navBar"] = json!({"autoHide": self.session.prefs.nav_bar_auto_hide, "out": self.ui.nav_bar_out});
         // Set apart from the literal above, which is at the macro recursion limit.

@@ -27,6 +27,7 @@ pub mod icons;
 pub mod keymap;
 pub mod measure;
 pub mod proto_run;
+pub mod restore;
 mod selection;
 mod sharing;
 pub use assets::components;
@@ -172,6 +173,8 @@ pub struct Session {
     pub live: live::Lives,
     /// Commands the UI runs without waiting on a server ([`Session::start_background`]).
     pub background: background::Background,
+    /// Session restore: the last run's session while it is on offer, online files on their way.
+    pub restore: restore::State,
     /// Live agent events (comment changes), shared with the control channel's `events.poll`.
     pub events: Arc<events::EventLog>,
     /// Events recorded inside a group: (kind, document, path, data).
@@ -668,6 +671,8 @@ mod reopen_tests;
 mod responsive_tests;
 #[cfg(test)]
 mod rest_slot_tests;
+#[cfg(test)]
+mod restore_tests;
 #[cfg(test)]
 mod retained_walk_tests;
 #[cfg(test)]

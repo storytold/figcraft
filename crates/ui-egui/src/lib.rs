@@ -40,6 +40,7 @@ mod packed;
 pub mod pending_open;
 pub mod popover;
 pub mod present;
+pub mod restore;
 pub mod shortcuts;
 pub mod tabs;
 pub mod theme;
@@ -354,6 +355,8 @@ mod proto_variant_connect_tests;
 mod region_fill_rows_tests;
 #[cfg(test)]
 mod resources_tests;
+#[cfg(test)]
+mod restore_tests;
 #[cfg(test)]
 mod sampled_color_tests;
 #[cfg(test)]
@@ -1036,6 +1039,11 @@ pub struct FigApp {
     window_requests: Vec<figcraft_engine::UiRequest>,
     /// Commands waiting for a server ([`FigApp::run_background`]) and what to do with their results.
     waiting: Vec<(String, Done)>,
+    /// The screens there are, `[x, y, width, height]` in screen points (the app says; none known
+    /// in the browser and in tests): restored windows open on them.
+    pub monitors: Vec<[f32; 4]>,
+    /// Keeping and restoring the session.
+    restore: restore::Restore,
     /// Native dialogs complete asynchronously so their modal event loop never re-enters winit.
     pending_dialog: Option<PendingDialog>,
     /// The latest UI context schedules the first poll and wakes the app when a dialog completes.
