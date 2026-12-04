@@ -247,7 +247,8 @@ pub struct ImageEdit {
     images: Vec<String>,
     /// Another fill of the layer showed one of `images` when last put or linked.
     shared: bool,
-    /// A save waits, as the fill couldn't be told apart: linking the fill again puts it in.
+    /// A save waits, as the fill couldn't be told apart: it goes in once the fill can be (linking
+    /// it again, or an undo that brings its fills back).
     held: bool,
     path: String,
     /// The file as last put in the fill (or written); `None` while it's missing.
@@ -262,7 +263,7 @@ impl ImageEdit {
             self.images.push(key.to_string());
         }
         self.shared = fills.iter().enumerate().any(|(i, p)| i != index && image_key(p).is_some_and(|k| self.images.iter().any(|i| i == k)));
-        (self.index, self.fills, self.held) = (index, fills.to_vec(), false);
+        (self.index, self.fills) = (index, fills.to_vec());
     }
 }
 
@@ -375,12 +376,16 @@ fn edit_in_photocraft(s: &mut Session, p: &Value) -> Result<Value> {
             Some(crate::file_access::stamp(&path).ok())
         }
     };
-    let edits = &mut s.ds_mut()?.image_edits;
+    let ds = s.ds_mut()?;
+    if let Some(Some(stamp)) = &written {
+        ds.image_writes.insert(path.clone(), stamp.clone());
+    }
+    let edits = &mut ds.image_edits;
     let mut edit = match (reopen, written) {
         (Some(i), _) => {
             let mut link = edits.remove(i);
             if link.held {
-                link.stamp = None;
+                (link.stamp, link.held) = (None, false);
             }
             link
         }
@@ -403,9 +408,26 @@ pub fn edit_paths(s: &Session) -> Vec<String> {
     s.ds().map(|d| d.image_edits.iter().map(|e| e.path.clone()).collect()).unwrap_or_default()
 }
 
-/// Whether a file of [`edit_paths`] was saved, removed or brought back since it was last put in its fill.
+/// Whether a file of [`edit_paths`] was saved, removed or brought back since it was last put in its
+/// fill, or a waiting save's fill can be told apart again.
 pub fn edits_saved(s: &Session) -> bool {
-    s.ds().is_ok_and(|d| d.image_edits.iter().any(|e| crate::file_access::stamp(&e.path).ok() != e.stamp))
+    s.ds().is_ok_and(|d| {
+        d.image_edits.iter().any(|e| {
+            let stamp = crate::file_access::stamp(&e.path).ok();
+            stamp != e.stamp || e.held && stamp.is_some() && d.doc.node(e.id).is_some_and(|n| matches!(linked_fill(&n.fills, e), Found::At(_)))
+        })
+    })
+}
+
+/// After a batch rolled back: a file the batch wrote holds no save of the user's, so its link takes
+/// it as already in. A save made before, or one the batch took in, still goes in at the next sync.
+pub(crate) fn forget_own_writes(ds: &mut crate::doc_state::DocState) {
+    for edit in &mut ds.image_edits {
+        let wrote = ds.image_writes.get(&edit.path);
+        if wrote.is_some() && wrote != edit.stamp.as_ref() && crate::file_access::stamp(&edit.path).ok().as_ref() == wrote {
+            edit.stamp = wrote.cloned();
+        }
+    }
 }
 
 fn sync_edits(s: &mut Session, _: &Value) -> Result<Value> {
@@ -429,7 +451,7 @@ fn sync_edits(s: &mut Session, _: &Value) -> Result<Value> {
         .collect();
     kept.retain_mut(|(edit, found)| {
         let stamp = crate::file_access::stamp(&edit.path).ok();
-        if stamp == edit.stamp {
+        if stamp == edit.stamp && !(edit.held && stamp.is_some() && matches!(found, Found::At(_))) {
             return true;
         }
         // A save may remove the file before writing the new one: the link waits for it to come back.
@@ -455,6 +477,8 @@ fn sync_edits(s: &mut Session, _: &Value) -> Result<Value> {
                 return true;
             }
         };
+        // The save goes in now (a damaged one waits for the next save, as any other).
+        edit.held = false;
         let doc = ds.doc_mut();
         let put = super::create::read_path(&edit.path)
             .map_err(|e| e.to_string())

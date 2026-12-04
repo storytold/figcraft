@@ -422,8 +422,11 @@ ArtCraft Launcher's agents switch for FigCraft.
   fill, one undo step, keeping the fill's mode, crop and adjustments, and returns
   `{updated: [{id, path}], errors}`. A missing file keeps its link until it is saved again; a
   removed fill unlinks its file; fills have no identity, so when another fill of the layer shows the
-  image and the layer's fills changed since, no fill is guessed: the save waits until that fill is
-  linked again, which reopens its file. A file that can't be decoded yet is read again at its next save. The desktop app runs it when it notices the save.
+  image and the layer's fills changed since, no fill is guessed: the save waits until its fill can be
+  told apart again (an undo that brings the fills back puts it in) or is linked again. Linking reopens
+  the file when it is the only waiting save of that image; with several, none is guessed: the fill
+  gets a new file and the waiting saves stay in theirs. A file written by a batch that fails is not
+  taken in as a save. A file that can't be decoded yet is read again at its next save. The desktop app runs it when it notices the save.
 - Text props (`fontFamily`, `fontStyle`, `fontSize`, `lineHeight`, `letterSpacing`, `textDecoration`,
   `textCase`, `textFills`, `fontVariations`…) apply to the whole layer, or to chars `start`..`end`
   when given (`text.style {id, start, end, …}` does the same). Styled ranges come back as

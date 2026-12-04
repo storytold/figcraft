@@ -384,6 +384,7 @@ impl Session {
                 ds.history.limit = saved.limit;
                 ds.history.group_step = saved.group_step;
                 ds.image_edits = saved.image_edits;
+                cmd::image::forget_own_writes(ds);
             }
         }
         self.active = before.active;
