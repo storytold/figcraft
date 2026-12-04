@@ -206,13 +206,13 @@ fn refusal_dialog(flavor: build_flavor::BuildFlavor, desktop_session: bool, maco
 /// X11/Wayland desktop (its release build has no console), and on standard error in every case (macOS
 /// included: a modal there before the event loop never appears). Always exits 2.
 fn report_launch_profile_error(error: &str) -> ! {
-    eprintln!("FigCraft launch profile: {error}");
+    eprintln!("Klima Kraft launch profile: {error}");
     if refusal_dialog(build_flavor::COMPILED, desktop_session(), cfg!(target_os = "macos")) {
         if let Err(error) = initialize_nightly_identity() {
-            eprintln!("FigCraft launch profile: {error}");
+            eprintln!("Klima Kraft launch profile: {error}");
         } else {
             let _ = rfd::MessageDialog::new()
-                .set_title("FigCraft Nightly")
+                .set_title("Klima Kraft Nightly")
                 .set_description(error)
                 .set_level(rfd::MessageLevel::Error)
                 .set_buttons(rfd::MessageButtons::Ok)
@@ -234,7 +234,7 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
         // Before root validation, logging, the update helper, fonts or any window: a runner reads
         // this line and the process ends. Nothing else may be printed here.
         use std::io::Write as _;
-        let _ = writeln!(std::io::stdout(), "FigCraft {}", build_flavor::version(build_flavor::COMPILED, env!("FIGCRAFT_BUILT_VERSION")));
+        let _ = writeln!(std::io::stdout(), "Klima Kraft {}", build_flavor::version(build_flavor::COMPILED, env!("FIGCRAFT_BUILT_VERSION")));
         return None;
     }
     let early = launch_profile::parse(argv)
@@ -297,7 +297,7 @@ fn main() -> eframe::Result {
     // answered before any startup effect (`prepare_launch`).
     if !nightly && args.iter().any(|a| a == "--version" || a == "-V") {
         println!(
-            "FigCraft {}{}",
+            "Klima Kraft {}{}",
             env!("CARGO_PKG_VERSION"),
             option_env!("FIGCRAFT_BUILD_SHA").filter(|s| !s.is_empty()).map(|s| format!(" ({s})")).unwrap_or_default()
         );
@@ -306,7 +306,7 @@ fn main() -> eframe::Result {
     let args = args::parse(&args);
     if let Some(flag) = args.unknown.first() {
         eprintln!(
-            "FigCraft: unknown option {flag}\nUsage: figcraft [--control PORT] [--automation-read-root DIR]... [--automation-write-root DIR]... [FILE | figcraft://join?...]..."
+            "Klima Kraft: unknown option {flag}\nUsage: figcraft [--control PORT] [--automation-read-root DIR]... [--automation-write-root DIR]... [FILE | figcraft://join?...]..."
         );
         std::process::exit(2);
     }
@@ -317,7 +317,7 @@ fn main() -> eframe::Result {
         (true, _) => None,
         (false, Ok(r)) => Some(Arc::new(r)),
         (false, Err(e)) => {
-            eprintln!("FigCraft: {e}");
+            eprintln!("Klima Kraft: {e}");
             std::process::exit(2);
         }
     };
@@ -423,7 +423,7 @@ fn main() -> eframe::Result {
     if let Some(p) = port {
         control_server::start(p, graphics::port_wait(), queue.clone(), ctx_slot.clone(), fig.session.events.clone());
     }
-    let icon = services::window_icon();
+    let icon = services::window_icon(starts_dark(&fig.session.prefs.theme));
     // The app id is the Wayland app_id and the X11 window class on Linux: the desktop entry's name
     // and StartupWMClass (FreeBSD's package matches the binary's name instead).
     let mut viewport = egui::ViewportBuilder::default()
@@ -467,9 +467,9 @@ fn main() -> eframe::Result {
     let nightly_notice = Arc::new(std::sync::atomic::AtomicBool::new(false));
     if previous_unclean || health_warning {
         let message = if previous_unclean {
-            "The previous FigCraft Nightly session did not finish normally. You can report a problem from About. No diagnostics have been sent."
+            "The previous Klima Kraft Nightly session did not finish normally. You can report a problem from About. No diagnostics have been sent."
         } else {
-            "FigCraft Nightly could not record its session health in its private profile. You can still edit, but detecting an abnormal exit is unavailable."
+            "Klima Kraft Nightly could not record its session health in its private profile. You can still edit, but detecting an abnormal exit is unavailable."
         };
         with_app(|fig| fig.toast(message));
     }
@@ -529,6 +529,20 @@ fn main() -> eframe::Result {
     // Start again on other graphics, or say why instead of quitting silently: release builds on
     // Windows have no console. A handoff start does not reach the window here.
     graphics.finish(result, frames, port.is_some())
+}
+
+/// Whether the app starts in the dark theme, for the Dock and window icon (set once, before the
+/// first frame): an explicit choice in Preferences, else on macOS the system appearance
+/// (`AppleInterfaceStyle` reads "Dark" only in dark mode). Elsewhere "system" starts light.
+fn starts_dark(theme: &str) -> bool {
+    match theme {
+        "dark" => true,
+        "system" if cfg!(target_os = "macos") => std::process::Command::new("defaults")
+            .args(["read", "-g", "AppleInterfaceStyle"])
+            .output()
+            .is_ok_and(|out| out.status.success() && String::from_utf8_lossy(&out.stdout).trim().eq_ignore_ascii_case("dark")),
+        _ => false,
+    }
 }
 
 /// Whether the files open when the app last quit open again: not on a first run (no settings kept

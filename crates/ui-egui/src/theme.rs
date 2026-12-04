@@ -432,27 +432,35 @@ pub fn brand(size: f32) -> FontId {
 /// The two-tone Archivo wordmark used in the home sidebar and About window.
 pub fn paint_wordmark(painter: &egui::Painter, left_center: egui::Pos2, size: f32, t: &Tokens) {
     let font = brand(size);
-    let fig = painter.layout_no_wrap("Fig".into(), font.clone(), t.text);
-    let fig_width = fig.size().x;
-    painter.galley(egui::pos2(left_center.x, left_center.y - fig.size().y / 2.0), fig, t.text);
-    painter.text(egui::pos2(left_center.x + fig_width, left_center.y), egui::Align2::LEFT_CENTER, "Craft", font, t.accent_text);
+    let klima = painter.layout_no_wrap("Klima ".into(), font.clone(), t.text);
+    let klima_width = klima.size().x;
+    painter.galley(egui::pos2(left_center.x, left_center.y - klima.size().y / 2.0), klima, t.text);
+    painter.text(egui::pos2(left_center.x + klima_width, left_center.y), egui::Align2::LEFT_CENTER, "Kraft", font, t.accent_text);
 }
 
-/// Paint the owner's original chameleon icon from the existing app asset.
-pub fn paint_app_icon(ui: &egui::Ui, rect: egui::Rect) {
-    static ICON: OnceLock<Option<egui::ColorImage>> = OnceLock::new();
-    let image = ICON.get_or_init(|| {
-        let rgba = image::load_from_memory(include_bytes!("../../../assets/app-icon/figcraft-64.png")).ok()?.to_rgba8();
+/// Paint the Klima Kraft app icon: the light tile in the light theme and the dark one in the dark
+/// theme, so it follows a theme change at once.
+pub fn paint_app_icon(ui: &egui::Ui, rect: egui::Rect, dark: bool) {
+    fn decode(bytes: &[u8]) -> Option<egui::ColorImage> {
+        let rgba = image::load_from_memory(bytes).ok()?.to_rgba8();
         Some(egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()))
-    });
+    }
+    static LIGHT: OnceLock<Option<egui::ColorImage>> = OnceLock::new();
+    static DARK: OnceLock<Option<egui::ColorImage>> = OnceLock::new();
+    let image = if dark {
+        DARK.get_or_init(|| decode(include_bytes!("../../../assets/app-icon/klima-dark-128.png")))
+    } else {
+        LIGHT.get_or_init(|| decode(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.figcraft.png")))
+    };
     let Some(image) = image else {
         ui.painter().rect_filled(rect, egui::CornerRadius::same(5), BRAND);
         crate::icons::paint(ui.painter(), rect.shrink(rect.width() * 0.22), crate::icons::Icon::Logo, ACCENT_ON);
         return;
     };
-    let id = egui::Id::unique("figcraft_original_app_icon");
+    let name = if dark { "klima-app-icon-dark" } else { "klima-app-icon-light" };
+    let id = egui::Id::unique(name);
     let texture = ui.ctx().data(|data| data.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
-        let texture = ui.ctx().load_texture("figcraft-original-app-icon", image.clone(), egui::TextureOptions::LINEAR);
+        let texture = ui.ctx().load_texture(name, image.clone(), egui::TextureOptions::LINEAR);
         ui.ctx().data_mut(|data| data.insert_temp(id, texture.clone()));
         texture
     });

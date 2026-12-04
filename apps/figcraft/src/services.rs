@@ -451,7 +451,7 @@ fn read_clipboard<T>(c: &mut arboard::Clipboard, read: fn(&mut arboard::Clipboar
 /// Native Save as filters; other callers keep their existing combined filter.
 fn save_filters<'a>(exts: &'a [&'a str]) -> Vec<(&'static str, &'a [&'a str])> {
     if exts == ["figcraft", "fig"] {
-        vec![("FigCraft (.figcraft)", &exts[..1]), (figcraft_ui_egui::i18n::tr(".fig (experimental)"), &exts[1..])]
+        vec![("Klima Kraft (.figcraft)", &exts[..1]), (figcraft_ui_egui::i18n::tr(".fig (experimental)"), &exts[1..])]
     } else {
         vec![("File", exts)]
     }
@@ -587,13 +587,22 @@ impl Services for Desktop {
     }
 }
 
-/// The window icon from the bundled app icon (if present).
-pub fn window_icon() -> Option<egui::IconData> {
+/// The window (and, on macOS, Dock) icon: the light or the dark Klima Kraft tile, for the theme the
+/// app starts in. The window framework sets it once at startup, so it follows the theme at launch.
+pub fn window_icon(dark: bool) -> Option<egui::IconData> {
     // macOS wants Apple's padded grid; the other platforms the rounded tile edge to edge.
     #[cfg(target_os = "macos")]
-    let bytes = include_bytes!("../../../assets/app-icon/figcraft-256.png");
+    let bytes: &[u8] = if dark {
+        include_bytes!("../../../assets/app-icon/klima-dark-256.png")
+    } else {
+        include_bytes!("../../../assets/app-icon/figcraft-256.png")
+    };
     #[cfg(not(target_os = "macos"))]
-    let bytes = include_bytes!("../../../assets/app-icon/hicolor/256x256/apps/ai.storyteller.figcraft.png");
+    let bytes: &[u8] = if dark {
+        include_bytes!("../../../assets/app-icon/klima-dark-256.png")
+    } else {
+        include_bytes!("../../../assets/app-icon/hicolor/256x256/apps/ai.storyteller.figcraft.png")
+    };
     let img = image::load_from_memory(bytes).ok()?.to_rgba8();
     let (w, h) = img.dimensions();
     Some(egui::IconData { rgba: img.into_raw(), width: w, height: h })
@@ -664,7 +673,7 @@ mod save_filter_tests {
         let extensions = ["figcraft", "fig"];
         assert_eq!(
             save_filters(&extensions),
-            vec![("FigCraft (.figcraft)", &extensions[..1]), (figcraft_ui_egui::i18n::tr(".fig (experimental)"), &extensions[1..])]
+            vec![("Klima Kraft (.figcraft)", &extensions[..1]), (figcraft_ui_egui::i18n::tr(".fig (experimental)"), &extensions[1..])]
         );
     }
 
