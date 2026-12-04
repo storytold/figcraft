@@ -170,7 +170,8 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   its read roots: `open_file`, then `collab.publish {server: "wss://figcraft.example.com/?key=…"}`,
   and `collab.peers` has the new file's edit and view links once the upload is done.
 
-  It also lets an agent join a file that was published once from the desktop app. Give headless MCP
+  It also lets an agent join a file that was published once from the desktop app, or on the
+  server's machine with `figcraft-server files add design.figcraft` ([server.md](server.md)). Give headless MCP
   the file's **edit link**, then call `collab.join` with it. The server-hosted document is the shared
   source of truth: the agent's edits sync to the server and other clients in the live session, and
   the server keeps confirmed edits after everyone disconnects. A later headless MCP process can

@@ -8,6 +8,7 @@ use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use figcraft_collab::Replica;
 use figcraft_collab::message::{Access, Admin, AdminReply, FileRow, LinkInfo, NewLink, PluginEntry, PluginReply, PluginReq, ReportInfo};
 use figcraft_collab_net::hub::Backend;
 use figcraft_collab_net::{Endpoint, Invite, manage};
@@ -29,6 +30,7 @@ Usage:
   figcraft-server check                          check the settings (after editing the --config file)
   figcraft-server healthcheck                    exit 0 if the server on the listen address answers /healthz
   figcraft-server files [list] [--sort size|age|idle]  the files kept (biggest, oldest or longest unopened first)
+  figcraft-server files add PATH [--name TEXT]   publish a .figcraft file (prints its id and an edit and a view link)
   figcraft-server files remove FILE              remove a file and its links for good
   figcraft-server links list FILE                a file's share links
   figcraft-server links create FILE --access edit|comment|view [--label TEXT]
@@ -79,6 +81,7 @@ pub enum Command {
     Serve,
     Key { rotate: bool },
     Files { sort: Sort },
+    AddFile { path: PathBuf, name: Option<String> },
     RemoveFile { file: String },
     Links { file: String },
     CreateLink { file: String, access: Access, label: String },
@@ -119,6 +122,7 @@ pub fn parse_env(args: &[String], var: impl Fn(&str) -> Option<String>) -> Resul
     let mut words = Vec::new();
     let mut access = None;
     let mut label = String::new();
+    let mut name = None;
     let mut rotate = false;
     let mut version = None;
     let mut sort = Sort::Id;
@@ -138,6 +142,7 @@ pub fn parse_env(args: &[String], var: impl Fn(&str) -> Option<String>) -> Resul
             "--public-url" => config.public_url = Some(value("--public-url")?),
             "--access" => access = Some(Access::parse(&value("--access")?).ok_or("--access must be edit, comment or view")?),
             "--label" => label = value("--label")?,
+            "--name" => name = Some(value("--name")?),
             "--rotate" => rotate = true,
             "--sort" => {
                 sort = match value("--sort")?.as_str() {
@@ -157,6 +162,7 @@ pub fn parse_env(args: &[String], var: impl Fn(&str) -> Option<String>) -> Resul
         [] | ["serve"] => Command::Serve,
         ["key"] => Command::Key { rotate },
         ["files"] | ["files", "list"] => Command::Files { sort },
+        ["files", "add", path] => Command::AddFile { path: PathBuf::from(path), name },
         ["files", "remove", file] => Command::RemoveFile { file: file.to_string() },
         ["links", "list", file] => Command::Links { file: file.to_string() },
         ["links", "create", file] => {
@@ -243,6 +249,7 @@ pub fn run(cli: &Cli) -> Result<String, String> {
             AdminReply::Blocked(list) => Ok(list.iter().map(|ip| format!("{ip}\n")).collect()),
             other => unexpected(other),
         },
+        Command::AddFile { path, name } => add_file(cfg, path, name.as_deref()),
         Command::RemoveFile { file } => match admin(cfg, Admin::Remove { file: file.clone() })? {
             AdminReply::Done => Ok(format!("Removed file {file} and its links.\n")),
             other => unexpected(other),
@@ -380,6 +387,25 @@ fn key(cfg: &Config, rotate: bool) -> Result<String, String> {
         let _ = writeln!(out, "Open to the public: anyone can publish to {} without the key (each file gets an owner token).", public.url());
     }
     Ok(out)
+}
+
+/// Publish the file at `path` as the operator: on the data directory, or through the running
+/// server with the key. Named `name`, else the file's name without its extension.
+fn add_file(cfg: &Config, path: &Path, name: Option<&str>) -> Result<String, String> {
+    let (doc, _) = figcraft_format::load_file(path).map_err(|e| format!("can't open {}: {e}", path.display()))?;
+    let name = name.map_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().into_owned(), str::to_string);
+    let snapshot = Replica::new(doc).snapshot().map_err(|e| e.to_string())?;
+    match admin(cfg, Admin::Publish { name, snapshot })? {
+        AdminReply::Published { file, edit, view } => Ok(format!(
+            "Added file {} ({})
+{}{}",
+            file.id,
+            file.name,
+            new_link(cfg, &edit)?,
+            new_link(cfg, &view)?
+        )),
+        other => unexpected(other),
+    }
 }
 
 fn new_link(cfg: &Config, l: &NewLink) -> Result<String, String> {

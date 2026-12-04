@@ -362,6 +362,7 @@ port as everything else; no other service is involved.
 | `figcraft-server check` | Check the settings (after editing the `--config` file) |
 | `figcraft-server healthcheck` | Exit 0 if the server on the `listen` address answers `/healthz`, 1 if not |
 | `figcraft-server files [list] [--sort size\|age\|idle]` | The files: id, name, people in it now, size, created, days unused, expiry, reports, and who published it (`key`, or the address of a file published without it); biggest, oldest or longest unused first |
+| `figcraft-server files add PATH [--name TEXT]` | Publish a `.figcraft` file as the operator (named after the file unless `--name` is given) and print its id with a new edit and view link: no key travels and no app is needed, so a script on the server's machine can put designs into its own server |
 | `figcraft-server files remove FILE` | Remove a file and its links for good (whoever is in it is disconnected) |
 | `figcraft-server links list FILE` | A file's links: id, access, created, label |
 | `figcraft-server links create FILE --access edit\|comment\|view [--label TEXT]` | A new link, printed once |
