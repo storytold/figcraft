@@ -1666,6 +1666,7 @@ status = "draft — reviewed by a native speaker, awaiting a maintainer's approv
 "Unresolve" = "ხელახლა გახსნა"
 "Unsaved changes" = "შეუნახავი ცვლილებები"
 "Unsaved changes in {names}. Save them before closing?" = "შეუნახავი ცვლილებები: {names}. შევინახოთ დახურვამდე?"
+"Untitled" = "უსათაურო"
 "Up" = "ზემოთ"
 "Update plugin" = "პლაგინის განახლება"
 "Update" = "განახლება"
