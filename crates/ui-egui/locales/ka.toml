@@ -1951,7 +1951,6 @@ status = "draft — reviewed by a native speaker, awaiting a maintainer's approv
 "Unresolve" = "ხელახლა გახსნა"
 "Unsaved changes" = "შეუნახავი ცვლილებები"
 "Unsaved changes in {names}. Save them before closing?" = "შეუნახავი ცვლილებები: {names}. შევინახოთ დახურვამდე?"
-"Untitled" = "უსათაურო"
 "Unsaved changes were not kept. Reload the page to start again." = "შეუნახავი ცვლილებები არ შენარჩუნდა. თავიდან დასაწყებად ხელახლა ჩატვირთეთ გვერდი."
 "Up" = "ზემოთ"
 "Update plugin" = "პლაგინის განახლება"
