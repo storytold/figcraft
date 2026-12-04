@@ -245,11 +245,14 @@ fn a_preview_that_cant_be_removed_is_tried_again() {
     // A folder where the preview is: removing it as a file fails on every platform.
     let preview = dir.join(format!("{}.png", file.preview_key()));
     std::fs::create_dir_all(&preview).unwrap();
+    let unfinished = dir.join(format!("{}.json.tmp", file.preview_key()));
+    std::fs::write(&unfinished, b"x").unwrap();
     h.app.session.prefs.joined_files.push(file);
     h.app.ui.home = false;
     h.app.run("collab.forgetJoined", json!({"file": "f"})).expect("forgotten");
     h.frames(2);
     assert!(preview.exists() && !h.app.session.live.forgotten_previews.is_empty(), "still waiting to be removed");
+    assert!(!unfinished.exists(), "what can be removed is, though the preview can't be");
     std::fs::remove_dir(&preview).unwrap();
     std::fs::write(&preview, b"x").unwrap();
     h.frames(1);
