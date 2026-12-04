@@ -1129,107 +1129,36 @@ pub(crate) fn cargo_binary() -> std::path::PathBuf {
     PathBuf::from(name)
 }
 
-/// Resolve Cargo's effective `target_directory` for the plugin manifest in `root` via
-/// `cargo metadata`, preserving `CARGO_TARGET_DIR` and workspace target directories, and falling
-/// back to `CARGO_TARGET_DIR` or `<root>/target` if metadata cannot be queried.
+/// The `.wasm` module the build whose JSON messages (`--message-format=json-…`) are `stdout` made
+/// for the package at `cargo_toml`. Cargo reports every target in this build, rebuilt or fresh, and
+/// none it skipped (a binary whose `required-features` are off), so a module left in the target
+/// folder by an earlier build is never taken for this one.
 #[cfg(not(target_arch = "wasm32"))]
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-pub(crate) fn cargo_target_dir(cargo: &std::path::Path, root: &std::path::Path) -> std::path::PathBuf {
-    if let Ok(output) = std::process::Command::new(cargo)
-        .args(["metadata", "--no-deps", "--format-version", "1", "--manifest-path", "Cargo.toml"])
-        .current_dir(root)
-        .output()
-        && output.status.success()
-        && let Ok(meta) = serde_json::from_slice::<Value>(&output.stdout)
-        && let Some(dir) = meta["target_directory"].as_str().filter(|s| !s.is_empty())
-    {
-        return std::path::PathBuf::from(dir);
-    }
-    std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()).map(std::path::PathBuf::from).unwrap_or_else(|| root.join("target"))
-}
-
-/// Extract expected `.wasm` artifact filenames for the package in `root` from Cargo metadata.
-#[cfg(not(target_arch = "wasm32"))]
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-pub(crate) fn cargo_package_target_wasm_names(cargo: &std::path::Path, root: &std::path::Path) -> Vec<String> {
-    let cargo_toml = root.join("Cargo.toml");
-    let Ok(output) = std::process::Command::new(cargo)
-        .args(["metadata", "--no-deps", "--format-version", "1", "--manifest-path", "Cargo.toml"])
-        .current_dir(root)
-        .output()
-    else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
-    }
-    let Ok(meta) = serde_json::from_slice::<Value>(&output.stdout) else {
-        return Vec::new();
-    };
-    let Some(packages) = meta["packages"].as_array() else {
-        return Vec::new();
-    };
-
-    let target_pkg = packages
-        .iter()
-        .find(|pkg| {
-            let Some(manifest) = pkg["manifest_path"].as_str() else { return false };
-            same_file::is_same_file(manifest, &cargo_toml).unwrap_or(false)
-                || std::fs::canonicalize(manifest).ok().is_some_and(|m| std::fs::canonicalize(&cargo_toml).ok().is_some_and(|c| m == c))
-                || std::path::Path::new(manifest) == cargo_toml
-        })
-        .or_else(|| if packages.len() == 1 { packages.first() } else { None });
-
-    target_pkg.and_then(|pkg| pkg["targets"].as_array()).map(|targets| target_wasm_names(targets)).unwrap_or_default()
-}
-
-/// The `.wasm` file names Cargo writes for `targets` (a package's `targets` in `cargo metadata`).
-/// A library's file name has its hyphens turned into underscores (`my-tool` → `my_tool.wasm`); a
-/// binary's keeps its name as written (`my-tool.wasm`).
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn target_wasm_names(targets: &[Value]) -> Vec<String> {
-    let mut names = Vec::new();
-    for target in targets {
-        let Some(name) = target["name"].as_str().filter(|s| !s.is_empty()) else { continue };
-        let kinds: Vec<&str> = target["kind"].as_array().map(|k| k.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-        let mut push = |wasm_name: String| {
-            if !names.contains(&wasm_name) {
-                names.push(wasm_name);
-            }
-        };
-        if kinds.is_empty() || kinds.contains(&"cdylib") {
-            push(format!("{}.wasm", name.replace('-', "_")));
-        }
-        if kinds.is_empty() || kinds.contains(&"bin") {
-            push(format!("{name}.wasm"));
-        }
-    }
-    names
-}
-
-/// Extract the expected `<crate_name>.wasm` filename from a plugin's `Cargo.toml`, if present.
-#[cfg(not(target_arch = "wasm32"))]
-#[allow(clippy::disallowed_methods)]
-fn crate_wasm_name(root: &std::path::Path) -> Option<String> {
-    let text = std::fs::read_to_string(root.join("Cargo.toml")).ok()?;
-    let mut in_pkg = false;
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.starts_with('[') && line.ends_with(']') {
-            in_pkg = line == "[package]";
+pub(crate) fn built_wasm(stdout: &str, cargo_toml: &std::path::Path) -> std::result::Result<std::path::PathBuf, String> {
+    let mut built: Vec<std::path::PathBuf> = Vec::new();
+    for line in stdout.lines() {
+        let Ok(msg) = serde_json::from_str::<Value>(line) else { continue };
+        if msg["reason"] != "compiler-artifact"
+            || !msg["manifest_path"].as_str().is_some_and(|m| same_file::is_same_file(m, cargo_toml).unwrap_or(false))
+        {
             continue;
         }
-        if in_pkg
-            && let Some((k, v)) = line.split_once('=')
-            && k.trim() == "name"
-        {
-            let name = v.trim().trim_matches('"').trim_matches('\'');
-            if !name.is_empty() {
-                return Some(format!("{}.wasm", name.replace('-', "_")));
+        let files = msg["filenames"].as_array().map(Vec::as_slice).unwrap_or_default();
+        for f in files.iter().filter_map(Value::as_str).filter(|f| f.ends_with(".wasm")) {
+            let f = std::path::PathBuf::from(f);
+            if !built.contains(&f) {
+                built.push(f);
             }
         }
     }
-    None
+    match built.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => Err(format!("the build made no `.wasm` module for {}: it needs a `cdylib` library or a binary target", cargo_toml.display())),
+        several => Err(format!(
+            "the build made several `.wasm` modules ({}): keep one `cdylib` or binary target for the plugin",
+            several.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+        )),
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1330,7 +1259,7 @@ pub fn build_plugin_project(manifest_or_dir: &std::path::Path) -> std::result::R
     let wasm_out = root.join(main_rel);
     let cargo = cargo_binary();
     let output = std::process::Command::new(&cargo)
-        .args(["build", "--release", "--target", "wasm32-unknown-unknown"])
+        .args(["build", "--release", "--target", "wasm32-unknown-unknown", "--message-format=json-render-diagnostics"])
         .current_dir(root)
         .output()
         .map_err(|e| format!("failed to run cargo: {e}"))?;
@@ -1343,15 +1272,7 @@ pub fn build_plugin_project(manifest_or_dir: &std::path::Path) -> std::result::R
             format!("cargo build failed:\n{detail}")
         });
     }
-    let target_base = cargo_target_dir(&cargo, root);
-    let rel = target_base.join("wasm32-unknown-unknown").join("release");
-    // The package's current targets name the artifact: a file named after the package can be a
-    // stale one left by an earlier target kind (a library that's now a binary).
-    let mut names = cargo_package_target_wasm_names(&cargo, root);
-    if names.is_empty() {
-        names.extend(crate_wasm_name(root));
-    }
-    let built_wasm = newest_artifact(&rel, &names).ok_or_else(|| format!("no `.wasm` artifact found for package in {}", rel.display()))?;
+    let built_wasm = built_wasm(&String::from_utf8_lossy(&output.stdout), &root.join("Cargo.toml"))?;
     if built_wasm != wasm_out {
         let resolved_dest = resolve_destination_in_folder(&wasm_out, root)?;
         if let Some(parent) = wasm_out.parent() {
@@ -1366,17 +1287,6 @@ pub fn build_plugin_project(manifest_or_dir: &std::path::Path) -> std::result::R
         return Err(format!("expected built module at {} does not exist", wasm_out.display()));
     }
     Ok((manifest_path, wasm_out))
-}
-
-/// The most recently written of the files `names` in `dir` (the one the build just wrote when a
-/// package's targets name more than one).
-#[cfg(not(target_arch = "wasm32"))]
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-pub(crate) fn newest_artifact(dir: &std::path::Path, names: &[String]) -> Option<std::path::PathBuf> {
-    names.iter().map(|n| dir.join(n)).filter(|p| p.is_file()).max_by(|a, b| {
-        let mtime = |p: &std::path::Path| p.metadata().and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        mtime(a).cmp(&mtime(b)).then_with(|| a.cmp(b))
-    })
 }
 
 /// Return recent plugin execution history (`plugin.logs`), optionally filtered by `id` or cleared.
