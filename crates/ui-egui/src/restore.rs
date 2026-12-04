@@ -223,6 +223,16 @@ pub struct Restore {
     next_write: f64,
     /// When (UI clock) the restore under way counts as done (the app's crash guard goes then).
     settles: Option<f64>,
+    /// The tab each restored window (its number in the saved session) showed when it was put
+    /// back: an online file that was in front comes to the front when it arrives only while its
+    /// window still shows that (nobody picked another tab meanwhile).
+    shown: Vec<(usize, Option<u64>)>,
+    /// Restored from the home screen with only online files on their way: the first to arrive
+    /// leaves the home screen.
+    leave_home: bool,
+    /// The main window's tab before this frame's live events: a file that arrives from its
+    /// server is put in front of it, which is undone unless it is to be in front.
+    pub(crate) main_was: Option<u64>,
 }
 
 impl FigApp {
@@ -232,6 +242,7 @@ impl FigApp {
         self.services.restoring(true);
         self.run("session.restore", json!({}));
         self.ui.home = !self.has_files();
+        self.restore.leave_home = self.ui.home && self.session.restore.joining().next().is_some();
     }
 
     /// The last run's session is on offer (this run started without it).
@@ -275,17 +286,39 @@ pub(crate) fn begin(app: &mut FigApp, ctx: &Context) {
         app.restore.settles = Some(ctx.input(|i| i.time) + SETTLED_AFTER);
     }
     if app.session.restore.joining().next().is_none() {
+        app.restore.leave_home = false;
         return;
     }
     for a in app.session.restore_arrivals() {
         let id = app.windows.restored(a.window);
-        crate::windows::adopt(app, id, &[a.uid], a.front.then_some(a.uid));
+        let now = if id == 0 { app.restore.main_was } else { shown(app, id) };
+        let left = app.restore.shown.iter().find(|(k, _)| *k == a.window).map(|(_, uid)| *uid);
+        let front = a.front && left.is_some_and(|uid| uid == now);
+        if !(front && id == 0) && shown(app, 0) == Some(a.uid) {
+            let was = app.restore.main_was.and_then(|u| app.session.docs.iter().position(|d| d.uid == u));
+            app.session.active = was.unwrap_or(app.session.active);
+        }
+        crate::windows::adopt(app, id, &[a.uid], front.then_some(a.uid));
+        if id == 0 && front {
+            app.restore.main_was = Some(a.uid);
+        }
+        if front && let Some(s) = app.restore.shown.iter_mut().find(|(k, _)| *k == a.window) {
+            s.1 = Some(a.uid);
+        }
+        if std::mem::take(&mut app.restore.leave_home) {
+            app.ui.home = false;
+        }
         ctx.request_repaint_of(crate::windows::viewport(id));
     }
     // One that couldn't be joined says so.
     if let Some(m) = app.session.message.take() {
         app.toast(m);
     }
+}
+
+/// The tab window `id` shows (the main window draws: the session's file is its own).
+fn shown(app: &FigApp, id: u64) -> Option<u64> {
+    if id == 0 { app.session.ds().ok().map(|d| d.uid) } else { app.windows.list.iter().find(|w| w.id == id).and_then(|w| w.active) }
 }
 
 fn apply(app: &mut FigApp, ctx: &Context, placed: Vec<Placed>) {
@@ -341,6 +374,12 @@ fn apply(app: &mut FigApp, ctx: &Context, placed: Vec<Placed>) {
         }
     }
     app.windows.focused = 0;
+    // A file opened since (`keep_front`) stays in front of the main window when others arrive.
+    app.restore.shown = (0..placed.len())
+        .map(|k| (k, app.windows.restored(k)))
+        .filter(|(_, id)| *id != 0 || !keep_front)
+        .map(|(k, id)| (k, shown(app, id)))
+        .collect();
     if any {
         app.ui.home = false;
     }

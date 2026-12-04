@@ -940,6 +940,7 @@ impl FigApp {
             ctx.request_repaint();
             return;
         }
+        self.restore.main_was = self.session.ds().ok().map(|d| d.uid);
         // What happened in a live session (the network woke us for it).
         if self.session.live_poll() {
             if let Some(m) = self.session.message.take() {

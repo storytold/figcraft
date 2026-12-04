@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use egui::{Pos2, RawInput, Rect, ViewportId, ViewportInfo, vec2};
 use figcraft_engine::Session;
+use figcraft_engine::figcraft_collab::message::{Admin, AdminReply, ClientMsg};
+use figcraft_engine::live::{Access, Event as LiveEvent, HostInfo, HostOptions, LiveLink, Presence, PublishOptions, Role, SessionInfo, Shared};
 use figcraft_engine::restore::{SavedSession, SavedTab, SavedWindow};
 use serde_json::{Value, json};
 
@@ -410,5 +412,126 @@ fn a_window_left_maximized_comes_back_maximized_over_its_place() {
     r.app.run("session.restore", json!({"session": serde_json::to_value(&normal).unwrap()}));
     r.frame(0.1);
     assert_eq!(r.told, ["Maximized", "OuterPosition", "InnerSize"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A scripted server: what it was asked to join (session, link) and the events it hands out next.
+#[derive(Default)]
+struct Script {
+    joined: Vec<(u64, String)>,
+    events: Vec<(u64, LiveEvent)>,
+}
+
+struct Link(Arc<Mutex<Script>>);
+
+impl LiveLink for Link {
+    fn host(&mut self, _: u64, _: HostOptions) -> Result<SessionInfo, String> {
+        Err("not in this test".into())
+    }
+    fn join(&mut self, session: u64, link: &str, _: &str) -> Result<(), String> {
+        self.0.lock().unwrap().joined.push((session, link.to_string()));
+        Ok(())
+    }
+    fn publish(&mut self, _: u64, _: PublishOptions) -> Result<(), String> {
+        Err("not in this test".into())
+    }
+    fn hosting(&mut self, _: &str, _: &str, _: &str, _: Option<Admin>) -> Result<(HostInfo, Option<AdminReply>), String> {
+        Err("not in this test".into())
+    }
+    fn share(&mut self, _: &str, _: &str, _: &str, _: &[String], _: bool) -> Result<Option<Shared>, String> {
+        Err("not in this test".into())
+    }
+    fn leave(&mut self, _: u64) {}
+    fn presence(&mut self, _: u64, _: &Presence) {}
+    fn send(&mut self, _: u64, _: ClientMsg) {}
+    fn poll(&mut self) -> Vec<(u64, LiveEvent)> {
+        std::mem::take(&mut self.0.lock().unwrap().events)
+    }
+}
+
+const SERVER: &str = "wss://share.example/";
+
+fn online(file: &str) -> SavedTab {
+    SavedTab { server: Some(SERVER.into()), file: Some(file.into()), ..SavedTab::default() }
+}
+
+/// A run with `saved` on offer or kept, the records of online files `files` and the scripted server.
+fn online_run(saved: SavedSession, files: &[&str]) -> (Run, Arc<Mutex<Script>>) {
+    let link = |f: &str| format!("figcraft://join?server={SERVER}&file={f}&token=EditSecretEditSecret00");
+    let records: Vec<Value> = files
+        .iter()
+        .map(|f| json!({"server": SERVER, "file": f, "name": format!("Online {f}"), "owner": "OwnerSecretOwnerSecret", "edit": link(f), "view": "", "created": 1, "opened": 1}))
+        .collect();
+    let mut prefs: figcraft_engine::Prefs = serde_json::from_value(json!({"online_files": records})).unwrap();
+    prefs.session = saved;
+    let mut r = next_run(&prefs);
+    let script = Arc::new(Mutex::new(Script::default()));
+    r.app.session.live.install(Box::new(Link(script.clone())));
+    (r, script)
+}
+
+/// The file the scripted server was asked for `n`th arrives (its owner's welcome and the document).
+fn arrive(r: &mut Run, script: &Arc<Mutex<Script>>, n: usize) {
+    use figcraft_engine::figcraft_collab::message::ServerMsg;
+    use figcraft_engine::figcraft_collab::{Client, Limits, Outgoing, Server};
+    let (session, link) = script.lock().unwrap().joined[n].clone();
+    let mut server = Server::new(Session::new().doc().unwrap().clone(), "", Limits::default());
+    let ClientMsg::Hello(me) = Client::hello("f", "", "Ada", "") else { panic!("no hello") };
+    let (_, outs) = server.join(me).unwrap();
+    let w = outs.into_iter().find_map(|o| if let Outgoing::To(_, w @ ServerMsg::Welcome { .. }) = o { Some(w) } else { None }).unwrap();
+    let info = SessionInfo {
+        role: Role::Guest,
+        me: 1,
+        name: "Ada".into(),
+        color: "#14AE5C".into(),
+        file_name: "Online".into(),
+        pages: vec![],
+        link,
+        url: String::new(),
+        address: SERVER.into(),
+        network: true,
+        access: Access::Edit,
+    };
+    script.lock().unwrap().events.extend([(session, LiveEvent::Welcome { info, peers: vec![] }), (session, LiveEvent::Sync(w))]);
+    for _ in 0..3 {
+        r.frame(0.01);
+    }
+}
+
+#[test]
+fn an_offered_session_of_online_files_only_leaves_the_home_screen_when_they_arrive() {
+    let saved = SavedSession { windows: vec![SavedWindow { tabs: vec![online("f1")], ..SavedWindow::default() }] };
+    let (mut r, script) = online_run(saved, &["f1"]);
+    r.app.session.restore.last = Some(r.app.session.prefs.session.clone());
+    r.app.ui.home = true;
+    r = r.up();
+    r.app.restore_last();
+    r.frame(0.1);
+    assert!(r.app.ui.home && r.app.inspect()["session"]["joining"] == 1, "nothing to show yet");
+    arrive(&mut r, &script, 0);
+    assert!(!r.app.ui.home, "its canvas shows");
+    assert_eq!(r.app.session.docs.len(), 1);
+}
+
+#[test]
+fn an_online_file_that_was_in_front_comes_to_the_front_unless_another_tab_was_picked_meanwhile() {
+    let (dir, _, paths) = open_files("online-front", &["A", "B"]);
+    for picked in [false, true] {
+        let saved = SavedSession {
+            windows: vec![SavedWindow { tabs: vec![tab(&paths[0]), tab(&paths[1]), online("f1")], front: 2, ..SavedWindow::default() }],
+        };
+        let (mut r, script) = online_run(saved, &["f1"]);
+        r.app.run("session.restore", json!({}));
+        r = r.up();
+        assert_eq!(r.windows()[0]["active"], "A");
+        if picked {
+            r.app.session.active = 1;
+            r.frame(0.01);
+        }
+        arrive(&mut r, &script, 0);
+        let active = r.app.session.ds().unwrap();
+        assert_eq!(active.path.is_none(), !picked, "picked another tab: {picked}");
+        assert_eq!(r.app.session.docs.len(), 3);
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
