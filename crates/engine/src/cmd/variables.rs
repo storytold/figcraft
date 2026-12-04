@@ -306,10 +306,18 @@ fn sort_variables(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn sort_collections(s: &mut Session, p: &Value) -> Result<Value> {
     let descending = boolean(p, "descending").unwrap_or(false);
-    s.doc_mut()?.variables.collections.sort_by(|a, b| {
+    let doc = s.doc_mut()?;
+    // This file's own collections only: copies of library collections keep their places.
+    let slots: Vec<usize> =
+        (0..doc.variables.collections.len()).filter(|&i| !crate::library::is_remote_collection(doc, &doc.variables.collections[i].id)).collect();
+    let mut own: Vec<Collection> = slots.iter().map(|&i| doc.variables.collections[i].clone()).collect();
+    own.sort_by(|a, b| {
         let o = natural_cmp(&a.name, &b.name);
         if descending { o.reverse() } else { o }
     });
+    for (i, c) in slots.into_iter().zip(own) {
+        doc.variables.collections[i] = c;
+    }
     ok()
 }
 

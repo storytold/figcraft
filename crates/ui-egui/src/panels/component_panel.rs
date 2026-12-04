@@ -242,11 +242,28 @@ fn current_variant_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, variant: &N
     let pairs = variant_props(&variant.name);
     let options = variant_options(doc, set);
     let order: Vec<String> = options.iter().map(|(k, _)| k.clone()).collect();
-    for (k, vals) in &options {
+    // A variant just added beside another types its first value in a field (Enter or a click
+    // elsewhere renames it, Escape keeps the name it was given).
+    let editing = app.ui.variant_value_edit.filter(|(id, _)| *id == variant.id).map(|(_, focused)| focused);
+    for (i, (k, vals)) in options.iter().enumerate() {
         let cur = pairs.get(k).cloned().unwrap_or_default();
         row(ui, 32.0, |ui| {
             prop_label(ui, k, Icon::ComponentSet);
             let w = ui.available_width().max(60.0);
+            if i == 0
+                && let Some(focused) = editing
+            {
+                let (rect, _) = ui.allocate_exact_size(vec2(w, widgets::FIELD_H), Sense::hover());
+                let id = Id::unique(("variant_value_edit", variant.id));
+                let (done, open) = widgets::rename_field(ui, id, &cur, rect, crate::theme::regular(11.0), !focused);
+                app.ui.variant_value_edit = open.then_some((variant.id, true));
+                if let Some(value) = done.as_deref().map(str::trim).filter(|v| !v.contains([',', '=']) && *v != cur) {
+                    let mut pairs = pairs.clone();
+                    pairs.insert(k.clone(), value.to_string());
+                    app.run("node.set", json!({"ids": [variant.id], "props": {"name": variant_name(&pairs, &order)}}));
+                }
+                return;
+            }
             let resp = widgets::dropdown(ui, &cur, w, None).on_hover_text(tr("This variant's value"));
             menu_popup(&resp).show(|ui| {
                 for v in vals {
