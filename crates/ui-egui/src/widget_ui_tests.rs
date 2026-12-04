@@ -385,3 +385,43 @@ fn a_panels_slider_tells_its_plugin_now_and_then_while_it_is_dragged() {
     click(&mut u, go.center());
     assert_eq!(layers(&u), before, "a disabled button calls nobody");
 }
+
+/// Pictures that compress to a few kilobytes can't expand past the panel's pixel budget: the
+/// pictures past it show as can't be shown, a hidden or replaced one frees its share, and one
+/// refused for want of room is shown once there is room again.
+#[test]
+fn a_panels_pictures_share_one_pixel_budget() {
+    use crate::plugins_ui::{MAX_PANEL_PIXELS, Pictures, controls, decode};
+    let mut png = Vec::new();
+    image::RgbaImage::new(2048, 2048).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    assert!(png.len() < 128 * 1024, "a big blank picture is small on the wire: {}", png.len());
+    let big = base64::engine::general_purpose::STANDARD.encode(&png);
+    assert!(decode(&big, 2048 * 2048).is_some() && decode(&big, 2048 * 2048 - 1).is_none());
+    let panel = |pictures: usize| -> Vec<figcraft_engine::plugins::Param> {
+        (0..pictures).map(|_| serde_json::from_value(json!({"type": "image", "data": big, "height": 20})).unwrap()).collect()
+    };
+    let ctx = egui::Context::default();
+    let t = crate::theme::Tokens::dark();
+    let draw = |params: &[figcraft_engine::plugins::Param]| -> Vec<bool> {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            controls(ui, "org.test.big", params, &serde_json::Map::new(), &t);
+        });
+        out.textures_delta.clear();
+        let kept: Pictures = ctx.data_mut(|d| d.get_temp(egui::Id::new(("plugin_images", "org.test.big")))).unwrap();
+        let pixels: u64 = kept.iter().filter_map(|s| s.3.as_ref()).map(|t| (t.size()[0] * t.size()[1]) as u64).sum();
+        assert!(pixels <= MAX_PANEL_PIXELS, "{pixels} pixels decoded");
+        kept.iter().map(|s| s.3.is_some()).collect()
+    };
+    // 64 of them, the most a panel holds: only the budget's worth are decoded, frame after frame.
+    assert_eq!(draw(&panel(64)), [vec![true; 2], vec![false; 62]].concat());
+    assert_eq!(draw(&panel(64)).iter().filter(|s| **s).count(), 2);
+    // Two fewer in front: the third and fourth move up and now fit, nothing else is kept.
+    let rest = panel(64)[2..].to_vec();
+    assert_eq!(draw(&rest).len(), 62);
+    assert_eq!(draw(&rest).iter().filter(|s| **s).count(), 2);
+    // A picture refused for room is decoded once room frees up in front of it.
+    let mut swapped = panel(3);
+    swapped[0] = serde_json::from_value(json!({"type": "image", "data": "", "height": 20})).unwrap();
+    assert_eq!(draw(&panel(3)), [true, true, false]);
+    assert_eq!(draw(&swapped), [false, true, true]);
+}

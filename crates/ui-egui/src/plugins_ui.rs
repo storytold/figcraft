@@ -63,11 +63,18 @@ const SLIDER_EVERY: f64 = 0.1;
 const SLIDER_FIELD_W: f32 = 52.0;
 /// A panel's picture is decoded only up to this many pixels on a side.
 const MAX_IMAGE_SIDE: u32 = 2048;
+/// All the pictures a panel shows together are decoded up to this many pixels (32 MB as RGBA):
+/// compressed bytes say little about the decoded size. Pictures past it show as can't be shown.
+pub(crate) const MAX_PANEL_PIXELS: u64 = 2 * 2048 * 2048;
+
+/// A panel's decoded pictures, kept between frames: (control's place, hash of its data, pixels
+/// left for it when it was decoded, texture).
+pub(crate) type Pictures = Vec<(usize, u64, u64, Option<egui::TextureHandle>)>;
 /// How far apart plugin panels open, side by side (a panel and a gap).
 const PANEL_STEP: f32 = 372.0;
 
 /// What the user did to a parameter or panel control.
-enum Used {
+pub(crate) enum Used {
     /// Changed a field to a value, or pressed a button (null).
     Set(String, Value),
     /// Asked for the colour picker for a colour field.
@@ -573,8 +580,12 @@ fn caption(p: &Param) -> &str {
 /// the first button filled. Dividers, pictures and progress bars span the panel, and a section's
 /// heading folds the controls after it, up to the next section or divider. Returns what the user
 /// did to which control.
-fn controls(ui: &mut Ui, salt: &str, params: &[Param], values: &Map<String, Value>, t: &Tokens) -> Option<Used> {
+pub(crate) fn controls(ui: &mut Ui, salt: &str, params: &[Param], values: &Map<String, Value>, t: &Tokens) -> Option<Used> {
     let mut changed = None;
+    // Only the pictures shown this frame stay decoded, so hidden or replaced ones free theirs.
+    let pictures_id = Id::new(("plugin_images", salt));
+    let kept: Pictures = ui.data_mut(|d| d.remove_temp(pictures_id)).unwrap_or_default();
+    let mut shown = Pictures::new();
     let mut first_button = true;
     // The label column is as wide as its widest label in every block of fields, so they line up.
     let label_w = |p: &Param| ui.painter().layout_no_wrap(caption(p).to_string(), regular(11.0), t.text_secondary).size().x;
@@ -600,7 +611,7 @@ fn controls(ui: &mut Ui, salt: &str, params: &[Param], values: &Map<String, Valu
                 ui.add_space(2.0);
             }
             _ if !open => {}
-            ParamKind::Image => picture(ui, Id::new(("plugin_image", salt, i)), p, t),
+            ParamKind::Image => picture(ui, i, p, &kept, &mut shown, t),
             ParamKind::Progress => {
                 if !p.label.is_empty() {
                     widgets::label(ui, &p.label, t.text_secondary);
@@ -616,6 +627,7 @@ fn controls(ui: &mut Ui, salt: &str, params: &[Param], values: &Map<String, Valu
         }
         ui.add_space(if open || p.kind == ParamKind::Section { 8.0 } else { 0.0 });
     }
+    ui.data_mut(|d| d.insert_temp(pictures_id, shown));
     changed
 }
 
@@ -680,18 +692,21 @@ fn fields(
 }
 
 /// A panel's picture, fitted in the panel's width at its height and named for screen readers. It
-/// is decoded once, and again only when the plugin shows another.
-fn picture(ui: &mut Ui, id: Id, p: &Param, t: &Tokens) {
+/// is decoded once, and again only when the plugin shows another, within what is left of the
+/// panel's [`MAX_PANEL_PIXELS`] after the pictures above it (`i`: its place in the panel).
+fn picture(ui: &mut Ui, i: usize, p: &Param, kept: &Pictures, shown: &mut Pictures, t: &Tokens) {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     p.data.hash(&mut hasher);
     let key = hasher.finish();
-    let kept = ui.data(|d| d.get_temp::<(u64, Option<egui::TextureHandle>)>(id)).filter(|(k, _)| *k == key);
-    let (_, texture) = kept.unwrap_or_else(|| {
-        let fresh = (key, decode(&p.data).map(|img| ui.ctx().load_texture("plugin-image", img, egui::TextureOptions::LINEAR)));
-        ui.data_mut(|d| d.insert_temp(id, fresh.clone()));
-        fresh
-    });
+    let pixels = |tex: &egui::TextureHandle| tex.size().iter().map(|&n| n as u64).product::<u64>();
+    let left = MAX_PANEL_PIXELS.saturating_sub(shown.iter().filter_map(|s| s.3.as_ref()).map(pixels).sum());
+    // One that couldn't be shown is tried again only when more is left for it.
+    let texture = match kept.iter().find(|s| s.0 == i && s.1 == key && (s.3.is_some() || s.2 >= left)) {
+        Some((.., tex)) => tex.clone().filter(|tex| pixels(tex) <= left),
+        None => decode(&p.data, left).map(|img| ui.ctx().load_texture("plugin-image", img, egui::TextureOptions::LINEAR)),
+    };
+    shown.push((i, key, left, texture.clone()));
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), p.height.unwrap_or(120.0) as f32), egui::Sense::hover());
     crate::a11y::image(&resp, p.title());
     let Some(texture) = texture else {
@@ -718,13 +733,13 @@ fn picture(ui: &mut Ui, id: Id, p: &Param, t: &Tokens) {
 }
 
 /// A picture's pixels from its file's bytes as base64 (PNG, JPEG, BMP…), if it is one of at most
-/// [`MAX_IMAGE_SIDE`] pixels on a side.
-fn decode(data: &str) -> Option<egui::ColorImage> {
+/// [`MAX_IMAGE_SIDE`] pixels on a side and `budget` pixels in all.
+pub(crate) fn decode(data: &str, budget: u64) -> Option<egui::ColorImage> {
     use base64::Engine as _;
     let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim()).ok()?;
     let reader = || image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format().ok();
     let (w, h) = reader()?.into_dimensions().ok()?;
-    if w == 0 || h == 0 || w > MAX_IMAGE_SIDE || h > MAX_IMAGE_SIDE {
+    if w == 0 || h == 0 || w > MAX_IMAGE_SIDE || h > MAX_IMAGE_SIDE || u64::from(w) * u64::from(h) > budget {
         return None;
     }
     let rgba = reader()?.decode().ok()?.to_rgba8();

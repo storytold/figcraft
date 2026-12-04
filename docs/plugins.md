@@ -297,7 +297,7 @@ is at most 1,000 characters (`maxLength` lowers it), a vector's path data 8 KB w
 coordinate within ±4,000 and 64 vectors in a widget, a gradient has 2–8 stops, a tooltip is at
 most 200 characters, a property menu has at most 16 items with 32 options each and links of at
 most 2,048 characters, a timer runs 100 ms to an hour with one pending per widget, and a panel is
-at most 1 MB with its pictures 512 KB together (a picture is shown up to 2,048 pixels on a side).
+at most 1 MB with its pictures 512 KB together (a picture is shown up to 2,048 pixels on a side, and a panel's pictures together up to 8.4 million pixels: past that, the next ones show a placeholder).
 Every one of those callbacks (typed text, a menu item, a timer) is metered and capped like a click.
 
 ## ABI (version 4)
