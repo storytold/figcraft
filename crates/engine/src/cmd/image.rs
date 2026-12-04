@@ -1,7 +1,7 @@
 //! Image paints: adjustment presets, built in and saved in the file, and Crop image.
 
 use figcraft_color::{ImageFilters, ImageScaleMode, Paint, PaintKind};
-use figcraft_doc::{Document, ImagePreset, Node};
+use figcraft_doc::{Document, ImagePreset, Node, NodeId};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, ok};
@@ -25,6 +25,20 @@ pub fn specs() -> Vec<CommandSpec> {
             "{ids?, target? (fill|stroke, default fill), index? (default each layer's top image paint), data (base64) | path}  puts the image in the paint, keeping its fill mode, crop, position and adjustments; a paint at `index` that isn't an image becomes one, filling the layer; returns {image, width, height, changed}",
             true,
             replace
+        ),
+        spec!(
+            "image.editInPhotoCraft",
+            "Edit in PhotoCraft",
+            "{ids? (one layer), index? (an image fill; default its top one), path? (where to write the image; default a folder among the system's temporary files)} → {path, image, format}: writes the fill's image as its original file and links the file to the fill, so each save of it updates the fill (`image.syncEdits`, which the desktop app runs when it notices the save). The desktop app opens the file in PhotoCraft; figcraft-cli and MCP only write and link it",
+            false,
+            edit_in_photocraft
+        ),
+        spec!(
+            "image.syncEdits",
+            "Update edited images",
+            "{} → {updated: [{id, path}], errors, busy?}: puts each file linked by `image.editInPhotoCraft` that was saved since into its fill, in one undo step, keeping the fill's mode, crop and adjustments. A file that was moved or deleted is unlinked (an error says so); one that can't be read yet is read again at its next save. `busy`: a gesture, a text edit or an earlier version is on the canvas, so nothing was read",
+            true,
+            sync_edits
         ),
         spec!(
             "image.savePreset",
@@ -188,15 +202,25 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
     let bytes = super::create::image_bytes(cmd, p)?;
     let doc = s.doc_mut()?;
     let (image, width, height) = crate::cmd::create::add_readable_image(doc, bytes).map_err(|e| bad(cmd, e))?;
+    let changed = put_image(doc, &ids, stroke, index, &image)?;
+    if changed == 0 {
+        return Err(bad(cmd, if index.is_some() { "no paint at that index" } else { "the layers have no image paints" }));
+    }
+    Ok(json!({"image": image, "width": width, "height": height, "changed": changed}))
+}
+
+/// Puts `image` in each layer's paint at `index` (default its top image paint), keeping the
+/// paint's fill mode, crop, position and adjustments; returns how many paints changed.
+fn put_image(doc: &mut Document, ids: &[NodeId], stroke: bool, index: Option<usize>, image: &str) -> Result<usize> {
     let mut changed = 0;
-    for id in ids {
+    for &id in ids {
         let n = doc.get_mut(id)?;
         let list = if stroke { &mut n.strokes } else { &mut n.fills };
         let at = index.or_else(|| list.iter().rposition(|x| matches!(x.kind, PaintKind::Image(_))));
         let Some(paint) = at.and_then(|i| list.get_mut(i)) else { continue };
         match &mut paint.kind {
-            PaintKind::Image(img) => img.image.clone_from(&image),
-            kind => *kind = Paint::image(image.clone(), ImageScaleMode::Fill).kind,
+            PaintKind::Image(img) => img.image = image.to_string(),
+            kind => *kind = Paint::image(image.to_string(), ImageScaleMode::Fill).kind,
         }
         // Like any paint edit, the layer leaves its paint style.
         if stroke {
@@ -206,10 +230,104 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         }
         changed += 1;
     }
-    if changed == 0 {
-        return Err(bad(cmd, if index.is_some() { "no paint at that index" } else { "the layers have no image paints" }));
+    Ok(changed)
+}
+
+/// An image fill whose file is being edited in another app (`image.editInPhotoCraft`; not saved):
+/// each save of `path` goes into fill `index` of layer `id`.
+#[derive(Clone, Debug)]
+pub struct ImageEdit {
+    id: NodeId,
+    index: usize,
+    path: String,
+    /// The file as last put in the fill (or written); `None` once it can't be read.
+    stamp: Option<crate::file_access::Stamp>,
+}
+
+fn edit_in_photocraft(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "image.editInPhotoCraft";
+    let [id] = req_targets(cmd, s, p)?[..] else { return Err(bad(cmd, "select one layer with an image fill")) };
+    let doc = s.doc()?;
+    let fills = &doc.get(id)?.fills;
+    let index = match get(p, "index") {
+        None | Some(Value::Null) => fills.iter().rposition(|x| matches!(x.kind, PaintKind::Image(_))),
+        Some(_) => Some(req_index(cmd, p, "index")?),
+    };
+    let Some((index, PaintKind::Image(paint))) = index.and_then(|i| Some((i, &fills.get(i)?.kind))) else {
+        return Err(bad(cmd, "the layer has no image fill there"));
+    };
+    let file = crate::asset_handoff::image_file(doc, &paint.image).map_err(|why| bad(cmd, why))?;
+    let path = match string(p, "path") {
+        Some(path) => path,
+        None => {
+            let dir = std::env::temp_dir().join("FigCraft image edits");
+            crate::file_access::create_dir_all(&dir)?;
+            // One file per layer and image, so two layers edited at once never share a file.
+            dir.join(format!("{}-{}.{}", crate::asset_handoff::file_stem(&file.hash), id.0, file.ext)).to_string_lossy().into_owned()
+        }
+    };
+    crate::file_access::write(&path, &file.bytes)?;
+    let (image, format) = (paint.image.clone(), file.ext);
+    let stamp = crate::file_access::stamp(&path).ok();
+    let edits = &mut s.ds_mut()?.image_edits;
+    edits.retain(|e| e.id != id || e.index != index);
+    edits.push(ImageEdit { id, index, path: path.clone(), stamp });
+    s.request_ui("open.photocraft", json!({"path": path}));
+    Ok(json!({"path": path, "image": image, "format": format}))
+}
+
+/// The files the active document's image fills are being edited in (`image.editInPhotoCraft`).
+pub fn edit_paths(s: &Session) -> Vec<String> {
+    s.ds().map(|d| d.image_edits.iter().map(|e| e.path.clone()).collect()).unwrap_or_default()
+}
+
+/// Whether a file of [`edit_paths`] was saved, moved or deleted since it was last put in its fill.
+pub fn edits_saved(s: &Session) -> bool {
+    s.ds().is_ok_and(|d| d.image_edits.iter().any(|e| crate::file_access::stamp(&e.path).ok() != e.stamp))
+}
+
+fn sync_edits(s: &mut Session, _: &Value) -> Result<Value> {
+    let ds = s.ds_mut()?;
+    // A gesture, text edit or shown version owns the canvas now; a call after it ends picks the save up.
+    if ds.interaction.is_some() || ds.text_edit.is_some() || ds.preview.is_some() {
+        return Ok(json!({"updated": [], "errors": [], "busy": true}));
     }
-    Ok(json!({"image": image, "width": width, "height": height, "changed": changed}))
+    let mut edits = std::mem::take(&mut ds.image_edits);
+    let before = ds.doc.clone();
+    let (mut updated, mut errors) = (Vec::new(), Vec::new());
+    edits.retain_mut(|edit| {
+        // A deleted layer has nothing to update.
+        if ds.doc.node(edit.id).is_none() {
+            return false;
+        }
+        let stamp = crate::file_access::stamp(&edit.path).ok();
+        if stamp == edit.stamp {
+            return true;
+        }
+        if stamp.is_none() {
+            errors.push(format!("{} was moved or deleted: saving it no longer updates the layer", edit.path));
+            return false;
+        }
+        // A half-written save fails here and is read again once the editor finishes it (a new stamp).
+        edit.stamp = stamp;
+        let doc = ds.doc_mut();
+        let put = super::create::read_path(&edit.path)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| super::create::add_readable_image(doc, bytes))
+            .and_then(|(image, ..)| put_image(doc, &[edit.id], false, Some(edit.index), &image).map_err(|e| e.to_string()));
+        match put {
+            Ok(n) if n > 0 => updated.push(json!({"id": edit.id, "path": edit.path})),
+            Ok(_) => errors.push(format!("{}: the layer no longer has that fill", edit.path)),
+            Err(e) => errors.push(format!("{}: {e}", edit.path)),
+        }
+        true
+    });
+    ds.image_edits = edits;
+    // Saves that all failed leave no undo step: the document goes back to the one it was.
+    if updated.is_empty() {
+        ds.doc = before;
+    }
+    Ok(json!({"updated": updated, "errors": errors}))
 }
 
 /// The key of the image `image.data` reads for `p`, without loading it (so a caller with a reply

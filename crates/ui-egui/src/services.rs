@@ -83,6 +83,11 @@ pub trait Services {
     /// Show the file at `path` in the platform's file manager (Finder, Explorer), selected where the
     /// platform can.
     fn reveal_path(&mut self, _path: &std::path::Path) {}
+    /// Open the image file at `path` in PhotoCraft; false when PhotoCraft can't be started (not
+    /// installed, or a platform that starts no other apps).
+    fn open_in_photocraft(&mut self, _path: &std::path::Path) -> bool {
+        false
+    }
     /// The system asks for reduced motion (its accessibility setting).
     fn reduce_motion(&self) -> bool {
         false

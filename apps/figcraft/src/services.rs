@@ -294,6 +294,46 @@ fn watch_system_dark(dark: &AtomicU8, wake: &dyn Fn()) {
     }
 }
 
+/// The command that opens `file` in PhotoCraft: the program `CRAFT_PHOTOCRAFT_BIN` names (the
+/// suite's override), else the one its installer registered (Windows), its app bundle (macOS) or
+/// `photocraft` on the `PATH`. `None` when it isn't installed.
+fn photocraft_command(file: &Path) -> Option<std::process::Command> {
+    let program = match std::env::var_os("CRAFT_PHOTOCRAFT_BIN") {
+        Some(bin) => PathBuf::from(bin),
+        #[cfg(windows)]
+        None => {
+            use winsafe::{HKEY, RegistryValue, co};
+            let key = r"Applications\photocraft.exe\shell\open\command";
+            let RegistryValue::Sz(open) = HKEY::CLASSES_ROOT.RegGetValue(Some(key), None, co::RRF::RT_REG_SZ).ok()? else { return None };
+            PathBuf::from(registered_program(&open)?)
+        }
+        #[cfg(target_os = "macos")]
+        None => {
+            let home = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Applications"));
+            let app = [Some(PathBuf::from("/Applications")), home].into_iter().flatten().map(|d| d.join("PhotoCraft.app")).find(|a| a.is_dir())?;
+            let mut c = std::process::Command::new("open");
+            c.arg("-a").arg(app).arg(file);
+            return Some(c);
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        None => PathBuf::from("photocraft"),
+    };
+    let mut c = std::process::Command::new(program);
+    c.arg(file);
+    Some(c)
+}
+
+/// The program of a registered open command (`"C:\…\photocraft.exe" "%1"`).
+#[cfg(any(test, windows))]
+fn registered_program(command: &str) -> Option<&str> {
+    let command = command.trim_start();
+    let program = match command.strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next()?,
+        None => command.split_whitespace().next()?,
+    };
+    (!program.is_empty()).then_some(program)
+}
+
 /// Show `path` in the file manager, off this thread: the desktop may be slow to answer and the
 /// file manager keeps running.
 fn reveal(path: &Path) -> std::io::Result<()> {
@@ -609,6 +649,17 @@ impl Services for Desktop {
     fn open_url(&mut self, url: &str) {
         let _ = webbrowser::open(url);
     }
+    fn open_in_photocraft(&mut self, path: &Path) -> bool {
+        let Some(mut command) = photocraft_command(path) else { return false };
+        match command.spawn() {
+            // Waited for off this thread so it leaves no zombie; PhotoCraft keeps running.
+            Ok(mut child) => std::thread::Builder::new().name("figcraft-photocraft".into()).spawn(move || child.wait()).is_ok(),
+            Err(e) => {
+                log::info!("edit in PhotoCraft: can't start it: {e}");
+                false
+            }
+        }
+    }
     fn reveal_path(&mut self, path: &Path) {
         if let Err(e) = reveal(path) {
             log::warn!("show in folder: {}: {e}", path.display());
@@ -664,7 +715,19 @@ mod reveal_tests {
     use std::cell::Cell;
     use std::io::Read;
 
-    use super::shown_by_portal;
+    use super::{registered_program, shown_by_portal};
+
+    /// Edit in PhotoCraft starts the program its installer registered to open files.
+    #[test]
+    fn the_registered_open_command_names_its_program() {
+        assert_eq!(
+            registered_program(r#""C:\Program Files\ArtCraft\PhotoCraft\photocraft.exe" "%1""#),
+            Some(r"C:\Program Files\ArtCraft\PhotoCraft\photocraft.exe")
+        );
+        assert_eq!(registered_program(r"C:\Tools\photocraft.exe %1"), Some(r"C:\Tools\photocraft.exe"));
+        assert_eq!(registered_program(r#""" "%1""#), None);
+        assert_eq!(registered_program("  "), None);
+    }
 
     fn folder(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("figcraft-reveal-{name}-{}", std::process::id()));

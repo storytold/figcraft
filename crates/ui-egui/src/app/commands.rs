@@ -282,6 +282,18 @@ impl FigApp {
                         self.services.open_url(url);
                     }
                 }
+                // Edit in PhotoCraft wrote the image to `path`; without PhotoCraft the file is shown
+                // in its folder, since a save from any editor updates the layer.
+                "open.photocraft" => {
+                    if let Some(path) = r.data["path"].as_str().map(std::path::Path::new)
+                        && !self.services.open_in_photocraft(path)
+                    {
+                        self.services.reveal_path(path);
+                        self.toast(crate::i18n::tr(
+                            "PhotoCraft wasn't found, so the image is shown in its folder: save it from any image editor to update the layer.",
+                        ));
+                    }
+                }
                 "layers.collapseAll" => layers::collapse_all(self),
                 "contextMenu" => self.ui.key_menu = true,
                 "selectArea" => self.start_key_box(),

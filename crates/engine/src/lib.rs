@@ -451,6 +451,8 @@ mod image_crop_tests;
 #[cfg(test)]
 mod image_data_tests;
 #[cfg(test)]
+mod image_edit_tests;
+#[cfg(test)]
 mod image_hit_tests;
 #[cfg(test)]
 mod image_readable_tests;

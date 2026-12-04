@@ -1,0 +1,133 @@
+//! Edit in PhotoCraft: the fill's image goes out as its own file, and each save of that file comes
+//! back into the same fill, as an undo step, keeping what the layer does to it.
+
+use std::path::PathBuf;
+
+use base64::Engine as _;
+use figcraft_color::PaintKind;
+use serde_json::{Value, json};
+
+use crate::Session;
+use crate::cmd::image::{edit_paths, edits_saved};
+use crate::params::id_of;
+
+fn folder(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("figcraft-image-edit-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A PNG that `seed` varies.
+fn png(seed: u8) -> Vec<u8> {
+    let img = image::RgbaImage::from_fn(16, 8, |x, y| image::Rgba([x as u8 * 16, y as u8 * 32, seed, 200]));
+    let mut out = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+    out
+}
+
+/// A session with one placed image layer.
+fn placed() -> (Session, figcraft_doc::NodeId) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(png(1));
+    let id = id_of(&s.execute("image.place", &json!({"data": data})).unwrap()["id"]).unwrap();
+    (s, id)
+}
+
+/// The image the layer's top fill shows.
+fn shown(s: &Session, id: figcraft_doc::NodeId) -> String {
+    match &s.doc().unwrap().node(id).unwrap().fills.last().unwrap().kind {
+        PaintKind::Image(img) => img.image.clone(),
+        _ => panic!("not an image fill"),
+    }
+}
+
+/// Save `bytes` over `path` the way editors do: a new file renamed into place.
+fn save(path: &str, bytes: &[u8]) {
+    crate::file_access::write(path, bytes).unwrap();
+}
+
+fn sync(s: &mut Session) -> Value {
+    s.execute("image.syncEdits", &json!({})).unwrap()
+}
+
+#[test]
+fn each_save_of_the_edited_file_updates_the_same_fill_as_one_undo_step() {
+    let dir = folder("saves");
+    let (mut s, id) = placed();
+    s.execute("image.adjust", &json!({"ids": [id], "preset": "vivid"})).unwrap();
+    let filters = s.doc().unwrap().node(id).unwrap().fills.last().unwrap().clone();
+    let layer = s.doc().unwrap().node(id).unwrap();
+    let (layers, size) = (s.doc().unwrap().nodes().count(), (layer.width, layer.height));
+    let original = shown(&s, id);
+
+    let path = dir.join("edit.png").to_string_lossy().into_owned();
+    let r = s.execute("image.editInPhotoCraft", &json!({"ids": [id], "path": path})).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), png(1), "the file is the image's own bytes");
+    assert_eq!(r["format"], "png");
+    assert!(s.ui_requests.iter().any(|r| r.kind == "open.photocraft" && r.data["path"] == path.as_str()), "the app is asked to open it");
+    assert_eq!(edit_paths(&s), std::slice::from_ref(&path));
+    assert!(!edits_saved(&s));
+
+    let doc = s.ds().unwrap().doc.clone();
+    assert!(sync(&mut s)["updated"].as_array().unwrap().is_empty());
+    assert!(std::sync::Arc::ptr_eq(&doc, &s.ds().unwrap().doc), "an unsaved file changes nothing");
+
+    for seed in [2, 3] {
+        save(&path, &png(seed));
+        assert!(edits_saved(&s));
+        let r = sync(&mut s);
+        assert_eq!(r["updated"].as_array().unwrap().len(), 1, "{r}");
+        assert_ne!(shown(&s, id), original);
+        assert!(!edits_saved(&s));
+    }
+    let doc = s.doc().unwrap();
+    let fill = doc.node(id).unwrap().fills.last().unwrap();
+    let (PaintKind::Image(now), PaintKind::Image(before)) = (&fill.kind, &filters.kind) else { panic!() };
+    assert_eq!((now.filters, now.scale_mode), (before.filters, before.scale_mode), "the fill keeps its adjustments and mode");
+    assert_eq!(doc.nodes().count(), layers, "saves add no layers");
+    assert_eq!((doc.node(id).unwrap().width, doc.node(id).unwrap().height), size, "nor resize the layer");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(shown(&s, id), original, "each save was its own undo step");
+    assert!(!edits_saved(&s), "undo doesn't bring the file back in");
+    assert!(s.last_command.as_ref().is_none_or(|(id, _)| id != "image.syncEdits"), "Repeat doesn't repeat a save");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_damaged_save_waits_for_the_next_and_a_removed_file_is_unlinked() {
+    let dir = folder("damaged");
+    let (mut s, id) = placed();
+    let path = dir.join("edit.png").to_string_lossy().into_owned();
+    s.execute("image.editInPhotoCraft", &json!({"ids": [id], "path": path})).unwrap();
+    let original = shown(&s, id);
+
+    save(&path, &png(2)[..20]);
+    let undo = s.ds().unwrap().history.undo.len();
+    let r = sync(&mut s);
+    assert_eq!(s.ds().unwrap().history.undo.len(), undo, "and adds no empty undo step");
+    assert_eq!(r["errors"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(shown(&s, id), original, "a half-written file leaves the fill alone");
+    assert!(!edits_saved(&s), "and isn't read again until the next save");
+    save(&path, &png(2));
+    assert_eq!(sync(&mut s)["updated"].as_array().unwrap().len(), 1);
+
+    std::fs::remove_file(&path).unwrap();
+    let r = sync(&mut s);
+    assert!(r["errors"][0].as_str().unwrap().contains("moved or deleted"), "{r}");
+    assert!(edit_paths(&s).is_empty(), "the link goes");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn only_one_layer_with_an_image_fill_can_be_edited() {
+    let (mut s, id) = placed();
+    let rect = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"]).unwrap();
+    assert!(s.execute("image.editInPhotoCraft", &json!({"ids": [rect]})).is_err(), "no image fill");
+    assert!(s.execute("image.editInPhotoCraft", &json!({"ids": [id, rect]})).is_err(), "two layers");
+    assert!(s.execute("image.editInPhotoCraft", &json!({"ids": [id], "index": 5})).is_err(), "no fill there");
+    assert!(edit_paths(&s).is_empty());
+}
