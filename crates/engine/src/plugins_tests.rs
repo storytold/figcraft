@@ -658,129 +658,67 @@ fn create_reload_and_logs_commands_work_for_all_templates() {
     let reload_err = s.execute("plugin.reload", &json!({"id": "org.example.plugin-3d-special-widget"})).unwrap_err().to_string();
     assert!(reload_err.contains("changed"), "{reload_err}");
 
-    // For a workspace member under `plugins/examples/tidy-names`, `cargo_target_dir` resolves the
-    // workspace target directory via `cargo metadata` rather than `<member>/target`.
-    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
-    let tidy_dir = repo_root.join("plugins").join("examples").join("tidy-names");
-    let cargo = crate::plugins::cargo_binary();
-    let resolved_target = crate::plugins::cargo_target_dir(&cargo, &tidy_dir);
-
-    if !cargo_has_target_dir_override(&tidy_dir) {
-        assert_eq!(resolved_target, repo_root.join("plugins").join("target"));
-    }
-
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// Cargo's messages for a build that rebuilt the plugin's library and skipped its binary (its
+/// `required-features` are off): the binary's module from an earlier build is still on disk, maybe
+/// newer, but only what this build reports is taken. Other packages' artifacts don't count.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn cargo_target_dir_resolves_relative_root() {
-    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
-    let tidy_dir = repo_root.join("plugins").join("examples").join("tidy-names");
-    let cargo = crate::plugins::cargo_binary();
-    let rel_tidy = std::path::PathBuf::from("../../plugins/examples/tidy-names");
-    if rel_tidy.is_dir() {
-        let resolved = crate::plugins::cargo_target_dir(&cargo, &rel_tidy);
-        if !cargo_has_target_dir_override(&tidy_dir) {
-            assert_eq!(resolved, repo_root.join("plugins").join("target"));
-        }
-    }
-}
-
-fn cargo_has_target_dir_override(tidy_dir: &std::path::Path) -> bool {
-    if std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()).is_some() {
-        return true;
-    }
-    if std::env::var_os("CARGO_BUILD_TARGET_DIR").filter(|v| !v.is_empty()).is_some() {
-        return true;
-    }
-    let check_config = |path: &std::path::Path| -> bool {
-        let Ok(text) = std::fs::read_to_string(path) else { return false };
-        let mut in_build = false;
-        for raw in text.lines() {
-            let line = raw.trim();
-            if line.starts_with('#') || line.is_empty() {
-                continue;
-            }
-            if line.starts_with('[') && line.ends_with(']') {
-                in_build = line == "[build]";
-                continue;
-            }
-            if in_build && (line.starts_with("target-dir") || line.starts_with("target_dir")) {
-                return true;
-            }
-            if line.starts_with("build.target-dir") || line.starts_with("build.target_dir") {
-                return true;
-            }
-        }
-        false
-    };
-    let mut dir = Some(tidy_dir);
-    while let Some(d) = dir {
-        if check_config(&d.join(".cargo").join("config.toml")) || check_config(&d.join(".cargo").join("config")) {
-            return true;
-        }
-        dir = d.parent();
-    }
-    let home = std::env::var_os("CARGO_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(|h| std::path::PathBuf::from(h).join(".cargo")));
-    if let Some(cargo_home) = home
-        && (check_config(&cargo_home.join("config.toml")) || check_config(&cargo_home.join("config")))
-    {
-        return true;
-    }
-    false
-}
-
-#[test]
-fn test_artifact_selection_tied_to_package_and_excludes_cached_artifacts() {
-    let base = std::env::temp_dir().join(format!("figcraft-plugin-artifact-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&base).unwrap();
-
-    let plugin_dir = base.join("my-plugin");
-    std::fs::create_dir_all(plugin_dir.join("src")).unwrap();
-
-    // Package has target name "my_custom_target" different from package name "my-plugin"
+fn the_built_module_is_the_one_this_build_reports() {
+    let dir = std::env::temp_dir().join(format!("figcraft-plugin-built-wasm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("dep")).unwrap();
+    let toml = dir.join("Cargo.toml");
     std::fs::write(
-        plugin_dir.join("Cargo.toml"),
-        r#"[package]
-name = "my-plugin"
-version = "0.1.0"
-edition = "2024"
-
-[lib]
-name = "my_custom_target"
-crate-type = ["cdylib"]
-"#,
+        &toml,
+        "[package]
+name = \"my-tool\"
+",
     )
     .unwrap();
-    std::fs::write(plugin_dir.join("src").join("lib.rs"), "").unwrap();
-
-    let cargo = crate::plugins::cargo_binary();
-    let names = crate::plugins::cargo_package_target_wasm_names(&cargo, &plugin_dir);
-    assert_eq!(names, vec!["my_custom_target.wasm"]);
-
-    // Ensure foreign artifact names are NOT in target names
-    assert!(!names.contains(&"other_cached.wasm".to_string()));
-
-    let _ = std::fs::remove_dir_all(&base);
-}
-
-/// A package that was a library and is now a binary: the library's old artifact, named after the
-/// package, is still in the target folder, and the build takes the binary its targets name.
-#[test]
-fn a_stale_library_artifact_is_not_taken_for_the_built_binary() {
-    let dir = std::env::temp_dir().join(format!("figcraft-plugin-stale-artifact-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("my-tool.wasm"), b"new binary").unwrap();
-    // Written last, so a choice by file time alone would take it.
-    std::fs::write(dir.join("my_tool.wasm"), b"old library").unwrap();
-    let targets = vec![json!({"name": "my-tool", "kind": ["bin"]})];
-    let names = crate::plugins::target_wasm_names(&targets);
-    assert_eq!(crate::plugins::newest_artifact(&dir, &names), Some(dir.join("my-tool.wasm")));
-    assert_eq!(crate::plugins::newest_artifact(&dir, &[]), None);
+    std::fs::write(
+        dir.join("dep").join("Cargo.toml"),
+        "[package]
+name = \"dep\"
+",
+    )
+    .unwrap();
+    let out = dir.join("release");
+    let artifact = |manifest: &std::path::Path, files: &[std::path::PathBuf]| {
+        json!({"reason": "compiler-artifact", "manifest_path": manifest, "filenames": files, "fresh": true}).to_string()
+    };
+    let lib = out.join("my_tool.wasm");
+    let stale_bin = out.join("my-tool.wasm");
+    let messages = [
+        artifact(&dir.join("dep").join("Cargo.toml"), &[out.join("dep.wasm")]),
+        artifact(&toml, &[out.join("libmy_tool.rlib"), lib.clone()]),
+        json!({"reason": "build-finished", "success": true}).to_string(),
+        "not json".to_string(),
+    ]
+    .join(
+        "
+",
+    );
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(&lib, b"built now").unwrap();
+    std::fs::write(&stale_bin, b"left by an earlier build").unwrap();
+    assert_eq!(crate::plugins::built_wasm(&messages, &toml), Ok(lib.clone()));
+    // Nothing reported for the package: no module, even with files on disk.
+    let err = crate::plugins::built_wasm(&artifact(&dir.join("dep").join("Cargo.toml"), &[out.join("dep.wasm")]), &toml).unwrap_err();
+    assert!(err.contains("no `.wasm` module"), "{err}");
+    // Two modules for the package: which one is the plugin isn't guessed.
+    let err = crate::plugins::built_wasm(
+        &format!(
+            "{messages}
+{}",
+            artifact(&toml, &[stale_bin])
+        ),
+        &toml,
+    )
+    .unwrap_err();
+    assert!(err.contains("several"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -893,19 +831,4 @@ fn wasm_out_destination_symlink_and_folder_confinement() {
     }
 
     let _ = std::fs::remove_dir_all(&base);
-}
-
-/// Cargo names a library's wasm with underscores and a binary's as written (#2019 review).
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn wasm_artifact_names_follow_the_target_kind() {
-    let names = |targets: Value| crate::plugins::target_wasm_names(targets.as_array().unwrap());
-    assert_eq!(names(json!([{"name": "my-tool", "kind": ["cdylib"]}])), vec!["my_tool.wasm"]);
-    assert_eq!(names(json!([{"name": "my-tool", "kind": ["bin"]}])), vec!["my-tool.wasm"]);
-    assert_eq!(
-        names(json!([{"name": "my-tool", "kind": ["lib", "cdylib"]}, {"name": "my-tool", "kind": ["bin"]}])),
-        vec!["my_tool.wasm", "my-tool.wasm"]
-    );
-    // Targets that build no wasm module are not candidates.
-    assert!(names(json!([{"name": "build-script-build", "kind": ["custom-build"]}, {"name": "it", "kind": ["test"]}])).is_empty());
 }
