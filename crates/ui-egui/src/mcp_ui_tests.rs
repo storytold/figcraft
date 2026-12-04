@@ -295,3 +295,18 @@ fn configuring_a_client_reports_a_port_that_is_in_use() {
     assert_eq!(log.lock().unwrap().applied, vec![(true, 7979)]);
     assert!(u.app.ui.last_error.as_deref().is_some_and(|e| e.contains("can't bind 127.0.0.1:7979")), "{:?}", u.app.ui.last_error);
 }
+
+/// `pref.mcp` sent through the control channel (the path the CLI bridge and an attached MCP client
+/// take) moves the running listener and saves the setting, as the window's controls do.
+#[test]
+fn pref_mcp_over_the_control_channel_applies_to_the_running_server() {
+    let log = Arc::new(Mutex::new(McpLog::default()));
+    let mut u = Ui::new(Session::new());
+    u.app.services = Box::new(MockMcpServices(log.clone()));
+    let ctx = egui::Context::default();
+    let params = json!({"command": "pref.mcp", "params": {"enabled": true, "port": 47912}});
+    crate::control::handle(&mut u.app, &ctx, "engine.execute", &params).unwrap();
+    let log = log.lock().unwrap();
+    assert_eq!(log.applied, vec![(true, 47912)]);
+    assert_eq!(log.saved.last().map(|p| (p.mcp_enabled, p.mcp_port)), Some((true, 47912)));
+}
