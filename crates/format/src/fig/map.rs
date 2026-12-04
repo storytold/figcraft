@@ -159,8 +159,7 @@ fn glass_settings(msg: &Kv, json: &mut Value) {
         return;
     }
     each_tree_layer(json, &mut |layer| {
-        let Some(id) = layer.get("id").and_then(Value::as_str) else { return };
-        let Some(src) = by_id.get(id) else { return };
+        let Some(src) = layer.get("id").and_then(Value::as_str).and_then(|id| by_id.get(own_guid(id))) else { return };
         let Some(effects) = layer.get_mut("effects").and_then(Value::as_array_mut) else { return };
         let mut i = 0;
         for effect in effects.iter_mut() {
@@ -212,6 +211,12 @@ fn node_id(n: &Kv) -> Option<String> {
     origin(n.get("guid")?)
 }
 
+/// The guid of the file layer a mapped layer comes from. An expanded copy's id is its path of
+/// guids joined by `;`, the component layer's last, and it carries that layer's settings too.
+fn own_guid(id: &str) -> &str {
+    id.rsplit(';').next().unwrap_or(id)
+}
+
 /// Variant properties a layer binds to string variables (`Mode` → the Color Scheme variable), from
 /// a `RESOLVE_VARIANT` expression on `VARIANT_PROPERTIES`.
 fn variant_props(n: &Kv) -> Vec<(String, String)> {
@@ -259,10 +264,7 @@ fn variant_bindings(msg: &Kv, json: &mut Value) {
         return;
     }
     each_tree_layer(json, &mut |layer| {
-        // An expanded copy's id is its path of guids joined by `;`, the component layer's last.
-        let Some(props) = layer.get("id").and_then(Value::as_str).and_then(|id| by_id.get(id.rsplit(';').next().unwrap_or(id))).cloned() else {
-            return;
-        };
+        let Some(props) = layer.get("id").and_then(Value::as_str).and_then(|id| by_id.get(own_guid(id))).cloned() else { return };
         let Some(object) = layer.as_object_mut() else { return };
         let bound = object.entry("boundVariables").or_insert_with(|| serde_json::json!({}));
         let Some(bound) = bound.as_object_mut() else { return };
@@ -1020,6 +1022,8 @@ mod glass_settings_tests {
                 {"id": "1:2", "name": "Notice", "type": "FRAME", "relativeTransform": [[1, 0, 0], [0, 1, 0]], "size": {"x": 40, "y": 20},
                  "effects": [{"type": "GLASS", "radius": 80}]},
                 {"id": "1:3", "name": "Mode", "type": "FRAME", "relativeTransform": [[1, 0, 0], [0, 1, 0]], "size": {"x": 40, "y": 20},
+                 "effects": [{"type": "GLASS", "radius": 8}]},
+                {"id": "I9:1;1:3", "name": "Mode copy", "type": "FRAME", "relativeTransform": [[1, 0, 0], [0, 1, 0]], "size": {"x": 40, "y": 20},
                  "effects": [{"type": "GLASS", "radius": 8}]}
             ]}
         ]}});
@@ -1039,6 +1043,8 @@ mod glass_settings_tests {
         // 80 is a percent, not an intensity past full.
         assert!(mode.light_intensity < 1.0 && mode.light_intensity > notice.light_intensity);
         assert!(notice.frost > mode.frost);
+        // A placed component's expanded copy draws its glass as the component layer does.
+        assert_eq!(pane("Mode copy"), mode);
     }
 }
 
