@@ -400,7 +400,7 @@ impl Session {
             (VTool::Move, _) if ev.cmd => Cursor::Crosshair,
             // Alt on a point deletes it (see `vector_down`); on a handle (with the Move tool or the
             // pen), drags that handle alone.
-            (VTool::Move | VTool::Pen, Some(VHit::Vertex { .. })) if ev.alt && !ev.shift && ve.anchor.is_none() => Cursor::Pen(PenCursor::Delete),
+            _ if Self::alt_deletes(ve, ev, h).is_some() => Cursor::Pen(PenCursor::Delete),
             (VTool::Move | VTool::Pen, Some(VHit::Handle { .. })) => Cursor::Handle { one: ev.alt },
             (VTool::Move, Some(VHit::Segment { .. })) if ev.alt => Cursor::Pen(PenCursor::Add),
             // On a segment's midpoint the arrow turns into the pen: a press adds a point there.
@@ -539,6 +539,17 @@ impl Session {
         Ok(())
     }
 
+    /// The point a press would delete: Alt on a point, with the Move tool or a pen not drawing a
+    /// path (its neighbours joined, as Shift+Delete does).
+    fn alt_deletes(ve: &VectorEdit, ev: &PointerEvent, h: Option<VHit>) -> Option<usize> {
+        match h {
+            Some(VHit::Vertex { index }) if matches!(ve.tool, VTool::Move | VTool::Pen) && ev.alt && !(ev.cmd || ev.shift) && ve.anchor.is_none() => {
+                Some(index)
+            }
+            _ => None,
+        }
+    }
+
     /// Another edited layer under the press (or, with the paint bucket, whose area it is in).
     fn pressed_layer(doc: &Document, ve: &VectorEdit, ev: &PointerEvent, tol: f64) -> Option<NodeId> {
         match hit_any(doc, ve, ev.p(), tol) {
@@ -574,14 +585,7 @@ impl Session {
         self.tool.overlay.vector_add = None;
         self.tool.overlay.face.clear();
         self.tool.overlay.guides.clear();
-        // Alt on a point, with the Move tool or a pen not drawing a path: delete it, its
-        // neighbours joined, as Shift+Delete does.
-        if matches!(ve.tool, VTool::Move | VTool::Pen)
-            && ev.alt
-            && !(ev.cmd || ev.shift)
-            && ve.anchor.is_none()
-            && let Some(VHit::Vertex { index }) = h
-        {
+        if let Some(index) = Self::alt_deletes(ve, ev, h) {
             self.execute("vector.deleteHeal", &serde_json::json!({"vertices": [index]}))?;
             return Ok(true);
         }
