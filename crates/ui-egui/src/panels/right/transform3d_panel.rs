@@ -194,13 +194,8 @@ fn header(ui: &mut Ui, tokens: Tokens, close: &mut bool) {
     }
 }
 
-/// The cube's fixed viewing angle: the effect's rotation is applied under it, so the box reads as
-/// three-dimensional even when the effect is at rest instead of as a flat square.
-const PREVIEW_VIEW: [f64; 3] = [-25.0, -30.0, 0.0];
 /// Half the cube's edge, in points.
 const CUBE_HALF: f32 = 34.0;
-/// The viewer's distance from the cube in cube units; the slight perspective gives it depth.
-const CUBE_CAMERA: f64 = 6.0;
 
 /// The cube's corners around its centre, in a `±1` box.
 const CUBE_CORNERS: [[f64; 3]; 8] = [
@@ -220,20 +215,22 @@ const CUBE_PLANE: [usize; 4] = [4, 5, 6, 7];
 /// The cube's twelve edges as corner pairs.
 const CUBE_EDGES: [(usize, usize); 12] = [(4, 5), (5, 6), (6, 7), (7, 4), (0, 1), (1, 2), (2, 3), (3, 0), (0, 4), (1, 5), (2, 6), (3, 7)];
 
-/// A cube whose front face is the layer's plane, with the fixed pivot dot at its centre.
+/// A cube whose front face is the layer's plane, with the origin point on that face at the
+/// preview's centre.
 ///
 /// Dragging in the preview adds `dx * 0.5` to Rotation Y and `dy * 0.5` to Rotation X on every
 /// target; Z is left to the Rotation field and the canvas ring. One drag is one undo step.
 fn preview(ui: &mut Ui, app: &mut FigApp, targets: &[(NodeId, Effect)], i: usize, tokens: Tokens, reset: &mut bool) {
     let current = targets.first().and_then(|(_, e)| transform(e));
     let rotation = current.map_or([0.0; 3], |t| t.rotation);
+    let origin = current.map_or([50.0, 50.0], |t| t.origin);
     block(ui, 176.0, 8.0, |ui| {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 160.0), Sense::hover());
         let id = Id::unique(("fx3d_preview", i));
         let resp = ui.interact(rect, id, Sense::drag());
         a11y::image(&resp, tr("Preview"));
         a11y::describe(&resp, tr("Drag to rotate"));
-        paint_cube(ui, rect, rotation, tokens);
+        paint_cube(ui, rect, rotation, origin, tokens);
         if resp.hovered() || resp.dragged() {
             ui.ctx().set_cursor_icon(if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
         }
@@ -288,46 +285,37 @@ fn rotate(app: &mut FigApp, targets: &[(NodeId, Effect)], i: usize, dx: f64, dy:
 
 /// Paint the cube in `rect` as the effect's rotation would turn it.
 ///
-/// Only the layer's plane is filled and outlined; the other faces stay transparent, so their
-/// edges read as a wireframe. Edges behind the plane are drawn first and hidden by its fill, and
-/// the edges in front are drawn over it. The cube turns about the preview's centre and the pivot
-/// dot stays there; the layer's own Origin X/Y only moves the real layer on the canvas.
-fn paint_cube(ui: &Ui, rect: Rect, rotation: [f64; 3], tokens: Tokens) {
+/// The layer's front face is the only filled face; the other faces stay transparent, so their
+/// edges read as a wireframe. The cube is translated so the chosen Origin X/Y point on the layer
+/// face sits at the preview's centre, then rotated about that point. At rest the face is a
+/// straight-on square and the side faces are edge-on.
+fn paint_cube(ui: &Ui, rect: Rect, rotation: [f64; 3], origin: [f64; 2], tokens: Tokens) {
     ui.painter().rect_filled(rect, CornerRadius::same(6), tokens.field);
     ui.painter().rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, tokens.border), StrokeKind::Inside);
     let painter = ui.painter().with_clip_rect(rect);
-    let effect = rotation_matrix(rotation);
-    let view = rotation_matrix(PREVIEW_VIEW);
+    let rotation = rotation_matrix(rotation);
+    let pivot = origin_point(origin);
     let project = |p: [f64; 3]| {
-        let [x, y, z] = rotate_point(view, rotate_point(effect, p));
-        // A slight perspective: nearer corners grow, farther ones shrink.
-        let near = CUBE_CAMERA / (CUBE_CAMERA - z);
-        (rect.center() + vec2((x * near) as f32 * CUBE_HALF, (y * near) as f32 * CUBE_HALF), z)
+        let [x, y, _] = rotate_point(rotation, [p[0] - pivot[0], p[1] - pivot[1], p[2] - pivot[2]]);
+        rect.center() + vec2(x as f32 * CUBE_HALF, y as f32 * CUBE_HALF)
     };
-    let mut points = [Pos2::ZERO; CUBE_CORNERS.len()];
-    let mut depths = [0.0; CUBE_CORNERS.len()];
-    for (i, corner) in CUBE_CORNERS.into_iter().enumerate() {
-        (points[i], depths[i]) = project(corner);
-    }
-    let plane = CUBE_PLANE;
-    let plane_depth = plane.iter().map(|i| depths[*i]).sum::<f64>() / plane.len() as f64;
-    let on_plane = |a: usize, b: usize| plane.contains(&a) && plane.contains(&b);
+    let points = CUBE_CORNERS.map(project);
+    let on_plane = |a: usize, b: usize| CUBE_PLANE.contains(&a) && CUBE_PLANE.contains(&b);
     let edge = Stroke::new(1.0, tokens.border_strong);
     for &(a, b) in &CUBE_EDGES {
-        if !on_plane(a, b) && (depths[a] + depths[b]) / 2.0 < plane_depth {
+        if !on_plane(a, b) {
             painter.line_segment([points[a], points[b]], edge);
         }
     }
-    let face: Vec<Pos2> = plane.iter().map(|i| points[*i]).collect();
+    let face: Vec<Pos2> = CUBE_PLANE.iter().map(|i| points[*i]).collect();
     painter.add(egui::Shape::convex_polygon(face, tokens.selected_row, Stroke::new(1.5, tokens.accent)));
-    for &(a, b) in &CUBE_EDGES {
-        if !on_plane(a, b) && (depths[a] + depths[b]) / 2.0 >= plane_depth {
-            painter.line_segment([points[a], points[b]], edge);
-        }
-    }
-    // The pivot is the preview's fixed centre: the cube turns about it, and Origin X/Y does not
-    // move it in this illustration.
     painter.circle_filled(rect.center(), 3.5, tokens.accent);
+}
+
+/// The Origin X/Y point on the layer's front face, in the cube's `±1` coordinates.
+fn origin_point(origin: [f64; 2]) -> [f64; 3] {
+    let [x, y] = origin.map(|pct| if pct.is_finite() { pct.clamp(0.0, 100.0) } else { 50.0 });
+    [x / 50.0 - 1.0, y / 50.0 - 1.0, 1.0]
 }
 
 /// `m * v` for a row-major 3×3 matrix.

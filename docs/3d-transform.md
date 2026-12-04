@@ -151,11 +151,14 @@ carries Rotation X/Y/Z, Depth, the 3×3 origin grid with Origin X/Y percentages,
 face** switch. Escape closes it.
 
 The cube preview shows the layer as one highlighted face; the other cube faces are transparent with
-edge lines, and the preview follows the current rotation. Its origin dot stays at the centre of the
-preview while the cube pivots around it, so the preview never drifts when Origin X/Y changes.
-Dragging inside it turns the layer: horizontal movement changes Rotation Y, vertical changes
-Rotation X, and Z is left alone. A drag is one undo step, and with several layers selected the same
-delta is added to each layer's own rotation.
+edge lines, and the preview follows the current rotation. The origin dot stays at the centre of the
+preview, and the layer face is positioned so the point at Origin X/Y on that face is the centre:
+`0%/0%` puts the face's top-left at the centre, `50%/50%` its centre, `100%/100%` its bottom-right.
+The cube therefore rotates about the origin point. At `0/0/0` the layer face is straight on as a
+square; side faces only become visible as the layer turns. Dragging inside it turns the layer:
+horizontal movement changes Rotation Y, vertical changes Rotation X, and Z is left alone. A drag is
+one undo step, and with several layers selected the same delta is added to each layer's own
+rotation.
 
 The origin grid's nine dots set the pivot to 0/50/100 percent on each axis; `Top left` is `0%/0%`
 and `Centre` is `50%/50%`. The dots are keyboard reachable and carry translated names and their
@@ -174,9 +177,10 @@ At `0/0/0` that is the blue Z circle with the pink X vertical line and green Y h
 the layer turns, the same rings become the tilted ellipses that show its orientation. There is no
 filled sphere, only the rings. Dragging a ring rotates the layer about that ring's axis by the
 screen angle swept around the origin: X ring → Rotation X, Y ring → Rotation Y, Z ring → Rotation Z.
-The drag is one undo step and consumes the press, so it does not also start a selection drag. The
-gizmo is hidden in Dev Mode, while editing text or vectors, while measuring, while the selection is
-hidden, and while a selection drag is in progress.
+The ring under the pointer, or the ring being dragged, draws thicker with a soft glow so the axis
+that will rotate is clear. The drag is one undo step and consumes the press, so it does not also
+start a selection drag. The gizmo is hidden in Dev Mode, while editing text or vectors, while
+measuring, while the selection is hidden, and while a selection drag is in progress.
 
 The solid hover and selection outline follows the projected shape, including paths such as ellipses
 and vectors. The dashed transform box, the corner handles and the size badge stay on the layer's 2D
@@ -255,11 +259,11 @@ session in the running app. The automated tests are:
 - `crates/ui-egui/src/widgets/origin_grid.rs` and `crates/ui-egui/src/transform3d_panel_tests.rs`:
   the 3×3 preset mapping, click/keyboard selection, the floating panel opening and closing, reset,
   mixed values, per-layer edits, the back-face switch and the cube preview's horizontal/vertical
-  drag, fixed centre and taller layout.
+  drag, origin-on-face placement, identity face and taller layout.
 - `crates/ui-egui/src/canvas/gizmo3d_tests.rs` and `crates/ui-egui/src/canvas/outline_tests.rs`:
-  the three true projected rings and their identity/rotated orientations, dragging each ring (and
-  its one undo step), the projected solid outline versus the 2D transform box, and shaped outlines
-  such as ellipses.
+  the three true projected rings and their identity/rotated orientations, hover/active glow and
+  thickness, dragging each ring (and its one undo step), the projected solid outline versus the 2D
+  transform box, and shaped outlines such as ellipses.
 - The doc marquee tests cover a projected diamond corner outside the 2D box and a back-face-off
   layer.
 

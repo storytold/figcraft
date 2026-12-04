@@ -12,7 +12,7 @@
 //! X ring turns Rotation X, the Y ring Rotation Y and the Z ring Rotation Z. The press begins one
 //! interaction and the release commits it, so a whole drag is one undo step.
 
-use egui::{Pos2, Shape, Stroke};
+use egui::{Color32, Pos2, Shape, Stroke};
 use figcraft_doc::{Document, EffectKind, Node, NodeId, Transform3D};
 use figcraft_engine::tools::ToolId;
 use figcraft_geom::{Point, rotation_matrix};
@@ -26,8 +26,13 @@ use crate::theme::Tokens;
 const RING: f64 = 0.25;
 /// The rings' local radius never draws under this many screen points at the current zoom.
 const RING_MIN_PX: f64 = 12.0;
-/// The gizmo's stroke width, in screen points.
+/// The stroke width of a ring at rest, in screen points.
 const WIDTH: f32 = 1.5;
+/// The stroke width of the ring under the pointer or being dragged, over its glow.
+const ACTIVE_WIDTH: f32 = 3.5;
+/// The soft glow under the active ring: its width, and its share of the ring colour's alpha.
+const GLOW_WIDTH: f32 = 7.5;
+const GLOW_ALPHA: f32 = 0.3;
 /// Points around each ring: smooth at the sizes the gizmo draws.
 const RING_POINTS: usize = 96;
 /// How near a ring, in screen points, a press grabs it.
@@ -166,22 +171,41 @@ pub(crate) fn projected(app: &FigApp, doc: &Document, id: NodeId) -> Option<Geom
     Some(Geometry { centre, rings: [ring(Axis::X), ring(Axis::Y), ring(Axis::Z)] })
 }
 
-/// The gizmo's shapes for layer `id`: the X, Y and Z rings. Empty when the layer is hidden or has
-/// no visible 3D transform effect.
-pub(crate) fn gizmo_shapes(app: &FigApp, doc: &Document, id: NodeId) -> Vec<Shape> {
+/// The gizmo's shapes for layer `id`: the X, Y and Z rings, with `highlight` drawn as the active
+/// ring. Empty when the layer is hidden or has no visible 3D transform effect.
+pub(crate) fn gizmo_shapes(app: &FigApp, doc: &Document, id: NodeId, highlight: Option<Axis>) -> Vec<Shape> {
     let tokens = app.ui_context.as_ref().map_or_else(Tokens::light, Tokens::get);
-    shapes(app, doc, id, &tokens)
+    shapes(app, doc, id, &tokens, highlight)
 }
 
-/// [`gizmo_shapes`] with the colours the canvas draws with now.
-fn shapes(app: &FigApp, doc: &Document, id: NodeId, tokens: &Tokens) -> Vec<Shape> {
+/// [`gizmo_shapes`] with the colours the canvas draws with now. The active ring goes last, with a
+/// wide translucent glow under a thicker stroke, so it stays on top of the other two.
+fn shapes(app: &FigApp, doc: &Document, id: NodeId, tokens: &Tokens, highlight: Option<Axis>) -> Vec<Shape> {
     let Some(g) = projected(app, doc, id) else { return Vec::new() };
-    let [x, y, z] = g.rings;
-    vec![
-        Shape::closed_line(x, Stroke::new(WIDTH, PINK)),
-        Shape::closed_line(y, Stroke::new(WIDTH, tokens.success)),
-        Shape::closed_line(z, Stroke::new(WIDTH, tokens.component)),
-    ]
+    let mut out = Vec::with_capacity(5);
+    let mut active = None;
+    for (axis, ring) in Axis::ALL.into_iter().zip(g.rings) {
+        let colour = ring_colour(axis, tokens);
+        if highlight == Some(axis) {
+            active = Some((ring, colour));
+        } else {
+            out.push(Shape::closed_line(ring, Stroke::new(WIDTH, colour)));
+        }
+    }
+    if let Some((ring, colour)) = active {
+        out.push(Shape::closed_line(ring.clone(), Stroke::new(GLOW_WIDTH, colour.gamma_multiply(GLOW_ALPHA))));
+        out.push(Shape::closed_line(ring, Stroke::new(ACTIVE_WIDTH, colour)));
+    }
+    out
+}
+
+/// The theme colour of ring `axis`.
+fn ring_colour(axis: Axis, tokens: &Tokens) -> Color32 {
+    match axis {
+        Axis::X => PINK,
+        Axis::Y => tokens.success,
+        Axis::Z => tokens.component,
+    }
 }
 
 /// Whether the selection's chrome shows right now (the gizmo appears only with it). A gizmo drag
@@ -210,12 +234,44 @@ fn shown_layer(app: &FigApp, ctx: &egui::Context) -> Option<NodeId> {
     Some(*id)
 }
 
+/// The ring to highlight: the one being dragged for the whole drag (even if the pointer leaves
+/// it), else the one under the pointer, by the same 6-point hit test the press uses.
+pub(crate) fn highlighted_ring(app: &FigApp, doc: &Document, id: NodeId, ctx: &egui::Context) -> Option<Axis> {
+    if let Some(drag) = app.canvas.gizmo3d {
+        return Some(drag.axis);
+    }
+    if !can_start(app) {
+        return None;
+    }
+    let pos = ctx.input(|i| i.pointer.hover_pos())?;
+    if !app.canvas.rect.contains(pos) {
+        return None;
+    }
+    // The canvas itself must have the pointer: a panel or popover over it comes first.
+    let canvas = crate::a11y::canvas_id(ctx).and_then(|id| ctx.read_response(id))?;
+    if !canvas.hovered() {
+        return None;
+    }
+    projected(app, doc, id)?.hit(pos, HIT_PX)
+}
+
+/// Whether the gizmo may take a press right now: the Move tool, no gesture of its own, and no pan
+/// or zoom tool holding the pointer. The hover highlight follows the same conditions.
+fn can_start(app: &FigApp) -> bool {
+    app.session.tool.tool == ToolId::Move
+        && !app.session.tool.busy()
+        && app.canvas.zoom_tool.is_none()
+        && !app.canvas.space_pan
+        && app.canvas.middle_pan.is_none()
+}
+
 /// Draw the gizmo of the one selected layer, when it has a 3D transform effect and the
 /// selection's chrome shows.
 pub(crate) fn draw(app: &FigApp, painter: &egui::Painter) {
     let Some(id) = shown_layer(app, painter.ctx()) else { return };
     let Ok(ds) = app.session.ds() else { return };
-    painter.extend(gizmo_shapes(app, &ds.doc, id));
+    let highlight = highlighted_ring(app, &ds.doc, id, painter.ctx());
+    painter.extend(gizmo_shapes(app, &ds.doc, id, highlight));
 }
 
 /// A gizmo drag under way: follows the pointer (even over other canvas controls, or off the
@@ -260,12 +316,7 @@ pub(crate) fn press(app: &mut FigApp, ctx: &egui::Context, hover: Option<Pos2>, 
         })
     });
     let Some(pressed_at) = pressed_at.or(hover) else { return false };
-    if app.session.tool.tool != ToolId::Move
-        || app.session.tool.busy()
-        || app.canvas.zoom_tool.is_some()
-        || app.canvas.space_pan
-        || app.canvas.middle_pan.is_some()
-    {
+    if !can_start(app) {
         return false;
     }
     let Some(axis) = hit(app, ctx, pressed_at) else { return false };

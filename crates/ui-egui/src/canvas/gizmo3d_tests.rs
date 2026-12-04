@@ -7,7 +7,7 @@ use figcraft_engine::Session;
 use figcraft_geom::Point;
 use serde_json::{Value, json};
 
-use super::gizmo3d::{Geometry, gizmo_shapes, projected};
+use super::gizmo3d::{Axis, Geometry, gizmo_shapes, highlighted_ring, projected};
 use crate::layers_drag_tests::Ui;
 
 fn id(v: Value) -> NodeId {
@@ -64,7 +64,7 @@ fn a_layer_without_a_3d_transform_effect_has_no_gizmo() {
     let n = rectangle(&mut s);
     let u = Ui::new(s);
     let doc = u.app.session.doc().unwrap().clone();
-    assert!(gizmo_shapes(&u.app, &doc, n).is_empty(), "a plain rectangle has no 3D gizmo");
+    assert!(gizmo_shapes(&u.app, &doc, n, None).is_empty(), "a plain rectangle has no 3D gizmo");
 }
 
 #[test]
@@ -75,7 +75,7 @@ fn a_hidden_layer_has_no_gizmo() {
     s.execute("node.set", &json!({"id": n, "props": {"visible": false}})).unwrap();
     let u = Ui::new(s);
     let doc = u.app.session.doc().unwrap().clone();
-    assert!(gizmo_shapes(&u.app, &doc, n).is_empty(), "a hidden layer draws no gizmo");
+    assert!(gizmo_shapes(&u.app, &doc, n, None).is_empty(), "a hidden layer draws no gizmo");
 }
 
 /// The gizmo draws one closed ring for each rotation axis.
@@ -87,7 +87,7 @@ fn a_layer_with_a_3d_effect_gets_three_rings() {
     s.execute("select.set", &json!({"ids": [n]})).unwrap();
     let u = Ui::new(s);
     let doc = u.app.session.doc().unwrap().clone();
-    let shapes = gizmo_shapes(&u.app, &doc, n);
+    let shapes = gizmo_shapes(&u.app, &doc, n, None);
     assert_eq!(shapes.len(), 3, "one ring for each axis");
     for (i, ring) in shapes.iter().enumerate() {
         match ring {
@@ -95,6 +95,95 @@ fn a_layer_with_a_3d_effect_gets_three_rings() {
             other => panic!("ring {i} is a closed line, got {other:?}"),
         }
     }
+}
+
+/// The path stroke of a ring shape.
+fn stroke(shape: &Shape) -> &egui::epaint::PathStroke {
+    match shape {
+        Shape::Path(path) => &path.stroke,
+        other => panic!("a ring is a closed line, got {other:?}"),
+    }
+}
+
+/// A ring shape's solid stroke colour.
+fn stroke_colour(shape: &Shape) -> egui::Color32 {
+    match stroke(shape).color {
+        egui::epaint::ColorMode::Solid(colour) => colour,
+        _ => panic!("a ring's stroke is one solid colour"),
+    }
+}
+
+/// A highlighted ring is drawn twice: a wide translucent glow under a thicker stroke, with the
+/// other rings left at the resting width.
+#[test]
+fn a_highlighted_ring_draws_a_glow_and_a_thicker_stroke() {
+    let mut s = Session::new();
+    let n = rectangle(&mut s);
+    transform(&mut s, n, [35.0, 45.0, 55.0], [50.0, 50.0]);
+    s.execute("select.set", &json!({"ids": [n]})).unwrap();
+    let u = Ui::new(s);
+    let doc = u.app.session.doc().unwrap().clone();
+    let plain = gizmo_shapes(&u.app, &doc, n, None);
+    let lit = gizmo_shapes(&u.app, &doc, n, Some(Axis::X));
+    assert_eq!(plain.len(), 3, "three rings at rest");
+    assert_eq!(lit.len(), 4, "the active ring adds its glow beside its thicker stroke");
+    let widest_plain = plain.iter().map(|s| stroke(s).width).fold(0.0, f32::max);
+    // The active ring is drawn last: its glow, then its stroke.
+    let glow = stroke(&lit[2]);
+    let active = stroke(&lit[3]);
+    assert!(glow.width > active.width, "the glow is wider than the active stroke: {} then {}", glow.width, active.width);
+    assert!(active.width > widest_plain, "the active stroke is wider than a resting ring: {} then {widest_plain}", active.width);
+    assert!(stroke_colour(&lit[2]).a() < 255, "the glow is translucent");
+    assert_eq!(stroke_colour(&lit[3]).a(), 255, "the active stroke keeps the ring's colour");
+    let g = geometry(&u, n);
+    for shape in &lit[2..] {
+        match shape {
+            Shape::Path(path) => assert_eq!(path.points, g.rings[0], "the highlight is on the X ring"),
+            other => panic!("a ring is a closed line, got {other:?}"),
+        }
+    }
+}
+
+/// The ring under the pointer is the one highlighted before a press.
+#[test]
+fn the_ring_under_the_pointer_is_highlighted() {
+    let mut s = Session::new();
+    let n = rectangle(&mut s);
+    transform(&mut s, n, [0.0; 3], [50.0, 50.0]);
+    s.execute("select.set", &json!({"ids": [n]})).unwrap();
+    let mut u = Ui::new(s);
+    let g = geometry(&u, n);
+    for (point, want) in [(g.rings[0][12], Axis::X), (g.rings[1][12], Axis::Y), (g.rings[2][12], Axis::Z)] {
+        u.frame(vec![egui::Event::PointerMoved(point)]);
+        let doc = u.app.session.doc().unwrap().clone();
+        assert_eq!(highlighted_ring(&u.app, &doc, n, &u.ctx), Some(want), "the ring under the pointer is highlighted");
+    }
+}
+
+/// The ring a drag started on stays highlighted for the whole drag, even under another ring; after
+/// the release the highlight follows the pointer again.
+#[test]
+fn the_active_drag_ring_stays_highlighted() {
+    let mut s = Session::new();
+    let n = rectangle(&mut s);
+    transform(&mut s, n, [0.0; 3], [50.0, 50.0]);
+    s.execute("select.set", &json!({"ids": [n]})).unwrap();
+    let mut u = Ui::new(s);
+    let g = geometry(&u, n);
+    let start = g.rings[2][12];
+    let elsewhere = g.rings[1][12];
+    u.button(start, true);
+    u.frame(vec![egui::Event::PointerMoved(elsewhere)]);
+    let doc = u.app.session.doc().unwrap().clone();
+    assert_eq!(highlighted_ring(&u.app, &doc, n, &u.ctx), Some(Axis::Z), "the dragged ring stays lit under another ring");
+
+    u.button(elsewhere, false);
+    u.frame(vec![]);
+    let after = geometry(&u, n);
+    let y_ring = after.rings[1][12];
+    u.frame(vec![egui::Event::PointerMoved(y_ring)]);
+    let doc = u.app.session.doc().unwrap().clone();
+    assert_eq!(highlighted_ring(&u.app, &doc, n, &u.ctx), Some(Axis::Y), "after the release the highlight follows the pointer");
 }
 
 /// At rest the X and Y rings are edge on: a vertical and a horizontal line through the origin,

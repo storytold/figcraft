@@ -87,21 +87,6 @@ fn painted_shapes(out: &egui::FullOutput, clip: egui::Rect) -> Vec<egui::Shape> 
     out.shapes.iter().filter(|clipped| clipped.clip_rect == clip).flat_map(|clipped| crate::live_tests::flat(std::slice::from_ref(clipped))).collect()
 }
 
-/// The bounds of what the preview painted into `clip` (the cube and its pivot dot).
-fn painted_bounds(out: &egui::FullOutput, clip: egui::Rect) -> Option<egui::Rect> {
-    let mut bounds: Option<egui::Rect> = None;
-    for shape in painted_shapes(out, clip) {
-        let rect = match shape {
-            egui::Shape::Path(p) => egui::Rect::from_points(&p.points),
-            egui::Shape::Circle(c) => egui::Rect::from_center_size(c.center, vec2(c.radius * 2.0, c.radius * 2.0)),
-            egui::Shape::LineSegment { points, .. } => egui::Rect::from_points(&points),
-            _ => continue,
-        };
-        bounds = Some(bounds.map_or(rect, |b| b.union(rect)));
-    }
-    bounds
-}
-
 fn transform(u: &Ui, n: NodeId) -> Transform3D {
     match &u.app.session.doc().unwrap().node(n).unwrap().effects[0].kind {
         EffectKind::Transform3D(t) => t.clone(),
@@ -344,9 +329,68 @@ fn the_pivot_dot_stays_at_the_preview_centre_for_any_origin() {
             shapes.iter().any(|s| matches!(s, egui::Shape::Circle(c) if c.radius > 2.0 && c.center.distance(centre) < 0.5)),
             "the pivot dot stays at the preview centre for origin {origin:?}"
         );
-        let cube = painted_bounds(&out, preview).expect("the cube");
-        assert!(cube.center().distance(centre) < preview.height() / 8.0, "the cube stays around the preview centre for origin {origin:?}: {cube:?}");
     }
+}
+
+#[test]
+fn the_layer_face_puts_the_origin_point_at_the_preview_centre() {
+    let (mut u, r) = setup_single();
+    open(&mut u, 0);
+    for (origin, at) in [([0.0, 0.0], "top-left"), ([50.0, 50.0], "centre"), ([100.0, 100.0], "bottom-right")] {
+        u.app.run(
+            "effect.set",
+            json!({"ids": [r], "index": 0, "effect": {"type": "transform3D", "rotation": [0, 0, 0], "depth": 0, "origin": origin, "backface": true}}),
+        );
+        let preview = node_rect(&mut u, Role::Image, "Preview").expect("the cube preview");
+        let out = u.frame_output(vec![]);
+        let face = painted_shapes(&out, preview)
+            .into_iter()
+            .find_map(|s| match s {
+                egui::Shape::Path(p) => Some(p.points),
+                _ => None,
+            })
+            .expect("the layer face");
+        let bounds = egui::Rect::from_points(&face);
+        let point = match at {
+            "top-left" => bounds.min,
+            "bottom-right" => bounds.max,
+            _ => bounds.center(),
+        };
+        assert!(point.distance(preview.center()) < 0.5, "origin {origin:?} puts the face's {at} at the preview centre: {bounds:?}");
+    }
+}
+
+#[test]
+fn a_rotated_cube_shows_edges_beyond_the_layer_face() {
+    let (mut u, r) = setup_single();
+    u.app.run(
+        "effect.set",
+        json!({"ids": [r], "index": 0, "effect": {"type": "transform3D", "rotation": [30, 35, 0], "depth": 0, "origin": [50, 50], "backface": true}}),
+    );
+    open(&mut u, 0);
+    let preview = node_rect(&mut u, Role::Image, "Preview").expect("the cube preview");
+    let out = u.frame_output(vec![]);
+    let shapes = painted_shapes(&out, preview);
+    let face = shapes
+        .iter()
+        .find_map(|s| match s {
+            egui::Shape::Path(p) => Some(&p.points),
+            _ => None,
+        })
+        .expect("the layer face");
+    let face_bounds = egui::Rect::from_points(face);
+    let edges: Vec<[Pos2; 2]> = shapes
+        .iter()
+        .filter_map(|s| match s {
+            egui::Shape::LineSegment { points, .. } => Some(*points),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(edges.len(), 8, "the cube's side and back edges are drawn");
+    assert!(
+        edges.iter().any(|[a, b]| !face_bounds.contains(*a) || !face_bounds.contains(*b)),
+        "a rotated cube's edges extend beyond the filled face"
+    );
 }
 
 #[test]
@@ -376,6 +420,7 @@ fn the_back_face_switch_announces_its_state() {
 fn only_the_layer_face_is_filled_in_the_cube_preview() {
     let (mut u, _) = setup_single();
     open(&mut u, 0);
+    // At rotation 0 the face is straight on: side faces are edge-on, and none of them is filled.
     let preview = node_rect(&mut u, Role::Image, "Preview").expect("the cube preview");
     let out = u.frame_output(vec![]);
     let shapes = painted_shapes(&out, preview);
@@ -387,6 +432,8 @@ fn only_the_layer_face_is_filled_in_the_cube_preview() {
         })
         .collect();
     assert_eq!(faces.len(), 1, "only the highlighted layer face is a filled polygon, not the side faces: {faces:?}");
+    let face_bounds = egui::Rect::from_points(&faces[0].points);
+    assert!((face_bounds.width() - face_bounds.height()).abs() < 1.0, "at rotation 0 the layer face is a straight-on square: {face_bounds:?}");
     let tokens = crate::theme::Tokens::get(&u.ctx);
     // The panel is still fading in, so the painter's colours are premultiplied: compare the
     // unpremultiplied channels with rounding room.
