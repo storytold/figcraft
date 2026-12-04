@@ -846,13 +846,20 @@ fn a_built_module_that_fails_the_check_leaves_the_working_one() {
     let built = base.join("built.wasm");
 
     std::fs::write(&built, b"\0asm\x01\0\0\0garbage").unwrap();
-    assert!(crate::plugins::install_built_module(&built, &out, &root).is_err());
+    assert!(crate::plugins::install_built_module(&built, &out, &root, None).is_err());
     assert_eq!(std::fs::read(&out).unwrap(), working, "the last working module is kept");
 
     let rebuilt =
         wat::parse_str(r#"(module (memory (export "memory") 2) (func (export "figcraft_run") (param i32) (result i32) (i32.const 1)))"#).unwrap();
     std::fs::write(&built, &rebuilt).unwrap();
-    crate::plugins::install_built_module(&built, &out, &root).unwrap();
+    crate::plugins::install_built_module(&built, &out, &root, None).unwrap();
     assert_eq!(std::fs::read(&out).unwrap(), rebuilt);
+
+    // `main` is the file cargo wrote: a module that fails the check is replaced by the one before.
+    std::fs::write(&out, b"\0asm\x01\0\0\0garbage").unwrap();
+    assert!(crate::plugins::install_built_module(&out, &out, &root, Some(rebuilt.clone())).is_err());
+    assert_eq!(std::fs::read(&out).unwrap(), rebuilt, "the module before the build is back");
+    crate::plugins::install_built_module(&out, &out, &root, Some(working.clone())).unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), rebuilt, "a module that passes stays");
     let _ = std::fs::remove_dir_all(&base);
 }

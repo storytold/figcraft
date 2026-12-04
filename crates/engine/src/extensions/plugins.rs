@@ -1257,6 +1257,8 @@ pub fn build_plugin_project(manifest_or_dir: &std::path::Path) -> std::result::R
         return Err(format!("{}: `main` must be a relative path inside the plugin folder", manifest_path.display()));
     }
     let wasm_out = root.join(main_rel);
+    // Kept in case `main` is the file cargo writes: a build that fails the check puts it back.
+    let previous = read_file(&wasm_out, Limits::default().module_bytes).ok();
     let cargo = cargo_binary();
     let output = std::process::Command::new(&cargo)
         .args(["build", "--release", "--target", "wasm32-unknown-unknown", "--message-format=json-render-diagnostics"])
@@ -1273,9 +1275,7 @@ pub fn build_plugin_project(manifest_or_dir: &std::path::Path) -> std::result::R
         });
     }
     let built_wasm = built_wasm(&String::from_utf8_lossy(&output.stdout), &root.join("Cargo.toml"))?;
-    if built_wasm != wasm_out {
-        install_built_module(&built_wasm, &wasm_out, root)?;
-    }
+    install_built_module(&built_wasm, &wasm_out, root, previous)?;
     if !wasm_out.is_file() {
         return Err(format!("expected built module at {} does not exist", wasm_out.display()));
     }
@@ -1284,12 +1284,28 @@ pub fn build_plugin_project(manifest_or_dir: &std::path::Path) -> std::result::R
 
 /// Check the module cargo built at `built` and only then put it at `wasm_out` (inside plugin folder
 /// `root`) in one atomic replace, so a module that fails the check leaves the last working one.
+/// When `wasm_out` is the file cargo wrote, cargo already replaced it: a failed check writes back
+/// `previous`, what `wasm_out` held before the build.
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-pub(crate) fn install_built_module(built: &std::path::Path, wasm_out: &std::path::Path, root: &std::path::Path) -> std::result::Result<(), String> {
-    let wasm = read_file(built, Limits::default().module_bytes).map_err(|e| e.to_string())?;
-    figcraft_plugin::check_module(&wasm, &Limits::default()).map_err(|e| format!("{}: {e}", built.display()))?;
+pub(crate) fn install_built_module(
+    built: &std::path::Path,
+    wasm_out: &std::path::Path,
+    root: &std::path::Path,
+    previous: Option<Vec<u8>>,
+) -> std::result::Result<(), String> {
     let resolved_dest = resolve_destination_in_folder(wasm_out, root)?;
+    let written_by_cargo = std::fs::canonicalize(built).is_ok_and(|b| b == resolved_dest);
+    let checked = read_file(built, Limits::default().module_bytes)
+        .map_err(|e| e.to_string())
+        .and_then(|wasm| figcraft_plugin::check_module(&wasm, &Limits::default()).map(|()| wasm).map_err(|e| format!("{}: {e}", built.display())));
+    if written_by_cargo {
+        if let (Err(e), Some(old)) = (&checked, previous) {
+            figcraft_format::write_file_atomic(&resolved_dest, &old).map_err(|w| format!("{e}; couldn't restore {}: {w}", wasm_out.display()))?;
+        }
+        return checked.map(|_| ());
+    }
+    let wasm = checked?;
     if let Some(parent) = wasm_out.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
