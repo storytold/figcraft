@@ -55,9 +55,15 @@ impl Headless {
     }
 
     fn execute(&mut self, cmd: &str, params: &Value) -> Result<Value, String> {
+        self.execute_as(None, cmd, params)
+    }
+
+    /// A command for `agent` (an AI agent's name, `engine.execute {agent}`) or for the user.
+    fn execute_as(&mut self, agent: Option<&str>, cmd: &str, params: &Value) -> Result<Value, String> {
         // What happened in a live session since the last call (latest presence only).
-        self.session.live_poll();
-        let r = self.session.execute(cmd, params).map_err(|e| e.to_string());
+        // No frames to spread a burst over: take all of it before the command.
+        while self.session.live_poll() && self.session.live_backlog() {}
+        let r = self.session.execute_as(agent, cmd, params).map_err(|e| e.to_string());
         self.session.live_sync();
         // No UI: dialogs and panels requested by commands are dropped.
         self.session.ui_requests.clear();
@@ -159,9 +165,6 @@ impl Headless {
                 "select.children" if self.single_text().is_some() => {
                     self.execute("text.edit.begin", &json!({"id": self.single_text()}))?;
                 }
-                "select.children" if self.session.tool.pen.is_some() => {
-                    let _ = self.session.pen_finish();
-                }
                 // Enter on shapes edits them as vectors (several at once).
                 "select.children" if self.vector_targets().is_some() => {
                     self.execute("vector.edit.begin", &json!({"ids": self.vector_targets()}))?;
@@ -215,7 +218,7 @@ impl Headless {
         let (w, h) = crate::png_size(&bytes).unwrap_or((0, 0));
         match p.get("path").and_then(Value::as_str) {
             Some(path) => {
-                std::fs::write(path, &bytes).map_err(|e| format!("{path}: {e}"))?;
+                figcraft_engine::file_access::write(path, &bytes).map_err(|e| e.to_string())?;
                 Ok(json!({"path": path, "width": w, "height": h, "bytes": bytes.len()}))
             }
             None => Ok(json!({"format": "png", "width": w, "height": h, "data": base64::engine::general_purpose::STANDARD.encode(&bytes)})),
@@ -234,8 +237,8 @@ impl Headless {
     }
 }
 
-impl Backend for Headless {
-    fn call(&mut self, method: &str, p: Value) -> Result<Value, String> {
+impl Headless {
+    fn dispatch(&mut self, method: &str, p: Value) -> Result<Value, String> {
         match method {
             "engine.execute" => {
                 let cmd = p.get("command").and_then(Value::as_str).ok_or("`command` required")?.to_string();
@@ -243,14 +246,15 @@ impl Backend for Headless {
                     None | Some(Value::Null) => json!({}),
                     Some(v) => v.clone(),
                 };
-                self.execute(&cmd, &params)
+                self.execute_as(p.get("agent").and_then(Value::as_str), &cmd, &params)
             }
             "engine.commands" => Ok(Value::Array(
                 figcraft_engine::all_commands().iter().map(|c| json!({"id": c.id, "label": c.label, "params": c.params, "menu": c.menu(), "shortcut": c.shortcut(), "undoable": c.history})).collect(),
             )),
             "document.inspect" => {
                 let depth = p.get("depth").and_then(Value::as_u64).unwrap_or(8).min(64) as usize;
-                Ok(figcraft_engine::inspect::document(&self.session, depth, b(&p, "allPages")))
+                let options = figcraft_engine::inspect::InspectOptions::parse(&p)?;
+                Ok(figcraft_engine::inspect::document_with_options(&self.session, depth, b(&p, "allPages"), &options))
             }
             "node.get" => {
                 let id = p.get("id").and_then(figcraft_engine::params::id_of).ok_or("`id` required (a node id)")?;
@@ -259,7 +263,8 @@ impl Backend for Headless {
                 if !doc.contains(id) {
                     return Err(format!("no such node {id}"));
                 }
-                Ok(figcraft_engine::inspect::node_json(doc, id, depth))
+                let options = figcraft_engine::inspect::InspectOptions::parse(&p)?;
+                Ok(figcraft_engine::inspect::node_json_with_options(doc, id, depth, &options))
             }
             "ui.inspect" => Ok(self.inspect_ui()),
             "ui.pointer" => self.pointer(&p),
@@ -278,15 +283,35 @@ impl Backend for Headless {
                 let (w, h) = crate::png_size(&bytes).unwrap_or((0, 0));
                 match p.get("path").and_then(Value::as_str) {
                     Some(path) => {
-                        std::fs::write(path, &bytes).map_err(|e| format!("{path}: {e}"))?;
+                        figcraft_engine::file_access::write(path, &bytes).map_err(|e| e.to_string())?;
                         Ok(json!({"path": path, "width": w, "height": h}))
                     }
                     None => Ok(json!({"format": "png", "width": w, "height": h, "data": base64::engine::general_purpose::STANDARD.encode(&bytes)})),
                 }
             }
+            "events.poll" => {
+                let after = p.get("after").and_then(Value::as_u64).unwrap_or(0);
+                let limit = p.get("limit").and_then(Value::as_u64).unwrap_or(100).clamp(1, 1000) as usize;
+                let topics = figcraft_engine::events::topics(p.get("topics"))?;
+                // Headless has no other writer to wait for.
+                let result = self.session.events.poll(after, &topics, limit, std::time::Duration::ZERO);
+                serde_json::to_value(result).map_err(|e| e.to_string())
+            }
             "app.quit" => Ok(json!({"ok": true})),
             other => Err(format!("unknown method `{other}`")),
         }
+    }
+}
+
+impl Backend for Headless {
+    /// With `document` (an `id` from `doc.list`, or an open file's path) the call acts on that
+    /// file, and the file in front stays in front.
+    fn call(&mut self, method: &str, p: Value) -> Result<Value, String> {
+        let Some(target) = p.get("document").filter(|d| !d.is_null()) else { return self.dispatch(method, p) };
+        let forward = self.session.bring_forward(target).map_err(|e| e.to_string())?;
+        let r = self.dispatch(method, p);
+        self.session.put_back(forward);
+        r
     }
 
     fn has_ui(&self) -> bool {
@@ -295,6 +320,10 @@ impl Backend for Headless {
 
     fn describe(&self) -> String {
         "headless (in-process engine session; no window)".into()
+    }
+
+    fn agent_folders(&mut self) -> Result<Value, String> {
+        Ok(figcraft_engine::file_access::folders_answer(figcraft_engine::file_access::current().as_deref()))
     }
 
     fn render_png(&mut self, ids: &[u64], scale: f64) -> Result<Vec<u8>, String> {
@@ -338,5 +367,44 @@ impl Backend for Headless {
         };
         let pix = figcraft_render::render_view(doc, page, &view, &Default::default()).ok_or("render failed")?;
         figcraft_render::encode_png(&pix)
+    }
+}
+
+#[cfg(test)]
+mod document_tests {
+    use super::{Backend, Headless};
+    use serde_json::json;
+
+    #[test]
+    fn explicit_switch_survives_document_routing_but_edits_and_errors_do_not_switch() {
+        // Headless routing preserves the same file-selection behavior as an attached app.
+        let mut backend = Headless::default();
+        let back = backend.session.docs[0].uid;
+        backend.call("engine.execute", json!({"command": "file.new", "params": {}})).unwrap();
+        backend.call("engine.execute", json!({"command": "frame.create", "document": back, "params": {"width": 200, "height": 200}})).unwrap();
+        assert_eq!(backend.session.active, 1);
+        assert!(backend.call("engine.execute", json!({"command": "doc.switch", "document": back, "params": {"index": 999}})).is_err());
+        assert_eq!(backend.session.active, 1);
+        backend.call("engine.execute", json!({"command": "doc.switch", "document": back, "params": {"index": 0}})).unwrap();
+        assert_eq!(backend.session.active, 0);
+    }
+
+    #[test]
+    fn nested_batches_track_only_successful_document_switches() {
+        // Nested commands use the same selection tracking as a direct call.
+        let switch = json!({"command": "doc.switch", "params": {"index": 0}});
+        let failed = json!({"command": "command.batch", "params": {"commands": [switch, {"command": "does.not.exist"}]}});
+        for (params, expected) in [
+            (json!({"commands": [switch]}), 0usize),
+            (json!({"commands": [{"command": "command.batch", "params": {"commands": [switch]}}]}), 0),
+            (json!({"onError": "continue", "commands": [failed]}), 1),
+            (json!({"onError": "continue", "commands": [{"command": "doc.switch", "params": {"index": 999}}]}), 1),
+        ] {
+            let mut backend = Headless::default();
+            let back = backend.session.docs[0].uid;
+            backend.call("engine.execute", json!({"command": "file.new", "params": {}})).unwrap();
+            backend.call("engine.execute", json!({"document": back, "command": "command.batch", "params": params})).unwrap();
+            assert_eq!(backend.session.active, expected);
+        }
     }
 }

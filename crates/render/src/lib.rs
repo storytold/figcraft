@@ -8,20 +8,27 @@
 pub mod backdrop;
 pub mod blur;
 pub mod boolean;
+pub mod dots;
 pub mod draw;
+mod export_depth;
 pub mod fx;
 pub mod glass;
 pub mod grain;
 pub mod image_profile;
+mod image_stats;
 pub mod images;
+mod layer_budget;
 pub mod lod;
 pub mod paint;
 pub mod pattern;
+mod resample;
 pub mod retained;
 pub mod shadow;
 
-pub use draw::{node_outline, paint_bounds, stroke_fill, subtree_outline, ts_path};
-pub use retained::{Retained, Work};
+pub use dots::Dots;
+pub use draw::{at_layer_depth, layer_depth, node_outline, paint_bounds, stroke_fill, subtree_outline, ts_path};
+pub use export_depth::{ExportDepthError, MAX_EXPORT_DEPTH, check_export_depth};
+pub use retained::{Begun, Retained, Steps, Work};
 pub use tiny_skia::{FillRule, Pixmap};
 
 use figcraft_color::{Color, ColorProfile};
@@ -74,12 +81,20 @@ pub struct Options {
     /// Draw only this layer of the page, where it is (Dev Mode's focus view).
     pub solo: Option<NodeId>,
     /// A preview (the canvas): when zoomed out, approximate what's too small on screen to see in
-    /// detail, see [`lod`]. Off for everything that must be exact (exports, thumbnails); no
-    /// effect in outline mode.
+    /// detail, see [`lod`]; at any zoom, draw a large image shown smaller than its pixels from a
+    /// smaller copy (see [`images::shown`]). Off for everything that must be exact (exports,
+    /// thumbnails); no effect in outline mode.
     pub lod: bool,
+    pub magnified_image_pixels: bool,
+    /// A dot grid over the background, under the layers (a board's canvas; drawn only where the
+    /// background is).
+    pub dots: Option<Dots>,
+    /// The interface is dark: sections draw their preset colours in dark tones (see
+    /// [`figcraft_doc::section_dark_tone`]). The canvas only; the stored colours are unchanged.
+    pub dark_sections: bool,
 }
 
-fn new_pixmap(w: u32, h: u32) -> Option<Pixmap> {
+pub(crate) fn new_pixmap(w: u32, h: u32) -> Option<Pixmap> {
     let w = w.clamp(1, 16_384);
     let h = h.clamp(1, 16_384);
     Pixmap::new(w, h)
@@ -88,7 +103,7 @@ fn new_pixmap(w: u32, h: u32) -> Option<Pixmap> {
 /// The largest backdrop radius (background blur, glass: see [`figcraft_doc::Effect::backdrop_radius`])
 /// in the document (0 without any).
 pub(crate) fn max_backdrop_blur(doc: &Document) -> f64 {
-    doc.nodes().flat_map(|n| n.effects.iter()).map(figcraft_doc::Effect::backdrop_radius).fold(0.0, f64::max)
+    doc.max_backdrop_radius()
 }
 
 /// How far (device pixels) a background blur of `radius` reads its backdrop at `scale`.
@@ -97,68 +112,211 @@ pub(crate) fn backdrop_reach(radius: f64, scale: f64) -> f64 {
     if radius > 0.0 { radius * 1.5 * scale + 3.0 } else { 0.0 }
 }
 
+/// Renders started (bands of one render count once): glass keeps the shapes a later render asks
+/// for again.
+static RENDERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The number of the render that just started.
+pub(crate) fn start_render() -> u64 {
+    RENDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+/// The number of the latest render started.
+pub(crate) fn render_number() -> u64 {
+    RENDERS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Render a page region, splitting it into horizontal bands rendered in parallel (desktop).
 pub fn render_view(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Option<Pixmap> {
+    render_view_with(doc, page, view, opts, max_backdrop_blur(doc))
+}
+
+/// [`render_view`], where `backdrop` is at least the largest backdrop radius of what it draws (a
+/// retained render works it out for the page: a blur on another page then widens no band's
+/// overlap).
+pub(crate) fn render_view_with(doc: &Document, page: NodeId, view: &View, opts: &Options, backdrop: f64) -> Option<Pixmap> {
+    start_render();
     #[cfg(not(target_arch = "wasm32"))]
-    {
-        let threads = rayon::current_num_threads().clamp(1, 16) as u32;
+    if let Some(pool) = band_pool() {
+        let threads = pool.current_num_threads().clamp(1, 16) as u32;
         let bands = threads.min(view.height / 96).max(1);
         if bands > 1
             && view.width.saturating_mul(view.height) > 300_000
-            && let Some(p) = render_bands(doc, page, view, opts, bands)
+            && let Some(p) = pool.install(|| render_bands_with(doc, page, view, opts, bands, backdrop))
         {
             return Some(p);
         }
     }
-    render_view_single(doc, page, view, opts)
+    #[cfg(target_arch = "wasm32")]
+    let _ = backdrop;
+    render_one(doc, page, view, opts)
 }
 
-/// Render `view` as `bands` horizontal bands in parallel. Bands overlap by what background blurs
-/// read and each keeps only its own rows, so a backdrop never ends at a band's edge. `None` when a
-/// blur reaches past a whole band (every band would render most of the view: render it in one
-/// piece instead).
-#[cfg(not(target_arch = "wasm32"))]
-fn render_bands(doc: &Document, page: NodeId, view: &View, opts: &Options, bands: u32) -> Option<Pixmap> {
-    use rayon::prelude::*;
-    let band_h = view.height.div_ceil(bands.max(1));
-    let overlap = backdrop_reach(max_backdrop_blur(doc), view.scale).ceil();
-    if !overlap.is_finite() || overlap > f64::from(band_h) {
-        return None;
+/// [`render_part_with`] for backdrop radii up to the file's largest.
+#[cfg(test)]
+pub(crate) fn render_part(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Option<Pixmap> {
+    render_part_with(doc, page, view, opts, max_backdrop_blur(doc))
+}
+
+/// [`render_view`] for a part of a view a retained render redraws (the strips a pan uncovers, the
+/// area of an edit): in parallel bands however few pixels it has, along its longer side (rows of a
+/// tall strip, columns of a wide one), since what it costs is the layers it crosses (a shadow is
+/// drawn whole for a sliver of it), not its pixels. `backdrop` is at least the largest backdrop
+/// radius of what it draws.
+pub(crate) fn render_part_with(doc: &Document, page: NodeId, view: &View, opts: &Options, backdrop: f64) -> Option<Pixmap> {
+    start_render();
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(pool) = band_pool() {
+        let threads = pool.current_num_threads().clamp(1, 16) as u32;
+        let rendered = if view.height >= view.width {
+            let bands = threads.min(view.height / 96);
+            (bands > 1).then(|| pool.install(|| render_bands_with(doc, page, view, opts, bands, backdrop))).flatten()
+        } else {
+            let bands = threads.min(view.width / 96);
+            (bands > 1).then(|| pool.install(|| render_columns_with(doc, page, view, opts, bands, backdrop))).flatten()
+        };
+        if rendered.is_some() {
+            return rendered;
+        }
     }
-    let overlap = overlap as u32;
+    #[cfg(target_arch = "wasm32")]
+    let _ = backdrop;
+    render_one(doc, page, view, opts)
+}
+
+/// [`render_columns_with`] for backdrop radii up to the file's largest.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn render_columns(doc: &Document, page: NodeId, view: &View, opts: &Options, bands: u32) -> Option<Pixmap> {
+    render_columns_with(doc, page, view, opts, bands, max_backdrop_blur(doc))
+}
+
+/// [`render_bands_with`] across: `bands` columns, overlapping by what background blurs read.
+#[cfg(not(target_arch = "wasm32"))]
+fn render_columns_with(doc: &Document, page: NodeId, view: &View, opts: &Options, bands: u32, backdrop: f64) -> Option<Pixmap> {
+    use rayon::prelude::*;
+    let band_w = view.width.div_ceil(bands.max(1));
+    let overlap = overlap_for(backdrop, view, band_w)?;
     let s = view.scale.max(1e-9);
     let parts: Vec<(u32, Option<Pixmap>)> = (0..bands)
         .into_par_iter()
         .map(|i| {
-            let y0 = i * band_h;
-            let h = band_h.min(view.height.saturating_sub(y0)).max(1);
-            let top = y0.saturating_sub(overlap);
-            let bottom = (y0 + h + overlap).min(view.height).max(y0 + h);
-            let v = View { origin: (view.origin.0, view.origin.1 + f64::from(top) / s), scale: view.scale, width: view.width, height: bottom - top };
-            let part = render_view_single(doc, page, &v, opts);
-            let own = tiny_skia::IntRect::from_xywh(0, (y0 - top) as i32, view.width.clamp(1, 16_384), h);
-            (y0, if overlap == 0 { part } else { part.zip(own).and_then(|(p, r)| p.clone_rect(r)) })
+            let x0 = i * band_w;
+            let w = band_w.min(view.width.saturating_sub(x0)).max(1);
+            let left = x0.saturating_sub(overlap);
+            let right = (x0 + w + overlap).min(view.width).max(x0 + w);
+            let v =
+                View { origin: (view.origin.0 + f64::from(left) / s, view.origin.1), scale: view.scale, width: right - left, height: view.height };
+            let own = tiny_skia::IntRect::from_xywh((x0 - left) as i32, 0, w, view.height.clamp(1, 16_384));
+            (x0, render_one(doc, page, &v, opts).zip(own).and_then(|(p, r)| p.clone_rect(r)))
         })
         .collect();
     let mut out = new_pixmap(view.width, view.height)?;
-    let row = out.width() as usize * 4;
+    let copy = tiny_skia::PixmapPaint { blend_mode: tiny_skia::BlendMode::Source, ..Default::default() };
+    for (x0, part) in parts {
+        let part = part?;
+        out.draw_pixmap(x0 as i32, 0, part.as_ref(), &copy, tiny_skia::Transform::identity(), None);
+    }
+    Some(out)
+}
+
+/// The stack a thread that renders needs (#1082). A level of the layer tree takes about 6.5 KB of
+/// stack in a render (6.8 KB in a debug build), so the deepest render [`MAX_EXPORT_DEPTH`] allows,
+/// pattern sources included, needs about 1.7 MB: more than the 2 MiB threads get by default once
+/// the rest of the stack is counted, and over 4x margin here. The desktop app's main thread has the
+/// same 8 MiB.
+pub const RENDER_STACK: usize = 8 << 20;
+
+/// The pool bands render on, with [`RENDER_STACK`] (rayon's own threads have 2 MiB); `None` when
+/// it can't be made (bands then render on the calling thread, in one piece).
+#[cfg(not(target_arch = "wasm32"))]
+fn band_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().thread_name(|i| format!("figcraft-band-{i}")).stack_size(RENDER_STACK).build().ok()).as_ref()
+}
+
+/// [`render_bands_with`] for backdrop radii up to the file's largest.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn render_bands(doc: &Document, page: NodeId, view: &View, opts: &Options, bands: u32) -> Option<Pixmap> {
+    render_bands_with(doc, page, view, opts, bands, max_backdrop_blur(doc))
+}
+
+/// Render `view` as `bands` horizontal bands in parallel. Bands overlap by what background blurs
+/// read (`backdrop` is at least the largest backdrop radius of what they draw) and each keeps only
+/// its own rows, so a backdrop never ends at a band's edge. `None` when a blur reaches past a whole
+/// band (every band would render most of the view: render it in one piece instead).
+#[cfg(not(target_arch = "wasm32"))]
+fn render_bands_with(doc: &Document, page: NodeId, view: &View, opts: &Options, bands: u32, backdrop: f64) -> Option<Pixmap> {
+    use rayon::prelude::*;
+    let band_h = view.height.div_ceil(bands.max(1));
+    let overlap = overlap_for(backdrop, view, band_h)?;
+    let parts: Vec<(u32, Option<Pixmap>)> = (0..bands)
+        .into_par_iter()
+        .map(|i| {
+            let y0 = i * band_h;
+            (y0, render_band(doc, page, view, opts, y0, band_h, overlap))
+        })
+        .collect();
+    let mut out = new_pixmap(view.width, view.height)?;
     for (y0, part) in parts {
-        let Some(part) = part else { continue };
-        // Bands are as wide as the view: their rows go straight into place.
-        let start = y0 as usize * row;
-        let dst = out.data_mut();
-        let n = part.data().len().min(dst.len().saturating_sub(start));
-        if part.width() == view.width.clamp(1, 16_384)
-            && let (Some(d), Some(s)) = (dst.get_mut(start..start + n), part.data().get(..n))
-        {
-            d.copy_from_slice(s);
+        if let Some(part) = part {
+            put_band(&mut out, y0, &part);
         }
     }
     Some(out)
 }
 
+/// [`overlap_for`] for backdrop radii up to the file's largest.
+#[cfg(test)]
+pub(crate) fn band_overlap(doc: &Document, view: &View, band_h: u32) -> Option<u32> {
+    overlap_for(max_backdrop_blur(doc), view, band_h)
+}
+
+/// How many rows bands of `band_h` rows of `view` overlap (what background blurs of radii up to
+/// `backdrop` read); `None` when that is more than a band.
+pub(crate) fn overlap_for(backdrop: f64, view: &View, band_h: u32) -> Option<u32> {
+    let overlap = backdrop_reach(backdrop, view.scale).ceil();
+    (overlap.is_finite() && overlap <= f64::from(band_h)).then_some(overlap as u32)
+}
+
+/// The rows `y0 .. y0 + band_h` of `view` (fewer at the bottom), rendered with `overlap` rows
+/// more each way and cut back to their own.
+pub(crate) fn render_band(doc: &Document, page: NodeId, view: &View, opts: &Options, y0: u32, band_h: u32, overlap: u32) -> Option<Pixmap> {
+    let s = view.scale.max(1e-9);
+    let h = band_h.min(view.height.saturating_sub(y0)).max(1);
+    let top = y0.saturating_sub(overlap);
+    let bottom = (y0 + h + overlap).min(view.height).max(y0 + h);
+    let v = View { origin: (view.origin.0, view.origin.1 + f64::from(top) / s), scale: view.scale, width: view.width, height: bottom - top };
+    let part = render_one(doc, page, &v, opts);
+    if overlap == 0 {
+        return part;
+    }
+    let own = tiny_skia::IntRect::from_xywh(0, (y0 - top) as i32, view.width.clamp(1, 16_384), h);
+    part.zip(own).and_then(|(p, r)| p.clone_rect(r))
+}
+
+/// Copy a band's rows into `out` at row `y0` (bands are as wide as the view: their rows go
+/// straight into place).
+pub(crate) fn put_band(out: &mut Pixmap, y0: u32, part: &Pixmap) {
+    let row = out.width() as usize * 4;
+    let start = y0 as usize * row;
+    let width = out.width();
+    let dst = out.data_mut();
+    let n = part.data().len().min(dst.len().saturating_sub(start));
+    if part.width() == width
+        && let (Some(d), Some(s)) = (dst.get_mut(start..start + n), part.data().get(..n))
+    {
+        d.copy_from_slice(s);
+    }
+}
+
 /// Render a page region on the calling thread.
 pub fn render_view_single(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Option<Pixmap> {
+    start_render();
+    render_one(doc, page, view, opts)
+}
+
+/// [`render_view_single`] as part of a render already started (one of its bands).
+fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Option<Pixmap> {
     let mut pix = new_pixmap(view.width, view.height)?;
     let bg = opts.background.or_else(|| match doc.node(page).map(|p| &p.kind) {
         Some(NodeKind::Page { background, .. }) => Some(*background),
@@ -166,8 +324,12 @@ pub fn render_view_single(doc: &Document, page: NodeId, view: &View, opts: &Opti
     });
     if let Some(bg) = bg {
         pix.fill(paint::ts_color(bg));
+        if let Some(d) = &opts.dots {
+            dots::draw(&mut pix, view, d);
+        }
     }
     let lod = opts.lod && !opts.outline_mode && view.scale <= lod::MAX_SCALE;
+    let bounds = draw::Bounds::default();
     let ctx = draw::Ctx {
         doc,
         scale: view.scale,
@@ -176,8 +338,13 @@ pub fn render_view_single(doc: &Document, page: NodeId, view: &View, opts: &Opti
         outlined: &opts.outlined,
         skip: &opts.skip,
         lod,
+        preview: opts.lod,
+        magnified_image_pixels: opts.magnified_image_pixels,
         under: None,
         time: 0.0,
+        casting: false,
+        dark_sections: opts.dark_sections,
+        bounds: &bounds,
     };
     let xf = view.transform();
     let Some(p) = doc.node(page) else { return Some(pix) };
@@ -194,11 +361,12 @@ pub fn render_view_single(doc: &Document, page: NodeId, view: &View, opts: &Opti
 
 /// Render several nodes (in z-order) into an existing pixmap through `view`.
 pub fn render_nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap) {
-    nodes_into(doc, ids, view, pix, 0.0);
+    nodes_into(doc, ids, view, pix, 0.0, None);
 }
 
 /// [`render_nodes_into`] `time` seconds into animated GIFs.
-fn nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap, time: f64) {
+fn nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap, time: f64, under: Option<&backdrop::Under>) {
+    let bounds = draw::Bounds::default();
     let ctx = draw::Ctx {
         doc,
         scale: view.scale,
@@ -207,11 +375,18 @@ fn nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap, tim
         outlined: &[],
         skip: &[],
         lod: false,
-        under: None,
+        preview: false,
+        magnified_image_pixels: false,
+        under,
         time,
+        casting: false,
+        dark_sections: false,
+        bounds: &bounds,
     };
+    // 0, but inside an exporter's [`at_layer_depth`] its depth: one cap for both (#1082).
+    let depth = draw::layer_depth();
     for id in ids {
-        draw::draw_node(&ctx, pix, *id, view.transform() * parent_transform(doc, *id), 0);
+        draw::draw_node(&ctx, pix, *id, view.transform() * parent_transform(doc, *id), depth);
     }
 }
 
@@ -263,9 +438,54 @@ pub fn raster_bounds(doc: &Document, id: NodeId) -> Option<Rect> {
 }
 
 /// The page-space rectangle a node exports: a clipping frame's box (plus its own effects), else
-/// everything it paints.
+/// everything it paints, as the reference tool's exports frame it. Each layer counts the fill
+/// and stroke outlines it draws (see [`drawn_bounds`]), so a stroke inside its frame leaves the
+/// export the frame's size; the renderer's own bounds ([`Document::world_render_bounds`]) only
+/// bound how far a stroke can reach. Drop shadows count as far as their blur radius (see
+/// [`figcraft_doc::Node::own_export_bounds`]), and a layer inside that draws nothing (no visible
+/// paint, effect or children) doesn't count.
 pub fn export_bounds(doc: &Document, id: NodeId) -> Option<Rect> {
-    doc.world_render_bounds(id)
+    let own = |n: &figcraft_doc::Node, world: Affine| {
+        (!n.draws_nothing()).then(|| drawn_bounds(doc, n, world).unwrap_or_else(|| n.own_export_bounds(world)))
+    };
+    // A layer that draws nothing at all exports at its box.
+    doc.world_render_bounds_with(id, &own, &|n, kids| n.grow_by_export_effects(kids)).or_else(|| doc.world_render_bounds(id))
+}
+
+/// The page area `n` paints itself under `world` (its children aside), measured on the outlines
+/// it draws: its fill's and its stroke's (joins, caps and alignment as drawn), grown by its
+/// effects (as an export frames them). A dashed stroke counts as a solid one too, so where the dashes fall doesn't change the
+/// size, and as its dashes, whose square ends can stand out past it round a curve. `None` where
+/// those outlines don't cover what it paints: text (glyphs and their
+/// strokes), a layer without an outline of its own, and drop shadows whose spread grows the
+/// outline (see [`figcraft_doc::Node::outline_spreads`]).
+fn drawn_bounds(doc: &Document, n: &figcraft_doc::Node, world: Affine) -> Option<Rect> {
+    if matches!(n.kind, NodeKind::Text(_)) || n.outline_spreads().next().is_some() {
+        return None;
+    }
+    let shape = match n.kind {
+        NodeKind::BooleanOp { .. } => node_outline(doc, n).map(|(p, _)| p),
+        _ => figcraft_doc::geometry::shape_path(n),
+    };
+    let stroke = stroke_fill(doc, n).map(|(p, _)| p);
+    let solid = (!n.stroke.dashes.is_empty())
+        .then(|| {
+            let mut undashed = n.clone();
+            undashed.stroke.dashes.clear();
+            stroke_fill(doc, &undashed).map(|(p, _)| p)
+        })
+        .flatten();
+    let placed = |p: &figcraft_geom::BezPath| {
+        use figcraft_geom::kurbo::Shape;
+        let mut p = p.clone();
+        p.apply_affine(world);
+        (!p.elements().is_empty()).then(|| p.bounding_box())
+    };
+    let drawn = [shape.as_ref().and_then(placed), stroke.as_deref().and_then(placed), solid.as_deref().and_then(placed)]
+        .into_iter()
+        .flatten()
+        .reduce(|a, b| a.union(b))?;
+    Some(n.grow_by_export_effects(drawn))
 }
 
 /// Rasterise one node at `scale` (export). Transparent background.
@@ -275,25 +495,83 @@ pub fn render_node(doc: &Document, id: NodeId, scale: f64) -> Option<Pixmap> {
 
 /// [`render_node`] `time` seconds into animated GIFs (the presenter plays them).
 pub fn render_node_at(doc: &Document, id: NodeId, scale: f64, time: f64) -> Option<Pixmap> {
-    area_at(doc, &[id], export_bounds(doc, id)?, scale, time)
+    area_at(doc, &[id], None, export_bounds(doc, id)?, scale, time)
 }
 
 /// Rasterise `ids` (bottom to top) over page area `b` at `scale` (export): the image starts at the
 /// area's top-left and its sides round up to whole pixels. `None` past 16384 pixels a side.
 pub fn render_area(doc: &Document, ids: &[NodeId], b: Rect, scale: f64) -> Option<Pixmap> {
-    area_at(doc, ids, b, scale, 0.0)
+    area_at(doc, ids, None, b, scale, 0.0)
 }
 
-fn area_at(doc: &Document, ids: &[NodeId], b: Rect, scale: f64, time: f64) -> Option<Pixmap> {
-    let scale = if scale.is_finite() && scale > 0.0 { scale.min(64.0) } else { 1.0 };
-    let w = (b.width() * scale - 1e-6).ceil().max(1.0);
-    let h = (b.height() * scale - 1e-6).ceil().max(1.0);
-    if !(w <= 16_384.0 && h <= 16_384.0 && b.x0.is_finite() && b.y0.is_finite()) {
+/// [`render_area`] `time` seconds into animated GIFs (the presenter plays them).
+pub fn render_area_at(doc: &Document, ids: &[NodeId], b: Rect, scale: f64, time: f64) -> Option<Pixmap> {
+    area_at(doc, ids, None, b, scale, time)
+}
+
+/// [`render_area`] for an export of layers that sit among `page_layers` (the page's top-level
+/// layers, in z-order): a background blur or glass in `ids` reads what lies under the first of
+/// them on that page, clipped to the area (#2213). Only `ids` are drawn; the layers above stay
+/// out. Without such an effect it is [`render_area`].
+pub fn render_area_over(doc: &Document, ids: &[NodeId], page_layers: &[NodeId], b: Rect, scale: f64) -> Option<Pixmap> {
+    area_at(doc, ids, Some((page_layers, (0.0, 0.0))), b, scale, 0.0)
+}
+
+/// [`render_area_over`] for layers on their way `by` (page units) from where `doc` has them (a
+/// drag): they are drawn as they are in `doc`, over area `b`, but their background blur or glass
+/// reads what lies under them `by` away, so the image shows them as they look there, moved back.
+pub fn render_area_moved(doc: &Document, ids: &[NodeId], page_layers: &[NodeId], b: Rect, scale: f64, by: (f64, f64)) -> Option<Pixmap> {
+    area_at(doc, ids, Some((page_layers, by)), b, scale, 0.0)
+}
+
+/// The most pixels a side of a [`render_area`] image can have.
+pub const MAX_AREA_SIDE: u32 = 16_384;
+
+/// The pixel size (width, height) [`render_area`] gives page area `b` at `scale`, before the
+/// [`MAX_AREA_SIDE`] check: an export that fails can say what it asked for.
+pub fn area_pixels(b: Rect, scale: f64) -> (f64, f64) {
+    let scale = area_scale(scale);
+    ((b.width() * scale - 1e-6).ceil().max(1.0), (b.height() * scale - 1e-6).ceil().max(1.0))
+}
+
+fn area_scale(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 { scale.min(64.0) } else { 1.0 }
+}
+
+fn area_at(doc: &Document, ids: &[NodeId], over: Option<(&[NodeId], (f64, f64))>, b: Rect, scale: f64, time: f64) -> Option<Pixmap> {
+    let (w, h) = area_pixels(b, scale);
+    let scale = area_scale(scale);
+    let max = f64::from(MAX_AREA_SIDE);
+    if !(w <= max && h <= max && b.x0.is_finite() && b.y0.is_finite()) {
         return None;
     }
     let view = View { origin: (b.x0, b.y0), scale, width: w as u32, height: h as u32 };
     let mut pix = new_pixmap(view.width, view.height)?;
-    nodes_into(doc, ids, &view, &mut pix, time);
+    // What the backdrop effects read: the page under the first layer, with the margin they reach.
+    let reach = over.and_then(|_| {
+        ids.iter()
+            .flat_map(|i| doc.subtree(*i))
+            .filter_map(|i| doc.node(i))
+            .filter(|n| n.visible && backdrop::has_effects(n))
+            .map(|n| backdrop::pad(n, scale))
+            .max()
+    });
+    let beneath = match (over, ids.first(), reach) {
+        (Some((layers, by)), Some(first), Some(m)) => {
+            let m = i32::try_from(m).unwrap_or(0);
+            let p = f64::from(m) / scale;
+            let around = View {
+                origin: (b.x0 + by.0 - p, b.y0 + by.1 - p),
+                scale,
+                width: view.width.saturating_add(m.unsigned_abs() * 2),
+                height: view.height.saturating_add(m.unsigned_abs() * 2),
+            };
+            backdrop::render_beneath(doc, layers, *first, &around).map(|back| (back, m))
+        }
+        _ => None,
+    };
+    let under = beneath.as_ref().map(|(back, m)| backdrop::Under::new(back, (*m, *m), None));
+    nodes_into(doc, ids, &view, &mut pix, time, under.as_ref());
     Some(pix)
 }
 
@@ -323,25 +601,35 @@ pub fn to_srgb(pix: &mut Pixmap, profile: ColorProfile) {
     profile.conversion_to(ColorProfile::Srgb).apply_pixels(pix.data_mut());
 }
 
-/// Write `pixels` with `enc`, embedding `icc` when given.
-fn write_encoded(
-    mut enc: impl image::ImageEncoder,
-    pixels: &[u8],
-    p: &Pixmap,
-    kind: image::ExtendedColorType,
-    icc: Option<Vec<u8>>,
-) -> Result<(), String> {
-    if let Some(icc) = icc {
-        enc.set_icc_profile(icc).map_err(|e| e.to_string())?;
-    }
-    enc.write_image(pixels, p.width(), p.height(), kind).map_err(|e| e.to_string())
+/// Encode `img` with `craft_image_codecs` into `format`.
+fn encode_with_codec(
+    img: &craft_image_codecs::Image,
+    format: craft_image_codecs::Format,
+    opts: &craft_image_codecs::EncodeOptions,
+) -> Result<Vec<u8>, String> {
+    craft_image_codecs::encode(img, format, opts).map_err(|e| e.to_string())
 }
 
-/// Encode as PNG, with an `iCCP` chunk when `icc` is given.
-fn png_with(p: &Pixmap, icc: Option<Vec<u8>>) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    write_encoded(image::codecs::png::PngEncoder::new(&mut out), &to_rgba8(p), p, image::ExtendedColorType::Rgba8, icc)?;
-    Ok(out)
+/// Build a `craft_image_codecs::Image` from straight RGBA8 or RGB8 bytes.
+fn codec_image(
+    p: &Pixmap,
+    layout: craft_image_codecs::ChannelLayout,
+    data: Vec<u8>,
+    icc: Option<Vec<u8>>,
+    cicp: Option<craft_image_codecs::Cicp>,
+) -> Result<craft_image_codecs::Image, String> {
+    let mut img = craft_image_codecs::Image::from_u8(p.width(), p.height(), layout, data).map_err(|e| e.to_string())?;
+    img.icc = icc;
+    img.cicp = cicp;
+    Ok(img)
+}
+
+/// Encode as PNG, with an `iCCP` chunk (and optional `cICP` chunk) when given.
+fn png_with(p: &Pixmap, icc: Option<Vec<u8>>, cicp: Option<craft_image_codecs::Cicp>) -> Result<Vec<u8>, String> {
+    let embed_icc = icc.is_some();
+    let img = codec_image(p, craft_image_codecs::ChannelLayout::Rgba, to_rgba8(p), icc, cicp)?;
+    let opts = craft_image_codecs::EncodeOptions { embed_icc, embed_metadata: false, ..Default::default() };
+    encode_with_codec(&img, craft_image_codecs::Format::Png, &opts)
 }
 
 /// Encode as JPEG over `background` (JPEG has no alpha), with an ICC profile when given.
@@ -357,22 +645,29 @@ fn jpeg_with(p: &Pixmap, background: Color, quality: u8, icc: Option<Vec<u8>>) -
             rgb.push(((s * a + b * (255 - a) + 127) / 255) as u8);
         }
     }
-    let mut out = Vec::new();
-    let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.clamp(1, 100));
-    write_encoded(enc, &rgb, p, image::ExtendedColorType::Rgb8, icc)?;
-    Ok(out)
+    let embed_icc = icc.is_some();
+    let img = codec_image(p, craft_image_codecs::ChannelLayout::Rgb, rgb, icc, None)?;
+    let opts = craft_image_codecs::EncodeOptions {
+        jpeg_quality: quality.clamp(1, 100),
+        jpeg_chroma_subsampling: false, // Preserve full chroma resolution from before the shared codec cutover.
+        embed_icc,
+        embed_metadata: false,
+        ..Default::default()
+    };
+    encode_with_codec(&img, craft_image_codecs::Format::Jpeg, &opts)
 }
 
 /// Encode as lossless WebP, with an ICC profile when given.
 fn webp_with(p: &Pixmap, icc: Option<Vec<u8>>) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    write_encoded(image::codecs::webp::WebPEncoder::new_lossless(&mut out), &to_rgba8(p), p, image::ExtendedColorType::Rgba8, icc)?;
-    Ok(out)
+    let embed_icc = icc.is_some();
+    let img = codec_image(p, craft_image_codecs::ChannelLayout::Rgba, to_rgba8(p), icc, None)?;
+    let opts = craft_image_codecs::EncodeOptions { webp_lossless: true, embed_icc, embed_metadata: false, ..Default::default() };
+    encode_with_codec(&img, craft_image_codecs::Format::WebP, &opts)
 }
 
 /// Encode as PNG (untagged).
 pub fn encode_png(p: &Pixmap) -> Result<Vec<u8>, String> {
-    png_with(p, None)
+    png_with(p, None, None)
 }
 
 /// Encode as JPEG over `background` (JPEG has no alpha).
@@ -387,18 +682,33 @@ pub fn encode_webp(p: &Pixmap) -> Result<Vec<u8>, String> {
 
 /// Encode an export in `format` (PNG, JPEG over white, WebP) tagged with the document's colour
 /// `profile`. An sRGB PNG gets an `sRGB` chunk; a Display P3 PNG gets the profile as `iCCP` plus
-/// `cICP` code points; Display P3 JPEG and WebP files embed the ICC profile (untagged files are read
-/// as sRGB). SVG and PDF are not pixel formats: an error.
+/// `cICP` code points; a JPEG embeds the ICC profile, sRGB too (JPEG has no small sRGB marker);
+/// a Display P3 WebP embeds it (an untagged WebP is read as sRGB). JPEG at quality 90. SVG, PDF and
+/// Vector Drawable are not pixel formats: an error.
 pub fn encode_export(p: &Pixmap, format: ExportFormat, profile: ColorProfile) -> Result<Vec<u8>, String> {
+    encode_export_with(p, format, profile, figcraft_doc::ExportSetting::DEFAULT_QUALITY)
+}
+
+/// [`encode_export`] with the JPEG `quality` (1-100); the other formats ignore it.
+pub fn encode_export_with(p: &Pixmap, format: ExportFormat, profile: ColorProfile, quality: u8) -> Result<Vec<u8>, String> {
     let icc = (!profile.is_srgb()).then(|| profile.icc());
     match format {
         ExportFormat::Png => {
-            let png = png_with(p, icc)?;
-            Ok(if profile.is_srgb() { png_insert_chunk(png, b"sRGB", &[0]) } else { png_insert_chunk(png, b"cICP", &profile.cicp()) })
+            let cicp = (!profile.is_srgb()).then(|| {
+                let [primaries, transfer, matrix, full_range] = profile.cicp();
+                craft_image_codecs::Cicp {
+                    primaries: u16::from(primaries),
+                    transfer: u16::from(transfer),
+                    matrix: u16::from(matrix),
+                    full_range: full_range != 0,
+                }
+            });
+            let png = png_with(p, icc, cicp)?;
+            Ok(if profile.is_srgb() { png_insert_chunk(png, b"sRGB", &[0]) } else { png })
         }
-        ExportFormat::Jpg => jpeg_with(p, Color::WHITE, 90, icc),
+        ExportFormat::Jpg => jpeg_with(p, Color::WHITE, quality, Some(profile.icc())),
         ExportFormat::Webp => webp_with(p, icc),
-        ExportFormat::Svg | ExportFormat::Pdf => Err(format!("{} is not a pixel format", format.label())),
+        ExportFormat::Svg | ExportFormat::Pdf | ExportFormat::VectorDrawable => Err(format!("{} is not a pixel format", format.label())),
     }
 }
 
@@ -424,40 +734,112 @@ pub fn png_insert_chunk(png: Vec<u8>, kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
 }
 
 #[cfg(test)]
+mod abutting_tests;
+#[cfg(test)]
+mod area_moved_tests;
+#[cfg(test)]
+mod backdrop_shadow_tests;
+#[cfg(test)]
 mod backdrop_tests;
 #[cfg(test)]
 mod band_tests;
 #[cfg(test)]
+mod boolean_budget_tests;
+#[cfg(test)]
 mod boolean_cache_tests;
+#[cfg(test)]
+mod boolean_radius_tests;
+#[cfg(test)]
+mod bounds_memo_tests;
+#[cfg(test)]
+mod clip_cover_tests;
+#[cfg(test)]
+mod dots_tests;
+#[cfg(test)]
+mod downscaled_image_tests;
 #[cfg(test)]
 mod effect_order_tests;
 #[cfg(test)]
 mod effects_behaviour_tests;
 #[cfg(test)]
+mod export_framing_tests;
+#[cfg(test)]
+mod fig_round_trip_tests;
+#[cfg(test)]
+mod fill_blend_tests;
+#[cfg(test)]
+mod frame_stroke_order_tests;
+#[cfg(test)]
 mod gif_tests;
+#[cfg(test)]
+mod glass_bench_tests;
+#[cfg(test)]
+mod glass_cut_tests;
 #[cfg(test)]
 mod grain_tests;
 #[cfg(test)]
 mod group_effects_tests;
 #[cfg(test)]
+mod image_budget_tests;
+#[cfg(test)]
 mod image_profile_tests;
+#[cfg(test)]
+mod image_reuse_tests;
+#[cfg(test)]
+mod image_shadow_tests;
+#[cfg(test)]
+mod join_tests;
+#[cfg(test)]
+mod jpeg_sampling_tests;
+#[cfg(test)]
+mod large_doc_bench_tests;
+#[cfg(test)]
+mod large_image_tests;
 #[cfg(test)]
 mod lod_tests;
 #[cfg(test)]
+mod magnified_image_tests;
+#[cfg(test)]
+mod mask_bounds_tests;
+#[cfg(test)]
+mod outline_shadow_tests;
+#[cfg(test)]
 mod paint_behaviour_tests;
+#[cfg(test)]
+mod pan_bench_tests;
 #[cfg(test)]
 mod progressive_tests;
 #[cfg(test)]
+mod real_file_bench_tests;
+#[cfg(test)]
+mod render_depth_tests;
+#[cfg(test)]
 mod retained_edit_tests;
+#[cfg(test)]
+mod retained_page_tests;
 #[cfg(test)]
 mod retained_tests;
 #[cfg(test)]
 mod rtl_list_tests;
 #[cfg(test)]
+mod section_tone_tests;
+#[cfg(test)]
+mod shadow_silhouette_tests;
+#[cfg(test)]
 mod solo_tests;
 #[cfg(test)]
 mod spread_tests;
 #[cfg(test)]
+mod stroke_fringe_tests;
+#[cfg(test)]
+mod stroke_reach_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod unclipped_spread_tests;
+#[cfg(test)]
+mod video_fill_tests;
+#[cfg(test)]
 mod width_tests;
+#[cfg(test)]
+mod zoom_bench_tests;

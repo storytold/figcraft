@@ -42,7 +42,7 @@ impl Document {
         if ids.is_empty() || ids.len() > MAX_SNAPSHOT_NODES {
             return None;
         }
-        Some(DevSnapshot { nodes: ids.iter().filter_map(|i| self.nodes.get(i).cloned()).collect() })
+        Some(DevSnapshot { nodes: ids.iter().filter_map(|i| self.nodes.get(i).map(|n| n.as_arc().clone())).collect() })
     }
 
     /// A copy of this document in which layer `root` is as its snapshot shows it (`None` without a
@@ -65,14 +65,44 @@ impl Document {
             if n.is_page() || self.pages.contains(&n.id) {
                 continue;
             }
-            d.nodes.insert(n.id, n.clone());
+            d.nodes.insert(n.id, crate::NodeArc(n.clone()));
         }
         // The copy's root keeps its current place in the page.
         if let (Some(now), Some(r)) = (self.node(root), d.nodes.get_mut(&root)) {
-            Arc::make_mut(r).parent = now.parent;
+            r.make_mut().parent = now.parent;
+        }
+        // A damaged file can give a historical layer itself (or an ancestor) as a child; a copy
+        // with a cycle under the root would send every walk of it round forever.
+        if !d.is_tree_under(root) {
+            return None;
         }
         d.dev_snapshots.clear();
         d.dirty = crate::Dirty::default();
         Some(d)
+    }
+
+    /// Whether every layer under `root` is reached once (no layer is its own descendant or listed
+    /// by two parents), walking iteratively and stopping at the first repeat.
+    fn is_tree_under(&self, root: NodeId) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                return false;
+            }
+            let Some(n) = self.nodes.get(&id) else {
+                return false;
+            };
+            for &c in &n.children {
+                let Some(child) = self.nodes.get(&c) else {
+                    return false;
+                };
+                if child.parent != Some(id) {
+                    return false;
+                }
+                stack.push(c);
+            }
+        }
+        true
     }
 }

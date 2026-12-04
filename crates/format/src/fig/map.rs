@@ -1,53 +1,960 @@
-//! Decoded `.fig` message → REST API file JSON, which [`crate::rest`] then imports.
-//!
-//! The message lists node changes; each names its id (`guid`), its parent and its position among
-//! the siblings (`parentIndex`). Nodes are read by field name, so files written with newer
-//! schemas still import what is understood. Instances carry only their overrides: their layers
-//! are expanded here from the main component (overrides and derived layout matched by id path,
-//! component property values applied) so the import looks as saved.
+//! Decoded `.fig` message → REST API file JSON, which [`crate::rest`] then imports. The mapping
+//! is `craft_fig::rest`; FigCraft gives it its own connector routing and text measure, so an
+//! imported connector runs as one drawn here, and takes the networks it hands over.
 
-use std::collections::BTreeMap;
-use std::rc::Rc;
-
-use figcraft_doc::geom::{Affine, Point};
-use figcraft_doc::proto::{MAX_ACTION_DEPTH, MAX_EXPR_DEPTH};
-use serde_json::{Map, Value, json};
+use craft_fig::rest::{self, Geometry, RouteEnd, Routing, SavedRuns, Side};
+use figcraft_doc::geom::{Affine, Point, measure};
+use figcraft_doc::{BoardShape, ConnectorPath, VectorNetwork};
+use serde_json::Value;
 
 use super::kiwi::Kv;
-use super::network;
 
-type Obj = Map<String, Value>;
+/// FigCraft's board routing and text measure, for the mapping.
+struct FigGeometry;
 
-/// Most layers produced (instance expansion included) and deepest nesting followed.
-const MAX_NODES: usize = crate::rest::MAX_NODES;
-const MAX_DEPTH: usize = 256;
-/// Most path commands read from one geometry blob.
-const MAX_COMMANDS: usize = 200_000;
-/// Id of "no style".
-const NO_STYLE: &str = "4294967295:4294967295";
+fn end(e: RouteEnd) -> figcraft_doc::RouteEnd {
+    match e {
+        RouteEnd::Point(p) => figcraft_doc::RouteEnd::Point(p),
+        RouteEnd::Box(b, s) => figcraft_doc::RouteEnd::Box(b, side(s)),
+    }
+}
 
-/// The REST API file JSON for message `msg`, with the warnings about what was skipped.
-pub(super) fn to_rest(msg: &Kv, name: &str) -> (Value, Vec<String>) {
-    let mut m = Mapper::new(msg);
-    let doc = m.document();
-    let mut out = json!({"name": name, "document": doc});
-    if !m.styles.is_empty() {
-        out["styles"] = Value::Object(std::mem::take(&mut m.styles));
+fn side(s: Side) -> figcraft_doc::Side {
+    match s {
+        Side::Auto => figcraft_doc::Side::Auto,
+        Side::Top => figcraft_doc::Side::Top,
+        Side::Right => figcraft_doc::Side::Right,
+        Side::Bottom => figcraft_doc::Side::Bottom,
+        Side::Left => figcraft_doc::Side::Left,
     }
-    if !m.components.is_empty() {
-        out["components"] = Value::Object(std::mem::take(&mut m.components));
+}
+
+fn side_back(s: figcraft_doc::Side) -> Side {
+    match s {
+        figcraft_doc::Side::Auto => Side::Auto,
+        figcraft_doc::Side::Top => Side::Top,
+        figcraft_doc::Side::Right => Side::Right,
+        figcraft_doc::Side::Bottom => Side::Bottom,
+        figcraft_doc::Side::Left => Side::Left,
     }
-    if !m.sets.is_empty() {
-        out["componentSets"] = Value::Object(std::mem::take(&mut m.sets));
+}
+
+impl Geometry for FigGeometry {
+    fn route(&self, from: RouteEnd, to: RouteEnd, routing: Routing, saved: Option<&SavedRuns>) -> Option<Vec<Point>> {
+        let routing = match routing {
+            Routing::Straight => figcraft_doc::Routing::Straight,
+            Routing::Elbow => figcraft_doc::Routing::Elbow,
+            Routing::Curved => figcraft_doc::Routing::Curved,
+        };
+        let path = saved.map(|s| ConnectorPath::Runs { across: s.across, at: s.at.clone() });
+        figcraft_doc::route_along(end(from), end(to), routing, path.as_ref())
     }
-    if let Some(vars) = m.variables() {
-        out["meta"] = vars;
+
+    fn attach(&self, from: RouteEnd, to: RouteEnd) -> ((Point, Option<Side>), (Point, Option<Side>)) {
+        let (a, b) = (end(from), end(to));
+        let ((p0, p1), (s0, s1)) = (figcraft_doc::attach_points(a, b), figcraft_doc::attached_sides(a, b));
+        ((p0, s0.map(side_back)), (p1, s1.map(side_back)))
     }
-    let styles = m.style_definitions();
-    if !styles.is_empty() {
-        out["styleDefinitions"] = Value::Array(styles);
+
+    fn text_path_measurable(&self, d: &str) -> bool {
+        let path = figcraft_doc::geom::svg_path(d).unwrap_or_default();
+        measure::polylines(&path).and_then(|lines| lines.first().map(|line| line.length() > 1e-9)).unwrap_or(false)
     }
-    (out, m.warnings)
+}
+
+/// The REST API file JSON for message `msg`, with the warnings about what was skipped and the
+/// vector networks its layers name by `vectorNetworkRef` (for [`crate::rest::import_with_networks`]).
+#[cfg(test)]
+pub(super) fn to_rest(msg: &Kv, name: &str, max_nodes: usize) -> (Value, Vec<String>, Vec<Option<VectorNetwork>>) {
+    to_rest_for(msg, name, max_nodes, false)
+}
+
+/// Map a FigJam whiteboard's stickies as native board items when `board` is true.
+pub(super) fn to_rest_for(msg: &Kv, name: &str, max_nodes: usize, board: bool) -> (Value, Vec<String>, Vec<Option<VectorNetwork>>) {
+    let options = rest::Options { max_nodes, geometry: &FigGeometry, outlined_stroke: Some(super::export::STASH), board };
+    let mut mapped = rest::to_rest(msg, name, &options);
+    snap_table_cells(msg, &mut mapped.json, &mut mapped.warnings);
+    connector_label_pills(&mut mapped.json, max_nodes, &mut mapped.warnings);
+    library_keys(msg, &mut mapped.json);
+    // Each network passes the importer's own checks, as the JSON's `vectorNetwork` does.
+    let networks: Vec<Option<VectorNetwork>> =
+        mapped.networks.into_iter().map(|n| serde_json::to_value(n?).ok().and_then(|v| crate::rest::network(&v))).collect();
+    if board {
+        native_board_shapes(msg, &mut mapped.json, &mut mapped.warnings);
+        let native = native_board_connectors(msg, &mut mapped.json);
+        uncount(&mut mapped.warnings, "connector layers import as vectors", native);
+    }
+    // A glass effect's light, refraction and bevel live in fields the shared mapper does not copy
+    // (it keeps the frost). Without them a pane draws with the editor's defaults, so a dark kit's
+    // materials come out brighter and bent further than the file.
+    glass_settings(msg, &mut mapped.json);
+    // A kit's Light/Dark `Mode` is a variant property bound to a string variable. The shared mapper
+    // keeps the fallback variant (the light one). Its blend then darkens the dark-mode fill into a
+    // solid pill, where the dark variant lightens it.
+    variant_bindings(msg, &mut mapped.json);
+    (mapped.json, mapped.warnings, networks)
+}
+
+/// The library key of each main the file holds (a component, or a component set's frame), on its
+/// mapped layer's source as `key`: a paste keeps it so instances pasted later find the main by it
+/// (#2022). Copies an instance expands are left alone. Walks the document and the cached library
+/// branches with an explicit stack, both already bounded by `max_nodes`.
+fn library_keys(msg: &Kv, json: &mut Value) {
+    let keys: std::collections::HashMap<String, &str> = msg
+        .get("nodeChanges")
+        .map(Kv::list)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|n| {
+            let main = match n.get("type").and_then(Kv::str)? {
+                "SYMBOL" => true,
+                "FRAME" => n.get("isStateGroup").and_then(Kv::bool) == Some(true),
+                _ => false,
+            };
+            let key = n.get("key").and_then(Kv::str).filter(|k| main && !k.is_empty() && k.len() <= 256)?;
+            Some((origin(n.get("guid")?)?, key))
+        })
+        .collect();
+    if keys.is_empty() {
+        return;
+    }
+    let Value::Object(fields) = json else { return };
+    let mut pending: Vec<&mut Value> = Vec::new();
+    for (name, value) in fields.iter_mut() {
+        if name == "document" {
+            pending.push(value);
+        } else if name == craft_fig::rest::FIG_LIBRARY_CONTEXTS_FIELD
+            && let Some(branches) = value.as_array_mut()
+        {
+            pending.extend(branches.iter_mut());
+        }
+    }
+    while let Some(layer) = pending.pop() {
+        if let Some(source) = layer.get_mut(craft_fig::rest::FIG_SOURCE_FIELD)
+            && source.get("expanded").and_then(Value::as_bool) == Some(false)
+            && let Some(key) = source.get("origin").and_then(Value::as_str).and_then(|o| keys.get(o))
+        {
+            source["key"] = Value::from(*key);
+        }
+        if let Some(children) = layer.get_mut("children").and_then(Value::as_array_mut) {
+            pending.extend(children.iter_mut());
+        }
+    }
+}
+
+/// Copy a glass effect's light and refraction onto the mapped effect. `refractionRadius` is a
+/// 0–1 bend when it is at most 1, and the reach of the bend (the depth) when it is larger;
+/// `bevelSize` is that reach when the radius is the bend.
+fn glass_settings(msg: &Kv, json: &mut Value) {
+    let mut by_id: std::collections::BTreeMap<String, Vec<&Kv>> = std::collections::BTreeMap::new();
+    for n in msg.get("nodeChanges").map(Kv::list).unwrap_or_default() {
+        let Some(id) = node_id(n) else { continue };
+        let glasses: Vec<&Kv> =
+            n.get("effects").map(Kv::list).unwrap_or_default().iter().filter(|e| e.get("type").and_then(Kv::str) == Some("GLASS")).collect();
+        if !glasses.is_empty() {
+            by_id.insert(id, glasses);
+        }
+    }
+    if by_id.is_empty() {
+        return;
+    }
+    each_tree_layer(json, &mut |layer| {
+        let Some(id) = layer.get("id").and_then(Value::as_str) else { return };
+        let Some(src) = by_id.get(id) else { return };
+        let Some(effects) = layer.get_mut("effects").and_then(Value::as_array_mut) else { return };
+        let mut i = 0;
+        for effect in effects.iter_mut() {
+            if effect.get("type").and_then(Value::as_str) != Some("GLASS") {
+                continue;
+            }
+            let Some(src) = src.get(i) else { break };
+            i += 1;
+            copy_glass(src, effect);
+        }
+    });
+}
+
+fn copy_glass(src: &Kv, effect: &mut Value) {
+    let Some(object) = effect.as_object_mut() else { return };
+    let num = |k: &str| src.get(k).and_then(Kv::f64).filter(|n| n.is_finite());
+    let put = |object: &mut serde_json::Map<String, Value>, key: &str, v: f64| {
+        object.insert(key.to_string(), serde_json::json!(v));
+    };
+    if let Some(a) = num("specularAngle") {
+        put(object, "lightAngle", a);
+    }
+    if let Some(a) = num("specularIntensity") {
+        put(object, "lightIntensity", unit_fraction(a));
+    }
+    if let Some(a) = num("chromaticAberration") {
+        put(object, "dispersion", unit_fraction(a));
+    }
+    if let Some(r) = num("refractionRadius") {
+        if r <= 1.0 {
+            put(object, "refraction", r.clamp(0.0, 1.0));
+        } else {
+            put(object, "depth", r);
+        }
+    }
+    if object.get("depth").is_none()
+        && let Some(b) = num("bevelSize").filter(|b| *b >= 1.0)
+    {
+        put(object, "depth", b);
+    }
+}
+
+/// A 0–1 amount, or a percent (over 1) brought back into that range.
+fn unit_fraction(x: f64) -> f64 {
+    if x > 1.0 { (x / 100.0).clamp(0.0, 1.0) } else { x.clamp(0.0, 1.0) }
+}
+
+fn node_id(n: &Kv) -> Option<String> {
+    origin(n.get("guid")?)
+}
+
+/// Variant properties a layer binds to string variables (`Mode` → the Color Scheme variable), from
+/// a `RESOLVE_VARIANT` expression on `VARIANT_PROPERTIES`.
+fn variant_props(n: &Kv) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for key in ["variableConsumptionMap", "parameterConsumptionMap"] {
+        for e in n.get(key).and_then(|m| m.get("entries")).map(Kv::list).unwrap_or_default() {
+            if e.get("variableField").and_then(Kv::str) != Some("VARIANT_PROPERTIES") {
+                continue;
+            }
+            let expr = e.get("variableData").and_then(|d| d.get("value")).and_then(|v| v.get("expressionValue"));
+            if expr.and_then(|e| e.get("expressionFunction")).and_then(Kv::str) != Some("RESOLVE_VARIANT") {
+                continue;
+            }
+            for arg in expr.and_then(|e| e.get("expressionArguments")).map(Kv::list).unwrap_or_default() {
+                for item in arg.get("value").and_then(|v| v.get("mapValue")).and_then(|m| m.get("values")).map(Kv::list).unwrap_or_default() {
+                    let Some(name) = item.get("key").and_then(Kv::str).filter(|s| !s.is_empty()) else { continue };
+                    let Some(id) =
+                        item.get("value").and_then(|v| v.get("value")).and_then(|v| v.get("alias")).and_then(|a| a.get("guid")).and_then(origin)
+                    else {
+                        continue;
+                    };
+                    if !out.iter().any(|(n, v)| n == name && v == &id) {
+                        out.push((name.to_string(), id));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Write `boundVariables.componentProperties` for those bindings. An expanded copy's id ends with
+/// the component layer's id, and it has to carry the binding too: the mode is applied to the copy
+/// the file places, not to the component.
+fn variant_bindings(msg: &Kv, json: &mut Value) {
+    let mut by_id: std::collections::BTreeMap<String, Vec<(String, String)>> = std::collections::BTreeMap::new();
+    for n in msg.get("nodeChanges").map(Kv::list).unwrap_or_default() {
+        let Some(id) = node_id(n) else { continue };
+        let props = variant_props(n);
+        if !props.is_empty() {
+            by_id.insert(id, props);
+        }
+    }
+    if by_id.is_empty() {
+        return;
+    }
+    each_tree_layer(json, &mut |layer| {
+        // An expanded copy's id is its path of guids joined by `;`, the component layer's last.
+        let Some(props) = layer.get("id").and_then(Value::as_str).and_then(|id| by_id.get(id.rsplit(';').next().unwrap_or(id))).cloned() else {
+            return;
+        };
+        let Some(object) = layer.as_object_mut() else { return };
+        let bound = object.entry("boundVariables").or_insert_with(|| serde_json::json!({}));
+        let Some(bound) = bound.as_object_mut() else { return };
+        let slot = bound.entry("componentProperties").or_insert_with(|| serde_json::json!({}));
+        let Some(slot) = slot.as_object_mut() else { return };
+        for (name, var) in props {
+            slot.insert(name, serde_json::json!({"type": "VARIABLE_ALIAS", "id": var}));
+        }
+    });
+}
+
+/// Every layer of the mapped REST tree (already bounded by `max_nodes`), parents before their
+/// children, walked with an explicit stack so a deep file can't exhaust the call stack.
+fn each_tree_layer(json: &mut Value, f: &mut impl FnMut(&mut Value)) {
+    let Some(document) = json.get_mut("document") else { return };
+    let mut pending = vec![document];
+    while let Some(layer) = pending.pop() {
+        f(layer);
+        if let Some(children) = layer.get_mut("children").and_then(Value::as_array_mut) {
+            pending.extend(children.iter_mut().rev());
+        }
+    }
+}
+
+/// How many layers the mapped REST tree holds (the document and its pages included).
+fn tree_layer_count(json: &mut Value) -> usize {
+    let mut count = 0;
+    each_tree_layer(json, &mut |_| count += 1);
+    count
+}
+
+/// Note `what` once, or with its count (`what (×n)`) as the shared mapper counts its notes; none at 0.
+fn warn(what: &'static str, n: usize, warnings: &mut Vec<String>) {
+    match n {
+        0 => {}
+        1 => warnings.push(what.to_string()),
+        n => warnings.push(format!("{what} (×{n})")),
+    }
+}
+
+/// The shared mapper's warning for a label without its saved snapshot.
+const BARE_LABEL_WARNING: &str = "connector labels without a saved snapshot are centred on the line, without their background";
+/// Average advance of a glyph as a fraction of the font size: the pill is sized before the fonts
+/// lay the label out, so it can only estimate the text's width.
+const LABEL_ADVANCE: f64 = 0.6;
+
+/// A connector with a label but no saved snapshot of its background comes from the shared mapper
+/// as a frame holding its line (`;line`) and its label (`;label`), the label bare on the line.
+/// Each such label gets a white pill behind it (centred on the label, padded by half the font size
+/// across and a quarter of it down, fully rounded), as a labelled connector drawn here shows. At
+/// the layer budget the remaining labels stay bare, under the shared mapper's warning.
+fn connector_label_pills(json: &mut Value, max_nodes: usize, warnings: &mut Vec<String>) {
+    if !warnings.iter().any(|w| w.starts_with(BARE_LABEL_WARNING)) {
+        return;
+    }
+    let mut room = max_nodes.saturating_sub(tree_layer_count(json));
+    let mut added = 0;
+    each_tree_layer(json, &mut |layer| {
+        let Some(id) = layer.get("id").and_then(Value::as_str).map(str::to_owned) else { return };
+        let Some(children) = layer.get_mut("children").and_then(Value::as_array_mut) else { return };
+        let is_fallback = children.len() == 2
+            && children[0].get("id").and_then(Value::as_str) == Some(format!("{id};line").as_str())
+            && children[1].get("id").and_then(Value::as_str) == Some(format!("{id};label").as_str());
+        if !is_fallback {
+            return;
+        }
+        let Some(pill) = label_pill(&id, &children[1]) else { return };
+        if room == 0 {
+            return;
+        }
+        children.insert(1, pill);
+        room -= 1;
+        added += 1;
+    });
+    uncount(warnings, BARE_LABEL_WARNING, added);
+    warn("connector labels without a saved snapshot are centred on the line, on a stand-in background pill", added, warnings);
+}
+
+/// The background pill for fallback connector label `label` of connector `id`; `None` when the
+/// label is blank or its box isn't a finite, positive, unrotated one.
+fn label_pill(id: &str, label: &Value) -> Option<Value> {
+    let positive = |v: Option<f64>| v.filter(|v| v.is_finite() && *v > 0.0);
+    let characters = label.get("characters").and_then(Value::as_str)?;
+    let longest = characters.lines().map(|line| line.trim().chars().count()).max().filter(|n| *n > 0)?;
+    let font_size = positive(label.get("style").and_then(|s| s.get("fontSize")).and_then(Value::as_f64)).unwrap_or(16.0);
+    let size = label.get("size")?;
+    let (box_w, box_h) = (positive(size.get("x").and_then(Value::as_f64))?, positive(size.get("y").and_then(Value::as_f64))?);
+    let rows = label.get("relativeTransform")?;
+    let cell = |r: usize, c: usize| rows.get(r).and_then(|row| row.get(c)).and_then(Value::as_f64).filter(|v| v.is_finite());
+    if (cell(0, 0)?, cell(0, 1)?, cell(1, 0)?, cell(1, 1)?) != (1.0, 0.0, 0.0, 1.0) {
+        return None;
+    }
+    let (x, y) = (cell(0, 2)?, cell(1, 2)?);
+    let (centre_x, centre_y) = (x + box_w / 2.0, y + box_h / 2.0);
+    let text_w = (longest as f64 * font_size * LABEL_ADVANCE).min(box_w);
+    let max = crate::rest::props::MAX_SIZE;
+    let (w, h) = ((text_w + font_size).min(max), (box_h + font_size / 2.0).min(max));
+    Some(serde_json::json!({
+        "id": format!("{id};labelBackground"),
+        "type": "RECTANGLE",
+        "name": "Label background",
+        "size": {"x": w, "y": h},
+        "relativeTransform": [[1.0, 0.0, centre_x - w / 2.0], [0.0, 1.0, centre_y - h / 2.0]],
+        "fills": [{"type": "SOLID", "color": {"r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0}}],
+        "strokes": [],
+        "cornerRadius": h / 2.0
+    }))
+}
+
+/// Cells further apart than this (in the table's units) start a new row or column.
+const TRACK_SNAP: f64 = 2.0;
+/// Largest table whose cells are snapped to a grid; bigger ones keep their saved bounds.
+pub(super) const MAX_TABLE_CELLS: usize = 4096;
+/// Most rows or columns a snapped table may have.
+const MAX_TABLE_TRACKS: usize = 512;
+
+/// The origins of the message's `TABLE` and `TABLE_CELL` records.
+fn table_origins(msg: &Kv) -> (std::collections::HashSet<String>, std::collections::HashSet<String>) {
+    let (mut tables, mut cells) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+    for node in msg.get("nodeChanges").map(Kv::list).unwrap_or_default() {
+        let set = match node.get("type").and_then(Kv::str) {
+            Some("TABLE") => &mut tables,
+            Some("TABLE_CELL") => &mut cells,
+            _ => continue,
+        };
+        if let Some(origin) = node.get("guid").and_then(origin) {
+            set.insert(origin);
+        }
+    }
+    (tables, cells)
+}
+
+/// One table cell as saved: its offset in the table and its size when the file gives a valid one.
+struct SavedCell {
+    child: usize,
+    x: f64,
+    y: f64,
+    size: Option<(f64, f64)>,
+}
+
+/// A table comes from the shared mapper as a frame holding its cells as frames, each at the
+/// bounds the file saved for it: a cell without a size is empty, and cells saved a pixel or two
+/// apart overlap or leave gaps. The cells are put back on the table's grid: their offsets are
+/// grouped into rows and columns ([`TRACK_SNAP`]), each track runs to the next one (the last to
+/// the furthest cell edge, else the table's own edge), and each cell takes the tracks it starts
+/// and ends on, so no two cells overlap. Fills, strokes and text stay as they were; a cell's text
+/// keeps its inset. A table this can't make sense of (a rotated or non-finite cell, two cells in
+/// one slot, more than [`MAX_TABLE_CELLS`] cells) keeps its saved bounds, with a warning.
+fn snap_table_cells(msg: &Kv, json: &mut Value, warnings: &mut Vec<String>) {
+    let (tables, cells) = table_origins(msg);
+    if tables.is_empty() || cells.is_empty() {
+        return;
+    }
+    let (mut snapped, mut kept) = (0usize, 0usize);
+    each_tree_layer(json, &mut |table| {
+        if !layer_origin(table).is_some_and(|o| tables.contains(o)) {
+            return;
+        }
+        match snap_table(table, &cells) {
+            Some(n) => snapped += n,
+            None => kept += 1,
+        }
+    });
+    warn("table cells were snapped to their table's rows and columns", snapped, warnings);
+    warn("tables whose rows and columns couldn't be told kept their cells' saved bounds", kept, warnings);
+}
+
+/// Snap `table`'s cells to its grid. Returns how many cells moved or changed size (`Some(0)` for
+/// a table without cells or already on its grid); `None` when the cells were left as saved.
+fn snap_table(table: &mut Value, cells: &std::collections::HashSet<String>) -> Option<usize> {
+    let positive = |v: Option<f64>| v.filter(|v| v.is_finite() && *v > 0.0 && *v <= crate::rest::props::MAX_SIZE);
+    let extent = |axis: &str| positive(table.get("size").and_then(|s| s.get(axis)).and_then(Value::as_f64));
+    let (table_w, table_h) = (extent("x"), extent("y"));
+    let children = table.get_mut("children").and_then(Value::as_array_mut)?;
+    let mut saved = Vec::new();
+    for (child, layer) in children.iter().enumerate() {
+        if !layer_origin(layer).is_some_and(|o| cells.contains(o)) {
+            continue;
+        }
+        if saved.len() == MAX_TABLE_CELLS {
+            return None;
+        }
+        let (x, y) = translation(layer)?;
+        let size = layer.get("size");
+        let axis = |a: &str| positive(size.and_then(|s| s.get(a)).and_then(Value::as_f64));
+        saved.push(SavedCell { child, x, y, size: axis("x").zip(axis("y")) });
+    }
+    if saved.is_empty() {
+        return Some(0);
+    }
+    let columns = tracks(saved.iter().map(|c| (c.x, c.size.map(|s| c.x + s.0))), table_w)?;
+    let rows = tracks(saved.iter().map(|c| (c.y, c.size.map(|s| c.y + s.1))), table_h)?;
+    let mut taken = vec![false; (columns.len() - 1).checked_mul(rows.len() - 1).filter(|n| *n <= MAX_TABLE_CELLS * 16)?];
+    let mut placed = Vec::with_capacity(saved.len());
+    for cell in &saved {
+        let (c0, c1) = span(&columns, cell.x, cell.size.map(|s| cell.x + s.0));
+        let (r0, r1) = span(&rows, cell.y, cell.size.map(|s| cell.y + s.1));
+        // A cell put in a track it doesn't start near (the grouping and the nearest track disagree)
+        // means the grid wasn't told right: keep the table as saved.
+        if (columns[c0] - cell.x).abs() > TRACK_SNAP || (rows[r0] - cell.y).abs() > TRACK_SNAP {
+            return None;
+        }
+        for r in r0..r1 {
+            for c in c0..c1 {
+                let slot = taken.get_mut(r * (columns.len() - 1) + c)?;
+                if *slot {
+                    return None;
+                }
+                *slot = true;
+            }
+        }
+        placed.push((cell.child, columns[c0], rows[r0], columns[c1] - columns[c0], rows[r1] - rows[r0], cell));
+    }
+    let mut moved = 0;
+    for (child, x, y, w, h, cell) in placed {
+        if (cell.x, cell.y, cell.size) == (x, y, Some((w, h))) {
+            continue;
+        }
+        moved += 1;
+        let layer = &mut children[child];
+        layer["relativeTransform"] = serde_json::json!([[1.0, 0.0, x], [0.0, 1.0, y]]);
+        layer["size"] = serde_json::json!({"x": w, "y": h});
+        let id = layer.get("id").and_then(Value::as_str).map(|id| format!("{id};text"));
+        let Some(text) = layer
+            .get_mut("children")
+            .and_then(Value::as_array_mut)
+            .and_then(|kids| kids.iter_mut().find(|kid| kid.get("id").and_then(Value::as_str) == id.as_deref()))
+        else {
+            continue;
+        };
+        if let Some((inset_x, inset_y)) = translation(text) {
+            text["size"] = serde_json::json!({"x": (w - 2.0 * inset_x).max(0.0), "y": (h - 2.0 * inset_y).max(0.0)});
+        }
+    }
+    Some(moved)
+}
+
+/// The offset of a layer whose `relativeTransform` is a finite, unrotated, unscaled translation.
+fn translation(layer: &Value) -> Option<(f64, f64)> {
+    let rows = layer.get("relativeTransform")?;
+    let cell = |r: usize, c: usize| rows.get(r).and_then(|row| row.get(c)).and_then(Value::as_f64).filter(|v| v.is_finite());
+    let linear = (cell(0, 0)?, cell(0, 1)?, cell(1, 0)?, cell(1, 1)?);
+    let max = crate::rest::props::MAX_SIZE;
+    let (x, y) = (cell(0, 2)?, cell(1, 2)?);
+    (linear == (1.0, 0.0, 0.0, 1.0) && x.abs() <= max && y.abs() <= max).then_some((x, y))
+}
+
+/// One axis of a table's grid from its cells' `(start, end)` offsets: the track boundaries in
+/// order, the last one closing the last track. `None` when the tracks can't be told (too many, or
+/// the last one has no extent).
+fn tracks(cells: impl Iterator<Item = (f64, Option<f64>)>, extent: Option<f64>) -> Option<Vec<f64>> {
+    let (mut starts, mut far) = (Vec::new(), None::<f64>);
+    for (start, end) in cells {
+        starts.push(start);
+        if let Some(end) = end {
+            far = Some(far.map_or(end, |f| f.max(end)));
+        }
+    }
+    starts.sort_by(f64::total_cmp);
+    let mut boundaries: Vec<f64> = Vec::new();
+    let mut group: Vec<f64> = Vec::new();
+    for start in starts {
+        if group.last().is_some_and(|last| start - last > TRACK_SNAP) {
+            boundaries.push(group.iter().sum::<f64>() / group.len() as f64);
+            group.clear();
+        }
+        group.push(start);
+    }
+    if !group.is_empty() {
+        boundaries.push(group.iter().sum::<f64>() / group.len() as f64);
+    }
+    if boundaries.len() > MAX_TABLE_TRACKS {
+        return None;
+    }
+    let last = *boundaries.last()?;
+    let previous = boundaries.len().checked_sub(2).map(|i| last - boundaries[i]);
+    let end = [far, extent, previous.map(|w| last + w)].into_iter().flatten().find(|end| *end > last)?;
+    boundaries.push(end);
+    Some(boundaries)
+}
+
+/// The tracks `[first, last)` of `boundaries` a cell from `start` to `end` covers: the track it
+/// starts in, through the boundary nearest its end (one track when it has no end).
+fn span(boundaries: &[f64], start: f64, end: Option<f64>) -> (usize, usize) {
+    let nearest = |v: f64| (0..boundaries.len()).min_by(|a, b| (boundaries[*a] - v).abs().total_cmp(&(boundaries[*b] - v).abs())).unwrap_or(0);
+    let first = nearest(start).min(boundaries.len().saturating_sub(2));
+    let last = end.map_or(first + 1, nearest).clamp(first + 1, boundaries.len() - 1);
+    (first, last)
+}
+
+/// FigJam shapes whose generated records are complete are native board items in FigCraft. The
+/// shared mapper owns the neutral generated layers; this adapter supplies only FigCraft's board
+/// shape model, outline, and layout semantics.
+fn native_board_shapes(msg: &Kv, json: &mut Value, warnings: &mut Vec<String>) {
+    let Some(changes) = msg.get("nodeChanges") else { return };
+    let mut shapes = std::collections::HashMap::new();
+    for node in changes.list() {
+        if node.get("type").and_then(Kv::str) != Some("SHAPE_WITH_TEXT") {
+            continue;
+        }
+        let Some(guid) = node.get("guid") else { continue };
+        let Some(origin) = guid
+            .get("sessionID")
+            .and_then(Kv::f64)
+            .zip(guid.get("localID").and_then(Kv::f64))
+            .map(|(session, local)| format!("{}:{}", session as u64, local as u64))
+        else {
+            continue;
+        };
+        let kind = node.get("shapeWithTextType").and_then(Kv::str).unwrap_or("SQUARE");
+        let Some(shape) = board_shape(kind) else {
+            warnings.push(format!("shape with text kind {} has no FigCraft outline; kept as a frame", crate::rest::props::clip_str(kind)));
+            continue;
+        };
+        // An outer text fallback means the generated body was absent or invalid. Keep the shared
+        // mapper's editable generated layers in that case, matching the older FigJam adapter.
+        if node.get("textData").and_then(|t| t.get("characters")).and_then(Kv::str).is_some_and(|s| !s.trim().is_empty()) {
+            continue;
+        }
+        shapes.insert(origin, (shape, generated_empty_body(node)));
+    }
+    apply_native_board_shapes(json, &shapes);
+}
+
+/// Traverse only the mapped REST tree (already bounded by `max_nodes`) and adapt each source
+/// origin at most once. The origin index avoids rescanning the tree for every source record.
+fn apply_native_board_shapes(json: &mut Value, shapes: &std::collections::HashMap<String, (BoardShape, bool)>) {
+    fn visit(json: &mut Value, shapes: &std::collections::HashMap<String, (BoardShape, bool)>, visited: &mut std::collections::HashSet<String>) {
+        if let Some(origin) = json.get(craft_fig::rest::FIG_SOURCE_FIELD).and_then(|s| s.get("origin")).and_then(Value::as_str).map(str::to_owned)
+            && visited.insert(origin.clone())
+            && let Some((shape, empty_body)) = shapes.get(&origin).copied()
+        {
+            apply_native_board_shape(json, &origin, shape, empty_body);
+        }
+        match json {
+            Value::Object(fields) => fields.values_mut().for_each(|child| visit(child, shapes, visited)),
+            Value::Array(items) => items.iter_mut().for_each(|child| visit(child, shapes, visited)),
+            _ => {}
+        }
+    }
+    visit(json, shapes, &mut std::collections::HashSet::new());
+}
+
+fn apply_native_board_shape(rest_node: &mut Value, origin: &str, shape: BoardShape, empty_body: bool) {
+    let Some(children) = rest_node.get("children").and_then(Value::as_array) else { return };
+    let has_generated_outline = !children.is_empty() && children[0]["type"] == "VECTOR";
+    let has_generated_label = children.len() == 2 && children[1]["type"] == "TEXT";
+    if !has_generated_outline || !(has_generated_label || (children.len() == 1 && empty_body)) {
+        return;
+    }
+    let (Some(width), Some(height)) = (
+        rest_node.get("size").and_then(|s| s.get("x")).and_then(Value::as_f64),
+        rest_node.get("size").and_then(|s| s.get("y")).and_then(Value::as_f64),
+    ) else {
+        return;
+    };
+    if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
+        return;
+    }
+    let (width, height) = (width.min(crate::rest::props::MAX_SIZE), height.min(crate::rest::props::MAX_SIZE));
+    let Some(network) = serde_json::to_value(VectorNetwork::from_path(&shape.path(width, height))).ok() else { return };
+
+    rest_node["board"] = serde_json::json!({"type": "shape", "shape": shape.id()});
+    rest_node["fills"] = serde_json::json!([]);
+    rest_node["strokes"] = serde_json::json!([]);
+    rest_node["clipsContent"] = serde_json::json!(false);
+    rest_node["layoutMode"] = serde_json::json!("VERTICAL");
+    rest_node["primaryAxisAlignItems"] = serde_json::json!("CENTER");
+    rest_node["counterAxisAlignItems"] = serde_json::json!("CENTER");
+    rest_node["primaryAxisSizingMode"] = serde_json::json!("FIXED");
+    rest_node["counterAxisSizingMode"] = serde_json::json!("FIXED");
+    let [top, right, bottom, left] = shape.text_insets();
+    rest_node["paddingTop"] = serde_json::json!(top * height);
+    rest_node["paddingRight"] = serde_json::json!(right * width);
+    rest_node["paddingBottom"] = serde_json::json!(bottom * height);
+    rest_node["paddingLeft"] = serde_json::json!(left * width);
+
+    let Some(children) = rest_node.get_mut("children").and_then(Value::as_array_mut) else { return };
+    if children.len() == 1 {
+        children.push(serde_json::json!({
+            "id": format!("{origin};generated1"),
+            "type": "TEXT",
+            "name": "",
+            "characters": "",
+            "size": {"x": width, "y": height},
+            "relativeTransform": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            "style": {"textAutoResize": "HEIGHT", "textAlignHorizontal": "CENTER"},
+            "layoutSizingHorizontal": "FILL"
+        }));
+    }
+    let outline = &mut children[0];
+    outline["name"] = serde_json::json!("Outline");
+    outline["vectorNetwork"] = network;
+    outline["size"] = serde_json::json!({"x": width, "y": height});
+    outline["relativeTransform"] = serde_json::json!([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+    outline["layoutPositioning"] = serde_json::json!("ABSOLUTE");
+    outline["constraints"] = serde_json::json!({"horizontal": "SCALE", "vertical": "SCALE"});
+    outline.as_object_mut().map(|o| o.remove("cornerRadius"));
+
+    let label = &mut children[1];
+    label["layoutSizingHorizontal"] = serde_json::json!("FILL");
+    if let Some(style) = label.get_mut("style").and_then(Value::as_object_mut) {
+        style.insert("textAutoResize".into(), serde_json::json!("HEIGHT"));
+        style.insert("textAlignHorizontal".into(), serde_json::json!("CENTER"));
+    }
+}
+
+/// A record's `guid` as the `session:local` origin the mapped layers carry.
+fn origin(guid: &Kv) -> Option<String> {
+    let (session, local) = guid.get("sessionID").and_then(Kv::f64).zip(guid.get("localID").and_then(Kv::f64))?;
+    Some(format!("{}:{}", session as u64, local as u64))
+}
+
+/// Every mapped layer of `json` (bounded by `max_nodes` already), depth first.
+fn each_layer(json: &mut Value, f: &mut impl FnMut(&mut Value)) {
+    if json.get(craft_fig::rest::FIG_SOURCE_FIELD).is_some() {
+        f(json);
+    }
+    match json {
+        Value::Object(fields) => fields.values_mut().for_each(|child| each_layer(child, f)),
+        Value::Array(items) => items.iter_mut().for_each(|child| each_layer(child, f)),
+        _ => {}
+    }
+}
+
+/// A mapped layer's source origin.
+fn layer_origin(layer: &Value) -> Option<&str> {
+    layer.get(craft_fig::rest::FIG_SOURCE_FIELD)?.get("origin")?.as_str()
+}
+
+/// The transform from layer `id`'s space to its page's, from the records' parent chain; `None`
+/// when the chain is broken, loops or doesn't reach a page.
+fn page_transform(records: &std::collections::HashMap<String, &Kv>, id: &str) -> Option<Affine> {
+    let mut to_page = Affine::IDENTITY;
+    let mut at = id.to_owned();
+    for _ in 0..records.len() {
+        let node = records.get(&at)?;
+        if node.get("type").and_then(Kv::str) == Some("CANVAS") {
+            return Some(to_page);
+        }
+        if let Some(t) = node.get("transform") {
+            let m = |k: &str| t.get(k).and_then(Kv::f64).filter(|v| v.is_finite());
+            to_page = Affine::new([m("m00")?, m("m10")?, m("m01")?, m("m11")?, m("m02")?, m("m12")?]) * to_page;
+        }
+        at = node.get("parentIndex")?.get("guid").and_then(origin)?;
+    }
+    None
+}
+
+/// A whiteboard file's connectors are native board connectors: the line the shared mapper drew
+/// stays, and the connector is attached to the layers it joins, so FigCraft routes it again when
+/// they move. A free end's point is in the connector's parent's space and becomes a page point;
+/// a labelled connector (a frame holding its line and label) becomes the line and a board label.
+/// Returns how many it attached.
+fn native_board_connectors(msg: &Kv, json: &mut Value) -> usize {
+    let Some(changes) = msg.get("nodeChanges") else { return 0 };
+    let records: std::collections::HashMap<String, &Kv> = changes.list().iter().filter_map(|n| Some((origin(n.get("guid")?)?, n))).collect();
+    let mut connectors = std::collections::HashMap::new();
+    for node in changes.list() {
+        if node.get("type").and_then(Kv::str) != Some("CONNECTOR") {
+            continue;
+        }
+        let Some(id) = node.get("guid").and_then(origin) else { continue };
+        let parent = node.get("parentIndex").and_then(|p| p.get("guid")).and_then(origin);
+        let Some(to_page) = parent.and_then(|p| page_transform(&records, &p)) else { continue };
+        let end = |key: &str| -> Option<Value> {
+            let e = node.get(key)?;
+            let Some(target) = e.get("endpointNodeID").and_then(origin) else {
+                let p = e.get("position")?;
+                let p = to_page * Point::new(p.get("x").and_then(Kv::f64)?, p.get("y").and_then(Kv::f64)?);
+                return Some(serde_json::json!({"x": p.x, "y": p.y}));
+            };
+            let magnet = e.get("magnet").and_then(Kv::str);
+            let side = match magnet {
+                Some("TOP") => "top",
+                Some("RIGHT") => "right",
+                Some("BOTTOM") => "bottom",
+                Some("LEFT") => "left",
+                _ => "auto",
+            };
+            let mut out = serde_json::json!({"node": target, "side": side});
+            // Without a magnet the end sits where it was put on the layer.
+            if matches!(magnet, None | Some("NONE"))
+                && let Some(r) = e.get("relativePosition")
+                && let Some((x, y)) = r.get("x").and_then(Kv::f64).zip(r.get("y").and_then(Kv::f64))
+            {
+                out["at"] = serde_json::json!([x, y]);
+            }
+            Some(out)
+        };
+        let routing = match node.get("connectorLineStyle").and_then(Kv::str) {
+            Some("ELBOWED") => "elbow",
+            Some("CURVED") => "curved",
+            _ => "straight",
+        };
+        if let Some((from, to)) = end("connectorStart").zip(end("connectorEnd")) {
+            connectors.insert(id, serde_json::json!({"type": "connector", "from": from, "to": to, "routing": routing}));
+        }
+    }
+    if connectors.is_empty() {
+        return 0;
+    }
+    each_tree_layer(json, &mut |layer| {
+        let Some(children) = layer.get_mut("children").and_then(Value::as_array_mut) else { return };
+        let mut i = 0;
+        while i < children.len() {
+            let labelled = layer_origin(&children[i]).is_some_and(|o| connectors.contains_key(o));
+            if let Some([line, label]) = labelled.then(|| split_label(&children[i])).flatten() {
+                children.splice(i..=i, [line, label]);
+                i += 1;
+            }
+            i += 1;
+        }
+    });
+    // The mapped layers' REST ids by origin: a connector's ends name the layers it joins by them.
+    let mut ids = std::collections::HashMap::new();
+    let mut attached = 0;
+    each_layer(json, &mut |layer| {
+        if let (Some(origin), Some(id)) = (layer_origin(layer), layer.get("id").and_then(Value::as_str)) {
+            ids.entry(origin.to_owned()).or_insert_with(|| id.to_owned());
+        }
+    });
+    each_layer(json, &mut |layer| {
+        if layer["type"] != "VECTOR" {
+            return;
+        }
+        let Some(mut board) = layer_origin(layer).and_then(|o| connectors.get(o)).cloned() else { return };
+        for key in ["from", "to"] {
+            if let Some(node) = board[key].get("node").and_then(Value::as_str) {
+                match ids.get(node) {
+                    Some(id) => board[key]["node"] = Value::String(id.clone()),
+                    // A layer left out (or not a layer here) leaves the connector a plain line.
+                    None => return,
+                }
+            }
+        }
+        layer["board"] = board;
+        attached += 1;
+    });
+    attached
+}
+
+/// A REST `relativeTransform` (`[[a, c, e], [b, d, f]]`) as an affine; `None` unless finite.
+fn rest_affine(rt: &Value) -> Option<Affine> {
+    let cell = |r: usize, c: usize| rt.get(r)?.get(c)?.as_f64().filter(|v| v.is_finite());
+    Some(Affine::new([cell(0, 0)?, cell(1, 0)?, cell(0, 1)?, cell(1, 1)?, cell(0, 2)?, cell(1, 2)?]))
+}
+
+/// `t` as a REST `relativeTransform`.
+fn rest_matrix(t: Affine) -> Value {
+    let [a, b, c, d, e, f] = t.as_coeffs();
+    serde_json::json!([[a, c, e], [b, d, f]])
+}
+
+/// A labelled connector the shared mapper drew as a frame holding its line (first), the label's
+/// background (if any) and its text, split into the line, in the frame's place and with its
+/// name, and a board label beside it that hugs the text on that background (the label's padding
+/// follows its font size, as the stand-in pill's does). `None` for anything else, or a label
+/// that is hidden or blank, which keeps the frame as it was.
+fn split_label(frame: &Value) -> Option<[Value; 2]> {
+    let id = frame.get("id")?.as_str()?;
+    let (line, rest) = frame.get("children")?.as_array()?.split_first()?;
+    let text = rest.iter().find(|c| c["type"] == "TEXT")?;
+    let background = rest.iter().find(|c| c["type"] == "RECTANGLE");
+    let shown = |v: &Value| v.get("visible").and_then(Value::as_bool) != Some(false);
+    let ok = frame["type"] == "FRAME"
+        && line["type"] == "VECTOR"
+        && line.get("id").and_then(Value::as_str).is_some_and(|l| l.strip_prefix(id).is_some_and(|l| l.starts_with(';')))
+        && rest.len() == 1 + usize::from(background.is_some())
+        && shown(text)
+        && text.get("characters").and_then(Value::as_str).is_some_and(|c| !c.trim().is_empty());
+    if !ok {
+        return None;
+    }
+    let frame_t = rest_affine(frame.get("relativeTransform")?)?;
+    let opacity = |v: &Value| v.get("opacity").and_then(Value::as_f64).unwrap_or(1.0);
+    let size = |v: &Value| Some((v.get("size")?.get("x")?.as_f64()?, v.get("size")?.get("y")?.as_f64()?));
+    let mut out_line = line.clone();
+    out_line["name"] = frame["name"].clone();
+    out_line["relativeTransform"] = rest_matrix(frame_t * rest_affine(line.get("relativeTransform")?)?);
+    out_line["opacity"] = serde_json::json!(opacity(frame) * opacity(line));
+    out_line["visible"] = serde_json::json!(shown(frame) && shown(line));
+    out_line[craft_fig::rest::FIG_SOURCE_FIELD] = frame[craft_fig::rest::FIG_SOURCE_FIELD].clone();
+
+    let font_size = text.get("style").and_then(|s| s.get("fontSize")).and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0);
+    let (pad_x, pad_y) = (font_size.unwrap_or(16.0) / 2.0, font_size.unwrap_or(16.0) / 4.0);
+    // The label sits where its background (or, without one, its text) was drawn.
+    let shown_background = background.filter(|b| shown(b));
+    let around = shown_background.unwrap_or(text);
+    let (around_w, around_h) = size(around)?;
+    let centre = frame_t * rest_affine(around.get("relativeTransform")?)? * Point::new(around_w / 2.0, around_h / 2.0);
+    let (w, h) = if shown_background.is_some() { (around_w, around_h) } else { (around_w + 2.0 * pad_x, around_h + 2.0 * pad_y) };
+    let mut label_text = text.clone();
+    label_text["relativeTransform"] = rest_matrix(Affine::translate((pad_x, pad_y)));
+    // Fitted inside its background until the label is laid out with the fonts at hand.
+    label_text["size"] = serde_json::json!({"x": (w - 2.0 * pad_x).max(1.0), "y": (h - 2.0 * pad_y).max(1.0)});
+    if let Some(style) = label_text.get_mut("style").and_then(Value::as_object_mut) {
+        style.insert("textAutoResize".into(), serde_json::json!("WIDTH_AND_HEIGHT"));
+        style.insert("textAlignHorizontal".into(), serde_json::json!("CENTER"));
+    }
+    let fills = shown_background.and_then(|b| b.get("fills").cloned()).unwrap_or_else(|| serde_json::json!([]));
+    let radius = background.and_then(|b| b.get("cornerRadius").cloned()).unwrap_or_else(|| serde_json::json!(4.0));
+    let label = serde_json::json!({
+        "id": format!("{id};boardLabel"),
+        "type": "FRAME",
+        "name": "Label",
+        "relativeTransform": rest_matrix(Affine::translate((centre.x - w / 2.0, centre.y - h / 2.0))),
+        "size": {"x": w, "y": h},
+        "opacity": opacity(frame),
+        "visible": shown(frame),
+        "fills": fills,
+        "strokes": [],
+        "cornerRadius": radius,
+        "clipsContent": false,
+        "layoutMode": "HORIZONTAL",
+        "primaryAxisAlignItems": "CENTER",
+        "counterAxisAlignItems": "CENTER",
+        "primaryAxisSizingMode": "AUTO",
+        "counterAxisSizingMode": "AUTO",
+        "paddingTop": pad_y,
+        "paddingRight": pad_x,
+        "paddingBottom": pad_y,
+        "paddingLeft": pad_x,
+        "children": [label_text],
+        "board": {"type": "label", "connector": out_line["id"].clone()}
+    });
+    Some([out_line, label])
+}
+
+/// Take `n` off the count of warning `what` (`what (×count)`, or `what` once), dropping it at none.
+fn uncount(warnings: &mut Vec<String>, what: &str, n: usize) {
+    let Some(i) = warnings.iter().position(|w| w.starts_with(what)) else { return };
+    let count = warnings[i].strip_prefix(what).and_then(|r| r.trim().strip_prefix("(×")?.strip_suffix(')')?.parse::<usize>().ok()).unwrap_or(1);
+    match count.saturating_sub(n) {
+        0 => _ = warnings.remove(i),
+        1 => warnings[i] = what.to_string(),
+        left => warnings[i] = format!("{what} (×{left})"),
+    }
+}
+
+/// The shared snapshot mapper omits a generated text child whose characters are empty. FigCraft
+/// still keeps that empty child on a native shape, matching its prior mapper behavior.
+fn generated_empty_body(node: &Kv) -> bool {
+    fn record<'a, 's>(node: &'a Kv<'s>, field: &str) -> Option<&'a Kv<'s>> {
+        node.get(field)?.get("overrides")?.list().iter().find(|record| {
+            let Some(guids) = record.get("guidPath").and_then(|path| path.get("guids")).map(Kv::list) else { return false };
+            if guids.len() != 1 {
+                return false;
+            }
+            let session = guids[0].get("sessionID").and_then(Kv::f64);
+            let local = guids[0].get("localID").and_then(Kv::f64);
+            session == Some(40_000_000.0) && local == Some(1.0)
+        })
+    }
+    let bounds = node.get("derivedImmutableFrameData");
+    let version = bounds.and_then(|v| v.get("version")).and_then(Kv::f64);
+    if version != Some(1.0) {
+        return false;
+    }
+    let Some(style) = record(node, "nodeGenerationData") else { return false };
+    let Some(_) = record(node, "derivedImmutableFrameData") else { return false };
+    style.get("textData").and_then(|v| v.get("characters")).and_then(Kv::str) == Some("")
+}
+
+/// FigJam's `shapeWithTextType` values that have a corresponding FigCraft board outline.
+pub(super) fn board_shape(kind: &str) -> Option<BoardShape> {
+    Some(match kind {
+        "SQUARE" => BoardShape::Rectangle,
+        "ROUNDED_RECTANGLE" => BoardShape::RoundedRectangle,
+        "ELLIPSE" => BoardShape::Ellipse,
+        "DIAMOND" => BoardShape::Diamond,
+        "TRIANGLE_UP" => BoardShape::Triangle,
+        "TRIANGLE_DOWN" => BoardShape::TriangleDown,
+        "PARALLELOGRAM_RIGHT" => BoardShape::ParallelogramRight,
+        "PARALLELOGRAM_LEFT" => BoardShape::ParallelogramLeft,
+        "TRAPEZOID" => BoardShape::Trapezoid,
+        "PENTAGON" => BoardShape::Pentagon,
+        "HEXAGON" => BoardShape::Hexagon,
+        "OCTAGON" => BoardShape::Octagon,
+        "STAR" => BoardShape::Star,
+        "PLUS" => BoardShape::Plus,
+        "ARROW_LEFT" => BoardShape::ArrowLeft,
+        "ARROW_RIGHT" => BoardShape::ArrowRight,
+        "CHEVRON" => BoardShape::Chevron,
+        "SPEECH_BUBBLE" => BoardShape::SpeechBubble,
+        "ENG_DATABASE" => BoardShape::Database,
+        "DOCUMENT_SINGLE" => BoardShape::Document,
+        "PREDEFINED_PROCESS" => BoardShape::PredefinedProcess,
+        "MANUAL_INPUT" => BoardShape::ManualInput,
+        "INTERNAL_STORAGE" => BoardShape::InternalStorage,
+        _ => return None,
+    })
 }
 
 /// REST importer warnings reworded for a `.fig` import (`None`: drop it).
@@ -55,1706 +962,137 @@ pub(super) fn adapt_warning(w: String) -> Option<String> {
     if w.contains("geometry=paths") {
         return None;
     }
-    if w.contains("without image data") {
-        let count = w.split_whitespace().next().unwrap_or("Some");
-        return Some(format!("{count} image fill(s) whose image isn't in the file show a grey placeholder"));
-    }
     Some(w.replace("the variables JSON", "the file").replace("the file JSON", "the file"))
 }
 
-// ---- small readers ----
+#[cfg(test)]
+mod glass_settings_tests {
+    use super::*;
+    use figcraft_doc::EffectKind;
 
-fn num(n: &Kv, k: &str) -> Option<f64> {
-    n.get(k).and_then(Kv::f64)
-}
-
-fn guid(v: &Kv) -> Option<String> {
-    Some(format!("{}:{}", num(v, "sessionID")? as u64, num(v, "localID")? as u64))
-}
-
-/// A `GUID`-holding reference (`StyleId`, `VariableID`, …): its `guid`.
-fn ref_guid(v: &Kv) -> Option<String> {
-    v.get("guid").and_then(guid).filter(|g| g != NO_STYLE)
-}
-
-fn color(c: &Kv) -> Value {
-    let ch = |k: &str| num(c, k).unwrap_or(0.0);
-    json!({"r": ch("r"), "g": ch("g"), "b": ch("b"), "a": num(c, "a").unwrap_or(1.0)})
-}
-
-fn vec2(v: &Kv) -> Option<Value> {
-    Some(json!({"x": num(v, "x")?, "y": num(v, "y")?}))
-}
-
-fn matrix(m: &Kv) -> Option<Affine> {
-    let c = |k: &str| num(m, k);
-    let a = Affine::new([c("m00")?, c("m10")?, c("m01")?, c("m11")?, c("m02")?, c("m12")?]);
-    a.as_coeffs().iter().all(|x| x.is_finite()).then_some(a)
-}
-
-fn rows(a: Affine) -> Value {
-    let [a, b, c, d, e, f] = a.as_coeffs();
-    json!([[a, c, e], [b, d, f]])
-}
-
-fn copy_num(o: &mut Obj, n: &View, from: &str, to: &str) {
-    if let Some(x) = n.num(from) {
-        o.insert(to.into(), json!(x));
-    }
-}
-
-fn copy_str(o: &mut Obj, n: &View, from: &str, to: &str) {
-    if let Some(s) = n.str(from) {
-        o.insert(to.into(), json!(s));
-    }
-}
-
-/// A node seen through override layers: the last layer with a field wins.
-#[derive(Clone)]
-struct View<'a> {
-    layers: Vec<&'a Kv<'a>>,
-}
-
-impl<'a> View<'a> {
-    fn of(n: &'a Kv<'a>) -> Self {
-        Self { layers: vec![n] }
+    fn guid(local: u64) -> Kv<'static> {
+        Kv::Object(vec![("sessionID", Kv::Uint(1)), ("localID", Kv::Uint(local))])
     }
 
-    fn with(&self, top: impl IntoIterator<Item = &'a Kv<'a>>) -> Self {
-        let mut v = self.clone();
-        v.layers.extend(top);
-        v
+    fn num(x: f64) -> Kv<'static> {
+        Kv::Float(x as f32)
     }
 
-    fn get(&self, k: &str) -> Option<&'a Kv<'a>> {
-        self.layers.iter().rev().find_map(|l| l.get(k))
+    fn glass(fields: Vec<(&'static str, Kv<'static>)>) -> Kv<'static> {
+        let mut fields = fields;
+        fields.insert(0, ("type", Kv::Enum("GLASS")));
+        Kv::Object(fields)
     }
 
-    fn num(&self, k: &str) -> Option<f64> {
-        self.get(k).and_then(Kv::f64)
+    fn node(local: u64, effect: Kv<'static>) -> Kv<'static> {
+        Kv::Object(vec![("guid", guid(local)), ("effects", Kv::Array(vec![effect]))])
     }
 
-    fn str(&self, k: &str) -> Option<&'a str> {
-        self.get(k).and_then(Kv::str)
-    }
-
-    fn flag(&self, k: &str) -> Option<bool> {
-        self.get(k).and_then(Kv::bool)
-    }
-
-    fn list(&self, k: &str) -> &'a [Kv<'a>] {
-        self.get(k).map(Kv::list).unwrap_or_default()
-    }
-}
-
-/// Where an instance's expanded layers are: the overrides and derived layout of the outermost
-/// instance (by id path), the path of the instance being expanded, and the property values.
-#[derive(Clone)]
-struct Inst<'a> {
-    root: String,
-    path: Vec<String>,
-    overrides: Rc<BTreeMap<Vec<String>, Vec<&'a Kv<'a>>>>,
-    props: Rc<BTreeMap<String, &'a Kv<'a>>>,
-    /// Mains being expanded (an instance inside its own main stops there).
-    symbols: Vec<String>,
-}
-
-struct Mapper<'a> {
-    nodes: BTreeMap<String, &'a Kv<'a>>,
-    kids: BTreeMap<String, Vec<(&'a str, String)>>,
-    blobs: Vec<&'a [u8]>,
-    /// Component property definitions: id → (REST name "Name#id", type).
-    prop_defs: BTreeMap<String, (String, &'a str)>,
-    styles: Obj,
-    /// Descriptions of components and component sets (REST `components` / `componentSets`).
-    components: Obj,
-    sets: Obj,
-    warnings: Vec<String>,
-    count: usize,
-}
-
-impl<'a> Mapper<'a> {
-    fn new(msg: &'a Kv<'a>) -> Self {
-        let mut nodes = BTreeMap::new();
-        let mut kids: BTreeMap<String, Vec<(&'a str, String)>> = BTreeMap::new();
-        let mut prop_defs = BTreeMap::new();
-        for n in msg.get("nodeChanges").map(Kv::list).unwrap_or_default() {
-            let Some(id) = n.get("guid").and_then(guid) else { continue };
-            if n.get("phase").and_then(Kv::str) == Some("REMOVED") {
-                continue;
-            }
-            if let Some(p) = n.get("parentIndex")
-                && let Some(parent) = p.get("guid").and_then(guid)
-            {
-                kids.entry(parent).or_default().push((p.get("position").and_then(Kv::str).unwrap_or(""), id.clone()));
-            }
-            for d in n.get("componentPropDefs").map(Kv::list).unwrap_or_default() {
-                if let (Some(did), Some(name), Some(ty)) =
-                    (d.get("id").and_then(guid), d.get("name").and_then(Kv::str), d.get("type").and_then(Kv::str))
-                {
-                    prop_defs.insert(did.clone(), (format!("{name}#{did}"), ty));
-                }
-            }
-            nodes.insert(id, n);
-        }
-        for list in kids.values_mut() {
-            list.sort();
-            list.dedup_by(|a, b| a.1 == b.1);
-        }
-        let blobs =
-            msg.get("blobs").map(Kv::list).unwrap_or_default().iter().map(|b| b.get("bytes").and_then(Kv::bytes).unwrap_or_default()).collect();
-        Self { nodes, kids, blobs, prop_defs, styles: Obj::new(), components: Obj::new(), sets: Obj::new(), warnings: Vec::new(), count: 0 }
-    }
-
-    fn warn(&mut self, w: impl Into<String>) {
-        let w = w.into();
-        if !self.warnings.contains(&w) {
-            self.warnings.push(w);
-        }
-    }
-
-    fn children(&self, id: &str) -> Vec<String> {
-        self.kids.get(id).map(|k| k.iter().map(|(_, c)| c.clone()).collect()).unwrap_or_default()
-    }
-
-    /// The DOCUMENT with its pages.
-    fn document(&mut self) -> Value {
-        let doc_id = self.nodes.iter().find(|(_, n)| n.get("type").and_then(Kv::str) == Some("DOCUMENT")).map(|(id, _)| id.clone());
-        let pages: Vec<String> = match &doc_id {
-            Some(d) => self.children(d),
-            None => self.nodes.iter().filter(|(_, n)| n.get("type").and_then(Kv::str) == Some("CANVAS")).map(|(id, _)| id.clone()).collect(),
+    #[test]
+    fn a_fig_glass_keeps_its_light_refraction_and_bevel() {
+        let msg = Kv::Object(vec![(
+            "nodeChanges",
+            Kv::Array(vec![
+                node(
+                    2,
+                    glass(vec![
+                        ("specularAngle", num(45.0)),
+                        ("specularIntensity", num(0.6)),
+                        ("chromaticAberration", num(0.0)),
+                        ("refractionRadius", num(0.67)),
+                        ("bevelSize", num(1.0)),
+                    ]),
+                ),
+                node(
+                    3,
+                    glass(vec![
+                        ("specularAngle", num(0.0)),
+                        ("specularIntensity", num(80.0)),
+                        ("chromaticAberration", num(0.5)),
+                        ("refractionRadius", num(40.0)),
+                        ("bevelSize", num(1.0)),
+                    ]),
+                ),
+            ]),
+        )]);
+        let mut json = serde_json::json!({"name": "Kit", "document": {"id": "0:0", "type": "DOCUMENT", "children": [
+            {"id": "0:1", "type": "CANVAS", "children": [
+                {"id": "1:2", "name": "Notice", "type": "FRAME", "relativeTransform": [[1, 0, 0], [0, 1, 0]], "size": {"x": 40, "y": 20},
+                 "effects": [{"type": "GLASS", "radius": 80}]},
+                {"id": "1:3", "name": "Mode", "type": "FRAME", "relativeTransform": [[1, 0, 0], [0, 1, 0]], "size": {"x": 40, "y": 20},
+                 "effects": [{"type": "GLASS", "radius": 8}]}
+            ]}
+        ]}});
+        glass_settings(&msg, &mut json);
+        let (doc, _) = crate::rest::import(&json, &crate::rest::no_images).unwrap();
+        let pane = |name: &str| {
+            let EffectKind::Glass(g) = &doc.nodes().find(|n| n.name == name).unwrap().effects[0].kind else { panic!("{name}") };
+            g.sanitized()
         };
-        let mut out = Vec::new();
-        for p in pages {
-            let Some(&n) = self.nodes.get(&p) else { continue };
-            if n.get("type").and_then(Kv::str) != Some("CANVAS") {
-                self.warn("document children other than pages were skipped");
-                continue;
-            }
-            // The hidden page that holds styles, variables and library copies.
-            if n.get("internalOnly").and_then(Kv::bool) == Some(true) {
-                continue;
-            }
-            out.push(self.page(&p, n));
-        }
-        if out.is_empty() {
-            self.warn("the file has no pages");
-        }
-        json!({"id": doc_id.unwrap_or_else(|| "0:0".into()), "type": "DOCUMENT", "children": out})
+        let (notice, mode) = (pane("Notice"), pane("Mode"));
+        // The file's light comes from above and to the side; the editor's default points the other way.
+        assert!(notice.light_angle > 0.0);
+        // A fraction is the bend, a larger radius is how far that bend reaches.
+        assert!(notice.refraction < mode.refraction);
+        assert!(mode.depth > notice.depth);
+        assert!(mode.dispersion > notice.dispersion);
+        // 80 is a percent, not an intensity past full.
+        assert!(mode.light_intensity < 1.0 && mode.light_intensity > notice.light_intensity);
+        assert!(notice.frost > mode.frost);
+    }
+}
+
+#[cfg(test)]
+mod variant_binding_tests {
+    use super::*;
+
+    fn guid(session: u64, local: u64) -> Kv<'static> {
+        Kv::Object(vec![("sessionID", Kv::Uint(session)), ("localID", Kv::Uint(local))])
     }
 
-    fn page(&mut self, id: &str, n: &'a Kv<'a>) -> Value {
-        let v = View::of(n);
-        let mut o = Obj::new();
-        o.insert("id".into(), json!(id));
-        o.insert("type".into(), json!("CANVAS"));
-        copy_str(&mut o, &v, "name", "name");
-        if let Some(c) = v.get("backgroundColor") {
-            o.insert("backgroundColor".into(), color(c));
-        }
-        if let Some(c) = v.get("prototypeBackgroundColor") {
-            o.insert("prototypeBackgrounds".into(), json!([color(c)]));
-        }
-        self.variable_bindings(&mut o, &v);
-        let mut flows: Vec<(&str, Value)> = Vec::new();
-        let mut kids = Vec::new();
-        for c in self.children(id) {
-            if let Some(sp) = self.nodes.get(&c).and_then(|k| k.get("prototypeStartingPoint")) {
-                let name = sp.get("name").and_then(Kv::str).filter(|s| !s.is_empty()).unwrap_or("Flow");
-                flows.push((sp.get("position").and_then(Kv::str).unwrap_or(""), json!({"nodeId": c, "name": name})));
-            }
-            kids.extend(self.layer(&c, None, Affine::IDENTITY, None, 0));
-        }
-        flows.sort_by(|a, b| a.0.cmp(b.0));
-        if !flows.is_empty() {
-            o.insert("flowStartingPoints".into(), Value::Array(flows.into_iter().map(|f| f.1).collect()));
-        }
-        o.insert("children".into(), Value::Array(kids));
-        Value::Object(o)
+    /// The `Mode` variant property bound to string variable `510:79129`, as the kit writes it.
+    fn mode_binding(local: u64) -> Kv<'static> {
+        let alias = Kv::Object(vec![(
+            "value",
+            Kv::Object(vec![(
+                "mapValue",
+                Kv::Object(vec![(
+                    "values",
+                    Kv::Array(vec![Kv::Object(vec![
+                        ("key", Kv::Str("Mode".into())),
+                        ("value", Kv::Object(vec![("value", Kv::Object(vec![("alias", Kv::Object(vec![("guid", guid(510, 79129))]))]))])),
+                    ])]),
+                )]),
+            )]),
+        )]);
+        let expr = Kv::Object(vec![("expressionFunction", Kv::Enum("RESOLVE_VARIANT")), ("expressionArguments", Kv::Array(vec![alias]))]);
+        let entry = Kv::Object(vec![
+            ("variableField", Kv::Enum("VARIANT_PROPERTIES")),
+            ("variableData", Kv::Object(vec![("value", Kv::Object(vec![("expressionValue", expr)]))])),
+        ]);
+        Kv::Object(vec![("guid", guid(1, local)), ("variableConsumptionMap", Kv::Object(vec![("entries", Kv::Array(vec![entry]))]))])
     }
 
-    /// Layer `id` (inside instance `inst` when expanding one) and its subtree. `space`: from the
-    /// parent's coordinates to the enclosing frame's (groups and booleans place their children in
-    /// the frame's space, like the REST JSON). `parent`: the parent's view (grid tracks).
-    fn layer(&mut self, id: &str, inst: Option<&Inst<'a>>, space: Affine, parent: Option<&View<'a>>, depth: usize) -> Option<Value> {
-        if depth > MAX_DEPTH {
-            self.warn(format!("layers nested deeper than {MAX_DEPTH} levels were skipped"));
-            return None;
-        }
-        if self.count >= MAX_NODES {
-            self.warn(format!("the file has more than {MAX_NODES} layers; the rest were skipped"));
-            return None;
-        }
-        let base = *self.nodes.get(id)?;
-        let path = inst.map(|i| [i.path.as_slice(), &[id.to_string()]].concat());
-        let view = match (inst, &path) {
-            (Some(i), Some(p)) => View::of(base).with(i.overrides.get(p).into_iter().flatten().copied()),
-            _ => View::of(base),
+    #[test]
+    fn a_fig_mode_variant_stays_bound_to_its_string_variable() {
+        let msg = Kv::Object(vec![("nodeChanges", Kv::Array(vec![mode_binding(5)]))]);
+        let mut json = serde_json::json!({"name": "Kit", "document": {"id": "0:0", "type": "DOCUMENT", "children": [
+            {"id": "0:1", "type": "CANVAS", "children": [
+                {"id": "1:2", "name": "Mode=Light", "type": "COMPONENT"},
+                {"id": "1:5", "name": "Tab", "type": "INSTANCE", "componentId": "1:2"},
+                {"id": "I9:1;1:5", "name": "Tab copy", "type": "INSTANCE", "componentId": "1:2"}
+            ]}
+        ]}});
+        variant_bindings(&msg, &mut json);
+        let bound = |id: &str| {
+            json["document"]["children"][0]["children"].as_array().unwrap().iter().find(|n| n["id"] == id).unwrap()["boundVariables"]["componentProperties"]["Mode"]["id"].as_str().unwrap().to_string()
         };
-        let rest_id = match (inst, &path) {
-            (Some(i), Some(p)) => format!("I{};{}", i.root, p.join(";")),
-            _ => id.to_string(),
-        };
-        let own = view.str("type").unwrap_or("");
-        let stand = stand_in(own);
-        let ty = match own {
-            "ROUNDED_RECTANGLE" => "RECTANGLE",
-            "SYMBOL" => "COMPONENT",
-            "FRAME" if view.flag("isStateGroup") == Some(true) => "COMPONENT_SET",
-            "FRAME" if view.flag("resizeToFit") == Some(true) => "GROUP",
-            "VARIABLE" | "VARIABLE_SET" => return None,
-            t => stand.map_or(t, |s| s.0),
-        };
-        if let Some((_, what)) = stand {
-            self.warn(format!("{} layers import as {what}", own.to_ascii_lowercase().replace('_', " ")));
-        }
-        self.count += 1;
-        let mut o = Obj::new();
-        o.insert("id".into(), json!(rest_id));
-        o.insert("type".into(), json!(ty));
-        copy_str(&mut o, &view, "name", "name");
-        self.common(&mut o, &view, ty, space, parent);
-        match ty {
-            "TEXT" => self.text(&mut o, &view),
-            "VECTOR" | "STAR" | "REGULAR_POLYGON" => self.geometry(&mut o, &view),
-            "ELLIPSE" => {
-                if let Some(a) = view.get("arcData") {
-                    let arc: Obj =
-                        ["startingAngle", "endingAngle", "innerRadius"].iter().filter_map(|k| Some((k.to_string(), json!(num(a, k)?)))).collect();
-                    o.insert("arcData".into(), Value::Object(arc));
-                }
-            }
-            "BOOLEAN_OPERATION" => {
-                if let Some(op) = view.str("booleanOperation") {
-                    o.insert("booleanOperation".into(), json!(if op == "XOR" { "EXCLUDE" } else { op }));
-                }
-            }
-            _ => {}
-        }
-        if own == "CONNECTOR" {
-            self.connector(&mut o, &view, space);
-        }
-        if ty == "COMPONENT" || ty == "COMPONENT_SET" {
-            self.component(&mut o, &view, &rest_id);
-        }
-        self.prop_refs(&mut o, &view, inst);
-        let child_space = if matches!(ty, "GROUP" | "BOOLEAN_OPERATION") {
-            space * view.get("transform").and_then(matrix).unwrap_or_default()
-        } else {
-            Affine::IDENTITY
-        };
-        let mut kids = Vec::new();
-        if ty == "INSTANCE" {
-            if let Some((sub, sym)) = self.instance(&mut o, &view, id, inst, &rest_id) {
-                for c in self.children(&sym) {
-                    kids.extend(self.layer(&c, Some(&sub), child_space, Some(&view), depth + 1));
-                }
-            }
-        } else {
-            for c in self.children(id) {
-                kids.extend(self.layer(&c, inst, child_space, Some(&view), depth + 1));
-            }
-        }
-        if stand.is_some_and(|s| s.0 == "FRAME") {
-            kids.splice(0..0, self.shape_with_text(&mut o, &view, own, &rest_id));
-            kids.extend(self.inner_text(&o, &view, &rest_id, own == "STICKY"));
-        }
-        if !kids.is_empty() {
-            o.insert("children".into(), Value::Array(kids));
-        }
-        Some(Value::Object(o))
+        assert_eq!(bound("1:5"), "510:79129");
+        assert_eq!(bound("I9:1;1:5"), "510:79129");
+        json["meta"] = serde_json::json!({"variableCollections": {"507:29161": {"id": "507:29161", "name": "Color Scheme", "modes": [{"modeId": "404:0", "name": "Light"}, {"modeId": "404:1", "name": "Dark"}], "defaultModeId": "404:0"}},
+            "variables": {"510:79129": {"id": "510:79129", "name": "Mode", "variableCollectionId": "507:29161", "resolvedType": "STRING", "valuesByMode": {"404:0": "Light", "404:1": "Dark"}}}});
+        let (doc, _) = crate::rest::import(&json, &crate::rest::no_images).unwrap();
+        let tab = doc.nodes().find(|n| n.name == "Tab").unwrap();
+        assert_eq!(tab.bound.get("componentProperties/Mode").map(String::as_str), Some("510:79129"));
     }
-
-    /// A non-rectangular shape-with-text's shape, as a vector under its frame (which gives up its
-    /// paints to it).
-    fn shape_with_text(&mut self, o: &mut Obj, v: &View<'a>, own: &str, rest_id: &str) -> Option<Value> {
-        let shape = v.str("shapeWithTextType").unwrap_or("SQUARE");
-        let outlined = !v.list("fillGeometry").is_empty() || !v.list("strokeGeometry").is_empty();
-        if own != "SHAPE_WITH_TEXT" || matches!(shape, "SQUARE" | "ROUNDED_RECTANGLE") || !outlined || self.count >= MAX_NODES {
-            return None;
-        }
-        let mut s = Obj::new();
-        s.insert("id".into(), json!(format!("{rest_id};shape")));
-        s.insert("type".into(), json!("VECTOR"));
-        s.insert("name".into(), json!(shape.to_ascii_lowercase().replace('_', " ")));
-        for k in ["size", "strokeWeight", "strokeAlign", "strokeJoin", "strokeDashes"] {
-            if let Some(x) = o.get(k) {
-                s.insert(k.into(), x.clone());
-            }
-        }
-        for k in ["fills", "strokes"] {
-            s.insert(k.into(), o.insert(k.into(), json!([])).unwrap_or_else(|| json!([])));
-        }
-        s.insert("relativeTransform".into(), rows(Affine::IDENTITY));
-        self.geometry(&mut s, v);
-        if !s.contains_key("fillGeometry") && !s.contains_key("strokeGeometry") {
-            // Damaged outlines: the frame keeps its paints and box.
-            for k in ["fills", "strokes"] {
-                o.insert(k.into(), s.remove(k).unwrap_or_else(|| json!([])));
-            }
-            return None;
-        }
-        self.count += 1;
-        Some(Value::Object(s))
-    }
-
-    /// The text a stand-in frame holds (a sticky note's, a shape's, a table cell's) as a text
-    /// layer filling it, inset a little; centred unless it's a note.
-    fn inner_text(&mut self, o: &Obj, v: &View<'a>, rest_id: &str, note: bool) -> Option<Value> {
-        let chars = own_text(v)?;
-        if self.count >= MAX_NODES {
-            return None;
-        }
-        self.count += 1;
-        let size = |k: &str| o.get("size").and_then(|s| s.get(k)).and_then(Value::as_f64).unwrap_or(0.0);
-        let (w, h) = (size("x"), size("y"));
-        let pad = (w.min(h) / 4.0).clamp(0.0, 16.0);
-        let mut t = Obj::new();
-        t.insert("id".into(), json!(format!("{rest_id};text")));
-        t.insert("type".into(), json!("TEXT"));
-        t.insert("name".into(), json!(chars.chars().take(40).collect::<String>()));
-        t.insert("size".into(), json!({"x": (w - 2.0 * pad).max(1.0), "y": (h - 2.0 * pad).max(1.0)}));
-        t.insert("relativeTransform".into(), rows(Affine::translate((pad, pad))));
-        self.text(&mut t, v);
-        if let Some(Value::Object(st)) = t.get_mut("style") {
-            let (hor, ver) = if note { ("LEFT", "TOP") } else { ("CENTER", "CENTER") };
-            st.entry("textAlignHorizontal").or_insert_with(|| json!(hor));
-            st.entry("textAlignVertical").or_insert_with(|| json!(ver));
-            st.insert("textAutoResize".into(), json!("NONE"));
-        }
-        Some(Value::Object(t))
-    }
-
-    /// A connector's end caps, and when it has no saved outline or network a straight line
-    /// between its ends: free points, or a point (the centre unless given) of a sibling layer.
-    fn connector(&mut self, o: &mut Obj, v: &View<'a>, space: Affine) {
-        for (from, to) in [("connectorStartCap", "strokeCapStart"), ("connectorEndCap", "strokeCapEnd")] {
-            if let Some(c) = v.str(from) {
-                o.insert(to.into(), json!(cap_name(c)));
-            }
-        }
-        if own_text(v).is_some() {
-            self.warn("connector labels were skipped");
-        }
-        if ["vectorNetwork", "fillGeometry", "strokeGeometry"].iter().any(|k| o.contains_key(*k)) {
-            return;
-        }
-        let parent = v.get("parentIndex").and_then(|p| p.get("guid")).and_then(guid);
-        let end = |k: &str| -> Option<Point> {
-            let e = v.get(k)?;
-            let p = match e.get("endpointNodeID").and_then(guid).filter(|g| g != NO_STYLE) {
-                Some(id) => {
-                    let n = *self.nodes.get(&id)?;
-                    // Only siblings share the connector's coordinates.
-                    if n.get("parentIndex").and_then(|p| p.get("guid")).and_then(guid) != parent {
-                        return None;
-                    }
-                    let (w, h) = n.get("size").map_or((0.0, 0.0), |s| (num(s, "x").unwrap_or(0.0), num(s, "y").unwrap_or(0.0)));
-                    let (rx, ry) = e.get("relativePosition").and_then(|r| Some((num(r, "x")?, num(r, "y")?))).unwrap_or((0.5, 0.5));
-                    n.get("transform").and_then(matrix).unwrap_or_default() * Point::new(w * rx, h * ry)
-                }
-                None => e.get("position").and_then(|p| Some(Point::new(num(p, "x")?, num(p, "y")?)))?,
-            };
-            (p.x.is_finite() && p.y.is_finite()).then_some(p)
-        };
-        let (Some(a), Some(b)) = (end("connectorStart"), end("connectorEnd")) else {
-            self.warn("connectors whose ends can't be placed are empty");
-            return;
-        };
-        if v.str("connectorLineStyle").is_some_and(|s| s != "STRAIGHT") {
-            self.warn("elbowed and curved connectors without a saved path import as straight lines");
-        }
-        let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
-        o.insert("relativeTransform".into(), rows(space * Affine::translate((x0, y0))));
-        o.insert("size".into(), json!({"x": (a.x - b.x).abs(), "y": (a.y - b.y).abs()}));
-        o.insert(
-            "vectorNetwork".into(),
-            json!({"vertices": [{"x": a.x - x0, "y": a.y - y0}, {"x": b.x - x0, "y": b.y - y0}], "segments": [{"a": 0, "b": 1}]}),
-        );
-    }
-
-    /// Fields every layer type shares.
-    fn common(&mut self, o: &mut Obj, v: &View<'a>, ty: &str, space: Affine, parent: Option<&View<'a>>) {
-        for (from, to) in [("visible", "visible"), ("locked", "locked"), ("mask", "isMask")] {
-            if let Some(b) = v.flag(from) {
-                o.insert(to.into(), json!(b));
-            }
-        }
-        if let Some(m) = v.str("maskType") {
-            o.insert("maskType".into(), json!(if m == "OUTLINE" { "VECTOR" } else { m }));
-        }
-        copy_num(o, v, "opacity", "opacity");
-        if let Some(b) = v.str("blendMode").filter(|b| *b != "UNSET") {
-            o.insert("blendMode".into(), json!(b));
-        }
-        if let Some(s) = v.get("size").and_then(vec2) {
-            o.insert("size".into(), s);
-        }
-        let t = v.get("transform").and_then(matrix).unwrap_or_default();
-        o.insert("relativeTransform".into(), rows(space * t));
-        // Paints, from the shared style when one is linked (the layer's own copy can be stale).
-        let mut styles = Obj::new();
-        let fill_style = self.style(v, "styleIdForFill", "inheritFillStyleID", "fill", &mut styles);
-        let fills = fill_style.map_or_else(|| v.list("fillPaints"), |s| s.get("fillPaints").map(Kv::list).unwrap_or_default());
-        o.insert("fills".into(), Value::Array(fills.iter().filter_map(paint).collect()));
-        let stroke_style = self.style(v, "styleIdForStrokeFill", "inheritFillStyleIDForStroke", "stroke", &mut styles);
-        let strokes = stroke_style.map_or_else(|| v.list("strokePaints"), |s| s.get("fillPaints").map(Kv::list).unwrap_or_default());
-        o.insert("strokes".into(), Value::Array(strokes.iter().filter_map(paint).collect()));
-        let effect_style = self.style(v, "styleIdForEffect", "inheritEffectStyleID", "effect", &mut styles);
-        let effects = effect_style.map_or_else(|| v.list("effects"), |s| s.get("effects").map(Kv::list).unwrap_or_default());
-        if !effects.is_empty() {
-            o.insert("effects".into(), Value::Array(effects.iter().filter_map(effect).collect()));
-        }
-        let grid_style = self.style(v, "styleIdForGrid", "inheritGridStyleID", "grid", &mut styles);
-        let grids = grid_style.map_or_else(|| v.list("layoutGrids"), |s| s.get("layoutGrids").map(Kv::list).unwrap_or_default());
-        if !grids.is_empty() {
-            o.insert("layoutGrids".into(), Value::Array(grids.iter().map(layout_grid).collect()));
-        }
-        if ty == "TEXT" {
-            self.style(v, "styleIdForText", "inheritTextStyleID", "text", &mut styles);
-        }
-        if !styles.is_empty() {
-            o.insert("styles".into(), Value::Object(styles));
-        }
-        stroke(o, v);
-        copy_num(o, v, "cornerRadius", "cornerRadius");
-        copy_num(o, v, "cornerSmoothing", "cornerSmoothing");
-        if v.flag("rectangleCornerRadiiIndependent") == Some(true) {
-            let r = |k: &str| v.num(k).unwrap_or(0.0);
-            o.insert(
-                "rectangleCornerRadii".into(),
-                json!([
-                    r("rectangleTopLeftCornerRadius"),
-                    r("rectangleTopRightCornerRadius"),
-                    r("rectangleBottomRightCornerRadius"),
-                    r("rectangleBottomLeftCornerRadius")
-                ]),
-            );
-        }
-        let constraint = |k: &str, min: &'static str, max: &'static str, both: &'static str| match v.str(k) {
-            Some("CENTER") => "CENTER",
-            Some("MAX" | "FIXED_MAX") => max,
-            Some("STRETCH") => both,
-            Some("SCALE") => "SCALE",
-            _ => min,
-        };
-        o.insert(
-            "constraints".into(),
-            json!({
-                "horizontal": constraint("horizontalConstraint", "LEFT", "RIGHT", "LEFT_RIGHT"),
-                "vertical": constraint("verticalConstraint", "TOP", "BOTTOM", "TOP_BOTTOM"),
-            }),
-        );
-        if matches!(ty, "FRAME" | "COMPONENT" | "COMPONENT_SET" | "INSTANCE" | "SECTION") {
-            o.insert("clipsContent".into(), json!(!v.flag("frameMaskDisabled").unwrap_or(false)));
-            self.auto_layout(o, v);
-        }
-        child_layout(o, v, parent);
-        let exports: Vec<Value> = v.list("exportSettings").iter().map(export_setting).collect();
-        if !exports.is_empty() {
-            o.insert("exportSettings".into(), Value::Array(exports));
-        }
-        if let Some(b) = v.flag("sectionContentsHidden") {
-            o.insert("sectionContentsHidden".into(), json!(b));
-        }
-        self.prototype(o, v);
-        self.variable_bindings(o, v);
-    }
-
-    /// The style node a layer links in `key` (or the older `legacy` field), recorded for the REST
-    /// `styles` map under `slot`.
-    fn style(&mut self, v: &View<'a>, key: &str, legacy: &str, slot: &str, out: &mut Obj) -> Option<&'a Kv<'a>> {
-        let id = v.get(key).and_then(ref_guid).or_else(|| v.get(legacy).and_then(guid).filter(|g| g != NO_STYLE))?;
-        let node = *self.nodes.get(&id)?;
-        node.get("styleType").and_then(Kv::str)?;
-        out.insert(slot.into(), json!(id));
-        if !self.styles.contains_key(&id) {
-            let name = node.get("name").and_then(Kv::str).unwrap_or("Style");
-            let desc = node.get("styleDescription").or_else(|| node.get("description")).and_then(Kv::str).unwrap_or("");
-            self.styles.insert(id, json!({"name": name, "description": desc}));
-        }
-        Some(node)
-    }
-
-    fn auto_layout(&mut self, o: &mut Obj, v: &View<'a>) {
-        let Some(mode) = v.str("stackMode").filter(|m| matches!(*m, "HORIZONTAL" | "VERTICAL" | "GRID")) else { return };
-        o.insert("layoutMode".into(), json!(mode));
-        copy_num(o, v, "stackSpacing", "itemSpacing");
-        copy_num(o, v, "stackCounterSpacing", "counterAxisSpacing");
-        if v.str("stackWrap") == Some("WRAP") {
-            o.insert("layoutWrap".into(), json!("WRAP"));
-        }
-        if v.str("stackCounterAlignContent") == Some("SPACE_BETWEEN") {
-            o.insert("counterAxisAlignContent".into(), json!("SPACE_BETWEEN"));
-        }
-        let (h, vert) = (v.num("stackHorizontalPadding").unwrap_or(0.0), v.num("stackVerticalPadding").unwrap_or(0.0));
-        o.insert("paddingLeft".into(), json!(h));
-        o.insert("paddingTop".into(), json!(vert));
-        o.insert("paddingRight".into(), json!(v.num("stackPaddingRight").unwrap_or(h)));
-        o.insert("paddingBottom".into(), json!(v.num("stackPaddingBottom").unwrap_or(vert)));
-        let main = match v.str("stackPrimaryAlignItems").or_else(|| v.str("stackJustify")) {
-            Some("CENTER") => "CENTER",
-            Some("MAX") => "MAX",
-            Some("SPACE_BETWEEN" | "SPACE_EVENLY" | "SPACE_AROUND" | "SPACE_EVENLY_CSS") => "SPACE_BETWEEN",
-            _ => "MIN",
-        };
-        o.insert("primaryAxisAlignItems".into(), json!(main));
-        let cross = match v.str("stackCounterAlignItems").or_else(|| v.str("stackAlign")) {
-            Some("CENTER") => "CENTER",
-            Some("MAX") => "MAX",
-            Some("BASELINE") => "BASELINE",
-            _ => "MIN",
-        };
-        o.insert("counterAxisAlignItems".into(), json!(cross));
-        let sizing = |k: &str| if v.str(k).is_some_and(|s| s.starts_with("RESIZE_TO_FIT")) { "AUTO" } else { "FIXED" };
-        o.insert("primaryAxisSizingMode".into(), json!(sizing("stackPrimarySizing")));
-        o.insert("counterAxisSizingMode".into(), json!(sizing("stackCounterSizing")));
-        if let Some(b) = v.flag("bordersTakeSpace") {
-            o.insert("strokesIncludedInLayout".into(), json!(b));
-        }
-        if let Some(b) = v.flag("stackReverseZIndex") {
-            o.insert("itemReverseZIndex".into(), json!(b));
-        }
-        if mode == "GRID" {
-            copy_num(o, v, "gridColumnGap", "gridColumnGap");
-            copy_num(o, v, "gridRowGap", "gridRowGap");
-            o.insert("gridColumnCount".into(), json!(tracks(v, "gridColumns").len()));
-            o.insert("gridRowCount".into(), json!(tracks(v, "gridRows").len()));
-            let sizes = ["gridColumnsSizing", "gridRowsSizing"]
-                .iter()
-                .flat_map(|k| v.get(k).and_then(|m| m.get("entries")).map(Kv::list).unwrap_or_default());
-            let flexible = sizes.into_iter().all(|e| {
-                let t = e.get("trackSize");
-                ["minSizing", "maxSizing"]
-                    .iter()
-                    .all(|s| t.and_then(|t| t.get(s)).and_then(|s| s.get("type")).and_then(Kv::str).is_none_or(|x| x == "FLEX"))
-            });
-            if !flexible {
-                self.warn("grid tracks of fixed or content size import as equal tracks");
-            }
-        }
-    }
-
-    fn text(&mut self, o: &mut Obj, v: &View<'a>) {
-        let style_node = v
-            .get("styleIdForText")
-            .and_then(ref_guid)
-            .or_else(|| v.get("inheritTextStyleID").and_then(guid))
-            .and_then(|s| self.nodes.get(&s).copied());
-        let sv = v.with(style_node.filter(|s| s.get("styleType").and_then(Kv::str) == Some("TEXT")));
-        let td = v.get("textData");
-        let chars = td.and_then(|t| t.get("characters")).and_then(Kv::str).unwrap_or("");
-        o.insert("characters".into(), json!(chars));
-        let mut style = text_style(&sv, None);
-        for k in ["textAlignHorizontal", "textAlignVertical", "textAutoResize", "textTruncation"] {
-            copy_str(&mut style, v, k, k);
-        }
-        if let Some(n) = v.num("maxLines").filter(|n| *n >= 1.0) {
-            style.insert("maxLines".into(), json!(n));
-        }
-        let size = sv.num("fontSize");
-        if let Some(b) = o.get_mut("style").and_then(|s| s.get_mut("boundVariables")).map(Value::take) {
-            style.insert("boundVariables".into(), b);
-        }
-        o.insert("style".into(), Value::Object(style));
-        let Some(td) = td else { return };
-        let ids: Vec<u64> = td.get("characterStyleIDs").map(Kv::list).unwrap_or_default().iter().filter_map(Kv::f64).map(|i| i as u64).collect();
-        if ids.iter().any(|i| *i != 0) {
-            let mut table = Obj::new();
-            for e in td.get("styleOverrideTable").map(Kv::list).unwrap_or_default() {
-                let Some(sid) = num(e, "styleID") else { continue };
-                let mut s = text_style(&View::of(e), size);
-                if let Some(fills) = e.get("fillPaints") {
-                    s.insert("fills".into(), Value::Array(fills.list().iter().filter_map(paint).collect()));
-                }
-                table.insert((sid as u64).to_string(), Value::Object(s));
-            }
-            o.insert("characterStyleOverrides".into(), json!(ids));
-            o.insert("styleOverrideTable".into(), Value::Object(table));
-        }
-        let lines: Vec<&str> = td
-            .get("lines")
-            .map(Kv::list)
-            .unwrap_or_default()
-            .iter()
-            .map(|l| match l.get("lineType").and_then(Kv::str) {
-                Some("ORDERED_LIST") => "ORDERED",
-                Some("UNORDERED_LIST") => "UNORDERED",
-                _ => "NONE",
-            })
-            .collect();
-        if lines.iter().any(|l| *l != "NONE") {
-            o.insert("lineTypes".into(), json!(lines));
-        }
-    }
-
-    /// `fillGeometry` / `strokeGeometry` as SVG path data, and star/polygon parameters.
-    fn geometry(&mut self, o: &mut Obj, v: &View<'a>) {
-        for key in ["fillGeometry", "strokeGeometry"] {
-            let mut out = Vec::new();
-            for p in v.list(key) {
-                let Some(blob) = num(p, "commandsBlob").and_then(|i| self.blobs.get(i as usize)).copied() else { continue };
-                let Some(d) = svg_path(blob) else {
-                    self.warn("damaged vector geometry was skipped");
-                    continue;
-                };
-                if d.is_empty() {
-                    continue;
-                }
-                let winding = if p.get("windingRule").and_then(Kv::str) == Some("ODD") { "EVENODD" } else { "NONZERO" };
-                out.push(json!({"path": d, "windingRule": winding}));
-            }
-            if !out.is_empty() {
-                o.insert(key.into(), Value::Array(out));
-            }
-        }
-        let vector = o.get("type").and_then(Value::as_str) == Some("VECTOR");
-        if vector && !self.network(o, v) && !o.contains_key("fillGeometry") && !o.contains_key("strokeGeometry") && v.str("type") != Some("CONNECTOR")
-        {
-            self.warn("vectors without geometry are empty");
-        }
-        if !vector {
-            copy_num(o, v, "count", "pointCount");
-            copy_num(o, v, "starInnerScale", "innerRadius");
-        }
-    }
-
-    /// The editable network of `vectorData` as `vectorNetwork` (the REST importer's extension),
-    /// scaled to the layer's size, with per-point corner radii, handle mirroring and end caps.
-    /// False when there's none or it's damaged (the outlines stand in).
-    fn network(&mut self, o: &mut Obj, v: &View<'a>) -> bool {
-        let Some(vd) = v.get("vectorData") else { return false };
-        let Some(blob) = num(vd, "vectorNetworkBlob").and_then(|i| self.blobs.get(i as usize)).copied() else { return false };
-        let Some(net) = network::decode(blob) else {
-            self.warn("damaged vector networks import as outlines");
-            return false;
-        };
-        // An open path shows its fill, which regions can't hold: the outline keeps the look.
-        let fills_shown =
-            o.get("fills").and_then(Value::as_array).is_some_and(|f| f.iter().any(|p| p.get("visible").and_then(Value::as_bool) != Some(false)));
-        if net.segments.is_empty() || (net.regions.is_empty() && fills_shown && o.contains_key("fillGeometry")) {
-            return false;
-        }
-        let styles: BTreeMap<u64, &Kv> =
-            vd.get("styleOverrideTable").map(Kv::list).unwrap_or_default().iter().filter_map(|s| Some((num(s, "styleID")? as u64, s))).collect();
-        let style = |id: u32| styles.get(&u64::from(id)).copied().filter(|_| id != 0);
-        let scale = |k: &str| {
-            let (size, norm) = (v.get("size").and_then(|s| num(s, k)), vd.get("normalizedSize").and_then(|s| num(s, k)));
-            size.zip(norm).filter(|(s, n)| s.is_finite() && *n > 1e-9).map_or(1.0, |(s, n)| s / n)
-        };
-        let (sx, sy) = (scale("x"), scale("y"));
-        let vertices: Vec<Value> = net
-            .vertices
-            .iter()
-            .map(|p| {
-                let mut out = json!({"x": p.x * sx, "y": p.y * sy});
-                let st = style(p.style);
-                if let Some(r) = st.and_then(|s| num(s, "cornerRadius")).filter(|r| *r > 0.0) {
-                    out["radius"] = json!(r);
-                }
-                match st.and_then(|s| s.get("handleMirroring")).and_then(Kv::str) {
-                    Some("ANGLE") => out["mirror"] = json!("angle"),
-                    Some("ANGLE_AND_LENGTH") => out["mirror"] = json!("angleAndLength"),
-                    Some("NONE") => out["mirror"] = json!("none"),
-                    _ => {}
-                }
-                out
-            })
-            .collect();
-        let segments: Vec<Value> =
-            net.segments.iter().map(|s| json!({"a": s.a, "b": s.b, "ta": [s.ta.0 * sx, s.ta.1 * sy], "tb": [s.tb.0 * sx, s.tb.1 * sy]})).collect();
-        let regions: Vec<Value> =
-            net.regions.iter().map(|r| json!({"loops": r.loops, "winding": if r.non_zero { "nonZero" } else { "evenOdd" }})).collect();
-        if net.regions.iter().any(|r| style(r.style).is_some_and(|s| s.get("fillPaints").is_some())) {
-            self.warn("filled areas of a vector with their own fill use the layer's fill");
-        }
-        let join = v.str("strokeJoin");
-        if net.vertices.iter().any(|p| style(p.style).and_then(|s| s.get("strokeJoin")).and_then(Kv::str).is_some_and(|j| Some(j) != join)) {
-            self.warn("points with their own stroke join use the layer's");
-        }
-        // The stroke starts at the first end point and stops at the last (as the editor draws it).
-        let mut degree = vec![0usize; net.vertices.len()];
-        for s in &net.segments {
-            for i in [s.a, s.b] {
-                if let Some(d) = degree.get_mut(i) {
-                    *d += 1;
-                }
-            }
-        }
-        let ends: Vec<usize> = (0..degree.len()).filter(|i| degree.get(*i) == Some(&1)).collect();
-        let cap =
-            |i: Option<&usize>| i.and_then(|i| net.vertices.get(*i)).and_then(|p| style(p.style)).and_then(|s| s.get("strokeCap")).and_then(Kv::str);
-        let (first, last) = (cap(ends.first()), cap(ends.last()));
-        if first.is_some() || last.is_some() {
-            let node = v.str("strokeCap").unwrap_or("NONE");
-            o.insert("strokeCapStart".into(), json!(cap_name(first.unwrap_or(node))));
-            o.insert("strokeCapEnd".into(), json!(cap_name(last.unwrap_or(node))));
-        }
-        o.insert("vectorNetwork".into(), json!({"vertices": vertices, "segments": segments, "regions": regions}));
-        true
-    }
-
-    /// Component property definitions and description.
-    fn component(&mut self, o: &mut Obj, v: &View<'a>, id: &str) {
-        let mut defs = Obj::new();
-        for d in v.list("componentPropDefs") {
-            if d.get("isDeleted").and_then(Kv::bool) == Some(true) {
-                continue;
-            }
-            let Some((name, ty)) = d.get("id").and_then(guid).and_then(|i| self.prop_defs.get(&i).cloned()) else { continue };
-            let init = d.get("initialValue");
-            let def = match ty {
-                "BOOL" => json!({"type": "BOOLEAN", "defaultValue": init.and_then(|i| i.get("boolValue")).and_then(Kv::bool).unwrap_or(true)}),
-                "TEXT" => json!({"type": "TEXT", "defaultValue": init.and_then(prop_text).unwrap_or("")}),
-                "INSTANCE_SWAP" => match init.and_then(|i| i.get("guidValue")).and_then(guid) {
-                    Some(g) => json!({"type": "INSTANCE_SWAP", "defaultValue": g}),
-                    None => continue,
-                },
-                "VARIANT" => json!({"type": "VARIANT"}),
-                _ => {
-                    self.warn(format!("{} component properties are not supported and were skipped", ty.to_ascii_lowercase()));
-                    continue;
-                }
-            };
-            defs.insert(name, def);
-        }
-        if !defs.is_empty() {
-            o.insert("componentPropertyDefinitions".into(), Value::Object(defs));
-        }
-        if let Some(d) = v.str("symbolDescription").or_else(|| v.str("description")).filter(|d| !d.is_empty()) {
-            let into = if o.get("type").and_then(Value::as_str) == Some("COMPONENT_SET") { &mut self.sets } else { &mut self.components };
-            into.insert(id.to_string(), json!({"description": d}));
-        }
-    }
-
-    /// A layer's component property references, and inside an instance the values they take.
-    fn prop_refs(&mut self, o: &mut Obj, v: &View<'a>, inst: Option<&Inst<'a>>) {
-        let mut refs = Obj::new();
-        for e in v.get("parameterConsumptionMap").and_then(|m| m.get("entries")).map(Kv::list).unwrap_or_default() {
-            let field = match e.get("variableField").and_then(Kv::str) {
-                Some("VISIBLE") => "visible",
-                Some("TEXT_DATA") => "characters",
-                Some("OVERRIDDEN_SYMBOL_ID") => "mainComponent",
-                _ => continue,
-            };
-            let Some(def) =
-                e.get("variableData").and_then(|d| d.get("value")).and_then(|x| x.get("propRefValue")).and_then(|p| p.get("defId")).and_then(guid)
-            else {
-                continue;
-            };
-            if let Some((name, _)) = self.prop_defs.get(&def) {
-                refs.insert(field.into(), json!(name));
-            }
-            let Some(val) = inst.and_then(|i| i.props.get(&def)) else { continue };
-            match field {
-                "visible" => {
-                    if let Some(b) = val.get("boolValue").and_then(Kv::bool) {
-                        o.insert("visible".into(), json!(b));
-                    }
-                }
-                "characters" => {
-                    if let Some(t) = prop_text(val) {
-                        o.insert("characters".into(), json!(t));
-                    }
-                }
-                _ => {}
-            }
-        }
-        if !refs.is_empty() {
-            o.insert("componentPropertyReferences".into(), Value::Object(refs));
-        }
-    }
-
-    /// An instance's main and properties; the context its expanded layers are built in.
-    fn instance(&mut self, o: &mut Obj, v: &View<'a>, id: &str, outer: Option<&Inst<'a>>, rest_id: &str) -> Option<(Inst<'a>, String)> {
-        let sd = v.get("symbolData");
-        let mut sym = v.get("overriddenSymbolID").and_then(guid).or_else(|| sd.and_then(|s| s.get("symbolID")).and_then(guid));
-        // An instance swap property value picks the main.
-        if let Some(i) = outer
-            && let Some(def) = prop_ref(v, "OVERRIDDEN_SYMBOL_ID")
-            && let Some(g) = i.props.get(&def).and_then(|p| p.get("guidValue")).and_then(guid)
-        {
-            sym = Some(g);
-        }
-        let Some(sym) = sym else {
-            self.warn("instances without a main component were imported as empty frames");
-            return None;
-        };
-        o.insert("componentId".into(), json!(sym));
-        let assignments = v.list("componentPropAssignments");
-        let mut props = Obj::new();
-        for a in assignments {
-            let Some((name, ty)) = a.get("defID").and_then(guid).and_then(|d| self.prop_defs.get(&d).cloned()) else { continue };
-            let val = a.get("value");
-            let p = match ty {
-                "BOOL" => val.and_then(|x| x.get("boolValue")).and_then(Kv::bool).map(|b| json!({"type": "BOOLEAN", "value": b})),
-                "TEXT" => val.and_then(prop_text).map(|t| json!({"type": "TEXT", "value": t})),
-                "INSTANCE_SWAP" => val.and_then(|x| x.get("guidValue")).and_then(guid).map(|g| json!({"type": "INSTANCE_SWAP", "value": g})),
-                _ => None,
-            };
-            if let Some(p) = p {
-                props.insert(name, p);
-            }
-        }
-        if !props.is_empty() {
-            o.insert("componentProperties".into(), Value::Object(props));
-        }
-        if !self.nodes.contains_key(&sym) {
-            self.warn("instances of components that aren't in the file show no layers");
-            return None;
-        }
-        if outer.is_some_and(|i| i.symbols.contains(&sym)) {
-            return None;
-        }
-        // Overrides by id path below this instance (the instance itself is addressed by its main's id).
-        let own_path: Vec<String> = outer.map(|i| [i.path.as_slice(), &[id.to_string()]].concat()).unwrap_or_default();
-        let mut overrides: BTreeMap<Vec<String>, Vec<&'a Kv<'a>>> = outer.map(|i| (*i.overrides).clone()).unwrap_or_default();
-        let lists = [sd.and_then(|s| s.get("symbolOverrides")).map(Kv::list).unwrap_or_default(), v.list("derivedSymbolData")];
-        for (layer, list) in lists.into_iter().enumerate() {
-            for ov in list {
-                let rel: Vec<String> =
-                    ov.get("guidPath").and_then(|g| g.get("guids")).map(Kv::list).unwrap_or_default().iter().filter_map(guid).collect();
-                if rel.is_empty() || rel == [sym.clone()] {
-                    continue;
-                }
-                let e = overrides.entry([own_path.as_slice(), &rel].concat()).or_default();
-                // The outer instance's overrides win over this one's own; derived layout comes last.
-                if layer == 0 && outer.is_some() {
-                    e.insert(0, ov);
-                } else {
-                    e.push(ov);
-                }
-            }
-        }
-        let mut all_props: BTreeMap<String, &'a Kv<'a>> = outer.map(|i| (*i.props).clone()).unwrap_or_default();
-        for a in assignments {
-            if let (Some(d), Some(val)) = (a.get("defID").and_then(guid), a.get("value")) {
-                all_props.entry(d).or_insert(val);
-            }
-        }
-        let mut symbols = outer.map(|i| i.symbols.clone()).unwrap_or_default();
-        symbols.push(sym.clone());
-        let root = outer.map_or_else(|| rest_id.to_string(), |i| i.root.clone());
-        Some((Inst { root, path: own_path, overrides: Rc::new(overrides), props: Rc::new(all_props), symbols }, sym))
-    }
-
-    fn prototype(&mut self, o: &mut Obj, v: &View<'a>) {
-        let mut list = Vec::new();
-        for it in v.list("prototypeInteractions") {
-            if it.get("isDeleted").and_then(Kv::bool) == Some(true) {
-                continue;
-            }
-            if let Some(i) = self.interaction(it) {
-                list.push(i);
-            }
-        }
-        if !list.is_empty() {
-            o.insert("interactions".into(), Value::Array(list));
-        }
-        let overflow = match v.str("scrollDirection") {
-            Some("HORIZONTAL") => Some("HORIZONTAL_SCROLLING"),
-            Some("VERTICAL") => Some("VERTICAL_SCROLLING"),
-            Some("BOTH") => Some("HORIZONTAL_AND_VERTICAL_SCROLLING"),
-            _ => None,
-        };
-        if let Some(d) = overflow {
-            o.insert("overflowDirection".into(), json!(d));
-        }
-        let behavior = match v.str("scrollBehavior") {
-            Some("FIXED_WHEN_CHILD_OF_SCROLLING_FRAME") => Some("FIXED"),
-            Some("STICKY_SCROLLS") => Some("STICKY_SCROLLS"),
-            _ => None,
-        };
-        if let Some(b) = behavior {
-            o.insert("scrollBehavior".into(), json!(b));
-        }
-        copy_str(o, v, "overlayPositionType", "overlayPositionType");
-        copy_str(o, v, "overlayBackgroundInteraction", "overlayBackgroundInteraction");
-        if let Some(a) = v.get("overlayBackgroundAppearance") {
-            let ty = a.get("backgroundType").and_then(Kv::str).unwrap_or("NONE");
-            o.insert("overlayBackground".into(), json!({"type": ty, "color": a.get("backgroundColor").map_or(Value::Null, color)}));
-        }
-    }
-
-    fn interaction(&mut self, it: &Kv) -> Option<Value> {
-        let ev = it.get("event");
-        let ty = match ev.and_then(|e| e.get("interactionType")).and_then(Kv::str).unwrap_or("ON_CLICK") {
-            "DRAG" => "ON_DRAG",
-            "MOUSE_IN" => "MOUSE_ENTER",
-            "MOUSE_OUT" => "MOUSE_LEAVE",
-            t => t,
-        };
-        let mut trigger = json!({"type": ty});
-        if let Some(t) = ev.and_then(|e| num(e, "transitionTimeout")) {
-            // Seconds as 32-bit floats: whole milliseconds.
-            trigger["timeout"] = json!((t * 1000.0).round());
-        }
-        if let Some(k) = ev.and_then(|e| e.get("keyTrigger")) {
-            let codes: Vec<f64> = k.get("keyCodes").map(Kv::list).unwrap_or_default().iter().filter_map(Kv::f64).collect();
-            trigger["keyCodes"] = json!(codes);
-            if let Some(d) = k.get("triggerDevice").and_then(Kv::str) {
-                trigger["device"] = json!(if d.contains("KEYBOARD") { "KEYBOARD" } else { d });
-            }
-        }
-        let actions: Vec<Value> = it.get("actions").map(Kv::list).unwrap_or_default().iter().filter_map(|a| self.action(a, 0)).collect();
-        (!actions.is_empty()).then(|| json!({"trigger": trigger, "actions": actions}))
-    }
-
-    /// One prototype action in the REST shape (`depth`: conditionals it's nested in).
-    fn action(&mut self, a: &Kv, depth: usize) -> Option<Value> {
-        Some(match a.get("connectionType").and_then(Kv::str) {
-            Some("INTERNAL_NODE") | None => {
-                let dest = a.get("transitionNodeID").and_then(guid)?;
-                let nav = match a.get("navigationType").and_then(Kv::str) {
-                    Some("SWAP_STATE") => "CHANGE_TO",
-                    Some(n) => n,
-                    None => "NAVIGATE",
-                };
-                let mut act = json!({"type": "NODE", "destinationId": dest, "navigation": nav});
-                if let Some(t) = transition(a) {
-                    act["transition"] = t;
-                }
-                if let Some(b) = a.get("transitionPreserveScroll").and_then(Kv::bool) {
-                    act["preserveScrollPosition"] = json!(b);
-                }
-                if let Some(p) = a.get("overlayRelativePosition") {
-                    act["overlayRelativePosition"] = json!({"x": num(p, "x"), "y": num(p, "y")});
-                }
-                act
-            }
-            Some("URL") => json!({"type": "URL", "url": a.get("connectionURL").and_then(Kv::str)?}),
-            Some("BACK") => json!({"type": "BACK"}),
-            Some("CLOSE") => json!({"type": "CLOSE"}),
-            Some("NONE") => return None,
-            Some("SET_VARIABLE") => {
-                let var = a.get("targetVariable").and_then(|t| t.get("id")).and_then(ref_guid).or_else(|| a.get("targetVariableID").and_then(guid));
-                // Missing parts are left out: the REST importer skips the action with a warning.
-                let mut act = json!({"type": "SET_VARIABLE", "variableId": var});
-                if let Some(d) = a.get("targetVariableData").and_then(|d| variable_data(d, 0)) {
-                    act["variableValue"] = d;
-                }
-                act
-            }
-            Some("SET_VARIABLE_MODE") => json!({
-                "type": "SET_VARIABLE_MODE",
-                "variableCollectionId": a.get("targetVariableSetID").and_then(ref_guid),
-                "variableModeId": a.get("targetVariableModeID").and_then(guid),
-            }),
-            Some("CONDITIONAL") if depth < MAX_ACTION_DEPTH => {
-                let mut blocks = Vec::new();
-                for b in a.get("conditionalActions").map(Kv::list).unwrap_or_default() {
-                    let actions: Vec<Value> =
-                        b.get("actions").map(Kv::list).unwrap_or_default().iter().filter_map(|x| self.action(x, depth + 1)).collect();
-                    let mut block = json!({"actions": actions});
-                    // A condition that can't be read must not turn the block into an "else".
-                    if let Some(c) = b.get("condition") {
-                        block["condition"] = variable_data(c, 0).unwrap_or_else(|| json!({}));
-                    }
-                    blocks.push(block);
-                }
-                json!({"type": "CONDITIONAL", "conditionalBlocks": blocks})
-            }
-            Some(other) => {
-                self.warn(format!("{} prototype actions are not imported from .fig files yet", other.to_ascii_lowercase().replace('_', " ")));
-                return None;
-            }
-        })
-    }
-
-    fn variable_bindings(&mut self, o: &mut Obj, v: &View<'a>) {
-        let mut bound = Obj::new();
-        let mut text_bound = Obj::new();
-        for e in v.get("variableConsumptionMap").and_then(|m| m.get("entries")).map(Kv::list).unwrap_or_default() {
-            let Some(var) = alias(e.get("variableData")) else { continue };
-            let a = json!({"type": "VARIABLE_ALIAS", "id": var});
-            let field = e.get("variableField").and_then(Kv::str).unwrap_or("");
-            match (binding_key(field), text_binding_key(field)) {
-                (Some(k), _) => {
-                    bound.insert(k.into(), a);
-                }
-                (_, Some(k)) => {
-                    text_bound.insert(k.into(), a);
-                }
-                _ if field == "CORNER_RADIUS" => {
-                    for k in ["topLeftRadius", "topRightRadius", "bottomLeftRadius", "bottomRightRadius"] {
-                        bound.insert(k.into(), a.clone());
-                    }
-                }
-                _ if field.starts_with("BORDER_") => {
-                    let side = match field {
-                        "BORDER_TOP_WEIGHT" => "strokeTopWeight",
-                        "BORDER_RIGHT_WEIGHT" => "strokeRightWeight",
-                        "BORDER_BOTTOM_WEIGHT" => "strokeBottomWeight",
-                        _ => "strokeLeftWeight",
-                    };
-                    bound.insert(side.into(), a);
-                }
-                _ if field == "WIDTH" || field == "HEIGHT" => {
-                    let axis = if field == "WIDTH" { "x" } else { "y" };
-                    let size = bound.entry("size").or_insert_with(|| json!({}));
-                    size[axis] = a;
-                }
-                _ => self.warn(format!("variables bound to {} are not imported from .fig files yet", field.to_ascii_lowercase().replace('_', " "))),
-            }
-        }
-        if !bound.is_empty() {
-            o.insert("boundVariables".into(), Value::Object(bound));
-        }
-        // (The text style itself is added after this: it keeps these.)
-        if !text_bound.is_empty() {
-            o.insert("style".into(), json!({"boundVariables": text_bound}));
-        }
-        let mut modes = Obj::new();
-        for e in v.get("variableModeBySetMap").and_then(|m| m.get("entries")).map(Kv::list).unwrap_or_default() {
-            if let (Some(set), Some(mode)) = (e.get("variableSetID").and_then(ref_guid), e.get("variableModeID").and_then(guid)) {
-                modes.insert(set, json!(mode));
-            }
-        }
-        if !modes.is_empty() {
-            o.insert("explicitVariableModes".into(), Value::Object(modes));
-        }
-    }
-
-    /// The shared styles the file defines, in their order: each with the sample layer that holds
-    /// its values (`styleDefinitions`, our extension of the file JSON; the REST importer reads it).
-    fn style_definitions(&mut self) -> Vec<Value> {
-        let mut found: Vec<(&'a str, String, &'a Kv<'a>)> = Vec::new();
-        for (id, n) in &self.nodes {
-            let live = n.get("isSoftDeleted").and_then(Kv::bool) != Some(true) && n.get("isSoftDeletedStyle").and_then(Kv::bool) != Some(true);
-            if live && n.get("styleType").and_then(Kv::str).is_some_and(|t| matches!(t, "FILL" | "TEXT" | "EFFECT" | "GRID")) {
-                found.push((n.get("sortPosition").and_then(Kv::str).unwrap_or(""), id.clone(), n));
-            }
-        }
-        found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-        let mut out = Vec::new();
-        for (_, id, n) in found {
-            let Some(node) = self.layer(&id, None, Affine::IDENTITY, None, 0) else { break };
-            let name = n.get("name").and_then(Kv::str).unwrap_or("Style");
-            let desc = n.get("styleDescription").or_else(|| n.get("description")).and_then(Kv::str).unwrap_or("");
-            let ty = n.get("styleType").and_then(Kv::str).unwrap_or("");
-            out.push(json!({"id": id, "name": name, "description": desc, "styleType": ty, "node": node}));
-        }
-        out
-    }
-
-    /// Collections and variables, as the local variables response's `meta`, with their ids in the
-    /// file's order (`collectionOrder` and `variableOrder`, our extensions).
-    fn variables(&self) -> Option<Value> {
-        let of_type = |t: &'static str, key: &'static str| {
-            let live = move |n: &Kv| n.get("type").and_then(Kv::str) == Some(t) && n.get("isSoftDeleted").and_then(Kv::bool) != Some(true);
-            let mut list: Vec<(&str, &String, &'a Kv<'a>)> = self
-                .nodes
-                .iter()
-                .filter(|(_, n)| live(n))
-                .map(|(id, n)| (n.get(key).and_then(|p| p.get("position").or(Some(p))).and_then(Kv::str).unwrap_or(""), id, *n))
-                .collect();
-            list.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
-            list.into_iter().map(|(_, id, n)| (id, n))
-        };
-        let mut order = Vec::new();
-        let mut collections = Obj::new();
-        for (id, n) in of_type("VARIABLE_SET", "parentIndex") {
-            order.push(json!(id));
-            let mut modes: Vec<(&str, Value)> = n
-                .get("variableSetModes")
-                .map(Kv::list)
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|m| {
-                    let mode = json!({"modeId": m.get("id").and_then(guid)?, "name": m.get("name").and_then(Kv::str).unwrap_or("Mode")});
-                    Some((m.get("sortPosition").and_then(Kv::str).unwrap_or(""), mode))
-                })
-                .collect();
-            modes.sort_by(|a, b| a.0.cmp(b.0));
-            let default = modes.first().map_or(Value::Null, |m| m.1["modeId"].clone());
-            let name = n.get("name").and_then(Kv::str).unwrap_or("Collection");
-            let modes: Vec<Value> = modes.into_iter().map(|m| m.1).collect();
-            collections.insert(id.clone(), json!({"id": id, "name": name, "modes": modes, "defaultModeId": default}));
-        }
-        let mut variable_order = Vec::new();
-        let mut variables = Obj::new();
-        for (id, n) in of_type("VARIABLE", "sortPosition") {
-            let Some(set) = n.get("variableSetID").and_then(ref_guid).filter(|s| collections.contains_key(s)) else { continue };
-            let ty = n.get("variableResolvedType").and_then(Kv::str).unwrap_or("");
-            if !matches!(ty, "BOOLEAN" | "FLOAT" | "STRING" | "COLOR") {
-                continue;
-            }
-            let mut values = Obj::new();
-            for e in n.get("variableDataValues").and_then(|m| m.get("entries")).map(Kv::list).unwrap_or_default() {
-                if let (Some(mode), Some(val)) = (e.get("modeID").and_then(guid), e.get("variableData").and_then(variable_value)) {
-                    values.insert(mode, val);
-                }
-            }
-            let name = n.get("name").and_then(Kv::str).unwrap_or("Variable");
-            let desc = n.get("description").and_then(Kv::str).unwrap_or("");
-            let mut var =
-                json!({"id": id, "name": name, "variableCollectionId": set, "resolvedType": ty, "valuesByMode": values, "description": desc});
-            // The properties pickers offer the variable for, under the REST names.
-            if let Some(scopes) = n.get("variableScopes") {
-                var["scopes"] = scopes.list().iter().filter_map(Kv::str).map(|s| if s == "STROKE" { "STROKE_COLOR" } else { s }).collect();
-            }
-            variable_order.push(json!(id));
-            variables.insert(id.clone(), var);
-        }
-        (!collections.is_empty())
-            .then(|| json!({"variableCollections": collections, "variables": variables, "collectionOrder": order, "variableOrder": variable_order}))
-    }
-}
-
-/// The REST `boundVariables` key of a bound layer field.
-fn binding_key(field: &str) -> Option<&'static str> {
-    Some(match field {
-        "STROKE_WEIGHT" => "strokeWeight",
-        "STACK_SPACING" => "itemSpacing",
-        "STACK_COUNTER_SPACING" => "counterAxisSpacing",
-        "STACK_PADDING_LEFT" => "paddingLeft",
-        "STACK_PADDING_TOP" => "paddingTop",
-        "STACK_PADDING_RIGHT" => "paddingRight",
-        "STACK_PADDING_BOTTOM" => "paddingBottom",
-        "VISIBLE" => "visible",
-        "TEXT_DATA" => "characters",
-        "OPACITY" => "opacity",
-        "MIN_WIDTH" => "minWidth",
-        "MAX_WIDTH" => "maxWidth",
-        "MIN_HEIGHT" => "minHeight",
-        "MAX_HEIGHT" => "maxHeight",
-        "RECTANGLE_TOP_LEFT_CORNER_RADIUS" => "topLeftRadius",
-        "RECTANGLE_TOP_RIGHT_CORNER_RADIUS" => "topRightRadius",
-        "RECTANGLE_BOTTOM_LEFT_CORNER_RADIUS" => "bottomLeftRadius",
-        "RECTANGLE_BOTTOM_RIGHT_CORNER_RADIUS" => "bottomRightRadius",
-        _ => return None,
-    })
-}
-
-/// The REST text style `boundVariables` key of a bound text field.
-fn text_binding_key(field: &str) -> Option<&'static str> {
-    Some(match field {
-        "FONT_SIZE" => "fontSize",
-        "FONT_FAMILY" => "fontFamily",
-        "FONT_STYLE" => "fontStyle",
-        "LETTER_SPACING" => "letterSpacing",
-        "LINE_HEIGHT" => "lineHeight",
-        "PARAGRAPH_SPACING" => "paragraphSpacing",
-        "PARAGRAPH_INDENT" => "paragraphIndent",
-        _ => return None,
-    })
-}
-
-fn stroke(o: &mut Obj, v: &View) {
-    copy_num(o, v, "strokeWeight", "strokeWeight");
-    if let Some(a) = v.str("strokeAlign").filter(|a| *a != "OFFSET") {
-        o.insert("strokeAlign".into(), json!(a));
-    }
-    copy_str(o, v, "strokeJoin", "strokeJoin");
-    if let Some(cap) = v.str("strokeCap") {
-        o.insert("strokeCap".into(), json!(cap_name(cap)));
-    }
-    // A layer written as the outline of its stroke keeps what it was as plugin data
-    // (`outlinedStroke`, our extension of the file JSON).
-    let (id, key) = super::export::STASH;
-    let kept = v.list("pluginData").iter().find(|p| p.get("pluginID").and_then(Kv::str) == Some(id) && p.get("key").and_then(Kv::str) == Some(key));
-    if let Some(original) = kept.and_then(|p| p.get("value")).and_then(Kv::str).and_then(|s| serde_json::from_str::<Value>(s).ok()) {
-        o.insert("outlinedStroke".into(), original);
-    }
-    // A variable width: each point's reach on the two sides of the path (shares of the stroke
-    // weight), as `[t, scale, bias]` (`strokeWidthProfile`, our extension of the file JSON).
-    let profile: Vec<Value> = v
-        .list("variableWidthPoints")
-        .iter()
-        .filter_map(|p| {
-            let (left, right) = (num(p, "ascent")?.max(0.0), num(p, "descent")?.max(0.0));
-            let bias = if left + right > 0.0 { (right - left) / (left + right) } else { 0.0 };
-            Some(json!([num(p, "position")?, left + right, bias]))
-        })
-        .collect();
-    if !profile.is_empty() {
-        o.insert("strokeWidthProfile".into(), Value::Array(profile));
-    }
-    let dashes: Vec<f64> = v.list("dashPattern").iter().filter_map(Kv::f64).collect();
-    if !dashes.is_empty() {
-        o.insert("strokeDashes".into(), json!(dashes));
-    }
-    // A miter limit L bevels joins sharper than 2·asin(1/L).
-    if let Some(l) = v.num("miterLimit").filter(|l| *l > 1.0) {
-        o.insert("strokeMiterAngle".into(), json!((2.0 * (1.0 / l).asin()).to_degrees()));
-    }
-    if v.flag("borderStrokeWeightsIndependent") == Some(true) {
-        // A side that isn't written has no border.
-        let side = |k: &str| v.num(k).unwrap_or(0.0);
-        o.insert(
-            "individualStrokeWeights".into(),
-            json!({"top": side("borderTopWeight"), "right": side("borderRightWeight"), "bottom": side("borderBottomWeight"), "left": side("borderLeftWeight")}),
-        );
-    }
-}
-
-/// A `VariableData` (literal, variable reference or expression) in the REST shape; `None` for
-/// kinds a prototype can't evaluate.
-fn variable_data(d: &Kv, depth: usize) -> Option<Value> {
-    let v = d.get("value")?;
-    let ty = d.get("dataType").and_then(Kv::str)?;
-    let value = match ty {
-        "ALIAS" => json!({"type": "VARIABLE_ALIAS", "id": v.get("alias").and_then(ref_guid)?}),
-        "EXPRESSION" if depth < MAX_EXPR_DEPTH => {
-            let e = v.get("expressionValue")?;
-            let function = match e.get("expressionFunction").and_then(Kv::str)? {
-                "MULTIPLY" => "MULTIPLICATION",
-                "DIVIDE" => "DIVISION",
-                f => f,
-            };
-            let args = e.get("expressionArguments").map(Kv::list).unwrap_or_default();
-            let args = args.iter().map(|x| variable_data(x, depth + 1)).collect::<Option<Vec<Value>>>()?;
-            json!({"expressionFunction": function, "expressionArguments": args})
-        }
-        "BOOLEAN" => json!(v.get("boolValue").and_then(Kv::bool)?),
-        "FLOAT" => json!(num(v, "floatValue").filter(|x| x.is_finite())?),
-        "STRING" => json!(v.get("textValue").and_then(Kv::str)?),
-        "COLOR" => color(v.get("colorValue")?),
-        _ => return None,
-    };
-    let mut out = json!({"type": ty, "value": value});
-    if let Some(r) = d.get("resolvedDataType").and_then(Kv::str) {
-        out["resolvedType"] = json!(r);
-    }
-    Some(out)
-}
-
-/// The text a layer that isn't a text layer carries (a note's, a shape's), unless blank.
-fn own_text<'a>(v: &View<'a>) -> Option<&'a str> {
-    v.get("textData").and_then(|t| t.get("characters")).and_then(Kv::str).filter(|c| !c.trim().is_empty())
-}
-
-/// The REST name of a stroke cap.
-fn cap_name(cap: &str) -> &str {
-    match cap {
-        "ARROW_LINES" => "LINE_ARROW",
-        "ARROW_EQUILATERAL" => "TRIANGLE_ARROW",
-        c => c,
-    }
-}
-
-/// The layer kind (and how the warning names it) that a layer the editor has no counterpart for
-/// imports as: frames for notes, shapes, tables, slides and the like (their text as a text layer),
-/// vectors for connectors and marker strokes, plain text for text on a path.
-fn stand_in(ty: &str) -> Option<(&'static str, &'static str)> {
-    Some(match ty {
-        "STICKY"
-        | "SHAPE_WITH_TEXT"
-        | "CODE_BLOCK"
-        | "TABLE"
-        | "TABLE_CELL"
-        | "STAMP"
-        | "MEDIA"
-        | "WIDGET"
-        | "SLIDE"
-        | "SLIDE_GRID"
-        | "SLIDE_ROW"
-        | "INTERACTIVE_SLIDE_ELEMENT"
-        | "MODULE" => ("FRAME", "frames with their text"),
-        "CONNECTOR" | "HIGHLIGHT" | "WASHI_TAPE" => ("VECTOR", "vectors"),
-        "TEXT_PATH" => ("TEXT", "text off its path"),
-        _ => return None,
-    })
-}
-
-/// How a layer sizes and sits in an auto layout parent.
-fn child_layout(o: &mut Obj, v: &View, parent: Option<&View>) {
-    copy_num(o, v, "stackChildPrimaryGrow", "layoutGrow");
-    if v.str("stackChildAlignSelf") == Some("STRETCH") {
-        o.insert("layoutAlign".into(), json!("STRETCH"));
-    }
-    if v.str("stackPositioning") == Some("ABSOLUTE") {
-        o.insert("layoutPositioning".into(), json!("ABSOLUTE"));
-    }
-    for (k, w, h) in [("minSize", "minWidth", "minHeight"), ("maxSize", "maxWidth", "maxHeight")] {
-        if let Some(val) = v.get(k).and_then(|s| s.get("value")) {
-            for (axis, to) in [("x", w), ("y", h)] {
-                if let Some(x) = num(val, axis).filter(|x| *x > 0.0 && *x < 1e9) {
-                    o.insert(to.into(), json!(x));
-                }
-            }
-        }
-    }
-    if let Some(p) = parent.filter(|p| p.str("stackMode") == Some("GRID")) {
-        for (anchor, list, to) in [("gridColumnAnchor", "gridColumns", "gridColumnAnchorIndex"), ("gridRowAnchor", "gridRows", "gridRowAnchorIndex")]
-        {
-            if let Some(i) = v.get(anchor).and_then(guid).and_then(|g| tracks(p, list).iter().position(|t| *t == g)) {
-                o.insert(to.into(), json!(i));
-            }
-        }
-        copy_num(o, v, "gridColumnSpan", "gridColumnSpan");
-        copy_num(o, v, "gridRowSpan", "gridRowSpan");
-    }
-}
-
-fn paint(p: &Kv) -> Option<Value> {
-    let ty = p.get("type").and_then(Kv::str)?;
-    let mut o = Obj::new();
-    o.insert("type".into(), json!(ty));
-    if let Some(x) = num(p, "opacity") {
-        o.insert("opacity".into(), json!(x));
-    }
-    if let Some(b) = p.get("visible").and_then(Kv::bool) {
-        o.insert("visible".into(), json!(b));
-    }
-    if let Some(b) = p.get("blendMode").and_then(Kv::str) {
-        o.insert("blendMode".into(), json!(b));
-    }
-    let t = p.get("transform").and_then(matrix);
-    match ty {
-        "SOLID" => {
-            if let Some(c) = p.get("color") {
-                o.insert("color".into(), color(c));
-            }
-            if let Some(var) = alias(p.get("colorVar")) {
-                o.insert("boundVariables".into(), json!({"color": {"type": "VARIABLE_ALIAS", "id": var}}));
-            }
-        }
-        _ if ty.starts_with("GRADIENT_") => {
-            // The paint transform maps the layer's unit box to gradient space, where a linear
-            // gradient runs from (0, ½) to (1, ½) and the others are centred on (½, ½).
-            let inv = t.filter(|t| t.determinant().abs() > 1e-12).map_or(Affine::IDENTITY, Affine::inverse);
-            let pts = if ty == "GRADIENT_LINEAR" { [(0.0, 0.5), (1.0, 0.5), (0.0, 1.0)] } else { [(0.5, 0.5), (1.0, 0.5), (0.5, 1.0)] };
-            let handles: Vec<Value> = pts
-                .iter()
-                .map(|(x, y)| {
-                    let q = inv * Point::new(*x, *y);
-                    json!({"x": q.x, "y": q.y})
-                })
-                .collect();
-            o.insert("gradientHandlePositions".into(), Value::Array(handles));
-            // Stops bound to variables are listed again, each with its variable.
-            let vars = p.get("stopsVar").map(Kv::list).unwrap_or_default();
-            let stops: Vec<Value> = p
-                .get("stops")
-                .map(Kv::list)
-                .unwrap_or_default()
-                .iter()
-                .enumerate()
-                .map(|(i, s)| {
-                    let mut stop = json!({"position": num(s, "position").unwrap_or(0.0), "color": s.get("color").map_or(Value::Null, color)});
-                    if let Some(b) = bound(vars.get(i), &[("colorVar", "color")]) {
-                        stop["boundVariables"] = b;
-                    }
-                    stop
-                })
-                .collect();
-            o.insert("gradientStops".into(), Value::Array(stops));
-        }
-        "IMAGE" => {
-            let hash: String =
-                p.get("image").and_then(|i| i.get("hash")).and_then(Kv::bytes).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect();
-            o.insert("imageRef".into(), json!(hash));
-            let mode = p.get("imageScaleMode").and_then(Kv::str).unwrap_or("FILL");
-            o.insert("scaleMode".into(), json!(mode));
-            if let (Some(t), "STRETCH") = (t, mode) {
-                o.insert("imageTransform".into(), rows(t));
-            }
-            if let Some(s) = num(p, "scale") {
-                o.insert("scalingFactor".into(), json!(s));
-            }
-            if let Some(r) = num(p, "rotation") {
-                o.insert("rotation".into(), json!(r));
-            }
-        }
-        _ => {}
-    }
-    Some(Value::Object(o))
-}
-
-/// The variables bound to the fields of a paint stop, an effect or a layout grid, as its REST
-/// `boundVariables`: `fields` pairs the format's field with the REST name.
-fn bound(v: Option<&Kv>, fields: &[(&str, &str)]) -> Option<Value> {
-    let v = v?;
-    let found: Obj =
-        fields.iter().filter_map(|(from, to)| Some((to.to_string(), json!({"type": "VARIABLE_ALIAS", "id": alias(v.get(from))?})))).collect();
-    (!found.is_empty()).then_some(Value::Object(found))
-}
-
-/// The track ids of a grid's columns or rows, in order.
-fn tracks(v: &View, key: &str) -> Vec<String> {
-    let mut t: Vec<(&str, String)> = v
-        .get(key)
-        .and_then(|m| m.get("entries"))
-        .map(Kv::list)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|e| Some((e.get("position").and_then(Kv::str).unwrap_or(""), e.get("id").and_then(guid)?)))
-        .collect();
-    t.sort();
-    t.into_iter().map(|e| e.1).collect()
-}
-
-/// The variable an `ALIAS` variable data points at.
-fn alias(d: Option<&Kv>) -> Option<String> {
-    let d = d?;
-    if d.get("dataType").and_then(Kv::str) != Some("ALIAS") {
-        return None;
-    }
-    d.get("value").and_then(|v| v.get("alias")).and_then(ref_guid)
-}
-
-fn variable_value(d: &Kv) -> Option<Value> {
-    if let Some(a) = alias(Some(d)) {
-        return Some(json!({"type": "VARIABLE_ALIAS", "id": a}));
-    }
-    let v = d.get("value")?;
-    if let Some(c) = v.get("colorValue") {
-        return Some(color(c));
-    }
-    if let Some(b) = v.get("boolValue").and_then(Kv::bool) {
-        return Some(json!(b));
-    }
-    if let Some(x) = num(v, "floatValue") {
-        return Some(json!(x));
-    }
-    v.get("textValue").and_then(Kv::str).map(|s| json!(s))
-}
-
-/// The text of a component property value.
-fn prop_text<'k>(v: &'k Kv) -> Option<&'k str> {
-    v.get("textValue").and_then(|t| t.get("characters")).and_then(Kv::str)
-}
-
-/// The property a layer's `field` is bound to (`parameterConsumptionMap`).
-fn prop_ref(v: &View, field: &str) -> Option<String> {
-    v.get("parameterConsumptionMap")?.get("entries")?.list().iter().find_map(|e| {
-        if e.get("variableField").and_then(Kv::str) != Some(field) {
-            return None;
-        }
-        e.get("variableData")?.get("value")?.get("propRefValue")?.get("defId").and_then(guid)
-    })
-}
-
-/// The REST TypeStyle fields a node (or text override entry) sets. `size`: the font size that
-/// letter spacing in percent refers to when the entry doesn't set one.
-fn text_style(v: &View, size: Option<f64>) -> Obj {
-    let mut s = Obj::new();
-    if let Some(f) = v.get("fontName") {
-        for (from, to) in [("family", "fontFamily"), ("style", "fontStyle"), ("postscript", "fontPostScriptName")] {
-            if let Some(x) = f.get(from).and_then(Kv::str).filter(|x| !x.is_empty()) {
-                // Compact and spaced style names ("SemiBold", "Semi Bold") are the same style.
-                s.insert(to.into(), if from == "style" { json!(super::style_name(x)) } else { json!(x) });
-            }
-        }
-    }
-    copy_num(&mut s, v, "fontSize", "fontSize");
-    copy_num(&mut s, v, "paragraphSpacing", "paragraphSpacing");
-    copy_num(&mut s, v, "paragraphIndent", "paragraphIndent");
-    copy_str(&mut s, v, "textCase", "textCase");
-    copy_str(&mut s, v, "textDecoration", "textDecoration");
-    let font_size = v.num("fontSize").or(size).unwrap_or(12.0);
-    if let Some(ls) = v.get("letterSpacing") {
-        let val = num(ls, "value").unwrap_or(0.0);
-        let px = match ls.get("units").and_then(Kv::str) {
-            Some("PIXELS") => val,
-            Some("PERCENT") => val / 100.0 * font_size,
-            _ => val * font_size,
-        };
-        s.insert("letterSpacing".into(), json!(px));
-    }
-    if let Some(lh) = v.get("lineHeight") {
-        let val = num(lh, "value").unwrap_or(100.0);
-        match lh.get("units").and_then(Kv::str) {
-            Some("PIXELS") => {
-                s.insert("lineHeightUnit".into(), json!("PIXELS"));
-                s.insert("lineHeightPx".into(), json!(val));
-            }
-            // shortcut: percent units count from the font's own line height (100 % is "auto"), which
-            // the document can only say for 100 %; other values read as % of the font size. Upgrade
-            // when line heights can be a share of the font's own.
-            Some("PERCENT") if (val - 100.0).abs() < 1e-6 => {
-                s.insert("lineHeightUnit".into(), json!("INTRINSIC_%"));
-            }
-            Some("PERCENT") => {
-                s.insert("lineHeightUnit".into(), json!("FONT_SIZE_%"));
-                s.insert("lineHeightPercentFontSize".into(), json!(val));
-            }
-            _ => {
-                s.insert("lineHeightUnit".into(), json!("FONT_SIZE_%"));
-                s.insert("lineHeightPercentFontSize".into(), json!(val * 100.0));
-            }
-        }
-    }
-    if let Some(u) = v.get("hyperlink").and_then(|h| h.get("url")).and_then(Kv::str).filter(|u| !u.is_empty()) {
-        s.insert("hyperlink".into(), json!({"type": "URL", "url": u}));
-    }
-    s
-}
-
-fn effect(e: &Kv) -> Option<Value> {
-    let ty = match e.get("type").and_then(Kv::str)? {
-        "FOREGROUND_BLUR" => "LAYER_BLUR",
-        "GRAIN" => "TEXTURE",
-        t => t,
-    };
-    let mut o = Obj::new();
-    o.insert("type".into(), json!(ty));
-    for k in ["radius", "spread", "startRadius", "density", "opacity"] {
-        if let Some(x) = num(e, k) {
-            o.insert(k.into(), json!(x));
-        }
-    }
-    for k in ["visible", "showShadowBehindNode", "clipToShape"] {
-        if let Some(b) = e.get(k).and_then(Kv::bool) {
-            o.insert(k.into(), json!(b));
-        }
-    }
-    for k in ["blendMode", "noiseType"] {
-        if let Some(s) = e.get(k).and_then(Kv::str) {
-            o.insert(k.into(), json!(s));
-        }
-    }
-    for k in ["color", "secondaryColor"] {
-        if let Some(c) = e.get(k) {
-            o.insert(k.into(), color(c));
-        }
-    }
-    for (from, to) in [("offset", "offset"), ("startOffset", "startOffset"), ("endOffset", "endOffset"), ("noiseSize", "noiseSizeVector")] {
-        if let Some(p) = e.get(from).and_then(vec2) {
-            o.insert(to.into(), p);
-        }
-    }
-    if e.get("blurOpType").and_then(Kv::str) == Some("PROGRESSIVE") {
-        o.insert("blurType".into(), json!("PROGRESSIVE"));
-    }
-    let vars = [
-        ("colorVar", "color"),
-        ("radiusVar", "radius"),
-        ("spreadVar", "spread"),
-        ("xVar", "offsetX"),
-        ("yVar", "offsetY"),
-        ("startRadiusVar", "startRadius"),
-    ];
-    if let Some(b) = bound(Some(e), &vars) {
-        o.insert("boundVariables".into(), b);
-    }
-    Some(Value::Object(o))
-}
-
-fn layout_grid(g: &Kv) -> Value {
-    let pattern = match (g.get("pattern").and_then(Kv::str), g.get("axis").and_then(Kv::str)) {
-        (Some("GRID"), _) => "GRID",
-        (_, Some("Y")) => "ROWS",
-        _ => "COLUMNS",
-    };
-    let mut o = json!({"pattern": pattern, "alignment": g.get("type").and_then(Kv::str).unwrap_or("STRETCH")});
-    for (from, to) in [("sectionSize", "sectionSize"), ("numSections", "count"), ("gutterSize", "gutterSize"), ("offset", "offset")] {
-        if let Some(x) = num(g, from) {
-            o[to] = json!(x);
-        }
-    }
-    if let Some(c) = g.get("color") {
-        o["color"] = color(c);
-    }
-    if let Some(b) = g.get("visible").and_then(Kv::bool) {
-        o["visible"] = json!(b);
-    }
-    let vars = [("numSectionsVar", "count"), ("offsetVar", "offset"), ("sectionSizeVar", "sectionSize"), ("gutterSizeVar", "gutterSize")];
-    if let Some(b) = bound(Some(g), &vars) {
-        o["boundVariables"] = b;
-    }
-    o
-}
-
-fn export_setting(e: &Kv) -> Value {
-    let c = e.get("constraint");
-    let ty = match c.and_then(|c| c.get("type")).and_then(Kv::str) {
-        Some("CONTENT_WIDTH") => "WIDTH",
-        Some("CONTENT_HEIGHT") => "HEIGHT",
-        _ => "SCALE",
-    };
-    json!({
-        "format": e.get("imageType").and_then(Kv::str).unwrap_or("PNG"),
-        "suffix": e.get("suffix").and_then(Kv::str).unwrap_or(""),
-        "constraint": {"type": ty, "value": c.and_then(|c| num(c, "value")).unwrap_or(1.0)},
-    })
-}
-
-/// A prototype action's transition (`None`: instant).
-fn transition(a: &Kv) -> Option<Value> {
-    let ty = a.get("transitionType").and_then(Kv::str)?;
-    // Directions name where the incoming screen moves (SLIDE_FROM_LEFT moves right).
-    let (kind, dir) = match ty {
-        "INSTANT_TRANSITION" => return None,
-        "DISSOLVE" | "FADE" => ("DISSOLVE", None),
-        "SMART_ANIMATE" | "MAGIC_MOVE" => ("SMART_ANIMATE", None),
-        "SCROLL_ANIMATE" => ("SCROLL_ANIMATE", None),
-        t => {
-            let prefixes = [
-                ("SLIDE_FROM_", "SLIDE_IN"),
-                ("PUSH_FROM_", "PUSH"),
-                ("MOVE_FROM_", "MOVE_IN"),
-                ("SLIDE_OUT_TO_", "SLIDE_OUT"),
-                ("MOVE_OUT_TO_", "MOVE_OUT"),
-            ];
-            let (kind, side) = prefixes.iter().find_map(|(p, k)| t.strip_prefix(p).map(|r| (*k, r)))?;
-            let incoming = matches!(kind, "SLIDE_IN" | "PUSH" | "MOVE_IN");
-            let dir = match (side, incoming) {
-                ("LEFT", true) | ("RIGHT", false) => "RIGHT",
-                ("RIGHT", true) | ("LEFT", false) => "LEFT",
-                ("TOP", true) | ("BOTTOM", false) => "BOTTOM",
-                _ => "TOP",
-            };
-            (kind, Some(dir))
-        }
-    };
-    let easing = match a.get("easingType").and_then(Kv::str) {
-        Some("IN_CUBIC" | "EASE_IN") => "EASE_IN",
-        Some("INOUT_CUBIC") => "EASE_IN_AND_OUT",
-        Some("LINEAR") => "LINEAR",
-        Some("IN_BACK_CUBIC") => "EASE_IN_BACK",
-        Some("OUT_BACK_CUBIC") => "EASE_OUT_BACK",
-        Some("INOUT_BACK_CUBIC") => "EASE_IN_AND_OUT_BACK",
-        Some("GENTLE_SPRING") => "GENTLE",
-        Some("CUSTOM_CUBIC") => "CUSTOM_CUBIC_BEZIER",
-        _ => "EASE_OUT",
-    };
-    let mut e = json!({"type": easing});
-    let f: Vec<f64> = a.get("easingFunction").map(Kv::list).unwrap_or_default().iter().filter_map(Kv::f64).collect();
-    if let (true, [x1, y1, x2, y2, ..]) = (easing == "CUSTOM_CUBIC_BEZIER", f.as_slice()) {
-        e["easingFunctionCubicBezier"] = json!({"x1": x1, "y1": y1, "x2": x2, "y2": y2});
-    }
-    let mut t = json!({"type": kind, "duration": (num(a, "transitionDuration").unwrap_or(0.3) * 1000.0).round(), "easing": e});
-    if let Some(d) = dir {
-        t["direction"] = json!(d);
-    }
-    Some(t)
-}
-
-/// SVG path data of a geometry blob: commands `0` close, `1` move, `2` line, `3` quadratic and
-/// `4` cubic, each followed by its points as little-endian `f32` pairs. `None` when damaged.
-fn svg_path(b: &[u8]) -> Option<String> {
-    let mut out = String::new();
-    let mut i = 0usize;
-    let mut n = 0usize;
-    while i < b.len() {
-        n += 1;
-        if n > MAX_COMMANDS {
-            return None;
-        }
-        let (letter, points) = match *b.get(i)? {
-            0 => ('Z', 0),
-            1 => ('M', 1),
-            2 => ('L', 1),
-            3 => ('Q', 2),
-            4 => ('C', 3),
-            _ => return None,
-        };
-        i += 1;
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push(letter);
-        for _ in 0..points * 2 {
-            let bytes: [u8; 4] = b.get(i..i + 4)?.try_into().ok()?;
-            let x = f32::from_le_bytes(bytes);
-            if !x.is_finite() {
-                return None;
-            }
-            out.push_str(&format!(" {x}"));
-            i += 4;
-        }
-    }
-    Some(out)
 }

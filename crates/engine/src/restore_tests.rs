@@ -3,7 +3,7 @@
 //! their page and view and the one in front, skips files that are gone and says which, joins
 //! your online files again through their records (a scripted link) and puts each in its place
 //! when it arrives; windows keep their own tabs; the last run's session on offer is restored
-//! once; the preference toggles; junk parameters are refused or ignored.
+//! once; junk parameters are refused or ignored.
 
 use std::sync::{Arc, Mutex};
 
@@ -81,7 +81,6 @@ fn a_saved_session_survives_the_preferences_file() {
     let s = run_with(saved.clone());
     assert_eq!(s.prefs.session, saved);
     assert_eq!(s.prefs.session.tabs(), 3);
-    assert!(s.prefs.restore_session, "on unless turned off");
     // No token is ever in it.
     assert!(!serde_json::to_string(&s.prefs.session).unwrap().contains("owner"));
 }
@@ -114,8 +113,8 @@ fn junk_in_a_saved_session_never_panics_or_costs_the_other_preferences() {
             }
         }
         // The other preferences load whatever the session is.
-        let prefs: Prefs = serde_json::from_value(json!({"theme": "dark", "session": j, "restore_session": false})).unwrap();
-        assert_eq!((prefs.theme.as_str(), prefs.restore_session, &prefs.session), ("dark", false, &read));
+        let prefs: Prefs = serde_json::from_value(json!({"theme": "dark", "session": j, "start_on_home": true})).unwrap();
+        assert_eq!((prefs.theme.as_str(), prefs.start_on_home, &prefs.session), ("dark", true, &read));
     }
     // Zero-sized and absurd rectangles are dropped, their windows kept.
     let read = SavedSession::read(&junk[7]);
@@ -230,21 +229,11 @@ fn the_last_runs_session_on_offer_is_restored_once() {
 }
 
 #[test]
-fn the_preference_toggles_and_is_kept() {
-    let mut s = Session::empty();
-    assert_eq!(s.execute("pref.restoreSession", &json!({"on": false})).unwrap(), json!({"on": false}));
-    let prefs: Prefs = serde_json::from_value(serde_json::to_value(&s.prefs).unwrap()).unwrap();
-    assert!(!prefs.restore_session);
-    assert_eq!(s.execute("pref.restoreSession", &json!({})).unwrap(), json!({"on": true}));
-}
-
-#[test]
 fn junk_parameters_are_refused_or_ignored() {
     let (dir, paths) = files("sweep", &["A"]);
     let mut s = run_with(SavedSession { windows: vec![window(vec![tab(&paths[0])], 0)] });
     for j in [json!(7), json!("all"), json!([1, 2]), json!(true)] {
         assert!(s.execute("session.restore", &json!({"session": j})).unwrap_err().to_string().contains("saved session"));
-        assert!(s.execute("pref.restoreSession", &json!({"on": j})).is_ok());
     }
     assert!(s.docs.is_empty() && s.restore.placing.is_none());
     for j in [json!({}), json!({"windows": 5}), json!({"windows": [{"tabs": [{"path": 3}, {"path": "no/such/file.figcraft"}]}]})] {
@@ -316,6 +305,7 @@ fn arrive(script: &Arc<Mutex<Script>>, session: u64, file: &str) {
         address: SERVER.into(),
         network: true,
         access: Access::Edit,
+        view: None,
     };
     let (_, _, sync) = crate::live_tests::serve(&Session::new().doc().unwrap().clone());
     script.lock().unwrap().events.extend([(session, Event::Welcome { info, peers: vec![] }), (session, sync)]);

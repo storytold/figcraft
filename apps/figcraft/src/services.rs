@@ -1,39 +1,102 @@
 //! Desktop services: native file dialogs, clipboard, URLs, persisted preferences.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 
 use figcraft_engine::{Prefs, Session};
-use figcraft_ui_egui::{FigApp, Services};
+use figcraft_ui_egui::{DialogFuture, FigApp, Services};
 use serde_json::{Value, json};
 
 pub struct Desktop {
     clipboard: Option<arboard::Clipboard>,
+    egui_ctx: Option<egui::Context>,
     /// Where the preferences live ([`config_dir`]).
     dir: Option<PathBuf>,
     pub prefs: Option<Prefs>,
     /// The system's reduce-motion setting (read in the background at startup).
     reduce_motion: Arc<AtomicBool>,
+    /// The system's colour scheme ([`watch_system_dark`]): 0 unknown, 1 dark, 2 light.
+    dark: Arc<AtomicU8>,
     /// The system's interface language (read at startup).
     language: Option<String>,
     /// Recovery copies of unsaved files (written at once after a panic).
     recovery: crate::recovery::Shared,
+    /// The folder of the last file or folder a dialog picked, where the next one starts.
+    last_folder: Arc<Mutex<Option<PathBuf>>>,
+    /// Wayland can't bring a hidden pointer back ([`crate::cursor_theme::missing`]); an X11 window
+    /// (XWayland included) can.
+    no_cursor_theme: bool,
 }
 
+/// The settings folder's name in the platform folder, as it always was (the suite keeps existing
+/// folder names), and craft-settings' app id: `FIGCRAFT_CONFIG_DIR` names another folder.
+const APP_ID: &str = "FigCraft";
+
+/// Where the preferences, recovery copies and installed plugins live ([`settings_dir`]), or the
+/// Nightly's private profile.
 pub fn config_dir() -> Option<PathBuf> {
+    config_dir_for(crate::launch_profile::current(), &craft_settings::Probe { platform_config_dir: platform_dir(), ..Default::default() })
+}
+
+/// The data root this launch uses: every piece of user state (the preferences and recent files,
+/// the recovery copies, the installed plugins) hangs off it, so a Nightly build keeps all of it in
+/// the profile the Launcher handed it and the stable app's folder is never read or written.
+/// Stable resolves the folder exactly as it always did.
+pub(crate) fn config_dir_for(profile: &crate::launch_profile::Profile, probe: &craft_settings::Probe) -> Option<PathBuf> {
+    profile.root().map(Path::to_path_buf).or_else(|| settings_dir(probe))
+}
+
+/// The platform's config folder, read from the environment as before: `%APPDATA%` on Windows,
+/// so a test's own `APPDATA` keeps the app away from the user's settings.
+fn platform_dir() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     let base = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"));
     #[cfg(target_os = "windows")]
     let base = std::env::var_os("APPDATA").map(PathBuf::from);
     #[cfg(all(unix, not(target_os = "macos")))]
     let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
-    base.map(|b| b.join("FigCraft"))
+    base
+}
+
+/// The settings folder by the suite's rules (craft-settings), from what `probe` sees:
+/// `FIGCRAFT_CONFIG_DIR` (set but empty: none, nothing read or written); a `portable` file next
+/// to the executable (next to the `.app` on macOS), which puts them in `config/` beside it; else
+/// `FigCraft` in the platform folder, where they always were. A portable folder without
+/// preferences yet starts with a copy of the platform folder's, so an existing copy that becomes
+/// portable keeps its settings; the original stays for an installed app. No platform folder: none.
+pub(crate) fn settings_dir(probe: &craft_settings::Probe) -> Option<PathBuf> {
+    use craft_settings::{Location, Portable, Rule};
+    let resolved = craft_settings::paths::resolve(APP_ID, &Portable::DEFAULT, &Location::Auto, probe);
+    match (&resolved.rule, &resolved.dir, &probe.platform_config_dir) {
+        (Rule::Portable, Some(dir), Some(platform)) => seed(dir, &platform.join(APP_ID)),
+        // The current directory instead: settings would follow wherever the app was started.
+        (Rule::Fallback, ..) => return None,
+        _ => {}
+    }
+    resolved.dir
+}
+
+/// Copy `from`'s preferences into the folder `to` when it has none (owner-only, as written).
+fn seed(to: &Path, from: &Path) {
+    let (target, source) = (to.join(STATE), from.join(STATE));
+    if target.exists() || !source.is_file() {
+        return;
+    }
+    let copied = std::fs::read(&source).and_then(|bytes| std::fs::create_dir_all(to).and_then(|()| write_private(&target, &bytes)));
+    match copied {
+        Ok(()) => log::info!("preferences: copied {} into the portable folder {}", source.display(), to.display()),
+        Err(e) => log::warn!("preferences: couldn't copy them into the portable folder {}: {e}", to.display()),
+    }
 }
 
 impl Desktop {
-    pub fn load(recovery: crate::recovery::Shared) -> Self {
-        Self::load_from(config_dir(), recovery)
+    /// `x11_window`: the window opens through X11 even on a Wayland session (the pen, #1180).
+    pub fn load(recovery: crate::recovery::Shared, x11_window: bool) -> Self {
+        let mut svc = Self::load_from(config_dir(), recovery);
+        svc.no_cursor_theme = !x11_window && crate::cursor_theme::missing();
+        svc
     }
 
     /// With the preferences kept in `dir`.
@@ -58,18 +121,49 @@ impl Desktop {
         let reduce_motion = Arc::new(AtomicBool::new(false));
         let flag = reduce_motion.clone();
         std::thread::spawn(move || flag.store(system_reduce_motion(), Ordering::Relaxed));
-        Self { clipboard: arboard::Clipboard::new().ok(), dir, prefs, reduce_motion, language: system_language(), recovery }
+        let dark = Arc::new(AtomicU8::new(DARK_UNKNOWN));
+        Self {
+            clipboard: arboard::Clipboard::new().ok(),
+            egui_ctx: None,
+            dir,
+            prefs,
+            reduce_motion,
+            dark,
+            language: system_language(),
+            recovery,
+            last_folder: Arc::default(),
+            no_cursor_theme: false,
+        }
+    }
+
+    /// winit reports no system theme on Linux and the BSDs: there the freedesktop colour scheme
+    /// answers instead, read once and then watched in the background, calling `wake` when it
+    /// changes (an idle window draws no frames). Elsewhere this does nothing.
+    pub fn follow_system_dark(&self, wake: impl Fn() + Send + 'static) {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if let Err(e) = std::thread::Builder::new().name("figcraft-theme".into()).spawn({
+            let dark = self.dark.clone();
+            move || watch_system_dark(&dark, &wake)
+        }) {
+            log::info!("colour scheme: can't start the watcher: {e}");
+        }
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        let _ = wake;
     }
 }
 
 /// The system's preferred interface languages, most preferred first, comma-separated
 /// ("nl-NL,de-DE,en-US"): Windows' language list, macOS's AppleLanguages, `LANGUAGE` and the
-/// locale variables elsewhere. The UI shows the first one it has a catalog for.
+/// locale variables elsewhere. The UI shows the first language in the list that has a catalog.
+/// Windows keeps only its first preferred language (and English when it has no catalog): that
+/// list is also the input-language list, so a language added for a keyboard (Deutsch on a Polish
+/// system) must not decide the interface language.
 fn system_language() -> Option<String> {
     #[cfg(target_os = "windows")]
     {
         windows::System::UserProfile::GlobalizationPreferences::Languages()
-            .map(|l| l.into_iter().map(|s| s.to_string()).collect::<Vec<_>>().join(","))
+            .and_then(|l| l.GetAt(0))
+            .map(|s| s.to_string())
             .inspect_err(|e| log::info!("language: can't read the system languages: {e}"))
             .ok()
     }
@@ -136,6 +230,141 @@ fn command_says(program: &str, args: &[&str], want: &str) -> bool {
         .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == want)
 }
 
+/// [`Desktop::dark`]: the colour scheme is unknown, dark, or light.
+const DARK_UNKNOWN: u8 = 0;
+const DARK_DARK: u8 = 1;
+const DARK_LIGHT: u8 = 2;
+
+#[cfg(all(unix, not(target_os = "macos")))]
+const PORTAL: &str = "org.freedesktop.portal.Desktop";
+#[cfg(all(unix, not(target_os = "macos")))]
+const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+
+/// The desktop's colour scheme through the freedesktop settings portal
+/// (`org.freedesktop.appearance` / `color-scheme`: 1 dark, 2 light, 0 no preference, which is
+/// light), read once and then watched for changes, each one calling `wake`. Without a session bus
+/// or a portal the scheme stays unknown and the UI keeps its light fallback.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn watch_system_dark(dark: &AtomicU8, wake: &dyn Fn()) {
+    use zbus::zvariant::Value;
+    const SETTINGS: &str = "org.freedesktop.portal.Settings";
+    const APPEARANCE: &str = "org.freedesktop.appearance";
+    // `Read` (portals before 1.17, which lack `ReadOne`) wraps the value in one more variant.
+    let scheme = |v: &Value| match v {
+        Value::U32(x) => *x,
+        Value::Value(inner) => match **inner {
+            Value::U32(x) => x,
+            _ => 0,
+        },
+        _ => 0,
+    };
+    let store = |v: u32| {
+        let new = match v {
+            1 => DARK_DARK,
+            2 => DARK_LIGHT,
+            _ => DARK_UNKNOWN,
+        };
+        if dark.swap(new, Ordering::Relaxed) != new {
+            wake();
+        }
+    };
+    let Ok(conn) = zbus::blocking::connection::Builder::session().and_then(|b| b.build()) else {
+        log::info!("colour scheme: no session bus: the system theme isn't followed");
+        return;
+    };
+    let read = |method: &str| -> zbus::Result<u32> {
+        let reply = conn.call_method(Some(PORTAL), PORTAL_PATH, Some(SETTINGS), method, &(APPEARANCE, "color-scheme"))?;
+        let body = reply.body();
+        Ok(scheme(&body.deserialize::<Value>()?))
+    };
+    match read("ReadOne").or_else(|_| read("Read")) {
+        Ok(v) => store(v),
+        Err(e) => log::info!("colour scheme: can't read the system setting: {e}"),
+    }
+    let watch = || -> zbus::Result<()> {
+        let rule =
+            zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal).sender(PORTAL)?.interface(SETTINGS)?.member("SettingChanged")?.build();
+        for msg in zbus::blocking::MessageIterator::for_match_rule(rule, &conn, Some(8))? {
+            let msg = msg?;
+            let body = msg.body();
+            let Ok((namespace, key, value)) = body.deserialize::<(String, String, Value<'_>)>() else { continue };
+            if namespace == APPEARANCE && key == "color-scheme" {
+                store(scheme(&value));
+            }
+        }
+        Ok(())
+    };
+    if let Err(e) = watch() {
+        log::info!("colour scheme: can't watch the system setting: {e}");
+    }
+}
+
+/// Show `path` in the file manager, off this thread: the desktop may be slow to answer and the
+/// file manager keeps running.
+fn reveal(path: &Path) -> std::io::Result<()> {
+    let path = path.to_path_buf();
+    let show = move || {
+        if let Err(e) = show_in_file_manager(&path) {
+            log::warn!("show in folder: {}: {e}", path.display());
+        }
+    };
+    std::thread::Builder::new().name("figcraft-reveal".into()).spawn(show).map(|_| ())
+}
+
+/// `path` selected in Finder and Explorer, and through the desktop portal where there is one;
+/// otherwise its folder. A sandboxed app has to ask the portal: a file picked there lives at
+/// `/run/user/…/doc/<id>/<name>`, and opening that folder opens the document itself, in whatever
+/// app takes its type (#1701).
+fn show_in_file_manager(path: &Path) -> std::io::Result<()> {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if shown_by_portal(path, open_directory) {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut c = std::process::Command::new("open");
+        c.arg("-R").arg(path);
+        c
+    };
+    #[cfg(windows)]
+    let mut command = {
+        let mut arg = std::ffi::OsString::from("/select,");
+        arg.push(path);
+        let mut c = std::process::Command::new("explorer");
+        c.arg(arg);
+        c
+    };
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let mut command = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(path.parent().unwrap_or(path));
+        c
+    };
+    // Waited for so it leaves no zombie.
+    command.spawn()?.wait().map(|_| ())
+}
+
+/// Whether `portal`, handed `path` itself opened (not its folder), took it.
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+fn shown_by_portal(path: &Path, portal: impl FnOnce(&std::fs::File) -> Result<(), String>) -> bool {
+    let shown = std::fs::File::open(path).map_err(|e| e.to_string()).and_then(|f| portal(&f));
+    if let Err(e) = &shown {
+        log::info!("show in folder: the portal didn't take it ({e}); opening the folder");
+    }
+    shown.is_ok()
+}
+
+/// The portal's `OpenDirectory` (version 3 of `org.freedesktop.portal.OpenURI`): the file manager
+/// opens on the folder holding `file`, with it selected.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn open_directory(file: &std::fs::File) -> Result<(), String> {
+    use zbus::zvariant::{Fd, Value};
+    const OPEN_URI: &str = "org.freedesktop.portal.OpenURI";
+    let conn = zbus::blocking::Connection::session().map_err(|e| e.to_string())?;
+    let body = ("", Fd::from(file), std::collections::HashMap::<&str, Value<'_>>::new());
+    conn.call_method(Some(PORTAL), PORTAL_PATH, Some(OPEN_URI), "OpenDirectory", &body).map(|_| ()).map_err(|e| e.to_string())
+}
+
 /// The preferences' file in the config folder, and the most it holds.
 const STATE: &str = "state.json";
 const MAX_STATE: u64 = 64 << 20;
@@ -160,7 +389,7 @@ pub fn mark_restoring(dir: &Path, on: bool) {
 pub enum Start {
     /// The windows and tabs from last time open again.
     Restore,
-    /// Without them: the preference is off, `--fresh`, or there were none.
+    /// Without them: Preferences ▸ Start on the Home screen, `--fresh`, or there were none.
     Fresh,
     /// Without them, on the home screen, which offers them: the last run didn't get through
     /// restoring.
@@ -181,7 +410,7 @@ pub fn start_session(dir: Option<&Path>, session: &mut Session, fresh: bool) -> 
     if saved.windows.is_empty() {
         return Start::Fresh;
     }
-    if crashed || fresh || !session.prefs.restore_session {
+    if crashed || fresh || session.prefs.start_on_home {
         session.restore.last = Some(saved);
         return if crashed { Start::Guarded } else { Start::Fresh };
     }
@@ -194,43 +423,224 @@ pub fn start_session(dir: Option<&Path>, session: &mut Session, fresh: bool) -> 
     Start::Restore
 }
 
-pub fn save_state(app: &FigApp) {
-    if let Some(dir) = config_dir() {
-        write_prefs(&dir, &app.session.prefs);
+/// Everything quitting keeps, all done when it returns (macOS then ends the process): the
+/// preferences in `dir` with the files open now, which the next start reopens, and where each was
+/// left, this run's recovery copies ([`Recovery::quit`](crate::recovery::Recovery::quit))
+/// and the live sessions' ends (one this app hosts tells everyone and stops; a joined one leaves).
+pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::recovery::Recovery>) {
+    app.session.remember_open_files();
+    app.session.remember_views();
+    if let Some(dir) = dir {
+        write_prefs(dir, &app.session.prefs);
         // A normal quit: whatever was being restored, this run got through it.
-        mark_restoring(&dir, false);
+        mark_restoring(dir, false);
     }
+    // Before the sessions end: a recovered online file's copy waits for its session's outcome.
+    if let Some(r) = recovery {
+        r.quit(&app.session, app.ui.quit);
+    }
+    drop(std::mem::take(&mut app.session.live));
 }
 
 /// Write `prefs` to `dir` atomically (a temporary file renamed over the old one: a crash leaves
-/// either version whole).
-fn write_prefs(dir: &Path, prefs: &Prefs) {
+/// either version whole). They hold online owner tokens, so on Unix only the owner can read them.
+pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) {
     let tmp = dir.join("state.json.tmp");
     let written = std::fs::create_dir_all(dir)
-        .and_then(|()| std::fs::write(&tmp, json!({"prefs": prefs}).to_string()))
+        .and_then(|()| write_private(&tmp, json!({"prefs": prefs}).to_string().as_bytes()))
         .and_then(|()| std::fs::rename(&tmp, dir.join(STATE)));
     if let Err(e) = written {
         log::warn!("preferences: couldn't save them in {}: {e}", dir.display());
     }
 }
 
-impl Services for Desktop {
-    fn pick_open(&mut self, title: &str, exts: &[&str]) -> Option<PathBuf> {
-        rfd::FileDialog::new().set_title(title).add_filter("Supported files", exts).pick_file()
+/// Write `bytes` to `path`, owner read/write only on Unix from before the first byte (a leftover
+/// file from a crash is narrowed too: the mode given at open only applies to new files).
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(path)?;
+    #[cfg(unix)]
+    f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    f.write_all(bytes)
+}
+
+thread_local! {
+    /// While the main window draws: a dialog parented to it, so a dialog opened from it stays in
+    /// front of it (a sheet on macOS). eframe gives other windows no handle: theirs have no parent.
+    static PARENT: RefCell<Option<rfd::AsyncFileDialog>> = const { RefCell::new(None) };
+}
+
+/// Run the main window's frame `f` with the dialogs it opens parented to `frame`'s window.
+pub fn parented<R>(frame: &eframe::Frame, f: impl FnOnce() -> R) -> R {
+    PARENT.with(|p| p.replace(Some(rfd::AsyncFileDialog::new().set_parent(frame))));
+    let r = f();
+    PARENT.with(|p| p.replace(None));
+    r
+}
+
+/// A dialog with `title`, parented to the main window while it draws.
+fn dialog(title: &str) -> rfd::AsyncFileDialog {
+    PARENT.with(|p| p.borrow().clone()).unwrap_or_default().set_title(title)
+}
+
+/// The dialog opens now; its future gives the path picked.
+fn picked(pick: impl Future<Output = Option<rfd::FileHandle>> + 'static) -> DialogFuture {
+    Box::pin(async move { pick.await.map(|f| f.path().to_path_buf()) })
+}
+
+#[cfg(target_os = "macos")]
+const MACOS_PASTEBOARD_PNG: &str = "public.png";
+
+/// How long a clipboard read may wait on the app that copied (Linux and the BSDs).
+#[cfg(all(unix, not(target_os = "macos")))]
+const CLIPBOARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Read the clipboard. On Linux and the BSDs the read runs on a helper thread with its own handle
+/// and gives up after [`CLIPBOARD_TIMEOUT`]: a Wayland read waits on the app that copied with no
+/// timeout of its own, so an app that hangs must not hang the window too.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn read_clipboard<T: Send + 'static>(_: &mut arboard::Clipboard, read: fn(&mut arboard::Clipboard) -> Option<T>) -> Option<T> {
+    read_on_helper(read, None).recv_timeout(CLIPBOARD_TIMEOUT).ok().flatten()
+}
+
+/// Read the clipboard on a helper thread with its own handle; `ctx` repaints once it's read.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn read_on_helper<T: Send + 'static>(
+    read: fn(&mut arboard::Clipboard) -> Option<T>,
+    ctx: Option<egui::Context>,
+) -> std::sync::mpsc::Receiver<Option<T>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(arboard::Clipboard::new().ok().and_then(|mut c| read(&mut c)));
+        if let Some(ctx) = ctx {
+            ctx.request_repaint();
+        }
+    });
+    rx
+}
+
+/// Read the clipboard (the system's own reads don't wait on the app that copied).
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+fn read_clipboard<T>(c: &mut arboard::Clipboard, read: fn(&mut arboard::Clipboard) -> Option<T>) -> Option<T> {
+    read(c)
+}
+
+/// The clipboard's text as Paste to replace takes it: `Ok(None)` when it holds no text, `Err` when
+/// it couldn't be read, so that our older copy doesn't stand in for what the user copied.
+fn clipboard_text(read: Result<String, arboard::Error>) -> Result<Option<String>, ()> {
+    match read {
+        Ok(text) => Ok(Some(text)),
+        Err(arboard::Error::ContentNotAvailable) => Ok(None),
+        Err(_) => Err(()),
     }
-    fn pick_save(&mut self, title: &str, name: &str, exts: &[&str]) -> Option<PathBuf> {
-        rfd::FileDialog::new().set_title(title).set_file_name(name).add_filter("File", exts).save_file()
+}
+
+/// Native Save as filters; other callers keep their existing combined filter.
+fn save_filters<'a>(exts: &'a [&'a str]) -> Vec<(&'static str, &'a [&'a str])> {
+    if exts == ["figcraft", "fig"] {
+        vec![("FigCraft (.figcraft)", &exts[..1]), (figcraft_ui_egui::i18n::tr(".fig (experimental)"), &exts[1..])]
+    } else {
+        vec![("File", exts)]
     }
-    fn pick_folder(&mut self, title: &str) -> Option<PathBuf> {
-        rfd::FileDialog::new().set_title(title).pick_folder()
-    }
-    fn clipboard_set_text(&mut self, s: &str) {
-        if let Some(c) = self.clipboard.as_mut() {
-            let _ = c.set_text(s.to_string());
+}
+
+/// The folder to start the next dialog in once `path` was picked: the file's folder, or the folder
+/// picked itself.
+pub(crate) fn folder_to_remember(path: &Path, is_folder: bool) -> Option<PathBuf> {
+    let folder = if is_folder { Some(path) } else { path.parent() };
+    folder.filter(|f| !f.as_os_str().is_empty()).map(Path::to_path_buf)
+}
+
+/// The remembered folder, unless it is gone since: then the system's own choice.
+pub(crate) fn start_folder(last: Option<PathBuf>) -> Option<PathBuf> {
+    last.filter(|f| f.is_dir())
+}
+
+impl Desktop {
+    /// A dialog that starts in the last folder used. The Linux portal does not remember it between
+    /// dialogs as macOS and Windows do.
+    fn dialog_in_last_folder(&self, title: &str) -> rfd::AsyncFileDialog {
+        let dialog = dialog(title);
+        match start_folder(self.last_folder.lock().ok().and_then(|l| l.clone())) {
+            Some(folder) => dialog.set_directory(folder),
+            None => dialog,
         }
     }
+}
+
+/// `pick`, with the folder of what it picks kept in `last` for the next dialog.
+pub(crate) fn remembering(last: Arc<Mutex<Option<PathBuf>>>, pick: DialogFuture, is_folder: bool) -> DialogFuture {
+    Box::pin(async move {
+        let path = pick.await?;
+        if let (Some(folder), Ok(mut last)) = (folder_to_remember(&path, is_folder), last.lock()) {
+            *last = Some(folder);
+        }
+        Some(path)
+    })
+}
+
+impl Services for Desktop {
+    fn agent_config_path(&self) -> Option<std::path::PathBuf> {
+        crate::services::config_dir().map(|d| d.join("agents.json"))
+    }
+
+    fn pick_open(&mut self, title: &str, exts: &[&str]) -> DialogFuture {
+        let pick = picked(self.dialog_in_last_folder(title).add_filter("Supported files", exts).pick_file());
+        remembering(self.last_folder.clone(), pick, false)
+    }
+    fn pick_save(&mut self, title: &str, name: &str, exts: &[&str]) -> DialogFuture {
+        let mut dialog = self.dialog_in_last_folder(title).set_file_name(name);
+        for (label, extensions) in save_filters(exts) {
+            dialog = dialog.add_filter(label, extensions);
+        }
+        let pick = picked(dialog.save_file());
+        remembering(self.last_folder.clone(), pick, false)
+    }
+    fn pick_folder(&mut self, title: &str) -> DialogFuture {
+        let pick = picked(self.dialog_in_last_folder(title).pick_folder());
+        remembering(self.last_folder.clone(), pick, true)
+    }
+    fn clipboard_set_text(&mut self, s: &str) {
+        if let Some(ctx) = &self.egui_ctx {
+            ctx.copy_text(s.to_string());
+        }
+    }
+    fn set_egui_context(&mut self, ctx: &egui::Context) {
+        self.egui_ctx = Some(ctx.clone());
+    }
     fn clipboard_get_text(&mut self) -> Option<String> {
-        self.clipboard.as_mut()?.get_text().ok()
+        read_clipboard(self.clipboard.as_mut()?, |c| c.get_text().ok())
+    }
+    /// On Linux and the BSDs the window keeps running while the helper reads: when this app
+    /// copied, only it can hand the text over, and a wait here would hold it up for the whole
+    /// timeout (#2021).
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn clipboard_read_text(&mut self) -> figcraft_ui_egui::TextFuture {
+        use std::sync::mpsc::TryRecvError;
+        use std::task::Poll;
+        let rx = read_on_helper(|c| Some(clipboard_text(c.get_text())), self.egui_ctx.clone());
+        // A read that never answers gives up as `read_clipboard` does: a frame comes then to say so.
+        let until = std::time::Instant::now() + CLIPBOARD_TIMEOUT;
+        if let Some(ctx) = &self.egui_ctx {
+            ctx.request_repaint_after(CLIPBOARD_TIMEOUT);
+        }
+        Box::pin(std::future::poll_fn(move |_| match rx.try_recv() {
+            // `None`: the helper couldn't open the clipboard.
+            Ok(read) => Poll::Ready(read.unwrap_or(Err(()))),
+            Err(TryRecvError::Empty) if std::time::Instant::now() < until => Poll::Pending,
+            Err(_) => Poll::Ready(Err(())),
+        }))
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    fn clipboard_read_text(&mut self) -> figcraft_ui_egui::TextFuture {
+        Box::pin(std::future::ready(self.clipboard.as_mut().ok_or(()).and_then(|c| clipboard_text(c.get_text()))))
+    }
+    fn clipboard_get_html(&mut self) -> Option<String> {
+        read_clipboard(self.clipboard.as_mut()?, |c| c.get().html().ok())
     }
     fn clipboard_set_png(&mut self, w: u32, h: u32, rgba: &[u8]) {
         if let Some(c) = self.clipboard.as_mut() {
@@ -238,7 +648,7 @@ impl Services for Desktop {
         }
     }
     fn clipboard_get_image(&mut self) -> Option<(u32, u32, Vec<u8>)> {
-        let img = self.clipboard.as_mut()?.get_image().ok()?;
+        let img = read_clipboard(self.clipboard.as_mut()?, |c| c.get_image().ok())?;
         let (w, h) = (u32::try_from(img.width).ok()?, u32::try_from(img.height).ok()?);
         // Refuse absurd sizes (and mismatched buffers) rather than allocate.
         if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 100_000_000 || img.bytes.len() != (w as usize) * (h as usize) * 4 {
@@ -246,8 +656,25 @@ impl Services for Desktop {
         }
         Some((w, h, img.bytes.into_owned()))
     }
+    #[cfg(target_os = "macos")]
+    fn clipboard_image_file(&mut self) -> Option<PathBuf> {
+        let files = self.clipboard.as_mut()?.get().file_list().ok()?;
+        let [path] = files.as_slice() else { return None };
+        image::ImageFormat::from_path(path).ok()?.reading_enabled().then(|| path.clone())
+    }
+    #[cfg(target_os = "macos")]
+    fn clipboard_get_png(&mut self) -> Option<Vec<u8>> {
+        let board = objc2_app_kit::NSPasteboard::generalPasteboard();
+        let png = board.dataForType(&objc2_foundation::NSString::from_str(MACOS_PASTEBOARD_PNG))?;
+        (png.len() <= figcraft_ui_egui::MAX_CLIPBOARD_PNG_BYTES).then(|| png.to_vec())
+    }
     fn open_url(&mut self, url: &str) {
         let _ = webbrowser::open(url);
+    }
+    fn reveal_path(&mut self, path: &Path) {
+        if let Err(e) = reveal(path) {
+            log::warn!("show in folder: {}: {e}", path.display());
+        }
     }
     fn save_prefs(&mut self, prefs: &Prefs) {
         if let Some(dir) = &self.dir {
@@ -262,10 +689,22 @@ impl Services for Desktop {
     fn emergency_save(&mut self, session: &Session) {
         if let Some(r) = crate::recovery::lock(&self.recovery).as_mut() {
             r.write(session, true);
+            // Earlier runs' copies now covered go, so the next start doesn't open them twice.
+            r.settle(session);
         }
     }
     fn reduce_motion(&self) -> bool {
         self.reduce_motion.load(Ordering::Relaxed)
+    }
+    fn can_hide_pointer(&self) -> bool {
+        !self.no_cursor_theme
+    }
+    fn system_dark(&self) -> Option<bool> {
+        match self.dark.load(Ordering::Relaxed) {
+            DARK_DARK => Some(true),
+            DARK_LIGHT => Some(false),
+            _ => None,
+        }
     }
     fn gamepad_held(&mut self) -> u32 {
         crate::gamepad::held()
@@ -285,4 +724,95 @@ pub fn window_icon() -> Option<egui::IconData> {
     let img = image::load_from_memory(bytes).ok()?.to_rgba8();
     let (w, h) = img.dimensions();
     Some(egui::IconData { rgba: img.into_raw(), width: w, height: h })
+}
+
+#[cfg(test)]
+mod reveal_tests {
+    use std::cell::Cell;
+    use std::io::Read;
+
+    use super::shown_by_portal;
+
+    fn folder(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("figcraft-reveal-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The portal is handed the file itself: from a sandbox, its folder reads as the document
+    /// and the desktop offers to open that instead of showing it (#1701).
+    #[test]
+    fn the_portal_is_handed_the_file_not_its_folder() {
+        let dir = folder("file");
+        let path = dir.join("Travel Anxiety App.fig");
+        std::fs::write(&path, b"the file").unwrap();
+        let portal = |mut file: &std::fs::File| {
+            let mut read = String::new();
+            file.read_to_string(&mut read).map_err(|e| e.to_string())?;
+            assert_eq!(read, "the file");
+            Ok(())
+        };
+        assert!(shown_by_portal(&path, portal));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn without_a_portal_or_the_file_the_folder_opens_instead() {
+        let dir = folder("fallback");
+        let path = dir.join("a.fig");
+        std::fs::write(&path, b"x").unwrap();
+        assert!(!shown_by_portal(&path, |_| Err("no such method".into())), "an older portal");
+        // A file that's gone never reaches the portal.
+        let asked = Cell::new(false);
+        let portal = |_: &std::fs::File| {
+            asked.set(true);
+            Ok(())
+        };
+        assert!(!shown_by_portal(&dir.join("gone.fig"), portal));
+        assert!(!asked.get());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An empty path opens nothing: no file for the portal, and `xdg-open ""` only prints its usage.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn revealing_runs_off_this_thread_and_falls_back_to_the_folder() {
+        let _ = super::show_in_file_manager(std::path::Path::new(""));
+        assert!(super::reveal(std::path::Path::new("")).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod clipboard_text_tests {
+    use super::clipboard_text;
+
+    /// Only a clipboard with no text pastes our copy instead; one that can't be read pastes nothing.
+    #[test]
+    fn a_clipboard_that_cant_be_read_is_not_an_empty_one() {
+        assert_eq!(clipboard_text(Err(arboard::Error::ContentNotAvailable)), Ok(None));
+        for failed in [arboard::Error::ClipboardOccupied, arboard::Error::ClipboardNotSupported] {
+            assert_eq!(clipboard_text(Err(failed)), Err(()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod save_filter_tests {
+    use super::save_filters;
+
+    #[test]
+    fn native_and_fig_save_filters_are_separate_with_native_first() {
+        let extensions = ["figcraft", "fig"];
+        assert_eq!(
+            save_filters(&extensions),
+            vec![("FigCraft (.figcraft)", &extensions[..1]), (figcraft_ui_egui::i18n::tr(".fig (experimental)"), &extensions[1..])]
+        );
+    }
+
+    #[test]
+    fn other_save_filters_keep_one_combined_group() {
+        for extensions in [&["figcraft"][..], &["fig"][..], &["png"][..], &["png", "jpg", "webp"][..], &[][..]] {
+            assert_eq!(save_filters(extensions), vec![("File", extensions)]);
+        }
+    }
 }

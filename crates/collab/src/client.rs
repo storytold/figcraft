@@ -41,12 +41,16 @@ pub struct Client {
     /// The session joined (see [`ServerMsg::Welcome`]).
     session: u64,
     id: u32,
+    /// What this client resumes its id with (see [`Resume::secret`]).
+    secret: u64,
     /// The server's state as of `seq`.
     confirmed: Replica,
     seq: u64,
     pending: VecDeque<Pending>,
-    /// `confirmed` with the pending batches applied: what the user sees and edits.
-    view: Replica,
+    /// `confirmed` with the pending batches applied: what the user sees and edits. `None` when
+    /// `pending` is empty (in which case `confirmed` *is* the view, avoiding a full `Replica` and
+    /// `Document` clone on every incoming remote batch).
+    view: Option<Replica>,
     next_batch: u64,
     /// Ids below this were handed out; rebuilding the view never hands them out again.
     next_id: NodeId,
@@ -84,16 +88,26 @@ impl Client {
 
     /// Start from the server's `Welcome` (which must carry a snapshot).
     pub fn join(welcome: ServerMsg) -> Result<Client, Error> {
-        let ServerMsg::Welcome { session, client_id, seq, catch_up: CatchUp::Snapshot(snapshot), processed, peers, access } = welcome else {
+        let ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret } = welcome else {
             return Err(Error::Protocol("expected a welcome with the document".into()));
         };
-        let mut confirmed = Replica::from_snapshot(&snapshot)?;
+        let mut confirmed = match catch_up {
+            CatchUp::Snapshot(snapshot) => Replica::from_snapshot(snapshot)?,
+            CatchUp::DeltaSnapshot(bytes) => {
+                let limits = crate::Limits::default();
+                crate::delta_snapshot::decode_delta_snapshot(&bytes, 1 << 30, limits.max_nodes)?
+            }
+            CatchUp::Delta(_) | CatchUp::Packed(_) => {
+                return Err(Error::Protocol("expected a welcome with the document".into()));
+            }
+        };
         confirmed.document_mut().set_client_id(client_id);
         let next_id = confirmed.document().next_id();
         Ok(Client {
             session,
             id: client_id,
-            view: confirmed.clone(),
+            secret,
+            view: None,
             confirmed,
             seq,
             pending: VecDeque::new(),
@@ -126,12 +140,16 @@ impl Client {
     /// The document as this user sees it (server state plus their unconfirmed edits). Edit a copy
     /// (it allocates ids in this client's space) and hand it to [`edit`](Self::edit).
     pub fn document(&self) -> &Document {
-        self.view.document()
+        self.view().document()
     }
 
     /// The optimistic state (document and positions).
     pub fn view(&self) -> &Replica {
-        &self.view
+        self.view.as_ref().unwrap_or(&self.confirmed)
+    }
+
+    fn view_mut(&mut self) -> &mut Replica {
+        self.view.get_or_insert_with(|| self.confirmed.clone())
     }
 
     /// The last confirmed server state.
@@ -200,7 +218,7 @@ impl Client {
     /// [`edit`](Self::edit) with the undo step's label (`None`: not undoable, e.g. a change no
     /// command made; the redo steps stay).
     pub fn edit_with(&mut self, doc: &Document, undo_label: Option<&str>) -> Result<Option<ClientMsg>, Error> {
-        let d = diff(&self.view, doc)?;
+        let d = diff(self.view(), doc)?;
         if d.changes.is_empty() {
             return Ok(None);
         }
@@ -208,11 +226,11 @@ impl Client {
             Some(label) => {
                 let id = self.next_step;
                 self.next_step += 1;
-                Some(Step::new(id, label, self.next_batch, &self.view, &d.replica, &d.changes)?)
+                Some(Step::new(id, label, self.next_batch, self.view(), &d.replica, &d.changes)?)
             }
             None => None,
         };
-        self.view = d.replica;
+        self.view = Some(d.replica);
         self.keep_ids();
         let step_id = step.as_ref().map(|s| s.id);
         if let Some(s) = step {
@@ -224,6 +242,12 @@ impl Client {
         // Everything queued before this batch is waiting (or it would have gone already), so at
         // most this edit goes now, and no undo becomes ready to go.
         Ok(self.flush(&NoRecompute).pop())
+    }
+
+    /// Whether `doc` differs from what this client shows only in comment threads (what a comment
+    /// link may send; nothing differing counts too).
+    pub fn changes_only_comments(&self, doc: &Document) -> bool {
+        diff(self.view(), doc).is_ok_and(|d| d.changes.iter().all(Change::is_comment))
     }
 
     /// Undo the user's last step that still changes something: write back the values it replaced
@@ -260,7 +284,7 @@ impl Client {
         loop {
             let popped = if side == BACK { self.undo.pop() } else { self.redo.pop() };
             let Some(mut step) = popped else { return Ok(Vec::new()) };
-            let changes = match step.toward(side, &self.view) {
+            let changes = match step.toward(side, self.view()) {
                 Ok(c) => c,
                 Err(e) => {
                     // Put it back: nothing was done.
@@ -276,17 +300,17 @@ impl Client {
                 // Everything it changed was changed again by others (or is gone): skip it.
                 continue;
             }
-            let before = self.view.clone();
-            let applied = self.view.apply(&changes, Mode::Lenient)?;
+            let before = self.view().clone();
+            let applied = self.view_mut().apply(&changes, Mode::Lenient)?;
             self.keep_ids();
             step.batch = self.next_batch;
             let kind = if side == BACK { BatchKind::Undo } else { BatchKind::Redo };
             self.queue(changes, kind, Some(step.id));
             // The derived data that follows, as its own batch (possibly empty: it is made again
             // with the undo when that goes out).
-            let follow = self.recomputed(&self.view, before.document(), &applied.touched, recompute)?;
+            let follow = self.recomputed(self.view(), before.document(), &applied.touched, recompute)?;
             if !follow.changes.is_empty() {
-                self.view = follow.replica;
+                self.view = Some(follow.replica);
                 self.keep_ids();
             }
             self.queue(follow.changes, BatchKind::FollowUp, Some(step.id));
@@ -307,7 +331,8 @@ impl Client {
     /// Queue `changes` as a new batch (already shown in the view).
     fn queue(&mut self, changes: Vec<Change>, kind: BatchKind, step: Option<u64>) {
         let batch_id = self.next_batch;
-        self.next_batch += 1;
+        // `next_batch` starts from the welcome's `last_batch`, the host's word: saturate.
+        self.next_batch = self.next_batch.saturating_add(1);
         self.pending.push_back(Pending { batch_id, base_seq: self.seq, changes, kind, step, rebased: false, sent: false });
     }
 
@@ -390,7 +415,7 @@ impl Client {
 
     /// Keep allocating in this client's space, after every id already handed out.
     fn keep_ids(&mut self) {
-        let doc = self.view.document_mut();
+        let doc = self.view.as_mut().unwrap_or(&mut self.confirmed).document_mut();
         if doc.client_id() != self.id {
             doc.set_client_id(self.id);
         }
@@ -414,9 +439,10 @@ impl Client {
         ClientMsg::Hello(Hello { resume: Some(self.resume()), ..hello })
     }
 
-    /// What a reconnect resumes with: this client's session, id and last sequence number.
+    /// What a reconnect resumes with: this client's session, id, last sequence number and the
+    /// secret its id was given with.
     pub fn resume(&self) -> Resume {
-        Resume { session: self.session, client_id: self.id, seq: self.seq }
+        Resume { session: self.session, client_id: self.id, seq: self.seq, secret: self.secret }
     }
 
     /// Handle a message from the server. Returns messages to send: batches that were waiting for
@@ -453,14 +479,19 @@ impl Client {
             }
             // Cursor chat, spotlights and what a server says about its hosting are the app's (the
             // transport hands them over).
-            ServerMsg::Pong | ServerMsg::Signal { .. } | ServerMsg::Hosting(_) | ServerMsg::Reported { .. } | ServerMsg::Resolved { .. } => {
-                Ok(Vec::new())
-            }
+            ServerMsg::Pong
+            | ServerMsg::Signal { .. }
+            | ServerMsg::Hosting(_)
+            | ServerMsg::Reported { .. }
+            | ServerMsg::Resolved { .. }
+            | ServerMsg::Branches(_)
+            | ServerMsg::Branch(_) => Ok(Vec::new()),
             ServerMsg::Welcome { .. } if self.online => Err(Error::Protocol("already joined".into())),
-            ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access } => {
+            ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret } => {
                 if session != self.session || client_id != self.id {
-                    return self.restart(ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access });
+                    return self.restart(ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret });
                 }
+                self.secret = secret;
                 self.access = access;
                 self.rejoin(seq, catch_up, &processed, peers, recompute)
             }
@@ -484,7 +515,11 @@ impl Client {
 
     /// A batch the server accepted (in order). Follow-ups it causes are queued.
     fn accepted(&mut self, acc: Accepted, recompute: &dyn Recompute) -> Result<(), Error> {
-        if acc.seq != self.seq + 1 {
+        // The host's sequence number is untrusted: at `u64::MAX` it can't step past it.
+        let Some(next) = self.seq.checked_add(1) else {
+            return Err(Error::Protocol(format!("sequence {} after {}", acc.seq, self.seq)));
+        };
+        if acc.seq != next {
             return Err(Error::Protocol(format!("sequence {} after {}", acc.seq, self.seq)));
         }
         if acc.author != self.id {
@@ -515,6 +550,11 @@ impl Client {
         if mine.rebased {
             self.repair(&before, &applied.touched, recompute)?;
         }
+        if self.pending.is_empty() {
+            // View now matches confirmed; release the redundant optimistic copy.
+            self.view = None;
+            self.keep_ids();
+        }
         Ok(())
     }
 
@@ -544,6 +584,10 @@ impl Client {
         peers: Vec<Peer>,
         recompute: &dyn Recompute,
     ) -> Result<Vec<ClientMsg>, Error> {
+        // The transport unpacks a packed document first (`message::unpack`).
+        if matches!(catch_up, CatchUp::Packed(_)) {
+            return Err(Error::Protocol("expected the document unpacked".into()));
+        }
         let last_batch = processed.last_batch;
         // An undo or redo lost in flight is made again before it goes out, knowing what others did
         // meanwhile: its step conflicts with what they wrote while it was in flight, and with what
@@ -557,6 +601,7 @@ impl Client {
         self.presence.clear();
         let offline = || "it no longer applied when the connection came back".to_string();
         match catch_up {
+            CatchUp::Packed(_) => {}
             CatchUp::Delta(batches) => {
                 for acc in batches {
                     if acc.author == self.id {
@@ -570,28 +615,15 @@ impl Client {
                 }
             }
             CatchUp::Snapshot(snapshot) => {
-                let mut confirmed = Replica::from_snapshot(&snapshot)?;
+                let mut confirmed = Replica::from_snapshot(snapshot)?;
                 confirmed.document_mut().set_client_id(self.id);
-                self.confirmed = confirmed;
-                self.seq = seq;
-                // What the server accepted meanwhile is in the snapshot. Which of the batches since
-                // were others' isn't known, so the steps check every value they wrote below.
-                while let Some(p) = self.pending.front().filter(|p| p.batch_id <= last_batch).cloned() {
-                    self.pending.pop_front();
-                    if processed.refused.contains(&p.batch_id) {
-                        self.refused(&p, offline());
-                    } else if p.kind != BatchKind::FollowUp
-                        && let Some(s) = p.step.and_then(|id| find_step(&mut self.undo, &mut self.redo, id))
-                    {
-                        s.settle(p.kind);
-                    }
-                }
-                for s in self.undo.iter_mut().chain(self.redo.iter_mut()).filter(|s| s.confirmed) {
-                    s.verify(&self.confirmed)?;
-                }
-                for p in &mut self.pending {
-                    p.rebased = true;
-                }
+                self.rejoin_with_confirmed(confirmed, seq, last_batch, processed)?;
+            }
+            CatchUp::DeltaSnapshot(bytes) => {
+                let limits = crate::Limits::default();
+                let mut confirmed = crate::delta_snapshot::decode_delta_snapshot(&bytes, 1 << 30, limits.max_nodes)?;
+                confirmed.document_mut().set_client_id(self.id);
+                self.rejoin_with_confirmed(confirmed, seq, last_batch, processed)?;
             }
         }
         if self.seq != seq {
@@ -609,6 +641,31 @@ impl Client {
         self.online = true;
         self.rebuild();
         Ok(self.flush(recompute))
+    }
+
+    fn rejoin_with_confirmed(&mut self, confirmed: Replica, seq: u64, last_batch: u64, processed: &Processed) -> Result<(), Error> {
+        let offline = || "it no longer applied when the connection came back".to_string();
+        self.confirmed = confirmed;
+        self.seq = seq;
+        // What the server accepted meanwhile is in the snapshot. Which of the batches since
+        // were others' isn't known, so the steps check every value they wrote below.
+        while let Some(p) = self.pending.front().filter(|p| p.batch_id <= last_batch).cloned() {
+            self.pending.pop_front();
+            if processed.refused.contains(&p.batch_id) {
+                self.refused(&p, offline());
+            } else if p.kind != BatchKind::FollowUp
+                && let Some(s) = p.step.and_then(|id| find_step(&mut self.undo, &mut self.redo, id))
+            {
+                s.settle(p.kind);
+            }
+        }
+        for s in self.undo.iter_mut().chain(self.redo.iter_mut()).filter(|s| s.confirmed) {
+            s.verify(&self.confirmed)?;
+        }
+        for p in &mut self.pending {
+            p.rebased = true;
+        }
+        Ok(())
     }
 
     /// A session that doesn't know this client (it restarted without its saved state) welcomed
@@ -631,6 +688,11 @@ impl Client {
     /// replayed learns the values that batch now replaces (not from an undo or redo that waits
     /// to go out: that is made again from the step when it goes).
     fn rebuild(&mut self) {
+        if self.pending.is_empty() {
+            self.view = None;
+            self.keep_ids();
+            return;
+        }
         let mut v = self.confirmed.clone();
         for p in &self.pending {
             let learns = p.kind == BatchKind::Edit || (p.sent && p.kind != BatchKind::FollowUp);
@@ -642,7 +704,7 @@ impl Client {
                 let _ = s.refresh(&pre, &v, &p.changes, p.kind);
             }
         }
-        self.view = v;
+        self.view = Some(v);
         self.keep_ids();
     }
 
@@ -674,7 +736,7 @@ impl Client {
         if changes.is_empty() {
             return Ok(());
         }
-        let _ = self.view.apply(&changes, Mode::Lenient);
+        let _ = self.view_mut().apply(&changes, Mode::Lenient);
         self.keep_ids();
         self.queue(changes, BatchKind::FollowUp, None);
         Ok(())

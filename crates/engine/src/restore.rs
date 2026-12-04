@@ -254,16 +254,12 @@ impl State {
 
 /// Show `tab`'s page and view in its document.
 fn show(ds: &mut DocState, tab: &SavedTab) {
-    if let Some(page) = ds.doc.pages.get(tab.page).copied().filter(|p| *p != ds.page && !ds.doc.is_divider(*p)) {
-        ds.page = page;
+    let page = ds.doc.pages.get(tab.page).copied().filter(|p| !ds.doc.is_divider(*p));
+    if page.is_some_and(|p| p != ds.page) {
         ds.selection.clear();
     }
-    if let Some([cx, cy, zoom]) = tab.view {
-        (ds.view.cx, ds.view.cy, ds.view.zoom) = (cx, cy, zoom);
-        // The interface fits a document to its window the first time it sizes its view (one
-        // still exactly at the default size): this one has its view already.
-        ds.view.vw += 1e-6;
-    }
+    let shown = page.unwrap_or(ds.page);
+    ds.show_views(page, tab.view.map(|[cx, cy, zoom]| (shown, (cx, cy, zoom))));
 }
 
 impl Session {
@@ -423,17 +419,11 @@ fn restore(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub fn specs() -> Vec<CommandSpec> {
-    vec![
-        spec!(
-            "session.restore",
-            "Restore last session",
-            "{session? (a saved session, as the control channel's `ui.inspect` gives it under `session.saved`: {windows: [{tabs: [{path, branch?} | {server, file}, page?, view?: [cx, cy, zoom]], front?, rect?: [x, y, width, height], maximized?, fullscreen?}]}; default: the one kept with the preferences, or the last run's when this run started without it)} → {windows, opened (tabs opened now), joining (your online files on their way from their servers), missing: [names of files that are gone]}: opens the saved windows' tabs again in order, with their page and view (a file that is open already is used as it is), and the app puts them in their windows where they were (a window that would be off every screen moves onto one). Headless (CLI, MCP): the tabs only",
-            false,
-            restore
-        ),
-        spec!("pref.restoreSession", "Reopen windows and tabs from last time", "{on?}", false, |s, p| {
-            s.prefs.restore_session = crate::params::boolean(p, "on").unwrap_or(!s.prefs.restore_session);
-            Ok(json!({"on": s.prefs.restore_session}))
-        }),
-    ]
+    vec![spec!(
+        "session.restore",
+        "Restore last session",
+        "{session? (a saved session, as the control channel's `ui.inspect` gives it under `session.saved`: {windows: [{tabs: [{path, branch?} | {server, file}, page?, view?: [cx, cy, zoom]], front?, rect?: [x, y, width, height], maximized?, fullscreen?}]}; default: the one kept with the preferences, or the last run's when this run started without it)} → {windows, opened (tabs opened now), joining (your online files on their way from their servers), missing: [names of files that are gone]}: opens the saved windows' tabs again in order, with their page and view (a file that is open already is used as it is), and the app puts them in their windows where they were (a window that would be off every screen moves onto one). Headless (CLI, MCP): the tabs only",
+        false,
+        restore
+    )]
 }

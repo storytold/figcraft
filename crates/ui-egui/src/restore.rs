@@ -7,7 +7,7 @@ use egui::{Context, Pos2, Vec2, ViewportCommand, ViewportId};
 use figcraft_engine::restore::{Placed, SavedSession, SavedTab, SavedWindow};
 use serde_json::{Value, json};
 
-use crate::{FigApp, LeftTab, RightTab, UiState};
+use crate::{FigApp, LeftTab, RightTab, ToastClock, UiState};
 
 /// How much of a window's top strip (where it is grabbed to move it) a screen must show for the
 /// window to count as on it: this high, and this wide (or the whole window, when narrower).
@@ -111,11 +111,10 @@ pub fn place(rect: [f32; 4], monitor: Option<[f32; 4]>, monitors: &[[f32; 4]]) -
     [x.clamp(m[0], m[0] + m[2] - w), y.clamp(m[1], m[1] + m[3] - h), w, h]
 }
 
+/// The left panel's tab; one that is there only while something runs (plugins, the agent) or
+/// that a build may lack comes back as the file's layers.
 fn left_id(t: LeftTab) -> &'static str {
-    match t {
-        LeftTab::File => "file",
-        LeftTab::Assets => "assets",
-    }
+    if t == LeftTab::Assets { "assets" } else { "file" }
 }
 
 fn right_id(t: RightTab) -> &'static str {
@@ -240,7 +239,7 @@ impl FigApp {
     /// first, so a crash on the way starts the next run without restoring.
     pub fn restore_last(&mut self) {
         self.services.restoring(true);
-        self.run("session.restore", json!({}));
+        let _ = self.run("session.restore", json!({}));
         self.ui.home = !self.has_files();
         self.restore.leave_home = self.ui.home && self.session.restore.joining().next().is_some();
     }
@@ -254,7 +253,7 @@ impl FigApp {
     pub(crate) fn inspect_session(&self) -> Value {
         json!({
             "saved": self.session.prefs.session,
-            "restore": self.session.prefs.restore_session,
+            "startOnHome": self.session.prefs.start_on_home,
             "offered": self.restore_offered(),
             "joining": self.session.restore.joining().count(),
             "monitors": self.monitors,
@@ -273,7 +272,7 @@ pub(crate) fn begin(app: &mut FigApp, ctx: &Context) {
                 .ui
                 .toast
                 .take()
-                .filter(|(_, shown)| shown.is_none())
+                .filter(|(_, clock)| *clock == ToastClock::Raised)
                 .map(|(m, _)| {
                     format!(
                         "{m}
@@ -298,7 +297,7 @@ pub(crate) fn begin(app: &mut FigApp, ctx: &Context) {
             let was = app.restore.main_was.and_then(|u| app.session.docs.iter().position(|d| d.uid == u));
             app.session.active = was.unwrap_or(app.session.active);
         }
-        crate::windows::adopt(app, id, &[a.uid], front.then_some(a.uid));
+        crate::windows::take_tabs(app, id, &[a.uid], front.then_some(a.uid));
         if id == 0 && front {
             app.restore.main_was = Some(a.uid);
         }
@@ -359,10 +358,10 @@ fn apply(app: &mut FigApp, ctx: &Context, placed: Vec<Placed>) {
             app.windows.main = Geometry { pos: geo.pos.or(app.windows.main.pos), ..geo };
             panels(&mut app.ui, &p.saved);
             app.session.prefs.panel_widths = (app.ui.left_width, app.ui.right_width);
-            crate::windows::adopt(app, 0, &p.docs, p.front.filter(|_| !keep_front));
+            crate::windows::take_tabs(app, 0, &p.docs, p.front.filter(|_| !keep_front));
         } else if one || (p.docs.is_empty() && !app.session.restore.joining().any(|(w, _)| w == k)) {
             // Its tabs (none open yet) are the main window's.
-            crate::windows::adopt(app, 0, &p.docs, None);
+            crate::windows::take_tabs(app, 0, &p.docs, None);
         } else {
             let mut ui = UiState { title_bar: app.ui.title_bar, ..UiState::default() };
             panels(&mut ui, &p.saved);
@@ -370,7 +369,7 @@ fn apply(app: &mut FigApp, ctx: &Context, placed: Vec<Placed>) {
             if let Some(w) = app.windows.list.last_mut() {
                 w.restored = Some(k);
             }
-            crate::windows::adopt(app, id, &p.docs, p.front);
+            crate::windows::take_tabs(app, id, &p.docs, p.front);
         }
     }
     app.windows.focused = 0;

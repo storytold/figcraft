@@ -1,7 +1,8 @@
 //! Joining a session: the client end of the transport, with reconnect.
 //!
 //! A supervisor thread connects, says hello, then writes (presence throttled to about 30 a
-//! second, latest wins; a ping when quiet) while a reader thread takes in what the host sends.
+//! second, latest wins; a ping every keep-alive interval) while a reader thread takes in what the
+//! host sends.
 //! When the connection drops after having been live, it reconnects with growing pauses; a
 //! refusal or the host ending the session is final.
 //!
@@ -10,13 +11,12 @@
 
 use std::io;
 use std::net::TcpStream;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use figcraft_collab::Replica;
-use figcraft_collab::message::{self, Admin, AdminReply, ClientMsg, HostInfo, Presence, ServerMsg};
+use figcraft_collab::message::{self, ClientMsg, HostInfo, Presence};
 use figcraft_doc::Document;
 use figcraft_engine::live::{Event, Published, Status};
 use tungstenite::protocol::frame::coding::CloseCode;
@@ -26,22 +26,12 @@ use tungstenite::{Bytes, Message};
 use crate::inbox::Inbox;
 use crate::invite::{Endpoint, Invite};
 pub use crate::join::GuestConfig;
-use crate::join::{Next, Outcome, Resuming, Seen, Taken, after, closed, hello, resolved, take, unresolved};
+use crate::join::{Next, Outcome, Resuming, Seen, Taken, after, closed, hello, resolved, take, too_large, unresolved};
 use crate::manage;
-use crate::net::{Duplex, NetLimits, config, open, shutdown};
-use crate::throttle::{PRESENCE_INTERVAL, Throttle, earliest};
-
-/// What [`Guest::publish`] uploads, and where.
-pub struct Publish {
-    pub server: Endpoint,
-    /// The server's key (`None`: publish as anyone may, on a server open to the public).
-    pub key: Option<String>,
-    /// The file's name on the server.
-    pub name: String,
-    pub doc: Arc<Document>,
-    /// Share the file once it is there: links and join codes for others ([`Event::Shared`]).
-    pub share: bool,
-}
+use crate::net::{Duplex, NetLimits, Sending, config, open, shutdown};
+use crate::requests;
+pub use crate::requests::Publish;
+use crate::throttle::{PRESENCE_INTERVAL, Paced, Throttle, earliest};
 
 /// A joined (or joining) session. Dropping it leaves.
 pub struct Guest {
@@ -54,6 +44,8 @@ enum Cmd {
     /// For the server, in order (document changes).
     Send(ClientMsg),
     Leave,
+    /// Try now rather than after the pause under way (reconnecting).
+    Retry,
     /// The reader of connection `epoch` got its welcome.
     Welcomed(u64),
     /// Connection `epoch` ended.
@@ -66,17 +58,18 @@ impl Guest {
         let (tx, rx) = channel();
         let me = tx.clone();
         let thread = std::thread::Builder::new().name("live-guest".into()).spawn(move || {
-            // A join code: the server says which file it opens, then the join goes on as with a link.
-            if let Some(code) = cfg.code.clone() {
+            // A join code (or a file of the team list): the server says which file and token, then
+            // the join goes on as with a link.
+            if let Some(lookup) = cfg.lookup.clone() {
                 inbox.push(Event::Status(Status::Connecting));
                 let asked =
-                    manage::resolve(&cfg.invite.server, &code, &cfg.limits, cfg.connect_timeout).map_err(|e| match e.strip_prefix(manage::REFUSED) {
+                    manage::resolve(&cfg.invite, &lookup, &cfg.limits, cfg.connect_timeout).map_err(|e| match e.strip_prefix(manage::REFUSED) {
                         Some(why) => Outcome::Refused(why.to_string()),
                         None => Outcome::Retry(e),
                     });
                 if let Err(o) = asked.and_then(|(file, token)| resolved(&mut cfg, file, token)) {
                     if let Next::Stop(Some(e)) = after(unresolved(&cfg, o), &cfg, false, &mut 0, &inbox) {
-                        inbox.push(e);
+                        inbox.push(*e);
                     }
                     return;
                 }
@@ -94,7 +87,7 @@ impl Guest {
         let me = tx.clone();
         let thread = std::thread::Builder::new().name("live-publish".into()).spawn(move || {
             inbox.push(Event::Status(Status::Connecting));
-            let (cfg, published, hosting) = match upload(&job, cfg) {
+            let (cfg, published, hosting) = match Sending::new(inbox.clone()).count(|| upload(&job, cfg)) {
                 Ok(done) => done,
                 Err(e) => return inbox.push(Event::Status(Status::Failed { reason: format!("Couldn't publish to the server: {e}") })),
             };
@@ -142,6 +135,11 @@ impl Guest {
         let _ = self.cmd.send(Cmd::Send(msg));
     }
 
+    /// Reconnect now, if it is waiting to.
+    pub fn retry(&self) {
+        let _ = self.cmd.send(Cmd::Retry);
+    }
+
     /// Leave (returns at once: a connection attempt in progress ends on its own).
     pub fn leave(&mut self) {
         let _ = self.cmd.send(Cmd::Leave);
@@ -164,6 +162,9 @@ impl Drop for Guest {
     }
 }
 
+/// How long leaving keeps sending what was waiting its turn.
+const LEAVE_DRAIN: Duration = Duration::from_secs(10);
+
 /// A connected socket: reader and writer ends.
 struct Conn {
     reader: WebSocket<Duplex>,
@@ -182,8 +183,7 @@ pub(crate) fn upload_file(
     limits: &NetLimits,
     timeout: Duration,
 ) -> Result<(Invite, Published, Option<HostInfo>), String> {
-    let snapshot = Replica::new(doc.clone()).snapshot().map_err(|e| e.to_string())?;
-    let publish = vec![Admin::Publish { name: name.to_string(), snapshot }];
+    let publish = vec![requests::upload(name, doc)?];
     let (replies, hosting) = match key {
         Some(key) => (manage::request(server, key, publish, limits, timeout)?, None),
         None => {
@@ -191,16 +191,7 @@ pub(crate) fn upload_file(
             (replies, Some(info))
         }
     };
-    let (file, edit, view, owner, expires) = match replies.into_iter().next() {
-        Some(AdminReply::Published { file, edit, view }) => (file, edit, view, None, None),
-        Some(AdminReply::Hosted { file, edit, view, owner, expires }) => (file, edit, view, Some(owner), expires),
-        Some(AdminReply::Failed { reason }) => return Err(reason),
-        _ => return Err("the server didn't say where the file is".into()),
-    };
-    let link = |token: String| Invite { server: server.clone(), file: file.id.clone(), token };
-    let (edit, view) = (link(edit.token), link(view.token));
-    let published =
-        Published { server: server.display(), file: file.id.clone(), name: file.name, edit: edit.link(), view: view.link(), owner, expires };
+    let (edit, published) = requests::uploaded(server, replies.into_iter().next())?;
     Ok((edit, published, hosting))
 }
 
@@ -236,7 +227,7 @@ fn supervise(cfg: &GuestConfig, inbox: &Inbox, rx: &Receiver<Cmd>, me: &Sender<C
         match after(outcome, cfg, was_live, &mut attempt, inbox) {
             Next::Stop(e) => {
                 if let Some(e) = e {
-                    inbox.push(e);
+                    inbox.push(*e);
                 }
                 return;
             }
@@ -246,6 +237,11 @@ fn supervise(cfg: &GuestConfig, inbox: &Inbox, rx: &Receiver<Cmd>, me: &Sender<C
                     match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
                         Ok(Cmd::Leave) | Err(RecvTimeoutError::Disconnected) => return,
                         Ok(Cmd::Presence(p)) => pending = Some(p),
+                        // A fresh start: the pauses grow from the beginning again.
+                        Ok(Cmd::Retry) => {
+                            attempt = 0;
+                            break;
+                        }
                         // From the old connection's client: the next welcome starts over.
                         Ok(_) => {}
                         Err(RecvTimeoutError::Timeout) => break,
@@ -270,8 +266,9 @@ fn session(
     attempt: &mut u32,
 ) -> Outcome {
     let Conn { reader, mut writer, sock } = c;
+    let upload = Arc::new(Mutex::new(Upload::default()));
     let reader = {
-        let ctx = ReaderCtx { inbox: inbox.clone(), tx: me.clone(), epoch, cfg: cfg.clone(), resume: resume.clone() };
+        let ctx = ReaderCtx { inbox: inbox.clone(), tx: me.clone(), epoch, cfg: cfg.clone(), resume: resume.clone(), upload: upload.clone() };
         match std::thread::Builder::new().name("live-guest-read".into()).spawn(move || read_loop(reader, &ctx)) {
             Ok(t) => t,
             Err(e) => {
@@ -280,18 +277,29 @@ fn session(
             }
         }
     };
-    let mut last_sent = Instant::now();
+    // A ping every keep-alive interval, whatever else is sent: presence gets no answer, and the
+    // reader counts only what the host sends.
+    let mut last_ping = Instant::now();
     let hello = hello(cfg, resume);
     let mut welcomed = false;
     let mut throttle = Throttle::new(PRESENCE_INTERVAL);
-    let outcome = if send(&mut writer, &hello, &mut last_sent) {
+    // Sync messages waiting their turn (a long queue from while offline), encoded.
+    let mut paced: Paced<Vec<u8>> = Paced::new(Instant::now());
+    // What of them went out: the upload progress the app shows.
+    let sending = Sending::new(inbox.clone());
+    let outcome = if send(&mut writer, &hello) {
         loop {
-            let ping_at = last_sent + cfg.limits.keepalive;
-            let wake = earliest([throttle.due(), Some(ping_at)]).unwrap_or(ping_at);
+            let ping_at = last_ping + cfg.limits.keepalive;
+            let wake = earliest([throttle.due(), Some(ping_at), paced.due()]).unwrap_or(ping_at);
             let mut out = None;
-            let mut now_send = Vec::new();
             match rx.recv_timeout(wake.saturating_duration_since(Instant::now())) {
-                Ok(Cmd::Send(m)) if welcomed => now_send.push(m),
+                Ok(Cmd::Send(m)) if welcomed => match message::encode(&m) {
+                    Ok(b) => {
+                        sending.queued(b.len());
+                        paced.push(b);
+                    }
+                    Err(_) => break Outcome::Retry("the connection dropped".into()),
+                },
                 // Made for the previous connection (the sync client sends again what the server
                 // didn't get once it has caught up with this connection's welcome).
                 Ok(Cmd::Send(_)) => {}
@@ -305,23 +313,41 @@ fn session(
                 }
                 Ok(Cmd::Lost(e, o)) if e == epoch => break o,
                 Ok(Cmd::Leave) | Err(RecvTimeoutError::Disconnected) => {
+                    leave_paced(&mut writer, &mut paced);
                     let _ = writer.close(Some(CloseFrame { code: CloseCode::Normal, reason: "".into() }));
                     break Outcome::Left;
                 }
                 // From an earlier connection.
-                Ok(Cmd::Welcomed(_) | Cmd::Lost(..)) => {}
+                Ok(Cmd::Welcomed(_) | Cmd::Lost(..) | Cmd::Retry) => {}
                 Err(RecvTimeoutError::Timeout) => {}
             }
-            if !now_send.iter().all(|m| send(&mut writer, m, &mut last_sent)) {
+            let now = Instant::now();
+            let mut sent = true;
+            let mut uploaded = false;
+            upload_lock(&upload).sending = true;
+            while sent && let Some(m) = paced.take_due(now) {
+                sent = sending.count(|| send_bytes(&mut writer, m));
+                uploaded = true;
+            }
+            let mut u = upload_lock(&upload);
+            u.sending = false;
+            if uploaded {
+                u.ended = Some(Instant::now());
+            }
+            drop(u);
+            if !sent {
                 break Outcome::Retry("the connection dropped".into());
             }
-            let now = Instant::now();
+            if paced.due().is_none() {
+                sending.clear();
+            }
             let out = out.or_else(|| throttle.take_due(now));
-            let ok = match out {
-                Some(p) => send(&mut writer, &ClientMsg::Presence(p), &mut last_sent),
-                None if now >= last_sent + cfg.limits.keepalive => send(&mut writer, &ClientMsg::Ping, &mut last_sent),
-                None => true,
-            };
+            let ok = out.is_none_or(|p| send(&mut writer, &ClientMsg::Presence(p)));
+            let ok = ok
+                && (now < last_ping + cfg.limits.keepalive || {
+                    last_ping = now;
+                    send(&mut writer, &ClientMsg::Ping)
+                });
             if !ok {
                 break Outcome::Retry("the connection dropped".into());
             }
@@ -329,15 +355,43 @@ fn session(
     } else {
         Outcome::Retry("the connection dropped".into())
     };
+    // What this connection had waiting is gone with it: no progress outlives it.
+    sending.clear();
     shutdown(&sock);
     let _ = reader.join();
     outcome
 }
 
+/// Send what was waiting its turn before leaving, at its pace, for at most [`LEAVE_DRAIN`]: nothing
+/// waits for this thread (the app has moved on), and going faster would get the rest refused. What
+/// doesn't go is left to the sync client, which says so when you leave.
+fn leave_paced(writer: &mut WebSocket<Duplex>, paced: &mut Paced<Vec<u8>>) {
+    let give_up = Instant::now() + LEAVE_DRAIN;
+    loop {
+        let now = Instant::now();
+        if now >= give_up {
+            return;
+        }
+        if let Some(m) = paced.take_due(now) {
+            if !send_bytes(writer, m) {
+                return;
+            }
+        } else if let Some(at) = paced.due().filter(|at| *at < give_up) {
+            std::thread::sleep(at.saturating_duration_since(now));
+        } else {
+            return;
+        }
+    }
+}
+
 /// Send one message; false when the connection is gone.
-fn send(ws: &mut WebSocket<Duplex>, msg: &ClientMsg, last_sent: &mut Instant) -> bool {
-    *last_sent = Instant::now();
-    message::encode(msg).is_ok_and(|b| ws.send(Message::Binary(Bytes::from(b))).is_ok())
+fn send(ws: &mut WebSocket<Duplex>, msg: &ClientMsg) -> bool {
+    message::encode(msg).is_ok_and(|b| send_bytes(ws, b))
+}
+
+/// [`send`] an encoded message.
+fn send_bytes(ws: &mut WebSocket<Duplex>, bytes: Vec<u8>) -> bool {
+    ws.send(Message::Binary(Bytes::from(bytes))).is_ok()
 }
 
 struct ReaderCtx {
@@ -346,13 +400,44 @@ struct ReaderCtx {
     epoch: u64,
     cfg: GuestConfig,
     resume: Arc<Resuming>,
+    upload: Arc<Mutex<Upload>>,
+}
+
+/// The writer's uploads, which excuse the host's silence: a large change on a slow link keeps the
+/// writer busy for longer than the idle timeout, and the host has nothing to say until it is whole
+/// (#1382). The write timeout still ends a connection that stops taking it.
+#[derive(Default)]
+struct Upload {
+    sending: bool,
+    /// When the last upload ended.
+    ended: Option<Instant>,
+}
+
+fn upload_lock(u: &Mutex<Upload>) -> std::sync::MutexGuard<'_, Upload> {
+    u.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Upload {
+    /// Whether the host's silence at this moment is excused: an upload is under way, or one ended
+    /// less than `idle` ago (the host may still be taking it in) and this silence hasn't been
+    /// excused that way yet (`once`, which hearing from the host clears): a steady stream of
+    /// small changes doesn't keep a dead connection open.
+    fn excuses(&self, idle: Duration, once: &mut bool) -> bool {
+        if self.sending {
+            return true;
+        }
+        let after = !*once && self.ended.is_some_and(|t| t.elapsed() < idle);
+        *once |= after;
+        after
+    }
 }
 
 fn read_loop(mut ws: WebSocket<Duplex>, ctx: &ReaderCtx) {
     let mut seen = Seen::default();
+    let mut excused = false;
     let outcome = loop {
-        match ws.read() {
-            Ok(Message::Binary(b)) => match message::decode::<ServerMsg>(&b, ctx.cfg.limits.max_server_message) {
+        match ws.read().inspect(|_| excused = false) {
+            Ok(Message::Binary(b)) => match message::decode_server(&b, ctx.cfg.limits.max_server_message) {
                 Ok(m) => {
                     let welcomed = || {
                         let _ = ctx.tx.send(Cmd::Welcomed(ctx.epoch));
@@ -367,7 +452,12 @@ fn read_loop(mut ws: WebSocket<Duplex>, ctx: &ReaderCtx) {
             Ok(Message::Close(f)) => break f.map_or_else(|| closed(0, ""), |f| closed(f.code.into(), &f.reason)),
             Ok(Message::Text(_)) => break Outcome::Refused("the host sent a text message".into()),
             Ok(_) => {}
-            Err(tungstenite::Error::Capacity(_)) => break Outcome::Refused("the host sent a message over the size limit".into()),
+            Err(tungstenite::Error::Capacity(_)) => break too_large(&ctx.cfg.limits),
+            // Quiet while our own upload is under way, or just after it: keep waiting, the read
+            // resumes where it was.
+            Err(tungstenite::Error::Io(e))
+                if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+                    && upload_lock(&ctx.upload).excuses(ctx.cfg.limits.idle_timeout, &mut excused) => {}
             Err(e) => break Outcome::Retry(e.to_string()),
         }
     };

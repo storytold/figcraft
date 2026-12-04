@@ -8,32 +8,123 @@
 
 use std::borrow::Cow;
 use std::fmt::Display;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// One catalog entry.
+/// One catalog entry. Two words: the plural forms sit behind a reference, so the ~65,000 unpacked
+/// rows don't each carry four strings' worth of space (about 450 KB of the browser build).
 pub enum Text {
     Plain(&'static str),
-    /// Plural forms: `one` (when the language has it) and `other`.
-    Plural(Option<&'static str>, &'static str),
+    Plural(&'static Forms),
 }
 
-/// A language's catalog (generated from `locales/<code>.toml`).
+/// Optional language-specific plural forms, with `other` as the fallback.
+pub struct Forms {
+    pub one: Option<&'static str>,
+    pub few: Option<&'static str>,
+    pub many: Option<&'static str>,
+    pub other: &'static str,
+}
+
+/// A language's catalog (generated from `locales/<code>.toml`). Its tables are baked in
+/// compressed and unpacked the first time they are read ([`Lang::ui`]), so only the languages the
+/// UI shows take memory, and the browser build carries a fraction of their size.
 pub struct Lang {
     pub code: &'static str,
     /// The language's own name for itself (the language picker shows it untranslated).
     pub name: &'static str,
-    /// Machine-drafted, waiting for a native speaker's review (`[meta] status`).
+    /// A draft (`[meta] status` set): waiting for a native speaker's review, or reviewed and waiting for
+    /// a maintainer's approval.
     pub draft: bool,
     /// Index into [`LANGS`] of the catalog a regional one overlays ("es" under "es-419": it lists
     /// only what differs), else 0 (English).
     pub parent: usize,
+    /// The Brotli-compressed tables (build.rs `table` writes the layout [`unpack`] reads).
+    packed: &'static [u8],
+    unpacked_len: usize,
+    tables: OnceLock<Tables>,
+}
+
+/// One language's unpacked tables.
+#[derive(Default)]
+struct Tables {
+    ui: Vec<(&'static str, Text)>,
+    commands: Vec<(&'static str, Text)>,
+    menu: Vec<(&'static str, Text)>,
+}
+
+impl Lang {
     /// UI strings by English text, sorted.
-    pub ui: &'static [(&'static str, Text)],
+    pub fn ui(&'static self) -> &'static [(&'static str, Text)] {
+        &self.tables().ui
+    }
+
     /// Command labels by command id, sorted.
-    pub commands: &'static [(&'static str, Text)],
+    pub fn commands(&'static self) -> &'static [(&'static str, Text)] {
+        &self.tables().commands
+    }
+
     /// Main-menu labels by command id where the menu words it differently ("Fill" in Select
     /// matching for "Select same fill"), sorted.
-    pub menu: &'static [(&'static str, Text)],
+    pub fn menu(&'static self) -> &'static [(&'static str, Text)] {
+        &self.tables().menu
+    }
+
+    fn tables(&'static self) -> &'static Tables {
+        self.tables.get_or_init(|| {
+            unpack(self.packed, self.unpacked_len).unwrap_or_else(|| {
+                log::warn!("the {} string catalog could not be read; it shows English", self.code);
+                Tables::default()
+            })
+        })
+    }
+}
+
+/// Decode a packed catalog: a whole Brotli stream of exactly `len` bytes, then three tables of
+/// rows (see build.rs `table`). The text lives as long as the program, like the baked-in strings
+/// it replaces.
+fn unpack(packed: &[u8], len: usize) -> Option<Tables> {
+    let raw = crate::packed::unpack(packed, len)?;
+    let raw: &'static [u8] = Vec::leak(raw);
+    let mut at = 0;
+    let mut tables = [Vec::new(), Vec::new(), Vec::new()];
+    for rows in &mut tables {
+        let count = u32_at(raw, &mut at)?;
+        for _ in 0..count {
+            let key = text_at(raw, &mut at)??;
+            let tag = *raw.get(at)?;
+            at += 1;
+            let text = match tag {
+                0 => Text::Plain(text_at(raw, &mut at)??),
+                1 => {
+                    let (one, few, many) = (text_at(raw, &mut at)?, text_at(raw, &mut at)?, text_at(raw, &mut at)?);
+                    let other = text_at(raw, &mut at)??;
+                    Text::Plural(Box::leak(Box::new(Forms { one, few, many, other })))
+                }
+                _ => return None,
+            };
+            rows.push((key, text));
+        }
+    }
+    let [ui, commands, menu] = tables;
+    (at == raw.len()).then_some(Tables { ui, commands, menu })
+}
+
+fn u32_at(raw: &[u8], at: &mut usize) -> Option<u32> {
+    let bytes = raw.get(*at..*at + 4)?;
+    *at += 4;
+    Some(u32::from_le_bytes(bytes.try_into().ok()?))
+}
+
+/// A string (`Some(None)` for an absent plural form), or `None` when the data is malformed.
+fn text_at(raw: &'static [u8], at: &mut usize) -> Option<Option<&'static str>> {
+    let len = u32_at(raw, at)?;
+    if len == u32::MAX {
+        return Some(None);
+    }
+    let bytes = raw.get(*at..*at + usize::try_from(len).ok()?)?;
+    *at += bytes.len();
+    std::str::from_utf8(bytes).ok().map(Some)
 }
 
 include!(concat!(env!("OUT_DIR"), "/locales.rs"));
@@ -49,6 +140,18 @@ pub fn languages() -> &'static [Lang] {
 /// The language the UI shows.
 pub fn current() -> Option<&'static Lang> {
     LANGS.get(CURRENT.load(Ordering::Relaxed))
+}
+
+/// Whether the language the UI shows is written right to left, so the window mirrors.
+pub fn right_to_left() -> bool {
+    current().is_some_and(|l| writes_right_to_left(l.code))
+}
+
+/// Whether language `code` ("ar", "he-IL"…) is written right to left: Arabic, Hebrew, Persian,
+/// Urdu, Pashto, Sindhi, Kurdish (Sorani), Uyghur, Dhivehi and Yiddish.
+fn writes_right_to_left(code: &str) -> bool {
+    let base = code.split(['-', '_']).next().unwrap_or("");
+    ["ar", "he", "fa", "ur", "ps", "sd", "ckb", "ug", "dv", "yi"].iter().any(|rtl| rtl.eq_ignore_ascii_case(base))
 }
 
 /// Show the language of `pref` (a language code, or "system" for `system`, the OS or browser
@@ -69,15 +172,21 @@ const LATIN_AMERICA: &[&str] =
 
 /// The [`LANGS`] index for one tag: the exact tag ("pt-BR"), else its base language ("es" for
 /// "es_ES.UTF-8"), else a regional catalog of that language ("pt-BR" for "pt-PT"); Latin American
-/// Spanish ("es-MX") reads es-419, and Traditional Chinese (zh-Hant, zh-TW, zh-HK, zh-MO) none: it
-/// has no catalog and Simplified isn't a stand-in. A language the UI can't draw (CJK on the web
-/// without CJK faces built in) doesn't count.
+/// Spanish ("es-MX") reads es-419. A Chinese tag reads Traditional (zh-Hant) for `Hant`, `TW`, `HK`
+/// or `MO` and Simplified (zh-Hans) otherwise; an explicit `Hans` always reads Simplified. A
+/// language the UI can't draw (CJK on the web without CJK faces built in) doesn't count.
 fn resolve_one(want: &str) -> Option<usize> {
     let tag = want.trim().split(['.', '@']).next().unwrap_or("").replace('_', "-");
-    let base = tag.split('-').next().unwrap_or("");
+    let raw_base = tag.split('-').next().unwrap_or("");
+    // Map the obsolete ISO 639-1 tag `iw` (still emitted by older Java/Android locales) to `he`.
+    let base = if raw_base.eq_ignore_ascii_case("iw") { "he" } else { raw_base };
     let has = |subtags: &[&str]| tag.split('-').skip(1).any(|t| subtags.iter().any(|s| s.eq_ignore_ascii_case(t)));
-    if base.eq_ignore_ascii_case("zh") && (has(&["Hant"]) || (!has(&["Hans"]) && has(&["TW", "HK", "MO"]))) {
-        return None;
+    let zh = |code: &str| {
+        LANGS.iter().position(|l| l.code.eq_ignore_ascii_case(code)).filter(|i| LANGS.get(*i).is_some_and(|l| crate::cjk::can_show(l.code)))
+    };
+    if base.eq_ignore_ascii_case("zh") {
+        let traditional = has(&["Hant"]) || (!has(&["Hans"]) && has(&["TW", "HK", "MO"]));
+        return zh(if traditional { "zh-Hant" } else { "zh-Hans" });
     }
     let find = |t: &str| LANGS.iter().position(|l| l.code.eq_ignore_ascii_case(t));
     let alias = (base.eq_ignore_ascii_case("es") && has(LATIN_AMERICA)).then(|| find("es-419")).flatten();
@@ -85,6 +194,7 @@ fn resolve_one(want: &str) -> Option<usize> {
     alias.or_else(|| find(&tag)).or_else(|| find(base)).or_else(regional).filter(|i| LANGS.get(*i).is_some_and(|l| crate::cjk::can_show(l.code)))
 }
 
+/// Look `key` up in one of the sorted catalog tables.
 fn find(table: &'static [(&'static str, Text)], key: &str) -> Option<&'static Text> {
     table.binary_search_by(|(k, _)| (*k).cmp(key)).ok().and_then(|i| table.get(i)).map(|(_, t)| t)
 }
@@ -97,15 +207,20 @@ fn chain(lang: usize) -> impl Iterator<Item = &'static Lang> {
 
 /// `key`'s entry in language `lang`, else in the catalog it overlays, else in English.
 fn lookup(lang: usize, key: &str) -> Option<&'static Text> {
-    chain(lang).find_map(|l| find(l.ui, key))
+    chain(lang).find_map(|l| find(l.ui(), key))
 }
 
 /// The UI string for `key` (its English text) in the current language. One English text that needs
 /// two translations gets a context after `|` ("Fill|sizing"); the English catalog maps it back.
 pub fn tr(key: &str) -> &str {
-    match lookup(CURRENT.load(Ordering::Relaxed), key) {
-        Some(Text::Plain(s) | Text::Plural(_, s)) => s,
-        None => key,
+    try_tr(key).unwrap_or(key)
+}
+
+/// [`tr`] for text that comes from data and may have no catalog entry (an importer's notes, say):
+/// `None` when the catalog doesn't have it.
+pub fn try_tr(key: &str) -> Option<&str> {
+    match lookup(CURRENT.load(Ordering::Relaxed), key)? {
+        Text::Plain(s) | Text::Plural(Forms { other: s, .. }) => Some(s),
     }
 }
 
@@ -123,26 +238,67 @@ pub fn trf(key: &str, args: &[(&str, &dyn Display)]) -> String {
 /// The plural form of `key` (its English "other" form) for count `n`, with `{n}` and `args` filled.
 pub fn trn(key: &str, n: usize, args: &[(&str, &dyn Display)]) -> String {
     let lang = CURRENT.load(Ordering::Relaxed);
-    let text = match lookup(lang, key) {
-        Some(Text::Plural(one, other)) => one.filter(|_| plural_one(lang, n)).unwrap_or(other),
-        Some(Text::Plain(s)) => s,
-        None => key,
-    };
+    let text = counted(lang, key, n);
     let mut all: Vec<(&str, &dyn Display)> = vec![("n", &n)];
     all.extend_from_slice(args);
     fill(text, &all)
 }
 
-/// Whether count `n` takes the "one" form: 0 and 1 in French and Brazilian Portuguese, never in
-/// Japanese, Korean and Chinese (no plural forms: always "other"), 1 elsewhere (CLDR's integer rules).
-// shortcut: CLDR's "many" (French, Spanish and Portuguese millions) reads as "other" here; add it
-// when a language needs a third form.
-fn plural_one(lang: usize, n: usize) -> bool {
-    match LANGS.get(lang).map(|l| l.code) {
-        Some("ja" | "ko" | "zh-Hans") => false,
-        Some("fr" | "pt-BR") => n <= 1,
-        _ => n == 1,
+/// Pick a plural using the catalog that supplies the text: an English fallback keeps English's
+/// rule, even when the selected language is Russian.
+fn counted(lang: usize, key: &str, n: usize) -> &str {
+    chain(lang)
+        .find_map(|l| {
+            find(l.ui(), key).map(|text| match text {
+                Text::Plain(s) => *s,
+                Text::Plural(Forms { one, few, many, other }) => match plural(l.code, n) {
+                    Plural::One => one.unwrap_or(other),
+                    Plural::Few => few.unwrap_or(other),
+                    Plural::Many => many.unwrap_or(other),
+                    Plural::Other => other,
+                },
+            })
+        })
+        .unwrap_or(key)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Plural {
+    One,
+    Few,
+    Many,
+    Other,
+}
+
+/// CLDR integer rules. Existing one/other catalogs may omit the extra forms.
+fn plural(code: &str, n: usize) -> Plural {
+    match code {
+        "cs" if n == 1 => Plural::One,
+        "cs" if (2..=4).contains(&n) => Plural::Few,
+        "cs" => Plural::Other,
+        "pl" if n == 1 => Plural::One,
+        "ru" if n % 10 == 1 && n % 100 != 11 => Plural::One,
+        "ru" | "pl" if (2..=4).contains(&(n % 10)) && !(12..=14).contains(&(n % 100)) => Plural::Few,
+        "ru" | "pl" => Plural::Many,
+        "bs" if n % 10 == 1 && n % 100 != 11 => Plural::One,
+        "bs" if (2..=4).contains(&(n % 10)) && !(12..=14).contains(&(n % 100)) => Plural::Few,
+        "bs" => Plural::Other,
+        "ja" | "ko" | "th" | "zh-Hans" | "zh-Hant" | "vi" => Plural::Other,
+        "fr" | "pt-BR" if n <= 1 => Plural::One,
+        _ if n == 1 => Plural::One,
+        _ => Plural::Other,
     }
+}
+
+// CLDR's million-count "many" in French, Spanish and Portuguese still reads their existing
+// "other" wording. Czech supplies separate few forms; Russian and Polish supply few/many forms;
+// Bosnian takes Russian's one and few and reads "other" for the rest (CLDR has no "many" there).
+
+/// Whether count `n` takes the "one" form: 0 and 1 in French and Brazilian Portuguese, never in
+/// Japanese, Korean, Thai, Chinese and Vietnamese (no plural forms: always "other"), 1 elsewhere (CLDR's integer rules).
+#[cfg(test)]
+fn plural_one(lang: usize, n: usize) -> bool {
+    plural(LANGS.get(lang).map_or("en", |l| l.code), n) == Plural::One
 }
 
 /// Replace each `{name}` in `text` with its argument, in one pass (an argument's own braces stay).
@@ -183,15 +339,16 @@ pub fn menu_item<'a>(id: &str, english: &'a str) -> Cow<'a, str> {
     label(true, id, english)
 }
 
+/// A command's or menu item's label: the catalog wording from `chain`, keeping a dialog's trailing
+/// ellipsis when the English label has one.
 fn label<'a>(menu: bool, id: &str, english: &'a str) -> Cow<'a, str> {
-    let text = chain(CURRENT.load(Ordering::Relaxed)).find_map(|l| menu.then(|| find(l.menu, id)).flatten().or_else(|| find(l.commands, id)));
+    let text = chain(CURRENT.load(Ordering::Relaxed)).find_map(|l| menu.then(|| find(l.menu(), id)).flatten().or_else(|| find(l.commands(), id)));
     match text {
-        Some(Text::Plain(s) | Text::Plural(_, s)) if english.ends_with('…') && !s.ends_with('…') => Cow::Owned(format!("{s}…")),
-        Some(Text::Plain(s) | Text::Plural(_, s)) => Cow::Borrowed(s),
+        Some(Text::Plain(s) | Text::Plural(Forms { other: s, .. })) if english.ends_with('…') && !s.ends_with('…') => Cow::Owned(format!("{s}…")),
+        Some(Text::Plain(s) | Text::Plural(Forms { other: s, .. })) => Cow::Borrowed(s),
         None => Cow::Borrowed(english),
     }
 }
 
 #[cfg(test)]
-#[path = "i18n_tests.rs"]
 mod tests;

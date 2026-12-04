@@ -214,13 +214,13 @@ fn the_session_is_kept_as_it_changes_and_not_while_it_doesnt() {
     let w = r.app.session.prefs.session.windows[0].clone();
     assert_eq!((w.maximized, w.rect), (true, Some([300.0, 200.0, 1000.0, 700.0])));
     assert_eq!(crate::control::handle(&mut r.app, &r.ctx, "ui.inspect", &json!({})).unwrap()["session"]["saved"]["windows"][0]["maximized"], true);
-    // Quitting: the window on its way out isn't how the app was left.
-    let before = r.kept();
+    // Quitting: the window on its way out isn't how the app was left (closing a tab still keeps
+    // where its file was left, so the preferences may be written: with the session as it was).
     r.app.ui.quit = true;
     r.app.session.execute("file.close", &json!({"index": 0, "force": true})).unwrap();
     r.frame(2.0);
-    assert_eq!(r.kept(), before);
     assert_eq!(r.app.session.prefs.session.windows[0].tabs.len(), 2);
+    assert!(r.asked.lock().unwrap().kept.iter().all(|k| k.windows[0].tabs.len() == 2));
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -232,7 +232,7 @@ fn windows_and_tabs_come_back_as_they_were_left() {
     let w = crate::control::handle(&mut r.app, &r.ctx, "window.new", &json!({"index": 1})).unwrap()["window"].as_u64().unwrap();
     r.frame(0.1);
     let c = r.app.session.docs[2].uid;
-    crate::windows::adopt(&mut r.app, w, &[c], Some(c));
+    crate::windows::take_tabs(&mut r.app, w, &[c], Some(c));
     r.app.ui.right_tab = RightTab::Inspect;
     // A is zoomed in on a corner.
     r.frame(0.1);
@@ -491,6 +491,7 @@ fn arrive(r: &mut Run, script: &Arc<Mutex<Script>>, n: usize) {
         address: SERVER.into(),
         network: true,
         access: Access::Edit,
+        view: None,
     };
     script.lock().unwrap().events.extend([(session, LiveEvent::Welcome { info, peers: vec![] }), (session, LiveEvent::Sync(w))]);
     for _ in 0..3 {

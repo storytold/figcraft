@@ -7,6 +7,7 @@
 use serde_json::{Value, json};
 
 use crate::Session;
+use crate::automation::params::id_of;
 use crate::components::tests::{chars, copy_of, ex, fill, healthy, idv, kids, node};
 use figcraft_doc::*;
 
@@ -80,6 +81,282 @@ fn component_of(s: &Session, id: NodeId) -> NodeId {
 
 fn text(n: &Node) -> &TextData {
     n.kind.text().unwrap()
+}
+
+#[test]
+fn copying_a_main_component_pastes_a_linked_instance() {
+    for command in ["edit.paste", "edit.pasteOver", "edit.pasteReplace"] {
+        let mut s = Session::new();
+        let k = kit(&mut s);
+        ex(&mut s, "select.set", json!({"ids": [k.card]}));
+        ex(&mut s, "edit.copy", json!({}));
+        if command != "edit.paste" {
+            ex(&mut s, "select.set", json!({"ids": [k.inst]}));
+        }
+        let before = undo_len(&s);
+        let pasted = crate::params::id_of(&ex(&mut s, command, json!({}))["ids"][0]).unwrap();
+        assert_eq!(component_of(&s, pasted), k.card, "{command}");
+        assert_eq!(node(&s, pasted).parent, Some(s.page().unwrap()));
+        assert_eq!(node(&s, pasted).source, Some(k.card));
+        assert_eq!(undo_len(&s), before + 1);
+        ex(&mut s, "edit.undo", json!({}));
+        assert!(s.doc().unwrap().node(pasted).is_none());
+        ex(&mut s, "edit.redo", json!({}));
+        assert_eq!(component_of(&s, pasted), k.card);
+        ex(&mut s, "node.set", json!({"id": k.title, "props": {"characters": "Updated"}}));
+        assert_eq!(chars(&s, copy_of(&s, pasted, k.title)), "Updated");
+        healthy(&s);
+    }
+}
+
+#[test]
+fn copying_a_variant_pastes_an_instance_but_copying_its_set_keeps_the_components() {
+    let mut s = Session::new();
+    let (set, _, hover) = button_set(&mut s);
+    ex(&mut s, "select.set", json!({"ids": [hover]}));
+    ex(&mut s, "edit.copy", json!({}));
+    ex(&mut s, "select.set", json!({"ids": []}));
+    let pasted = crate::params::id_of(&ex(&mut s, "edit.paste", json!({}))["ids"][0]).unwrap();
+    assert_eq!(component_of(&s, pasted), hover);
+    assert_eq!(node(&s, pasted).name, node(&s, set).name);
+    let NodeKind::Instance { props, .. } = &node(&s, pasted).kind else { panic!("pasted variant is not an instance") };
+    assert_eq!(chars(&s, layer(&s, pasted, "Label").unwrap()), "Hover");
+    assert_eq!(props["Show dot"], true);
+    assert_eq!(node(&s, pasted).parent, Some(s.page().unwrap()));
+
+    ex(&mut s, "select.set", json!({"ids": [set]}));
+    ex(&mut s, "edit.copy", json!({}));
+    let copied_set = crate::params::id_of(&ex(&mut s, "edit.paste", json!({}))["ids"][0]).unwrap();
+    assert!(matches!(node(&s, copied_set).kind, NodeKind::ComponentSet { .. }));
+    assert_eq!(node(&s, copied_set).parent, Some(s.page().unwrap()));
+    assert_eq!(kids(&s, copied_set).len(), 2);
+    for variant in kids(&s, copied_set) {
+        assert!(matches!(node(&s, variant).kind, NodeKind::Component { .. }));
+        assert!(!kids(&s, set).contains(&variant));
+    }
+    healthy(&s);
+}
+
+#[test]
+fn cut_components_and_components_copied_to_another_file_remain_components() {
+    for (copy, undo_cut, new_file) in [("edit.cut", false, false), ("edit.cut", true, false), ("edit.copy", false, true)] {
+        let mut s = Session::new();
+        let k = kit(&mut s);
+        ex(&mut s, copy, json!({"ids": [k.card]}));
+        if undo_cut {
+            ex(&mut s, "edit.undo", json!({}));
+        }
+        if new_file {
+            ex(&mut s, "file.new", json!({}));
+        }
+        let page = s.page().unwrap();
+        let pasted = crate::params::id_of(&ex(&mut s, "edit.paste", json!({"parent": page}))["ids"][0]).unwrap();
+        assert!(matches!(node(&s, pasted).kind, NodeKind::Component { .. }), "{copy}, undo={undo_cut}, new_file={new_file}");
+        assert_eq!(kids(&s, pasted).len(), 3);
+        healthy(&s);
+    }
+}
+
+#[test]
+fn copying_a_component_does_not_link_to_an_id_reused_after_undo() {
+    let mut s = Session::new();
+    let frame = idv(&ex(&mut s, "frame.create", json!({"width": 120, "height": 60, "name": "Copied main"})));
+    let main = idv(&ex(&mut s, "component.create", json!({"ids": [frame]})));
+    ex(&mut s, "edit.copy", json!({"ids": [main]}));
+    s.undo().unwrap();
+    s.undo().unwrap();
+    let other = idv(&ex(&mut s, "frame.create", json!({"width": 300, "height": 200, "name": "Unrelated main"})));
+    ex(&mut s, "component.create", json!({"ids": [other]}));
+    assert_eq!(other, main, "undo makes the original id available again");
+    let page = s.page().unwrap();
+    let pasted = crate::params::id_of(&ex(&mut s, "edit.paste", json!({"parent": page}))["ids"][0]).unwrap();
+    assert_eq!(node(&s, pasted).name, "Copied main");
+    assert_eq!((node(&s, pasted).width, node(&s, pasted).height), (120.0, 60.0));
+    assert!(matches!(node(&s, pasted).kind, NodeKind::Component { .. }));
+    healthy(&s);
+}
+
+#[test]
+fn pasted_component_instances_keep_the_copied_transform_in_the_target_frame() {
+    let mut s = Session::new();
+    let k = kit(&mut s);
+    ex(&mut s, "node.set", json!({"id": k.card, "props": {"rotation": 30}}));
+    let original = s.doc().unwrap().world_transform(k.card);
+    let frame = idv(&ex(&mut s, "frame.create", json!({"x": -100, "y": -100, "width": 1000, "height": 1000})));
+    ex(&mut s, "edit.copy", json!({"ids": [k.card]}));
+    let pasted = crate::params::id_of(&ex(&mut s, "edit.paste", json!({"parent": frame}))["ids"][0]).unwrap();
+    assert_eq!(component_of(&s, pasted), k.card);
+    for (actual, expected) in s.doc().unwrap().world_transform(pasted).as_coeffs().into_iter().zip(original.as_coeffs()) {
+        assert!((actual - expected).abs() < 1e-9);
+    }
+    assert_eq!(node(&s, pasted).parent, Some(frame));
+    let before = s.doc().unwrap().clone();
+    assert!(s.execute("edit.paste", &json!({"parent": k.card})).is_err());
+    assert_eq!(s.doc().unwrap(), &before, "pasting into the main is refused atomically");
+    healthy(&s);
+}
+
+#[test]
+fn duplicating_a_main_component_makes_a_linked_instance() {
+    for rename in [false, true] {
+        let mut s = Session::new();
+        ex(&mut s, "pref.renameDuplicates", json!({"on": rename}));
+        let k = kit(&mut s);
+        let rect = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 300, "width": 50, "height": 50, "props": {"name": "Box"}})));
+        let before = s.doc().unwrap().clone();
+        let out = ex(&mut s, "edit.duplicate", json!({"ids": [k.card, rect]}));
+        let ids: Vec<NodeId> = out["ids"].as_array().unwrap().iter().filter_map(crate::params::id_of).collect();
+        assert_eq!(s.selection(), ids);
+        let copy = *ids.iter().find(|i| matches!(node(&s, **i).kind, NodeKind::Instance { .. })).expect("the main's copy is an instance");
+        assert_eq!(component_of(&s, copy), k.card);
+        assert_eq!(node(&s, copy).name, "Card", "instances keep their default name (rename={rename})");
+        assert_eq!(node(&s, copy).parent, Some(s.page().unwrap()));
+        let (b, c) = (s.doc().unwrap().world_bounds(k.card).unwrap(), s.doc().unwrap().world_bounds(copy).unwrap());
+        assert_eq!((c.x0, c.y0, c.width(), c.height()), (b.x1 + 100.0, b.y0, b.width(), b.height()), "a top-level frame's offset");
+        let other = *ids.iter().find(|i| **i != copy).unwrap();
+        assert!(matches!(node(&s, other).kind, NodeKind::Rectangle), "other layers are still copied");
+        ex(&mut s, "node.set", json!({"id": k.title, "props": {"characters": "Updated"}}));
+        assert_eq!(chars(&s, copy_of(&s, copy, k.title)), "Updated", "the instance follows its main");
+        ex(&mut s, "edit.undo", json!({}));
+        ex(&mut s, "edit.undo", json!({}));
+        assert_eq!(*s.doc().unwrap(), before, "undo restores exactly");
+        healthy(&s);
+    }
+}
+
+#[test]
+fn alt_dragging_a_main_component_copies_an_instance() {
+    use crate::tools::{PointerEvent, PointerKind};
+    let mut s = Session::new();
+    let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100, "name": "Tile"})));
+    let main = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
+    let ev = |kind, x| PointerEvent { alt: true, ..PointerEvent::at(kind, x, 50.0, 1.0) };
+    s.pointer(&ev(PointerKind::Down, 50.0)).unwrap();
+    s.pointer(&ev(PointerKind::Move, 150.0)).unwrap();
+    s.pointer(&ev(PointerKind::Move, 250.0)).unwrap();
+    s.pointer(&ev(PointerKind::Up, 250.0)).unwrap();
+    let [copy] = s.selection()[..] else { panic!("one copy selected") };
+    assert_eq!(component_of(&s, copy), main);
+    assert_eq!(s.doc().unwrap().world_bounds(copy).unwrap().x0, 200.0);
+    assert_eq!(s.doc().unwrap().world_bounds(main).unwrap().x0, 0.0, "the main stays");
+    healthy(&s);
+}
+
+#[test]
+fn pasting_a_variant_with_its_set_selected_adds_a_variant_below_the_others() {
+    let mut s = Session::new();
+    let (set, _, hover) = button_set(&mut s);
+    let bounds = |s: &Session, i: NodeId| s.doc().unwrap().world_bounds(i).unwrap();
+    let named = |s: &Session, i: NodeId, name: &str| kids(s, i).into_iter().find(|c| node(s, *c).name == name).unwrap();
+    ex(&mut s, "select.set", json!({"ids": [hover]}));
+    ex(&mut s, "edit.copy", json!({}));
+    let bottom = kids(&s, set).iter().map(|k| bounds(&s, *k).y1).fold(f64::MIN, f64::max);
+    let pasted = crate::params::id_of(&ex(&mut s, "edit.paste", json!({}))["ids"][0]).unwrap();
+    assert!(matches!(node(&s, pasted).kind, NodeKind::Component { .. }));
+    assert_eq!(node(&s, pasted).parent, Some(set));
+    assert_eq!(kids(&s, set).len(), 3);
+    assert_eq!(chars(&s, named(&s, pasted, "Label")), "Hover");
+    let (b, h) = (bounds(&s, pasted), bounds(&s, hover));
+    assert_eq!((b.x0, b.y0), (h.x0, bottom + 20.0));
+    assert!(bounds(&s, set).y1 >= b.y1, "the set grows to hold it");
+
+    let label = named(&s, hover, "Label");
+    ex(&mut s, "select.set", json!({"ids": [label]}));
+    let second = crate::params::id_of(&ex(&mut s, "edit.paste", json!({}))["ids"][0]).unwrap();
+    assert_eq!(node(&s, second).parent, Some(set), "a layer inside a variant selected");
+    assert_eq!(bounds(&s, second).y0, b.y1 + 20.0);
+    ex(&mut s, "edit.undo", json!({}));
+    assert_eq!(kids(&s, set).len(), 3);
+    healthy(&s);
+}
+
+#[test]
+fn a_variant_pasted_into_its_set_after_the_set_moved_lands_under_the_variant() {
+    let mut s = Session::new();
+    let (set, _, hover) = button_set(&mut s);
+    let bounds = |s: &Session, i: NodeId| s.doc().unwrap().world_bounds(i).unwrap();
+    ex(&mut s, "select.set", json!({"ids": [hover]}));
+    ex(&mut s, "edit.copy", json!({}));
+    let x = bounds(&s, set).x0;
+    ex(&mut s, "node.set", json!({"id": set, "props": {"x": x + 1000.0}}));
+    let pasted = crate::params::id_of(&ex(&mut s, "edit.paste", json!({}))["ids"][0]).unwrap();
+    let (b, h, sb) = (bounds(&s, pasted), bounds(&s, hover), bounds(&s, set));
+    assert_eq!(b.x0, h.x0, "under the copied variant where it is now, not where it was copied");
+    assert!(sb.x0 <= b.x0 && sb.x1 >= b.x1 && sb.y1 >= b.y1, "inside the set");
+    healthy(&s);
+}
+
+/// Copy `main`, select `selected` and run `command` with `params`; the first pasted layer.
+fn copy_then(s: &mut Session, main: NodeId, selected: &[NodeId], command: &str, params: Value) -> NodeId {
+    ex(s, "select.set", json!({"ids": [main]}));
+    ex(s, "edit.copy", json!({}));
+    ex(s, "select.set", json!({"ids": selected}));
+    crate::params::id_of(&ex(s, command, params)["ids"][0]).unwrap()
+}
+
+// Only a plain paste with the copied variants' own set, or a layer in it, selected makes new
+// variants. Every other paste of a copied main into a set makes an instance of it there, as
+// before: the tests below.
+
+#[test]
+fn a_variant_pasted_with_another_set_selected_is_an_instance() {
+    let mut s = Session::new();
+    let (set, _, hover) = button_set(&mut s);
+    let (other, ..) = button_set(&mut s);
+    ex(&mut s, "node.set", json!({"id": other, "props": {"y": 300}}));
+    let pasted = copy_then(&mut s, hover, &[other], "edit.paste", json!({}));
+    assert_eq!(component_of(&s, pasted), hover);
+    assert_eq!(node(&s, pasted).parent, Some(other));
+    assert_eq!((kids(&s, set).len(), kids(&s, other).len()), (2, 3));
+    healthy(&s);
+}
+
+#[test]
+fn a_main_that_is_no_variant_pasted_with_a_set_selected_is_an_instance() {
+    let mut s = Session::new();
+    let (set, ..) = button_set(&mut s);
+    let k = kit(&mut s);
+    let pasted = copy_then(&mut s, k.card, &[set], "edit.paste", json!({}));
+    assert_eq!(component_of(&s, pasted), k.card);
+    assert_eq!(node(&s, pasted).parent, Some(set));
+    healthy(&s);
+}
+
+#[test]
+fn a_variant_pasted_with_its_own_set_as_an_explicit_parent_is_an_instance() {
+    let mut s = Session::new();
+    let (set, _, hover) = button_set(&mut s);
+    let pasted = copy_then(&mut s, hover, &[hover], "edit.paste", json!({"parent": set}));
+    assert_eq!(component_of(&s, pasted), hover);
+    assert_eq!(node(&s, pasted).parent, Some(set));
+    healthy(&s);
+}
+
+#[test]
+fn pasting_over_or_replacing_a_variant_makes_an_instance_of_the_copied_variant() {
+    for command in ["edit.pasteOver", "edit.pasteReplace"] {
+        let mut s = Session::new();
+        let (set, default, hover) = button_set(&mut s);
+        let pasted = copy_then(&mut s, hover, &[default], command, json!({}));
+        assert_eq!(component_of(&s, pasted), hover, "{command} on a variant of the copied variant's set");
+        assert_eq!(node(&s, pasted).parent, Some(set), "{command}");
+        healthy(&s);
+    }
+}
+
+#[test]
+fn duplicating_a_variant_adds_a_variant_to_its_set() {
+    let mut s = Session::new();
+    let (set, _, hover) = button_set(&mut s);
+    let copy = crate::params::id_of(&ex(&mut s, "edit.duplicate", json!({"ids": [hover]}))["ids"][0]).unwrap();
+    assert!(matches!(node(&s, copy).kind, NodeKind::Component { .. }));
+    assert_eq!(node(&s, copy).parent, Some(set));
+    assert_eq!(kids(&s, set).len(), 3);
+    // A whole set duplicates as a new set of variants.
+    let set2 = crate::params::id_of(&ex(&mut s, "edit.duplicate", json!({"ids": [set]}))["ids"][0]).unwrap();
+    assert!(matches!(node(&s, set2).kind, NodeKind::ComponentSet { .. }));
+    assert!(kids(&s, set2).iter().all(|v| matches!(node(&s, *v).kind, NodeKind::Component { .. })));
+    healthy(&s);
 }
 
 #[test]
@@ -164,6 +441,15 @@ fn overridable_properties_stay_through_main_edits_and_reset() {
             Some(json!({"paragraphSpacing": 2})),
             |n| text(n).paragraph_spacing.to_string(),
             "a text property like the others",
+        ),
+        (
+            "wrap style",
+            Layer::Title,
+            "textStyle",
+            json!({"wrapStyle": "balance"}),
+            Some(json!({"wrapStyle": "pretty"})),
+            |n| format!("{:?}", text(n).wrap_style),
+            "a text property like the others (#1827)",
         ),
         (
             "padding",
@@ -317,26 +603,11 @@ fn what_instances_cannot_override_is_refused() {
         ("rotate a layer", "node.set", json!({"id": "$", "props": {"rotation": 15}}), Layer::Bg, "position and rotation come with the layer's place"),
         ("flip a layer", "object.flipH", json!({"ids": ["$"]}), Layer::Bg, "position"),
         (
-            "resize a layer",
-            "node.set",
-            json!({"id": "$", "props": {"width": 50}}),
-            Layer::Bg,
-            "not among the overridable properties; the instance resizes",
-        ),
-        ("resize a text box", "node.set", json!({"id": "$", "props": {"width": 150}}), Layer::Title, "\"the bounds of any text layers\""),
-        (
             "change constraints",
             "node.set",
             json!({"id": "$", "props": {"constraints": {"horizontal": "right"}}}),
             Layer::Bg,
             "\"any constraints applied to the layers\"",
-        ),
-        (
-            "make a layer fill its auto layout",
-            "node.set",
-            json!({"id": "$", "props": {"sizingH": "fill"}}),
-            Layer::Chip,
-            "resizing comes with the layer's size",
         ),
         (
             "take a layer out of auto layout",
@@ -354,7 +625,6 @@ fn what_instances_cannot_override_is_refused() {
         ),
         ("remove auto layout", "layout.remove", json!({"ids": ["$"]}), Layer::Row, "structure of the instance"),
         ("reorder layers", "node.reorder", json!({"id": "$", "index": 3}), Layer::Bg, "\"the order, or z-index, of any layers within the instance\""),
-        ("delete a layer", "edit.delete", json!({"ids": ["$"]}), Layer::Bg, "layers can only be hidden"),
         (
             "add a layer",
             "shape.rectangle",
@@ -496,6 +766,64 @@ fn switching_variants_keeps_overrides_where_the_variants_agreed() {
     s.undo().unwrap();
     assert_eq!(component_of(&s, i), default, "undo restores the variant ...");
     assert_eq!(fill(&s, layer(&s, i, "Bg").unwrap()), "FF00FF", "... and its overrides");
+    healthy(&s);
+}
+
+/// A "Layout" set: Row (horizontal, hugging, a 40 wide "A") and Stacked (vertical, fixed 300 wide,
+/// "A" filling it). Returns (set, row, stacked).
+fn layout_set(s: &mut Session) -> (NodeId, NodeId, NodeId) {
+    let mut variants = Vec::new();
+    for (k, (name, props, child)) in [
+        ("Layout=Row", json!({"layout": "horizontal", "gap": 8, "sizingH": "hug", "sizingV": "hug", "fills": []}), json!({})),
+        (
+            "Layout=Stacked",
+            json!({"layout": "vertical", "gap": 8, "sizingH": "fixed", "width": 300, "sizingV": "hug", "fills": []}),
+            json!({"sizingH": "fill"}),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let c = idv(&ex(s, "node.create", json!({"type": "component", "name": name, "x": k as f64 * 400.0, "props": props})));
+        ex(s, "node.create", json!({"type": "rectangle", "parent": c, "name": "A", "width": 40, "height": 20, "props": child}));
+        variants.push(c);
+    }
+    let set = idv(&ex(s, "component.combineVariants", json!({"ids": variants.clone()})));
+    (set, variants[0], variants[1])
+}
+
+#[test]
+fn switching_variants_takes_the_new_variants_resizing_unless_the_instance_set_its_own() {
+    let mut s = Session::new();
+    let (set, row, stacked) = layout_set(&mut s);
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": set, "x": 0, "y": 200})));
+    assert_eq!(component_of(&s, i), row);
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"Layout": "Stacked"}}));
+    assert_eq!(component_of(&s, i), stacked);
+    let direct = idv(&ex(&mut s, "instance.create", json!({"component": stacked, "x": 0, "y": 400})));
+    let (n, d) = (node(&s, i), node(&s, direct));
+    assert_eq!(n.child_layout.sizing_h, Sizing::Fixed, "Row's Hug was never the instance's own: it takes Stacked's Fixed");
+    assert_eq!((n.width, n.child_layout.sizing_h), (d.width, d.child_layout.sizing_h), "the same as an instance made from Stacked");
+    let a = layer(&s, i, "A").unwrap();
+    assert_eq!((node(&s, a).child_layout.sizing_h, node(&s, a).width), (Sizing::Fill, 300.0), "A fills the 300 wide instance");
+    // Filling an auto layout parent afterwards leaves A filling, with nothing turned into an override.
+    let col = idv(&ex(
+        &mut s,
+        "node.create",
+        json!({"type": "frame", "name": "Column", "x": 600, "y": 0, "width": 500, "props": {"layout": "vertical", "sizingH": "fixed", "sizingV": "hug", "fills": []}}),
+    ));
+    ex(&mut s, "node.reparent", json!({"ids": [i], "parent": col}));
+    ex(&mut s, "node.set", json!({"ids": [i], "props": {"sizingH": "fill"}}));
+    let a = layer(&s, i, "A").unwrap();
+    assert_eq!(node(&s, a).child_layout.sizing_h, Sizing::Fill, "A still fills");
+    assert!(!node(&s, a).overrides.contains("resizing"), "A's resizing is still the main's");
+    assert_eq!(node(&s, a).width, node(&s, i).width);
+    // Resizing the instance set itself stays across a switch.
+    let own = idv(&ex(&mut s, "instance.create", json!({"component": set, "x": 0, "y": 600})));
+    ex(&mut s, "node.set", json!({"ids": [own], "props": {"minWidth": 120}}));
+    ex(&mut s, "instance.setProperties", json!({"ids": [own], "properties": {"Layout": "Stacked"}}));
+    assert_eq!(node(&s, own).child_layout.min_w, Some(120.0), "its own min width stays");
+    assert_eq!(node(&s, own).child_layout.sizing_h, Sizing::Fixed, "its sizing, still Row's, follows Stacked");
     healthy(&s);
 }
 
@@ -719,5 +1047,523 @@ fn auto_layout_instances_follow_their_main() {
     assert_eq!(node(&s, i).width, 80.0);
     ex(&mut s, "node.set", json!({"id": chip, "props": {"gap": 12}}));
     assert_eq!(node(&s, i).child_layout.min_w, Some(80.0));
+    healthy(&s);
+}
+
+#[test]
+fn a_new_component_set_is_named_after_its_first_variant() {
+    // "Button/State=Hover" groups under "Button": the set takes the path before the last '/'.
+    // A bare property name ("State=Default, Size=Small") names no set, and neither does an empty
+    // name: the set gets the next numbered default, like a new component. A plain name is kept.
+    let rows = [
+        ("Button/State=Hover", "Button", "slash-prefixed: the path before the last '/'"),
+        ("Icons/Arrow/Dir=Up", "Icons/Arrow", "nested path: everything before the last '/'"),
+        ("State=Default, Size=Small", "Component 1", "bare prop=value: not \"State\""),
+        ("", "Component 1", "empty name: the numbered default"),
+    ];
+    for (name, expected, why) in rows {
+        let mut s = Session::new();
+        let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 40, "height": 20})));
+        ex(&mut s, "node.set", json!({"id": f, "props": {"name": name}}));
+        let c = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
+        assert_eq!(node(&s, c).name, name, "{why}: the variant keeps its name");
+        let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": [c]})));
+        assert_eq!(node(&s, set).name, expected, "{why}");
+        healthy(&s);
+    }
+
+    // Add variant on a lone component (a variant property on it) wraps it in a set named after it.
+    let mut s = Session::new();
+    let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 40, "height": 20, "name": "Button"})));
+    let c = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
+    let set = idv(&ex(&mut s, "component.addProperty", json!({"id": c, "name": "State", "type": "variant"})));
+    assert_eq!(node(&s, set).name, "Button");
+    assert_eq!(node(&s, c).name, "State=Default");
+    healthy(&s);
+}
+
+/// "You can't delete a layer or object from an instance. If you try, Figma will only toggle the
+/// layer's visibility instead of removing it." (Guide to auto layout; the flows article says the
+/// same). Delete hides the layer, an override; the main component is untouched.
+#[test]
+fn deleting_a_layer_inside_an_instance_hides_it_instead() {
+    let mut s = Session::new();
+    let k = kit(&mut s);
+    let target = k.copy(&s, Layer::Bg);
+    let steps = undo_len(&s);
+    let r = s.execute("edit.delete", &json!({"ids": [target]})).unwrap();
+    assert_eq!((r["hidden"].clone(), r["deleted"].clone()), (json!([target]), json!([])));
+    let doc = s.doc().unwrap();
+    assert!(doc.node(target).is_some_and(|n| !n.visible), "hidden, not removed");
+    assert!(doc.node(k.bg).is_some_and(|n| n.visible), "the main is untouched");
+    assert_eq!(doc.node(k.inst).unwrap().children.len(), doc.node(k.card).unwrap().children.len(), "the structure is intact");
+    assert_eq!(undo_len(&s), steps + 1, "one undo step");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().node(target).is_some_and(|n| n.visible));
+    // The instance itself still goes away.
+    s.execute("edit.delete", &json!({"ids": [k.inst]})).unwrap();
+    assert!(s.doc().unwrap().node(k.inst).is_none());
+}
+
+/// Issue 2090 item 2: after a main's child is set to fill, the instance's copy must match the main's
+/// child (sizing, size) and the copy's parent must match the main's parent sizing. Relative, not
+/// absolute, so it holds whatever the cross-axis rule is.
+fn fill_matches_main(horizontal: bool, axis: &str) {
+    let hug_axis = if horizontal { "sizingV" } else { "sizingH" };
+    fill_matches_main_hugging(horizontal, axis, hug_axis);
+}
+
+/// As `fill_matches_main`, with the axis the main root hugs given explicitly.
+fn fill_matches_main_hugging(horizontal: bool, axis: &str, hug_axis: &str) {
+    let mut s = Session::new();
+    let mode = if horizontal { "horizontal" } else { "vertical" };
+    let comp = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 60, "name": "Note"})));
+    let bar = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 3, "height": 20, "parent": comp, "props": {"name": "Bar"}})));
+    ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 40, "parent": comp, "props": {"name": "Body"}}));
+    ex(&mut s, "node.set", json!({"id": comp, "props": {"layout": mode, "gap": 12, "padding": 10, hug_axis: "hug"}}));
+    let comp = idv(&ex(&mut s, "component.create", json!({"ids": [comp]})));
+    let inst = idv(&ex(&mut s, "instance.create", json!({"component": comp, "x": 400, "y": 0})));
+    let bar = if node(&s, bar).parent.is_some() { bar } else { kids(&s, comp)[0] };
+    ex(&mut s, "node.set", json!({"id": bar, "props": {axis: "fill"}}));
+    let ibar = copy_of(&s, inst, bar);
+    let (m, c) = (node(&s, bar), node(&s, ibar));
+    let (mp, cp) = (node(&s, comp), node(&s, inst));
+    eprintln!(
+        "{axis}: main bar {}x{} sizing {:?}/{:?}; copy {}x{} sizing {:?}/{:?}; main parent {}x{} {:?}/{:?}; inst {}x{} {:?}/{:?}",
+        m.width,
+        m.height,
+        m.child_layout.sizing_h,
+        m.child_layout.sizing_v,
+        c.width,
+        c.height,
+        c.child_layout.sizing_h,
+        c.child_layout.sizing_v,
+        mp.width,
+        mp.height,
+        mp.child_layout.sizing_h,
+        mp.child_layout.sizing_v,
+        cp.width,
+        cp.height,
+        cp.child_layout.sizing_h,
+        cp.child_layout.sizing_v
+    );
+    assert_eq!((c.child_layout.sizing_h, c.child_layout.sizing_v), (m.child_layout.sizing_h, m.child_layout.sizing_v), "copy sizing");
+    assert_eq!((c.width, c.height), (m.width, m.height), "copy size matches main child");
+    assert_eq!(
+        (cp.child_layout.sizing_h, cp.child_layout.sizing_v),
+        (mp.child_layout.sizing_h, mp.child_layout.sizing_v),
+        "parent sizing matches main parent"
+    );
+}
+
+#[test]
+fn instance_follows_main_child_fill_on_the_cross_axis() {
+    fill_matches_main(true, "sizingV");
+}
+
+#[test]
+fn instance_follows_main_child_fill_on_the_main_axis() {
+    fill_matches_main(true, "sizingH");
+}
+
+#[test]
+fn instance_follows_main_child_fill_along_a_hugging_main_axis() {
+    fill_matches_main_hugging(true, "sizingH", "sizingH");
+}
+
+/// A horizontal auto layout main hugging its width, with a "Bar" and a "Body" child, and an instance.
+fn hugging_note(s: &mut Session) -> (NodeId, NodeId, NodeId) {
+    let comp = idv(&ex(s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 60, "name": "Note"})));
+    let bar = idv(&ex(s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 3, "height": 20, "parent": comp, "props": {"name": "Bar"}})));
+    ex(s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 40, "parent": comp, "props": {"name": "Body"}}));
+    ex(s, "node.set", json!({"id": comp, "props": {"layout": "horizontal", "gap": 12, "padding": 10, "sizingH": "hug"}}));
+    let comp = idv(&ex(s, "component.create", json!({"ids": [comp]})));
+    let inst = idv(&ex(s, "instance.create", json!({"component": comp, "x": 400, "y": 0})));
+    let bar = if node(s, bar).parent.is_some() { bar } else { kids(s, comp)[0] };
+    (comp, inst, bar)
+}
+
+fn sizing_h(s: &Session, id: NodeId) -> Sizing {
+    node(s, id).child_layout.sizing_h
+}
+
+/// Measured in Figma: the main's root turning Fixed (set directly) reaches a plain instance, and
+/// the main going back to Hug brings it back.
+#[test]
+fn a_plain_instances_resizing_follows_the_mains_root_both_ways() {
+    let mut s = Session::new();
+    let (comp, inst, _) = hugging_note(&mut s);
+    assert_eq!(sizing_h(&s, inst), Sizing::Hug);
+    ex(&mut s, "node.set", json!({"id": comp, "props": {"sizingH": "fixed"}}));
+    assert_eq!(sizing_h(&s, comp), Sizing::Fixed);
+    assert_eq!(sizing_h(&s, inst), Sizing::Fixed, "the instance turns Fixed with its main");
+    ex(&mut s, "node.set", json!({"id": comp, "props": {"sizingH": "hug"}}));
+    assert_eq!(sizing_h(&s, inst), Sizing::Hug, "and back to Hug with it");
+}
+
+/// Measured in Figma: a child set to Fill along the hugging axis turns the main Fixed; the plain
+/// instance follows it, and follows it back to Hug.
+#[test]
+fn a_plain_instance_goes_fixed_and_back_to_hug_with_its_main() {
+    let mut s = Session::new();
+    let (comp, inst, bar) = hugging_note(&mut s);
+    ex(&mut s, "node.set", json!({"id": bar, "props": {"sizingH": "fill"}}));
+    assert_eq!(sizing_h(&s, comp), Sizing::Fixed);
+    assert_eq!(sizing_h(&s, inst), Sizing::Fixed);
+    ex(&mut s, "node.set", json!({"id": comp, "props": {"sizingH": "hug"}}));
+    assert_eq!(sizing_h(&s, inst), Sizing::Hug);
+}
+
+/// Measured in Figma: an instance whose width was typed keeps that Fixed width through both
+/// changes, while its height kept hugging its content. Figma keeps one size override for both
+/// axes, as FigCraft does: with the width typed, a change to a fixed main's height does not reach
+/// the instance, and the only size reset is "Reset size" (measured 2026-11-09).
+#[test]
+fn an_instance_with_a_typed_width_keeps_it_when_the_main_turns_fixed_and_back() {
+    let mut s = Session::new();
+    let (comp, inst, bar) = hugging_note(&mut s);
+    ex(&mut s, "node.set", json!({"id": inst, "props": {"width": 200}}));
+    assert_eq!(sizing_h(&s, inst), Sizing::Fixed);
+    assert_eq!(node(&s, inst).width, 200.0);
+    ex(&mut s, "node.set", json!({"id": bar, "props": {"sizingH": "fill"}}));
+    assert_eq!(sizing_h(&s, inst), Sizing::Fixed);
+    assert_eq!(node(&s, inst).width, 200.0, "the typed width stays");
+    ex(&mut s, "node.set", json!({"id": comp, "props": {"sizingH": "hug"}}));
+    assert_eq!(sizing_h(&s, inst), Sizing::Fixed, "still Fixed after the main hugs again");
+    assert_eq!(node(&s, inst).width, 200.0);
+}
+
+/// An instance placed in an auto layout frame and set to Fill there keeps Fill when its main changes.
+#[test]
+fn an_instance_filling_its_auto_layout_parent_keeps_fill_when_the_main_changes() {
+    let mut s = Session::new();
+    let (comp, inst, bar) = hugging_note(&mut s);
+    let row = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 200, "width": 500, "height": 100, "name": "Row"})));
+    ex(&mut s, "node.set", json!({"id": row, "props": {"layout": "horizontal"}}));
+    ex(&mut s, "node.reparent", json!({"ids": [inst], "parent": row}));
+    ex(&mut s, "node.set", json!({"id": inst, "props": {"sizingH": "fill"}}));
+    assert_eq!(sizing_h(&s, inst), Sizing::Fill);
+    ex(&mut s, "node.set", json!({"id": bar, "props": {"sizingH": "fill"}}));
+    assert_eq!(sizing_h(&s, comp), Sizing::Fixed);
+    assert_eq!(sizing_h(&s, inst), Sizing::Fill, "its own Fill in the row is kept");
+    ex(&mut s, "node.set", json!({"id": comp, "props": {"sizingH": "hug"}}));
+    assert_eq!(sizing_h(&s, inst), Sizing::Fill);
+}
+
+/// Inferred (Figma was measured only with a typed width): a Fixed set directly on an instance's
+/// root, with no width typed, is an override the sync keeps when the main's root turns Hug, Fixed
+/// and Hug again.
+#[test]
+fn an_instance_root_set_to_fixed_keeps_it_through_the_mains_resizing_changes() {
+    let mut s = Session::new();
+    let (comp, inst, _) = hugging_note(&mut s);
+    ex(&mut s, "node.set", json!({"id": inst, "props": {"sizingH": "fixed"}}));
+    assert_eq!(sizing_h(&s, inst), Sizing::Fixed);
+    assert!(node(&s, inst).overrides.contains("resizing"), "{:?}", node(&s, inst).overrides);
+    ex(&mut s, "node.set", json!({"id": comp, "props": {"sizingH": "fixed"}}));
+    assert_eq!(sizing_h(&s, inst), Sizing::Fixed);
+    ex(&mut s, "node.set", json!({"id": comp, "props": {"sizingH": "hug"}}));
+    assert_eq!(sizing_h(&s, comp), Sizing::Hug);
+    assert_eq!(sizing_h(&s, inst), Sizing::Fixed, "its own Fixed stays after the main hugs again");
+}
+
+/// Resetting that instance brings its resizing back to the main's.
+#[test]
+fn resetting_an_instance_brings_its_own_resizing_back_to_the_mains() {
+    let mut s = Session::new();
+    let (_, inst, _) = hugging_note(&mut s);
+    ex(&mut s, "node.set", json!({"id": inst, "props": {"sizingH": "fixed"}}));
+    assert_eq!(sizing_h(&s, inst), Sizing::Fixed);
+    ex(&mut s, "component.resetInstance", json!({"ids": [inst]}));
+    assert!(!node(&s, inst).overrides.contains("resizing"));
+    assert_eq!(sizing_h(&s, inst), Sizing::Hug, "the main hugs");
+}
+
+/// Create multiple components (#2088): each selected layer becomes its own component in place,
+/// keeping its name and position; all stay selected and one undo reverts them all.
+#[test]
+fn create_multiple_components_keeps_names_and_places_and_is_one_undo_step() {
+    let mut s = Session::new();
+    let mut frames = Vec::new();
+    for (i, name) in ["Card", "Badge", "Tile"].into_iter().enumerate() {
+        let x = 150.0 * i as f64;
+        let v = s.execute("frame.create", &json!({"x": x, "y": 20, "width": 100, "height": 60})).unwrap();
+        let f = id_of(&v["id"]).unwrap();
+        s.execute("object.rename", &json!({"ids": [f], "name": name})).unwrap();
+        frames.push(f);
+    }
+    let before = undo_len(&s);
+    let out = s.execute("component.createMultiple", &json!({"ids": frames})).unwrap();
+    assert_eq!(undo_len(&s), before + 1, "one undo step");
+    let made: Vec<NodeId> = out["ids"].as_array().unwrap().iter().filter_map(id_of).collect();
+    assert_eq!(made.len(), 3);
+    assert_eq!(s.selection(), made, "all of them stay selected");
+    let doc = s.doc().unwrap();
+    for (i, (c, name)) in made.iter().zip(["Card", "Badge", "Tile"]).enumerate() {
+        let n = doc.node(*c).unwrap();
+        assert!(matches!(n.kind, NodeKind::Component { .. }), "{name} is a component");
+        assert_eq!(n.name, name);
+        let b = doc.world_bounds(*c).unwrap();
+        assert_eq!((b.x0, b.y0), (150.0 * i as f64, 20.0), "{name} stays in place");
+    }
+    s.undo().unwrap();
+    let doc = s.doc().unwrap();
+    assert!(frames.iter().all(|f| matches!(doc.node(*f).map(|n| &n.kind), Some(NodeKind::Frame))), "one undo restores the frames");
+}
+
+/// Frames named `names` at x = 150 * i (mirrored when `reverse`), y 20, 100 x 60.
+fn named_frames(s: &mut Session, names: &[&str], reverse: bool) -> Vec<NodeId> {
+    let n = names.len();
+    names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let x = 150.0 * if reverse { n - 1 - i } else { i } as f64;
+            let v = s.execute("frame.create", &json!({"x": x, "y": 20, "width": 100, "height": 60})).unwrap();
+            let f = id_of(&v["id"]).unwrap();
+            s.execute("object.rename", &json!({"ids": [f], "name": name})).unwrap();
+            f
+        })
+        .collect()
+}
+
+/// The set's name and its children's names in layer order.
+fn set_names(s: &Session, set: NodeId) -> (String, Vec<String>) {
+    let doc = s.doc().unwrap();
+    let n = doc.node(set).unwrap();
+    (n.name.clone(), n.children.iter().map(|c| doc.node(*c).unwrap().name.clone()).collect())
+}
+
+/// The set's variant names ordered by world x.
+fn names_by_x(s: &Session, set: NodeId) -> Vec<String> {
+    let doc = s.doc().unwrap();
+    let mut v: Vec<(f64, String)> =
+        doc.node(set).unwrap().children.iter().map(|c| (doc.world_bounds(*c).unwrap().x0, doc.node(*c).unwrap().name.clone())).collect();
+    v.sort_by(|a, b| a.0.total_cmp(&b.0));
+    v.into_iter().map(|(_, n)| n).collect()
+}
+
+/// Create component set (#2088, measured in Figma): variants "Property 1=<name>" in left-to-right
+/// order, the set "Component 1", wrapped in place 20 px around, selected, one undo step.
+#[test]
+fn create_set_names_variants_by_layer_name_and_wraps_in_place() {
+    let mut s = Session::new();
+    let frames = named_frames(&mut s, &["Primary", "Secondary", "Ghost"], false);
+    let before = undo_len(&s);
+    let out = s.execute("component.createSet", &json!({"ids": frames})).unwrap();
+    assert_eq!(undo_len(&s), before + 1, "one undo step");
+    let set = id_of(&out["id"]).unwrap();
+    assert_eq!(s.selection(), vec![set], "the set is selected");
+    assert_eq!(set_names(&s, set).0, "Component 1");
+    assert_eq!(names_by_x(&s, set), ["Property 1=Primary", "Property 1=Secondary", "Property 1=Ghost"]);
+    let doc = s.doc().unwrap();
+    for (i, c) in doc.node(set).unwrap().children.iter().enumerate() {
+        assert!(matches!(doc.node(*c).unwrap().kind, NodeKind::Component { .. }));
+        let b = doc.world_bounds(*c).unwrap();
+        assert_eq!((b.x0, b.y0), (150.0 * i as f64, 20.0), "frames stay put");
+    }
+    let sb = doc.world_bounds(set).unwrap();
+    assert_eq!((sb.x0, sb.y0, sb.x1, sb.y1), (-20.0, 0.0, 420.0, 100.0), "20 px on every side");
+    s.undo().unwrap();
+    let doc = s.doc().unwrap();
+    assert!(doc.node(set).is_none());
+    assert!(frames.iter().all(|f| matches!(doc.node(*f).map(|n| &n.kind), Some(NodeKind::Frame))), "one undo restores the frames");
+}
+
+#[test]
+fn create_set_orders_left_to_right_whatever_the_selection_order() {
+    let mut s = Session::new();
+    let frames = named_frames(&mut s, &["A", "B", "C"], true);
+    let out = s.execute("component.createSet", &json!({"ids": frames})).unwrap();
+    let set = id_of(&out["id"]).unwrap();
+    assert_eq!(names_by_x(&s, set), ["Property 1=C", "Property 1=B", "Property 1=A"]);
+    let (_, kids) = set_names(&s, set);
+    assert_eq!(kids.len(), 3);
+}
+
+#[test]
+fn create_set_keeps_names_already_in_prop_value_form() {
+    let mut s = Session::new();
+    let frames = named_frames(&mut s, &["Size=Small", "Size=Large", "Size=Medium"], false);
+    let out = s.execute("component.createSet", &json!({"ids": frames})).unwrap();
+    let set = id_of(&out["id"]).unwrap();
+    assert_eq!(set_names(&s, set).0, "Component 1");
+    assert_eq!(names_by_x(&s, set), ["Size=Small", "Size=Large", "Size=Medium"]);
+}
+
+#[test]
+fn create_set_with_one_shared_name_names_the_set_and_makes_default_variants() {
+    let mut s = Session::new();
+    let frames = named_frames(&mut s, &["Card", "Card", "Card"], false);
+    let out = s.execute("component.createSet", &json!({"ids": frames})).unwrap();
+    let set = id_of(&out["id"]).unwrap();
+    let (name, kids) = set_names(&s, set);
+    assert_eq!(name, "Card");
+    assert_eq!(kids, ["Property 1=Default", "Property 1=Default", "Property 1=Default"]);
+}
+
+#[test]
+fn create_set_refuses_instances_and_leaves_the_document_alone() {
+    let mut s = Session::new();
+    let frames = named_frames(&mut s, &["A", "B"], false);
+    let c = s.execute("component.create", &json!({"ids": [frames[0]]})).unwrap();
+    let comp = id_of(&c["id"]).unwrap();
+    let inst = s.execute("instance.create", &json!({"component": comp})).unwrap();
+    let inst = id_of(&inst["id"]).unwrap();
+    let before = undo_len(&s);
+    let e = s.execute("component.createSet", &json!({"ids": [inst, frames[1]]})).unwrap_err();
+    assert!(matches!(e, crate::EngineError::Disabled(..)), "{e:?}");
+    assert_eq!(undo_len(&s), before);
+    assert!(matches!(s.doc().unwrap().node(frames[1]).unwrap().kind, NodeKind::Frame));
+}
+
+#[test]
+fn create_set_refuses_a_target_inside_another_target_and_leaves_the_document_alone() {
+    let mut s = Session::new();
+    let frames = named_frames(&mut s, &["Outer", "Inner"], false);
+    s.execute("node.reparent", &json!({"ids": [frames[1]], "parent": frames[0]})).unwrap();
+    let before = undo_len(&s);
+    let e = s.execute("component.createSet", &json!({"ids": [frames[0], frames[1]]})).unwrap_err();
+    assert!(matches!(e, crate::EngineError::Disabled(..)), "{e:?}");
+    assert_eq!(undo_len(&s), before);
+    let doc = s.doc().unwrap();
+    assert!(matches!(doc.node(frames[0]).unwrap().kind, NodeKind::Frame));
+    assert!(matches!(doc.node(frames[1]).unwrap().kind, NodeKind::Frame));
+}
+
+/// Every node's id, parent, name and kind, to compare a document before and after a refused command.
+fn snapshot(s: &Session) -> Vec<String> {
+    s.doc().unwrap().nodes().map(|n| format!("{:?}|{:?}|{}|{:?}", n.id, n.parent, n.name, n.kind)).collect()
+}
+
+/// A refused `component.createSet`: `Disabled`, no undo step, the document and the selection as they were.
+fn assert_create_set_refused(s: &mut Session, ids: &[NodeId]) {
+    let (before, undo, selection) = (snapshot(s), undo_len(s), s.selection());
+    let e = s.execute("component.createSet", &json!({"ids": ids})).unwrap_err();
+    assert!(matches!(e, crate::EngineError::Disabled(..)), "{e:?}");
+    assert_eq!(undo_len(s), undo, "no undo step");
+    assert_eq!(snapshot(s), before, "the document is unchanged");
+    assert_eq!(s.selection(), selection, "the selection is unchanged");
+}
+
+/// Nothing to wrap is refused before anything is created.
+#[test]
+fn create_set_refuses_no_layers_and_leaves_the_document_alone() {
+    let mut s = Session::new();
+    named_frames(&mut s, &["A"], false);
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    assert_create_set_refused(&mut s, &[]);
+}
+
+/// One layer is allowed: a set of one variant, as many layers would make.
+#[test]
+fn create_set_with_one_layer_makes_a_one_variant_set() {
+    let mut s = Session::new();
+    let frames = named_frames(&mut s, &["Solo"], false);
+    let before = undo_len(&s);
+    let out = s.execute("component.createSet", &json!({"ids": frames})).unwrap();
+    assert_eq!(undo_len(&s), before + 1, "one undo step");
+    let set = id_of(&out["id"]).unwrap();
+    let doc = s.doc().unwrap();
+    assert_eq!(doc.node(set).unwrap().children.len(), 1);
+    assert_eq!(names_by_x(&s, set), ["Property 1=Default"], "a lone layer shares its name with itself");
+    assert!(matches!(doc.node(doc.node(set).unwrap().children[0]).unwrap().kind, NodeKind::Component { .. }));
+    s.undo().unwrap();
+    assert!(matches!(s.doc().unwrap().node(frames[0]).unwrap().kind, NodeKind::Frame));
+}
+
+/// Each refusal branch of `create_set`, with `can_create_set` agreeing with it.
+#[test]
+fn create_set_refuses_every_ineligible_selection_and_leaves_the_document_alone() {
+    use crate::cmd::component::can_create_set;
+    let mut s = Session::new();
+    let frames = named_frames(&mut s, &["A", "B", "C"], false);
+    let comp = id_of(&s.execute("component.create", &json!({"ids": [frames[0]]})).unwrap()["id"]).unwrap();
+    let inst = id_of(&s.execute("instance.create", &json!({"component": comp})).unwrap()["id"]).unwrap();
+    let set_frames = named_frames(&mut s, &["V1", "V2"], false);
+    let set = id_of(&s.execute("component.createSet", &json!({"ids": set_frames})).unwrap()["id"]).unwrap();
+    // A layer inside the instance (its copy of the card's content).
+    let in_inst = s.doc().unwrap().node(inst).unwrap().children.first().copied();
+    // A library copy.
+    let remote = {
+        let doc = s.doc_mut().unwrap();
+        let store = doc.ensure_library_store();
+        let remote = doc.alloc_id();
+        doc.insert(Node::new(remote, NodeKind::Frame, "Remote", 10.0, 10.0), store, None).unwrap();
+        remote
+    };
+    let ok = frames[1];
+    assert!(can_create_set(s.doc().unwrap(), &[ok, frames[2]]));
+    assert!(!can_create_set(s.doc().unwrap(), &[]));
+    let mut cases = vec![("instance", inst), ("library copy", remote), ("component", comp), ("component set", set)];
+    if let Some(i) = in_inst {
+        cases.push(("inside an instance", i));
+    }
+    for (what, bad) in cases {
+        assert!(!can_create_set(s.doc().unwrap(), &[ok, bad]), "{what}: not offered");
+        assert_create_set_refused(&mut s, &[ok, bad]);
+        assert_create_set_refused(&mut s, &[bad]);
+    }
+}
+
+/// A command that fails leaves no trace: the checks before the creation loop catch every
+/// refusal the loop's own commands could hit, and `Session::execute` restores the document, the
+/// selection and the undo stack on any error, so no half-made components can survive.
+#[test]
+fn a_failing_create_set_leaves_no_components_behind() {
+    let mut s = Session::new();
+    let frames = named_frames(&mut s, &["A", "B"], false);
+    let (before, undo, selection) = (snapshot(&s), undo_len(&s), s.selection());
+    let e = s.execute("component.createSet", &json!({"ids": [frames[0], NodeId(u64::MAX)]}));
+    assert!(e.is_err());
+    assert_eq!(undo_len(&s), undo);
+    assert_eq!(snapshot(&s), before);
+    assert_eq!(s.selection(), selection);
+}
+
+/// One variant of a tab bar: an auto layout root holding an "Inner" fill frame with an absolute
+/// stretched "BG" and `tabs` flow children. Returns the component.
+fn tabs_variant(s: &mut Session, name: &str, x: f64, root_w: f64, tabs: usize) -> NodeId {
+    let root = idv(&ex(s, "frame.create", json!({"x": x, "y": 0, "width": root_w, "height": 100, "name": name})));
+    ex(s, "node.set", json!({"id": root, "props": {"layout": "horizontal", "padding": 10, "mainAlign": "center"}}));
+    let inner_w = root_w - 20.0;
+    let inner = idv(&ex(s, "frame.create", json!({"x": 0, "y": 0, "width": inner_w, "height": 80, "parent": root, "name": "Inner"})));
+    ex(s, "node.set", json!({"id": inner, "props": {"layout": "horizontal", "sizingH": "fill", "sizingV": "fixed", "gap": 0, "padding": 0}}));
+    let bg = idv(&ex(s, "shape.rectangle", json!({"x": 0, "y": 0, "width": inner_w, "height": 80, "parent": inner, "props": {"name": "BG"}})));
+    ex(s, "node.set", json!({"id": bg, "props": {"absolute": true, "constraints": {"horizontal": "leftRight", "vertical": "topBottom"}}}));
+    for t in 0..tabs {
+        ex(s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 60, "height": 80, "parent": inner, "props": {"name": format!("Tab{t}")}}));
+    }
+    idv(&ex(s, "component.create", json!({"ids": [root]})))
+}
+
+/// (root, inner, bg) widths and the bg's left edge of an instance of a [`tabs_variant`].
+fn tabs_geometry(s: &Session, inst: NodeId) -> (f64, f64, f64, f64) {
+    let inner = kids(s, inst).into_iter().find(|c| node(s, *c).name == "Inner").unwrap();
+    let bg = kids(s, inner).into_iter().find(|c| node(s, *c).name == "BG").unwrap();
+    let [.., x, _] = node(s, bg).transform.as_coeffs();
+    (node(s, inst).width, node(s, inner).width, node(s, bg).width, x)
+}
+
+#[test]
+fn switching_variants_re_lays_out_stretched_children_like_a_fresh_instance() {
+    let mut s = Session::new();
+    let narrow = tabs_variant(&mut s, "Tabs=2", 0.0, 200.0, 2);
+    let wide = tabs_variant(&mut s, "Tabs=4", 300.0, 400.0, 4);
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": [narrow, wide]})));
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": set, "x": 0, "y": 300})));
+    assert_eq!(component_of(&s, i), narrow, "the top-left variant is the default");
+    // Growing: switching to the wider variant lays out like an instance made from it directly.
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"Tabs": "4"}}));
+    let direct = idv(&ex(&mut s, "instance.create", json!({"component": wide, "x": 500, "y": 300})));
+    assert_eq!(tabs_geometry(&s, i), tabs_geometry(&s, direct), "switched matches a fresh wide instance");
+    let (_, inner, bg, x) = tabs_geometry(&s, i);
+    assert_eq!((bg, x), (inner, 0.0), "the stretched background exactly fits its frame");
+    // Shrinking back: same, the other way.
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"Tabs": "2"}}));
+    let direct = idv(&ex(&mut s, "instance.create", json!({"component": narrow, "x": 500, "y": 500})));
+    assert_eq!(tabs_geometry(&s, i), tabs_geometry(&s, direct), "switched matches a fresh narrow instance");
+    let (_, inner, bg, x) = tabs_geometry(&s, i);
+    assert_eq!((bg, x), (inner, 0.0), "the stretched background exactly fits its frame");
     healthy(&s);
 }

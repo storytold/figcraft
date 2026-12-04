@@ -1,6 +1,6 @@
 //! Starting the app with the last session: the windows and tabs kept in the preferences file
 //! open again, with the restoring mark up; a mark left by a run that never got through restoring
-//! starts this one without them, on offer; the preference off and `--fresh` start without them
+//! starts this one without them, on offer; Start on the Home screen and `--fresh` start without them
 //! too; a file given on the command line opens in front of them; a preferences file that is
 //! junk, cut off or huge never stops the app starting; and after a crash the unsaved documents
 //! come back from their recovery copies beside the restored tabs, while a normal quit keeps none.
@@ -114,7 +114,7 @@ fn a_run_that_never_got_through_restoring_is_not_tried_again() {
 }
 
 #[test]
-fn the_preference_off_and_fresh_start_without_restoring() {
+fn start_on_home_and_fresh_start_without_restoring() {
     let given: Vec<String> = ["--fresh", "a.figcraft"].iter().map(|a| a.to_string()).collect();
     let args = crate::args::parse(&given);
     assert!(args.fresh && args.files == ["a.figcraft"] && !crate::args::parse(&given[1..]).fresh);
@@ -125,8 +125,8 @@ fn the_preference_off_and_fresh_start_without_restoring() {
     assert!(s.docs.is_empty() && !marked(&dir));
     assert!(s.restore.last.is_some(), "`session.restore` still brings it back when asked");
     let mut s = next(&dir);
-    s.execute("pref.restoreSession", &json!({"on": false})).unwrap();
-    assert_eq!(start_session(Some(&dir), &mut s, false), Start::Fresh, "the preference");
+    s.execute("pref.startOnHome", &json!({"on": true})).unwrap();
+    assert_eq!(start_session(Some(&dir), &mut s, false), Start::Fresh, "Start on the Home screen");
     assert!(s.docs.is_empty() && !marked(&dir));
     s.execute("session.restore", &json!({})).unwrap();
     assert_eq!(names(&s), ["A"]);

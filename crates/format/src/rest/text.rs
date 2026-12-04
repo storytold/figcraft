@@ -5,12 +5,12 @@ use std::collections::BTreeMap;
 
 use figcraft_doc::{
     DecorationLength, DecorationStyle, LetterSpacing, LineHeight, ListStyle, ParaList, StyleRun, TextAlignH, TextAlignV, TextAutoResize, TextCase,
-    TextData, TextDecoration, TextStyle,
+    TextData, TextDecoration, TextDirection, TextPath, TextPosition, TextStyle,
 };
 use serde_json::Value;
 
 use super::Ctx;
-use super::props::{flag, len, list, num, paints, text};
+use super::props::{flag, len, num, paints, text};
 
 /// Most characters read from one text node.
 const MAX_CHARS: usize = 1 << 20;
@@ -27,8 +27,45 @@ pub(super) fn text_data(cx: &mut Ctx, v: &Value) -> TextData {
     let mut td = TextData { characters, style: base, ..TextData::default() };
     paragraph(style_json, &mut td);
     td.runs = runs(cx, v, &td);
+    // Skip ink only shows on an underline. A file can carry it on any text, so elsewhere it stays out
+    // of the look (runs have inherited the base value by now).
+    for st in std::iter::once(&mut td.style).chain(td.runs.iter_mut().map(|r| &mut r.style)) {
+        if st.decoration != TextDecoration::Underline && st.look().skip_ink {
+            st.set_look(|l| l.skip_ink = false);
+        }
+    }
     td.normalize();
     lists(v, &mut td);
+    if cx.fig_sources.is_some()
+        && let Some(path) = v.get("_figTextPath")
+    {
+        match (path.get("d").and_then(Value::as_str), path.get("start").and_then(Value::as_f64), path.get("flip").and_then(Value::as_bool)) {
+            (Some(d), Some(start), Some(flip)) if !d.is_empty() && start.is_finite() && (0.0..=1.0).contains(&start) => {
+                td.path = Some(Box::new(TextPath { d: d.to_owned(), start, flip }));
+            }
+            _ => cx.warn("invalid internal .fig text path data was ignored"),
+        }
+    }
+    let size = v.get("size").and_then(super::props::vec2).map(|(w, h)| (w.clamp(0.0, super::props::MAX_SIZE), h.clamp(0.0, super::props::MAX_SIZE)));
+    // The size the .fig file measured auto-size text at, with its fonts.
+    if cx.fig_sources.is_some()
+        && td.path.is_none()
+        && matches!(td.auto_resize, TextAutoResize::WidthAndHeight | TextAutoResize::Height)
+        && let Some((w, h)) = size
+    {
+        td.save_size(w, h);
+    }
+    // The line breaks the .fig file saved, for the box width the layer imports with.
+    let width = size.map(|(w, _)| w);
+    if cx.fig_sources.is_some()
+        && td.path.is_none()
+        && td.auto_resize != TextAutoResize::WidthAndHeight
+        && let (Some(starts), Some(width)) = (v.get("_figLineStarts").and_then(Value::as_array), width)
+    {
+        let n = td.char_count();
+        let starts = starts.iter().filter_map(Value::as_u64).filter_map(|s| usize::try_from(s).ok()).filter(|s| *s < n).collect();
+        td.save_breaks(starts, width);
+    }
     td
 }
 
@@ -52,10 +89,13 @@ fn paragraph(s: &Value, td: &mut TextData) {
         // Missing means a fixed box.
         _ => TextAutoResize::None,
     };
-    if text(s, "textTruncation") == Some("ENDING") {
+    // A line limit applies only while truncation is on; a leftover `maxLines` is ignored.
+    let ending = text(s, "textTruncation") == Some("ENDING");
+    td.max_lines = num(s, "maxLines").filter(|n| ending && *n >= 1.0).map_or(0, |n| n.min(10_000.0) as u32);
+    // Auto height with a line limit keeps hugging its lines up to the limit.
+    if ending && !td.truncates() {
         td.auto_resize = TextAutoResize::Truncate;
     }
-    td.max_lines = num(s, "maxLines").filter(|n| *n >= 1.0).map_or(0, |n| n.min(10_000.0) as u32);
     td.paragraph_spacing = len(s, "paragraphSpacing").unwrap_or(0.0);
     td.paragraph_indent = len(s, "paragraphIndent").unwrap_or(0.0);
     td.list_spacing = len(s, "listSpacing").unwrap_or(0.0).min(10_000.0);
@@ -64,12 +104,44 @@ fn paragraph(s: &Value, td: &mut TextData) {
     if text(s, "leadingTrim") == Some("CAP_HEIGHT") {
         td.leading_trim = figcraft_doc::LeadingTrim::CapHeight;
     }
-    if let Some(flags) = s.get("openTypeFlags").and_then(Value::as_object) {
-        for (tag, on) in flags.iter().take(64) {
-            if figcraft_doc::valid_feature_tag(&tag.to_ascii_lowercase()) {
-                td.features.insert(tag.to_ascii_lowercase(), on.as_f64().is_some_and(|x| x != 0.0) || on.as_bool() == Some(true));
-            }
+    // Superscript and subscript are the style's position (`type_style`), so a range can differ.
+    for (tag, on) in feature_flags(s) {
+        if !POSITION_TAGS.contains(&tag.as_str()) && figcraft_doc::valid_feature_tag(&tag) {
+            td.features.insert(tag, on);
         }
+    }
+}
+
+/// The OpenType features that set where characters sit on the line.
+const POSITION_TAGS: [&str; 2] = ["sups", "subs"];
+
+/// The OpenType feature toggles a TypeStyle carries, lower-cased: `opentypeFlags` as the reference
+/// tool's API writes it, `openTypeFlags` as earlier files had it; `1` (or `true`) turns one on.
+fn feature_flags(s: &Value) -> impl Iterator<Item = (String, bool)> + '_ {
+    let flags = s.get("opentypeFlags").or_else(|| s.get("openTypeFlags")).and_then(Value::as_object);
+    flags
+        .into_iter()
+        .flat_map(|m| m.iter().take(64))
+        .map(|(tag, on)| (tag.to_ascii_lowercase(), on.as_f64().is_some_and(|x| x != 0.0) || on.as_bool() == Some(true)))
+}
+
+/// Where characters styled `s` sit, from its `SUPS` / `SUBS` toggles (`SUPS` first, as drawn).
+/// A style that toggles neither, as an override that changes something else, keeps `base`'s.
+fn position(s: &Value, base: TextPosition) -> TextPosition {
+    let (mut sups, mut subs) = (None, None);
+    for (tag, on) in feature_flags(s) {
+        match tag.as_str() {
+            "sups" => sups = Some(on),
+            "subs" => subs = Some(on),
+            _ => {}
+        }
+    }
+    match (sups, subs) {
+        (Some(true), _) => TextPosition::Superscript,
+        (_, Some(true)) => TextPosition::Subscript,
+        (Some(false), _) if base == TextPosition::Superscript => TextPosition::None,
+        (_, Some(false)) if base == TextPosition::Subscript => TextPosition::None,
+        _ => base,
     }
 }
 
@@ -84,6 +156,15 @@ fn type_style(cx: &mut Ctx, s: &Value, base: &TextStyle) -> TextStyle {
     } else if s.get("fontWeight").is_some() || s.get("italic").is_some() {
         let weight = num(s, "fontWeight").map_or_else(|| t.weight(), |w| w.clamp(1.0, 1000.0) as u16);
         t.font_style = style_name(weight, flag(s, "italic").unwrap_or_else(|| t.italic()));
+    }
+    // Variable font axes, `{tag: value}` (FigCraft's own key; the Sketch importer writes it).
+    if let Some(axes) = s.get("fontVariations").and_then(Value::as_object) {
+        t.variations = axes
+            .iter()
+            .take(64)
+            .filter(|(k, _)| k.len() == 4 && k.is_ascii())
+            .filter_map(|(k, v)| Some((k.clone(), v.as_f64().filter(|x| x.is_finite())?.clamp(-1e5, 1e5))))
+            .collect();
     }
     if let Some(size) = num(s, "fontSize").filter(|x| *x > 0.0) {
         t.font_size = size.clamp(0.5, 10_000.0);
@@ -106,6 +187,12 @@ fn type_style(cx: &mut Ctx, s: &Value, base: &TextStyle) -> TextStyle {
     if let Some(ls) = num(s, "letterSpacing") {
         t.letter_spacing = if ls == 0.0 { LetterSpacing::default() } else { LetterSpacing::Pixels(ls.clamp(-1e4, 1e4)) };
     }
+    // Private, from the .fig mapper: the spacing was a share of the font size.
+    if cx.fig_sources.is_some()
+        && let Some(p) = num(s, "_letterSpacingPercent")
+    {
+        t.letter_spacing = LetterSpacing::Percent(p.clamp(-1e4, 1e4));
+    }
     match text(s, "textCase") {
         Some("ORIGINAL") => t.case = TextCase::Original,
         Some("UPPER") => t.case = TextCase::Upper,
@@ -121,12 +208,18 @@ fn type_style(cx: &mut Ctx, s: &Value, base: &TextStyle) -> TextStyle {
         _ => {}
     }
     decoration_look(s, &mut t);
+    t.position = position(s, t.position);
     if let Some(f) = paints(cx, s, "fills") {
         t.fills = Some(f);
     }
     if let Some(h) = s.get("hyperlink") {
         match (text(h, "type"), text(h, "url")) {
-            (Some("URL") | None, Some(url)) if !url.is_empty() => t.link = Some(super::props::clip_str(url).to_string()),
+            // The destination is data, not a label: `clip_str` is for names that go into warnings,
+            // and clipping a URL changed it into a different, working-looking one without a word
+            // (#459). The FIG importer already keeps it whole.
+            (Some("URL") | None, Some(url)) if !url.is_empty() => t.link = Some(url.to_string()),
+            // An empty URL clears the link the base style has.
+            (Some("URL") | None, Some(_)) => t.link = None,
             _ => {}
         }
     }
@@ -205,24 +298,36 @@ fn runs(cx: &mut Ctx, v: &Value, td: &TextData) -> Vec<StyleRun> {
     out
 }
 
-/// Each paragraph's list type and nesting level from `lineTypes` and `lineIndentations`.
+/// Each paragraph's list type, nesting level, start number and base direction from `lineTypes`,
+/// `lineIndentations` and (from `.fig` files) `listStartOffsets` and `lineDirections`.
 fn lists(v: &Value, td: &mut TextData) {
-    let types = list(v, "lineTypes");
-    let indents = list(v, "lineIndentations");
-    td.paragraphs = types
-        .iter()
-        .enumerate()
-        .map(|(i, t)| ParaList {
-            list: match t.as_str() {
+    // One entry per paragraph: read up to the paragraph count (bounded by the text's size), not the
+    // general list limit, so a long text keeps every paragraph's settings.
+    let n = td.paragraph_count();
+    let column = |k: &str| v.get(k).and_then(Value::as_array).map(|a| a.get(..a.len().min(n)).unwrap_or_default()).unwrap_or_default();
+    let (types, indents, starts, dirs) = (column("lineTypes"), column("lineIndentations"), column("listStartOffsets"), column("lineDirections"));
+    td.paragraphs = (0..types.len().max(dirs.len()))
+        .map(|i| ParaList {
+            list: match types.get(i).and_then(Value::as_str) {
                 Some("UNORDERED") => ListStyle::Bulleted,
                 Some("ORDERED") => ListStyle::Numbered,
                 _ => ListStyle::None,
             },
             indent: indents.get(i).and_then(Value::as_f64).filter(|d| d.is_finite()).map_or(0, |d| d.clamp(0.0, 255.0) as u8),
+            start_offset: starts.get(i).and_then(Value::as_f64).filter(|n| n.is_finite()).map_or(0, |n| n.clamp(0.0, f64::from(u32::MAX)) as u32),
+            direction: match dirs.get(i).and_then(Value::as_str) {
+                Some("LTR") => TextDirection::Ltr,
+                Some("RTL") => TextDirection::Rtl,
+                _ => TextDirection::Auto,
+            },
+            wrap: None,
         })
         .collect();
     // Clamp the levels and fold one style for all back into the layer's list style.
     td.set_para_lists(0, td.char_count(), |_| {});
+    // Only the item where a numbered list starts counting keeps its start; Figma writes the start on
+    // every line of the list, and a list split later must restart at 1.
+    td.keep_list_starts_where_counting_starts();
 }
 
 /// The decoration's style, thickness, offset, skip ink and colour (`{value, unit}` lengths with
