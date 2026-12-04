@@ -40,8 +40,8 @@ craft-raw = { workspace = true }
 craft-media = { workspace = true }
 craft-video = { workspace = true }
 craft-color = { workspace = true }
-# `heif`: iPhone and Mac photos (HEIC); desktop only, like the other codecs left out of the browser.
-craft-image-codecs = { workspace = true, features = ["default", "heif"] }
+# `heif`: iPhone and Mac photos (HEIC); `avif-decode`: AVIF images. Desktop only, like the other codecs left out of the browser.
+craft-image-codecs = { workspace = true, features = ["default", "heif", "avif-decode"] }
 craft-develop = { workspace = true }
 craft-color-transform = { workspace = true }
 craft-geom = { workspace = true }

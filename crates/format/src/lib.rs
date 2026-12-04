@@ -191,24 +191,26 @@ pub fn image_hash(bytes: &[u8]) -> String {
 }
 
 /// Whether decoding image `bytes` keeps their pixels as stored. FigCraft draws a JPEG, PNG or
-/// TIFF as stored, whatever its EXIF orientation says; a HEIF photo's rotation, mirror and crop
-/// are part of the picture (the container's `irot`, `imir` and `clap`, which its EXIF only
-/// mirrors), so a HEIF decodes as a viewer shows it. Every decode of a document's images and
+/// TIFF as stored, whatever its EXIF orientation says; a HEIF or AVIF image's rotation, mirror and
+/// crop are part of the picture (the container's `irot`, `imir` and `clap`, which its EXIF only
+/// mirrors), so it decodes as a viewer shows it. Every decode of a document's images and
 /// [`add_image`]'s size go by this, so the size a layer gets and the pixels drawn in it agree.
 pub fn keeps_stored_orientation(bytes: &[u8]) -> bool {
-    craft_image_codecs::detect(bytes) != Some(craft_image_codecs::Format::Heif)
+    !matches!(craft_image_codecs::detect(bytes), Some(craft_image_codecs::Format::Heif | craft_image_codecs::Format::Avif))
 }
 
 /// Pixel dimensions of encoded image `bytes` as they decode: as stored (without the EXIF
-/// orientation swap), a HEIF as shown ([`keeps_stored_orientation`]), a video its picture.
+/// orientation swap), a HEIF or AVIF as shown ([`keeps_stored_orientation`]), a video its picture.
 fn stored_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
     if let Some(size) = video::size(bytes) {
         return Ok(size);
     }
-    // The browser build has no HEIF reader: `add_image` refuses a HEIF there first (`desktop_image_format`).
+    // The browser build has no HEIF or AVIF reader: `add_image` refuses them there first (`desktop_image_format`).
     #[cfg(not(target_arch = "wasm32"))]
-    if !keeps_stored_orientation(bytes) {
-        return craft_heif::probe(bytes).map(|info| (info.width, info.height)).map_err(|e| e.to_string());
+    match craft_image_codecs::detect(bytes) {
+        Some(craft_image_codecs::Format::Heif) => return craft_heif::probe(bytes).map(|info| (info.width, info.height)).map_err(|e| e.to_string()),
+        Some(craft_image_codecs::Format::Avif) => return craft_image_codecs::probe_size(bytes).map_err(|e| e.to_string()),
+        _ => {}
     }
     match craft_image_codecs::probe_stored_size(bytes, &craft_image_codecs::Limits::default()) {
         Ok(dims) => Ok(dims),
@@ -257,6 +259,7 @@ fn desktop_image_format(bytes: &[u8]) -> Option<craft_image_codecs::Format> {
                 | Format::Tiff
                 | Format::Xpm
                 | Format::Heif
+                | Format::Avif
         )
     })
 }

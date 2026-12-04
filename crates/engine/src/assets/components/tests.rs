@@ -956,3 +956,64 @@ fn a_second_bound_instance_shows_the_new_icons_layers() {
     assert_eq!(names(&s, copy_of(&s, i, second)), ["IconB mark"]);
     healthy(&s);
 }
+
+/// Three 24 × 24 icons in a row, combined into a set of `name=…` variants; `layout`: the set gets
+/// a horizontal auto layout too.
+fn icon_set(layout: bool) -> (Session, NodeId, Vec<NodeId>) {
+    let mut s = Session::new();
+    let mut variants = Vec::new();
+    for (i, name) in ["globe", "card", "box"].iter().enumerate() {
+        let f = idv(&ex(&mut s, "frame.create", json!({"x": i as f64 * 44.0, "y": 0, "width": 24, "height": 24})));
+        ex(&mut s, "node.set", json!({"ids": [f], "props": {"name": format!("name={name}")}}));
+        variants.push(idv(&ex(&mut s, "component.create", json!({"ids": [f]}))));
+    }
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": variants.clone()})));
+    if layout {
+        ex(&mut s, "layout.add", json!({"ids": [set], "direction": "horizontal"}));
+    }
+    (s, set, variants)
+}
+
+fn world(s: &Session, id: NodeId) -> figcraft_geom::Rect {
+    s.doc().unwrap().world_bounds(id).unwrap()
+}
+
+#[test]
+fn a_variant_duplicated_beside_takes_its_value_with_copy_and_the_place_next_to_it() {
+    let (mut s, set, v) = icon_set(false);
+    // The middle icon has a neighbour on its right: the copy goes under the set instead.
+    let copy = idv(&ex(&mut s, "component.addVariant", json!({"id": v[1], "beside": true})));
+    assert_eq!(node(&s, copy).name, "name=card copy");
+    assert!(world(&s, copy).y0 > world(&s, v[1]).y1, "no room on the right: below the variants");
+    // The last one has room on its right.
+    let copy2 = idv(&ex(&mut s, "component.addVariant", json!({"id": v[2], "beside": true})));
+    assert_eq!(node(&s, copy2).name, "name=box copy");
+    let (b, c) = (world(&s, v[2]), world(&s, copy2));
+    assert_eq!((c.x0 - b.x1, c.y0), (20.0, b.y0), "20 px to its right, level with it");
+    assert!(world(&s, set).x1 >= c.x1, "the set grows around it");
+    // Again from the same variant: the name stays unique.
+    let copy3 = idv(&ex(&mut s, "component.addVariant", json!({"id": v[0], "beside": true})));
+    let again = idv(&ex(&mut s, "component.addVariant", json!({"id": v[0], "beside": true})));
+    assert_eq!((node(&s, copy3).name.as_str(), node(&s, again).name.as_str()), ("name=globe copy", "name=globe copy 2"));
+    assert_eq!(s.selection(), vec![again], "the copy is selected");
+    healthy(&s);
+}
+
+#[test]
+fn in_an_auto_layout_set_the_copy_follows_its_variant() {
+    let (mut s, set, v) = icon_set(true);
+    let copy = idv(&ex(&mut s, "component.addVariant", json!({"id": v[0], "beside": true})));
+    assert_eq!(kids(&s, set), vec![v[0], copy, v[1], v[2]], "next in the set's order");
+    assert!(world(&s, copy).x0 > world(&s, v[0]).x1 && world(&s, copy).x1 < world(&s, v[1]).x0 + 1.0, "laid out between them");
+    healthy(&s);
+}
+
+#[test]
+fn an_absolutely_positioned_variants_copy_is_placed_off_it_in_an_auto_layout_set() {
+    let (mut s, _, v) = icon_set(true);
+    ex(&mut s, "node.set", json!({"ids": [v[2]], "props": {"absolute": true}}));
+    let copy = idv(&ex(&mut s, "component.addVariant", json!({"id": v[2], "beside": true})));
+    let (b, c) = (world(&s, v[2]), world(&s, copy));
+    assert!(c.x0 >= b.x1 || c.y0 >= b.y1, "out of the flow like its variant, but not on top of it");
+    healthy(&s);
+}
