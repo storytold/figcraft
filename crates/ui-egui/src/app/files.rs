@@ -76,8 +76,9 @@ impl FigApp {
     /// ([`Delivery::Pending`]): the document is saved as of then, and edits made since stay
     /// unsaved. Nothing changes for a tab closed, saved or reverted meanwhile.
     pub fn document_stored(&mut self, name: &str, file: FileSnapshot) {
+        let result = file.with_font_warning(json!({"name": name}));
         if file.delivered(&mut self.session) {
-            self.toast(i18n::trf("Saved {name}", &[("name", &name)]));
+            dialogs::file_saved(self, &result);
         }
     }
 

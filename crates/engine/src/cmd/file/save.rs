@@ -118,6 +118,12 @@ impl FileSnapshot {
         Ok(self.saved_as_of(s))
     }
 
+    /// `out`, the result of saving this snapshot, with a warning when the file couldn't record
+    /// every font its text uses ([`crate::fonts::records_every_font`]).
+    pub fn with_font_warning(&self, out: Value) -> Value {
+        with_font_warning(&self.doc, out)
+    }
+
     /// The bytes of this snapshot reached their destination some time after it was taken (a page
     /// hosting the browser build confirmed it stored them): the file is saved as of the snapshot,
     /// and edits made since stay unsaved, as [`save`](Self::save) leaves them. False (nothing
