@@ -184,6 +184,30 @@ fn library_update_follows(s: &mut Session, lib: &mut Session, local: &str, [inne
 }
 
 #[test]
+fn sorting_collections_leaves_library_copies_in_place() {
+    let d = dir("sortcolls");
+    let lib_path = path_str(&d.join("theme.figcraft"));
+    let mut lib = Session::new();
+    theme(&mut lib);
+    let lid = publish_to(&mut lib, &lib_path);
+
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": lib_path}));
+    ex(&mut s, "variable.createCollection", json!({"name": "b"}));
+    let rect = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})));
+    ex(&mut s, "library.bindVariable", json!({"library": lid, "variable": "primary", "field": "fill", "ids": [rect]}));
+    ex(&mut s, "variable.createCollection", json!({"name": "a"}));
+    let names = |s: &Session| s.doc().unwrap().variables.collections.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+    let copy_at = names(&s).iter().position(|n| n == "Theme").unwrap();
+    ex(&mut s, "variable.sortCollections", json!({}));
+    let after = names(&s);
+    assert_eq!(after.iter().position(|n| n == "Theme"), Some(copy_at), "the library copy keeps its place: {after:?}");
+    let own: Vec<_> = local_collections(s.doc().unwrap()).map(|c| c.name.clone()).collect();
+    assert_eq!(own, ["a", "b"]);
+    healthy(&s);
+}
+
+#[test]
 fn bind_alias_mode_read_only_and_updates() {
     let d = dir("flow");
     let lib_path = path_str(&d.join("theme.figcraft"));

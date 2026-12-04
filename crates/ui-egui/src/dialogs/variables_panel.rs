@@ -822,7 +822,13 @@ fn sort_rows(list: &mut [&Variable], vars: &Variables, coll: &Collection, sort: 
         }),
         Some(Some(mode)) => {
             let modes = BTreeMap::from([(coll.id.clone(), mode.to_string())]);
-            let mut keyed: Vec<(&Variable, Option<VariableValue>)> = list.iter().map(|v| (*v, vars.resolve(&v.id, &modes))).collect();
+            // A literal in the mode is its own key; only references pay for a resolve (each one
+            // looks the variable up by id, which every row doing per frame would grow quadratic).
+            let key = |v: &Variable| match v.values.get(mode) {
+                Some(val) if val.type_of().is_some() => Some(val.clone()),
+                _ => vars.resolve(&v.id, &modes),
+            };
+            let mut keyed: Vec<(&Variable, Option<VariableValue>)> = list.iter().map(|v| (*v, key(v))).collect();
             keyed.sort_by(|(a, x), (b, y)| group_of(&a.name).cmp(group_of(&b.name)).then_with(|| flip(value_cmp(x.as_ref(), y.as_ref()))));
             for (slot, (v, _)) in list.iter_mut().zip(keyed) {
                 *slot = v;
