@@ -128,6 +128,9 @@ pub enum ProjectsNotice {
     Damaged { kept: Option<String> },
     /// The library's file couldn't be read: it is left alone and nothing is saved over it.
     Unreadable { error: String },
+    /// References were repaired but the file as it was couldn't be copied aside, so the repaired
+    /// library is never saved over it.
+    Unprotected { fixes: usize, error: String },
 }
 
 impl FigApp {
@@ -148,6 +151,11 @@ impl FigApp {
             ProjectsNotice::Unreadable { error } => {
                 trf("Your folders and favorites couldn't be read, so changes to them won't be saved: {error}", &[("error", error)])
             }
+            ProjectsNotice::Unprotected { fixes, error } => trn(
+                "Your folders had {n} broken references: they were repaired, but the original file couldn't be kept aside, so changes won't be saved: {error}",
+                *fixes,
+                &[("error", error)],
+            ),
         };
         self.toast(msg);
     }
@@ -818,6 +826,10 @@ fn add_folder(app: &mut FigApp, parent: Option<String>) {
                 app.toast(trn("Added {n} files: they stay where they are on disk", files, &[]));
                 if r["capped"] == true {
                     app.toast(tr("Only part of that folder was added: it holds more files or folders than one go reads"));
+                }
+                let skipped = usize::try_from(r["skipped"].as_u64().unwrap_or(0)).unwrap_or(0);
+                if skipped > 0 {
+                    app.toast(trn("{n} items in that folder couldn't be read and weren't added", skipped, &[]));
                 }
                 if let Some(id) = r["folder"].as_str() {
                     open_folder(app, id);

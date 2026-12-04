@@ -403,3 +403,38 @@ fn a_moved_file_is_located_again() {
     assert!(s.execute("projects.relink", &json!({"from": "/b.figcraft", "to": dir.to_string_lossy()})).is_err());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn folder_ids_running_out_refuse_a_new_folder_instead_of_hanging() {
+    let text = format!(r#"{{"next_id":{max},"folders":[{{"id":"f{max}","name":"Last"}}]}}"#, max = u64::MAX);
+    let (mut p, _) = Projects::from_json(&text).unwrap();
+    assert!(p.create_folder("Next", None, 0).is_err());
+    assert_eq!(p.folders.len(), 1, "nothing was added");
+}
+
+#[test]
+fn a_library_text_past_the_size_cap_is_refused() {
+    let text = format!(r#"{{"files":[],"pad":"{}"}}"#, " ".repeat(MAX_BYTES));
+    assert!(Projects::from_json(&text).is_err());
+}
+
+/// An unreadable folder inside the one imported is counted, not passed over in silence.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_folder_in_an_import_is_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = temp_dir("import-unreadable").join("CLIENTS");
+    std::fs::create_dir_all(root.join("Locked")).unwrap();
+    std::fs::write(root.join("open.figcraft"), b"bytes").unwrap();
+    std::fs::write(root.join("Locked").join("hidden.figcraft"), b"bytes").unwrap();
+    std::fs::set_permissions(root.join("Locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = std::fs::read_dir(root.join("Locked")).is_ok();
+    let mut s = Session::empty();
+    let r = run(&mut s, "projects.importFolder", json!({"path": root.to_string_lossy()}));
+    std::fs::set_permissions(root.join("Locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    if readable {
+        return; // Running as root: nothing is unreadable.
+    }
+    assert_eq!(r["files"].as_u64(), Some(1));
+    assert!(r["skipped"].as_u64().is_some_and(|n| n > 0), "{r}");
+}

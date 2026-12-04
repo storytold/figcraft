@@ -6,7 +6,7 @@
 //! `projects.json.bak`. A file that can't be read is never overwritten: a damaged one is renamed
 //! aside first (`projects.json.damaged-<time>`), and the last good copy takes its place.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use figcraft_engine::projects::Projects;
@@ -48,8 +48,15 @@ fn backup(dir: &Path) -> Option<Projects> {
 /// Read the library kept in `dir`.
 pub fn read(dir: &Path) -> Loaded {
     let path = dir.join(FILE);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
+    // Read one byte past the cap at most: a larger file is never held in memory, and is set aside
+    // as damaged (`from_json` refuses it).
+    let limit = u64::try_from(figcraft_engine::projects::MAX_BYTES).unwrap_or(u64::MAX).saturating_add(1);
+    let bytes = std::fs::File::open(&path).and_then(|f| {
+        let mut bytes = Vec::new();
+        f.take(limit).read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let bytes = match bytes {
+        Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // Gone with its backup still there (removed by hand): the backup comes back.
             return match backup(dir) {
@@ -66,7 +73,8 @@ pub fn read(dir: &Path) -> Loaded {
             return Loaded { projects: None, notice: Some(ProjectsNotice::Unreadable { error: why.clone() }), blocked: Some(why) };
         }
     };
-    match Projects::from_json(&text) {
+    let parsed = String::from_utf8(bytes).map_err(|e| e.to_string()).and_then(|text| Projects::from_json(&text));
+    match parsed {
         Ok((mut p, 0)) => {
             p.unsaved = false;
             Loaded { projects: Some(p), notice: None, blocked: None }
@@ -74,9 +82,14 @@ pub fn read(dir: &Path) -> Loaded {
         Ok((mut p, fixes)) => {
             // Repaired: the file as it was stays aside, the repaired library is kept.
             let kept = aside(dir, "projects.json.repaired");
-            let kept = std::fs::copy(&path, &kept).ok().map(|_| kept.to_string_lossy().into_owned());
             log::warn!("projects: repaired {fixes} references in {}", path.display());
+            if let Err(e) = std::fs::copy(&path, &kept) {
+                // Without a copy aside, saving would replace the only original: never save.
+                let why = format!("{}: {e}", kept.display());
+                return Loaded { projects: Some(p), notice: Some(ProjectsNotice::Unprotected { fixes, error: why.clone() }), blocked: Some(why) };
+            }
             p.unsaved = true;
+            let kept = Some(kept.to_string_lossy().into_owned());
             Loaded { projects: Some(p), notice: Some(ProjectsNotice::Repaired { fixes, kept }), blocked: None }
         }
         Err(e) => {

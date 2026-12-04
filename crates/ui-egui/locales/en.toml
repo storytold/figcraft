@@ -2142,6 +2142,7 @@ name = "English"
 "Your folders and favorites couldn't be read, so changes to them won't be saved: {error}" = "Your folders and favorites couldn't be read, so changes to them won't be saved: {error}"
 "Your folders and favorites were restored from their last good copy (the damaged file is kept at {path})" = "Your folders and favorites were restored from their last good copy (the damaged file is kept at {path})"
 "Your folders had {n} broken references: they were repaired (the original file is kept at {path})" = { one = "Your folders had {n} broken reference: it was repaired (the original file is kept at {path})", other = "Your folders had {n} broken references: they were repaired (the original file is kept at {path})" }
+"Your folders had {n} broken references: they were repaired, but the original file couldn't be kept aside, so changes won't be saved: {error}" = { one = "Your folders had {n} broken reference: it was repaired, but the original file couldn't be kept aside, so changes won't be saved: {error}", other = "Your folders had {n} broken references: they were repaired, but the original file couldn't be kept aside, so changes won't be saved: {error}" }
 "Your name" = "Your name"
 "Your system asks for reduced motion: animations stay off." = "Your system asks for reduced motion: animations stay off."
 "Your unsaved files were too large for the browser to keep." = "Your unsaved files were too large for the browser to keep."
@@ -2451,3 +2452,4 @@ name = "English"
 "Waiting for the server to confirm…" = "Waiting for the server to confirm…"
 "With the key of a server you run, see every file on it, those published with the key included. Stop sharing keeps a file on the server; Remove from server deletes it for everyone." = "With the key of a server you run, see every file on it, those published with the key included. Stop sharing keeps a file on the server; Remove from server deletes it for everyone."
 "{n} changes not saved to the server yet" = { one = "{n} change not saved to the server yet", other = "{n} changes not saved to the server yet" }
+"{n} items in that folder couldn't be read and weren't added" = { one = "{n} item in that folder couldn't be read and wasn't added", other = "{n} items in that folder couldn't be read and weren't added" }

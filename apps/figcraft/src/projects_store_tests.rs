@@ -143,3 +143,36 @@ fn the_services_keep_the_library_where_the_preferences_are() {
     assert_eq!(again.projects, Some(library()));
     let _ = std::fs::remove_dir_all(d);
 }
+
+#[test]
+fn a_file_past_the_size_cap_is_set_aside_unread_and_the_backup_comes_back() {
+    let d = dir("huge");
+    write(&d, &library()).unwrap();
+    write(&d, &library()).unwrap();
+    let cap = u64::try_from(figcraft_engine::projects::MAX_BYTES).unwrap();
+    std::fs::File::create(d.join(FILE)).unwrap().set_len(cap + 1).unwrap();
+    let back = read(&d);
+    assert!(matches!(back.notice, Some(ProjectsNotice::Restored { kept: Some(_) })), "{:?}", back.notice);
+    assert_eq!(back.projects.unwrap().folders, library().folders);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Repaired, but the original can't be copied aside: the repaired library is never saved over it.
+#[cfg(unix)]
+#[test]
+fn a_repair_whose_original_cant_be_kept_is_never_saved() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = dir("unprotected");
+    let text = r#"{"version":1,"next_id":2,"folders":[{"id":"f1","name":"A","parent":"f9"}]}"#;
+    std::fs::write(d.join(FILE), text).unwrap();
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let writable = std::fs::write(d.join("probe"), b"").is_ok();
+    let back = read(&d);
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if !writable {
+        assert!(matches!(back.notice, Some(ProjectsNotice::Unprotected { .. })), "{:?}", back.notice);
+        assert!(back.blocked.is_some());
+        assert!(back.projects.is_some_and(|p| !p.unsaved));
+    }
+    let _ = std::fs::remove_dir_all(d);
+}

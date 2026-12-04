@@ -186,6 +186,8 @@ struct Scanned {
 struct Budget {
     files: usize,
     dirs: usize,
+    /// Folders and entries that couldn't be read, so weren't looked at.
+    skipped: usize,
 }
 
 /// `dir` and the folders in it, `depth` levels at most; `None` when it holds no design file.
@@ -195,7 +197,10 @@ fn scan(dir: &Path, depth: usize, budget: &mut Budget) -> Option<Scanned> {
         return None;
     }
     budget.dirs -= 1;
-    let mut entries = crate::file_access::read_dir(dir).ok()?;
+    let Ok(mut entries) = crate::file_access::read_dir(dir) else {
+        budget.skipped += 1;
+        return None;
+    };
     entries.sort();
     let name = dir.file_name().map_or_else(|| dir.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
     let mut out = Scanned { name, files: Vec::new(), dirs: Vec::new() };
@@ -204,7 +209,10 @@ fn scan(dir: &Path, depth: usize, budget: &mut Budget) -> Option<Scanned> {
             continue;
         }
         // Links aren't followed into folders: a link to a folder above would loop.
-        let Ok(meta) = crate::file_access::link_metadata(&entry) else { continue };
+        let Ok(meta) = crate::file_access::link_metadata(&entry) else {
+            budget.skipped += 1;
+            continue;
+        };
         if meta.is_dir() {
             if depth > 0
                 && let Some(sub) = scan(&entry, depth - 1, budget)
@@ -242,7 +250,7 @@ fn import_folder(s: &mut Session, p: &Value) -> Result<Value> {
     if !crate::file_access::is_dir(&dir) {
         return Err(bad(CMD, format!("{path} isn't a folder")));
     }
-    let mut budget = Budget { files: IMPORT_FILES, dirs: IMPORT_DIRS };
+    let mut budget = Budget { files: IMPORT_FILES, dirs: IMPORT_DIRS, skipped: 0 };
     let Some(scanned) = scan(&dir, IMPORT_DEPTH, &mut budget) else {
         return Err(bad(CMD, format!("{path} has no .figcraft, .fig or .sketch files")));
     };
@@ -251,7 +259,7 @@ fn import_folder(s: &mut Session, p: &Value) -> Result<Value> {
     let mut lib = s.projects.clone();
     let (id, folders, files) = mirror(&mut lib, &scanned, parent.as_deref(), now).map_err(|e| bad(CMD, e))?;
     s.projects = lib;
-    Ok(json!({"folder": id, "folders": folders, "files": files, "capped": budget.files == 0 || budget.dirs == 0}))
+    Ok(json!({"folder": id, "folders": folders, "files": files, "capped": budget.files == 0 || budget.dirs == 0, "skipped": budget.skipped}))
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -322,7 +330,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "projects.importFolder",
             "Add folder from disk",
-            "{path (a folder on disk), folder? (the library folder to put it in)} → {folder, folders, files, capped}: mirrors the folder and the folders in it that hold .figcraft, .fig or .sketch files as library folders (8 levels, 5000 files at most). Files stay where they are; files already in a library folder keep it",
+            "{path (a folder on disk), folder? (the library folder to put it in)} → {folder, folders, files, capped, skipped (folders and entries that couldn't be read, so weren't added)}: mirrors the folder and the folders in it that hold .figcraft, .fig or .sketch files as library folders (8 levels, 5000 files at most). Files stay where they are; files already in a library folder keep it",
             false,
             import_folder
         ),

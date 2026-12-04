@@ -18,6 +18,8 @@ pub const VERSION: u32 = 1;
 /// Caps that keep a damaged or hostile library file from costing the app its memory.
 pub const MAX_FOLDERS: usize = 5_000;
 pub const MAX_FILES: usize = 50_000;
+/// The largest library file read: room for [`MAX_FILES`] long paths, checked before parsing.
+pub const MAX_BYTES: usize = 32 * 1024 * 1024;
 /// Folders nest at most this deep (a top-level folder is depth 1).
 pub const MAX_DEPTH: usize = 32;
 /// A folder name's length, in characters.
@@ -228,20 +230,22 @@ impl Projects {
         }
         let clean = clean_name(name);
         let name = self.unique_name(parent, if clean.is_empty() { UNTITLED } else { &clean }, None);
-        let id = self.new_id();
+        let id = self.new_id().ok_or("no folder ids are left")?;
         self.folders.push(Folder { id: id.clone(), name, parent: parent.map(str::to_string), created: now });
         self.unsaved = true;
         Ok(id)
     }
 
-    fn new_id(&mut self) -> String {
-        loop {
+    /// The next free id; `None` once the numbers run out (they never wrap to reuse one).
+    fn new_id(&mut self) -> Option<String> {
+        while let Some(next) = self.next_id.checked_add(1) {
             let id = format!("f{}", self.next_id);
-            self.next_id = self.next_id.saturating_add(1);
+            self.next_id = next;
             if self.folder(&id).is_none() {
-                return id;
+                return Some(id);
             }
         }
+        None
     }
 
     /// Call `id` `name`. Refused when the name is empty or another folder beside it has it.
@@ -526,11 +530,14 @@ impl Projects {
     /// A library read from its file's text, repaired ([`Projects::repair`]), with how many things
     /// the repair changed. `Err` when the text isn't a library at all.
     pub fn from_json(text: &str) -> Result<(Projects, usize), String> {
-        let value: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
-        if !value.is_object() {
+        if text.len() > MAX_BYTES {
+            return Err(format!("larger than {MAX_BYTES} bytes"));
+        }
+        // A struct also reads from a JSON list: only an object is a library.
+        if !text.trim_start().starts_with('{') {
             return Err("not a project library".into());
         }
-        let mut projects: Projects = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        let mut projects: Projects = serde_json::from_str(text).map_err(|e| e.to_string())?;
         let fixes = projects.repair();
         projects.unsaved = false;
         Ok((projects, fixes))
