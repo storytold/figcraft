@@ -59,6 +59,11 @@ pub struct Prefs {
     pub language: String,
     /// The name comments are signed with (and whose comments count as yours).
     pub user_name: String,
+    /// This profile signed as the default name ("You") before a real name replaced it, so messages,
+    /// reads and reactions under the default are its own (`cmd::comment::legacy_default`). Off for a
+    /// profile that never was the default, so a shared file's "You" messages aren't someone else's to
+    /// edit.
+    pub was_default_name: bool,
     /// Reduce motion: the interface's own animations are off (the system's setting turns them off
     /// too). Prototype transitions still play.
     pub reduce_motion: bool,
@@ -206,6 +211,7 @@ impl Default for Prefs {
             pages_height: None,
             language: "system".into(),
             user_name: cmd::comment::DEFAULT_AUTHOR.into(),
+            was_default_name: false,
             reduce_motion: false,
             nav_bar_auto_hide: false,
             ui_scale: 1.0,
