@@ -92,7 +92,8 @@ at 2320 × 1440 well under the CPU's fixed 3.6–4.8 ms.
   generation; the UI frees the textures it registered for the old one.
 - The GPU path is chosen per frame: pages in the builder's feature set go to the GPU, everything
   else to the CPU as before, so nothing that worked changes. Outline mode, outlines for the
-  selection, skipped layers, the focus view, soft proof and non-sRGB documents stay on the CPU.
+  selection, skipped layers, the focus view, soft proof, a board's dot or line grid and non-sRGB
+  documents stay on the CPU.
 - `ui.inspect` reports the choice and the reason for a fallback (`canvas.rasterizer`,
   `canvas.gpuRefusal`), so a scene that stays on the CPU can be explained without a debugger.
   Preferences ▸ **Draw the canvas on the GPU** (`pref.gpuCanvas`, off by default) turns the GPU
@@ -479,8 +480,8 @@ between frames; the render under the node itself still repeats.
 a blurred card inside — **pixel-identical** to the CPU (worst 0, mean 0.000).
 
 **Deliberately not ported**: the editor's **outline modes** (View ▸ Outlines, a selection's
-outlines, hidden-layer outlines), **skipped/soloed layers**, **soft proof** and **Display P3**
-documents. `render_worker::gpu_job` keeps them on the CPU: they are editor views of the document,
+outlines, hidden-layer outlines), **skipped/soloed layers**, **soft proof**, a **board's dot or line grid** and
+**Display P3** documents. `render_worker::gpu_job` keeps them on the CPU: they are editor views of the document,
 not content, and the colour-managed ones need a colour-managed surface (the canvas is sRGB).
 
 Exit: the fallback predicate answers `Ok` for every page the canvas can be asked to draw with a

@@ -73,7 +73,7 @@ is laid over the accumulation and an effect layer before a blur or the glass sha
 Everything else — a paint's own plus-darker, a plus-darker layer under a backdrop effect, an
 animated image, a progressive blur whose layer is past 16 M pixels, a skewed linear-gradient
 handle (imported files only) — stays on the CPU renderer and is uploaded as before, as do the
-editor's own views (outline modes, skipped layers, the focus view, soft proof, Display P3
+editor's own views (outline modes, skipped layers, the focus view, soft proof, a board's grid, Display P3
 documents); the choice is made per frame and reported by `ui.inspect`. The
 CPU renderer is the single source of pixels for exports and the browser. The desktop canvas
 renders on a worker thread at the device pixel ratio and keeps its last image, re-rendering only

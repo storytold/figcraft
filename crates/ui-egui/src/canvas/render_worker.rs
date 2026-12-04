@@ -467,14 +467,22 @@ impl Renders {
 }
 
 /// Whether the GPU canvas may draw this job: the preference is on, and the editor's outline modes,
-/// skipped layers, the focus view, soft proof and Display P3 documents are the CPU renderer's.
+/// skipped layers, the focus view, soft proof, a board's dot or line grid and Display P3 documents
+/// are the CPU renderer's.
 ///
 /// Backdrop effects (glass, background blur) are not checked here: the canvas reads the page in
 /// segments for those (see [`figcraft_gpu::canvas::segmented_frame`]) and refuses — leaving the
 /// frame to the CPU — what it cannot draw exactly.
 #[cfg(not(target_arch = "wasm32"))]
 fn gpu_job(job: &Job) -> bool {
-    job.gpu && !job.outline && job.outlined.is_empty() && job.skip.is_empty() && job.solo.is_none() && !job.proof && job.doc.color_profile.is_srgb()
+    job.gpu
+        && !job.outline
+        && job.outlined.is_empty()
+        && job.skip.is_empty()
+        && job.solo.is_none()
+        && !job.proof
+        && job.dots.is_none()
+        && job.doc.color_profile.is_srgb()
 }
 
 /// The GPU canvas's frame for `job`, if it can draw the page and this job asks nothing of it that
@@ -878,6 +886,16 @@ mod gpu_job_tests {
         j.proof = true;
         assert!(!gpu_job(&j), "soft proof is the CPU renderer's");
         j.proof = false;
+        j.dots = Some(figcraft_render::Dots {
+            step: 20.0,
+            size: 1.0,
+            color: figcraft_color::Color::BLACK,
+            faded: figcraft_color::Color::BLACK,
+            lines: false,
+            major: 2,
+        });
+        assert!(!gpu_job(&j), "a board's grid is the CPU renderer's");
+        j.dots = None;
         assert!(gpu_job(&j));
     }
 }
