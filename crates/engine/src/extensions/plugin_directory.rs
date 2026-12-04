@@ -399,12 +399,7 @@ fn save(s: &Session, m: &mut Manifest, b: &Bundle) -> std::result::Result<Option
             }
             fs::write(partial.join(MANIFEST_FILE), serde_json::to_vec_pretty(&*m).map_err(std::io::Error::other)?)
         };
-        let done = write().and_then(|()| {
-            if folder.exists() {
-                fs::remove_dir_all(&folder)?;
-            }
-            fs::rename(&partial, &folder)
-        });
+        let done = write().and_then(|()| replace_dir(&partial, &folder));
         if let Err(e) = done {
             let _ = fs::remove_dir_all(&partial);
             return Err(format!("couldn't write it to {}: {e}", root.display()));
@@ -416,6 +411,28 @@ fn save(s: &Session, m: &mut Manifest, b: &Bundle) -> std::result::Result<Option
         let _ = (root, m, b);
         Ok(None)
     }
+}
+
+/// Put folder `new` in place of `dest`. The old `dest` is moved aside first and put back if the
+/// move fails, so a failed update leaves the installed version working.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn replace_dir(new: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+    use std::fs;
+    let old = dest.with_extension("old");
+    let _ = fs::remove_dir_all(&old);
+    let had = dest.exists();
+    if had {
+        fs::rename(dest, &old)?;
+    }
+    if let Err(e) = fs::rename(new, dest) {
+        if had {
+            let _ = fs::rename(&old, dest);
+        }
+        return Err(e);
+    }
+    let _ = fs::remove_dir_all(&old);
+    Ok(())
 }
 
 /// Delete the folder of a plugin installed from a directory (only one inside the install folder).

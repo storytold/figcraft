@@ -377,3 +377,23 @@ fn a_local_plugin_over_the_bundle_limit_is_refused_while_reading() {
     assert!(s.execute("plugin.directory.list", &json!({"server": root.to_string_lossy()})).is_err());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// An update whose new folder can't be moved into place keeps the installed version's files.
+#[test]
+fn a_failed_replacement_keeps_the_installed_folder() {
+    use crate::extensions::plugin_directory::replace_dir;
+    let root = temp("replace");
+    let dest = root.join("plugin");
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(dest.join("module.wasm"), b"old").unwrap();
+    assert!(replace_dir(&root.join("missing.partial"), &dest).is_err());
+    assert_eq!(std::fs::read(dest.join("module.wasm")).unwrap(), b"old");
+    assert!(!dest.with_extension("old").exists());
+    let new = root.join("plugin.partial");
+    std::fs::create_dir_all(&new).unwrap();
+    std::fs::write(new.join("module.wasm"), b"new").unwrap();
+    replace_dir(&new, &dest).unwrap();
+    assert_eq!(std::fs::read(dest.join("module.wasm")).unwrap(), b"new");
+    assert!(!new.exists() && !dest.with_extension("old").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
