@@ -139,3 +139,17 @@ fn ctrl_shift_l_on_a_panel_selected_locked_layer_unlocks_it() {
     assert!(!locked(&s, lk), "Lock/Unlock unlocks a locked layer");
     assert!(handle_at(s.doc().unwrap(), &[lk], Point::new(400.0, 0.0), 1.0).is_some(), "handles return");
 }
+
+#[test]
+fn unlock_all_frees_every_locked_layer_on_the_page_and_undoes() {
+    let mut s = Session::new();
+    let (f, d, lk, r) = scene(&mut s);
+    ex(&mut s, "object.toggleLock", json!({"ids": [d], "locked": true}));
+    ex(&mut s, "object.toggleLock", json!({"ids": [f], "locked": true}));
+    ex(&mut s, "object.unlockAll", json!({}));
+    assert!([f, d, lk, r].iter().all(|i| !locked(&s, *i)), "the frame, its nested child and the page layer are unlocked");
+    ex(&mut s, "edit.undo", json!({}));
+    assert!(locked(&s, f) && locked(&s, d) && locked(&s, lk), "undo locks them again");
+    ex(&mut s, "edit.redo", json!({}));
+    assert!(s.execute("object.unlockAll", &json!({})).is_err(), "with nothing locked it is refused, not a silent success");
+}

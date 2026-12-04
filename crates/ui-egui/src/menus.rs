@@ -582,6 +582,7 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                         (tr("Paste here"), "edit.paste"),
                         ("-", ""),
                         (tr("Select all"), "select.all"),
+                        (tr("Unlock all"), "object.unlockAll"),
                         ("-", ""),
                         (tr("Show/Hide UI"), "view.toggleUi"),
                         (tr("Zoom to fit"), "view.zoomFit"),

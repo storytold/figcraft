@@ -188,6 +188,7 @@ pub static MENU: &[MenuItem] = &[
     m!("Object", SEP, ""),
     m!("Object", "Show/Hide selection", "object.toggleVisible"),
     m!("Object", "Lock/Unlock selection", "object.toggleLock"),
+    m!("Object", "Unlock all layers", "object.unlockAll"),
     m!("Object", "Hide other layers", "object.hideOthers"),
     m!("Object", "Collapse layers", "layers.collapseAll"),
     m!("Object", SEP, ""),
