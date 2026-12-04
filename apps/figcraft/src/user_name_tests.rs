@@ -29,6 +29,24 @@ fn a_child_that_never_answers_is_stopped_at_its_deadline() {
     assert!(!still_there, "the child is reaped, not left running or waiting");
 }
 
+/// The output half of the macOS lookup: an answer is read while the child runs, so one too long
+/// for a pipe neither stalls the child until the deadline nor passes for a name, while an ordinary
+/// one is the name.
+#[cfg(unix)]
+#[test]
+fn an_oversized_answer_is_no_name_and_does_not_wait_for_the_deadline() {
+    let command = |program: &str, args: &[&str]| {
+        let mut command = std::process::Command::new(program);
+        command.args(args);
+        command
+    };
+    assert_eq!(answer_of(command("echo", &["  Ada Lovelace "]), "echo").as_deref(), Some("Ada Lovelace"));
+    // Endless output: more than the read takes and far more than a pipe holds.
+    let started = std::time::Instant::now();
+    assert_eq!(answer_of(command("yes", &["Ada Lovelace"]), "yes"), None, "an answer past the cap is not a name");
+    assert!(started.elapsed() < LOOKUP_TIMEOUT, "the capped read ends the child before the deadline: {:?}", started.elapsed());
+}
+
 const PASSWD: &[u8] = b"# local accounts\n\
     #ada:x:1000:1000:Older Ada,commented out:/home/not-ada:/bin/sh\n\
     \t#ada2:x:1000:1000:Older Ada,indented comment:/home/not-ada2:/bin/sh\n\

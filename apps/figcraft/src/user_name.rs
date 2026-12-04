@@ -255,37 +255,53 @@ fn wait_with_deadline(mut child: std::process::Child, deadline: std::time::Insta
     }
 }
 
+/// The most of a lookup's output read: a name is far shorter, so an answer this long is not one.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+const MAX_ANSWER_BYTES: u64 = 4096;
+
 /// The system's own `id -F`, run as `/usr/bin/id`: a GNU coreutils `id` earlier in `PATH`, easy to
-/// have on a Mac with coreutils installed, has no `-F` and would only print an error. Stopped and
-/// waited for if it outlives [`LOOKUP_TIMEOUT`]: a directory service that never answers would
-/// otherwise leave an `id` process waiting on every start. The name it prints is far below what a
-/// pipe holds, so reading its output after it finished cannot block.
+/// have on a Mac with coreutils installed, has no `-F` and would only print an error.
 #[cfg(target_os = "macos")]
 fn lookup_id_dash_f() -> Option<String> {
+    let mut command = std::process::Command::new("/usr/bin/id");
+    command.arg("-F");
+    answer_of(command, "id -F")
+}
+
+/// What `command` prints, trimmed, when it succeeds within [`LOOKUP_TIMEOUT`] with a non-empty
+/// answer of at most [`MAX_ANSWER_BYTES`]; `None` otherwise (`what` names it in the log). Its
+/// output is read while it runs, not after: a child whose answer fills the pipe would otherwise
+/// stall writing it until the deadline. The read stops at the cap and closes the pipe, so a child
+/// that keeps writing is ended by the broken pipe; one that never answers is stopped at the
+/// deadline ([`wait_with_deadline`]), which closes the pipe and ends the read too.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn answer_of(mut command: std::process::Command, what: &str) -> Option<String> {
     use std::io::Read;
-    use std::process::{Command, Stdio};
-    let mut child = match Command::new("/usr/bin/id").arg("-F").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+    use std::process::Stdio;
+    let mut child = match command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
         Ok(child) => child,
         Err(e) => {
-            log::debug!("user name: id -F: {e}");
+            log::debug!("user name: {what}: {e}");
             return None;
         }
     };
-    let (out, err) = (child.stdout.take(), child.stderr.take());
-    let status = wait_with_deadline(child, std::time::Instant::now() + LOOKUP_TIMEOUT, "id -F")?;
-    let mut text = String::new();
-    if status.success() {
-        if let Some(mut pipe) = out {
-            let _ = pipe.read_to_string(&mut text);
-        }
-    } else {
-        if let Some(mut pipe) = err {
-            let _ = pipe.read_to_string(&mut text);
-        }
-        log::debug!("user name: id -F: {}", text.trim());
+    let deadline = std::time::Instant::now() + LOOKUP_TIMEOUT;
+    let out = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut answer = Vec::new();
+        out.take(MAX_ANSWER_BYTES + 1).read_to_end(&mut answer).map(|_| answer)
+    });
+    let status = wait_with_deadline(child, deadline, what)?;
+    let Ok(Ok(answer)) = reader.join() else { return None };
+    if !status.success() {
+        log::debug!("user name: {what} failed: {status}");
         return None;
     }
-    Some(text.trim().to_owned()).filter(|n| !n.is_empty())
+    if answer.len() as u64 > MAX_ANSWER_BYTES {
+        log::debug!("user name: {what} answered with more than {MAX_ANSWER_BYTES} bytes");
+        return None;
+    }
+    Some(String::from_utf8(answer).ok()?.trim().to_owned()).filter(|n| !n.is_empty())
 }
 
 /// `word` with its first letter upper case (`ada` → `Ada`).
