@@ -24,6 +24,9 @@ const MAX_TIMEOUT: Duration = Duration::from_secs(600);
 /// example while the process has no file descriptors left, and retrying at once would keep a
 /// core busy until it recovers.
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+/// The longest [`ControlHandle::apply`] waits for the previous accepting thread to let go of its
+/// socket, so binding the same port again does not fail with "address in use".
+const STOP_WAIT: Duration = Duration::from_secs(2);
 
 /// Why a request's transport wait ended without a control reply.
 #[derive(Debug, PartialEq, Eq)]
@@ -119,6 +122,8 @@ struct ControlInner {
     generation: AtomicU64,
     /// The connections being served, so [`ControlHandle::apply`] can close them.
     connections: Mutex<Vec<Arc<Connection>>>,
+    /// The thread accepting on the current listener; it owns the socket until it ends.
+    accepting: Mutex<Option<std::thread::JoinHandle<()>>>,
     last_error: Mutex<Option<String>>,
     deps: Mutex<Option<(Queue, CtxSlot, Arc<EventLog>)>>,
 }
@@ -229,6 +234,13 @@ impl ControlHandle {
         if old_port != 0 {
             let _ = TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], old_port)), Duration::from_millis(50));
         }
+        let old = self.inner.accepting.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(old) = old {
+            let since = std::time::Instant::now();
+            while !old.is_finished() && since.elapsed() < STOP_WAIT {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         if let Ok(mut err) = self.inner.last_error.lock() {
             *err = None;
         }
@@ -269,11 +281,14 @@ impl ControlHandle {
                 spawn_connection_tracked(stream, queue.clone(), ctx.clone(), events.clone(), Some(lease), &mut workers, TIMEOUT);
             }
         });
-        if let Err(e) = spawned {
-            log::error!("control server thread: {e}");
-            self.inner.listening_port.store(0, Ordering::SeqCst);
-            if let Ok(mut err) = self.inner.last_error.lock() {
-                *err = Some(format!("can't start the server thread: {e}"));
+        match spawned {
+            Ok(thread) => *self.inner.accepting.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(thread),
+            Err(e) => {
+                log::error!("control server thread: {e}");
+                self.inner.listening_port.store(0, Ordering::SeqCst);
+                if let Ok(mut err) = self.inner.last_error.lock() {
+                    *err = Some(format!("can't start the server thread: {e}"));
+                }
             }
         }
     }

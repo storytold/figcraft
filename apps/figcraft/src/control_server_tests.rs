@@ -599,3 +599,15 @@ fn a_request_still_waiting_for_the_ui_is_cancelled_when_the_server_is_turned_off
     assert!(ui.is_empty());
     let _ = rest(&mut reader);
 }
+
+#[test]
+fn applying_the_same_port_again_keeps_the_server_listening() {
+    // No bind retry: the old accepting thread must have released the port before the new bind.
+    let (control, _pending, port) = started();
+    for _ in 0..20 {
+        control.apply(true, port, Duration::ZERO);
+        assert_eq!(control.status(), (port, 0, None));
+    }
+    let (_client, _reader) = connected(&control, port);
+    control.apply(false, port, Duration::from_secs(2));
+}
