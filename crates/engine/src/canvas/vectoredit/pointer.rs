@@ -434,6 +434,15 @@ impl Session {
                 let (to, guides) = pen_at.unwrap_or((ev.p(), Vec::new()));
                 if let Some(a) = ve.anchor.and_then(|a| network(&doc, ve.id)?.vertices.get(a).copied()) {
                     let ap = w * a.point();
+                    // With Shift the band ends where a click puts the point: the pen's angle step
+                    // from the open end, worked out in the layer as the click does.
+                    let to = if ev.shift && h.is_none() {
+                        let v = w.inverse() * ev.p() - a.point();
+                        let step = crate::tools::PEN_STEP;
+                        w * (a.point() + Vec2::from_angle((v.atan2() / step).round() * step) * v.hypot())
+                    } else {
+                        to
+                    };
                     self.tool.overlay.rubber = Some([ap.x, ap.y, to.x, to.y]);
                 }
                 self.tool.overlay.guides = guides;
@@ -836,10 +845,10 @@ impl Session {
             Some(VHit::Segment { seg, t }) => Some(PenPlan::Split { seg, t, from: ve.anchor }),
             _ => {
                 let mut at = lp;
-                // Shift: 45° steps from the open end.
+                // Shift: the pen's angle steps (15°) from the open end.
                 if shift && let Some(a) = ve.anchor.and_then(|a| net.vertices.get(a)) {
                     let v = lp - a.point();
-                    let step = std::f64::consts::FRAC_PI_4;
+                    let step = crate::tools::PEN_STEP;
                     let ang = (v.atan2() / step).round() * step;
                     at = a.point() + Vec2::from_angle(ang) * v.hypot();
                 }
