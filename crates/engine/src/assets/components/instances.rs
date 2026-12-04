@@ -213,6 +213,7 @@ pub(crate) fn copy_group(from: &Node, to: &mut Node, g: &str) {
             to.blend = from.blend;
         }
         "visible" => to.visible = from.visible,
+        "locked" => to.locked = from.locked,
         "name" => to.name = from.name.clone(),
         "corners" => to.corners = from.corners,
         "characters" => {

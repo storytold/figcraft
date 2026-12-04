@@ -158,10 +158,10 @@ fn record_overrides(doc: &mut Document, before: &Document, changed: &[NodeId], r
 fn override_groups(doc: &Document, before: &Document, id: NodeId, n: &Node, b: &Node, inst: NodeId, top_root: bool) -> OverrideGroups {
     let raw = diff_groups(b, n);
     let mut groups = raw.clone();
-    // An instance's own place, resizing, export settings, interactions and variable modes are
-    // its own, not overrides.
+    // An instance's own place, resizing, lock, export settings, interactions and variable modes
+    // are its own, not overrides.
     if top_root {
-        groups.retain(|g| !matches!(*g, "component" | "props" | "position" | "resizing" | "exports" | "interactions" | "modes"));
+        groups.retain(|g| !matches!(*g, "component" | "props" | "position" | "resizing" | "locked" | "exports" | "interactions" | "modes"));
     }
     if groups.iter().any(|g| matches!(*g, "size" | "position")) {
         groups.retain(|g| !matches!(*g, "size" | "position") || !geometry_derived(doc, before, id, g));

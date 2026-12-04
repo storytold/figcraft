@@ -35,7 +35,7 @@ use props::{
 pub use select::opacity_from_digits;
 use select::{
     hide_others, layers_at, nudge, nudge_size, opacity_keys, select_all, select_area, select_children, select_inverse, select_matching,
-    select_parent, select_same, select_sibling, toggle,
+    select_parent, select_same, select_sibling, toggle, unlock_all,
 };
 
 /// The layer types `node.find` takes, as `NodeKind::type_name` spells them.
@@ -323,6 +323,13 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         spec!("object.toggleVisible", "Show/Hide selection", "{ids?, visible?}", true, |s, p| toggle(s, p, "visible")),
         spec!("object.toggleLock", "Lock/Unlock selection", "{ids?, locked?}", true, |s, p| toggle(s, p, "locked")),
+        spec!(
+            "object.unlockAll",
+            "Unlock all layers",
+            "{} → {unlocked: [ids]} (every locked layer on the current page, nested ones too; refused (Disabled) when none is locked)",
+            true,
+            unlock_all
+        ),
         spec!("object.hideOthers", "Hide other layers", "{}", true, hide_others),
         spec!(
             "object.opacityKeys",

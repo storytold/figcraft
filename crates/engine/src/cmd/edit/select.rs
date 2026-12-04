@@ -1,5 +1,6 @@
 use super::{
-    Affine, BTreeMap, BTreeSet, Node, NodeId, Result, Session, Value, bad, boolean, json, num, num_or, ok, req_num, req_string, req_targets, roots,
+    Affine, BTreeMap, BTreeSet, EngineError, Node, NodeId, Result, Session, Value, bad, boolean, json, num, num_or, ok, req_num, req_string,
+    req_targets, roots,
 };
 
 pub(super) fn layers_at(s: &mut Session, p: &Value) -> Result<Value> {
@@ -279,6 +280,20 @@ pub(super) fn toggle(s: &mut Session, p: &Value, what: &str) -> Result<Value> {
         s.set_selection(vec![]);
     }
     Ok(json!({what: value}))
+}
+
+/// `object.unlockAll`: unlock every locked layer on the current page, nested ones too.
+pub(super) fn unlock_all(s: &mut Session, _p: &Value) -> Result<Value> {
+    let page = s.page()?;
+    let doc = s.doc_mut()?;
+    let locked: Vec<NodeId> = doc.subtree(page).into_iter().filter(|i| doc.node(*i).is_some_and(|n| n.locked)).collect();
+    if locked.is_empty() {
+        return Err(EngineError::Disabled("object.unlockAll".into(), "no layer on this page is locked".into()));
+    }
+    for i in &locked {
+        doc.get_mut(*i)?.locked = false;
+    }
+    Ok(json!({"unlocked": locked}))
 }
 
 pub(super) fn hide_others(s: &mut Session, _p: &Value) -> Result<Value> {
