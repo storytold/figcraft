@@ -389,12 +389,56 @@ pub(super) fn sync_instance_from(doc: &mut Document, inst: NodeId, before: Optio
     // Layers the rebuild leaves as they were keep their shared snapshot (and aren't edits).
     let old: Vec<(std::sync::Arc<Node>, bool)> =
         doc.subtree(inst).into_iter().filter_map(|i| doc.node_arc(i).map(|a| (a.clone(), doc.dirty().contains(&i)))).collect();
+    // A scaled instance switched to another main (a variant, a swap) carries its scale in its
+    // layers as overrides, which the other main's layers don't have: rebuilt as it is, they would
+    // show at the main's scale in the scaled box. It is rebuilt at its main's scale, slot content
+    // included, then scaled again about its top-left corner, as the Scale tool scales it.
+    let main = |d: &Document| match d.node(inst).map(|n| &n.kind) {
+        Some(NodeKind::Instance { component, .. }) => Some(*component),
+        _ => None,
+    };
+    let previous = before.and_then(main).filter(|m| Some(*m) != main(doc));
+    let stored = doc.node(inst).map_or(1.0, |n| n.scale_factor);
+    let factor = previous.map_or(1.0, |m| drawn_scale(doc, inst, m));
+    let rescale = (factor - 1.0).abs() > 1e-9;
+    if rescale {
+        let _ = crate::cmd::arrange::scale_node(doc, inst, 1.0 / factor);
+    }
     let kept = slot_content(doc, inst);
     sync_instance_depth(doc, inst, 0, BTreeMap::new(), before);
     restore_slot_content(doc, kept);
+    if rescale {
+        let _ = crate::cmd::arrange::scale_node(doc, inst, factor);
+        if let Some(n) = doc.node_mut(inst) {
+            n.scale_factor = stored;
+        }
+    }
     for (a, was_dirty) in old {
         doc.keep_if_unchanged(a, was_dirty);
     }
+}
+
+/// The scale instance `inst` shows main `main` at: its scale factor, or, for a scaled instance
+/// whose factor stayed 1 (scaled in a file from Figma, or before instances kept one), the one
+/// factor its box and every layer of it share against the main's layers.
+fn drawn_scale(doc: &Document, inst: NodeId, main: NodeId) -> f64 {
+    let Some(n) = doc.node(inst) else { return 1.0 };
+    if (n.scale_factor - 1.0).abs() > 1e-9 {
+        return n.scale_factor;
+    }
+    let Some(m) = doc.node(main) else { return 1.0 };
+    if m.width <= 1e-9 || m.height <= 1e-9 {
+        return 1.0;
+    }
+    let k = n.width / m.width;
+    let same = |a: f64, b: f64| (a - b).abs() <= 1e-3 * b.abs().max(1.0);
+    if (k - 1.0).abs() <= 1e-6 || !same(n.height, k * m.height) {
+        return 1.0;
+    }
+    let layers: Vec<(&Node, &Node)> =
+        doc.subtree(inst).into_iter().skip(1).filter_map(|i| doc.node(i)).filter_map(|l| Some((l, doc.node(l.source?)?))).collect();
+    let scaled = !layers.is_empty() && layers.iter().all(|(l, s)| same(l.width, k * s.width) && same(l.height, k * s.height));
+    if scaled { k } else { 1.0 }
 }
 
 /// The slots in instance `inst` (nested instances included) holding the instance's own content:

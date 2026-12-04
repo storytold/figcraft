@@ -793,6 +793,8 @@ mod variant_binding_import_tests;
 #[cfg(test)]
 mod variant_mode_switch_tests;
 #[cfg(test)]
+mod variant_scale_tests;
+#[cfg(test)]
 mod variant_shared_props_tests;
 #[cfg(test)]
 mod variants_discovery_tests;
