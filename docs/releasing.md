@@ -90,7 +90,7 @@ faces that are. The release workflow leaves it unset.
 | Windows 10+ x64 / x86 / arm64 | `figcraft-<v>-windows-<arch>.msi`, `figcraft-<v>-windows-<arch>-portable.zip` | `windows-latest` (arm64 cross-compiled) |
 | Linux x86_64 / aarch64 | `figcraft-<v>-linux-<arch>.{AppImage,AppImage.zsync,deb,rpm,tar.gz,flatpak}` | `ubuntu-22.04` / `ubuntu-22.04-arm` (Flatpak: 24.04) |
 | Linux riscv64 | `figcraft-<v>-linux-riscv64.tar.gz` (CLI smoke-tested under QEMU; needs glibc ≥ 2.39) | cross-compiled on `ubuntu-24.04` against ports.ubuntu.com riscv64 libraries |
-| FreeBSD 14 x86_64 | `figcraft-<v>-freebsd-x86_64.tar.gz` | FreeBSD 14.3 VM on `ubuntu-latest` |
+| FreeBSD 15.1+ x86_64 | `figcraft-<v>-freebsd-x86_64.tar.gz` | FreeBSD 15.1 VM on `ubuntu-latest` |
 | Web | `figcraft-web-<v>.zip` (static site; [`packaging/web/README.md`](../packaging/web/README.md)) | `ubuntu-latest` |
 | Server, Linux x86_64 / aarch64 | `figcraft-server-<v>-linux-<arch>.tar.gz` (the collaboration server; [`server.md`](server.md)) | `ubuntu-22.04` / `ubuntu-22.04-arm` |
 
@@ -202,8 +202,8 @@ The `linux-riscv64` job cross-compiles with `CROSS_ARCH`/`CROSS_TARGET`/`CROSS_C
 
 ### FreeBSD
 
-The `freebsd` job runs `packaging/freebsd/package.sh` in a FreeBSD 14.3 VM
-(`vmactions/freebsd-vm`, pinned by commit) and writes a `/usr/local`-style tarball.
+The `freebsd` job runs `packaging/freebsd/package.sh` in a FreeBSD 15.1 VM
+(`step-security/freebsd-vm`, pinned by commit) and writes a `/usr/local`-style tarball.
 `packaging/freebsd/package.sh --dry-run` checks the layout on any OS with stub binaries
 (packaging-lint runs it). `.github/workflows/freebsd.yml` builds, tests and packages nightly.
 
