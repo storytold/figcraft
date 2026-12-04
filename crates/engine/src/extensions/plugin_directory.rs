@@ -349,6 +349,11 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
     if manifest.permissions.access == figcraft_plugin::manifest::Access::Write && !entry.access.trim().eq_ignore_ascii_case("write") {
         return Err(fail("its manifest asks to write the document, but the directory showed it as read-only"));
     }
+    // The confirmation shows the save-file ask for an API 4 entry (`saveFile` needs API 4, and an
+    // entry has no field for it): a manifest that asks for it behind an older entry wasn't shown.
+    if manifest.permissions.save_file && entry.api < 4 {
+        return Err(fail("its manifest asks to save files, but the directory showed it as an older plugin API"));
+    }
     if !entry.commands.is_empty()
         && (manifest.permissions.commands.is_empty() || manifest.permissions.commands.iter().any(|c| !entry.commands.contains(c)))
     {

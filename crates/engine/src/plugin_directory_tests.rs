@@ -302,6 +302,19 @@ fn a_bundle_asking_for_more_than_the_directory_showed_is_not_installed() {
     s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
     let err = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true})).unwrap_err().to_string();
     assert!(err.contains("commands"), "{err}");
+    // Shown as an API 3 plugin (no save-file ask), but the manifest asks to save files.
+    let text =
+        json!({"id": ID, "name": "Tiny", "version": "1.0.2", "author": "Ada", "main": "tiny.wasm", "api": 4, "permissions": {"saveFile": true}})
+            .to_string();
+    let b = Bundle { manifest: text, wasm: wasm(), assets: vec![] }.encode();
+    let mut e = entry(ID, "1.0.2", &b);
+    e.api = 3;
+    d.lock().unwrap().plugins.clear();
+    d.lock().unwrap().plugins.push((e, b));
+    s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
+    let err = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true})).unwrap_err().to_string();
+    assert!(err.contains("save files"), "{err}");
+    assert!(s.prefs.plugins.is_empty(), "nothing was installed");
 }
 
 /// No directory lists placeholder copies of the example plugins: with no server given or
