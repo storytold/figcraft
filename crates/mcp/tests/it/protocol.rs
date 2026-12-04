@@ -51,6 +51,8 @@ fn tools_list_is_complete_and_schemas_are_objects() {
     let tools = r["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(names, TOOL_NAMES);
+    let export = tools.iter().find(|t| t["name"] == "export").unwrap();
+    assert_eq!(export["annotations"]["readOnlyHint"], false);
     for t in tools {
         assert_eq!(t["inputSchema"]["type"], "object", "{}", t["name"]);
         assert!(t["description"].as_str().unwrap().len() > 40, "{} needs a real description", t["name"]);

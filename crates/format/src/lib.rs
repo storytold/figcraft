@@ -1,7 +1,9 @@
 //! The native `.figcraft` format.
 //!
 //! A zip archive holding `document.json` (the [`Document`] as JSON, with a `format`/`version`
-//! header; layer fields at their default values are left out and read back as those defaults),
+//! header; layer fields at their default values are left out and read back as those defaults,
+//! mirrored instance layers are written as deltas against their `source`, and repeated vector
+//! networks are hoisted into a top-level `vectors` table),
 //! `images/<sha256>` for every image the document (or a saved version) uses, an optional
 //! `thumbnail.png` and an optional version history: `versions/index.json` (`{"versions": [{id,
 //! name, description, time, images}]}`, oldest first) plus one `versions/<id>.json` snapshot per
@@ -23,6 +25,7 @@ pub mod fig;
 pub mod image_store;
 pub mod jpeg;
 pub mod library;
+mod movie;
 #[cfg_attr(target_arch = "wasm32", path = "penpot_web.rs")]
 pub mod penpot;
 pub mod raw;
@@ -34,6 +37,7 @@ mod sketch_api;
 mod streaming_save;
 pub mod thumbnail;
 mod version_store;
+#[cfg_attr(target_arch = "wasm32", path = "video_web.rs")]
 pub mod video;
 pub mod xd;
 
@@ -44,6 +48,7 @@ pub use library::{is_valid_library_id, read_library, read_library_within};
 #[cfg(not(target_arch = "wasm32"))]
 pub use streaming_save::{collect_live_images, save_file_with_history};
 
+mod compact;
 mod density;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -186,24 +191,26 @@ pub fn image_hash(bytes: &[u8]) -> String {
 }
 
 /// Whether decoding image `bytes` keeps their pixels as stored. FigCraft draws a JPEG, PNG or
-/// TIFF as stored, whatever its EXIF orientation says; a HEIF photo's rotation, mirror and crop
-/// are part of the picture (the container's `irot`, `imir` and `clap`, which its EXIF only
-/// mirrors), so a HEIF decodes as a viewer shows it. Every decode of a document's images and
+/// TIFF as stored, whatever its EXIF orientation says; a HEIF or AVIF image's rotation, mirror and
+/// crop are part of the picture (the container's `irot`, `imir` and `clap`, which its EXIF only
+/// mirrors), so it decodes as a viewer shows it. Every decode of a document's images and
 /// [`add_image`]'s size go by this, so the size a layer gets and the pixels drawn in it agree.
 pub fn keeps_stored_orientation(bytes: &[u8]) -> bool {
-    craft_image_codecs::detect(bytes) != Some(craft_image_codecs::Format::Heif)
+    !matches!(craft_image_codecs::detect(bytes), Some(craft_image_codecs::Format::Heif | craft_image_codecs::Format::Avif))
 }
 
 /// Pixel dimensions of encoded image `bytes` as they decode: as stored (without the EXIF
-/// orientation swap), a HEIF as shown ([`keeps_stored_orientation`]), a video its picture.
+/// orientation swap), a HEIF or AVIF as shown ([`keeps_stored_orientation`]), a video its picture.
 fn stored_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
     if let Some(size) = video::size(bytes) {
         return Ok(size);
     }
-    // The browser build has no HEIF reader: `add_image` refuses a HEIF there first (`desktop_image_format`).
+    // The browser build has no HEIF or AVIF reader: `add_image` refuses them there first (`desktop_image_format`).
     #[cfg(not(target_arch = "wasm32"))]
-    if !keeps_stored_orientation(bytes) {
-        return craft_heif::probe(bytes).map(|info| (info.width, info.height)).map_err(|e| e.to_string());
+    match craft_image_codecs::detect(bytes) {
+        Some(craft_image_codecs::Format::Heif) => return craft_heif::probe(bytes).map(|info| (info.width, info.height)).map_err(|e| e.to_string()),
+        Some(craft_image_codecs::Format::Avif) => return craft_image_codecs::probe_size(bytes).map_err(|e| e.to_string()),
+        _ => {}
     }
     match craft_image_codecs::probe_stored_size(bytes, &craft_image_codecs::Limits::default()) {
         Ok(dims) => Ok(dims),
@@ -218,6 +225,10 @@ pub fn add_image(doc: &mut Document, bytes: Vec<u8>) -> Result<(String, u32, u32
     let bytes = developed_if_raw(bytes)?;
     if let Some(format) = desktop_image_format(&bytes) {
         return Err(FormatError::Corrupt(format!("{} images require the desktop app; convert to PNG, JPEG or WebP for the browser", format.name())));
+    }
+    #[cfg(target_arch = "wasm32")]
+    if video::looks_like_movie(&bytes) {
+        return Err(FormatError::Corrupt(video::UNAVAILABLE.to_string()));
     }
     let (w, h) = stored_dimensions(&bytes).map_err(|e| FormatError::Corrupt(format!("unsupported image: {e}")))?;
     let hash = image_hash(&bytes);
@@ -248,6 +259,7 @@ fn desktop_image_format(bytes: &[u8]) -> Option<craft_image_codecs::Format> {
                 | Format::Tiff
                 | Format::Xpm
                 | Format::Heif
+                | Format::Avif
         )
     })
 }
@@ -479,8 +491,9 @@ impl<S: serde::ser::SerializeStructVariant> serde::ser::SerializeStructVariant f
 /// NaN and infinite numbers are written as `0`.
 pub fn to_json(doc: &Document) -> Result<Value, FormatError> {
     {
+        let compact = compact::CompactDocument::new(doc);
         let mut bytes = Vec::new();
-        craft_figcraft_format::write_document_json(&FiniteValue(doc), &native_image_index(doc), &mut bytes).map_err(io_err)?;
+        craft_figcraft_format::write_document_json(&FiniteValue(&compact), &native_image_index(doc), &mut bytes).map_err(io_err)?;
         serde_json::from_slice(&bytes).map_err(io_err)
     }
 }
@@ -488,7 +501,8 @@ pub fn to_json(doc: &Document) -> Result<Value, FormatError> {
 /// Write the document (without images) as `document.json` content to `w`.
 /// NaN and infinite numbers are written as `0`.
 pub fn write_json(doc: &Document, w: impl Write) -> Result<(), FormatError> {
-    craft_figcraft_format::write_document_json(&FiniteValue(doc), &native_image_index(doc), w).map_err(io_err)
+    let compact = compact::CompactDocument::new(doc);
+    craft_figcraft_format::write_document_json(&FiniteValue(&compact), &native_image_index(doc), w).map_err(io_err)
 }
 
 /// Parse `document.json` content.
@@ -500,10 +514,7 @@ pub fn from_json(text: &str) -> Result<(Document, Vec<String>), FormatError> {
 /// (a newer file is refused before its document is read), then the document is deserialized
 /// straight from the text.
 fn parse_json(text: &str) -> Result<(Document, Vec<String>, ImageIndex), FormatError> {
-    let (mut doc, header) = craft_figcraft_format::read_document_json::<Document>(text).map_err(|e| match e {
-        craft_figcraft_format::ReadDocumentError::Json(error) => FormatError::Corrupt(error.to_string()),
-        craft_figcraft_format::ReadDocumentError::NewerVersion(error) => FormatError::Newer(error.0),
-    })?;
+    let (mut doc, header) = compact::parse_compact_document(text)?;
     let images = header.images.map(|hashes| hashes.into_iter().collect());
     let issues = doc.validate();
     if !issues.is_empty() {
@@ -1256,6 +1267,8 @@ pub fn load_file(path: &std::path::Path) -> Result<(Document, Vec<String>), Form
 #[cfg(test)]
 mod branch_tests;
 #[cfg(test)]
+mod compact_tests;
+#[cfg(test)]
 mod dtcg_tests;
 #[cfg(test)]
 mod guides_tests;
@@ -1283,6 +1296,9 @@ mod unpacked_total_tests;
 mod version_tests;
 #[cfg(test)]
 mod video_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "video_web.rs"]
+mod video_web_stub;
 
 #[cfg(test)]
 mod tests {

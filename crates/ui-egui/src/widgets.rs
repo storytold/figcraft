@@ -989,6 +989,30 @@ fn select_all_id(te_id: Id) -> Id {
     te_id.with("select_all_on_focus")
 }
 
+/// A table column header in `cell` that sorts by its column: `label` `pad` from the left, bold with
+/// an arrow (up ascending, down descending) while the table is sorted by it (`sorted` =
+/// Some(descending)). Sort when the response is clicked.
+pub fn sort_header(ui: &mut Ui, cell: Rect, id: Id, label: &str, pad: f32, sorted: Option<bool>) -> Response {
+    let t = Tokens::get(ui.ctx());
+    let resp = ui.interact(cell, id, Sense::click());
+    a11y::column_header(&resp, label, sorted);
+    if resp.hovered() {
+        ui.painter().rect_filled(cell, CornerRadius::same(4), t.hover);
+    }
+    let (font, color) = if sorted.is_some() { (semibold(11.0), t.text) } else { (regular(11.0), t.text_secondary) };
+    let text = Rect::from_min_max(pos2(cell.min.x + pad, cell.min.y), pos2(cell.max.x - if sorted.is_some() { 18.0 } else { 4.0 }, cell.max.y));
+    let shown = elide_font(ui, label, text.width(), font.clone());
+    let end = ui.painter().text(text.left_center(), Align2::LEFT_CENTER, &shown, font, color).max.x;
+    if let Some(descending) = sorted {
+        let icon = if descending { Icon::Chevron } else { Icon::ChevronUp };
+        icons::paint(ui.painter(), Rect::from_center_size(pos2(end + 10.0, cell.center().y), vec2(10.0, 10.0)), icon, t.icon_secondary);
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(cell, CornerRadius::same(4), Stroke::new(2.0, t.focus), StrokeKind::Outside);
+    }
+    if shown != label { resp.on_hover_text(label) } else { resp }
+}
+
 /// What a dropdown shows before its label.
 #[derive(Clone, Copy)]
 pub enum DropLead {

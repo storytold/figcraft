@@ -40,6 +40,13 @@ pub fn specs() -> Vec<CommandSpec> {
             true,
             sort_variables
         ),
+        spec!(
+            "variable.sortCollections",
+            "Sort collections",
+            "{descending? (Z to A)}  this file's collections by name, numbers by value; their variables keep their order",
+            true,
+            sort_collections
+        ),
         spec!("variable.renameMode", "Rename mode", "{collection, mode, name}", true, rename_mode),
         spec!("variable.removeMode", "Delete mode", "{collection, mode} (a collection keeps at least one mode)", true, remove_mode),
         spec!("variable.moveMode", "Move mode", "{collection, mode, to (index; 0 = the default mode, layers on Auto follow it)}", true, move_mode),
@@ -297,9 +304,26 @@ fn sort_variables(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
+fn sort_collections(s: &mut Session, p: &Value) -> Result<Value> {
+    let descending = boolean(p, "descending").unwrap_or(false);
+    let doc = s.doc_mut()?;
+    // This file's own collections only: copies of library collections keep their places.
+    let slots: Vec<usize> =
+        (0..doc.variables.collections.len()).filter(|&i| !crate::library::is_remote_collection(doc, &doc.variables.collections[i].id)).collect();
+    let mut own: Vec<Collection> = slots.iter().map(|&i| doc.variables.collections[i].clone()).collect();
+    own.sort_by(|a, b| {
+        let o = natural_cmp(&a.name, &b.name);
+        if descending { o.reverse() } else { o }
+    });
+    for (i, c) in slots.into_iter().zip(own) {
+        doc.variables.collections[i] = c;
+    }
+    ok()
+}
+
 /// Compare names with each run of digits as a number ("50" < "100" < "950") and letters ignoring
 /// case; names equal that way compare as plain text.
-fn natural_cmp(a: &str, b: &str) -> Ordering {
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     fn digits(it: &mut std::iter::Peekable<std::str::Chars>) -> String {
         std::iter::from_fn(|| it.next_if(char::is_ascii_digit)).collect()
     }

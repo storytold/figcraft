@@ -22,6 +22,8 @@ pub mod events;
 mod extensions;
 pub mod fonts;
 pub mod guard;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod icons;
 pub mod keymap;
 pub mod measure;
 pub mod proto_run;
@@ -123,7 +125,10 @@ pub use derived::{changed_nodes, normalize};
 pub use doc_state::{DocState, History, HistoryEntry, Interaction, PREVIEW_READ_ONLY, Preedit, TextEdit, VersionPreview};
 pub use error::{EngineError, Result, bad};
 pub use file_views::{FileView, MAX_FILE_VIEWS, PageView};
-pub use prefs::{Clipboard, DefaultProps, MAX_RECENT_ACTIONS, Prefs, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_SIZES, UiRequest, clamp_ui_scale};
+pub use prefs::{
+    AgentSettings, Clipboard, DefaultProps, MAX_RECENT_ACTIONS, Prefs, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_SIZES, UiRequest, WhenAppClosed,
+    clamp_ui_scale,
+};
 pub use session::Forward;
 pub use view_state::ViewState;
 
@@ -220,6 +225,8 @@ mod asset_handoff_tests;
 mod auto_layout_move_tests;
 #[cfg(test)]
 mod autosave_tests;
+#[cfg(test)]
+mod avif_import_tests;
 #[cfg(test)]
 mod batch_continue_events_tests;
 #[cfg(test)]
@@ -405,6 +412,8 @@ mod fig_import_tests;
 #[cfg(test)]
 mod fig_optical_size_tests;
 #[cfg(test)]
+mod fig_saved_size_tests;
+#[cfg(test)]
 mod fill_none_tests;
 #[cfg(test)]
 mod finite_geometry_tests;
@@ -442,6 +451,8 @@ mod huge_stroke_tests;
 mod id_params_behaviour_tests;
 #[cfg(test)]
 mod image_crop_tests;
+#[cfg(test)]
+mod image_data_tests;
 #[cfg(test)]
 mod image_hit_tests;
 #[cfg(test)]
@@ -509,6 +520,8 @@ mod live_access_tests;
 #[cfg(test)]
 mod live_docs_tests;
 #[cfg(test)]
+mod live_library_tests;
+#[cfg(test)]
 mod live_peer_cap_tests;
 #[cfg(test)]
 mod live_share_tests;
@@ -516,6 +529,8 @@ mod live_share_tests;
 mod live_signal_tests;
 #[cfg(test)]
 mod live_tests;
+#[cfg(test)]
+mod live_upload_tests;
 #[cfg(test)]
 mod lock_behaviour_tests;
 #[cfg(test)]
@@ -576,6 +591,8 @@ mod panels_behaviour_tests;
 mod paste_missing_image_tests;
 #[cfg(test)]
 mod paste_over_tests;
+#[cfg(test)]
+mod paste_place_tests;
 #[cfg(test)]
 mod paste_sibling_tests;
 #[cfg(test)]
@@ -727,6 +744,8 @@ mod tests;
 #[cfg(test)]
 mod text_behaviour_tests;
 #[cfg(test)]
+mod text_calculate_tests;
+#[cfg(test)]
 mod text_fill_tests;
 #[cfg(test)]
 mod text_link_tests;
@@ -819,6 +838,8 @@ mod xd_import_tests;
 
 #[cfg(test)]
 mod export_bounds_tests;
+#[cfg(test)]
+mod flatten_stroke_tests;
 #[cfg(test)]
 mod page_view_tests;
 #[cfg(test)]

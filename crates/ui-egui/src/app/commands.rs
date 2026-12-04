@@ -28,6 +28,7 @@ impl FigApp {
         self.observe_presentation();
         if let Ok(v) = &r {
             self.note_toggle(id, v);
+            self.note_skipped(id, v);
         }
         r
     }
@@ -44,6 +45,15 @@ impl FigApp {
             _ => return,
         };
         self.toast(msg);
+    }
+
+    /// Replace math with result says how many of the selected text layers weren't math and stayed
+    /// as they were.
+    fn note_skipped(&mut self, id: &str, result: &Value) {
+        let n = result.get("skipped").and_then(Value::as_array).map_or(0, Vec::len);
+        if id == "text.calculate" && n > 0 {
+            self.toast(crate::i18n::trn("{n} text layers aren't math and stayed as they were", n, &[]));
+        }
     }
 
     /// A programmatic command that changed the engine clipboard never wrote the system clipboard:
@@ -343,6 +353,11 @@ impl FigApp {
     /// recovery deadlines. It never reads UI input, so it must not scan events, run shortcuts or
     /// lay out anything.
     pub fn background_tick(&mut self, ctx: &egui::Context) {
+        // The agents link follows the launcher's switch and the agent settings without a restart.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(agents) = self.agents.as_mut() {
+            agents.sync(&self.session.prefs.agents, &craft_ui::runtime::windows::WindowHost::of(ctx));
+        }
         crate::control::background(self, ctx);
         // What happened in a live session (the network woke us for it).
         if self.session.live_poll() {

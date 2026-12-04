@@ -1,7 +1,7 @@
 use super::handles::{handle_at, label_at, locked_in, on_corner_square, resize_cursor, selected_end_at};
 use super::{
-    Cursor, Document, Gesture, NodeId, NodeKind, Overlay, PenCursor, Point, PointerEvent, PointerKind, Rect, Result, Session, ToolId, at_45_degrees,
-    frame_at, json, select_target,
+    Cursor, Document, Gesture, NodeId, NodeKind, Overlay, PEN_STEP, PenCursor, Point, PointerEvent, PointerKind, Rect, Result, Session, ToolId,
+    at_angle_step, frame_at, json, select_target,
 };
 
 impl Session {
@@ -287,6 +287,9 @@ impl Session {
             None
         };
         self.tool.overlay.shape_hover = shape_hover;
+        if shape_hover == Some(crate::shape_handles::ShapeHandle::FontSize) {
+            cursor = Cursor::Resize(90.0);
+        }
         if matches!(tool, ToolId::Move | ToolId::Scale) && on_edited {
             cursor = Cursor::Text;
         } else if matches!(tool, ToolId::Move | ToolId::Scale) && arc_hover.is_none() && shape_hover.is_none() {
@@ -340,7 +343,7 @@ impl Session {
             self.tool.overlay.cursor = Cursor::Pen(self.pen_cursor(&doc, &sel, to, ev.zoom));
             if let Some((last, _, out)) = self.tool.pen.as_ref().and_then(|pen| pen.points.last()) {
                 // With Shift the band ends where a click puts the point (#970).
-                let to = if ev.shift { at_45_degrees(*last, to) } else { to };
+                let to = if ev.shift { at_angle_step(*last, to, PEN_STEP) } else { to };
                 self.tool.overlay.rubber = Some([last.x, last.y, to.x, to.y]);
                 self.tool.overlay.rubber_handle = (out.hypot() > 0.0).then_some([last.x + out.x, last.y + out.y]);
             }

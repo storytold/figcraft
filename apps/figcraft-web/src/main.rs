@@ -2,7 +2,9 @@
 //!
 //! Runs the same [`figcraft_ui_egui::FigApp`] as the desktop app through eframe's web runner
 //! (wgpu: WebGPU where available, WebGL2 otherwise). Build with `trunk build --release` from this
-//! directory; the site lands in `dist/web` (see `packaging/web/README.md`).
+//! directory to test locally; the site lands in `dist/web`. A site to deploy is built with
+//! `packaging/web/package.sh`, which adds the flags that keep the wasm under the hosts' 25 MiB
+//! file cap (see `packaging/web/README.md`).
 //!
 //! Differences from the desktop app:
 //! - no TCP control server (browsers can't listen on sockets);
@@ -30,6 +32,10 @@
 //! (inside an `<iframe>`) talks to a same-origin parent page instead: it sends the document to open
 //! and stores what FigCraft saves. `&author=` names the user for comments and board notes in either
 //! host mode, and `&save=managed` makes document saves wait for the host's `saved`.
+//!
+//! Workspace mode: a page that names its server and says `<meta name="figcraft-workspace"
+//! content="on">` starts on Home ▸ Online and publishes every file it makes or opens to that server
+//! once (`workspace`), so with the server's `team_publish` the team's files are all on the list.
 //!
 //! URL fragment: `#join=<invite link or join code>` joins that live session once the page has
 //! loaded, so a bookmark opens a shared file. `join` takes the rest of the fragment: put it last.
@@ -72,6 +78,8 @@ mod recovery_tests;
 mod saved_files;
 #[cfg(target_arch = "wasm32")]
 mod web;
+#[cfg(any(target_arch = "wasm32", test))]
+mod workspace;
 
 #[cfg(target_arch = "wasm32")]
 fn main() {

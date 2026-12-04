@@ -165,7 +165,9 @@ impl FigApp {
     }
 
     pub fn toast(&mut self, msg: impl Into<String>) {
-        self.ui.toast = Some((msg.into(), ToastClock::Raised));
+        let msg = msg.into();
+        self.ui.notices.push(&msg, figcraft_engine::cmd::comment::now_secs());
+        self.ui.toast = Some((msg, ToastClock::Raised));
     }
 
     /// Say that `n` documents left unsaved by a crash were opened again from recovery copies.

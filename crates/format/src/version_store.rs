@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufWriter, Cursor, Read, Seek, Write};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use figcraft_doc::{Document, ImageData, PublishedLibrary};
 use zip::write::SimpleFileOptions;
@@ -31,6 +31,7 @@ const SINGLE_ENTRY_NAME: &str = "v.json";
 pub(crate) struct StoredVersion {
     archive: Arc<Vec<u8>>,
     pub(crate) images: BTreeMap<String, ImageData>,
+    compact_cached: Arc<OnceLock<bool>>,
 }
 
 impl StoredVersion {
@@ -44,7 +45,7 @@ impl StoredVersion {
             writer.raw_copy_file_rename(entry, SINGLE_ENTRY_NAME).ok()?;
             writer.finish().ok()?;
         }
-        Some(Self { archive: Arc::new(cursor.into_inner()), images })
+        Some(Self { archive: Arc::new(cursor.into_inner()), images, compact_cached: Arc::new(OnceLock::new()) })
     }
 
     /// Compress raw JSON bytes once into a single-entry archive (used when the source archive does
@@ -58,7 +59,14 @@ impl StoredVersion {
             writer.write_all(json).map_err(io_err)?;
             writer.finish().map_err(io_err)?;
         }
-        Ok(Self { archive: Arc::new(cursor.into_inner()), images })
+        let compact_cached = Arc::new(OnceLock::new());
+        let _ = compact_cached.set(crate::compact::json_uses_compact(json));
+        Ok(Self { archive: Arc::new(cursor.into_inner()), images, compact_cached })
+    }
+
+    /// Whether the stored snapshot uses compact-only mirror or vector-table entries.
+    pub(crate) fn uses_compact(&self) -> bool {
+        *self.compact_cached.get_or_init(|| self.decompress().ok().is_some_and(|raw| crate::compact::json_uses_compact(&raw)))
     }
 
     /// Bytes this snapshot holds in RAM: its compressed single-entry archive.
@@ -141,16 +149,35 @@ impl<W: Write> Write for MergeObject<W> {
     }
 }
 
-pub(crate) fn write_json_entry<W: Write + Seek>(writer: &mut ZipWriter<W>, name: &str, doc: &Document) -> Result<(), FormatError> {
+fn write_serialized_json_entry<W: Write + Seek, T: serde::Serialize>(
+    writer: &mut ZipWriter<W>,
+    name: &str,
+    doc: &Document,
+    payload: &T,
+) -> Result<(), FormatError> {
     writer.start_file(name, deflate_options(true)).map_err(io_err)?;
     let mut buf = BufWriter::with_capacity(256 * 1024, writer);
     let images = native_image_index(doc);
     write!(buf, r#"{{"format":"{}","version":{},"imageIndex":"#, crate::FORMAT, crate::VERSION).map_err(io_err)?;
     serde_json::to_writer(&mut buf, &images).map_err(io_err)?;
     let mut body = MergeObject::new(&mut buf);
-    serde_json::to_writer(&mut body, &FiniteValue(doc)).map_err(io_err)?;
+    serde_json::to_writer(&mut body, &FiniteValue(payload)).map_err(io_err)?;
     buf.flush().map_err(io_err)?;
     Ok(())
+}
+
+pub(crate) fn write_json_entry<W: Write + Seek>(
+    writer: &mut ZipWriter<W>,
+    name: &str,
+    doc: &Document,
+    allow_compact: bool,
+) -> Result<(), FormatError> {
+    if allow_compact {
+        let compact = crate::compact::CompactDocument::new(doc);
+        write_serialized_json_entry(writer, name, doc, &compact)
+    } else {
+        write_serialized_json_entry(writer, name, doc, doc)
+    }
 }
 
 pub(crate) fn write_deflated_bytes<W: Write + Seek>(writer: &mut ZipWriter<W>, name: &str, bytes: &[u8]) -> Result<(), FormatError> {
@@ -173,7 +200,12 @@ pub(crate) fn write_image_stream<W: Write + Seek>(writer: &mut ZipWriter<W>, nam
     }
 }
 
-pub(crate) fn write_versions<W: Write + Seek>(writer: &mut ZipWriter<W>, dir: &str, versions: &[Version]) -> Result<(), FormatError> {
+pub(crate) fn write_versions<W: Write + Seek>(
+    writer: &mut ZipWriter<W>,
+    dir: &str,
+    versions: &[Version],
+    allow_compact: bool,
+) -> Result<(), FormatError> {
     if versions.is_empty() {
         return Ok(());
     }
@@ -185,8 +217,21 @@ pub(crate) fn write_versions<W: Write + Seek>(writer: &mut ZipWriter<W>, dir: &s
         }
         let name = format!("{dir}/{}.json", v.id);
         match &v.snapshot {
-            Snapshot::Doc(d) => write_json_entry(writer, &name, d)?,
-            Snapshot::Stored(stored) => stored.write_raw_into(writer, &name)?,
+            Snapshot::Doc(d) => write_json_entry(writer, &name, d, allow_compact)?,
+            Snapshot::Stored(stored) => {
+                if !allow_compact
+                    && stored.uses_compact()
+                    && let Ok(raw) = stored.decompress()
+                    && let Ok(text) = std::str::from_utf8(&raw)
+                    && let Ok((mut d, _)) = crate::from_json(text)
+                {
+                    d.images = stored.images.clone();
+                    crate::restore_image_dimensions(text, &mut d.images)?;
+                    write_json_entry(writer, &name, &d, false)?;
+                } else {
+                    stored.write_raw_into(writer, &name)?;
+                }
+            }
         }
         index.push(NativeVersionEntry {
             id: v.id.clone(),
@@ -211,7 +256,9 @@ pub(crate) fn write_archive<W: Write + Seek>(
     versions: &[Version],
     branches: &[Branch],
 ) -> Result<(), FormatError> {
-    write_json_entry(z, "document.json", doc)?;
+    let compact = crate::compact::CompactDocument::new(doc);
+    let allow_compact = compact.is_compact();
+    write_serialized_json_entry(z, "document.json", doc, &compact)?;
     let mut written = BTreeSet::new();
     let branch_images = branches.iter().flat_map(|b| [&b.base.images, &b.head.images].into_iter().chain(b.versions.iter().map(Version::images)));
     for (hash, img) in std::iter::once(&doc.images).chain(versions.iter().map(Version::images)).chain(branch_images).flatten() {
@@ -222,7 +269,7 @@ pub(crate) fn write_archive<W: Write + Seek>(
     if let Some(t) = thumbnail_png {
         write_stored_bytes(z, "thumbnail.png", t)?;
     }
-    write_versions(z, "versions", versions)?;
+    write_versions(z, "versions", versions, allow_compact)?;
     if !branches.is_empty() {
         let mut ids = BTreeSet::new();
         let mut index = Vec::with_capacity(branches.len());
@@ -230,9 +277,9 @@ pub(crate) fn write_archive<W: Write + Seek>(
             if !is_valid_version_id(&b.id) || !ids.insert(b.id.as_str()) {
                 return Err(FormatError::Io(format!("invalid or duplicate branch id `{}`", b.id)));
             }
-            write_json_entry(z, &format!("branches/{}/base.json", b.id), &b.base)?;
-            write_json_entry(z, &format!("branches/{}/head.json", b.id), &b.head)?;
-            write_versions(z, &format!("branches/{}/versions", b.id), &b.versions)?;
+            write_json_entry(z, &format!("branches/{}/base.json", b.id), &b.base, allow_compact)?;
+            write_json_entry(z, &format!("branches/{}/head.json", b.id), &b.head, allow_compact)?;
+            write_versions(z, &format!("branches/{}/versions", b.id), &b.versions, allow_compact)?;
             let images = |d: &Document| d.images.keys().cloned().collect::<Vec<String>>();
             index.push(NativeBranchEntry {
                 id: b.id.clone(),
@@ -264,7 +311,7 @@ pub(crate) fn write_library<W: Write + Seek>(
 ) -> Result<(), FormatError> {
     let manifest_bytes = craft_figcraft_format::library::write_manifest(&library::to_native_manifest(&lib.manifest)).map_err(io_err)?;
     write_deflated_bytes(writer, craft_figcraft_format::library::MANIFEST, &manifest_bytes)?;
-    write_json_entry(writer, craft_figcraft_format::library::DOCUMENT, &lib.doc)?;
+    write_json_entry(writer, craft_figcraft_format::library::DOCUMENT, &lib.doc, false)?;
     for (hash, img) in &lib.doc.images {
         if written.contains(hash) || !ImageData::is_valid_key(hash) {
             continue;

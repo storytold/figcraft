@@ -164,3 +164,22 @@ fn a_well_known_family_that_isnt_installed_draws_with_a_close_stand_in_in_its_st
     // The stand-in only draws: the family itself is still missing.
     assert!(!db.has_family("Menlo") && !db.has_family("Google Sans"));
 }
+
+#[test]
+fn a_missing_cjk_family_draws_with_an_installed_one_of_its_language() {
+    // #1223: Noto Sans SC missing drew Latin in the default face and each ideograph from the first
+    // fallback with it, a Japanese design before a Chinese one.
+    let Some(f) = CRAFT_FONTS.first() else { return };
+    let face = |family: &str| Face::from_bytes(FontBytes::Static(f.bytes), 0, Some(family), Some("Regular")).unwrap();
+    let mut db = FontDb::default();
+    let inter = db.add(face("Inter"));
+    let hiragino = db.add(face("Hiragino Sans"));
+    let pingfang_sc = db.add(face("PingFang SC"));
+    let pingfang_tc = db.add(face("PingFang TC"));
+    assert!(Arc::ptr_eq(&db.find_or_stand_in("Noto Sans SC", "Regular").unwrap(), &pingfang_sc));
+    assert!(Arc::ptr_eq(&db.find_or_stand_in("Source Han Sans TW", "Regular").unwrap(), &pingfang_tc));
+    assert!(Arc::ptr_eq(&db.find_or_stand_in("Noto Sans JP", "Regular").unwrap(), &hiragino));
+    // No installed family of its language: the default, as before.
+    assert!(Arc::ptr_eq(&db.find_or_stand_in("Noto Sans KR", "Regular").unwrap(), &inter));
+    assert!(!db.has_family("Noto Sans SC"));
+}

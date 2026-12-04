@@ -35,16 +35,23 @@
 //! as a maximized one.
 //!
 //! When the graphics still fail before the window's first frame, the app starts again with the
-//! next of its [`attempts`]: on Windows Vulkan, then OpenGL; elsewhere OpenGL; then the first
-//! backends again with lower requirements on the power-saving GPU (macOS has no OpenGL in wgpu, so
+//! next of its [`attempts`]: the first backends on the high-performance GPU (for a power-saving
+//! GPU whose driver fails, below); on Windows Vulkan, then OpenGL; elsewhere OpenGL; then the first
+//! backends again with lower requirements (macOS has no OpenGL in wgpu, so
 //! that is its only other try); and on Windows last OpenGL with lower requirements, each on its own
 //! so that OpenGL starts only when Direct3D 12 failed. An OpenGL start on Windows can still hang on
 //! an input language change. The attempts are a fixed list, so this ends; the message the last one
 //! shows names what was tried.
 //!
+//! Every other start asks for the power-saving GPU: the canvas is drawn on the processor and the GPU only
+//! shows the window, so a faster GPU gains nothing. eframe's default, the high-performance GPU,
+//! took the discrete GPU of a laptop with two, and its driver (nouveau on Linux) covered the
+//! window in repeated patterns (#316).
+//!
 //! `WGPU_BACKEND` (`dx12`, `vulkan`, `gl`, `metal`) still names the backend on every system, and
-//! is then the one attempt. `WGPU_DX12_COMPILER`, `WGPU_DX12_PRESENTATION_SYSTEM` and
-//! `WGPU_VALIDATION_INDIRECT_CALL` still choose the compiler, the presentation and the validation.
+//! is then the one attempt. `WGPU_DX12_COMPILER`, `WGPU_DX12_PRESENTATION_SYSTEM`,
+//! `WGPU_VALIDATION_INDIRECT_CALL` and `WGPU_POWER_PREF` still choose the compiler, the
+//! presentation, the validation and the GPU.
 
 use std::cell::Cell;
 use std::sync::Arc;
@@ -76,30 +83,33 @@ const NAMES: [(Backends, &str); 4] =
 pub struct Attempt {
     /// The backends wgpu chooses from.
     pub backends: Backends,
-    /// The power-saving GPU and only the device limits OpenGL ES 3 hardware has.
+    /// Only the device limits OpenGL ES 3 hardware has.
     pub lower: bool,
+    /// The high-performance GPU instead of the power-saving one.
+    pub fast: bool,
 }
 
 /// The ways to start, in order: only `WGPU_BACKEND`'s backends (`requested`) when it is set;
-/// otherwise [`WINDOWS`] on Windows, else eframe's `defaults`, then Vulkan on Windows, OpenGL
+/// otherwise [`WINDOWS`] on Windows, else eframe's `defaults`, then those on the high-performance
+/// GPU, then Vulkan on Windows, OpenGL
 /// except on macOS, those first backends again with lower requirements, and on Windows OpenGL with
 /// lower requirements.
 pub fn attempts(requested: Option<Backends>, windows: bool, macos: bool, defaults: Backends) -> Vec<Attempt> {
-    let normal = |backends| Attempt { backends, lower: false };
+    let normal = |backends| Attempt { backends, lower: false, fast: false };
     if let Some(requested) = requested {
         return vec![normal(requested)];
     }
     let first = if windows { WINDOWS } else { defaults };
-    let mut list = vec![normal(first)];
+    let mut list = vec![normal(first), Attempt { fast: true, ..normal(first) }];
     if windows {
         list.push(normal(Backends::VULKAN));
     }
     if !macos && first != Backends::GL {
         list.push(normal(Backends::GL));
     }
-    list.push(Attempt { backends: first, lower: true });
+    list.push(Attempt { lower: true, ..normal(first) });
     if windows {
-        list.push(Attempt { backends: Backends::GL, lower: true });
+        list.push(Attempt { lower: true, ..normal(Backends::GL) });
     }
     list
 }
@@ -137,8 +147,9 @@ pub fn apply(options: &mut WgpuConfiguration, attempt: Attempt) {
     instance.backend_options.dx12.shader_compiler = Dx12Compiler::from_env().unwrap_or(Dx12Compiler::Fxc);
     instance.backend_options.dx12.presentation_system = Dx12SwapchainKind::from_env().unwrap_or(Dx12SwapchainKind::DxgiFromVisual);
     instance.flags = instance.flags.difference(InstanceFlags::VALIDATION_INDIRECT_CALL).with_env();
+    let gpu = if attempt.fast { PowerPreference::HighPerformance } else { PowerPreference::LowPower };
+    create.power_preference = PowerPreference::from_env().unwrap_or(gpu);
     if attempt.lower {
-        create.power_preference = PowerPreference::from_env().unwrap_or(PowerPreference::LowPower);
         create.device_descriptor = Arc::new(|adapter| wgpu::DeviceDescriptor {
             label: Some("egui wgpu device"),
             // The window's surface still needs textures as large as the adapter allows.

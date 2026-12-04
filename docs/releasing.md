@@ -214,11 +214,13 @@ tar -xzf figcraft-<v>-freebsd-x86_64.tar.gz --strip-components 1 -C /usr/local
 ### Web
 
 `packaging/web/package.sh` runs `trunk build --release` in `apps/figcraft-web` (`Trunk.toml`:
-`public_url = "./"`, output `dist/web`), fails if a `.wasm` exceeds 24 MiB, and zips the site
+`public_url = "./"`, output `dist/web`) with `-Zlocation-detail=none` (no file:line in panic
+messages; `RUSTC_BOOTSTRAP=1` for that build only), fails if a `.wasm` exceeds 25 MiB, and zips the site
 with sample `_headers`/`.htaccess` and the hosting guide. The app uses WebGPU with a WebGL2
 fallback; `?webgl` forces WebGL2. 0.1.0: wasm 17.7 MiB raw, 6.7 MiB gzip, 4.4 MiB Brotli.
 `apps/figcraft-web/.cargo/config.toml` builds it with wasm SIMD (`+simd128`), which keeps the
-glyph rasterizer's scalar fallback out of the module.
+glyph rasterizer's scalar fallback out of the module. A plain `trunk build --release` lacks the
+location flag and is over the gate: use it for local testing, and `package.sh` for any site you deploy.
 
 The wasm is built with the size-optimised `web-release` Cargo profile (`opt-level = "s"`, fat
 LTO, one codegen unit; `data-cargo-profile` in `apps/figcraft-web/index.html`) and then
@@ -240,9 +242,10 @@ adds the repo to the org's Default runner group so `macos-15-xlarge` can pick up
 
 ## Checks
 
-- `.github/workflows/ci.yml` (PRs and `main`, Linux only): fmt, clippy `-D warnings`, tests,
-  layering, asset attribution, wasm32 check. No macOS in CI (playbook).
-- `.github/workflows/packaging-lint.yml` (changes to `packaging/` or workflows): actionlint,
-  shellcheck, the AppRun test, a PowerShell parse, the MSI icon check, the FreeBSD dry run, a
-  grep for other products' names, xmllint, `desktop-file-validate`, `appstreamcli validate` and
-  the Flatpak manifest agreement check.
+- `.github/workflows/ci.yml` (started by hand: `gh workflow run ci.yml --ref <branch>`; Linux
+  only): fmt, clippy `-D warnings`, tests, layering, asset attribution, wasm32 check. No macOS in
+  CI (playbook).
+- `.github/workflows/packaging-lint.yml` (started by hand for changes to `packaging/` or
+  workflows): actionlint, shellcheck, the AppRun test, a PowerShell parse, the MSI icon check,
+  the FreeBSD dry run, a grep for other products' names, xmllint, `desktop-file-validate`,
+  `appstreamcli validate` and the Flatpak manifest agreement check.

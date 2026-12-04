@@ -198,6 +198,7 @@ pub(super) fn add_variant(s: &mut Session, p: &Value) -> Result<Value> {
         },
         _ => return Err(bad(cmd, "select a component set or component")),
     };
+    let beside = p.get("beside").and_then(Value::as_bool).unwrap_or(false);
     let options = variant_options(doc, set);
     let mut pairs = variant_props(&doc.get(base)?.name);
     let order: Vec<String> = options.iter().map(|(k, _)| k.clone()).collect();
@@ -218,6 +219,19 @@ pub(super) fn add_variant(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         (Some(_), None) => return Err(bad(cmd, "`value` is required with `property`")),
+        _ if beside => {
+            // The variant's first value with " copy" (" copy 2"…): the copy reads as its own.
+            let prop = order.first().cloned().unwrap_or_else(|| "Property 1".into());
+            let stem = pairs.get(&prop).filter(|v| !v.is_empty()).map_or_else(|| "Variant".to_string(), |v| format!("{v} copy"));
+            let mut k = 1;
+            loop {
+                pairs.insert(prop.clone(), if k == 1 { stem.clone() } else { format!("{stem} {k}") });
+                if !existing.contains(&pairs) || k > 10_000 {
+                    break;
+                }
+                k += 1;
+            }
+        }
         _ => {
             let prop = order.first().cloned().unwrap_or_else(|| "Property 1".into());
             let mut k = existing.len() + 1;
@@ -231,18 +245,30 @@ pub(super) fn add_variant(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let name = variant_name(&pairs, &order);
-    let bottom = doc
-        .get(set)?
-        .children
-        .iter()
-        .filter_map(|c| doc.node(*c))
-        .map(|n| figcraft_geom::transform_rect_bbox(n.transform, n.local_rect()).y1)
-        .fold(0.0f64, f64::max);
-    let dup = doc.duplicate_into(base, set, None)?;
+    let boxes: Vec<figcraft_geom::Rect> =
+        doc.get(set)?.children.iter().filter_map(|c| doc.node(*c)).map(|n| figcraft_geom::transform_rect_bbox(n.transform, n.local_rect())).collect();
+    let bottom = boxes.iter().map(|b| b.y1).fold(0.0f64, f64::max);
+    // An absolutely positioned variant stays out of the flow, and so does its copy: that one is placed.
+    let flows = doc.get(set)?.layout.is_some() && !doc.get(base)?.child_layout.absolute;
+    // Beside the variant: next in the set's order (an auto layout set places it there), and in a
+    // set without one 20 px to its right when no variant is in the way.
+    let index = if beside { doc.get(set)?.children.iter().position(|c| *c == base).map(|i| i + 1) } else { None };
+    let right = doc.node(base).map(|n| figcraft_geom::transform_rect_bbox(n.transform, n.local_rect())).and_then(|b| {
+        let shift = b.width() + 20.0;
+        let spot = figcraft_geom::Rect::new(b.x0 + shift, b.y0, b.x1 + shift, b.y1);
+        let free = !boxes.iter().any(|o| o.x0 < spot.x1 && spot.x0 < o.x1 && o.y0 < spot.y1 && spot.y0 < o.y1);
+        (beside && free).then_some(shift)
+    });
+    let dup = doc.duplicate_into(base, set, index)?;
     let n = doc.get_mut(dup)?;
     n.name = name;
     let c = n.transform.as_coeffs();
-    n.transform = figcraft_geom::Affine::new([c[0], c[1], c[2], c[3], c[4], bottom + 20.0]);
+    if !flows {
+        n.transform = match right {
+            Some(shift) => figcraft_geom::Affine::new([c[0], c[1], c[2], c[3], c[4] + shift, c[5]]),
+            None => figcraft_geom::Affine::new([c[0], c[1], c[2], c[3], c[4], bottom + 20.0]),
+        };
+    }
     fit_set(doc, set);
     s.set_selection(vec![dup]);
     Ok(json!({"id": dup}))

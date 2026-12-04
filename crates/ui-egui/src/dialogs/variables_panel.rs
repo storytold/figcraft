@@ -7,8 +7,13 @@
 //! and write the variables JSON (or CSS). Everything goes through `variable.*` / `library.*`
 //! commands, so it's undoable and the same over MCP.
 
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Weak};
+
 use egui::{Align2, Context, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
 use figcraft_doc::{Collection, Document, PublishedLibrary, Variable, VariableType, VariableValue, Variables, scopes_for};
+use figcraft_engine::cmd::variables::natural_cmp;
 use figcraft_engine::library;
 use serde_json::{Value, json};
 
@@ -38,6 +43,22 @@ enum Rename {
     Group(String, String),
 }
 
+/// How the table orders its rows within each group, a view of them (the stored order the pickers
+/// and exports follow stays): by name, or by their values in a mode (its id), A to Z or Z to A.
+#[derive(Clone, Debug, PartialEq)]
+struct Sort {
+    mode: Option<String>,
+    descending: bool,
+}
+
+impl Sort {
+    /// A click on the header of `mode` (None: Name): the other way round when it is the order
+    /// already, else A to Z.
+    fn clicked(sort: Option<&Sort>, mode: Option<&str>) -> Sort {
+        Sort { mode: mode.map(str::to_string), descending: sort.is_some_and(|s| s.mode.as_deref() == mode && !s.descending) }
+    }
+}
+
 /// The open editor's state (`UiState::variables`; None = closed).
 #[derive(Clone, Default)]
 pub struct Editor {
@@ -59,6 +80,13 @@ pub struct Editor {
     pub(crate) anchor: Option<String>,
     /// The variable ids the table shows now, in row order (the range a Shift+click covers).
     pub(crate) order: Vec<String>,
+    /// The table's order; None = the stored order (Move up and Move down work then).
+    sort: Option<Sort>,
+    /// The order before the last click on a mode's header: a double-click there renames the mode
+    /// and leaves the order as it was.
+    sort_before: Option<Sort>,
+    /// The values a sort by a mode orders rows by, read once per document change.
+    sort_keys: Option<SortKeys>,
     /// The variables the compact "Edit variables" editor is open on (empty = closed).
     bulk_edit: Vec<String>,
     /// That editor's tab: 0 Details, 1 Scope.
@@ -186,6 +214,8 @@ impl Editor {
 /// What the editor lists for one source: this file's variables (editable, never library copies)
 /// or an enabled library's published ones (read-only).
 struct View<'a> {
+    /// The document `vars` belong to (this file's, or the library's).
+    doc: &'a Arc<Document>,
     vars: &'a Variables,
     /// The library's (id, name); None for this file.
     library: Option<(&'a str, &'a str)>,
@@ -194,8 +224,9 @@ struct View<'a> {
 }
 
 impl<'a> View<'a> {
-    fn local(doc: &'a Document) -> Self {
+    fn local(doc: &'a Arc<Document>) -> Self {
         View {
+            doc,
             vars: &doc.variables,
             library: None,
             collections: library::local_collections(doc).collect(),
@@ -205,6 +236,7 @@ impl<'a> View<'a> {
 
     fn of(lib: &'a PublishedLibrary) -> Self {
         View {
+            doc: &lib.doc,
             vars: &lib.doc.variables,
             library: Some((&lib.manifest.id, &lib.manifest.name)),
             collections: library::published_collections(lib).collect(),
@@ -453,9 +485,25 @@ pub(crate) fn unique(base: &str, taken: impl Fn(&str) -> bool) -> String {
 /// Draw the collections sidebar with library headings, collection rows and a create-collection
 /// button.
 fn sidebar(app: &mut FigApp, ui: &mut Ui, views: &[View], local: &Variables, st: &mut Editor) {
-    let t = Tokens::get(ui.ctx());
     let (hr, _) = ui.allocate_exact_size(vec2(SIDEBAR_W, 40.0), Sense::hover());
-    ui.painter().text(pos2(hr.min.x + 16.0, hr.center().y), Align2::LEFT_CENTER, tr("Collections"), semibold(11.0), t.text_secondary);
+    // The header sorts this file's collections (only them, not their variables), A to Z then Z to A.
+    // Its arrow reads the collections listed here, not the hidden copies of library collections.
+    let own = &views[0].collections;
+    let sorted_by = |descending: bool| {
+        own.is_sorted_by(|a, b| {
+            let o = natural_cmp(&a.name, &b.name);
+            (if descending { o.reverse() } else { o }).is_le()
+        })
+    };
+    let sorted = match (sorted_by(false), sorted_by(true)) {
+        (true, false) => Some(false),
+        (false, true) => Some(true),
+        _ => None,
+    };
+    let cell = Rect::from_min_max(pos2(hr.min.x + 8.0, hr.min.y + 6.0), pos2(hr.max.x - 36.0, hr.max.y - 6.0));
+    if widgets::sort_header(ui, cell, Id::unique("vars_sort_collections"), tr("Collections"), 8.0, sorted).clicked() && own.len() > 1 {
+        app.run("variable.sortCollections", json!({"descending": sorted == Some(false)}));
+    }
     if widgets::icon_button_at(
         ui,
         Id::unique("vars_add_coll"),
@@ -536,7 +584,7 @@ fn collection_row(app: &mut FigApp, ui: &mut Ui, view: &View, c: &Collection, st
             ui.close();
         }
         if view.editable() {
-            sort_items(app, ui, json!({"collection": c.id}));
+            sort_items(app, ui, "variable.sortCollections", json!({}));
         }
         if view.editable() && menu_item(ui, tr("Delete collection"), "") {
             app.run("variable.deleteCollection", json!({"collection": c.id}));
@@ -623,7 +671,7 @@ fn group_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
                 duplicate_group(app, &members, &list, g);
                 ui.close();
             }
-            sort_items(app, ui, json!({"collection": coll.id, "group": g}));
+            sort_items(app, ui, "variable.sort", json!({"collection": coll.id, "group": g}));
             if menu_item(ui, tr("Delete group"), "") {
                 let steps: Vec<serde_json::Value> = members
                     .iter()
@@ -703,22 +751,26 @@ fn duplicate_group(app: &mut FigApp, members: &[&Variable], list: &[String], g: 
     app.run("command.batch", json!({"label": "Duplicate group", "commands": steps}));
 }
 
-/// Sort by name, A to Z and Z to A, menu items for the variables `scope` names (`variable.sort`'s
-/// collection and group).
-fn sort_items(app: &mut FigApp, ui: &mut Ui, scope: Value) {
+/// Sort by name, A to Z and Z to A, menu items running `cmd` (`variable.sort` on the variables
+/// `scope` names, or `variable.sortCollections`).
+fn sort_items(app: &mut FigApp, ui: &mut Ui, cmd: &str, scope: Value) {
     for (label, descending) in [(tr_noop("Sort A to Z"), false), (tr_noop("Sort Z to A"), true)] {
         if menu_item(ui, tr(label), "") {
             let mut p = scope.clone();
             p["descending"] = json!(descending);
-            app.run("variable.sort", p);
+            app.run(cmd, p);
             ui.close();
         }
     }
 }
 
 /// The `variable.move` params that move `v` one row up (or `down`) past its neighbour among the
-/// table's rows of its group; None at the group's end.
+/// table's rows of its group; None at the group's end, or while the table is sorted (its rows
+/// aren't the stored order then).
 fn step_move(view: &View, coll: &Collection, st: &Editor, v: &Variable, down: bool) -> Option<Value> {
+    if st.sort.is_some() {
+        return None;
+    }
     let g = group_of(&v.name);
     let rows: Vec<&String> = st.order.iter().filter(|id| view.vars.get_by_id(id).is_some_and(|x| group_of(&x.name) == g)).collect();
     let i = rows.iter().position(|id| **id == v.id)?;
@@ -730,6 +782,107 @@ fn step_move(view: &View, coll: &Collection, st: &Editor, v: &Variable, down: bo
     let all: Vec<&Variable> = view.in_collection(&coll.id).collect();
     let after = all.iter().position(|x| x.id == **next).and_then(|k| all.get(k + 1)).map(|x| &x.id);
     Some(json!({"variables": [v.id], "before": after}))
+}
+
+/// The sort dropdown beside the search field: the stored order, by name or by a mode's values,
+/// then which way round.
+fn sort_menu(ui: &mut Ui, coll: &Collection, st: &mut Editor) {
+    let by = |sort: Option<&Sort>| match sort {
+        None => tr("Custom order"),
+        Some(Sort { mode: None, .. }) => tr("Name"),
+        Some(Sort { mode: Some(m), .. }) => coll.modes.iter().find(|x| &x.id == m).map_or("", |x| x.name.as_str()),
+    };
+    let label = by(st.sort.as_ref()).to_string();
+    let resp = widgets::dropdown(ui, &label, ui.available_width(), None).on_hover_text(tr("Sort variables"));
+    crate::right::menu_popup(&resp).show(|ui| {
+        let keys = [None, Some(None)].into_iter().chain(coll.modes.iter().map(|m| Some(Some(m.id.as_str()))));
+        for key in keys {
+            let sort = key.map(|mode| Sort { mode: mode.map(str::to_string), descending: false });
+            let on = st.sort.as_ref().map(|s| s.mode.as_deref()) == key;
+            if crate::right::menu_check(ui, on, by(sort.as_ref()), "") {
+                // Keep the direction when only the column changes.
+                st.sort = sort.map(|s| Sort { descending: st.sort.as_ref().is_some_and(|o| o.descending), ..s });
+                ui.close();
+            }
+        }
+        let Some(sort) = st.sort.clone() else { return };
+        ui.separator();
+        let (up, down) = if sort.mode.is_none() { (tr("A to Z"), tr("Z to A")) } else { (tr("Ascending"), tr("Descending")) };
+        for (descending, label) in [(false, up), (true, down)] {
+            if crate::right::menu_check(ui, sort.descending == descending, label, "") {
+                st.sort = Some(Sort { descending, ..sort.clone() });
+                ui.close();
+            }
+        }
+    });
+}
+
+/// The values a sort by `mode` of `coll` orders rows by (variable id → its value there, resolved),
+/// kept while the document they were read from is unchanged.
+#[derive(Clone)]
+struct SortKeys {
+    /// Weak, so it doesn't keep the document alive; an edit moves the document (copy on write), so
+    /// a changed one never has this address.
+    doc: Weak<Document>,
+    coll: String,
+    mode: String,
+    keys: HashMap<String, Option<VariableValue>>,
+}
+
+/// The keys of a sort by `mode` of `coll` in `doc` (`vars`, its variables or a library's): those
+/// in `cache` when they were read from this document, else read now and kept there. Resolving
+/// looks each reference up by id, so doing it for every row on every frame would grow quadratic.
+fn sort_keys<'c>(
+    cache: &'c mut Option<SortKeys>,
+    doc: &Arc<Document>,
+    vars: &Variables,
+    coll: &Collection,
+    mode: &str,
+) -> &'c HashMap<String, Option<VariableValue>> {
+    let kept = cache.take().filter(|k| std::ptr::eq(k.doc.as_ptr(), Arc::as_ptr(doc)) && k.coll == coll.id && k.mode == mode);
+    let keys = kept.unwrap_or_else(|| {
+        let modes = BTreeMap::from([(coll.id.clone(), mode.to_string())]);
+        let keys = vars.variables.iter().filter(|v| v.collection == coll.id).map(|v| (v.id.clone(), vars.resolve(&v.id, &modes))).collect();
+        SortKeys { doc: Arc::downgrade(doc), coll: coll.id.clone(), mode: mode.to_string(), keys }
+    });
+    &cache.insert(keys).keys
+}
+
+/// Order the table's rows `list` by `sort`, within their groups; the stored order within each
+/// group when None. `keys` are the values a sort by a mode orders by ([`sort_keys`]).
+fn sort_rows(list: &mut [&Variable], sort: Option<&Sort>, keys: &HashMap<String, Option<VariableValue>>) {
+    let flip = |o: Ordering| if sort.is_some_and(|s| s.descending) { o.reverse() } else { o };
+    match sort.map(|s| s.mode.is_some()) {
+        None => list.sort_by(|a, b| group_of(&a.name).cmp(group_of(&b.name))),
+        Some(false) => list.sort_by(|a, b| {
+            let leaf = |v: &Variable| v.name.rsplit('/').next().unwrap_or_default().to_string();
+            flip(natural_cmp(group_of(&a.name), group_of(&b.name)).then_with(|| natural_cmp(&leaf(a), &leaf(b))))
+        }),
+        Some(true) => {
+            let key = |v: &Variable| keys.get(&v.id).and_then(Option::as_ref);
+            list.sort_by(|a, b| group_of(&a.name).cmp(group_of(&b.name)).then_with(|| flip(value_cmp(key(a), key(b)))));
+        }
+    }
+}
+
+/// How two values (resolved, in one mode) order: by type as the create menu lists them, then
+/// numbers by value, text by name order (50 before 100), false before true and colours by hex code;
+/// a value that doesn't resolve comes after the rest (before them Z to A).
+fn value_cmp(a: Option<&VariableValue>, b: Option<&VariableValue>) -> Ordering {
+    let rank = |v: Option<&VariableValue>| match v {
+        Some(VariableValue::Color(_)) => 0,
+        Some(VariableValue::Number(_)) => 1,
+        Some(VariableValue::String(_)) => 2,
+        Some(VariableValue::Boolean(_)) => 3,
+        _ => 4,
+    };
+    match (a, b) {
+        (Some(VariableValue::Number(x)), Some(VariableValue::Number(y))) => x.total_cmp(y),
+        (Some(VariableValue::String(x)), Some(VariableValue::String(y))) => natural_cmp(x, y),
+        (Some(VariableValue::Boolean(x)), Some(VariableValue::Boolean(y))) => x.cmp(y),
+        (Some(VariableValue::Color(x)), Some(VariableValue::Color(y))) => x.to_hex().cmp(&y.to_hex()),
+        _ => rank(a).cmp(&rank(b)),
+    }
 }
 
 fn create_collection(app: &mut FigApp, vars: &Variables, st: &mut Editor) {
@@ -792,7 +945,9 @@ fn table(app: &mut FigApp, ui: &mut Ui, view: &View, st: &mut Editor) {
             .align(egui::Align2::LEFT_CENTER),
     );
     crate::widgets::select_all_on_focus(ui, &r, &st.query);
-    let note = Rect::from_min_max(pos2(field.max.x + 16.0, sr.min.y + 8.0), pos2(sr.max.x - 16.0, sr.max.y - 8.0));
+    let menu = Rect::from_min_size(pos2(field.max.x + 8.0, field.min.y), vec2(120.0, field.height()));
+    sort_menu(&mut ui.new_child(UiBuilder::new().max_rect(menu)), coll, st);
+    let note = Rect::from_min_max(pos2(menu.max.x + 16.0, sr.min.y + 8.0), pos2(sr.max.x - 16.0, sr.max.y - 8.0));
     let mut bar = ui.new_child(UiBuilder::new().max_rect(note).layout(egui::Layout::right_to_left(egui::Align::Center)));
     let text = match (view.library, coll.extends.as_deref().and_then(|p| view.vars.collection_by_id(p))) {
         (Some((lib, name)), _) => {
@@ -813,7 +968,12 @@ fn table(app: &mut FigApp, ui: &mut Ui, view: &View, st: &mut Editor) {
     let in_group = |v: &Variable| st.group.as_ref().is_none_or(|g| v.name.starts_with(&format!("{g}/")));
     let mut list: Vec<&Variable> =
         view.in_collection(&coll.id).filter(|v| in_group(v) && (q.is_empty() || v.name.to_lowercase().contains(&q))).collect();
-    list.sort_by(|a, b| group_of(&a.name).cmp(group_of(&b.name)));
+    // A sort by a mode another collection has (picked there) falls back to the stored order.
+    st.sort = st.sort.take().filter(|s| s.mode.as_ref().is_none_or(|m| coll.modes.iter().any(|x| &x.id == m)));
+    match st.sort.as_ref().and_then(|s| s.mode.clone()) {
+        Some(mode) => sort_rows(&mut list, st.sort.as_ref(), sort_keys(&mut st.sort_keys, view.doc, view.vars, coll, &mode)),
+        None => sort_rows(&mut list, st.sort.as_ref(), &HashMap::new()),
+    }
     st.order = list.iter().map(|v| v.id.clone()).collect();
     let order = st.order.clone();
     st.selected.retain(|id| order.contains(id));
@@ -878,7 +1038,12 @@ fn header_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
     // An extended collection has the modes of the one it extends.
     let editable = view.editable() && coll.extends.is_none();
     let (r, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
-    ui.painter().text(pos2(r.min.x + 16.0, r.center().y), Align2::LEFT_CENTER, tr("Name"), regular(11.0), t.text_secondary);
+    // A header click sorts by its column (again: the other way round).
+    let sorted = |st: &Editor, mode: Option<&str>| st.sort.as_ref().filter(|s| s.mode.as_deref() == mode).map(|s| s.descending);
+    let name_cell = Rect::from_min_max(pos2(r.min.x + 8.0, r.min.y + 4.0), pos2(r.min.x + NAME_W - 8.0, r.max.y - 4.0));
+    if widgets::sort_header(ui, name_cell, Id::unique("vars_sort_name"), tr("Name"), 8.0, sorted(st, None)).clicked() {
+        st.sort = Some(Sort::clicked(st.sort.as_ref(), None));
+    }
     for (i, m) in coll.modes.iter().enumerate() {
         let x = r.min.x + NAME_W + i as f32 * MODE_W;
         let cell = Rect::from_min_max(pos2(x + 4.0, r.min.y + 4.0), pos2(x + MODE_W - 8.0, r.max.y - 4.0));
@@ -889,18 +1054,16 @@ fn header_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
             }
             continue;
         }
-        let name_pos = pos2(cell.min.x + 4.0, cell.center().y);
-        if !editable {
-            ui.painter().with_clip_rect(cell).text(name_pos, Align2::LEFT_CENTER, &m.name, regular(11.0), t.text_secondary);
-            continue;
-        }
-        let resp = ui.interact(cell, Id::unique(("vars_mode", &m.id)), Sense::click());
-        if resp.hovered() {
-            ui.painter().rect_filled(cell, CornerRadius::same(4), t.hover);
-        }
-        ui.painter().with_clip_rect(cell).text(name_pos, Align2::LEFT_CENTER, &m.name, regular(11.0), t.text_secondary);
-        if resp.double_clicked() {
+        let resp = widgets::sort_header(ui, cell, Id::unique(("vars_mode", &m.id)), &m.name, 4.0, sorted(st, Some(&m.id)));
+        if editable && resp.double_clicked() {
+            st.sort = st.sort_before.take();
             start_rename(st, target.clone());
+        } else if resp.clicked() {
+            st.sort_before = st.sort.clone();
+            st.sort = Some(Sort::clicked(st.sort.as_ref(), Some(&m.id)));
+        }
+        if !editable {
+            continue;
         }
         crate::right::context_popup(&resp).show(|ui| {
             if menu_item(ui, tr("Rename mode"), "") {
@@ -1430,7 +1593,64 @@ fn bulk_details(app: &mut FigApp, ctx: &Context, vars: &Variables, st: &mut Edit
 
 #[cfg(test)]
 mod tests {
-    use super::{group_renames, groups, tri};
+    use super::{Sort, SortKeys, group_renames, groups, sort_keys, sort_rows, tri};
+    use figcraft_engine::Session;
+    use serde_json::json;
+
+    /// A file with collection "Theme" of `(name, value)` numbers.
+    fn theme(rows: &[(&str, f64)]) -> Session {
+        let mut s = Session::new();
+        s.execute("variable.createCollection", &json!({"name": "Theme"})).unwrap();
+        for (n, v) in rows {
+            s.execute("variable.create", &json!({"collection": "Theme", "name": n, "type": "number", "value": v})).unwrap();
+        }
+        s
+    }
+
+    /// The names of `s`'s "Theme" rows ordered by `sort` (any mode named: the first), its value
+    /// keys read through `cache`.
+    fn rows_of(s: &Session, sort: Option<Sort>, cache: &mut Option<SortKeys>) -> Vec<String> {
+        let doc = s.ds().unwrap().doc.clone();
+        let vars = &doc.variables;
+        let coll = &vars.collections[0];
+        let sort = sort.map(|s| Sort { mode: s.mode.map(|_| coll.modes[0].id.clone()), ..s });
+        let mut list: Vec<_> = vars.variables.iter().collect();
+        let empty = Default::default();
+        let keys = match sort.as_ref().and_then(|s| s.mode.as_deref()) {
+            Some(mode) => sort_keys(cache, &doc, vars, coll, mode),
+            None => &empty,
+        };
+        sort_rows(&mut list, sort.as_ref(), keys);
+        list.iter().map(|v| v.name.clone()).collect()
+    }
+
+    fn sorted(rows: &[(&str, f64)], sort: Option<Sort>) -> Vec<String> {
+        rows_of(&theme(rows), sort, &mut None)
+    }
+
+    #[test]
+    fn a_value_sort_reads_the_values_again_after_an_edit() {
+        let mut s = theme(&[("a", 1.0), ("b", 2.0)]);
+        let by_value = || Some(Sort { mode: Some(String::new()), descending: false });
+        let mut cache = None;
+        assert_eq!(rows_of(&s, by_value(), &mut cache), ["a", "b"]);
+        s.execute("variable.set", &json!({"variable": "a", "value": 3})).unwrap();
+        assert_eq!(rows_of(&s, by_value(), &mut cache), ["b", "a"]);
+    }
+
+    #[test]
+    fn the_table_sorts_rows_within_their_groups_by_name_or_value() {
+        let rows = [("space/100", 1.0), ("b", 30.0), ("space/50", 20.0), ("a", 4.0), ("space/9", 3.0)];
+        // Stored order within each group, the ungrouped first.
+        assert_eq!(sorted(&rows, None), ["b", "a", "space/100", "space/50", "space/9"]);
+        let by_name = |descending| Some(Sort { mode: None, descending });
+        assert_eq!(sorted(&rows, by_name(false)), ["a", "b", "space/9", "space/50", "space/100"]);
+        assert_eq!(sorted(&rows, by_name(true)), ["space/100", "space/50", "space/9", "b", "a"]);
+        // By value: groups stay in place, numbers compare as numbers.
+        let by_value = |descending| Some(Sort { mode: Some(String::new()), descending });
+        assert_eq!(sorted(&rows, by_value(false)), ["a", "b", "space/100", "space/9", "space/50"]);
+        assert_eq!(sorted(&rows, by_value(true)), ["b", "a", "space/50", "space/9", "space/100"]);
+    }
 
     #[test]
     fn tri_is_checked_empty_or_mixed() {

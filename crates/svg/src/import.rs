@@ -44,7 +44,10 @@ mod tile_tests;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use figcraft_color::{BlendMode, ImageScaleMode, Paint};
-use figcraft_doc::{Document, Effect, MaskType, Node, NodeId, NodeKind, StrokeAlign, StrokeCap, StrokeJoin, VectorNetwork, WindingRule};
+use figcraft_doc::{
+    Constraints, Document, Effect, HConstraint, MaskType, Node, NodeId, NodeKind, StrokeAlign, StrokeCap, StrokeJoin, VConstraint, VectorNetwork,
+    WindingRule,
+};
 use figcraft_geom::{Affine, BezPath, Point, Rect, Shape};
 
 use paint::Target;
@@ -804,5 +807,12 @@ fn import_within(doc: &mut Document, data: &[u8], parent: NodeId, x: f64, y: f64
     let mut cx = Ctx::new(doc);
     color_notes.into_iter().for_each(|n| cx.note(n));
     children(&mut cx, tree.root(), frame, Affine::IDENTITY, 0);
+    // The drawing stretches with its frame, as the SVG does with its viewport.
+    let scale = Constraints { horizontal: HConstraint::Scale, vertical: VConstraint::Scale };
+    for c in cx.doc.node(frame).map(|f| f.children.clone()).unwrap_or_default() {
+        if let Some(n) = cx.doc.node_mut(c) {
+            n.constraints = scale;
+        }
+    }
     Ok(Imported { frame, notes: cx.notes.into_iter().collect() })
 }

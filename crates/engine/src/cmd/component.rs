@@ -90,7 +90,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "component.addVariant",
             "Add variant",
-            "{id? (component set, variant, or a main component not in a set yet: it becomes a set of itself and the new variant), property?, value?}  (duplicates the variant; `property`=`value` names the new one)",
+            "{id? (component set, variant, or a main component not in a set yet: it becomes a set of itself and the new variant), property?, value?, beside?}  (duplicates the variant; `property`=`value` names the new one; `beside`: true puts the copy next to the variant, named after its first value with \" copy\")",
             true,
             add_variant
         ),

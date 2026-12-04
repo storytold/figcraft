@@ -216,8 +216,30 @@ impl Presenter {
                 {
                     *component = *dest;
                 }
-                figcraft_engine::components::sync_instance(d, inst);
+                // `settle` rebuilds a nested copy through the instances around it, and one whose main
+                // is gone keeps its layers as they are.
+                let orphaned = d
+                    .ancestors(inst)
+                    .into_iter()
+                    .any(|a| matches!(d.node(a).map(|n| &n.kind), Some(NodeKind::Instance { component, .. }) if !d.contains(*component)));
                 self.settle(&before);
+                // Rebuild that copy itself and settle again so layout follows its new size. With no
+                // main layer to compare against, normalising takes the variant's look for overrides:
+                // keep the copy's own, or changing back would keep that look.
+                if orphaned && let Some(d) = self.design.as_mut() {
+                    let rebuilt = d.clone();
+                    figcraft_engine::components::sync_instance(d, inst);
+                    let own: Vec<_> = d.subtree(inst).into_iter().filter_map(|i| d.node(i).map(|n| (i, n.overrides.clone()))).collect();
+                    self.settle(&rebuilt);
+                    if let Some(d) = self.design.as_mut() {
+                        for (i, o) in own {
+                            if let Some(n) = d.node_mut(i) {
+                                n.overrides = o;
+                            }
+                        }
+                        d.take_dirty();
+                    }
+                }
                 // The new variant's After delay interactions are fresh: they count from now.
                 self.delays_fired.retain(|(id, _)| !doc.is_ancestor(inst, *id));
                 self.swapped.insert(inst, now);

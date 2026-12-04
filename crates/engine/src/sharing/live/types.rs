@@ -82,6 +82,29 @@ impl Status {
     }
 }
 
+/// Where your changes stand on their way to the server of a session you joined or published
+/// (`collab.peers`' `upload`). Saved only once the server has confirmed them: a connection that
+/// is up, or a file saved on this computer, says nothing about it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "stage")]
+pub enum Upload {
+    /// Getting the file ready to publish.
+    Preparing,
+    /// Bytes going out: `sent` of `total` written to the connection (the desktop app and the MCP
+    /// server measure them; the browser can't, and goes straight to [`Upload::Waiting`]).
+    Uploading { sent: u64, total: u64 },
+    /// Sent; the server hasn't confirmed `changes` of your edits yet (0 for a file being
+    /// published).
+    Waiting { changes: usize },
+    /// The server has everything you did ([`Live::confirmed_at`](super::Live::confirmed_at) says
+    /// since when).
+    Saved,
+    /// The connection dropped and is being tried again; `changes` the server hasn't confirmed.
+    Retrying { attempt: u32, changes: usize },
+    /// It stopped (`reason`): what the server hadn't confirmed isn't on it.
+    Failed { reason: String },
+}
+
 /// Your part in the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -296,6 +319,12 @@ pub enum Event {
     },
     /// The document is on the server (`collab.publish`); joining it follows.
     Published(Published),
+    /// Bytes of your changes (or the file being published) the connection has `sent` of the
+    /// `total` handed to it since it last had none waiting; `(0, 0)`: none waiting.
+    Upload {
+        sent: u64,
+        total: u64,
+    },
     /// The published file is shared (`collab.share`): the links and codes others join with, or
     /// why the server made none.
     Shared(std::result::Result<Shared, String>),

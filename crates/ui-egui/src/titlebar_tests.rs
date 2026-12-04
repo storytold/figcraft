@@ -172,7 +172,8 @@ fn many_tabs_do_not_cover_the_window_buttons() {
     }
     u.frame(vec![]);
     let before = u.app.session.docs.len();
-    u.click(pos2(SIZE.x - 222.0, 20.0));
+    // Left of the bell and the theme toggle.
+    u.click(pos2(SIZE.x - 256.0, 20.0));
     assert_eq!(u.app.session.docs.len(), before + 1, "the new-tab button must stay reachable");
     assert!(u.click(window_button(0)).contains(&ViewportCommand::Minimized(true)));
     assert!(u.click(window_button(1)).contains(&ViewportCommand::Maximized(true)));

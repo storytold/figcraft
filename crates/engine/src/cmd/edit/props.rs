@@ -128,7 +128,7 @@ pub(super) fn set(s: &mut Session, p: &Value) -> Result<Value> {
             .collect(),
         None => Vec::new(),
     };
-    let mut warnings = font_style_warnings(&s.ds()?.doc, &ids, &props);
+    let mut warnings = font_warnings(&s.ds()?.doc, &ids, &props);
     // Type-specific keys go to the layers that take them and are skipped, with a warning, on the
     // others: auto layout keys to frame-like layers, `path` to vectors. With none among the targets
     // that take them, the first refuses them (`props::layout_mut`, `props::apply`).
@@ -236,11 +236,18 @@ fn clipped_variants(doc: &figcraft_doc::Document, ids: &[NodeId]) -> Vec<String>
         .collect()
 }
 
+/// A `fontFamily` that isn't installed draws in a fallback font: say so, and where to get it
+/// ([`crate::fonts::missing_warning`]). Then the `fontStyle` warnings.
+pub(crate) fn font_warnings(doc: &figcraft_doc::Document, ids: &[NodeId], props: &serde_json::Map<String, Value>) -> Vec<String> {
+    let missing = props.get("fontFamily").and_then(Value::as_str).and_then(crate::fonts::missing_warning);
+    missing.into_iter().chain(font_style_warnings(doc, ids, props)).collect()
+}
+
 /// A `fontStyle` draws in the family's face nearest to it, as a text layer resolves it. When that
 /// face has another weight or slant than the name asks for ("Black" on a family whose heaviest is
 /// Bold), say which face it is. Families that aren't installed, and names that match a style or a
 /// named instance (spelled any way: "SemiBold", "Semi Bold"), say nothing.
-pub(crate) fn font_style_warnings(doc: &figcraft_doc::Document, ids: &[NodeId], props: &serde_json::Map<String, Value>) -> Vec<String> {
+fn font_style_warnings(doc: &figcraft_doc::Document, ids: &[NodeId], props: &serde_json::Map<String, Value>) -> Vec<String> {
     let Some(style) = props.get("fontStyle").and_then(Value::as_str) else { return Vec::new() };
     let mut families: Vec<String> = match props.get("fontFamily").and_then(Value::as_str) {
         Some(f) => vec![f.to_string()],
@@ -389,6 +396,8 @@ pub(super) fn paint_list(s: &mut Session, p: &Value, fills: bool, add: bool) -> 
     let cmd = if fills { "fill" } else { "stroke" };
     let ids = req_targets(cmd, s, p)?;
     let index = if add || get(p, "index").is_none() { None } else { Some(req_index(cmd, p, "index")?) };
+    // `replace`: the new paint takes the place of every paint (a mixed selection's + in the panel).
+    let replace = add && boolean(p, "replace").unwrap_or(false);
     if let Some((id, regions)) = fill_regions(s, cmd, p, &ids)?.filter(|_| fills) {
         let paint = match get(p, "paint").or_else(|| get(p, "color")) {
             Some(v) => Some(paint_of(v).ok_or_else(|| bad(cmd, "invalid paint"))?),
@@ -396,6 +405,9 @@ pub(super) fn paint_list(s: &mut Session, p: &Value, fills: bool, add: bool) -> 
         };
         edit_region_fills(s.doc_mut()?, id, &regions, |list| {
             if add {
+                if replace {
+                    list.clear();
+                }
                 list.push(paint.clone().unwrap_or_else(|| figcraft_color::Paint::solid(figcraft_color::Color::DEFAULT_SHAPE)));
             } else {
                 let idx = index.unwrap_or(list.len().saturating_sub(1));
@@ -408,6 +420,8 @@ pub(super) fn paint_list(s: &mut Session, p: &Value, fills: bool, add: bool) -> 
         return ok();
     }
     let doc = s.doc_mut()?;
+    // A replacing default is the first layer's, so every layer shares the one paint.
+    let first_frame = ids.first().and_then(|i| doc.node(*i)).is_some_and(|n| n.kind.is_frame_like());
     for i in ids {
         let n = doc.get_mut(i)?;
         // A removal that names no paint among the rows shown changes nothing, the characters' own
@@ -422,7 +436,12 @@ pub(super) fn paint_list(s: &mut Session, p: &Value, fills: bool, add: bool) -> 
         if fills {
             crate::cmd::lists::take_character_fills(n);
         }
-        let frameish = n.kind.is_frame_like();
+        let kind = if fills { crate::cmd::lists::BoundList::Fills } else { crate::cmd::lists::BoundList::Strokes };
+        if replace {
+            // The replaced paints' bindings go with them.
+            crate::cmd::lists::remap_list_bindings(n, kind, |_| None);
+        }
+        let frameish = if replace { first_frame } else { n.kind.is_frame_like() };
         let list = if fills { &mut n.fills } else { &mut n.strokes };
         if add {
             let paint = match get(p, "paint").or_else(|| get(p, "color")) {
@@ -431,11 +450,14 @@ pub(super) fn paint_list(s: &mut Session, p: &Value, fills: bool, add: bool) -> 
                 None if fills => figcraft_color::Paint::solid(figcraft_color::Color::DEFAULT_SHAPE),
                 None => figcraft_color::Paint::solid(figcraft_color::Color::BLACK),
             };
+            if replace {
+                list.clear();
+            }
             list.push(paint);
         } else {
             let idx = index.unwrap_or(list.len().saturating_sub(1));
             // The paint's colour binding goes with it; later paints' move down one.
-            crate::cmd::lists::remove_item(n, if fills { crate::cmd::lists::BoundList::Fills } else { crate::cmd::lists::BoundList::Strokes }, idx);
+            crate::cmd::lists::remove_item(n, kind, idx);
         }
     }
     ok()

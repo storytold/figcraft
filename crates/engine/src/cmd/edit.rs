@@ -15,7 +15,7 @@ use crate::{BatchStep, EngineError, Result, Session, bad, spec};
 
 mod clipboard;
 mod props;
-pub(crate) use props::font_style_warnings;
+pub(crate) use props::font_warnings;
 pub(crate) use props::{edit_region_fills, fill_regions};
 mod select;
 mod vector_clipboard;
@@ -162,7 +162,13 @@ pub fn specs() -> Vec<CommandSpec> {
             paste_design_layers
         ),
         spec!("edit.pasteOver", "Paste over selection", "{}", true, paste_over),
-        spec!("edit.pasteReplace", "Paste to replace", "{ids?}", true, paste_replace),
+        spec!(
+            "edit.pasteReplace",
+            "Paste to replace",
+            "{ids?, svg? (SVG markup, as from another app: it replaces the layers instead of the copied layers, which stay copied)}",
+            true,
+            paste_replace
+        ),
         spec!("edit.copyProperties", "Copy properties", "{id?}", false, copy_props),
         spec!("edit.pasteProperties", "Paste properties", "{ids?}", true, paste_props),
         spec!(
@@ -384,11 +390,13 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "fill.add",
             "Add fill",
-            "{ids?, paint? | color? (default #D9D9D9 or white for frames), regions? (a vector's regions by index: their own fills, as the regions selected in edit mode)}",
+            "{ids?, paint? | color? (default #D9D9D9 or white for frames), replace? (true: it replaces every fill), regions? (a vector's regions by index: their own fills, as the regions selected in edit mode)}",
             true,
             |s, p| paint_list(s, p, true, true)
         ),
-        spec!("stroke.add", "Add stroke", "{ids?, paint? | color? (default black)}", true, |s, p| paint_list(s, p, false, true)),
+        spec!("stroke.add", "Add stroke", "{ids?, paint? | color? (default black), replace? (true: it replaces every stroke)}", true, |s, p| {
+            paint_list(s, p, false, true)
+        }),
         spec!("fill.remove", "Remove fill", "{ids?, index, regions?}", true, |s, p| paint_list(s, p, true, false)),
         spec!("stroke.remove", "Remove stroke", "{ids?, index}", true, |s, p| paint_list(s, p, false, false)),
         spec!(

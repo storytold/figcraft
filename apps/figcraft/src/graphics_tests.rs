@@ -16,17 +16,24 @@ use crate::graphics::{ATTEMPT_ENV, Attempt, Plan, STARTUP_FRAMES, WARP_ENV, appl
 const DEFAULTS: Backends = Backends::PRIMARY.union(Backends::GL);
 
 const fn normal(backends: Backends) -> Attempt {
-    Attempt { backends, lower: false }
+    Attempt { backends, lower: false, fast: false }
+}
+
+const fn fast(backends: Backends) -> Attempt {
+    Attempt { backends, lower: false, fast: true }
 }
 
 const fn lower(backends: Backends) -> Attempt {
-    Attempt { backends, lower: true }
+    Attempt { backends, lower: true, fast: false }
 }
 
 #[test]
-fn windows_starts_on_direct3d_then_vulkan_then_opengl_then_lower_requirements() {
+fn windows_starts_on_direct3d_then_the_other_gpu_then_vulkan_then_opengl_then_lower_requirements() {
     let list = attempts(None, true, false, DEFAULTS);
-    assert_eq!(list, [normal(Backends::DX12), normal(Backends::VULKAN), normal(Backends::GL), lower(Backends::DX12), lower(Backends::GL)]);
+    assert_eq!(
+        list,
+        [normal(Backends::DX12), fast(Backends::DX12), normal(Backends::VULKAN), normal(Backends::GL), lower(Backends::DX12), lower(Backends::GL)]
+    );
     assert!(!list[0].backends.contains(Backends::VULKAN), "a Vulkan driver that faults can't be picked at first");
 }
 
@@ -42,16 +49,16 @@ fn windows_never_starts_opengl_beside_direct3d_but_still_falls_back_to_it() {
 }
 
 #[test]
-fn linux_falls_back_to_opengl_then_lower_requirements() {
-    assert_eq!(attempts(None, false, false, DEFAULTS), [normal(DEFAULTS), normal(Backends::GL), lower(DEFAULTS)]);
+fn linux_falls_back_to_the_other_gpu_then_opengl_then_lower_requirements() {
+    assert_eq!(attempts(None, false, false, DEFAULTS), [normal(DEFAULTS), fast(DEFAULTS), normal(Backends::GL), lower(DEFAULTS)]);
     // OpenGL alone is tried once.
-    assert_eq!(attempts(None, false, false, Backends::GL), [normal(Backends::GL), lower(Backends::GL)]);
+    assert_eq!(attempts(None, false, false, Backends::GL), [normal(Backends::GL), fast(Backends::GL), lower(Backends::GL)]);
 }
 
 #[test]
-fn macos_has_no_opengl_so_it_only_lowers_the_requirements() {
-    assert_eq!(attempts(None, false, true, DEFAULTS), [normal(DEFAULTS), lower(DEFAULTS)]);
-    assert_eq!(attempts(None, false, true, Backends::METAL), [normal(Backends::METAL), lower(Backends::METAL)]);
+fn macos_has_no_opengl_so_it_tries_the_other_gpu_then_lower_requirements() {
+    assert_eq!(attempts(None, false, true, DEFAULTS), [normal(DEFAULTS), fast(DEFAULTS), lower(DEFAULTS)]);
+    assert_eq!(attempts(None, false, true, Backends::METAL), [normal(Backends::METAL), fast(Backends::METAL), lower(Backends::METAL)]);
 }
 
 #[test]
@@ -108,9 +115,8 @@ fn create_new(options: &WgpuConfiguration) -> Option<&WgpuSetupCreateNew> {
 
 #[test]
 fn every_attempt_compiles_with_fxc_and_leaves_the_indirect_validation_out() {
-    for attempt in [normal(Backends::DX12), lower(Backends::METAL)] {
+    for attempt in [normal(Backends::DX12), fast(Backends::VULKAN), lower(Backends::METAL)] {
         let mut options = WgpuConfiguration::default();
-        let power = create_new(&options).map(|c| c.power_preference);
         apply(&mut options, attempt);
         let create = create_new(&options).expect("eframe creates the instance");
         assert_eq!(create.instance_descriptor.backends, attempt.backends);
@@ -125,8 +131,10 @@ fn every_attempt_compiles_with_fxc_and_leaves_the_indirect_validation_out() {
             assert!(!create.instance_descriptor.flags.contains(InstanceFlags::VALIDATION_INDIRECT_CALL));
         }
         if std::env::var_os("WGPU_POWER_PREF").is_none() {
-            let want = if attempt.lower { Some(PowerPreference::LowPower) } else { power };
-            assert_eq!(Some(create.power_preference), want);
+            // The high-performance GPU of a laptop with two drew garbage under nouveau (#316), but
+            // it is still tried when the power-saving one fails.
+            let want = if attempt.fast { PowerPreference::HighPerformance } else { PowerPreference::LowPower };
+            assert_eq!(create.power_preference, want);
         }
     }
 }

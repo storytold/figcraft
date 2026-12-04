@@ -270,7 +270,7 @@ git clone https://github.com/storytold/craft-fonts ../craft-fonts
 
 If you clone it after a first build, run `cargo clean -p figcraft-text` once so the next build embeds the fonts.
 
-**Start from a template.** The home screen's Templates tab has eight starter files (a mobile app, a landing page, a dashboard, a design system starter, a wireframe kit, social post sizes, presentation slides and an icon set starter), also under File ▸ New from template…. They are built in code from original, synthetic content, so scripts and agents can open them too: `file.newFromTemplate {template}` ([`docs/mcp.md`](docs/mcp.md#starter-templates)).
+**Start from a template.** The home screen's Templates tab has eight starter files (a mobile app, a landing page, a dashboard, a design system starter, a wireframe kit, social post sizes, presentation slides and an icon set starter with 54 line icons), also under File ▸ New from template…. They are built in code from original, synthetic content, so scripts and agents can open them too: `file.newFromTemplate {template}` ([`docs/mcp.md`](docs/mcp.md#starter-templates)).
 
 For the web build, install [trunk](https://trunkrs.dev/) and run `cargo xtask wasm`.
 
@@ -302,7 +302,7 @@ know what sharing does:
   `collab.craftapps.dev`; you can set another one, or your own, in Preferences (and a build can
   ship without it: [`docs/releasing.md`](docs/releasing.md#the-default-server)). The file stays on
   the server after you stop sharing, until you remove it (Share ▸ Advanced ▸ Remove from server…)
-  or nobody has opened it for 30 days, when a public server deletes it.
+  or nobody has opened it for a while (14 days on the default server), when the server deletes it.
 - **It is not end-to-end encrypted.** The connection to the server is encrypted (TLS), but the
   server stores the file unencrypted and whoever runs the server can read it. Don't share
   confidential work through a server you don't trust; run your own

@@ -107,6 +107,10 @@ impl Backend for AsAgent<'_> {
     fn window_png(&mut self, window: u64) -> Result<Vec<u8>, String> {
         self.inner.window_png(window)
     }
+
+    fn agent_folders(&mut self) -> Result<Value, String> {
+        self.inner.agent_folders()
+    }
 }
 
 fn response(id: Value, result: Value) -> Value {

@@ -198,6 +198,26 @@ fn the_window_asks_for_the_cursor_of_the_tool_under_the_pointer() {
     assert_eq!(u.app.inspect()["cursor"], json!(null), "over the layers panel");
 }
 
+/// Where a hidden pointer wouldn't come back (Wayland without a cursor theme), the canvas still
+/// draws its cursor but keeps the system's pointer showing (#1578).
+#[test]
+fn a_drawn_cursor_keeps_the_pointer_where_it_cant_be_hidden() {
+    struct NoCursorTheme;
+    impl crate::Services for NoCursorTheme {
+        fn can_hide_pointer(&self) -> bool {
+            false
+        }
+    }
+    let mut u = Ui::new(Session::new());
+    u.app.services = Box::new(NoCursorTheme);
+    u.frame(vec![]);
+    let p = u.app.canvas.rect.center();
+    u.app.run("tool.set", json!({"tool": "rectangle"}));
+    let (icon, shown) = at(&mut u, p, &[], Modifiers::NONE);
+    assert_eq!(shown.as_deref(), Some("crosshair"), "the drawn cursor still shows");
+    assert_ne!(icon, CursorIcon::None, "the system pointer isn't hidden");
+}
+
 #[test]
 fn a_ruler_guide_keeps_its_own_cursor_under_the_tools() {
     let mut s = Session::new();

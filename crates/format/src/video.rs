@@ -17,11 +17,8 @@ use craft_video::{TrackDecoder, TrackDecoderOptions};
 /// The largest side of a video that plays.
 pub const MAX_SIDE: u32 = 8192;
 
-/// Whether `bytes` start like an MP4 or MOV file. HEIF and AVIF photos start with `ftyp` too;
-/// [`Clip::open`] tells them apart by their tracks (a still has no H.264 track).
-fn looks_like_movie(bytes: &[u8]) -> bool {
-    matches!(bytes.get(4..8), Some(b"ftyp" | b"moov" | b"mdat" | b"free" | b"wide"))
-}
+#[doc(inline)]
+pub use crate::movie::looks_like_movie;
 
 /// The file extensions a video is placed from.
 pub const EXTENSIONS: [&str; 3] = ["mp4", "mov", "m4v"];

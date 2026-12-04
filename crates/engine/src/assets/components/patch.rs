@@ -2,7 +2,7 @@ use super::diff::{
     binding_group, bound_differently, diff_groups, follow_boolean_defaults, follow_value_defaults, geometry_derived, rebound_groups, variable_groups,
 };
 use super::guard::{own_slot_content, relink_copy};
-use super::instances::{copy_group, field_group, sync_instance};
+use super::instances::{copy_group, field_group, sync_instance_from};
 use super::sync::insert_linked;
 use super::{
     BTreeMap, BTreeSet, Document, MAX_DEPTH, Node, NodeId, NodeKind, default_instance_name, holds_content, inside_instance, owning_component,
@@ -74,7 +74,7 @@ pub fn sync_after_edit(doc: &mut Document, before: &Document, changed: &[NodeId]
     }
     for r in resync {
         if doc.contains(r) {
-            sync_instance(doc, r);
+            sync_instance_from(doc, r, Some(before));
             if let Some(c) = owning_component(doc, r) {
                 comps.insert(c);
             }
@@ -94,7 +94,7 @@ pub fn sync_after_edit(doc: &mut Document, before: &Document, changed: &[NodeId]
     }
     // 3. Instances of changed components follow; an instance inside another component makes that
     //    one change too.
-    rebuild_instances(doc, &comps);
+    rebuild_instances(doc, &comps, Some(before));
 }
 
 /// Slot content changes: layers added, removed or reordered in a slot become the instance's own.
@@ -509,7 +509,7 @@ fn sized_own(n: &Node) -> bool {
 
 /// Rebuild every instance of `comps` (and of the components that hold those instances, and so on
 /// outwards), each outermost instance once, inner components first.
-pub(super) fn rebuild_instances(doc: &mut Document, comps: &BTreeSet<NodeId>) {
+pub(super) fn rebuild_instances(doc: &mut Document, comps: &BTreeSet<NodeId>, before: Option<&Document>) {
     if comps.is_empty() {
         return;
     }
@@ -551,7 +551,7 @@ pub(super) fn rebuild_instances(doc: &mut Document, comps: &BTreeSet<NodeId>) {
     order.sort();
     for (_, r) in order {
         if doc.contains(r) {
-            sync_instance(doc, r);
+            sync_instance_from(doc, r, before);
         }
     }
 }

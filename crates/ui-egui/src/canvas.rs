@@ -49,6 +49,7 @@ pub mod measure_overlay;
 pub mod proto_canvas;
 pub mod render_worker;
 pub(crate) mod selection_spacing;
+pub mod variant_add;
 pub mod widget_bar;
 
 pub struct CanvasState {
@@ -609,6 +610,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     crate::board_connect::show(app, &ctx);
     crate::board_facilitate::show(app, &ctx, rect);
     crate::widget_bar::show(app, &ctx);
+    crate::variant_add::show(app, &ctx);
     crate::selection_spacing::draw(app, &painter);
     crate::comments::draw(app, &painter);
     crate::live_text::draw(app, &painter);
@@ -633,7 +635,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
         {
             shown = crate::cursors::ink(tip);
         }
-        shown.show(&ctx, at);
+        shown.show(&ctx, at, app.services.can_hide_pointer());
         if shown == crate::cursors::Shown::Drawn(crate::cursors::Glyph::Eyedropper)
             && let Some(c) = app.canvas.pixel_under(app.to_page(at), app.session.ds().ok().map(|ds| (ds.uid, ds.page)), bg)
         {

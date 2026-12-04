@@ -107,7 +107,7 @@ impl Session {
         };
         let (u, r) = client.history_len();
         let did = if back { r > redo } else { u > undo };
-        let doc = Arc::new(client.document().clone());
+        let doc = super::events::with_own_library(&self.docs, uid, client.document().clone());
         if did {
             live.synced = Some(doc.clone());
         }
@@ -232,7 +232,7 @@ impl Session {
         if changed_main {
             let Some(live) = self.live.sessions.get_mut(&id) else { return };
             let Some(client) = live.client.as_mut() else { return };
-            let doc = Arc::new(client.document().clone());
+            let doc = super::events::with_own_library(&self.docs, uid, client.document().clone());
             // Edits the server refused were rolled back: say why (the UI's toast).
             let notices: Vec<String> = client.take_notices().iter().map(figcraft_collab::Notice::message).collect();
             live.synced = Some(doc.clone());
@@ -278,9 +278,10 @@ impl Session {
     /// it or quitting doesn't ask. Not for a session an app hosts (nothing keeps it once the host
     /// leaves), a file with an expiry time (a public server keeps no backups), a branch tab,
     /// versions or a local file the tab has (they stay on this computer), or edits that are
-    /// unconfirmed, deferred or held.
+    /// unconfirmed, deferred or held. Also notes when the server last confirmed everything.
     pub(super) fn live_kept(&mut self, id: SessionId) {
-        let Some(live) = self.live.get(id) else { return };
+        let Some(live) = self.live.sessions.get_mut(&id) else { return };
+        live.note_confirmed();
         let kept = live.status == Status::Live && live.hosting.as_ref().is_some_and(|h| h.expires.is_none());
         let confirmed = live.client.as_ref().is_some_and(|c| c.pending() == 0) && live.deferred.is_empty() && live.hold == 0;
         let (Some(uid), Some(synced)) = (live.doc_uid, live.synced.clone()) else { return };
@@ -434,6 +435,7 @@ impl Session {
                     "fileName": info.map(|i| i.file_name.as_str()),
                     "link": o.invite().0,
                     "peers": o.peers.len(),
+                    "upload": o.upload(),
                 })
             })
             .collect();
@@ -481,6 +483,8 @@ impl Session {
             "spotlight": l.spotlight,
             "spotlighting": l.spotlighting,
             "syncing": l.syncing(),
+            "upload": l.upload(),
+            "confirmedAt": l.confirmed_at,
             "document": self.live_index(l),
             "editing": mine,
             "peers": peers,

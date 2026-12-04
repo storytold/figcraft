@@ -163,6 +163,26 @@ pub struct Prefs {
     /// in force.
     #[serde(skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "crate::keymap::read_custom")]
     pub shortcuts: BTreeMap<String, Vec<String>>,
+    /// What agents the ArtCraft Launcher's switch lets into the open window may do (`pref.agents`,
+    /// the Agents page of Preferences): the port they connect on, the folders they open from and
+    /// save to, and what `figcraft-cli mcp` does while FigCraft is closed. `figcraft-cli` reads the
+    /// same key from the saved preferences.
+    #[serde(skip_serializing_if = "is_default_agents", deserialize_with = "read_agents")]
+    pub agents: AgentSettings,
+}
+
+/// The agent settings every Craft app saves (camelCase: `controlPort`, `readRoot`, `writeRoot`,
+/// `whenAppClosed`).
+pub use craft_control::agents::{AgentSettings, WhenAppClosed};
+
+fn is_default_agents(a: &AgentSettings) -> bool {
+    *a == AgentSettings::default()
+}
+
+/// Reads the saved agent settings; anything that doesn't read as them reads as the defaults, so a
+/// settings file edited by hand never costs the other preferences.
+fn read_agents<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<AgentSettings, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(d)?).unwrap_or_default())
 }
 
 /// Recently run actions kept for the Actions palette (newest first).
@@ -216,6 +236,7 @@ impl Default for Prefs {
             recent_actions: Vec::new(),
             team_libraries: Vec::new(),
             shortcuts: BTreeMap::new(),
+            agents: AgentSettings::default(),
         }
     }
 }

@@ -50,6 +50,45 @@ fn a_background_save_from_a_branch_tab_writes_the_branch_as_edited() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// A session on the tab of a branch of a file saved at `path`, and the id of its rectangle.
+fn on_a_branch(path: &str) -> (Session, u64) {
+    let mut s = Session::new();
+    let r = s.execute("shape.rectangle", &json!({"width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    s.execute("file.save", &json!({"path": path})).unwrap();
+    s.execute("branch.create", &json!({"name": "Explore"})).unwrap();
+    (s, r)
+}
+
+#[test]
+fn a_branch_tab_edited_while_its_file_is_written_stays_unsaved() {
+    let path = file("branch-edited");
+    let (mut s, r) = on_a_branch(&path);
+    save_in_background(&mut s, json!({}), |s| {
+        s.execute("node.set", &json!({"id": r, "props": {"name": "Edited while writing"}})).unwrap();
+    });
+    let head = || figcraft_format::load_file_with_versions(std::path::Path::new(&path)).unwrap().branches.remove(0).head;
+    assert_ne!(head().node(NodeId(r)).unwrap().name, "Edited while writing");
+    assert!(s.ds().unwrap().is_dirty(), "the branch edit made while writing is not in the file");
+
+    s.execute("file.save", &json!({})).unwrap();
+    assert_eq!(head().node(NodeId(r)).unwrap().name, "Edited while writing");
+    assert!(!s.ds().unwrap().is_dirty());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn a_version_saved_on_a_branch_tab_while_its_file_is_written_is_in_the_next_save() {
+    let path = file("branch-version");
+    let (mut s, _) = on_a_branch(&path);
+    save_in_background(&mut s, json!({}), |s| {
+        s.execute("file.saveVersion", &json!({"name": "While writing"})).unwrap();
+    });
+    s.execute("file.save", &json!({})).unwrap();
+    let loaded = figcraft_format::load_file_with_versions(std::path::Path::new(&path)).unwrap();
+    assert!(loaded.branches[0].versions.iter().any(|v| v.name == "While writing"), "the branch's version was saved");
+    let _ = std::fs::remove_file(&path);
+}
+
 #[test]
 fn a_file_changed_on_disk_while_it_is_written_is_not_replaced() {
     let path = file("changed");

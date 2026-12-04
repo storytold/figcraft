@@ -271,7 +271,10 @@ impl<'d> Exporter<'d> {
         }
         let mut root_changed = changed(root_mine, &root_theirs);
         self.bound_override_interactions(n, &mut root_changed);
-        of.extend(root_changed.into_iter().filter(|(k, v)| *k == "size" || !follows(k, v, &root_theirs)));
+        // With a scale factor every size is the main's times it, and a reader applies the factor
+        // to overrides too (#2936): the size then follows, from the instance's own and derived ones.
+        let own_size = |k: &str| k == "size" && factor.is_none();
+        of.extend(root_changed.into_iter().filter(|(k, v)| own_size(k) || !follows(k, v, &root_theirs)));
         if of.len() > 1 {
             overrides.push(o(of));
         }
@@ -283,7 +286,7 @@ impl<'d> Exporter<'d> {
             for (k, v) in r.changed {
                 let follows = follows(k, &v, &r.theirs);
                 // A nested instance's size is its own to set, as is a size the layer overrides.
-                if follows && r.sized && k == "size" {
+                if follows && r.sized && own_size(k) {
                     of.push((k, v.clone()));
                 }
                 if follows { &mut df } else { &mut of }.push((k, v));

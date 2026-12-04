@@ -322,6 +322,10 @@ impl Backend for Headless {
         "headless (in-process engine session; no window)".into()
     }
 
+    fn agent_folders(&mut self) -> Result<Value, String> {
+        Ok(figcraft_engine::file_access::folders_answer(figcraft_engine::file_access::current().as_deref()))
+    }
+
     fn render_png(&mut self, ids: &[u64], scale: f64) -> Result<Vec<u8>, String> {
         let scale = if scale.is_finite() && scale > 0.0 { scale.min(64.0) } else { 1.0 };
         let page = self.session.page().map_err(|e| e.to_string())?;

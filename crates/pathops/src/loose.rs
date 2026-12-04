@@ -5,7 +5,7 @@
 //! reads equally thick.
 
 use figcraft_doc::{StrokeAlign, StrokeProps, VectorNetwork, WindingRule};
-use figcraft_geom::kurbo::{BezPath, Circle, ParamCurve as _, ParamCurveDeriv as _, Point, Shape as _, Vec2};
+use figcraft_geom::kurbo::{BezPath, Circle, ParamCurve as _, ParamCurveDeriv as _, Point, Rect, Shape as _, Vec2};
 
 /// Where a segment lies relative to the network's fill.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -17,6 +17,9 @@ enum Place {
     Within,
     /// Outside the fill: filled on neither side.
     Beyond,
+    /// On its own region's outline, but under another region's fill: shapes laid over one another
+    /// (a flattened selection) are one shape, outlined where the fill ends (#2982).
+    Covered,
 }
 
 /// The stroke of `net` aligned `align` (Inside or Outside) at `props`' weight, or `None` when every
@@ -36,6 +39,24 @@ pub(crate) fn outline(net: &VectorNetwork, props: &StrokeProps, align: StrokeAli
     // A segment is placed by what is filled beside its middle, a little way off to either side:
     // the loops alone don't say (a loop inside another of the same direction bounds nothing).
     let uses = loop_uses(net);
+    // Each region's own outline and fill rule, by the segments in it, when there are several.
+    let regions: Vec<Option<(BezPath, bool)>> = if net.regions.len() > 1 {
+        (0..net.regions.len()).map(|r| net.region_path(r).map(|p| (p, net.regions[r].winding == WindingRule::EvenOdd))).collect()
+    } else {
+        Vec::new()
+    };
+    let mut owner = vec![None; net.segments.len()];
+    for (r, i) in net.regions.iter().enumerate().flat_map(|(r, region)| region.loops.iter().flatten().map(move |i| (r, *i))) {
+        if let Some(o @ None) = owner.get_mut(i) {
+            *o = Some(r);
+        }
+    }
+    // Whether segment `i`'s region alone is filled on one side of it only (`a`, `b`).
+    let own_edge = |i: usize, a: Point, b: Point| {
+        let Some(Some((path, eo))) = owner.get(i).copied().flatten().and_then(|r| regions.get(r)) else { return false };
+        let filled = |p: Point| if *eo { path.winding(p) % 2 != 0 } else { path.winding(p) != 0 };
+        filled(a) != filled(b)
+    };
     let beside = |rows: &Rows| -> Vec<Place> {
         let filled = |w: i32| if even_odd { w % 2 != 0 } else { w != 0 };
         (0..net.segments.len())
@@ -61,6 +82,7 @@ pub(crate) fn outline(net: &VectorNetwork, props: &StrokeProps, align: StrokeAli
                     let (one, other) = (rows.winding(at + side), rows.winding(at - side));
                     if (one - other).rem_euclid(2) as usize == used % 2 {
                         return match (filled(one), filled(other)) {
+                            (true, true) if used % 2 == 1 && own_edge(i, at + side, at - side) => Place::Covered,
                             (true, true) => Place::Within,
                             (false, false) => Place::Beyond,
                             _ => Place::Edge,
@@ -81,8 +103,9 @@ pub(crate) fn outline(net: &VectorNetwork, props: &StrokeProps, align: StrokeAli
     // Where asking the fill that often would cost too much (thousands of shapes level with one
     // another), the loops place the segments: once in them the outline, more often a line
     // shared by regions, in none a line that is stroked on its centre and never cut.
-    let places: Vec<Place> = match Rows::new(&fill, net.segments.len() * 2) {
-        Some(rows) => beside(&rows),
+    let rows = Rows::new(&fill, net.segments.len() * 2);
+    let places: Vec<Place> = match &rows {
+        Some(rows) => beside(rows),
         None => uses
             .iter()
             .map(|u| match u {
@@ -92,7 +115,11 @@ pub(crate) fn outline(net: &VectorNetwork, props: &StrokeProps, align: StrokeAli
             })
             .collect(),
     };
-    if places.iter().all(|p| *p == Place::Edge) {
+    // Regions over one another (#2982): their outlines run through the fill where they overlap,
+    // wholly or in part, so the fill's own outline is the one aligned. Only regions whose boxes
+    // meet can overlap, and not past the rows' budget: the union sweeps the whole fill.
+    let merged = if rows.is_some() && boxes_meet(&regions) { merged_outline(net, &places, &fill, even_odd) } else { None };
+    if merged.is_none() && places.iter().all(|p| *p == Place::Edge) {
         return None;
     }
     let part = |keep: &dyn Fn(Place) -> bool| -> VectorNetwork {
@@ -112,9 +139,13 @@ pub(crate) fn outline(net: &VectorNetwork, props: &StrokeProps, align: StrokeAli
         crate::centred(&net.stroke_path(), styled.as_ref(), width, props)
     };
     let op = if align == StrokeAlign::Inside { linesweeper::BinaryOp::Intersection } else { linesweeper::BinaryOp::Difference };
-    let edge = crate::clip(centred(&part(&|p| p == Place::Edge), w * 2.0), &fill, even_odd, op);
+    let aligned = match &merged {
+        Some(o) => centred(o, w * 2.0),
+        None => centred(&part(&|p| matches!(p, Place::Edge | Place::Covered)), w * 2.0),
+    };
+    let edge = crate::clip(aligned, &fill, even_odd, op);
     // The other segments are stroked together, so a join between two of them stays a join.
-    let others = centred(&part(&|p| p != Place::Edge), w);
+    let others = centred(&part(&|p| matches!(p, Place::Within | Place::Beyond)), w);
     let lines = if align == StrokeAlign::Inside { trimmed(net, &places, &others, &fill, even_odd, &centred, props) } else { others };
     // One area without overlaps, as the even-odd rule the aligned strokes are filled by needs.
     let joined =
@@ -124,6 +155,62 @@ pub(crate) fn outline(net: &VectorNetwork, props: &StrokeProps, align: StrokeAli
         all.extend(lines.elements().iter().copied());
         all
     }))
+}
+
+/// Whether two of `regions`' bounding boxes meet (touching counts), swept left to right.
+pub(crate) fn boxes_meet(regions: &[Option<(BezPath, bool)>]) -> bool {
+    use std::cmp::Reverse;
+    // A number as an integer in the order `total_cmp` gives (-0 as 0).
+    let ord = |v: f64| {
+        let b = (v + 0.0).to_bits() as i64;
+        b ^ (((b >> 63) as u64) >> 1) as i64
+    };
+    let mut boxes: Vec<Rect> = regions.iter().flatten().map(|(p, _)| p.bounding_box()).collect();
+    boxes.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+    // The boxes the sweep is in, bottom by top. None of them meet yet, so they are apart up and
+    // down too: only the one with the last top above a new box's bottom can reach it.
+    let mut open = std::collections::BTreeMap::new();
+    let mut ends = std::collections::BinaryHeap::new();
+    for b in boxes {
+        while let Some(&Reverse((x1, y0))) = ends.peek() {
+            if x1 >= ord(b.x0) {
+                break;
+            }
+            ends.pop();
+            open.remove(&y0);
+        }
+        if open.range(..=ord(b.y1)).next_back().is_some_and(|(_, y1)| *y1 >= b.y0) {
+            return true;
+        }
+        open.insert(ord(b.y0), b.y1);
+        ends.push(Reverse((ord(b.x1), ord(b.y0))));
+    }
+    false
+}
+
+/// The outline of `fill` as a network, when the network's regions overlap: a segment lies under
+/// another region's fill, or the outline has a point that is none of the network's (where two
+/// regions' edges cross: the outline keeps the others as they are). Its points take the joins of
+/// the network's points they are, so a corner that stays on the outline keeps its own join.
+fn merged_outline(net: &VectorNetwork, places: &[Place], fill: &BezPath, even_odd: bool) -> Option<VectorNetwork> {
+    let mut merged = VectorNetwork::from_path(&crate::simplify_with_rule(fill, even_odd).ok()?);
+    let key = |p: Point| ((p.x + 0.0).to_bits(), (p.y + 0.0).to_bits());
+    // Points of several regions at one place: the one with a join of its own gives it.
+    let mut joins = std::collections::HashMap::new();
+    for v in &net.vertices {
+        let join = joins.entry(key(v.point())).or_insert(None);
+        if v.join.is_some() {
+            *join = v.join;
+        }
+    }
+    let mut crossed = places.contains(&Place::Covered);
+    for v in &mut merged.vertices {
+        match joins.get(&key(v.point())) {
+            Some(join) => v.join = *join,
+            None => crossed = true,
+        }
+    }
+    crossed.then_some(merged)
 }
 
 /// `others` (the stroke of the segments that are not the outline) for an inside stroke: without
@@ -176,7 +263,7 @@ fn trimmed(
         VectorNetwork { vertices, segments, regions: Vec::new() }
     };
     let touching = centred(&part(&|i| touches.get(i) == Some(&true)), w);
-    let rest = centred(&part(&|i| touches.get(i) == Some(&false) && places.get(i) != Some(&Place::Edge)), w);
+    let rest = centred(&part(&|i| touches.get(i) == Some(&false) && matches!(places.get(i), Some(Place::Within | Place::Beyond))), w);
     use linesweeper::BinaryOp::{Difference, Intersection};
     let past = if even_odd {
         crate::simplify(&touching).and_then(|s| crate::binary_by(&s, fill, linesweeper::FillRule::EvenOdd, Difference))

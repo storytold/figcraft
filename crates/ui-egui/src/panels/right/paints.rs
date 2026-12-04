@@ -101,12 +101,13 @@ pub(super) fn appearance(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[N
                 CornerStyle::Round => tr("Round|corner"),
                 CornerStyle::Chamfer => tr("Chamfered|corner"),
                 CornerStyle::Concave => tr("Concave|corner"),
+                CornerStyle::Notch => tr("Notched|corner"),
             };
             widgets::sublabels(ui, tr("Corner style"), None);
             row(ui, 32.0, |ui| {
                 let resp = widgets::dropdown(ui, style.map(label).unwrap_or(tr("Mixed")), col * 2.0 + 8.0, Some(Icon::CornerRadius));
                 menu_popup(&resp).show(|ui| {
-                    for choice in [CornerStyle::Round, CornerStyle::Chamfer, CornerStyle::Concave] {
+                    for choice in [CornerStyle::Round, CornerStyle::Chamfer, CornerStyle::Concave, CornerStyle::Notch] {
                         if menu_check(ui, style == Some(choice), label(choice), "") {
                             app.set_props(&ids, json!({"cornerStyle": choice}));
                             ui.close();
@@ -369,11 +370,11 @@ pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
     let (clicked, header) = widgets::section_header_resp(ui, title, &buttons, empty);
     if let Some(i) = clicked {
         if buttons.get(i).is_some_and(|(icon, _)| *icon == Icon::Plus) {
-            // The new paint goes on top; open its picker. A mixed selection has no one index to edit.
-            if app.run(if fills { "fill.add" } else { "stroke.add" }, json!({"ids": ids})).is_some()
-                && let Some(l) = &list
-            {
-                app.open_picker(crate::colorpicker::PickerTarget::Paint { fills, index: l.len(), ids: ids.clone() }, Some(header.rect));
+            // The new paint goes on top and its picker opens; on a mixed selection it replaces every
+            // layer's paints, so the one paint they then share is edited across them all (#2973).
+            if app.run(if fills { "fill.add" } else { "stroke.add" }, json!({"ids": ids, "replace": list.is_none()})).is_some() {
+                let index = list.as_ref().map_or(0, |l| l.len());
+                app.open_picker(crate::colorpicker::PickerTarget::Paint { fills, index, ids: ids.clone() }, Some(header.rect));
             }
         } else {
             style_picker::open(app, ui, &ids, slot);
@@ -556,7 +557,18 @@ fn paint_row(
             match &display.kind {
                 PaintKind::Solid { .. } if bound.is_some() => {
                     let (key, name) = bound.clone().unwrap_or_default();
-                    crate::variable_ui::paint_chip(app, child, &ids, &key, &name, text_r, Id::unique(("bound_paint", fills, i)));
+                    if crate::variable_ui::paint_chip(app, child, &ids, &key, &name, text_r, Id::unique(("bound_paint", fills, i))) {
+                        // The only paint opens the style picker the section's Styles button does (styles
+                        // and colour variables); one of several opens the variable picker for itself.
+                        let only = app.session.doc().ok().is_some_and(|d| {
+                            ids.iter().all(|id| d.node(*id).is_some_and(|n| if fills { n.fills.len() } else { n.strokes.len() } == 1))
+                        });
+                        if only {
+                            style_picker::open(app, child, &ids, if fills { StyleSlot::Fill } else { StyleSlot::Stroke });
+                        } else {
+                            crate::variable_ui::open(child, &ids, &key, VariableType::Color, text_r.left_bottom());
+                        }
+                    }
                 }
                 PaintKind::Solid { color } => {
                     let hex = shown.unwrap_or(*color).to_hex();
