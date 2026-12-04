@@ -297,9 +297,10 @@ fn author(s: &Session, p: &Value) -> String {
 /// (not an AI agent acting for them) whose profile signed as `You` until a real name replaced it
 /// (`Prefs::was_default_name`). A profile that always had a name, other people and agents get none.
 ///
-/// Views only: threads signed or @mentioning `You` stay in Mine, and `@You` reports `you`. A file
-/// can't say which `You` wrote a message, so the alias never lets anyone edit, delete, react or
-/// mark read under it; those act under the name they are given.
+/// Views only: threads signed or @mentioning `You` stay in Mine (so their pins drag like the
+/// person's own, which grants nothing: `comment.move` checks no author), and `@You` reports `you`.
+/// A file can't say which `You` wrote a message, so the alias never lets anyone edit, delete, react
+/// or mark read under it; those act under the name they are given.
 pub fn legacy_default(s: &Session, who: &str) -> Option<&'static str> {
     (s.prefs.was_default_name && s.agent.is_none() && who == user_name(s) && who != DEFAULT_AUTHOR).then_some(DEFAULT_AUTHOR)
 }
