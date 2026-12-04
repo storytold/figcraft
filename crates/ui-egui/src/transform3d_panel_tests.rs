@@ -9,7 +9,7 @@ use figcraft_doc::{EffectKind, NodeId, Transform3D};
 use figcraft_engine::Session;
 use serde_json::json;
 
-use crate::field_tests::{field, type_into};
+use crate::field_tests::{field, scrub, type_into};
 use crate::layers_drag_tests::Ui;
 
 fn id(v: serde_json::Value) -> NodeId {
@@ -125,7 +125,7 @@ fn the_panel_edits_the_whole_effect_and_reset_restores_its_defaults() {
     let (mut u, r) = setup_single();
     open(&mut u, 0);
 
-    type_into(&mut u, "Z", "45", Key::Enter);
+    type_into(&mut u, "Rotation Z", "45", Key::Enter);
     assert_eq!(transform(&u, r).rotation, [0.0, 0.0, 45.0]);
 
     type_into(&mut u, "Depth", "100", Key::Enter);
@@ -181,8 +181,8 @@ fn a_mixed_selection_shows_mixed_and_keeps_each_layers_other_values() {
     assert_eq!((tb.depth, tb.rotation, tb.origin, tb.backface), (25.0, [0.0, 30.0, 0.0], [50.0, 50.0], true));
 
     // Z is 0 on both layers, so it is shared even though X and Y differ.
-    assert_eq!(field(&mut u, "Z").1, "0°");
-    type_into(&mut u, "Z", "10", Key::Enter);
+    assert_eq!(field(&mut u, "Rotation Z").1, "0°");
+    type_into(&mut u, "Rotation Z", "10", Key::Enter);
     let ta = transform(&u, a);
     let tb = transform(&u, b);
     assert_eq!(ta.rotation, [45.0, 0.0, 10.0]);
@@ -198,6 +198,15 @@ fn a_mixed_selection_shows_mixed_and_keeps_each_layers_other_values() {
     assert_eq!((ta.origin, tb.origin), ([0.0, 0.0], [0.0, 0.0]));
     assert_eq!((ta.rotation, ta.depth), ([45.0, 0.0, 10.0], 25.0));
     assert_eq!((tb.rotation, tb.depth), ([0.0, 30.0, 10.0], 25.0));
+}
+
+#[test]
+fn scrubbing_a_rotation_field_right_decreases_it() {
+    let (mut u, r) = setup_single();
+    open(&mut u, 0);
+    scrub(&mut u, "Rotation X", 40.0, Modifiers::NONE);
+    let got = transform(&u, r).rotation[0];
+    assert!(got < 0.0, "an angle field subtracts when scrubbed right, got {got}");
 }
 
 #[test]

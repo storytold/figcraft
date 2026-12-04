@@ -89,7 +89,7 @@ fn a_transform3d_field_sets_the_whole_effect_and_keeps_its_other_values() {
 
     // Rotation Z.
     scroll_to(&mut u, field_id(0, "rotationZ"));
-    type_into(&mut u, "Z", "45", Key::Enter);
+    type_into(&mut u, "Rotation Z", "45", Key::Enter);
     assert_eq!(transform(&u, r).rotation, [0.0, 0.0, 45.0]);
 
     // Depth, in document units, accepted above 100.

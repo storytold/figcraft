@@ -337,11 +337,16 @@ fn controls(ui: &mut Ui, app: &mut FigApp, targets: &[(NodeId, Effect)], i: usiz
     widgets::sublabels(ui, tr("Rotation"), None);
     row(ui, 32.0, |ui| {
         let third = ((ui.available_width() - 2.0 * GUTTER) / 3.0).max(40.0);
-        let edit = widgets::number_field(ui, Id::unique(("fx", "rotationX", i)), Lead::Text("X"), rotation[0], "°", third, 1.0);
+        let group = tr("Rotation");
+        let (x_name, y_name, z_name) = (format!("{group} X"), format!("{group} Y"), format!("{group} Z"));
+        let edit =
+            widgets::number_field_scrub_down(ui, Id::unique(("fx", "rotationX", i)), Lead::Text("X"), rotation[0], "°", third, 1.0, Some(&x_name));
         apply(app, targets, i, edit, &|t, v| t.rotation[0] = v);
-        let edit = widgets::number_field(ui, Id::unique(("fx", "rotationY", i)), Lead::Text("Y"), rotation[1], "°", third, 1.0);
+        let edit =
+            widgets::number_field_scrub_down(ui, Id::unique(("fx", "rotationY", i)), Lead::Text("Y"), rotation[1], "°", third, 1.0, Some(&y_name));
         apply(app, targets, i, edit, &|t, v| t.rotation[1] = v);
-        let edit = widgets::number_field(ui, Id::unique(("fx", "rotationZ", i)), Lead::Text("Z"), rotation[2], "°", third, 1.0);
+        let edit =
+            widgets::number_field_scrub_down(ui, Id::unique(("fx", "rotationZ", i)), Lead::Text("Z"), rotation[2], "°", third, 1.0, Some(&z_name));
         apply(app, targets, i, edit, &|t, v| t.rotation[2] = v);
     });
     row(ui, 32.0, |ui| {

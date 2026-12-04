@@ -150,6 +150,9 @@ Opening a 3D effect row's settings draws a floating panel titled **3D transform*
 carries Rotation X/Y/Z, Depth, the 3×3 origin grid with Origin X/Y percentages, and the **Show back
 face** switch. Escape closes it.
 
+Dragging a rotation field's label sideways follows Figma's angle direction: to the right
+**decreases** the angle, to the left increases it. Typing a value is unchanged.
+
 The cube preview shows the layer as one highlighted face; the other cube faces are transparent with
 edge lines, and the preview follows the current rotation. The origin dot stays at the centre of the
 preview, and the layer face is positioned so the point at Origin X/Y on that face is the centre:
@@ -261,8 +264,8 @@ session in the running app. The automated tests are:
   other values.
 - `crates/ui-egui/src/widgets/origin_grid.rs` and `crates/ui-egui/src/transform3d_panel_tests.rs`:
   the 3×3 preset mapping, click/keyboard selection, the floating panel opening and closing, reset,
-  mixed values, per-layer edits, the back-face switch and the cube preview's horizontal/vertical
-  drag, origin-on-face placement, identity face and taller layout.
+  mixed values, per-layer edits, the back-face switch, the cube preview's horizontal/vertical
+  drag, origin-on-face placement, identity face, taller layout and the reverse angle scrub.
 - `crates/ui-egui/src/canvas/gizmo3d_tests.rs` and `crates/ui-egui/src/canvas/outline_tests.rs`:
   the three true projected rings and their identity/rotated orientations, hover/active glow and
   thickness, ring drags that follow the projected curve and compose a world-axis rotation, the
