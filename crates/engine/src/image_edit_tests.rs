@@ -388,3 +388,74 @@ fn a_failed_batch_leaves_its_save_to_be_taken_in_again() {
     assert_eq!(sync(&mut s)["updated"].as_array().unwrap().len(), 1);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn a_waiting_save_goes_in_once_an_undo_tells_its_fill_apart() {
+    let dir = folder("held-undo");
+    let (mut s, id) = two_identical_fills();
+    let path = dir.join("edit.png").to_string_lossy().into_owned();
+    s.execute("image.editInPhotoCraft", &json!({"ids": [id], "index": 0, "path": path})).unwrap();
+    let original = images(&s, id);
+    s.execute("fill.remove", &json!({"ids": [id], "index": 0})).unwrap();
+    save(&path, &png(2));
+    assert!(sync(&mut s)["errors"][0].as_str().unwrap().contains("the save waits"));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(edits_saved(&s), "the fill can be told apart again, so the waiting save is due");
+    assert_eq!(sync(&mut s)["updated"].as_array().unwrap().len(), 1);
+    let now = images(&s, id);
+    assert!(now[0] != original[0] && now[1] == original[1], "the save went into the linked fill only");
+    assert!(!edits_saved(&s));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_file_a_failed_batch_wrote_is_not_taken_in_as_a_save() {
+    let dir = folder("batch-write");
+    let (mut s, id) = placed();
+    let path = dir.join("edit.png").to_string_lossy().into_owned();
+    s.execute("image.editInPhotoCraft", &json!({"ids": [id], "path": path})).unwrap();
+    let original = shown(&s, id);
+    let failed = s.execute(
+        "command.batch",
+        &json!({"commands": [
+            {"command": "image.replace", "params": {"ids": [id], "data": base64::engine::general_purpose::STANDARD.encode(png(2))}},
+            {"command": "image.editInPhotoCraft", "params": {"ids": [id], "path": path}},
+            {"command": "node.set", "params": {"id": 999999, "props": {"name": "must fail"}}}
+        ]}),
+    );
+    assert!(failed.is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), png(2), "the batch's write stays on disk");
+    assert!(!edits_saved(&s), "but it is no save of the user's");
+    assert!(sync(&mut s)["updated"].as_array().unwrap().is_empty());
+    assert_eq!(shown(&s, id), original, "so the rolled-back image doesn't come back");
+    save(&path, &png(3));
+    assert_eq!(sync(&mut s)["updated"].as_array().unwrap().len(), 1, "a later save still goes in");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_failed_batch_s_write_over_a_waiting_save_is_not_taken_in_either() {
+    let dir = folder("batch-held");
+    let (mut s, id) = two_identical_fills();
+    let path = dir.join("edit.png").to_string_lossy().into_owned();
+    s.execute("image.editInPhotoCraft", &json!({"ids": [id], "index": 0, "path": path})).unwrap();
+    s.execute("fill.remove", &json!({"ids": [id], "index": 0})).unwrap();
+    save(&path, &png(2));
+    assert!(sync(&mut s)["errors"][0].as_str().unwrap().contains("the save waits"));
+    s.execute("edit.undo", &json!({})).unwrap();
+    let original = images(&s, id);
+    let failed = s.execute(
+        "command.batch",
+        &json!({"commands": [
+            {"command": "image.replace", "params": {"ids": [id], "index": 0, "data": base64::engine::general_purpose::STANDARD.encode(png(3))}},
+            {"command": "image.editInPhotoCraft", "params": {"ids": [id], "index": 0, "path": path}},
+            {"command": "node.set", "params": {"id": 999999, "props": {"name": "must fail"}}}
+        ]}),
+    );
+    assert!(failed.is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), png(3), "the batch wrote over the waiting save");
+    assert!(!edits_saved(&s), "and its write is no save of the user's");
+    assert!(sync(&mut s)["updated"].as_array().unwrap().is_empty());
+    assert_eq!(images(&s, id), original, "so the rolled-back image doesn't come back");
+    let _ = std::fs::remove_dir_all(dir);
+}
