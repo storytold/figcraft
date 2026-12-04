@@ -11,10 +11,21 @@ The app listens on `127.0.0.1:<port>` only. Each connection carries **newline-de
 one request object per line, one reply line per request, in order.
 
 ```text
-request:  {"id": 1, "method": "engine.execute", "params": {...}}
+request:  {"id": 1, "method": "engine.execute", "params": {...}, "token": "…"}
 reply:    {"id": 1, "ok": true, "result": ...}
           {"id": 1, "ok": false, "error": "message"}
 ```
+
+**The token.** Each launch makes a random token and writes it to a file only the user can read:
+`<settings folder>/control/<port>.token` for `--control PORT` (`FIGCRAFT_CONTROL_DIR` names another
+folder), `<settings folder>/agent-control.token` for the port the ArtCraft Launcher's agents switch
+opens (named, with the port, in `agent-connection.json`). `FIGCRAFT_CONTROL_TOKEN` (at least 32
+characters) sets it instead, for harnesses and sandboxes whose clients can't read the file. A
+connection's first request carries it as `"token"`; later ones may. A first request without it, or
+with another, gets an error and the connection ends before anything is queued; so does a connection
+that sends nothing for 5 s. The port is bound before the file is written, so a second launch on a
+taken port leaves the running app's token alone, and an app that can't write the file doesn't
+listen.
 
 Requests are queued and run on the UI thread at the start of the next frame, so replies reflect the
 real UI state. A request that the UI doesn't answer within 60 s gets a timeout error that says what
@@ -32,8 +43,15 @@ HTTP request a web page makes the browser send here never runs). The implementat
 
 A request line is limited to **32 MiB before the newline**, including whitespace. The reader stops
 at the first excess byte, replies `{"id": null, "ok": false, "error": "message too large"}`, then
-closes the connection without consuming the rest of the frame. The server accepts at most **8
-active connections**; additional connections are closed immediately. Socket reads and writes each
+closes the connection without consuming the rest of the frame. All connections together hold at
+most **64 MiB of request lines** (counted as they arrive, until each is answered): a line past
+that gets `{"id": null, "ok": false, "error": "the control server holds too many large requests:
+retry when they are answered"}` and its connection is closed. The server keeps at most **8
+connections**. With all 8 open, a new client takes the slot of the connection that has waited
+longest for its client (between requests, or in `events.poll`), which is closed; a connection
+whose request the app is running keeps its slot, and with all 8 running one the new client is
+closed at once. Clients that keep a connection reconnect when it closes (the attached MCP
+backend does). Socket reads and writes each
 have a **60 s inactivity timeout**, so idle clients and clients that stop reading release their
 worker. This bounds blocked socket operations, not the total duration of a frame arriving slowly.
 Clients can reconnect after an idle timeout (the attached MCP backend already does).
@@ -340,7 +358,9 @@ controller button pressed in the prototype playing, the presenter's or else the 
 short name, a key/gamepad trigger's name or a standard layout index 0–16; an error when no prototype
 plays); positions are window points. Events of one call
 arrive in the same frame, so send a press and its release (or a double-click's two clicks) as
-separate calls. Returns `{queued}`.
+separate calls. Returns `{queued}`. Requests sent after a batch that a frame has already taken run
+in the frame after it, so a `doc.switch` (or any other request) never sends the batch into another
+file; a batch whose file changed before a frame took it is not applied, and its reply is an error.
 
 ```json
 {"id":6,"method":"ui.input","params":{"events":[{"move":[1000,315]}]}}
@@ -452,8 +472,10 @@ Close the app (every window, without asking about unsaved changes).
 ```sh
 port=7979
 figcraft --control $port &
+sleep 2
+token=$(cat "$HOME/.config/FigCraft/control/$port.token")   # macOS: ~/Library/Application Support/FigCraft
 exec 3<>/dev/tcp/127.0.0.1/$port
-echo '{"id":1,"method":"engine.execute","params":{"command":"frame.create","params":{"preset":"iPhone 16","x":0,"y":0}}}' >&3
+echo '{"id":1,"method":"engine.execute","params":{"command":"frame.create","params":{"preset":"iPhone 16","x":0,"y":0}},"token":"'$token'"}' >&3
 read -r reply <&3; echo "$reply"
 echo '{"id":2,"method":"ui.screenshot","params":{"path":"/tmp/figcraft.png"}}' >&3
 read -r reply <&3; echo "$reply"

@@ -20,6 +20,7 @@
 #[cfg(all(target_os = "windows", target_env = "gnu", not(windows_slim_errors)))]
 compile_error!("Windows GNU builds must set windows_slim_errors to keep UI Automation responsive");
 
+mod agents;
 #[cfg(target_os = "macos")]
 mod apple_events;
 mod args;
@@ -86,6 +87,9 @@ struct App {
     /// earlier session's record stays for the next start to report (a renderer failure before the
     /// first frame must not acknowledge it).
     nightly_notice_pending: bool,
+    /// The ArtCraft Launcher's agents switch and the listener it turns on and off (#2740); `None`
+    /// in a Nightly, which never opens the control channel, or with no settings folder.
+    agents: Option<agents::Agents>,
 }
 
 impl eframe::App for App {
@@ -100,6 +104,12 @@ impl eframe::App for App {
             }
         }
         let title = with_app(|fig| {
+            if let Some(agents) = self.agents.as_mut() {
+                let (queue, slot, events) = (&self.queue, &self.ctx_slot, &fig.session.events);
+                agents.tick(&mut |listener, token, roots| {
+                    control_server::serve_listener(listener, token, roots, queue.clone(), slot.clone(), events.clone())
+                });
+            }
             control_server::drain_queue(&self.queue, &mut fig.control_queue);
             // Phase-safe background work: control queues, autosave/recovery deadlines, live polling.
             // It runs on logic-only callbacks too, so it never reads UI input.
@@ -156,6 +166,10 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        // Agents can't reach a closing app: its connection file goes first.
+        if let Some(agents) = self.agents.as_mut() {
+            agents.stop();
+        }
         // With the app out of reach (busy), its recovery copies stay for the next start.
         let copies = recovery::lock(&self.recovery).take();
         with_app(|fig| {
@@ -262,6 +276,12 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
     Some(early.args)
 }
 
+fn open_startup_files(app: &mut FigApp, files: &[String]) {
+    for path in files {
+        app.run_user("file.open", json!({"path": path}));
+    }
+}
+
 fn main() -> eframe::Result {
     // The launch profile comes before the logger, the update helper, fonts and saved state.
     let Some(arguments) = prepare_launch() else { return Ok(()) };
@@ -352,19 +372,17 @@ fn main() -> eframe::Result {
     if let Some(prefs) = svc.prefs.clone() {
         session.prefs = prefs;
     }
-    // A file that won't open is said in the window too: it may have been double-clicked.
-    let mut failed_open = None;
-    for f in &args.files {
-        if let Err(e) = session.execute("file.open", &json!({"path": f})) {
-            log::error!("{f}: {e}");
-            let name = std::path::Path::new(f).file_name().map_or_else(|| f.into(), |n| n.to_string_lossy());
-            failed_open = Some(format!("{name}: {e}"));
-        }
-    }
+    let first_run = svc.prefs.is_none() && args.join.is_none();
+    // Initialise the interface language before opening files, as startup can now show an import
+    // report or retry prompt just like File > Open.
+    figcraft_ui_egui::i18n::set(&session.prefs.language, figcraft_ui_egui::Services::system_language(&svc).as_deref());
+    let mut fig = FigApp::new(session, Box::new(svc));
+    open_startup_files(&mut fig, &args.files);
+    let session = &mut fig.session;
     let mut opened: Vec<u64> = session.docs.iter().map(|d| d.uid).collect();
     // Documents a crashed or killed run left unsaved come back; this run keeps its own copies.
     let recovery_root = services::config_dir().map(|d| d.join("Recovery"));
-    let recovered = recovery_root.as_deref().map(|r| recovery::recover_all(r, &mut session)).unwrap_or_default();
+    let recovered = recovery_root.as_deref().map(|r| recovery::recover_all(r, session)).unwrap_or_default();
     let mut copies = recovery_root.as_deref().and_then(recovery::Recovery::start);
     // Copies of online files stay until their files arrive from their servers.
     if let Some(r) = copies.as_mut() {
@@ -380,7 +398,7 @@ fn main() -> eframe::Result {
         session.live.links = figcraft_collab_net::links::system();
         session.invite_links_startup();
     }
-    let first_run = svc.prefs.is_none() && args.join.is_none();
+    let mut failed_open = None;
     if reopens_files(first_run, session.prefs.start_on_home) {
         let before: Vec<u64> = session.docs.iter().map(|d| d.uid).collect();
         for (path, e) in session.reopen_files() {
@@ -397,16 +415,13 @@ fn main() -> eframe::Result {
     if session.docs.is_empty() && opens_new_file(first_run, port.is_some()) {
         let _ = session.execute("file.new", &json!({}));
     }
-    // The interface language from the first frame on, and for the message when the window can't
-    // open (no frame then).
-    figcraft_ui_egui::i18n::set(&session.prefs.language, figcraft_ui_egui::Services::system_language(&svc).as_deref());
-    let mut fig = FigApp::new(session, Box::new(svc));
     if nightly {
         // The Launcher keeps the Nightly on the version it installed.
         fig.disable_updates();
     } else {
         fig.set_startup_update_check(true);
     }
+    let own_roots = roots.is_some();
     fig.automation_roots = roots;
     fig.ui.home = false;
     // Files named on the command line or reopened are the user's too: their missing fonts are
@@ -421,7 +436,16 @@ fn main() -> eframe::Result {
     }
     let queue: Arc<Mutex<Vec<ControlRequest>>> = Arc::new(Mutex::new(Vec::new()));
     if let Some(p) = port {
-        control_server::start(p, graphics::port_wait(), queue.clone(), ctx_slot.clone(), fig.session.events.clone());
+        let (q, slot, events) = (queue.clone(), ctx_slot.clone(), fig.session.events.clone());
+        match agents::serve_port(p, graphics::port_wait(), &mut |listener, token, roots| {
+            control_server::serve_listener(listener, token, roots, q.clone(), slot.clone(), events.clone())
+        }) {
+            Ok(_) => eprintln!("Klima Kraft control server listening on 127.0.0.1:{p}"),
+            Err(e) => {
+                log::error!("control server: {e}");
+                eprintln!("Klima Kraft control server on port {p}: {e}");
+            }
+        }
     }
     let icon = services::window_icon(starts_dark(&fig.session.prefs.theme));
     // The app id is the Wayland app_id and the X11 window class on Linux: the desktop entry's name
@@ -511,6 +535,14 @@ fn main() -> eframe::Result {
                 nightly: exit_record,
                 nightly_notice: exit_notice,
                 nightly_notice_pending,
+                agents: if nightly {
+                    None
+                } else {
+                    services::config_dir().map(|dir| {
+                        let ctx = cc.egui_ctx.clone();
+                        agents::Agents::watch(dir, own_roots, move || ctx.request_repaint())
+                    })
+                },
                 // The custom title bar's undecorated window must stay borderless, or its caption
                 // and border offset the content and the pointer on some Windows systems (#1343).
                 window_frame: window_frame::WindowFrame::new(custom_titlebar),

@@ -288,7 +288,7 @@ Server → client:
 
 | Message | Meaning |
 |---|---|
-| `Welcome {session, client_id, seq, catch_up: Snapshot, Delta or Packed, processed, peers, access}` | Join accepted: the full document, or for a reconnecting client the batches it missed; `Packed` is the full document compressed (deflate of the snapshot's postcard bytes), sent only to clients whose hello announced `packed`, which read it back within the size an uncompressed welcome could have had; what the server did with that client's batches (`processed {last_batch, refused}`); `access` is `edit`, `view` (a view link: every batch is refused) or `comment` (a comment link: a batch is refused unless every change in it is to comment threads: a thread's `put` or `remove`, their order or the whole list). |
+| `Welcome {session, client_id, seq, catch_up: Snapshot, Delta, Packed or DeltaSnapshot, processed, peers, access}` | Join accepted: the full document, or for a reconnecting client the batches it missed; `Packed` is the full document compressed (deflate of the snapshot's postcard bytes), sent only to clients whose hello announced `packed`, which read it back within the size an uncompressed welcome could have had; `DeltaSnapshot` is a direct compressed mirror-delta and deduplicated-vector snapshot (`FCDS` header + version byte + exact inflated length + deflate), sent only to clients whose hello announced `delta-snapshot` (and `design-review`), enforcing inflated-byte, node-count and materialized-memory budgets during streaming decode; what the server did with that client's batches (`processed {last_batch, refused}`); `access` is `edit`, `view` (a view link: every batch is refused) or `comment` (a comment link: a batch is refused unless every change in it is to comment threads: a thread's `put` or `remove`, their order or the whole list). |
 | `Changes {seq, author, batch_id, changes}` | Accepted changes, in order, to everyone (the author gets its own back as confirmation). |
 | `Reject {batch_id, reason, fixes: [Change]}` | A batch (or part of it) was invalid: the current values to roll back to. |
 | `Presence {client_id, …}` / `PeerJoined` / `PeerLeft` | Other people's cursors, selections and arrivals. |
@@ -551,6 +551,15 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   `ws://<ip:port>/` and sends the token only inside its `Hello`. Links are pasted into the Join
   dialog (its field has the keyboard when it opens; Escape closes it), or opened from anywhere:
   see *Opening invite links* below.
+- TLS off this machine: a host others reach (any address but loopback) without a join code
+  serves TLS with an Ed25519 certificate made for the session (gone when it stops), and its links
+  pin it: `figcraft://join?server=wss://<ip:port>/&cert=<sha256>&file=…&token=…` or
+  `wss://<ip:port>/?cert=<sha256>&file=…&token=…` (`<sha256>`: the certificate's SHA-256 in
+  URL-safe base64 without padding). A guest trusts no authority for it: it accepts only exactly
+  that certificate, with the handshake signed by its key, and refuses any other before its
+  `Hello` (someone in between gets nothing). A plain `ws://` client gets no session from such a
+  host. A local network share with a join code stays plain `ws://`: a 20-symbol code has no room
+  for the pin.
 - Reconnect: a connection that drops after it was live reconnects until you leave, with growing
   pauses (0.5 s, doubling up to 10 s, 12 attempts), then a minute's pause and as many again. A
   server turning a live session away is taken as passing (busy, a limit, a file it couldn't read
@@ -769,7 +778,8 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   engine's link (which must be `Send`) holds only the session's number and its inbox.
 - Hosting stays desktop-only (a page can't listen on a socket); the Share popover in the browser
   says so and offers only joining, and `collab.peers` reports `canHost: false`.
-- **Mixed content.** A desktop-hosted session is plain `ws://`. Browsers block `ws://` from a page
+- **Mixed content.** A desktop-hosted session is plain `ws://`, or pinned `wss://`, which a browser
+  can't check (it refuses such a link and says to join from the desktop app). Browsers block `ws://` from a page
   loaded over `https://`, except to this machine (`127.0.0.1`, `[::1]`, `localhost`), so an https
   page refuses other hosts up front with a message instead of failing obscurely. To join from
   other machines, serve the web build over `http://` on a trusted network (locally:
@@ -799,7 +809,8 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   plain `ws://` endpoint at `/`, `figcraft://join?server=<ws(s)://host[:port][/path]>&file=…&token=…`
   for any endpoint (TLS, a path behind a proxy), or `ws(s)://…?file=…&token=…`. The desktop app,
   `figcraft-cli` and the browser all open `wss://`: natively through rustls (ring, Mozilla's root
-  certificates compiled in, plus any authority in the PEM file `FIGCRAFT_CA_FILE` names), always
+  certificates compiled in, the operating system's certificate store unless
+  `FIGCRAFT_NO_SYSTEM_ROOTS` is set, plus any authority in the PEM file `FIGCRAFT_CA_FILE` names), always
   verifying the certificate; the browser through its own WebSocket.
 - **Managing files.** A connection that opens with `Manage {key}` instead of `Hello` sends
   `Admin` requests: publish a document (its snapshot) as a new file, which returns an edit link
@@ -958,10 +969,13 @@ Decisions, as built:
   10 000, `max_log_changes`, default 1 000 000, and `max_log_bytes`, default 64 MiB, which a
   desktop host uses as they are and `figcraft-server` takes from its `max_log_mb`). If every batch
   after the client's sequence number is still in it, the welcome carries them (`CatchUp::Delta`);
-  otherwise the whole document (`CatchUp::Snapshot`), compressed for a client whose hello
-  announced `packed` (`CatchUp::Packed`, `message::pack` / `unpack`: deflate at its fastest level
-  on the hub's thread; a document's changes shrink about sevenfold, e.g. 397 KB to 53 KB for 4 040
-  layers). Older clients, and servers from before, keep the uncompressed snapshot.
+  otherwise the whole document: `CatchUp::DeltaSnapshot` for clients whose hello announced
+  `delta-snapshot` and `design-review` (Kahn `(parent, source)` topological order, exact
+  value-checked mirror deltas, deduplicated `VectorNetwork` table, cached per `seq` on the server
+  up to 16 MiB compressed; breaking `FieldDelta` additions bump the version/capability word),
+  `CatchUp::Packed` (`message::pack` / `unpack`: deflate at its fastest level on the hub's thread)
+  for older clients that announced `packed`, and uncompressed `CatchUp::Snapshot` for the oldest
+  clients.
 - **What happened to the batches in flight.** The server remembers per client the last batch id it
   processed and the latest refused ids (at most 1 024). Batches up to that id that the catch-up
   doesn't confirm were refused (the user is told); the others are sent again, in order, keeping
@@ -1024,9 +1038,11 @@ chooses to share on the network; the default is the invite link with a random to
   constant time (the hub's backend). It is in the invite link by design, so whoever holds the link
   can join until the session stops: share it like a password. It never travels in the WebSocket
   request (the path is `/`), so proxies don't log it; FigCraft never logs it (logs name addresses
-  and ports only), and errors about links never echo the link. Traffic is not encrypted (`ws://`):
-  on a shared network, others on the path could read presence and the token. Use a trusted LAN
-  or a VPN; TLS (`wss://`) comes from a reverse proxy in front of a `figcraft-server`.
+  and ports only), and errors about links never echo the link. A host reachable from other
+  machines serves pinned TLS (above). A share with a join code, and a host on this machine only,
+  are not encrypted (`ws://`): on a shared network, others on the path could read a code share's
+  presence and token, so use a trusted LAN or a VPN for those; TLS for a `figcraft-server` comes
+  from a reverse proxy in front of it.
 - **Limits.** At most 64 open sockets (joined or not) and the core's 256 people; a connection must
   finish the WebSocket handshake and say hello within 10 s, and one silent for 45 s is dropped
   (clients ping every 15 s); client messages are at most 16 MiB (what the host sends keeps the

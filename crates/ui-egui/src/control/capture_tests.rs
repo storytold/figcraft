@@ -15,7 +15,14 @@ use crate::layers_drag_tests::Ui;
 /// Queue a `ui.screenshot` request in the test app and return its reply receiver.
 fn push(u: &mut Ui, id: u64, params: serde_json::Value) -> std::sync::mpsc::Receiver<ControlReply> {
     let (tx, rx) = std::sync::mpsc::channel();
-    u.app.control_queue.push(ControlRequest { id: json!(id), method: "ui.screenshot".into(), params, reply: tx, state: Default::default() });
+    u.app.control_queue.push(ControlRequest {
+        roots: None,
+        id: json!(id),
+        method: "ui.screenshot".into(),
+        params,
+        reply: tx,
+        state: Default::default(),
+    });
     rx
 }
 
@@ -549,6 +556,7 @@ fn an_allowed_resize_restarts_settling_and_issues_with_the_current_reservation()
 fn push_input(u: &mut Ui, id: u64) -> std::sync::mpsc::Receiver<ControlReply> {
     let (tx, rx) = std::sync::mpsc::channel();
     u.app.control_queue.push(ControlRequest {
+        roots: None,
         id: json!(id),
         method: "ui.input".into(),
         params: json!({"events": [{"move": [10.0, 10.0]}]}),
@@ -574,6 +582,56 @@ fn injected_input_is_acknowledged_only_after_the_pass_that_applies_it() {
     assert_eq!(reply.id, json!(20));
     assert!(reply.result.is_ok());
     assert!(!u.app.control_synthetic, "the fence ends with the frame");
+}
+
+/// Asserts a document switch that reaches the frame applying a batch waits for the next frame:
+/// the batch's Delete edits the file it was sent for, never the one switched to (#1503).
+#[test]
+fn a_switch_queued_behind_an_applied_batch_never_takes_its_input() {
+    let mut s = Session::empty();
+    let rect = |s: &mut Session, name: &str| {
+        s.execute("file.new", &json!({"name": name})).unwrap();
+        let id = NodeId(
+            s.execute("node.create", &json!({"type": "rectangle", "x": 0, "y": 0, "width": 40, "height": 20})).unwrap()["id"].as_u64().unwrap(),
+        );
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        id
+    };
+    let (a, b) = (rect(&mut s, "A"), rect(&mut s, "B"));
+    let index = |s: &Session, name: &str| s.docs.iter().position(|d| d.doc.name == name).expect("file");
+    s.active = index(&s, "A");
+    let mut u = Ui::new(s);
+    let (tx, input) = std::sync::mpsc::channel();
+    u.app.control_queue.push(ControlRequest {
+        roots: None,
+        id: json!(30),
+        method: "ui.input".into(),
+        params: json!({"events": [{"move": [700.0, 450.0]}, {"key": "Delete"}]}),
+        reply: tx,
+        state: Default::default(),
+    });
+    u.frame(vec![]);
+    // The window takes A's batch; the switch to B arrives before that frame's control drain.
+    let events = crate::windows::take_input(&mut u.app, egui::ViewportId::ROOT);
+    assert!(!events.is_empty(), "A's batch is in the frame");
+    let (tx, switch) = std::sync::mpsc::channel();
+    u.app.control_queue.push(ControlRequest {
+        roots: None,
+        id: json!(31),
+        method: "engine.execute".into(),
+        params: json!({"command": "doc.switch", "params": {"index": index(&u.app.session, "B")}}),
+        reply: tx,
+        state: Default::default(),
+    });
+    u.frame(events);
+    assert!(input.try_recv().expect("the batch is acknowledged").result.is_ok());
+    assert!(switch.try_recv().is_err(), "the switch waits for the frame after the batch");
+    u.frame(vec![]);
+    assert!(switch.try_recv().expect("the switch runs next").result.is_ok());
+    let file = |u: &Ui, name: &str| u.app.session.docs[index(&u.app.session, name)].doc.clone();
+    assert_eq!(u.app.session.active, index(&u.app.session, "B"));
+    assert!(!file(&u, "A").contains(a), "the batch edited the file it was sent for");
+    assert!(file(&u, "B").contains(b), "and left the file switched to alone");
 }
 
 /// Asserts a discarded pass neither acknowledges nor replays an injected batch; the presented
@@ -622,6 +680,7 @@ fn injected_text_lands_once_across_a_discarded_sizing_pass() {
     figcraft_engine::textedit::begin(&mut u.app.session, id, Some(1), false).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     u.app.control_queue.push(ControlRequest {
+        roots: None,
         id: json!(22),
         method: "ui.input".into(),
         params: json!({"events": [{"text": "abc"}]}),

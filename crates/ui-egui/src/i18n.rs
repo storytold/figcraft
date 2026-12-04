@@ -8,9 +8,10 @@
 
 use std::borrow::Cow;
 use std::fmt::Display;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// One catalog entry. Two words: the plural forms sit behind a reference, so the ~52,000 baked-in
+/// One catalog entry. Two words: the plural forms sit behind a reference, so the ~65,000 unpacked
 /// rows don't each carry four strings' worth of space (about 450 KB of the browser build).
 pub enum Text {
     Plain(&'static str),
@@ -25,7 +26,9 @@ pub struct Forms {
     pub other: &'static str,
 }
 
-/// A language's catalog (generated from `locales/<code>.toml`).
+/// A language's catalog (generated from `locales/<code>.toml`). Its tables are baked in
+/// compressed and unpacked the first time they are read ([`Lang::ui`]), so only the languages the
+/// UI shows take memory, and the browser build carries a fraction of their size.
 pub struct Lang {
     pub code: &'static str,
     /// The language's own name for itself (the language picker shows it untranslated).
@@ -36,13 +39,92 @@ pub struct Lang {
     /// Index into [`LANGS`] of the catalog a regional one overlays ("es" under "es-419": it lists
     /// only what differs), else 0 (English).
     pub parent: usize,
+    /// The Brotli-compressed tables (build.rs `table` writes the layout [`unpack`] reads).
+    packed: &'static [u8],
+    unpacked_len: usize,
+    tables: OnceLock<Tables>,
+}
+
+/// One language's unpacked tables.
+#[derive(Default)]
+struct Tables {
+    ui: Vec<(&'static str, Text)>,
+    commands: Vec<(&'static str, Text)>,
+    menu: Vec<(&'static str, Text)>,
+}
+
+impl Lang {
     /// UI strings by English text, sorted.
-    pub ui: &'static [(&'static str, Text)],
+    pub fn ui(&'static self) -> &'static [(&'static str, Text)] {
+        &self.tables().ui
+    }
+
     /// Command labels by command id, sorted.
-    pub commands: &'static [(&'static str, Text)],
+    pub fn commands(&'static self) -> &'static [(&'static str, Text)] {
+        &self.tables().commands
+    }
+
     /// Main-menu labels by command id where the menu words it differently ("Fill" in Select
     /// matching for "Select same fill"), sorted.
-    pub menu: &'static [(&'static str, Text)],
+    pub fn menu(&'static self) -> &'static [(&'static str, Text)] {
+        &self.tables().menu
+    }
+
+    fn tables(&'static self) -> &'static Tables {
+        self.tables.get_or_init(|| {
+            unpack(self.packed, self.unpacked_len).unwrap_or_else(|| {
+                log::warn!("the {} string catalog could not be read; it shows English", self.code);
+                Tables::default()
+            })
+        })
+    }
+}
+
+/// Decode a packed catalog: a whole Brotli stream of exactly `len` bytes, then three tables of
+/// rows (see build.rs `table`). The text lives as long as the program, like the baked-in strings
+/// it replaces.
+fn unpack(packed: &[u8], len: usize) -> Option<Tables> {
+    let raw = crate::packed::unpack(packed, len)?;
+    let raw: &'static [u8] = Vec::leak(raw);
+    let mut at = 0;
+    let mut tables = [Vec::new(), Vec::new(), Vec::new()];
+    for rows in &mut tables {
+        let count = u32_at(raw, &mut at)?;
+        for _ in 0..count {
+            let key = text_at(raw, &mut at)??;
+            let tag = *raw.get(at)?;
+            at += 1;
+            let text = match tag {
+                0 => Text::Plain(text_at(raw, &mut at)??),
+                1 => {
+                    let (one, few, many) = (text_at(raw, &mut at)?, text_at(raw, &mut at)?, text_at(raw, &mut at)?);
+                    let other = text_at(raw, &mut at)??;
+                    Text::Plural(Box::leak(Box::new(Forms { one, few, many, other })))
+                }
+                _ => return None,
+            };
+            rows.push((key, text));
+        }
+    }
+    let [ui, commands, menu] = tables;
+    (at == raw.len()).then_some(Tables { ui, commands, menu })
+}
+
+fn u32_at(raw: &[u8], at: &mut usize) -> Option<u32> {
+    let bytes = raw.get(*at..*at + 4)?;
+    *at += 4;
+    Some(u32::from_le_bytes(bytes.try_into().ok()?))
+}
+
+/// A string (`Some(None)` for an absent plural form), or `None` when the data is malformed.
+fn text_at(raw: &'static [u8], at: &mut usize) -> Option<Option<&'static str>> {
+    let len = u32_at(raw, at)?;
+    if len == u32::MAX {
+        return Some(None);
+    }
+    let bytes = raw.get(*at..*at + usize::try_from(len).ok()?)?;
+    *at += bytes.len();
+    std::str::from_utf8(bytes).ok().map(Some)
 }
 
 include!(concat!(env!("OUT_DIR"), "/locales.rs"));
@@ -125,7 +207,7 @@ fn chain(lang: usize) -> impl Iterator<Item = &'static Lang> {
 
 /// `key`'s entry in language `lang`, else in the catalog it overlays, else in English.
 fn lookup(lang: usize, key: &str) -> Option<&'static Text> {
-    chain(lang).find_map(|l| find(l.ui, key))
+    chain(lang).find_map(|l| find(l.ui(), key))
 }
 
 /// The UI string for `key` (its English text) in the current language. One English text that needs
@@ -167,7 +249,7 @@ pub fn trn(key: &str, n: usize, args: &[(&str, &dyn Display)]) -> String {
 fn counted(lang: usize, key: &str, n: usize) -> &str {
     chain(lang)
         .find_map(|l| {
-            find(l.ui, key).map(|text| match text {
+            find(l.ui(), key).map(|text| match text {
                 Text::Plain(s) => *s,
                 Text::Plural(Forms { one, few, many, other }) => match plural(l.code, n) {
                     Plural::One => one.unwrap_or(other),
@@ -260,7 +342,7 @@ pub fn menu_item<'a>(id: &str, english: &'a str) -> Cow<'a, str> {
 /// A command's or menu item's label: the catalog wording from `chain`, keeping a dialog's trailing
 /// ellipsis when the English label has one.
 fn label<'a>(menu: bool, id: &str, english: &'a str) -> Cow<'a, str> {
-    let text = chain(CURRENT.load(Ordering::Relaxed)).find_map(|l| menu.then(|| find(l.menu, id)).flatten().or_else(|| find(l.commands, id)));
+    let text = chain(CURRENT.load(Ordering::Relaxed)).find_map(|l| menu.then(|| find(l.menu(), id)).flatten().or_else(|| find(l.commands(), id)));
     match text {
         Some(Text::Plain(s) | Text::Plural(Forms { other: s, .. })) if english.ends_with('…') && !s.ends_with('…') => Cow::Owned(format!("{s}…")),
         Some(Text::Plain(s) | Text::Plural(Forms { other: s, .. })) => Cow::Borrowed(s),

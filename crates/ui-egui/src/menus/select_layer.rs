@@ -27,7 +27,10 @@ pub(super) fn select_layer_menu(app: &mut FigApp, ui: &mut Ui, pos: egui::Pos2, 
     let opts = figcraft_doc::geometry::HitOpts { locked: true, ..Default::default() };
     let layers: Vec<(figcraft_doc::NodeId, usize, String, bool)> = {
         let result = figcraft_engine::booleans::result_outline(&ds.doc, &ds.selection);
-        figcraft_doc::geometry::layers_at_opts(&ds.doc, ds.page, p, tol, Some(&result), opts)
+        let image = |paint: &figcraft_color::ImagePaint, n: &figcraft_doc::Node, lp: figcraft_geom::Point| {
+            figcraft_engine::image_hit::coverage(&ds.doc, paint, n, lp)
+        };
+        figcraft_doc::geometry::layers_at_opts(&ds.doc, ds.page, p, tol, Some(&result), opts, Some(&image))
             .into_iter()
             .take(40)
             .filter_map(|(id, depth)| {

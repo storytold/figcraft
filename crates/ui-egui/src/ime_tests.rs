@@ -215,6 +215,7 @@ fn a_document_switch_rejects_the_old_compositions_delete_and_commit_batch() {
     ime(&mut u, vec![preedit("z")]);
     let (tx, rx) = std::sync::mpsc::channel();
     u.app.control_queue.push(crate::control::ControlRequest {
+        roots: None,
         id: json!(91),
         method: "engine.execute".into(),
         params: json!({"window": 0, "command": "doc.switch", "params": {"index": 1}}),

@@ -14,7 +14,8 @@ use figcraft_doc::{PrintSettings, VdCompat};
 ///
 /// Files: .figcraft (native), .penpot (Penpot 2.x), .json (FigCraft or REST API file JSON), .fig
 /// (best effort; `info` lists what wasn't imported), .sketch (Sketch 48 or newer, best effort),
-/// .svg, .png/.jpg/.webp/.gif/.bmp (open as an image layer).
+/// .svg, .png/.jpg/.webp/.gif/.bmp (open as an image layer), camera raw files such as .rw2, .cr2,
+/// .cr3, .nef, .arw, .raf, .orf and .dng (developed as shot into an image layer).
 #[derive(Parser)]
 #[command(
     name = "figcraft-cli",
@@ -124,6 +125,10 @@ pub struct ExportArgs {
     /// (exact) or dropped without notes (ignore)
     #[arg(long, value_name = "bestEffort|exact|ignore", value_parser = vd_compat, default_value = "bestEffort")]
     pub vd_compat: VdCompat,
+    /// Write nothing and fail (exit 1, listing why) when the export would leave out or change
+    /// content. For fig, penpot and xml, the formats that report what they can't hold
+    #[arg(long)]
+    pub strict: bool,
     #[command(flatten)]
     pub roots: RootArgs,
 }
@@ -156,6 +161,10 @@ pub struct ConvertArgs {
     /// Allow OUT to be the file IN, replacing it
     #[arg(long)]
     pub in_place: bool,
+    /// Write nothing and fail (exit 1, listing why) when OUT would leave out or change content.
+    /// For .fig and .penpot, which report what they can't hold, and .figcraft, which holds everything
+    #[arg(long)]
+    pub strict: bool,
     #[command(flatten)]
     pub roots: RootArgs,
 }
@@ -196,6 +205,10 @@ pub struct RunArgs {
     /// Allow --out to be the --in file, replacing it
     #[arg(long, requires_all = ["input", "out"])]
     pub in_place: bool,
+    /// Write nothing and fail (exit 1, listing why) when --out would leave out or change content.
+    /// For .fig and .penpot, which report what they can't hold, and .figcraft, which holds everything
+    #[arg(long, requires = "out")]
+    pub strict: bool,
     #[command(flatten)]
     pub roots: RootArgs,
 }
@@ -211,20 +224,29 @@ pub struct CommandsArgs {
     pub filter: Option<String>,
 }
 
-/// Serve MCP on stdio: headless, or attached to a running app
+/// Serve MCP on stdio: the open app, headless, or attached to a running app
 ///
-/// The automation roots confine the headless session's file access. A server started with
-/// --attach is confined by the app it attaches to: start that app with `figcraft --control PORT`
-/// and the same roots.
+/// While the ArtCraft Launcher's AI agents switch lets agents use FigCraft, each call goes to the
+/// open FigCraft window (started when it is closed), otherwise to a session without a window, which
+/// uses the automation roots or else the agent folders. Without the switch, the automation roots
+/// confine the headless session's file access and are required. A server started with --attach is
+/// confined by the app it attaches to: start that app with `figcraft --control PORT` and the same
+/// roots.
 #[derive(Args)]
 pub struct McpArgs {
     /// Attach to the app started with `figcraft --control PORT`; a bare port means 127.0.0.1:PORT.
     /// Refuses the automation roots
     #[arg(long, value_name = "PORT", value_parser = attach, conflicts_with_all = ["automation_read_root", "automation_write_root"])]
     pub attach: Option<String>,
+    /// Never use the open app: a session without a window, confined to the automation roots
+    #[arg(long, conflicts_with = "attach")]
+    pub headless: bool,
     /// How long the attached app may take over each request, in seconds (1–600; default 60)
     #[arg(long, value_name = "SECONDS", requires = "attach", value_parser = clap::value_parser!(u64).range(1..=600))]
     pub timeout: Option<u64>,
+    /// Allow a confined headless MCP session to join collaboration links from this server (repeatable)
+    #[arg(long = "automation-allow-server", value_name = "URL", conflicts_with = "attach")]
+    pub automation_allow_servers: Vec<String>,
     #[command(flatten)]
     pub roots: RootArgs,
 }
@@ -570,6 +592,7 @@ mod tests {
             (&["mcp", "--attach", "7979", "--timeout", "601"], ValueValidation),
             (&["mcp", "--timeout", "300"], MissingRequiredArgument),
             (&["mcp", "--attach", "7979", "--automation-read-root", "."], ArgumentConflict),
+            (&["mcp", "--attach", "7979", "--automation-allow-server", "wss://figcraft.example.com/"], ArgumentConflict),
             (&["mcp", "--automation-write-root"], InvalidValue),
             (&["mcp", "stray"], UnknownArgument),
             (&["convert", "a"], MissingRequiredArgument),
@@ -603,12 +626,30 @@ mod tests {
             assert_eq!(e.as_ref().map(clap::Error::kind), Some(ErrorKind::DisplayHelp), "{args:?}");
             assert_eq!(e.map(|e| e.exit_code()), Some(0), "{args:?}");
         }
+
         // The help is the subcommand's, even after a mistake.
         let help = try_parse(&["plugin", "publish", "--bogus", "--help"]).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(help.contains("Usage: figcraft-cli plugin publish"), "{help}");
         // After `--`, `-h` is a file name.
         let Command::Info(a) = ok(&["info", "--", "-h"]) else { panic!("info") };
         assert_eq!(a.file, "-h");
+    }
+
+    #[test]
+    fn mcp_accepts_repeated_server_allowlists() {
+        let Command::Mcp(a) = ok(&[
+            "mcp",
+            "--automation-read-root",
+            "in",
+            "--automation-write-root",
+            "out",
+            "--automation-allow-server",
+            "wss://figcraft.example.com/",
+            "--automation-allow-server=wss://team.example.com/design/",
+        ]) else {
+            panic!("mcp")
+        };
+        assert_eq!(a.automation_allow_servers, ["wss://figcraft.example.com/", "wss://team.example.com/design/"]);
     }
 
     /// Every subcommand's help renders and documents each of its options.
