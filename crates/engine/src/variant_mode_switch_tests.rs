@@ -301,6 +301,18 @@ fn a_nested_variant_stretched_on_one_axis_follows_the_new_variant_on_the_other()
     assert!(n.width > 60.0, "the width follows the wider Dark variant, got {}", n.width);
 }
 
+/// After the switch kept that height, widening the Dark main still widens the pane: the size kept
+/// for one axis does not hold the other at the variant's old width.
+#[test]
+fn a_kept_height_does_not_stop_the_width_following_a_later_main_edit() {
+    let (mut s, pane) = switched_pane(72.0, (48.0, 62.0));
+    let dark = s.doc().unwrap().nodes().find(|n| n.name == "Mode=Dark" && matches!(n.kind, NodeKind::Component { .. })).unwrap().id;
+    ex(&mut s, "node.set", json!({"id": dark.0, "props": {"width": 96}}));
+    let n = s.doc().unwrap().node(pane).unwrap();
+    assert!(n.width > 80.0, "the width follows the edited Dark main, got {}", n.width);
+    assert!(n.height > 50.0, "the stretched height stays, got {}", n.height);
+}
+
 /// An opened file settles the same way: its layers inherit the main's overrides (as a `.fig`
 /// file's instances do) when the variant switches on load.
 #[test]
