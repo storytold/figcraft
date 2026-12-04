@@ -9,6 +9,8 @@
 
 #[cfg(test)]
 mod align_tests;
+#[cfg(test)]
+mod alt_tests;
 pub mod ops;
 #[cfg(test)]
 mod pen_wobble_tests;
