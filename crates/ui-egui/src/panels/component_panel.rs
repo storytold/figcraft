@@ -253,26 +253,14 @@ fn current_variant_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, variant: &N
             if i == 0
                 && let Some(focused) = editing
             {
+                let (rect, _) = ui.allocate_exact_size(vec2(w, widgets::FIELD_H), Sense::hover());
                 let id = Id::unique(("variant_value_edit", variant.id));
-                let mut text = ui.data(|d| d.get_temp::<String>(id.with("text"))).unwrap_or_else(|| cur.clone());
-                let resp = ui
-                    .add(egui::TextEdit::singleline(&mut text).id(id).desired_width(w).font(crate::theme::regular(11.0)))
-                    .on_hover_text(tr("This variant's value"));
-                if !focused {
-                    resp.request_focus();
-                    app.ui.variant_value_edit = Some((variant.id, true));
-                }
-                widgets::select_all_on_focus(ui, &resp, &text);
-                ui.data_mut(|d| d.insert_temp(id.with("text"), text.clone()));
-                if resp.lost_focus() {
-                    let value = text.trim();
-                    if !ui.input(|inp| inp.key_pressed(egui::Key::Escape)) && !value.is_empty() && !value.contains([',', '=']) && value != cur {
-                        let mut pairs = pairs.clone();
-                        pairs.insert(k.clone(), value.to_string());
-                        app.run("node.set", json!({"ids": [variant.id], "props": {"name": variant_name(&pairs, &order)}}));
-                    }
-                    app.ui.variant_value_edit = None;
-                    ui.data_mut(|d| d.remove::<String>(id.with("text")));
+                let (done, open) = widgets::rename_field(ui, id, &cur, rect, crate::theme::regular(11.0), !focused);
+                app.ui.variant_value_edit = open.then_some((variant.id, true));
+                if let Some(value) = done.as_deref().map(str::trim).filter(|v| !v.contains([',', '=']) && *v != cur) {
+                    let mut pairs = pairs.clone();
+                    pairs.insert(k.clone(), value.to_string());
+                    app.run("node.set", json!({"ids": [variant.id], "props": {"name": variant_name(&pairs, &order)}}));
                 }
                 return;
             }
