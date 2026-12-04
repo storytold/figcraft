@@ -949,6 +949,10 @@ fn table(app: &mut FigApp, ui: &mut Ui, view: &View, st: &mut Editor) {
     sort_menu(&mut ui.new_child(UiBuilder::new().max_rect(menu)), coll, st);
     let note = Rect::from_min_max(pos2(menu.max.x + 16.0, sr.min.y + 8.0), pos2(sr.max.x - 16.0, sr.max.y - 8.0));
     let mut bar = ui.new_child(UiBuilder::new().max_rect(note).layout(egui::Layout::right_to_left(egui::Align::Center)));
+    if view.editable() {
+        create_button(app, &mut bar, view, coll, st);
+        bar.add_space(8.0);
+    }
     let text = match (view.library, coll.extends.as_deref().and_then(|p| view.vars.collection_by_id(p))) {
         (Some((lib, name)), _) => {
             let tip = tr("A collection of this file with these modes and variables: override their values per mode and add variables of its own");
@@ -1134,6 +1138,10 @@ fn var_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, v: &Va
         // The row shows the name's last part: the field edits that and keeps the group. A name of
         // slashes and spaces alone is ignored, as the group would swallow it and drop the variable.
         let (group, short) = v.name.rsplit_once('/').unwrap_or(("", &v.name));
+        // A new variable sorts among the rows (ungrouped ones first), maybe far from the button used.
+        if st.rename_start {
+            ui.scroll_to_rect(r, None);
+        }
         if let Some(typed) = rename_field(ui, st, &target, short, name_r, regular(11.0)).filter(|n| n.split('/').any(|p| !p.trim().is_empty())) {
             let name = if group.is_empty() { typed } else { format!("{group}/{typed}") };
             app.run("variable.update", json!({"variable": v.id, "name": name}));
@@ -1396,31 +1404,37 @@ fn create_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.add_space(12.0);
-        let resp = widgets::button(ui, tr("+ Create variable"), false, true);
-        crate::right::menu_popup(&resp).show(|ui| {
-            for kind in TYPES {
-                let label = match kind {
-                    // The English label also names the new variable (document content).
-                    VariableType::Color => tr_noop("Color"),
-                    VariableType::Number => tr_noop("Number"),
-                    VariableType::String => tr_noop("String"),
-                    VariableType::Boolean => tr_noop("Boolean"),
-                };
-                if menu_item(ui, tr(label), "") {
-                    // Made in the group shown, so the table showing it lists it.
-                    let base = st.group.as_ref().map_or_else(|| label.to_string(), |g| format!("{g}/{label}"));
-                    let name = unique(&base, |n| view.in_collection(&coll.id).any(|v| v.name == n));
-                    let params = json!({"collection": coll.id, "name": name, "type": kind.id()});
-                    if let Some(id) = app.run("variable.create", params).and_then(|r| r["id"].as_str().map(str::to_string)) {
-                        st.query.clear();
-                        start_rename(st, Rename::Variable(id));
-                    }
-                    ui.close();
-                }
-            }
-        });
+        create_button(app, ui, view, coll, st);
     });
     ui.add_space(12.0);
+}
+
+/// The "+ Create variable" button and its menu of types. It shows both above the table and below
+/// its rows, so a long list needs no scroll to reach it.
+fn create_button(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st: &mut Editor) {
+    let resp = widgets::button(ui, tr("+ Create variable"), false, true);
+    crate::right::menu_popup(&resp).show(|ui| {
+        for kind in TYPES {
+            let label = match kind {
+                // The English label also names the new variable (document content).
+                VariableType::Color => tr_noop("Color"),
+                VariableType::Number => tr_noop("Number"),
+                VariableType::String => tr_noop("String"),
+                VariableType::Boolean => tr_noop("Boolean"),
+            };
+            if menu_item(ui, tr(label), "") {
+                // Made in the group shown, so the table showing it lists it.
+                let base = st.group.as_ref().map_or_else(|| label.to_string(), |g| format!("{g}/{label}"));
+                let name = unique(&base, |n| view.in_collection(&coll.id).any(|v| v.name == n));
+                let params = json!({"collection": coll.id, "name": name, "type": kind.id()});
+                if let Some(id) = app.run("variable.create", params).and_then(|r| r["id"].as_str().map(str::to_string)) {
+                    st.query.clear();
+                    start_rename(st, Rename::Variable(id));
+                }
+                ui.close();
+            }
+        }
+    });
 }
 
 /// The details of one of this file's variables: name, description, where pickers offer it and

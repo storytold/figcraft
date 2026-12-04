@@ -125,3 +125,58 @@ fn a_new_collection_takes_its_first_variable_outside_the_group_shown_before() {
     create_number(&mut u);
     assert_eq!(names(&u), ["Number", "color/brand", "space/sm"]);
 }
+
+/// A long table: the button above it makes a variable without scrolling, and one made from the
+/// button below the rows scrolls back to the new row (ungrouped rows sort first).
+#[test]
+fn a_long_table_creates_from_its_top_and_shows_the_new_row() {
+    let mut s = Session::new();
+    s.execute("variable.createCollection", &json!({"name": "Theme"})).unwrap();
+    for i in 0..80 {
+        s.execute("variable.create", &json!({"collection": "Theme", "name": format!("space/v{i}"), "type": "number", "value": 1})).unwrap();
+    }
+    let mut u = Ui::new(s);
+    u.app.ui.variables = Some(Default::default());
+    settle(&mut u);
+    let on_screen = |p: Pos2| (0.0..900.0).contains(&p.y);
+
+    let buttons = |u: &mut Ui| {
+        let mut ys: Vec<Pos2> = texts(&flat(&u.frame_output(vec![]).shapes))
+            .into_iter()
+            .filter(|(t, ..)| t == "+ Create variable")
+            .map(|(_, at, size)| at + size / 2.0)
+            .collect();
+        ys.sort_by(|a, b| a.y.total_cmp(&b.y));
+        ys
+    };
+    let top = buttons(&mut u)[0];
+    assert!(on_screen(top), "a create button shows above the long table at {top:?}");
+    click(&mut u, top, PointerButton::Primary);
+    let number = text_center(&flat(&u.frame_output(vec![]).shapes), "Number");
+    click(&mut u, number, PointerButton::Primary);
+    type_and_enter(&mut u, "first");
+    assert!(names(&u).contains(&"first".to_string()), "{:?}", names(&u));
+
+    // Scroll to the end, where the button below the rows is.
+    let table = Pos2::new(top.x, top.y + 200.0);
+    let wheel = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        source: egui::MouseWheelSource::Unknown,
+        delta: egui::vec2(0.0, -20_000.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+    };
+    u.frame(vec![Event::PointerMoved(table), wheel]);
+    settle(&mut u);
+    let bottom = *buttons(&mut u).last().unwrap();
+    assert!(on_screen(bottom) && bottom.y > top.y + 100.0, "scrolled to the button below the rows at {bottom:?}");
+    click(&mut u, bottom, PointerButton::Primary);
+    let number = text_center(&flat(&u.frame_output(vec![]).shapes), "Number");
+    click(&mut u, number, PointerButton::Primary);
+    // The scroll is animated.
+    for _ in 0..4 {
+        settle(&mut u);
+    }
+    let field = text_center(&flat(&u.frame_output(vec![]).shapes), "Number");
+    assert!(on_screen(field), "the new row being named is scrolled into view at {field:?}");
+}
