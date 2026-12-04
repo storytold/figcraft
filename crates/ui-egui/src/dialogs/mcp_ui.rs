@@ -53,11 +53,13 @@ fn refresh_harness_cache(ui: &mut egui::Ui, cache_id: egui::Id, active_port: u16
     cache
 }
 
-/// A configured client attaches to the local server, so configuring one turns the server on
-/// (it is off by default) rather than leaving the client pointed at a port nothing listens on.
-pub(crate) fn serve_configured(app: &mut FigApp) {
-    if !app.session.prefs.mcp_enabled {
-        app.run("pref.mcp", json!({"enabled": true}));
+/// A configured client attaches to the local server on `port`, so configuring one turns the server
+/// on there (it is off by default) rather than leaving the client pointed at a port nothing listens
+/// on. A server already listening on `port` (the app started with `--control`) is left as it is.
+pub(crate) fn serve_configured(app: &mut FigApp, port: u16) {
+    let listening = app.services.mcp_server_status().is_some_and(|(p, _, _)| p == port);
+    if !listening && !app.session.prefs.mcp_enabled {
+        app.run("pref.mcp", json!({"enabled": true, "port": port}));
     }
 }
 
@@ -200,7 +202,7 @@ pub(crate) fn body(app: &mut FigApp, ui: &mut egui::Ui, t: &Tokens) {
                     }
                 }
                 if ok_count > 0 {
-                    serve_configured(app);
+                    serve_configured(app, active_port);
                 }
                 cache = refresh_harness_cache(ui, cache_id, active_port);
                 if let Some(e) = last_err {
@@ -243,7 +245,7 @@ pub(crate) fn body(app: &mut FigApp, ui: &mut egui::Ui, t: &Tokens) {
                         match install(kind, &cli_bin, Some(active_port)) {
                             Ok(res) => {
                                 installed_any = true;
-                                serve_configured(app);
+                                serve_configured(app, active_port);
                                 app.toast(trf("Configured {name} ({path})", &[("name", &h.label), ("path", &res.config_path.display())]));
                             }
                             Err(e) => app.show_error(e),

@@ -17,13 +17,15 @@ use crate::plugins_ui::PluginsTab;
 struct McpLog {
     applied: Vec<(bool, u16)>,
     saved: Vec<figcraft_engine::Prefs>,
+    /// The port the server listens on (0: stopped); `None` is the default 47800.
+    listening: Option<u16>,
 }
 
 struct MockMcpServices(Arc<Mutex<McpLog>>);
 
 impl crate::Services for MockMcpServices {
     fn mcp_server_status(&self) -> Option<(u16, usize, Option<String>)> {
-        Some((47800, 1, None))
+        Some((self.0.lock().unwrap().listening.unwrap_or(47800), 1, None))
     }
 
     fn mcp_server_apply(&mut self, enabled: bool, port: u16) {
@@ -214,14 +216,27 @@ fn development_tab_shows_and_clears_plugin_console_logs() {
 /// on the port the client was pointed at; when it's already on, nothing is restarted.
 #[test]
 fn configuring_a_client_turns_the_server_on() {
-    let log = Arc::new(Mutex::new(McpLog::default()));
+    let log = Arc::new(Mutex::new(McpLog { listening: Some(0), ..McpLog::default() }));
     let mut u = Ui::new(Session::new());
     u.app.services = Box::new(MockMcpServices(log.clone()));
     assert!(!u.app.session.prefs.mcp_enabled);
-    crate::dialogs::mcp_ui::serve_configured(&mut u.app);
+    crate::dialogs::mcp_ui::serve_configured(&mut u.app, figcraft_engine::DEFAULT_MCP_PORT);
     assert!(u.app.session.prefs.mcp_enabled);
     assert_eq!(log.lock().unwrap().applied, vec![(true, figcraft_engine::DEFAULT_MCP_PORT)]);
     assert_eq!(log.lock().unwrap().saved.last().map(|p| p.mcp_enabled), Some(true));
-    crate::dialogs::mcp_ui::serve_configured(&mut u.app);
+    crate::dialogs::mcp_ui::serve_configured(&mut u.app, figcraft_engine::DEFAULT_MCP_PORT);
     assert_eq!(log.lock().unwrap().applied.len(), 1);
+}
+
+/// Started with `--control 7979` and the setting off, the dialog configures clients for 7979:
+/// configuring one keeps that listener instead of rebinding the server to the saved port.
+#[test]
+fn configuring_a_client_keeps_the_control_port_it_was_pointed_at() {
+    let log = Arc::new(Mutex::new(McpLog { listening: Some(7979), ..McpLog::default() }));
+    let mut u = Ui::new(Session::new());
+    u.app.services = Box::new(MockMcpServices(log.clone()));
+    crate::dialogs::mcp_ui::serve_configured(&mut u.app, 7979);
+    assert!(log.lock().unwrap().applied.is_empty(), "the --control listener is left as it is");
+    assert!(!u.app.session.prefs.mcp_enabled);
+    assert_eq!(u.app.session.prefs.mcp_port, figcraft_engine::DEFAULT_MCP_PORT);
 }
