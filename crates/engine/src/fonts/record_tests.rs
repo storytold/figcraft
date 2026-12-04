@@ -91,21 +91,26 @@ fn used_fonts_tells_another_version_from_the_same_face_and_a_missing_one() {
 }
 
 #[test]
-fn a_family_bound_through_a_variable_is_recorded_in_every_mode() {
+fn fonts_bound_through_variables_are_recorded_in_every_mode() {
     let mut s = Session::new();
     text(&mut s, "FigCraft Bound Light", "Heavy");
     s.execute("variable.createCollection", &json!({"name": "Type", "modes": ["Light", "Dark"]})).unwrap();
     s.execute("variable.create", &json!({"collection": "Type", "name": "Family", "type": "string", "value": "FigCraft Bound Light"})).unwrap();
     s.execute("variable.set", &json!({"variable": "Family", "mode": "Dark", "value": "FigCraft Bound Dark"})).unwrap();
-    let var = s.doc().unwrap().variables.get("Family").unwrap().id.clone();
+    s.execute("variable.create", &json!({"collection": "Type", "name": "Style", "type": "string", "value": "Heavy"})).unwrap();
+    s.execute("variable.set", &json!({"variable": "Style", "mode": "Dark", "value": "Thin"})).unwrap();
     let layer = s.doc().unwrap().nodes().find(|n| matches!(n.kind, NodeKind::Text(_))).unwrap().id;
-    s.doc_mut().unwrap().get_mut(layer).unwrap().bound.insert("fontFamily".into(), var);
-    let dark = FontRecord { version: Some("Version 3".into()), ..FontRecord::named("FigCraft Bound Dark", "Heavy") };
+    for (key, name) in [("fontFamily", "Family"), ("fontStyle", "Style")] {
+        let var = s.doc().unwrap().variables.get(name).unwrap().id.clone();
+        s.doc_mut().unwrap().get_mut(layer).unwrap().bound.insert(key.into(), var);
+    }
+    let dark = FontRecord { version: Some("Version 3".into()), ..FontRecord::named("FigCraft Bound Dark", "Thin") };
     s.doc_mut().unwrap().fonts = vec![dark.clone()];
 
     let listed: Vec<(String, String)> =
         used_fonts(&mut s).iter().map(|f| (f["family"].as_str().unwrap().to_string(), f["style"].as_str().unwrap().to_string())).collect();
-    assert!(listed.contains(&("FigCraft Bound Dark".into(), "Heavy".into())), "the other mode's family, in the layer's style: {listed:?}");
+    assert!(listed.contains(&("FigCraft Bound Dark".into(), "Thin".into())), "the other mode's family and style: {listed:?}");
+    assert!(!listed.contains(&("FigCraft Bound Dark".into(), "Heavy".into())), "no mode pairs them: {listed:?}");
     assert!(saved_fonts(&s).contains(&dark), "its record survives a save");
 }
 

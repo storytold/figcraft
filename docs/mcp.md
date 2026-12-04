@@ -437,8 +437,8 @@ ArtCraft Launcher's agents switch for FigCraft.
   none of the text is an expression.
   `text.missingFonts` lists the families the document names that aren't installed
   (`{families: [{family, layers, source}]}`); their text draws in a fallback font.
-  `text.usedFonts` lists each family and style the text is set in (a family bound through a
-  variable in every mode, in its layer's or text style's style), with what the file recorded
+  `text.usedFonts` lists each family and style the text is set in (a layer or text style
+  bound to font family, style or weight variables in each of their modes), with what the file recorded
   about it, as the file was when it was opened (`recorded: {postscript, version, source}`), the face here (`here`,
   null when this computer lacks that style) and how they compare (`match`: `exact` when every
   field the file recorded is the same here, `otherVersion` when one differs or can't be read here, `installed` when the file recorded nothing to compare, or `missing`). Saving
