@@ -599,6 +599,7 @@ pub(crate) fn mutating(name: &str, args: &Value) -> bool {
                 || cmd == "comment.list"
                 || cmd == "text.fonts"
                 || cmd == "text.missingFonts"
+                || cmd == "text.usedFonts"
                 || cmd == "image.presets"
                 || cmd == "list_commands")
         }
