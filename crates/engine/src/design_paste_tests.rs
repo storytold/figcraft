@@ -191,3 +191,23 @@ fn paste_into_a_selected_frame_holding_the_original_keeps_its_place() {
     let b = s.doc().unwrap().world_bounds(c).unwrap();
     assert_eq!((b.x0, b.y0), (100.0, 100.0));
 }
+
+// A frame partly in view takes the paste in the middle of the part in view, inside the frame: a tall
+// frame's own middle can be far off screen (#3035).
+#[test]
+fn paste_into_a_tall_frame_scrolled_to_its_end_lands_in_view() {
+    let mut s = Session::new();
+    copied_rect(&mut s);
+    let f = id(&s.execute("frame.create", &json!({"x": 2000, "y": 0, "width": 300, "height": 6000})).unwrap());
+    s.execute("select.set", &json!({"ids": [f]})).unwrap();
+    s.execute("view.set", &json!({"zoom": 1, "cx": 2150, "cy": 5500})).unwrap();
+    let c = pasted(&mut s);
+    let doc = s.doc().unwrap();
+    let (b, fb) = (doc.world_bounds(c).unwrap(), doc.world_bounds(f).unwrap());
+    let v = &s.ds().unwrap().view;
+    let (ox, oy) = v.origin();
+    let view = figcraft_geom::Rect::new(ox, oy, ox + v.vw / v.zoom, oy + v.vh / v.zoom);
+    let holds = |r: figcraft_geom::Rect| r.contains(b.origin()) && r.contains(figcraft_geom::Point::new(b.x1, b.y1));
+    assert!(holds(view), "{b:?} in view {view:?}");
+    assert!(holds(fb), "{b:?} inside the frame {fb:?}");
+}

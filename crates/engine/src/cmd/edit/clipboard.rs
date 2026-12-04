@@ -427,6 +427,9 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         _ if below_the_variants.is_some() => below_the_variants,
         _ => {
             let b = s.clipboard.bounds;
+            let v = &s.ds()?.view;
+            let (ox, oy) = v.origin();
+            let vr = figcraft_geom::Rect::new(ox, oy, ox + v.vw / v.zoom.max(1e-9), oy + v.vh / v.zoom.max(1e-9));
             match (target, b) {
                 (Some(t), Some(b)) => match doc.world_bounds(t) {
                     Some(tb) => {
@@ -439,16 +442,21 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                         match same_place {
                             Some(at) => Some(at),
                             None if fits((b.x0, b.y0)) => None,
-                            None => Some((tb.center().x - b.width() / 2.0, tb.center().y - b.height() / 2.0)),
+                            // The middle of the frame's part in view, kept inside the frame: a tall
+                            // frame's centre can be far off screen (#3035).
+                            None => {
+                                let seen = tb.intersect(vr);
+                                let c = if seen.is_zero_area() { tb.center() } else { seen.center() };
+                                let x = (c.x - b.width() / 2.0).min(tb.x1 - b.width()).max(tb.x0);
+                                let y = (c.y - b.height() / 2.0).min(tb.y1 - b.height()).max(tb.y0);
+                                Some((x, y))
+                            }
                         }
                     }
                     None => None,
                 },
                 (None, Some(b)) => {
                     // Off-screen originals paste at the viewport centre.
-                    let v = &s.ds()?.view;
-                    let (ox, oy) = v.origin();
-                    let vr = figcraft_geom::Rect::new(ox, oy, ox + v.vw / v.zoom.max(1e-9), oy + v.vh / v.zoom.max(1e-9));
                     if vr.intersect(b).is_zero_area() { Some((v.cx - b.width() / 2.0, v.cy - b.height() / 2.0)) } else { None }
                 }
                 _ => None,
