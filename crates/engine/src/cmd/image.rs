@@ -46,7 +46,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "image.crop",
             "Crop image",
-            "{ids? (one layer), index? (an image fill; default its top visible one)} → {id, index}: the image fill switches to Crop, keeping the picture where it was, and the canvas enters crop mode on it",
+            "{ids? (one layer), index? (an image fill; default its top visible one), picker? (true: open the fill in the colour picker, whose crop handles show on the canvas, instead of crop mode)} → {id, index}: the image fill switches to Crop, keeping the picture where it was, and the canvas enters crop mode on it",
             true,
             crop
         ),
@@ -295,7 +295,8 @@ fn crop(s: &mut Session, p: &Value) -> Result<Value> {
     if s.ds()?.vector_edit.is_some() {
         crate::vectoredit::end(s)?;
     }
-    s.request_ui(cmd, json!({"id": id, "index": index}));
+    let picker = get(p, "picker").and_then(Value::as_bool).unwrap_or(false);
+    s.request_ui(cmd, if picker { json!({"id": id, "index": index, "picker": true}) } else { json!({"id": id, "index": index}) });
     Ok(json!({"id": id, "index": index}))
 }
 
