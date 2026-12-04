@@ -36,7 +36,15 @@ impl crate::Services for MockMcpServices {
         let mut log = self.0.lock().unwrap();
         log.applied.push((enabled, port));
         let bound = enabled && log.occupied != Some(port);
-        log.listening = Some(if bound { port } else { 0 });
+        // As the real server: a move that can't bind keeps a running server where it is.
+        let running = log.listening.unwrap_or(47800);
+        log.listening = Some(if bound {
+            port
+        } else if enabled {
+            running
+        } else {
+            0
+        });
         log.error = (enabled && !bound).then(|| format!("can't bind 127.0.0.1:{port}: address in use"));
     }
 
@@ -309,4 +317,24 @@ fn pref_mcp_over_the_control_channel_applies_to_the_running_server() {
     let log = log.lock().unwrap();
     assert_eq!(log.applied, vec![(true, 47912)]);
     assert_eq!(log.saved.last().map(|p| (p.mcp_enabled, p.mcp_port)), Some((true, 47912)));
+}
+
+/// A move to a port another program holds keeps the server on its old port, and the saved setting
+/// stays on that port too, so the next start doesn't lose the working server.
+#[test]
+fn a_failed_port_move_keeps_the_saved_port_on_the_running_server() {
+    let log = Arc::new(Mutex::new(McpLog { occupied: Some(7979), ..McpLog::default() }));
+    let mut u = Ui::new(Session::new());
+    u.app.services = Box::new(MockMcpServices(log.clone()));
+    u.app.session.prefs.mcp_enabled = true;
+    let ctx = egui::Context::default();
+    let params = json!({"command": "pref.mcp", "params": {"enabled": true, "port": 7979}});
+    let err = crate::control::handle(&mut u.app, &ctx, "engine.execute", &params).unwrap_err();
+    assert!(err.contains("can't bind 127.0.0.1:7979"), "{err}");
+    assert_eq!(u.app.session.prefs.mcp_port, 47800);
+    assert_eq!(log.lock().unwrap().saved.last().map(|p| p.mcp_port), Some(47800));
+
+    assert!(u.app.run("pref.mcp", json!({"port": 7979})).is_none());
+    assert!(u.app.ui.last_error.as_deref().is_some_and(|e| e.contains("7979")), "{:?}", u.app.ui.last_error);
+    assert_eq!(u.app.session.prefs.mcp_port, 47800);
 }

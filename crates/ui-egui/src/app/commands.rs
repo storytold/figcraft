@@ -14,10 +14,9 @@ impl FigApp {
     /// Run a command, surfacing errors as a toast. Returns the result.
     pub fn run(&mut self, id: &str, params: Value) -> Option<Value> {
         let layers_generation = self.session.clipboard.layers_generation;
-        let r = self.session.execute(id, &params);
+        let mut r = self.session.execute(id, &params);
         if id == "pref.mcp" && r.is_ok() {
-            self.services.mcp_server_apply(self.session.prefs.mcp_enabled, self.session.prefs.mcp_port);
-            self.services.save_prefs(&self.session.prefs);
+            r = self.apply_mcp_prefs().and(r);
         }
         self.clear_comment_draft_after_tool_set(id, r.is_ok());
         self.handle_ui_requests();
@@ -27,6 +26,23 @@ impl FigApp {
         // screenshot admitted on the old file cannot accept pixels from the new one.
         self.observe_presentation();
         r.map_err(|e| self.failed(id, &e)).ok()
+    }
+
+    /// Apply the `pref.mcp` settings to the local server and save them. A move to a port that can't
+    /// be bound keeps the server on its old port, so the setting goes back to that port too (a
+    /// restart would otherwise lose the working server), and the bind error is returned.
+    pub(crate) fn apply_mcp_prefs(&mut self) -> Result<(), figcraft_engine::EngineError> {
+        let (enabled, port) = (self.session.prefs.mcp_enabled, self.session.prefs.mcp_port);
+        self.services.mcp_server_apply(enabled, port);
+        let kept = match self.services.mcp_server_status() {
+            Some((listening, _, Some(err))) if enabled && listening != 0 && listening != port => {
+                self.session.prefs.mcp_port = listening;
+                Err(figcraft_engine::EngineError::Other(err))
+            }
+            _ => Ok(()),
+        };
+        self.services.save_prefs(&self.session.prefs);
+        kept
     }
 
     /// A programmatic command that changed the engine clipboard never wrote the system clipboard:
