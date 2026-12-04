@@ -19,19 +19,25 @@ struct McpLog {
     saved: Vec<figcraft_engine::Prefs>,
     /// The port the server listens on (0: stopped); `None` is the default 47800.
     listening: Option<u16>,
+    /// A port another program holds: binding it fails.
+    occupied: Option<u16>,
+    error: Option<String>,
 }
 
 struct MockMcpServices(Arc<Mutex<McpLog>>);
 
 impl crate::Services for MockMcpServices {
     fn mcp_server_status(&self) -> Option<(u16, usize, Option<String>)> {
-        Some((self.0.lock().unwrap().listening.unwrap_or(47800), 1, None))
+        let log = self.0.lock().unwrap();
+        Some((log.listening.unwrap_or(47800), 1, log.error.clone()))
     }
 
     fn mcp_server_apply(&mut self, enabled: bool, port: u16) {
         let mut log = self.0.lock().unwrap();
         log.applied.push((enabled, port));
-        log.listening = Some(if enabled { port } else { 0 });
+        let bound = enabled && log.occupied != Some(port);
+        log.listening = Some(if bound { port } else { 0 });
+        log.error = (enabled && !bound).then(|| format!("can't bind 127.0.0.1:{port}: address in use"));
     }
 
     fn save_prefs(&mut self, prefs: &figcraft_engine::Prefs) {
@@ -276,4 +282,16 @@ fn configuring_a_client_reports_a_port_that_cannot_be_saved() {
     assert!(!u.app.session.prefs.mcp_enabled);
     let log = log.lock().unwrap();
     assert_eq!((log.applied.len(), log.saved.len()), (0, 0));
+}
+
+/// The port is taken by another program: the bind error is shown and the client isn't reported as
+/// served. The setting stays on, so the next start tries the port again.
+#[test]
+fn configuring_a_client_reports_a_port_that_is_in_use() {
+    let log = Arc::new(Mutex::new(McpLog { listening: Some(0), occupied: Some(7979), ..McpLog::default() }));
+    let mut u = Ui::new(Session::new());
+    u.app.services = Box::new(MockMcpServices(log.clone()));
+    assert!(!crate::dialogs::mcp_ui::serve_configured(&mut u.app, 7979));
+    assert_eq!(log.lock().unwrap().applied, vec![(true, 7979)]);
+    assert!(u.app.ui.last_error.as_deref().is_some_and(|e| e.contains("can't bind 127.0.0.1:7979")), "{:?}", u.app.ui.last_error);
 }

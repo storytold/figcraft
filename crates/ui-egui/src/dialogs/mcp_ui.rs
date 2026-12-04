@@ -57,7 +57,8 @@ fn refresh_harness_cache(ui: &mut egui::Ui, cache_id: egui::Id, active_port: u16
 /// on there and keeps it on for later starts (it is off by default), rather than leaving the
 /// client pointed at a port nothing listens on. A server already listening on `port` (the app
 /// started with `--control`) keeps running: only the setting is saved, since rebinding would end
-/// its connections. A setting that can't be saved is shown as an error and returns `false`.
+/// its connections. A setting that can't be saved, or a listener that fails to bind, is shown as an
+/// error and returns `false`.
 pub(crate) fn serve_configured(app: &mut FigApp, port: u16) -> bool {
     let listening = app.services.mcp_server_status().is_some_and(|(p, _, _)| p == port);
     let prefs = &app.session.prefs;
@@ -66,7 +67,19 @@ pub(crate) fn serve_configured(app: &mut FigApp, port: u16) -> bool {
     }
     let params = json!({"enabled": true, "port": port});
     if !listening {
-        return app.run("pref.mcp", params).is_some();
+        if app.run("pref.mcp", params).is_none() {
+            return false;
+        }
+        // The setting is saved either way, so the next start tries again; a failed bind is shown now.
+        return match app.services.mcp_server_status() {
+            Some((p, _, _)) if p == port => true,
+            Some((_, _, err)) => {
+                app.show_error(err.unwrap_or_else(|| trf("The local MCP server isn't listening on port {port}", &[("port", &port)])));
+                false
+            }
+            // No local server in this build (web): nothing to start.
+            None => true,
+        };
     }
     match app.session.execute("pref.mcp", &params) {
         Ok(_) => {
