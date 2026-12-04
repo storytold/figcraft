@@ -494,8 +494,8 @@ fn fresh_root(
     // A size the enclosing component gave this instance (the glass behind a tab bar is a small
     // variant stretched over the bar) is not the variant's own size. Switching theme keeps it;
     // a size that was only the previous variant's follows the new one.
-    keep_placed_size(doc, root, component, before);
     carry_overrides(root, &mut fresh, Carry::Root);
+    keep_placed_size(doc, root, &mut fresh, component, before);
     fresh
 }
 
@@ -592,16 +592,20 @@ fn authored_in_component(doc: &Document, root: &Node) -> bool {
     false
 }
 
-/// Keep `root`'s size on each fixed or absolute axis that isn't the size of the component it is
-/// rebuilt from, when the enclosing component set that size. Loading a file as a library rebuilds
-/// every instance of a component that just arrived, which used to snap a glass pane a bar had
-/// stretched (491×44 of a 48 variant) back to the variant. An axis still equal to the previous
-/// variant's, or to the main's before this edit (`before`), was not set by the enclosing component:
-/// it follows the main, also when an earlier rebuild already kept the other axis. A top-level
-/// instance with no size of its own keeps whatever size override it has. Fill and hug axes stay
-/// with the layout.
-fn keep_placed_size(doc: &Document, root: &mut Node, new_component: NodeId, before: Option<&Document>) {
+/// Keep `root`'s size in `fresh` on each fixed or absolute axis that isn't the size of the
+/// component it is rebuilt from, when the enclosing component set that size. Loading a file as a
+/// library rebuilds every instance of a component that just arrived, which used to snap a glass
+/// pane a bar had stretched (491×44 of a 48 variant) back to the variant. An axis still equal to
+/// the previous variant's, or to the main's before this edit (`before`), was not set by the
+/// enclosing component: it follows the main. The kept size is not recorded as a `size` override,
+/// so each rebuild decides every axis again; a `size` override is the user's (or the file's) and
+/// is carried whole. A top-level instance keeps only that override. Fill and hug axes stay with
+/// the layout.
+fn keep_placed_size(doc: &Document, root: &Node, fresh: &mut Node, new_component: NodeId, before: Option<&Document>) {
     let Some(comp) = doc.node(new_component) else { return };
+    if root.overrides.contains("size") {
+        return;
+    }
     let previous = previous_variant(doc, root, new_component).and_then(|id| doc.node(id));
     if previous.is_none() && !authored_in_component(doc, root) {
         return;
@@ -612,29 +616,14 @@ fn keep_placed_size(doc: &Document, root: &mut Node, new_component: NodeId, befo
     let placed = |size: f64, main: f64, own: fn(&Node) -> f64, sizing: Sizing| {
         (root.child_layout.absolute || sizing == Sizing::Fixed) && differs(size, main) && mains.iter().all(|m| differs(size, own(m)))
     };
-    let width = placed(root.width, comp.width, |m| m.width, root.child_layout.sizing_h);
-    let height = placed(root.height, comp.height, |m| m.height, root.child_layout.sizing_v);
-    let had = root.overrides.contains("size");
-    if !(width || height || had) {
-        return;
+    // Fixed on a placed axis, so a main that hugs does not replace the kept size.
+    if placed(root.width, comp.width, |m| m.width, root.child_layout.sizing_h) {
+        fresh.width = root.width;
+        fresh.child_layout.sizing_h = Sizing::Fixed;
     }
-    // The carried size is Fixed on a placed axis, so a main that hugs does not replace it; the
-    // other axis takes the main's, as the override carries both. With neither axis placed any
-    // more, the size is the main's again and stops being an override.
-    if width {
-        root.child_layout.sizing_h = Sizing::Fixed;
-    } else {
-        root.width = comp.width;
-    }
-    if height {
-        root.child_layout.sizing_v = Sizing::Fixed;
-    } else {
-        root.height = comp.height;
-    }
-    if width || height {
-        root.overrides.insert("size".into());
-    } else {
-        root.overrides.remove("size");
+    if placed(root.height, comp.height, |m| m.height, root.child_layout.sizing_v) {
+        fresh.height = root.height;
+        fresh.child_layout.sizing_v = Sizing::Fixed;
     }
 }
 

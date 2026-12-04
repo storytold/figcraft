@@ -174,6 +174,35 @@ fn an_unresized_nested_instance_follows_its_main_while_a_stretched_one_keeps_its
     assert!(stretched_n.width > 150.0, "the stretched copy keeps the component's size, got {}", stretched_n.width);
 }
 
+/// A nested instance the user sized keeps that size while its main grows to it and then past it:
+/// meeting the main's size once does not hand the size back to the main.
+#[test]
+fn a_users_nested_size_stays_after_the_main_reaches_it_and_moves_on() {
+    let mut s = Session::new();
+    ex(&mut s, "file.new", json!({}));
+    let glass = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 48, "height": 48, "name": "Glass"})));
+    ex(&mut s, "component.create", json!({"ids": [glass]}));
+    let main = {
+        let doc = s.doc().unwrap();
+        let n = doc.node(NodeId(glass)).unwrap();
+        if matches!(n.kind, NodeKind::Component { .. }) { glass } else { n.children[0].0 }
+    };
+    let bar = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 80, "width": 220, "height": 60, "name": "Bar"})));
+    ex(&mut s, "instance.create", json!({"component": main, "x": 0, "y": 0, "parent": bar}));
+    ex(&mut s, "component.create", json!({"ids": [bar]}));
+    let nested = {
+        let doc = s.doc().unwrap();
+        doc.nodes().find(|n| matches!(n.kind, NodeKind::Instance { component, .. } if component == NodeId(main))).unwrap().id
+    };
+    ex(&mut s, "node.set", json!({"id": nested.0, "props": {"width": 120, "height": 48}}));
+    for width in [120, 80] {
+        ex(&mut s, "node.set", json!({"id": main, "props": {"width": width}}));
+    }
+    let n = s.doc().unwrap().node(nested).unwrap();
+    assert!(n.width > 100.0, "the user's width stays, got {}", n.width);
+    assert!(n.overrides.contains("size"), "the size is still the user's override");
+}
+
 /// A placed instance under a hugging main, with no size or resizing override yet, keeps the size
 /// it was given and the Fixed sizing that holds it. The rebuild would otherwise take the main's Hug.
 #[test]
