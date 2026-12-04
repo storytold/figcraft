@@ -8,6 +8,7 @@
 //! live in higher crates.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod anim;
 pub mod board;
 mod board_code;
 mod board_mindmap;
@@ -35,7 +36,9 @@ pub mod vector_regions;
 pub use board::*;
 pub use board_code::*;
 pub use board_mindmap::{MIND_GAP_X, MIND_GAP_Y, MIND_MAX_DEPTH, MIND_MAX_NODES, MindBox, mind_layout, mind_layout_down};
-pub use board_route::{END_GAP, MAX_RUNS, RouteEnd, attach_points, attached_sides, path_handles, reshaped, route_along, route_around, route_points};
+pub use board_route::{
+    END_GAP, MAX_RUNS, RouteEnd, attach_points, attached_sides, path_handles, reshaped, restyled, route_along, route_around, route_points,
+};
 pub use colors::*;
 pub use comments::*;
 pub use design_review::{DesignPreset, DesignReview, GRID_MAX, GRID_MIN, MAX_BRAND_COLORS, MAX_DISABLED, MAX_RADII};
@@ -191,6 +194,44 @@ impl IdAlloc {
     }
 }
 
+/// Shared `Arc<Node>` wrapper whose `PartialEq` short-circuits on pointer identity.
+///
+/// `Node` contains `f64` fields so it implements `PartialEq` without `Eq`, which disables the
+/// stdlib `Arc::ptr_eq` specialization. Short-circuiting here makes `imbl::OrdMap::diff` skip
+/// untouched sibling nodes inside modified leaf chunks in O(1) instead of deep-comparing large
+/// `interactions` trees.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct NodeArc(pub(crate) Arc<Node>);
+
+impl NodeArc {
+    pub(crate) fn new(node: Node) -> Self {
+        Self(Arc::new(node))
+    }
+
+    pub(crate) fn as_arc(&self) -> &Arc<Node> {
+        &self.0
+    }
+
+    pub(crate) fn make_mut(&mut self) -> &mut Node {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl std::ops::Deref for NodeArc {
+    type Target = Node;
+
+    fn deref(&self) -> &Node {
+        &self.0
+    }
+}
+
+impl PartialEq for NodeArc {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
+
 /// A whole design file.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Document {
@@ -200,7 +241,7 @@ pub struct Document {
     pub kind: FileKind,
     /// Page ids in order.
     pub pages: Vec<NodeId>,
-    nodes: imbl::OrdMap<NodeId, Arc<Node>>,
+    nodes: imbl::OrdMap<NodeId, NodeArc>,
     /// Nodes touched since the last [`take_dirty`](Self::take_dirty) (edited, added or removed).
     #[serde(skip)]
     dirty: Dirty,
@@ -255,6 +296,10 @@ pub struct Document {
     /// Ended votes' results kept in the file, oldest first (at most [`VOTE_HISTORY_MAX`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vote_history: Vec<VoteRecord>,
+    /// Motion timeline settings per page: duration, fps and loop. A page is the unit played and
+    /// exported, and pages at their defaults are left out of the file.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub timelines: BTreeMap<NodeId, crate::anim::motion::TimelineSettings>,
 }
 
 impl Default for Document {
@@ -299,6 +344,7 @@ impl Document {
             vote: None,
             votes: BTreeMap::new(),
             vote_history: Vec::new(),
+            timelines: BTreeMap::new(),
         }
     }
 
@@ -348,6 +394,23 @@ impl Document {
         NodeId(self.next_id.next)
     }
 
+    /// Replace the document's raw node map and `next_id` counter (used by compact format loaders
+    /// before [`Self::validate`] / [`Self::repair`]).
+    ///
+    /// On a fresh single-user document (`client_id() == 0`) the saved `next_id` is preserved; on a
+    /// document bound to a collaboration client the counter is normalized into that client's ID
+    /// space so [`Self::alloc_id`] never emits cross-client IDs.
+    pub fn set_raw_nodes(&mut self, nodes: impl IntoIterator<Item = (NodeId, Arc<Node>)>, next_id: NodeId) {
+        self.nodes = nodes.into_iter().map(|(id, node)| (id, NodeArc(node))).collect();
+        let client = self.next_id.client;
+        if client == 0 {
+            self.next_id.next = next_id.0;
+        } else {
+            self.set_client_id(client);
+        }
+        self.dirty = Dirty::default();
+    }
+
     /// The collaboration client ids are allocated for (0: none, a single-user document).
     pub fn client_id(&self) -> u32 {
         self.next_id.client
@@ -369,16 +432,16 @@ impl Document {
     }
 
     pub fn node(&self, id: NodeId) -> Option<&Node> {
-        self.nodes.get(&id).map(Arc::as_ref)
+        self.nodes.get(&id).map(|n| n.as_arc().as_ref())
     }
 
     pub fn node_arc(&self, id: NodeId) -> Option<&Arc<Node>> {
-        self.nodes.get(&id)
+        self.nodes.get(&id).map(NodeArc::as_arc)
     }
 
     /// Mutable access (copy-on-write when a snapshot shares the node).
     pub fn node_mut(&mut self, id: NodeId) -> Option<&mut Node> {
-        let n = self.nodes.get_mut(&id).map(Arc::make_mut);
+        let n = self.nodes.get_mut(&id).map(NodeArc::make_mut);
         if n.is_some() {
             self.dirty.touch(id);
         }
@@ -390,9 +453,9 @@ impl Document {
     /// leaves the dirty set. Returns whether it did.
     pub fn keep_if_unchanged(&mut self, old: Arc<Node>, was_dirty: bool) -> bool {
         let id = old.id;
-        let same = self.nodes.get(&id).is_some_and(|n| Arc::ptr_eq(n, &old) || **n == *old);
+        let same = self.nodes.get(&id).is_some_and(|n| Arc::ptr_eq(n.as_arc(), &old) || **n == *old);
         if same {
-            self.nodes.insert(id, old);
+            self.nodes.insert(id, NodeArc(old));
             if !was_dirty {
                 self.dirty.0.remove(&id);
             }
@@ -439,7 +502,7 @@ impl Document {
     }
 
     pub fn nodes(&self) -> impl Iterator<Item = &Node> + '_ {
-        self.nodes.values().map(Arc::as_ref)
+        self.nodes.values().map(|n| n.as_arc().as_ref())
     }
 
     /// Add a page at the end.
@@ -452,7 +515,7 @@ impl Document {
             0.0,
             0.0,
         );
-        self.nodes.insert(id, Arc::new(node));
+        self.nodes.insert(id, NodeArc::new(node));
         self.dirty.touch(id);
         self.pages.push(id);
         id
@@ -499,7 +562,7 @@ impl Document {
         }
         self.reserve_ids(id);
         node.parent = Some(parent);
-        self.nodes.insert(id, Arc::new(node));
+        self.nodes.insert(id, NodeArc::new(node));
         self.dirty.touch(id);
         let p = self.get_mut(parent)?;
         let at = index.unwrap_or(p.children.len()).min(p.children.len());
@@ -571,6 +634,9 @@ impl Document {
                 return Err(DocError::Invalid("a file needs at least one page".into()));
             }
             self.pages.retain(|p| *p != id);
+            // A page's timeline settings go with the page: leaving the entry behind would keep it
+            // in the saved and synchronized document until `repair` ran.
+            self.timelines.remove(&id);
             if self.current_page == Some(id) {
                 self.current_page = self.pages.first().copied();
             }
@@ -698,7 +764,7 @@ impl Document {
         self.reserve_ids(id);
         node.parent = None;
         node.children.clear();
-        self.nodes.insert(id, Arc::new(node));
+        self.nodes.insert(id, NodeArc::new(node));
         self.dirty.touch(id);
         self.pages.push(id);
         Ok(id)
@@ -905,7 +971,21 @@ impl Document {
             let nid = self.alloc_id();
             map.insert(n.id, nid);
         }
-        self.paste_nodes(&src_nodes, &map, id, parent, index)
+        let root = self.paste_nodes(&src_nodes, &map, id, parent, index)?;
+        self.drop_figma_identity_in(root);
+        Ok(root)
+    }
+
+    /// Drop the Figma identity (see [`Node::drop_figma_identity`]) from `root` and every layer under
+    /// it. For copies FigCraft makes of layers.
+    pub fn drop_figma_identity_in(&mut self, root: NodeId) {
+        for i in self.subtree(root) {
+            if self.node(i).is_some_and(Node::has_figma_identity)
+                && let Some(n) = self.node_mut(i)
+            {
+                n.drop_figma_identity();
+            }
+        }
     }
 
     /// Deep-copy each of `ids`' subtrees to the end of `parent`, in order, returning the new root
@@ -922,7 +1002,12 @@ impl Document {
             }
             trees.push((id, src_nodes));
         }
-        trees.into_iter().map(|(id, src_nodes)| self.paste_nodes(&src_nodes, &map, id, parent, None)).collect()
+        let roots: Vec<NodeId> =
+            trees.into_iter().map(|(id, src_nodes)| self.paste_nodes(&src_nodes, &map, id, parent, None)).collect::<DocResult<_>>()?;
+        for r in &roots {
+            self.drop_figma_identity_in(*r);
+        }
+        Ok(roots)
     }
 
     /// Insert copies of `nodes` (a subtree rooted at `root`, from this or another document) with ids
@@ -995,7 +1080,7 @@ impl Document {
                 }
             }
             self.reserve_ids(*new_id);
-            self.nodes.insert(*new_id, Arc::new(c));
+            self.nodes.insert(*new_id, NodeArc::new(c));
             self.dirty.touch(*new_id);
         }
         let p = self.get_mut(parent)?;
@@ -1206,7 +1291,7 @@ impl Document {
         let ids: Vec<NodeId> = self.nodes.keys().copied().collect();
         for id in &ids {
             if let Some(n) = self.nodes.get_mut(id) {
-                let n = Arc::make_mut(n);
+                let n = n.make_mut();
                 n.id = *id;
                 // Pages are roots.
                 if n.is_page() {
@@ -1224,7 +1309,7 @@ impl Document {
             if keep != n.children
                 && let Some(n) = self.nodes.get_mut(id)
             {
-                Arc::make_mut(n).children = keep;
+                n.make_mut().children = keep;
             }
         }
         // Nodes not under a page (orphans, detached subtrees, cycles) are removed.
@@ -1246,6 +1331,8 @@ impl Document {
         // A page listed twice would be imported, exported and walked once per listing.
         let mut listed = std::collections::BTreeSet::new();
         self.pages.retain(|p| self.nodes.get(p).is_some_and(|n| n.is_page()) && Some(*p) != store && listed.insert(*p));
+        // Timeline settings belong to a page: the settings of a page that is gone are dropped.
+        self.timelines.retain(|k, _| self.nodes.get(k).is_some_and(|n| n.is_page()));
         // Unlisted pages join the list; a set keeps many pages from making this quadratic (#1078).
         for (k, n) in self.nodes.iter() {
             if n.is_page() && Some(*k) != store && listed.insert(*k) {
@@ -1277,7 +1364,7 @@ impl Document {
         let ids: Vec<NodeId> = self.nodes.iter().filter(|(_, n)| legacy(n)).map(|(k, _)| *k).collect();
         for id in ids {
             let Some(n) = self.nodes.get_mut(&id) else { continue };
-            let n = Arc::make_mut(n);
+            let n = n.make_mut();
             let sid = n.styles.text.clone().unwrap_or_default();
             if let NodeKind::Text(t) = &mut n.kind {
                 if texts.contains(&sid) {

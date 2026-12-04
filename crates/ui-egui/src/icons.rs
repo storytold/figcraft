@@ -44,6 +44,8 @@ icons! {
     Polygon,
     Star,
     Image,
+    /// A layer with a video fill: the image mark's frame with a play triangle in it.
+    Video,
     Pen,
     Pencil,
     Text,

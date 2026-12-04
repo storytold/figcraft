@@ -162,8 +162,11 @@ fn estimate_decode_charge(meta: &WireMeta, vectors: &[VectorNetwork], records: &
 }
 
 fn encode_one_node(node: &Node, pos: String, seen: &HashMap<NodeId, &Node>, interner: &mut VectorInterner) -> Result<WireRecord, Error> {
+    // Motion has no field delta (a new wire variant needs a version bump): an instance animated
+    // differently from its source goes as a full record, or it would decode with the source's motion.
     if let Some(src_id) = node.source
         && let Some(src) = seen.get(&src_id)
+        && src.motion == node.motion
     {
         let deltas = diff_mirror_fields(src, node, interner)?;
         return Ok(WireRecord::Mirror(Box::new(MirrorWire {

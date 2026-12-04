@@ -7,7 +7,7 @@ use serde_json::json;
 
 use crate::FigApp;
 use crate::a11y;
-use crate::i18n::{self, tr, tr_noop, trf, trn};
+use crate::i18n::{self, tr, tr_noop, trn};
 use crate::icons::{self, Icon};
 use crate::theme::{Tokens, regular};
 use crate::toolbar::pretty_shortcut;
@@ -109,7 +109,7 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         "plugin.import" => crate::plugins_ui::import_dialog(app),
         "file.import" => app.import_dialog(false),
         "file.placeImage" => app.import_dialog(true),
-        "file.save" => app.save(),
+        "file.save" => app.save_in_background(),
         "file.saveAs" => app.save_as_dialog(),
         "file.openRecent" => {
             app.ui.home = true;
@@ -118,7 +118,8 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         "file.saveVersion" => crate::versions::start_save(app),
         "branch.create" => crate::versions::start_branch(app),
         "file.export" | "file.exportSvg" => app.ui.export_preview = true,
-        "file.exportFramesPdf" => export_frames_pdf(app),
+        "file.exportFramesPdf" => export_page_file(app, id, "pdf"),
+        "file.exportPrototypeHtml" => export_page_file(app, id, "html"),
         "edit.copyAsCss" => {
             let ids = app.session.selection();
             if let (Some(first), Ok(doc)) = (ids.first(), app.session.doc()) {
@@ -234,6 +235,7 @@ pub fn invoke(app: &mut FigApp, id: &str) {
             }
         }
         "edit.paste" => paste(app, None, None),
+        "edit.pasteReplace" => clipboard::paste_replace(app),
         "file.close" if app.session.ds().is_ok_and(|d| d.is_dirty() && d.branch_of.is_none()) => {
             crate::windows::ask_close_tab(app, app.session.active);
         }
@@ -243,21 +245,25 @@ pub fn invoke(app: &mut FigApp, id: &str) {
     }
 }
 
-/// Every visible top-level frame of the page as one PDF page each, through a save dialog.
-fn export_frames_pdf(app: &mut FigApp) {
+/// Every visible top-level frame of the page in one file (`id` writes it, `ext` names it), through
+/// a save dialog or a browser download: a PDF page each, or the prototype as HTML. The toast counts
+/// what was left out.
+fn export_page_file(app: &mut FigApp, id: &str, ext: &str) {
     let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_else(|_| "Untitled".into());
+    let file = format!("{name}.{ext}");
     if app.services.downloads() {
-        let file = format!("{name}.pdf");
-        if let Some(r) = app.run("file.exportFramesPdf", json!({}))
+        if let Some(mut r) = app.run(id, json!({}))
             && app.download(&file, &r)
         {
-            app.toast(trf("Exported {name}", &[("name", &file)]));
+            r["name"] = json!(file);
+            crate::dialogs::fig_exported(app, &r);
         }
         return;
     }
-    app.pick_save(tr("Export"), &format!("{name}.pdf"), &["pdf"], |app, p| {
-        if app.run("file.exportFramesPdf", json!({"path": p.to_string_lossy()})).is_some() {
-            app.toast(trf("Exported {name}", &[("name", &p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default())]));
+    let id = id.to_string();
+    app.pick_save(tr("Export"), &file, &[ext], move |app, p| {
+        if let Some(r) = app.run(&id, json!({"path": p.to_string_lossy()})) {
+            crate::dialogs::fig_exported(app, &r);
         }
     });
 }
@@ -479,6 +485,11 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                     close = true;
                 }
                 let has_sel = !ids.is_empty();
+                // The agent, first for a selection: ask about it, or one of the quick requests.
+                #[cfg(not(target_arch = "wasm32"))]
+                if has_sel && crate::chat::context_menu(app, ui, &t) {
+                    close = true;
+                }
                 // Sections in the selection add a contents toggle naming what it will do.
                 let section_toggle = app.session.doc().ok().and_then(|doc| {
                     let secs: Vec<bool> = ids

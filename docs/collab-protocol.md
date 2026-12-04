@@ -585,6 +585,17 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   reconnect resumes as the same
   client: the guest's connection keeps the session id, client id and last sequence number from
   the messages it read and sends them in its next `Hello` (see Offline and reconnect).
+- Upload status (#2945): a session you joined or published says where your changes stand, and
+  calls them saved only once the server has confirmed them (a live connection or a saved local
+  file says nothing about that). Publishing goes Preparing, Uploading, Waiting for the server to
+  confirm, then saved when the server answers with the file's links; an edit is waiting until the
+  server orders the batch. The Share popover shows the stage, bytes sent of the total with a bar
+  while they go out, the changes the server hasn't confirmed while reconnecting, and when it last
+  confirmed everything; a tab whose changes have been on their way for a second shows a thin bar
+  and the same line on hover. The desktop app and the MCP server count what the connection writes
+  (a large change in 256 KiB pieces, `Sending` in `crates/collab-net/src/net.rs`, reported as
+  `Event::Upload`); the browser can't see what its socket has sent and shows waiting instead.
+  `collab.peers` reports it as `upload {stage, …}` and `confirmedAt`.
 - The browser build joins and publishes to a server (see *Built (the browser client)*); hosting
   needs the desktop app.
 
@@ -734,6 +745,13 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   in the desktop app and the browser alike. A file that isn't listed, or a server without a list,
   is `Refused` with the reason; an answer naming another file than the one asked about is taken
   for none.
+- **Publishing to the list.** With `team_publish` (only beside `team_files = "edit"`, never with
+  `open_publish`), `Admin publish` on an `OpenHosting` connection without the key answers
+  `AdminReply::Hosted` with an owner token and no expiry, and marks the file `team` in its
+  `meta.json`: it counts as shared for the list, its team link and admission until it is removed,
+  and the idle sweep skips it. `Hosting` then says `open: true` with `idle_secs: 0`, so apps publish
+  and share there as on an open server; no message changed. Without the setting the request is
+  refused as before.
 - **Revoking.** Revoking a link (`Admin revoke`) that leaves the file without a coded link revokes
   its team links too, in the same answer (`Handled::revoked` names every link revoked), so whoever
   joined with one is disconnected. Admission refuses a team link while the list is off, gives
@@ -1050,8 +1068,9 @@ chooses to share on the network; the default is the invite link with a random to
   from a reverse proxy in front of it.
 - **Limits.** At most 64 open sockets (joined or not) and the core's 256 people; a connection must
   finish the WebSocket handshake and say hello within 10 s, and one silent for 45 s is dropped
-  (clients ping every 15 s); client messages are at most 16 MiB (what the host sends keeps the
-  core's 64 MiB cap: a welcome carries the whole document); a client sending more than 100
+  (clients ping every 15 s; the desktop app doesn't count the host's silence while it is still
+  sending a change, which on a slow link can take longer, nor for up to 45 s after, #1382);
+  client messages are at most 16 MiB (what the host sends keeps the core's 64 MiB cap: a welcome carries the whole document); a client sending more than 100
   messages a second on average (bursts of 400) is disconnected, and so is one whose 1,024-message
   outgoing queue fills (it can't keep up); names are cut to 64 characters without control
   characters; presence numbers must be finite and selections are cut to 10,000 ids; signals are

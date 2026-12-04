@@ -89,10 +89,10 @@ fn streaming_open_and_save_respect_automation_roots() {
         assert!(loaded.doc.images[&hash].is_lazy());
         assert_eq!(loaded.doc.images[&hash].bytes().as_deref().map(Vec::as_slice), Some(raw.as_slice()));
         // Writing outside root is refused.
-        assert!(crate::file_access::save_native_file(&outside_path, &loaded.doc, None, &[], &[], &[]).is_err());
+        assert!(crate::file_access::save_native_file(&outside_path, &loaded.doc, None, &[], &[], &[], || Ok(())).is_err());
         // Writing inside root succeeds.
         let saved_copy = allowed.join("copy.figcraft");
-        crate::file_access::save_native_file(&saved_copy, &loaded.doc, None, &[], &[], &[]).unwrap();
+        crate::file_access::save_native_file(&saved_copy, &loaded.doc, None, &[], &[], &[], || Ok(())).unwrap();
         assert!(saved_copy.exists());
     });
 

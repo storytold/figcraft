@@ -87,6 +87,16 @@ impl FigApp {
         self.show_error(i18n::trf("{name} wasn't saved: {why}", &[("name", &name), ("why", &why)]));
     }
 
+    /// [`save`](Self::save), writing a native file on another thread so a large one doesn't
+    /// freeze the window (Save in the menu and its shortcut).
+    pub fn save_in_background(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::control_async::spawn_ui_save(self) {
+            return;
+        }
+        self.save();
+    }
+
     pub fn save(&mut self) {
         // A branch tab saves its main file.
         let tab = figcraft_engine::branches::file_tab(&self.session);
@@ -122,7 +132,7 @@ impl FigApp {
         let exts: &[&str] = if place {
             &["png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "heic", "heif"]
         } else {
-            &["penpot", "svg", "png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "heic", "heif", "figcraft", "fig", "jam", "sketch"]
+            &["penpot", "svg", "png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "heic", "heif", "figcraft", "fig", "jam", "sketch", "xd"]
         };
         // Camera raw files place as the image they develop to; videos as a layer with a video fill.
         let exts: Vec<&str> =
@@ -202,7 +212,12 @@ impl FigApp {
     }
 
     /// [`FigApp::start_dialog`] for any kind of pick.
-    fn start_pick(&mut self, start: impl FnOnce(&mut dyn Services) -> PickFuture, pin: bool, done: impl FnOnce(&mut FigApp, Picked) + 'static) {
+    pub(crate) fn start_pick(
+        &mut self,
+        start: impl FnOnce(&mut dyn Services) -> PickFuture,
+        pin: bool,
+        done: impl FnOnce(&mut FigApp, Picked) + 'static,
+    ) {
         if self.pending_dialog.is_some() {
             return;
         }

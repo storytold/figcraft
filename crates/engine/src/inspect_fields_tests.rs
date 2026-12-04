@@ -79,7 +79,7 @@ fn empty_options_keep_the_main_tree_and_document_output() {
     // Captured with this builder on origin/main (43af145a12eacd1e87f5f5e6984c49b7da040288), plus the
     // document `id` that #1533 added. That id comes from a process-wide counter, so it is the
     // session's own.
-    let expected = json!({
+    let mut expected = json!({
         "colorProfile": "srgb",
         "currentPage": 7,
         "dirty": true,
@@ -306,6 +306,9 @@ fn empty_options_keep_the_main_tree_and_document_output() {
         "textEdit": null,
         "variables": 0
     });
+    // Every text layer reports wordBreak (#1233); set here, as one more key in the literal
+    // passes json!'s recursion limit.
+    expected["pages"][0]["children"][0]["children"][0]["wordBreak"] = json!("normal");
     let expected_node = &expected["pages"][0]["children"][0];
     assert_eq!(node_json(s.doc().unwrap(), frame, 4).to_string(), expected_node.to_string());
     assert_eq!(document(&s, 4, true).to_string(), expected.to_string());

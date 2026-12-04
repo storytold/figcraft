@@ -167,6 +167,7 @@ fn text_style_differs(x: &TextData, y: &TextData) -> bool {
         || x.hanging_list != y.hanging_list
         || x.max_lines != y.max_lines
         || x.features != y.features
+        || x.word_break != y.word_break
         || x.wrap_style != y.wrap_style
 }
 

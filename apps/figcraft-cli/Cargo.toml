@@ -35,6 +35,8 @@ clap = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+# The window's side of the challenge sign-in, for a fake window in the live client's tests.
+craft-automation = { workspace = true }
 # 4.6 breaks Bash subcommand completion for hyphenated binary names (clap-rs/clap#6421).
 clap_complete = "~4.5.67"
 clap_mangen = "0.3"

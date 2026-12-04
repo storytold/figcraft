@@ -8,9 +8,10 @@ use crate::*;
 fn node_kind_stays_compact_with_shared_text_and_vector_payloads() {
     use std::mem::size_of;
     // Before wrapping TextData (352 B) and VectorNetwork (72 B) in Shared<T>, NodeKind was 352 B
-    // and Node was 1608 B.
+    // and Node was 1608 B. Node then sat at 1400 B; keyframe animation added `motion` (two empty
+    // `Vec`s, 48 B, kept inline so a layer without animation allocates nothing).
     assert!(size_of::<NodeKind>() <= 144, "NodeKind grew unexpectedly: {} bytes", size_of::<NodeKind>());
-    assert!(size_of::<Node>() <= 1400, "Node grew unexpectedly: {} bytes", size_of::<Node>());
+    assert!(size_of::<Node>() <= 1448, "Node grew unexpectedly: {} bytes", size_of::<Node>());
 }
 
 #[test]

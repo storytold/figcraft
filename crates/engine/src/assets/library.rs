@@ -22,7 +22,7 @@ use figcraft_doc::{
 };
 use serde_json::Value;
 
-use crate::components::inside_instance;
+use crate::components::{inside_instance, path_map};
 use crate::params::id_of;
 use crate::{EngineError, Result};
 
@@ -547,12 +547,7 @@ pub fn publish(doc: &Document, prev: Option<&PublishedLibrary>, sel: &Selection,
     Ok(PublishedLibrary { manifest, doc: Arc::new(snap) })
 }
 
-/// When a file was last read: its length and modification time (also a document's own file, #1330).
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Stamp {
-    len: u64,
-    modified: Option<std::time::SystemTime>,
-}
+pub(crate) use crate::file_access::Stamp;
 
 #[derive(Clone, Debug)]
 struct Entry {
@@ -652,15 +647,13 @@ fn now() -> Option<std::time::SystemTime> {
     None
 }
 
+/// Observe the generation of a confined native file for cache and save-conflict checks.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn stat(path: &str) -> std::result::Result<Stamp, String> {
-    let m = crate::file_access::metadata(path).map_err(|e| e.to_string())?;
-    if !m.is_file() {
-        return Err(format!("{path} is not a file"));
-    }
-    Ok(Stamp { len: m.len(), modified: m.modified().ok() })
+    crate::file_access::stamp(path).map_err(|e| e.to_string())
 }
 
+/// Browser sessions have no native filesystem stamps.
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn stat(_path: &str) -> std::result::Result<Stamp, String> {
     Err(NO_FILES.into())
@@ -1391,6 +1384,88 @@ fn merge_components(
     Ok(remote)
 }
 
+/// Match the mains of `src` (a design app's paste) that nothing else covers with the components of
+/// `doc` that carry the same Figma identity: the same `fig.guid` from the same known file
+/// (`fig.file`, present on both), or the same library `fig.key` from anywhere. A hit links the
+/// main and each of its layers carrying a `fig.guid` to the layer of `doc`'s component with that
+/// guid, so instances and their per-layer sources point into the component already there.
+fn relink_by_identity(
+    doc: &Document,
+    src: &Document,
+    mains: &BTreeSet<NodeId>,
+    map: &BTreeMap<NodeId, NodeId>,
+    remote: &mut BTreeMap<NodeId, NodeId>,
+) -> BTreeSet<NodeId> {
+    let mut matched = BTreeSet::new();
+    let todo: Vec<NodeId> = mains
+        .iter()
+        .copied()
+        .filter(|m| !map.contains_key(m) && !remote.contains_key(m) && src.node(*m).is_some_and(|n| n.plugin_data.contains_key("fig.guid")))
+        .collect();
+    if todo.is_empty() {
+        return matched;
+    }
+    let pasted: BTreeSet<NodeId> = map.values().copied().collect();
+    let mut by_guid: BTreeMap<(&str, &str), NodeId> = BTreeMap::new();
+    let mut by_key: BTreeMap<&str, NodeId> = BTreeMap::new();
+    for n in doc.nodes() {
+        if !matches!(n.kind, NodeKind::Component { .. } | NodeKind::ComponentSet { .. }) || pasted.contains(&n.id) || doc.is_remote(n.id) {
+            continue;
+        }
+        if let Some(g) = n.plugin_data.get("fig.guid")
+            && let Some(f) = n.plugin_data.get("fig.file")
+        {
+            by_guid.entry((f.as_str(), g.as_str())).or_insert(n.id);
+        }
+        if let Some(k) = n.plugin_data.get("fig.key") {
+            by_key.entry(k.as_str()).or_insert(n.id);
+        }
+    }
+    for m in todo {
+        let Some(theirs) = src.node(m) else { continue };
+        let guid = theirs.plugin_data.get("fig.guid").map(String::as_str).unwrap_or_default();
+        let found = theirs
+            .plugin_data
+            .get("fig.file")
+            .and_then(|f| by_guid.get(&(f.as_str(), guid)))
+            .or_else(|| theirs.plugin_data.get("fig.key").and_then(|k| by_key.get(k.as_str())));
+        let Some(&mine) = found else { continue };
+        remote.insert(m, mine);
+        matched.insert(m);
+        // A guid is unique within one file only: a main matched by its library key across files
+        // shares no layer guids with the component found, so its layers pair by name path.
+        let same_file = theirs.plugin_data.get("fig.file").is_some_and(|f| doc.node(mine).is_some_and(|n| n.plugin_data.get("fig.file") == Some(f)));
+        if !same_file {
+            for (t, d) in pair_by_path(src, m, doc, mine) {
+                remote.entry(t).or_insert(d);
+            }
+            continue;
+        }
+        let layers: BTreeMap<&str, NodeId> =
+            doc.subtree(mine).into_iter().filter_map(|i| Some((doc.node(i)?.plugin_data.get("fig.guid")?.as_str(), i))).collect();
+        for l in src.subtree(m) {
+            if let Some(&target) = src.node(l).and_then(|n| n.plugin_data.get("fig.guid")).and_then(|g| layers.get(g.as_str())) {
+                remote.entry(l).or_insert(target);
+            }
+        }
+    }
+    matched
+}
+
+/// `src`'s layers under `theirs` paired with `doc`'s under `mine` by name path (the paths the
+/// instance sync matches layers by, so reordered siblings keep their own), roots included; a layer
+/// whose path or kind has no counterpart is left out.
+fn pair_by_path(src: &Document, theirs: NodeId, doc: &Document, mine: NodeId) -> Vec<(NodeId, NodeId)> {
+    let kind = |d: &Document, id: NodeId| d.node(id).map(|n| std::mem::discriminant(&n.kind));
+    let mine_paths: BTreeMap<String, NodeId> = path_map(doc, mine, false).into_iter().map(|(id, p)| (p, id)).collect();
+    let mut pairs = vec![(theirs, mine)];
+    pairs.extend(path_map(src, theirs, false).into_iter().filter_map(|(t, p)| {
+        let d = *mine_paths.get(&p)?;
+        (kind(src, t) == kind(doc, d)).then_some((t, d))
+    }));
+    pairs
+}
+
 /// When layers copied from another document `src` are pasted into `doc` (`map`: their ids → the
 /// pasted ids), point the instances among them at mains of `doc`: library copies are shared with
 /// (or brought along as) `doc`'s copies of the same library assets; components `src` publishes as
@@ -1432,6 +1507,9 @@ pub fn adopt_pasted(doc: &mut Document, src: &Document, src_path: Option<&str>, 
     }
     // Components `src` publishes: from its library.
     remote.extend(from_published(doc, src, src_path, &roots)?);
+    // Mains copied from a design app that this file already holds (pasted earlier): found by the
+    // identity recorded on them, layer by layer.
+    let relinked = relink_by_identity(doc, src, &mains, map, &mut remote);
     // Point the pasted layers at those mains; what stays behind gets ids of its own.
     let mut behind: BTreeMap<NodeId, NodeId> = BTreeMap::new();
     let mut follow = |doc: &mut Document, id: NodeId| -> NodeId {
@@ -1465,6 +1543,13 @@ pub fn adopt_pasted(doc: &mut Document, src: &Document, src_path: Option<&str>, 
         m.source = source;
         if let Some(k) = kind {
             m.kind = k;
+        }
+    }
+    // An instance of a main matched by identity shows that main as this file has it: layers the
+    // copy there has and this one lacks would point at nothing (#2022).
+    for (theirs, mine) in map {
+        if src.node(*theirs).is_some_and(|n| matches!(n.kind, NodeKind::Instance { component, .. } if relinked.contains(&component))) {
+            crate::components::sync_instance(doc, *mine);
         }
     }
     Ok(())

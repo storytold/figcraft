@@ -81,7 +81,7 @@ pub(crate) const UNMEASURED_SNAP_PX: f64 = 5.0;
 
 /// Screen pixels the pointer travels after a press before a move or resize starts: a click or a
 /// double-click made with an unsteady hand doesn't drag what it lands on.
-pub(super) const DRAG_SLOP_PX: f64 = 3.0;
+pub(crate) const DRAG_SLOP_PX: f64 = 3.0;
 
 /// Screen pixels from a path within which the Text on a path tool takes it.
 pub(super) const PATH_REACH_PX: f64 = 6.0;

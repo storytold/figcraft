@@ -41,6 +41,8 @@ pub fn create_instance_at(doc: &mut Document, component: NodeId, parent: NodeId,
     root.interactions.clear();
     // So do the variable modes the main sets (see `Document::inherited_modes`).
     root.var_modes.clear();
+    // The instance is not the main the file's pasted layers were matched to.
+    root.drop_figma_identity();
     doc.insert(root, parent, index)?;
     sync_instance(doc, id);
     Ok(id)
@@ -236,6 +238,7 @@ pub(crate) fn copy_group(from: &Node, to: &mut Node, g: &str) {
                 b.hanging_list = a.hanging_list;
                 b.max_lines = a.max_lines;
                 b.features = a.features.clone();
+                b.word_break = a.word_break;
                 b.wrap_style = a.wrap_style;
             }
             to.styles.text = from.styles.text.clone();
@@ -286,7 +289,7 @@ pub(crate) fn copy_group(from: &Node, to: &mut Node, g: &str) {
 /// Layer name paths below `root` ("Frame/Label", with `#n` for same-named siblings). With
 /// `src_names` (an instance's layers), layers are named after the main layer they mirror (renames
 /// don't break matching), and the content of slots holding the instance's own is left out.
-pub(super) fn path_map(doc: &Document, root: NodeId, src_names: bool) -> BTreeMap<NodeId, String> {
+pub(crate) fn path_map(doc: &Document, root: NodeId, src_names: bool) -> BTreeMap<NodeId, String> {
     let mut out = BTreeMap::new();
     let mut stack = vec![(root, String::new())];
     while let Some((id, prefix)) = stack.pop() {

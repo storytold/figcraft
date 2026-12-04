@@ -139,6 +139,21 @@ impl Endpoint {
             && (allowed.path == "/" || self.path.starts_with(&allowed.path))
     }
 
+    /// A server confined automation may reach (`--automation-allow-server`), as the allowlist
+    /// keeps it: its URL with the scheme's port. `url` is a ws:// or wss:// server address without
+    /// a query, so no key or secret ends up in the list. The error follows the flag's name.
+    pub fn allowlisted(url: &str) -> Result<String, &'static str> {
+        const QUERY: &str = "must not contain a query or key";
+        if url.contains('?') {
+            return Err(QUERY);
+        }
+        match Endpoint::parse(url) {
+            Ok((endpoint, query)) if query.is_empty() => Ok(endpoint.url()),
+            Ok(_) => Err(QUERY),
+            Err(_) => Err("must be a ws:// or wss:// server URL"),
+        }
+    }
+
     /// Read `ws(s)://host[:port][/path][?query]` (a missing port is the scheme's: 80 or 443): the
     /// endpoint and the query's decoded pairs. Errors say what's wrong without echoing `url`.
     pub fn parse(url: &str) -> Result<(Endpoint, Vec<(String, String)>), String> {

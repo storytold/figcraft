@@ -36,6 +36,16 @@ pub fn node_icon(doc: &Document, id: NodeId) -> Icon {
     if let Some(op) = figcraft_engine::booleans::distinct_op(doc, id) {
         return op_icon(op);
     }
+    // A shape filled with a video shows the video mark.
+    let shape =
+        matches!(n.kind, NodeKind::Rectangle | NodeKind::Ellipse { .. } | NodeKind::Polygon { .. } | NodeKind::Star { .. } | NodeKind::Vector { .. });
+    if shape
+        && n.fills.iter().any(
+            |f| matches!(&f.kind, figcraft_color::PaintKind::Image(img) if figcraft_render::images::is_video(&img.image, doc.images.get(&img.image))),
+        )
+    {
+        return Icon::Video;
+    }
     match &n.kind {
         NodeKind::Page { .. } => Icon::Page,
         NodeKind::Frame if figcraft_engine::components::is_slot(doc, id) => Icon::Slot,
@@ -107,6 +117,12 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) -> bool {
         (Icon::Assets, tr("Assets"), Some(LeftTab::Assets)),
         (Icon::Styles, tr("Variables"), None),
     ];
+    // The Agent sits with the file tabs on the desktop: it takes the whole panel while it is open.
+    #[cfg(not(target_arch = "wasm32"))]
+    items.insert(2, (Icon::Comment, tr("Agent"), Some(LeftTab::Agent)));
+    // Icon libraries are downloaded, so the browser build has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    items.insert(2, (Icon::Star, tr("Icons"), Some(LeftTab::Icons)));
     if crate::dialogs::plugins_ui::any_docked(app) {
         items.push((Icon::Actions, tr("Plugins"), Some(LeftTab::Plugins)));
     }
@@ -138,6 +154,9 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) -> bool {
                         app.ui.open_left_panel();
                     }
                     app.ui.versions = Default::default();
+                    // Remember whether the window should open on the Agent tab next time.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    app.chat.remember_tab(tb == LeftTab::Agent && !app.ui.left_collapsed);
                 }
                 None => {
                     app.ui.variables.get_or_insert_with(Default::default);
@@ -156,6 +175,12 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
         crate::versions::panel(app, ui);
         return;
     }
+    // The Agent tab is the conversation alone: no file header, Pages or Layers.
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.ui.left_tab == LeftTab::Agent {
+        crate::chat::panel(app, ui);
+        return;
+    }
     let t = Tokens::get(ui.ctx());
     let full = ui.max_rect();
     // Header: file name (or "Assets") + branch menu + collapse.
@@ -167,6 +192,9 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
     if let Some(title) = match app.ui.left_tab {
         LeftTab::Assets => Some(tr("Assets")),
         LeftTab::Plugins => Some(tr("Plugins")),
+        // Reached only in the browser build, where the tab has no conversation.
+        LeftTab::Agent => Some(tr("Agent")),
+        LeftTab::Icons => Some(tr("Icons")),
         LeftTab::File => None,
     } {
         ui.painter().text(pos2(fx(head.min.x + 16.0), head.min.y + 24.0), align, title, semibold(13.0), t.text);
@@ -208,10 +236,16 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
     }
     ui.painter().line_segment([head.left_bottom(), head.right_bottom()], Stroke::new(1.0, t.border));
     match app.ui.left_tab {
-        LeftTab::File => {
+        // The browser build has no agent: its tab shows the file.
+        LeftTab::File | LeftTab::Agent => {
             pages(app, ui);
             layers(app, ui);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        LeftTab::Icons => crate::icons_panel::show(app, ui),
+        // Never chosen in the browser build, which has no icon libraries.
+        #[cfg(target_arch = "wasm32")]
+        LeftTab::Icons => {}
         LeftTab::Assets => crate::assets_panel::show(app, ui),
         LeftTab::Plugins => crate::dialogs::plugins_ui::docked(app, ui),
     }

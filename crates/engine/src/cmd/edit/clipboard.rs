@@ -106,6 +106,29 @@ pub fn design_clipboard_buffer(html: &str) -> Option<Vec<u8>> {
     figcraft_format::fig::is_fig(&bytes).then_some(bytes)
 }
 
+/// The markers around the copy's metadata (base64 of a JSON object) in the clipboard's HTML.
+const META_OPEN: &str = "(figmeta)";
+
+const META_CLOSE: &str = "(/figmeta)";
+
+/// The key of the file the layers were copied from, from the metadata span of the clipboard's
+/// HTML; a copy's layer ids are only unique within that file. `None` when the HTML has none.
+pub fn design_clipboard_file(html: &str) -> Option<String> {
+    use base64::Engine as _;
+    let start = html.find(META_OPEN)? + META_OPEN.len();
+    let len = html.get(start..)?.find(META_CLOSE)?;
+    let span = html.get(start..start + len)?;
+    // Checked before the span is copied: the HTML may be hundreds of megabytes.
+    if span.len() > 64 * 1024 {
+        return None;
+    }
+    let b64: String = span.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let bytes =
+        base64::engine::general_purpose::STANDARD.decode(&b64).or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&b64)).ok()?;
+    let meta: Value = serde_json::from_slice(&bytes).ok()?;
+    meta.get("fileKey").and_then(Value::as_str).filter(|k| !k.is_empty() && k.len() <= 128).map(str::to_string)
+}
+
 /// Paste design layers from clipboard HTML or base64 `data`: decode and reject missing,
 /// invalid or oversized data, load a temporary `.fig`, take its top-level page layers,
 /// store them as a foreign-file clipboard source with a bumped layers generation, then
@@ -117,7 +140,20 @@ pub(super) fn paste_design_layers(s: &mut Session, p: &Value) -> Result<Value> {
         (None, Some(d)) => clip_base64(&d).ok_or_else(|| bad(CMD, "`data` is not base64 of at most 256 MB"))?,
         (None, None) => return Err(bad(CMD, "pass `html` or `data`")),
     };
-    let other = crate::cmd::file::load_fig(&bytes, "Pasted layers").ok_or_else(|| bad(CMD, "the data is not copied design layers"))??;
+    let file_key =
+        string(p, "html").as_deref().and_then(design_clipboard_file).or_else(|| string(p, "fileKey").filter(|k| !k.is_empty() && k.len() <= 128));
+    let mut other = crate::cmd::file::load_fig_pasted(&bytes, "Pasted layers").ok_or_else(|| bad(CMD, "the data is not copied design layers"))??;
+    if let Some(key) = &file_key {
+        // Layer ids are unique within one file only: mains keep the file they came from.
+        let ids: Vec<NodeId> = other.doc.ids().collect();
+        for id in ids {
+            if let Ok(n) = other.doc.get_mut(id)
+                && (n.plugin_data.contains_key("fig.guid") || n.plugin_data.contains_key("fig.main"))
+            {
+                n.plugin_data.insert("fig.file".into(), key.clone());
+            }
+        }
+    }
     let doc = std::sync::Arc::new(other.doc);
     let tops: Vec<NodeId> = doc.pages.iter().filter_map(|pg| doc.node(*pg)).flat_map(|pg| pg.children.iter().copied()).collect();
     if tops.is_empty() {
@@ -158,8 +194,20 @@ pub(super) fn paste_design_layers(s: &mut Session, p: &Value) -> Result<Value> {
     if !missing.is_empty() {
         out["missingImages"] = json!(missing);
     }
-    if !other.issues.is_empty() {
-        out["warnings"] = json!(other.issues);
+    let mut warnings: Vec<String> = other.issues.clone();
+    {
+        let d = s.doc()?;
+        let unlinked = pasted
+            .iter()
+            .flat_map(|r| d.subtree(*r))
+            .filter_map(|i| d.node(i))
+            .any(|n| matches!(&n.kind, NodeKind::Instance { component, .. } if !d.contains(*component)));
+        if unlinked {
+            warnings.push("instances of components not in this file stay unlinked (paste their main components first)".into());
+        }
+    }
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
     }
     Ok(out)
 }
@@ -281,6 +329,10 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
             r.transform = doc.world_transform(into).inverse() * shift * r.transform;
         }
         let pasted = doc.paste_nodes(&nodes, &map, *root, into, None)?;
+        // Layers from a file of this app are copies, not the mains pasted from the design app.
+        if clip.source_doc != 0 {
+            doc.drop_figma_identity_in(pasted);
+        }
         keep_a_cropped_images_proportions(doc, pasted, into);
         out.push(pasted);
         all.extend(map);
@@ -376,14 +428,22 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         _ => {
             let b = s.clipboard.bounds;
             match (target, b) {
-                (Some(t), Some(b)) => {
-                    let tb = doc.world_bounds(t);
-                    match tb {
-                        Some(tb) if tb.contains(b.origin()) && tb.contains(figcraft_geom::Point::new(b.x1, b.y1)) => None,
-                        Some(tb) => Some((tb.center().x - b.width() / 2.0, tb.center().y - b.height() / 2.0)),
-                        None => None,
+                (Some(t), Some(b)) => match doc.world_bounds(t) {
+                    Some(tb) => {
+                        let fits = |(x, y): (f64, f64)| {
+                            tb.contains(figcraft_geom::Point::new(x, y)) && tb.contains(figcraft_geom::Point::new(x + b.width(), y + b.height()))
+                        };
+                        // Copied from inside a frame: the same place in this one, when it fits (#2967).
+                        let same_place =
+                            copied_frame_origin(&s.clipboard).map(|(fx, fy)| (tb.x0 + b.x0 - fx, tb.y0 + b.y0 - fy)).filter(|at| fits(*at));
+                        match same_place {
+                            Some(at) => Some(at),
+                            None if fits((b.x0, b.y0)) => None,
+                            None => Some((tb.center().x - b.width() / 2.0, tb.center().y - b.height() / 2.0)),
+                        }
                     }
-                }
+                    None => None,
+                },
                 (None, Some(b)) => {
                     // Off-screen originals paste at the viewport centre.
                     let v = &s.ds()?.view;
@@ -402,6 +462,19 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.set_selection(ids.clone());
     Ok(json!({"ids": ids}))
+}
+
+/// The page-space top-left of the frame the copied layers sat in when copied, when they all sat
+/// directly in the same one.
+fn copied_frame_origin(clip: &crate::Clipboard) -> Option<(f64, f64)> {
+    let src = clip.source.as_ref()?;
+    let mut parents = clip.nodes.iter().map(|(root, _)| src.node(*root).and_then(|n| n.parent));
+    let first = parents.next()??;
+    let in_frame = src.node(first).is_some_and(|n| !n.is_page() && n.kind.is_frame_like());
+    if !in_frame || !parents.all(|p| p == Some(first)) {
+        return None;
+    }
+    src.world_bounds(first).map(|b| (b.x0, b.y0))
 }
 
 /// The one selected layer a plain paste goes next to: not a page-level layer, not inside an instance
@@ -495,6 +568,20 @@ fn last_seen(doc: &Document, sel: &[NodeId]) -> Option<(NodeId, Option<(f64, f64
 }
 
 pub(super) fn paste_replace(s: &mut Session, p: &Value) -> Result<Value> {
+    // SVG from another app replaces the selection as copied layers do, and our own copy stays (#2967).
+    if let Some(svg) = string(p, "svg") {
+        let mut scratch = Document::new("svg");
+        let page = scratch.first_page().ok_or_else(|| bad("edit.pasteReplace", "no page"))?;
+        let frame = figcraft_svg::import_svg(&mut scratch, svg.as_bytes(), page, 0.0, 0.0, "Pasted SVG")
+            .map_err(|e| bad("edit.pasteReplace", e.to_string()))?;
+        let (nodes, images, bounds) = copied(&scratch, &[frame]);
+        let ours = std::mem::replace(&mut s.clipboard, crate::Clipboard { nodes, images, bounds, ..Default::default() });
+        let mut p = p.clone();
+        p.as_object_mut().map(|o| o.remove("svg"));
+        let out = paste_replace(s, &p);
+        s.clipboard = ours;
+        return out;
+    }
     let targets = req_targets("edit.pasteReplace", s, p)?;
     let mut out = Vec::new();
     for t in targets {

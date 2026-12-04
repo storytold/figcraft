@@ -25,6 +25,9 @@ pub struct Desktop {
     recovery: crate::recovery::Shared,
     /// The folder of the last file or folder a dialog picked, where the next one starts.
     last_folder: Arc<Mutex<Option<PathBuf>>>,
+    /// Wayland can't bring a hidden pointer back ([`crate::cursor_theme::missing`]); an X11 window
+    /// (XWayland included) can.
+    no_cursor_theme: bool,
 }
 
 /// The settings folder's name in the platform folder, as it always was (the suite keeps existing
@@ -89,8 +92,11 @@ fn seed(to: &Path, from: &Path) {
 }
 
 impl Desktop {
-    pub fn load(recovery: crate::recovery::Shared) -> Self {
-        Self::load_from(config_dir(), recovery)
+    /// `x11_window`: the window opens through X11 even on a Wayland session (the pen, #1180).
+    pub fn load(recovery: crate::recovery::Shared, x11_window: bool) -> Self {
+        let mut svc = Self::load_from(config_dir(), recovery);
+        svc.no_cursor_theme = !x11_window && crate::cursor_theme::missing();
+        svc
     }
 
     /// With the preferences kept in `dir`.
@@ -121,6 +127,7 @@ impl Desktop {
             language: system_language(),
             recovery,
             last_folder: Arc::default(),
+            no_cursor_theme: false,
         }
     }
 
@@ -441,17 +448,39 @@ const CLIPBOARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2)
 /// timeout of its own, so an app that hangs must not hang the window too.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn read_clipboard<T: Send + 'static>(_: &mut arboard::Clipboard, read: fn(&mut arboard::Clipboard) -> Option<T>) -> Option<T> {
+    read_on_helper(read, None).recv_timeout(CLIPBOARD_TIMEOUT).ok().flatten()
+}
+
+/// Read the clipboard on a helper thread with its own handle; `ctx` repaints once it's read.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn read_on_helper<T: Send + 'static>(
+    read: fn(&mut arboard::Clipboard) -> Option<T>,
+    ctx: Option<egui::Context>,
+) -> std::sync::mpsc::Receiver<Option<T>> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(arboard::Clipboard::new().ok().and_then(|mut c| read(&mut c)));
+        if let Some(ctx) = ctx {
+            ctx.request_repaint();
+        }
     });
-    rx.recv_timeout(CLIPBOARD_TIMEOUT).ok().flatten()
+    rx
 }
 
 /// Read the clipboard (the system's own reads don't wait on the app that copied).
 #[cfg(not(all(unix, not(target_os = "macos"))))]
 fn read_clipboard<T>(c: &mut arboard::Clipboard, read: fn(&mut arboard::Clipboard) -> Option<T>) -> Option<T> {
     read(c)
+}
+
+/// The clipboard's text as Paste to replace takes it: `Ok(None)` when it holds no text, `Err` when
+/// it couldn't be read, so that our older copy doesn't stand in for what the user copied.
+fn clipboard_text(read: Result<String, arboard::Error>) -> Result<Option<String>, ()> {
+    match read {
+        Ok(text) => Ok(Some(text)),
+        Err(arboard::Error::ContentNotAvailable) => Ok(None),
+        Err(_) => Err(()),
+    }
 }
 
 /// Native Save as filters; other callers keep their existing combined filter.
@@ -499,6 +528,10 @@ pub(crate) fn remembering(last: Arc<Mutex<Option<PathBuf>>>, pick: DialogFuture,
 }
 
 impl Services for Desktop {
+    fn agent_config_path(&self) -> Option<std::path::PathBuf> {
+        crate::services::config_dir().map(|d| d.join("agents.json"))
+    }
+
     fn pick_open(&mut self, title: &str, exts: &[&str]) -> DialogFuture {
         let pick = picked(self.dialog_in_last_folder(title).add_filter("Supported files", exts).pick_file());
         remembering(self.last_folder.clone(), pick, false)
@@ -525,6 +558,30 @@ impl Services for Desktop {
     }
     fn clipboard_get_text(&mut self) -> Option<String> {
         read_clipboard(self.clipboard.as_mut()?, |c| c.get_text().ok())
+    }
+    /// On Linux and the BSDs the window keeps running while the helper reads: when this app
+    /// copied, only it can hand the text over, and a wait here would hold it up for the whole
+    /// timeout (#2021).
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn clipboard_read_text(&mut self) -> figcraft_ui_egui::TextFuture {
+        use std::sync::mpsc::TryRecvError;
+        use std::task::Poll;
+        let rx = read_on_helper(|c| Some(clipboard_text(c.get_text())), self.egui_ctx.clone());
+        // A read that never answers gives up as `read_clipboard` does: a frame comes then to say so.
+        let until = std::time::Instant::now() + CLIPBOARD_TIMEOUT;
+        if let Some(ctx) = &self.egui_ctx {
+            ctx.request_repaint_after(CLIPBOARD_TIMEOUT);
+        }
+        Box::pin(std::future::poll_fn(move |_| match rx.try_recv() {
+            // `None`: the helper couldn't open the clipboard.
+            Ok(read) => Poll::Ready(read.unwrap_or(Err(()))),
+            Err(TryRecvError::Empty) if std::time::Instant::now() < until => Poll::Pending,
+            Err(_) => Poll::Ready(Err(())),
+        }))
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    fn clipboard_read_text(&mut self) -> figcraft_ui_egui::TextFuture {
+        Box::pin(std::future::ready(self.clipboard.as_mut().ok_or(()).and_then(|c| clipboard_text(c.get_text()))))
     }
     fn clipboard_get_html(&mut self) -> Option<String> {
         read_clipboard(self.clipboard.as_mut()?, |c| c.get().html().ok())
@@ -577,6 +634,9 @@ impl Services for Desktop {
     }
     fn reduce_motion(&self) -> bool {
         self.reduce_motion.load(Ordering::Relaxed)
+    }
+    fn can_hide_pointer(&self) -> bool {
+        !self.no_cursor_theme
     }
     fn system_dark(&self) -> Option<bool> {
         match self.dark.load(Ordering::Relaxed) {
@@ -658,6 +718,20 @@ mod reveal_tests {
     fn revealing_runs_off_this_thread_and_falls_back_to_the_folder() {
         let _ = super::show_in_file_manager(std::path::Path::new(""));
         assert!(super::reveal(std::path::Path::new("")).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod clipboard_text_tests {
+    use super::clipboard_text;
+
+    /// Only a clipboard with no text pastes our copy instead; one that can't be read pastes nothing.
+    #[test]
+    fn a_clipboard_that_cant_be_read_is_not_an_empty_one() {
+        assert_eq!(clipboard_text(Err(arboard::Error::ContentNotAvailable)), Ok(None));
+        for failed in [arboard::Error::ClipboardOccupied, arboard::Error::ClipboardNotSupported] {
+            assert_eq!(clipboard_text(Err(failed)), Err(()));
+        }
     }
 }
 

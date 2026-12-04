@@ -430,39 +430,17 @@ fn serve_with_events(
                     continue;
                 }
                 let waits = request_timeout(&v, timeout);
-                let (tx, rx) = std::sync::mpsc::channel();
-                let gate = RequestGate::new();
-                let mut pending = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                pending.retain(|request| !request.is_cancelled());
-                if pending.len() >= MAX_QUEUED_REQUESTS {
-                    drop(pending);
-                    writeln!(out, "{}", json!({"id": id, "ok": false, "error": "control request queue is full"}))?;
-                    continue;
-                }
-                let needs_frame = matches!(method.as_str(), "ui.screenshot" | "ui.input");
-                if let Some(waiting) = waiting {
-                    let mut waiting = waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if waiting.closed {
-                        drop(waiting);
-                        drop(pending);
-                        writeln!(out, "{}", json!({"id": id, "ok": false, "error": "the control server has stopped"}))?;
+                let ui = Ui { queue: &queue, ctx: &ctx, waiting };
+                match ui.run(id, method, params, roots.clone(), waits, &|| set_idle(None)) {
+                    Ran::Reply(reply) => reply,
+                    Ran::Full(reply) => {
+                        writeln!(out, "{reply}")?;
+                        continue;
+                    }
+                    Ran::Stopped(reply) => {
+                        writeln!(out, "{reply}")?;
                         break;
                     }
-                    waiting.gates.retain(|g| g.state() == RequestState::Open);
-                    waiting.gates.push(gate.clone());
-                }
-                set_idle(None);
-                pending.push(ControlRequest { id: id.clone(), method, params, reply: tx, state: gate.clone(), roots: roots.clone() });
-                drop(pending);
-                if let Some(c) = ctx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
-                    c.request_repaint();
-                }
-                match wait_for_reply(&rx, &gate, waits) {
-                    Ok(r) => match r.result {
-                        Ok(res) => json!({"id": r.id, "ok": true, "result": res}),
-                        Err(e) => json!({"id": r.id, "ok": false, "error": e}),
-                    },
-                    Err(failure) => json!({"id": id, "ok": false, "error": timeout_message(&failure, needs_frame, waits)}),
                 }
             }
             Err(e) => {
@@ -476,6 +454,126 @@ fn serve_with_events(
         writeln!(out, "{reply}")?;
     }
     Ok(())
+}
+
+/// What became of a request handed to the UI ([`Ui::run`]): each carries the reply line.
+enum Ran {
+    /// The UI answered, or the wait for it ended.
+    Reply(Value),
+    /// The UI's queue is full: nothing was queued, and the client may send another.
+    Full(Value),
+    /// The server has stopped: nothing was queued, and the connection ends.
+    Stopped(Value),
+}
+
+/// Where requests wait for the UI thread.
+struct Ui<'a> {
+    queue: &'a Queue,
+    ctx: &'a CtxSlot,
+    /// Where the request's gate is noted, for [`Running::stop`] (and [`Forwarding`]'s drop).
+    waiting: Option<&'a Waiting>,
+}
+
+impl Ui<'_> {
+    /// Queue one request for the UI, confined to `roots`, and wait up to `waits` for its reply;
+    /// `busy` runs once it is queued.
+    fn run(&self, id: Value, method: String, params: Value, roots: Option<Arc<Roots>>, waits: Duration, busy: &dyn Fn()) -> Ran {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let gate = RequestGate::new();
+        let mut pending = self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        pending.retain(|request| !request.is_cancelled());
+        if pending.len() >= MAX_QUEUED_REQUESTS {
+            return Ran::Full(json!({"id": id, "ok": false, "error": "control request queue is full"}));
+        }
+        let needs_frame = matches!(method.as_str(), "ui.screenshot" | "ui.input");
+        if let Some(waiting) = self.waiting {
+            let mut waiting = waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if waiting.closed {
+                return Ran::Stopped(json!({"id": id, "ok": false, "error": "the control server has stopped"}));
+            }
+            waiting.gates.retain(|g| g.state() == RequestState::Open);
+            waiting.gates.push(gate.clone());
+        }
+        busy();
+        pending.push(ControlRequest { id: id.clone(), method, params, reply: tx, state: gate.clone(), roots });
+        drop(pending);
+        if let Some(c) = self.ctx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
+            c.request_repaint();
+        }
+        Ran::Reply(match wait_for_reply(&rx, &gate, waits) {
+            Ok(r) => match r.result {
+                Ok(res) => json!({"id": r.id, "ok": true, "result": res}),
+                Err(e) => json!({"id": r.id, "ok": false, "error": e}),
+            },
+            Err(failure) => json!({"id": id, "ok": false, "error": timeout_message(&failure, needs_frame, waits)}),
+        })
+    }
+}
+
+/// A request of the agents channel: the framework's control server (`AgentLink`) signed its client
+/// in with the challenge handshake and hands each request over with where its reply goes.
+pub type AgentRequest = craft_automation::control::ControlRequest;
+
+/// The agents channel's requests going to the UI ([`forward_agents`]). Dropping it does what
+/// [`Running::stop`] does for `--control`: requests still queued are cancelled, so none runs after
+/// the link stopped, and no new one is queued.
+pub struct Forwarding {
+    waiting: Waiting,
+}
+
+impl Drop for Forwarding {
+    fn drop(&mut self) {
+        let mut waiting = self.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        waiting.closed = true;
+        for gate in waiting.gates.drain(..) {
+            gate.cancel_if_open();
+        }
+    }
+}
+
+/// Serve the agents channel's `requests` the way `--control` serves its lines: each on a thread of
+/// its own (the framework's server answers each connection in turn, at most eight at once), queued
+/// for the UI confined to the folders `roots` gives when it arrives (`None`: the app's own), and
+/// answered within the request's deadline; `events.poll` waits on the shared log, without the UI.
+pub fn forward_agents(
+    requests: std::sync::mpsc::Receiver<AgentRequest>,
+    roots: impl Fn() -> Option<Arc<Roots>> + Send + Sync + 'static,
+    queue: Queue,
+    ctx: CtxSlot,
+    events: Arc<EventLog>,
+) -> std::io::Result<Forwarding> {
+    let waiting: Waiting = Arc::default();
+    let gates = waiting.clone();
+    let roots = Arc::new(roots);
+    std::thread::Builder::new().name("figcraft-agents".into()).spawn(move || {
+        for request in requests {
+            let (gates, roots, queue, ctx, events) = (gates.clone(), roots.clone(), queue.clone(), ctx.clone(), events.clone());
+            let spawned = std::thread::Builder::new().name("figcraft-agents-request".into()).spawn(move || {
+                // The server gave up on it while it was on its way: it must not run.
+                if !request.dispatch.start() {
+                    return;
+                }
+                let waits = request.deadline.map_or(TIMEOUT, |at| at.saturating_duration_since(Instant::now())).min(MAX_TIMEOUT);
+                let reply = if request.method == "events.poll" {
+                    match event_poll(&events, &request.params) {
+                        Ok(result) => json!({"ok": true, "result": result}),
+                        Err(error) => json!({"ok": false, "error": error}),
+                    }
+                } else {
+                    let ui = Ui { queue: &queue, ctx: &ctx, waiting: Some(&gates) };
+                    match ui.run(Value::Null, request.method, request.params, roots(), waits, &|| {}) {
+                        Ran::Reply(reply) | Ran::Full(reply) | Ran::Stopped(reply) => reply,
+                    }
+                };
+                // The client may have gone meanwhile: nobody to tell.
+                let _ = request.reply.send(reply);
+            });
+            if let Err(e) = spawned {
+                log::error!("agents request thread: {e}");
+            }
+        }
+    })?;
+    Ok(Forwarding { waiting })
 }
 
 /// `events.poll {after?, timeoutMs?, topics?, limit?}`: read the shared log, waiting up to 25 s.

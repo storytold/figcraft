@@ -17,7 +17,7 @@ lowercase (`figcraft-<version>-<platform>-<arch>.<ext>`, `ai.storyteller.figcraf
 | Packages / binaries | `figcraft` (app), `figcraft-cli` (headless CLI), `figcraft-web` (browser) |
 | Bundle / app id | `ai.storyteller.figcraft` (CLI signing identifier `ai.storyteller.figcraft-cli`) |
 | Native document | `.figcraft`, MIME `application/x-figcraft`, UTI `ai.storyteller.figcraft.document` |
-| Also opens | `.svg`, `.png`, `.jpg`/`.jpeg` ("Open with", never the default app) |
+| Also opens | `.svg`, `.png`, `.jpg`/`.jpeg`, `.sketch`, `.fig`, `.jam` ("Open with", never the default app; `.fig` and `.jam` are claimed by extension, as "Design File" / `application/x-fig-design` and `application/x-jam-board`) |
 | WiX UpgradeCode | `7F8B9827-D065-41B7-A514-2A454B21F484` (fixed forever; never reuse it in another app) |
 | Linux categories | `Graphics;2DGraphics;VectorGraphics;X-Design;` (`Design` isn't a registered freedesktop category, so `desktop-file-validate` rejects it) |
 
@@ -158,6 +158,15 @@ packaging/macos/verify.sh --arch aarch64
 hdiutil attach -nobrowse -readonly dist/release/figcraft-*-macos-aarch64.dmg   # inspect, then detach
 ```
 
+Homebrew users install with `brew install --cask figcraft`. The cask lives in the official
+[Homebrew/homebrew-cask](https://github.com/Homebrew/homebrew-cask/blob/HEAD/Casks/f/figcraft.rb)
+repository, not here: it installs the universal DMG on macOS and the AppImage on Linux, and
+Homebrew's autobump opens a `figcraft <version>` pull request there when a stable release is
+published, so a release needs no extra step. The cask builds its URLs from the asset names
+(`figcraft-<version>-macos-universal.dmg`, `figcraft-<version>-linux-<arch>.AppImage`) and finds
+new versions from the `v<version>` tags, so renaming those breaks it; fix the cask upstream in
+the same release.
+
 ### Windows
 
 `packaging/windows/package.ps1 -Arch x64|x86|arm64` builds with `+crt-static` (no VC++
@@ -205,11 +214,13 @@ tar -xzf figcraft-<v>-freebsd-x86_64.tar.gz --strip-components 1 -C /usr/local
 ### Web
 
 `packaging/web/package.sh` runs `trunk build --release` in `apps/figcraft-web` (`Trunk.toml`:
-`public_url = "./"`, output `dist/web`), fails if a `.wasm` exceeds 24 MiB, and zips the site
+`public_url = "./"`, output `dist/web`) with `-Zlocation-detail=none` (no file:line in panic
+messages; `RUSTC_BOOTSTRAP=1` for that build only), fails if a `.wasm` exceeds 25 MiB, and zips the site
 with sample `_headers`/`.htaccess` and the hosting guide. The app uses WebGPU with a WebGL2
 fallback; `?webgl` forces WebGL2. 0.1.0: wasm 17.7 MiB raw, 6.7 MiB gzip, 4.4 MiB Brotli.
 `apps/figcraft-web/.cargo/config.toml` builds it with wasm SIMD (`+simd128`), which keeps the
-glyph rasterizer's scalar fallback out of the module.
+glyph rasterizer's scalar fallback out of the module. A plain `trunk build --release` lacks the
+location flag and is over the gate: use it for local testing, and `package.sh` for any site you deploy.
 
 The wasm is built with the size-optimised `web-release` Cargo profile (`opt-level = "s"`, fat
 LTO, one codegen unit; `data-cargo-profile` in `apps/figcraft-web/index.html`) and then
@@ -231,9 +242,10 @@ adds the repo to the org's Default runner group so `macos-15-xlarge` can pick up
 
 ## Checks
 
-- `.github/workflows/ci.yml` (PRs and `main`, Linux only): fmt, clippy `-D warnings`, tests,
-  layering, asset attribution, wasm32 check. No macOS in CI (playbook).
-- `.github/workflows/packaging-lint.yml` (changes to `packaging/` or workflows): actionlint,
-  shellcheck, the AppRun test, a PowerShell parse, the MSI icon check, the FreeBSD dry run, a
-  grep for other products' names, xmllint, `desktop-file-validate`, `appstreamcli validate` and
-  the Flatpak manifest agreement check.
+- `.github/workflows/ci.yml` (started by hand: `gh workflow run ci.yml --ref <branch>`; Linux
+  only): fmt, clippy `-D warnings`, tests, layering, asset attribution, wasm32 check. No macOS in
+  CI (playbook).
+- `.github/workflows/packaging-lint.yml` (started by hand for changes to `packaging/` or
+  workflows): actionlint, shellcheck, the AppRun test, a PowerShell parse, the MSI icon check,
+  the FreeBSD dry run, a grep for other products' names, xmllint, `desktop-file-validate`,
+  `appstreamcli validate` and the Flatpak manifest agreement check.

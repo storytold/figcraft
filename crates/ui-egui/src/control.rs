@@ -532,11 +532,24 @@ fn request_paint(app: &FigApp, ctx: &Context) {
     if let Some(d) = app.capture.shots.iter().map(|r| r.deadline).reduce(f64::min) {
         crate::repaint_in(ctx, (d - app.clock.now()).clamp(0.0, SHOT_TIMEOUT));
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.async_control.has_in_flight() {
+        crate::repaint_in(ctx, 0.05);
+    }
 }
 
 /// Work a logic-only callback can do safely: expire deadlines, admit or park screenshot requests,
 /// and answer state-only control requests for hidden windows. Input/geometry are never read here.
 pub fn background(app: &mut FigApp, ctx: &Context) {
+    // The in-app agent's tool calls join the control queue, so routing, screenshots and the
+    // automation roots apply exactly as they do for an attached MCP client.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        crate::control_async::poll(app, ctx);
+        let roots = app.automation_roots.clone();
+        let calls = app.chat.take_bridge_calls(roots);
+        app.control_queue.extend(calls);
+    }
     let now = app.clock.now();
     expire(app, ctx, now);
     for r in std::mem::take(&mut app.control_queue) {
@@ -612,12 +625,16 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
     if !waiting.is_empty() {
         crate::repaint_in(ctx, NOT_DRAWING_AFTER);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    app.chat.pump();
     request_paint(app, ctx);
 }
 
 /// The UI phase's control work: drain completed captures, admit and settle queued screenshots
 /// against this pass's geometry, and run state-only requests for the window drawing now.
 pub fn drain(app: &mut FigApp, ctx: &Context) {
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::control_async::poll(app, ctx);
     let now = app.clock.now();
     let viewport = ctx.viewport_id();
     // This pass's geometry defines the epoch: a resize, DPI change or zoom change (back or not)
@@ -645,6 +662,9 @@ pub fn drain(app: &mut FigApp, ctx: &Context) {
     // not when its discarded sizing pass runs. Passes after the first (`current_pass_index > 0`)
     // belong to such a frame and never add another count.
     settle_and_issue(app, ctx, viewport, now, epoch, spec);
+    // Answers for the agent's tool calls arrived in this pass: hand them to its thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    app.chat.pump();
     request_paint(app, ctx);
 }
 
@@ -807,9 +827,19 @@ fn route_queued(app: &mut FigApp, ctx: &Context, viewport: egui::ViewportId, now
         app.control_queue.push(r);
         return;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::control_async::waits_for_save(app, &r) {
+        app.control_queue.push(r);
+        return;
+    }
     if !r.begin() {
         return;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    let Some(r) = crate::control_async::try_dispatch(app, ctx, r) else {
+        ctx.request_repaint();
+        return;
+    };
     // Every control-channel gesture is fenced from the user's system clipboard (the flag is
     // restored so a batch already in a frame's raw input keeps its own provenance).
     let before = app.control_synthetic;
@@ -1113,11 +1143,33 @@ fn ui_key(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String> {
     }
 }
 
+/// A finger on a touch screen, as one sends it: the touch, and for the first finger (`finger` 0)
+/// the pointer following it, which goes away when it lifts.
+fn touch(events: &mut Vec<egui::Event>, e: &Value, at: egui::Pos2) -> Result<(), String> {
+    let phase = match e.get("phase").and_then(Value::as_str) {
+        Some("start") => egui::TouchPhase::Start,
+        Some("move") => egui::TouchPhase::Move,
+        Some("end") => egui::TouchPhase::End,
+        _ => return Err(format!("a touch needs `phase`: \"start\", \"move\" or \"end\" ({e})")),
+    };
+    let finger = e.get("finger").and_then(Value::as_u64).unwrap_or(0);
+    events.push(egui::Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId(finger), phase, pos: at, force: None });
+    if finger == 0 {
+        let button =
+            |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        match phase {
+            egui::TouchPhase::Start => events.extend([egui::Event::PointerMoved(at), button(true)]),
+            egui::TouchPhase::Move => events.push(egui::Event::PointerMoved(at)),
+            _ => events.extend([button(false), egui::Event::PointerGone]),
+        }
+    }
+    Ok(())
+}
+
 fn ui_input(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String> {
-    let list = p
-        .get("events")
-        .and_then(Value::as_array)
-        .ok_or("`events` required: [{move|down|up: [x, y]} | {key, shift?, alt?, cmd?} | {text} | {leave: true}]")?;
+    let list = p.get("events").and_then(Value::as_array).ok_or(
+        "`events` required: [{move|down|up: [x, y]} | {touch: [x, y], phase, finger?} | {key, shift?, alt?, cmd?} | {text} | {leave: true}]",
+    )?;
     let pos = |v: &Value| -> Option<egui::Pos2> {
         let a = v.as_array()?;
         let p = egui::pos2(a.first()?.as_f64()? as f32, a.get(1)?.as_f64()? as f32);
@@ -1140,6 +1192,8 @@ fn ui_input(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String>
             for pressed in [true, false] {
                 events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: mods });
             }
+        } else if let Some(at) = e.get("touch").and_then(pos) {
+            touch(&mut events, e, at)?;
         } else if let Some(t) = e.get("text").and_then(Value::as_str) {
             events.push(egui::Event::Text(t.to_string()));
         } else if let Some(d) = e.get("scroll").and_then(pos) {
@@ -1194,6 +1248,10 @@ fn ui_set_view(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), String>
         app.ui.left_tab = match t {
             "assets" => crate::LeftTab::Assets,
             "plugins" => crate::LeftTab::Plugins,
+            #[cfg(not(target_arch = "wasm32"))]
+            "agent" => crate::LeftTab::Agent,
+            #[cfg(not(target_arch = "wasm32"))]
+            "icons" => crate::LeftTab::Icons,
             _ => crate::LeftTab::File,
         };
     }
@@ -1363,6 +1421,14 @@ fn ui_set_panels(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), Strin
         }
         _ => {}
     }
+    // The notifications list: true opens it, false closes it (marking them read), "clear" empties it.
+    match p.get("notices") {
+        Some(Value::Bool(true)) if app.ui.view_only.is_some() => return Err("a view-only window has no notifications list".into()),
+        Some(Value::Bool(open)) => app.ui.notices.set_open(*open),
+        Some(Value::String(s)) if s == "clear" => app.ui.notices.clear(),
+        Some(v) => return Err(format!("`notices` takes true, false or \"clear\", not {v}")),
+        None => {}
+    }
     // Layers panel search: a string opens it with that filter, null closes it.
     if let Some(v) = p.get("layerFilter") {
         app.ui.layer_search = v.is_string();
@@ -1483,7 +1549,7 @@ fn document_of(p: &Value) -> Option<&Value> {
 
 /// Run `f` with the request's `document` in front and the user's tab back afterwards, else on the
 /// tab in front (the same swap a command run in the background makes).
-fn in_document<T>(app: &mut FigApp, p: &Value, f: impl FnOnce(&mut Session) -> Result<T, String>) -> Result<T, String> {
+pub(crate) fn in_document<T>(app: &mut FigApp, p: &Value, f: impl FnOnce(&mut Session) -> Result<T, String>) -> Result<T, String> {
     let Some(target) = document_of(p) else { return f(&mut app.session) };
     let forward = app.session.bring_forward(target).map_err(|e| e.to_string())?;
     let r = f(&mut app.session);
@@ -1503,6 +1569,23 @@ fn front_only(session: &Session, front: Option<u64>, method: &str, p: &Value) ->
 
 /// Handle one control method (also used by tests and the headless snapshot tool).
 pub fn handle(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Result<Value, String> {
+    // The in-app agent's calls on the file its turn works in count their undo steps, so the
+    // panel can tell its steps from the person's (Undo answer takes back only the agent's).
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let ours = app.chat.running && p.get("agent").and_then(Value::as_str) == Some(figcraft_agent::AGENT_NAME);
+        let before = if ours { app.chat.before_agent_call(&app.session) } else { None };
+        let r = handle_method(app, ctx, method, p);
+        if let Some(before) = before {
+            app.chat.after_agent_call(&app.session, before);
+        }
+        r
+    }
+    #[cfg(target_arch = "wasm32")]
+    handle_method(app, ctx, method, p)
+}
+
+fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Result<Value, String> {
     if !DOCUMENT_METHODS.contains(&method) {
         front_only(&app.session, app.session.ds().ok().map(|d| d.uid), method, p)?;
     }
@@ -1554,11 +1637,19 @@ pub fn handle(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Resul
         }
         "window.list" => Ok(crate::windows::list(app)),
         "window.focus" => crate::windows::focus(app, ctx, p.get("id").and_then(Value::as_u64).ok_or("`id` required")?),
+        // The folders this request may open from and save to (`figcraft-cli mcp`'s `agent_folders`).
+        #[cfg(not(target_arch = "wasm32"))]
+        "agent.folders" => Ok(figcraft_engine::file_access::folders_answer(figcraft_engine::file_access::current().as_deref())),
         "ui.inspect" => {
             let mut v = app.inspect();
             // The name of the control with the keyboard (what a screen reader announces).
             if let Some(f) = v.get_mut("focus") {
                 f["control"] = json!(crate::a11y::focused_name(ctx));
+            }
+            // Where the agents link stands: the port agents connect on, or why they can't.
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(agents) = &app.agents {
+                v["agentLink"] = json!(agents.status());
             }
             Ok(v)
         }
@@ -1581,6 +1672,12 @@ pub fn handle(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Resul
             ui_set_comments(app, ctx, p)?;
             ui_set_panels(app, ctx, p)?;
             ui_set_styles(app, p)?;
+            if let Some(on) = p.get("motion").and_then(Value::as_bool) {
+                crate::motion::set_open(app, on);
+            }
+            if let Some(t) = p.get("playhead").and_then(Value::as_f64) {
+                app.ui.motion.playhead_ms = t.max(0.0);
+            }
             Ok(app.inspect())
         }
         "ui.render" => {

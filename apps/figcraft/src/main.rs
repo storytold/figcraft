@@ -12,6 +12,8 @@
 //! app's own folders (settings, recovery copies, installed plugins) and opening the files given on
 //! the command line are not. A root that isn't an existing folder stops the app at startup, and so
 //! does any flag the app doesn't know (a mistyped root flag must not start the app unconfined).
+//! Confined, the app reaches no network, except that `--automation-allow-server <url>`
+//! (repeatable) lets live sessions join, publish to and share on a server within that address.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -29,6 +31,8 @@ mod args;
 mod build_channel;
 mod build_flavor;
 mod control_server;
+mod cursor_theme;
+mod file_watch;
 mod gamepad;
 mod graphics;
 mod launch_profile;
@@ -40,6 +44,8 @@ mod services;
 mod startup;
 mod user_name;
 mod window_frame;
+#[cfg(target_os = "linux")]
+mod xwayland_pen;
 
 #[cfg(all(test, target_os = "macos"))]
 mod apple_events_tests;
@@ -68,12 +74,15 @@ use serde_json::json;
 /// The app state lives in [`figcraft_ui_egui::windows`] (other windows draw it too).
 struct App {
     queue: Arc<Mutex<Vec<ControlRequest>>>,
+    /// The control server `--control PORT` started, stopped when the app closes.
+    control: Option<control_server::Running>,
     ctx_slot: Arc<Mutex<Option<egui::Context>>>,
     /// The window title last sent: a viewport command asks for another frame, so it's only sent
     /// when the title changes (sending it every frame kept an idle window redrawing).
     title: String,
     /// Shared with the services, which write the copies after a panic.
     recovery: recovery::Shared,
+    files: Option<file_watch::Watch>,
     /// Keeps the custom title bar's undecorated windows borderless (Windows, #1343).
     window_frame: window_frame::WindowFrame,
     /// Documents and quit requests from Finder, the Dock and Open With.
@@ -91,9 +100,6 @@ struct App {
     /// earlier session's record stays for the next start to report (a renderer failure before the
     /// first frame must not acknowledge it).
     nightly_notice_pending: bool,
-    /// The ArtCraft Launcher's agents switch and the listener it turns on and off (#2740); `None`
-    /// in a Nightly, which never opens the control channel, or with no settings folder.
-    agents: Option<agents::Agents>,
 }
 
 impl eframe::App for App {
@@ -108,13 +114,10 @@ impl eframe::App for App {
             }
         }
         let title = with_app(|fig| {
-            if let Some(agents) = self.agents.as_mut() {
-                let (queue, slot, events) = (&self.queue, &self.ctx_slot, &fig.session.events);
-                agents.tick(&mut |listener, token, roots| {
-                    control_server::serve_listener(listener, token, roots, queue.clone(), slot.clone(), events.clone())
-                });
-            }
             control_server::drain_queue(&self.queue, &mut fig.control_queue);
+            if let Some(files) = &mut self.files {
+                figcraft_ui_egui::windows::guard(fig, ctx, |fig| files.poll(fig, ctx));
+            }
             #[cfg(target_os = "macos")]
             if let Some(menu) = self.native_menu.as_mut() {
                 let modal = ctx.memory(|m| m.top_modal_layer().is_some());
@@ -185,9 +188,10 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
-        // Agents can't reach a closing app: its connection file goes first.
-        if let Some(agents) = self.agents.as_mut() {
-            agents.stop();
+        // Agents and scripts can't reach a closing app: its connection file goes first.
+        with_app(|fig| fig.agents = None);
+        if let Some(control) = self.control.take() {
+            control.stop();
         }
         // With the app out of reach (busy), its recovery copies stay for the next start.
         let copies = recovery::lock(&self.recovery).take();
@@ -307,6 +311,7 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
         // The suite's font store is shared with the stable app: the Nightly installs and reads its
         // fonts inside its own profile instead.
         figcraft_engine::fonts::download::use_store_dir(root.join("Fonts"));
+        figcraft_engine::icons::use_dir(root.join("Icons"));
     }
     let args = if launcher_delimited {
         std::iter::once(std::ffi::OsString::from("--")).chain(early.passthrough_args).collect()
@@ -322,6 +327,8 @@ fn open_startup_files(app: &mut FigApp, files: &[String]) {
     }
 }
 
+/// Start the desktop editor with native services, confined file watching and the optional
+/// control channel; all document refreshes continue through the engine command interface.
 fn main() -> eframe::Result {
     // The launch profile comes before the logger, the update helper, fonts and saved state.
     let Some(arguments) = prepare_launch() else { return Ok(()) };
@@ -366,17 +373,13 @@ fn main() -> eframe::Result {
     let args = args::parse(&args);
     if let Some(flag) = args.unknown.first() {
         eprintln!(
-            "FigCraft: unknown option {flag}\nUsage: figcraft [--control PORT] [--automation-read-root DIR]... [--automation-write-root DIR]... [FILE | figcraft://join?...]..."
+            "FigCraft: unknown option {flag}\nUsage: figcraft [--control PORT] [--automation-read-root DIR]... [--automation-write-root DIR]... [--automation-allow-server URL]... [FILE | figcraft://join?...]..."
         );
         std::process::exit(2);
     }
-    let roots = match (
-        args.read_roots.is_empty() && args.write_roots.is_empty(),
-        figcraft_engine::file_access::Roots::new(&args.read_roots, &args.write_roots),
-    ) {
-        (true, _) => None,
-        (false, Ok(r)) => Some(Arc::new(r)),
-        (false, Err(e)) => {
+    let roots = match args.roots() {
+        Ok(r) => r.map(Arc::new),
+        Err(e) => {
             eprintln!("FigCraft: {e}");
             std::process::exit(2);
         }
@@ -407,7 +410,12 @@ fn main() -> eframe::Result {
     // The preferences first: a file named on the command line opens where it was left and goes to
     // the top of the recent files, and they hold the online files a recovered document may be one of.
     let recovery = recovery::Shared::default();
-    let svc = services::Desktop::load(recovery.clone());
+    // A pen reaches the window only through XWayland while winit has no Wayland tablet input (#1180).
+    #[cfg(target_os = "linux")]
+    let xwayland = xwayland_pen::opens_through_xwayland();
+    #[cfg(not(target_os = "linux"))]
+    let xwayland = false;
+    let svc = services::Desktop::load(recovery.clone(), xwayland);
     svc.follow_system_dark(wake(&ctx_slot));
     if let Some(prefs) = svc.prefs.clone() {
         session.prefs = prefs;
@@ -469,6 +477,7 @@ fn main() -> eframe::Result {
         fig.set_startup_update_check(true);
     }
     let own_roots = roots.is_some();
+    let files = file_watch::Watch::start(wake(&ctx_slot), roots.clone());
     fig.automation_roots = roots;
     fig.ui.home = false;
     // Files named on the command line or reopened are the user's too: their missing fonts are
@@ -482,18 +491,26 @@ fn main() -> eframe::Result {
         figcraft_ui_egui::live::open_invite(&mut fig, link);
     }
     let queue: Arc<Mutex<Vec<ControlRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut control = None;
     if let Some(p) = port {
         let (q, slot, events) = (queue.clone(), ctx_slot.clone(), fig.session.events.clone());
         match agents::serve_port(p, graphics::port_wait(), &mut |listener, token, roots| {
             control_server::serve_listener(listener, token, roots, q.clone(), slot.clone(), events.clone())
         }) {
-            Ok(_) => eprintln!("FigCraft control server listening on 127.0.0.1:{p}"),
+            Ok(running) => {
+                eprintln!("FigCraft control server listening on 127.0.0.1:{}", running.port());
+                control = Some(running);
+            }
             Err(e) => {
                 log::error!("control server: {e}");
                 eprintln!("FigCraft control server on port {p}: {e}");
             }
         }
     }
+    let (agent_queue, agent_slot) = (queue.clone(), ctx_slot.clone());
+    // Only a `--control` server that started manages the channel; one that failed leaves the window
+    // to the launcher's switch.
+    let control_port = control.as_ref().map(control_server::Running::port);
     let icon = services::window_icon();
     // The app id is the Wayland app_id and the X11 window class on Linux: the desktop entry's name
     // and StartupWMClass (FreeBSD's package matches the binary's name instead).
@@ -510,13 +527,22 @@ fn main() -> eframe::Result {
     // Hyprland, COSMIC) or an X11 window manager keeps the native frame, while GNOME's Mutter —
     // which draws no server-side frame — leaves it to the app's own custom title bar. This replaces
     // the old bespoke xdg-decoration probe that always drew FigCraft's custom title bar on KDE.
-    fig.ui.title_bar = desktop_title_bar();
+    let frame = desktop_frame(xwayland);
+    fig.ui.title_bar = title_bar_for(&frame);
+    fig.ui.captions = captions_for(&frame);
     viewport = window_chrome(viewport, fig.ui.title_bar);
     let custom_titlebar = fig.ui.title_bar == figcraft_ui_egui::TitleBar::Custom;
     if let Some(icon) = icon {
         viewport = viewport.with_icon(icon);
     }
     let mut options = eframe::NativeOptions { viewport, renderer: eframe::Renderer::Wgpu, ..Default::default() };
+    #[cfg(target_os = "linux")]
+    if xwayland {
+        use winit::platform::x11::EventLoopBuilderExtX11 as _;
+        options.event_loop_builder = Some(Box::new(|builder| {
+            builder.with_x11();
+        }));
+    }
     let graphics = graphics::Plan::configure(&mut options.wgpu_options);
     // Counts the frames drawn, which tells a window that failed starting up from one that ran.
     let window = ctx_slot.clone();
@@ -565,6 +591,21 @@ fn main() -> eframe::Result {
                 graphics.opened(&state.adapter.get_info())?;
             }
             with_app(|fig| fig.services.set_egui_context(&cc.egui_ctx));
+            // Agents in the open window, through the ArtCraft Launcher's switch: not in a Nightly,
+            // which never opens the control channel; a window started with `--control` keeps that
+            // channel for the whole run and takes no agents through the switch.
+            if !nightly {
+                let ctx = cc.egui_ctx.clone();
+                let switch = agents::switch(move || ctx.request_repaint());
+                with_app(|fig| {
+                    let sink = agents::Sink { queue: agent_queue.clone(), ctx: agent_slot.clone(), events: fig.session.events.clone() };
+                    let link = agents::link(services::config_dir(), switch, own_roots, sink);
+                    fig.agents = Some(match control_port {
+                        Some(p) => link.launched_with_control(p),
+                        None => link,
+                    });
+                });
+            }
             // Install the macOS app and Window menus through craft-menu: Quit (⌘Q) still asks the app
             // before closing (#857), and registering the Window menu lets AppKit attach Move & Resize
             // (Fn+Ctrl+Arrow window tiling) and the live window list.
@@ -572,20 +613,14 @@ fn main() -> eframe::Result {
             let native_menu = install_macos_menu(&cc.egui_ctx);
             Ok(Box::new(App {
                 queue,
+                control,
                 ctx_slot,
                 title: String::new(),
+                files,
                 recovery,
                 nightly: exit_record,
                 nightly_notice: exit_notice,
                 nightly_notice_pending,
-                agents: if nightly {
-                    None
-                } else {
-                    services::config_dir().map(|dir| {
-                        let ctx = cc.egui_ctx.clone();
-                        agents::Agents::watch(dir, own_roots, move || ctx.request_repaint())
-                    })
-                },
                 // The custom title bar's undecorated window must stay borderless, or its caption
                 // and border offset the content and the pointer on some Windows systems (#1343).
                 window_frame: window_frame::WindowFrame::new(custom_titlebar),
@@ -658,14 +693,15 @@ fn use_system_user_name(session: &mut Session, ask: bool, system: impl FnOnce() 
     }
 }
 
-/// The title bar FigCraft starts with, decided by the shared craft-window crate so every Craft app
+/// The window frame FigCraft starts with, decided by the shared craft-window crate so every Craft app
 /// agrees on who draws the frame per desktop. The override variable is `FIGCRAFT_TITLEBAR`
 /// (`app` / `system`). macOS keeps its inset traffic lights unchanged (craft-window returns the
 /// desktop frame there); Windows keeps the system frame; on Linux the compositor/window manager
 /// decides (KDE/Sway/Hyprland/COSMIC and X11 keep the native frame, GNOME gets the custom one).
-fn desktop_title_bar() -> figcraft_ui_egui::TitleBar {
+/// A window opened through XWayland is an X11 window, which every desktop frames, GNOME's included.
+fn desktop_frame(xwayland: bool) -> craft_window::Frame {
     let choice = craft_window::Choice::probe(craft_window::Prefix::new("FIGCRAFT"));
-    title_bar_for(choice.into_frame())
+    if xwayland && choice.overridden().is_none() { craft_window::Frame::Desktop } else { choice.into_frame() }
 }
 
 /// Map craft-window's [`craft_window::Frame`] onto FigCraft's own [`figcraft_ui_egui::TitleBar`].
@@ -677,7 +713,7 @@ fn desktop_title_bar() -> figcraft_ui_egui::TitleBar {
 ///   the plain native frame, and craft-window returning `Desktop` on Windows must not change that.
 /// - Linux and the BSDs: the compositor's native frame (`TitleBar::Native`). This is the only
 ///   behaviour change: KDE and the other server-side-decoration compositors now keep their frame.
-fn title_bar_for(frame: craft_window::Frame) -> figcraft_ui_egui::TitleBar {
+fn title_bar_for(frame: &craft_window::Frame) -> figcraft_ui_egui::TitleBar {
     use figcraft_ui_egui::TitleBar;
     match frame {
         craft_window::Frame::Desktop if cfg!(target_os = "macos") => TitleBar::Inset,
@@ -686,6 +722,17 @@ fn title_bar_for(frame: craft_window::Frame) -> figcraft_ui_egui::TitleBar {
         craft_window::Frame::Desktop => TitleBar::Native,
         // The app draws the frame (GNOME's Wayland session, or a `FIGCRAFT_TITLEBAR=app` override).
         craft_window::Frame::App(_) => TitleBar::Custom,
+    }
+}
+
+/// The window buttons FigCraft's own title bar draws: on Linux and the BSDs, where the app draws the frame only on a
+/// desktop that leaves it to the app (GNOME), GNOME's round buttons in the desktop's `button-layout` (#2277);
+/// elsewhere the Windows buttons, all three at the right.
+fn captions_for(frame: &craft_window::Frame) -> craft_window::policy::Captions {
+    use craft_window::policy::{CaptionFamily, Captions};
+    match frame.layout() {
+        Some(layout) if !cfg!(target_os = "windows") => Captions { family: CaptionFamily::Adwaita, layout: layout.clone() },
+        _ => Captions { family: CaptionFamily::Windows, layout: craft_window::Layout::default() },
     }
 }
 
@@ -737,10 +784,25 @@ mod title_bar_tests {
     #[test]
     fn the_app_frame_maps_to_the_custom_title_bar() {
         let layout = craft_window::Layout::default();
-        let bar = super::title_bar_for(craft_window::Frame::App(layout));
+        let bar = super::title_bar_for(&craft_window::Frame::App(layout));
         assert_eq!(bar, TitleBar::Custom);
         let viewport = super::window_chrome(egui::ViewportBuilder::default(), bar);
         assert_eq!(viewport.decorations, Some(false));
+    }
+
+    /// The app frame's window-button layout reaches FigCraft's bar: GNOME's round buttons in the desktop's order on
+    /// Linux (#2277), the Windows buttons on Windows; a desktop-drawn frame needs none of FigCraft's.
+    #[test]
+    fn the_app_frame_keeps_the_desktop_button_layout() {
+        use craft_window::policy::CaptionFamily;
+        let layout = craft_window::Layout::parse("close:");
+        let captions = super::captions_for(&craft_window::Frame::App(layout.clone()));
+        if cfg!(target_os = "windows") {
+            assert_eq!(captions.family, CaptionFamily::Windows);
+        } else {
+            assert_eq!(captions.family, CaptionFamily::Adwaita);
+            assert_eq!(captions.layout, layout);
+        }
     }
 
     /// craft-window's desktop frame keeps each platform's existing look: macOS its inset traffic
@@ -749,7 +811,7 @@ mod title_bar_tests {
     /// server-side-decoration compositors now keep their native frame.
     #[test]
     fn the_desktop_frame_is_mapped_per_platform() {
-        let bar = super::title_bar_for(craft_window::Frame::Desktop);
+        let bar = super::title_bar_for(&craft_window::Frame::Desktop);
         if cfg!(target_os = "macos") {
             assert_eq!(bar, TitleBar::Inset);
         } else if cfg!(target_os = "windows") {
@@ -770,7 +832,7 @@ mod title_bar_tests {
     #[test]
     #[cfg(target_os = "macos")]
     fn macos_keeps_its_inset_title_bar() {
-        let bar = super::desktop_title_bar();
+        let bar = super::title_bar_for(&super::desktop_frame(false));
         assert_eq!(bar, TitleBar::Inset);
         let viewport = super::window_chrome(egui::ViewportBuilder::default(), bar);
         assert_eq!(viewport.fullsize_content_view, Some(true));

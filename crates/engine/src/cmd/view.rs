@@ -68,8 +68,10 @@ pub(crate) fn apply_kept(prefs: &crate::Prefs, v: &mut ViewState) {
 /// Whether the View menu's toggle `id` is on (the menus show a check mark); `None` for a command
 /// that isn't one.
 pub fn checked(s: &Session, id: &str) -> Option<bool> {
-    if id == "view.autoHideNavBar" {
-        return Some(s.prefs.nav_bar_auto_hide);
+    match id {
+        "view.autoHideNavBar" => return Some(s.prefs.nav_bar_auto_hide),
+        "pref.liveDrag" => return Some(s.prefs.live_drag),
+        _ => {}
     }
     let mut v = s.ds().ok()?.view.clone();
     if id == "view.pixelPreview" {
@@ -228,6 +230,52 @@ fn pref(s: &mut Session, p: &Value, f: fn(&mut crate::Prefs) -> &mut bool) -> Re
     let slot = f(&mut s.prefs);
     *slot = boolean(p, "on").unwrap_or(!*slot);
     Ok(json!({"on": *slot}))
+}
+
+/// `pref.agents`: the agent settings, changed by the keys given. A request confined to automation
+/// roots (every agent's request in the open window is) may read them but not change them: widening
+/// its own folders is the person's choice.
+fn pref_agents(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "pref.agents";
+    const KEYS: [&str; 4] = ["controlPort", "readRoot", "writeRoot", "whenAppClosed"];
+    let given = match p {
+        Value::Null => serde_json::Map::new(),
+        Value::Object(o) => o.clone(),
+        _ => return Err(bad(CMD, "the parameters are an object")),
+    };
+    if let Some(unknown) = given.keys().find(|k| !KEYS.contains(&k.as_str())) {
+        return Err(bad(CMD, format!("unknown agent setting `{unknown}` ({})", KEYS.join(", "))));
+    }
+    let mut next = s.prefs.agents.clone();
+    if let Some(port) = given.get("controlPort") {
+        next.control_port = port
+            .as_u64()
+            .filter(|p| *p <= u64::from(u16::MAX))
+            .and_then(|p| u32::try_from(p).ok())
+            .ok_or_else(|| bad(CMD, "controlPort is a port from 0 to 65535"))?;
+    }
+    for (key, slot) in [("readRoot", &mut next.read_root), ("writeRoot", &mut next.write_root)] {
+        if let Some(v) = given.get(key) {
+            let folder =
+                v.as_str().filter(|f| f.len() <= 4096 && !f.contains(char::is_control)).ok_or_else(|| bad(CMD, format!("{key} is a folder path")))?;
+            *slot = folder.to_string();
+        }
+    }
+    if let Some(v) = given.get("whenAppClosed") {
+        next.when_app_closed = v
+            .as_str()
+            .and_then(crate::WhenAppClosed::parse)
+            .ok_or_else(|| bad(CMD, format!("whenAppClosed is one of {}", crate::WhenAppClosed::NAMES.join(", "))))?;
+    }
+    if next != s.prefs.agents {
+        if crate::file_access::current().is_some() {
+            return Err(bad(CMD, "agents can't change the agent settings: the person sets them in Preferences"));
+        }
+        s.prefs.agents = next;
+        // Kept at once: `figcraft-cli mcp` reads them from the saved preferences.
+        s.prefs_unsaved = true;
+    }
+    serde_json::to_value(&s.prefs.agents).map_err(|e| bad(CMD, e.to_string()))
 }
 
 /// Switch the tool, unless the file is read-only and this tool needs editing.
@@ -449,6 +497,13 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("pref.showDimensions", "Show dimensions on objects", "{on?}", false, |s, p| pref(s, p, |x| &mut x.show_dimensions)),
         spec!("pref.numberKeysOpacity", "Use number keys for opacity", "{on?}", false, |s, p| pref(s, p, |x| &mut x.number_keys_opacity)),
         spec!(
+            "pref.liveDrag",
+            "Redraw layers while dragging",
+            "{on?}  on (the default), moved layers are drawn where the pointer takes them; off, only their selection outline follows the pointer and the canvas draws them at their new place when the drag ends, so moving in a heavy file stays smooth (Shift+Cmd/Ctrl+D) → {on}",
+            false,
+            |s, p| pref(s, p, |x| &mut x.live_drag)
+        ),
+        spec!(
             "pref.scrollWheelZoom",
             "Scroll wheel zoom",
             "{on?}  a mouse wheel zooms the canvas about the pointer and Cmd/Ctrl+wheel scrolls it (Shift+wheel still scrolls sideways; trackpads are unchanged) → {on}",
@@ -545,6 +600,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 s.prefs.publish_server = url;
                 Ok(json!({"url": s.prefs.publish_server, "default": crate::live::DEFAULT_SERVER}))
             }
+        ),
+        spec!(
+            "pref.agents",
+            "Agent settings",
+            "{controlPort?: 0-65535 (0: any free port), readRoot?: folder agents open files from (empty: the agent folder), writeRoot?: folder agents save to (empty: the agent folder), whenAppClosed?: launch|headless|error} → the agent settings: what agents the ArtCraft Launcher's switch lets into the open window may do; only the person changes them, never a request confined to automation roots (an agent's)",
+            false,
+            pref_agents
         ),
         spec!(
             "pref.language",
@@ -717,6 +779,48 @@ pub fn specs() -> Vec<CommandSpec> {
 
 #[allow(dead_code)]
 fn unused(_: NodeId) {}
+
+#[cfg(test)]
+mod pref_agents_tests {
+    use std::sync::Arc;
+
+    use serde_json::json;
+
+    use crate::Session;
+    use crate::file_access::{Roots, confined};
+
+    // The agent settings are the person's: a call confined to automation roots (every agent request
+    // in the open window is) reads them but can't change them, so an agent can't widen its folders.
+    #[test]
+    fn only_an_unconfined_call_changes_the_agent_settings() {
+        let mut s = Session::new();
+        let agent = Arc::new(Roots::none());
+        let wider = json!({"writeRoot": "/anywhere", "controlPort": 7878});
+        let refused = confined(Some(&agent), || s.execute("pref.agents", &wider));
+        assert!(refused.is_err(), "an agent's call is refused: {refused:?}");
+        assert!(s.prefs.agents.write_root.is_empty() && s.prefs.agents.control_port == 0, "nothing changed");
+        assert!(confined(Some(&agent), || s.execute("pref.agents", &json!({}))).is_ok(), "reading them is fine");
+
+        assert!(!s.prefs_unsaved, "a refused change leaves nothing to save");
+        let set = s.execute("pref.agents", &json!({"writeRoot": "/work", "whenAppClosed": "error"})).unwrap();
+        assert!(s.prefs_unsaved, "kept at once, where the CLI reads them");
+        assert_eq!(set["writeRoot"], "/work");
+        assert_eq!(s.prefs.agents.when_app_closed, crate::WhenAppClosed::Error);
+        assert!(s.execute("pref.agents", &json!({"whenAppClosed": "sometimes"})).is_err());
+        assert!(s.execute("pref.agents", &json!({"controlPort": 70000})).is_err());
+        assert!(s.execute("pref.agents", &json!({"allowAgentControl": false})).is_err(), "not one of the settings it takes");
+        assert_eq!(s.prefs.agents.write_root, "/work", "a refused change leaves the settings as they were");
+    }
+
+    // A hand-edited agents entry that doesn't read costs only itself, not the other preferences.
+    #[test]
+    fn a_bad_agents_entry_reads_as_the_defaults() {
+        let prefs: crate::Prefs = serde_json::from_value(json!({"theme": "dark", "agents": 5})).unwrap();
+        assert_eq!((prefs.theme.as_str(), prefs.agents), ("dark", crate::AgentSettings::default()));
+        let prefs: crate::Prefs = serde_json::from_value(json!({"agents": {"whenAppClosed": "headless"}})).unwrap();
+        assert_eq!(prefs.agents.when_app_closed, crate::WhenAppClosed::Headless);
+    }
+}
 
 #[cfg(test)]
 mod start_on_home_tests {

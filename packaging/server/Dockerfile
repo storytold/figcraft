@@ -5,7 +5,8 @@
 #
 # The image runs as an unprivileged user, keeps its files in the /data volume and reads
 # /etc/figcraft-server/server.toml (listen on 0.0.0.0:47900, data in /data; mount your own to set
-# public_url). `docker stop` sends SIGTERM: the server saves open files and stops gracefully.
+# public_url, or set it as FIGCRAFT_SERVER_PUBLIC_URL). `docker stop` sends SIGTERM: the server
+# saves open files and stops gracefully. docker-compose.yml beside this file runs it with Compose.
 
 FROM rust:1-bookworm AS build
 WORKDIR /src
@@ -23,4 +24,6 @@ USER nonroot
 VOLUME /data
 EXPOSE 47900
 STOPSIGNAL SIGTERM
+# No curl in the image: the server asks itself for /healthz.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=10s   CMD ["/usr/local/bin/figcraft-server", "--config", "/etc/figcraft-server/server.toml", "healthcheck"]
 ENTRYPOINT ["/usr/local/bin/figcraft-server", "--config", "/etc/figcraft-server/server.toml"]

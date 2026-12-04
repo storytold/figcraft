@@ -42,6 +42,7 @@ use crate::widgets;
 
 mod actions;
 mod chrome;
+mod detail;
 mod device;
 mod draw;
 mod input;
@@ -295,6 +296,10 @@ pub struct Presenter {
     /// The part of the presented frame in view, drawn at device scale over the (capped) whole-frame
     /// texture; `bounds` is the page area it covers.
     detail: Option<(NodeId, FrameTex)>,
+    /// The last detail asked of `detail_worker`. Until it arrives the capped texture shows (or the
+    /// last detail at that scale still covering the view).
+    detail_asked: Option<detail::Asked>,
+    detail_worker: Option<detail::DetailWorker>,
     /// The page area in view and the pixel scale it was drawn at last frame: a change is motion,
     /// which the detail waits out.
     last_view: Option<(figcraft_geom::Rect, f64)>,
@@ -307,6 +312,10 @@ pub struct Presenter {
     /// Mouse triggers waiting out their delay.
     waiting: Vec<Waiting>,
     hovered: Vec<NodeId>,
+    /// A finger drives the pointer (since the last touch, until a mouse moves).
+    touch: bool,
+    /// The pointer had a position last frame.
+    had_pointer: bool,
     press: Option<Pos2>,
     dragged: bool,
     flash_until: f64,
@@ -385,6 +394,8 @@ impl Presenter {
             temp: None,
             textures: HashMap::new(),
             detail: None,
+            detail_asked: None,
+            detail_worker: None,
             last_view: None,
             bar_thumb: None,
             arrived: -1.0,
@@ -392,6 +403,8 @@ impl Presenter {
             swapped: HashMap::new(),
             waiting: Vec::new(),
             hovered: Vec::new(),
+            touch: false,
+            had_pointer: false,
             press: None,
             dragged: false,
             flash_until: 0.0,
@@ -489,3 +502,6 @@ mod overlay_anchor_tests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod touch_tests;

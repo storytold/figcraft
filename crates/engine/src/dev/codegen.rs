@@ -9,7 +9,7 @@
 use figcraft_color::{Color, Gradient, GradientKind, ImagePaint, ImageScaleMode, Paint, PaintKind};
 use figcraft_doc::{
     ContentAlign, CrossAlign, Document, EffectKind, LayoutMode, LetterSpacing, LineHeight, MainAlign, Node, NodeId, NodeKind, Shadow, Sizing,
-    TextAlignH, TextCase, TextDecoration, Variable,
+    TextAlignH, TextCase, TextDecoration, Variable, WordBreak,
 };
 use serde_json::json;
 
@@ -22,7 +22,7 @@ mod arkui;
 mod compose;
 mod css;
 mod flutter;
-mod html;
+pub(crate) mod html;
 mod swift;
 mod uno;
 
@@ -37,9 +37,9 @@ pub(crate) use flutter::{FLUTTER_IMPORT, Place, flutter, flutter_indent};
 use html::html;
 pub(crate) use html::{Markup, Names, class_name};
 pub(crate) use swift::swift;
-pub(crate) use uno::uno;
+pub(crate) use uno::{MAX_LITERAL, comment_name, cs_color, cs_ident, cs_literal, cs_param, cs_qualified, cs_unique, uno, uno_class, uno_slot};
 #[cfg(test)]
-pub(crate) use uno::{asset_name, cs_ident, cs_literal, cs_unique, path_data};
+pub(crate) use uno::{asset_name, path_data};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![spec!(

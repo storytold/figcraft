@@ -66,9 +66,10 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
         return open_data(s, &d, p, variables.as_ref());
     }
     let path = req_string("file.open", p, "path")?;
-    // Already open: switch to it, and say when the file changed on disk since this tab read or
-    // saved it (`stale`), or read it again (`reload`).
-    if let Some(i) = s.docs.iter().position(|d| d.path.as_deref() == Some(path.as_str())) {
+    crate::file_access::allow(&path, crate::file_access::Access::Read)?;
+    // Already open (also through a path alias): switch to it, and say when the file changed on
+    // disk since this tab read or saved it (`stale`), or read it again (`reload`).
+    if let Some(i) = s.docs.iter().position(|d| d.path.as_deref().is_some_and(|p| crate::file_access::same_file(p, &path))) {
         s.active = i;
         remember(s, &path);
         let stale = s.ds()?.on_disk.as_ref().is_some_and(|read| crate::library::stat(&path).ok().as_ref() != Some(read));
@@ -118,9 +119,136 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
+/// An external replacement that could not be loaded. A new stamp or a successful refresh clears
+/// it; the desktop schedules `retry_at` even when the file's stamp stays unchanged.
+#[derive(Clone, Debug)]
+pub struct RefreshFailure {
+    /// The failed destination; a changed Save as path starts a separate failure.
+    pub path: String,
+    /// The replacement that failed, distinct from the document's saved baseline; none when the
+    /// file itself couldn't be read (missing, moved or access denied).
+    pub stamp: Option<crate::file_access::Stamp>,
+    /// What to report once for this file and replacement, while logging each failed attempt.
+    pub message: String,
+    /// Monotonic deadline for the next automatic attempt; explicit refresh bypasses it.
+    pub retry_at: web_time::Instant,
+}
+
+/// External saves are a new saved baseline, never an edit or the end of a preview. Prepare all
+/// replacements before touching tabs, preserve local work, and bound automatic failure retries.
+pub(super) fn refresh(s: &mut Session, p: &Value) -> Result<Value> {
+    let automatic = p.get("automatic").and_then(Value::as_bool) == Some(true);
+    let now = web_time::Instant::now();
+    let retry_at = now.checked_add(std::time::Duration::from_secs(30)).unwrap_or(now);
+    let mut refreshed = Vec::new();
+    let mut errors = Vec::new();
+    let mut replacements = Vec::new();
+    let mut failures = Vec::new();
+    for i in 0..s.docs.len() {
+        let Some(ds) = s.docs.get(i) else { continue };
+        let (Some(path), Some(was)) = (&ds.path, &ds.on_disk) else {
+            failures.push((i, None));
+            continue;
+        };
+        let stamp = match crate::library::stat(path) {
+            Ok(stamp) => stamp,
+            Err(e) => {
+                // Keep a retryable failure: the user hears of it once, and recovery is noticed.
+                let previous = ds.refresh_failure.as_ref().filter(|f| f.path == *path && f.stamp.is_none());
+                if automatic && previous.is_some_and(|f| f.retry_at > now) {
+                    continue;
+                }
+                let message = format!("{} couldn't be refreshed: {e}", file_stem(path));
+                errors.push(message.clone());
+                failures.push((i, Some(RefreshFailure { path: path.clone(), stamp: None, message, retry_at })));
+                continue;
+            }
+        };
+        if stamp == *was {
+            failures.push((i, None));
+            continue;
+        }
+        let previous = ds.refresh_failure.as_ref().filter(|f| f.path == *path && f.stamp.as_ref() == Some(&stamp));
+        if ds.branch_of.is_some()
+            || ds.interaction.is_some()
+            || ds.text_edit.is_some()
+            || ds.text_preview.is_some()
+            || ds.preview.is_some()
+            || s.live_of(ds.uid).doc_uid.is_some()
+            || s.docs.iter().any(|b| b.branch_of.as_ref().is_some_and(|(uid, _)| *uid == ds.uid))
+            // Undo/normalisation can copy the saved document without changing its contents.
+            || (ds.is_dirty() && (ds.versions_changed || ds.doc != ds.saved_doc))
+        {
+            // Keep the warning's identity while busy, but never leave an expired deadline that
+            // would make the desktop spin. Finishing the edit also triggers another check.
+            let held = previous.cloned().map(|mut failure| {
+                if failure.retry_at <= now {
+                    failure.retry_at = retry_at;
+                }
+                failure
+            });
+            failures.push((i, held));
+            continue;
+        }
+        if automatic && previous.is_some_and(|f| f.retry_at > now) {
+            continue;
+        }
+        let loaded = match load_path(path, None).and_then(|(loaded, rest)| {
+            if !rest && loaded.issues.is_empty() && loaded.images_past_budget == 0 {
+                Ok(loaded)
+            } else {
+                // An incomplete or damaged replacement must never become the saved baseline.
+                Err(EngineError::Other(format!("{} couldn't be refreshed: the replacement file is incomplete or damaged", file_stem(path))))
+            }
+        }) {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                let message = e.to_string();
+                errors.push(message.clone());
+                failures.push((i, Some(RefreshFailure { path: path.clone(), stamp: Some(stamp), message, retry_at })));
+                continue;
+            }
+        };
+        // A writer still replacing this file: retry on the next notification.
+        if crate::library::stat(path).ok().as_ref() != Some(&stamp) {
+            failures.push((i, None));
+            continue;
+        }
+        let mut replacement = DocState::new(loaded.doc, Some(path.clone())).with_versions(loaded.versions).with_branches(loaded.branches);
+        replacement.uid = ds.uid;
+        replacement.revision = ds.revision.wrapping_add(1);
+        replacement.view = ds.view.clone();
+        replacement.view_from_prefs = ds.view_from_prefs;
+        replacement.page_views = ds.page_views.clone();
+        replacement.fit_when_sized = ds.fit_when_sized;
+        if replacement.doc.pages.contains(&ds.page) {
+            replacement.page = ds.page;
+        }
+        replacement.selection = ds.selection.clone();
+        replacement.clean_selection();
+        replacement.on_disk = Some(stamp);
+        refreshed.push(ds.uid);
+        replacements.push((i, replacement));
+    }
+    // Parsing and settlement of every replacement happen before changing any tab, so the panic
+    // guard can leave the session untouched even when a later file fails unexpectedly.
+    for (i, failure) in failures {
+        if let Some(slot) = s.docs.get_mut(i) {
+            slot.refresh_failure = failure;
+        }
+    }
+    for (i, replacement) in replacements {
+        if let Some(slot) = s.docs.get_mut(i) {
+            *slot = replacement;
+        }
+    }
+    Ok(json!({"refreshed": refreshed, "errors": errors}))
+}
+
 /// Replace the active tab's document with its file as saved (`file.revert`, `file.open {reload}`).
 pub(super) fn revert(s: &mut Session) -> Result<()> {
     let path = s.ds()?.path.clone().ok_or_else(|| EngineError::Disabled("file.revert".into(), "the file was never saved".into()))?;
+    super::cancel_saves(s, s.ds()?.uid);
     // Stamped before reading: a change made during the read makes the next save refuse.
     let on_disk = crate::library::stat(&path).ok();
     let (loaded, _) = load_path(&path, None)?;
@@ -195,7 +323,7 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
             }
             Ok(out)
         }
-        "figcraft" | "json" | "fig" | "jam" | "sketch" | "penpot" => {
+        "figcraft" | "json" | "fig" | "jam" | "sketch" | "penpot" | "xd" => {
             let resolver = path.as_deref().map(rest_images);
             let images: figcraft_format::rest::ImageResolver = match &resolver {
                 Some(r) => r,

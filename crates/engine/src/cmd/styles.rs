@@ -926,20 +926,31 @@ pub(crate) fn bind_variable(cmd: &str, doc: &mut Document, ids: &[NodeId], field
             }
         }
     }
+    use super::lists::{BoundList, list_binding, paint_binding_key};
+    // `fill` and `fills/0/color` name the same paint colour: binding through one replaces the other.
+    let slot = match list_binding(field) {
+        Some((l @ (BoundList::Fills | BoundList::Strokes), i, "color")) => Some((l == BoundList::Fills, i)),
+        _ => None,
+    };
     for i in ids {
         let n = doc.get_mut(*i)?;
+        let prev = match slot {
+            Some((fills, idx)) => paint_binding_key(n, fills, idx).and_then(|k| n.bound.get(k)).cloned(),
+            None => n.bound.get(field).cloned(),
+        };
+        let had = match slot {
+            Some((fills, idx)) => unbind_slot(n, fills, idx),
+            None => n.bound.remove(field).is_some(),
+        };
         match vid {
             Some(v) => {
-                if n.bound.get(field).map(String::as_str) != Some(v) {
+                if prev.as_deref() != Some(v) {
                     rebind_paint_alpha(&mut n.fills, &mut n.strokes, field, true);
                 }
                 n.bound.insert(field.to_string(), v.to_string());
             }
-            None => {
-                if n.bound.remove(field).is_some() {
-                    rebind_paint_alpha(&mut n.fills, &mut n.strokes, field, false);
-                }
-            }
+            None if had => rebind_paint_alpha(&mut n.fills, &mut n.strokes, field, false),
+            None => {}
         }
     }
     Ok(())

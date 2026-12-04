@@ -25,12 +25,15 @@ fn corner_styles_cut_each_corner_at_its_own_radius() {
     let rect = |style| styled_rect(100.0, 50.0, radii, 0.6, style);
     let chamfer = rect(CornerStyle::Chamfer);
     let concave = rect(CornerStyle::Concave);
+    let notch = rect(CornerStyle::Notch);
     assert!((area(&chamfer) - (5000.0 - cut / 2.0)).abs() < 1e-6);
     assert!((area(&concave) - (5000.0 - PI * cut / 4.0)).abs() < 0.2);
+    assert!((area(&notch) - (5000.0 - cut)).abs() < 1e-6);
+    assert!(!notch.contains(Point::new(19.0, 19.0)) && notch.contains(Point::new(21.0, 21.0)));
     assert!(chamfer.contains(Point::new(11.0, 11.0)));
     assert!(!concave.contains(Point::new(11.0, 11.0)));
     assert!(concave.contains(Point::new(99.0, 49.0)));
-    for style in [CornerStyle::Round, CornerStyle::Chamfer, CornerStyle::Concave] {
+    for style in [CornerStyle::Round, CornerStyle::Chamfer, CornerStyle::Concave, CornerStyle::Notch] {
         assert_eq!(styled_rect(100.0, 50.0, [0.0; 4], 0.6, style), rounded_rect(100.0, 50.0, [0.0; 4], 0.0));
         assert_eq!(styled_rect(100.0, 50.0, [900.0; 4], 0.0, style), styled_rect(100.0, 50.0, [25.0; 4], 0.0, style));
     }

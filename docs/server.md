@@ -37,7 +37,9 @@ Releases also ship it ready-built for Linux (`figcraft-server-<version>-linux-x8
   lines (`event=published file=… bytes=… ip=… by=public`, `event=refused ip=… reason=…`,
   `event=report`, `event=expired`, `event=blocked`).
 - `GET /healthz` on the same port answers `200 ok` (on any path ending in `/healthz`), for uptime
-  checks; nothing else listens.
+  checks; nothing else listens. `figcraft-server healthcheck` asks the server on the `listen`
+  address for it and exits 0 when it answers, for a container's health check where there is no
+  `curl`.
 - Stop it like any service (Ctrl+C, `systemctl stop`, `docker stop`, `kill`): on SIGTERM, SIGINT
   or SIGHUP (Ctrl+C or closing the console on Windows) it saves and compacts the open files and
   tells everyone it is restarting. Every change it accepted is on disk before anyone is told about
@@ -204,6 +206,37 @@ someone in, so keep it off on a server open to anyone.
 - **Upgrade note.** An app older than the team list shows no list and can't open its links (it
   names no token); a server older than it answers that it has no team list.
 
+### A workspace for the team
+
+With `team_publish = true` beside `team_files = "edit"`, the server is a workspace the whole team
+keeps its files in: everyone who reaches it publishes without the key, and what they publish is on
+the team list at once, for everyone, until it is removed. There is nothing to share and no link to
+keep: **File ▸ Publish to server…** with the server's plain address (`wss://figcraft.example.com/`,
+no `?key=`) puts the open file there, and from any computer or browser that reaches the server,
+**Home ▸ Online** lists it under **Shared by your team on …**; a click opens it, and every edit is
+kept on the server as it is made. In a browser build whose page names the server
+(`<meta name="figcraft-server">`), the Publish dialog already has its address, and with
+`<meta name="figcraft-workspace" content="on">` beside it there is no Publish step at all: the
+page opens on **Home ▸ Online**, and every file made or opened there goes to the server by itself
+(see [packaging/web/README.md](../packaging/web/README.md#live-sessions)).
+
+- **Who may publish.** Reaching the server is all it takes, so turn it on only for a server just
+  your team reaches (a private network, an allowlist or a sign-in in front of it). It is refused
+  with `open_publish`, and the server doesn't start with it unless `team_files` is `"edit"`.
+- **How files are kept.** A file published this way never expires (`idle_days` doesn't apply),
+  within `max_files`, `max_file_mb` and the free space. Whoever published it gets its **owner
+  token**, as on a public server: their app lists it under **Your online files**, where they
+  rename or remove it and share it with a code; Stop sharing doesn't take it off the team list.
+  The others open and edit it from the list; the operator renames or removes any file
+  (`figcraft-server files`). Files published with the key stay off the list until they are shared,
+  as before.
+- **What apps are told.** The server says it takes files without the key and keeps them unopened
+  for ever, so the Publish dialog reads "no key needed" for its plain address (in its words for a
+  server open to the public: an app can't tell the two apart yet), and the app asks no save for a
+  file it keeps. Apps of any version publish there.
+- **Turning it off** stops publishing without the key at once; files already published that way
+  stay on the list while `team_files` is on.
+
 ## Joining
 
 A [join code](#sharing-with-a-join-code) is the short way in. Share links look like the desktop
@@ -327,6 +360,7 @@ port as everything else; no other service is involved.
 |---|---|
 | `figcraft-server key [--rotate]` | The address to publish to, with the key; `--rotate` makes a new key (the server must be stopped) |
 | `figcraft-server check` | Check the settings (after editing the `--config` file) |
+| `figcraft-server healthcheck` | Exit 0 if the server on the `listen` address answers `/healthz`, 1 if not |
 | `figcraft-server files [list] [--sort size\|age\|idle]` | The files: id, name, people in it now, size, created, days unused, expiry, reports, and who published it (`key`, or the address of a file published without it); biggest, oldest or longest unused first |
 | `figcraft-server files remove FILE` | Remove a file and its links for good (whoever is in it is disconnected) |
 | `figcraft-server links list FILE` | A file's links: id, access, created, label |
@@ -378,6 +412,7 @@ are errors):
 | `publishes_per_hour` | 10 | Open: files an address may publish without the key an hour |
 | `messages_per_second` | 200 | Open: messages an address may send a second (a burst of four seconds' worth) |
 | `team_files` | (none) | The [team list](#the-team-list): everyone who reaches the server sees the files shared from it now and opens them with this access, `edit`, `comment` or `view` |
+| `team_publish` | false | Everyone who reaches the server publishes without the key, straight to the team list, and those files never expire ([a workspace for the team](#a-workspace-for-the-team)); needs `team_files = "edit"`, refused with `open_publish` |
 | `web_url` | (none) | Where your browser build is served (`https://figcraft.example.com/app/`): the team list's browser links point there |
 
 Each key can also come from the environment, as `FIGCRAFT_SERVER_` and the key in capitals
@@ -596,7 +631,7 @@ are larger.
 | Team libraries | Only files published with the key hold one on a public server; an archive is at most `max_file_mb` and everything it unpacks to counts against the same cap (*always*), so a zip bomb is refused before it expands |
 | Usage reports | Kept in memory, written at most once a minute per library and when the server stops; at most 1,000 components per file and 200 files per library (*always*) |
 | Disk writes | A batch is confirmed only once it is on disk; when its log can't be written, nobody hears it was accepted: the file closes, everyone in it reconnects and their apps send again what wasn't confirmed. Below 1 GiB (or two of the largest files) free, changes and new files are refused with "the server's disk is nearly full" instead (*always*, where the free space can be told: Unix). The server keeps the last 200 problems for the operator |
-| Storage | `max_files`, `max_total_mb` (10240), `max_files_per_ip` (20), `max_mb_per_ip` (256), and idle expiry (`idle_days`, 30) for files published without the key. Size `max_total_mb` to the disk: the files, a compaction's copy of the largest, the nightly backups (each about the data's size, seven kept unless you move them off) and 1 GiB to spare |
+| Storage | `max_files` (1000; refused as "this server is full…"), `max_total_mb` (10240), `max_files_per_ip` (20), `max_mb_per_ip` (256), and idle expiry (`idle_days`, 30) for files published without the key. Size `max_total_mb` to the disk: the files, a compaction's copy of the largest, the nightly backups (each about the data's size, seven kept unless you move them off) and 1 GiB to spare |
 | The service | systemd caps it at 60% (slows down) and 75% (stopped and restarted) of the machine's memory, and only lets it talk to this machine (the proxy) |
 
 The settings for a public server, as `install.sh` writes them:
@@ -613,6 +648,7 @@ idle_days = 30
 max_file_mb = 8
 max_plugin_mb = 8
 max_total_mb = 6144
+max_files = 50000
 max_files_per_ip = 20
 max_mb_per_ip = 256
 messages_per_second = 600
@@ -621,7 +657,8 @@ connects_per_minute = 60
 
 These are the recommended values for a small public server (2 GB of memory, a 25-50 GB disk with
 the nightly backups on it): files up to 8 MiB keep a whole office's welcomes within the queues,
-6 GiB of files leaves room for a week of backups, and the per-address rates leave room for an
+6 GiB of files leaves room for a week of backups (50,000 files, so a
+public server fills by bytes, not by the default 1,000-file count), and the per-address rates leave room for an
 office behind one address.
 
 ### On a fresh Ubuntu server with install.sh
@@ -632,7 +669,8 @@ run it). It installs the binary of the release archive it comes in, or builds th
 source it sits in, or else downloads the latest release for the machine (checked against
 `SHA256SUMS.txt`) or builds a fresh clone (`--from-source`); a build adds a temporary 2 GB swap
 file on a machine with less than 2 GB of memory, so it isn't killed. It makes the `figcraft` user, the
-data directory and `/etc/figcraft-server/server.toml` (only when missing: your edits are kept),
+data directory and `/etc/figcraft-server/server.toml` (only when missing: your edits are kept; settings without
+`max_files` get `max_files = 50000` added at the top),
 installs the systemd units and its Caddy site (`/etc/caddy/figcraft-server.caddy`, imported from
 the main Caddyfile, whose other sites it leaves alone), opens the SSH ports `sshd` listens on, 80
 and 443 in `ufw`, and turns `ufw` on unless other services listen on the machine (then it says
@@ -812,6 +850,32 @@ docker run -d --name figcraft-server --restart unless-stopped -p 127.0.0.1:47900
 docker exec figcraft-server /usr/local/bin/figcraft-server --config /etc/figcraft-server/server.toml key
 ```
 
+The image checks its own health (`figcraft-server healthcheck`, every 30 seconds), so
+`docker ps` shows it `healthy` once it serves.
+
+**With Docker Compose.** [`packaging/server/docker-compose.yml`](../packaging/server/docker-compose.yml)
+builds the same image and takes its settings from a `.env` file beside it instead of a settings
+file: one variable a line, each key as `FIGCRAFT_SERVER_` and the key in capitals (see
+[Configuration](#configuration)), for example `FIGCRAFT_SERVER_TEAM_FILES=view`. Compose refuses
+to start without the file, and upgrades read it again. It publishes the port on the loopback interface for the proxy from step 4 and trusts that
+proxy's connections from Docker's address range (`172.16.0.0/12`; set
+`FIGCRAFT_SERVER_TRUSTED_PROXY` to change it):
+
+```sh
+cd packaging/server
+echo FIGCRAFT_SERVER_PUBLIC_URL=wss://figcraft.example.com/ > .env
+docker compose up -d --build
+docker compose exec figcraft-server figcraft-server --config /etc/figcraft-server/server.toml key
+```
+
+On a platform that puts its own proxy in front of containers and ends TLS there, give the
+server the platform's `https://` address as `wss://` in `FIGCRAFT_SERVER_PUBLIC_URL`, set
+`FIGCRAFT_SERVER_TRUSTED_PROXY` to the range the proxy connects from, and point the platform's
+health check at `/healthz` or `figcraft-server healthcheck`. The proxy must pass WebSocket
+upgrades through and allow connections that stay open (apps ping every 15 seconds). The server
+key is made on the first start and kept in the data volume; `figcraft-server key` (run in the
+container as above) prints the address to publish to.
+
 **Upgrading.** Install the new binary as in step 1, then restart: the restart is graceful and apps
 reconnect on their own. An app speaking another protocol version is refused with a message saying
 so: upgrade apps and server together when the release notes say the protocol changed.
@@ -821,7 +885,8 @@ sudo systemctl restart figcraft-server
 ```
 
 With Docker: rebuild the image, then `docker rm -f figcraft-server` and the `docker run` above
-again (the volume keeps the files).
+again (the volume keeps the files); with Compose, `docker compose up -d --build` in
+`packaging/server` (it reads `.env` again).
 
 **Backups.** See [Backups](#backups); with systemd, for example:
 

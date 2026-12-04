@@ -21,10 +21,10 @@ use crate::theme::{COMPONENT, Tokens, regular, semibold};
 use crate::widgets::{self, Edit, FIELD_H, FieldEdit, Lead, PAD};
 use crate::{FigApp, RightTab};
 
-mod effects;
+pub(crate) mod effects;
 mod inspect;
 mod menu;
-mod paints;
+pub(crate) mod paints;
 mod stroke;
 
 pub(crate) use effects::effect_open;
@@ -120,6 +120,11 @@ impl FigApp {
 /// menu, then route the scroll area to comments, frame presets, design, prototype or inspect.
 pub fn right_panel(app: &mut FigApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
+    // Motion mode replaces the right panel with the animation inspector.
+    if app.ui.motion_open {
+        crate::motion::inspector::panel(app, ui, ui.max_rect(), &t);
+        return;
+    }
     // The panel's edge, drawn here: the frame has no stroke (a stroke counts as margin and would
     // take 1 pt off each side of the panel (240 pt by default)).
     let edge = ui.max_rect();
@@ -335,9 +340,9 @@ fn design(app: &mut FigApp, ui: &mut Ui) {
         crate::typography::typography(app, ui, &shown, &sel);
         widgets::separator(ui);
     }
-    paints(app, ui, &shown, &sel, true);
+    paints(app, ui, &shown, &sel, true, None);
     widgets::separator(ui);
-    paints(app, ui, &shown, &sel, false);
+    paints(app, ui, &shown, &sel, false, None);
     widgets::separator(ui);
     effects(app, ui, &shown, &sel);
     widgets::separator(ui);
@@ -368,7 +373,9 @@ fn page_section(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
         let (sw, opacity) =
             widgets::paint_field(ui, Id::unique("pagebg_swatch"), Id::unique("pagebg_a"), &p, ui.available_width(), |child, text_r| {
                 if let Some(name) = &bound {
-                    crate::variable_ui::paint_chip(app, child, &[page], "background", name, text_r, Id::unique("pagebg_bound"));
+                    if crate::variable_ui::paint_chip(app, child, &[page], "background", name, text_r, Id::unique("pagebg_bound")) {
+                        crate::variable_ui::open(child, &[page], "background", VariableType::Color, text_r.left_bottom());
+                    }
                     return;
                 }
                 hex_area = Some(text_r);
