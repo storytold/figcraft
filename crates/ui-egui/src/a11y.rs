@@ -892,6 +892,18 @@ pub fn named_button(resp: &Response, label: &str) {
     node(resp, label, |n| n.set_role(Role::Button));
 }
 
+/// A column header that sorts its table when clicked, `sorted` = Some(descending) while the
+/// table is sorted by it.
+pub fn column_header(resp: &Response, label: &str, sorted: Option<bool>) {
+    node(resp, label, |n| {
+        n.set_role(Role::ColumnHeader);
+        n.add_action(accesskit::Action::Click);
+        if let Some(descending) = sorted {
+            n.set_sort_direction(if descending { accesskit::SortDirection::Descending } else { accesskit::SortDirection::Ascending });
+        }
+    });
+}
+
 /// A link, named by its text.
 pub fn link(resp: &Response, label: &str) {
     node(resp, label, |n| n.set_role(Role::Link));
