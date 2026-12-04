@@ -832,3 +832,27 @@ fn wasm_out_destination_symlink_and_folder_confinement() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn a_built_module_that_fails_the_check_leaves_the_working_one() {
+    let base = std::env::temp_dir().join(format!("figcraft-plugin-install-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("plugin");
+    std::fs::create_dir_all(&root).unwrap();
+    let out = root.join("plugin.wasm");
+    let working =
+        wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "figcraft_run") (param i32) (result i32) (i32.const 0)))"#).unwrap();
+    std::fs::write(&out, &working).unwrap();
+    let built = base.join("built.wasm");
+
+    std::fs::write(&built, b"\0asm\x01\0\0\0garbage").unwrap();
+    assert!(crate::plugins::install_built_module(&built, &out, &root).is_err());
+    assert_eq!(std::fs::read(&out).unwrap(), working, "the last working module is kept");
+
+    let rebuilt =
+        wat::parse_str(r#"(module (memory (export "memory") 2) (func (export "figcraft_run") (param i32) (result i32) (i32.const 1)))"#).unwrap();
+    std::fs::write(&built, &rebuilt).unwrap();
+    crate::plugins::install_built_module(&built, &out, &root).unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), rebuilt);
+    let _ = std::fs::remove_dir_all(&base);
+}

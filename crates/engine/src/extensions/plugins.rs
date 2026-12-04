@@ -1274,19 +1274,29 @@ pub fn build_plugin_project(manifest_or_dir: &std::path::Path) -> std::result::R
     }
     let built_wasm = built_wasm(&String::from_utf8_lossy(&output.stdout), &root.join("Cargo.toml"))?;
     if built_wasm != wasm_out {
-        let resolved_dest = resolve_destination_in_folder(&wasm_out, root)?;
-        if let Some(parent) = wasm_out.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-        }
-        if let Some(parent) = resolved_dest.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-        }
-        std::fs::copy(&built_wasm, &wasm_out).map_err(|e| format!("couldn't copy {} to {}: {e}", built_wasm.display(), wasm_out.display()))?;
+        install_built_module(&built_wasm, &wasm_out, root)?;
     }
     if !wasm_out.is_file() {
         return Err(format!("expected built module at {} does not exist", wasm_out.display()));
     }
     Ok((manifest_path, wasm_out))
+}
+
+/// Check the module cargo built at `built` and only then put it at `wasm_out` (inside plugin folder
+/// `root`) in one atomic replace, so a module that fails the check leaves the last working one.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+pub(crate) fn install_built_module(built: &std::path::Path, wasm_out: &std::path::Path, root: &std::path::Path) -> std::result::Result<(), String> {
+    let wasm = read_file(built, Limits::default().module_bytes).map_err(|e| e.to_string())?;
+    figcraft_plugin::check_module(&wasm, &Limits::default()).map_err(|e| format!("{}: {e}", built.display()))?;
+    let resolved_dest = resolve_destination_in_folder(wasm_out, root)?;
+    if let Some(parent) = wasm_out.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    if let Some(parent) = resolved_dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    figcraft_format::write_file_atomic(&resolved_dest, &wasm).map_err(|e| format!("couldn't write {}: {e}", wasm_out.display()))
 }
 
 /// Return recent plugin execution history (`plugin.logs`), optionally filtered by `id` or cleared.
