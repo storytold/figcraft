@@ -276,7 +276,8 @@ impl Session {
     /// with a message. The interface puts them in their windows.
     pub fn restore_arrivals(&mut self) -> Vec<Arrival> {
         let mut out = Vec::new();
-        for p in std::mem::take(&mut self.restore.pending) {
+        let mut queue = std::collections::VecDeque::from(std::mem::take(&mut self.restore.pending));
+        while let Some(p) = queue.pop_front() {
             let live = self.live.get(p.session).map(|l| (l.doc_uid, l.status.clone()));
             match live {
                 Some((Some(uid), _)) if self.docs.iter().any(|d| d.uid == uid) => {
@@ -284,8 +285,9 @@ impl Session {
                     if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) {
                         show(ds, &p.tab);
                     }
-                    // The tabs that follow it there come after it.
-                    for later in self.restore.pending.iter_mut().filter(|l| l.window == p.window && l.after == p.after) {
+                    // The tabs that follow it there (later in the queue, which keeps the saved
+                    // order; the ones still joining before it stay where they were) come after it.
+                    for later in queue.iter_mut().filter(|l| l.window == p.window && l.after == p.after) {
                         later.after = Some(uid);
                     }
                     out.push(Arrival { uid, window: p.window, front: p.front });

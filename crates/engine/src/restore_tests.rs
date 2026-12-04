@@ -365,3 +365,33 @@ fn online_files_are_joined_again_and_take_their_place_when_they_arrive() {
     assert_eq!(s.docs.len(), 3);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn neighbouring_online_tabs_keep_their_order_whichever_arrives_first() {
+    let (dir, paths) = files("online-order", &["A", "B"]);
+    let online = |file: &str| SavedTab { server: Some(SERVER.into()), file: Some(file.into()), ..SavedTab::default() };
+    let saved = SavedSession { windows: vec![window(vec![tab(&paths[0]), online("f1"), online("f2"), online("f3"), tab(&paths[1])], 0)] };
+    let mut s = run_with(saved);
+    s.prefs.online_files = serde_json::from_value::<Prefs>(json!({"online_files": [record("f1"), record("f2"), record("f3")]})).unwrap().online_files;
+    let script = Arc::new(Mutex::new(Script::default()));
+    s.live.install(Box::new(Link(script.clone())));
+    s.execute("session.restore", &json!({})).unwrap();
+    let joined = script.lock().unwrap().joined.clone();
+    let order = |s: &Session| -> Vec<String> {
+        s.docs
+            .iter()
+            .map(|d| d.path.as_ref().map_or_else(|| s.saved_tab(d).and_then(|t| t.file).unwrap_or_default(), |_| d.doc.name.clone()))
+            .collect()
+    };
+    // The last arrives first, then the other two in one poll.
+    arrive(&script, joined[2].0, "f3");
+    s.live_poll();
+    assert_eq!(s.restore_arrivals().len(), 1);
+    assert_eq!(order(&s), ["A", "f3", "B"]);
+    arrive(&script, joined[0].0, "f1");
+    arrive(&script, joined[1].0, "f2");
+    s.live_poll();
+    assert_eq!(s.restore_arrivals().len(), 2);
+    assert_eq!(order(&s), ["A", "f1", "f2", "f3", "B"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
