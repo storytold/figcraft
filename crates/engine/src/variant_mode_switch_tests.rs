@@ -226,6 +226,23 @@ fn a_placed_nested_size_stays_after_the_main_passes_through_it() {
     assert!(n.width > 100.0, "the placed width stays, got {}", n.width);
 }
 
+/// A size the component placed is a size override like a user's resize: one override holds both
+/// axes, so the two answer later main edits (width, then height) with the same size.
+#[test]
+fn a_placed_nested_size_answers_main_edits_as_a_users_size_does() {
+    let edited = |placed: bool| {
+        let (mut s, main, nested) = bar_with_wide_glass();
+        if placed {
+            s.doc_mut().unwrap().node_mut(nested).unwrap().overrides.clear();
+        }
+        ex(&mut s, "node.set", json!({"id": main, "props": {"width": 60}}));
+        ex(&mut s, "node.set", json!({"id": main, "props": {"height": 70}}));
+        let n = s.doc().unwrap().node(nested).unwrap();
+        (n.width, n.height)
+    };
+    assert_eq!(edited(true), edited(false));
+}
+
 /// A placed instance under a hugging main, with no size or resizing override yet, keeps the size
 /// it was given and the Fixed sizing that holds it. The rebuild would otherwise take the main's Hug.
 #[test]
