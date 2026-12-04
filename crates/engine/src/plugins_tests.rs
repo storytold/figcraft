@@ -767,6 +767,23 @@ crate-type = ["cdylib"]
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A package that was a library and is now a binary: the library's old artifact, named after the
+/// package, is still in the target folder, and the build takes the binary its targets name.
+#[test]
+fn a_stale_library_artifact_is_not_taken_for_the_built_binary() {
+    let dir = std::env::temp_dir().join(format!("figcraft-plugin-stale-artifact-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("my-tool.wasm"), b"new binary").unwrap();
+    // Written last, so a choice by file time alone would take it.
+    std::fs::write(dir.join("my_tool.wasm"), b"old library").unwrap();
+    let targets = vec![json!({"name": "my-tool", "kind": ["bin"]})];
+    let names = crate::plugins::target_wasm_names(&targets);
+    assert_eq!(crate::plugins::newest_artifact(&dir, &names), Some(dir.join("my-tool.wasm")));
+    assert_eq!(crate::plugins::newest_artifact(&dir, &[]), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn make_symlink_file(target: &std::path::Path, link: &std::path::Path) -> bool {
     #[cfg(unix)]
     {
