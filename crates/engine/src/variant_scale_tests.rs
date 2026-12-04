@@ -118,3 +118,71 @@ fn a_resized_instance_whose_layers_kept_their_size_shows_the_other_variant_unsca
     ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"name": "cards"}}));
     assert!(close(shape(&s, i).1, (16.0, 16.0, 4.0, 4.0)), "{:?}", shape(&s, i).1);
 }
+
+/// The scaled instance's layers after its main's bar is resized to 16 wide and a second bar is
+/// added at 2, 10, in the library (with or without its scale factor kept) or in its own file.
+fn after_main_edit(library: bool, factor_kept: bool) -> Vec<Layer> {
+    let (mut kit, local, kit_variants) = scaled_icon();
+    let dir = std::env::temp_dir().join(format!("figcraft-variant-scale-update-{}-{library}-{factor_kept}", std::process::id()));
+    let (mut s, i) = if library {
+        ex(&mut kit, "library.publish", json!({}));
+        std::fs::create_dir_all(&dir).unwrap();
+        ex(&mut kit, "file.saveAs", json!({"path": dir.join("icons.figcraft")}));
+        let mut s = Session::new();
+        let lib = ex(&mut s, "library.add", json!({"path": dir.join("icons.figcraft")}))["id"].clone();
+        let i = id_of(&ex(&mut s, "library.place", json!({"library": lib, "component": kit_variants[0], "x": 0, "y": 0}))["id"]).unwrap();
+        ex(&mut s, "transform.scale", json!({"ids": [i], "factor": 0.75}));
+        (s, i)
+    } else {
+        let mut empty = Session::new();
+        std::mem::swap(&mut kit, &mut empty);
+        (empty, local)
+    };
+    if !factor_kept {
+        s.doc_mut().unwrap().node_mut(i).unwrap().scale_factor = 1.0;
+    }
+    let edit = |t: &mut Session| {
+        let bar = t.doc().unwrap().node(kit_variants[0]).unwrap().children[0];
+        ex(t, "node.set", json!({"ids": [bar], "props": {"width": 16}}));
+        ex(t, "shape.rectangle", json!({"parent": kit_variants[0], "x": 2, "y": 10, "width": 20, "height": 2}));
+    };
+    if library {
+        edit(&mut kit);
+        ex(&mut kit, "library.publish", json!({}));
+        ex(&mut kit, "file.save", json!({}));
+        ex(&mut s, "library.acceptUpdates", json!({}));
+        let _ = std::fs::remove_dir_all(&dir);
+    } else {
+        edit(&mut s);
+    }
+    let d = s.doc().unwrap();
+    let n = d.node(i).unwrap();
+    assert_eq!((n.width, n.height), (18.0, 18.0));
+    assert!((n.scale_factor - if factor_kept { 0.75 } else { 1.0 }).abs() < 1e-12, "the factor stays: {}", n.scale_factor);
+    n.children
+        .iter()
+        .filter_map(|c| d.node(*c))
+        .map(|c| {
+            let t = c.transform.as_coeffs();
+            (c.width, c.height, t[4], t[5])
+        })
+        .collect()
+}
+
+#[test]
+fn a_scaled_instance_follows_its_main_at_its_scale() {
+    for (library, factor_kept) in [(true, true), (true, false), (false, true), (false, false)] {
+        let layers = after_main_edit(library, factor_kept);
+        assert_eq!(layers.len(), 2, "library {library}, factor kept {factor_kept}");
+        assert!(
+            close(layers[0], (12.0, 1.5, 1.5, 3.0)),
+            "the resized bar at the instance's scale (library {library}, factor kept {factor_kept}): {:?}",
+            layers[0]
+        );
+        assert!(
+            close(layers[1], (15.0, 1.5, 1.5, 7.5)),
+            "the new bar at the instance's scale (library {library}, factor kept {factor_kept}): {:?}",
+            layers[1]
+        );
+    }
+}
