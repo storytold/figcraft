@@ -174,6 +174,75 @@ fn an_unresized_nested_instance_follows_its_main_while_a_stretched_one_keeps_its
     assert!(stretched_n.width > 150.0, "the stretched copy keeps the component's size, got {}", stretched_n.width);
 }
 
+/// A 48×48 Glass main and a Bar component holding an instance of it sized 120×48; returns the
+/// session, the Glass main and that nested instance.
+fn bar_with_wide_glass() -> (Session, u64, NodeId) {
+    let mut s = Session::new();
+    ex(&mut s, "file.new", json!({}));
+    let glass = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 48, "height": 48, "name": "Glass"})));
+    ex(&mut s, "component.create", json!({"ids": [glass]}));
+    let main = {
+        let doc = s.doc().unwrap();
+        let n = doc.node(NodeId(glass)).unwrap();
+        if matches!(n.kind, NodeKind::Component { .. }) { glass } else { n.children[0].0 }
+    };
+    let bar = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 80, "width": 220, "height": 60, "name": "Bar"})));
+    ex(&mut s, "instance.create", json!({"component": main, "x": 0, "y": 0, "parent": bar}));
+    ex(&mut s, "component.create", json!({"ids": [bar]}));
+    let nested = {
+        let doc = s.doc().unwrap();
+        doc.nodes().find(|n| matches!(n.kind, NodeKind::Instance { component, .. } if component == NodeId(main))).unwrap().id
+    };
+    ex(&mut s, "node.set", json!({"id": nested.0, "props": {"width": 120, "height": 48}}));
+    (s, main, nested)
+}
+
+/// The Glass main grows to the nested instance's 120 and then shrinks to 80.
+fn pass_main_through_120(s: &mut Session, main: u64) {
+    for width in [120, 80] {
+        ex(s, "node.set", json!({"id": main, "props": {"width": width}}));
+    }
+}
+
+/// A nested instance the user sized keeps that size while its main grows to it and then past it:
+/// meeting the main's size once does not hand the size back to the main.
+#[test]
+fn a_users_nested_size_stays_after_the_main_reaches_it_and_moves_on() {
+    let (mut s, main, nested) = bar_with_wide_glass();
+    pass_main_through_120(&mut s, main);
+    let n = s.doc().unwrap().node(nested).unwrap();
+    assert!(n.width > 100.0, "the user's width stays, got {}", n.width);
+    assert!(n.overrides.contains("size"), "the size is still the user's override");
+}
+
+/// The same with a size the component placed and no override recorded (as a file can carry it):
+/// the first edit sees the width differ from the main's old one, so the second keeps it too.
+#[test]
+fn a_placed_nested_size_stays_after_the_main_passes_through_it() {
+    let (mut s, main, nested) = bar_with_wide_glass();
+    s.doc_mut().unwrap().node_mut(nested).unwrap().overrides.clear();
+    pass_main_through_120(&mut s, main);
+    let n = s.doc().unwrap().node(nested).unwrap();
+    assert!(n.width > 100.0, "the placed width stays, got {}", n.width);
+}
+
+/// A size the component placed is a size override like a user's resize: one override holds both
+/// axes, so the two answer later main edits (width, then height) with the same size.
+#[test]
+fn a_placed_nested_size_answers_main_edits_as_a_users_size_does() {
+    let edited = |placed: bool| {
+        let (mut s, main, nested) = bar_with_wide_glass();
+        if placed {
+            s.doc_mut().unwrap().node_mut(nested).unwrap().overrides.clear();
+        }
+        ex(&mut s, "node.set", json!({"id": main, "props": {"width": 60}}));
+        ex(&mut s, "node.set", json!({"id": main, "props": {"height": 70}}));
+        let n = s.doc().unwrap().node(nested).unwrap();
+        (n.width, n.height)
+    };
+    assert_eq!(edited(true), edited(false));
+}
+
 /// A placed instance under a hugging main, with no size or resizing override yet, keeps the size
 /// it was given and the Fixed sizing that holds it. The rebuild would otherwise take the main's Hug.
 #[test]
@@ -299,6 +368,18 @@ fn a_nested_variant_stretched_on_one_axis_follows_the_new_variant_on_the_other()
     let n = s.doc().unwrap().node(pane).unwrap();
     assert!(n.height > 50.0, "the stretched height stays, got {}", n.height);
     assert!(n.width > 60.0, "the width follows the wider Dark variant, got {}", n.width);
+}
+
+/// After the switch kept that height, widening the Dark main still widens the pane: the size kept
+/// for one axis does not hold the other at the variant's old width.
+#[test]
+fn a_kept_height_does_not_stop_the_width_following_a_later_main_edit() {
+    let (mut s, pane) = switched_pane(72.0, (48.0, 62.0));
+    let dark = s.doc().unwrap().nodes().find(|n| n.name == "Mode=Dark" && matches!(n.kind, NodeKind::Component { .. })).unwrap().id;
+    ex(&mut s, "node.set", json!({"id": dark.0, "props": {"width": 96}}));
+    let n = s.doc().unwrap().node(pane).unwrap();
+    assert!(n.width > 80.0, "the width follows the edited Dark main, got {}", n.width);
+    assert!(n.height > 50.0, "the stretched height stays, got {}", n.height);
 }
 
 /// An opened file settles the same way: its layers inherit the main's overrides (as a `.fig`
