@@ -1080,9 +1080,19 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
 - `pref.autoSave {on?}`: files that have a path save themselves a few seconds after they change
   (off by default; the desktop app's timer does it, so scripts still call `file.save`).
 - `pref.startOnHome {on?}`: the desktop app starts on the Home screen instead of reopening the
-  files open when it last quit (off by default; with nothing to reopen it starts on the Home screen
-  too; files named on the command line still open, and with nothing open `--control` starts in a new
-  file, so control callers have a document).
+  windows and tabs open when it last quit (off by default; with nothing to reopen it starts on the
+  Home screen too; files named on the command line still open, and with nothing open `--control`
+  starts in a new file, so control callers have a document). The Home screen then offers Restore
+  last session.
+- `session.restore {session?}`: opens the windows and tabs the desktop app was left with again. Without
+  `session` it restores the last run's session when this run started without it (else the one kept
+  with the preferences); with one, `{windows: [{tabs: [{path, branch?} | {server, file}, page?,
+  view?: [cx, cy, zoom]], front?, rect?, maximized?, fullscreen?}]}`, those tabs open in that order
+  with their page and view. Returns `{windows, opened, joining (your online files on their way from
+  their servers), missing (names of files that are gone)}`; a file open already is used as it is.
+  Headless there are no windows and no preferences file, so pass `session`: every window's tabs open
+  in the one session, and the first window's front tab is the active document. Attached,
+  `inspect_ui` reports the kept session as `session.saved`.
 - `pref.language {language: system|en|bs|cs|ru|es|es-419|fr|de|pt-BR|ja|ka|ko|sv|vi|zh-Hans|zh-Hant|…}`: the app's interface language, applied live ("system":
   the OS or browser language; a language without a catalog shows English). Command ids, labels and
   every result stay English.
@@ -1713,9 +1723,15 @@ and read state are its own, it can edit and delete only its own messages, and it
 `"agent": true` in `comment.list` (the app shows an **Agent** label by the name); the user's name in
 Preferences is unchanged. It is set once per connection, so no command needs `author`; an `author`
 param still wins. In the app, comments act as the name from Preferences (`pref.userName {name}`,
-default "You"); only a message's author can edit or delete it. `@Name` in a message mentions
-someone (`comment.people` lists the names used in the file: everyone who wrote or reacted, and
-every name a message @mentions, once each in any case; and, as `you`, who is acting).
+default "You"); only a message's author can edit or delete it. A first desktop start takes the
+operating system account's name into that preference instead of "You"; the CLI, this server and a
+`--control` run never ask the account (a `--control` run keeps a name already saved in Preferences),
+so what an agent signs is the same on every machine. Threads signed or `@You`-mentioned from before a profile took a real
+name stay in that person's Mine filter (and `@You` reports `you`); a file can't say which "You"
+wrote a message, so editing, deleting, reacting and read marks still go by the name a message was
+signed with. `@Name` in a
+message mentions someone (`comment.people` lists the names used in the file: everyone who wrote or
+reacted, and every name a message @mentions, once each in any case; and, as `you`, who is acting).
 
 Read state is kept per name: a new message is unread for everyone but its author;
 `comment.markRead {id? | link?, read?}` marks one thread (or, without `id`, all of them) read or

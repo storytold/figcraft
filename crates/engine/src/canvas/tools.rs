@@ -311,6 +311,13 @@ pub enum Cursor {
     /// What the gesture is doing will be undone when it ends (an edit only a main component can
     /// make).
     NotAllowed,
+    /// Over a Bezier handle in vector edit mode: a drag moves it with the handle across its point
+    /// as the point's mirroring keeps them (a filled arrow), or with `one` (Alt, or a point
+    /// without mirroring) this handle alone (an outlined arrow). A drag of several selected handles
+    /// is never `one`.
+    Handle {
+        one: bool,
+    },
 }
 
 /// What a click with the pen would do.
@@ -325,6 +332,8 @@ pub enum PenCursor {
     Add,
     /// Bends the segment or the point's handles (the Bend tool; Cmd/Ctrl in vector edit mode).
     Bend,
+    /// On a point with Alt: deletes it, its neighbours joined.
+    Delete,
 }
 
 impl ToolId {

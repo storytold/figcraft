@@ -107,6 +107,9 @@ pub trait Services {
     /// Keep the preferences now (the installed plugins or their settings changed), as the app
     /// does when it quits.
     fn save_prefs(&mut self, _prefs: &figcraft_engine::Prefs) {}
+    /// A restore of the last session begins (`on`) or has settled: the app keeps a mark meanwhile,
+    /// so a crash on the way starts the next run without restoring.
+    fn restoring(&mut self, _on: bool) {}
     /// The OS or browser language as a tag ("es-ES"), for the "system" language preference.
     fn system_language(&self) -> Option<String> {
         None

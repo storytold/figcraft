@@ -209,6 +209,8 @@ name = "English"
 "Remove pen" = "Remove pen"
 "Remove queued request: {text}" = "Remove queued request: {text}"
 "Remove {name}" = "Remove {name}"
+"Reopen its windows and tabs" = "Reopen its windows and tabs"
+"Restore last session" = "Restore last session"
 "Rewrite the copy to be clearer and shorter" = "Rewrite the copy to be clearer and shorter"
 "Run everything without asking" = "Run everything without asking"
 "Running {tool}" = "Running {tool}"
@@ -618,6 +620,7 @@ name = "English"
 "{name}\nClick to place it in the middle of the view." = "{name}\nClick to place it in the middle of the view."
 "{name} ({licence})" = "{name} ({licence})"
 "{name} is not an image this app reads: {error}" = "{name} is not an image this app reads: {error}"
+"{n} files couldn't be reopened" = { one = "{n} file couldn't be reopened", other = "{n} files couldn't be reopened" }
 "{n} layers as PNGs in an app project's folders" = { one = "{n} layer as PNGs in an app project's folders", other = "{n} layers as PNGs in an app project's folders" }
 "{n} layers were left out: too many files for one export" = { one = "{n} layer was left out: too many files for one export", other = "{n} layers were left out: too many files for one export" }
 "{n} s" = "{n} s"
