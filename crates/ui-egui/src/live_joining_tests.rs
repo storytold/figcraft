@@ -224,13 +224,15 @@ fn forgetting_by_command_removes_the_preview_too() {
     h.app.services = Box::new(PreviewDir(dir.clone()));
     let file = figcraft_engine::joined::JoinedFile { address: "a:1".into(), file: "f".into(), link: LINK.into(), ..Default::default() };
     let preview = dir.join(format!("{}.png", file.preview_key()));
+    let unfinished = dir.join(format!("{}.json.tmp", file.preview_key()));
     std::fs::write(&preview, b"x").unwrap();
+    std::fs::write(&unfinished, b"x").unwrap();
     h.app.session.prefs.joined_files.push(file);
     // As an agent or the control channel would: not from the Home card, and Home isn't showing.
     h.app.ui.home = false;
     h.app.run("collab.forgetJoined", json!({"file": "f"})).expect("forgotten");
     h.frames(1);
-    assert!(!preview.exists(), "a forgotten session's pixels don't stay on disk");
+    assert!(!preview.exists() && !unfinished.exists(), "a forgotten session's pixels don't stay on disk, nor an unfinished write's");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

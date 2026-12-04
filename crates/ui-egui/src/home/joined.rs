@@ -327,9 +327,11 @@ pub(crate) fn drop_forgotten(app: &mut FigApp) {
         if let Some(dir) = &dir {
             let mut forgotten = state.forgotten.lock().unwrap_or_else(PoisonError::into_inner);
             forgotten.insert(key.clone());
-            let removed = std::fs::remove_file(preview_file(dir, &key));
+            // The preview, and what an unfinished write of it left (`write_private`'s temp file).
+            let paths = [preview_file(dir, &key), dir.join(format!("{key}.json.tmp"))];
+            let failed = paths.iter().any(|p| std::fs::remove_file(p).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound));
             // One that couldn't be removed is tried again next frame: its pixels mustn't stay.
-            if removed.is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
+            if failed {
                 app.session.live.forgotten_previews.push(key.clone());
             }
         }
