@@ -357,6 +357,25 @@ fn a_timer_calls_back_once_due_and_a_run_of_ticks_is_one_undo_step() {
 }
 
 #[test]
+fn a_timer_fires_in_a_document_behind_another_tab_and_leaves_the_front_tab_in_front() {
+    let mut s = session();
+    let (w, _) = insert(&mut s);
+    ex(&mut s, "widget.click", json!({"id": w, "target": "start"}));
+    let undo = undo_len(&s);
+    ex(&mut s, "file.new", json!({}));
+    let front = s.docs[s.active].uid;
+    assert_ne!(s.active, 0);
+    assert!(next_timer(&s).is_some(), "the tab behind still wakes the app");
+    std::thread::sleep(std::time::Duration::from_millis(130));
+    assert!(run_timers(&mut s).is_empty());
+    assert_eq!(s.docs[s.active].uid, front, "the front tab stays in front");
+    assert!(s.docs[s.active].widget_timers.is_empty());
+    s.active = 0;
+    assert_eq!((state(&mut s, w), undo_len(&s)), (json!({"n": 3}), undo + 1), "the tick ran in its own document");
+    assert_eq!(s.undo_labels(1), vec!["Tally timer".to_string()]);
+}
+
+#[test]
 fn a_timer_that_waits_for_a_drag_keeps_the_hover_look() {
     let mut s = session();
     let (w, _) = insert(&mut s);

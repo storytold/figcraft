@@ -97,8 +97,8 @@ A widget written for API 4 can do more:
   moves, and the look is never part of the document (it isn't saved, synced or undone).
 - **Timers.** A callback can ask for the widget to be called back after 100 ms to an hour. A
   widget has one timer at most; asking again replaces it. Timers are kept with the open file, not
-  in it: they run while the file is open and in front (one that came due meanwhile fires when you
-  come back to it), wait while you drag or type and while a prototype is presented, and are gone
+  in it: they run while the file is open, in front or behind another tab (the tab stays where it
+  is), wait while you drag or type and while a prototype is presented, and are gone
   once the file is closed or the widget is deleted. A run of timer callbacks is one undo step,
   and undoing it, or the step that started the timer, stops the timer. The window only wakes
   when the next timer is due.

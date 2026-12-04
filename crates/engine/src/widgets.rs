@@ -287,21 +287,38 @@ fn arm(s: &mut Session, w: NodeId, ms: u32) -> Result<()> {
     Ok(())
 }
 
-/// How long until the active document's next widget timer is due, in seconds (`None`: none is
-/// pending). The app sleeps until then; nothing else wakes it for timers.
+/// How long until the next widget timer of any open document is due, in seconds (`None`: none
+/// is pending). The app sleeps until then; nothing else wakes it for timers.
 pub fn next_timer(s: &Session) -> Option<f64> {
-    let ds = s.ds().ok()?;
     let now = Instant::now();
-    ds.widget_timers.iter().map(|t| t.due.saturating_duration_since(now).as_secs_f64()).reduce(f64::min)
+    s.docs.iter().flat_map(|d| &d.widget_timers).map(|t| t.due.saturating_duration_since(now).as_secs_f64()).reduce(f64::min)
 }
 
-/// Fire the active document's widget timers that are due: each calls its widget's plugin back
-/// (`widget.fireTimer`). Timers whose widget is gone, was drawn again by someone else or undone
-/// past are dropped; while the document is busy (a drag, text being typed, a version shown) they
-/// wait; a document
-/// you can't edit runs none. Returns what went wrong, to show.
+/// Fire the widget timers that are due in every open document, in front or not: each calls its
+/// widget's plugin back (`widget.fireTimer`) in its own document, whose tab stays where it is.
+/// Timers whose widget is gone, was drawn again by someone else or undone past are dropped; while
+/// their document is busy (a drag, text being typed, a version shown) they wait; a document you
+/// can't edit runs none. Returns what went wrong, to show.
 pub fn run_timers(s: &mut Session) -> Vec<String> {
     let now = Instant::now();
+    let due: Vec<u64> = s.docs.iter().filter(|d| d.widget_timers.iter().any(|t| t.due <= now)).map(|d| d.uid).collect();
+    if due.is_empty() {
+        return Vec::new();
+    }
+    let front = s.docs.get(s.active).map(|d| d.uid);
+    let mut errors = Vec::new();
+    for uid in due {
+        if let Some(i) = s.docs.iter().position(|d| d.uid == uid) {
+            s.active = i;
+            errors.extend(run_active_timers(s, now));
+        }
+    }
+    s.active = front.and_then(|f| s.docs.iter().position(|d| d.uid == f)).unwrap_or(s.active).min(s.docs.len().saturating_sub(1));
+    errors
+}
+
+/// [`run_timers`] for the active document.
+fn run_active_timers(s: &mut Session, now: Instant) -> Vec<String> {
     let Ok(ds) = s.ds() else { return Vec::new() };
     if !ds.widget_timers.iter().any(|t| t.due <= now) {
         return Vec::new();
