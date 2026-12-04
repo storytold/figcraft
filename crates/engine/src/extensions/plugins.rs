@@ -1345,23 +1345,13 @@ pub fn build_plugin_project(manifest_or_dir: &std::path::Path) -> std::result::R
     }
     let target_base = cargo_target_dir(&cargo, root);
     let rel = target_base.join("wasm32-unknown-unknown").join("release");
-    let expected = crate_wasm_name(root).map(|n| rel.join(n)).filter(|p| p.is_file());
-    let built_wasm = match expected {
-        Some(p) => p,
-        None => {
-            let target_names = cargo_package_target_wasm_names(&cargo, root);
-            let mut candidates: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
-            for name in target_names {
-                let p = rel.join(name);
-                if p.is_file() {
-                    let mtime = p.metadata().and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                    candidates.push((mtime, p));
-                }
-            }
-            candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            candidates.pop().map(|(_, p)| p).ok_or_else(|| format!("no `.wasm` artifact found for package in {}", rel.display()))?
-        }
-    };
+    // The package's current targets name the artifact: a file named after the package can be a
+    // stale one left by an earlier target kind (a library that's now a binary).
+    let mut names = cargo_package_target_wasm_names(&cargo, root);
+    if names.is_empty() {
+        names.extend(crate_wasm_name(root));
+    }
+    let built_wasm = newest_artifact(&rel, &names).ok_or_else(|| format!("no `.wasm` artifact found for package in {}", rel.display()))?;
     if built_wasm != wasm_out {
         let resolved_dest = resolve_destination_in_folder(&wasm_out, root)?;
         if let Some(parent) = wasm_out.parent() {
@@ -1376,6 +1366,17 @@ pub fn build_plugin_project(manifest_or_dir: &std::path::Path) -> std::result::R
         return Err(format!("expected built module at {} does not exist", wasm_out.display()));
     }
     Ok((manifest_path, wasm_out))
+}
+
+/// The most recently written of the files `names` in `dir` (the one the build just wrote when a
+/// package's targets name more than one).
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+pub(crate) fn newest_artifact(dir: &std::path::Path, names: &[String]) -> Option<std::path::PathBuf> {
+    names.iter().map(|n| dir.join(n)).filter(|p| p.is_file()).max_by(|a, b| {
+        let mtime = |p: &std::path::Path| p.metadata().and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        mtime(a).cmp(&mtime(b)).then_with(|| a.cmp(b))
+    })
 }
 
 /// Return recent plugin execution history (`plugin.logs`), optionally filtered by `id` or cleared.
