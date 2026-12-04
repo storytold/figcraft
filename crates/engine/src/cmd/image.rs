@@ -425,7 +425,8 @@ pub(crate) fn forget_own_writes(ds: &mut crate::doc_state::DocState) {
     for edit in &mut ds.image_edits {
         let wrote = ds.image_writes.get(&edit.path);
         if wrote.is_some() && wrote != edit.stamp.as_ref() && crate::file_access::stamp(&edit.path).ok().as_ref() == wrote {
-            edit.stamp = wrote.cloned();
+            // Nothing waits in the file now either: the batch wrote over it.
+            (edit.stamp, edit.held) = (wrote.cloned(), false);
         }
     }
 }
