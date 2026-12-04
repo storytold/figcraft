@@ -41,9 +41,11 @@ pub struct Listing {
     pub entries: Vec<PluginEntry>,
 }
 
-/// A server address without its query (the key), as it's shown and remembered.
+/// A server address without its query (the key), as it's shown and remembered. A local folder
+/// path is kept whole: `?` is a valid character in its name.
 pub fn address(server: &str) -> String {
-    server.trim().split('?').next().unwrap_or_default().to_string()
+    let s = server.trim();
+    if is_remote_server(s) { s.split('?').next().unwrap_or_default() } else { s }.to_string()
 }
 
 /// The installed version of plugin `id`, if it is installed.
@@ -220,9 +222,10 @@ fn entry_from_bundle(bundle: &Bundle) -> Option<(PluginEntry, Vec<u8>)> {
 /// Host import call specification `(import_name, returns_i32, payload_bytes)` for template stub modules.
 pub(crate) type FallbackCall = (&'static str, bool, &'static [u8]);
 
-/// Load plugin directory entries and bundles from a local filesystem folder at `path`.
+/// The plugin directory entries and bundles of a local filesystem folder at `path`, read one at a
+/// time as the iterator is driven, so a listing or a fetch never holds every bundle at once.
 #[cfg(not(target_arch = "wasm32"))]
-fn local_bundles(cmd: &str, path: &str) -> Result<Vec<(PluginEntry, Vec<u8>)>> {
+fn local_bundles(cmd: &str, path: &str) -> Result<impl Iterator<Item = (PluginEntry, Vec<u8>)>> {
     let root = std::path::PathBuf::from(crate::library::absolute_path(path.trim()));
     let mut dirs = Vec::new();
     if crate::file_access::exists(root.join(MANIFEST_FILE)) || root.file_name().is_some_and(|n| n == MANIFEST_FILE) {
@@ -237,20 +240,13 @@ fn local_bundles(cmd: &str, path: &str) -> Result<Vec<(PluginEntry, Vec<u8>)>> {
     } else {
         return Err(bad(cmd, format!("no plugin directory or manifest found at `{path}`")));
     }
-    let mut out = Vec::new();
-    for d in dirs {
-        if let Ok(bundle) = bundle_from_disk(cmd, &d.to_string_lossy())
-            && let Some(pair) = entry_from_bundle(&bundle)
-        {
-            out.push(pair);
-        }
-    }
-    Ok(out)
+    let cmd = cmd.to_string();
+    Ok(dirs.into_iter().filter_map(move |d| bundle_from_disk(&cmd, &d.to_string_lossy()).ok().and_then(|b| entry_from_bundle(&b))))
 }
 
 /// Stub for local folder plugin directories on `wasm32` where local filesystem access is unavailable.
 #[cfg(target_arch = "wasm32")]
-fn local_bundles(cmd: &str, _path: &str) -> Result<Vec<(PluginEntry, Vec<u8>)>> {
+fn local_bundles(cmd: &str, _path: &str) -> Result<std::iter::Empty<(PluginEntry, Vec<u8>)>> {
     Err(bad(cmd, "local folder plugin directories require the desktop app or CLI"))
 }
 
@@ -264,19 +260,17 @@ fn is_remote_server(server: &str) -> bool {
 fn request(s: &mut Session, cmd: &str, server: &str, req: PluginReq) -> Result<PluginReply> {
     let trimmed = server.trim();
     if !is_remote_server(trimmed) {
-        let bundles = local_bundles(cmd, trimmed)?;
         return match req {
             PluginReq::List { query } => {
                 let q = query.trim().to_lowercase();
-                let entries = bundles
-                    .into_iter()
+                let entries = local_bundles(cmd, trimmed)?
                     .map(|(e, _)| e)
                     .filter(|e| q.is_empty() || [&e.id, &e.name, &e.description, &e.author].iter().any(|f| f.to_lowercase().contains(&q)))
                     .collect();
                 Ok(PluginReply::List(entries))
             }
             PluginReq::Fetch { id, version } => {
-                match bundles.into_iter().find(|(e, _)| e.id == id && version.as_ref().is_none_or(|v| *v == e.version)) {
+                match local_bundles(cmd, trimmed)?.find(|(e, _)| e.id == id && version.as_ref().is_none_or(|v| *v == e.version)) {
                     Some((entry, bundle)) => Ok(PluginReply::Bundle { entry, bundle }),
                     None => Err(EngineError::Other(format!("no plugin `{id}` in `{trimmed}`"))),
                 }

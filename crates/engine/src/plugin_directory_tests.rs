@@ -314,3 +314,28 @@ fn there_is_no_stub_builtin_directory() {
     let err = s.execute("plugin.directory.list", &json!({"server": "builtin"})).unwrap_err().to_string();
     assert!(err.contains("no plugin directory"), "{err}");
 }
+
+/// A local folder is browsed and installed from by its whole path (`?` is a valid character in
+/// a folder name), one bundle at a time; publishing there is refused before it's read.
+#[test]
+fn a_local_folder_is_remembered_by_its_whole_path() {
+    use crate::extensions::plugin_directory::address;
+    assert_eq!(address(" /tmp/plugins?dev "), "/tmp/plugins?dev");
+    assert_eq!(address("ws://h:1/?key=k"), "ws://h:1/");
+
+    let mut s = Session::new();
+    let root = temp(if cfg!(unix) { "local?dev" } else { "local" });
+    let dir = root.join("tiny");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("tiny.wasm"), wasm()).unwrap();
+    std::fs::write(dir.join("figcraft-plugin.json"), manifest(ID, "1.0.0")).unwrap();
+    let path = root.to_string_lossy().into_owned();
+    let r = s.execute("plugin.directory.list", &json!({"server": path})).unwrap();
+    assert_eq!((r["server"].as_str(), r["plugins"][0]["id"].as_str()), (Some(path.as_str()), Some(ID)));
+    assert_eq!(s.prefs.plugin_directory.as_deref(), Some(path.as_str()));
+    let r = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true})).unwrap();
+    assert_eq!(r["source"].as_str(), Some(path.as_str()));
+    let e = s.execute("plugin.directory.unpublish", &json!({"id": ID, "server": "/no/such/folder"})).unwrap_err().to_string();
+    assert!(e.contains("ws://"), "{e}");
+    let _ = std::fs::remove_dir_all(&root);
+}
