@@ -395,3 +395,59 @@ fn neighbouring_online_tabs_keep_their_order_whichever_arrives_first() {
     assert_eq!(order(&s), ["A", "f1", "f2", "f3", "B"]);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn a_session_kept_while_online_files_join_keeps_their_places_through_a_restart() {
+    let (dir, paths) = files("online-kept", &["A", "B", "C"]);
+    let online = |file: &str| SavedTab { server: Some(SERVER.into()), file: Some(file.into()), ..SavedTab::default() };
+    let saved =
+        SavedSession { windows: vec![window(vec![online("f0"), tab(&paths[0]), online("f1"), online("f2"), tab(&paths[1]), tab(&paths[2])], 4)] };
+    let records = || serde_json::from_value::<Prefs>(json!({"online_files": [record("f0"), record("f1"), record("f2")]})).unwrap().online_files;
+    let mut s = run_with(saved);
+    s.prefs.online_files = records();
+    let script = Arc::new(Mutex::new(Script::default()));
+    s.live.install(Box::new(Link(script.clone())));
+    s.execute("session.restore", &json!({})).unwrap();
+    let joined = script.lock().unwrap().joined.clone();
+    // As the interface keeps it: the window's open tabs with the ones still joining.
+    let kept = |s: &Session| {
+        let open = s.docs.iter().filter_map(|d| Some((d.uid, s.saved_tab(d)?))).collect();
+        s.restore.with_joining(open, |k| k == 0)
+    };
+    let order = |tabs: &[(Option<u64>, SavedTab)]| -> Vec<String> {
+        tabs.iter()
+            .map(|(_, t)| {
+                t.file
+                    .clone()
+                    .or_else(|| t.path.as_ref().and_then(|p| std::path::Path::new(p).file_name()).map(|n| n.to_string_lossy().into_owned()))
+                    .unwrap_or_default()
+            })
+            .collect()
+    };
+    let want = ["f0", "A.figcraft", "f1", "f2", "B.figcraft", "C.figcraft"];
+    assert_eq!(order(&kept(&s)), want, "none arrived yet");
+    // The second arrives first: the others still keep their places.
+    arrive(&script, joined[2].0, "f2");
+    s.live_poll();
+    assert_eq!(s.restore_arrivals().len(), 1);
+    assert_eq!(order(&kept(&s)), want, "one arrived");
+    assert!(kept(&s).iter().filter(|(uid, _)| uid.is_none()).count() == 2);
+
+    // Kept now, then a restart (the app crashed, or quit, while they were joining).
+    let tabs = kept(&s).into_iter().map(|(_, t)| t).collect();
+    let mut s = run_with(SavedSession { windows: vec![window(tabs, 4)] });
+    s.prefs.online_files = records();
+    let script = Arc::new(Mutex::new(Script::default()));
+    s.live.install(Box::new(Link(script.clone())));
+    s.execute("session.restore", &json!({})).unwrap();
+    assert_eq!(order(&kept(&s)), want, "after the restart");
+    let joined = script.lock().unwrap().joined.clone();
+    for (k, file) in ["f0", "f1", "f2"].iter().enumerate() {
+        arrive(&script, joined[k].0, file);
+    }
+    s.live_poll();
+    assert_eq!(s.restore_arrivals().len(), 3);
+    assert_eq!(order(&kept(&s)), want, "all arrived");
+    assert_eq!(s.docs.iter().map(|d| d.path.is_some()).collect::<Vec<_>>(), [false, true, false, false, true, true]);
+    let _ = std::fs::remove_dir_all(dir);
+}

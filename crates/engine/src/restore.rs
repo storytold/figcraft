@@ -226,6 +226,23 @@ impl State {
     pub fn joining(&self) -> impl Iterator<Item = (usize, &SavedTab)> {
         self.pending.iter().map(|p| (p.window, &p.tab))
     }
+
+    /// A window's open tabs (`open`: documents in order) with the online files still joining
+    /// into it (`mine`: the restored windows that are this one) in their saved places: each
+    /// just after the tab it followed and the ones joining there before it (at the end when that
+    /// tab is gone). `None`: a tab still joining.
+    pub fn with_joining(&self, open: Vec<(u64, SavedTab)>, mine: impl Fn(usize) -> bool) -> Vec<(Option<u64>, SavedTab)> {
+        let mut out: Vec<(Option<u64>, SavedTab)> = open.into_iter().map(|(uid, tab)| (Some(uid), tab)).collect();
+        for p in self.pending.iter().filter(|p| mine(p.window)) {
+            let after = match p.after {
+                None => Some(0),
+                Some(a) => out.iter().position(|(uid, _)| *uid == Some(a)).map(|i| i + 1),
+            };
+            let at = after.map_or(out.len(), |i| i + out.iter().skip(i).take_while(|(uid, _)| uid.is_none()).count());
+            out.insert(at, (None, p.tab.clone()));
+        }
+        out
+    }
 }
 
 /// Show `tab`'s page and view in its document.
