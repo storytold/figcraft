@@ -161,15 +161,55 @@ fn editing_again_reopens_the_file_without_losing_a_save_not_taken_in() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-#[test]
-fn two_fills_with_the_same_image_get_files_of_their_own() {
+/// A layer showing the same image in two fills, the bottom one made vivid so the two differ.
+fn two_fills_of_one_image() -> (Session, figcraft_doc::NodeId) {
     let (mut s, id) = placed();
     let top = s.doc().unwrap().node(id).unwrap().fills[0].clone();
     s.execute("fill.add", &json!({"ids": [id], "paint": top})).unwrap();
-    let a = s.execute("image.editInPhotoCraft", &json!({"ids": [id], "index": 0})).unwrap()["path"].clone();
-    let b = s.execute("image.editInPhotoCraft", &json!({"ids": [id], "index": 1})).unwrap()["path"].clone();
+    s.execute("image.adjust", &json!({"ids": [id], "index": 0, "preset": "vivid"})).unwrap();
+    (s, id)
+}
+
+/// The images of a layer's fills, bottom first.
+fn images(s: &Session, id: figcraft_doc::NodeId) -> Vec<String> {
+    let fills = &s.doc().unwrap().node(id).unwrap().fills;
+    fills.iter().map(|f| if let PaintKind::Image(i) = &f.kind { i.image.clone() } else { String::new() }).collect()
+}
+
+#[test]
+fn each_fill_of_one_image_has_its_own_file_and_takes_only_its_saves() {
+    let (mut s, id) = two_fills_of_one_image();
+    let a = s.execute("image.editInPhotoCraft", &json!({"ids": [id], "index": 0})).unwrap()["path"].as_str().unwrap().to_string();
+    let b = s.execute("image.editInPhotoCraft", &json!({"ids": [id], "index": 1})).unwrap()["path"].as_str().unwrap().to_string();
     assert_ne!(a, b);
+    let original = images(&s, id);
+    save(&b, &png(2));
+    sync(&mut s);
+    assert_eq!(images(&s, id)[0], original[0], "the other fill keeps its image");
+    assert_eq!(images(&s, id)[1], figcraft_format::image_hash(&png(2)), "the saved one changed");
+    save(&a, &png(3));
+    sync(&mut s);
+    assert_eq!(images(&s, id), [figcraft_format::image_hash(&png(3)), figcraft_format::image_hash(&png(2))]);
     for p in [a, b] {
-        let _ = std::fs::remove_file(p.as_str().unwrap());
+        let _ = std::fs::remove_file(p);
     }
+}
+
+#[test]
+fn a_fill_moved_past_another_of_the_same_image_keeps_its_saves() {
+    let dir = folder("same-image-moved");
+    let (mut s, id) = two_fills_of_one_image();
+    let path = dir.join("edit.png").to_string_lossy().into_owned();
+    // The vivid fill, at the bottom, moves to the top.
+    s.execute("image.editInPhotoCraft", &json!({"ids": [id], "index": 0, "path": path})).unwrap();
+    s.execute("fill.move", &json!({"ids": [id], "from": 0, "to": 1})).unwrap();
+    let original = images(&s, id);
+    save(&path, &png(2));
+    sync(&mut s);
+    let fills = &s.doc().unwrap().node(id).unwrap().fills;
+    let PaintKind::Image(top) = &fills[1].kind else { panic!() };
+    assert_ne!(top.filters, figcraft_color::ImageFilters::default(), "the vivid fill is on top");
+    assert_eq!(top.image, figcraft_format::image_hash(&png(2)), "and took the save");
+    assert_eq!(images(&s, id)[0], original[0], "the plain fill now at its old place is left alone");
+    let _ = std::fs::remove_dir_all(dir);
 }
