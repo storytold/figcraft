@@ -56,7 +56,8 @@ windows = { version = "0.62", default-features = false, features = [
 # The custom title bar's window styles (src/window_frame.rs): safe Win32 wrappers (MIT); the `user`
 # feature is User32.dll only. Same version as DesignCraft and PhotoCraft.
 # `shell` is the process identity the Nightly sets for its own taskbar group (process_identity.rs).
-winsafe = { version = "0.0.29", default-features = false, features = ["user", "shell"] }
+# `advapi` reads the open command PhotoCraft's installer registered (Edit in PhotoCraft, services.rs).
+winsafe = { version = "0.0.29", default-features = false, features = ["user", "shell", "advapi"] }
 
 # The system colour scheme (org.freedesktop.portal.Settings): winit reports no theme on Linux and
 # the BSDs, so the interface's "system" mode follows the portal's instead. zbus comes in through

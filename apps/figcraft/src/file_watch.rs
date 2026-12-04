@@ -1,5 +1,6 @@
 //! Notice external saves without repainting idle windows. File contents are read only by the
-//! engine's `file.refresh` command, on the session thread and inside the automation roots.
+//! engine's `file.refresh` and `image.syncEdits` commands, on the session thread and inside the
+//! automation roots.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -7,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
+use figcraft_engine::cmd::image;
 use figcraft_engine::{Session, file_access};
 use figcraft_ui_egui::FigApp;
 use serde_json::json;
@@ -80,14 +82,12 @@ impl Watch {
         let edited = observed != self.revisions;
         self.revisions = observed;
         let due = next_retry(&fig.session).is_some_and(|at| at <= Instant::now());
-        if (self.changed.swap(false, Ordering::AcqRel) || edited || due)
+        let disk = self.changed.swap(false, Ordering::AcqRel);
+        if (disk || edited || due)
             && let Some(result) = fig.run("file.refresh", json!({"automatic": true}))
         {
             if result["refreshed"].as_array().is_some_and(|v| !v.is_empty()) {
-                ctx.request_repaint();
-                for window in &fig.windows.list {
-                    ctx.request_repaint_of(figcraft_ui_egui::windows::viewport(window.id));
-                }
+                repaint(fig, ctx);
             }
             if let Some(errors) = result["errors"].as_array() {
                 for error in errors.iter().filter_map(serde_json::Value::as_str) {
@@ -95,9 +95,27 @@ impl Watch {
                 }
             }
         }
+        // Edit in PhotoCraft: a save of a linked image goes into its fill. A save during a gesture
+        // waits for the edit that ends it.
+        if (disk || edited)
+            && image::edits_saved(&fig.session)
+            && let Some(result) = fig.run("image.syncEdits", json!({}))
+        {
+            if result["updated"].as_array().is_some_and(|v| !v.is_empty()) {
+                repaint(fig, ctx);
+            }
+            let errors: Vec<_> = result["errors"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str).collect();
+            if !errors.is_empty() {
+                fig.toast(errors.join(
+                    "
+",
+                ));
+            }
+        }
         self.revisions = revisions(&fig.session);
         self.show_new_errors(fig);
-        let paths: Vec<_> = fig.session.docs.iter().filter_map(|d| d.path.clone()).collect();
+        // The open files, and the images of the shown one being edited elsewhere.
+        let paths: Vec<_> = fig.session.docs.iter().filter_map(|d| d.path.clone()).chain(image::edit_paths(&fig.session)).collect();
         let retry_at = next_retry(&fig.session);
         if paths != self.paths || retry_at != self.retry_at {
             // An idle/hidden viewport may not paint for a delayed repaint request. The metadata
@@ -122,6 +140,14 @@ impl Watch {
         for message in messages {
             fig.toast(message);
         }
+    }
+}
+
+/// Repaint every window: what they show changed on disk.
+fn repaint(fig: &FigApp, ctx: &egui::Context) {
+    ctx.request_repaint();
+    for window in &fig.windows.list {
+        ctx.request_repaint_of(figcraft_ui_egui::windows::viewport(window.id));
     }
 }
 
@@ -271,6 +297,38 @@ mod tests {
         assert_ne!(file.app.session.ds().unwrap().refresh_failure.as_ref().unwrap().stamp, failure.stamp);
         assert!(file.app.ui.toast.is_some(), "a new failed replacement gets its own warning");
         assert_eq!(watch.shown_errors.len(), 1);
+    }
+
+    /// Edit in PhotoCraft: a save of the linked file reaches the fill on the next poll, once.
+    #[test]
+    fn a_saved_image_edit_updates_its_fill_on_the_next_poll() {
+        let dir = std::env::temp_dir().join(format!("figcraft-image-edit-watch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = |seed: u8| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            ::image::RgbaImage::from_pixel(4, 4, ::image::Rgba([seed, 0, 0, 255])).write_to(&mut out, ::image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        let mut session = Session::new();
+        let path = dir.join("edit.png").to_string_lossy().into_owned();
+        std::fs::write(&path, png(1)).unwrap();
+        let id = session.execute("image.place", &json!({"path": path})).unwrap()["id"].clone();
+        session.execute("image.editInPhotoCraft", &json!({"ids": [id], "path": path})).unwrap();
+        let mut app = FigApp::new(session, Box::new(figcraft_ui_egui::NoServices));
+        let fills = |app: &FigApp| app.session.doc().unwrap().node(figcraft_engine::params::id_of(&id).unwrap()).unwrap().fills.clone();
+        let (mut watch, ctx) = (watcher(), egui::Context::default());
+        watch.poll(&mut app, &ctx);
+        assert!(watch.paths.contains(&path), "the linked file is watched");
+        let before = fills(&app);
+        file_access::write(&path, &png(2)).unwrap();
+        watch.changed.store(true, Ordering::Release);
+        watch.poll(&mut app, &ctx);
+        assert_ne!(fills(&app), before, "the save went into the fill");
+        let undo = app.session.ds().unwrap().history.undo.len();
+        watch.changed.store(true, Ordering::Release);
+        watch.poll(&mut app, &ctx);
+        assert_eq!(app.session.ds().unwrap().history.undo.len(), undo, "a save is taken in once");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
