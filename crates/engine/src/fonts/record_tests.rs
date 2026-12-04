@@ -156,6 +156,15 @@ fn every_mode_combination_of_bindings_in_separate_collections_is_used() {
         assert!(fonts.iter().any(|u| u["family"] == json!(family) && u["style"] == json!(style)), "{family} {style}");
     }
     assert!(fonts.len() >= 81, "{}", fonts.len());
+    assert_eq!(save_warnings(&mut s, "all-modes"), Value::Null, "nothing to warn about");
+}
+
+/// The warnings of saving `s`'s document to a new file.
+fn save_warnings(s: &mut Session, name: &str) -> Value {
+    let path = std::env::temp_dir().join(format!("figcraft-font-record-{name}-{}.figcraft", std::process::id()));
+    let r = s.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    r["warnings"].clone()
 }
 
 #[test]
@@ -165,4 +174,5 @@ fn too_many_mode_combinations_say_so_and_keep_the_files_other_records() {
     s.doc_mut().unwrap().fonts = vec![kept.clone()];
     assert_eq!(s.execute("text.usedFonts", &json!({})).unwrap()["complete"], json!(false));
     assert!(saved_fonts(&s).contains(&kept), "a record that may still be used survives the save");
+    assert!(save_warnings(&mut s, "too-many-modes").as_array().is_some_and(|w| !w.is_empty()), "the save says its record may be incomplete");
 }

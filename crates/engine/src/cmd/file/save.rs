@@ -225,7 +225,8 @@ fn save_to(s: &mut Session, path: Option<String>, overwrite: bool) -> Result<Val
         let bytes = FileSnapshot::of(ds).encode()?;
         // The download can still be refused: the caller marks the file saved once it was delivered.
         let name = format!("{}.figcraft", ds.doc.name);
-        return Ok(json!({"name": name, "bytes": bytes.len(), "data": base64::engine::general_purpose::STANDARD.encode(&bytes)}));
+        let out = json!({"name": name, "bytes": bytes.len(), "data": base64::engine::general_purpose::STANDARD.encode(&bytes)});
+        return Ok(with_font_warning(&ds.doc, out));
     };
     check_destination(s, i, &path, overwrite)?;
     save_native(s, i, path, overwrite)
@@ -245,12 +246,23 @@ fn save_native(s: &mut Session, i: usize, path: String, _overwrite: bool) -> Res
     let snapshot = named_snapshot(ds, &path);
     let bytes = snapshot.encode_at(Some(&path))?;
     write(&path, &bytes)?;
+    let snapshot_doc = snapshot.doc.clone();
     ds.doc = snapshot.doc;
     ds.path = Some(path.clone());
     ds.note_on_disk();
     mark_saved(s, &json!({}))?;
     remember(s, &path);
-    Ok(json!({"path": path, "bytes": bytes.len()}))
+    Ok(with_font_warning(&snapshot_doc, json!({"path": path, "bytes": bytes.len()})))
+}
+
+/// `out`, a save's result, with a warning when the file couldn't record every font `doc` uses
+/// ([`crate::fonts::records_every_font`]).
+fn with_font_warning(doc: &Document, mut out: Value) -> Value {
+    if !crate::fonts::records_every_font(doc) {
+        out["warnings"] =
+            json!(["the file's font record may be incomplete: text is bound to font variables in more mode combinations than are checked"]);
+    }
+    out
 }
 
 /// The file of the active tab (with its branch tabs) now matches what was written or delivered.
@@ -367,9 +379,10 @@ impl CompletedNativeSave {
             }
             ds.note_on_disk();
         }
+        let out = with_font_warning(&snapshot.doc, json!({"path": path, "bytes": bytes}));
         snapshot.saved_as_of(s);
         remember(s, &path);
-        json!({"path": path, "bytes": bytes})
+        out
     }
 }
 

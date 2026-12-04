@@ -97,6 +97,17 @@ impl FigApp {
         self.save();
     }
 
+    /// Says a save is done, and that the file's font record may be incomplete when the save warns so.
+    pub(crate) fn toast_saved(&mut self, result: &Value) {
+        if result["warnings"].as_array().is_some_and(|w| !w.is_empty()) {
+            self.toast(i18n::tr(
+                "Saved. Some fonts may be missing from the file's font record: text is bound to font variables in too many mode combinations.",
+            ));
+        } else {
+            self.toast(i18n::tr("Saved"));
+        }
+    }
+
     pub fn save(&mut self) {
         // A branch tab saves its main file.
         let tab = figcraft_engine::branches::file_tab(&self.session);
@@ -108,8 +119,8 @@ impl FigApp {
             .and_then(|d| d.path.as_deref())
             .is_some_and(|path| !Path::new(path).extension().and_then(OsStr::to_str).is_some_and(|e| e.eq_ignore_ascii_case("fig")));
         if native_path {
-            if self.run("file.save", json!({})).is_some() {
-                self.toast(i18n::tr("Saved"));
+            if let Some(r) = self.run("file.save", json!({})) {
+                self.toast_saved(&r);
             }
         } else if let Some(name) = self.services.host_file().filter(|n| is_document_file(n)) {
             // A host-opened document is saved as the file the host gave: the host updates that file.

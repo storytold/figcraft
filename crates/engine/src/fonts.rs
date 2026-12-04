@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use figcraft_doc::{Document, NodeId, NodeKind, StyleKind, TextStyle, VariableId, VariableValue, Variables};
+use figcraft_doc::{Collection, Document, NodeId, NodeKind, StyleKind, TextStyle, VariableId, VariableValue, Variables};
 use serde_json::{Value, json};
 
 use crate::cmd::CommandSpec;
@@ -57,11 +57,7 @@ fn each_font(doc: &Document, mut f: impl FnMut(&str, Option<&str>, Option<NodeId
     let mut resolved: BTreeMap<(Bindings, String, String), (Fonts, bool)> = BTreeMap::new();
     let mut complete = true;
     let mut moded = |style: &TextStyle, bound: &BTreeMap<String, VariableId>| -> Fonts {
-        let fonts: Bindings = bound
-            .iter()
-            .filter(|(k, _)| matches!(k.as_str(), "fontFamily" | "fontStyle" | "fontWeight"))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
+        let fonts = font_bindings(bound);
         if fonts.is_empty() {
             return Vec::new();
         }
@@ -126,11 +122,13 @@ type Fonts = Vec<(String, String)>;
 /// two collections. It bounds the work a file with many collections and modes can cause.
 const MODE_COMBINATIONS: usize = 4096;
 
-/// Each family and style (once) that `style` with its font bindings `fonts` (`fontFamily`,
-/// `fontStyle`, `fontWeight`) resolves to in each combination of the modes of the collections
-/// they read, aliases included. False when there were more than [`MODE_COMBINATIONS`]
-/// combinations: only that many were tried.
-fn in_each_mode(vars: &Variables, style: &TextStyle, fonts: &[(String, VariableId)]) -> (Fonts, bool) {
+/// The font bindings (`fontFamily`, `fontStyle`, `fontWeight`) of a layer's or text style's `bound`.
+fn font_bindings(bound: &BTreeMap<String, VariableId>) -> Bindings {
+    bound.iter().filter(|(k, _)| matches!(k.as_str(), "fontFamily" | "fontStyle" | "fontWeight")).map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
+/// The collections the variables of `fonts` read, aliases included.
+fn collections_read<'a>(vars: &'a Variables, fonts: &[(String, VariableId)]) -> Vec<&'a Collection> {
     let mut collections = BTreeSet::new();
     let mut seen = BTreeSet::new();
     let mut todo: Vec<String> = fonts.iter().map(|(_, v)| v.to_string()).collect();
@@ -139,8 +137,32 @@ fn in_each_mode(vars: &Variables, style: &TextStyle, fonts: &[(String, VariableI
         collections.insert(var.collection.clone());
         todo.extend(var.values.values().filter_map(|v| if let VariableValue::Alias(a) = v { Some(a.clone()) } else { None }));
     }
-    let collections: Vec<_> = collections.iter().filter_map(|c| vars.collection_by_id(c)).collect();
-    let all = collections.iter().try_fold(1usize, |n, c| n.checked_mul(c.modes.len().max(1))).is_some_and(|n| n <= MODE_COMBINATIONS);
+    collections.iter().filter_map(|c| vars.collection_by_id(c)).collect()
+}
+
+/// Whether the modes of `collections` combine in at most [`MODE_COMBINATIONS`] ways.
+fn tries_all(collections: &[&Collection]) -> bool {
+    collections.iter().try_fold(1usize, |n, c| n.checked_mul(c.modes.len().max(1))).is_some_and(|n| n <= MODE_COMBINATIONS)
+}
+
+/// Whether a save records every font `doc`'s text uses: false when a layer or text style is bound
+/// to font variables in more mode combinations than are tried. It only counts them.
+pub fn records_every_font(doc: &Document) -> bool {
+    let tried = |bound: &BTreeMap<String, VariableId>| {
+        let fonts = font_bindings(bound);
+        fonts.is_empty() || tries_all(&collections_read(&doc.variables, &fonts))
+    };
+    doc.nodes().filter(|n| matches!(n.kind, NodeKind::Text(_))).all(|n| tried(&n.bound))
+        && doc.styles.iter().filter(|st| matches!(st.kind, StyleKind::Text { .. })).all(|st| tried(&st.bound))
+}
+
+/// Each family and style (once) that `style` with its font bindings `fonts` (`fontFamily`,
+/// `fontStyle`, `fontWeight`) resolves to in each combination of the modes of the collections
+/// they read, aliases included. False when there were more than [`MODE_COMBINATIONS`]
+/// combinations: only that many were tried.
+fn in_each_mode(vars: &Variables, style: &TextStyle, fonts: &[(String, VariableId)]) -> (Fonts, bool) {
+    let collections = collections_read(vars, fonts);
+    let all = tries_all(&collections);
     let mut combos = vec![BTreeMap::new()];
     for coll in collections {
         combos = combos
