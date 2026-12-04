@@ -421,6 +421,10 @@ ArtCraft Launcher's agents switch for FigCraft.
   user units, e.g. `{"wght": 550, "wdth": 85}` (`null` = back to what the style name implies);
   `text.setVariations {variations, replace?}` merges instead. `text.fonts {family, style?, axes: true}`
   lists a font's axes and named instances (named instances are also valid `fontStyle` values).
+  `text.calculate {ids?}` replaces each text layer whose text is an expression (`12 * 4 + 3`,
+  `spacing * 2` with variables read in the layer's modes, `"Total: " + 3 * 5`) with its value, one
+  undo step; it returns `{calculated: [{id, text}], skipped: [{id, reason}]}` and is refused when
+  none of the text is an expression.
   `text.missingFonts` lists the families the document names that aren't installed
   (`{families: [{family, layers, source}]}`); their text draws in a fallback font. On the desktop,
   `font.download {family}` installs a family whose `source` isn't null (Google Fonts, Noto) from

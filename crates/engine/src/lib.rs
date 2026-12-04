@@ -737,6 +737,8 @@ mod tests;
 #[cfg(test)]
 mod text_behaviour_tests;
 #[cfg(test)]
+mod text_calculate_tests;
+#[cfg(test)]
 mod text_fill_tests;
 #[cfg(test)]
 mod text_link_tests;
