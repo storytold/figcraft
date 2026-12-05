@@ -211,3 +211,47 @@ fn paste_into_a_tall_frame_scrolled_to_its_end_lands_in_view() {
     assert!(holds(view), "{b:?} in view {view:?}");
     assert!(holds(fb), "{b:?} inside the frame {fb:?}");
 }
+
+// A layer copied from the top of a tall frame doesn't keep its place there when only the frame's
+// end is in view (#3035).
+#[test]
+fn paste_from_a_tall_frames_top_with_its_end_in_view_lands_in_view() {
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 2000, "y": 0, "width": 300, "height": 6000})).unwrap());
+    let r = id(&s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 50, "height": 50, "parent": f.0})).unwrap());
+    s.execute("edit.copy", &json!({"ids": [r]})).unwrap();
+    s.execute("select.set", &json!({"ids": [f]})).unwrap();
+    s.execute("view.set", &json!({"zoom": 1, "cx": 2150, "cy": 5500})).unwrap();
+    let c = pasted(&mut s);
+    let b = s.doc().unwrap().world_bounds(c).unwrap();
+    let v = &s.ds().unwrap().view;
+    assert!(b.y0 > v.origin().1, "{b:?} below the view's top {:?}", v.origin());
+}
+
+// A copy wider than the frame still centres on it (#3035).
+#[test]
+fn paste_wider_than_a_far_frame_centres_on_it() {
+    let mut s = Session::new();
+    copied_rect(&mut s);
+    let f = id(&s.execute("frame.create", &json!({"x": 2000, "y": 1000, "width": 20, "height": 20})).unwrap());
+    s.execute("select.set", &json!({"ids": [f]})).unwrap();
+    let c = pasted(&mut s);
+    let (b, fb) = (s.doc().unwrap().world_bounds(c).unwrap(), s.doc().unwrap().world_bounds(f).unwrap());
+    assert!((b.center().x - fb.center().x).abs() < 1e-6 && (b.center().y - fb.center().y).abs() < 1e-6, "{b:?} on {fb:?}");
+}
+
+// A turned frame's bounds reach past its shape: the paste keeps to its middle (#3035).
+#[test]
+fn paste_into_a_turned_frame_partly_in_view_lands_at_its_centre() {
+    let mut s = Session::new();
+    copied_rect(&mut s);
+    let f = id(&s.execute("frame.create", &json!({"x": 2000, "y": 0, "width": 300, "height": 300})).unwrap());
+    s.execute("node.set", &json!({"id": f.0, "props": {"rotation": 45}})).unwrap();
+    s.execute("select.set", &json!({"ids": [f]})).unwrap();
+    let fb = s.doc().unwrap().world_bounds(f).unwrap();
+    let vw = s.ds().unwrap().view.vw;
+    s.execute("view.set", &json!({"zoom": 1, "cx": fb.x0 + 100.0 - vw / 2.0, "cy": fb.y0})).unwrap();
+    let c = pasted(&mut s);
+    let b = s.doc().unwrap().world_bounds(c).unwrap();
+    assert!((b.center().x - fb.center().x).abs() < 1e-6 && (b.center().y - fb.center().y).abs() < 1e-6, "{b:?} on {fb:?}");
+}

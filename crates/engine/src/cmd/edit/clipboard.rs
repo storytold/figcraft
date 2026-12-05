@@ -433,8 +433,14 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             match (target, b) {
                 (Some(t), Some(b)) => match doc.world_bounds(t) {
                     Some(tb) => {
+                        let seen = tb.intersect(vr);
+                        // Kept only where it shows when any of the frame does: a tall frame scrolled
+                        // to its end hides its top (#3035).
                         let fits = |(x, y): (f64, f64)| {
-                            tb.contains(figcraft_geom::Point::new(x, y)) && tb.contains(figcraft_geom::Point::new(x + b.width(), y + b.height()))
+                            let r = figcraft_geom::Rect::new(x, y, x + b.width(), y + b.height());
+                            tb.contains(r.origin())
+                                && tb.contains(figcraft_geom::Point::new(r.x1, r.y1))
+                                && (seen.is_zero_area() || !r.intersect(vr).is_zero_area())
                         };
                         // Copied from inside a frame: the same place in this one, when it fits (#2967).
                         let same_place =
@@ -443,13 +449,17 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                             Some(at) => Some(at),
                             None if fits((b.x0, b.y0)) => None,
                             // The middle of the frame's part in view, kept inside the frame: a tall
-                            // frame's centre can be far off screen (#3035).
+                            // frame's centre can be far off screen (#3035). A turned frame's bounds
+                            // reach past its shape, so it keeps its centre.
                             None => {
-                                let seen = tb.intersect(vr);
-                                let c = if seen.is_zero_area() { tb.center() } else { seen.center() };
-                                let x = (c.x - b.width() / 2.0).min(tb.x1 - b.width()).max(tb.x0);
-                                let y = (c.y - b.height() / 2.0).min(tb.y1 - b.height()).max(tb.y0);
-                                Some((x, y))
+                                let turned = !figcraft_geom::is_axis_aligned(doc.world_transform(t));
+                                let c = if seen.is_zero_area() || turned { tb.center() } else { seen.center() };
+                                // Centred, then moved inside the frame when it fits there.
+                                let place = |c: f64, len: f64, lo: f64, hi: f64| {
+                                    let at = c - len / 2.0;
+                                    if len <= hi - lo { at.clamp(lo, hi - len) } else { at }
+                                };
+                                Some((place(c.x, b.width(), tb.x0, tb.x1), place(c.y, b.height(), tb.y0, tb.y1)))
                             }
                         }
                     }
