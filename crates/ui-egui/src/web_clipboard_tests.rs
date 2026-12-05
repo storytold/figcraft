@@ -274,22 +274,29 @@ fn a_paste_event_its_own_text_never_triggers_the_synchronous_text_read() {
     assert_eq!(reads.load(Ordering::Relaxed), 0, "still the event's text: no blocking re-read");
 }
 
-/// Alt+Shift+Cmd+C as a copy event, alone or after its key press: Copy as SVG writes the SVG to the
-/// clipboard once, and Copy properties (Alt+Cmd+C) doesn't take the chord.
+/// Alt+Shift+Cmd+C as a copy event, alone, after its key press or after a held key's repeat, and
+/// with the modifiers let go later in the same frame: Copy as SVG writes the SVG to the clipboard
+/// once, and neither Copy properties (Alt+Cmd+C) nor a plain Copy takes the chord.
 #[test]
 fn alt_shift_cmd_c_copies_svg_once() {
-    for with_key in [false, true] {
-        let mut p = Page::new();
-        let m = Modifiers::ALT | Modifiers::SHIFT | Modifiers::MAC_CMD | Modifiers::COMMAND;
-        let mut events = vec![Event::ModifiersChanged(m)];
-        if with_key {
-            events.push(Event::Key { key: Key::C, physical_key: Some(Key::C), pressed: true, repeat: false, modifiers: m });
+    let m = Modifiers::ALT | Modifiers::SHIFT | Modifiers::MAC_CMD | Modifiers::COMMAND;
+    for key in [None, Some(false), Some(true)] {
+        for release in [false, true] {
+            let case = format!("key press {key:?} (Some(true): a repeat), modifiers let go in the frame: {release}");
+            let mut p = Page::new();
+            let mut events = vec![Event::ModifiersChanged(m)];
+            if let Some(repeat) = key {
+                events.push(Event::Key { key: Key::C, physical_key: Some(Key::C), pressed: true, repeat, modifiers: m });
+            }
+            events.push(Event::Copy);
+            if release {
+                events.push(Event::ModifiersChanged(Modifiers::NONE));
+            }
+            let out = p.frame(events);
+            let copies = out.iter().filter(|c| matches!(c, OutputCommand::CopyText(_))).count();
+            assert_eq!(copies, 1, "one clipboard write ({case})");
+            assert!(p.clipboard.contains("<svg"), "the clipboard holds SVG ({case}): {}", p.clipboard);
+            assert!(p.app.ui.toast.as_ref().is_some_and(|(t, _)| t.contains("SVG")), "{case}: {:?}", p.app.ui.toast);
         }
-        events.push(Event::Copy);
-        let out = p.frame(events);
-        let copies = out.iter().filter(|c| matches!(c, OutputCommand::CopyText(_))).count();
-        assert_eq!(copies, 1, "one clipboard write (key press too: {with_key})");
-        assert!(p.clipboard.contains("<svg"), "the clipboard holds SVG (key press too: {with_key}): {}", p.clipboard);
-        assert!(p.app.ui.toast.as_ref().is_some_and(|(t, _)| t.contains("SVG")), "{:?}", p.app.ui.toast);
     }
 }

@@ -176,14 +176,15 @@ pub(crate) fn handle_input(
     if paste.image || (paste_key && !paste_event) {
         crate::menus::paste(app, None, None);
     }
-    let c_key = events.iter().any(|e| matches!(e, Event::Key { key: Key::C, pressed: true, modifiers, .. } if modifiers.command));
+    // A repeat doesn't run Copy as SVG/PNG or Copy properties, so only a first press counts.
+    let c_key = events.iter().any(|e| matches!(e, Event::Key { key: Key::C, pressed: true, repeat: false, modifiers, .. } if modifiers.command));
     let now = ctx.input(|i| i.time);
     for ev in &events {
         match ev {
             // A copy event can come with Alt or Shift held (Copy properties, Copy as PNG/SVG): the
-            // keymap picks the command, unless the key press came too and already ran it.
+            // chord held at the event picks the command, unless the key press came too and ran it.
             Event::Copy => {
-                let id = cmd_binding(Key::C, ctx.input(|i| i.modifiers)).unwrap_or("edit.copy");
+                let id = paste.copy.unwrap_or("edit.copy");
                 if id == "edit.copy" || !c_key {
                     crate::menus::invoke(app, id);
                 }
@@ -384,7 +385,7 @@ fn cmd_binding(key: Key, m: Modifiers) -> Option<&'static str> {
     lookup(keymap::Context::Canvas, key, Some(key), Modifiers { command: true, ..m }).map(|b| b.id)
 }
 
-/// What this frame's paste events ask for ([`paste_events`]).
+/// What this frame's paste and copy events ask for ([`paste_events`]).
 #[derive(Clone, Copy, Default)]
 pub struct PasteEvents {
     /// The clipboard holds an image and no text: paste it.
@@ -392,6 +393,10 @@ pub struct PasteEvents {
     /// This frame's paste event belongs to another command or an unbound chord: its text isn't
     /// pasted.
     pub drop_text: bool,
+    /// The command this frame's copy event asks for, from the chord held at that event (a
+    /// modifier let go later in the frame doesn't change it): `edit.copy`, `edit.copyProperties`
+    /// (Alt), `edit.copyAsPng` (Shift) or `edit.copyAsSvg` (Alt+Shift). The keymap decides.
+    pub copy: Option<&'static str>,
 }
 
 /// egui-winit swallows a plain Cmd/Ctrl+V, press and release, and sends a paste event for text or
@@ -409,6 +414,7 @@ pub fn paste_events(app: &mut FigApp, ctx: &Context) -> PasteEvents {
                 Event::ModifiersChanged(m) => *held = *m,
                 // Without Cmd/Ctrl held it's another paste key (Shift+Insert, a Paste key).
                 Event::Paste(_) if held.command => out.drop_text |= cmd_binding(Key::V, *held) != Some("edit.paste"),
+                Event::Copy => out.copy = Some(cmd_binding(Key::C, *held).unwrap_or("edit.copy")),
                 Event::PasteImage(_) => out.image = true,
                 // Keys let go in another window never come back as releases.
                 Event::WindowFocused(false) => *held = Modifiers::NONE,
