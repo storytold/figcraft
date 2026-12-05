@@ -10,7 +10,7 @@ use std::sync::Arc;
 use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use figcraft_doc::{Collection, Document, ModeId, NodeId, PublishedLibrary, Variable, VariableId, VariableType, VariableValue, Variables};
 use figcraft_engine::library;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::FigApp;
 use crate::a11y::Tip;
@@ -121,10 +121,16 @@ pub struct Pick {
 
 /// Bind `field` of `ids` to `pick` (a library variable is copied in first).
 pub fn bind(app: &mut FigApp, ids: &[NodeId], field: &str, pick: &Pick) {
+    let (cmd, params) = bind_command(ids, field, pick);
+    app.run(cmd, params);
+}
+
+/// The command (and its params) [`bind`] runs.
+pub fn bind_command(ids: &[NodeId], field: &str, pick: &Pick) -> (&'static str, Value) {
     match &pick.library {
-        Some(lib) => app.run("library.bindVariable", json!({"library": lib, "variable": pick.id, "ids": ids, "field": field})),
-        None => app.run("variable.bind", json!({"ids": ids, "field": field, "variable": pick.id})),
-    };
+        Some(lib) => ("library.bindVariable", json!({"library": lib, "variable": pick.id, "ids": ids, "field": field})),
+        None => ("variable.bind", json!({"ids": ids, "field": field, "variable": pick.id})),
+    }
 }
 
 /// The enabled libraries this session has read, for pickers and the Variables editor.
@@ -239,8 +245,8 @@ pub fn mode_rows<'a>(doc: &'a Document, libs: &'a [Arc<PublishedLibrary>]) -> Ve
 }
 
 /// A picker row: the variable's swatch (colours) or icon, its name, (other types) its value in
-/// the default modes and a check when it is `current` (what the field uses now); true when clicked.
-pub fn variable_row(ui: &mut Ui, vars: &Variables, v: &Variable, width: f32, current: bool) -> bool {
+/// the default modes and a check when it is `current` (what the field uses now).
+pub fn variable_row(ui: &mut Ui, vars: &Variables, v: &Variable, width: f32, current: bool) -> egui::Response {
     let t = Tokens::get(ui.ctx());
     let (r, resp) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click());
     crate::a11y::radio(&resp, &v.name, current);
@@ -266,7 +272,7 @@ pub fn variable_row(ui: &mut Ui, vars: &Variables, v: &Variable, width: f32, cur
         ui.painter().text(pos2(end, r.center().y), Align2::RIGHT_CENTER, val.display(), regular(11.0), t.menu_dim);
     }
     ui.painter().with_clip_rect(name_r).text(name_r.left_center(), Align2::LEFT_CENTER, &v.name, regular(11.0), t.menu_text);
-    resp.clicked()
+    resp
 }
 
 /// A group's caption: the collection's name, after its library's name for library variables.
@@ -596,7 +602,7 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
                     group_caption(ui, *lib, c);
                     let all = lib.map_or(&doc.variables, |l| &l.doc.variables);
                     for v in vars {
-                        if variable_row(ui, all, v, 224.0, is_current(&doc, current.as_deref(), *lib, v)) {
+                        if variable_row(ui, all, v, 224.0, is_current(&doc, current.as_deref(), *lib, v)).clicked() {
                             chosen = Some(Pick { library: lib.map(|l| l.manifest.id.clone()), id: v.id.clone() });
                         }
                     }

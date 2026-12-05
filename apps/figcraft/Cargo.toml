@@ -31,11 +31,12 @@ chrono = { workspace = true }
 egui = { workspace = true }
 # `links`: without it eframe drops every `ctx.open_url` and hyperlink click (the update prompt's
 # What's new and Download, About, Credits) with only a log warning.
-eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "clipboard", "links", "wayland", "x11"] }
+# The desktop features (`accesskit`, `clipboard`, `wayland`, `x11`) are desktop-only target
+# dependencies below: eframe only builds AccessKit with a desktop backend set, egui's clipboard has
+# no backend on Android, and Wayland and X11 don't exist on a phone.
+eframe = { workspace = true, features = ["default_fonts", "wgpu", "links"] }
 serde_json = { workspace = true }
 log = { workspace = true }
-rfd = { workspace = true }
-arboard = { workspace = true, features = ["image-data", "wayland-data-control"] }
 webbrowser = { workspace = true }
 image = { workspace = true }
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
@@ -100,3 +101,22 @@ x11rb-protocol = { version = "0.13", default-features = false, features = ["std"
 xcursor = "0.3"
 # Whether the compositor offers the cursor-shape protocol, so winit never loads the theme (#1578).
 wayland-client = "0.31"
+
+# Native file dialogs (Open, Save As, Export): rfd has no backend for Android (it does not compile
+# there), so the dialog requests answer cancelled (the in-app file browser is a later step).
+[target.'cfg(not(target_os = "android"))'.dependencies]
+rfd = { workspace = true }
+# The system clipboard (text, pictures, HTML): no backend for Android either, so there copy and
+# paste stay inside the app.
+arboard = { workspace = true, features = ["image-data", "wayland-data-control"] }
+# Not on Android: eframe only builds `accesskit` there with a desktop backend set, egui's clipboard
+# has no backend either, and Wayland and X11 don't exist on a phone.
+eframe = { workspace = true, features = ["accesskit", "clipboard", "wayland", "x11"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# The NativeActivity handle eframe's event loop needs (`NativeOptions.android_app`); the same 0.6
+# instance winit and eframe use, so the handle passes across crates as one type.
+android-activity = { version = "0.6", default-features = false, features = ["native-activity"] }
+# eframe's Android backend (NativeActivity via winit). Without it android-activity builds with no
+# backend and fails to compile.
+eframe = { workspace = true, features = ["android-native-activity"] }

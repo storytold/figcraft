@@ -549,7 +549,8 @@ ArtCraft Launcher's agents switch for FigCraft.
   iOS?, ANDROID?}}` sets code names (`""` clears); generated CSS uses the Web one, SwiftUI the iOS one and
   Compose the Android one (a variable without one keeps its value there).
 - **Live previews**: `text.preview {command, params}` shows what `style.apply`,
-  `library.applyStyle`, `text.setVariations` or `text.style` would do on the canvas without an undo
+  `library.applyStyle`, `selection.applyColorStyle`, `variable.bind`, `library.bindVariable`,
+  `selection.bindColorVariable`, `text.setVariations` or `text.style` (among others) would do on the canvas without an undo
   step (in place of an earlier preview); `text.endPreview` puts the document back. Any other command
   ends the preview first, so running the command for real commits it as one undo step.
 - Every mutation is one undo step (`batch` makes several one step). A failing command leaves the
@@ -1322,7 +1323,9 @@ build has no file system, so there the commands that read library files return a
 - **Publish** (in the library file): `library.publish {description?, include?, exclude?}` publishes
   the file's components, component sets, styles and variable collections as a new version (by
   default everything except names starting with `.` or `_`, or what the last publish offered;
-  `include`/`exclude` take component ids and style or collection ids or names). A collection comes
+  `include`/`exclude` take component ids and style or collection ids or names). An `include` that
+  leaves out an asset the last version offered is refused, naming it, unless `exclude` names it too:
+  `exclude` is how an asset stops being offered. A collection comes
   with its variables (values per mode, aliases, scopes), except those hidden from publishing
   (`variable.update {variable, hiddenFromPublishing: true}`). Components, styles and variables that
   published assets use (a component's bound variables, a variable's alias targets) come along,

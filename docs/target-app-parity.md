@@ -286,7 +286,8 @@ Hours in this narrative are the builders' estimates; the tables above supersede 
    the typography, create from the selected chars, hover to preview on the canvas, "Mixed" when the
    chars use several styles); text styles link chars, not just layers (what the chars set unlike
    their style stays linked as a local change, shown as "+N" beside the style's name with Reset to
-   style, and style edits move the rest, #2435). Live previews of a hovered named instance or font style and of a
+   style, and style edits move the rest, #2435). Live previews of a hovered named instance or font style, of a
+   hovered style or colour variable in a style picker (a shade on the selected text or layer, #3043) and of a
    dragged axis slider (one undo step on release, Escape cancels). Visual QA: list markers keep the
    paragraph's font, renames start with the name selected and centred, Max lines shows while
    truncating. Truncation fills the last line shown before the ellipsis ("Lorem consec…", not
@@ -666,6 +667,7 @@ Carried over from the ROADMAP's "Shipped so far" (2026-10-10). The test count th
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-05 | patch | M3, #3027: every variable edit resolved every bound layer of the file again, so dragging in a variable's colour picker, which edits it each frame, froze a large file for seconds; an edit now resolves only the layers bound to the variables that can read differently (the edited ones and those aliasing, calculating from or extending them, directly or through a style), and still every bound layer when a collection's modes change. Numbers unchanged. Tests: `variable_edit_scope_tests`. |
 | 2026-12-04 | patch | M4, #3035: Paste (Cmd/Ctrl+V) with a frame selected put layers that couldn't keep their place in it in the frame's middle, which in a tall frame scrolled to its end was far off screen; they now land in the middle of the part of the frame in view, kept inside it, and in its middle only when none of it is in view, when the frame is turned or when they are larger than it; a copy that would keep its place in the frame only does so when that place shows. Numbers unchanged. Tests: `design_paste_tests`. |
 | 2026-12-04 | patch | M9, #2994: `figcraft-server files add PATH [--name TEXT]` publishes a `.figcraft` file as the server's operator and prints its id with an edit and a view link, on the data directory or through the running server, so a server with nobody at a desktop puts designs into its own sessions while agents stay confined to joining. Server administration rather than a reference-tool feature: percentages unchanged |
 | 2026-12-04 | patch | M3, #2931: a frame that doesn't clip its content drew its strokes over its children, so a child laid across its edge (an outlined text field's floating label) had the border cut through it. Such a frame now strokes under its children, on the canvas and in PNG/JPG/WebP, SVG, PDF and Vector Drawable exports; a clipping frame still strokes over them. Numbers unchanged. Tests: `frame_stroke_order_tests`. |
