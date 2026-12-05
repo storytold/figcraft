@@ -836,3 +836,18 @@ fn an_include_that_leaves_out_offered_assets_is_refused() {
     ex(&mut s, "node.set", json!({"id": k.card, "props": {"fill": "#cccccc"}}));
     ex(&mut s, "library.publish", json!({"include": [k.card]}));
 }
+
+/// The refusal names a left-out asset as it is called now, so that name works in `include` or
+/// `exclude`: a component renamed since the last version is not named by its old name.
+#[test]
+fn a_refusal_names_a_renamed_asset_by_its_current_name() {
+    let mut s = Session::new();
+    let k = kit(&mut s);
+    ex(&mut s, "library.publish", json!({}));
+    ex(&mut s, "node.set", json!({"id": k.button, "props": {"name": "Primary button"}}));
+    let e = s.execute("library.publish", &json!({"include": [k.card, "Brand"]})).unwrap_err().to_string();
+    assert!(e.contains("\"Primary button\""), "{e}");
+    assert!(!e.contains("\"Button\""), "{e}");
+    let r = ex(&mut s, "library.publish", json!({"include": [k.card, "Brand"], "exclude": ["Primary button"]}));
+    assert_eq!(r["components"], 1, "{r}");
+}
