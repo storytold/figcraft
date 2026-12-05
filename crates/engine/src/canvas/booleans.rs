@@ -16,13 +16,18 @@
 //!   operation with operands selected sets theirs; with one boolean group selected it sets the
 //!   group's (and every operand follows it again); otherwise the selection is wrapped in a new
 //!   boolean group ([`apply`]).
+//! - **One layer cutting many.** Subtract or Intersect each with the top layer gives every other
+//!   selected layer a boolean group of its own with the topmost one (a copy of it for all but one),
+//!   each painted like the layer it cuts ([`apply_each`]).
 
 use figcraft_doc::{BoolOp, Document, Node, NodeId, NodeKind};
 use figcraft_geom::BezPath;
 use serde_json::{Value, json};
 
-use crate::params::req_targets;
-use crate::{Result, Session};
+use crate::cmd::edit::{roots, z_sorted};
+use crate::cmd::structure::{take_look, wrap_boolean};
+use crate::params::{id_of, req_targets};
+use crate::{Result, Session, bad};
 
 /// Whether `id` is a boolean group.
 pub fn is_group(doc: &Document, id: NodeId) -> bool {
@@ -124,7 +129,7 @@ pub(crate) fn apply(s: &mut Session, cmd: &str, p: &Value, op: BoolOp) -> Result
         }
         return Ok(json!({"ids": ids, "operation": op}));
     }
-    let out = crate::cmd::structure::wrap_boolean(s, p, cmd, op)?;
+    let out = wrap_boolean(s, p, cmd, op)?;
     // Operands of a new group follow its operation.
     if let Some(g) = crate::params::id_of(&out["id"]) {
         let doc = s.doc_mut()?;
@@ -135,6 +140,42 @@ pub(crate) fn apply(s: &mut Session, cmd: &str, p: &Value, op: BoolOp) -> Result
         }
     }
     Ok(out)
+}
+
+/// `bool.subtractEach` / `bool.intersectEach`: the topmost of the layers cuts each of the others
+/// in a new boolean group of its own, in their stacking order just under where it was. The layer
+/// right beneath it is cut by the layer itself, every other one by a copy, and each group paints
+/// like the layer it cuts. The new groups end up selected.
+pub(crate) fn apply_each(s: &mut Session, cmd: &str, p: &Value, op: BoolOp) -> Result<Value> {
+    let ids = req_targets(cmd, s, p)?;
+    let doc = s.doc()?;
+    let mut items = z_sorted(doc, &roots(doc, &ids));
+    let Some(cutter) = items.pop().filter(|_| !items.is_empty()) else {
+        return Err(bad(cmd, "select the layers to cut and, on top of them, the layer that cuts them"));
+    };
+    let last = items.len() - 1;
+    let mut groups = Vec::with_capacity(items.len());
+    for (k, item) in items.into_iter().enumerate() {
+        let doc = s.doc_mut()?;
+        let tool = if k == last {
+            cutter
+        } else {
+            let parent = doc.get(cutter)?.parent.ok_or_else(|| bad(cmd, "a page can't cut layers"))?;
+            let under = doc.index_in_parent(cutter);
+            doc.duplicate_into(cutter, parent, under)?
+        };
+        let made = wrap_boolean(s, &json!({"ids": [item, tool]}), cmd, op)?;
+        let g = id_of(&made["id"]).ok_or_else(|| bad(cmd, "no boolean group was made"))?;
+        let doc = s.doc_mut()?;
+        let look = doc.get(item)?.clone();
+        take_look(doc.get_mut(g)?, &look);
+        for c in [item, tool] {
+            doc.get_mut(c)?.bool_op = None;
+        }
+        groups.push(g);
+    }
+    s.set_selection(groups.clone());
+    Ok(json!({"ids": groups, "operation": op}))
 }
 
 /// A boolean group's default name follows its operation; other names stay.

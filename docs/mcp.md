@@ -1533,6 +1533,11 @@ a subtracted hole reaches what's behind it); while the group or one of its opera
 operands are hit instead, so each can be picked. `bool.flatten` bakes the result. Only the operands from the edited one up are
 recombined during a drag (`figcraft_render::boolean`; timed by `cargo xtask bench`).
 
+`bool.subtractEach` / `bool.intersectEach {ids?}` take two or more layers and let the topmost cut
+each of the others in a new boolean group of its own (a copy of it for all but the layer right
+beneath it), painted like the layer it cuts and kept in the layers' stacking order; one undo step,
+the new groups are selected and returned as `ids`. Fewer than two layers are refused.
+
 ### Shape builder
 
 The selected shapes' outlines split the canvas into regions (areas covered by the same shapes).

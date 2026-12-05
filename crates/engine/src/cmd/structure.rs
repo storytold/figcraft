@@ -69,6 +69,12 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("bool.subtract", "Subtract selection", BOOL_PARAMS, true, |s, p| crate::booleans::apply(s, "bool.subtract", p, BoolOp::Subtract)),
         spec!("bool.intersect", "Intersect selection", BOOL_PARAMS, true, |s, p| crate::booleans::apply(s, "bool.intersect", p, BoolOp::Intersect)),
         spec!("bool.exclude", "Exclude selection", BOOL_PARAMS, true, |s, p| crate::booleans::apply(s, "bool.exclude", p, BoolOp::Exclude)),
+        spec!("bool.subtractEach", "Subtract top layer from each", BOOL_EACH_PARAMS, true, |s, p| {
+            crate::booleans::apply_each(s, "bool.subtractEach", p, BoolOp::Subtract)
+        }),
+        spec!("bool.intersectEach", "Intersect each with top layer", BOOL_EACH_PARAMS, true, |s, p| {
+            crate::booleans::apply_each(s, "bool.intersectEach", p, BoolOp::Intersect)
+        }),
         spec!("bool.flatten", "Flatten boolean", "{ids?}", true, flatten),
         spec!("vector.flatten", "Flatten", "{ids?}", true, flatten),
         spec!("vector.outlineStroke", "Outline stroke", "{ids?}", true, outline_stroke),
@@ -181,10 +187,20 @@ const SECTION_PAD: f64 = 40.0;
 
 /// What the boolean commands do with what they're given.
 const BOOL_PARAMS: &str = "{ids?} — layers inside boolean groups: sets their own operation (how each combines with the operands below it); one boolean group: sets its operation (every operand follows it); otherwise wraps the layers in a new boolean group";
+const BOOL_EACH_PARAMS: &str = "{ids?} (two or more layers: the topmost one cuts each of the others in its own new boolean group, which keeps that layer's look; groups, frames and the like count as one layer)";
 
 /// Wrap the selection in a new boolean group doing `op`.
 pub(crate) fn wrap_boolean(s: &mut Session, p: &Value, cmd: &str, op: BoolOp) -> Result<Value> {
     wrap(s, p, cmd, Wrap::Bool(op))
+}
+
+/// Boolean group `g` paints like `source`: its fills (the default shape fill when it has none),
+/// strokes and effects.
+pub(crate) fn take_look(g: &mut Node, source: &Node) {
+    g.fills = if source.fills.is_empty() { vec![Paint::solid(Color::DEFAULT_SHAPE)] } else { source.fills.clone() };
+    g.strokes = source.strokes.clone();
+    g.stroke = source.stroke.clone();
+    g.effects = source.effects.clone();
 }
 
 /// Wrap the selection in a new container at the topmost selected layer's place. Errors name `cmd`,
@@ -235,10 +251,7 @@ fn wrap(s: &mut Session, p: &Value, cmd: &str, w: Wrap) -> Result<Value> {
         // A boolean group looks like its top layer; a subtraction like the bottom one it cuts.
         let source = if op == BoolOp::Subtract { ids.first() } else { ids.last() };
         if let Some(first) = source.and_then(|i| doc.node(*i)) {
-            g.fills = if first.fills.is_empty() { vec![Paint::solid(Color::DEFAULT_SHAPE)] } else { first.fills.clone() };
-            g.strokes = first.strokes.clone();
-            g.stroke = first.stroke.clone();
-            g.effects = first.effects.clone();
+            take_look(&mut g, first);
         }
         g.blend = figcraft_color::BlendMode::Normal;
     }

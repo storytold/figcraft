@@ -1,0 +1,72 @@
+//! One layer cutting many (#3046): `bool.subtractEach` and `bool.intersectEach` give each layer
+//! beneath the top one a boolean group of its own that keeps its look and its place in the stack.
+
+use serde_json::json;
+
+use crate::Session;
+use crate::booleans_tests::{area, ex};
+use crate::params::id_of;
+use figcraft_doc::{BoolOp, NodeId, NodeKind};
+
+/// A red and a blue 100 × 100 square side by side under a green bar across their lower halves:
+/// (red, blue, bar).
+fn scene(s: &mut Session) -> (NodeId, NodeId, NodeId) {
+    let mut rect = |x: f64, y: f64, w: f64, fill: &str| {
+        id_of(&ex(s, "shape.rectangle", json!({"x": x, "y": y, "width": w, "height": 100, "props": {"fill": fill}}))["id"]).unwrap()
+    };
+    (rect(0.0, 0.0, 100.0, "#ff0000"), rect(200.0, 0.0, 100.0, "#0000ff"), rect(-50.0, 50.0, 400.0, "#00ff00"))
+}
+
+fn run_each(cmd: &str, op: BoolOp) {
+    let mut s = Session::new();
+    let (red, blue, bar) = scene(&mut s);
+    let doc = s.doc().unwrap();
+    let looks = [red, blue].map(|i| doc.node(i).unwrap().fills.clone());
+    let bar_fills = doc.node(bar).unwrap().fills.clone();
+    let page = doc.node(red).unwrap().parent.unwrap();
+    let r = ex(&mut s, cmd, json!({"ids": [bar, blue, red]}));
+    let groups: Vec<NodeId> = r["ids"].as_array().unwrap().iter().filter_map(id_of).collect();
+    assert_eq!(groups.len(), 2, "one group per layer beneath the bar: {r}");
+    assert_eq!(s.selection(), groups, "the new groups are selected");
+    let doc = s.doc().unwrap();
+    assert_eq!(doc.node(page).unwrap().children, groups, "the bar is used up and the groups keep the squares' order");
+    for (g, look) in groups.iter().zip(&looks) {
+        let n = doc.node(*g).unwrap();
+        assert!(matches!(n.kind, NodeKind::BooleanOp { op: o } if o == op));
+        assert_eq!(&n.fills, look, "each group paints like the layer it cuts");
+        assert_ne!(n.fills, bar_fills);
+        assert_eq!(n.children.len(), 2);
+        // Each square loses (or keeps only) the half the bar covers.
+        assert!((area(&s, *g) - 5000.0).abs() < 1.0, "{cmd}: {}", area(&s, *g));
+    }
+    // One undo step brings back the three layers.
+    s.undo().unwrap();
+    assert_eq!(s.doc().unwrap().node(page).unwrap().children, vec![red, blue, bar]);
+}
+
+#[test]
+fn the_top_layer_subtracts_from_each_layer_beneath() {
+    run_each("bool.subtractEach", BoolOp::Subtract);
+}
+
+#[test]
+fn the_top_layer_intersects_each_layer_beneath() {
+    run_each("bool.intersectEach", BoolOp::Intersect);
+}
+
+#[test]
+fn cutting_each_needs_two_layers_and_survives_junk() {
+    for cmd in ["bool.subtractEach", "bool.intersectEach"] {
+        let mut s = Session::new();
+        let (red, _, _) = scene(&mut s);
+        let before = s.doc().unwrap().node(red).unwrap().parent.and_then(|p| s.doc().unwrap().node(p)).unwrap().children.clone();
+        assert!(s.execute(cmd, &json!({"ids": [red]})).is_err(), "{cmd}: one layer has nothing to cut");
+        for j in [json!({}), json!(null), json!({"ids": "x"}), json!({"ids": [999_999]}), json!({"ids": [1e300, -1]})] {
+            if let Err(crate::EngineError::Internal { msg, .. }) = s.execute(cmd, &j) {
+                panic!("{cmd} panicked on {j}: {msg}");
+            }
+        }
+        let page = s.doc().unwrap().node(red).unwrap().parent.unwrap();
+        assert_eq!(s.doc().unwrap().node(page).unwrap().children, before, "{cmd}: refused calls change nothing");
+    }
+}
