@@ -83,6 +83,21 @@ fn cmd_marquee_selects_nested_layers() {
 }
 
 #[test]
+fn cmd_marquee_in_a_focus_view_skips_a_hidden_or_locked_frame() {
+    let mut s = Session::new();
+    let (f, g, [_, _, c], _) = scene(&mut s);
+    ex(&mut s, "dev.focus", json!({"id": f}));
+    let around = |s: &mut Session| sorted(marquee(s, (350.0, 210.0), (-10.0, -10.0), false, true));
+    assert_eq!(around(&mut s), sorted(vec![g, c]), "the focused frame wholly inside gives its layers");
+    for toggle in ["object.toggleLock", "object.toggleVisible"] {
+        ex(&mut s, toggle, json!({"ids": [f]}));
+        assert!(s.ds().unwrap().focused() == Some(f), "{toggle} leaves the focus view open");
+        assert_eq!(around(&mut s), Vec::<NodeId>::new(), "{toggle}: a plain marquee skips the frame, and so does Cmd/Ctrl");
+        ex(&mut s, toggle, json!({"ids": [f]}));
+    }
+}
+
+#[test]
 fn shift_marquee_toggles() {
     let mut s = Session::new();
     let (_, _, _, out) = scene(&mut s);

@@ -71,7 +71,11 @@ impl Session {
     pub(crate) fn marquee_selection(&self, r: Rect, within: Option<NodeId>, deep: bool, base: &[NodeId], additive: bool) -> Result<Vec<NodeId>> {
         let (doc, page) = (self.doc()?, self.page()?);
         let focused = self.ds()?.focused();
+        // A focused frame that is hidden or locked, or inside such a layer, offers nothing, as it
+        // does to a plain marquee, which walks from the page.
+        let open = |f: NodeId| std::iter::once(f).chain(doc.ancestors(f)).filter_map(|a| doc.node(a)).all(|n| n.visible && !n.locked);
         let mut hits = match (deep, focused) {
+            (true, Some(f)) if !open(f) => Vec::new(),
             (true, _) => figcraft_doc::geometry::marquee_deep(doc, focused.unwrap_or(page), r),
             (false, Some(f)) => figcraft_doc::geometry::marquee(doc, page, r, Some(f)),
             (false, None) => {
