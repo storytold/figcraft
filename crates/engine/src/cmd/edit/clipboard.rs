@@ -436,12 +436,13 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                         let seen = tb.intersect(vr);
                         // Kept only where it shows when any of the frame does: a tall frame scrolled
                         // to its end hides its top (#3035).
+                        // Overlap along one axis; a straight line's zero length counts on the edges.
+                        let meets = |a0: f64, a1: f64, b0: f64, b1: f64| if a1 > a0 { a0 < b1 && b0 < a1 } else { b0 <= a0 && a0 <= b1 };
                         let fits = |(x, y): (f64, f64)| {
                             let r = figcraft_geom::Rect::new(x, y, x + b.width(), y + b.height());
                             tb.contains(r.origin())
                                 && tb.contains(figcraft_geom::Point::new(r.x1, r.y1))
-                                // Edges count: a straight line's bounds have no area.
-                                && (seen.is_zero_area() || (r.x0 <= vr.x1 && vr.x0 <= r.x1 && r.y0 <= vr.y1 && vr.y0 <= r.y1))
+                                && (seen.is_zero_area() || (meets(r.x0, r.x1, vr.x0, vr.x1) && meets(r.y0, r.y1, vr.y0, vr.y1)))
                         };
                         // Copied from inside a frame: the same place in this one, when it fits (#2967).
                         let same_place =

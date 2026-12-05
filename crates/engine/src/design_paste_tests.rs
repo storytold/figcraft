@@ -269,3 +269,17 @@ fn paste_of_a_line_into_a_frame_in_view_keeps_its_place() {
     let b = s.doc().unwrap().world_bounds(c).unwrap();
     assert_eq!((b.x0, b.y0), (100.0, 100.0));
 }
+
+// Touching the view's edge isn't showing: such a copy moves into view (#3035).
+#[test]
+fn paste_touching_the_views_edge_moves_into_view() {
+    let mut s = Session::new();
+    copied_rect(&mut s);
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 500, "height": 2000})).unwrap());
+    s.execute("select.set", &json!({"ids": [f]})).unwrap();
+    let vh = s.ds().unwrap().view.vh;
+    s.execute("view.set", &json!({"zoom": 1, "cx": 250, "cy": 150.0 + vh / 2.0})).unwrap();
+    let c = pasted(&mut s);
+    let b = s.doc().unwrap().world_bounds(c).unwrap();
+    assert!(b.y0 >= s.ds().unwrap().view.origin().1, "{b:?}");
+}
