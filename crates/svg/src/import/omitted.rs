@@ -16,10 +16,10 @@ use craft_svg::tree::{self, usvg};
 /// too. Parsed, so a comment holding `<image>` or spaces around `=` don't count.
 ///
 /// It follows usvg where that is cheap: an element in the SVG namespace or none, the unprefixed
-/// `href` over `xlink:href`, and no image under `display="none"` (attribute or `style`). It goes no
-/// further: an image in `<defs>`, a `<symbol>` nothing uses, a `<use>` target, a mask or a pattern
-/// is still counted, and so is left-out content anywhere. Such a false omission errs the safe way,
-/// since it only makes a paste prefer the complete clipboard bitmap.
+/// `href` over `xlink:href`, and nothing under `display="none"` (attribute or `style`). It goes no
+/// further: an image or left-out element in `<defs>`, a `<symbol>` nothing uses, a `<use>` target,
+/// a mask or a pattern is still counted. Such a false omission errs the safe way, since it only
+/// makes a paste prefer the complete clipboard bitmap.
 pub(super) fn drops_content(svg: &[u8], limits: &tree::Limits) -> bool {
     use usvg::roxmltree::{Document, Node, ParsingOptions};
     const SVG_NS: &str = "http://www.w3.org/2000/svg";
@@ -39,18 +39,21 @@ pub(super) fn drops_content(svg: &[u8], limits: &tree::Limits) -> bool {
     // and the others draw nothing in a static copy).
     const LEFT_OUT: &[&str] = &["canvas", "foreignObject", "iframe", "video"];
     let Ok(text) = std::str::from_utf8(svg) else { return false };
-    let Ok(checked) = tree::preflight(text, limits) else { return false };
-    if checked.unsupported_elements().iter().any(|(name, _)| LEFT_OUT.contains(name)) {
-        return true;
+    if tree::preflight(text, limits).is_err() {
+        return false;
     }
     // The same text with the same options as the preflight that just passed, so this parse is bounded too.
     let Ok(doc) = Document::parse_with_options(text, ParsingOptions { allow_dtd: limits.allow_dtd, ..ParsingOptions::default() }) else {
         return false;
     };
     doc.descendants()
-        .filter(|n| n.is_element() && n.tag_name().name() == "image" && matches!(n.tag_name().namespace(), None | Some(SVG_NS)))
+        .filter(|n| n.is_element() && matches!(n.tag_name().namespace(), None | Some(SVG_NS)))
+        .filter(|n| n.tag_name().name() == "image" || LEFT_OUT.contains(&n.tag_name().name()))
         .filter(|n| !hidden(*n))
         .any(|n| {
+            if n.tag_name().name() != "image" {
+                return true;
+            }
             let find = |ns: Option<&str>| n.attributes().find(|a| a.name() == "href" && a.namespace() == ns).map(|a| a.value());
             let Some(href) = find(None).or_else(|| find(Some(XLINK_NS))) else { return false };
             match data_url::DataUrl::process(href.trim()) {

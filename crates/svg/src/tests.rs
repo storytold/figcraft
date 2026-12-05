@@ -117,6 +117,8 @@ fn content_the_tree_never_holds_is_left_out_but_text_and_scripts_are_not() {
     let foreign = svg(r#"<foreignObject x="4" width="4" height="4"><div xmlns="http://www.w3.org/1999/xhtml">Hi</div></foreignObject>"#);
     assert_eq!(layers(&foreign), Some(false), "a foreignObject isn't imported, so the layers aren't the whole copy");
     assert_eq!(layers(&svg("<script>1</script>")), Some(true), "a script draws nothing");
+    let hidden = svg(r#"<g style="display: none"><foreignObject x="4" width="4" height="4"/></g>"#);
+    assert_eq!(layers(&hidden), Some(true), "a hidden foreignObject draws nothing, so nothing is left out");
 }
 
 #[test]
