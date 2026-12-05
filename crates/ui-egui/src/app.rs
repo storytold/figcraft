@@ -198,6 +198,7 @@ impl FigApp {
         // its acknowledgement for the presented pass but never replays the input (its side effects
         // already happened and would otherwise duplicate).
         self.end_input_frame(&ctx);
+        crate::home::joined::drop_forgotten(self);
         // Plugins installed, removed or set up are kept at once: a crash doesn't lose them.
         // So are the owner tokens of files put online, and preferences a command keeps at once.
         if std::mem::take(&mut self.session.plugins.unsaved)
@@ -506,6 +507,7 @@ impl FigApp {
         // changed), from the window with its file.
         let windows = &self.windows;
         self.session.live_sync_in(|uid| uid.map_or(0, |u| windows.of(u)) == windows.current);
+        crate::home::joined::capture(self, &ctx, ctx.input(|i| i.time));
         if self.session.live_backlog() {
             ctx.request_repaint();
         }

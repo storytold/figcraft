@@ -679,6 +679,10 @@ pub(crate) fn remembering(last: Arc<Mutex<Option<PathBuf>>>, pick: DialogFuture,
 }
 
 impl Services for Desktop {
+    fn joined_previews_dir(&self) -> Option<PathBuf> {
+        Some(config_dir()?.join("joined-previews"))
+    }
+
     fn agent_config_path(&self) -> Option<std::path::PathBuf> {
         crate::services::config_dir().map(|d| d.join("agents.json"))
     }

@@ -415,6 +415,8 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
     let mut tmp = path.to_path_buf();
     tmp.set_extension("json.tmp");
+    // A temp file left by an earlier run keeps its mode through `truncate`, so it goes first.
+    let _ = std::fs::remove_file(&tmp);
     {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
@@ -495,6 +497,24 @@ mod tests {
         assert_eq!(back.providers[0].reasoning, Reasoning::Medium);
         assert_eq!(back.providers[0].price_out, 6.0);
         assert_eq!(back.variants, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_file_is_owner_only_whatever_was_there_before() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("figcraft-agent-replace-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("preview.png");
+        for old in [path.clone(), dir.join("preview.json.tmp")] {
+            std::fs::write(&old, b"old").expect("write");
+            std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        }
+        write_private(&path, b"new").expect("written");
+        let mode = std::fs::metadata(&path).map(|m| m.permissions().mode()).unwrap_or(0);
+        assert_eq!(mode & 0o777, 0o600, "a world-readable file or stale temp file doesn't leak its mode");
+        assert_eq!(std::fs::read(&path).ok().as_deref(), Some(&b"new"[..]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

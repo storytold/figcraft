@@ -146,3 +146,116 @@ fn a_session_that_ended_stays_on_its_tab_until_dismissed() {
     assert!(!crate::tabs::live_lost(&h.app, uid));
     assert_eq!(h.app.session.live().status, Status::Off);
 }
+
+/// The Online section with one session remembered, and the frames it painted.
+fn online_section(h: &mut Harness) -> Vec<egui::Shape> {
+    h.app.session.prefs.joined_files = vec![figcraft_engine::joined::JoinedFile {
+        address: "127.0.0.1:47900".into(),
+        file: "f".into(),
+        name: "Team file".into(),
+        link: LINK.into(),
+        access: "edit".into(),
+        opened: 1,
+    }];
+    h.app.ui.home = true;
+    h.app.ui.home_view.section = crate::home::Section::Online;
+    h.frames(3)
+}
+
+#[test]
+fn a_joined_session_shows_on_the_home_screen_and_a_click_joins_it_again() {
+    let (mut h, _) = Harness::new();
+    let shapes = online_section(&mut h);
+    assert!(has_text(&shapes, "Sessions you joined") && has_text(&shapes, "Team file"));
+    assert!(!has_text(&shapes, "Server not reachable"), "not until a server has answered");
+    h.click(text_center(&shapes, "Team file"));
+    assert_eq!(h.app.session.live().status, Status::Connecting);
+    assert!(h.app.ui.live.home_join.is_some());
+}
+
+#[test]
+fn a_card_says_why_a_session_cant_be_reached() {
+    use figcraft_engine::live::Reach;
+    let (mut h, _) = Harness::new();
+    online_section(&mut h);
+    for (reach, said, not) in
+        [(Reach::ServerDown, "Server not reachable", "You're offline"), (Reach::NoNetwork, "You're offline", "Server not reachable")]
+    {
+        h.app.session.live.reach.insert("127.0.0.1:47900".into(), reach);
+        let shapes = h.frames(2);
+        assert!(has_text(&shapes, said) && !has_text(&shapes, not));
+    }
+    h.app.session.live.reach.insert("127.0.0.1:47900".into(), Reach::Online);
+    let shapes = h.frames(2);
+    assert!(!has_text(&shapes, "Server not reachable") && !has_text(&shapes, "You're offline"));
+}
+
+#[test]
+fn previews_of_sessions_no_longer_listed_are_removed() {
+    let dir = std::env::temp_dir().join(format!("figcraft-joined-previews-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let kept = figcraft_engine::joined::JoinedFile { address: "a:1".into(), file: "f".into(), ..Default::default() };
+    let (mine, old) = (dir.join(format!("{}.png", kept.preview_key())), dir.join("0123456789abcdef.png"));
+    let unfinished = dir.join("0123456789abcdef.json.tmp");
+    let (text, picture) = (dir.join("0123456789abcdef.txt"), dir.join("holiday.png"));
+    for p in [&mine, &old, &unfinished, &text, &picture] {
+        std::fs::write(p, b"x").unwrap();
+    }
+    crate::home::joined::prune_previews(&dir, &[kept]);
+    assert!(mine.exists() && !old.exists() && !unfinished.exists());
+    assert!(text.exists() && picture.exists(), "what isn't named as a preview stays");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Keeps joined sessions' previews in a folder of the test's own.
+struct PreviewDir(std::path::PathBuf);
+
+impl crate::Services for PreviewDir {
+    fn joined_previews_dir(&self) -> Option<std::path::PathBuf> {
+        Some(self.0.clone())
+    }
+}
+
+#[test]
+fn forgetting_by_command_removes_the_preview_too() {
+    let dir = std::env::temp_dir().join(format!("figcraft-joined-forget-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut h, _) = Harness::new();
+    h.app.services = Box::new(PreviewDir(dir.clone()));
+    let file = figcraft_engine::joined::JoinedFile { address: "a:1".into(), file: "f".into(), link: LINK.into(), ..Default::default() };
+    let preview = dir.join(format!("{}.png", file.preview_key()));
+    let unfinished = dir.join(format!("{}.json.tmp", file.preview_key()));
+    std::fs::write(&preview, b"x").unwrap();
+    std::fs::write(&unfinished, b"x").unwrap();
+    h.app.session.prefs.joined_files.push(file);
+    // As an agent or the control channel would: not from the Home card, and Home isn't showing.
+    h.app.ui.home = false;
+    h.app.run("collab.forgetJoined", json!({"file": "f"})).expect("forgotten");
+    h.frames(1);
+    assert!(!preview.exists() && !unfinished.exists(), "a forgotten session's pixels don't stay on disk, nor an unfinished write's");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_preview_that_cant_be_removed_is_tried_again() {
+    let dir = std::env::temp_dir().join(format!("figcraft-joined-retry-{}", std::process::id()));
+    let (mut h, _) = Harness::new();
+    h.app.services = Box::new(PreviewDir(dir.clone()));
+    let file = figcraft_engine::joined::JoinedFile { address: "a:1".into(), file: "f".into(), link: LINK.into(), ..Default::default() };
+    // A folder where the preview is: removing it as a file fails on every platform.
+    let preview = dir.join(format!("{}.png", file.preview_key()));
+    std::fs::create_dir_all(&preview).unwrap();
+    let unfinished = dir.join(format!("{}.json.tmp", file.preview_key()));
+    std::fs::write(&unfinished, b"x").unwrap();
+    h.app.session.prefs.joined_files.push(file);
+    h.app.ui.home = false;
+    h.app.run("collab.forgetJoined", json!({"file": "f"})).expect("forgotten");
+    h.frames(2);
+    assert!(preview.exists() && !h.app.session.live.forgotten_previews.is_empty(), "still waiting to be removed");
+    assert!(!unfinished.exists(), "what can be removed is, though the preview can't be");
+    std::fs::remove_dir(&preview).unwrap();
+    std::fs::write(&preview, b"x").unwrap();
+    h.frames(1);
+    assert!(!preview.exists() && h.app.session.live.forgotten_previews.is_empty(), "removed once it can be");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

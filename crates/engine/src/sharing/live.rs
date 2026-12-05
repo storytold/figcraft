@@ -73,8 +73,8 @@ pub(crate) use join::start_join;
 pub use join::{can_remove_people, specs};
 pub use types::{
     Bind, DEFAULT_SERVER, Event, HostOptions, HttpResponse, LiveLink, MAX_NAME, MAX_PEERS, MAX_SELECTION, MAX_WEB_BYTES, NO_HOSTING, NO_HTTP,
-    NO_SESSION, NO_WEB, NetReply, NetRequest, ONLINE_OFF, PEOPLE, PageInfo, PublishOptions, Published, Role, SessionId, SessionInfo, Share, Shared,
-    SharedLink, Status, TOO_LARGE_TO_JOIN, Upload, Via, WayIn, WebPage, join_target, parse_color,
+    NO_SESSION, NO_WEB, NetReply, NetRequest, ONLINE_OFF, PEOPLE, PageInfo, PublishOptions, Published, Reach, Role, SessionId, SessionInfo, Share,
+    Shared, SharedLink, Status, TOO_LARGE_TO_JOIN, Upload, Via, WayIn, WebPage, join_target, parse_color,
 };
 
 /// The view a follow last applied: any other view means the user moved.
@@ -160,6 +160,12 @@ pub struct Live {
     unconfirmed_since: Option<web_time::Instant>,
     /// A publish stopped before the server had the file: its failure is the upload's.
     publish_failed: bool,
+    /// The invite link a join was started with (it holds the token: never shown), so a join on
+    /// its way, before the welcome says what it is, isn't started twice.
+    pub(crate) joining: Option<String>,
+    /// It is on Home ▸ Online's list already (see [`Session::joined_record`]): a reconnect doesn't
+    /// put back a session forgotten while you're in it.
+    remembered: bool,
 }
 
 /// What's kept of a session you joined once it can't go on by itself. The tab stays yours to work
@@ -230,6 +236,7 @@ impl Live {
             share: self.share.take(),
             stranded: Some(held),
             confirmed_at: self.confirmed_at,
+            remembered: self.remembered,
             ..Live::default()
         };
     }
@@ -342,6 +349,11 @@ pub struct Lives {
     /// The team list of the server in Preferences, as it answered at the last `collab.files
     /// {refresh}` ([`crate::team`]).
     pub team: Option<crate::team::Team>,
+    /// Whether each server of a session you joined could be reached when last asked, by address.
+    pub reach: BTreeMap<String, Reach>,
+    /// Preview keys of joined sessions forgotten since the app last removed their cached
+    /// previews (`collab.forgetJoined`, from any surface).
+    pub forgotten_previews: Vec<String>,
     /// Recovery copies of your online files waiting for their file to arrive from its server
     /// (`collab.recoverFile`).
     pub(crate) recovering: Vec<crate::online::Recovering>,
@@ -427,7 +439,7 @@ impl Lives {
         let link = self.link.as_deref_mut().ok_or_else(|| unavailable(cmd))?;
         if let Some(roots) = crate::file_access::current() {
             let allowed = target.is_some_and(|t| match cmd {
-                "collab.join" | "collab.reconnect" => link.automation_join_allowed(t, roots.allowed_servers()),
+                "collab.join" | "collab.reconnect" | "collab.openJoined" => link.automation_join_allowed(t, roots.allowed_servers()),
                 "collab.publish" | "collab.share" => link.automation_server_allowed(t, roots.allowed_servers()),
                 _ => false,
             });
