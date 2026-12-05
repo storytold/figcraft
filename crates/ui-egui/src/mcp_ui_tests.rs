@@ -319,6 +319,25 @@ fn pref_mcp_over_the_control_channel_applies_to_the_running_server() {
     assert_eq!(log.saved.last().map(|p| (p.mcp_enabled, p.mcp_port)), Some((true, 47912)));
 }
 
+/// Turning a stopped server on at a port another program holds fails the command, through the
+/// control channel and the app alike. The setting is saved as asked, so the next start retries.
+#[test]
+fn a_failed_first_start_reports_the_bind_error() {
+    let log = Arc::new(Mutex::new(McpLog { listening: Some(0), occupied: Some(7979), ..McpLog::default() }));
+    let mut u = Ui::new(Session::new());
+    u.app.services = Box::new(MockMcpServices(log.clone()));
+    let ctx = egui::Context::default();
+    let params = json!({"command": "pref.mcp", "params": {"enabled": true, "port": 7979}});
+    let err = crate::control::handle(&mut u.app, &ctx, "engine.execute", &params).unwrap_err();
+    assert!(err.contains("can't bind 127.0.0.1:7979"), "{err}");
+    assert_eq!(log.lock().unwrap().saved.last().map(|p| (p.mcp_enabled, p.mcp_port)), Some((true, 7979)));
+
+    u.app.ui.last_error = None;
+    assert!(u.app.run("pref.mcp", json!({"enabled": true, "port": 7979})).is_none());
+    assert!(u.app.ui.last_error.as_deref().is_some_and(|e| e.contains("can't bind 127.0.0.1:7979")), "{:?}", u.app.ui.last_error);
+    assert_eq!(u.app.session.prefs.mcp_port, 7979);
+}
+
 /// A move to a port another program holds keeps the server on its old port, and the saved setting
 /// stays on that port too, so the next start doesn't lose the working server.
 #[test]

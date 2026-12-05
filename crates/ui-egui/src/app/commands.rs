@@ -1,4 +1,4 @@
-use super::{
+﻿use super::{
     Done, FigApp, LeftTab, MobilePanel, NodeId, PANEL_DEFAULT, RightTab, Value, comments, dev_compare, dialogs, home, import_report, json, layers,
     live, menus, missing_fonts, plugins_ui, present, tabs, updates_ui, versions,
 };
@@ -30,13 +30,16 @@ impl FigApp {
 
     /// Apply the `pref.mcp` settings to the local server and save them. A move to a port that can't
     /// be bound keeps the server on its old port, so the setting goes back to that port too (a
-    /// restart would otherwise lose the working server), and the bind error is returned.
+    /// restart would otherwise lose the working server), and the bind error is returned. A first
+    /// start that can't bind returns the error too; the setting stays on, so the next start retries.
     pub(crate) fn apply_mcp_prefs(&mut self) -> Result<(), figcraft_engine::EngineError> {
         let (enabled, port) = (self.session.prefs.mcp_enabled, self.session.prefs.mcp_port);
         self.services.mcp_server_apply(enabled, port);
         let kept = match self.services.mcp_server_status() {
-            Some((listening, _, Some(err))) if enabled && listening != 0 && listening != port => {
-                self.session.prefs.mcp_port = listening;
+            Some((listening, _, Some(err))) if enabled && listening != port => {
+                if listening != 0 {
+                    self.session.prefs.mcp_port = listening;
+                }
                 Err(figcraft_engine::EngineError::Other(err))
             }
             _ => Ok(()),
@@ -55,7 +58,7 @@ impl FigApp {
     }
 
     /// Record the file the window drawing now shows, with a monotonic generation that changes on
-    /// every switch (an A→B→A switch is two generations, never the admitted one again).
+    /// every switch (an Aâ†’Bâ†’A switch is two generations, never the admitted one again).
     pub(crate) fn observe_presentation(&mut self) {
         let window = self.windows.current;
         self.windows.presentation(&self.session, window);
