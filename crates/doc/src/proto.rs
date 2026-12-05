@@ -33,6 +33,12 @@ pub enum Trigger {
     KeyPress {
         key: String,
     },
+    /// The layer's video came to its end (each time round when it loops).
+    AfterVideoEnds,
+    /// The layer's video reached `secs` seconds in (each time round when it loops).
+    VideoTime {
+        secs: f64,
+    },
 }
 
 impl Trigger {
@@ -50,6 +56,8 @@ impl Trigger {
             // A controller button names itself ("Gamepad A").
             Trigger::KeyPress { key } if is_gamepad_button(key) => key.clone(),
             Trigger::KeyPress { key } => format!("Key/Gamepad {key}"),
+            Trigger::AfterVideoEnds => "After video ends".into(),
+            Trigger::VideoTime { secs } => format!("Video reaches {secs}s"),
         }
     }
 
@@ -639,6 +647,69 @@ pub enum Action {
     Conditional {
         blocks: Vec<ConditionalBlock>,
     },
+    /// Play, pause, mute or skip the video of layer `dest` (FigCraft plays no sound: mute is
+    /// state only). `secs`: how far a skip goes, or where Skip to goes.
+    Video {
+        dest: NodeId,
+        op: VideoOp,
+        #[serde(default, skip_serializing_if = "is_zero_secs")]
+        secs: f64,
+    },
+}
+
+/// What a video action does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VideoOp {
+    PlayPause,
+    Play,
+    Pause,
+    MuteUnmute,
+    Mute,
+    Unmute,
+    SkipForward,
+    SkipBackward,
+    SkipTo,
+}
+
+impl VideoOp {
+    pub const ALL: [VideoOp; 9] = [
+        VideoOp::PlayPause,
+        VideoOp::Play,
+        VideoOp::Pause,
+        VideoOp::MuteUnmute,
+        VideoOp::Mute,
+        VideoOp::Unmute,
+        VideoOp::SkipForward,
+        VideoOp::SkipBackward,
+        VideoOp::SkipTo,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            VideoOp::PlayPause => "Play/pause video",
+            VideoOp::Play => "Play video",
+            VideoOp::Pause => "Pause video",
+            VideoOp::MuteUnmute => "Mute/unmute video",
+            VideoOp::Mute => "Mute video",
+            VideoOp::Unmute => "Unmute video",
+            VideoOp::SkipForward => "Skip video forward",
+            VideoOp::SkipBackward => "Skip video backward",
+            VideoOp::SkipTo => "Skip video to time",
+        }
+    }
+
+    /// The op takes a number of seconds.
+    pub fn takes_secs(self) -> bool {
+        matches!(self, VideoOp::SkipForward | VideoOp::SkipBackward | VideoOp::SkipTo)
+    }
+}
+
+/// Most seconds a video trigger or action names (a day).
+pub const MAX_VIDEO_SECS: f64 = 86_400.0;
+
+fn is_zero_secs(v: &f64) -> bool {
+    *v == 0.0
 }
 
 /// One branch of a conditional action.
@@ -744,6 +815,7 @@ impl Action {
             Action::SetVariable { .. } => "Set variable",
             Action::SetVariableMode { .. } => "Set variable mode",
             Action::Conditional { .. } => "Conditional",
+            Action::Video { op, .. } => op.label(),
         }
     }
 
@@ -768,7 +840,8 @@ impl Action {
             | Action::ScrollTo { dest, .. }
             | Action::OpenOverlay { dest, .. }
             | Action::SwapOverlay { dest }
-            | Action::ChangeTo { dest } => Some(*dest),
+            | Action::ChangeTo { dest }
+            | Action::Video { dest, .. } => Some(*dest),
             _ => None,
         }
     }

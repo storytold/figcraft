@@ -654,6 +654,8 @@ mod proto_html_tests;
 #[cfg(test)]
 mod proto_link_tests;
 #[cfg(test)]
+mod proto_media_tests;
+#[cfg(test)]
 mod proto_multi_tests;
 #[cfg(test)]
 mod proto_overlay_anchor_tests;
