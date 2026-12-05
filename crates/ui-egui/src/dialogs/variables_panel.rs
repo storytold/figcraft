@@ -89,6 +89,8 @@ pub struct Editor {
     sort_keys: Option<SortKeys>,
     /// The variables a drag in the table carries (ids, in table order); empty = no drag.
     drag: Vec<String>,
+    /// The group a drag in the sidebar carries ("color/brand").
+    group_drag: Option<String>,
     /// The variables the compact "Edit variables" editor is open on (empty = closed).
     bulk_edit: Vec<String>,
     /// That editor's tab: 0 Details, 1 Scope.
@@ -624,15 +626,30 @@ fn group_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
     if list.is_empty() {
         return;
     }
+    // Escape cancels a group drag (and goes no further); so does one whose release the sidebar
+    // never saw.
+    if st.group_drag.is_some()
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) || !(i.pointer.primary_down() || i.pointer.any_released()))
+    {
+        st.group_drag = None;
+    }
+    let (pos, released) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.any_released()));
+    let clip = ui.clip_rect();
     let rows = std::iter::once(None).chain(list.iter().map(Some));
     for g in rows {
-        let (r, resp) = ui.allocate_exact_size(vec2(SIDEBAR_W, 26.0), Sense::click());
-        let r = r.shrink2(vec2(8.0, 0.0));
+        // A group drags (onto another, to nest in it); every row takes drops.
+        let sense = if view.editable() && g.is_some() { Sense::click_and_drag() } else { Sense::click() };
+        let (slot, resp) = ui.allocate_exact_size(vec2(SIDEBAR_W, 26.0), sense);
+        let r = slot.shrink2(vec2(8.0, 0.0));
         let on = st.group.as_ref() == g;
         if on {
             ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
         } else if resp.hovered() {
             ui.painter().rect_stroke(r, CornerRadius::same(5), Stroke::new(1.0, t.border), StrokeKind::Inside);
+        }
+        if view.editable() && pos.is_some_and(|p| clip.contains(p) && slot.contains(p)) {
+            let onto = g.map_or("", String::as_str);
+            drop_on_group(app, ui, view, coll, &members, (onto, r), st);
         }
         let depth = g.map_or(0, |g| g.matches('/').count());
         let x = r.min.x + 20.0 + depth as f32 * 12.0;
@@ -661,6 +678,9 @@ fn group_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
         if !view.editable() {
             continue;
         }
+        if resp.drag_started() {
+            st.group_drag = Some(g.clone());
+        }
         if resp.double_clicked() {
             start_rename(st, target.clone());
         }
@@ -688,6 +708,47 @@ fn group_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
             }
         });
     }
+    // The dragged group's name follows the pointer.
+    if let (Some(dg), Some(p)) = (st.group_drag.as_deref(), pos) {
+        let galley = ui.painter().layout_no_wrap(dg.rsplit('/').next().unwrap_or(dg).to_string(), regular(11.0), t.text);
+        widgets::drag_ghost(ui.ctx(), p, galley);
+    }
+    if released {
+        st.group_drag = None;
+    }
+}
+
+/// The pointer is over the sidebar row of group `onto` ("" = All variables, the top level) at
+/// `r`: while something it can take is dragged there, the row is outlined, and a release drops it.
+/// Variables from the table go into the group, first (see [`drop_plan`]); a group nests in it (see
+/// [`group_drop`]), and the table keeps showing the group it showed. Each drop is one undo step.
+fn drop_on_group(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, members: &[&Variable], (onto, r): (&str, Rect), st: &mut Editor) {
+    let released = ui.input(|i| i.pointer.any_released());
+    let outline = |ui: &Ui| {
+        ui.painter().rect_stroke(r, CornerRadius::same(5), Stroke::new(1.0, Tokens::get(ui.ctx()).accent), StrokeKind::Inside);
+    };
+    if !st.drag.is_empty() {
+        let first = members.iter().copied().find(|v| group_of(&v.name) == onto);
+        let Some(steps) = drop_plan(view.vars, coll, &st.drag, onto, first.map(|v| (v, false))) else { return };
+        outline(ui);
+        if released {
+            st.drag.clear();
+            app.run("command.batch", json!({"label": "Move variables", "commands": steps}));
+        }
+    } else if let Some(dg) = st.group_drag.clone()
+        && let Some((to, moves)) = group_drop(members, &dg, onto)
+    {
+        outline(ui);
+        if released {
+            st.group_drag = None;
+            let steps: Vec<Value> =
+                moves.iter().map(|(id, name)| json!({"command": "variable.update", "params": {"variable": id, "name": name}})).collect();
+            let shown = st.group.as_deref().filter(|s| *s == dg || s.starts_with(&format!("{dg}/"))).map(|s| format!("{to}{}", &s[dg.len()..]));
+            if app.run("command.batch", json!({"label": "Move group", "commands": steps})).is_some() && shown.is_some() {
+                st.group = shown;
+            }
+        }
+    }
 }
 
 /// What renaming group `g` (of the variables `members`) to `new` does: the group's new path and
@@ -713,6 +774,30 @@ fn group_renames(members: &[&Variable], g: &str, new: &str) -> Option<(String, V
     // A longer name can only be one a shorter one moves to: rename those out of the way first.
     moved.sort_by_key(|(_, rest)| std::cmp::Reverse(rest.len()));
     Some((renamed.clone(), moved.into_iter().map(|(v, rest)| (v.id.clone(), format!("{renamed}/{rest}"))).collect()))
+}
+
+/// What dropping group `g` (of the variables `members`) on group `onto` in the sidebar does (""
+/// = All variables, the top level): the group's new path, which keeps its last part (the next free
+/// number when `onto` already holds that name), and each variable's (id, new name), deepest name
+/// first. None when it is already there, when `onto` is `g` or inside it, or when an inherited
+/// variable (named in the collection it extends) would move.
+fn group_drop(members: &[&Variable], g: &str, onto: &str) -> Option<(String, Vec<(String, String)>)> {
+    if onto == g || onto.starts_with(&format!("{g}/")) || group_of(g) == onto {
+        return None;
+    }
+    let path = |n: &str| if onto.is_empty() { n.to_string() } else { format!("{onto}/{n}") };
+    let leaf = unique(g.rsplit('/').next().unwrap_or(g), |n| {
+        let full = path(n);
+        members.iter().any(|v| v.name == full || v.name.starts_with(&format!("{full}/")))
+    });
+    let to = path(&leaf);
+    let prefix = format!("{g}/");
+    let mut moved: Vec<(&Variable, &str)> = members.iter().filter_map(|v| Some((*v, v.name.strip_prefix(&prefix)?))).collect();
+    if moved.is_empty() || moved.iter().any(|(v, _)| v.extends.is_some()) {
+        return None;
+    }
+    moved.sort_by_key(|(_, rest)| std::cmp::Reverse(rest.len()));
+    Some((to.clone(), moved.into_iter().map(|(v, rest)| (v.id.clone(), format!("{to}/{rest}"))).collect()))
 }
 
 /// Rename group `g` of a collection (its variables `members`) to `new` (see [`group_renames`]):
@@ -1061,7 +1146,7 @@ fn drag_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, rows
         let (v, r) = rows.iter().find(|(_, r)| r.x_range().contains(p.x) && (r.min.y..r.max.y).contains(&p.y))?;
         Some((*v, *r, p.y >= r.center().y))
     });
-    let plan = over.and_then(|(v, _, after)| drop_plan(view.vars, coll, &st.drag, v, after));
+    let plan = over.and_then(|(v, _, after)| drop_plan(view.vars, coll, &st.drag, group_of(&v.name), Some((v, after))));
     if let (Some((_, r, after)), Some(_)) = (over, &plan) {
         let y = if after { r.max.y } else { r.min.y };
         // The first and last rows' lines stay inside the table's view.
@@ -1084,12 +1169,12 @@ fn drag_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, rows
     }
 }
 
-/// The commands that put the variables `ids` of `coll` before row `at` (or `after` it), in its
-/// group: a rename for each one that comes from another group, keeping the last part of its name
-/// (a name taken there gets the next free number), then the move, which keeps their stored order.
-/// None when nothing would change, or when an inherited variable (named in the collection it
-/// extends) would change group.
-fn drop_plan(vars: &Variables, coll: &Collection, ids: &[String], at: &Variable, after: bool) -> Option<Vec<Value>> {
+/// The commands that put the variables `ids` of `coll` in group `g` ("" = the top level), before
+/// variable `at` (or `after` it) when one is given, else where they are: a rename for each one that
+/// comes from another group, keeping the last part of its name (a name taken there gets the next
+/// free number), then the move, which keeps their stored order. None when nothing would change, or
+/// when an inherited variable (named in the collection it extends) would change group.
+fn drop_plan(vars: &Variables, coll: &Collection, ids: &[String], g: &str, at: Option<(&Variable, bool)>) -> Option<Vec<Value>> {
     let stored: Vec<&Variable> = vars.variables.iter().filter(|v| v.collection == coll.id).collect();
     let moved = |v: &Variable| ids.contains(&v.id);
     let carried: Vec<&str> = stored.iter().filter(|v| moved(v)).map(|v| v.id.as_str()).collect();
@@ -1097,9 +1182,11 @@ fn drop_plan(vars: &Variables, coll: &Collection, ids: &[String], at: &Variable,
         return None;
     }
     // Before the first variable that stays, from the row's place (or the one after it) on.
-    let from = stored.iter().position(|v| v.id == at.id)? + usize::from(after);
-    let before = stored.get(from..).unwrap_or_default().iter().find(|v| !moved(v)).map(|v| v.id.as_str());
-    let g = group_of(&at.name);
+    let from = match at {
+        Some((at, after)) => Some(stored.iter().position(|v| v.id == at.id)? + usize::from(after)),
+        None => None,
+    };
+    let before = from.and_then(|k| stored.get(k..).unwrap_or_default().iter().find(|v| !moved(v)).map(|v| v.id.as_str()));
     let mut taken: Vec<String> = stored.iter().filter(|v| !moved(v) || group_of(&v.name) == g).map(|v| v.name.clone()).collect();
     let mut steps = Vec::new();
     for v in stored.iter().filter(|v| moved(v) && group_of(&v.name) != g) {
@@ -1116,7 +1203,7 @@ fn drop_plan(vars: &Variables, coll: &Collection, ids: &[String], at: &Variable,
     let mut then: Vec<&str> = stored.iter().filter(|v| !moved(v)).map(|v| v.id.as_str()).collect();
     let k = before.and_then(|b| then.iter().position(|x| *x == b)).unwrap_or(then.len());
     then.splice(k..k, carried.iter().copied());
-    if then != now {
+    if from.is_some() && then != now {
         steps.push(json!({"command": "variable.move", "params": {"variables": carried, "before": before}}));
     }
     (!steps.is_empty()).then_some(steps)
@@ -1699,7 +1786,7 @@ fn bulk_details(app: &mut FigApp, ctx: &Context, vars: &Variables, st: &mut Edit
 
 #[cfg(test)]
 mod tests {
-    use super::{Sort, SortKeys, group_renames, groups, sort_keys, sort_rows, tri};
+    use super::{Sort, SortKeys, group_drop, group_renames, groups, sort_keys, sort_rows, tri};
     use figcraft_engine::Session;
     use serde_json::json;
 
@@ -1813,6 +1900,27 @@ mod tests {
             assert_eq!(renames(&["Orange/100"], "Orange", new), None, "{new:?}");
         }
         assert_eq!(renames(&["a/b/x"], "a/b", "b/"), None);
+    }
+
+    fn dropped(names: &[&str], g: &str, onto: &str) -> Option<(String, Vec<(String, String)>)> {
+        let mut s = figcraft_engine::Session::new();
+        s.execute("variable.createCollection", &serde_json::json!({"name": "Theme"})).unwrap();
+        for n in names {
+            s.execute("variable.create", &serde_json::json!({"collection": "Theme", "name": n, "type": "number", "value": 1})).unwrap();
+        }
+        let vars = &s.doc().unwrap().variables.variables;
+        let members: Vec<_> = vars.iter().collect();
+        let (to, moves) = group_drop(&members, g, onto)?;
+        let by_name = |id: &str| vars.iter().find(|v| v.id == id).unwrap().name.clone();
+        Some((to, moves.into_iter().map(|(id, n)| (by_name(&id), n)).collect()))
+    }
+
+    #[test]
+    fn a_group_dropped_where_its_name_is_taken_takes_the_next_number_and_never_merges() {
+        let (to, moves) = dropped(&["brand/primary", "color/brand/primary"], "color/brand", "").unwrap();
+        assert_eq!(to, "brand 2");
+        assert_eq!(moves, [("color/brand/primary".to_string(), "brand 2/primary".to_string())]);
+        assert_eq!(dropped(&["color/brand/primary"], "color/brand", "color"), None, "already there");
     }
 
     #[test]
