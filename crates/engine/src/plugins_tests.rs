@@ -863,3 +863,30 @@ fn a_built_module_that_fails_the_check_leaves_the_working_one() {
     assert_eq!(std::fs::read(&out).unwrap(), rebuilt, "a module that passes stays");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn a_failed_cargo_run_puts_back_the_module_it_overwrote() {
+    let base = std::env::temp_dir().join(format!("figcraft-plugin-restore-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("plugin");
+    std::fs::create_dir_all(&root).unwrap();
+    let out = root.join("plugin.wasm");
+    let working =
+        wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "figcraft_run") (param i32) (result i32) (i32.const 0)))"#).unwrap();
+
+    // Cargo wrote `main` and then failed: the module before the build is back.
+    std::fs::write(&out, b"\0asm\x01\0\0\0half-built").unwrap();
+    crate::plugins::restore_previous_module(&out, &root, Some(working.clone())).unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), working);
+
+    // Cargo removed `main`: it is written again.
+    std::fs::remove_file(&out).unwrap();
+    crate::plugins::restore_previous_module(&out, &root, Some(working.clone())).unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), working);
+
+    // Nothing was there before the build: nothing is written.
+    let fresh = root.join("fresh.wasm");
+    crate::plugins::restore_previous_module(&fresh, &root, None).unwrap();
+    assert!(!fresh.exists());
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -1268,10 +1268,14 @@ pub fn build_plugin_project(manifest_or_dir: &std::path::Path) -> std::result::R
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = stderr.trim();
-        return Err(if detail.is_empty() {
-            "cargo build --release --target wasm32-unknown-unknown failed".into()
+        let err = if detail.is_empty() {
+            "cargo build --release --target wasm32-unknown-unknown failed".to_string()
         } else {
             format!("cargo build failed:\n{detail}")
+        };
+        return Err(match restore_previous_module(&wasm_out, root, previous) {
+            Ok(()) => err,
+            Err(e) => format!("{err}\n{e}"),
         });
     }
     let built_wasm = built_wasm(&String::from_utf8_lossy(&output.stdout), &root.join("Cargo.toml"))?;
@@ -1280,6 +1284,23 @@ pub fn build_plugin_project(manifest_or_dir: &std::path::Path) -> std::result::R
         return Err(format!("expected built module at {} does not exist", wasm_out.display()));
     }
     Ok((manifest_path, wasm_out))
+}
+
+/// After a failed cargo run, put back `previous` (what `wasm_out` held before the build) if cargo
+/// changed or removed `wasm_out`, which happens when `main` is the file cargo writes and a later
+/// build step fails. A `wasm_out` that cargo didn't touch is left alone.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn restore_previous_module(
+    wasm_out: &std::path::Path,
+    root: &std::path::Path,
+    previous: Option<Vec<u8>>,
+) -> std::result::Result<(), String> {
+    let Some(old) = previous else { return Ok(()) };
+    if read_file(wasm_out, Limits::default().module_bytes).is_ok_and(|now| now == old) {
+        return Ok(());
+    }
+    let resolved_dest = resolve_destination_in_folder(wasm_out, root)?;
+    figcraft_format::write_file_atomic(&resolved_dest, &old).map_err(|e| format!("couldn't restore {}: {e}", wasm_out.display()))
 }
 
 /// Check the module cargo built at `built` and only then put it at `wasm_out` (inside plugin folder

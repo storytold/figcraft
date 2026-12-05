@@ -612,6 +612,36 @@ tool_timeout_sec = 5
         assert_eq!(inspect_codex_toml(&win_toml), (true, Some(47800)));
     }
 
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn install_at_replaces_an_existing_config() {
+        let dir = std::env::temp_dir().join(format!("figcraft-harness-update-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let json_cfg = dir.join("claude.json");
+        std::fs::write(&json_cfg, r#"{"theme":"dark","mcpServers":{"figcraft":{"command":"old","args":[]}}}"#).unwrap();
+        assert!(install_at(HarnessKind::ClaudeCode, &json_cfg, "figcraft-cli", Some(47800)).unwrap().configured);
+        assert!(install_at(HarnessKind::ClaudeCode, &json_cfg, "figcraft-cli", Some(47801)).unwrap().configured);
+        let json_text = std::fs::read_to_string(&json_cfg).unwrap();
+        let val: Value = serde_json::from_str(&json_text).unwrap();
+        assert_eq!(val["theme"], "dark");
+        assert_eq!(val["mcpServers"]["figcraft"]["command"], "figcraft-cli");
+        assert_eq!(inspect_json(&json_text), (true, Some(47801)));
+
+        let toml_cfg = dir.join("config.toml");
+        std::fs::write(&toml_cfg, "model = \"x\"\n").unwrap();
+        assert!(install_at(HarnessKind::Codex, &toml_cfg, "figcraft-cli", Some(47800)).unwrap().configured);
+        assert!(install_at(HarnessKind::Codex, &toml_cfg, "figcraft-cli", Some(47801)).unwrap().configured);
+        let toml_text = std::fs::read_to_string(&toml_cfg).unwrap();
+        assert!(toml_text.contains("model = \"x\""));
+        assert_eq!(inspect_codex_toml(&toml_text), (true, Some(47801)));
+
+        let leftovers = std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "tmp")).count();
+        assert_eq!(leftovers, 0, "no temporary files are left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(unix)]
     #[test]
     #[allow(clippy::disallowed_methods)]
