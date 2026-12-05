@@ -177,15 +177,56 @@ pub(super) fn paragraph_rows(
             let v = ["top", "middle", "bottom"].get(i).copied().unwrap_or("top");
             app.set_props(ids, json!({"textAlignVertical": v}));
         }
-        let open_id = Id::unique("ty_settings_open");
-        let open = egui::Popup::is_id_open(ui.ctx(), open_id);
-        let more = icons::button(ui, Icon::Dots, 24.0, open, tr("Type settings"));
-        egui::Popup::from_toggle_button_response(&more)
-            .id(open_id)
-            .width(264.0)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| type_settings(app, ui, doc, ids, styles, apply_style));
+        let more = icons::button(ui, Icon::Dots, 24.0, app.ui.type_settings.is_some(), tr("Type settings"));
+        type_settings_popover(app, ui.ctx(), &more, doc, ids, styles, apply_style);
     });
+}
+
+/// The width of the Type settings popover.
+pub const SETTINGS_W: f32 = 264.0;
+
+/// Opens the Type settings popover, as its button in the Typography section does.
+pub fn open_type_settings(app: &mut FigApp) {
+    app.ui.type_settings = Some(crate::popover::Popover::new("type_settings_popover", tr("Type settings")).width(SETTINGS_W));
+}
+
+/// The Type settings popover, opened and closed by `more` (its button): its right edge on the
+/// Design panel's left edge, its top at the button's, lifted only to keep its bottom on the
+/// screen. Every tab takes the height of the tallest one shown, so switching tabs moves neither
+/// its top nor its bottom.
+fn type_settings_popover(
+    app: &mut FigApp,
+    ctx: &egui::Context,
+    more: &egui::Response,
+    doc: &Document,
+    ids: &[NodeId],
+    styles: &[TextStyle],
+    apply_style: &dyn Fn(&mut FigApp, &str, Value),
+) {
+    if more.clicked() && app.ui.type_settings.take().is_none() {
+        open_type_settings(app);
+    }
+    let Some(mut pop) = app.ui.type_settings.take() else { return };
+    let screen = ctx.content_rect();
+    let panel = app.ui.right_panel_rect.map_or_else(|| egui::Rangef::new(screen.max.x - app.ui.right_width, screen.max.x), |r| r.x_range());
+    let open = if app.ui.mirrored {
+        crate::popover::Open::AnchorMirrored(egui::pos2(panel.max, more.rect.top()))
+    } else {
+        crate::popover::Open::Anchor(egui::pos2(panel.min, more.rect.top()))
+    };
+    let tall_id = Id::unique("ty_settings_tallest");
+    let tallest: f32 = ctx.data(|d| d.get_temp(tall_id)).unwrap_or(0.0);
+    let closed = pop.show(ctx, open, crate::popover::Hold { rects: &[more.rect], escape: false }, |ui| {
+        ui.set_min_height(tallest);
+        type_settings(app, ui, doc, ids, styles, apply_style);
+        let h = ui.min_rect().height();
+        if h > tallest {
+            ui.ctx().data_mut(|d| d.insert_temp(tall_id, h));
+        }
+    });
+    if !closed {
+        app.ui.type_settings = Some(pop);
+    }
 }
 
 /// A menu item that also reports the pointer being over it: (clicked, hovered).
