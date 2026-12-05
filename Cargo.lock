@@ -1926,6 +1926,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "toml_edit",
  "wat",
  "web-time",
  "zip 2.6.1",

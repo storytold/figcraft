@@ -240,58 +240,40 @@ fn inspect_json(text: &str) -> (bool, Option<u16>) {
         return (false, None);
     };
     let has_cmd = entry.get("command").and_then(Value::as_str).is_some_and(|c| !c.is_empty());
-    let mut attached_port = None;
-    if let Some(args) = entry.get("args").and_then(Value::as_array) {
-        let mut iter = args.iter().filter_map(Value::as_str);
-        while let Some(arg) = iter.next() {
-            if arg == "--attach"
-                && let Some(p) = iter.next().and_then(|v| v.parse::<u16>().ok())
-            {
-                attached_port = Some(p);
-            } else if let Some(rest) = arg.strip_prefix("--attach=")
-                && let Ok(p) = rest.parse::<u16>()
-            {
-                attached_port = Some(p);
-            }
-        }
-    }
-    (has_cmd, attached_port)
+    let args = entry.get("args").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>()).unwrap_or_default();
+    (has_cmd, attached_port(&args))
 }
 
-/// Inspect a Codex TOML config (`[mcp_servers.figcraft]`) and return `(configured, attached_port)`.
-fn inspect_codex_toml(text: &str) -> (bool, Option<u16>) {
-    let mut in_section = false;
-    let mut has_cmd = false;
-    let mut attached_port = None;
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if let Some(figcraft) = is_figcraft_table(line) {
-            in_section = figcraft;
-            continue;
-        }
-        if !in_section || line.starts_with('#') {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            let k = k.trim();
-            let v = v.trim();
-            if k == "command" && v.len() >= 2 {
-                has_cmd = true;
-            } else if k == "args" {
-                // Parse port after "--attach" if present.
-                let tokens: Vec<&str> =
-                    v.trim_start_matches('[').trim_end_matches(']').split(',').map(|t| t.trim().trim_matches('"').trim_matches('\'')).collect();
-                for pair in tokens.windows(2) {
-                    if pair[0] == "--attach"
-                        && let Ok(p) = pair[1].parse::<u16>()
-                    {
-                        attached_port = Some(p);
-                    }
-                }
-            }
+/// The port after `--attach` (or in `--attach=<port>`) in an MCP server's `args`.
+fn attached_port(args: &[&str]) -> Option<u16> {
+    let mut port = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if *arg == "--attach" {
+            port = iter.next().and_then(|v| v.parse::<u16>().ok()).or(port);
+        } else if let Some(p) = arg.strip_prefix("--attach=").and_then(|v| v.parse::<u16>().ok()) {
+            port = Some(p);
         }
     }
-    (has_cmd, attached_port)
+    port
+}
+
+/// Inspect a Codex TOML config (`mcp_servers.figcraft`, in any form TOML allows) and return
+/// `(configured, attached_port)`.
+fn inspect_codex_toml(text: &str) -> (bool, Option<u16>) {
+    let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
+        return (false, None);
+    };
+    let Some(entry) = doc.get("mcp_servers").and_then(|s| s.get("figcraft")) else {
+        return (false, None);
+    };
+    let has_cmd = entry.get("command").and_then(toml_edit::Item::as_str).is_some_and(|c| !c.is_empty());
+    let args = entry
+        .get("args")
+        .and_then(toml_edit::Item::as_array)
+        .map(|a| a.iter().filter_map(toml_edit::Value::as_str).collect::<Vec<_>>())
+        .unwrap_or_default();
+    (has_cmd, attached_port(&args))
 }
 
 /// Inspect all supported harnesses using the current user's platform config paths.
@@ -408,182 +390,29 @@ fn merge_json_config(existing: Option<&str>, cli_bin: &str, port: Option<u16>) -
     Ok(out)
 }
 
-/// Merge `[mcp_servers.figcraft]` into a Codex TOML configuration while preserving other sections.
+/// Merge `mcp_servers.figcraft` into a Codex TOML configuration, editing the document in place so
+/// comments, formatting and every other table survive. The entry may already be a `[table]`, an
+/// inline table or dotted keys: all are the same table in TOML, so it is updated where it is.
 fn merge_codex_toml(existing: Option<&str>, cli_bin: &str, port: Option<u16>) -> Result<String, String> {
-    let block = snippet(HarnessKind::Codex, cli_bin, port);
-    let Some(text) = existing.filter(|s| !s.trim().is_empty()) else {
-        return Ok(block);
+    let mut doc = match existing.filter(|s| !s.trim().is_empty()) {
+        Some(text) => text.parse::<toml_edit::DocumentMut>().map_err(|e| format!("existing config is not valid TOML: {e}"))?,
+        None => toml_edit::DocumentMut::new(),
     };
-    let mut out_lines: Vec<&str> = Vec::new();
-    let mut in_figcraft = false;
-    let mut replaced = false;
-    // The old `args = [...]` value being dropped, which may span several lines.
-    let mut skipping: Option<TomlValueScan> = None;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(scan) = skipping.as_mut() {
-            scan.feed(line);
-            if scan.done() {
-                skipping = None;
-            }
-            continue;
-        }
-        if let Some(figcraft) = is_figcraft_table(trimmed) {
-            if figcraft {
-                in_figcraft = true;
-                if !replaced {
-                    for bl in block.trim_end().lines() {
-                        out_lines.push(bl);
-                    }
-                    replaced = true;
-                }
-                continue;
-            } else {
-                in_figcraft = false;
-            }
-        }
-        if in_figcraft {
-            // Only `command` and `args` are ours: keep the user's `env`, `cwd`, timeouts and the rest.
-            match trimmed.split_once('=').map(|(k, v)| (k.trim(), v.trim())) {
-                Some(("command", _)) => continue,
-                Some(("args", value)) => {
-                    let mut scan = TomlValueScan::default();
-                    scan.feed(value);
-                    skipping = (!scan.done()).then_some(scan);
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        out_lines.push(line);
+    let servers = doc.entry("mcp_servers").or_insert_with(|| {
+        let mut t = toml_edit::Table::new();
+        t.set_implicit(true);
+        toml_edit::Item::Table(t)
+    });
+    let servers = servers.as_table_like_mut().ok_or_else(|| "`mcp_servers` in config is not a table".to_string())?;
+    let entry = servers.entry("figcraft").or_insert(toml_edit::table());
+    if !entry.is_table_like() {
+        *entry = toml_edit::table();
     }
-    let mut result = out_lines.join("\n");
-    if !result.ends_with('\n') {
-        result.push('\n');
-    }
-    if !replaced {
-        if !result.ends_with("\n\n") {
-            result.push('\n');
-        }
-        result.push_str(&block);
-    }
-    if skipping.is_some() {
-        // Writing now would drop the rest of the file along with the unfinished value.
-        return Err("couldn't read the existing `args` in [mcp_servers.figcraft]; the config was left unchanged".to_string());
-    }
-    Ok(result)
-}
-
-/// For a TOML table header line, whether it opens `[mcp_servers.figcraft]`; `None` for any other
-/// line. Headers may space their keys, quote them and end in a comment (`[ mcp_servers . "figcraft" ] # x`).
-fn is_figcraft_table(line: &str) -> Option<bool> {
-    let line = line.trim();
-    let (array, mut rest) = match line.strip_prefix("[[") {
-        Some(r) => (true, r),
-        None => (false, line.strip_prefix('[')?),
-    };
-    let mut keys: Vec<String> = Vec::new();
-    loop {
-        rest = rest.trim_start();
-        let key: String;
-        if let Some(r) = rest.strip_prefix('"') {
-            let mut out = String::new();
-            let mut chars = r.char_indices();
-            let mut end = None;
-            while let Some((i, c)) = chars.next() {
-                match c {
-                    '"' => {
-                        end = Some(i + 1);
-                        break;
-                    }
-                    // Escapes don't occur in our key; keeping the escaped character is enough to compare.
-                    '\\' => out.extend(chars.next().map(|(_, e)| e)),
-                    c => out.push(c),
-                }
-            }
-            rest = r.get(end?..)?;
-            key = out;
-        } else if let Some(r) = rest.strip_prefix('\'') {
-            let (k, after) = r.split_once('\'')?;
-            key = k.to_string();
-            rest = after;
-        } else {
-            let len = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')).unwrap_or(rest.len());
-            if len == 0 {
-                return None;
-            }
-            key = rest.get(..len)?.to_string();
-            rest = rest.get(len..)?;
-        }
-        keys.push(key);
-        rest = rest.trim_start();
-        match rest.strip_prefix('.') {
-            Some(r) => rest = r,
-            None => break,
-        }
-    }
-    let rest = rest.strip_prefix(if array { "]]" } else { "]" })?.trim_start();
-    if !(rest.is_empty() || rest.starts_with('#')) {
-        return None;
-    }
-    Some(!array && keys == ["mcp_servers", "figcraft"])
-}
-
-/// Follows one TOML value across lines: array brackets, ignoring those inside strings and comments.
-#[derive(Default)]
-struct TomlValueScan {
-    depth: i32,
-    /// The open string's delimiter: `"`, `'`, `"""` or `'''`.
-    quote: Option<&'static str>,
-}
-
-impl TomlValueScan {
-    fn feed(&mut self, line: &str) {
-        let mut rest = line;
-        while let Some(c) = rest.chars().next() {
-            if let Some(q) = self.quote {
-                if c == '\\' && q.starts_with('"') {
-                    // Skip the escaped character with it.
-                    let mut it = rest.chars();
-                    it.next();
-                    it.next();
-                    rest = it.as_str();
-                    continue;
-                }
-                if let Some(after) = rest.strip_prefix(q) {
-                    self.quote = None;
-                    rest = after;
-                    continue;
-                }
-            } else {
-                for q in ["\"\"\"", "'''", "\"", "'"] {
-                    if rest.starts_with(q) {
-                        self.quote = Some(q);
-                        break;
-                    }
-                }
-                if let Some(q) = self.quote {
-                    rest = rest.get(q.len()..).unwrap_or("");
-                    continue;
-                }
-                match c {
-                    '#' => break,
-                    '[' => self.depth += 1,
-                    ']' => self.depth -= 1,
-                    _ => {}
-                }
-            }
-            rest = rest.get(c.len_utf8()..).unwrap_or("");
-        }
-        // A one-line string ends with its line; only triple-quoted strings run on.
-        if matches!(self.quote, Some("\"") | Some("'")) {
-            self.quote = None;
-        }
-    }
-
-    fn done(&self) -> bool {
-        self.depth <= 0 && self.quote.is_none()
-    }
+    let entry = entry.as_table_like_mut().ok_or_else(|| "`mcp_servers.figcraft` in config is not a table".to_string())?;
+    // Only `command` and `args` are ours: keep the user's `env`, `cwd`, timeouts and the rest.
+    entry.insert("command", toml_edit::value(cli_bin));
+    entry.insert("args", toml_edit::value(mcp_args_for(cli_bin, port).into_iter().collect::<toml_edit::Array>()));
+    Ok(doc.to_string())
 }
 
 #[cfg(test)]
@@ -701,8 +530,20 @@ command = "other"
             assert!(!merged.contains("/old") && merged.contains("cwd = \"/w\"") && merged.contains("[x] # other\ny = 1"), "{merged}");
             assert_eq!(inspect_codex_toml(&merged), (true, Some(47800)));
         }
-        for not_ours in ["[mcp_servers.figcraft.env]", "[[mcp_servers.figcraft]]", "[\"mcp_servers.figcraft\"]", "[\"a\", \"b\"]"] {
-            assert_ne!(is_figcraft_table(not_ours), Some(true), "{not_ours}");
+        // An inline table or dotted keys are the same table too: updated where they are, so the
+        // result stays valid TOML with the user's own keys.
+        for existing in [
+            "mcp_servers.figcraft = { command = \"/old\", args = [\"mcp\"], cwd = \"/w\" }\n\n[x]\ny = 1\n",
+            "[mcp_servers]\nfigcraft = { command = \"/old\", cwd = \"/w\" }\n\n[x]\ny = 1\n",
+            "mcp_servers.figcraft.command = \"/old\"\nmcp_servers.figcraft.cwd = \"/w\"\n\n[x]\ny = 1\n",
+        ] {
+            assert!(inspect_codex_toml(existing).0, "{existing}");
+            let merged = merge_codex_toml(Some(existing), "/bin/figcraft-cli", Some(47800)).unwrap();
+            let doc: toml_edit::DocumentMut = merged.parse().unwrap_or_else(|e| panic!("{e}\n{merged}"));
+            assert_eq!(doc["mcp_servers"]["figcraft"]["cwd"].as_str(), Some("/w"), "{merged}");
+            assert_eq!(doc["x"]["y"].as_integer(), Some(1), "{merged}");
+            assert!(!merged.contains("/old") && !merged.contains("[mcp_servers.figcraft]"), "{merged}");
+            assert_eq!(inspect_codex_toml(&merged), (true, Some(47800)));
         }
 
         // An array that never closes is refused instead of eating the rest of the file.
@@ -774,7 +615,8 @@ command = "other"
         assert_eq!(inspect_json(&win_json), (true, Some(47800)));
 
         let win_toml = merge_codex_toml(None, win_bin, Some(47800)).unwrap();
-        assert!(win_toml.contains(r#"command = "C:\\Program Files\\FigCraft\\figcraft-cli.exe""#));
+        let win_doc: toml_edit::DocumentMut = win_toml.parse().unwrap();
+        assert_eq!(win_doc["mcp_servers"]["figcraft"]["command"].as_str(), Some(win_bin), "{win_toml}");
         assert_eq!(inspect_codex_toml(&win_toml), (true, Some(47800)));
     }
 
