@@ -145,3 +145,25 @@ fn a_layer_cut_inside_a_boolean_group_keeps_how_it_combined_there() {
     assert_eq!(s.doc().unwrap().node(outer).unwrap().children[1..], groups[..], "both results stay in the outer group");
     assert_eq!((combines(&s, groups[0]), combines(&s, groups[1])), (red_op, blue_op), "each result combines the way its layer did");
 }
+
+#[test]
+fn a_cut_mask_still_masks_and_a_cut_layer_keeps_its_place_in_the_layout() {
+    let mut s = Session::new();
+    let (red, blue, bar) = scene(&mut s);
+    ex(&mut s, "node.set", json!({"id": red, "props": {"isMask": true}}));
+    let groups = ids(&ex(&mut s, "bool.subtractEach", json!({"ids": [bar, blue, red]})));
+    let doc = s.doc().unwrap();
+    assert!(doc.node(groups[0]).unwrap().is_mask, "the group masks what the layer masked");
+    assert!(!doc.node(red).unwrap().is_mask && !doc.node(groups[1]).unwrap().is_mask);
+
+    let mut s = Session::new();
+    let frame =
+        id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 300, "height": 100, "props": {"layout": "horizontal"}}))["id"]).unwrap();
+    let wide = id_of(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 40, "height": 100, "parent": frame.0}))["id"]).unwrap();
+    ex(&mut s, "node.set", json!({"id": wide, "props": {"sizingH": "fill", "constraints": {"horizontal": "right"}}}));
+    let cutter = id_of(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 50, "width": 400, "height": 100}))["id"]).unwrap();
+    let before = s.doc().unwrap().node(wide).unwrap().clone();
+    let g = ids(&ex(&mut s, "bool.subtractEach", json!({"ids": [cutter, wide]})))[0];
+    let n = s.doc().unwrap().node(g).unwrap();
+    assert_eq!((&n.child_layout, n.constraints), (&before.child_layout, before.constraints), "the group sizes and pins like its layer");
+}

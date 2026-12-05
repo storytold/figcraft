@@ -144,9 +144,10 @@ pub(crate) fn apply(s: &mut Session, cmd: &str, p: &Value, op: BoolOp) -> Result
 
 /// `bool.subtractEach` / `bool.intersectEach`: the topmost of the layers cuts each of the others
 /// in a new boolean group of its own, which takes that layer's place (its parent and stacking
-/// order) and paints like it (fills, strokes, effects, opacity and blend). A plain group is cut
-/// layer by layer, so its layers keep their own colours. The layer right beneath the cutter is cut
-/// by the cutter itself, every other one by a copy. The new groups end up selected.
+/// order, its mask role and its auto layout sizing and constraints) and paints like it (fills,
+/// strokes, effects, opacity and blend). A plain group is cut layer by layer, so its layers keep
+/// their own colours. The layer right beneath the cutter is cut by the cutter itself, every other
+/// one by a copy. The new groups end up selected.
 pub(crate) fn apply_each(s: &mut Session, cmd: &str, p: &Value, op: BoolOp) -> Result<Value> {
     let ids = req_targets(cmd, s, p)?;
     let doc = s.doc()?;
@@ -183,8 +184,11 @@ pub(crate) fn apply_each(s: &mut Session, cmd: &str, p: &Value, op: BoolOp) -> R
         // The result is drawn from the group, never its operands: it takes the layer's opacity. In
         // an outer boolean group it also combines the way the layer did.
         (n.opacity, n.blend, n.bool_op) = (look.opacity, look.blend, look.bool_op);
+        // It also stands in for the layer among its siblings: as their mask and in the layout.
+        (n.is_mask, n.mask_type, n.constraints, n.child_layout) = (look.is_mask, look.mask_type, look.constraints, look.child_layout);
         for c in [item, tool] {
-            doc.get_mut(c)?.bool_op = None;
+            let c = doc.get_mut(c)?;
+            (c.bool_op, c.is_mask) = (None, false);
         }
         groups.push(g);
     }
