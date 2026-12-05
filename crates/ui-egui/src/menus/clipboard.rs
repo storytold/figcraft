@@ -120,7 +120,15 @@ pub fn paste(app: &mut FigApp, event_text: Option<&str>, at: Option<(f64, f64)>)
 
 /// Whether `text` is what we mirrored to the system clipboard for the engine's current copy.
 fn our_copy(app: &FigApp, text: &str) -> bool {
-    app.ui.last_copy.as_deref() == Some(text) && app.ui.last_copy_generation == app.session.clipboard.layers_generation
+    if app.ui.last_copy_generation != app.session.clipboard.layers_generation {
+        return false;
+    }
+    let Some(last) = app.ui.last_copy.as_deref() else { return false };
+    // Some clipboard bridges return only the beginning of a large copied SVG. That prefix still
+    // belongs to the copy whose layers are intact in the engine clipboard; importing it as SVG
+    // fails with an unexpected end of stream. Require enough content to distinguish a truncated
+    // SVG from a generic clipboard value that happens to share a short prefix.
+    text == last || (text.len() >= 256 && last.starts_with(text) && figcraft_engine::looks_like_svg(text))
 }
 
 /// Paste to replace: SVG another app put on the system clipboard replaces the selection (#2967);
