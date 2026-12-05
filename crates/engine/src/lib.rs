@@ -282,6 +282,8 @@ mod board_tests;
 #[cfg(test)]
 mod board_tools_tests;
 #[cfg(test)]
+mod board_widgets_tests;
+#[cfg(test)]
 mod boolean_cap_tests;
 #[cfg(test)]
 mod boolean_radius_tests;

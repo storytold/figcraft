@@ -154,7 +154,8 @@ over them) calls the plugin back, which redraws the widget; that click is one un
 moves the widget instead, and Shift- or Cmd-clicks only select. Each widget keeps its plugin's id
 and its state (a small JSON object) in its own layer data, so a saved file, a copy, an undo step or
 a live session carries the widget as it is, and a copy is a widget of its own. A widget whose
-plugin isn't installed stays as it was drawn; clicking it says the plugin is missing.
+plugin isn't installed stays as it was drawn; clicking it says the plugin is missing. Widgets work
+the same on boards, placed from the board toolbar's Actions palette or Plugins ▸ Widgets.
 
 **Panels from widgets (API 5).** As a Figma widget's click handler can show a plugin window, a
 widget's callback (a click, a field edit or a menu item) can show its plugin's panel with `ui_show`.
