@@ -719,6 +719,12 @@ name = \"dep\"
     )
     .unwrap_err();
     assert!(err.contains("several"), "{err}");
+    // A renamed library (`[lib] name = "renamed"`): the package-named module an earlier build left
+    // is never taken for the one this build reported.
+    let renamed = out.join("renamed.wasm");
+    std::fs::write(&renamed, b"built now").unwrap();
+    std::fs::write(&lib, b"left by an earlier build").unwrap();
+    assert_eq!(crate::plugins::built_wasm(&artifact(&toml, std::slice::from_ref(&renamed)), &toml), Ok(renamed));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
