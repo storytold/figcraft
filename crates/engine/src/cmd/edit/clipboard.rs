@@ -440,7 +440,8 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                             let r = figcraft_geom::Rect::new(x, y, x + b.width(), y + b.height());
                             tb.contains(r.origin())
                                 && tb.contains(figcraft_geom::Point::new(r.x1, r.y1))
-                                && (seen.is_zero_area() || !r.intersect(vr).is_zero_area())
+                                // Edges count: a straight line's bounds have no area.
+                                && (seen.is_zero_area() || (r.x0 <= vr.x1 && vr.x0 <= r.x1 && r.y0 <= vr.y1 && vr.y0 <= r.y1))
                         };
                         // Copied from inside a frame: the same place in this one, when it fits (#2967).
                         let same_place =

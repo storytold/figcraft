@@ -255,3 +255,17 @@ fn paste_into_a_turned_frame_partly_in_view_lands_at_its_centre() {
     let b = s.doc().unwrap().world_bounds(c).unwrap();
     assert!((b.center().x - fb.center().x).abs() < 1e-6 && (b.center().y - fb.center().y).abs() < 1e-6, "{b:?} on {fb:?}");
 }
+
+// A straight line's bounds have no area: one in view still keeps its place in the frame (#3035).
+#[test]
+fn paste_of_a_line_into_a_frame_in_view_keeps_its_place() {
+    let mut s = Session::new();
+    let l = id(&s.execute("shape.line", &json!({"x": 100, "y": 100, "width": 50})).unwrap());
+    s.execute("edit.copy", &json!({"ids": [l]})).unwrap();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 500, "height": 500})).unwrap());
+    s.execute("select.set", &json!({"ids": [f]})).unwrap();
+    s.execute("view.set", &json!({"zoom": 1, "cx": 250, "cy": 250})).unwrap();
+    let c = pasted(&mut s);
+    let b = s.doc().unwrap().world_bounds(c).unwrap();
+    assert_eq!((b.x0, b.y0), (100.0, 100.0));
+}
