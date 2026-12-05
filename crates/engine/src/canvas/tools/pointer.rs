@@ -67,7 +67,8 @@ impl Session {
     }
 
     /// The selection a marquee over page rect `r` makes from `base` (what was selected before):
-    /// the layers it touches (`deep`: nested ones too); `additive` (Shift) toggles them.
+    /// the layers it touches (`deep`: the layers wholly inside it, nested ones too); `additive`
+    /// (Shift) toggles them.
     pub(crate) fn marquee_selection(&self, r: Rect, within: Option<NodeId>, deep: bool, base: &[NodeId], additive: bool) -> Result<Vec<NodeId>> {
         let (doc, page) = (self.doc()?, self.page()?);
         let focused = self.ds()?.focused();
