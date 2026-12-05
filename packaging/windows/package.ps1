@@ -60,17 +60,18 @@ function Resolve-DxcRelease([string] $TargetDir) {
   if ($dir) { return (Resolve-Path -LiteralPath $dir).Path }
   $cache = Join-Path $TargetDir "dxc\$DxcVersion"
   $unpacked = Join-Path $cache 'unpacked'
-  if (-not (Test-Path (Join-Path $unpacked 'LICENSE-MIT.txt'))) {
-    New-Item -ItemType Directory -Force -Path $cache | Out-Null
-    $archive = Join-Path $cache $DxcArchive
-    if (-not (Test-Path -LiteralPath $archive)) {
-      Write-Output "==> DXC $DxcVersion ($DxcArchive)"
-      Invoke-WebRequest -Uri $DxcUrl -OutFile $archive -UseBasicParsing
-    }
-    $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($hash -ne $DxcSha256) { throw "DXC $DxcVersion checksum mismatch: $hash" }
-    Expand-Archive -LiteralPath $archive -DestinationPath $unpacked -Force
+  New-Item -ItemType Directory -Force -Path $cache | Out-Null
+  $archive = Join-Path $cache $DxcArchive
+  if (-not (Test-Path -LiteralPath $archive)) {
+    Write-Output "==> DXC $DxcVersion ($DxcArchive)"
+    Invoke-WebRequest -Uri $DxcUrl -OutFile $archive -UseBasicParsing
   }
+  # Every build checks the cached archive and unpacks it afresh: what ships (and gets signed) is
+  # always the pinned release, never files left in the cache by an earlier build.
+  $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+  if ($hash -ne $DxcSha256) { throw "DXC $DxcVersion checksum mismatch: $hash" }
+  if (Test-Path -LiteralPath $unpacked) { Remove-Item -LiteralPath $unpacked -Recurse -Force }
+  Expand-Archive -LiteralPath $archive -DestinationPath $unpacked
   return $unpacked
 }
 
