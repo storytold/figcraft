@@ -90,9 +90,10 @@ pub struct Editor {
     /// The variables a drag in the table carries (ids); empty = no drag. A drop puts them side by
     /// side in their stored order.
     drag: Vec<String>,
-    /// The document (`DocState::uid`) the drag started in: ids are per document.
+    /// The document (`DocState::uid`) the drag, from the table or of a group, started in: ids and
+    /// names are per document.
     drag_doc: u64,
-    /// The group a drag in the sidebar carries ("color/brand").
+    /// The group a drag (with the primary button) in the sidebar carries ("color/brand").
     group_drag: Option<String>,
     /// The variables the compact "Edit variables" editor is open on (empty = closed).
     bulk_edit: Vec<String>,
@@ -297,6 +298,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     // taking the window ends it, before anything shown can return early.
     if uid != st.drag_doc {
         st.drag.clear();
+        st.group_drag = None;
     }
     let libs = crate::variable_ui::libraries(app, &doc);
     let views: Vec<View> = std::iter::once(View::local(&doc)).chain(libs.iter().map(|l| View::of(l))).collect();
@@ -636,14 +638,14 @@ fn group_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
     }
     // Escape cancels a group drag or one from the table (and goes no further) before a row here
     // takes its drop: the table, drawn after the sidebar, would see it too late. So does a drag
-    // whose release nothing saw.
+    // whose release nothing saw. (`show` ends one whose document left the window.)
     if (st.group_drag.is_some() || !st.drag.is_empty())
-        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) || !(i.pointer.primary_down() || i.pointer.any_released()))
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) || !(i.pointer.primary_down() || i.pointer.primary_released()))
     {
         st.group_drag = None;
         st.drag.clear();
     }
-    let (pos, released) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.any_released()));
+    let (pos, released) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_released()));
     let clip = ui.clip_rect();
     let rows = std::iter::once(None).chain(list.iter().map(Some));
     for g in rows {
@@ -688,7 +690,10 @@ fn group_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
         if !view.editable() {
             continue;
         }
-        if resp.drag_started() {
+        if resp.drag_started_by(egui::PointerButton::Primary)
+            && let Ok(ds) = app.session.ds()
+        {
+            st.drag_doc = ds.uid;
             st.group_drag = Some(g.clone());
         }
         if resp.double_clicked() {
@@ -733,7 +738,7 @@ fn group_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
 /// Variables from the table go into the group, first (see [`drop_plan`]); a group nests in it (see
 /// [`group_drop`]), and the table keeps showing the group it showed. Each drop is one undo step.
 fn drop_on_group(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, members: &[&Variable], (onto, r): (&str, Rect), st: &mut Editor) {
-    let released = ui.input(|i| i.pointer.any_released());
+    let released = ui.input(|i| i.pointer.primary_released());
     let outline = |ui: &Ui| {
         ui.painter().rect_stroke(r, CornerRadius::same(5), Stroke::new(1.0, Tokens::get(ui.ctx()).accent), StrokeKind::Inside);
     };

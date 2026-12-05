@@ -216,3 +216,25 @@ fn a_group_dropped_on_another_nests_in_it_but_never_in_itself() {
     drop(&mut u, brand, all);
     assert!(names(&u).contains(&"brand/primary".to_string()), "{:?}", names(&u));
 }
+
+#[test]
+fn a_group_drag_ends_when_another_document_takes_the_window_even_for_a_moment() {
+    let mut u = window(&[]);
+    let before = names(&u);
+    let (space, color) = (side(&mut u, "space"), side(&mut u, "color"));
+    u.drag_to(space, color);
+    // With the button still down: a file without collections, then back.
+    u.app.run("file.new", json!({}));
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    u.app.run("doc.nextTab", json!({}));
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    u.button(color, false);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert_eq!(names(&u), before);
+}
