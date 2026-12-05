@@ -11,7 +11,7 @@ use figcraft_color::{Color, PaintKind};
 use figcraft_doc::{DesignPreset, Document, EffectKind, LayoutMode, LetterSpacing, Node, NodeId, NodeKind, TextData, TextStyle};
 use serde_json::{Value, json};
 
-use super::audit::{Report, Settings, backdrop, collect, is_colored_shadow, is_glow, text_color};
+use super::audit::{Report, Settings, backdrop, collect, is_colored_shadow, is_glow, shown_text, text_color};
 
 /// Fix what `roots` made fixable among `filter`'s rules. With `exact_ids`, only findings on those
 /// layers are repaired, not findings on their descendants. The walk stops at `max_nodes` nodes.
@@ -143,8 +143,9 @@ fn text_styled(n: &Node) -> bool {
 }
 
 /// Darken (or lighten, on a dark backdrop) the text colour until it reaches the WCAG ratio. The
-/// hue is kept as far as the blend allows; when even black or white cannot reach the ratio, the
-/// text is left as it is and counted as skipped.
+/// hue is kept as far as the blend allows. The layer's opacity stays, so each shade is measured
+/// as it shows over the backdrop; when even black or white cannot reach the ratio, the text is
+/// left as it is and counted as skipped.
 fn apply_contrast(doc: &mut Document, id: NodeId) -> Option<bool> {
     let n = doc.node(id)?;
     let NodeKind::Text(t) = &n.kind else { return Some(false) };
@@ -155,11 +156,12 @@ fn apply_contrast(doc: &mut Document, id: NodeId) -> Option<bool> {
     let bg = backdrop(doc, n)?;
     let size = t.style.font_size;
     let need = super::audit::contrast_needed(size, t.style.weight());
-    if fg.contrast(bg) >= need {
+    let shown = |c: Color| shown_text(n, c, bg).contrast(bg);
+    if shown(fg) >= need {
         return Some(false);
     }
-    let fixed = accessible(fg, bg, need);
-    if fixed.contrast(bg) < need {
+    let fixed = accessible(fg, bg, need, shown);
+    if shown(fixed) < need {
         return Some(false);
     }
     let n = doc.node_mut(id)?;
@@ -178,11 +180,11 @@ fn apply_contrast(doc: &mut Document, id: NodeId) -> Option<bool> {
     }
 }
 
-/// The closest shade of `fg` towards black (light backdrop) or white (dark backdrop) that meets
-/// `need` against `bg`, by bisection.
-fn accessible(fg: Color, bg: Color, need: f32) -> Color {
+/// The closest shade of `fg` towards black (light backdrop) or white (dark backdrop) whose
+/// `contrast` meets `need`, by bisection.
+fn accessible(fg: Color, bg: Color, need: f32, contrast: impl Fn(Color) -> f32) -> Color {
     let mut target = if bg.luminance() > 0.5 { Color::BLACK } else { Color::WHITE };
-    if target.contrast(bg) < need {
+    if contrast(target) < need {
         target = if target == Color::BLACK { Color::WHITE } else { Color::BLACK };
     }
     let (mut lo, mut hi) = (0.0f32, 1.0f32);
@@ -190,7 +192,7 @@ fn accessible(fg: Color, bg: Color, need: f32) -> Color {
     for _ in 0..24 {
         let t = (lo + hi) / 2.0;
         let c = Color::new(fg.r + (target.r - fg.r) * t, fg.g + (target.g - fg.g) * t, fg.b + (target.b - fg.b) * t, 1.0);
-        if c.contrast(bg) >= need {
+        if contrast(c) >= need {
             best = c;
             hi = t;
         } else {

@@ -887,7 +887,7 @@ impl Ctx<'_> {
             }
             _ => return,
         };
-        let ratio = fg.contrast(bg);
+        let ratio = shown_text(n, fg, bg).contrast(bg);
         if !ratio.is_finite() {
             return;
         }
@@ -897,16 +897,20 @@ impl Ctx<'_> {
         }
         let mode_note = if self.settings.mode_labels.is_empty() { String::new() } else { format!(" in {}", self.settings.mode_note()) };
         let mut details = json!({"ratio": ratio, "needed": need, "foreground": fg.to_hex(), "background": bg.to_hex()});
-        if !self.settings.mode_labels.is_empty()
-            && let Some(o) = details.as_object_mut()
-        {
-            o.insert("modes".into(), json!(self.settings.mode_labels));
+        let faded = if n.opacity < 1.0 { format!(" at {:.0}% opacity", n.opacity * 100.0) } else { String::new() };
+        if let Some(o) = details.as_object_mut() {
+            if n.opacity < 1.0 {
+                o.insert("opacity".into(), json!(n.opacity));
+            }
+            if !self.settings.mode_labels.is_empty() {
+                o.insert("modes".into(), json!(self.settings.mode_labels));
+            }
         }
         self.push_details(
             "color.contrast",
             n.id,
             path,
-            format!("Contrast {ratio:.2}:1, needs {need:.2}:1 ({} on {}){mode_note}", fg.to_hex(), bg.to_hex()),
+            format!("Contrast {ratio:.2}:1, needs {need:.2}:1 ({}{faded} on {}){mode_note}", fg.to_hex(), bg.to_hex()),
             None,
             Some(details),
         );
@@ -1211,6 +1215,12 @@ pub(crate) fn text_color(n: &Node, t: &TextData) -> Option<Color> {
         PaintKind::Solid { color } if color.a >= 0.95 => Some(*color),
         _ => None,
     }
+}
+
+/// The colour a text layer's glyphs show in over `bg`: its paint `fg` (opaque, as [`text_color`]
+/// reads it) composited by the layer's own opacity, so faded text is measured as it is seen.
+pub(crate) fn shown_text(n: &Node, fg: Color, bg: Color) -> Color {
+    if n.opacity >= 1.0 { fg } else { blend(fg.with_alpha(n.opacity), bg) }
 }
 
 /// `base`, resolved in the layer's variable modes (with `overrides` on top) when the paint's colour

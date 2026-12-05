@@ -529,6 +529,46 @@ fn fix_darkens_low_contrast_text() {
     assert!(!has(&ex(&mut s, "design.audit", json!({"scope": "page"})), "color.contrast"));
 }
 
+fn text_on_white(s: &mut Session, text: &str, y: f64, fill: &str, opacity: f64) -> NodeId {
+    let f = id(&ex(s, "node.create", json!({"type": "frame", "x": 0, "y": y, "width": 200, "height": 100, "props": {"fill": "#FFFFFF"}})));
+    let t = id(&ex(s, "text.create", json!({"text": text, "x": 0, "y": y, "parent": f, "props": {"fontSize": 16, "fill": fill}})));
+    ex(s, "node.set", json!({"id": t, "props": {"opacity": opacity}}));
+    t
+}
+
+#[test]
+fn faded_text_is_measured_as_it_shows() {
+    let mut s = Session::new();
+    let solid = text_on_white(&mut s, "Solid", 0.0, "#000000", 1.0);
+    let faded = text_on_white(&mut s, "Faded", 200.0, "#000000", 0.1);
+    let only = json!(["color.contrast"]);
+    let r = ex(&mut s, "design.audit", json!({"scope": "page", "rules": only}));
+    let flagged = rule_nodes(&r, "color.contrast");
+    assert!(!flagged.contains(&solid.0), "{r}");
+    assert!(flagged.contains(&faded.0), "black at 10% on white is unreadable: {r}");
+    let err = s.execute("design.assert", &json!({"scope": "page", "rules": only})).unwrap_err().to_string();
+    assert!(err.contains("color.contrast"), "{err}");
+
+    // No shade of the paint can carry 10% opacity to the ratio, so the fixer must not claim one.
+    let r = ex(&mut s, "design.fix", json!({"scope": "page", "rules": only}));
+    assert_eq!(r["changed"], 0, "{r}");
+    assert!(rule_nodes(&ex(&mut s, "design.audit", json!({"scope": "page", "rules": only})), "color.contrast").contains(&faded.0));
+}
+
+#[test]
+fn fix_darkens_faded_text_until_it_shows_legibly() {
+    let mut s = Session::new();
+    // #767676 just passes 4.5:1 on white at full opacity, and fails once faded.
+    let t = text_on_white(&mut s, "Faded grey", 0.0, "#767676", 0.6);
+    let only = json!(["color.contrast"]);
+    assert!(has(&ex(&mut s, "design.audit", json!({"scope": "page", "rules": only})), "color.contrast"));
+    let r = ex(&mut s, "design.fix", json!({"scope": "page", "rules": only}));
+    assert!(r["changed"].as_u64().unwrap() >= 1, "{r}");
+    let n = s.doc().unwrap().node(t).unwrap();
+    assert!(n.opacity < 1.0, "the layer keeps its opacity");
+    assert!(!has(&ex(&mut s, "design.audit", json!({"scope": "page", "rules": only})), "color.contrast"));
+}
+
 #[test]
 fn reports_text_that_overflows_its_box() {
     let mut s = Session::new();

@@ -628,16 +628,16 @@ impl Host {
         };
         let Some(label) = label.filter(|_| enabled) else { return false };
         ui.add_space(12.0);
-        ui.strong(format!("Recent files — {label}"));
+        ui.strong(crate::i18n::trf("Recent files — {provider}", &[("provider", &label)]));
         let mut selected = false;
         egui::ScrollArea::vertical().id_salt("file-provider-recents").max_height(ui.available_height().clamp(80.0, 240.0)).show(ui, |ui| {
             if resources.is_empty() {
-                ui.weak("No recent files from this provider");
+                ui.weak(crate::i18n::tr("No recent files from this provider"));
             }
             selected = self.resource_rows_ui(ui, &resources);
         });
         ui.separator();
-        ui.weak("Recent files on this device");
+        ui.weak(crate::i18n::tr("Recent files on this device"));
         selected
     }
 }
