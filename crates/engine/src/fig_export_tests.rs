@@ -82,6 +82,28 @@ fn exported_fig_files_open_with_the_same_layers() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// #2045: a file started from a template and edited, saved as `.fig`, opens again with the edits,
+/// text typed into instances included, rather than as the template.
+#[test]
+fn edited_template_saved_as_fig_opens_with_the_edits() {
+    let mut s = Session::empty();
+    s.execute("file.newFromTemplate", &json!({"template": "mobile-app"})).unwrap();
+    let texts: Vec<u64> = {
+        let doc = s.doc().unwrap();
+        doc.pages.iter().flat_map(|p| doc.subtree(*p)).filter(|i| doc.node(*i).is_some_and(|n| n.kind.text().is_some())).map(|i| i.0).collect()
+    };
+    for (k, t) in texts.iter().enumerate() {
+        s.execute("node.set", &json!({"id": t, "props": {"characters": format!("Edited {k}")}})).unwrap();
+    }
+    let before = outline(s.doc().unwrap());
+    let path = temp("edited-template.fig");
+    s.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
+    let mut reopened = Session::empty();
+    reopened.execute("file.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(outline(reopened.doc().unwrap()), before);
+    let _ = std::fs::remove_file(&path);
+}
+
 #[test]
 fn fig_export_without_a_path_returns_the_file() {
     let mut s = Session::new();

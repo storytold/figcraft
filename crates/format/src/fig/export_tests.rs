@@ -1601,6 +1601,30 @@ fn set_properties_round_trip() {
     assert_eq!(props.get("Label"), Some(&Value::String("Hi".into())));
 }
 
+/// #2045: an instance layer bound to a property and then edited directly (the editor keeps the
+/// edit over the property's value) opens again as it was shown, not with the older value.
+#[test]
+fn edited_layers_bound_to_a_property_round_trip() {
+    let (mut doc, inst) = set_with_properties();
+    let kids = doc.node(inst).unwrap().children.clone();
+    for k in kids {
+        let n = doc.node_mut(k).unwrap();
+        if let NodeKind::Text(td) = &mut n.kind {
+            td.characters = "Edited".into();
+        } else if matches!(n.kind, NodeKind::Instance { .. }) {
+            n.visible = false;
+            n.overrides.insert("visible".into());
+        }
+    }
+    let (bytes, warnings) = export(&doc, None).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let (back, _) = import(&bytes, "File").unwrap();
+    let i = back.nodes().find(|n| n.name == "Button" && matches!(n.kind, NodeKind::Instance { .. })).unwrap();
+    let layer = |name: &str| i.children.iter().filter_map(|c| back.node(*c)).find(|c| c.name == name).unwrap();
+    assert_eq!(layer("Label").kind.text().map(|t| t.characters.as_str()), Some("Edited"));
+    assert!(!layer("Icon").visible);
+}
+
 #[test]
 fn an_instance_without_its_mains_maximum_size_overrides_it_with_infinity() {
     let mut doc = Document::new("File");
