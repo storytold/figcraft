@@ -79,9 +79,75 @@ fn a_font_style_draws_in_the_nearest_face_and_says_so_when_it_differs() {
     let w = out["warnings"][0].as_str().unwrap();
     assert!(w.contains(&family) && w.contains("`Black`") && w.contains("nearest"), "{w}");
     assert_eq!(s.doc().unwrap().node(t).unwrap().kind.text().unwrap().spans()[0].2.font_style, "Black");
-    // A family that isn't installed keeps any style name without a word (files from elsewhere name theirs).
+    // A family that isn't installed keeps any style name without a word about the style (files from
+    // elsewhere name theirs); only the family is named (#2935).
     let out = ex(&mut s, "node.set", json!({"ids": [t], "props": {"fontFamily": "No Such Family 7f3a", "fontStyle": "Hairline"}}));
+    let w = out["warnings"].as_array().unwrap();
+    assert!(w.len() == 1 && w[0].as_str().unwrap().contains("isn't installed") && !w[0].as_str().unwrap().contains("Hairline"), "{out}");
+}
+
+#[test]
+fn a_font_family_that_isnt_installed_says_so_and_where_to_get_it() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let create = |s: &mut Session, family: &str| ex(s, "node.create", json!({"type": "text", "text": "Hi", "props": {"fontFamily": family}}));
+    // No source has it: the warning says so, from `node.create` and from `node.set` alike, and the
+    // family is kept (a file may need a font this computer lacks).
+    let out = create(&mut s, "Robotoo 7f3a");
+    let w = out["warnings"][0].as_str().unwrap();
+    assert!(w.contains("Robotoo 7f3a") && w.contains("isn't installed") && w.contains("No font source"), "{w}");
+    let t = id(&out["id"]);
+    let out = ex(&mut s, "node.set", json!({"ids": [t], "props": {"fontFamily": "Robotoo 7f3b"}}));
+    let w = out["warnings"][0].as_str().unwrap();
+    assert!(w.contains("Robotoo 7f3b") && w.contains("No font source"), "{w}");
+    assert_eq!(s.doc().unwrap().node(t).unwrap().kind.text().unwrap().spans()[0].2.font_family, "Robotoo 7f3b");
+    // A family the font store has names its source and the download, which waits for the user to
+    // allow downloads (the tests' store never has them on).
+    if let Some(family) = crate::fonts::downloadable("").into_iter().next() {
+        let w = create(&mut s, &family)["warnings"][0].as_str().unwrap().to_string();
+        let src = crate::fonts::source(&family).unwrap();
+        assert!(w.contains(&src) && w.contains("font.download") && w.contains("ask the user"), "{w}");
+    }
+    // An installed family says nothing.
+    if let Some(family) = figcraft_text::family_names().into_iter().next() {
+        assert!(create(&mut s, &family).get("warnings").is_none());
+    }
+}
+
+#[test]
+fn creating_text_in_a_font_style_the_family_lacks_says_so_as_node_set_does() {
+    figcraft_text::scan_system_fonts();
+    // Any installed family with a regular and a bold face and nothing heavier (CI machines differ).
+    let pick = figcraft_text::family_names().into_iter().find_map(|f| {
+        let st = figcraft_text::family_styles(&f);
+        let has = |w: u16| st.iter().any(|x| figcraft_doc::style_weight(x) == w && !x.to_lowercase().contains("italic"));
+        (has(400) && has(700) && !st.iter().any(|x| figcraft_doc::style_weight(x) > 700)).then_some((f, st))
+    });
+    let Some((family, styles)) = pick else { return };
+    let mut s = Session::new();
+    let asked = || json!({"fontFamily": family, "fontStyle": "Black"});
+    // `node.create` warns the same as `node.set` does.
+    let out = ex(&mut s, "node.create", json!({"type": "text", "text": "Hi", "props": asked()}));
+    let w = out["warnings"][0].as_str().unwrap();
+    assert!(w.contains(&family) && w.contains("`Black`") && w.contains("nearest"), "{w}");
+    // `text.create` says so too.
+    let out = ex(&mut s, "text.create", json!({"text": "Hi", "props": asked()}));
+    let w = out["warnings"][0].as_str().unwrap();
+    assert!(w.contains(&family) && w.contains("`Black`") && w.contains("nearest"), "{w}");
+    // So does a `command.batch` step, at the step that creates the text.
+    let out =
+        ex(&mut s, "command.batch", json!({"commands": [{"command": "node.create", "params": {"type": "text", "text": "Hi", "props": asked()}}]}));
+    let w = out[0]["warnings"][0].as_str().unwrap();
+    assert!(w.contains(&family) && w.contains("`Black`") && w.contains("nearest"), "{w}");
+    // A style the family has says nothing, and the result is `{id}` alone as before.
+    let bold = styles.iter().find(|x| figcraft_doc::style_weight(x) == 700).unwrap().clone();
+    let out = ex(&mut s, "node.create", json!({"type": "text", "text": "Hi", "props": {"fontFamily": family, "fontStyle": bold}}));
     assert!(out.get("warnings").is_none(), "{out}");
+    assert_eq!(out.as_object().unwrap().len(), 1, "{out}");
+    // A layer without text says nothing either.
+    let out = ex(&mut s, "node.create", json!({"type": "rectangle", "props": {"fill": "#FF0000"}}));
+    assert!(out.get("warnings").is_none(), "{out}");
+    assert_eq!(out.as_object().unwrap().len(), 1, "{out}");
 }
 
 #[test]

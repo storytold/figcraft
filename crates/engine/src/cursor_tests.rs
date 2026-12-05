@@ -70,6 +70,7 @@ fn scene() -> (Session, NodeId, NodeId) {
 
 const EMPTY: (f64, f64) = (700.0, 600.0);
 const ON_SQUARE: (f64, f64) = (150.0, 150.0);
+const ON_SQUARE_EDGE: (f64, f64) = (101.0, 150.0);
 const ON_TEXT: (f64, f64) = (420.0, 120.0);
 
 #[test]
@@ -97,12 +98,16 @@ fn each_tool_has_its_cursor_by_modifier_and_what_is_under_the_pointer() {
         (ToolId::Ellipse, NONE, EMPTY, Crosshair, "ellipse"),
         (ToolId::Polygon, NONE, EMPTY, Crosshair, "polygon"),
         (ToolId::Star, NONE, EMPTY, Crosshair, "star"),
-        (ToolId::Pencil, NONE, EMPTY, Crosshair, "pencil"),
+        (ToolId::Pencil, NONE, EMPTY, Ink, "the pencil shows its round tip"),
         (ToolId::Text, NONE, EMPTY, Crosshair, "the Text tool makes a text where it is pressed"),
         (ToolId::Text, NONE, ON_SQUARE, Crosshair, "over a shape too"),
         (ToolId::Text, NONE, ON_TEXT, Text, "the I-beam over a text: a click edits it there"),
+        (ToolId::TextOnPath, NONE, EMPTY, Default, "text on a path: a click on empty canvas does nothing"),
+        (ToolId::TextOnPath, NONE, ON_SQUARE, Default, "nor inside a shape, away from its path"),
+        (ToolId::TextOnPath, NONE, ON_SQUARE_EDGE, Text, "the I-beam over a shape's path: a click puts text on it"),
         (ToolId::Pen, NONE, EMPTY, Pen(PenCursor::New), "the pen: a new point"),
         (ToolId::Comment, NONE, EMPTY, Comment, "the comment pin"),
+        (ToolId::Annotation, NONE, ON_SQUARE, Crosshair, "the annotation tool marks the layer it is pressed on"),
         (ToolId::Eyedropper, NONE, ON_SQUARE, Eyedropper, "the eyedropper"),
     ];
     for (tool, m, at, want, why) in rows {
@@ -113,7 +118,7 @@ fn each_tool_has_its_cursor_by_modifier_and_what_is_under_the_pointer() {
     }
     // Every tool has a row above.
     for t in ToolId::ALL {
-        assert!(matches!(t.cursor(), Default | Crosshair | Grab | Pen(_) | Comment | Eyedropper), "{t:?}");
+        assert!(matches!(t.cursor(), Default | Crosshair | Grab | Pen(_) | Comment | Eyedropper | Ink), "{t:?}");
     }
 }
 
@@ -270,21 +275,23 @@ fn vector_edit_mode_shows_each_tool_and_modifier() {
     let mut s = Session::new();
     let path = id(&ex(&mut s, "vector.create", json!({"points": [[100, 100], [300, 100], [300, 300]], "closed": false})));
     ex(&mut s, "vector.edit.begin", json!({"id": path}));
-    let (point, segment, empty) = ((300.0, 100.0), (200.0, 100.0), (200.0, 250.0));
+    let (point, segment, midpoint, empty) = ((300.0, 100.0), (150.0, 100.0), (200.0, 100.0), (200.0, 250.0));
     use Cursor::*;
     // (vector tool, modifiers, where, cursor, why)
     type Row = (&'static str, Mods, (f64, f64), Cursor, &'static str);
     let rows: Vec<Row> = vec![
         ("move", NONE, point, Default, "the arrow over a point"),
         ("move", NONE, segment, Default, "the arrow over a segment"),
+        ("move", NONE, midpoint, Pen(PenCursor::Add), "the arrow over a segment's midpoint: adds a point there"),
         ("move", NONE, empty, Default, "the arrow elsewhere"),
         ("move", ALT, segment, Pen(PenCursor::Add), "Alt over a segment adds a point there"),
-        ("move", ALT, point, Default, "Alt over a point adds nothing"),
+        ("move", ALT, point, Pen(PenCursor::Delete), "Alt over a point deletes it"),
         ("move", CMD, segment, Pen(PenCursor::Bend), "Cmd/Ctrl bends the segment"),
         ("move", CMD, point, Pen(PenCursor::Bend), "Cmd/Ctrl bends the point's handles"),
         ("move", CMD, empty, Crosshair, "Cmd/Ctrl over nothing"),
         ("pen", NONE, empty, Pen(PenCursor::New), "the pen: a new point"),
         ("pen", NONE, point, Pen(PenCursor::Close), "the pen over a point: connects to it or goes on from it"),
+        ("pen", ALT, point, Pen(PenCursor::Delete), "the pen with Alt over a point deletes it"),
         ("pen", NONE, segment, Pen(PenCursor::Add), "the pen over a segment: adds a point"),
         ("bend", NONE, segment, Pen(PenCursor::Bend), "the Bend tool"),
         ("bend", NONE, empty, Pen(PenCursor::Bend), "the Bend tool anywhere"),
@@ -298,4 +305,38 @@ fn vector_edit_mode_shows_each_tool_and_modifier() {
         ex(&mut s, "vector.edit.tool", json!({"tool": tool}));
         assert_eq!(hover(&mut s, at, m), want, "{tool} at {at:?}: {why}");
     }
+}
+
+/// The ink tools' tip (#2641): the colour a stroke started there takes, as wide on screen as the
+/// stroke; the Eraser's has no colour and is as wide as it reaches.
+#[test]
+fn the_ink_tools_tip_takes_the_inks_colour_and_width() {
+    use figcraft_color::Color;
+    let mut s = crate::board_tests::board();
+    let p = figcraft_geom::Point::new(0.0, 0.0);
+    for tool in [ToolId::Marker, ToolId::Highlighter, ToolId::Eraser] {
+        s.set_tool(tool);
+        assert_eq!(s.tool.overlay.cursor, Cursor::Ink, "{tool:?}");
+    }
+    s.execute("tool.ink", &json!({"tool": "marker", "color": "#336699", "weight": 4})).unwrap();
+    s.set_tool(ToolId::Marker);
+    let (color, thin) = s.ink_tip(p, 1.0).unwrap();
+    assert_eq!(color.map(|c| c.to_hex()).as_deref(), Some("336699"));
+    assert!(s.ink_tip(p, 2.0).unwrap().1 > thin, "zoomed in, the tip is wider on screen");
+    s.execute("tool.ink", &json!({"weight": 12})).unwrap();
+    assert!(s.ink_tip(p, 1.0).unwrap().1 > thin, "a heavier stroke, a wider tip");
+    s.set_tool(ToolId::Highlighter);
+    assert_ne!(s.ink_tip(p, 1.0).unwrap().0, color, "the highlighter's own ink");
+    s.set_tool(ToolId::Eraser);
+    let (none, reach) = s.ink_tip(p, 1.0).unwrap();
+    assert_eq!((none, reach), (None, s.ink_tip(p, 3.0).unwrap().1), "the eraser reaches as far on screen at any zoom");
+    s.set_tool(ToolId::Move);
+    assert_eq!(s.ink_tip(p, 1.0), None);
+
+    // The Pencil's automatic ink is white over a dark frame, black elsewhere.
+    let mut s = Session::new();
+    ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 200, "props": {"fills": ["#1E1E1E"]}}));
+    s.set_tool(ToolId::Pencil);
+    assert_eq!(s.ink_tip(figcraft_geom::Point::new(100.0, 100.0), 1.0).unwrap().0, Some(Color::WHITE));
+    assert_eq!(s.ink_tip(figcraft_geom::Point::new(500.0, 500.0), 1.0).unwrap().0, Some(Color::BLACK));
 }

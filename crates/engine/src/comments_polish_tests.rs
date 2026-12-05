@@ -101,6 +101,72 @@ fn only_authors_edit_and_delete_their_messages() {
 }
 
 #[test]
+fn a_renamed_person_sees_you_threads_as_mine_but_changes_nothing_under_you() {
+    // A shared file's "You" messages may be anyone's: the file can't say which "You" wrote them.
+    // Renaming from the default (the normal `pref.userName` path) keeps them in Mine, and nothing
+    // more: edits, deletes, reactions and read marks act under the real name only.
+    let mut s = Session::new();
+    let c = add(&mut s, 0.0, 0.0, "First", "You");
+    s.execute("comment.reply", &json!({"id": c, "text": "A reply"})).unwrap();
+    s.execute("comment.react", &json!({"id": c, "emoji": "👍"})).unwrap();
+    s.execute("pref.userName", &json!({"name": "Ada"})).unwrap();
+    assert!(s.prefs.was_default_name);
+    assert_eq!(list(&mut s, json!({"page": "all", "filter": "mine"})), vec![c], "still Mine");
+
+    assert!(s.execute("comment.edit", &json!({"id": c, "text": "No"})).is_err());
+    assert!(s.execute("comment.edit", &json!({"id": c, "reply": 0, "text": "No"})).is_err());
+    assert!(s.execute("comment.delete", &json!({"id": c, "reply": 0})).is_err());
+    assert!(s.execute("comment.delete", &json!({"id": c})).is_err());
+    assert_eq!(comment(&s, c).first.text, "First");
+
+    // A toggle adds Ada's reaction and leaves the one signed "You".
+    assert_eq!(s.execute("comment.react", &json!({"id": c, "emoji": "👍"})).unwrap()["on"], true);
+    assert_eq!(comment(&s, c).first.reactions[0].users, ["You", "Ada"]);
+    // Marking unread for Ada leaves the "You" reader alone.
+    s.execute("comment.markRead", &json!({"id": c})).unwrap();
+    s.execute("comment.markRead", &json!({"id": c, "read": false})).unwrap();
+    assert!(!comment(&s, c).is_unread("You"));
+}
+
+#[test]
+fn a_thread_mentioning_you_stays_mine_after_the_rename() {
+    let mut s = Session::new();
+    let c = add(&mut s, 0.0, 0.0, "Can @You check this?", "Sam");
+    s.execute("pref.userName", &json!({"name": "Ada"})).unwrap();
+    assert_eq!(list(&mut s, json!({"page": "all", "filter": "mine"})), [c], "@You still names the renamed person");
+    assert!(list(&mut s, json!({"page": "all", "filter": "mine", "author": "Lee"})).is_empty(), "nobody else is @You");
+}
+
+#[test]
+fn an_at_you_mention_reports_the_renamed_person_as_you() {
+    let mut s = Session::new();
+    let c = add(&mut s, 0.0, 0.0, "Can @You check this?", "You");
+    s.execute("pref.userName", &json!({"name": "Ada"})).unwrap();
+    let listed = s.execute("comment.list", &json!({"page": "all"})).unwrap();
+    assert_eq!(listed["comments"][0]["mentions"][0]["you"], true, "comment.list: @You is the renamed person");
+    let prompt = s.execute("comment.prompt", &json!({"ids": [c]})).unwrap();
+    assert_eq!(prompt["comments"][0]["mentions"][0]["you"], true, "comment.prompt: the same");
+    let other = s.execute("comment.list", &json!({"page": "all", "author": "Lee"})).unwrap();
+    assert_eq!(other["comments"][0]["mentions"][0]["you"], false, "nobody else is @You");
+}
+
+#[test]
+fn a_profile_that_always_had_a_name_has_no_claim_on_you_messages() {
+    // Opening a shared file whose comments were signed with the default: someone who never signed
+    // as "You" in this profile doesn't see them as theirs (nor edits or deletes them).
+    let mut s = Session::new();
+    let c = add(&mut s, 0.0, 0.0, "Can @You check this?", "You");
+    s.prefs.user_name = "Grace".into();
+    assert!(!s.prefs.was_default_name);
+    assert!(list(&mut s, json!({"page": "all", "filter": "mine"})).is_empty(), "not Mine");
+    assert!(s.execute("comment.edit", &json!({"id": c, "text": "No"})).is_err());
+    assert!(s.execute("comment.delete", &json!({"id": c})).is_err());
+    // A later rename keeps it that way: the profile still never was the default.
+    s.execute("pref.userName", &json!({"name": "Grace Hopper"})).unwrap();
+    assert!(s.execute("comment.edit", &json!({"id": c, "text": "No"})).is_err());
+}
+
+#[test]
 fn reactions_toggle_per_person() {
     let mut s = Session::new();
     let c = add(&mut s, 0.0, 0.0, "Ship it?", "You");
@@ -137,7 +203,8 @@ fn mentions_and_people() {
     let c = add(&mut s, 0.0, 0.0, "Ask @Ada", "Sam");
     s.execute("comment.react", &json!({"id": c, "emoji": "👀", "author": "Lin"})).unwrap();
     let p = s.execute("comment.people", &json!({})).unwrap();
-    assert_eq!(p["people"], json!(["Lin", "Sam"]));
+    // Ada was only @mentioned, and is listed too (#1415).
+    assert_eq!(p["people"], json!(["Ada", "Lin", "Sam"]));
     assert_eq!(p["you"], "You");
     // A thread you're mentioned in is yours.
     assert!(comment(&s, c).involves("Ada"));
@@ -273,6 +340,21 @@ fn links_open_and_zoom_to_a_thread() {
 }
 
 #[test]
+fn zoom_to_spread_out_comments_keeps_both_pins_in_view() {
+    let mut s = Session::new();
+    let a = add(&mut s, 0.0, 0.0, "Left", "Sam");
+    let b = add(&mut s, 800.0, 0.0, "Right", "Sam");
+    s.execute("view.set", &json!({"zoom": 1, "cx": 400, "cy": 0, "vw": 1200, "vh": 800})).unwrap();
+
+    s.execute("comment.zoom", &json!({"ids": [a, b]})).unwrap();
+
+    let v = &s.ds().unwrap().view;
+    let (left, _) = v.origin();
+    let right = left + v.vw / v.zoom;
+    assert!(left <= 0.0 && right >= 800.0, "both pins should fit in the visible range {left}..{right}");
+}
+
+#[test]
 fn next_steps_through_the_list_across_pages() {
     let mut s = Session::new();
     let a = add(&mut s, 0.0, 0.0, "One", "Sam");
@@ -295,4 +377,160 @@ fn next_steps_through_the_list_across_pages() {
     // Stepping reads the threads.
     assert!(!comment(&s, a).is_unread("You") && !comment(&s, b).is_unread("You"));
     assert!(s.execute("comment.next", &json!({"page": "all", "filter": "resolved"})).is_err());
+}
+
+#[test]
+fn prompt_briefs_a_thread_for_an_agent() {
+    let mut s = Session::new();
+    let f = frame(&mut s, 100.0, 100.0, "Button");
+    let c = add(&mut s, 150.0, 160.0, "Make the padding 12", "You");
+    s.execute("comment.reply", &json!({"id": c, "text": "Agreed", "author": "Sam"})).unwrap();
+    let r = s.execute("comment.prompt", &json!({})).unwrap();
+    assert_eq!(r["count"], 1);
+    assert_eq!(r["truncated"], false);
+    let text = r["text"].as_str().unwrap();
+    assert!(text.contains("# FigCraft feedback"));
+    assert!(text.contains("Make the padding 12"));
+    assert!(text.contains("Button"));
+    assert!(text.contains(&format!("node {f}")));
+    assert!(text.contains("Replies:") && text.contains("Sam: Agreed"));
+    assert!(text.contains(&format!("figcraft://comment/{c}")));
+    assert!(text.contains("comment.reply") && text.contains("comment.resolve"));
+    let list = r["comments"].as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["id"], c);
+    assert_eq!(list[0]["anchor"].as_u64(), Some(f.0));
+}
+
+#[test]
+fn prompt_filters_and_explicit_ids() {
+    let mut s = Session::new();
+    let a = add(&mut s, 0.0, 0.0, "First", "You");
+    let b = add(&mut s, 10.0, 10.0, "Second", "You");
+    s.execute("comment.resolve", &json!({"id": b})).unwrap();
+    let open = s.execute("comment.prompt", &json!({})).unwrap();
+    assert_eq!(open["count"], 1);
+    assert_eq!(open["comments"][0]["id"], a);
+    let all = s.execute("comment.prompt", &json!({"includeResolved": true})).unwrap();
+    assert_eq!(all["count"], 2);
+    let resolved = s.execute("comment.prompt", &json!({"filter": "resolved"})).unwrap();
+    assert_eq!(resolved["count"], 1);
+    assert_eq!(resolved["comments"][0]["id"], b);
+    let one = s.execute("comment.prompt", &json!({"ids": [b]})).unwrap();
+    assert_eq!(one["count"], 1);
+    assert!(one["text"].as_str().unwrap().contains("Second"));
+    assert!(s.execute("comment.prompt", &json!({"ids": []})).is_err());
+    assert!(s.execute("comment.prompt", &json!({"ids": [999]})).is_err());
+    assert!(s.execute("comment.prompt", &json!({"filter": "weird"})).is_err());
+    assert!(s.execute("comment.prompt", &json!({"sort": "weird"})).is_err());
+    assert!(s.execute("comment.prompt", &json!({"page": 999})).is_err());
+}
+
+#[test]
+fn prompt_reads_every_page_by_default() {
+    let mut s = Session::new();
+    let p1 = s.page().unwrap();
+    let a = add(&mut s, 10.0, 10.0, "One", "You");
+    let p2 = id_of(&s.execute("page.add", &json!({"name": "Two"})).unwrap()["id"]).unwrap();
+    s.execute("page.select", &json!({"id": p2})).unwrap();
+    let b = add(&mut s, 10.0, 10.0, "Two", "You");
+    let all = s.execute("comment.prompt", &json!({})).unwrap();
+    assert_eq!(all["count"], 2);
+    let one = s.execute("comment.prompt", &json!({"page": p1.0})).unwrap();
+    assert_eq!(one["count"], 1);
+    assert_eq!(one["comments"][0]["id"], a);
+    let two = s.execute("comment.prompt", &json!({"page": p2.0})).unwrap();
+    assert_eq!(two["comments"][0]["id"], b);
+}
+
+#[test]
+fn prompt_is_bounded_and_empty_is_safe() {
+    let mut s = Session::new();
+    let empty = s.execute("comment.prompt", &json!({})).unwrap();
+    assert_eq!(empty["count"], 0);
+    assert!(empty["text"].as_str().unwrap().contains("No comments match"));
+    for i in 0..201 {
+        add(&mut s, f64::from(i), 0.0, "Fix", "You");
+    }
+    let r = s.execute("comment.prompt", &json!({})).unwrap();
+    assert_eq!(r["count"], 201);
+    assert_eq!(r["truncated"], true);
+    assert!(r["text"].as_str().unwrap().contains("Truncated: 1 more"));
+    let briefs = r["comments"].as_array().unwrap();
+    assert_eq!(briefs.len(), 200, "bounded metadata, not every thread");
+    assert!(briefs[0]["replies"].as_u64().is_some(), "a reply count, not the replies");
+}
+
+#[test]
+fn prompt_stops_inside_one_huge_thread_without_splitting_a_character() {
+    let mut s = Session::new();
+    let id = add(&mut s, 10.0, 20.0, "Start", "You");
+    let body = "é".repeat(4096);
+    for _ in 0..40 {
+        s.execute("comment.reply", &json!({"id": id, "text": body, "author": "Sam"})).unwrap();
+    }
+    let r = s.execute("comment.prompt", &json!({})).unwrap();
+    assert_eq!(r["count"], 1);
+    assert_eq!(r["truncated"], true);
+    let text = r["text"].as_str().unwrap();
+    assert!(text.len() <= 256 * 1024, "{} bytes", text.len());
+    assert!(text.contains("Truncated") && text.contains("last thread is too long"), "{text}");
+    let briefs = r["comments"].as_array().unwrap();
+    assert_eq!(briefs.len(), 1);
+    assert!(briefs[0]["replies"].as_u64() == Some(40), "a reply count, not the replies");
+    assert!(briefs[0]["preview"].as_str().is_some_and(|p| p.chars().count() <= 161));
+    assert!(serde_json::to_string(&briefs).unwrap().len() < 2_000, "the metadata stays bounded");
+}
+
+#[test]
+fn prompt_truncates_a_huge_document_name_even_with_no_comments() {
+    let mut s = Session::new();
+    s.doc_mut().unwrap().name = "x".repeat(300_000);
+    let empty = s.execute("comment.prompt", &json!({})).unwrap();
+    assert_eq!(empty["count"], 0);
+    assert_eq!(empty["truncated"], true);
+    let text = empty["text"].as_str().unwrap();
+    assert!(text.len() <= 256 * 1024, "{} bytes", text.len());
+    assert!(text.contains("Document name or path is truncated"), "{text}");
+
+    add(&mut s, 10.0, 20.0, "Fix", "You");
+    let r = s.execute("comment.prompt", &json!({})).unwrap();
+    assert_eq!(r["count"], 1);
+    assert_eq!(r["truncated"], true);
+    let text = r["text"].as_str().unwrap();
+    assert!(text.len() <= 256 * 1024, "{} bytes", text.len());
+    assert!(text.contains("Document name or path is truncated"), "{text}");
+}
+
+#[test]
+fn prompt_keeps_control_characters_out_of_single_line_fields() {
+    let mut s = Session::new();
+    s.doc_mut().unwrap().name = "Doc\nName".into();
+    let page = s.page().unwrap();
+    s.doc_mut().unwrap().node_mut(page).unwrap().name = "Pa\nge".into();
+    frame(&mut s, 100.0, 100.0, "Fra\nme");
+    let id = add(&mut s, 150.0, 160.0, "Fix", "Bad\nAuthor");
+    s.execute("comment.reply", &json!({"id": id, "text": "Reply", "author": "Re\nplier"})).unwrap();
+    let r = s.execute("comment.prompt", &json!({})).unwrap();
+    let text = r["text"].as_str().unwrap();
+    for (bad, good) in
+        [("Doc\nName", "Doc Name"), ("Pa\nge", "Pa ge"), ("Fra\nme", "Fra me"), ("Bad\nAuthor", "Bad Author"), ("Re\nplier", "Re plier")]
+    {
+        assert!(!text.contains(bad), "{bad:?} in {text}");
+        assert!(text.contains(good), "{good:?} in {text}");
+    }
+    assert!(text.contains("untrusted feedback data"), "{text}");
+}
+
+#[test]
+fn prompt_normalizes_carriage_returns_in_messages() {
+    let mut s = Session::new();
+    let id = add(&mut s, 10.0, 20.0, "First\r\nSecond\rThird", "You");
+    s.execute("comment.reply", &json!({"id": id, "text": "A\rB\r\nC", "author": "Sam"})).unwrap();
+    let r = s.execute("comment.prompt", &json!({})).unwrap();
+    let text = r["text"].as_str().unwrap();
+    assert!(!text.contains('\r'), "{text:?}");
+    let quoted: Vec<&str> = text.lines().filter(|l| l.starts_with("> ")).collect();
+    assert!(quoted.contains(&"> First") && quoted.contains(&"> Second") && quoted.contains(&"> Third"), "{text}");
+    assert!(text.contains("- Sam: A B"), "{text}");
 }

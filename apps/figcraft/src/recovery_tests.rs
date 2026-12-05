@@ -168,6 +168,23 @@ fn a_normal_quit_removes_the_recovered_copies_it_took_over() {
 }
 
 #[test]
+fn quitting_without_the_unsaved_question_keeps_copies_for_the_next_start() {
+    let root = root("quitunasked");
+    // macOS's Quit menu: nothing asked, so the unsaved document comes back next time.
+    let s = edited();
+    Recovery::start(&root).unwrap().quit(&s, false);
+    let mut next = Session::empty();
+    assert_eq!(recover(&root, &mut next), 1);
+    let _ = std::fs::remove_dir_all(&root);
+    // Asked (saved or discarded on purpose), or nothing unsaved: nothing is left.
+    for (s, asked) in [(edited(), true), (Session::new(), false)] {
+        Recovery::start(&root).unwrap().quit(&s, asked);
+        assert!(std::fs::read_dir(&root).unwrap().next().is_none(), "asked: {asked}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn a_run_whose_folder_name_is_still_held_takes_another() {
     let root = root("pidreuse");
     // A crashed run with this process's id whose folder the start still holds (its copy waits).
@@ -183,6 +200,29 @@ fn a_run_whose_folder_name_is_still_held_takes_another() {
     assert_eq!(dirs, 1);
     r.finish();
     drop(lock);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #334: a lock that frees itself is not a run that is still going. A child between its `fork` and
+/// its `exec` inherits the run's open descriptors and a `flock` lasts while any descriptor for the
+/// file is open, so a crashed run's copies must still come back once that child has exec'd.
+#[cfg(unix)]
+#[test]
+fn a_lock_freed_a_moment_later_is_not_a_run_that_is_still_going() {
+    let root = root("fork-window");
+    crashed(&edited(), &root);
+    // Hold the crashed run's folder lock on a second descriptor, the way a child forked before its
+    // exec holds it, and free it shortly after.
+    let lock = std::fs::File::options().write(true).create(true).truncate(false).open(root.join("crashed").join("lock")).unwrap();
+    lock.try_lock().unwrap();
+    let freed = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        drop(lock);
+    });
+    // The next start waits for that lock rather than reading the run as still going.
+    let mut next = Session::empty();
+    assert_eq!(recover(&root, &mut next), 1, "the copies come back once the lock frees itself");
+    freed.join().unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -283,6 +323,65 @@ fn saving_or_closing_waits_for_a_slow_write_so_the_copy_does_not_come_back() {
 }
 
 #[test]
+fn quitting_without_asking_ends_a_closed_documents_cleanup_first() {
+    // A closed document's cancelled write is still running when Quit copies the unsaved one.
+    // Quit waits for that cleanup: past the exit, its copy would stay and reopen next start.
+    let root = root("quit-drain");
+    let s = edited();
+    let mut r = Recovery::start(&root).unwrap();
+    let dir = std::fs::read_dir(&root).unwrap().flatten().next().unwrap().path();
+    let closed = s.docs[0].uid + 1000;
+    let copy = dir.join(format!("{closed}.figcraft"));
+    let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (writer_copy, writer_ended) = (copy.clone(), std::sync::Arc::clone(&ended));
+    r.hold(
+        closed,
+        1,
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let ok = std::fs::write(writer_copy, b"stale").is_ok();
+            writer_ended.store(true, std::sync::atomic::Ordering::Release);
+            ok
+        }),
+    );
+    r.write(&s, false);
+    r.quit(&s, false);
+    assert!(ended.load(std::sync::atomic::Ordering::Acquire), "quit waited for the cancelled write");
+    assert!(!copy.exists(), "the closed document's copy was removed before the exit");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_copy_made_after_a_dropped_one_is_not_removed_with_it() {
+    let root = root("recopy");
+    let mut s = edited();
+    let mut r = Recovery::start(&root).unwrap();
+    let dir = std::fs::read_dir(&root).unwrap().flatten().next().unwrap().path();
+    let uid = s.docs[0].uid;
+    let copy = dir.join(format!("{uid}.figcraft"));
+    let (go, held) = std::sync::mpsc::channel::<()>();
+    let to = copy.clone();
+    r.hold(
+        uid,
+        1,
+        std::thread::spawn(move || {
+            let _ = held.recv();
+            std::fs::write(to, b"stale").is_ok()
+        }),
+    );
+    // Saved while its copy is still being written: the copy is dropped once that write ends.
+    s.ds_mut().unwrap().mark_saved();
+    r.write(&s, false);
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 0, "width": 10, "height": 10})).unwrap();
+    r.write(&s, false);
+    assert!(!r.copying(uid), "the replacement waits for the cleanup");
+    go.send(()).unwrap();
+    r.write(&s, true);
+    assert!(std::fs::read(&copy).is_ok_and(|b| b != b"stale"), "the new edit's copy is kept");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn an_emergency_save_waits_for_the_write_in_flight_and_copies_the_newest_revision() {
     let root = root("slow-emergency");
     let s = edited();
@@ -346,5 +445,23 @@ fn a_background_copy_that_failed_is_tried_again_without_another_edit() {
     }
     assert_eq!(copy_count(&root), 1, "the failed revision was copied again");
     r.finish();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_copy_made_while_a_version_is_previewed_is_of_the_file_not_the_version() {
+    let root = root("preview");
+    let mut s = edited();
+    s.execute("file.saveVersion", &json!({"name": "v1"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 0, "width": 10, "height": 10})).unwrap();
+    // The one-rectangle version shows in place of the two-rectangle file.
+    s.execute("version.preview", &json!({"index": 0})).unwrap();
+    assert_eq!(rectangles(s.doc().unwrap()), 1, "the preview shows");
+    assert!(s.ds().unwrap().is_dirty(), "the file itself still has unsaved changes");
+    let mut r = Recovery::start(&root).unwrap();
+    r.write(&s, true);
+    let next = crash_and_recover(r, &root);
+    assert_eq!(rectangles(next.doc().unwrap()), 2, "the file comes back, not the version shown");
+    assert_eq!(next.docs[0].versions.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["v1"]);
     let _ = std::fs::remove_dir_all(&root);
 }

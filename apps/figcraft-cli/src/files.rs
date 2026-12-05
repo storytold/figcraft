@@ -1,37 +1,60 @@
 //! The file subcommands: info, export, convert, render and run.
 
+use std::ffi::OsStr;
 use std::path::Path;
-use std::process::ExitCode;
 
-use figcraft_doc::{Document, ExportFormat, ExportSetting, NodeId, NodeKind, PrintSettings};
-use figcraft_engine::Session;
+use figcraft_doc::{Document, ExportFormat, ExportSetting, NodeId, NodeKind, PrintSettings, VdCompat};
+use figcraft_engine::{BatchScope, BatchStep, Session};
 use serde_json::{Value, json};
 
-use crate::{CliError, CliResult};
+use crate::{CliError, CliResult, Io};
 
-pub fn load(path: &str) -> CliResult<Document> {
-    load_noted(path).map(|(d, _)| d)
+/// A document's or plugin's text as a terminal should show it: control characters escaped, and
+/// everything else (quotes, backslashes in paths) left as it is.
+pub(crate) fn plain(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { c.escape_default().to_string() } else { c.to_string() }).collect()
+}
+
+pub fn load(path: &str, io: &mut Io) -> CliResult<Document> {
+    let (doc, notes) = load_noted(path)?;
+    if ext(path) == "penpot" {
+        for note in notes {
+            errln!(io, "note: {note}");
+        }
+    }
+    Ok(doc)
 }
 
 /// The document with the loader's notes (repairs of a damaged file, or import warnings).
-fn load_noted(path: &str) -> CliResult<(Document, Vec<String>)> {
+pub(crate) fn load_noted(path: &str) -> CliResult<(Document, Vec<String>)> {
     figcraft_engine::cmd::file::load(path).map_err(|e| CliError::Failed(format!("can't open {path}: {e}")))
 }
 
 fn ext(path: &str) -> String {
-    Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
+    Path::new(path).extension().and_then(OsStr::to_str).unwrap_or("").to_ascii_lowercase()
 }
 
 fn image_format(e: &str) -> Option<ExportFormat> {
     match e {
-        "png" | "jpg" | "jpeg" | "svg" | "webp" | "pdf" => ExportFormat::from_ext(e),
+        "png" | "jpg" | "jpeg" | "svg" | "webp" | "pdf" | "xml" => ExportFormat::from_ext(e),
         _ => None,
     }
 }
 
+/// Writes through [`figcraft_engine::file_access`] when automation roots are in force, so a
+/// confined run can only write inside a write root (#833).
+///
+/// Unconfined it writes with `std::fs::write`, as it always did. `file_access::write` stages the
+/// bytes and renames them into place, which **replaces** a symbolic link at `path` instead of
+/// writing through it to its target -- a change of behaviour for anyone whose output path is a
+/// link, and nothing to do with confinement. Inside a root the staged write is the right one:
+/// `Roots::check` has already refused a link that leads out of the root.
 fn write(path: &str, bytes: &[u8]) -> CliResult<()> {
     if let Some(dir) = Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).map_err(|e| CliError::Failed(format!("{}: {e}", dir.display())))?;
+        figcraft_engine::file_access::create_dir_all(dir).map_err(|e| CliError::Failed(e.to_string()))?;
+    }
+    if figcraft_engine::file_access::current().is_some() {
+        return figcraft_engine::file_access::write(path, bytes).map_err(|e| CliError::Failed(e.to_string()));
     }
     std::fs::write(path, bytes).map_err(|e| CliError::Failed(format!("{path}: {e}")))
 }
@@ -90,14 +113,50 @@ fn encode(doc: &Document, pix: &figcraft_render::Pixmap, e: &str) -> CliResult<V
     figcraft_render::encode_export(pix, format, doc.color_profile).map_err(CliError::Failed)
 }
 
-/// Write `doc` to `out`, choosing the format by extension.
-pub fn write_doc(doc: &Document, page: NodeId, out: &str) -> CliResult<()> {
+/// Whether `export` to `out` (in `format`, else by its extension) reports what it leaves out, so
+/// `--strict` has something to hold it to.
+pub(crate) fn export_reports_losses(format: Option<&str>, out: &str) -> bool {
+    let format = format.map_or_else(|| ext(out), str::to_ascii_lowercase);
+    matches!(format.as_str(), "fig" | "penpot" | "xml")
+}
+
+/// Whether `export` to `out` (in `format`, else by its extension) writes Android Vector Drawables.
+pub(crate) fn export_writes_xml(format: Option<&str>, out: &str) -> bool {
+    format.map_or_else(|| ext(out), str::to_ascii_lowercase) == "xml"
+}
+
+/// Whether writing a document to `out` reports what it leaves out (.fig, .penpot) or keeps
+/// everything (.figcraft), so `--strict` has something to hold it to.
+pub(crate) fn save_reports_losses(out: &str) -> bool {
+    matches!(ext(out).as_str(), "figcraft" | "fig" | "penpot")
+}
+
+/// What writing `out` left out or changed: a note each on stderr or, when `strict`, the failure that
+/// keeps `out` from being written.
+fn notes(out: &str, warnings: Vec<String>, strict: bool, io: &mut Io) -> CliResult<()> {
+    if strict && !warnings.is_empty() {
+        return Err(CliError::Failed(format!("{out} wasn't written (--strict): the export would leave out or change: {}", warnings.join("; "))));
+    }
+    for w in warnings {
+        errln!(io, "note: {w}");
+    }
+    Ok(())
+}
+
+/// Write `doc` to `out`, choosing the format by extension. `strict`: fail, writing nothing, when
+/// the format would leave something out.
+pub fn write_doc(doc: &Document, page: NodeId, out: &str, strict: bool, io: &mut Io) -> CliResult<()> {
     let e = ext(out);
-    let bytes = match e.as_str() {
-        "figcraft" => {
-            let thumb = figcraft_engine::cmd::file::thumbnail(doc);
-            figcraft_format::save_bytes(doc, thumb.as_deref()).map_err(|e| CliError::Failed(e.to_string()))?
+    if e == "figcraft" {
+        if let Some(dir) = Path::new(out).parent().filter(|d| !d.as_os_str().is_empty()) {
+            figcraft_engine::file_access::create_dir_all(dir).map_err(|e| CliError::Failed(e.to_string()))?;
         }
+        let thumb = figcraft_engine::cmd::file::thumbnail(doc);
+        figcraft_engine::file_access::save_native_file(out, doc, thumb.as_deref(), &[], &[], &[], || Ok(()))
+            .map_err(|e| CliError::Failed(e.to_string()))?;
+        return Ok(());
+    }
+    let bytes = match e.as_str() {
         "json" => {
             let v = figcraft_format::to_json(doc).map_err(|e| CliError::Failed(e.to_string()))?;
             serde_json::to_vec_pretty(&v).map_err(|e| CliError::Failed(e.to_string()))?
@@ -107,18 +166,24 @@ pub fn write_doc(doc: &Document, page: NodeId, out: &str) -> CliResult<()> {
             .into_bytes(),
         "png" | "jpg" | "jpeg" | "webp" => encode(doc, &render_page(doc, page, 1.0)?, &e)?,
         "pdf" => page_pdf(doc, page, &PrintSettings::default())?,
-        "fig" => fig_bytes(doc)?,
-        other => return Err(CliError::Usage(format!("unknown output format `.{other}` (figcraft, json, svg, png, jpg, webp, pdf, fig)"))),
+        "fig" => fig_bytes(doc, out, strict, io)?,
+        "penpot" => penpot_bytes(doc, out, strict, io)?,
+        other => return Err(CliError::Usage(format!("unknown output format `.{other}` (figcraft, json, svg, png, jpg, webp, pdf, fig, penpot)"))),
     };
     write(out, &bytes)
 }
 
-/// `doc` as a `.fig` file (experimental), printing what was left out.
-fn fig_bytes(doc: &Document) -> CliResult<Vec<u8>> {
+/// `doc` as a `.fig` file (experimental) for `out`, with [`notes`] on what was left out.
+fn fig_bytes(doc: &Document, out: &str, strict: bool, io: &mut Io) -> CliResult<Vec<u8>> {
     let (bytes, warnings) = figcraft_engine::cmd::file::fig_bytes(doc).map_err(|e| CliError::Failed(e.to_string()))?;
-    for w in warnings {
-        eprintln!("note: {w}");
-    }
+    notes(out, warnings, strict, io)?;
+    Ok(bytes)
+}
+
+/// `doc` as a Penpot archive for `out`, with [`notes`] on what was left out.
+fn penpot_bytes(doc: &Document, out: &str, strict: bool, io: &mut Io) -> CliResult<Vec<u8>> {
+    let (bytes, warnings) = figcraft_engine::cmd::file::penpot_bytes(doc).map_err(|e| CliError::Failed(e.to_string()))?;
+    notes(out, warnings, strict, io)?;
     Ok(bytes)
 }
 
@@ -137,7 +202,7 @@ fn page_pdf(doc: &Document, page: NodeId, print: &PrintSettings) -> CliResult<Ve
     r.map_err(|e| CliError::Failed(e.to_string()))
 }
 
-pub fn info(path: &str, as_json: bool) -> CliResult<ExitCode> {
+pub fn info(path: &str, as_json: bool, io: &mut Io) -> CliResult<i32> {
     let (doc, notes) = load_noted(path)?;
     let pages: Vec<Value> = doc
         .pages
@@ -168,38 +233,53 @@ pub fn info(path: &str, as_json: bool) -> CliResult<ExitCode> {
         "missingFonts": missing.iter().map(|m| json!({"family": m.family, "layers": m.layers})).collect::<Vec<_>>(),
     });
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
-        return Ok(ExitCode::SUCCESS);
+        outln!(io, "{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+        return Ok(0);
     }
     for n in &notes {
-        eprintln!("note: {n}");
+        errln!(io, "note: {}", plain(&n.to_string()));
     }
-    println!(
+    outln!(
+        io,
         "{} — {} ({} nodes, {} styles, {} variables, {} images)",
-        path,
-        doc.name,
+        plain(path),
+        plain(&doc.name),
         doc.node_count(),
         doc.styles.len(),
         doc.variables.variables.len(),
         doc.images.len()
     );
     for p in &pages {
-        println!("page {} \"{}\": {} nodes, {} top-level", p["id"], p["name"].as_str().unwrap_or(""), p["nodes"], p["topLevel"]);
+        outln!(io, "page {} \"{}\": {} nodes, {} top-level", p["id"], plain(p["name"].as_str().unwrap_or("")), p["nodes"], p["topLevel"]);
         for f in p["frames"].as_array().into_iter().flatten() {
-            println!("  {} {} \"{}\" {}×{}", f["id"], f["type"].as_str().unwrap_or(""), f["name"].as_str().unwrap_or(""), f["width"], f["height"]);
+            outln!(
+                io,
+                "  {} {} \"{}\" {}×{}",
+                f["id"],
+                f["type"].as_str().unwrap_or(""),
+                plain(f["name"].as_str().unwrap_or("")),
+                f["width"],
+                f["height"]
+            );
         }
     }
     for m in &missing {
         let layers = if m.layers == 1 { "text layer" } else { "text layers" };
-        println!("missing font \"{}\": {} {layers} (drawn in a fallback font)", m.family, m.layers);
+        outln!(io, "missing font \"{}\": {} {layers} (drawn in a fallback font)", plain(&m.family), m.layers);
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(0)
 }
 
+/// The file name a layer exports to: the app's rule ([`figcraft_engine::cmd::file::safe_file_name`],
+/// so `/` becomes `_` too), without leading or trailing spaces and dots, at most 100 characters
+/// and 200 bytes (file systems allow 255, and a number and the extension still fit).
 fn sanitize(name: &str) -> String {
-    let s: String = name.chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ' | '.') { c } else { '_' }).collect();
-    let s = s.trim().trim_matches('.').to_string();
-    if s.is_empty() { "layer".into() } else { s.chars().take(100).collect() }
+    let s = figcraft_engine::cmd::file::safe_file_name(name);
+    let s = s.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    let cap = |s: &str| s.char_indices().take(100).take_while(|(i, c)| i + c.len_utf8() <= 200).map(|(_, c)| c).collect::<String>();
+    // Truncation can expose a device name; its escape must still fit the limits.
+    let s = figcraft_engine::file_access::escape_device_names(&cap(s));
+    if s.is_empty() { "layer".into() } else { cap(&s) }
 }
 
 /// What `export` exports and how.
@@ -210,82 +290,178 @@ pub struct Target {
     pub node: Option<String>,
     /// PDF only.
     pub print: PrintSettings,
+    /// Android Vector Drawable (XML) only.
+    pub vd_compat: VdCompat,
+    /// Fail, writing nothing, when the export would leave something out (`.fig`, `.penpot` and XML).
+    pub strict: bool,
+    /// An app project's folder layout (`file.exportLayers`): flat, flutter, ios or android.
+    pub layout: Option<String>,
 }
 
-pub fn export(file: &str, out: &str, t: &Target) -> CliResult<ExitCode> {
-    let doc = load(file)?;
+/// What a folder export writes: `target`, else the page's top-level frames, else its top-level layers.
+fn folder_ids(doc: &Document, page: NodeId, target: Option<NodeId>) -> Vec<NodeId> {
+    if let Some(t) = target {
+        return vec![t];
+    }
+    let kids = children(doc, page);
+    let frames: Vec<NodeId> = kids.iter().copied().filter(|i| doc.node(*i).is_some_and(|n| n.kind.is_frame_like())).collect();
+    if frames.is_empty() { kids } else { frames }
+}
+
+pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> {
+    let layout = t.layout.as_deref().filter(|l| *l != "flat");
+    // A layout writes a folder: an image, `.fig` or `.penpot` file name would write something else.
+    if let Some(layout) = layout
+        && (image_format(&ext(out)).is_some() || matches!(ext(out).as_str(), "fig" | "penpot"))
+    {
+        return Err(CliError::Usage(format!("--layout {layout} writes a folder: give --out a folder, not {out}")));
+    }
+    let doc = load(file, io)?;
     // `.fig`: the whole file.
     if t.format.as_deref().map_or(ext(out) == "fig", |f| f.eq_ignore_ascii_case("fig")) {
-        write(out, &fig_bytes(&doc)?)?;
-        println!("{out}");
-        return Ok(ExitCode::SUCCESS);
+        write(out, &fig_bytes(&doc, out, t.strict, io)?)?;
+        outln!(io, "{out}");
+        return Ok(0);
+    }
+    if t.format.as_deref().map_or(ext(out) == "penpot", |f| f.eq_ignore_ascii_case("penpot")) {
+        write(out, &penpot_bytes(&doc, out, t.strict, io)?)?;
+        outln!(io, "{out}");
+        return Ok(0);
     }
     let page = page_named(&doc, t.page.as_deref())?;
     let (scale, node, print) = (t.scale, t.node.as_deref(), &t.print);
     let fmt = match t.format.as_deref() {
-        Some(f) => {
-            image_format(&f.to_ascii_lowercase()).ok_or_else(|| CliError::Usage(format!("unknown --format `{f}` (png|jpg|svg|webp|pdf|fig)")))?
-        }
+        Some(f) => image_format(&f.to_ascii_lowercase())
+            .ok_or_else(|| CliError::Usage(format!("unknown --format `{f}` (png|jpg|svg|webp|pdf|xml|fig|penpot)")))?,
         None => image_format(&ext(out)).unwrap_or(ExportFormat::Png),
     };
     let target = node.map(|q| find_node(&doc, page, q)).transpose()?;
     let single = image_format(&ext(out)).is_some();
+    if let Some(layout) = layout {
+        let ids = folder_ids(&doc, page, target);
+        if ids.is_empty() {
+            return Err(CliError::Failed("the page is empty: nothing to export".into()));
+        }
+        let mut s = Session::with_document(doc);
+        let r = s.execute("file.exportLayers", &json!({"ids": ids, "layout": layout, "dir": out})).map_err(|e| CliError::Failed(e.to_string()))?;
+        for f in r["files"].as_array().into_iter().flatten() {
+            outln!(io, "{}", f["path"].as_str().unwrap_or_default());
+        }
+        // The engine stops at its file limit; the layers past it were not written.
+        let skipped = r["skipped"].as_u64().unwrap_or(0);
+        if skipped > 0 {
+            return Err(CliError::Failed(format!(
+                "{skipped} of {} layers weren't written: too many files for one export (pick fewer with --node)",
+                ids.len()
+            )));
+        }
+        return Ok(0);
+    }
+    // The bytes and what an Android Vector Drawable changed or left out, like the .fig notes.
     let bytes_of = |ids: &[NodeId]| {
-        let setting = ExportSetting { format: fmt, print: *print, ..Default::default() };
-        figcraft_engine::cmd::file::export_bytes_with(&doc, ids, &setting, scale).map_err(|e| CliError::Failed(e.to_string()))
+        let setting = ExportSetting { format: fmt, print: *print, vd_compat: t.vd_compat, ..Default::default() };
+        figcraft_engine::cmd::file::export_file(&doc, ids, &setting, scale).map_err(|e| CliError::Failed(e.to_string()))
     };
     if single {
-        let bytes = match target {
+        let (bytes, warnings) = match target {
             Some(t) => bytes_of(&[t])?,
-            None if fmt == ExportFormat::Pdf => page_pdf(&doc, page, print)?,
+            None if fmt == ExportFormat::Pdf => (page_pdf(&doc, page, print)?, Vec::new()),
             None => bytes_of(&children(&doc, page))?,
         };
+        notes(out, warnings, t.strict, io)?;
         write(out, &bytes)?;
-        println!("{out}");
-        return Ok(ExitCode::SUCCESS);
+        outln!(io, "{out}");
+        return Ok(0);
     }
-    std::fs::create_dir_all(out).map_err(|e| CliError::Failed(format!("{out}: {e}")))?;
-    let ids = match target {
-        Some(t) => vec![t],
-        None => {
-            let kids = children(&doc, page);
-            let frames: Vec<NodeId> = kids.iter().copied().filter(|i| doc.node(*i).is_some_and(|n| n.kind.is_frame_like())).collect();
-            if frames.is_empty() { kids } else { frames }
-        }
-    };
+    // `--strict` writes the folder only once every file in it is known to leave nothing out.
+    if !t.strict {
+        figcraft_engine::file_access::create_dir_all(out).map_err(|e| CliError::Failed(e.to_string()))?;
+    }
+    let ids = folder_ids(&doc, page, target);
     if ids.is_empty() {
         return Err(CliError::Failed("the page is empty: nothing to export".into()));
     }
+    let (mut pending, mut left_out) = (Vec::new(), Vec::new());
     let mut used = std::collections::BTreeSet::new();
+    let mut next_suffix: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for id in ids {
         let base = sanitize(doc.node(id).map(|n| n.name.as_str()).unwrap_or("layer"));
-        let mut name = base.clone();
-        let mut k = 2;
-        while !used.insert(name.to_lowercase()) {
-            name = format!("{base} {k}");
-            k += 1;
-        }
+        let base_lower = base.to_lowercase();
+        let next = next_suffix.entry(base_lower).or_insert(1);
+        let name = loop {
+            let k = *next;
+            *next += 1;
+            let candidate = if k == 1 { base.clone() } else { format!("{base} {k}") };
+            if used.insert(candidate.to_lowercase()) {
+                break candidate;
+            }
+        };
         let path = Path::new(out).join(format!("{name}.{}", fmt.ext())).to_string_lossy().into_owned();
-        write(&path, &bytes_of(&[id])?)?;
-        println!("{path}");
+        let (bytes, warnings) = bytes_of(&[id])?;
+        if t.strict {
+            for w in warnings {
+                if !left_out.contains(&w) {
+                    left_out.push(w);
+                }
+            }
+            pending.push((path, bytes));
+            continue;
+        }
+        notes(&path, warnings, false, io)?;
+        write(&path, &bytes)?;
+        outln!(io, "{path}");
     }
-    Ok(ExitCode::SUCCESS)
+    if t.strict {
+        notes(out, left_out, true, io)?;
+        figcraft_engine::file_access::create_dir_all(out).map_err(|e| CliError::Failed(e.to_string()))?;
+        for (path, bytes) in pending {
+            write(&path, &bytes)?;
+            outln!(io, "{path}");
+        }
+    }
+    Ok(0)
 }
 
-pub fn convert(input: &str, out: &str) -> CliResult<ExitCode> {
-    let doc = load(input)?;
+fn refuse_dropping_images(input: &str, out: &str, images_left_out: usize) -> CliResult<()> {
+    if images_left_out > 0 && figcraft_engine::file_access::same_file(input, out) {
+        return Err(CliError::Failed(format!(
+            "{out} wasn't written: {images_left_out} of its images weren't loaded (together they pass what FigCraft reads from one file), and writing over it would delete them. Write to another path; {input} keeps them."
+        )));
+    }
+    Ok(())
+}
+
+fn refuse_dropping_images_from_script(input: Option<(&str, usize)>, active: &figcraft_engine::DocState, out: &str) -> CliResult<()> {
+    if let Some((input, images_left_out)) = input {
+        refuse_dropping_images(input, out, images_left_out)?;
+    }
+    if let Some(images_left_out) = active.images_lost_saving_to(out) {
+        refuse_dropping_images(out, out, images_left_out)?;
+    }
+    Ok(())
+}
+
+pub fn convert(input: &str, out: &str, strict: bool, io: &mut Io) -> CliResult<i32> {
+    let (loaded, _) = figcraft_engine::cmd::file::load_path(input, None).map_err(|e| CliError::Failed(format!("can't open {input}: {e}")))?;
+    refuse_dropping_images(input, out, loaded.images_past_budget)?;
+    if ext(input) == "penpot" {
+        for note in &loaded.issues {
+            errln!(io, "note: {note}");
+        }
+    }
+    let doc = loaded.doc;
     let page = doc
         .current_page
         .filter(|p| doc.pages.contains(p))
         .or_else(|| doc.first_page())
         .ok_or_else(|| CliError::Failed("the document has no pages".into()))?;
-    write_doc(&doc, page, out)?;
-    println!("{out}");
-    Ok(ExitCode::SUCCESS)
+    write_doc(&doc, page, out, strict, io)?;
+    outln!(io, "{out}");
+    Ok(0)
 }
 
-pub fn render(file: &str, out: &str, scale: f64, page: Option<&str>) -> CliResult<ExitCode> {
-    let doc = load(file)?;
+pub fn render(file: &str, out: &str, scale: f64, page: Option<&str>, io: &mut Io) -> CliResult<i32> {
+    let doc = load(file, io)?;
     let page = page_named(&doc, page)?;
     let e = ext(out);
     if !matches!(e.as_str(), "png" | "jpg" | "jpeg" | "webp") {
@@ -293,12 +469,12 @@ pub fn render(file: &str, out: &str, scale: f64, page: Option<&str>) -> CliResul
     }
     let pix = render_page(&doc, page, scale)?;
     write(out, &encode(&doc, &pix, &e)?)?;
-    println!("{out} ({}×{})", pix.width(), pix.height());
-    Ok(ExitCode::SUCCESS)
+    outln!(io, "{out} ({}×{})", pix.width(), pix.height());
+    Ok(0)
 }
 
 /// Parse a script: a JSON array of steps, `{"commands": [...]}`, or JSON lines.
-pub fn parse_script(text: &str) -> Result<Vec<(String, Value)>, String> {
+pub fn parse_script(text: &str) -> Result<Vec<BatchStep>, String> {
     let steps: Vec<Value> = match serde_json::from_str::<Value>(text) {
         Ok(Value::Array(a)) => a,
         Ok(Value::Object(o)) if o.contains_key("commands") => {
@@ -318,70 +494,133 @@ pub fn parse_script(text: &str) -> Result<Vec<(String, Value)>, String> {
         .enumerate()
         .map(|(i, s)| {
             let cmd = s.get("command").and_then(Value::as_str).ok_or_else(|| format!("step {i}: `command` (a string) is required"))?;
+            figcraft_engine::batch::refuse_unknown_step_keys(i, &s).map_err(|e| e.to_string())?;
             let params = match s.get("params") {
                 None | Some(Value::Null) => json!({}),
                 Some(p @ Value::Object(_)) => p.clone(),
                 Some(_) => return Err(format!("step {i} ({cmd}): `params` must be an object")),
             };
-            Ok((cmd.to_string(), params))
+            let name = figcraft_engine::batch::step_name(i, &s).map_err(|e| e.to_string())?;
+            Ok(BatchStep { name, ..BatchStep::new(cmd, params) })
         })
         .collect()
 }
 
-pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>) -> CliResult<ExitCode> {
-    let text = std::fs::read_to_string(script).map_err(|e| CliError::Failed(format!("{script}: {e}")))?;
+/// The largest script `run` reads (one may carry images as base64): a device, a pipe or a larger
+/// file is refused before it is read (#1114).
+pub const MAX_SCRIPT: u64 = 1 << 30;
+
+pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: bool, io: &mut Io) -> CliResult<i32> {
+    let bytes = figcraft_engine::file_access::read_capped(script, MAX_SCRIPT).map_err(|e| CliError::Failed(e.to_string()))?;
+    let text = String::from_utf8(bytes).map_err(|_| CliError::Failed(format!("{script}: not UTF-8")))?;
     let steps = parse_script(&text).map_err(|e| CliError::Failed(format!("{script}: {e}")))?;
-    let mut s = match input {
+    let (mut s, input_images_left_out) = match input {
         Some(path) => {
             let mut s = Session::empty();
             s.execute("file.open", &json!({"path": path})).map_err(|e| CliError::Failed(format!("can't open {path}: {e}")))?;
-            s
+            let left_out = s.ds().map_err(|e| CliError::Failed(e.to_string()))?.images_lost_saving_to(path).unwrap_or(0);
+            (s, left_out)
         }
-        None => Session::new(),
+        None => (Session::new(), 0),
     };
     // One undo step and all-or-nothing, the way the same commands behave through `command.batch`
-    // (MCP, the control channel, plugins): `{"$step": n}` resolves against the steps before it, and
-    // a step that fails takes the whole script back instead of leaving the earlier steps applied.
-    // The result lines are held back until the script is through, so none of them reports work that
-    // was rolled back.
-    let mut results: Vec<Value> = Vec::with_capacity(steps.len());
+    // (MCP, the control channel, plugins): `{"$step": n}` and `{"$ref": "name"}` resolve against the
+    // steps before it, and a step that fails takes the whole script back instead of leaving the
+    // earlier steps applied. The result lines are held back until the script is through, so none of
+    // them reports work that was rolled back.
+    let mut scope = BatchScope::new(&steps).map_err(|e| CliError::Failed(format!("{script}: {e}")))?;
     let mut failed_at = 0;
     let outcome = s.grouped(&format!("run {script}"), |s| {
-        for (i, (cmd, params)) in steps.iter().enumerate() {
+        for (i, step) in steps.iter().enumerate() {
             failed_at = i;
-            let v = s.batch_step(&results, i, cmd, params)?;
+            s.batch_step(&mut scope, &step.command, &step.params)?;
             s.ui_requests.clear();
-            results.push(v);
         }
         Ok(())
     });
     if let Err(e) = outcome {
-        let cmd = steps.get(failed_at).map_or("", |(cmd, _)| cmd.as_str());
+        let cmd = steps.get(failed_at).map_or("", |step| step.command.as_str());
         let i = failed_at;
-        println!("{}", json!({"step": i, "command": cmd, "ok": false, "error": e.to_string(), "rolledBack": true}));
-        eprintln!("error: step {i} ({cmd}) failed: {e}");
-        eprintln!("the script's document changes were rolled back");
-        return Ok(ExitCode::from(1));
+        outln!(io, "{}", json!({"step": i, "command": cmd, "ok": false, "error": e.to_string(), "rolledBack": true}));
+        // Plugin-supplied text: escape terminal controls and line breaks.
+        errln!(io, "error: step {i} ({}) failed: {}", plain(cmd), plain(&e.to_string()));
+        errln!(io, "the script's document changes were rolled back");
+        return Ok(1);
     }
-    for (i, ((cmd, _), v)) in steps.iter().zip(&results).enumerate() {
-        println!("{}", json!({"step": i, "command": cmd, "ok": true, "result": v}));
+    for (i, (step, v)) in steps.iter().zip(scope.results()).enumerate() {
+        outln!(io, "{}", json!({"step": i, "command": step.command, "ok": true, "result": v}));
     }
     if let Some(out) = out {
         let ds = s.ds().map_err(|e| CliError::Failed(e.to_string()))?;
+        refuse_dropping_images_from_script(input.map(|input| (input, input_images_left_out)), ds, out)?;
         if ext(out) == "figcraft" {
             // Through the engine, so the version history is kept.
-            write(out, &figcraft_engine::cmd::file::file_bytes(ds).map_err(|e| CliError::Failed(e.to_string()))?)?;
+            write(out, &figcraft_engine::cmd::file::file_bytes_at(ds, out).map_err(|e| CliError::Failed(e.to_string()))?)?;
         } else {
-            write_doc(&ds.doc, ds.page, out)?;
+            write_doc(&ds.doc, ds.page, out, strict, io)?;
         }
-        eprintln!("wrote {out}");
+        errln!(io, "wrote {out}");
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(0)
+}
+
+/// Link the components of `file` (a `.figcraft`) to their code as `mappings` (a
+/// `figcraft.connect.json`) says, and save it in place unless `dry_run`. Prints what was linked;
+/// entries that were skipped are warnings on stderr, and linking nothing fails (exit code 1).
+pub fn connect_publish(file: &str, mappings: &str, dry_run: bool, io: &mut Io) -> CliResult<i32> {
+    if ext(file) != "figcraft" {
+        return Err(CliError::Usage(format!("{file}: connect publish saves code links in a .figcraft file")));
+    }
+    let mut s = Session::empty();
+    s.execute("file.open", &json!({"path": file})).map_err(|e| CliError::Failed(format!("can't open {file}: {e}")))?;
+    let r = s.execute("codeConnect.import", &json!({"path": mappings})).map_err(|e| CliError::Failed(format!("{mappings}: {e}")))?;
+    for w in r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        errln!(io, "warning: {w}");
+    }
+    let linked = r["linked"].as_u64().unwrap_or(0);
+    if linked == 0 {
+        errln!(io, "error: no component of {file} matches a link in {mappings}: nothing published");
+        return Ok(1);
+    }
+    if dry_run {
+        outln!(io, "{linked} component link(s) from {mappings} would be published to {file} (dry run: not saved)");
+        return Ok(0);
+    }
+    // The engine's save: written whole or not at all, with the file's version history.
+    s.execute("file.save", &json!({})).map_err(|e| CliError::Failed(format!("can't save {file}: {e}")))?;
+    outln!(io, "published {linked} component link(s) from {mappings} to {file}");
+    Ok(0)
 }
 
 #[cfg(test)]
 mod tests {
+    /// Streams that swallow what a command writes.
+    macro_rules! io {
+        () => {
+            &mut Io { out: &mut Vec::new(), err: &mut Vec::new() }
+        };
+    }
+
     use super::*;
+
+    /// `info` and a script's failure print what a file and its steps name, controls escaped.
+    #[test]
+    fn info_and_a_failed_script_print_what_they_were_given() {
+        let dir = std::env::temp_dir().join(format!("figcraft-cli-plain-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (svg, script) = (dir.join("a.svg"), dir.join("s.json"));
+        std::fs::write(&svg, r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>"#).unwrap();
+        std::fs::write(&script, r#"[{"command":"no.such\u001b"}]"#).unwrap();
+        assert_eq!(info(svg.to_str().unwrap(), false, io!()).unwrap(), 0);
+        assert_eq!(run_script(script.to_str().unwrap(), None, None, false, io!()).unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plain_escapes_controls_and_leaves_quotes_and_paths() {
+        assert_eq!(plain("a\u{1b}[31m\nb"), r"a\u{1b}[31m\nb");
+        assert_eq!(plain(r"Bob's C:\files"), r"Bob's C:\files");
+    }
 
     #[test]
     fn script_formats() {
@@ -392,6 +631,9 @@ mod tests {
         assert!(parse_script("[{\"command\":\"a\",\"params\":3}]").is_err());
         assert!(parse_script("not json\n").is_err());
         assert!(parse_script("42").is_err());
+        // `args` for `params` would run the step without them (#1413).
+        let e = parse_script(r#"[{"command":"a"},{"command":"b","args":{"x":1}}]"#).unwrap_err().to_string();
+        assert!(e.contains("step 1: unknown key `args`"), "{e}");
     }
 
     #[test]
@@ -399,6 +641,28 @@ mod tests {
         assert_eq!(sanitize("Home / Hero"), "Home _ Hero");
         assert_eq!(sanitize("../.."), "_");
         assert_eq!(sanitize(""), "layer");
+        assert_eq!(sanitize("CON"), "_CON");
+        assert_eq!(sanitize(" .nul.txt. "), "_nul.txt");
+        assert_eq!(sanitize("COM1"), "_COM1");
+        assert_eq!(sanitize("HomeCON"), "HomeCON");
+        // The same characters the app's export keeps (#1154): only what file systems refuse goes.
+        assert_eq!(sanitize("Homepage - desktop (live + verbeteringen)"), "Homepage - desktop (live + verbeteringen)");
+        assert_eq!(sanitize("Q&A, 50% #1 [v2] {x} ~é"), "Q&A, 50% #1 [v2] {x} ~é");
+        assert_eq!(sanitize("a\\b:c*d?e\"f<g>h|i\tj"), "a_b_c_d_e_f_g_h_i_j");
+        assert_eq!(sanitize(" .hidden. "), "hidden");
+        assert_eq!(sanitize(" . .name. . "), "name", "spaces and dots at the edges, mixed");
+        assert_eq!(sanitize(&"x".repeat(300)).chars().count(), 100);
+        assert_eq!(sanitize(&"\u{1F600}".repeat(100)), "\u{1F600}".repeat(50), "at most 200 bytes, whole characters");
+    }
+
+    #[test]
+    fn sanitizes_names_that_become_devices_at_the_character_limit() {
+        assert_eq!(sanitize(&format!("CON{}X", " ".repeat(97))), format!("_CON{}", " ".repeat(96)));
+    }
+
+    #[test]
+    fn sanitizes_names_that_become_devices_at_the_byte_limit() {
+        assert_eq!(sanitize(&format!("NUL{}  X", "\u{2003}".repeat(65))), format!("_NUL{} ", "\u{2003}".repeat(65)));
     }
 
     #[test]
@@ -433,7 +697,7 @@ mod tests {
         for ext in ["svg", "pdf"] {
             let path = dir.join(format!("previous.{ext}"));
             std::fs::write(&path, b"previous export").unwrap();
-            let CliError::Failed(error) = write_doc(&doc, page, path.to_str().unwrap()).unwrap_err() else {
+            let CliError::Failed(error) = write_doc(&doc, page, path.to_str().unwrap(), false, io!()).unwrap_err() else {
                 panic!("depth overflow must be an operation failure");
             };
             assert!(error.contains("maximum export depth of 256"), "{ext}: {error}");
@@ -449,6 +713,57 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("figcraft-cli-{tag}-{}-{stamp}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         dir
+    }
+
+    /// A script path that is a folder or a device is refused before anything is read (#1114).
+    #[test]
+    fn a_script_that_isnt_a_regular_file_is_refused() {
+        let dir = temp_dir("script-caps");
+        let mut bad = vec![dir.to_string_lossy().into_owned()];
+        if cfg!(unix) {
+            bad.push("/dev/zero".into());
+        }
+        for path in bad {
+            let Err(CliError::Failed(e)) = run_script(&path, None, None, false, io!()) else { panic!("{path} ran") };
+            assert!(e.contains("is a folder, not a file") || e.contains("isn't a regular file"), "{path}: {e}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `connect publish` links the file's components as the mappings say and saves the file in
+    /// place; a dry run saves nothing, and mappings that link nothing fail.
+    #[test]
+    fn connect_publish_links_components_and_saves_the_file() {
+        let dir = temp_dir("connect");
+        let file = dir.join("ui.figcraft");
+        let file = file.to_str().unwrap();
+        let mut s = Session::new();
+        let frame = s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 40, "name": "Card"})).unwrap();
+        s.execute("component.create", &json!({"ids": [frame["id"]]})).unwrap();
+        s.execute("file.saveAs", &json!({"path": file})).unwrap();
+        let mappings = dir.join("figcraft.connect.json");
+        let link =
+            |component: &str| json!({"component": component, "language": "react", "importPath": "@acme/ui", "name": "Card", "template": "<Card />"});
+        std::fs::write(&mappings, json!({"version": 1, "links": [link("Card"), link("Nope")]}).to_string()).unwrap();
+        let mappings = mappings.to_str().unwrap();
+        let links = || {
+            let mut s = Session::empty();
+            s.execute("file.open", &json!({"path": file})).unwrap();
+            let doc = s.doc().unwrap();
+            doc.nodes().filter(|n| n.name == "Card").map(|n| n.code_links.len()).sum::<usize>()
+        };
+
+        assert_eq!(connect_publish(file, mappings, true, io!()).unwrap(), 0);
+        assert_eq!(links(), 0, "a dry run saves nothing");
+        assert_eq!(connect_publish(file, mappings, false, io!()).unwrap(), 0, "an unknown component is only a warning");
+        assert_eq!(links(), 1, "Card is linked to its code in the saved file");
+
+        let none = dir.join("none.json");
+        std::fs::write(&none, json!({"version": 1, "links": [link("Nope")]}).to_string()).unwrap();
+        assert_eq!(connect_publish(file, none.to_str().unwrap(), false, io!()).unwrap(), 1);
+        assert!(matches!(connect_publish(dir.join("ui.svg").to_str().unwrap(), mappings, false, io!()), Err(CliError::Usage(_))));
+        assert!(matches!(connect_publish(file, dir.join("missing.json").to_str().unwrap(), false, io!()), Err(CliError::Failed(_))));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A script resolves `{"$step": n}` like the same commands through `command.batch`. Each step
@@ -467,7 +782,7 @@ mod tests {
         )
         .unwrap();
         let out = dir.join("out.figcraft");
-        run_script(script.to_str().unwrap(), None, Some(out.to_str().unwrap())).unwrap();
+        assert_eq!(run_script(script.to_str().unwrap(), None, Some(out.to_str().unwrap()), false, io!()).unwrap(), 0);
 
         let mut s = Session::empty();
         s.execute("file.open", &json!({"path": out.to_str().unwrap()})).unwrap();
@@ -479,6 +794,43 @@ mod tests {
         let inner = doc.node(top[0]).unwrap().children.clone();
         assert_eq!(inner.len(), 1, "the rectangle went inside the frame");
         assert_eq!(doc.node(inner[0]).unwrap().name, "child");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A script names its steps with `as` and reads paths into their results, like `command.batch`.
+    #[test]
+    fn a_script_refers_to_named_steps_and_paths() {
+        let dir = temp_dir("run-ref");
+        let script = dir.join("script.json");
+        std::fs::write(
+            &script,
+            r#"[
+                {"command": "node.create", "as": "card", "params": {"type": "frame", "name": "Card", "x": 0, "y": 0, "width": 200, "height": 100}},
+                {"command": "edit.duplicate", "as": "copy", "params": {"ids": [{"$ref": "card"}]}},
+                {"command": "node.set", "params": {"ids": [{"$ref": "copy", "field": "ids/0"}], "props": {"name": "Copy"}}}
+            ]"#,
+        )
+        .unwrap();
+        let out = dir.join("out.figcraft");
+        assert_eq!(run_script(script.to_str().unwrap(), None, Some(out.to_str().unwrap()), false, io!()).unwrap(), 0);
+
+        let mut s = Session::empty();
+        s.execute("file.open", &json!({"path": out.to_str().unwrap()})).unwrap();
+        let doc = s.doc().unwrap();
+        let top = doc.node(s.page().unwrap()).unwrap().children.clone();
+        let names: Vec<_> = top.iter().map(|id| doc.node(*id).unwrap().name.clone()).collect();
+        assert_eq!(names, ["Card", "Copy"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Two steps with one name fail before anything runs.
+    #[test]
+    fn a_script_with_a_name_twice_runs_nothing() {
+        let dir = temp_dir("run-dup-name");
+        let script = dir.join("script.json");
+        std::fs::write(&script, r#"[{"command": "select.none", "as": "a"}, {"command": "select.none", "as": "a"}]"#).unwrap();
+        let Err(CliError::Failed(e)) = run_script(script.to_str().unwrap(), None, None, false, io!()) else { panic!("a name twice must fail") };
+        assert!(e.contains("step 1: `as` \"a\" is already step 0's name"), "{e}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -497,8 +849,28 @@ mod tests {
         .unwrap();
         let out = dir.join("out.figcraft");
         // The failure is the script's, not the call's: the CLI reports it and exits non-zero.
-        run_script(script.to_str().unwrap(), None, Some(out.to_str().unwrap())).unwrap();
+        assert_eq!(run_script(script.to_str().unwrap(), None, Some(out.to_str().unwrap()), false, io!()).unwrap(), 1);
         assert!(!out.exists(), "a script that failed writes nothing");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_script_output_over_its_input_is_refused_whichever_tab_the_script_left_active() {
+        let dir = temp_dir("script-images-left-out");
+        let input = dir.join("big.figcraft");
+        std::fs::write(&input, b"kept").unwrap();
+        let link = dir.join("link.figcraft");
+        std::fs::hard_link(&input, &link).unwrap();
+        let (input, link, other) = (input.to_str().unwrap(), link.to_str().unwrap(), dir.join("other.figcraft"));
+        let duplicate = Session::new();
+        let active = duplicate.ds().unwrap();
+
+        for out in [input, link] {
+            let refused = refuse_dropping_images_from_script(Some((input, 3)), active, out);
+            assert!(matches!(&refused, Err(CliError::Failed(m)) if m.contains("3 of its images")), "{out}");
+        }
+        assert!(refuse_dropping_images_from_script(Some((input, 3)), active, other.to_str().unwrap()).is_ok());
+        assert!(refuse_dropping_images_from_script(Some((input, 0)), active, input).is_ok());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

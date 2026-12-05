@@ -9,12 +9,12 @@ use serde_json::{Value, json};
 use crate::variables_panel::export_dialog;
 use crate::{FigApp, NoServices, Services};
 
-type Downloads = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+pub(crate) type Downloads = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
 /// Services that save by downloads and keep them (`deliver` false: the browser refused).
-struct Browser {
-    got: Downloads,
-    deliver: bool,
+pub(crate) struct Browser {
+    pub(crate) got: Downloads,
+    pub(crate) deliver: bool,
 }
 
 impl Services for Browser {
@@ -74,6 +74,18 @@ fn css_export_downloads_custom_properties() {
     assert!(name.ends_with(".variables.css"), "{name}");
     let css = String::from_utf8(bytes.clone()).unwrap();
     assert!(css.contains(":root") && css.contains("--"), "{css}");
+}
+
+#[test]
+fn an_export_that_leaves_something_out_says_what() {
+    let (mut app, got) = browser(true);
+    app.session.execute("variable.createCollection", &json!({"name": "Brand", "modes": ["Light", "Dark", "Contrast"]})).unwrap();
+    export_dialog(&mut app, "uno");
+    let got = got.lock().unwrap();
+    let [(name, _)] = got.as_slice() else { panic!("one download, got {}", got.len()) };
+    assert!(name.ends_with(".variables.cs"), "{name}");
+    let said = toast(&app);
+    assert!(said.contains(name.as_str()) && said.contains("Contrast"), "{said}");
 }
 
 #[test]

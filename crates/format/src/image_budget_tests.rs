@@ -31,7 +31,7 @@ fn file_with_images(n: u8) -> (Vec<u8>, Vec<String>, u64) {
 /// `bytes` with one more member, `name` holding `data`.
 fn with_member(bytes: &[u8], name: &str, data: &[u8]) -> Vec<u8> {
     let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
-    let names: Vec<String> = z.file_names().map(str::to_string).collect();
+    let names: Vec<String> = z.file_names().map(|name| name.expect("ZIP member name")).map(std::borrow::Cow::into_owned).collect();
     let mut buf = std::io::Cursor::new(Vec::new());
     let mut w = zip::ZipWriter::new(&mut buf);
     let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
@@ -58,12 +58,25 @@ fn images_exactly_within_the_budget_all_load() {
 fn images_past_the_byte_budget_are_left_out_and_reported() {
     let (bytes, hashes, total) = file_with_images(3);
     let loaded = load_within(&bytes, ImageBudget { images: 100, bytes: total - 1 }).unwrap();
-    let held: u64 = loaded.doc.images.values().map(|i| i.bytes.len() as u64).sum();
+    let held: u64 = loaded.doc.images.values().map(|i| i.byte_len()).sum();
     assert!(held < total, "{held} bytes held");
     assert_eq!(loaded.doc.images.len(), 2);
     let lost: Vec<&String> = hashes.iter().filter(|h| !loaded.doc.images.contains_key(*h)).collect();
     assert_eq!(lost.len(), 1);
     assert!(loaded.issues.iter().any(|i| i.contains(lost[0].as_str()) && i.contains("together")), "{:?}", loaded.issues);
+}
+
+#[test]
+fn images_past_the_budget_are_counted_and_stay_in_the_file() {
+    let (bytes, _, total) = file_with_images(3);
+    let loaded = load_within(&bytes, ImageBudget { images: 100, bytes: total - 1 }).unwrap();
+    assert_eq!(loaded.images_past_budget, 1);
+    assert!(loaded.issues.iter().any(|i| i.contains("stays in the file")), "{:?}", loaded.issues);
+    assert!(!loaded.issues.iter().any(|i| i.contains("drops it")), "{:?}", loaded.issues);
+    let counted = load_within(&bytes, ImageBudget { images: 2, bytes: u64::MAX }).unwrap();
+    assert_eq!(counted.images_past_budget, 1);
+    let within = load_within(&bytes, ImageBudget { images: 3, bytes: total }).unwrap();
+    assert_eq!(within.images_past_budget, 0);
 }
 
 #[test]

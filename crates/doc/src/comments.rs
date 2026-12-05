@@ -6,6 +6,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Document, NodeId};
 
+/// Whether `name` (a message's author or an @mentioned name) is `user`, counting `legacy_user` as
+/// `user` too: the old default name the local person may have written under before their real name
+/// replaced it. For views only (Mine): a file can't say which "You" wrote a message, so the alias
+/// never grants a change.
+pub fn is_user(name: &str, user: &str, legacy_user: Option<&str>) -> bool {
+    name == user || legacy_user == Some(name)
+}
+
 /// An emoji reaction on a message and who left it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Reaction {
@@ -26,6 +34,9 @@ pub struct Message {
     pub edited: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reactions: Vec<Reaction>,
+    /// Written by an AI agent (a command run for an MCP client), not by a person in the app.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent: bool,
 }
 
 /// A reply in a comment thread.
@@ -37,7 +48,7 @@ fn is_zero(v: &u64) -> bool {
 
 impl Message {
     pub fn new(author: impl Into<String>, text: impl Into<String>, created: u64) -> Self {
-        Self { author: author.into(), text: text.into(), created, edited: 0, reactions: Vec::new() }
+        Self { author: author.into(), text: text.into(), created, edited: 0, reactions: Vec::new(), agent: false }
     }
 
     /// `user` left the `emoji` reaction.
@@ -145,7 +156,14 @@ impl Comment {
 
     /// `user` wrote in the thread or is @mentioned in it.
     pub fn involves(&self, user: &str) -> bool {
-        self.messages().any(|m| m.author == user || !mention_ranges(&m.text, &[user]).is_empty())
+        self.involves_as(user, None)
+    }
+
+    /// [`Self::involves`], with `legacy_user` counting as `user` too ([`is_user`]), as an author and
+    /// as an @mention.
+    pub fn involves_as(&self, user: &str, legacy_user: Option<&str>) -> bool {
+        let names: Vec<&str> = std::iter::once(user).chain(legacy_user).collect();
+        self.messages().any(|m| is_user(&m.author, user, legacy_user) || !mention_ranges(&m.text, &names).is_empty())
     }
 
     /// The thread has something `user` hasn't read.
@@ -180,10 +198,16 @@ impl Comment {
     }
 }
 
-/// The byte ranges of `@Name` mentions of `people` in `text` (names match ignoring ASCII case; the
-/// longest name wins; a mention starts the text or follows a non-alphanumeric character and ends
-/// before one).
+/// The byte ranges of `@Name` mentions of `people` in `text` (see [`mentions`]).
 pub fn mention_ranges(text: &str, people: &[&str]) -> Vec<Range<usize>> {
+    mentions(text, people).into_iter().filter(|(_, who)| who.is_some()).map(|(r, _)| r).collect()
+}
+
+/// Every `@` mention in `text`: its byte range and the one of `people` it names (names match
+/// ignoring ASCII case; the longest name wins), or `None` for a name nobody in `people` has (then
+/// the letters and digits after the `@`). A mention starts the text or follows a non-alphanumeric
+/// character and ends before one, so `a@b.com` mentions nobody.
+pub fn mentions<'p>(text: &str, people: &[&'p str]) -> Vec<(Range<usize>, Option<&'p str>)> {
     let mut out = Vec::new();
     let mut from = 0;
     while let Some(off) = text.get(from..).and_then(|t| t.find('@')) {
@@ -194,15 +218,16 @@ pub fn mention_ranges(text: &str, people: &[&str]) -> Vec<Range<usize>> {
             continue;
         }
         let rest = text.get(at + 1..).unwrap_or("");
-        let best = people
+        let who = people
             .iter()
+            .copied()
             .filter(|n| !n.is_empty())
             .filter(|n| rest.get(..n.len()).is_some_and(|h| h.eq_ignore_ascii_case(n)))
             .filter(|n| rest.get(n.len()..).and_then(|t| t.chars().next()).is_none_or(|c| !c.is_alphanumeric()))
-            .map(|n| n.len())
-            .max();
-        if let Some(len) = best {
-            out.push(at..at + 1 + len);
+            .max_by_key(|n| n.len());
+        let len = who.map_or_else(|| rest.find(|c: char| !c.is_alphanumeric()).unwrap_or(rest.len()), str::len);
+        if len > 0 {
+            out.push((at..at + 1 + len, who));
             from = at + 1 + len;
         }
     }
