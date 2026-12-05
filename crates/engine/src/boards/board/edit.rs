@@ -131,7 +131,7 @@ impl Restyle {
     /// Restyle board object `id` (`item`); whether anything about it changed.
     fn apply(&self, doc: &mut Document, id: NodeId, item: BoardItem) -> Result<bool> {
         let changed = match item {
-            BoardItem::Shape { shape } => match self.shape.filter(|n| *n != shape) {
+            BoardItem::Shape { shape, .. } => match self.shape.filter(|n| *n != shape) {
                 Some(new) => {
                     reshape(doc, id, new)?;
                     true
@@ -174,7 +174,9 @@ impl Restyle {
 /// Shape with text `id` takes outline `new` (its text room too).
 fn reshape(doc: &mut Document, id: NodeId, new: BoardShape) -> Result<()> {
     let n = doc.get_mut(id)?;
-    n.board = Some(BoardItem::Shape { shape: new });
+    if let Some(BoardItem::Shape { shape, .. }) = n.board.as_mut() {
+        *shape = new;
+    }
     n.name = new.label().into();
     let (w, h) = (n.width, n.height);
     if let Some(l) = n.layout.as_mut() {
