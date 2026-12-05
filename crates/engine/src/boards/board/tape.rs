@@ -17,6 +17,9 @@ use figcraft_color::Paint;
 
 /// How opaque tape is: what lies under it shows through.
 pub const TAPE_OPACITY: f32 = 0.8;
+/// The names of a strip's two vectors, which `board.setColor` recolours (nothing else inside it).
+const OUTLINE: &str = "Tape";
+const PRINT: &str = "Print";
 /// A drag shorter than this (screen pixels) is a click.
 const CLICK_PX: f64 = 4.0;
 
@@ -35,13 +38,17 @@ pub fn specs() -> Vec<CommandSpec> {
             "{pattern?: stripes|dots|grid|plain, color?} (drag to lay a strip from where the drag starts to where it ends; a click lays one 200 long)",
             false,
             |s, p| {
-                if let Some(v) = string(p, "pattern") {
-                    s.tool.board.tape = pattern_of("tool.tape", &v)?;
+                // Everything is checked before the tool keeps a choice, so a refused call changes nothing.
+                let pattern = string(p, "pattern").map(|v| pattern_of("tool.tape", &v)).transpose()?;
+                let color = color_param("tool.tape", p)?;
+                let r = board_tool(s, ToolId::Tape)?;
+                if let Some(t) = pattern {
+                    s.tool.board.tape = t;
                 }
-                if let Some(c) = color_param("tool.tape", p)? {
+                if let Some(c) = color {
                     s.tool.board.tape_color = c;
                 }
-                board_tool(s, ToolId::Tape)
+                Ok(r)
             }
         ),
     ]
@@ -80,7 +87,7 @@ fn make(doc: &mut Document, page: NodeId, a: Point, b: Point, pattern: TapePatte
         n.opacity = TAPE_OPACITY;
         n.board = Some(BoardItem::Tape { pattern });
     })?;
-    for (name, path) in [("Tape", tape_outline(len, TAPE_WIDTH)), ("Print", pattern.path(len, TAPE_WIDTH))] {
+    for (name, path) in [(OUTLINE, tape_outline(len, TAPE_WIDTH)), (PRINT, pattern.path(len, TAPE_WIDTH))] {
         if path.elements().is_empty() {
             continue;
         }
@@ -101,8 +108,17 @@ pub(super) fn paint(doc: &mut Document, id: NodeId, color: Color) -> Result<()> 
     } else {
         Color::new(color.r + (1.0 - color.r) * 0.45, color.g + (1.0 - color.g) * 0.45, color.b + (1.0 - color.b) * 0.45, color.a)
     };
-    for (i, k) in doc.get(id)?.children.clone().into_iter().enumerate() {
-        doc.get_mut(k)?.fills = vec![Paint::solid(if i == 0 { color } else { print })];
+    // Only the strip's own vectors: a layer someone put inside the frame keeps its fill.
+    for k in doc.get(id)?.children.clone() {
+        let n = doc.get_mut(k)?;
+        if !matches!(n.kind, NodeKind::Vector { .. }) {
+            continue;
+        }
+        match n.name.as_str() {
+            OUTLINE => n.fills = vec![Paint::solid(color)],
+            PRINT => n.fills = vec![Paint::solid(print)],
+            _ => {}
+        }
     }
     Ok(())
 }

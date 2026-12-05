@@ -107,6 +107,34 @@ fn tape_recolours_and_survives_saving() {
 }
 
 #[test]
+fn recolouring_tape_leaves_a_layer_put_inside_it_alone() {
+    let mut s = board();
+    let t = id(&s.execute("board.tape", &json!({"x1": 0, "y1": 0, "x2": 200, "y2": 0})).unwrap(), "id");
+    let r = s.execute("shape.rectangle", &json!({"x": 10, "y": 0, "width": 20, "height": 20, "parent": t, "props": {"fill": "#123456"}})).unwrap();
+    let inside = id(&r, "id");
+    // Put it first, where the outline was.
+    s.doc_mut().unwrap().get_mut(t).unwrap().children.retain(|k| *k != inside);
+    s.doc_mut().unwrap().get_mut(t).unwrap().children.insert(0, inside);
+    let before = node(&s, inside).fills;
+    s.execute("board.setColor", &json!({"ids": [t], "color": "green"})).unwrap();
+    assert_eq!(node(&s, inside).fills, before);
+}
+
+#[test]
+fn a_refused_tape_tool_call_keeps_the_pattern_and_colour() {
+    let mut s = board();
+    s.execute("tool.tape", &json!({"pattern": "dots", "color": "blue"})).unwrap();
+    let kept = (s.tool.board.tape, s.tool.board.tape_color);
+    assert!(s.execute("tool.tape", &json!({"pattern": "grid", "color": "nope"})).is_err());
+    assert_eq!((s.tool.board.tape, s.tool.board.tape_color), kept, "a bad colour");
+    let mut d = Session::new();
+    d.execute("file.new", &json!({})).unwrap();
+    let kept = (d.tool.board.tape, d.tool.board.tape_color);
+    assert!(d.execute("tool.tape", &json!({"pattern": "grid", "color": "blue"})).is_err());
+    assert_eq!((d.tool.board.tape, d.tool.board.tape_color), kept, "a design file");
+}
+
+#[test]
 fn tape_refuses_bad_points_patterns_and_design_files() {
     let mut s = board();
     for p in [
