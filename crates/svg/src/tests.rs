@@ -119,6 +119,14 @@ fn content_the_tree_never_holds_is_left_out_but_text_and_scripts_are_not() {
     assert_eq!(layers(&svg("<script>1</script>")), Some(true), "a script draws nothing");
     let hidden = svg(r#"<g style="display: none"><foreignObject x="4" width="4" height="4"/></g>"#);
     assert_eq!(layers(&hidden), Some(true), "a hidden foreignObject draws nothing, so nothing is left out");
+    let unused = svg(r#"<defs><foreignObject id="f" width="4" height="4"/></defs>"#);
+    assert_eq!(layers(&unused), Some(true), "an unused definition draws nothing");
+    let used = svg(r##"<defs><g id="f"><foreignObject width="4" height="4"/></g></defs><use href="#f" x="4"/>"##);
+    assert_eq!(layers(&used), Some(false), "a used definition draws");
+    let image = svg(
+        r##"<defs><pattern id="p" width="4" height="4"><image href="https://x/y.png" width="4" height="4"/></pattern></defs><rect x="4" width="4" height="4" style="fill: url(#p)"/>"##,
+    );
+    assert_eq!(layers(&image), Some(false), "a pattern used from a style draws its linked image");
 }
 
 #[test]

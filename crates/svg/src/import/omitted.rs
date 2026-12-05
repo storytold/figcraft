@@ -16,10 +16,11 @@ use craft_svg::tree::{self, usvg};
 /// too. Parsed, so a comment holding `<image>` or spaces around `=` don't count.
 ///
 /// It follows usvg where that is cheap: an element in the SVG namespace or none, the unprefixed
-/// `href` over `xlink:href`, and nothing under `display="none"` (attribute or `style`). It goes no
-/// further: an image or left-out element in `<defs>`, a `<symbol>` nothing uses, a `<use>` target,
-/// a mask or a pattern is still counted. Such a false omission errs the safe way, since it only
-/// makes a paste prefer the complete clipboard bitmap.
+/// `href` over `xlink:href`, nothing under `display="none"` (attribute or `style`), and nothing in a
+/// definition (`<defs>`, `<symbol>`, a mask, pattern, clip path or marker) that no `#id` in the
+/// document points at. It goes no further: a definition pointed at only by something that itself
+/// never draws is still counted. Such a false omission errs the safe way, since it only makes a
+/// paste prefer the complete clipboard bitmap.
 pub(super) fn drops_content(svg: &[u8], limits: &tree::Limits) -> bool {
     use usvg::roxmltree::{Document, Node, ParsingOptions};
     const SVG_NS: &str = "http://www.w3.org/2000/svg";
@@ -38,6 +39,8 @@ pub(super) fn drops_content(svg: &[u8], limits: &tree::Limits) -> bool {
     // Drawn content the tree leaves out; text, animation and scripts aren't (FigCraft imports text,
     // and the others draw nothing in a static copy).
     const LEFT_OUT: &[&str] = &["canvas", "foreignObject", "iframe", "video"];
+    // Containers whose content draws only through a reference.
+    const DEFINITIONS: &[&str] = &["clipPath", "defs", "marker", "mask", "pattern", "symbol"];
     let Ok(text) = std::str::from_utf8(svg) else { return false };
     if tree::preflight(text, limits).is_err() {
         return false;
@@ -46,10 +49,23 @@ pub(super) fn drops_content(svg: &[u8], limits: &tree::Limits) -> bool {
     let Ok(doc) = Document::parse_with_options(text, ParsingOptions { allow_dtd: limits.allow_dtd, ..ParsingOptions::default() }) else {
         return false;
     };
+    // Every `#id` the document points at, from attributes and from text such as a `<style>` sheet.
+    // A stray `#` only adds a name, which errs the safe way.
+    let refs: std::collections::HashSet<&str> = doc
+        .descendants()
+        .flat_map(|n| n.attributes().map(|a| a.value()).chain(n.text()))
+        .flat_map(|v| v.split('#').skip(1))
+        .filter_map(|r| r.split(|c: char| c.is_whitespace() || matches!(c, ')' | '\'' | '"' | ';' | ',')).next())
+        .collect();
+    // Content under a definition draws only when something points at it, or at a node between.
+    let unused = |n: Node| {
+        let Some(def) = n.ancestors().find(|a| DEFINITIONS.contains(&a.tag_name().name())) else { return false };
+        !n.ancestors().take_while(|a| *a != def).chain([def]).any(|a| a.attribute("id").is_some_and(|id| refs.contains(id.trim())))
+    };
     doc.descendants()
         .filter(|n| n.is_element() && matches!(n.tag_name().namespace(), None | Some(SVG_NS)))
         .filter(|n| n.tag_name().name() == "image" || LEFT_OUT.contains(&n.tag_name().name()))
-        .filter(|n| !hidden(*n))
+        .filter(|n| !hidden(*n) && !unused(*n))
         .any(|n| {
             if n.tag_name().name() != "image" {
                 return true;
