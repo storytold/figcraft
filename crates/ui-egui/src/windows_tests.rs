@@ -555,3 +555,23 @@ fn quitting_twice_before_the_window_draws_closes_it_once() {
     assert!(app.session.docs.iter().any(|d| d.doc.name == "A" && d.is_dirty()), "A keeps its changes: {:?}", names(&app));
     assert!(!app.ui.quit, "the app didn't quit over A's unsaved changes");
 }
+
+/// A branch edit made after the main file was last saved reaches the main file before closing it,
+/// so closing the main tab asks about the unsaved changes without first failing `file.close`.
+#[test]
+fn closing_a_main_tab_asks_about_an_unsynced_branch_edit() {
+    let mut app = FigApp::new(Session::new(), Box::new(NoServices));
+    app.run("branch.create", json!({"name": "Working branch"}));
+    let branch = app.session.ds().unwrap().uid;
+    let main = app.session.ds().unwrap().branch_of.as_ref().unwrap().0;
+    figcraft_engine::branches::sync(&mut app.session);
+    app.session.docs.iter_mut().find(|d| d.uid == main).unwrap().mark_saved();
+    let edited = app.session.docs.iter_mut().find(|d| d.uid == branch).unwrap();
+    std::sync::Arc::make_mut(&mut edited.doc).name = "Later branch edit".into();
+    let i = app.session.docs.iter().position(|d| d.uid == main).unwrap();
+    assert!(!app.session.docs[i].is_dirty(), "the main tab looks saved until the branch syncs");
+    crate::windows::ask_close_tab(&mut app, i);
+    assert_eq!(app.ui.close_tab, Some(crate::windows::TabClose::Ask(main)));
+    assert!(app.session.docs.iter().any(|d| d.uid == main), "the main tab stays open");
+    assert_eq!(app.ui.last_error, None, "no refused-close error toast");
+}

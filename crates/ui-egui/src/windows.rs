@@ -511,6 +511,8 @@ pub enum TabClose {
 /// changes (a branch tab's edits are in its main file already), else after the unsaved-changes
 /// question ([`confirm_close_tab`]).
 pub(crate) fn ask_close_tab(app: &mut FigApp, i: usize) {
+    // `file.close` syncs branch edits into the main file first; ask on the same state it refuses.
+    figcraft_engine::branches::sync(&mut app.session);
     let Some(d) = app.session.docs.get(i) else { return };
     if d.is_dirty() && d.branch_of.is_none() {
         app.ui.find = None;
