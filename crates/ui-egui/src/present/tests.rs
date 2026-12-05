@@ -750,6 +750,43 @@ fn the_detail_replaces_the_whole_frame_texture_instead_of_drawing_over_it() {
     assert_eq!(covering.len(), 1, "only the detail covers the view's centre:: {covering:?}");
 }
 
+/// A presented frame at 100% shows its texture pixel for pixel: on whole device pixels and at the
+/// texture's own size, not stretched half a pixel over (#3049).
+#[test]
+fn a_frame_at_100_percent_draws_its_texture_on_device_pixels() {
+    let mut session = figcraft_engine::Session::new();
+    let frame = id(&session.execute("node.create", &json!({"type": "frame", "x": 0.3, "y": 0.6, "width": 375.3, "height": 200.7})).unwrap());
+    session.execute("node.create", &json!({"type": "rectangle", "parent": frame, "x": 10, "y": 10, "width": 100, "height": 50})).unwrap();
+    let mut ui = Ui::new(session);
+    ui.hidpi = Some((1.5, 16_384));
+    ui.run("proto.present", json!({"start": frame}));
+    ui.app.ui.present.as_mut().unwrap().view.scale = PresentScale::Actual;
+    ui.frames(2, Vec::new);
+
+    let out = ui.frame_output(Vec::new());
+    let prims = ui.ctx.tessellate(out.shapes, 1.5);
+    let textures = ui.ctx.tex_manager();
+    let textures = textures.read();
+    let sizes: std::collections::HashMap<egui::TextureId, [usize; 2]> =
+        textures.allocated().filter(|(_, m)| m.name.starts_with("present-")).map(|(id, m)| (*id, m.size)).collect();
+    let drawn: Vec<_> = prims
+        .iter()
+        .filter_map(|prim| match &prim.primitive {
+            egui::epaint::Primitive::Mesh(m) => sizes.get(&m.texture_id).map(|size| {
+                let bbox = m.vertices.iter().fold(egui::Rect::NOTHING, |r, v| r.union(egui::Rect::from_min_max(v.pos, v.pos)));
+                (bbox, *size)
+            }),
+            _ => None,
+        })
+        .collect();
+    assert!(!drawn.is_empty(), "the frame is drawn");
+    let whole = |v: f32| (v * 1.5 - (v * 1.5).round()).abs() < 1e-3;
+    for (r, size) in drawn {
+        assert!(whole(r.min.x) && whole(r.min.y), "on device pixels: {r:?}");
+        assert!((r.width() * 1.5 - size[0] as f32).abs() < 1e-2 && (r.height() * 1.5 - size[1] as f32).abs() < 1e-2, "{r:?} vs {size:?}");
+    }
+}
+
 #[test]
 fn base_parts_leave_the_hole_out() {
     use egui::{Rect, pos2};
