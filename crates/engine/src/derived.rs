@@ -298,22 +298,26 @@ pub(crate) fn binding_scope(doc: &Document, before: &Document, touched: &BTreeSe
     // frame, and a large file's bound layers took seconds (#3027).
     if !revalued.is_empty() {
         let styles: BTreeSet<&str> = doc.styles.iter().filter(|s| s.bound.values().any(|v| revalued.contains(v))).map(|s| s.id.as_str()).collect();
-        // A bound size resizes the layer, and the layers inside it by their constraints: their own
-        // bindings resolve again after it.
+        // A layer in scope applies all its bindings: a bound size resizes it, and the layers inside
+        // it by their constraints, whose own bindings then resolve again.
         const SIZES: &[&str] = &["width", "height", "w", "h", "minWidth", "maxWidth", "minHeight", "maxHeight"];
         let mut resized = BTreeSet::new();
         for n in doc.nodes() {
-            let mut fields = n.bound.iter().filter(|(_, v)| revalued.contains(*v)).map(|(f, _)| f.as_str()).peekable();
-            if fields.peek().is_none() && !style_vars::uses_any(n, &styles) {
+            if !n.bound.values().any(|v| revalued.contains(v)) && !style_vars::uses_any(n, &styles) {
                 continue;
             }
             out.insert(n.id);
-            if fields.any(|f| SIZES.contains(&f)) {
+            if n.bound.keys().any(|f| SIZES.contains(&f.as_str())) {
                 resized.insert(n.id);
             }
         }
         // Each subtree once: one inside another resized layer is already in it.
-        for &id in resized.iter().filter(|i| !doc.ancestors(**i).iter().any(|a| resized.contains(a))) {
+        let inside = |id: NodeId| {
+            std::iter::successors(doc.node(id).and_then(|n| n.parent), |p| doc.node(*p).and_then(|n| n.parent))
+                .take(10_000)
+                .any(|a| resized.contains(&a))
+        };
+        for &id in resized.iter().filter(|i| !inside(**i)) {
             out.extend(doc.subtree(id).into_iter().filter(|i| doc.node(*i).is_some_and(|n| !n.bound.is_empty())));
         }
     }

@@ -82,6 +82,13 @@ fn a_colour_edit_leaves_the_bound_layers_inside_out() {
     let scope = binding_scope(s.doc().unwrap(), &before, &Default::default()).unwrap();
     assert!(scope.contains(&f) && scope.contains(&brand), "{scope:?}");
     assert!(!scope.contains(&c), "{scope:?}");
+    // With its size bound too it applies that again, which can resize what's inside.
+    ex(&mut s, "variable.create", json!({"collection": "Tokens", "name": "size", "type": "number", "value": 100}));
+    ex(&mut s, "variable.bind", json!({"ids": [f.0], "field": "width", "variable": "size"}));
+    let before = s.doc().unwrap().clone();
+    ex(&mut s, "variable.set", json!({"variable": "brand", "value": "#00AA00"}));
+    let scope = binding_scope(s.doc().unwrap(), &before, &Default::default()).unwrap();
+    assert!(scope.contains(&c), "{scope:?}");
 }
 
 #[test]
