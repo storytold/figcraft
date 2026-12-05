@@ -1,7 +1,7 @@
 use figcraft_doc::geom::CornerStyle;
 
 use super::menu::{blend_menu, context_popup, menu_check, menu_item, menu_popup, preview_blend, row, row_context_menu, row_target};
-use super::stroke::stroke_settings;
+use super::stroke::settings_toggle;
 use super::{
     Align2, BlendMode, CornerRadius, Document, FIELD_H, FieldEdit, FigApp, Icon, Id, Lead, ListDrag, MaskType, Node, NodeId, NodeKind, Paint,
     PaintKind, Rect, Sense, StrokeAlign, StyleSlot, Tip, Tokens, Ui, Value, VariableType, common, icons, json, moved_index, pos2, regular,
@@ -456,13 +456,6 @@ pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
                 field_w,
             );
             app.field_of(&ids, "strokeWeight", e, |n| n.stroke.weight, |v| json!(v.max(0.0)));
-            let adv_id = Id::unique("stroke_adv");
-            let open = ui.data(|d| d.get_temp::<bool>(adv_id)).unwrap_or(false);
-            let advanced = |ui: &mut Ui| {
-                if icons::button(ui, Icon::Dots, 24.0, open, tr("Advanced stroke")).clicked() {
-                    ui.data_mut(|d| d.insert_temp(adv_id, !open));
-                }
-            };
             if sided {
                 // The two buttons are one group on the row's right edge: 24 each, 4 between them.
                 widgets::tight_end(ui, |ui| {
@@ -483,10 +476,12 @@ pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
                             }
                         }
                     });
-                    advanced(ui);
+                    // The advanced stroke settings (style, width profile, join, brush) open in
+                    // their own popover off this button.
+                    settings_toggle(app, ui);
                 });
             } else {
-                advanced(ui);
+                settings_toggle(app, ui);
             }
         });
         // Per-side weights, two to a row (like the corner radii) so a bound variable's name fits:
@@ -503,9 +498,6 @@ pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
                     }
                 });
             }
-        }
-        if ui.data(|d| d.get_temp::<bool>(Id::unique("stroke_adv"))).unwrap_or(false) {
-            stroke_settings(app, ui, doc, sel);
         }
     }
 }
