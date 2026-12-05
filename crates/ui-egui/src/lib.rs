@@ -500,6 +500,7 @@ pub use panels::layout_panel;
 pub use panels::list_drag;
 pub use panels::mind_outline;
 pub use panels::proto_editor;
+pub use panels::proto_media;
 pub use panels::proto_panel;
 pub use panels::right;
 pub use panels::scale_panel;

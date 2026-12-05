@@ -47,6 +47,7 @@ mod device;
 mod draw;
 mod input;
 mod layout;
+mod media;
 mod navigate;
 mod player;
 mod scroll;
@@ -307,6 +308,10 @@ pub struct Presenter {
     bar_thumb: Option<(NodeId, usize, egui::TextureHandle)>,
     arrived: f64,
     delays_fired: HashSet<(NodeId, usize)>,
+    /// Video layers whose playback an action changed (videos start over when a screen shows).
+    media: HashMap<NodeId, media::Media>,
+    /// How many times each video trigger (layer, interaction) had come round at the last look.
+    media_seen: HashMap<(NodeId, usize), u64>,
     /// When each instance last changed variant (Change to): its After delay timers count from then.
     swapped: HashMap<NodeId, f64>,
     /// Mouse triggers waiting out their delay.
@@ -400,6 +405,8 @@ impl Presenter {
             bar_thumb: None,
             arrived: -1.0,
             delays_fired: HashSet::new(),
+            media: HashMap::new(),
+            media_seen: HashMap::new(),
             swapped: HashMap::new(),
             waiting: Vec::new(),
             hovered: Vec::new(),
@@ -493,6 +500,8 @@ mod tail_tests;
 
 #[cfg(test)]
 mod delay_tests;
+#[cfg(test)]
+mod media_tests;
 
 #[cfg(test)]
 mod afterdelay_chain_tests;

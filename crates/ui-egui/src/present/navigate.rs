@@ -104,6 +104,7 @@ impl Presenter {
         if let Some(vp) = self.screen(doc) {
             fit_viewport(&mut d, self.current, vp);
         }
+        self.apply_media(&mut d);
         self.display = Some((self.rev, d.clone()));
         Some(d)
     }
@@ -130,6 +131,7 @@ impl Presenter {
             "hotspots": self.hot.iter().map(|(id, r)| json!({"id": id, "rect": [r.min.x, r.min.y, r.max.x, r.max.y]})).collect::<Vec<_>>(),
             "hotspotFlash": self.flash_until > self.clock,
             "waiting": self.waiting.len(),
+            "videos": self.media_json(),
             "inspect": self.view.inspect,
             "inspected": self.inspected,
             "hideUi": self.view.hide_ui,
@@ -174,6 +176,8 @@ impl Presenter {
         }
         self.arrived = now;
         self.delays_fired.clear();
+        self.media.clear();
+        self.media_seen.clear();
         self.swapped.clear();
         self.waiting.clear();
         self.hovered.clear();

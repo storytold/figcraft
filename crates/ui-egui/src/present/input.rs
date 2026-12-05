@@ -436,5 +436,10 @@ pub(super) fn input(p: &mut Presenter, ctx: &egui::Context, l: &Layout, mode: In
     {
         p.delays_fired.insert((id, k));
         p.fire(id, k, None, now);
+        return;
+    }
+    // Video triggers (as their videos come round; not while animating).
+    if p.anim.is_none() {
+        p.fire_media(doc, root, now);
     }
 }
