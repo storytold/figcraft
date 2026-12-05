@@ -1,6 +1,8 @@
 //! Dragging variables in the Local variables window's table: a row dropped on the upper half of
 //! another goes before it, on the lower half after it, in that row's group (taking a free name
 //! there); several selected rows go together; one drop is one undo step, and Escape cancels.
+//! In the sidebar, variables dropped on a group go into it, first, and a group dropped on another
+//! nests in it (on All variables, at the top level), never in itself.
 
 use egui::{Event, Key, Modifiers, Pos2, vec2};
 use figcraft_engine::Session;
@@ -148,4 +150,53 @@ fn escape_cancels_a_variable_drag() {
         u.frame(vec![]);
     }
     assert_eq!(names(&u), before);
+}
+
+/// The middle of the sidebar's row `label` (the leftmost text by that name: the table's group
+/// headings show some of the same names).
+fn side(u: &mut Ui, label: &str) -> Pos2 {
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    texts(&shapes)
+        .into_iter()
+        .filter(|(t, ..)| t == label)
+        .map(|(_, p, size)| p + size / 2.0)
+        .min_by(|a, b| a.x.total_cmp(&b.x))
+        .unwrap_or_else(|| panic!("no sidebar row {label:?}"))
+}
+
+#[test]
+fn a_variable_dropped_on_a_sidebar_group_goes_into_it_first() {
+    let mut u = window(&[]);
+    let (small, color) = (row(&mut u, "small"), side(&mut u, "color"));
+    drop(&mut u, small, color);
+    assert_eq!(names(&u), ["color/small", "color/red", "color/green", "color/blue", "space/large"]);
+
+    // All variables is the top level.
+    let (large, all) = (row(&mut u, "large"), side(&mut u, "All variables"));
+    drop(&mut u, large, all);
+    assert!(names(&u).contains(&"large".to_string()), "{:?}", names(&u));
+
+    u.app.run("edit.undo", json!({}));
+    u.app.run("edit.undo", json!({}));
+    assert_eq!(names(&u), ["color/red", "color/green", "color/blue", "space/small", "space/large"], "each drop is one undo step");
+}
+
+#[test]
+fn a_group_dropped_on_another_nests_in_it_but_never_in_itself() {
+    let mut u = window(&["color/brand/primary"]);
+    let (space, color) = (side(&mut u, "space"), side(&mut u, "color"));
+    drop(&mut u, space, color);
+    let n = names(&u);
+    assert!(n.contains(&"color/space/small".to_string()) && n.contains(&"color/space/large".to_string()), "{n:?}");
+
+    // Into its own subgroup: nothing changes.
+    let before = names(&u);
+    let (color, brand) = (side(&mut u, "color"), side(&mut u, "brand"));
+    drop(&mut u, color, brand);
+    assert_eq!(names(&u), before);
+
+    // On All variables: out to the top level.
+    let (brand, all) = (side(&mut u, "brand"), side(&mut u, "All variables"));
+    drop(&mut u, brand, all);
+    assert!(names(&u).contains(&"brand/primary".to_string()), "{:?}", names(&u));
 }
