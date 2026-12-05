@@ -45,8 +45,13 @@ fn the_stroke_settings_open_from_the_button_when_the_layers_settings_differ() {
     h.frames(3);
     let btn = h.app.ui.stroke_settings_button.expect("the stroke row shows its advanced settings button");
     h.click(btn.center());
-    h.frames(3);
+    h.frames(2);
     assert!(h.app.ui.stroke_settings.is_some(), "mixed stroke settings keep the popover open");
+    // Only the weight differs: the rows of the settings both share show them, not "Mixed".
+    let drawn = texts(&h.frames(1));
+    for shared in ["Solid", "Miter"] {
+        assert!(drawn.iter().any(|(t, _)| t == shared), "{shared} shows though the weights differ");
+    }
 }
 
 #[test]

@@ -320,10 +320,9 @@ fn cap_dropdown(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], key: &str, shown:
 }
 
 /// The cap of a dashed stroke's dashes. Unset, dashes take the end point caps: it shows those.
-fn dash_cap_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], stroke: &StrokeProps) {
-    let [start, end] = stroke.band_caps().map(StrokeCap::shape);
+fn dash_cap_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], shown: Option<StrokeCap>) {
     widgets::setting_row(ui, tr("Dash cap"), |ui| {
-        cap_dropdown(app, ui, ids, "dashCap", (start == end).then_some(start), &StrokeCap::DASH, widgets::SETTING_CONTROL);
+        cap_dropdown(app, ui, ids, "dashCap", shown, &StrokeCap::DASH, widgets::SETTING_CONTROL);
     });
 }
 
@@ -402,24 +401,26 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
 /// profile again, so switching tabs never hides it.
 fn settings_body(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], brush: &mut bool) {
     let ids = sel.to_vec();
-    let st = common(doc, sel, |n| n.stroke.clone());
     if let Some(i) = widgets::segmented_text(ui, &[tr("Basic"), tr("Brush")], usize::from(*brush)) {
         *brush = i == 1;
     }
     ui.add_space(8.0);
-    let profile = st.as_ref().map(|s| s.profile().cloned());
+    // Each row compares only its own setting, so layers that differ elsewhere don't read "Mixed".
+    let profile = common(doc, sel, |n| n.stroke.profile().cloned());
     if *brush {
-        brush_row(app, ui, &ids, st.as_ref().map(|s| s.brush.clone()));
+        brush_row(app, ui, &ids, common(doc, sel, |n| n.stroke.brush.clone()));
         width_profile_row(app, ui, &ids, profile);
         return;
     }
-    let weight = st.as_ref().map(|s| s.weight).unwrap_or(1.0).max(1.0);
-    dash_settings(app, ui, &ids, st.as_ref().map(|s| s.dashes.as_slice()), weight);
-    if let Some(s) = st.as_ref().filter(|s| !s.dashes.is_empty()) {
-        dash_cap_row(app, ui, &ids, s);
+    let weight = common(doc, sel, |n| n.stroke.weight).unwrap_or(1.0).max(1.0);
+    let dashes = common(doc, sel, |n| n.stroke.dashes.clone());
+    dash_settings(app, ui, &ids, dashes.as_deref(), weight);
+    if dashes.is_some_and(|d| !d.is_empty()) {
+        let [start, end] = common(doc, sel, |n| n.stroke.band_caps().map(StrokeCap::shape)).map_or([None; 2], |c| c.map(Some));
+        dash_cap_row(app, ui, &ids, start.filter(|_| start == end));
     }
     width_profile_row(app, ui, &ids, profile);
-    let join = st.as_ref().map(|s| s.join);
+    let join = common(doc, sel, |n| n.stroke.join);
     let label = join.map(join_label).unwrap_or(tr("Mixed"));
     widgets::setting_row(ui, tr("Join|stroke"), |ui| {
         let resp = widgets::dropdown(ui, label, widgets::SETTING_CONTROL, None);
@@ -434,7 +435,7 @@ fn settings_body(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], 
     });
     if join == Some(StrokeJoin::Miter) {
         widgets::setting_row(ui, tr("Miter angle"), |ui| {
-            let angle = st.as_ref().map(|s| (s.miter_angle() * 100.0).round() / 100.0);
+            let angle = common(doc, sel, |n| (n.stroke.miter_angle() * 100.0).round() / 100.0);
             let e = widgets::number_field(ui, Id::unique("stroke_miter"), Lead::None, angle, "°", widgets::SETTING_CONTROL, 1.0);
             app.field(&ids, "miterAngle", e, |v| json!(v));
         });
@@ -442,9 +443,10 @@ fn settings_body(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], 
     // End points only mean something on open paths.
     let open_paths = crate::selection_cache::every(doc, sel, |n| matches!(n.kind, NodeKind::Line | NodeKind::Vector { .. }));
     if open_paths {
-        for (key, label, cap) in
-            [("startCap", tr("Start point"), st.as_ref().map(|s| s.cap_start)), ("endCap", tr("End point"), st.as_ref().map(|s| s.cap_end))]
-        {
+        for (key, label, cap) in [
+            ("startCap", tr("Start point"), common(doc, sel, |n| n.stroke.cap_start)),
+            ("endCap", tr("End point"), common(doc, sel, |n| n.stroke.cap_end)),
+        ] {
             widgets::setting_row(ui, label, |ui| cap_dropdown(app, ui, &ids, key, cap, &StrokeCap::ALL, widgets::SETTING_CONTROL));
         }
     }
