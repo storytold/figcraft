@@ -318,14 +318,14 @@ fn covers(bounds: figcraft_geom::Rect, clip: Option<figcraft_geom::Rect>, above:
 }
 
 /// The page areas of what draws above the `roots` (not in `sel`): at every level up to the page, the
-/// visible layers after the one holding a root.
+/// visible layers painted after the one holding a root (in its parent's paint order).
 fn above(doc: &Document, roots: &[NodeId], sel: &[NodeId]) -> Vec<figcraft_geom::Rect> {
     let mut out = Vec::new();
     for r in roots {
         let mut child = *r;
         while let Some(p) = doc.node(child).and_then(|n| n.parent).and_then(|p| doc.node(p)) {
-            let later = p.children.iter().skip_while(|c| **c != child).skip(1);
-            out.extend(later.filter(|c| !sel.contains(c) && doc.node(**c).is_some_and(|n| n.visible)).filter_map(|c| doc.world_render_bounds(*c)));
+            let later = p.paint_order().skip_while(|c| *c != child).skip(1);
+            out.extend(later.filter(|c| !sel.contains(c) && doc.node(*c).is_some_and(|n| n.visible)).filter_map(|c| doc.world_render_bounds(c)));
             if matches!(p.kind, NodeKind::Page { .. }) {
                 break;
             }
@@ -543,6 +543,24 @@ mod plain_tests {
         assert!(plain(s.doc().unwrap(), c, &mut None), "axis-aligned: plain");
         s.execute("transform.rotate", &json!({"ids": [f], "degrees": 30})).unwrap();
         assert!(!plain(s.doc().unwrap(), c, &mut None), "its world box is not its clip");
+    }
+
+    #[test]
+    fn what_draws_above_follows_a_reversed_stacking() {
+        // #3051: an auto layout frame whose first child paints on top draws its children in reverse.
+        let mut s = Session::new();
+        let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 200})).unwrap());
+        s.execute("node.set", &json!({"ids": [f], "props": {"layoutMode": "HORIZONTAL"}})).unwrap();
+        let first = id(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 40, "parent": f})).unwrap());
+        let last = id(&s.execute("shape.rectangle", &json!({"x": 50, "y": 0, "width": 40, "height": 40, "parent": f})).unwrap());
+        let bounds = |doc: &figcraft_doc::Document, i| doc.world_render_bounds(i).unwrap();
+        let doc = s.doc().unwrap();
+        assert_eq!(super::above(doc, &[first], &[first]), vec![bounds(doc, last)], "in order: the last child is above the first");
+        assert!(super::above(doc, &[last], &[last]).is_empty());
+        s.execute("node.set", &json!({"ids": [f], "props": {"reverseZ": true}})).unwrap();
+        let doc = s.doc().unwrap();
+        assert_eq!(super::above(doc, &[last], &[last]), vec![bounds(doc, first)], "reversed: the first child is above the last");
+        assert!(super::above(doc, &[first], &[first]).is_empty());
     }
 
     #[test]
