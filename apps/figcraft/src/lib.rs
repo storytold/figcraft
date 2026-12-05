@@ -395,7 +395,9 @@ fn run_with(host: impl FnOnce(&mut eframe::NativeOptions)) -> eframe::Result {
     {
         std::process::exit(i32::from(result.is_err()));
     }
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    // `try_init`: Android can start the app again in the same process (a recreated activity), with
+    // the logger already installed.
+    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).try_init();
     // Android has no command line: its launch is the default one (no control server, automation
     // roots, files or invite links).
     let args: Vec<String> = if cfg!(target_os = "android") {
@@ -443,8 +445,13 @@ fn run_with(host: impl FnOnce(&mut eframe::NativeOptions)) -> eframe::Result {
         }
     };
     // The control channel is the stable app's (agents, automation): a Nightly never opens one,
-    // and never inherits the environment variable that would.
-    let port = if nightly { None } else { args.control.or_else(|| std::env::var("FIGCRAFT_CONTROL_PORT").ok().and_then(|p| p.parse().ok())) };
+    // and never inherits the environment variable that would. Nor does Android, which has no
+    // command line to start one from.
+    let port = if nightly || cfg!(target_os = "android") {
+        None
+    } else {
+        args.control.or_else(|| std::env::var("FIGCRAFT_CONTROL_PORT").ok().and_then(|p| p.parse().ok()))
+    };
     // System fonts: index them in the background, then wake the UI (an idle window draws no frames)
     // to lay text out again with them.
     let ctx_slot: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
@@ -543,8 +550,9 @@ fn run_with(host: impl FnOnce(&mut eframe::NativeOptions)) -> eframe::Result {
     if session.docs.is_empty() && opens_new_file(first_run, port.is_some()) && !offered && session.restore.joining().next().is_none() {
         let _ = session.execute("file.new", &json!({}));
     }
-    if nightly {
-        // The Launcher keeps the Nightly on the version it installed.
+    if nightly || cfg!(target_os = "android") {
+        // The Launcher keeps the Nightly on the version it installed; the releases have no
+        // Android package to update to.
         fig.disable_updates();
     } else {
         fig.set_startup_update_check(true);
