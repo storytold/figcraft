@@ -137,9 +137,7 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         }
         "edit.copyAsPng" => {
             let ids = app.session.selection();
-            if !app.services.can_copy_image() {
-                app.toast(tr("Copy as PNG isn't available on this device"));
-            } else if let Some((mut pix, profile)) =
+            if let Some((mut pix, profile)) =
                 app.session.doc().ok().and_then(|d| Some((figcraft_engine::cmd::file::copy_png(d, &ids)?, d.color_profile)))
             {
                 // Clipboard images are read as sRGB.
