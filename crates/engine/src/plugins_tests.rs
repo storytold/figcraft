@@ -684,6 +684,26 @@ fn the_built_in_sdk_has_the_workspace_dependencies() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A project made inside another Cargo workspace (here FigCraft's own, as `plugin new ./my-plugin`
+/// run in the repository does) is a workspace of its own, so Cargo will load it for `plugin build`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_project_created_inside_a_workspace_loads_on_its_own() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../target-plugin-ws-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("my-plugin");
+    ex(&mut Session::new(), "plugin.create", json!({"dir": dir.to_string_lossy(), "id": "org.test.inworkspace"}));
+    let out = std::process::Command::new(crate::plugins::cargo_binary())
+        .args(["metadata", "--no-deps", "--offline", "--format-version", "1", "--manifest-path"])
+        .arg(dir.join("Cargo.toml"))
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let meta: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(meta["workspace_root"].as_str().unwrap().ends_with("my-plugin"), "{}", meta["workspace_root"]);
+}
+
 /// A creation that fails partway takes away the files it wrote, keeps what was there before, and
 /// a second try then succeeds.
 #[test]

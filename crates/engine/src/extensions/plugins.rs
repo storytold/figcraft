@@ -1129,6 +1129,9 @@ crate-type = ["cdylib"]
 [dependencies]
 figcraft-plugin-sdk = {{ path = {sdk_path:?} }}
 serde_json = "1"
+
+# A workspace of its own, so a project made inside another workspace still builds.
+[workspace]
 "#
     );
 
