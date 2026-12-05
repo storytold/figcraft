@@ -18,7 +18,7 @@
 //!   boolean group ([`apply`]).
 //! - **One layer cutting many.** Subtract or Intersect each with the top layer gives every other
 //!   selected layer a boolean group of its own with the topmost one (a copy of it for all but one),
-//!   each painted like the layer it cuts ([`apply_each`]).
+//!   in that layer's place and painted like it ([`apply_each`]).
 
 use figcraft_doc::{BoolOp, Document, Node, NodeId, NodeKind};
 use figcraft_geom::BezPath;
@@ -143,7 +143,7 @@ pub(crate) fn apply(s: &mut Session, cmd: &str, p: &Value, op: BoolOp) -> Result
 }
 
 /// `bool.subtractEach` / `bool.intersectEach`: the topmost of the layers cuts each of the others
-/// in a new boolean group of its own, in their stacking order just under where it was. The layer
+/// in a new boolean group of its own, in that layer's place (its parent and stacking order). The layer
 /// right beneath it is cut by the layer itself, every other one by a copy, and each group paints
 /// like the layer it cuts. The new groups end up selected.
 pub(crate) fn apply_each(s: &mut Session, cmd: &str, p: &Value, op: BoolOp) -> Result<Value> {
@@ -164,6 +164,11 @@ pub(crate) fn apply_each(s: &mut Session, cmd: &str, p: &Value, op: BoolOp) -> R
             let under = doc.index_in_parent(cutter);
             doc.duplicate_into(cutter, parent, under)?
         };
+        // The cutter goes right above its layer, so the group takes that layer's place in its own
+        // frame or group and keeps it above any unselected layers in between.
+        let parent = doc.get(item)?.parent.ok_or_else(|| bad(cmd, "a page can't be cut"))?;
+        let above = doc.index_in_parent(item).map(|i| i + 1);
+        doc.reparent(tool, parent, above)?;
         let made = wrap_boolean(s, &json!({"ids": [item, tool]}), cmd, op)?;
         let g = id_of(&made["id"]).ok_or_else(|| bad(cmd, "no boolean group was made"))?;
         let doc = s.doc_mut()?;

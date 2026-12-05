@@ -70,3 +70,31 @@ fn cutting_each_needs_two_layers_and_survives_junk() {
         assert_eq!(s.doc().unwrap().node(page).unwrap().children, before, "{cmd}: refused calls change nothing");
     }
 }
+
+#[test]
+fn each_group_takes_its_layers_place_in_its_own_container() {
+    for (cmd, op) in [("bool.subtractEach", BoolOp::Subtract), ("bool.intersectEach", BoolOp::Intersect)] {
+        let mut s = Session::new();
+        let make = |s: &mut Session, c: &str, p: serde_json::Value| id_of(&ex(s, c, p)["id"]).unwrap();
+        let red = make(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100}));
+        // Unselected, between the red square and the bar, away from both.
+        let between = make(&mut s, "shape.rectangle", json!({"x": 0, "y": 300, "width": 50, "height": 50}));
+        let frame = make(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 100}));
+        let blue = make(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100, "parent": frame.0}));
+        let bar = make(&mut s, "shape.rectangle", json!({"x": -50, "y": 50, "width": 400, "height": 100}));
+        let page = s.doc().unwrap().node(red).unwrap().parent.unwrap();
+        let r = ex(&mut s, cmd, json!({"ids": [bar, blue, red]}));
+        let groups: Vec<NodeId> = r["ids"].as_array().unwrap().iter().filter_map(id_of).collect();
+        let doc = s.doc().unwrap();
+        assert_eq!(doc.node(page).unwrap().children, vec![groups[0], between, frame], "{cmd}: the red group stays under the layer in between");
+        assert_eq!(doc.node(frame).unwrap().children, vec![groups[1]], "{cmd}: the blue group stays in its frame");
+        for g in &groups {
+            assert!(matches!(doc.node(*g).unwrap().kind, NodeKind::BooleanOp { op: o } if o == op));
+            assert!((area(&s, *g) - 5000.0).abs() < 1.0, "{cmd}: {}", area(&s, *g));
+        }
+        s.undo().unwrap();
+        let doc = s.doc().unwrap();
+        assert_eq!(doc.node(page).unwrap().children, vec![red, between, frame, bar]);
+        assert_eq!(doc.node(frame).unwrap().children, vec![blue]);
+    }
+}
