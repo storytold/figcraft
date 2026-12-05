@@ -101,6 +101,10 @@ pub struct Prefs {
     /// Recently opened or saved files, newest first (File ▸ Open recent; at most
     /// [`cmd::file::MAX_RECENT`]).
     pub recent_files: Vec<String>,
+    /// The recent files this run removed (Remove from recents, Clear, or gone from disk), not kept:
+    /// another app window's copy of the list doesn't bring them back when the desktop app saves.
+    #[serde(skip)]
+    pub forgotten_recents: Vec<String>,
     /// The files open when the desktop app last quit, in tab order: the next start opens them again
     /// ([`Session::reopen_files`](crate::Session::reopen_files)).
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -223,6 +227,7 @@ impl Default for Prefs {
             plugin_directory: None,
             publish_server: live::DEFAULT_SERVER.into(),
             recent_files: Vec::new(),
+            forgotten_recents: Vec::new(),
             open_files: Vec::new(),
             front_file: None,
             session: Default::default(),
