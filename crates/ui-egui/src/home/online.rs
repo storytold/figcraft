@@ -44,6 +44,8 @@ pub struct OnlineUi {
     focus_rename: bool,
     /// The Files on a server window (open when `Some`).
     pub server_files: Option<ServerFiles>,
+    /// An Online open for a browser shell: session, server, file, and whether it is an owner open.
+    pub browser_join: Option<(u64, String, String, bool)>,
 }
 
 /// What a row says after the file's name.
@@ -85,6 +87,9 @@ fn manage(app: &mut FigApp, ctx: &egui::Context, f: (&str, &str), action: &str, 
 /// Open recorded file `f` as its owner; its tab shows once the file arrives.
 pub(crate) fn open(app: &mut FigApp, f: &OnlineFile) {
     let Some(r) = app.run("collab.openFile", json!({"server": f.server, "file": f.file})) else { return };
+    if let Some(id) = r["session"].as_u64() {
+        app.ui.online.browser_join = Some((id, f.server.clone(), f.file.clone(), true));
+    }
     if r["alreadyOpen"] == true && !r["document"].is_null() {
         app.ui.home = false;
     } else {
@@ -288,9 +293,20 @@ pub(crate) fn activity(updated: u64, people: u64) -> String {
 
 /// Join file `f` of the team list on `server`; its tab shows once the file arrives.
 fn open_team(app: &mut FigApp, server: &str, f: &TeamFile) {
-    if let Some(session) = app.run("collab.join", json!({"link": team_link(server, &f.file)})).and_then(|r| r["session"].as_u64()) {
+    open_team_file(app, server, &f.file);
+}
+
+/// Join a team file through the same path as an Online row.
+pub fn open_team_file(app: &mut FigApp, server: &str, file: &str) {
+    if let Some(session) = app.run("collab.join", json!({"link": team_link(server, file)})).and_then(|r| r["session"].as_u64()) {
         app.ui.live.home_join = Some(session);
+        app.ui.online.browser_join = Some((session, server.to_string(), file.to_string(), false));
     }
+}
+
+/// An owner file is addressable only after the server lists it for the team.
+pub fn team_lists_file(list: Option<&TeamList>, file: &str) -> bool {
+    matches!(list, Some(TeamList::Files { files, .. }) if files.iter().any(|entry| entry.file == file))
 }
 
 /// One file of the team list: a click joins it; its menu copies its links.
