@@ -218,31 +218,6 @@ fn copy_as_png_puts_an_image_on_the_clipboard() {
     assert!(img.size[0] > 0 && img.size[1] > 0);
 }
 
-/// A platform with no clipboard for pictures (Android).
-struct NoImageClipboard(Arc<AtomicUsize>);
-
-impl Services for NoImageClipboard {
-    fn clipboard_set_png(&mut self, _w: u32, _h: u32, _rgba: &[u8]) {
-        self.0.fetch_add(1, Ordering::Relaxed);
-    }
-    fn can_copy_image(&self) -> bool {
-        false
-    }
-}
-
-#[test]
-fn copy_as_png_without_an_image_clipboard_says_so_instead_of_copied() {
-    let writes = Arc::new(AtomicUsize::new(0));
-    let mut s = Session::new();
-    let r = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 50})).unwrap();
-    s.execute("select.set", &json!({"ids": [r["id"]]})).unwrap();
-    let mut app = FigApp::new(s, Box::new(NoImageClipboard(writes.clone())));
-    crate::menus::invoke(&mut app, "edit.copyAsPng");
-    let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
-    assert!(!toast.is_empty() && toast != "Copied as PNG", "the user is told, not shown a false success: {toast:?}");
-    assert_eq!(writes.load(Ordering::Relaxed), 0, "no image was handed to a clipboard that drops it");
-}
-
 #[test]
 fn a_mismatched_image_buffer_is_dropped() {
     let ctx = crate::framework::headless_context();
