@@ -3673,6 +3673,35 @@ fn text_style(v: &Value, base: &TextStyle) -> TextStyle {
     style
 }
 
+/// A text style's derived `Debug` text with every `-0.0` written as `0.0`, so two styles get the
+/// same key exactly when they compare equal: the importer's numbers are finite, and derived
+/// `PartialEq` and `Debug` differ only in that `-0.0 == 0.0` prints differently.
+fn style_key(style: &TextStyle) -> String {
+    let debug = format!("{style:?}");
+    let mut key = String::with_capacity(debug.len());
+    let (mut quoted, mut escaped) = (false, false);
+    for (i, c) in debug.char_indices() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                quoted = false;
+            }
+        } else if c == '"' {
+            quoted = true;
+        } else if c == '-'
+            && let Some(rest) = debug[i + 1..].strip_prefix("0.0")
+            && !rest.starts_with(|n: char| n.is_ascii_digit() || n == 'e')
+        {
+            continue;
+        }
+        key.push(c);
+    }
+    key
+}
+
 /// Penpot nests paragraphs, lines and character runs. Keep runs at Unicode character offsets;
 /// bytes would truncate multibyte characters when the user edits the resulting FigCraft text.
 fn text_node(v: &Value) -> TextData {
@@ -3788,8 +3817,8 @@ fn text_node(v: &Value) -> TextData {
     // `TextData.style` stuck at `Inter 12px` (while still keeping non-dominant runs accurate).
     let mut resolved: Vec<(String, usize, TextStyle)> = Vec::new();
     let mut current = 0usize;
-    // Keyed by the style's derived `Debug` text (TextStyle has no Hash), so counting stays linear
-    // in the fragments however many distinct styles a file has: (first fragment, characters).
+    // Keyed by `style_key` (TextStyle has no Hash), so counting stays linear in the fragments
+    // however many distinct styles a file has: (first fragment, characters).
     let mut counts: std::collections::HashMap<String, (usize, usize)> = std::collections::HashMap::new();
     for (piece, props) in fragments {
         let size = piece.chars().count();
@@ -3797,7 +3826,7 @@ fn text_node(v: &Value) -> TextData {
             continue;
         }
         let st = text_style(&props, &initial_style);
-        counts.entry(format!("{st:?}")).or_insert((resolved.len(), 0)).1 += size;
+        counts.entry(style_key(&st)).or_insert((resolved.len(), 0)).1 += size;
         resolved.push((piece, size, st));
         current += size;
     }
@@ -4800,6 +4829,24 @@ mod tests {
         assert_eq!(t.style.font_size, 99.0);
         assert_eq!(t.runs.len(), 5_000);
         assert!(t.runs.iter().all(|r| r.style.font_size < 99.0));
+    }
+
+    #[test]
+    fn penpot_text_counts_negative_and_positive_zero_as_one_style() {
+        let id = "cd000000-0000-0000-0000-000000000005";
+        let shape = serde_json::json!({
+            "id": id, "type": "text", "name": "SignedZero", "x": 0, "y": 0, "width": 100, "height": 20,
+            "content": {"type": "root", "children": [{"type": "paragraph-set", "children": [{"type": "paragraph", "children": [
+                {"text": "aaaaa", "fontSize": "20", "letterSpacing": "0"},
+                {"text": "bbbbbbb", "fontSize": "30", "letterSpacing": "0"},
+                {"text": "ccccc", "fontSize": "20", "letterSpacing": "-0"}
+            ]}]}]}
+        });
+        let (doc, _) = import(&archive_with_shapes(&[(id, shape)])).unwrap();
+        let NodeKind::Text(t) = &doc.nodes().find(|n| n.name == "SignedZero").unwrap().kind else { panic!("expected text") };
+        // The two zero-spaced size-20 pieces (10 characters) outweigh the size-30 one (7).
+        assert_eq!(t.style.font_size, 20.0);
+        assert_eq!(t.runs.len(), 1);
     }
 
     #[test]
