@@ -21,15 +21,14 @@
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use craft_ui::printing::network::{self as net, Failure, FailureKind, JobHandle, Labels, PrinterSummary, QueryPrinter, Request, SendJob};
-use figcraft_doc::Document as Doc;
-use figcraft_engine::cmd::file::PrintPlan;
 
 use crate::i18n::{fill, tr};
 use crate::netprint::ipp::PrinterAttrs;
 use crate::netprint::raster::FramesToRaster;
 use crate::netprint::station::{self, Station};
 use crate::netprint::wsd::PrinterElements;
-use crate::netprint::{Duplex, Job, JobOptions, Orientation, PrintError, Quality, UserConfirmed};
+use crate::netprint::{Duplex, ErrorKind, Job, JobOptions, Orientation, Phase, PrintError, Quality, UserConfirmed};
+use crate::print_ui::Prepared;
 
 mod caps;
 mod tracked;
@@ -119,23 +118,22 @@ impl NetTasks {
         response
     }
 
-    /// Make the tracked print of `plan` (laid out as `plan.sheets`, whose count is the job's page count) for
-    /// the queried printer and start following it, off the UI thread. It needs the person's confirmation,
-    /// which it spends. `doc` is the document the plan was made from (sRGB), for a printer that wants raster.
-    /// Returns `true` when a job started.
-    pub(crate) fn send(&mut self, ctx: Option<egui::Context>, name: &str, doc: Arc<Doc>, plan: PrintPlan, media: Option<&str>) -> bool {
+    /// Why a job cannot be sent now (`None`: it can), as the Print button would find it: checked before
+    /// the dialog lays anything out.
+    pub(crate) fn block(&self) -> Option<net::Block> {
+        self.state.draft.block(validate(&self.state.draft.normalized_url()).is_ok(), true, FORMATS)
+    }
+
+    /// Make the tracked print of `job` (laid out as `job.sheets`, whose count is the job's page count) for
+    /// the queried printer and start following it, off the UI thread, where its PDF is drawn too. It needs
+    /// the person's confirmation, which it spends. Returns `true` when a job started.
+    pub(crate) fn send(&mut self, ctx: Option<egui::Context>, name: &str, job: Prepared, media: Option<&str>) -> bool {
         let address = self.state.draft.normalized_url();
         // The attestation comes from the ticked box and nothing else.
         let Ok(confirmed) = UserConfirmed::attest(Some(self.state.draft.confirmed)) else { return false };
-        let pages = plan.sheets.len();
-        let send = send_job(
-            self.transport.clone(),
-            ctx,
-            name.to_owned(),
-            (doc, Arc::new(plan)),
-            (Arc::clone(&self.stations), Arc::clone(&self.tracked)),
-            confirmed,
-        );
+        let pages = job.sheets.len();
+        let send =
+            send_job(self.transport.clone(), ctx, name.to_owned(), Arc::new(job), (Arc::clone(&self.stations), Arc::clone(&self.tracked)), confirmed);
         // The sheets are the pages of the document sent: the total that progress shows until the printer reports one.
         self.state.draft.expected_pages = u32::try_from(pages).ok();
         self.state.start_job(&send, validate(&address).is_ok(), true, FORMATS, media)
@@ -269,14 +267,14 @@ fn options(request: &Request, job_name: &str) -> (Job, JobOptions) {
     (job, options)
 }
 
-/// The worker that makes the tracked print of the plan's PDF and drives it (see [`tracked`]). Each call
+/// The worker that makes the tracked print of the job's PDF and drives it (see [`tracked`]). Each call
 /// makes a new print, with the person's `confirmed` (never `interactive()`: it is the attestation of the
-/// ticked box, taken when Print was pressed).
+/// ticked box, taken when Print was pressed). The PDF is drawn by the print's worker, once.
 pub(crate) fn send_job(
     transport: Option<Transport>,
     ctx: Option<egui::Context>,
     name: String,
-    (doc, plan): (Arc<Doc>, Arc<PrintPlan>),
+    prepared: Arc<Prepared>,
     (stations, slot): (Stations, Slot),
     confirmed: UserConfirmed,
 ) -> SendJob {
@@ -285,8 +283,8 @@ pub(crate) fn send_job(
         match station_for(&stations, address, transport.clone()) {
             Ok(station) => {
                 // A printer that lists no PDF is sent the same sheets as raster.
-                station.set_converter(Arc::new(FramesToRaster::new(Arc::clone(&doc), plan.sheets.clone())));
-                let print = station.job(plan.pdf.clone(), job, options, confirmed);
+                station.set_converter(Arc::new(FramesToRaster::new(Arc::clone(&prepared.doc), prepared.sheets.clone())));
+                let print = station.job(pdf_once(Arc::clone(&prepared)), job, options, confirmed);
                 tracked::spawn(station, print, &slot, ctx.clone())
             }
             Err(e) => {
@@ -296,6 +294,13 @@ pub(crate) fn send_job(
             }
         }
     })
+}
+
+/// The job's PDF, drawn on the first attempt that reads it and kept for any retry. A PDF that cannot be
+/// drawn fails the attempt before anything is sent.
+fn pdf_once(prepared: Arc<Prepared>) -> impl Fn() -> Result<Vec<u8>, PrintError> + Send + 'static {
+    let drawn = std::sync::OnceLock::new();
+    move || drawn.get_or_init(|| prepared.pdf()).clone().map_err(|why| PrintError::new(ErrorKind::Failed, why).with_phase(Phase::Prepare))
 }
 
 /// The status of the tracked print (a line built from its `JobView`, the retry advice, the last answer of

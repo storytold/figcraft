@@ -4,19 +4,18 @@ use craft_print::wsd::adapter::{DeviceUrl, Request as WireRequest, Response, Tra
 use craft_print::wsd::testing::{Ending, FakeConfig as Config, FakePrinter, MemTransport};
 use craft_ui::printing::network::Outcome;
 use figcraft_doc::{Document as Doc, NodeKind};
-use figcraft_engine::cmd::file::{print_plan, printable_frames};
+use figcraft_engine::cmd::file::printable_frames;
 use figcraft_pdf::{Fit, FitOrientation, FitScale};
 use net::{JobView, Query};
 use std::time::Duration;
 
 const ADDRESS: &str = "127.0.0.1:5357/printer";
 
-/// What the Print dialog owns, without the window: the destination's tasks, the document that is printed, its
-/// plan and the notices a finished print would have shown.
+/// What the Print dialog owns, without the window: the destination's tasks, the job that is printed (its
+/// document and sheets) and the notices a finished print would have shown.
 struct App {
     net: NetTasks,
-    doc: Arc<Doc>,
-    plan: PrintPlan,
+    job: Prepared,
     notices: Vec<String>,
 }
 
@@ -26,11 +25,11 @@ fn app_with(transport: Transport) -> App {
     let frame = doc.create(page, NodeKind::Frame, "Cover", 0.0, 0.0, 200.0, 100.0).expect("a frame");
     doc.get_mut(frame).expect("the frame").fills = vec![figcraft_color::Paint::solid(figcraft_color::Color::from_hex("FF0000").expect("a colour"))];
     let fit = Fit { paper: (595.28, 841.89), orientation: FitOrientation::Auto, scale: FitScale::Shrink, margin: 18.0 };
-    let plan = print_plan(&doc, &printable_frames(&doc, page, None), Some(fit), false).expect("a plan");
+    let job = Prepared::new(&doc, printable_frames(&doc, page, None), Some(fit), false).expect("a job");
     let mut net = NetTasks::default();
     net.set_transport(transport);
     net.state.draft = net::Draft::for_address(ADDRESS);
-    App { net, doc: Arc::new(doc), plan, notices: Vec::new() }
+    App { net, job, notices: Vec::new() }
 }
 
 fn app(config: Config) -> (App, Arc<FakePrinter>) {
@@ -71,7 +70,7 @@ fn query(app: &mut App) {
 }
 
 fn send(app: &mut App) -> bool {
-    app.net.send(None, "report.figcraft", Arc::clone(&app.doc), app.plan.clone(), Some("iso_a4_210x297mm"))
+    app.net.send(None, "report.figcraft", app.job.clone(), Some("iso_a4_210x297mm"))
 }
 
 #[test]
@@ -303,7 +302,7 @@ fn a_printer_that_lists_pdf_gets_the_print_ready_pdf_unchanged() {
     app.net.state.draft.confirmed = true;
     assert!(send(&mut app));
     wait(&mut app, |a| !state(a).draft.running());
-    assert_eq!(printer.job(1).unwrap().document.as_deref(), Some(&app.plan.pdf[..]));
+    assert_eq!(printer.job(1).unwrap().document.as_deref(), Some(&app.job.pdf().unwrap()[..]));
     assert_eq!(reads(&printer), 3, "the query, the registry's and the backend's own: {:?}", printer.actions());
 }
 
@@ -354,10 +353,8 @@ fn a_hyperlinked_design_goes_to_a_network_printer_without_links() {
     let Some((doc, _)) = linked_doc() else { return };
     let page = doc.first_page().unwrap();
     let fit = Fit { paper: (595.28, 841.89), orientation: FitOrientation::Auto, scale: FitScale::Shrink, margin: 18.0 };
-    let plan = print_plan(&doc, &printable_frames(&doc, page, None), Some(fit), false).expect("a plan");
     let (mut app, printer) = app(Config::default());
-    app.doc = Arc::new(doc);
-    app.plan = plan;
+    app.job = Prepared::new(&doc, printable_frames(&doc, page, None), Some(fit), false).expect("a job");
     query(&mut app);
     app.net.state.draft.confirmed = true;
     assert!(send(&mut app));

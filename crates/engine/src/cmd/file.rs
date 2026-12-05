@@ -23,7 +23,7 @@ use export::add_member;
 pub(super) use export::export_setting;
 pub use export::{
     ExportJob, PrintPlan, PrintSheet, copy_png, drawn_layers, export_area, export_bytes, export_bytes_with, export_jobs, export_scale,
-    exportable_layers, fig_bytes, frames_pdf, jobs_for, print_plan, printable_frames, safe_file_name,
+    exportable_layers, fig_bytes, frames_pdf, jobs_for, print_pdf, print_plan, print_sheets, printable_frames, safe_file_name,
 };
 use export::{export, export_frames_pdf, export_layers, pdf_bytes, print_dialog};
 #[cfg(test)]

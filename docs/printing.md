@@ -32,6 +32,9 @@ queried in this session (by the name each reported, kept for the session only, n
   gives a hand-over still in progress up to 25 s (`SHUTDOWN_DEADLINE`) to finish; after that the app exits
   anyway and logs a warning that the job may or may not have reached the queue (check the print queue), so a
   stalled driver or spooler cannot leave a window-less process behind.
+- **Print** checks that the destination can take a job (no job still being sent; a network printer queried
+  and confirmed) before it lays anything out. The sheets are laid out on the UI thread (cheap); the PDF is drawn
+  on the job's worker thread, so a large document does not freeze the window.
 - **Grayscale** (the queue's checkbox, or the network printer's Color setting) is honest: the PDF is written gray
   (`PdfOptions::grayscale`, Rec. 709 weights; the raster path uses the same weights) and the driver is also
   asked for monochrome (`Job::grayscale`), so a driver that ignores the hint still prints gray.
@@ -46,9 +49,10 @@ queried in this session (by the name each reported, kept for the session only, n
   - A printer that lists PDF gets the PDF as it is. One that lists only PWG raster gets the same frames
     rendered with FigCraft's renderer (`netprint/raster.rs`) at the resolution it lists nearest 300 dpi. One
     that lists neither blocks Print.
-  - The job names a paper (when the printer lists it) only when the person picked one, or, with *Frame
-    size*, when every sheet is the same paper of the dialog either way up; the opening A4 and mixed sizes
-    name none, so the printer uses its own, as a queue of this computer does.
+  - The job names the paper its sheets are laid out on (when the printer lists it): the dialog's paper,
+    the opening A4 included, so A4 sheets are not printed on a Letter default; with *Frame size*, the
+    sheets' paper when every sheet is the same paper of the dialog either way up. Mixed sizes, and a paper
+    the printer does not list, name none, and the printer fits the sheets to its own.
   - One press of Print is one tracked craft-print `PrintJob`: accepted, followed to its end, retried only by
     the person (Retry), reconciled against the printer's job lists (reads only) when the outcome is unknown.
     Every status line names the printer by what it reported about itself, never by its address.
@@ -57,7 +61,7 @@ The web build has no spooler and no sockets: File ▸ Print says to export the f
 
 ## Test switches
 
-- `PDFCRAFT_TEST_EVENTS_BIND` (test builds): `ip:port` for the opt-in WS-Eventing listener a WS-Print printer
+- `PDFCRAFT_TEST_EVENTS_BIND` (debug builds only; release builds ignore it): `ip:port` for the opt-in WS-Eventing listener a WS-Print printer
   can call; without it jobs are polled.
 
 ## Code map

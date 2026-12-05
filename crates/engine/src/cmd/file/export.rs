@@ -398,6 +398,15 @@ pub fn printable_frames(doc: &Document, page: NodeId, only: Option<&[NodeId]>) -
 /// printer that ignores a monochrome request. Print options (bleed, marks) are not used here. The PDF has no page annotations (links):
 /// a spooler refuses them when it fits the page to the paper, and paper has nothing to click.
 pub fn print_plan(doc: &Document, frames: &[NodeId], fit: Option<figcraft_pdf::Fit>, grayscale: bool) -> Result<PrintPlan> {
+    let doc = doc.in_srgb();
+    let sheets = print_sheets(&doc, frames, fit)?;
+    let pdf = print_pdf(&doc, frames, fit, grayscale)?;
+    Ok(PrintPlan { pdf, sheets })
+}
+
+/// Where each frame of a print job lands on its sheet (see [`print_plan`]), without drawing the PDF:
+/// cheap enough for the UI thread, and the same errors the plan gives for these frames and paper.
+pub fn print_sheets(doc: &Document, frames: &[NodeId], fit: Option<figcraft_pdf::Fit>) -> Result<Vec<PrintSheet>> {
     let cmd = "file.print";
     if frames.is_empty() {
         return Err(EngineError::Disabled(cmd.into(), "there are no visible frames to print".into()));
@@ -415,10 +424,19 @@ pub fn print_plan(doc: &Document, frames: &[NodeId], fit: Option<figcraft_pdf::F
         };
         sheets.push(PrintSheet { frame, bounds, sheet: placed.sheet, scale: placed.scale, offset: placed.offset });
     }
+    Ok(sheets)
+}
+
+/// The print-ready PDF of a print job (see [`print_plan`]): the costly part, which the Print dialog
+/// makes off the UI thread.
+pub fn print_pdf(doc: &Document, frames: &[NodeId], fit: Option<figcraft_pdf::Fit>, grayscale: bool) -> Result<Vec<u8>> {
+    if frames.is_empty() {
+        return Err(EngineError::Disabled("file.print".into(), "there are no visible frames to print".into()));
+    }
+    let doc = doc.in_srgb();
     let groups: Vec<Vec<NodeId>> = frames.iter().map(|f| vec![*f]).collect();
     let opts = figcraft_pdf::PdfOptions { title: Some(doc.name.clone()), fit, grayscale, annotations: false, ..Default::default() };
-    let pdf = figcraft_pdf::export_groups(&doc, &groups, &opts).map_err(|e| EngineError::Other(e.to_string()))?;
-    Ok(PrintPlan { pdf, sheets })
+    figcraft_pdf::export_groups(&doc, &groups, &opts).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 pub(super) fn print_dialog(s: &mut Session, _p: &Value) -> Result<Value> {

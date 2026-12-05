@@ -17,7 +17,7 @@ use craft_print::wsd::error::Op;
 use craft_print::wsd::events::NotifyConfig;
 use craft_print::wsd::{Client, PrinterElements, PrinterUrl, WsdBackend};
 use craft_print::{
-    BytesSource, DocumentFormat, ErrorKind, Job, JobOptions, PrintError, PrintJob, PrintJobConfig, Registry, UserConfirmed, namespaced_id,
+    DocumentFormat, ErrorKind, FnSource, Job, JobOptions, PrintError, PrintJob, PrintJobConfig, Registry, UserConfirmed, namespaced_id,
 };
 
 use super::{DocumentConverter, Transport, registered_converter, wsd};
@@ -200,14 +200,18 @@ impl Station {
         Ok(attrs)
     }
 
-    /// A tracked print of the print-ready `pdf`: one object for the whole print, advanced by the
-    /// caller. `job.printer` is set to this printer; `consent` is the person's ticked box.
-    pub fn job(&self, pdf: Vec<u8>, job: Job, options: JobOptions, consent: UserConfirmed) -> PrintJob {
+    /// A tracked print of the print-ready PDF that `pdf` returns (called on the print's worker, for
+    /// each attempt): one object for the whole print, advanced by the caller. `job.printer` is set to
+    /// this printer; `consent` is the person's ticked box.
+    pub fn job(
+        &self,
+        pdf: impl Fn() -> Result<Vec<u8>, PrintError> + Send + 'static,
+        job: Job,
+        options: JobOptions,
+        consent: UserConfirmed,
+    ) -> PrintJob {
         let job = Job { printer: Some(self.id.clone()), ..job };
-        PrintJob::new(job, BytesSource::new(DocumentFormat::Pdf, pdf))
-            .with_options(options)
-            .with_consent(consent)
-            .with_config(PrintJobConfig::default())
+        PrintJob::new(job, FnSource::new(DocumentFormat::Pdf, pdf)).with_options(options).with_consent(consent).with_config(PrintJobConfig::default())
     }
 }
 

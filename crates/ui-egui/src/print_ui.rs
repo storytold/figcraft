@@ -167,13 +167,14 @@ impl PrintUi {
         self.paper.and_then(|i| PAPERS.get(i)).map(|p| p.media)
     }
 
-    /// The media a network job names, for sheets of these sizes (points): the paper the person picked;
-    /// with "Frame size", the sheets' own size when every sheet is the same paper of the dialog (either
-    /// way up). The opening A4 nobody chose names none, as a local queue is demanded none
-    /// ([`Self::local_scaling`]), and neither does a job of mixed sizes.
+    /// The media a network job names, for sheets of these sizes (points): the dialog's paper, the one
+    /// the sheets are laid out on (the opening A4 too, so a printer whose own paper is Letter is not
+    /// sent A4 sheets for Letter; craft-ui drops a media the printer does not list, and that printer
+    /// fits the sheet to its own paper); with "Frame size", the sheets' own size when every sheet is
+    /// the same paper of the dialog (either way up). A job of mixed sizes names none.
     pub fn network_media(&self, sheets: &[(f64, f64)]) -> Option<&'static str> {
         if self.paper.is_some() {
-            return if self.paper_chosen { self.media() } else { None };
+            return self.media();
         }
         let mut media = sheets.iter().map(|&(w, h)| media_for_points(w, h));
         let first = media.next()??;
@@ -312,16 +313,42 @@ fn frames(app: &FigApp, scope: Scope) -> Vec<figcraft_doc::NodeId> {
     }
 }
 
+/// A print job laid out but not drawn: the sheets, made when Print is pressed, and what the
+/// print-ready PDF is made from. [`Self::pdf`] draws it on a worker thread, never the UI thread.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub(crate) struct Prepared {
+    /// The document printed as it was when Print was pressed, in sRGB (what the PDF and the raster
+    /// path draw from).
+    pub doc: std::sync::Arc<figcraft_doc::Document>,
+    frames: std::sync::Arc<[figcraft_doc::NodeId]>,
+    fit: Option<Fit>,
+    grayscale: bool,
+    /// Where each frame lands on its sheet: one sheet per frame.
+    pub sheets: Vec<figcraft_engine::cmd::file::PrintSheet>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Prepared {
+    /// Lay `frames` of `doc` out on `fit`'s paper, or say why they cannot be printed.
+    pub fn new(doc: &figcraft_doc::Document, frames: Vec<figcraft_doc::NodeId>, fit: Option<Fit>, grayscale: bool) -> Result<Self, String> {
+        let sheets = figcraft_engine::cmd::file::print_sheets(doc, &frames, fit).map_err(|e| e.to_string())?;
+        let doc = std::sync::Arc::new(doc.in_srgb().into_owned());
+        Ok(Self { doc, frames: frames.into(), fit, grayscale, sheets })
+    }
+
+    /// The print-ready PDF: slow for a large document, so only ever called off the UI thread.
+    pub fn pdf(&self) -> Result<Vec<u8>, String> {
+        figcraft_engine::cmd::file::print_pdf(&self.doc, &self.frames, self.fit, self.grayscale).map_err(|e| e.to_string())
+    }
+}
+
 /// The print job for the dialog's settings, or why there is none.
 #[cfg(not(target_arch = "wasm32"))]
-fn plan(app: &FigApp) -> Result<(std::sync::Arc<figcraft_doc::Document>, figcraft_engine::cmd::file::PrintPlan), String> {
-    use figcraft_engine::cmd::file::print_plan;
+fn prepare(app: &FigApp) -> Result<Prepared, String> {
     let frames = frames(app, app.ui.print.scope);
     let ds = app.session.ds().map_err(|e| e.to_string())?;
-    let plan = print_plan(&ds.doc, &frames, app.ui.print.fit(), app.ui.print.grayscale()).map_err(|e| e.to_string())?;
-    // The document the raster path renders from: its colours are sRGB, like the PDF's.
-    let doc = std::sync::Arc::new(ds.doc.in_srgb().into_owned());
-    Ok((doc, plan))
+    Prepared::new(&ds.doc, frames, app.ui.print.fit(), app.ui.print.grayscale())
 }
 
 /// File ▸ Print was asked for (`dialog.print`): open the dialog, or, in the web build, say why not.
@@ -570,30 +597,42 @@ fn system_section(ui: &mut egui::Ui, p: &mut PrintUi, t: &crate::theme::Tokens, 
 /// Start the job for the dialog's settings.
 #[cfg(not(target_arch = "wasm32"))]
 fn send(app: &mut FigApp, ctx: &Context) {
-    let (doc, plan) = match plan(app) {
-        Ok(planned) => planned,
+    const BUSY: &str = tr_noop("A print job is already being sent.");
+    const NOT_READY: &str = tr_noop("Query the printer, then tick the confirmation box before sending.");
+    // Nothing is laid out while the destination cannot take the job.
+    match app.ui.print.destination {
+        Destination::System if app.ui.print.spooler.busy() => return app.toast(tr(BUSY)),
+        #[cfg(network_print)]
+        Destination::Network => match app.ui.print.net.block() {
+            Some(craft_ui::printing::network::Block::Busy) => return app.toast(tr(BUSY)),
+            Some(_) => return app.toast(tr(NOT_READY)),
+            None => {}
+        },
+        _ => {}
+    }
+    let prepared = match prepare(app) {
+        Ok(prepared) => prepared,
         Err(why) => {
             app.toast(trf("Nothing was printed: {why}", &[("why", &why)]));
             return;
         }
     };
-    let name = doc.name.clone();
+    let name = prepared.doc.name.clone();
     match app.ui.print.destination {
-        // Submitting starts the spooler's worker: never while a job is still being sent.
-        Destination::System if app.ui.print.spooler.busy() => app.toast(tr("A print job is already being sent.")),
+        // The PDF is drawn on the spooler's worker, then handed to the queue.
         Destination::System => {
-            let submit = spooler_submit(name, app.ui.print.local_scaling(), app.ui.print.run_job.clone());
-            let settings = app.ui.print.spooler.settings.clone();
-            if app.ui.print.spooler.begin(submit(plan.pdf, settings)).is_err() {
-                app.toast(tr("A print job is already being sent."));
+            let p = &app.ui.print;
+            let submission = spooler_start(&JOBS, name, p.local_scaling(), p.run_job.clone(), p.spooler.settings.clone(), move || prepared.pdf());
+            if app.ui.print.spooler.begin(submission).is_err() {
+                app.toast(tr(BUSY));
             }
         }
         #[cfg(network_print)]
         Destination::Network => {
-            let sheets: Vec<(f64, f64)> = plan.sheets.iter().map(|s| s.sheet).collect();
+            let sheets: Vec<(f64, f64)> = prepared.sheets.iter().map(|s| s.sheet).collect();
             let media = app.ui.print.network_media(&sheets);
-            if !app.ui.print.net.send(Some(ctx.clone()), &name, doc, plan, media) {
-                app.toast(tr("Query the printer, then tick the confirmation box before sending."));
+            if !app.ui.print.net.send(Some(ctx.clone()), &name, prepared, media) {
+                app.toast(tr(NOT_READY));
             }
         }
         #[cfg(not(network_print))]
@@ -643,30 +682,29 @@ fn spooler_run(pdf: &[u8], job: &craft_print::Job) -> Result<String, String> {
     craft_print::submit(pdf, job).map_err(|e| e.to_string())
 }
 
-/// Sends a print-ready PDF to a system queue on a thread of its own. Workers are kept until
+/// Makes the print-ready PDF with `pdf` and hands it to a system queue, on a thread of its own (the
+/// UI thread never draws it). Workers are kept in `jobs` (a test keeps its own list) until
 /// [`finish_pending_jobs`]: dropping the handle at exit could kill the spooler hand-over half way.
 #[cfg(not(target_arch = "wasm32"))]
-fn spooler_submit(title: String, scaling: craft_print::Scaling, run: RunJob) -> craft_ui::printing::Submit {
-    spooler_submit_to(&JOBS, title, scaling, run)
-}
-
-/// [`spooler_submit`] keeping its workers in `jobs` (a test keeps its own list).
-#[cfg(not(target_arch = "wasm32"))]
-fn spooler_submit_to(jobs: &'static Jobs, title: String, scaling: craft_print::Scaling, run: RunJob) -> craft_ui::printing::Submit {
-    Box::new(move |pdf, settings| {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let (title, run) = (title.clone(), std::sync::Arc::clone(&run));
-        let worker = std::thread::Builder::new().name("print-submit".into()).spawn(move || {
-            let job = local_job(&settings, title, scaling);
-            let _ = sender.send(run(&pdf, &job));
-        });
-        if let Ok(worker) = worker {
-            let mut kept = jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            kept.retain(|j| !j.is_finished());
-            kept.push(worker);
-        }
-        receiver
-    })
+fn spooler_start(
+    jobs: &'static Jobs,
+    title: String,
+    scaling: craft_print::Scaling,
+    run: RunJob,
+    settings: craft_ui::printing::Settings,
+    pdf: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
+) -> craft_ui::printing::Submission {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let worker = std::thread::Builder::new().name("print-submit".into()).spawn(move || {
+        let job = local_job(&settings, title, scaling);
+        let _ = sender.send(pdf().and_then(|pdf| run(&pdf, &job)));
+    });
+    if let Ok(worker) = worker {
+        let mut kept = jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.retain(|j| !j.is_finished());
+        kept.push(worker);
+    }
+    receiver
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -992,15 +1030,20 @@ mod tests {
             let mut p = PrintUi { run_job: run, ..listed() };
             p.paper = None;
             p.spooler.settings.grayscale = true;
-            let submit = spooler_submit("Slides".into(), p.local_scaling(), p.run_job.clone());
-            let rx = submit(b"%PDF fake".to_vec(), p.spooler.settings.clone());
+            let rx =
+                spooler_start(&JOBS, "Slides".into(), p.local_scaling(), p.run_job.clone(), p.spooler.settings.clone(), || Ok(b"%PDF fake".to_vec()));
             assert_eq!(rx.recv().unwrap(), Ok("fake".into()));
-            let got = got.lock().unwrap();
-            let (pdf, job) = got.last().expect("the spooler was handed the job");
+            let seen = got.lock().unwrap();
+            let (pdf, job) = seen.last().expect("the spooler was handed the job");
             assert_eq!(pdf, b"%PDF fake");
             assert_eq!((job.scaling, job.grayscale, job.title.as_str()), (craft_print::Scaling::ShrinkToFit, true, "Slides"));
             assert_eq!(job.printer.as_deref(), Some("Front Desk"));
-            drop(got);
+            drop(seen);
+            // A PDF that cannot be drawn (on the worker) is the job's failure; the queue is handed nothing.
+            let rx =
+                spooler_start(&JOBS, "Slides".into(), p.local_scaling(), p.run_job.clone(), p.spooler.settings.clone(), || Err("no frames".into()));
+            assert_eq!(rx.recv().unwrap(), Err("no frames".into()));
+            assert_eq!(got.lock().unwrap().len(), 1);
             finish_pending_jobs();
         }
 
@@ -1024,10 +1067,12 @@ mod tests {
                 }
                 Ok("fake".into())
             });
-            let submit = spooler_submit_to(&STALLED, "Job".into(), craft_print::Scaling::ShrinkToFit, run);
+            let submit = |pdf: &'static [u8], settings| {
+                spooler_start(&STALLED, "Job".into(), craft_print::Scaling::ShrinkToFit, Arc::clone(&run), settings, move || Ok(pdf.to_vec()))
+            };
             let settings = listed().spooler.settings.clone();
-            let _stalled = submit(b"stall".to_vec(), settings.clone());
-            assert_eq!(submit(b"%PDF ok".to_vec(), settings).recv().unwrap(), Ok("fake".into()));
+            let _stalled = submit(b"stall", settings.clone());
+            assert_eq!(submit(b"%PDF ok", settings).recv().unwrap(), Ok("fake".into()));
             assert_eq!(STALLED.lock().unwrap().len(), 2);
 
             let deadline = std::time::Duration::from_millis(300);
@@ -1076,9 +1121,10 @@ mod tests {
                 p.paper_chosen = chosen;
                 for gray in [false, true] {
                     p.spooler.settings.grayscale = gray;
-                    let pdf = figcraft_engine::cmd::file::print_plan(&doc, &[frame], p.fit(), p.grayscale()).unwrap().pdf;
-                    let submit = spooler_submit("Links".into(), p.local_scaling(), p.run_job.clone());
-                    assert_eq!(submit(pdf, p.spooler.settings.clone()).recv().unwrap(), Ok("fake".into()));
+                    let job = Prepared::new(&doc, vec![frame], p.fit(), p.grayscale()).unwrap();
+                    let rx =
+                        spooler_start(&JOBS, "Links".into(), p.local_scaling(), p.run_job.clone(), p.spooler.settings.clone(), move || job.pdf());
+                    assert_eq!(rx.recv().unwrap(), Ok("fake".into()));
                 }
                 finish_pending_jobs();
                 let got = got.lock().unwrap();
@@ -1129,6 +1175,19 @@ mod tests {
             assert_eq!(got.lock().unwrap().len(), 1);
         }
 
+        #[cfg(network_print)]
+        #[test]
+        fn print_to_a_network_printer_that_cannot_take_the_job_is_refused_before_anything_is_laid_out() {
+            // No frames at all: had the job been laid out first, the toast would say there is nothing to print.
+            let mut u = app_with_frames(&[]);
+            let ctx = u.ctx.clone();
+            u.app.ui.print.choose(&Entry::Network, &ctx);
+            send(&mut u.app, &ctx);
+            let toast = u.app.ui.toast.as_ref().map(|(text, _)| text.as_str());
+            assert_eq!(toast, Some("Query the printer, then tick the confirmation box before sending."));
+            assert!(!u.app.ui.print.net.state.draft.running());
+        }
+
         /// The media a network printer (in memory) is asked for when the frames of `sizes` are printed
         /// with this paper choice.
         #[cfg(network_print)]
@@ -1166,10 +1225,10 @@ mod tests {
 
         #[cfg(network_print)]
         #[test]
-        fn a_network_job_names_a_paper_only_when_the_person_chose_it_or_every_frame_is_one() {
+        fn a_network_job_names_the_paper_its_sheets_are_laid_out_on() {
             let letter = (612.0, 792.0);
-            // The opening A4 is nobody's choice: the printer keeps its own paper, as a local queue does.
-            assert_eq!(network_media_sent(&[letter], Some(A4), false), None);
+            // The sheets are A4, chosen or not: the printer is asked for A4, not left on its own paper.
+            assert_eq!(network_media_sent(&[letter], Some(A4), false).as_deref(), Some("iso_a4_210x297mm"));
             assert_eq!(network_media_sent(&[letter], Some(A4), true).as_deref(), Some("iso_a4_210x297mm"));
             assert_eq!(network_media_sent(&[letter], Some(1), true).as_deref(), Some("na_legal_8.5x14in"));
             // Frame size: the frames' own paper when they all are one (either way up), else none.
@@ -1188,7 +1247,7 @@ mod tests {
             let mut p = PrintUi { paper: None, ..PrintUi::default() };
             assert_eq!(p.network_media(&[]), None);
             p.paper = Some(A4);
-            assert_eq!(p.network_media(&[(612.0, 792.0)]), None, "the opening A4 is not a choice");
+            assert_eq!(p.network_media(&[(612.0, 792.0)]), Some("iso_a4_210x297mm"), "the sheets are A4, chosen or not");
         }
     }
 }
