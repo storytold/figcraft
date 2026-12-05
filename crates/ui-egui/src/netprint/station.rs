@@ -7,7 +7,7 @@
 //! sending, following, retrying and reconciling go. The registered document converter (PDF to PWG
 //! raster) and the per-job options go through the registry.
 //!
-//! WS-Eventing push for WS-Print is opt-in: [`events_from_env`] reads `PDFCRAFT_TEST_EVENTS_BIND`.
+//! WS-Eventing push for WS-Print is opt-in: [`events_from_env`] reads `PDFCRAFT_TEST_EVENTS_BIND` (debug builds only).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -66,8 +66,12 @@ pub fn validate(address: &str) -> Result<Protocol, PrintError> {
 /// The WS-Eventing listener configuration the test env var asks for: `PDFCRAFT_TEST_EVENTS_BIND`
 /// (for instance `127.0.0.1:0`). `None` when unset or empty. The advertised address is the bind
 /// address (with port 0, the port the system picked). A bind address that cannot be advertised
-/// (unspecified) is an error.
+/// (unspecified) is an error. Release builds ignore the variable: no environment opens a listener
+/// in a shipped app.
 pub fn events_from_env() -> Option<Result<NotifyConfig, PrintError>> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
     let text = std::env::var("PDFCRAFT_TEST_EVENTS_BIND").ok()?;
     let text = text.trim();
     if text.is_empty() {

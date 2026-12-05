@@ -47,7 +47,7 @@ pub(crate) const FORMATS: &[&str] = &["application/pdf", "image/pwg-raster"];
 pub(crate) type Stations = Arc<Mutex<Option<(String, Arc<Station>)>>>;
 
 /// The station for `address`: the one already open for that text, else a new one.
-/// `PDFCRAFT_TEST_EVENTS_BIND` (test builds) turns the WS-Eventing listener on for a WS-Print printer.
+/// `PDFCRAFT_TEST_EVENTS_BIND` (debug builds only) turns the WS-Eventing listener on for a WS-Print printer.
 fn station_for(stations: &Stations, address: &str, transport: Option<Transport>) -> Result<Arc<Station>, PrintError> {
     let mut slot = lock(stations);
     if let Some((typed, station)) = slot.as_ref()
