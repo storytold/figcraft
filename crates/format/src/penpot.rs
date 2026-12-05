@@ -15,8 +15,8 @@ use figcraft_doc::geom::{Affine, BezPath, Shape};
 use figcraft_doc::{
     AutoLayout, Blur, BoolOp, CellAlign, Collection, ContentAlign, CrossAlign, Document, Effect, EffectKind, GridAlign, GridKind, GridTrack, Guide,
     HConstraint, LayoutGrid, LayoutMode, LetterSpacing, LineHeight, MainAlign, MaskType, Mode, NodeId, NodeKind, Shadow, Sizing, StrokeAlign,
-    StrokeCap, StrokeJoin, Style, StyleKind, StyleRun, TextAlignH, TextAutoResize, TextCase, TextData, TextDecoration, TextStyle, VConstraint,
-    Variable, VariableType, VariableValue, VectorNetwork,
+    StrokeCap, StrokeJoin, Style, StyleKind, StyleRun, TextAlignH, TextAlignV, TextAutoResize, TextCase, TextData, TextDecoration, TextStyle,
+    VConstraint, Variable, VariableType, VariableValue, VectorNetwork,
 };
 use serde_json::Value;
 
@@ -3677,7 +3677,7 @@ fn text_style(v: &Value, base: &TextStyle) -> TextStyle {
 /// bytes would truncate multibyte characters when the user edits the resulting FigCraft text.
 fn text_node(v: &Value) -> TextData {
     let mut fragments: Vec<(String, Value)> = Vec::new();
-    fn own_style(v: &Value, inherited: &serde_json::Map<String, Value>) -> serde_json::Map<String, Value> {
+    fn own_style(v: &Value, inherited: &serde_json::Map<String, Value>, in_paragraph: bool) -> serde_json::Map<String, Value> {
         // Text formatting can be declared on root, paragraph, span, or leaf.
         // Inherit explicit properties down the tree rather than losing them if
         // the actual text run only contains the `text` field.
@@ -3694,11 +3694,18 @@ fn text_node(v: &Value) -> TextData {
             "letterSpacing",
             "lineHeight",
             "fills",
-            "textAlign",
         ] {
             if let Some(value) = v.get(key) {
                 style.insert(key.into(), value.clone());
             }
+        }
+        // Penpot stores paragraph horizontal alignment on `paragraph` while child spans/leaves
+        // often carry a stale `"textAlign": "left"`. Never let a child inside a paragraph
+        // override the paragraph's own `textAlign`.
+        if (!in_paragraph || !inherited.contains_key("textAlign"))
+            && let Some(value) = v.get("textAlign")
+        {
+            style.insert("textAlign".into(), value.clone());
         }
         if v.get("fills").is_none() && (v.get("fillColor").is_some() || v.get("fillColorGradient").is_some()) {
             let legacy: serde_json::Map<String, Value> =
@@ -3707,11 +3714,13 @@ fn text_node(v: &Value) -> TextData {
         }
         style
     }
-    fn walk(v: &Value, result: &mut Vec<(String, Value)>, depth: usize, inherited: &serde_json::Map<String, Value>) {
+    fn walk(v: &Value, result: &mut Vec<(String, Value)>, depth: usize, inherited: &serde_json::Map<String, Value>, in_paragraph: bool) {
         if depth >= 64 || result.len() >= 10_000 {
             return;
         }
-        let style = own_style(v, inherited);
+        let is_para = string(v, "type") == Some("paragraph");
+        let style = own_style(v, inherited, in_paragraph);
+        let child_in_paragraph = in_paragraph || is_para;
         if let Some(t) = string(v, "text") {
             result.push((t.chars().take(100_000).collect(), Value::Object(style.clone())));
         }
@@ -3721,12 +3730,12 @@ fn text_node(v: &Value) -> TextData {
                 if let Some(ended) = previous.take() {
                     result.push(("\n".into(), Value::Object(ended)));
                 }
-                walk(child, result, depth + 1, &style);
-                previous = Some(own_style(child, &style));
+                walk(child, result, depth + 1, &style, child_in_paragraph);
+                previous = Some(own_style(child, &style, in_paragraph));
             }
         } else {
             for child in list(v, "children") {
-                walk(child, result, depth + 1, &style);
+                walk(child, result, depth + 1, &style, child_in_paragraph);
             }
         }
     }
@@ -3768,32 +3777,51 @@ fn text_node(v: &Value) -> TextData {
                 initial.insert(key.into(), value.clone());
             }
         }
-        walk(root, &mut fragments, 0, &initial);
+        walk(root, &mut fragments, 0, &initial, false);
     }
     let mut result = TextData::new(String::new());
-    // The first run may contain formatting that applies *only* to that run.
-    // Deriving the base style from it would leak e.g. its Bold weight into
-    // unrelated siblings. Only the common root style becomes the base.
-    result.style = text_style(&Value::Object(initial), &result.style);
+    let initial_style = text_style(&Value::Object(initial), &result.style);
     let root_style = fragments.first().map(|(_, s)| s.clone()).unwrap_or_else(|| v.clone());
+
+    // Resolve each fragment once, then promote the dominant (longest character count) style to
+    // `result.style` so Penpot texts whose `root` omits font/size/lineHeight do not leave
+    // `TextData.style` stuck at `Inter 12px` (while still keeping non-dominant runs accurate).
+    let mut resolved: Vec<(String, usize, TextStyle)> = Vec::new();
     let mut current = 0usize;
+    let mut counts: Vec<(TextStyle, usize)> = Vec::new();
     for (piece, props) in fragments {
         let size = piece.chars().count();
         if size == 0 || current.saturating_add(size) > 100_000 {
             continue;
         }
-        let st = text_style(&props, &result.style);
+        let st = text_style(&props, &initial_style);
+        if let Some((_, total)) = counts.iter_mut().find(|(existing, _)| *existing == st) {
+            *total += size;
+        } else {
+            counts.push((st.clone(), size));
+        }
+        resolved.push((piece, size, st));
+        current += size;
+    }
+    result.style = counts.into_iter().max_by_key(|(_, total)| *total).map(|(st, _)| st).unwrap_or(initial_style);
+    let mut pos = 0usize;
+    for (piece, size, st) in resolved {
         if st != result.style {
-            result.runs.push(StyleRun { start: current, end: current + size, style: st });
+            result.runs.push(StyleRun { start: pos, end: pos + size, style: st });
         }
         result.characters.push_str(&piece);
-        current += size;
+        pos += size;
     }
     result.align_h = match string(&root_style, "textAlign") {
         Some("center") => TextAlignH::Center,
         Some("right") => TextAlignH::Right,
         Some("justify") => TextAlignH::Justified,
         _ => TextAlignH::Left,
+    };
+    result.align_v = match v.get("content").and_then(|root| string(root, "verticalAlign")).or_else(|| string(v, "verticalAlign")) {
+        Some("center") | Some("middle") => TextAlignV::Middle,
+        Some("bottom") => TextAlignV::Bottom,
+        _ => TextAlignV::Top,
     };
     result.auto_resize = match string(v, "growType") {
         Some("fixed") => TextAutoResize::None,
@@ -4630,14 +4658,128 @@ mod tests {
         };
         assert_eq!(text.characters, "Strong normal");
         assert_eq!(text.style.font_family, "Inter");
+        assert_eq!(text.style.font_style, "Bold");
+        assert_eq!(text.style.font_size, 28.0);
         assert_eq!(text.align_h, TextAlignH::Center);
-        assert_eq!(text.runs.len(), 2);
-        assert_eq!((text.runs[0].start, text.runs[0].end), (0, 7));
-        assert_eq!(text.runs[0].style.font_style, "Bold");
-        assert_eq!(text.runs[0].style.font_size, 28.0);
-        assert_eq!((text.runs[1].start, text.runs[1].end), (7, 13));
-        assert_eq!(text.runs[1].style.font_style, "Regular");
-        assert_eq!(text.runs[1].style.font_size, 28.0);
+        assert_eq!(text.style_at(0).font_style, "Bold");
+        assert_eq!(text.style_at(0).font_size, 28.0);
+        assert_eq!(text.style_at(7).font_style, "Regular");
+        assert_eq!(text.style_at(7).font_size, 28.0);
+        assert_eq!(text.runs.len(), 1);
+        assert_eq!((text.runs[0].start, text.runs[0].end), (7, 13));
+    }
+
+    #[test]
+    fn penpot_218_text_reads_vertical_align_preserves_paragraph_align_over_leaf_and_promotes_dominant_style() {
+        let id_center = "cd000000-0000-0000-0000-000000000001";
+        let id_bottom = "cd000000-0000-0000-0000-000000000002";
+        let id_multi = "cd000000-0000-0000-0000-000000000003";
+        let centered = serde_json::json!({
+            "id": id_center, "type": "text", "name": "KeyHint", "x": 0, "y": 0, "width": 88, "height": 22, "growType": "fixed",
+            "content": {
+                "type": "root",
+                "verticalAlign": "center",
+                "children": [{
+                    "type": "paragraph-set",
+                    "children": [{
+                        "type": "paragraph",
+                        "textAlign": "center",
+                        "fontFamily": "Spectral",
+                        "fontSize": "13",
+                        "fontWeight": "700",
+                        "lineHeight": "1.2",
+                        "children": [{
+                            "text": "Nv. 1",
+                            "textAlign": "left",
+                            "fontFamily": "Spectral",
+                            "fontSize": "13",
+                            "fontWeight": "700",
+                            "fills": [{"fillColor": "#f4ead6", "fillOpacity": 1}]
+                        }]
+                    }]
+                }]
+            }
+        });
+        let bottom_right = serde_json::json!({
+            "id": id_bottom, "type": "text", "name": "EventFeed", "x": 0, "y": 0, "width": 300, "height": 40, "growType": "fixed",
+            "content": {
+                "type": "root",
+                "verticalAlign": "bottom",
+                "children": [{
+                    "type": "paragraph-set",
+                    "children": [{
+                        "type": "paragraph",
+                        "textAlign": "right",
+                        "fontFamily": "Spectral",
+                        "fontSize": "15",
+                        "fontWeight": "400",
+                        "children": [{
+                            "text": "+3 Pedra",
+                            "textAlign": "left",
+                            "fontFamily": "Spectral",
+                            "fontSize": "15",
+                            "fontWeight": "400"
+                        }]
+                    }]
+                }]
+            }
+        });
+        let multi = serde_json::json!({
+            "id": id_multi, "type": "text", "name": "RecipeLine", "x": 0, "y": 0, "width": 580, "height": 48, "growType": "fixed",
+            "content": {
+                "type": "root",
+                "verticalAlign": "top",
+                "children": [{
+                    "type": "paragraph-set",
+                    "children": [{
+                        "type": "paragraph",
+                        "textAlign": "left",
+                        "fontFamily": "Spectral",
+                        "fontSize": "13",
+                        "lineHeight": "1.2",
+                        "children": [
+                            {"text": "Completo: ", "fontWeight": "700"},
+                            {"text": "fissuras na máscara R com mistura procedural", "fontWeight": "400"}
+                        ]
+                    }]
+                }]
+            }
+        });
+        let (doc, warnings) = import(&archive_with_shapes(&[(id_center, centered), (id_bottom, bottom_right), (id_multi, multi)])).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let NodeKind::Text(t1) = &doc.nodes().find(|n| n.name == "KeyHint").unwrap().kind else { panic!("expected text") };
+        assert_eq!(t1.align_h, TextAlignH::Center);
+        assert_eq!(t1.align_v, TextAlignV::Middle);
+        assert_eq!(t1.style.font_family, "Spectral");
+        assert_eq!(t1.style.font_size, 13.0);
+        assert_eq!(t1.style.font_style, "Bold");
+        assert!(t1.runs.is_empty());
+
+        let NodeKind::Text(t2) = &doc.nodes().find(|n| n.name == "EventFeed").unwrap().kind else { panic!("expected text") };
+        assert_eq!(t2.align_h, TextAlignH::Right);
+        assert_eq!(t2.align_v, TextAlignV::Bottom);
+        assert_eq!(t2.style.font_family, "Spectral");
+        assert_eq!(t2.style.font_size, 15.0);
+
+        let NodeKind::Text(t3) = &doc.nodes().find(|n| n.name == "RecipeLine").unwrap().kind else { panic!("expected text") };
+        assert_eq!(t3.align_v, TextAlignV::Top);
+        assert_eq!(t3.style.font_family, "Spectral");
+        assert_eq!(t3.style.font_size, 13.0);
+        assert_eq!(t3.style.font_style, "Regular");
+        assert_eq!(t3.runs.len(), 1);
+        assert_eq!((t3.runs[0].start, t3.runs[0].end), (0, 10));
+        assert_eq!(t3.runs[0].style.font_style, "Bold");
+
+        // Round-trip back through Penpot export preserves align_v, align_h, and dominant style.
+        let exported = export::export(&doc).unwrap().0;
+        let (reimported, re_warnings) = import(&exported).unwrap();
+        assert!(re_warnings.is_empty(), "{re_warnings:?}");
+        let NodeKind::Text(rt1) = &reimported.nodes().find(|n| n.name == "KeyHint").unwrap().kind else { panic!("expected text") };
+        assert_eq!((rt1.align_h, rt1.align_v), (TextAlignH::Center, TextAlignV::Middle));
+        assert_eq!((rt1.style.font_family.as_str(), rt1.style.font_size), ("Spectral", 13.0));
+        let NodeKind::Text(rt2) = &reimported.nodes().find(|n| n.name == "EventFeed").unwrap().kind else { panic!("expected text") };
+        assert_eq!((rt2.align_h, rt2.align_v), (TextAlignH::Right, TextAlignV::Bottom));
     }
 
     #[test]
@@ -5792,11 +5934,13 @@ mod tests {
         let n = doc.nodes().find(|n| n.name == "Styled").unwrap();
         if let NodeKind::Text(t) = &n.kind {
             assert_eq!(t.characters, "á😀B");
-            assert_eq!(t.runs.len(), 2);
-            assert_eq!((t.runs[0].start, t.runs[0].end), (0, 2));
-            assert_eq!(t.runs[0].style.font_size, 20.0);
-            assert_eq!((t.runs[1].start, t.runs[1].end), (2, 3));
-            assert_eq!(t.runs[1].style.font_size, 30.0);
+            assert_eq!(t.style.font_family, "Inter");
+            assert_eq!(t.style.font_size, 20.0);
+            assert_eq!(t.style_at(0).font_size, 20.0);
+            assert_eq!(t.style_at(2).font_size, 30.0);
+            assert_eq!(t.runs.len(), 1);
+            assert_eq!((t.runs[0].start, t.runs[0].end), (2, 3));
+            assert_eq!(t.runs[0].style.font_size, 30.0);
         } else {
             panic!("expected text");
         }
