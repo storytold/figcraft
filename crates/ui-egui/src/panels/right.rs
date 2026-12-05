@@ -29,6 +29,11 @@ mod stroke;
 mod transform3d_panel;
 
 pub(crate) use effects::{effect_open, set_effect_open};
+
+/// Whether the floating 3D transform panel is open for the current selection.
+pub(crate) fn transform3d_open(ctx: &egui::Context, doc: &Document, sel: &[NodeId]) -> bool {
+    transform3d_panel::open_index(ctx, doc, sel).is_some()
+}
 use effects::{effects, grids};
 use inspect::inspect;
 pub(crate) use inspect::{inspect_section, prop_row};

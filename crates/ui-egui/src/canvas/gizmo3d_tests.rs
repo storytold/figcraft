@@ -4,7 +4,7 @@
 use egui::{Pos2, Shape, vec2};
 use figcraft_doc::NodeId;
 use figcraft_engine::Session;
-use figcraft_geom::Point;
+use figcraft_geom::{Point, rotation_matrix};
 use serde_json::{Value, json};
 
 use super::gizmo3d::{Axis, Geometry, gizmo_shapes, highlighted_ring, projected, shown_layer};
@@ -52,12 +52,15 @@ fn drag(u: &mut Ui, from: Pos2, to: Pos2) {
     u.button(to, false);
 }
 
-/// The point at fractional index `s` along a closed ring.
-fn ring_point(ring: &[Pos2], s: f64) -> Pos2 {
-    let n = ring.len();
-    let s = s.rem_euclid(n as f64);
-    let i = s.floor() as usize % n;
-    ring[i] + (ring[(i + 1) % n] - ring[i]) * (s - s.floor()) as f32
+/// Open effect `i`'s settings, as its row's settings icon does, so the floating 3D panel and the
+/// canvas gizmo show. A headless run gets a fallback right-panel rect when the shell did not set
+/// one.
+fn open_panel(u: &mut Ui, i: usize) {
+    crate::right::set_effect_open(&u.ctx, i, true);
+    u.frame(vec![]);
+    if u.app.ui.right_panel_rect.is_none() {
+        u.app.ui.right_panel_rect = Some(egui::Rect::from_min_max(egui::pos2(1100.0, 0.0), egui::pos2(1440.0, 900.0)));
+    }
 }
 
 /// The ring's radius on screen: its farthest point from the gizmo centre.
@@ -71,32 +74,10 @@ fn set_distance(a: &[Pos2], b: &[Pos2]) -> f32 {
     b.iter().map(|p| a.iter().map(|q| (*p - *q).length()).fold(f32::INFINITY, f32::min)).fold(0.0, f32::max)
 }
 
-/// The shortest distance from `at` to the closed polyline through `points`.
-fn distance_to_polyline(points: &[Pos2], at: Pos2) -> f32 {
-    points
-        .iter()
-        .zip(points.iter().cycle().skip(1))
-        .map(|(a, b)| {
-            let ab = *b - *a;
-            let length2 = ab.length_sq();
-            let t = if length2 <= f32::EPSILON { 0.0 } else { ((at - *a).dot(ab) / length2).clamp(0.0, 1.0) };
-            (at - (*a + ab * t)).length()
-        })
-        .fold(f32::INFINITY, f32::min)
-}
-
-/// Press `from` points around ring `axis`, follow the ring by `by` points per frame for `steps`
-/// frames (the gizmo turns with the layer), then release.
-fn drag_along_ring(u: &mut Ui, n: NodeId, axis: usize, from: f64, by: f64, steps: usize) {
-    let g = geometry(u, n);
-    let mut at = ring_point(&g.rings[axis], from);
-    u.button(at, true);
-    for k in 1..=steps {
-        let g = geometry(u, n);
-        at = ring_point(&g.rings[axis], from + by * k as f64);
-        u.frame(vec![egui::Event::PointerMoved(at)]);
-    }
-    u.button(at, false);
+/// The intrinsic angle between two rotation matrices, in degrees.
+fn relative_degrees(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> f64 {
+    let trace: f64 = (0..3).map(|i| (0..3).map(|j| a[j][i] * b[j][i]).sum::<f64>()).sum();
+    ((trace - 1.0) * 0.5).clamp(-1.0, 1.0).acos().to_degrees()
 }
 
 #[test]
@@ -119,85 +100,24 @@ fn a_hidden_layer_has_no_gizmo() {
     assert!(gizmo_shapes(&u.app, &doc, n, None).is_empty(), "a hidden layer draws no gizmo");
 }
 
-/// The gizmo draws all three rings, with the X and Y rings split into their two depth runs.
+/// The gizmo draws one closed ring for each rotation axis.
 #[test]
-fn a_layer_with_a_3d_effect_draws_three_depth_shaded_rings() {
+fn a_layer_with_a_3d_effect_gets_three_rings() {
     let mut s = Session::new();
     let n = rectangle(&mut s);
     transform(&mut s, n, [45.0, 0.0, 0.0], [50.0, 50.0]);
     s.execute("select.set", &json!({"ids": [n]})).unwrap();
-    let u = Ui::new(s);
-    let g = geometry(&u, n);
-    assert_eq!(g.rings.len(), 3, "one ring for each axis");
-    for (i, ring) in g.rings.iter().enumerate() {
-        assert!(ring.len() > 8, "ring {i} is a smooth closed line");
-    }
+    let mut u = Ui::new(s);
+    open_panel(&mut u, 0);
     let doc = u.app.session.doc().unwrap().clone();
     let shapes = gizmo_shapes(&u.app, &doc, n, None);
-    // The X and Y rings cross the layer plane once each way, so each is two runs; the Z ring
-    // lies in the plane and stays one closed line.
-    assert_eq!(shapes.len(), 5, "two depth runs for X and Y, one ring for Z");
+    assert_eq!(shapes.len(), 3, "one ring for each axis");
     for (i, ring) in shapes.iter().enumerate() {
         match ring {
-            Shape::Path(path) => assert!(path.points.len() > 8, "shape {i} is a smooth run"),
-            other => panic!("shape {i} is a line, got {other:?}"),
+            Shape::Path(path) => assert!(path.points.len() > 8, "ring {i} is a smooth closed line"),
+            other => panic!("ring {i} is a closed line, got {other:?}"),
         }
     }
-}
-
-/// A resting ring's back half is dimmer and less saturated than its front half; the Z ring, which
-/// lies in the layer's plane, keeps its full colour.
-#[test]
-fn a_resting_ring_dims_its_back_half() {
-    let mut s = Session::new();
-    let n = rectangle(&mut s);
-    transform(&mut s, n, [60.0, 60.0, 0.0], [50.0, 50.0]);
-    s.execute("select.set", &json!({"ids": [n]})).unwrap();
-    let u = Ui::new(s);
-    let doc = u.app.session.doc().unwrap().clone();
-    let g = geometry(&u, n);
-    let plain = gizmo_shapes(&u.app, &doc, n, None);
-    // The X ring is a clear ellipse here: its two depth runs are the shapes that follow it.
-    let x_runs: Vec<&Shape> =
-        plain.iter().filter(|s| matches!(s, Shape::Path(path) if path.points.iter().all(|p| distance_to_polyline(&g.rings[0], *p) < 0.01))).collect();
-    assert_eq!(x_runs.len(), 2, "the X ring's front and back halves are both drawn");
-    // The back run comes first, then the front at the ring's full colour.
-    let [back, front] = [stroke_colour(x_runs[0]), stroke_colour(x_runs[1])];
-    let x_lit = gizmo_shapes(&u.app, &doc, n, Some(Axis::X));
-    assert_eq!(front, stroke_colour(&x_lit[x_lit.len() - 1]), "the front half keeps the ring's colour");
-    let chroma = |c: egui::Color32| c.r().max(c.g()).max(c.b()) - c.r().min(c.g()).min(c.b());
-    assert!(chroma(back) * 2 < chroma(front), "the back half is much less saturated: {back:?} against {front:?}");
-    // The two halves are separate arcs, not the same edge-on line.
-    let midpoint = |s: &Shape| match s {
-        Shape::Path(path) => path.points[path.points.len() / 2],
-        other => panic!("a ring is a closed line, got {other:?}"),
-    };
-    assert!((midpoint(x_runs[0]) - midpoint(x_runs[1])).length() > radius(&g, 0) * 0.5, "the rotated ring's halves sit on opposite arcs");
-
-    // The Z ring lies in the layer's plane, so it never dims.
-    let z_lit = gizmo_shapes(&u.app, &doc, n, Some(Axis::Z));
-    let full = stroke_colour(&z_lit[z_lit.len() - 1]);
-    let z = plain.iter().find(|s| matches!(s, Shape::Path(path) if path.points.len() > 90)).expect("the Z ring is drawn whole");
-    assert_eq!(stroke_colour(z), full, "the Z ring stays at full colour");
-}
-
-/// At identity the X and Y rings project onto themselves, so both halves overlap; drawing them
-/// must not trip over the shared points.
-#[test]
-fn identity_ring_halves_overlap_without_a_problem() {
-    let mut s = Session::new();
-    let n = rectangle(&mut s);
-    transform(&mut s, n, [0.0; 3], [50.0, 50.0]);
-    s.execute("select.set", &json!({"ids": [n]})).unwrap();
-    let u = Ui::new(s);
-    let doc = u.app.session.doc().unwrap().clone();
-    let g = geometry(&u, n);
-    let shapes = gizmo_shapes(&u.app, &doc, n, None);
-    assert_eq!(shapes.len(), 5, "each edge-on ring keeps its two overlapping halves");
-    let x_runs: Vec<&Shape> =
-        shapes.iter().filter(|s| matches!(s, Shape::Path(path) if path.points.iter().all(|p| (p.x - g.centre.x).abs() < 0.01))).collect();
-    assert_eq!(x_runs.len(), 2, "the X ring is drawn as its front and back run");
-    assert_ne!(stroke_colour(x_runs[0]), stroke_colour(x_runs[1]), "the overlapping halves still shade differently");
 }
 
 /// The path stroke of a ring shape.
@@ -224,22 +144,23 @@ fn a_highlighted_ring_draws_a_glow_and_a_thicker_stroke() {
     let n = rectangle(&mut s);
     transform(&mut s, n, [35.0, 45.0, 55.0], [50.0, 50.0]);
     s.execute("select.set", &json!({"ids": [n]})).unwrap();
-    let u = Ui::new(s);
+    let mut u = Ui::new(s);
+    open_panel(&mut u, 0);
     let doc = u.app.session.doc().unwrap().clone();
     let plain = gizmo_shapes(&u.app, &doc, n, None);
     let lit = gizmo_shapes(&u.app, &doc, n, Some(Axis::X));
-    assert_eq!(plain.len(), 5, "the X and Y rings split into front and back runs; the Z ring stays whole");
-    assert_eq!(lit.len(), plain.len(), "the active ring's two runs become its glow and its thicker stroke");
+    assert_eq!(plain.len(), 3, "three rings at rest");
+    assert_eq!(lit.len(), 4, "the active ring adds its glow beside its thicker stroke");
     let widest_plain = plain.iter().map(|s| stroke(s).width).fold(0.0, f32::max);
     // The active ring is drawn last: its glow, then its stroke.
-    let glow = stroke(&lit[lit.len() - 2]);
-    let active = stroke(&lit[lit.len() - 1]);
+    let glow = stroke(&lit[2]);
+    let active = stroke(&lit[3]);
     assert!(glow.width > active.width, "the glow is wider than the active stroke: {} then {}", glow.width, active.width);
     assert!(active.width > widest_plain, "the active stroke is wider than a resting ring: {} then {widest_plain}", active.width);
-    assert!(stroke_colour(&lit[lit.len() - 2]).a() < 255, "the glow is translucent");
-    assert_eq!(stroke_colour(&lit[lit.len() - 1]).a(), 255, "the active stroke keeps the ring's colour");
+    assert!(stroke_colour(&lit[2]).a() < 255, "the glow is translucent");
+    assert_eq!(stroke_colour(&lit[3]).a(), 255, "the active stroke keeps the ring's colour");
     let g = geometry(&u, n);
-    for shape in &lit[lit.len() - 2..] {
+    for shape in &lit[2..] {
         match shape {
             Shape::Path(path) => assert_eq!(path.points, g.rings[0], "the highlight is on the X ring"),
             other => panic!("a ring is a closed line, got {other:?}"),
@@ -255,6 +176,7 @@ fn the_ring_under_the_pointer_is_highlighted() {
     transform(&mut s, n, [0.0; 3], [50.0, 50.0]);
     s.execute("select.set", &json!({"ids": [n]})).unwrap();
     let mut u = Ui::new(s);
+    open_panel(&mut u, 0);
     let g = geometry(&u, n);
     for (point, want) in [(g.rings[0][12], Axis::X), (g.rings[1][12], Axis::Y), (g.rings[2][12], Axis::Z)] {
         u.frame(vec![egui::Event::PointerMoved(point)]);
@@ -272,6 +194,7 @@ fn the_active_drag_ring_stays_highlighted() {
     transform(&mut s, n, [0.0; 3], [50.0, 50.0]);
     s.execute("select.set", &json!({"ids": [n]})).unwrap();
     let mut u = Ui::new(s);
+    open_panel(&mut u, 0);
     let g = geometry(&u, n);
     let start = g.rings[2][12];
     let elsewhere = g.rings[1][12];
@@ -298,6 +221,7 @@ fn a_gizmo_drag_draws_only_the_active_ring() {
     transform(&mut s, n, [0.0; 3], [50.0, 50.0]);
     s.execute("select.set", &json!({"ids": [n]})).unwrap();
     let mut u = Ui::new(s);
+    open_panel(&mut u, 0);
     let g = geometry(&u, n);
     let start = g.rings[2][12];
     u.button(start, true);
@@ -315,7 +239,7 @@ fn a_gizmo_drag_draws_only_the_active_ring() {
     u.button(start, false);
     let doc = u.app.session.doc().unwrap().clone();
     let after = gizmo_shapes(&u.app, &doc, n, None);
-    assert_eq!(after.len(), 5, "the other rings return on release");
+    assert_eq!(after.len(), 3, "the other rings return on release");
 }
 
 /// A panel 3D edit keeps the gizmo while its interaction is open; a selection drag still hides it.
@@ -326,6 +250,7 @@ fn panel_3d_edits_keep_the_gizmo_visible() {
     transform(&mut s, n, [0.0; 3], [50.0, 50.0]);
     s.execute("select.set", &json!({"ids": [n]})).unwrap();
     let mut u = Ui::new(s);
+    open_panel(&mut u, 0);
     for label in ["3D transform", "Effect"] {
         u.app.session.begin_interaction(label).unwrap();
         assert_eq!(shown_layer(&u.app, &u.ctx), Some(n), "a {label} interaction keeps the gizmo");
@@ -334,6 +259,62 @@ fn panel_3d_edits_keep_the_gizmo_visible() {
     u.app.session.begin_interaction("Move").unwrap();
     assert_eq!(shown_layer(&u.app, &u.ctx), None, "a Move gesture hides the gizmo");
     u.app.session.commit_interaction().unwrap();
+
+    crate::right::set_effect_open(&u.ctx, 0, false);
+    u.frame(vec![]);
+    assert_eq!(shown_layer(&u.app, &u.ctx), None, "a closed panel hides the gizmo");
+}
+
+/// A closed 3D panel hides the gizmo entirely: no rings, no shown layer, and the press goes to
+/// the canvas instead.
+#[test]
+fn a_closed_panel_hides_the_gizmo() {
+    let mut s = Session::new();
+    let n = rectangle(&mut s);
+    transform(&mut s, n, [0.0; 3], [50.0, 50.0]);
+    s.execute("select.set", &json!({"ids": [n]})).unwrap();
+    let mut u = Ui::new(s);
+    let doc = u.app.session.doc().unwrap().clone();
+    assert!(gizmo_shapes(&u.app, &doc, n, None).is_empty(), "a closed panel draws no rings");
+    assert_eq!(shown_layer(&u.app, &u.ctx), None, "a closed panel shows no gizmo layer");
+    let g = geometry(&u, n);
+    let start = g.rings[0][12];
+    u.button(start, true);
+    assert!(u.app.canvas.gizmo3d.is_none(), "the gizmo did not take the press");
+    assert_ne!(
+        u.app.session.ds().unwrap().interaction.as_ref().map(|it| it.label.as_str()),
+        Some("3D transform"),
+        "the press is not a 3D transform drag"
+    );
+    u.button(start, false);
+}
+
+/// Closing the panel during a live drag commits it and stops applying edits.
+#[test]
+fn closing_the_panel_ends_the_drag() {
+    let mut s = Session::new();
+    let n = rectangle(&mut s);
+    transform(&mut s, n, [0.0; 3], [50.0, 50.0]);
+    s.execute("select.set", &json!({"ids": [n]})).unwrap();
+    let mut u = Ui::new(s);
+    open_panel(&mut u, 0);
+    let before = u.app.session.undo_depth().0;
+    let g = geometry(&u, n);
+    let start = g.rings[0][12];
+    let (tangent, radius) = g.tangent(Axis::X, start);
+    u.button(start, true);
+    u.frame(vec![egui::Event::PointerMoved(start + tangent * radius * 0.1)]);
+    let turned = rotation(&u, n);
+    assert!(turned[0] > 0.0, "the drag turned the layer before the panel closed: {turned:?}");
+    assert!(u.app.canvas.gizmo3d.is_some(), "the drag is live");
+
+    crate::right::set_effect_open(&u.ctx, 0, false);
+    u.frame(vec![egui::Event::PointerMoved(start + tangent * radius * 0.2)]);
+    assert!(u.app.canvas.gizmo3d.is_none(), "closing the panel ends the drag");
+    assert!(u.app.session.ds().unwrap().interaction.is_none(), "the drag was committed");
+    assert_eq!(u.app.session.undo_depth().0, before + 1, "the drag is one undo step");
+    assert_eq!(rotation(&u, n), turned, "the move after the panel closed changed nothing");
+    u.button(start + tangent * radius * 0.2, false);
 }
 
 /// At rest the X and Y rings are edge on: a vertical and a horizontal line through the origin,
@@ -434,6 +415,7 @@ fn an_identity_pink_drag_turns_only_rotation_x() {
     transform(&mut s, n, [0.0; 3], [50.0, 50.0]);
     s.execute("select.set", &json!({"ids": [n]})).unwrap();
     let mut u = Ui::new(s);
+    open_panel(&mut u, 0);
     let g = geometry(&u, n);
     let start = g.rings[0][12];
     drag(&mut u, start, start - vec2(0.0, radius(&g, 0) / 2.0));
@@ -451,6 +433,7 @@ fn an_identity_green_drag_turns_only_rotation_y() {
     transform(&mut s, n, [0.0; 3], [50.0, 50.0]);
     s.execute("select.set", &json!({"ids": [n]})).unwrap();
     let mut u = Ui::new(s);
+    open_panel(&mut u, 0);
     let g = geometry(&u, n);
     let start = g.rings[1][12];
     drag(&mut u, start, start + vec2(radius(&g, 1) / 2.0, 0.0));
@@ -468,7 +451,11 @@ fn an_identity_blue_drag_turns_only_rotation_z() {
     transform(&mut s, n, [0.0; 3], [50.0, 50.0]);
     s.execute("select.set", &json!({"ids": [n]})).unwrap();
     let mut u = Ui::new(s);
-    drag_along_ring(&mut u, n, 2, 12.0, 2.0, 12);
+    open_panel(&mut u, 0);
+    let g = geometry(&u, n);
+    let start = g.rings[2][12];
+    let (tangent, ring_radius) = g.tangent(Axis::Z, start);
+    drag(&mut u, start, start + tangent * ring_radius * std::f32::consts::FRAC_PI_2);
 
     let r = rotation(&u, n);
     assert!((r[2] - 90.0).abs() < 1.0, "a clockwise quarter turn adds 90° to Rotation Z: {r:?}");
@@ -479,32 +466,36 @@ fn an_identity_blue_drag_turns_only_rotation_z() {
 /// other two rings turn.
 #[test]
 fn a_local_axis_drag_keeps_its_own_ring_in_place() {
-    fn rings(axis: usize) -> (Geometry, Geometry) {
+    fn rings(axis: Axis) -> (Geometry, Geometry) {
         let mut s = Session::new();
         let n = rectangle(&mut s);
         transform(&mut s, n, [60.0, 60.0, 0.0], [50.0, 50.0]);
         s.execute("select.set", &json!({"ids": [n]})).unwrap();
         let mut u = Ui::new(s);
+        open_panel(&mut u, 0);
         let before = geometry(&u, n);
-        // Eight ring points is 30°, so the sampled ring turns exactly onto itself.
-        drag_along_ring(&mut u, n, axis, 12.0, 0.8, 10);
+        let start = before.rings[axis.index()][12];
+        let (tangent, radius) = before.tangent(axis, start);
+        // Thirty degrees is eight ring points, so the sampled ring turns exactly onto itself.
+        drag(&mut u, start, start + tangent * radius * 30f32.to_radians());
         (before, geometry(&u, n))
     }
 
-    for axis in 0..3 {
+    for axis in [Axis::X, Axis::Y, Axis::Z] {
         let (before, after) = rings(axis);
-        let radius = radius(&before, axis);
-        let stayed = set_distance(&before.rings[axis], &after.rings[axis]);
-        assert!(stayed < 0.05, "ring {axis} stays put: moved {stayed} points");
-        for other in (0..3).filter(|i| *i != axis) {
+        let index = axis.index();
+        let radius = radius(&before, index);
+        let stayed = set_distance(&before.rings[index], &after.rings[index]);
+        assert!(stayed < 0.05, "ring {index} stays put: moved {stayed} points");
+        for other in (0..3).filter(|i| *i != index) {
             let moved = set_distance(&before.rings[other], &after.rings[other]);
-            assert!(moved > radius * 0.05, "ring {other} moves when ring {axis} is dragged: {moved}");
+            assert!(moved > radius * 0.05, "ring {other} moves when ring {index} is dragged: {moved}");
         }
     }
 }
 
-/// From X 60 / Y 60, following the projected pink ring turns the layer about its local X axis, so
-/// all three panel values change. The captured drag swept -199.2° about local X.
+/// From X 60 / Y 60, dragging the pink ring along its tangent by the captured angle's screen
+/// distance turns the layer about its local X axis, so all three panel values change.
 #[test]
 fn a_pink_drag_at_a_rotated_state_turns_all_three_axes() {
     let mut s = Session::new();
@@ -512,8 +503,11 @@ fn a_pink_drag_at_a_rotated_state_turns_all_three_axes() {
     transform(&mut s, n, [60.0, 60.0, 0.0], [50.0, 50.0]);
     s.execute("select.set", &json!({"ids": [n]})).unwrap();
     let mut u = Ui::new(s);
-    let per_step = -199.2 / 10.0 / (360.0 / 96.0);
-    drag_along_ring(&mut u, n, 0, 12.0, per_step, 10);
+    open_panel(&mut u, 0);
+    let g = geometry(&u, n);
+    let start = g.rings[0][12];
+    let (tangent, ring_radius) = g.tangent(Axis::X, start);
+    drag(&mut u, start, start - tangent * ring_radius * 199.2f32.to_radians());
 
     let r = rotation(&u, n);
     for (got, want) in r.iter().zip([-154.86, -54.87, -29.67]) {
@@ -521,30 +515,58 @@ fn a_pink_drag_at_a_rotated_state_turns_all_three_axes() {
     }
 }
 
-/// Pointer movement across a ring's curve turns the layer much less than movement along it.
+/// Pointer movement across the ring contributes nothing: only movement along its tangent turns
+/// the layer.
 #[test]
-fn a_perpendicular_drag_turns_much_less_than_an_along_curve_drag() {
-    fn turned(along: bool) -> [f64; 3] {
-        let mut s = Session::new();
-        let n = rectangle(&mut s);
-        transform(&mut s, n, [60.0, 60.0, 0.0], [50.0, 50.0]);
-        s.execute("select.set", &json!({"ids": [n]})).unwrap();
-        let mut u = Ui::new(s);
-        let g = geometry(&u, n);
-        let start = ring_point(&g.rings[0], 12.0);
-        let along_target = ring_point(&g.rings[0], 20.0);
-        let tangent = ring_point(&g.rings[0], 13.0) - ring_point(&g.rings[0], 11.0);
-        let normal = vec2(-tangent.y, tangent.x).normalized();
-        let target = if along { along_target } else { start + normal * (along_target - start).length() };
-        drag(&mut u, start, target);
-        rotation(&u, n)
-    }
+fn a_perpendicular_drag_changes_nothing() {
+    let mut s = Session::new();
+    let n = rectangle(&mut s);
+    transform(&mut s, n, [60.0, 60.0, 0.0], [50.0, 50.0]);
+    s.execute("select.set", &json!({"ids": [n]})).unwrap();
+    let mut u = Ui::new(s);
+    open_panel(&mut u, 0);
+    let g = geometry(&u, n);
+    let start = g.rings[0][12];
+    let (tangent, _) = g.tangent(Axis::X, start);
+    let normal = vec2(-tangent.y, tangent.x);
+    drag(&mut u, start, start + normal * 40.0);
 
-    let along = turned(true);
-    let across = turned(false);
-    let change = |r: [f64; 3]| (r[0] - 60.0).abs() + (r[1] - 60.0).abs() + r[2].abs();
-    assert!(change(along) > 5.0, "the along-curve drag turned the layer: {along:?}");
-    assert!(change(across) * 4.0 < change(along), "the perpendicular drag turns much less: {across:?} against {along:?}");
+    let r = rotation(&u, n);
+    for (got, want) in r.iter().zip([60.0, 60.0, 0.0]) {
+        assert!((got - want).abs() < 1e-3, "a perpendicular drag leaves the rotation alone: {r:?}");
+    }
+}
+
+/// Twenty small steps along the tangent turn the layer by similar angles: no nearest-segment
+/// jumps and no stalls.
+#[test]
+fn a_tangential_drag_turns_in_smooth_steps() {
+    let mut s = Session::new();
+    let n = rectangle(&mut s);
+    transform(&mut s, n, [60.0, 60.0, 0.0], [50.0, 50.0]);
+    s.execute("select.set", &json!({"ids": [n]})).unwrap();
+    let mut u = Ui::new(s);
+    open_panel(&mut u, 0);
+    let g = geometry(&u, n);
+    let start = g.rings[0][12];
+    let (tangent, ring_radius) = g.tangent(Axis::X, start);
+    let step = ring_radius * 1f32.to_radians();
+    u.button(start, true);
+    let mut last = rotation_matrix(rotation(&u, n));
+    let mut increments = Vec::with_capacity(20);
+    for k in 1..=20 {
+        u.frame(vec![egui::Event::PointerMoved(start + tangent * (step * k as f32))]);
+        let now = rotation_matrix(rotation(&u, n));
+        increments.push(relative_degrees(last, now));
+        last = now;
+    }
+    u.button(start + tangent * (step * 20.0), false);
+
+    let mean = increments.iter().sum::<f64>() / increments.len() as f64;
+    let min = increments.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = increments.iter().copied().fold(0.0, f64::max);
+    assert!(increments.iter().all(|step| *step > 0.0), "every step turns the layer forward: {increments:?}");
+    assert!(max - min < mean * 0.05, "the steps are similar-sized: {increments:?}");
 }
 
 /// The whole drag is one interaction: one undo step puts the rotation back.
@@ -555,6 +577,7 @@ fn one_gizmo_drag_is_one_undo_step() {
     transform(&mut s, n, [0.0; 3], [50.0, 50.0]);
     s.execute("select.set", &json!({"ids": [n]})).unwrap();
     let mut u = Ui::new(s);
+    open_panel(&mut u, 0);
     let before = u.app.session.undo_depth().0;
     let g = geometry(&u, n);
     let start = g.rings[0][12];
@@ -576,6 +599,7 @@ fn a_drag_keeps_the_effects_other_values() {
     s.execute("effect.set", &json!({"ids": [n], "index": 0, "effect": effect})).unwrap();
     s.execute("select.set", &json!({"ids": [n]})).unwrap();
     let mut u = Ui::new(s);
+    open_panel(&mut u, 0);
     let g = geometry(&u, n);
     let start = g.rings[0][12];
     drag(&mut u, start, start - vec2(0.0, radius(&g, 0) / 2.0));
@@ -597,6 +621,7 @@ fn a_press_away_from_the_gizmo_is_not_consumed() {
     let other = id(s.execute("shape.rectangle", &json!({"x": 400, "y": 0, "width": 120, "height": 120})).unwrap());
     s.execute("select.set", &json!({"ids": [gizmo]})).unwrap();
     let mut u = Ui::new(s);
+    open_panel(&mut u, 0);
     let at = u.app.to_screen(460.0, 60.0);
     assert!(u.app.canvas.rect.contains(at), "the other layer is on screen");
     u.button(at, true);
@@ -615,6 +640,7 @@ fn a_gizmo_drag_released_off_the_canvas_commits() {
     transform(&mut s, n, [0.0; 3], [50.0, 50.0]);
     s.execute("select.set", &json!({"ids": [n]})).unwrap();
     let mut u = Ui::new(s);
+    open_panel(&mut u, 0);
     let g = geometry(&u, n);
     let start = g.rings[1][12];
     let outside = egui::pos2(u.app.canvas.rect.max.x + 20.0, start.y);
@@ -637,6 +663,7 @@ fn a_multi_selection_does_not_drag_one_layer() {
     transform(&mut s, second, [5.0, 10.0, 15.0], [50.0, 50.0]);
     s.execute("select.set", &json!({"ids": [first, second]})).unwrap();
     let mut u = Ui::new(s);
+    open_panel(&mut u, 0);
     let g = geometry(&u, first);
     let start = g.rings[0][12];
     drag(&mut u, start, start + vec2(0.0, -20.0));
@@ -657,6 +684,7 @@ fn a_drag_edits_the_3d_effect_after_another_effect() {
     s.execute("effect.set", &json!({"ids": [n], "index": 1, "effect": effect})).unwrap();
     s.execute("select.set", &json!({"ids": [n]})).unwrap();
     let mut u = Ui::new(s);
+    open_panel(&mut u, 1);
     let g = geometry(&u, n);
     let start = g.rings[0][12];
     drag(&mut u, start, start + vec2(0.0, -20.0));

@@ -182,13 +182,16 @@ filled sphere, only the rings. Dragging a ring rotates the layer about that ring
 projected ring curve: X ring → local X, Y ring → local Y, Z ring → local Z. The dragged ring stays
 fixed while the other two turn with the layer, because the layer rotates about that ring's own axis.
 At identity that changes only the matching field; once the layer is rotated the same local rotation
-can change all three panel values. Dragging across the curve rather than along it contributes little
-or nothing. The half of each resting ring behind the layer plane is dimmed and desaturated; the
-front half keeps the full colour. The ring under the pointer, or the ring being dragged, draws
-thicker with a soft glow, and during the drag only that ring is shown. The drag is one undo step and
-consumes the press, so it does not also start a selection drag. Editing the rotation from the panel
-or its cube keeps the gizmo visible; it is hidden in Dev Mode, while editing text or vectors, while
-measuring, while the selection is hidden, and during a selection drag.
+can change all three panel values. The drag is measured along the ring's projected tangent, so
+movement across the curve contributes little or nothing; a press remembers that tangent and the
+ring's screen radius, and each frame converts `distance / radius` to degrees. The ring under the
+pointer, or the ring being dragged, draws thicker with a soft glow, and during the drag only that
+ring is shown. Rings are otherwise uniform in colour. The drag is one undo step and consumes the
+press, so it does not also start a selection drag.
+
+The gizmo appears only while the floating 3D panel is open for the selected effect. Closing the
+panel hides it and ends any drag. It is also hidden in Dev Mode, while editing text or vectors,
+while measuring, while the selection is hidden, and during a selection drag.
 
 The solid hover and selection outline follows the projected shape, including paths such as ellipses
 and vectors. The dashed transform box, the corner handles and the size badge stay on the layer's 2D
@@ -271,12 +274,11 @@ session in the running app. The automated tests are:
   drag, origin-on-face placement, identity face, taller layout and the reverse angle scrub.
 - `crates/ui-egui/src/canvas/gizmo3d_tests.rs` and `crates/ui-egui/src/canvas/outline_tests.rs`:
   the three true projected rings and their identity/rotated orientations, hover/active glow and
-  thickness, ring drags that follow the projected curve and compose a local-axis rotation while the
-  dragged ring stays fixed, the observed `[60,60,0]` pink-drag result, perpendicular movement
-  contributing nothing, one undo step,
-  depth-dimmed back halves, only the active ring during a drag, the gizmo staying visible through
-  panel edits, the projected solid outline versus the 2D transform box, and shaped outlines such as
-  ellipses.
+  thickness, smooth tangential ring drags that compose a local-axis rotation while the dragged ring
+  stays fixed, the observed `[60,60,0]` pink-drag result, perpendicular movement contributing
+  nothing, one undo step, only the active ring during a drag, the gizmo requiring the open 3D panel,
+  the gizmo staying visible through panel edits, the projected solid outline versus the 2D transform
+  box, and shaped outlines such as ellipses.
 - The doc marquee tests cover a projected diamond corner outside the 2D box and a back-face-off
   layer.
 
