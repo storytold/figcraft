@@ -199,11 +199,13 @@ pub(crate) fn apply_each(s: &mut Session, cmd: &str, p: &Value, op: BoolOp) -> R
     Ok(json!({"ids": groups, "operation": op}))
 }
 
-/// The layers `id` stands for when it is cut, bottom first: a plain group's own layers (it has no
-/// look of its own to give a boolean group), anything else itself.
+/// The layers `id` stands for when it is cut, bottom first: a plain group's own visible layers (it
+/// has no look of its own to give a boolean group; a hidden one stays hidden), anything else itself.
 fn layers_to_cut(doc: &Document, id: NodeId, out: &mut Vec<NodeId>) {
     match doc.node(id) {
-        Some(n) if matches!(n.kind, NodeKind::Group) => n.children.iter().for_each(|c| layers_to_cut(doc, *c, out)),
+        Some(n) if matches!(n.kind, NodeKind::Group) => {
+            n.children.iter().filter(|c| doc.node(**c).is_some_and(|c| c.visible)).for_each(|c| layers_to_cut(doc, *c, out))
+        }
         Some(_) => out.push(id),
         None => {}
     }

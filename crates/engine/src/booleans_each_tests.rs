@@ -167,3 +167,16 @@ fn a_cut_mask_still_masks_and_a_cut_layer_keeps_its_place_in_the_layout() {
     let n = s.doc().unwrap().node(g).unwrap();
     assert_eq!((&n.child_layout, n.constraints), (&before.child_layout, before.constraints), "the group sizes and pins like its layer");
 }
+
+#[test]
+fn a_hidden_layer_in_a_cut_group_stays_as_it_was() {
+    let mut s = Session::new();
+    let (red, blue, bar) = scene(&mut s);
+    let group = id_of(&ex(&mut s, "object.group", json!({"ids": [red, blue]}))["id"]).unwrap();
+    ex(&mut s, "node.set", json!({"id": red, "props": {"visible": false}}));
+    let groups = ids(&ex(&mut s, "bool.subtractEach", json!({"ids": [group, bar]})));
+    let doc = s.doc().unwrap();
+    assert_eq!(groups.len(), 1, "only the visible layer is cut");
+    assert_eq!(doc.node(group).unwrap().children, vec![red, groups[0]]);
+    assert_eq!(doc.node(red).unwrap().parent, Some(group), "the hidden layer is left where it was");
+}
