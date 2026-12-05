@@ -346,7 +346,7 @@ fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>) -> (Option<St
             _ => false,
         };
 
-    let value_changed = editing.is_some() && owner_val.is_some() && owner_val != Some(current_val);
+    let value_changed = editing.is_some() && owner_val.is_some_and(|was| !same_value(was, current_val));
 
     if selection_changed || value_changed {
         ui.data_mut(|d| {
@@ -362,6 +362,15 @@ fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>) -> (Option<St
         editing = None;
     }
     (editing, cur_snap)
+}
+
+/// Whether a field still shows the value it had: a layer keeps many values in single precision, so
+/// one the field set reads back off in its last digits (#3048).
+fn same_value(was: Option<f64>, now: Option<f64>) -> bool {
+    match (was, now) {
+        (Some(a), Some(b)) => (a - b).abs() <= 1e-5 * a.abs().max(b.abs()).max(1.0),
+        _ => was == now,
+    }
 }
 
 /// Drop a text field draft when the active selection, document, or string value has changed since the edit began.
