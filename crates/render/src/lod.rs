@@ -213,7 +213,8 @@ pub fn splat_fills(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine) -> bool {
 pub fn splat_subtree(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, clip: Option<Rect>, alpha: f32, depth: usize) {
     let toned = crate::draw::toned(ctx, n);
     let n = toned.as_deref().unwrap_or(n);
-    if depth > 256 || ctx.skip.contains(&n.id) || !n.visible || n.is_mask {
+    // A layer above a mask never gets here (its parent isn't splattable); a shown mask drawn as a layer does.
+    if depth > 256 || ctx.skip.contains(&n.id) || !n.visible || (n.is_mask && !n.show_mask) {
         return;
     }
     // Sides shared with a sibling on whole pixels, as drawn exactly (#544); not under a

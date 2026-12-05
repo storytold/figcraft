@@ -44,3 +44,15 @@ fn a_shown_mask_draws_under_what_it_masks() {
     // The group's drawn area takes in the whole mask now.
     assert!(d.world_render_bounds(g).unwrap().x0 < hidden_bounds.x0);
 }
+
+#[test]
+fn a_shown_mask_still_draws_when_zoomed_far_out() {
+    let (mut d, p, _, m) = scene();
+    // The mask covers under a device pixel: the canvas preview splats it.
+    let view = View { origin: (0.0, 0.0), scale: 0.01, width: 4, height: 4 };
+    let lod = Options { lod: true, ..Default::default() };
+    let hidden = render_view(&d, p, &view, &lod).unwrap();
+    d.get_mut(m).unwrap().show_mask = true;
+    let shown = render_view(&d, p, &view, &lod).unwrap();
+    assert!(px(&shown, 0, 0)[0] > px(&hidden, 0, 0)[0], "{:?} vs {:?}", px(&shown, 0, 0), px(&hidden, 0, 0));
+}
