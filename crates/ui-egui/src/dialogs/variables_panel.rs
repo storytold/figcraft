@@ -87,6 +87,8 @@ pub struct Editor {
     sort_before: Option<Sort>,
     /// The values a sort by a mode orders rows by, read once per document change.
     sort_keys: Option<SortKeys>,
+    /// The variables a drag in the table carries (ids, in table order); empty = no drag.
+    drag: Vec<String>,
     /// The variables the compact "Edit variables" editor is open on (empty = closed).
     bulk_edit: Vec<String>,
     /// That editor's tab: 0 Details, 1 Scope.
@@ -977,6 +979,14 @@ fn table(app: &mut FigApp, ui: &mut Ui, view: &View, st: &mut Editor) {
     st.order = list.iter().map(|v| v.id.clone()).collect();
     let order = st.order.clone();
     st.selected.retain(|id| order.contains(id));
+    // Escape cancels a drag (and goes no further); so does searching or sorting, and a drag whose
+    // release the table never saw.
+    if !st.drag.is_empty()
+        && (!can_drag(view, st)
+            || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) || !(i.pointer.primary_down() || i.pointer.any_released())))
+    {
+        st.drag.clear();
+    }
     // Escape clears the selection (unless a field has the keyboard).
     if !st.selected.is_empty()
         && st.rename.is_none()
@@ -1005,6 +1015,7 @@ fn table(app: &mut FigApp, ui: &mut Ui, view: &View, st: &mut Editor) {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         header_row(app, ui, view, coll, st, width);
         let mut group: Option<&str> = None;
+        let mut rows: Vec<(&Variable, Rect)> = Vec::with_capacity(list.len());
         for v in &list {
             let g = group_of(&v.name);
             if group != Some(g) {
@@ -1014,7 +1025,7 @@ fn table(app: &mut FigApp, ui: &mut Ui, view: &View, st: &mut Editor) {
                     ui.painter().text(pos2(r.min.x + 16.0, r.center().y + 2.0), Align2::LEFT_CENTER, g, semibold(11.0), t.text_secondary);
                 }
             }
-            var_row(app, ui, view, coll, v, st, width);
+            rows.push((v, var_row(app, ui, view, coll, v, st, width)));
         }
         if list.is_empty() && !q.is_empty() {
             let (r, _) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::hover());
@@ -1028,7 +1039,87 @@ fn table(app: &mut FigApp, ui: &mut Ui, view: &View, st: &mut Editor) {
                 st.selected.clear();
             }
         }
+        if !st.drag.is_empty() {
+            drag_rows(app, ui, view, coll, &rows, st);
+        }
     });
+}
+
+/// Whether the table's rows can be dragged: this file's variables in their stored order (not
+/// searched or sorted, when the rows shown aren't that order).
+fn can_drag(view: &View, st: &Editor) -> bool {
+    view.editable() && st.query.trim().is_empty() && st.sort.is_none()
+}
+
+/// While rows are dragged: a line where they'd land and what the pointer carries; a release there
+/// moves them, as one undo step. Over a row's upper half they go before it, over its lower half
+/// after it, either way into its group.
+fn drag_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, rows: &[(&Variable, Rect)], st: &mut Editor) {
+    let (pos, released) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.any_released()));
+    let clip = ui.clip_rect();
+    let over = pos.filter(|p| clip.contains(*p)).and_then(|p| {
+        let (v, r) = rows.iter().find(|(_, r)| r.x_range().contains(p.x) && (r.min.y..r.max.y).contains(&p.y))?;
+        Some((*v, *r, p.y >= r.center().y))
+    });
+    let plan = over.and_then(|(v, _, after)| drop_plan(view.vars, coll, &st.drag, v, after));
+    if let (Some((_, r, after)), Some(_)) = (over, &plan) {
+        let y = if after { r.max.y } else { r.min.y };
+        // The first and last rows' lines stay inside the table's view.
+        let y = y.clamp(clip.min.y + 1.0, (clip.max.y - 1.0).max(clip.min.y + 1.0));
+        widgets::insertion_line(ui.painter(), r.min.x.max(clip.min.x), r.max.x.min(clip.max.x), y);
+    }
+    if let Some(p) = pos {
+        let label = match st.drag.as_slice() {
+            [id] => view.vars.get_by_id(id).map(|v| v.name.rsplit('/').next().unwrap_or(&v.name).to_string()).unwrap_or_default(),
+            ids => trn("{n} variables", ids.len(), &[]),
+        };
+        let galley = ui.painter().layout_no_wrap(label, regular(11.0), Tokens::get(ui.ctx()).text);
+        widgets::drag_ghost(ui.ctx(), p, galley);
+    }
+    if released {
+        st.drag.clear();
+        if let Some(steps) = plan {
+            app.run("command.batch", json!({"label": "Move variables", "commands": steps}));
+        }
+    }
+}
+
+/// The commands that put the variables `ids` of `coll` before row `at` (or `after` it), in its
+/// group: a rename for each one that comes from another group, keeping the last part of its name
+/// (a name taken there gets the next free number), then the move, which keeps their stored order.
+/// None when nothing would change, or when an inherited variable (named in the collection it
+/// extends) would change group.
+fn drop_plan(vars: &Variables, coll: &Collection, ids: &[String], at: &Variable, after: bool) -> Option<Vec<Value>> {
+    let stored: Vec<&Variable> = vars.variables.iter().filter(|v| v.collection == coll.id).collect();
+    let moved = |v: &Variable| ids.contains(&v.id);
+    let carried: Vec<&str> = stored.iter().filter(|v| moved(v)).map(|v| v.id.as_str()).collect();
+    if carried.is_empty() {
+        return None;
+    }
+    // Before the first variable that stays, from the row's place (or the one after it) on.
+    let from = stored.iter().position(|v| v.id == at.id)? + usize::from(after);
+    let before = stored.get(from..).unwrap_or_default().iter().find(|v| !moved(v)).map(|v| v.id.as_str());
+    let g = group_of(&at.name);
+    let mut taken: Vec<String> = stored.iter().filter(|v| !moved(v) || group_of(&v.name) == g).map(|v| v.name.clone()).collect();
+    let mut steps = Vec::new();
+    for v in stored.iter().filter(|v| moved(v) && group_of(&v.name) != g) {
+        if v.extends.is_some() {
+            return None;
+        }
+        let leaf = v.name.rsplit('/').next().unwrap_or(&v.name);
+        let base = if g.is_empty() { leaf.to_string() } else { format!("{g}/{leaf}") };
+        let name = unique(&base, |n| taken.iter().any(|t| t == n));
+        steps.push(json!({"command": "variable.update", "params": {"variable": v.id, "name": name}}));
+        taken.push(name);
+    }
+    let now: Vec<&str> = stored.iter().map(|v| v.id.as_str()).collect();
+    let mut then: Vec<&str> = stored.iter().filter(|v| !moved(v)).map(|v| v.id.as_str()).collect();
+    let k = before.and_then(|b| then.iter().position(|x| *x == b)).unwrap_or(then.len());
+    then.splice(k..k, carried.iter().copied());
+    if then != now {
+        steps.push(json!({"command": "variable.move", "params": {"variables": carried, "before": before}}));
+    }
+    (!steps.is_empty()).then_some(steps)
 }
 
 /// Draw a collection's mode header row with rename, duplicate, reorder and delete actions
@@ -1115,10 +1206,13 @@ fn header_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
     ui.painter().line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0, t.border));
 }
 
-fn var_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, v: &Variable, st: &mut Editor, width: f32) {
+/// One variable's row; its area, which a drag of the rows drops on.
+fn var_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, v: &Variable, st: &mut Editor, width: f32) -> Rect {
     let t = Tokens::get(ui.ctx());
     let editable = view.editable();
-    let (r, resp) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::click());
+    // A row drags from anywhere the value cells leave free.
+    let sense = if can_drag(view, st) { Sense::click_and_drag() } else { Sense::click() };
+    let (r, resp) = ui.allocate_exact_size(vec2(width, ROW_H), sense);
     let selected = editable && st.selected.contains(&v.id);
     if selected {
         ui.painter().rect_filled(r, CornerRadius::ZERO, t.selected_row);
@@ -1149,6 +1243,17 @@ fn var_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, v: &Va
         value_cell(app, ui, view, v, coll, &m.id, cell);
     }
     if editable {
+        // A drag carries the selection when the row is part of a selection of several, else the
+        // row alone, which it selects.
+        if resp.drag_started() {
+            st.drag = if st.selected.len() > 1 && st.selected.contains(&v.id) {
+                st.order.iter().filter(|id| st.selected.contains(id)).cloned().collect()
+            } else {
+                st.selected = vec![v.id.clone()];
+                st.anchor = Some(v.id.clone());
+                vec![v.id.clone()]
+            };
+        }
         if resp.clicked() {
             let m = ui.input(|i| i.modifiers);
             select_clicked(st, &v.id, m);
@@ -1193,6 +1298,7 @@ fn var_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, v: &Va
         });
     }
     ui.painter().line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0, t.border));
+    r
 }
 
 /// The type marker before a variable's name: its colour (default mode), or a type glyph.

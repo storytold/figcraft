@@ -1,0 +1,129 @@
+//! Dragging variables in the Local variables window's table: a row dropped on the upper half of
+//! another goes before it, on the lower half after it, in that row's group (taking a free name
+//! there); several selected rows go together; one drop is one undo step, and Escape cancels.
+
+use egui::{Event, Key, Modifiers, Pos2, vec2};
+use figcraft_engine::Session;
+use serde_json::json;
+
+use crate::layers_drag_tests::Ui;
+use crate::live_tests::{flat, texts};
+
+/// The window open on collection "Theme": `color/red`, `color/green`, `color/blue`,
+/// `space/small`, `space/large` and the names in `more`.
+fn window(more: &[&str]) -> Ui {
+    let mut s = Session::new();
+    s.execute("variable.createCollection", &json!({"name": "Theme"})).unwrap();
+    for n in ["color/red", "color/green", "color/blue", "space/small", "space/large"].iter().chain(more) {
+        s.execute("variable.create", &json!({"collection": "Theme", "name": n, "type": "number", "value": 1})).unwrap();
+    }
+    let mut u = Ui::new(s);
+    u.app.ui.variables = Some(Default::default());
+    for _ in 0..10 {
+        u.frame(vec![]);
+    }
+    u
+}
+
+/// The middle of the `nth` row (top to bottom) showing `name`.
+fn nth_row(u: &mut Ui, name: &str, nth: usize) -> Pos2 {
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    let mut at: Vec<Pos2> = texts(&shapes).into_iter().filter(|(t, ..)| t == name).map(|(_, p, size)| p + size / 2.0).collect();
+    at.sort_by(|a, b| a.y.total_cmp(&b.y));
+    *at.get(nth).unwrap_or_else(|| panic!("no row {nth} named {name:?}"))
+}
+
+fn row(u: &mut Ui, name: &str) -> Pos2 {
+    nth_row(u, name, 0)
+}
+
+/// A quarter of a row above or below a row's middle: its upper or lower half.
+const UPPER: egui::Vec2 = vec2(0.0, -9.0);
+const LOWER: egui::Vec2 = vec2(0.0, 9.0);
+
+fn drop(u: &mut Ui, from: Pos2, to: Pos2) {
+    u.drag_to(from, to);
+    u.button(to, false);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+}
+
+/// The collection's variables, in their stored order.
+fn names(u: &Ui) -> Vec<String> {
+    u.app.session.doc().unwrap().variables.variables.iter().map(|v| v.name.clone()).collect()
+}
+
+fn click(u: &mut Ui, p: Pos2, m: Modifiers) {
+    u.frame_with(vec![Event::PointerMoved(p)], m);
+    for pressed in [true, false] {
+        u.frame_with(vec![Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: m }], m);
+    }
+    for _ in 0..5 {
+        u.frame(vec![]);
+    }
+}
+
+#[test]
+fn a_variable_dropped_on_a_rows_lower_half_goes_after_it_in_one_undo_step() {
+    let mut u = window(&[]);
+    let before = names(&u);
+    let (red, blue) = (row(&mut u, "red"), row(&mut u, "blue"));
+    drop(&mut u, red, blue + LOWER);
+    assert_eq!(names(&u), ["color/green", "color/blue", "color/red", "space/small", "space/large"]);
+
+    let green = row(&mut u, "green");
+    let red = row(&mut u, "red");
+    drop(&mut u, red, green + UPPER);
+    assert_eq!(names(&u)[..3], ["color/red", "color/green", "color/blue"], "the upper half drops before the row");
+
+    u.app.run("edit.undo", json!({}));
+    u.app.run("edit.undo", json!({}));
+    assert_eq!(names(&u), before, "each drop is one undo step");
+}
+
+#[test]
+fn a_variable_dropped_among_another_groups_rows_joins_that_group_under_a_free_name() {
+    let mut u = window(&["space/blue"]);
+    let (red, small) = (row(&mut u, "red"), row(&mut u, "small"));
+    drop(&mut u, red, small + UPPER);
+    let n = names(&u);
+    assert!(n.contains(&"space/red".to_string()) && !n.contains(&"color/red".to_string()), "red moves into space: {n:?}");
+    let at = |n: &[String], x: &str| n.iter().position(|v| v == x).unwrap();
+    assert_eq!(at(&n, "space/red") + 1, at(&n, "space/small"), "just before the row it was dropped on: {n:?}");
+
+    // `space/blue` is taken: the colour's blue takes the next free name there.
+    let blue = nth_row(&mut u, "blue", 0);
+    let large = row(&mut u, "large");
+    drop(&mut u, blue, large + LOWER);
+    let n = names(&u);
+    assert!(n.contains(&"space/blue 2".to_string()) && n.contains(&"space/blue".to_string()), "{n:?}");
+    assert!(!n.iter().any(|x| x == "color/blue"), "{n:?}");
+}
+
+#[test]
+fn several_selected_variables_are_dragged_together_and_end_up_side_by_side() {
+    let mut u = window(&[]);
+    let red = row(&mut u, "red");
+    click(&mut u, red, Modifiers::NONE);
+    let blue = row(&mut u, "blue");
+    click(&mut u, blue, Modifiers { command: true, ctrl: true, ..Modifiers::NONE });
+    let (blue, small) = (row(&mut u, "blue"), row(&mut u, "small"));
+    drop(&mut u, blue, small + LOWER);
+    let n = names(&u);
+    assert_eq!(n, ["color/green", "space/small", "space/red", "space/blue", "space/large"]);
+}
+
+#[test]
+fn escape_cancels_a_variable_drag() {
+    let mut u = window(&[]);
+    let before = names(&u);
+    let (red, blue) = (row(&mut u, "red"), row(&mut u, "blue"));
+    u.drag_to(red, blue + LOWER);
+    u.frame(vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+    u.button(blue + LOWER, false);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert_eq!(names(&u), before);
+}
