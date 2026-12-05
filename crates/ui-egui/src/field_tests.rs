@@ -442,6 +442,32 @@ fn the_arrow_keys_step_by_the_nudge_amounts_and_fractional_fields_by_their_own()
 }
 
 #[test]
+fn arrow_steps_on_a_fill_opacity_keep_the_field_editing() {
+    // A paint keeps its opacity in single precision, so the stepped value read back differs in
+    // the last digits; that is not an outside change that ends the edit (#3048).
+    let (mut u, a, _) = setup();
+    u.frame(vec![]);
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    // The fill's opacity is below the layer's.
+    let b = nodes
+        .iter()
+        .map(|(_, n)| n)
+        .filter(|n| n.role() == Role::SpinButton && n.label() == Some("Opacity"))
+        .filter_map(|n| n.bounds())
+        .max_by(|a, b| a.y0.total_cmp(&b.y0))
+        .expect("the fill's opacity field");
+    click(&mut u, pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32));
+    let shift = Modifiers { shift: true, ..Modifiers::NONE };
+    let fill = |u: &Ui| u.app.session.doc().unwrap().node(a).unwrap().fills[0].opacity;
+    for want in [0.9, 0.8, 0.7] {
+        key(&mut u, Key::ArrowDown, shift);
+        assert!((fill(&u) - want).abs() < 1e-6, "fill opacity {} (wanted {want})", fill(&u));
+        assert!(u.ctx.text_edit_focused(), "the opacity field keeps the keyboard after a step to {want}");
+    }
+    assert!(geom(&u, a).1 == 20.0, "the layer did not move");
+}
+
+#[test]
 fn the_rotation_field_shows_and_sets_the_rotation_on_the_page() {
     let mut s = Session::new();
     let f = id(s.execute("frame.create", &json!({"x": 0, "y": 100, "width": 400, "height": 400})).unwrap());
