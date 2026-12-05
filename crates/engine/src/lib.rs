@@ -278,6 +278,8 @@ mod board_table_size_tests;
 #[cfg(test)]
 mod board_tables_tests;
 #[cfg(test)]
+mod board_tape_tests;
+#[cfg(test)]
 mod board_tests;
 #[cfg(test)]
 mod board_tools_tests;

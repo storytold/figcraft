@@ -74,6 +74,18 @@ pub enum BoardItem {
     /// A card for a web page: a frame holding the page's picture (when it has one), title and
     /// site, laid out top to bottom.
     Link { url: String },
+    /// A strip of washi tape: a see-through frame holding its zigzag-ended outline and its print
+    /// (vectors), turned to run from where it was started to where it was ended.
+    Tape {
+        #[serde(default)]
+        pattern: crate::TapePattern,
+        /// Its outline and print vectors (a plain strip has no print): what recolouring paints,
+        /// whatever they are named and whatever else is put inside.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outline: Option<NodeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        print: Option<NodeId>,
+    },
 }
 
 impl BoardItem {
@@ -90,6 +102,7 @@ impl BoardItem {
                 | BoardItem::MindNode
                 | BoardItem::CodeBlock { .. }
                 | BoardItem::Link { .. }
+                | BoardItem::Tape { .. }
         )
     }
 
@@ -127,6 +140,13 @@ impl BoardItem {
                     *connector = *m;
                 }
             }
+            BoardItem::Tape { outline, print, .. } => {
+                for part in [outline, print].into_iter().flatten() {
+                    if let Some(m) = map.get(part) {
+                        *part = *m;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -143,6 +163,7 @@ impl BoardItem {
             BoardItem::MindNode => "mindNode",
             BoardItem::CodeBlock { .. } => "codeBlock",
             BoardItem::Link { .. } => "link",
+            BoardItem::Tape { .. } => "tape",
         }
     }
 }

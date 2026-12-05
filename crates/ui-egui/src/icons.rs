@@ -236,6 +236,8 @@ icons! {
     CurvedConnector,
     Shapes,
     Stamp,
+    /// Washi tape: a slanted strip with zigzag (torn) ends and stripes across it.
+    Tape,
     /// A mind map: a first node with two branches curving out to two lines of text.
     MindMap,
     /// Running a board session: a stopwatch (the timer), two bars (pause) and a ballot going

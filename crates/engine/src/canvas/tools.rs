@@ -72,10 +72,11 @@ pub enum ToolId {
     MindMap,
     CodeBlock,
     InkLasso,
+    Tape,
 }
 
 impl ToolId {
-    pub const ALL: [ToolId; 30] = [
+    pub const ALL: [ToolId; 31] = [
         ToolId::Move,
         ToolId::Scale,
         ToolId::Hand,
@@ -106,6 +107,7 @@ impl ToolId {
         ToolId::MindMap,
         ToolId::CodeBlock,
         ToolId::InkLasso,
+        ToolId::Tape,
     ];
     pub fn id(self) -> &'static str {
         match self {
@@ -139,6 +141,7 @@ impl ToolId {
             ToolId::MindMap => "mindMap",
             ToolId::CodeBlock => "codeBlock",
             ToolId::InkLasso => "inkLasso",
+            ToolId::Tape => "tape",
         }
     }
     /// Whether Developer Mode keeps this tool: it only inspects, so the tools that edit leave it.
@@ -181,6 +184,7 @@ impl ToolId {
             ToolId::MindMap => "Mind map",
             ToolId::CodeBlock => "Code block",
             ToolId::InkLasso => "Lasso select",
+            ToolId::Tape => "Washi tape",
         }
     }
 
@@ -198,6 +202,7 @@ impl ToolId {
                 | ToolId::Stamp
                 | ToolId::MindMap
                 | ToolId::CodeBlock
+                | ToolId::Tape
         )
     }
     /// The tool's key (from [`crate::keymap`], the user's own if they chose one; empty when it has
@@ -544,6 +549,10 @@ pub(crate) enum Gesture {
     },
     /// Dragging the rotation origin handle (see [`crate::rotation_origin`]).
     Origin,
+    /// The tape tool: laying a strip from `start`.
+    Tape {
+        start: Point,
+    },
     /// The connector tool: dragging from `from` (pressed at `start`).
     Connect {
         from: figcraft_doc::End,
