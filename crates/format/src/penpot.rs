@@ -3254,11 +3254,13 @@ fn settle_text_fills(node: &mut figcraft_doc::Node, typ: &str) {
     if let NodeKind::Text(text) = &mut node.kind
         && let Some(paints) = uniform_text_fills(text)
     {
+        let text: &mut TextData = text;
         node.fills = paints;
         text.style.fills = None;
         for run in &mut text.runs {
             run.style.fills = None;
         }
+        text.runs.retain(|r| r.style != text.style);
     }
     if typ == "text" && node.fills.is_empty() {
         node.fills.push(Paint::solid(Color::BLACK));
@@ -3706,7 +3708,7 @@ fn style_key(style: &TextStyle) -> String {
 /// bytes would truncate multibyte characters when the user edits the resulting FigCraft text.
 fn text_node(v: &Value) -> TextData {
     let mut fragments: Vec<(String, Value)> = Vec::new();
-    fn own_style(v: &Value, inherited: &serde_json::Map<String, Value>, in_paragraph: bool) -> serde_json::Map<String, Value> {
+    fn own_style(v: &Value, inherited: &serde_json::Map<String, Value>, paragraph_sets_align: bool) -> serde_json::Map<String, Value> {
         // Text formatting can be declared on root, paragraph, span, or leaf.
         // Inherit explicit properties down the tree rather than losing them if
         // the actual text run only contains the `text` field.
@@ -3729,11 +3731,9 @@ fn text_node(v: &Value) -> TextData {
             }
         }
         // Penpot stores paragraph horizontal alignment on `paragraph` while child spans/leaves
-        // often carry a stale `"textAlign": "left"`. Never let a child inside a paragraph
-        // override the paragraph's own `textAlign`.
-        if (!in_paragraph || !inherited.contains_key("textAlign"))
-            && let Some(value) = v.get("textAlign")
-        {
+        // often carry a stale `"textAlign": "left"`. Block child `textAlign` only when the
+        // enclosing paragraph explicitly set its own `textAlign` (not merely inherited from root).
+        if !paragraph_sets_align && let Some(value) = v.get("textAlign") {
             style.insert("textAlign".into(), value.clone());
         }
         if v.get("fills").is_none() && (v.get("fillColor").is_some() || v.get("fillColorGradient").is_some()) {
@@ -3743,13 +3743,13 @@ fn text_node(v: &Value) -> TextData {
         }
         style
     }
-    fn walk(v: &Value, result: &mut Vec<(String, Value)>, depth: usize, inherited: &serde_json::Map<String, Value>, in_paragraph: bool) {
+    fn walk(v: &Value, result: &mut Vec<(String, Value)>, depth: usize, inherited: &serde_json::Map<String, Value>, paragraph_sets_align: bool) {
         if depth >= 64 || result.len() >= 10_000 {
             return;
         }
         let is_para = string(v, "type") == Some("paragraph");
-        let style = own_style(v, inherited, in_paragraph);
-        let child_in_paragraph = in_paragraph || is_para;
+        let style = own_style(v, inherited, paragraph_sets_align);
+        let child_paragraph_sets_align = paragraph_sets_align || (is_para && v.get("textAlign").is_some());
         if let Some(t) = string(v, "text") {
             result.push((t.chars().take(100_000).collect(), Value::Object(style.clone())));
         }
@@ -3759,12 +3759,12 @@ fn text_node(v: &Value) -> TextData {
                 if let Some(ended) = previous.take() {
                     result.push(("\n".into(), Value::Object(ended)));
                 }
-                walk(child, result, depth + 1, &style, child_in_paragraph);
-                previous = Some(own_style(child, &style, in_paragraph));
+                walk(child, result, depth + 1, &style, child_paragraph_sets_align);
+                previous = Some(own_style(child, &style, paragraph_sets_align));
             }
         } else {
             for child in list(v, "children") {
-                walk(child, result, depth + 1, &style, child_in_paragraph);
+                walk(child, result, depth + 1, &style, child_paragraph_sets_align);
             }
         }
     }
@@ -3830,12 +3830,17 @@ fn text_node(v: &Value) -> TextData {
         resolved.push((piece, size, st));
         current += size;
     }
-    result.style = counts
+    let base_fills = initial_style.fills.clone();
+    let mut base_style = counts
         .into_values()
         .max_by_key(|&(first, total)| (total, first))
         .and_then(|(first, _)| resolved.get(first))
         .map(|(_, _, st)| st.clone())
         .unwrap_or(initial_style);
+    // Keep original ancestor fills on the base style so fragments without explicit fills do not
+    // inherit a promoted fragment's color; uniform leaf fills still consolidate in `settle_text_fills`.
+    base_style.fills = base_fills;
+    result.style = base_style;
     let mut pos = 0usize;
     for (piece, size, st) in resolved {
         if st != result.style {
@@ -4812,6 +4817,89 @@ mod tests {
         assert_eq!((rt1.style.font_family.as_str(), rt1.style.font_size), ("Spectral", 13.0));
         let NodeKind::Text(rt2) = &reimported.nodes().find(|n| n.name == "EventFeed").unwrap().kind else { panic!("expected text") };
         assert_eq!((rt2.align_h, rt2.align_v), (TextAlignH::Right, TextAlignV::Bottom));
+    }
+
+    #[test]
+    fn root_text_align_does_not_suppress_leaf_alignment() {
+        let id = "cd000000-0000-0000-0000-000000000005";
+        let shape = serde_json::json!({
+            "id": id, "type": "text", "name": "RootAlignLeafOverride", "x": 0, "y": 0, "width": 120, "height": 24,
+            "content": {
+                "type": "root",
+                "textAlign": "left",
+                "children": [{
+                    "type": "paragraph-set",
+                    "children": [{
+                        "type": "paragraph",
+                        "children": [{"text": "Centered", "textAlign": "center", "fontFamily": "Spectral", "fontSize": "14"}]
+                    }]
+                }]
+            }
+        });
+        let (doc, warnings) = import(&archive_with_shapes(&[(id, shape)])).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let NodeKind::Text(t) = &doc.nodes().find(|n| n.name == "RootAlignLeafOverride").unwrap().kind else { panic!("expected text") };
+        assert_eq!(t.align_h, TextAlignH::Center);
+    }
+
+    #[test]
+    fn dominant_style_promotion_preserves_unset_fragment_fills() {
+        let id_mixed = "cd000000-0000-0000-0000-000000000006";
+        let id_uniform = "cd000000-0000-0000-0000-000000000007";
+        let mixed = serde_json::json!({
+            "id": id_mixed, "type": "text", "name": "MixedFillText", "x": 0, "y": 0, "width": 120, "height": 24,
+            "content": {
+                "type": "root",
+                "children": [{
+                    "type": "paragraph-set",
+                    "children": [{
+                        "type": "paragraph",
+                        "fontFamily": "Spectral",
+                        "fontSize": "16",
+                        "children": [
+                            {"text": "Red", "fills": [{"fillColor": "#FF0000", "fillOpacity": 1.0}]},
+                            {"text": "X"}
+                        ]
+                    }]
+                }]
+            }
+        });
+        let uniform = serde_json::json!({
+            "id": id_uniform, "type": "text", "name": "UniformFillText", "x": 0, "y": 40, "width": 120, "height": 24,
+            "content": {
+                "type": "root",
+                "children": [{
+                    "type": "paragraph-set",
+                    "children": [{
+                        "type": "paragraph",
+                        "fontFamily": "Spectral",
+                        "fontSize": "16",
+                        "children": [
+                            {"text": "AllRed", "fills": [{"fillColor": "#FF0000", "fillOpacity": 1.0}]}
+                        ]
+                    }]
+                }]
+            }
+        });
+        let (doc, warnings) = import(&archive_with_shapes(&[(id_mixed, mixed), (id_uniform, uniform)])).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let mixed_node = doc.nodes().find(|n| n.name == "MixedFillText").unwrap();
+        assert_eq!(mixed_node.fills, vec![Paint::solid(Color::BLACK)]);
+        let NodeKind::Text(tm) = &mixed_node.kind else { panic!("expected text") };
+        assert_eq!(tm.style.font_family, "Spectral");
+        assert_eq!(tm.style.font_size, 16.0);
+        assert!(tm.style.fills.is_none());
+        assert_eq!(tm.runs.len(), 1);
+        assert_eq!((tm.runs[0].start, tm.runs[0].end), (0, 3));
+        assert_eq!(tm.runs[0].style.fills, Some(vec![Paint::solid(Color::from_hex("#FF0000").unwrap())]));
+
+        let uniform_node = doc.nodes().find(|n| n.name == "UniformFillText").unwrap();
+        assert_eq!(uniform_node.fills, vec![Paint::solid(Color::from_hex("#FF0000").unwrap())]);
+        let NodeKind::Text(tu) = &uniform_node.kind else { panic!("expected text") };
+        assert_eq!(tu.style.font_family, "Spectral");
+        assert!(tu.style.fills.is_none());
+        assert!(tu.runs.is_empty(), "uniform leaf fills consolidate onto node without leaving redundant runs");
     }
 
     #[test]
@@ -6003,11 +6091,11 @@ mod tests {
             assert_eq!(t.characters, "á😀B");
             assert_eq!(t.style.font_family, "Inter");
             assert_eq!(t.style.font_size, 20.0);
-            assert_eq!(t.style_at(0).font_size, 20.0);
-            assert_eq!(t.style_at(2).font_size, 30.0);
-            assert_eq!(t.runs.len(), 1);
-            assert_eq!((t.runs[0].start, t.runs[0].end), (2, 3));
-            assert_eq!(t.runs[0].style.font_size, 30.0);
+            assert_eq!(t.runs.len(), 2);
+            assert_eq!((t.runs[0].start, t.runs[0].end), (0, 2));
+            assert_eq!(t.runs[0].style.font_size, 20.0);
+            assert_eq!((t.runs[1].start, t.runs[1].end), (2, 3));
+            assert_eq!(t.runs[1].style.font_size, 30.0);
         } else {
             panic!("expected text");
         }
