@@ -456,10 +456,10 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                             None => {
                                 let turned = !figcraft_geom::is_axis_aligned(doc.world_transform(t));
                                 let c = if seen.is_zero_area() || turned { tb.center() } else { seen.center() };
-                                // Centred, then moved inside the frame when it fits there.
+                                // Centred, then moved inside the frame when it fits there, else centred on the frame.
                                 let place = |c: f64, len: f64, lo: f64, hi: f64| {
                                     let at = c - len / 2.0;
-                                    if len <= hi - lo { at.clamp(lo, hi - len) } else { at }
+                                    if len <= hi - lo { at.clamp(lo, hi - len) } else { (lo + hi - len) / 2.0 }
                                 };
                                 Some((place(c.x, b.width(), tb.x0, tb.x1), place(c.y, b.height(), tb.y0, tb.y1)))
                             }

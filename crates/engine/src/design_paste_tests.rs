@@ -283,3 +283,17 @@ fn paste_touching_the_views_edge_moves_into_view() {
     let b = s.doc().unwrap().world_bounds(c).unwrap();
     assert!(b.y0 >= s.ds().unwrap().view.origin().1, "{b:?}");
 }
+
+// A copy taller than the frame centres on the frame, not on the part in view (#3035).
+#[test]
+fn paste_taller_than_a_frame_partly_in_view_centres_on_it() {
+    let mut s = Session::new();
+    let r = id(&s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 50, "height": 3000})).unwrap());
+    s.execute("edit.copy", &json!({"ids": [r]})).unwrap();
+    let f = id(&s.execute("frame.create", &json!({"x": 2000, "y": 0, "width": 500, "height": 2000})).unwrap());
+    s.execute("select.set", &json!({"ids": [f]})).unwrap();
+    s.execute("view.set", &json!({"zoom": 1, "cx": 2250, "cy": 1900})).unwrap();
+    let c = pasted(&mut s);
+    let (b, fb) = (s.doc().unwrap().world_bounds(c).unwrap(), s.doc().unwrap().world_bounds(f).unwrap());
+    assert!((b.center().y - fb.center().y).abs() < 1e-6, "{b:?} on {fb:?}");
+}
