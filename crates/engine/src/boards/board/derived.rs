@@ -1,6 +1,6 @@
 use figcraft_doc::RouteEnd;
 
-use super::items::shape_padding;
+use super::items::{owner_of_text, shape_padding, text_of};
 use super::{
     Affine, BTreeSet, BezPath, BoardItem, Connector, Document, End, NodeId, NodeKind, PathEl, Point, Rect, Routing, Shape, VectorNetwork, is_board,
 };
@@ -8,17 +8,25 @@ use super::{
 // ---------------------------------------------------------------------------------------------
 // Derived data (the normalize pass).
 
-/// Before text is measured: a resized shape keeps its text inside its outline. A sticky's text
-/// keeps whatever size it has (FigJam's size is the note's own setting).
+/// Before text is measured: a shape with text grows taller to fit its text ([`fit_shape`]) and a
+/// resized shape keeps its text inside its outline. A sticky's text keeps whatever size it has
+/// (FigJam's size is the note's own setting).
 pub(crate) fn settle_text(doc: &mut Document, before: &Document, touched: &BTreeSet<NodeId>) {
     if !is_board(doc) {
         return;
     }
     crate::board_table::settle_resize(doc, before, touched);
     super::code::settle_code(doc, touched);
-    for &id in touched {
+    // The shapes touched, or whose text was (typed in, resized).
+    let shapes: BTreeSet<NodeId> = touched
+        .iter()
+        .map(|&id| owner_of_text(doc, id).unwrap_or(id))
+        .filter(|&id| doc.node(id).is_some_and(|n| matches!(n.board, Some(BoardItem::Shape { .. }))))
+        .collect();
+    for id in shapes {
+        fit_shape(doc, before, id);
         let Some(n) = doc.node(id) else { continue };
-        if let Some(BoardItem::Shape { shape }) = n.board
+        if let Some(BoardItem::Shape { shape, .. }) = n.board
             && before.node(id).is_none_or(|b| (b.width, b.height) != (n.width, n.height))
         {
             let pad = shape_padding(shape, n.width, n.height);
@@ -28,6 +36,53 @@ pub(crate) fn settle_text(doc: &mut Document, before: &Document, touched: &BTree
                 l.padding = pad;
             }
         }
+    }
+}
+
+/// The tallest a shape grows to fit its text (as tall as `board.shape` makes one).
+const MAX_SHAPE_HEIGHT: f64 = 100_000.0;
+
+/// Shape with text `id` as tall as its text needs at its width and text size, and never less than
+/// the height it was last given; it grows and shrinks downwards, its top staying put. A height that
+/// changed since `before` to other than what fitting gives was given by a person (a resize, a
+/// command) and becomes the one to keep; the one fitting gave (an edit from a live session, a
+/// paste) keeps the height that was given. Text that is not sized by its lines is left alone.
+fn fit_shape(doc: &mut Document, before: &Document, id: NodeId) {
+    let Some(n) = doc.node(id) else { return };
+    let Some(BoardItem::Shape { shape, set_height: stored }) = n.board else { return };
+    let (w, h) = (n.width, n.height);
+    if n.layout.is_none() || !(w.is_finite() && h.is_finite()) {
+        return;
+    }
+    let [top, right, bottom, left] = shape.text_insets();
+    let room = 1.0 - top - bottom;
+    let Some(text) = text_of(doc, id).and_then(|t| doc.node(t)) else { return };
+    // An empty shape needs no room (its caret's line may be taller than a small shape's room).
+    let need = if text.kind.text().is_none_or(|t| t.characters.trim().is_empty()) {
+        0.0
+    } else {
+        let mut probe = text.clone();
+        probe.width = (w * (1.0 - left - right)).max(1.0);
+        let Some((_, lines)) = figcraft_text::auto_size(&probe).filter(|_| room > 0.0) else { return };
+        (lines / room).ceil()
+    };
+    if !need.is_finite() {
+        return;
+    }
+    let need = need.clamp(0.0, MAX_SHAPE_HEIGHT);
+    let kept = stored.filter(|s| s.is_finite() && *s >= 0.0).unwrap_or(h);
+    let resized = before.node(id).is_some_and(|b| (b.height - h).abs() > 1e-6);
+    let set = if resized && (h - kept.max(need)).abs() > 0.5 { h } else { kept };
+    let fit = set.max(need);
+    let set_height = (fit > set + 1e-6).then_some(set);
+    if (fit - h).abs() > 1e-6 {
+        figcraft_layout::set_size(doc, id, w, fit);
+        figcraft_layout::apply_constraints(doc, id, w, h);
+    }
+    if set_height != stored
+        && let Some(BoardItem::Shape { set_height: s, .. }) = doc.node_mut(id).and_then(|n| n.board.as_mut())
+    {
+        *s = set_height;
     }
 }
 

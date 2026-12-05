@@ -214,7 +214,7 @@ pub(super) fn add_connected(s: &mut Session, p: &Value) -> Result<Value> {
     let n = doc.get(from)?;
     let source = match &n.board {
         Some(BoardItem::Sticky { .. }) => None,
-        Some(BoardItem::Shape { shape }) => Some(*shape),
+        Some(BoardItem::Shape { shape, .. }) => Some(*shape),
         _ => return Err(bad(cmd, "that isn't a sticky or a shape")),
     };
     // The next one is of the same kind unless another is asked for (the picker on a drop, #1919).
@@ -308,7 +308,7 @@ fn make_shape(
             cross_align: CrossAlign::Center,
             ..AutoLayout::default()
         });
-        n.board = Some(BoardItem::Shape { shape });
+        n.board = Some(BoardItem::Shape { shape, set_height: None });
     })?;
     add(doc, id, NodeKind::Vector { network: VectorNetwork::from_path(&shape.path(w, h)).into() }, "Outline", (0.0, 0.0), size, |n| {
         n.fills = vec![Paint::solid(color)];
