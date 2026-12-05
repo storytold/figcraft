@@ -27,6 +27,31 @@ pub const MAX_NAME: usize = 120;
 /// The name a folder gets when it has none.
 pub const UNTITLED: &str = "Untitled folder";
 
+/// Why a library file's text wasn't taken.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoadError {
+    /// Not a library: damaged, or something else.
+    Invalid(String),
+    /// A library in a newer format than this build writes (its version).
+    Newer(u64),
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoadError::Invalid(why) => f.write_str(why),
+            LoadError::Newer(v) => write!(f, "a newer version of the app wrote it (format {v}; this one reads {VERSION})"),
+        }
+    }
+}
+
+/// Only a library file's version, read before the rest.
+#[derive(Deserialize)]
+struct Head {
+    #[serde(default)]
+    version: u64,
+}
+
 /// Folders and files the user organised, and their favourites.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -396,8 +421,12 @@ impl Projects {
             return Ok(false);
         }
         if on {
-            if let Favorite::File(path) = fav {
-                self.touch(path, None, now);
+            // A favourite file must be in the library, or the next start's repair drops it.
+            if let Favorite::File(path) = fav
+                && self.file(path).is_none()
+                && !self.touch(path, None, now)
+            {
+                return Err(format!("the library holds {MAX_FILES} files at most: remove some first"));
             }
             self.favorites.push(fav.clone());
         } else {
@@ -528,16 +557,23 @@ impl Projects {
     }
 
     /// A library read from its file's text, repaired ([`Projects::repair`]), with how many things
-    /// the repair changed. `Err` when the text isn't a library at all.
-    pub fn from_json(text: &str) -> Result<(Projects, usize), String> {
+    /// the repair changed. `Err` when the text isn't a library at all, or is one a newer build
+    /// wrote (repairing and saving it here would drop what this build doesn't know).
+    pub fn from_json(text: &str) -> Result<(Projects, usize), LoadError> {
         if text.len() > MAX_BYTES {
-            return Err(format!("larger than {MAX_BYTES} bytes"));
+            return Err(LoadError::Invalid(format!("larger than {MAX_BYTES} bytes")));
         }
         // A struct also reads from a JSON list: only an object is a library.
         if !text.trim_start().starts_with('{') {
-            return Err("not a project library".into());
+            return Err(LoadError::Invalid("not a project library".into()));
         }
-        let mut projects: Projects = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let invalid = |e: serde_json::Error| LoadError::Invalid(e.to_string());
+        // The version first: a newer library may not read as this build's at all.
+        let head: Head = serde_json::from_str(text).map_err(invalid)?;
+        if head.version > u64::from(VERSION) {
+            return Err(LoadError::Newer(head.version));
+        }
+        let mut projects: Projects = serde_json::from_str(text).map_err(invalid)?;
         let fixes = projects.repair();
         projects.unsaved = false;
         Ok((projects, fixes))

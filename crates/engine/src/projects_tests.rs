@@ -438,3 +438,26 @@ fn an_unreadable_folder_in_an_import_is_reported() {
     assert_eq!(r["files"].as_u64(), Some(1));
     assert!(r["skipped"].as_u64().is_some_and(|n| n > 0), "{r}");
 }
+
+#[test]
+fn a_file_is_favourited_only_when_the_library_has_room_for_it() {
+    let files = (0..MAX_FILES).map(|i| ProjectFile { path: format!("/w/{i}.figcraft"), folder: None, added: 0, kind: None }).collect();
+    let mut p = Projects { files, ..Projects::default() };
+    let new = Favorite::File("/w/new.figcraft".into());
+    assert!(p.set_favorite(&new, true, 0).is_err(), "no room: refused, not shown until the next start");
+    assert!(!p.is_favorite(&new) && p.file("/w/new.figcraft").is_none());
+    // One already in it still can be.
+    assert!(p.set_favorite(&Favorite::File("/w/7.figcraft".into()), true, 0).unwrap());
+    assert!(restarted(&p).is_favorite(&Favorite::File("/w/7.figcraft".into())));
+}
+
+#[test]
+fn a_newer_library_is_refused_not_downgraded() {
+    let newer = json!({"version": VERSION + 1, "next_id": 2, "folders": [{"id": "f1", "name": "A"}], "shelves": []});
+    assert_eq!(Projects::from_json(&newer.to_string()), Err(LoadError::Newer(u64::from(VERSION) + 1)));
+    // Even one this build couldn't read at all.
+    let odd = json!({"version": 99_999_999_999u64, "folders": "a new shape"});
+    assert_eq!(Projects::from_json(&odd.to_string()), Err(LoadError::Newer(99_999_999_999)));
+    let older = json!({"version": 0, "folders": [{"id": "f1", "name": "A"}]});
+    assert!(Projects::from_json(&older.to_string()).is_ok());
+}

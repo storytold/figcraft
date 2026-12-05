@@ -407,18 +407,32 @@ pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) {
     }
 }
 
-/// Write `bytes` to `path`, owner read/write only on Unix from before the first byte (a leftover
-/// file from a crash is narrowed too: the mode given at open only applies to new files).
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
+/// `path` opened empty for writing, owner read/write only on Unix from before the first byte (a
+/// leftover file from a crash is narrowed too: the mode given at open only applies to new files).
+pub(crate) fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    let mut f = o.open(path)?;
+    let f = o.open(path)?;
     #[cfg(unix)]
     f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-    f.write_all(bytes)
+    Ok(f)
+}
+
+/// Owner read/write only on Unix (a copy keeps its source's mode); nothing elsewhere.
+pub(crate) fn narrow_to_owner(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Write `bytes` to `path` with [`open_private`].
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    open_private(path)?.write_all(bytes)
 }
 
 thread_local! {

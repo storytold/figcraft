@@ -226,3 +226,32 @@ fn a_backup_past_the_size_cap_is_not_restored() {
     assert!(back.projects.is_none() && back.notice.is_none(), "no library and nothing restored: {:?}", back.notice);
     let _ = std::fs::remove_dir_all(d);
 }
+
+#[test]
+fn a_newer_library_is_left_as_it_is_and_never_written_over() {
+    let d = dir("newer");
+    let text = format!(r#"{{"version":{},"folders":[{{"id":"f1","name":"A"}}],"shelves":[1]}}"#, figcraft_engine::projects::VERSION + 1);
+    std::fs::write(d.join(FILE), &text).unwrap();
+    let back = read(&d);
+    assert!(back.projects.is_none() && back.blocked.is_some());
+    assert!(matches!(back.notice, Some(ProjectsNotice::Unreadable { .. })));
+    let mut svc = crate::services::Desktop::load_from(Some(d.clone()), crate::recovery::Shared::default());
+    assert!(figcraft_ui_egui::Services::save_projects(&mut svc, &library()).is_err());
+    assert_eq!(std::fs::read_to_string(d.join(FILE)).unwrap(), text, "kept whole for the newer build");
+    assert_eq!(names(&d), [FILE], "nothing set aside or added");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_library_and_its_backup_are_readable_by_their_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = dir("private");
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    // An older world-readable file: its backup and the new file are narrowed.
+    write(&d, &library()).unwrap();
+    std::fs::set_permissions(d.join(FILE), std::fs::Permissions::from_mode(0o644)).unwrap();
+    write(&d, &library()).unwrap();
+    assert_eq!((mode(&d.join(FILE)), mode(&d.join(BACKUP))), (0o600, 0o600));
+    let _ = std::fs::remove_dir_all(d);
+}

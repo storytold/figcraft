@@ -9,7 +9,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use figcraft_engine::projects::{MAX_BYTES, Projects};
+use figcraft_engine::projects::{LoadError, MAX_BYTES, Projects};
 use figcraft_ui_egui::ProjectsNotice;
 
 pub const FILE: &str = "projects.json";
@@ -48,8 +48,9 @@ fn read_capped(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn parse(bytes: Vec<u8>) -> Result<(Projects, usize), String> {
-    String::from_utf8(bytes).map_err(|e| e.to_string()).and_then(|text| Projects::from_json(&text))
+fn parse(bytes: Vec<u8>) -> Result<(Projects, usize), LoadError> {
+    let text = String::from_utf8(bytes).map_err(|e| LoadError::Invalid(e.to_string()))?;
+    Projects::from_json(&text)
 }
 
 /// The backup's library, when it reads as one.
@@ -97,6 +98,13 @@ pub fn read(dir: &Path) -> Loaded {
             let kept = Some(kept.to_string_lossy().into_owned());
             Loaded { projects: Some(p), notice: Some(ProjectsNotice::Repaired { fixes, kept }), blocked: None }
         }
+        Err(e @ LoadError::Newer(_)) => {
+            // A newer build's library: left as it is and never written over, so going back to
+            // that build finds it whole.
+            log::warn!("projects: {} {e}", path.display());
+            let why = format!("{}: {e}", path.display());
+            Loaded { projects: None, notice: Some(ProjectsNotice::Unreadable { error: why.clone() }), blocked: Some(why) }
+        }
         Err(e) => {
             log::warn!("projects: {} is damaged: {e}", path.display());
             let damaged = aside(dir, "projects.json.damaged");
@@ -128,10 +136,12 @@ pub fn write(dir: &Path, projects: &Projects) -> Result<(), String> {
     let fail = |e: std::io::Error| format!("{}: {e}", path.display());
     std::fs::create_dir_all(dir).map_err(fail)?;
     if path.exists() {
-        std::fs::copy(&path, dir.join(BACKUP)).map_err(fail)?;
+        // The library lists the user's file paths: the backup is the owner's only, like the file.
+        let bak = dir.join(BACKUP);
+        std::fs::copy(&path, &bak).and_then(|_| crate::services::narrow_to_owner(&bak)).map_err(fail)?;
     }
     let tmp = dir.join(format!("{FILE}.tmp-{}", std::process::id()));
-    let staged = std::fs::File::create(&tmp).and_then(|mut f| {
+    let staged = crate::services::open_private(&tmp).and_then(|mut f| {
         f.write_all(text.as_bytes())?;
         f.sync_all()
     });
