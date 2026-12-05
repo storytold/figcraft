@@ -23,6 +23,11 @@ fn session() -> (Session, Arc<Mutex<Script>>) {
 /// Joined the session of a file called `name`.
 fn join(s: &mut Session, script: &Arc<Mutex<Script>>, name: &str) {
     s.execute("collab.join", &json!({"link": LINK})).unwrap();
+    welcome(s, script, name);
+}
+
+/// The server welcomes the session started last (again, after a reconnect) and sends its file.
+fn welcome(s: &mut Session, script: &Arc<Mutex<Script>>, name: &str) {
     let mut doc = Document::new(name);
     doc.repair();
     let mut server = Server::new(doc, "t", Limits::default());
@@ -113,6 +118,16 @@ fn forgetting_takes_it_off_the_list() {
     assert!(s.prefs.joined_files.is_empty() && s.live.unsaved);
     assert!(s.live.forgotten_previews.contains(&key), "its preview is for the app to remove, whoever forgot it");
     assert!(s.execute("collab.forgetJoined", &json!({"file": "f"})).is_err());
+}
+
+#[test]
+fn a_session_forgotten_while_youre_in_it_stays_forgotten_after_a_reconnect() {
+    let (mut s, script) = session();
+    join(&mut s, &script, "Team file");
+    s.execute("collab.forgetJoined", &json!({"file": "f"})).unwrap();
+    // The connection drops and comes back: the welcome and the file arrive again.
+    welcome(&mut s, &script, "Team file");
+    assert!(s.prefs.joined_files.is_empty(), "forgetting holds for the session you're still in");
 }
 
 #[test]

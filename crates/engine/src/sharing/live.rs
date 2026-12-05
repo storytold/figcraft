@@ -163,6 +163,9 @@ pub struct Live {
     /// The invite link a join was started with (it holds the token: never shown), so a join on
     /// its way, before the welcome says what it is, isn't started twice.
     pub(crate) joining: Option<String>,
+    /// It is on Home ▸ Online's list already (see [`Session::joined_record`]): a reconnect doesn't
+    /// put back a session forgotten while you're in it.
+    remembered: bool,
 }
 
 /// What's kept of a session you joined once it can't go on by itself. The tab stays yours to work
@@ -233,6 +236,7 @@ impl Live {
             share: self.share.take(),
             stranded: Some(held),
             confirmed_at: self.confirmed_at,
+            remembered: self.remembered,
             ..Live::default()
         };
     }

@@ -469,7 +469,7 @@ impl Session {
         live.client = Some(client);
         live.deferred.clear();
         live.stranded = None;
-        let info = live.info.clone();
+        let info = live.info.clone().filter(|_| !std::mem::replace(&mut live.remembered, true));
         self.live.send(id, merged);
         if let Some(info) = info {
             self.joined_record(&info, &info.file_name);
