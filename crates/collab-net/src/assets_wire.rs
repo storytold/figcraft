@@ -8,6 +8,9 @@ use figcraft_collab::message::{CatchUp, ServerMsg};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const PROTOCOL: &str = "figcraft.assets.v1";
+/// The error a host sends when its disk readers are saturated: a guest asks again later rather
+/// than treating the original as unavailable (which would reject an edit waiting for it).
+pub(crate) const BUSY: &str = "image downloads are busy; try again";
 
 fn client_changes(msg: &mut ClientMsg, f: &mut impl FnMut(&mut Vec<Change>) -> Result<(), String>) -> Result<(), String> {
     match msg {

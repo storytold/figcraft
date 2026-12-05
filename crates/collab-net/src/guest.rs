@@ -41,6 +41,8 @@ pub struct Guest {
 
 enum Cmd {
     Fetch(u64, figcraft_assets::AssetRef),
+    /// The host was busy reading this original: request it again after [`BUSY_RETRY`].
+    Busy(u64, figcraft_assets::AssetRef),
     AssetDone(u64),
     Preview(u64, figcraft_assets::preview::Request),
     PreviewDone(u64),
@@ -186,6 +188,8 @@ impl Drop for Guest {
 
 /// How long leaving keeps sending what was waiting its turn.
 const LEAVE_DRAIN: Duration = Duration::from_secs(10);
+/// How long to wait before asking a busy host for an original again.
+const BUSY_RETRY: Duration = Duration::from_millis(250);
 
 /// A connected socket: reader and writer ends.
 struct Conn {
@@ -333,20 +337,15 @@ fn session(
                     .then_some(preview_due);
 
             let edit_at = if deferred.is_some() { retry_at } else { paced.due() };
-            let wake = earliest([throttle.due(), Some(ping_at), preview_wake, edit_at]).unwrap_or(ping_at);
+            let asset_wake = fetch_wake(welcomed, &requests, &asset_queue);
+            let wake = earliest([throttle.due(), Some(ping_at), preview_wake, edit_at, asset_wake]).unwrap_or(ping_at);
             let mut out = None;
             match rx.recv_timeout(wake.saturating_duration_since(Instant::now())) {
                 Ok(Cmd::Fetch(e, asset)) if e == epoch && writer.get_ref().assets => {
                     if figcraft_assets::cache::load(&asset).is_ok() {
                         continue;
                     }
-                    if !requests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&asset) && !asset_queue.contains(&asset) {
-                        if asset_queue.len() < 512 {
-                            asset_queue.push_back(asset);
-                        } else {
-                            figcraft_assets::cache::failed(&asset, "the image queue is full; try again in a moment");
-                        }
-                    }
+                    queue_fetch(&mut asset_queue, &requests, asset, Instant::now());
                 }
                 Ok(Cmd::Preview(e, request)) if e == epoch && writer.get_ref().previews => {
                     if !previews.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&request) && !preview_queue.contains(&request) {
@@ -368,6 +367,9 @@ fn session(
                 #[cfg(test)]
                 Ok(Cmd::ExpireAssetWait) => asset_wait.deadline = Some(Instant::now()),
                 Ok(Cmd::AssetDone(e)) if e == epoch => {}
+                // Still pending in the cache, so a deferred edit keeps waiting (within its deadline).
+                Ok(Cmd::Busy(e, asset)) if e == epoch => queue_fetch(&mut asset_queue, &requests, asset, Instant::now() + BUSY_RETRY),
+                Ok(Cmd::Busy(_, asset)) => figcraft_assets::cache::failed(&asset, "the image's connection changed"),
                 Ok(Cmd::Fetch(_, asset)) => figcraft_assets::cache::failed(&asset, "the image's connection changed or does not support downloads"),
                 Ok(Cmd::AssetDone(_)) => {}
                 Ok(Cmd::Send(m)) if welcomed => paced.push(m),
@@ -428,7 +430,7 @@ fn session(
                 break Outcome::Retry("the connection dropped".into());
             }
             while requests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len() < 2 && welcomed {
-                let Some(asset) = asset_queue.pop_front() else { break };
+                let Some((asset, _)) = asset_queue.iter().position(|(_, at)| *at <= now).and_then(|i| asset_queue.remove(i)) else { break };
                 if figcraft_assets::cache::load(&asset).is_ok() {
                     continue;
                 }
@@ -454,7 +456,7 @@ fn session(
     };
     shutdown(&sock);
     let _ = reader.join();
-    for asset in asset_queue {
+    for (asset, _) in asset_queue {
         figcraft_assets::cache::failed(&asset, "the image's session disconnected");
     }
     for request in preview_queue {
@@ -512,6 +514,32 @@ fn leave_paced(writer: &mut WebSocket<Duplex>, paced: &mut Paced<ClientMsg>, req
         } else {
             return;
         }
+    }
+}
+
+/// When the next queued original may be requested: none while two are in flight (an answer
+/// wakes the writer) or before the welcome; a busy host's retry waits until its time.
+fn fetch_wake(welcomed: bool, requests: &Requests, queue: &std::collections::VecDeque<(figcraft_assets::AssetRef, Instant)>) -> Option<Instant> {
+    if !welcomed || requests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len() >= 2 {
+        return None;
+    }
+    queue.iter().map(|(_, at)| *at).min()
+}
+
+/// Queue an original to request at `at`, unless it is already asked for or queued.
+fn queue_fetch(
+    queue: &mut std::collections::VecDeque<(figcraft_assets::AssetRef, Instant)>,
+    requests: &Requests,
+    asset: figcraft_assets::AssetRef,
+    at: Instant,
+) {
+    if requests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&asset) || queue.iter().any(|(a, _)| a == &asset) {
+        return;
+    }
+    if queue.len() < 512 {
+        queue.push_back((asset, at));
+    } else {
+        figcraft_assets::cache::failed(&asset, "the image queue is full; try again in a moment");
     }
 }
 
@@ -670,6 +698,10 @@ fn read_loop(mut ws: WebSocket<Duplex>, ctx: &ReaderCtx) {
                                     break Outcome::Failed(reason);
                                 }
                             },
+                            None if error.as_deref() == Some(crate::assets_wire::BUSY) => {
+                                let _ = ctx.tx.send(Cmd::Busy(ctx.epoch, asset));
+                                continue;
+                            }
                             _ => figcraft_assets::cache::unavailable(&asset, error.as_deref().unwrap_or("the host has no bytes for this image")),
                         }
                         let _ = ctx.tx.send(Cmd::AssetDone(ctx.epoch));

@@ -352,7 +352,7 @@ impl<B: Backend> Hub<B> {
                     if reads::submit(Box::new(move || to.send(&original(asked, figcraft_assets::cache::load(&known))))) {
                         return;
                     }
-                    original(asset.clone(), Err("image downloads are busy; try again".into()))
+                    original(asset.clone(), Err(crate::assets_wire::BUSY.into()))
                 }
             };
             return self.answer(conn, &reply);
