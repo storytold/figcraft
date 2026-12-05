@@ -529,19 +529,21 @@ impl Projects {
                 }
         });
         fixes += before - self.favorites.len();
-        let missing: Vec<String> = self
-            .favorites
-            .iter()
-            .filter_map(|f| if let Favorite::File(p) = f { Some(p.clone()) } else { None })
-            .filter(|p| self.file(p).is_none())
-            .collect();
-        for path in missing {
-            if self.touch(&path, None, 0) {
+        // A favourite file joins the library while there is room: one pass, looked up by path.
+        let mut known_paths: HashSet<String> = self.files.iter().map(|f| f.path.clone()).collect();
+        let favorites = std::mem::take(&mut self.favorites);
+        for fav in favorites {
+            if let Favorite::File(path) = &fav
+                && !known_paths.contains(path)
+            {
                 fixes += 1;
-            } else {
-                self.favorites.retain(|f| *f != Favorite::File(path.clone()));
-                fixes += 1;
+                if self.files.len() >= MAX_FILES {
+                    continue;
+                }
+                self.files.push(ProjectFile { path: path.clone(), folder: None, added: 0, kind: None });
+                known_paths.insert(path.clone());
             }
+            self.favorites.push(fav);
         }
         // New ids never take an old one.
         let highest = self.folders.iter().filter_map(|f| f.id.strip_prefix('f')?.parse::<u64>().ok()).max().unwrap_or(0);

@@ -483,3 +483,17 @@ fn a_newer_library_is_refused_not_downgraded() {
     let older = json!({"version": 0, "folders": [{"id": "f1", "name": "A"}]});
     assert!(Projects::from_json(&older.to_string()).is_ok());
 }
+
+#[test]
+fn a_library_at_its_limits_reads_back_with_its_favourites() {
+    // Every file a favourite, and favourites of files past the cap: read in one pass by path.
+    let files: Vec<_> = (0..MAX_FILES).map(|i| json!({"path": format!("/w/{i}.figcraft")})).collect();
+    let favorites: Vec<_> = (0..MAX_FILES + 10).rev().map(|i| json!({"type": "file", "id": format!("/w/{i}.figcraft")})).collect();
+    let text = json!({"version": VERSION, "next_id": 1, "files": files, "favorites": favorites}).to_string();
+    let (p, fixes) = Projects::from_json(&text).unwrap();
+    assert_eq!(p.files.len(), MAX_FILES);
+    assert_eq!(p.favorites.len(), MAX_FILES, "the ten past the cap are dropped, the rest kept");
+    assert_eq!(fixes, 10);
+    assert!(p.is_favorite(&Favorite::File("/w/0.figcraft".into())));
+    assert!(!p.is_favorite(&Favorite::File(format!("/w/{MAX_FILES}.figcraft"))));
+}
