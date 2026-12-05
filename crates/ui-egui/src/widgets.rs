@@ -346,7 +346,29 @@ fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>) -> (Option<St
             _ => false,
         };
 
-    let value_changed = editing.is_some() && owner_val.is_some_and(|was| !same_value(was, current_val));
+    // The frame after an arrow step, the field takes the value as the layer stored it: clamped to
+    // its range (Up at 100%) or rounded to single precision (a fill's opacity), not as stepped (#3048).
+    let adopt = ui.data_mut(|d| d.remove_temp::<bool>(id.with("adopt"))).unwrap_or(false);
+    if adopt
+        && !selection_changed
+        && let Some(text) = editing.as_mut()
+    {
+        let kept_id = id.with("kept");
+        let shown = current_val.map(fmt_num).unwrap_or_default();
+        let untouched = ui.data(|d| d.get_temp::<String>(kept_id)).as_deref() == Some(text.as_str());
+        ui.data_mut(|d| {
+            d.insert_temp(owner_val_id, current_val);
+            if untouched && *text != shown {
+                *text = shown.clone();
+                d.insert_temp(editing_id, shown.clone());
+                d.insert_temp(kept_id, shown);
+                d.insert_temp(id.with("selectall"), true);
+            }
+        });
+        return (editing, cur_snap);
+    }
+
+    let value_changed = editing.is_some() && owner_val.is_some_and(|was| was != current_val);
 
     if selection_changed || value_changed {
         ui.data_mut(|d| {
@@ -362,16 +384,6 @@ fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>) -> (Option<St
         editing = None;
     }
     (editing, cur_snap)
-}
-
-/// Whether a field still shows the value it had: a layer keeps many values in single precision, so
-/// a value the field set can read back off in its last digits (#3048). The tolerance is well above
-/// single precision's rounding (about 6e-8 relative) and well below any real edit.
-fn same_value(was: Option<f64>, now: Option<f64>) -> bool {
-    match (was, now) {
-        (Some(a), Some(b)) => (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(1.0),
-        _ => was == now,
-    }
 }
 
 /// Drop a text field draft when the active selection, document, or string value has changed since the edit began.
@@ -411,6 +423,7 @@ fn clear_field_editor(ui: &mut Ui, id: Id) {
         d.remove::<String>(id.with("editing"));
         d.remove::<SelectionSnapshot>(id.with("owner_sel"));
         d.remove::<Option<f64>>(id.with("owner_val"));
+        d.remove::<bool>(id.with("adopt"));
         d.remove::<String>(id.with("owner_text"));
     });
     ui.memory_mut(|m| m.surrender_focus(id.with("te")));
@@ -622,6 +635,7 @@ fn number_field_impl(
                         ui.data_mut(|d| {
                             d.insert_temp(kept_id, text.clone());
                             d.insert_temp(id.with("owner_val"), Some(nv));
+                            d.insert_temp(id.with("adopt"), true);
                             d.insert_temp(id.with("selectall"), true);
                             d.insert_temp(id.with("edited"), true);
                         });
