@@ -707,6 +707,10 @@ impl Services for Desktop {
         };
         remembering(self.last_folder.clone(), pick, false)
     }
+    fn can_pick_files(&self) -> bool {
+        // No native file dialogs on Android yet (the in-app file browser is a later step).
+        cfg!(not(target_os = "android"))
+    }
     fn pick_folder(&mut self, title: &str) -> DialogFuture {
         #[cfg(target_os = "android")]
         let _ = title;
@@ -778,8 +782,15 @@ impl Services for Desktop {
         }
     }
     fn can_copy_image(&self) -> bool {
-        // No system clipboard on Android to put a picture on.
-        cfg!(not(target_os = "android"))
+        // No system clipboard on Android to put a picture on; elsewhere, only if it opened.
+        #[cfg(target_os = "android")]
+        {
+            false
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            self.clipboard.is_some()
+        }
     }
     fn clipboard_get_image(&mut self) -> Option<(u32, u32, Vec<u8>)> {
         #[cfg(target_os = "android")]

@@ -43,6 +43,11 @@ pub trait Services {
     fn host_file(&self) -> Option<String> {
         None
     }
+    /// Whether this platform has file pickers ([`pick_open`](Self::pick_open),
+    /// [`pick_save`](Self::pick_save), [`pick_folder`](Self::pick_folder)) for the user to answer.
+    fn can_pick_files(&self) -> bool {
+        true
+    }
     /// A folder to write several files into.
     fn pick_folder(&mut self, _title: &str) -> DialogFuture {
         Box::pin(std::future::ready(None))

@@ -233,6 +233,11 @@ impl FigApp {
         if self.pending_dialog.is_some() {
             return;
         }
+        // Say so rather than answer as if the user had cancelled.
+        if !self.services.can_pick_files() {
+            self.toast(i18n::tr("File dialogs aren't available on this device"));
+            return;
+        }
         let doc = if pin { self.session.ds().ok().filter(|d| self.shows(d.uid)).map(|d| d.uid) } else { None };
         let future = start(self.services.as_mut());
         self.pending_dialog = Some(PendingDialog { future, picked: None, done: Box::new(done), doc, window: self.windows.current });
