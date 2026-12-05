@@ -3788,22 +3788,25 @@ fn text_node(v: &Value) -> TextData {
     // `TextData.style` stuck at `Inter 12px` (while still keeping non-dominant runs accurate).
     let mut resolved: Vec<(String, usize, TextStyle)> = Vec::new();
     let mut current = 0usize;
-    let mut counts: Vec<(TextStyle, usize)> = Vec::new();
+    // Keyed by the style's derived `Debug` text (TextStyle has no Hash), so counting stays linear
+    // in the fragments however many distinct styles a file has: (first fragment, characters).
+    let mut counts: std::collections::HashMap<String, (usize, usize)> = std::collections::HashMap::new();
     for (piece, props) in fragments {
         let size = piece.chars().count();
         if size == 0 || current.saturating_add(size) > 100_000 {
             continue;
         }
         let st = text_style(&props, &initial_style);
-        if let Some((_, total)) = counts.iter_mut().find(|(existing, _)| *existing == st) {
-            *total += size;
-        } else {
-            counts.push((st.clone(), size));
-        }
+        counts.entry(format!("{st:?}")).or_insert((resolved.len(), 0)).1 += size;
         resolved.push((piece, size, st));
         current += size;
     }
-    result.style = counts.into_iter().max_by_key(|(_, total)| *total).map(|(st, _)| st).unwrap_or(initial_style);
+    result.style = counts
+        .into_values()
+        .max_by_key(|&(first, total)| (total, first))
+        .and_then(|(first, _)| resolved.get(first))
+        .map(|(_, _, st)| st.clone())
+        .unwrap_or(initial_style);
     let mut pos = 0usize;
     for (piece, size, st) in resolved {
         if st != result.style {
@@ -4780,6 +4783,23 @@ mod tests {
         assert_eq!((rt1.style.font_family.as_str(), rt1.style.font_size), ("Spectral", 13.0));
         let NodeKind::Text(rt2) = &reimported.nodes().find(|n| n.name == "EventFeed").unwrap().kind else { panic!("expected text") };
         assert_eq!((rt2.align_h, rt2.align_v), (TextAlignH::Right, TextAlignV::Bottom));
+    }
+
+    #[test]
+    fn penpot_text_with_thousands_of_distinct_styles_keeps_the_longest_as_base() {
+        let id = "cd000000-0000-0000-0000-000000000004";
+        let mut leaves: Vec<Value> =
+            (0..5_000).map(|i| serde_json::json!({"text": "x", "fontSize": format!("{}", 10.0 + f64::from(i) / 100.0)})).collect();
+        leaves.insert(2_500, serde_json::json!({"text": "dominant run", "fontSize": "99"}));
+        let shape = serde_json::json!({
+            "id": id, "type": "text", "name": "ManyStyles", "x": 0, "y": 0, "width": 100, "height": 20,
+            "content": {"type": "root", "children": [{"type": "paragraph-set", "children": [{"type": "paragraph", "children": leaves}]}]}
+        });
+        let (doc, _) = import(&archive_with_shapes(&[(id, shape)])).unwrap();
+        let NodeKind::Text(t) = &doc.nodes().find(|n| n.name == "ManyStyles").unwrap().kind else { panic!("expected text") };
+        assert_eq!(t.style.font_size, 99.0);
+        assert_eq!(t.runs.len(), 5_000);
+        assert!(t.runs.iter().all(|r| r.style.font_size < 99.0));
     }
 
     #[test]
