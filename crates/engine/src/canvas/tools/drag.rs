@@ -210,17 +210,20 @@ impl Session {
                 // out to that frame. Keep the marquee gesture (without a Move interaction), so
                 // dragging here still selects its contents and cannot leave a stale snapshot.
                 let parent = hit.filter(|f| !ev.shift && !ev.cmd && within == Some(*f) && sel.iter().any(|s| doc.is_ancestor(*f, *s)));
+                // A Cmd/Ctrl press on a board's background picks the board for a click. A marquee
+                // that small holds nothing wholly, so it too waits for a real drag.
+                let board = background_under_cmd.filter(|_| !ev.shift);
                 if let Some(f) = parent {
                     self.set_selection(vec![f]);
                 } else if !ev.shift {
-                    self.set_selection(background_under_cmd.into_iter().collect());
+                    self.set_selection(board.into_iter().collect());
                 }
                 self.tool.gesture = Gesture::Marquee {
                     start: ev.p(),
                     additive: ev.shift,
                     base: if ev.shift { sel } else { vec![] },
                     within,
-                    pending_click: parent.is_some(),
+                    pending_click: parent.is_some() || board.is_some(),
                 };
             }
         }
@@ -256,7 +259,7 @@ impl Session {
             Gesture::Marquee { start, additive, base, within, .. } => {
                 let r = Rect::from_points(*start, ev.p());
                 self.tool.overlay.marquee = Some([r.x0, r.y0, r.x1, r.y1]);
-                // Cmd/Ctrl: the nested layers it touches.
+                // Cmd/Ctrl: the layers wholly inside it, nested ones too.
                 let sel = self.marquee_selection(r, *within, ev.cmd, base, *additive)?;
                 self.set_selection(sel);
                 Ok(())

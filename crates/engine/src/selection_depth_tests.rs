@@ -66,15 +66,20 @@ fn cmd_click_selects_the_nested_layer() {
 #[test]
 fn cmd_marquee_selects_nested_layers() {
     let mut s = Session::new();
-    let (f, g, [a, b, c], out) = scene(&mut s);
+    let (f, g, [a, _, c], out) = scene(&mut s);
     // From empty canvas, a plain marquee across the frame (not fully covered) gives the layers in it
     // it touches (the group whole), plus the top-level layer.
     assert_eq!(sorted(marquee(&mut s, (-10.0, 10.0), (500.0, 70.0), false, false)), sorted(vec![g, out]));
-    // Cmd/Ctrl: the innermost layers it touches, through the frame and the group.
-    assert_eq!(sorted(marquee(&mut s, (-10.0, 10.0), (500.0, 70.0), false, true)), sorted(vec![a, b, out]));
-    assert_eq!(sorted(marquee(&mut s, (-10.0, 10.0), (100.0, 190.0), false, true)), sorted(vec![a, b, c]));
-    // Only the frame's own background touched: the frame itself.
-    assert_eq!(marquee(&mut s, (350.0, 180.0), (250.0, 150.0), false, true), vec![f]);
+    // Cmd/Ctrl: the layers wholly inside it, at the highest level, through the frame (measured
+    // in Figma's web app, 2026-11-20). The group is inside whole; the page's rectangle sticks out.
+    assert_eq!(marquee(&mut s, (-10.0, 10.0), (500.0, 70.0), false, true), vec![g]);
+    assert_eq!(sorted(marquee(&mut s, (-10.0, -10.0), (500.0, 70.0), false, true)), sorted(vec![g, out]));
+    // Only `a` of the group is inside: the group is looked into.
+    assert_eq!(sorted(marquee(&mut s, (-10.0, 10.0), (100.0, 190.0), false, true)), sorted(vec![a, c]));
+    // Only the frame's own background touched: nothing is wholly inside.
+    assert_eq!(marquee(&mut s, (350.0, 180.0), (250.0, 150.0), false, true), Vec::<NodeId>::new());
+    // The whole frame inside: the frame.
+    assert_eq!(marquee(&mut s, (350.0, 210.0), (-10.0, -10.0), false, true), vec![f]);
 }
 
 #[test]
