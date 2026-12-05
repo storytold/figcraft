@@ -213,6 +213,7 @@ pub(crate) fn copy_group(from: &Node, to: &mut Node, g: &str) {
             to.blend = from.blend;
         }
         "visible" => to.visible = from.visible,
+        "locked" => to.locked = from.locked,
         "name" => to.name = from.name.clone(),
         "corners" => to.corners = from.corners,
         "characters" => {
@@ -389,12 +390,140 @@ pub(super) fn sync_instance_from(doc: &mut Document, inst: NodeId, before: Optio
     // Layers the rebuild leaves as they were keep their shared snapshot (and aren't edits).
     let old: Vec<(std::sync::Arc<Node>, bool)> =
         doc.subtree(inst).into_iter().filter_map(|i| doc.node_arc(i).map(|a| (a.clone(), doc.dirty().contains(&i)))).collect();
+    // A scaled instance carries its scale in its layers as overrides, which the main's layers
+    // don't have: a layer the main gained, or every layer of another main (a variant, a swap),
+    // would show at the main's scale in the scaled box, and a layer the main resized would keep
+    // its old size. It is rebuilt at its main's scale, slot content included, with the overrides
+    // only the scale made dropped, then scaled again about its top-left corner, as the Scale tool
+    // scales it.
+    let main = |d: &Document| match d.node(inst).map(|n| &n.kind) {
+        Some(NodeKind::Instance { component, .. }) => Some(*component),
+        _ => None,
+    };
+    let was = before.filter(|b| b.contains(inst));
+    let stored = doc.node(inst).map_or(1.0, |n| n.scale_factor);
+    let factor = {
+        let shown = was.unwrap_or(doc);
+        main(shown).map_or(1.0, |m| drawn_scale(shown, inst, m))
+    };
+    let rescale = (factor - 1.0).abs() > 1e-9;
+    // `scale_node` caps glass frost, so the way back would lose a frost past the cap over `factor`.
+    let capped = if rescale { capped_frost(doc, inst, 1.0 / factor) } else { Vec::new() };
+    if rescale {
+        let snapshot = was.is_none().then(|| doc.clone());
+        let _ = crate::cmd::arrange::scale_node(doc, inst, 1.0 / factor);
+        if let Some(shown) = was.or(snapshot.as_ref()) {
+            drop_scale_overrides(doc, inst, shown);
+        }
+    }
     let kept = slot_content(doc, inst);
     sync_instance_depth(doc, inst, 0, BTreeMap::new(), before);
     restore_slot_content(doc, kept);
+    if rescale {
+        let _ = crate::cmd::arrange::scale_node(doc, inst, factor);
+        if let Some(n) = doc.node_mut(inst) {
+            n.scale_factor = stored;
+        }
+        // A frost the rebuild kept (slot content put back, an override kept) comes back capped,
+        // scaled again: it takes its own value back. Effects taken from the other main stay.
+        for (i, e, frost, owned) in capped {
+            let Some(n) = doc.node_mut(i).filter(|n| owned || n.overrides.contains("effects")) else { continue };
+            if let Some(figcraft_doc::EffectKind::Glass(g)) = n.effects.get_mut(e).map(|fx| &mut fx.kind) {
+                g.frost = frost;
+            }
+        }
+    }
     for (a, was_dirty) in old {
         doc.keep_if_unchanged(a, was_dirty);
     }
+}
+
+/// Drop the overrides of instance `inst`'s layers, back at their main's scale, that only the
+/// scale made: sizes, places, stroke weights and corner radii equal to their main layer's in
+/// `shown` (the document the instance was scaled in).
+fn drop_scale_overrides(doc: &mut Document, inst: NodeId, shown: &Document) {
+    let near = |a: f64, b: f64| (a - b).abs() <= 1e-6 * b.abs().max(1.0);
+    let all_near = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| near(*x, *y));
+    for id in doc.subtree(inst).into_iter().skip(1) {
+        let Some(l) = doc.node(id) else { continue };
+        let Some(src) = l.source.and_then(|s| shown.node(s)) else { continue };
+        let mut drop = Vec::new();
+        if near(l.width, src.width) && near(l.height, src.height) {
+            drop.push("size");
+        }
+        if all_near(&l.transform.as_coeffs(), &src.transform.as_coeffs()) {
+            drop.push("position");
+        }
+        let sides = match (&l.stroke.sides, &src.stroke.sides) {
+            (Some(a), Some(b)) => all_near(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        let mut stroke = l.stroke.clone();
+        stroke.weight = src.stroke.weight;
+        stroke.sides = src.stroke.sides;
+        stroke.dashes = src.stroke.dashes.clone();
+        if l.strokes == src.strokes
+            && stroke == src.stroke
+            && near(l.stroke.weight, src.stroke.weight)
+            && sides
+            && all_near(&l.stroke.dashes, &src.stroke.dashes)
+        {
+            drop.push("strokes");
+        }
+        let mut corners = l.corners;
+        corners.radii = src.corners.radii;
+        if corners == src.corners && all_near(&l.corners.radii, &src.corners.radii) {
+            drop.push("corners");
+        }
+        if let Some(n) = doc.node_mut(id) {
+            for g in drop {
+                n.overrides.remove(g);
+            }
+        }
+    }
+}
+
+/// The glass frosts of `inst`'s own (its slot content, or overridden) that scaling by `k` would
+/// cap: each layer, effect index, frost and whether the layer is slot content.
+fn capped_frost(doc: &Document, inst: NodeId, k: f64) -> Vec<(NodeId, usize, f64, bool)> {
+    let content: std::collections::BTreeSet<NodeId> = slot_content(doc, inst).into_iter().flat_map(|(_, nodes)| nodes).map(|n| n.id).collect();
+    let mut out = Vec::new();
+    for i in doc.subtree(inst) {
+        let owned = content.contains(&i);
+        let Some(n) = doc.node(i).filter(|n| owned || n.overrides.contains("effects")) else { continue };
+        for (e, fx) in n.effects.iter().enumerate() {
+            if let figcraft_doc::EffectKind::Glass(g) = &fx.kind
+                && g.sanitized().frost * k > figcraft_doc::Glass::MAX_FROST * (1.0 + 1e-9)
+            {
+                out.push((i, e, g.frost, owned));
+            }
+        }
+    }
+    out
+}
+
+/// The scale instance `inst` shows main `main` at: its scale factor, or, for a scaled instance
+/// whose factor stayed 1 (scaled in a file from Figma, or before instances kept one), the one
+/// factor its box and every layer of it share against the main's layers.
+pub(super) fn drawn_scale(doc: &Document, inst: NodeId, main: NodeId) -> f64 {
+    let Some(n) = doc.node(inst) else { return 1.0 };
+    if (n.scale_factor - 1.0).abs() > 1e-9 {
+        return n.scale_factor;
+    }
+    let Some(m) = doc.node(main) else { return 1.0 };
+    if m.width <= 1e-9 || m.height <= 1e-9 {
+        return 1.0;
+    }
+    let k = n.width / m.width;
+    let same = |a: f64, b: f64| (a - b).abs() <= 1e-3 * b.abs().max(1.0);
+    if (k - 1.0).abs() <= 1e-6 || !same(n.height, k * m.height) {
+        return 1.0;
+    }
+    let layers: Vec<(&Node, &Node)> =
+        doc.subtree(inst).into_iter().skip(1).filter_map(|i| doc.node(i)).filter_map(|l| Some((l, doc.node(l.source?)?))).collect();
+    let scaled = !layers.is_empty() && layers.iter().all(|(l, s)| same(l.width, k * s.width) && same(l.height, k * s.height));
+    if scaled { k } else { 1.0 }
 }
 
 /// The slots in instance `inst` (nested instances included) holding the instance's own content:

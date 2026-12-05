@@ -76,8 +76,9 @@ impl FigApp {
     /// ([`Delivery::Pending`]): the document is saved as of then, and edits made since stay
     /// unsaved. Nothing changes for a tab closed, saved or reverted meanwhile.
     pub fn document_stored(&mut self, name: &str, file: FileSnapshot) {
+        let result = file.with_font_warning(json!({"name": name}));
         if file.delivered(&mut self.session) {
-            self.toast(i18n::trf("Saved {name}", &[("name", &name)]));
+            dialogs::file_saved(self, &result);
         }
     }
 
@@ -97,6 +98,17 @@ impl FigApp {
         self.save();
     }
 
+    /// Says a save is done, and that the file's font record may be incomplete when the save warns so.
+    pub(crate) fn toast_saved(&mut self, result: &Value) {
+        if result["warnings"].as_array().is_some_and(|w| !w.is_empty()) {
+            self.toast(i18n::tr(
+                "Saved. Some fonts may be missing from the file's font record: text is bound to font variables in too many mode combinations.",
+            ));
+        } else {
+            self.toast(i18n::tr("Saved"));
+        }
+    }
+
     pub fn save(&mut self) {
         // A branch tab saves its main file.
         let tab = figcraft_engine::branches::file_tab(&self.session);
@@ -108,8 +120,8 @@ impl FigApp {
             .and_then(|d| d.path.as_deref())
             .is_some_and(|path| !Path::new(path).extension().and_then(OsStr::to_str).is_some_and(|e| e.eq_ignore_ascii_case("fig")));
         if native_path {
-            if self.run("file.save", json!({})).is_some() {
-                self.toast(i18n::tr("Saved"));
+            if let Some(r) = self.run("file.save", json!({})) {
+                self.toast_saved(&r);
             }
         } else if let Some(name) = self.services.host_file().filter(|n| is_document_file(n)) {
             // A host-opened document is saved as the file the host gave: the host updates that file.
@@ -350,16 +362,28 @@ impl FigApp {
             return None;
         }
         let mut failed = None;
+        // A written file whose font record may be incomplete says so, as a Save does (#1025).
+        let mut incomplete = None;
         let done: Vec<_> = self.ui.auto_saving.extract_if(.., |(_, h)| h.is_finished()).collect();
         for (_, h) in done {
             let saved = match h.join() {
-                Ok((snapshot, Ok(bytes))) => snapshot.save(&mut self.session, &bytes).map(|_| ()).map_err(|e| e.to_string()),
+                Ok((snapshot, Ok(bytes))) => {
+                    let result = snapshot.with_font_warning(json!({}));
+                    let saved = snapshot.save(&mut self.session, &bytes).map_err(|e| e.to_string());
+                    if saved == Ok(true) && result.get("warnings").is_some() {
+                        incomplete = Some(result);
+                    }
+                    saved.map(|_| ())
+                }
                 Ok((_, Err(e))) => Err(e.to_string()),
                 Err(_) => Err("the file couldn't be encoded".to_string()),
             };
             if let Err(e) = saved {
                 failed.get_or_insert(e);
             }
+        }
+        if let Some(result) = incomplete {
+            self.toast_saved(&result);
         }
         failed
     }

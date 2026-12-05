@@ -572,7 +572,9 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 let name = req_string("pref.userName", p, "name")?;
                 let name: String = name.trim().chars().filter(|c| !c.is_control()).take(crate::live::MAX_NAME).collect();
+                let was_default = super::comment::user_name(s) == super::comment::DEFAULT_AUTHOR;
                 s.prefs.user_name = if name.is_empty() { super::comment::DEFAULT_AUTHOR.into() } else { name };
+                s.prefs.was_default_name |= was_default && s.prefs.user_name != super::comment::DEFAULT_AUTHOR;
                 s.live_rename();
                 Ok(json!({"name": s.prefs.user_name}))
             }

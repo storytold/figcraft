@@ -1604,6 +1604,11 @@ pub fn check_read_only(cmd: &str, before: &Document, after: &Document) -> std::r
     if !variables_unchanged(before, after) {
         return Err(READ_ONLY.into());
     }
+    // Deleting this file's own variables, collections or modes drops copies' references to them
+    // (a Figma import binds library mains to the file's variables).
+    if matches!(cmd, "variable.delete" | "variable.deleteCollection" | "variable.removeMode") {
+        return Ok(());
+    }
     let changed_remote = |id| {
         if !before.is_remote(id) && !after.is_remote(id) {
             return false;

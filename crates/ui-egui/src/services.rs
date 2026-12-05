@@ -88,6 +88,11 @@ pub trait Services {
     /// Show the file at `path` in the platform's file manager (Finder, Explorer), selected where the
     /// platform can.
     fn reveal_path(&mut self, _path: &std::path::Path) {}
+    /// Open the image file at `path` in PhotoCraft; false when PhotoCraft can't be started (not
+    /// installed, or a platform that starts no other apps).
+    fn open_in_photocraft(&mut self, _path: &std::path::Path) -> bool {
+        false
+    }
     /// The system asks for reduced motion (its accessibility setting).
     fn reduce_motion(&self) -> bool {
         false
@@ -107,6 +112,9 @@ pub trait Services {
     /// Keep the preferences now (the installed plugins or their settings changed), as the app
     /// does when it quits.
     fn save_prefs(&mut self, _prefs: &figcraft_engine::Prefs) {}
+    /// A restore of the last session begins (`on`) or has settled: the app keeps a mark meanwhile,
+    /// so a crash on the way starts the next run without restoring.
+    fn restoring(&mut self, _on: bool) {}
     /// The OS or browser language as a tag ("es-ES"), for the "system" language preference.
     fn system_language(&self) -> Option<String> {
         None

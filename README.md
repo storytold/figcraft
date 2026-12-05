@@ -283,6 +283,8 @@ Linux, and tarball), FreeBSD (x86_64 and ARM64), and web builds. For 32-bit Wind
 with both an x86 MSI and portable ZIP. Maintainers can find build, signing, and publication instructions
 in [`docs/releasing.md`](docs/releasing.md).
 
+Current prebuilt FreeBSD downloads require FreeBSD 15.1 or later; they are not compatible with FreeBSD 14.x.
+
 On macOS (11 Big Sur or later) and Linux, [Homebrew](https://brew.sh) installs the app, and `brew upgrade` keeps it current:
 
 ```sh

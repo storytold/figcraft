@@ -64,6 +64,17 @@ impl Axis {
 pub struct NamedInstance {
     pub name: String,
     pub coords: Vec<f64>,
+    /// The instance's PostScript name, when the font gives it one.
+    pub postscript: Option<String>,
+}
+
+/// Which face a family and style draw in, as a file records it ([`figcraft_doc::FontRecord`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FaceIdentity {
+    /// The face's PostScript name, or a variable face's named instance's.
+    pub postscript: Option<String>,
+    /// The font's version string ("Version 4.001").
+    pub version: Option<String>,
 }
 
 /// Normalized variation coordinates to draw a glyph with (empty = the font's default instance).
@@ -88,6 +99,8 @@ pub struct Face {
     pub style: String,
     /// The face's PostScript name ("HelveticaNeue-Bold").
     pub postscript: Option<String>,
+    /// The font's version string ("Version 4.001").
+    pub version: Option<String>,
     pub weight: u16,
     pub italic: bool,
     pub bytes: FontBytes,
@@ -209,6 +222,7 @@ impl Face {
             italic: !matches!(attrs.style, skrifa::attribute::Style::Normal) || style.to_ascii_lowercase().contains("italic"),
             weight,
             postscript: name_string(&f, StringId::POSTSCRIPT_NAME),
+            version: name_string(&f, StringId::VERSION_STRING),
             family,
             style,
             index,
@@ -494,7 +508,8 @@ fn variation_info(f: &skrifa::FontRef) -> (Vec<Axis>, Vec<NamedInstance>) {
         if coords.len() != axes.len() || coords.iter().any(|c| !c.is_finite()) || instances.iter().any(|i| norm_style(&i.name) == norm_style(&name)) {
             continue;
         }
-        instances.push(NamedInstance { name, coords });
+        let postscript = inst.postscript_name_id().and_then(|id| name_string(f, id));
+        instances.push(NamedInstance { name, coords, postscript });
     }
     (axes, instances)
 }
@@ -1098,6 +1113,15 @@ impl FontDb {
         faces.into_iter().min_by_key(|f| cost(f)).cloned()
     }
 
+    /// Which face draws `family` + `style` when this database has that very style, the face's own
+    /// or a variable face's named instance; `None` when it has only a near style or none.
+    pub fn identity(&mut self, family: &str, style: &str) -> Option<FaceIdentity> {
+        let (family, style) = self.resolve(family, style);
+        let f = self.find(&family, &style)?;
+        let postscript = if norm_style(&f.style) == norm_style(&style) { f.postscript.clone() } else { f.instance(&style)?.postscript.clone() };
+        Some(FaceIdentity { postscript, version: f.version.clone() })
+    }
+
     /// The face to draw `family` + `style` with: the family's own, else for a well-known family
     /// that isn't installed a close stand-in in the same style ([`stand_ins`]), else the default.
     pub fn find_or_stand_in(&mut self, family: &str, style: &str) -> Option<Arc<Face>> {
@@ -1634,6 +1658,11 @@ pub const EMOJI_FAMILIES: [&str; 3] = ["Apple Color Emoji", "Segoe UI Emoji", "N
 pub fn find_face(family: &str, style: &str) -> Option<Arc<Face>> {
     let mut db = db().write().unwrap_or_else(std::sync::PoisonError::into_inner);
     db.find_or_stand_in(family, style)
+}
+
+/// [`FontDb::identity`] with the global db.
+pub fn face_identity(family: &str, style: &str) -> Option<FaceIdentity> {
+    db().write().unwrap_or_else(std::sync::PoisonError::into_inner).identity(family, style)
 }
 
 /// All family names known to the global db.

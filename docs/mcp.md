@@ -414,6 +414,21 @@ ArtCraft Launcher's agents switch for FigCraft.
   blend along an edge) go to the nearest one kept. `detail` traces more pixels, keeps smaller
   specks and holds outlines closer to them. The layer is replaced, or hidden under the result with
   `keepOriginal`; one undo step. Returns `{ids}` (the groups), which become the selection.
+  `image.editInPhotoCraft {ids? (one layer), index?, path?}` (Edit in PhotoCraft) writes the
+  layer's top image fill (or fill `index`) as its original file to `path` (default a new file in
+  a `FigCraft image edits` folder only this user can reach: the temporary folder, or on Linux and the BSDs the runtime folder (`XDG_RUNTIME_DIR`) or `~/.cache`, which the write root must allow) and links the file to that fill;
+  it returns `{path, image, format}`. Linking the same fill again reopens its file. The desktop app opens the file in PhotoCraft; over MCP the
+  agent edits the file itself. `image.syncEdits` then puts every linked file saved since into its
+  fill, one undo step, keeping the fill's mode, crop and adjustments, and returns
+  `{updated: [{id, path}], errors}`. A missing file keeps its link until it is saved again; a
+  removed fill unlinks its file; fills have no identity, so when another fill of the layer shows the
+  image and the layer's fills changed since, no fill is guessed: the save waits until its fill can be
+  told apart again (an undo that brings the fills back puts it in) or is linked again. Linking without a
+  different `path` reopens the file when it is the layer's only link of that image that lost its
+  fill; with several, none is guessed: the fill gets a new file and the waiting saves stay in theirs.
+  A different `path` links the fill to that file instead, and the waiting save is no longer taken
+  in. A file holding a save not taken in yet is never written over: such a `path` is refused. A file written by a batch that fails is not
+  taken in as a save. A file that can't be decoded yet is read again at its next save. The desktop app runs it when it notices the save.
 - Text props (`fontFamily`, `fontStyle`, `fontSize`, `lineHeight`, `letterSpacing`, `textDecoration`,
   `textCase`, `textFills`, `fontVariations`…) apply to the whole layer, or to chars `start`..`end`
   when given (`text.style {id, start, end, …}` does the same). Styled ranges come back as
@@ -426,7 +441,17 @@ ArtCraft Launcher's agents switch for FigCraft.
   undo step; it returns `{calculated: [{id, text}], skipped: [{id, reason}]}` and is refused when
   none of the text is an expression.
   `text.missingFonts` lists the families the document names that aren't installed
-  (`{families: [{family, layers, source}]}`); their text draws in a fallback font. On the desktop,
+  (`{families: [{family, layers, source}]}`); their text draws in a fallback font.
+  `text.usedFonts` lists each family and style the text is set in (a layer or text style
+  bound to font family, style or weight variables in each of their modes), with what the file recorded
+  about it, as the file was when it was opened (`recorded: {postscript, version, source}`), the face here (`here`,
+  null when this computer lacks that style) and how they compare (`match`: `exact` when every
+  field the file recorded is the same here, `otherVersion` when one differs or can't be read here, `installed` when the file recorded nothing to compare, or `missing`). Saving
+  writes a new record to the file for every font the text uses (the open document keeps the one
+  it was opened with); a font this computer lacks keeps what the file had (#1025). `complete` is
+  false when a layer or text style's font variables have more than 4,096 mode combinations: only
+  that many are tried, so the list may be short; saving then keeps the file's other records and
+  its result carries a `warnings` entry saying the font record may be incomplete. On the desktop,
   `font.download {family}` installs a family whose `source` isn't null (Google Fonts, Noto) from
   the font store, in the background: pinned, checksum-verified files into the Craft apps' shared
   font folder. It works only while the user has allowed downloading fonts, which only the user can
@@ -1072,9 +1097,19 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
 - `pref.autoSave {on?}`: files that have a path save themselves a few seconds after they change
   (off by default; the desktop app's timer does it, so scripts still call `file.save`).
 - `pref.startOnHome {on?}`: the desktop app starts on the Home screen instead of reopening the
-  files open when it last quit (off by default; with nothing to reopen it starts on the Home screen
-  too; files named on the command line still open, and with nothing open `--control` starts in a new
-  file, so control callers have a document).
+  windows and tabs open when it last quit (off by default; with nothing to reopen it starts on the
+  Home screen too; files named on the command line still open, and with nothing open `--control`
+  starts in a new file, so control callers have a document). The Home screen then offers Restore
+  last session.
+- `session.restore {session?}`: opens the windows and tabs the desktop app was left with again. Without
+  `session` it restores the last run's session when this run started without it (else the one kept
+  with the preferences); with one, `{windows: [{tabs: [{path, branch?} | {server, file}, page?,
+  view?: [cx, cy, zoom]], front?, rect?, maximized?, fullscreen?}]}`, those tabs open in that order
+  with their page and view. Returns `{windows, opened, joining (your online files on their way from
+  their servers), missing (names of files that are gone)}`; a file open already is used as it is.
+  Headless there are no windows and no preferences file, so pass `session`: every window's tabs open
+  in the one session, and the first window's front tab is the active document. Attached,
+  `inspect_ui` reports the kept session as `session.saved`.
 - `pref.language {language: system|en|bs|cs|ru|es|es-419|fr|de|pt-BR|ja|ka|ko|sv|vi|zh-Hans|zh-Hant|…}`: the app's interface language, applied live ("system":
   the OS or browser language; a language without a catalog shows English). Command ids, labels and
   every result stay English.
@@ -1705,9 +1740,15 @@ and read state are its own, it can edit and delete only its own messages, and it
 `"agent": true` in `comment.list` (the app shows an **Agent** label by the name); the user's name in
 Preferences is unchanged. It is set once per connection, so no command needs `author`; an `author`
 param still wins. In the app, comments act as the name from Preferences (`pref.userName {name}`,
-default "You"); only a message's author can edit or delete it. `@Name` in a message mentions
-someone (`comment.people` lists the names used in the file: everyone who wrote or reacted, and
-every name a message @mentions, once each in any case; and, as `you`, who is acting).
+default "You"); only a message's author can edit or delete it. A first desktop start takes the
+operating system account's name into that preference instead of "You"; the CLI, this server and a
+`--control` run never ask the account (a `--control` run keeps a name already saved in Preferences),
+so what an agent signs is the same on every machine. Threads signed or `@You`-mentioned from before a profile took a real
+name stay in that person's Mine filter (and `@You` reports `you`); a file can't say which "You"
+wrote a message, so editing, deleting, reacting and read marks still go by the name a message was
+signed with. `@Name` in a
+message mentions someone (`comment.people` lists the names used in the file: everyone who wrote or
+reacted, and every name a message @mentions, once each in any case; and, as `you`, who is acting).
 
 Read state is kept per name: a new message is unread for everyone but its author;
 `comment.markRead {id? | link?, read?}` marks one thread (or, without `id`, all of them) read or

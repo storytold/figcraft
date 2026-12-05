@@ -118,6 +118,10 @@ pub struct DocState {
     pub(crate) on_disk: Option<library::Stamp>,
     /// A failed external refresh and its next automatic retry (transient, never saved).
     pub refresh_failure: Option<cmd::file::RefreshFailure>,
+    /// Image fills being edited in another app (`image.editInPhotoCraft`; not saved).
+    pub(crate) image_edits: Vec<cmd::image::ImageEdit>,
+    /// The stamp each edited image file had when FigCraft last wrote it (not saved).
+    pub(crate) image_writes: BTreeMap<String, file_access::Stamp>,
     /// Where each page's view was left in this session (its centre and zoom; see
     /// [`Self::open_page`]; not saved).
     pub(crate) page_views: BTreeMap<NodeId, (f64, f64, f64)>,
@@ -189,6 +193,8 @@ impl DocState {
             images_left_in_file: None,
             on_disk: None,
             refresh_failure: None,
+            image_edits: Vec::new(),
+            image_writes: BTreeMap::new(),
             page_views: BTreeMap::new(),
             fit_when_sized: true,
         };

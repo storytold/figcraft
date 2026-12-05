@@ -59,6 +59,11 @@ pub struct Prefs {
     pub language: String,
     /// The name comments are signed with (and whose comments count as yours).
     pub user_name: String,
+    /// This profile signed as the default name ("You") before a real name replaced it, so messages,
+    /// reads and reactions under the default are its own (`cmd::comment::legacy_default`). Off for a
+    /// profile that never was the default, so a shared file's "You" messages aren't someone else's to
+    /// edit.
+    pub was_default_name: bool,
     /// Reduce motion: the interface's own animations are off (the system's setting turns them off
     /// too). Prototype transitions still play.
     pub reduce_motion: bool,
@@ -96,6 +101,10 @@ pub struct Prefs {
     /// Recently opened or saved files, newest first (File ▸ Open recent; at most
     /// [`cmd::file::MAX_RECENT`]).
     pub recent_files: Vec<String>,
+    /// The recent files this run removed (Remove from recents, Clear, or gone from disk), not kept:
+    /// another app window's copy of the list doesn't bring them back when the desktop app saves.
+    #[serde(skip)]
+    pub forgotten_recents: Vec<String>,
     /// The files open when the desktop app last quit, in tab order: the next start opens them again
     /// ([`Session::reopen_files`](crate::Session::reopen_files)).
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -103,6 +112,9 @@ pub struct Prefs {
     /// Which of [`open_files`](Self::open_files) was in front.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub front_file: Option<String>,
+    /// The windows and tabs open now, kept as they change: the next start opens them again
+    /// ([`restore`](crate::restore)), unless [`start_on_home`](Self::start_on_home).
+    pub session: crate::restore::SavedSession,
     /// Where each file was left when its tab closed or the app quit, the most recently left first,
     /// at most [`MAX_FILE_VIEWS`](crate::MAX_FILE_VIEWS): opening it again shows that page at that
     /// view ([`Session::remember_views`](crate::Session::remember_views)).
@@ -207,6 +219,7 @@ impl Default for Prefs {
             pages_height: None,
             language: "system".into(),
             user_name: cmd::comment::DEFAULT_AUTHOR.into(),
+            was_default_name: false,
             reduce_motion: false,
             nav_bar_auto_hide: false,
             ui_scale: 1.0,
@@ -218,8 +231,10 @@ impl Default for Prefs {
             plugin_directory: None,
             publish_server: live::DEFAULT_SERVER.into(),
             recent_files: Vec::new(),
+            forgotten_recents: Vec::new(),
             open_files: Vec::new(),
             front_file: None,
+            session: Default::default(),
             file_views: Vec::new(),
             online_files: Vec::new(),
             joined_files: Vec::new(),

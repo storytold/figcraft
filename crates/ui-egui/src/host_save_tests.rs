@@ -141,3 +141,24 @@ fn exports_are_never_document_saves() {
     assert_eq!(downloads.lock().unwrap().as_slice(), ["Rectangle.png"]);
     assert!(app.session.ds().unwrap().is_dirty(), "an export saves nothing");
 }
+
+/// #1025: a host-confirmed save of a file whose font record may be incomplete says so too.
+#[test]
+fn a_host_confirmed_save_says_when_its_font_record_may_be_incomplete() {
+    let (mut app, documents, _) = confirming();
+    let s = &mut app.session;
+    let text = s.execute("text.create", &json!({"text": "Hamburgefonstiv", "x": 0, "y": 0})).unwrap()["id"].clone();
+    let text = figcraft_engine::params::id_of(&text).unwrap();
+    // Two collections of 65 modes: more combinations than a save checks.
+    let modes: Vec<String> = (0..65).map(|i| format!("M{i}")).collect();
+    for (collection, var, key) in [("Families", "Family", "fontFamily"), ("Styles", "Style", "fontStyle")] {
+        s.execute("variable.createCollection", &json!({"name": collection, "modes": modes})).unwrap();
+        s.execute("variable.create", &json!({"collection": collection, "name": var, "type": "string", "value": "Regular"})).unwrap();
+        let id = s.doc().unwrap().variables.get(var).unwrap().id.clone();
+        s.doc_mut().unwrap().get_mut(text).unwrap().bound.insert(key.into(), id);
+    }
+    app.save_as_dialog();
+    let (name, file) = documents.borrow_mut().remove(0);
+    app.document_stored(&name, file);
+    assert!(toast(&app).starts_with("Saved Original.figcraft. Some fonts may be missing"), "{}", toast(&app));
+}

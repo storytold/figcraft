@@ -90,7 +90,7 @@ impl FileSnapshot {
     }
 
     /// The document as written to the file at `path` (it opens on its opening page, library links
-    /// relative to its folder) and its thumbnail.
+    /// relative to its folder, the faces its text is set in recorded) and its thumbnail.
     fn prepared(&self, path: Option<&str>) -> (Document, Option<Vec<u8>>) {
         let mut doc = (*self.doc).clone();
         let opening = doc.pages.iter().copied().find(|&p| matches!(doc.get(p).map(|n| &n.kind), Ok(NodeKind::Page { opening: true, .. })));
@@ -98,6 +98,7 @@ impl FileSnapshot {
         if let Some(path) = path {
             crate::library::relate_links(&mut doc, path);
         }
+        crate::fonts::record(&mut doc);
         let thumb = thumbnail(&doc);
         (doc, thumb)
     }
@@ -115,6 +116,12 @@ impl FileSnapshot {
         write(path, bytes)?;
         ds.note_on_disk();
         Ok(self.saved_as_of(s))
+    }
+
+    /// `out`, the result of saving this snapshot, with a warning when the file couldn't record
+    /// every font its text uses ([`crate::fonts::records_every_font`]).
+    pub fn with_font_warning(&self, out: Value) -> Value {
+        with_font_warning(&self.doc, out)
     }
 
     /// The bytes of this snapshot reached their destination some time after it was taken (a page
@@ -224,7 +231,8 @@ fn save_to(s: &mut Session, path: Option<String>, overwrite: bool) -> Result<Val
         let bytes = FileSnapshot::of(ds).encode()?;
         // The download can still be refused: the caller marks the file saved once it was delivered.
         let name = format!("{}.figcraft", ds.doc.name);
-        return Ok(json!({"name": name, "bytes": bytes.len(), "data": base64::engine::general_purpose::STANDARD.encode(&bytes)}));
+        let out = json!({"name": name, "bytes": bytes.len(), "data": base64::engine::general_purpose::STANDARD.encode(&bytes)});
+        return Ok(with_font_warning(&ds.doc, out));
     };
     check_destination(s, i, &path, overwrite)?;
     save_native(s, i, path, overwrite)
@@ -244,12 +252,23 @@ fn save_native(s: &mut Session, i: usize, path: String, _overwrite: bool) -> Res
     let snapshot = named_snapshot(ds, &path);
     let bytes = snapshot.encode_at(Some(&path))?;
     write(&path, &bytes)?;
+    let snapshot_doc = snapshot.doc.clone();
     ds.doc = snapshot.doc;
     ds.path = Some(path.clone());
     ds.note_on_disk();
     mark_saved(s, &json!({}))?;
     remember(s, &path);
-    Ok(json!({"path": path, "bytes": bytes.len()}))
+    Ok(with_font_warning(&snapshot_doc, json!({"path": path, "bytes": bytes.len()})))
+}
+
+/// `out`, a save's result, with a warning when the file couldn't record every font `doc` uses
+/// ([`crate::fonts::records_every_font`]).
+fn with_font_warning(doc: &Document, mut out: Value) -> Value {
+    if !crate::fonts::records_every_font(doc) {
+        out["warnings"] =
+            json!(["the file's font record may be incomplete: text is bound to font variables in more mode combinations than are checked"]);
+    }
+    out
 }
 
 /// The file of the active tab (with its branch tabs) now matches what was written or delivered.
@@ -366,9 +385,10 @@ impl CompletedNativeSave {
             }
             ds.note_on_disk();
         }
+        let out = with_font_warning(&snapshot.doc, json!({"path": path, "bytes": bytes}));
         snapshot.saved_as_of(s);
         remember(s, &path);
-        json!({"path": path, "bytes": bytes})
+        out
     }
 }
 

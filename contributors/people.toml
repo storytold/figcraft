@@ -152,3 +152,6 @@ sync_github_name = true
 real_name = "Bryton Cooper"
 display_name = "Bryton Cooper"
 sync_github_name = true
+
+[people.johanneswilm]
+real_name = "Johannes Wilm"

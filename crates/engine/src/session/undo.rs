@@ -14,6 +14,8 @@ struct GroupDocCheckpoint {
     redo: Vec<HistoryEntry>,
     limit: usize,
     group_step: Option<usize>,
+    /// A rolled-back `image.syncEdits` must leave its saves to be taken in again.
+    image_edits: Vec<cmd::image::ImageEdit>,
 }
 
 struct GroupCheckpoint {
@@ -336,6 +338,7 @@ impl Session {
                 redo: ds.history.redo.clone(),
                 limit: ds.history.limit,
                 group_step: ds.history.group_step,
+                image_edits: ds.image_edits.clone(),
             })
             .collect();
         let before = GroupCheckpoint {
@@ -380,6 +383,8 @@ impl Session {
                 ds.history.undo = saved.undo;
                 ds.history.limit = saved.limit;
                 ds.history.group_step = saved.group_step;
+                ds.image_edits = saved.image_edits;
+                cmd::image::forget_own_writes(ds);
             }
         }
         self.active = before.active;

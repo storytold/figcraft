@@ -51,6 +51,8 @@ impl FigApp {
             windows: windows::Windows::default(),
             window_requests: Vec::new(),
             waiting: Vec::new(),
+            monitors: Vec::new(),
+            restore: crate::restore::Restore::default(),
             pending_dialog: None,
             ui_context: None,
             automation_roots: None,
@@ -191,6 +193,7 @@ impl FigApp {
             windows::repaint_others(self, &ctx);
         }
         windows::show(self, &ctx);
+        crate::restore::keep(self, &ctx);
         // The injected batch was applied by the frame that took it. A discarded sizing pass keeps
         // its acknowledgement for the presented pass but never replays the input (its side effects
         // already happened and would otherwise duplicate).

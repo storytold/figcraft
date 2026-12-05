@@ -146,21 +146,31 @@ fn library_keys(msg: &Kv, json: &mut Value) {
 /// 0–1 bend when it is at most 1, and the reach of the bend (the depth) when it is larger;
 /// `bevelSize` is that reach when the radius is the bend.
 fn glass_settings(msg: &Kv, json: &mut Value) {
+    fn glasses<'a, 's>(effects: &'a Kv<'s>) -> Vec<&'a Kv<'s>> {
+        effects.list().iter().filter(|e| e.get("type").and_then(Kv::str) == Some("GLASS")).collect()
+    }
     let mut by_id: std::collections::BTreeMap<String, Vec<&Kv>> = std::collections::BTreeMap::new();
     for n in msg.get("nodeChanges").map(Kv::list).unwrap_or_default() {
         let Some(id) = node_id(n) else { continue };
-        let glasses: Vec<&Kv> =
-            n.get("effects").map(Kv::list).unwrap_or_default().iter().filter(|e| e.get("type").and_then(Kv::str) == Some("GLASS")).collect();
-        if !glasses.is_empty() {
-            by_id.insert(id, glasses);
+        if let Some(effects) = n.get("effects").map(glasses).filter(|g| !g.is_empty()) {
+            by_id.insert(id.clone(), effects);
+        }
+        // An instance's effect override on a layer of its copy, under that copy's expanded id (an
+        // empty list too: the override took the component layer's glass away).
+        for row in n.get("symbolData").and_then(|d| d.get("symbolOverrides")).map(Kv::list).unwrap_or_default() {
+            let Some(effects) = row.get("effects") else { continue };
+            let path: Option<Vec<String>> =
+                row.get("guidPath").and_then(|p| p.get("guids")).map(Kv::list).unwrap_or_default().iter().map(origin).collect();
+            if let Some(path) = path.filter(|p| !p.is_empty()) {
+                by_id.insert(format!("I{id};{}", path.join(";")), glasses(effects));
+            }
         }
     }
     if by_id.is_empty() {
         return;
     }
     each_tree_layer(json, &mut |layer| {
-        let Some(id) = layer.get("id").and_then(Value::as_str) else { return };
-        let Some(src) = by_id.get(id) else { return };
+        let Some(src) = layer.get("id").and_then(Value::as_str).and_then(|id| glass_source(&by_id, id)) else { return };
         let Some(effects) = layer.get_mut("effects").and_then(Value::as_array_mut) else { return };
         let mut i = 0;
         for effect in effects.iter_mut() {
@@ -212,6 +222,26 @@ fn node_id(n: &Kv) -> Option<String> {
     origin(n.get("guid")?)
 }
 
+/// The glass effects a mapped layer takes: an override set by the outermost instance its expanded id
+/// passes through (`I9:1;5:2;1:3`, then `I5:2;1:3`), else its component layer's own.
+fn glass_source<'a, V>(by_id: &'a std::collections::BTreeMap<String, V>, id: &str) -> Option<&'a V> {
+    let path = id.strip_prefix('I').unwrap_or(id);
+    let mut rest = Some(path);
+    while let Some(suffix) = rest.filter(|r| r.contains(';')) {
+        if let Some(src) = by_id.get(&format!("I{suffix}")) {
+            return Some(src);
+        }
+        rest = suffix.split_once(';').map(|(_, r)| r);
+    }
+    by_id.get(own_guid(id))
+}
+
+/// The guid of the file layer a mapped layer comes from. An expanded copy's id is its path of
+/// guids joined by `;`, the component layer's last, and it carries that layer's settings too.
+fn own_guid(id: &str) -> &str {
+    id.rsplit(';').next().unwrap_or(id)
+}
+
 /// Variant properties a layer binds to string variables (`Mode` → the Color Scheme variable), from
 /// a `RESOLVE_VARIANT` expression on `VARIANT_PROPERTIES`.
 fn variant_props(n: &Kv) -> Vec<(String, String)> {
@@ -259,10 +289,7 @@ fn variant_bindings(msg: &Kv, json: &mut Value) {
         return;
     }
     each_tree_layer(json, &mut |layer| {
-        // An expanded copy's id is its path of guids joined by `;`, the component layer's last.
-        let Some(props) = layer.get("id").and_then(Value::as_str).and_then(|id| by_id.get(id.rsplit(';').next().unwrap_or(id))).cloned() else {
-            return;
-        };
+        let Some(props) = layer.get("id").and_then(Value::as_str).and_then(|id| by_id.get(own_guid(id))).cloned() else { return };
         let Some(object) = layer.as_object_mut() else { return };
         let bound = object.entry("boundVariables").or_insert_with(|| serde_json::json!({}));
         let Some(bound) = bound.as_object_mut() else { return };
@@ -990,19 +1017,24 @@ mod glass_settings_tests {
 
     #[test]
     fn a_fig_glass_keeps_its_light_refraction_and_bevel() {
+        let notice_glass = || {
+            glass(vec![
+                ("specularAngle", num(45.0)),
+                ("specularIntensity", num(0.6)),
+                ("chromaticAberration", num(0.0)),
+                ("refractionRadius", num(0.67)),
+                ("bevelSize", num(1.0)),
+            ])
+        };
+        // Instance 1:10 of the component holding Mode overrides its copy's glass with Notice's.
+        let overridden =
+            Kv::Object(vec![("guidPath", Kv::Object(vec![("guids", Kv::Array(vec![guid(3)]))])), ("effects", Kv::Array(vec![notice_glass()]))]);
+        let instance = Kv::Object(vec![("guid", guid(10)), ("symbolData", Kv::Object(vec![("symbolOverrides", Kv::Array(vec![overridden]))]))]);
         let msg = Kv::Object(vec![(
             "nodeChanges",
             Kv::Array(vec![
-                node(
-                    2,
-                    glass(vec![
-                        ("specularAngle", num(45.0)),
-                        ("specularIntensity", num(0.6)),
-                        ("chromaticAberration", num(0.0)),
-                        ("refractionRadius", num(0.67)),
-                        ("bevelSize", num(1.0)),
-                    ]),
-                ),
+                node(2, notice_glass()),
+                instance,
                 node(
                     3,
                     glass(vec![
@@ -1020,7 +1052,11 @@ mod glass_settings_tests {
                 {"id": "1:2", "name": "Notice", "type": "FRAME", "relativeTransform": [[1, 0, 0], [0, 1, 0]], "size": {"x": 40, "y": 20},
                  "effects": [{"type": "GLASS", "radius": 80}]},
                 {"id": "1:3", "name": "Mode", "type": "FRAME", "relativeTransform": [[1, 0, 0], [0, 1, 0]], "size": {"x": 40, "y": 20},
-                 "effects": [{"type": "GLASS", "radius": 8}]}
+                 "effects": [{"type": "GLASS", "radius": 8}]},
+                {"id": "I9:1;1:3", "name": "Mode copy", "type": "FRAME", "relativeTransform": [[1, 0, 0], [0, 1, 0]], "size": {"x": 40, "y": 20},
+                 "effects": [{"type": "GLASS", "radius": 8}]},
+                {"id": "I1:10;1:3", "name": "Overridden copy", "type": "FRAME", "relativeTransform": [[1, 0, 0], [0, 1, 0]], "size": {"x": 40, "y": 20},
+                 "effects": [{"type": "GLASS", "radius": 80}]}
             ]}
         ]}});
         glass_settings(&msg, &mut json);
@@ -1039,6 +1075,10 @@ mod glass_settings_tests {
         // 80 is a percent, not an intensity past full.
         assert!(mode.light_intensity < 1.0 && mode.light_intensity > notice.light_intensity);
         assert!(notice.frost > mode.frost);
+        // A placed component's expanded copy draws its glass as the component layer does.
+        assert_eq!(pane("Mode copy"), mode);
+        // A copy whose instance overrides its glass draws the override's.
+        assert_eq!(pane("Overridden copy"), notice);
     }
 }
 
