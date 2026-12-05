@@ -895,6 +895,14 @@ pub enum EffectKind {
     Transform3D(Transform3D),
 }
 
+impl EffectKind {
+    /// Whether this is a 3D-space effect: one a preserved 3D container may carry. Perspective
+    /// joins it when that effect lands.
+    pub fn is_3d(&self) -> bool {
+        matches!(self, Self::Transform3D(_))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Effect {
     #[serde(flatten)]

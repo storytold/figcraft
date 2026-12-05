@@ -737,10 +737,26 @@ pub(super) fn effect_add(s: &mut Session, p: &Value) -> Result<Value> {
             Effect::of_type(&ty).ok_or_else(|| bad("effect.add", format!("unknown effect type `{ty}`")))?
         }
     };
-    for i in req_targets("effect.add", s, p)? {
-        s.doc_mut()?.get_mut(i)?.effects.push(e.clone());
+    let mut warnings = Vec::new();
+    let targets = req_targets("effect.add", s, p)?;
+    for &i in &targets {
+        refuse_effect_on_preserved_3d("effect.add", s, i, &e)?;
     }
-    ok()
+    for i in targets {
+        s.doc_mut()?.get_mut(i)?.effects.push(e.clone());
+        warnings.extend(s.doc_mut()?.enforce_preserve_3d_upwards(i));
+    }
+    if warnings.is_empty() { ok() } else { Ok(json!({"ok": true, "warnings": warnings})) }
+}
+
+/// Refuse a non-3D effect on a layer that preserves its 3D children (such a layer only carries
+/// 3D-space effects).
+pub(super) fn refuse_effect_on_preserved_3d(cmd: &str, s: &Session, id: NodeId, e: &Effect) -> Result<()> {
+    if e.kind.is_3d() || !s.doc()?.preserves_3d_children(id) {
+        return Ok(());
+    }
+    let n = s.doc()?.node(id).ok_or_else(|| bad(cmd, format!("no layer {id}")))?;
+    Err(bad(cmd, format!("layer {} “{}” preserves 3D, so it only takes 3D effects (3D transform; Perspective when it lands)", n.id, n.name)))
 }
 
 /// Copy effect `index` (the top one by default) of the first target into the clipboard.
@@ -765,7 +781,12 @@ pub(super) fn effect_paste(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Disabled(CMD.into(), "no copied effect".into()));
     };
     let at = opt_index(CMD, p, "index")?;
-    for id in req_targets(CMD, s, p)? {
+    let mut warnings = Vec::new();
+    let targets = req_targets(CMD, s, p)?;
+    for &id in &targets {
+        refuse_effect_on_preserved_3d(CMD, s, id, &e)?;
+    }
+    for id in targets {
         let n = s.doc_mut()?.get_mut(id)?;
         match at {
             Some(i) => {
@@ -775,6 +796,7 @@ pub(super) fn effect_paste(s: &mut Session, p: &Value) -> Result<Value> {
             }
             None => n.effects.push(e.clone()),
         }
+        warnings.extend(s.doc_mut()?.enforce_preserve_3d_upwards(id));
     }
-    ok()
+    if warnings.is_empty() { ok() } else { Ok(json!({"ok": true, "warnings": warnings})) }
 }

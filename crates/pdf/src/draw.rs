@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use figcraft_color::{BlendMode, Gradient, GradientKind, ImagePaint, ImageScaleMode, Paint, PaintKind, PatternPaint};
-use figcraft_doc::{Document, EffectKind, MaskType as DocMaskType, Node, NodeId, NodeKind, StrokeAlign};
-use figcraft_geom::{Affine, BezPath, Rect, Shape};
+use figcraft_doc::{Document, EffectKind, MaskType as DocMaskType, Node, NodeId, NodeKind, StrokeAlign, node_scene_xf};
+use figcraft_geom::{Affine, BezPath, Rect, SceneXf, Shape};
 
 use crate::raster::Raster;
 use krilla::geom::{Path, PathBuilder, Size, Transform};
@@ -242,15 +242,15 @@ impl<'a> Exporter<'a> {
         if self.opts.print.cmyk && self.masking == 0 { Ink::Cmyk } else { Ink::Rgb }
     }
 
-    /// Draw node `id`; `parent_xf` maps its parent's space to PDF page space. `as_mask` draws a
+    /// Draw node `id`; `parent` maps its parent's space to PDF page space. `as_mask` draws a
     /// mask layer itself (into a soft mask).
-    pub(crate) fn node(&mut self, s: &mut Surface, id: NodeId, parent_xf: Affine, depth: usize, as_mask: bool) {
+    pub(crate) fn node(&mut self, s: &mut Surface, id: NodeId, parent: SceneXf, depth: usize, as_mask: bool) {
         // What the renderer draws for this layer (images of its effects, pattern cells) and its
         // pattern sources go on from its depth: one cap for the whole export (#1082).
-        figcraft_render::at_layer_depth(depth, || self.layer(s, id, parent_xf, depth, as_mask));
+        figcraft_render::at_layer_depth(depth, || self.layer(s, id, parent, depth, as_mask));
     }
 
-    fn layer(&mut self, s: &mut Surface, id: NodeId, parent_xf: Affine, depth: usize, as_mask: bool) {
+    fn layer(&mut self, s: &mut Surface, id: NodeId, parent: SceneXf, depth: usize, as_mask: bool) {
         if depth > MAX_DEPTH {
             return;
         }
@@ -259,11 +259,11 @@ impl<'a> Exporter<'a> {
         if !n.visible || !above(n.opacity, 0.0) || (n.is_mask && !as_mask) {
             return;
         }
+        let (xf, child) = node_scene_xf(parent, n);
         // Turned away with its back face hidden, or edge-on: the layer paints nothing.
-        if n.transform_3d_hidden() {
+        if n.transform_3d_hidden_in(xf) {
             return;
         }
-        let xf = parent_xf * n.render_transform();
         if !affine_ok(xf) {
             return;
         }
@@ -303,7 +303,7 @@ impl<'a> Exporter<'a> {
         if let Some(b) = &back {
             self.place_raster(s, b, 1.0, BlendMode::Normal);
         }
-        self.content(s, n, xf, depth, shadows.as_ref().map_or(&[], |sh| sh.inner.as_slice()));
+        self.content(s, n, xf, child, depth, shadows.as_ref().map_or(&[], |sh| sh.inner.as_slice()));
         if op < 1.0 {
             s.pop();
         }
@@ -317,11 +317,11 @@ impl<'a> Exporter<'a> {
 
     /// Fills, `inner` shadows (over the fills, under the children and strokes), children
     /// (clipped), strokes and text of a node, without opacity/effects.
-    fn content(&mut self, s: &mut Surface, n: &Node, xf: Affine, depth: usize, inner: &[Raster]) {
+    fn content(&mut self, s: &mut Surface, n: &Node, xf: Affine, child: SceneXf, depth: usize, inner: &[Raster]) {
         let (w, h) = (n.width, n.height);
         match &n.kind {
             NodeKind::Page { .. } | NodeKind::Group => {
-                self.children(s, n, xf, depth);
+                self.children(s, n, child, depth);
                 // A group's inner shadows lie over its layers.
                 self.place_inner(s, inner);
             }
@@ -396,11 +396,11 @@ impl<'a> Exporter<'a> {
                         });
                         if let Some(cp) = clip {
                             s.push_clip_path(&cp, &FillRule::NonZero);
-                            self.children(s, n, xf, depth);
+                            self.children(s, n, child, depth);
                             s.pop();
                         }
                     } else {
-                        self.children(s, n, xf, depth);
+                        self.children(s, n, child, depth);
                     }
                 }
                 if !strokes_under {
@@ -410,23 +410,23 @@ impl<'a> Exporter<'a> {
         }
     }
 
-    fn children(&mut self, s: &mut Surface, n: &Node, xf: Affine, depth: usize) {
+    fn children(&mut self, s: &mut Surface, n: &Node, child: SceneXf, depth: usize) {
         let doc = self.doc;
         let kids = &n.children;
         for run in doc.paint_runs(n) {
             let Some(&c) = kids.get(run.start) else { continue };
             if doc.node(c).is_some_and(|cn| cn.is_mask && cn.visible) {
                 // Everything above the mask (until the next mask) shows through its alpha.
-                self.masked(s, c, kids.get(run.start + 1..run.end).unwrap_or(&[]), xf, depth);
+                self.masked(s, c, kids.get(run.start + 1..run.end).unwrap_or(&[]), child, depth);
             } else {
-                self.node(s, c, xf, depth + 1, false);
+                self.node(s, c, child, depth + 1, false);
             }
         }
     }
 
     /// `content` drawn through mask layer `mask_id`: its alpha or luminance (a soft mask drawn from
     /// the mask layer, so vector, gradient and image masks all work), or its outline (a clip path).
-    fn masked(&mut self, s: &mut Surface, mask_id: NodeId, content: &[NodeId], xf: Affine, depth: usize) {
+    fn masked(&mut self, s: &mut Surface, mask_id: NodeId, content: &[NodeId], parent: SceneXf, depth: usize) {
         let Some(m) = self.doc.node(mask_id).filter(|_| !content.is_empty()) else { return };
         let kind = match m.mask_type {
             DocMaskType::Vector => {
@@ -434,12 +434,13 @@ impl<'a> Exporter<'a> {
                 let mut plain = m.clone();
                 plain.is_mask = false;
                 let clip = figcraft_render::subtree_outline(self.doc, &plain, depth + 1).and_then(|(mut p, r)| {
-                    p.apply_affine(xf * m.render_transform());
+                    let (mxf, _) = node_scene_xf(parent, &plain);
+                    p.apply_affine(mxf);
                     Some((to_path(&p)?, rule(r)))
                 });
                 if let Some((cp, r)) = clip {
                     s.push_clip_path(&cp, &r);
-                    self.draw_all(s, content, xf, depth);
+                    self.draw_all(s, content, parent, depth);
                     s.pop();
                 }
                 return;
@@ -451,19 +452,19 @@ impl<'a> Exporter<'a> {
             let mut sb = s.stream_builder();
             let mut ms = sb.surface();
             self.masking += 1;
-            self.node(&mut ms, mask_id, xf, depth + 1, true);
+            self.node(&mut ms, mask_id, parent, depth + 1, true);
             self.masking -= 1;
             ms.finish();
             sb.finish()
         };
         s.push_mask(Mask::new(stream, kind));
-        self.draw_all(s, content, xf, depth);
+        self.draw_all(s, content, parent, depth);
         s.pop();
     }
 
-    fn draw_all(&mut self, s: &mut Surface, ids: &[NodeId], xf: Affine, depth: usize) {
+    fn draw_all(&mut self, s: &mut Surface, ids: &[NodeId], parent: SceneXf, depth: usize) {
         for c in ids {
-            self.node(s, *c, xf, depth + 1, false);
+            self.node(s, *c, parent, depth + 1, false);
         }
     }
 
@@ -587,7 +588,7 @@ impl<'a> Exporter<'a> {
             let depth = figcraft_render::layer_depth() + 1;
             let _ = figcraft_render::pattern::nested(|| {
                 for (tx, ty) in &cell.tiles {
-                    self.node(&mut ps, src.id, Affine::translate((*tx, *ty)) * Affine::scale(cell.scale) * unrotated, depth, false);
+                    self.node(&mut ps, src.id, SceneXf::Flat(Affine::translate((*tx, *ty)) * Affine::scale(cell.scale) * unrotated), depth, false);
                 }
                 Some(())
             });

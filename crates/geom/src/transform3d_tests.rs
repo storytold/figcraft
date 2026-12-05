@@ -408,6 +408,46 @@ fn local_rotation_uses_the_clockwise_z_sense() {
 }
 
 #[test]
+fn the_3d_matrix_projects_like_the_affine() {
+    let cases = [([0.0, 0.0, 0.0], 0.0), ([45.0, 30.0, 15.0], 12.0), ([90.0, 0.0, 0.0], -8.0), ([180.0, 60.0, 0.0], 3.0)];
+    for (rotation, depth) in cases {
+        for origin in [[0.0, 0.0], [50.0, 50.0], [100.0, 25.0]] {
+            let matrix = transform_3d_matrix(rotation, depth, origin, W, H).project();
+            let affine = transform_3d_affine(rotation, depth, origin, W, H);
+            for corner in corners() {
+                assert_point_near(matrix * corner, affine * corner, "the 4×4 effect projects like the 2D affine");
+            }
+        }
+    }
+}
+
+#[test]
+fn composing_in_3d_differs_from_projecting_each_layer() {
+    // A parent tilted about X and a child tilted about Y: keeping Z between them is not the same
+    // as projecting the parent first and the child inside that projection.
+    let parent = transform_3d_matrix([45.0, 0.0, 0.0], 0.0, [50.0, 50.0], W, H);
+    let child = transform_3d_matrix([0.0, 45.0, 0.0], 0.0, [50.0, 50.0], W, H);
+    let preserved = (parent * child).project();
+    let flattened = parent.project() * child.project();
+    assert!(
+        corners().iter().any(|p| ((preserved * *p) - (flattened * *p)).hypot() > 1.0),
+        "composing in 3D keeps a different shape than flattening each layer"
+    );
+}
+
+#[test]
+fn a_scene_transform_keeps_z_until_projected() {
+    let space = SceneXf::Space(transform_3d_matrix([90.0, 0.0, 0.0], 0.0, [50.0, 50.0], W, H));
+    let projected = space.project();
+    // A point above the origin is moved in Z, not painted at its flat place.
+    let top = space.map_point(Point::new(50.0, 0.0));
+    assert!((top.y - 50.0).abs() < 1e-9, "the X=90 plane is edge-on in Y: {top:?}");
+    assert!(projected.determinant().abs() < 1e-9, "the projected plane is edge-on");
+    let moved = space.translate(10.0, 20.0).map_point(Point::new(50.0, 50.0));
+    assert!((moved.x - 60.0).abs() < 1e-9 && (moved.y - 70.0).abs() < 1e-9, "translate moves the scene: {moved:?}");
+}
+
+#[test]
 fn z_origin_is_clamped_to_the_layer_box() {
     // Out-of-box origins clamp to the edges, exactly as the affine's pivot does.
     for (raw, clamped) in [([-20.0, -30.0], [0.0, 0.0]), ([150.0, 150.0], [100.0, 100.0])] {

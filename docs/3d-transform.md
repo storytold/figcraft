@@ -84,15 +84,53 @@ zero at edge-on angles and negative when the front face is turned away.
 
 ### Local space and nesting
 
-The effect acts in the layer's local space, after its ordinary 2D transform:
+The effect acts in the layer's local space, after its ordinary 2D transform. How a child's effect
+composes depends on the **Preserve 3D** choice of the layer that contains it:
 
-```text
-screen = parent_render_transform * node.transform * effect_3d_affine * local_point
-```
+- **Keep nested layers 3D** (the default): the parent is a 3D container. Its children's 2D and 3D
+  matrices compose in the parent's space and project once:
 
-The parent term is composed the same way up the tree, so effects nest by the ordinary transform
-rule: a parent's 3D effect carries its children as one group, and a child's own effect acts inside
-the parent's projected space. The layer tree itself does not change; no synthetic group is inserted.
+  ```text
+  screen = project(parent_3d * child_3d * local_point)
+  ```
+
+  A child tilted about Y inside a parent tilted about X therefore follows the parent's 3D space;
+  two 45° tilts about the same axis compose to 90° and the child turns edge-on.
+
+- **Turn into flat plane**: each layer projects on its own and the parent's projected plane carries
+  the result, as before:
+
+  ```text
+  screen = project(parent_3d) * project(child_3d) * local_point
+  ```
+
+  The children are then a flat picture on the parent's plane.
+
+The parent term is composed the same way up the tree. The layer tree itself does not change; no
+synthetic group is inserted, and the choice is stored on the containing layer.
+
+### Preserve 3D
+
+A layer that contains a 3D-transformed descendant shows a **Preserve 3D** subsection under
+**Effects**. It has two states:
+
+| State | What it does |
+|---|---|
+| **Keep nested layers 3D** | Keeps the descendants' Z in this layer's 3D space, so their rotations and Depth compose before projection. This is the default. |
+| **Turn into flat plane** | Projects the descendants onto this layer's plane, one layer at a time. |
+
+While a layer keeps nested 3D, it may carry only 3D-space effects: **3D transform** now, and
+**Perspective** when that effect lands. Choosing **Keep nested layers 3D** removes any other effects
+from the layer in the same undo step. Adding, setting, pasting or applying a style with another
+effect is refused, and the Effects add and type menus offer only 3D transform. Choosing **Turn into
+flat plane** makes the ordinary effect list available again; effects removed when 3D was kept do not
+come back on their own.
+
+The restriction follows the 3D content: a layer with no 3D descendant is not restricted even if its
+toggle says **Keep nested layers 3D**. Adding the first 3D effect to a child of such a layer removes
+the parent's non-3D effects and reports them as warnings. An intermediate layer set to **Turn into
+flat plane** is a boundary: the layers above it do not see the 3D below it, and it owns that 3D for
+the Preserve 3D subsection.
 
 The layer's ordinary X/Y position, width, height and 2D rotation are unchanged. Layout, constraints
 and the Design panel's bounds keep using the 2D transform, while the canvas, render bounds and the
@@ -142,6 +180,9 @@ Adding, editing, reordering and removing the effect are ordinary undo steps. Dup
 copies the effect and its values, and copying and pasting an effect carries it to another layer.
 Non-finite rotation, depth, origin or box values are replaced by safe defaults when the projection
 is computed.
+
+A layer's **Preserve 3D** choice is stored as `preserve_3d` on the layer; the default (`true`) is
+left out of the file, so a file without the field keeps nested 3D as 3D.
 
 ## Floating panel
 
@@ -202,10 +243,14 @@ marqueed.
 ## Depth order
 
 When direct children of one parent have visible 3D effects, they paint in ascending projected
-centre Z (farthest first), with stable document order for ties. Page-level siblings and same-parent
-lists use the same rule. A list whose layers come from different parents keeps the caller's order,
-because local Z values from different parents are not comparable. Clicks, hover and the "Select
-layer" list follow the same order, so the layer painted on top is the layer a click picks.
+centre Z (farthest first), with stable document order for ties. In a parent that keeps nested 3D,
+every direct child is sorted by its centre Z composed through the preserved space, even when the
+child has no 3D effect of its own: the parent's rotation can put otherwise flat siblings at
+different depths. A parent set to a flat plane sorts only when a child has a visible 3D effect.
+Page-level siblings and same-parent lists use the same rule. A list whose layers come from
+different parents keeps the caller's order, because local Z values from different parents are not
+comparable. Clicks, hover and the "Select layer" list follow the same order, so the layer painted
+on top is the layer a click picks.
 
 A visible mask run is a fixed paint unit: its content is depth-sorted inside the run, but the run
 stays where it is in document order. A plain block between masks is also one unit. This means a 3D
@@ -218,9 +263,8 @@ mixed-parent exports keep the caller's order.
 
 ## Known limitations of this slice
 
-- **No perspective control.** The projection is orthographic only. Whether a perspective control
-  exists in the reference product was not established by the behaviour notes; this slice defines
-  none.
+- **No perspective control yet.** The projection is orthographic only. Perspective is planned next;
+  the preserved-3D effect limit already reserves its place beside 3D transform.
 - **Depth order is approximate.** It sorts whole layers by their centres; intersecting planes,
   nested 3D descendants, mask-run barriers and a parent tilted past 90° can still paint in the
   wrong order. See [Depth order](#depth-order).
@@ -229,8 +273,18 @@ mixed-parent exports keep the caller's order.
 - **The cube preview is our own illustration.** It is draggable and follows the rotation, but it is
   not a literal render of the layer; only its layer face is filled and the other faces are
   transparent.
-- **No synthetic "3D space" group.** Nested 3D composes through the ordinary parent chain and the
-  layer tree is left alone.
+- **No synthetic "3D space" group.** Preserve 3D is a flag on the containing layer, so the layer
+  tree is left alone. The reference product inserts a `3D space` group in some cases; FigCraft
+  does not.
+- **A preserved parent's clip and masks are 2D.** Children are clipped to the parent's projected
+  outline, not to a clipping plane in 3D, so a child that tilts out of the parent's plane can be
+  cut off earlier than it would be in a true 3D scene.
+- **A hidden parent still hides its preserved 3D subtree.** A parent whose own plane is edge-on or
+  turned away stops its children from painting, even though a child rotated relative to it could
+  face the viewer. Per-layer visibility through a preserved space is not modelled yet.
+- **The effect limit is enforced on edits, not on externally written files.** Opening a file that
+  already carries a non-3D effect on a layer that keeps nested 3D is left as written until the
+  layer is edited or the effect list is set again.
 - **Selection handles and the size badge stay on the flat box.** Click hit testing, the solid
   outline and marquee follow the projected shape, but the dashed transform box, corner handles and
   size badge use the layer's 2D transform, as observed. Auto layout and constraints likewise keep
@@ -249,20 +303,27 @@ This page was written from the implementation and its tests in this branch, not 
 session in the running app. The automated tests are:
 
 - `crates/geom/src/transform3d_tests.rs`: the projection, pivot, edge-on and back-face determinants,
-  projected Z, Depth, non-finite inputs, and `rotate_euler_local` against the observed
-  `[60,60,0]` + local-X `+160.8° → [-154.86,-54.87,-29.67]` and the following `-16.35°` step.
+  projected Z, Depth, non-finite inputs, `rotate_euler_local` against the observed
+  `[60,60,0]` + local-X `+160.8° → [-154.86,-54.87,-29.67]` and the following `-16.35°` step, the
+  4×4 effect matrix projecting like the affine, and 3D composition differing from flattening each
+  layer.
 - `crates/doc/src/transform3d_tests.rs`: the render transform staying separate from the 2D transform,
   2D rotation composing outside the effect, hidden back faces, render bounds, page render bounds, a
-  parent carrying its children, projected hit testing and marquee selection, and depth-aware
-  `paint_order_3d` picking.
+  parent carrying its children, projected hit testing and marquee selection, depth-aware
+  `paint_order_3d` picking, the default-on/flat serialization of Preserve 3D, composed vs flattened
+  world transforms, effect removal on the 3D-only state, and depth sorting through a preserved
+  parent.
 - `crates/render/src/transform3d_tests.rs`: painted area, edge-on, back face, 2D and 3D composition,
   the pivot, layer-level depth order for group and page siblings, mask content, ties and
-  mixed-parent lists.
+  mixed-parent lists; a child's rotation composing inside a preserved parent, and two same-axis
+  tilts turning edge-on rather than multiplying their cosines.
 - `crates/engine/src/effects_tests.rs`: add, set, defaults, multi-selection, duplicate, undo/redo,
-  copy/paste and rejecting unknown fields.
+  copy/paste, rejecting unknown fields, the 3D-only effect limit, and removing a preserved parent's
+  other effects when it or a child gains 3D.
 - `crates/pdf/src/transform3d_tests.rs`, `crates/svg/src/transform3d_tests.rs` and
-  `crates/engine/src/export_behaviour_tests.rs`: PDF keeps the projected vector shape; SVG writes
-  the flat layer and `file.export` warns; PNG and PDF do not add the SVG warning.
+  `crates/engine/src/export_behaviour_tests.rs`: PDF keeps the projected vector shape and composes
+  a preserved parent's child in 3D; SVG writes the flat layer and `file.export` warns; PNG and PDF
+  do not add the SVG warning.
 - `crates/format/src/fig/export_tests.rs`, `crates/format/src/penpot/export_tests.rs` and
   `crates/vectordrawable/src/transform3d_tests.rs`: the effect is left out with a warning and no
   invented field, while a plain layer gets no 3D warning.
@@ -271,7 +332,8 @@ session in the running app. The automated tests are:
 - `crates/ui-egui/src/widgets/origin_grid.rs` and `crates/ui-egui/src/transform3d_panel_tests.rs`:
   the 3×3 preset mapping, click/keyboard selection, the floating panel opening and closing, reset,
   mixed values, per-layer edits, the back-face switch, the cube preview's horizontal/vertical
-  drag, origin-on-face placement, identity face, taller layout and the reverse angle scrub.
+  drag, origin-on-face placement, identity face, taller layout, the reverse angle scrub, and the
+  Preserve 3D switch keeping or flattening nested 3D and removing other effects.
 - `crates/ui-egui/src/canvas/gizmo3d_tests.rs` and `crates/ui-egui/src/canvas/outline_tests.rs`:
   the three true projected rings and their identity/rotated orientations, hover/active glow and
   thickness, smooth tangential ring drags that compose a local-axis rotation while the dragged ring

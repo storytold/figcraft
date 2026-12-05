@@ -72,12 +72,14 @@ const STROKE_REACH: f64 = 2.5;
 /// Whether `pt` hits `n` itself; in `outline` mode (nothing filled on the canvas) a shape only where
 /// its outline is.
 fn hits_node_itself(doc: &Document, id: NodeId, n: &Node, pt: Point, tol: f64, outline: bool, image: ImageCoverage) -> bool {
+    // Hit where the renderer draws the layer: 3D transform effects project it, through a parent
+    // that preserves 3D as well.
+    let xf = doc.world_render_transform(id);
     // A face turned away with Backface off, or seen edge-on, is not drawn and can't be clicked.
-    if n.transform_3d_hidden() {
+    if n.transform_3d_hidden_in(xf) {
         return false;
     }
-    // Hit where the renderer draws the layer: 3D transform effects project it.
-    let inv = doc.world_render_transform(id).inverse();
+    let inv = xf.inverse();
     let lp = inv * pt;
     // Tolerance in local units (approximate under scale).
     let tol_l = tol;
@@ -202,7 +204,7 @@ pub fn masked_out(doc: &Document, parent: &Node, c: NodeId, pt: Point) -> bool {
 /// Whether mask `id` draws at `pt` (its shape, or for a group or frame what its layers draw).
 fn covers(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize) -> bool {
     depth < 512
-        && !n.transform_3d_hidden()
+        && !n.transform_3d_hidden_in(doc.world_render_transform(id))
         && (hits_node_itself(doc, id, n, pt, 0.0, false, None)
             || n.children.iter().any(|c| doc.node(*c).is_some_and(|k| k.visible && !k.is_mask && covers(doc, *c, k, pt, depth + 1))))
 }
@@ -297,7 +299,7 @@ fn hit_rec(
         return None;
     }
     // A layer whose 3D effect hides its face draws nothing, nor do its children: nothing to hit.
-    if n.transform_3d_hidden() {
+    if n.transform_3d_hidden_in(doc.world_render_transform(id)) {
         return None;
     }
     if let NodeKind::Section { contents_hidden: true } = n.kind {
@@ -360,7 +362,7 @@ pub fn layers_at_opts(
         out: &mut Vec<(NodeId, usize)>,
     ) {
         let Some(n) = doc.node(id) else { return };
-        if !n.visible || n.locked && !opts.locked || n.transform_3d_hidden() || depth > 512 {
+        if !n.visible || n.locked && !opts.locked || n.transform_3d_hidden_in(doc.world_render_transform(id)) || depth > 512 {
             return;
         }
         let clips = n.clip && n.kind.is_frame_like();
@@ -514,12 +516,12 @@ fn marquee_outline(n: &Node) -> Option<BezPath> {
 /// Whether the marquee touches layer `id`: its projected box overlaps `rect` (inclusive, so lines
 /// and zero-size marquees count) and, for a rotated shape, its outline in page space does too.
 fn marquee_touches(doc: &Document, id: NodeId, n: &Node, rect: Rect) -> bool {
-    // A face turned away with Backface off, or seen edge-on, is not drawn and can't be marqueed.
-    if n.transform_3d_hidden() {
-        return false;
-    }
     // Test where the renderer draws the layer: 3D transform effects project its box.
     let xf = doc.world_render_transform(id);
+    // A face turned away with Backface off, or seen edge-on, is not drawn and can't be marqueed.
+    if n.transform_3d_hidden_in(xf) {
+        return false;
+    }
     let bounds = figcraft_geom::transform_rect_bbox(xf, n.local_rect());
     let box_hit = bounds.x0 <= rect.x1 && bounds.x1 >= rect.x0 && bounds.y0 <= rect.y1 && bounds.y1 >= rect.y0;
     if !box_hit

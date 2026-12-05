@@ -395,7 +395,99 @@ fn an_invisible_mask_does_not_block_the_depth_order() {
 }
 
 #[test]
+fn a_flattening_layer_stops_the_3d_search() {
+    let mut d = Document::new("3d boundary");
+    let page = d.first_page().unwrap();
+    let outer = d.create(page, NodeKind::Frame, "Outer", 0.0, 0.0, 300.0, 300.0).unwrap();
+    let inner = d.create(outer, NodeKind::Frame, "Inner", 0.0, 0.0, 200.0, 200.0).unwrap();
+    let child = d.create(inner, NodeKind::Rectangle, "Child", 0.0, 0.0, 100.0, 100.0).unwrap();
+    d.get_mut(child).unwrap().effects.push(effect(rotation(30.0, 0.0, 0.0)));
+
+    d.get_mut(inner).unwrap().preserve_3d = false;
+    assert!(!d.has_3d_descendant(outer), "a flat layer keeps its 3D children to itself");
+    assert!(d.has_3d_descendant(inner), "the flat layer owns the 3D below it");
+    assert!(!d.preserves_3d_children(inner), "a flat layer is not limited to 3D effects");
+
+    d.get_mut(inner).unwrap().preserve_3d = true;
+    assert!(d.has_3d_descendant(outer), "preserving the middle layer lets the outer one see the 3D");
+}
+
+#[test]
 fn an_unknown_parent_has_no_children_in_depth_order() {
     let d = Document::new("empty");
     assert!(d.paint_order_3d(NodeId(9999)).is_empty());
+}
+
+#[test]
+fn a_layer_preserves_3d_by_default_and_can_turn_flat() {
+    let mut d = Document::new("3d preserve");
+    let page = d.first_page().unwrap();
+    let frame = d.create(page, NodeKind::Frame, "Frame", 0.0, 0.0, 200.0, 200.0).unwrap();
+    let child = d.create(frame, NodeKind::Rectangle, "Child", 50.0, 50.0, 100.0, 100.0).unwrap();
+    d.get_mut(child).unwrap().effects.push(effect(rotation(30.0, 0.0, 0.0)));
+
+    assert!(d.node(frame).unwrap().preserve_3d, "a new container preserves 3D");
+    assert!(d.has_3d_descendant(frame));
+    assert!(d.preserves_3d_children(frame));
+
+    d.get_mut(frame).unwrap().preserve_3d = false;
+    assert!(!d.preserves_3d_children(frame), "turning flat lifts the effect limit");
+    let flat = serde_json::to_value(d.node(frame).unwrap()).unwrap();
+    assert_eq!(flat.get("preserve_3d"), Some(&serde_json::Value::Bool(false)), "only the flat choice is written");
+
+    d.get_mut(frame).unwrap().preserve_3d = true;
+    let kept = serde_json::to_value(d.node(frame).unwrap()).unwrap();
+    assert!(kept.get("preserve_3d").is_none(), "the default is left out of the file");
+}
+
+#[test]
+fn a_preserved_parent_composes_its_childs_3d_before_projecting() {
+    let mut d = Document::new("3d composition");
+    let page = d.first_page().unwrap();
+    let parent = d.create(page, NodeKind::Frame, "Parent", 0.0, 0.0, 200.0, 200.0).unwrap();
+    let child = d.create(parent, NodeKind::Rectangle, "Child", 50.0, 50.0, 100.0, 100.0).unwrap();
+    d.get_mut(parent).unwrap().effects.push(effect(rotation(45.0, 0.0, 0.0)));
+    d.get_mut(child).unwrap().effects.push(effect(rotation(0.0, 45.0, 0.0)));
+
+    let parent_m = d.node(parent).unwrap().render_matrix_3d();
+    let child_m = d.node(child).unwrap().render_matrix_3d();
+    let preserved = d.world_render_transform(child);
+    assert_eq!(preserved, (parent_m * child_m).project(), "the child's rotation composes in the parent's 3D space");
+
+    d.get_mut(parent).unwrap().preserve_3d = false;
+    let flattened = d.world_render_transform(child);
+    assert_eq!(flattened, parent_m.project() * child_m.project(), "turning flat projects each layer on its own");
+    assert_ne!(preserved, flattened, "the two nesting modes differ");
+}
+
+#[test]
+fn a_preserved_3d_container_drops_its_other_effects() {
+    let mut d = Document::new("3d effects");
+    let page = d.first_page().unwrap();
+    let frame = d.create(page, NodeKind::Frame, "Frame", 0.0, 0.0, 200.0, 200.0).unwrap();
+    let child = d.create(frame, NodeKind::Rectangle, "Child", 0.0, 0.0, 100.0, 100.0).unwrap();
+    d.get_mut(child).unwrap().effects.push(effect(rotation(20.0, 0.0, 0.0)));
+    {
+        let n = d.get_mut(frame).unwrap();
+        n.effects.push(Effect::drop_shadow());
+        n.effects.push(Effect::transform_3d());
+    }
+    let removed = d.enforce_preserve_3d(frame);
+    assert_eq!(removed, vec!["Drop shadow"]);
+    assert_eq!(d.node(frame).unwrap().effects.len(), 1);
+    assert!(d.node(frame).unwrap().effects[0].kind.is_3d(), "only the 3D effect stays");
+}
+
+#[test]
+fn a_preserved_parent_sorts_children_by_composed_z() {
+    let mut d = Document::new("3d nested order");
+    let page = d.first_page().unwrap();
+    let frame = d.create(page, NodeKind::Frame, "Frame", 0.0, 0.0, 200.0, 200.0).unwrap();
+    let top = d.create(frame, NodeKind::Rectangle, "Top", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let bottom = d.create(frame, NodeKind::Rectangle, "Bottom", 0.0, 100.0, 100.0, 100.0).unwrap();
+    d.get_mut(frame).unwrap().effects.push(effect(rotation(-90.0, 0.0, 0.0)));
+
+    assert_eq!(d.paint_order_3d(frame), vec![bottom, top], "the upper child is nearer after the parent's negative X turn");
+    d.get_mut(frame).unwrap().preserve_3d = false;
+    assert_eq!(d.paint_order_3d(frame), vec![top, bottom], "flat children keep document order");
 }

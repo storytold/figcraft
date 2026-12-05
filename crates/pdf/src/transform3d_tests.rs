@@ -61,3 +61,28 @@ fn a_3d_rotation_exports_a_foreshortened_vector_shape() {
     );
     assert!(!String::from_utf8_lossy(&tilted_pdf).contains("/Subtype/Image"), "the tilted square stays a vector drawing");
 }
+
+#[test]
+fn a_preserved_parent_composes_its_childs_3d_in_pdf() {
+    let scene = |preserve: bool| {
+        let mut d = Document::new("pdf nested 3d");
+        let p = d.first_page().unwrap();
+        let parent = d.create(p, NodeKind::Frame, "Parent", 0.0, 0.0, 300.0, 300.0).unwrap();
+        let child = d.create(parent, NodeKind::Rectangle, "Child", 0.0, 0.0, 300.0, 300.0).unwrap();
+        d.get_mut(child).unwrap().fills = vec![Paint::solid(Color::from_hex("FF0000").unwrap())];
+        d.get_mut(parent).unwrap().effects =
+            vec![Effect { kind: EffectKind::Transform3D(Transform3D { rotation: [45.0, 0.0, 0.0], ..Transform3D::default() }), visible: true }];
+        d.get_mut(child).unwrap().effects =
+            vec![Effect { kind: EffectKind::Transform3D(Transform3D { rotation: [0.0, 45.0, 0.0], ..Transform3D::default() }), visible: true }];
+        d.get_mut(parent).unwrap().preserve_3d = preserve;
+        (d, p)
+    };
+    let (preserved, pp) = scene(true);
+    let (flat, fp) = scene(false);
+    let preserved_pdf = export_pdf(&preserved, &[pp], &PdfOptions::default()).unwrap();
+    let flat_pdf = export_pdf(&flat, &[fp], &PdfOptions::default()).unwrap();
+    let a = inflated(&preserved_pdf);
+    let b = inflated(&flat_pdf);
+    assert_ne!(a, b, "preserving 3D projects the composed child, not the flattened one");
+    assert!(!String::from_utf8_lossy(&preserved_pdf).contains("/Subtype/Image"), "the preserved child stays vector");
+}

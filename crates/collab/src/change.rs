@@ -188,6 +188,7 @@ node_props! {
     Board => board,
     ScaleFactor => scale_factor,
     Motion => motion,
+    Preserve3d => preserve_3d,
 }
 
 /// A document-level property. Lists of entries with ids (styles, comments, variable collections,

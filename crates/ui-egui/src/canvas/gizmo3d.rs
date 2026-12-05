@@ -20,7 +20,7 @@
 use egui::{Color32, Pos2, Shape, Stroke, Vec2};
 use figcraft_doc::{Document, EffectKind, Node, NodeId, Transform3D};
 use figcraft_engine::tools::ToolId;
-use figcraft_geom::{Point, rotate_euler_local, rotation_matrix};
+use figcraft_geom::{Point, SceneXf, rotate_euler_local, rotation_matrix};
 use serde_json::json;
 
 use super::handles::PINK;
@@ -214,15 +214,28 @@ pub(crate) fn projected(app: &FigApp, doc: &Document, id: NodeId) -> Option<Geom
     let origin = pivot(n, effect);
     let rotation = rotation_matrix(effect.rotation);
     let depth = if effect.depth.is_finite() { effect.depth } else { 0.0 };
-    // The effect's depth translation in the layer's plane, as `transform_3d_affine` carries it.
-    let depth_offset = (rotation[0][2] * depth, rotation[1][2] * depth);
-    // The layer's 2D transform up to the page, without the effect's own 2×2 projection.
-    let base = doc.parent_render_transform(id) * n.transform;
-    let to_screen = |p: Point| {
-        let q = base * p;
-        app.to_screen(q.x, q.y)
+    // The layer's 2D transform up to the page, without the effect's own projection. A parent that
+    // preserves 3D keeps its space: the depth and ring Z then turn with it before projecting.
+    let base = doc.parent_scene_transform(id);
+    let [a, b, c, d, e, f] = n.transform.as_coeffs();
+    let to_page = |p: [f64; 3]| {
+        let local = [e + a * p[0] + c * p[1], f + b * p[0] + d * p[1], p[2]];
+        match base {
+            SceneXf::Flat(xf) => xf * Point::new(local[0], local[1]),
+            SceneXf::Space(m) => {
+                let q = m.transform_point(local);
+                Point::new(q[0], q[1])
+            }
+        }
     };
-    let centre = to_screen(Point::new(origin.x + depth_offset.0, origin.y + depth_offset.1));
+    // A point on the effect's plane in the layer's local space: the origin plus Depth along the
+    // rotated local Z, plus the ring offset.
+    let to_gizmo = |q: [f64; 3]| {
+        let p = [origin.x + depth * rotation[0][2] + q[0], origin.y + depth * rotation[1][2] + q[1], depth * rotation[2][2] + q[2]];
+        let at = to_page(p);
+        app.to_screen(at.x, at.y)
+    };
+    let centre = to_gizmo([0.0; 3]);
     let ring = |axis: Axis| {
         (0..RING_POINTS)
             .map(|i| {
@@ -234,7 +247,7 @@ pub(crate) fn projected(app: &FigApp, doc: &Document, id: NodeId) -> Option<Geom
                     Axis::Z => [cos, sin, 0.0],
                 };
                 let q = rotated(&rotation, p);
-                to_screen(Point::new(origin.x + depth_offset.0 + q[0] * radius, origin.y + depth_offset.1 + q[1] * radius))
+                to_gizmo([q[0] * radius, q[1] * radius, q[2] * radius])
             })
             .collect()
     };

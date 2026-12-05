@@ -390,7 +390,7 @@ fn the_gizmo_is_centred_on_the_projected_origin() {
     let doc = u.app.session.doc().unwrap().clone();
     let node = doc.node(n).unwrap();
     let local = Point::new(node.width * 0.3, node.height * 0.7);
-    let page = doc.parent_render_transform(n) * node.transform * local;
+    let page = doc.parent_scene_transform(n).map_point(node.transform * local);
     let expected = u.app.to_screen(page.x, page.y);
     assert!((geometry(&u, n).centre - expected).length() < 0.5, "the rings are centred on the effect's origin");
 }

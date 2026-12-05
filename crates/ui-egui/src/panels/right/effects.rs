@@ -15,10 +15,13 @@ pub(crate) fn effects(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[Node
     let ids = sel.to_vec();
     let list = common(doc, sel, |n| n.effects.clone());
     let empty = list.as_ref().is_none_or(|l| l.is_empty());
+    // A layer that preserves 3D only takes 3D effects; its add and type menus offer those alone.
+    let restricted = ids.iter().any(|id| doc.preserves_3d_children(*id));
     let (clicked, header) = widgets::section_header_resp(ui, tr("Effects"), &[(Icon::Styles, tr("Styles")), (Icon::Plus, tr("Add effect"))], empty);
     if let Some(i) = clicked {
         if i == 1 {
-            app.run("effect.add", json!({"ids": ids, "type": "dropShadow"}));
+            let ty = if restricted { "transform3D" } else { "dropShadow" };
+            app.run("effect.add", json!({"ids": ids, "type": ty}));
         } else {
             style_picker::open(app, ui, &ids, StyleSlot::Effect);
         }
@@ -30,6 +33,7 @@ pub(crate) fn effects(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[Node
         }
     });
     style_picker::chip(app, ui, doc, &ids, StyleSlot::Effect);
+    preserve_3d_section(app, ui, doc, &ids);
     let Some(list) = list else {
         // The selected layers' effect lists differ, so no shared rows show. A 3D panel opened
         // from a shared row stays open and reads each layer's own effect for its values.
@@ -54,6 +58,9 @@ pub(crate) fn effects(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[Node
             let resp = widgets::dropdown(ui, tr(e.label()), w, None);
             menu_popup(&resp).show(|ui| {
                 for (l, ty) in Effect::TYPES {
+                    if restricted && !Effect::of_type(ty).is_some_and(|e| e.kind.is_3d()) {
+                        continue;
+                    }
                     if menu_item(ui, tr(l), "")
                         && let Some(ne) = Effect::of_type(ty)
                     {
@@ -121,6 +128,31 @@ pub(crate) fn effects(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[Node
             }
         }
     }
+}
+
+/// The **Preserve 3D** subsection: shown for selected layers that contain a 3D-transformed
+/// descendant. On keeps the children in this layer's 3D space (and limits it to 3D effects);
+/// off flattens them onto its plane.
+fn preserve_3d_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
+    let applicable: Vec<NodeId> =
+        sel.iter().copied().filter(|id| doc.node(*id).is_some_and(|n| !n.is_page()) && doc.has_3d_descendant(*id)).collect();
+    if applicable.is_empty() {
+        return;
+    }
+    widgets::section_header(ui, tr("Preserve 3D"), &[], false);
+    let values: Vec<bool> = applicable.iter().filter_map(|id| doc.node(*id)).map(|n| n.preserve_3d).collect();
+    let state = values.first().copied().filter(|first| values.iter().all(|v| v == first));
+    row(ui, 32.0, |ui| {
+        let label = match state {
+            Some(true) => tr("Keep nested layers 3D"),
+            Some(false) => tr("Turn into flat plane"),
+            None => tr("Mixed"),
+        };
+        if transform3d_panel::switch(ui, state, label, "preserve3d") {
+            let on = state.is_none_or(|v| !v);
+            app.run("node.set", json!({"ids": applicable, "props": {"preserve3D": on}}));
+        }
+    });
 }
 
 /// Salt of the flags that keep effect rows' settings open.

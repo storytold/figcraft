@@ -170,6 +170,9 @@ fn every_node_field_visited(n: &Node) {
         dev_resources: _,
         measurements: _,
         board: _,
+        // Not a delta: an instance whose 3D-preserve choice differs from its source goes in full
+        // (`encode_one_node`), so a new wire variant and version bump are not needed.
+        preserve_3d: _,
         // Not a delta: `encode_one_node` sends a node whose motion differs from its source in full.
         motion: _,
     } = n;

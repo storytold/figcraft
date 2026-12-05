@@ -12,7 +12,7 @@ use crate::styles::{CollectionId, ModeId, StyleRefs, VariableId};
 use crate::text::TextData;
 use crate::vector::VectorNetwork;
 use figcraft_color::{BlendMode, Color, Paint};
-use figcraft_geom::Affine;
+use figcraft_geom::{Affine, Mat4, SceneXf};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -489,6 +489,11 @@ pub struct Node {
     pub stroke: StrokeProps,
     #[serde(default, skip_serializing_if = "is_default")]
     pub effects: Vec<Effect>,
+    /// Keep this layer's 3D descendants in its own 3D space instead of flattening them onto its
+    /// plane. A layer that preserves 3D is limited to 3D effects (3D transform, and later
+    /// Perspective). Defaults on; files written before it read as on.
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub preserve_3d: bool,
     #[serde(default, skip_serializing_if = "is_default")]
     pub corners: Corners,
     #[serde(default, skip_serializing_if = "is_default")]
@@ -770,6 +775,7 @@ impl Node {
             strokes,
             stroke,
             effects: Vec::new(),
+            preserve_3d: true,
             corners,
             constraints: Constraints::default(),
             layout: None,
@@ -869,6 +875,25 @@ impl Node {
     /// effect, which acts in the node's local space.
     pub fn render_transform(&self) -> Affine {
         self.transform * self.transform_3d_affine()
+    }
+
+    /// This node's local→parent transform as a 4×4 matrix, keeping Z so a parent that preserves
+    /// 3D can compose it before projecting.
+    pub fn render_matrix_3d(&self) -> Mat4 {
+        let lift = Mat4::from_affine(self.transform);
+        match self.transform_3d() {
+            Some(t) => lift * figcraft_geom::transform_3d_matrix(t.rotation, t.depth, t.origin, self.width, self.height),
+            None => lift,
+        }
+    }
+
+    /// Whether this node's 3D effect shows nothing at the already-composed `content` transform:
+    /// the back face is turned away and the effect hides it, or the composed face is edge-on. A
+    /// node without a 3D effect never hides this way.
+    pub fn transform_3d_hidden_in(&self, content: Affine) -> bool {
+        let Some(t) = self.transform_3d() else { return false };
+        let determinant = content.determinant();
+        (!t.backface && determinant < 0.0) || determinant.abs() < EDGE_ON_EPSILON
     }
 
     /// Whether this node's 3D effect shows nothing: the back face is turned away and the effect
@@ -1203,6 +1228,30 @@ const MAX_EFFECT_REACH: f64 = 1e100;
 /// How close to zero a 3D effect's projected determinant counts as edge-on: the face shows no
 /// area, so nothing is drawn.
 const EDGE_ON_EPSILON: f64 = 1e-6;
+
+/// Node `n`'s projected content transform and the scene its children draw in, given the scene its
+/// parent established.
+///
+/// A flat parent projects `n`'s own 3D effect as before. A preserved (`Space`) parent composes
+/// `n`'s matrix in 3D and projects once, so Z survives until the layer is actually drawn. A node
+/// with `preserve_3d` passes the composed space on; one without flattens its children onto its own
+/// projected plane.
+pub fn node_scene_xf(parent: SceneXf, n: &Node) -> (Affine, SceneXf) {
+    let matrix = n.render_matrix_3d();
+    match parent {
+        SceneXf::Flat(p) => {
+            let content = p * matrix.project();
+            let children = if n.preserve_3d { SceneXf::Space(Mat4::from_affine(p) * matrix) } else { SceneXf::Flat(content) };
+            (content, children)
+        }
+        SceneXf::Space(space) => {
+            let composed = space * matrix;
+            let content = composed.project();
+            let children = if n.preserve_3d { SceneXf::Space(composed) } else { SceneXf::Flat(content) };
+            (content, children)
+        }
+    }
+}
 
 /// How many times its radius a drop shadow's blur reaches past the shape when everything it paints
 /// counts: three standard deviations of a blur whose deviation is half the radius.

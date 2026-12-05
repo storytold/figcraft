@@ -371,7 +371,7 @@ fn controls(ui: &mut Ui, app: &mut FigApp, targets: &[(NodeId, Effect)], i: usiz
         apply(app, targets, i, edit, &|t, v| t.origin[1] = v.clamp(0.0, 100.0));
     });
     row(ui, 32.0, |ui| {
-        if backface_switch(ui, backface, tr("Show back face"), i) {
+        if switch(ui, backface, tr("Show back face"), ("backface", i)) {
             let on = backface.is_none_or(|v| !v);
             set(app, targets, i, &|t| t.backface = on, None);
         }
@@ -383,12 +383,15 @@ fn controls(ui: &mut Ui, app: &mut FigApp, targets: &[(NodeId, Effect)], i: usiz
 /// `state` is `None` when the selection's values differ: the knob sits in the middle and screen
 /// readers announce a mixed switch. Clicking the track or label toggles it; Space and Enter do too
 /// while it has the keyboard.
-fn backface_switch(ui: &mut Ui, state: Option<bool>, label: &str, i: usize) -> bool {
+/// A small switch: a rounded track with a knob. `state` is `None` when the selection's values
+/// differ: the knob sits in the middle and screen readers announce a mixed switch. Clicking the
+/// track or label toggles it; Space and Enter do too while it has the keyboard.
+pub(crate) fn switch(ui: &mut Ui, state: Option<bool>, label: &str, id: impl std::hash::Hash + std::fmt::Debug) -> bool {
     let t = Tokens::get(ui.ctx());
     let galley = ui.painter().layout_no_wrap(label.to_string(), regular(11.0), t.text);
     let width = (SWITCH_W + 8.0 + galley.size().x).min(ui.available_width());
     let (rect, _) = ui.allocate_exact_size(vec2(width, widgets::FIELD_H), Sense::hover());
-    let resp = ui.interact(rect, Id::unique(("fx", "backface", i)), Sense::click());
+    let resp = ui.interact(rect, Id::unique(("fx", "switch", id)), Sense::click());
     // The existing toggle helper sets the name and the on/off state; AccessKit has a Switch role
     // and its mixed state, so use those for this control.
     a11y::toggle(&resp, label, state == Some(true));

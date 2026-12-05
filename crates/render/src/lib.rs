@@ -33,7 +33,7 @@ pub use tiny_skia::{FillRule, Pixmap};
 
 use figcraft_color::{Color, ColorProfile};
 use figcraft_doc::{Document, ExportFormat, NodeId, NodeKind};
-use figcraft_geom::{Affine, Rect};
+use figcraft_geom::{Affine, Mat4, Rect, SceneXf};
 
 /// Which part of a page to draw, and how big.
 #[derive(Clone, Debug)]
@@ -349,12 +349,13 @@ fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Opti
     let xf = view.transform();
     let Some(p) = doc.node(page) else { return Some(pix) };
     match opts.solo.filter(|id| *id != page && doc.page_of(*id) == Some(page)) {
-        Some(id) => draw::draw_node(&ctx, &mut pix, id, xf * parent_transform(doc, id), 0),
+        Some(id) => draw::draw_node_scene(&ctx, &mut pix, id, view_scene(doc, id, view), 0),
         None => {
             // The page's direct children are a paint run of their own: depth-ordered when any of
             // them has a visible 3D transform, document order otherwise.
-            for c in draw::depth_order(&ctx, &p.children).iter() {
-                draw::draw_node(&ctx, &mut pix, *c, xf, 0);
+            let scene = SceneXf::Flat(xf);
+            for c in draw::depth_order(&ctx, &p.children, scene).iter() {
+                draw::draw_node_scene(&ctx, &mut pix, *c, scene, 0);
             }
         }
     }
@@ -390,15 +391,19 @@ fn nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap, tim
     let depth = draw::layer_depth();
     // Ids from one parent are one paint run and depth-order; across parents the caller's order
     // stands (their local Z values are not comparable).
-    for id in draw::depth_order(&ctx, ids).iter() {
-        draw::draw_node(&ctx, pix, *id, view.transform() * parent_transform(doc, *id), depth);
+    let Some(first) = ids.first() else { return };
+    let scene = view_scene(doc, *first, view);
+    for id in draw::depth_order(&ctx, ids, scene).iter() {
+        draw::draw_node_scene(&ctx, pix, *id, view_scene(doc, *id, view), depth);
     }
 }
 
-/// The page transform of layer `id`'s parent, 3D effects included (a render follows the
-/// projected layer, and a child composes with its parent's projection).
-fn parent_transform(doc: &Document, id: NodeId) -> Affine {
-    doc.parent_render_transform(id)
+/// The page transform of layer `id`'s parent's scene under `view`, 3D effects included.
+fn view_scene(doc: &Document, id: NodeId, view: &View) -> SceneXf {
+    match doc.parent_scene_transform(id) {
+        SceneXf::Flat(a) => SceneXf::Flat(view.transform() * a),
+        SceneXf::Space(m) => SceneXf::Space(Mat4::from_affine(view.transform()) * m),
+    }
 }
 
 /// How an export draws a node by itself (see [`render_alone`]).

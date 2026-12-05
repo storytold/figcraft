@@ -6,7 +6,122 @@
 //! the layer's own box (section 12). The projection is orthographic with y-down screen
 //! coordinates and z toward the viewer, so a flat layer's 3D result is a 2D [`Affine`].
 
-use kurbo::Affine;
+use kurbo::{Affine, Point};
+
+/// A row-major 4×4 matrix over column vectors: `m * p` applies `m` to `p = [x, y, z, 1]`.
+///
+/// Orthographic 3D composition only needs the affine part, but a full 4×4 keeps the door open for
+/// a perspective effect without changing the scene walk. `project` is orthographic: it drops Z
+/// and assumes the bottom row is `[0, 0, 0, 1]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mat4(pub [[f64; 4]; 4]);
+
+impl Mat4 {
+    pub const IDENTITY: Mat4 = Mat4([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
+
+    /// A 2D affine lifted to 3D: Z passes through unchanged.
+    pub fn from_affine(a: Affine) -> Self {
+        let [a0, a1, a2, a3, a4, a5] = a.as_coeffs();
+        // kurbo stores coefficients column-major (`[a, b, c, d, e, f]` is `[[a, c, e], [b, d, f]]`).
+        Mat4([[a0, a2, 0.0, a4], [a1, a3, 0.0, a5], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]])
+    }
+
+    /// A translation in 3D.
+    pub fn translated(x: f64, y: f64, z: f64) -> Self {
+        Mat4([[1.0, 0.0, 0.0, x], [0.0, 1.0, 0.0, y], [0.0, 0.0, 1.0, z], [0.0, 0.0, 0.0, 1.0]])
+    }
+
+    /// A 3D rotation from a row-major 3×3 matrix.
+    pub fn from_rotation(r: [[f64; 3]; 3]) -> Self {
+        Mat4([[r[0][0], r[0][1], r[0][2], 0.0], [r[1][0], r[1][1], r[1][2], 0.0], [r[2][0], r[2][1], r[2][2], 0.0], [0.0, 0.0, 0.0, 1.0]])
+    }
+
+    /// The orthographic projection: drop Z and keep X/Y. Only valid while the bottom row is
+    /// `[0, 0, 0, 1]`; a future perspective effect must divide by W first.
+    pub fn project(self) -> Affine {
+        Affine::new([self.0[0][0], self.0[1][0], self.0[0][1], self.0[1][1], self.0[0][3], self.0[1][3]])
+    }
+
+    /// `p` transformed by this matrix; the returned Z is kept (a future perspective divides by it).
+    pub fn transform_point(self, p: [f64; 3]) -> [f64; 3] {
+        let [x, y, z] = p;
+        let w = self.0[3][0] * x + self.0[3][1] * y + self.0[3][2] * z + self.0[3][3];
+        let w = if w == 0.0 || !w.is_finite() { 1.0 } else { w };
+        [
+            (self.0[0][0] * x + self.0[0][1] * y + self.0[0][2] * z + self.0[0][3]) / w,
+            (self.0[1][0] * x + self.0[1][1] * y + self.0[1][2] * z + self.0[1][3]) / w,
+            (self.0[2][0] * x + self.0[2][1] * y + self.0[2][2] * z + self.0[2][3]) / w,
+        ]
+    }
+}
+
+impl std::ops::Mul for Mat4 {
+    type Output = Mat4;
+
+    /// `self * rhs`: `rhs` applies first, then `self`.
+    fn mul(self, rhs: Mat4) -> Mat4 {
+        let mut out = [[0.0; 4]; 4];
+        for (i, row) in out.iter_mut().enumerate() {
+            for (j, cell) in row.iter_mut().enumerate() {
+                *cell = (0..4).map(|k| self.0[i][k] * rhs.0[k][j]).sum();
+            }
+        }
+        Mat4(out)
+    }
+}
+
+/// A local→device scene transform: either already projected to 2D, or still in 3D.
+///
+/// `Flat` is the ordinary renderer path. `Space` is a preserved 3D container: child transforms
+/// compose in 3D and project once, so a child's rotation follows its parent's 3D space instead of
+/// being flattened onto the parent's plane.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SceneXf {
+    Flat(Affine),
+    Space(Mat4),
+}
+
+impl SceneXf {
+    /// The 2D transform this scene maps local points to.
+    pub fn project(self) -> Affine {
+        match self {
+            SceneXf::Flat(a) => a,
+            SceneXf::Space(m) => m.project(),
+        }
+    }
+
+    /// The same scene in a coordinate space moved by `(x, y)`.
+    pub fn translate(self, x: f64, y: f64) -> Self {
+        match self {
+            SceneXf::Flat(a) => SceneXf::Flat(Affine::translate((x, y)) * a),
+            SceneXf::Space(m) => SceneXf::Space(Mat4::translated(x, y, 0.0) * m),
+        }
+    }
+
+    /// A point on a layer's plane (`z = 0`) mapped into this scene.
+    pub fn map_point(self, p: Point) -> Point {
+        match self {
+            SceneXf::Flat(a) => a * p,
+            SceneXf::Space(m) => {
+                let q = m.transform_point([p.x, p.y, 0.0]);
+                Point::new(q[0], q[1])
+            }
+        }
+    }
+
+    pub fn is_flat(self) -> bool {
+        matches!(self, SceneXf::Flat(_))
+    }
+}
+
+/// The 3D affine of one node's effect as a 4×4 matrix: the same pivot, depth and rotation as
+/// [`transform_3d_affine`], kept in 3D so it can compose with a preserved parent.
+pub fn transform_3d_matrix(rotation_deg: [f64; 3], depth: f64, origin: [f64; 2], width: f64, height: f64) -> Mat4 {
+    let rotation = Mat4::from_rotation(rotation_matrix(rotation_deg));
+    let [px, py] = pivot(origin, width, height);
+    // `T(pivot) * R * T(-pivot + depth along local Z)`.
+    Mat4::translated(px, py, 0.0) * rotation * Mat4::translated(-px, -py, finite_or_zero(depth))
+}
 
 /// Orthographic projection of a 3D rotation of a flat w×h layer about `origin` (percent), with
 /// the layer plane translated by `depth` along local Z.

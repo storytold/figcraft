@@ -46,6 +46,11 @@ fn ink(p: &Pixmap) -> Option<Ink> {
     out
 }
 
+/// Whether two renders differ in any pixel.
+fn differs(a: &Pixmap, b: &Pixmap) -> bool {
+    (0..a.height()).any(|y| (0..a.width()).any(|x| px(a, x, y) != px(b, x, y)))
+}
+
 /// A 100 × 100 red rectangle at (50, 50).
 fn scene() -> (Document, NodeId) {
     let (mut d, p) = page();
@@ -72,6 +77,11 @@ fn set_depth(d: &mut Document, id: NodeId, depth: f64) {
     let effect =
         Effect { kind: EffectKind::Transform3D(Transform3D { rotation: [0.0; 3], depth, origin: [50.0, 50.0], backface: true }), visible: true };
     d.get_mut(id).unwrap().effects = vec![effect];
+}
+
+/// Keep `id`'s 3D children in its own space, or flatten them onto its plane.
+fn preserve_3d(d: &mut Document, id: NodeId, on: bool) {
+    d.get_mut(id).unwrap().preserve_3d = on;
 }
 
 /// A colour's painted RGB.
@@ -205,13 +215,25 @@ fn a_parents_3d_transform_projects_its_child_the_same_amount() {
 fn a_childs_own_3d_transform_composes_inside_the_parents() {
     let (mut d, parent, child) = nested_scene();
     set_3d(&mut d, parent, [45.0, 0.0, 0.0], [50.0, 50.0], true);
-    let parent_only = ink(&render(&d)).expect("the child under a tilted parent paints");
+    let parent_only = render(&d);
+    set_3d(&mut d, child, [0.0, 45.0, 0.0], [50.0, 50.0], true);
+    let preserved = render(&d);
+    // Composing the two rotations in 3D keeps a different visible face than flattening the child
+    // into the parent's already-projected plane, even where both cover the same bounds.
+    preserve_3d(&mut d, parent, false);
+    let flattened = render(&d);
+    assert!(differs(&preserved, &flattened), "preserving 3D composes the child's rotation before projecting");
+    assert!(differs(&preserved, &parent_only), "the child's own tilt changes the face");
+}
+
+#[test]
+fn two_tilts_about_the_same_axis_are_edge_on_when_preserved() {
+    let (mut d, parent, child) = nested_scene();
+    set_3d(&mut d, parent, [45.0, 0.0, 0.0], [50.0, 50.0], true);
     set_3d(&mut d, child, [45.0, 0.0, 0.0], [50.0, 50.0], true);
-    let composed = ink(&render(&d)).expect("a child tilted inside a tilted parent paints");
-    assert!(composed.width().abs_diff(parent_only.width()) <= 2, "{composed:?} against {parent_only:?}: a second vertical tilt keeps the width");
-    // Two 45° tilts about the same axis compose orthographically, so the child's face is shorter
-    // than the parent's projection of it by more than rounding.
-    assert!(composed.height() * 10 < parent_only.height() * 8, "{composed:?} against {parent_only:?}: the child's own tilt compresses it further");
+    assert!(ink(&render(&d)).is_none(), "two 45° X tilts compose to 90°: the child is edge-on");
+    preserve_3d(&mut d, parent, false);
+    assert!(ink(&render(&d)).is_some(), "flattening each layer multiplies their cosines instead");
 }
 
 #[test]

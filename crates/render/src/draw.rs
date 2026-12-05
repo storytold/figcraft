@@ -6,8 +6,8 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use figcraft_color::{BlendMode, Paint, PaintKind};
-use figcraft_doc::{Document, EffectKind, Node, NodeId, NodeKind, StrokeAlign, StrokeJoin};
-use figcraft_geom::{Affine, BezPath, Rect, Shape};
+use figcraft_doc::{Document, EffectKind, Node, NodeId, NodeKind, StrokeAlign, StrokeJoin, node_scene_xf};
+use figcraft_geom::{Affine, BezPath, Rect, SceneXf, Shape};
 use tiny_skia::{FillRule, FilterQuality, IntRect, Mask, MaskType, Pixmap, PixmapPaint, Transform};
 
 use crate::backdrop::{self, Under};
@@ -891,13 +891,18 @@ pub(crate) fn toned(ctx: &Ctx, n: &Node) -> Option<Box<Node>> {
 
 /// Draw node `id` onto `pix`, where `parent_xf` maps the parent's space to `pix` pixels.
 pub fn draw_node(ctx: &Ctx, pix: &mut Pixmap, id: NodeId, parent_xf: Affine, depth: usize) {
+    draw_node_scene(ctx, pix, id, SceneXf::Flat(parent_xf), depth);
+}
+
+/// [`draw_node`] with a parent that may still be a preserved 3D space.
+pub fn draw_node_scene(ctx: &Ctx, pix: &mut Pixmap, id: NodeId, parent: SceneXf, depth: usize) {
     if let Some(n) = ctx.doc.node(id) {
-        draw_layer(ctx, pix, n, parent_xf, depth);
+        draw_layer(ctx, pix, n, parent, depth);
     }
 }
 
-/// [`draw_node`] for a node already looked up.
-fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: usize) {
+/// [`draw_node_scene`] for a node already looked up.
+fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent: SceneXf, depth: usize) {
     let toned = toned(ctx, n);
     let n = toned.as_deref().unwrap_or(n);
     // Its drop shadows as drawn: an unclipped frame's without their spread.
@@ -912,22 +917,36 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     if n.is_mask || n.opacity <= 0.0 && n.visible {
         return;
     }
+    let (xf, child) = node_scene_xf(parent, n);
     if !n.visible {
         // Outline mode can show hidden layers too (nothing of them is culled: a hidden layer
         // isn't counted in its parent's bounds).
         if outline && ctx.outline.hidden {
-            draw_outline(&Ctx { outline_mode: true, ..*ctx }, pix, n, parent_xf * n.render_transform(), depth);
+            draw_outline(&Ctx { outline_mode: true, ..*ctx }, pix, n, xf, depth);
         }
         return;
     }
     // Turned away with its back face hidden, or edge-on: the layer's fill paints nothing. Its
     // outline still shows while it is selected or drawn in outline mode (below).
-    if n.transform_3d_hidden() && !outline {
+    if n.transform_3d_hidden_in(xf) && !outline {
         return;
     }
-    let xf = parent_xf * n.render_transform();
     let (pw, ph) = (pix.width(), pix.height());
-    let local = bounds_within(ctx.doc, n, to_page(ctx, xf), 0, ctx.lod.then_some(ctx.scale), Some(ctx.bounds)).0;
+    let page_xf = to_page(ctx, xf);
+    // A preserved 3D subtree can paint outside the flat composition's bounds. Measure it where the
+    // renderer draws it (in page space) and map that back into this layer's local plane, so an
+    // opacity or effect layer is not sized to a smaller flat projection.
+    let preserved_bounds = if n.preserve_3d && ctx.doc.has_3d_descendant(id) {
+        let world = ctx.doc.world_render_transform(id);
+        let det = world.determinant();
+        (det.is_finite() && det.abs() > 1e-12)
+            .then(|| ctx.doc.world_render_bounds(id))
+            .flatten()
+            .map(|r| figcraft_geom::transform_rect_bbox(world.inverse(), r))
+    } else {
+        None
+    };
+    let local = preserved_bounds.unwrap_or_else(|| bounds_within(ctx.doc, n, page_xf, 0, ctx.lod.then_some(ctx.scale), Some(ctx.bounds)).0);
     let dev = device_rect(xf, local);
     // Effects that read outside (blur) need a margin when culling. Absurd effects (a spread or
     // blur of millions of pixels) keep a sane layer: what lies further off reads as empty.
@@ -945,7 +964,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         return;
     }
     if !needs_layer(n) {
-        draw_content(ctx, pix, n, xf, depth, None);
+        draw_content(ctx, pix, n, xf, child, depth, None);
         return;
     }
     // Isolated layer covering the node's paint bounds, clipped to the visible area + margin. Its
@@ -967,7 +986,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
                 composite(pix, at, &sh, 1.0, s.blend);
             }
         }
-        draw_content(ctx, pix, n, xf, depth, None);
+        draw_content(ctx, pix, n, xf, child, depth, None);
         return;
     }
     let view = match &cast_outline {
@@ -990,6 +1009,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     let Some(_held) = crate::layer_budget::Held::take(lw, lh, 1) else { return };
     let Some(mut layer) = Pixmap::new(lw, lh) else { return };
     let lxf = Affine::translate((-f64::from(lx), -f64::from(ly))) * xf;
+    let lchild = child.translate(-f64::from(lx), -f64::from(ly));
     let shape = node_outline(ctx.doc, n);
     // Background blur and glass: the whole backdrop under the layer (every surface below this
     // one, composited), through the shape, under the content.
@@ -1033,7 +1053,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         let over_back = first_back.as_ref().filter(|_| casts).map(|b| Under::new(b, (0, 0), Some(&under)));
         let content_under = over_back.as_ref().unwrap_or(&under);
         let sub = Ctx { under: Some(content_under), casting: ctx.casting || through, ..*ctx };
-        draw_content(&sub, &mut layer, n, lxf, depth, has_inner.then_some(&inner as &dyn Fn(&mut Pixmap)));
+        draw_content(&sub, &mut layer, n, lxf, lchild, depth, has_inner.then_some(&inner as &dyn Fn(&mut Pixmap)));
     }
     // A group is no outline of its own: its inner shadows are cast from around what its layers
     // draw together, over them.
@@ -1145,7 +1165,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
             }
         };
         let has_inner = shape.is_some() && n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::InnerShadow(_)));
-        draw_content(ctx, pix, n, xf, depth, has_inner.then_some(&inner as &dyn Fn(&mut Pixmap)));
+        draw_content(ctx, pix, n, xf, child, depth, has_inner.then_some(&inner as &dyn Fn(&mut Pixmap)));
         return;
     }
     composite(pix, (lx, ly), &layer, op, n.blend);
@@ -1429,14 +1449,14 @@ fn fill_outline(ctx: &Ctx, pix: &mut Pixmap, n: &Node, paints: &[Paint], path: &
 }
 
 /// Fills, `over_fills`, children (clipped), strokes and text of a node, without opacity/effects.
-fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize, over_fills: OverFills) {
+fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, child: SceneXf, depth: usize, over_fills: OverFills) {
     let doc = ctx.doc;
     let (w, h) = (n.width, n.height);
     match &n.kind {
         NodeKind::Page { .. } => {
-            draw_children(ctx, pix, n, xf, depth);
+            draw_children(ctx, pix, n, child, depth);
         }
-        NodeKind::Group => draw_children(ctx, pix, n, xf, depth),
+        NodeKind::Group => draw_children(ctx, pix, n, child, depth),
         NodeKind::Text(_) if ctx.lod && lod::greeked(n, ctx.scale) => {
             lod::greek_text(pix, n, xf, text_box_bounds(n));
             if let Some(f) = over_fills {
@@ -1545,9 +1565,9 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
             }
             if !matches!(n.kind, NodeKind::BooleanOp { .. }) && !n.children.is_empty() && !n.hides_contents() {
                 if clips {
-                    draw_children_clipped(ctx, pix, n, xf, depth, outline.as_ref().map(|(p, _)| p));
+                    draw_children_clipped(ctx, pix, n, xf, child, depth, outline.as_ref().map(|(p, _)| p));
                 } else {
-                    draw_children(ctx, pix, n, xf, depth);
+                    draw_children(ctx, pix, n, child, depth);
                 }
             }
             if !strokes_under {
@@ -1557,7 +1577,7 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
     }
 }
 
-fn draw_children(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize) {
+fn draw_children(ctx: &Ctx, pix: &mut Pixmap, n: &Node, child: SceneXf, depth: usize) {
     let kids = &n.children;
     // Each child looked up once: in a large document a lookup is a good part of a layer's cost.
     let nodes: Vec<Option<&Node>> = kids.iter().map(|c| ctx.bounds.node(ctx.doc, *c)).collect();
@@ -1568,52 +1588,57 @@ fn draw_children(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize
     for run in Document::paint_runs_of(&nodes, n.layout.as_ref().is_some_and(|l| l.reverse_z)) {
         let (Some(&c), Some(Some(cn))) = (kids.get(run.start), nodes.get(run.start)) else { continue };
         if cn.is_mask && cn.visible {
-            draw_plain_run(ctx, pix, &plain, xf, depth);
+            draw_plain_run(ctx, pix, &plain, child, depth);
             plain.clear();
             let content = kids.get(run.start + 1..run.end).unwrap_or(&[]);
-            draw_masked(ctx, pix, c, &depth_order(ctx, content), xf, depth);
+            draw_masked(ctx, pix, c, &depth_order(ctx, content, child), child, depth);
         } else {
             plain.push(c);
         }
     }
-    draw_plain_run(ctx, pix, &plain, xf, depth);
+    draw_plain_run(ctx, pix, &plain, child, depth);
 }
 
 /// Draw one parent's plain content: in depth order when any of it has a visible 3D transform,
 /// document order otherwise (see [`depth_order`]).
-fn draw_plain_run(ctx: &Ctx, pix: &mut Pixmap, ids: &[NodeId], xf: Affine, depth: usize) {
-    for id in depth_order(ctx, ids).iter() {
+fn draw_plain_run(ctx: &Ctx, pix: &mut Pixmap, ids: &[NodeId], child: SceneXf, depth: usize) {
+    for id in depth_order(ctx, ids, child).iter() {
         if let Some(cn) = ctx.bounds.node(ctx.doc, *id) {
-            draw_layer(ctx, pix, cn, xf, depth + 1);
+            draw_layer(ctx, pix, cn, child, depth + 1);
         }
     }
 }
 
-/// The order `ids` paint in: by the projected Z of each layer's centre, farthest first, when they
-/// share a parent and any of them has a visible 3D transform; the caller's order otherwise. Equal
-/// Z keeps that order (`sort_by` is stable).
+/// The order `ids` paint in. In a preserved 3D space, every child is sorted by its composed centre
+/// Z. A flat parent sorts only when the children share it and any has a visible 3D transform; the
+/// caller's order otherwise. Equal Z keeps that order (`sort_by` is stable).
 ///
-/// A parent's own 3D transform is common to all its children, so it cannot change their relative
-/// order and is not composed here. This is a painter's order, not a depth buffer: a child's own
-/// descendants and intersecting faces are not split or sorted per pixel.
-pub(crate) fn depth_order<'a>(ctx: &Ctx, ids: &'a [NodeId]) -> Cow<'a, [NodeId]> {
+/// This is a painter's order, not a depth buffer: a child's own descendants and intersecting faces
+/// are not split or sorted per pixel.
+pub(crate) fn depth_order<'a>(ctx: &Ctx, ids: &'a [NodeId], parent: SceneXf) -> Cow<'a, [NodeId]> {
     let node = |id: &NodeId| ctx.bounds.node(ctx.doc, *id);
     // Centre Z is local to a parent: layers under different parents (a selection or an export
     // across frames and groups) have no comparable Z and keep the caller's order.
     let Some(first) = ids.first() else { return Cow::Borrowed(ids) };
-    let parent = node(first).and_then(|n| n.parent);
-    let mut any_3d = false;
+    let parent_id = node(first).and_then(|n| n.parent);
     for id in ids {
-        let n = node(id);
-        if n.and_then(|n| n.parent) != parent {
+        if node(id).and_then(|n| n.parent) != parent_id {
             return Cow::Borrowed(ids);
         }
-        any_3d |= n.is_some_and(Node::has_visible_3d);
     }
-    if !any_3d {
+    let z = |id: &NodeId| {
+        node(id).map_or(0.0, |n| match parent {
+            SceneXf::Space(space) => (space * n.render_matrix_3d()).transform_point([n.width / 2.0, n.height / 2.0, 0.0])[2],
+            SceneXf::Flat(_) => n.transform_3d_center_z(),
+        })
+    };
+    let sort = match parent {
+        SceneXf::Space(_) => true,
+        SceneXf::Flat(_) => ids.iter().any(|id| node(id).is_some_and(Node::has_visible_3d)),
+    };
+    if !sort {
         return Cow::Borrowed(ids);
     }
-    let z = |id: &NodeId| node(id).map_or(0.0, Node::transform_3d_center_z);
     // Already in depth order (a caller sorted the run first): no copy.
     if ids.windows(2).all(|pair| z(&pair[0]) <= z(&pair[1])) {
         return Cow::Borrowed(ids);
@@ -1629,9 +1654,9 @@ thread_local! {
     pub(crate) static WHOLE_MASK_AREA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The pixels of `pix` a mask group (mask `mask_id`, then `content`, drawn at `xf`) can paint,
+/// The pixels of `pix` a mask group (mask `mask_id`, then `content`, drawn in `parent`) can paint,
 /// rounded out to whole pixels: where the mask or the content reach, effects included (#1061).
-fn masked_area(ctx: &Ctx, pix: &Pixmap, mask_id: NodeId, content: &[NodeId], xf: Affine) -> Option<IntRect> {
+fn masked_area(ctx: &Ctx, pix: &Pixmap, mask_id: NodeId, content: &[NodeId], parent: SceneXf) -> Option<IntRect> {
     let size = (pix.width(), pix.height());
     let whole = Rect::new(0.0, 0.0, f64::from(size.0), f64::from(size.1));
     #[cfg(test)]
@@ -1640,11 +1665,11 @@ fn masked_area(ctx: &Ctx, pix: &Pixmap, mask_id: NodeId, content: &[NodeId], xf:
     }
     let reach = |id: &NodeId| {
         let n = ctx.bounds.node(ctx.doc, *id)?;
+        let (xf, _) = node_scene_xf(parent, n);
         // A mask or layer turned edge-on or away paints nothing: it reaches nowhere.
-        if n.transform_3d_hidden() {
+        if n.transform_3d_hidden_in(xf) {
             return None;
         }
-        let xf = xf * n.render_transform();
         let (local, levels) = bounds_within(ctx.doc, n, to_page(ctx, xf), 0, ctx.lod.then_some(ctx.scale), Some(ctx.bounds));
         // Bounds the nesting cap cut short could miss a layer: anywhere then.
         if levels.is_none() {
@@ -1660,20 +1685,20 @@ fn masked_area(ctx: &Ctx, pix: &Pixmap, mask_id: NodeId, content: &[NodeId], xf:
 
 /// Mask `m` drawn as if it weren't a mask into a `w` × `h` pixmap at `xf` (a vector mask: its
 /// outline, fully opaque).
-fn mask_pixels(ctx: &Ctx, m: &Node, (w, h): (u32, u32), xf: Affine, depth: usize) -> Option<Pixmap> {
+fn mask_pixels(ctx: &Ctx, m: &Node, (w, h): (u32, u32), parent: SceneXf, depth: usize) -> Option<Pixmap> {
     // A mask's content is drawn here, not through `draw_layer`, so a chain of masks inside
     // masks needs the nesting limit checked here too, or it runs down the stack.
     if depth > crate::MAX_EXPORT_DEPTH {
         return None;
     }
+    let mut m2 = m.clone();
+    m2.is_mask = false;
+    let (mxf, mchild) = node_scene_xf(parent, &m2);
     // A mask turned away or edge-on paints nothing: so does everything it masks.
-    if m.transform_3d_hidden() {
+    if m.transform_3d_hidden_in(mxf) {
         return None;
     }
     let mut mask_px = Pixmap::new(w, h)?;
-    let mut m2 = m.clone();
-    m2.is_mask = false;
-    let mxf = xf * m2.render_transform();
     if m.mask_type == figcraft_doc::MaskType::Vector {
         if let Some((outline, rule)) = subtree_outline(ctx.doc, &m2, depth + 1)
             && let Some(path) = ts_path(&outline)
@@ -1686,25 +1711,25 @@ fn mask_pixels(ctx: &Ctx, m: &Node, (w, h): (u32, u32), xf: Affine, depth: usize
     } else if needs_layer(&m2) {
         let paint = PixmapPaint { opacity: m2.opacity, ..Default::default() };
         if let Some(mut tmp) = Pixmap::new(w, h) {
-            draw_content(ctx, &mut tmp, &m2, mxf, depth + 1, None);
+            draw_content(ctx, &mut tmp, &m2, mxf, mchild, depth + 1, None);
             mask_px.draw_pixmap(0, 0, tmp.as_ref(), &paint, Transform::identity(), None);
         }
     } else {
-        draw_content(ctx, &mut mask_px, &m2, mxf, depth + 1, None);
+        draw_content(ctx, &mut mask_px, &m2, mxf, mchild, depth + 1, None);
     }
     Some(mask_px)
 }
 
-fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, mask_id: NodeId, content: &[NodeId], xf: Affine, depth: usize) {
+fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, mask_id: NodeId, content: &[NodeId], parent: SceneXf, depth: usize) {
     // Only over the pixels the group can paint, not the whole pixmap.
-    let Some(area) = masked_area(ctx, pix, mask_id, content, xf) else { return };
+    let Some(area) = masked_area(ctx, pix, mask_id, content, parent) else { return };
     let (ax, ay, w, h) = (area.x(), area.y(), area.width(), area.height());
     // The mask (and its own layer), the content, and the pixels it goes onto.
     let Some(_held) = crate::layer_budget::Held::take(w, h, 4) else { return };
-    let axf = Affine::translate((-f64::from(ax), -f64::from(ay))) * xf;
+    let local = parent.translate(-f64::from(ax), -f64::from(ay));
     let m = ctx.doc.node(mask_id);
     let mask_px = match m {
-        Some(m) => mask_pixels(ctx, m, (w, h), axf, depth),
+        Some(m) => mask_pixels(ctx, m, (w, h), local, depth),
         None => Pixmap::new(w, h),
     };
     let Some(mask_px) = mask_px else { return };
@@ -1714,11 +1739,11 @@ fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, mask_id: NodeId, content: &[NodeId],
     {
         // Content above the mask draws in depth order (`draw_children` passes it ordered; this
         // keeps any caller that does not the same).
-        let content = depth_order(ctx, content);
+        let content = depth_order(ctx, content, local);
         let under = Under { clip: Some(&mask), ..Under::new(pix, (ax, ay), ctx.under) };
         let sub = Ctx { under: Some(&under), ..*ctx };
         for c in content.iter() {
-            draw_node(&sub, &mut layer, *c, axf, depth + 1);
+            draw_node_scene(&sub, &mut layer, *c, local, depth + 1);
         }
     }
     // A mask applies to a pixmap of its own size: through it onto a copy of the area, put back.
@@ -1727,14 +1752,14 @@ fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, mask_id: NodeId, content: &[NodeId],
     backdrop::replace(pix, (ax, ay), &onto, None);
 }
 
-fn draw_children_clipped(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize, clip: Option<&BezPath>) {
+fn draw_children_clipped(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, child: SceneXf, depth: usize, clip: Option<&BezPath>) {
     let (pw, ph) = (pix.width(), pix.height());
     let dev = device_rect(xf, n.local_rect());
     let Some(ir) = int_rect(dev, (pw, ph)) else { return };
     // A clip that takes in the whole pixmap cuts nothing off here (a frame larger than the view,
     // or than the band or patch of it being drawn): the children draw as they are.
     if clip_covers(n, xf, (pw, ph)) {
-        draw_children(ctx, pix, n, xf, depth);
+        draw_children(ctx, pix, n, child, depth);
         return;
     }
     let Some(_held) = crate::layer_budget::Held::take(ir.width(), ir.height(), 1) else { return };
@@ -1744,6 +1769,7 @@ fn draw_children_clipped(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, dept
     // layers behind the frame.
     let Some(mut layer) = pix.clone_rect(ir) else { return };
     let lxf = Affine::translate((-f64::from(lx), -f64::from(ly))) * xf;
+    let lchild = child.translate(-f64::from(lx), -f64::from(ly));
     let square_aligned = n.corners.uniform() == Some(0.0) && is_axis_aligned(xf);
     let rect_clip = square_aligned && on_whole_pixels(dev, (pw, ph));
     // The clip (a rectangular one on whole pixels is the layer's own box) is known before the
@@ -1765,7 +1791,7 @@ fn draw_children_clipped(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, dept
     }
     {
         let under = Under { clip: mask.as_ref(), replaces: true, ..Under::new(pix, (lx, ly), ctx.under) };
-        draw_children(&Ctx { under: Some(&under), ..*ctx }, &mut layer, n, lxf, depth);
+        draw_children(&Ctx { under: Some(&under), ..*ctx }, &mut layer, n, lchild, depth);
     }
     backdrop::replace(pix, (lx, ly), &layer, mask.as_ref().map(|m| (m, (0, 0))));
 }

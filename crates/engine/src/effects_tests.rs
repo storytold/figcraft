@@ -316,3 +316,61 @@ fn transform_3d_copy_and_paste_carries_the_effect() {
     s.execute("effect.paste", &json!({"ids": [b]})).unwrap();
     assert_3d(&s, b, 1, &want);
 }
+
+/// A frame with one child, both at the page origin.
+fn frame_with_child(s: &mut Session) -> (figcraft_doc::NodeId, figcraft_doc::NodeId) {
+    let f = id_of(&s.execute("node.create", &json!({"type": "frame", "width": 200, "height": 200})).unwrap()["id"]).unwrap();
+    let c = id_of(&s.execute("node.create", &json!({"type": "rectangle", "parent": f, "width": 100, "height": 100})).unwrap()["id"]).unwrap();
+    (f, c)
+}
+
+#[test]
+fn a_preserved_3d_container_only_takes_3d_effects() {
+    let mut s = Session::new();
+    let (f, c) = frame_with_child(&mut s);
+    s.execute("effect.add", &json!({"ids": [c], "type": "transform3D"})).unwrap();
+    assert!(s.doc().unwrap().preserves_3d_children(f));
+
+    let err = s.execute("effect.add", &json!({"ids": [f], "type": "dropShadow"})).unwrap_err().to_string();
+    assert!(err.contains("only takes 3D effects"), "{err}");
+    let err = s.execute("node.set", &json!({"id": f, "props": {"effects": [{"type": "layerBlur", "radius": 4}]}})).unwrap_err().to_string();
+    assert!(err.contains("only takes 3D effects"), "{err}");
+    s.execute("effect.add", &json!({"ids": [f], "type": "transform3D"})).unwrap();
+    let err = s.execute("effect.set", &json!({"ids": [f], "index": 0, "effect": {"type": "dropShadow"}})).unwrap_err().to_string();
+    assert!(err.contains("only takes 3D effects"), "{err}");
+    assert!(s.doc().unwrap().node(f).unwrap().effects[0].kind.is_3d(), "the 3D effect stays");
+}
+
+#[test]
+fn turning_preserve_3d_on_removes_other_effects_in_one_undo_step() {
+    let mut s = Session::new();
+    let (f, c) = frame_with_child(&mut s);
+    s.execute("effect.add", &json!({"ids": [c], "type": "transform3D"})).unwrap();
+    s.execute("node.set", &json!({"id": f, "props": {"preserve3D": false}})).unwrap();
+    s.execute("effect.add", &json!({"ids": [f], "type": "dropShadow"})).unwrap();
+    assert_eq!(s.doc().unwrap().node(f).unwrap().effects.len(), 1);
+
+    s.execute("node.set", &json!({"id": f, "props": {"preserve3D": true}})).unwrap();
+    let n = s.doc().unwrap().node(f).unwrap();
+    assert!(n.preserve_3d);
+    assert!(n.effects.is_empty(), "the drop shadow goes when the layer preserves 3D");
+
+    s.undo().unwrap();
+    let n = s.doc().unwrap().node(f).unwrap();
+    assert!(!n.preserve_3d, "undo brings the flat choice back");
+    assert_eq!(n.effects.len(), 1, "and the effect it removed");
+    assert!(!n.effects[0].kind.is_3d());
+}
+
+#[test]
+fn a_new_3d_child_drops_its_preserved_parents_other_effects() {
+    let mut s = Session::new();
+    let (f, c) = frame_with_child(&mut s);
+    s.execute("effect.add", &json!({"ids": [f], "type": "dropShadow"})).unwrap();
+    let out = s.execute("effect.add", &json!({"ids": [c], "type": "transform3D"})).unwrap();
+    assert!(out["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().unwrap_or("").contains("Drop shadow"))), "{out}");
+    assert!(s.doc().unwrap().node(f).unwrap().effects.is_empty(), "the parent keeps only 3D effects");
+    s.undo().unwrap();
+    assert_eq!(s.doc().unwrap().node(f).unwrap().effects.len(), 1, "undo restores the parent's effect");
+    assert!(s.doc().unwrap().node(c).unwrap().effects.is_empty());
+}

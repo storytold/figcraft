@@ -464,7 +464,7 @@ fn only_the_layer_face_is_filled_in_the_cube_preview() {
 fn the_back_face_switch_toggles_from_the_keyboard() {
     let (mut u, r) = setup_single();
     open(&mut u, 0);
-    u.ctx.memory_mut(|m| m.request_focus(Id::unique(("fx", "backface", 0))));
+    u.ctx.memory_mut(|m| m.request_focus(Id::unique(("fx", "switch", ("backface", 0)))));
     u.frame(vec![]);
     assert_eq!(crate::a11y::focused_name(&u.ctx), "Show back face", "the switch takes the keyboard");
     assert!(transform(&u, r).backface);
@@ -472,4 +472,33 @@ fn the_back_face_switch_toggles_from_the_keyboard() {
     assert!(!transform(&u, r).backface, "Space toggles the focused switch");
     key(&mut u, Key::Enter);
     assert!(transform(&u, r).backface, "Enter toggles it back");
+}
+
+#[test]
+fn the_preserve_3d_switch_keeps_or_flattens_nested_3d_and_drops_other_effects() {
+    let mut s = Session::new();
+    let f = id(s.execute("node.create", &json!({"type": "frame", "width": 200, "height": 200})).unwrap());
+    let c = id(s.execute("node.create", &json!({"type": "rectangle", "parent": f, "width": 100, "height": 100})).unwrap());
+    s.execute("effect.add", &json!({"ids": [c], "type": "transform3D"})).unwrap();
+    s.execute("select.set", &json!({"ids": [f]})).unwrap();
+    let mut u = Ui::new(s);
+    u.ctx.enable_accesskit();
+
+    let at = control(&mut u, Role::Switch, "Keep nested layers 3D").expect("the Preserve 3D switch, on by default");
+    click(&mut u, at);
+    assert!(!u.app.session.doc().unwrap().node(f).unwrap().preserve_3d, "the switch turns flat");
+
+    // Other effects are allowed again; turning preserve back on removes them in the same step.
+    u.app.session.execute("effect.add", &json!({"ids": [f], "type": "dropShadow"})).unwrap();
+    u.frame(vec![]);
+    let at = control(&mut u, Role::Switch, "Turn into flat plane").expect("the flat state's switch");
+    click(&mut u, at);
+    let n = u.app.session.doc().unwrap().node(f).unwrap().clone();
+    assert!(n.preserve_3d, "the switch preserves 3D");
+    assert!(n.effects.is_empty(), "the drop shadow is removed");
+
+    u.app.session.undo().unwrap();
+    let n = u.app.session.doc().unwrap().node(f).unwrap();
+    assert!(!n.preserve_3d, "undo brings the flat choice back");
+    assert_eq!(n.effects.len(), 1, "and the effect it removed");
 }
