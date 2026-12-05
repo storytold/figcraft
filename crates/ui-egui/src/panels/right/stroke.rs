@@ -1,7 +1,7 @@
-use super::menu::{menu_item, menu_item_with, menu_popup, row};
+use super::menu::{menu_item, menu_item_with, menu_popup};
 use super::{
-    Brush, Color32, Document, FigApp, Icon, Id, Lead, NodeId, NodeKind, PAD, Pos2, Rect, Stroke, StrokeAlign, StrokeCap, StrokeJoin, StrokeProps,
-    Tokens, Ui, Value, WidthPoint, WidthPreset, WidthProfile, a11y, common, icons, json, pos2, tr, widgets,
+    Brush, Color32, Document, FigApp, Icon, Id, Lead, NodeId, NodeKind, Pos2, Rect, Stroke, StrokeAlign, StrokeCap, StrokeJoin, StrokeProps, Tokens,
+    Ui, Value, WidthPoint, WidthPreset, WidthProfile, a11y, common, icons, json, pos2, tr, widgets,
 };
 
 /// A width profile drawn as a filled band across `rect` (thickest point = full height); `None`
@@ -38,22 +38,23 @@ pub(crate) fn profile_art(painter: &egui::Painter, rect: Rect, profile: Option<&
     }
 }
 
-/// Stroke settings ▸ Width profile: the presets (each with its shape) and a flip.
+/// Stroke settings ▸ Width profile: the presets (each with its shape) and the flip of a custom one.
 fn width_profile_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], profile: Option<Option<WidthProfile>>) {
     let t = Tokens::get(ui.ctx());
-    widgets::sublabels(ui, tr("Width profile"), None);
-    row(ui, 32.0, |ui| {
-        let label = match &profile {
-            None => tr("Mixed"),
-            Some(None) => tr(WidthPreset::Uniform.label()),
-            Some(Some(p)) => p.preset().map_or(tr("Custom"), |w| tr(w.label())),
+    let label = match &profile {
+        None => tr("Mixed"),
+        Some(None) => tr(WidthPreset::Uniform.label()),
+        Some(Some(p)) => p.preset().map_or(tr("Custom"), |w| tr(w.label())),
+    };
+    widgets::setting_row(ui, tr("Width profile"), |ui| {
+        // The dropdown and the flip share the control's width. The closed dropdown shows the
+        // profile's shape across its whole label area (its name is on hover), so the two never
+        // overlap; a mixed selection has no single shape and reads "Mixed".
+        let width = widgets::SETTING_CONTROL - 24.0 - ui.spacing().item_spacing.x;
+        let resp = match &profile {
+            Some(p) => widgets::dropdown_art(ui, label, width, |pt, r| profile_art(pt, r, p.as_ref(), t.icon_secondary)),
+            None => widgets::dropdown(ui, label, width, None),
         };
-        let resp = widgets::dropdown(ui, label, ui.available_width() - 32.0, None);
-        if let Some(p) = &profile {
-            let r = resp.rect;
-            let art = Rect::from_min_max(pos2(r.max.x - 22.0 - 56.0, r.center().y - 5.0), pos2(r.max.x - 22.0, r.center().y + 5.0));
-            profile_art(ui.painter(), art, p.as_ref(), t.icon_secondary);
-        }
         menu_popup(&resp).show(|ui| {
             for preset in WidthPreset::ALL {
                 let prof = preset.profile();
@@ -100,28 +101,22 @@ pub(crate) fn brush_art(painter: &egui::Painter, rect: Rect, preset: &str, col: 
     }
 }
 
-/// Stroke settings ▸ Brush: a plain stroke, a stretch brush or a scatter brush, each with its look.
-fn brush_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], brush: Option<Option<Brush>>, panel_w: f32) {
+/// Stroke settings ▸ Brush: a plain stroke, a stretch brush or a scatter brush, each with its look,
+/// and a scatter brush's spacing and jitter.
+fn brush_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], brush: Option<Option<Brush>>) {
     use figcraft_pathops::brush::{PRESETS, preset};
     let t = Tokens::get(ui.ctx());
-    widgets::sublabels(ui, tr("Brush"), None);
-    row(ui, 32.0, |ui| {
-        let label = match &brush {
-            None => tr("Mixed"),
-            Some(b) => b.as_ref().and_then(|b| preset(&b.preset)).map_or(tr("None"), |p| tr(p.label)),
+    let label = match &brush {
+        None => tr("Mixed"),
+        Some(b) => b.as_ref().and_then(|b| preset(&b.preset)).map_or(tr("None"), |p| tr(p.label)),
+    };
+    widgets::setting_row(ui, tr("Brush"), |ui| {
+        // A brush shows its look across the label area (its name on hover), as the width profile does.
+        let resp = match &brush {
+            Some(Some(b)) => widgets::dropdown_art(ui, label, widgets::SETTING_CONTROL, |pt, r| brush_art(pt, r, &b.preset, t.icon_secondary)),
+            _ => widgets::dropdown(ui, label, widgets::SETTING_CONTROL, None),
         };
-        // The row's own interior: the section's width less its two margins.
-        let resp = widgets::dropdown(ui, label, panel_w - PAD - widgets::PAD_RIGHT, None);
         a11y::combo(&resp, tr("Brush"), label, a11y::menu_open(&resp));
-        if let Some(Some(b)) = &brush {
-            let r = resp.rect;
-            brush_art(
-                ui.painter(),
-                Rect::from_min_max(pos2(r.max.x - 22.0 - 56.0, r.center().y - 5.0), pos2(r.max.x - 22.0, r.center().y + 5.0)),
-                &b.preset,
-                t.icon_secondary,
-            );
-        }
         menu_popup(&resp).show(|ui| {
             if menu_item(ui, tr("None"), "") {
                 app.run("stroke.brush", json!({"ids": ids, "preset": null}));
@@ -149,42 +144,73 @@ fn brush_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], brush: Option<Option
     else {
         return;
     };
-    let half = widgets::col_width(panel_w);
     let with = |f: &dyn Fn(&mut Brush)| {
         let mut nb = b.clone();
         f(&mut nb);
         serde_json::to_value(nb.sanitized()).unwrap_or_default()
     };
-    widgets::sublabels(ui, tr("Spacing"), Some(tr("Scatter")));
-    row(ui, 32.0, |ui| {
-        let e = widgets::number_field(ui, Id::unique("brush_spacing"), Lead::Icon(Icon::Gap, tr("Brush spacing")), Some(b.spacing), "×", half, 0.1);
-        app.field(ids, "brush", e, |v| with(&|nb| nb.spacing = v));
-        let e = widgets::number_field(ui, Id::unique("brush_scatter"), Lead::Icon(Icon::Dots, tr("Brush scatter")), Some(b.scatter), "×", half, 0.1);
-        app.field(ids, "brush", e, |v| with(&|nb| nb.scatter = v));
-    });
-    widgets::sublabels(ui, tr("Size jitter"), Some(tr("Rotation jitter")));
-    row(ui, 32.0, |ui| {
-        let e = widgets::number_field(
-            ui,
-            Id::unique("brush_size_jitter"),
-            Lead::Icon(Icon::Scale, tr("Brush size jitter")),
-            Some(b.size_jitter * 100.0),
-            "%",
-            half,
-            1.0,
-        );
-        app.field(ids, "brush", e, |v| with(&|nb| nb.size_jitter = v / 100.0));
-        let e = widgets::number_field(
-            ui,
-            Id::unique("brush_rotation_jitter"),
-            Lead::Icon(Icon::Rotate, tr("Brush rotation jitter")),
-            Some(b.rotation_jitter * 100.0),
-            "%",
-            half,
-            1.0,
-        );
-        app.field(ids, "brush", e, |v| with(&|nb| nb.rotation_jitter = v / 100.0));
-    });
+    let fields = [
+        BrushField {
+            id: "brush_spacing",
+            label: tr("Spacing"),
+            icon: Icon::Gap,
+            name: tr("Brush spacing"),
+            value: b.spacing,
+            suffix: "×",
+            step: 0.1,
+            set: |nb, v| nb.spacing = v,
+        },
+        BrushField {
+            id: "brush_scatter",
+            label: tr("Scatter"),
+            icon: Icon::Dots,
+            name: tr("Brush scatter"),
+            value: b.scatter,
+            suffix: "×",
+            step: 0.1,
+            set: |nb, v| nb.scatter = v,
+        },
+        BrushField {
+            id: "brush_size_jitter",
+            label: tr("Size jitter"),
+            icon: Icon::Scale,
+            name: tr("Brush size jitter"),
+            value: b.size_jitter * 100.0,
+            suffix: "%",
+            step: 1.0,
+            set: |nb, v| nb.size_jitter = v / 100.0,
+        },
+        BrushField {
+            id: "brush_rotation_jitter",
+            label: tr("Rotation jitter"),
+            icon: Icon::Rotate,
+            name: tr("Brush rotation jitter"),
+            value: b.rotation_jitter * 100.0,
+            suffix: "%",
+            step: 1.0,
+            set: |nb, v| nb.rotation_jitter = v / 100.0,
+        },
+    ];
+    for f in fields {
+        widgets::setting_row(ui, f.label, |ui| {
+            let e =
+                widgets::number_field(ui, Id::unique(f.id), Lead::Icon(f.icon, f.name), Some(f.value), f.suffix, widgets::SETTING_CONTROL, f.step);
+            app.field(ids, "brush", e, |v| with(&|nb| (f.set)(nb, v)));
+        });
+    }
+}
+
+/// One of a scatter brush's number rows: its field id, row label, icon and accessible name, the
+/// value shown with its suffix and arrow step, and how a typed value sets the brush.
+struct BrushField {
+    id: &'static str,
+    label: &'static str,
+    icon: Icon,
+    name: &'static str,
+    value: f64,
+    suffix: &'static str,
+    step: f64,
+    set: fn(&mut Brush, f64),
 }
 
 /// Dash pattern `dashes` with its first dash (`i` 0) or first gap (`i` 1) set to `v`. A lone value
@@ -218,20 +244,22 @@ fn parse_dashes(text: &str) -> Option<Vec<f64>> {
 /// The Stroke style menu and the fields of the style it shows: Dash and Gap, or a Custom list of
 /// Dashes (`dash, gap, dash, gap…`). The file keeps only the pattern, so one longer than a pair
 /// shows as Custom; a shorter one does only while Custom was what the selection `ids` last chose.
+/// `None`: the selected layers' stroke settings differ, and the menu reads "Mixed".
 fn dash_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], dashes: Option<&[f64]>, weight: f64) {
-    let half = widgets::col_width(ui.available_width());
+    let control = widgets::SETTING_CONTROL;
     let chosen = Id::unique("stroke_dashes_custom");
     let pattern = dashes.filter(|d| !d.is_empty());
     let custom = pattern.is_some_and(|d| d.len() > 2 || ui.data(|m| m.get_temp::<Vec<NodeId>>(chosen)).as_deref() == Some(ids));
     let a_pair = pattern.map_or([weight * 4.0; 2], first_pair);
-    widgets::sublabels(ui, tr("Stroke style"), None);
-    row(ui, 32.0, |ui| {
-        let style = match (pattern, custom) {
-            (None, _) => tr("Solid"),
-            (_, true) => tr("Custom"),
-            (_, false) => tr("Dash"),
+    widgets::setting_row(ui, tr("Stroke style"), |ui| {
+        // Layers whose stroke settings differ read "Mixed" here, as the join and the end points do.
+        let style = match (dashes, pattern, custom) {
+            (None, ..) => tr("Mixed"),
+            (_, None, _) => tr("Solid"),
+            (_, _, true) => tr("Custom"),
+            (_, _, false) => tr("Dash"),
         };
-        let resp = widgets::dropdown(ui, style, half, None);
+        let resp = widgets::dropdown(ui, style, control, None);
         menu_popup(&resp).show(|ui| {
             if menu_item(ui, tr("Solid"), "") {
                 app.set_props(ids, json!({"dashes": []}));
@@ -253,10 +281,9 @@ fn dash_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], dashes: Option<&
     });
     let Some(d) = pattern else { return };
     if custom {
-        widgets::sublabels(ui, tr("Dashes"), None);
         let text = d.iter().map(|v| widgets::fmt_num(*v)).collect::<Vec<_>>().join(", ");
-        row(ui, 32.0, |ui| {
-            let Some(typed) = widgets::text_field(ui, Id::unique("stroke_dashes"), &text, ui.available_width(), "").filter(|t| *t != text) else {
+        widgets::setting_row(ui, tr("Dashes"), |ui| {
+            let Some(typed) = widgets::text_field(ui, Id::unique("stroke_dashes"), &text, control, "").filter(|t| *t != text) else {
                 return;
             };
             match parse_dashes(&typed) {
@@ -270,13 +297,12 @@ fn dash_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], dashes: Option<&
         });
     } else {
         let [dash, gap] = first_pair(d);
-        widgets::sublabels(ui, tr("Dash"), Some(tr("Gap")));
-        row(ui, 32.0, |ui| {
-            let e = widgets::number_field(ui, Id::unique("stroke_dash"), Lead::None, Some(dash), "", half, 1.0);
-            app.field(ids, "dashes", e, |v| json!(set_dash(d, 0, v)));
-            let e = widgets::number_field(ui, Id::unique("stroke_gap"), Lead::None, Some(gap), "", half, 1.0);
-            app.field(ids, "dashes", e, |v| json!(set_dash(d, 1, v)));
-        });
+        for (i, (id, label, v)) in [("stroke_dash", tr("Dash"), dash), ("stroke_gap", tr("Gap"), gap)].into_iter().enumerate() {
+            widgets::setting_row(ui, label, |ui| {
+                let e = widgets::number_field(ui, Id::unique(id), Lead::None, Some(v), "", control, 1.0);
+                app.field(ids, "dashes", e, |v| json!(set_dash(d, i, v)));
+            });
+        }
     }
 }
 
@@ -294,29 +320,110 @@ fn cap_dropdown(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], key: &str, shown:
 }
 
 /// The cap of a dashed stroke's dashes. Unset, dashes take the end point caps: it shows those.
-fn dash_cap_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], stroke: &StrokeProps) {
-    let [start, end] = stroke.band_caps().map(StrokeCap::shape);
-    widgets::sublabels(ui, tr("Dash cap"), None);
-    let half = widgets::col_width(ui.available_width());
-    row(ui, 32.0, |ui| cap_dropdown(app, ui, ids, "dashCap", (start == end).then_some(start), &StrokeCap::DASH, half));
+fn dash_cap_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], shown: Option<StrokeCap>) {
+    widgets::setting_row(ui, tr("Dash cap"), |ui| {
+        cap_dropdown(app, ui, ids, "dashCap", shown, &StrokeCap::DASH, widgets::SETTING_CONTROL);
+    });
 }
 
-/// Advanced stroke settings: dash pattern, width profile, join and the end points of open paths.
-pub(super) fn stroke_settings(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
-    let ids = sel.to_vec();
-    let half = widgets::col_width(ui.available_width());
-    let st = common(doc, sel, |n| n.stroke.clone());
-    let weight = st.as_ref().map(|s| s.weight).unwrap_or(1.0).max(1.0);
-    dash_settings(app, ui, &ids, st.as_ref().map(|s| s.dashes.as_slice()), weight);
-    if let Some(s) = st.as_ref().filter(|s| !s.dashes.is_empty()) {
-        dash_cap_row(app, ui, &ids, s);
+/// The advanced stroke settings popover while it is open, the tab it shows, and what it edits:
+/// the document and the selection it was opened for. Another selection or file in front closes it,
+/// so its rows never edit layers it was not opened on.
+pub struct Settings {
+    pub pop: crate::popover::Popover,
+    doc: u64,
+    ids: Vec<NodeId>,
+    /// The Brush tab (else Basic).
+    brush: bool,
+}
+
+/// The stroke row's dots button: toggles the advanced stroke settings popover.
+pub(super) fn settings_toggle(app: &mut FigApp, ui: &mut Ui) {
+    let open = app.ui.stroke_settings.is_some();
+    let more = icons::button(ui, Icon::Dots, 24.0, open, tr("Advanced stroke"));
+    a11y::toggle(&more, tr("Advanced stroke"), open);
+    // The button's rect is live every frame (the outside-press hold follows it when the panel
+    // scrolls); the anchor is taken on the press, so the popover keeps its place as the panel scrolls.
+    app.ui.stroke_settings_button = Some(more.rect);
+    if more.clicked() {
+        app.ui.stroke_settings = match app.ui.stroke_settings.take() {
+            Some(_) => None,
+            None => {
+                app.ui.stroke_settings_anchor = Some(more.rect.min.y);
+                crate::colorpicker::close(app);
+                open_settings(app)
+            }
+        };
     }
-    width_profile_row(app, ui, &ids, st.as_ref().map(|s| s.profile().cloned()));
-    brush_row(app, ui, &ids, st.as_ref().map(|s| s.brush.clone()), ui.available_width());
-    let join = st.as_ref().map(|s| s.join);
-    widgets::sublabels(ui, tr("Join|stroke"), (join == Some(StrokeJoin::Miter)).then_some(tr("Miter angle")));
-    row(ui, 32.0, |ui| {
-        let resp = widgets::dropdown(ui, join.map(join_label).unwrap_or(tr("Mixed")), half, None);
+}
+
+/// The advanced stroke settings for the selection in front, on their Basic tab.
+pub(crate) fn open_settings(app: &FigApp) -> Option<Settings> {
+    let pop = crate::popover::Popover::new("stroke_settings", tr("Stroke")).pad(12.0);
+    app.session.ds().ok().map(|d| Settings { pop, doc: d.uid, ids: app.session.selection(), brush: false })
+}
+
+/// Escape with the advanced stroke settings open closes them (the selection stays); false when they
+/// were not open, so the key goes on to the binding that deselects.
+pub fn close_settings(app: &mut FigApp) -> bool {
+    app.ui.stroke_settings.take().is_some()
+}
+
+/// The advanced stroke settings popover, drawn once a frame while it is open. It closes on its X,
+/// Escape and a press outside (the dots button held out, so that button toggles it), and with the
+/// stroke row it opens from: another selection or file in front, or a frame whose panel drew no
+/// dots button (the stroke removed, stroke lists that differ, another right panel tab).
+pub fn show(app: &mut FigApp, ctx: &egui::Context) {
+    let Some(mut s) = app.ui.stroke_settings.take() else { return };
+    let Ok((uid, doc)) = app.session.ds().map(|d| (d.uid, d.text_preview.clone().unwrap_or_else(|| d.doc.clone()))) else { return };
+    let ids = app.session.selection();
+    // The button is set again by each frame that draws the stroke row (the Design panel or the
+    // Motion inspector), so its absence is the row's.
+    if uid != s.doc || ids != s.ids || app.ui.stroke_settings_button.is_none() {
+        return;
+    }
+    let screen = ctx.content_rect();
+    let top = app.ui.stroke_settings_anchor.unwrap_or(screen.min.y + 160.0);
+    let open = crate::colorpicker::beside_design_panel(app, screen, top);
+    let holds: Vec<Rect> = app.ui.stroke_settings_button.into_iter().collect();
+    let hold = crate::popover::Hold { rects: &holds, escape: false };
+    let mut brush = s.brush;
+    let closed = s.pop.show(ctx, open, hold, |ui| settings_body(app, ui, &doc, &ids, &mut brush));
+    s.brush = brush;
+    if !closed {
+        app.ui.stroke_settings = Some(s);
+    }
+}
+
+/// The popover's body: a Basic / Brush switch over the two sets of rows. Basic has the style (with
+/// its dash and gap or its dashes, and the dash cap), the width profile, the join with its miter
+/// angle and the end points of open paths; Brush the brush with its own fields, and the width
+/// profile again, so switching tabs never hides it.
+fn settings_body(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], brush: &mut bool) {
+    let ids = sel.to_vec();
+    if let Some(i) = widgets::segmented_text(ui, &[tr("Basic"), tr("Brush")], usize::from(*brush)) {
+        *brush = i == 1;
+    }
+    ui.add_space(8.0);
+    // Each row compares only its own setting, so layers that differ elsewhere don't read "Mixed".
+    let profile = common(doc, sel, |n| n.stroke.profile().cloned());
+    if *brush {
+        brush_row(app, ui, &ids, common(doc, sel, |n| n.stroke.brush.clone()));
+        width_profile_row(app, ui, &ids, profile);
+        return;
+    }
+    let weight = common(doc, sel, |n| n.stroke.weight).unwrap_or(1.0).max(1.0);
+    let dashes = common(doc, sel, |n| n.stroke.dashes.clone());
+    dash_settings(app, ui, &ids, dashes.as_deref(), weight);
+    if dashes.is_some_and(|d| !d.is_empty()) {
+        let [start, end] = common(doc, sel, |n| n.stroke.band_caps().map(StrokeCap::shape)).map_or([None; 2], |c| c.map(Some));
+        dash_cap_row(app, ui, &ids, start.filter(|_| start == end));
+    }
+    width_profile_row(app, ui, &ids, profile);
+    let join = common(doc, sel, |n| n.stroke.join);
+    let label = join.map(join_label).unwrap_or(tr("Mixed"));
+    widgets::setting_row(ui, tr("Join|stroke"), |ui| {
+        let resp = widgets::dropdown(ui, label, widgets::SETTING_CONTROL, None);
         menu_popup(&resp).show(|ui| {
             for j in StrokeJoin::ALL {
                 if menu_item(ui, join_label(j), "") {
@@ -325,23 +432,24 @@ pub(super) fn stroke_settings(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel
                 }
             }
         });
-        if join == Some(StrokeJoin::Miter) {
-            let angle = st.as_ref().map(|s| (s.miter_angle() * 100.0).round() / 100.0);
-            let e = widgets::number_field(ui, Id::unique("stroke_miter"), Lead::None, angle, "°", half, 1.0);
-            app.field(&ids, "miterAngle", e, |v| json!(v));
-        }
     });
+    if join == Some(StrokeJoin::Miter) {
+        widgets::setting_row(ui, tr("Miter angle"), |ui| {
+            let angle = common(doc, sel, |n| (n.stroke.miter_angle() * 100.0).round() / 100.0);
+            let e = widgets::number_field(ui, Id::unique("stroke_miter"), Lead::None, angle, "°", widgets::SETTING_CONTROL, 1.0);
+            app.field(&ids, "miterAngle", e, |v| json!(v));
+        });
+    }
     // End points only mean something on open paths.
     let open_paths = crate::selection_cache::every(doc, sel, |n| matches!(n.kind, NodeKind::Line | NodeKind::Vector { .. }));
     if open_paths {
-        widgets::sublabels(ui, tr("Start point"), Some(tr("End point")));
-        row(ui, 32.0, |ui| {
-            for (key, cap) in [("startCap", st.as_ref().map(|s| s.cap_start)), ("endCap", st.as_ref().map(|s| s.cap_end))] {
-                cap_dropdown(app, ui, &ids, key, cap, &StrokeCap::ALL, half);
-            }
-        });
+        for (key, label, cap) in [
+            ("startCap", tr("Start point"), common(doc, sel, |n| n.stroke.cap_start)),
+            ("endCap", tr("End point"), common(doc, sel, |n| n.stroke.cap_end)),
+        ] {
+            widgets::setting_row(ui, label, |ui| cap_dropdown(app, ui, &ids, key, cap, &StrokeCap::ALL, widgets::SETTING_CONTROL));
+        }
     }
-    ui.add_space(4.0);
 }
 
 /// A stroke join's name in the interface.
