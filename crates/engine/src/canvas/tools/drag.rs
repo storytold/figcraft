@@ -567,7 +567,12 @@ impl Session {
         let page = self.page()?;
         let snap = self.ds().map(|d| d.view.snap_objects).unwrap_or(true) && !ev.cmd && !ev.ctrl;
         let ids: Vec<NodeId> = r.nodes.iter().map(|n| n.0).collect();
-        let targets = if snap { Some(Targets::gather(self.doc()?, page, &ids)) } else { None };
+        // The Scale tool scales what's in a frame along with it, so only a resize snaps to it.
+        let targets = match (snap, scale_tool) {
+            (false, _) => None,
+            (true, true) => Some(Targets::gather(self.doc()?, page, &ids)),
+            (true, false) => Some(Targets::gather_for_resize(self.doc()?, page, &ids)),
+        };
         let mut p = ev.p();
         let mut guides = Vec::new();
         let _ = start;

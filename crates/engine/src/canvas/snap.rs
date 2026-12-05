@@ -84,6 +84,25 @@ impl Targets {
         Self::gather_inside(doc, page, parent_of(doc, page, moving), moving)
     }
 
+    /// [`Self::gather`] for resizing `resized`: one frame or section resized on its own also snaps
+    /// to the layers in it, so its edges can be fitted to its content (#3047).
+    pub fn gather_for_resize(doc: &Document, page: NodeId, resized: &[NodeId]) -> Targets {
+        let mut t = Self::gather(doc, page, resized);
+        let to = t.space.inverse();
+        if let [id] = resized
+            && let Some(n) = doc.node(*id).filter(|n| always_on_pixels(n))
+        {
+            for c in &n.children {
+                if let Some(b) = doc.node(*c).filter(|c| c.visible).map(|c| transform_rect_bbox(to * doc.world_transform(c.id), c.local_rect()))
+                    && b.is_finite()
+                {
+                    t.add_box(b);
+                }
+            }
+        }
+        t
+    }
+
     /// [`Self::gather`] for layers in `parent` (a layer being drawn there has no node yet).
     pub fn gather_inside(doc: &Document, page: NodeId, parent: NodeId, moving: &[NodeId]) -> Targets {
         let xf = doc.world_transform(parent);
