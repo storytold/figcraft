@@ -276,6 +276,20 @@ fn moving_a_collection_puts_it_before_another_or_last_and_undoes() {
 }
 
 #[test]
+fn moving_a_collection_by_id_moves_that_one_even_when_another_is_named_like_the_id() {
+    let mut s = Session::new();
+    let q = ex(&mut s, "variable.createCollection", json!({"name": "Q"}))["id"].as_str().unwrap().to_string();
+    ex(&mut s, "variable.createCollection", json!({"name": q.clone()}));
+    ex(&mut s, "variable.createCollection", json!({"name": "S"}));
+    let collections = |s: &Session| s.doc().unwrap().variables.collections.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+    // Q goes behind the collection named like its id, then is moved again by that id.
+    ex(&mut s, "variable.moveCollection", json!({"collection": q, "before": "S"}));
+    assert_eq!(collections(&s), [q.as_str(), "Q", "S"]);
+    ex(&mut s, "variable.moveCollection", json!({"collection": q}));
+    assert_eq!(collections(&s), [q.as_str(), "S", "Q"]);
+}
+
+#[test]
 fn sorting_orders_numbers_by_value_within_the_group_asked() {
     let mut s = Session::new();
     ex(&mut s, "variable.createCollection", json!({"name": "Palette"}));

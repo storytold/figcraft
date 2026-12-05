@@ -339,19 +339,19 @@ fn sort_collections(s: &mut Session, p: &Value) -> Result<Value> {
 fn move_collection(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "variable.moveCollection";
     let doc = s.doc_mut()?;
-    // This file's own collection, by id or name; copies of library collections have no place of their own.
+    // This file's own collection, by exact id first, then by name (a name can look like another
+    // collection's id); copies of library collections have no place of their own.
     let own = |doc: &Document, c: &str| {
-        let ci = collection_index(doc, cmd, c)?;
-        let id = doc.variables.collections.get(ci).map(|x| x.id.clone()).ok_or_else(|| bad(cmd, "no such collection"))?;
+        let id = doc.variables.collection(c).map(|x| x.id.clone()).ok_or_else(|| bad(cmd, "no such collection"))?;
         if crate::library::is_remote_collection(doc, &id) {
             return Err(bad(cmd, format!("`{c}` is a copy of a library collection, which keeps its place")));
         }
-        Ok((ci, id))
+        Ok(id)
     };
-    let (ci, id) = own(doc, &req_string(cmd, p, "collection")?)?;
+    let id = own(doc, &req_string(cmd, p, "collection")?)?;
     let before = match string(p, "before") {
         Some(b) => {
-            let (_, b) = own(doc, &b)?;
+            let b = own(doc, &b)?;
             if b == id {
                 return Err(bad(cmd, "`before` can't be the collection moved"));
             }
@@ -359,10 +359,19 @@ fn move_collection(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => None,
     };
-    let list = &mut doc.variables.collections;
-    let c = list.remove(ci);
+    // Only this file's collections change places, among the slots they hold, as in a sort.
+    let slots: Vec<usize> =
+        (0..doc.variables.collections.len()).filter(|&i| !crate::library::is_remote_collection(doc, &doc.variables.collections[i].id)).collect();
+    let mut list: Vec<Collection> = slots.iter().filter_map(|&i| doc.variables.collections.get(i).cloned()).collect();
+    let from = list.iter().position(|x| x.id == id).ok_or_else(|| bad(cmd, "no such collection"))?;
+    let c = list.remove(from);
     let at = before.and_then(|b| list.iter().position(|x| x.id == b)).unwrap_or(list.len());
     list.insert(at, c);
+    for (i, c) in slots.into_iter().zip(list) {
+        if let Some(slot) = doc.variables.collections.get_mut(i) {
+            *slot = c;
+        }
+    }
     ok()
 }
 

@@ -223,9 +223,12 @@ fn a_library_copy_is_not_moved_among_the_files_collections() {
     ex(&mut s, "variable.createCollection", json!({"name": "b"}));
     assert!(s.execute("variable.moveCollection", &json!({"collection": "Theme", "before": "a"})).is_err());
     assert!(s.execute("variable.moveCollection", &json!({"collection": "b", "before": "Theme"})).is_err());
+    let names = |s: &Session| s.doc().unwrap().variables.collections.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+    let copy_at = names(&s).iter().position(|n| n == "Theme");
     ex(&mut s, "variable.moveCollection", json!({"collection": "b", "before": "a"}));
     let own: Vec<_> = local_collections(s.doc().unwrap()).map(|c| c.name.clone()).collect();
     assert_eq!(own, ["b", "a"]);
+    assert_eq!(names(&s).iter().position(|n| n == "Theme"), copy_at, "the copy keeps its place: {:?}", names(&s));
     healthy(&s);
 }
 

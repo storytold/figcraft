@@ -366,3 +366,29 @@ fn a_collection_dragged_in_the_list_goes_to_the_nearest_gap_in_one_undo_step() {
     u.app.run("edit.undo", json!({}));
     assert_eq!(collections(&u), ["Gamma", "Theme", "Beta"], "each drop is one undo step");
 }
+
+#[test]
+fn a_collection_drag_ends_when_another_document_takes_the_window_even_for_a_moment() {
+    let mut u = window(&[]);
+    u.app.run("variable.createCollection", json!({"name": "Beta"}));
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    let before = collections(&u);
+    let (beta, theme) = (side(&mut u, "Beta"), side(&mut u, "Theme"));
+    u.drag_to(beta, theme + UPPER);
+    // With the button still down: a file without collections, then back.
+    u.app.run("file.new", json!({}));
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    u.app.run("doc.nextTab", json!({}));
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    u.button(theme + UPPER, false);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert_eq!(collections(&u), before);
+}

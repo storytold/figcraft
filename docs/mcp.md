@@ -552,7 +552,7 @@ ArtCraft Launcher's agents switch for FigCraft.
   `variable.sort {collection, group?, descending?}` sorts them by name, numbers by value (50 before
   100), `variable.sortCollections {descending?}` sorts the file's collections the same way (their
   variables keep their order, and copies of library collections their places), and
-  `variable.moveCollection {collection, before?}` puts one of them before another (by default last). `variable.update {codeSyntax: {WEB?,
+  `variable.moveCollection {collection, before?}` puts one of them before another (by default last; copies of library collections keep their places). `variable.update {codeSyntax: {WEB?,
   iOS?, ANDROID?}}` sets code names (`""` clears); generated CSS uses the Web one, SwiftUI the iOS one and
   Compose the Android one (a variable without one keeps its value there).
 - **Live previews**: `text.preview {command, params}` shows what `style.apply`,
