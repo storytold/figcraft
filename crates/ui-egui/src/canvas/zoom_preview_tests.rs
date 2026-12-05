@@ -312,6 +312,13 @@ fn the_canvas_shows_images_of_its_own_page_and_never_a_coarser_one_of_its_view()
     moved.coarse = false;
     (c.tex_view, c.tex_coarse, c.tex_revision) = (Some(moved.view.clone()), false, Some(moved.revision));
     assert!(!shows(&c, &preview, here), "the preview is older content than what is on screen");
+    // Nor does a sharp image of older content go over a newer drag preview that landed first.
+    c.tex_coarse = true;
+    assert!(!shows(&c, &refined, here), "an earlier full render arriving after a newer preview");
+    assert!(shows(&c, &moved, here), "a sharp image of the content on screen");
+    c.tex_of = Some((ds.uid, NodeId(ds.page.0 + 1)));
+    assert!(shows(&c, &refined, here), "the revision on screen belongs to another page");
+    (c.tex_of, c.tex_coarse) = (here, false);
     // Never over the refined image of its own request or a newer one (the watchdog's preview can
     // come after the refined image), even once the view asked for moved on.
     (c.tex_of, c.want_view) = (here, Some(far.view.clone()));

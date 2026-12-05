@@ -27,12 +27,16 @@ pub(super) struct JobKey {
     gpu: bool,
 }
 
-/// Whether a finished render goes on screen: an image of the file and page shown (`shown`), and
-/// not a coarse preview over a refined image of the same or a newer request, or one that already
+/// Whether a finished render goes on screen: an image of the file and page shown (`shown`), not of
+/// older content than the image already there, and not a coarse preview over a refined image of the same or a newer request, or one that already
 /// shows the whole view asked for at its zoom (the same zoom elsewhere on the page is no such
 /// image).
 pub(crate) fn shows(c: &CanvasState, done: &Done, shown: Option<(u64, NodeId)>) -> bool {
     if shown != Some((done.uid, done.page)) {
+        return false;
+    }
+    // Content the screen has moved past (a frame that landed late, sharp or not) is a step back.
+    if c.tex_of == shown && c.tex_revision.is_some_and(|on_screen| done.revision < on_screen) {
         return false;
     }
     let refined = !c.tex_coarse && c.tex_of == shown && c.tex_revision.is_some();
@@ -50,9 +54,7 @@ pub(crate) fn shows(c: &CanvasState, done: &Done, shown: Option<(u64, NodeId)>) 
             .as_ref()
             .zip(c.want_view.as_ref())
             .is_some_and(|(have, want)| have.scale.to_bits() == want.scale.to_bits() && covers(have, want));
-    // A preview of content the screen has moved past (a frame that landed late) is a step back.
-    let behind = refined && c.tex_revision.is_some_and(|shown| done.revision < shown);
-    !(done.coarse && (refined_here || behind))
+    !(done.coarse && refined_here)
 }
 
 /// Whether `outer` shows all of the page that `inner` does.
