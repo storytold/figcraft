@@ -490,6 +490,22 @@ fn an_outside_change_right_after_an_arrow_step_ends_the_edit() {
 }
 
 #[test]
+fn an_outside_change_a_step_could_explain_is_shown_and_not_overwritten() {
+    let (mut u, a, _) = setup();
+    let (h_pos, _) = field(&mut u, "Height");
+    click(&mut u, h_pos);
+    let up = |pressed| Event::Key { key: Key::ArrowUp, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    u.frame(vec![up(true), up(false)]);
+    // Between the height before the step (30) and after it (31): a clamp could have left it there.
+    u.app.session.execute("node.set", &json!({"id": a, "props": {"height": 30.5}})).unwrap();
+    u.frame(vec![]);
+    let h_editing = u.ctx.data(|d| d.get_temp::<String>(Id::unique("lay_h").with("editing")));
+    assert_eq!(h_editing.as_deref(), Some("30.5"), "the field's draft is the height set elsewhere, not the stepped one");
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    assert_eq!(geom(&u, a).3, 30.5, "committing the field leaves the height set elsewhere");
+}
+
+#[test]
 fn a_small_outside_change_to_a_large_value_ends_the_edit() {
     let (mut u, a, _) = setup();
     u.app.session.execute("node.set", &json!({"id": a, "props": {"height": 1e9}})).unwrap();
