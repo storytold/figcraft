@@ -348,8 +348,11 @@ fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>) -> (Option<St
 
     // The frame after an arrow step, the field takes the value as the layer stored it: clamped to
     // its range (Up at 100%) or rounded to single precision (a fill's opacity), not as stepped (#3048).
-    let adopt = ui.data_mut(|d| d.remove_temp::<bool>(id.with("adopt"))).unwrap_or(false);
-    if adopt
+    // Any other value is a change from elsewhere, and the check below ends the edit.
+    let stepped_from: Option<Option<f64>> = ui.data_mut(|d| d.remove_temp(id.with("adopt")));
+    if let Some(before) = stepped_from
+        && let Some(Some(nv)) = owner_val
+        && current_val.is_some_and(|c| stored_from_step(before, nv, c))
         && !selection_changed
         && let Some(text) = editing.as_mut()
     {
@@ -384,6 +387,14 @@ fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>) -> (Option<St
         editing = None;
     }
     (editing, cur_snap)
+}
+
+/// Whether `stored` is what a layer can keep for a step from `before` to `stepped`: a value
+/// between the two (a clamp toward the range), give or take single precision's rounding.
+fn stored_from_step(before: Option<f64>, stepped: f64, stored: f64) -> bool {
+    let (lo, hi) = before.map_or((stepped, stepped), |b| (b.min(stepped), b.max(stepped)));
+    let slack = f64::from(f32::EPSILON) * lo.abs().max(hi.abs());
+    (lo - slack..=hi + slack).contains(&stored)
 }
 
 /// Drop a text field draft when the active selection, document, or string value has changed since the edit began.
@@ -423,7 +434,7 @@ fn clear_field_editor(ui: &mut Ui, id: Id) {
         d.remove::<String>(id.with("editing"));
         d.remove::<SelectionSnapshot>(id.with("owner_sel"));
         d.remove::<Option<f64>>(id.with("owner_val"));
-        d.remove::<bool>(id.with("adopt"));
+        d.remove::<Option<f64>>(id.with("adopt"));
         d.remove::<String>(id.with("owner_text"));
     });
     ui.memory_mut(|m| m.surrender_focus(id.with("te")));
@@ -635,7 +646,7 @@ fn number_field_impl(
                         ui.data_mut(|d| {
                             d.insert_temp(kept_id, text.clone());
                             d.insert_temp(id.with("owner_val"), Some(nv));
-                            d.insert_temp(id.with("adopt"), true);
+                            d.insert_temp(id.with("adopt"), value);
                             d.insert_temp(id.with("selectall"), true);
                             d.insert_temp(id.with("edited"), true);
                         });

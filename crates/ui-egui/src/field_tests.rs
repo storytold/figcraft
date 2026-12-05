@@ -474,6 +474,22 @@ fn arrow_steps_on_a_fill_opacity_keep_the_field_editing() {
 }
 
 #[test]
+fn an_outside_change_right_after_an_arrow_step_ends_the_edit() {
+    let (mut u, a, _) = setup();
+    let (h_pos, _) = field(&mut u, "Height");
+    click(&mut u, h_pos);
+    let up = |pressed| Event::Key { key: Key::ArrowUp, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    u.frame(vec![up(true), up(false)]);
+    assert_eq!(geom(&u, a).3, 31.0, "the step applied");
+    // Before the field sees the stepped value back, the height changes elsewhere.
+    u.app.session.execute("node.set", &json!({"id": a, "props": {"height": 75.0}})).unwrap();
+    u.frame(vec![]);
+    let h_editing = u.ctx.data(|d| d.get_temp::<String>(Id::unique("lay_h").with("editing")));
+    assert_eq!(h_editing, None, "the draft of the stepped height is dropped");
+    assert_eq!(field(&mut u, "Height").1, "75", "the field shows the height set elsewhere");
+}
+
+#[test]
 fn a_small_outside_change_to_a_large_value_ends_the_edit() {
     let (mut u, a, _) = setup();
     u.app.session.execute("node.set", &json!({"id": a, "props": {"height": 1e9}})).unwrap();
