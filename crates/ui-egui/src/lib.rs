@@ -749,6 +749,9 @@ pub struct UiState {
     pub style_picker: Option<style_picker::Picker>,
     /// The style picker's popover while it is open (its place survives a drag).
     pub style_picker_popover: Option<popover::Popover>,
+    /// The Typography section's Type settings popover while it is open: where it opened stays
+    /// put as its tabs switch.
+    pub type_settings: Option<popover::Popover>,
     /// The Edit property window of a component set's variant property, while it is open.
     pub prop_edit: Option<component_panel::PropEdit>,
     /// The auto layout section's settings popover (strokes, stacking, baselines), the gap row's
@@ -954,6 +957,7 @@ impl Default for UiState {
             color_profile: None,
             style_picker: None,
             style_picker_popover: None,
+            type_settings: None,
             prop_edit: None,
             layout_settings: None,
             layout_settings_button: None,
