@@ -87,8 +87,11 @@ pub struct Editor {
     sort_before: Option<Sort>,
     /// The values a sort by a mode orders rows by, read once per document change.
     sort_keys: Option<SortKeys>,
-    /// The variables a drag in the table carries (ids, in table order); empty = no drag.
+    /// The variables a drag in the table carries (ids); empty = no drag. A drop puts them side by
+    /// side in their stored order.
     drag: Vec<String>,
+    /// The document (`DocState::uid`) the drag started in: ids are per document.
+    drag_doc: u64,
     /// The variables the compact "Edit variables" editor is open on (empty = closed).
     bulk_edit: Vec<String>,
     /// That editor's tab: 0 Details, 1 Scope.
@@ -979,11 +982,14 @@ fn table(app: &mut FigApp, ui: &mut Ui, view: &View, st: &mut Editor) {
     st.order = list.iter().map(|v| v.id.clone()).collect();
     let order = st.order.clone();
     st.selected.retain(|id| order.contains(id));
-    // Escape cancels a drag (and goes no further); so does searching or sorting, and a drag whose
-    // release the table never saw.
+    // Escape cancels a drag (and goes no further); so does searching or sorting, another document
+    // taking the window, and a drag whose release the table never saw.
     if !st.drag.is_empty()
         && (!can_drag(view, st)
-            || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) || !(i.pointer.primary_down() || i.pointer.any_released())))
+            || app.session.ds().map(|d| d.uid).ok() != Some(st.drag_doc)
+            || ui.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) || !(i.pointer.primary_down() || i.pointer.primary_released())
+            }))
     {
         st.drag.clear();
     }
@@ -1055,7 +1061,7 @@ fn can_drag(view: &View, st: &Editor) -> bool {
 /// moves them, as one undo step. Over a row's upper half they go before it, over its lower half
 /// after it, either way into its group.
 fn drag_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, rows: &[(&Variable, Rect)], st: &mut Editor) {
-    let (pos, released) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.any_released()));
+    let (pos, released) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_released()));
     let clip = ui.clip_rect();
     let over = pos.filter(|p| clip.contains(*p)).and_then(|p| {
         let (v, r) = rows.iter().find(|(_, r)| r.x_range().contains(p.x) && (r.min.y..r.max.y).contains(&p.y))?;
@@ -1243,9 +1249,12 @@ fn var_row(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, v: &Va
         value_cell(app, ui, view, v, coll, &m.id, cell);
     }
     if editable {
-        // A drag carries the selection when the row is part of a selection of several, else the
-        // row alone, which it selects.
-        if resp.drag_started() {
+        // A drag (with the primary button) carries the selection when the row is part of a
+        // selection of several, else the row alone, which it selects.
+        if resp.drag_started_by(egui::PointerButton::Primary)
+            && let Ok(ds) = app.session.ds()
+        {
+            st.drag_doc = ds.uid;
             st.drag = if st.selected.len() > 1 && st.selected.contains(&v.id) {
                 st.order.iter().filter(|id| st.selected.contains(id)).cloned().collect()
             } else {
