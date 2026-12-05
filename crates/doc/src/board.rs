@@ -43,8 +43,14 @@ pub enum BoardItem {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         author: String,
     },
-    /// A shape with text: a frame holding the outline (a vector) and a centred text.
-    Shape { shape: BoardShape },
+    /// A shape with text: a frame holding the outline (a vector) and a centred text. It grows
+    /// taller to fit its text and shrinks back, never below `set_height`, the height it was last
+    /// given (`None`: its height now, which it has not grown past).
+    Shape {
+        shape: BoardShape,
+        #[serde(default, rename = "setHeight", skip_serializing_if = "Option::is_none")]
+        set_height: Option<f64>,
+    },
     /// A line between two objects or points (a vector, re-routed when they move).
     Connector(Connector),
     /// The label in the middle of connector `connector` (a frame holding its text).
