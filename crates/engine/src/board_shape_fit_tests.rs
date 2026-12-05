@@ -194,3 +194,24 @@ fn a_shape_saved_before_heights_were_kept_loads_as_tall_as_it_is() {
     let saved = serde_json::to_value(node(&s, sh).board).unwrap();
     assert_eq!(saved["setHeight"], json!(80.0));
 }
+
+#[test]
+fn blank_lines_take_room_too() {
+    let mut s = board();
+    let (sh, text) = shape(&mut s, "rectangle");
+    s.execute("node.set", &json!({"id": text, "props": {"characters": " \n".repeat(10), "fontSize": BIG}})).unwrap();
+    assert!(node(&s, sh).height > 80.0, "grows for lines with nothing on them");
+    assert!(text_inside(&s, sh, text));
+}
+
+#[test]
+fn a_resize_close_to_the_fitted_height_is_still_the_height_given() {
+    let mut s = board();
+    let (sh, text) = shape(&mut s, "rectangle");
+    fill(&mut s, text);
+    let given = node(&s, sh).height + 0.25;
+    s.execute("node.set", &json!({"id": sh, "props": {"height": given}})).unwrap();
+    assert_eq!(node(&s, sh).height, given);
+    write(&mut s, text, "short");
+    assert_eq!(node(&s, sh).height, given, "the shape keeps the height it was given, not the one before");
+}
