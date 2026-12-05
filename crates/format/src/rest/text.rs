@@ -46,8 +46,17 @@ pub(super) fn text_data(cx: &mut Ctx, v: &Value) -> TextData {
             _ => cx.warn("invalid internal .fig text path data was ignored"),
         }
     }
+    let size = v.get("size").and_then(super::props::vec2).map(|(w, h)| (w.clamp(0.0, super::props::MAX_SIZE), h.clamp(0.0, super::props::MAX_SIZE)));
+    // The size the .fig file measured auto-size text at, with its fonts.
+    if cx.fig_sources.is_some()
+        && td.path.is_none()
+        && matches!(td.auto_resize, TextAutoResize::WidthAndHeight | TextAutoResize::Height)
+        && let Some((w, h)) = size
+    {
+        td.save_size(w, h);
+    }
     // The line breaks the .fig file saved, for the box width the layer imports with.
-    let width = v.get("size").and_then(super::props::vec2).map(|(w, _)| w.clamp(0.0, super::props::MAX_SIZE));
+    let width = size.map(|(w, _)| w);
     if cx.fig_sources.is_some()
         && td.path.is_none()
         && td.auto_resize != TextAutoResize::WidthAndHeight

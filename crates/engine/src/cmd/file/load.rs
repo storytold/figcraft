@@ -77,6 +77,18 @@ pub fn load_path(path: &str, variables: Option<&Value>) -> Result<(figcraft_form
 }
 
 pub(super) fn load_path_with_budget(path: &str, variables: Option<&Value>, higher: bool) -> Result<(figcraft_format::Loaded, bool, bool)> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if ext(path) == "figcraft"
+        && let Some(mut loaded) = crate::file_access::load_native_file(path, MAX_DOCUMENT_FILE)?
+    {
+        if loaded.doc.name.is_empty() || loaded.doc.name == "Untitled" {
+            loaded.doc.name = file_stem(path);
+        }
+        let notes = crate::components::break_component_cycles(&mut loaded.doc);
+        loaded.issues.extend(notes);
+        crate::library::resolve_links(&mut loaded.doc, path);
+        return Ok((loaded, false, false));
+    }
     let bytes = read(path)?;
     let sibling = if variables.is_none() { sibling_variables(path) } else { None };
     let (mut loaded, rest, retryable) = load_with(&bytes, path, variables.or(sibling.as_ref()), &rest_images(path), higher)?;
@@ -130,7 +142,15 @@ fn load_any(
             font_notes.append(&mut notes); // Show missing-font details first in the UI toast.
             Ok((figcraft_format::Loaded { issues: font_notes, ..doc.into() }, true, false))
         }
-        e if matches!(e, "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "heif")
+        "xd" => {
+            let (mut doc, notes) = figcraft_format::xd::import(bytes, &file_stem(name_hint)).map_err(|e| EngineError::Other(e.to_string()))?;
+            // Measuring the text needs the installed fonts known first.
+            figcraft_text::fontdb::scan_system_fonts();
+            match_font_families(&mut doc);
+            xd_point_text(&mut doc);
+            Ok((figcraft_format::Loaded { issues: notes, ..doc.into() }, true, false))
+        }
+        e if matches!(e, "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "heif" | "avif")
             || figcraft_format::raw::is_extension(e) =>
         {
             let mut doc = Document::new(file_stem(name_hint));
@@ -217,16 +237,7 @@ fn reflow_overridden_text(doc: &mut Document) {
     }
     for id in changed {
         if let Some((w, h)) = doc.node(id).and_then(figcraft_text::auto_size) {
-            // Sketch grows auto-width text from its aligned edge: a centred one stays centred, a
-            // right-aligned one keeps its right edge.
-            let shift = doc.node(id).map_or(0.0, |n| match &n.kind {
-                NodeKind::Text(t) if t.auto_resize == figcraft_doc::TextAutoResize::WidthAndHeight => match t.align_h {
-                    figcraft_doc::TextAlignH::Center => (n.width - w) / 2.0,
-                    figcraft_doc::TextAlignH::Right => n.width - w,
-                    _ => 0.0,
-                },
-                _ => 0.0,
-            });
+            let shift = doc.node(id).map_or(0.0, |n| aligned_edge_shift(n, w));
             figcraft_layout::set_size(doc, id, w, h);
             if shift.is_finite()
                 && shift != 0.0
@@ -236,6 +247,46 @@ fn reflow_overridden_text(doc: &mut Document) {
             }
         }
         figcraft_layout::layout_up(doc, id, &m);
+    }
+}
+
+/// How far auto-width text `n` moves right when it takes width `w`, growing from its aligned edge
+/// as Sketch and XD grow it: a centred one stays centred, a right-aligned one keeps its right edge.
+fn aligned_edge_shift(n: &figcraft_doc::Node, w: f64) -> f64 {
+    match &n.kind {
+        NodeKind::Text(t) if t.auto_resize == figcraft_doc::TextAutoResize::WidthAndHeight => match t.align_h {
+            figcraft_doc::TextAlignH::Center => (n.width - w) / 2.0,
+            figcraft_doc::TextAlignH::Right => n.width - w,
+            _ => 0.0,
+        },
+        _ => 0.0,
+    }
+}
+
+/// XD anchors point text at its first baseline and aligned edge, and the import guessed the
+/// width and ascent: each auto-width text takes its measured size, growing from its aligned edge,
+/// and moves so its first baseline sits where XD put it.
+fn xd_point_text(doc: &mut Document) {
+    let ids: Vec<NodeId> = doc
+        .nodes()
+        .filter(|n| matches!(&n.kind, NodeKind::Text(t) if t.auto_resize == figcraft_doc::TextAutoResize::WidthAndHeight))
+        .map(|n| n.id)
+        .collect();
+    for id in ids {
+        let Some(n) = doc.node(id) else { continue };
+        let (Some((w, h)), NodeKind::Text(t)) = (figcraft_text::auto_size(n), &n.kind) else { continue };
+        let baseline = figcraft_text::layout_cached(t, None, None).lines.first().map(|l| l.baseline);
+        let down = baseline.map_or(0.0, |b| figcraft_format::xd::POINT_ASCENT * t.style.font_size - b);
+        let shift = aligned_edge_shift(n, w);
+        figcraft_layout::set_size(doc, id, w, h);
+        if let Some(n) = doc.node_mut(id)
+            && shift.is_finite()
+            && down.is_finite()
+        {
+            n.transform *= figcraft_doc::geom::Affine::translate((shift, down));
+        }
+        // The groups around it were fitted to the guess.
+        doc.fit_ancestors(id);
     }
 }
 
@@ -425,8 +476,21 @@ fn installed_fonts_first() {
 }
 
 /// Gives `None` when `bytes` are not a `.fig` file. Then other readers can try.
+#[cfg(test)]
 pub(crate) fn load_fig(bytes: &[u8], name: &str) -> Option<Result<figcraft_format::Loaded>> {
     load_fig_with_budget(bytes, name, false).map(|r| r.map(|(loaded, _)| loaded))
+}
+
+/// A `.fig` read (`None` when `bytes` are not one) for layers pasted from the clipboard, whose mains keep their Figma identity so
+/// instances pasted later can link to them.
+pub(crate) fn load_fig_pasted(bytes: &[u8], name: &str) -> Option<Result<figcraft_format::Loaded>> {
+    let r = figcraft_format::fig::try_import_pasted(bytes, name)?;
+    Some(r.map_err(|e| EngineError::Other(e.to_string())).map(|(mut doc, warnings)| {
+        link_instances(&mut doc);
+        installed_fonts_first();
+        optical_size_follows_text_size(&mut doc);
+        figcraft_format::Loaded { issues: warnings, ..doc.into() }
+    }))
 }
 
 fn load_fig_with_budget(bytes: &[u8], name: &str, higher: bool) -> Option<Result<(figcraft_format::Loaded, bool)>> {

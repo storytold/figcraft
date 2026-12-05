@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- shared-mime-info definitions for FigCraft's own document type and for Sketch files, which
-     FigCraft opens (SVG, PNG and JPEG are already in the system database). Installed to /usr/share/mime/packages/ (update-mime-database runs on
+<!-- shared-mime-info definitions for FigCraft's own document type and for the Sketch, .fig and
+     .jam files FigCraft opens (SVG, PNG and JPEG are already in the system database). Installed to /usr/share/mime/packages/ (update-mime-database runs on
      install). -->
 <mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
   <mime-type type="application/x-figcraft">
@@ -15,5 +15,24 @@
     <comment xml:lang="ru">Документ Sketch</comment>
     <sub-class-of type="application/zip"/>
     <glob pattern="*.sketch"/>
+  </mime-type>
+  <!-- .fig design files: a zip, or (older files) the bare canvas. The content match tells them
+       from xfig drawings, which share the extension. -->
+  <mime-type type="application/x-fig-design">
+    <comment>Design file</comment>
+    <glob pattern="*.fig"/>
+    <magic priority="60">
+      <match type="string" value="PK\003\004" offset="0"/>
+      <match type="string" value="fig-kiwi" offset="0"/>
+    </magic>
+  </mime-type>
+  <!-- .jam boards: the same layout as a .fig file. -->
+  <mime-type type="application/x-jam-board">
+    <comment>Board file</comment>
+    <glob pattern="*.jam"/>
+    <magic priority="60">
+      <match type="string" value="PK\003\004" offset="0"/>
+      <match type="string" value="fig-jam." offset="0"/>
+    </magic>
   </mime-type>
 </mime-info>

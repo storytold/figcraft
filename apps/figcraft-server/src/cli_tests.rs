@@ -37,6 +37,10 @@ fn parsing() {
         Command::CreateLink { file: "f1".into(), access: Access::View, label: "Client".into() }
     );
     assert_eq!(parse(&args(&["files"])).unwrap().command, Command::Files { sort: Sort::Id });
+    assert_eq!(
+        parse(&args(&["files", "add", "d.figcraft", "--name", "Home"])).unwrap().command,
+        Command::AddFile { path: "d.figcraft".into(), name: Some("Home".into()) }
+    );
     assert_eq!(parse(&args(&["key", "--rotate"])).unwrap().command, Command::Key { rotate: true });
     assert_eq!(parse(&args(&["-h"])).unwrap().command, Command::Help);
     for bad in
@@ -100,6 +104,28 @@ fn managing_through_the_running_server() {
 }
 
 #[test]
+fn adding_a_file_from_disk() {
+    let dir = TempDir::new("cli-add");
+    let design = dir.path().join("Landing page.figcraft");
+    figcraft_format::save_file(&Document::new("Landing"), &design, None).unwrap();
+    let add = |name: Option<&str>| run(dir.path(), Command::AddFile { path: design.clone(), name: name.map(str::to_string) });
+    // On the directory: named after the file.
+    let out = add(None).unwrap();
+    assert!(out.contains("Landing page") && out.contains("New edit link") && out.contains("New view link"), "{out}");
+    // Through the running server, with the name given.
+    let mut server = crate::start(&config(dir.path())).unwrap();
+    let out = add(Some("Pricing")).unwrap();
+    assert!(out.contains(&format!("host={}", server.addr())), "links name the running server: {out}");
+    let list = run(dir.path(), Command::Files { sort: Sort::Id }).unwrap();
+    assert!(list.contains("Landing page") && list.contains("Pricing"), "{list}");
+    server.stop();
+    // Not a design: refused, nothing kept.
+    std::fs::write(&design, b"not a design").unwrap();
+    assert!(add(None).unwrap_err().contains("can't open"));
+    assert_eq!(run(dir.path(), Command::Files { sort: Sort::Id }).unwrap().lines().count(), 3, "a header and two files");
+}
+
+#[test]
 fn dates() {
     assert_eq!(date(0), "1970-01-01 00:00 UTC");
     assert_eq!(date(951_782_400), "2000-02-29 00:00 UTC");
@@ -144,4 +170,15 @@ fn the_environment_overrides_the_config_file_and_flags_override_it() {
     // Help and version still answer.
     assert_eq!(parse_env(&args(&["--help"]), bad).unwrap().command, Command::Help);
     assert_eq!(parse_env(&args(&["--version"]), bad).unwrap().command, Command::Version);
+}
+
+#[test]
+fn healthcheck_needs_a_server_answering() {
+    let dir = TempDir::new("healthcheck");
+    let mut server = crate::start(&config(dir.path())).unwrap();
+    let cfg = Config { listen: server.addr().to_string(), ..config(dir.path()) };
+    let check = || cli::run(&Cli { config: cfg.clone(), command: Command::Healthcheck });
+    assert!(check().is_ok());
+    server.stop();
+    assert!(check().is_err());
 }

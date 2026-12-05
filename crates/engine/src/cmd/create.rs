@@ -459,9 +459,10 @@ fn create_layer(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     keep_fixed_text_height(cmd, doc, nid, p)?;
-    // A `fontStyle` the family lacks draws in its nearest face, the same as `node.set` says.
+    // A family that isn't installed, or a `fontStyle` it lacks, draws in another face, the same as
+    // `node.set` says.
     let warnings = match get(p, "props") {
-        Some(Value::Object(props)) if doc.node(nid).is_some_and(|n| n.kind.text().is_some()) => super::edit::font_style_warnings(doc, &[nid], props),
+        Some(Value::Object(props)) if doc.node(nid).is_some_and(|n| n.kind.text().is_some()) => super::edit::font_warnings(doc, &[nid], props),
         _ => Vec::new(),
     };
     if boolean(p, "select").unwrap_or(true) {
@@ -517,12 +518,12 @@ fn free_spot(s: &Session, w: f64, h: f64) -> Result<(f64, f64)> {
 
 /// An image file to place: no larger than a document takes an image from outside (#1114).
 #[cfg(not(target_arch = "wasm32"))]
-fn read_path(path: &str) -> Result<Vec<u8>> {
+pub(super) fn read_path(path: &str) -> Result<Vec<u8>> {
     crate::file_access::read_capped(path, figcraft_doc::ImageData::MAX_BYTES)
 }
 
 #[cfg(target_arch = "wasm32")]
-fn read_path(path: &str) -> Result<Vec<u8>> {
+pub(super) fn read_path(path: &str) -> Result<Vec<u8>> {
     Err(crate::EngineError::Other(format!("{path}: files can't be read in the browser")))
 }
 

@@ -265,7 +265,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// same grey picture), so nobody can swap the picture under a key someone else added.
 fn image_for(held: Option<&ImageData>, key: &str, value: &Json) -> Result<ImageData, Error> {
     let img = image_of(key, value)?;
-    if held.is_some_and(|old| old.bytes != img.bytes) {
+    if held.is_some_and(|old| old.bytes() != img.bytes()) {
         return Err(Error::Invalid(format!("image: {key} already holds other bytes")));
     }
     Ok(img)
@@ -273,7 +273,8 @@ fn image_for(held: Option<&ImageData>, key: &str, value: &Json) -> Result<ImageD
 
 /// The JSON value an image entry carries: its size and its encoded bytes in base64.
 fn image_json(img: &ImageData) -> Result<Json, Error> {
-    Json::of(&ImageValue { width: img.width, height: img.height, bytes: base64::engine::general_purpose::STANDARD.encode(img.bytes.as_slice()) })
+    let bytes = img.bytes().ok_or_else(|| Error::Invalid("image bytes unavailable".into()))?;
+    Json::of(&ImageValue { width: img.width, height: img.height, bytes: base64::engine::general_purpose::STANDARD.encode(bytes.as_slice()) })
 }
 
 /// The image a change carries, validated as a collaborator's claim (an invalid entry
@@ -304,7 +305,7 @@ pub(crate) fn validate_image_raw_within(key: &str, width: u32, height: u32, byte
     if ImageData::claims_content_hash(key) && key != sha256_hex(&bytes) {
         return Err(Error::Invalid(format!("image: the bytes aren't what their key {key} hashes to")));
     }
-    Ok(ImageData { bytes: Arc::new(bytes), width, height })
+    Ok(ImageData::new(Arc::new(bytes), width, height))
 }
 
 /// Validate base64-encoded image bytes and dimensions under [`ImageData::MAX_BYTES`].
@@ -420,15 +421,10 @@ pub(crate) fn diff(a: &Document, b: &Document, out: &mut Vec<Change>) -> Result<
     COLLECTIONS.diff(a, b, out)?;
     VARIABLES.diff(a, b, out)?;
     diff_map(&a.dev_snapshots, &b.dev_snapshots, |x, y| Arc::ptr_eq(x, y) || x == y, |k| Entry::DevSnapshot(*k), Json::of, out)?;
-    diff_map(
-        &a.images,
-        &b.images,
-        |x, y| x.width == y.width && x.height == y.height && (Arc::ptr_eq(&x.bytes, &y.bytes) || x.bytes == y.bytes),
-        |k| Entry::Image(k.clone()),
-        image_json,
-        out,
-    )?;
-    diff_map(&a.votes, &b.votes, |x, y| x == y, |k| Entry::Ballot(k.clone()), Json::of, out)
+    diff_map(&a.images, &b.images, |x, y| x == y, |k| Entry::Image(k.clone()), image_json, out)?;
+    diff_map(&a.votes, &b.votes, |x, y| x == y, |k| Entry::Ballot(k.clone()), Json::of, out)?;
+    // A timeline belongs to one page: two people setting up different pages both keep their edit.
+    diff_map(&a.timelines, &b.timelines, |x, y| x == y, |k| Entry::Timeline(*k), Json::of, out)
 }
 
 /// [`apply_indexed`] for one change on its own.
@@ -505,6 +501,11 @@ pub(crate) fn apply_indexed(doc: &mut Document, change: &Change, index: &mut Ind
             Entry::Ballot(k) => {
                 doc.votes.insert(k.clone(), value.read("ballot")?);
             }
+            Entry::Timeline(k) => {
+                // `TimelineSettings` clamps on read (duration and fps), so an edit-capable peer
+                // cannot hand the ruler a duration it would loop to forever.
+                doc.timelines.insert(*k, value.read("timeline settings")?);
+            }
         },
         Change::Remove { entry } => match entry {
             Entry::Style(k) => STYLES.remove(doc, k, index),
@@ -528,6 +529,9 @@ pub(crate) fn apply_indexed(doc: &mut Document, change: &Change, index: &mut Ind
             }
             Entry::Ballot(k) => {
                 doc.votes.remove(k);
+            }
+            Entry::Timeline(k) => {
+                doc.timelines.remove(k);
             }
         },
         _ => return Err(Error::Invalid("not a document-level change".into())),
@@ -566,6 +570,7 @@ pub(crate) fn entry_value(doc: &Document, entry: &Entry) -> Result<Option<Json>,
         Entry::DevSnapshot(k) => doc.dev_snapshots.get(k).map(|s| Json::of(s.as_ref())),
         Entry::Image(k) => doc.images.get(k).map(image_json),
         Entry::Ballot(k) => doc.votes.get(k).map(Json::of),
+        Entry::Timeline(k) => doc.timelines.get(k).map(Json::of),
     };
     value.transpose()
 }
@@ -580,6 +585,7 @@ pub(crate) fn has(doc: &Document, entry: &Entry) -> bool {
         Entry::DevSnapshot(k) => doc.dev_snapshots.contains_key(k),
         Entry::Image(k) => doc.images.contains_key(k),
         Entry::Ballot(k) => doc.votes.contains_key(k),
+        Entry::Timeline(k) => doc.timelines.contains_key(k),
     }
 }
 

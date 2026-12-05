@@ -213,7 +213,8 @@ fn layers_that_are_not_their_outline_cast_from_their_pixels() {
         c.doc.get_mut(picture).unwrap().transform = figcraft_geom::Affine::translate((300.0, 12.0));
         c.card
     }));
-    assert!(!caster(|c| {
+    // An unclipped frame ignores its shadows' spread (#2777): its outline still casts them.
+    assert!(caster(|c| {
         shadow_of(c, |s| s.spread = 2.0);
         c.card
     }));

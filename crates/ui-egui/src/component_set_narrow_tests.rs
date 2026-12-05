@@ -61,6 +61,32 @@ fn a_component_sets_properties_fit_the_narrowest_panel() {
 }
 
 #[test]
+fn the_create_property_menu_offers_boolean_first_and_leaves_the_component_on_its_own() {
+    let mut s = Session::new();
+    let frame = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 80, "height": 40, "name": "Button"})).unwrap());
+    let main = id(s.execute("component.create", &json!({"ids": [frame]})).unwrap());
+    s.execute("select.set", &json!({"ids": [main]})).unwrap();
+    let mut u = Ui::new(s);
+    u.ctx.enable_accesskit();
+    let nodes = tree(&mut u);
+    let create = nodes.iter().find(|n| n.label() == Some("Create component property") && n.bounds().is_some()).expect("the create button");
+    click(&mut u, centre(create));
+    let nodes = tree(&mut u);
+    let item =
+        |text| nodes.iter().find(|n| n.role() == Role::MenuItem && n.label() == Some(text) && n.bounds().is_some()).expect("the property menu item");
+    let boolean = item("Boolean");
+    let variant = item("Variant (creates a component set)");
+    assert!(centre(boolean).y < centre(variant).y, "Boolean precedes Variant in the property menu");
+
+    click(&mut u, centre(boolean));
+    let doc = u.app.session.doc().unwrap();
+    let node = doc.node(main).unwrap();
+    assert_eq!(node.name, "Button", "the component keeps its name");
+    assert!(figcraft_engine::components::variant_set(doc, main).is_none(), "the component is still on its own");
+    assert!(figcraft_engine::components::prop_list(doc, main).iter().any(|(_, def)| matches!(def, figcraft_doc::PropDef::Boolean { .. })));
+}
+
+#[test]
 fn the_edit_property_window_renames_a_value_and_adds_one() {
     let (mut u, set, variants) = button_set();
     let nodes = tree(&mut u);
@@ -226,4 +252,23 @@ fn the_window_sets_the_default_of_a_text_boolean_or_instance_swap_property_and_i
     click(&mut u, centre(item));
     u.frame(vec![]);
     assert_eq!(def(&mut u, "Icon")["preferred"], json!([star.0]));
+}
+
+#[test]
+fn a_selected_variant_lists_the_sets_boolean_and_text_properties() {
+    // #3020: a boolean added to the set looked missing with one variant selected.
+    let (mut u, set, variants) = button_set();
+    let s = &mut u.app.session;
+    let content = id(s.execute("frame.create", &json!({"parent": variants[1], "width": 20, "height": 20})).unwrap());
+    s.execute("component.addProperty", &json!({"id": set, "name": "Content", "type": "slot", "layer": content})).unwrap();
+    s.execute("select.set", &json!({"ids": [variants[1]]})).unwrap();
+    u.frame(vec![]);
+    let nodes = tree(&mut u);
+    let shown: Vec<String> = nodes.iter().filter(|n| n.bounds().is_some()).map(label).collect();
+    // Each default is read with its property's name.
+    assert!(shown.iter().any(|l| l == "Show icon: True") && shown.iter().any(|l| l == "Label: Continue"), "the set's defaults: {shown:?}");
+    // A slot has no default: no empty row for it.
+    assert!(!shown.iter().any(|l| l.starts_with("Content")), "no slot row: {shown:?}");
+    // Still edited on the set only (#2346).
+    assert!(!shown.iter().any(|l| l == "Delete property" || l == "Edit property"), "no set editor: {shown:?}");
 }

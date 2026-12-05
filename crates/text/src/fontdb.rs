@@ -64,6 +64,17 @@ impl Axis {
 pub struct NamedInstance {
     pub name: String,
     pub coords: Vec<f64>,
+    /// The instance's PostScript name, when the font gives it one.
+    pub postscript: Option<String>,
+}
+
+/// Which face a family and style draw in, as a file records it ([`figcraft_doc::FontRecord`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FaceIdentity {
+    /// The face's PostScript name, or a variable face's named instance's.
+    pub postscript: Option<String>,
+    /// The font's version string ("Version 4.001").
+    pub version: Option<String>,
 }
 
 /// Normalized variation coordinates to draw a glyph with (empty = the font's default instance).
@@ -88,13 +99,15 @@ pub struct Face {
     pub style: String,
     /// The face's PostScript name ("HelveticaNeue-Bold").
     pub postscript: Option<String>,
+    /// The font's version string ("Version 4.001").
+    pub version: Option<String>,
     pub weight: u16,
     pub italic: bool,
     pub bytes: FontBytes,
     pub index: u32,
     /// 0 for a built-in or installed face; else the order it was loaded in with `text.loadFont`
     /// ([`FontDb::add_loaded`]). A loaded face wins over any other of its family and style, the
-    /// latest load over earlier ones, and an installed face over a built-in one (#2092,
+    /// latest load over earlier ones, and a built-in face over an installed one (#2888,
     /// [`Face::precedence`]).
     pub loaded: u32,
     pub upem: f64,
@@ -209,6 +222,7 @@ impl Face {
             italic: !matches!(attrs.style, skrifa::attribute::Style::Normal) || style.to_ascii_lowercase().contains("italic"),
             weight,
             postscript: name_string(&f, StringId::POSTSCRIPT_NAME),
+            version: name_string(&f, StringId::VERSION_STRING),
             family,
             style,
             index,
@@ -240,15 +254,15 @@ impl Face {
         })
     }
 
-    /// Whether the face's GSUB table has feature `tag` (e.g. `b"smcp"`).
     /// How this face ranks against others of its family and style, higher first: a loaded face
-    /// (the latest load first), then an installed one, then a built-in one (the only faces with
-    /// static bytes), so a document drawn with an installed or loaded version of a built-in family
-    /// measures with that version.
+    /// (the latest load first), then a built-in one (static bytes), then an installed one. An
+    /// installed version must not silently change bundled metrics on another computer (#2888);
+    /// `text.loadFont` can still explicitly choose that version (#2092).
     fn precedence(&self) -> (u32, bool) {
-        (self.loaded, !matches!(self.bytes, FontBytes::Static(_)))
+        (self.loaded, matches!(self.bytes, FontBytes::Static(_)))
     }
 
+    /// Whether the face's GSUB table has feature `tag` (e.g. `b"smcp"`).
     pub fn has_feature(&self, tag: &[u8; 4]) -> bool {
         self.gsub_features.binary_search(tag).is_ok()
     }
@@ -494,7 +508,8 @@ fn variation_info(f: &skrifa::FontRef) -> (Vec<Axis>, Vec<NamedInstance>) {
         if coords.len() != axes.len() || coords.iter().any(|c| !c.is_finite()) || instances.iter().any(|i| norm_style(&i.name) == norm_style(&name)) {
             continue;
         }
-        instances.push(NamedInstance { name, coords });
+        let postscript = inst.postscript_name_id().and_then(|id| name_string(f, id));
+        instances.push(NamedInstance { name, coords, postscript });
     }
     (axes, instances)
 }
@@ -1045,8 +1060,8 @@ impl FontDb {
         let (family, style) = self.resolve(family, style);
         let (family, style) = (family.as_str(), style.as_str());
         self.load_family(family, None);
-        // A font the browser named is read one style at a time: the one asked for, unless a face
-        // read already has it and none installed of that style waits (an installed face wins).
+        // A font the browser named is read one style at a time. Keep discovering its installed
+        // styles even when a face already has that style; precedence decides which face draws.
         let key = self.key(family);
         let installed = self.waiting_local(&key).any(|e| norm_style(&e.style) == norm_style(style));
         if installed || (self.waiting_local(&key).next().is_some() && !self.best(family, style).is_some_and(|f| has_style(&f, style))) {
@@ -1096,6 +1111,15 @@ impl FontDb {
             (w - want_w).abs() + style_cost
         };
         faces.into_iter().min_by_key(|f| cost(f)).cloned()
+    }
+
+    /// Which face draws `family` + `style` when this database has that very style, the face's own
+    /// or a variable face's named instance; `None` when it has only a near style or none.
+    pub fn identity(&mut self, family: &str, style: &str) -> Option<FaceIdentity> {
+        let (family, style) = self.resolve(family, style);
+        let f = self.find(&family, &style)?;
+        let postscript = if norm_style(&f.style) == norm_style(&style) { f.postscript.clone() } else { f.instance(&style)?.postscript.clone() };
+        Some(FaceIdentity { postscript, version: f.version.clone() })
     }
 
     /// The face to draw `family` + `style` with: the family's own, else for a well-known family
@@ -1302,7 +1326,8 @@ impl FontDb {
     /// Offer the families of the first walk of the font folders. A family already embedded keeps
     /// its faces, and the installed ones wait beside them: the styles it lacks (#1246: release
     /// builds embed Poppins Regular, Italic and Bold, so an installed Poppins SemiBold went unseen)
-    /// and those it has, which win over the embedded ones once read (#2092).
+    /// and those it has. Colliding installed faces remain available, but embedded metrics win
+    /// unless another version is explicitly loaded (#2888, #2092).
     fn merge_scan(&mut self, found: BTreeMap<String, (String, Vec<Pending>)>) {
         self.generation += 1;
         for (k, entry) in found {
@@ -1552,8 +1577,8 @@ pub fn apple_alias(key: &str) -> Option<&'static str> {
 
 /// Installed families of similar design and width to draw a well-known UI family with when it
 /// isn't installed (`key` lowercase), best first (#1237): the platform UI and code families that
-/// designs use most and other systems lack. Text still names the family it asked for, which stays
-/// reported as missing.
+/// designs use most and other systems lack, and CJK families ([`cjk_stand_ins`]). Text still names
+/// the family it asked for, which stays reported as missing.
 fn stand_ins(key: &str) -> &'static [&'static str] {
     const MONO: &[&str] = &["Cascadia Mono", "Consolas", "SF Mono", "Menlo", "DejaVu Sans Mono", "Liberation Mono", "Courier New"];
     let key = key.trim_start_matches('.');
@@ -1566,7 +1591,55 @@ fn stand_ins(key: &str) -> &'static [&'static str] {
     } else if key.starts_with("euclid") {
         &["DM Sans", "Inter"]
     } else {
-        &[]
+        cjk_stand_ins(key)
+    }
+}
+
+/// Installed sans families of the same language as a missing CJK family (#1223), told by the
+/// region tag its name ends with (Noto Sans SC, Source Han Sans TW) or its own name. Without one,
+/// the default Latin face drew the Latin letters and each ideograph came from the first fallback
+/// font with it, a Japanese design for a Chinese text.
+fn cjk_stand_ins(key: &str) -> &'static [&'static str] {
+    const SC: &[&str] = &[
+        "Noto Sans SC",
+        "Noto Sans CJK SC",
+        "Source Han Sans SC",
+        "Source Han Sans CN",
+        "PingFang SC",
+        "Microsoft YaHei",
+        "Hiragino Sans GB",
+        "Heiti SC",
+    ];
+    const TC: &[&str] =
+        &["Noto Sans TC", "Noto Sans CJK TC", "Source Han Sans TC", "Source Han Sans TW", "PingFang TC", "Microsoft JhengHei", "Heiti TC"];
+    const HK: &[&str] = &[
+        "Noto Sans HK",
+        "Noto Sans CJK HK",
+        "Source Han Sans HK",
+        "PingFang HK",
+        "Noto Sans TC",
+        "Noto Sans CJK TC",
+        "PingFang TC",
+        "Microsoft JhengHei",
+    ];
+    const JP: &[&str] = &[
+        "Noto Sans JP",
+        "Noto Sans CJK JP",
+        "Source Han Sans JP",
+        "Hiragino Sans",
+        "Hiragino Kaku Gothic ProN",
+        "Yu Gothic",
+        "Meiryo",
+        "BIZ UDPGothic",
+    ];
+    const KR: &[&str] = &["Noto Sans KR", "Noto Sans CJK KR", "Source Han Sans KR", "Apple SD Gothic Neo", "Malgun Gothic"];
+    match key.rsplit(' ').next().unwrap_or_default() {
+        "sc" | "cn" | "gb" | "yahei" | "dengxian" | "simhei" | "simsun" => SC,
+        "tc" | "tw" | "jhenghei" | "mingliu" | "pmingliu" => TC,
+        "hk" => HK,
+        "jp" | "meiryo" => JP,
+        "kr" => KR,
+        _ => &[],
     }
 }
 
@@ -1585,6 +1658,11 @@ pub const EMOJI_FAMILIES: [&str; 3] = ["Apple Color Emoji", "Segoe UI Emoji", "N
 pub fn find_face(family: &str, style: &str) -> Option<Arc<Face>> {
     let mut db = db().write().unwrap_or_else(std::sync::PoisonError::into_inner);
     db.find_or_stand_in(family, style)
+}
+
+/// [`FontDb::identity`] with the global db.
+pub fn face_identity(family: &str, style: &str) -> Option<FaceIdentity> {
+    db().write().unwrap_or_else(std::sync::PoisonError::into_inner).identity(family, style)
 }
 
 /// All family names known to the global db.

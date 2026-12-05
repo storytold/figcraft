@@ -2,6 +2,8 @@
 //! elements (`Uno.Extensions.Markup`), inside a small `UserControl` class. Lengths are fixed and
 //! children sit at their offsets in a `Canvas`, as in the Flutter target before its auto layout
 //! code. Whatever has no counterpart is left as a `// not mapped: …` comment in the chain.
+//! Instances below the root are constructor calls; in component code (see
+//! [`crate::component_codegen`]) the layers bound to a property read the constructor's parameter.
 
 use std::collections::BTreeSet;
 
@@ -12,10 +14,10 @@ use figcraft_doc::{
 };
 
 use super::swift::one_line;
-use super::{Ctx, MAX_CHILDREN, first_fill, num, stroke_color};
+use super::{CodeLang, Ctx, MAX_CHILDREN, first_fill, num, stroke_color};
 
 /// Longest string literal written (characters); the rest is cut.
-const MAX_LITERAL: usize = 10_000;
+pub(crate) const MAX_LITERAL: usize = 10_000;
 /// Longest layer name written into a comment (characters).
 const MAX_COMMENT: usize = 80;
 /// Longest identifier or asset name written (characters).
@@ -183,6 +185,22 @@ pub(crate) fn cs_ident(name: &str, pascal: bool, kind: &str) -> String {
     out
 }
 
+/// Whether `s` is a dotted C# name (`Acme.Ui.Card`): each part an identifier, none a keyword.
+pub(crate) fn cs_qualified(s: &str) -> bool {
+    s.split('.').all(|part| {
+        let mut cs = part.chars();
+        cs.next().is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
+            && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !CS_KEYWORDS.contains(&part)
+    })
+}
+
+/// A parameter name in C#: a camelCase identifier that is a C# keyword is written verbatim
+/// (`@event`), so the name a call passes stays the property's.
+pub(crate) fn cs_param(ident: &str) -> String {
+    if CS_KEYWORDS.contains(&ident) { format!("@{ident}") } else { ident.to_string() }
+}
+
 /// `base` made unique among `used` (C# names are case-sensitive): `Card`, `Card2`, `Card3`, ….
 pub(crate) fn cs_unique(base: &str, used: &mut BTreeSet<String>) -> String {
     let name = (1usize..)
@@ -220,7 +238,7 @@ pub(crate) fn cs_color(c: Color) -> String {
 }
 
 /// A layer name for a comment line: one line, cut.
-fn comment_name(name: &str) -> String {
+pub(crate) fn comment_name(name: &str) -> String {
     let one = one_line(name);
     let cut: String = one.chars().take(MAX_COMMENT).collect();
     if cut.chars().count() < one.chars().count() { format!("{cut}…") } else { cut }
@@ -238,11 +256,14 @@ struct Element {
     /// `Child` (a single child, assigned) or `Children` (added one by one), and the children.
     adds: &'static str,
     kids: Vec<Element>,
+    /// A slot's parameter and the local its loop names: the content passed in takes the place of
+    /// the children, which are the default.
+    slot: Option<(String, String)>,
 }
 
 impl Element {
     fn new(ctor: &str) -> Self {
-        Element { lead: Vec::new(), var: String::new(), ctor: ctor.to_string(), calls: Vec::new(), adds: "Children", kids: Vec::new() }
+        Element { lead: Vec::new(), var: String::new(), ctor: ctor.to_string(), calls: Vec::new(), adds: "Children", kids: Vec::new(), slot: None }
     }
 
     fn call(&mut self, c: impl Into<String>) {
@@ -271,7 +292,8 @@ impl Element {
         for l in &self.lead {
             out.push_str(&format!("{pad}{l}\n"));
         }
-        out.push_str(&format!("{pad}var {} = {}", self.var, self.ctor));
+        // A constructor of several lines (a call passing slot content) is indented as the statement.
+        out.push_str(&format!("{pad}var {} = {}", self.var, self.ctor.replace('\n', &format!("\n{pad}"))));
         // The semicolon ends the last call, not a `// not mapped` comment after it.
         let last = self.calls.iter().rposition(|c| !c.starts_with("//"));
         if last.is_none() {
@@ -284,6 +306,23 @@ impl Element {
             }
         }
         out.push('\n');
+        let Some((param, item)) = &self.slot else {
+            self.write_kids(depth, out);
+            return;
+        };
+        let deeper = uno_indent(depth + 2);
+        out.push_str(&format!("{pad}if ({param} is not null)\n{pad}{{\n{inner}foreach (var {item} in {param}())\n{inner}{{\n"));
+        out.push_str(&format!("{deeper}{}.Children.Add({item});\n{inner}}}\n{pad}}}\n", self.var));
+        if !self.kids.is_empty() {
+            out.push_str(&format!("{pad}else\n{pad}{{\n"));
+            self.write_kids(depth + 1, out);
+            out.push_str(&format!("{pad}}}\n"));
+        }
+    }
+
+    /// Each child's statements at `depth`, followed by the line that adds it.
+    fn write_kids(&self, depth: usize, out: &mut String) {
+        let pad = uno_indent(depth);
         for k in &self.kids {
             k.write(depth, out);
             if self.adds == "Child" {
@@ -345,8 +384,21 @@ struct Gen<'a> {
 /// Uno C# Markup for layer `id` and its subtree: a `UserControl` class whose content is the tree.
 pub(crate) fn uno(doc: &Document, id: NodeId) -> String {
     let Some(root) = doc.node(id) else { return String::new() };
-    let ctx = Ctx::new(doc, id);
-    let mut g = Gen { ctx: &ctx, assets: BTreeSet::new(), free_frames: 0, names: BTreeSet::new() };
+    // A view named like a WinUI type (`Button`, `Border`) would hide it in the tree below.
+    let mut name = cs_ident(&root.name, true, "Layer");
+    if !name.ends_with("View") {
+        name.push_str("View");
+    }
+    let class = format!("internal sealed partial class {name} : UserControl");
+    uno_class(&Ctx::new(doc, id), &root.name, "", &class, &name, &[], &[])
+}
+
+/// A C# file for the tree of `ctx.root`: the usings its code needs, `decls` (enums) in the
+/// namespace, then `class` with a constructor named `ctor` taking `params`, whose body runs the
+/// `prologue` lines and builds the tree. `comment` is the name above the namespace.
+pub(crate) fn uno_class(ctx: &Ctx, comment: &str, decls: &str, class: &str, ctor: &str, params: &[String], prologue: &[String]) -> String {
+    let Some(root) = ctx.doc.node(ctx.root) else { return String::new() };
+    let mut g = Gen::new(ctx);
     let mut top = match g.layer(root, 0, Place::Root) {
         Some(e) => e,
         None => {
@@ -365,7 +417,7 @@ pub(crate) fn uno(doc: &Document, id: NodeId) -> String {
         top.lead.insert(0, format!("// warning: {count} no auto layout: {verb} positioned absolutely and do not adapt to size."));
     }
     // The statements sit two levels in: namespace member, constructor body.
-    let mut body = String::new();
+    let mut body: String = prologue.iter().map(|l| format!("{}{l}\n", uno_indent(2))).collect();
     top.write(2, &mut body);
     body.push_str(&format!("{}Content = {};\n", uno_indent(2), top.var));
     let mut out = String::new();
@@ -387,18 +439,62 @@ pub(crate) fn uno(doc: &Document, id: NodeId) -> String {
     if !usings.is_empty() {
         out.push('\n');
     }
-    // A view named like a WinUI type (`Button`, `Border`) would hide it in the tree below.
-    let mut name = cs_ident(&root.name, true, "Layer");
-    if !name.ends_with("View") {
-        name.push_str("View");
-    }
-    out.push_str(&format!("// {}\nnamespace MyApp;\n\n", comment_name(&root.name)));
-    out.push_str(&format!("internal sealed partial class {name} : UserControl\n{{\n"));
-    out.push_str(&format!("    public {name}()\n    {{\n{body}    }}\n}}\n"));
+    out.push_str(&format!("// {}\nnamespace MyApp;\n\n{decls}", comment_name(comment)));
+    let params = params.iter().map(|p| format!("\n        {p}")).collect::<Vec<_>>().join(",");
+    out.push_str(&format!("{class}\n{{\n    public {ctor}({params})\n    {{\n{body}    }}\n}}\n"));
     out
 }
 
-impl Gen<'_> {
+/// The content an instance puts in a slot, as a C# lambda the slot's parameter takes: the slot
+/// layer's children placed as in it, built at `depth` and returned as a collection.
+pub(crate) fn uno_slot(doc: &Document, slot: NodeId, depth: usize) -> String {
+    let (pad, inner) = (uno_indent(depth), uno_indent(depth + 1));
+    let Some(n) = doc.node(slot) else { return "() => []".into() };
+    let ctx = Ctx { doc, root: slot, comp: None, base: 0 };
+    let mut g = Gen::new(&ctx);
+    let (mut body, mut vars) = (String::new(), Vec::new());
+    for k in ctx.kids(n) {
+        let Some(c) = doc.node(k) else { continue };
+        let [_, _, _, _, x, y] = c.transform.as_coeffs();
+        let place = match n.layout.as_ref() {
+            Some(_) if c.child_layout.absolute => Place::Independent { x, y, z: None },
+            Some(l) if l.mode == LayoutMode::Grid => Place::Flow,
+            Some(l) => Place::Line { vertical: l.mode == LayoutMode::Vertical, z: None },
+            None => Place::At(x, y),
+        };
+        if let Some(e) = g.layer(c, 1, place) {
+            e.write(depth + 1, &mut body);
+            vars.push(e.var);
+        }
+    }
+    format!("() =>\n{pad}{{\n{body}{inner}return [{}];\n{pad}}}", vars.join(", "))
+}
+
+impl<'a> Gen<'a> {
+    /// A walk of `ctx`'s tree; in component code the locals never take a parameter's name.
+    fn new(ctx: &'a Ctx<'a>) -> Self {
+        let names = ctx.comp.map(|c| c.params.iter().map(|p| p.ident.clone()).collect()).unwrap_or_default();
+        Gen { ctx, assets: BTreeSet::new(), free_frames: 0, names }
+    }
+
+    /// The parameter a layer's `field` is bound to, as C# names it.
+    fn param(&self, n: &Node, field: &str) -> Option<String> {
+        self.ctx.param(n, field).map(|p| cs_param(&p.ident))
+    }
+
+    /// An instance below the root as the expression that makes it: the instance swap parameter it
+    /// is bound to, else a call of its component passing the values it changes (or its connected
+    /// snippet). `None` for other layers.
+    fn call(&self, n: &Node) -> Option<String> {
+        if n.id == self.ctx.root || !matches!(n.kind, NodeKind::Instance { .. }) {
+            return None;
+        }
+        match self.param(n, "mainComponent") {
+            Some(p) => Some(p),
+            None => self.ctx.call(n, CodeLang::Uno, 0).map(|(code, _)| code.trim().to_string()),
+        }
+    }
+
     /// A local name from a layer name, unique in the view (`card`, `card2`, …).
     fn fresh(&mut self, name: &str, kind: &str) -> String {
         let base = cs_ident(name, false, kind);
@@ -419,13 +515,25 @@ impl Gen<'_> {
             e.var = var;
             return Some(e);
         }
-        let mut e = match &n.kind {
-            NodeKind::Text(t) => self.text(n, t, at),
-            NodeKind::Ellipse { start, sweep, inner } => self.ellipse(n, (*start, *sweep, *inner), at),
-            NodeKind::Rectangle | NodeKind::Group | NodeKind::Section { .. } => self.boxed(n, depth, at),
-            k if k.is_frame_like() => self.boxed(n, depth, at),
+        let mut e = match (&n.kind, self.call(n)) {
+            // An instance takes its size from its component, so it is only placed.
+            (_, Some(call)) => {
+                let mut e = Element::new(&call);
+                place(&mut e, n, at);
+                common(&mut e, n);
+                e
+            }
+            (NodeKind::Text(t), None) => self.text(n, t, at),
+            (NodeKind::Ellipse { start, sweep, inner }, None) => self.ellipse(n, (*start, *sweep, *inner), at),
+            (NodeKind::Rectangle | NodeKind::Group | NodeKind::Section { .. }, None) => self.boxed(n, depth, at),
+            (k, None) if k.is_frame_like() => self.boxed(n, depth, at),
             _ => self.asset(n, at),
         };
+        if n.id != self.ctx.root
+            && let Some(p) = self.param(n, "visible")
+        {
+            e.call(format!(".Visibility({p} ? Visibility.Visible : Visibility.Collapsed)"));
+        }
         e.var = var;
         // The layer's name is the last comment line above the statement that creates its outermost
         // element, below any `// warning:` line: the plugin that post-processes the code pairs
@@ -461,6 +569,7 @@ impl Gen<'_> {
         let behind = pad.iter().any(|p| *p < 0.0);
         let grid = l.mode == LayoutMode::Grid;
         let mut line = Element::new(if grid { "new Grid()" } else { "new AutoLayout()" });
+        line.slot = self.slot(n);
         let kids = self.ctx.kids(n);
         let vertical = l.mode == LayoutMode::Vertical;
         let mut absolute = false;
@@ -570,12 +679,13 @@ impl Gen<'_> {
         let sized = !matches!(n.kind, NodeKind::Group | NodeKind::Section { .. });
         self.paint_box(&mut border, n, sized, at);
         let mut canvas = Element::new("new Canvas()");
+        canvas.slot = self.slot(n);
         for k in self.ctx.kids(n).iter().take(MAX_CHILDREN) {
             let Some(c) = self.ctx.doc.node(*k) else { continue };
             let [_, _, _, _, x, y] = c.transform.as_coeffs();
             canvas.kids.extend(self.layer(c, depth + 1, Place::At(x, y)));
         }
-        let has_kids = !canvas.kids.is_empty();
+        let has_kids = !canvas.kids.is_empty() || canvas.slot.is_some();
         if has_kids {
             canvas.var = self.fresh(&format!("{} canvas", n.name), "canvas");
             if n.layout.is_none() {
@@ -604,6 +714,12 @@ impl Gen<'_> {
             clip(&mut outer, n, at);
         }
         outer
+    }
+
+    /// The slot parameter a frame's children give way to, with a local for its loop.
+    fn slot(&mut self, n: &Node) -> Option<(String, String)> {
+        let p = self.param(n, "slot")?;
+        Some((p, self.fresh("item", "item")))
     }
 
     /// The fill, stroke and corners of a `Border`.
@@ -745,7 +861,8 @@ impl Gen<'_> {
     fn text(&mut self, n: &Node, t: &TextData, at: Place) -> Element {
         let fixed = matches!(t.auto_resize, TextAutoResize::None | TextAutoResize::Truncate);
         let framed = fixed && t.align_v != TextAlignV::Top;
-        let mut tb = text_block(n, t, !framed, line_axes(n, at));
+        let bound = self.param(n, "characters");
+        let mut tb = text_block(n, t, bound.as_deref(), !framed, line_axes(n, at));
         let leading = leading(&t.style);
         // In a `Canvas` the offset takes the shift; anywhere else the recipe below does.
         let at_text = match (leading, at) {
@@ -1187,7 +1304,11 @@ fn paints_color(paints: &[figcraft_color::Paint]) -> Option<Color> {
 /// `characters` as a string expression in `case`: the case is applied when the code runs, so the
 /// string keeps the original text (and the app can translate it).
 fn text_expr(characters: &str, case: TextCase) -> String {
-    let lit = cs_literal(characters);
+    cased(cs_literal(characters), case)
+}
+
+/// A string expression `lit` in `case`.
+fn cased(lit: String, case: TextCase) -> String {
     match case {
         TextCase::Original | TextCase::SmallCaps => lit,
         TextCase::Upper => format!("{lit}.ToUpperInvariant()"),
@@ -1245,15 +1366,19 @@ fn style_calls(e: &mut Element, s: &TextStyle, fill: Option<Color>, base: Option
 }
 
 /// A `TextBlock` for a text layer. `with_height` sets the box's height when the text has a fixed
-/// box (a text in a `Grid` of that height leaves it to the grid).
-fn text_block(n: &Node, t: &TextData, with_height: bool, axes: Option<(Sizing, Sizing)>) -> Element {
+/// box (a text in a `Grid` of that height leaves it to the grid). `bound` is the parameter its
+/// characters come from in component code; its style runs, which index the design's characters,
+/// are then left out.
+fn text_block(n: &Node, t: &TextData, bound: Option<&str>, with_height: bool, axes: Option<(Sizing, Sizing)>) -> Element {
     let mut e = Element::new("new TextBlock()");
     let s = &t.style;
     let fill = first_fill(n);
     // Text in one style is a `Text`; style runs make `Inlines` of `Run`s.
     let runs: Vec<_> = t.runs.iter().filter(|r| r.start < r.end).collect();
     let chars: Vec<char> = t.characters.chars().take(MAX_LITERAL * 10).collect();
-    if runs.is_empty() || runs.len() > MAX_RUNS {
+    if let Some(p) = bound {
+        e.call(format!(".Text({})", cased(p.to_string(), s.case)));
+    } else if runs.is_empty() || runs.len() > MAX_RUNS {
         e.call(format!(".Text({})", text_expr(&t.characters, s.case)));
         if !runs.is_empty() {
             e.note("style runs (too many)");

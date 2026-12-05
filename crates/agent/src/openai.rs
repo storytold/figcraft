@@ -1,0 +1,284 @@
+//! The OpenAI Chat Completions dialect: most gateways speak it (OpenAI, OpenCode Zen/Go,
+//! OpenRouter, DeepSeek, Ollama, LM Studio and custom endpoints).
+
+use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
+
+use serde_json::{Value, json};
+
+use crate::config::Provider;
+use crate::http::{Http, read_error};
+use crate::neutral::{Block, Message, Role};
+use crate::{Invocation, Step, Usage};
+
+/// What a stream that ended before the answer did is reported as.
+pub const INTERRUPTED: &str = "the connection closed before the answer finished; ask the agent to continue";
+
+/// The request body for one step of the conversation.
+pub fn payload(provider: &Provider, system: &str, messages: &[Message], tools: &[Value]) -> Value {
+    let mut body = json!({
+        "model": provider.model,
+        "messages": wire_messages(system, messages),
+        "stream": true,
+        "stream_options": {"include_usage": true},
+    });
+    if let Some(effort) = provider.reasoning.effort() {
+        body["reasoning_effort"] = json!(effort);
+    }
+    let tools = crate::neutral::openai_tools(tools);
+    if !tools.is_empty() {
+        body["tools"] = json!(tools);
+        body["tool_choice"] = json!("auto");
+    }
+    body
+}
+
+fn wire_messages(system: &str, messages: &[Message]) -> Vec<Value> {
+    let mut out = vec![json!({"role": "system", "content": system})];
+    for m in messages {
+        match m.role {
+            Role::Assistant => {
+                let mut text = String::new();
+                let mut calls = Vec::new();
+                for b in &m.blocks {
+                    match b {
+                        Block::Text(t) => text.push_str(t),
+                        Block::ToolCall { id, name, args } => calls.push(json!({
+                            "id": id,
+                            "type": "function",
+                            "function": {"name": name, "arguments": serde_json::to_string(args).unwrap_or_else(|_| "{}".into())},
+                        })),
+                        _ => {}
+                    }
+                }
+                let mut msg = json!({"role": "assistant", "content": if text.is_empty() { Value::Null } else { json!(text) }});
+                if !calls.is_empty() {
+                    msg["tool_calls"] = json!(calls);
+                }
+                out.push(msg);
+            }
+            Role::User => {
+                let mut content = Vec::new();
+                // Images from tool results cannot ride in the `tool` role's text, so they follow
+                // in a user message (every compatible endpoint accepts that).
+                let mut tool_images = Vec::new();
+                for b in &m.blocks {
+                    match b {
+                        Block::Text(t) => content.push(json!({"type": "text", "text": t})),
+                        Block::Image(i) => content.push(json!({"type": "image_url", "image_url": {"url": data_url(i)}})),
+                        Block::ToolResult { id, text, images, .. } => {
+                            out.push(json!({"role": "tool", "tool_call_id": id, "content": text}));
+                            tool_images.extend(images.iter().map(data_url));
+                        }
+                        Block::ToolCall { .. } => {}
+                    }
+                }
+                if !content.is_empty() {
+                    out.push(json!({"role": "user", "content": content}));
+                }
+                if !tool_images.is_empty() {
+                    let mut parts = vec![json!({"type": "text", "text": "Images from the tool results above:"})];
+                    for url in tool_images {
+                        parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
+                    }
+                    out.push(json!({"role": "user", "content": parts}));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn data_url(image: &crate::neutral::Image) -> String {
+    format!("data:{};base64,{}", image.mime, image.data)
+}
+
+fn headers(provider: &Provider, session: &str) -> Vec<(&'static str, String)> {
+    let mut h = vec![("authorization", format!("Bearer {}", provider.api_key.trim())), ("accept", "text/event-stream".to_string())];
+    // OpenCode Zen/Go asks for one stable id per conversation, to route it to the same upstream
+    // and keep its prompt cache warm.
+    if provider.base_url.contains("opencode.ai") {
+        h.push(("x-opencode-session", session.to_string()));
+    }
+    h
+}
+
+/// Send the conversation and read the streamed answer into a [`Step`].
+pub fn stream(
+    http: &Http,
+    provider: &Provider,
+    system: &str,
+    messages: &[Message],
+    tools: &[Value],
+    session: &str,
+    on_text: &mut dyn FnMut(&str),
+    cancel: &AtomicBool,
+) -> Result<Step, String> {
+    let reply = http.post(&provider.endpoint(), &headers(provider, session), &payload(provider, system, messages, tools))?;
+    if reply.status >= 400 {
+        return Err(read_error(reply.status, reply.body));
+    }
+    let events = crate::sse::spawn_events(reply.body);
+    let mut step = Step::default();
+    // Whether the endpoint said the answer is over (`finish_reason` or `[DONE]`); a stream that
+    // just ends without it was cut off.
+    let mut finished = false;
+    // Tool calls arrive split across chunks: keyed by their `index`, their name once, their
+    // arguments as JSON text joined together.
+    let mut calls: BTreeMap<u64, (String, String, String)> = BTreeMap::new();
+    while let Some(event) = crate::sse::next(&events, cancel)? {
+        let data = event.data.trim();
+        if data.is_empty() {
+            continue;
+        }
+        if data == "[DONE]" {
+            finished = true;
+            break;
+        }
+        let v: Value = match serde_json::from_str(data) {
+            Ok(v) => v,
+            // An endpoint may send a keep-alive payload that is not JSON.
+            Err(_) => continue,
+        };
+        if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+            let msg = err.get("message").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| err.to_string());
+            return Err(msg);
+        }
+        if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
+            step.usage = Usage {
+                input: u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(step.usage.input),
+                output: u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(step.usage.output),
+            };
+        }
+        let Some(choice) = v.get("choices").and_then(|c| c.get(0)) else { continue };
+        if let Some(delta) = choice.get("delta") {
+            match delta.get("content") {
+                Some(Value::String(t)) => {
+                    step.text.push_str(t);
+                    on_text(t);
+                }
+                Some(Value::Array(parts)) => {
+                    for part in parts {
+                        if part.get("type").and_then(Value::as_str) == Some("text")
+                            && let Some(t) = part.get("text").and_then(Value::as_str)
+                        {
+                            step.text.push_str(t);
+                            on_text(t);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if let Some(list) = delta.get("tool_calls").and_then(Value::as_array) {
+                for tc in list {
+                    let index = tc.get("index").and_then(Value::as_u64).unwrap_or(0);
+                    let entry = calls.entry(index).or_default();
+                    if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                        entry.0 = id.to_string();
+                    }
+                    if let Some(name) = tc.get("function").and_then(|f| f.get("name")).and_then(Value::as_str) {
+                        entry.1.push_str(name);
+                    }
+                    if let Some(args) = tc.get("function").and_then(|f| f.get("arguments")).and_then(Value::as_str) {
+                        entry.2.push_str(args);
+                    }
+                }
+            }
+        }
+        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            step.stop = reason.to_string();
+            finished = true;
+        }
+    }
+    if !finished {
+        return Err(INTERRUPTED.to_string());
+    }
+    for (i, (id, name, raw)) in calls {
+        if name.is_empty() {
+            continue;
+        }
+        let id = if id.is_empty() { format!("call_{i}") } else { id };
+        step.calls.push(Invocation { id, name, args: parse_args(&raw), args_raw: raw });
+    }
+    Ok(step)
+}
+
+fn parse_args(raw: &str) -> Value {
+    if raw.trim().is_empty() {
+        return json!({});
+    }
+    serde_json::from_str(raw).unwrap_or(Value::Null)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ApiKind;
+
+    fn provider() -> Provider {
+        let mut p = Provider::new("Go", ApiKind::OpenAiCompletions, "https://opencode.ai/zen/go/v1");
+        p.model = "deepseek-v4.1-flash".into();
+        p.api_key = "sk-test".into();
+        p
+    }
+
+    #[test]
+    fn tool_calls_and_tool_results_use_the_compatible_shape() {
+        let mut messages = vec![Message::user_text("hi")];
+        messages.push(Message {
+            role: Role::Assistant,
+            blocks: vec![
+                Block::Text("looking".into()),
+                Block::ToolCall { id: "call_1".into(), name: "run_command".into(), args: json!({"command": "frame.create"}) },
+            ],
+        });
+        messages.push(Message {
+            role: Role::User,
+            blocks: vec![Block::ToolResult { id: "call_1".into(), name: "run_command".into(), ok: true, text: "{\"id\":3}".into(), images: vec![] }],
+        });
+        let body = payload(&provider(), "system", &messages, &[]);
+        let wire = body["messages"].as_array().cloned().unwrap_or_default();
+        assert_eq!(wire[0]["role"], "system");
+        assert_eq!(wire[1]["content"][0]["text"], "hi");
+        assert_eq!(wire[2]["tool_calls"][0]["function"]["name"], "run_command");
+        assert_eq!(wire[3]["role"], "tool");
+        assert_eq!(wire[3]["tool_call_id"], "call_1");
+    }
+
+    #[test]
+    fn an_image_comes_back_as_a_data_url_on_the_user_message() {
+        let messages = vec![Message {
+            role: Role::User,
+            blocks: vec![Block::Text("what is this".into()), Block::Image(crate::neutral::Image { mime: "image/png".into(), data: "AAAA".into() })],
+        }];
+        let body = payload(&provider(), "s", &messages, &[]);
+        let parts = body["messages"][1]["content"].as_array().cloned().unwrap_or_default();
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,AAAA");
+    }
+
+    #[test]
+    fn reasoning_effort_is_sent_only_when_chosen() {
+        use crate::config::Reasoning;
+        let mut p = provider();
+        let messages = vec![Message::user_text("hi")];
+        assert!(payload(&p, "s", &messages, &[]).get("reasoning_effort").is_none(), "Auto leaves it to the endpoint");
+        p.reasoning = Reasoning::High;
+        assert_eq!(payload(&p, "s", &messages, &[])["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn opencode_gets_a_stable_session_header() {
+        let h = headers(&provider(), "abc");
+        assert!(h.iter().any(|(k, v)| *k == "x-opencode-session" && v == "abc"));
+        assert!(h.iter().any(|(k, v)| *k == "authorization" && v == "Bearer sk-test"));
+    }
+
+    #[test]
+    fn arguments_that_do_not_parse_stay_null_for_the_loop_to_report() {
+        let mut calls: BTreeMap<u64, (String, String, String)> = BTreeMap::new();
+        calls.insert(0, ("id".into(), "run_command".into(), "{broken".into()));
+        let (_, _, raw) = calls.remove(&0).unwrap_or_default();
+        assert!(parse_args(&raw).is_null());
+    }
+}

@@ -28,6 +28,8 @@ pub enum CornerStyle {
     Round,
     Chamfer,
     Concave,
+    /// A square notch: the corner cut out as a square of the radius's side.
+    Notch,
 }
 
 impl CornerStyle {
@@ -168,6 +170,9 @@ pub fn styled_rect(width: f64, height: f64, radii: Radii, smoothing: f64, style:
             let to = c + dout * r;
             path.line_to(from);
             if style == CornerStyle::Chamfer {
+                path.line_to(to);
+            } else if style == CornerStyle::Notch {
+                path.line_to(from + dout * r);
                 path.line_to(to);
             } else {
                 // An inward quarter circle centred on the original corner.

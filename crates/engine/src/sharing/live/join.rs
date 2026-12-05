@@ -62,12 +62,8 @@ fn reconnect(s: &mut Session, _: &Value) -> Result<Value> {
     let live = s.live();
     let (id, reconnecting, rejoinable) = (live.id, matches!(live.status, Status::Reconnecting { .. }), live.rejoinable());
     if reconnecting {
-        if let Some(why) = crate::file_access::network_refused() {
-            return Err(EngineError::Disabled(CMD.to_string(), why));
-        }
-        if let Some(net) = s.live.link() {
-            net.retry(id);
-        }
+        let link = live.info.as_ref().map(|i| i.link.clone());
+        s.live.reach(CMD, link.as_deref())?.retry(id);
     } else if rejoinable {
         s.live_rejoin(CMD, id)?;
     } else {
@@ -273,7 +269,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "collab.peers",
             "People in this file",
-            "{} → the open file's session (each open file has its own or none): {available, canHost (false in the browser: it can only join), session (its id; null: this file isn't in a session), status: off|connecting|live|reconnecting|failed, reason?, role, me, name, color, fileName, pages, link, url, address, network, access: edit|view|comment (view: a view link or code, a server's or a local network share's, edits are refused; comment: a server's comment link, edits other than to comment threads are refused), readOnly (the open file can't be edited now: view only, comment only, or being published), published (a file you published: {server, file, name, edit, view}), code (the join code to give others, when the file was shared with `collab.share`; null otherwise or while it is on its way), share ({via: online|local, access, shared (false: a file of yours on a server that nobody else gets into now), editCode, viewCode, commentCode, editLink, viewLink, commentLink (what others join with; null when not shared)} or null), follow, syncing, document (index of the synced open document), editing (the text layer you type in: {node, layer, caret, selection}), peers: [{id, name, color, editing (theirs, same shape, or null), presence: {cursor: [page, x, y], selection, viewport: [page, x, y, w, h], editing_text}}], sessions: [{session, document (index of its open document; null for a join on its way), status, reason, role, fileName, link, peers (how many others)}] (every session of the app)}",
+            "{} → the open file's session (each open file has its own or none): {available, canHost (false in the browser: it can only join), session (its id; null: this file isn't in a session), status: off|connecting|live|reconnecting|failed, reason?, role, me, name, color, fileName, pages, link, url, address, network, access: edit|view|comment (view: a view link or code, a server's or a local network share's, edits are refused; comment: a server's comment link, edits other than to comment threads are refused), readOnly (the open file can't be edited now: view only, comment only, or being published), published (a file you published: {server, file, name, edit, view}), code (the join code to give others, when the file was shared with `collab.share`; null otherwise or while it is on its way), share ({via: online|local, access, shared (false: a file of yours on a server that nobody else gets into now), editCode, viewCode, commentCode, editLink, viewLink, commentLink (what others join with; null when not shared)} or null), follow, syncing, upload (where your changes stand on their way to the server: {stage: preparing} getting a file ready to publish, {stage: uploading, sent, total} bytes written to the connection (the browser can't measure them and says waiting), {stage: waiting, changes} sent and not yet confirmed by the server, {stage: saved} the server confirmed everything, {stage: retrying, attempt, changes} the connection dropped, {stage: failed, reason}; null: nothing of yours goes to a server: no session, one this app hosts, or view only), confirmedAt (when the server last confirmed everything you did, seconds since 1970; null: not yet), document (index of the synced open document), editing (the text layer you type in: {node, layer, caret, selection}), peers: [{id, name, color, editing (theirs, same shape, or null), presence: {cursor: [page, x, y], selection, viewport: [page, x, y, w, h], editing_text}}], sessions: [{session, document (index of its open document; null for a join on its way), status, reason, role, fileName, link, peers (how many others), upload}] (every session of the app)}",
             false,
             |s, _| Ok(s.live_summary())
         ),

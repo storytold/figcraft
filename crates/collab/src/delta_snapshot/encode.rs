@@ -121,7 +121,7 @@ pub fn encode_delta_snapshot(replica: &Replica) -> Result<Vec<u8>, Error> {
         seen.insert(id, node);
     }
 
-    let meta = build_meta(doc);
+    let meta = build_meta(doc)?;
     let est_materialized = estimate_decode_charge(&meta, &interner.table, &records);
     let wire = DeltaWireRef { meta: &meta, vectors: &interner.table, records: &records };
     let (out, written) = compress_wire(&wire)?;
@@ -162,8 +162,11 @@ fn estimate_decode_charge(meta: &WireMeta, vectors: &[VectorNetwork], records: &
 }
 
 fn encode_one_node(node: &Node, pos: String, seen: &HashMap<NodeId, &Node>, interner: &mut VectorInterner) -> Result<WireRecord, Error> {
+    // Motion has no field delta (a new wire variant needs a version bump): an instance animated
+    // differently from its source goes as a full record, or it would decode with the source's motion.
     if let Some(src_id) = node.source
         && let Some(src) = seen.get(&src_id)
+        && src.motion == node.motion
     {
         let deltas = diff_mirror_fields(src, node, interner)?;
         return Ok(WireRecord::Mirror(Box::new(MirrorWire {
@@ -190,19 +193,19 @@ fn encode_one_node(node: &Node, pos: String, seen: &HashMap<NodeId, &Node>, inte
     Ok(WireRecord::Full { pos, node: Box::new(stripped), vref })
 }
 
-fn build_meta(doc: &Document) -> WireMeta {
+fn build_meta(doc: &Document) -> Result<WireMeta, Error> {
     use base64::Engine as _;
-    let images = doc
-        .images
-        .iter()
-        .map(|(key, img)| WireImage {
+    let mut images = Vec::with_capacity(doc.images.len());
+    for (key, img) in &doc.images {
+        let bytes = img.bytes().ok_or_else(|| Error::Encode(format!("missing image bytes for '{key}'")))?;
+        images.push(WireImage {
             key: key.clone(),
             width: img.width,
             height: img.height,
-            bytes: base64::engine::general_purpose::STANDARD.encode(img.bytes.as_slice()),
-        })
-        .collect();
-    WireMeta {
+            bytes: base64::engine::general_purpose::STANDARD.encode(bytes.as_slice()),
+        });
+    }
+    Ok(WireMeta {
         name: doc.name.clone(),
         kind: doc.kind,
         styles: doc.styles.clone(),
@@ -221,7 +224,7 @@ fn build_meta(doc: &Document) -> WireMeta {
         votes: doc.votes.clone(),
         vote_history: doc.vote_history.clone(),
         images,
-    }
+    })
 }
 
 struct CountingWriter<W> {

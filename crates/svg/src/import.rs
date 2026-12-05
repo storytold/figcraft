@@ -47,7 +47,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use figcraft_color::{BlendMode, ImageScaleMode, Paint};
-use figcraft_doc::{Document, Effect, MaskType, Node, NodeId, NodeKind, StrokeAlign, StrokeCap, StrokeJoin, VectorNetwork, WindingRule};
+use figcraft_doc::{
+    Constraints, Document, Effect, HConstraint, MaskType, Node, NodeId, NodeKind, StrokeAlign, StrokeCap, StrokeJoin, VConstraint, VectorNetwork,
+    WindingRule,
+};
 use figcraft_geom::{Affine, BezPath, Point, Rect, Shape};
 
 use paint::Target;
@@ -692,7 +695,7 @@ fn image(cx: &mut Ctx, img: &usvg::Image, id: &str, parent: NodeId, base: Affine
 /// Store image `bytes` (`w × h` pixels) in `doc`; returns its key.
 pub(crate) fn add_image(doc: &mut Document, bytes: std::sync::Arc<Vec<u8>>, w: f64, h: f64) -> String {
     let hash = simple_hash(&bytes);
-    doc.images.insert(hash.clone(), figcraft_doc::ImageData { bytes, width: w.round().max(1.0) as u32, height: h.round().max(1.0) as u32 });
+    doc.images.insert(hash.clone(), figcraft_doc::ImageData::new(bytes, w.round().max(1.0) as u32, h.round().max(1.0) as u32));
     hash
 }
 
@@ -829,5 +832,12 @@ fn import_within(doc: &mut Document, data: &[u8], parent: NodeId, x: f64, y: f64
     let mut cx = Ctx::new(doc);
     color_notes.into_iter().for_each(|n| cx.note(n));
     children(&mut cx, tree.root(), frame, Affine::IDENTITY, 0);
+    // The drawing stretches with its frame, as the SVG does with its viewport.
+    let scale = Constraints { horizontal: HConstraint::Scale, vertical: VConstraint::Scale };
+    for c in cx.doc.node(frame).map(|f| f.children.clone()).unwrap_or_default() {
+        if let Some(n) = cx.doc.node_mut(c) {
+            n.constraints = scale;
+        }
+    }
     Ok(Imported { frame, notes: cx.notes.into_iter().collect(), content_omitted: omitted.load(Ordering::Relaxed) })
 }

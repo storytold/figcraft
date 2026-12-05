@@ -140,6 +140,21 @@
       <key>LSItemContentTypes</key>
       <array><string>com.bohemiancoding.sketch.drawing.single</string></array>
     </dict>
+    <!-- .fig design files and .jam boards, claimed by extension so Open With offers FigCraft
+         whichever app (if any) declares their type. -->
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Design File</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>LSHandlerRank</key>
+      <string>Alternate</string>
+      <key>CFBundleTypeExtensions</key>
+      <array>
+        <string>fig</string>
+        <string>jam</string>
+      </array>
+    </dict>
     <dict>
       <key>CFBundleTypeName</key>
       <string>Image</string>

@@ -18,14 +18,24 @@ reply:    {"id": 1, "ok": true, "result": ...}
 
 **The token.** Each launch makes a random token and writes it to a file only the user can read:
 `<settings folder>/control/<port>.token` for `--control PORT` (`FIGCRAFT_CONTROL_DIR` names another
-folder), `<settings folder>/agent-control.token` for the port the ArtCraft Launcher's agents switch
-opens (named, with the port, in `agent-connection.json`). `FIGCRAFT_CONTROL_TOKEN` (at least 32
-characters) sets it instead, for harnesses and sandboxes whose clients can't read the file. A
-connection's first request carries it as `"token"`; later ones may. A first request without it, or
-with another, gets an error and the connection ends before anything is queued; so does a connection
-that sends nothing for 5 s. The port is bound before the file is written, so a second launch on a
-taken port leaves the running app's token alone, and an app that can't write the file doesn't
-listen.
+folder). `FIGCRAFT_CONTROL_TOKEN` (at least 32 characters) sets it instead, for harnesses and
+sandboxes whose clients can't read the file. A connection's first request carries it as `"token"`;
+later ones may. A first request without it, or with another, gets an error and the connection ends
+before anything is queued; so does a connection that sends nothing for 5 s. The port is bound before
+the file is written, so a second launch on a taken port leaves the running app's token alone, and an
+app that can't write the file doesn't listen.
+
+**The agents channel.** While the ArtCraft Launcher's agents switch names FigCraft, the window also
+serves the same methods on a second loopback port, the suite's agents channel (craft-libs
+`craft_automation::agents::AgentLink`, the same in every Craft app): the port and the token file
+(`<settings folder>/agent-control.token`, kept across launches) are named in
+`<settings folder>/agent-connection.json`. A connection there signs in first, within 10 s: with the
+challenge handshake (`auth.challenge {clientNonce}` answered with `{serverNonce, serverProof}`, then
+`auth {proof}`; the token never crosses the wire, and the client checks the window's proof before it
+sends its own), or with `auth {token}`. Requests are the lines above without `"token"`, at most
+1 MiB; replies at most 8 MiB. Each request runs confined to the agent folders (see *Confining file
+access*); `agent.folders {}` answers which. A window started with `--control` has no agents channel.
+`figcraft-cli mcp` is its client (`docs/mcp.md`).
 
 Requests are queued and run on the UI thread at the start of the next frame, so replies reflect the
 real UI state. A request that the UI doesn't answer within 60 s gets a timeout error that says what
@@ -123,7 +133,10 @@ stops the app before its window opens, and so does any option the app doesn't kn
 flag such as `--automation-write-roots` exits with `unknown option`, never starts unconfined).
 Confined work reaches no FigCraft or plugin server either: hosting, joining, publishing and
 sharing files, team libraries on a server and plugin directories are refused (`automation roots
-are set: commands don't reach the network …`). A root on a network share (a UNC path such as
+are set: commands don't reach the network …`). `--automation-allow-server <url>` (repeatable) lets joining, publishing,
+sharing and reconnecting through one named server back in: a `ws://` or `wss://` address without a query, matched
+by scheme, host, port and path prefix as `docs/mcp.md` › Confining file access describes. It only
+applies with a root, and a malformed one stops the app at startup. A root on a network share (a UNC path such as
 `\\server\share\…`, or a mounted network drive) is the exception: files read and written inside it,
 documents saved there included, go to that file server. Without the flags nothing changes. The flags arrived in FigCraft 0.7.0: 0.6.0 and earlier ignore
 them and confine nothing.
@@ -161,6 +174,18 @@ as the user (the name from Preferences).
 With `"onError": "continue"` in its params, `command.batch` rolls back only the steps that fail,
 runs the rest and returns one `{step, command, ok, result}` or `{step, command, ok, error}` object
 per step; the request succeeds even when some steps fail (see [MCP server](mcp.md)).
+
+`file.refresh {automatic?}` reloads externally changed native files that have no local edits, gestures,
+text/version previews, live session or open branch tabs. It keeps tab identity, view, and any
+selection still present in the replacement, returning `{refreshed: [document uid], errors: [message]}`.
+The desktop app uses `automatic: true`: a failed replacement waits 30 seconds before another
+attempt, and its deadline wakes the app even if its stamp stays unchanged. An explicit refresh
+(the default, `automatic: false`) retries immediately. The UI reports each file/replacement
+failure once until recovery or a new stamp.
+
+The desktop app runs this when its file watcher notices a save from another process. Conflicting
+local edits stay unsaved: use Revert to saved to load the disk version, or Save as to a different
+file to keep both. `file.save {overwrite: true}` explicitly chooses the local version.
 
 Inside `command.batch`, a step can name itself with `"as"` and later steps use its result:
 `{"$ref": "name"}` in a step's params stands for the `id` in that step's result, and `{"$step": n}`
@@ -248,8 +273,8 @@ returns one level of children.
 
 ### `ui.inspect {}`
 
-UI state: panels and tabs (`panels`: the `left` and `right` panels' widths as asked for and whether the left one is closed, `leftCollapsed`), the navigation bar (`navBar`: `autoHide`, whether it hides itself, `view.autoHideNavBar`; `out`, whether it shows over the layers panel now), the cursor the canvas shows (`cursor`: a CSS cursor name such as `default`, `crosshair`, `ew-resize`, `grab`, `copy`, `not-allowed`, `zoom-in`, or one FigCraft draws: `rotate <degrees>`, `pen`, `pen-close`, `pen-add`, `pen-bend`, `eyedropper`, `comment`; `null` while the pointer is elsewhere or over something with a cursor of its own, a ruler guide or a gradient handle; the engine's own hint is `tool.overlay.cursor`), current tool (`tool`: its id, overlay hints and, for a selected
-ellipse, its arc handles `arcHandles`, for a selected rectangle, frame, polygon or star, its corner radius and ratio handles `shapeHandles`; see [mcp.md](mcp.md#measuring-the-scale-tool-arc-handles-and-selecting)), canvas rect, dialogs, view, timings (`frameMs`,
+UI state: panels and tabs (`panels`: the `left` and `right` panels' widths as asked for and whether the left one is closed, `leftCollapsed`), the navigation bar (`navBar`: `autoHide`, whether it hides itself, `view.autoHideNavBar`; `out`, whether it shows over the layers panel now), the cursor the canvas shows (`cursor`: a CSS cursor name such as `default`, `crosshair`, `ew-resize`, `grab`, `copy`, `not-allowed`, `zoom-in`, or one FigCraft draws: `rotate <degrees>`, `pen`, `pen-close`, `pen-add`, `pen-bend`, `pen-delete`, `handle`, `handle-one`, `eyedropper`, `comment`; `null` while the pointer is elsewhere or over something with a cursor of its own, a ruler guide or a gradient handle; the engine's own hint is `tool.overlay.cursor`), current tool (`tool`: its id, overlay hints and, for a selected
+ellipse, its arc handles `arcHandles`, for a selected rectangle, frame, polygon or star, its corner radius and ratio handles `shapeHandles` (for a selected text, its font size handle); see [mcp.md](mcp.md#measuring-the-scale-tool-arc-handles-and-selecting)), canvas rect, dialogs, view, timings (`frameMs`,
 `renderMs`), frames drawn since start or the last `ui.set {resetFrameStats: true}` (`framesDrawn`;
 an idle window draws none), how long building them took (`frameTimes`: `{frames, meanMs, maxMs}`, the
 UI pass before it is painted) and the most frequent repaint requests behind them (`repaintCauses`:
@@ -350,7 +375,9 @@ text tool).
 Raw window input for the next frame, as if from the mouse and keyboard: it reaches the panels,
 popovers and fields (`ui.pointer` and `ui.key` drive the canvas tools and shortcuts instead).
 `events` is a list of `{move: [x, y]}`, `{down: [x, y], button?: "secondary"}`,
-`{up: [x, y], button?}`, `{key, shift?, alt?, cmd?}` (pressed and released; egui key names such as
+`{up: [x, y], button?}`, `{touch: [x, y], phase: "start" | "move" | "end", finger?}` (a finger on
+a touch screen, 0 by default; finger 0 also moves, presses and lifts the pointer, which then goes
+away, as a touch screen does), `{key, shift?, alt?, cmd?}` (pressed and released; egui key names such as
 `ArrowLeft`, `Escape`, `A`), `{text}` (typed text), `{scroll: [dx, dy], shift?, alt?, cmd?}` (a
 mouse wheel at the pointer: the content moves by that many points, so a negative `dy` scrolls down)
 `{leave: true}` (the pointer left the window), `{hold: {alt?, shift?, cmd?}}` (keep those modifier
@@ -374,7 +401,7 @@ file; a batch whose file changed before a frame took it is not applied, and its 
 
 Invoke a menu item exactly like clicking it (this may open a dialog). Returns `{ok, lastError}`.
 
-### `ui.set {rightTab?, leftTab?, theme?, home?, homeSection?, homeSearch?, homeRecentsView?, homeRecentsSort?, homeRecentsOrder?, palette?, mainMenu?, focusRegion?, colorPicker?, variables?, layerFilter?, collapseLayers?, exportPreview?, preview?, previewWindow?, presentScroll?, colorProfileDialog?, stylePicker?, stylePickerEdit?, stylePickerView?, iconGallery?, protoEditor?, contextMenu?, contextSelectLayer?, commentOpen?, commentDraft?, commentFilter?, commentSort?, commentSearch?, commentReply?, commentEdit?, presentComments?, devCompare?, devCompareMode?, devCompareSplit?, annotationFilter?, resetFrameStats?, pluginsWindow?, pluginsTab?, pluginConfirm?, pluginForm?, devCompareVersion?}`
+### `ui.set {rightTab?, leftTab?, theme?, home?, homeSection?, homeSearch?, homeRecentsView?, homeRecentsSort?, homeRecentsOrder?, palette?, mainMenu?, focusRegion?, colorPicker?, variables?, layerFilter?, collapseLayers?, exportPreview?, preview?, previewWindow?, presentScroll?, colorProfileDialog?, stylePicker?, stylePickerEdit?, stylePickerView?, iconGallery?, protoEditor?, contextMenu?, contextSelectLayer?, commentOpen?, commentDraft?, commentFilter?, commentSort?, commentSearch?, commentReply?, commentEdit?, presentComments?, devCompare?, devCompareMode?, devCompareSplit?, annotationFilter?, resetFrameStats?, pluginsWindow?, pluginsTab?, pluginConfirm?, pluginForm?, devCompareVersion?, notices?}`
 
 Switch panels and modes: `rightTab` `design|prototype|inspect`, `leftTab` `file|assets|plugins`, `theme`,
 `home` (bool), `homeSection` (`recents`, `online` or `templates`: which section the home screen shows, as `ui.inspect` reports it; opening
@@ -418,10 +445,13 @@ true}`; `null` closes it) with `devCompareVersion` (a version id to compare with
 was marked ready for dev), `devCompareMode` (`sideBySide|overlay`) and `devCompareSplit` (the
 overlay slider, 0–1), `annotationFilter` (`all`, `none` for uncategorised, or a category id or name:
 the annotations the canvas shows). `resetFrameStats` (true: start `framesDrawn`,
-`frameTimes` and `repaintCauses` over). Returns `ui.inspect` (which reports `stylePicker`,
+`frameTimes` and `repaintCauses` over). `notices` (true opens the tab bar's notifications list,
+refused in a view-only window, which has no tab bar; false closes it and marks every message read,
+`"clear"` empties it). Returns `ui.inspect` (which reports `stylePicker`,
 `stylePickerView`, `comments`: `open`, `draft`, `filter`, `sort`, `search`, `editing` and the
 `mentions` the picker offers, `devCompare` (`{id, mode, split, version}` or `null`), `devFocus` (the frame the
-focus view shows, or `null`) and `annotationFilter`).
+focus view shows, or `null`), `annotationFilter` and `notices`: `{open, unread, items}`, the
+session's messages newest first, each `{text, at, read}` with `at` in Unix seconds).
 
 ### `ui.screenshot {path?}`
 
@@ -455,9 +485,12 @@ for menus, the Actions palette and `engine.execute`.
 
 ### `window.list {}`
 
-Every window: `[{id, main, title, files, active, focused}]` (`files` are its tabs' names, `active`
-the one it shows, `focused` the window requests go to). `ui.inspect` reports it as `windows`, plus
-`window` (the window it ran in).
+Every window: `[{id, main, title, files, active, focused, rect, maximized, fullscreen, monitor}]`
+(`files` are its tabs' names, `active` the one it shows, `focused` the window requests go to;
+`rect` is `[x, y, width, height]` in screen points, its outer position and inner size while it is
+neither maximized nor full screen, so a maximized window reports the place it goes back to;
+`monitor` is the screen showing most of it, `[x, y, width, height]`, or `null` when none is known).
+`ui.inspect` reports it as `windows`, plus `window` (the window it ran in).
 
 ### `window.focus {id}`
 
@@ -467,9 +500,36 @@ command does the same.
 Closing a window closes its files, asking first when one has unsaved changes; the main window
 closing while others are open takes over one of them, and closing the last window quits.
 
+### `agent.folders {}`
+
+The folders this connection's requests may open files from and save them to:
+`{read_folder, write_folder, confined}`. On the agents channel these are the agent folders; on
+`--control` the app's own automation roots, or `confined: false` (and `null` folders) for an app
+started without any. `figcraft-cli mcp`'s `agent_folders` tool asks this.
+
 ### `app.quit {}`
 
 Close the app (every window, without asking about unsaved changes).
+
+### Session restore
+
+The desktop app keeps its windows and tabs with the preferences as they change and opens them
+again at the next start (see [ui-parity.md](ui-parity.md)); `figcraft --fresh` starts without
+them. `ui.inspect` reports it as `session`:
+
+- `saved`: the session kept now, `{windows: [{rect, maximized, fullscreen, monitor, tabs: [{path}
+  | {server, file}, page, view: [cx, cy, zoom]], front, leftTab, rightTab, leftCollapsed,
+  panelWidths}]}`, the main window first. Tabs are saved files and your online files (their
+  server and id, never a token); documents never saved aren't in it.
+- `startOnHome`: the preference that starts on the Home screen instead (`pref.startOnHome {on?}`).
+- `offered`: this run started without the last run's session (that preference, `--fresh`, or the
+  last run never got through restoring), and `session.restore` brings it back.
+- `joining`: restored online files still on their way from their servers.
+- `monitors`: the screens the app knows, `[[x, y, width, height]]`.
+
+`engine.execute {command: "session.restore", params: {session?}}` restores the session on offer
+(else the one kept), or the saved session given: it returns `{windows, opened, joining, missing}`
+and the windows are placed at the main window's next frame (`window.list` shows them).
 
 ## Example session (shell)
 
@@ -485,8 +545,8 @@ echo '{"id":2,"method":"ui.screenshot","params":{"path":"/tmp/figcraft.png"}}' >
 read -r reply <&3; echo "$reply"
 ```
 
-For agents, prefer the MCP server (`figcraft-cli mcp --attach 7979`, see `docs/mcp.md`): it wraps
-these methods in documented tools and returns images inline.
+For agents, prefer the MCP server (plain `figcraft-cli mcp` with the ArtCraft Launcher's agents
+switch on, see `docs/mcp.md`): it wraps these methods in documented tools and returns images inline.
 
 ## In the browser: `window.figcraft`
 
@@ -494,7 +554,8 @@ The web build has no TCP server (a page can't listen on a socket), so it offers 
 page itself, as promises on `window.figcraft` (`apps/figcraft-web/src/api.rs`). An agent driving FigCraft in a
 browser tab, or a host app showing it in an `<iframe>`, uses the commands it would send to the desktop
 app. It is opt-in: the page installs `window.figcraft` only when its URL has a `control` query entry
-(`index.html?control`, which can be combined with other flags: `?webgl&control`).
+(`index.html?control`, which can be combined with other flags: `?webgl&control`), or when the canvas has a
+`data-control` attribute (a page that runs FigCraft in its own document, `data-host="page"`, cannot always choose its URL).
 
 | Call | |
 |---|---|

@@ -620,7 +620,7 @@ pub(crate) fn blocked(app: &FigApp) -> bool {
 
 /// Menus the app draws itself (Escape closes them, and the keyboard stays put).
 fn menus_open(app: &FigApp) -> bool {
-    app.ui.main_menu || app.ui.tool_flyout.is_some() || app.ui.context_menu.is_some()
+    app.ui.main_menu || app.ui.tool_flyout.is_some() || app.ui.context_menu.is_some() || app.ui.notices.is_open()
 }
 
 /// The region `step` regions on from the current one, skipping regions not shown.
@@ -890,6 +890,18 @@ pub fn button(resp: &Response, tip: &str) {
 /// A button named by `label` as it is: no key is split off (a file name may hold two spaces).
 pub fn named_button(resp: &Response, label: &str) {
     node(resp, label, |n| n.set_role(Role::Button));
+}
+
+/// A column header that sorts its table when clicked, `sorted` = Some(descending) while the
+/// table is sorted by it.
+pub fn column_header(resp: &Response, label: &str, sorted: Option<bool>) {
+    node(resp, label, |n| {
+        n.set_role(Role::ColumnHeader);
+        n.add_action(accesskit::Action::Click);
+        if let Some(descending) = sorted {
+            n.set_sort_direction(if descending { accesskit::SortDirection::Descending } else { accesskit::SortDirection::Ascending });
+        }
+    });
 }
 
 /// A link, named by its text.

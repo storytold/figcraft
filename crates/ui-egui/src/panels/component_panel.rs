@@ -232,7 +232,8 @@ fn name_width(ui: &Ui, default_w: f32, max: f32) -> f32 {
 
 /// One variant of a set selected: a Current variant section, a dropdown of each variant property
 /// set to this variant's value; choosing another renames this variant only, so nothing moves
-/// (#2349). The set's properties are edited on the set, which the section's button selects (#2346).
+/// (#2349), then the set's other properties at their defaults (#3020). The set's properties are
+/// edited on the set, which the section's button selects (#2346).
 fn current_variant_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, variant: &Node, set: NodeId) {
     let t = Tokens::get(ui.ctx());
     widgets::separator(ui);
@@ -242,11 +243,28 @@ fn current_variant_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, variant: &N
     let pairs = variant_props(&variant.name);
     let options = variant_options(doc, set);
     let order: Vec<String> = options.iter().map(|(k, _)| k.clone()).collect();
-    for (k, vals) in &options {
+    // A variant just added beside another types its first value in a field (Enter or a click
+    // elsewhere renames it, Escape keeps the name it was given).
+    let editing = app.ui.variant_value_edit.filter(|(id, _)| *id == variant.id).map(|(_, focused)| focused);
+    for (i, (k, vals)) in options.iter().enumerate() {
         let cur = pairs.get(k).cloned().unwrap_or_default();
         row(ui, 32.0, |ui| {
             prop_label(ui, k, Icon::ComponentSet);
             let w = ui.available_width().max(60.0);
+            if i == 0
+                && let Some(focused) = editing
+            {
+                let (rect, _) = ui.allocate_exact_size(vec2(w, widgets::FIELD_H), Sense::hover());
+                let id = Id::unique(("variant_value_edit", variant.id));
+                let (done, open) = widgets::rename_field(ui, id, &cur, rect, crate::theme::regular(11.0), !focused);
+                app.ui.variant_value_edit = open.then_some((variant.id, true));
+                if let Some(value) = done.as_deref().map(str::trim).filter(|v| !v.contains([',', '=']) && *v != cur) {
+                    let mut pairs = pairs.clone();
+                    pairs.insert(k.clone(), value.to_string());
+                    app.run("node.set", json!({"ids": [variant.id], "props": {"name": variant_name(&pairs, &order)}}));
+                }
+                return;
+            }
             let resp = widgets::dropdown(ui, &cur, w, None).on_hover_text(tr("This variant's value"));
             menu_popup(&resp).show(|ui| {
                 for v in vals {
@@ -262,6 +280,28 @@ fn current_variant_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, variant: &N
     }
     if variant_conflicts(doc, set).iter().any(|g| g.contains(&variant.id)) {
         widgets::note(ui, tr("Some variants have the same property values: give each one a unique combination"), t.warning);
+    }
+    // The set's other properties apply to this variant too, at their defaults: listed so they
+    // don't look missing (#3020), edited on the set like the variant properties. A slot has no
+    // default to show.
+    for (k, d) in prop_list(doc, variant.id) {
+        let value = match &d {
+            PropDef::Variant { .. } | PropDef::Slot { .. } => continue,
+            PropDef::Boolean { default } => (if *default { tr("True") } else { tr("False") }).to_string(),
+            PropDef::Text { default } => default.clone(),
+            PropDef::InstanceSwap { default, .. } => doc.node(*default).map(|n| n.name.clone()).unwrap_or_else(|| tr("Missing").into()),
+        };
+        row(ui, 32.0, |ui| {
+            prop_label(ui, &k, type_icon(&d));
+            let w = (ui.available_width() - widgets::PAD_RIGHT).max(0.0);
+            let shown = widgets::elide(ui, &value, w);
+            let resp = ui.label(egui::RichText::new(&shown).font(crate::theme::regular(11.0)).color(t.text));
+            // The name is painted: read the two together.
+            crate::a11y::label(&resp, &format!("{k}: {value}"));
+            if shown != value {
+                resp.on_hover_text(&value);
+            }
+        });
     }
 }
 
@@ -304,8 +344,8 @@ fn properties_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, owner: NodeId) {
     menu_popup(&plus).width(180.0).show(|ui| {
         let swap_default = comps.iter().map(|(c, _)| *c).find(|c| *c != owner && first != Some(*c));
         let items: [(&str, &str, Value); 4] = [
-            (tr("Variant"), "variant", json!("Default")),
             (tr("Boolean"), "boolean", json!(true)),
+            (if is_set { tr("Variant") } else { tr("Variant (creates a component set)") }, "variant", json!("Default")),
             (tr("Text"), "text", json!("Text")),
             (tr("Instance swap"), "instanceSwap", swap_default.map(|c| json!(c.0)).unwrap_or(Value::Null)),
         ];
@@ -803,6 +843,7 @@ fn group_label(g: &str) -> String {
         "effects" => tr("Effects"),
         "opacity" => tr("Opacity & blend"),
         "visible" => tr("Visibility"),
+        "locked" => tr("Locked"),
         "name" => tr("Layer name"),
         "corners" => tr("Corner radius"),
         "characters" => tr("Text content"),

@@ -125,6 +125,8 @@ mod store_tests;
 #[cfg(test)]
 mod team_library_tests;
 #[cfg(test)]
+mod team_publish_tests;
+#[cfg(test)]
 mod team_tests;
 #[cfg(test)]
 mod test_util;

@@ -132,7 +132,7 @@ fn resolved(vars: &Variables, st: &Style, modes: &Modes) -> StyleKind {
     kind
 }
 
-fn set_text_field(style: &mut TextStyle, key: &str, val: &VariableValue) {
+pub(crate) fn set_text_field(style: &mut TextStyle, key: &str, val: &VariableValue) {
     match (key, val) {
         ("fontSize", VariableValue::Number(x)) if x.is_finite() => style.font_size = x.clamp(1.0, 5000.0),
         ("lineHeight", VariableValue::Number(x)) if x.is_finite() => style.line_height = LineHeight::Pixels(x.clamp(0.0, 100_000.0)),

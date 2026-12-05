@@ -6,9 +6,11 @@
 //! machines over the same socket; every write goes through one lock and writes whole frames, so
 //! frames from the two never interleave.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -17,12 +19,77 @@ pub use crate::limits::NetLimits;
 
 use tungstenite::protocol::WebSocketConfig;
 
+use crate::inbox::Inbox;
 use crate::invite::Endpoint;
 use crate::tls::{self, Tls};
 
 /// tungstenite's settings for messages up to `max` bytes.
 pub fn config(max: usize) -> WebSocketConfig {
     WebSocketConfig::default().max_message_size(Some(max)).max_frame_size(Some(max))
+}
+
+/// The most a counted write sends at once ([`Sending::count`]).
+const COUNTED_PIECE: usize = 256 * 1024;
+
+thread_local! {
+    /// What the writes on this thread count against while [`Sending::count`] runs.
+    static COUNTING: RefCell<Option<Rc<Sending>>> = const { RefCell::new(None) };
+}
+
+/// The bytes a connection was handed and has written since it last had none waiting, reported to
+/// its session's inbox as upload progress ([`figcraft_engine::live::Event::Upload`]). It lives on
+/// the thread that writes.
+pub(crate) struct Sending {
+    inbox: Inbox,
+    /// (sent, total).
+    bytes: Cell<(u64, u64)>,
+}
+
+impl Sending {
+    pub(crate) fn new(inbox: Inbox) -> Rc<Self> {
+        Rc::new(Sending { inbox, bytes: Cell::new((0, 0)) })
+    }
+
+    /// Run `f`, counting what it writes on this thread and what it hands to [`queued`].
+    pub(crate) fn count<R>(self: &Rc<Self>, f: impl FnOnce() -> R) -> R {
+        let before = COUNTING.replace(Some(self.clone()));
+        let r = f();
+        COUNTING.set(before);
+        r
+    }
+
+    /// `n` more bytes to send.
+    pub(crate) fn queued(&self, n: usize) {
+        let (sent, total) = self.bytes.get();
+        self.report(sent, total.saturating_add(n as u64));
+    }
+
+    /// `n` of them written (a frame's header counts too: never past the total).
+    fn wrote(&self, n: usize) {
+        let (sent, total) = self.bytes.get();
+        self.report(sent.saturating_add(n as u64).min(total), total);
+    }
+
+    /// Nothing waits any more.
+    pub(crate) fn clear(&self) {
+        if self.bytes.get() != (0, 0) {
+            self.report(0, 0);
+        }
+    }
+
+    fn report(&self, sent: u64, total: u64) {
+        self.bytes.set((sent, total));
+        self.inbox.upload(sent, total);
+    }
+}
+
+/// `n` more bytes to send on this thread, for the [`Sending`] counting it (if any).
+pub(crate) fn queued(n: usize) {
+    COUNTING.with_borrow(|c| {
+        if let Some(c) = c {
+            c.queued(n);
+        }
+    });
 }
 
 /// One side (read or write) of a connection: reads from its own handle, writes whole buffers
@@ -223,10 +290,18 @@ impl Read for Duplex {
 
 impl Write for Duplex {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if let Some(t) = &self.tls {
-            return tls::write(t, &self.write, buf);
+        let counting = COUNTING.with_borrow(Option::clone);
+        // Counted writes go in pieces, so the progress moves while a large message goes out.
+        let buf = if counting.is_some() { &buf[..buf.len().min(COUNTED_PIECE)] } else { buf };
+        match &self.tls {
+            Some(t) => {
+                tls::write(t, &self.write, buf)?;
+            }
+            None => self.write.lock().unwrap_or_else(PoisonError::into_inner).write_all(buf)?,
         }
-        self.write.lock().unwrap_or_else(PoisonError::into_inner).write_all(buf)?;
+        if let Some(c) = counting {
+            c.wrote(buf.len());
+        }
         Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {

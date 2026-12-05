@@ -66,6 +66,13 @@ fn handle_frame(g: &Gradient, w: f64, h: f64) -> Transform {
     Transform::from_row((t.0 - f.0) as f32, (t.1 - f.1) as f32, (k.0 - f.0) as f32, (k.1 - f.1) as f32, f.0 as f32, f.1 as f32)
 }
 
+/// The side a paint's unit box takes for a layer side `v`: a straight line's zero width (or
+/// height) stands in as a sliver, so the box stays invertible. Canvas handles use the same, so a
+/// handle shows where its stop paints (#2967).
+pub fn paint_side(v: f64) -> f64 {
+    v.max(1e-6)
+}
+
 /// What a paint needs beyond a shader: an owned pixmap backing an image/diamond pattern.
 pub enum Prepared {
     Shader(Shader<'static>),
@@ -121,7 +128,7 @@ pub fn prepare_at(paint: &Paint, w: f64, h: f64, scale: f64, doc: &Document, tim
             (c.a > 0.0).then(|| Prepared::Shader(Shader::SolidColor(ts_color(c))))
         }
         PaintKind::Gradient(g) => {
-            let frame = handle_frame(g, w.max(1e-6), h.max(1e-6));
+            let frame = handle_frame(g, paint_side(w), paint_side(h));
             let st = stops(g, op);
             let shader = match g.kind {
                 GradientKind::Linear => {
@@ -170,7 +177,7 @@ pub fn prepare_at(paint: &Paint, w: f64, h: f64, scale: f64, doc: &Document, tim
             // A GIF's later frames each show once per loop: not worth caching padded.
             let padded = match moving {
                 Some(_) => Arc::new(crate::images::pad(&pm)?),
-                None => crate::images::padded(&img.image, &img.filters, doc.color_profile, &pm)?,
+                None => crate::images::padded(&img.image, &img.filters, doc.color_profile, &pm, preview)?,
             };
             let transform = Transform::from_translate(-1.0, -1.0).post_concat(transform);
             Some(Prepared::Pattern { pixmap: padded, mode: SpreadMode::Pad, quality: FilterQuality::Bicubic, opacity: op, transform })
@@ -207,9 +214,15 @@ pub(crate) fn max_stretch(a: f64, b: f64, c: f64, d: f64) -> f64 {
 
 /// Whether image paint `img` paints its whole `w` × `h` box opaque: an image without transparent
 /// pixels that covers the box (or tiles it).
-/// shortcut: always looks at the image itself (exact, also on the canvas), so a large image with
-/// shadows still decodes in full there; pass the canvas scale here if that turns up (#1483).
+/// Exact, also on the canvas: the image is looked at in full once ([`crate::images::opaque`]),
+/// and after that its opacity and size are remembered.
 pub(crate) fn fills_box_opaque(doc: &Document, img: &ImagePaint, w: f64, h: f64) -> bool {
+    // Once the image has been looked at in full, its opacity and size are all this needs: asking
+    // for the full image again decoded it again whenever the cache had let it go, and the full
+    // image took room in the cache from the copies the canvas draws.
+    if let Some((opaque, iw, ih)) = crate::images::known_opaque(&img.image) {
+        return opaque && (img.scale_mode == ImageScaleMode::Tile || covers_box(img, f64::from(iw), f64::from(ih), w, h));
+    }
     let Some(pm) = crate::images::get(&img.image, doc.images.get(&img.image), &img.filters, doc.color_profile) else { return false };
     (img.scale_mode == ImageScaleMode::Tile || covers_box(img, f64::from(pm.width()), f64::from(pm.height()), w, h))
         && crate::images::opaque(&img.image, &pm)

@@ -1,7 +1,7 @@
 use super::handles::selected_end_at;
 use super::{
-    Affine, Document, Gesture, Guide, Node, NodeId, NodeKind, PenPath, Point, PointerEvent, Result, Session, StrokeAlign, ToolId, Vec2,
-    VectorNetwork, at_45_degrees, frame_at, json, pen_handles,
+    Affine, Document, Gesture, Guide, Node, NodeId, NodeKind, PEN_STEP, PenPath, Point, PointerEvent, Result, Session, StrokeAlign, ToolId, Vec2,
+    VectorNetwork, at_angle_step, frame_at, json, pen_handles,
 };
 use crate::vectoredit::VTool;
 
@@ -115,11 +115,11 @@ impl Session {
         if ev.shift
             && let Some((last, _, _)) = pen.points.last()
         {
-            p = at_45_degrees(*last, p);
+            p = at_angle_step(*last, p, PEN_STEP);
         }
         pen.points.push((p, Vec2::ZERO, Vec2::ZERO));
         pen.undone.clear();
-        self.tool.gesture = Gesture::PenDrag { anchor: p };
+        self.tool.gesture = Gesture::PenDrag { anchor: p, press: ev.p() };
         self.pen_update()
     }
 

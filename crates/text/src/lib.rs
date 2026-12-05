@@ -15,13 +15,13 @@ pub mod fontdb;
 mod layout;
 mod onpath;
 
-pub use breaks::{backspace_step, grapheme_step};
+pub use breaks::{backspace_step, grapheme_step, keep_all_matches_css};
 pub use color::{ColorBitmap, ColorInk, ColorLayer};
 pub use fontdb::{
-    Axis, CRAFT_FONTS, Coords, EMOJI_FAMILIES, Face, FontDb, LocalFont, NamedInstance, Rescan, add_local_fonts, axis_label, db, face_with_char,
-    family_names, family_style_weights, family_styles, find_face, has_family, installed_fonts_known, load_font_bytes, load_local_font, local_only,
-    no_coords, opt_out_of_system_fonts, rescan_system_fonts, scan_system_fonts, scan_system_fonts_on_demand, system_fonts_scanned,
-    take_wanted_local_fonts,
+    Axis, CRAFT_FONTS, Coords, EMOJI_FAMILIES, Face, FaceIdentity, FontDb, LocalFont, NamedInstance, Rescan, add_local_fonts, axis_label, db,
+    face_identity, face_with_char, family_names, family_style_weights, family_styles, find_face, has_family, installed_fonts_known, load_font_bytes,
+    load_local_font, local_only, no_coords, opt_out_of_system_fonts, rescan_system_fonts, scan_system_fonts, scan_system_fonts_on_demand,
+    system_fonts_scanned, take_wanted_local_fonts,
 };
 pub use layout::{Decoration, Glyph, Line, TextLayout, layout};
 pub use onpath::OnPath;
@@ -153,11 +153,15 @@ pub fn layout_node(n: &Node) -> Option<(std::sync::Arc<TextLayout>, f64)> {
     Some((l, dy))
 }
 
-/// The box size a text node should have after its content or style changed, per its resize mode.
+/// The box size a text node should have after its content or style changed, per its resize mode:
+/// the size its file saved while the text is as saved ([`TextData::saved_size_for`]).
 pub fn auto_size(n: &Node) -> Option<(f64, f64)> {
     let NodeKind::Text(t) = &n.kind else { return None };
     if t.path.is_some() {
         return None;
+    }
+    if let Some(saved) = t.saved_size_for(n.width) {
+        return Some(saved);
     }
     match t.auto_resize {
         TextAutoResize::WidthAndHeight => {
@@ -176,6 +180,8 @@ pub fn auto_size(n: &Node) -> Option<(f64, f64)> {
 mod behaviour_tests;
 #[cfg(test)]
 mod cache_tests;
+#[cfg(test)]
+mod cjk_fallback_tests;
 #[cfg(test)]
 mod layout_dedupe_tests;
 #[cfg(test)]

@@ -209,6 +209,10 @@ impl<'a> Walker<'a> {
                 self.fill(n, p, path, *rule == FillRule::EvenOdd, xf, items);
             }
         }
+        let strokes_under = n.strokes_under_children();
+        if strokes_under && n.has_visible_stroke() {
+            self.strokes(n, outline.as_ref().map(|(p, _)| p), closed, xf, items);
+        }
         if !boolean && !n.children.is_empty() && !n.hides_contents() {
             let kids = self.children(n, xf, depth);
             let clips = n.clip && n.kind.is_frame_like();
@@ -221,7 +225,7 @@ impl<'a> Walker<'a> {
                 _ => items.extend(kids),
             }
         }
-        if n.has_visible_stroke() {
+        if !strokes_under && n.has_visible_stroke() {
             self.strokes(n, outline.as_ref().map(|(p, _)| p), closed, xf, items);
         }
     }

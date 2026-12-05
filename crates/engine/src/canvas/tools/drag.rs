@@ -44,8 +44,8 @@ impl Session {
             && !on_corner_square(&doc, &sel, ev.p(), ev.zoom)
             && let Some((id, handle)) = crate::shape_handles::hit(&doc, &sel, ev.p(), ev.zoom)
         {
-            self.begin_interaction("Corner radius")?;
-            self.tool.gesture = Gesture::Shape { id, handle };
+            self.begin_interaction(if handle == crate::shape_handles::ShapeHandle::FontSize { "Font size" } else { "Corner radius" })?;
+            self.tool.gesture = Gesture::Shape { id, handle, start: ev.p() };
             self.tool.overlay.shape = shape_hint(&doc, id, handle, ev.zoom);
             return Ok(());
         }
@@ -75,8 +75,11 @@ impl Session {
             };
             return Ok(());
         }
-        if edits && let Some(b) = crate::board_table::border_at(&doc, &sel, ev.p(), ev.zoom) {
-            return self.table_border_down(b, ev.p());
+        if edits {
+            if let Some(b) = crate::board_table::border_at(&doc, &sel, ev.p(), ev.zoom) {
+                return self.table_border_down(b, ev.p());
+            }
+            self.table_press(&sel, ev.p());
         }
         // A frame's name label picks the frame itself. The background of a top-level frame with
         // layers in it is like the canvas (a press starts a marquee inside it) unless the frame is
@@ -460,10 +463,12 @@ impl Session {
                 self.tool.gesture = g;
                 return self.arc_drag(ev, id, handle, arc);
             }
-            Gesture::Shape { id, handle } => {
-                let (id, handle) = (*id, *handle);
+            Gesture::Shape { id, handle, start } => {
+                let (id, handle, start) = (*id, *handle, *start);
                 let doc = self.doc()?.clone();
-                if let Some(props) = crate::shape_handles::drag(&doc, id, handle, ev.p(), ev.alt) {
+                if handle == crate::shape_handles::ShapeHandle::FontSize {
+                    self.preview(|doc, _| crate::shape_handles::scale_text(doc, id, start, ev.p(), ev.zoom))?;
+                } else if let Some(props) = crate::shape_handles::drag(&doc, id, handle, ev.p(), ev.alt) {
                     self.preview(|doc, _| crate::cmd::props::apply("node.set", doc, id, &props))?;
                 }
                 self.tool.overlay.shape = shape_hint(self.doc()?, id, handle, ev.zoom);
@@ -528,9 +533,9 @@ impl Session {
                 self.table_border_drag(ev, b, start);
                 return Ok(());
             }
-            Gesture::PenDrag { anchor } => {
-                // A click's wobble pulls out no handle.
-                let out = if within_slop(ev, *anchor) { Vec2::ZERO } else { ev.p() - *anchor };
+            Gesture::PenDrag { anchor, press } => {
+                // A click's wobble pulls out no handle, also when the anchor snapped (#2967).
+                let out = if within_slop(ev, *press) { Vec2::ZERO } else { ev.p() - *anchor };
                 if let Some(pen) = self.tool.pen.as_mut()
                     && let Some(last) = pen.points.last_mut()
                 {

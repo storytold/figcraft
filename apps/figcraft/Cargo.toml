@@ -25,6 +25,8 @@ craft-settings = { workspace = true }
 craft-nightly = { workspace = true }
 # The control channel's token and the ArtCraft Launcher's agents switch (src/agents.rs).
 craft-control = { workspace = true }
+# The agents channel's requests (`AgentLink`), forwarded to FigCraft's control methods.
+craft-automation = { workspace = true, features = ["agents", "ui"] }
 chrono = { workspace = true }
 egui = { workspace = true }
 # `links`: without it eframe drops every `ctx.open_url` and hyperlink click (the update prompt's
@@ -39,20 +41,34 @@ image = { workspace = true }
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 
 # The system's reduce-motion setting (UISettings.AnimationsEnabled), interface language
-# (GlobalizationPreferences.Languages) and controllers for prototypes (Gaming.Input.Gamepad).
+# (GlobalizationPreferences.Languages), controllers for prototypes (Gaming.Input.Gamepad) and the
+# account's name a first start signs work with (`user_name`: Windows.System.User). `System_UserProfile`
+# already pulls in `System`; it is named to say why the app asks the account for its name.
 [target.'cfg(windows)'.dependencies]
 craft-update = { workspace = true }
-windows = { version = "0.62", default-features = false, features = ["UI_ViewManagement", "System_UserProfile", "Foundation_Collections", "Gaming_Input"] }
+windows = { version = "0.62", default-features = false, features = [
+    "UI_ViewManagement",
+    "System_UserProfile",
+    "System",
+    "Foundation_Collections",
+    "Gaming_Input",
+] }
 # The custom title bar's window styles (src/window_frame.rs): safe Win32 wrappers (MIT); the `user`
 # feature is User32.dll only. Same version as DesignCraft and PhotoCraft.
 # `shell` is the process identity the Nightly sets for its own taskbar group (process_identity.rs).
-winsafe = { version = "0.0.29", default-features = false, features = ["user", "shell"] }
+# `advapi` reads the open command PhotoCraft's installer registered (Edit in PhotoCraft, services.rs).
+winsafe = { version = "0.0.29", default-features = false, features = ["user", "shell", "advapi"] }
 
 # The system colour scheme (org.freedesktop.portal.Settings): winit reports no theme on Linux and
 # the BSDs, so the interface's "system" mode follows the portal's instead. zbus comes in through
 # accesskit already; this only makes it direct.
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+# The account's uid, for the `user_name` passwd lookup: the environment's logon name can say
+# anything, and a non-dumpable process's `/proc/self` belongs to root (proc(5)), so neither says
+# which account this process runs as. `getuid` through `libc` needs unsafe, which the workspace
+# forbids; rustix is already in the build at this version, and this adds only its `process` module.
+rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
 
 # Finder double-clicks, Open With, Dock drops and `open -a FigCraft file.figcraft` arrive as a
 # kAEOpenDocuments Apple event, which winit 0.30 doesn't handle. This crate (also used by GridCraft,
@@ -76,4 +92,11 @@ winresource = "0.1"
 [target.'cfg(target_os = "linux")'.dependencies]
 # Use vector window controls without a title-font renderer or embedded Cantarell. The compositor
 # probe that used to need raw-window-handle and wayland-client here now lives in craft-window.
-winit = { version = "0.30", default-features = false, features = ["wayland-csd-adwaita-notitle"] }
+# `x11`: with a pen attached on a Wayland session the window opens through XWayland, where the pen
+# works (src/xwayland_pen.rs, #1180); x11rb-protocol checks first that XWayland accepts a client.
+winit = { version = "0.30", default-features = false, features = ["wayland-csd-adwaita-notitle", "x11"] }
+x11rb-protocol = { version = "0.13", default-features = false, features = ["std"] }
+# The cursor-theme lookup winit's Wayland pointer uses, to tell whether its arrow can load (#1578).
+xcursor = "0.3"
+# Whether the compositor offers the cursor-shape protocol, so winit never loads the theme (#1578).
+wayland-client = "0.31"

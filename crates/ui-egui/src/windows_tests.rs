@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 use crate::control::{ControlReply, ControlRequest};
 use crate::{FigApp, NoServices};
 
+mod branch_close;
+
 /// One main-window frame, as the desktop app runs it; `close` asks the window to close. Returns
 /// the commands the frame sent the main window.
 fn frame(ctx: &egui::Context, app: &mut FigApp, close: bool) -> Vec<egui::ViewportCommand> {

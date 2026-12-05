@@ -989,6 +989,30 @@ fn select_all_id(te_id: Id) -> Id {
     te_id.with("select_all_on_focus")
 }
 
+/// A table column header in `cell` that sorts by its column: `label` `pad` from the left, bold with
+/// an arrow (up ascending, down descending) while the table is sorted by it (`sorted` =
+/// Some(descending)). Sort when the response is clicked.
+pub fn sort_header(ui: &mut Ui, cell: Rect, id: Id, label: &str, pad: f32, sorted: Option<bool>) -> Response {
+    let t = Tokens::get(ui.ctx());
+    let resp = ui.interact(cell, id, Sense::click());
+    a11y::column_header(&resp, label, sorted);
+    if resp.hovered() {
+        ui.painter().rect_filled(cell, CornerRadius::same(4), t.hover);
+    }
+    let (font, color) = if sorted.is_some() { (semibold(11.0), t.text) } else { (regular(11.0), t.text_secondary) };
+    let text = Rect::from_min_max(pos2(cell.min.x + pad, cell.min.y), pos2(cell.max.x - if sorted.is_some() { 18.0 } else { 4.0 }, cell.max.y));
+    let shown = elide_font(ui, label, text.width(), font.clone());
+    let end = ui.painter().text(text.left_center(), Align2::LEFT_CENTER, &shown, font, color).max.x;
+    if let Some(descending) = sorted {
+        let icon = if descending { Icon::Chevron } else { Icon::ChevronUp };
+        icons::paint(ui.painter(), Rect::from_center_size(pos2(end + 10.0, cell.center().y), vec2(10.0, 10.0)), icon, t.icon_secondary);
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(cell, CornerRadius::same(4), Stroke::new(2.0, t.focus), StrokeKind::Outside);
+    }
+    if shown != label { resp.on_hover_text(label) } else { resp }
+}
+
 /// What a dropdown shows before its label.
 #[derive(Clone, Copy)]
 pub enum DropLead {
@@ -1640,6 +1664,26 @@ pub fn take_tab(ui: &Ui) -> Option<bool> {
     })?;
     ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
     Some(back)
+}
+
+/// The width of a settings row's control column.
+pub const SETTING_CONTROL: f32 = 120.0;
+
+/// A row in a settings popover: its label on the left, as wide as the row leaves, and one control
+/// on the right, [`SETTING_CONTROL`] points wide (the sides swap in a mirrored window). Rows stack
+/// vertically; this is the horizontal part only.
+pub fn setting_row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
+    let t = Tokens::get(ui.ctx());
+    let rtl = rtl(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+    let control = Rect::from_min_size(pos2(rect.max.x - SETTING_CONTROL, rect.center().y - FIELD_H / 2.0), vec2(SETTING_CONTROL, FIELD_H));
+    let shown = elide_font(ui, label, (control.min.x - rect.min.x - 8.0).max(0.0), regular(11.0));
+    let (at, align) = if rtl { (rect.max.x, Align2::RIGHT_CENTER) } else { (rect.min.x, Align2::LEFT_CENTER) };
+    ui.painter().text(pos2(at, rect.center().y), align, shown, regular(11.0), t.text_secondary);
+    let control = flip_rect(rtl, rect, control);
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(control).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    child.spacing_mut().item_spacing = vec2(8.0, 0.0);
+    add(&mut child);
 }
 
 /// A short secondary note (an empty list's hint) that wraps inside the panel's side padding.

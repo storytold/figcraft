@@ -142,7 +142,7 @@ $ figcraft-cli diff design.fig roundtrip.fig
 show what was dropped or added, not what changed inside a layer: equal counts don't prove the files
 are identical.
 
-### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|penpot] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--vd-compat bestEffort|exact|ignore] [--strict]`
+### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|penpot] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--vd-compat bestEffort|exact|ignore] [--strict] [--layout flat|flutter|ios|android]`
 
 - `<out>` is a directory: one file per top-level frame of the selected page, named
   after the frame (`Home.png`, `Settings.png`…); with no frames, one file per top-level layer.
@@ -182,6 +182,15 @@ are identical.
   drawables is written only when none of its files leaves anything out. With another format, or
   for xml with `--vd-compat ignore` (which drops content without notes), `--strict` is a usage error.
   Only what the writer reports counts: what an import of the input left out is not checked.
+- `--layout` writes the layers (the folder's usual frames or layers, or `--node`) as PNGs in the
+  folders an app project reads images from, at the scales it wants, named in lower snake case
+  (`Home Icon` → `home_icon`): `flutter` writes `name.png`, `2.0x/name.png` and `3.0x/name.png`;
+  `ios` an image set, `name.imageset/` with `name.png`, `name@2x.png`, `name@3x.png` and its
+  `Contents.json`; `android` `drawable-mdpi/` to `drawable-xxxhdpi/` at 1x, 1.5x, 2x, 3x and 4x.
+  `flat` (the default) is the usual export. `<out>` must be a folder (an image, `.fig` or `.penpot`
+  name is a usage error), and `--format` and `--scale` don't go with it. One export writes at most
+  1000 files: past that, the error says how many layers were left out and the exit code is 1. It is
+  `file.exportLayers {layout}` (see `docs/mcp.md`).
 - The format comes from `--format`, else `<out>`'s extension, else png. `--scale` (default 1, max 64)
   applies to raster formats.
 - SVG/PDF/XML exports with visible descendants more than 256 levels below an exported root fail with
@@ -214,7 +223,7 @@ figcraft-cli export app.figcraft -o handoff.fig
 ### `convert <in> <out> [--in-place] [--strict]`
 
 By extension. Inputs: `.figcraft`, `.json` (FigCraft or REST API file JSON), `.fig` (best effort), `.sketch` (Sketch 48 or newer, best effort),
-`.penpot` (Penpot 2.x archive, best effort), `.svg` (an editable frame: groups,
+`.xd` (Adobe XD, best effort), `.penpot` (Penpot 2.x archive, best effort), `.svg` (an editable frame: groups,
 shapes, text, gradients, masks and effects; `info` lists what it left out as `note:` lines), `.png/.jpg/.webp/.gif/.tif/.bmp`
 (an image layer), camera raw files (`.rw2`, `.cr2`, `.cr3`, `.nef`, `.arw`, `.raf`, `.orf`, `.dng` and the other
 containers craft-raw reads: an image layer of the picture developed with the camera's as-shot white balance and a
@@ -348,6 +357,11 @@ wss://host/` (the agent needs the file's edit link), and publish or share its op
 the flag). That flag only permits those commands, to the named server. Other network commands remain disabled; without
 the flag, all network commands remain disabled as well. See [Confining file access](mcp.md#confining-file-access).
 The one-shot `run` has no network link.
+
+The desktop app's own command line is `figcraft [--control PORT] [--fresh] [files…]
+[figcraft://join?…]`: files and an invite link open in front of the windows and tabs from last
+time, which open again by themselves (unless Preferences ▸ Start on the Home screen); `--fresh`
+starts without them once (`session.restore` still brings them back in that run).
 
 ### `plugin publish <folder> --server ws://host:port/[?key=KEY] [--key KEY]`
 

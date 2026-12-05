@@ -23,7 +23,7 @@ pub(crate) fn ex(s: &mut figcraft_engine::Session, cmd: &str, p: Value) -> Value
 }
 
 /// One request on an open hosting connection that names no file (anyone's).
-fn ask(addr: SocketAddr, req: Admin) -> AdminReply {
+pub(crate) fn ask(addr: SocketAddr, req: Admin) -> AdminReply {
     let mut raw = Raw::connect(addr);
     raw.send(&ClientMsg::OpenHosting(OpenHosting { protocol: PROTOCOL, client_version: "test".into(), file: String::new(), owner: String::new() }));
     assert!(matches!(raw.next(), ServerMsg::Hosting(_)));
@@ -34,7 +34,7 @@ fn ask(addr: SocketAddr, req: Admin) -> AdminReply {
     }
 }
 
-fn listed(addr: SocketAddr) -> (String, Vec<TeamFile>) {
+pub(crate) fn listed(addr: SocketAddr) -> (String, Vec<TeamFile>) {
     match ask(addr, Admin::Team) {
         AdminReply::Team { web, files } => (web, files),
         other => panic!("not a team list: {other:?}"),

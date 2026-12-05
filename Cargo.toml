@@ -36,6 +36,7 @@ figcraft-ui-egui = { path = "crates/ui-egui" }
 figcraft-mcp = { path = "crates/mcp" }
 figcraft-collab-net = { path = "crates/collab-net" }
 figcraft-plugin = { path = "crates/plugin" }
+figcraft-agent = { path = "crates/agent" }
 
 # Keep every craft-libs crate on one rev.
 # Which paths stored in a document may be followed (craft-libs).
@@ -48,6 +49,10 @@ craft-window = { git = "https://github.com/storytold/craft-libs", rev = "d45308b
 # the connection file the app publishes and the `figcraft-cli mcp` side that finds the open window
 # (craft-libs; #2740).
 craft-control = { git = "https://github.com/storytold/craft-libs", rev = "d45308b704a4c60e3538c38294b911ba6fa514f0", features = ["agents"] }
+# The window side of agents in the open window: the control server, token and connection file the
+# launcher's switch turns on and off (`AgentLink`), the Agents page of Preferences, and the challenge
+# sign-in `figcraft-cli mcp` answers it with (craft-libs; #2963). Features are chosen per crate.
+craft-automation = { git = "https://github.com/storytold/craft-libs", rev = "d45308b704a4c60e3538c38294b911ba6fa514f0" }
 # craft-update: app-specific pretend versions apply to startup and manual checks.
 craft-update = { git = "https://github.com/storytold/craft-libs", version = "=0.1.0", rev = "d45308b704a4c60e3538c38294b911ba6fa514f0", features = ["ui"] }
 # The suite's font store: exact lookup of a missing font in the pinned Google Fonts and Noto
@@ -153,6 +158,12 @@ crc32fast = "1"
 wasmi = { version = "2", default-features = false, features = ["std", "stable", "validate", "portable-dispatch"] }
 wat = "1.261"
 
+# The agent's HTTP client: blocking, rustls (the TLS provider collab-net already uses), pure Rust
+# and forbidden from `unsafe`. Already in the lock through craft-update.
+ureq = { version = "3.5", features = ["json"] }
+# Icon libraries (#1300) come as npm archives (.tgz): read entries only, no extended attributes.
+tar = { version = "0.4", default-features = false }
+
 # ui
 egui = "0.37"
 egui_extras = { version = "0.37", default-features = false }
@@ -184,12 +195,23 @@ unreachable = "deny"
 # Workspace crates keep file:line in panic backtraces; dependencies carry no debug info. Both make
 # the test build faster and the target dir smaller.
 [profile.dev]
-opt-level = 1
+opt-level = 0
 debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 2
 debug = false
+
+# These crates keep opt-level 1: their hot loops are slow unoptimised, and their deep recursion
+# (render, .fig import, the plug-in host) overflows the fixed thread stacks at opt-level 0.
+[profile.dev.package.figcraft-render]
+opt-level = 1
+
+[profile.dev.package.figcraft-format]
+opt-level = 1
+
+[profile.dev.package.figcraft-plugin]
+opt-level = 1
 
 [profile.release]
 lto = "thin"
@@ -198,6 +220,8 @@ codegen-units = 4
 # The browser build only (apps/figcraft-web/index.html: data-cargo-profile). Optimised for size:
 # packaging/web/package.sh fails a .wasm over 25 MiB (Cloudflare's per-file cap).
 # wasm32-unknown-unknown always aborts on panic, so panic = "abort" changes nothing there.
+# packaging/web/package.sh also builds it with -Zlocation-detail=none (no file:line in panic
+# messages), and index.html gives wasm-opt the extra size passes; both are worth about 1.2 MB (#2720).
 [profile.web-release]
 inherits = "release"
 # "z", not "s": 1.9 MB smaller (24.0 MiB -> 22.2 MiB after wasm-opt, 0.11.1), back under the gate.
