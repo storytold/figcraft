@@ -33,6 +33,15 @@ lowercase (`figcraft-<version>-<platform>-<arch>.<ext>`, `ai.storyteller.figcraf
 
    (`cargo xtask …` is the same once `.cargo/config.toml` has the `xtask = "run -p xtask --"`
    alias.) Commit `Cargo.toml` + `Cargo.lock`.
+
+   Refresh the OpenCode skill's command catalog from a build of that version, and commit
+   `.opencode/skills/figcraft/references/commands.md` with the bump (its header records the
+   version and MCP tool count; `git diff` shows the commands that changed):
+
+   ```sh
+   cargo build --release -p figcraft-cli
+   FIGCRAFT_CLI=target/release/figcraft-cli sh .opencode/skills/figcraft/scripts/dump-commands.sh
+   ```
 2. **Fast-forward `release` to `main`** and push (release managers only; the ruleset enforces it).
    The workflow starts by itself.
 3. **Wait for the draft** (`FigCraft v0.2.0`, tagged `v0.2.0` on the pushed commit) with every
