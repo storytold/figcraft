@@ -549,8 +549,10 @@ fn paint_row(
         let w = ui.available_width() - 60.0 - if animated { 32.0 } else { 0.0 };
         let (sresp, e) = widgets::paint_field(ui, Id::unique(("swatch", fills, i)), Id::unique(("pop", fills, i)), &display, w, |child, text_r| {
             let r = child.max_rect();
-            // The variable bound to this paint's colour (its key on the layers: `fill` or `fills/<i>/color`).
-            let bound = app.session.doc().ok().filter(|_| !region).and_then(|d| {
+            // The variable bound to this paint's colour (its key on the layers: `fill` or `fills/<i>/color`),
+            // read from the document itself like the panel, not a hovered variable's live preview.
+            let doc = app.session.ds().ok().map(|ds| ds.text_preview.clone().unwrap_or_else(|| ds.doc.clone()));
+            let bound = doc.filter(|_| !region).as_ref().and_then(|d| {
                 let key = ids.first().and_then(|id| d.node(*id)).and_then(|n| figcraft_engine::cmd::lists::paint_binding_key(n, fills, i))?;
                 Some((key.to_string(), crate::variable_ui::bound_name(d, &ids, key)?))
             });
