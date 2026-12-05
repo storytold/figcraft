@@ -695,81 +695,120 @@ fn spooler_start(
     pdf: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
 ) -> craft_ui::printing::Submission {
     let (sender, receiver) = std::sync::mpsc::channel();
+    let handing_over = std::sync::Arc::new(std::sync::OnceLock::new());
+    let since = std::sync::Arc::clone(&handing_over);
     let worker = std::thread::Builder::new().name("print-submit".into()).spawn(move || {
         let job = local_job(&settings, title, scaling);
-        let _ = sender.send(pdf().and_then(|pdf| run(&pdf, &job)));
+        let sent = pdf().and_then(|pdf| {
+            let _ = since.set(std::time::Instant::now());
+            run(&pdf, &job)
+        });
+        let _ = sender.send(sent);
     });
-    if let Ok(worker) = worker {
+    if let Ok(handle) = worker {
         let mut kept = jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        kept.retain(|j| !j.is_finished());
-        kept.push(worker);
+        kept.retain(|w| !w.handle.is_finished());
+        kept.push(Worker { handle, handing_over });
     }
     receiver
 }
 
+/// A local print's worker: it draws the PDF, then hands it to the spooler (from `handing_over` on).
 #[cfg(not(target_arch = "wasm32"))]
-type Jobs = std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>;
+struct Worker {
+    handle: std::thread::JoinHandle<()>,
+    handing_over: std::sync::Arc<std::sync::OnceLock<std::time::Instant>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type Jobs = std::sync::Mutex<Vec<Worker>>;
 
 #[cfg(not(target_arch = "wasm32"))]
 static JOBS: Jobs = std::sync::Mutex::new(Vec::new());
 
-/// How long closing the app waits for print jobs still being handed to the spooler. A normal
-/// hand-over (writing the PDF to the Windows spooler or CUPS) takes a few seconds, a large job or a
-/// slow driver more; 25 s leaves room for those without leaving a window-less process behind for
-/// longer than half a minute when a driver or the spooler has stalled.
+/// How long closing the app waits for the print jobs of this session: each phase has its own limit,
+/// so a slow drawing cannot use up the time the hand-over needs.
 #[cfg(not(target_arch = "wasm32"))]
-pub const SHUTDOWN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(25);
+#[derive(Clone, Copy, Debug)]
+pub struct Deadlines {
+    /// For drawing the PDF (FigCraft's own work), counted from when closing began. A large document
+    /// takes a while; past this the job is dropped before it reached the spooler, so it was not printed.
+    pub draw: std::time::Duration,
+    /// For the hand-over (writing the PDF to the Windows spooler or CUPS), counted from when each job's
+    /// hand-over began. A normal one takes a few seconds, a large job or a slow driver more; past this
+    /// a stalled driver or spooler does not keep a window-less process alive, and whether the job
+    /// reached the queue is unknown.
+    pub hand_over: std::time::Duration,
+}
 
-/// Wait for the print jobs being handed to the spooler (call before the process exits), at most
-/// [`SHUTDOWN_DEADLINE`].
+/// The limits closing the app uses: 2 minutes to finish drawing, then 25 s for each hand-over.
+#[cfg(not(target_arch = "wasm32"))]
+pub const SHUTDOWN_DEADLINES: Deadlines = Deadlines { draw: std::time::Duration::from_secs(120), hand_over: std::time::Duration::from_secs(25) };
+
+/// Wait for the print jobs still being drawn or handed to the spooler (call before the process
+/// exits), within [`SHUTDOWN_DEADLINES`].
 #[cfg(not(target_arch = "wasm32"))]
 pub fn finish_pending_jobs() {
-    finish_pending_jobs_within(SHUTDOWN_DEADLINE);
+    finish_pending_jobs_within(SHUTDOWN_DEADLINES);
 }
 
-/// Like [`finish_pending_jobs`], giving up after `deadline` in total (it never blocks past it).
-/// Workers that finish in time are joined; the others are left running (the process is about to
-/// exit) and logged: whether their job reached the queue is unknown.
+/// Like [`finish_pending_jobs`], within `deadlines` (it never blocks past them). Workers that finish
+/// in time are joined; the others are left running (the process is about to exit) and logged with
+/// what is known of their job: not printed (still drawing), or unknown (being handed over).
 #[cfg(not(target_arch = "wasm32"))]
-pub fn finish_pending_jobs_within(deadline: std::time::Duration) {
-    finish_jobs_within(&JOBS, deadline);
+pub fn finish_pending_jobs_within(deadlines: Deadlines) {
+    finish_jobs_within(&JOBS, deadlines);
 }
 
-/// What [`finish_jobs_within`] did with the workers: joined, and still running at the deadline.
+/// What [`finish_jobs_within`] did with the workers: joined, left still drawing (their job was not
+/// printed), and left handing over (their job may or may not have reached the queue).
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, PartialEq, Eq)]
 struct Finished {
     joined: usize,
+    unsent: usize,
     abandoned: usize,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn finish_jobs_within(jobs: &Jobs, deadline: std::time::Duration) -> Finished {
+fn finish_jobs_within(jobs: &Jobs, deadlines: Deadlines) -> Finished {
     let start = std::time::Instant::now();
     let mut running = std::mem::take(&mut *jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
     let mut joined = 0;
+    // How long `worker` may still be waited for: its hand-over's time, or the drawing time.
+    let left = |worker: &Worker| match worker.handing_over.get() {
+        Some(since) => deadlines.hand_over.checked_sub(since.elapsed()),
+        None => deadlines.draw.checked_sub(start.elapsed()),
+    };
     loop {
         // Only a finished worker is joined, so this never blocks.
-        let (done, still): (Vec<_>, Vec<_>) = running.into_iter().partition(|w| w.is_finished());
+        let (done, still): (Vec<_>, Vec<_>) = running.into_iter().partition(|w| w.handle.is_finished());
         running = still;
         for worker in done {
             joined += 1;
-            if worker.join().is_err() {
+            if worker.handle.join().is_err() {
                 log::error!("the print worker stopped unexpectedly during shutdown");
             }
         }
-        let Some(left) = deadline.checked_sub(start.elapsed()).filter(|_| !running.is_empty()) else { break };
-        std::thread::sleep(left.min(std::time::Duration::from_millis(10)));
+        let Some(wait) = running.iter().filter_map(left).max() else { break };
+        std::thread::sleep(wait.min(std::time::Duration::from_millis(10)));
     }
-    if !running.is_empty() {
+    let unsent = running.iter().filter(|w| w.handing_over.get().is_none()).count();
+    let abandoned = running.len() - unsent;
+    if unsent > 0 {
         log::warn!(
-            "{} print job(s) were still being handed to the system when FigCraft closed ({:.0} s passed); \
-             they may or may not have reached the print queue, so check the queue before printing again",
-            running.len(),
-            deadline.as_secs_f32()
+            "{unsent} print job(s) were still being prepared when FigCraft closed ({:.0} s passed); they were not sent to the printer",
+            deadlines.draw.as_secs_f32()
         );
     }
-    Finished { joined, abandoned: running.len() }
+    if abandoned > 0 {
+        log::warn!(
+            "{abandoned} print job(s) were still being handed to the system when FigCraft closed ({:.0} s passed); \
+             they may or may not have reached the print queue, so check the queue before printing again",
+            deadlines.hand_over.as_secs_f32()
+        );
+    }
+    Finished { joined, unsent, abandoned }
 }
 
 #[cfg(test)]
@@ -1077,10 +1116,10 @@ mod tests {
 
             let deadline = std::time::Duration::from_millis(300);
             let start = std::time::Instant::now();
-            let done = finish_jobs_within(&STALLED, deadline);
+            let done = finish_jobs_within(&STALLED, Deadlines { draw: deadline, hand_over: deadline });
             let took = start.elapsed();
-            assert!(took < deadline + std::time::Duration::from_secs(5), "waited on a stalled spooler: {took:?}");
-            assert_eq!(done, Finished { joined: 1, abandoned: 1 }, "the finished hand-over is collected, the stalled one left");
+            assert!(took < deadline * 2 + std::time::Duration::from_secs(5), "waited on a stalled spooler: {took:?}");
+            assert_eq!(done, Finished { joined: 1, unsent: 0, abandoned: 1 }, "the finished hand-over is collected, the stalled one left");
             assert_eq!(handed.load(SeqCst), 1);
             assert!(STALLED.lock().unwrap().is_empty());
 
@@ -1091,6 +1130,46 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             assert!(exited.load(SeqCst), "the released worker did not finish");
+        }
+
+        static SLOW_DRAW: Jobs = Mutex::new(Vec::new());
+
+        #[test]
+        fn closing_the_app_waits_for_a_slow_drawing_and_still_hands_the_job_over() {
+            let (run, got) = recorder();
+            let settings = listed().spooler.settings.clone();
+            // The drawing takes longer than a whole hand-over is allowed: the hand-over's time starts after it.
+            let slow = || {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                Ok(b"%PDF slow".to_vec())
+            };
+            let rx = spooler_start(&SLOW_DRAW, "Big".into(), craft_print::Scaling::ShrinkToFit, run, settings, slow);
+            let deadlines = Deadlines { draw: std::time::Duration::from_secs(10), hand_over: std::time::Duration::from_millis(100) };
+            assert_eq!(finish_jobs_within(&SLOW_DRAW, deadlines), Finished { joined: 1, unsent: 0, abandoned: 0 });
+            assert_eq!(rx.recv().unwrap(), Ok("fake".into()));
+            assert_eq!(got.lock().unwrap().len(), 1, "the job reached the spooler before the app closed");
+        }
+
+        static ENDLESS_DRAW: Jobs = Mutex::new(Vec::new());
+
+        #[test]
+        fn closing_the_app_gives_up_on_a_drawing_past_its_limit_and_says_the_job_was_not_sent() {
+            let (run, got) = recorder();
+            let settings = listed().spooler.settings.clone();
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let rx = spooler_start(&ENDLESS_DRAW, "Huge".into(), craft_print::Scaling::ShrinkToFit, run, settings, move || {
+                let _ = held.recv();
+                Err("released".into())
+            });
+            let deadline = std::time::Duration::from_millis(200);
+            let start = std::time::Instant::now();
+            let done = finish_jobs_within(&ENDLESS_DRAW, Deadlines { draw: deadline, hand_over: std::time::Duration::from_secs(60) });
+            assert!(start.elapsed() < deadline + std::time::Duration::from_secs(5));
+            assert_eq!(done, Finished { joined: 0, unsent: 1, abandoned: 0 });
+            assert!(got.lock().unwrap().is_empty(), "nothing reached the spooler");
+            // Let the worker go so no thread outlives the test.
+            release.send(()).unwrap();
+            assert_eq!(rx.recv().unwrap(), Err("released".into()));
         }
 
         /// A frame with one hyperlinked word (`None` without a font on this machine).

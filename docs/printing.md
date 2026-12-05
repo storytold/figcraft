@@ -29,9 +29,11 @@ queried in this session (by the name each reported, kept for the session only, n
   Grayscale are craft-print `Job` settings. The job asks for the paper exactly only when the person picked a
   paper in the dialog; otherwise (frame size, or the opening A4) it goes on the queue's own paper, shrunk to fit
   (`Scaling::ShrinkToFit`), so a queue without a 13.33 x 7.50 in paper does not refuse it. Closing the app
-  gives a hand-over still in progress up to 25 s (`SHUTDOWN_DEADLINE`) to finish; after that the app exits
-  anyway and logs a warning that the job may or may not have reached the queue (check the print queue), so a
-  stalled driver or spooler cannot leave a window-less process behind.
+  waits for the jobs still in progress, each phase within its own limit (`SHUTDOWN_DEADLINES`): up to 2 min
+  for a PDF still being drawn (past that the job was not sent, and the log says so), then up to 25 s for each
+  hand-over, counted from when it began; past that the app exits anyway and logs a warning that the job may or
+  may not have reached the queue (check the print queue), so a stalled driver or spooler cannot leave a
+  window-less process behind.
 - **Print** checks that the destination can take a job (no job still being sent; a network printer queried
   and confirmed) before it lays anything out. The sheets are laid out on the UI thread (cheap); the PDF is drawn
   on the job's worker thread, so a large document does not freeze the window.
