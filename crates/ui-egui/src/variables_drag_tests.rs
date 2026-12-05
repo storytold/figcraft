@@ -115,6 +115,28 @@ fn several_selected_variables_are_dragged_together_and_end_up_side_by_side() {
 }
 
 #[test]
+fn a_drag_ends_when_another_document_takes_the_window_even_for_a_moment() {
+    let mut u = window(&[]);
+    let before = names(&u);
+    let (red, blue) = (row(&mut u, "red"), row(&mut u, "blue"));
+    u.drag_to(red, blue + LOWER);
+    // With the button still down: a file without collections, then back.
+    u.app.run("file.new", json!({}));
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    u.app.run("doc.nextTab", json!({}));
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    u.button(blue + LOWER, false);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert_eq!(names(&u), before);
+}
+
+#[test]
 fn escape_cancels_a_variable_drag() {
     let mut u = window(&[]);
     let before = names(&u);

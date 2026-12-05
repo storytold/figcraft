@@ -290,7 +290,12 @@ fn limits(screen: Rect) -> (egui::Vec2, egui::Vec2) {
 /// Show the editor while it's open (call once per frame).
 pub fn show(app: &mut FigApp, ctx: &Context) {
     let Some(mut st) = app.ui.variables.take() else { return };
-    let Ok(doc) = app.session.ds().map(|d| d.doc.clone()) else { return };
+    let Ok((uid, doc)) = app.session.ds().map(|d| (d.uid, d.doc.clone())) else { return };
+    // A drag belongs to the document it started in (ids are per document): another document
+    // taking the window ends it, before anything shown can return early.
+    if uid != st.drag_doc {
+        st.drag.clear();
+    }
     let libs = crate::variable_ui::libraries(app, &doc);
     let views: Vec<View> = std::iter::once(View::local(&doc)).chain(libs.iter().map(|l| View::of(l))).collect();
     // The selected collection (its source's first when none is), else this file's first.
@@ -982,11 +987,10 @@ fn table(app: &mut FigApp, ui: &mut Ui, view: &View, st: &mut Editor) {
     st.order = list.iter().map(|v| v.id.clone()).collect();
     let order = st.order.clone();
     st.selected.retain(|id| order.contains(id));
-    // Escape cancels a drag (and goes no further); so does searching or sorting, another document
-    // taking the window, and a drag whose release the table never saw.
+    // Escape cancels a drag (and goes no further); so does searching or sorting, and a drag whose
+    // release the table never saw. (`show` ends one whose document left the window.)
     if !st.drag.is_empty()
         && (!can_drag(view, st)
-            || app.session.ds().map(|d| d.uid).ok() != Some(st.drag_doc)
             || ui.input_mut(|i| {
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) || !(i.pointer.primary_down() || i.pointer.primary_released())
             }))
