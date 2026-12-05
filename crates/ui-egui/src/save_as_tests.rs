@@ -360,3 +360,11 @@ fn save_as_without_file_pickers_says_so_instead_of_looking_cancelled() {
     assert!(!toast.is_empty(), "the user is told saving can't pick a place here");
     assert!(app.pending_dialog.is_none() && picks.lock().unwrap().is_empty(), "no picker was started");
 }
+
+#[test]
+fn paste_to_replace_without_file_pickers_still_reads_the_clipboard() {
+    let mut app = FigApp::new(session(), Box::new(NoPickers(Picks::default())));
+    crate::menus::invoke(&mut app, "edit.pasteReplace");
+    assert!(app.pending_dialog.is_some(), "the clipboard read started");
+    assert!(app.ui.toast.is_none(), "no word about file dialogs");
+}

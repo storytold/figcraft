@@ -159,6 +159,9 @@ impl FigApp {
     /// path, or the name and contents where the platform has no paths). `pin`: as
     /// [`FigApp::pick_open`]'s file in front.
     pub(crate) fn pick_file(&mut self, title: &str, exts: &[&str], pin: bool, done: impl FnOnce(&mut FigApp, Value) + 'static) {
+        if self.no_file_pickers() {
+            return;
+        }
         self.start_pick(
             |services| -> PickFuture {
                 match services.pick_open_contents(title, exts) {
@@ -209,6 +212,9 @@ impl FigApp {
 
     /// Open a native dialog from the window drawing now, for the file in front (`pin`).
     fn start_dialog(&mut self, start: impl FnOnce(&mut dyn Services) -> DialogFuture, pin: bool, done: impl FnOnce(&mut FigApp, PathBuf) + 'static) {
+        if self.no_file_pickers() {
+            return;
+        }
         self.start_pick(
             |services| -> PickFuture {
                 let pick = start(services);
@@ -224,6 +230,16 @@ impl FigApp {
     }
 
     /// [`FigApp::start_dialog`] for any kind of pick.
+    /// Where the platform has no file pickers, say so (rather than answer as if the user had
+    /// cancelled) and return true.
+    fn no_file_pickers(&mut self) -> bool {
+        let missing = !self.services.can_pick_files();
+        if missing {
+            self.toast(i18n::tr("File dialogs aren't available on this device"));
+        }
+        missing
+    }
+
     pub(crate) fn start_pick(
         &mut self,
         start: impl FnOnce(&mut dyn Services) -> PickFuture,
@@ -231,11 +247,6 @@ impl FigApp {
         done: impl FnOnce(&mut FigApp, Picked) + 'static,
     ) {
         if self.pending_dialog.is_some() {
-            return;
-        }
-        // Say so rather than answer as if the user had cancelled.
-        if !self.services.can_pick_files() {
-            self.toast(i18n::tr("File dialogs aren't available on this device"));
             return;
         }
         let doc = if pin { self.session.ds().ok().filter(|d| self.shows(d.uid)).map(|d| d.uid) } else { None };
