@@ -74,6 +74,12 @@ pub enum BoardItem {
     /// A card for a web page: a frame holding the page's picture (when it has one), title and
     /// site, laid out top to bottom.
     Link { url: String },
+    /// A strip of washi tape: a see-through frame holding its zigzag-ended outline and its print
+    /// (vectors), turned to run from where it was started to where it was ended.
+    Tape {
+        #[serde(default)]
+        pattern: crate::TapePattern,
+    },
 }
 
 impl BoardItem {
@@ -90,6 +96,7 @@ impl BoardItem {
                 | BoardItem::MindNode
                 | BoardItem::CodeBlock { .. }
                 | BoardItem::Link { .. }
+                | BoardItem::Tape { .. }
         )
     }
 
@@ -143,6 +150,7 @@ impl BoardItem {
             BoardItem::MindNode => "mindNode",
             BoardItem::CodeBlock { .. } => "codeBlock",
             BoardItem::Link { .. } => "link",
+            BoardItem::Tape { .. } => "tape",
         }
     }
 }

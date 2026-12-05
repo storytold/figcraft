@@ -1,0 +1,123 @@
+//! Washi tape on boards: a strip laid by `board.tape` or the tape tool runs from where it
+//! starts to where it ends, turned to match, lets what is under it show, recolours, saves, and
+//! refuses bad input; and an image on a board crops with a double-click as in design files.
+
+use figcraft_color::{ImageScaleMode, PaintKind};
+use figcraft_doc::{BoardItem, NodeId, TapePattern};
+use figcraft_geom::Point;
+use serde_json::json;
+
+use crate::Session;
+use crate::board_tests::{board, id, node};
+use crate::tools::{PointerEvent, PointerKind};
+
+fn near(a: Point, b: Point) -> bool {
+    (a - b).hypot() < 1e-6
+}
+
+/// Where tape `t` starts and ends on the page: the middles of its short ends.
+fn ends(s: &Session, t: NodeId) -> (Point, Point) {
+    let doc = s.doc().unwrap();
+    let (n, m) = (doc.node(t).unwrap(), doc.world_transform(t));
+    (m * Point::new(0.0, n.height / 2.0), m * Point::new(n.width, n.height / 2.0))
+}
+
+fn tapes(s: &Session) -> Vec<NodeId> {
+    s.doc().unwrap().nodes().filter(|n| matches!(n.board, Some(BoardItem::Tape { .. }))).map(|n| n.id).collect()
+}
+
+#[test]
+fn tape_runs_from_its_start_to_its_end_at_any_angle_and_lets_what_is_under_it_show() {
+    let mut s = board();
+    for (a, b) in [((0.0, 0.0), (300.0, 0.0)), ((100.0, 100.0), (40.0, -200.0)), ((-50.0, 20.0), (-350.0, 20.0))] {
+        let r = s.execute("board.tape", &json!({"x1": a.0, "y1": a.1, "x2": b.0, "y2": b.1, "pattern": "dots"})).unwrap();
+        let t = id(&r, "id");
+        let (start, end) = ends(&s, t);
+        assert!(near(start, Point::from(a)) && near(end, Point::from(b)), "{a:?} → {b:?}: {start:?} → {end:?}");
+        assert_eq!(node(&s, t).board, Some(BoardItem::Tape { pattern: TapePattern::Dots }));
+        assert_eq!(s.selection(), vec![t]);
+    }
+    // See-through: no pixel of a strip is fully opaque.
+    let t = tapes(&s)[0];
+    let px = figcraft_render::render_node(s.doc().unwrap(), t, 1.0).unwrap();
+    let alphas: Vec<u8> = px.data().chunks(4).map(|p| p[3]).collect();
+    assert!(alphas.iter().any(|a| *a > 0), "it draws");
+    assert!(alphas.iter().all(|a| *a < 255), "and never hides what is under it");
+}
+
+#[test]
+fn the_tape_tool_lays_a_strip_along_a_drag_or_one_centred_on_a_click() {
+    let mut s = board();
+    s.execute("tool.tape", &json!({"pattern": "grid", "color": "blue"})).unwrap();
+    let steps = s.ds().unwrap().history.undo.len();
+    s.pointer(&PointerEvent::at(PointerKind::Down, 10.0, 10.0, 1.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Move, 10.0, 200.0, 1.0)).unwrap();
+    assert_eq!(tapes(&s).len(), 1, "shown while dragged");
+    s.pointer(&PointerEvent::at(PointerKind::Up, 10.0, 310.0, 1.0)).unwrap();
+    let t = tapes(&s);
+    assert_eq!(t.len(), 1);
+    let (a, b) = ends(&s, t[0]);
+    assert!(near(a, Point::new(10.0, 10.0)) && near(b, Point::new(10.0, 310.0)), "{a:?} → {b:?}");
+    assert_eq!(node(&s, t[0]).board, Some(BoardItem::Tape { pattern: TapePattern::Grid }));
+    assert_eq!(s.ds().unwrap().history.undo.len(), steps + 1, "one undo step");
+    // A click: a strip of some length, level, its middle at the click.
+    s.execute("tool.tape", &json!({})).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Down, 500.0, 50.0, 1.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Up, 500.0, 50.0, 1.0)).unwrap();
+    let click = *tapes(&s).iter().find(|i| !t.contains(i)).expect("a click lays tape");
+    let (a, b) = ends(&s, click);
+    assert!(b.x - a.x > 50.0 && (a.y - 50.0).abs() < 1e-6 && (b.y - 50.0).abs() < 1e-6, "{a:?} → {b:?}");
+    assert!(near(a.midpoint(b), Point::new(500.0, 50.0)));
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(tapes(&s).is_empty(), "undo takes both away");
+}
+
+#[test]
+fn tape_recolours_and_survives_saving() {
+    let mut s = board();
+    let t = id(&s.execute("board.tape", &json!({"x1": 0, "y1": 0, "x2": 200, "y2": 80, "pattern": "stripes"})).unwrap(), "id");
+    let fills = |s: &Session| -> Vec<_> {
+        let doc = s.doc().unwrap();
+        doc.node(t).unwrap().children.iter().map(|k| doc.node(*k).unwrap().fills.clone()).collect()
+    };
+    let before = fills(&s);
+    s.execute("board.setColor", &json!({"ids": [t], "color": "green"})).unwrap();
+    let after = fills(&s);
+    assert_eq!(after.len(), 2, "outline and print");
+    assert!(before.iter().zip(&after).all(|(x, y)| x != y), "both take the new colour");
+    assert_ne!(after[0], after[1], "the print shows on the tape");
+    let (doc, _) = figcraft_format::from_json(&figcraft_format::to_json(s.doc().unwrap()).unwrap().to_string()).unwrap();
+    let (n, back) = (doc.node(t).unwrap(), s.doc().unwrap().node(t).unwrap());
+    assert_eq!((&n.board, n.transform, n.opacity), (&back.board, back.transform, back.opacity));
+}
+
+#[test]
+fn tape_refuses_bad_points_patterns_and_design_files() {
+    let mut s = board();
+    for p in [
+        json!({"x1": 0, "y1": 0, "x2": 0, "y2": 0}),
+        json!({"x1": 0, "y1": 0, "x2": 1e12, "y2": 0}),
+        json!({"x1": 0, "y1": 0, "x2": 20000, "y2": 0}),
+        json!({"x1": "NaN", "y1": 0, "x2": 10, "y2": 0}),
+        json!({"x1": 0, "y1": 0, "x2": 10}),
+        json!({"x1": 0, "y1": 0, "x2": 100, "y2": 0, "pattern": "tartan"}),
+        json!({"x1": 0, "y1": 0, "x2": 100, "y2": 0, "color": "nope"}),
+    ] {
+        assert!(s.execute("board.tape", &p).is_err(), "{p}");
+    }
+    assert!(tapes(&s).is_empty());
+    let mut d = Session::new();
+    d.execute("file.new", &json!({})).unwrap();
+    assert!(d.execute("board.tape", &json!({"x1": 0, "y1": 0, "x2": 100, "y2": 0})).is_err());
+}
+
+#[test]
+fn a_double_click_on_an_image_on_a_board_crops_it() {
+    let mut s = board();
+    let layer = crate::image_crop_tests::image_layer(&mut s);
+    s.execute("select.set", &json!({"ids": [layer]})).unwrap();
+    crate::image_crop_tests::double_click(&mut s, 100.0, 75.0);
+    let PaintKind::Image(img) = &node(&s, layer).fills[0].kind else { panic!("image fill") };
+    assert_eq!(img.scale_mode, ImageScaleMode::Crop);
+}

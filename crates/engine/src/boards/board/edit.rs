@@ -83,6 +83,7 @@ pub(super) fn set_color(s: &mut Session, p: &Value) -> Result<Value> {
                 n.fills = vec![Paint::solid(color)];
                 n.strokes = vec![Paint::solid(line_shade(color))];
             }
+            BoardItem::Tape { .. } => super::tape::paint(doc, id, color)?,
             BoardItem::Connector(_) | BoardItem::Ink => doc.get_mut(id)?.strokes = vec![Paint::solid(line_shade(color))],
             BoardItem::MindNode => {
                 let Some(text) = text_of(doc, id) else { continue };
@@ -100,7 +101,7 @@ pub(super) fn set_color(s: &mut Session, p: &Value) -> Result<Value> {
         changed.push(cell);
     }
     if changed.is_empty() {
-        return Err(bad(cmd, "select stickies, shapes, connectors, ink, mind map nodes or table cells"));
+        return Err(bad(cmd, "select stickies, shapes, connectors, ink, tape, mind map nodes or table cells"));
     }
     Ok(json!({"ids": changed}))
 }

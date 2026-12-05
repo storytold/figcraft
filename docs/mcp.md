@@ -886,6 +886,9 @@ one undo step and returns the ids it made:
   again.
 - `board.stamp {x, y, stamp: thumbsUp|heart|plusOne|star|question|check}` → `{id}`: a round badge
   centred there, with your name on it for hover.
+- `board.tape {x1, y1, x2, y2, pattern?: stripes|dots|grid|plain, color?}` → `{id}`: a
+  see-through strip of washi tape 32 wide with torn ends, from the first point to the second at
+  any angle (1 to 10000 apart); `board.setColor` recolours it.
 - `board.ink {path | points, highlighter?, color?, select? (default true)}` → `{id}`: a marker (or
   wide, see-through highlighter) stroke.
 - `board.setColor {ids?, color}`: stickies and shapes take it as their fill, connectors and ink as

@@ -17,7 +17,7 @@ fn ex(s: &mut Session, cmd: &str, p: Value) -> Value {
 
 /// A 200×100 synthetic image layer (every pixel differs), resized to 200×150 so Fill and Fit
 /// place the picture differently.
-fn image_layer(s: &mut Session) -> NodeId {
+pub(crate) fn image_layer(s: &mut Session) -> NodeId {
     let image = image::RgbaImage::from_fn(200, 100, |x, y| image::Rgba([x as u8, y as u8, 120, 255]));
     let mut bytes = std::io::Cursor::new(Vec::new());
     image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
@@ -161,7 +161,7 @@ fn replacing_an_image_keeps_its_fill_mode_crop_and_adjustments() {
 
 /// A double-click on the one selected image layer, as the Move tool gets it: down, up, down, then
 /// the double-click.
-fn double_click(s: &mut Session, x: f64, y: f64) {
+pub(crate) fn double_click(s: &mut Session, x: f64, y: f64) {
     use crate::tools::{PointerEvent, PointerKind};
     for kind in [PointerKind::Down, PointerKind::Up, PointerKind::Down, PointerKind::DoubleClick, PointerKind::Up] {
         s.pointer(&PointerEvent::at(kind, x, y, 1.0)).unwrap();
