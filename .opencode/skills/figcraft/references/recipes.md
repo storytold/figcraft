@@ -1,8 +1,14 @@
 # Recipes
 
 Each recipe shows MCP tool calls as `tool {arguments}`. Ids in the examples are the ones a fresh
-document hands out; in real work use the ids each call returns. Paths are relative to the session's
-write root (see `connecting.md`).
+document hands out; in real work use the ids each call returns.
+
+File paths are absolute paths inside the write root of the configuration in `connecting.md`
+(`/work/project/out`); put your own write root there. Give tools **absolute paths**: a relative
+path is resolved against the working directory of the process that runs the command (the MCP
+server's, or the app's when attached), not against the write root, so a bare `"landing.png"`
+usually lands outside the write root and is refused. `agent_folders` returns the folders to build
+paths from.
 
 More worked examples: `docs/mcp.md` › *Examples*, and the end-to-end tests in
 `crates/mcp/tests/it/agent_tasks.rs`.
@@ -51,7 +57,10 @@ to keep going past failed steps; the result then has one `{step, ok, …}` objec
 
 ```jsonc
 // 1. Build the default button as a frame with a text layer (id 5 here), and copy the frame
-//    *before* it becomes a component: a copy of a main component is an instance, not a main.
+//    *before* it becomes a component: `edit.duplicate` on a selected main component makes an
+//    instance of it (on a variant, a new variant in its set). Its `mains` option is about main
+//    components *inside* the copied layers: kept as new mains by default (`"copies"`), or made
+//    instances of the originals with `mains: "instances"`.
 run_command {"command": "edit.duplicate", "params": {"ids": [5]}}   // → {"ids": [8]}
 set_properties {"ids": [5], "props": {"name": "State=Default"}}
 set_properties {"ids": [8], "props": {"name": "State=Hover", "fill": "#3B5BDB"}}
@@ -83,15 +92,16 @@ to one variant before combining stays that variant's.
 run_command {"command": "template.list"}
 run_command {"command": "file.newFromTemplate", "params": {"template": "landing-page"}}
 select {"ids": []}                                   // export the page, not a selection
-export {"format": "png", "scale": 1, "path": "landing.png"}
-save_file {"path": "landing.figcraft"}
+export {"format": "png", "scale": 1, "path": "/work/project/out/landing.png"}
+save_file {"path": "/work/project/out/landing.figcraft"}
 ```
 
 ## Export with print options
 
 ```jsonc
-export {"ids": [2], "format": "pdf", "path": "card.pdf", "bleed": "3mm", "cropMarks": true}
-export {"ids": [2], "format": "svg", "path": "card.svg", "svgOutlineText": false}
+export {"ids": [2], "format": "pdf", "path": "/work/project/out/card.pdf", "bleed": "3mm",
+  "cropMarks": true}
+export {"ids": [2], "format": "svg", "path": "/work/project/out/card.svg", "svgOutlineText": false}
 ```
 
 ## Code for a layer

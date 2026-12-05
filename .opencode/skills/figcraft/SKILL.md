@@ -26,7 +26,9 @@ detail. `scripts/probe.sh` reports what the installed build offers.
 Headless MCP **refuses to start without both automation roots**, and every file a call reads or
 writes must lie inside them (reads: a read or write root; writes: a write root). A path outside is
 an ordinary tool error naming the allowed folders: correct the path, don't retry it. The
-`agent_folders` tool says which folders this session may use. Client setup, OpenCode included, is
+`agent_folders` tool says which folders this session may use. **Pass absolute paths**: a relative
+path is resolved against the working directory of the process running the command (the server's,
+or the app's when attached), not against a root, so a bare `"out.png"` is usually refused. Client setup, OpenCode included, is
 in `references/connecting.md`.
 
 ## Mental model
@@ -82,7 +84,7 @@ server's `tools/list`, `resources/list` and `prompts/list`, and in `docs/mcp.md`
 5. **Read back** what matters (`get_node`) before styling further. Check numbers, not the success
    reply.
 6. **Check pixels**: `screenshot {ids: [id]}`, or `export` to a PNG and look at it.
-7. **Save** with an explicit `.figcraft` path inside the write root, and confirm it with
+7. **Save** with an absolute `.figcraft` path inside the write root, and confirm it with
    `figcraft-cli info <file>`.
 8. Only then touch the user's own files, and never overwrite one without being asked.
 
@@ -146,5 +148,21 @@ replayed** after a lost reply. To recover:
 - `references/connecting.md`: modes, automation roots, client configuration (OpenCode included).
 - `references/recipes.md`: step-by-step task recipes.
 - `references/pitfalls.md`: the silent reinterpretations above, with the code that causes them.
-- `scripts/probe.sh`: versions, command count and namespaces of the installed build.
+- `references/commands.md`: the generated command catalog (every id, label, shortcut and
+  parameter docs by namespace), with the version and MCP tool count it was taken from. Search it
+  for an id; the running build's `figcraft://command/{id}` wins where they differ.
+- `scripts/probe.sh`: version, MCP tool count, command count and namespaces of the installed build.
+- `scripts/dump-commands.sh`: regenerates `references/commands.md` from the installed build.
 - `scripts/smoke-test.sh`: a confined headless build, save, read-back and export.
+
+## Maintenance
+
+The catalog is a snapshot, refreshed at each release (`docs/releasing.md`):
+
+```sh
+FIGCRAFT_CLI=target/release/figcraft-cli sh .opencode/skills/figcraft/scripts/dump-commands.sh
+git diff .opencode/skills/figcraft/references/commands.md   # what was added, removed or changed
+```
+
+If `probe.sh` reports a different version than the catalog's header, trust the running build:
+query `list_commands` and `figcraft://command/{id}`.

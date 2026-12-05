@@ -1,6 +1,6 @@
 #!/bin/sh
-# Report what the installed FigCraft offers: versions, the command count and the command
-# namespaces, so an agent can tell whether this skill still matches the build in front of it.
+# Report what the installed FigCraft offers: versions, the MCP tool count, the command count and
+# the command namespaces, so an agent can tell whether this skill still matches the build in front of it.
 #
 # Usage: sh probe.sh            (finds figcraft-cli on PATH)
 #        FIGCRAFT_CLI=/path/to/figcraft-cli sh probe.sh
@@ -18,6 +18,10 @@ if command -v figcraft >/dev/null 2>&1; then
 else
     echo "app:      not on PATH"
 fi
+
+# shellcheck source=tool-count.sh
+. "$(cd "$(dirname "$0")" && pwd)/tool-count.sh"
+echo "mcp tools: $(tool_count "$cli")"
 
 # `commands --json` pretty-prints an array of objects, one `"id": "…"` line per command.
 ids=$("$cli" commands --json | sed -n 's/^    "id": "\([^"]*\)".*/\1/p')

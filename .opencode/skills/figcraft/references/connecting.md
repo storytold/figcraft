@@ -23,6 +23,9 @@ All of them speak newline-delimited JSON-RPC 2.0 over stdio (MCP protocol `2025-
   error such as `automation path rejected: … is outside the folders that may be written: …`.
   Nothing is written, and the server keeps serving.
 - `initialize`'s `instructions` and the `agent_folders` tool name the folders.
+- A relative path is made absolute against the working directory of the process that runs the
+  command (the server's; the app's when attached), not against a root. Pass absolute paths inside
+  the roots.
 - `figcraft-cli info`, `diff`, `export`, `convert`, `render` and `run` take the same two flags.
 
 ## Fonts
@@ -54,7 +57,12 @@ absolute paths for your machine:
 Leave out `--headless` (and, with the launcher's switch on, the roots) to reach the open app.
 
 OpenCode finds this skill by itself in a FigCraft checkout (`.opencode/skills/figcraft/`). To use
-it in other projects, copy the folder to `~/.config/opencode/skills/figcraft/`.
+it in other projects, copy it into your global skills folder from the checkout's root:
+
+```sh
+mkdir -p ~/.config/opencode/skills
+cp -R .opencode/skills/figcraft ~/.config/opencode/skills/
+```
 
 ## Other clients
 

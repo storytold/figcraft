@@ -276,11 +276,13 @@ ArtCraft Launcher's agents switch for FigCraft.
 
 The repository also carries an OpenCode skill, `.opencode/skills/figcraft/`: how to drive FigCraft
 through this server (workflow order, auto layout instead of x/y, calls that reinterpret input
-without an error, recovering in attached mode) with task recipes and two check scripts
-(`scripts/probe.sh`, `scripts/smoke-test.sh`). OpenCode loads it by itself in a FigCraft checkout;
-to use it in other projects, copy the folder to `~/.config/opencode/skills/figcraft/`. It is kept
-with the code it describes: a change to a tool, a command it names or the behaviour it warns about
-updates the skill in the same pull request.
+without an error, recovering in attached mode) with task recipes, a generated command catalog
+(`references/commands.md`) and scripts (`scripts/probe.sh`, `scripts/dump-commands.sh`,
+`scripts/smoke-test.sh`). OpenCode loads it by itself in a FigCraft checkout; to use it in other
+projects, run `mkdir -p ~/.config/opencode/skills && cp -R .opencode/skills/figcraft
+~/.config/opencode/skills/` from the checkout's root. It is kept with the code it describes: a
+change to a tool, a command it names or the behaviour it warns about updates the skill in the same
+pull request, and the catalog is regenerated at each release ([releasing.md](releasing.md)).
 
 ## Conventions agents must know
 
