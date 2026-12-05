@@ -187,7 +187,7 @@ const SECTION_PAD: f64 = 40.0;
 
 /// What the boolean commands do with what they're given.
 const BOOL_PARAMS: &str = "{ids?} — layers inside boolean groups: sets their own operation (how each combines with the operands below it); one boolean group: sets its operation (every operand follows it); otherwise wraps the layers in a new boolean group";
-const BOOL_EACH_PARAMS: &str = "{ids?} (two or more layers: the topmost one cuts each of the others in its own new boolean group, which keeps that layer's look; groups, frames and the like count as one layer)";
+const BOOL_EACH_PARAMS: &str = "{ids?} (two or more layers: the topmost one cuts each of the others in its own new boolean group, which takes that layer's place and keeps its look and opacity; a plain group is cut layer by layer, a frame or anything else as one layer)";
 
 /// Wrap the selection in a new boolean group doing `op`.
 pub(crate) fn wrap_boolean(s: &mut Session, p: &Value, cmd: &str, op: BoolOp) -> Result<Value> {

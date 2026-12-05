@@ -1,5 +1,6 @@
 //! One layer cutting many (#3046): `bool.subtractEach` and `bool.intersectEach` give each layer
-//! beneath the top one a boolean group of its own that keeps its look and its place in the stack.
+//! beneath the top one (each layer of a plain group) a boolean group of its own that keeps its
+//! look and its place in the stack.
 
 use serde_json::json;
 
@@ -24,9 +25,8 @@ fn run_each(cmd: &str, op: BoolOp) {
     let looks = [red, blue].map(|i| doc.node(i).unwrap().fills.clone());
     let bar_fills = doc.node(bar).unwrap().fills.clone();
     let page = doc.node(red).unwrap().parent.unwrap();
-    let r = ex(&mut s, cmd, json!({"ids": [bar, blue, red]}));
-    let groups: Vec<NodeId> = r["ids"].as_array().unwrap().iter().filter_map(id_of).collect();
-    assert_eq!(groups.len(), 2, "one group per layer beneath the bar: {r}");
+    let groups = ids(&ex(&mut s, cmd, json!({"ids": [bar, blue, red]})));
+    assert_eq!(groups.len(), 2, "one group per layer beneath the bar");
     assert_eq!(s.selection(), groups, "the new groups are selected");
     let doc = s.doc().unwrap();
     assert_eq!(doc.node(page).unwrap().children, groups, "the bar is used up and the groups keep the squares' order");
@@ -52,6 +52,38 @@ fn the_top_layer_subtracts_from_each_layer_beneath() {
 #[test]
 fn the_top_layer_intersects_each_layer_beneath() {
     run_each("bool.intersectEach", BoolOp::Intersect);
+}
+
+fn ids(v: &serde_json::Value) -> Vec<NodeId> {
+    v["ids"].as_array().unwrap().iter().filter_map(id_of).collect()
+}
+
+#[test]
+fn each_group_is_as_see_through_as_its_layer() {
+    let mut s = Session::new();
+    let (red, blue, bar) = scene(&mut s);
+    ex(&mut s, "node.set", json!({"id": red, "props": {"opacity": 0.5, "blendMode": "multiply"}}));
+    let look = |s: &Session, i: NodeId| s.doc().map(|d| d.node(i).unwrap()).map(|n| (n.opacity, n.blend)).unwrap();
+    let (red_look, blue_look) = (look(&s, red), look(&s, blue));
+    assert_ne!(red_look, blue_look);
+    let groups = ids(&ex(&mut s, "bool.subtractEach", json!({"ids": [red, blue, bar]})));
+    assert_eq!((look(&s, groups[0]), look(&s, groups[1])), (red_look, blue_look), "each result takes its layer's opacity and blend");
+}
+
+#[test]
+fn a_group_beneath_is_cut_layer_by_layer_and_keeps_its_colours() {
+    let mut s = Session::new();
+    let (red, blue, bar) = scene(&mut s);
+    let looks = [red, blue].map(|i| s.doc().unwrap().node(i).unwrap().fills.clone());
+    let group = id_of(&ex(&mut s, "object.group", json!({"ids": [red, blue]}))["id"]).unwrap();
+    let groups = ids(&ex(&mut s, "bool.intersectEach", json!({"ids": [group, bar]})));
+    let doc = s.doc().unwrap();
+    assert_eq!(doc.node(group).unwrap().children, groups, "both results stay in the group, in order");
+    for (g, look) in groups.iter().zip(&looks) {
+        assert_eq!(&doc.node(*g).unwrap().fills, look);
+        assert!((area(&s, *g) - 5000.0).abs() < 1.0, "{}", area(&s, *g));
+    }
+    assert_eq!(doc.node(bar).unwrap().parent, Some(groups[1]), "the bar itself cuts the top layer");
 }
 
 #[test]

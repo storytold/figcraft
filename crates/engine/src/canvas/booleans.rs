@@ -17,8 +17,8 @@
 //!   group's (and every operand follows it again); otherwise the selection is wrapped in a new
 //!   boolean group ([`apply`]).
 //! - **One layer cutting many.** Subtract or Intersect each with the top layer gives every other
-//!   selected layer a boolean group of its own with the topmost one (a copy of it for all but one),
-//!   in that layer's place and painted like it ([`apply_each`]).
+//!   selected layer (each layer of a plain group) a boolean group of its own with the topmost one
+//!   (a copy of it for all but one), in that layer's place and painted like it ([`apply_each`]).
 
 use figcraft_doc::{BoolOp, Document, Node, NodeId, NodeKind};
 use figcraft_geom::BezPath;
@@ -143,17 +143,22 @@ pub(crate) fn apply(s: &mut Session, cmd: &str, p: &Value, op: BoolOp) -> Result
 }
 
 /// `bool.subtractEach` / `bool.intersectEach`: the topmost of the layers cuts each of the others
-/// in a new boolean group of its own, in that layer's place (its parent and stacking order). The layer
-/// right beneath it is cut by the layer itself, every other one by a copy, and each group paints
-/// like the layer it cuts. The new groups end up selected.
+/// in a new boolean group of its own, which takes that layer's place (its parent and stacking
+/// order) and paints like it (fills, strokes, effects, opacity and blend). A plain group is cut
+/// layer by layer, so its layers keep their own colours. The layer right beneath the cutter is cut
+/// by the cutter itself, every other one by a copy. The new groups end up selected.
 pub(crate) fn apply_each(s: &mut Session, cmd: &str, p: &Value, op: BoolOp) -> Result<Value> {
     let ids = req_targets(cmd, s, p)?;
     let doc = s.doc()?;
-    let mut items = z_sorted(doc, &roots(doc, &ids));
-    let Some(cutter) = items.pop().filter(|_| !items.is_empty()) else {
+    let mut roots = z_sorted(doc, &roots(doc, &ids));
+    let Some(cutter) = roots.pop().filter(|_| !roots.is_empty()) else {
         return Err(bad(cmd, "select the layers to cut and, on top of them, the layer that cuts them"));
     };
-    let last = items.len() - 1;
+    let mut items = Vec::new();
+    for r in roots {
+        layers_to_cut(doc, r, &mut items);
+    }
+    let last = items.len().saturating_sub(1);
     let mut groups = Vec::with_capacity(items.len());
     for (k, item) in items.into_iter().enumerate() {
         let doc = s.doc_mut()?;
@@ -173,14 +178,30 @@ pub(crate) fn apply_each(s: &mut Session, cmd: &str, p: &Value, op: BoolOp) -> R
         let g = id_of(&made["id"]).ok_or_else(|| bad(cmd, "no boolean group was made"))?;
         let doc = s.doc_mut()?;
         let look = doc.get(item)?.clone();
-        take_look(doc.get_mut(g)?, &look);
+        let n = doc.get_mut(g)?;
+        take_look(n, &look);
+        // The result is drawn from the group, never its operands: it takes the layer's opacity.
+        (n.opacity, n.blend) = (look.opacity, look.blend);
         for c in [item, tool] {
             doc.get_mut(c)?.bool_op = None;
         }
         groups.push(g);
     }
+    if groups.is_empty() {
+        return Err(bad(cmd, "the selected groups below the top layer hold no layers to cut"));
+    }
     s.set_selection(groups.clone());
     Ok(json!({"ids": groups, "operation": op}))
+}
+
+/// The layers `id` stands for when it is cut, bottom first: a plain group's own layers (it has no
+/// look of its own to give a boolean group), anything else itself.
+fn layers_to_cut(doc: &Document, id: NodeId, out: &mut Vec<NodeId>) {
+    match doc.node(id) {
+        Some(n) if matches!(n.kind, NodeKind::Group) => n.children.iter().for_each(|c| layers_to_cut(doc, *c, out)),
+        Some(_) => out.push(id),
+        None => {}
+    }
 }
 
 /// A boolean group's default name follows its operation; other names stay.

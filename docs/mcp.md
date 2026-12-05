@@ -1535,7 +1535,9 @@ recombined during a drag (`figcraft_render::boolean`; timed by `cargo xtask benc
 
 `bool.subtractEach` / `bool.intersectEach {ids?}` take two or more layers and let the topmost cut
 each of the others in a new boolean group of its own (a copy of it for all but the layer right
-beneath it), painted like the layer it cuts and in its place (its frame or group and stacking order); one undo step,
+beneath it), in that layer's place (its frame or group and stacking order) and painted like it
+(fills, strokes, effects, opacity and blend); a plain group is cut layer by layer, so its layers
+keep their colours; one undo step,
 the new groups are selected and returned as `ids`. Fewer than two layers are refused.
 
 ### Shape builder
