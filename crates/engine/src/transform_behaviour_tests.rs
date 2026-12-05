@@ -1005,6 +1005,37 @@ fn snapping_to_layers_wins_over_the_pixel_grid() {
 }
 
 #[test]
+fn a_resized_frame_snaps_to_the_layers_in_it() {
+    // #3047: dragging a frame's bottom edge near its content's bottom fits it there.
+    let mut s = Session::new();
+    let f = id(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+    let inner = rect(&mut s, 20.0, 20.0, 100.0, 60.0, Some(f));
+    ex(&mut s, "select.set", json!({"ids": [f]}));
+    drag(&mut s, Point::new(100.0, 200.0), Point::new(100.0, 83.0), NONE);
+    assert_eq!(bounds(&s, f).y1, bounds(&s, inner).y1, "frame {:?}, inner {:?}", bounds(&s, f), bounds(&s, inner));
+}
+
+#[test]
+fn a_resized_frame_skips_the_layers_its_edge_carries() {
+    // A layer pinned to the top moves with the top edge, so the edge lands where it was dropped
+    // rather than on where that layer started; one pinned to the bottom stays and is snapped to.
+    // Auto layout places its layers from the edge too, so they move with it.
+    for (pinned, snaps) in [("top", false), ("bottom", true), ("auto layout", false)] {
+        let mut s = Session::new();
+        let f = id(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+        let inner = rect(&mut s, 20.0, 20.0, 100.0, 60.0, Some(f));
+        match pinned {
+            "auto layout" => set(&mut s, &[f], json!({"layout": "vertical", "padding": 20})),
+            _ => set(&mut s, &[inner], json!({"constraints": {"vertical": pinned}})),
+        }
+        let top = bounds(&s, inner).y0;
+        ex(&mut s, "select.set", json!({"ids": [f]}));
+        drag(&mut s, Point::new(100.0, 0.0), Point::new(100.0, top - 3.0), NONE);
+        assert_eq!(bounds(&s, f).y0 == top, snaps, "{pinned}: frame {:?}, inner {:?}", bounds(&s, f), bounds(&s, inner));
+    }
+}
+
+#[test]
 fn frames_land_on_whole_pixels_whatever_they_snap_to() {
     // Figma's help: frames, sections and components "always snap to the pixel grid, even if Snap
     // to pixel grid is disabled". Other layers follow the setting.

@@ -1,6 +1,6 @@
 use super::handles::{
-    SNAP_PX, handle_at, in_quad, label_at, locked_in, on_corner_square, paints_below, resized_box, scale_factor, selection_box, selection_frame,
-    shape_hint, shared_rotation_degrees,
+    SNAP_PX, handle_at, held_sides, in_quad, label_at, locked_in, on_corner_square, paints_below, resized_box, scale_factor, selection_box,
+    selection_frame, shape_hint, shared_rotation_degrees,
 };
 use super::{
     Affine, ArcHandle, ArcHint, Cursor, Document, Gesture, Guide, Handle, ImageScaleMode, LayoutMode, NodeId, NodeKind, PaintKind, Point,
@@ -567,12 +567,22 @@ impl Session {
         let page = self.page()?;
         let snap = self.ds().map(|d| d.view.snap_objects).unwrap_or(true) && !ev.cmd && !ev.ctrl;
         let ids: Vec<NodeId> = r.nodes.iter().map(|n| n.0).collect();
-        let targets = if snap { Some(Targets::gather(self.doc()?, page, &ids)) } else { None };
+        // In the handle box's own axes (one layer: its local space).
+        let (frame, w0, h0) = r.frame;
+        let image_box = ids.first().filter(|_| ev.cmd && r.single).and_then(|i| self.image_box(*i));
+        // Constrain proportions (Shift, or the node's lock; cropping an image ignores the lock).
+        let locked =
+            r.single && image_box.is_none() && ids.first().and_then(|i| self.doc().ok()?.node(*i).map(|n| n.constrain_proportions)).unwrap_or(false);
+        let keep = ev.shift || locked;
+        // The Scale tool scales what's in a frame along with it, so only a resize snaps to it.
+        let targets = match (snap, scale_tool) {
+            (false, _) => None,
+            (true, true) => Some(Targets::gather(self.doc()?, page, &ids)),
+            (true, false) => Some(Targets::gather_for_resize(self.doc()?, page, &ids, held_sides(r.handle, w0, h0, keep, ev.alt))),
+        };
         let mut p = ev.p();
         let mut guides = Vec::new();
         let _ = start;
-        // In the handle box's own axes (one layer: its local space).
-        let (frame, w0, h0) = r.frame;
         // The pixel grid: an upright box's dragged sides land on whole pixels (the Scale tool
         // scales by the factor as dragged). Snapping to layers comes after, so it wins on the axes
         // it snaps.
@@ -621,11 +631,6 @@ impl Session {
             self.tool.overlay.guides = guides;
             return Ok(());
         }
-        let image_box = ids.first().filter(|_| ev.cmd && r.single).and_then(|i| self.image_box(*i));
-        // Constrain proportions (Shift, or the node's lock; cropping an image ignores the lock).
-        let locked =
-            r.single && image_box.is_none() && ids.first().and_then(|i| self.doc().ok()?.node(*i).map(|n| n.constrain_proportions)).unwrap_or(false);
-        let keep = ev.shift || locked;
         let resized = resized_box(r.handle, q, w0, h0, keep, ev.alt);
         let (x0, y0, x1, y1) = match image_box {
             Some(image) => within_the_image(resized, image, (w0, h0), keep),
