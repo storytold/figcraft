@@ -412,7 +412,8 @@ impl<'a> Exporter<'a> {
         for run in doc.paint_runs(n) {
             let Some(&c) = kids.get(run.start) else { continue };
             if let Some(cn) = doc.node(c).filter(|cn| cn.is_mask && cn.visible) {
-                if cn.show_mask {
+                // Not inside a mask's own drawing, where it only masks (nested, it would double).
+                if cn.show_mask && self.masking == 0 {
                     self.node(s, c, xf, depth + 1, false);
                 }
                 // Everything above the mask (until the next mask) shows through its alpha.

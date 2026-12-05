@@ -56,3 +56,33 @@ fn a_shown_mask_still_draws_when_zoomed_far_out() {
     let shown = render_view(&d, p, &view, &lod).unwrap();
     assert!(px(&shown, 0, 0)[0] > px(&hidden, 0, 0)[0], "{:?} vs {:?}", px(&shown, 0, 0), px(&hidden, 0, 0));
 }
+
+/// A page holding `levels` groups each masked by a shown group mask that holds the next group, a
+/// square at the bottom; and the outermost group.
+fn nested_shown_masks(levels: usize) -> (Document, NodeId, NodeId) {
+    let mut d = Document::new("nested shown masks");
+    let p = d.first_page().unwrap();
+    let top = d.create(p, NodeKind::Group, "G", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let mut g = top;
+    for _ in 0..levels {
+        let m = d.create(g, NodeKind::Group, "Mask", 0.0, 0.0, 10.0, 10.0).unwrap();
+        let n = d.get_mut(m).unwrap();
+        (n.is_mask, n.show_mask) = (true, true);
+        let r = d.create(g, NodeKind::Rectangle, "Content", 0.0, 0.0, 10.0, 10.0).unwrap();
+        d.get_mut(r).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+        g = d.create(m, NodeKind::Group, "G", 0.0, 0.0, 10.0, 10.0).unwrap();
+    }
+    let r = d.create(g, NodeKind::Rectangle, "Leaf", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.get_mut(r).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    (d, p, top)
+}
+
+#[test]
+fn nested_shown_masks_draw_once_per_level() {
+    // Inside a mask's own drawing a shown mask only masks: drawn twice at each level, 40 levels
+    // would take 2^40 draws.
+    let (d, p, _) = nested_shown_masks(40);
+    let view = View { origin: (0.0, 0.0), scale: 1.0, width: 16, height: 16 };
+    let pix = render_view(&d, p, &view, &Options::default()).unwrap();
+    assert_eq!(px(&pix, 5, 5), [0, 0, 0, 255]);
+}

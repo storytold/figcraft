@@ -665,7 +665,8 @@ impl W<'_> {
             let Some(&c) = kids.get(run.start) else { continue };
             if let Some(cn) = self.doc.node(c).filter(|cn| cn.is_mask && cn.visible) {
                 let kind = cn.mask_type;
-                if cn.show_mask {
+                // Not inside a mask's own drawing, where it only masks (nested, it would double).
+                if cn.show_mask && self.mask.is_none() {
                     self.node(c, xf, depth + 1);
                 }
                 self.open_mask(c, kind, xf, depth);

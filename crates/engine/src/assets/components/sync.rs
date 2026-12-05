@@ -470,6 +470,7 @@ fn fresh_root(
     // The scale an instance was given (a nested copy's own factor comes from its main layer).
     fresh.scale_factor = root.scale_factor;
     fresh.is_mask = root.is_mask;
+    fresh.show_mask = root.show_mask;
     fresh.exposed = root.exposed;
     fresh.guides = root.guides.clone();
     fresh.dev_status = root.dev_status;

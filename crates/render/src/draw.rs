@@ -44,6 +44,9 @@ pub struct Ctx<'a, 'd> {
     /// the canvas: layers inside don't draw twice themselves (nested, the draws would double at
     /// each level).
     pub casting: bool,
+    /// Drawing a mask's pixels: a shown mask in it masks without drawing itself too (nested shown
+    /// masks would otherwise draw twice at each level).
+    pub masking: bool,
     /// [`crate::Options::dark_sections`].
     pub dark_sections: bool,
 }
@@ -1549,7 +1552,7 @@ fn draw_children(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize
     for run in Document::paint_runs_of(&nodes, n.layout.as_ref().is_some_and(|l| l.reverse_z)) {
         let (Some(&c), Some(Some(cn))) = (kids.get(run.start), nodes.get(run.start)) else { continue };
         if cn.is_mask && cn.visible {
-            if cn.show_mask {
+            if cn.show_mask && !ctx.masking {
                 draw_layer(ctx, pix, cn, xf, depth + 1);
             }
             // Everything above the mask (until the next mask) is clipped by its alpha.
@@ -1599,6 +1602,7 @@ fn mask_pixels(ctx: &Ctx, m: &Node, (w, h): (u32, u32), xf: Affine, depth: usize
         return None;
     }
     let mut mask_px = Pixmap::new(w, h)?;
+    let ctx = &Ctx { masking: true, ..*ctx };
     let mut m2 = m.clone();
     m2.is_mask = false;
     let mxf = xf * m2.transform;
