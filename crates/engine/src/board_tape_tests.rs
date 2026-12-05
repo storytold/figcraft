@@ -74,6 +74,20 @@ fn the_tape_tool_lays_a_strip_along_a_drag_or_one_centred_on_a_click() {
 }
 
 #[test]
+fn a_drag_shorter_than_the_shortest_strip_at_high_zoom_lays_one_like_a_click() {
+    let mut s = board();
+    s.execute("tool.tape", &json!({})).unwrap();
+    // 10 screen pixels at 20× zoom: a drag, but half a unit on the page.
+    s.pointer(&PointerEvent::at(PointerKind::Down, 50.0, 50.0, 20.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Move, 50.5, 50.0, 20.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Up, 50.5, 50.0, 20.0)).unwrap();
+    let t = tapes(&s);
+    assert_eq!(t.len(), 1);
+    let (a, b) = ends(&s, t[0]);
+    assert!(near(a.midpoint(b), Point::new(50.0, 50.0)) && b.x - a.x > 50.0, "{a:?} → {b:?}");
+}
+
+#[test]
 fn tape_recolours_and_survives_saving() {
     let mut s = board();
     let t = id(&s.execute("board.tape", &json!({"x1": 0, "y1": 0, "x2": 200, "y2": 80, "pattern": "stripes"})).unwrap(), "id");

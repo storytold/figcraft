@@ -108,10 +108,11 @@ pub(super) fn paint(doc: &mut Document, id: NodeId, color: Color) -> Result<()> 
 }
 
 /// Where a strip laid with the tape tool runs: from the press to the pointer, at most
-/// [`TAPE_MAX_LENGTH`] long; a click lays one [`TAPE_LENGTH`] long centred on it.
+/// [`TAPE_MAX_LENGTH`] long; a click (or a drag shorter than the shortest strip, at high zoom)
+/// lays one [`TAPE_LENGTH`] long centred on it.
 fn span(ev: &PointerEvent, start: Point) -> (Point, Point) {
     let d = ev.p() - start;
-    if d.hypot() * ev.zoom.max(1e-6) < CLICK_PX {
+    if d.hypot() * ev.zoom.max(1e-6) < CLICK_PX || d.hypot() < 1.0 {
         let half = figcraft_geom::Vec2::new(TAPE_LENGTH / 2.0, 0.0);
         return (start - half, start + half);
     }

@@ -341,10 +341,10 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             line_part(app, ui, line, pos2(x, cy), &t);
         }
         if let Some(id) = h.link {
-            button_part(app, ui, ("bb_open_link", tr("Open link")), ("board.openLink", id), pos2(x, cy), &t);
+            button_part(app, ui, ("bb_open_link", tr("Open link")), ("board.openLink", json!({"id": id})), pos2(x, cy), &t);
         }
         if let Some(id) = h.crop {
-            button_part(app, ui, ("bb_crop", tr("Crop image")), ("image.crop", id), pos2(x, cy), &t);
+            button_part(app, ui, ("bb_crop", tr("Crop image")), ("image.crop", json!({"ids": [id]})), pos2(x, cy), &t);
         }
     });
 }
@@ -508,9 +508,9 @@ fn language_part(app: &mut FigApp, ui: &mut Ui, language: CodeLanguage, at: Pos2
     divider(ui, t, at.x + LANGUAGE_W, at.y)
 }
 
-/// A text button of the bar at `at` (its left edge and middle), named `label`: runs `cmd` on layer
-/// `id` (Open link on a card, Crop image on an image).
-fn button_part(app: &mut FigApp, ui: &mut Ui, (key, label): (&str, &str), (cmd, id): (&str, NodeId), at: Pos2, t: &Tokens) {
+/// A text button of the bar at `at` (its left edge and middle), named `label`: runs `cmd` with
+/// `params` (Open link on a card, Crop image on an image).
+fn button_part(app: &mut FigApp, ui: &mut Ui, (key, label): (&str, &str), (cmd, params): (&str, serde_json::Value), at: Pos2, t: &Tokens) {
     let r = Rect::from_min_size(pos2(at.x, at.y - CELL / 2.0), vec2(OPEN_W - 8.0, CELL));
     let resp = ui.interact(r, ui.scope_id().with(key), Sense::click());
     a11y::button(&resp, label);
@@ -519,7 +519,7 @@ fn button_part(app: &mut FigApp, ui: &mut Ui, (key, label): (&str, &str), (cmd, 
     }
     ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, label, semibold(11.0), t.text);
     if resp.clicked() {
-        app.run(cmd, json!({"ids": [id]}));
+        app.run(cmd, params);
     }
 }
 
