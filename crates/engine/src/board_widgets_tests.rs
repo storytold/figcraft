@@ -55,8 +55,10 @@ fn a_widget_on_a_board_takes_clicks_and_typing_and_survives_a_reload() {
 fn double_clicking_a_widget_field_on_a_board_edits_it() {
     let (mut s, w) = board_with_note();
     let field = node(&s, w).children[0];
-    // Without any font a text may have no size to click on.
-    let Some(b) = s.doc().unwrap().world_bounds(field).filter(|b| b.width() > 1.0 && b.height() > 1.0) else { return };
+    // A fixed size, so the field has an area to click on even where no font lays its text out.
+    ex(&mut s, "node.set", json!({"id": field, "props": {"textAutoResize": "none", "width": 120, "height": 20}}));
+    let b = s.doc().unwrap().world_bounds(field).unwrap();
+    assert!(b.width() > 1.0 && b.height() > 1.0, "the field has an area: {b:?}");
     let p = b.center();
     s.pointer(&at(PointerKind::Down, p)).unwrap();
     s.pointer(&at(PointerKind::Up, p)).unwrap();
