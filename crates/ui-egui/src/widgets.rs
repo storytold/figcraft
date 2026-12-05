@@ -365,10 +365,11 @@ fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>) -> (Option<St
 }
 
 /// Whether a field still shows the value it had: a layer keeps many values in single precision, so
-/// one the field set reads back off in its last digits (#3048).
+/// a value the field set can read back off in its last digits (#3048). The tolerance is well above
+/// single precision's rounding (about 6e-8 relative) and well below any real edit.
 fn same_value(was: Option<f64>, now: Option<f64>) -> bool {
     match (was, now) {
-        (Some(a), Some(b)) => (a - b).abs() <= 1e-5 * a.abs().max(b.abs()).max(1.0),
+        (Some(a), Some(b)) => (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(1.0),
         _ => was == now,
     }
 }
