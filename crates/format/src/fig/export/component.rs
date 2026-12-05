@@ -197,9 +197,6 @@ impl<'d> Exporter<'d> {
             swap: Option<Kv<'static>>,
         }
         let mut rows: Vec<Row> = Vec::new();
-        // What the layers bound to each of the main's text and boolean properties show here, and
-        // whether one of them was edited directly (#2045).
-        let mut shown: BTreeMap<&str, (Vec<Value>, bool)> = BTreeMap::new();
         let mut stack: Vec<(NodeId, NodeId)> = n.children.iter().rev().map(|c| (*c, n.id)).collect();
         let mut seen = 0usize;
         while let Some((id, parent)) = stack.pop() {
@@ -219,26 +216,37 @@ impl<'d> Exporter<'d> {
                 self.warn("instance layers that don't come from their main component were left out");
                 continue;
             };
-            if self.component_of(src) == Some(main) {
-                for (field, prop) in &src.prop_refs {
-                    let value = match (field.as_str(), &d.kind) {
-                        ("characters", NodeKind::Text(t)) => Value::String(t.characters.clone()),
-                        ("visible", _) => Value::Bool(d.visible),
-                        _ => continue,
-                    };
-                    let entry = shown.entry(prop.as_str()).or_default();
-                    entry.0.push(value);
-                    entry.1 |= d.overrides.contains(field.as_str());
-                }
-            }
             let (mut mine, mut theirs) = (Vec::new(), Vec::new());
             self.layer(d, doc.node(parent), &mut mine, true);
             self.layer(src, src.parent.and_then(|p| doc.node(p)), &mut theirs, true);
+            // A text or visibility bound to one of the main's properties and edited on this layer
+            // keeps the edit over the property's value (#2045). A reader gives every bound layer the
+            // value, so where the two differ the row drops that binding: the layer opens as edited,
+            // while the instance's value and the other layers bound to it stay as they are.
+            let shows = |l: &Node, field: &str| match (field, &l.kind) {
+                ("characters", NodeKind::Text(t)) => Some(Value::String(t.characters.clone())),
+                ("visible", _) => Some(Value::Bool(l.visible)),
+                _ => None,
+            };
+            let edited = |field: &str| {
+                let value = src.prop_refs.get(field).and_then(|p| props.get(p)).cloned().or_else(|| shows(src, field));
+                d.overrides.contains(field) && shows(d, field).is_some_and(|v| Some(v) != value)
+            };
+            let detach = self.component_of(src) == Some(main) && src.prop_refs.keys().any(|f| edited(f));
+            if detach {
+                mine.retain(|(k, _)| !matches!(*k, "parameterConsumptionMap" | "componentPropRefs"));
+                let (entries, refs): (Vec<Kv>, Vec<Kv>) =
+                    src.prop_refs.iter().filter(|(f, _)| !edited(f)).filter_map(|(f, p)| self.prop_ref(src, f, p)).unzip();
+                if !entries.is_empty() {
+                    mine.push(("parameterConsumptionMap", o(vec![("entries", arr(entries))])));
+                    mine.push(("componentPropRefs", arr(refs)));
+                }
+            }
             // Property bindings belong to the main: an instance layer does not repeat them in the
             // document. Inherit them for the diff, or `changed` writes an "unset" row for
             // `parameterConsumptionMap` that clears the binding on import — including a slot's
             // SLOT_CONTENT_ID reference, and with it the instance's own slot content.
-            for (k, v) in &theirs {
+            for (k, v) in theirs.iter().filter(|_| !detach) {
                 if matches!(*k, "parameterConsumptionMap" | "componentPropRefs") && !mine.iter().any(|(mk, _)| *mk == *k) {
                     mine.push((*k, v.clone()));
                 }
@@ -322,19 +330,8 @@ impl<'d> Exporter<'d> {
         if !derived.is_empty() {
             f.push(("derivedSymbolData", arr(derived)));
         }
-        // A reader gives a bound layer its property's value, so a layer edited directly (the editor
-        // keeps that edit over the value) is written as the value: the instance opens as it shows.
-        let mut props = props.clone();
-        for (name, (values, edited)) in shown {
-            let Some(first) = values.first().filter(|_| edited) else { continue };
-            if values.iter().all(|v| v == first) {
-                props.insert(name.to_string(), first.clone());
-            } else {
-                self.warn("instance layers that differ from the component property they share were written with the property's value");
-            }
-        }
         let mut assignments = Vec::new();
-        for (name, v) in &props {
+        for (name, v) in props {
             let (ty, value, var) = match v {
                 Value::Bool(x) => ("BOOL", o(vec![("boolValue", b(*x))]), bool_data(*x)),
                 Value::String(t) => ("TEXT", o(vec![("textValue", text_value(t))]), text_data(t)),

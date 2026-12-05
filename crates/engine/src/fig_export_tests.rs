@@ -46,6 +46,29 @@ fn outline(doc: &Document) -> Vec<String> {
         .collect()
 }
 
+/// Each layer's name, text and visibility, in layer order (what component properties set).
+fn shown(doc: &Document) -> Vec<(String, String, bool)> {
+    doc.pages
+        .iter()
+        .flat_map(|p| doc.subtree(*p))
+        .filter_map(|i| doc.node(i))
+        .map(|n| (n.name.clone(), n.kind.text().map(|t| t.characters.clone()).unwrap_or_default(), n.visible))
+        .collect()
+}
+
+/// Each instance's name and component property values, in layer order.
+fn instance_props(doc: &Document) -> Vec<String> {
+    doc.pages
+        .iter()
+        .flat_map(|p| doc.subtree(*p))
+        .filter_map(|i| doc.node(i))
+        .filter_map(|n| match &n.kind {
+            NodeKind::Instance { props, .. } => Some(format!("{} {props:?}", n.name)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// A small file: a frame with auto layout holding text and a rectangle, a component with a text
 /// property and an instance of it setting the property, and a click from the frame to the
 /// instance.
@@ -96,11 +119,20 @@ fn edited_template_saved_as_fig_opens_with_the_edits() {
         s.execute("node.set", &json!({"id": t, "props": {"characters": format!("Edited {k}")}})).unwrap();
     }
     let before = outline(s.doc().unwrap());
+    let props = instance_props(s.doc().unwrap());
     let path = temp("edited-template.fig");
     s.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
     let mut reopened = Session::empty();
     reopened.execute("file.open", &json!({"path": path.to_string_lossy()})).unwrap();
     assert_eq!(outline(reopened.doc().unwrap()), before);
+    // The edits are the layers', not new property values, and they stay when an instance is rebuilt.
+    assert_eq!(instance_props(reopened.doc().unwrap()), props);
+    let mut rebuilt = reopened.doc().unwrap().clone();
+    let insts: Vec<_> = rebuilt.nodes().filter(|n| matches!(n.kind, NodeKind::Instance { .. })).map(|n| n.id).collect();
+    for i in insts {
+        crate::components::sync_instance(&mut rebuilt, i);
+    }
+    assert_eq!(shown(&rebuilt), shown(s.doc().unwrap()));
     let _ = std::fs::remove_file(&path);
 }
 

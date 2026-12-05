@@ -809,10 +809,27 @@ fn link_instances(doc: &mut Document) {
     insts.sort_by_key(|a| std::cmp::Reverse(a.0));
     // Rebasing leaves the mains alone, so each main's layer paths are worked out once.
     let mut mains = crate::components::MainPaths::new();
-    for (_, i) in insts {
+    for &(_, i) in &insts {
         crate::components::rebase_instance_with(doc, i, &mut mains);
     }
+    keep_unbound_edits(doc, insts.iter().map(|(_, i)| *i));
     crate::cmd::styles::apply_prop_bindings_on_load(doc);
+}
+
+/// An imported instance's layer the file doesn't bind to the property its main layer's text or
+/// visibility follows shows a value of its own (an edit kept over the property's, #2045): that
+/// field is an override, so the property doesn't replace it when the instance is rebuilt.
+fn keep_unbound_edits(doc: &mut Document, insts: impl Iterator<Item = NodeId>) {
+    let layers: BTreeSet<NodeId> = insts.flat_map(|i| doc.subtree(i).into_iter().skip(1)).collect();
+    for id in layers {
+        let Some(n) = doc.node(id) else { continue };
+        let Some(m) = n.source.and_then(|s| doc.node(s)) else { continue };
+        let unbound: Vec<String> =
+            m.prop_refs.keys().filter(|f| matches!(f.as_str(), "characters" | "visible") && !n.prop_refs.contains_key(*f)).cloned().collect();
+        if let Some(n) = doc.node_mut(id).filter(|_| !unbound.is_empty()) {
+            n.overrides.extend(unbound);
+        }
+    }
 }
 
 /// Largest image file read for a REST API file JSON import.
