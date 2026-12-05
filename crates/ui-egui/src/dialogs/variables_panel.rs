@@ -90,12 +90,15 @@ pub struct Editor {
     /// The variables a drag in the table carries (ids); empty = no drag. A drop puts them side by
     /// side in their stored order.
     drag: Vec<String>,
-    /// The document (`DocState::uid`) the drag, from the table or of a group, started in: ids and
-    /// names are per document.
+    /// The document (`DocState::uid`) the drag, from the table or of a group or a collection,
+    /// started in: ids and names are per document.
     drag_doc: u64,
     /// The group a drag (with the primary button) in the sidebar carries: its collection (id) and
     /// its path ("color/brand"), which names a group only in that collection.
     group_drag: Option<(String, String)>,
+    /// The collection (id) a drag (with the primary button) in the sidebar's list of this file's
+    /// collections carries.
+    collection_drag: Option<String>,
     /// The variables the compact "Edit variables" editor is open on (empty = closed).
     bulk_edit: Vec<String>,
     /// That editor's tab: 0 Details, 1 Scope.
@@ -312,6 +315,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     if uid != st.drag_doc {
         st.drag.clear();
         st.group_drag = None;
+        st.collection_drag = None;
     }
     let libs = crate::variable_ui::libraries(app, &doc);
     let views: Vec<View> = std::iter::once(View::local(&doc)).chain(libs.iter().map(|l| View::of(l))).collect();
@@ -545,6 +549,13 @@ fn sidebar(app: &mut FigApp, ui: &mut Ui, views: &[View], local: &Variables, st:
     ) {
         create_collection(app, local, st);
     }
+    // Escape cancels a collection drag (and goes no further); so does a drag whose release the
+    // list never saw. (`show` ends one whose document left the window.)
+    if st.collection_drag.is_some()
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) || !(i.pointer.primary_down() || i.pointer.primary_released()))
+    {
+        st.collection_drag = None;
+    }
     egui::ScrollArea::vertical().id_salt("vars_collections").auto_shrink([false, false]).show(ui, |ui| {
         for view in views {
             if let Some((_, name)) = view.library
@@ -552,11 +563,51 @@ fn sidebar(app: &mut FigApp, ui: &mut Ui, views: &[View], local: &Variables, st:
             {
                 library_title(ui, name);
             }
+            // Where each collection's rows (its own and, while open, its groups') start.
+            let mut tops = Vec::with_capacity(view.collections.len());
             for c in &view.collections {
+                tops.push((*c, ui.cursor().top()));
                 collection_row(app, ui, view, c, st);
+            }
+            if view.editable() && st.collection_drag.is_some() {
+                drag_collection(app, ui, &tops, ui.cursor().top(), st);
             }
         }
     });
+}
+
+/// While one of this file's collections is dragged: a line shows the gap between collections
+/// (their rows start at `tops`; the last ends at `end`) nearest the pointer, and a release moves it
+/// there in one undo step (`variable.moveCollection`). A gap next to the collection changes
+/// nothing, so it shows no line.
+fn drag_collection(app: &mut FigApp, ui: &mut Ui, tops: &[(&Collection, f32)], end: f32, st: &mut Editor) {
+    let Some(dragged) = st.collection_drag.clone() else { return };
+    let (pos, released) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_released()));
+    let clip = ui.clip_rect();
+    let x = ui.cursor().left();
+    let gap_y = |k: usize| tops.get(k).map_or(end, |(_, y)| *y);
+    let from = tops.iter().position(|(c, _)| c.id == dragged);
+    // Within the list, give or take half a row.
+    let first = tops.first().map_or(end, |(_, y)| *y);
+    let gap = pos
+        .filter(|p| clip.contains(*p) && (first - 15.0..=end + 15.0).contains(&p.y))
+        .and_then(|p| (0..=tops.len()).min_by(|&a, &b| (gap_y(a) - p.y).abs().total_cmp(&(gap_y(b) - p.y).abs())))
+        .filter(|&k| from.is_some_and(|f| k != f && k != f + 1));
+    if let Some(k) = gap {
+        let y = gap_y(k).clamp(clip.min.y + 1.0, (clip.max.y - 1.0).max(clip.min.y + 1.0));
+        widgets::insertion_line(ui.painter(), (x + 8.0).max(clip.min.x), (x + SIDEBAR_W - 8.0).min(clip.max.x), y);
+    }
+    if let (Some(p), Some((c, _))) = (pos, from.and_then(|f| tops.get(f))) {
+        let galley = ui.painter().layout_no_wrap(c.name.clone(), regular(11.0), Tokens::get(ui.ctx()).text);
+        widgets::drag_ghost(ui.ctx(), p, galley);
+    }
+    if released {
+        st.collection_drag = None;
+        if let Some(k) = gap {
+            let before = tops.get(k).map(|(c, _)| c.id.as_str());
+            app.run("variable.moveCollection", json!({"collection": dragged, "before": before}));
+        }
+    }
 }
 
 /// A library's heading in the sidebar: its collections follow, read-only.
@@ -573,7 +624,15 @@ fn library_title(ui: &mut Ui, name: &str) {
 /// One collection in the sidebar (with its groups while selected).
 fn collection_row(app: &mut FigApp, ui: &mut Ui, view: &View, c: &Collection, st: &mut Editor) {
     let t = Tokens::get(ui.ctx());
-    let (r, resp) = ui.allocate_exact_size(vec2(SIDEBAR_W, 30.0), Sense::click());
+    // This file's collections drag to a new place in the list.
+    let sense = if view.editable() { Sense::click_and_drag() } else { Sense::click() };
+    let (r, resp) = ui.allocate_exact_size(vec2(SIDEBAR_W, 30.0), sense);
+    if resp.drag_started_by(egui::PointerButton::Primary)
+        && let Ok(ds) = app.session.ds()
+    {
+        st.drag_doc = ds.uid;
+        st.collection_drag = Some(c.id.clone());
+    }
     let r = r.shrink2(vec2(8.0, 1.0));
     let selected = view.is(st.library.as_deref()) && st.collection.as_deref() == Some(c.id.as_str());
     if selected {

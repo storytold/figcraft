@@ -335,3 +335,34 @@ fn a_drop_on_a_sidebar_group_a_window_opened_over_during_the_drag_does_nothing()
     }
     assert_eq!(names(&u), before);
 }
+
+/// The file's collections, in their stored order.
+fn collections(u: &Ui) -> Vec<String> {
+    u.app.session.doc().unwrap().variables.collections.iter().map(|c| c.name.clone()).collect()
+}
+
+#[test]
+fn a_collection_dragged_in_the_list_goes_to_the_nearest_gap_in_one_undo_step() {
+    // Theme is open, so its group rows show under it.
+    let mut u = window(&[]);
+    for c in ["Beta", "Gamma"] {
+        u.app.run("variable.createCollection", json!({"name": c}));
+    }
+    u.app.ui.variables = Some(Default::default());
+    for _ in 0..10 {
+        u.frame(vec![]);
+    }
+    // Gamma onto Theme's upper half: first.
+    let (gamma, theme) = (side(&mut u, "Gamma"), side(&mut u, "Theme"));
+    drop(&mut u, gamma, theme + UPPER);
+    assert_eq!(collections(&u), ["Gamma", "Theme", "Beta"]);
+    // Gamma onto the last row's lower half: last.
+    let (gamma, beta) = (side(&mut u, "Gamma"), side(&mut u, "Beta"));
+    drop(&mut u, gamma, beta + LOWER);
+    assert_eq!(collections(&u), ["Theme", "Beta", "Gamma"]);
+    // Dropped where it is: nothing to undo.
+    let beta = side(&mut u, "Beta");
+    drop(&mut u, beta, beta + UPPER);
+    u.app.run("edit.undo", json!({}));
+    assert_eq!(collections(&u), ["Gamma", "Theme", "Beta"], "each drop is one undo step");
+}

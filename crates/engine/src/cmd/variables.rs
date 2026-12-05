@@ -47,6 +47,13 @@ pub fn specs() -> Vec<CommandSpec> {
             true,
             sort_collections
         ),
+        spec!(
+            "variable.moveCollection",
+            "Move collection",
+            "{collection, before? (another of this file's collections; default: the end)}  the order the Variables window lists this file's collections in; copies of library collections don't move",
+            true,
+            move_collection
+        ),
         spec!("variable.renameMode", "Rename mode", "{collection, mode, name}", true, rename_mode),
         spec!("variable.removeMode", "Delete mode", "{collection, mode} (a collection keeps at least one mode)", true, remove_mode),
         spec!("variable.moveMode", "Move mode", "{collection, mode, to (index; 0 = the default mode, layers on Auto follow it)}", true, move_mode),
@@ -326,6 +333,36 @@ fn sort_collections(s: &mut Session, p: &Value) -> Result<Value> {
     for (i, c) in slots.into_iter().zip(own) {
         doc.variables.collections[i] = c;
     }
+    ok()
+}
+
+fn move_collection(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "variable.moveCollection";
+    let doc = s.doc_mut()?;
+    // This file's own collection, by id or name; copies of library collections have no place of their own.
+    let own = |doc: &Document, c: &str| {
+        let ci = collection_index(doc, cmd, c)?;
+        let id = doc.variables.collections.get(ci).map(|x| x.id.clone()).ok_or_else(|| bad(cmd, "no such collection"))?;
+        if crate::library::is_remote_collection(doc, &id) {
+            return Err(bad(cmd, format!("`{c}` is a copy of a library collection, which keeps its place")));
+        }
+        Ok((ci, id))
+    };
+    let (ci, id) = own(doc, &req_string(cmd, p, "collection")?)?;
+    let before = match string(p, "before") {
+        Some(b) => {
+            let (_, b) = own(doc, &b)?;
+            if b == id {
+                return Err(bad(cmd, "`before` can't be the collection moved"));
+            }
+            Some(b)
+        }
+        None => None,
+    };
+    let list = &mut doc.variables.collections;
+    let c = list.remove(ci);
+    let at = before.and_then(|b| list.iter().position(|x| x.id == b)).unwrap_or(list.len());
+    list.insert(at, c);
     ok()
 }
 

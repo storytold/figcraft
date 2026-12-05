@@ -256,6 +256,26 @@ fn sorting_collections_reorders_only_the_collections_and_undoes() {
 }
 
 #[test]
+fn moving_a_collection_puts_it_before_another_or_last_and_undoes() {
+    let mut s = Session::new();
+    for c in ["A", "B", "C"] {
+        ex(&mut s, "variable.createCollection", json!({"name": c}));
+    }
+    ex(&mut s, "variable.create", json!({"collection": "C", "name": "x", "type": "number", "value": 1}));
+    let collections = |s: &Session| s.doc().unwrap().variables.collections.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+    ex(&mut s, "variable.moveCollection", json!({"collection": "C", "before": "A"}));
+    assert_eq!(collections(&s), ["C", "A", "B"]);
+    // Without `before` it goes last; its variables stay with it.
+    ex(&mut s, "variable.moveCollection", json!({"collection": "A"}));
+    assert_eq!(collections(&s), ["C", "B", "A"]);
+    assert_eq!(names_in(&s, "C"), ["x"]);
+    assert!(s.execute("variable.moveCollection", &json!({"collection": "B", "before": "B"})).is_err());
+    assert!(s.execute("variable.moveCollection", &json!({"collection": "Z"})).is_err());
+    ex(&mut s, "edit.undo", json!({}));
+    assert_eq!(collections(&s), ["C", "A", "B"], "one move is one undo step");
+}
+
+#[test]
 fn sorting_orders_numbers_by_value_within_the_group_asked() {
     let mut s = Session::new();
     ex(&mut s, "variable.createCollection", json!({"name": "Palette"}));
