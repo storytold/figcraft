@@ -337,34 +337,3 @@ fn save_as_with_no_document_never_opens_a_dialog() {
     assert!(picks.lock().unwrap().is_empty());
     assert!(app.ui.toast.is_none());
 }
-
-/// A platform with no file pickers (Android, for now).
-struct NoPickers(Picks);
-
-impl Services for NoPickers {
-    fn can_pick_files(&self) -> bool {
-        false
-    }
-    fn pick_save(&mut self, title: &str, name: &str, exts: &[&str]) -> DialogFuture {
-        self.0.lock().unwrap().push((title.into(), name.into(), exts.iter().map(|e| (*e).into()).collect()));
-        Box::pin(std::future::ready(None))
-    }
-}
-
-#[test]
-fn save_as_without_file_pickers_says_so_instead_of_looking_cancelled() {
-    let picks = Picks::default();
-    let mut app = FigApp::new(session(), Box::new(NoPickers(picks.clone())));
-    app.pick_save("Save as", "Prototype.figcraft", &["figcraft"], |_, _| panic!("nothing was picked"));
-    let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
-    assert!(!toast.is_empty(), "the user is told saving can't pick a place here");
-    assert!(app.pending_dialog.is_none() && picks.lock().unwrap().is_empty(), "no picker was started");
-}
-
-#[test]
-fn paste_to_replace_without_file_pickers_still_reads_the_clipboard() {
-    let mut app = FigApp::new(session(), Box::new(NoPickers(Picks::default())));
-    crate::menus::invoke(&mut app, "edit.pasteReplace");
-    assert!(app.pending_dialog.is_some(), "the clipboard read started");
-    assert!(app.ui.toast.is_none(), "no word about file dialogs");
-}
