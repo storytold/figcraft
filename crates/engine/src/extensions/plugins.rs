@@ -845,24 +845,71 @@ fn relative_sdk_path(base_dir: &std::path::Path, target_dir: &std::path::Path) -
     if parts.is_empty() { ".".into() } else { parts.join("/") }
 }
 
-/// Resolve the path to `figcraft-plugin-sdk` relative to `project_dir`.
+/// The `figcraft-plugin-sdk` source built into the app. A new project gets its own copy under `sdk/`
+/// unless an SDK path is given, because an installed app or CLI has no source checkout to point at.
 #[cfg(not(target_arch = "wasm32"))]
-fn resolve_sdk_path(cmd: &str, project_dir: &std::path::Path, explicit: Option<&str>) -> Result<String> {
-    if let Some(sdk) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        let abs = std::path::PathBuf::from(crate::library::absolute_path(sdk));
-        return Ok(relative_sdk_path(project_dir, &abs));
+const SDK_LIB_RS: &str = include_str!("../../../../plugins/sdk/src/lib.rs");
+/// `plugins/sdk/Cargo.toml` without the `plugins/` workspace it inherits from (the `serde_json` line
+/// is `plugins/Cargo.toml`'s; a test keeps them the same).
+#[cfg(not(target_arch = "wasm32"))]
+const SDK_CARGO_TOML: &str = r#"[package]
+name = "figcraft-plugin-sdk"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+"#;
+
+/// The path to `figcraft-plugin-sdk` relative to `project_dir` from the `sdk` parameter or
+/// `FIGCRAFT_PLUGIN_SDK`, or `None` when neither is set and the project gets the built-in copy.
+#[cfg(not(target_arch = "wasm32"))]
+fn given_sdk_path(project_dir: &std::path::Path, explicit: Option<&str>) -> Option<String> {
+    let given = explicit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| std::env::var_os("FIGCRAFT_PLUGIN_SDK").filter(|v| !v.is_empty()).map(|v| v.to_string_lossy().into_owned()))?;
+    let abs = std::path::PathBuf::from(crate::library::absolute_path(&given));
+    Some(relative_sdk_path(project_dir, &abs))
+}
+
+/// What one `plugin.create` put on disk, so a failure partway can take it away again and a retry
+/// doesn't find a half-made project in its way.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct Scaffold {
+    files: Vec<std::path::PathBuf>,
+    /// Outermost first.
+    dirs: Vec<std::path::PathBuf>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Scaffold {
+    fn write(&mut self, path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            let missing: Vec<_> = parent.ancestors().take_while(|d| !d.as_os_str().is_empty() && !crate::file_access::exists(d)).collect();
+            self.dirs.extend(missing.into_iter().rev().map(std::path::Path::to_path_buf));
+            crate::file_access::create_dir_all(parent)?;
+        }
+        crate::file_access::write(path, bytes)?;
+        self.files.push(path.to_path_buf());
+        Ok(())
     }
-    if let Some(env_sdk) = std::env::var_os("FIGCRAFT_PLUGIN_SDK").filter(|v| !v.is_empty()) {
-        let abs = std::path::PathBuf::from(crate::library::absolute_path(&env_sdk.to_string_lossy()));
-        return Ok(relative_sdk_path(project_dir, &abs));
-    }
-    if let Some(repo_root) = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(std::path::Path::parent) {
-        let sdk_dir = repo_root.join("plugins").join("sdk");
-        if crate::file_access::exists(sdk_dir.join("Cargo.toml")) {
-            return Ok(relative_sdk_path(project_dir, &sdk_dir));
+
+    /// Remove the files written and the folders made, leaving anything else that is in them.
+    // `file_access` has no removal; these paths already passed its write check in `write`.
+    #[allow(clippy::disallowed_methods)]
+    fn undo(self) {
+        for f in &self.files {
+            let _ = std::fs::remove_file(f);
+        }
+        for d in self.dirs.iter().rev() {
+            let _ = std::fs::remove_dir(d);
         }
     }
-    Err(bad(cmd, "couldn't determine the `figcraft-plugin-sdk` location; set `sdk` or `FIGCRAFT_PLUGIN_SDK`"))
 }
 
 /// Scaffold a new plugin project on disk from `template` and import it into the session.
@@ -1060,13 +1107,15 @@ fn run(_input: Input) -> Result<Value> {
     // Validate the generated manifest before touching the disk.
     Manifest::parse(&manifest_text).map_err(|e| bad(cmd, e))?;
 
-    for rel in [MANIFEST_FILE, "Cargo.toml", "src/lib.rs", wasm_file.as_str()] {
+    let given_sdk = given_sdk_path(&dir, string(p, "sdk").as_deref());
+    let vendor_sdk = given_sdk.is_none();
+    for rel in [MANIFEST_FILE, "Cargo.toml", "src/lib.rs", wasm_file.as_str()].into_iter().chain(vendor_sdk.then_some("sdk")) {
         if crate::file_access::exists(dir.join(rel)) {
             return Err(bad(cmd, format!("`{rel}` already exists in `{}`", dir.display())));
         }
     }
 
-    let sdk_path = resolve_sdk_path(cmd, &dir, string(p, "sdk").as_deref())?;
+    let sdk_path = given_sdk.unwrap_or_else(|| "sdk".into());
     let cargo_toml = format!(
         r#"[package]
 name = "{slug}"
@@ -1083,16 +1132,25 @@ serde_json = "1"
 "#
     );
 
-    crate::file_access::create_dir_all(dir.join("src"))?;
     let manifest_path = dir.join(MANIFEST_FILE);
-    crate::file_access::write(&manifest_path, manifest_text.as_bytes())?;
-    crate::file_access::write(dir.join("Cargo.toml"), cargo_toml.as_bytes())?;
-    crate::file_access::write(dir.join("src").join("lib.rs"), lib_rs.as_bytes())?;
-    let stub_wasm = crate::plugin_directory::encode_wasm_module(fallback_call);
-    crate::file_access::write(dir.join(&wasm_file), &stub_wasm)?;
-
     let manifest_path_str = manifest_path.to_string_lossy().into_owned();
-    let _ = import(s, &json!({"path": manifest_path_str}))?;
+    let stub_wasm = crate::plugin_directory::encode_wasm_module(fallback_call);
+    let mut files: Vec<(std::path::PathBuf, &[u8])> = vec![
+        (manifest_path.clone(), manifest_text.as_bytes()),
+        (dir.join("Cargo.toml"), cargo_toml.as_bytes()),
+        (dir.join("src").join("lib.rs"), lib_rs.as_bytes()),
+    ];
+    if vendor_sdk {
+        files.push((dir.join("sdk").join("Cargo.toml"), SDK_CARGO_TOML.as_bytes()));
+        files.push((dir.join("sdk").join("src").join("lib.rs"), SDK_LIB_RS.as_bytes()));
+    }
+    files.push((dir.join(&wasm_file), &stub_wasm));
+    let mut scaffold = Scaffold::default();
+    let made = files.iter().try_for_each(|(path, bytes)| scaffold.write(path, bytes)).and_then(|()| import(s, &json!({"path": manifest_path_str})));
+    if let Err(e) = made {
+        scaffold.undo();
+        return Err(e);
+    }
     Ok(json!({
         "id": id,
         "name": name,
@@ -1290,6 +1348,7 @@ pub fn build_plugin_project(manifest_or_dir: &std::path::Path) -> std::result::R
 /// changed or removed `wasm_out`, which happens when `main` is the file cargo writes and a later
 /// build step fails. A `wasm_out` that cargo didn't touch is left alone.
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn restore_previous_module(
     wasm_out: &std::path::Path,
     root: &std::path::Path,

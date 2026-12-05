@@ -604,6 +604,12 @@ fn create_reload_and_logs_commands_work_for_all_templates() {
 
         let lib_rs = std::fs::read_to_string(dir.join("src").join("lib.rs")).unwrap();
         assert!(lib_rs.contains("Input"), "{lib_rs}");
+
+        // Without `sdk`, the project carries the built-in SDK, so it builds outside a source checkout.
+        let cargo_toml = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+        assert!(cargo_toml.contains(r#"figcraft-plugin-sdk = { path = "sdk" }"#), "{cargo_toml}");
+        let sdk_lib = std::fs::read_to_string(dir.join("sdk").join("src").join("lib.rs")).unwrap();
+        assert!(sdk_lib.contains("macro_rules! entry"), "the SDK source is missing");
         assert!(!lib_rs.contains("CallInput"), "{lib_rs}");
 
         let plugin_id = format!("org.test.created.{tpl}");
@@ -659,6 +665,48 @@ fn create_reload_and_logs_commands_work_for_all_templates() {
     assert!(reload_err.contains("changed"), "{reload_err}");
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The SDK copy a new project gets uses the same `serde_json` as the `plugins/` workspace it comes from.
+#[test]
+fn the_built_in_sdk_has_the_workspace_dependencies() {
+    let dir = std::env::temp_dir().join(format!("figcraft-plugin-sdk-copy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    ex(&mut Session::new(), "plugin.create", json!({"dir": dir.to_string_lossy(), "id": "org.test.sdkcopy"}));
+    let copy = std::fs::read_to_string(dir.join("sdk").join("Cargo.toml")).unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+    let workspace = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    let serde = copy.lines().find(|l| l.starts_with("serde_json")).unwrap();
+    assert!(workspace.lines().any(|l| l == serde), "{serde}");
+    let sdk = std::fs::read_to_string(root.join("sdk").join("Cargo.toml")).unwrap();
+    let deps = sdk.split("[dependencies]").nth(1).unwrap().lines().filter(|l| !l.trim().is_empty()).count();
+    assert_eq!(deps, 1, "plugins/sdk has a new dependency: add it to SDK_CARGO_TOML");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A creation that fails partway takes away the files it wrote, keeps what was there before, and
+/// a second try then succeeds.
+#[test]
+fn a_failed_create_leaves_nothing_in_the_way_of_a_retry() {
+    let dir = std::env::temp_dir().join(format!("figcraft-plugin-create-retry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("notes.txt"), "mine").unwrap();
+    // A file named `src` stops `src/lib.rs` after the manifest and Cargo.toml are written.
+    std::fs::write(dir.join("src"), "").unwrap();
+    let mut s = Session::new();
+    let params = json!({"dir": dir.to_string_lossy(), "id": "org.test.retry"});
+    assert!(s.execute("plugin.create", &params).is_err());
+    for gone in ["figcraft-plugin.json", "Cargo.toml", "sdk"] {
+        assert!(!dir.join(gone).exists(), "{gone} was left behind");
+    }
+    assert_eq!(std::fs::read_to_string(dir.join("notes.txt")).unwrap(), "mine");
+    assert!(s.prefs.plugins.iter().all(|p| p.manifest.id != "org.test.retry"));
+
+    std::fs::remove_file(dir.join("src")).unwrap();
+    ex(&mut s, "plugin.create", params);
+    assert!(dir.join("src").join("lib.rs").is_file());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Cargo's messages for a build that rebuilt the plugin's library and skipped its binary (its
