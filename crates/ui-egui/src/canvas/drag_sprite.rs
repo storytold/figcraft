@@ -12,9 +12,9 @@
 //! document, for the latest place the drag moved it to, while the sprite keeps up with the pointer
 //! every frame showing the last of those renders (no canvas render either way).
 //!
-//! While it drags, the sprite draws above everything (the layers lose their z-order), blends
-//! against what lies under them are approximated, and a layer that doesn't qualify (see [`plan`])
-//! keeps the old way.
+//! The sprite draws above everything, so it stands aside once the layers would meet one the page
+//! draws above them (#3051): from there the gesture keeps the old way. Blends against what lies
+//! under them are approximated, and a layer that doesn't qualify (see [`plan`]) keeps the old way.
 
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Weak};
@@ -47,6 +47,9 @@ pub(super) struct Sprite {
     of: (u64, NodeId),
     /// Page rectangle the layers are clipped to (the clipping frames above them).
     clip: Option<figcraft_geom::Rect>,
+    /// What the layers paint, unshifted (page units), and what the page draws above them.
+    bounds: figcraft_geom::Rect,
+    above: Vec<figcraft_geom::Rect>,
     /// The gesture is over (or the plan stopped holding): the sprite stays until the image of the
     /// document without a skip, asked for at or after `release`, is on screen.
     ending: bool,
@@ -180,6 +183,7 @@ pub(super) fn sync(app: &mut FigApp, ctx: &egui::Context, ppp: f32, max_side: u3
             && zoom.to_bits() == s.zoom.to_bits()
             && ppp.to_bits() == s.ppp.to_bits()
             && view_ok
+            && !covers(s.bounds, s.clip, &s.above, *d)
         {
             s.delta = *d;
             s.follow();
@@ -296,6 +300,35 @@ fn plain(doc: &Document, id: NodeId, clip: &mut Option<figcraft_geom::Rect>) -> 
     true
 }
 
+/// Whether layers painting `bounds` (clipped to `clip`), shifted by `d`, would show over one of the
+/// `above` areas, which the page draws above them.
+fn covers(bounds: figcraft_geom::Rect, clip: Option<figcraft_geom::Rect>, above: &[figcraft_geom::Rect], d: (f64, f64)) -> bool {
+    let at = bounds + figcraft_geom::Vec2::new(d.0, d.1);
+    let at = clip.map_or(at, |c| c.intersect(at));
+    above.iter().any(|a| {
+        let i = a.intersect(at);
+        i.width() > 0.0 && i.height() > 0.0
+    })
+}
+
+/// The page areas of what draws above the `roots` (not in `sel`): at every level up to the page, the
+/// visible layers after the one holding a root.
+fn above(doc: &Document, roots: &[NodeId], sel: &[NodeId]) -> Vec<figcraft_geom::Rect> {
+    let mut out = Vec::new();
+    for r in roots {
+        let mut child = *r;
+        while let Some(p) = doc.node(child).and_then(|n| n.parent).and_then(|p| doc.node(p)) {
+            let later = p.children.iter().skip_while(|c| **c != child).skip(1);
+            out.extend(later.filter(|c| !sel.contains(c) && doc.node(**c).is_some_and(|n| n.visible)).filter_map(|c| doc.world_render_bounds(*c)));
+            if matches!(p.kind, NodeKind::Page { .. }) {
+                break;
+            }
+            child = p.id;
+        }
+    }
+    out
+}
+
 /// The clipping frames above layer `id`, nearest first.
 fn clippers(doc: &Document, id: NodeId) -> Vec<NodeId> {
     doc.ancestors(id).into_iter().filter(|a| doc.node(*a).is_some_and(|n| n.clip && n.kind.is_frame_like())).collect()
@@ -351,6 +384,10 @@ fn plan(
         return None;
     }
     let bounds = roots.iter().filter_map(|i| base.world_render_bounds(*i)).reduce(|a, b| a.union(b))?;
+    let above = above(base, &roots, sel);
+    if covers(bounds, clip, &above, (0.0, 0.0)) {
+        return None;
+    }
     let scale = zoom * f64::from(ppp);
     // `render_area` renders at most at this scale; past it the sprite would draw smaller than the layers.
     if scale > RENDER_AREA_MAX_SCALE {
@@ -385,6 +422,8 @@ fn plan(
         base: base.clone(),
         of,
         clip,
+        bounds,
+        above,
         ending: false,
         release: None,
         live,
