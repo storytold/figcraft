@@ -93,12 +93,14 @@ pub(super) fn draw(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Conte
             let moving = changed || p.fling.is_some() || p.drag_scroll.is_some() || p.wheel.is_some();
             detail = p.detail_texture(ctx, &l.disp, p.current, px, to.bounds, visible, moving, now);
         }
-        let hole = detail.as_ref().map(|d| l.clip.intersect(l.place.rect(d.bounds)));
+        let detail = detail.map(|d| (on_pixels(l.place.rect(d.bounds), &d.tex, ppp), d));
+        let hole = detail.as_ref().map(|(r, _)| l.clip.intersect(*r));
+        let whole = on_pixels(l.place.rect(to.bounds), &to.tex, ppp);
         for part in base_parts(l.clip, hole) {
-            painter.with_clip_rect(part).image(to.tex.id(), l.place.rect(to.bounds), uv, Color32::WHITE);
+            painter.with_clip_rect(part).image(to.tex.id(), whole, uv, Color32::WHITE);
         }
-        if let Some(d) = detail {
-            on_clip.image(d.tex.id(), l.place.rect(d.bounds), uv, Color32::WHITE);
+        if let Some((r, d)) = detail {
+            on_clip.image(d.tex.id(), r, uv, Color32::WHITE);
         }
     }
     // Overlays (each with its background and opening transition); closing ones run it backwards.
@@ -129,7 +131,7 @@ pub(super) fn draw(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Conte
             on_screen.rect_filled(l.screen, CornerRadius::ZERO, c.gamma_multiply(raw as f32));
         }
         if let Some(tex) = p.texture(ctx, &l.disp, *id, px, now) {
-            let r = place.rect(tex.bounds).translate(vec2(orect.width() * f.to_off.0, orect.height() * f.to_off.1));
+            let r = on_pixels(place.rect(tex.bounds), &tex.tex, ppp).translate(vec2(orect.width() * f.to_off.0, orect.height() * f.to_off.1));
             on_screen.image(tex.tex.id(), r, uv, Color32::WHITE.gamma_multiply(f.to_alpha));
         }
     }
@@ -145,6 +147,19 @@ pub(super) fn draw(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Conte
         }
         ctx.request_repaint();
     }
+}
+
+/// Where texture `tex` meant for screen rect `r` is drawn: when it holds one pixel per device pixel,
+/// on whole device pixels and at its own size (its sides round up), so linear filtering copies its
+/// pixels instead of blending neighbours, as the canvas does (#3049). Else `r` (a capped texture).
+fn on_pixels(r: Rect, tex: &egui::TextureHandle, ppp: f64) -> Rect {
+    let ppp = ppp as f32;
+    let size = tex.size_vec2() / ppp;
+    let over = (size - r.size()) * ppp;
+    if !(over.min_elem() > -1e-3 && over.max_elem() < 1.0) {
+        return r;
+    }
+    Rect::from_min_size(pos2((r.min.x * ppp).round() / ppp, (r.min.y * ppp).round() / ppp), size)
 }
 
 /// The parts of `clip` outside `hole` (up to four disjoint rectangles; `clip` itself with no hole).
