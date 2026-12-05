@@ -741,11 +741,20 @@ fn the_detail_replaces_the_whole_frame_texture_instead_of_drawing_over_it() {
     let covering: Vec<_> = present.iter().filter(|m| m.rect.contains(centre) && m.clip.contains(centre)).map(|m| m.name.as_str()).collect();
     assert_eq!(covering.len(), 1, "only the detail covers the view's centre:: {covering:?}");
     // The detail and the frame's texture under it are drawn on one device-pixel grid, the detail
-    // pixel for pixel: no seam or jump where one gives way to the other (#3049).
+    // pixel for pixel: it starts a whole number of device pixels from where the frame is drawn,
+    // its own page offset, so nothing jumps or shows a seam where one gives way to the other
+    // (#3049). Snapped each on its own, the two would land on different grids.
     for m in &present {
         assert!(on_device_pixels(m.rect.min, 1.5), "{m:?}");
     }
     assert!(detail.pixel_for_pixel(1.5), "{detail:?}");
+    let (_, place, _) = ui.app.ui.present.as_ref().unwrap().shown.unwrap();
+    let bounds = detail_bounds(&ui).unwrap();
+    let px = place.scale * 1.5;
+    let offset = egui::vec2(((bounds.x0 - place.page_min.0) * px) as f32, ((bounds.y0 - place.page_min.1) * px) as f32);
+    assert!((offset - offset.round()).length() < 1e-2, "the detail starts on the frame's pixel grid: {offset:?}");
+    let frame_at = (place.origin.to_vec2() * 1.5).round();
+    assert!((detail.rect.min.to_vec2() * 1.5 - frame_at - offset).length() < 1e-2, "{detail:?} at {offset:?} from {frame_at:?}");
 }
 
 /// A texture of the presenter as drawn: its name, its size in pixels, the rect it covers and the
