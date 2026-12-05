@@ -901,6 +901,8 @@ impl Document {
             let mask = ids.first().copied().filter(|m| self.node(*m).is_some_and(|c| c.is_mask && c.visible));
             let r = ids.iter().filter(|i| shown(i)).filter_map(|i| self.render_bounds_at(*i, depth, walk)).reduce(|a, b| a.union(b));
             let r = match mask {
+                // A shown mask draws all of itself, and what it masks only within it.
+                Some(m) if self.node(m).is_some_and(|c| c.show_mask) => self.render_bounds_at(m, depth, walk),
                 Some(m) => r.zip(self.render_bounds_at(m, depth, walk)).map(|(a, b)| a.intersect(b)).filter(|x| x.width() > 0.0 && x.height() > 0.0),
                 None => r,
             };

@@ -57,3 +57,43 @@ fn masks_survive_export_and_import() {
         assert_eq!(mask.mask_type, kind);
     }
 }
+
+#[test]
+fn a_shown_mask_draws_under_what_it_masks() {
+    let (mut d, g) = masked(MaskType::Alpha);
+    let m = d.node(g).unwrap().children[0];
+    d.get_mut(m).unwrap().show_mask = true;
+    let svg = export_svg(&d, &[g], &SvgOptions::default()).unwrap();
+    // Its paint is used in the mask and by the layer drawn before the masked group.
+    assert_eq!(svg.matches("url(#paint").count(), 2, "{svg}");
+    let body = &svg[..svg.find("<defs>").unwrap()];
+    assert!(body.find("url(#paint").unwrap() < body.find("mask=\"url(#").unwrap(), "{svg}");
+}
+
+/// A page holding `levels` groups each masked by a shown group mask that holds the next group, a
+/// square at the bottom; and the outermost group.
+fn nested_shown_masks(levels: usize) -> (Document, NodeId, NodeId) {
+    let mut d = Document::new("nested shown masks");
+    let p = d.first_page().unwrap();
+    let top = d.create(p, NodeKind::Group, "G", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let mut g = top;
+    for _ in 0..levels {
+        let m = d.create(g, NodeKind::Group, "Mask", 0.0, 0.0, 10.0, 10.0).unwrap();
+        let n = d.get_mut(m).unwrap();
+        (n.is_mask, n.show_mask) = (true, true);
+        let r = d.create(g, NodeKind::Rectangle, "Content", 0.0, 0.0, 10.0, 10.0).unwrap();
+        d.get_mut(r).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+        g = d.create(m, NodeKind::Group, "G", 0.0, 0.0, 10.0, 10.0).unwrap();
+    }
+    let r = d.create(g, NodeKind::Rectangle, "Leaf", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.get_mut(r).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    (d, p, top)
+}
+
+#[test]
+fn nested_shown_masks_export_once_per_level() {
+    // 2^40 walks (and mask definitions) if each level's mask drew its shown masks again.
+    let (d, _, g) = nested_shown_masks(40);
+    let svg = export_svg(&d, &[g], &SvgOptions::default()).unwrap();
+    assert!(svg.matches("<mask").count() < 40 * 40, "{} masks", svg.matches("<mask").count());
+}

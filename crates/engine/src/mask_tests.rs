@@ -24,3 +24,18 @@ fn mask_type_prop_inspects_and_undoes() {
     let json = serde_json::to_string(s.doc().unwrap().node(m).unwrap()).unwrap();
     assert!(!json.contains("maskType"));
 }
+
+#[test]
+fn show_mask_prop_inspects_and_undoes() {
+    let mut s = Session::new();
+    let m = id_of(&s.execute("shape.ellipse", &json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"]).unwrap();
+    let r = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"]).unwrap();
+    s.execute("object.mask", &json!({"ids": [m, r]})).unwrap();
+    assert_eq!(s.execute("node.get", &json!({"id": m})).unwrap()["showMask"], json!(false));
+    s.execute("node.set", &json!({"id": m, "props": {"showMask": true}})).unwrap();
+    assert!(s.doc().unwrap().node(m).unwrap().show_mask);
+    assert_eq!(s.execute("node.get", &json!({"id": m})).unwrap()["showMask"], json!(true));
+    s.undo().unwrap();
+    assert!(!s.doc().unwrap().node(m).unwrap().show_mask);
+    assert!(s.execute("node.set", &json!({"id": m, "props": {"showMask": "yes"}})).is_err());
+}

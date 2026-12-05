@@ -301,3 +301,42 @@ fn an_oversized_link_is_dropped_before_it_is_copied_per_line() {
     let pdf = export_pdf(&d, &[f], &PdfOptions::default()).unwrap();
     assert_eq!(text(&pdf).matches("/Subtype/Link").count(), 0);
 }
+
+#[test]
+fn a_shown_mask_draws_as_a_layer_too() {
+    let curves = |show| {
+        let (mut d, f) = masked_doc(MaskType::Vector);
+        let m = d.nodes().find(|n| n.name == "Mask").map(|n| n.id).unwrap();
+        d.get_mut(m).unwrap().show_mask = show;
+        inflated(&export_pdf(&d, &[f], &PdfOptions::default()).unwrap()).matches(" c").count()
+    };
+    // The ellipse is drawn as well as clipped by.
+    assert!(curves(true) > curves(false));
+}
+
+/// A page holding `levels` groups each masked by a shown group mask that holds the next group, a
+/// square at the bottom; and the outermost group.
+fn nested_shown_masks(levels: usize) -> (Document, NodeId, NodeId) {
+    let mut d = Document::new("nested shown masks");
+    let p = d.first_page().unwrap();
+    let top = d.create(p, NodeKind::Group, "G", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let mut g = top;
+    for _ in 0..levels {
+        let m = d.create(g, NodeKind::Group, "Mask", 0.0, 0.0, 10.0, 10.0).unwrap();
+        let n = d.get_mut(m).unwrap();
+        (n.is_mask, n.show_mask) = (true, true);
+        let r = d.create(g, NodeKind::Rectangle, "Content", 0.0, 0.0, 10.0, 10.0).unwrap();
+        d.get_mut(r).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+        g = d.create(m, NodeKind::Group, "G", 0.0, 0.0, 10.0, 10.0).unwrap();
+    }
+    let r = d.create(g, NodeKind::Rectangle, "Leaf", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.get_mut(r).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    (d, p, top)
+}
+
+#[test]
+fn nested_shown_masks_export_once_per_level() {
+    // 2^40 walks if each level's soft mask drew its shown masks again.
+    let (d, _, g) = nested_shown_masks(40);
+    assert!(export_pdf(&d, &[g], &PdfOptions::default()).unwrap().starts_with(b"%PDF"));
+}

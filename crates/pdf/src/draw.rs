@@ -256,7 +256,7 @@ impl<'a> Exporter<'a> {
         }
         let doc = self.doc;
         let Some(n) = doc.node(id) else { return };
-        if !n.visible || !above(n.opacity, 0.0) || (n.is_mask && !as_mask) {
+        if !n.visible || !above(n.opacity, 0.0) || (n.is_mask && !n.show_mask && !as_mask) {
             return;
         }
         let xf = parent_xf * n.transform;
@@ -411,7 +411,11 @@ impl<'a> Exporter<'a> {
         let kids = &n.children;
         for run in doc.paint_runs(n) {
             let Some(&c) = kids.get(run.start) else { continue };
-            if doc.node(c).is_some_and(|cn| cn.is_mask && cn.visible) {
+            if let Some(cn) = doc.node(c).filter(|cn| cn.is_mask && cn.visible) {
+                // Not inside a mask's own drawing, where it only masks (nested, it would double).
+                if cn.show_mask && self.masking == 0 {
+                    self.node(s, c, xf, depth + 1, false);
+                }
                 // Everything above the mask (until the next mask) shows through its alpha.
                 self.masked(s, c, kids.get(run.start + 1..run.end).unwrap_or(&[]), xf, depth);
             } else {

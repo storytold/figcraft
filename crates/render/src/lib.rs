@@ -343,6 +343,7 @@ fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Opti
         under: None,
         time: 0.0,
         casting: false,
+        masking: false,
         dark_sections: opts.dark_sections,
         bounds: &bounds,
     };
@@ -380,6 +381,7 @@ fn nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap, tim
         under,
         time,
         casting: false,
+        masking: false,
         dark_sections: false,
         bounds: &bounds,
     };
@@ -825,6 +827,8 @@ mod rtl_list_tests;
 mod section_tone_tests;
 #[cfg(test)]
 mod shadow_silhouette_tests;
+#[cfg(test)]
+mod shown_mask_tests;
 #[cfg(test)]
 mod solo_tests;
 #[cfg(test)]
