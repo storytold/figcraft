@@ -287,6 +287,18 @@ fn arm(s: &mut Session, w: NodeId, ms: u32) -> Result<()> {
     Ok(())
 }
 
+/// The active document's pending widget timers (those [`timer_of`] still holds): each widget and
+/// the seconds until its timer is due. The prototype player starts its copy's timers from these.
+pub fn pending_timers(s: &Session) -> Vec<(NodeId, f64)> {
+    let now = Instant::now();
+    let Ok(ds) = s.ds() else { return Vec::new() };
+    ds.widget_timers
+        .iter()
+        .filter(|t| timer_of(s, t.widget).is_some_and(|held| held.stamp == t.stamp))
+        .map(|t| (t.widget, t.due.saturating_duration_since(now).as_secs_f64()))
+        .collect()
+}
+
 /// How long until the next widget timer of any open document is due, in seconds (`None`: none
 /// is pending). The app sleeps until then; nothing else wakes it for timers.
 pub fn next_timer(s: &Session) -> Option<f64> {

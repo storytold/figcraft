@@ -208,7 +208,7 @@ fn nested_hotspots_and_click_through() {
 
 fn player(doc: Document, start: NodeId) -> Presenter {
     let mut p = Presenter::new(start);
-    p.sync(&Arc::new(doc), 0.0);
+    p.sync(&Arc::new(doc), Vec::new(), 0.0);
     p
 }
 

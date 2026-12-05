@@ -117,7 +117,8 @@ file: the widget changes in the prototype only, the file and its undo history st
 and restarting the prototype starts the widget over. An interaction on the clicked layer wins over
 the widget. Hover styles and tooltips show there too; a click on an editable text opens a field
 over it (one line: Enter or a click elsewhere commits, Escape leaves the text as it was); and
-timers run on the player's clock, for the prototype's copy only. While a prototype is presented
+timers run on the player's clock, for the prototype's copy only: a timer pending in the file when the
+prototype opens (or restarts) runs there from where it was. While a prototype is presented
 full screen, the file's own timers wait.
 
 If a callback fails, it is rolled back and its message shown; a plugin that returned an error

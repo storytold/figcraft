@@ -61,7 +61,7 @@ fn counter_then_conditional_navigation() {
         ],
     );
     let mut p = Presenter::new(a);
-    p.sync(&Arc::new(doc), 0.0);
+    p.sync(&Arc::new(doc), Vec::new(), 0.0);
     assert!(p.fire(button, 0, None, 1.0));
     assert_eq!(p.current, a, "count is 1: no navigation yet");
     assert_eq!(count_of(&p), Some(VariableValue::Number(1.0)));
@@ -79,7 +79,7 @@ fn set_variable_mode_recolours_bound_layers() {
     on_click(&mut doc, button, vec![Action::SetVariableMode { collection: "Theme".into(), mode: "Dark".into() }]);
     let hex = |p: &Presenter| p.doc.as_ref().and_then(|d| d.node(a)?.fills.first()?.solid_color()).map(|c| c.to_hex());
     let mut p = Presenter::new(a);
-    p.sync(&Arc::new(doc), 0.0);
+    p.sync(&Arc::new(doc), Vec::new(), 0.0);
     assert_eq!(hex(&p).as_deref(), Some("FFFFFF"));
     assert!(p.fire(button, 0, None, 1.0));
     assert_eq!(hex(&p).as_deref(), Some("000000"));
@@ -87,7 +87,7 @@ fn set_variable_mode_recolours_bound_layers() {
     let mut d2 = p.doc.clone().unwrap();
     on_click(&mut d2, button, vec![Action::SetVariableMode { collection: "Theme".into(), mode: "Sepia".into() }]);
     let mut p2 = Presenter::new(a);
-    p2.sync(&Arc::new(d2), 0.0);
+    p2.sync(&Arc::new(d2), Vec::new(), 0.0);
     assert!(!p2.fire(button, 1, None, 1.0));
 }
 
@@ -100,7 +100,7 @@ fn deeply_nested_conditionals_stop() {
     }
     on_click(&mut doc, button, vec![act]);
     let mut p = Presenter::new(a);
-    p.sync(&Arc::new(doc), 0.0);
+    p.sync(&Arc::new(doc), Vec::new(), 0.0);
     assert!(!p.fire(button, 0, None, 1.0));
     assert_eq!(p.current, a);
 }

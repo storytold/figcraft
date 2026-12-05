@@ -61,3 +61,28 @@ fn a_presented_widget_takes_hover_typing_and_timers_on_its_own_copy() {
     u.frames(12, Vec::new);
     assert_eq!(player(&u), r#"{"n":1}"#, "restarting forgets the prototype's timers");
 }
+
+#[test]
+fn a_timer_pending_in_the_file_runs_in_the_presented_prototype() {
+    let mut s = session();
+    let a = NodeId(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 300, "name": "A"})).unwrap()["id"].as_u64().unwrap());
+    let w = NodeId(s.execute("widget.insert", &json!({"plugin": NOTE, "x": 40, "y": 40})).unwrap()["id"].as_u64().unwrap());
+    s.execute("node.reparent", &json!({"ids": [w], "parent": a})).unwrap();
+    // The widget asks for a timer before the prototype opens: it is pending in the file.
+    s.execute("widget.click", &json!({"id": w, "target": "soon"})).unwrap();
+    assert_eq!(figcraft_engine::widgets::pending_timers(&s).len(), 1);
+    let mut u = Player::new(s);
+    u.run("proto.present", json!({"start": a}));
+    u.frames(14, Vec::new);
+    let player = |u: &Player| state(u.app.ui.present.as_ref().unwrap().doc.as_ref().unwrap(), w);
+    assert_eq!(player(&u), r#"{"n":3}"#, "the file's timer fired in the prototype");
+    // The file's own timer waited and is still pending; restarting runs the copy's again.
+    let ds = u.app.session.ds().unwrap();
+    assert_eq!(state(&ds.doc, w), r#"{"n":5}"#);
+    assert_eq!(figcraft_engine::widgets::pending_timers(&u.app.session).len(), 1);
+    u.frame(key(Key::R));
+    u.frame(vec![]);
+    assert_eq!(player(&u), r#"{"n":5}"#, "restarting starts from the file");
+    u.frames(14, Vec::new);
+    assert_eq!(player(&u), r#"{"n":3}"#, "and its timer again");
+}

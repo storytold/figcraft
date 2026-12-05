@@ -317,6 +317,9 @@ pub struct Presenter {
     widget_events: Vec<(&'static str, Value)>,
     /// The widgets' pending timers on the player's clock: (widget, when it is due).
     widget_timers: Vec<(NodeId, f64)>,
+    /// The file's pending widget timers when the copy was made: (widget, seconds until due).
+    /// The copy's timers start from these each time it starts over.
+    file_timers: Vec<(NodeId, f64)>,
     /// The widget part shown in its hover style, and the tooltip of the part under the pointer.
     widget_hover: Option<NodeId>,
     widget_tip: Option<String>,
@@ -383,6 +386,7 @@ impl Presenter {
             pads_held: 0,
             widget_events: Vec::new(),
             widget_timers: Vec::new(),
+            file_timers: Vec::new(),
             widget_hover: None,
             widget_tip: None,
             widget_input: None,
@@ -455,8 +459,9 @@ impl Presenter {
 
     /// Follow the editor's document: copy it the first time and whenever it changed, keeping the
     /// screen, the overlays and the scroll offsets that still exist (a deleted screen goes back to
-    /// the start). Runtime state (variables set, variants changed) starts over from the edit.
-    pub fn sync(&mut self, doc: &Arc<Document>, now: f64) {
+    /// the start). Runtime state (variables set, variants changed) starts over from the edit, and
+    /// the copy's widget timers from `timers` (the file's, see [`Presenter::file_timers`]).
+    pub fn sync(&mut self, doc: &Arc<Document>, timers: Vec<(NodeId, f64)>, now: f64) {
         if self.source.as_ref().is_some_and(|s| Arc::ptr_eq(s, doc)) {
             return;
         }
@@ -465,7 +470,8 @@ impl Presenter {
         let copy = Document::clone(doc);
         self.original = Some(copy.clone());
         self.design = Some(copy);
-        self.forget_widgets();
+        self.file_timers = timers;
+        self.forget_widgets(now);
         self.relayout();
         if first {
             self.arrived = now;
@@ -691,15 +697,16 @@ impl Presenter {
         self.anim = None;
         self.temp = None;
         self.design = self.original.clone();
-        self.forget_widgets();
+        self.forget_widgets(now);
         self.relayout();
         self.arrive(now);
     }
 
-    /// The prototype's copy of the file starts over: its widgets' timers, hover and typing go.
-    fn forget_widgets(&mut self) {
+    /// The prototype's copy of the file starts over: hover and typing go, and its widgets' timers
+    /// are the file's again, due on the player's clock from `now`.
+    fn forget_widgets(&mut self, now: f64) {
         self.widget_events.clear();
-        self.widget_timers.clear();
+        self.widget_timers = self.file_timers.iter().map(|&(w, secs)| (w, now + secs)).collect();
         (self.widget_hover, self.widget_tip, self.widget_input) = (None, None, None);
     }
 
@@ -1666,7 +1673,8 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     let now = ctx.input(|i| i.time);
     let Some(mut pres) = app.ui.present.take() else { return };
     if let Ok(ds) = app.session.ds() {
-        pres.sync(ds.without_widget_hover(), now);
+        // The file's timers wait while it is presented: the player runs them on its copy.
+        pres.sync(ds.without_widget_hover(), figcraft_engine::widgets::pending_timers(&app.session), now);
     }
     poll_pads(app, &mut pres, &ctx);
     let in_widget_text = pres.widget_input.is_some();
@@ -1825,7 +1833,8 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
     }
     let now = ctx.input(|i| i.time);
     let (doc, selected) = (ds.without_widget_hover().clone(), selected_frame(ds));
-    pane.player.sync(&doc, now);
+    // The file runs its own timers beside the pane, which follows its changes.
+    pane.player.sync(&doc, Vec::new(), now);
     // Deselecting and coming back to the same frame keeps the preview where it got to.
     if selected.is_some() && selected != pane.selected {
         pane.selected = selected;
@@ -2948,7 +2957,7 @@ mod tests {
 
     fn player_on(d: Document, start: NodeId) -> Presenter {
         let mut p = Presenter::new(start);
-        p.sync(&Arc::new(d), 0.0);
+        p.sync(&Arc::new(d), Vec::new(), 0.0);
         p
     }
 
@@ -3029,26 +3038,26 @@ mod tests {
         p.scroll_to(0.0, 600.0);
         // The same document again changes nothing.
         let same = Arc::new(d.clone());
-        p.sync(&same, 2.0);
+        p.sync(&same, Vec::new(), 2.0);
         let rev = p.rev;
-        p.sync(&same, 2.0);
+        p.sync(&same, Vec::new(), 2.0);
         assert_eq!(p.rev, rev);
         // An edit is copied; the screen and its scroll stay (clamped to the new range).
         d.get_mut(b).unwrap().height = 1000.0;
         d.get_mut(b).unwrap().name = "B2".into();
-        p.sync(&Arc::new(d.clone()), 3.0);
+        p.sync(&Arc::new(d.clone()), Vec::new(), 3.0);
         assert_eq!(p.current, b);
         assert_eq!(p.inspect()["name"], "B2");
         assert_eq!(p.scroll[&b], (0.0, 148.0));
         assert_eq!(p.history.len(), 1);
         // The screen deleted: back to the start.
         d.remove(b).unwrap();
-        p.sync(&Arc::new(d.clone()), 4.0);
+        p.sync(&Arc::new(d.clone()), Vec::new(), 4.0);
         assert_eq!(p.current, a);
         assert!(p.history.is_empty() && p.scroll.is_empty());
         // Junk scroll offsets never panic and stay in range.
         p.scroll.insert(list, (f64::NAN, f64::INFINITY));
-        p.sync(&Arc::new(d), 5.0);
+        p.sync(&Arc::new(d), Vec::new(), 5.0);
         assert_eq!(p.scroll[&list], (0.0, 0.0));
     }
 
