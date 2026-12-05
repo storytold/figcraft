@@ -309,7 +309,7 @@ when nothing plays). `presentOptions` holds the options the next presentation
 starts with (`scale`, `deviceFrame`, `comments`, `hotspotHints`, `inspect`, `hideUi`).
 `viewOnly` is set when the window only presents one file (the browser build's `#present=`): the
 `file`, and the `note` that says why there is nothing to present (`null` while it presents).
-`textPreview` is true while a live text preview shows on the canvas (a hovered text style or named
+`textPreview` is true while a live text preview shows on the canvas (a hovered style, colour variable or named
 instance, a dragged axis slider; see `text.preview` in [mcp.md](mcp.md)).
 `focus` is keyboard navigation's state: the `region` with the keyboard (`toolbar`, `layers`,
 `canvas` or `properties`), whether `keyboard` mode is on (F6 or Tab moved the focus since the last

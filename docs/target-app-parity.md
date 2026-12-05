@@ -286,7 +286,8 @@ Hours in this narrative are the builders' estimates; the tables above supersede 
    the typography, create from the selected chars, hover to preview on the canvas, "Mixed" when the
    chars use several styles); text styles link chars, not just layers (what the chars set unlike
    their style stays linked as a local change, shown as "+N" beside the style's name with Reset to
-   style, and style edits move the rest, #2435). Live previews of a hovered named instance or font style and of a
+   style, and style edits move the rest, #2435). Live previews of a hovered named instance or font style, of a
+   hovered style or colour variable in a style picker (a shade on the selected text or layer, #3043) and of a
    dragged axis slider (one undo step on release, Escape cancels). Visual QA: list markers keep the
    paragraph's font, renames start with the name selected and centred, Max lines shows while
    truncating. Truncation fills the last line shown before the ellipsis ("Lorem consec…", not
