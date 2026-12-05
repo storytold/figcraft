@@ -180,8 +180,9 @@ pub(crate) fn apply_each(s: &mut Session, cmd: &str, p: &Value, op: BoolOp) -> R
         let look = doc.get(item)?.clone();
         let n = doc.get_mut(g)?;
         take_look(n, &look);
-        // The result is drawn from the group, never its operands: it takes the layer's opacity.
-        (n.opacity, n.blend) = (look.opacity, look.blend);
+        // The result is drawn from the group, never its operands: it takes the layer's opacity. In
+        // an outer boolean group it also combines the way the layer did.
+        (n.opacity, n.blend, n.bool_op) = (look.opacity, look.blend, look.bool_op);
         for c in [item, tool] {
             doc.get_mut(c)?.bool_op = None;
         }
