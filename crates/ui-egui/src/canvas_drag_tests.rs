@@ -340,10 +340,14 @@ fn a_layer_dragged_under_one_drawn_above_it_keeps_the_stacking_order() {
     assert_eq!(u.app.canvas.submitted_skip(), Some(&[f][..]), "clear of the layer above: the sprite");
     // Far enough right that the frame (300 wide, ending at 400) lies under the layer above.
     let under = u.app.to_screen(350.0 + 150.0, 250.0);
+    let above = egui::Rect::from_two_pos(u.app.to_screen(450.0, 100.0), u.app.to_screen(550.0, 300.0));
+    let clear_of_it = |u: &Ui| u.app.canvas.sprite_rect(&u.app).is_none_or(|r| !r.intersects(above));
     u.frame(vec![Event::PointerMoved(under)]);
     assert_eq!(u.app.canvas.submitted_skip(), Some(&[][..]), "under it: the canvas draws the page in order");
+    assert!(clear_of_it(&u), "until that render shows, the sprite waits where it was, not over the layer above");
     u.frame(vec![Event::PointerMoved(under + vec2(4.0, 0.0))]);
     assert_eq!(u.app.canvas.submitted_skip(), Some(&[][..]), "not started again in this gesture");
+    assert!(clear_of_it(&u));
     u.button(under, false);
 }
 

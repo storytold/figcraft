@@ -179,11 +179,13 @@ pub(super) fn sync(app: &mut FigApp, ctx: &egui::Context, ppp: f32, max_side: u3
     let zoom = ds.view.zoom;
     let view_ok = view_allows(ds);
     if let Some(s) = app.canvas.sprite.as_mut().filter(|s| !s.ending) {
-        if let Some((base, d)) = moved.as_ref().filter(|(b, _)| Arc::ptr_eq(b, &s.base))
+        let same = moved.as_ref().filter(|(b, _)| Arc::ptr_eq(b, &s.base));
+        let covered = same.is_some_and(|(_, d)| covers(s.bounds, s.clip, &s.above, *d));
+        if let Some((base, d)) = same
             && zoom.to_bits() == s.zoom.to_bits()
             && ppp.to_bits() == s.ppp.to_bits()
             && view_ok
-            && !covers(s.bounds, s.clip, &s.above, *d)
+            && !covered
         {
             s.delta = *d;
             s.follow();
@@ -191,13 +193,17 @@ pub(super) fn sync(app: &mut FigApp, ctx: &egui::Context, ppp: f32, max_side: u3
         }
         // The gesture ended or the plan stopped holding (then not again in this gesture): freeze
         // where the layers are now.
-        if let Some((b, _)) = moved.as_ref().filter(|(b, _)| Arc::ptr_eq(b, &s.base)) {
+        if let Some((b, _)) = same {
             app.canvas.sprite_declined = Some(Arc::downgrade(b));
         }
         match s.roots.first().filter(|r| ds.doc.contains(**r)) {
             Some(r) => {
-                let t = ds.doc.world_transform(*r).translation();
-                s.delta = (t.x - s.root_at.0, t.y - s.root_at.1);
+                // Moved under a layer drawn above them: they wait at their last place clear of it,
+                // since the sprite would draw over it until the in-order render shows (#3051).
+                if !covered {
+                    let t = ds.doc.world_transform(*r).translation();
+                    s.delta = (t.x - s.root_at.0, t.y - s.root_at.1);
+                }
                 s.ending = true;
                 s.release = None;
             }
