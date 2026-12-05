@@ -699,8 +699,8 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   per-layer edits are in place, as are the projected canvas gizmo, the projected solid selection
   outline and projected marquee selection. The dashed transform box, corner handles and size badge
   stay on the 2D box. The canvas gizmo and the panel's cube preview drag to rotate, one undo step
-  each; the gizmo follows the projected ring curve and composes world-axis rotations, so a rotated
-  layer's X/Y/Z can all change, and Z uses Figma's counter-clockwise sign. Direct siblings with 3D
+  each; the gizmo follows the projected ring curve and composes local-axis rotations, so a rotated
+  layer's X/Y/Z can all change while the dragged ring stays fixed. Direct siblings with 3D
   effects paint by
   projected centre Z, and picking follows that order; intersecting planes and nested 3D descendants
   remain approximate.

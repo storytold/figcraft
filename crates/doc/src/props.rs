@@ -848,7 +848,7 @@ impl Blur {
 /// effect on a node is used; multiple 3D effects on one node are not composed.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Transform3D {
-    /// X, Y, Z Euler angles in degrees, applied as Rz * Ry * Rx (X first).
+    /// X, Y, Z Euler angles in degrees, applied as Rx * Ry * Rz (Z first), positive Z clockwise.
     #[serde(default)]
     pub rotation: [f64; 3],
     /// Local Z translation in document units.

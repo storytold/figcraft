@@ -33,7 +33,7 @@ parameter object that names only `depth` resets the rotations and the origin to 
 
 | Control | Unit | Default | What it does |
 |---|---|---|---|
-| **Rotation X**, **Rotation Y**, **Rotation Z** | degrees | 0° each | Euler angles, applied X first, then Y, then Z (`Rz * Ry * Rx`). Not clamped: 360° and values beyond it are accepted. |
+| **Rotation X**, **Rotation Y**, **Rotation Z** | degrees | 0° each | Euler angles composed as `R = Rx * Ry * Rz` (Z applied first, then Y, then X). Not clamped: 360° and values beyond it are accepted. |
 | **Depth** | document units | 0 | Translation along the layer's local Z axis, applied before projection. |
 | **Origin X**, **Origin Y** | percent of the layer's own box | 50% each | The pivot the rotation turns about. 0%/0% is the top-left corner, 50%/50% the centre, 100%/100% the bottom-right corner. Values are clamped to 0–100%. |
 | **Show back face** | switch | on | With it on, a layer turned past edge-on still paints; with it off, the layer paints nothing while its back face is towards the viewer. |
@@ -42,7 +42,7 @@ With y-down screen coordinates and z towards the viewer, the sign convention is:
 
 - positive **X** turns the top edge away from the viewer;
 - positive **Y** turns the right edge away;
-- positive **Z** turns the layer counter-clockwise on screen, matching Figma's panel sign.
+- positive **Z** turns the layer clockwise on screen.
 
 **Depth** moves the plane along its own Z axis. Because the projection is orthographic, Depth changes
 the layer's on-screen position only when X or Y rotation is non-zero, and it never changes the
@@ -66,7 +66,7 @@ transform, which applies equally to fills, strokes, text, images and effects.
 
 ### The affine
 
-For a layer of width `w` and height `h`, rotation `R = Rz * Ry * Rx`, origin `(ox, oy)` in percent,
+For a layer of width `w` and height `h`, rotation `R = Rx * Ry * Rz`, origin `(ox, oy)` in percent,
 the pivot is:
 
 ```text
@@ -179,9 +179,10 @@ three rings in the layer's local X, Y and Z planes, projected through the layer'
 At `0/0/0` that is the blue Z circle with the pink X vertical line and green Y horizontal line; once
 the layer turns, the same rings become the tilted ellipses that show its orientation. There is no
 filled sphere, only the rings. Dragging a ring rotates the layer about that ring's axis by the
-projected ring curve: X ring → world X, Y ring → world Y, Z ring → world Z. At identity that changes
-only the matching field; once the layer is rotated the same drag composes a world-axis rotation, so
-all three panel values can change. Dragging across the curve rather than along it contributes little
+projected ring curve: X ring → local X, Y ring → local Y, Z ring → local Z. The dragged ring stays
+fixed while the other two turn with the layer, because the layer rotates about that ring's own axis.
+At identity that changes only the matching field; once the layer is rotated the same local rotation
+can change all three panel values. Dragging across the curve rather than along it contributes little
 or nothing. The half of each resting ring behind the layer plane is dimmed and desaturated; the
 front half keeps the full colour. The ring under the pointer, or the ring being dragged, draws
 thicker with a soft glow, and during the drag only that ring is shown. The drag is one undo step and
@@ -245,8 +246,8 @@ This page was written from the implementation and its tests in this branch, not 
 session in the running app. The automated tests are:
 
 - `crates/geom/src/transform3d_tests.rs`: the projection, pivot, edge-on and back-face determinants,
-  projected Z, Depth, non-finite inputs, and `rotate_euler_world` against the observed
-  `[60,60,0]` + world-X `-199.2° → [-154.86,-54.87,-29.67]` and the following `-16.35°` step.
+  projected Z, Depth, non-finite inputs, and `rotate_euler_local` against the observed
+  `[60,60,0]` + local-X `+160.8° → [-154.86,-54.87,-29.67]` and the following `-16.35°` step.
 - `crates/doc/src/transform3d_tests.rs`: the render transform staying separate from the 2D transform,
   2D rotation composing outside the effect, hidden back faces, render bounds, page render bounds, a
   parent carrying its children, projected hit testing and marquee selection, and depth-aware
@@ -270,8 +271,9 @@ session in the running app. The automated tests are:
   drag, origin-on-face placement, identity face, taller layout and the reverse angle scrub.
 - `crates/ui-egui/src/canvas/gizmo3d_tests.rs` and `crates/ui-egui/src/canvas/outline_tests.rs`:
   the three true projected rings and their identity/rotated orientations, hover/active glow and
-  thickness, ring drags that follow the projected curve and compose a world-axis rotation, the
-  observed `[60,60,0]` pink-drag result, perpendicular movement contributing nothing, one undo step,
+  thickness, ring drags that follow the projected curve and compose a local-axis rotation while the
+  dragged ring stays fixed, the observed `[60,60,0]` pink-drag result, perpendicular movement
+  contributing nothing, one undo step,
   depth-dimmed back halves, only the active ring during a drag, the gizmo staying visible through
   panel edits, the projected solid outline versus the 2D transform box, and shaped outlines such as
   ellipses.

@@ -11,8 +11,8 @@ use kurbo::Affine;
 /// Orthographic projection of a 3D rotation of a flat w×h layer about `origin` (percent), with
 /// the layer plane translated by `depth` along local Z.
 ///
-/// `rotation_deg` is X, Y and Z Euler angles in degrees, composed as `Rz(-z) * Ry(y) * Rx(x)` (X
-/// applied first), so positive Z turns the layer counter-clockwise on screen. The origin is
+/// `rotation_deg` is X, Y and Z Euler angles in degrees, composed as `Rx(x) * Ry(y) * Rz(z)` (Z
+/// applied first, X outermost), so positive Z turns the layer clockwise on screen. The origin is
 /// clamped to `0..=100`; non-finite inputs fall back to their defaults (zero degrees, zero depth,
 /// a centred origin, an empty box).
 pub fn transform_3d_affine(rotation_deg: [f64; 3], depth: f64, origin: [f64; 2], width: f64, height: f64) -> Affine {
@@ -50,51 +50,46 @@ pub fn transform_3d_z(rotation_deg: [f64; 3], depth: f64, origin: [f64; 2], widt
     m20 * (finite_or_zero(x) - px) + m21 * (finite_or_zero(y) - py) + m22 * finite_or_zero(depth)
 }
 
-/// The rows of `R = Rz(-z) * Ry(y) * Rx(x)`, row-major: the 3D rotation the effect applies to a
+/// The rows of `R = Rx(x) * Ry(y) * Rz(z)`, row-major: the 3D rotation the effect applies to a
 /// flat layer.
 ///
-/// `rotation_deg` is X, Y and Z Euler angles in degrees, with X applied first. Positive Z turns
-/// the layer counter-clockwise on screen. Non-finite angles count as zero, as in
+/// `rotation_deg` is X, Y and Z Euler angles in degrees, with Z applied first and X outermost.
+/// Positive Z turns the layer clockwise on screen. Non-finite angles count as zero, as in
 /// [`transform_3d_affine`].
 pub fn rotation_matrix(rotation_deg: [f64; 3]) -> [[f64; 3]; 3] {
     let [x, y, z] = rotation_deg.map(|deg| finite_or_zero(deg).to_radians());
     let (sx, cx) = x.sin_cos();
     let (sy, cy) = y.sin_cos();
     let (sz, cz) = z.sin_cos();
-    // `Rz(-z)` only flips the sign of the z sine terms, since cosine is even and sine is odd.
-    [[cz * cy, cz * sy * sx + sz * cx, cz * sy * cx - sz * sx], [-sz * cy, -sz * sy * sx + cz * cx, -sz * sy * cx - cz * sx], [-sy, cy * sx, cy * cx]]
+    [[cy * cz, -cy * sz, sy], [cx * sz + sx * sy * cz, cx * cz - sx * sy * sz, -sx * cy], [sx * sz - cx * sy * cz, sx * cz + cx * sy * sz, cx * cy]]
 }
 
-/// Apply an incremental rotation of `angle_deg` about a world axis to Euler X/Y/Z angles
-/// (degrees, `Rz(-z) * Ry(y) * Rx(x)`) and return the composed Euler angles.
+/// Rotate Euler X/Y/Z (`R = Rx * Ry * Rz`) by `angle_deg` about the layer's local axis and return
+/// the composed Euler angles.
 ///
-/// The world axis follows the projection's screen frame, so a positive angle about Z turns the
-/// layer counter-clockwise on screen and a positive angle about X or Y matches the panel's
-/// positive X or Y. The result is normalised to `(-180, 180]`. Non-finite angles count as zero, and
-/// a non-finite or zero-length axis applies no rotation.
-pub fn rotate_euler_world(rotation_deg: [f64; 3], axis: [f64; 3], angle_deg: f64) -> [f64; 3] {
+/// The axis is in the layer's own frame, so a rotation about local X leaves the projected X ring's
+/// normal unchanged. The result is normalised to `(-180, 180]`. Non-finite angles count as zero,
+/// and a non-finite or zero-length axis applies no rotation.
+pub fn rotate_euler_local(rotation_deg: [f64; 3], axis: [f64; 3], angle_deg: f64) -> [f64; 3] {
     let rotation = rotation_matrix(rotation_deg);
-    match world_axis_rotation(axis, angle_deg) {
-        Some(spin) => decompose_euler(matrix_mul(spin, rotation)),
+    match axis_rotation(axis, angle_deg) {
+        Some(spin) => decompose_euler(matrix_mul(rotation, spin)),
         None => decompose_euler(rotation),
     }
 }
 
-/// The rotation of `angle_deg` about a world axis, as a matrix in the panel's Euler convention.
+/// The rotation of `angle_deg` about `axis`, as a row-major matrix.
 ///
-/// The projection's y axis points down, so the Euler chart's Z generator is `-z`: mirroring the
-/// axis's Z component keeps the incremental rotation in the same counter-clockwise sense as
-/// [`rotation_matrix`]. Returns `None` for an angle or axis that cannot produce a rotation.
-fn world_axis_rotation(axis: [f64; 3], angle_deg: f64) -> Option<[[f64; 3]; 3]> {
+/// Returns `None` for an angle or axis that cannot produce a rotation.
+fn axis_rotation(axis: [f64; 3], angle_deg: f64) -> Option<[[f64; 3]; 3]> {
     if !angle_deg.is_finite() || !axis.iter().all(|v| v.is_finite()) {
         return None;
     }
-    let [kx, ky, kz] = [axis[0], axis[1], -axis[2]];
-    let length = (kx * kx + ky * ky + kz * kz).sqrt();
+    let length = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
     if !length.is_finite() || length == 0.0 {
         return None;
     }
-    let [kx, ky, kz] = [kx / length, ky / length, kz / length];
+    let [kx, ky, kz] = [axis[0] / length, axis[1] / length, axis[2] / length];
     let (s, c) = angle_deg.to_radians().sin_cos();
     let t = 1.0 - c;
     // Rodrigues' formula: `I cos θ + sin θ [k]× + (1 - cos θ) k kᵀ`.
@@ -105,20 +100,20 @@ fn world_axis_rotation(axis: [f64; 3], angle_deg: f64) -> Option<[[f64; 3]; 3]> 
     ])
 }
 
-/// Split `R = Rz(-z) * Ry(y) * Rx(x)` back into X, Y and Z degrees, normalised to `(-180, 180]`.
+/// Split `R = Rx(x) * Ry(y) * Rz(z)` back into X, Y and Z degrees, normalised to `(-180, 180]`.
 ///
 /// At Y = ±90 the X and Z axes coincide; the split then puts all in-plane turn into X and leaves Z
 /// at zero.
 fn decompose_euler(m: [[f64; 3]; 3]) -> [f64; 3] {
-    let sy = (-m[2][0]).clamp(-1.0, 1.0);
+    let sy = m[0][2].clamp(-1.0, 1.0);
     let y = sy.asin();
     let cy = (1.0 - sy * sy).max(0.0).sqrt();
     let (x, z) = if cy > 1e-9 {
-        (m[2][1].atan2(m[2][2]), (-m[1][0]).atan2(m[0][0]))
+        ((-m[1][2]).atan2(m[2][2]), (-m[0][1]).atan2(m[0][0]))
     } else if sy >= 0.0 {
-        (m[0][1].atan2(m[0][2]), 0.0)
+        (m[1][0].atan2(m[1][1]), 0.0)
     } else {
-        (-m[0][1].atan2(-m[0][2]), 0.0)
+        (-(m[1][0].atan2(m[1][1])), 0.0)
     };
     [x.to_degrees(), y.to_degrees(), z.to_degrees()].map(normalise_degrees)
 }

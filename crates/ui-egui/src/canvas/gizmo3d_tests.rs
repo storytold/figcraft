@@ -65,6 +65,26 @@ fn radius(g: &Geometry, axis: usize) -> f32 {
     g.rings[axis].iter().map(|p| (*p - g.centre).length()).fold(0.0, f32::max)
 }
 
+/// The largest distance from a point on `b` to the nearest point on `a`: how far the two point
+/// sets are apart, independent of the order they were sampled in.
+fn set_distance(a: &[Pos2], b: &[Pos2]) -> f32 {
+    b.iter().map(|p| a.iter().map(|q| (*p - *q).length()).fold(f32::INFINITY, f32::min)).fold(0.0, f32::max)
+}
+
+/// The shortest distance from `at` to the closed polyline through `points`.
+fn distance_to_polyline(points: &[Pos2], at: Pos2) -> f32 {
+    points
+        .iter()
+        .zip(points.iter().cycle().skip(1))
+        .map(|(a, b)| {
+            let ab = *b - *a;
+            let length2 = ab.length_sq();
+            let t = if length2 <= f32::EPSILON { 0.0 } else { ((at - *a).dot(ab) / length2).clamp(0.0, 1.0) };
+            (at - (*a + ab * t)).length()
+        })
+        .fold(f32::INFINITY, f32::min)
+}
+
 /// Press `from` points around ring `axis`, follow the ring by `by` points per frame for `steps`
 /// frames (the gizmo turns with the layer), then release.
 fn drag_along_ring(u: &mut Ui, n: NodeId, axis: usize, from: f64, by: f64, steps: usize) {
@@ -131,25 +151,28 @@ fn a_layer_with_a_3d_effect_draws_three_depth_shaded_rings() {
 fn a_resting_ring_dims_its_back_half() {
     let mut s = Session::new();
     let n = rectangle(&mut s);
-    transform(&mut s, n, [45.0, 0.0, 0.0], [50.0, 50.0]);
+    transform(&mut s, n, [60.0, 60.0, 0.0], [50.0, 50.0]);
     s.execute("select.set", &json!({"ids": [n]})).unwrap();
     let u = Ui::new(s);
     let doc = u.app.session.doc().unwrap().clone();
     let g = geometry(&u, n);
     let plain = gizmo_shapes(&u.app, &doc, n, None);
-    // The X ring is still edge on: its two depth runs are the shapes on the vertical line.
-    let line: Vec<egui::Color32> = plain
-        .iter()
-        .filter(|s| matches!(s, Shape::Path(path) if path.points.iter().all(|p| (p.x - g.centre.x).abs() < 0.01)))
-        .map(stroke_colour)
-        .collect();
-    assert_eq!(line.len(), 2, "the X ring's front and back halves are both drawn");
+    // The X ring is a clear ellipse here: its two depth runs are the shapes that follow it.
+    let x_runs: Vec<&Shape> =
+        plain.iter().filter(|s| matches!(s, Shape::Path(path) if path.points.iter().all(|p| distance_to_polyline(&g.rings[0], *p) < 0.01))).collect();
+    assert_eq!(x_runs.len(), 2, "the X ring's front and back halves are both drawn");
+    // The back run comes first, then the front at the ring's full colour.
+    let [back, front] = [stroke_colour(x_runs[0]), stroke_colour(x_runs[1])];
     let x_lit = gizmo_shapes(&u.app, &doc, n, Some(Axis::X));
-    let front = stroke_colour(&x_lit[x_lit.len() - 1]);
-    assert!(line.contains(&front), "the front half keeps the ring's colour");
-    let back = *line.iter().find(|c| **c != front).expect("a dimmed back half");
+    assert_eq!(front, stroke_colour(&x_lit[x_lit.len() - 1]), "the front half keeps the ring's colour");
     let chroma = |c: egui::Color32| c.r().max(c.g()).max(c.b()) - c.r().min(c.g()).min(c.b());
-    assert!(chroma(back) < chroma(front), "the back half is less saturated: {back:?} against {front:?}");
+    assert!(chroma(back) * 2 < chroma(front), "the back half is much less saturated: {back:?} against {front:?}");
+    // The two halves are separate arcs, not the same edge-on line.
+    let midpoint = |s: &Shape| match s {
+        Shape::Path(path) => path.points[path.points.len() / 2],
+        other => panic!("a ring is a closed line, got {other:?}"),
+    };
+    assert!((midpoint(x_runs[0]) - midpoint(x_runs[1])).length() > radius(&g, 0) * 0.5, "the rotated ring's halves sit on opposite arcs");
 
     // The Z ring lies in the layer's plane, so it never dims.
     let z_lit = gizmo_shapes(&u.app, &doc, n, Some(Axis::Z));
@@ -437,7 +460,7 @@ fn an_identity_green_drag_turns_only_rotation_y() {
     assert_eq!([r[0], r[2]], [0.0, 0.0], "only Rotation Y turns: {r:?}");
 }
 
-/// At identity the Z ring is a circle: following it counter-clockwise turns Rotation Z alone.
+/// At identity the Z ring is a circle: following it clockwise turns Rotation Z alone.
 #[test]
 fn an_identity_blue_drag_turns_only_rotation_z() {
     let mut s = Session::new();
@@ -445,15 +468,43 @@ fn an_identity_blue_drag_turns_only_rotation_z() {
     transform(&mut s, n, [0.0; 3], [50.0, 50.0]);
     s.execute("select.set", &json!({"ids": [n]})).unwrap();
     let mut u = Ui::new(s);
-    drag_along_ring(&mut u, n, 2, 12.0, -2.0, 12);
+    drag_along_ring(&mut u, n, 2, 12.0, 2.0, 12);
 
     let r = rotation(&u, n);
-    assert!((r[2] - 90.0).abs() < 1.0, "a counter-clockwise quarter turn adds 90° to Rotation Z: {r:?}");
+    assert!((r[2] - 90.0).abs() < 1.0, "a clockwise quarter turn adds 90° to Rotation Z: {r:?}");
     assert_eq!([r[0], r[1]], [0.0, 0.0], "only Rotation Z turns: {r:?}");
 }
 
-/// From X 60 / Y 60, following the projected pink ring turns the layer about world X, so all
-/// three panel values change. The captured drag swept -199.2° about world X.
+/// A drag about a ring's local axis leaves that ring's projected points where they are while the
+/// other two rings turn.
+#[test]
+fn a_local_axis_drag_keeps_its_own_ring_in_place() {
+    fn rings(axis: usize) -> (Geometry, Geometry) {
+        let mut s = Session::new();
+        let n = rectangle(&mut s);
+        transform(&mut s, n, [60.0, 60.0, 0.0], [50.0, 50.0]);
+        s.execute("select.set", &json!({"ids": [n]})).unwrap();
+        let mut u = Ui::new(s);
+        let before = geometry(&u, n);
+        // Eight ring points is 30°, so the sampled ring turns exactly onto itself.
+        drag_along_ring(&mut u, n, axis, 12.0, 0.8, 10);
+        (before, geometry(&u, n))
+    }
+
+    for axis in 0..3 {
+        let (before, after) = rings(axis);
+        let radius = radius(&before, axis);
+        let stayed = set_distance(&before.rings[axis], &after.rings[axis]);
+        assert!(stayed < 0.05, "ring {axis} stays put: moved {stayed} points");
+        for other in (0..3).filter(|i| *i != axis) {
+            let moved = set_distance(&before.rings[other], &after.rings[other]);
+            assert!(moved > radius * 0.05, "ring {other} moves when ring {axis} is dragged: {moved}");
+        }
+    }
+}
+
+/// From X 60 / Y 60, following the projected pink ring turns the layer about its local X axis, so
+/// all three panel values change. The captured drag swept -199.2° about local X.
 #[test]
 fn a_pink_drag_at_a_rotated_state_turns_all_three_axes() {
     let mut s = Session::new();

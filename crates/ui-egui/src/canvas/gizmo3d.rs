@@ -8,10 +8,11 @@
 //! edited, while a measurement is shown, while the selection is hidden, or during a selection
 //! drag (the drag's own preview covers it).
 //!
-//! Dragging a ring turns the layer about that ring's world axis by the angle the pointer sweeps
-//! along the projected ring: a ring with projected area follows its curve, while a ring seen
-//! nearly edge on follows the pointer's movement along its line. The press begins one interaction
-//! and the release commits it, so a whole drag is one undo step.
+//! Dragging a ring turns the layer about that ring's own local axis, so the ring stays where it is
+//! while the other two turn. The angle is the pointer's sweep along the projected ring: a ring
+//! with projected area follows its curve, while a ring seen nearly edge on follows the pointer's
+//! movement along its line. The press begins one interaction and the release commits it, so a
+//! whole drag is one undo step.
 //!
 //! At rest each ring's back half (the part behind the layer's plane) is dimmed, and a 3D-panel
 //! edit keeps the gizmo on screen. While a ring is dragged it is drawn alone, with its glow, until
@@ -20,7 +21,7 @@
 use egui::{Color32, Pos2, Shape, Stroke, Vec2};
 use figcraft_doc::{Document, EffectKind, Node, NodeId, Transform3D};
 use figcraft_engine::tools::ToolId;
-use figcraft_geom::{Point, rotate_euler_world, rotation_matrix};
+use figcraft_geom::{Point, rotate_euler_local, rotation_matrix};
 use serde_json::json;
 
 use super::handles::PINK;
@@ -67,8 +68,8 @@ impl Axis {
         }
     }
 
-    /// The world axis a drag of this ring turns the layer about.
-    fn world_axis(self) -> [f64; 3] {
+    /// The ring's own axis in the layer's local frame: a drag turns the layer about it.
+    fn local_axis(self) -> [f64; 3] {
         match self {
             Axis::X => [1.0, 0.0, 0.0],
             Axis::Y => [0.0, 1.0, 0.0],
@@ -76,13 +77,13 @@ impl Axis {
         }
     }
 
-    /// The sign from a step along the ring's parameter to a positive rotation about the world
-    /// axis. The X ring's parameter grows with positive X; Y and Z run the other way because of
-    /// the Euler order `Rz(-z) * Ry * Rx` and the counter-clockwise Z convention.
+    /// The sign from a step along the ring's parameter to a positive rotation about its local
+    /// axis. The X and Z rings' parameters grow with positive X and Z; Y runs the other way
+    /// because `Ry(angle)` sends parameter `θ` to `θ - angle`. Positive Z is clockwise on screen.
     fn parameter_sign(self) -> f64 {
         match self {
-            Axis::X => 1.0,
-            Axis::Y | Axis::Z => -1.0,
+            Axis::X | Axis::Z => 1.0,
+            Axis::Y => -1.0,
         }
     }
 }
@@ -155,7 +156,7 @@ impl Geometry {
     /// The screen direction of a positive rotation for an edge-on ring, and the ring's radius in
     /// screen points. The longest step between neighbouring points is the tangent where the
     /// projection moves fastest, so its direction is the parameter's; the sign matches positive
-    /// rotation about the ring's world axis.
+    /// rotation about the ring's local axis.
     fn line(&self, axis: Axis) -> (Vec2, f32) {
         let ring = self.ring(axis);
         let n = ring.len();
@@ -363,7 +364,7 @@ fn ring_runs(points: &[Pos2], depths: &[f64]) -> (Vec<Vec<Pos2>>, Vec<Vec<Pos2>>
 /// A resting ring's back half: its colour blended toward the theme's neutral secondary text tone,
 /// so it reads as less saturated rather than merely translucent.
 fn dim(colour: Color32, tokens: &Tokens) -> Color32 {
-    const DIM: f32 = 0.55;
+    const DIM: f32 = 0.68;
     let mix = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * DIM).round() as u8;
     Color32::from_rgb(
         mix(colour.r(), tokens.text_secondary.r()),
@@ -558,7 +559,7 @@ fn apply(app: &mut FigApp, drag: Drag, at: Pos2) -> Option<f64> {
         (angle, None)
     };
     let EffectKind::Transform3D(t) = &mut effect.kind else { return parameter };
-    t.rotation = rotate_euler_world(t.rotation, drag.axis.world_axis(), angle);
+    t.rotation = rotate_euler_local(t.rotation, drag.axis.local_axis(), angle);
     if let Err(e) = app.session.execute("effect.set", &json!({"ids": [id], "index": i, "effect": effect})) {
         app.failed("effect.set", &e);
     }
