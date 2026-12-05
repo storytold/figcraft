@@ -6,7 +6,7 @@ use figcraft_doc::NodeId;
 use serde_json::json;
 
 use crate::Session;
-use crate::derived::revalued_variables;
+use crate::derived::{binding_scope, revalued_variables};
 
 fn ex(s: &mut Session, cmd: &str, p: serde_json::Value) -> serde_json::Value {
     s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"))
@@ -57,4 +57,30 @@ fn layers_bound_to_an_edited_variable_or_its_alias_follow_it() {
     assert_ne!(fill(&s, brand), was);
     assert_eq!(fill(&s, link), fill(&s, brand));
     assert_eq!(fill(&s, other), kept);
+}
+
+#[test]
+fn a_variable_edit_resolves_the_layers_bound_to_it_and_its_alias_only() {
+    let (mut s, [brand, link, other]) = tokens();
+    let before = s.doc().unwrap().clone();
+    ex(&mut s, "variable.set", json!({"variable": "brand", "value": "#AA0000"}));
+    let scope = binding_scope(s.doc().unwrap(), &before, &Default::default()).unwrap();
+    assert!(scope.contains(&brand) && scope.contains(&link), "{scope:?}");
+    assert!(!scope.contains(&other), "{scope:?}");
+}
+
+#[test]
+fn a_bound_child_keeps_its_value_when_a_bound_parent_resizes_it() {
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "Size"}));
+    ex(&mut s, "variable.create", json!({"collection": "Size", "name": "a", "type": "number", "value": 100}));
+    ex(&mut s, "variable.create", json!({"collection": "Size", "name": "b", "type": "number", "value": 50}));
+    let f = NodeId(ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100}))["id"].as_u64().unwrap());
+    let c = NodeId(ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50, "parent": f.0}))["id"].as_u64().unwrap());
+    ex(&mut s, "node.set", json!({"id": c.0, "props": {"constraints": {"horizontal": "leftRight"}}}));
+    ex(&mut s, "variable.bind", json!({"ids": [f.0], "field": "width", "variable": "a"}));
+    ex(&mut s, "variable.bind", json!({"ids": [c.0], "field": "width", "variable": "b"}));
+    ex(&mut s, "variable.set", json!({"variable": "a", "value": 200}));
+    let doc = s.doc().unwrap();
+    assert!(doc.node(f).unwrap().width > doc.node(c).unwrap().width * 2.0, "the child stays at b");
 }

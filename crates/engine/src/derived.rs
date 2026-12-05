@@ -269,7 +269,7 @@ fn reshaped(a: &Node, b: &Node) -> bool {
 /// through a style); and the touched layers and everything below those that moved, are new, chose
 /// another variable mode or became an instance of another main (modes are inherited, an
 /// instance's from its main too), and the instances of a main that chose another mode.
-fn binding_scope(doc: &Document, before: &Document, touched: &BTreeSet<NodeId>) -> Option<BTreeSet<NodeId>> {
+pub(crate) fn binding_scope(doc: &Document, before: &Document, touched: &BTreeSet<NodeId>) -> Option<BTreeSet<NodeId>> {
     let revalued = if doc.variables == before.variables { BTreeSet::new() } else { revalued_variables(&doc.variables, &before.variables)? };
     let main = |n: &Node| match n.kind {
         figcraft_doc::NodeKind::Instance { component, .. } => Some(component),
@@ -298,7 +298,14 @@ fn binding_scope(doc: &Document, before: &Document, touched: &BTreeSet<NodeId>) 
     // frame, and a large file's bound layers took seconds (#3027).
     if !revalued.is_empty() {
         let styles: BTreeSet<&str> = doc.styles.iter().filter(|s| s.bound.values().any(|v| revalued.contains(v))).map(|s| s.id.as_str()).collect();
-        out.extend(doc.nodes().filter(|n| n.bound.values().any(|v| revalued.contains(v)) || style_vars::uses_any(n, &styles)).map(|n| n.id));
+        let hit: Vec<NodeId> =
+            doc.nodes().filter(|n| n.bound.values().any(|v| revalued.contains(v)) || style_vars::uses_any(n, &styles)).map(|n| n.id).collect();
+        // A bound size resizes the layers inside by their constraints: their own bindings
+        // resolve again after it.
+        for id in hit {
+            out.extend(doc.subtree(id).into_iter().filter(|i| doc.node(*i).is_some_and(|n| !n.bound.is_empty())));
+            out.insert(id);
+        }
     }
     Some(out)
 }
