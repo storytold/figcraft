@@ -33,7 +33,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.publish",
             "Publish library",
-            "{description?, include? [component/set ids, style ids, variable collection ids or names: exactly these], exclude? [same]}  publishes this file's components, component sets, styles and variable collections (by default all but names starting with . or _, or what the last publish offered; variables hidden from publishing stay out unless something published uses them) as a new library version; save the file so other files see it",
+            "{description?, include? [component/set ids, style ids, variable collection ids or names: exactly these; refused when it leaves out one the last version offered that `exclude` doesn't name], exclude? [same; also what stops being offered]}  publishes this file's components, component sets, styles and variable collections (by default all but names starting with . or _, or what the last publish offered; variables hidden from publishing stay out unless something published uses them) as a new library version; save the file so other files see it",
             true,
             publish_cmd
         ),
@@ -328,11 +328,60 @@ fn publish_args(cmd: &str, doc: &Document, p: &Value, prev: Option<&LibraryManif
     };
     let mut sel = if get(p, "include").is_some() { pick("include")? } else { default_selection(doc, prev) };
     let x = pick("exclude")?;
+    // An asset the last version offered stops being offered only when `exclude` names it: an
+    // `include` that lists one changed component would otherwise take every other component,
+    // style and collection out of the library.
+    if get(p, "include").is_some()
+        && let Some(prev) = prev
+    {
+        let left_out = withdrawn(doc, prev, &all, &sel, &x);
+        if !left_out.is_empty() {
+            return Err(bad(
+                cmd,
+                format!(
+                    "the last version offered {} that `include` leaves out: add them to `include` to keep offering them, or name them in `exclude` to stop",
+                    left_out.join(", ")
+                ),
+            ));
+        }
+    }
     sel.components.retain(|c| !x.components.contains(c));
     sel.styles.retain(|s| !x.styles.contains(s));
     sel.collections.retain(|c| !x.collections.contains(c));
     let description = string(p, "description").map(|d| d.trim().chars().take(MAX_DESCRIPTION).collect());
     Ok((sel, description))
+}
+
+/// The names of the assets `prev` offered that are still publishable (`all`) and not hidden, but
+/// neither `sel` nor `exclude` lists.
+fn withdrawn(doc: &Document, prev: &LibraryManifest, all: &Selection, sel: &Selection, exclude: &Selection) -> Vec<String> {
+    let shown = |name: Option<&str>| name.is_some_and(|n| !crate::library::hidden_name(n));
+    let components = prev.components.iter().filter(|a| {
+        a.published
+            && all.components.contains(&a.id)
+            && !sel.components.contains(&a.id)
+            && !exclude.components.contains(&a.id)
+            && shown(doc.node(a.id).map(|n| n.name.as_str()))
+    });
+    let styles = prev.styles.iter().filter(|st| {
+        st.published
+            && all.styles.contains(&st.id)
+            && !sel.styles.contains(&st.id)
+            && !exclude.styles.contains(&st.id)
+            && shown(doc.style(&st.id).map(|x| x.name.as_str()))
+    });
+    let collections = prev.collections.iter().filter(|c| {
+        c.published
+            && all.collections.contains(&c.id)
+            && !sel.collections.contains(&c.id)
+            && !exclude.collections.contains(&c.id)
+            && shown(doc.variables.collection_by_id(&c.id).map(|x| x.name.as_str()))
+    });
+    components
+        .map(|a| format!("\"{}\"", a.name))
+        .chain(styles.map(|st| format!("\"{}\"", st.name)))
+        .chain(collections.map(|c| format!("\"{}\"", c.name)))
+        .collect()
 }
 
 /// What a publish answers.

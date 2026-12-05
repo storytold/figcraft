@@ -1322,7 +1322,9 @@ build has no file system, so there the commands that read library files return a
 - **Publish** (in the library file): `library.publish {description?, include?, exclude?}` publishes
   the file's components, component sets, styles and variable collections as a new version (by
   default everything except names starting with `.` or `_`, or what the last publish offered;
-  `include`/`exclude` take component ids and style or collection ids or names). A collection comes
+  `include`/`exclude` take component ids and style or collection ids or names). An `include` that
+  leaves out an asset the last version offered is refused, naming it, unless `exclude` names it too:
+  `exclude` is how an asset stops being offered. A collection comes
   with its variables (values per mode, aliases, scopes), except those hidden from publishing
   (`variable.update {variable, hiddenFromPublishing: true}`). Components, styles and variables that
   published assets use (a component's bound variables, a variable's alias targets) come along,

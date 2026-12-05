@@ -110,7 +110,7 @@ fn publishing_collections_hides_and_versions_variables() {
     ex(&mut s, "variable.update", json!({"variable": "radius", "hiddenFromPublishing": true}));
     let r = ex(&mut s, "library.publish", json!({}));
     assert_eq!(r["variables"], 2);
-    let r = ex(&mut s, "library.publish", json!({"include": ["_Scratch"]}));
+    let r = ex(&mut s, "library.publish", json!({"include": ["_Scratch"], "exclude": ["Theme"]}));
     assert_eq!((r["collections"].as_u64(), r["variables"].as_u64()), (Some(1), Some(1)));
     ex(&mut s, "library.publish", json!({"include": ["Theme", "_Scratch"]}));
     let r = ex(&mut s, "library.publish", json!({"exclude": ["_Scratch"]}));
