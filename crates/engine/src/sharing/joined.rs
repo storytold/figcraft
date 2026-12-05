@@ -14,7 +14,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 use crate::cmd::CommandSpec;
-use crate::live::{NetReply, NetRequest, Role, SessionInfo};
+use crate::live::{Live, NetReply, NetRequest, Role, SessionInfo};
 use crate::params::{req_string, string};
 use crate::{EngineError, Result, Session, bad, spec};
 
@@ -184,11 +184,15 @@ fn open_joined(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "collab.openJoined";
     let i = s.joined_named(CMD, p)?;
     let Some(f) = s.prefs.joined_files.get(i).cloned() else { return Err(bad(CMD, "no such session")) };
-    // In it already: its tab comes to the front.
-    let open = s.live.iter().find(|l| l.status.active() && l.info.as_ref().is_some_and(|n| n.link == f.link)).and_then(|l| l.doc_uid);
-    if let Some(index) = open.and_then(|uid| s.docs.iter().position(|d| d.uid == uid)) {
-        s.active = index;
-        return Ok(json!({"alreadyOpen": true, "document": index}));
+    // In it already: its tab comes to the front. On the way in (no welcome, or its file not
+    // synced yet): that join goes on, and no second one starts.
+    let same = |l: &&Live| l.status.active() && (l.joining.as_deref() == Some(f.link.as_str()) || l.info.as_ref().is_some_and(|n| n.link == f.link));
+    if let Some((id, uid, status)) = s.live.iter().find(same).map(|l| (l.id, l.doc_uid, l.status.id())) {
+        if let Some(index) = uid.and_then(|uid| s.docs.iter().position(|d| d.uid == uid)) {
+            s.active = index;
+            return Ok(json!({"alreadyOpen": true, "document": index}));
+        }
+        return Ok(json!({"session": id, "status": status}));
     }
     let session = crate::live::start_join(s, CMD, &f.link, None, None, None)?;
     Ok(json!({"session": session, "status": "connecting"}))
@@ -214,7 +218,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "collab.openJoined",
             "Join session again",
-            "{file, address? (when sessions on several servers have that id)} → {session, status} or {alreadyOpen, document}: joins a session from `collab.joinedFiles` with the link it was joined with",
+            "{file, address? (when sessions on several servers have that id)} → {session, status} or {alreadyOpen, document}: joins a session from `collab.joinedFiles` with the link it was joined with; a join of it already on its way is returned instead of starting another",
             false,
             open_joined
         ),

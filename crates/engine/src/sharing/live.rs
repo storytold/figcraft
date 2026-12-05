@@ -160,6 +160,9 @@ pub struct Live {
     unconfirmed_since: Option<web_time::Instant>,
     /// A publish stopped before the server had the file: its failure is the upload's.
     publish_failed: bool,
+    /// The invite link a join was started with (it holds the token: never shown), so a join on
+    /// its way, before the welcome says what it is, isn't started twice.
+    pub(crate) joining: Option<String>,
 }
 
 /// What's kept of a session you joined once it can't go on by itself. The tab stays yours to work

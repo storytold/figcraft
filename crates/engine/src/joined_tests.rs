@@ -69,6 +69,23 @@ fn a_remembered_session_joins_with_its_link_or_comes_to_the_front() {
 }
 
 #[test]
+fn a_remembered_session_on_its_way_in_isnt_joined_twice() {
+    let (mut s, script) = session();
+    join(&mut s, &script, "Team file");
+    s.execute("collab.leave", &json!({})).unwrap();
+    let joins = script.lock().unwrap().joined.len();
+    let first = s.execute("collab.openJoined", &json!({"file": "f"})).unwrap();
+    // Clicked again before the welcome, and again after it but before the file synced.
+    let again = s.execute("collab.openJoined", &json!({"file": "f"})).unwrap();
+    assert_eq!(again["session"], first["session"]);
+    script.lock().unwrap().events.push(Event::Welcome { info: info(Role::Guest, 2), peers: vec![] });
+    s.live_poll();
+    let after_welcome = s.execute("collab.openJoined", &json!({"file": "f"})).unwrap();
+    assert_eq!(after_welcome["session"], first["session"]);
+    assert_eq!(script.lock().unwrap().joined.len(), joins + 1, "one connection for the one file");
+}
+
+#[test]
 fn a_confined_agent_joins_again_only_on_an_allowed_server() {
     let (mut s, script) = session();
     join(&mut s, &script, "Team file");
