@@ -768,6 +768,21 @@ fn margin_of(n: &Node, drops: bool) -> f64 {
     layer + others
 }
 
+/// Local bounds a preserved 3D layer's subtree can paint, when they differ from the flat
+/// composition: measure the subtree where it is drawn (page space) and map that back through the
+/// layer's own projected transform. `None` when the layer is not a preserved 3D container or its
+/// plane is edge-on.
+fn preserved_local_bounds(doc: &Document, n: &Node, world: Affine) -> Option<Rect> {
+    if !n.preserve_3d || !doc.has_3d_descendant(n.id) {
+        return None;
+    }
+    let det = world.determinant();
+    if !(det.is_finite() && det.abs() > 1e-12) {
+        return None;
+    }
+    doc.world_render_bounds(n.id).map(|r| figcraft_geom::transform_rect_bbox(world.inverse(), r))
+}
+
 /// Everything node `id` can paint, in page coordinates: its paint bounds, effects and glyphs of
 /// overflowing text included. What a change to the node can affect on screen. Its effects' margin
 /// (what they read from outside, see [`effect_margin`]) isn't added again: drawing the area
@@ -775,7 +790,7 @@ fn margin_of(n: &Node, drops: bool) -> f64 {
 pub fn paint_bounds(doc: &Document, id: NodeId) -> Option<Rect> {
     let n = doc.node(id)?;
     let world = doc.world_render_transform(id);
-    let local = local_paint_bounds(doc, n, world, 0, None);
+    let local = preserved_local_bounds(doc, n, world).unwrap_or_else(|| local_paint_bounds(doc, n, world, 0, None));
     Some(figcraft_geom::transform_rect_bbox(world, local))
 }
 
@@ -936,17 +951,8 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent: SceneXf, depth: usi
     // A preserved 3D subtree can paint outside the flat composition's bounds. Measure it where the
     // renderer draws it (in page space) and map that back into this layer's local plane, so an
     // opacity or effect layer is not sized to a smaller flat projection.
-    let preserved_bounds = if n.preserve_3d && ctx.doc.has_3d_descendant(id) {
-        let world = ctx.doc.world_render_transform(id);
-        let det = world.determinant();
-        (det.is_finite() && det.abs() > 1e-12)
-            .then(|| ctx.doc.world_render_bounds(id))
-            .flatten()
-            .map(|r| figcraft_geom::transform_rect_bbox(world.inverse(), r))
-    } else {
-        None
-    };
-    let local = preserved_bounds.unwrap_or_else(|| bounds_within(ctx.doc, n, page_xf, 0, ctx.lod.then_some(ctx.scale), Some(ctx.bounds)).0);
+    let local = preserved_local_bounds(ctx.doc, n, ctx.doc.world_render_transform(id))
+        .unwrap_or_else(|| bounds_within(ctx.doc, n, page_xf, 0, ctx.lod.then_some(ctx.scale), Some(ctx.bounds)).0);
     let dev = device_rect(xf, local);
     // Effects that read outside (blur) need a margin when culling. Absurd effects (a spread or
     // blur of millions of pixels) keep a sane layer: what lies further off reads as empty.
