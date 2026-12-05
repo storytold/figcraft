@@ -176,11 +176,19 @@ struct Lease {
 }
 
 impl Lease {
-    /// Register `stream`, accepted under `generation`.
-    fn new(inner: Arc<ControlInner>, generation: u64, stream: &TcpStream) -> std::io::Result<Self> {
+    /// Register `stream`, accepted under `generation`: `None` once that generation has ended. The
+    /// generation is checked while the registry is locked, so an [`ControlHandle::apply`] that
+    /// bumps it either sees this connection when it revokes the stale ones or is seen here first.
+    fn new(inner: Arc<ControlInner>, generation: u64, stream: &TcpStream) -> std::io::Result<Option<Self>> {
         let connection = Arc::new(Connection { generation, stream: stream.try_clone()?, pending: Mutex::new(None) });
-        inner.connections().push(connection.clone());
-        Ok(Self { inner, connection })
+        {
+            let mut connections = inner.connections();
+            if inner.generation.load(Ordering::SeqCst) != generation {
+                return Ok(None);
+            }
+            connections.push(connection.clone());
+        }
+        Ok(Some(Self { inner, connection }))
     }
 
     fn revoked(&self) -> bool {
@@ -277,11 +285,9 @@ impl ControlHandle {
         let spawned = std::thread::Builder::new().name("figcraft-control".into()).spawn(move || {
             let mut workers = Vec::new();
             for stream in accepted(listener.incoming(), || std::thread::sleep(ACCEPT_RETRY)) {
-                if inner.generation.load(Ordering::SeqCst) != next_gen {
-                    break;
-                }
                 let lease = match Lease::new(inner.clone(), next_gen, &stream) {
-                    Ok(lease) => lease,
+                    Ok(Some(lease)) => lease,
+                    Ok(None) => break,
                     Err(e) => {
                         log::error!("control connection: {e}");
                         continue;

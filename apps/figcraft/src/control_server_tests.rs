@@ -647,3 +647,21 @@ fn a_request_that_turns_the_server_off_still_gets_its_reply() {
     assert_eq!(rest(&mut reader), "", "then the connection closes");
     wait_until("the connection is gone", || control.status().1 == 0);
 }
+
+#[test]
+fn a_connection_accepted_as_the_server_stops_is_not_registered() {
+    // The accept thread can take a connection just before apply bumps the generation and scans
+    // the registry: registering it afterwards would let it escape revocation.
+    let inner = Arc::new(ControlInner::default());
+    let accepted_under = inner.generation.load(Ordering::SeqCst);
+    inner.generation.fetch_add(1, Ordering::SeqCst);
+    inner.revoke_stale();
+    let (stream, _client) = pair();
+    let lease = Lease::new(inner.clone(), accepted_under, &stream).unwrap();
+    assert!(lease.is_none(), "a connection from an ended generation is refused");
+    assert!(inner.connections().is_empty());
+    let current = inner.generation.load(Ordering::SeqCst);
+    let lease = Lease::new(inner.clone(), current, &stream).unwrap();
+    assert!(lease.is_some());
+    assert_eq!(inner.connections().len(), 1);
+}
