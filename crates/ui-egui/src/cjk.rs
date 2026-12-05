@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use egui::FontData;
 use figcraft_text::Face;
 
 pub const KANA: u8 = 1;
@@ -17,8 +18,10 @@ pub const HAN: u8 = 4;
 pub const BENGALI: u8 = 8;
 /// Thai script.
 pub const THAI: u8 = 16;
+/// Colour emoji (not a script, but found and loaded the same way: Apple Color Emoji is ~180 MB).
+pub const EMOJI: u8 = 32;
 /// Every script bit: nothing more to look for once all have a face.
-pub const ALL: u8 = KANA | HANGUL | HAN | BENGALI | THAI;
+pub const ALL: u8 = KANA | HANGUL | HAN | BENGALI | THAI | EMOJI;
 
 /// Bengali faces: cross-platform, Windows, macOS, then Linux names.
 const BENGALI_FONTS: &[&str] = &["Noto Sans Bengali", "Nirmala UI", "Bangla Sangam MN", "Kalpurush", "SolaimanLipi"];
@@ -75,7 +78,7 @@ const TRADITIONAL_CHINESE: &[&str] = &[
     "PMingLiU",
 ];
 
-/// The CJK, Bengali and Thai scripts in `s`.
+/// The CJK, Bengali and Thai scripts in `s`, and whether it has emoji.
 pub fn scripts(s: &str) -> u8 {
     s.chars().fold(0, |m, c| {
         m | match u32::from(c) {
@@ -84,6 +87,7 @@ pub fn scripts(s: &str) -> u8 {
             0x3000..=0x303F | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0xFF01..=0xFF65 | 0x20000..=0x3FFFF => HAN,
             0x0980..=0x09FF => BENGALI,
             0x0E00..=0x0E7F => THAI,
+            0x2600..=0x27BF | 0x2B00..=0x2BFF | 0x1F1E6..=0x1FAFF => EMOJI,
             _ => 0,
         }
     })
@@ -192,6 +196,21 @@ pub fn faces(need: u8, lang: &str, have: &dyn Fn(char) -> bool) -> Vec<Arc<Face>
         }
     }
     out
+}
+
+/// How much larger than the UI's text size its Chinese, Japanese and Korean glyphs draw: one
+/// pixel more at the 11 px body text. Ideographs pack many strokes into the same em as a Latin
+/// letter, so at 10-11 px their thin strokes read faint, most of all dark on light (#936). The
+/// Latin text keeps its size.
+const CJK_UI_SCALE: f32 = 12.0 / 11.0;
+
+/// `data`, a UI fallback face of `family`, drawn larger when it is a Chinese, Japanese or Korean
+/// face ([`CJK_UI_SCALE`]).
+pub fn ui_font(family: &str, mut data: FontData) -> FontData {
+    if [JAPANESE, KOREAN, CHINESE, TRADITIONAL_CHINESE].iter().any(|l| l.contains(&family)) {
+        data.tweak.scale *= CJK_UI_SCALE;
+    }
+    data
 }
 
 #[cfg(test)]

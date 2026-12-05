@@ -228,6 +228,12 @@ fn text_commands_apply_to_edited_range() {
     assert_eq!(data(&s, id).list, ListStyle::Numbered);
     // Every Text-menu command runs while editing.
     for item in crate::catalog::MENU.iter().filter(|i| i.id.starts_with("text.")) {
+        // Replace math with result refuses text that isn't math, and editing goes on.
+        if item.id == "text.calculate" {
+            assert!(s.execute(item.id, &json!({})).is_err());
+            assert!(crate::textedit::selected_range(&s).is_some());
+            continue;
+        }
         let p = if item.id == "text.link" { json!({"url": "u"}) } else { json!({}) };
         if crate::find_command(item.id).is_some() {
             s.execute(item.id, &p).unwrap_or_else(|e| panic!("{}: {e}", item.id));
@@ -615,7 +621,7 @@ fn rich_text_pastes_its_runs_and_drops_a_link_to_a_style_this_file_lacks() {
 #[test]
 fn copied_characters_bring_the_image_their_fill_uses_into_another_file() {
     let (mut source, id) = setup("ab");
-    let data = figcraft_doc::ImageData { bytes: std::sync::Arc::new(vec![1, 2, 3]), width: 2, height: 2 };
+    let data = figcraft_doc::ImageData::new(std::sync::Arc::new(vec![1, 2, 3]), 2, 2);
     {
         let doc = source.doc_mut().unwrap();
         doc.images.insert("pic".into(), data.clone());

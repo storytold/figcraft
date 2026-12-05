@@ -148,17 +148,74 @@ fn a_path_has_a_limit_of_runs() {
     assert!(drawn(&s, k).len() <= 66);
 }
 
-/// A path shaped by hand is for one style and for where the ends were.
+/// A path shaped by hand is for where the ends were: a moved end routes itself again.
 #[test]
-fn a_new_style_or_a_moved_end_goes_back_to_routing_itself() {
+fn a_moved_end_goes_back_to_routing_itself() {
     let (mut s, _, b, k) = joined("elbow");
     reshape(&mut s, k, 1.0, 250.0, 170.0).unwrap();
-    s.execute("board.setStyle", &json!({"ids": [k], "style": "curved"})).unwrap();
-    assert_eq!(connector(&s, k).path, None);
-    reshape(&mut s, k, 0.0, 300.0, 40.0).unwrap();
     assert!(connector(&s, k).path.is_some());
     s.execute("board.reattach", &json!({"id": k, "end": "to", "target": b, "side": "top"})).unwrap();
     assert_eq!(connector(&s, k).path, None);
+}
+
+fn set_style(s: &mut Session, k: NodeId, style: &str) {
+    s.execute("board.setStyle", &json!({"ids": [k], "style": style})).unwrap();
+}
+
+/// Whether the line through `pts` runs within a pixel of `p`.
+fn runs_by(pts: &[Point], p: Point) -> bool {
+    pts.windows(2).any(|w| {
+        let d = w[1] - w[0];
+        let t = ((p - w[0]).dot(d) / d.hypot2().max(1e-12)).clamp(0.0, 1.0);
+        (p - w[0].lerp(w[1], t)).hypot() < 1.0
+    })
+}
+
+/// A bend made by hand stays through a change of line style (#2642): the curve's middle sits where
+/// the elbow's halfway point was, the elbow made from a curve runs through the curve's middle, and
+/// an elbow turned to a curve and back is the elbow it was.
+#[test]
+fn a_new_style_keeps_the_bend() {
+    let (mut s, _, _, k) = joined("elbow");
+    reshape(&mut s, k, 1.0, 250.0, 170.0).unwrap();
+    let elbow = drawn(&s, k);
+    let halfway = pt(250.0, 100.0);
+    assert!(runs_by(&elbow, halfway), "{elbow:?}");
+    set_style(&mut s, k, "curved");
+    let m = the_curves_middle(&s, k);
+    assert!(near(m, halfway), "the curve bends through the elbow's middle: {m:?}");
+    set_style(&mut s, k, "elbow");
+    let back = drawn(&s, k);
+    assert_eq!(back.len(), elbow.len(), "{back:?}");
+    assert!(back.iter().zip(&elbow).all(|(a, b)| near(*a, *b)), "{back:?} is {elbow:?} again");
+
+    let (mut s, _, _, k) = joined("curved");
+    reshape(&mut s, k, 0.0, 300.0, 40.0).unwrap();
+    let m = the_curves_middle(&s, k);
+    set_style(&mut s, k, "elbow");
+    let pts = drawn(&s, k);
+    assert!(right_angled(&pts) && runs_by(&pts, m), "{pts:?} runs through {m:?}");
+}
+
+/// A straight line can't bend: it keeps the bend for a style that can, and an undo brings back the
+/// bent line.
+#[test]
+fn a_straight_line_keeps_the_bend_for_later() {
+    let (mut s, a, b, k) = joined("elbow");
+    reshape(&mut s, k, 1.0, 250.0, 170.0).unwrap();
+    let (bent, path) = (drawn(&s, k), connector(&s, k).path);
+    set_style(&mut s, k, "straight");
+    assert_eq!(drawn(&s, k), [A, B], "straight");
+    assert!(selected_connector_handles(s.doc().unwrap(), &[k], 1.0).is_empty(), "no path handles");
+    s.undo().unwrap();
+    assert_eq!(drawn(&s, k), bent, "undone");
+    s.redo().unwrap();
+    // It travels with the objects while it's straight too.
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    s.execute("transform.nudge", &json!({"dx": 40, "dy": 10})).unwrap();
+    set_style(&mut s, k, "elbow");
+    assert_eq!(connector(&s, k).path, path);
+    assert_eq!(drawn(&s, k), bent.iter().map(|p| pt(p.x + 40.0, p.y + 10.0)).collect::<Vec<_>>(), "bent again, where the objects went");
 }
 
 #[test]

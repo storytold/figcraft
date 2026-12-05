@@ -107,7 +107,7 @@ impl Session {
         };
         let (u, r) = client.history_len();
         let did = if back { r > redo } else { u > undo };
-        let doc = Arc::new(client.document().clone());
+        let doc = super::events::with_own_library(&self.docs, uid, client.document().clone());
         if did {
             live.synced = Some(doc.clone());
         }
@@ -117,6 +117,12 @@ impl Session {
             self.apply_remote(uid, doc);
         }
         did
+    }
+
+    /// Whether others' batches are left over because a pass ran out of time: the next
+    /// [`live_poll`](Self::live_poll) takes more of them (the UI asks for another frame).
+    pub fn live_backlog(&self) -> bool {
+        self.live.sliced
     }
 
     /// Apply the server's batches that waited in session `id` (none while a gesture or preview
@@ -138,19 +144,35 @@ impl Session {
         let mut still_waiting = Vec::new();
         let mut out = Vec::new();
         let mut changed_main = false;
+        let started = web_time::Instant::now();
+        let mut processed = 0usize;
         while let Some(m) = waiting.next() {
+            // A branch event for a busy tab waits, unchanged, for the gesture there to end. It is
+            // not progress: counted as processed, a long run of them could cut every pass short
+            // with nothing applied, and the headless drain (`while live_poll && live_backlog`)
+            // would spin until that gesture ends, which only a later call can do.
+            if let ServerMsg::Branch(ev) = &m
+                && crate::branches::tab_of(self, uid, ev.id()).and_then(|ti| self.docs.get(ti)).is_some_and(busy)
+            {
+                still_waiting.push(m);
+                continue;
+            }
+            // Keep the UI event loop responsive when a peer sends a burst of large batches:
+            // apply at least one batch per frame, then yield the rest to the next tick.
+            if processed > 0 && started.elapsed() >= std::time::Duration::from_millis(12) {
+                still_waiting.push(m);
+                still_waiting.extend(waiting);
+                self.live.sliced = true;
+                break;
+            }
+            processed += 1;
             match m {
                 ServerMsg::Branches(list) => {
                     self.live_branches_welcome(id, list);
                     continue;
                 }
                 ServerMsg::Branch(ev) => {
-                    let tab_busy = crate::branches::tab_of(self, uid, ev.id()).and_then(|ti| self.docs.get(ti)).is_some_and(busy);
-                    if tab_busy {
-                        still_waiting.push(ServerMsg::Branch(ev));
-                    } else {
-                        self.live_branch_event(id, *ev);
-                    }
+                    self.live_branch_event(id, *ev);
                     continue;
                 }
                 _ => {}
@@ -210,7 +232,7 @@ impl Session {
         if changed_main {
             let Some(live) = self.live.sessions.get_mut(&id) else { return };
             let Some(client) = live.client.as_mut() else { return };
-            let doc = Arc::new(client.document().clone());
+            let doc = super::events::with_own_library(&self.docs, uid, client.document().clone());
             // Edits the server refused were rolled back: say why (the UI's toast).
             let notices: Vec<String> = client.take_notices().iter().map(figcraft_collab::Notice::message).collect();
             live.synced = Some(doc.clone());
@@ -256,9 +278,10 @@ impl Session {
     /// it or quitting doesn't ask. Not for a session an app hosts (nothing keeps it once the host
     /// leaves), a file with an expiry time (a public server keeps no backups), a branch tab,
     /// versions or a local file the tab has (they stay on this computer), or edits that are
-    /// unconfirmed, deferred or held.
+    /// unconfirmed, deferred or held. Also notes when the server last confirmed everything.
     pub(super) fn live_kept(&mut self, id: SessionId) {
-        let Some(live) = self.live.get(id) else { return };
+        let Some(live) = self.live.sessions.get_mut(&id) else { return };
+        live.note_confirmed();
         let kept = live.status == Status::Live && live.hosting.as_ref().is_some_and(|h| h.expires.is_none());
         let confirmed = live.client.as_ref().is_some_and(|c| c.pending() == 0) && live.deferred.is_empty() && live.hold == 0;
         let (Some(uid), Some(synced)) = (live.doc_uid, live.synced.clone()) else { return };
@@ -412,6 +435,7 @@ impl Session {
                     "fileName": info.map(|i| i.file_name.as_str()),
                     "link": o.invite().0,
                     "peers": o.peers.len(),
+                    "upload": o.upload(),
                 })
             })
             .collect();
@@ -459,6 +483,8 @@ impl Session {
             "spotlight": l.spotlight,
             "spotlighting": l.spotlighting,
             "syncing": l.syncing(),
+            "upload": l.upload(),
+            "confirmedAt": l.confirmed_at,
             "document": self.live_index(l),
             "editing": mine,
             "peers": peers,

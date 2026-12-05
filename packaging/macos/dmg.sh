@@ -50,6 +50,15 @@ verify_dmg_app() (
       retry xcrun stapler validate "$app"
       retry spctl --assess --type execute -vvv "$app"
     fi
+    # The ArtCraft Launcher registers FigCraft for agents only through the CLI beside the app.
+    if [[ "${HAS_CLI:-0}" = 1 ]]; then
+      local cli="$app/Contents/MacOS/figcraft-cli"
+      if [[ -L "$cli" || ! -f "$cli" || ! -x "$cli" ]]; then
+        echo "error: FigCraft.app has no executable Contents/MacOS/figcraft-cli: $app" >&2
+        return 1
+      fi
+      "$cli" --version
+    fi
   }
 
   check_app "$check_work/mounted/FigCraft.app"

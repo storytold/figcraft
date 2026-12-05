@@ -14,6 +14,7 @@ use figcraft_doc::{PrintSettings, VdCompat};
 ///
 /// Files: .figcraft (native), .penpot (Penpot 2.x), .json (FigCraft or REST API file JSON), .fig
 /// (best effort; `info` lists what wasn't imported), .sketch (Sketch 48 or newer, best effort),
+/// .xd (Adobe XD, best effort),
 /// .svg, .png/.jpg/.webp/.gif/.bmp (open as an image layer), camera raw files such as .rw2, .cr2,
 /// .cr3, .nef, .arw, .raf, .orf and .dng (developed as shot into an image layer).
 #[derive(Parser)]
@@ -38,6 +39,7 @@ pub struct Cli {
 #[derive(Subcommand)]
 pub enum Command {
     Info(InfoArgs),
+    Diff(DiffArgs),
     Export(ExportArgs),
     Convert(ConvertArgs),
     Render(RenderArgs),
@@ -77,6 +79,26 @@ pub struct InfoArgs {
     #[arg(value_name = "FILE")]
     pub file: String,
     /// Print JSON
+    #[arg(long)]
+    pub json: bool,
+    #[command(flatten)]
+    pub roots: RootArgs,
+}
+
+/// Compare what two files hold, counted by kind (exit 1 when a count differs)
+///
+/// Counts layers by type, fills, strokes, effects, prototype interactions and flows, variable
+/// bindings, style links, styles by kind, variables, collections, modes, images and comments, and
+/// prints the counts that differ. Use it on a file and its round trip to see what a save kept.
+#[derive(Args)]
+pub struct DiffArgs {
+    /// The first document
+    #[arg(value_name = "A")]
+    pub a: String,
+    /// The second document
+    #[arg(value_name = "B")]
+    pub b: String,
+    /// Print JSON: both files' counts and the ones that differ
     #[arg(long)]
     pub json: bool,
     #[command(flatten)]
@@ -129,6 +151,11 @@ pub struct ExportArgs {
     /// content. For fig, penpot and xml, the formats that report what they can't hold
     #[arg(long)]
     pub strict: bool,
+    /// Write PNGs in the folders an app project reads, at the scales it wants: flat (one file per
+    /// layer, the default), flutter (name.png, 2.0x/ and 3.0x/), ios (name.imageset/ with its
+    /// Contents.json) or android (drawable-mdpi/ to drawable-xxxhdpi/). <OUT> is a folder
+    #[arg(long, value_name = "flat|flutter|ios|android", value_parser = layout, conflicts_with_all = ["format", "scale"])]
+    pub layout: Option<String>,
     #[command(flatten)]
     pub roots: RootArgs,
 }
@@ -234,17 +261,22 @@ pub struct CommandsArgs {
 /// roots.
 #[derive(Args)]
 pub struct McpArgs {
-    /// Attach to the app started with `figcraft --control PORT`; a bare port means 127.0.0.1:PORT.
-    /// Refuses the automation roots
+    /// Deprecated, goes in a future release: plain `mcp` finds the open window while the ArtCraft
+    /// Launcher lets agents use FigCraft. Attaches to the app started with `figcraft --control
+    /// PORT`; a bare port means 127.0.0.1:PORT. Refuses the automation roots
     #[arg(long, value_name = "PORT", value_parser = attach, conflicts_with_all = ["automation_read_root", "automation_write_root"])]
     pub attach: Option<String>,
     /// Never use the open app: a session without a window, confined to the automation roots
-    #[arg(long, conflicts_with = "attach")]
+    #[arg(long, conflicts_with_all = ["attach", "when_closed"])]
     pub headless: bool,
+    /// While agents may use FigCraft but it is closed: start it, serve a headless session, or fail
+    /// (default: the app's When FigCraft is closed setting)
+    #[arg(long, value_name = "launch|headless|error", value_parser = when_closed, conflicts_with = "attach")]
+    pub when_closed: Option<figcraft_engine::WhenAppClosed>,
     /// How long the attached app may take over each request, in seconds (1–600; default 60)
     #[arg(long, value_name = "SECONDS", requires = "attach", value_parser = clap::value_parser!(u64).range(1..=600))]
     pub timeout: Option<u64>,
-    /// Allow a confined headless MCP session to join collaboration links from this server (repeatable)
+    /// Allow a confined headless MCP session to join links on this server and publish to it (repeatable)
     #[arg(long = "automation-allow-server", value_name = "URL", conflicts_with = "attach")]
     pub automation_allow_servers: Vec<String>,
     #[command(flatten)]
@@ -321,10 +353,18 @@ enum ValueError {
     VdCompat,
     #[error("expected png, jpg, svg, webp, pdf, xml, fig or penpot")]
     Format,
+    #[error("expected flat, flutter, ios or android")]
+    Layout,
     #[error("expected whole numbers, like 1000,10_000")]
     WholeNumber,
     #[error("expected a port number or host:port")]
     Attach,
+    #[error("expected launch, headless or error")]
+    WhenClosed,
+}
+
+fn when_closed(s: &str) -> Result<figcraft_engine::WhenAppClosed, ValueError> {
+    figcraft_engine::WhenAppClosed::parse(s).ok_or(ValueError::WhenClosed)
 }
 
 fn scale(s: &str) -> Result<f64, ValueError> {
@@ -359,6 +399,12 @@ fn format(s: &str) -> Result<String, ValueError> {
         "png" | "jpg" | "jpeg" | "svg" | "webp" | "pdf" | "xml" | "fig" | "penpot" => Ok(f),
         _ => Err(ValueError::Format),
     }
+}
+
+/// `--layout`, any case; `file.exportLayers` reads the same names.
+fn layout(s: &str) -> Result<String, ValueError> {
+    let l = s.to_ascii_lowercase();
+    matches!(l.as_str(), "flat" | "flutter" | "ios" | "android").then_some(l).ok_or(ValueError::Layout)
 }
 
 fn whole_number(s: &str) -> Result<usize, ValueError> {
@@ -484,7 +530,9 @@ mod tests {
         // The defaults, and `--out` for `-o`.
         let Command::Export(a) = ok(&["export", "app.figcraft", "--out=exports/"]) else { panic!("export") };
         assert_eq!((a.out.as_str(), a.format.as_deref(), a.scale.scale, a.print().bleed), ("exports/", None, 1.0, 0.0));
-        assert_eq!(a.vd_compat, figcraft_doc::VdCompat::default());
+        assert_eq!((a.vd_compat, a.layout.as_deref()), (figcraft_doc::VdCompat::default(), None));
+        let Command::Export(a) = ok(&["export", "app.figcraft", "-o", "assets/", "--layout", "iOS"]) else { panic!("export") };
+        assert_eq!(a.layout.as_deref(), Some("ios"));
     }
 
     #[test]
@@ -578,6 +626,10 @@ mod tests {
             (&["export", "a", "-o", "b", "--bleed", "3in"], ValueValidation),
             (&["export", "a", "-o", "b", "--vd-compat", "sloppy"], ValueValidation),
             (&["export", "a", "-o", "b", "--format", "bmp"], ValueValidation),
+            (&["export", "a", "-o", "b", "--layout", "windows"], ValueValidation),
+            // A layout picks the format and the scales itself.
+            (&["export", "a", "-o", "b", "--layout", "ios", "--format", "svg"], ArgumentConflict),
+            (&["export", "a", "-o", "b", "--layout", "android", "--scale", "2"], ArgumentConflict),
             (&["export", "a", "-o", "b", "--page", "A", "--page", "B"], ArgumentConflict),
             (&["perf", "--shapes", "lots"], UnknownArgument),
             (&["perf", "--layers", "10,x"], ValueValidation),

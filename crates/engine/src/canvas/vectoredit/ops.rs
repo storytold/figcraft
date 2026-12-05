@@ -113,6 +113,14 @@ pub fn set_handle(net: &mut VectorNetwork, seg: usize, start: bool, rel: (f64, f
     net.set_handle(*oi, *ostart, (mirrored.x, mirrored.y));
 }
 
+/// Whether a drag of the handle at `seg`'s `a` end (`start`) or `b` end moves it alone, as
+/// [`set_handle`] does when its point's mirroring is `None` or it has no handle across the point.
+pub fn moves_alone(net: &VectorNetwork, seg: usize, start: bool) -> bool {
+    let Some(s) = net.segments.get(seg) else { return true };
+    let vi = if start { s.a } else { s.b };
+    net.mirroring(vi) == HandleMirroring::None || net.incident(vi).len() != 2
+}
+
 /// Move handles `hs` (segment, the handle at its `a` end) by `d` from where they are now, each as
 /// [`set_handle`] would.
 pub fn move_handles(net: &mut VectorNetwork, hs: &[(usize, bool)], d: Vec2, independent: bool) {

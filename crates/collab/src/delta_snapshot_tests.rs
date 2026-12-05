@@ -169,13 +169,34 @@ fn mirror_delta_preserves_paint_color_alpha_and_signed_zero() {
 }
 
 #[test]
+fn a_mirror_keeps_its_own_motion() {
+    use figcraft_doc::anim::motion::{AnimProperty, AnimValue};
+    let mut doc = Document::new("Motion");
+    let page = doc.first_page().unwrap();
+    let src = doc.create(page, NodeKind::Rectangle, "Src", 0.0, 0.0, 100.0, 50.0).unwrap();
+    let mut mirror = doc.node(src).unwrap().clone();
+    mirror.id = doc.alloc_id();
+    mirror.parent = None;
+    mirror.source = Some(src);
+    mirror.motion.ensure_track(AnimProperty::Opacity).set_key(500, AnimValue::Scalar(0.25), None);
+    let id = mirror.id;
+    doc.insert(mirror, page, None).unwrap();
+    doc.take_dirty();
+
+    let replica = Replica::new(doc);
+    let decoded = decode_delta_snapshot(&encode_delta_snapshot(&replica).unwrap(), 16 << 20, Limits::default().max_nodes).unwrap();
+    assert!(!decoded.document().node(id).unwrap().motion.is_empty(), "the instance's own motion survives");
+    assert_docs_json_eq(replica.document(), decoded.document(), "exact structural equality");
+}
+
+#[test]
 fn corrupt_hash_image_matches_legacy_join_parity() {
     let mut doc = Document::new("BadImage");
     let page = doc.first_page().unwrap();
     doc.create(page, NodeKind::Rectangle, "Box", 0.0, 0.0, 40.0, 40.0).unwrap();
     let bad_key = "0".repeat(64);
-    doc.images.insert(bad_key.clone(), ImageData { bytes: Arc::new(b"not-matching-sha256".to_vec()), width: 10, height: 10 });
-    doc.images.insert("svg_icon_1".into(), ImageData { bytes: Arc::new(b"valid-bytes".to_vec()), width: 16, height: 16 });
+    doc.images.insert(bad_key.clone(), ImageData::new(Arc::new(b"not-matching-sha256".to_vec()), 10, 10));
+    doc.images.insert("svg_icon_1".into(), ImageData::new(Arc::new(b"valid-bytes".to_vec()), 16, 16));
     doc.take_dirty();
 
     let mut srv = Server::new(doc, "tok", Limits::default());
@@ -306,7 +327,7 @@ fn full_metadata_and_design_review_roundtrip_matches_legacy_json() {
     doc.vote_history.push(VoteRecord { vote, ballots: doc.votes.clone(), names: BTreeMap::new(), ended: 1_700_000_000 });
     doc.libraries = Arc::new(Libraries::default());
     doc.image_presets.push(ImagePreset { name: "Warm".into(), filters: Default::default() });
-    doc.images.insert("logo_1".into(), ImageData { bytes: Arc::new(b"png-bytes".to_vec()), width: 32, height: 32 });
+    doc.images.insert("logo_1".into(), ImageData::new(Arc::new(b"png-bytes".to_vec()), 32, 32));
     doc.design_review = DesignReview { radii: vec![4.0; figcraft_doc::MAX_RADII + 10], ..DesignReview::default() };
     doc.take_dirty();
 

@@ -608,3 +608,21 @@ fn a_hidden_3d_transform_does_not_warn_on_svg_export() {
     let svg = ex(&mut s, "file.export", json!({"ids": [r], "format": "svg"}));
     assert!(svg.get("warnings").is_none(), "a hidden 3D transform is not left out of anything: {svg}");
 }
+
+#[test]
+fn a_raster_export_past_the_side_limit_names_the_limit_and_the_size() {
+    let mut s = Session::new();
+    let f = frame(&mut s, 0.0, 0.0, 200.0, 16_384.0, false);
+    set(&mut s, &[f], json!({"fills": ["#336699"]}));
+    for format in ["png", "jpg", "webp"] {
+        assert!(s.execute("file.export", &json!({"ids": [f], "format": format})).is_ok(), "{format} at the limit");
+    }
+    set(&mut s, &[f], json!({"height": 16_385.0}));
+    for format in ["png", "jpg", "webp"] {
+        let e = s.execute("file.export", &json!({"ids": [f], "format": format})).unwrap_err().to_string();
+        assert!(e.contains("16384") && e.contains("200 x 16385"), "{format}: {e}");
+    }
+    for format in ["pdf", "svg"] {
+        assert!(s.execute("file.export", &json!({"ids": [f], "format": format})).is_ok(), "{format} has no side limit");
+    }
+}

@@ -600,7 +600,9 @@ fn normalize(n: &mut Node, ix: &dyn Fn(NodeId) -> NodeId) {
     n.constrain_proportions = false;
     // A text's resize mode is its sizing (the editor keeps them together; generated documents
     // don't): auto width hugs both axes, auto height its height.
-    if let NodeKind::Text(t) = &n.kind {
+    if let NodeKind::Text(t) = &mut n.kind {
+        // The size an opened file keeps for auto-size text is the layer's size, compared as that.
+        t.saved_size = None;
         let cl = &mut n.child_layout;
         let hug = |s: &mut Sizing| *s = if *s == Sizing::Fixed { Sizing::Hug } else { *s };
         match t.auto_resize {

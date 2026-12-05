@@ -73,10 +73,14 @@ impl Session {
     }
 
     pub fn set_selection(&mut self, ids: Vec<NodeId>) {
-        if let Ok(ds) = self.ds_mut() {
-            ds.selection = ids;
-            ds.clean_selection();
-            ds.revision += 1;
+        let Ok(ds) = self.ds_mut() else { return };
+        let moved = ds.selection != ids;
+        ds.selection = ids;
+        ds.clean_selection();
+        ds.revision += 1;
+        // A table cell picked with a click lasts only while the selection stays put.
+        if moved {
+            self.tool.table_cell = None;
         }
     }
 

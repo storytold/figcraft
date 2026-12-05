@@ -33,12 +33,19 @@ pub struct Prefs {
     pub highlight_on_hover: bool,
     pub number_keys_opacity: bool,
     pub show_dimensions: bool,
+    /// Layers being moved are drawn where the pointer takes them on every frame. Off: only their
+    /// selection outline follows the pointer, and the canvas shows them where they were until the
+    /// drag ends, so a move in a heavy file asks for no render while it lasts (`pref.liveDrag`).
+    pub live_drag: bool,
     /// A mouse wheel zooms the canvas about the pointer, and Cmd/Ctrl+wheel scrolls it (off: the
     /// other way round). Trackpads are unchanged.
     pub scroll_wheel_zoom: bool,
     /// Wheel zoom goes the other way: Cmd/Ctrl+wheel (and a plain mouse wheel with Scroll wheel
     /// zoom on) zooms out where it would zoom in. A trackpad pinch is unchanged.
     pub invert_zoom: bool,
+    /// The scroll wheel over the number field that has the keyboard steps it as the arrow keys do
+    /// (Shift: the big step). Off: the wheel only scrolls the panels.
+    pub wheel_steps_fields: bool,
     /// "system" by default; an explicit "light" or "dark" choice stays saved.
     pub theme: String,
     /// The widths of the main window's left and right panels (the interface keeps them within its
@@ -52,9 +59,17 @@ pub struct Prefs {
     pub language: String,
     /// The name comments are signed with (and whose comments count as yours).
     pub user_name: String,
+    /// This profile signed as the default name ("You") before a real name replaced it, so messages,
+    /// reads and reactions under the default are its own (`cmd::comment::legacy_default`). Off for a
+    /// profile that never was the default, so a shared file's "You" messages aren't someone else's to
+    /// edit.
+    pub was_default_name: bool,
     /// Reduce motion: the interface's own animations are off (the system's setting turns them off
     /// too). Prototype transitions still play.
     pub reduce_motion: bool,
+    /// The navigation bar at the window's edge (Main menu, File, Assets, Variables) hides: the
+    /// canvas takes its width, and it shows over the layers panel while the pointer is at that edge.
+    pub nav_bar_auto_hide: bool,
     /// How large the whole interface is drawn, relative to the system's display scale: 1.0 is the
     /// system's own size, 1.25 a quarter larger (kept between [`UI_SCALE_MIN`] and
     /// [`UI_SCALE_MAX`]). The canvas zoom is separate.
@@ -93,6 +108,9 @@ pub struct Prefs {
     /// Which of [`open_files`](Self::open_files) was in front.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub front_file: Option<String>,
+    /// The windows and tabs open now, kept as they change: the next start opens them again
+    /// ([`restore`](crate::restore)), unless [`start_on_home`](Self::start_on_home).
+    pub session: crate::restore::SavedSession,
     /// Where each file was left when its tab closed or the app quit, the most recently left first,
     /// at most [`MAX_FILE_VIEWS`](crate::MAX_FILE_VIEWS): opening it again shows that page at that
     /// view ([`Session::remember_views`](crate::Session::remember_views)).
@@ -118,6 +136,8 @@ pub struct Prefs {
     pub home_sort: String,
     /// Which way: `"desc"` (newest first, Z to A) or `"asc"`.
     pub home_order: String,
+    /// The colour picker's contrast row judges at AAA instead of AA.
+    pub contrast_aaa: bool,
     /// The View menu's toggles turned on or off (rulers, pixel grid, snapping…), by command id:
     /// files opened or made later start with them. Missing: the toggle's default.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -128,6 +148,9 @@ pub struct Prefs {
     /// The board canvas's background grid (`board.grid`).
     #[serde(deserialize_with = "crate::board_grid::read")]
     pub board_grid: crate::board_grid::BoardGrid,
+    /// The saved pens for board ink (`tool.pens`), at most [`crate::board::MAX_PENS`].
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::board::read_pens")]
+    pub ink_pens: Vec<crate::board::InkPen>,
     /// Recently run actions (the Actions palette's Recents), newest first, at most
     /// [`MAX_RECENT_ACTIONS`]. Entries are `command:<id>`, `plugin:<plugin>/<command>` or
     /// `widget:<plugin>`.
@@ -139,6 +162,31 @@ pub struct Prefs {
     /// for updates by themselves. A file naming another one doesn't contact its server (#1097).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub team_libraries: Vec<String>,
+    /// The user's own keys, by command id (`pref.shortcut`): each list replaces the command's
+    /// default keys on every platform (`[]`: no shortcut). [`crate::keymap::set_custom`] puts them
+    /// in force.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "crate::keymap::read_custom")]
+    pub shortcuts: BTreeMap<String, Vec<String>>,
+    /// What agents the ArtCraft Launcher's switch lets into the open window may do (`pref.agents`,
+    /// the Agents page of Preferences): the port they connect on, the folders they open from and
+    /// save to, and what `figcraft-cli mcp` does while FigCraft is closed. `figcraft-cli` reads the
+    /// same key from the saved preferences.
+    #[serde(skip_serializing_if = "is_default_agents", deserialize_with = "read_agents")]
+    pub agents: AgentSettings,
+}
+
+/// The agent settings every Craft app saves (camelCase: `controlPort`, `readRoot`, `writeRoot`,
+/// `whenAppClosed`).
+pub use craft_control::agents::{AgentSettings, WhenAppClosed};
+
+fn is_default_agents(a: &AgentSettings) -> bool {
+    *a == AgentSettings::default()
+}
+
+/// Reads the saved agent settings; anything that doesn't read as them reads as the defaults, so a
+/// settings file edited by hand never costs the other preferences.
+fn read_agents<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<AgentSettings, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(d)?).unwrap_or_default())
 }
 
 /// Recently run actions kept for the Actions palette (newest first).
@@ -154,14 +202,18 @@ impl Default for Prefs {
             highlight_on_hover: true,
             number_keys_opacity: true,
             show_dimensions: true,
+            live_drag: true,
             scroll_wheel_zoom: false,
             invert_zoom: false,
+            wheel_steps_fields: false,
             theme: "system".into(),
             panel_widths: (240.0, 240.0),
             pages_height: None,
             language: "system".into(),
             user_name: cmd::comment::DEFAULT_AUTHOR.into(),
+            was_default_name: false,
             reduce_motion: false,
+            nav_bar_auto_hide: false,
             ui_scale: 1.0,
             auto_save: false,
             start_on_home: false,
@@ -173,6 +225,7 @@ impl Default for Prefs {
             recent_files: Vec::new(),
             open_files: Vec::new(),
             front_file: None,
+            session: Default::default(),
             file_views: Vec::new(),
             online_files: Vec::new(),
             getting_started_dismissed: false,
@@ -180,11 +233,15 @@ impl Default for Prefs {
             home_views: BTreeMap::new(),
             home_sort: "modified".into(),
             home_order: "desc".into(),
+            contrast_aaa: false,
             view: BTreeMap::new(),
             design_review_ignored: BTreeMap::new(),
             board_grid: Default::default(),
+            ink_pens: Vec::new(),
             recent_actions: Vec::new(),
             team_libraries: Vec::new(),
+            shortcuts: BTreeMap::new(),
+            agents: AgentSettings::default(),
         }
     }
 }

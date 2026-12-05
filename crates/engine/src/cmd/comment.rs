@@ -3,7 +3,9 @@
 //! Messages are addressed by `reply` (an index into the replies; omitted: the thread's first
 //! message). `author` is who is acting (default: the AI agent the command runs for, else the name
 //! from Preferences, `pref.userName`): only a message's author edits or deletes it, and only the
-//! thread's author deletes the thread.
+//! thread's author deletes the thread. A thread signed or @mentioning the old default `You` still
+//! shows as Mine after the local person's real name arrives; editing or deleting it takes the name
+//! it was signed with, since a file can't say which `You` wrote it.
 
 use std::fmt::Write as _;
 
@@ -99,12 +101,12 @@ impl Filter {
         Self::ALL.into_iter().find(|f| f.id().eq_ignore_ascii_case(s.trim()))
     }
 
-    pub fn keeps(self, c: &Comment, user: &str) -> bool {
+    pub fn keeps(self, c: &Comment, user: &str, legacy_user: Option<&str>) -> bool {
         match self {
             Filter::All => true,
             Filter::Open => !c.resolved,
             Filter::Resolved => c.resolved,
-            Filter::Mine => c.involves(user),
+            Filter::Mine => c.involves_as(user, legacy_user),
             Filter::Unread => c.is_unread(user),
         }
     }
@@ -161,15 +163,16 @@ impl Default for Query<'_> {
     }
 }
 
-/// The comments `q` asks for, as `user` sees them, in order.
-pub fn query<'a>(doc: &'a Document, q: &Query, user: &str) -> Vec<&'a Comment> {
+/// The comments `q` asks for, as `user` sees them, in order. `legacy_user` is an old placeholder
+/// name (the default author) that still counts as `user` after a real name replaces it.
+pub fn query<'a>(doc: &'a Document, q: &Query, user: &str, legacy_user: Option<&str>) -> Vec<&'a Comment> {
     let needle = q.text.trim().to_lowercase();
     let mut out: Vec<&Comment> = doc
         .comments
         .iter()
         .filter(|c| doc.pages.contains(&c.page))
         .filter(|c| q.page.is_none_or(|p| c.page == p))
-        .filter(|c| q.filter.keeps(c, user))
+        .filter(|c| q.filter.keeps(c, user, legacy_user))
         .filter(|c| q.frame.is_none_or(|f| frame_of(doc, c) == Some(f)))
         .filter(|c| needle.is_empty() || matches_text(doc, c, &needle))
         .collect();
@@ -290,6 +293,18 @@ fn author(s: &Session, p: &Value) -> String {
     string(p, "author").map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).unwrap_or_else(|| acting_name(s))
 }
 
+/// The old default author, when it may still name `who` in this session: `who` is the local person
+/// (not an AI agent acting for them) whose profile signed as `You` until a real name replaced it
+/// (`Prefs::was_default_name`). A profile that always had a name, other people and agents get none.
+///
+/// Views only: threads signed or @mentioning `You` stay in Mine (so their pins drag like the
+/// person's own, which grants nothing: `comment.move` checks no author), and `@You` reports `you`.
+/// A file can't say which `You` wrote a message, so the alias never lets anyone edit, delete, react
+/// or mark read under it; those act under the name they are given.
+pub fn legacy_default(s: &Session, who: &str) -> Option<&'static str> {
+    (s.prefs.was_default_name && s.agent.is_none() && who == user_name(s) && who != DEFAULT_AUTHOR).then_some(DEFAULT_AUTHOR)
+}
+
 /// A new message by `who`, marked as an agent's when the command runs for one.
 fn new_message(s: &Session, who: String, text: String) -> Message {
     Message { agent: s.agent.is_some(), ..Message::new(who, text, now_secs()) }
@@ -371,16 +386,21 @@ fn listed<'s>(cmd: &str, s: &'s Session, p: &Value, who: &str, people: &[&str]) 
     let (page, filter, sort, text) = list_params(cmd, s, p)?;
     let want = mentions_param(cmd, p)?;
     let q = Query { page, frame: id(p, "frame"), filter, sort, text: &text };
-    Ok(query(s.doc()?, &q, who).into_iter().filter(|c| want.as_deref().is_none_or(|w| thread_mentions(c, people, w))).collect())
+    Ok(query(s.doc()?, &q, who, legacy_default(s, who))
+        .into_iter()
+        .filter(|c| want.as_deref().is_none_or(|w| thread_mentions(c, people, w)))
+        .collect())
 }
 
-/// Add the names `text` @mentions to `named` as `{name, known, you}`, each once.
-fn push_mentions(named: &mut Vec<Value>, text: &str, people: &[&str], user: &str) {
+/// Add the names `text` @mentions to `named` as `{name, known, you}`, each once; `you` counts
+/// `legacy_user` ([`legacy_default`]) as `user` too.
+fn push_mentions(named: &mut Vec<Value>, text: &str, people: &[&str], user: &str, legacy_user: Option<&str>) {
     // `known` and `you` follow from the name, so the name alone tells a repeat.
     let mut seen: std::collections::BTreeSet<String> = named.iter().filter_map(|v| v.get("name")?.as_str().map(str::to_string)).collect();
     for (name, known) in mentioned(text, people) {
         if seen.insert(name.to_string()) {
-            named.push(json!({"name": name, "known": known, "you": known && name.eq_ignore_ascii_case(user)}));
+            let you = [Some(user), legacy_user].into_iter().flatten().any(|u| name.eq_ignore_ascii_case(u));
+            named.push(json!({"name": name, "known": known, "you": known && you}));
         }
     }
 }
@@ -411,9 +431,9 @@ fn people_and_mentioned(doc: &Document, you: &str) -> Vec<String> {
 
 /// A message as JSON, with the names it @mentions: `{name, known, you}` each, resolved against
 /// `people` (`mentionable`); `known: false` is a name nobody in the file has.
-fn message_json(m: &Message, people: &[&str], user: &str) -> Value {
+fn message_json(m: &Message, people: &[&str], user: &str, legacy_user: Option<&str>) -> Value {
     let mut named: Vec<Value> = Vec::new();
-    push_mentions(&mut named, &m.text, people, user);
+    push_mentions(&mut named, &m.text, people, user, legacy_user);
     json!({
         "author": m.author, "agent": m.agent, "text": m.text, "created": m.created, "edited": m.edited,
         "reactions": m.reactions.iter().map(|r| json!({"emoji": r.emoji, "users": r.users})).collect::<Vec<_>>(),
@@ -423,16 +443,16 @@ fn message_json(m: &Message, people: &[&str], user: &str) -> Value {
 
 /// JSON view of a comment as `user` sees it: its page position, frame, read state and link, the
 /// first message's fields, and the replies; mentions resolve against `people` (`mentionable`).
-pub fn comment_json(doc: &Document, c: &Comment, user: &str, people: &[&str]) -> Value {
+pub fn comment_json(doc: &Document, c: &Comment, user: &str, people: &[&str], legacy_user: Option<&str>) -> Value {
     let (x, y) = c.position(doc);
     let frame = frame_of(doc, c);
-    let mut v = message_json(&c.first, people, user);
+    let mut v = message_json(&c.first, people, user, legacy_user);
     let extra = json!({
         "id": c.id, "page": c.page, "pageName": doc.node(c.page).map(|n| n.name.as_str()),
         "x": x, "y": y, "anchor": c.anchor,
         "frame": frame, "frameName": frame.and_then(|f| doc.node(f)).map(|n| n.name.as_str()),
         "resolved": c.resolved, "unread": c.is_unread(user), "link": link(c.id),
-        "replies": c.replies.iter().map(|m| message_json(m, people, user)).collect::<Vec<_>>(),
+        "replies": c.replies.iter().map(|m| message_json(m, people, user, legacy_user)).collect::<Vec<_>>(),
     });
     if let (Some(m), Value::Object(e)) = (v.as_object_mut(), extra) {
         m.extend(e);
@@ -442,13 +462,13 @@ pub fn comment_json(doc: &Document, c: &Comment, user: &str, people: &[&str]) ->
 
 /// Bounded metadata for `comment.prompt`'s `comments` list. Full messages and replies stay in
 /// `comment.list`; a prompt over thousands of threads must not repeat all of them here.
-fn comment_brief_json(doc: &Document, c: &Comment, user: &str, people: &[&str]) -> Value {
+fn comment_brief_json(doc: &Document, c: &Comment, user: &str, people: &[&str], legacy_user: Option<&str>) -> Value {
     let (x, y) = c.position(doc);
     let frame = frame_of(doc, c);
     // The names the whole thread @mentions, as `comment.list` reports them per message.
     let mut named = Vec::new();
     for m in c.messages() {
-        push_mentions(&mut named, &m.text, people, user);
+        push_mentions(&mut named, &m.text, people, user, legacy_user);
         if named.len() >= PROMPT_MAX_MENTIONS {
             break;
         }
@@ -503,6 +523,7 @@ fn reveal(s: &mut Session, id: u64, how: &str) -> crate::Result<()> {
 
 /// Reveal a thread (`how`: fit, center or keep), mark it read for `who` and ask the UI to open it.
 fn open(s: &mut Session, id: u64, how: &str, who: &str) -> crate::Result<Value> {
+    let legacy = legacy_default(s, who);
     reveal(s, id, how)?;
     if s.doc()?.comment(id).is_some_and(|c| c.is_unread(who))
         && let Some(c) = s.doc_mut()?.comment_mut(id)
@@ -513,7 +534,7 @@ fn open(s: &mut Session, id: u64, how: &str, who: &str) -> crate::Result<Value> 
     let doc = s.doc()?;
     let c = doc.comment(id).ok_or_else(|| bad("comment.open", "no comment"))?;
     let people = doc.comment_people();
-    Ok(comment_json(doc, c, who, &mentionable(&people, who)))
+    Ok(comment_json(doc, c, who, &mentionable(&people, who), legacy))
 }
 
 /// A list's page (None: every page), filter, sort and search text from params.
@@ -904,8 +925,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 let who = author(s, p);
                 let people = doc.comment_people();
                 let people = mentionable(&people, &who);
+                let legacy = legacy_default(s, &who);
                 let list: Vec<Value> =
-                    listed("comment.list", s, p, &who, &people)?.into_iter().map(|c| comment_json(doc, c, &who, &people)).collect();
+                    listed("comment.list", s, p, &who, &people)?.into_iter().map(|c| comment_json(doc, c, &who, &people, legacy)).collect();
                 Ok(json!({"comments": list}))
             }
         ),
@@ -954,6 +976,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     Some(_) => return Err(bad("comment.prompt", "`ids` must be an array of comment ids")),
                 };
                 let who = acting_name(s);
+                let legacy = legacy_default(s, &who);
                 let selected: Vec<&Comment> = if let Some(ids) = ids {
                     let mut out = Vec::with_capacity(ids.len());
                     for id in ids {
@@ -962,13 +985,14 @@ pub fn specs() -> Vec<CommandSpec> {
                     out
                 } else {
                     let search = string(p, "query").unwrap_or_default();
-                    query(doc, &Query { page, frame: None, filter, sort, text: &search }, &who)
+                    query(doc, &Query { page, frame: None, filter, sort, text: &search }, &who, legacy)
                 };
                 let count = selected.len();
                 let (text, truncated) = prompt_text(doc, path.as_deref(), &selected);
                 let people = doc.comment_people();
                 let people = mentionable(&people, &who);
-                let comments: Vec<Value> = selected.iter().take(PROMPT_MAX_THREADS).map(|c| comment_brief_json(doc, c, &who, &people)).collect();
+                let comments: Vec<Value> =
+                    selected.iter().take(PROMPT_MAX_THREADS).map(|c| comment_brief_json(doc, c, &who, &people, legacy)).collect();
                 Ok(json!({"count": count, "truncated": truncated, "text": text, "comments": comments}))
             }
         ),

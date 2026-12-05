@@ -59,5 +59,7 @@ fn preferences_call_it_your_name_and_the_default_shows_empty() {
     h.app.session.execute("pref.userName", &serde_json::json!({"name": "Ada"})).unwrap();
     retype(&mut h, "Ada", "Lin");
     assert_eq!(h.app.session.prefs.user_name, "Lin");
-    assert_eq!(kept.lock().unwrap().as_slice(), ["Lin"]);
+    // Kept once, at once (the window's session is kept with the preferences too).
+    let kept = kept.lock().unwrap();
+    assert_eq!((kept.iter().filter(|n| *n == "Lin").count(), kept.last().map(String::as_str)), (1, Some("Lin")));
 }

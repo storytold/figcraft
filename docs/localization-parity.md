@@ -101,7 +101,9 @@ supported by both apps (CJK, Arabic and Devanagari shaping, IME); Figma has no v
   crash. The web build has no system fonts: built with craft-fonts and `FIGCRAFT_EMBED_CJK=1` it
   embeds Noto Sans CJK SC (+16 MB) and offers Japanese, Korean and Simplified Chinese; without a
   Noto Sans CJK TC face built in it leaves Traditional Chinese out too; otherwise the language picker and
-  System leave them out. No font file is in this repo.
+  System leave them out. No font file is in this repo. These faces draw one twelfth larger than
+  the text size (11 px labels: 12 px ideographs), so their strokes don't read faint at the UI's
+  small sizes (#936); Latin text keeps its size.
 - **Arabic and Persian on the web:** builds with craft-fonts embed Noto Sans Arabic Regular by
   default, so documents have an Arabic-script fallback and the picker offers the Arabic UI without
   extra build flags (#1902). Required web builds reject a catalog without that face. Web fonts are packed

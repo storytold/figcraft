@@ -9,12 +9,18 @@ pub mod manifest;
 mod sandbox;
 pub mod widget;
 
-pub use manifest::{API_VERSION, Access, MANIFEST_FILE, Manifest, Panel, Param, ParamKind, Permissions, PluginCommand};
+pub use manifest::{API_VERSION, Access, MANIFEST_FILE, Manifest, Network, Panel, Param, ParamKind, Permissions, Placement, PluginCommand};
 pub use sandbox::{ENTRY, Host, IMPORT_MODULE, Instance, Limits, PluginError, RunOutput, UiChange, check_module, run};
 pub use widget::{MenuItem, MenuKind, WidgetHover, WidgetKind, WidgetNode, WidgetRender};
 
 #[cfg(test)]
 mod bundle_tests;
+#[cfg(test)]
+mod libraries_tests;
+#[cfg(test)]
+mod network_tests;
+#[cfg(test)]
+mod placement_tests;
 #[cfg(test)]
 mod save_file_tests;
 #[cfg(test)]

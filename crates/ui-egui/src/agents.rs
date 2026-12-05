@@ -1,0 +1,138 @@
+//! Agents in the open window (#2963): while the ArtCraft Launcher's *Let AI agents use Craft apps*
+//! names FigCraft (with the suite's `AI-MCP` flag), agents reach this window through
+//! `figcraft-cli mcp`.
+//!
+//! The switch, the control server, its token, the challenge handshake and the connection file the
+//! CLI finds the window by are the framework's (`craft_automation::agents::AgentSwitch` and
+//! `AgentLink`). FigCraft supplies its agent settings (`Prefs::agents`, `pref.agents`, the Agents
+//! section of Preferences), runs the requests that arrive with its own control methods (the app's
+//! forwarder, [`Forward`]), and confines every one of them to the agent folders: the folders set in
+//! Preferences, or `Documents/ArtCraft/Agents/FigCraft` for an empty one.
+
+use std::any::Any;
+use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use craft_automation::agents::{AgentLink, AgentLinkStatus, AgentSettings, AgentSwitch, LinkProblem};
+use craft_automation::control::ControlRequest;
+use craft_ui::runtime::windows::WindowHost;
+use figcraft_engine::file_access::Roots;
+
+/// FigCraft's id in the ArtCraft Launcher's catalog and app list.
+pub const LAUNCHER_APP_ID: &str = "figcraft";
+/// The app's name in its default agent folder.
+const APP_NAME: &str = "FigCraft";
+
+/// The folders agent requests may use now, read by the forwarder for each request.
+pub type Folders = Arc<Mutex<Arc<Roots>>>;
+
+/// Hands the requests of a control server the link started to FigCraft's control methods, each
+/// confined to the folders [`Folders`] holds when it arrives. What it returns lives while that
+/// server runs: dropping it cancels the requests still waiting for the UI.
+pub type Forward = Box<dyn FnMut(Receiver<ControlRequest>, Folders) -> Option<Box<dyn Any>>>;
+
+/// Roots that let a request open and save nothing.
+fn no_folders() -> Arc<Roots> {
+    Arc::new(Roots::none())
+}
+
+/// The agents link of the open window.
+pub struct Agents {
+    /// The link; `None` while the launch options (`--control`) manage the control channel.
+    link: Option<AgentLink>,
+    /// The status shown while the launch options manage the control channel.
+    launch: AgentLinkStatus,
+    switch: AgentSwitch,
+    forward: Forward,
+    /// What [`Self::forward`] returned for the server that runs.
+    forwarding: Option<Box<dyn Any>>,
+    folders: Folders,
+    default_folder: Option<PathBuf>,
+}
+
+impl Agents {
+    /// The link for the window, keeping its token and connection file in `settings_dir` and naming
+    /// `app` (the version string) in the connection file, following `switch`; `forward` takes the
+    /// requests of each server it starts.
+    pub fn new(settings_dir: Option<PathBuf>, app: String, switch: AgentSwitch, forward: Forward) -> Self {
+        Self {
+            link: Some(AgentLink::new(settings_dir, app)),
+            launch: AgentLinkStatus::default(),
+            switch,
+            forward,
+            forwarding: None,
+            folders: Arc::new(Mutex::new(no_folders())),
+            default_folder: craft_control::agents::default_folder(APP_NAME),
+        }
+    }
+
+    /// The window was started with `--control port`: that channel stays as it is for the whole run
+    /// and the Agents section says the launch options manage it.
+    pub fn launched_with_control(mut self, port: u16) -> Self {
+        self.link = None;
+        self.launch.port = Some(port);
+        self.launch.launch_flags = true;
+        self
+    }
+
+    /// `default` replaces the default agent folder (tests).
+    pub fn with_default_folder(mut self, default: Option<PathBuf>) -> Self {
+        self.default_folder = default;
+        self
+    }
+
+    /// Where the link stands, for the Agents section and `ui.inspect`.
+    pub fn status(&self) -> &AgentLinkStatus {
+        self.link.as_ref().map_or(&self.launch, AgentLink::status)
+    }
+
+    /// The suite's `AI-MCP` flag: the launcher's switch decides, and the Agents section shows.
+    pub fn mcp_flag(&self) -> bool {
+        self.switch.mcp_flag()
+    }
+
+    /// Whether the launcher's switch lets agents use FigCraft now.
+    pub fn allowed(&self) -> bool {
+        // FigCraft had no agent consent of its own before the switch.
+        self.switch.allows(false)
+    }
+
+    /// Brings the link in line with the switch and `settings`: the control server starts, moves or
+    /// stops, and the agent folders are opened again when they changed. Cheap while nothing
+    /// changed (the link compares the settings), so it runs every frame.
+    pub fn sync(&mut self, settings: &AgentSettings, host: &WindowHost) {
+        let allowed = self.allowed();
+        let Some(link) = self.link.as_mut() else { return };
+        let update = link.sync(allowed.then_some(settings), host);
+        if update.stopped {
+            self.forwarding = None;
+        }
+        if update.changed || update.requests.is_some() {
+            // Before the requests are handed on, so the first one already has its folders.
+            let roots = if link.status().port.is_none() {
+                no_folders()
+            } else {
+                let folders = settings.folders_with(self.default_folder.as_deref());
+                let text = |p: &Option<PathBuf>| p.iter().map(|p| p.display().to_string()).collect::<Vec<_>>();
+                match Roots::new(&text(&folders.read), &text(&folders.write)) {
+                    Ok(roots) => Arc::new(roots),
+                    Err(e) => {
+                        link.note(LinkProblem::App(format!("Agents can't open or save files: {e}")));
+                        no_folders()
+                    }
+                }
+            };
+            *self.folders.lock().unwrap_or_else(PoisonError::into_inner) = roots;
+        }
+        if let Some(requests) = update.requests {
+            self.forwarding = None;
+            self.forwarding = (self.forward)(requests, self.folders.clone());
+        }
+    }
+
+    /// The folders agent requests may open from and save to now.
+    pub fn folders(&self) -> Arc<Roots> {
+        self.folders.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}

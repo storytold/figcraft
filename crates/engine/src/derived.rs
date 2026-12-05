@@ -1,13 +1,9 @@
 use super::{Arc, BTreeSet, Document, Node, NodeId, board, cmd, components, measure, style_vars};
 
-/// Nodes whose `Arc` differs from `before` (new or edited).
+/// Nodes added or modified since `before`, using `Document::changed_ids` so shared B-tree
+/// subtrees are skipped in O(changed) instead of scanning every node in the document.
 pub fn changed_nodes(doc: &Document, before: &Document) -> Vec<NodeId> {
-    doc.ids()
-        .filter(|id| match (doc.node_arc(*id), before.node_arc(*id)) {
-            (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
-            _ => true,
-        })
-        .collect()
+    doc.changed_ids(before, usize::MAX).unwrap_or_default().into_iter().filter(|id| doc.contains(*id)).collect()
 }
 
 #[cfg(test)]
@@ -58,7 +54,7 @@ pub fn normalize(doc: &mut Document, before: &Document) {
     if doc.styles != before.styles {
         let changed_styles: Vec<String> = doc.styles.iter().filter(|s| !before.styles.contains(s)).map(|s| s.id.clone()).collect();
         for sid in changed_styles {
-            cmd::styles::propagate_style(doc, &sid);
+            cmd::styles::propagate_style(doc, &sid, before.style(&sid));
         }
     }
     touched.extend(doc.take_dirty());
@@ -166,8 +162,9 @@ pub fn normalize(doc: &mut Document, before: &Document) {
         }
     }
     touched.extend(doc.take_dirty());
-    // 4b. Mind maps re-flow from their first nodes; then board connectors follow the layers they
-    // join and their labels sit at their middles.
+    // 4b. Table cells are as tall as their rows. Mind maps re-flow from their first nodes; then
+    // board connectors follow the layers they join and their labels sit at their middles.
+    crate::board_table::settle_cells(doc, &touched, &m);
     board::settle_mind_maps(doc, before, &touched);
     touched.extend(doc.take_dirty());
     board::settle_routes(doc, before, &touched);

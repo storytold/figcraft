@@ -8,8 +8,8 @@ use std::time::Duration;
 use figcraft_collab::code;
 use figcraft_collab::message::{Access, Admin, AdminReply, ClientMsg, LibraryReply, LibraryReq, PluginReply, PluginReq};
 use figcraft_engine::live::{
-    Bind, Event, HostInfo, HostOptions, LiveLink, NO_SESSION, NetReply, NetRequest, PageInfo, Presence, PublishOptions, Published, Resume, Role,
-    SessionId, SessionInfo, Shared, WayIn,
+    Bind, Event, HostInfo, HostOptions, HttpResponse, LiveLink, NO_SESSION, NetReply, NetRequest, PageInfo, Presence, PublishOptions, Published,
+    Resume, Role, SessionId, SessionInfo, Shared, WayIn, WebPage,
 };
 
 use crate::guest::{Guest, GuestConfig, Publish, upload_file};
@@ -150,14 +150,18 @@ pub(crate) fn reachable(addr: SocketAddr) -> SocketAddr {
     SocketAddr::new(ip, addr.port())
 }
 
+/// `server` is within one of the automation allowlist's servers (each without a query or key).
+fn allowed(server: &Endpoint, allowed_servers: &[String]) -> bool {
+    allowed_servers.iter().any(|allowed| Endpoint::parse(allowed).is_ok_and(|(endpoint, query)| query.is_empty() && server.is_within(&endpoint)))
+}
+
 impl LiveLink for NetLink {
     fn automation_join_allowed(&self, link: &str, allowed_servers: &[String]) -> bool {
-        let Ok((invite, _)) = Invite::parse_join(link) else {
-            return false;
-        };
-        allowed_servers
-            .iter()
-            .any(|allowed| Endpoint::parse(allowed).is_ok_and(|(endpoint, query)| query.is_empty() && invite.server.is_within(&endpoint)))
+        Invite::parse_join(link).is_ok_and(|(invite, _)| allowed(&invite.server, allowed_servers))
+    }
+
+    fn automation_server_allowed(&self, server: &str, allowed_servers: &[String]) -> bool {
+        Endpoint::parse(server).is_ok_and(|(endpoint, _)| allowed(&endpoint, allowed_servers))
     }
 
     /// Host the open file on `o.bind`: a join code's short secret when `o.short`, and a second,
@@ -266,6 +270,14 @@ impl LiveLink for NetLink {
         share(server, file, owner, revoke, create, &self.limits)
     }
 
+    fn web(&mut self, url: &str) -> Result<WebPage, String> {
+        crate::fetch::web(url)
+    }
+
+    fn http(&mut self, url: &str, method: &str) -> Result<HttpResponse, String> {
+        crate::fetch::http(url, method)
+    }
+
     fn background(&mut self, job: u64, req: NetRequest) -> bool {
         let (inbox, limits) = (self.libraries.clone(), self.limits);
         let (failed, failure) = (inbox.clone(), req.failure());
@@ -276,6 +288,8 @@ impl LiveLink for NetLink {
                 NetRequest::Upload(o) => NetReply::Upload(upload(o, &limits)),
                 NetRequest::Hosting { server, file, owner, req } => NetReply::Hosting(hosting(&server, &file, &owner, req, &limits)),
                 NetRequest::Share { server, file, owner, revoke, create } => NetReply::Share(share(&server, &file, &owner, &revoke, create, &limits)),
+                NetRequest::Web { url } => NetReply::Web(crate::fetch::web(&url)),
+                NetRequest::Http { url, method } => NetReply::Http(crate::fetch::http(&url, &method)),
             };
             inbox.push(Event::Net { job, reply: Box::new(reply) });
         });
@@ -368,8 +382,15 @@ fn upload(o: PublishOptions, limits: &NetLimits) -> Result<Published, String> {
 
 /// What the server at `server` says about its hosting, and its answer to `req` about `file` with
 /// its owner token (see [`LiveLink::hosting`]). A new link comes back whole, in place of its token.
+/// A request without an owner token whose address carries the server's key goes as the server's
+/// operator instead, on a connection that says nothing about the hosting.
 fn hosting(server: &str, file: &str, owner: &str, req: Option<Admin>, limits: &NetLimits) -> Result<(HostInfo, Option<AdminReply>), String> {
-    let (endpoint, _) = Endpoint::parse(server)?;
+    let (endpoint, query) = Endpoint::parse(server)?;
+    if let Some(key) = requests::operator_key(owner, req.as_ref(), query) {
+        requests::key_over_tls(&endpoint, Some(&key))?;
+        let replies = manage::request(&endpoint, &key, req.into_iter().collect(), limits, CONNECT)?;
+        return Ok((HostInfo::default(), requests::hosted(&endpoint, replies.into_iter().next())));
+    }
     let (info, replies) = manage::hosting(&endpoint, file, owner, req.into_iter().collect(), limits, CONNECT)?;
     Ok((info, requests::hosted(&endpoint, replies.into_iter().next())))
 }

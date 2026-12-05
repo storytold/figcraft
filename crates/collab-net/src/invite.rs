@@ -139,6 +139,21 @@ impl Endpoint {
             && (allowed.path == "/" || self.path.starts_with(&allowed.path))
     }
 
+    /// A server confined automation may reach (`--automation-allow-server`), as the allowlist
+    /// keeps it: its URL with the scheme's port. `url` is a ws:// or wss:// server address without
+    /// a query, so no key or secret ends up in the list. The error follows the flag's name.
+    pub fn allowlisted(url: &str) -> Result<String, &'static str> {
+        const QUERY: &str = "must not contain a query or key";
+        if url.contains('?') {
+            return Err(QUERY);
+        }
+        match Endpoint::parse(url) {
+            Ok((endpoint, query)) if query.is_empty() => Ok(endpoint.url()),
+            Ok(_) => Err(QUERY),
+            Err(_) => Err("must be a ws:// or wss:// server URL"),
+        }
+    }
+
     /// Read `ws(s)://host[:port][/path][?query]` (a missing port is the scheme's: 80 or 443): the
     /// endpoint and the query's decoded pairs. Errors say what's wrong without echoing `url`.
     pub fn parse(url: &str) -> Result<(Endpoint, Vec<(String, String)>), String> {
@@ -177,6 +192,9 @@ impl Endpoint {
         Ok((endpoint, query))
     }
 }
+
+/// Why a join code isn't a link to a file.
+const CODE_LINK: &str = "that names a join code, not a file: join with it first";
 
 impl Invite {
     /// An invite for a plain `ws://host/` endpoint.
@@ -222,9 +240,27 @@ impl Invite {
     pub fn parse(link: &str) -> Result<Invite, String> {
         match Self::parse_join(link)? {
             (invite, None) => Ok(invite),
-            (_, Some(Lookup::Code(_))) => Err("that names a join code, not a file: join with it first".into()),
+            (_, Some(Lookup::Code(_))) => Err(CODE_LINK.into()),
             (_, Some(Lookup::Team)) => Err("that names a file of a server's team list, not its link: join with it first".into()),
         }
+    }
+
+    /// Read a team library's link: a share link, or a file of a server's team list (then `true`:
+    /// the server gives its token each time it is asked, so a document keeps no token).
+    pub fn parse_library(link: &str) -> Result<(Invite, bool), String> {
+        match Self::parse_join(link)? {
+            (_, Some(Lookup::Code(_))) => Err(CODE_LINK.into()),
+            (invite, team) => Ok((invite, team.is_some())),
+        }
+    }
+
+    /// This invite to a file of a server's team list, with the token the server answered for it
+    /// (`file` must be the one asked about).
+    pub fn with_team_token(self, file: &str, token: String) -> Result<Invite, String> {
+        if file != self.file || !valid_id(&token, 16, 128) {
+            return Err("the server answered about its team list with something that isn't the file's link".into());
+        }
+        Ok(Invite { token, ..self })
     }
 
     /// Read what a join starts from: an invite link, a server with a join code to ask it about

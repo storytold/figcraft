@@ -3,10 +3,12 @@
 //! disconnects whoever joined with it at once); otherwise they change the directory themselves.
 
 use std::fmt::Write as _;
-use std::net::{IpAddr, SocketAddr};
+use std::io::{Read as _, Write as _};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use figcraft_collab::Replica;
 use figcraft_collab::message::{Access, Admin, AdminReply, FileRow, LinkInfo, NewLink, PluginEntry, PluginReply, PluginReq, ReportInfo};
 use figcraft_collab_net::hub::Backend;
 use figcraft_collab_net::{Endpoint, Invite, manage};
@@ -26,7 +28,9 @@ Usage:
   figcraft-server [serve] [--listen ADDR] [--data DIR] [--public-url URL] [--config FILE]
   figcraft-server key [--rotate]                 the address to publish to, with the server key
   figcraft-server check                          check the settings (after editing the --config file)
+  figcraft-server healthcheck                    exit 0 if the server on the listen address answers /healthz
   figcraft-server files [list] [--sort size|age|idle]  the files kept (biggest, oldest or longest unopened first)
+  figcraft-server files add PATH [--name TEXT]   publish a .figcraft file (prints its id and an edit and a view link)
   figcraft-server files remove FILE              remove a file and its links for good
   figcraft-server links list FILE                a file's share links
   figcraft-server links create FILE --access edit|comment|view [--label TEXT]
@@ -44,7 +48,8 @@ Options (also keys of the --config TOML file):
   --public-url URL    how links name the server behind a reverse proxy (wss://host/path/)
   --config FILE       settings: listen, data, public_url, max_files, max_file_mb, max_links,
                       max_connections, max_people, compact_after, compact_mb, max_log_mb,
-                      max_plugins, max_plugin_mb, max_plugins_mb, team_files, web_url;
+                      max_plugins, max_plugin_mb, max_plugins_mb, team_files, team_publish,
+                      web_url;
                       for a public server: open_publish,
                       operator_contact, terms_url, trusted_proxy, idle_days, max_total_mb,
                       max_files_per_ip, max_mb_per_ip, max_connections_per_ip,
@@ -76,6 +81,7 @@ pub enum Command {
     Serve,
     Key { rotate: bool },
     Files { sort: Sort },
+    AddFile { path: PathBuf, name: Option<String> },
     RemoveFile { file: String },
     Links { file: String },
     CreateLink { file: String, access: Access, label: String },
@@ -84,6 +90,7 @@ pub enum Command {
     RemovePlugin { id: String, version: Option<String> },
     Reports,
     Check,
+    Healthcheck,
     Block { ip: String },
     Unblock { ip: String },
     Blocked,
@@ -98,16 +105,24 @@ pub struct Cli {
     pub command: Command,
 }
 
-/// Read the arguments (after the program name).
+/// Read the arguments (after the program name) and the environment.
 pub fn parse(args: &[String]) -> Result<Cli, String> {
-    // The config file first: flags override it.
+    parse_env(args, |name| std::env::var(name).ok())
+}
+
+/// Read the arguments, with `var` reading an environment variable.
+pub fn parse_env(args: &[String], var: impl Fn(&str) -> Option<String>) -> Result<Cli, String> {
+    // The config file first, then the environment, then the flags: each overrides the one before.
     let mut config = match args.iter().position(|a| a == "--config") {
         Some(i) => Config::load(Path::new(args.get(i + 1).ok_or("--config needs a file")?))?,
         None => Config::default(),
     };
+    // Its error waits until after the flags, so `--help` and `--version` still answer.
+    let env = config.apply_env(var);
     let mut words = Vec::new();
     let mut access = None;
     let mut label = String::new();
+    let mut name = None;
     let mut rotate = false;
     let mut version = None;
     let mut sort = Sort::Id;
@@ -127,6 +142,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--public-url" => config.public_url = Some(value("--public-url")?),
             "--access" => access = Some(Access::parse(&value("--access")?).ok_or("--access must be edit, comment or view")?),
             "--label" => label = value("--label")?,
+            "--name" => name = Some(value("--name")?),
             "--rotate" => rotate = true,
             "--sort" => {
                 sort = match value("--sort")?.as_str() {
@@ -140,11 +156,13 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             s => words.push(s.to_string()),
         }
     }
+    env?;
     let w: Vec<&str> = words.iter().map(String::as_str).collect();
     let command = match w.as_slice() {
         [] | ["serve"] => Command::Serve,
         ["key"] => Command::Key { rotate },
         ["files"] | ["files", "list"] => Command::Files { sort },
+        ["files", "add", path] => Command::AddFile { path: PathBuf::from(path), name },
         ["files", "remove", file] => Command::RemoveFile { file: file.to_string() },
         ["links", "list", file] => Command::Links { file: file.to_string() },
         ["links", "create", file] => {
@@ -155,6 +173,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         ["plugins", "remove", id] => Command::RemovePlugin { id: id.to_string(), version },
         ["reports"] => Command::Reports,
         ["check"] => Command::Check,
+        ["healthcheck"] => Command::Healthcheck,
         ["block-ip", ip] => Command::Block { ip: ip.to_string() },
         ["unblock-ip", ip] => Command::Unblock { ip: ip.to_string() },
         ["blocked"] => Command::Blocked,
@@ -212,6 +231,7 @@ pub fn run(cli: &Cli) -> Result<String, String> {
         Command::Check => {
             Ok(format!("The settings are fine{}.\n", if cfg.open_publish { ": open to the public (anyone may publish without the key)" } else { "" }))
         }
+        Command::Healthcheck => healthcheck(cfg),
         Command::Reports => match admin(cfg, Admin::Reports)? {
             AdminReply::Reports(reports) => Ok(reports_table(&reports)),
             other => unexpected(other),
@@ -229,6 +249,7 @@ pub fn run(cli: &Cli) -> Result<String, String> {
             AdminReply::Blocked(list) => Ok(list.iter().map(|ip| format!("{ip}\n")).collect()),
             other => unexpected(other),
         },
+        Command::AddFile { path, name } => add_file(cfg, path, name.as_deref()),
         Command::RemoveFile { file } => match admin(cfg, Admin::Remove { file: file.clone() })? {
             AdminReply::Done => Ok(format!("Removed file {file} and its links.\n")),
             other => unexpected(other),
@@ -328,6 +349,19 @@ fn admin(cfg: &Config, req: Admin) -> Result<AdminReply, String> {
     }
 }
 
+/// Ask the server on `listen` for `/healthz`: a container's health check, as the image has no curl.
+fn healthcheck(cfg: &Config) -> Result<String, String> {
+    let addr = reachable(cfg.addr()?);
+    let fail = |e: std::io::Error| format!("no answer from {addr}: {e}");
+    let wait = Duration::from_secs(5);
+    let mut s = TcpStream::connect_timeout(&addr, wait).map_err(fail)?;
+    s.set_read_timeout(Some(wait)).map_err(fail)?;
+    s.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").map_err(fail)?;
+    let mut reply = Vec::new();
+    s.take(64).read_to_end(&mut reply).map_err(fail)?;
+    if reply.starts_with(b"HTTP/1.1 200") { Ok("ok\n".into()) } else { Err(format!("{addr} isn't a healthy figcraft-server")) }
+}
+
 /// The address to publish to, with the key.
 fn key(cfg: &Config, rotate: bool) -> Result<String, String> {
     let mut store = Store::try_open(&cfg.data, cfg.store())?;
@@ -353,6 +387,25 @@ fn key(cfg: &Config, rotate: bool) -> Result<String, String> {
         let _ = writeln!(out, "Open to the public: anyone can publish to {} without the key (each file gets an owner token).", public.url());
     }
     Ok(out)
+}
+
+/// Publish the file at `path` as the operator: on the data directory, or through the running
+/// server with the key. Named `name`, else the file's name without its extension.
+fn add_file(cfg: &Config, path: &Path, name: Option<&str>) -> Result<String, String> {
+    let (doc, _) = figcraft_format::load_file(path).map_err(|e| format!("can't open {}: {e}", path.display()))?;
+    let name = name.map_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().into_owned(), str::to_string);
+    let snapshot = Replica::new(doc).snapshot().map_err(|e| e.to_string())?;
+    match admin(cfg, Admin::Publish { name, snapshot })? {
+        AdminReply::Published { file, edit, view } => Ok(format!(
+            "Added file {} ({})
+{}{}",
+            file.id,
+            file.name,
+            new_link(cfg, &edit)?,
+            new_link(cfg, &view)?
+        )),
+        other => unexpected(other),
+    }
 }
 
 fn new_link(cfg: &Config, l: &NewLink) -> Result<String, String> {

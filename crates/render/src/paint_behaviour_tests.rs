@@ -421,7 +421,7 @@ fn image_doc(name: &str) -> (Document, NodeId) {
         c.copy_from_slice(if i % 20 < 10 { &[255, 0, 0, 255] } else { &[0, 0, 255, 255] });
     }
     let (mut d, p) = page();
-    d.images.insert(name.into(), ImageData { bytes: std::sync::Arc::new(encode_png(&img).unwrap()), width: 20, height: 10 });
+    d.images.insert(name.into(), ImageData::new(std::sync::Arc::new(encode_png(&img).unwrap()), 20, 10));
     (d, p)
 }
 
@@ -547,6 +547,25 @@ fn image_opacity_and_adjustments() {
         let (got, was) = (adjust(c, f), rgb(c));
         assert!(ok(got, was), "{why}: {was:?} -> {got:?}");
     }
+}
+
+/// Exposure against the reference tool's renders of grey and red ramps (its pixels, within a few
+/// levels): a curve that brightens the darks most and eases into white, never clipping it, and
+/// fades a brightened colour towards white.
+#[test]
+fn exposure_follows_the_reference_curve() {
+    let adjust = |c: [u8; 3], exposure: f32| {
+        let mut p = Pixmap::new(1, 1).unwrap();
+        p.fill(tiny_skia::Color::from_rgba8(c[0], c[1], c[2], 255));
+        images::apply_filters(&mut p, &ImageFilters { exposure, ..ImageFilters::NONE });
+        [p.data()[0], p.data()[1], p.data()[2]]
+    };
+    for (grey, exposure, want) in [(49, 0.5, 127), (123, 0.5, 219), (49, -0.5, 17), (123, -0.5, 46), (246, 0.5, 254)] {
+        let got = adjust([grey; 3], exposure)[0];
+        assert!(got.abs_diff(want) <= 5, "grey {grey} at {exposure}: {got}, the reference draws {want}");
+    }
+    let red = adjust([131, 0, 0], 0.5);
+    assert!(red[0] == 255 && red[1] > 40 && red[2] > 40, "red brightened: {red:?}, not fading towards white");
 }
 
 // ---- colour models ----

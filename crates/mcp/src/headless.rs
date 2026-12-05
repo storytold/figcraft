@@ -61,7 +61,8 @@ impl Headless {
     /// A command for `agent` (an AI agent's name, `engine.execute {agent}`) or for the user.
     fn execute_as(&mut self, agent: Option<&str>, cmd: &str, params: &Value) -> Result<Value, String> {
         // What happened in a live session since the last call (latest presence only).
-        self.session.live_poll();
+        // No frames to spread a burst over: take all of it before the command.
+        while self.session.live_poll() && self.session.live_backlog() {}
         let r = self.session.execute_as(agent, cmd, params).map_err(|e| e.to_string());
         self.session.live_sync();
         // No UI: dialogs and panels requested by commands are dropped.
@@ -319,6 +320,10 @@ impl Backend for Headless {
 
     fn describe(&self) -> String {
         "headless (in-process engine session; no window)".into()
+    }
+
+    fn agent_folders(&mut self) -> Result<Value, String> {
+        Ok(figcraft_engine::file_access::folders_answer(figcraft_engine::file_access::current().as_deref()))
     }
 
     fn render_png(&mut self, ids: &[u64], scale: f64) -> Result<Vec<u8>, String> {

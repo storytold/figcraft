@@ -112,6 +112,12 @@ fn the_rows_styles_button_opens_the_style_picker_with_search_and_library_names()
     assert_eq!(doc.node(b).unwrap().fills[0].solid_color().unwrap().to_hex(), "008080");
     assert!(doc.node(a).unwrap().bound.is_empty());
     assert!(u.app.ui.last_error.is_none());
+    // Opened again, the picker marks the library variable the row uses (by its copy here).
+    open_picker(&mut u, "Sea");
+    let out = u.frame_output(vec![]);
+    let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let sea = nodes.iter().map(|(_, n)| n).find(|n| n.role() == Role::RadioButton && n.label() == Some("Sea")).expect("the picker's Sea row");
+    assert_eq!(sea.toggled(), Some(egui::accesskit::Toggled::True), "the variable in use is marked");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

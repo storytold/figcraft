@@ -463,6 +463,10 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
     if key == Key::Escape && !egui::Popup::is_any_open(ctx) && app.ui.prop_edit.take().is_some() {
         return true;
     }
+    // And the auto layout's settings popover, unless one of its dropdowns takes this Escape.
+    if key == Key::Escape && !egui::Popup::is_any_open(ctx) && crate::layout_panel::close_settings(app) {
+        return true;
+    }
     // A fill, stroke or effect row highlighted in the Design panel: Escape lets it go, before the
     // binding deselects the layers.
     if key == Key::Escape && m.is_none() && !egui::Popup::is_any_open(ctx) && crate::property_rows::escape(app) {

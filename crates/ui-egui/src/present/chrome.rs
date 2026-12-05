@@ -23,6 +23,8 @@ pub(super) enum BarAction {
     Inspect,
     /// Hide UI: hide or show the bars (the Options menu, Cmd/Ctrl+\).
     HideUi,
+    /// Move the preview pane into a window of its own, or back over the canvas.
+    PopOut,
 }
 
 pub struct PresentTab {
@@ -36,11 +38,16 @@ pub struct PresentTab {
     pub page_name: String,
 }
 
-/// The full-window presenter (while `app.ui.present` is set). Escape or Close ends it.
+/// The full-window presenter (while `app.ui.present` is set). Escape or Close ends it, unless the
+/// window only presents ([`crate::view_only`]).
 pub fn show(app: &mut FigApp, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     let now = ctx.input(|i| i.time);
+    let view_only = app.ui.view_only.is_some();
     let Some(mut pres) = app.ui.present.take() else { return };
+    // Escape with a menu open (Options, the flows, the devices) closes the menu, not the
+    // presentation.
+    let menu_open = egui::Popup::is_any_open(&ctx);
     // A tab can play a file that is closed or not in front. Then it must not read or change
     // the file in front.
     let live = crate::tabs::present_owner_active(app);
@@ -76,9 +83,9 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
             .show(ui, |ui| inspect_panel(app, ui, &pres));
     }
     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-        action = player(&mut pres, ui, ui.max_rect(), now, Chrome { keys: !typing, ..FULL }).or(action);
+        action = player(&mut pres, ui, ui.max_rect(), now, Chrome { keys: !typing, view_only, ..FULL }).or(action);
     });
-    let picked_device = if pres.view.hide_ui { None } else { navigation_bar(&mut pres, &ctx, now) };
+    let picked_device = if pres.view.hide_ui { None } else { navigation_bar(&mut pres, &ctx, now, !view_only) };
     // Keys the prototype left alone: C shows the comments, F fills the screen.
     if !typing {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::C)) {
@@ -88,6 +95,10 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
             let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
         }
+    }
+    // A window that only presents changes nothing in the file: no comments, no responsive choice.
+    if view_only && matches!(action, Some(BarAction::Comments | BarAction::Responsive(_))) {
+        action = None;
     }
     match action {
         Some(BarAction::Comments) => pres.view.comments = !pres.view.comments,
@@ -110,6 +121,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
         && cu.open.is_none()
         && cu.draft.is_none()
         && !cu.mention.active()
+        && !menu_open
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
         pres.view.comments = false;
@@ -133,7 +145,8 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
         choose_device(app, &mut pres, &device);
     }
     app.ui.present = Some(pres);
-    if action == Some(BarAction::Close) || close_key || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    let close = action == Some(BarAction::Close) || close_key || (!menu_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)));
+    if close && !view_only {
         if let Some(id) = app.ui.present_active {
             crate::tabs::close_present(app, id);
         } else {
@@ -151,10 +164,11 @@ pub(super) fn choose_device(app: &mut FigApp, p: &mut Presenter, device: &str) {
     }
 }
 
-/// Controls that stay in reach while viewing a prototype, including screen stepping, device and
-/// scale. The selected device is returned to the caller so it can go through the normal document
-/// command (and undo/save) rather than changing only the player's copy.
-fn navigation_bar(p: &mut Presenter, ctx: &egui::Context, now: f64) -> Option<String> {
+/// Controls that stay in reach while viewing a prototype, including screen stepping, device (with
+/// `devices`: the file may change) and scale. The selected device is returned to the caller so it
+/// can go through the normal document command (and undo/save) rather than changing only the
+/// player's copy.
+fn navigation_bar(p: &mut Presenter, ctx: &egui::Context, now: f64, devices: bool) -> Option<String> {
     let t = Tokens::get(ctx);
     let doc = p.doc.as_ref()?;
     let frames = doc.top_frames(doc.page_of(p.current).unwrap_or(p.current));
@@ -198,31 +212,9 @@ fn navigation_bar(p: &mut Presenter, ctx: &egui::Context, now: f64) -> Option<St
                             navigate = next;
                         }
                         ui.separator();
-                        let model = if settings.device.is_empty() || settings.device == "None" { tr("No device") } else { &settings.device };
-                        let device_menu = ui.menu_button(format!("{model}    "), |ui| {
-                            navigation_menu(ui, |ui| {
-                                egui::ScrollArea::vertical().max_height(410.0).show(ui, |ui| {
-                                    if ui.selectable_label(settings.device.is_empty() || settings.device == "None", tr("No device")).clicked() {
-                                        device_choice = Some("None".to_owned());
-                                        ui.close();
-                                    }
-                                    ui.separator();
-                                    for device in PrototypeSettings::DEVICES {
-                                        let label = format!("{}  {}×{}", device.name, device.width as u32, device.height as u32);
-                                        if ui.selectable_label(settings.device == device.name, label).clicked() {
-                                            device_choice = Some(device.name.to_owned());
-                                            ui.close();
-                                        }
-                                    }
-                                    ui.separator();
-                                    if ui.selectable_label(settings.device == PrototypeSettings::CUSTOM_DEVICE, tr("Custom size")).clicked() {
-                                        device_choice = Some(PrototypeSettings::CUSTOM_DEVICE.to_owned());
-                                        ui.close();
-                                    }
-                                });
-                            });
-                        });
-                        paint_menu_chevron(ui.painter(), device_menu.response.rect, t.icon_secondary);
+                        if devices {
+                            device_choice = device_menu(ui, &settings, t.icon_secondary);
+                        }
                         let scale_menu = ui.menu_button(format!("{}    ", tr(p.view.scale.label(settings.device().is_some()))), |ui| {
                             navigation_menu(ui, |ui| {
                                 for scale in PresentScale::options(settings.device().is_some()) {
@@ -242,6 +234,37 @@ fn navigation_bar(p: &mut Presenter, ctx: &egui::Context, now: f64) -> Option<St
         p.go(id, Transition::Instant, 0.0, Easing::Linear, now, true, false);
     }
     device_choice
+}
+
+/// The device menu of the navigation bar: the device picked, if one was.
+fn device_menu(ui: &mut Ui, settings: &PrototypeSettings, chevron: Color32) -> Option<String> {
+    let mut choice = None;
+    let model = if settings.device.is_empty() || settings.device == "None" { tr("No device") } else { &settings.device };
+    let menu = ui.menu_button(format!("{model}    "), |ui| {
+        navigation_menu(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(410.0).show(ui, |ui| {
+                if ui.selectable_label(settings.device.is_empty() || settings.device == "None", tr("No device")).clicked() {
+                    choice = Some("None".to_owned());
+                    ui.close();
+                }
+                ui.separator();
+                for device in PrototypeSettings::DEVICES {
+                    let label = format!("{}  {}×{}", device.name, device.width as u32, device.height as u32);
+                    if ui.selectable_label(settings.device == device.name, label).clicked() {
+                        choice = Some(device.name.to_owned());
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if ui.selectable_label(settings.device == PrototypeSettings::CUSTOM_DEVICE, tr("Custom size")).clicked() {
+                    choice = Some(PrototypeSettings::CUSTOM_DEVICE.to_owned());
+                    ui.close();
+                }
+            });
+        });
+    });
+    paint_menu_chevron(ui.painter(), menu.response.rect, chevron);
+    choice
 }
 
 pub(super) fn paint_menu_chevron(painter: &egui::Painter, button: Rect, color: Color32) {
@@ -390,14 +413,17 @@ pub(super) fn layer_at(doc: &Document, root: NodeId, place: &Place, q: Pos2) -> 
     hit
 }
 
-/// The prototype preview pane: the player in a floating, resizable window over the canvas. It
-/// follows edits live, and selecting another top-level frame in the editor shows that frame.
+/// The prototype preview pane: the player in a floating, resizable window over the canvas, or in
+/// an OS window of its own (for another screen). It follows edits live, and selecting another
+/// top-level frame in the editor shows that frame.
 pub struct Pane {
     pub player: Presenter,
     /// The open file it previews (another tab closes it).
     doc_uid: u64,
     /// The top-level frame last selected in the editor.
     selected: Option<NodeId>,
+    /// Shown in its own OS window (where the build has more than one, see [`pops_out`]).
+    pub window: bool,
 }
 
 /// The top-level frame of the editor's first selected layer.
@@ -408,8 +434,20 @@ fn selected_frame(ds: &figcraft_engine::DocState) -> Option<NodeId> {
 impl Pane {
     pub fn new(start: NodeId, session: &figcraft_engine::Session) -> Self {
         let (doc_uid, selected) = session.ds().map(|ds| (ds.uid, selected_frame(ds))).unwrap_or((0, None));
-        Pane { player: Presenter::new(start), doc_uid, selected }
+        Pane { player: Presenter::new(start), doc_uid, selected, window: false }
     }
+}
+
+/// Whether the preview can move into its own OS window: not in a one-window build (the browser),
+/// and not while a screen reader runs (eframe gives only the main window an AccessKit tree, as
+/// for [`crate::windows::open`]).
+pub fn pops_out(ctx: &egui::Context) -> bool {
+    !ctx.embed_viewports() && !crate::a11y::active(ctx)
+}
+
+/// The preview's own OS window.
+fn pane_viewport() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("proto_preview_window")
 }
 
 /// The preview pane's window id (its position and size persist under it).
@@ -439,23 +477,47 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
     let canvas = app.canvas.rect;
     let style = ctx.global_style();
     let typing = ds.text_edit.is_some() || crate::a11y::field_focused(ctx);
-    let chrome = Chrome { pane: true, bar_h: 36.0, pad: 12.0, round: style.visuals.window_corner_radius.nw, keys: !typing };
+    let can_pop = pops_out(ctx);
+    let windowed = pane.window && can_pop;
+    let chrome = Chrome {
+        pane: true,
+        bar_h: 36.0,
+        pad: 12.0,
+        round: if windowed { 0 } else { style.visuals.window_corner_radius.nw },
+        keys: windowed || !typing,
+        view_only: false,
+        pop: can_pop.then_some(windowed),
+    };
     poll_pads(app, &mut pane.player, ctx);
     let mut action = None;
-    egui::Window::new(tr("Prototype preview"))
-        .id(pane_id())
-        .title_bar(false)
-        .collapsible(false)
-        .resizable(true)
-        .default_size(vec2(320.0, 600.0))
-        .min_size(vec2(220.0, 260.0))
-        .default_pos(pos2(canvas.max.x - 336.0, canvas.min.y + 16.0))
-        .constrain_to(ctx.content_rect())
-        .frame(egui::Frame::window(&style).fill(t.panel).inner_margin(egui::Margin::same(0)))
-        .show(ctx, |ui| {
+    if windowed {
+        let size = ctx.memory(|m| m.area_rect(pane_id())).map_or(vec2(360.0, 640.0), |r| r.size());
+        let builder =
+            egui::ViewportBuilder::default().with_title(tr("Prototype preview")).with_inner_size(size).with_min_inner_size(vec2(220.0, 260.0));
+        ctx.show_viewport_immediate(pane_viewport(), builder, |ui, _| {
             let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
             action = player(&mut pane.player, ui, rect, now, chrome);
+            // Closing the window puts the preview back over the canvas.
+            if ui.input(|i| i.viewport().close_requested()) {
+                action = Some(BarAction::PopOut);
+            }
         });
+    } else {
+        egui::Window::new(tr("Prototype preview"))
+            .id(pane_id())
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(true)
+            .default_size(vec2(320.0, 600.0))
+            .min_size(vec2(220.0, 260.0))
+            .default_pos(pos2(canvas.max.x - 336.0, canvas.min.y + 16.0))
+            .constrain_to(ctx.content_rect())
+            .frame(egui::Frame::window(&style).fill(t.panel).inner_margin(egui::Margin::same(0)))
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+                action = player(&mut pane.player, ui, rect, now, chrome);
+            });
+    }
     finish(app, &mut pane.player);
     link_notice(app, &mut pane.player, ctx, pane_id().with("link_notice"));
     match action {
@@ -464,6 +526,10 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
             let start = pane.player.current;
             app.ui.preview = Some(pane);
             app.run("proto.present", json!({"start": start}));
+        }
+        Some(BarAction::PopOut) => {
+            pane.window = !windowed;
+            app.ui.preview = Some(pane);
         }
         _ => app.ui.preview = Some(pane),
     }
