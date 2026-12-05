@@ -365,7 +365,11 @@ pub fn get_sized(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, p
         && let Some(asset) = &data.asset
     {
         let request = figcraft_assets::preview::Request { asset: asset.clone(), side: side as u16 };
-        match figcraft_assets::preview::resolve(&request) {
+        // An original already in memory (a finished download) draws at once: waiting on a
+        // preview would leave the canvas blank while the bytes to draw it are at hand.
+        match figcraft_assets::cache::peek(asset)
+            .map_or_else(|| figcraft_assets::preview::resolve(&request), figcraft_assets::preview::Display::Ready)
+        {
             figcraft_assets::preview::Display::Ready(bytes) => bytes,
             figcraft_assets::preview::Display::Pending => return lower_level(hash, data, filters, profile, side),
             figcraft_assets::preview::Display::Unsupported => match figcraft_assets::resolve(&data.bytes, data.asset.as_ref()) {
@@ -648,5 +652,23 @@ mod downloaded_cache_tests {
         assert_eq!(cache.bytes(), 4);
         assert!(cache.get(&remote).is_none());
         assert!(cache.get(&local).is_some());
+    }
+
+    #[test]
+    fn a_resident_original_draws_while_its_preview_is_pending() {
+        let mut p = Pixmap::new(512, 512).unwrap();
+        p.fill(tiny_skia::Color::from_rgba8(201, 37, 113, 255));
+        let png = crate::encode_png(&p).unwrap();
+        let mut asset = figcraft_assets::AssetRef::of(&png);
+        asset.scope = "c3".repeat(32);
+        figcraft_assets::cache::store(&asset, &png).unwrap();
+        // The preview server never answers: every request stays pending.
+        let loader: Arc<figcraft_assets::preview::Loader> = Arc::new(|_| true);
+        figcraft_assets::preview::register(&asset.scope, &loader);
+        let data = ImageData { asset: Some(asset), bytes: Arc::new(Vec::new()), width: 512, height: 512 };
+        let shown = get_sized("resident-original-pending-preview", Some(&data), &ImageFilters::default(), ColorProfile::default(), 128).unwrap();
+        assert_eq!((shown.width(), shown.height()), (128, 128));
+        let px = shown.pixel(64, 64).unwrap();
+        assert_eq!((px.red(), px.green(), px.blue()), (201, 37, 113));
     }
 }

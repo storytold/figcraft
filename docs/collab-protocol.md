@@ -1201,7 +1201,7 @@ Clearing also invalidates rendered generations and discards stale queued cache r
 An echoed `X-FigCraft-Previews: figcraft.previews.v1` header on a resource connection enables
 batched requests for disposable display-sized PNGs. No chunk/transfer header is required.
 The host validates file membership and size buckets, generates previews with bounded workers
-outside the hub, and retains a bounded memory cache. Guests validate outstanding requests,
+outside the hub (disk-cache reads of sources and originals too), and retains a bounded memory cache. Guests validate outstanding requests,
 PNG dimensions and byte budgets before caching a response. Clearing the image cache also
 clears preview buffers; already in-flight replies can populate them again.
 

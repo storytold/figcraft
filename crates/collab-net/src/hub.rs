@@ -51,6 +51,7 @@ mod conn;
 mod hosting;
 mod limits;
 mod queue;
+mod reads;
 
 pub use backend::{Backend, Closing, Handled, OpenFile};
 pub use conn::{SIGNAL_BURST, SIGNAL_RATE};
@@ -320,38 +321,16 @@ impl<B: Backend> Hub<B> {
             if let Some(bytes) = figcraft_assets::preview::load(&request) {
                 return self.answer(conn, &ServerMsg::Preview { request, bytes: Some(figcraft_assets::Blob(bytes)), error: None });
             }
-            let source = self
-                .rooms
-                .get(file)
-                .and_then(|room| room.server.replica().asset_payload(&known))
-                .map(Ok)
-                .unwrap_or_else(|| figcraft_assets::cache::load(&known));
-            let out = c.out.clone();
-            let sock = c.sock.try_clone().ok();
-            let reply_request = request.clone();
-            match source {
-                Ok(source) => {
-                    if !crate::previews::submit(
-                        request.clone(),
-                        source,
-                        Box::new(move |result| {
-                            let (bytes, error) = match result {
-                                Ok(b) => (Some(figcraft_assets::Blob(b)), None),
-                                Err(e) => (None, Some(e)),
-                            };
-                            let msg = ServerMsg::Preview { request: reply_request, bytes, error };
-                            if let Some(bytes) = encode(&msg, true)
-                                && out.push(&bytes, &mut Charges::default(), false).is_err()
-                                && let Some(sock) = sock
-                            {
-                                shutdown(&sock);
-                            }
-                        }),
-                    ) {
+            let reply = reads::Reply::new(&c.out, &c.sock);
+            match self.rooms.get(file).and_then(|room| room.server.replica().asset_payload(&known)) {
+                Some(source) => preview(&reply, request, Ok(source)),
+                // Not resident: the disk read (up to the largest image) runs on a reader.
+                None => {
+                    let asked = request.clone();
+                    if !reads::submit(Box::new(move || preview(&reply, asked, figcraft_assets::cache::load(&known)))) {
                         self.answer(conn, &ServerMsg::Preview { request, bytes: None, error: Some("image preview queue is busy".into()) });
                     }
                 }
-                _ => self.answer(conn, &ServerMsg::Preview { request, bytes: None, error: Some("image preview is temporarily unavailable".into()) }),
             }
             return;
         }
@@ -361,18 +340,22 @@ impl<B: Backend> Hub<B> {
             if !c.out.assets {
                 return self.kick(&[conn], "binary assets were not negotiated");
             }
-            let reply = self
-                .rooms
-                .get(file)
-                .and_then(|room| asset.valid().then_some(room))
-                .and_then(|room| room.assets.iter().find(|known| known.same_content(asset)).map(|known| (room, known)))
-                .map(|(room, known)| room.server.replica().asset_payload(known).map(Ok).unwrap_or_else(|| figcraft_assets::cache::load(known)))
-                .unwrap_or_else(|| Err("this image is not part of the joined file".into()));
-            let (data, error) = match reply {
-                Ok(bytes) => (Some(figcraft_assets::Blob(bytes)), None),
-                Err(why) => (None, Some(why)),
+            let found = self.rooms.get(file).and_then(|room| asset.valid().then_some(room)).and_then(|room| {
+                room.assets.iter().find(|known| known.same_content(asset)).map(|known| (known.clone(), room.server.replica().asset_payload(known)))
+            });
+            let reply = match found {
+                None => original(asset.clone(), Err("this image is not part of the joined file".into())),
+                Some((_, Some(bytes))) => original(asset.clone(), Ok(bytes)),
+                // Not resident: the disk read (up to the largest image) runs on a reader.
+                Some((known, None)) => {
+                    let (to, asked) = (reads::Reply::new(&c.out, &c.sock), asset.clone());
+                    if reads::submit(Box::new(move || to.send(&original(asked, figcraft_assets::cache::load(&known))))) {
+                        return;
+                    }
+                    original(asset.clone(), Err("image downloads are busy; try again".into()))
+                }
             };
-            return self.answer(conn, &ServerMsg::Asset { asset: asset.clone(), bytes: data, error });
+            return self.answer(conn, &reply);
         }
         match self.conns.get(&conn).map(|c| &c.kind) {
             Some(Kind::Joined { file, link, .. }) if matches!(msg, ClientMsg::Report { .. }) => {
@@ -897,6 +880,42 @@ impl<B: Backend> Hub<B> {
 /// gone). When the server's budget for queued bytes is used up, the connection holding the most
 /// queued bytes is shed (added to `shed`) to make room, unless that is `conn` itself: whoever
 /// hogs the budget goes, not the next client that happens to need a little of it.
+/// Make (or, with no source, refuse) the preview `request` asks for and send it through `reply`.
+/// Runs on the hub thread for a resident source, on a reader after a disk read.
+fn preview(reply: &reads::Reply, request: figcraft_assets::preview::Request, source: Result<Arc<Vec<u8>>, String>) {
+    let error = match source {
+        Ok(source) => {
+            let (to, asked) = (reply.clone(), request.clone());
+            let made = crate::previews::submit(
+                request.clone(),
+                source,
+                Box::new(move |result| {
+                    let (bytes, error) = match result {
+                        Ok(b) => (Some(figcraft_assets::Blob(b)), None),
+                        Err(e) => (None, Some(e)),
+                    };
+                    to.send(&ServerMsg::Preview { request: asked, bytes, error });
+                }),
+            );
+            if made {
+                return;
+            }
+            "image preview queue is busy".to_string()
+        }
+        Err(_) => "image preview is temporarily unavailable".to_string(),
+    };
+    reply.send(&ServerMsg::Preview { request, bytes: None, error: Some(error) });
+}
+
+/// The answer to a request for an original image.
+fn original(asset: figcraft_assets::AssetRef, bytes: Result<Arc<Vec<u8>>, String>) -> ServerMsg {
+    let (bytes, error) = match bytes {
+        Ok(bytes) => (Some(figcraft_assets::Blob(bytes)), None),
+        Err(why) => (None, Some(why)),
+    };
+    ServerMsg::Asset { asset, bytes, error }
+}
+
 fn deliver(conns: &HashMap<u64, Conn>, conn: u64, b: &Bytes, held: &mut Charges, shed: &mut Vec<u64>) -> bool {
     let Some(c) = conns.get(&conn) else { return true };
     match c.out.push(b, held, false) {

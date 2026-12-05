@@ -10,6 +10,10 @@ file before serving even a cached derivative. A global two-worker pool generates
 alpha outside the collaboration hub thread. Work is deduplicated, capped at 32 distinct pending
 jobs, 32 recipients per job and 64 MiB of queued encoded sources (one oversized source alone).
 Decoding is bounded to 128 MiB per job. A busy/unsupported preview falls back to the original path.
+A source or original that isn't resident in the replica is read from the disk cache by two
+reader threads behind a 32-entry queue, never on the hub thread; past that, the request is
+answered busy. While a preview is pending, a canvas that already holds the original in memory
+draws from it instead of waiting.
 
 The guest has at most eight preview requests in flight, independent of the two original downloads.
 It coalesces them into batches of at most eight over 5 ms and rate-limits preview messages to
