@@ -1352,4 +1352,6 @@ mod raster_fx_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod transform3d_tests;
+#[cfg(test)]
 mod unclipped_spread_tests;

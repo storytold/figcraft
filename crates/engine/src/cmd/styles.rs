@@ -455,6 +455,18 @@ pub fn apply_style_ref(doc: &mut Document, id: NodeId, field: &str, sid: Option<
         }
         None => None,
     };
+    // A preserved 3D container only carries 3D effects, so an effect style with others can't link.
+    if field == "effectStyle"
+        && doc.preserves_3d_children(id)
+        && let Some(Style { kind: StyleKind::Effect { effects }, .. }) = &style
+        && effects.iter().any(|e| !e.kind.is_3d())
+    {
+        let n = doc.get(id)?;
+        return Err(EngineError::Other(format!(
+            "layer {} “{}” preserves 3D, so it only takes 3D effects (3D transform; Perspective when it lands)",
+            n.id, n.name
+        )));
+    }
     let n = doc.get_mut(id)?;
     // The style's values replace variables bound to what it sets.
     if let Some(st) = &style {

@@ -33,7 +33,7 @@ pub use tiny_skia::{FillRule, Pixmap};
 
 use figcraft_color::{Color, ColorProfile};
 use figcraft_doc::{Document, ExportFormat, NodeId, NodeKind};
-use figcraft_geom::{Affine, Rect};
+use figcraft_geom::{Affine, Mat4, Rect, SceneXf};
 
 /// Which part of a page to draw, and how big.
 #[derive(Clone, Debug)]
@@ -349,17 +349,21 @@ fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Opti
     let xf = view.transform();
     let Some(p) = doc.node(page) else { return Some(pix) };
     match opts.solo.filter(|id| *id != page && doc.page_of(*id) == Some(page)) {
-        Some(id) => draw::draw_node(&ctx, &mut pix, id, xf * parent_transform(doc, id), 0),
+        Some(id) => draw::draw_node_scene(&ctx, &mut pix, id, view_scene(doc, id, view), 0),
         None => {
-            for c in &p.children {
-                draw::draw_node(&ctx, &mut pix, *c, xf, 0);
+            // The page's direct children are a paint run of their own: depth-ordered when any of
+            // them has a visible 3D transform, document order otherwise.
+            let scene = SceneXf::Flat(xf);
+            for c in draw::depth_order(&ctx, &p.children, scene).iter() {
+                draw::draw_node_scene(&ctx, &mut pix, *c, scene, 0);
             }
         }
     }
     Some(pix)
 }
 
-/// Render several nodes (in z-order) into an existing pixmap through `view`.
+/// Render several nodes (in z-order) into an existing pixmap through `view`: depth-ordered when
+/// they share a parent and have visible 3D transforms, the caller's order otherwise.
 pub fn render_nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap) {
     nodes_into(doc, ids, view, pix, 0.0, None);
 }
@@ -385,14 +389,21 @@ fn nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap, tim
     };
     // 0, but inside an exporter's [`at_layer_depth`] its depth: one cap for both (#1082).
     let depth = draw::layer_depth();
-    for id in ids {
-        draw::draw_node(&ctx, pix, *id, view.transform() * parent_transform(doc, *id), depth);
+    // Ids from one parent are one paint run and depth-order; across parents the caller's order
+    // stands (their local Z values are not comparable).
+    let Some(first) = ids.first() else { return };
+    let scene = view_scene(doc, *first, view);
+    for id in draw::depth_order(&ctx, ids, scene).iter() {
+        draw::draw_node_scene(&ctx, pix, *id, view_scene(doc, *id, view), depth);
     }
 }
 
-/// The page transform of layer `id`'s parent.
-fn parent_transform(doc: &Document, id: NodeId) -> Affine {
-    doc.node(id).and_then(|n| n.parent).map(|p| doc.world_transform(p)).unwrap_or(Affine::IDENTITY)
+/// The page transform of layer `id`'s parent's scene under `view`, 3D effects included.
+fn view_scene(doc: &Document, id: NodeId, view: &View) -> SceneXf {
+    match doc.parent_scene_transform(id) {
+        SceneXf::Flat(a) => SceneXf::Flat(view.transform() * a),
+        SceneXf::Space(m) => SceneXf::Space(Mat4::from_affine(view.transform()) * m),
+    }
 }
 
 /// How an export draws a node by itself (see [`render_alone`]).
@@ -430,7 +441,7 @@ pub fn render_alone(doc: &Document, id: NodeId, view: &View, how: Alone) -> Opti
 /// its bounds): what an export rasterises of it.
 pub fn raster_bounds(doc: &Document, id: NodeId) -> Option<Rect> {
     let n = doc.node(id)?;
-    let sc = doc.world_transform(id).determinant().abs().sqrt();
+    let sc = doc.world_render_transform(id).determinant().abs().sqrt();
     let sc = if sc.is_finite() && sc > 0.0 { sc } else { 1.0 };
     let m = draw::effect_margin(n).abs() * sc;
     let m = if m.is_finite() { m } else { 0.0 };
@@ -835,6 +846,8 @@ mod stroke_fringe_tests;
 mod stroke_reach_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod transform3d_tests;
 #[cfg(test)]
 mod unclipped_spread_tests;
 #[cfg(test)]

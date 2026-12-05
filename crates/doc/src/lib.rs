@@ -60,7 +60,7 @@ pub use vector::*;
 pub use vector_faces::Face;
 
 use figcraft_color::{Color, ColorProfile};
-use figcraft_geom::{Affine, Point, Rect};
+use figcraft_geom::{Affine, Point, Rect, SceneXf};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -831,6 +831,121 @@ impl Document {
         xf
     }
 
+    /// Render-only transform from `id`'s local space to its page. A parent that preserves 3D keeps
+    /// its children's Z until they are drawn, so nested 3D effects compose in 3D rather than being
+    /// flattened onto each parent's plane. [`Document::world_transform`] stays the 2D transform
+    /// for panels, layout and constraints.
+    pub fn world_render_transform(&self, id: NodeId) -> Affine {
+        let Some(n) = self.node(id) else { return Affine::IDENTITY };
+        node_scene_xf(self.parent_scene_transform(id), n).0
+    }
+
+    /// The scene `id`'s children draw in: its parent's, after `id`'s own 2D and 3D transforms.
+    /// `Flat` means the children are flattened onto `id`'s projected plane; `Space` keeps their Z
+    /// in three dimensions.
+    pub fn child_scene_transform(&self, id: NodeId) -> SceneXf {
+        self.node(id).map_or(SceneXf::Flat(Affine::IDENTITY), |n| node_scene_xf(self.parent_scene_transform(id), n).1)
+    }
+
+    /// The scene `id`'s own local space starts in, before `id`'s own transform: its parent's
+    /// child scene (identity for a page or top-level layer).
+    pub fn parent_scene_transform(&self, id: NodeId) -> SceneXf {
+        let mut chain = Vec::new();
+        let mut cur = self.node(id).and_then(|n| n.parent);
+        let mut guard = 0;
+        while let Some(c) = cur {
+            let Some(n) = self.node(c) else { break };
+            if n.is_page() {
+                break;
+            }
+            chain.push(n);
+            cur = n.parent;
+            guard += 1;
+            if guard > 10_000 {
+                break;
+            }
+        }
+        let mut scene = SceneXf::Flat(Affine::IDENTITY);
+        for n in chain.iter().rev() {
+            scene = node_scene_xf(scene, n).1;
+        }
+        scene
+    }
+
+    /// Render-only transform from `id`'s parent's local space to its page (identity for a page).
+    pub fn parent_render_transform(&self, id: NodeId) -> Affine {
+        self.node(id).and_then(|n| n.parent).map(|p| self.world_render_transform(p)).unwrap_or(Affine::IDENTITY)
+    }
+
+    /// Whether any visible descendant of `id` carries a 3D transform effect, searched through
+    /// layers that keep nested 3D. A layer set to a flat plane is a boundary: its own 3D
+    /// descendants belong to it, not to the layers above it.
+    pub fn has_3d_descendant(&self, id: NodeId) -> bool {
+        let Some(n) = self.node(id) else { return false };
+        let mut stack: Vec<NodeId> = n.children.clone();
+        let mut guard = 0;
+        while let Some(c) = stack.pop() {
+            guard += 1;
+            if guard > 100_000 {
+                break;
+            }
+            let Some(cn) = self.node(c) else { continue };
+            if cn.has_visible_3d() {
+                return true;
+            }
+            if cn.preserve_3d {
+                stack.extend(cn.children.iter().copied());
+            }
+        }
+        false
+    }
+
+    /// Whether `id` keeps 3D children as 3D and is therefore limited to 3D effects. A layer with
+    /// no 3D descendant is not restricted, whatever its toggle says.
+    pub fn preserves_3d_children(&self, id: NodeId) -> bool {
+        self.node(id).is_some_and(|n| n.preserve_3d) && self.has_3d_descendant(id)
+    }
+
+    /// Remove every effect from `id` that a preserved 3D container may not carry, returning the
+    /// labels of those removed. Does nothing when `id` does not preserve 3D children.
+    pub fn enforce_preserve_3d(&mut self, id: NodeId) -> Vec<String> {
+        if !self.preserves_3d_children(id) {
+            return Vec::new();
+        }
+        let Ok(n) = self.get_mut(id) else { return Vec::new() };
+        let mut removed = Vec::new();
+        n.effects.retain(|e| {
+            if e.kind.is_3d() {
+                true
+            } else {
+                removed.push(e.label().to_string());
+                false
+            }
+        });
+        removed
+    }
+
+    /// Enforce the 3D effect limit on `id` and every ancestor that preserves 3D children, naming
+    /// the layers whose effects were removed.
+    pub fn enforce_preserve_3d_upwards(&mut self, id: NodeId) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let mut cur = Some(id);
+        let mut guard = 0;
+        while let Some(i) = cur {
+            let name = self.node(i).map(|n| n.name.clone()).unwrap_or_default();
+            let removed = self.enforce_preserve_3d(i);
+            if !removed.is_empty() {
+                warnings.push(format!("removed from “{name}”: {}", removed.join(", ")));
+            }
+            cur = self.node(i).and_then(|n| n.parent);
+            guard += 1;
+            if guard > 10_000 {
+                break;
+            }
+        }
+        warnings
+    }
+
     /// Set `id`'s transform so that its world transform becomes `world`.
     pub fn set_world_transform(&mut self, id: NodeId, world: Affine) -> DocResult<()> {
         let parent = self.get(id)?.parent;
@@ -851,7 +966,9 @@ impl Document {
     /// Bounds of everything painted by a node, effects and strokes included (page coordinates):
     /// a clipping frame's own area, else that and what its visible children show (masked
     /// children only within their mask). A group, or an unclipped frame past its box, is what its
-    /// children show grown by its effects, which apply to all of it.
+    /// children show grown by its effects, which apply to all of it. Measured with
+    /// [`Document::world_render_transform`], so 3D transform effects shape the bounds as they are
+    /// drawn.
     pub fn world_render_bounds(&self, id: NodeId) -> Option<Rect> {
         self.world_render_bounds_with(id, &|n, world| Some(n.own_paint_bounds(world)), &|n, kids| n.grow_by_effects(kids))
     }
@@ -859,7 +976,7 @@ impl Document {
     /// [`Document::world_render_bounds`] measured by the caller, for one that measures more
     /// closely than [`Node::own_paint_bounds`] (an export measures the stroke itself and frames
     /// shadows by their blur radius): `own` gives the page area a node paints itself under its
-    /// world transform (its children aside), `None` for one that doesn't count, and `grow` what a
+    /// render transform (its children aside), `None` for one that doesn't count, and `grow` what a
     /// group's or an unclipped frame's effects add round its children's area.
     pub fn world_render_bounds_with(
         &self,
@@ -875,7 +992,7 @@ impl Document {
 
     fn render_bounds_at(&self, id: NodeId, depth: usize, walk: &Walk) -> Option<Rect> {
         let n = self.node(id)?;
-        let own = (walk.own)(n, self.world_transform(id));
+        let own = (walk.own)(n, self.world_render_transform(id));
         let visit = walk.left.get();
         walk.left.set(visit.saturating_sub(1));
         if (n.clip && n.kind.is_frame_like() && !n.kind.bounds_follow_children()) || depth >= MAX_RENDER_DEPTH || visit == 0 {
@@ -912,10 +1029,25 @@ impl Document {
         out
     }
 
-    /// Union of the top-level nodes' bounds on a page.
+    /// Union of the top-level nodes' 2D bounds on a page: what selection and view fitting use.
+    /// Page renders frame with [`Document::page_render_bounds`] instead.
     pub fn page_content_bounds(&self, page: NodeId) -> Option<Rect> {
         let p = self.node(page)?;
         p.children.iter().filter_map(|c| self.world_bounds(*c)).reduce(|a, b| a.union(b))
+    }
+
+    /// Union of the visible top-level nodes' render bounds on a page (page coordinates), measured
+    /// with [`Document::world_render_bounds`], so 3D transform effects shape the area a page render
+    /// covers. `None` for a page with nothing visible. Page-level renders and thumbnails frame with
+    /// this; [`Document::page_content_bounds`] stays the 2D area for selection and view fitting.
+    pub fn page_render_bounds(&self, page: NodeId) -> Option<Rect> {
+        let p = self.node(page)?;
+        p.children
+            .iter()
+            .copied()
+            .filter(|c| self.node(*c).is_some_and(|n| n.visible && !n.is_mask))
+            .filter_map(|c| self.world_render_bounds(c))
+            .reduce(|a, b| a.union(b))
     }
 
     /// Union of several nodes' world bounds.
@@ -1419,6 +1551,43 @@ impl Document {
         }
         runs
     }
+
+    /// Children in paint order, bottom to top. A parent that preserves 3D sorts every direct child
+    /// by its composed centre Z in that 3D space. A flat parent sorts only when a direct child has
+    /// a visible 3D effect, by the child's own centre Z. A visible mask keeps document order (a
+    /// masked run is not split); an invisible mask paints nothing and does not block the sort.
+    ///
+    /// This is the order the renderer paints a parent's plain content in, so hit testing and
+    /// "Select layer" pick the layer that is painted on top.
+    pub fn paint_order_3d(&self, parent: NodeId) -> Vec<NodeId> {
+        let Some(n) = self.node(parent) else { return Vec::new() };
+        let mut order: Vec<NodeId> = n.paint_order().collect();
+        // A visible mask opens the content it clips and the run stays at its document place:
+        // reordering across it would mask different layers.
+        if n.children.iter().any(|c| self.node(*c).is_some_and(|k| k.is_mask && k.visible)) {
+            return order;
+        }
+        let scene = self.child_scene_transform(parent);
+        let z = |id: NodeId| {
+            let Some(n) = self.node(id) else { return 0.0 };
+            match scene {
+                SceneXf::Space(space) => {
+                    let centre = [n.width / 2.0, n.height / 2.0, 0.0];
+                    (space * n.render_matrix_3d()).transform_point(centre)[2]
+                }
+                SceneXf::Flat(_) => n.transform_3d_center_z(),
+            }
+        };
+        let any_3d = match scene {
+            SceneXf::Space(_) => order.len() > 1,
+            SceneXf::Flat(_) => n.children.iter().any(|c| self.node(*c).is_some_and(Node::has_visible_3d)),
+        };
+        if !any_3d {
+            return order;
+        }
+        order.sort_by(|a, b| z(*a).total_cmp(&z(*b)));
+        order
+    }
 }
 
 fn remap_action(a: &mut proto::Action, map: &BTreeMap<NodeId, NodeId>) {
@@ -1483,6 +1652,8 @@ mod shared_tests;
 mod tests;
 #[cfg(test)]
 mod text_style_follow_tests;
+#[cfg(test)]
+mod transform3d_tests;
 #[cfg(test)]
 mod vector_radius_tests;
 #[cfg(test)]

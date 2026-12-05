@@ -1361,6 +1361,36 @@ fn a_glass_frost_is_written_as_it_draws() {
 }
 
 #[test]
+fn a_3d_transform_is_left_out_with_a_warning_and_no_invented_field() {
+    let mut doc = Document::new("3d");
+    let page = doc.first_page().unwrap();
+    let r = doc.create(page, NodeKind::Rectangle, "Tilted", 0.0, 0.0, 40.0, 30.0).unwrap();
+    doc.get_mut(r).unwrap().effects = vec![Effect {
+        kind: EffectKind::Transform3D(Transform3D { rotation: [45.0, 0.0, 0.0], origin: [50.0, 0.0], ..Transform3D::default() }),
+        visible: true,
+    }];
+    let (bytes, warnings) = export(&doc, None).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("3D transform") && w.contains("left out")), "{warnings:?}");
+
+    let archive = Archive::open(&bytes).unwrap();
+    let (schema, message) = decode_canvas(&archive.canvas).unwrap();
+    let msg = schema.decode_message(schema.find("Message").unwrap(), &message).unwrap();
+    let tilted = msg.get("nodeChanges").unwrap().list().iter().find(|nc| nc.get("name").and_then(Kv::str) == Some("Tilted")).unwrap();
+    assert!(tilted.get("effects").map(Kv::list).unwrap_or_default().is_empty(), "the 3D effect is skipped, not written");
+    let written = super::debug_json(tilted).to_string();
+    assert!(!written.to_ascii_lowercase().contains("3d") && !written.contains("transform3D"), "the effect is not invented as a field: {written}");
+}
+
+#[test]
+fn a_plain_rectangle_gets_no_3d_transform_warning() {
+    let mut doc = Document::new("plain");
+    let page = doc.first_page().unwrap();
+    doc.create(page, NodeKind::Rectangle, "Plain", 0.0, 0.0, 40.0, 30.0).unwrap();
+    let (_, warnings) = export(&doc, None).unwrap();
+    assert!(!warnings.iter().any(|w| w.contains("3D transform")), "{warnings:?}");
+}
+
+#[test]
 fn a_vector_drawable_export_setting_is_written_as_svg_with_a_warning() {
     let mut doc = Document::new("vd");
     let page = doc.first_page().unwrap();

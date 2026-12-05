@@ -13,6 +13,7 @@ pub mod colorpicker;
 pub mod field_math;
 pub mod field_wheel;
 pub mod font_preview;
+pub mod origin_grid;
 pub mod style_picker;
 
 pub const ROW_H: f32 = 32.0;
@@ -175,7 +176,7 @@ pub fn scrubbed(from: f64, amount: f64, quantum: f64) -> f64 {
 /// The shared label-scrub gesture, including changing modifier rates and raw edge motion.
 /// Callers supply the hit area and apply live values until the final `Scrub(_, true)`. `fine_on_alt`:
 /// Alt gives tenths (off where Alt is what makes the drag a scrub at all).
-pub(crate) fn scrub(ui: &Ui, id: Id, response: &Response, value: Option<f64>, step: f64, fine_on_alt: bool) -> Option<FieldEdit> {
+pub(crate) fn scrub(ui: &Ui, id: Id, response: &Response, value: Option<f64>, step: f64, fine_on_alt: bool, reverse: bool) -> Option<FieldEdit> {
     let v = value?;
     // Where the scrub began and how far it has taken the value (the modifiers can change on
     // the way: each stretch counts at its own rate).
@@ -184,7 +185,7 @@ pub(crate) fn scrub(ui: &Ui, id: Id, response: &Response, value: Option<f64>, st
         let began = response.drag_started();
         let (v0, mut amount, last_speed, last_rise): (f64, f64, &'static str, f64) =
             ui.data(|d| d.get_temp(scrub_id)).filter(|_| !began).unwrap_or((v, 0.0, "", 0.0));
-        let (dx, rise, shift, alt) = ui.input(|i| {
+        let (mut dx, rise, shift, alt) = ui.input(|i| {
             let p = &i.pointer;
             // As it begins: all the way from the press (a drag is one only after a few points).
             let moved = if began { p.hover_pos().zip(p.press_origin()).map_or(0.0, |(at, from)| at.x - from.x) } else { p.delta().x };
@@ -199,6 +200,9 @@ pub(crate) fn scrub(ui: &Ui, id: Id, response: &Response, value: Option<f64>, st
             let rise = p.hover_pos().or(p.interact_pos()).zip(p.press_origin()).map(|(at, from)| f64::from(from.y - at.y));
             (f64::from(if at_edge { raw } else { moved }), rise, i.modifiers.shift, i.modifiers.alt && fine_on_alt)
         });
+        if reverse {
+            dx = -dx;
+        }
         // Gone from the window (egui says so, the button still down), the pointer keeps the speed
         // it had rather than falling back to the usual one.
         let rise = rise.unwrap_or(last_rise);
@@ -242,6 +246,31 @@ pub fn number_field(ui: &mut Ui, id: Id, lead: Lead, value: Option<f64>, suffix:
     number_field_mixed(ui, id, lead, value, suffix, width, step)?.settled()
 }
 
+/// [`number_field`] whose label scrub subtracts when dragged right, for angle fields as the
+/// reference product does. `a11y_name` names the field for assistive technology when its visible
+/// lead is only an axis letter.
+pub fn number_field_scrub_down(
+    ui: &mut Ui,
+    id: Id,
+    lead: Lead,
+    value: Option<f64>,
+    suffix: &str,
+    width: f32,
+    step: f64,
+    a11y_name: Option<&str>,
+) -> Option<FieldEdit> {
+    let options = FieldOptions { reverse_scrub: true, a11y_name };
+    number_field_impl(ui, id, lead, value, suffix, width, step, None, Empty::Text(tr("Mixed")), options).0?.settled()
+}
+
+/// How a number field differs from the common `number_field`: an angle field's label scrub runs
+/// the other way, and the field may carry a longer name for assistive technology.
+#[derive(Clone, Copy, Default)]
+struct FieldOptions<'a> {
+    reverse_scrub: bool,
+    a11y_name: Option<&'a str>,
+}
+
 /// Ask number field `id` to open for typing on its next frame, its text selected (a tool that
 /// opens with its field focused, such as Scale). An edit left over from when the field was last
 /// shown (it went away with the keyboard on it) is dropped first, or the request would be ignored.
@@ -267,7 +296,7 @@ pub fn number_field_mixed(ui: &mut Ui, id: Id, lead: Lead, value: Option<f64>, s
 /// [`number_field`] that shows `empty` (dim) for no value instead of "Mixed" (e.g. "Auto"): there
 /// is no value to edit relative to, so `+4` is 4.
 pub fn number_field_or(ui: &mut Ui, id: Id, value: Option<f64>, empty: &str, width: f32, step: f64) -> Option<FieldEdit> {
-    number_field_impl(ui, id, Lead::None, value, "", width, step, None, Empty::Text(empty)).0?.settled()
+    number_field_impl(ui, id, Lead::None, value, "", width, step, None, Empty::Text(empty), FieldOptions::default()).0?.settled()
 }
 
 /// [`number_field`] that can bind a variable: `binding` None = not bindable, `Some(None)` = shows
@@ -285,7 +314,7 @@ pub fn number_field_bindable(
     binding: Option<Option<&str>>,
     empty: Empty<'_>,
 ) -> (Option<Edit>, Option<BindEvent>) {
-    number_field_impl(ui, id, lead, value, suffix, width, step, binding, empty)
+    number_field_impl(ui, id, lead, value, suffix, width, step, binding, empty, FieldOptions::default())
 }
 
 /// A save admitted for another document cannot make this reused field commit its cached draft.
@@ -438,6 +467,7 @@ fn number_field_impl(
     step: f64,
     binding: Option<Option<&str>>,
     empty: Empty<'_>,
+    options: FieldOptions<'_>,
 ) -> (Option<Edit>, Option<BindEvent>) {
     cancel_retargeted_field_save(ui, id);
     let t = Tokens::get(ui.ctx());
@@ -470,7 +500,7 @@ fn number_field_impl(
     let field_resp = ui.interact(edit_rect, field_id, sense);
     let alt_scrub = editing.is_none() && if field_resp.drag_started() { alt_now } else { scrubbing };
     ui.data_mut(|d| d.insert_temp(scrubbing_id, alt_scrub && field_resp.dragged() && !field_resp.drag_stopped()));
-    a11y::number(&field_resp, lead.name(), value, suffix, empty.text());
+    a11y::number(&field_resp, options.a11y_name.unwrap_or(lead.name()), value, suffix, empty.text());
     a11y::ring_around(ui, rect, &field_resp);
     // The label scrubs with the pointer; the keyboard stops at the value only.
     let lead_resp = ui.interact(lead_rect, id.with("lead"), Sense::CLICK | Sense::DRAG);
@@ -486,8 +516,8 @@ fn number_field_impl(
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
     }
     // On the field, Alt is what makes the drag a scrub, so it is not the fine rate there.
-    if let Some(edit) =
-        scrub(ui, id, &lead_resp, value, step, true).or_else(|| alt_scrub.then(|| scrub(ui, id, &field_resp, value, step, false)).flatten())
+    if let Some(edit) = scrub(ui, id, &lead_resp, value, step, true, options.reverse_scrub)
+        .or_else(|| alt_scrub.then(|| scrub(ui, id, &field_resp, value, step, false, options.reverse_scrub)).flatten())
     {
         out = Some(Edit::All(edit));
     }

@@ -72,7 +72,14 @@ const STROKE_REACH: f64 = 2.5;
 /// Whether `pt` hits `n` itself; in `outline` mode (nothing filled on the canvas) a shape only where
 /// its outline is.
 fn hits_node_itself(doc: &Document, id: NodeId, n: &Node, pt: Point, tol: f64, outline: bool, image: ImageCoverage) -> bool {
-    let inv = doc.world_transform(id).inverse();
+    // Hit where the renderer draws the layer: 3D transform effects project it, through a parent
+    // that preserves 3D as well.
+    let xf = doc.world_render_transform(id);
+    // A face turned away with Backface off, or seen edge-on, is not drawn and can't be clicked.
+    if n.transform_3d_hidden_in(xf) {
+        return false;
+    }
+    let inv = xf.inverse();
     let lp = inv * pt;
     // Tolerance in local units (approximate under scale).
     let tol_l = tol;
@@ -159,7 +166,7 @@ pub type BoolResult<'a> = Option<&'a dyn Fn(NodeId, &Node) -> Option<BezPath>>;
 /// With a result for boolean group `id`, whether `pt` hits it (`None`: no result, test operands).
 fn hits_result(doc: &Document, id: NodeId, n: &Node, pt: Point, tol: f64, result: BoolResult, outline: bool, image: ImageCoverage) -> Option<bool> {
     let path = result.and_then(|f| f(id, n))?;
-    let lp = doc.world_transform(id).inverse() * pt;
+    let lp = doc.world_render_transform(id).inverse() * pt;
     Some(hits_path(n, &path, lp, tol, !outline && path.winding(lp) % 2 != 0, image))
 }
 
@@ -177,7 +184,10 @@ pub fn hit_leaf(doc: &Document, page: NodeId, pt: Point, tol: f64, result: BoolR
 /// [`hit_leaf`] with `opts` (a deep pick reaches through unfilled nested frames, see [`HitOpts::deep`]) and an `image` sampler (see [`ImageCoverage`]).
 pub fn hit_leaf_opts(doc: &Document, page: NodeId, pt: Point, tol: f64, result: BoolResult, opts: HitOpts, image: ImageCoverage) -> Option<NodeId> {
     let p = doc.node(page)?;
-    p.children.iter().rev().find_map(|c| hit_rec(doc, *c, pt, tol, 0, result, None, opts, image).filter(|_| !masked_out(doc, p, *c, pt)))
+    doc.paint_order_3d(page)
+        .into_iter()
+        .rev()
+        .find_map(|c| hit_rec(doc, c, pt, tol, 0, result, None, opts, image).filter(|_| !masked_out(doc, p, c, pt)))
 }
 
 /// Whether child `c` of `parent` is masked at `pt`: a visible mask below it (the nearest mask
@@ -194,6 +204,7 @@ pub fn masked_out(doc: &Document, parent: &Node, c: NodeId, pt: Point) -> bool {
 /// Whether mask `id` draws at `pt` (its shape, or for a group or frame what its layers draw).
 fn covers(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize) -> bool {
     depth < 512
+        && !n.transform_3d_hidden_in(doc.world_render_transform(id))
         && (hits_node_itself(doc, id, n, pt, 0.0, false, None)
             || n.children.iter().any(|c| doc.node(*c).is_some_and(|k| k.visible && !k.is_mask && covers(doc, *c, k, pt, depth + 1))))
 }
@@ -215,7 +226,9 @@ pub fn hit_in_opts(doc: &Document, root: NodeId, pt: Point, tol: f64, result: Bo
 /// when it shows them, and every layer on the edge of its box when it shows object bounds.
 pub fn hit_outlines(doc: &Document, root: NodeId, pt: Point, tol: f64, result: BoolResult, also: OutlineHits) -> Option<NodeId> {
     match doc.node(root) {
-        Some(p) if p.is_page() => p.children.iter().rev().find_map(|c| hit_rec(doc, *c, pt, tol, 0, result, Some(also), HitOpts::default(), None)),
+        Some(p) if p.is_page() => {
+            doc.paint_order_3d(root).into_iter().rev().find_map(|c| hit_rec(doc, c, pt, tol, 0, result, Some(also), HitOpts::default(), None))
+        }
         _ => hit_rec(doc, root, pt, tol, 0, result, Some(also), HitOpts::default(), None),
     }
 }
@@ -285,6 +298,10 @@ fn hit_rec(
     if (!n.visible && !also.is_some_and(|a| a.hidden)) || n.locked && !opts.locked {
         return None;
     }
+    // A layer whose 3D effect hides its face draws nothing, nor do its children: nothing to hit.
+    if n.transform_3d_hidden_in(doc.world_render_transform(id)) {
+        return None;
+    }
     if let NodeKind::Section { contents_hidden: true } = n.kind {
         return hits_node_itself(doc, id, n, pt, tol, outline, image).then_some(id);
     }
@@ -300,7 +317,7 @@ fn hit_rec(
     if in_result == Some(false) {
         return None;
     }
-    for c in n.paint_order().rev() {
+    for c in doc.paint_order_3d(id).into_iter().rev() {
         if let Some(h) = hit_rec(doc, c, pt, tol, depth + 1, result, also, opts, image).filter(|_| !masked_out(doc, n, c, pt)) {
             return Some(h);
         }
@@ -345,7 +362,7 @@ pub fn layers_at_opts(
         out: &mut Vec<(NodeId, usize)>,
     ) {
         let Some(n) = doc.node(id) else { return };
-        if !n.visible || n.locked && !opts.locked || depth > 512 {
+        if !n.visible || n.locked && !opts.locked || n.transform_3d_hidden_in(doc.world_render_transform(id)) || depth > 512 {
             return;
         }
         let clips = n.clip && n.kind.is_frame_like();
@@ -361,7 +378,7 @@ pub fn layers_at_opts(
             }
             return;
         }
-        for c in n.paint_order().rev() {
+        for c in doc.paint_order_3d(id).into_iter().rev() {
             let before = out.len();
             rec(doc, c, pt, tol, depth + 1, result, opts, image, out);
             if out.len() > before && masked_out(doc, n, c, pt) {
@@ -374,10 +391,10 @@ pub fn layers_at_opts(
     }
     let mut out = Vec::new();
     if let Some(p) = doc.node(page) {
-        for c in p.children.iter().rev() {
+        for c in doc.paint_order_3d(page).into_iter().rev() {
             let before = out.len();
-            rec(doc, *c, pt, tol, 0, result, opts, image, &mut out);
-            if out.len() > before && masked_out(doc, p, *c, pt) {
+            rec(doc, c, pt, tol, 0, result, opts, image, &mut out);
+            if out.len() > before && masked_out(doc, p, c, pt) {
                 out.truncate(before);
             }
         }
@@ -496,10 +513,17 @@ fn marquee_outline(n: &Node) -> Option<BezPath> {
     shape_path(n)
 }
 
-/// Whether the marquee touches layer `id`: its world box overlaps `rect` (inclusive, so lines and
-/// zero-size marquees count) and, for a rotated shape, its outline in page space does too.
+/// Whether the marquee touches layer `id`: its projected box overlaps `rect` (inclusive, so lines
+/// and zero-size marquees count) and, for a rotated shape, its outline in page space does too.
 fn marquee_touches(doc: &Document, id: NodeId, n: &Node, rect: Rect) -> bool {
-    let box_hit = doc.world_bounds(id).is_some_and(|b| b.x0 <= rect.x1 && b.x1 >= rect.x0 && b.y0 <= rect.y1 && b.y1 >= rect.y0);
+    // Test where the renderer draws the layer: 3D transform effects project its box.
+    let xf = doc.world_render_transform(id);
+    // A face turned away with Backface off, or seen edge-on, is not drawn and can't be marqueed.
+    if n.transform_3d_hidden_in(xf) {
+        return false;
+    }
+    let bounds = figcraft_geom::transform_rect_bbox(xf, n.local_rect());
+    let box_hit = bounds.x0 <= rect.x1 && bounds.x1 >= rect.x0 && bounds.y0 <= rect.y1 && bounds.y1 >= rect.y0;
     if !box_hit
         || !matches!(
             n.kind,
@@ -513,7 +537,6 @@ fn marquee_touches(doc: &Document, id: NodeId, n: &Node, rect: Rect) -> bool {
     {
         return box_hit;
     }
-    let xf = doc.world_transform(id);
     let [a, b, c, d, e, f] = xf.as_coeffs();
     const EPS: f64 = 1e-9;
     let rotated = !((b.abs() < EPS && c.abs() < EPS) || (a.abs() < EPS && d.abs() < EPS));

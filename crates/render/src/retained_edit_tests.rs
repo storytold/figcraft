@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use figcraft_color::{Color, Paint};
-use figcraft_doc::{Blur, Document, Effect, EffectKind, NodeId, NodeKind};
+use figcraft_doc::{Blur, Document, Effect, EffectKind, NodeId, NodeKind, Transform3D};
 use figcraft_geom::Affine;
 
 use crate::retained_tests::assert_same;
@@ -300,4 +300,41 @@ fn an_edit_inside_a_layer_whose_shadow_is_cast_from_its_pixels_redraws_the_shado
     let mut d2 = (*doc).clone();
     d2.get_mut(c).unwrap().visible = false;
     same(&mut r, &Arc::new(d2), "the child hidden");
+}
+
+/// A preserved 3D parent tilted about X, with a child tilted about Y: the child paints outside the
+/// parent's flat composition's box. Rotating the parent must damage the child's whole projected
+/// area, not only the flat bounds, or the previous image's child pixels scatter around the new
+/// one until another edit redraws them.
+#[test]
+fn rotating_a_preserved_3d_parent_redraws_its_child_where_it_paints() {
+    let mut d = Document::new("preserved 3d retained");
+    let page = d.first_page().unwrap();
+    let parent = d.create(page, NodeKind::Frame, "Parent", 100.0, 100.0, 300.0, 300.0).unwrap();
+    d.get_mut(parent).unwrap().fills = vec![Paint::solid(Color::from_hex("F4F6F5").unwrap())];
+    d.get_mut(parent).unwrap().clip = false;
+    let child = d.create(parent, NodeKind::Rectangle, "Child", 70.0, 70.0, 160.0, 120.0).unwrap();
+    d.get_mut(child).unwrap().fills = vec![Paint::solid(Color::from_hex("E03030").unwrap())];
+    d.get_mut(parent)
+        .unwrap()
+        .effects
+        .push(Effect { kind: EffectKind::Transform3D(Transform3D { rotation: [60.0, 0.0, 0.0], ..Transform3D::default() }), visible: true });
+    d.get_mut(child).unwrap().effects.push(Effect {
+        kind: EffectKind::Transform3D(Transform3D { rotation: [0.0, 60.0, 0.0], depth: 200.0, ..Transform3D::default() }),
+        visible: true,
+    });
+    let doc = Arc::new(d);
+    let v = View { origin: (0.0, 0.0), scale: 1.0, width: 700, height: 650 };
+    let mut r = Retained::default();
+    check(&mut r, &doc, page, &v, "initial");
+
+    for rotation in [[40.0, 0.0, 0.0], [70.0, 20.0, 0.0], [20.0, -30.0, 0.0]] {
+        let mut after = (*doc).clone();
+        let EffectKind::Transform3D(t) = &mut after.get_mut(parent).unwrap().effects[0].kind else { panic!("the parent's 3D effect") };
+        t.rotation = rotation;
+        let after = Arc::new(after);
+        let (shown, pix, work) = r.render(&after, page, &v, &Options::default()).unwrap();
+        let pix = pix.clone();
+        assert_same(&pix, &render_view(&after, page, &shown, &Options::default()).unwrap(), &format!("parent rotation {rotation:?} ({work:?})"));
+    }
 }

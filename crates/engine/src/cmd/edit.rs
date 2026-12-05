@@ -456,7 +456,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "effect.add",
             "Add effect",
-            "{ids?, type? (dropShadow|innerShadow|layerBlur|backgroundBlur|noise|texture|glass), effect? {..}}",
+            "{ids?, type? (dropShadow|innerShadow|layerBlur|backgroundBlur|noise|texture|glass|transform3D), effect? {..}}",
             true,
             effect_add
         ),
@@ -471,13 +471,19 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("effect.set", "Set effect", "{ids?, index, effect {..}}", true, |s, p| {
             let i = req_index("effect.set", p, "index")?;
             let e = super::props::effect_from("effect.set", p, "effect")?.ok_or_else(|| bad("effect.set", "`effect` required"))?;
-            for id in req_targets("effect.set", s, p)? {
+            let mut warnings = Vec::new();
+            let targets = req_targets("effect.set", s, p)?;
+            for &id in &targets {
+                props::refuse_effect_on_preserved_3d("effect.set", s, id, &e)?;
+            }
+            for id in targets {
                 let n = s.doc_mut()?.get_mut(id)?;
                 if let Some(slot) = n.effects.get_mut(i) {
                     *slot = e.clone();
                 }
+                warnings.extend(s.doc_mut()?.enforce_preserve_3d_upwards(id));
             }
-            ok()
+            if warnings.is_empty() { ok() } else { Ok(json!({"ok": true, "warnings": warnings})) }
         }),
         spec!("effect.copy", "Copy effect", "{id?, index? (default the top effect)}", false, effect_copy),
         spec!("effect.paste", "Paste effect", "{ids?, index? (replace the effect there; without: add one)}", true, effect_paste),

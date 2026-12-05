@@ -479,6 +479,19 @@ pub fn properties_with(doc: &Document, id: NodeId, fmt: ColorFormat) -> Vec<Sect
                     pct(g.splay)
                 ),
             ),
+            EffectKind::Transform3D(t) => prop(
+                "3D transform",
+                format!(
+                    "X {}° Y {}° Z {}° depth {} origin {}% {}%{}",
+                    num(t.rotation[0]),
+                    num(t.rotation[1]),
+                    num(t.rotation[2]),
+                    num(t.depth),
+                    pct(t.origin[0]),
+                    pct(t.origin[1]),
+                    if t.backface { "" } else { ", backface hidden" }
+                ),
+            ),
         })
         .collect();
     if !effects.is_empty() {

@@ -1076,6 +1076,7 @@ impl<'a> Exporter<'a> {
                         json!({"id": id, "type": "background-blur", "value": num(b.radius), "hidden": !effect.visible}),
                     );
                 }
+                EffectKind::Transform3D(_) => self.warn("3D transform effects have no Penpot equivalent and were left out"),
                 _ => self.warn("Noise, texture and glass effects have no Penpot equivalent and were left out"),
             }
         }

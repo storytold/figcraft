@@ -18,6 +18,7 @@ mod autopan;
 mod background;
 mod builder;
 mod drag_sprite;
+mod gizmo3d;
 pub(crate) mod input;
 pub(crate) use input::release_fields_for_press;
 mod outline;
@@ -98,6 +99,9 @@ pub struct CanvasState {
     /// The share of the canvas no render covered last frame: the page background showed there.
     pub uncovered: f32,
     dragging: bool,
+    /// The 3D gizmo drag under way: which ring turns, and where the pointer last applied it
+    /// ([`gizmo3d::Drag`]).
+    pub(crate) gizmo3d: Option<gizmo3d::Drag>,
     space_pan: bool,
     middle_pan: Option<(Pos2, f64, f64)>,
     /// The zoom tool (Z held): zooming out (Alt) or in, and where its drag started.
@@ -193,6 +197,7 @@ impl Default for CanvasState {
             refine_latency_ms: None,
             uncovered: 0.0,
             dragging: false,
+            gizmo3d: None,
             space_pan: false,
             middle_pan: None,
             cursor: None,
@@ -604,6 +609,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     }
     crate::dev_mode::draw(app, &painter);
     crate::handles::draw(app, &painter);
+    gizmo3d::draw(app, &painter);
     crate::board_facilitate::badges(app, &painter);
     crate::board_bar::stamp_author(app, &painter, ctx.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p)));
     crate::board_bar::show(app, &ctx);
@@ -736,6 +742,9 @@ mod builder_poly_tests;
 
 #[cfg(test)]
 mod outline_tests;
+
+#[cfg(test)]
+mod gizmo3d_tests;
 
 #[cfg(test)]
 mod panel_nodes_tests;

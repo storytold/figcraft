@@ -213,7 +213,7 @@ pub fn splat_fills(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine) -> bool {
 pub fn splat_subtree(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, clip: Option<Rect>, alpha: f32, depth: usize) {
     let toned = crate::draw::toned(ctx, n);
     let n = toned.as_deref().unwrap_or(n);
-    if depth > 256 || ctx.skip.contains(&n.id) || !n.visible || n.is_mask {
+    if depth > 256 || ctx.skip.contains(&n.id) || !n.visible || n.is_mask || n.transform_3d_hidden() {
         return;
     }
     // Sides shared with a sibling on whole pixels, as drawn exactly (#544); not under a
@@ -247,7 +247,7 @@ pub fn splat_subtree(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, clip: Op
             clip
         };
         for c in n.paint_order().filter_map(|c| ctx.bounds.node(ctx.doc, c)) {
-            splat_subtree(ctx, pix, c, xf * c.transform, clip, alpha, depth + 1);
+            splat_subtree(ctx, pix, c, xf * c.render_transform(), clip, alpha, depth + 1);
         }
     }
     if n.has_visible_stroke() && !matches!(n.kind, NodeKind::Text(_)) {

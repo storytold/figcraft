@@ -33,7 +33,7 @@ pub fn thumbnail(doc: &Document) -> Option<Vec<u8>> {
         })
         .or_else(|| {
             let page = doc.first_page()?;
-            render(page, doc.page_content_bounds(page)?, None)
+            render(page, doc.page_render_bounds(page)?, None)
         })
 }
 

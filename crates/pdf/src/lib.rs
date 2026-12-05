@@ -39,7 +39,7 @@ mod raster;
 mod text;
 
 use figcraft_doc::{Document, NodeId, PrintSettings};
-use figcraft_geom::{Affine, Rect};
+use figcraft_geom::{Affine, Mat4, Rect, SceneXf};
 
 /// Export settings.
 #[derive(Clone, Debug)]
@@ -203,8 +203,11 @@ fn write_inner(doc: &Document, pages: &[(Vec<NodeId>, Rect)], opts: &PdfOptions)
         // Nothing is drawn past the bleed (the marks live there).
         let clipped = print.extends_page() && sheet.push_bleed_clip(&mut s);
         for id in ids {
-            let parent_xf = doc.node(*id).and_then(|n| n.parent).map(|p| doc.world_transform(p)).unwrap_or(Affine::IDENTITY);
-            ex.node(&mut s, *id, ex.page_origin * parent_xf, 0, false);
+            let parent = match doc.parent_scene_transform(*id) {
+                SceneXf::Flat(a) => SceneXf::Flat(ex.page_origin * a),
+                SceneXf::Space(m) => SceneXf::Space(Mat4::from_affine(ex.page_origin) * m),
+            };
+            ex.node(&mut s, *id, parent, 0, false);
         }
         if clipped {
             s.pop();
@@ -237,3 +240,5 @@ mod pattern_depth_tests;
 mod print_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod transform3d_tests;

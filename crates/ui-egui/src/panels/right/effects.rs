@@ -1,4 +1,7 @@
+use figcraft_doc::Transform3D;
+
 use super::menu::{context_popup, menu_check, menu_item, menu_popup, row, row_context_menu, row_rect, row_target};
+use super::transform3d_panel;
 use super::{
     Blur, BlurType, Document, Effect, EffectKind, FieldEdit, FigApp, Glass, GridAlign, GridKind, Icon, Id, LayoutGrid, Lead, ListDrag,
     MAX_BLUR_RADIUS, NodeId, Noise, NoiseMode, Paint, Sense, Shadow, StyleSlot, Texture, Ui, VariableType, common, icons, json, move_flags,
@@ -12,10 +15,13 @@ pub(crate) fn effects(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[Node
     let ids = sel.to_vec();
     let list = common(doc, sel, |n| n.effects.clone());
     let empty = list.as_ref().is_none_or(|l| l.is_empty());
+    // A layer that preserves 3D only takes 3D effects; its add and type menus offer those alone.
+    let restricted = ids.iter().any(|id| doc.preserves_3d_children(*id));
     let (clicked, header) = widgets::section_header_resp(ui, tr("Effects"), &[(Icon::Styles, tr("Styles")), (Icon::Plus, tr("Add effect"))], empty);
     if let Some(i) = clicked {
         if i == 1 {
-            app.run("effect.add", json!({"ids": ids, "type": "dropShadow"}));
+            let ty = if restricted { "transform3D" } else { "dropShadow" };
+            app.run("effect.add", json!({"ids": ids, "type": ty}));
         } else {
             style_picker::open(app, ui, &ids, StyleSlot::Effect);
         }
@@ -27,7 +33,15 @@ pub(crate) fn effects(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[Node
         }
     });
     style_picker::chip(app, ui, doc, &ids, StyleSlot::Effect);
-    let Some(list) = list else { return };
+    preserve_3d_section(app, ui, doc, &ids);
+    let Some(list) = list else {
+        // The selected layers' effect lists differ, so no shared rows show. A 3D panel opened
+        // from a shared row stays open and reads each layer's own effect for its values.
+        if let Some(i) = transform3d_panel::open_index(ui.ctx(), doc, sel) {
+            transform3d_panel::show(app, ui.ctx(), doc, sel, i, None);
+        }
+        return;
+    };
     let mut drag = ListDrag::new(ui, "effects");
     let mut removed = None;
     let selected_row = crate::theme::Tokens::get(ui.ctx()).selected_row;
@@ -44,6 +58,9 @@ pub(crate) fn effects(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[Node
             let resp = widgets::dropdown(ui, tr(e.label()), w, None);
             menu_popup(&resp).show(|ui| {
                 for (l, ty) in Effect::TYPES {
+                    if restricted && !Effect::of_type(ty).is_some_and(|e| e.kind.is_3d()) {
+                        continue;
+                    }
                     if menu_item(ui, tr(l), "")
                         && let Some(ne) = Effect::of_type(ty)
                     {
@@ -81,7 +98,12 @@ pub(crate) fn effects(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[Node
             }
         });
         if open {
-            effect_settings(app, ui, &ids, i, e);
+            // The 3D transform's settings are the floating panel over the canvas; the inline
+            // fields are the fallback when the window leaves no room to float it.
+            let floating = matches!(e.kind, EffectKind::Transform3D(_)) && transform3d_panel::show(app, ui.ctx(), doc, sel, i, Some(header));
+            if !floating {
+                effect_settings(app, ui, &ids, i, e);
+            }
         }
         if drag.row_clicked(ui, i, header, header.with_max_y(ui.cursor().min.y.max(header.max.y)), || tr(e.label()).to_string()) {
             crate::property_rows::click(app, PropertyKind::Effect, i, &ids, header);
@@ -108,12 +130,42 @@ pub(crate) fn effects(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[Node
     }
 }
 
+/// The **Preserve 3D** subsection: shown for selected layers that contain a 3D-transformed
+/// descendant. On keeps the children in this layer's 3D space (and limits it to 3D effects);
+/// off flattens them onto its plane.
+fn preserve_3d_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
+    let applicable: Vec<NodeId> =
+        sel.iter().copied().filter(|id| doc.node(*id).is_some_and(|n| !n.is_page()) && doc.has_3d_descendant(*id)).collect();
+    if applicable.is_empty() {
+        return;
+    }
+    widgets::section_header(ui, tr("Preserve 3D"), &[], false);
+    let values: Vec<bool> = applicable.iter().filter_map(|id| doc.node(*id)).map(|n| n.preserve_3d).collect();
+    let state = values.first().copied().filter(|first| values.iter().all(|v| v == first));
+    row(ui, 32.0, |ui| {
+        let label = match state {
+            Some(true) => tr("Keep nested layers 3D"),
+            Some(false) => tr("Turn into flat plane"),
+            None => tr("Mixed"),
+        };
+        if transform3d_panel::switch(ui, state, label, "preserve3d") {
+            let on = state.is_none_or(|v| !v);
+            app.run("node.set", json!({"ids": applicable, "props": {"preserve3D": on}}));
+        }
+    });
+}
+
 /// Salt of the flags that keep effect rows' settings open.
 const FX_OPEN: &str = "fx_open";
 
 /// Whether effect `i`'s settings are open in the Design panel.
 pub(crate) fn effect_open(ctx: &egui::Context, i: usize) -> bool {
     ctx.data(|d| d.get_temp::<bool>(Id::unique((FX_OPEN, i)))).unwrap_or(false)
+}
+
+/// Open or close effect `i`'s settings (the floating 3D panel closes through this too).
+pub(crate) fn set_effect_open(ctx: &egui::Context, i: usize, open: bool) {
+    ctx.data_mut(|d| d.insert_temp(Id::unique((FX_OPEN, i)), open));
 }
 
 /// A number field of effect `i` that can be bound to a variable (`effects/<i>/<prop>`).
@@ -136,8 +188,9 @@ fn fx_field_in(
     crate::variable_ui::number_field(app, ui, ids, &format!("effects/{i}/{prop}"), Id::unique(("fx", prop, i)), lead, value, suffix, width)
 }
 
-/// Draw type-specific effect fields for shadows, blurs, noise, texture and glass, using live
-/// scrub edits that stay one undo step and bindable colour fields.
+/// Draw type-specific effect fields for shadows, blurs, noise, texture, glass and the 3D
+/// transform's inline fallback (the floating panel is the usual path; see `transform3d_panel`),
+/// using live scrub edits that stay one undo step and bindable colour fields.
 fn effect_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &Effect) {
     let half = widgets::col_width(ui.available_width());
     let set = |app: &mut FigApp, e2: Effect, scrub: Option<bool>| {
@@ -340,6 +393,44 @@ fn effect_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &
             row(ui, 32.0, |ui| {
                 let ed = fx_field_in(app, ui, ids, i, "splay", Lead::Text(tr("Splay")), pct(g.splay), "%", half);
                 edit(app, ed, &|v| with(&|gl| gl.splay = unit(v)));
+            });
+        }
+        EffectKind::Transform3D(t) => {
+            let with = |f: &dyn Fn(&mut Transform3D)| {
+                tweaked(e, |k| {
+                    if let EffectKind::Transform3D(t2) = k {
+                        f(t2);
+                    }
+                })
+            };
+            // The origin labels need more room than half a column, so the pair fills the row.
+            let inner = ui.available_width() - widgets::PAD - widgets::PAD_RIGHT;
+            let third = ((inner - widgets::GUTTER * 2.0) / 3.0).max(40.0);
+            let pair = ((inner - widgets::GUTTER) / 2.0).max(40.0);
+            widgets::sublabels(ui, tr("Rotation"), None);
+            row(ui, 32.0, |ui| {
+                let ed = fx_field_in(app, ui, ids, i, "rotationX", Lead::Text("X"), Some(t.rotation[0]), "°", third);
+                edit(app, ed, &|v| with(&|t2| t2.rotation[0] = v));
+                let ed = fx_field_in(app, ui, ids, i, "rotationY", Lead::Text("Y"), Some(t.rotation[1]), "°", third);
+                edit(app, ed, &|v| with(&|t2| t2.rotation[1] = v));
+                let ed = fx_field_in(app, ui, ids, i, "rotationZ", Lead::Text("Z"), Some(t.rotation[2]), "°", third);
+                edit(app, ed, &|v| with(&|t2| t2.rotation[2] = v));
+            });
+            row(ui, 32.0, |ui| {
+                let ed = fx_field_in(app, ui, ids, i, "depth", Lead::Text(tr("Depth")), Some(t.depth), "", ui.available_width());
+                edit(app, ed, &|v| with(&|t2| t2.depth = v));
+            });
+            row(ui, 32.0, |ui| {
+                // The pivot is a percentage of the layer's own box; this slice keeps it in 0–100.
+                let ed = fx_field_in(app, ui, ids, i, "originX", Lead::Text(tr("Origin X")), Some(t.origin[0]), "%", pair);
+                edit(app, ed, &|v| with(&|t2| t2.origin[0] = v.clamp(0.0, 100.0)));
+                let ed = fx_field_in(app, ui, ids, i, "originY", Lead::Text(tr("Origin Y")), Some(t.origin[1]), "%", pair);
+                edit(app, ed, &|v| with(&|t2| t2.origin[1] = v.clamp(0.0, 100.0)));
+            });
+            row(ui, 32.0, |ui| {
+                if widgets::checkbox(ui, t.backface, tr("Show back face")) {
+                    set(app, with(&|t2| t2.backface = !t2.backface), None);
+                }
             });
         }
     }

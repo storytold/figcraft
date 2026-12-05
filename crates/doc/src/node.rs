@@ -4,7 +4,7 @@ use crate::NodeId;
 use crate::anim::motion::NodeMotion;
 use crate::props::{
     AutoLayout, ChildLayout, Constraints, Corners, Effect, EffectKind, ExportSetting, LayoutGrid, SPREAD_MITER_LIMIT, Shadow, StrokeAlign, StrokeCap,
-    StrokeProps,
+    StrokeProps, Transform3D,
 };
 use crate::proto::{Interaction, Overflow, ScrollPosition};
 use crate::shared::Shared;
@@ -12,7 +12,7 @@ use crate::styles::{CollectionId, ModeId, StyleRefs, VariableId};
 use crate::text::TextData;
 use crate::vector::VectorNetwork;
 use figcraft_color::{BlendMode, Color, Paint};
-use figcraft_geom::Affine;
+use figcraft_geom::{Affine, Mat4, SceneXf};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -489,6 +489,11 @@ pub struct Node {
     pub stroke: StrokeProps,
     #[serde(default, skip_serializing_if = "is_default")]
     pub effects: Vec<Effect>,
+    /// Keep this layer's 3D descendants in its own 3D space instead of flattening them onto its
+    /// plane. A layer that preserves 3D is limited to 3D effects (3D transform, and later
+    /// Perspective). Defaults on; files written before it read as on.
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub preserve_3d: bool,
     #[serde(default, skip_serializing_if = "is_default")]
     pub corners: Corners,
     #[serde(default, skip_serializing_if = "is_default")]
@@ -770,6 +775,7 @@ impl Node {
             strokes,
             stroke,
             effects: Vec::new(),
+            preserve_3d: true,
             corners,
             constraints: Constraints::default(),
             layout: None,
@@ -827,6 +833,75 @@ impl Node {
 
     pub fn is_page(&self) -> bool {
         matches!(self.kind, NodeKind::Page { .. })
+    }
+
+    /// The first visible 3D transform effect on this node, if any. A node with several 3D effects
+    /// uses the first; they are not composed (see [`Transform3D`]).
+    pub fn transform_3d(&self) -> Option<&Transform3D> {
+        self.effects.iter().filter(|e| e.visible).find_map(|e| match &e.kind {
+            EffectKind::Transform3D(t) => Some(t),
+            _ => None,
+        })
+    }
+
+    /// Whether this node has a visible 3D transform effect: the first one [`Node::transform_3d`]
+    /// returns.
+    pub fn has_visible_3d(&self) -> bool {
+        self.transform_3d().is_some()
+    }
+
+    /// The orthographic affine this node's 3D transform effect projects onto its local plane;
+    /// [`Affine::IDENTITY`] when it has none.
+    pub fn transform_3d_affine(&self) -> Affine {
+        match self.transform_3d() {
+            Some(t) => figcraft_geom::transform_3d_affine(t.rotation, t.depth, t.origin, self.width, self.height),
+            None => Affine::IDENTITY,
+        }
+    }
+
+    /// The projected local Z of the layer's centre; 0 without a visible 3D effect. A larger value
+    /// is nearer the viewer, so a depth order draws it later.
+    pub fn transform_3d_center_z(&self) -> f64 {
+        match self.transform_3d() {
+            Some(t) => {
+                let (x, y) = (self.width / 2.0, self.height / 2.0);
+                figcraft_geom::transform_3d_z(t.rotation, t.depth, t.origin, self.width, self.height, x, y)
+            }
+            None => 0.0,
+        }
+    }
+
+    /// This node's own transform as a renderer draws it: its ordinary 2D transform outside its 3D
+    /// effect, which acts in the node's local space.
+    pub fn render_transform(&self) -> Affine {
+        self.transform * self.transform_3d_affine()
+    }
+
+    /// This node's local→parent transform as a 4×4 matrix, keeping Z so a parent that preserves
+    /// 3D can compose it before projecting.
+    pub fn render_matrix_3d(&self) -> Mat4 {
+        let lift = Mat4::from_affine(self.transform);
+        match self.transform_3d() {
+            Some(t) => lift * figcraft_geom::transform_3d_matrix(t.rotation, t.depth, t.origin, self.width, self.height),
+            None => lift,
+        }
+    }
+
+    /// Whether this node's 3D effect shows nothing at the already-composed `content` transform:
+    /// the back face is turned away and the effect hides it, or the composed face is edge-on. A
+    /// node without a 3D effect never hides this way.
+    pub fn transform_3d_hidden_in(&self, content: Affine) -> bool {
+        let Some(t) = self.transform_3d() else { return false };
+        let determinant = content.determinant();
+        (!t.backface && determinant < 0.0) || determinant.abs() < EDGE_ON_EPSILON
+    }
+
+    /// Whether this node's 3D effect shows nothing: the back face is turned away and the effect
+    /// hides it, or the projected face is edge-on.
+    pub fn transform_3d_hidden(&self) -> bool {
+        let Some(t) = self.transform_3d() else { return false };
+        (!t.backface && figcraft_geom::transform_3d_is_back_facing(t.rotation))
+            || figcraft_geom::transform_3d_determinant(t.rotation).abs() < EDGE_ON_EPSILON
     }
 
     /// A board object selected and moved as a whole (a sticky, a shape with text, a stamp…).
@@ -1149,6 +1224,34 @@ impl Node {
 /// The most one effect's reach counts for (document units) when reaches are added up: far past any
 /// canvas, and a sum of any number of them (or of their squares) stays finite.
 const MAX_EFFECT_REACH: f64 = 1e100;
+
+/// How close to zero a 3D effect's projected determinant counts as edge-on: the face shows no
+/// area, so nothing is drawn.
+const EDGE_ON_EPSILON: f64 = 1e-6;
+
+/// Node `n`'s projected content transform and the scene its children draw in, given the scene its
+/// parent established.
+///
+/// A flat parent projects `n`'s own 3D effect as before. A preserved (`Space`) parent composes
+/// `n`'s matrix in 3D and projects once, so Z survives until the layer is actually drawn. A node
+/// with `preserve_3d` passes the composed space on; one without flattens its children onto its own
+/// projected plane.
+pub fn node_scene_xf(parent: SceneXf, n: &Node) -> (Affine, SceneXf) {
+    let matrix = n.render_matrix_3d();
+    match parent {
+        SceneXf::Flat(p) => {
+            let content = p * matrix.project();
+            let children = if n.preserve_3d { SceneXf::Space(Mat4::from_affine(p) * matrix) } else { SceneXf::Flat(content) };
+            (content, children)
+        }
+        SceneXf::Space(space) => {
+            let composed = space * matrix;
+            let content = composed.project();
+            let children = if n.preserve_3d { SceneXf::Space(composed) } else { SceneXf::Flat(content) };
+            (content, children)
+        }
+    }
+}
 
 /// How many times its radius a drop shadow's blur reaches past the shape when everything it paints
 /// counts: three standard deviations of a blur whose deviation is half the radius.

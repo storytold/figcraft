@@ -348,7 +348,7 @@ pub fn outline_caster(doc: &Document, n: &Node) -> Option<Vec<Outline>> {
 /// Whether everything the children of frame `n` paint (effects and all) lies inside its box, its
 /// rounded corners cut off: they then add nothing to the pixels its fill covers.
 fn children_within(doc: &Document, n: &Node) -> bool {
-    let world = doc.world_transform(n.id);
+    let world = doc.world_render_transform(n.id);
     let det = world.determinant();
     if !(det.is_finite() && det.abs() > 1e-12) {
         return false;

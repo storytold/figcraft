@@ -167,6 +167,7 @@ fn encode_one_node(node: &Node, pos: String, seen: &HashMap<NodeId, &Node>, inte
     if let Some(src_id) = node.source
         && let Some(src) = seen.get(&src_id)
         && src.motion == node.motion
+        && src.preserve_3d == node.preserve_3d
     {
         let deltas = diff_mirror_fields(src, node, interner)?;
         return Ok(WireRecord::Mirror(Box::new(MirrorWire {
