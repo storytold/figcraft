@@ -4214,7 +4214,9 @@ fn paints(
                 // A Penpot image with keepAspectRatio=false stretches the full source
                 // rectangle into the layer. FigCraft's Crop mode with identity UV mapping
                 // is the native, editable representation (Fill would crop the edges).
-                let stretch = image.get("keepAspectRatio").and_then(Value::as_bool) == Some(false);
+                // Penpot writes the flag only when it keeps the aspect ratio, so an omitted
+                // one stretches too.
+                let stretch = image.get("keepAspectRatio").and_then(Value::as_bool) != Some(true);
                 let mut p = Paint::image(hash, if stretch { ImageScaleMode::Crop } else { ImageScaleMode::Fill });
                 if stretch && let PaintKind::Image(ref mut img) = p.kind {
                     img.crop = Some([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
@@ -4770,6 +4772,8 @@ mod tests {
         let file = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
         let page = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
         let shape = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+        let omitted = "cccccccc-cccc-cccc-cccc-ccccccccccc1";
+        let kept = "cccccccc-cccc-cccc-cccc-ccccccccccc2";
         let media = "dddddddd-dddd-dddd-dddd-dddddddddddd";
         let object = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee";
         let entries: Vec<(String, Vec<u8>)> = vec![
@@ -4790,7 +4794,23 @@ mod tests {
             (
                 format!("files/{file}/pages/{page}/{ROOT_ID}.json"),
                 serde_json::to_vec(&serde_json::json!({
-                    "id":ROOT_ID,"type":"frame","shapes":[shape]
+                    "id":ROOT_ID,"type":"frame","shapes":[shape, omitted, kept]
+                }))
+                .unwrap(),
+            ),
+            (
+                format!("files/{file}/pages/{page}/{omitted}.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "id":omitted,"type":"rect","name":"Omitted","width":320,"height":200,
+                    "fills":[{"fillImage":{"id":media,"width":1,"height":1},"fillOpacity":1}]
+                }))
+                .unwrap(),
+            ),
+            (
+                format!("files/{file}/pages/{page}/{kept}.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "id":kept,"type":"rect","name":"Kept","width":320,"height":200,
+                    "fills":[{"fillImage":{"id":media,"width":1,"height":1,"keepAspectRatio":true},"fillOpacity":1}]
                 }))
                 .unwrap(),
             ),
@@ -4820,9 +4840,16 @@ mod tests {
         let (doc, warnings) = import(&bytes).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(doc.images.len(), 1);
-        let node = doc.nodes().find(|n| n.name == "Stretched").unwrap();
-        assert!(matches!(node.fills.first().map(|p| &p.kind), Some(PaintKind::Image(img))
-            if img.scale_mode == ImageScaleMode::Crop && img.crop == Some([1.0,0.0,0.0,1.0,0.0,0.0])));
+        for name in ["Stretched", "Omitted"] {
+            let node = doc.nodes().find(|n| n.name == name).unwrap();
+            assert!(
+                matches!(node.fills.first().map(|p| &p.kind), Some(PaintKind::Image(img))
+                if img.scale_mode == ImageScaleMode::Crop && img.crop == Some([1.0,0.0,0.0,1.0,0.0,0.0])),
+                "{name}"
+            );
+        }
+        let node = doc.nodes().find(|n| n.name == "Kept").unwrap();
+        assert!(matches!(node.fills.first().map(|p| &p.kind), Some(PaintKind::Image(img)) if img.scale_mode == ImageScaleMode::Fill));
         assert!(doc.validate().is_empty());
     }
 
