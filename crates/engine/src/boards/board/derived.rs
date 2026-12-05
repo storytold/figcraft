@@ -43,10 +43,12 @@ pub(crate) fn settle_text(doc: &mut Document, before: &Document, touched: &BTree
 const MAX_SHAPE_HEIGHT: f64 = 100_000.0;
 
 /// Shape with text `id` as tall as its text needs at its width and text size, and never less than
-/// the height it was last given; it grows and shrinks downwards, its top staying put. A height that
-/// changed since `before` to other than what fitting gives was given by a person (a resize, a
-/// command) and becomes the one to keep; the one fitting gave (an edit from a live session, a
-/// paste) keeps the height that was given. Text that is not sized by its lines is left alone.
+/// the height it was last given; it grows and shrinks downwards, its top staying put. A resize
+/// marks the height it gives as `set_height` ([`crate::cmd::props::give_height`]), which a fitted
+/// shape never holds (it keeps one only below its height). Otherwise a height that changed since
+/// `before` to other than what fitting gives was given too; the one fitting gave (an edit from a
+/// live session, a paste) keeps the height that was given. Text that is not sized by its lines is
+/// left alone.
 fn fit_shape(doc: &mut Document, before: &Document, id: NodeId) {
     let Some(n) = doc.node(id) else { return };
     let Some(BoardItem::Shape { shape, set_height: stored }) = n.board else { return };
@@ -57,8 +59,9 @@ fn fit_shape(doc: &mut Document, before: &Document, id: NodeId) {
     let [top, right, bottom, left] = shape.text_insets();
     let room = 1.0 - top - bottom;
     let Some(text) = text_of(doc, id).and_then(|t| doc.node(t)) else { return };
-    // An empty shape needs no room (its caret's line may be taller than a small shape's room).
-    let need = if text.kind.text().is_none_or(|t| t.characters.trim().is_empty()) {
+    // An empty shape, or one with one blank line, needs no room (its caret's line may be taller
+    // than a small shape's room); blank lines below one another do.
+    let need = if text.kind.text().is_none_or(|t| t.characters.trim().is_empty() && !t.characters.contains('\n')) {
         0.0
     } else {
         let mut probe = text.clone();
@@ -70,9 +73,10 @@ fn fit_shape(doc: &mut Document, before: &Document, id: NodeId) {
         return;
     }
     let need = need.clamp(0.0, MAX_SHAPE_HEIGHT);
+    let given = stored.is_some_and(|s| (s - h).abs() <= 1e-6);
     let kept = stored.filter(|s| s.is_finite() && *s >= 0.0).unwrap_or(h);
     let resized = before.node(id).is_some_and(|b| (b.height - h).abs() > 1e-6);
-    let set = if resized && (h - kept.max(need)).abs() > 0.5 { h } else { kept };
+    let set = if given || (resized && (h - kept.max(need)).abs() > 0.5) { h } else { kept };
     let fit = set.max(need);
     let set_height = (fit > set + 1e-6).then_some(set);
     if (fit - h).abs() > 1e-6 {
