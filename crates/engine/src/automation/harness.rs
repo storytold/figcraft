@@ -265,8 +265,8 @@ fn inspect_codex_toml(text: &str) -> (bool, Option<u16>) {
     let mut attached_port = None;
     for raw_line in text.lines() {
         let line = raw_line.trim();
-        if line.starts_with('[') && line.ends_with(']') {
-            in_section = line == "[mcp_servers.figcraft]";
+        if let Some(figcraft) = is_figcraft_table(line) {
+            in_section = figcraft;
             continue;
         }
         if !in_section || line.starts_with('#') {
@@ -428,8 +428,8 @@ fn merge_codex_toml(existing: Option<&str>, cli_bin: &str, port: Option<u16>) ->
             }
             continue;
         }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            if trimmed == "[mcp_servers.figcraft]" {
+        if let Some(figcraft) = is_figcraft_table(trimmed) {
+            if figcraft {
                 in_figcraft = true;
                 if !replaced {
                     for bl in block.trim_end().lines() {
@@ -472,6 +472,61 @@ fn merge_codex_toml(existing: Option<&str>, cli_bin: &str, port: Option<u16>) ->
         return Err("couldn't read the existing `args` in [mcp_servers.figcraft]; the config was left unchanged".to_string());
     }
     Ok(result)
+}
+
+/// For a TOML table header line, whether it opens `[mcp_servers.figcraft]`; `None` for any other
+/// line. Headers may space their keys, quote them and end in a comment (`[ mcp_servers . "figcraft" ] # x`).
+fn is_figcraft_table(line: &str) -> Option<bool> {
+    let line = line.trim();
+    let (array, mut rest) = match line.strip_prefix("[[") {
+        Some(r) => (true, r),
+        None => (false, line.strip_prefix('[')?),
+    };
+    let mut keys: Vec<String> = Vec::new();
+    loop {
+        rest = rest.trim_start();
+        let key: String;
+        if let Some(r) = rest.strip_prefix('"') {
+            let mut out = String::new();
+            let mut chars = r.char_indices();
+            let mut end = None;
+            while let Some((i, c)) = chars.next() {
+                match c {
+                    '"' => {
+                        end = Some(i + 1);
+                        break;
+                    }
+                    // Escapes don't occur in our key; keeping the escaped character is enough to compare.
+                    '\\' => out.extend(chars.next().map(|(_, e)| e)),
+                    c => out.push(c),
+                }
+            }
+            rest = r.get(end?..)?;
+            key = out;
+        } else if let Some(r) = rest.strip_prefix('\'') {
+            let (k, after) = r.split_once('\'')?;
+            key = k.to_string();
+            rest = after;
+        } else {
+            let len = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')).unwrap_or(rest.len());
+            if len == 0 {
+                return None;
+            }
+            key = rest.get(..len)?.to_string();
+            rest = rest.get(len..)?;
+        }
+        keys.push(key);
+        rest = rest.trim_start();
+        match rest.strip_prefix('.') {
+            Some(r) => rest = r,
+            None => break,
+        }
+    }
+    let rest = rest.strip_prefix(if array { "]]" } else { "]" })?.trim_start();
+    if !(rest.is_empty() || rest.starts_with('#')) {
+        return None;
+    }
+    Some(!array && keys == ["mcp_servers", "figcraft"])
 }
 
 /// Follows one TOML value across lines: array brackets, ignoring those inside strings and comments.
@@ -636,6 +691,19 @@ command = "other"
         let one_line = "[mcp_servers.figcraft]\nargs = [\"a[b\"]\ncwd = \"/w\"\n\n[x]\ny = 1\n";
         let merged = merge_codex_toml(Some(one_line), "/bin/figcraft-cli", None).unwrap();
         assert!(merged.contains("cwd = \"/w\"") && merged.contains("[x]\ny = 1"), "{merged}");
+
+        // Valid header spellings are the same table: replaced in place, never a second one.
+        for header in ["[ mcp_servers.figcraft ]", "[mcp_servers . figcraft] # FigCraft", "[\"mcp_servers\".'figcraft']"] {
+            let existing = format!("{header}\ncommand = \"/old\"\ncwd = \"/w\"\n\n[x] # other\ny = 1\n");
+            assert!(inspect_codex_toml(&existing).0, "{header}");
+            let merged = merge_codex_toml(Some(&existing), "/bin/figcraft-cli", Some(47800)).unwrap();
+            assert_eq!(merged.matches("mcp_servers").count(), 1, "{merged}");
+            assert!(!merged.contains("/old") && merged.contains("cwd = \"/w\"") && merged.contains("[x] # other\ny = 1"), "{merged}");
+            assert_eq!(inspect_codex_toml(&merged), (true, Some(47800)));
+        }
+        for not_ours in ["[mcp_servers.figcraft.env]", "[[mcp_servers.figcraft]]", "[\"mcp_servers.figcraft\"]", "[\"a\", \"b\"]"] {
+            assert_ne!(is_figcraft_table(not_ours), Some(true), "{not_ours}");
+        }
 
         // An array that never closes is refused instead of eating the rest of the file.
         let broken = "[mcp_servers.figcraft]\nargs = [\"a\",\n\n[x]\ny = 1\n";
