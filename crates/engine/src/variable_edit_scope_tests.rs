@@ -70,17 +70,38 @@ fn a_variable_edit_resolves_the_layers_bound_to_it_and_its_alias_only() {
 }
 
 #[test]
-fn a_bound_child_keeps_its_value_when_a_bound_parent_resizes_it() {
-    let mut s = Session::new();
-    ex(&mut s, "variable.createCollection", json!({"name": "Size"}));
-    ex(&mut s, "variable.create", json!({"collection": "Size", "name": "a", "type": "number", "value": 100}));
-    ex(&mut s, "variable.create", json!({"collection": "Size", "name": "b", "type": "number", "value": 50}));
+fn a_colour_edit_leaves_the_bound_layers_inside_out() {
+    let (mut s, [brand, _, _]) = tokens();
     let f = NodeId(ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100}))["id"].as_u64().unwrap());
-    let c = NodeId(ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50, "parent": f.0}))["id"].as_u64().unwrap());
-    ex(&mut s, "node.set", json!({"id": c.0, "props": {"constraints": {"horizontal": "leftRight"}}}));
-    ex(&mut s, "variable.bind", json!({"ids": [f.0], "field": "width", "variable": "a"}));
-    ex(&mut s, "variable.bind", json!({"ids": [c.0], "field": "width", "variable": "b"}));
-    ex(&mut s, "variable.set", json!({"variable": "a", "value": 200}));
-    let doc = s.doc().unwrap();
-    assert!(doc.node(f).unwrap().width > doc.node(c).unwrap().width * 2.0, "the child stays at b");
+    ex(&mut s, "node.reparent", json!({"ids": [brand.0], "parent": f.0}));
+    let c = bound_rect(&mut s, "other");
+    ex(&mut s, "node.reparent", json!({"ids": [c.0], "parent": f.0}));
+    ex(&mut s, "variable.bind", json!({"ids": [f.0], "field": "fill", "variable": "brand"}));
+    let before = s.doc().unwrap().clone();
+    ex(&mut s, "variable.set", json!({"variable": "brand", "value": "#AA0000"}));
+    let scope = binding_scope(s.doc().unwrap(), &before, &Default::default()).unwrap();
+    assert!(scope.contains(&f) && scope.contains(&brand), "{scope:?}");
+    assert!(!scope.contains(&c), "{scope:?}");
+}
+
+#[test]
+fn a_bound_child_keeps_its_value_when_a_bound_parent_resizes_it() {
+    // The child made before its parent and moved in, too: parents resolve first.
+    for child_first in [false, true] {
+        let mut s = Session::new();
+        ex(&mut s, "variable.createCollection", json!({"name": "Size"}));
+        ex(&mut s, "variable.create", json!({"collection": "Size", "name": "a", "type": "number", "value": 100}));
+        ex(&mut s, "variable.create", json!({"collection": "Size", "name": "b", "type": "number", "value": 50}));
+        let rect = |s: &mut Session| NodeId(ex(s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50}))["id"].as_u64().unwrap());
+        let early = child_first.then(|| rect(&mut s));
+        let f = NodeId(ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100}))["id"].as_u64().unwrap());
+        let c = early.unwrap_or_else(|| rect(&mut s));
+        ex(&mut s, "node.reparent", json!({"ids": [c.0], "parent": f.0}));
+        ex(&mut s, "node.set", json!({"id": c.0, "props": {"constraints": {"horizontal": "leftRight"}}}));
+        ex(&mut s, "variable.bind", json!({"ids": [f.0], "field": "width", "variable": "a"}));
+        ex(&mut s, "variable.bind", json!({"ids": [c.0], "field": "width", "variable": "b"}));
+        ex(&mut s, "variable.set", json!({"variable": "a", "value": 200}));
+        let doc = s.doc().unwrap();
+        assert!(doc.node(f).unwrap().width > doc.node(c).unwrap().width * 2.0, "the child stays at b (made first: {child_first})");
+    }
 }

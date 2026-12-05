@@ -298,13 +298,23 @@ pub(crate) fn binding_scope(doc: &Document, before: &Document, touched: &BTreeSe
     // frame, and a large file's bound layers took seconds (#3027).
     if !revalued.is_empty() {
         let styles: BTreeSet<&str> = doc.styles.iter().filter(|s| s.bound.values().any(|v| revalued.contains(v))).map(|s| s.id.as_str()).collect();
-        let hit: Vec<NodeId> =
-            doc.nodes().filter(|n| n.bound.values().any(|v| revalued.contains(v)) || style_vars::uses_any(n, &styles)).map(|n| n.id).collect();
-        // A bound size resizes the layers inside by their constraints: their own bindings
-        // resolve again after it.
-        for id in hit {
+        // A bound size resizes the layer, and the layers inside it by their constraints: their own
+        // bindings resolve again after it.
+        const SIZES: &[&str] = &["width", "height", "w", "h", "minWidth", "maxWidth", "minHeight", "maxHeight"];
+        let mut resized = BTreeSet::new();
+        for n in doc.nodes() {
+            let mut fields = n.bound.iter().filter(|(_, v)| revalued.contains(*v)).map(|(f, _)| f.as_str()).peekable();
+            if fields.peek().is_none() && !style_vars::uses_any(n, &styles) {
+                continue;
+            }
+            out.insert(n.id);
+            if fields.any(|f| SIZES.contains(&f)) {
+                resized.insert(n.id);
+            }
+        }
+        // Each subtree once: one inside another resized layer is already in it.
+        for &id in resized.iter().filter(|i| !doc.ancestors(**i).iter().any(|a| resized.contains(a))) {
             out.extend(doc.subtree(id).into_iter().filter(|i| doc.node(*i).is_some_and(|n| !n.bound.is_empty())));
-            out.insert(id);
         }
     }
     Some(out)
