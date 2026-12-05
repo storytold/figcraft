@@ -1243,7 +1243,14 @@ variable, value}` sets a value, or with `expr` an expression computed when it ru
 `{type: "setVariableMode", collection, mode}` switches a collection's mode for the prototype (ids or
 names; modes chosen on layers inside the screen still win); `{type: "conditional", blocks:
 [{condition?, actions}]}` runs the first block whose condition holds (a block without one is the
-"else"). Expressions are `{value: {type: number|string|boolean|color|alias, value}}` (`alias` reads
+"else"). Videos: `{type: "video", dest, op, secs?}` plays the video of layer `dest` (`op`: `playPause`,
+`play`, `pause`, `muteUnmute`, `mute`, `unmute`, `skipForward`, `skipBackward` or `skipTo`; `secs`,
+0–86400, is how far a skip goes or where `skipTo` goes), and the triggers `{type: "afterVideoEnds"}`
+and `{type: "videoTime", secs}` fire on a layer with a video fill as its video comes round (each
+time round when it loops). `proto.videoPlayback {ids?, autoplay?, loop?, mute?}` sets a video
+fill's playback (all on by default) and answers `{autoplay, loop, mute, sound: false, note}`:
+FigCraft plays videos without sound, so mute is state only. The presenter's `ui.inspect` lists the
+videos on screen under `videos` (`time`, `playing`, `muted`). Expressions are `{value: {type: number|string|boolean|color|alias, value}}` (`alias` reads
 a variable) or `{op: {op, args}}` with `add` (text joins when a string is involved), `subtract`,
 `multiply`, `divide`, `equals`, `notEqual`, `less`, `lessOrEqual`, `greater`, `greaterOrEqual`,
 `and`, `or`, `not` and `negate`; `{inMode: {variable, mode}}` reads a variable's value in one mode
