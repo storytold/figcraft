@@ -634,12 +634,14 @@ fn group_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
     if list.is_empty() {
         return;
     }
-    // Escape cancels a group drag (and goes no further); so does one whose release the sidebar
-    // never saw.
-    if st.group_drag.is_some()
+    // Escape cancels a group drag or one from the table (and goes no further) before a row here
+    // takes its drop: the table, drawn after the sidebar, would see it too late. So does a drag
+    // whose release nothing saw.
+    if (st.group_drag.is_some() || !st.drag.is_empty())
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) || !(i.pointer.primary_down() || i.pointer.any_released()))
     {
         st.group_drag = None;
+        st.drag.clear();
     }
     let (pos, released) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.any_released()));
     let clip = ui.clip_rect();
@@ -787,8 +789,8 @@ fn group_renames(members: &[&Variable], g: &str, new: &str) -> Option<(String, V
 /// What dropping group `g` (of the variables `members`) on group `onto` in the sidebar does (""
 /// = All variables, the top level): the group's new path, which keeps its last part (the next free
 /// number when `onto` already holds that name), and each variable's (id, new name), deepest name
-/// first. None when it is already there, when `onto` is `g` or inside it, or when an inherited
-/// variable (named in the collection it extends) would move.
+/// first. None when it is already there, when `onto` is `g` or inside it, when an inherited
+/// variable (named in the collection it extends) would move, or when a new name would be too long.
 fn group_drop(members: &[&Variable], g: &str, onto: &str) -> Option<(String, Vec<(String, String)>)> {
     if onto == g || onto.starts_with(&format!("{g}/")) || group_of(g) == onto {
         return None;
@@ -805,7 +807,14 @@ fn group_drop(members: &[&Variable], g: &str, onto: &str) -> Option<(String, Vec
         return None;
     }
     moved.sort_by_key(|(_, rest)| std::cmp::Reverse(rest.len()));
-    Some((to.clone(), moved.into_iter().map(|(v, rest)| (v.id.clone(), format!("{to}/{rest}"))).collect()))
+    let moves: Vec<(String, String)> = moved.into_iter().map(|(v, rest)| (v.id.clone(), format!("{to}/{rest}"))).collect();
+    (!moves.iter().any(|(_, name)| too_long(name))).then_some((to, moves))
+}
+
+/// Whether `name` is longer than a variable's name can be: `variable.update` would cut it, so a
+/// drop refuses it instead.
+fn too_long(name: &str) -> bool {
+    name.chars().count() > figcraft_engine::cmd::variables::NAME_MAX
 }
 
 /// Rename group `g` of a collection (its variables `members`) to `new` (see [`group_renames`]):
@@ -1182,8 +1191,9 @@ fn drag_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, rows
 /// The commands that put the variables `ids` of `coll` in group `g` ("" = the top level), before
 /// variable `at` (or `after` it) when one is given, else where they are: a rename for each one that
 /// comes from another group, keeping the last part of its name (a name taken there gets the next
-/// free number), then the move, which keeps their stored order. None when nothing would change, or
-/// when an inherited variable (named in the collection it extends) would change group.
+/// free number), then the move, which keeps their stored order. None when nothing would change,
+/// when an inherited variable (named in the collection it extends) would change group, or when a
+/// new name would be too long.
 fn drop_plan(vars: &Variables, coll: &Collection, ids: &[String], g: &str, at: Option<(&Variable, bool)>) -> Option<Vec<Value>> {
     let stored: Vec<&Variable> = vars.variables.iter().filter(|v| v.collection == coll.id).collect();
     let moved = |v: &Variable| ids.contains(&v.id);
@@ -1206,6 +1216,9 @@ fn drop_plan(vars: &Variables, coll: &Collection, ids: &[String], g: &str, at: O
         let leaf = v.name.rsplit('/').next().unwrap_or(&v.name);
         let base = if g.is_empty() { leaf.to_string() } else { format!("{g}/{leaf}") };
         let name = unique(&base, |n| taken.iter().any(|t| t == n));
+        if too_long(&name) {
+            return None;
+        }
         steps.push(json!({"command": "variable.update", "params": {"variable": v.id, "name": name}}));
         taken.push(name);
     }
@@ -1934,6 +1947,24 @@ mod tests {
         assert_eq!(to, "brand 2");
         assert_eq!(moves, [("color/brand/primary".to_string(), "brand 2/primary".to_string())]);
         assert_eq!(dropped(&["color/brand/primary"], "color/brand", "color"), None, "already there");
+    }
+
+    #[test]
+    fn a_drop_that_would_make_a_name_too_long_to_keep_does_nothing() {
+        // A group whose path leaves room for a short name under it, not a longer one.
+        let deep = "b".repeat(figcraft_engine::cmd::variables::NAME_MAX - 3);
+        let (kept, cut) = (format!("{deep}/z"), "a/xyz");
+        assert_eq!(dropped(&[&kept, cut], "a", &deep), None, "a group would be cut");
+        let mut s = figcraft_engine::Session::new();
+        s.execute("variable.createCollection", &serde_json::json!({"name": "Theme"})).unwrap();
+        for n in [kept.as_str(), cut, "a/q"] {
+            s.execute("variable.create", &serde_json::json!({"collection": "Theme", "name": n, "type": "number", "value": 1})).unwrap();
+        }
+        let vars = &s.doc().unwrap().variables;
+        let id = |n: &str| vars.variables.iter().find(|v| v.name == n).unwrap().id.clone();
+        let coll = &vars.collections[0];
+        assert_eq!(super::drop_plan(vars, coll, &[id(cut)], &deep, None), None, "a variable would be cut");
+        assert!(super::drop_plan(vars, coll, &[id("a/q")], &deep, None).is_some(), "a short name fits");
     }
 
     #[test]

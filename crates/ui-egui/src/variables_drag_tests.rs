@@ -152,6 +152,22 @@ fn escape_cancels_a_variable_drag() {
     assert_eq!(names(&u), before);
 }
 
+#[test]
+fn escape_cancels_a_variable_drag_even_when_released_on_a_sidebar_group_at_once() {
+    let mut u = window(&[]);
+    let before = names(&u);
+    let (small, color) = (row(&mut u, "small"), side(&mut u, "color"));
+    u.drag_to(small, color);
+    u.frame(vec![
+        Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+        Event::PointerButton { pos: color, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+    ]);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert_eq!(names(&u), before);
+}
+
 /// The middle of the sidebar's row `label` (the leftmost text by that name: the table's group
 /// headings show some of the same names).
 fn side(u: &mut Ui, label: &str) -> Pos2 {
