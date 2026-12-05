@@ -24,17 +24,22 @@ pub fn is_project_file(path: &Path) -> bool {
 
 /// A folder id param: a string, or `null`/missing for the top level.
 fn folder_param(cmd: &str, s: &Session, p: &Value, key: &str) -> Result<Option<String>> {
-    match string(p, key) {
-        None => Ok(None),
-        Some(id) if s.projects.folder(&id).is_some() => Ok(Some(id)),
-        Some(id) => Err(bad(cmd, format!("no folder {id}"))),
+    match get(p, key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(id)) if s.projects.folder(id).is_some() => Ok(Some(id.clone())),
+        Some(Value::String(id)) => Err(bad(cmd, format!("no folder {id}"))),
+        // Anything else is a mistake, not the top level.
+        Some(_) => Err(bad(cmd, format!("`{key}` must be a folder id or null"))),
     }
 }
 
 /// `paths` (a list) or `path`: each one allowed to be read.
 fn paths_param(cmd: &str, p: &Value) -> Result<Vec<String>> {
     let list: Vec<String> = match get(p, "paths") {
-        Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+        // All or nothing: one entry that isn't a path refuses the whole list.
+        Some(Value::Array(a)) => {
+            a.iter().map(|v| v.as_str().map(str::to_string)).collect::<Option<_>>().ok_or_else(|| bad(cmd, "`paths` must be a list of paths"))?
+        }
         Some(_) => return Err(bad(cmd, "`paths` must be a list of paths")),
         None => vec![req_string(cmd, p, "path")?],
     };

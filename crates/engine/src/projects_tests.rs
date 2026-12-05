@@ -356,6 +356,28 @@ fn bad_parameters_are_refused_and_change_nothing() {
 }
 
 #[test]
+fn a_malformed_folder_or_path_list_is_refused_whole() {
+    let mut s = Session::empty();
+    let a = run(&mut s, "projects.createFolder", json!({"name": "A"}))["id"].as_str().unwrap().to_string();
+    let b = run(&mut s, "projects.createFolder", json!({"name": "B", "parent": a}))["id"].as_str().unwrap().to_string();
+    run(&mut s, "projects.moveFiles", json!({"paths": ["/w/a.figcraft", "/w/b.figcraft"], "folder": b}));
+    let before = s.projects.clone();
+    for (id, p) in [
+        // Not the top level: these would take B and its files out of A.
+        ("projects.moveFiles", json!({"paths": ["/w/a.figcraft"], "folder": {}})),
+        ("projects.moveFolder", json!({"id": b, "parent": 5})),
+        // One entry that isn't a path: nothing moves or goes.
+        ("projects.moveFiles", json!({"paths": ["/w/a.figcraft", 42]})),
+        ("projects.removeFiles", json!({"paths": ["/w/a.figcraft", null]})),
+    ] {
+        assert!(s.execute(id, &p).is_err(), "{id} {p}");
+    }
+    assert_eq!(s.projects, before);
+    // `null` still means the top level.
+    assert_eq!(run(&mut s, "projects.moveFiles", json!({"paths": ["/w/a.figcraft"], "folder": null}))["moved"], 1);
+}
+
+#[test]
 fn a_folder_on_disk_is_mirrored_without_touching_its_files() {
     let dir = temp_dir("import");
     let root = dir.join("CLIENTS");
