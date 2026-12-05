@@ -115,6 +115,7 @@ delta_fields! {
         DevResources(Vec<DevResource>) => dev_resources via eq_plain,
         Measurements(Vec<Measurement>) => measurements via eq_vec_exact,
         Board(Option<BoardItem>) => board via eq_opt_exact,
+        ShowMask(bool) => show_mask via eq_plain,
     ]
 }
 
@@ -145,6 +146,7 @@ fn every_node_field_visited(n: &Node) {
         clip: _,
         is_mask: _,
         mask_type: _,
+        show_mask: _,
         grids: _,
         guides: _,
         exports: _,

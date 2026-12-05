@@ -388,6 +388,7 @@ fn serialize_paint_and_layout_fields<S: SerializeMap>(map: &mut S, n: &Node) -> 
     emit_if(map, "clip", n.clip, &n.clip)?;
     emit_if(map, "is_mask", n.is_mask, &n.is_mask)?;
     emit_if(map, "mask_type", !MaskType::is_alpha(&n.mask_type), &n.mask_type)?;
+    emit_if(map, "show_mask", n.show_mask, &n.show_mask)?;
     emit_if(map, "grids", !n.grids.is_empty(), &n.grids)?;
     emit_if(map, "guides", !n.guides.is_empty(), &n.guides)?;
     emit_if(map, "exports", !n.exports.is_empty(), &n.exports)?;

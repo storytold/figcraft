@@ -504,7 +504,7 @@ impl W<'_> {
             return;
         }
         let Some(n) = self.doc.node(id) else { return };
-        if !n.visible || (n.is_mask && self.mask != Some(id)) {
+        if !n.visible || (n.is_mask && !n.show_mask && self.mask != Some(id)) {
             return;
         }
         // Its drop shadows as the renderer draws them: an unclipped frame's without their spread.
@@ -663,8 +663,11 @@ impl W<'_> {
         let kids = n.children.clone();
         for run in self.doc.paint_runs(n) {
             let Some(&c) = kids.get(run.start) else { continue };
-            if self.doc.node(c).is_some_and(|cn| cn.is_mask && cn.visible) {
-                let kind = self.doc.node(c).map(|mn| mn.mask_type).unwrap_or_default();
+            if let Some(cn) = self.doc.node(c).filter(|cn| cn.is_mask && cn.visible) {
+                let kind = cn.mask_type;
+                if cn.show_mask {
+                    self.node(c, xf, depth + 1);
+                }
                 self.open_mask(c, kind, xf, depth);
                 for k in kids.get(run.start + 1..run.end).unwrap_or(&[]) {
                     self.node(*k, xf, depth + 1);

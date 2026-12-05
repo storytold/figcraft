@@ -57,3 +57,15 @@ fn masks_survive_export_and_import() {
         assert_eq!(mask.mask_type, kind);
     }
 }
+
+#[test]
+fn a_shown_mask_draws_under_what_it_masks() {
+    let (mut d, g) = masked(MaskType::Alpha);
+    let m = d.node(g).unwrap().children[0];
+    d.get_mut(m).unwrap().show_mask = true;
+    let svg = export_svg(&d, &[g], &SvgOptions::default()).unwrap();
+    // Its paint is used in the mask and by the layer drawn before the masked group.
+    assert_eq!(svg.matches("url(#paint").count(), 2, "{svg}");
+    let body = &svg[..svg.find("<defs>").unwrap()];
+    assert!(body.find("url(#paint").unwrap() < body.find("mask=\"url(#").unwrap(), "{svg}");
+}

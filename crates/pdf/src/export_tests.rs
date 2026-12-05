@@ -301,3 +301,15 @@ fn an_oversized_link_is_dropped_before_it_is_copied_per_line() {
     let pdf = export_pdf(&d, &[f], &PdfOptions::default()).unwrap();
     assert_eq!(text(&pdf).matches("/Subtype/Link").count(), 0);
 }
+
+#[test]
+fn a_shown_mask_draws_as_a_layer_too() {
+    let curves = |show| {
+        let (mut d, f) = masked_doc(MaskType::Vector);
+        let m = d.nodes().find(|n| n.name == "Mask").map(|n| n.id).unwrap();
+        d.get_mut(m).unwrap().show_mask = show;
+        inflated(&export_pdf(&d, &[f], &PdfOptions::default()).unwrap()).matches(" c").count()
+    };
+    // The ellipse is drawn as well as clipped by.
+    assert!(curves(true) > curves(false));
+}

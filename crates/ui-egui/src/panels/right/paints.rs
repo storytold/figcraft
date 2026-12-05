@@ -50,6 +50,12 @@ pub(super) fn appearance(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[N
                 }
             });
         });
+        let shown = common(doc, sel, |n| n.show_mask);
+        row(ui, 32.0, |ui| {
+            if widgets::checkbox_tri(ui, shown, tr("Show mask")) {
+                app.set_props(&ids, json!({"showMask": shown != Some(true)}));
+            }
+        });
     }
     let op_of = |n: &Node| (f64::from(n.opacity) * 100.0).round();
     let op = common(doc, sel, op_of);
