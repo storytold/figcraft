@@ -130,3 +130,18 @@ fn each_group_takes_its_layers_place_in_its_own_container() {
         assert_eq!(doc.node(frame).unwrap().children, vec![blue]);
     }
 }
+
+#[test]
+fn a_layer_cut_inside_a_boolean_group_keeps_how_it_combined_there() {
+    let mut s = Session::new();
+    let base = id_of(&ex(&mut s, "shape.rectangle", json!({"x": -100, "y": -100, "width": 500, "height": 300}))["id"]).unwrap();
+    let (red, blue, bar) = scene(&mut s);
+    let outer = id_of(&ex(&mut s, "bool.subtract", json!({"ids": [base, red, blue, bar]}))["id"]).unwrap();
+    ex(&mut s, "bool.union", json!({"ids": [red]}));
+    let combines = |s: &Session, i: NodeId| s.doc().unwrap().node(i).unwrap().bool_op;
+    let (red_op, blue_op) = (combines(&s, red), combines(&s, blue));
+    assert_ne!(red_op, blue_op, "the red square adds to the outer group while the blue one cuts it");
+    let groups = ids(&ex(&mut s, "bool.subtractEach", json!({"ids": [bar, blue, red]})));
+    assert_eq!(s.doc().unwrap().node(outer).unwrap().children[1..], groups[..], "both results stay in the outer group");
+    assert_eq!((combines(&s, groups[0]), combines(&s, groups[1])), (red_op, blue_op), "each result combines the way its layer did");
+}
