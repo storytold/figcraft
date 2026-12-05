@@ -79,6 +79,12 @@ pub enum BoardItem {
     Tape {
         #[serde(default)]
         pattern: crate::TapePattern,
+        /// Its outline and print vectors (a plain strip has no print): what recolouring paints,
+        /// whatever they are named and whatever else is put inside.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outline: Option<NodeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        print: Option<NodeId>,
     },
 }
 
@@ -132,6 +138,13 @@ impl BoardItem {
             BoardItem::Label { connector } => {
                 if let Some(m) = map.get(connector) {
                     *connector = *m;
+                }
+            }
+            BoardItem::Tape { outline, print, .. } => {
+                for part in [outline, print].into_iter().flatten() {
+                    if let Some(m) = map.get(part) {
+                        *part = *m;
+                    }
                 }
             }
             _ => {}

@@ -33,8 +33,8 @@ fn tape_runs_from_its_start_to_its_end_at_any_angle_and_lets_what_is_under_it_sh
         let r = s.execute("board.tape", &json!({"x1": a.0, "y1": a.1, "x2": b.0, "y2": b.1, "pattern": "dots"})).unwrap();
         let t = id(&r, "id");
         let (start, end) = ends(&s, t);
-        assert!(near(start, Point::from(a)) && near(end, Point::from(b)), "{a:?} → {b:?}: {start:?} → {end:?}");
-        assert_eq!(node(&s, t).board, Some(BoardItem::Tape { pattern: TapePattern::Dots }));
+        assert!(near(start, Point::from(a)) && near(end, Point::from(b)), "{a:?} â†’ {b:?}: {start:?} â†’ {end:?}");
+        assert!(matches!(node(&s, t).board, Some(BoardItem::Tape { pattern: TapePattern::Dots, .. })));
         assert_eq!(s.selection(), vec![t]);
     }
     // See-through: no pixel of a strip is fully opaque.
@@ -57,8 +57,8 @@ fn the_tape_tool_lays_a_strip_along_a_drag_or_one_centred_on_a_click() {
     let t = tapes(&s);
     assert_eq!(t.len(), 1);
     let (a, b) = ends(&s, t[0]);
-    assert!(near(a, Point::new(10.0, 10.0)) && near(b, Point::new(10.0, 310.0)), "{a:?} → {b:?}");
-    assert_eq!(node(&s, t[0]).board, Some(BoardItem::Tape { pattern: TapePattern::Grid }));
+    assert!(near(a, Point::new(10.0, 10.0)) && near(b, Point::new(10.0, 310.0)), "{a:?} â†’ {b:?}");
+    assert!(matches!(node(&s, t[0]).board, Some(BoardItem::Tape { pattern: TapePattern::Grid, .. })));
     assert_eq!(s.ds().unwrap().history.undo.len(), steps + 1, "one undo step");
     // A click: a strip of some length, level, its middle at the click.
     s.execute("tool.tape", &json!({})).unwrap();
@@ -66,7 +66,7 @@ fn the_tape_tool_lays_a_strip_along_a_drag_or_one_centred_on_a_click() {
     s.pointer(&PointerEvent::at(PointerKind::Up, 500.0, 50.0, 1.0)).unwrap();
     let click = *tapes(&s).iter().find(|i| !t.contains(i)).expect("a click lays tape");
     let (a, b) = ends(&s, click);
-    assert!(b.x - a.x > 50.0 && (a.y - 50.0).abs() < 1e-6 && (b.y - 50.0).abs() < 1e-6, "{a:?} → {b:?}");
+    assert!(b.x - a.x > 50.0 && (a.y - 50.0).abs() < 1e-6 && (b.y - 50.0).abs() < 1e-6, "{a:?} â†’ {b:?}");
     assert!(near(a.midpoint(b), Point::new(500.0, 50.0)));
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
@@ -77,14 +77,14 @@ fn the_tape_tool_lays_a_strip_along_a_drag_or_one_centred_on_a_click() {
 fn a_drag_shorter_than_the_shortest_strip_at_high_zoom_lays_one_like_a_click() {
     let mut s = board();
     s.execute("tool.tape", &json!({})).unwrap();
-    // 10 screen pixels at 20× zoom: a drag, but half a unit on the page.
+    // 10 screen pixels at 20Ã— zoom: a drag, but half a unit on the page.
     s.pointer(&PointerEvent::at(PointerKind::Down, 50.0, 50.0, 20.0)).unwrap();
     s.pointer(&PointerEvent::at(PointerKind::Move, 50.5, 50.0, 20.0)).unwrap();
     s.pointer(&PointerEvent::at(PointerKind::Up, 50.5, 50.0, 20.0)).unwrap();
     let t = tapes(&s);
     assert_eq!(t.len(), 1);
     let (a, b) = ends(&s, t[0]);
-    assert!(near(a.midpoint(b), Point::new(50.0, 50.0)) && b.x - a.x > 50.0, "{a:?} → {b:?}");
+    assert!(near(a.midpoint(b), Point::new(50.0, 50.0)) && b.x - a.x > 50.0, "{a:?} â†’ {b:?}");
 }
 
 #[test]
@@ -107,17 +107,49 @@ fn tape_recolours_and_survives_saving() {
 }
 
 #[test]
-fn recolouring_tape_leaves_a_layer_put_inside_it_alone() {
+fn recolouring_tape_paints_its_own_parts_whatever_their_names_and_nothing_put_inside() {
     let mut s = board();
     let t = id(&s.execute("board.tape", &json!({"x1": 0, "y1": 0, "x2": 200, "y2": 0})).unwrap(), "id");
-    let r = s.execute("shape.rectangle", &json!({"x": 10, "y": 0, "width": 20, "height": 20, "parent": t, "props": {"fill": "#123456"}})).unwrap();
-    let inside = id(&r, "id");
-    // Put it first, where the outline was.
-    s.doc_mut().unwrap().get_mut(t).unwrap().children.retain(|k| *k != inside);
-    s.doc_mut().unwrap().get_mut(t).unwrap().children.insert(0, inside);
-    let before = node(&s, inside).fills;
+    let parts = node(&s, t).children;
+    for (k, name) in parts.iter().zip(["Edge", "Pattern"]) {
+        s.execute("node.set", &json!({"id": k, "props": {"name": name}})).unwrap();
+    }
+    // Layers put inside, first where the outline was: a vector named like a part, and a rectangle.
+    let mut inside = Vec::new();
+    for (cmd, p) in [
+        (
+            "vector.create",
+            json!({"points": [[0, 0], [20, 0], [20, 20]], "closed": true, "parent": t, "index": 0, "name": "Tape", "props": {"fill": "#123456"}}),
+        ),
+        (
+            "vector.create",
+            json!({"points": [[0, 0], [20, 0], [20, 20]], "closed": true, "parent": t, "index": 0, "name": "Print", "props": {"fill": "#123456"}}),
+        ),
+        ("shape.rectangle", json!({"x": 10, "y": 0, "width": 20, "height": 20, "parent": t, "index": 0, "props": {"fill": "#123456"}})),
+    ] {
+        inside.push(id(&s.execute(cmd, &p).unwrap(), "id"));
+    }
+    let fills = |s: &Session, ids: &[NodeId]| ids.iter().map(|k| node(s, *k).fills).collect::<Vec<_>>();
+    let (before_parts, before_inside) = (fills(&s, &parts), fills(&s, &inside));
     s.execute("board.setColor", &json!({"ids": [t], "color": "green"})).unwrap();
-    assert_eq!(node(&s, inside).fills, before);
+    assert!(fills(&s, &parts).iter().zip(&before_parts).all(|(a, b)| a != b), "renamed parts still recolour");
+    assert_eq!(fills(&s, &inside), before_inside, "what was put inside keeps its fill");
+    // A copy recolours its own parts, not the original's.
+    s.execute("edit.duplicate", &json!({"ids": [t]})).unwrap();
+    let copy = s.selection()[0];
+    let kept = fills(&s, &parts);
+    s.execute("board.setColor", &json!({"ids": [copy], "color": "blue"})).unwrap();
+    assert_eq!(fills(&s, &parts), kept, "the original keeps its colour");
+    let Some(BoardItem::Tape { outline: Some(o), .. }) = node(&s, copy).board else { panic!("a tape copy") };
+    assert!(node(&s, copy).children.contains(&o) && node(&s, o).fills != kept[0], "the copy's outline is its own, recoloured");
+}
+
+#[test]
+fn recolouring_tape_whose_parts_are_gone_is_refused() {
+    let mut s = board();
+    let t = id(&s.execute("board.tape", &json!({"x1": 0, "y1": 0, "x2": 200, "y2": 0, "pattern": "plain"})).unwrap(), "id");
+    s.execute("edit.delete", &json!({"ids": node(&s, t).children})).unwrap();
+    assert!(s.execute("board.setColor", &json!({"ids": [t], "color": "green"})).is_err());
 }
 
 #[test]

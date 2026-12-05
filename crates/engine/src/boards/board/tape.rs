@@ -17,9 +17,6 @@ use figcraft_color::Paint;
 
 /// How opaque tape is: what lies under it shows through.
 pub const TAPE_OPACITY: f32 = 0.8;
-/// The names of a strip's two vectors, which `board.setColor` recolours (nothing else inside it).
-const OUTLINE: &str = "Tape";
-const PRINT: &str = "Print";
 /// A drag shorter than this (screen pixels) is a click.
 const CLICK_PX: f64 = 4.0;
 
@@ -85,42 +82,49 @@ fn make(doc: &mut Document, page: NodeId, a: Point, b: Point, pattern: TapePatte
         n.fills.clear();
         n.clip = false;
         n.opacity = TAPE_OPACITY;
-        n.board = Some(BoardItem::Tape { pattern });
     })?;
-    for (name, path) in [(OUTLINE, tape_outline(len, TAPE_WIDTH)), (PRINT, pattern.path(len, TAPE_WIDTH))] {
+    let mut part = |name: &str, path: figcraft_geom::BezPath| -> Result<Option<NodeId>> {
         if path.elements().is_empty() {
-            continue;
+            return Ok(None);
         }
-        add(doc, id, NodeKind::Vector { network: VectorNetwork::from_path(&path).into() }, name, (0.0, 0.0), (len, TAPE_WIDTH), |n| {
+        let network = VectorNetwork::from_path(&path).into();
+        add(doc, id, NodeKind::Vector { network }, name, (0.0, 0.0), (len, TAPE_WIDTH), |n| {
             n.strokes.clear();
             // A strip resized by hand stretches its print with it.
             n.constraints = Constraints { horizontal: HConstraint::Scale, vertical: VConstraint::Scale };
-        })?;
-    }
+        })
+        .map(Some)
+    };
+    let outline = part("Tape", tape_outline(len, TAPE_WIDTH))?;
+    let print = part("Print", pattern.path(len, TAPE_WIDTH))?;
+    doc.get_mut(id)?.board = Some(BoardItem::Tape { pattern, outline, print });
     paint(doc, id, color)?;
     Ok(id)
 }
 
-/// Colour tape `id`: its outline takes `color`, its print a shade of it that shows on it.
-pub(super) fn paint(doc: &mut Document, id: NodeId, color: Color) -> Result<()> {
-    let print = if color.r + color.g + color.b > 1.2 {
+/// Colour tape `id`: its outline takes `color`, its print a shade of it that shows on it. Only
+/// the strip's own vectors (by id, whatever they are named) are painted, never a layer put inside
+/// it; false when neither is there any more.
+pub(super) fn paint(doc: &mut Document, id: NodeId, color: Color) -> Result<bool> {
+    let shade = if color.r + color.g + color.b > 1.2 {
         Color::new(color.r * 0.72, color.g * 0.72, color.b * 0.72, color.a)
     } else {
         Color::new(color.r + (1.0 - color.r) * 0.45, color.g + (1.0 - color.g) * 0.45, color.b + (1.0 - color.b) * 0.45, color.a)
     };
-    // Only the strip's own vectors: a layer someone put inside the frame keeps its fill.
-    for k in doc.get(id)?.children.clone() {
+    let n = doc.get(id)?;
+    let Some(BoardItem::Tape { outline, print, .. }) = n.board else { return Ok(false) };
+    let children = n.children.clone();
+    let mut painted = false;
+    for (part, fill) in [(outline, color), (print, shade)] {
+        // A stale id (the part deleted, or the strip copied without it) is never followed outside.
+        let Some(k) = part.filter(|k| children.contains(k)) else { continue };
         let n = doc.get_mut(k)?;
-        if !matches!(n.kind, NodeKind::Vector { .. }) {
-            continue;
-        }
-        match n.name.as_str() {
-            OUTLINE => n.fills = vec![Paint::solid(color)],
-            PRINT => n.fills = vec![Paint::solid(print)],
-            _ => {}
+        if matches!(n.kind, NodeKind::Vector { .. }) {
+            n.fills = vec![Paint::solid(fill)];
+            painted = true;
         }
     }
-    Ok(())
+    Ok(painted)
 }
 
 /// Where a strip laid with the tape tool runs: from the press to the pointer, at most

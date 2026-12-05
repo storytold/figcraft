@@ -83,7 +83,11 @@ pub(super) fn set_color(s: &mut Session, p: &Value) -> Result<Value> {
                 n.fills = vec![Paint::solid(color)];
                 n.strokes = vec![Paint::solid(line_shade(color))];
             }
-            BoardItem::Tape { .. } => super::tape::paint(doc, id, color)?,
+            BoardItem::Tape { .. } => {
+                if !super::tape::paint(doc, id, color)? {
+                    continue;
+                }
+            }
             BoardItem::Connector(_) | BoardItem::Ink => doc.get_mut(id)?.strokes = vec![Paint::solid(line_shade(color))],
             BoardItem::MindNode => {
                 let Some(text) = text_of(doc, id) else { continue };
