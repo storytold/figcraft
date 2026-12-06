@@ -33,7 +33,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "design.audit",
             "Check design",
-            "{scope?: selection|page|document (default: selection when something is selected, else page), ids?: [layer ids] (instead of scope), rules?: [rule ids], minSeverity?: low|medium|high (default low), preset?: recommended|strict|accessibility (default: the file's), modes?: {collection: mode} (resolve bound colours in these variable modes; the contrast check uses them), limit?: 1000-1000000 (nodes before the report says truncated; default 50000)} → {preset, grid, modes?, scope, score, counts: {high, medium, low}, byRule: {rule: count}, nodes, limit, findings: [{rule, severity, node, path, message, fixable, reason? (bound|modes|decision when not fixable), suggestion?}], truncated, unchecked: [{rule, reason, layers?}]}  reads the design and reports the AI-slop tells; changes nothing (unchecked names the rules the run could not check: truncated, a background sampling cap, or a measure cap)",
+            "{scope?: selection|page|document (default: selection when something is selected, else page), ids?: [layer ids] (instead of scope), rules?: [rule ids], minSeverity?: low|medium|high (default low), preset?: recommended|strict|accessibility (default: the file's), modes?: {collection: mode} (resolve bound colours in these variable modes; the contrast check uses them), limit?: 1000-1000000 (nodes before the report says truncated; default 50000)} → {preset, grid, modes?, scope, score, counts: {high, medium, low}, byRule: {rule: count}, nodes, limit, findings: [{rule, severity, node, path, message, fixable, reason? (bound|modes|decision when not fixable), suggestion?}], truncated, unchecked: [{rule, reason, layers?}]}  reads the design and reports the AI-slop tells; changes nothing (unchecked names the rules the run could not check: truncated, a background sampling cap, a measure cap, or unsupported text-layer blending)",
             false,
             audit_cmd
         ),
@@ -47,7 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "design.assert",
             "Assert design",
-            "{scope?: selection|page|document (default: selection when something is selected, else page), ids?: [layer ids] (instead of scope), rules?: [rule ids], preset?: recommended|strict|accessibility (default: the file's), modes?: {collection: mode} (resolve bound colours in these variable modes), failOn?: low|medium|high (default high), minScore?: 0-100 (default 0), limit?: 1000-1000000 (nodes before the audit says truncated; default 50000), allowSkipped?: bool (default false; passes a gate naming a rule the file disables or its preset excludes — never a truncated audit or a measure cap)} → {ok: true, score, counts}  fails with an error when a finding at or above failOn exists, the score is below minScore, or the audit could not check a rule it asked for (truncated at the node limit it ran with, past a measure cap, or skipped by the file's settings: what it did not reach is unchecked, so narrow the scope, filter the rules or raise `limit`); read-only, for CI",
+            "{scope?: selection|page|document (default: selection when something is selected, else page), ids?: [layer ids] (instead of scope), rules?: [rule ids], preset?: recommended|strict|accessibility (default: the file's), modes?: {collection: mode} (resolve bound colours in these variable modes), failOn?: low|medium|high (default high), minScore?: 0-100 (default 0), limit?: 1000-1000000 (nodes before the audit says truncated; default 50000), allowSkipped?: bool (default false; passes a gate naming a rule the file disables or its preset excludes — never a truncated audit, a measure cap, or unsupported text-layer blending)} → {ok: true, score, counts}  fails with an error when a finding at or above failOn exists, the score is below minScore, or the audit could not check a rule it asked for (truncated at the node limit it ran with, past a measure cap, unsupported text-layer blending, or skipped by the file's settings: what it did not reach is unchecked, so narrow the scope, filter the rules or raise `limit`); read-only, for CI",
             false,
             assert_cmd
         ),
@@ -207,7 +207,7 @@ fn assert_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         .unwrap_or_default();
     if !unchecked.is_empty() {
         return Err(EngineError::Other(format!(
-            "design review failed: the audit did not measure all of {} on this scope (past a sampling or per-run measure cap), so what it skipped is unchecked; audit a smaller scope, then assert again",
+            "design review failed: the audit did not measure all of {} on this scope (a sampling or per-run measure cap, or unsupported text-layer blending), so its evidence is incomplete; read the audit unchecked reasons and resolve them before asserting again",
             unchecked.join(", ")
         )));
     }

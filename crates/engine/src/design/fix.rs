@@ -85,12 +85,16 @@ fn tally(report: &Report, settings: &Settings) -> Value {
         counts[f.severity.index()] += 1;
     }
     let score = (100.0 - shown.iter().map(|f| f.severity.penalty()).sum::<f64>()).clamp(0.0, 100.0).round();
-    json!({
+    let mut summary = json!({
         "score": score,
         "counts": {"high": counts[2], "medium": counts[1], "low": counts[0]},
         "nodes": report.nodes,
         "findings": shown.len(),
-    })
+    });
+    if report.contrast_blended > 0 && settings.enabled("color.contrast") {
+        summary["unchecked"] = json!([{"rule":"color.contrast", "reason":"text-blend", "layers":report.contrast_blended}]);
+    }
+    summary
 }
 
 /// Apply one finding's repair. `None` when the layer is gone or the repair does not apply to it;

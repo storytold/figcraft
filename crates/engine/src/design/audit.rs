@@ -198,6 +198,8 @@ pub(crate) struct Report {
     pub(crate) frames_unmeasured: usize,
     /// Text layers whose background sampling reached its work cap.
     pub(crate) contrast_unchecked: usize,
+    /// Text layers whose blend mode is outside the solid-colour measurement model.
+    pub(crate) contrast_blended: usize,
 }
 
 /// A colour token's default-mode value, for the hardcoded-value check.
@@ -285,6 +287,7 @@ struct Ctx<'a> {
     /// Clip-holding frames seen past the clipping-measure cap.
     frames_unmeasured: usize,
     contrast_unchecked: usize,
+    contrast_blended: usize,
 }
 
 /// Walk `roots` and collect every finding. `design.audit` reports them; `design.fix` acts on the
@@ -317,6 +320,7 @@ pub(crate) fn collect(
         text_unmeasured: 0,
         frames_unmeasured: 0,
         contrast_unchecked: 0,
+        contrast_blended: 0,
     };
     for root in roots {
         ctx.walk(*root);
@@ -330,6 +334,7 @@ pub(crate) fn collect(
         text_unmeasured: ctx.text_unmeasured,
         frames_unmeasured: ctx.frames_unmeasured,
         contrast_unchecked: ctx.contrast_unchecked,
+        contrast_blended: ctx.contrast_blended,
     }
 }
 
@@ -374,14 +379,14 @@ pub(crate) fn run(
             unchecked.push(json!({"rule": r.id, "reason": "truncated"}));
         }
     } else {
-        for (rule, layers) in [
-            ("layout.text-overflow", report.text_unmeasured),
-            ("layout.clipped", report.frames_unmeasured),
-            ("color.contrast", report.contrast_unchecked),
+        for (rule, reason, layers) in [
+            ("layout.text-overflow", "measure-cap", report.text_unmeasured),
+            ("layout.clipped", "measure-cap", report.frames_unmeasured),
+            ("color.contrast", "backdrop-cap", report.contrast_unchecked),
+            ("color.contrast", "text-blend", report.contrast_blended),
         ] {
             if layers > 0 && settings.enabled(rule) {
-                unchecked
-                    .push(json!({"rule": rule, "reason": if rule == "color.contrast" { "backdrop-cap" } else { "measure-cap" }, "layers": layers}));
+                unchecked.push(json!({"rule": rule, "reason": reason, "layers": layers}));
             }
         }
     }
@@ -873,6 +878,12 @@ impl Ctx<'_> {
         if mixed_fills {
             return;
         }
+        // Match inspect.contrast: layer blending is outside the solid-colour model. Report
+        // incomplete evidence so an assertion cannot certify it or a fix recolour it by guess.
+        if !matches!(n.blend, BlendMode::Normal | BlendMode::PassThrough) {
+            self.contrast_blended += 1;
+            return;
+        }
         let modes = (!self.settings.modes.is_empty()).then_some(&self.settings.modes);
         let fg = match modes {
             Some(modes) => text_color_in(self.doc, n, t, modes),
@@ -1202,11 +1213,11 @@ fn solid_fill(n: &Node) -> Option<Color> {
     }
 }
 
-/// The colour a text layer's characters show in, when it is a single opaque solid paint.
+/// The colour a text layer's characters show in, with ordinary layer blending and a single opaque solid paint.
 pub(crate) fn text_color(n: &Node, t: &TextData) -> Option<Color> {
     let paints = t.style.fills.as_deref().unwrap_or(&n.fills);
     let p = paints.iter().rev().find(|p| p.visible)?;
-    if p.blend != BlendMode::Normal {
+    if !matches!(n.blend, BlendMode::Normal | BlendMode::PassThrough) || p.blend != BlendMode::Normal {
         return None;
     }
     if p.opacity < 0.95 {
@@ -1253,7 +1264,7 @@ fn solid_fill_in(doc: &Document, n: &Node, overrides: &BTreeMap<CollectionId, Mo
 fn text_color_in(doc: &Document, n: &Node, t: &TextData, overrides: &BTreeMap<CollectionId, ModeId>) -> Option<Color> {
     let paints = t.style.fills.as_deref().unwrap_or(&n.fills);
     let (index, p) = paints.iter().enumerate().rev().find(|(_, p)| p.visible)?;
-    if p.blend != BlendMode::Normal || p.opacity < 0.95 {
+    if !matches!(n.blend, BlendMode::Normal | BlendMode::PassThrough) || p.blend != BlendMode::Normal || p.opacity < 0.95 {
         return None;
     }
     let PaintKind::Solid { color } = &p.kind else { return None };
