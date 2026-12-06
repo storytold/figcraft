@@ -62,7 +62,7 @@ fn serve(stream: TcpStream, token: &str, roots: Arc<Roots>, checks: bool, ran: &
         let reply = if v["method"] == figcraft_engine::file_access::WITHIN_PROBE {
             match checks {
                 true => json!({"id": v["id"], "ok": true, "result": {"within": true}}),
-                false => json!({"id": v["id"], "ok": false, "error": "unknown method"}),
+                false => json!({"id": v["id"], "ok": false, "error": "unknown method `agent.within`"}),
             }
         } else {
             let (_, within) = figcraft_engine::file_access::unwrap_within(v["params"].clone());

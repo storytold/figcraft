@@ -179,6 +179,43 @@ fn a_stale_window_never_restores_agent_consent() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Windows that save at the same moment (each app process saves on its own) take turns: one that
+/// still holds the earlier consent, saving over and over while the refusal is saved, never writes
+/// over the refusal it didn't read.
+#[test]
+fn saves_at_the_same_time_keep_the_latest_consent() {
+    use crate::services::write_prefs;
+    let dir = root("consent-race");
+    let window = || {
+        let mut s = Session::empty();
+        s.prefs = Desktop::load_from(Some(dir.clone()), Arc::new(Mutex::new(None))).prefs.unwrap_or_default();
+        s
+    };
+    for _ in 0..5 {
+        let mut first = window();
+        first.execute("pref.agents", &json!({"connectAgents": true})).unwrap();
+        write_prefs(&dir, &first.prefs);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let mut other = window();
+        other.execute("pref.agents", &json!({"connectAgents": false})).unwrap();
+        let start = std::sync::Barrier::new(5);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    start.wait();
+                    for _ in 0..40 {
+                        write_prefs(&dir, &first.prefs);
+                    }
+                });
+            }
+            start.wait();
+            write_prefs(&dir, &other.prefs);
+        });
+        assert_eq!(window().prefs.connect_agents, Some(false), "the refusal stays");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #1290: the Linux portal opens every dialog where it likes, so the app keeps the folder itself.
 #[test]
 fn the_next_dialog_starts_in_the_folder_of_the_last_pick() {

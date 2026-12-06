@@ -538,8 +538,16 @@ pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::re
 /// The recent files are merged with the ones on disk ([`merged_recents`]), and the agent consent
 /// saved there stays unless `prefs` holds a newer change of it ([`Prefs::connect_agents_at`]):
 /// another app window's older copy never brings back consent the person took back, however often
-/// that window saves.
+/// that window saves. Reading, merging and writing hold a lock on `state.json.lock`, so saves from
+/// several app processes at once take turns and none writes over a change it didn't read.
 pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) {
+    let _lock = match lock_state(dir) {
+        Ok(lock) => Some(lock),
+        Err(e) => {
+            log::warn!("preferences: couldn't lock them in {} for saving, saving anyway: {e}", dir.display());
+            None
+        }
+    };
     let tmp = dir.join("state.json.tmp");
     let on_disk = read_state(dir);
     let mut kept = json!(prefs);
@@ -561,6 +569,15 @@ pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) {
     if let Err(e) = written {
         log::warn!("preferences: couldn't save them in {}: {e}", dir.display());
     }
+}
+
+/// The lock every preferences save holds while it reads, merges and writes `state.json`
+/// ([`write_prefs`]), across app processes; released when the file is dropped.
+fn lock_state(dir: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(dir)?;
+    let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(dir.join("state.json.lock"))?;
+    file.lock()?;
+    Ok(file)
 }
 
 /// Write `bytes` to `path`, owner read/write only on Unix from before the first byte (a leftover

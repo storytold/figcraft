@@ -150,11 +150,18 @@ pub struct Options {
 /// Whether the window `a` signed in to checks the roots each call carries
 /// (`figcraft_engine::file_access::WITHIN_PROBE`); a window from before that gets no call.
 fn checks_within(a: &mut Attached) -> Result<(), String> {
+    let older = || {
+        format!(
+            "the open {APP_NAME} window is older than figcraft-cli and can't keep calls inside the automation roots; update {APP_NAME}, or start `mcp` with --headless"
+        )
+    };
     match a.call(figcraft_engine::file_access::WITHIN_PROBE, serde_json::json!({})) {
         Ok(answer) if answer["within"] == true => Ok(()),
-        _ => Err(format!(
-            "the open {APP_NAME} window is older than figcraft-cli and can't keep calls inside the automation roots; update {APP_NAME}, or start `mcp` with --headless"
-        )),
+        Ok(_) => Err(older()),
+        // What an app from before the request answers (`control.rs`); anything else is the
+        // connection's own failure, said as it is.
+        Err(e) if e.starts_with("unknown method") => Err(older()),
+        Err(e) => Err(format!("can't reach the {APP_NAME} window: {e}")),
     }
 }
 
