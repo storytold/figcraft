@@ -139,3 +139,53 @@ fn ctrl_shift_l_on_a_panel_selected_locked_layer_unlocks_it() {
     assert!(!locked(&s, lk), "Lock/Unlock unlocks a locked layer");
     assert!(handle_at(s.doc().unwrap(), &[lk], Point::new(400.0, 0.0), 1.0).is_some(), "handles return");
 }
+
+#[test]
+fn ctrl_shift_l_keeps_the_selection_so_pressing_it_again_unlocks() {
+    let mut s = Session::new();
+    let (_f, _d, _lk, r) = scene(&mut s);
+    ex(&mut s, "select.set", json!({"ids": [r]}));
+    ex(&mut s, "object.toggleLock", json!({}));
+    assert!(locked(&s, r), "Lock/Unlock locks the selected layer");
+    assert_eq!(s.selection(), vec![r], "the locked layer stays selected");
+    ex(&mut s, "object.toggleLock", json!({}));
+    assert!(!locked(&s, r), "the same command unlocks it again");
+}
+
+#[test]
+fn unlock_all_frees_every_locked_layer_on_the_page_and_undoes() {
+    let mut s = Session::new();
+    let (f, d, lk, r) = scene(&mut s);
+    ex(&mut s, "object.toggleLock", json!({"ids": [d], "locked": true}));
+    ex(&mut s, "object.toggleLock", json!({"ids": [f], "locked": true}));
+    ex(&mut s, "object.unlockAll", json!({}));
+    assert!([f, d, lk, r].iter().all(|i| !locked(&s, *i)), "the frame, its nested child and the page layer are unlocked");
+    ex(&mut s, "edit.undo", json!({}));
+    assert!(locked(&s, f) && locked(&s, d) && locked(&s, lk), "undo locks them again");
+    ex(&mut s, "edit.redo", json!({}));
+    assert!(s.execute("object.unlockAll", &json!({})).is_err(), "with nothing locked it is refused, not a silent success");
+}
+
+#[test]
+fn an_instance_layer_unlocked_by_unlock_all_stays_unlocked_when_its_main_changes() {
+    let mut s = Session::new();
+    let f = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 100}))["id"]).unwrap();
+    let d = rect(&mut s, 20.0, 20.0, Some(f));
+    ex(&mut s, "object.toggleLock", json!({"ids": [d], "locked": true}));
+    let c = id_of(&ex(&mut s, "component.create", json!({"ids": [f]}))["id"]).unwrap();
+    // The main stays locked on its own page; the instance is on another.
+    ex(&mut s, "page.add", json!({}));
+    let i = id_of(&ex(&mut s, "instance.create", json!({"component": c, "x": 0, "y": 0}))["id"]).unwrap();
+    let doc = s.doc().unwrap();
+    let copy = doc.subtree(i).into_iter().find(|n| doc.node(*n).and_then(|n| n.source) == Some(d)).unwrap();
+    assert!(locked(&s, copy), "the copy takes the main's lock");
+    ex(&mut s, "object.unlockAll", json!({}));
+    assert!(!locked(&s, copy) && locked(&s, d), "only this page's layers are unlocked");
+    // An edit of the main that rebuilds the instance.
+    crate::components::FULL_REBUILD.with(|f| f.set(true));
+    ex(&mut s, "node.set", json!({"id": d, "props": {"opacity": 0.5}}));
+    crate::components::FULL_REBUILD.with(|f| f.set(false));
+    assert!(s.doc().unwrap().node(copy).unwrap().opacity < 1.0, "the instance was rebuilt from its main");
+    assert!(!locked(&s, copy), "the unlock survives the rebuild");
+    assert!(locked(&s, d), "the main keeps its own lock");
+}

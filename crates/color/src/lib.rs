@@ -16,7 +16,7 @@ mod named;
 mod profile;
 pub use blend::BlendMode;
 pub use hsx::*;
-pub use lch::{Lch, Oklch};
+pub use lch::{Lch, Oklch, oklab_cones, srgb_from_oklab_cones};
 pub use profile::{ColorProfile, ProfileConversion};
 
 /// A non-premultiplied sRGB colour with alpha, components in `0..=1`. Deserializes from

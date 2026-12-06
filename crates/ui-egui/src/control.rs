@@ -138,6 +138,9 @@ pub struct ControlRequest {
     /// The transport stops waiting after its timeout; discard requests still queued then. The UI
     /// passes the same gate to its screenshot's final commit.
     pub state: RequestGate,
+    /// The folders this request's files are confined to: an agent's, let in by the ArtCraft
+    /// Launcher's switch (#2740). `None`: the app's own roots, if it was started with any.
+    pub roots: Option<std::sync::Arc<figcraft_engine::file_access::Roots>>,
 }
 
 impl ControlRequest {
@@ -273,6 +276,8 @@ pub struct ShotRequest {
     pub id: Value,
     /// Where to write the PNG; `None`: return it as data.
     pub path: Option<String>,
+    /// The request's roots: the write is checked against them again when it happens.
+    pub roots: Option<std::sync::Arc<figcraft_engine::file_access::Roots>>,
     pub reply: std::sync::mpsc::Sender<ControlReply>,
     /// The transport's timeout and this request's final write share this gate.
     pub state: RequestGate,
@@ -370,7 +375,7 @@ fn reply(r: &mut ShotRequest, result: Result<Value, String>) {
 /// geometry from a stale pass.
 fn admit(app: &mut FigApp, r: ControlRequest, window: u64, now: f64) {
     let canceled = r.is_cancelled();
-    let ControlRequest { id, method: _, params, reply: tx, state } = r;
+    let ControlRequest { id, method: _, params, reply: tx, state, roots } = r;
     if app.capture.shots.len() >= MAX_SHOTS {
         if !canceled {
             let _ = tx.send(ControlReply { id, result: Err(format!("too many screenshots are pending (at most {MAX_SHOTS})")) });
@@ -378,6 +383,19 @@ fn admit(app: &mut FigApp, r: ControlRequest, window: u64, now: f64) {
         return;
     }
     let path = params.get("path").and_then(Value::as_str).map(str::to_string);
+    // The file is written frames later, outside the request's confinement: checked now.
+    let path = match (path, &roots) {
+        (Some(p), Some(roots)) => match roots.check(std::path::Path::new(&p), figcraft_engine::file_access::Access::Write) {
+            Ok(resolved) => Some(resolved.display().to_string()),
+            Err(e) => {
+                if !canceled {
+                    let _ = tx.send(ControlReply { id, result: Err(e) });
+                }
+                return;
+            }
+        },
+        (path, _) => path,
+    };
     let (document, presentation) = app.windows.presentation(&app.session, window);
     if let Err(e) = front_only(&app.session, Some(document), "ui.screenshot", &params) {
         if !canceled {
@@ -388,6 +406,7 @@ fn admit(app: &mut FigApp, r: ControlRequest, window: u64, now: f64) {
     app.capture.shots.push(ShotRequest {
         id,
         path,
+        roots,
         reply: tx,
         state,
         deadline: now + SHOT_TIMEOUT,
@@ -513,11 +532,24 @@ fn request_paint(app: &FigApp, ctx: &Context) {
     if let Some(d) = app.capture.shots.iter().map(|r| r.deadline).reduce(f64::min) {
         crate::repaint_in(ctx, (d - app.clock.now()).clamp(0.0, SHOT_TIMEOUT));
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.async_control.has_in_flight() {
+        crate::repaint_in(ctx, 0.05);
+    }
 }
 
 /// Work a logic-only callback can do safely: expire deadlines, admit or park screenshot requests,
 /// and answer state-only control requests for hidden windows. Input/geometry are never read here.
 pub fn background(app: &mut FigApp, ctx: &Context) {
+    // The in-app agent's tool calls join the control queue, so routing, screenshots and the
+    // automation roots apply exactly as they do for an attached MCP client.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        crate::control_async::poll(app, ctx);
+        let roots = app.automation_roots.clone();
+        let calls = app.chat.take_bridge_calls(roots);
+        app.control_queue.extend(calls);
+    }
     let now = app.clock.now();
     expire(app, ctx, now);
     for r in std::mem::take(&mut app.control_queue) {
@@ -548,8 +580,9 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
             app.control_queue.push(r);
             continue;
         }
-        if r.method == "ui.input" {
-            // Keep one synthetic batch until a real UI pass consumes it.
+        if r.method == "ui.input" || app.applied_frame == Some(crate::windows::viewport(target)) {
+            // Keep one synthetic batch until a real UI pass consumes it, and what was queued behind
+            // a batch already taken until the pass that applies it has presented.
             app.control_queue.push(r);
             continue;
         }
@@ -569,7 +602,9 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
             // Every control-channel gesture is fenced from the user's system clipboard.
             let before = app.control_synthetic;
             app.control_synthetic = true;
-            crate::windows::guard(app, ctx, |app| res = handle(app, ctx, &r.method, &r.params));
+            crate::windows::guard(app, ctx, |app| {
+                res = figcraft_engine::file_access::confined(r.roots.as_ref(), || handle(app, ctx, &r.method, &r.params));
+            });
             app.control_synthetic = before;
             res
         });
@@ -590,12 +625,16 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
     if !waiting.is_empty() {
         crate::repaint_in(ctx, NOT_DRAWING_AFTER);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    app.chat.pump();
     request_paint(app, ctx);
 }
 
 /// The UI phase's control work: drain completed captures, admit and settle queued screenshots
 /// against this pass's geometry, and run state-only requests for the window drawing now.
 pub fn drain(app: &mut FigApp, ctx: &Context) {
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::control_async::poll(app, ctx);
     let now = app.clock.now();
     let viewport = ctx.viewport_id();
     // This pass's geometry defines the epoch: a resize, DPI change or zoom change (back or not)
@@ -623,6 +662,9 @@ pub fn drain(app: &mut FigApp, ctx: &Context) {
     // not when its discarded sizing pass runs. Passes after the first (`current_pass_index > 0`)
     // belong to such a frame and never add another count.
     settle_and_issue(app, ctx, viewport, now, epoch, spec);
+    // Answers for the agent's tool calls arrived in this pass: hand them to its thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    app.chat.pump();
     request_paint(app, ctx);
 }
 
@@ -747,7 +789,8 @@ fn settle_arrival(app: &mut FigApp, ctx: &Context, viewport: egui::ViewportId, n
     // fresh clock read and final write happen under the gate, so a timeout that arrives while the
     // image is being encoded either wins (no file, no reply) or finds the committed reply.
     let encoded = encode_shot(image, r.path.as_deref());
-    commit_shot(&r.state, &r.id, &r.reply, r.deadline, &app.clock, encoded);
+    // A folder on the path may have become a link since admission: the write is checked again.
+    figcraft_engine::file_access::confined(r.roots.as_ref(), || commit_shot(&r.state, &r.id, &r.reply, r.deadline, &app.clock, encoded));
 }
 
 /// Admit queued captures for the window drawing now; other windows keep waiting for their frame.
@@ -777,16 +820,38 @@ fn route_queued(app: &mut FigApp, ctx: &Context, viewport: egui::ViewportId, now
         admit(app, r, target, now);
         return;
     }
+    if app.applied_frame == Some(viewport) {
+        // This pass applies an injected batch: what was queued behind it runs next frame, so a
+        // file switch can't send the batch's keys or pointer into another document (#1503).
+        ctx.request_repaint();
+        app.control_queue.push(r);
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::control_async::waits_for_save(app, &r) {
+        app.control_queue.push(r);
+        return;
+    }
     if !r.begin() {
         return;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    let Some(r) = crate::control_async::try_dispatch(app, ctx, r) else {
+        ctx.request_repaint();
+        return;
+    };
     // Every control-channel gesture is fenced from the user's system clipboard (the flag is
     // restored so a batch already in a frame's raw input keeps its own provenance).
     let before = app.control_synthetic;
     app.control_synthetic = true;
-    let res = handle(app, ctx, &r.method, &r.params);
+    let res = figcraft_engine::file_access::confined(r.roots.as_ref(), || handle(app, ctx, &r.method, &r.params));
     app.control_synthetic = before;
     if r.method == "ui.input" && std::mem::take(&mut app.control_input_queued) {
+        // The frame that applies the batch runs confined to its roots: a queued shortcut (Save)
+        // must not reach a file outside them. Batches merged into one frame keep any roots given.
+        if r.roots.is_some() {
+            app.control_input_roots = r.roots.clone();
+        }
         // Acknowledge once the pass that applies the batch is presented, never from a sizing
         // pass whose input is thrown away.
         app.input_acks.push(crate::PendingAck { viewport, tx: r.reply, reply: ControlReply { id: r.id, result: res } });
@@ -1000,7 +1065,7 @@ fn ui_key(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String> {
     use figcraft_engine::keymap::{Context, lookup, normalize};
     // Text editing keys go to the editor (after the shortcuts live while editing).
     if app.session.ds().map(|d| d.text_edit.is_some()).unwrap_or(false) {
-        if let Some(bd) = lookup(platform, Context::Text, key, m).filter(|_| m.cmd || m.alt || m.ctrl) {
+        if let Some(bd) = lookup(platform, Context::Text, key, m).filter(|bd| (m.cmd || m.alt || m.ctrl) && crate::shortcuts::applies(app, bd)) {
             crate::menus::invoke(app, bd.id);
             return Ok(json!({"command": bd.id}));
         }
@@ -1024,7 +1089,7 @@ fn ui_key(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String> {
         let r = crate::comments::step(app, ctx, if matches!(key, "ArrowUp" | "Up") { -1 } else { 1 });
         return Ok(json!({"comment": r.and_then(|v| v.get("id").cloned())}));
     }
-    if let Some(bd) = lookup(platform, Context::Canvas, key, m) {
+    if let Some(bd) = lookup(platform, Context::Canvas, key, m).filter(|bd| crate::shortcuts::applies(app, bd)) {
         crate::shortcuts::run_binding(app, bd.id);
         return Ok(json!({"command": bd.id}));
     }
@@ -1078,11 +1143,49 @@ fn ui_key(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String> {
     }
 }
 
+/// A finger on a touch screen, as one sends it: the touch, and for the first finger (`finger` 0)
+/// the pointer following it, which goes away when it lifts.
+fn touch(events: &mut Vec<egui::Event>, e: &Value, at: egui::Pos2) -> Result<(), String> {
+    let phase = match e.get("phase").and_then(Value::as_str) {
+        Some("start") => egui::TouchPhase::Start,
+        Some("move") => egui::TouchPhase::Move,
+        Some("end") => egui::TouchPhase::End,
+        _ => return Err(format!("a touch needs `phase`: \"start\", \"move\" or \"end\" ({e})")),
+    };
+    let finger = e.get("finger").and_then(Value::as_u64).unwrap_or(0);
+    events.push(egui::Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId(finger), phase, pos: at, force: None });
+    if finger == 0 {
+        let button =
+            |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        match phase {
+            egui::TouchPhase::Start => events.extend([egui::Event::PointerMoved(at), button(true)]),
+            egui::TouchPhase::Move => events.push(egui::Event::PointerMoved(at)),
+            _ => events.extend([button(false), egui::Event::PointerGone]),
+        }
+    }
+    Ok(())
+}
+
+/// The egui modifiers a synthesized event carries on `platform` for its `cmd`/`ctrl`: the ones a
+/// real keyboard event holds there (Cmd is `mac_cmd` and `command` on macOS, Ctrl is `ctrl` and
+/// `command` elsewhere), so `keymap::same_mods`, which compares exactly on Mac, meets a Cmd
+/// binding's keys as the user's own press gives them (#2361).
+pub(crate) fn synthetic_mods(platform: figcraft_engine::keymap::Platform, e: &Value) -> egui::Modifiers {
+    let (cmd, ctrl, alt, shift) = (b(e, "cmd"), b(e, "ctrl"), b(e, "alt"), b(e, "shift"));
+    match platform {
+        figcraft_engine::keymap::Platform::Mac => egui::Modifiers { alt, ctrl, shift, mac_cmd: cmd, command: cmd },
+        // Cmd and Ctrl are one key here (`keymap::same_mods`), as egui reports Ctrl.
+        figcraft_engine::keymap::Platform::Other => {
+            let primary = cmd || ctrl;
+            egui::Modifiers { alt, ctrl: primary, shift, mac_cmd: false, command: primary }
+        }
+    }
+}
+
 fn ui_input(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String> {
-    let list = p
-        .get("events")
-        .and_then(Value::as_array)
-        .ok_or("`events` required: [{move|down|up: [x, y]} | {key, shift?, alt?, cmd?} | {text} | {leave: true}]")?;
+    let list = p.get("events").and_then(Value::as_array).ok_or(
+        "`events` required: [{move|down|up: [x, y]} | {touch: [x, y], phase, finger?} | {key, shift?, alt?, cmd?} | {text} | {leave: true}]",
+    )?;
     let pos = |v: &Value| -> Option<egui::Pos2> {
         let a = v.as_array()?;
         let p = egui::pos2(a.first()?.as_f64()? as f32, a.get(1)?.as_f64()? as f32);
@@ -1090,11 +1193,11 @@ fn ui_input(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String>
     };
     let mut events = Vec::new();
     let mut pads = Vec::new();
+    let platform = crate::shortcuts::platform();
     for e in list.iter().take(256) {
         let button =
             if e.get("button").and_then(Value::as_str) == Some("secondary") { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
-        let command = b(e, "cmd") || b(e, "ctrl");
-        let mods = egui::Modifiers { alt: b(e, "alt"), ctrl: command, shift: b(e, "shift"), mac_cmd: false, command };
+        let mods = synthetic_mods(platform, e);
         if let Some(p) = e.get("move").and_then(pos) {
             events.push(egui::Event::PointerMoved(p));
         } else if let Some((p, pressed)) = e.get("down").and_then(pos).map(|p| (p, true)).or_else(|| e.get("up").and_then(pos).map(|p| (p, false))) {
@@ -1105,6 +1208,8 @@ fn ui_input(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String>
             for pressed in [true, false] {
                 events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: mods });
             }
+        } else if let Some(at) = e.get("touch").and_then(pos) {
+            touch(&mut events, e, at)?;
         } else if let Some(t) = e.get("text").and_then(Value::as_str) {
             events.push(egui::Event::Text(t.to_string()));
         } else if let Some(d) = e.get("scroll").and_then(pos) {
@@ -1122,14 +1227,7 @@ fn ui_input(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String>
         } else if b(e, "leave") {
             events.push(egui::Event::PointerGone);
         } else if let Some(h) = e.get("hold") {
-            let held = egui::Modifiers {
-                alt: b(h, "alt"),
-                ctrl: b(h, "cmd") || b(h, "ctrl"),
-                shift: b(h, "shift"),
-                mac_cmd: false,
-                command: b(h, "cmd") || b(h, "ctrl"),
-            };
-            events.push(egui::Event::ModifiersChanged(held));
+            events.push(egui::Event::ModifiersChanged(synthetic_mods(platform, h)));
         } else {
             return Err(format!("unknown input event {e}"));
         }
@@ -1156,7 +1254,15 @@ fn ui_set_view(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), String>
         };
     }
     if let Some(t) = p.get("leftTab").and_then(Value::as_str) {
-        app.ui.left_tab = if t == "assets" { crate::LeftTab::Assets } else { crate::LeftTab::File };
+        app.ui.left_tab = match t {
+            "assets" => crate::LeftTab::Assets,
+            "plugins" => crate::LeftTab::Plugins,
+            #[cfg(not(target_arch = "wasm32"))]
+            "agent" => crate::LeftTab::Agent,
+            #[cfg(not(target_arch = "wasm32"))]
+            "icons" => crate::LeftTab::Icons,
+            _ => crate::LeftTab::File,
+        };
     }
     if let Some(t) = p.get("theme").and_then(Value::as_str) {
         app.session.prefs.theme = t.to_string();
@@ -1324,6 +1430,14 @@ fn ui_set_panels(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), Strin
         }
         _ => {}
     }
+    // The notifications list: true opens it, false closes it (marking them read), "clear" empties it.
+    match p.get("notices") {
+        Some(Value::Bool(true)) if app.ui.view_only.is_some() => return Err("a view-only window has no notifications list".into()),
+        Some(Value::Bool(open)) => app.ui.notices.set_open(*open),
+        Some(Value::String(s)) if s == "clear" => app.ui.notices.clear(),
+        Some(v) => return Err(format!("`notices` takes true, false or \"clear\", not {v}")),
+        None => {}
+    }
     // Layers panel search: a string opens it with that filter, null closes it.
     if let Some(v) = p.get("layerFilter") {
         app.ui.layer_search = v.is_string();
@@ -1351,6 +1465,10 @@ fn ui_set_panels(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), Strin
             app.handle_ui_requests();
         }
         _ => {}
+    }
+    // The preview pane in an OS window of its own (true) or over the canvas (false).
+    if let Some(on) = p.get("previewWindow").and_then(Value::as_bool) {
+        app.ui.preview.as_mut().ok_or("no preview is open")?.window = on;
     }
     // Scroll the presented screen (the full-window player, else the preview pane) to [x, y].
     if let Some(s) = p.get("presentScroll").and_then(Value::as_array) {
@@ -1440,7 +1558,7 @@ fn document_of(p: &Value) -> Option<&Value> {
 
 /// Run `f` with the request's `document` in front and the user's tab back afterwards, else on the
 /// tab in front (the same swap a command run in the background makes).
-fn in_document<T>(app: &mut FigApp, p: &Value, f: impl FnOnce(&mut Session) -> Result<T, String>) -> Result<T, String> {
+pub(crate) fn in_document<T>(app: &mut FigApp, p: &Value, f: impl FnOnce(&mut Session) -> Result<T, String>) -> Result<T, String> {
     let Some(target) = document_of(p) else { return f(&mut app.session) };
     let forward = app.session.bring_forward(target).map_err(|e| e.to_string())?;
     let r = f(&mut app.session);
@@ -1460,6 +1578,23 @@ fn front_only(session: &Session, front: Option<u64>, method: &str, p: &Value) ->
 
 /// Handle one control method (also used by tests and the headless snapshot tool).
 pub fn handle(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Result<Value, String> {
+    // The in-app agent's calls on the file its turn works in count their undo steps, so the
+    // panel can tell its steps from the person's (Undo answer takes back only the agent's).
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let ours = app.chat.running && p.get("agent").and_then(Value::as_str) == Some(figcraft_agent::AGENT_NAME);
+        let before = if ours { app.chat.before_agent_call(&app.session) } else { None };
+        let r = handle_method(app, ctx, method, p);
+        if let Some(before) = before {
+            app.chat.after_agent_call(&app.session, before);
+        }
+        r
+    }
+    #[cfg(target_arch = "wasm32")]
+    handle_method(app, ctx, method, p)
+}
+
+fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Result<Value, String> {
     if !DOCUMENT_METHODS.contains(&method) {
         front_only(&app.session, app.session.ds().ok().map(|d| d.uid), method, p)?;
     }
@@ -1469,7 +1604,13 @@ pub fn handle(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Resul
             let params = p.get("params").cloned().unwrap_or(json!({}));
             let layers_generation = app.session.clipboard.layers_generation;
             let agent = p.get("agent").and_then(Value::as_str);
+            let selection_before = app.session.document_selection_revision();
             let r = in_document(app, p, |s| s.execute_as(agent, cmd, &params).map_err(|e| e.to_string()));
+            // Like clicking a tab, explicitly selecting a file moves the presenter out of the foreground.
+            if r.is_ok() && app.session.document_selection_revision() != selection_before {
+                crate::tabs::pause_present(app);
+                app.ui.home = false;
+            }
             app.clear_comment_draft_after_tool_set(cmd, r.is_ok());
             app.invalidate_synthetic_copy(layers_generation);
             // Programmatic calls never open dialogs.
@@ -1505,11 +1646,19 @@ pub fn handle(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Resul
         }
         "window.list" => Ok(crate::windows::list(app)),
         "window.focus" => crate::windows::focus(app, ctx, p.get("id").and_then(Value::as_u64).ok_or("`id` required")?),
+        // The folders this request may open from and save to (`figcraft-cli mcp`'s `agent_folders`).
+        #[cfg(not(target_arch = "wasm32"))]
+        "agent.folders" => Ok(figcraft_engine::file_access::folders_answer(figcraft_engine::file_access::current().as_deref())),
         "ui.inspect" => {
             let mut v = app.inspect();
             // The name of the control with the keyboard (what a screen reader announces).
             if let Some(f) = v.get_mut("focus") {
                 f["control"] = json!(crate::a11y::focused_name(ctx));
+            }
+            // Where the agents link stands: the port agents connect on, or why they can't.
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(agents) = &app.agents {
+                v["agentLink"] = json!(agents.status());
             }
             Ok(v)
         }
@@ -1532,6 +1681,12 @@ pub fn handle(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Resul
             ui_set_comments(app, ctx, p)?;
             ui_set_panels(app, ctx, p)?;
             ui_set_styles(app, p)?;
+            if let Some(on) = p.get("motion").and_then(Value::as_bool) {
+                crate::motion::set_open(app, on);
+            }
+            if let Some(t) = p.get("playhead").and_then(Value::as_f64) {
+                app.ui.motion.playhead_ms = t.max(0.0);
+            }
             Ok(app.inspect())
         }
         "ui.render" => {

@@ -323,7 +323,7 @@ fn ex_to_vector(doc: &mut figcraft_doc::Document, id: NodeId) {
     let (path, _) = figcraft_render::node_outline(doc, n).unwrap();
     let mut network = VectorNetwork::from_path(&path);
     network.regions[0].fills = Some(vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)]);
-    doc.get_mut(id).unwrap().kind = NodeKind::Vector { network };
+    doc.get_mut(id).unwrap().kind = NodeKind::Vector { network: network.into() };
 }
 
 /// How far `path` strays from `from`: the largest distance from a point sampled along `path` to
@@ -365,7 +365,7 @@ fn simplify_keeps_nearly_collinear_points_near_them() {
         {
             let n = s.doc_mut().unwrap().get_mut(id).unwrap();
             n.transform = figcraft_geom::Affine::IDENTITY;
-            n.kind = NodeKind::Vector { network };
+            n.kind = NodeKind::Vector { network: network.into() };
         }
         let before = net(&s, id);
         ex(&mut s, "vector.simplify", json!({"ids": [id], "tolerance": 0.75}));
@@ -698,6 +698,31 @@ fn deleting_points_vs_delete_and_heal() {
     key(&mut s, "Delete", false);
     let n = net(&s, id);
     assert_eq!((n.vertices.len(), n.segments.len()), (4, 3), "deleting a segment leaves its points");
+}
+
+#[test]
+fn deleting_a_point_selects_the_next_one_on_its_path() {
+    let mut s = Session::new();
+    let id = id_of(&ex(&mut s, "vector.create", json!({"path": "M0 0 L100 0 L200 0 L300 0"}))["id"]).unwrap();
+    ex(&mut s, "vector.edit.begin", json!({"id": id}));
+    let selected = |s: &Session| editing(s).unwrap().vertices.iter().map(|v| page_pos(s, id, *v)).collect::<Vec<_>>();
+    let second = point_at(&s, id, (100.0, 0.0));
+    ex(&mut s, "vector.edit.select", json!({"vertices": [second]}));
+    key(&mut s, "Delete", true);
+    assert_eq!(selected(&s), [Point::new(200.0, 0.0)], "the point after the deleted one");
+    key(&mut s, "Delete", true);
+    assert_eq!(selected(&s), [Point::new(300.0, 0.0)], "so Delete again walks along the path");
+    key(&mut s, "Delete", true);
+    assert_eq!(selected(&s), [Point::new(0.0, 0.0)], "past the path's end, the point before it");
+
+    let mut s = Session::new();
+    let id = square(&mut s, true);
+    let tr = point_at(&s, id, (100.0, 0.0));
+    ex(&mut s, "vector.edit.select", json!({"vertices": [tr]}));
+    key(&mut s, "Delete", false);
+    let after = selected(&s);
+    assert_eq!(after.len(), 1, "one point selected after a plain Delete: {after:?}");
+    assert!([Point::new(100.0, 100.0), Point::new(0.0, 0.0)].contains(&after[0]), "a neighbour of the deleted corner: {after:?}");
 }
 
 #[test]

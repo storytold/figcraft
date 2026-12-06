@@ -1,0 +1,217 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use super::*;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+
+use craft_control::agents::Connection;
+use serde_json::json;
+
+fn folder(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("figcraft-cli-live-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// The window's token in the tests, and another one.
+const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const OTHER: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+/// A FigCraft window's agents channel: a connection signs in with `token` (the framework's
+/// handshake, as the app's `AgentLink` server takes it), then every request is answered with
+/// `{"from": "window", "method": …}`.
+fn fake_window(token: &'static str) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || serve(stream, token));
+        }
+    });
+    port
+}
+
+fn serve(stream: TcpStream, token: &str) {
+    use craft_automation::security::{AuthStep, ServerHandshake};
+    let mut out = stream.try_clone().unwrap();
+    let mut handshake = ServerHandshake::new();
+    let mut signed_in = false;
+    for line in BufReader::new(stream).lines().map_while(Result::ok) {
+        if !signed_in {
+            let (reply, step) = handshake.reply(&line, token);
+            let _ = writeln!(out, "{reply}");
+            match step {
+                AuthStep::Authenticated => signed_in = true,
+                AuthStep::Challenged => {}
+                AuthStep::Rejected => return,
+            }
+            continue;
+        }
+        let v: Value = serde_json::from_str(&line).unwrap();
+        let _ = writeln!(out, "{}", json!({"id": v["id"], "ok": true, "result": {"from": "window", "method": v["method"]}}));
+    }
+}
+
+/// Publish a window on `port` in `dir` as the app does, its token file holding `token`.
+fn publish(dir: &Path, port: u16, token: &str) {
+    let file = dir.join(agents::TOKEN_FILE);
+    std::fs::write(&file, format!("{token}\n")).unwrap();
+    // Owner-only like the app's own token file: the client refuses one others can read (Unix).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    agents::write_connection(dir, &Connection::new(port, file, "FigCraft")).unwrap();
+}
+
+fn options(dir: &Path, allowed: bool) -> Options {
+    Options {
+        config_dir: dir.to_path_buf(),
+        read_roots: vec![dir.to_path_buf()],
+        write_roots: vec![dir.to_path_buf()],
+        servers: Vec::new(),
+        timeout: None,
+        launch: None,
+        when_closed: None,
+        consent: Box::new(move || allowed),
+    }
+}
+
+// With the launcher's switch on and the app accepting agents, a call goes to the open window, with
+// the token from the app's token file.
+#[test]
+fn a_call_goes_to_the_open_window_with_its_token() {
+    let dir = folder("window");
+    publish(&dir, fake_window(TOKEN), TOKEN);
+    let mut backend = LiveBackend::new(options(&dir, true));
+    assert!(!backend.has_ui(), "nothing resolved yet");
+    let reply = backend.call("document.inspect", json!({})).unwrap();
+    assert_eq!(reply, json!({"from": "window", "method": "document.inspect"}));
+    assert!(backend.has_ui());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// A token file that holds another token: what listens can't prove it holds the client's token,
+// so the client sends nothing derived from it, and the call says why.
+#[test]
+fn a_window_that_refuses_the_token_fails_the_call() {
+    let dir = folder("wrong-token");
+    publish(&dir, fake_window(TOKEN), OTHER);
+    let mut backend = LiveBackend::new(options(&dir, true));
+    let error = backend.call("document.inspect", json!({})).unwrap_err();
+    assert!(error.contains("could not prove"), "refused before signing in: {error}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// `agent_folders` answers for the route the call takes: the window's own answer while it accepts
+// agents, otherwise the folders the session without a window is confined to.
+#[test]
+fn agent_folders_answers_for_the_route_the_call_takes() {
+    let dir = folder("folders");
+    let mut headless = LiveBackend::new(options(&dir, false));
+    let answer = headless.agent_folders().unwrap();
+    let written = answer["write_folder"].as_str().map(|f| std::fs::canonicalize(f).unwrap());
+    assert_eq!(written, Some(std::fs::canonicalize(&dir).unwrap()), "{answer}");
+    assert_eq!(answer["confined"], json!(true));
+
+    publish(&dir, fake_window(TOKEN), TOKEN);
+    let mut window = LiveBackend::new(options(&dir, true));
+    assert_eq!(window.agent_folders().unwrap(), json!({"from": "window", "method": "agent.folders"}));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// What a call does while agents may use FigCraft but it is closed comes from the app's saved
+// preferences (Preferences › AI agents), unless `--when-closed` says otherwise.
+#[test]
+fn the_closed_app_choice_comes_from_the_saved_preferences() {
+    let dir = folder("closed");
+    let work = dir.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let saved = |choice: &str| {
+        let prefs = json!({"prefs": {"theme": "dark", "agents": {"whenAppClosed": choice, "readRoot": work, "writeRoot": work}}});
+        std::fs::write(dir.join("state.json"), prefs.to_string()).unwrap();
+    };
+    saved("error");
+    let mut backend = LiveBackend::new(options(&dir, true));
+    let error = backend.call("engine.commands", json!({})).unwrap_err();
+    assert!(error.contains("FigCraft"), "says the app isn't open: {error}");
+
+    // Set to headless: a session without a window in the agent folders Preferences name.
+    // (The command's own folders would win: none given.)
+    saved("headless");
+    let mut o = options(&dir, true);
+    o.read_roots.clear();
+    o.write_roots.clear();
+    let answer = LiveBackend::new(o).agent_folders().unwrap();
+    let written = answer["write_folder"].as_str().map(|f| std::fs::canonicalize(f).unwrap());
+    assert_eq!(written, Some(std::fs::canonicalize(&work).unwrap()), "{answer}");
+
+    // `--when-closed error` wins over the saved choice.
+    let mut o = options(&dir, true);
+    o.when_closed = Some(WhenAppClosed::Error);
+    assert!(LiveBackend::new(o).call("engine.commands", json!({})).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// The launcher's switch off: the app publishes no window (it removes its file then), and the call
+// runs headless in the folders given to the command.
+#[test]
+fn with_the_switch_off_a_call_runs_without_a_window() {
+    let dir = folder("off");
+    let mut backend = LiveBackend::new(options(&dir, false));
+    let reply = backend.call("engine.commands", json!({})).unwrap();
+    assert_ne!(reply.get("from"), Some(&json!("window")), "{reply}");
+    assert!(!backend.has_ui());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Every write root given to the command counts, not only the first the shared client knows.
+#[test]
+fn a_headless_session_keeps_every_write_root() {
+    let dir = folder("roots");
+    let (one, two) = (dir.join("one"), dir.join("two"));
+    std::fs::create_dir_all(&one).unwrap();
+    std::fs::create_dir_all(&two).unwrap();
+    let mut o = options(&dir, false);
+    o.write_roots = vec![one.clone(), two.clone()];
+    let mut backend = LiveBackend::new(o);
+    for folder in [&one, &two] {
+        let path = folder.join("x.figcraft");
+        backend.call("engine.execute", json!({"command": "file.saveAs", "params": {"path": path.display().to_string()}})).unwrap();
+        assert!(path.exists(), "{}", path.display());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// A headless session is confined to its folders: a file outside them is refused.
+#[test]
+fn a_headless_session_is_confined_to_its_folders() {
+    let dir = folder("confined");
+    let outside = folder("confined-outside");
+    let mut backend = LiveBackend::new(options(&dir, false));
+    let path = outside.join("x.figcraft");
+    let error = backend.call("engine.execute", json!({"command": "file.saveAs", "params": {"path": path.display().to_string()}})).unwrap_err();
+    assert!(error.contains("automation path rejected"), "{error}");
+    assert!(!path.exists(), "nothing written outside the folders");
+    let inside = dir.join("x.figcraft");
+    backend.call("engine.execute", json!({"command": "file.saveAs", "params": {"path": inside.display().to_string()}})).unwrap();
+    assert!(inside.exists(), "saved inside the folders");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+// #2740: a connection file a crashed app left behind (nothing listens on its port any more) is not
+// used: the call doesn't go there, and runs without a window in the command's folders.
+#[test]
+fn a_stale_connection_file_is_not_used() {
+    let dir = folder("stale");
+    let gone = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+    publish(&dir, gone, TOKEN);
+    let mut backend = LiveBackend::new(options(&dir, false));
+    let reply = backend.call("engine.commands", json!({})).unwrap();
+    assert_ne!(reply.get("from"), Some(&json!("window")), "{reply}");
+    assert!(!backend.has_ui(), "no window behind a stale file");
+    let _ = std::fs::remove_dir_all(&dir);
+}

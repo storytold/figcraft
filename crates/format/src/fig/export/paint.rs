@@ -108,13 +108,23 @@ impl<'d> Exporter<'d> {
             Some(h) => h.clone(),
             None => {
                 let h = match self.doc.images.get(key) {
-                    Some(img) if img.bytes.len() as u64 <= MAX_IMAGE => {
-                        let h = sha1_hex(&img.bytes);
-                        if !self.files.iter().any(|(x, _)| *x == h) {
-                            self.files.push((h.clone(), img.bytes.clone()));
+                    Some(img) if img.byte_len() <= MAX_IMAGE => match img.bytes() {
+                        Some(bytes) if bytes.len() as u64 <= MAX_IMAGE => {
+                            let h = sha1_hex(&bytes);
+                            if !self.files.iter().any(|(x, _)| *x == h) {
+                                self.files.push((h.clone(), bytes));
+                            }
+                            Some(h)
                         }
-                        Some(h)
-                    }
+                        Some(_) => {
+                            self.warn("images larger than 256 MB were left out");
+                            None
+                        }
+                        None => {
+                            self.warn("image fills whose image isn't in the document were written without one");
+                            None
+                        }
+                    },
                     Some(_) => {
                         self.warn("images larger than 256 MB were left out");
                         None
@@ -246,8 +256,26 @@ impl<'d> Exporter<'d> {
                 ]);
             }
             EffectKind::Glass(g) => {
-                self.warn("glass effects keep only their frost");
-                f.extend([("type", e("GLASS")), ("radius", fl(g.sanitized().frost))]);
+                let g = g.sanitized();
+                // The inverse of the import: a radius of at most 1 is the bend and `bevelSize` is
+                // how far it reaches; a larger radius is that reach, used when the bend is the
+                // default (a deep pane in the kit). Frost stays the blur radius.
+                let d = figcraft_doc::Glass::default();
+                let mut glass = vec![
+                    ("type", e("GLASS")),
+                    ("radius", fl(g.frost)),
+                    ("specularAngle", fl(g.light_angle)),
+                    ("specularIntensity", fl(g.light_intensity)),
+                    ("chromaticAberration", fl(g.dispersion)),
+                ];
+                let deep = (g.depth - d.depth).abs() > 1e-6 && (g.refraction - d.refraction).abs() <= 1e-6 && g.depth > 1.0;
+                if deep {
+                    glass.push(("refractionRadius", fl(g.depth)));
+                } else {
+                    glass.push(("refractionRadius", fl(g.refraction)));
+                    glass.push(("bevelSize", fl(g.depth)));
+                }
+                f.extend(glass);
             }
         }
         o(f)

@@ -1,6 +1,7 @@
 //! Native archives and document-scoped persistence acknowledgements.
 use crate::{FigApp, file_providers::Action, windows::TabClose};
 use base64::Engine as _;
+use figcraft_engine::cmd::file::FileSnapshot;
 use serde_json::json;
 
 pub(crate) fn save(app: &mut FigApp, save_as: bool) -> Result<(), String> {
@@ -49,34 +50,40 @@ pub(crate) fn tick(app: &mut FigApp) {
     for action in host.take_actions() {
         match action {
             Action::Save { request, capture, status, resource } => {
-                let alive = app.session.docs.iter().any(|d| d.uid == capture.doc);
-                let saved = status == "saved";
-                // A result can arrive after the Save answer but before the UI's deferred close pass.
+                let applied = status == "saved"
+                    && capture
+                        .snapshots
+                        .iter()
+                        .find(|doc| doc.uid == capture.doc)
+                        .is_some_and(|doc| app.document_stored(&capture.name, FileSnapshot::of(doc)));
+                // A result can arrive before the UI's deferred close pass.
                 if matches!(app.ui.close_tab, Some(TabClose::Save(uid) | TabClose::SavingToProvider(uid)) if uid == capture.doc) {
-                    app.ui.close_tab = saved.then_some(TabClose::AfterSave(capture.doc));
+                    app.ui.close_tab = applied.then_some(TabClose::AfterSave(capture.doc));
                 }
-                if saved {
-                    for alias in host.unbind_resource_aliases(capture.doc, &resource) {
+                if status == "saved" {
+                    // The provider overwrote the resource even if the original tab no longer
+                    // matches the capture. No other tab can continue treating it as its checkpoint.
+                    for alias in host.unbind_resource_aliases(applied.then_some(capture.doc), &resource) {
                         let affected =
                             app.session.docs.iter_mut().filter(|d| d.uid == alias || d.branch_of.as_ref().is_some_and(|(main, _)| *main == alias));
                         for doc in affected {
                             doc.mark_unsaved();
                         }
                     }
-                    for snapshot in &capture.snapshots {
-                        if let Some(doc) = app.session.docs.iter_mut().find(|d| d.uid == snapshot.uid) {
-                            doc.mark_saved_capture(snapshot);
-                            doc.path = None;
-                        }
+                }
+                if applied {
+                    for doc in app.session.docs.iter_mut().filter(|doc| doc.uid == capture.doc) {
+                        doc.path = None;
                     }
-                    app.toast("Saved with file provider");
                 } else {
-                    app.ui.close_after_save_as = None;
+                    if app.ui.close_after_save_as == Some(capture.doc) {
+                        app.ui.close_after_save_as = None;
+                    }
                     if status == "failed" {
-                        app.toast("File provider save failed; the document is still unsaved");
+                        app.document_not_stored(&capture.name, "The file provider didn't store the project");
                     }
                 }
-                host.finish_save(&request, &capture, &status, &resource, alive);
+                host.finish_save(&request, &capture, &status, &resource, applied);
             }
             Action::Open { request, resource, name, bytes } => {
                 let result = if let Some(uid) = host.bound_document(&resource).filter(|uid| app.session.docs.iter().any(|d| d.uid == *uid)) {
@@ -157,7 +164,7 @@ mod tests {
                 assert_eq!(app.file_providers.bound_document("shared"), Some(second));
                 for (uid, revision, content) in before {
                     let doc = app.session.docs.iter().find(|doc| doc.uid == uid).unwrap();
-                    assert_eq!(doc.revision, revision);
+                    assert_eq!(doc.revision, revision + u64::from(uid == first || uid == second));
                     assert!(std::sync::Arc::ptr_eq(&doc.doc, &content));
                 }
                 app.session.active = 0;
@@ -464,7 +471,9 @@ mod tests {
     #[test]
     fn paused_provider_save_keeps_the_window_open_and_device_file_intact() {
         let mut app = app();
-        let path = std::env::temp_dir().join(format!("figcraft-provider-window-close-{}.figcraft", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("figcraft-provider-close-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("device.figcraft");
         app.session.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
         let original = std::fs::read(&path).unwrap();
         let doc = app.session.ds_mut().unwrap();
@@ -487,6 +496,7 @@ mod tests {
         output.textures_delta.clear();
         let on_disk = std::fs::read(&path).unwrap();
         std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
 
         assert_eq!(on_disk, original);
         assert!(!app.ui.quit);

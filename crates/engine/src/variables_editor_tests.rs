@@ -200,3 +200,104 @@ fn stored_variable_ids_keep_collection_edits_on_the_resolved_collection() {
     assert!(s.execute("variable.removeMode", &json!({"collection": "Extended", "mode": "Dark"})).is_err());
     assert_eq!(s.doc().unwrap(), &before);
 }
+
+/// The names of collection `c`'s variables in their stored order.
+fn names_in(s: &Session, c: &str) -> Vec<String> {
+    let vars = &s.doc().unwrap().variables;
+    let cid = vars.collection(c).unwrap().id.clone();
+    vars.variables.iter().filter(|v| v.collection == cid).map(|v| v.name.clone()).collect()
+}
+
+#[test]
+fn moving_variables_reorders_their_collection_only_and_undoes() {
+    let mut s = Session::new();
+    tokens(&mut s);
+    ex(&mut s, "variable.createCollection", json!({"name": "Other"}));
+    ex(&mut s, "variable.create", json!({"collection": "Other", "name": "gap", "type": "number", "value": 4}));
+    ex(&mut s, "variable.create", json!({"collection": "Tokens", "name": "space/lg", "type": "number", "value": 24}));
+    let before = names_in(&s, "Tokens");
+    ex(&mut s, "variable.move", json!({"variables": ["space/lg", "brand"], "before": "space/sm"}));
+    let after = names_in(&s, "Tokens");
+    let at = |list: &[String], n: &str| list.iter().position(|x| x == n).unwrap();
+    // The moved ones come first, keeping their own order; the rest keep theirs.
+    assert!(at(&after, "brand") < at(&after, "space/lg") && at(&after, "space/lg") < at(&after, "space/sm"));
+    assert!(at(&after, "space/sm") < at(&after, "space/md"));
+    assert_eq!(names_in(&s, "Other"), ["gap"]);
+    // Without `before` they go last; a variable of another collection is refused.
+    ex(&mut s, "variable.move", json!({"variables": ["space/sm"]}));
+    assert_eq!(names_in(&s, "Tokens").last().map(String::as_str), Some("space/sm"));
+    assert!(s.execute("variable.move", &json!({"variables": ["brand"], "before": "gap"})).is_err());
+    assert!(s.execute("variable.move", &json!({"variables": ["brand", "gap"]})).is_err());
+    ex(&mut s, "edit.undo", json!({}));
+    ex(&mut s, "edit.undo", json!({}));
+    assert_eq!(names_in(&s, "Tokens"), before);
+}
+
+#[test]
+fn sorting_collections_reorders_only_the_collections_and_undoes() {
+    let mut s = Session::new();
+    for c in ["Spacing 10", "brand", "Spacing 2"] {
+        ex(&mut s, "variable.createCollection", json!({"name": c}));
+    }
+    for n in ["b", "a"] {
+        ex(&mut s, "variable.create", json!({"collection": "brand", "name": n, "type": "number", "value": 1}));
+    }
+    let collections = |s: &Session| s.doc().unwrap().variables.collections.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+    let before = collections(&s);
+    ex(&mut s, "variable.sortCollections", json!({}));
+    assert_eq!(collections(&s), ["brand", "Spacing 2", "Spacing 10"]);
+    ex(&mut s, "variable.sortCollections", json!({"descending": true}));
+    assert_eq!(collections(&s), ["Spacing 10", "Spacing 2", "brand"]);
+    // The variables keep their order.
+    assert_eq!(names_in(&s, "brand"), ["b", "a"]);
+    ex(&mut s, "edit.undo", json!({}));
+    ex(&mut s, "edit.undo", json!({}));
+    assert_eq!(collections(&s), before);
+}
+
+#[test]
+fn sorting_orders_numbers_by_value_within_the_group_asked() {
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "Palette"}));
+    for n in ["indigo/500", "indigo/50", "zinc", "indigo/950", "indigo/100", "amber"] {
+        ex(&mut s, "variable.create", json!({"collection": "Palette", "name": n, "type": "color", "value": "#336699"}));
+    }
+    ex(&mut s, "variable.sort", json!({"collection": "Palette", "group": "indigo"}));
+    let names = names_in(&s, "Palette");
+    let shades: Vec<&str> = names.iter().map(String::as_str).filter(|n| n.starts_with("indigo/")).collect();
+    assert_eq!(shades, ["indigo/50", "indigo/100", "indigo/500", "indigo/950"]);
+    // Variables outside the group stay where they were.
+    assert_eq!(names.iter().position(|n| n == "zinc"), Some(2));
+    ex(&mut s, "variable.sort", json!({"collection": "Palette", "descending": true}));
+    let names = names_in(&s, "Palette");
+    assert_eq!(names.first().map(String::as_str), Some("zinc"));
+    assert_eq!(names.last().map(String::as_str), Some("amber"));
+    assert!(names.iter().position(|n| n == "indigo/950") < names.iter().position(|n| n == "indigo/50"));
+    assert!(s.execute("variable.sort", &json!({"collection": "Palette", "group": "teal"})).is_err());
+}
+
+/// A file imported with library components keeps their mains on its hidden library page, bound
+/// to this file's own variables: deleting those variables, their collection or a mode still works
+/// (#3030), and the copies keep the values they show.
+#[test]
+fn deleting_local_variables_reaches_library_copies_using_them() {
+    let mut s = Session::new();
+    tokens(&mut s);
+    let f = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 50, "height": 50}))["id"]).unwrap();
+    ex(&mut s, "variable.bind", json!({"ids": [f], "field": "width", "variable": "space/md"}));
+    ex(&mut s, "variable.bind", json!({"ids": [f], "field": "fill", "variable": "brand"}));
+    ex(&mut s, "variable.setMode", json!({"ids": [f], "collection": "Tokens", "mode": "Dark"}));
+    let doc = s.doc_mut().unwrap();
+    let store = doc.ensure_library_store();
+    doc.reparent(f, store, None).unwrap();
+    assert!(s.doc().unwrap().is_remote(f));
+    ex(&mut s, "variable.removeMode", json!({"collection": "Tokens", "mode": "Dark"}));
+    ex(&mut s, "variable.delete", json!({"variable": "brand"}));
+    ex(&mut s, "variable.deleteCollection", json!({"collection": "Tokens"}));
+    let n = s.doc().unwrap().node(f).unwrap().clone();
+    assert!(n.bound.is_empty() && n.var_modes.is_empty(), "no binding is left to a deleted variable");
+    assert_eq!(n.width, 16.0);
+    // Other edits of the copy stay refused.
+    let e = s.execute("node.set", &json!({"ids": [f], "props": {"opacity": 0.5}})).unwrap_err();
+    assert!(e.to_string().contains("can't be edited"), "{e}");
+}

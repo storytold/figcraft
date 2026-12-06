@@ -1,11 +1,13 @@
 //! Nodes: one struct with the properties every node can have, and a kind with per-type data.
 
 use crate::NodeId;
+use crate::anim::motion::NodeMotion;
 use crate::props::{
-    AutoLayout, ChildLayout, Constraints, Corners, Effect, EffectKind, ExportSetting, LayoutGrid, SPREAD_MITER_LIMIT, StrokeAlign, StrokeCap,
+    AutoLayout, ChildLayout, Constraints, Corners, Effect, EffectKind, ExportSetting, LayoutGrid, SPREAD_MITER_LIMIT, Shadow, StrokeAlign, StrokeCap,
     StrokeProps,
 };
 use crate::proto::{Interaction, Overflow, ScrollPosition};
+use crate::shared::Shared;
 use crate::styles::{CollectionId, ModeId, StyleRefs, VariableId};
 use crate::text::TextData;
 use crate::vector::VectorNetwork;
@@ -78,9 +80,6 @@ pub fn ordered_props<'a>(props: &'a BTreeMap<String, PropDef>, order: &[String])
 }
 
 /// What a node is, with per-type data.
-// Text sets the size; the lint counts the gap to the next largest variant, which grew only because
-// Page's guides moved to the node (#1476).
-#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum NodeKind {
@@ -120,9 +119,9 @@ pub enum NodeKind {
     },
     Line,
     Vector {
-        network: VectorNetwork,
+        network: Shared<VectorNetwork>,
     },
-    Text(TextData),
+    Text(Shared<TextData>),
     BooleanOp {
         op: BoolOp,
     },
@@ -151,6 +150,7 @@ pub enum NodeKind {
 fn page_bg() -> Color {
     Color::DEFAULT_PAGE
 }
+
 fn tau() -> f64 {
     std::f64::consts::TAU
 }
@@ -241,7 +241,7 @@ pub struct Annotation {
 /// (`figcraft_engine::code_connect`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeLink {
-    /// `react`, `leptos`, `vue`, `swiftui`, `compose`, `arkui` or `flutter`.
+    /// `react`, `leptos`, `vue`, `swiftui`, `compose`, `arkui`, `flutter` or `raw`.
     pub language: String,
     /// What the snippet imports from (`@acme/ui`, a Swift module, a Kotlin name).
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -250,6 +250,15 @@ pub struct CodeLink {
     pub name: String,
     /// The snippet with `{property}` and `{property ? "a" : "b"}` placeholders.
     pub template: String,
+    /// Where the code component lives, relative to the code repository.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    /// What a property's design values are called in code: property → design value → code value.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub values: BTreeMap<String, BTreeMap<String, String>>,
+    /// Notes for whoever uses the component.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub notes: String,
 }
 
 /// A dev resource: a link for developers attached to a layer. The URL is data only: it is shown
@@ -507,6 +516,9 @@ pub struct Node {
     pub exports: Vec<ExportSetting>,
     #[serde(default, skip_serializing_if = "is_default")]
     pub interactions: Vec<Interaction>,
+    /// Motion (keyframe) animation: property tracks and clips. Empty for most nodes.
+    #[serde(default, skip_serializing_if = "NodeMotion::is_empty")]
+    pub motion: NodeMotion,
     #[serde(default, skip_serializing_if = "is_default")]
     pub overflow: Overflow,
     #[serde(default, skip_serializing_if = "is_default")]
@@ -519,6 +531,10 @@ pub struct Node {
     /// Explicit variable modes (collection → mode) set on this container.
     #[serde(default, skip_serializing_if = "is_default")]
     pub var_modes: BTreeMap<CollectionId, ModeId>,
+    /// An instance's scale factor (the Scale tool): the variables bound on its layers draw at their
+    /// value times this, and times the factors of the instances around it. 1 on everything else.
+    #[serde(default = "one64", skip_serializing_if = "is_one64")]
+    pub scale_factor: f64,
     /// In a boolean group: how this operand combines with the operands below it (`None`: the
     /// group's operation). Ignored for the bottom operand and outside boolean groups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -579,6 +595,9 @@ pub(crate) fn yes() -> bool {
 fn one() -> f32 {
     1.0
 }
+fn one64() -> f64 {
+    1.0
+}
 fn pass() -> BlendMode {
     BlendMode::PassThrough
 }
@@ -595,6 +614,9 @@ pub(crate) fn is_default<T: Default + PartialEq>(v: &T) -> bool {
 }
 fn is_yes(v: &bool) -> bool {
     *v == yes()
+}
+fn is_one64(v: &f64) -> bool {
+    *v == 1.0
 }
 fn is_one(v: &f32) -> bool {
     *v == one()
@@ -677,7 +699,33 @@ mod guides_key {
     }
 }
 
+/// The plugin-data keys that tie a main to the file it was pasted from (`fig.guid`, `fig.key`,
+/// `fig.file`); `fig.main` (an instance's pointer at its main) is not among them.
+pub const FIGMA_IDENTITY_KEYS: [&str; 3] = ["fig.guid", "fig.key", "fig.file"];
+
+/// The plugin-data key a REST import leaves on a frame standing in for an instance of a library
+/// component the file doesn't hold: that component's library key (`fig.key` on the main). An
+/// enabled library publishing a component with that key can turn the frame into its instance.
+pub const FIGMA_MAIN_KEY: &str = "fig.mainKey";
+
+/// Next to [`FIGMA_MAIN_KEY`]: the instance's text and boolean property values, a JSON object by
+/// property name.
+pub const FIGMA_MAIN_PROPS: &str = "fig.mainProps";
+
 impl Node {
+    /// Drop the Figma identity of a pasted main from this layer: a copy FigCraft makes is not that
+    /// main, and a second layer holding the identity would take later pastes. Keeps `fig.main`.
+    pub fn drop_figma_identity(&mut self) {
+        for k in FIGMA_IDENTITY_KEYS {
+            self.plugin_data.remove(k);
+        }
+    }
+
+    /// Whether this layer carries a Figma identity (see [`Node::drop_figma_identity`]).
+    pub fn has_figma_identity(&self) -> bool {
+        FIGMA_IDENTITY_KEYS.iter().any(|k| self.plugin_data.contains_key(*k))
+    }
+
     /// A node with Figma's defaults for its kind.
     pub fn new(id: NodeId, kind: NodeKind, name: impl Into<String>, width: f64, height: f64) -> Self {
         let fills = match &kind {
@@ -702,7 +750,7 @@ impl Node {
         let blend = if kind.is_container() { BlendMode::PassThrough } else { BlendMode::Normal };
         let clip = matches!(kind, NodeKind::Frame | NodeKind::Component { .. } | NodeKind::ComponentSet { .. } | NodeKind::Instance { .. });
         let corners = match &kind {
-            NodeKind::ComponentSet { .. } => Corners { radii: [5.0; 4], smoothing: 0.0 },
+            NodeKind::ComponentSet { .. } => Corners { radii: [5.0; 4], ..Corners::default() },
             _ => Corners::default(),
         };
         Self {
@@ -733,11 +781,13 @@ impl Node {
             guides: Vec::new(),
             exports: Vec::new(),
             interactions: Vec::new(),
+            motion: NodeMotion::default(),
             overflow: Default::default(),
             scroll_position: Default::default(),
             styles: StyleRefs::default(),
             bound: BTreeMap::new(),
             var_modes: BTreeMap::new(),
+            scale_factor: 1.0,
             bool_op: None,
             constrain_proportions: false,
             source: None,
@@ -761,7 +811,7 @@ impl Node {
     /// rounded, contents unclipped).
     pub fn new_section(id: NodeId, name: impl Into<String>, width: f64, height: f64) -> Self {
         let mut n = Self::new(id, NodeKind::Section { contents_hidden: false }, name, width, height);
-        n.strokes = vec![Paint::solid(Color::from_rgb8_const(0xE6, 0xE6, 0xE6))];
+        n.strokes = vec![Paint::solid(crate::section_tone::SECTION_BORDER.0)];
         n.corners.radii = [2.0; 4];
         n.clip = false;
         n
@@ -782,6 +832,23 @@ impl Node {
     /// A board object selected and moved as a whole (a sticky, a shape with text, a stamp…).
     pub fn is_board_atom(&self) -> bool {
         self.board.as_ref().is_some_and(crate::BoardItem::is_atom)
+    }
+
+    /// Whether this layer puts nothing on the canvas: no visible fill (its own, a vector
+    /// region's or a text run's), stroke or effect and no children (a placeholder box whose image was taken out,
+    /// an empty frame).
+    pub fn draws_nothing(&self) -> bool {
+        let shows = |f: &Option<Vec<Paint>>| f.as_deref().is_some_and(|f| f.iter().any(|p| p.visible));
+        let region_fill = match &self.kind {
+            NodeKind::Vector { network } => network.regions.iter().any(|r| shows(&r.fills)),
+            NodeKind::Text(t) => shows(&t.style.fills) || t.runs.iter().any(|r| shows(&r.style.fills)),
+            _ => false,
+        };
+        self.children.is_empty()
+            && !self.fills.iter().any(|f| f.visible)
+            && !region_fill
+            && !self.has_visible_stroke()
+            && !self.effects.iter().any(|e| e.visible)
     }
 
     /// A section whose contents are hidden: only its name and outline show; its children are
@@ -838,6 +905,12 @@ impl Node {
         self.strokes.iter().any(|p| p.visible) && self.stroke.weight > 0.0
     }
 
+    /// A frame that doesn't clip its content paints its strokes under its children, so a child
+    /// can cover its border (#2931); a clipping frame strokes over them.
+    pub fn strokes_under_children(&self) -> bool {
+        !self.clip && self.kind.is_frame_like()
+    }
+
     /// Maximum distance painting can reach outside the node box: strokes and glyphs (local units)
     /// and effects (page units, see [`Node::effect_paint_reach`]), the same when the node's
     /// transform doesn't scale.
@@ -859,10 +932,10 @@ impl Node {
     pub fn outline_spreads(&self) -> impl Iterator<Item = (f64, f64)> + '_ {
         let corners = if self.grows_by_exactly_its_spread() { 1.0 } else { SPREAD_MITER_LIMIT };
         let layer = self.layer_effects_reach();
-        let outlined = self.may_spread_as_an_outline();
+        let outlined = self.may_spread_as_an_outline() && self.shadows_spread();
         self.effects.iter().filter(|e| e.visible).filter_map(move |e| match &e.kind {
             EffectKind::DropShadow(s) if outlined && s.spread.is_finite() && s.spread > 0.0 => {
-                let page = s.radius.abs() * 1.5 + s.offset.0.abs().max(s.offset.1.abs());
+                let page = s.reach(0.0);
                 Some((effect_reach(s.spread) * corners, layer + effect_reach(page)))
             }
             _ => None,
@@ -872,7 +945,11 @@ impl Node {
     /// How far (page units) this node's effects paint past what they apply to: the layer effects
     /// together (see [`Node::layer_effects_reach`]), then the largest of the others.
     pub fn effects_reach(&self) -> f64 {
-        let fx = self.effects.iter().filter(|e| !e.moves_the_layer()).map(|e| effect_reach(e.reach())).fold(0.0, f64::max);
+        let reach = |e: &Effect| match &e.kind {
+            EffectKind::DropShadow(s) if e.visible => s.reach(self.shadow_spread(s)),
+            _ => e.reach(),
+        };
+        let fx = self.effects.iter().filter(|e| !e.moves_the_layer()).map(|e| effect_reach(reach(e))).fold(0.0, f64::max);
         self.layer_effects_reach() + fx
     }
 
@@ -890,13 +967,26 @@ impl Node {
     /// The page-space area this node paints itself under `world` (its children aside): its box
     /// grown by its strokes and glyphs, then by its effects (see [`Node::grow_by_effects`]).
     pub fn own_paint_bounds(&self, world: Affine) -> figcraft_geom::Rect {
+        self.own_bounds_with(world, SHADOW_BLUR_REACH)
+    }
+
+    /// [`Node::own_paint_bounds`] as an export frames it: drop shadows count as far as their blur
+    /// radius (what the reference tool's exports and render bounds take in; the faint tail of the
+    /// blur past it stays out).
+    pub fn own_export_bounds(&self, world: Affine) -> figcraft_geom::Rect {
+        self.own_bounds_with(world, 1.0)
+    }
+
+    /// [`Node::own_paint_bounds`] with drop shadows' blur reaching `blur` times their radius.
+    fn own_bounds_with(&self, world: Affine, blur: f64) -> figcraft_geom::Rect {
         let o = self.outline_reach();
         let base = self.local_rect().inflate(o, o);
-        let grown = self.grow_by_effects(figcraft_geom::transform_rect_bbox(world, base));
+        let grown = self.grow_by_effects_with(figcraft_geom::transform_rect_bbox(world, base), blur);
         // A filled outline's spread grows in local units (see [`Node::outline_spreads`]): a box by
         // its spread all round, sharp corners' mitres anywhere within a circle of it.
         let [a, b, c, d, _, _] = world.as_coeffs();
-        let (exact, layer, outlined) = (self.grows_by_exactly_its_spread(), self.layer_effects_reach(), self.may_spread_as_an_outline());
+        let (exact, layer, outlined) =
+            (self.grows_by_exactly_its_spread(), self.layer_effects_reach(), self.may_spread_as_an_outline() && self.shadows_spread());
         self.effects.iter().filter(|e| e.visible).fold(grown, |r, e| match &e.kind {
             EffectKind::DropShadow(s) if outlined && s.spread.is_finite() && s.spread > 0.0 => {
                 let spread = effect_reach(s.spread);
@@ -906,7 +996,7 @@ impl Node {
                     let m = spread * SPREAD_MITER_LIMIT;
                     figcraft_geom::transform_rect_bbox(world, base).inflate(m * a.hypot(c), m * b.hypot(d))
                 };
-                let (g, (dx, dy)) = (layer + s.radius.abs() * 1.5, s.offset);
+                let (g, (dx, dy)) = (layer + s.radius.abs() * blur, s.offset);
                 if g.is_finite() && dx.is_finite() && dy.is_finite() && outline.is_finite() {
                     r.union(outline.inflate(g, g) + figcraft_geom::kurbo::Vec2::new(dx, dy))
                 } else {
@@ -923,12 +1013,22 @@ impl Node {
     /// Layer blurs and texture grow it by what they reach together, and drop shadows are cast from
     /// that (see [`Node::layer_effects_reach`]).
     pub fn grow_by_effects(&self, b: figcraft_geom::Rect) -> figcraft_geom::Rect {
+        self.grow_by_effects_with(b, SHADOW_BLUR_REACH)
+    }
+
+    /// [`Node::grow_by_effects`] as an export frames it (see [`Node::own_export_bounds`]).
+    pub fn grow_by_export_effects(&self, b: figcraft_geom::Rect) -> figcraft_geom::Rect {
+        self.grow_by_effects_with(b, 1.0)
+    }
+
+    /// [`Node::grow_by_effects`] with drop shadows' blur reaching `blur` times their radius.
+    fn grow_by_effects_with(&self, b: figcraft_geom::Rect, blur: f64) -> figcraft_geom::Rect {
         let miter = self.spread_miter_reach();
         let layer = self.layer_effects_reach();
         let moved = if layer > 0.0 { b.inflate(layer, layer) } else { b };
         self.effects.iter().filter(|e| e.visible).fold(moved, |r, e| match &e.kind {
             EffectKind::DropShadow(s) => {
-                let g = s.radius.abs() * 1.5 + s.spread.max(0.0) + miter;
+                let g = s.radius.abs() * blur + self.shadow_spread(s).max(0.0) + miter;
                 let (dx, dy) = s.offset;
                 if g.is_finite() && dx.is_finite() && dy.is_finite() {
                     r.union(moved.inflate(g, g) + figcraft_geom::kurbo::Vec2::new(dx, dy))
@@ -969,6 +1069,36 @@ impl Node {
         stroke + glyphs
     }
 
+    /// Whether this node's drop shadows grow (or shrink) by their spread. A frame that doesn't clip
+    /// its content casts them as it is, whatever their spread, as the reference tool draws them
+    /// (measured, #2777); clipping its content again brings the spread back.
+    pub fn shadows_spread(&self) -> bool {
+        !(self.kind.is_frame_like() && !self.clip)
+    }
+
+    /// The spread drop shadow `s` of this node is drawn with: its own, or none (see
+    /// [`Node::shadows_spread`]).
+    pub fn shadow_spread(&self, s: &Shadow) -> f64 {
+        if self.shadows_spread() { s.spread } else { 0.0 }
+    }
+
+    /// A copy of this node whose drop shadows have no spread, when it ignores theirs (see
+    /// [`Node::shadows_spread`]) and one has a spread; `None` when it draws them as they are.
+    /// Boxed: renderers keep it on the stack of every layer they draw.
+    pub fn without_ignored_spread(&self) -> Option<Box<Node>> {
+        let spreads = |e: &Effect| matches!(&e.kind, EffectKind::DropShadow(s) if s.spread != 0.0);
+        if self.shadows_spread() || !self.effects.iter().any(spreads) {
+            return None;
+        }
+        let mut n = Box::new(self.clone());
+        for e in &mut n.effects {
+            if let EffectKind::DropShadow(s) = &mut e.kind {
+                s.spread = 0.0;
+            }
+        }
+        Some(n)
+    }
+
     /// Whether a drop shadow's spread can grow this node's outline (see [`Node::outline_spreads`]):
     /// not a group's or stroked text's, which the renderer spreads as pixels, in page units. Others
     /// can still turn out to be drawn that way (children, images with alpha): counted both ways.
@@ -1002,7 +1132,7 @@ impl Node {
     /// [`SPREAD_MITER_LIMIT`]). Rectangles, frames and whole ellipses grow by exactly the spread,
     /// unless their stroke has corners (see [`Node::grows_by_exactly_its_spread`]).
     fn spread_miter_reach(&self) -> f64 {
-        if self.grows_by_exactly_its_spread() {
+        if self.grows_by_exactly_its_spread() || !self.shadows_spread() {
             return 0.0;
         }
         self.effects
@@ -1019,6 +1149,10 @@ impl Node {
 /// The most one effect's reach counts for (document units) when reaches are added up: far past any
 /// canvas, and a sum of any number of them (or of their squares) stays finite.
 const MAX_EFFECT_REACH: f64 = 1e100;
+
+/// How many times its radius a drop shadow's blur reaches past the shape when everything it paints
+/// counts: three standard deviations of a blur whose deviation is half the radius.
+const SHADOW_BLUR_REACH: f64 = 1.5;
 
 /// An effect's reach made safe to add: finite, in 0..[`MAX_EFFECT_REACH`].
 fn effect_reach(r: f64) -> f64 {

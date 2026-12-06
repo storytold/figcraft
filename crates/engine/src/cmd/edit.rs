@@ -15,6 +15,7 @@ use crate::{BatchStep, EngineError, Result, Session, bad, spec};
 
 mod clipboard;
 mod props;
+pub(crate) use props::font_warnings;
 pub(crate) use props::{edit_region_fills, fill_regions};
 mod select;
 mod vector_clipboard;
@@ -25,7 +26,7 @@ mod nudge_rotated_parent_tests;
 mod vector_clipboard_tests;
 
 pub(crate) use clipboard::apply_copied_props;
-pub use clipboard::{CLIP_CLOSE, CLIP_OPEN, copy_to_clipboard, design_clipboard_buffer, paste_into};
+pub use clipboard::{CLIP_CLOSE, CLIP_OPEN, copy_to_clipboard, design_clipboard_buffer, design_clipboard_file, paste_into};
 use clipboard::{copy, copy_props, copy_props_of, cut, paste, paste_design_layers, paste_over, paste_props, paste_replace};
 use props::{
     batch_rename, effect_add, effect_copy, effect_paste, find_replace, paint_copy, paint_list, paint_paste, paint_set, pattern_fill, reparent, set,
@@ -34,7 +35,7 @@ use props::{
 pub use select::opacity_from_digits;
 use select::{
     hide_others, layers_at, nudge, nudge_size, opacity_keys, select_all, select_area, select_children, select_inverse, select_matching,
-    select_parent, select_same, select_sibling, toggle,
+    select_parent, select_same, select_sibling, toggle, unlock_all,
 };
 
 /// The layer types `node.find` takes, as `NodeKind::type_name` spells them.
@@ -72,6 +73,7 @@ fn node_find(s: &mut Session, p: &Value) -> Result<Value> {
     let text = filter("text")?;
     let component = filter("component")?;
     let kind = filter("type")?;
+    let orphaned = get(p, "orphaned").map(|v| v.as_bool().ok_or_else(|| bad(cmd, "`orphaned` must be a boolean"))).transpose()?;
     if let Some(kind) = &kind
         && !LAYER_TYPES.iter().any(|t| t.eq_ignore_ascii_case(kind))
     {
@@ -100,6 +102,7 @@ fn node_find(s: &mut Session, p: &Value) -> Result<Value> {
             || component.as_ref().is_some_and(
                 |q| !matches!(&n.kind, NodeKind::Instance { component, .. } if doc.node(*component).is_some_and(|c| fold(&c.name).contains(q))),
             )
+            || orphaned.is_some_and(|want| !matches!(&n.kind, NodeKind::Instance { component, .. } if doc.contains(*component) != want))
         {
             continue;
         }
@@ -115,13 +118,20 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         spec!("edit.undo", "Undo", "{}", false, |s, _| Ok(json!({"undone": s.undo()?}))),
         spec!("edit.redo", "Redo", "{}", false, |s, _| Ok(json!({"redone": s.redo()?}))),
-        spec!("edit.delete", "Delete", "{ids?}", true, delete),
+        spec!("edit.delete", "Delete", "{ids?} → {deleted, hidden, orphaned? (surviving instances that lost their main)}", true, delete),
         spec!(
             "edit.duplicate",
             "Duplicate",
-            "{ids?, dx?, dy? (page offset; default: the offset of the last duplicate when ids are its copies, still selected; else top-level frames to the right with a 100 gap, everything else in place), map? (true: also return `map`, each original layer's id, descendants included, → its copy's id)}  a main component's copy is an instance of it (a variant stays a new variant in its set)",
+            "{ids?, dx?, dy? (page offset; default: the offset of the last duplicate when ids are its copies, still selected; else top-level frames to the right with a 100 gap, everything else in place), map? (true: also return `map`, each original layer's id, descendants included, → its copy's id), mains? (\"copies\" default | \"instances\": main components and component sets inside the copied layers become instances of the originals, a set's of its default variant, and copied instances of them stay linked to the originals)}  a main component's copy is an instance of it (a variant stays a new variant in its set)",
             true,
             duplicate
+        ),
+        spec!(
+            "edit.duplicateAsInstances",
+            "Duplicate as instances",
+            "{ids?, dx?, dy?, map?}  edit.duplicate with mains: \"instances\"",
+            true,
+            |s, p| duplicate_as("edit.duplicateAsInstances", s, p, true)
         ),
         spec!(
             "edit.copy",
@@ -140,19 +150,25 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "edit.paste",
             "Paste",
-            "{parent?, x?, y? (page coordinates of the pasted top-left; give both or neither, one alone is refused)}  in vector edit mode (and no parent): the copied vectors' segments and the outlines of shapes, booleans and lines join the edited vector's network (at x/y when given, else in place), their points selected, as one undo step; layers with no outline (text, images, instances, frames, groups) are skipped and named in `skipped` (present only when some were), and when none has an outline the paste is refused (Disabled), as it is past 500,000 segments in one vector. Returns {ids: [] (always empty: no layer is created), edited (the vector's id), vertices (points added), skipped?}, unlike a paste outside edit mode, which returns the new layers' `ids`; a copied main component pastes as an instance of it within its file (cut ones, and pastes into other files, keep the component)",
+            "{parent?, x?, y? (page coordinates of the pasted top-left; give both or neither, one alone is refused), mains? (\"copies\" default | \"instances\": as edit.duplicate, for layers copied in this file whose mains still exist)}  in vector edit mode (and no parent): the copied vectors' segments and the outlines of shapes, booleans and lines join the edited vector's network (at x/y when given, else in place), their points selected, as one undo step; layers with no outline (text, images, instances, frames, groups) are skipped and named in `skipped` (present only when some were), and when none has an outline the paste is refused (Disabled), as it is past 500,000 segments in one vector. Returns {ids: [] (always empty: no layer is created), edited (the vector's id), vertices (points added), skipped?}, unlike a paste outside edit mode, which returns the new layers' `ids`; a copied main component pastes as an instance of it within its file (cut ones, and pastes into other files, keep the component)",
             true,
             paste
         ),
         spec!(
             "edit.pasteDesignLayers",
             "Paste design layers",
-            "{html (the clipboard's HTML) | data (base64 of the clipboard's design data, at most 256 MB), parent?, x?, y?}  layers copied from another design app (a .fig canvas in the clipboard's HTML), read like a .fig file (best effort, with `warnings`), pasted as edit.paste pastes; `missingImages`: the names of pasted layers whose image the clipboard didn't carry (they show the missing-image placeholder)",
+            "{html (the clipboard's HTML) | data (base64 of the clipboard's design data, at most 256 MB), fileKey? (the Figma file the copy came from, with `data`; `html` carries it in its metadata; without one only a library key links instances to mains pasted earlier), parent?, x?, y?}  layers copied from another design app (a .fig canvas in the clipboard's HTML), read like a .fig file (best effort, with `warnings`), pasted as edit.paste pastes; `missingImages`: the names of pasted layers whose image the clipboard didn't carry (they show the missing-image placeholder)",
             true,
             paste_design_layers
         ),
         spec!("edit.pasteOver", "Paste over selection", "{}", true, paste_over),
-        spec!("edit.pasteReplace", "Paste to replace", "{ids?}", true, paste_replace),
+        spec!(
+            "edit.pasteReplace",
+            "Paste to replace",
+            "{ids?, svg? (SVG markup, as from another app: it replaces the layers instead of the copied layers, which stay copied)}",
+            true,
+            paste_replace
+        ),
         spec!("edit.copyProperties", "Copy properties", "{id?}", false, copy_props),
         spec!("edit.pasteProperties", "Paste properties", "{ids?}", true, paste_props),
         spec!(
@@ -226,7 +242,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "select.area",
             "Select area",
-            "{x, y, width, height (page units; a marquee from x, y), add? (toggle like a Shift marquee), deep? (nested layers, like Cmd/Ctrl)} → {selection}; with no box: draw one from the keyboard in the app (arrows move it, Cmd/Ctrl+arrows or Shift+arrows size it, Enter selects, Escape cancels)",
+            "{x, y, width, height (page units; a marquee from x, y), add? (toggle like a Shift marquee), deep? (the layers wholly inside, nested ones too, like Cmd/Ctrl)} → {selection}; with no box: draw one from the keyboard in the app (arrows move it, Cmd/Ctrl+arrows or Shift+arrows size it, Enter selects, Escape cancels)",
             false,
             select_area
         ),
@@ -307,6 +323,13 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         spec!("object.toggleVisible", "Show/Hide selection", "{ids?, visible?}", true, |s, p| toggle(s, p, "visible")),
         spec!("object.toggleLock", "Lock/Unlock selection", "{ids?, locked?}", true, |s, p| toggle(s, p, "locked")),
+        spec!(
+            "object.unlockAll",
+            "Unlock all layers",
+            "{} → {unlocked: [ids]} (every locked layer on the current page, nested ones too; refused (Disabled) when none is locked)",
+            true,
+            unlock_all
+        ),
         spec!("object.hideOthers", "Hide other layers", "{}", true, hide_others),
         spec!(
             "object.opacityKeys",
@@ -347,7 +370,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "node.find",
             "Find layers",
-            "{root? (strict descendants; default current page), name?, type? (canonical layer type), text?, component? (main component name), limit? (0-10000; default 100)}: every filter must match; name, text and component are case-insensitive substrings, type is exact (any case); returns {ids, total} and does not select",
+            "{root? (strict descendants; default current page), name?, type? (canonical layer type), text?, component? (main component name), orphaned?: bool (instances without a main if true, with a main if false), limit? (0-10000; default 100)}: every filter must match; name, text and component are case-insensitive substrings, type is exact (any case); returns {ids, total} and does not select",
             false,
             node_find
         ),
@@ -356,7 +379,14 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move layer into",
             "{ids?, parent, index? (final position among parent's children, bottom first; default top)}",
             true,
-            reparent
+            |s, p| reparent(s, p, "node.reparent", false)
+        ),
+        spec!(
+            "layers.reparent",
+            "Move layer into",
+            "{ids (in the destination's stored child order), parent, index? (final position among parent's children, bottom first; default top)}",
+            true,
+            |s, p| reparent(s, p, "layers.reparent", true)
         ),
         spec!("node.reorder", "Reorder layer", "{id, index}", true, |s, p| {
             let i = req_id("node.reorder", p, "id")?;
@@ -367,11 +397,13 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "fill.add",
             "Add fill",
-            "{ids?, paint? | color? (default #D9D9D9 or white for frames), regions? (a vector's regions by index: their own fills, as the regions selected in edit mode)}",
+            "{ids?, paint? | color? (default #D9D9D9 or white for frames), replace? (true: it replaces every fill), regions? (a vector's regions by index: their own fills, as the regions selected in edit mode)}",
             true,
             |s, p| paint_list(s, p, true, true)
         ),
-        spec!("stroke.add", "Add stroke", "{ids?, paint? | color? (default black)}", true, |s, p| paint_list(s, p, false, true)),
+        spec!("stroke.add", "Add stroke", "{ids?, paint? | color? (default black), replace? (true: it replaces every stroke)}", true, |s, p| {
+            paint_list(s, p, false, true)
+        }),
         spec!("fill.remove", "Remove fill", "{ids?, index, regions?}", true, |s, p| paint_list(s, p, true, false)),
         spec!("stroke.remove", "Remove stroke", "{ids?, index}", true, |s, p| paint_list(s, p, false, false)),
         spec!(
@@ -616,6 +648,26 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"deleted": ids, "hidden": hidden}))
 }
 
+/// Add only instances that still exist after the delete and instance synchronisation.
+pub(crate) fn report_orphaned_instances(result: &mut Value, before: &Document, after: &Document) {
+    let removed: BTreeSet<_> = after
+        .changed_ids(before, usize::MAX)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|&id| !after.contains(id) && matches!(before.node(id).map(|n| &n.kind), Some(NodeKind::Component { .. })))
+        .collect();
+    if removed.is_empty() {
+        return;
+    }
+    let orphaned: Vec<_> =
+        after.nodes().filter(|n| matches!(&n.kind, NodeKind::Instance { component, .. } if removed.contains(component))).map(|n| n.id).collect();
+    if !orphaned.is_empty()
+        && let Some(result) = result.as_object_mut()
+    {
+        result.insert("orphaned".into(), json!(orphaned));
+    }
+}
+
 /// Layers duplicated last (Duplicate or Alt-drag) and their copies, in the same order. While the
 /// copies are the selection, Duplicate places the next copies as far from them as they are from
 /// their sources, measured then (their move and turn, not their size): so moving or turning the
@@ -721,8 +773,9 @@ impl Duplicated {
     }
 }
 
-/// What Duplicate repeats: a move of the copies' centre in the page frame, then a turn about the
-/// centre of the new copies. Size is not part of it.
+/// What Duplicate repeats: the move of the copies' centre in the page frame, turned by `angle` (the
+/// last copies' turn carries the move with it), then a turn about the centre of the new copies.
+/// Size is not part of it.
 #[derive(Clone, Copy, Debug)]
 struct Step {
     dx: f64,
@@ -741,19 +794,37 @@ fn turn_centre(doc: &Document, ids: &[NodeId]) -> Option<Point> {
     Some(Point::new(q.iter().map(|c| c.x).sum::<f64>() / 4.0, q.iter().map(|c| c.y).sum::<f64>() / 4.0))
 }
 
+/// `mains: "instances"` (#2186): main components copied among the layers become instances of the
+/// originals; `"copies"` (the default) keeps them new mains.
+pub(super) fn mains_as_instances(cmd: &str, p: &Value) -> Result<bool> {
+    match string(p, "mains").as_deref() {
+        None | Some("copies") => Ok(false),
+        Some("instances") => Ok(true),
+        Some(o) => Err(bad(cmd, format!("`mains` is \"copies\" or \"instances\", not {o:?}"))),
+    }
+}
+
 fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
-    let ids = req_targets("edit.duplicate", s, p)?;
+    let as_instances = mains_as_instances("edit.duplicate", p)?;
+    duplicate_as("edit.duplicate", s, p, as_instances)
+}
+
+/// Duplicate for `cmd`; with `as_instances`, copied mains become instances of the originals.
+fn duplicate_as(cmd: &str, s: &mut Session, p: &Value, as_instances: bool) -> Result<Value> {
+    let ids = req_targets(cmd, s, p)?;
     let rename = s.prefs.rename_duplicates;
     let explicit = num(p, "dx").is_some() || num(p, "dy").is_some();
     let ds = s.ds()?;
     let roots_now = z_sorted(&ds.doc, &roots(&ds.doc, &ids));
     let repeat = ds.last_duplicate.as_ref().filter(|d| !explicit && d.is_selection(&roots_now)).and_then(|d| d.step(&ds.doc));
+    // The step is rigid, so its move turns with it: a move and a turn repeat round a ring (#2862).
+    let repeat_move = repeat.map(|st| figcraft_geom::rotate_about(Affine::IDENTITY, Point::ORIGIN, st.angle) * Point::new(st.dx, st.dy));
     let doc = s.doc_mut()?;
     let ids = roots_now;
     let mut out = Vec::new();
     for i in ids.iter().copied() {
         let n = doc.get(i)?;
-        let parent = n.parent.ok_or_else(|| bad("edit.duplicate", "pages are duplicated with page.duplicate"))?;
+        let parent = n.parent.ok_or_else(|| bad(cmd, "pages are duplicated with page.duplicate"))?;
         let top_frame = doc.node(parent).is_some_and(Node::is_page) && n.kind.is_frame_like();
         let idx = doc.index_in_parent(i).map(|x| x + 1);
         let w = n.width;
@@ -765,8 +836,8 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
             _ if top_frame => (w + 100.0, 0.0),
             _ => (0.0, 0.0),
         };
-        match repeat {
-            Some(st) => super::arrange::move_world(doc, nid, st.dx, st.dy)?,
+        match repeat_move {
+            Some(m) => super::arrange::move_world(doc, nid, m.x, m.y)?,
             None => {
                 let nn = doc.get_mut(nid)?;
                 nn.transform = Affine::translate((dx, dy)) * nn.transform;
@@ -787,9 +858,16 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
             super::arrange::rotate_world(doc, nid, c, st.angle)?;
         }
     }
-    crate::library::count_inserted(doc, &out);
     // Board connectors copied with what they join join the copies.
-    let map = crate::board::copy_map(doc, &ids, &out);
+    let mut map = crate::board::copy_map(doc, &ids, &out);
+    if as_instances {
+        for (copy, instance) in crate::components::mains_to_instances(doc, &map)? {
+            out.iter_mut().filter(|c| **c == copy).for_each(|c| *c = instance);
+            map.values_mut().filter(|c| **c == copy).for_each(|c| *c = instance);
+        }
+        map.retain(|_, c| doc.contains(*c));
+    }
+    crate::library::count_inserted(doc, &out);
     crate::board::rejoin(doc, &crate::board::copied_items(doc, &map), &map, false);
     s.set_selection(out.clone());
     s.ds_mut()?.last_duplicate = Some(Duplicated { sources: ids, copies: out.clone() });

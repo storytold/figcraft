@@ -10,6 +10,9 @@ use super::{
 /// How long a closing connection waits for the peer to hang up.
 const LINGER: Duration = Duration::from_secs(2);
 
+/// How long the non-blocking accept loop sleeps when no connection is queued.
+const ACCEPT_POLL: Duration = Duration::from_millis(20);
+
 /// Signals (cursor chat, spotlight) a client may send per second on average, and in a burst;
 /// beyond that they are dropped.
 pub const SIGNAL_RATE: f64 = 20.0;
@@ -87,16 +90,20 @@ pub(super) struct Shared {
     /// Bytes being read into messages, all connections together, and who is reading them.
     pub(super) reading: Arc<AtomicUsize>,
     pub(super) readers: Readers,
+    /// The TLS every connection must speak (an app hosting on the network), if any.
+    pub(super) tls: Option<Arc<rustls::ServerConfig>>,
 }
 
 pub(super) fn accept(listener: &TcpListener, hub: &Sender<HubIn>, stop: &AtomicBool, open: &Arc<AtomicUsize>, limits: NetLimits, shared: Shared) {
     let mut next = 0u64;
-    for stream in listener.incoming() {
-        if stop.load(Ordering::SeqCst) {
-            break;
-        }
-        let stream = match stream {
-            Ok(s) => s,
+    while !stop.load(Ordering::SeqCst) {
+        let stream = match listener.accept() {
+            Ok((s, _)) => s,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(ACCEPT_POLL);
+                continue;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
                 // Out of sockets or similar: don't spin.
                 log::warn!("live session: accept failed: {e}");
@@ -104,6 +111,15 @@ pub(super) fn accept(listener: &TcpListener, hub: &Sender<HubIn>, stop: &AtomicB
                 continue;
             }
         };
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        // Accepted sockets inherit O_NONBLOCK from the listener on BSD/macOS; `serve` uses
+        // blocking reads and writes with explicit timeouts.
+        if let Err(e) = stream.set_nonblocking(false) {
+            log::warn!("live session: can't set accepted socket blocking: {e}");
+            continue;
+        }
         if open.load(Ordering::Relaxed) >= limits.max_connections {
             log::info!("live session: too many connections; refusing one");
             continue;
@@ -195,12 +211,35 @@ fn serve(mut stream: TcpStream, conn: u64, hub: &Sender<HubIn>, limits: NetLimit
     if stream.set_read_timeout(Some(limits.hello_timeout)).is_err() || stream.set_write_timeout(Some(limits.write_timeout)).is_err() {
         return;
     }
-    if health_check(&mut stream, Instant::now() + limits.hello_timeout) {
-        return;
-    }
-    let Ok(peer) = stream.peer_addr().map(|a| a.ip().to_canonical()) else { return };
-    let proxied = limits.trusted_proxy.is_some_and(|p| p.to_canonical() == peer);
-    let Ok((mut rd, wr, sock)) = Duplex::split(stream, None) else { return };
+    // Over TLS everything is inside it (an uptime check too, which then isn't answered in the
+    // clear): the handshake comes first, by the hello's deadline.
+    let tls = match &shared.tls {
+        Some(cfg) => match crate::tls::accept(&stream, cfg.clone(), hello_deadline) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                log::debug!("live session: TLS handshake failed: {e}");
+                shutdown(&stream);
+                return;
+            }
+        },
+        None if health_check(&mut stream, Instant::now() + limits.hello_timeout) => return,
+        None => None,
+    };
+    let peer = match stream.peer_addr() {
+        Ok(a) => a.ip().to_canonical(),
+        Err(e) => {
+            log::debug!("live session: no peer address: {e}");
+            return;
+        }
+    };
+    let proxied = limits.trusted_proxy.is_some_and(|p| p.contains(peer));
+    let (mut rd, wr, sock) = match Duplex::split(stream, tls) {
+        Ok(parts) => parts,
+        Err(e) => {
+            log::debug!("live session: could not split the connection: {e}");
+            return;
+        }
+    };
     // The handshake and the hello must be in by the deadline, however slowly they trickle in.
     rd.read_until(Some(hello_deadline));
     let cfg = config(limits.max_client_message);

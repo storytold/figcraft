@@ -22,7 +22,7 @@ use figcraft_doc::{
 };
 use serde_json::Value;
 
-use crate::components::inside_instance;
+use crate::components::{inside_instance, path_map};
 use crate::params::id_of;
 use crate::{EngineError, Result};
 
@@ -436,7 +436,8 @@ pub fn publish(doc: &Document, prev: Option<&PublishedLibrary>, sel: &Selection,
         .map(|v| v.id.as_str())
         .collect();
     let (bound, mode_colls) = used_variables(doc, &units);
-    let var_ids = alias_closure(&doc.variables, offered_vars.iter().map(ToString::to_string).chain(bound));
+    let style_vars = snap.styles.iter().flat_map(|s| s.bound.values().cloned());
+    let var_ids = alias_closure(&doc.variables, offered_vars.iter().map(ToString::to_string).chain(bound).chain(style_vars));
     snap.variables.variables = doc.variables.variables.iter().filter(|v| var_ids.contains(&v.id)).cloned().collect();
     let coll_ids: BTreeSet<&str> = snap
         .variables
@@ -447,6 +448,16 @@ pub fn publish(doc: &Document, prev: Option<&PublishedLibrary>, sel: &Selection,
         .chain(mode_colls.iter().map(String::as_str))
         .collect();
     snap.variables.collections = doc.variables.collections.iter().filter(|c| coll_ids.contains(c.id.as_str())).cloned().collect();
+    // Where its copies of other libraries' styles, variables and collections come from, so that a
+    // file linking those libraries too files them under them (#2414).
+    let kept = |recs: &[ImportedRecord], has: &dyn Fn(&str) -> bool| recs.iter().filter(|r| has(&r.local)).cloned().collect::<Vec<_>>();
+    let from = (
+        kept(&doc.libraries.styles, &|l| snap.styles.iter().any(|s| s.id == l)),
+        kept(&doc.libraries.variables, &|l| snap.variables.variables.iter().any(|v| v.id == l)),
+        kept(&doc.libraries.collections, &|l| snap.variables.collections.iter().any(|c| c.id == l)),
+    );
+    let libs = snap.libraries_mut();
+    (libs.styles, libs.variables, libs.collections) = from;
     for h in used_images(&snap) {
         if let Some(img) = doc.images.get(&h) {
             snap.images.insert(h, img.clone());
@@ -536,12 +547,7 @@ pub fn publish(doc: &Document, prev: Option<&PublishedLibrary>, sel: &Selection,
     Ok(PublishedLibrary { manifest, doc: Arc::new(snap) })
 }
 
-/// When a file was last read: its length and modification time (also a document's own file, #1330).
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Stamp {
-    len: u64,
-    modified: Option<std::time::SystemTime>,
-}
+pub(crate) use crate::file_access::Stamp;
 
 #[derive(Clone, Debug)]
 struct Entry {
@@ -641,15 +647,13 @@ fn now() -> Option<std::time::SystemTime> {
     None
 }
 
+/// Observe the generation of a confined native file for cache and save-conflict checks.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn stat(path: &str) -> std::result::Result<Stamp, String> {
-    let m = crate::file_access::metadata(path).map_err(|e| e.to_string())?;
-    if !m.is_file() {
-        return Err(format!("{path} is not a file"));
-    }
-    Ok(Stamp { len: m.len(), modified: m.modified().ok() })
+    crate::file_access::stamp(path).map_err(|e| e.to_string())
 }
 
+/// Browser sessions have no native filesystem stamps.
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn stat(_path: &str) -> std::result::Result<Stamp, String> {
     Err(NO_FILES.into())
@@ -728,20 +732,29 @@ fn relative_to(doc_path: &str, lib: &str) -> Option<String> {
     up.chain(down).collect::<Option<Vec<_>>>().map(|parts| parts.join("/"))
 }
 
-/// Before saving the document to `doc_path`: each library file link also says where the file is
-/// from the document's folder ([`LibraryLink::relative`]).
+/// Before saving the document to `doc_path`: a library file link says where the file is from the
+/// document's folder instead of its absolute path, which would carry this computer's folders (and
+/// the user's name) into every copy of the file (#2794). Only a library with no relative path to it
+/// (on another drive) keeps its absolute path.
 pub fn relate_links(doc: &mut Document, doc_path: &str) {
     if doc.libraries.enabled.is_empty() {
         return;
     }
     for l in &mut doc.libraries_mut().enabled {
-        l.relative = if crate::library_server::is_server_link(&l.path) { None } else { relative_to(doc_path, &l.path) }.unwrap_or_default();
+        if let Some(relative) =
+            Some(&l.path).filter(|p| !p.is_empty() && !crate::library_server::is_server_link(p)).and_then(|p| relative_to(doc_path, p))
+        {
+            l.path = relative;
+        }
+        // Files from before kept both; `path` says it all now.
+        l.relative.clear();
     }
 }
 
 /// After opening the document at `doc_path`: library file links go by its folder. A library
-/// found at its [relative](LibraryLink::relative) place is followed (the folder was moved or
-/// cloned), and a relative `path` is taken from the document's folder, not the working directory.
+/// found at its [relative](LibraryLink::relative) place (files saved before #2794) is followed (the
+/// folder was moved or cloned), and a relative `path` is taken from the document's folder, not the
+/// working directory.
 /// The open document keeps only the absolute `path`.
 pub fn resolve_links(doc: &mut Document, doc_path: &str) {
     if doc.libraries.enabled.iter().all(|l| crate::library_server::is_server_link(&l.path) && l.relative.is_empty()) {
@@ -806,12 +819,22 @@ fn local_key(lid: &str, key: &str, taken: impl Fn(&str) -> bool) -> String {
     (1..10_000).map(|k| if k == 1 { base.clone() } else { format!("{base}#{k}") }).find(|l| !taken(l)).unwrap_or(base)
 }
 
+/// Where library `lib`'s style, variable or collection `key` (at `version`) comes from: when `lib`
+/// has it from another library this file links too, that library, its key and version there, so the
+/// copy is that library's (one copy, bound, following its modes: #2414); else `lib` itself.
+fn origin<'a>(doc: &Document, lib: &'a PublishedLibrary, theirs: &'a [ImportedRecord], key: &'a str, version: u64) -> (&'a str, &'a str, u64) {
+    let linked = |id: &str| doc.libraries.enabled.iter().any(|l| l.id == id);
+    match theirs.iter().find(|r| r.local == key && r.library != lib.manifest.id && linked(&r.library)) {
+        Some(r) => (&r.library, &r.key, r.version),
+        None => (&lib.manifest.id, key, version),
+    }
+}
+
 /// Copy library styles `keys` into `doc` as linked remote styles (with `update`, copies older than
 /// the library's are refreshed). The variables a written copy binds are imported too and its
 /// bindings point at their copies (never at this file's variables of the same ids). Returns library
 /// style id → local id.
 pub fn import_styles(doc: &mut Document, lib: &PublishedLibrary, keys: &BTreeSet<String>, update: bool) -> BTreeMap<String, String> {
-    let lid = lib.manifest.id.clone();
     let mut out = BTreeMap::new();
     let mut hashes = BTreeSet::new();
     // Local ids of the copies written now, with the library style they copy.
@@ -819,7 +842,8 @@ pub fn import_styles(doc: &mut Document, lib: &PublishedLibrary, keys: &BTreeSet
     for key in keys {
         let Some(style) = lib.doc.styles.iter().find(|s| s.id == *key) else { continue };
         let version = lib.manifest.style(key).map_or(lib.manifest.version, |s| s.version);
-        let local = match record_of(&doc.libraries.styles, &lid, key, |l| doc.styles.iter().any(|s| s.id == l)) {
+        let (from, from_key, version) = origin(doc, lib, &lib.doc.libraries.styles, key, version);
+        let local = match record_of(&doc.libraries.styles, from, from_key, |l| doc.styles.iter().any(|s| s.id == l)) {
             Some(r) => {
                 if update
                     && version > r.version
@@ -832,9 +856,10 @@ pub fn import_styles(doc: &mut Document, lib: &PublishedLibrary, keys: &BTreeSet
                 r.local
             }
             None => {
-                let local = local_key(&lid, key, |l| doc.styles.iter().any(|s| s.id == l));
+                let local = local_key(from, from_key, |l| doc.styles.iter().any(|s| s.id == l));
                 doc.styles.push(Style { id: local.clone(), ..style.clone() });
-                set_record(&mut doc.libraries_mut().styles, ImportedStyle { library: lid.clone(), key: key.clone(), local: local.clone(), version });
+                let rec = ImportedStyle { library: from.to_string(), key: from_key.to_string(), local: local.clone(), version };
+                set_record(&mut doc.libraries_mut().styles, rec);
                 written.push((local.clone(), style));
                 local
             }
@@ -877,7 +902,7 @@ pub fn import_variables(
     collections: &BTreeSet<CollectionId>,
     update: bool,
 ) -> VariableMap {
-    let (lid, m, src) = (lib.manifest.id.as_str(), &lib.manifest, &lib.doc.variables);
+    let (m, src) = (&lib.manifest, &lib.doc.variables);
     let vars = alias_closure(src, keys.iter().cloned());
     let colls: BTreeSet<&CollectionId> = collections.iter().chain(vars.iter().filter_map(|v| src.get_by_id(v)).map(|v| &v.collection)).collect();
     let mut out = VariableMap::default();
@@ -885,8 +910,9 @@ pub fn import_variables(
     for key in colls {
         let Some(c) = src.collections.iter().find(|c| c.id == *key) else { continue };
         let version = m.collection(key).map_or(m.version, |x| x.version);
+        let (from, from_key, version) = origin(doc, lib, &lib.doc.libraries.collections, key, version);
         let exists = |d: &Document, l: &str| d.variables.collections.iter().any(|x| x.id == l);
-        let local = match record_of(&doc.libraries.collections, lid, key, |l| exists(doc, l)) {
+        let local = match record_of(&doc.libraries.collections, from, from_key, |l| exists(doc, l)) {
             Some(r) => {
                 if update
                     && version > r.version
@@ -898,9 +924,9 @@ pub fn import_variables(
                 r.local
             }
             None => {
-                let local = local_key(lid, key, |l| exists(doc, l));
+                let local = local_key(from, from_key, |l| exists(doc, l));
                 doc.variables.collections.push(Collection { id: local.clone(), extends: None, ..c.clone() });
-                let rec = ImportedRecord { library: lid.to_string(), key: key.clone(), local: local.clone(), version };
+                let rec = ImportedRecord { library: from.to_string(), key: from_key.to_string(), local: local.clone(), version };
                 set_record(&mut doc.libraries_mut().collections, rec);
                 local
             }
@@ -908,27 +934,28 @@ pub fn import_variables(
         out.collections.insert(key.clone(), local);
     }
     // Local ids first (the copies alias each other), then the values.
-    let mut write: Vec<(&Variable, VariableId, u64, bool)> = Vec::new();
+    let mut write: Vec<(&Variable, VariableId, u64, bool, &str, &str)> = Vec::new();
     for key in &vars {
         let Some(v) = src.variables.iter().find(|x| x.id == *key).filter(|v| out.collections.contains_key(&v.collection)) else { continue };
         let version = m.variable(key).map_or(m.version, |x| x.version);
-        let local = match record_of(&doc.libraries.variables, lid, key, |l| doc.variables.variables.iter().any(|x| x.id == l)) {
+        let (from, from_key, version) = origin(doc, lib, &lib.doc.libraries.variables, &v.id, version);
+        let local = match record_of(&doc.libraries.variables, from, from_key, |l| doc.variables.variables.iter().any(|x| x.id == l)) {
             Some(r) => {
                 if update && version > r.version {
-                    write.push((v, r.local.clone(), version, false));
+                    write.push((v, r.local.clone(), version, false, from, from_key));
                 }
                 r.local
             }
             None => {
                 let taken = |l: &str| doc.variables.variables.iter().any(|x| x.id == l) || out.variables.values().any(|x| x == l);
-                let local = local_key(lid, key, taken);
-                write.push((v, local.clone(), version, true));
+                let local = local_key(from, from_key, taken);
+                write.push((v, local.clone(), version, true, from, from_key));
                 local
             }
         };
         out.variables.insert(key.clone(), local);
     }
-    for (v, local, version, new) in write {
+    for (v, local, version, new, from, from_key) in write {
         let Some(collection) = out.collections.get(&v.collection).cloned() else { continue };
         let mut values = BTreeMap::new();
         for (mode, val) in &v.values {
@@ -952,7 +979,7 @@ pub fn import_variables(
             Some(slot) => *slot = copy,
             None => doc.variables.variables.push(copy),
         }
-        set_record(&mut doc.libraries_mut().variables, ImportedRecord { library: lid.to_string(), key: v.id.clone(), local, version });
+        set_record(&mut doc.libraries_mut().variables, ImportedRecord { library: from.to_string(), key: from_key.to_string(), local, version });
     }
     out
 }
@@ -1084,6 +1111,10 @@ pub fn import(doc: &mut Document, lib: &PublishedLibrary, keys: &[NodeId], updat
             nodes.push(n);
         }
         doc.paste_nodes(&nodes, &map, *u, store, None)?;
+        // An instance whose main is missing became a plain frame: its lengths stay as drawn (#2090).
+        if let Some(root) = map.get(u).copied() {
+            crate::cmd::styles::bake_stale_scales(doc, root);
+        }
     }
     copy_images(doc, src, &hashes);
     for (u, sub) in &write {
@@ -1326,6 +1357,7 @@ fn merge_components(
             }
             let Some(root) = remote.get(&r.root).copied() else { continue };
             doc.paste_nodes(&nodes, &remote, r.root, store, None)?;
+            crate::cmd::styles::bake_stale_scales(doc, root);
             let ids = r.ids.iter().filter_map(|(lib, theirs)| remote.get(theirs).map(|l| (*lib, *l))).collect();
             doc.libraries_mut().components.push(ImportedComponent { root, ids, ..r.clone() });
         }
@@ -1350,6 +1382,88 @@ fn merge_components(
         }
     }
     Ok(remote)
+}
+
+/// Match the mains of `src` (a design app's paste) that nothing else covers with the components of
+/// `doc` that carry the same Figma identity: the same `fig.guid` from the same known file
+/// (`fig.file`, present on both), or the same library `fig.key` from anywhere. A hit links the
+/// main and each of its layers carrying a `fig.guid` to the layer of `doc`'s component with that
+/// guid, so instances and their per-layer sources point into the component already there.
+fn relink_by_identity(
+    doc: &Document,
+    src: &Document,
+    mains: &BTreeSet<NodeId>,
+    map: &BTreeMap<NodeId, NodeId>,
+    remote: &mut BTreeMap<NodeId, NodeId>,
+) -> BTreeSet<NodeId> {
+    let mut matched = BTreeSet::new();
+    let todo: Vec<NodeId> = mains
+        .iter()
+        .copied()
+        .filter(|m| !map.contains_key(m) && !remote.contains_key(m) && src.node(*m).is_some_and(|n| n.plugin_data.contains_key("fig.guid")))
+        .collect();
+    if todo.is_empty() {
+        return matched;
+    }
+    let pasted: BTreeSet<NodeId> = map.values().copied().collect();
+    let mut by_guid: BTreeMap<(&str, &str), NodeId> = BTreeMap::new();
+    let mut by_key: BTreeMap<&str, NodeId> = BTreeMap::new();
+    for n in doc.nodes() {
+        if !matches!(n.kind, NodeKind::Component { .. } | NodeKind::ComponentSet { .. }) || pasted.contains(&n.id) || doc.is_remote(n.id) {
+            continue;
+        }
+        if let Some(g) = n.plugin_data.get("fig.guid")
+            && let Some(f) = n.plugin_data.get("fig.file")
+        {
+            by_guid.entry((f.as_str(), g.as_str())).or_insert(n.id);
+        }
+        if let Some(k) = n.plugin_data.get("fig.key") {
+            by_key.entry(k.as_str()).or_insert(n.id);
+        }
+    }
+    for m in todo {
+        let Some(theirs) = src.node(m) else { continue };
+        let guid = theirs.plugin_data.get("fig.guid").map(String::as_str).unwrap_or_default();
+        let found = theirs
+            .plugin_data
+            .get("fig.file")
+            .and_then(|f| by_guid.get(&(f.as_str(), guid)))
+            .or_else(|| theirs.plugin_data.get("fig.key").and_then(|k| by_key.get(k.as_str())));
+        let Some(&mine) = found else { continue };
+        remote.insert(m, mine);
+        matched.insert(m);
+        // A guid is unique within one file only: a main matched by its library key across files
+        // shares no layer guids with the component found, so its layers pair by name path.
+        let same_file = theirs.plugin_data.get("fig.file").is_some_and(|f| doc.node(mine).is_some_and(|n| n.plugin_data.get("fig.file") == Some(f)));
+        if !same_file {
+            for (t, d) in pair_by_path(src, m, doc, mine) {
+                remote.entry(t).or_insert(d);
+            }
+            continue;
+        }
+        let layers: BTreeMap<&str, NodeId> =
+            doc.subtree(mine).into_iter().filter_map(|i| Some((doc.node(i)?.plugin_data.get("fig.guid")?.as_str(), i))).collect();
+        for l in src.subtree(m) {
+            if let Some(&target) = src.node(l).and_then(|n| n.plugin_data.get("fig.guid")).and_then(|g| layers.get(g.as_str())) {
+                remote.entry(l).or_insert(target);
+            }
+        }
+    }
+    matched
+}
+
+/// `src`'s layers under `theirs` paired with `doc`'s under `mine` by name path (the paths the
+/// instance sync matches layers by, so reordered siblings keep their own), roots included; a layer
+/// whose path or kind has no counterpart is left out.
+fn pair_by_path(src: &Document, theirs: NodeId, doc: &Document, mine: NodeId) -> Vec<(NodeId, NodeId)> {
+    let kind = |d: &Document, id: NodeId| d.node(id).map(|n| std::mem::discriminant(&n.kind));
+    let mine_paths: BTreeMap<String, NodeId> = path_map(doc, mine, false).into_iter().map(|(id, p)| (p, id)).collect();
+    let mut pairs = vec![(theirs, mine)];
+    pairs.extend(path_map(src, theirs, false).into_iter().filter_map(|(t, p)| {
+        let d = *mine_paths.get(&p)?;
+        (kind(src, t) == kind(doc, d)).then_some((t, d))
+    }));
+    pairs
 }
 
 /// When layers copied from another document `src` are pasted into `doc` (`map`: their ids → the
@@ -1392,25 +1506,10 @@ pub fn adopt_pasted(doc: &mut Document, src: &Document, src_path: Option<&str>, 
         remote.extend(merge_components(doc, src, &BTreeMap::new(), Some(&foreign))?);
     }
     // Components `src` publishes: from its library.
-    if let Some(lib) = src.published.as_ref().filter(|l| own.as_deref() != Some(l.manifest.id.as_str())) {
-        let keys: Vec<NodeId> =
-            roots.iter().copied().filter(|r| !src.is_remote(*r) && lib.manifest.component(*r).is_some() && lib.doc.contains(*r)).collect();
-        if !keys.is_empty() {
-            remote.extend(import(doc, lib, &keys, false)?);
-            let m = &lib.manifest;
-            if doc.libraries.link(&m.id).is_none()
-                && let Some(path) = src_path
-            {
-                doc.libraries_mut().enabled.push(LibraryLink {
-                    id: m.id.clone(),
-                    name: m.name.clone(),
-                    path: path.to_string(),
-                    version: m.version,
-                    relative: String::new(),
-                });
-            }
-        }
-    }
+    remote.extend(from_published(doc, src, src_path, &roots)?);
+    // Mains copied from a design app that this file already holds (pasted earlier): found by the
+    // identity recorded on them, layer by layer.
+    let relinked = relink_by_identity(doc, src, &mains, map, &mut remote);
     // Point the pasted layers at those mains; what stays behind gets ids of its own.
     let mut behind: BTreeMap<NodeId, NodeId> = BTreeMap::new();
     let mut follow = |doc: &mut Document, id: NodeId| -> NodeId {
@@ -1446,7 +1545,53 @@ pub fn adopt_pasted(doc: &mut Document, src: &Document, src_path: Option<&str>, 
             m.kind = k;
         }
     }
+    // An instance of a main matched by identity shows that main as this file has it: layers the
+    // copy there has and this one lacks would point at nothing (#2022).
+    for (theirs, mine) in map {
+        if src.node(*theirs).is_some_and(|n| matches!(n.kind, NodeKind::Instance { component, .. } if relinked.contains(&component))) {
+            crate::components::sync_instance(doc, *mine);
+        }
+    }
     Ok(())
+}
+
+/// `doc`'s copies of the components among `roots` (assets of `src`) that `src` publishes as a
+/// library (`src`'s ids → `doc`'s), taken from that library, which gets enabled in `doc` when `src`
+/// is saved at `src_path`. Empty when `src` publishes no library, or publishes `doc`'s own.
+fn from_published(doc: &mut Document, src: &Document, src_path: Option<&str>, roots: &[NodeId]) -> Result<BTreeMap<NodeId, NodeId>> {
+    let own = doc.published.as_ref().map(|p| p.manifest.id.as_str());
+    let Some(lib) = src.published.as_ref().filter(|l| own != Some(l.manifest.id.as_str())) else { return Ok(BTreeMap::new()) };
+    let keys: Vec<NodeId> =
+        roots.iter().copied().filter(|r| !src.is_remote(*r) && lib.manifest.component(*r).is_some() && lib.doc.contains(*r)).collect();
+    if keys.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let remote = import(doc, lib, &keys, false)?;
+    let m = &lib.manifest;
+    if doc.libraries.link(&m.id).is_none()
+        && let Some(path) = src_path
+    {
+        doc.libraries_mut().enabled.push(LibraryLink {
+            id: m.id.clone(),
+            name: m.name.clone(),
+            path: path.to_string(),
+            version: m.version,
+            relative: String::new(),
+        });
+    }
+    Ok(remote)
+}
+
+/// The main in `doc` that pasting main component `main`, copied from another document `src`,
+/// makes an instance of: `doc`'s copy of it from the library `src` publishes, as
+/// [`adopt_pasted`] uses for instances. `None` when `src` doesn't offer it, so the paste copies
+/// the main itself: also when the library holds it only because an offered component uses it.
+pub fn published_main(doc: &mut Document, src: &Document, src_path: Option<&str>, main: NodeId) -> Result<Option<NodeId>> {
+    let Some(root) = asset_root(src, main) else { return Ok(None) };
+    if !src.published.as_ref().and_then(|l| l.manifest.component(root)).is_some_and(|a| a.published) {
+        return Ok(None);
+    }
+    Ok(from_published(doc, src, src_path, &[root])?.get(&main).copied())
 }
 
 /// Refuse edits of library copies, except by library commands (and imports of other files,
@@ -1458,6 +1603,11 @@ pub fn check_read_only(cmd: &str, before: &Document, after: &Document) -> std::r
     }
     if !variables_unchanged(before, after) {
         return Err(READ_ONLY.into());
+    }
+    // Deleting this file's own variables, collections or modes drops copies' references to them
+    // (a Figma import binds library mains to the file's variables).
+    if matches!(cmd, "variable.delete" | "variable.deleteCollection" | "variable.removeMode") {
+        return Ok(());
     }
     let changed_remote = |id| {
         if !before.is_remote(id) && !after.is_remote(id) {

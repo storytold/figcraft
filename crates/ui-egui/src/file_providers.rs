@@ -12,6 +12,7 @@ const MAX_BYTES: usize = 80 * 1024 * 1024;
 const MAX_PENDING: usize = 16;
 const MAX_EVENTS: usize = 64;
 const MAX_RESOURCES: usize = 100;
+const MAX_CONNECTIONS_PER_PAGE: usize = 256;
 const EXTENSION: &str = ".figcraft";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -66,8 +67,10 @@ struct State {
     nonce: String,
     serial: u64,
     connection: String,
+    retired_connections: HashSet<String>,
     resources: Vec<Resource>,
     bindings: HashMap<u64, String>,
+    detached: HashSet<u64>,
     names: HashMap<u64, String>,
     dialogs: HashMap<String, Capture>,
     pending: HashMap<String, Capture>,
@@ -154,6 +157,7 @@ impl Host {
     fn state(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+    #[cfg(test)]
     pub fn set_session(&self, nonce: String) -> Result<(), String> {
         let mut s = self.state();
         if !s.nonce.is_empty() || s.provider.is_some() || !valid_id(&nonce) || nonce.len() < 16 {
@@ -162,6 +166,7 @@ impl Host {
         s.nonce = nonce;
         Ok(())
     }
+    #[cfg(test)]
     pub fn connect(&self, provider_id: String, label: String, namespace: String) -> Result<String, String> {
         if !valid_id(&provider_id) || !valid_label(&label) || !valid_id(&namespace) {
             return Err("invalid file provider identity".into());
@@ -176,6 +181,7 @@ impl Host {
         s.enabled = true;
         Ok(s.connection.clone())
     }
+    #[cfg(test)]
     pub fn disconnect(&self) -> Result<(), String> {
         let mut s = self.state();
         if s.busy() {
@@ -192,6 +198,62 @@ impl Host {
         s.open_error = None;
         Ok(())
     }
+    /// A resources message is the shared host's explicit opt-in. Keep its connection ID
+    /// separate from the page's own request nonce and never re-admit a retired connection.
+    pub fn accept_host_resources(&self, connection: String, nonce: &str, resources: Vec<Resource>) -> Result<(), String> {
+        if !valid_id(&connection) || !valid_id(nonce) || nonce.len() < 16 || !valid_resources(&resources) {
+            return Err("invalid host provider resources".into());
+        }
+        let mut s = self.state();
+        if s.provider.is_some() && s.connection != connection {
+            return Err("disconnect before replacing the provider connection".into());
+        }
+        if s.retired_connections.contains(&connection) || s.retired_connections.len() >= MAX_CONNECTIONS_PER_PAGE {
+            return Err("the provider connection is retired; reload to connect again".into());
+        }
+        if s.provider.is_none() {
+            if s.nonce.is_empty() {
+                s.nonce = nonce.into();
+            }
+            s.provider = Some(Identity { provider_id: "host".into(), label: "External files".into(), namespace: connection.clone() });
+            s.connection = connection;
+            s.enabled = true;
+        }
+        s.resources = resources;
+        Ok(())
+    }
+
+    pub fn is_host_connection(&self, connection: &str) -> bool {
+        let s = self.state();
+        s.provider.is_some() && s.connection == connection
+    }
+
+    /// The host no longer owns outstanding requests. Drop those captures and their bytes
+    /// instead of keeping an unsaved-changes prompt blocked on a reply that cannot arrive.
+    pub fn disconnect_host(&self, connection: &str) -> bool {
+        let mut s = self.state();
+        if s.provider.is_none() || s.connection != connection {
+            return false;
+        }
+        let nonce = std::mem::take(&mut s.nonce);
+        let serial = s.serial;
+        let mut detached = std::mem::take(&mut s.detached);
+        detached.extend(s.bindings.keys());
+        let mut retired_connections = std::mem::take(&mut s.retired_connections);
+        retired_connections.insert(connection.into());
+        *s = State { nonce, serial, detached, retired_connections, ..State::default() };
+        true
+    }
+
+    pub fn dialog_filename(&self, request: &str) -> Option<String> {
+        self.state().dialogs.get(request).map(|capture| capture.name.clone())
+    }
+
+    pub fn expects_open(&self, request: &str) -> bool {
+        let s = self.state();
+        s.opens.contains_key(request) && !s.queued_opens.contains(request)
+    }
+
     pub fn connected(&self) -> bool {
         self.state().provider.is_some()
     }
@@ -223,15 +285,16 @@ impl Host {
     /// Pausing new choices does not release an external checkpoint or an in-flight save.
     pub(crate) fn owns_document(&self, doc: u64) -> bool {
         let s = self.state();
-        s.bindings.contains_key(&doc) || s.pending_for(doc)
+        s.bindings.contains_key(&doc) || s.detached.contains(&doc) || s.pending_for(doc)
     }
     /// A durable overwrite supersedes every previous open owner of this resource.
-    pub(crate) fn unbind_resource_aliases(&self, doc: u64, resource: &str) -> Vec<u64> {
+    pub(crate) fn unbind_resource_aliases(&self, keep: Option<u64>, resource: &str) -> Vec<u64> {
         let mut s = self.state();
-        let aliases: Vec<_> = s.bindings.iter().filter(|(id, bound)| **id != doc && bound.as_str() == resource).map(|(id, _)| *id).collect();
+        let aliases: Vec<_> = s.bindings.iter().filter(|(id, bound)| Some(**id) != keep && bound.as_str() == resource).map(|(id, _)| *id).collect();
         for alias in &aliases {
             s.bindings.remove(alias);
             s.names.remove(alias);
+            s.detached.insert(*alias);
         }
         aliases
     }
@@ -265,23 +328,48 @@ impl Host {
         {
             return Err("provider unavailable, a save is pending, or capture exceeds 80 MiB".into());
         }
+        if !save_as && s.detached.contains(&doc) {
+            return Err("Use Save As to choose where to store this disconnected provider document".into());
+        }
         let request = s.next("dialog")?;
         let intent = if save_as { "saveAs" } else { "save" }.to_string();
-        s.event(json!({"type":"saveDialog","requestId":request,"documentId":doc.to_string(),"revision":revision.to_string(),"intent":intent,"filename":name}), None);
+        let resource = if save_as { None } else { s.bindings.get(&doc).cloned() };
+        s.event(
+            json!({"type":"saveDialog","requestId":request,"documentId":doc.to_string(),"revision":revision.to_string(),
+                "intent":intent,"filename":name,"resourceId":resource}),
+            None,
+        );
         s.dialogs.insert(
             request.clone(),
             Capture { doc, revision, snapshots, name, intent, destination: String::new(), target: None, bytes: Some(bytes) },
         );
         Ok(request)
     }
+    #[cfg(test)]
     pub fn resolve_dialog(&self, request: &str, destination: &str, name: &str) -> Result<(), String> {
-        if !matches!(destination, "provider" | "device" | "cancel") || (destination != "cancel" && !valid_native_name(name)) {
+        self.resolve_host_dialog(request, destination, name, None)
+    }
+
+    pub fn resolve_host_dialog(&self, request: &str, destination: &str, name: &str, selected: Option<String>) -> Result<(), String> {
+        if !matches!(destination, "provider" | "device" | "cancel")
+            || (destination != "cancel" && !valid_native_name(name))
+            || selected.as_ref().is_some_and(|id| destination != "provider" || !valid_id(id))
+        {
             return Err("choose provider, device or cancel and a native project filename".into());
         }
         let mut s = self.state();
         if s.events.len() >= MAX_EVENTS {
             return Err("provider event queue is full".into());
         }
+        let capture = s.dialogs.get(request).ok_or("unknown or completed save dialog")?;
+        let bound = s.bindings.get(&capture.doc);
+        let overwrites_bound = capture.intent == "save" && destination == "provider";
+        if let (Some(resource), Some(bound)) = (&selected, bound)
+            && ((overwrites_bound && resource != bound) || (capture.intent == "saveAs" && resource == bound))
+        {
+            return Err("the selected resource does not match the save intent".into());
+        }
+        let resource = selected.or_else(|| if overwrites_bound { bound.cloned() } else { None });
         let mut capture = s.dialogs.remove(request).ok_or("unknown or completed save dialog")?;
         if destination == "cancel" {
             capture.bytes = None;
@@ -291,7 +379,6 @@ impl Host {
         }
         capture.name = name.into();
         capture.destination = destination.into();
-        let resource = if capture.intent == "save" { s.bindings.get(&capture.doc).cloned() } else { None };
         capture.target = resource.clone();
         let bytes = capture.bytes.take();
         s.event(json!({"type":"save","requestId":request,"documentId":capture.doc.to_string(),"revision":capture.revision.to_string(),"intent":capture.intent,"filename":name,"resourceId":resource,"destination":destination}), bytes);
@@ -323,11 +410,9 @@ impl Host {
         s.actions.push(Action::Save { request, capture, status, resource });
         Ok(())
     }
+    #[cfg(test)]
     pub fn set_resources(&self, connection: &str, resources: Vec<Resource>) -> Result<(), String> {
-        let mut seen = HashSet::new();
-        if resources.len() > MAX_RESOURCES
-            || resources.iter().any(|r| !valid_id(&r.id) || !valid_native_name(&r.name) || r.updated_at.len() > 100 || !seen.insert(r.id.clone()))
-        {
+        if !valid_resources(&resources) {
             return Err("invalid native project resource list".into());
         }
         let mut s = self.state();
@@ -383,6 +468,23 @@ impl Host {
         s.event(json!({"type":if error.is_empty(){"openCancelled"}else{"openFailed"},"requestId":request,"resourceId":resource,"error":error}), None);
         Ok(())
     }
+    /// Settle a bounded request that the shared transport could not complete.
+    pub fn fail_host_request(&self, request: &str, error: &str) {
+        let mut s = self.state();
+        if let Some(mut capture) = s.dialogs.remove(request).or_else(|| s.pending.remove(request)) {
+            capture.bytes = None;
+            s.finishing_saves.insert(request.into(), capture.snapshots.iter().map(|doc| doc.uid).collect());
+            s.failed_deliveries.push(Action::Save { request: request.into(), capture, status: "failed".into(), resource: String::new() });
+        } else if !s.queued_opens.contains(request)
+            && let Some(resource) = s.opens.remove(request)
+        {
+            s.open_error = Some(bounded_error(error));
+            if s.events.len() < MAX_EVENTS {
+                s.event(json!({"type":"openFailed","requestId":request,"resourceId":resource,"error":bounded_error(error)}), None);
+            }
+        }
+    }
+
     pub(crate) fn take_actions(&self) -> Vec<Action> {
         let mut s = self.state();
         let mut actions = std::mem::take(&mut s.actions);
@@ -479,6 +581,7 @@ impl Host {
         s.flush_finished();
         if events.is_empty() { std::mem::take(&mut s.events) } else { events }
     }
+    #[cfg(test)]
     pub fn snapshot(&self) -> Value {
         let s = self.state();
         json!({"protocolVersion":1,"enabled":s.enabled && s.provider.is_some(),"provider":s.provider.as_ref().map(|p|json!({"id":p.provider_id,"label":p.label,"namespace":p.namespace})),"connectionId":s.connection,"resources":s.resources,"documents":s.documents,"pending":s.busy()})
@@ -488,6 +591,7 @@ impl Host {
         let live: HashSet<_> = docs.iter().map(|d| d.0).collect();
         s.bindings.retain(|id, _| live.contains(id));
         s.names.retain(|id, _| live.contains(id));
+        s.detached.retain(|id| live.contains(id));
         s.documents = json!(docs.into_iter().map(|(id,rev,name,dirty)|json!({"id":id.to_string(),"revision":rev.to_string(),"name":name,"dirty":dirty,"resourceId":s.bindings.get(&id)})).collect::<Vec<_>>());
     }
     pub(crate) fn finish_save(&self, request: &str, capture: &Capture, status: &str, resource: &str, alive: bool) {
@@ -501,6 +605,7 @@ impl Host {
             if alive {
                 s.bindings.insert(capture.doc, resource.into());
                 s.names.insert(capture.doc, capture.name.clone());
+                s.detached.remove(&capture.doc);
             }
             s.resources.retain(|r| r.id != resource);
             s.resources.insert(0, Resource { id: resource.into(), name: capture.name.clone(), updated_at: String::new() });
@@ -522,6 +627,7 @@ impl Host {
             Ok(doc) => {
                 s.bindings.insert(doc, resource.into());
                 s.names.insert(doc, name.into());
+                s.detached.remove(&doc);
                 json!({"type":"opened","requestId":request,"resourceId":resource,"documentId":doc.to_string()})
             }
             Err(error) => json!({"type":"openFailed","requestId":request,"resourceId":resource,"error":bounded_error(&error)}),
@@ -580,8 +686,14 @@ fn bounded_error(message: &str) -> String {
 fn valid_id(value: &str) -> bool {
     !value.is_empty() && value.len() <= 160 && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
+#[cfg(test)]
 fn valid_label(value: &str) -> bool {
     !value.trim().is_empty() && value.len() <= 100 && !value.chars().any(char::is_control)
+}
+fn valid_resources(resources: &[Resource]) -> bool {
+    let mut seen = HashSet::new();
+    resources.len() <= MAX_RESOURCES
+        && resources.iter().all(|r| valid_id(&r.id) && valid_native_name(&r.name) && r.updated_at.len() <= 100 && seen.insert(&r.id))
 }
 fn valid_native_name(value: &str) -> bool {
     !value.trim().is_empty()

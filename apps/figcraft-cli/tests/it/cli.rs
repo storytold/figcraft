@@ -4,7 +4,10 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 fn bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_figcraft-cli"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_figcraft-cli"));
+    // The ArtCraft Launcher's agents switch on this machine must not change what `mcp` does here.
+    command.env("CRAFT_FLAGS", "-AI-MCP");
+    command
 }
 
 fn tmp(name: &str) -> std::path::PathBuf {
@@ -94,6 +97,10 @@ fn bad_arguments_exit_2_without_panicking() {
         // An attached app confines itself: roots go to `figcraft --control`.
         &["mcp", "--attach", "7979", "--automation-read-root", "."],
         &["mcp", "--automation-write-root"],
+        // `--when-closed` is about the open window: a headless or attached session has none.
+        &["mcp", "--when-closed", "sometimes"],
+        &["mcp", "--headless", "--when-closed", "error"],
+        &["mcp", "--attach", "7979", "--when-closed", "launch"],
         &["convert", "a"],
     ] {
         let out = bin().args(args).output().unwrap();
@@ -221,6 +228,30 @@ fn export_file_names_keep_what_the_app_keeps() {
     std::fs::remove_dir_all(&d).ok();
 }
 
+/// `export --layout` writes the folders an app project reads (#1689), and only into a folder.
+#[test]
+fn export_layout_writes_an_app_projects_folders() {
+    let d = tmp("layout");
+    let script = d.join("s.json");
+    std::fs::write(&script, r#"[{"command":"frame.create","params":{"x":0,"y":0,"width":24,"height":24,"name":"Home Icon"}}]"#).unwrap();
+    let file = d.join("doc.figcraft");
+    assert!(bin().arg("run").arg(&script).arg("--out").arg(&file).output().unwrap().status.success());
+    let dir = d.join("res");
+    let out = bin().arg("export").arg(&file).arg("-o").arg(&dir).args(["--layout", "android"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let densities = ["mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi"];
+    for density in densities {
+        let png = dir.join(format!("drawable-{density}")).join("home_icon.png");
+        assert!(png.is_file(), "{png:?}");
+    }
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), densities.len(), "one line per file written");
+    for one in ["icon.png", "icons.fig", "icons.penpot"] {
+        let r = bin().arg("export").arg(&file).arg("-o").arg(d.join(one)).args(["--layout", "ios"]).output().unwrap();
+        assert!(!r.status.success() && !d.join(one).exists(), "{one} is no folder for an image set");
+    }
+    std::fs::remove_dir_all(&d).ok();
+}
+
 #[test]
 fn run_takes_the_documented_gradient_shorthand() {
     // #252: only MCP used to accept it; `run` said "`fills` must be paints or colours".
@@ -244,7 +275,18 @@ fn run_takes_the_documented_gradient_shorthand() {
 
 #[test]
 fn mcp_over_stdio() {
-    let mut child = bin().arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let d = tmp("mcp-over-stdio");
+    let mut child = bin()
+        .arg("mcp")
+        .arg("--automation-read-root")
+        .arg(&d)
+        .arg("--automation-write-root")
+        .arg(&d)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
     {
         let stdin = child.stdin.as_mut().unwrap();
         writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-06-18"}}}}"#).unwrap();
@@ -261,6 +303,7 @@ fn mcp_over_stdio() {
     assert_eq!(lines[0]["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(lines[1]["error"]["code"], -32700);
     assert_eq!(lines[2]["result"]["isError"], false);
+    let _ = std::fs::remove_dir_all(d);
 }
 
 #[test]
@@ -270,8 +313,18 @@ fn mcp_over_stdio_confined_to_automation_roots() {
         std::fs::create_dir_all(d.join(sub)).unwrap();
     }
     let p = |rel: &str| d.join(rel).to_string_lossy().into_owned();
-    // A root that isn't a folder stops the server before it serves.
-    let out = bin().args(["mcp", "--automation-read-root", &p("missing")]).output().unwrap();
+    for args in [
+        vec!["mcp".to_owned()],
+        vec!["mcp".to_owned(), "--automation-read-root".to_owned(), p("in")],
+        vec!["mcp".to_owned(), "--automation-write-root".to_owned(), p("out")],
+    ] {
+        let out = bin().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("requires both --automation-read-root and --automation-write-root"));
+    }
+
+    // Both roots are required; a root that isn't a folder stops the server before it serves.
+    let out = bin().args(["mcp", "--automation-read-root", &p("missing"), "--automation-write-root", &p("out")]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("--automation-read-root"));
     let mut child = bin()

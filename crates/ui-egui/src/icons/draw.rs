@@ -365,6 +365,10 @@ fn draw(p: &P, icon: Icon) {
             p.poly(&[(2.5, 11.5), (6.0, 8.0), (9.0, 11.0), (10.5, 9.5), (13.5, 12.5)], false);
             p.dot(10.5, 6.5, 1.1);
         }
+        Video => {
+            p.rect(2.5, 3.5, 13.5, 12.5, 1.0);
+            p.fill(&[(6.5, 5.5), (10.5, 8.0), (6.5, 10.5)]);
+        }
         Pen => {
             p.poly(&[(8.0, 2.0), (12.5, 8.5), (10.5, 13.5), (5.5, 13.5), (3.5, 8.5)], true);
             p.line(8.0, 2.0, 8.0, 7.0);
@@ -1054,6 +1058,26 @@ fn draw(p: &P, icon: Icon) {
             p.circle(8.0, 8.0, 6.0);
             p.poly(&[(5.0, 8.3), (7.2, 10.5), (11.0, 6.0)], false);
         }
+        MindMap => {
+            // One outlined idea on the left branching into three outlined ideas on the right,
+            // the middle one level with the root.
+            p.rect(1.5, 6.0, 5.5, 10.0, 1.0);
+            p.line(5.5, 8.0, 10.5, 8.0);
+            for (y, ty) in [(1.5, 3.0), (11.5, 13.0)] {
+                p.rect(10.5, y, 14.5, y + 3.0, 1.0);
+                let curve: Vec<(f32, f32)> = (0..=10)
+                    .map(|i| {
+                        let t = i as f32 / 10.0;
+                        let u = 1.0 - t;
+                        let x = u * u * u * 5.5 + 3.0 * u * u * t * 8.0 + 3.0 * u * t * t * 8.0 + t * t * t * 10.5;
+                        let y = u * u * u * 8.0 + 3.0 * u * u * t * 8.0 + 3.0 * u * t * t * ty + t * t * t * ty;
+                        (x, y)
+                    })
+                    .collect();
+                p.path(&curve, false);
+            }
+            p.rect(10.5, 6.5, 14.5, 9.5, 1.0);
+        }
         Timer => {
             p.circle(8.0, 9.0, 5.5);
             p.line(8.0, 9.0, 8.0, 6.0);
@@ -1070,12 +1094,37 @@ fn draw(p: &P, icon: Icon) {
             p.poly(&[(5.5, 8.5), (5.5, 2.5), (10.5, 2.5), (10.5, 8.5)], false);
             p.poly(&[(6.6, 5.6), (7.7, 6.7), (9.4, 4.6)], false);
         }
+        PopOut | PopIn => {
+            p.poly(&[(7.0, 2.5), (2.5, 2.5), (2.5, 13.5), (13.5, 13.5), (13.5, 9.0)], false);
+            p.line(7.5, 8.5, 13.5, 2.5);
+            if icon == PopOut {
+                p.poly(&[(9.5, 2.5), (13.5, 2.5), (13.5, 6.5)], false);
+            } else {
+                p.poly(&[(7.5, 4.5), (7.5, 8.5), (11.5, 8.5)], false);
+            }
+        }
         Measure => {
             p.line(2.5, 4.0, 2.5, 12.0);
             p.line(13.5, 4.0, 13.5, 12.0);
             p.line(3.0, 8.0, 13.0, 8.0);
             p.poly(&[(5.5, 5.5), (3.0, 8.0), (5.5, 10.5)], false);
             p.poly(&[(10.5, 5.5), (13.0, 8.0), (10.5, 10.5)], false);
+        }
+        Branch => {
+            p.circle(4.5, 3.8, 1.7);
+            p.circle(4.5, 12.2, 1.7);
+            p.circle(11.5, 5.2, 1.7);
+            p.line(4.5, 5.5, 4.5, 10.5);
+            let curve: Vec<(f32, f32)> = (0..=10)
+                .map(|i| {
+                    let t = i as f32 / 10.0;
+                    let u = 1.0 - t;
+                    let x = u * u * u * 11.5 + 3.0 * u * u * t * 11.5 + 3.0 * u * t * t * 4.5 + t * t * t * 4.5;
+                    let y = u * u * u * 6.9 + 3.0 * u * u * t * 9.8 + 3.0 * u * t * t * 8.2 + t * t * t * 10.5;
+                    (x, y)
+                })
+                .collect();
+            p.path(&curve, false);
         }
         Logo => {
             // FigCraft's own mark: the curled tail of the chameleon on the app icon. One bold

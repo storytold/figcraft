@@ -22,6 +22,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
@@ -48,6 +49,9 @@ pub struct Recovery {
     _lock: File,
     /// What was copied of each document, and the write in flight.
     written: HashMap<u64, Copy>,
+    /// Copies dropped while their write was in flight (by document): a helper thread waits for the
+    /// write and removes the copy, so the UI thread never waits on a slow write.
+    stale: Vec<(u64, JoinHandle<()>)>,
     /// When (UI clock) the next copies are due.
     next: f64,
     /// Copies of online files from earlier runs, kept until their outcome is known.
@@ -59,21 +63,21 @@ pub struct Recovery {
 struct Copy {
     /// The [`stamp`] whose copy was written.
     done: Option<Vec<u64>>,
-    /// The write in flight: the stamp it copies, and whether it succeeded once it ends.
-    flight: Option<(Vec<u64>, JoinHandle<bool>)>,
+    /// The write in flight: the stamp it copies, cancellation signal, and completion handle.
+    flight: Option<(Vec<u64>, Arc<AtomicBool>, JoinHandle<bool>)>,
 }
 
 impl Copy {
     /// Take in the result of the write in flight once it ended; a failed one leaves its revision uncopied.
     fn reap(&mut self) {
-        if self.flight.as_ref().is_some_and(|f| f.1.is_finished()) {
+        if self.flight.as_ref().is_some_and(|f| f.2.is_finished()) {
             self.join();
         }
     }
 
     /// Wait for the write in flight and take in its result.
     fn join(&mut self) {
-        if let Some((stamp, h)) = self.flight.take()
+        if let Some((stamp, _, h)) = self.flight.take()
             && h.join().unwrap_or(false)
         {
             self.done = Some(stamp);
@@ -83,6 +87,24 @@ impl Copy {
     /// Whether `stamp` has neither been copied nor is being copied.
     fn pending(&self, stamp: &[u64]) -> bool {
         self.done.as_deref() != Some(stamp) && self.flight.as_ref().is_none_or(|f| f.0 != stamp)
+    }
+}
+
+/// A dropped copy's removal: when dropped, waits for its write in flight, then removes the copy and
+/// its note, so the write can't bring them back.
+struct Cleanup {
+    flight: Option<JoinHandle<bool>>,
+    path: PathBuf,
+    note: PathBuf,
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        if let Some(h) = self.flight.take() {
+            let _ = h.join();
+        }
+        settle(std::fs::remove_file(&self.path), &self.path);
+        settle(std::fs::remove_file(&self.note), &self.note);
     }
 }
 
@@ -120,9 +142,18 @@ impl Recovery {
         let pid = std::process::id();
         (0..10).find_map(|n| {
             let dir = root.join(if n == 0 { pid.to_string() } else { format!("{pid}-{n}") });
-            std::fs::create_dir_all(&dir).ok()?;
-            let lock = lock_folder(&dir).ok()?;
-            Some(Self { dir, _lock: lock, written: HashMap::new(), next: 0.0, waiting: Vec::new() })
+            if let Err(error) = std::fs::create_dir_all(&dir) {
+                log::warn!("recovery: can't create {}: {error}", dir.display());
+                return None;
+            }
+            let lock = match lock_folder(&dir) {
+                Ok(lock) => lock,
+                Err(error) => {
+                    log::warn!("recovery: can't lock {}: {error}", dir.display());
+                    return None;
+                }
+            };
+            Some(Self { dir, _lock: lock, written: HashMap::new(), stale: Vec::new(), next: 0.0, waiting: Vec::new() })
         })
     }
 
@@ -136,6 +167,7 @@ impl Recovery {
     /// an idle window can sleep).
     pub fn tick(&mut self, s: &Session, now: f64) -> Option<f64> {
         self.written.values_mut().for_each(Copy::reap);
+        self.reap_stale();
         self.settle(s);
         // A join on its way settles within its timeouts: look again soon. A copy waiting for this
         // run's own is looked at again with the next copies.
@@ -178,19 +210,46 @@ impl Recovery {
         !needs_copy(s, d) || self.written.get(&d.uid).is_some_and(|w| w.done.is_some() && w.flight.is_none())
     }
 
+    fn reap_stale(&mut self) {
+        for (_, h) in self.stale.extract_if(.., |(_, h)| h.is_finished()) {
+            let _ = h.join();
+        }
+    }
+
+    /// Drop document `uid`'s copy: a write in flight is cancelled, and the copy is removed once it
+    /// ended (on a helper thread unless `wait`), so the write can't bring it back.
+    fn cancel_in_flight(stale: &mut Vec<(u64, JoinHandle<()>)>, uid: u64, mut w: Copy, path: PathBuf, note: PathBuf, wait: bool) {
+        let flight = w.flight.take();
+        let finished = flight.as_ref().is_none_or(|f| f.2.is_finished());
+        if let Some((_, cancel, _)) = &flight {
+            cancel.store(true, Ordering::Release);
+        }
+        let cleanup = Cleanup { flight: flight.map(|(_, _, h)| h), path, note };
+        if wait || finished {
+            drop(cleanup);
+        // A helper that can't start drops the cleanup, which then runs here.
+        } else if let Ok(h) = std::thread::Builder::new().name("recovery-cleanup".into()).spawn(move || drop(cleanup)) {
+            stale.push((uid, h));
+        }
+    }
+
     /// Copy every document with unsaved changes; `wait`: before returning (after a panic).
     pub fn write(&mut self, s: &Session, wait: bool) {
         for d in &s.docs {
             let path = self.dir.join(format!("{}.figcraft", d.uid));
             let note = path.with_extension(ONLINE);
             if !needs_copy(s, d) {
-                if let Some(mut w) = self.written.remove(&d.uid) {
-                    // A write still running would bring the copy back after it was removed.
-                    w.join();
-                    let _ = std::fs::remove_file(&path);
-                    let _ = std::fs::remove_file(&note);
+                if let Some(w) = self.written.remove(&d.uid) {
+                    Self::cancel_in_flight(&mut self.stale, d.uid, w, path, note, wait);
                 }
                 continue;
+            }
+            // A dropped copy's cleanup would remove the new copy: it ends first.
+            if let Some(k) = self.stale.iter().position(|(uid, _)| *uid == d.uid) {
+                if !wait && !self.stale[k].1.is_finished() {
+                    continue;
+                }
+                let _ = self.stale.swap_remove(k).1.join();
             }
             let entry = self.written.entry(d.uid).or_default();
             // An emergency save must copy the newest revision: let the write in flight finish first.
@@ -212,8 +271,20 @@ impl Recovery {
             // server's changes than its copy holds.
             let online =
                 s.online_of(d.uid).map(|(server, file, at)| format!("{server}\n{file}\n{} {} {} {}", at.session, at.client_id, at.seq, at.secret));
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_bg = Arc::clone(&cancel);
             let job = move || {
+                if cancel_bg.load(Ordering::Acquire) {
+                    settle(std::fs::remove_file(&path), &path);
+                    settle(std::fs::remove_file(&note), &note);
+                    return false;
+                }
                 if !write_atomic(&path, &doc, &versions, &branches) {
+                    return false;
+                }
+                if cancel_bg.load(Ordering::Acquire) {
+                    settle(std::fs::remove_file(&path), &path);
+                    settle(std::fs::remove_file(&note), &note);
                     return false;
                 }
                 let _ = match online {
@@ -221,6 +292,11 @@ impl Recovery {
                     Some(text) => write_private(&note, text.as_bytes()),
                     None => std::fs::remove_file(&note),
                 };
+                if cancel_bg.load(Ordering::Acquire) {
+                    settle(std::fs::remove_file(&path), &path);
+                    settle(std::fs::remove_file(&note), &note);
+                    return false;
+                }
                 true
             };
             // The stamp counts as copied only once its write succeeded.
@@ -229,27 +305,37 @@ impl Recovery {
                     entry.done = Some(stamp);
                 }
             } else {
-                entry.flight = std::thread::Builder::new().name("recovery".into()).spawn(job).ok().map(|h| (stamp, h));
+                entry.flight = match std::thread::Builder::new().name("recovery".into()).spawn(job) {
+                    Ok(h) => Some((stamp, cancel, h)),
+                    Err(error) => {
+                        log::warn!("recovery: can't start the copy thread: {error}");
+                        None
+                    }
+                };
             }
         }
         // Closed documents.
         let open: Vec<u64> = s.docs.iter().map(|d| d.uid).collect();
-        let dir = &self.dir;
-        self.written.retain(|uid, w| {
-            let keep = open.contains(uid);
-            if !keep {
-                w.join();
-                let _ = std::fs::remove_file(dir.join(format!("{uid}.figcraft")));
-                let _ = std::fs::remove_file(dir.join(format!("{uid}.{ONLINE}")));
+        let closed: Vec<u64> = self.written.keys().copied().filter(|uid| !open.contains(uid)).collect();
+        for uid in closed {
+            if let Some(w) = self.written.remove(&uid) {
+                let path = self.dir.join(format!("{uid}.figcraft"));
+                let note = self.dir.join(format!("{uid}.{ONLINE}"));
+                Self::cancel_in_flight(&mut self.stale, uid, w, path, note, wait);
             }
-            keep
-        });
+        }
     }
 
     /// Test hook: pretend a write of `uid` at `revision` is in flight in `writer`.
     #[cfg(test)]
     pub fn hold(&mut self, uid: u64, revision: u64, writer: JoinHandle<bool>) {
-        self.written.insert(uid, Copy { done: None, flight: Some((vec![revision], writer)) });
+        self.written.insert(uid, Copy { done: None, flight: Some((vec![revision], Arc::new(AtomicBool::new(false)), writer)) });
+    }
+
+    /// Test hook: whether a write of `uid` is in flight.
+    #[cfg(test)]
+    pub fn copying(&self, uid: u64) -> bool {
+        self.written.get(&uid).is_some_and(|w| w.flight.is_some())
     }
 
     /// Quitting: a normal quit ([`finish`](Self::finish)) when the unsaved-changes question was
@@ -259,6 +345,11 @@ impl Recovery {
         if asked || !s.docs.iter().any(|d| needs_copy(s, d)) {
             return self.finish();
         }
+        // Saved or closed documents' cancelled writes end and are removed first: past the exit
+        // their copies would stay and reopen at the next start, as if unsaved.
+        for (_, h) in std::mem::take(&mut self.stale) {
+            let _ = h.join();
+        }
         self.write(s, true);
         self.settle(s);
     }
@@ -266,29 +357,44 @@ impl Recovery {
     /// A normal quit: the documents were saved or their changes discarded on purpose. (Earlier
     /// runs' copies still waiting for their outcome stay for the next start.)
     pub fn finish(self) {
-        let Self { dir, _lock, written, waiting, .. } = self;
+        let Self { dir, _lock, written, stale, waiting, .. } = self;
         // The documents earlier runs' copies became were saved or discarded too.
         waiting.into_iter().filter(|w| matches!(w.until, Until::Copied(_))).for_each(remove_kept);
         // Windows removes a folder only once nothing in it is open: copies being written first.
-        for (_, h) in written.into_values().filter_map(|w| w.flight) {
+        for (_, cancel, h) in written.into_values().filter_map(|w| w.flight) {
+            cancel.store(true, Ordering::Release);
+            let _ = h.join();
+        }
+        for (_, h) in stale {
             let _ = h.join();
         }
         drop(_lock);
-        let _ = std::fs::remove_dir_all(dir);
+        settle(std::fs::remove_dir_all(&dir), &dir);
+    }
+}
+
+/// Logs a failed removal of `path`, except that it was gone already.
+fn settle(removed: std::io::Result<()>, path: &Path) {
+    if let Err(error) = removed
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("recovery: can't remove {}: {error}", path.display());
     }
 }
 
 /// Remove a kept copy and its note, and its folder with its last copy (while another is kept
 /// there, its lock is held).
 fn remove_kept(w: Waiting) {
-    let _ = std::fs::remove_file(&w.copy);
-    let _ = std::fs::remove_file(w.copy.with_extension(ONLINE));
+    settle(std::fs::remove_file(&w.copy), &w.copy);
+    let note = w.copy.with_extension(ONLINE);
+    settle(std::fs::remove_file(&note), &note);
     let last = w._lock.as_ref().is_some_and(|l| Arc::strong_count(l) == 1);
     let dir = w.copy.parent().map(Path::to_path_buf).filter(|_| last);
     drop(w);
     if let Some(dir) = dir {
-        let _ = std::fs::remove_file(dir.join(LOCK));
-        let _ = std::fs::remove_dir(dir);
+        let lock = dir.join(LOCK);
+        settle(std::fs::remove_file(&lock), &lock);
+        settle(std::fs::remove_dir(&dir), &dir);
     }
 }
 
@@ -310,7 +416,16 @@ fn lock_folder(dir: &Path) -> Result<File, std::fs::TryLockError> {
 /// the copy to compare with what arrives. The session, or `None` when the copy isn't one (or its
 /// file isn't recorded any more, or is open already): then it opens as any other copy.
 fn rejoin_online(file: &Path, s: &mut Session) -> Option<u64> {
-    let note = std::fs::read_to_string(file.with_extension(ONLINE)).ok()?;
+    let note_path = file.with_extension(ONLINE);
+    let note = match std::fs::read_to_string(&note_path) {
+        Ok(note) => note,
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("recovery: can't read {}: {error}", note_path.display());
+            }
+            return None;
+        }
+    };
     let mut lines = note.lines().map(str::trim);
     let (server, id, at) = (lines.next()?, lines.next()?, lines.next()?);
     let mut at = at.split(' ').map(|n| n.parse::<u64>().ok());
@@ -328,7 +443,7 @@ fn write_atomic(path: &Path, doc: &figcraft_engine::doc::Document, versions: &[V
     let Ok(bytes) = figcraft_format::save_bytes_with_history(doc, None, versions, branches) else { return false };
     let tmp = path.with_extension("tmp");
     if write_private(&tmp, &bytes).is_err() {
-        let _ = std::fs::remove_file(&tmp);
+        settle(std::fs::remove_file(&tmp), &tmp);
         return false;
     }
     std::fs::rename(&tmp, path).is_ok()
@@ -357,6 +472,19 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 pub fn recover(root: &Path, s: &mut Session) -> usize {
     recover_all(root, s).copies
+}
+
+/// Test hook: wait, up to a deadline, until no folder under `root` looks held. Another test's
+/// child between its `fork` and its `exec` can hold an ended run's lock for longer than
+/// `LOCK_WAIT` on a loaded machine (#3015).
+#[cfg(test)]
+pub fn wait_for_ended_runs(root: &Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let held =
+        || std::fs::read_dir(root).into_iter().flatten().flatten().any(|e| matches!(lock_folder(&e.path()), Err(std::fs::TryLockError::WouldBlock)));
+    while held() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 /// Open the copies left by runs that ended without closing (folders under `root` whose lock is
@@ -394,7 +522,7 @@ pub fn recover_all(root: &Path, s: &mut Session) -> Recovered {
         match lock_folder(&path) {
             Ok(lock) => free.push((path, lock)),
             Err(std::fs::TryLockError::WouldBlock) => held.push(path),
-            Err(_) => {}
+            Err(error) => log::warn!("recovery: can't lock {}: {error}", path.display()),
         }
     }
     // A child between its `fork` and its `exec` shares the run's open descriptors, and a `flock`
@@ -404,7 +532,14 @@ pub fn recover_all(root: &Path, s: &mut Session) -> Recovered {
     #[cfg(unix)]
     if !held.is_empty() {
         std::thread::sleep(LOCK_WAIT);
-        free.extend(held.into_iter().filter_map(|path| lock_folder(&path).ok().map(|lock| (path, lock))));
+        free.extend(held.into_iter().filter_map(|path| match lock_folder(&path) {
+            Ok(lock) => Some((path, lock)),
+            Err(std::fs::TryLockError::WouldBlock) => None,
+            Err(error) => {
+                log::warn!("recovery: can't lock {}: {error}", path.display());
+                None
+            }
+        }));
     }
     for (path, lock) in free {
         let lock = Arc::new(lock);
@@ -412,20 +547,21 @@ pub fn recover_all(root: &Path, s: &mut Session) -> Recovered {
         for f in &files {
             if f.extension().is_some_and(|e| e == "tmp") {
                 // A copy cut off mid-write; the one before it is still there.
-                let _ = std::fs::remove_file(f);
+                settle(std::fs::remove_file(f), f);
             } else {
                 open(f, Some(&lock), s);
             }
         }
         // The notes go with their copies (one whose copy stays, stays with it).
         for f in files.iter().filter(|f| f.extension().is_some_and(|e| e == ONLINE) && !f.with_extension("figcraft").exists()) {
-            let _ = std::fs::remove_file(f);
+            settle(std::fs::remove_file(f), f);
         }
         // Empty now unless a copy couldn't be read, or is kept (its lock held).
         if Arc::strong_count(&lock) == 1 {
             drop(lock);
-            let _ = std::fs::remove_file(path.join(LOCK));
-            let _ = std::fs::remove_dir(&path);
+            let lock_file = path.join(LOCK);
+            settle(std::fs::remove_file(&lock_file), &lock_file);
+            settle(std::fs::remove_dir(&path), &path);
         }
     }
     out

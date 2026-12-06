@@ -19,22 +19,22 @@ use serde_json::{Value, json};
 
 use crate::live_tests::{Harness, has_text, text_center, texts};
 
-const SERVER: &str = "wss://share.example/";
+pub(crate) const SERVER: &str = "wss://share.example/";
 const OTHER: &str = "ws://127.0.0.1:47900/";
 const OWNER: &str = "OwnerSecretOwnerSecret";
 const EDIT_TOKEN: &str = "EditSecretEditSecret00";
 
 /// What the scripted servers keep and were asked, and the events the link hands out next.
 #[derive(Default)]
-struct Script {
+pub(crate) struct Script {
     hosted: usize,
     joined: Vec<String>,
     /// Hosting requests: the server and what was asked.
-    asked: Vec<(String, Option<Admin>)>,
+    pub(crate) asked: Vec<(String, Option<Admin>)>,
     /// Share requests: (file, owner, revoke, create).
     shares: Vec<(String, String, Vec<String>, bool)>,
     /// Ids of the files on the servers.
-    files: Vec<String>,
+    pub(crate) files: Vec<String>,
     offline: bool,
     answers: Vec<LiveEvent>,
     events: Vec<LiveEvent>,
@@ -44,7 +44,7 @@ struct Script {
     team: Option<(String, Vec<TeamFile>)>,
 }
 
-type Shared = Arc<Mutex<Script>>;
+pub(crate) type Shared = Arc<Mutex<Script>>;
 
 struct Link(Shared);
 
@@ -113,6 +113,20 @@ impl LiveLink for Link {
                 s.files.retain(|f| *f != file);
                 AdminReply::Done
             }
+            Some(Admin::Files) => AdminReply::Files(
+                s.files
+                    .iter()
+                    .map(|id| FileInfo {
+                        id: id.clone(),
+                        name: format!("File {id}"),
+                        created: 1,
+                        updated: 1_791_800_000,
+                        seq: 1,
+                        bytes: 9,
+                        people: 0,
+                    })
+                    .collect(),
+            ),
             Some(Admin::Team) => match s.team.clone() {
                 Some((web, files)) => AdminReply::Team { web, files },
                 None => AdminReply::Failed { reason: "this server keeps no team list".into() },
@@ -168,7 +182,7 @@ fn record(server: &str, file: &str, shared: bool) -> Value {
 
 /// A window on the home screen (Recents), with these records loaded from the preferences and all
 /// of them on their servers.
-fn harness(records: Vec<Value>) -> (Harness, Shared) {
+pub(crate) fn harness(records: Vec<Value>) -> (Harness, Shared) {
     let (mut h, _) = Harness::new();
     let script = Shared::default();
     script.lock().unwrap().files = records.iter().filter_map(|r| r["file"].as_str().map(str::to_string)).collect();
@@ -181,13 +195,13 @@ fn harness(records: Vec<Value>) -> (Harness, Shared) {
 }
 
 /// Open the Online section from the sidebar; what it shows once the servers answered.
-fn open(h: &mut Harness) -> Vec<Shape> {
+pub(crate) fn open(h: &mut Harness) -> Vec<Shape> {
     let shapes = h.frames(1);
     h.click(text_center(&shapes, "Online"));
     h.frames(4)
 }
 
-fn click(h: &mut Harness, shapes: &[Shape], text: &str) -> Vec<Shape> {
+pub(crate) fn click(h: &mut Harness, shapes: &[Shape], text: &str) -> Vec<Shape> {
     h.click(text_center(shapes, text));
     h.frames(4)
 }
@@ -200,7 +214,7 @@ fn menu(h: &mut Harness, name: &str) -> Vec<Shape> {
     h.frames(3)
 }
 
-fn toast(h: &Harness) -> String {
+pub(crate) fn toast(h: &Harness) -> String {
     h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default()
 }
 

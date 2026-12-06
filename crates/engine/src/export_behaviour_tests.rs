@@ -146,7 +146,8 @@ fn export_file_names_take_the_suffix_and_slashes_make_folders() {
 #[test]
 fn export_formats_and_what_each_keeps() {
     let mut s = Session::new();
-    let e = id(&ex(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 40, "height": 40})));
+    let side = 128;
+    let e = id(&ex(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": side, "height": side})));
     set(&mut s, &[e], json!({"fills": ["#FF0000"]}));
     let png = export(&mut s, json!({"ids": [e], "format": "png"}));
     let jpg = export(&mut s, json!({"ids": [e], "format": "jpg"}));
@@ -162,10 +163,17 @@ fn export_formats_and_what_each_keeps() {
     for (bytes, sig, why) in rows {
         assert!(bytes.starts_with(sig), "{why}");
     }
-    assert_eq!(pixels(&png).get_pixel(0, 0)[3], 0, "PNG keeps transparency outside the circle");
-    let corner = *pixels(&jpg).get_pixel(0, 0);
-    assert!(corner[0] > 245 && corner[1] > 245 && corner[2] > 245, "JPG has no transparency: transparent areas are white");
-    let mid = *pixels(&jpg).get_pixel(20, 20);
+    let png = pixels(&png);
+    let jpg = pixels(&jpg);
+    // Keep the corner block clear of the ellipse so JPEG ringing at the edge does not affect the matte check.
+    for y in 0..8 {
+        for x in 0..8 {
+            assert_eq!(png.get_pixel(x, y)[3], 0, "PNG keeps transparency outside the circle at ({x}, {y})");
+            let corner = jpg.get_pixel(x, y);
+            assert!(corner.0[..3].iter().all(|&channel| channel > 245), "JPG composites onto white at ({x}, {y}): {corner:?}");
+        }
+    }
+    let mid = *jpg.get_pixel(side / 2, side / 2);
     assert!(mid[0] > 240 && mid[1] < 16 && mid[2] < 16, "docs silent: JPG quality is fixed and high (flat colours come back within a few levels)");
 }
 
@@ -219,11 +227,12 @@ fn what_an_export_covers() {
         set(&mut s, &[r], json!({"strokes": ["#000000"], "strokeWeight": w, "strokeAlign": align}));
         assert_eq!(size(&mut s, r), want, "{why}");
     }
-    // A shadow extends the export towards its offset: blur 4 reaches 6 (1.5 × blur, docs silent on
-    // the exact reach), moved 10 down, so 6 more on the left and right, 16 more below, none above.
+    // A shadow extends the export towards its offset: blur 4 reaches 4 (its radius, as the
+    // reference tool's exports measure), moved 10 down, so 4 more on the left and right, 14 more
+    // below, none above.
     let r = rect(&mut s, 400.0, 0.0, 100.0, 100.0, "#FF0000", None);
     shadow(&mut s, r, (0.0, 10.0), 4.0, 0.0);
-    assert_eq!(size(&mut s, r), (112, 116), "effects extend the bounds, in the direction the shadow falls");
+    assert_eq!(size(&mut s, r), (108, 114), "effects extend the bounds, in the direction the shadow falls");
     assert_eq!(pixels(&export(&mut s, json!({"ids": [r]}))).get_pixel(6, 0).0, [255, 0, 0, 255], "the layer's top edge is the image's top edge");
     // Include bounding box: the layer's box, whatever it paints outside it.
     let b = export(&mut s, json!({"ids": [r], "includeBoundingBox": true}));
@@ -558,4 +567,22 @@ fn export_rejects_an_invalid_layer_id_instead_of_exporting_the_page() {
         }
     }
     assert!(s.execute("file.export", &json!({"format": "svg"})).is_ok());
+}
+
+#[test]
+fn a_raster_export_past_the_side_limit_names_the_limit_and_the_size() {
+    let mut s = Session::new();
+    let f = frame(&mut s, 0.0, 0.0, 200.0, 16_384.0, false);
+    set(&mut s, &[f], json!({"fills": ["#336699"]}));
+    for format in ["png", "jpg", "webp"] {
+        assert!(s.execute("file.export", &json!({"ids": [f], "format": format})).is_ok(), "{format} at the limit");
+    }
+    set(&mut s, &[f], json!({"height": 16_385.0}));
+    for format in ["png", "jpg", "webp"] {
+        let e = s.execute("file.export", &json!({"ids": [f], "format": format})).unwrap_err().to_string();
+        assert!(e.contains("16384") && e.contains("200 x 16385"), "{format}: {e}");
+    }
+    for format in ["pdf", "svg"] {
+        assert!(s.execute("file.export", &json!({"ids": [f], "format": format})).is_ok(), "{format} has no side limit");
+    }
 }

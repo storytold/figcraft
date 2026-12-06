@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use figcraft_doc::{
     DecorationLength, DecorationStyle, LeadingTrim, LetterSpacing, LineHeight, ListStyle, ParaList, TextAlignH, TextAutoResize, TextCase, TextData,
-    TextDecoration, TextDirection, TextStyle, WrapStyle, color::PaintKind, valid_feature_tag,
+    TextDecoration, TextDirection, TextPosition, TextStyle, WordBreak, WrapStyle, color::PaintKind, valid_feature_tag,
 };
 use figcraft_geom::{Affine, BezPath, Rect};
 use harfrust::{Direction, Feature, ShapeOptions, ShaperInstance, Tag, UnicodeBuffer, Variation};
@@ -221,10 +221,18 @@ fn natural_ratio(face: &Face) -> f64 {
     ((face.ascent + face.descent + face.line_gap.max(0.0)) / face.upem).max(0.5)
 }
 
-/// A line's height: whole pixels (halves round up), whatever unit it was given in. Heights under a
-/// pixel stay as they are, so tiny text keeps its lines apart.
-fn whole_px(line_height: f64) -> f64 {
-    if line_height >= 1.0 { (line_height + 0.5).floor() } else { line_height }
+/// A line's height: one given in pixels as it is (22.5 px lines stay 22.5 apart, as the reference
+/// tool lays them out), one worked out from the font (Auto or a percentage) in whole pixels, halves
+/// rounding up. Heights under a pixel stay as they are, so tiny text keeps its lines apart.
+fn line_px(line_height: LineHeight, size: f64, natural: f64) -> f64 {
+    let h = line_height.resolve(size, natural);
+    if matches!(line_height, LineHeight::Pixels(_)) || h < 1.0 { h } else { (h + 0.5).floor() }
+}
+
+/// A text box's height: the lines' height rounded up to a whole pixel (lines a fraction of a pixel
+/// tall add up to that), as the reference tool sizes it. Under a pixel it stays as it is.
+fn box_px(h: f64) -> f64 {
+    if h >= 1.0 { (h - 1e-6).ceil() } else { h }
 }
 
 /// Advances sit on a grid of this many steps per em, then scale with the font size.
@@ -510,7 +518,7 @@ fn shape_text(text: &TextData) -> ShapedText {
     let mut faces: Vec<Option<Arc<Face>>> = Vec::with_capacity(styles.len());
     let mut style_fallbacks: Vec<Vec<Arc<Face>>> = Vec::with_capacity(styles.len());
     for s in &styles {
-        faces.push(dbw.find(&s.font_family, &s.font_style).or_else(|| dbw.default_face()));
+        faces.push(dbw.find_or_stand_in(&s.font_family, &s.font_style));
         style_fallbacks.push(dbw.fallbacks_for(&s.font_style));
     }
     // Colour emoji are their own, large faces (Apple Color Emoji is ~180 MB): they are read only
@@ -552,11 +560,23 @@ fn shape_text(text: &TextData) -> ShapedText {
         let Some(Some(primary)) = faces.get(st_idx) else { continue };
         let size = sanitize_size(style.font_size);
         let spacing = style.letter_spacing.resolve(size);
-        let span_fallbacks = style_fallbacks.get(st_idx).unwrap_or(&fallbacks);
+        let span_fallbacks = style_fallbacks.get(st_idx).unwrap_or(&fallbacks).as_slice();
+        // Each char's fallback order: a CJK run's ideographs come from one fallback, moved to the
+        // front (#1223). One order per moved fallback, looked up by char, so lookups stay constant.
+        let first_face = ideograph_faces(chars.get(*start..*end).unwrap_or(&[]), primary, span_fallbacks, |f, c| f.has_char(c));
+        let mut orders: HashMap<usize, Vec<Arc<Face>>> = HashMap::new();
+        for &i in first_face.iter().flatten() {
+            orders.entry(i).or_insert_with(|| {
+                let mut order = span_fallbacks.to_vec();
+                order.get_mut(..=i).into_iter().for_each(|s| s.rotate_right(1));
+                order
+            });
+        }
         // The face for the grapheme cluster starting at `i` (clipped to the span).
         let face_at = |i: usize| {
             let to = (i + 1..*end).find(|&j| cluster_start.get(j).copied().unwrap_or(true)).unwrap_or(*end);
-            cluster_face(chars.get(i..to).unwrap_or(&[]), primary, &emoji, span_fallbacks)
+            let order = first_face.get(i - start).copied().flatten().and_then(|k| orders.get(&k)).map_or(span_fallbacks, Vec::as_slice);
+            cluster_face(chars.get(i..to).unwrap_or(&[]), primary, &emoji, order)
         };
         // Segment by face.
         let mut seg_start = *start;
@@ -641,6 +661,54 @@ pub(crate) fn pick_cluster_face<'a, F>(
     fallbacks.iter().find(|f| covers(f)).or_else(own).unwrap_or(primary)
 }
 
+/// For each of `chars`, the fallback its run of CJK text (ideographs, kana, hangul and CJK
+/// punctuation, ended by any other char or after 。, ！ or ？) takes its ideographs from when
+/// that isn't the first ([`ideograph_face`]), else `None`. Each run decides alone, so a Japanese
+/// sentence and a Chinese one in one style each keep their own design.
+pub(crate) fn ideograph_faces<F>(chars: &[char], primary: &F, fallbacks: &[F], has: impl Fn(&F, char) -> bool) -> Vec<Option<usize>> {
+    let mut faces = Vec::with_capacity(chars.len());
+    for run in chars.chunk_by(|&a, &b| is_cjk(a) == is_cjk(b) && !matches!(a, '。' | '！' | '？' | '｡')) {
+        let face = run.first().is_some_and(|&c| is_cjk(c)).then(|| ideograph_face(run, primary, fallbacks, &has)).flatten().filter(|&i| i > 0);
+        faces.extend(std::iter::repeat_n(face, run.len()));
+    }
+    faces
+}
+
+/// Of `fallbacks`, the one to try first for a run of CJK `chars`: the face with the most of the
+/// ideographs its own face lacks, the earliest of those as good (#1223). Tried one by one, the
+/// first fallback with each ideograph mixed fonts within a word: a Japanese face has 灯 and 置
+/// but not the simplified 组 and 设, which then came from a Chinese face of another design.
+/// `None` when the own face has them all, or when the run has kana or hangul: Japanese or Korean
+/// text keeps the fallback order, so one Chinese-only character can't hand the ideographs it
+/// shares with them to a Chinese design.
+pub(crate) fn ideograph_face<F>(chars: &[char], primary: &F, fallbacks: &[F], has: impl Fn(&F, char) -> bool) -> Option<usize> {
+    if chars.iter().any(|&c| is_kana_or_hangul(c)) {
+        return None;
+    }
+    let lacking: Vec<char> = chars.iter().copied().filter(|&c| is_ideograph(c) && !has(primary, c)).collect();
+    if lacking.is_empty() {
+        return None;
+    }
+    let count = |f: &F| lacking.iter().filter(|&&c| has(f, c)).count();
+    let (i, n) = fallbacks.iter().map(count).enumerate().min_by_key(|&(i, n)| (std::cmp::Reverse(n), i))?;
+    (n > 0).then_some(i)
+}
+
+/// A Han ideograph (the CJK Unified Ideographs and compatibility blocks).
+fn is_ideograph(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{3FFFF}')
+}
+
+/// Kana (Japanese) or hangul (Korean): text with them isn't Chinese.
+fn is_kana_or_hangul(c: char) -> bool {
+    matches!(c, '\u{3040}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' | '\u{FF66}'..='\u{FF9F}' | '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{AC00}'..='\u{D7AF}')
+}
+
+/// A char of CJK text: an ideograph, kana, hangul, or CJK or full-width punctuation.
+fn is_cjk(c: char) -> bool {
+    is_ideograph(c) || is_kana_or_hangul(c) || matches!(c, '\u{3000}'..='\u{303F}' | '\u{FF00}'..='\u{FFEF}')
+}
+
 fn line_break_after(items: &[Item], end: usize) -> bool {
     end.checked_sub(1).and_then(|i| items.get(i)).is_some_and(|item| is_line_break(item.ch))
 }
@@ -691,15 +759,38 @@ impl SavedStarts<'_> {
     }
 }
 
+/// Where a line may break beyond [`crate::breaks::break_between`]: at the word starts `words`
+/// marks (Thai, Lao, Khmer and Burmese words, #1219), and `keep_all` holds Korean words whole
+/// (#1233, [`crate::breaks::keep_all_holds`]) — a word wider than the box still breaks.
+#[derive(Clone, Copy)]
+struct BreakPolicy<'a> {
+    words: &'a [bool],
+    held: &'a [bool],
+}
+
+impl BreakPolicy<'_> {
+    /// Whether keep-all holds `b` to the char before it.
+    fn holds(self, b: &Item) -> bool {
+        self.held.get(b.char_start).copied().unwrap_or(false)
+    }
+
+    /// Whether a line may break between `a` and the `b` after it. A word starts at `b` only if
+    /// `b` starts a new cluster (marks are glyphs of their letter's cluster).
+    fn allows(self, a: &Item, b: &Item) -> bool {
+        !self.holds(b)
+            && (crate::breaks::break_between(a.ch, b.ch) || (a.char_end <= b.char_start && self.words.get(b.char_start).copied().unwrap_or(false)))
+    }
+}
+
 /// The lines (item range, paragraph end, paragraph), wrapped to `wrap_of` (the width for each line
 /// of each paragraph; None: no wrapping) or at `saved` line starts;
 /// None when a saved line would overflow its box by more than [`SAVED_LINE_SLACK`]. Lines break
-/// where [`crate::breaks::break_between`] allows, and between the words `word_breaks` marks.
+/// where [`crate::breaks::break_between`] allows, and between the words the policy marks.
 fn break_lines(
     items: &[Item],
     chars: &[char],
     cluster_start: &[bool],
-    word_breaks: &[bool],
+    policy: BreakPolicy,
     wrap_of: &WidthOf<'_>,
     line_indent_of: &impl Fn(usize, bool, usize) -> f64,
     rtl_para_at: &impl Fn(usize) -> bool,
@@ -772,10 +863,7 @@ fn break_lines(
             }
         }
         x += w;
-        // A word starts at the next glyph only if that glyph starts a new cluster (marks are glyphs
-        // of their letter's cluster).
-        let word_start = |next: &Item| it.char_end <= next.char_start && word_breaks.get(next.char_start).copied().unwrap_or(false);
-        if items.get(i + 1).is_some_and(|next| crate::breaks::break_between(it.ch, next.ch) || word_start(next)) {
+        if items.get(i + 1).is_some_and(|next| policy.allows(it, next)) {
             last_break = Some(i);
         }
         i += 1;
@@ -806,19 +894,19 @@ struct ParaWidth {
 
 /// Whether the line's text is one word: no break opportunity between its items, its trailing
 /// spaces and the paragraph's line break aside.
-fn single_word(items: &[Item], word_breaks: &[bool], (start, end, _, _): LineRange) -> bool {
+fn single_word(items: &[Item], policy: BreakPolicy, (start, end, _, _): LineRange) -> bool {
     let Some(last) = (start..end).rev().find(|&k| items.get(k).is_some_and(|it| !it.is_space() && !is_line_break(it.ch))) else {
         return false;
     };
     !(start..last).any(|k| {
         let (Some(a), Some(b)) = (items.get(k), items.get(k + 1)) else { return false };
-        crate::breaks::break_between(a.ch, b.ch) || (a.char_end <= b.char_start && word_breaks.get(b.char_start).copied().unwrap_or(false))
+        policy.allows(a, b)
     })
 }
 
 /// How many of `lines` end inside a word: emergency breaks, made where no word boundary fitted
 /// the width. Balance and Pretty never add one (a word that fits the box stays whole).
-fn emergency_breaks(items: &[Item], word_breaks: &[bool], lines: &[LineRange]) -> usize {
+fn emergency_breaks(items: &[Item], policy: BreakPolicy, lines: &[LineRange]) -> usize {
     lines
         .iter()
         .filter(|&&(_, end, para_end, _)| {
@@ -826,10 +914,7 @@ fn emergency_breaks(items: &[Item], word_breaks: &[bool], lines: &[LineRange]) -
                 return false;
             }
             let (Some(a), Some(b)) = (end.checked_sub(1).and_then(|k| items.get(k)), items.get(end)) else { return false };
-            !(a.is_space()
-                || is_line_break(a.ch)
-                || crate::breaks::break_between(a.ch, b.ch)
-                || (a.char_end <= b.char_start && word_breaks.get(b.char_start).copied().unwrap_or(false)))
+            !(a.is_space() || is_line_break(a.ch) || policy.allows(a, b))
         })
         .count()
 }
@@ -873,7 +958,7 @@ fn restyle_breaks(
     w: f64,
     lines: Vec<LineRange>,
     items: &[Item],
-    word_breaks: &[bool],
+    policy: BreakPolicy,
     line_indent_of: &dyn Fn(usize, bool, usize) -> f64,
     hung_of: &dyn Fn(LineRange) -> f64,
     rebreak: &dyn Fn(&WidthOf<'_>) -> Vec<LineRange>,
@@ -904,7 +989,7 @@ fn restyle_breaks(
             continue;
         }
         // Words wider than the box break where they must; the re-breaking adds no such break.
-        let base = emergency_breaks(items, word_breaks, &para);
+        let base = emergency_breaks(items, policy, &para);
         match style_of(p) {
             WrapStyle::Auto => {}
             WrapStyle::Balance => {
@@ -913,7 +998,7 @@ fn restyle_breaks(
                 while hi - lo > 0.5 {
                     let mid = (lo + hi) / 2.0;
                     let ls = of(&with(&plan, p, ParaWidth { width: mid, line: None }), p);
-                    if ls.len() == n && emergency_breaks(items, word_breaks, &ls) <= base {
+                    if ls.len() == n && emergency_breaks(items, policy, &ls) <= base {
                         hi = mid;
                     } else {
                         lo = mid;
@@ -926,7 +1011,7 @@ fn restyle_breaks(
                 }
             }
             WrapStyle::Pretty => {
-                if !para.last().is_some_and(|l| single_word(items, word_breaks, *l)) {
+                if !para.last().is_some_and(|l| single_word(items, policy, *l)) {
                     continue;
                 }
                 // The line before the last, back to the fourth from the end: narrowed to just under
@@ -945,10 +1030,10 @@ fn restyle_breaks(
                         let pw = ParaWidth { width: w, line: Some((j, narrow + indent)) };
                         let ls = with(&plan, p, pw);
                         let after = of(&ls, p);
-                        if after.len() != n || emergency_breaks(items, word_breaks, &after) > base {
+                        if after.len() != n || emergency_breaks(items, policy, &after) > base {
                             break;
                         }
-                        if !after.last().is_some_and(|l| single_word(items, word_breaks, *l)) {
+                        if !after.last().is_some_and(|l| single_word(items, policy, *l)) {
                             current = ls;
                             if let Some(slot) = plan.get_mut(p) {
                                 *slot = pw;
@@ -980,7 +1065,7 @@ fn wrapped_lines(
     text: &TextData,
     wrap: Option<f64>,
     items: &[Item],
-    word_breaks: &[bool],
+    policy: BreakPolicy,
     line_indent_of: &dyn Fn(usize, bool, usize) -> f64,
     hung_of: &dyn Fn(LineRange) -> f64,
     breaks: &Breaker<'_>,
@@ -993,7 +1078,7 @@ fn wrapped_lines(
     // Balance and Pretty re-break the paragraphs at narrower widths (never saved breaks).
     match wrap {
         Some(w) if !followed && (0..text.paragraph_count()).any(|p| text.para_wrap_style(p) != WrapStyle::Auto) => {
-            restyle_breaks(&|p| text.para_wrap_style(p), w, lines, items, word_breaks, line_indent_of, hung_of, &|wrap_of| {
+            restyle_breaks(&|p| text.para_wrap_style(p), w, lines, items, policy, line_indent_of, hung_of, &|wrap_of| {
                 breaks(wrap_of, None).unwrap_or_default()
             })
         }
@@ -1048,7 +1133,8 @@ fn truncate_layout(out: &mut TextLayout, finish: &LayoutFinish<'_>) {
             let gend = out.lines.last().map(|l| l.glyph_end).unwrap_or(0);
             out.glyphs.truncate(gend);
             out.truncated = true;
-            out.height = out.lines.last().map_or(0.0, bottom);
+            // Rounded up as the self-sizing box is (cap-height trimmed text ends at its baseline).
+            out.height = out.lines.last().map_or(0.0, |l| if trim { l.baseline } else { box_px(l.top + l.height) });
         }
     }
     if out.truncated {
@@ -1105,7 +1191,7 @@ fn finish_layout(out: &mut TextLayout, finish: LayoutFinish<'_>) {
             g.y -= shift;
         }
     }
-    let bottom = |l: &Line| if trim { l.baseline } else { l.top + l.height };
+    let bottom = |l: &Line| if trim { l.baseline } else { box_px(l.top + l.height) };
     out.height = out.lines.last().map_or(flow_height, bottom).max(0.0);
 
     truncate_layout(out, &finish);
@@ -1250,11 +1336,13 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
         TextAutoResize::WidthAndHeight => None,
         _ => box_width.filter(|w| w.is_finite() && *w > 0.0),
     };
+    let held = if text.word_break == WordBreak::KeepAll { crate::breaks::keep_all_holds(&chars) } else { Vec::new() };
+    let policy = BreakPolicy { words: &word_breaks, held: &held };
     let breaks = breaker(|wrap_of, saved| {
-        break_lines(&items, &chars, &cluster_start, &word_breaks, wrap_of, &line_indent_of, &rtl_para_at, hang_start, hang_end, saved)
+        break_lines(&items, &chars, &cluster_start, policy, wrap_of, &line_indent_of, &rtl_para_at, hang_start, hang_end, saved)
     });
     let hung_of = |l: LineRange| hung_width(&items, l, hang_start, hang_end, &rtl_para_at);
-    let lines = wrapped_lines(text, wrap, &items, &word_breaks, &line_indent_of, &hung_of, &breaks);
+    let lines = wrapped_lines(text, wrap, &items, policy, &line_indent_of, &hung_of, &breaks);
     // Line metrics and positions.
     let default_style = styles.first().cloned().unwrap_or_default();
     let default_face = faces.first().cloned().flatten();
@@ -1270,9 +1358,9 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
         match faces.get(st_idx).and_then(Option::as_ref).or(default_face.as_ref()) {
             Some(f) => {
                 let k = size / f.upem;
-                [f.ascent * k, f.descent * k, whole_px(st.line_height.resolve(size, natural_ratio(f))), f.cap_height * k]
+                [f.ascent * k, f.descent * k, line_px(st.line_height, size, natural_ratio(f)), f.cap_height * k]
             }
-            None => [size * 0.8, size * 0.2, whole_px(st.line_height.resolve(size, 1.2)), size * 0.7],
+            None => [size * 0.8, size * 0.2, line_px(st.line_height, size, 1.2), size * 0.7],
         }
     };
     let mut first_cap = 0.0;
@@ -1331,6 +1419,7 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
                             next.char_start > it.char_start
                                 && cluster_start.get(next.char_start).copied().unwrap_or(true)
                                 && crate::breaks::justify_between(it.ch, next.ch)
+                                && !policy.holds(next)
                         }))
             })
         };
@@ -1708,6 +1797,16 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
     }
     let small_at = |src: usize| src.checked_sub(start).and_then(|i| small.get(i)).copied().unwrap_or(false);
     let mut feats: Vec<Feature> = features.to_vec();
+    // These chars' own position wins over the layer's `sups` / `subs` (#2338).
+    let run_script = match style.position {
+        TextPosition::None => None,
+        TextPosition::Superscript => Some(b"sups"),
+        TextPosition::Subscript => Some(b"subs"),
+    };
+    if let Some(tag) = run_script {
+        feats.retain(|f| f.tag != Tag::new(b"sups") && f.tag != Tag::new(b"subs"));
+        feats.push(Feature::new(Tag::new(tag), 1, ..));
+    }
     if native_smcp {
         feats.push(Feature::new(Tag::new(b"smcp"), 1, ..));
     }

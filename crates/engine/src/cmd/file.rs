@@ -14,7 +14,9 @@ use super::{CommandSpec, ok};
 use crate::params::{bool_of, boolean, get, id, num, num_or, req_index, req_string, string, targets};
 use crate::{DocState, EngineError, Result, Session, bad, spec};
 
+mod app_layout;
 mod export;
+mod export_html;
 mod import_ids;
 mod load;
 mod open;
@@ -26,23 +28,27 @@ pub(crate) use export::FORBIDDEN_FILE_NAME_CHARS;
 use export::add_member;
 pub(super) use export::export_setting;
 pub use export::{
-    ExportJob, backdrop_layers, copy_png, drawn_layers, export_area, export_bytes, export_bytes_with, export_jobs, export_scale, exportable_layers,
-    fig_bytes, frames_pdf, jobs_for, penpot_bytes, safe_file_name,
+    ExportJob, backdrop_layers, copy_png, drawn_layers, export_area, export_bytes, export_bytes_with, export_ids, export_jobs, export_scale,
+    exportable_layers, fig_bytes, frames_pdf, jobs_for, penpot_bytes, safe_file_name,
 };
 use export::{export, export_frames_pdf, export_layers, pdf_bytes};
+use export_html::export_prototype_html;
 use load::font_report;
 pub use load::{MAX_DOCUMENT_FILE, load, load_bytes, load_path};
 #[cfg(test)]
-pub(crate) use load::{installed_family, sketch_line};
-pub(crate) use load::{load_fig, read_capped, recovered, recovered_from, variables_param, write};
+pub(crate) use load::{installed_family, load_fig, sketch_line};
+pub(crate) use load::{load_fig_pasted, read_capped, recovered, recovered_from, variables_param, write};
 pub use open::MAX_RECENT;
+pub use open::RefreshFailure;
 #[cfg(test)]
 use open::append_pages;
 pub(crate) use open::open;
-use open::{import, open_recent, revert};
+use open::{import, open_recent, refresh, revert};
 pub(crate) use save::save_ends_preview;
+#[cfg(not(target_arch = "wasm32"))]
+pub use save::{CompletedNativeSave, PreparedNativeSave};
 pub use save::{FileSnapshot, file_bytes, file_bytes_at, thumbnail};
-use save::{color_profile, mark_saved, save, save_as};
+use save::{cancel_saves, color_profile, mark_saved, save, save_as};
 pub use version::MAX_AUTOSAVES;
 pub(crate) use version::{add_version, keep_in_history, read_version, unique_id};
 use version::{autosave, restore_version, save_version, version_index, version_json, version_list};
@@ -65,6 +71,7 @@ fn new_file(s: &mut Session, p: &Value, kind: FileKind) -> Result<Value> {
     Ok(json!({"index": s.active, "kind": kind.id()}))
 }
 
+/// File commands shared by the UI, CLI and automation, including conflict-safe saves and refresh.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         spec!("file.new", "New design file", "{name?}", false, |s, p| new_file(s, p, FileKind::Design)),
@@ -78,14 +85,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.open",
             "Open",
-            "{path | data (base64) + name (tells the format; opens as a new unsaved document), variables? (REST: the local variables JSON as an object, JSON text or a path; default `<name>.variables.json` or `variables.json` next to the file), reload? (a file already open: read it again into its tab, which must have no unsaved changes)} (.figcraft, .json: FigCraft or REST API file JSON, .fig (best effort), .penpot, .sketch (Sketch 48 or newer, best effort), .svg, .png, .jpg …); REST, .fig, .penpot and .sketch imports return `warnings`; a file opened anew returns `summary` {name, pages, layers, images} (one that was already open returns its `index`, with `stale: true` when the file changed on disk since the tab read or saved it, or `reloaded: true` after `reload`)",
+            "{path | data (base64) + name (tells the format; opens as a new unsaved document), variables? (REST: the local variables JSON as an object, JSON text or a path; default `<name>.variables.json` or `variables.json` next to the file), higherFigLimits? (.fig: allow more memory for this open), reload? (a file already open: read it again into its tab, which must have no unsaved changes)} (.figcraft, .json: FigCraft or REST API file JSON, .fig (best effort), .penpot, .sketch (Sketch 48 or newer, best effort), .xd (Adobe XD, best effort), .svg, .png, .jpg …); REST, .fig, .penpot, .sketch and .xd imports return `warnings`; a file opened anew returns `summary` {name, pages, layers, images} (one that was already open returns its `index`, with `stale: true` when the file changed on disk since the tab read or saved it, or `reloaded: true` after `reload`)",
             false,
             open
         ),
         spec!(
             "file.openRecent",
             "Open recent",
-            "{path? | index? (into the list), clear? (forget them all), remove? (a path: forget that one)}  opens a recent file; a file that no longer exists is dropped from the list. Returns the list, newest first: {files: [{path, name, exists}]} (opening returns what `file.open` does)",
+            "{path? | index? (into the list), higherFigLimits? (.fig: allow more memory for this open), clear? (forget them all), remove? (a path: forget that one)}  opens a recent file; a file that no longer exists is dropped from the list. Returns the list, newest first: {files: [{path, name, exists}]} (opening returns what `file.open` does)",
             false,
             open_recent
         ),
@@ -127,7 +134,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.exportLayers",
             "Export layers",
-            "{ids? (default the selection, else every layer on the page with export settings), assets? (true: the Inspect tab's assets in and under them instead: layers with export settings, icons as SVG, images as PNG), dir? (folder to write into; else each file comes back as base64 `data`), zip? (no dir: the files come back together as one base64 zip `data` instead), bleed? (PDF: points, or with a unit: \"3mm\", \"0.125in\", \"9pt\"), cropMarks?, bleedMarks?, cmyk? (PDF print options): for every PDF instead of each setting's own, vdCompat? (bestEffort|exact|ignore: for every XML instead of each setting's own), colorProfile? (sameAsFile|srgb|displayP3: for every PNG, JPG and WebP instead of each setting's own)}  every layer once per export setting, named `<layer><suffix>.<format>` (\"@2x\" when a scaled export has no suffix; repeats get \" 2\"; slashes in a layer name make folders). Returns {files: [{name, id, bytes, path | data, warnings (XML only)}], skipped (layers without settings), data? (zip)}",
+            "{ids? (default the selection, else every layer on the page with export settings), assets? (true: the Inspect tab's assets in and under them instead: layers with export settings, icons as SVG, images as PNG), dir? (folder to write into; else each file comes back as base64 `data`), zip? (no dir: the files come back together as one base64 zip `data` instead), bleed? (PDF: points, or with a unit: \"3mm\", \"0.125in\", \"9pt\"), cropMarks?, bleedMarks?, cmyk? (PDF print options): for every PDF instead of each setting's own, vdCompat? (bestEffort|exact|ignore: for every XML instead of each setting's own), colorProfile? (sameAsFile|srgb|displayP3: for every PNG, JPG and WebP instead of each setting's own), layout? (flat (default): each layer's own export settings | flutter: PNGs at 1x, 2x and 3x as `name.png`, `2.0x/name.png`, `3.0x/name.png` | ios: an image set per layer, `name.imageset/` with `name.png`, `name@2x.png`, `name@3x.png` and its `Contents.json` | android: `drawable-mdpi|hdpi|xhdpi|xxhdpi|xxxhdpi/name.png` at 1x, 1.5x, 2x, 3x and 4x; names in lower snake case starting with a letter, repeats get `_2`; settings not needed, not with `assets`)}  every layer once per export setting, named `<layer><suffix>.<format>` (\"@2x\" when a scaled export has no suffix; repeats get \" 2\"; slashes in a layer name make folders). Returns {files: [{name, id, bytes, path | data, warnings (XML only)}], skipped (layers without settings), data? (zip)}",
             false,
             export_layers
         ),
@@ -152,9 +159,16 @@ pub fn specs() -> Vec<CommandSpec> {
             export_frames_pdf
         ),
         spec!(
+            "file.exportPrototypeHtml",
+            "Export prototype as HTML",
+            "{path?, page? (page id, default the current page)}  one self-contained HTML file that plays the page's prototype in any browser, offline: every visible top-level frame as an image (starting at the first flow, else the first frame), click interactions that navigate, go back or open a web link as links; returns {frames, warnings (what was left out: other triggers, overlays, scrolling, variables, transitions)} and base64 `data` without a path",
+            false,
+            export_prototype_html
+        ),
+        spec!(
             "file.import",
             "Import",
-            "{path | data (base64) + name, x?, y?, center? (SVG: centre it on x, y), variables? (REST: the local variables JSON as an object, JSON text or a path)}  SVG becomes an editable frame (shapes, text, gradients, masks, effects; with `warnings` for what it left out), images become image layers, .figcraft, .penpot, REST API file JSON, .fig and .sketch pages are appended with their variables and flows (REST, .fig, .penpot and .sketch: with `warnings`; those return `summary` {name, pages, layers, images} of the file read)",
+            "{path | data (base64) + name, higherFigLimits? (.fig: allow more memory for this import), x?, y?, center? (SVG: centre it on x, y), variables? (REST: the local variables JSON as an object, JSON text or a path)}  SVG becomes an editable frame (shapes, text, gradients, masks, effects; with `warnings` for what it left out), images become image layers, .figcraft, .penpot, REST API file JSON, .fig, .sketch and .xd pages are appended with their variables and flows (REST, .fig, .penpot, .sketch and .xd: with `warnings`; those return `summary` {name, pages, layers, images} of the file read)",
             true,
             import
         ),
@@ -166,6 +180,13 @@ pub fn specs() -> Vec<CommandSpec> {
             super::create::place_image
         ),
         spec!("file.close", "Close tab", "{index?, force? (discard unsaved changes)}", false, close),
+        spec!(
+            "file.refresh",
+            "Refresh saved files",
+            "{automatic? (false: retry immediately; true: failed replacements wait 30 seconds)}  reload externally changed native files with no local edits, previews, branch tabs or live session; keeps tab identity and view; returns {refreshed: [document uid], errors: [message]}",
+            false,
+            refresh
+        ),
         spec!("file.moveTab", "Move tab", "{from, to} (indices among open documents)", false, |s, p| {
             let from = req_index("file.moveTab", p, "from")?;
             let to = req_index("file.moveTab", p, "to")?;
@@ -412,8 +433,18 @@ pub fn export_file(doc: &Document, ids: &[NodeId], setting: &ExportSetting, scal
             // Layers exported on their own still read the page beneath them for a background blur
             // or glass (#2213); a "contents only" off export already draws the whole page.
             let page = if setting.contents_only { backdrop_layers(doc, ids) } else { Vec::new() };
-            let mut pix = figcraft_render::render_area_over(doc, &drawn, &page, area, scale)
-                .ok_or_else(|| EngineError::Other("render failed (empty or too large)".into()))?;
+            let mut pix = figcraft_render::render_area_over(doc, &drawn, &page, area, scale).ok_or_else(|| {
+                let (w, h) = figcraft_render::area_pixels(area, scale);
+                let max = figcraft_render::MAX_AREA_SIDE;
+                EngineError::Other(if w > f64::from(max) || h > f64::from(max) {
+                    format!(
+                        "{} export is limited to {max} px per side; this one is {w} x {h} px. Use a smaller scale, or export as PDF or SVG",
+                        setting.format.label()
+                    )
+                } else {
+                    "render failed".into()
+                })
+            })?;
             // The render is in the document's profile; the setting's profile converts the pixels
             // (out-of-gamut colors clip) and tags the file.
             let profile = setting.color_profile.resolve(doc.color_profile);
@@ -461,7 +492,9 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Disabled("file.close".into(), "the document has unsaved changes (pass force: true to discard)".into()));
     }
     let uid = ds.uid;
+    cancel_saves(s, uid);
     let active_uid = s.docs.get(s.active).map(|d| d.uid);
+    s.remember_view(i);
     s.remove_tabs(|d| d.uid == uid);
     // Removing a tab before the active one shifts its index; keep the same document selected.
     s.active = active_uid.and_then(|a| s.docs.iter().position(|d| d.uid == a)).unwrap_or(i.min(s.docs.len().saturating_sub(1)));
@@ -484,6 +517,9 @@ fn cycle_doc(s: &mut Session, dir: i64) -> Result<Value> {
 
 #[cfg(test)]
 mod rest_import_tests;
+
+#[cfg(test)]
+mod background_save_tests;
 
 #[cfg(test)]
 mod staging_write_tests;

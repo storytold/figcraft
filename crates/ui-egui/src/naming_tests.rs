@@ -55,7 +55,7 @@ fn command_labels_and_parameter_docs_read_developer_mode() {
 fn the_catalogs_name_developer_mode() {
     let mut bad = Vec::new();
     for lang in LANGS {
-        for (key, text) in lang.ui {
+        for (key, text) in lang.ui() {
             if retired(key) {
                 bad.push(format!("{}: key {key:?}", lang.code));
             }
@@ -63,12 +63,12 @@ fn the_catalogs_name_developer_mode() {
                 bad.push(format!("{}: {key:?} = {value:?}", lang.code));
             }
         }
-        for (id, text) in lang.commands {
+        for (id, text) in lang.commands() {
             for value in entry_texts(text).into_iter().filter(|value| retired(value)) {
                 bad.push(format!("{}: {id} = {value:?}", lang.code));
             }
         }
-        for (id, text) in lang.menu {
+        for (id, text) in lang.menu() {
             for value in entry_texts(text).into_iter().filter(|value| retired(value)) {
                 bad.push(format!("{}: {id} = {value:?}", lang.code));
             }
@@ -85,7 +85,7 @@ fn the_inspect_tab_and_its_refusal_read_developer_mode() {
     assert!(!retired(board), "{board:?}");
     assert_eq!(crate::i18n::LANGS.first().map(|l| l.code), Some("en"), "English is baked in first");
     assert!(
-        LANGS.first().is_some_and(|l| l.ui.iter().any(|(k, _)| *k == "Developer Mode only inspects: switch to Design (Shift+D) to edit")),
+        LANGS.first().is_some_and(|l| l.ui().iter().any(|(k, _)| *k == "Developer Mode only inspects: switch to Design (Shift+D) to edit")),
         "the refusal toast is in the catalog"
     );
 }

@@ -1,13 +1,9 @@
 use super::{Arc, BTreeSet, Document, Node, NodeId, board, cmd, components, measure, style_vars};
 
-/// Nodes whose `Arc` differs from `before` (new or edited).
+/// Nodes added or modified since `before`, using `Document::changed_ids` so shared B-tree
+/// subtrees are skipped in O(changed) instead of scanning every node in the document.
 pub fn changed_nodes(doc: &Document, before: &Document) -> Vec<NodeId> {
-    doc.ids()
-        .filter(|id| match (doc.node_arc(*id), before.node_arc(*id)) {
-            (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
-            _ => true,
-        })
-        .collect()
+    doc.changed_ids(before, usize::MAX).unwrap_or_default().into_iter().filter(|id| doc.contains(*id)).collect()
 }
 
 #[cfg(test)]
@@ -58,7 +54,7 @@ pub fn normalize(doc: &mut Document, before: &Document) {
     if doc.styles != before.styles {
         let changed_styles: Vec<String> = doc.styles.iter().filter(|s| !before.styles.contains(s)).map(|s| s.id.clone()).collect();
         for sid in changed_styles {
-            cmd::styles::propagate_style(doc, &sid);
+            cmd::styles::propagate_style(doc, &sid, before.style(&sid));
         }
     }
     touched.extend(doc.take_dirty());
@@ -83,10 +79,12 @@ pub fn normalize(doc: &mut Document, before: &Document) {
             && ((w - n.width).abs() > 1e-6 || (h - n.height).abs() > 1e-6)
         {
             let dw = w - n.width;
-            let anchor_right = keeps_right_edge(doc, before, n);
+            let left_share = share_of_growth_to_the_left(doc, before, n);
             figcraft_layout::set_size(doc, id, w, h);
-            if anchor_right && let Some(n) = doc.node_mut(id) {
-                n.transform *= figcraft_geom::kurbo::Affine::translate((-dw, 0.0));
+            if left_share > 0.0
+                && let Some(n) = doc.node_mut(id)
+            {
+                n.transform *= figcraft_geom::kurbo::Affine::translate((-dw * left_share, 0.0));
             }
         }
     }
@@ -164,8 +162,9 @@ pub fn normalize(doc: &mut Document, before: &Document) {
         }
     }
     touched.extend(doc.take_dirty());
-    // 4b. Mind maps re-flow from their first nodes; then board connectors follow the layers they
-    // join and their labels sit at their middles.
+    // 4b. Table cells are as tall as their rows. Mind maps re-flow from their first nodes; then
+    // board connectors follow the layers they join and their labels sit at their middles.
+    crate::board_table::settle_cells(doc, &touched, &m);
     board::settle_mind_maps(doc, before, &touched);
     touched.extend(doc.take_dirty());
     board::settle_routes(doc, before, &touched);
@@ -218,13 +217,23 @@ pub(crate) fn only_moved_layers(doc: &mut Document, before: &Document, touched: 
     out
 }
 
-/// Whether auto-width text `n` keeps its right edge when its width changes: it was already
-/// right-aligned auto-width text before the edit and no auto layout flow places it.
-fn keeps_right_edge(doc: &Document, before: &Document, n: &Node) -> bool {
+/// How much of a width change auto-width text `n` takes on its left: all of it when right
+/// aligned (it keeps its right edge), half when centred (it keeps its middle), none otherwise.
+/// Only when it had the same alignment as auto-width text before the edit and no auto layout
+/// flow places it.
+fn share_of_growth_to_the_left(doc: &Document, before: &Document, n: &Node) -> f64 {
     use figcraft_doc::{TextAlignH, TextAutoResize};
-    let right_auto = |n: &Node| n.kind.text().is_some_and(|t| t.align_h == TextAlignH::Right && t.auto_resize == TextAutoResize::WidthAndHeight);
+    let auto_width_align = |n: &Node| n.kind.text().filter(|t| t.auto_resize == TextAutoResize::WidthAndHeight).map(|t| t.align_h);
     let in_flow = !n.child_layout.absolute && n.parent.and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some() && p.kind.is_frame_like());
-    right_auto(n) && before.node(n.id).is_some_and(right_auto) && !in_flow
+    let align = auto_width_align(n);
+    if in_flow || align != before.node(n.id).and_then(auto_width_align) {
+        return 0.0;
+    }
+    match align {
+        Some(TextAlignH::Right) => 1.0,
+        Some(TextAlignH::Center) => 0.5,
+        _ => 0.0,
+    }
 }
 
 /// Whether layer `id` changed (since `before`) in a way that can move or resize layers in an auto
@@ -255,14 +264,13 @@ fn reshaped(a: &Node, b: &Node) -> bool {
         || a.kind != b.kind
 }
 
-/// The layers whose variable bindings an edit may have changed: every bound layer when a variable
-/// changed, else the touched layers and everything below those that moved, are new, chose
+/// The layers whose variable bindings an edit may have changed: every bound layer when a
+/// collection changed; the layers bound to a variable that may read differently (themselves or
+/// through a style); and the touched layers and everything below those that moved, are new, chose
 /// another variable mode or became an instance of another main (modes are inherited, an
 /// instance's from its main too), and the instances of a main that chose another mode.
-fn binding_scope(doc: &Document, before: &Document, touched: &BTreeSet<NodeId>) -> Option<BTreeSet<NodeId>> {
-    if doc.variables != before.variables {
-        return None;
-    }
+pub(crate) fn binding_scope(doc: &Document, before: &Document, touched: &BTreeSet<NodeId>) -> Option<BTreeSet<NodeId>> {
+    let revalued = if doc.variables == before.variables { BTreeSet::new() } else { revalued_variables(&doc.variables, &before.variables)? };
     let main = |n: &Node| match n.kind {
         figcraft_doc::NodeKind::Instance { component, .. } => Some(component),
         _ => None,
@@ -286,7 +294,64 @@ fn binding_scope(doc: &Document, before: &Document, touched: &BTreeSet<NodeId>) 
             }
         }
     }
+    // Only these, not every bound layer: a colour picker dragged on a variable edits it each
+    // frame, and a large file's bound layers took seconds (#3027).
+    if !revalued.is_empty() {
+        let styles: BTreeSet<&str> = doc.styles.iter().filter(|s| s.bound.values().any(|v| revalued.contains(v))).map(|s| s.id.as_str()).collect();
+        // A layer in scope applies all its bindings: a bound size resizes it, and the layers inside
+        // it by their constraints, whose own bindings then resolve again.
+        const SIZES: &[&str] = &["width", "height", "w", "h", "minWidth", "maxWidth", "minHeight", "maxHeight"];
+        let mut resized = BTreeSet::new();
+        for n in doc.nodes() {
+            if !n.bound.values().any(|v| revalued.contains(v)) && !style_vars::uses_any(n, &styles) {
+                continue;
+            }
+            out.insert(n.id);
+            if n.bound.keys().any(|f| SIZES.contains(&f.as_str())) {
+                resized.insert(n.id);
+            }
+        }
+        // Each subtree once: one inside another resized layer is already in it.
+        let inside = |id: NodeId| {
+            std::iter::successors(doc.node(id).and_then(|n| n.parent), |p| doc.node(*p).and_then(|n| n.parent))
+                .take(10_000)
+                .any(|a| resized.contains(&a))
+        };
+        for &id in resized.iter().filter(|i| !inside(**i)) {
+            out.extend(doc.subtree(id).into_iter().filter(|i| doc.node(*i).is_some_and(|n| !n.bound.is_empty())));
+        }
+    }
     Some(out)
+}
+
+/// The variables that may read differently in `now` than in `was`: those added, removed or
+/// changed, and those aliasing, calculating from or extending them. None when a collection
+/// changed: its modes decide every value read from it.
+pub(crate) fn revalued_variables(now: &figcraft_doc::Variables, was: &figcraft_doc::Variables) -> Option<BTreeSet<String>> {
+    if now.collections != was.collections {
+        return None;
+    }
+    // The first of equal ids, as `get_by_id` finds it.
+    fn index(vars: &figcraft_doc::Variables) -> std::collections::HashMap<&str, &figcraft_doc::Variable> {
+        let mut by_id = std::collections::HashMap::new();
+        for v in &vars.variables {
+            by_id.entry(v.id.as_str()).or_insert(v);
+        }
+        by_id
+    }
+    let (by_now, by_was) = (index(now), index(was));
+    let mut out: BTreeSet<String> = by_now.iter().filter(|(id, v)| by_was.get(*id) != Some(*v)).map(|(id, _)| id.to_string()).collect();
+    out.extend(by_was.keys().filter(|id| !by_now.contains_key(*id)).map(|id| id.to_string()));
+    loop {
+        let reads = |v: &figcraft_doc::Variable| {
+            v.extends.as_ref().is_some_and(|e| out.contains(e)) || v.values.values().any(|x| x.references().into_iter().any(|r| out.contains(r)))
+        };
+        let more: Vec<String> = now.variables.iter().filter(|v| !out.contains(&v.id) && reads(v)).map(|v| v.id.clone()).collect();
+        if more.is_empty() {
+            return Some(out);
+        }
+        out.extend(more);
+    }
 }
 
 /// Flag the frames and sections marked ready for dev (before this edit) that contain a layer whose

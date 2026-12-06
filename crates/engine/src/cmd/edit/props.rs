@@ -128,7 +128,7 @@ pub(super) fn set(s: &mut Session, p: &Value) -> Result<Value> {
             .collect(),
         None => Vec::new(),
     };
-    let mut warnings = font_style_warnings(&s.ds()?.doc, &ids, &props);
+    let mut warnings = font_warnings(&s.ds()?.doc, &ids, &props);
     // Type-specific keys go to the layers that take them and are skipped, with a warning, on the
     // others: auto layout keys to frame-like layers, `path` to vectors. With none among the targets
     // that take them, the first refuses them (`props::layout_mut`, `props::apply`).
@@ -163,7 +163,7 @@ pub(super) fn set(s: &mut Session, p: &Value) -> Result<Value> {
             names.join(", ")
         ));
     }
-    let mut hugging = crate::cmd::props::hugging_parents(&s.ds()?.doc, &ids, &props);
+    let hugging = crate::cmd::props::hugging_parents(&s.ds()?.doc, &ids, &props);
     let filling = crate::cmd::props::filling_children(&s.ds()?.doc, &ids, &props);
     let targets = ids.clone();
     let doc = s.doc_mut()?;
@@ -194,12 +194,53 @@ pub(super) fn set(s: &mut Session, p: &Value) -> Result<Value> {
         for f in &targets {
             figcraft_layout::coherent_sizing(doc, *f);
         }
-        hugging.extend(filling);
     }
-    if let Some(notice) = crate::cmd::props::fixed_notice(&s.ds()?.doc, &hugging) {
+    // The canvas shows the notice; a script reads the same side effects in `warnings` (#2178).
+    let doc = &s.ds()?.doc;
+    let parents = crate::cmd::props::turned_fixed(doc, &hugging);
+    let children = crate::cmd::props::turned_fixed(doc, &filling);
+    for ((n, horizontal), (was, why)) in parents
+        .iter()
+        .map(|f| (f, ("Hug", "a layer in it now fills it")))
+        .chain(children.iter().map(|f| (f, ("Fill", "the frame it is in now hugs it"))))
+    {
+        let key = if *horizontal { "sizingH" } else { "sizingV" };
+        warnings.push(format!("{} “{}” ({}): `{key}` {was} → Fixed, because {why}", n.id, n.name, n.kind.type_name()));
+    }
+    warnings.extend(clipped_variants(doc, &targets));
+    let notice = crate::cmd::props::fixed_notice(&[parents, children].concat());
+    if let Some(notice) = notice {
         s.message = Some(notice);
     }
     if warnings.is_empty() { ok() } else { Ok(json!({"ok": true, "warnings": warnings})) }
+}
+
+/// Variants among `ids` that reach past their component set while it clips them and has no auto
+/// layout to grow with them: the set keeps its size, as it does on the canvas, so the cut-off part
+/// is hidden (#2182).
+fn clipped_variants(doc: &figcraft_doc::Document, ids: &[NodeId]) -> Vec<String> {
+    ids.iter()
+        .filter_map(|i| {
+            let n = doc.node(*i)?;
+            let set = doc.node(n.parent?).filter(|p| matches!(p.kind, NodeKind::ComponentSet { .. }) && p.clip && p.layout.is_none())?;
+            // The variant's box in the set's space, as `fit_set` measures it.
+            let b = figcraft_geom::transform_rect_bbox(n.transform, n.local_rect());
+            let outside = b.x0 < -0.01 || b.y0 < -0.01 || b.x1 > set.width + 0.01 || b.y1 > set.height + 0.01;
+            outside.then(|| {
+                format!(
+                    "{} “{}” reaches past its component set {} “{}”, which clips it: the part outside is hidden (`layout.add` on the set makes it grow with its variants)",
+                    n.id, n.name, set.id, set.name
+                )
+            })
+        })
+        .collect()
+}
+
+/// A `fontFamily` that isn't installed draws in a fallback font: say so, and where to get it
+/// ([`crate::fonts::missing_warning`]). Then the `fontStyle` warnings.
+pub(crate) fn font_warnings(doc: &figcraft_doc::Document, ids: &[NodeId], props: &serde_json::Map<String, Value>) -> Vec<String> {
+    let missing = props.get("fontFamily").and_then(Value::as_str).and_then(crate::fonts::missing_warning);
+    missing.into_iter().chain(font_style_warnings(doc, ids, props)).collect()
 }
 
 /// A `fontStyle` draws in the family's face nearest to it, as a text layer resolves it. When that
@@ -268,12 +309,13 @@ pub(super) fn stroke_brush(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
-pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
-    let ids = req_targets("node.reparent", s, p)?;
-    let parent = req_id("node.reparent", p, "parent")?;
-    let index = opt_index("node.reparent", p, "index")?;
+pub(super) fn reparent(s: &mut Session, p: &Value, cmd: &str, keep_order: bool) -> Result<Value> {
+    let ids = req_targets(cmd, s, p)?;
+    let parent = req_id(cmd, p, "parent")?;
+    let index = opt_index(cmd, p, "index")?;
     let doc = s.doc_mut()?;
-    let ids = z_sorted(doc, &roots(doc, &ids));
+    let roots = roots(doc, &ids);
+    let ids = if keep_order { roots } else { z_sorted(doc, &roots) };
     // `index` is where the first moved layer ends up among the parent's children (bottom first),
     // counted after the move, the way `node.reorder` counts it. The layers land together, keeping
     // their order, under the sibling that stays put and ends up just after them (none: on top).
@@ -354,6 +396,8 @@ pub(super) fn paint_list(s: &mut Session, p: &Value, fills: bool, add: bool) -> 
     let cmd = if fills { "fill" } else { "stroke" };
     let ids = req_targets(cmd, s, p)?;
     let index = if add || get(p, "index").is_none() { None } else { Some(req_index(cmd, p, "index")?) };
+    // `replace`: the new paint takes the place of every paint (a mixed selection's + in the panel).
+    let replace = add && boolean(p, "replace").unwrap_or(false);
     if let Some((id, regions)) = fill_regions(s, cmd, p, &ids)?.filter(|_| fills) {
         let paint = match get(p, "paint").or_else(|| get(p, "color")) {
             Some(v) => Some(paint_of(v).ok_or_else(|| bad(cmd, "invalid paint"))?),
@@ -361,6 +405,9 @@ pub(super) fn paint_list(s: &mut Session, p: &Value, fills: bool, add: bool) -> 
         };
         edit_region_fills(s.doc_mut()?, id, &regions, |list| {
             if add {
+                if replace {
+                    list.clear();
+                }
                 list.push(paint.clone().unwrap_or_else(|| figcraft_color::Paint::solid(figcraft_color::Color::DEFAULT_SHAPE)));
             } else {
                 let idx = index.unwrap_or(list.len().saturating_sub(1));
@@ -373,6 +420,8 @@ pub(super) fn paint_list(s: &mut Session, p: &Value, fills: bool, add: bool) -> 
         return ok();
     }
     let doc = s.doc_mut()?;
+    // A replacing default is the first layer's, so every layer shares the one paint.
+    let first_frame = ids.first().and_then(|i| doc.node(*i)).is_some_and(|n| n.kind.is_frame_like());
     for i in ids {
         let n = doc.get_mut(i)?;
         // A removal that names no paint among the rows shown changes nothing, the characters' own
@@ -387,7 +436,12 @@ pub(super) fn paint_list(s: &mut Session, p: &Value, fills: bool, add: bool) -> 
         if fills {
             crate::cmd::lists::take_character_fills(n);
         }
-        let frameish = n.kind.is_frame_like();
+        let kind = if fills { crate::cmd::lists::BoundList::Fills } else { crate::cmd::lists::BoundList::Strokes };
+        if replace {
+            // The replaced paints' bindings go with them.
+            crate::cmd::lists::remap_list_bindings(n, kind, |_| None);
+        }
+        let frameish = if replace { first_frame } else { n.kind.is_frame_like() };
         let list = if fills { &mut n.fills } else { &mut n.strokes };
         if add {
             let paint = match get(p, "paint").or_else(|| get(p, "color")) {
@@ -396,11 +450,14 @@ pub(super) fn paint_list(s: &mut Session, p: &Value, fills: bool, add: bool) -> 
                 None if fills => figcraft_color::Paint::solid(figcraft_color::Color::DEFAULT_SHAPE),
                 None => figcraft_color::Paint::solid(figcraft_color::Color::BLACK),
             };
+            if replace {
+                list.clear();
+            }
             list.push(paint);
         } else {
             let idx = index.unwrap_or(list.len().saturating_sub(1));
             // The paint's colour binding goes with it; later paints' move down one.
-            crate::cmd::lists::remove_item(n, if fills { crate::cmd::lists::BoundList::Fills } else { crate::cmd::lists::BoundList::Strokes }, idx);
+            crate::cmd::lists::remove_item(n, kind, idx);
         }
     }
     ok()
@@ -445,20 +502,58 @@ fn paint_set_in(s: &mut Session, p: &Value, fills: bool, to_regions: bool) -> Re
         }
     };
     if let Some((id, regions)) = fill_regions(s, cmd, p, &ids)?.filter(|_| fills && to_regions) {
+        let (nw, nh) = s.doc().ok().and_then(|d| d.node(id)).map_or((100.0, 100.0), |n| (n.width, n.height));
+        let image_dims = s.doc().ok().and_then(|d| match &new_paint {
+            Some(figcraft_color::Paint { kind: figcraft_color::PaintKind::Image(img), .. })
+                if img.scale_mode == figcraft_color::ImageScaleMode::Crop =>
+            {
+                d.images.get(&img.image).map(|data| (f64::from(data.width), f64::from(data.height)))
+            }
+            _ => None,
+        });
         edit_region_fills(s.doc_mut()?, id, &regions, |list| {
             if list.is_empty() {
                 list.push(figcraft_color::Paint::solid(figcraft_color::Color::DEFAULT_SHAPE));
             }
             let at = idx.unwrap_or(list.len().saturating_sub(1));
             let Some(slot) = list.get_mut(at) else { return Err(bad(cmd, format!("no paint at index {at}"))) };
+            let old = slot.clone();
             edit_slot(slot);
+            if let Some((iw, ih)) = image_dims
+                && let figcraft_color::PaintKind::Image(img) = &mut slot.kind
+                && img.scale_mode == figcraft_color::ImageScaleMode::Crop
+            {
+                match &old.kind {
+                    figcraft_color::PaintKind::Image(old_img) if old_img.image == img.image => {
+                        if old_img.rotation != img.rotation {
+                            img.crop = None;
+                            img.crop = Some(img.placement_crop(iw, ih, nw, nh));
+                        } else if img.crop.is_none() {
+                            img.crop = Some(old_img.placement_crop(iw, ih, nw, nh));
+                        } else if regions.len() > 1 && old_img.scale_mode == figcraft_color::ImageScaleMode::Crop {
+                            img.crop = old_img.crop;
+                        }
+                    }
+                    _ => {
+                        if img.crop.is_none() {
+                            img.crop = Some(img.placement_crop(iw, ih, nw, nh));
+                        }
+                    }
+                }
+            }
             Ok(())
         })?;
         return ok();
     }
+    let image_dims = s.doc().ok().and_then(|d| match &new_paint {
+        Some(figcraft_color::Paint { kind: figcraft_color::PaintKind::Image(img), .. }) if img.scale_mode == figcraft_color::ImageScaleMode::Crop => {
+            d.images.get(&img.image).map(|data| (f64::from(data.width), f64::from(data.height)))
+        }
+        _ => None,
+    });
     let doc = s.doc_mut()?;
-    for i in ids {
-        let n = doc.get_mut(i)?;
+    for i in &ids {
+        let n = doc.get_mut(*i)?;
         if fills {
             crate::cmd::lists::take_character_fills(n);
         }
@@ -470,6 +565,28 @@ fn paint_set_in(s: &mut Session, p: &Value, fills: bool, to_regions: bool) -> Re
         let Some(slot) = list.get_mut(at) else { return Err(bad(cmd, format!("no paint at index {at}"))) };
         let old = slot.clone();
         edit_slot(slot);
+        if let Some((iw, ih)) = image_dims
+            && let figcraft_color::PaintKind::Image(img) = &mut slot.kind
+            && img.scale_mode == figcraft_color::ImageScaleMode::Crop
+        {
+            match &old.kind {
+                figcraft_color::PaintKind::Image(old_img) if old_img.image == img.image => {
+                    if old_img.rotation != img.rotation {
+                        img.crop = None;
+                        img.crop = Some(img.placement_crop(iw, ih, n.width, n.height));
+                    } else if img.crop.is_none() {
+                        img.crop = Some(old_img.placement_crop(iw, ih, n.width, n.height));
+                    } else if ids.len() > 1 && old_img.scale_mode == figcraft_color::ImageScaleMode::Crop {
+                        img.crop = old_img.crop;
+                    }
+                }
+                _ => {
+                    if img.crop.is_none() {
+                        img.crop = Some(img.placement_crop(iw, ih, n.width, n.height));
+                    }
+                }
+            }
+        }
         crate::cmd::lists::rebind_edited_paint(n, fills, at, &old);
         if fills {
             n.styles.fill = None;
@@ -508,7 +625,8 @@ pub(super) fn paint_copy(s: &mut Session, p: &Value, fills: bool) -> Result<Valu
     if let figcraft_color::PaintKind::Image(img) = &paint.kind
         && let Some(d) = s.doc()?.images.get(&img.image)
     {
-        images.insert(img.image.clone(), d.clone());
+        let pinned = d.materialize().ok_or_else(|| bad(cmd, "copied image data is unavailable"))?;
+        images.insert(img.image.clone(), pinned);
     }
     s.clipboard.paint_images = images;
     s.clipboard.paint_source_doc = s.ds()?.uid;
@@ -545,13 +663,17 @@ pub(super) fn paint_paste(s: &mut Session, p: &Value, fills: bool) -> Result<Val
     if let figcraft_color::PaintKind::Image(img) = &mut paint.kind {
         let copied = img.image.clone();
         if let Some(d) = s.clipboard.paint_images.get(&copied).cloned() {
+            let Some(raw) = d.bytes() else {
+                return Err(bad(cmd, "copied image data is unavailable"));
+            };
+            let d = figcraft_doc::ImageData::new(raw.clone(), d.width, d.height);
             let doc = s.doc_mut()?;
             // The destination may already use that key for different data (other layers keep
             // that image): the pasted paint takes the copied data's content hash instead. That key
             // can be taken too — images are usually keyed by their hash, so the copied key often
             // is that hash — and then a numbered variant of it. Image keys become archive member
             // names, which keep only letters and digits, so the number is appended plainly.
-            let base = if doc.images.get(&copied).is_some_and(|existing| existing != &d) { figcraft_format::image_hash(&d.bytes) } else { copied };
+            let base = if doc.images.get(&copied).is_some_and(|existing| existing != &d) { figcraft_format::image_hash(&raw) } else { copied };
             let mut key = base.clone();
             let mut n = 0u32;
             while doc.images.get(&key).is_some_and(|existing| existing != &d) {

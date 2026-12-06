@@ -4,18 +4,27 @@
 //!
 //! The canvas draws a large image shown smaller than its pixels from a copy scaled down to one of
 //! [`DISPLAY_SIDES`] (see [`shown`]), so several of them stay decoded within the cache's budget
-//! (#1483); exports and every other render draw from the image itself ([`get`]).
+//! (#1483); exports draw from the image itself ([`get`]). Wherever an image shows at half its
+//! pixels or fewer, it is drawn from a copy averaged down to under twice that size ([`filtered`]),
+//! so fine detail blends instead of aliasing into moiré (#2664).
 //!
 //! Animated GIFs keep their original bytes like any image; their first frame is the image
 //! everywhere (canvas, exports). The presenter plays them: [`frame_at`] decodes every frame on
 //! first use (capped by [`MAX_FRAMES`] and [`MAX_ANIMATION_BYTES`]) and picks the one due.
+//!
+//! Videos are kept the same way (see [`figcraft_format::video`]): their first frame is the image
+//! everywhere, and the presenter plays them, decoding one frame at a time ([`frame_at`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use craft_image_codecs::{ChannelLayout, SampleType};
 use figcraft_color::{ColorProfile, ImageFilters, PaintKind};
 use figcraft_doc::{Document, ImageData, NodeId};
+use figcraft_format::video::{Clip, Player};
 use tiny_skia::Pixmap;
+
+use crate::image_stats::{self, Step};
 
 /// Image, filters, colour profile and the largest side it was decoded at.
 pub(crate) type Key = (String, [i32; 7], ColorProfile, u32);
@@ -28,8 +37,11 @@ const MAX_DECODED_BYTES: u64 = 512 << 20;
 /// The most bytes of pixels each decoded-image cache holds (one image larger than this is held
 /// alone).
 pub(crate) const MAX_CACHED_BYTES: u64 = 512 << 20;
-/// The most entries each decoded-image cache holds.
-const MAX_CACHED_IMAGES: usize = 256;
+/// The most entries each decoded-image cache holds. The byte budget is what bounds it: this only
+/// keeps finding the least recently used entry cheap. A page of a large file shows a few hundred
+/// images at once, each at a size or two, and a cap below that drops images the same render
+/// needs again (the next band asks for them), so they were decoded again at every zoom.
+const MAX_CACHED_IMAGES: usize = 4096;
 /// The largest sides of the copies the canvas draws larger images from while they show smaller
 /// (device pixels): two 16 000 × 10 000 images take 640 MB each in full, past the cache's budget
 /// together, and 42 MB each at 4096 (168 MB at 8192).
@@ -42,11 +54,22 @@ pub const DISPLAY_SIDES: [u32; 6] = [256, 512, 1024, 2048, 4096, 8192];
 pub(crate) struct PixmapCache {
     /// Each pixmap and when it was last used.
     map: HashMap<Key, (Arc<Pixmap>, u64)>,
+    /// The entries averaged down from a larger copy ([`Reuse::AnyLarger`]): not what decoding at
+    /// their side gives, so exact requests pass them by.
+    approx: HashSet<Key>,
     bytes: u64,
     tick: u64,
 }
 
 impl PixmapCache {
+    /// [`Self::get`], passing by an approximate entry unless `from` allows it.
+    fn get_for(&mut self, key: &Key, from: Reuse) -> Option<Arc<Pixmap>> {
+        if from == Reuse::Full && self.approx.contains(key) {
+            return None;
+        }
+        self.get(key)
+    }
+
     pub(crate) fn get(&mut self, key: &Key) -> Option<Arc<Pixmap>> {
         self.tick += 1;
         let tick = self.tick;
@@ -69,10 +92,42 @@ impl PixmapCache {
         self.bytes = self.bytes.saturating_add(size);
     }
 
+    /// [`Self::insert`] within [`MAX_CACHED_BYTES`], marking `p` approximate when made for `from`
+    /// [`Reuse::AnyLarger`] (the canvas).
+    fn insert_for(&mut self, key: Key, p: Arc<Pixmap>, from: Reuse) {
+        self.insert(key.clone(), p, MAX_CACHED_BYTES);
+        if from == Reuse::AnyLarger {
+            self.approx.insert(key);
+        }
+    }
+
     fn remove(&mut self, key: &Key) {
+        self.approx.remove(key);
         if let Some((p, _)) = self.map.remove(key) {
             self.bytes = self.bytes.saturating_sub(p.data().len() as u64);
         }
+    }
+
+    /// The smallest pixmap held of `key`'s image, filters and profile at a larger side than
+    /// `key`'s that is the image decoded at `full` and scaled to that side (so its proportions
+    /// are the ones a decode gives), that is at least `want` each way and that `from` allows.
+    fn covering(&mut self, key: &Key, full: (u32, u32), want: (u32, u32), from: Reuse) -> Option<Arc<Pixmap>> {
+        let found = self
+            .map
+            .iter()
+            .filter(|(k, (p, _))| {
+                k.0 == key.0
+                    && k.1 == key.1
+                    && k.2 == key.2
+                    && k.3 > key.3
+                    && (from == Reuse::AnyLarger || !self.approx.contains(*k))
+                    && p.width() >= want.0
+                    && p.height() >= want.1
+                    && thumbnail_size(full.0, full.1, k.3) == Some((p.width(), p.height()))
+            })
+            .min_by_key(|(_, (p, _))| u64::from(p.width()) * u64::from(p.height()))
+            .map(|(k, _)| k.clone())?;
+        self.get(&found)
     }
 
     /// The bytes of pixels held.
@@ -89,6 +144,24 @@ pub(crate) fn cached_sides(hash: &str) -> Vec<u32> {
     let mut sides: Vec<u32> = c.map.keys().filter(|k| k.0 == hash).map(|k| k.3).collect();
     sides.sort_unstable();
     sides
+}
+
+/// Empty the decoded-image caches and what is remembered of each image's opacity (timing tests).
+#[cfg(test)]
+pub(crate) fn clear_caches() {
+    *cache().lock().unwrap() = PixmapCache::default();
+    *padded_cache().lock().unwrap() = PixmapCache::default();
+    opaque_cache().lock().unwrap().clear();
+}
+
+/// Drop every copy of image `hash` from the cache (as the budget would).
+#[cfg(test)]
+pub(crate) fn forget(hash: &str) {
+    let mut c = cache().lock().unwrap();
+    let keys: Vec<Key> = c.map.keys().filter(|k| k.0 == hash).cloned().collect();
+    for k in keys {
+        c.remove(&k);
+    }
 }
 
 fn cache() -> &'static Mutex<PixmapCache> {
@@ -117,45 +190,280 @@ fn decode_in(bytes: &[u8], target: ColorProfile) -> Option<(Pixmap, bool)> {
 /// from their header, before any pixels are decoded), scaled down to at most `max_side` wide and
 /// tall.
 pub(crate) fn decode_within(bytes: &[u8], target: ColorProfile, max_side: u32, max_bytes: u64) -> Option<(Pixmap, bool)> {
-    use image::ImageDecoder;
     if figcraft_format::jpeg::finer_than_first(bytes) {
         return None;
     }
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(max_bytes);
-    reader.limits(limits);
-    let mut dec = reader.into_decoder().ok()?;
-    if dec.total_bytes() > max_bytes {
-        return None;
+    if let Some(p) = figcraft_format::video::poster(bytes) {
+        return Some((shrink(premultiplied_rgba(p.width, p.height, &p.rgba)?, max_side)?, true));
     }
-    let source = crate::image_profile::Source::read(bytes, &mut dec);
-    let mut img = image::DynamicImage::from_decoder(dec).ok()?;
-    if img.width() > max_side || img.height() > max_side {
-        // `thumbnail` keeps the aspect ratio and works in integers (no float copy of the pixels).
-        img = img.thumbnail(max_side, max_side);
+    let opts = craft_image_codecs::DecodeOptions {
+        limits: craft_image_codecs::Limits::new(u32::MAX, u32::MAX, u64::MAX, max_bytes),
+        keep_orientation: figcraft_format::keeps_stored_orientation(bytes),
+    };
+    let img = craft_image_codecs::decode_with(bytes, &opts).ok()?;
+    let source = crate::image_profile::Source::from_decoded(bytes, img.icc.as_deref());
+    let is_gray = source.is_gray() && img.layout().is_gray();
+    let layout = if is_gray { ChannelLayout::GrayA } else { ChannelLayout::Rgba };
+    let original = img.dimensions();
+    let (w, h) = thumbnail_size(original.0, original.1, max_side)?;
+    let pixels =
+        if original != (w, h) && matches!(img.layout(), ChannelLayout::Gray | ChannelLayout::GrayA | ChannelLayout::Rgb | ChannelLayout::Rgba) {
+            match img.sample_type() {
+                SampleType::U16 => {
+                    let thumbnail = thumbnail_u16(&img, w, h)?;
+                    drop(img);
+                    thumbnail.convert(layout, SampleType::U8).into_data()
+                }
+                SampleType::F16 | SampleType::F32 => {
+                    let f32_img = (img.sample_type() == SampleType::F16).then(|| img.converted(img.layout(), SampleType::F32).into_owned());
+                    let src = f32_img.as_ref().unwrap_or(&img);
+                    let thumbnail = thumbnail_f32(src, w, h)?;
+                    drop(f32_img);
+                    drop(img);
+                    thumbnail.convert(layout, SampleType::U8).into_data()
+                }
+                SampleType::U8 => {
+                    let converted = img.converted(layout, SampleType::U8);
+                    thumbnail_u8(original, (w, h), is_gray, converted.into_owned().into_data())?
+                }
+            }
+        } else {
+            let converted = img.converted(layout, SampleType::U8);
+            thumbnail_u8(original, (w, h), is_gray, converted.into_owned().into_data())?
+        };
+    if is_gray {
+        let rgba = source.convert_u8(w, h, true, &pixels, target)?;
+        return Some((premultiplied_rgba(w, h, &rgba)?, false));
     }
-    match source.convert(&img, target) {
-        Some(rgba) => Some((premultiplied(&rgba)?, false)),
-        None => Some((premultiplied(&img.to_rgba8())?, true)),
+    match source.convert_u8(w, h, false, &pixels, target) {
+        Some(rgba) => Some((premultiplied_rgba(w, h, &rgba)?, false)),
+        None => Some((premultiplied_rgba(w, h, &pixels)?, true)),
     }
 }
 
-/// Whether image `hash`, decoded as `pm`, has no transparent pixels (filters and colour profiles
-/// keep alpha). Scanned once per image.
+/// Dimensions of a nonempty, aspect-fit thumbnail within the requested side limit.
+pub(crate) fn thumbnail_size(w: u32, h: u32, max_side: u32) -> Option<(u32, u32)> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    if w <= max_side && h <= max_side {
+        return Some((w, h));
+    }
+    let ratio = (f64::from(max_side) / f64::from(w)).min(f64::from(max_side) / f64::from(h));
+    let nw = (f64::from(w) * ratio).round().max(1.0) as u32;
+    let nh = (f64::from(h) * ratio).round().max(1.0) as u32;
+    Some((nw, nh))
+}
+
+/// Scale `pixels` in GrayA or RGBA layout.
+pub(crate) fn thumbnail_u8((w, h): (u32, u32), (nw, nh): (u32, u32), is_gray: bool, pixels: Vec<u8>) -> Option<Vec<u8>> {
+    if (w, h) == (nw, nh) {
+        return Some(pixels);
+    }
+    if is_gray {
+        let buf = image::ImageBuffer::<image::LumaA<u8>, _>::from_raw(w, h, pixels)?;
+        Some(image::imageops::thumbnail(&buf, nw, nh).into_raw())
+    } else {
+        let buf = image::RgbaImage::from_raw(w, h, pixels)?;
+        Some(image::imageops::thumbnail(&buf, nw, nh).into_raw())
+    }
+}
+
+/// Keep the old thumbnail's floating-point box boundaries. Every axis scales down, so
+/// a rounding edge case still needs at least one source sample.
+fn source_span(index: u32, input: u32, ratio: f32) -> std::ops::Range<usize> {
+    let offset = index as f32 * ratio;
+    let start = (offset.ceil() as u32).min(input - 1);
+    let end = ((offset + ratio).ceil() as u32).clamp(start + 1, input);
+    start as usize..end as usize
+}
+
+/// Average native samples within each thumbnail pixel's source rectangle. Use wide sums
+/// because a large reduction can overflow the image crate's U16 thumbnail accumulator.
+fn thumbnail_u16(img: &craft_image_codecs::Image, nw: u32, nh: u32) -> Option<craft_image_codecs::Image> {
+    let (w, h) = img.dimensions();
+    let layout = img.layout();
+    let channels = layout.channels();
+    let pixel_bytes = channels * 2;
+    let row_bytes = (w as usize).checked_mul(pixel_bytes)?;
+    let output_bytes = (nw as usize).checked_mul(nh as usize)?.checked_mul(pixel_bytes)?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(output_bytes).ok()?;
+    let rows = img.data().chunks_exact(row_bytes);
+    let x_ratio = w as f32 / nw as f32;
+    let y_ratio = h as f32 / nh as f32;
+    for y in 0..nh {
+        let y_span = source_span(y, h, y_ratio);
+        let band = rows.clone().skip(y_span.start).take(y_span.len());
+        for x in 0..nw {
+            let x_span = source_span(x, w, x_ratio);
+            let bytes = x_span.start * pixel_bytes..x_span.end * pixel_bytes;
+            let count = x_span.len() as u64 * y_span.len() as u64;
+            let mut sums = [0_u64; 4];
+            for row in band.clone() {
+                for pixel in row.get(bytes.clone())?.chunks_exact(pixel_bytes) {
+                    for (sum, sample) in sums.iter_mut().zip(pixel.as_chunks::<2>().0) {
+                        *sum += u64::from(u16::from_ne_bytes(*sample));
+                    }
+                }
+            }
+            for sum in sums.iter().take(channels) {
+                let sample = ((sum + count / 2) / count) as u16;
+                data.extend_from_slice(&sample.to_ne_bytes());
+            }
+        }
+    }
+    craft_image_codecs::Image::from_raw(nw, nh, layout, SampleType::U16, data).ok()
+}
+
+/// Average native `f32` samples within each thumbnail pixel's source rectangle before
+/// quantizing to 8-bit, clamping non-finite and out-of-range samples to `[0, 1]` like full-size
+/// decode so `NaN` or cancelling infinities cannot poison a block.
+fn thumbnail_f32(img: &craft_image_codecs::Image, nw: u32, nh: u32) -> Option<craft_image_codecs::Image> {
+    let (w, h) = img.dimensions();
+    let layout = img.layout();
+    let channels = layout.channels();
+    let pixel_bytes = channels * 4;
+    let row_bytes = (w as usize).checked_mul(pixel_bytes)?;
+    let output_bytes = (nw as usize).checked_mul(nh as usize)?.checked_mul(pixel_bytes)?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(output_bytes).ok()?;
+    let rows = img.data().chunks_exact(row_bytes);
+    let x_ratio = w as f32 / nw as f32;
+    let y_ratio = h as f32 / nh as f32;
+    for y in 0..nh {
+        let y_span = source_span(y, h, y_ratio);
+        let band = rows.clone().skip(y_span.start).take(y_span.len());
+        for x in 0..nw {
+            let x_span = source_span(x, w, x_ratio);
+            let bytes = x_span.start * pixel_bytes..x_span.end * pixel_bytes;
+            let count = (x_span.len() * y_span.len()) as f64;
+            let mut sums = [0.0_f64; 4];
+            for row in band.clone() {
+                for pixel in row.get(bytes.clone())?.chunks_exact(pixel_bytes) {
+                    for (sum, sample) in sums.iter_mut().zip(pixel.as_chunks::<4>().0) {
+                        let v = f32::from_ne_bytes(*sample);
+                        *sum += if v.is_nan() { 0.0 } else { f64::from(v.clamp(0.0, 1.0)) };
+                    }
+                }
+            }
+            for sum in sums.iter().take(channels) {
+                let sample = (sum / count) as f32;
+                data.extend_from_slice(&sample.to_ne_bytes());
+            }
+        }
+    }
+    craft_image_codecs::Image::from_raw(nw, nh, layout, SampleType::F32, data).ok()
+}
+
+/// Per image: whether it has no transparent pixels, and the size it decodes at in full.
+type Opacities = Mutex<HashMap<String, (bool, u32, u32)>>;
+
+fn opaque_cache() -> &'static Opacities {
+    static C: OnceLock<Opacities> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Whether image `hash`, decoded in full as `pm`, has no transparent pixels (filters and colour
+/// profiles keep alpha). Scanned once per image.
 pub(crate) fn opaque(hash: &str, pm: &Pixmap) -> bool {
-    static C: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
-    let c = C.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(o) = c.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(hash) {
-        return *o;
+    if let Some((o, ..)) = known_opaque(hash) {
+        return o;
     }
     let o = pm.pixels().iter().all(|p| p.alpha() == u8::MAX);
+    let mut c = opaque_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if c.len() > 4096 {
+        c.clear();
+    }
+    c.insert(hash.to_string(), (o, pm.width(), pm.height()));
+    o
+}
+
+/// What [`opaque`] found for image `hash`, with the size it was decoded at in full, once it has
+/// looked: so a caller that only needs those needn't have the image decoded in full again.
+pub(crate) fn known_opaque(hash: &str) -> Option<(bool, u32, u32)> {
+    opaque_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(hash).copied()
+}
+
+/// Where an image's bytes come from, so a key another document reuses for other bytes isn't
+/// taken for the same file. A content-hash key names its bytes wherever it is used.
+enum Origin {
+    Hash,
+    Store(u64),
+    /// Holding the `Weak` keeps the address from being reused while the entry lasts.
+    Memory(std::sync::Weak<Vec<u8>>),
+}
+
+impl Origin {
+    fn of(hash: &str, data: &ImageData) -> Self {
+        if ImageData::claims_content_hash(hash) {
+            return Origin::Hash;
+        }
+        match (data.as_in_memory(), data.loader()) {
+            (Some(b), _) => Origin::Memory(Arc::downgrade(b)),
+            (None, Some(l)) => Origin::Store(l.store_id()),
+            (None, None) => Origin::Hash,
+        }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Origin::Hash, Origin::Hash) => true,
+            (Origin::Store(a), Origin::Store(b)) => a == b,
+            (Origin::Memory(a), Origin::Memory(b)) => a.ptr_eq(b),
+            _ => false,
+        }
+    }
+}
+
+/// Keeps the first bytes written to it, then stops the writer.
+struct Head(Vec<u8>);
+
+impl std::io::Write for Head {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = buf.len().min(HEAD_BYTES - self.0.len());
+        self.0.extend_from_slice(&buf[..n]);
+        if self.0.len() == HEAD_BYTES { Err(std::io::ErrorKind::WriteZero.into()) } else { Ok(buf.len()) }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// How much of a file [`is_video`] reads before deciding it can't be a movie.
+const HEAD_BYTES: usize = 16;
+
+/// Whether image `hash` is a video that plays (`false` while its bytes can't be read). Cached.
+/// Only the first bytes of a file that isn't a movie are read, so a lazily loaded picture isn't
+/// loaded to tell.
+pub fn is_video(hash: &str, data: Option<&ImageData>) -> bool {
+    static C: OnceLock<Mutex<HashMap<String, (Origin, bool)>>> = OnceLock::new();
+    let c = C.get_or_init(|| Mutex::new(HashMap::new()));
+    let Some(data) = data else { return false };
+    let origin = Origin::of(hash, data);
+    if let Some((o, v)) = c.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(hash)
+        && o.same(&origin)
+    {
+        return *v;
+    }
+    let mut head = Head(Vec::with_capacity(HEAD_BYTES));
+    let read = data.stream_to(&mut head);
+    let v = if figcraft_format::video::looks_like_movie(&head.0) {
+        let Some(bytes) = data.bytes() else { return false };
+        figcraft_format::video::size(&bytes).is_some()
+    } else if head.0.len() == HEAD_BYTES || matches!(read, Ok(true)) {
+        false
+    } else {
+        // Unreadable for now: not cached, so it is asked again once the bytes load.
+        return false;
+    };
     let mut c = c.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if c.len() > 4096 {
         c.clear();
     }
-    c.insert(hash.to_string(), o);
-    o
+    c.insert(hash.to_string(), (origin, v));
+    v
 }
 
 fn profile_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
@@ -169,7 +477,8 @@ pub fn profile_name(hash: &str, data: Option<&ImageData>) -> Option<String> {
     if let Some(n) = profile_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(hash) {
         return n.clone();
     }
-    let name = crate::image_profile::Source::of(&data?.bytes).name;
+    let bytes = data?.bytes()?;
+    let name = crate::image_profile::Source::of(&bytes).name;
     let mut c = profile_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if c.len() > 256 {
         c.clear();
@@ -178,14 +487,13 @@ pub fn profile_name(hash: &str, data: Option<&ImageData>) -> Option<String> {
     name
 }
 
-/// Straight RGBA → a premultiplied pixmap (max 16k per side).
-fn premultiplied(rgba: &image::RgbaImage) -> Option<Pixmap> {
-    let (w, h) = rgba.dimensions();
+/// Straight RGBA8 → a premultiplied pixmap (max 16k per side).
+fn premultiplied_rgba(w: u32, h: u32, rgba: &[u8]) -> Option<Pixmap> {
     if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
         return None;
     }
     let mut p = Pixmap::new(w, h)?;
-    for (dst, src) in p.data_mut().as_chunks_mut::<4>().0.iter_mut().zip(rgba.as_raw().chunks_exact(4)) {
+    for (dst, src) in p.data_mut().as_chunks_mut::<4>().0.iter_mut().zip(rgba.chunks_exact(4)) {
         let a = u32::from(src.get(3).copied().unwrap_or(255));
         let pm = |c: u8| ((u32::from(c) * a + 127) / 255) as u8;
         dst.copy_from_slice(&[
@@ -206,8 +514,30 @@ pub fn get(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, profile
 /// [`get`] for the canvas, where the image shows `side` device pixels on its longer side: an image
 /// larger than one of [`DISPLAY_SIDES`] that holds `side` comes scaled down to that side (cached
 /// apart), else as [`get`] gives it. The image's size is the one `data` records (none: the image).
+/// Either is halved further while at least twice `side` ([`filtered_side`]). A copy may be
+/// averaged down from a larger copy already decoded ([`Reuse::AnyLarger`]).
 pub fn shown(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, profile: ColorProfile, side: f64) -> Option<Arc<Pixmap>> {
-    get_within(hash, data, filters, profile, display_side(data.map_or(0, |d| d.width.max(d.height)), side))
+    let long = data.map_or(0, |d| d.width.max(d.height));
+    get_from(hash, data, filters, profile, filtered_side(long, display_side(long, side), side), Reuse::AnyLarger)
+}
+
+/// [`get`] for an image showing `side` device pixels on its longer side: scaled down (cached apart)
+/// while it is at least twice that long ([`filtered_side`]), else the image itself.
+pub fn filtered(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, profile: ColorProfile, side: f64) -> Option<Arc<Pixmap>> {
+    get_within(hash, data, filters, profile, filtered_side(data.map_or(0, |d| d.width.max(d.height)), MAX_SIDE, side))
+}
+
+/// The largest side to decode an image `long` pixels on its longer side at, decoded at most
+/// `max_side` long, to show `side` device pixels long: halved while at least twice `side`, so it is
+/// never sampled at half its size or less (each pixel an average of the pixels it covers, not a few
+/// samples of them, which turns fine detail into moiré); else `max_side`.
+pub(crate) fn filtered_side(long: u32, max_side: u32, side: f64) -> u32 {
+    let start = long.min(max_side);
+    let mut s = start;
+    while s > 1 && f64::from(s) >= 2.0 * side {
+        s = s.div_ceil(2);
+    }
+    if s < start { s } else { max_side }
 }
 
 /// The largest side to decode an image `long` pixels on its longer side at, to show `side` device
@@ -217,18 +547,77 @@ pub(crate) fn display_side(long: u32, side: f64) -> u32 {
     DISPLAY_SIDES.into_iter().find(|s| f64::from(*s) >= side && *s < long).unwrap_or(MAX_SIDE)
 }
 
-/// [`get`] scaled down to at most `max_side` wide and tall.
+/// Which copies already decoded a new copy may be averaged down from instead of decoding.
+#[derive(Clone, Copy, PartialEq)]
+enum Reuse {
+    /// The image decoded in full only: the copy is then the one decoding gives, pixel for pixel.
+    Full,
+    /// Any larger copy (the canvas): averaged twice, fine detail lands a little differently on the
+    /// pixels than averaged once, but showing an image at a new, smaller size doesn't decode it.
+    AnyLarger,
+}
+
+/// `key`'s copy of image `data` averaged down from a larger copy in the cache (the same filters
+/// and profile) that `from` allows. The copy's size is the one decoding gives: the image's full
+/// decoded size scaled to `key`'s side.
+fn from_larger(key: &Key, data: Option<&ImageData>, from: Reuse) -> Option<Pixmap> {
+    let d = data?;
+    let full = thumbnail_size(d.width, d.height, MAX_SIDE)?;
+    let want = thumbnail_size(full.0, full.1, key.3)?;
+    let at_least = if from == Reuse::Full { full } else { want };
+    let larger = cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).covering(key, full, at_least, from)?;
+    let pixels = if (larger.width(), larger.height()) == want {
+        larger.data().to_vec()
+    } else {
+        let source = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(larger.width(), larger.height(), larger.data())?;
+        image::imageops::thumbnail(&source, want.0, want.1).into_raw()
+    };
+    Pixmap::from_vec(pixels, tiny_skia::IntSize::from_wh(want.0, want.1)?)
+}
+
+/// [`get`] scaled down to at most `max_side` wide and tall, exactly as decoding gives it.
 fn get_within(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, profile: ColorProfile, max_side: u32) -> Option<Arc<Pixmap>> {
+    get_from(hash, data, filters, profile, max_side, Reuse::Full)
+}
+
+/// [`get_within`], made from the copies `from` allows when the cache has one.
+fn get_from(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, profile: ColorProfile, max_side: u32, from: Reuse) -> Option<Arc<Pixmap>> {
     let key = (hash.to_string(), fkey(filters), profile, max_side);
-    if let Some(p) = cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
+    if let Some(p) = cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_for(&key, from) {
         return Some(p);
     }
-    let (mut p, srgb) = decode_within(&data?.bytes, profile, max_side, MAX_DECODED_BYTES)?;
+    if let Some(p) = image_stats::time(Step::FromLarger, || from_larger(&key, data, from)) {
+        let p = Arc::new(p);
+        cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert_for(key, p.clone(), from);
+        return Some(p);
+    }
+    let bytes = data?.bytes()?;
+    let (mut p, srgb) = image_stats::time(Step::Decode, || decode_within(&bytes, profile, MAX_SIDE, MAX_DECODED_BYTES))?;
+    image_stats::decoded(hash);
     // Images with their own profile are in `profile` already (sRGB → sRGB is the identity).
-    finish(&mut p, filters, if srgb { profile } else { ColorProfile::Srgb });
-    let p = Arc::new(p);
+    image_stats::time(Step::Finish, || finish(&mut p, filters, if srgb { profile } else { ColorProfile::Srgb }));
+    // A copy averages the finished pixels, as drawing the image smaller does: adjustments clamp,
+    // and premultiplied colour keeps transparent pixels from darkening their neighbours.
+    let p = Arc::new(image_stats::time(Step::Shrink, || shrink(p, max_side))?);
     cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, p.clone(), MAX_CACHED_BYTES);
     Some(p)
+}
+
+/// The size to place `pm`, image `data` or a copy of it, as: the size `data` records when `pm` is
+/// that size decoded and scaled to `pm`'s longer side as [`get_within`] does (each side of a copy
+/// rounds apart, so its own proportions are off by up to a pixel), else `pm`'s own.
+pub(crate) fn source_size(data: Option<&ImageData>, pm: &Pixmap) -> (f64, f64) {
+    let own = (pm.width(), pm.height());
+    let made = |(w, h)| thumbnail_size(w, h, MAX_SIDE).and_then(|(w, h)| thumbnail_size(w, h, own.0.max(own.1)));
+    let (w, h) = data.map(|d| (d.width, d.height)).filter(|&size| made(size) == Some(own)).unwrap_or(own);
+    (f64::from(w), f64::from(h))
+}
+
+/// `p` averaged down to at most `max_side` wide and tall.
+fn shrink(p: Pixmap, max_side: u32) -> Option<Pixmap> {
+    let (w, h) = (p.width(), p.height());
+    let (nw, nh) = thumbnail_size(w, h, max_side)?;
+    Pixmap::from_vec(thumbnail_u8((w, h), (nw, nh), false, p.take())?, tiny_skia::IntSize::from_wh(nw, nh)?)
 }
 
 /// The filters, then the conversion into the document's colour space.
@@ -289,33 +678,20 @@ pub fn frame_secs(numer: u32, denom: u32) -> f64 {
 /// big for one frame within [`MAX_ANIMATION_BYTES`]. A damaged frame ends the animation there.
 /// shortcut: GIFs always loop (their repeat count is ignored); read it if a one-shot GIF matters.
 pub fn decode_frames(bytes: &[u8]) -> Option<Vec<(Pixmap, f64)>> {
-    use image::{AnimationDecoder, ImageDecoder};
-    if image::guess_format(bytes).ok()? != image::ImageFormat::Gif {
+    let mut limits = craft_gif::frames::FrameLimits::default();
+    limits.max_frames = MAX_FRAMES;
+    limits.max_bytes = MAX_ANIMATION_BYTES;
+    limits.max_canvas_bytes = MAX_ANIMATION_BYTES;
+    let anim = craft_gif::frames::read_frames(bytes, &limits).ok()?;
+    if anim.frames.len() <= 1 || anim.width > MAX_SIDE || anim.height > MAX_SIDE {
         return None;
     }
-    let mut dec = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)).ok()?;
-    let (w, h) = dec.dimensions();
-    let frame_bytes = u64::from(w) * u64::from(h) * 4;
-    if frame_bytes == 0 || w > MAX_SIDE || h > MAX_SIDE {
-        return None;
+    let mut out = Vec::with_capacity(anim.frames.len());
+    for f in anim.frames {
+        let pm = premultiplied_rgba(anim.width, anim.height, &f.rgba)?;
+        out.push((pm, frame_secs(f.delay_ms, 1)));
     }
-    // A frame's own descriptor can ask for a far larger buffer than the canvas: the decoder
-    // reserves each frame and canvas buffer against these limits before allocating it.
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_SIDE);
-    limits.max_image_height = Some(MAX_SIDE);
-    // The decoder charges its canvas, its composited output and the partial frame against this
-    // together, besides the frames kept (capped by `most` below): one frame of working room.
-    limits.max_alloc = Some(MAX_ANIMATION_BYTES.saturating_add(frame_bytes));
-    dec.set_limits(limits).ok()?;
-    let most = (MAX_ANIMATION_BYTES / frame_bytes).min(MAX_FRAMES as u64) as usize;
-    let mut out = Vec::new();
-    for f in dec.into_frames().take(most) {
-        let Ok(f) = f else { break };
-        let (n, d) = f.delay().numer_denom_ms();
-        out.push((premultiplied(f.buffer())?, frame_secs(n, d)));
-    }
-    (out.len() > 1).then_some(out)
+    Some(out)
 }
 
 type AnimKey = (String, [i32; 7], ColorProfile);
@@ -333,7 +709,8 @@ pub fn animation(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, p
     if let Some(a) = anim_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
         return a.clone();
     }
-    let a = decode_frames(&data?.bytes).map(|frames| {
+    let bytes = data?.bytes()?;
+    let a = decode_frames(&bytes).map(|frames| {
         let mut end = 0.0;
         let (frames, ends) = frames
             .into_iter()
@@ -354,11 +731,62 @@ pub fn animation(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, p
     a
 }
 
-/// The frame an animated GIF shows `t` seconds in, when that isn't its first frame (the still
-/// image every other path draws).
+/// The most videos the presenter keeps decoding at once (each holds its decoder's pictures).
+const MAX_PLAYERS: usize = 8;
+
+type Players = HashMap<String, Option<Arc<Mutex<Player>>>>;
+
+fn players() -> &'static Mutex<Players> {
+    static C: OnceLock<Mutex<Players>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The player of video `hash`, made on first use; `None` for anything that isn't a video.
+fn player(hash: &str, data: Option<&ImageData>) -> Option<Arc<Mutex<Player>>> {
+    if let Some(p) = players().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(hash) {
+        return p.clone();
+    }
+    let p = data?.bytes().and_then(Clip::open).and_then(Player::new).map(|p| Arc::new(Mutex::new(p)));
+    let mut c = players().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if c.values().flatten().count() >= MAX_PLAYERS || c.len() > 256 {
+        c.clear();
+    }
+    c.insert(hash.to_string(), p.clone());
+    p
+}
+
+/// Which frame of video `hash` shows `t` seconds in (it loops), and the seconds until the next.
+fn video_clock(hash: &str, data: Option<&ImageData>, t: f64) -> Option<(usize, f64)> {
+    let p = player(hash, data)?;
+    let (total, frame) = p.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clip().timing();
+    if !(total > 0.0 && frame > 0.0) {
+        return None;
+    }
+    let into = if t.is_finite() && t > 0.0 { t.rem_euclid(total) } else { 0.0 };
+    let i = (into / frame).floor();
+    Some((i as usize, (i + 1.0) * frame - into))
+}
+
+/// The frame a video shows `t` seconds in, when that isn't its first frame (the still image every
+/// other path draws).
+fn video_frame(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, profile: ColorProfile, t: f64) -> Option<Arc<Pixmap>> {
+    if video_clock(hash, data, t)?.0 == 0 {
+        return None;
+    }
+    let picture = player(hash, data)?.lock().unwrap_or_else(std::sync::PoisonError::into_inner).frame_at(t)?;
+    let mut p = premultiplied_rgba(picture.width, picture.height, &picture.rgba)?;
+    finish(&mut p, filters, profile);
+    Some(Arc::new(p))
+}
+
+/// The frame an animated GIF or a video shows `t` seconds in, when that isn't its first frame (the
+/// still image every other path draws).
 pub fn frame_at(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, profile: ColorProfile, t: f64) -> Option<Arc<Pixmap>> {
     if t.is_nan() || t <= 0.0 {
         return None;
+    }
+    if player(hash, data).is_some() {
+        return video_frame(hash, data, filters, profile, t);
     }
     let a = animation(hash, data, filters, profile)?;
     match a.at(t).0 {
@@ -367,7 +795,7 @@ pub fn frame_at(hash: &str, data: Option<&ImageData>, filters: &ImageFilters, pr
     }
 }
 
-/// Where the animated GIFs in `root`'s visible fills and strokes are `t` seconds in: a number for
+/// Where the animated GIFs and videos in `root`'s visible fills and strokes are `t` seconds in: a number for
 /// the frames they show (a cache key) and the seconds until one of them changes. `None` when
 /// nothing there moves.
 /// shortcut: text runs with their own image fills aren't looked at; add them if anyone animates text.
@@ -375,10 +803,10 @@ pub fn animation_clock(doc: &Document, root: NodeId, t: f64) -> Option<(u64, f64
     let mut clock: Option<(u64, f64)> = None;
     for n in doc.subtree(root).into_iter().filter_map(|id| doc.node(id)).filter(|n| n.visible) {
         for p in n.fills.iter().chain(&n.strokes).filter(|p| p.visible) {
-            if let PaintKind::Image(img) = &p.kind
-                && let Some(a) = animation(&img.image, doc.images.get(&img.image), &img.filters, doc.color_profile)
-            {
-                let (i, next) = a.at(t);
+            let PaintKind::Image(img) = &p.kind else { continue };
+            let data = doc.images.get(&img.image);
+            let moving = video_clock(&img.image, data, t).or_else(|| animation(&img.image, data, &img.filters, doc.color_profile).map(|a| a.at(t)));
+            if let Some((i, next)) = moving {
                 let (key, soonest) = clock.unwrap_or((0, f64::INFINITY));
                 clock = Some((key.wrapping_mul(31).wrapping_add(i as u64 + 1), soonest.min(next)));
             }
@@ -387,53 +815,141 @@ pub fn animation_clock(doc: &Document, root: NodeId, t: f64) -> Option<(u64, f64
     clock
 }
 
-/// Image adjustments (approximations of exposure, contrast, saturation, temperature, tint,
+/// How sharply exposure's soft limit bends towards white.
+const EXPOSURE_KNEE: f64 = 3.5;
+
+/// `x` (0–1) through exposure's curve at `gain`: undone from the soft limit `u / (1 + u^k)^(1/k)`,
+/// scaled, and limited again, so white stays white and nothing clips.
+fn exposure_curve(x: f64, gain: f64) -> f64 {
+    let k = EXPOSURE_KNEE;
+    let y = x.clamp(0.0, 0.999_999);
+    let u = gain * y / (1.0 - y.powf(k)).powf(1.0 / k);
+    u / (1.0 + u.powf(k)).powf(1.0 / k)
+}
+
+/// Exposure `e` (-1–1) on an sRGB colour (0–1 channels), as the reference tool's renders measure
+/// it: each cube-rooted OKLab cone response (equal for grey, so grey stays grey) through
+/// [`exposure_curve`] at a gain of 2^(2e); brightened colours fade towards white.
+fn exposed(rgb: [f32; 3], e: f32) -> [f32; 3] {
+    let gain = 2f64.powf(f64::from(e.clamp(-1.0, 1.0)) * 2.0);
+    figcraft_color::srgb_from_oklab_cones(figcraft_color::oklab_cones(rgb).map(|c| exposure_curve(c, gain)))
+}
+
+/// Image adjustments (exposure, and approximations of contrast, saturation, temperature, tint,
 /// highlights and shadows) on a premultiplied pixmap.
+///
+/// Each pixel's result depends on its own value alone, and an image repeats its colours (flat
+/// areas, UI art, screenshots), while exposure costs a few dozen powers per pixel: so a larger
+/// image looks each pixel up in a table of the colours it has met first ([`MEMO_SLOTS`] of
+/// them, by a hash of the premultiplied pixel), and computes only the ones it hasn't. The
+/// results are the same either way.
 pub fn apply_filters(p: &mut Pixmap, f: &ImageFilters) {
-    let exposure = 2f32.powf(f.exposure.clamp(-1.0, 1.0) * 2.0);
-    let contrast = 1.0 + f.contrast.clamp(-1.0, 1.0);
-    let sat = 1.0 + f.saturation.clamp(-1.0, 1.0);
-    let temp = f.temperature.clamp(-1.0, 1.0) * 0.15;
-    let tint = f.tint.clamp(-1.0, 1.0) * 0.15;
-    let hi = f.highlights.clamp(-1.0, 1.0) * 0.3;
-    let sh = f.shadows.clamp(-1.0, 1.0) * 0.3;
-    for px in p.data_mut().as_chunks_mut::<4>().0 {
-        let a = f32::from(px.get(3).copied().unwrap_or(0)) / 255.0;
-        if a <= 0.0 {
+    let adjust = Adjust::new(f);
+    let pixels = p.data_mut().as_chunks_mut::<4>().0;
+    if pixels.len() < MEMO_MIN_PIXELS {
+        for px in pixels {
+            if let Some(rgb) = adjust.pixel(*px) {
+                px[..3].copy_from_slice(&rgb);
+            }
+        }
+        return;
+    }
+    // Each slot holds a pixel (32 bits) and its result (24 bits); `EMPTY` can't be one.
+    const EMPTY: u64 = u64::MAX;
+    let mut memo = vec![EMPTY; MEMO_SLOTS];
+    for px in pixels {
+        let key = u32::from_le_bytes(*px);
+        let slot = (key.wrapping_mul(0x9E37_79B1) >> (32 - MEMO_BITS)) as usize;
+        let Some(entry) = memo.get_mut(slot) else { continue };
+        if *entry != EMPTY && (*entry >> 24) as u32 == key {
+            px[..3].copy_from_slice(&entry.to_le_bytes()[..3]);
             continue;
         }
-        let un = |i: usize| f32::from(px.get(i).copied().unwrap_or(0)) / 255.0 / a;
+        if let Some(rgb) = adjust.pixel(*px) {
+            *entry = u64::from(key) << 24 | u64::from(rgb[0]) | u64::from(rgb[1]) << 8 | u64::from(rgb[2]) << 16;
+            px[..3].copy_from_slice(&rgb);
+        }
+    }
+}
+
+/// `p` adjusted pixel by pixel, without [`apply_filters`]'s table.
+#[cfg(test)]
+pub(crate) fn adjusted_one_by_one(p: &Pixmap, f: &ImageFilters) -> Pixmap {
+    let adjust = Adjust::new(f);
+    let mut out = p.clone();
+    for px in out.data_mut().as_chunks_mut::<4>().0 {
+        if let Some(rgb) = adjust.pixel(*px) {
+            px[..3].copy_from_slice(&rgb);
+        }
+    }
+    out
+}
+
+/// Bits of [`apply_filters`]'s table of the colours met: 64K slots, half a megabyte.
+const MEMO_BITS: u32 = 16;
+const MEMO_SLOTS: usize = 1 << MEMO_BITS;
+/// Images with fewer pixels than this are adjusted without the table (setting it up costs more).
+const MEMO_MIN_PIXELS: usize = 1 << 16;
+
+/// [`apply_filters`]'s adjustments, worked out for one set of filters.
+struct Adjust {
+    exposure: f32,
+    contrast: f32,
+    sat: f32,
+    temp: f32,
+    tint: f32,
+    hi: f32,
+    sh: f32,
+}
+
+impl Adjust {
+    fn new(f: &ImageFilters) -> Self {
+        Self {
+            exposure: f.exposure,
+            contrast: 1.0 + f.contrast.clamp(-1.0, 1.0),
+            sat: 1.0 + f.saturation.clamp(-1.0, 1.0),
+            temp: f.temperature.clamp(-1.0, 1.0) * 0.15,
+            tint: f.tint.clamp(-1.0, 1.0) * 0.15,
+            hi: f.highlights.clamp(-1.0, 1.0) * 0.3,
+            sh: f.shadows.clamp(-1.0, 1.0) * 0.3,
+        }
+    }
+
+    /// The adjusted premultiplied colour of premultiplied pixel `px`; `None` for a transparent
+    /// one (left as it is).
+    fn pixel(&self, px: [u8; 4]) -> Option<[u8; 3]> {
+        let a = f32::from(px[3]) / 255.0;
+        if a <= 0.0 {
+            return None;
+        }
+        let un = |i: usize| f32::from(px[i]) / 255.0 / a;
         let (mut r, mut g, mut b) = (un(0), un(1), un(2));
-        r *= exposure;
-        g *= exposure;
-        b *= exposure;
-        r = (r - 0.5) * contrast + 0.5;
-        g = (g - 0.5) * contrast + 0.5;
-        b = (b - 0.5) * contrast + 0.5;
+        if self.exposure != 0.0 {
+            [r, g, b] = exposed([r, g, b], self.exposure);
+        }
+        r = (r - 0.5) * self.contrast + 0.5;
+        g = (g - 0.5) * self.contrast + 0.5;
+        b = (b - 0.5) * self.contrast + 0.5;
         let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        r = l + (r - l) * sat;
-        g = l + (g - l) * sat;
-        b = l + (b - l) * sat;
-        r += temp;
-        b -= temp;
-        g += tint;
+        r = l + (r - l) * self.sat;
+        g = l + (g - l) * self.sat;
+        b = l + (b - l) * self.sat;
+        r += self.temp;
+        b -= self.temp;
+        g += self.tint;
         let l = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0);
-        let adj = hi * l * l + sh * (1.0 - l) * (1.0 - l);
+        let adj = self.hi * l * l + self.sh * (1.0 - l) * (1.0 - l);
         r += adj;
         g += adj;
         b += adj;
         let q = |c: f32| (c.clamp(0.0, 1.0) * a * 255.0).round() as u8;
-        let (qr, qg, qb) = (q(r), q(g), q(b));
-        if let Some(s) = px.get_mut(0..3) {
-            s.copy_from_slice(&[qr, qg, qb]);
-        }
+        Some([q(r), q(g), q(b)])
     }
 }
 
 /// Read an image's pixel size without keeping the decode.
 pub fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
-    reader.into_dimensions().ok()
+    craft_image_codecs::probe_size(bytes).ok()
 }
 
 /// `pm` with a transparent 1-pixel border.
@@ -448,13 +964,16 @@ fn padded_cache() -> &'static Mutex<PixmapCache> {
     C.get_or_init(|| Mutex::new(PixmapCache::default()))
 }
 
-/// `pm` with a transparent 1-pixel border (cached; a smaller copy of the image apart).
-pub fn padded(hash: &str, filters: &ImageFilters, profile: ColorProfile, pm: &Pixmap) -> Option<Arc<Pixmap>> {
+/// `pm` with a transparent 1-pixel border (cached; a smaller copy of the image apart). For the
+/// canvas (`preview`), `pm` may be a copy [`shown`] averaged from a larger one: an export passes
+/// by what the canvas padded and pads its own exact copy.
+pub fn padded(hash: &str, filters: &ImageFilters, profile: ColorProfile, pm: &Pixmap, preview: bool) -> Option<Arc<Pixmap>> {
     let key = (hash.to_string(), fkey(filters), profile, pm.width().max(pm.height()));
-    if let Some(p) = padded_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
+    let from = if preview { Reuse::AnyLarger } else { Reuse::Full };
+    if let Some(p) = padded_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_for(&key, from) {
         return Some(p);
     }
     let out = Arc::new(pad(pm)?);
-    padded_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, out.clone(), MAX_CACHED_BYTES);
+    padded_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert_for(key, out.clone(), from);
     Some(out)
 }

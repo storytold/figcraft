@@ -8,18 +8,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Cursor, Read};
 
+use crate::{FormatError, add_image};
+use craft_zip::{SeekableArchive, SeekableLimits};
 use figcraft_doc::color::{BlendMode, Color, ColorStop, Gradient, GradientKind, ImageScaleMode, Paint, PaintKind};
 use figcraft_doc::geom::{Affine, BezPath, Shape};
 use figcraft_doc::{
     AutoLayout, Blur, BoolOp, CellAlign, Collection, ContentAlign, CrossAlign, Document, Effect, EffectKind, GridAlign, GridKind, GridTrack, Guide,
     HConstraint, LayoutGrid, LayoutMode, LetterSpacing, LineHeight, MainAlign, MaskType, Mode, NodeId, NodeKind, Shadow, Sizing, StrokeAlign,
-    StrokeCap, StrokeJoin, Style, StyleKind, StyleRun, TextAlignH, TextAutoResize, TextCase, TextData, TextDecoration, TextStyle, VConstraint,
-    Variable, VariableType, VariableValue, VectorNetwork,
+    StrokeCap, StrokeJoin, Style, StyleKind, StyleRun, TextAlignH, TextAlignV, TextAutoResize, TextCase, TextData, TextDecoration, TextStyle,
+    VConstraint, Variable, VariableType, VariableValue, VectorNetwork,
 };
 use serde_json::Value;
-use zip::ZipArchive;
 
-use crate::{FormatError, add_image};
+type PenpotArchive<'a> = SeekableArchive<Cursor<&'a [u8]>>;
 
 mod embedded_fonts;
 mod export;
@@ -135,11 +136,12 @@ impl<R: Read> Read for BudgetReader<'_, R> {
 }
 
 /// Read a JSON archive member within the per-member decompression limit.
-fn json(z: &mut ZipArchive<Cursor<&[u8]>>, path: &str, budget: &mut InflateBudget) -> Result<Value, FormatError> {
-    let entry = z.by_name(path).map_err(|e| corrupt(format!("{path}: {e}")))?;
-    if entry.size() > MAX_JSON {
+fn json(z: &mut PenpotArchive<'_>, path: &str, budget: &mut InflateBudget) -> Result<Value, FormatError> {
+    let declared = z.declared_size(path).ok_or_else(|| corrupt(format!("{path}: missing ZIP member")))?;
+    if declared > MAX_JSON {
         return Err(corrupt(format!("JSON member too large: {path}")));
     }
+    let entry = z.open_entry(path, MAX_JSON).map_err(|e| corrupt(e.to_string()))?.ok_or_else(|| corrupt(format!("{path}: missing ZIP member")))?;
     let mut data = Vec::new();
     BudgetReader { inner: entry, budget }.take(MAX_JSON + 1).read_to_end(&mut data).map_err(|e| corrupt(e.to_string()))?;
     if data.len() as u64 > MAX_JSON {
@@ -149,14 +151,15 @@ fn json(z: &mut ZipArchive<Cursor<&[u8]>>, path: &str, budget: &mut InflateBudge
 }
 
 /// Read a shape JSON member within member and per-page decompression limits.
-fn shape_json(z: &mut ZipArchive<Cursor<&[u8]>>, path: &str, budget: &mut InflateBudget, page_budget: &mut u64) -> Result<Value, FormatError> {
-    let entry = z.by_name(path).map_err(|e| corrupt(format!("{path}: {e}")))?;
-    if entry.size() > MAX_JSON {
+fn shape_json(z: &mut PenpotArchive<'_>, path: &str, budget: &mut InflateBudget, page_budget: &mut u64) -> Result<Value, FormatError> {
+    let declared = z.declared_size(path).ok_or_else(|| corrupt(format!("{path}: missing ZIP member")))?;
+    if declared > MAX_JSON {
         return Err(corrupt(format!("JSON member too large: {path}")));
     }
-    if entry.size() > *page_budget {
+    if declared > *page_budget {
         return Err(corrupt("page shapes exceed byte budget"));
     }
+    let entry = z.open_entry(path, MAX_JSON).map_err(|e| corrupt(e.to_string()))?.ok_or_else(|| corrupt(format!("{path}: missing ZIP member")))?;
     let mut data = Vec::new();
     let max_read = (MAX_JSON + 1).min(*page_budget + 1);
     BudgetReader { inner: entry, budget }.take(max_read).read_to_end(&mut data).map_err(|e| corrupt(e.to_string()))?;
@@ -360,29 +363,35 @@ fn finish_masked_group(doc: &mut Document, group: NodeId, source: &Value, warnin
     }
 }
 
+fn open_archive(bytes: &[u8]) -> Result<PenpotArchive<'_>, FormatError> {
+    let limits = SeekableLimits {
+        max_entries: MAX_ENTRIES as u64,
+        max_metadata_bytes: MAX_ARCHIVE as u64,
+        // The Penpot budget also charges partial reads (embedded font signatures) and
+        // remembers an overflow that an optional-member caller might otherwise swallow.
+        max_total_bytes: u64::MAX,
+    };
+    let z = SeekableArchive::open(Cursor::new(bytes), limits).map_err(|e| match e {
+        craft_zip::Error::TooManyEntries { .. } => corrupt("too many ZIP members"),
+        _ => corrupt(format!("invalid ZIP: {e}")),
+    })?;
+    if let Some(name) = z.duplicate_names().next() {
+        return Err(corrupt(format!("duplicate ZIP member: {}", name.chars().take(200).collect::<String>())));
+    }
+    Ok(z)
+}
+
 /// Read one exported `.penpot` archive without touching the filesystem or running a converter.
 /// Returns native, editable FigCraft nodes plus notes about unsupported features.
 pub fn import(bytes: &[u8]) -> Result<(Document, Vec<String>), FormatError> {
     if bytes.len() > MAX_ARCHIVE {
         return Err(corrupt("archive exceeds 512 MiB"));
     }
-    let mut z = ZipArchive::new(Cursor::new(bytes)).map_err(|e| corrupt(format!("invalid ZIP: {e}")))?;
-    if z.len() > MAX_ENTRIES {
-        return Err(corrupt("too many ZIP members"));
-    }
-    // Reject oversized logical archives before decoding any JSON. This guards against ZIP bombs
-    // whose compressed size is innocuous but whose advertised uncompressed size is enormous.
+    let mut z = open_archive(bytes)?;
+    // Check declared totals and member paths before decoding any JSON.
     let mut expanded = 0_u64;
-    let mut names = BTreeSet::new();
     for index in 0..z.len() {
-        let member = z.by_index(index).map_err(|e| corrupt(e.to_string()))?;
-        // An importer never extracts members to disk, but ambiguous ZIP names can
-        // cause one member to be inspected and another member to be read by name.
-        // Reject duplicates and traversal instead of guessing which version is real.
-        let name = member.name();
-        if !names.insert(name.to_owned()) {
-            return Err(corrupt(format!("duplicate ZIP member: {}", name.chars().take(200).collect::<String>())));
-        }
+        let name = z.entry_name(index).map_err(|e| corrupt(e.to_string()))?.ok_or_else(|| corrupt("missing ZIP member"))?;
         if name.starts_with('/')
             || name.contains('\\')
             || name.split('/').any(|part| part == "." || part == "..")
@@ -390,10 +399,14 @@ pub fn import(bytes: &[u8]) -> Result<(Document, Vec<String>), FormatError> {
         {
             return Err(corrupt("unsafe ZIP member path"));
         }
-        expanded = expanded.saturating_add(member.size());
+        let (size, _) = z.entry_sizes(index).map_err(|e| corrupt(e.to_string()))?.ok_or_else(|| corrupt("missing ZIP member"))?;
+        expanded = expanded.saturating_add(size);
         if expanded > MAX_DECOMPRESSED {
             return Err(corrupt("ZIP contents exceed 1 GiB"));
         }
+        // The old indexing pass also rejected entries the decoder could not open,
+        // even when mapping the document would never request those members.
+        z.open_entry_index(index, MAX_DECOMPRESSED).map_err(|e| corrupt(e.to_string()))?.ok_or_else(|| corrupt("missing ZIP member"))?;
     }
     let mut inflate_budget = InflateBudget::new();
     let manifest = json(&mut z, "manifest.json", &mut inflate_budget)?;
@@ -413,7 +426,6 @@ pub fn import(bytes: &[u8]) -> Result<(Document, Vec<String>), FormatError> {
     let mut warnings = Vec::new();
     embedded_fonts::report(&mut z, &mut warnings, &mut inflate_budget);
     inflate_budget.check()?;
-    let mut image_keys: BTreeMap<String, String> = BTreeMap::new();
     let mut layer_count = 0;
     let mut image_bytes = 0usize;
     let mut svg_bytes = 0usize;
@@ -425,6 +437,8 @@ pub fn import(bytes: &[u8]) -> Result<(Document, Vec<String>), FormatError> {
             return Err(corrupt("invalid file UUID"));
         };
         let base = format!("files/{file_id}");
+        // Media records are scoped to this file, even when UUIDs repeat across files.
+        let mut image_keys = BTreeMap::new();
         let (masters, variant_names, component_sources) = component_masters(&mut z, &base, &mut inflate_budget);
         let file_header = json(&mut z, &format!("{base}.json"), &mut inflate_budget)
             .ok()
@@ -446,12 +460,12 @@ pub fn import(bytes: &[u8]) -> Result<(Document, Vec<String>), FormatError> {
         // The page index files are peers of the directories containing their layers.
         let prefix = format!("{base}/pages/");
         let page_names: Vec<String> = z
-            .file_names()
+            .names()
             .filter(|name| {
                 name.strip_prefix(&prefix).is_some_and(|part| part.len() == 41 && part.ends_with(".json") && part.get(..36).is_some_and(uuid))
             })
             .take(501)
-            .map(str::to_owned)
+            .map(std::borrow::Cow::into_owned)
             .collect();
         if page_names.len() > 500 {
             return Err(corrupt("too many pages"));
@@ -507,13 +521,13 @@ pub fn import(bytes: &[u8]) -> Result<(Document, Vec<String>), FormatError> {
             }
             let page_prefix = format!("{prefix}{page_id}/");
             let paths: Vec<String> = z
-                .file_names()
+                .names()
                 .filter(|name| {
                     name.strip_prefix(&page_prefix)
                         .is_some_and(|part| part.len() == 41 && part.ends_with(".json") && part.get(..36).is_some_and(uuid))
                 })
                 .take(MAX_LAYERS + 1)
-                .map(str::to_owned)
+                .map(std::borrow::Cow::into_owned)
                 .collect();
             if paths.len() > MAX_LAYERS {
                 return Err(corrupt("too many layers on a page"));
@@ -1031,6 +1045,7 @@ fn match_instance_tree(
             || a.hanging_list != b.hanging_list
             || a.max_lines != b.max_lines
             || a.features != b.features
+            || a.word_break != b.word_break
             || a.leading_trim != b.leading_trim
             || a.path != b.path
         {
@@ -1438,13 +1453,13 @@ fn bind_applied_tokens(doc: &mut Document, active_modes: &BTreeMap<String, Strin
 
 /// Import Penpot library colors as reusable native styles. Original design-token
 /// references are handled separately by `bind_applied_tokens` after shape import.
-fn import_document_colors(z: &mut ZipArchive<Cursor<&[u8]>>, base: &str, doc: &mut Document, warnings: &mut Vec<String>, budget: &mut InflateBudget) {
+fn import_document_colors(z: &mut PenpotArchive<'_>, base: &str, doc: &mut Document, warnings: &mut Vec<String>, budget: &mut InflateBudget) {
     let prefix = format!("{base}/colors/");
     let paths = z
-        .file_names()
+        .names()
         .filter(|name| name.strip_prefix(&prefix).is_some_and(|part| part.len() == 41 && part.ends_with(".json") && part.get(..36).is_some_and(uuid)))
         .take(2049)
-        .map(str::to_owned)
+        .map(std::borrow::Cow::into_owned)
         .collect::<Vec<_>>();
     if paths.len() > 2048 {
         warn(warnings, "Penpot color library exceeds 2048 swatches; truncated".into());
@@ -1482,7 +1497,7 @@ fn import_document_colors(z: &mut ZipArchive<Cursor<&[u8]>>, base: &str, doc: &m
 /// Keep original values on the text nodes: attaching a shared style automatically
 /// would override local formatting unless the source explicitly links it.
 fn import_typography_styles(
-    z: &mut ZipArchive<Cursor<&[u8]>>,
+    z: &mut PenpotArchive<'_>,
     base: &str,
     doc: &mut Document,
     warnings: &mut Vec<String>,
@@ -1491,10 +1506,10 @@ fn import_typography_styles(
     let mut custom_refs = Vec::new();
     let prefix = format!("{base}/typographies/");
     let paths: Vec<String> = z
-        .file_names()
+        .names()
         .filter(|name| name.strip_prefix(&prefix).is_some_and(|part| part.len() == 41 && part.ends_with(".json") && part.get(..36).is_some_and(uuid)))
         .take(2049)
-        .map(str::to_owned)
+        .map(std::borrow::Cow::into_owned)
         .collect();
     if paths.len() > 2048 {
         warn(warnings, "Penpot typography library exceeds 2048 entries; truncated".into());
@@ -2358,7 +2373,7 @@ fn import_themed_tokens(
 
 /// Import supported scalar tokens and retain their original source.
 fn import_token_variables(
-    z: &mut ZipArchive<Cursor<&[u8]>>,
+    z: &mut PenpotArchive<'_>,
     base: &str,
     doc: &mut Document,
     active_modes: &mut BTreeMap<String, String>,
@@ -2366,7 +2381,9 @@ fn import_token_variables(
     budget: &mut InflateBudget,
 ) -> Option<String> {
     let path = format!("{base}/tokens.json");
-    z.index_for_name(&path)?;
+    if !z.contains(&path) {
+        return None;
+    }
     let value = match json(z, &path, budget) {
         Ok(v) => v,
         Err(_) => {
@@ -2500,16 +2517,16 @@ fn report_design_system_limits(doc: &Document, warnings: &mut Vec<String>) {
 /// that original into a native FigCraft component. Copies are still independent layers until the
 /// Penpot override/source graph can be translated safely (see docs).
 fn component_masters(
-    z: &mut ZipArchive<Cursor<&[u8]>>,
+    z: &mut PenpotArchive<'_>,
     base: &str,
     budget: &mut InflateBudget,
 ) -> (BTreeMap<String, String>, BTreeMap<String, String>, BTreeMap<String, String>) {
     let prefix = format!("{base}/components/");
     let paths = z
-        .file_names()
+        .names()
         .filter(|name| name.strip_prefix(&prefix).is_some_and(|part| part.len() == 41 && part.ends_with(".json") && part.get(..36).is_some_and(uuid)))
         .take(10001)
-        .map(str::to_owned)
+        .map(std::borrow::Cow::into_owned)
         .collect::<Vec<_>>();
     let mut result = BTreeMap::new();
     let mut variant_names = BTreeMap::new();
@@ -2970,7 +2987,7 @@ fn svg_paint_ref(text: &str) -> Option<&str> {
 /// What importing a page's layers shares from layer to layer: the archive and the page's shapes,
 /// and the document, budgets and warnings they add to.
 struct LayerImport<'a, 'b> {
-    z: &'a mut ZipArchive<Cursor<&'b [u8]>>,
+    z: &'a mut PenpotArchive<'b>,
     base: &'a str,
     shapes: &'a BTreeMap<String, Value>,
     children_by_parent: &'a BTreeMap<String, Vec<String>>,
@@ -3014,7 +3031,9 @@ fn layer_kind(
         // This parsing crate must not depend on the higher-level SVG/render crates.
         "svg-raw" => NodeKind::Frame,
         "circle" | "ellipse" => NodeKind::Ellipse { start: 0.0, sweep: std::f64::consts::TAU, inner: 0.0 },
-        "path" if v.get("content").and_then(Value::as_array).is_some_and(Vec::is_empty) => NodeKind::Vector { network: VectorNetwork::default() },
+        "path" if v.get("content").and_then(Value::as_array).is_some_and(Vec::is_empty) => {
+            NodeKind::Vector { network: VectorNetwork::default().into() }
+        }
         "path" => match vector_bezpath(v, warnings) {
             Some(path) => {
                 let local = shape_matrix(v, x, y, w, h).inverse() * Affine::translate((x, y)) * path;
@@ -3028,14 +3047,14 @@ fn layer_kind(
                 let local = Affine::translate(-origin.to_vec2()) * local;
                 let network = VectorNetwork::from_path(&local);
                 vector_source = Some(local);
-                NodeKind::Vector { network }
+                NodeKind::Vector { network: network.into() }
             }
             None => {
                 warn(warnings, "A Penpot path could not be decoded; kept as a frame".into());
                 NodeKind::Frame
             }
         },
-        "text" => NodeKind::Text(text_node(v)),
+        "text" => NodeKind::Text(text_node(v).into()),
         other => {
             warn(warnings, format!("Unsupported Penpot layer type '{other}': imported as frame"));
             NodeKind::Frame
@@ -3235,11 +3254,13 @@ fn settle_text_fills(node: &mut figcraft_doc::Node, typ: &str) {
     if let NodeKind::Text(text) = &mut node.kind
         && let Some(paints) = uniform_text_fills(text)
     {
+        let text: &mut TextData = text;
         node.fills = paints;
         text.style.fills = None;
         for run in &mut text.runs {
             run.style.fills = None;
         }
+        text.runs.retain(|r| r.style != text.style);
     }
     if typ == "text" && node.fills.is_empty() {
         node.fills.push(Paint::solid(Color::BLACK));
@@ -3362,7 +3383,7 @@ impl LayerImport<'_, '_> {
             && let Some(path) = vector_source
             && let Some(node) = self.doc.node_mut(created)
         {
-            node.kind = NodeKind::Vector { network: filled_network(&path) };
+            node.kind = NodeKind::Vector { network: filled_network(&path).into() };
         }
         let svg = v.get("svgAttrs");
         let fill_rule = svg.and_then(|a| a.get("style")).and_then(|s| string(s, "fillRule")).or_else(|| svg.and_then(|a| string(a, "fillRule")));
@@ -3654,11 +3675,40 @@ fn text_style(v: &Value, base: &TextStyle) -> TextStyle {
     style
 }
 
+/// A text style's derived `Debug` text with every `-0.0` written as `0.0`, so two styles get the
+/// same key exactly when they compare equal: the importer's numbers are finite, and derived
+/// `PartialEq` and `Debug` differ only in that `-0.0 == 0.0` prints differently.
+fn style_key(style: &TextStyle) -> String {
+    let debug = format!("{style:?}");
+    let mut key = String::with_capacity(debug.len());
+    let (mut quoted, mut escaped) = (false, false);
+    for (i, c) in debug.char_indices() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                quoted = false;
+            }
+        } else if c == '"' {
+            quoted = true;
+        } else if c == '-'
+            && let Some(rest) = debug[i + 1..].strip_prefix("0.0")
+            && !rest.starts_with(|n: char| n.is_ascii_digit() || n == 'e')
+        {
+            continue;
+        }
+        key.push(c);
+    }
+    key
+}
+
 /// Penpot nests paragraphs, lines and character runs. Keep runs at Unicode character offsets;
 /// bytes would truncate multibyte characters when the user edits the resulting FigCraft text.
 fn text_node(v: &Value) -> TextData {
     let mut fragments: Vec<(String, Value)> = Vec::new();
-    fn own_style(v: &Value, inherited: &serde_json::Map<String, Value>) -> serde_json::Map<String, Value> {
+    fn own_style(v: &Value, inherited: &serde_json::Map<String, Value>, paragraph_sets_align: bool) -> serde_json::Map<String, Value> {
         // Text formatting can be declared on root, paragraph, span, or leaf.
         // Inherit explicit properties down the tree rather than losing them if
         // the actual text run only contains the `text` field.
@@ -3675,11 +3725,16 @@ fn text_node(v: &Value) -> TextData {
             "letterSpacing",
             "lineHeight",
             "fills",
-            "textAlign",
         ] {
             if let Some(value) = v.get(key) {
                 style.insert(key.into(), value.clone());
             }
+        }
+        // Penpot stores paragraph horizontal alignment on `paragraph` while child spans/leaves
+        // often carry a stale `"textAlign": "left"`. Block child `textAlign` only when the
+        // enclosing paragraph explicitly set its own `textAlign` (not merely inherited from root).
+        if !paragraph_sets_align && let Some(value) = v.get("textAlign") {
+            style.insert("textAlign".into(), value.clone());
         }
         if v.get("fills").is_none() && (v.get("fillColor").is_some() || v.get("fillColorGradient").is_some()) {
             let legacy: serde_json::Map<String, Value> =
@@ -3688,11 +3743,13 @@ fn text_node(v: &Value) -> TextData {
         }
         style
     }
-    fn walk(v: &Value, result: &mut Vec<(String, Value)>, depth: usize, inherited: &serde_json::Map<String, Value>) {
+    fn walk(v: &Value, result: &mut Vec<(String, Value)>, depth: usize, inherited: &serde_json::Map<String, Value>, paragraph_sets_align: bool) {
         if depth >= 64 || result.len() >= 10_000 {
             return;
         }
-        let style = own_style(v, inherited);
+        let is_para = string(v, "type") == Some("paragraph");
+        let style = own_style(v, inherited, paragraph_sets_align);
+        let child_paragraph_sets_align = paragraph_sets_align || (is_para && v.get("textAlign").is_some());
         if let Some(t) = string(v, "text") {
             result.push((t.chars().take(100_000).collect(), Value::Object(style.clone())));
         }
@@ -3702,12 +3759,12 @@ fn text_node(v: &Value) -> TextData {
                 if let Some(ended) = previous.take() {
                     result.push(("\n".into(), Value::Object(ended)));
                 }
-                walk(child, result, depth + 1, &style);
-                previous = Some(own_style(child, &style));
+                walk(child, result, depth + 1, &style, child_paragraph_sets_align);
+                previous = Some(own_style(child, &style, paragraph_sets_align));
             }
         } else {
             for child in list(v, "children") {
-                walk(child, result, depth + 1, &style);
+                walk(child, result, depth + 1, &style, child_paragraph_sets_align);
             }
         }
     }
@@ -3749,32 +3806,59 @@ fn text_node(v: &Value) -> TextData {
                 initial.insert(key.into(), value.clone());
             }
         }
-        walk(root, &mut fragments, 0, &initial);
+        walk(root, &mut fragments, 0, &initial, false);
     }
     let mut result = TextData::new(String::new());
-    // The first run may contain formatting that applies *only* to that run.
-    // Deriving the base style from it would leak e.g. its Bold weight into
-    // unrelated siblings. Only the common root style becomes the base.
-    result.style = text_style(&Value::Object(initial), &result.style);
+    let initial_style = text_style(&Value::Object(initial), &result.style);
     let root_style = fragments.first().map(|(_, s)| s.clone()).unwrap_or_else(|| v.clone());
+
+    // Resolve each fragment once, then promote the dominant (longest character count) style to
+    // `result.style` so Penpot texts whose `root` omits font/size/lineHeight do not leave
+    // `TextData.style` stuck at `Inter 12px` (while still keeping non-dominant runs accurate).
+    let mut resolved: Vec<(String, usize, TextStyle)> = Vec::new();
     let mut current = 0usize;
+    // Keyed by `style_key` (TextStyle has no Hash), so counting stays linear in the fragments
+    // however many distinct styles a file has: (first fragment, characters).
+    let mut counts: std::collections::HashMap<String, (usize, usize)> = std::collections::HashMap::new();
     for (piece, props) in fragments {
         let size = piece.chars().count();
         if size == 0 || current.saturating_add(size) > 100_000 {
             continue;
         }
-        let st = text_style(&props, &result.style);
+        let st = text_style(&props, &initial_style);
+        counts.entry(style_key(&st)).or_insert((resolved.len(), 0)).1 += size;
+        resolved.push((piece, size, st));
+        current += size;
+    }
+    let base_fills = initial_style.fills.clone();
+    let mut base_style = counts
+        .into_values()
+        .max_by_key(|&(first, total)| (total, first))
+        .and_then(|(first, _)| resolved.get(first))
+        .map(|(_, _, st)| st.clone())
+        .unwrap_or(initial_style);
+    // Keep original ancestor fills on the base style so fragments without explicit fills do not
+    // inherit a promoted fragment's color; uniform leaf fills still consolidate in `settle_text_fills`.
+    base_style.fills = base_fills;
+    result.style = base_style;
+    let mut pos = 0usize;
+    for (piece, size, st) in resolved {
         if st != result.style {
-            result.runs.push(StyleRun { start: current, end: current + size, style: st });
+            result.runs.push(StyleRun { start: pos, end: pos + size, style: st });
         }
         result.characters.push_str(&piece);
-        current += size;
+        pos += size;
     }
     result.align_h = match string(&root_style, "textAlign") {
         Some("center") => TextAlignH::Center,
         Some("right") => TextAlignH::Right,
         Some("justify") => TextAlignH::Justified,
         _ => TextAlignH::Left,
+    };
+    result.align_v = match v.get("content").and_then(|root| string(root, "verticalAlign")).or_else(|| string(v, "verticalAlign")) {
+        Some("center") | Some("middle") => TextAlignV::Middle,
+        Some("bottom") => TextAlignV::Bottom,
+        _ => TextAlignV::Top,
     };
     result.auto_resize = match string(v, "growType") {
         Some("fixed") => TextAutoResize::None,
@@ -4134,7 +4218,7 @@ fn effects(v: &Value, warnings: &mut Vec<String>) -> Vec<Effect> {
 
 /// Resolve a Penpot image fill through `media/<id>.json` -> `objects/<mediaId>.png|jpg`.
 fn paints(
-    z: &mut ZipArchive<Cursor<&[u8]>>,
+    z: &mut PenpotArchive<'_>,
     base: &str,
     shape: &Value,
     key: &str,
@@ -4169,10 +4253,7 @@ fn paints(
                     };
                     if let Some(obj) = object_id {
                         let p = format!("objects/{obj}.{extension}");
-                        let data = z.by_name(&p).ok().and_then(|f| {
-                            if f.size() > MAX_IMAGE {
-                                return None;
-                            }
+                        let data = z.open_entry(&p, MAX_IMAGE).ok().flatten().and_then(|f| {
                             let mut bytes = Vec::new();
                             BudgetReader { inner: f, budget: &mut *budget }.take(MAX_IMAGE + 1).read_to_end(&mut bytes).ok()?;
                             if bytes.len() as u64 > MAX_IMAGE || bytes.len() > MAX_TOTAL_IMAGES.saturating_sub(*image_bytes) {
@@ -4198,7 +4279,9 @@ fn paints(
                 // A Penpot image with keepAspectRatio=false stretches the full source
                 // rectangle into the layer. FigCraft's Crop mode with identity UV mapping
                 // is the native, editable representation (Fill would crop the edges).
-                let stretch = image.get("keepAspectRatio").and_then(Value::as_bool) == Some(false);
+                // Penpot writes the flag only when it keeps the aspect ratio, so an omitted
+                // one stretches too.
+                let stretch = image.get("keepAspectRatio").and_then(Value::as_bool) != Some(true);
                 let mut p = Paint::image(hash, if stretch { ImageScaleMode::Crop } else { ImageScaleMode::Fill });
                 if stretch && let PaintKind::Image(ref mut img) = p.kind {
                     img.crop = Some([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
@@ -4384,7 +4467,7 @@ mod tests {
             writer.write_all(b"[0,0]").unwrap();
         }
         let bytes = writer.finish().unwrap().into_inner();
-        let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+        let mut archive = open_archive(&bytes).unwrap();
         let mut budget = InflateBudget { json_values: 6, ..InflateBudget::new() };
         let mut page_bytes = MAX_PAGE_SHAPES_BYTES;
         assert_eq!(json(&mut archive, "tokens.json", &mut budget).unwrap(), serde_json::json!([0, 0]));
@@ -4433,8 +4516,8 @@ mod tests {
         assert!(dense.len() < MAX_JSON as usize);
         for index in 0..source.len() {
             let mut member = source.by_index(index).unwrap();
-            writer.start_file(member.name(), crate::json_options()).unwrap();
-            if member.name().ends_with(&format!("/{id}.json")) {
+            writer.start_file(member.name().expect("ZIP member name"), crate::json_options()).unwrap();
+            if member.name().expect("ZIP member name").ends_with(&format!("/{id}.json")) {
                 writer.write_all(dense.as_bytes()).unwrap();
             } else {
                 io::copy(&mut member, &mut writer).unwrap();
@@ -4492,14 +4575,14 @@ mod tests {
         z.start_file("shape.json", SimpleFileOptions::default()).unwrap();
         z.write_all(br#"{"id":"00000000-0000-0000-0000-000000000001","type":"rect"}"#).unwrap();
         let bytes = z.finish().unwrap().into_inner();
-        let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+        let mut archive = open_archive(&bytes).unwrap();
 
         let mut inflate_budget = InflateBudget::new();
         let mut page_budget = 10u64; // Too small for the shape JSON (~60 bytes)
         let res = shape_json(&mut archive, "shape.json", &mut inflate_budget, &mut page_budget);
         assert!(res.is_err());
 
-        let mut archive2 = ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+        let mut archive2 = open_archive(&bytes).unwrap();
         let mut inflate_budget2 = InflateBudget::new();
         let mut page_budget2 = 1000u64;
         let res2 = shape_json(&mut archive2, "shape.json", &mut inflate_budget2, &mut page_budget2);
@@ -4507,7 +4590,7 @@ mod tests {
         assert!(page_budget2 < 1000);
     }
     use std::io::Write;
-    use zip::write::SimpleFileOptions;
+    use zip::{ZipArchive, write::SimpleFileOptions};
 
     fn archive_with_shapes(shapes: &[(&str, Value)]) -> Vec<u8> {
         archive_with_components(shapes, &[])
@@ -4543,6 +4626,23 @@ mod tests {
             z.write_all(data.to_string().as_bytes()).unwrap();
         }
         z.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn import_allows_a_legacy_encoded_ancillary_zip_member() {
+        let id = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+        let bytes = archive_with_shapes(&[(id, serde_json::json!({"id":id,"type":"rect","name":"Imported rectangle","width":40,"height":25}))]);
+        let mut writer = zip::ZipWriter::new_append(Cursor::new(bytes)).unwrap();
+        // Unflagged CP437, as written by legacy ZIP tools: 0x82 is é.
+        writer.start_file_with_options(SimpleFileOptions::default().name(b"caf\x82.txt")).unwrap();
+        writer.write_all(b"Ancillary archive note").unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+
+        let mut archive = open_archive(&bytes).unwrap();
+        assert!((0..archive.len()).any(|i| archive.entry_name(i).unwrap().as_deref() == Some("café.txt")));
+        let (doc, warnings) = import(&bytes).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(doc.nodes().any(|node| node.name == "Imported rectangle"));
     }
 
     #[test]
@@ -4597,14 +4697,246 @@ mod tests {
         };
         assert_eq!(text.characters, "Strong normal");
         assert_eq!(text.style.font_family, "Inter");
+        assert_eq!(text.style.font_style, "Bold");
+        assert_eq!(text.style.font_size, 28.0);
         assert_eq!(text.align_h, TextAlignH::Center);
-        assert_eq!(text.runs.len(), 2);
-        assert_eq!((text.runs[0].start, text.runs[0].end), (0, 7));
-        assert_eq!(text.runs[0].style.font_style, "Bold");
-        assert_eq!(text.runs[0].style.font_size, 28.0);
-        assert_eq!((text.runs[1].start, text.runs[1].end), (7, 13));
-        assert_eq!(text.runs[1].style.font_style, "Regular");
-        assert_eq!(text.runs[1].style.font_size, 28.0);
+        assert_eq!(text.style_at(0).font_style, "Bold");
+        assert_eq!(text.style_at(0).font_size, 28.0);
+        assert_eq!(text.style_at(7).font_style, "Regular");
+        assert_eq!(text.style_at(7).font_size, 28.0);
+        assert_eq!(text.runs.len(), 1);
+        assert_eq!((text.runs[0].start, text.runs[0].end), (7, 13));
+    }
+
+    #[test]
+    fn penpot_218_text_reads_vertical_align_preserves_paragraph_align_over_leaf_and_promotes_dominant_style() {
+        let id_center = "cd000000-0000-0000-0000-000000000001";
+        let id_bottom = "cd000000-0000-0000-0000-000000000002";
+        let id_multi = "cd000000-0000-0000-0000-000000000003";
+        let centered = serde_json::json!({
+            "id": id_center, "type": "text", "name": "KeyHint", "x": 0, "y": 0, "width": 88, "height": 22, "growType": "fixed",
+            "content": {
+                "type": "root",
+                "verticalAlign": "center",
+                "children": [{
+                    "type": "paragraph-set",
+                    "children": [{
+                        "type": "paragraph",
+                        "textAlign": "center",
+                        "fontFamily": "Spectral",
+                        "fontSize": "13",
+                        "fontWeight": "700",
+                        "lineHeight": "1.2",
+                        "children": [{
+                            "text": "Nv. 1",
+                            "textAlign": "left",
+                            "fontFamily": "Spectral",
+                            "fontSize": "13",
+                            "fontWeight": "700",
+                            "fills": [{"fillColor": "#f4ead6", "fillOpacity": 1}]
+                        }]
+                    }]
+                }]
+            }
+        });
+        let bottom_right = serde_json::json!({
+            "id": id_bottom, "type": "text", "name": "EventFeed", "x": 0, "y": 0, "width": 300, "height": 40, "growType": "fixed",
+            "content": {
+                "type": "root",
+                "verticalAlign": "bottom",
+                "children": [{
+                    "type": "paragraph-set",
+                    "children": [{
+                        "type": "paragraph",
+                        "textAlign": "right",
+                        "fontFamily": "Spectral",
+                        "fontSize": "15",
+                        "fontWeight": "400",
+                        "children": [{
+                            "text": "+3 Pedra",
+                            "textAlign": "left",
+                            "fontFamily": "Spectral",
+                            "fontSize": "15",
+                            "fontWeight": "400"
+                        }]
+                    }]
+                }]
+            }
+        });
+        let multi = serde_json::json!({
+            "id": id_multi, "type": "text", "name": "RecipeLine", "x": 0, "y": 0, "width": 580, "height": 48, "growType": "fixed",
+            "content": {
+                "type": "root",
+                "verticalAlign": "top",
+                "children": [{
+                    "type": "paragraph-set",
+                    "children": [{
+                        "type": "paragraph",
+                        "textAlign": "left",
+                        "fontFamily": "Spectral",
+                        "fontSize": "13",
+                        "lineHeight": "1.2",
+                        "children": [
+                            {"text": "Completo: ", "fontWeight": "700"},
+                            {"text": "fissuras na máscara R com mistura procedural", "fontWeight": "400"}
+                        ]
+                    }]
+                }]
+            }
+        });
+        let (doc, warnings) = import(&archive_with_shapes(&[(id_center, centered), (id_bottom, bottom_right), (id_multi, multi)])).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let NodeKind::Text(t1) = &doc.nodes().find(|n| n.name == "KeyHint").unwrap().kind else { panic!("expected text") };
+        assert_eq!(t1.align_h, TextAlignH::Center);
+        assert_eq!(t1.align_v, TextAlignV::Middle);
+        assert_eq!(t1.style.font_family, "Spectral");
+        assert_eq!(t1.style.font_size, 13.0);
+        assert_eq!(t1.style.font_style, "Bold");
+        assert!(t1.runs.is_empty());
+
+        let NodeKind::Text(t2) = &doc.nodes().find(|n| n.name == "EventFeed").unwrap().kind else { panic!("expected text") };
+        assert_eq!(t2.align_h, TextAlignH::Right);
+        assert_eq!(t2.align_v, TextAlignV::Bottom);
+        assert_eq!(t2.style.font_family, "Spectral");
+        assert_eq!(t2.style.font_size, 15.0);
+
+        let NodeKind::Text(t3) = &doc.nodes().find(|n| n.name == "RecipeLine").unwrap().kind else { panic!("expected text") };
+        assert_eq!(t3.align_v, TextAlignV::Top);
+        assert_eq!(t3.style.font_family, "Spectral");
+        assert_eq!(t3.style.font_size, 13.0);
+        assert_eq!(t3.style.font_style, "Regular");
+        assert_eq!(t3.runs.len(), 1);
+        assert_eq!((t3.runs[0].start, t3.runs[0].end), (0, 10));
+        assert_eq!(t3.runs[0].style.font_style, "Bold");
+
+        // Round-trip back through Penpot export preserves align_v, align_h, and dominant style.
+        let exported = export::export(&doc).unwrap().0;
+        let (reimported, re_warnings) = import(&exported).unwrap();
+        assert!(re_warnings.is_empty(), "{re_warnings:?}");
+        let NodeKind::Text(rt1) = &reimported.nodes().find(|n| n.name == "KeyHint").unwrap().kind else { panic!("expected text") };
+        assert_eq!((rt1.align_h, rt1.align_v), (TextAlignH::Center, TextAlignV::Middle));
+        assert_eq!((rt1.style.font_family.as_str(), rt1.style.font_size), ("Spectral", 13.0));
+        let NodeKind::Text(rt2) = &reimported.nodes().find(|n| n.name == "EventFeed").unwrap().kind else { panic!("expected text") };
+        assert_eq!((rt2.align_h, rt2.align_v), (TextAlignH::Right, TextAlignV::Bottom));
+    }
+
+    #[test]
+    fn root_text_align_does_not_suppress_leaf_alignment() {
+        let id = "cd000000-0000-0000-0000-000000000005";
+        let shape = serde_json::json!({
+            "id": id, "type": "text", "name": "RootAlignLeafOverride", "x": 0, "y": 0, "width": 120, "height": 24,
+            "content": {
+                "type": "root",
+                "textAlign": "left",
+                "children": [{
+                    "type": "paragraph-set",
+                    "children": [{
+                        "type": "paragraph",
+                        "children": [{"text": "Centered", "textAlign": "center", "fontFamily": "Spectral", "fontSize": "14"}]
+                    }]
+                }]
+            }
+        });
+        let (doc, warnings) = import(&archive_with_shapes(&[(id, shape)])).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let NodeKind::Text(t) = &doc.nodes().find(|n| n.name == "RootAlignLeafOverride").unwrap().kind else { panic!("expected text") };
+        assert_eq!(t.align_h, TextAlignH::Center);
+    }
+
+    #[test]
+    fn dominant_style_promotion_preserves_unset_fragment_fills() {
+        let id_mixed = "cd000000-0000-0000-0000-000000000006";
+        let id_uniform = "cd000000-0000-0000-0000-000000000007";
+        let mixed = serde_json::json!({
+            "id": id_mixed, "type": "text", "name": "MixedFillText", "x": 0, "y": 0, "width": 120, "height": 24,
+            "content": {
+                "type": "root",
+                "children": [{
+                    "type": "paragraph-set",
+                    "children": [{
+                        "type": "paragraph",
+                        "fontFamily": "Spectral",
+                        "fontSize": "16",
+                        "children": [
+                            {"text": "Red", "fills": [{"fillColor": "#FF0000", "fillOpacity": 1.0}]},
+                            {"text": "X"}
+                        ]
+                    }]
+                }]
+            }
+        });
+        let uniform = serde_json::json!({
+            "id": id_uniform, "type": "text", "name": "UniformFillText", "x": 0, "y": 40, "width": 120, "height": 24,
+            "content": {
+                "type": "root",
+                "children": [{
+                    "type": "paragraph-set",
+                    "children": [{
+                        "type": "paragraph",
+                        "fontFamily": "Spectral",
+                        "fontSize": "16",
+                        "children": [
+                            {"text": "AllRed", "fills": [{"fillColor": "#FF0000", "fillOpacity": 1.0}]}
+                        ]
+                    }]
+                }]
+            }
+        });
+        let (doc, warnings) = import(&archive_with_shapes(&[(id_mixed, mixed), (id_uniform, uniform)])).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let mixed_node = doc.nodes().find(|n| n.name == "MixedFillText").unwrap();
+        assert_eq!(mixed_node.fills, vec![Paint::solid(Color::BLACK)]);
+        let NodeKind::Text(tm) = &mixed_node.kind else { panic!("expected text") };
+        assert_eq!(tm.style.font_family, "Spectral");
+        assert_eq!(tm.style.font_size, 16.0);
+        assert!(tm.style.fills.is_none());
+        assert_eq!(tm.runs.len(), 1);
+        assert_eq!((tm.runs[0].start, tm.runs[0].end), (0, 3));
+        assert_eq!(tm.runs[0].style.fills, Some(vec![Paint::solid(Color::from_hex("#FF0000").unwrap())]));
+
+        let uniform_node = doc.nodes().find(|n| n.name == "UniformFillText").unwrap();
+        assert_eq!(uniform_node.fills, vec![Paint::solid(Color::from_hex("#FF0000").unwrap())]);
+        let NodeKind::Text(tu) = &uniform_node.kind else { panic!("expected text") };
+        assert_eq!(tu.style.font_family, "Spectral");
+        assert!(tu.style.fills.is_none());
+        assert!(tu.runs.is_empty(), "uniform leaf fills consolidate onto node without leaving redundant runs");
+    }
+
+    #[test]
+    fn penpot_text_with_thousands_of_distinct_styles_keeps_the_longest_as_base() {
+        let id = "cd000000-0000-0000-0000-000000000004";
+        let mut leaves: Vec<Value> =
+            (0..5_000).map(|i| serde_json::json!({"text": "x", "fontSize": format!("{}", 10.0 + f64::from(i) / 100.0)})).collect();
+        leaves.insert(2_500, serde_json::json!({"text": "dominant run", "fontSize": "99"}));
+        let shape = serde_json::json!({
+            "id": id, "type": "text", "name": "ManyStyles", "x": 0, "y": 0, "width": 100, "height": 20,
+            "content": {"type": "root", "children": [{"type": "paragraph-set", "children": [{"type": "paragraph", "children": leaves}]}]}
+        });
+        let (doc, _) = import(&archive_with_shapes(&[(id, shape)])).unwrap();
+        let NodeKind::Text(t) = &doc.nodes().find(|n| n.name == "ManyStyles").unwrap().kind else { panic!("expected text") };
+        assert_eq!(t.style.font_size, 99.0);
+        assert_eq!(t.runs.len(), 5_000);
+        assert!(t.runs.iter().all(|r| r.style.font_size < 99.0));
+    }
+
+    #[test]
+    fn penpot_text_counts_negative_and_positive_zero_as_one_style() {
+        let id = "cd000000-0000-0000-0000-000000000005";
+        let shape = serde_json::json!({
+            "id": id, "type": "text", "name": "SignedZero", "x": 0, "y": 0, "width": 100, "height": 20,
+            "content": {"type": "root", "children": [{"type": "paragraph-set", "children": [{"type": "paragraph", "children": [
+                {"text": "aaaaa", "fontSize": "20", "letterSpacing": "0"},
+                {"text": "bbbbbbb", "fontSize": "30", "letterSpacing": "0"},
+                {"text": "ccccc", "fontSize": "20", "letterSpacing": "-0"}
+            ]}]}]}
+        });
+        let (doc, _) = import(&archive_with_shapes(&[(id, shape)])).unwrap();
+        let NodeKind::Text(t) = &doc.nodes().find(|n| n.name == "SignedZero").unwrap().kind else { panic!("expected text") };
+        // The two zero-spaced size-20 pieces (10 characters) outweigh the size-30 one (7).
+        assert_eq!(t.style.font_size, 20.0);
+        assert_eq!(t.runs.len(), 1);
     }
 
     #[test]
@@ -4737,6 +5069,8 @@ mod tests {
         let file = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
         let page = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
         let shape = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+        let omitted = "cccccccc-cccc-cccc-cccc-ccccccccccc1";
+        let kept = "cccccccc-cccc-cccc-cccc-ccccccccccc2";
         let media = "dddddddd-dddd-dddd-dddd-dddddddddddd";
         let object = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee";
         let entries: Vec<(String, Vec<u8>)> = vec![
@@ -4757,7 +5091,23 @@ mod tests {
             (
                 format!("files/{file}/pages/{page}/{ROOT_ID}.json"),
                 serde_json::to_vec(&serde_json::json!({
-                    "id":ROOT_ID,"type":"frame","shapes":[shape]
+                    "id":ROOT_ID,"type":"frame","shapes":[shape, omitted, kept]
+                }))
+                .unwrap(),
+            ),
+            (
+                format!("files/{file}/pages/{page}/{omitted}.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "id":omitted,"type":"rect","name":"Omitted","width":320,"height":200,
+                    "fills":[{"fillImage":{"id":media,"width":1,"height":1},"fillOpacity":1}]
+                }))
+                .unwrap(),
+            ),
+            (
+                format!("files/{file}/pages/{page}/{kept}.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "id":kept,"type":"rect","name":"Kept","width":320,"height":200,
+                    "fills":[{"fillImage":{"id":media,"width":1,"height":1,"keepAspectRatio":true},"fillOpacity":1}]
                 }))
                 .unwrap(),
             ),
@@ -4787,10 +5137,63 @@ mod tests {
         let (doc, warnings) = import(&bytes).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(doc.images.len(), 1);
-        let node = doc.nodes().find(|n| n.name == "Stretched").unwrap();
-        assert!(matches!(node.fills.first().map(|p| &p.kind), Some(PaintKind::Image(img))
-            if img.scale_mode == ImageScaleMode::Crop && img.crop == Some([1.0,0.0,0.0,1.0,0.0,0.0])));
+        for name in ["Stretched", "Omitted"] {
+            let node = doc.nodes().find(|n| n.name == name).unwrap();
+            assert!(
+                matches!(node.fills.first().map(|p| &p.kind), Some(PaintKind::Image(img))
+                if img.scale_mode == ImageScaleMode::Crop && img.crop == Some([1.0,0.0,0.0,1.0,0.0,0.0])),
+                "{name}"
+            );
+        }
+        let node = doc.nodes().find(|n| n.name == "Kept").unwrap();
+        assert!(matches!(node.fills.first().map(|p| &p.kind), Some(PaintKind::Image(img)) if img.scale_mode == ImageScaleMode::Fill));
         assert!(doc.validate().is_empty());
+    }
+
+    #[test]
+    fn image_fills_resolve_media_ids_within_each_penpot_file() {
+        use image::ImageEncoder;
+        use serde_json::json;
+
+        let page = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        let shape = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+        let media = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+        let first = "11111111-1111-1111-1111-111111111111";
+        let second = "22222222-2222-2222-2222-222222222222";
+        let mut writer = craft_penpot::Writer::new();
+        let manifest = craft_penpot::manifest("test", &[(first, "First", Value::Null), (second, "Second", Value::Null)]);
+        writer.add("manifest.json", &serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let mut expected = Vec::new();
+        for (file, name, object, rgb) in [
+            (first, "Red image", "33333333-3333-3333-3333-333333333333", [255, 0, 0]),
+            (second, "Blue image", "44444444-4444-4444-4444-444444444444", [0, 0, 255]),
+        ] {
+            let base = format!("files/{file}");
+            for (path, data) in [
+                (format!("{base}/pages/{page}.json"), json!({"id":page,"name":name,"index":0})),
+                (format!("{base}/pages/{page}/{ROOT_ID}.json"), json!({"id":ROOT_ID,"type":"frame","shapes":[shape]})),
+                (
+                    format!("{base}/pages/{page}/{shape}.json"),
+                    json!({"id":shape,"type":"image","name":name,"width":1,"height":1,"metadata":{"id":media}}),
+                ),
+                (format!("{base}/media/{media}.json"), json!({"id":media,"mtype":"image/png","mediaId":object})),
+            ] {
+                writer.add(&path, &serde_json::to_vec(&data).unwrap()).unwrap();
+            }
+            let mut png = Vec::new();
+            image::codecs::png::PngEncoder::new(&mut png).write_image(&rgb, 1, 1, image::ExtendedColorType::Rgb8).unwrap();
+            writer.add(&format!("objects/{object}.png"), &png).unwrap();
+            expected.push((name, png));
+        }
+        let (doc, warnings) = import(&writer.finish().unwrap()).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        for (name, bytes) in expected {
+            let layer = doc.nodes().find(|n| n.name == name && !n.fills.is_empty()).unwrap();
+            let PaintKind::Image(image) = &layer.fills[0].kind else {
+                panic!("expected an image fill for {name}");
+            };
+            assert_eq!(doc.images[&image.image].bytes().unwrap().as_slice(), bytes.as_slice(), "{name} should use its own file's image");
+        }
     }
 
     #[test]
@@ -4882,12 +5285,12 @@ mod tests {
             let mut e = z.by_index(i).unwrap();
             let mut content = Vec::new();
             e.read_to_end(&mut content).unwrap();
-            if e.name().ends_with(&format!("/{ROOT_ID}.json")) {
+            if e.name().expect("ZIP member name").ends_with(&format!("/{ROOT_ID}.json")) {
                 let mut v: Value = serde_json::from_slice(&content).unwrap();
                 v["shapes"] = serde_json::json!([one]);
                 content = serde_json::to_vec(&v).unwrap();
             }
-            members.push((e.name().to_string(), content));
+            members.push((e.name().expect("ZIP member name").to_string(), content));
         }
         drop(z);
         let cursor = Cursor::new(Vec::new());
@@ -5713,6 +6116,8 @@ mod tests {
         let n = doc.nodes().find(|n| n.name == "Styled").unwrap();
         if let NodeKind::Text(t) = &n.kind {
             assert_eq!(t.characters, "á😀B");
+            assert_eq!(t.style.font_family, "Inter");
+            assert_eq!(t.style.font_size, 20.0);
             assert_eq!(t.runs.len(), 2);
             assert_eq!((t.runs[0].start, t.runs[0].end), (0, 2));
             assert_eq!(t.runs[0].style.font_size, 20.0);

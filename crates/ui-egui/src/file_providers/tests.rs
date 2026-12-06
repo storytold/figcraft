@@ -62,7 +62,7 @@ fn replies_preserve_destination_and_admit_a_durable_resource_overwrite() {
     h.state().names.insert(uid, "old.figcraft".into());
     h.resolve_dialog(&request, "provider", "new.figcraft").unwrap();
     h.result(request, "saved".into(), "already-open".into()).unwrap();
-    assert_eq!(h.unbind_resource_aliases(new_owner, "already-open"), vec![uid]);
+    assert_eq!(h.unbind_resource_aliases(Some(new_owner), "already-open"), vec![uid]);
     assert!(h.bound_document("already-open").is_none());
     assert!(h.bound_filename(uid).is_none());
 }

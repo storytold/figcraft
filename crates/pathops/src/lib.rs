@@ -23,6 +23,9 @@ mod dash_cap_tests;
 mod dash_ends_tests;
 #[cfg(test)]
 mod dot_dash_tests;
+mod loose;
+#[cfg(test)]
+mod loose_tests;
 #[cfg(test)]
 mod ops_tests;
 mod points;
@@ -33,6 +36,11 @@ mod round_tests;
 mod rounded_side_strokes_tests;
 #[cfg(test)]
 mod sides_tests;
+#[cfg(test)]
+mod sliver_tests;
+pub mod trace;
+#[cfg(test)]
+mod trace_tests;
 pub mod width;
 #[cfg(test)]
 mod width_tests;
@@ -119,11 +127,34 @@ fn binary_by(a: &BezPath, b: &BezPath, rule: linesweeper::FillRule, op: lineswee
     let (a, b) = (closed(a), closed(b));
     budget::check([&a, &b])?;
     let contours = sweep(|| linesweeper::binary_op(&a, &b, rule, op).map_err(|_| PathOpsError::BadInput))?;
+    Ok(solid_contours(&contours))
+}
+
+/// The thinnest contour (mean width, document units) kept from a sweep: narrower ones are slivers
+/// the sweep leaves where two edges nearly coincide, a stray line with nothing inside (#1572).
+const MIN_CONTOUR_WIDTH: f64 = 1e-3;
+
+/// Does contour `path` enclose more than a sliver? Its length is measured along its control
+/// points: never shorter than the curve, and far cheaper than measuring the curve itself.
+fn solid(path: &BezPath) -> bool {
+    let length: f64 = path
+        .segments()
+        .map(|s| match s {
+            PathSeg::Line(l) => l.p0.distance(l.p1),
+            PathSeg::Quad(q) => q.p0.distance(q.p1) + q.p1.distance(q.p2),
+            PathSeg::Cubic(c) => c.p0.distance(c.p1) + c.p1.distance(c.p2) + c.p2.distance(c.p3),
+        })
+        .sum();
+    2.0 * path.area().abs() > MIN_CONTOUR_WIDTH * length
+}
+
+/// The sweep's contours as one path, slivers left out.
+fn solid_contours(contours: &linesweeper::topology::Contours) -> BezPath {
     let mut out = BezPath::new();
-    for c in contours.contours() {
+    for c in contours.contours().filter(|c| solid(&c.path)) {
         out.extend(c.path.elements().iter().copied());
     }
-    Ok(out)
+    out
 }
 
 /// Normalise a single path's winding (non-zero) into simple even-odd contours.
@@ -278,11 +309,7 @@ fn plain(path: &BezPath, even_odd: bool) -> BezPath {
     let rule = if even_odd { linesweeper::FillRule::EvenOdd } else { linesweeper::FillRule::NonZero };
     let swept = sweep(|| linesweeper::binary_op(path, &BezPath::new(), rule, linesweeper::BinaryOp::Union).map_err(|_| PathOpsError::BadInput));
     let Ok(contours) = swept else { return path.clone() };
-    let mut out = BezPath::new();
-    for c in contours.contours() {
-        out.extend(c.path.elements().iter().copied());
-    }
-    out
+    solid_contours(&contours)
 }
 
 /// [`faces`] of the closed, simple `paths`, swept with tolerance `eps`.
@@ -308,9 +335,9 @@ fn arrange(closed_paths: &[BezPath], eps: f64) -> Result<Vec<ArrangementFace>, P
         let all: Vec<&linesweeper::topology::Contour> = contours.contours().collect();
         // Each outer contour with its direct holes is one connected face (islands inside the
         // holes are faces of their own).
-        for (i, c) in all.iter().enumerate().filter(|(_, c)| c.outer) {
+        for (i, c) in all.iter().enumerate().filter(|(_, c)| c.outer && solid(&c.path)) {
             let mut path = c.path.clone();
-            for hole in all.iter().filter(|h| !h.outer && h.parent.map(|p| p.0) == Some(i)) {
+            for hole in all.iter().filter(|h| !h.outer && h.parent.map(|p| p.0) == Some(i) && solid(&h.path)) {
                 path.extend(hole.path.elements().iter().copied());
             }
             out.push(ArrangementFace { path, cover: cover.clone() });
@@ -402,25 +429,19 @@ pub fn stroke_outline_of(path: &BezPath, props: &StrokeProps, closed_shape: bool
         props
     };
     let w = props.weight;
+    let align = if closed_shape { props.align } else { StrokeAlign::Center };
+    // A network with lines that are not its fill's outline: only the outline is aligned.
+    if align != StrokeAlign::Center
+        && let Some(out) = net.and_then(|n| loose::outline(n, props, align))
+    {
+        return out;
+    }
     let styled = net.and_then(|n| points::Styled::new(n, props));
     // Centred at `width` (twice the weight for Inside/Outside, which clip half of it away).
-    let centred = |width: f64| match (&styled, &props.brush, props.profile()) {
-        (Some(st), ..) => st.outline(width, props),
-        (None, Some(b), _) => brush::outline(path, width, props, b).unwrap_or_else(|| stroke_center(path, width, props)),
-        (None, None, Some(p)) => width::variable_outline(path, width, props, p).unwrap_or_else(|| stroke_center(path, width, props)),
-        (None, None, None) => stroke_center(path, width, props),
-    };
-    let align = if closed_shape { props.align } else { StrokeAlign::Center };
+    let centred = |width: f64| centred(path, styled.as_ref(), width, props);
     // Inside/Outside clip against the shape's own fill, so an even-odd shape's holes stay holes.
     let even_odd = net.is_some_and(|n| n.regions.iter().any(|r| r.winding == WindingRule::EvenOdd));
-    let clip = |s: BezPath, op: linesweeper::BinaryOp| {
-        if even_odd {
-            // The stroke overlaps itself (non-zero): flatten it to even-odd contours first.
-            simplify(&s).and_then(|s| binary_by(&s, path, linesweeper::FillRule::EvenOdd, op)).unwrap_or(s)
-        } else {
-            binary(&s, path, op).unwrap_or(s)
-        }
-    };
+    let clip = |s: BezPath, op: linesweeper::BinaryOp| clip(s, path, even_odd, op);
     let mut out = match align {
         StrokeAlign::Center => centred(w),
         StrokeAlign::Inside => clip(centred(w * 2.0), linesweeper::BinaryOp::Intersection),
@@ -438,6 +459,28 @@ pub fn stroke_outline_of(path: &BezPath, props: &StrokeProps, closed_shape: bool
         }
     }
     out
+}
+
+/// The stroke of `path` on its centre at `width`: with the points' own caps and joins (`styled`),
+/// a brush or a width profile when it has one.
+fn centred(path: &BezPath, styled: Option<&points::Styled>, width: f64, props: &StrokeProps) -> BezPath {
+    match (styled, &props.brush, props.profile()) {
+        (Some(st), ..) => st.outline(width, props),
+        (None, Some(b), _) => brush::outline(path, width, props, b).unwrap_or_else(|| stroke_center(path, width, props)),
+        (None, None, Some(p)) => width::variable_outline(path, width, props, p).unwrap_or_else(|| stroke_center(path, width, props)),
+        (None, None, None) => stroke_center(path, width, props),
+    }
+}
+
+/// Stroke area `s` cut by `fill` (`op`: what is in both, or `s` without it). `s` is read non-zero,
+/// `fill` by its own rule.
+fn clip(s: BezPath, fill: &BezPath, even_odd: bool, op: linesweeper::BinaryOp) -> BezPath {
+    if even_odd {
+        // The stroke overlaps itself (non-zero): flatten it to even-odd contours first.
+        simplify(&s).and_then(|s| binary_by(&s, fill, linesweeper::FillRule::EvenOdd, op)).unwrap_or(s)
+    } else {
+        binary(&s, fill, op).unwrap_or(s)
+    }
 }
 
 /// End point and outward direction of an open path at its start or end.

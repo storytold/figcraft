@@ -43,6 +43,7 @@ fn start(dir: &std::path::Path) -> FigApp {
 /// Draw two frames (the first only sets the fonts up).
 fn frames(fig: &mut FigApp, ctx: &egui::Context) {
     for _ in 0..2 {
+        fig.before_input(ctx);
         ctx.run_ui(egui::RawInput::default(), |ui| fig.ui(ui)).textures_delta.clear();
     }
 }
@@ -51,7 +52,7 @@ fn frames(fig: &mut FigApp, ctx: &egui::Context) {
 fn plugins_are_kept_when_the_app_is_killed() {
     let dir = root("killed");
     let folder = plugin(&dir);
-    let ctx = egui::Context::default();
+    let ctx = figcraft_ui_egui::framework::headless_context();
     let mut fig = start(&dir);
     assert!(fig.run("plugin.import", json!({"path": folder.to_string_lossy()})).is_some());
     frames(&mut fig, &ctx);
@@ -115,6 +116,30 @@ fn quitting_keeps_the_preferences_and_ends_the_live_sessions() {
     assert_eq!(*left.lock().unwrap(), [joined["session"].as_u64().unwrap()], "the session was left");
     assert!(!fig.session.live.available(), "nothing is left to send on");
     assert_eq!(start(&dir).session.prefs.user_name, "Ada", "the preferences were kept");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #3029: two app windows open at once each keep the list they read at start. The one that quits
+/// last keeps the other's new recent files, and doesn't bring back one it removed itself.
+#[test]
+fn a_second_window_quitting_keeps_the_first_ones_recent_files() {
+    use crate::services::write_prefs;
+    let dir = root("recents");
+    // A window's session as it starts, without the interface: quitting only writes its preferences.
+    let window = || {
+        let mut s = Session::empty();
+        s.prefs = Desktop::load_from(Some(dir.clone()), Arc::new(Mutex::new(None))).prefs.unwrap_or_default();
+        s
+    };
+    let (old, new) = ("C:/designs/Old.figcraft".to_string(), "C:/designs/New.figcraft".to_string());
+    write_prefs(&dir, &figcraft_engine::Prefs { recent_files: vec![old.clone()], ..Default::default() });
+
+    let (mut a, mut b) = (window(), window());
+    a.execute("file.openRecent", &json!({"remove": old})).unwrap();
+    b.prefs.recent_files.insert(0, new.clone());
+    write_prefs(&dir, &b.prefs);
+    write_prefs(&dir, &a.prefs);
+    assert_eq!(window().prefs.recent_files, [new], "the other window's file stays; the removed one stays gone");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

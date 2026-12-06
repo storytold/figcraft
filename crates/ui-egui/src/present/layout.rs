@@ -101,10 +101,10 @@ fn body_outset(device: &str, size: Vec2, landscape: bool) -> (f32, f32, f32) {
 }
 
 /// Place the presented frame in `area`: on its device's screen (the whole device sized by the
-/// view's scale option), else the frame itself. Fit and 100% keep the chrome's padding from the
-/// edges; Fit never goes above 100%. What doesn't fit the window pans (`Presenter::pan`). The
-/// preview pane always fits. A responsive prototype's frame is first resized to the device's
-/// screen, or without a device to the whole area (shown at 100%).
+/// view's scale option), else the frame itself. Only Fit keeps the chrome's padding from the
+/// edges, and never goes above 100%; 100% takes the whole area. What doesn't fit the window pans
+/// (`Presenter::pan`). The preview pane always fits. A responsive prototype's frame is first
+/// resized to the device's screen, or without a device to the whole area (shown at 100%).
 pub(super) fn layout(p: &mut Presenter, area: Rect, chrome: Chrome) -> Option<Layout> {
     let settings = page_settings(p.doc.as_ref()?, p.current);
     let (device, landscape) = (settings.device(), settings.landscape());
@@ -121,7 +121,7 @@ pub(super) fn layout(p: &mut Presenter, area: Rect, chrome: Chrome) -> Option<La
     let view = if chrome.pane { PresentView::default() } else { p.view };
     // Custom sizes are just a screen: no body.
     let body = device.filter(|d| view.device_frame && !d.colors.is_empty());
-    let pad = if !fills && matches!(view.scale, PresentScale::Fit | PresentScale::Actual) { chrome.pad } else { 0.0 };
+    let pad = if !fills && view.scale == PresentScale::Fit { chrome.pad } else { 0.0 };
     let avail = area.shrink(pad);
     let (sw, sh) = device.map_or((frame.width(), frame.height()), |d| (d.width, d.height));
     // The screen of `(sw, sh)` at `scale`, the body's outsets around it and the whole size.
@@ -200,6 +200,12 @@ pub(super) struct Chrome {
     /// The player may take keys (the pane only while hovered, and never while the editor is
     /// typing: text on the canvas or in a field).
     pub(super) keys: bool,
+    /// The window only presents ([`crate::view_only`]): there is no editor to close to, and
+    /// nothing the player offers changes the file (no device or responsive choice, no comments).
+    pub(super) view_only: bool,
+    /// The pane's pop-out button: `None` where the preview can't have a window of its own, else
+    /// whether it is in one now.
+    pub(super) pop: Option<bool>,
 }
 
-pub(super) const FULL: Chrome = Chrome { pane: false, bar_h: 40.0, pad: 32.0, round: 0, keys: true };
+pub(super) const FULL: Chrome = Chrome { pane: false, bar_h: 40.0, pad: 32.0, round: 0, keys: true, view_only: false, pop: None };

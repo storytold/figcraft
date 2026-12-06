@@ -82,6 +82,29 @@ impl Status {
     }
 }
 
+/// Where your changes stand on their way to the server of a session you joined or published
+/// (`collab.peers`' `upload`). Saved only once the server has confirmed them: a connection that
+/// is up, or a file saved on this computer, says nothing about it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "stage")]
+pub enum Upload {
+    /// Getting the file ready to publish.
+    Preparing,
+    /// Bytes going out: `sent` of `total` written to the connection (the desktop app and the MCP
+    /// server measure them; the browser can't, and goes straight to [`Upload::Waiting`]).
+    Uploading { sent: u64, total: u64 },
+    /// Sent; the server hasn't confirmed `changes` of your edits yet (0 for a file being
+    /// published).
+    Waiting { changes: usize },
+    /// The server has everything you did ([`Live::confirmed_at`](super::Live::confirmed_at) says
+    /// since when).
+    Saved,
+    /// The connection dropped and is being tried again; `changes` the server hasn't confirmed.
+    Retrying { attempt: u32, changes: usize },
+    /// It stopped (`reason`): what the server hadn't confirmed isn't on it.
+    Failed { reason: String },
+}
+
 /// Your part in the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -296,6 +319,12 @@ pub enum Event {
     },
     /// The document is on the server (`collab.publish`); joining it follows.
     Published(Published),
+    /// Bytes of your changes (or the file being published) the connection has `sent` of the
+    /// `total` handed to it since it last had none waiting; `(0, 0)`: none waiting.
+    Upload {
+        sent: u64,
+        total: u64,
+    },
     /// The published file is shared (`collab.share`): the links and codes others join with, or
     /// why the server made none.
     Shared(std::result::Result<Shared, String>),
@@ -334,6 +363,12 @@ pub enum NetRequest {
     /// Ask the server at `server` about its hosting and, with a file's owner token, manage that
     /// file ([`LiveLink::hosting`]).
     Hosting { server: String, file: String, owner: String, req: Option<Admin> },
+    /// A web page or picture at `url` (`http` or `https`), for a link card's preview
+    /// ([`LiveLink::web`]).
+    Web { url: String },
+    /// A plugin's request to an address its manifest allows (`https`, `GET` or `HEAD`), with no
+    /// redirects followed ([`LiveLink::http`]).
+    Http { url: String, method: String },
 }
 
 impl NetRequest {
@@ -343,6 +378,8 @@ impl NetRequest {
             NetRequest::Plugins { .. } => crate::plugin_directory::NO_DIRECTORY,
             NetRequest::Library { .. } | NetRequest::Upload(_) => NO_TEAM_LIBRARIES,
             NetRequest::Hosting { .. } | NetRequest::Share { .. } => NO_HOSTING,
+            NetRequest::Web { .. } => NO_WEB,
+            NetRequest::Http { .. } => NO_HTTP,
         }
     }
 
@@ -354,6 +391,8 @@ impl NetRequest {
             NetRequest::Upload(_) => |why| NetReply::Upload(Err(why)),
             NetRequest::Hosting { .. } => |why| NetReply::Hosting(Err(why)),
             NetRequest::Share { .. } => |why| NetReply::Share(Err(why)),
+            NetRequest::Web { .. } => |why| NetReply::Web(Err(why)),
+            NetRequest::Http { .. } => |why| NetReply::Http(Err(why)),
         }
     }
 
@@ -371,6 +410,8 @@ impl NetRequest {
             (NetRequest::Share { server: a, file: f, create: x, .. }, NetRequest::Share { server: b, file: g, create: y, .. }) => {
                 a == b && f == g && x == y
             }
+            (NetRequest::Web { url: a }, NetRequest::Web { url: b }) => a == b,
+            (NetRequest::Http { url: a, method: x }, NetRequest::Http { url: b, method: y }) => a == b && x == y,
             _ => false,
         }
     }
@@ -386,10 +427,39 @@ pub enum NetReply {
     Upload(std::result::Result<Published, String>),
     /// What the server says about its hosting, and its answer to the request, if one was sent.
     Hosting(std::result::Result<(HostInfo, Option<AdminReply>), String>),
+    Web(std::result::Result<WebPage, String>),
+    Http(std::result::Result<HttpResponse, String>),
 }
 
 /// What a session without the network says about servers' hosting.
 pub const NO_HOSTING: &str = "publishing to a server needs the desktop app or the MCP server";
+/// What a session that doesn't fetch web pages says (the browser build, scripts without the network).
+pub const NO_WEB: &str = "link previews need the desktop app";
+/// The most of a web page or picture [`LiveLink::web`] reads.
+pub const MAX_WEB_BYTES: usize = 4 << 20;
+
+/// What a session without plugin web requests says (the browser build, scripts without the network).
+pub const NO_HTTP: &str = "plugin web requests need the desktop app";
+
+/// A plugin's web response ([`LiveLink::http`]): its status, the content type and redirect target
+/// it names, and (at most [`MAX_WEB_BYTES`] of) its body.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub content_type: String,
+    /// The `Location` of a redirect (which isn't followed), else empty.
+    pub location: String,
+    pub body: Vec<u8>,
+}
+
+/// What [`LiveLink::web`] read: where it ended up after redirects, what it says it is and (at most
+/// [`MAX_WEB_BYTES`] of) its body.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WebPage {
+    pub url: String,
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
 
 /// Which network interface a hosted session listens on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -446,6 +516,18 @@ pub trait LiveLink: Send {
     fn can_host(&self) -> bool {
         true
     }
+    /// Whether `link` names a collaboration server in the automation allowlist.
+    ///
+    /// Implementations must parse the invite and compare its endpoint; a string-prefix check
+    /// would let a crafted invite bypass the file/network boundary.
+    fn automation_join_allowed(&self, _link: &str, _allowed_servers: &[String]) -> bool {
+        false
+    }
+    /// Whether the server address `server` (its key, if any, aside) is in the automation
+    /// allowlist, for publishing a file to it. The same parsing as joins: never a string prefix.
+    fn automation_server_allowed(&self, _server: &str, _allowed_servers: &[String]) -> bool {
+        false
+    }
     /// Start hosting session `session` for `opts.doc`.
     fn host(&mut self, session: SessionId, opts: HostOptions) -> std::result::Result<SessionInfo, String>;
     /// Start joining the session behind an invite link, as session `session`. Errors are for
@@ -484,6 +566,15 @@ pub trait LiveLink: Send {
     fn plugins(&mut self, _server: &str, _req: PluginReq) -> std::result::Result<PluginReply, String> {
         Err(crate::plugin_directory::NO_DIRECTORY.into())
     }
+    /// Read the web page or picture at `url` ([`NetRequest::Web`]); waits, a few seconds at most.
+    fn web(&mut self, _url: &str) -> std::result::Result<WebPage, String> {
+        Err(NO_WEB.into())
+    }
+    /// A plugin's `method` request to `url` ([`NetRequest::Http`]); waits, a few seconds at most.
+    /// The caller has checked both against the plugin's manifest.
+    fn http(&mut self, _url: &str, _method: &str) -> std::result::Result<HttpResponse, String> {
+        Err(NO_HTTP.into())
+    }
     /// What the server at `server` says about its hosting, and with a file's owner token
     /// (`file` and `owner`) its answer to `req` about that file; waits for the server. Errors
     /// never echo the token.
@@ -508,6 +599,8 @@ pub trait LiveLink: Send {
             NetRequest::Library { link, req } => NetReply::Library(self.library(&link, req)),
             NetRequest::Upload(o) => NetReply::Upload(self.upload(o)),
             NetRequest::Hosting { server, file, owner, req } => NetReply::Hosting(self.hosting(&server, &file, &owner, req)),
+            NetRequest::Web { url } => NetReply::Web(self.web(&url)),
+            NetRequest::Http { url, method } => NetReply::Http(self.http(&url, &method)),
         }
     }
     /// Send `req` on a thread of its own and return at once: the answer arrives as [`Event::Net`]

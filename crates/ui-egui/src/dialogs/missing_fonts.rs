@@ -5,9 +5,13 @@
 //! A family the font store has (Google Fonts, Noto) gets a Download button (#754): the first
 //! one asks the user to turn downloading on, then `font.download` installs it on a thread of its
 //! own, and once it's installed the file's text fits the real font and the family leaves the list.
+//! Picking such a family from a font menu ([`fetch`]) opens the window on its download.
+//!
+//! It also lists the fonts installed in another version than the one the file recorded when it
+//! was saved (#1025), whose text may wrap or space differently here.
 
 use egui::RichText;
-use figcraft_engine::fonts::{Download, Missing, allow_downloads, downloads, downloads_allowed, missing};
+use figcraft_engine::fonts::{Download, FontMatch, Missing, UsedFont, allow_downloads, downloads, downloads_allowed, missing, source, used};
 use serde_json::{Value, json};
 
 use crate::FigApp;
@@ -19,6 +23,8 @@ pub struct Shown {
     /// The document it lists: the window goes when that document closes.
     pub uid: u64,
     pub families: Vec<Missing>,
+    /// Fonts installed in another version than the file was saved with.
+    pub other_versions: Vec<UsedFont>,
     /// Asked for before the installed fonts were indexed: the list comes once they are.
     pub indexing: bool,
     /// The family whose Download asks the user to turn downloading fonts on.
@@ -27,15 +33,19 @@ pub struct Shown {
 
 impl Shown {
     pub fn new(uid: u64, families: Vec<Missing>, indexing: bool) -> Self {
-        Self { uid, families, indexing, consent: None }
+        Self { uid, families, other_versions: Vec::new(), indexing, consent: None }
     }
 
     pub fn inspect(&self) -> Value {
-        json!({
+        let mut shown = json!({
             "families": self.families.iter().map(|m| json!({"family": m.family, "layers": m.layers, "source": m.source})).collect::<Vec<_>>(),
             "indexing": self.indexing,
             "consent": self.consent,
-        })
+        });
+        if !self.other_versions.is_empty() {
+            shown["otherVersions"] = self.other_versions.iter().map(|u| json!({"family": u.recorded.family, "style": u.recorded.style})).collect();
+        }
+        shown
     }
 }
 
@@ -56,8 +66,9 @@ pub fn check_later(app: &mut FigApp, command: &str, result: Option<&Value>) {
 fn list(app: &mut FigApp, uid: u64) -> Option<Vec<Missing>> {
     let ds = app.session.docs.iter().find(|d| d.uid == uid)?;
     let families = missing(&ds.doc);
+    let other_versions = used(&ds.doc).into_iter().filter(|u| u.matches() == FontMatch::OtherVersion).collect();
     let consent = app.ui.missing_fonts.as_mut().filter(|m| m.uid == uid).and_then(|m| m.consent.take());
-    app.ui.missing_fonts = Some(Shown { consent, ..Shown::new(uid, families.clone(), false) });
+    app.ui.missing_fonts = Some(Shown { consent, other_versions, ..Shown::new(uid, families.clone(), false) });
     Some(families)
 }
 
@@ -97,7 +108,7 @@ fn list_when_known(app: &mut FigApp) {
         }
         if !app.ui.font_checks.is_empty() && app.ui.import_report.is_none() && app.ui.missing_fonts.is_none() {
             let uid = app.ui.font_checks.remove(0);
-            if list(app, uid).is_some_and(|f| f.is_empty()) {
+            if list(app, uid).is_some_and(|f| f.is_empty()) && app.ui.missing_fonts.as_ref().is_some_and(|m| m.other_versions.is_empty()) {
                 app.ui.missing_fonts = None;
             }
         }
@@ -143,6 +154,9 @@ fn body(ui: &mut egui::Ui, t: &Tokens, shown: &Shown) -> Clicks {
             }
         });
     }
+    if !shown.indexing && !shown.other_versions.is_empty() {
+        other_versions(ui, t, &shown.other_versions);
+    }
     if shown.consent.is_some() {
         clicks.consent = consent_prompt(ui, t);
     }
@@ -151,15 +165,30 @@ fn body(ui: &mut egui::Ui, t: &Tokens, shown: &Shown) -> Clicks {
     clicks
 }
 
-/// Download starts at once while downloading is on, else asks the user first; their Allow turns
-/// it on (the only place that does) and starts it.
+/// The user picked `family` from a font menu: one the font store has that isn't installed
+/// downloads as its Download button would, in the window for the file in front (its progress
+/// shows there).
+pub fn fetch(app: &mut FigApp, family: &str) {
+    if !figcraft_text::has_family(family) && source(family).is_some() {
+        request(app);
+        download(app, family.to_string());
+    }
+}
+
+/// Download starts at once while downloading is on, else asks the user first.
+fn download(app: &mut FigApp, family: String) {
+    if downloads_allowed() {
+        start(app, &family);
+    } else if let Some(shown) = app.ui.missing_fonts.as_mut() {
+        shown.consent = Some(family);
+    }
+}
+
+/// Download (see [`download`]); the user's Allow turns downloading on (the only place that does)
+/// and starts it.
 fn act(app: &mut FigApp, clicks: Clicks) {
     if let Some(family) = clicks.download {
-        if downloads_allowed() {
-            start(app, &family);
-        } else if let Some(shown) = app.ui.missing_fonts.as_mut() {
-            shown.consent = Some(family);
-        }
+        download(app, family);
     }
     let Some(allow) = clicks.consent else { return };
     let Some(family) = app.ui.missing_fonts.as_mut().and_then(|m| m.consent.take()) else { return };
@@ -198,6 +227,50 @@ fn row(ui: &mut egui::Ui, t: &Tokens, m: &Missing, job: Option<&Download>) -> bo
         ui.add(egui::Label::new(RichText::new(error).color(t.danger).font(regular(11.0))).wrap());
     }
     clicked
+}
+
+/// The fonts installed in another version than the file was saved with: each with the version
+/// (or face) the file recorded and the one here.
+fn other_versions(ui: &mut egui::Ui, t: &Tokens, fonts: &[UsedFont]) {
+    ui.add_space(10.0);
+    crate::widgets::separator(ui);
+    ui.add_space(6.0);
+    ui.label(RichText::new(tr("Other versions installed")).strong());
+    ui.add(
+        egui::Label::new(
+            RichText::new(tr(
+                "This computer has other versions of these fonts than the file was saved with, so their text may wrap or space differently.",
+            ))
+            .color(t.text_secondary)
+            .font(regular(11.0)),
+        )
+        .wrap(),
+    );
+    ui.add_space(6.0);
+    egui::ScrollArea::vertical().id_salt("other_font_versions").max_height(160.0).show(ui, |ui| {
+        for u in fonts {
+            let r = &u.recorded;
+            let here = u.here.as_ref();
+            // The field that differs: the versions, else the PostScript names (same version).
+            let here_version = here.and_then(|h| h.version.as_ref());
+            let (saved, installed) = if r.version.as_ref() == here_version {
+                (r.postscript.as_ref(), here.and_then(|h| h.postscript.as_ref()))
+            } else {
+                (r.version.as_ref(), here_version)
+            };
+            let shown = |v: Option<&String>| v.cloned().unwrap_or_else(|| tr("an unknown version").to_string());
+            let (saved, installed) = (shown(saved), shown(installed));
+            ui.label(RichText::new(format!("{} {}", r.family, r.style)).strong());
+            ui.add(
+                egui::Label::new(
+                    RichText::new(trf("Saved with {saved}; this computer has {installed}", &[("saved", &saved), ("installed", &installed)]))
+                        .color(t.text_secondary)
+                        .font(regular(11.0)),
+                )
+                .wrap(),
+            );
+        }
+    });
 }
 
 /// Asks the user to turn downloading fonts on (the setting every Craft app shares): `Some(true)`

@@ -91,6 +91,26 @@ fn word_selection_classes() {
     assert_eq!(sel(&s), (19, 19), "carets clamp to the text");
 }
 
+/// Thai vowels and tone marks belong to their letter's word: Alt+Arrow, Alt+Backspace and
+/// double-click don't stop at them.
+#[test]
+fn thai_marks_belong_to_their_word() {
+    let (mut s, id) = setup("กี่ปี น้ำ");
+    begin(&mut s, id, Some(0), false).unwrap();
+    key(&mut s, "Right", false, true, false).unwrap();
+    assert_eq!(sel(&s), (5, 5), "past กี่ปี, not at its tone mark");
+    select_word(&mut s, 1).unwrap();
+    assert_eq!(sel(&s), (0, 5), "double-click on the vowel selects the word");
+    select_word(&mut s, 8).unwrap();
+    assert_eq!(sel(&s), (6, 9));
+    set_caret(&mut s, 9, false).unwrap();
+    key(&mut s, "Left", false, true, false).unwrap();
+    assert_eq!(sel(&s), (6, 6));
+    key(&mut s, "Backspace", false, true, false).unwrap();
+    assert_eq!(data(&s, id).characters, "น้ำ", "the whole word before the caret goes, marks and all");
+    end(&mut s).unwrap();
+}
+
 #[test]
 fn keyboard_navigation_and_extension() {
     let (mut s, id) = setup("one two\nthree");
@@ -208,6 +228,12 @@ fn text_commands_apply_to_edited_range() {
     assert_eq!(data(&s, id).list, ListStyle::Numbered);
     // Every Text-menu command runs while editing.
     for item in crate::catalog::MENU.iter().filter(|i| i.id.starts_with("text.")) {
+        // Replace math with result refuses text that isn't math, and editing goes on.
+        if item.id == "text.calculate" {
+            assert!(s.execute(item.id, &json!({})).is_err());
+            assert!(crate::textedit::selected_range(&s).is_some());
+            continue;
+        }
         let p = if item.id == "text.link" { json!({"url": "u"}) } else { json!({}) };
         if crate::find_command(item.id).is_some() {
             s.execute(item.id, &p).unwrap_or_else(|e| panic!("{}: {e}", item.id));
@@ -568,4 +594,53 @@ fn an_empty_ime_commit_ends_the_composition_without_inserting_text() {
     assert_eq!(s.ds().unwrap().revision, revision);
     end(&mut s).unwrap();
     assert_eq!(insert_ime_commit(&mut s, "").unwrap(), ImeInsertion::Nothing);
+}
+
+#[test]
+fn rich_text_pastes_its_runs_and_drops_a_link_to_a_style_this_file_lacks() {
+    let (mut s, id) = setup("ab");
+    begin(&mut s, id, Some(2), false).unwrap();
+    let mut bold = data(&s, id).style.clone();
+    bold.font_style = "Bold".into();
+    bold.style_id = Some("from another file".into());
+    let plain = data(&s, id).style.clone();
+    insert_rich(&mut s, &RichText { text: "XY".into(), spans: vec![(0, 1, bold), (1, 2, plain)], images: Default::default() }).unwrap();
+    let t = data(&s, id);
+    assert_eq!(t.characters, "abXY");
+    assert_eq!(t.style_at(2).font_style, "Bold");
+    assert_eq!(t.style_at(2).style_id, None, "a link to a style this file doesn't have");
+    assert_eq!(t.style_at(3).font_style, "Regular");
+    assert_eq!(sel(&s), (4, 4));
+    set_caret(&mut s, 2, false).unwrap();
+    set_caret(&mut s, 4, true).unwrap();
+    let copied = selected_rich_text(&s).unwrap();
+    assert_eq!(copied.text, "XY");
+    assert_eq!(copied.spans.iter().map(|(a, b, st)| (*a, *b, st.font_style.as_str())).collect::<Vec<_>>(), [(0, 1, "Bold"), (1, 2, "Regular")]);
+}
+
+#[test]
+fn copied_characters_bring_the_image_their_fill_uses_into_another_file() {
+    let (mut source, id) = setup("ab");
+    let data = figcraft_doc::ImageData::new(std::sync::Arc::new(vec![1, 2, 3]), 2, 2);
+    {
+        let doc = source.doc_mut().unwrap();
+        doc.images.insert("pic".into(), data.clone());
+        doc.get_mut(id).unwrap().fills = vec![figcraft_color::Paint::image("pic", figcraft_color::ImageScaleMode::Fill)];
+    }
+    begin(&mut source, id, Some(0), false).unwrap();
+    set_caret(&mut source, 2, true).unwrap();
+    let copied = selected_rich_text(&source).unwrap();
+    let (mut s, target) = setup("cd");
+    begin(&mut s, target, Some(2), false).unwrap();
+    insert_rich(&mut s, &copied).unwrap();
+    assert_eq!(s.doc().unwrap().images.get("pic"), Some(&data), "the run's image fill resolves here");
+}
+
+#[test]
+fn copied_text_layers_join_one_per_line_with_their_runs_in_place() {
+    let (mut s, first) = setup("ab");
+    let second = crate::params::id_of(&s.execute("text.create", &json!({"text": "cdé", "x": 0, "y": 50})).unwrap()["id"]).unwrap();
+    let joined = layers_rich_text(s.doc().unwrap(), &[first, second]).unwrap();
+    assert_eq!(joined.text, "ab\ncdé");
+    assert_eq!(joined.spans.iter().map(|(a, b, _)| (*a, *b)).collect::<Vec<_>>(), [(0, 2), (3, 6)]);
 }

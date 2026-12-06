@@ -56,14 +56,20 @@ pub(crate) enum VGesture {
         start_angle: f64,
         angle: f64,
     },
+    /// Bend tool on a segment: a drag past the click slop from `start` (the press, on the page)
+    /// bends it.
     BendSegment {
         seg: usize,
         t: f64,
+        start: Point,
+        moved: bool,
     },
-    /// Bend tool on a point: drag pulls out handles, a click on a smooth point sharpens it.
+    /// Bend tool on a point: a drag past the click slop from `start` (the press, on the page)
+    /// pulls out handles; a click (wobble included) on a smooth point sharpens it.
     BendVertex {
         v: usize,
         origin: Point,
+        start: Point,
         moved: bool,
         smooth: bool,
     },
@@ -392,6 +398,15 @@ impl Session {
             (VTool::Bend, _) => Cursor::Pen(PenCursor::Bend),
             (VTool::Move, Some(_)) if ev.cmd => Cursor::Pen(PenCursor::Bend),
             (VTool::Move, _) if ev.cmd => Cursor::Crosshair,
+            // Alt on a point deletes it (see `vector_down`); on a handle (with the Move tool or the
+            // pen), drags that handle alone, as does any drag where its point keeps no mirroring;
+            // a press on one of several selected handles (Move tool) drags them all.
+            _ if Self::alt_deletes(ve, ev, h).is_some() => Cursor::Pen(PenCursor::Delete),
+            (VTool::Move | VTool::Pen, Some(VHit::Handle { seg, start })) => {
+                let hs = if ve.tool == VTool::Move { Self::pressed_handles(ve, (seg, start), ev.shift) } else { vec![] };
+                let group = hs.len() > 1 && hs.contains(&(seg, start));
+                Cursor::Handle { one: !group && (ev.alt || network(&doc, ve.id).is_none_or(|n| ops::moves_alone(n, seg, start))) }
+            }
             (VTool::Move, Some(VHit::Segment { .. })) if ev.alt => Cursor::Pen(PenCursor::Add),
             // On a segment's midpoint the arrow turns into the pen: a press adds a point there.
             (VTool::Move, Some(VHit::Segment { .. })) if add.is_some_and(|a| a.on) => Cursor::Pen(PenCursor::Add),
@@ -428,6 +443,13 @@ impl Session {
                 let (to, guides) = pen_at.unwrap_or((ev.p(), Vec::new()));
                 if let Some(a) = ve.anchor.and_then(|a| network(&doc, ve.id)?.vertices.get(a).copied()) {
                     let ap = w * a.point();
+                    // With Shift the band ends where a click puts the point: the pen's angle step
+                    // from the open end, worked out in the layer as the click does.
+                    let to = if ev.shift && !matches!(h, Some(VHit::Vertex { .. } | VHit::Segment { .. })) {
+                        w * crate::tools::at_angle_step(a.point(), w.inverse() * ev.p(), crate::tools::PEN_STEP)
+                    } else {
+                        to
+                    };
                     self.tool.overlay.rubber = Some([ap.x, ap.y, to.x, to.y]);
                 }
                 self.tool.overlay.guides = guides;
@@ -529,6 +551,36 @@ impl Session {
         Ok(())
     }
 
+    /// The point a press would delete: Alt on a point, with the Move tool or a pen not drawing a
+    /// path (its neighbours joined, as Shift+Delete does).
+    fn alt_deletes(ve: &VectorEdit, ev: &PointerEvent, h: Option<VHit>) -> Option<usize> {
+        match h {
+            Some(VHit::Vertex { index }) if matches!(ve.tool, VTool::Move | VTool::Pen) && ev.alt && !(ev.cmd || ev.shift) && ve.anchor.is_none() => {
+                Some(index)
+            }
+            _ => None,
+        }
+    }
+
+    /// The handles selected after a Move-tool press on handle `key`: Shift adds or takes it out, a
+    /// press on a selected one keeps them all (and drags them), any other press selects it alone.
+    /// The press drags them only when `key` is among them.
+    fn pressed_handles(ve: &VectorEdit, key: (usize, bool), shift: bool) -> Vec<(usize, bool)> {
+        if shift {
+            let mut hs = ve.handles.clone();
+            if let Some(i) = hs.iter().position(|x| *x == key) {
+                hs.remove(i);
+            } else {
+                hs.push(key);
+            }
+            hs
+        } else if ve.handles.contains(&key) {
+            ve.handles.clone()
+        } else {
+            vec![key]
+        }
+    }
+
     /// Another edited layer under the press (or, with the paint bucket, whose area it is in).
     fn pressed_layer(doc: &Document, ve: &VectorEdit, ev: &PointerEvent, tol: f64) -> Option<NodeId> {
         match hit_any(doc, ve, ev.p(), tol) {
@@ -564,6 +616,10 @@ impl Session {
         self.tool.overlay.vector_add = None;
         self.tool.overlay.face.clear();
         self.tool.overlay.guides.clear();
+        if let Some(index) = Self::alt_deletes(ve, ev, h) {
+            self.execute("vector.deleteHeal", &serde_json::json!({"vertices": [index]}))?;
+            return Ok(true);
+        }
         let tool = if ev.cmd && ve.tool == VTool::Move { VTool::Bend } else { ve.tool };
         let id = ve.id;
         let w = doc.world_transform(id);
@@ -608,21 +664,8 @@ impl Session {
         match tool {
             VTool::Move => match h {
                 Some(VHit::Handle { seg, start }) => {
-                    // Shift-click adds or takes out a handle; a press on a selected one drags them all.
                     let key = (seg, start);
-                    let handles = if ev.shift {
-                        let mut hs = ve.handles.clone();
-                        if let Some(i) = hs.iter().position(|x| *x == key) {
-                            hs.remove(i);
-                        } else {
-                            hs.push(key);
-                        }
-                        hs
-                    } else if ve.handles.contains(&key) {
-                        ve.handles.clone()
-                    } else {
-                        vec![key]
-                    };
+                    let handles = Self::pressed_handles(ve, key, ev.shift);
                     let grabbed = handles.contains(&key);
                     let g = self.handle_gesture(id, seg, start, ev.alt, &handles)?;
                     set_state(self, |e| e.handles = handles)?;
@@ -748,14 +791,22 @@ impl Session {
                         e.vertices = vec![index];
                     })?;
                     self.begin_interaction("Bend")?;
-                    self.vgesture(VGesture::BendVertex { v: index, origin, moved: false, smooth });
+                    self.vgesture(VGesture::BendVertex { v: index, origin, start: ev.p(), moved: false, smooth });
                 }
                 Some(VHit::Segment { seg, t }) => {
                     self.begin_interaction("Bend")?;
-                    self.vgesture(VGesture::BendSegment { seg, t });
+                    self.vgesture(VGesture::BendSegment { seg, t, start: ev.p(), moved: false });
                 }
                 None => self.vgesture(VGesture::Marquee { start: ev.p(), base: Self::select_base(ve, ev.shift), leave: None }),
             },
+            // The pen on a Bezier handle drags it as the Move tool does (Alt: that handle alone);
+            // a path being drawn goes on from its last point afterwards.
+            VTool::Pen if let Some(VHit::Handle { seg, start }) = h => {
+                let g = self.handle_gesture(id, seg, start, ev.alt, &[(seg, start)])?;
+                set_state(self, |e| e.handles = vec![(seg, start)])?;
+                self.begin_interaction("Edit handle")?;
+                self.vgesture(g);
+            }
             VTool::Pen => {
                 let at = if h.is_none() && !ev.shift { self.snap_pen(ev, Some(id), &[])?.0 } else { ev.p() };
                 let Some(plan) = self.pen_plan(ve, h, w.inverse() * at, ev.shift) else { return Ok(true) };
@@ -830,12 +881,9 @@ impl Session {
             Some(VHit::Segment { seg, t }) => Some(PenPlan::Split { seg, t, from: ve.anchor }),
             _ => {
                 let mut at = lp;
-                // Shift: 45° steps from the open end.
+                // Shift: the pen's angle steps (15°) from the open end.
                 if shift && let Some(a) = ve.anchor.and_then(|a| net.vertices.get(a)) {
-                    let v = lp - a.point();
-                    let step = std::f64::consts::FRAC_PI_4;
-                    let ang = (v.atan2() / step).round() * step;
-                    at = a.point() + Vec2::from_angle(ang) * v.hypot();
+                    at = crate::tools::at_angle_step(a.point(), lp, crate::tools::PEN_STEP);
                 }
                 Some(PenPlan::New { at, from: ve.anchor })
             }
@@ -956,17 +1004,16 @@ impl Session {
                 self.tool.overlay.cursor = Cursor::Rotate((ev.p() - c).atan2().to_degrees());
                 self.vgesture(VGesture::BoxRotate { b, start_angle, angle });
             }
-            VGesture::BendSegment { seg, t } => {
+            // A hand's wobble during a click is not a drag (#2166): the same slop as other clicks.
+            VGesture::BendSegment { start, moved: false, .. } | VGesture::BendVertex { start, moved: false, .. } if within_slop(ev, start) => {}
+            VGesture::BendSegment { seg, t, start, .. } => {
                 self.preview(|doc, _| edit(doc, id, |net| ops::bend(net, seg, t, lp)))?;
+                self.vgesture(VGesture::BendSegment { seg, t, start, moved: true });
             }
-            VGesture::BendVertex { v, origin, moved, smooth } => {
+            VGesture::BendVertex { v, origin, start, smooth, .. } => {
                 let d = lp - origin;
-                let page_d = (w * lp - w * origin).hypot() * ev.zoom;
-                if !moved && page_d < 2.0 {
-                    return Ok(());
-                }
                 self.preview(|doc, _| edit(doc, id, |net| ops::make_smooth(net, v, d)))?;
-                self.vgesture(VGesture::BendVertex { v, origin, moved: true, smooth });
+                self.vgesture(VGesture::BendVertex { v, origin, start, moved: true, smooth });
             }
             VGesture::Marquee { start, base, .. } => {
                 let r = Rect::from_points(start, ev.p());
@@ -1171,7 +1218,7 @@ impl Session {
         // The preview starts again from the document before the drag: bring the moved layer.
         self.preview(|doc, _| {
             *doc.get_mut(id)? = moved;
-            edit(doc, id, |net| *net = merged)
+            edit(doc, id, |net| *net = (*merged).clone())
         })?;
         set_state(self, |e| {
             e.vertices = vec![if keep > v { keep - 1 } else { keep }];
