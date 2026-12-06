@@ -466,7 +466,7 @@ pub fn marquee(doc: &Document, page: NodeId, rect: Rect, within: Option<NodeId>)
 /// Nodes under `root` (a page, or a focus view's frame) a Cmd/Ctrl marquee selects: the layers
 /// wholly inside the marquee, each at the highest level it can be. A frame, group or instance the
 /// marquee only partly covers is looked into; a layer it only partly covers is left out; boolean
-/// groups count as one shape (measured in Figma's web app, 2026-11-20).
+/// groups count as one shape.
 pub fn marquee_deep(doc: &Document, root: NodeId, rect: Rect) -> Vec<NodeId> {
     fn walk(doc: &Document, parent: NodeId, rect: Rect, depth: usize, out: &mut Vec<NodeId>) {
         let Some(p) = doc.node(parent) else { return };
@@ -478,6 +478,9 @@ pub fn marquee_deep(doc: &Document, root: NodeId, rect: Rect) -> Vec<NodeId> {
             let opens = doc.node(c).is_some_and(|n| !n.children.is_empty() && !matches!(n.kind, NodeKind::BooleanOp { .. }));
             if opens && depth < 256 {
                 walk(doc, c, rect, depth + 1, out);
+            } else if opens {
+                // Past the depth limit the container stands for the layers it holds.
+                out.push(c);
             }
         }
     }

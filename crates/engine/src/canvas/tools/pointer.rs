@@ -67,7 +67,8 @@ impl Session {
     }
 
     /// The selection a marquee over page rect `r` makes from `base` (what was selected before):
-    /// the layers it touches (`deep`: nested ones too); `additive` (Shift) toggles them.
+    /// the layers it touches (`deep`: the layers wholly inside it, nested ones too); `additive`
+    /// (Shift) toggles them.
     pub(crate) fn marquee_selection(&self, r: Rect, within: Option<NodeId>, deep: bool, base: &[NodeId], additive: bool) -> Result<Vec<NodeId>> {
         let (doc, page) = (self.doc()?, self.page()?);
         let focused = self.ds()?.focused();
@@ -107,8 +108,11 @@ impl Session {
     }
 
     pub fn set_tool(&mut self, t: ToolId) {
-        if self.tool.tool == ToolId::Pen && t != ToolId::Pen {
-            let _ = self.pen_finish();
+        if self.tool.tool == ToolId::Pen
+            && t != ToolId::Pen
+            && let Err(e) = self.pen_finish()
+        {
+            log::warn!("finishing the pen path on tool switch: {e}");
         }
         if !matches!(t, ToolId::Move | ToolId::Scale | ToolId::Hand) && self.ds().is_ok_and(|d| d.vector_edit.is_some()) {
             let _ = crate::vectoredit::end(self);
@@ -128,7 +132,9 @@ impl Session {
         if t == ToolId::ShapeBuilder {
             // Regions show straight away, before the pointer moves.
             let sel = self.selection();
-            let _ = crate::shapebuilder::arrangement(self, &sel);
+            if let Err(e) = crate::shapebuilder::arrangement(self, &sel) {
+                log::warn!("shape builder regions: {e}");
+            }
         }
         if let Ok(ds) = self.ds_mut() {
             if !matches!(t, ToolId::Text | ToolId::TextOnPath | ToolId::Move) {

@@ -378,7 +378,7 @@ impl FigApp {
         // The agents link follows the launcher's switch and the agent settings without a restart.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(agents) = self.agents.as_mut() {
-            agents.sync(&self.session.prefs.agents, &craft_ui::runtime::windows::WindowHost::of(ctx));
+            agents.sync(&self.session.prefs.agents, &self.session.prefs.agent_servers, &craft_ui::runtime::windows::WindowHost::of(ctx));
         }
         crate::control::background(self, ctx);
         self.restore.main_was = self.session.ds().ok().map(|d| d.uid);

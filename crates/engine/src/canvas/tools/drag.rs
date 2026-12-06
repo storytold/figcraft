@@ -217,10 +217,17 @@ impl Session {
                 let parent = hit.filter(|f| !ev.shift && !ev.cmd && within == Some(*f) && sel.iter().any(|s| doc.is_ancestor(*f, *s)));
                 // A Cmd/Ctrl press on a board's background, or on a layer that isn't selected, picks
                 // it for a click. A marquee that small holds nothing wholly, so it too waits for a
-                // real drag.
-                let picked = background_under_cmd.filter(|_| !ev.shift).or(marquee_over);
+                // real drag. With Shift the click toggles the board.
+                let board = background_under_cmd;
+                let picked = board.or(marquee_over);
                 if let Some(f) = parent {
                     self.set_selection(vec![f]);
+                } else if let Some(b) = board.filter(|_| ev.shift) {
+                    let mut t: Vec<NodeId> = sel.iter().copied().filter(|s| *s != b).collect();
+                    if t.len() == sel.len() {
+                        t.push(b);
+                    }
+                    self.set_selection(t);
                 } else if !ev.shift {
                     self.set_selection(picked.into_iter().collect());
                 }

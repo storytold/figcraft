@@ -461,7 +461,11 @@ fn agent_settings(app: &mut FigApp, ctx: &Context) {
         return;
     }
     let settings = app.session.prefs.agents.clone();
+    // A list the command refused stays in the field to be corrected, rather than going back to the saved one.
+    let refused = egui::Id::unique("agent_servers_refused");
+    let servers = ctx.data(|d| d.get_temp::<String>(refused)).unwrap_or_else(|| app.session.prefs.agent_servers.join("\n"));
     let mut next = None;
+    let mut next_servers = None;
     let mut open = true;
     window(tr("AI agents"), ctx).open(&mut open).show(ctx, |ui| {
         ui.set_width(420.0);
@@ -472,7 +476,30 @@ fn agent_settings(app: &mut FigApp, ctx: &Context) {
         if AgentsPage::new(PAGE, &mut draft, &status).mcp_flag(true).show(ui).changed {
             next = draft.get::<figcraft_engine::AgentSettings>(PAGE).filter(|next| *next != settings);
         }
+        // The collaboration servers agents may join and publish to, as `--automation-allow-server`
+        // gives them to `figcraft-cli mcp`; none unless the person adds them.
+        ui.add_space(8.0);
+        ui.label(tr("Servers agents can reach"));
+        next_servers = crate::widgets::multiline_field(
+            ui,
+            egui::Id::unique("agent_servers"),
+            &servers,
+            tr("One ws:// or wss:// address per line, without a key"),
+            3,
+        );
+        let t = Tokens::get(ui.ctx());
+        crate::widgets::label(ui, tr("Agents can join and publish only on these servers. None: agents can't reach any server."), t.text_secondary);
     });
+    if let Some(text) = next_servers {
+        let list: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        let kept = app.run("pref.agents", json!({ "allowedServers": list })).is_some();
+        ctx.data_mut(|d| {
+            d.remove::<String>(refused);
+            if !kept {
+                d.insert_temp(refused, text);
+            }
+        });
+    }
     if let Some(next) = next {
         app.run(
             "pref.agents",
@@ -481,6 +508,7 @@ fn agent_settings(app: &mut FigApp, ctx: &Context) {
     }
     if !open {
         app.ui.agent_settings = false;
+        ctx.data_mut(|d| d.remove::<String>(refused));
     }
 }
 
