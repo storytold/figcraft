@@ -23,7 +23,9 @@ const MAX_SIDE: f64 = 8192.0;
 /// a screen change to a later entry plays the transition of the entry reached, to an earlier one
 /// the reverse of the entry left. While one plays, the body has the transition's class (`t3`), the
 /// screen left is `out` and the screen shown `in`; `from` puts them where it starts for one style
-/// pass. Viewers who ask for reduced motion get instant changes.
+/// pass. Both screens' hotspots are hidden while it plays (no click or focus on a link that isn't
+/// where it is drawn), and come back when it ends or another change cuts it short. Viewers who ask
+/// for reduced motion get instant changes.
 const NAV_SCRIPT: &str = "const R=matchMedia('(prefers-reduced-motion: reduce)'),b=document.body,shown=()=>document.querySelector('.s:target')||document.querySelector('.start');\
 let st=history.state||{i:0},cur=shown(),end;\
 document.addEventListener('click',e=>{const a=e.target.closest('a[href^=\"#s\"]');if(a){e.preventDefault();if(a.hash!==location.hash){location.hash=a.hash;history.replaceState({i:st.i+1,t:a.dataset.t,r:a.dataset.r},'')}}});\
@@ -121,7 +123,8 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
          html,body{{margin:0;height:100%}}body{{display:flex;align-items:center;justify-content:center;overflow:hidden;background:{}}}\
          .s{{display:none;position:relative;flex:none}}.s:target,.start{{display:block}}.s:target~.start{{display:none}}\
          .s img{{display:block;width:100%;height:100%}}.s a{{position:absolute}}.s a:focus-visible{{outline:2px solid #0d99ff;outline-offset:2px}}\
-         .s.out{{display:block!important;position:absolute;pointer-events:none}}.s.in,.s.out{{overflow:hidden}}.s.in{{z-index:1}}{motion_css}\
+         .s.out{{display:block!important;position:absolute;pointer-events:none}}.s.in,.s.out{{overflow:hidden}}.s.in{{z-index:1}}\
+         .s.in a,.s.out a{{visibility:hidden;pointer-events:none}}{motion_css}\
          </style></head><body>{body}<script>{NAV_SCRIPT}</script></body></html>",
         attr_escape(&doc.name),
         background.to_css_hex()
@@ -247,9 +250,9 @@ fn easing_css(easing: Easing) -> String {
         format!(
             "cubic-bezier({},{},{},{})",
             num(fin(x1, 0.42).clamp(0.0, 1.0)),
-            num(fin(y1, 0.0)),
+            num(fin(y1, 0.0).clamp(-10.0, 10.0)),
             num(fin(x2, 0.58).clamp(0.0, 1.0)),
-            num(fin(y2, 1.0))
+            num(fin(y2, 1.0).clamp(-10.0, 10.0))
         )
     };
     match easing {
