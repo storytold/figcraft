@@ -8,6 +8,10 @@ description = "FigCraft document model: pages, the node tree, properties, compon
 [lints]
 workspace = true
 
+[features]
+# For other crates' tests: mask scenes in `test_support`.
+test-support = []
+
 [dependencies]
 figcraft-geom = { workspace = true }
 figcraft-color = { workspace = true }

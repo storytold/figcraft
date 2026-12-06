@@ -4,6 +4,8 @@ use figcraft_color::{Color, Paint};
 use figcraft_doc::{Document, NodeId, NodeKind};
 use tiny_skia::Pixmap;
 
+use figcraft_doc::test_support::{masking_group, nested_shown_masks};
+
 use crate::{Alone, Options, View, render_alone, render_view};
 
 fn px(p: &Pixmap, x: u32, y: u32) -> [u8; 4] {
@@ -57,31 +59,11 @@ fn a_shown_mask_still_draws_when_zoomed_far_out() {
     assert!(px(&shown, 0, 0)[0] > px(&hidden, 0, 0)[0], "{:?} vs {:?}", px(&shown, 0, 0), px(&hidden, 0, 0));
 }
 
-/// A page holding `levels` groups each masked by a shown group mask that holds the next group, a
-/// square at the bottom; and the outermost group.
-fn nested_shown_masks(levels: usize) -> (Document, NodeId, NodeId) {
-    let mut d = Document::new("nested shown masks");
-    let p = d.first_page().unwrap();
-    let top = d.create(p, NodeKind::Group, "G", 0.0, 0.0, 10.0, 10.0).unwrap();
-    let mut g = top;
-    for _ in 0..levels {
-        let m = d.create(g, NodeKind::Group, "Mask", 0.0, 0.0, 10.0, 10.0).unwrap();
-        let n = d.get_mut(m).unwrap();
-        (n.is_mask, n.show_mask) = (true, true);
-        let r = d.create(g, NodeKind::Rectangle, "Content", 0.0, 0.0, 10.0, 10.0).unwrap();
-        d.get_mut(r).unwrap().fills = vec![Paint::solid(Color::BLACK)];
-        g = d.create(m, NodeKind::Group, "G", 0.0, 0.0, 10.0, 10.0).unwrap();
-    }
-    let r = d.create(g, NodeKind::Rectangle, "Leaf", 0.0, 0.0, 10.0, 10.0).unwrap();
-    d.get_mut(r).unwrap().fills = vec![Paint::solid(Color::BLACK)];
-    (d, p, top)
-}
-
 #[test]
 fn nested_shown_masks_draw_once_per_level() {
     // Inside a mask's own drawing a shown mask draws once and masks through that drawing: drawn
     // twice at each level, 40 levels would take 2^40 draws.
-    let (d, p, _) = nested_shown_masks(40);
+    let (d, p, _) = nested_shown_masks(40).unwrap();
     let view = View { origin: (0.0, 0.0), scale: 1.0, width: 16, height: 16 };
     let pix = render_view(&d, p, &view, &Options::default()).unwrap();
     assert_eq!(px(&pix, 5, 5), [0, 0, 0, 255]);
@@ -95,11 +77,7 @@ fn a_shown_mask_inside_a_mask_also_masks_for_it() {
     d.get_mut(m).unwrap().show_mask = true;
     let view = View { origin: (0.0, 0.0), scale: 1.0, width: 120, height: 100 };
     let alone = render_view(&d, p, &view, &Options::default()).unwrap();
-    let outer = d.create(p, NodeKind::Group, "Outer", 0.0, 0.0, 100.0, 100.0).unwrap();
-    d.reparent(g, outer, Some(0)).unwrap();
-    d.get_mut(g).unwrap().is_mask = true;
-    let green = d.create(outer, NodeKind::Rectangle, "Green", 0.0, 0.0, 100.0, 100.0).unwrap();
-    d.get_mut(green).unwrap().fills = vec![Paint::solid(Color::from_hex("00FF00").unwrap())];
+    let (_, green) = masking_group(&mut d, g).unwrap();
     let masked = render_view(&d, p, &view, &Options::default()).unwrap();
     // Green shows where the shown mask draws, and where the content it masks does; not past them.
     assert_eq!(px(&masked, 10, 50), [0, 255, 0, 255]);

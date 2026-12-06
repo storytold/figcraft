@@ -29,6 +29,8 @@ pub mod proto;
 mod section_tone;
 pub mod shared;
 pub mod styles;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 pub mod text;
 pub mod vector;
 pub mod vector_faces;

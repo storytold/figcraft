@@ -4,6 +4,8 @@
 use figcraft_color::{Color, ColorStop, Gradient, GradientKind, Paint};
 use figcraft_doc::{Document, MaskType, NodeId, NodeKind};
 
+use figcraft_doc::test_support::{masking_group, nested_shown_masks};
+
 use super::*;
 
 /// A group holding a mask of `kind` (a white → clear gradient over the left half) over a red square.
@@ -70,30 +72,10 @@ fn a_shown_mask_draws_under_what_it_masks() {
     assert!(body.find("url(#paint").unwrap() < body.find("mask=\"url(#").unwrap(), "{svg}");
 }
 
-/// A page holding `levels` groups each masked by a shown group mask that holds the next group, a
-/// square at the bottom; and the outermost group.
-fn nested_shown_masks(levels: usize) -> (Document, NodeId, NodeId) {
-    let mut d = Document::new("nested shown masks");
-    let p = d.first_page().unwrap();
-    let top = d.create(p, NodeKind::Group, "G", 0.0, 0.0, 10.0, 10.0).unwrap();
-    let mut g = top;
-    for _ in 0..levels {
-        let m = d.create(g, NodeKind::Group, "Mask", 0.0, 0.0, 10.0, 10.0).unwrap();
-        let n = d.get_mut(m).unwrap();
-        (n.is_mask, n.show_mask) = (true, true);
-        let r = d.create(g, NodeKind::Rectangle, "Content", 0.0, 0.0, 10.0, 10.0).unwrap();
-        d.get_mut(r).unwrap().fills = vec![Paint::solid(Color::BLACK)];
-        g = d.create(m, NodeKind::Group, "G", 0.0, 0.0, 10.0, 10.0).unwrap();
-    }
-    let r = d.create(g, NodeKind::Rectangle, "Leaf", 0.0, 0.0, 10.0, 10.0).unwrap();
-    d.get_mut(r).unwrap().fills = vec![Paint::solid(Color::BLACK)];
-    (d, p, top)
-}
-
 #[test]
 fn nested_shown_masks_export_once_per_level() {
     // 2^40 walks (and mask definitions) if each level's mask drew its shown masks again.
-    let (d, _, g) = nested_shown_masks(40);
+    let (d, _, g) = nested_shown_masks(40).unwrap();
     let svg = export_svg(&d, &[g], &SvgOptions::default()).unwrap();
     assert!(svg.matches("<mask").count() < 40 * 40, "{} masks", svg.matches("<mask").count());
 }
@@ -123,12 +105,7 @@ fn a_shown_mask_inside_a_mask_also_masks_for_it() {
     let (mut d, g) = masked(MaskType::Alpha);
     let m = d.node(g).unwrap().children[0];
     d.get_mut(m).unwrap().show_mask = true;
-    let p = d.first_page().unwrap();
-    let outer = d.create(p, NodeKind::Group, "Outer", 0.0, 0.0, 100.0, 100.0).unwrap();
-    d.reparent(g, outer, Some(0)).unwrap();
-    d.get_mut(g).unwrap().is_mask = true;
-    let r = d.create(outer, NodeKind::Rectangle, "Green", 0.0, 0.0, 100.0, 100.0).unwrap();
-    d.get_mut(r).unwrap().fills = vec![Paint::solid(Color::from_hex("00FF00").unwrap())];
+    let (outer, _) = masking_group(&mut d, g).unwrap();
     let svg = export_svg(&d, &[outer], &SvgOptions::default()).unwrap();
     assert_eq!(svg.matches("<g id=\"shown").count(), 1, "{svg}");
     assert_eq!(svg.matches("url(#paint").count(), 1, "{svg}");
