@@ -132,17 +132,49 @@ fn the_keys_step_a_focused_slider_and_tab_still_leaves_it() {
     assert!(!s.ctx.memory(|m| m.has_focus(s.id)), "Tab moves on: no keyboard trap");
 }
 
-/// A variable family installed on this system, with a weight axis and named instances: SF Pro on
-/// macOS, Bahnschrift or Segoe UI Variable on Windows, one of the common ones on Linux and FreeBSD.
-fn variable_face() -> Option<std::sync::Arc<figcraft_text::Face>> {
-    figcraft_text::fontdb::scan_system_fonts();
-    ["SF Pro", "Bahnschrift", "Segoe UI Variable", "Inter", "Roboto Flex", "Noto Sans", "Cantarell", "Source Sans 3", "Open Sans", "Roboto"]
-        .into_iter()
-        .filter_map(|fam| figcraft_text::find_face(fam, "Regular").filter(|f| f.family.eq_ignore_ascii_case(fam)))
-        .find(|f| f.axis("wght").is_some_and(|a| a.max - a.min >= 200.0) && !f.instances.is_empty())
+const AXIS_FONT: &str = "Axis Slider Test";
+
+/// A variable font made here, with no glyphs: a weight axis from 100 to 900 (default 400) and
+/// named instances at 300, 400, 600 and 700, loaded as `text.loadFont` loads one. Only the
+/// sfnt header and the `head`, `fvar` and `name` tables the face reads its axes from.
+fn axis_test_face() -> std::sync::Arc<figcraft_text::Face> {
+    let be16 = |v: u16| v.to_be_bytes().to_vec();
+    let fixed = |v: f64| ((v * 65536.0) as i32).to_be_bytes().to_vec();
+    let instances = [(257u16, 300.0), (258, 400.0), (259, 600.0), (260, 700.0)];
+    // fvar: one axis record (20 bytes) and one instance record per instance (4 + 4 bytes).
+    let mut fvar = [be16(1), be16(0), be16(16), be16(2), be16(1), be16(20), be16(instances.len() as u16), be16(8)].concat();
+    fvar.extend([b"wght".to_vec(), fixed(100.0), fixed(400.0), fixed(900.0), be16(0), be16(256)].concat());
+    for (name, w) in instances {
+        fvar.extend([be16(name), be16(0), fixed(w)].concat());
+    }
+    let mut head = [be16(1), be16(0), fixed(1.0), vec![0; 4], 0x5F0F_3CF5u32.to_be_bytes().to_vec(), be16(0), be16(1000)].concat();
+    head.resize(54, 0);
+    let names = [(1u16, AXIS_FONT), (2, "Regular"), (256, "Weight"), (257, "Light"), (258, "Regular"), (259, "SemiBold"), (260, "Bold")];
+    let strings: Vec<Vec<u8>> = names.iter().map(|(_, t)| t.encode_utf16().flat_map(u16::to_be_bytes).collect()).collect();
+    let mut name = [be16(0), be16(names.len() as u16), be16(6 + 12 * names.len() as u16)].concat();
+    let mut at = 0;
+    for ((id, _), bytes) in names.iter().zip(&strings) {
+        name.extend([be16(3), be16(1), be16(0x0409), be16(*id), be16(bytes.len() as u16), be16(at)].concat());
+        at += bytes.len() as u16;
+    }
+    name.extend(strings.concat());
+    // The sfnt: its header, the table records in tag order, then the tables, each 4-byte aligned.
+    let tables = [(b"fvar", fvar), (b"head", head), (b"name", name)];
+    let mut font = [vec![0, 1, 0, 0], be16(tables.len() as u16), be16(32), be16(1), be16(16)].concat();
+    let mut offset = 12 + 16 * tables.len();
+    for (tag, data) in &tables {
+        font.extend([tag.to_vec(), vec![0; 4], (offset as u32).to_be_bytes().to_vec(), (data.len() as u32).to_be_bytes().to_vec()].concat());
+        offset += data.len().next_multiple_of(4);
+    }
+    for (_, data) in &tables {
+        font.extend(data);
+        font.resize(font.len().next_multiple_of(4), 0);
+    }
+    assert_eq!(figcraft_text::fontdb::load_font_bytes(font), vec![AXIS_FONT.to_string()]);
+    figcraft_text::find_face(AXIS_FONT, "Regular").filter(|f| f.family == AXIS_FONT).expect("the test font")
 }
 
-/// The Variable tab for a selected text layer in an installed variable font ([`variable_face`]).
+/// The Variable tab for a selected text layer in [`axis_test_face`].
 struct Tab {
     app: FigApp,
     ctx: egui::Context,
@@ -152,8 +184,8 @@ struct Tab {
 }
 
 impl Tab {
-    fn new() -> Option<Self> {
-        let face = variable_face()?;
+    fn new() -> Self {
+        let face = axis_test_face();
         let mut s = Session::new();
         let props = json!({"fontFamily": face.family, "fontStyle": face.style, "fontSize": 24});
         let text = NodeId(s.execute("text.create", &json!({"text": "Handgloves", "props": props})).unwrap()["id"].as_u64().unwrap());
@@ -164,7 +196,7 @@ impl Tab {
         for _ in 0..3 {
             tab.frame(vec![]);
         }
-        Some(tab)
+        tab
     }
 
     fn frame(&mut self, events: Vec<Event>) {
@@ -217,15 +249,13 @@ impl Tab {
 
 #[test]
 fn a_weight_dragged_just_short_of_a_named_instance_lands_on_it() {
-    let Some(mut tab) = Tab::new() else {
-        eprintln!("no variable font with a weight axis installed; skipping");
-        return;
-    };
+    let mut tab = Tab::new();
     let wi = tab.face.axes.iter().position(|a| a.tag == "wght").unwrap();
     let axis = tab.face.axes[wi].clone();
     let stops = instance_stops(&tab.face, wi);
-    assert!(stops.windows(2).all(|w| w[0] < w[1]), "each stop once, in order: {stops:?}");
-    let Some(stop) = stops.iter().copied().find(|s| *s > axis.default + 50.0 && *s < axis.max - 50.0) else { return };
+    assert_eq!(stops, [300.0, 400.0, 600.0, 700.0], "each named instance's weight once, in order");
+    let stop = 600.0;
+    assert!(stop > axis.default && stop < axis.max);
     let slider = tab.ctx.read_response(Id::unique(("ty_axis_slider", "wght"))).unwrap().rect;
     let field = tab.ctx.read_response(Id::unique(("ty_axis_field", "wght"))).map(|r| r.rect);
     assert!(field.is_none_or(|f| f.max.y <= slider.min.y), "the field sits above the slider, on the axis name's row");
