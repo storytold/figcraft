@@ -568,8 +568,10 @@ pub fn forward_agents(
                     return;
                 }
                 let waits = request.deadline.map_or(TIMEOUT, |at| at.saturating_duration_since(Instant::now())).min(MAX_TIMEOUT);
+                // Every request `figcraft-cli mcp` sends comes wrapped with its roots, `events.poll` too.
+                let (params, within) = figcraft_engine::file_access::unwrap_within(request.params);
                 let reply = if request.method == "events.poll" {
-                    match event_poll(&events, &request.params) {
+                    match event_poll(&events, &params) {
                         Ok(result) => json!({"ok": true, "result": result}),
                         Err(error) => json!({"ok": false, "error": error}),
                     }
@@ -577,7 +579,6 @@ pub fn forward_agents(
                     // The roots this request runs under, resolved once: a request that names the
                     // roots its sender was given runs only while these lie inside them (rule 18).
                     let roots = roots();
-                    let (params, within) = figcraft_engine::file_access::unwrap_within(request.params);
                     match within.map(|within| figcraft_engine::file_access::lies_within(roots.as_deref(), &within)) {
                         Some(Err(error)) => json!({"ok": false, "error": error}),
                         _ => {

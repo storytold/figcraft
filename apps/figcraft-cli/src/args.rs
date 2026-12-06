@@ -255,7 +255,8 @@ pub struct CommandsArgs {
 ///
 /// Both automation roots are required, except with --attach. While agents may use FigCraft
 /// (Preferences › AI agents, or the ArtCraft Launcher's switch with the suite's AI-MCP flag), each
-/// call goes to the open FigCraft window (started when it is closed), which runs it only while its
+/// call goes to the open FigCraft window (while it is closed, --when-closed or the app's When FigCraft
+/// is closed setting starts it, serves a session without a window, or fails), which runs it only while its
 /// agent folders lie inside the roots and otherwise refuses it with an error (no fallback to a
 /// session without a window); while agents may not use FigCraft, calls go to a session without a
 /// window confined to the roots. A server

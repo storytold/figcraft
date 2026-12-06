@@ -169,7 +169,10 @@ pub fn unwrap_within(params: serde_json::Value) -> (serde_json::Value, Option<se
 /// Whether a request confined to `roots` (`None`: not confined) stays inside `within`, the roots
 /// the sender was given ([`wrap_within`]): every folder it may read inside one `within` may read,
 /// every folder it may write inside one `within` may write. Checked with the very roots the request
-/// then runs under, so nothing can change them between the check and the run (rule 18).
+/// then runs under, so nothing can change them between the check and the run (rule 18). The folders
+/// in `within` come with the request, so they are compared by name and never looked up on disk
+/// (a lookup of a network path would contact that computer, #1094): each must be absolute, without
+/// `.` or `..`, as the sender's own resolved roots are, and anything else is refused.
 pub fn lies_within(roots: Option<&Roots>, within: &serde_json::Value) -> std::result::Result<(), String> {
     let refuse = |why: String| Err(format!("this request may reach files outside the folders `figcraft-cli mcp` was given: {why}"));
     let Some(roots) = roots else {
@@ -179,21 +182,30 @@ pub fn lies_within(roots: Option<&Roots>, within: &serde_json::Value) -> std::re
     let (Some(read), Some(write)) = (list("read"), list("write")) else {
         return refuse(format!("no folders came with it ({within})"));
     };
-    let within = match Roots::new(&read, &write) {
-        Ok(within) => within,
-        Err(e) => return refuse(e),
+    let named = |dirs: Vec<String>| -> std::result::Result<Vec<PathBuf>, String> {
+        dirs.into_iter()
+            .map(|d| {
+                let path = PathBuf::from(&d);
+                let plain = path.is_absolute() && path.components().all(|c| !matches!(c, Component::CurDir | Component::ParentDir));
+                if plain { Ok(path) } else { Err(format!("{d}: not an absolute folder")) }
+            })
+            .collect()
     };
-    let reads = roots.read.iter().chain(&roots.write).map(|p| (p, Access::Read));
-    for (folder, access) in reads.chain(roots.write.iter().map(|p| (p, Access::Write))) {
-        if within.check(folder, access).is_err() {
-            return refuse(format!(
-                "the window's folders are {}, those it was given {}; give it automation roots that hold FigCraft's agent folders (Preferences › AI agents), or the roots FigCraft was started with",
-                roots.to_json(),
-                within.to_json()
-            ));
-        }
+    let (given_read, given_write) = match (named(read), named(write)) {
+        (Ok(read), Ok(write)) => (read, write),
+        (Err(e), _) | (_, Err(e)) => return refuse(e),
+    };
+    let given_any = [given_read.as_slice(), given_write.as_slice()].concat();
+    let inside = |folder: &Path, given: &[PathBuf]| given.iter().any(|g| Path::new(&shown(folder)).starts_with(g));
+    let reads = roots.read.iter().chain(&roots.write).all(|f| inside(f, &given_any));
+    let writes = roots.write.iter().all(|f| inside(f, &given_write));
+    if reads && writes {
+        return Ok(());
     }
-    Ok(())
+    refuse(format!(
+        "the window's folders are {}, those it was given {within}; give it automation roots that hold FigCraft's agent folders (Preferences › AI agents), or the roots FigCraft was started with",
+        roots.to_json()
+    ))
 }
 
 /// `path` as a refusal names it. A relative path also says what it was taken as: it is made absolute

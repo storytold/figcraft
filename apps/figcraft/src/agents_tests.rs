@@ -120,6 +120,16 @@ fn a_request_runs_only_inside_the_roots_its_sender_was_given() {
     assert_eq!(refused["ok"], false, "{refused}");
     assert!(queue.lock().unwrap().is_empty(), "nothing reached the window");
 
+    // The folders that come with a request are taken by name, never looked up: `in/..` names `dir`
+    // only through the disk, so it is refused.
+    let dotted = inside.join("..").display().to_string();
+    let named = json!({"read": [dotted], "write": [dotted]});
+    let (request, reply) = control_server::AgentRequest::new("ui.inspect", wrap_within(json!({"x": 1}), &named));
+    requests.send(request.with_deadline()).unwrap();
+    let refused = reply.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert!(queue.lock().unwrap().is_empty(), "nothing reached the window");
+
     let reply = send(&dir);
     let asked = queued(&queue);
     assert_eq!(asked.params, json!({"x": 1}), "the request's own parameters");
@@ -151,4 +161,22 @@ fn a_second_launch_on_a_taken_port_keeps_the_first_ones_token() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), token, "the running app's token stays");
     first.stop();
     let _ = std::fs::remove_dir_all(control_folder().unwrap());
+}
+
+// `wait_for_changes` (`events.poll`) comes wrapped with the CLI's roots like every other call; the
+// forwarder reads its own parameters from inside, so an unknown topic is still refused.
+#[test]
+fn a_wrapped_event_poll_keeps_its_parameters() {
+    use figcraft_engine::file_access::wrap_within;
+    let (requests, from_link) = mpsc::channel();
+    let _forwarding =
+        control_server::forward_agents(from_link, || None, Arc::default(), Arc::new(Mutex::new(None)), Arc::new(EventLog::default())).unwrap();
+    let poll = |topics: serde_json::Value| {
+        let params = wrap_within(json!({"topics": topics, "timeoutMs": 0}), &json!({"read": [], "write": []}));
+        let (request, reply) = control_server::AgentRequest::new("events.poll", params);
+        requests.send(request.with_deadline()).unwrap();
+        reply.recv_timeout(Duration::from_secs(10)).unwrap()
+    };
+    assert_eq!(poll(json!(["nope"]))["ok"], false, "the topics inside the wrapping were read");
+    assert_eq!(poll(json!([]))["ok"], true);
 }
