@@ -632,6 +632,8 @@ mod plugin_data_tests;
 #[cfg(test)]
 mod plugin_directory_tests;
 #[cfg(test)]
+mod plugin_icon_tests;
+#[cfg(test)]
 mod plugin_libraries_tests;
 #[cfg(test)]
 mod plugin_network_tests;

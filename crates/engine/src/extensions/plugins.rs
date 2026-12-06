@@ -211,18 +211,52 @@ fn shipped_library(s: &Session, m: &Manifest, params: &Value) -> std::result::Re
     if !m.permissions.libraries.iter().any(|l| l == name) {
         return Err(format!("`{name}` isn't one of the libraries {} asked permission to enable (`permissions.libraries`)", m.name));
     }
+    let (file, own) = own_asset(s, m, name)?;
+    Ok((json!({"path": file.to_string_lossy()}), own))
+}
+
+/// File `name` in the `assets` folder of installed plugin `m` (never one a link there points at),
+/// and whether it is in the app's own install folder.
+fn own_asset(s: &Session, m: &Manifest, name: &str) -> std::result::Result<(std::path::PathBuf, bool), String> {
     let installed = s.prefs.plugins.iter().find(|p| p.manifest.id == m.id);
     let Some((p, folder)) = installed.and_then(|p| Some((p, std::path::Path::new(p.path.as_deref()?).parent()?))) else {
-        return Err(format!("{} was imported without its folder, so it has no libraries to enable", m.name));
+        return Err(format!("{} was imported without its folder, so it has no assets", m.name));
     };
     let assets = folder.join(crate::plugin_directory::ASSETS);
     let file = assets.join(name);
     let own = app_installed(s, p, &file);
     let linked = |path: &std::path::Path| crate::file_access::link_metadata(path).is_ok_and(|m| m.is_symlink());
     if as_app(own, || linked(&assets) || linked(&file)) {
-        return Err(format!("`{name}` is a link: {} can only enable library files in its own folder", m.name));
+        return Err(format!("`{name}` is a link: {} can only use files in its own folder", m.name));
     }
-    Ok((json!({"path": file.to_string_lossy()}), own))
+    Ok((file, own))
+}
+
+/// Largest icon file a plugin may ship.
+const MAX_ICON_BYTES: u64 = 256 * 1024;
+
+/// A plugin's icon, ready to draw.
+pub enum PluginIcon {
+    /// An SVG, imported alone into a document of its own: the document and its layer.
+    Vector(Box<figcraft_doc::Document>, figcraft_doc::NodeId),
+    /// A PNG file's bytes.
+    Picture(Vec<u8>),
+}
+
+/// The icon of installed plugin `id` (its manifest's `icon`), or `None` when it has none or it
+/// can't be read (missing, a link, too large, not a picture).
+pub fn icon(s: &Session, id: &str) -> Option<PluginIcon> {
+    let m = &s.prefs.plugins.iter().find(|p| p.manifest.id == id)?.manifest;
+    let name = m.icon.as_deref()?;
+    let (file, own) = own_asset(s, m, name).ok()?;
+    let bytes = as_app(own, || crate::file_access::read_capped(&file, MAX_ICON_BYTES)).ok()?;
+    if !name.to_ascii_lowercase().ends_with(".svg") {
+        return Some(PluginIcon::Picture(bytes));
+    }
+    let mut doc = figcraft_doc::Document::new(&m.name);
+    let page = doc.current_page?;
+    let layer = figcraft_svg::import_svg(&mut doc, &bytes, page, 0.0, 0.0, &m.name).ok()?;
+    Some(PluginIcon::Vector(Box::new(doc), layer))
 }
 
 /// Whether `file` of plugin `p` lies in the app's own install folder (a plugin installed from a
@@ -824,7 +858,13 @@ fn manage(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        spec!("plugin.list", "List plugins", "{} → {plugins: [{id, name, version, main, permissions, commands, path, loaded}], last}", false, list),
+        spec!(
+            "plugin.list",
+            "List plugins",
+            "{} → {plugins: [{id, name, version, main, permissions, commands, icon, color, path, loaded}], last}",
+            false,
+            list
+        ),
         spec!(
             "plugin.import",
             "Import plugin from manifest…",

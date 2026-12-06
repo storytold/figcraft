@@ -181,7 +181,7 @@ impl Bundle {
     /// Validate everything before the bundle is kept or installed: the manifest (with the plugin
     /// API version it asks for), a directory version (`1.2.0`), the module (compiled and checked
     /// for what it imports, never run), the asset names (plain, unique ignoring case) and that every
-    /// library it may enable is one of them. The manifest.
+    /// library it may enable, and its icon, is one of them. The manifest.
     pub fn check(&self) -> Result<Manifest, String> {
         let m = Manifest::parse(&self.manifest)?;
         if parse_version(&m.version).is_none() {
@@ -203,6 +203,9 @@ impl Bundle {
         }
         if let Some(l) = m.permissions.libraries.iter().find(|l| !self.assets.iter().any(|a| &a.name == *l)) {
             return Err(format!("{}: its library `{l}` isn't in its assets folder", m.name));
+        }
+        if let Some(icon) = m.icon.as_ref().filter(|i| !self.assets.iter().any(|a| &&a.name == i)) {
+            return Err(format!("{}: its icon `{icon}` isn't in its assets folder", m.name));
         }
         Ok(m)
     }

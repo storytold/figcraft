@@ -93,6 +93,17 @@ fn checking_refuses_bad_plugins() {
 }
 
 #[test]
+fn an_icon_must_be_one_of_the_assets() {
+    let with_icon = |icon: &str| {
+        let mut b = bundle();
+        b.manifest = b.manifest.replacen('{', &format!(r#"{{"icon": "{icon}", "#), 1);
+        b.check()
+    };
+    assert_eq!(with_icon("assets/icon.png").unwrap().icon.as_deref(), Some("icon.png"));
+    assert!(with_icon("logo.png").unwrap_err().contains("isn't in its assets folder"));
+}
+
+#[test]
 fn versions_compare_by_number() {
     assert_eq!(parse_version("1.10.0"), Some(vec![1, 10, 0]));
     assert_eq!(compare_versions("1.10.0", "1.9.9"), Some(Ordering::Greater));
