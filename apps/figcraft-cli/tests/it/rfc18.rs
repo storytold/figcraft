@@ -299,3 +299,51 @@ fn strict_refuses_to_write_what_would_leave_content_out() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// `--layout android` writes a vector layer as a Vector Drawable: it notes what the drawable left
+/// out, `--strict` holds it to that, and `--no-vector-drawables` writes the PNGs instead.
+#[test]
+fn an_android_layout_reports_its_drawables_and_takes_strict() {
+    let dir = workdir("android-layout");
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let script = path("s.json");
+    std::fs::write(
+        &script,
+        r##"[{"command": "frame.create", "params": {"x": 0, "y": 0, "width": 24, "height": 24, "name": "Icon"}},
+            {"command": "shape.star", "params": {"x": 2, "y": 2, "width": 20, "height": 20, "parent": 2, "props": {"effects": [{"type": "dropShadow"}]}}}]"##,
+    )
+    .unwrap();
+    let doc = path("icon.figcraft");
+    let made = invoke(["run", script.as_str(), "--out", doc.as_str()]);
+    assert_eq!(made.code, 0, "{}", made.err);
+
+    let res = path("res");
+    let got = invoke(["export", doc.as_str(), "-o", res.as_str(), "--layout", "android"]);
+    assert_eq!(got.code, 0, "{}", got.err);
+    assert!(got.err.contains("note: drop shadows were left out"), "{}", got.err);
+    assert!(dir.join("res/drawable/icon.xml").is_file() && got.out.lines().count() == 1, "{}", got.out);
+    // --vd-compat reaches the drawable: ignore drops without notes.
+    let got = invoke(["export", doc.as_str(), "-o", res.as_str(), "--layout", "android", "--vd-compat", "ignore"]);
+    assert_eq!((got.code, got.err.contains("note:")), (0, false), "{}", got.err);
+
+    let strict = path("strict");
+    let got = invoke(["export", doc.as_str(), "-o", strict.as_str(), "--layout", "android", "--strict"]);
+    assert_eq!(got.code, 1, "{}", got.err);
+    assert!(got.err.contains("drop shadows were left out") && !std::path::Path::new(&strict).exists(), "{}", got.err);
+
+    let pngs = path("pngs");
+    let got = invoke(["export", doc.as_str(), "-o", pngs.as_str(), "--layout", "android", "--no-vector-drawables"]);
+    assert_eq!(got.code, 0, "{}", got.err);
+    assert!(dir.join("pngs/drawable-xxxhdpi/icon.png").is_file() && !dir.join("pngs/drawable").exists(), "{}", got.out);
+
+    // PNGs report nothing, so --strict has nothing to check; the PNG switch is Android's alone.
+    for args in [
+        vec!["export", doc.as_str(), "-o", "res", "--layout", "ios", "--strict"],
+        vec!["export", doc.as_str(), "-o", "res", "--layout", "android", "--no-vector-drawables", "--strict"],
+        vec!["export", doc.as_str(), "-o", "res", "--layout", "android", "--vd-compat", "ignore", "--strict"],
+    ] {
+        assert!(usage_error(&args).contains("--strict"), "{args:?}");
+    }
+    assert!(usage_error(&["export", doc.as_str(), "-o", "res", "--layout", "flutter", "--no-vector-drawables"]).contains("android"));
+    std::fs::remove_dir_all(dir).unwrap();
+}

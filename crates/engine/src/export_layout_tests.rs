@@ -113,6 +113,28 @@ fn android_writes_a_vector_layer_as_one_vector_drawable() {
 }
 
 #[test]
+fn strict_writes_nothing_when_a_drawable_would_change_something() {
+    let mut s = Session::new();
+    let icon = vector_icon(&mut s, "Faded");
+    // A second star over the first, at half opacity: overlaps the drawable can only approximate.
+    ex(&mut s, "shape.star", json!({"x": 106, "y": 2, "width": 16, "height": 16, "parent": icon}));
+    ex(&mut s, "node.set", json!({"ids": [icon], "props": {"opacity": 0.5}}));
+    let photo = layer(&mut s, "Photo");
+    let dir = std::env::temp_dir().join(format!("figcraft-layout-strict-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let p = json!({"ids": [photo, icon], "layout": "android", "dir": dir.to_string_lossy(), "strict": true});
+    let err = s.execute("file.exportLayers", &p).unwrap_err().to_string();
+    assert!(err.contains("drawable/faded.xml"), "names the file: {err}");
+    assert!(!dir.exists(), "not even the PNGs before it are written");
+    // Without `strict` the warnings come back with the file; `vdCompat` applies to the drawable.
+    let r = ex(&mut s, "file.exportLayers", json!({"ids": [icon], "layout": "android"}));
+    assert!(r["files"][0]["warnings"].as_array().is_some_and(|w| !w.is_empty()), "{r}");
+    let r = ex(&mut s, "file.exportLayers", json!({"ids": [icon], "layout": "android", "vdCompat": "ignore", "strict": true}));
+    assert_eq!(r["files"][0]["warnings"], json!([]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_layout_zips_like_the_flat_export() {
     let mut s = Session::new();
     let id = layer(&mut s, "Logo");

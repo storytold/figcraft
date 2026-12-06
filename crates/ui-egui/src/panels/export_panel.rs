@@ -79,13 +79,83 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, sel: &[NodeId
     let Some(first) = first else { return };
     preview(app, ui, doc, first, &list, &mut preview_idx);
     ui.data_mut(|d| d.insert_temp(preview_idx_id, preview_idx));
-    let label = match (layers.len(), name) {
-        (1, Some(name)) => trf("Export {name}", &[("name", &name)]),
-        (k, _) => trn("Export {n} layers", k, &[]),
+    let layout = layout_row(app, ui);
+    let label = match (layout, layers.len(), name) {
+        // A layout writes every selected layer, with or without settings.
+        (Some(_), ..) => trn("Export {n} layers", sel.len(), &[]),
+        (None, 1, Some(name)) => trf("Export {name}", &[("name", &name)]),
+        (None, k, _) => trn("Export {n} layers", k, &[]),
     };
     if wide_button(ui, &label) {
-        export_layers(app, sel, false);
+        match layout {
+            Some(layout) => {
+                let params = layout_params(app, sel, layout);
+                export_files(app, params);
+            }
+            None => export_layers(app, sel, false),
+        }
     }
+}
+
+/// The app project layouts (`file.exportLayers {layout}`, #1689): `layout`, its name and the files
+/// it writes. The Export section and the Export dialog offer them.
+pub(crate) const APP_LAYOUTS: [(&str, &str, &str); 3] = [
+    ("flutter", tr_noop("Flutter: 1x, 2x and 3x"), tr_noop("name.png, 2.0x/name.png and 3.0x/name.png")),
+    ("ios", tr_noop("iOS image set: 1x, 2x and 3x"), tr_noop("name.imageset/ with name.png, name@2x.png, name@3x.png and Contents.json")),
+    (
+        "android",
+        tr_noop("Android: mdpi to xxxhdpi"),
+        tr_noop("drawable-mdpi/ to drawable-xxxhdpi/, at 1x, 1.5x, 2x, 3x and 4x; a layer of vector shapes only as drawable/name.xml"),
+    ),
+];
+
+/// `file.exportLayers` params writing `ids` in app `layout`; Android takes the Vector Drawable choice.
+pub(crate) fn layout_params(app: &FigApp, ids: &[NodeId], layout: &str) -> Value {
+    let mut params = json!({"ids": ids, "layout": layout});
+    if layout == "android" {
+        params["vectorDrawables"] = json!(app.ui.export_vector_drawables);
+    }
+    params
+}
+
+/// Android's choice for layers drawn only by vector shapes: one Vector Drawable, or density PNGs.
+pub(crate) fn vector_drawables_option(app: &mut FigApp, ui: &mut Ui, label: &str) {
+    if widgets::checkbox(ui, app.ui.export_vector_drawables, label) {
+        app.ui.export_vector_drawables = !app.ui.export_vector_drawables;
+    }
+}
+
+/// The Export section's layout: each layer's own settings, or an app project's folders (with
+/// Android's Vector Drawable choice under it). Returns the app layout picked.
+fn layout_row(app: &mut FigApp, ui: &mut Ui) -> Option<&'static str> {
+    let t = Tokens::get(ui.ctx());
+    let own = tr("Each layer's own settings");
+    let shown = APP_LAYOUTS.iter().find(|(l, ..)| app.ui.export_layout == Some(*l)).map_or(own, |(_, name, _)| tr(name));
+    let mut picked = None;
+    row(ui, 32.0, |ui| {
+        widgets::label(ui, tr("Layout"), t.text_secondary);
+        let w = (ui.available_width() - 4.0).max(48.0);
+        let resp = widgets::dropdown(ui, shown, w, None);
+        menu_popup(&resp).show(|ui| {
+            if menu_row(ui, own, "", 0.0, |_, _, _| {}).clicked() {
+                picked = Some(None);
+                ui.close();
+            }
+            for (layout, name, tip) in APP_LAYOUTS {
+                if menu_row(ui, tr(name), "", 0.0, |_, _, _| {}).on_hover_text(tr(tip)).clicked() {
+                    picked = Some(Some(layout));
+                    ui.close();
+                }
+            }
+        });
+    });
+    if let Some(layout) = picked {
+        app.ui.export_layout = layout;
+    }
+    if app.ui.export_layout == Some("android") {
+        row(ui, 28.0, |ui| vector_drawables_option(app, ui, tr("Vector layers as drawable/name.xml")));
+    }
+    app.ui.export_layout
 }
 
 /// One export setting: size (typed or picked; images only, SVG and PDF are vector), suffix,

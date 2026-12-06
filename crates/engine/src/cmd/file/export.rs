@@ -399,14 +399,27 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
     let compat = vd_compat_param(cmd, p)?;
     // And a color profile for every PNG, JPG and WebP.
     let profile = color_profile_param(cmd, p)?;
+    let setting_of = |job: &ExportJob| ExportSetting {
+        print: print.unwrap_or(job.setting.print),
+        vd_compat: compat.unwrap_or(job.setting.vd_compat),
+        color_profile: profile.unwrap_or(job.setting.color_profile),
+        ..job.setting.clone()
+    };
+    // `strict`: nothing is written when an Android Vector Drawable would leave out or change something.
+    if boolean(p, "strict").unwrap_or(false) {
+        let mut lost = Vec::new();
+        for job in jobs.iter().filter(|j| j.setting.format == ExportFormat::VectorDrawable) {
+            let setting = setting_of(job);
+            let (_, warnings) = export_file(doc, &[job.id], &setting, export_scale(doc, &[job.id], &setting))?;
+            lost.extend(warnings.into_iter().map(|w| format!("{}: {w}", job.file)));
+        }
+        if !lost.is_empty() {
+            return Err(bad(cmd, format!("nothing was written (strict): the export would leave out or change: {}", lost.join("; "))));
+        }
+    }
     let mut files = Vec::with_capacity(jobs.len());
     for job in &jobs {
-        let setting = ExportSetting {
-            print: print.unwrap_or(job.setting.print),
-            vd_compat: compat.unwrap_or(job.setting.vd_compat),
-            color_profile: profile.unwrap_or(job.setting.color_profile),
-            ..job.setting.clone()
-        };
+        let setting = setting_of(job);
         let scale = export_scale(doc, &[job.id], &setting);
         let (bytes, warnings) = export_file(doc, &[job.id], &setting, scale)?;
         let mut f = json!({"name": job.file, "id": job.id, "bytes": bytes.len()});

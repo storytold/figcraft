@@ -1,6 +1,6 @@
 use super::{
     Align2, Context, CornerRadius, ExportFormat, ExportSetting, ExportSize, FigApp, Path, RichText, Sense, Stroke, Tokens, Value, export_files,
-    export_jobs, export_layers, exportable_layers, json, regular, save_one, suggested_name, tr, tr_noop, trf, trn, vec2, window,
+    export_jobs, export_layers, exportable_layers, json, regular, save_one, suggested_name, tr, trf, trn, vec2, window,
 };
 
 /// A `.fig` Save as result is an export; only native saves report that the document was saved
@@ -68,17 +68,6 @@ enum ExportChoice {
     /// The whole file as `.fig` (experimental).
     Fig,
 }
-
-/// The app project layouts the Export dialog offers: `layout`, its row and the files it writes.
-const APP_LAYOUTS: [(&str, &str, &str); 3] = [
-    ("flutter", tr_noop("Flutter: 1x, 2x and 3x"), tr_noop("name.png, 2.0x/name.png and 3.0x/name.png")),
-    ("ios", tr_noop("iOS image set: 1x, 2x and 3x"), tr_noop("name.imageset/ with name.png, name@2x.png, name@3x.png and Contents.json")),
-    (
-        "android",
-        tr_noop("Android: mdpi to xxxhdpi"),
-        tr_noop("drawable-mdpi/ to drawable-xxxhdpi/, at 1x, 1.5x, 2x, 3x and 4x; a layer of vector shapes only as drawable/name.xml"),
-    ),
-];
 
 /// The Export dialog: the layers' own export settings when they have some, and one-off presets for
 /// the selection (or the page) as one file.
@@ -165,11 +154,12 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
         divider(ui);
         caption(ui, &trn("{n} layers as PNGs in an app project's folders", ids.len(), &[]));
         ui.add_space(4.0);
-        for (layout, label, tip) in APP_LAYOUTS {
+        for (layout, label, tip) in crate::export_panel::APP_LAYOUTS {
             if row_tip(ui, tr(label), Some(tr(tip))) {
                 choice = Some(ExportChoice::App(layout));
             }
         }
+        crate::export_panel::vector_drawables_option(app, ui, tr("Android: vector layers as drawable/name.xml"));
         divider(ui);
         caption(ui, tr("The whole file"));
         ui.add_space(4.0);
@@ -182,7 +172,10 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
     match choice {
         Some(ExportChoice::Layers) => export_layers(app, &with_settings, false),
         Some(ExportChoice::Once(s)) if !ids.is_empty() => save_one(app, &ids, &s, &suggested_name(&doc, &ids, &s, "Export")),
-        Some(ExportChoice::App(layout)) if !ids.is_empty() => export_files(app, json!({"ids": ids, "layout": layout})),
+        Some(ExportChoice::App(layout)) if !ids.is_empty() => {
+            let params = crate::export_panel::layout_params(app, &ids, layout);
+            export_files(app, params);
+        }
         Some(ExportChoice::Once(_) | ExportChoice::App(_)) => app.toast(tr("Nothing to export")),
         Some(ExportChoice::Fig) => save_fig(app, &doc.name),
         None => {}

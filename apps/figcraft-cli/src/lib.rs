@@ -106,6 +106,7 @@ fn dispatch(cli: Cli, io: &mut Io) -> CliResult<i32> {
                 node: a.node,
                 strict: a.strict,
                 layout: a.layout,
+                vector_drawables: !a.no_vector_drawables,
             };
             confined(&a.roots, || files::export(&a.file, &a.out, &target, io))
         }
@@ -291,11 +292,22 @@ fn check(command: &Command) -> CliResult<()> {
     let unchecked = |what: &str, formats: &str| {
         Err(CliError::Usage(format!("--strict checks {formats}, the formats that report what they leave out; {what} isn't one of them")))
     };
+    // `--layout android` writes Vector Drawables, which report what they leave out; other layouts write PNGs.
+    let layout_xml = |a: &args::ExportArgs| a.layout.as_deref() == Some("android") && !a.no_vector_drawables;
+    let layout = |a: &args::ExportArgs| a.layout.clone().filter(|l| l != "flat");
     match command {
-        Command::Export(a) if a.strict && !files::export_reports_losses(a.format.as_deref(), &a.out) => {
-            return unchecked(&format!("--out {}", a.out), "fig, penpot and xml exports");
+        Command::Export(a) if a.no_vector_drawables && a.layout.as_deref() != Some("android") => {
+            return Err(CliError::Usage("--no-vector-drawables goes only with --layout android".into()));
         }
-        Command::Export(a) if a.strict && a.vd_compat == figcraft_doc::VdCompat::Ignore && files::export_writes_xml(a.format.as_deref(), &a.out) => {
+        Command::Export(a) if a.strict && !layout_xml(a) && (layout(a).is_some() || !files::export_reports_losses(a.format.as_deref(), &a.out)) => {
+            let what = layout(a).map_or_else(|| format!("--out {}", a.out), |l| format!("--layout {l}"));
+            return unchecked(&what, "fig, penpot and xml exports and --layout android");
+        }
+        Command::Export(a)
+            if a.strict
+                && a.vd_compat == figcraft_doc::VdCompat::Ignore
+                && (layout_xml(a) || files::export_writes_xml(a.format.as_deref(), &a.out)) =>
+        {
             return Err(CliError::Usage("--strict can't check --vd-compat ignore, which drops what it can't draw without saying so".into()));
         }
         Command::Convert(a) if a.strict && !files::save_reports_losses(&a.output) => {

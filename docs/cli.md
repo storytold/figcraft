@@ -142,7 +142,7 @@ $ figcraft-cli diff design.fig roundtrip.fig
 show what was dropped or added, not what changed inside a layer: equal counts don't prove the files
 are identical.
 
-### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|penpot] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--vd-compat bestEffort|exact|ignore] [--strict] [--layout flat|flutter|ios|android]`
+### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|penpot] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--vd-compat bestEffort|exact|ignore] [--strict] [--layout flat|flutter|ios|android] [--no-vector-drawables]`
 
 - `<out>` is a directory: one file per top-level frame of the selected page, named
   after the frame (`Home.png`, `Settings.png`…); with no frames, one file per top-level layer.
@@ -187,8 +187,11 @@ are identical.
   (`Home Icon` → `home_icon`): `flutter` writes `name.png`, `2.0x/name.png` and `3.0x/name.png`;
   `ios` an image set, `name.imageset/` with `name.png`, `name@2x.png`, `name@3x.png` and its
   `Contents.json`; `android` `drawable-mdpi/` to `drawable-xxxhdpi/` at 1x, 1.5x, 2x, 3x and 4x,
-  and a layer drawn only by vector shapes as one Vector Drawable, `drawable/name.xml`.
-  `flat` (the default) is the usual export. `<out>` must be a folder (an image, `.fig` or `.penpot`
+  and a layer drawn only by vector shapes as one Vector Drawable, `drawable/name.xml`, whose
+  `note:` lines, `--vd-compat` and `--strict` work as for `--format xml` (nothing is written when a
+  drawable would leave something out). `--no-vector-drawables` writes PNGs for those layers too;
+  it goes only with `--layout android`. `--strict` with another layout, or with
+  `--no-vector-drawables`, is a usage error: PNGs report nothing to check. `flat` (the default) is the usual export. `<out>` must be a folder (an image, `.fig` or `.penpot`
   name is a usage error), and `--format` and `--scale` don't go with it. One export writes at most
   1000 files: past that, the error says how many layers were left out and the exit code is 1. It is
   `file.exportLayers {layout}` (see `docs/mcp.md`).

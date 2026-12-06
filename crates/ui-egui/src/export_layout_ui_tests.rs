@@ -49,6 +49,25 @@ fn an_ios_layout_writes_its_image_set_into_the_folder_picked() {
 }
 
 #[test]
+fn the_android_switch_picks_drawables_or_pngs_for_vector_layers() {
+    let dir = std::env::temp_dir().join(format!("figcraft-layout-vd-ui-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = Session::new();
+    let r = s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 24, "height": 24, "name": "Icon"})).unwrap();
+    let icon: NodeId = serde_json::from_value(r["id"].clone()).unwrap();
+    s.execute("shape.star", &json!({"x": 2, "y": 2, "width": 20, "height": 20, "parent": icon})).unwrap();
+    let mut app = FigApp::new(s, Box::new(Folder(dir.clone())));
+    for (drawables, written) in [(true, dir.join("drawable/icon.xml")), (false, dir.join("drawable-xxxhdpi/icon.png"))] {
+        app.ui.export_vector_drawables = drawables;
+        let params = crate::export_panel::layout_params(&app, &[icon], "android");
+        export_files(&mut app, params);
+        app.poll_dialog(&egui::Context::default());
+        assert!(written.is_file(), "{written:?}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_layout_export_past_the_file_limit_says_how_many_layers_it_left_out() {
     // Five PNGs per layer for Android: one export holds 200 layers.
     let mut s = Session::new();
