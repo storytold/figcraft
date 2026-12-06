@@ -16,12 +16,16 @@ without a window.
 ### In the open FigCraft window
 
 1. In FigCraft, open **Preferences › AI agents…** and tick **Let AI agents use this window** (off
-   by default; **Allow Agent Control** stays on). FigCraft starts listening at once, no restart: on
+   by default; **Allow Agent Control** stays on). With the Craft suite's `AI-MCP` flag on, that
+   page has no such checkbox: turn on the ArtCraft Launcher's *Settings › AI agents* switch for
+   FigCraft instead (see below). FigCraft starts listening at once, no restart: on
    a free loopback port (or the **Control Port** you set), with a token kept in an owner-only file
    in its settings folder, and it publishes where in `agent-connection.json` there. Unticking it,
    or turning Allow Agent Control off, stops it and removes the file. Only you can tick it: an
    agent's request can't change these settings, over any channel.
-2. Register plain `figcraft-cli mcp`, with no other flag:
+2. Register plain `figcraft-cli mcp`, with no other flag. It picks its route when it starts: if
+   agents were still off then, it runs headless (and, without roots, refuses to start), so restart
+   the MCP server, or the agent tool, after turning agents on:
 
 ```sh
 /path/to/target/release/figcraft-cli mcp
@@ -35,12 +39,15 @@ Before every call the CLI reads `agent-connection.json` and signs in with the ch
 (the window proves it holds the token first, and the token never crosses the wire), so the client's
 configuration holds no port and no token, and FigCraft may start, quit or restart while the client
 stays connected. What agents ask the window to read or write is confined to the agent folder,
-`Documents/ArtCraft/Agents/FigCraft` (made when missing), unless the app was started with automation
-roots of its own, which apply instead; agents can't change these settings (`pref.agents` refuses a
-request confined to automation roots), and the `agent_folders` tool tells an agent where it may work.
-A call that finds FigCraft closed starts it and waits for it; `--when-closed headless` serves a
-session without a window instead (in the agent folder, or the automation roots given to `mcp`), and
-`--when-closed error` answers with an error that asks to open FigCraft. The channel takes requests of
+`Documents/ArtCraft/Agents/FigCraft` (made when missing), or to the folders set on the AI agents
+page (shown with the `AI-MCP` flag; once set, they apply without it too), unless the app was started
+with automation roots of its own, which apply instead; agents can't change these settings
+(`pref.agents` refuses every request from an agent or the control channel), and the
+`agent_folders` tool tells an agent where it may work. A call that finds FigCraft closed follows
+*When FigCraft is closed* (on the same page with the `AI-MCP` flag; start it by default): `launch`
+starts it and waits for it, `headless` serves a session without a window instead (in the agent
+folders, or the automation roots given to `mcp`), and `error` answers with an error that asks to
+open FigCraft. `--when-closed launch|headless|error` overrides the saved setting. The channel takes requests of
 up to 1 MiB and answers with up to 8 MiB: put large images in a file in the agent folder and open it
 rather than sending them inline. A Nightly never listens, and neither does a window started with
 `--control` (that channel stays the script's, see below).
@@ -83,7 +90,7 @@ The server lives in `crates/mcp` (`figcraft-mcp`) and is started by the CLI:
 
 | Command | Backend |
 |---|---|
-| `figcraft-cli mcp` | **The open app**: while agents may use FigCraft (Preferences › AI agents, see [Set up](#in-the-open-figcraft-window)), each call goes to the open FigCraft window; while it is closed, `--when-closed launch\|headless\|error` decides (start it by default). Otherwise headless, which needs both roots. |
+| `figcraft-cli mcp` | **The open app**: chosen when the server starts. If agents may use FigCraft then (Preferences › AI agents, or the ArtCraft Launcher's switch with the `AI-MCP` flag, see [Set up](#in-the-open-figcraft-window)), each call goes to the open FigCraft window while they still may; while it is closed, the saved *When FigCraft is closed* setting decides (start it by default), or `--when-closed launch\|headless\|error` instead. Otherwise the server is headless for its whole run, which needs both roots: restart it after turning agents on. |
 | `figcraft-cli mcp --headless` | **Headless**: an in-process engine session with one untitled document. No window; renders with the CPU renderer. |
 | `figcraft-cli mcp --attach <port>` | **Attached** (deprecated, goes in a future release; it prints a line saying so): drives a running FigCraft app through its control channel (`figcraft --control <port>`). The user sees every change live. |
 

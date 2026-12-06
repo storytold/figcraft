@@ -29,8 +29,7 @@ app that can't write the file doesn't listen.
 methods on a loopback port of the suite's agents channel (craft-libs
 `craft_automation::agents::AgentLink`, the same in every Craft app). The consent is the person's
 own: Preferences › AI agents… › Let AI agents use this window (`connectAgents` in the preferences,
-off by default, as PhotoCraft saves it; a usable Control Port saved before the choice existed reads
-as on). Allow Agent Control off refuses agents either way. With the Craft suite's `AI-MCP` flag, the
+off by default, as PhotoCraft saves it; a saved Control Port alone is no consent). Allow Agent Control off refuses agents either way. With the Craft suite's `AI-MCP` flag, the
 ArtCraft Launcher's agents switch decides instead. Only the person changes these: `pref.agents`
 refuses a change from any control-channel request (the agents channel, `--control`, the in-app
 agent) and from a frame applying `ui.input`, so an agent can't let itself in. The port is
