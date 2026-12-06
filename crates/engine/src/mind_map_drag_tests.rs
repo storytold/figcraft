@@ -142,3 +142,19 @@ fn a_first_nodes_child_dragged_to_its_empty_other_side_starts_a_column_there() {
     assert_eq!(branch_sides(&s, under_a), (Side::Left, Side::Right), "the branch under it turns too");
     assert!(bx(&s, root).x1 < bx(&s, b).x0 && bx(&s, root).x1 < bx(&s, c).x0, "b and c stay on the right");
 }
+
+#[test]
+fn an_org_charts_only_child_dragged_beside_its_first_node_stays_in_the_chart() {
+    let mut s = board();
+    let (root, [a, b, c], _) = map(&mut s);
+    s.execute("board.mindMapLayout", &json!({"id": root, "layout": "down"})).unwrap();
+    // Down to one child: the chart is still an org chart.
+    s.execute("edit.delete", &json!({"ids": [b, c]})).unwrap();
+    let was = branch_sides(&s, a);
+    assert_eq!(was, (Side::Bottom, Side::Top));
+    // Where a sideways map's left column would stand.
+    let to = Point::new(bx(&s, root).x0 - 88.0 - bx(&s, a).width() / 2.0, bx(&s, root).center().y);
+    drag(&mut s, a, to);
+    assert_eq!(branch_sides(&s, a), was, "its branch still grows down");
+    assert!(bx(&s, a).y0 > bx(&s, root).y1, "laid out below the first node again");
+}

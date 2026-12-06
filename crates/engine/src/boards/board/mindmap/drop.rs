@@ -31,8 +31,10 @@ pub(super) fn landing(doc: &Document, bs: &[Branch], a: Branch, mid: Point) -> O
     for (parent, list) in kids.iter().filter(|(p, _)| free(**p)) {
         let span =
             |grow: Grow| list.iter().filter(|b| b.grow == grow && b.child != id).filter_map(|b| doc.world_bounds(b.child)).reduce(|u, r| u.union(r));
-        // A first node growing sideways can take children on a side it has none on yet.
-        let sideways_root = (arriving(bs, *parent).is_none() && span(Grow::Down).is_none()).then(|| doc.world_bounds(*parent)).flatten();
+        // A first node growing sideways can take children on a side it has none on yet (an org
+        // chart, the moved node counted, keeps its rows).
+        let sideways = arriving(bs, *parent).is_none() && list.iter().all(|b| b.grow != Grow::Down);
+        let sideways_root = sideways.then(|| doc.world_bounds(*parent)).flatten();
         for grow in [Grow::Right, Grow::Left, Grow::Down] {
             let span = match (span(grow), sideways_root) {
                 (Some(span), _) => span,
