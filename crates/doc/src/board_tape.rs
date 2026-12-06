@@ -7,8 +7,6 @@ use serde::{Deserialize, Serialize};
 
 /// How wide a strip of tape is.
 pub const TAPE_WIDTH: f64 = 32.0;
-/// How long a click makes a strip.
-pub const TAPE_LENGTH: f64 = 200.0;
 /// The longest strip (a longer drag stops there).
 pub const TAPE_MAX_LENGTH: f64 = 10_000.0;
 /// How far the zigzag of a short end reaches in.
@@ -27,9 +25,12 @@ pub enum TapePattern {
     Dots,
     Grid,
     Plain,
+    /// A picture tiled along the strip: the print layer holds it as an image fill.
+    Image,
 }
 
 impl TapePattern {
+    /// The patterns drawn here (an image pattern needs a picture, so it isn't one of them).
     pub const ALL: [TapePattern; 4] = [TapePattern::Stripes, TapePattern::Dots, TapePattern::Grid, TapePattern::Plain];
 
     pub fn id(self) -> &'static str {
@@ -38,11 +39,12 @@ impl TapePattern {
             TapePattern::Dots => "dots",
             TapePattern::Grid => "grid",
             TapePattern::Plain => "plain",
+            TapePattern::Image => "image",
         }
     }
 
     pub fn from_id(s: &str) -> Option<TapePattern> {
-        TapePattern::ALL.into_iter().find(|t| t.id().eq_ignore_ascii_case(s))
+        TapePattern::ALL.into_iter().chain([TapePattern::Image]).find(|t| t.id().eq_ignore_ascii_case(s))
     }
 
     pub fn label(self) -> &'static str {
@@ -51,12 +53,16 @@ impl TapePattern {
             TapePattern::Dots => "Dotted tape",
             TapePattern::Grid => "Grid tape",
             TapePattern::Plain => "Plain tape",
+            TapePattern::Image => "Image tape",
         }
     }
 
     /// The print on a strip `len` long and `w` wide (filled), inside its zigzag ends; none for
-    /// plain tape.
+    /// plain tape, and the whole strip for an image (which fills it).
     pub fn path(self, len: f64, w: f64) -> BezPath {
+        if self == TapePattern::Image {
+            return tape_outline(len, w);
+        }
         let (x0, x1) = (TOOTH, (len - TOOTH).max(TOOTH));
         let mut p = BezPath::new();
         let rect = |p: &mut BezPath, a: Point, b: Point| {
@@ -68,7 +74,7 @@ impl TapePattern {
         };
         let steps = ((x1 - x0) / STEP).floor().max(0.0) as usize;
         match self {
-            TapePattern::Plain => {}
+            TapePattern::Plain | TapePattern::Image => {}
             TapePattern::Stripes => {
                 // Slanted bands, half a step wide, cut off at the ends.
                 let lean = w * 0.5;

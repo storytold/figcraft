@@ -1,6 +1,7 @@
 //! Washi tape on boards: a strip laid by `board.tape` or the tape tool runs from where it
-//! starts to where it ends, turned to match, lets what is under it show, recolours, saves, and
-//! refuses bad input; and an image on a board crops with a double-click as in design files.
+//! starts to where it ends, turned to match, lets what is under it show, recolours, changes its
+//! pattern (a picture too), lengthens from its ends, saves, and refuses bad input; and an image on
+//! a board crops with a double-click as in design files.
 
 use figcraft_color::{ImageScaleMode, PaintKind};
 use figcraft_doc::{BoardItem, NodeId, TapePattern};
@@ -9,7 +10,7 @@ use serde_json::json;
 
 use crate::Session;
 use crate::board_tests::{board, id, node};
-use crate::tools::{PointerEvent, PointerKind};
+use crate::tools::{Handle, PointerEvent, PointerKind, ToolId};
 
 fn near(a: Point, b: Point) -> bool {
     (a - b).hypot() < 1e-6
@@ -20,6 +21,13 @@ fn ends(s: &Session, t: NodeId) -> (Point, Point) {
     let doc = s.doc().unwrap();
     let (n, m) = (doc.node(t).unwrap(), doc.world_transform(t));
     (m * Point::new(0.0, n.height / 2.0), m * Point::new(n.width, n.height / 2.0))
+}
+
+/// Whether a click's piece of tape is about as long as the tape is thick.
+fn squarish(s: &Session, t: NodeId) -> bool {
+    let (a, b) = ends(s, t);
+    let thick = node(s, t).height;
+    (a - b).hypot() > thick / 2.0 && (a - b).hypot() < thick * 2.0
 }
 
 fn tapes(s: &Session) -> Vec<NodeId> {
@@ -33,7 +41,7 @@ fn tape_runs_from_its_start_to_its_end_at_any_angle_and_lets_what_is_under_it_sh
         let r = s.execute("board.tape", &json!({"x1": a.0, "y1": a.1, "x2": b.0, "y2": b.1, "pattern": "dots"})).unwrap();
         let t = id(&r, "id");
         let (start, end) = ends(&s, t);
-        assert!(near(start, Point::from(a)) && near(end, Point::from(b)), "{a:?} â†’ {b:?}: {start:?} â†’ {end:?}");
+        assert!(near(start, Point::from(a)) && near(end, Point::from(b)), "{a:?} → {b:?}: {start:?} → {end:?}");
         assert!(matches!(node(&s, t).board, Some(BoardItem::Tape { pattern: TapePattern::Dots, .. })));
         assert_eq!(s.selection(), vec![t]);
     }
@@ -57,17 +65,21 @@ fn the_tape_tool_lays_a_strip_along_a_drag_or_one_centred_on_a_click() {
     let t = tapes(&s);
     assert_eq!(t.len(), 1);
     let (a, b) = ends(&s, t[0]);
-    assert!(near(a, Point::new(10.0, 10.0)) && near(b, Point::new(10.0, 310.0)), "{a:?} â†’ {b:?}");
+    assert!(near(a, Point::new(10.0, 10.0)) && near(b, Point::new(10.0, 310.0)), "{a:?} → {b:?}");
     assert!(matches!(node(&s, t[0]).board, Some(BoardItem::Tape { pattern: TapePattern::Grid, .. })));
     assert_eq!(s.ds().unwrap().history.undo.len(), steps + 1, "one undo step");
-    // A click: a strip of some length, level, its middle at the click.
-    s.execute("tool.tape", &json!({})).unwrap();
+    // The tool stays for the next strip; a click lays a short piece, level, its middle at the click.
+    assert_eq!(s.tool.tool, ToolId::Tape);
     s.pointer(&PointerEvent::at(PointerKind::Down, 500.0, 50.0, 1.0)).unwrap();
     s.pointer(&PointerEvent::at(PointerKind::Up, 500.0, 50.0, 1.0)).unwrap();
     let click = *tapes(&s).iter().find(|i| !t.contains(i)).expect("a click lays tape");
     let (a, b) = ends(&s, click);
-    assert!(b.x - a.x > 50.0 && (a.y - 50.0).abs() < 1e-6 && (b.y - 50.0).abs() < 1e-6, "{a:?} â†’ {b:?}");
+    assert!(b.x > a.x && (a.y - 50.0).abs() < 1e-6 && (b.y - 50.0).abs() < 1e-6, "{a:?} → {b:?}");
+    assert!(squarish(&s, click), "about as long as thick: {a:?} → {b:?}");
     assert!(near(a.midpoint(b), Point::new(500.0, 50.0)));
+    assert_eq!(s.tool.tool, ToolId::Tape, "still laying tape");
+    s.escape().unwrap();
+    assert_eq!(s.tool.tool, ToolId::Move, "Escape goes back to selecting");
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(tapes(&s).is_empty(), "undo takes both away");
@@ -77,14 +89,14 @@ fn the_tape_tool_lays_a_strip_along_a_drag_or_one_centred_on_a_click() {
 fn a_drag_shorter_than_the_shortest_strip_at_high_zoom_lays_one_like_a_click() {
     let mut s = board();
     s.execute("tool.tape", &json!({})).unwrap();
-    // 10 screen pixels at 20Ã— zoom: a drag, but half a unit on the page.
+    // 10 screen pixels at 20× zoom: a drag, but half a unit on the page.
     s.pointer(&PointerEvent::at(PointerKind::Down, 50.0, 50.0, 20.0)).unwrap();
     s.pointer(&PointerEvent::at(PointerKind::Move, 50.5, 50.0, 20.0)).unwrap();
     s.pointer(&PointerEvent::at(PointerKind::Up, 50.5, 50.0, 20.0)).unwrap();
     let t = tapes(&s);
     assert_eq!(t.len(), 1);
     let (a, b) = ends(&s, t[0]);
-    assert!(near(a.midpoint(b), Point::new(50.0, 50.0)) && b.x - a.x > 50.0, "{a:?} â†’ {b:?}");
+    assert!(near(a.midpoint(b), Point::new(50.0, 50.0)) && squarish(&s, t[0]), "{a:?} → {b:?}");
 }
 
 #[test]
@@ -194,4 +206,125 @@ fn a_double_click_on_an_image_on_a_board_crops_it() {
     crate::image_crop_tests::double_click(&mut s, 100.0, 75.0);
     let PaintKind::Image(img) = &node(&s, layer).fills[0].kind else { panic!("image fill") };
     assert_eq!(img.scale_mode, ImageScaleMode::Crop);
+}
+
+#[test]
+fn w_picks_the_tape_tool_on_boards() {
+    use crate::keymap::{Context, Platform, lookup, parse};
+    let (mods, key) = parse("W").unwrap();
+    for p in [Platform::Mac, Platform::Other] {
+        assert_eq!(lookup(p, Context::Canvas, key, mods).map(|b| b.id), Some("tool.tape"), "{p:?}");
+    }
+    let mut s = board();
+    s.execute("tool.tape", &json!({})).unwrap();
+    assert_eq!(s.tool.tool, ToolId::Tape);
+}
+
+/// How many segments the print of tape `t` is drawn with (none without a print).
+fn print_pieces(s: &Session, t: NodeId) -> usize {
+    let Some(BoardItem::Tape { print: Some(k), .. }) = node(s, t).board else { return 0 };
+    match &node(s, k).kind {
+        figcraft_doc::NodeKind::Vector { network } => network.segments.len(),
+        _ => 0,
+    }
+}
+
+#[test]
+fn dragging_a_tape_end_lengthens_it_along_its_own_line_only() {
+    let mut s = board();
+    let t = id(&s.execute("board.tape", &json!({"x1": 100, "y1": 100, "x2": 260, "y2": 220, "pattern": "stripes"})).unwrap(), "id");
+    let (a, b) = ends(&s, t);
+    let (thick, pieces) = (node(&s, t).height, print_pieces(&s, t));
+    let doc = s.doc().unwrap();
+    // One handle at each end, none on the corners.
+    for end in [a, b] {
+        assert!(matches!(crate::tools::handle_at(doc, &[t], end, 1.0), Some(Handle::Edge(_))), "{end:?}");
+    }
+    let corners = crate::tools::selection_box(doc, &[t]).unwrap();
+    assert!(corners.iter().all(|c| !matches!(crate::tools::handle_at(doc, &[t], *c, 1.0), Some(Handle::Corner(_)))));
+    // Out along the line and sideways too: only the length changes.
+    let along = (b - a) / (b - a).hypot();
+    let side = figcraft_geom::Vec2::new(-along.y, along.x);
+    let to = b + along * 100.0 + side * 40.0;
+    s.pointer(&PointerEvent::at(PointerKind::Down, b.x, b.y, 1.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Move, to.x, to.y, 1.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Up, to.x, to.y, 1.0)).unwrap();
+    let (a2, b2) = ends(&s, t);
+    assert!(near(a, a2), "the other end stays: {a:?} → {a2:?}");
+    assert!((b2 - a).hypot() > (b - a).hypot() + 50.0, "longer");
+    assert!((b2 - a).cross(along).abs() < 1e-6, "on its own line: {b2:?}");
+    assert!((node(&s, t).height - thick).abs() < 1e-9, "as thick as before");
+    assert!(print_pieces(&s, t) > pieces, "the print repeats further rather than stretching");
+}
+
+/// A small PNG, base64 as `data` takes it.
+fn picture() -> String {
+    use base64::Engine as _;
+    let img = image::RgbaImage::from_pixel(8, 16, image::Rgba([20, 120, 220, 255]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+    base64::engine::general_purpose::STANDARD.encode(out.into_inner())
+}
+
+fn pattern(s: &Session, t: NodeId) -> TapePattern {
+    match node(s, t).board {
+        Some(BoardItem::Tape { pattern, .. }) => pattern,
+        _ => panic!("tape"),
+    }
+}
+
+#[test]
+fn a_placed_strip_changes_its_pattern_and_keeps_its_colour() {
+    let mut s = board();
+    let t = id(&s.execute("board.tape", &json!({"x1": 0, "y1": 0, "x2": 300, "y2": 0, "pattern": "dots", "color": "green"})).unwrap(), "id");
+    let outline = |s: &Session| {
+        let Some(BoardItem::Tape { outline: Some(o), .. }) = node(s, t).board else { panic!("an outline") };
+        node(s, o).fills
+    };
+    let colour = outline(&s);
+    for (name, want, printed) in [("stripes", TapePattern::Stripes, true), ("plain", TapePattern::Plain, false), ("grid", TapePattern::Grid, true)] {
+        let r = s.execute("board.setTapePattern", &json!({"pattern": name})).unwrap();
+        assert_eq!(r["ids"], json!([t]), "the selected strip");
+        assert_eq!(pattern(&s, t), want);
+        assert_eq!(print_pieces(&s, t) > 0, printed, "{name}");
+        assert_eq!(outline(&s), colour, "{name} keeps the colour");
+        assert!(node(&s, t).opacity < 1.0, "{name} stays see-through");
+    }
+    // A picture, tiled along the strip.
+    s.execute("board.setTapePattern", &json!({"ids": [t], "pattern": "image", "data": picture()})).unwrap();
+    assert_eq!(pattern(&s, t), TapePattern::Image);
+    let Some(BoardItem::Tape { print: Some(k), .. }) = node(&s, t).board else { panic!("a print") };
+    assert!(matches!(&node(&s, k).fills[..], [f] if matches!(&f.kind, PaintKind::Image(i) if i.scale_mode == ImageScaleMode::Tile)));
+    // Recolouring leaves the picture.
+    s.execute("board.setColor", &json!({"ids": [t], "color": "blue"})).unwrap();
+    assert!(matches!(node(&s, k).fills[0].kind, PaintKind::Image(_)));
+    // A strip laid with a picture.
+    let r = s.execute("board.tape", &json!({"x1": 0, "y1": 100, "x2": 200, "y2": 100, "pattern": "image", "data": picture()})).unwrap();
+    assert_eq!(pattern(&s, id(&r, "id")), TapePattern::Image);
+    // Each change is one undo step.
+    for _ in 0..3 {
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    assert_eq!(pattern(&s, t), TapePattern::Grid);
+}
+
+#[test]
+fn changing_a_tape_pattern_refuses_bad_input() {
+    let mut s = board();
+    let t = id(&s.execute("board.tape", &json!({"x1": 0, "y1": 0, "x2": 300, "y2": 0, "pattern": "dots"})).unwrap(), "id");
+    let sticky = id(&s.execute("board.sticky", &json!({"x": 0, "y": 200})).unwrap(), "id");
+    for p in [
+        json!({"ids": [t]}),
+        json!({"ids": [t], "pattern": "tartan"}),
+        json!({"ids": [sticky], "pattern": "grid"}),
+        json!({"ids": [t], "pattern": "image"}),
+        json!({"ids": [t], "pattern": "image", "data": "bm90IGFuIGltYWdl"}),
+    ] {
+        assert!(s.execute("board.setTapePattern", &p).is_err(), "{p}");
+    }
+    assert_eq!(pattern(&s, t), TapePattern::Dots, "unchanged");
+    assert!(s.execute("tool.tape", &json!({"pattern": "image"})).is_err(), "the tool lays only drawn patterns");
+    let mut d = Session::new();
+    d.execute("file.new", &json!({})).unwrap();
+    assert!(d.execute("board.setTapePattern", &json!({"pattern": "grid"})).is_err());
 }
