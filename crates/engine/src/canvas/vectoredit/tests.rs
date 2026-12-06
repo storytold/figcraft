@@ -418,6 +418,29 @@ fn cut_pieces_show_the_edge_their_fill_closes_along() {
     }
 }
 
+/// An open loop whose ends a segment in no loop joins (#1951): rounded, the fill follows that
+/// segment, so no straight edge is drawn across it; with sharp points the fill closes straight.
+#[test]
+fn a_rounded_open_loop_shows_no_edge_where_a_segment_joins_its_ends() {
+    let mut s = Session::new();
+    let r = ex(&mut s, "vector.create", json!({"points": [[0, 0], [5, 0]], "closed": false}));
+    let id = crate::params::id_of(&r["id"]).unwrap();
+    let edges = |s: &mut Session, radius: f64| {
+        let corners = [pt(0.0, 0.0), pt(525.0, 525.0), pt(0.0, 525.0), pt(333.0, 0.0), pt(525.0, 183.0)];
+        let mut n = VectorNetwork::from_points(&corners, false);
+        n.segments = [(0, 3), (1, 2), (2, 0), (4, 1), (3, 4)].iter().map(|&(a, b)| figcraft_doc::Segment::line(a, b)).collect();
+        n.regions.push(figcraft_doc::Region { loops: vec![vec![3, 1, 2, 0]], ..Default::default() });
+        for v in &mut n.vertices {
+            v.radius = radius;
+        }
+        s.doc_mut().unwrap().get_mut(id).unwrap().kind = figcraft_doc::NodeKind::Vector { network: n.into() };
+        ex(s, "vector.edit.begin", json!({"id": id}));
+        overlay(s.doc().unwrap(), &ve(s)).unwrap().fill_edges
+    };
+    assert_eq!(edges(&mut s, 0.0).len(), 1, "sharp, the fill closes straight across the open ends");
+    assert!(edges(&mut s, 125.0).is_empty(), "rounded, the fill follows the joining segment");
+}
+
 #[test]
 fn delete_vs_delete_and_heal() {
     let mut s = Session::new();

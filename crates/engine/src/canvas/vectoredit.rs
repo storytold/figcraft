@@ -496,16 +496,19 @@ pub fn overlay(doc: &Document, ve: &VectorEdit) -> Option<EditOverlay> {
         [q.x, q.y]
     };
     let segments = (0..net.segments.len()).filter_map(|i| net.cubic(i)).map(|c| [p(c.p0), p(c.p1), p(c.p2), p(c.p3)]).collect();
-    let fill_edges = net
+    // The loops as the fill draws them: rounded, an open loop follows a segment joining its ends.
+    let rounded = net.rounded();
+    let filled = rounded.as_ref().unwrap_or(net);
+    let fill_edges = filled
         .regions
         .iter()
         .flat_map(|r| &r.loops)
         .filter_map(|lp| {
-            let walk = net.loop_walk(lp);
+            let walk = filled.loop_walk(lp);
             let (&(first, first_back), &(last, last_back)) = (walk.first()?, walk.last()?);
-            let start = net.segments.get(first).map(|s| if first_back { s.b } else { s.a })?;
-            let end = net.segments.get(last).map(|s| if last_back { s.a } else { s.b })?;
-            let (a, b) = (net.vertices.get(end)?.point(), net.vertices.get(start)?.point());
+            let start = filled.segments.get(first).map(|s| if first_back { s.b } else { s.a })?;
+            let end = filled.segments.get(last).map(|s| if last_back { s.a } else { s.b })?;
+            let (a, b) = (filled.vertices.get(end)?.point(), filled.vertices.get(start)?.point());
             (a != b).then(|| [p(a), p(b)])
         })
         .collect();
