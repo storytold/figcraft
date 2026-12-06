@@ -103,8 +103,8 @@ impl Drop for Cleanup {
         if let Some(h) = self.flight.take() {
             let _ = h.join();
         }
-        let _ = std::fs::remove_file(&self.path);
-        let _ = std::fs::remove_file(&self.note);
+        settle(std::fs::remove_file(&self.path), &self.path);
+        settle(std::fs::remove_file(&self.note), &self.note);
     }
 }
 
@@ -142,8 +142,17 @@ impl Recovery {
         let pid = std::process::id();
         (0..10).find_map(|n| {
             let dir = root.join(if n == 0 { pid.to_string() } else { format!("{pid}-{n}") });
-            std::fs::create_dir_all(&dir).ok()?;
-            let lock = lock_folder(&dir).ok()?;
+            if let Err(error) = std::fs::create_dir_all(&dir) {
+                log::warn!("recovery: can't create {}: {error}", dir.display());
+                return None;
+            }
+            let lock = match lock_folder(&dir) {
+                Ok(lock) => lock,
+                Err(error) => {
+                    log::warn!("recovery: can't lock {}: {error}", dir.display());
+                    return None;
+                }
+            };
             Some(Self { dir, _lock: lock, written: HashMap::new(), stale: Vec::new(), next: 0.0, waiting: Vec::new() })
         })
     }
@@ -266,16 +275,16 @@ impl Recovery {
             let cancel_bg = Arc::clone(&cancel);
             let job = move || {
                 if cancel_bg.load(Ordering::Acquire) {
-                    let _ = std::fs::remove_file(&path);
-                    let _ = std::fs::remove_file(&note);
+                    settle(std::fs::remove_file(&path), &path);
+                    settle(std::fs::remove_file(&note), &note);
                     return false;
                 }
                 if !write_atomic(&path, &doc, &versions, &branches) {
                     return false;
                 }
                 if cancel_bg.load(Ordering::Acquire) {
-                    let _ = std::fs::remove_file(&path);
-                    let _ = std::fs::remove_file(&note);
+                    settle(std::fs::remove_file(&path), &path);
+                    settle(std::fs::remove_file(&note), &note);
                     return false;
                 }
                 let _ = match online {
@@ -284,8 +293,8 @@ impl Recovery {
                     None => std::fs::remove_file(&note),
                 };
                 if cancel_bg.load(Ordering::Acquire) {
-                    let _ = std::fs::remove_file(&path);
-                    let _ = std::fs::remove_file(&note);
+                    settle(std::fs::remove_file(&path), &path);
+                    settle(std::fs::remove_file(&note), &note);
                     return false;
                 }
                 true
@@ -296,7 +305,13 @@ impl Recovery {
                     entry.done = Some(stamp);
                 }
             } else {
-                entry.flight = std::thread::Builder::new().name("recovery".into()).spawn(job).ok().map(|h| (stamp, cancel, h));
+                entry.flight = match std::thread::Builder::new().name("recovery".into()).spawn(job) {
+                    Ok(h) => Some((stamp, cancel, h)),
+                    Err(error) => {
+                        log::warn!("recovery: can't start the copy thread: {error}");
+                        None
+                    }
+                };
             }
         }
         // Closed documents.
@@ -354,21 +369,32 @@ impl Recovery {
             let _ = h.join();
         }
         drop(_lock);
-        let _ = std::fs::remove_dir_all(dir);
+        settle(std::fs::remove_dir_all(&dir), &dir);
+    }
+}
+
+/// Logs a failed removal of `path`, except that it was gone already.
+fn settle(removed: std::io::Result<()>, path: &Path) {
+    if let Err(error) = removed
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("recovery: can't remove {}: {error}", path.display());
     }
 }
 
 /// Remove a kept copy and its note, and its folder with its last copy (while another is kept
 /// there, its lock is held).
 fn remove_kept(w: Waiting) {
-    let _ = std::fs::remove_file(&w.copy);
-    let _ = std::fs::remove_file(w.copy.with_extension(ONLINE));
+    settle(std::fs::remove_file(&w.copy), &w.copy);
+    let note = w.copy.with_extension(ONLINE);
+    settle(std::fs::remove_file(&note), &note);
     let last = w._lock.as_ref().is_some_and(|l| Arc::strong_count(l) == 1);
     let dir = w.copy.parent().map(Path::to_path_buf).filter(|_| last);
     drop(w);
     if let Some(dir) = dir {
-        let _ = std::fs::remove_file(dir.join(LOCK));
-        let _ = std::fs::remove_dir(dir);
+        let lock = dir.join(LOCK);
+        settle(std::fs::remove_file(&lock), &lock);
+        settle(std::fs::remove_dir(&dir), &dir);
     }
 }
 
@@ -390,7 +416,16 @@ fn lock_folder(dir: &Path) -> Result<File, std::fs::TryLockError> {
 /// the copy to compare with what arrives. The session, or `None` when the copy isn't one (or its
 /// file isn't recorded any more, or is open already): then it opens as any other copy.
 fn rejoin_online(file: &Path, s: &mut Session) -> Option<u64> {
-    let note = std::fs::read_to_string(file.with_extension(ONLINE)).ok()?;
+    let note_path = file.with_extension(ONLINE);
+    let note = match std::fs::read_to_string(&note_path) {
+        Ok(note) => note,
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("recovery: can't read {}: {error}", note_path.display());
+            }
+            return None;
+        }
+    };
     let mut lines = note.lines().map(str::trim);
     let (server, id, at) = (lines.next()?, lines.next()?, lines.next()?);
     let mut at = at.split(' ').map(|n| n.parse::<u64>().ok());
@@ -408,7 +443,7 @@ fn write_atomic(path: &Path, doc: &figcraft_engine::doc::Document, versions: &[V
     let Ok(bytes) = figcraft_format::save_bytes_with_history(doc, None, versions, branches) else { return false };
     let tmp = path.with_extension("tmp");
     if write_private(&tmp, &bytes).is_err() {
-        let _ = std::fs::remove_file(&tmp);
+        settle(std::fs::remove_file(&tmp), &tmp);
         return false;
     }
     std::fs::rename(&tmp, path).is_ok()
@@ -487,7 +522,7 @@ pub fn recover_all(root: &Path, s: &mut Session) -> Recovered {
         match lock_folder(&path) {
             Ok(lock) => free.push((path, lock)),
             Err(std::fs::TryLockError::WouldBlock) => held.push(path),
-            Err(_) => {}
+            Err(error) => log::warn!("recovery: can't lock {}: {error}", path.display()),
         }
     }
     // A child between its `fork` and its `exec` shares the run's open descriptors, and a `flock`
@@ -497,7 +532,14 @@ pub fn recover_all(root: &Path, s: &mut Session) -> Recovered {
     #[cfg(unix)]
     if !held.is_empty() {
         std::thread::sleep(LOCK_WAIT);
-        free.extend(held.into_iter().filter_map(|path| lock_folder(&path).ok().map(|lock| (path, lock))));
+        free.extend(held.into_iter().filter_map(|path| match lock_folder(&path) {
+            Ok(lock) => Some((path, lock)),
+            Err(std::fs::TryLockError::WouldBlock) => None,
+            Err(error) => {
+                log::warn!("recovery: can't lock {}: {error}", path.display());
+                None
+            }
+        }));
     }
     for (path, lock) in free {
         let lock = Arc::new(lock);
@@ -505,20 +547,21 @@ pub fn recover_all(root: &Path, s: &mut Session) -> Recovered {
         for f in &files {
             if f.extension().is_some_and(|e| e == "tmp") {
                 // A copy cut off mid-write; the one before it is still there.
-                let _ = std::fs::remove_file(f);
+                settle(std::fs::remove_file(f), f);
             } else {
                 open(f, Some(&lock), s);
             }
         }
         // The notes go with their copies (one whose copy stays, stays with it).
         for f in files.iter().filter(|f| f.extension().is_some_and(|e| e == ONLINE) && !f.with_extension("figcraft").exists()) {
-            let _ = std::fs::remove_file(f);
+            settle(std::fs::remove_file(f), f);
         }
         // Empty now unless a copy couldn't be read, or is kept (its lock held).
         if Arc::strong_count(&lock) == 1 {
             drop(lock);
-            let _ = std::fs::remove_file(path.join(LOCK));
-            let _ = std::fs::remove_dir(&path);
+            let lock_file = path.join(LOCK);
+            settle(std::fs::remove_file(&lock_file), &lock_file);
+            settle(std::fs::remove_dir(&path), &path);
         }
     }
     out
