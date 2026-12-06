@@ -30,11 +30,15 @@ fn folder(name: &str, icon: &str, files: &[(&str, &[u8])]) -> (TempDir, Session)
 
 #[test]
 fn an_svg_icon_is_read_from_the_plugins_assets() {
-    let (_dir, mut s) = folder("svg", "assets/icon.svg", &[("icon.svg", SVG.as_bytes())]);
+    let (dir, mut s) = folder("svg", "assets/icon.svg", &[("icon.svg", SVG.as_bytes())]);
     let listed = ex(&mut s, "plugin.list", json!({}));
     assert_eq!((listed["plugins"][0]["icon"].as_str(), listed["plugins"][0]["color"].as_str()), (Some("icon.svg"), Some("#02DA96")));
     let Some(PluginIcon::Vector(doc, layer)) = plugins::icon(&s, ID) else { panic!("no vector icon") };
     assert!(doc.node(layer).is_some_and(|n| n.width > 0.0 && n.height > 0.0));
+    // Imported again (a new icon, same id and version): the menus' tiles know to draw it again.
+    let before = s.plugins.installs;
+    ex(&mut s, "plugin.import", json!({"path": dir.0.to_string_lossy()}));
+    assert!(s.plugins.installs > before);
 }
 
 #[test]

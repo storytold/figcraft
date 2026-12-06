@@ -33,13 +33,30 @@ fn an_svg_icon_fits_the_tile_and_a_broken_one_is_kept_as_missing() {
     assert!(w.abs_diff(px) <= 1 && h < w, "fitted to the tile, aspect kept: {w}×{h}");
     assert_eq!(super::icon(&ctx, &s, m).map(|t| t.id()), Some(tex.id()), "drawn once and kept");
 
-    let (broken, s) = session("org.test.broken", "<svg");
+    let (broken, mut s) = session("org.test.broken", "<svg");
     let m = &s.prefs.plugins[0].manifest;
     assert!(super::icon(&ctx, &s, m).is_none());
     // Fixed on disk, the same version is still remembered as missing: nothing is read per frame.
     std::fs::write(broken.join("assets").join("icon.svg"), SVG).unwrap();
     assert!(super::icon(&ctx, &s, m).is_none());
+    // Imported again (`plugin.import` counts every install), the repaired icon shows.
+    s.plugins.installs += 1;
+    let m = &s.prefs.plugins[0].manifest;
+    assert!(super::icon(&ctx, &s, m).is_some(), "drawn again after the plugin is replaced");
     for d in [dir, broken] {
         let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+#[test]
+fn the_letter_reads_on_every_tile_colour() {
+    let contrast = |a: egui::Color32, b: egui::Color32| {
+        let c = |x: egui::Color32| figcraft_color::Color::from_rgba8(x.r(), x.g(), x.b(), 255);
+        c(a).contrast(c(b))
+    };
+    // Greys across the black/white boundary, and a green whose ink a cruder brightness gets wrong.
+    let greys = (0..=255).map(|v| egui::Color32::from_rgb(v, v, v));
+    for bg in greys.chain([egui::Color32::from_rgb(0x00, 0x95, 0x00), egui::Color32::from_rgb(0x02, 0xDA, 0x96)]) {
+        assert!(contrast(super::ink(bg), bg) >= 4.5, "{bg:?}");
     }
 }

@@ -58,6 +58,9 @@ pub struct Runtime {
     /// The installed plugins or their settings changed since the app last saved the preferences
     /// (it saves them at once, so a crash keeps them).
     pub unsaved: bool,
+    /// Plugins installed or replaced this session: what was drawn from a plugin's files (its icon)
+    /// is drawn again when it changes.
+    pub installs: u64,
 }
 
 impl Runtime {
@@ -658,6 +661,7 @@ pub(crate) fn register(s: &mut Session, entry: InstalledPlugin, wasm: Vec<u8>) -
     }
     close_panel(s, &id);
     s.plugins.unsaved = true;
+    s.plugins.installs += 1;
     let list = &mut s.prefs.plugins;
     match list.iter_mut().find(|x| x.manifest.id == id) {
         Some(slot) => {

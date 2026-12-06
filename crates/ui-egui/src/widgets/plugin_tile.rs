@@ -1,7 +1,7 @@
 //! A plugin's small tile in the Actions palette and the Plugins window: its manifest's `icon`, else
 //! its name's first letter on its `color` (or the theme's hover grey).
 
-use egui::{Align2, Color32, CornerRadius, Id, Rect, Rgba, Ui};
+use egui::{Align2, Color32, CornerRadius, Id, Rect, Ui};
 use figcraft_engine::Session;
 use figcraft_engine::plugins::{self, Manifest, PluginIcon};
 
@@ -11,8 +11,13 @@ use crate::theme::{Tokens, regular};
 pub(crate) const TILE: f32 = 18.0;
 const RADIUS: u8 = 5;
 
-/// Icons drawn so far, by plugin, icon file, version and pixel scale (`None`: it couldn't be).
-type IconCache = Vec<(Id, Option<egui::TextureHandle>)>;
+/// Icons drawn since plugins were last installed or replaced ([`plugins::Runtime::installs`]), by
+/// plugin, icon file and pixel scale (`None`: it couldn't be).
+#[derive(Clone, Default)]
+struct IconCache {
+    installs: u64,
+    icons: Vec<(Id, Option<egui::TextureHandle>)>,
+}
 
 /// Draw plugin `m`'s tile in `rect`.
 pub(crate) fn plugin_tile(ui: &Ui, t: &Tokens, s: &Session, m: &Manifest, rect: Rect) {
@@ -29,8 +34,7 @@ pub(crate) fn plugin_tile(ui: &Ui, t: &Tokens, s: &Session, m: &Manifest, rect: 
             egui::Image::new(&tex).corner_radius(RADIUS).paint_at(ui, Rect::from_center_size(rect.center(), fit));
         }
         None => {
-            // Black or white, whichever reads better on the plugin's own colour.
-            let ink = color.map_or(t.text, |c| if Rgba::from(c).intensity() > 0.18 { Color32::BLACK } else { Color32::WHITE });
+            let ink = color.map_or(t.text, ink);
             let letter = m.name.chars().next().unwrap_or(' ').to_string();
             painter.text(rect.center(), Align2::CENTER_CENTER, letter, regular(11.0), ink);
         }
@@ -41,14 +45,28 @@ pub(crate) fn plugin_tile(ui: &Ui, t: &Tokens, s: &Session, m: &Manifest, rect: 
 fn icon(ctx: &egui::Context, s: &Session, m: &Manifest) -> Option<egui::TextureHandle> {
     let name = m.icon.as_deref()?;
     let px = TILE * ctx.pixels_per_point();
-    let (cache, key) = (Id::unique("plugin_tile_icons"), Id::unique((&m.id, name, &m.version, px.to_bits())));
+    let (cache, key) = (Id::unique("plugin_tile_icons"), Id::unique((&m.id, name, px.to_bits())));
+    let installs = s.plugins.installs;
     // Looked up in place: `get_temp` would clone every cached texture handle each frame.
-    if let Some(tex) = ctx.data_mut(|d| d.get_temp_mut_or_default::<IconCache>(cache).iter().find(|(k, _)| *k == key).map(|(_, t)| t.clone())) {
+    let hit = ctx.data_mut(|d| {
+        let c = d.get_temp_mut_or_default::<IconCache>(cache);
+        if c.installs != installs {
+            *c = IconCache { installs, icons: Vec::new() };
+        }
+        c.icons.iter().find(|(k, _)| *k == key).map(|(_, t)| t.clone())
+    });
+    if let Some(tex) = hit {
         return tex;
     }
     let tex = draw_icon(s, m, px).map(|image| ctx.load_texture(format!("plugin-icon-{}", m.id), image, egui::TextureOptions::LINEAR));
-    ctx.data_mut(|d| d.get_temp_mut_or_default::<IconCache>(cache).push((key, tex.clone())));
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<IconCache>(cache).icons.push((key, tex.clone())));
     tex
+}
+
+/// The letter's colour on tile colour `bg`: black or white, whichever contrasts more, which is
+/// always at least 4.5:1.
+fn ink(bg: Color32) -> Color32 {
+    if figcraft_color::Color::from_rgba8(bg.r(), bg.g(), bg.b(), 255).is_dark() { Color32::WHITE } else { Color32::BLACK }
 }
 
 /// Plugin `m`'s icon drawn `px` pixels on its longer side.
