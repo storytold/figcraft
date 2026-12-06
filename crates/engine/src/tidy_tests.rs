@@ -297,6 +297,24 @@ fn with_a_larger_pixel_grid_a_tidied_grid_lands_on_its_cells() {
 }
 
 #[test]
+fn a_grid_cell_larger_than_the_layers_keeps_the_columns_apart() {
+    let mut s = Session::new();
+    s.execute("view.pixelGridSize", &json!({"size": 100})).unwrap();
+    // A 2 x 2 grid of 20 px squares with columns at 0 and 30: rounding both to the grid of 100
+    // alone would stack the second column on the first.
+    let ids =
+        vec![make(&mut s, 0., 0., 20., 20.), make(&mut s, 30., 0., 20., 20.), make(&mut s, 0., 30., 20., 20.), make(&mut s, 30., 30., 20., 20.)];
+    tidy(&mut s, &ids);
+    let got = all_xy(&s, &ids);
+    assert_eq!(got.len(), 4);
+    let on_grid = |x: f64| (x / 100.0 - (x / 100.0).round()).abs() < 1e-6;
+    assert!(got.iter().all(|p| on_grid(p.0)), "columns sit on the grid of 100: {got:?}");
+    for (left, right) in [(0, 1), (2, 3)] {
+        assert!(got[right].0 >= got[left].0 + 20.0, "the second column stays after the first without overlapping: {got:?}");
+    }
+}
+
+#[test]
 fn a_rotated_layer_is_tidied_by_its_box() {
     let mut s = Session::new();
     let a = make(&mut s, 0., 0., 50., 50.);

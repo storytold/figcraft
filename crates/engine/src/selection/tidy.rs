@@ -242,7 +242,9 @@ fn unit_gaps(units: &[Vec<Item>], vertical: bool) -> Vec<f64> {
 
 /// A grid packed in `units` (columns, or rows when `vertical`): the units are evened around where
 /// they were, every layer is centred in its unit and each unit is laid out from the selection's
-/// start on the other axis.
+/// start on the other axis. Rounding to a pixel grid cell larger than the gap could put a unit over
+/// the one before it; such a unit (and the ones after it) moves on by whole cells until it clears
+/// it, so the order is kept and only an overlap the gap asks for remains.
 fn grid_moves(units: &[Vec<Item>], vertical: bool, spacing: Option<f64>, snap: Option<f64>) -> Vec<Move> {
     let boxes: Vec<(f64, f64)> = units.iter().map(|u| unit_box(u, vertical)).collect();
     let across: Vec<f64> = boxes
@@ -257,19 +259,34 @@ fn grid_moves(units: &[Vec<Item>], vertical: bool, spacing: Option<f64>, snap: O
     let start = units.iter().flatten().map(|i| span(i.1, !vertical).0).fold(f64::MAX, f64::min);
     let mut at = boxes.first().map_or(0.0, |b| snap_to(b.0, snap));
     let mut out = Vec::new();
+    // Where the previous unit's layers end on the packing axis.
+    let mut prev_end: Option<f64> = None;
     for (unit, (_, w)) in units.iter().zip(&boxes) {
         let mut u = unit.clone();
         u.sort_by(|a, b| span(a.1, !vertical).0.total_cmp(&span(b.1, !vertical).0));
         let mut pos = start;
+        // (id, packing-axis move, cross-axis move, start and end on the packing axis after it).
+        let mut placed = Vec::with_capacity(u.len());
         for (id, b) in u {
             let (lo, hi) = span(b, vertical);
             let (lo2, hi2) = span(b, !vertical);
             let d_main = snap_to(at + (w - (hi - lo)) / 2.0, snap) - lo;
             let d_cross = pos - lo2;
             pos += (hi2 - lo2) + g_within;
-            out.push(if vertical { (id, d_cross, d_main) } else { (id, d_main, d_cross) });
+            placed.push((id, d_main, d_cross, lo + d_main, hi + d_main));
         }
-        at += w + g_units;
+        let first = placed.iter().map(|p| p.3).fold(f64::INFINITY, f64::min);
+        let shift = match (snap.filter(|k| k.is_finite() && *k > 0.0), prev_end) {
+            (Some(k), Some(end)) if g_units >= 0.0 && first < end - EPS => ((end - first) / k).ceil() * k,
+            _ => 0.0,
+        };
+        let shift = if shift.is_finite() { shift } else { 0.0 };
+        for (id, d_main, d_cross, _, _) in &placed {
+            let d_main = d_main + shift;
+            out.push(if vertical { (*id, *d_cross, d_main) } else { (*id, d_main, *d_cross) });
+        }
+        prev_end = placed.iter().map(|p| p.4 + shift).reduce(f64::max).or(prev_end);
+        at += w + g_units + shift;
     }
     out
 }

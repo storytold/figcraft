@@ -8,7 +8,7 @@ use serde_json::json;
 
 use crate::Session;
 use crate::params::id_of;
-use crate::snap::{Targets, snap_guide};
+use crate::snap::{Targets, place_guide_offset, snap_guide};
 
 fn id(v: serde_json::Value) -> NodeId {
     id_of(&v["id"]).unwrap()
@@ -121,6 +121,22 @@ fn the_reach_is_five_screen_pixels_across_a_scaled_frame() {
     assert_eq!(snap(&s, 103.0, 1.0), None);
     // Zooming in halves the owner-space reach again (1.25 frame units at 2x zoom).
     assert_eq!(snap(&s, 102.0, 2.0), None);
+}
+
+#[test]
+fn a_guide_lands_on_the_pixel_grids_cells_unless_a_layer_is_nearer() {
+    let mut s = Session::new();
+    s.execute("node.create", &json!({"type": "rectangle", "x": 100, "y": 300, "width": 50, "height": 40})).unwrap();
+    // A layer edge in reach wins over the grid: 102 snaps to the edge at 100, not the 8 grid's 104.
+    let edge = page_snap(&s, true, 102.0, 1.0);
+    assert_eq!(place_guide_offset(102.0, edge, Some(8.0)), 100.0);
+    // Object snapping off: the nearest cell of the grid of 8.
+    assert_eq!(place_guide_offset(102.0, None, Some(8.0)), 104.0);
+    assert_eq!(place_guide_offset(99.0, None, Some(8.0)), 96.0);
+    // The default one-pixel grid keeps whole pixels.
+    assert_eq!(place_guide_offset(102.4, None, Some(1.0)), 102.0);
+    // Snap to pixel grid off: hundredths, whatever the grid's size.
+    assert_eq!(place_guide_offset(102.456, None, None), 102.46);
 }
 
 #[test]

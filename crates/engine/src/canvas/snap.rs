@@ -538,6 +538,17 @@ pub fn snap_guide(doc: &Document, page: NodeId, owner: NodeId, vertical: bool, o
     Targets::gather_for_guide(doc, page, owner).snap_axis(vertical, offset, threshold).map(|d| offset + d).filter(|v| v.is_finite())
 }
 
+/// Where a guide dragged to offset `v` lands: on `snapped` (a layer edge or centre from
+/// [`snap_guide`]) when there is one, else on the nearest multiple of the pixel grid's cell `grid`
+/// (`None`: Snap to pixel grid off, so to hundredths).
+pub fn place_guide_offset(v: f64, snapped: Option<f64>, grid: Option<f64>) -> f64 {
+    match (snapped, grid) {
+        (Some(s), _) => s,
+        (None, Some(step)) => crate::view_state::round_to(v, step),
+        (None, None) => (v * 100.0).round() / 100.0,
+    }
+}
+
 /// The parent of the moving layers (the first one's), or the page.
 fn parent_of(doc: &Document, page: NodeId, moving: &[NodeId]) -> NodeId {
     moving.first().and_then(|m| doc.node(*m)).and_then(|n| n.parent).unwrap_or(page)
