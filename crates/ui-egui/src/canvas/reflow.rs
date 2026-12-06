@@ -7,7 +7,7 @@
 //!
 //! Reduced motion (the preference or the system's setting) turns the glide off.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use figcraft_doc::{Document, NodeId};
@@ -73,22 +73,27 @@ impl Reflow {
         if self.of != Some(of) {
             *self = Self { of: Some(of), ..Self::default() };
         }
-        self.glides.retain(|id, g| animate && doc.contains(*id) && g.offset(now).is_some());
+        self.glides.retain(|id, g| animate && doc.contains(*id) && !skip.contains(id) && g.offset(now).is_some());
+        // The children of the followed frames, and every layer followed last frame or still on its
+        // way, wherever it is now: a cancelled drag, or one that left a frame it passed through,
+        // moves those back, and each glides from where it shows instead of keeping an offset meant
+        // for another place (or snapping).
+        let now_in = frames.iter().filter_map(|f| doc.node(*f)).flat_map(|f| f.children.iter().copied());
+        let earlier = self.at.keys().chain(self.glides.keys()).copied().filter(|c| doc.contains(*c));
+        let mut seen = HashSet::new();
+        let follow: Vec<NodeId> = now_in.chain(earlier).filter(|c| !skip.contains(c) && seen.insert(*c)).collect();
         let mut at = HashMap::new();
-        for f in frames {
-            let Some(frame) = doc.node(*f) else { continue };
-            for c in frame.children.iter().filter(|c| !skip.contains(c)) {
-                let p = place(doc, *c);
-                let was = self.at.get(c).copied().or_else(|| before.filter(|b| b.contains(*c)).map(|b| place(b, *c)));
-                if let (true, Some(was)) = (animate, was) {
-                    let jump = was - p;
-                    if jump.hypot() > MIN_JUMP && jump.hypot().is_finite() {
-                        let showing = self.glides.get(c).and_then(|g| g.offset(now)).unwrap_or(Vec2::ZERO);
-                        self.glides.insert(*c, Glide { from: showing + jump, start: now });
-                    }
+        for c in follow {
+            let p = place(doc, c);
+            let was = self.at.get(&c).copied().or_else(|| before.filter(|b| b.contains(c)).map(|b| place(b, c)));
+            if let (true, Some(was)) = (animate, was) {
+                let jump = was - p;
+                if jump.hypot() > MIN_JUMP && jump.hypot().is_finite() {
+                    let showing = self.glides.get(&c).and_then(|g| g.offset(now)).unwrap_or(Vec2::ZERO);
+                    self.glides.insert(c, Glide { from: showing + jump, start: now });
                 }
-                at.insert(*c, p);
             }
+            at.insert(c, p);
         }
         self.at = at;
     }
@@ -297,6 +302,66 @@ mod tests {
         assert_eq!(doc.node(f).unwrap().children, vec![kids[1], kids[0], kids[2]], "the drop keeps the order");
         assert_eq!(x(&doc, kids[1]), 0.0, "the layout's place");
         assert_eq!(u.app.canvas.submitted_doc(), Some(Arc::as_ptr(&doc) as usize), "the glide settles on the live document");
+    }
+
+    #[test]
+    fn a_cancelled_drag_glides_back_from_where_the_layers_show() {
+        let mut s = Session::new();
+        let (f, kids) = row(&mut s);
+        let a = Arc::new(s.doc().unwrap().clone());
+        let b = reordered(&mut s, &kids);
+        let t0 = Instant::now();
+        let of = (1, NodeId(0));
+        let mut r = Reflow::default();
+        r.track(of, &a, None, &[f], &[kids[0]], t0, true);
+        r.track(of, &b, None, &[f], &[kids[0]], t0, true);
+        let mid = t0 + Duration::from_secs_f64(GLIDE_SECS / 2.0);
+        r.build(&b, mid);
+        let showing = x(&r.shown(&b).unwrap(), kids[1]);
+        // Escape: the document the drag started from again, no drag and nothing skipped.
+        r.track(of, &a, None, &[], &[], mid, true);
+        r.build(&a, mid);
+        let back = r.shown(&a).expect("it glides back");
+        assert!((x(&back, kids[1]) - showing).abs() < 1e-9, "no jump: {} vs {showing}", x(&back, kids[1]));
+        assert_eq!(x(&back, kids[0]), x(&a, kids[0]), "the dragged layer is where the document has it");
+        let end = mid + Duration::from_secs_f64(GLIDE_SECS);
+        r.track(of, &a, None, &[], &[], end, true);
+        r.build(&a, end);
+        assert!(!r.gliding(end) && r.shown(&a).is_none(), "it settles on the restored layout");
+        assert_eq!(x(&a, kids[1]), 60.0);
+    }
+
+    #[test]
+    fn leaving_a_frame_the_drag_passed_through_glides_its_children_back() {
+        let mut s = Session::new();
+        let (f, kids) = row(&mut s);
+        let a = Arc::new(s.doc().unwrap().clone());
+        let b = reordered(&mut s, &kids);
+        let t0 = Instant::now();
+        let of = (1, NodeId(0));
+        let mut r = Reflow::default();
+        r.track(of, &a, None, &[f], &[kids[0]], t0, true);
+        r.track(of, &b, None, &[f], &[kids[0]], t0, true);
+        // Left mid-way: the frame is followed no more and its children go back.
+        let mid = t0 + Duration::from_secs_f64(GLIDE_SECS / 2.0);
+        r.build(&b, mid);
+        let showing = x(&r.shown(&b).unwrap(), kids[1]);
+        let mut early = Reflow::default();
+        early.track(of, &a, None, &[f], &[kids[0]], t0, true);
+        early.track(of, &b, None, &[f], &[kids[0]], t0, true);
+        early.track(of, &a, None, &[], &[kids[0]], mid, true);
+        early.build(&a, mid);
+        assert!((x(&early.shown(&a).unwrap(), kids[1]) - showing).abs() < 1e-9, "no jump mid-way");
+        // Left once its glide had ended: it glides back from its slot instead of snapping.
+        let end = t0 + Duration::from_secs_f64(GLIDE_SECS);
+        r.track(of, &b, None, &[f], &[kids[0]], end, true);
+        r.track(of, &a, None, &[], &[kids[0]], end, true);
+        r.build(&a, end);
+        assert_eq!(x(&r.shown(&a).expect("it glides back"), kids[1]), 0.0, "from where it showed");
+        let later = end + Duration::from_secs_f64(GLIDE_SECS);
+        r.track(of, &a, None, &[], &[kids[0]], later, true);
+        r.build(&a, later);
+        assert!(!r.gliding(later) && r.shown(&a).is_none(), "it settles on the layout");
     }
 
     #[test]
