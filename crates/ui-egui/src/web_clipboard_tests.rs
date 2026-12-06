@@ -275,16 +275,21 @@ fn a_paste_event_its_own_text_never_triggers_the_synchronous_text_read() {
 }
 
 /// Alt+Shift+Cmd+C as a copy event, alone, after its key press or after a held key's repeat, and
-/// with the modifiers let go later in the same frame: Copy as SVG writes the SVG to the clipboard
-/// once, and neither Copy properties (Alt+Cmd+C) nor a plain Copy takes the chord.
+/// with the modifiers let go later in the same frame, and with only the key press telling the
+/// modifiers (no modifier change event): Copy as SVG writes the SVG to the clipboard once, and
+/// neither Copy properties (Alt+Cmd+C) nor a plain Copy takes the chord.
 #[test]
 fn alt_shift_cmd_c_copies_svg_once() {
     let m = Modifiers::ALT | Modifiers::SHIFT | Modifiers::MAC_CMD | Modifiers::COMMAND;
     for key in [None, Some(false), Some(true)] {
-        for release in [false, true] {
-            let case = format!("key press {key:?} (Some(true): a repeat), modifiers let go in the frame: {release}");
+        for (release, announce) in [(false, true), (true, true), (false, false)] {
+            if !announce && key.is_none() {
+                continue;
+            }
+            let case =
+                format!("key press {key:?} (Some(true): a repeat), modifiers let go in the frame: {release}, modifier change event: {announce}");
             let mut p = Page::new();
-            let mut events = vec![Event::ModifiersChanged(m)];
+            let mut events = if announce { vec![Event::ModifiersChanged(m)] } else { vec![] };
             if let Some(repeat) = key {
                 events.push(Event::Key { key: Key::C, physical_key: Some(Key::C), pressed: true, repeat, modifiers: m });
             }

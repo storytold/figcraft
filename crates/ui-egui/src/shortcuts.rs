@@ -185,8 +185,12 @@ pub(crate) fn handle_input(
         match ev {
             Event::ModifiersChanged(m) => held = *m,
             Event::WindowFocused(false) => held = Modifiers::NONE,
-            Event::Key { key: Key::C, pressed: true, repeat: false, modifiers, .. } if modifiers.command => {
-                c_ran = cmd_binding(Key::C, *modifiers);
+            // A key carries the modifiers held at it, with or without a modifier change event.
+            Event::Key { key, pressed, repeat, modifiers, .. } => {
+                held = *modifiers;
+                if *key == Key::C && *pressed && !*repeat && modifiers.command {
+                    c_ran = cmd_binding(Key::C, *modifiers);
+                }
             }
             _ => {}
         }
@@ -405,7 +409,7 @@ pub struct PasteEvents {
     /// pasted.
     pub drop_text: bool,
     /// The modifiers held when this frame's events began: each copy event takes the chord held at
-    /// it from these and the modifier changes before it.
+    /// it from these and the modifier changes and keys before it.
     pub held: Modifiers,
 }
 
