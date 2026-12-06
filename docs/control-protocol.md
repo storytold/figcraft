@@ -552,8 +552,8 @@ echo '{"id":2,"method":"ui.screenshot","params":{"path":"/tmp/figcraft.png"}}' >
 read -r reply <&3; echo "$reply"
 ```
 
-For agents, prefer the MCP server (plain `figcraft-cli mcp` with agents turned on in FigCraft for
-the open window, or `figcraft-cli mcp --headless --automation-read-root DIR --automation-write-root
+For agents, prefer the MCP server (`figcraft-cli mcp --automation-read-root DIR
+--automation-write-root DIR` with agents turned on in FigCraft for the open window, or `figcraft-cli mcp --headless --automation-read-root DIR --automation-write-root
 DIR` without one, see `docs/mcp.md`): it wraps these methods in documented tools and returns images inline.
 
 ## In the browser: `window.figcraft`

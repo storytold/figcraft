@@ -317,7 +317,7 @@ fn pref_agents(s: &mut Session, p: &Value) -> Result<Value> {
         s.prefs.agent_servers = servers;
         if connect != s.prefs.connect_agents {
             s.prefs.connect_agents = connect;
-            s.prefs.connect_agents_changed = true;
+            s.prefs.connect_agents_at = Some(crate::cmd::facilitate::now_ms());
         }
         // Kept at once: `figcraft-cli mcp` reads them from the saved preferences.
         s.prefs_unsaved = true;
@@ -881,7 +881,7 @@ mod pref_agents_tests {
         let mut s = Session::new();
         let port = s.execute("pref.agents", &json!({"controlPort": 7979})).unwrap();
         assert_eq!(port["connectAgents"], false, "a port edit is no consent");
-        assert!(!s.prefs.connect_agents_changed);
+        assert_eq!(s.prefs.connect_agents_at, None);
         s.execute("pref.agents", &json!({"controlPort": 0})).unwrap();
         let agent = Arc::new(Roots::none());
         assert!(confined(Some(&agent), || s.execute("pref.agents", &json!({"connectAgents": true}))).is_err(), "an agent can't let itself in");
@@ -891,7 +891,7 @@ mod pref_agents_tests {
         assert_eq!(s.prefs.connect_agents, None);
         let set = s.execute("pref.agents", &json!({"connectAgents": true})).unwrap();
         assert_eq!(set["connectAgents"], true);
-        assert!(s.prefs.connect_agents_changed, "this run's choice, which the save keeps");
+        assert!(s.prefs.connect_agents_at.is_some(), "this run's choice, which the save keeps while it is the newest");
         let saved = serde_json::to_value(&s.prefs).unwrap();
         assert_eq!(saved["connectAgents"], true, "saved under PhotoCraft's key");
         // In a window started with automation roots the person's own input is confined too, and

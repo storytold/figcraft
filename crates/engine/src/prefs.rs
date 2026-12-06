@@ -189,11 +189,17 @@ pub struct Prefs {
     /// Port is never consent. With the flag the ArtCraft Launcher's switch decides instead.
     #[serde(rename = "connectAgents", skip_serializing_if = "Option::is_none", deserialize_with = "read_connect_agents")]
     pub connect_agents: Option<bool>,
-    /// Whether this run changed `connect_agents` (`pref.agents`), not kept: otherwise the desktop
-    /// app's save keeps the choice already saved, so another app window's older copy never brings
-    /// back consent the person took back elsewhere.
-    #[serde(skip)]
-    pub connect_agents_changed: bool,
+    /// When the person last changed `connect_agents` (`pref.agents`), in milliseconds since the
+    /// Unix epoch; `None` when never. The desktop app's save keeps the choice already saved unless
+    /// this one is newer, so another app window's older copy never brings back consent the person
+    /// took back elsewhere, however often that window saves.
+    #[serde(rename = "connectAgentsAt", skip_serializing_if = "Option::is_none", deserialize_with = "read_connect_agents_at")]
+    pub connect_agents_at: Option<u64>,
+}
+
+/// Reads `connectAgentsAt`; anything but a whole number of milliseconds reads as never changed.
+fn read_connect_agents_at<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<u64>, D::Error> {
+    Ok(Value::deserialize(d)?.as_u64())
 }
 
 /// Reads `connectAgents`; anything but true or false reads as never set.
@@ -279,7 +285,7 @@ impl Default for Prefs {
             agents: AgentSettings::default(),
             agent_servers: Vec::new(),
             connect_agents: None,
-            connect_agents_changed: false,
+            connect_agents_at: None,
         }
     }
 }

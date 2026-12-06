@@ -66,9 +66,17 @@ fn publish(dir: &Path, port: u16, token: &str) {
     agents::write_connection(dir, &Connection::new(port, file, "FigCraft")).unwrap();
 }
 
+/// Options confined to `dir`, with the app's agent folders saved inside it unless a test saved its
+/// own preferences first.
 fn options(dir: &Path, allowed: bool) -> Options {
+    if !dir.join("state.json").exists() {
+        let prefs = json!({"prefs": {"agents": {"readRoot": dir, "writeRoot": dir}}});
+        std::fs::write(dir.join("state.json"), prefs.to_string()).unwrap();
+    }
+    let root = [dir.to_string_lossy().into_owned()];
     Options {
         config_dir: dir.to_path_buf(),
+        roots: Roots::new(&root, &root).unwrap(),
         read_roots: vec![dir.to_path_buf()],
         write_roots: vec![dir.to_path_buf()],
         servers: Vec::new(),
@@ -90,6 +98,34 @@ fn a_call_goes_to_the_open_window_with_its_token() {
     let reply = backend.call("document.inspect", json!({})).unwrap();
     assert_eq!(reply, json!({"from": "window", "method": "document.inspect"}));
     assert!(backend.has_ui());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Rule 18: a window whose agent folders lie outside the command's roots gets no call, and the call
+// says why; once they lie inside, calls go through.
+#[test]
+fn a_window_with_agent_folders_outside_the_roots_gets_no_call() {
+    let dir = folder("outside");
+    let (inside, outside) = (dir.join("roots"), dir.join("elsewhere"));
+    for f in [&inside, &outside] {
+        std::fs::create_dir_all(f).unwrap();
+    }
+    let save = |read: &Path, write: &Path| {
+        let prefs = json!({"prefs": {"agents": {"readRoot": read, "writeRoot": write}}});
+        std::fs::write(dir.join("state.json"), prefs.to_string()).unwrap();
+    };
+    publish(&dir, fake_window(TOKEN), TOKEN);
+    let root = [inside.to_string_lossy().into_owned()];
+    let mut o = options(&dir, true);
+    o.roots = Roots::new(&root, &root).unwrap();
+    let mut backend = LiveBackend::new(o);
+    for (read, write) in [(&outside, &inside), (&inside, &outside)] {
+        save(read, write);
+        let error = backend.call("document.inspect", json!({})).unwrap_err();
+        assert!(error.contains("aren't inside"), "{error}");
+    }
+    save(&inside, &inside);
+    assert_eq!(backend.call("document.inspect", json!({})).unwrap(), json!({"from": "window", "method": "document.inspect"}));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

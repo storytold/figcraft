@@ -232,7 +232,7 @@ figcraft-cli commands --filter autoLayout
 
 # Let an agent work in the open window over MCP (once agents are on in Preferences › AI agents,
 # or in the ArtCraft Launcher's switch with the suite's AI-MCP flag)
-figcraft-cli mcp
+figcraft-cli mcp --automation-read-root AGENT_FOLDER --automation-write-root AGENT_FOLDER
 # Or headless: the files its calls name stay inside these folders (docs/mcp.md lists the exceptions)
 figcraft-cli mcp --headless --automation-read-root DIR --automation-write-root DIR
 ```

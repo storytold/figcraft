@@ -341,12 +341,14 @@ machines.
 Serve MCP on stdio, in one of two setups ([mcp.md › Set up](mcp.md#set-up)). In the open window:
 turn on agents for FigCraft (Preferences › AI agents… › Let AI agents use this window; with the
 Craft suite's `AI-MCP` flag, the ArtCraft Launcher's *Settings › AI agents* switch instead) and
-register plain `figcraft-cli mcp`, which finds the window through the `agent-connection.json` it
-publishes in its settings folder; while FigCraft is closed it follows the saved *When FigCraft is
+register `figcraft-cli mcp --automation-read-root DIR --automation-write-root DIR`, with roots that
+hold FigCraft's agent folders (a call reaches the window only while they do), which finds the window
+through the `agent-connection.json` it publishes in its settings folder; while FigCraft is closed it follows the saved *When FigCraft is
 closed* setting (start it by default), which `--when-closed` overrides. Without a window:
 `figcraft-cli mcp --headless --automation-read-root DIR --automation-write-root DIR`, a session
-confined to those folders; plain `mcp` runs this way too when agents are off as it starts (it
-picks its route once, at start). `--attach` (deprecated, still works for now) drives a running app
+confined to those folders; `mcp` without `--headless` runs this way too when agents are off as it
+starts (it picks its route once, at start). Every route but `--attach` refuses to start without both
+roots. `--attach` (deprecated, still works for now) drives a running app
 started with `figcraft --control PORT`, reading that port's token file. The automation roots (each repeatable; existing
 folders) confine the files the agent's calls read (inside a read or write root) and write (inside a
 write root); everything else is refused ([mcp.md › Confining file access](mcp.md#confining-file-access)).

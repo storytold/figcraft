@@ -5,9 +5,11 @@
 //! with the challenge handshake, and otherwise follows *When FigCraft is closed* (start it, a
 //! session without a window, or an error; [`craft_control::agents::Live`] decides, before every
 //! call). The MCP client's configuration holds no port and no token, and the app may start, quit or
-//! move to another port while the client stays connected. A session without a window is confined
-//! to the folders given to the command, or, while the switch lets agents in, the agent folders
-//! (`Documents/ArtCraft/Agents/FigCraft` unless the person picked their own in Preferences).
+//! move to another port while the client stays connected. The command needs both automation roots,
+//! as every route does (rule 18): a session without a window is confined to them, and a call goes
+//! to the window only while the agent folders it confines agents to
+//! (`Documents/ArtCraft/Agents/FigCraft` unless the person picked their own in Preferences) lie
+//! inside them ([`window_inside`]).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -15,7 +17,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use craft_control::agents::{self, AgentSettings, Consent, HeadlessFolders, Live, LiveConfig, Route, WhenAppClosed, Window};
 use craft_control::auth;
-use figcraft_engine::file_access::{Roots, confined};
+use figcraft_engine::file_access::{Access, Roots, confined};
 use figcraft_mcp::{Attached, Backend, Headless};
 use serde_json::Value;
 
@@ -122,6 +124,9 @@ fn session(folders: &HeadlessFolders, more_write: &[PathBuf], servers: &[String]
 pub struct Options {
     /// The app's settings folder, where its connection file is.
     pub config_dir: PathBuf,
+    /// The automation roots the command was given, checked: a window call goes ahead only while
+    /// the window's agent folders lie inside them ([`window_inside`]).
+    pub roots: Roots,
     /// `--automation-read-root`.
     pub read_roots: Vec<PathBuf>,
     /// `--automation-write-root`.
@@ -143,11 +148,33 @@ pub struct Options {
 /// The MCP backend that routes each call ([`Options`]).
 pub struct LiveBackend {
     live: Live<WindowRoute, Session>,
+    config_dir: PathBuf,
+    roots: Roots,
+    default_folder: Option<PathBuf>,
+}
+
+/// Whether the open window's agent folders saved in `dir` (the default agent folder `default` for
+/// an empty setting), which the window confines agents to, lie inside `roots`; otherwise what the
+/// call answers. A window call outside the command's roots would break rule 18.
+pub(crate) fn window_inside(dir: &Path, roots: &Roots, default: Option<&Path>) -> Result<(), String> {
+    let folders = saved(dir).1.folders_with(default);
+    let inside = |f: &Option<PathBuf>, access| f.as_deref().is_some_and(|f| roots.check(f, access).is_ok());
+    if inside(&folders.read, Access::Read) && inside(&folders.write, Access::Write) {
+        return Ok(());
+    }
+    let shown = |f: &Option<PathBuf>| f.as_deref().map_or_else(|| "none".into(), |f| f.display().to_string());
+    Err(format!(
+        "{APP_NAME}'s agent folders (open from {}, save to {}) aren't inside the folders this command was given ({}):          give `figcraft-cli mcp` automation roots that hold them, or pick agent folders inside those roots in {APP_NAME}'s Preferences › AI agents",
+        shown(&folders.read),
+        shown(&folders.write),
+        roots.to_json(),
+    ))
 }
 
 impl LiveBackend {
     pub fn new(o: Options) -> Self {
-        let Options { config_dir, read_roots, write_roots, servers, timeout, launch, when_closed, consent } = o;
+        let Options { config_dir, roots, read_roots, write_roots, servers, timeout, launch, when_closed, consent } = o;
+        let backend_dir = config_dir.clone();
         let write_root = write_roots.first().cloned();
         let default_folder = agents::default_folder(APP_NAME);
         let headless_default = default_folder.clone();
@@ -171,10 +198,10 @@ impl LiveBackend {
         );
         cfg.read_roots = read_roots;
         cfg.write_root = write_root;
-        cfg.default_folder = default_folder;
+        cfg.default_folder = default_folder.clone();
         cfg.launch = launch;
         cfg.when_closed = when_closed;
-        Self { live: Live::new(cfg) }
+        Self { live: Live::new(cfg), config_dir: backend_dir, roots, default_folder }
     }
 
     /// Run `window` or `headless` on the route the next call takes.
@@ -184,7 +211,10 @@ impl LiveBackend {
         headless: impl FnOnce(&mut Headless) -> Result<R, String>,
     ) -> Result<R, String> {
         match self.live.resolve()? {
-            Route::Window(w) => window(&mut w.lock().unwrap_or_else(PoisonError::into_inner)),
+            Route::Window(w) => {
+                window_inside(&self.config_dir, &self.roots, self.default_folder.as_deref())?;
+                window(&mut w.lock().unwrap_or_else(PoisonError::into_inner))
+            }
             Route::Headless(Session(h, roots)) => confined(Some(&roots), || headless(&mut h.lock().unwrap_or_else(PoisonError::into_inner))),
         }
     }

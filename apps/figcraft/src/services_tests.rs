@@ -144,7 +144,8 @@ fn a_second_window_quitting_keeps_the_first_ones_recent_files() {
 }
 
 /// Two app windows: one that still holds the person's earlier consent to agents doesn't bring it
-/// back when it saves after the other took it back; a window that changes it itself keeps its own.
+/// back when it saves after the other took it back, also when that earlier consent was its own
+/// change and it saves again and again; a window that changes it again keeps its own.
 #[test]
 fn a_stale_window_never_restores_agent_consent() {
     use crate::services::write_prefs;
@@ -155,17 +156,26 @@ fn a_stale_window_never_restores_agent_consent() {
         s
     };
     let saved = || window().prefs.connect_agents;
-    write_prefs(&dir, &figcraft_engine::Prefs { connect_agents: Some(true), connect_agents_changed: true, ..Default::default() });
-    let (stale, mut other) = (window(), window());
+    // Each change a little later than the one before, as a person's clicks are.
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(5));
+    let (mut first, never_changed) = (window(), window());
+    first.execute("pref.agents", &json!({"connectAgents": true})).unwrap();
+    write_prefs(&dir, &first.prefs);
+    pause();
+    let mut other = window();
     other.execute("pref.agents", &json!({"connectAgents": false})).unwrap();
     write_prefs(&dir, &other.prefs);
-    write_prefs(&dir, &stale.prefs);
-    assert_eq!(saved(), Some(false), "the later refusal stays");
+    write_prefs(&dir, &never_changed.prefs);
+    assert_eq!(saved(), Some(false), "a window that never changed it doesn't undo the refusal");
+    write_prefs(&dir, &first.prefs);
+    write_prefs(&dir, &first.prefs);
+    assert_eq!(saved(), Some(false), "nor does one whose own earlier consent was saved before");
 
-    let mut again = window();
-    again.execute("pref.agents", &json!({"connectAgents": true})).unwrap();
-    write_prefs(&dir, &again.prefs);
-    assert_eq!(saved(), Some(true), "the window's own change is kept");
+    pause();
+    first.execute("pref.agents", &json!({"connectAgents": false})).unwrap();
+    first.execute("pref.agents", &json!({"connectAgents": true})).unwrap();
+    write_prefs(&dir, &first.prefs);
+    assert_eq!(saved(), Some(true), "the window's new change is kept");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

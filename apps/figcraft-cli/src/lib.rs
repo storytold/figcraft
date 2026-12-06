@@ -193,6 +193,8 @@ fn mcp_plan(a: &McpArgs, allowed: &dyn Fn(&std::path::Path) -> bool) -> CliResul
     if let Some(addr) = &a.attach {
         return Ok(McpPlan::Attach { addr: addr.clone(), timeout });
     }
+    // Every route needs both roots (rule 18); the window's only while its agent folders lie inside.
+    let roots = mcp_roots(&a.roots, &a.automation_allow_servers)?;
     let config_dir = live::settings_dir();
     match config_dir {
         Some(config_dir) if !a.headless && allowed(&config_dir) => {
@@ -201,6 +203,7 @@ fn mcp_plan(a: &McpArgs, allowed: &dyn Fn(&std::path::Path) -> bool) -> CliResul
             let launch = std::env::current_exe().ok().and_then(|cli| craft_control::agents::launcher(&cli, "figcraft"));
             Ok(McpPlan::Live(live::Options {
                 config_dir,
+                roots,
                 read_roots: a.roots.automation_read_root.iter().map(path).collect(),
                 write_roots: a.roots.automation_write_root.iter().map(path).collect(),
                 servers,
@@ -210,7 +213,7 @@ fn mcp_plan(a: &McpArgs, allowed: &dyn Fn(&std::path::Path) -> bool) -> CliResul
                 consent: Box::new(live::allows),
             }))
         }
-        _ => Ok(McpPlan::Headless(mcp_roots(&a.roots, &a.automation_allow_servers)?)),
+        _ => Ok(McpPlan::Headless(roots)),
     }
 }
 
@@ -219,7 +222,7 @@ fn mcp(plan: McpPlan, io: &mut Io) -> CliResult<i32> {
         McpPlan::Attach { addr, timeout } => {
             errln!(
                 io,
-                "figcraft-cli: `mcp --attach` is deprecated and goes in a future release: plain `figcraft-cli mcp` finds the open FigCraft window while the ArtCraft Launcher lets agents use it"
+                "figcraft-cli: `mcp --attach` is deprecated and goes in a future release: `figcraft-cli mcp` with the automation roots finds the open FigCraft window while agents may use it"
             );
             let no_app = |e: std::io::Error| format!("can't reach the FigCraft app at {addr}: {e} (start it with `figcraft --control PORT`)");
             let mut b = figcraft_mcp::Attached::connect(&addr).map_err(no_app)?;
@@ -263,7 +266,7 @@ fn attach_token(addr: &str, app: &craft_control::auth::App) -> Option<String> {
 /// `collab.join`, `collab.publish` and `collab.share` may reach.
 fn mcp_roots(roots: &RootArgs, allowed_servers: &[String]) -> CliResult<figcraft_engine::file_access::Roots> {
     if roots.automation_read_root.is_empty() || roots.automation_write_root.is_empty() {
-        return Err(CliError::Usage("headless mcp requires both --automation-read-root and --automation-write-root".into()));
+        return Err(CliError::Usage("mcp requires both --automation-read-root and --automation-write-root".into()));
     }
     let roots = figcraft_engine::file_access::Roots::new(&roots.automation_read_root, &roots.automation_write_root).map_err(CliError::Failed)?;
     Ok(roots.with_allowed_servers(self::allowed_servers(allowed_servers)?))
@@ -389,33 +392,44 @@ mod mcp_roots_tests {
         }
     }
 
-    // #2740: plain `mcp` while agents may use FigCraft (the person's consent in the app, or with the
-    // AI-MCP flag the ArtCraft Launcher's switch) needs no roots (the agent folders stand in);
-    // otherwise, or with --headless, both roots are still required (rule 18).
+    // #2740: plain `mcp` serves the open window while agents may use FigCraft (the person's consent
+    // in the app, or with the AI-MCP flag the ArtCraft Launcher's switch), and a headless session
+    // otherwise; every route needs both roots (rule 18), whatever the person allows.
     #[test]
-    fn plain_mcp_without_roots_runs_only_while_the_launcher_lets_agents_in() {
+    fn mcp_needs_both_roots_on_every_route() {
         let on = |_: &std::path::Path| true;
         let off = |_: &std::path::Path| false;
         let never = |_: &std::path::Path| -> bool { panic!("the switch decides nothing here") };
-        assert!(matches!(mcp_plan(&args(None, false, &[], &[]), &off), Err(CliError::Usage(_))));
-        assert!(matches!(mcp_plan(&args(None, true, &[], &[]), &never), Err(CliError::Usage(_))), "--headless needs both roots");
+        for (read, write) in [(&[][..], &[][..]), (&["in"][..], &[][..]), (&[][..], &["out"][..])] {
+            assert!(matches!(mcp_plan(&args(None, false, read, write), &on), Err(CliError::Usage(_))), "allowed, {read:?} {write:?}");
+            assert!(matches!(mcp_plan(&args(None, false, read, write), &off), Err(CliError::Usage(_))));
+            assert!(matches!(mcp_plan(&args(None, true, read, write), &never), Err(CliError::Usage(_))), "--headless needs both roots");
+        }
         assert!(matches!(mcp_plan(&args(Some("127.0.0.1:7979"), false, &[], &[]), &never), Ok(McpPlan::Attach { .. })));
+
+        let dir = std::env::temp_dir().join(format!("figcraft-cli-mcp-plan-{}", std::process::id()));
+        for sub in ["in", "out", "more"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let at = |sub: &str| dir.join(sub).to_string_lossy().into_owned();
+        let (read, write) = ([at("in")], [at("out"), at("more")]);
+        let (read, write) = (read.each_ref().map(String::as_str), write.each_ref().map(String::as_str));
+        assert!(matches!(mcp_plan(&args(None, false, &read, &write), &off), Ok(McpPlan::Headless(_))));
         // Needs a settings folder to find the app in; every test machine has a platform folder.
-        let Ok(McpPlan::Live(live)) = mcp_plan(&args(None, false, &["in"], &["out", "more"]), &on) else { panic!("live") };
-        assert_eq!(live.read_roots, [std::path::PathBuf::from("in")]);
-        assert_eq!(live.write_roots, [std::path::PathBuf::from("out"), std::path::PathBuf::from("more")], "every write root is kept");
-        assert!(matches!(mcp_plan(&args(None, false, &[], &[]), &on), Ok(McpPlan::Live(_))));
+        let Ok(McpPlan::Live(live)) = mcp_plan(&args(None, false, &read, &write), &on) else { panic!("live") };
+        assert_eq!(live.read_roots, [dir.join("in")]);
+        assert_eq!(live.write_roots, [dir.join("out"), dir.join("more")], "every write root is kept");
         // `--when-closed` overrides the app's setting for this session.
-        let mut closed = args(None, false, &[], &[]);
+        let mut closed = args(None, false, &read, &write);
         closed.when_closed = Some(figcraft_engine::WhenAppClosed::Error);
         let Ok(McpPlan::Live(live)) = mcp_plan(&closed, &on) else { panic!("live") };
         assert_eq!(live.when_closed, Some(figcraft_engine::WhenAppClosed::Error));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // #2783: every client configuration docs/mcp.md shows starts without the launcher's switch;
-    // a placeholder folder that doesn't exist may fail, a missing flag may not. Plain `mcp` (no
-    // roots, no --headless, no --attach) is the open window's: it needs agents turned on in
-    // FigCraft itself, never the launcher, and then takes the window's route.
+    // #2783: every client configuration docs/mcp.md shows starts without the launcher's switch, and
+    // gives both roots whether or not agents are on in FigCraft (rule 18); a placeholder folder that
+    // doesn't exist may fail, a missing flag may not.
     #[test]
     fn documented_client_configurations_start_without_the_launcher() {
         let docs = include_str!("../../../docs/mcp.md");
@@ -433,11 +447,8 @@ mod mcp_roots_tests {
         for args in configs {
             let argv = std::iter::once("figcraft-cli".to_string()).chain(args.iter().cloned()).map(Into::into).collect();
             let Ok(crate::args::Cli { command: crate::args::Command::Mcp(a), .. }) = crate::args::parse(argv) else { panic!("{args:?}") };
-            if args == ["mcp"] {
-                assert!(matches!(mcp_plan(&a, &|_| true), Ok(McpPlan::Live(_))), "the window's route once agents are on in FigCraft");
-                continue;
-            }
             assert!(!matches!(mcp_plan(&a, &|_| false), Err(CliError::Usage(_))), "{args:?}");
+            assert!(!matches!(mcp_plan(&a, &|_| true), Err(CliError::Usage(_))), "{args:?} with agents on in FigCraft");
         }
     }
 

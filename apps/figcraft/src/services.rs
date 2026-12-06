@@ -511,20 +511,24 @@ pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::re
 /// Write `prefs` to `dir` atomically (a temporary file renamed over the old one: a crash leaves
 /// either version whole). They hold online owner tokens, so on Unix only the owner can read them.
 /// The recent files are merged with the ones on disk ([`merged_recents`]), and the agent consent
-/// saved there stays unless this run changed it ([`Prefs::connect_agents_changed`]): another app
-/// window's older copy never brings back consent the person took back.
+/// saved there stays unless `prefs` holds a newer change of it ([`Prefs::connect_agents_at`]):
+/// another app window's older copy never brings back consent the person took back, however often
+/// that window saves.
 pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) {
     let tmp = dir.join("state.json.tmp");
     let on_disk = read_state(dir);
     let mut kept = json!(prefs);
     kept["recent_files"] = json!(merged_recents(prefs, &on_disk));
-    if !prefs.connect_agents_changed
+    let saved_at = on_disk.pointer("/prefs/connectAgentsAt").and_then(Value::as_u64);
+    if prefs.connect_agents_at <= saved_at
         && let Some(kept) = kept.as_object_mut()
     {
-        match on_disk.pointer("/prefs/connectAgents") {
-            Some(saved) => kept.insert("connectAgents".into(), saved.clone()),
-            None => kept.remove("connectAgents"),
-        };
+        for key in ["connectAgents", "connectAgentsAt"] {
+            match on_disk.pointer(&format!("/prefs/{key}")) {
+                Some(saved) => kept.insert(key.into(), saved.clone()),
+                None => kept.remove(key),
+            };
+        }
     }
     let written = std::fs::create_dir_all(dir)
         .and_then(|()| write_private(&tmp, json!({"prefs": kept}).to_string().as_bytes()))
