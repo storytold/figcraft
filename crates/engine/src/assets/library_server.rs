@@ -325,7 +325,9 @@ impl Session {
     /// A background library request was answered: a newer library replaces the one shown ("Library
     /// updates available" follows).
     pub(crate) fn library_answer(&mut self, link: &str, reply: std::result::Result<LibraryReply, String>) {
-        let _ = self.take_library(link, reply);
+        if let Err(e) = self.take_library(link, reply) {
+            log::info!("team library {}: {e}", shown_path(link));
+        }
     }
 
     /// Take the answer to a fetch of the team library behind `link` into the cache. While the
