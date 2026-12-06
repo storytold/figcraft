@@ -336,7 +336,7 @@ the flags leave the output identical when nothing strays outside the roots.
 Every command with its label, shortcut, undoable flag (`*`) and parameter docs; `--json` for
 machines.
 
-### `mcp [--headless] [--attach PORT] [--automation-read-root DIR]… [--automation-write-root DIR]… [--automation-allow-server URL]…`
+### `mcp [--headless | --attach PORT] [--automation-read-root DIR]… [--automation-write-root DIR]… [--automation-allow-server URL]…`
 
 Serve MCP on stdio. For an agent, run `figcraft-cli mcp --headless --automation-read-root DIR
 --automation-write-root DIR`: a session without a window, confined to those folders. `--attach` drives a running app started

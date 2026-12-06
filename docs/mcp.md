@@ -9,16 +9,16 @@ it as a PNG. It speaks newline-delimited JSON-RPC 2.0 over stdio (MCP protocol `
 
 Build the CLI with `cargo build --release -p figcraft-cli` (the binary is
 `target/release/figcraft-cli`, `figcraft-cli.exe` on Windows), then register it with your agent tool
-as a stdio MCP server:
+as a stdio MCP server by its absolute path (the build does not put it on `PATH`):
 
 ```sh
-figcraft-cli mcp --headless --automation-read-root /work/project --automation-write-root /work/project/out
+/path/to/target/release/figcraft-cli mcp --headless --automation-read-root /work/project --automation-write-root /work/project/out
 ```
 
 A generic MCP client configuration:
 
 ```json
-{"mcpServers": {"figcraft": {"command": "/path/to/figcraft-cli",
+{"mcpServers": {"figcraft": {"command": "/path/to/target/release/figcraft-cli",
   "args": ["mcp", "--headless", "--automation-read-root", "/work/project", "--automation-write-root", "/work/project/out"]}}}
 ```
 
@@ -250,7 +250,7 @@ Or in a project's `.mcp.json`:
 On Windows, write the paths with doubled backslashes (`"C:\\Users\\me\\FigCraft\\figcraft-cli.exe"`)
 or forward slashes. A configuration from before 0.19 that passes only `["mcp"]` now stops at start
 (Claude Desktop says it failed to connect, and its log for the server reads `headless mcp requires
-both --automation-read-root and --automation-write-root`): add both roots, as above.
+both --automation-read-root and --automation-write-root`): add `--headless` and both roots, as above.
 
 ## Conventions agents must know
 
