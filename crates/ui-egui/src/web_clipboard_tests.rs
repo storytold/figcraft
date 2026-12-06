@@ -316,6 +316,17 @@ fn alt_shift_cmd_c_copies_svg_once() {
     }
 }
 
+/// A key event tells the modifiers with no modifier change event, and the copy event comes a frame
+/// later: it still runs the chord that key event told (Copy as SVG), not a plain Copy.
+#[test]
+fn a_key_events_modifiers_carry_to_a_later_frames_copy_event() {
+    let m = Modifiers::ALT | Modifiers::SHIFT | Modifiers::MAC_CMD | Modifiers::COMMAND;
+    let mut p = Page::new();
+    p.frame(vec![Event::Key { key: Key::C, physical_key: Some(Key::C), pressed: false, repeat: false, modifiers: m }]);
+    p.frame(vec![Event::Copy]);
+    assert!(p.app.ui.toast.as_ref().is_some_and(|(t, _)| t.contains("SVG")), "Copy as SVG ran: {:?}", p.app.ui.toast);
+}
+
 /// Two copy chords in one frame, Copy as SVG by its key press and Copy as PNG by its copy event
 /// alone, in either order: each copy event runs its own chord, and the SVG press's event doesn't
 /// run it a second time.

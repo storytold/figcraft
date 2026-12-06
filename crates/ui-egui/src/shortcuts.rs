@@ -426,6 +426,8 @@ pub fn paste_events(app: &mut FigApp, ctx: &Context) -> PasteEvents {
         for ev in &i.raw.events {
             match ev {
                 Event::ModifiersChanged(m) => *held = *m,
+                // A key carries the modifiers held at it, with or without a modifier change event.
+                Event::Key { modifiers, .. } => *held = *modifiers,
                 // Without Cmd/Ctrl held it's another paste key (Shift+Insert, a Paste key).
                 Event::Paste(_) if held.command => out.drop_text |= cmd_binding(Key::V, *held) != Some("edit.paste"),
                 Event::PasteImage(_) => out.image = true,
