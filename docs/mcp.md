@@ -205,8 +205,9 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
 The headless server lays text out with the same fonts as the app: the fonts built into FigCraft
 plus the installed system fonts, indexed once, the first time text is laid out (a session that
 never touches text never pays for it). So text sizes, auto layout and exports match what users see
-in the app. For renders that come out the same on every machine (CI), start it with
-`figcraft-cli mcp --no-system-fonts` or set `FIGCRAFT_NO_SYSTEM_FONTS=1`: text then uses only the
+in the app. For renders that come out the same on every machine (CI), add `--no-system-fonts`
+(`figcraft-cli mcp --headless --automation-read-root DIR --automation-write-root DIR
+--no-system-fonts`) or set `FIGCRAFT_NO_SYSTEM_FONTS=1`: text then uses only the
 built-in fonts. Attached, the app's own fonts apply. The browser build has no system fonts.
 
 ## Configure a client
