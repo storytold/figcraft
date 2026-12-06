@@ -287,8 +287,12 @@ fn pref_agents(s: &mut Session, p: &Value) -> Result<Value> {
             // Lowercased only for the check: the scheme reads in any case, as `--automation-allow-server` reads it.
             let url = v.as_str().map(str::trim).filter(|u| server_address(&u.to_ascii_lowercase())).ok_or_else(|| bad(CMD, WHAT))?;
             // Read as the allowlist reads it, so a host or port it can't use is refused now, not kept unmatched.
-            if let Err(why) = figcraft_collab::address::Address::split(url) {
-                return Err(bad(CMD, format!("allowedServers entry {}: {why}", i + 1)));
+            match figcraft_collab::address::Address::split(url) {
+                Err(why) => return Err(bad(CMD, format!("allowedServers entry {}: {why}", i + 1))),
+                Ok(a) if !figcraft_collab::address::safe_path(a.path) => {
+                    return Err(bad(CMD, format!("allowedServers entry {}: the address's path has a `.` or `..` part", i + 1)));
+                }
+                Ok(_) => {}
             }
             if !servers.iter().any(|kept| kept == url) {
                 servers.push(url.to_string());
@@ -860,12 +864,17 @@ mod pref_agents_tests {
             json!([5]),
             json!(["wss://"]),
             json!(["wss://figcraft.example.com:0/"]),
+            json!(["wss://figcraft.example.com/team/../shared/"]),
             json!(["ws://bad_host/"]),
         ] {
             assert!(s.execute("pref.agents", &json!({"allowedServers": bad})).is_err(), "{bad} is refused");
         }
         assert_eq!(s.prefs.agent_servers, ["wss://figcraft.example.com/"], "a refused list leaves the one before");
         assert!(s.execute("pref.agents", &json!({"allowedServers": ["WSS://figcraft.example.com/"]})).is_ok(), "the scheme in any case");
+        assert!(
+            s.execute("pref.agents", &json!({"allowedServers": ["wss://figcraft.example.com/team/v1.2/"]})).is_ok(),
+            "a dot inside a part is fine"
+        );
         assert!(s.execute("pref.agents", &json!({"allowedServers": []})).unwrap()["allowedServers"].as_array().unwrap().is_empty());
     }
 

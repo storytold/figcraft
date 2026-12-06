@@ -74,6 +74,11 @@ pub fn valid_host(s: &str) -> bool {
         && !name.starts_with(['-', '.'])
 }
 
+/// A path without `.` or `..` segments, which an allowlist could never match safely.
+pub fn safe_path(p: &str) -> bool {
+    !p.split('/').any(|part| matches!(part, "." | ".."))
+}
+
 /// A path of unreserved characters and slashes, starting with `/`.
 fn valid_path(p: &str) -> bool {
     p.starts_with('/') && p.len() <= 256 && p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~'))

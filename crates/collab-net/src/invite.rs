@@ -26,7 +26,7 @@
 //! secret: whoever can reach the server may join with it.
 
 use base64::Engine as _;
-use figcraft_collab::address::{Address, MAX_LINK, clean, valid_host};
+use figcraft_collab::address::{Address, MAX_LINK, clean, safe_path, valid_host};
 
 /// Where a session or a server listens: `ws://host:port/path` or `wss://…` (TLS).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -310,10 +310,6 @@ fn pairs(query: &str) -> Result<Vec<(String, String)>, String> {
 /// Ids and tokens are URL-safe base64 / hex characters.
 pub(crate) fn valid_id(s: &str, min: usize, max: usize) -> bool {
     (min..=max).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
-fn safe_path(p: &str) -> bool {
-    !p.split('/').any(|part| matches!(part, "." | ".."))
 }
 
 /// `%XX` escapes decoded (UTF-8); `None` for broken escapes.
