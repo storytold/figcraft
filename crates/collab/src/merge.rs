@@ -10,7 +10,10 @@
 //! item: both sides changing different items of the list (or one adding items at its end) is no
 //! conflict, only the same item changed both ways or the list shortened on a side while the other
 //! changed it. Auto layout settings (a frame's and a child's) merge field by field: each field
-//! changed both ways is a conflict of its own, and the other fields merge. Values a file works out
+//! changed both ways is a conflict of its own, and the other fields merge. A text layer's text
+//! merges run by run ([`crate::merge_text`]): edits to different styled runs are all kept, and only
+//! the runs both sides edited conflict, each group of them on its own (`<id>/kind.run_2`), as does
+//! each other text setting changed both ways (`<id>/kind.align_h`). Values a file works out
 //! for itself (a size or place auto layout gives a layer, text sizing to its characters, a value a
 //! layer in an instance takes from its main component) never conflict: the merged file works them
 //! out again from what they follow. Nothing that conflicts is merged until it is resolved: each
@@ -25,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::change::{Change, DocProp, Entry, Json, Prop};
+use crate::merge_text::TextMerge;
 use crate::replica::{Mode, Positions, Replica, create_change};
 use crate::{Error, diff};
 
@@ -146,6 +150,9 @@ pub struct Plan {
     derived: BTreeSet<Key>,
     /// Layer properties ([`Key::Node`]) merged field by field with fields in conflict.
     fields: BTreeMap<Key, Fields>,
+    /// Text layers whose text changed both ways, merged run by run with runs or settings in
+    /// conflict.
+    texts: BTreeMap<NodeId, TextMerge>,
     branch_positions: Positions,
     main_positions: Positions,
 }
@@ -154,10 +161,26 @@ pub struct Plan {
 /// one way (or the same way on both sides) merged, and each side's values of the fields changed
 /// both ways (`Null` for a field a side left out).
 #[derive(Clone, Debug, Default, PartialEq)]
-struct Fields {
-    merged: Map<String, Value>,
-    branch: Map<String, Value>,
-    main: Map<String, Value>,
+pub(crate) struct Fields {
+    pub(crate) merged: Map<String, Value>,
+    pub(crate) branch: Map<String, Value>,
+    pub(crate) main: Map<String, Value>,
+}
+
+impl Fields {
+    /// The merged value with each field in conflict taken from the side `pick` gives it (main's
+    /// when it gives none).
+    pub(crate) fn resolved(&self, pick: &dyn Fn(&str) -> Option<Side>) -> Map<String, Value> {
+        let mut value = self.merged.clone();
+        for name in self.branch.keys() {
+            let won = if pick(name) == Some(Side::Branch) { &self.branch } else { &self.main };
+            match won.get(name) {
+                Some(Value::Null) | None => value.remove(name),
+                Some(v) => value.insert(name.clone(), v.clone()),
+            };
+        }
+        value
+    }
 }
 
 /// Document-level properties that belong to each copy, not to the work: the file name (a branch
@@ -229,7 +252,7 @@ const PER_FIELD: &[Prop] = &[Prop::Layout, Prop::ChildLayout];
 /// Three-way merge of object `o` changed to `b` on one side and `m` on the other, field by field:
 /// a field changed on one side takes that side's value, and one changed both ways (differently)
 /// is in conflict. `None` when any of them isn't an object (auto layout added or removed).
-fn merge_fields(o: &Value, b: &Value, m: &Value) -> Option<Fields> {
+pub(crate) fn merge_fields(o: &Value, b: &Value, m: &Value) -> Option<Fields> {
     let (o, b, m) = (o.as_object()?, b.as_object()?, m.as_object()?);
     let names: BTreeSet<&String> = o.keys().chain(b.keys()).chain(m.keys()).collect();
     let mut out = Fields::default();
@@ -261,6 +284,16 @@ fn merged_fields(base: &Document, key: &Key, b: Option<&Change>, m: Option<&Chan
     }
     let o = prop.get(base.node(*id)?).ok()?;
     merge_fields(&o.0, &bv.0, &mv.0)
+}
+
+/// Both sides' writes `b` and `m` of a text layer's `kind`, its text on both sides, merged run by
+/// run against the base ([`TextMerge`]); `None` when `key` isn't such a write.
+fn merged_text(base: &Document, key: &Key, b: Option<&Change>, m: Option<&Change>) -> Option<TextMerge> {
+    let Key::Node(id, Prop::Kind) = key else { return None };
+    let (Some(Change::Set { value: bv, .. }), Some(Change::Set { value: mv, .. })) = (b, m) else { return None };
+    let NodeKind::Text(o) = &base.node(*id)?.kind else { return None };
+    let (NodeKind::Text(bt), NodeKind::Text(mt)) = (bv.read::<NodeKind>("kind").ok()?, mv.read::<NodeKind>("kind").ok()?) else { return None };
+    TextMerge::new(o, &bt, &mt)
 }
 
 /// Whether layer `n` of `doc` is placed by its parent's auto layout (not absolute).
@@ -397,6 +430,7 @@ pub fn plan(base: &Document, branch: &Document, main: &Document) -> Result<Plan,
     let mut lists = Vec::new();
     let mut derived = BTreeSet::new();
     let mut fields = BTreeMap::new();
+    let mut texts = BTreeMap::new();
     let km = by_key(&mc);
     for (k, bi) in by_key(&bc) {
         // Deletions conflict with edits (below); images are content-addressed, so never differ.
@@ -418,6 +452,21 @@ pub fn plan(base: &Document, branch: &Document, main: &Document) -> Result<Plan,
         if let Some(value) = merged_list(base, &k, only(&bi, &bc), only(mi, &mc)) {
             lists.push((bi, mi.clone(), value));
             continue;
+        }
+        if let (Key::Node(id, _), Some(t)) = (&k, merged_text(base, &k, only(&bi, &bc), only(mi, &mc))) {
+            let names = t.conflicts();
+            if !names.is_empty() {
+                for name in names {
+                    conflicts.push(Conflict { key: Key::Field(*id, Prop::Kind, name), deleted_by: None, branch: bi.clone(), main: mi.clone() });
+                }
+                texts.insert(*id, t);
+                continue;
+            }
+            // A merged text that doesn't read back (never expected) conflicts whole, below.
+            if let Some(value) = t.resolve(&|_| None) {
+                lists.push((bi, mi.clone(), Json(value)));
+                continue;
+            }
         }
         match (&k, merged_fields(base, &k, only(&bi, &bc), only(mi, &mc))) {
             (_, Some(f)) if f.branch.is_empty() => lists.push((bi, mi.clone(), Json(Value::Object(f.merged)))),
@@ -462,6 +511,7 @@ pub fn plan(base: &Document, branch: &Document, main: &Document) -> Result<Plan,
         conflicts,
         derived,
         fields,
+        texts,
         branch_positions: b.replica.positions().clone(),
         main_positions: m.replica.positions().clone(),
     })
@@ -488,32 +538,35 @@ impl Plan {
         &self.derived
     }
 
-    /// The branch's and main's values of field conflict `key` ([`Key::Field`]); `None` for other
-    /// keys.
-    pub fn field_values(&self, key: &Key) -> Option<(&Value, &Value)> {
+    /// The branch's and main's values of field conflict `key` ([`Key::Field`]): a text run's text
+    /// on each side (quoted, or `restyled` when a side changed only its styles) or a field's value;
+    /// `None` for other keys.
+    pub fn field_values(&self, key: &Key) -> Option<(Value, Value)> {
         let Key::Field(id, prop, name) = key else { return None };
+        if *prop == Prop::Kind {
+            return self.texts.get(id)?.values(name);
+        }
         let f = self.fields.get(&Key::Node(*id, *prop))?;
-        Some((f.branch.get(name)?, f.main.get(name)?))
+        Some((f.branch.get(name)?.clone(), f.main.get(name)?.clone()))
     }
 
     /// The side `pick` chose for each field in conflict of every property merged field by field,
     /// written into the value merged from the other fields: the writes that replace both sides'
     /// own writes of those properties.
-    fn field_writes(&self, pick: &dyn Fn(&Key) -> Option<Side>) -> Vec<Change> {
+    fn field_writes(&self, pick: &dyn Fn(&Key) -> Option<Side>) -> Result<Vec<Change>, Error> {
         let mut out = Vec::new();
+        for (id, t) in &self.texts {
+            let value = t
+                .resolve(&|name| pick(&Key::Field(*id, Prop::Kind, name.to_string())))
+                .ok_or_else(|| Error::Invalid(format!("{id}: the merged text doesn't read back")))?;
+            out.push(Change::Set { id: *id, prop: Prop::Kind, value: Json(value) });
+        }
         for (key, f) in &self.fields {
             let Key::Node(id, prop) = key else { continue };
-            let mut value = f.merged.clone();
-            for name in f.branch.keys() {
-                let won = if pick(&Key::Field(*id, *prop, name.clone())) == Some(Side::Branch) { &f.branch } else { &f.main };
-                match won.get(name) {
-                    Some(Value::Null) | None => value.remove(name),
-                    Some(v) => value.insert(name.clone(), v.clone()),
-                };
-            }
+            let value = f.resolved(&|name| pick(&Key::Field(*id, *prop, name.to_string())));
             out.push(Change::Set { id: *id, prop: *prop, value: Json(Value::Object(value)) });
         }
-        out
+        Ok(out)
     }
 
     /// `side`'s positions (fractional keys) of the layers, for applying its changes elsewhere.
@@ -564,7 +617,7 @@ impl Plan {
         // file works them out again from what changed.
         let own = |c: &Change| key_of(c).is_some_and(|k| self.derived.contains(&k));
         batch.extend(self.changes(from).iter().enumerate().filter(|(i, c)| !skip.contains(i) && kept(c) && !own(c)).map(|(_, c)| c.clone()));
-        batch.extend(self.field_writes(pick));
+        batch.extend(self.field_writes(pick)?);
         let mut r = Replica::from_parts(into.clone(), self.positions(from.other()).clone());
         let applied = r.apply(&batch, Mode::Strict)?;
         Ok((r.document().clone(), applied.touched))

@@ -656,8 +656,17 @@ fn conflict_row(plan: &Plan, c: &Conflict, base: &Document, head: &Document, mai
             (Some(*id), layer(*id), property, b, m)
         }
         Key::Field(id, prop, field) => {
-            let (b, m) = plan.field_values(&c.key).map_or_else(|| ("changed".into(), "changed".into()), |(b, m)| (field_text(b), field_text(m)));
-            let owner = if *prop == Prop::Layout { "auto layout".to_string() } else { words(prop) };
+            // A text run's values are its text, quoted, or `restyled`: shown as they are.
+            let shown = |v: &Value| match v {
+                Value::String(s) if *prop == Prop::Kind => figcraft_format::clip(s, 60),
+                _ => field_text(v),
+            };
+            let (b, m) = plan.field_values(&c.key).map_or_else(|| ("changed".into(), "changed".into()), |(b, m)| (shown(&b), shown(&m)));
+            let owner = match prop {
+                Prop::Layout => "auto layout".to_string(),
+                Prop::Kind => "text".to_string(),
+                _ => words(prop),
+            };
             (Some(*id), layer(*id), format!("{owner} {}", field.replace('_', " ")), b, m)
         }
         Key::Layer(id) => {
