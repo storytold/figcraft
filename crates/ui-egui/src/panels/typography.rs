@@ -22,6 +22,8 @@ use crate::theme::{Tokens, regular, semibold};
 use crate::widgets::{self, FIELD_H, FieldEdit, Lead};
 
 mod axes;
+#[cfg(test)]
+mod axes_tests;
 mod fields;
 mod glyphs;
 mod picker;

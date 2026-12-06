@@ -1425,7 +1425,8 @@ pub fn swatch(ui: &mut Ui, paint: &figcraft_color::Paint, size: f32) -> Response
 
 /// A horizontal slider over `range` named `name` for screen readers, with a tick at `mark`.
 /// `value` None = mixed (no knob). Returns the new value (None = double-click: back to the
-/// default) and whether the gesture ended.
+/// default) and whether the gesture ended. With focus, the arrow keys step it by a hundredth of
+/// the range (Shift: a tenth) and Home and End go to its ends.
 pub fn slider(
     ui: &mut Ui,
     id: Id,
@@ -1435,26 +1436,102 @@ pub fn slider(
     width: f32,
     name: &str,
 ) -> Option<(Option<f64>, bool)> {
+    slider_drawn(ui, id, range, mark, value, name, SliderLook { track: 4.0, knob: 6.0, row: FIELD_H, width, stops: &[] })
+}
+
+/// How near, in screen points, the pointer pulls the knob onto a stop of [`slider_with_stops`].
+pub const SLIDER_STOP_PULL: f32 = 6.0;
+
+/// `v` on a slider whose track runs `points_per_unit` screen points per unit of value: the stop
+/// within [`SLIDER_STOP_PULL`] points of it (the nearest), else `v` itself.
+pub fn pulled_to_stop(v: f64, stops: &[f64], points_per_unit: f64) -> f64 {
+    let pull = f64::from(SLIDER_STOP_PULL) / points_per_unit.max(1e-9);
+    stops.iter().copied().filter(|s| (s - v).abs() <= pull).min_by(|a, b| (a - v).abs().total_cmp(&(b - v).abs())).unwrap_or(v)
+}
+
+/// [`slider`] with a thick track and dots in it at `stops` (a variable font's named instances on
+/// an axis): dragging or clicking near one pulls the knob onto it, so a value just short of a stop
+/// lands on the stop. It runs the available width, so that it also stops between them. The keys
+/// step it as they do [`slider`], without the pull.
+pub fn slider_with_stops(
+    ui: &mut Ui,
+    id: Id,
+    range: std::ops::RangeInclusive<f64>,
+    mark: Option<f64>,
+    stops: &[f64],
+    value: Option<f64>,
+    name: &str,
+) -> Option<(Option<f64>, bool)> {
+    let width = ui.available_width();
+    slider_drawn(ui, id, range, mark, value, name, SliderLook { track: 16.0, knob: 8.0, row: 24.0, width, stops })
+}
+
+/// A slider's track height, knob radius, row height and width, and the stops in its track.
+struct SliderLook<'a> {
+    track: f32,
+    knob: f32,
+    row: f32,
+    width: f32,
+    stops: &'a [f64],
+}
+
+fn slider_drawn(
+    ui: &mut Ui,
+    id: Id,
+    range: std::ops::RangeInclusive<f64>,
+    mark: Option<f64>,
+    value: Option<f64>,
+    name: &str,
+    look: SliderLook,
+) -> Option<(Option<f64>, bool)> {
+    let SliderLook { width, stops, .. } = look;
     let t = Tokens::get(ui.ctx());
     let (min, max) = (*range.start(), *range.end());
-    let (rect, _) = ui.allocate_exact_size(vec2(width, FIELD_H), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(width, look.row), Sense::hover());
     let resp = ui.interact(rect, id, Sense::click_and_drag());
     a11y::slider(&resp, name, value, min, max);
-    let track = Rect::from_center_size(rect.center(), vec2(width - 12.0, 4.0));
+    // A thick track is the row's width and the knob's centre stays a knob's radius inside its
+    // rounded ends; a thin one is inset and the knob runs its whole length.
+    let thick = look.track > 2.0 * look.knob - 2.0;
+    let bar = Rect::from_center_size(rect.center(), vec2(if thick { width } else { width - 12.0 }, look.track));
+    let track = if thick { bar.shrink2(vec2(look.knob, 0.0)) } else { bar };
     let span = (max - min).max(1e-9);
     let x_of = |v: f64| track.min.x + ((v - min) / span).clamp(0.0, 1.0) as f32 * track.width();
+    let round = CornerRadius::same((look.track / 2.0) as u8);
     let p = ui.painter();
-    p.rect_filled(track, CornerRadius::same(2), t.border);
+    p.rect_filled(bar, round, t.border);
     if let Some(m) = mark {
         let dx = x_of(m);
-        p.line_segment([pos2(dx, track.min.y - 3.0), pos2(dx, track.max.y + 3.0)], Stroke::new(1.0, t.border_strong));
+        p.line_segment([pos2(dx, bar.min.y - 3.0), pos2(dx, bar.max.y + 3.0)], Stroke::new(1.0, t.border_strong));
     }
-    if let Some(v) = value {
-        let x = x_of(v);
-        p.rect_filled(Rect::from_min_max(track.min, pos2(x, track.max.y)), CornerRadius::same(2), t.accent);
-        p.circle_filled(pos2(x, track.center().y), 6.0, Color32::WHITE);
-        let ring = if resp.hovered() || resp.dragged() { crate::theme::ACCENT } else { t.border_strong };
-        p.circle_stroke(pos2(x, track.center().y), 6.0, Stroke::new(1.0, ring));
+    let knob = value.map(x_of);
+    if let Some(x) = knob {
+        p.rect_filled(Rect::from_min_max(bar.min, pos2(if thick { x + look.knob } else { x }, bar.max.y)), round, t.accent);
+    }
+    let dot = if thick { 2.0 } else { 1.5 };
+    for s in stops.iter().copied().filter(|s| (min..=max).contains(s)) {
+        let dx = x_of(s);
+        // Lighter on the filled part of the track, darker on the rest.
+        let c = if knob.is_some_and(|x| dx <= x) { Color32::from_white_alpha(170) } else { t.border_strong };
+        p.circle_filled(pos2(dx, bar.center().y), dot, c);
+    }
+    if let Some(x) = knob {
+        p.circle_filled(pos2(x, bar.center().y), look.knob, Color32::WHITE);
+        let ring = if resp.hovered() || resp.dragged() || resp.has_focus() { crate::theme::ACCENT } else { t.border_strong };
+        p.circle_stroke(pos2(x, bar.center().y), look.knob, Stroke::new(1.0, ring));
+    }
+    if resp.has_focus() {
+        // The arrow keys change the value instead of moving focus; Tab still leaves.
+        ui.memory_mut(|m| m.set_focus_lock_filter(id, egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() }));
+        p.rect_stroke(
+            bar.expand(2.0),
+            CornerRadius::same((look.track / 2.0 + 2.0) as u8),
+            Stroke::new(1.0, crate::theme::ACCENT),
+            StrokeKind::Outside,
+        );
+        if let Some(v) = slider_key(ui, value.or(mark).unwrap_or(min), min, max) {
+            return Some((Some(v), true));
+        }
     }
     if resp.double_clicked() {
         return Some((None, true));
@@ -1463,12 +1540,34 @@ pub fn slider(
         && let Some(pos) = resp.interact_pointer_pos()
     {
         let f = f64::from(((pos.x - track.min.x) / track.width().max(1.0)).clamp(0.0, 1.0));
-        return Some((Some(min + f * span), resp.drag_stopped() || resp.clicked()));
+        let v = pulled_to_stop(min + f * span, stops, f64::from(track.width()) / span);
+        return Some((Some(v), resp.drag_stopped() || resp.clicked()));
     }
     if resp.drag_stopped() {
         return value.map(|v| (Some(v), true));
     }
     None
+}
+
+/// The value a focused slider's key press this frame sets, from `v` on `min..=max`, if any.
+fn slider_key(ui: &Ui, v: f64, min: f64, max: f64) -> Option<f64> {
+    use egui::Key;
+    ui.input_mut(|i| {
+        let step = (max - min) / if i.modifiers.shift { 10.0 } else { 100.0 };
+        let mut press = |k| i.consume_key(egui::Modifiers::NONE, k) || i.consume_key(egui::Modifiers::SHIFT, k);
+        let to = if press(Key::ArrowRight) || press(Key::ArrowUp) {
+            v + step
+        } else if press(Key::ArrowLeft) || press(Key::ArrowDown) {
+            v - step
+        } else if press(Key::Home) {
+            min
+        } else if press(Key::End) {
+            max
+        } else {
+            return None;
+        };
+        Some(to.clamp(min, max))
+    })
 }
 
 /// [`swatch`] with the screen reader's name for the field it belongs to, so a panel's swatches

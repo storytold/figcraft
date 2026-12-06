@@ -6,6 +6,8 @@ use super::{
 
 /// Type settings ▸ Variable: the font's named instances, then a slider and a field per visible
 /// axis (values the style name implies show until changed; "Mixed" when the shown styles differ).
+/// A slider has a dot at each value its axis takes in a named instance, and a drag near one lands
+/// on it.
 /// The canvas previews a hovered instance and a dragged slider or field live; letting go commits
 /// one undo step, Escape cancels.
 pub(super) fn variable_axes(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], styles: &[TextStyle], face: &figcraft_text::Face) {
@@ -19,9 +21,8 @@ pub(super) fn variable_axes(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], style
         .map(|s| figcraft_text::find_face(&s.font_family, &s.font_style).filter(|f| f.id == face.id).map(|_| face.axis_values(s)))
         .collect();
     let w = ui.available_width();
-    let field_w = 52.0;
-    let label_w = 84.0;
-    let slider_w = (w - label_w - field_w - 12.0).max(40.0);
+    let field_w = 64.0;
+    let label_w = (w - field_w - 6.0).max(40.0);
     let cancel_id = Id::unique("ty_axis_cancelled");
     // A cancelled gesture ends when the pointer is let go.
     if !ui.input(|i| i.pointer.any_down()) {
@@ -39,6 +40,8 @@ pub(super) fn variable_axes(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], style
         // (value, gesture ended)
         let mut set: Option<(Value, bool)> = None;
         ui.add_space(2.0);
+        // The axis's name and its field on one row, the slider across the whole width under them:
+        // wide enough to stop between the named instances' dots, not only on them.
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let (lr, _) = ui.allocate_exact_size(vec2(label_w, FIELD_H), Sense::hover());
@@ -55,11 +58,6 @@ pub(super) fn variable_axes(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], style
             );
             ui.interact(lr, Id::unique(("ty_axis_label", &axis.tag)), Sense::hover()).on_hover_text(tip);
             ui.painter().galley(pos2(lr.min.x, lr.center().y - name.size().y / 2.0), name, t.text);
-            match widgets::slider(ui, Id::unique(("ty_axis_slider", &axis.tag)), axis.min..=axis.max, Some(axis.default), shown, slider_w, &axis.name) {
-                Some((Some(v), done)) => set = Some((json!(round_axis(axis, v)), done)),
-                Some((None, _)) => set = Some((Value::Null, true)),
-                None => {}
-            }
             let step = if axis.max - axis.min > 20.0 { 1.0 } else { 0.1 };
             match widgets::number_field(ui, Id::unique(("ty_axis_field", &axis.tag)), Lead::None, shown, "", field_w, step) {
                 Some(FieldEdit::Set(v)) => set = Some((json!(axis.clamp(round_axis(axis, v))), true)),
@@ -67,6 +65,14 @@ pub(super) fn variable_axes(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], style
                 None => {}
             }
         });
+        let stops = instance_stops(face, i);
+        let slider_id = Id::unique(("ty_axis_slider", &axis.tag));
+        match widgets::slider_with_stops(ui, slider_id, axis.min..=axis.max, Some(axis.default), &stops, shown, &axis.name) {
+            Some((Some(v), done)) => set = Some((json!(slider_value(axis, &stops, v)), done)),
+            Some((None, _)) => set = Some((Value::Null, true)),
+            None => {}
+        }
+        ui.add_space(6.0);
         let Some((v, done)) = set else { continue };
         // Escape cancels a previewing gesture (egui may end the drag on it too): the preview ends
         // and the rest of the gesture is ignored until the pointer is let go.
@@ -146,6 +152,24 @@ fn named_instances(
     }
     ui.data_mut(|d| d.insert_temp(open_id, open));
     ui.add_space(2.0);
+}
+
+/// The values axis `i` of `face` takes in its named instances, each once, in order: the dots on
+/// its slider, which pull the knob onto them. A value outside the axis (a malformed font) is left
+/// out, so the pull never sets one.
+pub(super) fn instance_stops(face: &figcraft_text::Face, i: usize) -> Vec<f64> {
+    let Some(axis) = face.axes.get(i) else { return Vec::new() };
+    let mut stops: Vec<f64> =
+        face.instances.iter().filter_map(|inst| inst.coords.get(i).copied()).filter(|v| (axis.min..=axis.max).contains(v)).collect();
+    stops.sort_by(f64::total_cmp);
+    stops.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    stops
+}
+
+/// The value a slider at `v` sets: a stop exactly as the font has it (rounding could move it off
+/// its dot), else `v` rounded as [`round_axis`] does, inside the axis.
+pub(super) fn slider_value(axis: &figcraft_text::Axis, stops: &[f64], v: f64) -> f64 {
+    if stops.contains(&v) { v } else { axis.clamp(round_axis(axis, v)) }
 }
 
 /// Axis values snap to whole numbers on wide axes (weight, width…) and tenths on narrow ones.
