@@ -599,7 +599,7 @@ fn a_jam_shape_past_the_size_cap_draws_its_outline_at_the_cap() {
     assert_eq!(*network, figcraft_doc::VectorNetwork::from_path(&figcraft_doc::BoardShape::Diamond.path(1e6, 1e6)).into());
 }
 
-/// 23 of FigJam's 30 shape kinds have a FigCraft outline; the other 7 stay frames and say which.
+/// Every one of FigJam's 30 shape kinds has a FigCraft outline; a kind without one would stay a frame and say which.
 #[test]
 fn every_figjam_shape_kind_maps_or_stays_a_frame() {
     let kinds = [
@@ -648,7 +648,7 @@ fn every_figjam_shape_kind_maps_or_stays_a_frame() {
             assert!(warnings.iter().any(|w| w.contains(kind) && w.contains("no FigCraft outline")), "{kind}: {warnings:?}");
         }
     }
-    assert_eq!(mapped, 23);
+    assert_eq!(mapped, 30);
 }
 
 /// A square keeps the paints and weight the file gave it, as read.
