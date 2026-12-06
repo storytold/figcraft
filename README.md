@@ -235,6 +235,8 @@ figcraft-cli mcp
 figcraft-cli mcp --attach 47800
 ```
 
+For OpenCode, the repository carries a skill that teaches an agent how to drive FigCraft well (workflow order, auto layout, calls that quietly reinterpret input, attached-mode recovery). OpenCode picks it up in a FigCraft checkout; elsewhere, install it with `mkdir -p ~/.config/opencode/skills && cp -R .opencode/skills/figcraft ~/.config/opencode/skills/` ([`docs/mcp.md`](docs/mcp.md#opencode)).
+
 The desktop app also offers a loopback-only control channel (`figcraft --control <port>`) for inspecting UI state, driving tools with pointer and key events, and taking screenshots. See [`docs/control-protocol.md`](docs/control-protocol.md), [`docs/mcp.md`](docs/mcp.md) and [`docs/cli.md`](docs/cli.md).
 
 ## Under the hood
