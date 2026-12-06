@@ -408,7 +408,10 @@ impl Agent {
         {
             let (tx, rx) = std::sync::mpsc::channel();
             out(ChatEvent::Permission { id: call.id.clone(), name: call.name.clone(), args: call.args.clone(), reason: reason.clone(), reply: tx });
-            let allowed = rx.recv_timeout(std::time::Duration::from_secs(600)).unwrap_or(false);
+            let allowed = rx.recv_timeout(std::time::Duration::from_secs(600)).unwrap_or_else(|e| {
+                log::warn!("no answer to the permission request: {e}");
+                false
+            });
             if !allowed {
                 let result = denied(format!("the user denied this action ({reason})"));
                 out(ChatEvent::ToolEnd {

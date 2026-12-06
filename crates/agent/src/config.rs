@@ -97,7 +97,7 @@ pub enum Permission {
 }
 
 /// One connected model endpoint.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Provider {
     pub name: String,
@@ -141,6 +141,25 @@ fn default_max_tokens() -> u32 {
 
 fn default_true() -> bool {
     true
+}
+
+impl std::fmt::Debug for Provider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Provider")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("base_url", &self.base_url)
+            .field("api_key", &if self.api_key.is_empty() { "" } else { "<hidden>" })
+            .field("model", &self.model)
+            .field("models", &self.models)
+            .field("context_window", &self.context_window)
+            .field("max_tokens", &self.max_tokens)
+            .field("vision", &self.vision)
+            .field("reasoning", &self.reasoning)
+            .field("price_in", &self.price_in)
+            .field("price_out", &self.price_out)
+            .finish()
+    }
 }
 
 impl Provider {

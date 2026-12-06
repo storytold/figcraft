@@ -144,20 +144,26 @@ impl Worker {
                                 sink(ChatEvent::Done { stopped: false });
                             }
                         }
-                        if let Some(path) = &history {
-                            let _ = agent.save_history(path);
+                        if let Some(path) = &history
+                            && let Err(e) = agent.save_history(path)
+                        {
+                            log::warn!("{e}");
                         }
                     }
                     Command::Clear => {
                         agent.clear();
-                        if let Some(path) = &history {
-                            let _ = agent.save_history(path);
+                        if let Some(path) = &history
+                            && let Err(e) = agent.save_history(path)
+                        {
+                            log::warn!("{e}");
                         }
                     }
                     Command::SetProvider(p) => agent.set_provider(p),
                     Command::SetHistory(path) => {
-                        if let Some(old) = history.as_ref() {
-                            let _ = agent.save_history(old);
+                        if let Some(old) = history.as_ref()
+                            && let Err(e) = agent.save_history(old)
+                        {
+                            log::warn!("{e}");
                         }
                         history = path;
                         // The next conversation starts empty unless its own file holds one: the
@@ -167,8 +173,10 @@ impl Worker {
                         if let Some(dir) = history.as_deref().and_then(std::path::Path::parent) {
                             agent.workdir = Some(dir.join("cli"));
                         }
-                        if let Some(new) = history.as_ref() {
-                            let _ = agent.load_history(new);
+                        if let Some(new) = history.as_ref()
+                            && let Err(e) = agent.load_history(new)
+                        {
+                            log::warn!("{e}");
                         }
                     }
                     Command::Shutdown => break,

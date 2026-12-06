@@ -78,7 +78,13 @@ pub fn load(dir: Option<&Path>) -> Vec<Skill> {
             if path.extension().and_then(|x| x.to_str()) != Some("md") {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            let text = match std::fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(e) => {
+                    log::debug!("can't read the skill file {}: {e}", path.display());
+                    continue;
+                }
+            };
             if let Some((name, description, body)) = parse(&text) {
                 let body = crate::neutral::clip(&body, MAX_BODY);
                 own.push(Skill { name, description, body, builtin: false, file: Some(path) });
@@ -122,8 +128,10 @@ pub fn save(dir: &Path, name: &str, description: &str, body: &str, old: Option<&
     }
     if let Some(old) = old
         && old != path
+        && let Err(e) = std::fs::remove_file(old)
+        && e.kind() != std::io::ErrorKind::NotFound
     {
-        let _ = std::fs::remove_file(old);
+        log::warn!("can't remove the old skill file {}: {e}", old.display());
     }
     Ok(path)
 }
