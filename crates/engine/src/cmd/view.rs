@@ -284,7 +284,8 @@ fn pref_agents(s: &mut Session, p: &Value) -> Result<Value> {
         let list = v.as_array().filter(|l| l.len() <= MAX_AGENT_SERVERS).ok_or_else(|| bad(CMD, WHAT))?;
         servers = Vec::with_capacity(list.len());
         for (i, v) in list.iter().enumerate() {
-            let url = v.as_str().map(str::trim).filter(|u| server_address(u)).ok_or_else(|| bad(CMD, WHAT))?;
+            // Lowercased only for the check: the scheme reads in any case, as `--automation-allow-server` reads it.
+            let url = v.as_str().map(str::trim).filter(|u| server_address(&u.to_ascii_lowercase())).ok_or_else(|| bad(CMD, WHAT))?;
             // Read as the allowlist reads it, so a host or port it can't use is refused now, not kept unmatched.
             if let Err(why) = figcraft_collab::address::Address::split(url) {
                 return Err(bad(CMD, format!("allowedServers entry {}: {why}", i + 1)));
@@ -864,6 +865,7 @@ mod pref_agents_tests {
             assert!(s.execute("pref.agents", &json!({"allowedServers": bad})).is_err(), "{bad} is refused");
         }
         assert_eq!(s.prefs.agent_servers, ["wss://figcraft.example.com/"], "a refused list leaves the one before");
+        assert!(s.execute("pref.agents", &json!({"allowedServers": ["WSS://figcraft.example.com/"]})).is_ok(), "the scheme in any case");
         assert!(s.execute("pref.agents", &json!({"allowedServers": []})).unwrap()["allowedServers"].as_array().unwrap().is_empty());
     }
 
