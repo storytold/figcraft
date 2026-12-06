@@ -250,7 +250,8 @@
     }
   ],
   "counts": {
-    "integrated": 45,
+    "integrated": 44,
+    "reverted_workflow_changes": 1,
     "deferred": 82,
     "deferred_merge_conflicts": 80,
     "deferred_release_infrastructure": 2,
@@ -303,9 +304,10 @@
       "url": "https://github.com/storytold/figcraft/pull/2574",
       "head": "cdf20f6f27fc883f23753ac29e547d5675de1eaf",
       "draft": false,
-      "status": "integrated",
+      "status": "reverted",
       "reasons": [
-        "Integrated without resolving merge conflicts; combined workspace CI and file-provider browser regressions passed."
+        "Integrated without resolving merge conflicts; combined workspace CI and file-provider browser regressions passed.",
+        "Its workflow changes were reverted on this branch: CI changes belong in their own PR (AGENTS.md rule 17). The commit stays in history with its authorship; the PR was closed upstream without merging."
       ],
       "merge_commit": "892ba33dedd92f6343a8b9fed0fc89d818191ec4"
     },
@@ -3128,7 +3130,7 @@
     "reviewed_head": "a750a52ba9ba5c8834bfbde83629d8563f72e61b",
     "review_url": "https://github.com/storytold/figcraft/pull/2583#pullrequestreview-6029252625",
     "state": "validated",
-    "scope_note": "Reviewed all 13 inline findings and the 35 lower-priority claims, including the follow-up review comment. Dependency/workflow PR #2574 remains part of the requested aggregate integration; the review follow-up makes no workflow changes.",
+    "scope_note": "Reviewed all 13 inline findings and the 35 lower-priority claims, including the follow-up review comment. Dependency/workflow PR #2574 was later reverted on this branch so the integration changes no workflow files; the review follow-up makes no workflow changes.",
     "validated_source_commit": "4413d3b589933e713ff8930cd5bb5d05de24b8eb",
     "validated_at": "2026-11-24T15:10:33.159388+00:00"
   },
