@@ -129,7 +129,9 @@ impl Session {
         if matches!(&self.tool.gesture, Gesture::Move { moved: true, duplicate, .. } if *duplicate != ev.alt) {
             self.drag(ev)?;
         }
+        // A mind map node's drag lands on its own; nothing is left to release then.
         let g = std::mem::take(&mut self.tool.gesture);
+        let g = self.mind_release(g, ev.p())?;
         self.table_release(ev);
         self.tool.overlay.marquee = None;
         self.tool.overlay.guides.clear();

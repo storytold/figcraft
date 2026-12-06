@@ -18,6 +18,7 @@ use super::items::{add, add_text, owner_of_text};
 use super::{INK, Result, Session, bad, boolean, get, id, is_board, num_or, parent_of, require, string, textedit};
 use crate::EngineError;
 
+mod drag;
 mod outline;
 pub use outline::{OutlineRow, OutlineStep, mind_outline, outline_drop, outline_step};
 pub(super) use outline::{mind_map_move, mind_map_outline};

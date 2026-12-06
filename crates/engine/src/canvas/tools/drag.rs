@@ -271,6 +271,16 @@ impl Session {
                         d.x = 0.0;
                     }
                 }
+                // A mind map node leaves its branch and follows the pointer, unsnapped: the map
+                // places it where it is let go.
+                if !*duplicate && let Some((node, root)) = self.mind_dragged(ids) {
+                    self.mind_drag(node, root, d, ev.p())?;
+                    self.tool.gesture = g.clone();
+                    if let Gesture::Move { moved, .. } = &mut self.tool.gesture {
+                        *moved = true;
+                    }
+                    return Ok(());
+                }
                 // Cmd/Ctrl (and Control on macOS) held while dragging suspends snapping.
                 // The pointer's own drag, before snapping: a reorder in auto layout follows it.
                 let raw = d;
