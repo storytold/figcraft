@@ -1649,7 +1649,19 @@ pub fn resize_node(doc: &mut Document, id: NodeId, w: f64, h: f64) -> Result<()>
         // In an auto layout frame this moves only the children that ignore auto layout.
         figcraft_layout::apply_constraints(doc, id, ow, oh);
     }
+    give_size(doc, id, (ow, oh), (w, h));
     Ok(())
+}
+
+/// A board shape resized from `old` to `new` (width, height) remembers its new height as the one
+/// it was given, for the normalize pass to fit its text to (`board::settle_text`): a wider shape
+/// keeps its height instead of shrinking to its text.
+pub fn give_size(doc: &mut Document, id: NodeId, old: (f64, f64), new: (f64, f64)) {
+    if ((new.0 - old.0).abs() > 1e-9 || (new.1 - old.1).abs() > 1e-9)
+        && let Some(figcraft_doc::BoardItem::Shape { fit, .. }) = doc.node_mut(id).and_then(|n| n.board.as_mut())
+    {
+        fit.set_height = Some(new.1);
+    }
 }
 
 /// The design-panel view of a node (used by the UI and inspect).

@@ -142,7 +142,10 @@ fn the_selection_bar_recolours_reshapes_and_restyles() {
     }
     let cell = nodes.iter().find(|(_, n)| n.label() == Some("Ellipse")).and_then(|(_, n)| n.bounds()).unwrap();
     click(&mut u, pos2(((cell.x0 + cell.x1) / 2.0) as f32, ((cell.y0 + cell.y1) / 2.0) as f32));
-    assert_eq!(u.app.session.doc().unwrap().node(shape).unwrap().board, Some(BoardItem::Shape { shape: BoardShape::Ellipse }));
+    assert_eq!(
+        u.app.session.doc().unwrap().node(shape).unwrap().board,
+        Some(BoardItem::Shape { shape: BoardShape::Ellipse, fit: Default::default() })
+    );
 }
 
 #[test]
@@ -233,7 +236,7 @@ fn the_next_shape_from_the_keyboard_comes_connected_and_goes_on_typing() {
     let doc = u.app.session.doc().unwrap();
     let te = u.app.session.ds().unwrap().text_edit.clone().expect("typing in the new shape");
     let b = figcraft_engine::board::owner_of_text(doc, te.id).unwrap();
-    assert!(matches!(doc.node(b).unwrap().board, Some(BoardItem::Shape { shape: BoardShape::Diamond })));
+    assert!(matches!(doc.node(b).unwrap().board, Some(BoardItem::Shape { shape: BoardShape::Diamond, .. })));
     let joined = doc.nodes().any(|n| {
         matches!(&n.board, Some(BoardItem::Connector(k)) if k.from == figcraft_doc::End::Node { node: a, side: figcraft_doc::Side::Right, at: None }
             && k.to == figcraft_doc::End::Node { node: b, side: figcraft_doc::Side::Left, at: None })

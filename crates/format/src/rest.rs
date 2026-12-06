@@ -818,9 +818,9 @@ impl<'a> Ctx<'a> {
                 let author = text(b, "author").unwrap_or("").trim();
                 Some(figcraft_doc::BoardItem::Sticky { author: author.chars().filter(|c| !c.is_control()).take(64).collect() })
             }
-            Some("shape") if frame => {
-                text(b, "shape").and_then(figcraft_doc::BoardShape::from_id).map(|shape| figcraft_doc::BoardItem::Shape { shape })
-            }
+            Some("shape") if frame => text(b, "shape")
+                .and_then(figcraft_doc::BoardShape::from_id)
+                .map(|shape| figcraft_doc::BoardItem::Shape { shape, fit: Default::default() }),
             _ => None,
         };
         match item {

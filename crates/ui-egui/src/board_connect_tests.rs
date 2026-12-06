@@ -350,7 +350,7 @@ fn the_kind_picked_is_the_one_made() {
     click(&mut u, cell);
     let doc = u.app.session.doc().unwrap();
     let next = doc.ids().find(|i| *i != a && matches!(doc.node(*i).unwrap().board, Some(BoardItem::Shape { .. }))).expect("a new shape");
-    assert_eq!(doc.node(next).unwrap().board, Some(BoardItem::Shape { shape: want }));
+    assert_eq!(doc.node(next).unwrap().board, Some(BoardItem::Shape { shape: want, fit: Default::default() }));
     let centre = screen_box(&u, next).center();
     assert!((centre - to).length() < 1.0, "where it was let go: {centre:?}, not {to:?}");
     let line = doc.ids().find(|i| matches!(doc.node(*i).unwrap().board, Some(BoardItem::Connector(_)))).expect("a connector");
@@ -425,5 +425,9 @@ fn the_arrows_move_through_the_kinds() {
     let want = kinds(Some(BoardShape::RoundedRectangle))[7].expect("a shape");
     let doc = u.app.session.doc().unwrap();
     let next = doc.ids().find(|i| *i != a && matches!(doc.node(*i).unwrap().board, Some(BoardItem::Shape { .. }))).expect("a new shape");
-    assert_eq!(doc.node(next).unwrap().board, Some(BoardItem::Shape { shape: want }), "one right, one more, a row down, one back");
+    assert_eq!(
+        doc.node(next).unwrap().board,
+        Some(BoardItem::Shape { shape: want, fit: Default::default() }),
+        "one right, one more, a row down, one back"
+    );
 }

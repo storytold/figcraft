@@ -1,6 +1,6 @@
-use figcraft_doc::RouteEnd;
+use figcraft_doc::{BoardShape, RouteEnd, ShapeFit, Sizing, TextAutoResize};
 
-use super::items::shape_padding;
+use super::items::{owner_of_text, shape_padding, text_of};
 use super::{
     Affine, BTreeSet, BezPath, BoardItem, Connector, Document, End, NodeId, NodeKind, PathEl, Point, Rect, Routing, Shape, VectorNetwork, is_board,
 };
@@ -8,17 +8,25 @@ use super::{
 // ---------------------------------------------------------------------------------------------
 // Derived data (the normalize pass).
 
-/// Before text is measured: a resized shape keeps its text inside its outline. A sticky's text
-/// keeps whatever size it has (FigJam's size is the note's own setting).
+/// Before text is measured: a shape with text grows taller to fit its text ([`fit_shape`]) and a
+/// resized shape keeps its text inside its outline. A sticky's text keeps whatever size it has
+/// (FigJam's size is the note's own setting).
 pub(crate) fn settle_text(doc: &mut Document, before: &Document, touched: &BTreeSet<NodeId>) {
     if !is_board(doc) {
         return;
     }
     crate::board_table::settle_resize(doc, before, touched);
     super::code::settle_code(doc, touched);
-    for &id in touched {
+    // The shapes touched, or whose text was (typed in, resized).
+    let shapes: BTreeSet<NodeId> = touched
+        .iter()
+        .map(|&id| owner_of_text(doc, id).unwrap_or(id))
+        .filter(|&id| doc.node(id).is_some_and(|n| matches!(n.board, Some(BoardItem::Shape { .. }))))
+        .collect();
+    for id in shapes {
+        fit_shape(doc, before, id);
         let Some(n) = doc.node(id) else { continue };
-        if let Some(BoardItem::Shape { shape }) = n.board
+        if let Some(BoardItem::Shape { shape, .. }) = n.board
             && before.node(id).is_none_or(|b| (b.width, b.height) != (n.width, n.height))
         {
             let pad = shape_padding(shape, n.width, n.height);
@@ -29,6 +37,111 @@ pub(crate) fn settle_text(doc: &mut Document, before: &Document, touched: &BTree
             }
         }
     }
+}
+
+/// The tallest a shape grows to fit its text (as tall as `board.shape` makes one).
+const MAX_SHAPE_HEIGHT: f64 = 100_000.0;
+
+/// Shape with text `id` as tall as its text needs at its width and text size, and never less than
+/// the height it was last given. A rectangle and most outlines grow and shrink downwards, their top
+/// staying put; round and diamond-like ones both ways, their centre staying put
+/// ([`BoardShape::grows_both_ways`]), back to exactly where they were given. A resize marks the
+/// height it gives as `set_height` ([`crate::cmd::props::give_size`]), which a fitted shape never
+/// holds (it keeps one only below its height); a height that changed since `before` to other
+/// than what fitting gives was given too, and the one fitting gave (an edit from a live session, a
+/// paste) keeps the height that was given. A height given shorter than the text needs is kept
+/// (`short`): the text is cut off with an ellipsis and typing doesn't grow it until it is fitted
+/// again (`board.fitShape`) or given another height. Text that is not sized by its lines is
+/// left alone.
+fn fit_shape(doc: &mut Document, before: &Document, id: NodeId) {
+    let Some(n) = doc.node(id) else { return };
+    let Some(BoardItem::Shape { shape, fit: stored }) = n.board else { return };
+    let (w, h) = (n.width, n.height);
+    if n.layout.is_none() || !(w.is_finite() && h.is_finite()) {
+        return;
+    }
+    let Some(need) = text_need(doc, id, shape, w) else { return };
+    let kept = stored.set_height.filter(|s| s.is_finite() && *s >= 0.0);
+    let marked = kept.is_some_and(|s| (s - h).abs() <= 1e-6);
+    let kept = kept.unwrap_or(h);
+    let resized = before.node(id).is_some_and(|b| (b.height - h).abs() > 1e-6);
+    let given = marked || (resized && !stored.short && (h - kept.max(need)).abs() > 0.5);
+    let set = if given { h } else { kept };
+    let short = if given && resized { need > h + 0.5 } else { stored.short };
+    let fit = if short { h } else { set.max(need) };
+    let set_height = (fit > set + 1e-6).then_some(set);
+    // The box as given, kept while the shape stays where fitting put it (else it was moved: the
+    // box is where it is now), so it shrinks back to exactly there with no drift.
+    let lift = |height: f64, from: f64| if shape.grows_both_ways() { (height - from) / 2.0 } else { 0.0 };
+    let [a, b, c, d, e, f] = n.transform.as_coeffs();
+    let at = |p: [f64; 2], l: f64| [p[0] - c * l, p[1] - d * l];
+    let was = if given { 0.0 } else { stored.set_height.map_or(0.0, |s| lift(h, s)) };
+    let anchor = stored.set_at.filter(|p| at(*p, was) == [e, f]).unwrap_or([e + c * was, f + d * was]);
+    let to = at(anchor, lift(fit, set));
+    if (fit - h).abs() > 1e-6 {
+        figcraft_layout::set_size(doc, id, w, fit);
+        figcraft_layout::apply_constraints(doc, id, w, h);
+    }
+    let now = ShapeFit { set_height, set_at: set_height.filter(|_| shape.grows_both_ways()).map(|_| anchor), short };
+    if (to != [e, f] || now != stored)
+        && let Some(n) = doc.node_mut(id)
+    {
+        if to != [e, f] {
+            n.transform = Affine::new([a, b, c, d, to[0], to[1]]);
+        }
+        if now != stored
+            && let Some(BoardItem::Shape { fit, .. }) = n.board.as_mut()
+        {
+            *fit = now;
+        }
+    }
+    cut_text(doc, id, short && need > fit + 0.5);
+}
+
+/// The height shape with text `id` needs for its text at width `w` (rounded up), or `None` when
+/// its text is not sized by its lines.
+fn text_need(doc: &Document, id: NodeId, shape: BoardShape, w: f64) -> Option<f64> {
+    let [top, right, bottom, left] = shape.text_insets();
+    let room = 1.0 - top - bottom;
+    let text = text_of(doc, id).and_then(|t| doc.node(t))?;
+    // An empty shape, or one with one blank line, needs no room (its caret's line may be taller
+    // than a small shape's room); blank lines below one another do.
+    if text.kind.text().is_none_or(|t| t.characters.trim().is_empty() && !t.characters.contains('\n')) {
+        return Some(0.0);
+    }
+    let mut probe = text.clone();
+    probe.width = (w * (1.0 - left - right)).max(1.0);
+    // Measured as the auto-height text it is while it fits.
+    if let Some(t) = probe.kind.text_mut().filter(|t| t.auto_resize == TextAutoResize::Truncate) {
+        t.auto_resize = TextAutoResize::Height;
+    }
+    let (_, lines) = figcraft_text::auto_size(&probe).filter(|_| room > 0.0)?;
+    let need = (lines / room).ceil();
+    need.is_finite().then(|| need.clamp(0.0, MAX_SHAPE_HEIGHT))
+}
+
+/// Shape `id`'s text cut off at the bottom of its text room with an ellipsis (a truncating box
+/// filling the room), or back to growing with its lines.
+fn cut_text(doc: &mut Document, id: NodeId, cut: bool) {
+    let (from, to, sizing) = if cut {
+        (TextAutoResize::Height, TextAutoResize::Truncate, Sizing::Fill)
+    } else {
+        (TextAutoResize::Truncate, TextAutoResize::Height, Sizing::Hug)
+    };
+    let Some(t) = text_of(doc, id).filter(|t| doc.node(*t).and_then(|n| n.kind.text()).is_some_and(|td| td.auto_resize == from)) else { return };
+    if let Some(n) = doc.node_mut(t)
+        && let Some(td) = n.kind.text_mut()
+    {
+        td.auto_resize = to;
+        n.child_layout.sizing_v = sizing;
+    }
+}
+
+/// Whether shape with text `id` is shorter than its text, which is cut off: the fit button shows
+/// under it.
+pub fn cuts_text(doc: &Document, id: NodeId) -> bool {
+    let short = doc.node(id).is_some_and(|n| matches!(n.board, Some(BoardItem::Shape { fit: ShapeFit { short: true, .. }, .. })));
+    short && text_of(doc, id).and_then(|t| doc.node(t)).and_then(|t| t.kind.text()).is_some_and(|t| t.auto_resize == TextAutoResize::Truncate)
 }
 
 /// After layout: connectors run between their ends again (an end whose layer is gone stays where

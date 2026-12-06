@@ -37,7 +37,7 @@ pub use code::{is_code_text, is_one_code_block};
 pub(crate) use connectors::end_handle_at;
 pub use connectors::{END_HANDLE_PX, selected_connector_ends};
 use connectors::{connector_cmd, reattach};
-pub use derived::route;
+pub use derived::{cuts_text, route};
 pub(crate) use derived::{settle_routes, settle_stamps, settle_text, stamp_target};
 pub use link::web_address;
 pub(crate) use pens::read as read_pens;
@@ -74,7 +74,7 @@ pub fn sticky_or_shape_at(doc: &Document, page: NodeId, p: Point, except: Option
 }
 pub use edit::label_of;
 pub(crate) use edit::{copied_items, copy_map, rejoin};
-use edit::{label_cmd, set_color, set_style};
+use edit::{fit_shapes, label_cmd, set_color, set_style};
 pub(crate) use items::add_text;
 pub use items::{CONNECTED_GAP, connected_place};
 pub use items::{STICKY_TEXT_SIZE, edit_text, owner_of_text, text_of};
@@ -336,6 +336,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "{x, y (its centre on the page), stamp: thumbsUp|heart|plusOne|star|question|check} → {id}  a badge with your name on hover",
             true,
             stamp_cmd
+        ),
+        spec!(
+            "board.fitShape",
+            "Fit to text",
+            "{ids? (shapes with text; default the selection)} → {ids}  a shape made shorter than its text grows to fit it again (downwards, or both ways for round and diamond-like outlines) and goes on growing as it is typed in",
+            true,
+            fit_shapes
         ),
         spec!(
             "board.ink",

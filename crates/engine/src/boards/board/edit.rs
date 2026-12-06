@@ -131,7 +131,7 @@ impl Restyle {
     /// Restyle board object `id` (`item`); whether anything about it changed.
     fn apply(&self, doc: &mut Document, id: NodeId, item: BoardItem) -> Result<bool> {
         let changed = match item {
-            BoardItem::Shape { shape } => match self.shape.filter(|n| *n != shape) {
+            BoardItem::Shape { shape, .. } => match self.shape.filter(|n| *n != shape) {
                 Some(new) => {
                     reshape(doc, id, new)?;
                     true
@@ -174,7 +174,9 @@ impl Restyle {
 /// Shape with text `id` takes outline `new` (its text room too).
 fn reshape(doc: &mut Document, id: NodeId, new: BoardShape) -> Result<()> {
     let n = doc.get_mut(id)?;
-    n.board = Some(BoardItem::Shape { shape: new });
+    if let Some(BoardItem::Shape { shape, .. }) = n.board.as_mut() {
+        *shape = new;
+    }
     n.name = new.label().into();
     let (w, h) = (n.width, n.height);
     if let Some(l) = n.layout.as_mut() {
@@ -221,6 +223,24 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
         s.tool.board.sticky_size = size;
     }
     Ok(json!({"ids": changed}))
+}
+
+/// `board.fitShape`: shapes with text made shorter than their text grow to fit it again (the
+/// normalize pass fits them, as when they were typed in).
+pub(super) fn fit_shapes(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "board.fitShape";
+    require(s, cmd)?;
+    let ids = req_targets(cmd, s, p)?;
+    let doc = s.doc_mut()?;
+    if let Some(other) = ids.iter().find(|i| !doc.node(**i).is_some_and(|n| matches!(n.board, Some(BoardItem::Shape { .. })))) {
+        return Err(bad(cmd, format!("{other} isn't a shape with text")));
+    }
+    for &id in &ids {
+        if let Some(BoardItem::Shape { fit, .. }) = doc.get_mut(id)?.board.as_mut() {
+            fit.short = false;
+        }
+    }
+    Ok(json!({"ids": ids}))
 }
 
 pub(super) fn set_font_size(td: &mut TextData, size: f64) {

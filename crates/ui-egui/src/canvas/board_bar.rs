@@ -163,7 +163,7 @@ fn has(app: &FigApp) -> Option<Has> {
                 h.sticky.get_or_insert(size);
             }
             Some(BoardItem::Ink) => h.color = true,
-            Some(BoardItem::Shape { shape }) => {
+            Some(BoardItem::Shape { shape, .. }) => {
                 h.color = true;
                 h.text = true;
                 h.shape = Some(*shape);

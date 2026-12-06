@@ -677,7 +677,9 @@ impl Session {
                 if kept.is_empty() {
                     crate::cmd::props::resize_node(doc, *id, nw.max(0.01), nh.max(0.01))?;
                 } else {
+                    let old = doc.get(*id).map(|n| (n.width, n.height))?;
                     figcraft_layout::set_size(doc, *id, nw.max(0.01), nh.max(0.01));
+                    crate::cmd::props::give_size(doc, *id, old, (nw.max(0.01), nh.max(0.01)));
                     crate::cmd::props::restore_worlds(doc, &kept)?;
                 }
                 let n = doc.get_mut(*id)?;

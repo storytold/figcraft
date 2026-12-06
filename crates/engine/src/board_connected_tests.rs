@@ -37,7 +37,7 @@ fn a_shape_gets_the_next_one_joined_on_each_side() {
         assert_eq!(at(&s, b), want, "{side}");
         let nb = node(&s, b);
         assert_eq!((nb.width, nb.height), (200.0, 120.0), "{side}: the same size");
-        assert!(matches!(nb.board, Some(BoardItem::Shape { shape: BoardShape::Diamond })), "{side}: the same shape");
+        assert!(matches!(nb.board, Some(BoardItem::Shape { shape: BoardShape::Diamond, .. })), "{side}: the same shape");
         assert_eq!(colour(&s, b), colour(&s, a), "{side}: the same colour");
         let k = connector(&s, c);
         assert_eq!((k.from, k.to), (End::Node { node: a, side: ends.0, at: None }, End::Node { node: b, side: ends.1, at: None }), "{side}");
@@ -91,7 +91,7 @@ fn the_next_sticky_shortcut_joins_the_next_shape_and_leaves_stickies_as_they_wer
     // Shift+Cmd/Ctrl+Enter on a shape: the next shape on the right, joined by a connector (#1597).
     let r = s.execute("board.nextSticky", &json!({})).unwrap();
     let (b, c) = (id(&r, "id"), id(&r, "connector"));
-    assert!(matches!(node(&s, b).board, Some(BoardItem::Shape { shape: BoardShape::Rectangle })));
+    assert!(matches!(node(&s, b).board, Some(BoardItem::Shape { shape: BoardShape::Rectangle, .. })));
     assert_eq!(at(&s, b), (200.0 + CONNECTED_GAP, 0.0));
     assert_eq!(connector(&s, c).from, End::Node { node: a, side: Side::Right, at: None });
     assert_eq!(s.ds().unwrap().history.undo.len(), undo + 1, "one undo step");
@@ -143,7 +143,7 @@ fn the_next_one_is_of_the_kind_asked_for() {
     let colour = |s: &Session, n: NodeId| node(s, node(s, n).children[0]).fills[0].solid_color();
     let r = s.execute("board.addConnected", &json!({"id": a, "at": [600, 60], "shape": "ellipse"})).unwrap();
     let b = id(&r, "id");
-    assert!(matches!(node(&s, b).board, Some(BoardItem::Shape { shape: BoardShape::Ellipse })), "the kind asked for");
+    assert!(matches!(node(&s, b).board, Some(BoardItem::Shape { shape: BoardShape::Ellipse, .. })), "the kind asked for");
     assert_eq!((node(&s, b).width, node(&s, b).height), (node(&s, a).width, node(&s, a).height), "the shape's size");
     assert_eq!(colour(&s, b), colour(&s, a), "the shape's colour");
     assert!(connector(&s, id(&r, "connector")).to.node() == Some(b), "joined");
@@ -154,7 +154,7 @@ fn the_next_one_is_of_the_kind_asked_for() {
     let fresh = id(&s.execute("board.shape", &json!({"shape": "rectangle", "x": 4000, "y": 0})).unwrap(), "id");
     let r = s.execute("board.addConnected", &json!({"id": st, "shape": "rectangle"})).unwrap();
     let c = id(&r, "id");
-    assert!(matches!(node(&s, c).board, Some(BoardItem::Shape { shape: BoardShape::Rectangle })));
+    assert!(matches!(node(&s, c).board, Some(BoardItem::Shape { shape: BoardShape::Rectangle, .. })));
     assert_eq!((node(&s, c).width, node(&s, c).height), (node(&s, fresh).width, node(&s, fresh).height), "a new shape's size");
     assert_eq!(colour(&s, c), node(&s, st).fills[0].solid_color(), "the sticky's colour");
     assert!(s.execute("board.addConnected", &json!({"id": a, "shape": "cloud"})).is_err());

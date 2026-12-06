@@ -199,7 +199,7 @@ fn the_shape_stamp_highlighter_and_connector_tools_and_double_clicks() {
     s.execute("tool.shape", &json!({"shape": "roundedRectangle"})).unwrap();
     click(&mut s, 100.0, 100.0);
     let sh = s.selection()[0];
-    assert_eq!(node(&s, sh).board, Some(BoardItem::Shape { shape: BoardShape::RoundedRectangle }));
+    assert_eq!(node(&s, sh).board, Some(BoardItem::Shape { shape: BoardShape::RoundedRectangle, fit: Default::default() }));
     assert_eq!(s.tool.tool, ToolId::Move, "back to Move after placing");
     s.execute("tool.stamp", &json!({"stamp": "question"})).unwrap();
     click(&mut s, 400.0, 100.0);

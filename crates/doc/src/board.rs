@@ -43,8 +43,13 @@ pub enum BoardItem {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         author: String,
     },
-    /// A shape with text: a frame holding the outline (a vector) and a centred text.
-    Shape { shape: BoardShape },
+    /// A shape with text: a frame holding the outline (a vector) and a centred text. It grows
+    /// taller to fit its text and shrinks back, never below the height it was last given ([`ShapeFit`]).
+    Shape {
+        shape: BoardShape,
+        #[serde(default, skip_serializing_if = "ShapeFit::is_unset")]
+        fit: ShapeFit,
+    },
     /// A line between two objects or points (a vector, re-routed when they move).
     Connector(Connector),
     /// The label in the middle of connector `connector` (a frame holding its text).
@@ -167,6 +172,31 @@ pub fn board_color(s: &str) -> Option<Color> {
 
 /// The page colour boards start with: a warm light grey the colours stand out on.
 pub const BOARD_PAGE: Color = Color::from_rgb8_const(0xF4, 0xF3, 0xF0);
+
+/// How a shape with text fits its text, kept by the normalize pass. Old files have none: a shape
+/// then takes its height as the one it was given.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShapeFit {
+    /// The height it was last given, while it is grown taller than that for its text (it shrinks
+    /// back to it, never below).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_height: Option<f64>,
+    /// Where its box was as given (its transform's translation), while a shape that grows both
+    /// ways ([`BoardShape::grows_both_ways`]) is grown: it shrinks back to exactly there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_at: Option<[f64; 2]>,
+    /// Made shorter than its text by hand: it keeps that height, its text cut off with an
+    /// ellipsis, until it is fitted again (`board.fitShape`) or given another height.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub short: bool,
+}
+
+impl ShapeFit {
+    pub fn is_unset(&self) -> bool {
+        *self == ShapeFit::default()
+    }
+}
 
 /// The outlines shapes with text come in: the basic ones, then arrows and flowchart symbols.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -335,6 +365,12 @@ impl BoardShape {
                 p
             }
         }
+    }
+
+    /// Whether it grows taller to fit its text both ways, its centre staying put (round and
+    /// diamond-like outlines); the others grow downwards, their top staying put.
+    pub fn grows_both_ways(self) -> bool {
+        matches!(self, BoardShape::Ellipse | BoardShape::Diamond | BoardShape::Hexagon | BoardShape::Octagon)
     }
 
     /// Where the text goes, as insets of the box (top, right, bottom, left, in fractions of its
