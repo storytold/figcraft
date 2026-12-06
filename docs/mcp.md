@@ -24,7 +24,8 @@ A generic MCP client configuration:
 
 The server runs its own engine session with one untitled document, no window. Both roots are
 required and must be existing folders: every file a call reads must lie inside a read root or a
-write root, and every file it writes inside a write root; anything else is refused (see
+write root, and every file it writes inside a write root; anything else is refused. FigCraft's own
+folders, which no call names (such as the icons folder), are not confined (see
 [Confining file access](#confining-file-access)). `--headless` keeps every call in that session.
 
 Incoming lines are limited to **32 MiB before the newline**, including whitespace. The limit is
@@ -188,7 +189,8 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   reach that server, with the same matching rules. The app refuses to start when an allowed server
   isn't a `ws://` or `wss://` address without a query, or when it is given without a root.
 - Not confined: the app's own folders, which no tool names (preferences, Data Recovery copies,
-  plugins installed from a plugin directory, the system fonts).
+  plugins installed from a plugin directory, the system fonts, and the icons folder: `icons.search`
+  lists its icon names and `icons.insert` reads an icon's SVG from it, also in a headless session).
 - `--attach` with either flag is a usage error: the app runs the commands, so only the app can
   confine them. Start it with the same flags, `figcraft --control 7979 --automation-read-root DIR
   --automation-write-root DIR` (see [Control protocol](control-protocol.md#confining-file-access)),
