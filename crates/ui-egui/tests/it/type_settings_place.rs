@@ -22,9 +22,9 @@ fn type_settings_opens_against_the_design_panels_left_edge() {
             RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))), time: Some(i as f64 / 60.0), ..Default::default() };
         app.before_input(&ctx);
         ctx.run_ui(raw, |ui| app.ui(ui)).textures_delta.clear();
-        // From the frame after the one it measured itself on.
-        if i > 4 {
-            placed.extend(app.ui.type_settings.as_ref().map(|pop| pop.rect));
+        // From the frame after its tabs were measured (opening, then one frame for each).
+        if i > 5 {
+            placed.extend(app.ui.type_settings.as_ref().map(|s| s.pop.rect));
         }
     }
     let panel = app.ui.right_panel_rect.expect("the Design panel is drawn");

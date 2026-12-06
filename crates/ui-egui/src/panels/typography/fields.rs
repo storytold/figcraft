@@ -188,13 +188,27 @@ pub(super) fn paragraph_rows(
 /// The width of the Type settings popover.
 pub const SETTINGS_W: f32 = 264.0;
 
+/// The open Type settings popover.
+pub struct TypeSettings {
+    pub pop: crate::popover::Popover,
+    /// How many tabs have been laid out, one an invisible frame, to find the tallest before it shows.
+    measured: usize,
+    /// The tallest tab's height, which every tab takes.
+    tallest: f32,
+}
+
+fn settings_card() -> crate::popover::Popover {
+    crate::popover::Popover::new("type_settings_popover", tr("Type settings")).width(SETTINGS_W)
+}
+
 /// Opens the Type settings popover, as its button in the Typography section does.
 pub fn open_type_settings(app: &mut FigApp) {
-    app.ui.type_settings = Some(crate::popover::Popover::new("type_settings_popover", tr("Type settings")).width(SETTINGS_W));
+    app.ui.type_settings = Some(TypeSettings { pop: settings_card(), measured: 0, tallest: 0.0 });
 }
 
 /// Escape with Type settings open closes them (the selection stays); false when they were not
-/// open, so the key goes on to the binding that deselects.
+/// open, so the key goes on to the binding that deselects. An axis drag's cancel consumes its
+/// Escape before the shortcuts read it, so that one leaves them open.
 pub fn close_type_settings(app: &mut FigApp) -> bool {
     app.ui.type_settings.take().is_some()
 }
@@ -209,8 +223,9 @@ pub fn close_type_settings_unless_shown(app: &mut FigApp) {
 
 /// The Type settings popover, opened and closed by `more` (its button): its right edge on the
 /// Design panel's left edge, its top at the button's, lifted only to keep its bottom on the
-/// screen. Every tab takes the height of the tallest one shown, so switching tabs moves neither
-/// its top nor its bottom.
+/// screen. Before it shows, each tab is laid out on an invisible frame of its own (all on one frame
+/// would clash their ids) and every tab takes the tallest one's height, so switching tabs moves
+/// neither its top nor its bottom.
 fn type_settings_popover(
     app: &mut FigApp,
     ctx: &egui::Context,
@@ -223,7 +238,7 @@ fn type_settings_popover(
     if more.clicked() && app.ui.type_settings.take().is_none() {
         open_type_settings(app);
     }
-    let Some(mut pop) = app.ui.type_settings.take() else { return };
+    let Some(mut s) = app.ui.type_settings.take() else { return };
     let screen = ctx.content_rect();
     let panel = app.ui.right_panel_rect.map_or_else(|| egui::Rangef::new(screen.max.x - app.ui.right_width, screen.max.x), |r| r.x_range());
     let open = if app.ui.mirrored {
@@ -231,22 +246,27 @@ fn type_settings_popover(
     } else {
         crate::popover::Open::Anchor(egui::pos2(panel.min, more.rect.top()))
     };
-    let tall_id = Id::unique("ty_settings_tallest");
-    // Measured afresh each time it opens (it has not been drawn yet), so one selection's tall tab
-    // doesn't pad the next.
-    let tallest: f32 = if pop.rect == egui::Rect::NOTHING { 0.0 } else { ctx.data(|d| d.get_temp(tall_id)).unwrap_or(0.0) };
+    // A new card lays out invisibly on its first frame; the last tab measured leaves it the
+    // tallest height to be placed by. The first tab goes twice: egui sizes a new area's first frame
+    // a little short. A Variable tab that appears later is measured the same way.
+    let vf = variable_face(styles);
+    let measuring = (s.measured <= if vf.is_some() { 3 } else { 2 }).then(|| {
+        s.pop = settings_card();
+        s.measured += 1;
+        s.measured.saturating_sub(2)
+    });
+    let tallest = s.tallest;
+    let mut h = tallest;
     // Escape is the shortcuts' (`close_type_settings`), which run after the panels: closing here
     // would let the same press go on to deselect the text.
-    let closed = pop.show(ctx, open, crate::popover::Hold { rects: &[more.rect], escape: true }, |ui| {
+    let closed = s.pop.show(ctx, open, crate::popover::Hold { rects: &[more.rect], escape: true }, |ui| {
         ui.set_min_height(tallest);
-        type_settings(app, ui, doc, ids, styles, apply_style);
-        let h = ui.min_rect().height();
-        if h > tallest {
-            ui.ctx().data_mut(|d| d.insert_temp(tall_id, h));
-        }
+        type_settings(app, ui, doc, ids, styles, apply_style, vf, measuring);
+        h = ui.min_rect().height();
     });
+    s.tallest = s.tallest.max(h);
     if !closed {
-        app.ui.type_settings = Some(pop);
+        app.ui.type_settings = Some(s);
     }
 }
 
@@ -332,7 +352,8 @@ fn variable_face(styles: &[TextStyle]) -> Option<Arc<figcraft_text::Face>> {
 }
 
 /// The Type settings popover: Basics (decoration, case, list, indent, truncation), Details
-/// (OpenType features) and, for variable fonts, Variable (axis sliders).
+/// (OpenType features) and, for variable fonts (`vf`), Variable (axis sliders). `measuring` lays
+/// out that tab instead of the chosen one.
 fn type_settings(
     app: &mut FigApp,
     ui: &mut Ui,
@@ -340,12 +361,13 @@ fn type_settings(
     ids: &[NodeId],
     styles: &[TextStyle],
     apply_style: &dyn Fn(&mut FigApp, &str, Value),
+    vf: Option<Arc<figcraft_text::Face>>,
+    measuring: Option<usize>,
 ) {
     let t = Tokens::get(ui.ctx());
     let tab_id = Id::unique("ty_settings_tab");
-    let vf = variable_face(styles);
     let tabs = &TABS[..if vf.is_some() { 3 } else { 2 }];
-    let mut tab: usize = ui.data(|d| d.get_temp(tab_id)).filter(|i| *i < tabs.len()).unwrap_or(0);
+    let mut tab: usize = measuring.or_else(|| ui.data(|d| d.get_temp(tab_id))).filter(|i| *i < tabs.len()).unwrap_or(0);
     ui.horizontal(|ui| {
         for (i, l) in tabs.iter().enumerate() {
             let col = if tab == i { t.text } else { t.text_secondary };
@@ -355,7 +377,9 @@ fn type_settings(
             }
         }
     });
-    ui.data_mut(|d| d.insert_temp(tab_id, tab));
+    if measuring.is_none() {
+        ui.data_mut(|d| d.insert_temp(tab_id, tab));
+    }
     ui.add_space(4.0);
     let w = ui.available_width();
     if tab == 0 {

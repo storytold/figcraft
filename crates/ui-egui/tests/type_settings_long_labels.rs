@@ -30,7 +30,7 @@ fn widths(language: &str) -> Vec<f32> {
         // From the frame after the one it opened on (the popover's sizing pass).
         if i > 4 {
             assert!(app.ui.type_settings.is_some(), "{language}: Type settings closed on frame {i}");
-            widths.extend(app.ui.type_settings.as_ref().map(|pop| pop.rect.width()));
+            widths.extend(app.ui.type_settings.as_ref().map(|s| s.pop.rect.width()));
         }
     }
     widths

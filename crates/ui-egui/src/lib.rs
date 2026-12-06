@@ -751,7 +751,7 @@ pub struct UiState {
     pub style_picker_popover: Option<popover::Popover>,
     /// The Typography section's Type settings popover while it is open: where it opened stays
     /// put as its tabs switch.
-    pub type_settings: Option<popover::Popover>,
+    pub type_settings: Option<typography::TypeSettings>,
     /// The Type settings button as drawn this frame; `None` when no Typography section drew it, which
     /// closes the popover.
     pub type_settings_button: Option<egui::Rect>,

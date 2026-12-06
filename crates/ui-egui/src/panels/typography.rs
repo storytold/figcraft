@@ -27,7 +27,7 @@ mod glyphs;
 mod picker;
 mod spacing;
 
-pub use fields::{SETTINGS_W, close_type_settings, close_type_settings_unless_shown, open_type_settings};
+pub use fields::{SETTINGS_W, TypeSettings, close_type_settings, close_type_settings_unless_shown, open_type_settings};
 use fields::{font_rows, paragraph_rows};
 pub(crate) use picker::font_picker;
 pub(crate) use spacing::{letter_spacing_of, line_height_of, parse_letter_spacing, parse_line_height};
@@ -386,7 +386,10 @@ mod variable_tests {
         p.frame(vec![]);
         let at = node_center(&p, "Type settings");
         p.click(at);
-        p.frame(vec![]);
+        // It shows once its tabs are measured, a frame each.
+        for _ in 0..2 {
+            p.frame(vec![]);
+        }
         p
     }
 
@@ -397,7 +400,7 @@ mod variable_tests {
     fn type_settings_stays_in_place_as_its_tabs_switch() {
         let mut p = settings_panel();
         p.frame(vec![]);
-        let shown = |p: &Panel| p.app.ui.type_settings.as_ref().map(|pop| pop.rect).expect("the popover is open");
+        let shown = |p: &Panel| p.app.ui.type_settings.as_ref().map(|s| s.pop.rect).expect("the popover is open");
         let basics = shown(&p);
         assert!(basics.height() > 0.0, "{basics:?}");
         let tab = |p: &Panel, name: &str| {
