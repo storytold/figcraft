@@ -93,52 +93,78 @@ fn asset_record<'a>(doc: &'a Document, local: &str) -> Option<&'a ImportedRecord
     doc.libraries.styles.iter().chain(&doc.libraries.variables).find(|r| r.local == local)
 }
 
-/// How many layers link to each local copy of a library style or variable. An instance and the
-/// layers in it don't count: an instance counts as its component alone, as in [`count_inserted`].
-fn library_links(doc: &Document) -> BTreeMap<String, u32> {
+/// The library variable modes layer `n` sets: each one's collection record and mode id (a mode
+/// its collection's copy doesn't have is left out).
+pub(crate) fn library_modes<'a>(doc: &'a Document, n: &'a Node) -> impl Iterator<Item = (&'a ImportedRecord, &'a str)> {
+    n.var_modes.iter().filter_map(|(c, m)| {
+        let r = doc.libraries.collection_import(c)?;
+        doc.variables.collection_by_id(c)?.mode_by_id(m)?;
+        Some((r, m.as_str()))
+    })
+}
+
+/// The libraries and keys of what layer `n` uses of them, for their analytics, each once: the
+/// variable modes it sets and, unless it is an instance, the styles and variables it links to.
+fn library_keys(doc: &Document, n: &Node) -> BTreeSet<(String, String)> {
+    let modes = library_modes(doc, n).map(|(r, m)| (r.library.clone(), crate::library_server::mode_key(&r.key, m)));
+    let links = if matches!(n.kind, NodeKind::Instance { .. }) { BTreeSet::new() } else { asset_links(n) };
+    let links = links.into_iter().filter_map(|l| asset_record(doc, l)).map(|r| (r.library.clone(), r.key.clone()));
+    modes.chain(links).collect()
+}
+
+/// Whether `doc` has no library styles, variables or collections (so nothing of them to count).
+fn no_library_assets(doc: &Document) -> bool {
+    let l = &doc.libraries;
+    l.styles.is_empty() && l.variables.is_empty() && l.collections.is_empty()
+}
+
+/// How many layers use each library style, variable and variable mode, by library and key. The
+/// layers in an instance don't count: an instance counts as its component alone, as in
+/// [`count_inserted`], with the modes it sets itself.
+fn library_links(doc: &Document) -> BTreeMap<(String, String), u32> {
     let mut links = BTreeMap::new();
-    if doc.libraries.styles.is_empty() && doc.libraries.variables.is_empty() {
+    if no_library_assets(doc) {
         return links;
     }
     let mut stack = doc.pages.clone();
     while let Some(id) = stack.pop() {
         let Some(n) = doc.node(id) else { continue };
-        if matches!(n.kind, NodeKind::Instance { .. }) {
-            continue;
+        if !matches!(n.kind, NodeKind::Instance { .. }) {
+            stack.extend(n.children.iter().copied());
         }
-        stack.extend(n.children.iter().copied());
-        for local in asset_links(n).into_iter().filter(|l| asset_record(doc, l).is_some()) {
-            *links.entry(local.to_string()).or_default() += 1;
+        for k in library_keys(doc, n) {
+            *links.entry(k).or_default() += 1;
         }
     }
     links
 }
 
-/// Run `edit`, a user's applying (or, with `detach`, detaching) of styles or variables, and count
-/// the layers it links to library copies (or unlinks from them) for the libraries' analytics. A
-/// style replaced by another isn't a detach: only what the action names counts.
+/// Run `edit`, a user's applying (or, with `detach`, detaching) of styles or variables or setting
+/// of variable modes, and count the layers it links to library copies (or unlinks from them) for
+/// the libraries' analytics. A style replaced by another isn't a detach: only what the action
+/// names counts.
 pub(crate) fn counting_links<T>(s: &mut crate::Session, detach: bool, edit: impl FnOnce(&mut crate::Session) -> Result<T>) -> Result<T> {
     let before = library_links(s.doc()?);
     let out = edit(s)?;
     let after = library_links(s.doc()?);
     let (from, to) = if detach { (&after, &before) } else { (&before, &after) };
-    let grown: Vec<_> = to.iter().map(|(l, n)| (l, n.saturating_sub(from.get(l).copied().unwrap_or(0)))).filter(|g| g.1 > 0).collect();
-    for (local, n) in grown {
-        let doc = s.doc_mut()?;
-        if let Some(r) = asset_record(doc, local).cloned() {
-            doc.libraries_mut().count_asset(&r.library, &r.key, detach, n);
+    let grown: Vec<_> = to.iter().map(|(k, n)| (k, n.saturating_sub(from.get(k).copied().unwrap_or(0)))).filter(|g| g.1 > 0).collect();
+    if !grown.is_empty() {
+        let libraries = s.doc_mut()?.libraries_mut();
+        for ((library, key), n) in grown {
+            libraries.count_asset(library, key, detach, n);
         }
     }
     Ok(out)
 }
 
 /// Count the instances of library components among `roots` (new layers: placed, pasted or
-/// duplicated) and in what they hold as inserted, and the library styles and variables of the
-/// rest, for the libraries' analytics. An instance inside another instance is part of it and isn't
-/// counted on its own, and what an instance uses is counted as the instance alone.
+/// duplicated) and in what they hold as inserted, and the library styles, variables and variable
+/// modes of the rest, for the libraries' analytics. An instance inside another instance is part
+/// of it and isn't counted on its own, and what an instance uses is counted as the instance alone
+/// (with the modes it sets itself).
 pub(crate) fn count_inserted(doc: &mut Document, roots: &[NodeId]) {
-    let l = &doc.libraries;
-    if l.components.is_empty() && l.styles.is_empty() && l.variables.is_empty() {
+    if doc.libraries.components.is_empty() && no_library_assets(doc) {
         return;
     }
     let mut found = Vec::new();
@@ -151,17 +177,15 @@ pub(crate) fn count_inserted(doc: &mut Document, roots: &[NodeId]) {
                 let root = asset_root(doc, component);
                 found.extend(doc.libraries.components.iter().find(|r| Some(r.root) == root).map(|r| (r.library.clone(), r.key)));
             }
-            _ => {
-                stack.extend(n.children.iter().copied());
-                assets.extend(asset_links(n).into_iter().filter_map(|l| asset_record(doc, l)).cloned());
-            }
+            _ => stack.extend(n.children.iter().copied()),
         }
+        assets.extend(library_keys(doc, n));
     }
     for (library, key) in found {
         doc.libraries_mut().count_insert(&library, key);
     }
-    for r in assets {
-        doc.libraries_mut().count_asset(&r.library, &r.key, false, 1);
+    for (library, key) in assets {
+        doc.libraries_mut().count_asset(&library, &key, false, 1);
     }
 }
 
