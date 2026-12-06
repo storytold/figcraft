@@ -1,4 +1,4 @@
-//! Type settings ▸ Variable: a slider's dots are the values its axis takes in the font's named
+//! Type settings â–¸ Variable: a slider's dots are the values its axis takes in the font's named
 //! instances, and a drag let go a few points short of one lands on it, as in Figma, where a weight
 //! dragged to about 583 jumps to the 600 dot.
 
@@ -7,8 +7,8 @@ use figcraft_doc::NodeId;
 use figcraft_engine::Session;
 use serde_json::json;
 
-use super::axes::{instance_stops, variable_axes};
-use crate::widgets::{SLIDER_STOP_PULL, pulled_to_stop};
+use super::axes::{instance_stops, slider_value, variable_axes};
+use crate::widgets::{self, SLIDER_STOP_PULL, pulled_to_stop};
 use crate::{FigApp, NoServices};
 
 #[test]
@@ -23,7 +23,66 @@ fn a_value_within_the_pull_of_a_stop_lands_on_it() {
     assert_eq!(f64::from(SLIDER_STOP_PULL) / per_unit, 24.0);
 }
 
-/// The Variable tab for a selected text layer in SF Pro (macOS's variable system font).
+#[test]
+fn a_stop_is_set_as_the_font_has_it_and_other_values_stay_inside_the_axis() {
+    let axis = figcraft_text::Axis { tag: "wght".into(), name: "Weight".into(), min: 100.0, default: 400.0, max: 999.6, hidden: false };
+    let stops = [450.5, 999.6];
+    assert_eq!(slider_value(&axis, &stops, 450.5), 450.5, "rounding would move it off its dot");
+    assert_eq!(slider_value(&axis, &stops, 999.6), 999.6);
+    assert_eq!(slider_value(&axis, &stops, 999.5), 999.6, "rounded up to 1000, then kept inside the axis");
+    assert_eq!(slider_value(&axis, &stops, 612.4), 612.0);
+}
+
+#[test]
+fn the_keys_step_a_focused_slider_and_tab_still_leaves_it() {
+    let ctx = egui::Context::default();
+    let id = Id::unique("slider");
+    let mut value = Some(400.0);
+    let mut time = 0.0;
+    let mut frame = |events: Vec<Event>, value: &mut Option<f64>, focus: bool| {
+        time += 1.0 / 60.0;
+        let input =
+            RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(280.0, 200.0))), time: Some(time), events, ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            if focus {
+                ui.memory_mut(|m| m.request_focus(id));
+            }
+            if let Some((Some(v), _)) = widgets::slider_with_stops(ui, id, 100.0..=900.0, Some(400.0), &[600.0], *value, "Weight") {
+                *value = Some(v);
+            }
+            let _ = ui.button("next");
+        });
+        out.textures_delta.clear();
+    };
+    let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    frame(vec![], &mut value, true);
+    frame(vec![], &mut value, false);
+    frame(vec![key(egui::Key::ArrowRight)], &mut value, false);
+    assert!(value.unwrap() > 400.0, "ArrowRight raises it: {value:?}");
+    assert!(ctx.memory(|m| m.has_focus(id)), "an arrow key keeps focus on the slider");
+    let raised = value.unwrap();
+    frame(vec![key(egui::Key::ArrowLeft)], &mut value, false);
+    assert!(value.unwrap() < raised, "ArrowLeft lowers it");
+    frame(vec![key(egui::Key::End)], &mut value, false);
+    assert_eq!(value, Some(900.0), "End goes to the axis's end");
+    frame(vec![key(egui::Key::ArrowRight)], &mut value, false);
+    assert_eq!(value, Some(900.0), "and no further");
+    frame(vec![key(egui::Key::Tab)], &mut value, false);
+    frame(vec![], &mut value, false);
+    assert!(!ctx.memory(|m| m.has_focus(id)), "Tab moves on: no keyboard trap");
+}
+
+/// A variable family installed on this system, with a weight axis and named instances: SF Pro on
+/// macOS, Bahnschrift or Segoe UI Variable on Windows, one of the common ones on Linux and FreeBSD.
+fn variable_face() -> Option<std::sync::Arc<figcraft_text::Face>> {
+    figcraft_text::fontdb::scan_system_fonts();
+    ["SF Pro", "Bahnschrift", "Segoe UI Variable", "Inter", "Roboto Flex", "Noto Sans", "Cantarell", "Source Sans 3", "Open Sans", "Roboto"]
+        .into_iter()
+        .filter_map(|fam| figcraft_text::find_face(fam, "Regular").filter(|f| f.family.eq_ignore_ascii_case(fam)))
+        .find(|f| f.axis("wght").is_some_and(|a| a.max - a.min >= 200.0) && !f.instances.is_empty())
+}
+
+/// The Variable tab for a selected text layer in an installed variable font ([`variable_face`]).
 struct Tab {
     app: FigApp,
     ctx: egui::Context,
@@ -34,13 +93,9 @@ struct Tab {
 
 impl Tab {
     fn new() -> Option<Self> {
-        if !std::path::Path::new("/System/Library/Fonts/SFNS.ttf").exists() {
-            return None;
-        }
-        figcraft_text::fontdb::scan_system_fonts();
-        let face = figcraft_text::find_face("SF Pro", "Regular").filter(|f| f.axis("wght").is_some() && !f.instances.is_empty())?;
+        let face = variable_face()?;
         let mut s = Session::new();
-        let props = json!({"fontFamily": "SF Pro", "fontStyle": "Regular", "fontSize": 24});
+        let props = json!({"fontFamily": face.family, "fontStyle": face.style, "fontSize": 24});
         let text = NodeId(s.execute("text.create", &json!({"text": "Handgloves", "props": props})).unwrap()["id"].as_u64().unwrap());
         s.execute("select.set", &json!({"ids": [text]})).unwrap();
         let mut tab = Self { app: FigApp::new(s, Box::new(NoServices)), ctx: egui::Context::default(), time: 0.0, text, face };
@@ -103,7 +158,7 @@ impl Tab {
 #[test]
 fn a_weight_dragged_just_short_of_a_named_instance_lands_on_it() {
     let Some(mut tab) = Tab::new() else {
-        eprintln!("no variable SF Pro; skipping");
+        eprintln!("no variable font with a weight axis installed; skipping");
         return;
     };
     let wi = tab.face.axes.iter().position(|a| a.tag == "wght").unwrap();

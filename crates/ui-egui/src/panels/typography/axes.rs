@@ -66,17 +66,9 @@ pub(super) fn variable_axes(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], style
             }
         });
         let stops = instance_stops(face, i);
-        match widgets::slider_with_stops(
-            ui,
-            Id::unique(("ty_axis_slider", &axis.tag)),
-            axis.min..=axis.max,
-            Some(axis.default),
-            &stops,
-            shown,
-            w,
-            &axis.name,
-        ) {
-            Some((Some(v), done)) => set = Some((json!(round_axis(axis, v)), done)),
+        let slider_id = Id::unique(("ty_axis_slider", &axis.tag));
+        match widgets::slider_with_stops(ui, slider_id, axis.min..=axis.max, Some(axis.default), &stops, shown, &axis.name) {
+            Some((Some(v), done)) => set = Some((json!(slider_value(axis, &stops, v)), done)),
             Some((None, _)) => set = Some((Value::Null, true)),
             None => {}
         }
@@ -172,6 +164,12 @@ pub(super) fn instance_stops(face: &figcraft_text::Face, i: usize) -> Vec<f64> {
     stops.sort_by(f64::total_cmp);
     stops.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
     stops
+}
+
+/// The value a slider at `v` sets: a stop exactly as the font has it (rounding could move it off
+/// its dot), else `v` rounded as [`round_axis`] does, inside the axis.
+pub(super) fn slider_value(axis: &figcraft_text::Axis, stops: &[f64], v: f64) -> f64 {
+    if stops.contains(&v) { v } else { axis.clamp(round_axis(axis, v)) }
 }
 
 /// Axis values snap to whole numbers on wide axes (weight, width…) and tenths on narrow ones.
