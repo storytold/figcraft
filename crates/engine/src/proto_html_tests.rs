@@ -17,6 +17,12 @@ fn screen(html: &str, i: usize) -> &str {
     &html[at..at + html[at..].find("</section>").unwrap()]
 }
 
+/// The layer of overlay `n`, up to its own links' end.
+fn layer(html: &str, n: usize) -> &str {
+    let at = html.find(&format!("<div id=\"o{n}\"")).unwrap();
+    &html[at..at + html[at..].find("</div></div>").unwrap()]
+}
+
 #[test]
 fn clicks_become_links_between_screens_and_the_rest_is_reported() {
     let mut s = Session::new();
@@ -121,4 +127,83 @@ fn scrolling_frames_are_reported() {
     assert!(!ex(&mut s, "file.exportPrototypeHtml", json!({}))["warnings"].to_string().contains("scrolling"));
     ex(&mut s, "node.set", json!({"ids": [a], "props": {"overflow": "vertical"}}));
     assert!(ex(&mut s, "file.exportPrototypeHtml", json!({}))["warnings"].to_string().contains("scrolling"));
+}
+
+#[test]
+fn overlays_open_on_click_as_hidden_layers_of_the_screen_and_close() {
+    let mut s = Session::new();
+    let home = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 400, "name": "Home"})));
+    let menu = idv(&ex(&mut s, "frame.create", json!({"x": 300, "y": 0, "width": 100, "height": 100, "name": "Menu"})));
+    let sheet = idv(&ex(&mut s, "frame.create", json!({"x": 500, "y": 0, "width": 200, "height": 100, "name": "Sheet"})));
+    let open = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 20, "width": 40, "height": 10, "parent": home})));
+    let below = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 100, "width": 40, "height": 10, "parent": home})));
+    let close = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10, "parent": menu, "name": "Close"})));
+    let more = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 50, "width": 10, "height": 10, "parent": menu})));
+    let again = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10, "parent": sheet})));
+    let swap = idv(&ex(&mut s, "shape.rectangle", json!({"x": 50, "y": 0, "width": 10, "height": 10, "parent": sheet})));
+    ex(&mut s, "proto.interaction.add", json!({"id": open, "action": {"type": "openOverlay", "dest": menu, "background": "#00000080"}}));
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": below, "action": {"type": "openOverlay", "dest": menu, "position": "manual", "closeOnOutside": false}}),
+    );
+    ex(&mut s, "proto.interaction.add", json!({"id": close, "action": {"type": "closeOverlay"}}));
+    ex(&mut s, "proto.interaction.add", json!({"id": more, "action": {"type": "openOverlay", "dest": sheet, "position": "bottomCenter"}}));
+    ex(&mut s, "proto.interaction.add", json!({"id": again, "action": {"type": "openOverlay", "dest": sheet}}));
+    ex(&mut s, "proto.interaction.add", json!({"id": swap, "action": {"type": "swapOverlay", "dest": menu}}));
+
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    let html = html_of(&r);
+    let screen = screen(&html, 0);
+    // The centred menu with a dimmed background that a click outside closes.
+    assert!(screen.contains("href=\"#o0\""), "the click opens the overlay: {screen}");
+    let o0 = layer(screen, 0);
+    assert!(o0.starts_with("<div id=\"o0\" class=\"o\" hidden data-out style=\"background:#00000080\">"), "{o0}");
+    assert!(o0.contains("aria-label=\"Menu\" style=\"left:25.000%;top:37.500%;width:50.000%;height:25.000%\""), "centred: {o0}");
+    assert!(o0.contains("href=\"#x\" aria-label=\"Close\""), "the overlay's own link closes it");
+    // From inside the menu, the sheet at the screen's bottom, over the menu.
+    assert!(o0.contains("href=\"#o1\""), "{o0}");
+    let o1 = layer(screen, 1);
+    assert!(o1.contains("style=\"left:0.000%;top:75.000%;width:100.000%;height:25.000%\""), "bottom centre: {o1}");
+    assert!(!o1.contains("href=\"#o"), "an overlay doesn't open itself again inside itself");
+    // Manual without an offset: right below the layer that opened it; no background, stays open on outside clicks.
+    assert!(screen.contains("<div id=\"o2\" class=\"o\" hidden>"), "{screen}");
+    assert!(screen.contains("style=\"left:5.000%;top:27.500%;width:50.000%;height:25.000%\""), "below its layer: {screen}");
+    assert!(screen.find("id=\"o1\"").unwrap() > screen.find("id=\"o0\"").unwrap(), "a nested overlay comes after the one it shows over");
+    // Each overlay frame's image is in the file once, shared by its layers.
+    assert_eq!(html.matches(".i0{background-image:url(data:image/png;base64,").count(), 1);
+    assert!(html.contains(".i1{background-image:") && !html.contains(".i2{"), "two overlay frames, two images");
+    assert_eq!(screen.matches("class=\"i i0\"").count(), 2, "the menu shows from two places");
+    assert!(html.contains("'#o'") && html.contains("'#x'") && html.contains("dataset.out"), "the script opens and closes overlays");
+    let warnings = r["warnings"].to_string();
+    assert!(!warnings.contains("\"left out: overlays\""), "{warnings}");
+    assert!(warnings.contains("swap overlay") && warnings.contains("from inside themselves"), "{warnings}");
+}
+
+#[test]
+fn overlays_anchored_to_their_layer_and_of_hidden_frames() {
+    let mut s = Session::new();
+    let home = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+    let tip = idv(&ex(&mut s, "frame.create", json!({"x": 300, "y": 0, "width": 40, "height": 20})));
+    let gone = idv(&ex(&mut s, "frame.create", json!({"x": 400, "y": 0, "width": 40, "height": 20})));
+    ex(&mut s, "node.set", json!({"ids": [gone], "visible": false}));
+    let btn = idv(&ex(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 20, "height": 20, "parent": home})));
+    let off = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20, "parent": home})));
+    let none = idv(&ex(&mut s, "shape.rectangle", json!({"x": 50, "y": 0, "width": 20, "height": 20, "parent": home})));
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": btn, "action": {"type": "openOverlay", "dest": tip, "position": "topCenter", "anchor": "triggerOutside"}}),
+    );
+    ex(&mut s, "proto.interaction.add", json!({"id": off, "action": {"type": "openOverlay", "dest": tip, "position": "manual", "offset": [30, 40]}}));
+    ex(&mut s, "proto.interaction.add", json!({"id": none, "action": {"type": "openOverlay", "dest": gone}}));
+
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    assert_eq!(r["frames"], 2, "the hidden frame is no screen");
+    let html = html_of(&r);
+    let screen = screen(&html, 0);
+    assert!(screen.contains("style=\"left:45.000%;top:40.000%;width:20.000%;height:10.000%\""), "above the layer, centred on it: {screen}");
+    assert!(screen.contains("style=\"left:15.000%;top:20.000%;width:20.000%;height:10.000%\""), "at the offset from the layer: {screen}");
+    assert_eq!(screen.matches("href=\"#o").count(), 2, "no link to a hidden overlay");
+    assert!(r["warnings"].to_string().contains("hidden or empty"));
 }
