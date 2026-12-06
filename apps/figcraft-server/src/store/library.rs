@@ -43,7 +43,17 @@ fn read_kept<T: serde::de::DeserializeOwned>(path: &Path) -> Vec<T> {
     if !path.exists() {
         return Vec::new();
     }
-    disk::read_capped(path, MAX_USAGE_FILE).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    let bytes = match disk::read_capped(path, MAX_USAGE_FILE) {
+        Ok(b) => b,
+        Err(e) => {
+            log::warn!("{}: starting its statistics over ({e})", path.display());
+            return Vec::new();
+        }
+    };
+    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+        log::warn!("{}: starting its statistics over ({e})", path.display());
+        Vec::new()
+    })
 }
 
 /// Raise the highest `kind` totals in `peaks` to `counts`, each from what `last` says was reported
