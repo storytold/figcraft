@@ -103,14 +103,26 @@ pub fn fold_cached(operands: &[(BezPath, BoolOp)]) -> Option<BezPath> {
         if operands.len() < 2 { figcraft_pathops::boolean_ops(operands.iter().map(|(p, op)| (p, *op))) } else { fold_from_cache(operands, &keys) };
     match folded {
         Ok(p) => Some(p),
-        Err(PathOpsError::TooComplex) => {
+        Err(e) => {
+            if e == PathOpsError::TooComplex {
+                locked(refused()).insert(last, Arc::default());
+            }
+            refusal(e)
+        }
+    }
+}
+
+/// What a boolean group draws when its result can't be computed: nothing of it past the path
+/// operations' caps (`None`, with a warning, once), an empty result for invalid geometry.
+pub(crate) fn refusal(e: PathOpsError) -> Option<BezPath> {
+    match e {
+        PathOpsError::TooComplex => {
             if !WARNED.swap(true, Ordering::Relaxed) {
                 log::warn!("render: a boolean group's result is left out: {}", PathOpsError::TooComplex);
             }
-            locked(refused()).insert(last, Arc::default());
             None
         }
-        Err(PathOpsError::BadInput) => Some(BezPath::new()),
+        PathOpsError::BadInput => Some(BezPath::new()),
     }
 }
 
@@ -119,26 +131,51 @@ fn operands() -> &'static Mutex<PathCache> {
     C.get_or_init(|| Mutex::new(PathCache::new(1024)))
 }
 
+/// The operands that could not be cleaned up, past the caps or invalid (an empty path marks each),
+/// so a group holding one costs nothing the next time it is drawn.
+fn refused_operands(e: &PathOpsError) -> &'static Mutex<PathCache> {
+    static TOO_COMPLEX: OnceLock<Mutex<PathCache>> = OnceLock::new();
+    static BAD_INPUT: OnceLock<Mutex<PathCache>> = OnceLock::new();
+    let c = if *e == PathOpsError::TooComplex { &TOO_COMPLEX } else { &BAD_INPUT };
+    c.get_or_init(|| Mutex::new(PathCache::new(256)))
+}
+
+thread_local! {
+    static CLEANUPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many operand outlines this thread has cleaned up ([`solid_operand`] cache misses). For
+/// tests and benchmarks.
+pub fn operand_cleanups() -> u64 {
+    CLEANUPS.with(std::cell::Cell::get)
+}
+
 /// Operand `path`, filled even-odd or non-zero, as the contours of the area it fills (cached).
 /// The path operations read every operand non-zero: an even-odd operand keeps its holes this way,
 /// and operands laid side by side (a group's layers) add up to their union whichever way each is
 /// drawn, mirrored or not. Narrow contours are kept: the layers above may still scale them up.
-/// Past the path operations' caps or on invalid geometry, `path` as it is.
-pub(crate) fn solid_operand(path: BezPath, even_odd: bool) -> BezPath {
+/// An error (past the path operations' caps, invalid geometry) is remembered too; the group then
+/// draws as [`refusal`] says rather than read the operand the wrong way.
+pub(crate) fn solid_operand(path: BezPath, even_odd: bool) -> Result<BezPath, PathOpsError> {
     let mut h = DefaultHasher::new();
     hash_path(&path, &mut h);
     (even_odd, 0x4fu8).hash(&mut h);
     let key = h.finish();
     if let Some(p) = locked(operands()).get(key) {
-        return (*p).clone();
+        return Ok((*p).clone());
     }
-    match figcraft_pathops::normalize_with_rule(&path, even_odd) {
-        Ok(p) => {
-            locked(operands()).insert(key, Arc::new(p.clone()));
-            p
+    for e in [PathOpsError::TooComplex, PathOpsError::BadInput] {
+        if locked(refused_operands(&e)).get(key).is_some() {
+            return Err(e);
         }
-        Err(_) => path,
     }
+    CLEANUPS.with(|c| c.set(c.get() + 1));
+    let out = figcraft_pathops::normalize_with_rule(&path, even_odd);
+    match &out {
+        Ok(p) => locked(operands()).insert(key, Arc::new(p.clone())),
+        Err(e) => locked(refused_operands(e)).insert(key, Arc::default()),
+    }
+    out
 }
 
 fn rounded() -> &'static Mutex<PathCache> {

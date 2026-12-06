@@ -148,3 +148,27 @@ fn an_imported_subtract_with_a_mirrored_layer_in_its_cutter_cuts_their_union() {
     let pix = render(&d, d.first_page().unwrap());
     assert!(!dark(&pix, 50, 40) && dark(&pix, 10, 10), "where the layers overlap is cut, the rest of the base stays");
 }
+
+#[test]
+fn a_cutter_that_cannot_be_cleaned_up_refuses_the_group_once() {
+    // 750 bars across and 750 down in one vector: 2.25 million crossings, past the caps.
+    let mut bars = BezPath::new();
+    for i in 0..750 {
+        let at = i as f64 * 4.0;
+        bars.extend(Rect::new(0.0, at, 3000.0, at + 2.0).path_elements(0.1));
+        bars.extend(Rect::new(at, 0.0, at + 2.0, 3000.0).path_elements(0.1));
+    }
+    let (mut d, _, b) = subtract();
+    let g = d.create(b, NodeKind::Group, "G", 0.0, 0.0, 0.0, 0.0).unwrap();
+    d.create(g, NodeKind::Vector { network: VectorNetwork::from_path(&bars).into() }, "Bars", 0.0, 0.0, 3000.0, 3000.0).unwrap();
+    let group = d.node(b).unwrap();
+    // Not read the wrong way round: the group draws without its result, as a fold past the caps,
+    // and nothing is folded.
+    let (cleanups, steps) = (crate::boolean::operand_cleanups(), crate::boolean::boolean_steps());
+    assert!(crate::node_outline(&d, group).is_none());
+    assert_eq!(crate::boolean::operand_cleanups(), cleanups + 1);
+    assert_eq!(crate::boolean::boolean_steps(), steps, "refused before the fold");
+    let before = crate::boolean::operand_cleanups();
+    assert!(crate::node_outline(&d, group).is_none());
+    assert_eq!(crate::boolean::operand_cleanups(), before, "the refusal is remembered");
+}
