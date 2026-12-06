@@ -1986,6 +1986,10 @@ only: a host stops hosting it, a guest leaves it.
   the active document's lost session: a reconnect that is waiting tries now, and a session you
   joined that couldn't go on is joined again in its tab. A dropped connection keeps reconnecting
   until you leave (see *Reconnect* in [`collab-protocol.md`](collab-protocol.md)).
+- `collab.joinedFiles {refresh?}` lists the sessions you joined on this computer, without their
+  links (`refresh: true` asks each server whether it can be reached), `collab.openJoined {file,
+  address?}` joins one again (or returns the join of it already on its way), and `collab.forgetJoined {file, address?}` takes it off the list and
+  removes its cached preview.
 - `collab.publish {server, name?, key?}` puts the active document on a `figcraft-server`
   ([`server.md`](server.md)) and syncs it from there (as that document's session; others go on): `server` is the address
   `figcraft-server key` prints (`ws://host:47900/?key=…`; or give `key` separately), `name` the

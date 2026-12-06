@@ -9,7 +9,7 @@ use figcraft_collab::code;
 use figcraft_collab::message::{Access, Admin, AdminReply, ClientMsg, LibraryReply, LibraryReq, PluginReply, PluginReq};
 use figcraft_engine::live::{
     Bind, Event, HostInfo, HostOptions, HttpResponse, LiveLink, NO_SESSION, NetReply, NetRequest, PageInfo, Presence, PublishOptions, Published,
-    Resume, Role, SessionId, SessionInfo, Shared, WayIn, WebPage,
+    Reach, Resume, Role, SessionId, SessionInfo, Shared, WayIn, WebPage,
 };
 
 use crate::guest::{Guest, GuestConfig, Publish, upload_file};
@@ -41,6 +41,72 @@ impl Active {
             Active::Guest(mut g) => g.leave(),
         }
     }
+}
+
+/// [`probe`] each of `links` at once, each on a thread of its own: as long as the slowest one,
+/// not all of them together. A link whose thread can't start can't be told.
+fn probe_all(links: &[String], limits: &NetLimits) -> Vec<Option<Reach>> {
+    std::thread::scope(|scope| {
+        let checks: Vec<_> =
+            links.iter().map(|link| std::thread::Builder::new().name("probe".into()).spawn_scoped(scope, || probe(link, limits)).ok()).collect();
+        checks.into_iter().map(|check| check?.join().ok()).collect()
+    })
+}
+
+/// Whether the server of invite link `link` can be reached: it answers `/healthz` with `200` (a
+/// proxy in front of a server that's down says otherwise). When it doesn't, whether this computer has a
+/// network tells a server that is down from being offline, without asking anyone else.
+fn probe(link: &str, limits: &NetLimits) -> Reach {
+    let invite = crate::invite::Invite::parse(link).ok();
+    if invite.as_ref().is_some_and(|invite| healthy(&invite.server, limits)) {
+        Reach::Online
+    } else {
+        let server = invite.as_ref().and_then(|i| route_to(&i.server.host));
+        unanswered(&[server, lan_ip(), lan_ip6()], invite.is_some_and(|i| i.loopback()))
+    }
+}
+
+/// The address the route to any of `host`'s (`host:port`) addresses leaves by, if this computer
+/// has one: a network with no default route still reaches a server on it.
+fn route_to(host: &str) -> Option<IpAddr> {
+    std::net::ToSocketAddrs::to_socket_addrs(host).ok()?.find_map(|addr| {
+        let any = if addr.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
+        route_ip(any, &[&addr.to_string()])
+    })
+}
+
+/// A server that didn't answer: down when this computer has a route (`routes`: to the server, or
+/// of either family) or the server is on this computer (`loopback`), else this computer is offline.
+fn unanswered(routes: &[Option<IpAddr>], loopback: bool) -> Reach {
+    if loopback || routes.iter().any(Option::is_some) { Reach::ServerDown } else { Reach::NoNetwork }
+}
+
+/// Read the start of an answer into `head`, however the network splits it: until `head` is full,
+/// the status line has ended or the other end closes. How many bytes it read.
+fn read_status(rd: &mut impl std::io::Read, head: &mut [u8]) -> std::io::Result<usize> {
+    let mut n = 0;
+    while n < head.len() && !head[..n].contains(&b'\n') {
+        match rd.read(&mut head[n..])? {
+            0 => break,
+            k => n += k,
+        }
+    }
+    Ok(n)
+}
+
+/// `server` answers a health check.
+fn healthy(server: &crate::invite::Endpoint, limits: &NetLimits) -> bool {
+    use std::io::Write;
+    let Ok((mut rd, mut wr, sock)) = crate::net::open(server, CONNECT, limits) else { return false };
+    let request = format!("GET {}healthz HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", server.path, server.host);
+    // One deadline for all of it: a server that sends a byte now and then doesn't hold up the others.
+    rd.read_until(Some(std::time::Instant::now() + CONNECT));
+    let mut head = [0u8; 16];
+    let read = wr.write_all(request.as_bytes()).and_then(|()| wr.flush()).and_then(|()| read_status(&mut rd, &mut head));
+    crate::net::shutdown(&sock);
+    let Ok(n) = read else { return false };
+    let status = String::from_utf8_lossy(&head[..n]);
+    status.starts_with("HTTP/") && status.split_whitespace().nth(1) == Some("200")
 }
 
 /// Hosts and joins sessions, any number at once (one per open document).
@@ -124,6 +190,12 @@ pub fn lan_ip() -> Option<IpAddr> {
     route_ip(Ipv4Addr::UNSPECIFIED.into(), &["192.0.2.1:9", "10.255.255.255:9"])
 }
 
+/// [`lan_ip`] for IPv6.
+fn lan_ip6() -> Option<IpAddr> {
+    // Documentation and unique local ranges, as for IPv4.
+    route_ip(Ipv6Addr::UNSPECIFIED.into(), &["[2001:db8::1]:9", "[fd00::1]:9"])
+}
+
 /// The address of `any`'s family that the route to the first of `probes` that has one leaves by
 /// (no packet is sent): never a loopback, unspecified or IPv6 link-local one, which others can't
 /// reach this machine at.
@@ -144,8 +216,7 @@ pub(crate) fn reachable(addr: SocketAddr) -> SocketAddr {
     let ip = match addr.ip() {
         ip if !ip.is_unspecified() => ip,
         IpAddr::V4(_) => lan_ip().unwrap_or(Ipv4Addr::LOCALHOST.into()),
-        // Documentation and unique local ranges, as for IPv4.
-        IpAddr::V6(_) => route_ip(Ipv6Addr::UNSPECIFIED.into(), &["[2001:db8::1]:9", "[fd00::1]:9"]).unwrap_or(Ipv6Addr::LOCALHOST.into()),
+        IpAddr::V6(_) => lan_ip6().unwrap_or(Ipv6Addr::LOCALHOST.into()),
     };
     SocketAddr::new(ip, addr.port())
 }
@@ -278,11 +349,16 @@ impl LiveLink for NetLink {
         crate::fetch::http(url, method)
     }
 
+    fn probe(&mut self, links: &[String]) -> Vec<Option<Reach>> {
+        probe_all(links, &self.limits)
+    }
+
     fn background(&mut self, job: u64, req: NetRequest) -> bool {
         let (inbox, limits) = (self.libraries.clone(), self.limits);
         let (failed, failure) = (inbox.clone(), req.failure());
         let spawned = std::thread::Builder::new().name("server-request".into()).spawn(move || {
             let reply = match req {
+                NetRequest::Probe { links } => NetReply::Probe(probe_all(&links, &limits)),
                 NetRequest::Plugins { server, req } => NetReply::Plugins(plugins(&server, req, &limits)),
                 NetRequest::Library { link, req } => NetReply::Library(manage::library(&link, req, &limits, CONNECT)),
                 NetRequest::Upload(o) => NetReply::Upload(upload(o, &limits)),
@@ -417,5 +493,122 @@ impl Drop for NetLink {
         for id in self.sessions.ids() {
             self.leave(id);
         }
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    use super::*;
+
+    /// An address that answers every connection with `answer`, and the request it got.
+    fn answering(answer: &'static str) -> (std::net::SocketAddr, std::thread::JoinHandle<String>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let t = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut buf = [0u8; 512];
+            let n = s.read(&mut buf).unwrap();
+            s.write_all(answer.as_bytes()).unwrap();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        (addr, t)
+    }
+
+    fn link(addr: std::net::SocketAddr) -> String {
+        format!("figcraft://join?host={addr}&file=f&token=secret0123456789ab")
+    }
+
+    #[test]
+    fn a_server_that_answers_is_online_and_never_gets_the_token() {
+        let (addr, t) = answering("HTTP/1.1 200 OK\r\n\r\nok");
+        assert_eq!(probe(&link(addr), &NetLimits::default()), Reach::Online);
+        let asked = t.join().unwrap();
+        assert!(asked.starts_with("GET /healthz HTTP/1.1"), "{asked}");
+        assert!(!asked.contains("secret"), "{asked}");
+    }
+
+    #[test]
+    fn an_answer_split_by_the_network_is_read_whole() {
+        struct Pieces(Vec<&'static [u8]>);
+        impl Read for Pieces {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let Some(piece) = self.0.pop() else { return Ok(0) };
+                let n = piece.len().min(buf.len());
+                buf[..n].copy_from_slice(&piece[..n]);
+                Ok(n)
+            }
+        }
+        let mut head = [0u8; 16];
+        let n = read_status(&mut Pieces(vec![b"1 200 OK\r\n", b"TP/1.", b"HT"]), &mut head).unwrap();
+        assert_eq!(&head[..n], b"HTTP/1.1 200 OK\r");
+        let n = read_status(&mut Pieces(vec![b"HT"]), &mut head).unwrap();
+        assert_eq!(n, 2, "the other end closed");
+    }
+
+    #[test]
+    fn a_proxy_saying_its_server_is_down_counts_as_down() {
+        for answer in ["HTTP/1.1 502 Bad Gateway\r\n\r\n", "HTTP/1.1 503 Unavailable\r\n\r\n", "HTTP/1.1 404 Not Found\r\n\r\n"] {
+            let (addr, t) = answering(answer);
+            assert_eq!(probe(&link(addr), &NetLimits::default()), Reach::ServerDown, "{answer}");
+            t.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_network_of_either_family_makes_a_silent_server_down_not_offline() {
+        let v6: IpAddr = "2001:db8::5".parse().unwrap();
+        assert_eq!(unanswered(&[None, Some(v6)], false), Reach::ServerDown, "IPv6 only");
+        assert_eq!(unanswered(&[Some(Ipv4Addr::new(192, 168, 1, 5).into()), None], false), Reach::ServerDown);
+        assert_eq!(unanswered(&[None, None], false), Reach::NoNetwork);
+        assert_eq!(unanswered(&[None, None], true), Reach::ServerDown, "on this computer");
+    }
+
+    /// An agent's `collab.joinedFiles {refresh}` runs without the UI's background thread: it still
+    /// asks the server.
+    #[test]
+    fn a_refresh_outside_the_ui_asks_the_server_too() {
+        let (addr, t) = answering("HTTP/1.1 200 OK\r\n\r\nok");
+        let mut s = figcraft_engine::Session::new();
+        s.live.install(Box::new(NetLink::new(std::sync::Arc::new(|| {}))));
+        s.prefs.joined_files =
+            vec![figcraft_engine::joined::JoinedFile { address: addr.to_string(), file: "f".into(), link: link(addr), ..Default::default() }];
+        let listed = s.execute("collab.joinedFiles", &serde_json::json!({"refresh": true})).unwrap();
+        assert_eq!(listed["files"][0]["reach"], "online", "{listed}");
+        t.join().unwrap();
+    }
+
+    /// A refresh doesn't wait for one server before asking the next: these answer only once all
+    /// of them have been asked, so checked in turn the first would time out.
+    #[test]
+    fn servers_are_checked_at_once() {
+        let all_asked = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let links: Vec<String> = (0..3)
+            .map(|_| {
+                let l = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = l.local_addr().unwrap();
+                let all_asked = all_asked.clone();
+                std::thread::spawn(move || {
+                    let (mut s, _) = l.accept().unwrap();
+                    let _ = s.read(&mut [0u8; 512]);
+                    all_asked.wait();
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK
+
+ok",
+                    );
+                });
+                link(addr)
+            })
+            .collect();
+        assert_eq!(probe_all(&links, &NetLimits::default()), vec![Some(Reach::Online); 3]);
+    }
+
+    #[test]
+    fn nothing_listening_on_this_machine_is_a_server_down_with_or_without_a_network() {
+        let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        assert_eq!(probe(&link(addr), &NetLimits::default()), Reach::ServerDown);
     }
 }
