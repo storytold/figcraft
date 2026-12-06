@@ -317,6 +317,9 @@ pub struct HandleLine {
 pub struct EditOverlay {
     /// Cubic control points per segment.
     pub segments: Vec<[[f64; 2]; 4]>,
+    /// The straight edge across each open fill loop's gap, from its end to its start: the fill
+    /// closes the loop there (a cut leaves its pieces filled), so the outline is drawn closed (#3104).
+    pub fill_edges: Vec<[[f64; 2]; 2]>,
     pub vertices: Vec<[f64; 2]>,
     pub handles: Vec<HandleLine>,
     pub selected_vertices: Vec<usize>,
@@ -493,6 +496,19 @@ pub fn overlay(doc: &Document, ve: &VectorEdit) -> Option<EditOverlay> {
         [q.x, q.y]
     };
     let segments = (0..net.segments.len()).filter_map(|i| net.cubic(i)).map(|c| [p(c.p0), p(c.p1), p(c.p2), p(c.p3)]).collect();
+    let fill_edges = net
+        .regions
+        .iter()
+        .flat_map(|r| &r.loops)
+        .filter_map(|lp| {
+            let walk = net.loop_walk(lp);
+            let (&(first, first_back), &(last, last_back)) = (walk.first()?, walk.last()?);
+            let start = net.segments.get(first).map(|s| if first_back { s.b } else { s.a })?;
+            let end = net.segments.get(last).map(|s| if last_back { s.a } else { s.b })?;
+            let (a, b) = (net.vertices.get(end)?.point(), net.vertices.get(start)?.point());
+            (a != b).then(|| [p(a), p(b)])
+        })
+        .collect();
     let vertices = net.vertices.iter().map(|v| p(v.point())).collect();
     let handles = visible_handles(net, ve)
         .into_iter()
@@ -505,6 +521,7 @@ pub fn overlay(doc: &Document, ve: &VectorEdit) -> Option<EditOverlay> {
         .collect();
     Some(EditOverlay {
         segments,
+        fill_edges,
         vertices,
         handles,
         selected_vertices: ve.shown_vertices(),

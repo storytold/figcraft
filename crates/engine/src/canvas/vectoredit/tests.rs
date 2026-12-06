@@ -400,6 +400,24 @@ fn cut_tool_and_keys() {
     assert!(!key(&mut s, "V", false, false, false).unwrap(), "keys pass through outside edit mode");
 }
 
+/// A rectangle cut in half: each half keeps its fill, closed across the cut, and the edit overlay
+/// draws that edge so the half's outline is closed (#3104). A closed shape has no such edge.
+#[test]
+fn cut_pieces_show_the_edge_their_fill_closes_along() {
+    let mut s = Session::new();
+    rect(&mut s);
+    assert!(overlay(s.doc().unwrap(), &ve(&s)).unwrap().fill_edges.is_empty(), "a closed rectangle");
+    let layers = cut_across(&mut s, Point::new(-10.0, 50.0), Point::new(110.0, 50.0)).unwrap();
+    assert_eq!(layers.len(), 2, "the halves come apart");
+    for layer in layers {
+        ex(&mut s, "vector.edit.begin", json!({"id": layer}));
+        let edges = overlay(s.doc().unwrap(), &ve(&s)).unwrap().fill_edges;
+        let [[[x0, y0], [x1, y1]]] = edges.as_slice() else { panic!("one edge across the cut: {edges:?}") };
+        assert!((y0 - 50.0).abs() < 1e-6 && (y1 - 50.0).abs() < 1e-6, "along the cut: {edges:?}");
+        assert!((x0 - x1).abs() > 99.0, "the whole width: {edges:?}");
+    }
+}
+
 #[test]
 fn delete_vs_delete_and_heal() {
     let mut s = Session::new();
