@@ -5,8 +5,10 @@ use std::process::{Command, Stdio};
 
 fn bin() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_figcraft-cli"));
-    // The ArtCraft Launcher's agents switch on this machine must not change what `mcp` does here.
+    // The ArtCraft Launcher's agents switch on this machine must not change what `mcp` does here,
+    // nor agents allowed in this machine's FigCraft settings (set but empty: no settings folder).
     command.env("CRAFT_FLAGS", "-AI-MCP");
+    command.env("FIGCRAFT_CONFIG_DIR", "");
     command
 }
 
@@ -303,6 +305,41 @@ fn mcp_over_stdio() {
     assert_eq!(lines[0]["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(lines[1]["error"]["code"], -32700);
     assert_eq!(lines[2]["result"]["isError"], false);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+// Without the suite's AI-MCP flag, agents turned on in FigCraft's Preferences › AI agents let
+// plain `mcp` (no roots, no --headless) serve the open window's route, which finds the window
+// through its connection file, instead of refusing as a headless session without roots.
+#[test]
+fn plain_mcp_takes_the_window_route_once_agents_are_allowed_in_the_app() {
+    let d = tmp("mcp-window-route");
+    let _ = std::fs::remove_file(d.join("state.json"));
+    let plain = |d: &std::path::Path| {
+        let mut child = bin()
+            .env("FIGCRAFT_CONFIG_DIR", d)
+            .args(["mcp", "--when-closed", "error"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.as_mut().unwrap(), r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-06-18"}}}}"#)
+            .unwrap();
+        drop(child.stdin.take());
+        child.wait_with_output().unwrap()
+    };
+    let refused = plain(&d);
+    assert_eq!(refused.status.code(), Some(2), "nothing allowed: a headless session, which needs both roots");
+
+    std::fs::write(d.join("state.json"), r#"{"prefs":{"connectAgents":true}}"#).unwrap();
+    let out = plain(&d);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("open FigCraft window"), "the window's route: {stderr}");
+
+    std::fs::write(d.join("state.json"), r#"{"prefs":{"connectAgents":false,"agents":{"controlPort":7979}}}"#).unwrap();
+    assert_eq!(plain(&d).status.code(), Some(2), "turned off again: headless, whatever the port");
     let _ = std::fs::remove_dir_all(d);
 }
 

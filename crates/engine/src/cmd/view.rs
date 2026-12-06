@@ -244,11 +244,12 @@ fn server_address(url: &str) -> bool {
 const MAX_AGENT_SERVERS: usize = 32;
 
 /// `pref.agents`: the agent settings, changed by the keys given. A request confined to automation
-/// roots (every agent's request in the open window is) may read them but not change them: widening
-/// its own folders or servers is the person's choice.
+/// roots (every agent's request in the open window is), or arriving over the control channel at
+/// all ([`crate::file_access::automated`]), may read them but not change them: letting agents in
+/// and widening their folders or servers is the person's choice.
 fn pref_agents(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "pref.agents";
-    const KEYS: [&str; 5] = ["controlPort", "readRoot", "writeRoot", "whenAppClosed", "allowedServers"];
+    const KEYS: [&str; 7] = ["connectAgents", "allowAgentControl", "controlPort", "readRoot", "writeRoot", "whenAppClosed", "allowedServers"];
     let given = match p {
         Value::Null => serde_json::Map::new(),
         Value::Object(o) => o.clone(),
@@ -258,6 +259,13 @@ fn pref_agents(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CMD, format!("unknown agent setting `{unknown}` ({})", KEYS.join(", "))));
     }
     let mut next = s.prefs.agents.clone();
+    let mut connect = s.prefs.connect_agents;
+    if let Some(v) = given.get("connectAgents") {
+        connect = Some(v.as_bool().ok_or_else(|| bad(CMD, "connectAgents is true or false"))?);
+    }
+    if let Some(v) = given.get("allowAgentControl") {
+        next.allow_agent_control = v.as_bool().ok_or_else(|| bad(CMD, "allowAgentControl is true or false"))?;
+    }
     if let Some(port) = given.get("controlPort") {
         next.control_port = port
             .as_u64()
@@ -299,17 +307,21 @@ fn pref_agents(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    if next != s.prefs.agents || servers != s.prefs.agent_servers {
-        if crate::file_access::current().is_some() {
+    if next != s.prefs.agents || servers != s.prefs.agent_servers || connect != s.prefs.connect_agents {
+        // Covers the agent link, `--control`/`--attach` and the in-app agent, roots or none: an
+        // agent never grants or keeps its own permission (`connectAgents`, the port, the folders).
+        if crate::file_access::automated() {
             return Err(bad(CMD, "agents can't change the agent settings: the person sets them in Preferences"));
         }
         s.prefs.agents = next;
         s.prefs.agent_servers = servers;
+        s.prefs.connect_agents = connect;
         // Kept at once: `figcraft-cli mcp` reads them from the saved preferences.
         s.prefs_unsaved = true;
     }
     let mut answer = serde_json::to_value(&s.prefs.agents).map_err(|e| bad(CMD, e.to_string()))?;
     answer["allowedServers"] = json!(s.prefs.agent_servers);
+    answer["connectAgents"] = json!(crate::agents_consent(s.prefs.connect_agents, &s.prefs.agents));
     Ok(answer)
 }
 
@@ -638,7 +650,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "pref.agents",
             "Agent settings",
-            "{controlPort?: 0-65535 (0: any free port), readRoot?: folder agents open files from (empty: the agent folder), writeRoot?: folder agents save to (empty: the agent folder), whenAppClosed?: launch|headless|error, allowedServers?: [ws://host:port/ or wss://host/path/ (no query or key; empty: agents reach no server)]} → the agent settings: what agents the ArtCraft Launcher's switch lets into the open window may do; only the person changes them, never a request confined to automation roots (an agent's)",
+            "{connectAgents?: bool (without the AI-MCP flag: let agents into the open window; off by default), allowAgentControl?: bool (off refuses agents), controlPort?: 0-65535 (0: any free port), readRoot?: folder agents open files from (empty: the agent folder), writeRoot?: folder agents save to (empty: the agent folder), whenAppClosed?: launch|headless|error, allowedServers?: [ws://host:port/ or wss://host/path/ (no query or key; empty: agents reach no server)]} → the agent settings: what agents in the open window may do; only the person changes them, never a request confined to automation roots (an agent's)",
             false,
             pref_agents
         ),
@@ -842,8 +854,39 @@ mod pref_agents_tests {
         assert_eq!(s.prefs.agents.when_app_closed, crate::WhenAppClosed::Error);
         assert!(s.execute("pref.agents", &json!({"whenAppClosed": "sometimes"})).is_err());
         assert!(s.execute("pref.agents", &json!({"controlPort": 70000})).is_err());
-        assert!(s.execute("pref.agents", &json!({"allowAgentControl": false})).is_err(), "not one of the settings it takes");
+        assert!(s.execute("pref.agents", &json!({"allowAgentControl": "no"})).is_err(), "Allow Agent Control is true or false");
+        assert!(s.execute("pref.agents", &json!({"connectAgents": "yes"})).is_err(), "connectAgents is true or false");
+        assert!(s.execute("pref.agents", &json!({"connect": true})).is_err(), "not one of the settings it takes");
         assert_eq!(s.prefs.agents.write_root, "/work", "a refused change leaves the settings as they were");
+    }
+
+    // Without the AI-MCP flag the person lets agents into the open window (`connectAgents`), off by
+    // default; a usable Control Port saved without the choice reads as on (PhotoCraft's
+    // migration), and a saved choice wins. Only the person changes it, never an agent.
+    #[test]
+    fn the_persons_consent_reads_as_photocraft_reads_it() {
+        let consent = |text: &str| {
+            let p: crate::Prefs = serde_json::from_str(text).unwrap();
+            crate::agents_consent(p.connect_agents, &p.agents)
+        };
+        assert!(!consent("{}"), "off by default");
+        assert!(!consent(r#"{"agents":{"controlPort":0}}"#), "any free port is no consent");
+        assert!(consent(r#"{"agents":{"controlPort":7878}}"#), "a saved port from before the choice");
+        assert!(!consent(r#"{"agents":{"controlPort":7878},"connectAgents":false}"#), "a saved choice wins");
+        assert!(consent(r#"{"connectAgents":true}"#));
+        assert!(!consent(r#"{"connectAgents":"yes"}"#), "not a choice");
+
+        let mut s = Session::new();
+        let agent = Arc::new(Roots::none());
+        assert!(confined(Some(&agent), || s.execute("pref.agents", &json!({"connectAgents": true}))).is_err(), "an agent can't let itself in");
+        let control = crate::file_access::from_automation(|| s.execute("pref.agents", &json!({"connectAgents": true, "controlPort": 7979})));
+        assert!(control.is_err(), "nor a control-channel request without roots");
+        assert_eq!(s.prefs.agents.control_port, 0);
+        assert_eq!(s.prefs.connect_agents, None);
+        let set = s.execute("pref.agents", &json!({"connectAgents": true})).unwrap();
+        assert_eq!(set["connectAgents"], true);
+        let saved = serde_json::to_value(&s.prefs).unwrap();
+        assert_eq!(saved["connectAgents"], true, "saved under PhotoCraft's key");
     }
 
     // The servers agents may reach are the person's too, and never carry a key.

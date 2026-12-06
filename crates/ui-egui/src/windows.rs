@@ -145,7 +145,15 @@ pub fn guard(app: &mut FigApp, ctx: &Context, f: impl FnOnce(&mut FigApp)) {
     // Started with automation roots, everything the window and the control channel do is confined;
     // a frame applying an agent's queued input is confined to that agent's roots.
     let roots = app.automation_roots.clone().or_else(|| app.applied_frame.and(app.applied_roots.clone()));
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| figcraft_engine::file_access::confined(roots.as_ref(), || f(&mut *app))));
+    // A frame applying control-channel input (`ui.input`) is automation too, roots or none, and so
+    // are the frames that may still finish its click: a synthetic click on Preferences can't grant
+    // agents anything only the person may.
+    let synthetic = app.applied_frame.is_some() || app.synthetic_tail > 0;
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        figcraft_engine::file_access::confined(roots.as_ref(), || {
+            if synthetic { figcraft_engine::file_access::from_automation(|| f(&mut *app)) } else { f(&mut *app) }
+        })
+    }));
     if let Err(e) = res {
         let msg = e.downcast_ref::<&str>().map(ToString::to_string).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_else(|| "panic".into());
         log::error!("UI panic: {msg}");

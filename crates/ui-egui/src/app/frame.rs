@@ -142,7 +142,13 @@ impl FigApp {
     /// and stop fencing the system clipboard. Only the viewport whose batch this frame took acts.
     pub(crate) fn end_input_frame(&mut self, ctx: &egui::Context) {
         if self.applied_frame != Some(ctx.viewport_id()) {
+            if self.applied_frame.is_none() && !ctx.will_discard() {
+                self.synthetic_tail = self.synthetic_tail.saturating_sub(1);
+            }
             return;
+        }
+        if self.applied_input.as_ref().is_some_and(|events| events.iter().any(|e| matches!(e, egui::Event::PointerButton { .. }))) {
+            self.synthetic_tail = 2;
         }
         self.applied_input = None;
         if ctx.will_discard() {

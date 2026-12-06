@@ -243,3 +243,98 @@ fn a_windows_queued_input_keeps_its_own_roots() {
     assert!(app.applied_roots.is_some(), "the other window's agent batch keeps its roots");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// An agent never grants or keeps its own permission: a request over the agent link (with the agent
+// folders) or the `--control`/`--attach` channel (no roots) that tries to let agents in or move the
+// port is refused, and the person's settings stay as they were.
+#[test]
+fn no_control_request_can_let_agents_in() {
+    let agent = Arc::new(Roots::none());
+    let ctx = crate::framework::headless_context();
+    let mut app = FigApp::new(Session::new(), Box::new(NoServices));
+    let before = (app.session.prefs.connect_agents, app.session.prefs.agents.clone());
+    let grant = json!({"command": "pref.agents", "params": {"connectAgents": true, "controlPort": 7979}});
+    for roots in [Some(agent), None] {
+        let (reply, rx) = channel();
+        app.control_queue.push(ControlRequest {
+            roots: roots.clone(),
+            id: json!(1),
+            method: "engine.execute".into(),
+            params: grant.clone(),
+            reply,
+            state: Default::default(),
+        });
+        let refused = answer(&ctx, &mut app, &rx).unwrap_err();
+        assert!(refused.contains("the person sets them"), "{refused}");
+        assert_eq!((app.session.prefs.connect_agents, app.session.prefs.agents.clone()), before, "unchanged (roots: {})", roots.is_some());
+    }
+    // The person's own change, outside any request, is kept.
+    assert!(app.session.execute("pref.agents", &json!({"connectAgents": true})).is_ok());
+    assert_eq!(app.session.prefs.connect_agents, Some(true));
+}
+
+// Simulated input is no way in either: a click sent with `ui.input` over the agent link (with the
+// agent folders) or `--control`/`--attach` (no roots) on *Let AI agents use this window* leaves it
+// unticked. The same click from the person's own pointer ticks it.
+#[test]
+fn a_simulated_click_cannot_tick_the_consent() {
+    use egui::accesskit::Role;
+    let ctx = crate::framework::headless_context();
+    let mut app = FigApp::new(Session::new(), Box::new(NoServices));
+    let switch = craft_automation::agents::AgentSwitch::fixed(false, false);
+    app.agents = Some(crate::agents::Agents::new(None, "FigCraft test".into(), switch, Box::new(|_, _| None)));
+    app.ui.preferences = true;
+    app.ui.agent_settings = true;
+    ctx.enable_accesskit();
+    let mut time = 0.0;
+    let mut frame = |app: &mut FigApp, events: Vec<egui::Event>| {
+        time += 1.0 / 60.0;
+        app.clock.set_test_now(Some(time));
+        let input = RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        app.before_input(&ctx);
+        let mut out = ctx.run_ui(input, |ui| crate::windows::guard(app, &ui.ctx().clone(), |app| app.ui(ui)));
+        out.textures_delta.clear();
+        out
+    };
+    for _ in 0..3 {
+        frame(&mut app, vec![]);
+    }
+    let nodes = frame(&mut app, vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let b = nodes
+        .iter()
+        .find(|(_, n)| n.role() == Role::CheckBox && n.label().is_some_and(|l| l.starts_with("Let AI agents use this window")))
+        .and_then(|(_, n)| n.bounds())
+        .expect("the consent checkbox");
+    let (x, y) = ((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0);
+    let agent = Arc::new(Roots::none());
+    for roots in [Some(agent), None] {
+        let (reply, _rx) = channel();
+        let events = json!({"events": [{"down": [x, y]}, {"up": [x, y]}]});
+        app.control_queue.push(ControlRequest {
+            roots: roots.clone(),
+            id: json!(1),
+            method: "ui.input".into(),
+            params: events,
+            reply,
+            state: Default::default(),
+        });
+        frame(&mut app, vec![]);
+        let events = crate::windows::take_input(&mut app, ViewportId::ROOT);
+        assert!(!events.is_empty(), "the simulated click");
+        frame(&mut app, events);
+        for _ in 0..3 {
+            frame(&mut app, vec![]);
+        }
+        assert_eq!(app.session.prefs.connect_agents, None, "a simulated click lets no agent in (roots: {})", roots.is_some());
+    }
+    let p = egui::pos2(x as f32, y as f32);
+    let button = |pressed| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    frame(&mut app, vec![egui::Event::PointerMoved(p), button(true), button(false)]);
+    frame(&mut app, vec![]);
+    assert_eq!(app.session.prefs.connect_agents, Some(true), "the person's own click ticks it");
+}

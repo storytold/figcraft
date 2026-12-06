@@ -25,9 +25,24 @@ before anything is queued; so does a connection that sends nothing for 5 s. The 
 the file is written, so a second launch on a taken port leaves the running app's token alone, and an
 app that can't write the file doesn't listen.
 
-**The agents channel.** The window may also serve these methods on the suite's agents channel
-(craft-libs `craft_automation::agents::AgentLink`). It is not a way to set up an agent: use the MCP
-server (`docs/mcp.md`).
+**The agents channel.** While the person lets agents use FigCraft, the window also serves the same
+methods on a loopback port of the suite's agents channel (craft-libs
+`craft_automation::agents::AgentLink`, the same in every Craft app). The consent is the person's
+own: Preferences › AI agents… › Let AI agents use this window (`connectAgents` in the preferences,
+off by default, as PhotoCraft saves it; a usable Control Port saved before the choice existed reads
+as on). Allow Agent Control off refuses agents either way. With the Craft suite's `AI-MCP` flag, the
+ArtCraft Launcher's agents switch decides instead. Only the person changes these: `pref.agents`
+refuses a change from any control-channel request (the agents channel, `--control`, the in-app
+agent) and from a frame applying `ui.input`, so an agent can't let itself in. The port is
+any free one unless Control Port names one. The port and the token file (`<settings
+folder>/agent-control.token`, kept across launches) are named in `<settings
+folder>/agent-connection.json`. A connection there signs in first, within 10 s: with the challenge
+handshake (`auth.challenge {clientNonce}` answered with `{serverNonce, serverProof}`, then `auth
+{proof}`; the token never crosses the wire, and the client checks the window's proof before it sends
+its own), or with `auth {token}`. Requests are the lines above without `"token"`, at most 1 MiB;
+replies at most 8 MiB. Each request runs confined to the agent folders (see *Confining file access*);
+`agent.folders {}` answers which. A window started with `--control` has no agents channel. Plain
+`figcraft-cli mcp` is its client (`docs/mcp.md`).
 
 Requests are queued and run on the UI thread at the start of the next frame, so replies reflect the
 real UI state. A request that the UI doesn't answer within 60 s gets a timeout error that says what
@@ -538,8 +553,9 @@ echo '{"id":2,"method":"ui.screenshot","params":{"path":"/tmp/figcraft.png"}}' >
 read -r reply <&3; echo "$reply"
 ```
 
-For agents, prefer the MCP server (`figcraft-cli mcp --headless --automation-read-root DIR
---automation-write-root DIR`, see `docs/mcp.md`): it wraps these methods in documented tools and returns images inline.
+For agents, prefer the MCP server (plain `figcraft-cli mcp` with agents turned on in FigCraft for
+the open window, or `figcraft-cli mcp --headless --automation-read-root DIR --automation-write-root
+DIR` without one, see `docs/mcp.md`): it wraps these methods in documented tools and returns images inline.
 
 ## In the browser: `window.figcraft`
 

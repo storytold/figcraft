@@ -1,4 +1,6 @@
-//! `figcraft-cli mcp` with the ArtCraft Launcher's agents switch on (#2740, #2963): each tool call
+//! `figcraft-cli mcp` while the person lets agents use FigCraft (#2740, #2963): without the suite's
+//! `AI-MCP` flag their own choice in FigCraft's Preferences › AI agents (*Let AI agents use this
+//! window*), with it the ArtCraft Launcher's agents switch ([`allowed`]). Each tool call
 //! goes to the open FigCraft window, found through the connection file it publishes and signed in
 //! with the challenge handshake, and otherwise follows *When FigCraft is closed* (start it, a
 //! session without a window, or an error; [`craft_control::agents::Live`] decides, before every
@@ -75,10 +77,22 @@ pub fn agent_settings(dir: &Path) -> AgentSettings {
         .unwrap_or_default()
 }
 
-/// Whether the launcher's switch lets agents use FigCraft now. FigCraft has no consent of its own
-/// from before the switch.
-pub fn launcher_allows() -> bool {
-    agents::agents_allowed(agents::mcp_flag(), agents::launcher_allows(LAUNCHER_APP_ID), false)
+/// The person's own consent saved in `dir` (the app's `prefs.connectAgents`, read with
+/// [`figcraft_engine::agents_consent`]: a usable saved Control Port stands in when it was never
+/// set); off when nothing is saved or the file can't be read.
+pub fn consent(dir: &Path) -> bool {
+    let connect = std::fs::read_to_string(dir.join(STATE_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|state| state.get("prefs")?.get("connectAgents")?.as_bool());
+    figcraft_engine::agents_consent(connect, &agent_settings(dir))
+}
+
+/// Whether agents may use FigCraft now, given its settings folder `dir`: with the suite's `AI-MCP`
+/// flag the launcher's switch, without it the person's own consent in the app ([`consent`]), the
+/// same rule the window follows.
+pub fn allowed(dir: &Path) -> bool {
+    agents::agents_allowed(agents::mcp_flag(), agents::launcher_allows(LAUNCHER_APP_ID), consent(dir))
 }
 
 type WindowRoute = Arc<Mutex<Attached>>;
@@ -122,8 +136,8 @@ pub struct Options {
     /// `--when-closed`: what a call does while agents may use FigCraft but it is closed; `None`:
     /// the app's *When FigCraft is closed* setting.
     pub when_closed: Option<WhenAppClosed>,
-    /// What the person allows, read before every call.
-    pub consent: Box<dyn Fn() -> bool + Send + Sync>,
+    /// What the person allows, given the app's settings folder, read before every call.
+    pub consent: Box<dyn Fn(&Path) -> bool + Send + Sync>,
 }
 
 /// The MCP backend that routes each call ([`Options`]).
@@ -140,7 +154,7 @@ impl LiveBackend {
         let mut cfg = LiveConfig::new(
             APP_NAME,
             config_dir,
-            move |dir: &Path| Consent::new(consent(), agent_settings(dir)),
+            move |dir: &Path| Consent::new(consent(dir), agent_settings(dir)),
             move |w: &Window| {
                 let a =
                     Attached::signed_in(&w.addr(), w.token.clone()).map_err(|e| format!("can't reach the FigCraft window at {}: {e}", w.addr()))?;
@@ -184,7 +198,7 @@ impl Backend for LiveBackend {
     }
 
     fn describe(&self) -> String {
-        "the open FigCraft window while the ArtCraft Launcher lets agents use it, otherwise headless".into()
+        "the open FigCraft window while agents may use it, otherwise headless".into()
     }
 
     fn render_png(&mut self, ids: &[u64], scale: f64) -> Result<Vec<u8>, String> {

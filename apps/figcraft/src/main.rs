@@ -644,9 +644,10 @@ fn main() -> eframe::Result {
                 graphics.opened(&state.adapter.get_info())?;
             }
             with_app(|fig| fig.services.set_egui_context(&cc.egui_ctx));
-            // Agents in the open window, through the ArtCraft Launcher's switch: not in a Nightly,
-            // which never opens the control channel; a window started with `--control` keeps that
-            // channel for the whole run and takes no agents through the switch.
+            // Agents in the open window, through the person's consent in Preferences or, with the
+            // suite's AI-MCP flag, the ArtCraft Launcher's switch: not in a Nightly, which never
+            // opens the control channel; a window started with `--control` keeps that channel for
+            // the whole run and takes no agents through the link.
             if !nightly {
                 let ctx = cc.egui_ctx.clone();
                 let switch = agents::switch(move || ctx.request_repaint());

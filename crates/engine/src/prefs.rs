@@ -171,10 +171,10 @@ pub struct Prefs {
     /// in force.
     #[serde(skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "crate::keymap::read_custom")]
     pub shortcuts: BTreeMap<String, Vec<String>>,
-    /// What agents the ArtCraft Launcher's switch lets into the open window may do (`pref.agents`,
-    /// the Agents page of Preferences): the port they connect on, the folders they open from and
-    /// save to, and what `figcraft-cli mcp` does while FigCraft is closed. `figcraft-cli` reads the
-    /// same key from the saved preferences.
+    /// What agents in the open window may do (`pref.agents`, the Agents page of Preferences): Allow
+    /// Agent Control, the port they connect on, the folders they open from and save to, and what
+    /// `figcraft-cli mcp` does while FigCraft is closed. `figcraft-cli` reads the same key from the
+    /// saved preferences.
     #[serde(skip_serializing_if = "is_default_agents", deserialize_with = "read_agents")]
     pub agents: AgentSettings,
     /// The collaboration servers agents in the open window may reach (`pref.agents`
@@ -183,11 +183,31 @@ pub struct Prefs {
     /// reach no server.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub agent_servers: Vec<String>,
+    /// Without the suite's `AI-MCP` flag, the person lets agents into the open window (`pref.agents`
+    /// `connectAgents`, the Agents page of Preferences; saved as `connectAgents`, the key PhotoCraft
+    /// saves it under). `None` when never set: [`agents_consent`] then reads a usable Control Port
+    /// as on, PhotoCraft's migration. With the flag the ArtCraft Launcher's switch decides instead.
+    #[serde(rename = "connectAgents", skip_serializing_if = "Option::is_none", deserialize_with = "read_connect_agents")]
+    pub connect_agents: Option<bool>,
 }
 
-/// The agent settings every Craft app saves (camelCase: `controlPort`, `readRoot`, `writeRoot`,
-/// `whenAppClosed`).
+/// Reads `connectAgents`; anything but true or false reads as never set.
+fn read_connect_agents<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<bool>, D::Error> {
+    Ok(Value::deserialize(d)?.as_bool())
+}
+
+/// The agent settings every Craft app saves (camelCase: `allowAgentControl`, `controlPort`,
+/// `readRoot`, `writeRoot`, `whenAppClosed`).
 pub use craft_control::agents::{AgentSettings, WhenAppClosed};
+
+/// The person's own consent to agents in the open window, which counts only without the suite's
+/// `AI-MCP` flag (`craft_control::agents::agents_allowed`'s `legacy`), as PhotoCraft reads its
+/// `connectAgents`: the saved choice when there is one (`connect`), else on only for a usable saved
+/// Control Port (1-65535; the migration of a port saved before the choice existed). Off by default.
+/// Allow Agent Control off still refuses agents, in the shared link.
+pub fn agents_consent(connect: Option<bool>, a: &AgentSettings) -> bool {
+    connect.unwrap_or_else(|| (1..=u32::from(u16::MAX)).contains(&a.control_port))
+}
 
 fn is_default_agents(a: &AgentSettings) -> bool {
     *a == AgentSettings::default()
@@ -254,6 +274,7 @@ impl Default for Prefs {
             shortcuts: BTreeMap::new(),
             agents: AgentSettings::default(),
             agent_servers: Vec::new(),
+            connect_agents: None,
         }
     }
 }

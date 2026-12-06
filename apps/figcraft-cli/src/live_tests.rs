@@ -75,7 +75,7 @@ fn options(dir: &Path, allowed: bool) -> Options {
         timeout: None,
         launch: None,
         when_closed: None,
-        consent: Box::new(move || allowed),
+        consent: Box::new(move |_| allowed),
     }
 }
 

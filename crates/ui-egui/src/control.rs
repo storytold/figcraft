@@ -603,7 +603,9 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
             let before = app.control_synthetic;
             app.control_synthetic = true;
             crate::windows::guard(app, ctx, |app| {
-                res = figcraft_engine::file_access::confined(r.roots.as_ref(), || handle(app, ctx, &r.method, &r.params));
+                res = figcraft_engine::file_access::from_automation(|| {
+                    figcraft_engine::file_access::confined(r.roots.as_ref(), || handle(app, ctx, &r.method, &r.params))
+                });
             });
             app.control_synthetic = before;
             res
@@ -844,7 +846,9 @@ fn route_queued(app: &mut FigApp, ctx: &Context, viewport: egui::ViewportId, now
     // restored so a batch already in a frame's raw input keeps its own provenance).
     let before = app.control_synthetic;
     app.control_synthetic = true;
-    let res = figcraft_engine::file_access::confined(r.roots.as_ref(), || handle(app, ctx, &r.method, &r.params));
+    let res = figcraft_engine::file_access::from_automation(|| {
+        figcraft_engine::file_access::confined(r.roots.as_ref(), || handle(app, ctx, &r.method, &r.params))
+    });
     app.control_synthetic = before;
     if r.method == "ui.input" && std::mem::take(&mut app.control_input_queued) {
         // The frame that applies the batch runs confined to its roots: a queued shortcut (Save)

@@ -336,11 +336,16 @@ the flags leave the output identical when nothing strays outside the roots.
 Every command with its label, shortcut, undoable flag (`*`) and parameter docs; `--json` for
 machines.
 
-### `mcp [--headless | --attach PORT] [--automation-read-root DIR]… [--automation-write-root DIR]… [--automation-allow-server URL]…`
+### `mcp [--headless | --attach PORT | --when-closed launch|headless|error] [--automation-read-root DIR]… [--automation-write-root DIR]… [--automation-allow-server URL]…`
 
-Serve MCP on stdio. For an agent, run `figcraft-cli mcp --headless --automation-read-root DIR
---automation-write-root DIR`: a session without a window, confined to those folders. `--attach` drives a running app started
-with `figcraft --control PORT`, reading that port's token file. See [mcp.md](mcp.md). The automation roots (each repeatable; existing
+Serve MCP on stdio, in one of two setups ([mcp.md › Set up](mcp.md#set-up)). In the open window:
+turn on agents in FigCraft (Preferences › AI agents… › Let AI agents use this window)
+and register plain `figcraft-cli mcp`, which finds the window through the `agent-connection.json` it
+publishes in its settings folder; while FigCraft is closed it starts it (`--when-closed` chooses
+otherwise). Without a window: `figcraft-cli mcp --headless --automation-read-root DIR
+--automation-write-root DIR`, a session confined to those folders; plain `mcp` runs this way too
+while agents are off in FigCraft. `--attach` (deprecated, still works for now) drives a running app
+started with `figcraft --control PORT`, reading that port's token file. The automation roots (each repeatable; existing
 folders) confine the files the agent's calls read (inside a read or write root) and write (inside a
 write root); everything else is refused ([mcp.md › Confining file access](mcp.md#confining-file-access)).
 Headless MCP requires both

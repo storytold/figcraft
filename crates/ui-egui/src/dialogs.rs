@@ -372,9 +372,9 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                 let note = trf("{language}: draft translation, waiting for a native speaker's review.", &[("language", &lang.name)]);
                 crate::widgets::label(ui, &note, t.text_secondary);
             }
-            // What agents the ArtCraft Launcher's switch lets in may do, in a window of its own.
+            // Whether agents may use the open window and what they may do, in a window of its own.
             #[cfg(not(target_arch = "wasm32"))]
-            if app.agents.as_ref().is_some_and(crate::agents::Agents::mcp_flag) {
+            if app.agents.is_some() {
                 ui.add_space(8.0);
                 if crate::widgets::button(ui, tr("AI agents…"), false, true).clicked() {
                     app.ui.agent_settings = true;
@@ -444,16 +444,19 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     crate::import_report::show_retry(app, ctx);
 }
 
-/// Preferences › AI agents…: the shared Agents page over the saved agent settings, shown with the
-/// suite's `AI-MCP` flag (the ArtCraft Launcher's switch decides; the page has no switch of its
-/// own). A change runs `pref.agents`, which keeps it in the preferences, where `figcraft-cli mcp`
-/// reads it too.
+/// Preferences › AI agents…: the shared Agents page over the saved agent settings. Without the
+/// suite's `AI-MCP` flag the person's own consent comes first (*Let AI agents use this window*,
+/// `connectAgents`, off by default, as PhotoCraft saves it), then the page's Allow Agent Control and
+/// Control Port. With the flag the ArtCraft Launcher's switch decides (the page has no switch of
+/// its own) and the page adds the folders, When FigCraft is closed and
+/// the servers agents can reach. A change runs `pref.agents`, which keeps it in the preferences,
+/// where `figcraft-cli mcp` reads it too.
 #[cfg(not(target_arch = "wasm32"))]
 fn agent_settings(app: &mut FigApp, ctx: &Context) {
     use craft_automation::ui::agents::AgentsPage;
     use craft_ui::patterns::preferences::SettingsDraft;
     const PAGE: &str = "agents";
-    let Some(status) = app.agents.as_ref().filter(|a| a.mcp_flag()).map(|a| a.status().clone()) else {
+    let Some((status, mcp_flag)) = app.agents.as_ref().map(|a| (a.status().clone(), a.mcp_flag())) else {
         app.ui.agent_settings = false;
         return;
     };
@@ -461,6 +464,8 @@ fn agent_settings(app: &mut FigApp, ctx: &Context) {
         return;
     }
     let settings = app.session.prefs.agents.clone();
+    let consent = figcraft_engine::agents_consent(app.session.prefs.connect_agents, &settings);
+    let mut next_consent = None;
     // A list the command refused stays in the field to be corrected, rather than going back to the saved one.
     let refused = egui::Id::unique("agent_servers_refused");
     let servers = ctx.data(|d| d.get_temp::<String>(refused)).unwrap_or_else(|| app.session.prefs.agent_servers.join("\n"));
@@ -473,8 +478,14 @@ fn agent_settings(app: &mut FigApp, ctx: &Context) {
         if draft.replace(&json!({ PAGE: &settings })).is_err() {
             return;
         }
-        if AgentsPage::new(PAGE, &mut draft, &status).mcp_flag(true).show(ui).changed {
+        if !mcp_flag && crate::widgets::checkbox(ui, consent, tr("Let AI agents use this window")) {
+            next_consent = Some(!consent);
+        }
+        if AgentsPage::new(PAGE, &mut draft, &status).mcp_flag(mcp_flag).show(ui).changed {
             next = draft.get::<figcraft_engine::AgentSettings>(PAGE).filter(|next| *next != settings);
+        }
+        if !mcp_flag {
+            return;
         }
         // The collaboration servers agents may join and publish to, as `--automation-allow-server`
         // gives them to `figcraft-cli mcp`; none unless the person adds them.
@@ -500,10 +511,13 @@ fn agent_settings(app: &mut FigApp, ctx: &Context) {
             }
         });
     }
+    if let Some(connect) = next_consent {
+        app.run("pref.agents", json!({ "connectAgents": connect }));
+    }
     if let Some(next) = next {
         app.run(
             "pref.agents",
-            json!({"controlPort": next.control_port, "readRoot": next.read_root, "writeRoot": next.write_root, "whenAppClosed": next.when_app_closed}),
+            json!({"allowAgentControl": next.allow_agent_control, "controlPort": next.control_port, "readRoot": next.read_root, "writeRoot": next.write_root, "whenAppClosed": next.when_app_closed}),
         );
     }
     if !open {

@@ -82,7 +82,7 @@ fn dispatch(cli: Cli, io: &mut Io) -> CliResult<i32> {
     // roots, unless the ArtCraft Launcher's switch lets agents in, which gives them the agent
     // folders); checked before the fonts are scanned, so a usage error comes back at once.
     let mcp_plan = match &cli.command {
-        Command::Mcp(a) => Some(mcp_plan(a, &live::launcher_allows)?),
+        Command::Mcp(a) => Some(mcp_plan(a, &live::allowed)?),
         _ => None,
     };
     if !cli.no_system_fonts {
@@ -179,22 +179,23 @@ fn publish_plugin(folder: &str, server: &str, key: Option<&str>, io: &mut Io) ->
 enum McpPlan {
     /// `--attach ADDR`: the app started with `--control`, its token read from the file it wrote.
     Attach { addr: String, timeout: Option<std::time::Duration> },
-    /// No window: `--headless`, or the ArtCraft Launcher's switch doesn't let agents use FigCraft.
+    /// No window: `--headless`, or agents may not use FigCraft (`live::allowed`).
     Headless(figcraft_engine::file_access::Roots),
-    /// The open window while the launcher's switch lets agents in, otherwise headless (#2740).
+    /// The open window while agents may use FigCraft (`live::allowed`), otherwise headless (#2740).
     Live(live::Options),
 }
 
-/// What `a` asks for. `allowed` reads the launcher's switch; it is asked only when it decides
-/// (no `--attach`, no `--headless`).
-fn mcp_plan(a: &McpArgs, allowed: &dyn Fn() -> bool) -> CliResult<McpPlan> {
+/// What `a` asks for. `allowed` says whether agents may use the open window, given the app's
+/// settings folder (the launcher's switch with the suite's `AI-MCP` flag, the person's consent in
+/// the app without it); it is asked only when it decides (no `--attach`, no `--headless`).
+fn mcp_plan(a: &McpArgs, allowed: &dyn Fn(&std::path::Path) -> bool) -> CliResult<McpPlan> {
     let timeout = a.timeout.map(std::time::Duration::from_secs);
     if let Some(addr) = &a.attach {
         return Ok(McpPlan::Attach { addr: addr.clone(), timeout });
     }
     let config_dir = live::settings_dir();
     match config_dir {
-        Some(config_dir) if !a.headless && allowed() => {
+        Some(config_dir) if !a.headless && allowed(&config_dir) => {
             let servers = allowed_servers(&a.automation_allow_servers)?;
             let path = |d: &String| std::path::PathBuf::from(d);
             let launch = std::env::current_exe().ok().and_then(|cli| craft_control::agents::launcher(&cli, "figcraft"));
@@ -206,7 +207,7 @@ fn mcp_plan(a: &McpArgs, allowed: &dyn Fn() -> bool) -> CliResult<McpPlan> {
                 timeout,
                 launch,
                 when_closed: a.when_closed,
-                consent: Box::new(live::launcher_allows),
+                consent: Box::new(live::allowed),
             }))
         }
         _ => Ok(McpPlan::Headless(mcp_roots(&a.roots, &a.automation_allow_servers)?)),
@@ -388,13 +389,14 @@ mod mcp_roots_tests {
         }
     }
 
-    // #2740: plain `mcp` with the ArtCraft Launcher's switch on needs no roots (the agent folders
-    // stand in); with it off, or with --headless, both roots are still required (rule 18).
+    // #2740: plain `mcp` while agents may use FigCraft (the person's consent in the app, or with the
+    // AI-MCP flag the ArtCraft Launcher's switch) needs no roots (the agent folders stand in);
+    // otherwise, or with --headless, both roots are still required (rule 18).
     #[test]
     fn plain_mcp_without_roots_runs_only_while_the_launcher_lets_agents_in() {
-        let on = || true;
-        let off = || false;
-        let never = || -> bool { panic!("the switch decides nothing here") };
+        let on = |_: &std::path::Path| true;
+        let off = |_: &std::path::Path| false;
+        let never = |_: &std::path::Path| -> bool { panic!("the switch decides nothing here") };
         assert!(matches!(mcp_plan(&args(None, false, &[], &[]), &off), Err(CliError::Usage(_))));
         assert!(matches!(mcp_plan(&args(None, true, &[], &[]), &never), Err(CliError::Usage(_))), "--headless needs both roots");
         assert!(matches!(mcp_plan(&args(Some("127.0.0.1:7979"), false, &[], &[]), &never), Ok(McpPlan::Attach { .. })));
@@ -411,7 +413,9 @@ mod mcp_roots_tests {
     }
 
     // #2783: every client configuration docs/mcp.md shows starts without the launcher's switch;
-    // a placeholder folder that doesn't exist may fail, a missing flag may not.
+    // a placeholder folder that doesn't exist may fail, a missing flag may not. Plain `mcp` (no
+    // roots, no --headless, no --attach) is the open window's: it needs agents turned on in
+    // FigCraft itself, never the launcher, and then takes the window's route.
     #[test]
     fn documented_client_configurations_start_without_the_launcher() {
         let docs = include_str!("../../../docs/mcp.md");
@@ -429,7 +433,11 @@ mod mcp_roots_tests {
         for args in configs {
             let argv = std::iter::once("figcraft-cli".to_string()).chain(args.iter().cloned()).map(Into::into).collect();
             let Ok(crate::args::Cli { command: crate::args::Command::Mcp(a), .. }) = crate::args::parse(argv) else { panic!("{args:?}") };
-            assert!(!matches!(mcp_plan(&a, &|| false), Err(CliError::Usage(_))), "{args:?}");
+            if args == ["mcp"] {
+                assert!(matches!(mcp_plan(&a, &|_| true), Ok(McpPlan::Live(_))), "the window's route once agents are on in FigCraft");
+                continue;
+            }
+            assert!(!matches!(mcp_plan(&a, &|_| false), Err(CliError::Usage(_))), "{args:?}");
         }
     }
 

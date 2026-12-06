@@ -494,6 +494,31 @@ pub fn current() -> Option<Arc<Roots>> {
     ROOTS.with(|r| r.borrow().clone())
 }
 
+thread_local! {
+    static AUTOMATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` as a request from outside the person's own hands: the control channel (`--control`,
+/// `--attach`), an agent in the open window, the in-app agent. What only the person may choose
+/// ([`automated`]) is refused inside it, with or without automation roots.
+pub fn from_automation<R>(f: impl FnOnce() -> R) -> R {
+    /// Puts the outer value back, also when `f` panics.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            AUTOMATED.with(|a| a.set(self.0));
+        }
+    }
+    let _restore = Restore(AUTOMATED.with(|a| a.replace(true)));
+    f()
+}
+
+/// Whether this thread runs a request from automation now ([`from_automation`]) or confined to
+/// automation roots: then nothing may grant agents more, such as letting them into the window.
+pub fn automated() -> bool {
+    AUTOMATED.with(std::cell::Cell::get) || current().is_some()
+}
+
 /// Why this thread's work may not reach the network now, if it may not (#1095): the automation
 /// roots keep an agent to the folders it was given, so while they confine it nothing is published,
 /// hosted, joined or fetched from a server either. The engine reaches the network only through the
