@@ -25,8 +25,13 @@ pub(super) fn draw(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Conte
                 let t0 = std::time::Instant::now();
                 let tmp = smart_interpolate(&a.from_doc, a.from_frame, &l.disp, p.current, e);
                 let bounds = figcraft_render::export_bounds(&tmp, p.current);
+                // Both screens' layers are rendered every frame: at the full device resolution a
+                // heavy pair takes long enough that a quick motion (a spring settles most of its
+                // travel in a fraction of a second) would show only a frame or two of it. The
+                // in-between frames come at the resolution that renders in time; the screen it
+                // lands on is drawn sharp.
                 if let Some(b) = bounds
-                    && let Some(pix) = figcraft_render::render_node(&tmp, p.current, texture_scale(ctx, b, px))
+                    && let Some(pix) = figcraft_render::render_node(&tmp, p.current, texture_scale(ctx, b, px) * p.anim_detail)
                 {
                     let img = crate::render_worker::screen_image(&pix, tmp.color_profile);
                     let tex = match &mut p.anim_tex {
@@ -46,6 +51,7 @@ pub(super) fn draw(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Conte
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     p.render_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    p.anim_detail = next_anim_detail(p.anim_detail, p.render_ms);
                 }
             } else if let (Some(ft), Some(to), Some(fp)) = (&a.from_tex, &to_tex, from_place) {
                 let f = transition_frames(a.transition, e as f32);
@@ -153,6 +159,28 @@ pub(super) fn draw(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Conte
         }
         ctx.request_repaint();
     }
+}
+
+/// Milliseconds a smart-animate frame may take to build and render, so the transition plays at
+/// close to the display's rate with room left for the rest of the frame.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const ANIM_FRAME_MS: f64 = 12.0;
+
+/// The lowest fraction of the device resolution a smart-animate frame is rendered at.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const ANIM_DETAIL_MIN: f64 = 0.4;
+
+/// The resolution (a fraction of the device's) for the next smart-animate frame, after one at
+/// `detail` took `ms`: the rendered area follows the time, so the side scales with its square
+/// root towards [`ANIM_FRAME_MS`], never past the device resolution nor below
+/// [`ANIM_DETAIL_MIN`]. A frame with no usable time keeps `detail`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn next_anim_detail(detail: f64, ms: f64) -> f64 {
+    let detail = if detail.is_finite() { detail.clamp(ANIM_DETAIL_MIN, 1.0) } else { 1.0 };
+    if !ms.is_finite() || ms <= 0.0 {
+        return detail;
+    }
+    (detail * (ANIM_FRAME_MS / ms).sqrt()).clamp(ANIM_DETAIL_MIN, 1.0)
 }
 
 /// How far `at` is from the nearest device pixel.

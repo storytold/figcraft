@@ -233,6 +233,50 @@ fn smart_interpolate_tweens_matched_and_fades_the_rest() {
 }
 
 #[test]
+fn smart_animate_renders_heavy_frames_at_a_resolution_that_keeps_up() {
+    use draw::{ANIM_DETAIL_MIN, ANIM_FRAME_MS, next_anim_detail};
+    // A slow frame lowers the next one's resolution, a quick one raises it back to full; it
+    // never goes past full nor below the floor, and junk timings leave it be.
+    assert!(next_anim_detail(1.0, 4.0 * ANIM_FRAME_MS) < 1.0);
+    assert_eq!(next_anim_detail(0.5, ANIM_FRAME_MS / 100.0), 1.0);
+    assert_eq!(next_anim_detail(1.0, 1e9), ANIM_DETAIL_MIN);
+    for ms in [f64::NAN, f64::INFINITY, 0.0, -5.0] {
+        assert_eq!(next_anim_detail(0.7, ms), 0.7, "{ms}");
+    }
+    assert_eq!(next_anim_detail(f64::NAN, ANIM_FRAME_MS), 1.0);
+
+    // A pair of screens that takes 8 frame budgets to render at full resolution (the cost follows
+    // the area). Played with a bouncy spring, the travel up to its first overshoot is a fraction
+    // of a second: at full resolution only a frame or two of it shows, so it seems to jump; at the
+    // resolution that keeps up, the motion shows in steps.
+    let cost = |detail: f64| 8.0 * ANIM_FRAME_MS * detail * detail;
+    let dur = Easing::Bouncy.seconds(300);
+    let peak =
+        (1..=1000).map(|i| f64::from(i) / 1000.0).fold(0.0, |best, t| if Easing::Bouncy.eval(t) > Easing::Bouncy.eval(best) { t } else { best });
+    assert!(peak > 0.0 && peak < 0.5, "the overshoot comes early: {peak}");
+    let frames_before_peak = |adapt: bool| {
+        let (mut now, mut detail, mut frames) = (0.0, 1.0, 0);
+        while now / dur < peak {
+            frames += 1;
+            let ms = cost(detail);
+            if adapt {
+                detail = next_anim_detail(detail, ms);
+            }
+            now += ms / 1000.0;
+        }
+        frames
+    };
+    assert!(frames_before_peak(false) <= 2, "{}", frames_before_peak(false));
+    assert!(frames_before_peak(true) >= 2 * frames_before_peak(false), "{}", frames_before_peak(true));
+    // And the steps the eye sees stay small: no frame jumps most of the way.
+    let mut detail = 1.0;
+    for _ in 0..4 {
+        detail = next_anim_detail(detail, cost(detail));
+    }
+    assert!(cost(detail) <= 2.0 * ANIM_FRAME_MS, "settles near the budget: {} ms at {detail}", cost(detail));
+}
+
+#[test]
 fn scroll_offsets_fixed_and_sticky() {
     let (mut d, a, _) = doc_with_two_frames();
     d.get_mut(a).unwrap().overflow = Overflow::Vertical;

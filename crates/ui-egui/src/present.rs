@@ -291,6 +291,10 @@ pub struct Presenter {
     scroll_anim: Option<ScrollAnim>,
     anim: Option<Anim>,
     anim_tex: Option<egui::TextureHandle>,
+    /// The fraction of the device resolution smart-animate frames are rendered at, so a heavy
+    /// frame still renders within [`draw::ANIM_FRAME_MS`] and the motion keeps its in-between
+    /// frames (see [`draw::next_anim_detail`]). Kept from one transition to the next.
+    anim_detail: f64,
     temp: Option<Temp>,
     textures: HashMap<NodeId, FrameTex>,
     /// The part of the presented frame in view, drawn at device scale over the (capped) whole-frame
@@ -391,6 +395,7 @@ impl Presenter {
             scroll_anim: None,
             anim: None,
             anim_tex: None,
+            anim_detail: 1.0,
             temp: None,
             textures: HashMap::new(),
             detail: None,
