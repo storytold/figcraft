@@ -6,7 +6,7 @@
 
 use egui::{Align2, Context, Id, RichText, Ui};
 use figcraft_engine::plugin_directory::{PluginEntry, installed_version, newer_version};
-use figcraft_engine::plugins::{Access, InstalledPlugin, Param, ParamKind};
+use figcraft_engine::plugins::{Access, InstalledPlugin, OpenPanel, Param, ParamKind, Placement};
 use serde_json::{Map, Value, json};
 
 use crate::FigApp;
@@ -43,8 +43,8 @@ impl PluginsTab {
     }
 }
 
-/// The Manage plugins window's state: its tab, the Browse tab's fields and the plugin waiting for
-/// the user to confirm its install (by id).
+/// The Manage plugins window's state: its tab, the Browse tab's fields, the plugin waiting for the
+/// user to confirm its install (by id) and the imported one that asks for network access.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PluginsWindow {
     pub tab: PluginsTab,
@@ -52,6 +52,9 @@ pub struct PluginsWindow {
     pub server: Option<String>,
     pub query: String,
     pub confirm: Option<String>,
+    /// A manifest picked to import whose network access the user hasn't approved yet (checked, not
+    /// installed).
+    pub import: Option<InstalledPlugin>,
 }
 
 /// Width of the plugin windows' fields.
@@ -157,13 +160,68 @@ fn run(app: &mut FigApp, cmd: &str, params: Value) {
     }
 }
 
-/// Plugins ▸ Development ▸ Import plugin from manifest…: pick a `figcraft-plugin.json`.
+/// Plugins ▸ Development ▸ Import plugin from manifest…: pick a `figcraft-plugin.json`. One that
+/// asks for network access is checked first and waits for the user's approval.
 pub fn import_dialog(app: &mut FigApp) {
-    app.pick_open(tr("Import plugin from manifest"), &["json"], |app, p| {
-        if let Some(v) = app.run("plugin.import", json!({"path": p.to_string_lossy()})) {
-            app.toast(trf("Imported {name}", &[("name", &v["name"].as_str().unwrap_or(tr("the plugin")))]));
+    app.pick_open(tr("Import plugin from manifest"), &["json"], |app, p| picked(app, p.to_string_lossy().into_owned()));
+}
+
+/// The manifest at `path` was picked: import it, or ask first when it reads the web.
+pub(crate) fn picked(app: &mut FigApp, path: String) {
+    let Some(v) = app.run("plugin.import", json!({"path": path, "check": true})) else { return };
+    match serde_json::from_value::<figcraft_engine::plugins::Manifest>(v) {
+        Ok(manifest) if manifest.permissions.network.is_some() => {
+            app.ui.plugins_manage.import = Some(InstalledPlugin { manifest, path: Some(path), source: None });
         }
+        _ => import(app, &path, Value::Bool(false)),
+    }
+}
+
+/// Import the plugin whose manifest is at `path`; `confirm` is the network access the user approved
+/// (the engine refuses a manifest that now asks for other access).
+fn import(app: &mut FigApp, path: &str, confirm: Value) {
+    if let Some(v) = app.run("plugin.import", json!({"path": path, "confirm": confirm})) {
+        app.toast(trf("Imported {name}", &[("name", &v["name"].as_str().unwrap_or(tr("the plugin")))]));
+    }
+}
+
+/// The approval an imported plugin that asks for network access needs: the hosts it may read from
+/// and its other permissions, then Import or Cancel.
+fn import_confirm_window(app: &mut FigApp, ctx: &Context) {
+    let Some(p) = app.ui.plugins_manage.import.clone() else { return };
+    let Some(net) = &p.manifest.permissions.network else { return };
+    let t = Tokens::get(ctx);
+    let (mut open, mut import_it, mut cancel) = (true, false, false);
+    window(tr("Import plugin"), ctx).id(Id::unique("plugin_import_confirm")).open(&mut open).show(ctx, |ui| {
+        ui.set_width(340.0);
+        ui.label(RichText::new(&p.manifest.name).font(semibold(13.0)).color(t.text));
+        widgets::label(ui, &summary(&p), t.text_secondary);
+        ui.add_space(10.0);
+        ui.label(RichText::new(tr("It asks permission to read from the web:")).font(semibold(11.0)).color(t.text));
+        for host in &net.allowed_domains {
+            ui.add(egui::Label::new(RichText::new(format!("•  https://{host}")).font(regular(11.0)).color(t.text)).wrap());
+        }
+        ui.add_space(8.0);
+        widgets::label(
+            ui,
+            &trf(
+                "FigCraft makes each request for it ({methods}), without your cookies or sign-ins, and follows no redirects. What it reads can reach your document. Import only plugins you trust.",
+                &[("methods", &net.methods.join(", "))],
+            ),
+            t.text_secondary,
+        );
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            import_it = widgets::button(ui, tr("Import"), true, true).clicked();
+            cancel = widgets::button(ui, tr("Cancel"), false, true).clicked();
+        });
     });
+    if !open || cancel || import_it {
+        app.ui.plugins_manage.import = None;
+    }
+    if import_it && let Some(path) = &p.path {
+        import(app, path, json!(net));
+    }
 }
 
 /// The installed plugins at the top of the Plugins menu: a plugin with one command is an item, one
@@ -222,20 +280,46 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     if app.ui.plugin_form.is_some() {
         form_window(app, ctx);
     }
-    if !app.session.plugins.panels.is_empty() {
+    if app.ui.plugins_manage.import.is_some() {
+        import_confirm_window(app, ctx);
+    }
+    show_docked_tab(app);
+    if app.session.plugins.panels.iter().any(|p| !is_docked(p)) {
         panel_windows(app, ctx);
     }
 }
 
-/// The panels running plugins show, at first beside the properties panel and each other (they
-/// can be moved): a pressed button or a changed value calls its plugin
-/// back (`plugin.event`); closing one ends its plugin's session.
+fn is_docked(p: &OpenPanel) -> bool {
+    p.panel.placement == Placement::Sidebar
+}
+
+/// Some plugin's panel is docked in the sidebar: the rail shows the Plugins tab.
+pub fn any_docked(app: &FigApp) -> bool {
+    app.session.plugins.panels.iter().any(is_docked)
+}
+
+/// A panel newly docked in the sidebar shows its tab; the tab gives way to File once none is.
+fn show_docked_tab(app: &mut FigApp) {
+    let docked: Vec<String> = app.session.plugins.panels.iter().filter(|p| is_docked(p)).map(|p| p.manifest.id.clone()).collect();
+    if docked.iter().any(|id| !app.ui.docked_plugins.contains(id)) {
+        app.ui.left_tab = crate::LeftTab::Plugins;
+        app.ui.versions = Default::default();
+        app.ui.open_left_panel();
+    } else if docked.is_empty() && app.ui.left_tab == crate::LeftTab::Plugins {
+        app.ui.left_tab = crate::LeftTab::File;
+    }
+    app.ui.docked_plugins = docked;
+}
+
+/// The panels running plugins show as windows, at first beside the properties panel and each
+/// other (they can be moved): a pressed button or a changed value calls its plugin back
+/// (`plugin.event`); closing one ends its plugin's session.
 fn panel_windows(app: &mut FigApp, ctx: &Context) {
     let t = Tokens::get(ctx);
     let right = ctx.content_rect().right() - 252.0;
     // (plugin, what was used, in order; None: closed)
     let mut actions: Vec<(String, Option<Used>)> = Vec::new();
-    for (i, open) in app.session.plugins.panels.iter().enumerate() {
+    for (i, open) in app.session.plugins.panels.iter().filter(|p| !is_docked(p)).enumerate() {
         let id = open.manifest.id.as_str();
         let mut keep = true;
         let mut used = Vec::new();
@@ -243,7 +327,7 @@ fn panel_windows(app: &mut FigApp, ctx: &Context) {
         let at = egui::pos2(right - PANEL_STEP * (i % 3) as f32, 52.0 + 28.0 * (i / 3) as f32);
         floating(open.title(), ctx).id(Id::unique(("plugin_panel", id))).pivot(Align2::RIGHT_TOP).default_pos(at).open(&mut keep).show(ctx, |ui| {
             ui.set_width(320.0);
-            used = controls(ui, id, &open.panel.controls, &open.values, &t);
+            used = controls(ui, id, &open.panel.controls, &open.values, &t, FIELD_W);
         });
         if !keep {
             actions.push((id.to_string(), None));
@@ -251,6 +335,42 @@ fn panel_windows(app: &mut FigApp, ctx: &Context) {
             actions.extend(used.into_iter().map(|u| (id.to_string(), Some(u))));
         }
     }
+    apply(app, actions);
+}
+
+/// The sidebar's Plugins tab: each docked panel under its title, with a button that closes it
+/// (ending its plugin's session); its controls call the plugin back as a window's do.
+pub fn docked(app: &mut FigApp, ui: &mut Ui) {
+    let t = Tokens::get(ui.ctx());
+    let mut actions: Vec<(String, Option<Used>)> = Vec::new();
+    egui::ScrollArea::vertical().id_salt("plugin_docked").auto_shrink([false, false]).show(ui, |ui| {
+        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
+            // The fields take what the captions leave, up to a window's width.
+            let field_w = (ui.available_width() * 0.6).clamp(100.0, FIELD_W);
+            for open in app.session.plugins.panels.iter().filter(|p| is_docked(p)) {
+                let id = open.manifest.id.as_str();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(open.title()).font(semibold(12.0)).color(t.text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let close = trf("Close {name}", &[("name", &open.title())]);
+                        if widgets::icon_button(ui, crate::icons::Icon::Close, &close) {
+                            actions.push((id.to_string(), None));
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                let used = controls(ui, id, &open.panel.controls, &open.values, &t, field_w);
+                actions.extend(used.into_iter().map(|u| (id.to_string(), Some(u))));
+                ui.add_space(16.0);
+            }
+        });
+    });
+    apply(app, actions);
+}
+
+/// Carry out what was done to plugin panels: close one (`None`), call its plugin back, or open the
+/// colour picker for a colour field.
+fn apply(app: &mut FigApp, actions: Vec<(String, Option<Used>)>) {
     for (id, used) in actions {
         match used {
             None => {
@@ -449,7 +569,8 @@ fn access_text(access: &str) -> &'static str {
     if access == "write" { tr("can edit the document") } else { tr("reads the document") }
 }
 
-fn size(bytes: u64) -> String {
+/// `bytes` for people to read: "512 B", "12 KB", "3.4 MB".
+pub(crate) fn size(bytes: u64) -> String {
     match bytes {
         b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / f64::from(1 << 20)),
         b if b >= 1 << 10 => format!("{} KB", b.div_ceil(1 << 10)),
@@ -490,6 +611,11 @@ fn confirm_window(app: &mut FigApp, ctx: &Context, t: &Tokens) {
         // carry the permission in the entry once the directory protocol negotiates new fields.
         if e.api >= 4 {
             asks.push(tr("offer files to save if it asks to (you choose where each one goes)").to_string());
+        }
+        // shortcut: the same holds for `permissions.libraries` (API 8, write access only): every
+        // such plugin says it may enable the libraries it comes with.
+        if e.api >= 8 && e.access == "write" {
+            asks.push(tr("enable libraries that come with it in your files, if it asks to").to_string());
         }
         for a in asks {
             ui.add(egui::Label::new(RichText::new(format!("•  {a}")).font(regular(11.0)).color(t.text)).wrap());
@@ -548,6 +674,12 @@ fn summary(p: &InstalledPlugin) -> String {
     if m.permissions.save_file {
         parts.push(tr("can save files").to_string());
     }
+    if !m.permissions.libraries.is_empty() {
+        parts.push(trf("can enable its libraries: {libraries}", &[("libraries", &m.permissions.libraries.join(", "))]));
+    }
+    if let Some(net) = &m.permissions.network {
+        parts.push(trf("reads from the web: {hosts}", &[("hosts", &net.allowed_domains.join(", "))]));
+    }
     parts.push(match (&p.source, &p.path) {
         (Some(server), _) => trf("from {server}", &[("server", server)]),
         (None, Some(path)) => trf("development: {path}", &[("path", path)]),
@@ -580,7 +712,7 @@ fn form_window(app: &mut FigApp, ctx: &Context) {
     let title = if label.contains(name.as_str()) { label.to_string() } else { format!("{name}: {label}") };
     window(&title, ctx).id(Id::unique("plugin_form")).open(&mut open).show(ctx, |ui| {
         ui.set_width(320.0);
-        for used in controls(ui, &format!("{}/{}", form.id, form.command), &command.params, &form.values, &t) {
+        for used in controls(ui, &format!("{}/{}", form.id, form.command), &command.params, &form.values, &t, FIELD_W) {
             match used {
                 Used::Set(name, v) => {
                     form.values.insert(name, v);
@@ -603,9 +735,9 @@ fn form_window(app: &mut FigApp, ctx: &Context) {
     }
 }
 
-/// Parameters or panel controls in two columns (label, field); buttons in a row share one line,
-/// the first button filled. Returns what the user did to which control.
-fn controls(ui: &mut Ui, salt: &str, params: &[Param], values: &Map<String, Value>, t: &Tokens) -> Vec<Used> {
+/// Parameters or panel controls in two columns (label, field `field_w` wide); buttons in a row share
+/// one line, the first button filled. Returns what the user did to which control.
+fn controls(ui: &mut Ui, salt: &str, params: &[Param], values: &Map<String, Value>, t: &Tokens, field_w: f32) -> Vec<Used> {
     // A tap can commit a field and press a button in one frame. Apply the field change before
     // delivering the button event, regardless of the controls' visual order.
     let mut used = Vec::new();
@@ -626,13 +758,13 @@ fn controls(ui: &mut Ui, salt: &str, params: &[Param], values: &Map<String, Valu
             let hit = match p.kind {
                 ParamKind::Note => {
                     ui.vertical(|ui| {
-                        ui.set_max_width(FIELD_W);
+                        ui.set_max_width(field_w);
                         ui.add(egui::Label::new(RichText::new(&p.label).font(regular(11.0)).color(t.text)).wrap());
                     });
                     None
                 }
                 ParamKind::Image => {
-                    image(ui, p, t);
+                    image(ui, p, t, field_w);
                     None
                 }
                 ParamKind::Button => {
@@ -647,7 +779,7 @@ fn controls(ui: &mut Ui, salt: &str, params: &[Param], values: &Map<String, Valu
                 }
                 _ => {
                     let current = values.get(&p.name).cloned().unwrap_or_else(|| p.default_value());
-                    field(ui, Id::unique(("plugin_control", salt, &p.name)), p, &current)
+                    field(ui, Id::unique(("plugin_control", salt, &p.name)), p, &current, field_w)
                 }
             };
             used.extend(hit);
@@ -665,7 +797,7 @@ const IMAGE_CACHE: usize = 32;
 
 /// A panel's picture, at most as wide as a field and [`IMAGE_MAX_H`] tall (never scaled up), named
 /// for screen readers by its label; its label (or "Image") as text when it can't be shown.
-fn image(ui: &mut Ui, p: &Param, t: &Tokens) {
+fn image(ui: &mut Ui, p: &Param, t: &Tokens, field_w: f32) {
     let (cache, key) = (Id::unique("plugin_images"), Id::unique(&p.data));
     let cached = ui.data(|d| d.get_temp::<ImageCache>(cache).and_then(|c| c.into_iter().find(|(k, _)| *k == key)));
     let tex = match cached {
@@ -687,7 +819,7 @@ fn image(ui: &mut Ui, p: &Param, t: &Tokens) {
         return;
     };
     let size = tex.size_vec2();
-    let size = size * (FIELD_W / size.x).min(IMAGE_MAX_H / size.y).min(1.0);
+    let size = size * (field_w / size.x).min(IMAGE_MAX_H / size.y).min(1.0);
     let resp = ui.add(egui::Image::new(&tex).fit_to_exact_size(size));
     crate::a11y::image(&resp, &p.label);
 }
@@ -707,11 +839,11 @@ fn decode_image(ctx: &Context, data: &str) -> Option<egui::TextureHandle> {
 }
 
 /// One parameter's field, named for screen readers: its new value when it changed.
-fn field(ui: &mut Ui, id: Id, p: &Param, current: &Value) -> Option<Used> {
+fn field(ui: &mut Ui, id: Id, p: &Param, current: &Value, field_w: f32) -> Option<Used> {
     let name = p.title();
     let v = match p.kind {
-        ParamKind::Text => widgets::text_field_named(ui, id, current.as_str().unwrap_or_default(), FIELD_W, name).map(Value::String),
-        ParamKind::Number => match widgets::number_field(ui, id, Lead::Named(name), current.as_f64(), "", FIELD_W, 1.0)? {
+        ParamKind::Text => widgets::text_field_named(ui, id, current.as_str().unwrap_or_default(), field_w, name).map(Value::String),
+        ParamKind::Number => match widgets::number_field(ui, id, Lead::Named(name), current.as_f64(), "", field_w, 1.0)? {
             FieldEdit::Set(v) | FieldEdit::Scrub(v, true) => p.coerce(&json!(v)).ok(),
             FieldEdit::Scrub(_, false) => None,
         },
@@ -724,7 +856,7 @@ fn field(ui: &mut Ui, id: Id, p: &Param, current: &Value) -> Option<Used> {
             let (slid, typed) = ui
                 .horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    let slid = widgets::slider(ui, id.with("slider"), min..=max, None, shown, FIELD_W - SLIDER_VALUE_W - 6.0, name);
+                    let slid = widgets::slider(ui, id.with("slider"), min..=max, None, shown, field_w - SLIDER_VALUE_W - 6.0, name);
                     (slid, widgets::number_field(ui, id, Lead::Named(name), shown, "", SLIDER_VALUE_W, (max - min) / 100.0))
                 })
                 .inner;
@@ -748,7 +880,7 @@ fn field(ui: &mut Ui, id: Id, p: &Param, current: &Value) -> Option<Used> {
         }
         ParamKind::Select => {
             let value = current.as_str().unwrap_or_default();
-            let resp = widgets::dropdown(ui, value, FIELD_W, None);
+            let resp = widgets::dropdown(ui, value, field_w, None);
             crate::a11y::combo(&resp, name, value, crate::a11y::menu_open(&resp));
             let mut picked = None;
             crate::right::menu_popup(&resp).show(|ui| {
@@ -780,7 +912,7 @@ fn field(ui: &mut Ui, id: Id, p: &Param, current: &Value) -> Option<Used> {
                     let color = figcraft_color::Color::from_hex(hex).unwrap_or(figcraft_color::Color::BLACK);
                     let label = format!("{name} {}", tr("Color"));
                     let picked = widgets::swatch_named(ui, &figcraft_color::Paint::solid(color), widgets::FIELD_H, &label).clicked();
-                    (picked, widgets::text_field_named(ui, id, hex, FIELD_W - widgets::FIELD_H - 8.0, name).and_then(|s| p.coerce(&json!(s)).ok()))
+                    (picked, widgets::text_field_named(ui, id, hex, field_w - widgets::FIELD_H - 8.0, name).and_then(|s| p.coerce(&json!(s)).ok()))
                 })
                 .inner;
             if picked {

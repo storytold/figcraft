@@ -15,7 +15,7 @@ use crate::live_tests::{flat, has_text, text_center};
 use crate::present_tests::id;
 
 /// A 200×100 image layer at (0, 0) and a plain rectangle beside it; the image is selected.
-fn setup() -> (Ui, NodeId, NodeId) {
+pub(crate) fn setup() -> (Ui, NodeId, NodeId) {
     let mut s = Session::new();
     let image = image::RgbaImage::from_fn(40, 20, |x, y| image::Rgba([(x * 6) as u8, (y * 12) as u8, 120, 255]));
     let mut png = std::io::Cursor::new(Vec::new());

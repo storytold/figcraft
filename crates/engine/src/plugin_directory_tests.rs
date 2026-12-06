@@ -302,4 +302,12 @@ fn a_bundle_asking_for_more_than_the_directory_showed_is_not_installed() {
     s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
     let err = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true})).unwrap_err().to_string();
     assert!(err.contains("commands"), "{err}");
+    // Network access (#1883), which an entry can't show.
+    let text = json!({"id": ID, "name": "Tiny", "version": "1.0.2", "author": "Ada", "main": "tiny.wasm", "api": 9, "permissions": {"access": "read", "network": {"allowedDomains": ["example.org"]}}}).to_string();
+    let b = Bundle { manifest: text, wasm: wasm(), assets: vec![] }.encode();
+    d.lock().unwrap().plugins = vec![(entry(ID, "1.0.2", &b), b)];
+    s.execute("plugin.directory.list", &json!({"server": "ws://127.0.0.1:9/"})).unwrap();
+    let err = s.execute("plugin.directory.install", &json!({"id": ID, "confirm": true})).unwrap_err().to_string();
+    assert!(err.contains("network"), "{err}");
+    assert!(s.prefs.plugins.is_empty(), "nothing was installed");
 }

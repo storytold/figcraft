@@ -176,7 +176,7 @@ fn layout_add_button_requires_every_selected_container_to_have_no_layout() {
 }
 
 /// Rectangles A (10, 20, 40×30) and B (100, 50, 20×20); A is selected.
-fn setup() -> (Ui, NodeId, NodeId) {
+pub(crate) fn setup() -> (Ui, NodeId, NodeId) {
     let mut s = Session::new();
     let a = id(s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 40, "height": 30})).unwrap());
     let b = id(s.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 20, "height": 20})).unwrap());
@@ -228,7 +228,7 @@ fn paint_opacity_has_an_accessible_name() {
     assert_eq!(opacity_fields, 2, "both layer and fill opacity must have an accessible name");
 }
 
-fn geom(u: &Ui, n: NodeId) -> (f64, f64, f64, f64) {
+pub(crate) fn geom(u: &Ui, n: NodeId) -> (f64, f64, f64, f64) {
     let doc = u.app.session.doc().unwrap();
     let b = doc.world_bounds(n).unwrap();
     (b.x0, b.y0, b.width(), b.height())
@@ -245,7 +245,7 @@ fn key(u: &mut Ui, key: Key, modifiers: Modifiers) {
     u.frame(vec![]);
 }
 
-fn click(u: &mut Ui, p: Pos2) {
+pub(crate) fn click(u: &mut Ui, p: Pos2) {
     u.button(p, true);
     u.button(p, false);
     u.frame(vec![]);
@@ -442,6 +442,32 @@ fn the_arrow_keys_step_by_the_nudge_amounts_and_fractional_fields_by_their_own()
 }
 
 #[test]
+fn arrow_steps_on_a_fill_opacity_keep_the_field_editing() {
+    // A paint keeps its opacity in single precision, so the stepped value read back differs in
+    // the last digits; that is not an outside change that ends the edit (#3048).
+    let (mut u, a, _) = setup();
+    u.frame(vec![]);
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    // The fill's opacity is below the layer's.
+    let b = nodes
+        .iter()
+        .map(|(_, n)| n)
+        .filter(|n| n.role() == Role::SpinButton && n.label() == Some("Opacity"))
+        .filter_map(|n| n.bounds())
+        .max_by(|a, b| a.y0.total_cmp(&b.y0))
+        .expect("the fill's opacity field");
+    click(&mut u, pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32));
+    let shift = Modifiers { shift: true, ..Modifiers::NONE };
+    let fill = |u: &Ui| u.app.session.doc().unwrap().node(a).unwrap().fills[0].opacity;
+    for want in [0.9, 0.8, 0.7] {
+        key(&mut u, Key::ArrowDown, shift);
+        assert!((fill(&u) - want).abs() < 1e-6, "fill opacity {} (wanted {want})", fill(&u));
+        assert!(u.ctx.text_edit_focused(), "the opacity field keeps the keyboard after a step to {want}");
+    }
+    assert!(geom(&u, a).1 == 20.0, "the layer did not move");
+}
+
+#[test]
 fn the_rotation_field_shows_and_sets_the_rotation_on_the_page() {
     let mut s = Session::new();
     let f = id(s.execute("frame.create", &json!({"x": 0, "y": 100, "width": 400, "height": 400})).unwrap());
@@ -606,6 +632,7 @@ fn the_save_shortcut_saves_from_a_field_with_what_was_typed() {
         for _ in 0..3 {
             u.frame(vec![]);
         }
+        crate::control_async::finish_saves(&mut u.app);
         assert_eq!(geom(&u, a).0, x, "{shortcut}: what was typed is committed");
         assert!(!crate::a11y::field_focused(&u.ctx), "{shortcut}: the field let go");
         assert!(!u.app.session.ds().unwrap().is_dirty(), "{shortcut}: saved");
@@ -1259,6 +1286,7 @@ fn a_deferred_field_save_keeps_its_document_when_the_next_input_switches_tabs() 
         for _ in 0..3 {
             u.frame(vec![]);
         }
+        crate::control_async::finish_saves(&mut u.app);
         assert_eq!(u.app.session.ds().unwrap().uid, other_uid, "saving A restores the front tab B");
         assert!(u.app.session.ds().unwrap().is_dirty(), "B was not saved");
         assert_eq!(std::fs::read(&other).unwrap(), other_bytes, "B's file was not overwritten");
@@ -1483,6 +1511,7 @@ fn prepared_save_cannot_enter_a_replacement(save_as: bool, discard: bool) {
     for _ in 0..3 {
         u.frame(vec![]);
     }
+    crate::control_async::finish_saves(&mut u.app);
     assert_eq!(u.app.session.ds().unwrap().uid, other_uid);
     assert_eq!(saved_x(if save_as { &copy } else { &other }, b), 88.0, "a later valid save belongs to B");
     if save_as {

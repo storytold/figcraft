@@ -71,6 +71,9 @@ pub enum BoardItem {
         #[serde(default)]
         language: CodeLanguage,
     },
+    /// A card for a web page: a frame holding the page's picture (when it has one), title and
+    /// site, laid out top to bottom.
+    Link { url: String },
 }
 
 impl BoardItem {
@@ -86,6 +89,7 @@ impl BoardItem {
                 | BoardItem::Table
                 | BoardItem::MindNode
                 | BoardItem::CodeBlock { .. }
+                | BoardItem::Link { .. }
         )
     }
 
@@ -138,6 +142,7 @@ impl BoardItem {
             BoardItem::Table => "table",
             BoardItem::MindNode => "mindNode",
             BoardItem::CodeBlock { .. } => "codeBlock",
+            BoardItem::Link { .. } => "link",
         }
     }
 }
@@ -630,6 +635,16 @@ pub enum ConnectorPath {
     Runs { across: bool, at: Vec<f64> },
     /// How far a curve's middle was moved.
     Bow { x: f64, y: f64 },
+}
+
+impl ConnectorPath {
+    /// The line style the path was shaped in.
+    pub fn routing(&self) -> Routing {
+        match self {
+            ConnectorPath::Runs { .. } => Routing::Elbow,
+            ConnectorPath::Bow { .. } => Routing::Curved,
+        }
+    }
 }
 
 /// What a connector joins and how it runs (its arrowheads are its stroke's caps).

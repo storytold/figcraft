@@ -611,7 +611,9 @@ fn overrides(inst: &Value) -> (BTreeMap<u64, Vec<String>>, BTreeMap<u64, Vec<Str
 
 #[test]
 fn instances_keep_their_own_size_and_lay_their_layers_out_for_it() {
-    let (doc, _) = sized();
+    let (mut doc, insts) = sized();
+    let scaled_box = doc.node(insts[2]).unwrap().children[0];
+    doc.node_mut(scaled_box).unwrap().overrides.insert("size".into());
     let nodes = written(&doc);
     let id = |name: &str| named(&nodes, name)["guid"]["localID"].as_u64().unwrap();
     let (main, boxed, label) = (id("Card"), id("Box"), id("Label"));
@@ -629,10 +631,13 @@ fn instances_keep_their_own_size_and_lay_their_layers_out_for_it() {
     assert_eq!(resized["derivedSymbolData"][0]["size"], json!({"x": 80.0, "y": 80.0}));
     assert_eq!(resized["symbolData"]["uniformScaleFactor"], 1.0);
     // Scaled: the factor says it; what it makes of the main's values is derived, not overridden.
+    // A reader scales size overrides by the factor, so none is written, even for a layer whose
+    // size is marked as its own (#2936).
     let scaled = named(&nodes, "Scaled");
+    assert_eq!(scaled["size"], json!({"x": 150.0, "y": 90.0}));
     assert_eq!(scaled["symbolData"]["uniformScaleFactor"], 1.5);
     let (over, derived) = overrides(scaled);
-    assert_eq!(over, BTreeMap::from([(main, vec!["name".to_string(), "size".to_string()])]));
+    assert_eq!(over, BTreeMap::from([(main, vec!["name".to_string()])]));
     assert!(derived[&boxed].contains(&"strokeWeight".to_string()) && derived[&label].contains(&"fontSize".to_string()), "{derived:?}");
     // All of it reads back.
     let warnings = same_after_round_trip(&doc, "sized");
@@ -1434,4 +1439,134 @@ fn instance_override_conditions_respect_the_kiwi_depth_limit() {
         let actions = rows.iter().find_map(|row| row["prototypeInteractions"][0]["actions"].as_array()).unwrap();
         assert_eq!(actions.iter().map(|action| action["connectionType"].as_str().unwrap()).collect::<Vec<_>>(), expected);
     }
+}
+
+/// A glass pane's light, bend and reach, as the kit stores a notification (a small bend, a 1-unit
+/// bevel) and a deep pane (the reach in the radius, the bend left at its default).
+#[test]
+fn glass_light_refraction_and_bevel_round_trip() {
+    let mut doc = Document::new("Glass");
+    let page = doc.first_page().unwrap();
+    let notice = Glass { light_angle: 45.0, light_intensity: 0.6, refraction: 0.67, depth: 1.0, dispersion: 0.0, frost: 80.0, ..Glass::default() };
+    let deep = Glass { light_angle: 0.0, light_intensity: 1.0, depth: 40.0, dispersion: 0.5, frost: 8.0, ..Glass::default() };
+    add(&mut doc, page, NodeKind::Rectangle, "Notice", (0.0, 0.0), (80.0, 40.0), &|n| {
+        n.effects = vec![Effect { kind: EffectKind::Glass(notice.clone()), visible: true }];
+    });
+    add(&mut doc, page, NodeKind::Rectangle, "Mode", (100.0, 0.0), (80.0, 40.0), &|n| {
+        n.effects = vec![Effect { kind: EffectKind::Glass(deep.clone()), visible: true }];
+    });
+    let (bytes, warnings) = export(&doc, None).unwrap();
+    assert!(warnings.iter().all(|w| !w.contains("frost")), "{warnings:?}");
+    let (back, notes) = import(&bytes, "x").unwrap();
+    assert!(notes.is_empty(), "{notes:?}");
+    let glass = |name: &str| {
+        let EffectKind::Glass(g) = &back.nodes().find(|n| n.name == name).unwrap().effects[0].kind else { panic!("{name}") };
+        g.clone()
+    };
+    let (notice, mode) = (glass("Notice"), glass("Mode"));
+    assert!((notice.light_angle - 45.0).abs() < 1e-3 && (notice.light_intensity - 0.6).abs() < 1e-3, "{notice:?}");
+    assert!((notice.refraction - 0.67).abs() < 1e-3 && (notice.depth - 1.0).abs() < 1e-3 && notice.dispersion < 1e-3, "{notice:?}");
+    assert!((notice.frost - 80.0).abs() < 1e-3, "{notice:?}");
+    assert!((mode.depth - 40.0).abs() < 1e-3 && (mode.light_angle).abs() < 1e-3 && (mode.light_intensity - 1.0).abs() < 1e-3, "{mode:?}");
+    assert!((mode.refraction - Glass::default().refraction).abs() < 1e-3 && (mode.dispersion - 0.5).abs() < 1e-3, "{mode:?}");
+    assert!((mode.frost - 8.0).abs() < 1e-3, "{mode:?}");
+}
+
+fn component(doc: &mut Document, parent: NodeId, name: &str, at: (f64, f64), size: (f64, f64)) -> NodeId {
+    add(doc, parent, NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new() }, name, at, size, &|_| {})
+}
+
+fn nest_instance(doc: &mut Document, main: NodeId, parent: NodeId, name: &str, size: (f64, f64)) -> NodeId {
+    let mut n = doc.node(main).unwrap().clone();
+    let id = doc.alloc_id();
+    n.id = id;
+    n.kind = NodeKind::Instance { component: main, props: BTreeMap::new() };
+    n.name = name.into();
+    n.children.clear();
+    n.parent = None;
+    n.source = None;
+    n.bound.clear();
+    (n.width, n.height) = size;
+    n.child_layout.absolute = true;
+    n.constraints = Constraints { horizontal: HConstraint::LeftRight, vertical: VConstraint::TopBottom };
+    doc.insert(n, parent, None).unwrap()
+}
+
+/// A Light/Dark `Mode` bound to a string variable, and a glass pane a bar stretches past the
+/// variant, survive export. The dark mode's value is still the dark variant's name, and a bound
+/// fill keeps its dark colour.
+#[test]
+fn a_mode_binding_and_a_stretched_pane_round_trip() {
+    let mut doc = Document::new("Kit");
+    let page = doc.first_page().unwrap();
+    let mode = |id: &str, name: &str| Mode { id: id.into(), name: name.into() };
+    doc.variables.collections = vec![Collection {
+        id: "c-scheme".into(),
+        name: "Color Scheme".into(),
+        modes: vec![mode("m-light", "Light"), mode("m-dark", "Dark")],
+        extends: None,
+    }];
+    doc.variables.variables = vec![
+        var(
+            "v-mode",
+            "Mode",
+            "c-scheme",
+            VariableType::String,
+            &[("m-light", VariableValue::String("Light".into())), ("m-dark", VariableValue::String("Dark".into()))],
+        ),
+        var(
+            "v-bg",
+            "Background",
+            "c-scheme",
+            VariableType::Color,
+            &[("m-light", VariableValue::Color(Color::new(1.0, 1.0, 1.0, 1.0))), ("m-dark", VariableValue::Color(Color::new(0.11, 0.11, 0.12, 1.0)))],
+        ),
+    ];
+    let light = component(&mut doc, page, "Mode=Light", (0.0, 0.0), (48.0, 48.0));
+    let dark = component(&mut doc, page, "Mode=Dark", (60.0, 0.0), (48.0, 48.0));
+    let set = doc.create(page, NodeKind::ComponentSet { description: String::new() }, "Glass", 0.0, 0.0, 120.0, 48.0).unwrap();
+    doc.reparent(light, set, None).unwrap();
+    doc.reparent(dark, set, None).unwrap();
+    let bar = component(&mut doc, page, "Tab Bar", (0.0, 80.0), (200.0, 44.0));
+    let pane = nest_instance(&mut doc, light, bar, "BG", (208.0, 52.0));
+    doc.node_mut(pane).unwrap().bound.insert("componentProperties/Mode".into(), "v-mode".into());
+    let screen = add(&mut doc, page, NodeKind::Frame, "Dark screen", (0.0, 200.0), (220.0, 80.0), &|n| {
+        n.var_modes.insert("c-scheme".into(), "m-dark".into());
+    });
+    add(&mut doc, screen, NodeKind::Rectangle, "Fill", (0.0, 0.0), (220.0, 80.0), &|n| {
+        n.fills = vec![solid(0.11, 0.11, 0.12)];
+        n.bound.insert("fill".into(), "v-bg".into());
+    });
+    nest_instance(&mut doc, bar, screen, "Placed", (200.0, 44.0));
+
+    let nodes = written(&doc);
+    let bg = named(&nodes, "BG");
+    let entry = &bg["variableConsumptionMap"]["entries"][0];
+    assert_eq!(entry["variableField"], "VARIANT_PROPERTIES");
+    assert_eq!(entry["variableData"]["value"]["expressionValue"]["expressionFunction"], "RESOLVE_VARIANT");
+    assert_eq!(entry["variableData"]["value"]["expressionValue"]["expressionArguments"][0]["value"]["mapValue"]["values"][0]["key"], "Mode");
+
+    let (back, notes) = import(&export(&doc, None).unwrap().0, "x").unwrap();
+    assert!(notes.is_empty(), "{notes:?}");
+    let mode_var = back.variables.variables.iter().find(|v| v.name == "Mode").unwrap();
+    let scheme = back.variables.collections.iter().find(|c| c.name == "Color Scheme").unwrap();
+    let dark_mode = scheme.modes.iter().find(|m| m.name == "Dark").unwrap();
+    assert_eq!(mode_var.values.get(&dark_mode.id), Some(&VariableValue::String("Dark".into())));
+    let bg_var = back.variables.variables.iter().find(|v| v.name == "Background").unwrap();
+    let VariableValue::Color(c) = bg_var.values.get(&dark_mode.id).unwrap() else { panic!("dark background") };
+    assert!(c.r < 0.2 && c.g < 0.2 && c.b < 0.2, "{c:?}");
+    let bound = |name: &str| back.nodes().find(|n| n.name == name).unwrap().bound.get("componentProperties/Mode").cloned();
+    assert_eq!(bound("BG").as_deref(), Some(mode_var.id.as_str()));
+    let placed = back.nodes().find(|n| n.name == "Placed").unwrap();
+    let nested = back
+        .subtree(placed.id)
+        .into_iter()
+        .find(|id| back.node(*id).is_some_and(|n| n.bound.contains_key("componentProperties/Mode")))
+        .expect("the placed bar keeps the Mode binding");
+    let nested = back.node(nested).unwrap();
+    assert!(nested.width > 150.0 && nested.height > 40.0, "the placed glass stays stretched, got {}×{}", nested.width, nested.height);
+    let pane = back.nodes().find(|n| n.name == "BG").unwrap();
+    assert!(pane.width > 150.0 && pane.height > 40.0, "the stretched glass stays, got {}×{}", pane.width, pane.height);
+    let fill = back.nodes().find(|n| n.name == "Fill").unwrap();
+    assert_eq!(fill.bound.get("fill").map(String::as_str), Some(bg_var.id.as_str()));
 }

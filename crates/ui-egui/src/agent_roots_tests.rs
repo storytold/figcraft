@@ -117,6 +117,8 @@ fn save_shortcut(ctx: &egui::Context, app: &mut FigApp, roots: Option<Arc<Roots>
     assert!(!events.is_empty(), "the injected shortcut");
     *time += 1.0 / 60.0;
     guarded_frame(ctx, app, events, *time);
+    // Save writes on another thread: wait for it as the frames that follow would.
+    crate::control_async::finish_saves(app);
 }
 
 // An agent's queued Save shortcut runs in the frame that applies it, confined to the agent's roots:
@@ -180,12 +182,14 @@ fn a_deferred_field_save_keeps_the_roots_of_the_input_that_pressed_it() {
     app.ui.after_field = Some(crate::shortcuts::AfterFieldSave::deferred("file.save", document, 0, Some(roots)));
     time += 1.0 / 60.0;
     guarded_frame(&ctx, &mut app, vec![], time);
+    crate::control_async::finish_saves(&mut app);
     assert!(app.ui.after_field.is_none(), "the deferred save ran");
     assert_eq!(std::fs::read(&file).unwrap(), saved, "it didn't write outside the agent's roots");
 
     app.ui.after_field = Some(crate::shortcuts::AfterFieldSave::deferred("file.save", document, 0, None));
     time += 1.0 / 60.0;
     guarded_frame(&ctx, &mut app, vec![], time);
+    crate::control_async::finish_saves(&mut app);
     assert_ne!(std::fs::read(&file).unwrap(), saved, "without roots the deferred save writes");
 
     let _ = std::fs::remove_dir_all(&inside);

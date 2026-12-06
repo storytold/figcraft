@@ -143,6 +143,42 @@ fn text_styles_preview_on_hover_and_apply_on_click() {
     assert_eq!(doc.node(t).unwrap().styles.text.as_deref(), doc.style("Type/Heading").map(|s| s.id.as_str()));
 }
 
+/// Asserts hovering a colour style and a colour variable in a text's fill picker each previews
+/// on the text without an edit, and leaving the popover puts the fill back (#3043).
+#[test]
+fn colour_styles_and_variables_preview_on_hover() {
+    let (mut s, t) = text_session();
+    s.execute("style.create", &json!({"type": "paint", "name": "Shade/500", "value": [{"type": "solid", "color": "#0D99FF"}]})).unwrap();
+    s.execute("variable.createCollection", &json!({"name": "Theme"})).unwrap();
+    s.execute("variable.create", &json!({"collection": "Theme", "name": "accent", "type": "color", "value": "#F24822"})).unwrap();
+    let mut app = FigApp::new(s, Box::new(NoServices));
+    app.ui.style_grid = false;
+    let ctx = crate::framework::headless_context();
+    let mut time = 0.0;
+    open_for_selection(&mut app, StyleSlot::Fill, None);
+    for _ in 0..3 {
+        frame(&ctx, &mut app, &mut time);
+    }
+    let area = ctx.memory(|m| m.area_rect(Id::unique("style_picker_area"))).expect("the picker shows");
+    let fills = |app: &FigApp| format!("{:?}", app.session.doc().unwrap().node(t).unwrap().fills);
+    let (before, undo) = (fills(&app), app.session.ds().unwrap().history.undo.len());
+    // Down the popover, noting each fill a hovered row previews: the style's, then the variable's.
+    let mut previews = std::collections::BTreeSet::new();
+    for y in (area.min.y as i32..area.max.y as i32).step_by(4) {
+        frame_with(&ctx, &mut app, &mut time, vec![egui::Event::PointerMoved(Pos2::new(area.center().x - 40.0, y as f32))]);
+        frame(&ctx, &mut app, &mut time);
+        if figcraft_engine::textpreview::active(&app.session) {
+            previews.insert(fills(&app));
+        }
+    }
+    assert!(previews.len() >= 2 && !previews.contains(&before), "the style and the variable each preview: {previews:?}");
+    assert_eq!(app.session.ds().unwrap().history.undo.len(), undo, "a preview is no edit");
+    frame_with(&ctx, &mut app, &mut time, vec![egui::Event::PointerMoved(Pos2::new(600.0, 600.0))]);
+    frame(&ctx, &mut app, &mut time);
+    assert!(!figcraft_engine::textpreview::active(&app.session));
+    assert_eq!(fills(&app), before);
+}
+
 #[test]
 fn chars_linked_to_several_styles_show_mixed() {
     let (mut s, t) = text_session();

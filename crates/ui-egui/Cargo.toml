@@ -44,6 +44,7 @@ brotli = { workspace = true }
 toml = "1"
 
 [dev-dependencies]
+figcraft-format = { workspace = true, features = ["test-support"] }
 brotli = { workspace = true }
 wat = { workspace = true }
 # Keep the test font features explicit; production uses the same bundled fallback faces.
@@ -52,3 +53,12 @@ egui = { workspace = true, features = ["default_fonts", "monochrome_emoji_fonts"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 craft-update = { workspace = true }
+# The in-app agent: HTTP providers and a worker thread, so desktop only (the browser build shows
+# the panel's setup card through the stub in `panels/layers.rs`).
+figcraft-agent = { workspace = true }
+# Agents in the open window (`src/agents.rs`): the control server the ArtCraft Launcher's switch turns
+# on and off, and the Agents page of Preferences (desktop only).
+craft-automation = { workspace = true, features = ["agents", "ui"] }
+craft-control = { workspace = true }
+# Colour emoji (COLR, sbix, CBDT) in the UI from the system's emoji face; the web build has none.
+craft-ui = { workspace = true, features = ["color_fonts"] }

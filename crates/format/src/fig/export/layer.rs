@@ -331,7 +331,12 @@ impl<'d> Exporter<'d> {
         {
             self.warn("Developer Mode annotations, statuses, resources, measurements and code links were left out");
         }
-        if !n.plugin_data.is_empty() {
+        // The identity a paste records (#2022) and the library key an import leaves on an unlinked
+        // instance (#2442) are FigCraft's own bookkeeping, not plugin data.
+        let own = |k: &str| {
+            matches!(k, "fig.main" | figcraft_doc::FIGMA_MAIN_KEY | figcraft_doc::FIGMA_MAIN_PROPS) || figcraft_doc::FIGMA_IDENTITY_KEYS.contains(&k)
+        };
+        if n.plugin_data.keys().any(|k| !own(k)) {
             self.warn("plugin data was left out");
         }
     }

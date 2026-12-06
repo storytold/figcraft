@@ -52,10 +52,10 @@ pub use cycles::{
     break_component_cycles, check_component_cycles, component_cycle, contains_itself_error, cycle_text, new_cycle, would_contain_itself,
 };
 pub(crate) use diff::keep_inherited_overrides;
-pub use diff::{diff_groups, property_owners, set_boolean_default, variable_groups};
+pub use diff::{diff_groups, property_owners, set_boolean_default, set_value_default, variable_groups};
 pub use guard::{check_override_edit, check_structure_edit, refused_override, unlink_layers};
-pub(crate) use instances::copy_group;
-pub use instances::{PROP_BINDING, copy_in_file, create_instance, create_instance_at, sync_instance};
+pub use instances::{PROP_BINDING, copy_in_file, create_instance, create_instance_at, mains_to_instances, sync_instance};
+pub(crate) use instances::{copy_group, path_map};
 pub use patch::sync_after_edit;
 #[cfg(test)]
 pub(crate) use patch::{FULL_REBUILD, PATCHED};
@@ -76,6 +76,7 @@ pub const OVERRIDE_GROUPS: &[&str] = &[
     "effects",
     "opacity",
     "visible",
+    "locked",
     "name",
     "corners",
     "characters",

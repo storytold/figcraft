@@ -88,7 +88,7 @@ fn html_escape(s: &str) -> String {
 }
 
 /// A layer name in a quoted markup attribute, with line breaks flattened.
-fn attr_escape(s: &str) -> String {
+pub(crate) fn attr_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace(['\n', '\r'], " ")
 }
 

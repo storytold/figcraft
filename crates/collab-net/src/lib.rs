@@ -29,6 +29,8 @@ pub mod throttle;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cert;
 #[cfg(not(target_arch = "wasm32"))]
+mod fetch;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod guest;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod host;
@@ -52,7 +54,7 @@ mod web;
 
 pub use inbox::{Inbox, Waker};
 pub use invite::{Endpoint, Invite, Lookup};
-pub use limits::NetLimits;
+pub use limits::{NetLimits, ProxyRange};
 #[cfg(not(target_arch = "wasm32"))]
 pub use link::{DEFAULT_PORT, NetLink, lan_ip};
 #[cfg(target_arch = "wasm32")]
@@ -79,4 +81,8 @@ mod session_tests;
 #[cfg(test)]
 mod sessions_tests;
 #[cfg(test)]
+mod team_library_tests;
+#[cfg(test)]
 mod tls_tests;
+#[cfg(test)]
+mod upload_progress_tests;

@@ -2,8 +2,8 @@
 //! the reference tool (the expected values are its pixels, within a few levels): a layer in a
 //! blend mode of its own (Normal included) is a group, so its fills blend with each other only and
 //! then lie over the canvas as one, with or without effects; a pass-through frame's fills blend
-//! with what lies under it, shadows or not. Drop shadows blend among themselves, inner shadows
-//! with the fills under them. Plus lighter adds the premultiplied colours and combines the alphas
+//! with what lies under it, shadows or not. A group's drop shadows blend among themselves, a
+//! pass-through frame's with the backdrop; inner shadows blend with the fills under them. Plus lighter adds the premultiplied colours and combines the alphas
 //! as source-over does.
 
 use figcraft_color::{BlendMode, Color, Paint};
@@ -93,6 +93,24 @@ fn drop_shadows_blend_among_themselves_not_with_the_backdrop() {
     // Both shadows over the blue stripe: `D0 + E8 - FF`, grey; the first alone: its own colour.
     assert!(near(px(&pix, 17, 100), [185, 185, 185], 3), "{:?}", px(&pix, 17, 100));
     assert!(near(px(&pix, 100, 37), [232, 232, 232], 3), "{:?}", px(&pix, 100, 37));
+}
+
+/// A clipping frame casting `#A6A6A6` linear-burn shadows (spread 4 all round, a copy 6 to the
+/// left): pass-through, the ring above it burns into the backdrop (blue `2A7FFF` → `00 26 A6`,
+/// light → its own colour less `59`); in a mode of its own (Normal) the shadows blend among
+/// themselves, a grey ring.
+#[test]
+fn a_pass_through_frames_drop_shadows_blend_with_the_backdrop() {
+    let burn = |x: f64, spread| shadow(EffectKind::DropShadow, "A6A6A6", 1.0, (x, 0.0), 0.0, spread, BlendMode::PlusDarker);
+    for (blend, blue, light) in [(BlendMode::PassThrough, [0, 38, 166], [158, 159, 163]), (BlendMode::Normal, [166, 166, 166], [166, 166, 166])] {
+        let (mut d, p) = backdrop();
+        let id = d.create(p, NodeKind::Frame, "L", 20.0, 40.0, 160.0, 120.0).unwrap();
+        let n = d.get_mut(id).unwrap();
+        (n.fills, n.effects, n.blend, n.clip) = (vec![Paint::solid(Color::WHITE)], vec![burn(0.0, 4.0), burn(-6.0, -2.0)], blend, true);
+        let pix = render(&d);
+        assert!(near(px(&pix, 30, 37), blue, 3), "{blend:?}: {:?} over blue", px(&pix, 30, 37));
+        assert!(near(px(&pix, 100, 37), light, 3), "{blend:?}: {:?} over the light backdrop", px(&pix, 100, 37));
+    }
 }
 
 #[test]

@@ -184,7 +184,7 @@ pub fn break_component_cycles(doc: &mut Document) -> Vec<String> {
         let Some(cut) = cut_point(doc, from, to) else { break };
         let name = doc.node(cut).map(|n| n.name.clone()).unwrap_or_default();
         detach_all(doc, cut);
-        rebuild_instances(doc, &BTreeSet::from([from]));
+        rebuild_instances(doc, &BTreeSet::from([from]), None);
         notes.push(format!("\"{name}\" was detached: components can't contain their own instances ({})", cycle_names(doc, &cycle)));
     }
     notes

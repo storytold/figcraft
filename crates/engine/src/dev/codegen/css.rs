@@ -4,7 +4,7 @@ use figcraft_doc::VariableId;
 
 use super::{
     ContentAlign, CrossAlign, Document, EffectKind, LayoutMode, LetterSpacing, LineHeight, MainAlign, Node, NodeId, NodeKind, PADDING, PaintKind,
-    TextAlignH, TextCase, TextDecoration, Variable, css_borders, num,
+    TextAlignH, TextCase, TextDecoration, Variable, WordBreak, css_borders, num,
 };
 
 // ------------------------------------------------------------------ CSS
@@ -359,6 +359,13 @@ fn text_decls(doc: &Document, n: &Node, tx: &figcraft_doc::TextData, t: &mut Tok
         TextAlignH::Center => put("text-align", "center".into()),
         TextAlignH::Right => put("text-align", "right".into()),
         TextAlignH::Justified => put("text-align", "justify".into()),
+    }
+    // What the layer's own wrapping does: words whole, a word wider than the box still breaks.
+    // shortcut: with Chinese or Japanese in the layer there's no rule (CSS would hold those runs
+    // whole too, so the Korean breaks between syllables in a browser); per-run spans would fix it.
+    if tx.word_break == WordBreak::KeepAll && figcraft_text::keep_all_matches_css(&tx.characters) {
+        put("word-break", "keep-all".into());
+        put("overflow-wrap", "break-word".into());
     }
     // CSS has one `text-wrap` per element: written when every paragraph has the same one.
     let wrap = (0..tx.paragraph_count()).map(|p| tx.para_wrap_style(p)).collect::<Vec<_>>();

@@ -14,16 +14,16 @@ use crate::config::Config;
 use crate::store::team::{NO_TEAM, NOT_SHARED};
 use crate::test_util::{Raw, TempDir, config, join, live, publish, pump, session};
 
-fn team(dir: &std::path::Path, access: &str) -> Config {
+pub(crate) fn team(dir: &std::path::Path, access: &str) -> Config {
     Config { open_publish: true, team_files: access.into(), web_url: "https://figcraft.example.com/app/".into(), ..config(dir) }
 }
 
-fn ex(s: &mut figcraft_engine::Session, cmd: &str, p: Value) -> Value {
+pub(crate) fn ex(s: &mut figcraft_engine::Session, cmd: &str, p: Value) -> Value {
     s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"))
 }
 
 /// One request on an open hosting connection that names no file (anyone's).
-fn ask(addr: SocketAddr, req: Admin) -> AdminReply {
+pub(crate) fn ask(addr: SocketAddr, req: Admin) -> AdminReply {
     let mut raw = Raw::connect(addr);
     raw.send(&ClientMsg::OpenHosting(OpenHosting { protocol: PROTOCOL, client_version: "test".into(), file: String::new(), owner: String::new() }));
     assert!(matches!(raw.next(), ServerMsg::Hosting(_)));
@@ -34,7 +34,7 @@ fn ask(addr: SocketAddr, req: Admin) -> AdminReply {
     }
 }
 
-fn listed(addr: SocketAddr) -> (String, Vec<TeamFile>) {
+pub(crate) fn listed(addr: SocketAddr) -> (String, Vec<TeamFile>) {
     match ask(addr, Admin::Team) {
         AdminReply::Team { web, files } => (web, files),
         other => panic!("not a team list: {other:?}"),
@@ -42,7 +42,7 @@ fn listed(addr: SocketAddr) -> (String, Vec<TeamFile>) {
 }
 
 /// The team link of `file`, as a join by the team list asks for it: its token.
-fn team_link(addr: SocketAddr, file: &str) -> Result<String, String> {
+pub(crate) fn team_link(addr: SocketAddr, file: &str) -> Result<String, String> {
     let mut raw = Raw::connect(addr);
     raw.send(&ClientMsg::ResolveTeam(ResolveTeam { protocol: PROTOCOL, client_version: "test".into(), file: file.into() }));
     match raw.next() {

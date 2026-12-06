@@ -306,7 +306,8 @@ pub fn remove_selected_stop(app: &mut FigApp, ctx: &egui::Context) -> bool {
 fn unit_to_screen(app: &FigApp, id: NodeId, u: (f64, f64)) -> Option<Pos2> {
     let doc = app.session.doc().ok()?;
     let n = doc.node(id)?;
-    let p = doc.world_transform(id) * Point::new(u.0 * n.width, u.1 * n.height);
+    let side = figcraft_render::paint::paint_side;
+    let p = doc.world_transform(id) * Point::new(u.0 * side(n.width), u.1 * side(n.height));
     Some(app.to_screen(p.x, p.y))
 }
 
@@ -315,7 +316,8 @@ fn screen_to_unit(app: &FigApp, id: NodeId, s: Pos2) -> Option<(f64, f64)> {
     let n = doc.node(id)?;
     let p = app.to_page(s);
     let l = doc.world_transform(id).inverse() * p;
-    Some((l.x / n.width.max(1e-9), l.y / n.height.max(1e-9)))
+    let side = figcraft_render::paint::paint_side;
+    Some((l.x / side(n.width), l.y / side(n.height)))
 }
 
 /// A gap band between auto layout items (screen space): the prop it edits, its value and the
@@ -876,3 +878,5 @@ mod character_fill_tests;
 mod padding_tests;
 #[cfg(test)]
 mod region_tests;
+#[cfg(test)]
+mod straight_line_tests;

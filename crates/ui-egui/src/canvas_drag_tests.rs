@@ -12,10 +12,12 @@ use serde_json::json;
 use crate::layers_drag_tests::Ui;
 
 /// Frames until the render worker has nothing in flight (a few seconds at most).
-fn settle(u: &mut Ui) {
+pub(crate) fn settle(u: &mut Ui) {
     for _ in 0..300 {
         u.frame(vec![]);
         if u.app.worker.as_ref().is_some_and(|w| !w.in_flight()) {
+            // A render that finished after this frame's poll is still waiting: show it before returning.
+            u.frame(vec![]);
             return;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -123,7 +125,7 @@ fn a_drag_released_off_the_window_ends_where_the_pointer_was_last_seen_and_later
 }
 
 /// A frame with a child, selected, and the screen point of an empty spot in it.
-fn frame_with_child(effects: bool) -> (Ui, figcraft_doc::NodeId, egui::Pos2) {
+pub(crate) fn frame_with_child(effects: bool) -> (Ui, figcraft_doc::NodeId, egui::Pos2) {
     let mut s = Session::new();
     let id = |v: serde_json::Value| figcraft_engine::params::id_of(&v["id"]).unwrap();
     let f = id(s.execute("frame.create", &json!({"x": 100, "y": 100, "width": 300, "height": 200})).unwrap());
@@ -139,7 +141,7 @@ fn frame_with_child(effects: bool) -> (Ui, figcraft_doc::NodeId, egui::Pos2) {
     (u, f, p)
 }
 
-fn drag_frames(u: &mut Ui, p: egui::Pos2, n: u32) {
+pub(crate) fn drag_frames(u: &mut Ui, p: egui::Pos2, n: u32) {
     for k in 1..=n {
         u.frame(vec![Event::PointerMoved(p + vec2(k as f32 * 7.0, k as f32 * 3.0))]);
     }
@@ -184,12 +186,16 @@ fn dragging_a_plain_frame_draws_its_sprite_with_the_outline() {
 }
 
 #[test]
-fn a_frame_with_effects_on_itself_keeps_the_old_path() {
-    let (mut u, _f, p) = frame_with_child(true);
+fn a_frame_with_effects_on_itself_drags_as_a_sprite_with_them() {
+    // Its own effects are drawn into the sprite (#2853): the shadow moves with it.
+    let (mut u, f, p) = frame_with_child(true);
     u.button(p, true);
     drag_frames(&mut u, p, 4);
-    assert!(u.app.canvas.sprite_rect(&u.app).is_none());
-    assert_eq!(u.app.canvas.submitted_skip(), Some(&[][..]));
+    let sprite = u.app.canvas.sprite_rect(&u.app).expect("a sprite");
+    let zoom = u.app.session.ds().unwrap().view.zoom;
+    assert!(f64::from(sprite.height()) > 200.0 * zoom + 8.0, "the shadow below the frame is in it: {sprite:?}");
+    assert_eq!(u.app.canvas.submitted_skip(), Some(&[f][..]));
+    assert_eq!(u.app.canvas.sprite_shown_shift(&u.app), None, "nothing in it reads what lies under it");
     u.button(p + vec2(30.0, 10.0), false);
 }
 
@@ -320,5 +326,40 @@ fn a_page_switch_does_not_keep_the_drags_base_render_as_the_pages_image() {
     assert!(!u.app.canvas.keeps(here), "an image without the dragged layers is not kept");
     u.app.canvas.switch_to(here);
     assert!(!u.app.canvas.has_texture(), "so coming back shows no image until the render lands");
+    u.button(p + vec2(30.0, 10.0), false);
+}
+
+#[test]
+fn a_layer_dragged_under_one_drawn_above_it_keeps_the_stacking_order() {
+    // #3051: the sprite draws above everything, so it stands aside where the layer meets one above it.
+    let (mut u, f, p) = frame_with_child(false);
+    u.app.run("shape.rectangle", json!({"x": 450, "y": 100, "width": 100, "height": 200}));
+    u.app.run("select.set", json!({"ids": [f]}));
+    settle(&mut u);
+    start_drag(&mut u, p);
+    assert_eq!(u.app.canvas.submitted_skip(), Some(&[f][..]), "clear of the layer above: the sprite");
+    // Far enough right that the frame (300 wide, ending at 400) lies under the layer above.
+    let under = u.app.to_screen(350.0 + 150.0, 250.0);
+    let above = egui::Rect::from_two_pos(u.app.to_screen(450.0, 100.0), u.app.to_screen(550.0, 300.0));
+    let clear_of_it = |u: &Ui| u.app.canvas.sprite_rect(&u.app).is_none_or(|r| !r.intersects(above));
+    u.frame(vec![Event::PointerMoved(under)]);
+    assert_eq!(u.app.canvas.submitted_skip(), Some(&[][..]), "under it: the canvas draws the page in order");
+    assert!(clear_of_it(&u), "until that render shows, the sprite waits where it was, not over the layer above");
+    u.frame(vec![Event::PointerMoved(under + vec2(4.0, 0.0))]);
+    assert_eq!(u.app.canvas.submitted_skip(), Some(&[][..]), "not started again in this gesture");
+    assert!(clear_of_it(&u));
+    u.button(under, false);
+}
+
+#[test]
+fn a_layer_already_under_one_drawn_above_it_drags_without_a_sprite() {
+    let (mut u, f, p) = frame_with_child(false);
+    u.app.run("shape.rectangle", json!({"x": 380, "y": 100, "width": 100, "height": 200}));
+    u.app.run("select.set", json!({"ids": [f]}));
+    settle(&mut u);
+    u.button(p, true);
+    drag_frames(&mut u, p, 4);
+    assert!(u.app.canvas.sprite_rect(&u.app).is_none());
+    assert_eq!(u.app.canvas.submitted_skip(), Some(&[][..]));
     u.button(p + vec2(30.0, 10.0), false);
 }

@@ -5,6 +5,11 @@ pub const MAX_CLIPBOARD_PNG_BYTES: usize = 256 * 1024 * 1024;
 
 /// Platform services the app crate provides (file dialogs, clipboard, URLs).
 pub trait Services {
+    /// Where the in-app agent keeps `agents.json` (its providers and API keys): the app's
+    /// settings folder on the desktop. `None` in the browser, which keeps no keys.
+    fn agent_config_path(&self) -> Option<std::path::PathBuf> {
+        None
+    }
     fn pick_open(&mut self, _title: &str, _exts: &[&str]) -> DialogFuture {
         Box::pin(std::future::ready(None))
     }
@@ -48,6 +53,12 @@ pub trait Services {
     fn clipboard_get_text(&mut self) -> Option<String> {
         None
     }
+    /// The system clipboard's text, read without holding up the window: a command that brings no
+    /// paste event (Paste to replace) reads it here. The browser can't read it any other way, and
+    /// where a read waits on the app that copied, that app can be this one.
+    fn clipboard_read_text(&mut self) -> TextFuture {
+        Box::pin(std::future::ready(Ok(self.clipboard_get_text())))
+    }
     fn clipboard_get_html(&mut self) -> Option<String> {
         None
     }
@@ -72,9 +83,19 @@ pub trait Services {
     /// Show the file at `path` in the platform's file manager (Finder, Explorer), selected where the
     /// platform can.
     fn reveal_path(&mut self, _path: &std::path::Path) {}
+    /// Open the image file at `path` in PhotoCraft; false when PhotoCraft can't be started (not
+    /// installed, or a platform that starts no other apps).
+    fn open_in_photocraft(&mut self, _path: &std::path::Path) -> bool {
+        false
+    }
     /// The system asks for reduced motion (its accessibility setting).
     fn reduce_motion(&self) -> bool {
         false
+    }
+    /// The canvas may hide the system pointer under a cursor it draws. Not where the pointer
+    /// wouldn't come back (Wayland without a cursor theme, #1578): it stays beside the drawing.
+    fn can_hide_pointer(&self) -> bool {
+        true
     }
     /// The system asks for the dark interface (the freedesktop colour scheme): for platforms whose
     /// windowing stack doesn't report a theme (winit gives none on Linux and the BSDs).
@@ -86,6 +107,9 @@ pub trait Services {
     /// Keep the preferences now (the installed plugins or their settings changed), as the app
     /// does when it quits.
     fn save_prefs(&mut self, _prefs: &figcraft_engine::Prefs) {}
+    /// A restore of the last session begins (`on`) or has settled: the app keeps a mark meanwhile,
+    /// so a crash on the way starts the next run without restoring.
+    fn restoring(&mut self, _on: bool) {}
     /// The OS or browser language as a tag ("es-ES"), for the "system" language preference.
     fn system_language(&self) -> Option<String> {
         None
@@ -119,6 +143,10 @@ pub enum Delivery {
 }
 
 pub type DialogFuture = Pin<Box<dyn Future<Output = Option<PathBuf>>>>;
+
+/// The clipboard's text once it's read ([`Services::clipboard_read_text`]): `Ok(None)` when it
+/// holds none, `Err` when it couldn't be read (the browser was refused, the read timed out).
+pub type TextFuture = Pin<Box<dyn Future<Output = Result<Option<String>, ()>>>>;
 
 /// A picked file's name and contents ([`Services::pick_open_contents`]); `None` when the picker
 /// was cancelled, `Err` with what to tell the user when the file couldn't be read.
@@ -172,16 +200,15 @@ pub fn save_forgotten_on_open() -> String {
 }
 
 /// What the page says once the browser build stopped on an internal error (in the browser a panic
-/// ends the page): `unsaved` files had unsaved changes and `kept` of them fitted in its storage.
-pub fn browser_stopped(unsaved: usize, kept: usize) -> String {
-    let next = if unsaved == 0 {
-        i18n::tr("Reload the page to start again.")
-    } else if kept >= unsaved {
-        i18n::tr("Reload the page to get your unsaved files back.")
-    } else if kept == 0 {
-        i18n::tr("Your unsaved files were too large for the browser to keep.")
-    } else {
-        i18n::tr("Reload the page to get back the unsaved files the browser had room for.")
+/// ends the page): `unsaved` files had unsaved changes and `kept` of them fitted in its storage
+/// (`None`: the page keeps no copies, as in host mode).
+pub fn browser_stopped(unsaved: usize, kept: Option<usize>) -> String {
+    let next = match kept {
+        _ if unsaved == 0 => i18n::tr("Reload the page to start again."),
+        None => i18n::tr("Unsaved changes were not kept. Reload the page to start again."),
+        Some(kept) if kept >= unsaved => i18n::tr("Reload the page to get your unsaved files back."),
+        Some(0) => i18n::tr("Your unsaved files were too large for the browser to keep."),
+        Some(_) => i18n::tr("Reload the page to get back the unsaved files the browser had room for."),
     };
     format!("{} {next}", i18n::tr("FigCraft stopped because of an internal error."))
 }

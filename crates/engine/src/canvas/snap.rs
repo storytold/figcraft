@@ -4,7 +4,7 @@
 //! guide lines (with spacing labels) for the canvas to draw in red. Vector points also snap to
 //! other points (see `vectoredit::snap`); landing on one shows a marker (a zero-length guide).
 
-use figcraft_doc::{BoardItem, Document, Node, NodeId, NodeKind};
+use figcraft_doc::{BoardItem, Document, HConstraint, Node, NodeId, NodeKind, VConstraint};
 use figcraft_geom::{Affine, Point, Rect, Vec2, transform_rect_bbox};
 use serde::Serialize;
 
@@ -73,6 +73,15 @@ pub struct Targets {
     pub moving: Option<Rect>,
 }
 
+/// Which of a box's sides along one axis stay put while it is resized: its start, its centre and
+/// its end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Held {
+    pub start: bool,
+    pub centre: bool,
+    pub end: bool,
+}
+
 /// A gap along a row: from, to, and where across it is drawn.
 type Gap = (f64, f64, f64);
 
@@ -81,20 +90,75 @@ impl Targets {
     /// layout grids, excluding the moving nodes and their descendants. Inside a rotated frame they
     /// are gathered in its space.
     pub fn gather(doc: &Document, page: NodeId, moving: &[NodeId]) -> Targets {
-        let parent = parent_of(doc, page, moving);
+        Self::gather_inside(doc, page, parent_of(doc, page, moving), moving)
+    }
+
+    /// [`Self::gather`] for resizing `resized`: one frame or section resized on its own also snaps
+    /// to the layers in it, so its edges can be fitted to its content (#3047). `held` says which of
+    /// its sides stay put along x and y; a layer's lines on an axis count only when its constraint
+    /// keeps it where it is there (in a section everything stays). A frame turned or flipped
+    /// against the snap axes, and the layers auto layout places, add none.
+    pub fn gather_for_resize(doc: &Document, page: NodeId, resized: &[NodeId], held: [Held; 2]) -> Targets {
+        let mut t = Self::gather(doc, page, resized);
+        let to = t.space.inverse();
+        let Some(n) = (match resized {
+            [id] => doc.node(*id).filter(|n| always_on_pixels(n)),
+            _ => None,
+        }) else {
+            return t;
+        };
+        let [a, b, c, d, _, _] = (to * doc.world_transform(n.id)).as_coeffs();
+        if b.abs() > 1e-9 || c.abs() > 1e-9 || a <= 0.0 || d <= 0.0 {
+            return t;
+        }
+        let section = matches!(n.kind, NodeKind::Section { .. });
+        for k in n.children.iter().filter_map(|c| doc.node(*c)).filter(|k| k.visible && (n.layout.is_none() || k.child_layout.absolute)) {
+            let r = transform_rect_bbox(to * doc.world_transform(k.id), k.local_rect());
+            if !r.is_finite() {
+                continue;
+            }
+            let stays_x = section
+                || match k.constraints.horizontal {
+                    HConstraint::Left => held[0].start,
+                    HConstraint::Right => held[0].end,
+                    HConstraint::Center => held[0].centre,
+                    HConstraint::LeftRight | HConstraint::Scale => held[0].start && held[0].end,
+                };
+            let stays_y = section
+                || match k.constraints.vertical {
+                    VConstraint::Top => held[1].start,
+                    VConstraint::Bottom => held[1].end,
+                    VConstraint::Center => held[1].centre,
+                    VConstraint::TopBottom | VConstraint::Scale => held[1].start && held[1].end,
+                };
+            if stays_x {
+                t.xs.extend([r.x0, r.center().x, r.x1].map(|x| (x, r.y0, r.y1)));
+            }
+            if stays_y {
+                t.ys.extend([r.y0, r.center().y, r.y1].map(|y| (y, r.x0, r.x1)));
+            }
+        }
+        t
+    }
+
+    /// [`Self::gather`] for layers in `parent` (a layer being drawn there has no node yet).
+    pub fn gather_inside(doc: &Document, page: NodeId, parent: NodeId, moving: &[NodeId]) -> Targets {
         let xf = doc.world_transform(parent);
         let space = if parent != page && !guides::axis_aligned(xf) { xf } else { Affine::IDENTITY };
-        Self::gather_in(doc, page, moving, space)
+        Self::gather_at(doc, page, parent, moving, space)
     }
 
     /// [`Self::gather`] in snap space `space` (page ← snap space; the page's is the identity).
     /// Lines that don't run along its axes are left out.
     pub fn gather_in(doc: &Document, page: NodeId, moving: &[NodeId], space: Affine) -> Targets {
+        Self::gather_at(doc, page, parent_of(doc, page, moving), moving, space)
+    }
+
+    fn gather_at(doc: &Document, page: NodeId, parent: NodeId, moving: &[NodeId], space: Affine) -> Targets {
         let to = space.inverse();
         // A layer's box in snap space.
         let bbox = |id: NodeId| doc.node(id).map(|n| transform_rect_bbox(to * doc.world_transform(id), n.local_rect())).filter(|b| b.is_finite());
         let mut t = Targets { space, moving: moving.iter().filter_map(|m| bbox(*m)).reduce(|a, b| a.union(b)), ..Default::default() };
-        let parent = parent_of(doc, page, moving);
         // The parent frame's own box (and its layout grids).
         if parent != page
             && let Some(b) = bbox(parent)

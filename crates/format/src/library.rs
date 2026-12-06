@@ -17,7 +17,7 @@ use figcraft_doc::{
     ImageData, LibraryAsset, LibraryCollection, LibraryManifest, LibraryStyle, LibraryVariable, NodeId, NodeKind, PublishedLibrary, used_images,
 };
 
-use crate::{FormatError, MAX_MEMBER, Unpacked, from_json, image_data, io_err};
+use crate::{FormatError, MAX_MEMBER, Unpacked, from_json, image_data};
 
 use craft_figcraft_format::library as native;
 
@@ -36,7 +36,7 @@ pub fn is_valid_library_id(id: &str) -> bool {
     native::is_valid_id(id)
 }
 
-fn to_native_manifest(m: &LibraryManifest) -> native::Manifest {
+pub(crate) fn to_native_manifest(m: &LibraryManifest) -> native::Manifest {
     native::Manifest {
         id: m.id.clone(),
         name: m.name.clone(),
@@ -101,21 +101,6 @@ fn from_native_manifest(m: native::Manifest) -> LibraryManifest {
             .map(|v| LibraryVariable { id: v.id, name: v.name, collection: v.collection, kind: v.kind, version: v.version, published: v.published })
             .collect(),
     }
-}
-
-/// Write the published library's entries. `written` are the images already in `images/`.
-pub(crate) fn write(z: &mut craft_figcraft_format::ArchiveWriter, lib: &PublishedLibrary, written: &BTreeSet<&String>) -> Result<(), FormatError> {
-    let already_written = written.iter().map(|hash| (*hash).clone()).collect();
-    let images = lib.doc.images.iter().map(|(hash, image)| (hash.as_str(), image.bytes.as_slice()));
-    native::write_members(
-        z,
-        &to_native_manifest(&lib.manifest),
-        &crate::FiniteValue(&lib.doc),
-        &crate::native_image_index(&lib.doc),
-        &already_written,
-        images,
-    )
-    .map_err(io_err)
 }
 
 /// The published library in an archive (`None` when the file was never published). `own` are

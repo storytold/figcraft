@@ -365,6 +365,22 @@ impl<'a> Exporter<'a> {
                     }
                 }
                 self.place_inner(s, inner);
+                let stroke = |this: &mut Self, s: &mut Surface| {
+                    if !n.has_visible_stroke() {
+                        return;
+                    }
+                    let geom = if is_bool { outline.as_ref().map(|(p, _)| p.clone()) } else { figcraft_doc::geometry::stroke_geometry(n) };
+                    if let Some(g) = geom {
+                        let area = figcraft_render::draw::stroke_area(n, &g, closed);
+                        for p in &n.strokes {
+                            this.fill(s, &area, stroke_rule(n, closed), p, PaintFrame { size: PaintSize { width: w, height: h }, transform: xf });
+                        }
+                    }
+                };
+                let strokes_under = n.strokes_under_children();
+                if strokes_under {
+                    stroke(self, s);
+                }
                 if !is_bool && !n.children.is_empty() {
                     if n.clip && n.kind.is_frame_like() {
                         // Clip content: children outside the frame's outline are cut off (and
@@ -383,14 +399,8 @@ impl<'a> Exporter<'a> {
                         self.children(s, n, xf, depth);
                     }
                 }
-                if n.has_visible_stroke() {
-                    let geom = if is_bool { outline.as_ref().map(|(p, _)| p.clone()) } else { figcraft_doc::geometry::stroke_geometry(n) };
-                    if let Some(g) = geom {
-                        let area = figcraft_render::draw::stroke_area(n, &g, closed);
-                        for p in &n.strokes {
-                            self.fill(s, &area, stroke_rule(n, closed), p, PaintFrame { size: PaintSize { width: w, height: h }, transform: xf });
-                        }
-                    }
+                if !strokes_under {
+                    stroke(self, s);
                 }
             }
         }
@@ -499,8 +509,10 @@ impl<'a> Exporter<'a> {
             let (pw, ph) = (pm.width(), pm.height());
             // Unadjusted RGB images embed their original bytes (JPEG stays JPEG).
             let original = data.filter(|_| img.filters.is_identity() && ink == Ink::Rgb).and_then(|d| {
-                let bytes = krilla::Data::from(d.bytes.clone());
-                match sniff(&d.bytes) {
+                let raw = d.bytes()?;
+                let kind = sniff(&raw);
+                let bytes = krilla::Data::from(raw);
+                match kind {
                     Sniffed::Png => Image::from_png(bytes, true).ok(),
                     Sniffed::Jpeg => Image::from_jpeg(bytes, true).ok(),
                     Sniffed::Gif => Image::from_gif(bytes, true).ok(),

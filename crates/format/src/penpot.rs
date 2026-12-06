@@ -15,8 +15,8 @@ use figcraft_doc::geom::{Affine, BezPath, Shape};
 use figcraft_doc::{
     AutoLayout, Blur, BoolOp, CellAlign, Collection, ContentAlign, CrossAlign, Document, Effect, EffectKind, GridAlign, GridKind, GridTrack, Guide,
     HConstraint, LayoutGrid, LayoutMode, LetterSpacing, LineHeight, MainAlign, MaskType, Mode, NodeId, NodeKind, Shadow, Sizing, StrokeAlign,
-    StrokeCap, StrokeJoin, Style, StyleKind, StyleRun, TextAlignH, TextAutoResize, TextCase, TextData, TextDecoration, TextStyle, VConstraint,
-    Variable, VariableType, VariableValue, VectorNetwork,
+    StrokeCap, StrokeJoin, Style, StyleKind, StyleRun, TextAlignH, TextAlignV, TextAutoResize, TextCase, TextData, TextDecoration, TextStyle,
+    VConstraint, Variable, VariableType, VariableValue, VectorNetwork,
 };
 use serde_json::Value;
 
@@ -1045,6 +1045,7 @@ fn match_instance_tree(
             || a.hanging_list != b.hanging_list
             || a.max_lines != b.max_lines
             || a.features != b.features
+            || a.word_break != b.word_break
             || a.leading_trim != b.leading_trim
             || a.path != b.path
         {
@@ -3253,11 +3254,13 @@ fn settle_text_fills(node: &mut figcraft_doc::Node, typ: &str) {
     if let NodeKind::Text(text) = &mut node.kind
         && let Some(paints) = uniform_text_fills(text)
     {
+        let text: &mut TextData = text;
         node.fills = paints;
         text.style.fills = None;
         for run in &mut text.runs {
             run.style.fills = None;
         }
+        text.runs.retain(|r| r.style != text.style);
     }
     if typ == "text" && node.fills.is_empty() {
         node.fills.push(Paint::solid(Color::BLACK));
@@ -3672,11 +3675,40 @@ fn text_style(v: &Value, base: &TextStyle) -> TextStyle {
     style
 }
 
+/// A text style's derived `Debug` text with every `-0.0` written as `0.0`, so two styles get the
+/// same key exactly when they compare equal: the importer's numbers are finite, and derived
+/// `PartialEq` and `Debug` differ only in that `-0.0 == 0.0` prints differently.
+fn style_key(style: &TextStyle) -> String {
+    let debug = format!("{style:?}");
+    let mut key = String::with_capacity(debug.len());
+    let (mut quoted, mut escaped) = (false, false);
+    for (i, c) in debug.char_indices() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                quoted = false;
+            }
+        } else if c == '"' {
+            quoted = true;
+        } else if c == '-'
+            && let Some(rest) = debug[i + 1..].strip_prefix("0.0")
+            && !rest.starts_with(|n: char| n.is_ascii_digit() || n == 'e')
+        {
+            continue;
+        }
+        key.push(c);
+    }
+    key
+}
+
 /// Penpot nests paragraphs, lines and character runs. Keep runs at Unicode character offsets;
 /// bytes would truncate multibyte characters when the user edits the resulting FigCraft text.
 fn text_node(v: &Value) -> TextData {
     let mut fragments: Vec<(String, Value)> = Vec::new();
-    fn own_style(v: &Value, inherited: &serde_json::Map<String, Value>) -> serde_json::Map<String, Value> {
+    fn own_style(v: &Value, inherited: &serde_json::Map<String, Value>, paragraph_sets_align: bool) -> serde_json::Map<String, Value> {
         // Text formatting can be declared on root, paragraph, span, or leaf.
         // Inherit explicit properties down the tree rather than losing them if
         // the actual text run only contains the `text` field.
@@ -3693,11 +3725,16 @@ fn text_node(v: &Value) -> TextData {
             "letterSpacing",
             "lineHeight",
             "fills",
-            "textAlign",
         ] {
             if let Some(value) = v.get(key) {
                 style.insert(key.into(), value.clone());
             }
+        }
+        // Penpot stores paragraph horizontal alignment on `paragraph` while child spans/leaves
+        // often carry a stale `"textAlign": "left"`. Block child `textAlign` only when the
+        // enclosing paragraph explicitly set its own `textAlign` (not merely inherited from root).
+        if !paragraph_sets_align && let Some(value) = v.get("textAlign") {
+            style.insert("textAlign".into(), value.clone());
         }
         if v.get("fills").is_none() && (v.get("fillColor").is_some() || v.get("fillColorGradient").is_some()) {
             let legacy: serde_json::Map<String, Value> =
@@ -3706,11 +3743,13 @@ fn text_node(v: &Value) -> TextData {
         }
         style
     }
-    fn walk(v: &Value, result: &mut Vec<(String, Value)>, depth: usize, inherited: &serde_json::Map<String, Value>) {
+    fn walk(v: &Value, result: &mut Vec<(String, Value)>, depth: usize, inherited: &serde_json::Map<String, Value>, paragraph_sets_align: bool) {
         if depth >= 64 || result.len() >= 10_000 {
             return;
         }
-        let style = own_style(v, inherited);
+        let is_para = string(v, "type") == Some("paragraph");
+        let style = own_style(v, inherited, paragraph_sets_align);
+        let child_paragraph_sets_align = paragraph_sets_align || (is_para && v.get("textAlign").is_some());
         if let Some(t) = string(v, "text") {
             result.push((t.chars().take(100_000).collect(), Value::Object(style.clone())));
         }
@@ -3720,12 +3759,12 @@ fn text_node(v: &Value) -> TextData {
                 if let Some(ended) = previous.take() {
                     result.push(("\n".into(), Value::Object(ended)));
                 }
-                walk(child, result, depth + 1, &style);
-                previous = Some(own_style(child, &style));
+                walk(child, result, depth + 1, &style, child_paragraph_sets_align);
+                previous = Some(own_style(child, &style, paragraph_sets_align));
             }
         } else {
             for child in list(v, "children") {
-                walk(child, result, depth + 1, &style);
+                walk(child, result, depth + 1, &style, child_paragraph_sets_align);
             }
         }
     }
@@ -3767,32 +3806,59 @@ fn text_node(v: &Value) -> TextData {
                 initial.insert(key.into(), value.clone());
             }
         }
-        walk(root, &mut fragments, 0, &initial);
+        walk(root, &mut fragments, 0, &initial, false);
     }
     let mut result = TextData::new(String::new());
-    // The first run may contain formatting that applies *only* to that run.
-    // Deriving the base style from it would leak e.g. its Bold weight into
-    // unrelated siblings. Only the common root style becomes the base.
-    result.style = text_style(&Value::Object(initial), &result.style);
+    let initial_style = text_style(&Value::Object(initial), &result.style);
     let root_style = fragments.first().map(|(_, s)| s.clone()).unwrap_or_else(|| v.clone());
+
+    // Resolve each fragment once, then promote the dominant (longest character count) style to
+    // `result.style` so Penpot texts whose `root` omits font/size/lineHeight do not leave
+    // `TextData.style` stuck at `Inter 12px` (while still keeping non-dominant runs accurate).
+    let mut resolved: Vec<(String, usize, TextStyle)> = Vec::new();
     let mut current = 0usize;
+    // Keyed by `style_key` (TextStyle has no Hash), so counting stays linear in the fragments
+    // however many distinct styles a file has: (first fragment, characters).
+    let mut counts: std::collections::HashMap<String, (usize, usize)> = std::collections::HashMap::new();
     for (piece, props) in fragments {
         let size = piece.chars().count();
         if size == 0 || current.saturating_add(size) > 100_000 {
             continue;
         }
-        let st = text_style(&props, &result.style);
+        let st = text_style(&props, &initial_style);
+        counts.entry(style_key(&st)).or_insert((resolved.len(), 0)).1 += size;
+        resolved.push((piece, size, st));
+        current += size;
+    }
+    let base_fills = initial_style.fills.clone();
+    let mut base_style = counts
+        .into_values()
+        .max_by_key(|&(first, total)| (total, first))
+        .and_then(|(first, _)| resolved.get(first))
+        .map(|(_, _, st)| st.clone())
+        .unwrap_or(initial_style);
+    // Keep original ancestor fills on the base style so fragments without explicit fills do not
+    // inherit a promoted fragment's color; uniform leaf fills still consolidate in `settle_text_fills`.
+    base_style.fills = base_fills;
+    result.style = base_style;
+    let mut pos = 0usize;
+    for (piece, size, st) in resolved {
         if st != result.style {
-            result.runs.push(StyleRun { start: current, end: current + size, style: st });
+            result.runs.push(StyleRun { start: pos, end: pos + size, style: st });
         }
         result.characters.push_str(&piece);
-        current += size;
+        pos += size;
     }
     result.align_h = match string(&root_style, "textAlign") {
         Some("center") => TextAlignH::Center,
         Some("right") => TextAlignH::Right,
         Some("justify") => TextAlignH::Justified,
         _ => TextAlignH::Left,
+    };
+    result.align_v = match v.get("content").and_then(|root| string(root, "verticalAlign")).or_else(|| string(v, "verticalAlign")) {
+        Some("center") | Some("middle") => TextAlignV::Middle,
+        Some("bottom") => TextAlignV::Bottom,
+        _ => TextAlignV::Top,
     };
     result.auto_resize = match string(v, "growType") {
         Some("fixed") => TextAutoResize::None,
@@ -4213,7 +4279,9 @@ fn paints(
                 // A Penpot image with keepAspectRatio=false stretches the full source
                 // rectangle into the layer. FigCraft's Crop mode with identity UV mapping
                 // is the native, editable representation (Fill would crop the edges).
-                let stretch = image.get("keepAspectRatio").and_then(Value::as_bool) == Some(false);
+                // Penpot writes the flag only when it keeps the aspect ratio, so an omitted
+                // one stretches too.
+                let stretch = image.get("keepAspectRatio").and_then(Value::as_bool) != Some(true);
                 let mut p = Paint::image(hash, if stretch { ImageScaleMode::Crop } else { ImageScaleMode::Fill });
                 if stretch && let PaintKind::Image(ref mut img) = p.kind {
                     img.crop = Some([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
@@ -4629,14 +4697,246 @@ mod tests {
         };
         assert_eq!(text.characters, "Strong normal");
         assert_eq!(text.style.font_family, "Inter");
+        assert_eq!(text.style.font_style, "Bold");
+        assert_eq!(text.style.font_size, 28.0);
         assert_eq!(text.align_h, TextAlignH::Center);
-        assert_eq!(text.runs.len(), 2);
-        assert_eq!((text.runs[0].start, text.runs[0].end), (0, 7));
-        assert_eq!(text.runs[0].style.font_style, "Bold");
-        assert_eq!(text.runs[0].style.font_size, 28.0);
-        assert_eq!((text.runs[1].start, text.runs[1].end), (7, 13));
-        assert_eq!(text.runs[1].style.font_style, "Regular");
-        assert_eq!(text.runs[1].style.font_size, 28.0);
+        assert_eq!(text.style_at(0).font_style, "Bold");
+        assert_eq!(text.style_at(0).font_size, 28.0);
+        assert_eq!(text.style_at(7).font_style, "Regular");
+        assert_eq!(text.style_at(7).font_size, 28.0);
+        assert_eq!(text.runs.len(), 1);
+        assert_eq!((text.runs[0].start, text.runs[0].end), (7, 13));
+    }
+
+    #[test]
+    fn penpot_218_text_reads_vertical_align_preserves_paragraph_align_over_leaf_and_promotes_dominant_style() {
+        let id_center = "cd000000-0000-0000-0000-000000000001";
+        let id_bottom = "cd000000-0000-0000-0000-000000000002";
+        let id_multi = "cd000000-0000-0000-0000-000000000003";
+        let centered = serde_json::json!({
+            "id": id_center, "type": "text", "name": "KeyHint", "x": 0, "y": 0, "width": 88, "height": 22, "growType": "fixed",
+            "content": {
+                "type": "root",
+                "verticalAlign": "center",
+                "children": [{
+                    "type": "paragraph-set",
+                    "children": [{
+                        "type": "paragraph",
+                        "textAlign": "center",
+                        "fontFamily": "Spectral",
+                        "fontSize": "13",
+                        "fontWeight": "700",
+                        "lineHeight": "1.2",
+                        "children": [{
+                            "text": "Nv. 1",
+                            "textAlign": "left",
+                            "fontFamily": "Spectral",
+                            "fontSize": "13",
+                            "fontWeight": "700",
+                            "fills": [{"fillColor": "#f4ead6", "fillOpacity": 1}]
+                        }]
+                    }]
+                }]
+            }
+        });
+        let bottom_right = serde_json::json!({
+            "id": id_bottom, "type": "text", "name": "EventFeed", "x": 0, "y": 0, "width": 300, "height": 40, "growType": "fixed",
+            "content": {
+                "type": "root",
+                "verticalAlign": "bottom",
+                "children": [{
+                    "type": "paragraph-set",
+                    "children": [{
+                        "type": "paragraph",
+                        "textAlign": "right",
+                        "fontFamily": "Spectral",
+                        "fontSize": "15",
+                        "fontWeight": "400",
+                        "children": [{
+                            "text": "+3 Pedra",
+                            "textAlign": "left",
+                            "fontFamily": "Spectral",
+                            "fontSize": "15",
+                            "fontWeight": "400"
+                        }]
+                    }]
+                }]
+            }
+        });
+        let multi = serde_json::json!({
+            "id": id_multi, "type": "text", "name": "RecipeLine", "x": 0, "y": 0, "width": 580, "height": 48, "growType": "fixed",
+            "content": {
+                "type": "root",
+                "verticalAlign": "top",
+                "children": [{
+                    "type": "paragraph-set",
+                    "children": [{
+                        "type": "paragraph",
+                        "textAlign": "left",
+                        "fontFamily": "Spectral",
+                        "fontSize": "13",
+                        "lineHeight": "1.2",
+                        "children": [
+                            {"text": "Completo: ", "fontWeight": "700"},
+                            {"text": "fissuras na máscara R com mistura procedural", "fontWeight": "400"}
+                        ]
+                    }]
+                }]
+            }
+        });
+        let (doc, warnings) = import(&archive_with_shapes(&[(id_center, centered), (id_bottom, bottom_right), (id_multi, multi)])).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let NodeKind::Text(t1) = &doc.nodes().find(|n| n.name == "KeyHint").unwrap().kind else { panic!("expected text") };
+        assert_eq!(t1.align_h, TextAlignH::Center);
+        assert_eq!(t1.align_v, TextAlignV::Middle);
+        assert_eq!(t1.style.font_family, "Spectral");
+        assert_eq!(t1.style.font_size, 13.0);
+        assert_eq!(t1.style.font_style, "Bold");
+        assert!(t1.runs.is_empty());
+
+        let NodeKind::Text(t2) = &doc.nodes().find(|n| n.name == "EventFeed").unwrap().kind else { panic!("expected text") };
+        assert_eq!(t2.align_h, TextAlignH::Right);
+        assert_eq!(t2.align_v, TextAlignV::Bottom);
+        assert_eq!(t2.style.font_family, "Spectral");
+        assert_eq!(t2.style.font_size, 15.0);
+
+        let NodeKind::Text(t3) = &doc.nodes().find(|n| n.name == "RecipeLine").unwrap().kind else { panic!("expected text") };
+        assert_eq!(t3.align_v, TextAlignV::Top);
+        assert_eq!(t3.style.font_family, "Spectral");
+        assert_eq!(t3.style.font_size, 13.0);
+        assert_eq!(t3.style.font_style, "Regular");
+        assert_eq!(t3.runs.len(), 1);
+        assert_eq!((t3.runs[0].start, t3.runs[0].end), (0, 10));
+        assert_eq!(t3.runs[0].style.font_style, "Bold");
+
+        // Round-trip back through Penpot export preserves align_v, align_h, and dominant style.
+        let exported = export::export(&doc).unwrap().0;
+        let (reimported, re_warnings) = import(&exported).unwrap();
+        assert!(re_warnings.is_empty(), "{re_warnings:?}");
+        let NodeKind::Text(rt1) = &reimported.nodes().find(|n| n.name == "KeyHint").unwrap().kind else { panic!("expected text") };
+        assert_eq!((rt1.align_h, rt1.align_v), (TextAlignH::Center, TextAlignV::Middle));
+        assert_eq!((rt1.style.font_family.as_str(), rt1.style.font_size), ("Spectral", 13.0));
+        let NodeKind::Text(rt2) = &reimported.nodes().find(|n| n.name == "EventFeed").unwrap().kind else { panic!("expected text") };
+        assert_eq!((rt2.align_h, rt2.align_v), (TextAlignH::Right, TextAlignV::Bottom));
+    }
+
+    #[test]
+    fn root_text_align_does_not_suppress_leaf_alignment() {
+        let id = "cd000000-0000-0000-0000-000000000005";
+        let shape = serde_json::json!({
+            "id": id, "type": "text", "name": "RootAlignLeafOverride", "x": 0, "y": 0, "width": 120, "height": 24,
+            "content": {
+                "type": "root",
+                "textAlign": "left",
+                "children": [{
+                    "type": "paragraph-set",
+                    "children": [{
+                        "type": "paragraph",
+                        "children": [{"text": "Centered", "textAlign": "center", "fontFamily": "Spectral", "fontSize": "14"}]
+                    }]
+                }]
+            }
+        });
+        let (doc, warnings) = import(&archive_with_shapes(&[(id, shape)])).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let NodeKind::Text(t) = &doc.nodes().find(|n| n.name == "RootAlignLeafOverride").unwrap().kind else { panic!("expected text") };
+        assert_eq!(t.align_h, TextAlignH::Center);
+    }
+
+    #[test]
+    fn dominant_style_promotion_preserves_unset_fragment_fills() {
+        let id_mixed = "cd000000-0000-0000-0000-000000000006";
+        let id_uniform = "cd000000-0000-0000-0000-000000000007";
+        let mixed = serde_json::json!({
+            "id": id_mixed, "type": "text", "name": "MixedFillText", "x": 0, "y": 0, "width": 120, "height": 24,
+            "content": {
+                "type": "root",
+                "children": [{
+                    "type": "paragraph-set",
+                    "children": [{
+                        "type": "paragraph",
+                        "fontFamily": "Spectral",
+                        "fontSize": "16",
+                        "children": [
+                            {"text": "Red", "fills": [{"fillColor": "#FF0000", "fillOpacity": 1.0}]},
+                            {"text": "X"}
+                        ]
+                    }]
+                }]
+            }
+        });
+        let uniform = serde_json::json!({
+            "id": id_uniform, "type": "text", "name": "UniformFillText", "x": 0, "y": 40, "width": 120, "height": 24,
+            "content": {
+                "type": "root",
+                "children": [{
+                    "type": "paragraph-set",
+                    "children": [{
+                        "type": "paragraph",
+                        "fontFamily": "Spectral",
+                        "fontSize": "16",
+                        "children": [
+                            {"text": "AllRed", "fills": [{"fillColor": "#FF0000", "fillOpacity": 1.0}]}
+                        ]
+                    }]
+                }]
+            }
+        });
+        let (doc, warnings) = import(&archive_with_shapes(&[(id_mixed, mixed), (id_uniform, uniform)])).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let mixed_node = doc.nodes().find(|n| n.name == "MixedFillText").unwrap();
+        assert_eq!(mixed_node.fills, vec![Paint::solid(Color::BLACK)]);
+        let NodeKind::Text(tm) = &mixed_node.kind else { panic!("expected text") };
+        assert_eq!(tm.style.font_family, "Spectral");
+        assert_eq!(tm.style.font_size, 16.0);
+        assert!(tm.style.fills.is_none());
+        assert_eq!(tm.runs.len(), 1);
+        assert_eq!((tm.runs[0].start, tm.runs[0].end), (0, 3));
+        assert_eq!(tm.runs[0].style.fills, Some(vec![Paint::solid(Color::from_hex("#FF0000").unwrap())]));
+
+        let uniform_node = doc.nodes().find(|n| n.name == "UniformFillText").unwrap();
+        assert_eq!(uniform_node.fills, vec![Paint::solid(Color::from_hex("#FF0000").unwrap())]);
+        let NodeKind::Text(tu) = &uniform_node.kind else { panic!("expected text") };
+        assert_eq!(tu.style.font_family, "Spectral");
+        assert!(tu.style.fills.is_none());
+        assert!(tu.runs.is_empty(), "uniform leaf fills consolidate onto node without leaving redundant runs");
+    }
+
+    #[test]
+    fn penpot_text_with_thousands_of_distinct_styles_keeps_the_longest_as_base() {
+        let id = "cd000000-0000-0000-0000-000000000004";
+        let mut leaves: Vec<Value> =
+            (0..5_000).map(|i| serde_json::json!({"text": "x", "fontSize": format!("{}", 10.0 + f64::from(i) / 100.0)})).collect();
+        leaves.insert(2_500, serde_json::json!({"text": "dominant run", "fontSize": "99"}));
+        let shape = serde_json::json!({
+            "id": id, "type": "text", "name": "ManyStyles", "x": 0, "y": 0, "width": 100, "height": 20,
+            "content": {"type": "root", "children": [{"type": "paragraph-set", "children": [{"type": "paragraph", "children": leaves}]}]}
+        });
+        let (doc, _) = import(&archive_with_shapes(&[(id, shape)])).unwrap();
+        let NodeKind::Text(t) = &doc.nodes().find(|n| n.name == "ManyStyles").unwrap().kind else { panic!("expected text") };
+        assert_eq!(t.style.font_size, 99.0);
+        assert_eq!(t.runs.len(), 5_000);
+        assert!(t.runs.iter().all(|r| r.style.font_size < 99.0));
+    }
+
+    #[test]
+    fn penpot_text_counts_negative_and_positive_zero_as_one_style() {
+        let id = "cd000000-0000-0000-0000-000000000005";
+        let shape = serde_json::json!({
+            "id": id, "type": "text", "name": "SignedZero", "x": 0, "y": 0, "width": 100, "height": 20,
+            "content": {"type": "root", "children": [{"type": "paragraph-set", "children": [{"type": "paragraph", "children": [
+                {"text": "aaaaa", "fontSize": "20", "letterSpacing": "0"},
+                {"text": "bbbbbbb", "fontSize": "30", "letterSpacing": "0"},
+                {"text": "ccccc", "fontSize": "20", "letterSpacing": "-0"}
+            ]}]}]}
+        });
+        let (doc, _) = import(&archive_with_shapes(&[(id, shape)])).unwrap();
+        let NodeKind::Text(t) = &doc.nodes().find(|n| n.name == "SignedZero").unwrap().kind else { panic!("expected text") };
+        // The two zero-spaced size-20 pieces (10 characters) outweigh the size-30 one (7).
+        assert_eq!(t.style.font_size, 20.0);
+        assert_eq!(t.runs.len(), 1);
     }
 
     #[test]
@@ -4769,6 +5069,8 @@ mod tests {
         let file = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
         let page = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
         let shape = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+        let omitted = "cccccccc-cccc-cccc-cccc-ccccccccccc1";
+        let kept = "cccccccc-cccc-cccc-cccc-ccccccccccc2";
         let media = "dddddddd-dddd-dddd-dddd-dddddddddddd";
         let object = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee";
         let entries: Vec<(String, Vec<u8>)> = vec![
@@ -4789,7 +5091,23 @@ mod tests {
             (
                 format!("files/{file}/pages/{page}/{ROOT_ID}.json"),
                 serde_json::to_vec(&serde_json::json!({
-                    "id":ROOT_ID,"type":"frame","shapes":[shape]
+                    "id":ROOT_ID,"type":"frame","shapes":[shape, omitted, kept]
+                }))
+                .unwrap(),
+            ),
+            (
+                format!("files/{file}/pages/{page}/{omitted}.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "id":omitted,"type":"rect","name":"Omitted","width":320,"height":200,
+                    "fills":[{"fillImage":{"id":media,"width":1,"height":1},"fillOpacity":1}]
+                }))
+                .unwrap(),
+            ),
+            (
+                format!("files/{file}/pages/{page}/{kept}.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "id":kept,"type":"rect","name":"Kept","width":320,"height":200,
+                    "fills":[{"fillImage":{"id":media,"width":1,"height":1,"keepAspectRatio":true},"fillOpacity":1}]
                 }))
                 .unwrap(),
             ),
@@ -4819,9 +5137,16 @@ mod tests {
         let (doc, warnings) = import(&bytes).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(doc.images.len(), 1);
-        let node = doc.nodes().find(|n| n.name == "Stretched").unwrap();
-        assert!(matches!(node.fills.first().map(|p| &p.kind), Some(PaintKind::Image(img))
-            if img.scale_mode == ImageScaleMode::Crop && img.crop == Some([1.0,0.0,0.0,1.0,0.0,0.0])));
+        for name in ["Stretched", "Omitted"] {
+            let node = doc.nodes().find(|n| n.name == name).unwrap();
+            assert!(
+                matches!(node.fills.first().map(|p| &p.kind), Some(PaintKind::Image(img))
+                if img.scale_mode == ImageScaleMode::Crop && img.crop == Some([1.0,0.0,0.0,1.0,0.0,0.0])),
+                "{name}"
+            );
+        }
+        let node = doc.nodes().find(|n| n.name == "Kept").unwrap();
+        assert!(matches!(node.fills.first().map(|p| &p.kind), Some(PaintKind::Image(img)) if img.scale_mode == ImageScaleMode::Fill));
         assert!(doc.validate().is_empty());
     }
 
@@ -4867,7 +5192,7 @@ mod tests {
             let PaintKind::Image(image) = &layer.fills[0].kind else {
                 panic!("expected an image fill for {name}");
             };
-            assert_eq!(doc.images[&image.image].bytes.as_slice(), bytes.as_slice(), "{name} should use its own file's image");
+            assert_eq!(doc.images[&image.image].bytes().unwrap().as_slice(), bytes.as_slice(), "{name} should use its own file's image");
         }
     }
 
@@ -5791,6 +6116,8 @@ mod tests {
         let n = doc.nodes().find(|n| n.name == "Styled").unwrap();
         if let NodeKind::Text(t) = &n.kind {
             assert_eq!(t.characters, "á😀B");
+            assert_eq!(t.style.font_family, "Inter");
+            assert_eq!(t.style.font_size, 20.0);
             assert_eq!(t.runs.len(), 2);
             assert_eq!((t.runs[0].start, t.runs[0].end), (0, 2));
             assert_eq!(t.runs[0].style.font_size, 20.0);

@@ -21,10 +21,10 @@ use crate::theme::{COMPONENT, Tokens, regular, semibold};
 use crate::widgets::{self, Edit, FIELD_H, FieldEdit, Lead, PAD};
 use crate::{FigApp, RightTab};
 
-mod effects;
+pub(crate) mod effects;
 mod inspect;
 mod menu;
-mod paints;
+pub(crate) mod paints;
 mod stroke;
 
 pub(crate) use effects::effect_open;
@@ -38,7 +38,10 @@ pub(crate) use menu::preview_blend;
 pub use menu::{blend_menu, context_popup, menu_check, menu_icon_item, menu_item, menu_item_beside_checks, menu_item_with, menu_popup, menu_row};
 pub(crate) use menu::{block, menu_row_lit, menu_style, row, row_rect};
 use paints::{appearance, page_variable_modes, paints, variable_modes};
-pub(crate) use stroke::{CAP_ART_W, cap_art, join_label};
+#[cfg(test)]
+pub(crate) use stroke::open_settings as open_stroke_settings;
+pub(crate) use stroke::{CAP_ART_W, Settings as StrokeSettings, cap_art, join_label};
+pub use stroke::{close_settings as close_stroke_settings, show as show_stroke_settings};
 
 /// Common value of `f` across `ids` (None when mixed or empty).
 pub(crate) fn common<T: PartialEq + Clone>(doc: &Document, ids: &[NodeId], f: impl Fn(&Node) -> T) -> Option<T> {
@@ -120,6 +123,11 @@ impl FigApp {
 /// menu, then route the scroll area to comments, frame presets, design, prototype or inspect.
 pub fn right_panel(app: &mut FigApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
+    // Motion mode replaces the right panel with the animation inspector.
+    if app.ui.motion_open {
+        crate::motion::inspector::panel(app, ui, ui.max_rect(), &t);
+        return;
+    }
     // The panel's edge, drawn here: the frame has no stroke (a stroke counts as margin and would
     // take 1 pt off each side of the panel (240 pt by default)).
     let edge = ui.max_rect();
@@ -300,6 +308,9 @@ fn design(app: &mut FigApp, ui: &mut Ui) {
     crate::selection_cache::show(&shown, &sel);
     header(app, ui, &shown, &sel);
     widgets::separator(ui);
+    if crate::mind_outline::section(app, ui, &shown, &sel) {
+        widgets::separator(ui);
+    }
     // Editing a vector with points selected, the points' fields stand in for the layer's position
     // and dimensions.
     let points_selected = vector_edit.as_ref().is_some_and(|ve| !ve.vertices.is_empty() || !ve.segments.is_empty());
@@ -332,9 +343,9 @@ fn design(app: &mut FigApp, ui: &mut Ui) {
         crate::typography::typography(app, ui, &shown, &sel);
         widgets::separator(ui);
     }
-    paints(app, ui, &shown, &sel, true);
+    paints(app, ui, &shown, &sel, true, None);
     widgets::separator(ui);
-    paints(app, ui, &shown, &sel, false);
+    paints(app, ui, &shown, &sel, false, None);
     widgets::separator(ui);
     effects(app, ui, &shown, &sel);
     widgets::separator(ui);
@@ -365,7 +376,9 @@ fn page_section(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
         let (sw, opacity) =
             widgets::paint_field(ui, Id::unique("pagebg_swatch"), Id::unique("pagebg_a"), &p, ui.available_width(), |child, text_r| {
                 if let Some(name) = &bound {
-                    crate::variable_ui::paint_chip(app, child, &[page], "background", name, text_r, Id::unique("pagebg_bound"));
+                    if crate::variable_ui::paint_chip(app, child, &[page], "background", name, text_r, Id::unique("pagebg_bound")) {
+                        crate::variable_ui::open(child, &[page], "background", VariableType::Color, text_r.left_bottom());
+                    }
                     return;
                 }
                 hex_area = Some(text_r);

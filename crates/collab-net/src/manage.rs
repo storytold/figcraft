@@ -128,15 +128,20 @@ pub fn share(
     Ok(Some(shared(server, file, links, codes)))
 }
 
-/// Send one library request about the file behind share link `link`; the reply. Fails when the
-/// link isn't one, the server can't be reached or refuses the link (a request it can't do is a
+/// Send one library request about the file behind share link `link` (or a file of a server's team
+/// list: the server is asked for its link first); the reply. Fails when the link isn't one, the
+/// server can't be reached or refuses the link (a request it can't do is a
 /// [`LibraryReply::Failed`] reply). Never echoes the link.
 pub fn library(link: &str, req: LibraryReq, limits: &NetLimits, timeout: Duration) -> Result<LibraryReply, String> {
     let lib = |m: ServerMsg| match m {
         ServerMsg::Library(r) => Some(*r),
         _ => None,
     };
-    let invite = Invite::parse(link)?;
+    let (mut invite, team) = Invite::parse_library(link)?;
+    if team {
+        let (file, token) = resolve(&invite, &Lookup::Team, limits, timeout)?;
+        invite = invite.with_team_token(&file, token)?;
+    }
     let open = OpenLibrary { protocol: PROTOCOL, file: invite.file, token: invite.token, client_version: message::client_version() };
     let mut ws = connect(&invite.server, limits, timeout)?;
     send(&mut ws, &ClientMsg::OpenLibrary(open))?;
@@ -200,6 +205,7 @@ fn close(mut ws: Ws) {
 
 fn send(ws: &mut Ws, msg: &ClientMsg) -> Result<(), String> {
     let bytes = message::encode(msg).map_err(|e| e.to_string())?;
+    crate::net::queued(bytes.len());
     ws.send(Message::Binary(Bytes::from(bytes))).map_err(|e| format!("the connection to the server dropped ({e})"))
 }
 

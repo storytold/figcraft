@@ -15,6 +15,7 @@ use crate::library::{
     Pending, Selection, absolute_path, accept_updates, asset_root, default_selection, find_link, import, import_styles, import_variables,
     is_remote_variable, pending, prune, publish, publishable, published_collections, published_variables,
 };
+use crate::library_relink::{matches, relink, unlinked};
 use crate::library_server::{archive, is_server_link, read_archive, shown_path};
 use crate::live::{NetReply, NetRequest, PublishOptions};
 use crate::params::{boolean, get, id_of, num, req_string, string};
@@ -32,7 +33,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.publish",
             "Publish library",
-            "{description?, include? [component/set ids, style ids, variable collection ids or names: exactly these], exclude? [same]}  publishes this file's components, component sets, styles and variable collections (by default all but names starting with . or _, or what the last publish offered; variables hidden from publishing stay out unless something published uses them) as a new library version; save the file so other files see it",
+            "{description?, include? [component/set ids, style ids, variable collection ids or names: exactly these; refused when it leaves out one the last version offered that `exclude` doesn't name], exclude? [same; also what stops being offered]}  publishes this file's components, component sets, styles and variable collections (by default all but names starting with . or _, or what the last publish offered; variables hidden from publishing stay out unless something published uses them) as a new library version; save the file so other files see it",
             true,
             publish_cmd
         ),
@@ -53,7 +54,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.add",
             "Add library",
-            "{path (.figcraft file published as a library, or a share link of a file on a server: a view link is enough)}",
+            "{path (.figcraft file published as a library, or a share link of a file on a server: a view link is enough; or the file's team-list link, figcraft://join?…&team=1, which keeps no token in the document)}",
             true,
             add
         ),
@@ -98,6 +99,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "{ids? [library ids; all when omitted]}  pulls updated components, styles, variable collections and variables in (instances keep their overrides; bound layers follow)",
             true,
             accept
+        ),
+        spec!(
+            "library.relink",
+            "Link instances to library",
+            "{library? (an enabled library: id, name or path; all enabled ones when omitted)}  makes each frame an import left for an instance of a library component (it keeps that component's key) an instance of the library's component with that key, copied in (overrides found by comparing values) → {linked, unlinked (frames still waiting: no enabled library has their component), skipped: [{id, name, error}] (enabled libraries that couldn't be read)}",
+            true,
+            relink_cmd
         ),
         spec!(
             "library.place",
@@ -320,11 +328,51 @@ fn publish_args(cmd: &str, doc: &Document, p: &Value, prev: Option<&LibraryManif
     };
     let mut sel = if get(p, "include").is_some() { pick("include")? } else { default_selection(doc, prev) };
     let x = pick("exclude")?;
+    // An asset the last version offered stops being offered only when `exclude` names it: an
+    // `include` that lists one changed component would otherwise take every other component,
+    // style and collection out of the library.
+    if get(p, "include").is_some()
+        && let Some(prev) = prev
+    {
+        let left_out = withdrawn(doc, prev, &all, &sel, &x);
+        if !left_out.is_empty() {
+            return Err(bad(
+                cmd,
+                format!(
+                    "the last version offered {} that `include` leaves out: add their ids (in brackets) to `include` to keep offering them, or to `exclude` to stop",
+                    left_out.join(", ")
+                ),
+            ));
+        }
+    }
     sel.components.retain(|c| !x.components.contains(c));
     sel.styles.retain(|s| !x.styles.contains(s));
     sel.collections.retain(|c| !x.collections.contains(c));
     let description = string(p, "description").map(|d| d.trim().chars().take(MAX_DESCRIPTION).collect());
     Ok((sel, description))
+}
+
+/// The assets `prev` offered that are still publishable (`all`) and not hidden, but neither `sel`
+/// nor `exclude` lists: each `"name" (id)`, its name as `doc` has it now and its id as `include` and
+/// `exclude` take it. The id, since a name can be shared or read as a style or collection id.
+fn withdrawn(doc: &Document, prev: &LibraryManifest, all: &Selection, sel: &Selection, exclude: &Selection) -> Vec<String> {
+    let shown = |name: Option<&str>, id: Value| name.filter(|n| !crate::library::hidden_name(n)).map(|n| format!("\"{n}\" ({id})"));
+    let components = prev
+        .components
+        .iter()
+        .filter(|a| a.published && all.components.contains(&a.id) && !sel.components.contains(&a.id) && !exclude.components.contains(&a.id))
+        .filter_map(|a| shown(doc.node(a.id).map(|n| n.name.as_str()), json!(a.id.0)));
+    let styles = prev
+        .styles
+        .iter()
+        .filter(|st| st.published && all.styles.contains(&st.id) && !sel.styles.contains(&st.id) && !exclude.styles.contains(&st.id))
+        .filter_map(|st| shown(doc.style(&st.id).map(|x| x.name.as_str()), json!(st.id)));
+    let collections = prev
+        .collections
+        .iter()
+        .filter(|c| c.published && all.collections.contains(&c.id) && !sel.collections.contains(&c.id) && !exclude.collections.contains(&c.id))
+        .filter_map(|c| shown(doc.variables.collection_by_id(&c.id).map(|x| x.name.as_str()), json!(c.id)));
+    components.chain(styles).chain(collections).collect()
 }
 
 /// What a publish answers.
@@ -812,6 +860,38 @@ fn accept(s: &mut Session, p: &Value) -> Result<Value> {
         "variables": done.variables.len(),
         "skipped": skipped,
     }))
+}
+
+fn relink_cmd(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "library.relink";
+    let named = string(p, "library");
+    let links: Vec<LibraryLink> = match &named {
+        Some(k) => vec![find_link(s.doc()?, k).cloned().ok_or_else(|| bad(cmd, format!("no enabled library `{k}` (library.add enables one)")))?],
+        None if s.doc()?.libraries.enabled.is_empty() => {
+            return Err(EngineError::Disabled(cmd.into(), "no library is enabled: add the library file first (library.add)".into()));
+        }
+        None => s.doc()?.libraries.enabled.clone(),
+    };
+    let (mut linked, mut skipped) = (0, Vec::new());
+    for l in links {
+        if unlinked(s.doc()?) == 0 {
+            break;
+        }
+        let lib = match library(s, cmd, &json!({"library": l.id})) {
+            Ok((_, lib)) => lib,
+            Err(e) if named.is_none() => {
+                skipped.push(json!({"id": l.id, "name": l.name, "error": e.to_string()}));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        // Untouched unless something links, so a run that links nothing is no undo step.
+        let found = matches(s.doc()?, &lib);
+        if !found.is_empty() {
+            linked += relink(s.doc_mut()?, &lib, found)?;
+        }
+    }
+    Ok(json!({"linked": linked, "unlinked": unlinked(s.doc()?), "skipped": skipped}))
 }
 
 fn place(s: &mut Session, p: &Value) -> Result<Value> {

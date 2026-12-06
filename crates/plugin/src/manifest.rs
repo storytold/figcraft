@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 /// The manifest's file name.
 pub const MANIFEST_FILE: &str = "figcraft-plugin.json";
 /// The plugin API version this build implements (`api` in the manifest).
-pub const API_VERSION: u32 = 7;
+pub const API_VERSION: u32 = 9;
 /// Largest manifest read.
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 
@@ -20,6 +20,8 @@ const MAX_COMMANDS: usize = 64;
 const MAX_PARAMS: usize = 32;
 const MAX_OPTIONS: usize = 64;
 const MAX_ALLOW: usize = 256;
+/// Most hosts a plugin may ask to reach.
+const MAX_HOSTS: usize = 16;
 /// Largest panel spec a plugin may show (images included, as base64), and its most controls.
 pub const MAX_PANEL_BYTES: usize = 1024 * 1024;
 /// Largest image in a panel (its file's bytes).
@@ -45,7 +47,8 @@ pub struct Manifest {
     /// The WebAssembly module, relative to the manifest (`plugin.wasm`).
     pub main: String,
     /// The plugin API version the plugin was written for (1 when not given; panels and settings
-    /// need 2, widgets 3, `saveFile`, widget fields and property menus 4).
+    /// need 2, widgets 3, `saveFile`, widget fields and property menus 4, the time 7, `libraries` 8,
+    /// `network` 9).
     #[serde(default = "api_version", deserialize_with = "api_from_number_or_string")]
     pub api: u32,
     #[serde(default)]
@@ -97,6 +100,86 @@ pub struct Permissions {
     /// never sees a path.
     #[serde(default, rename = "saveFile", skip_serializing_if = "std::ops::Not::not")]
     pub save_file: bool,
+    /// API 8: libraries the plugin ships, by file name in its `assets` folder (`.figcraft` files),
+    /// which it may enable in the open file with `library.add` (allowed by this list even when
+    /// `commands` leaves it out; needs `write` access). No other library, and no path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub libraries: Vec<String>,
+    /// API 9: the web hosts the plugin may read from with `http_request` (HTTPS only, through
+    /// FigCraft). Without it, a plugin reaches no network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<Network>,
+}
+
+/// `permissions.network`: exact host names and the HTTP methods a plugin may use on them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Network {
+    /// Exact host names (`catalogue.example.org`): no wildcards, ports, schemes or paths.
+    #[serde(rename = "allowedDomains")]
+    pub allowed_domains: Vec<String>,
+    /// `GET` and `HEAD` (`GET` when none is given).
+    #[serde(default)]
+    pub methods: Vec<String>,
+}
+
+impl Network {
+    /// Why `url` with `method` isn't one this permission admits, if it isn't: HTTPS to one of the
+    /// hosts exactly, on the default port, without user info.
+    pub fn refusal(&self, method: &str, url: &str) -> Option<String> {
+        if !self.methods.iter().any(|m| m == method) {
+            return Some(format!("`{}` isn't one of the methods asked for ({})", truncate(method), self.methods.join(", ")));
+        }
+        let Some(rest) = url.get(..8).filter(|s| s.eq_ignore_ascii_case("https://")).map(|_| &url[8..]) else {
+            return Some("only https:// addresses can be requested".into());
+        };
+        if url.len() > 2048 || url.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\') {
+            return Some("not a usable address".into());
+        }
+        let host = rest.split(['/', '?', '#']).next().unwrap_or_default().to_ascii_lowercase();
+        if self.allowed_domains.contains(&host) {
+            return None;
+        }
+        // A port, user info or another host: only the exact names shown at install.
+        Some(format!("`{}` isn't one of the hosts asked for ({})", truncate(&host), self.allowed_domains.join(", ")))
+    }
+
+    /// Lower-case the hosts and methods (`GET` when none) and check them.
+    fn check(&mut self) -> Result<(), String> {
+        if self.allowed_domains.is_empty() || self.allowed_domains.len() > MAX_HOSTS {
+            return Err(format!("`permissions.network.allowedDomains` needs 1–{MAX_HOSTS} host names"));
+        }
+        for d in &mut self.allowed_domains {
+            *d = d.trim().to_ascii_lowercase();
+            let label = |l: &str| {
+                !l.is_empty()
+                    && l.len() <= 63
+                    && !l.starts_with('-')
+                    && !l.ends_with('-')
+                    && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            };
+            // A name, not an address: its last label has a letter (so `10.0.0.5` isn't one).
+            let named = d.rsplit('.').next().is_some_and(|tld| tld.bytes().any(|b| b.is_ascii_alphabetic()));
+            if d.len() > 253 || !d.contains('.') || !named || !d.split('.').all(label) {
+                return Err(format!(
+                    "`{}` in `permissions.network.allowedDomains` isn't an exact host name like catalogue.example.org (no wildcards, ports or paths)",
+                    truncate(d)
+                ));
+            }
+        }
+        if self.methods.is_empty() {
+            self.methods.push("GET".into());
+        }
+        for m in &mut self.methods {
+            *m = m.trim().to_ascii_uppercase();
+            if !matches!(m.as_str(), "GET" | "HEAD") {
+                return Err(format!("`{}` in `permissions.network.methods`: plugins may only read (GET, HEAD)", truncate(m)));
+            }
+        }
+        match first_duplicate(self.allowed_domains.iter().chain(&self.methods).map(String::as_str)) {
+            Some(dup) => Err(format!("`{}` is in `permissions.network` twice", truncate(dup))),
+            None => Ok(()),
+        }
+    }
 }
 
 impl Permissions {
@@ -329,6 +412,33 @@ impl Manifest {
         }
     }
 
+    /// `permissions.libraries`: API 8, a few plain `.figcraft` file names of the plugin's assets.
+    fn check_libraries(&self) -> Result<(), String> {
+        let libs = &self.permissions.libraries;
+        if libs.is_empty() {
+            return Ok(());
+        }
+        if self.api < 8 {
+            return Err("libraries need plugin API 8 (`\"api\": 8`)".into());
+        }
+        if self.permissions.access != Access::Write {
+            return Err("enabling libraries edits the file: `permissions.libraries` needs `\"access\": \"write\"`".into());
+        }
+        if libs.len() > crate::bundle::MAX_ASSETS {
+            return Err(format!("more than {} entries in `permissions.libraries`", crate::bundle::MAX_ASSETS));
+        }
+        for l in libs {
+            crate::bundle::check_asset_name(l)
+                .ok()
+                .filter(|()| l.to_ascii_lowercase().ends_with(".figcraft"))
+                .ok_or_else(|| format!("`{}` in `permissions.libraries` isn't a .figcraft file name of the plugin's assets", truncate(l)))?;
+        }
+        match first_duplicate(libs.iter().map(String::as_str)) {
+            Some(dup) => Err(format!("`{}` is in `permissions.libraries` twice", truncate(dup))),
+            None => Ok(()),
+        }
+    }
+
     /// Check every field and fill in the defaults (a `run` command when there is none).
     fn validated(mut self) -> Result<Manifest, String> {
         self.check().map_err(|e| format!("manifest: {e}"))?;
@@ -362,6 +472,13 @@ impl Manifest {
         }
         if self.permissions.save_file && self.api < 4 {
             return Err("saveFile needs plugin API 4 (`\"api\": 4`)".into());
+        }
+        self.check_libraries()?;
+        if let Some(net) = &mut self.permissions.network {
+            if self.api < 9 {
+                return Err("network access needs plugin API 9 (`\"api\": 9`)".into());
+            }
+            net.check()?;
         }
         if self.commands.is_empty() && !self.widget {
             self.commands.push(PluginCommand { id: "run".into(), label: "Run".into(), params: Vec::new() });
@@ -401,8 +518,21 @@ impl Manifest {
 pub struct Panel {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
+    /// Where it shows; an older FigCraft ignores it and floats the panel.
+    #[serde(default)]
+    pub placement: Placement,
     #[serde(default)]
     pub controls: Vec<Param>,
+}
+
+/// Where a plugin's panel shows: a floating window over the canvas, or docked in the left
+/// sidebar, beside the File and Assets tabs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Placement {
+    #[default]
+    Floating,
+    Sidebar,
 }
 
 impl Panel {

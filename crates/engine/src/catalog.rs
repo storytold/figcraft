@@ -47,6 +47,8 @@ pub static MENU: &[MenuItem] = &[
     m!("File", SEP, ""),
     m!("File", "Export…", "file.export"),
     m!("File", "Export frames to PDF…", "file.exportFramesPdf"),
+    // FigCraft's own (in `OWN`): the prototype as one HTML file to open offline.
+    m!("File", "Export prototype as HTML…", "file.exportPrototypeHtml"),
     m!("File", "Export selection as SVG…", "file.exportSvg"),
     m!("File", SEP, ""),
     m!("File", "Duplicate", "file.duplicate"),
@@ -70,6 +72,8 @@ pub static MENU: &[MenuItem] = &[
     m!("Edit", "Paste over selection", "edit.pasteOver"),
     m!("Edit", "Paste to replace", "edit.pasteReplace"),
     m!("Edit", "Duplicate", "edit.duplicate"),
+    // FigCraft's own (in `OWN`): a copy whose mains are instances of the originals.
+    m!("Edit", "Duplicate as instances", "edit.duplicateAsInstances"),
     m!("Edit", "Delete", "edit.delete"),
     m!("Edit", SEP, ""),
     m!("Edit", "Find and replace…", "edit.findReplace"),
@@ -109,6 +113,8 @@ pub static MENU: &[MenuItem] = &[
     m!("View", "Soft-proof sRGB", "view.proofSrgb"),
     m!("View", SEP, ""),
     m!("View/Panels", "Show/Hide UI", "view.toggleUi"),
+    // Not counted by `parity` (in `OWN`).
+    m!("View/Panels", "Auto-hide navigation bar", "view.autoHideNavBar"),
     // FigCraft's own: the window fills the screen (F11), for setups that hide the taskbar then.
     m!("View", "Full screen", "view.fullscreen"),
     m!("View/Panels", "Reset panel widths", "view.panelWidths"),
@@ -157,6 +163,8 @@ pub static MENU: &[MenuItem] = &[
     m!("Object", "Set as thumbnail", "object.setThumbnail"),
     // FigCraft's own (in `OWN`): the way into crop mode that the Design panel also offers.
     m!("Object", "Crop image", "image.crop"),
+    m!("Object", "Vectorize", "image.vectorize"),
+    m!("Object", "Edit in PhotoCraft", "image.editInPhotoCraft"),
     m!("Object", SEP, ""),
     m!("Object", "Bring to front", "arrange.front"),
     m!("Object", "Bring forward", "arrange.forward"),
@@ -180,6 +188,7 @@ pub static MENU: &[MenuItem] = &[
     m!("Object", SEP, ""),
     m!("Object", "Show/Hide selection", "object.toggleVisible"),
     m!("Object", "Lock/Unlock selection", "object.toggleLock"),
+    m!("Object", "Unlock all layers", "object.unlockAll"),
     m!("Object", "Hide other layers", "object.hideOthers"),
     m!("Object", "Collapse layers", "layers.collapseAll"),
     m!("Object", SEP, ""),
@@ -226,6 +235,8 @@ pub static MENU: &[MenuItem] = &[
     m!("Text/Text direction", "Left to right", "text.directionLtr"),
     m!("Text/Text direction", "Right to left", "text.directionRtl"),
     m!("Text", SEP, ""),
+    // FigCraft's own (in `OWN`): math typed into text layers becomes its result.
+    m!("Text", "Replace math with result", "text.calculate"),
     m!("Text", "Missing fonts…", "text.missingFonts"),
     // Arrange
     m!("Arrange", "Align left", "align.left"),
@@ -263,6 +274,8 @@ pub static MENU: &[MenuItem] = &[
     m!("Preferences", "Rename duplicated layers", "pref.renameDuplicates"),
     m!("Preferences", "Show dimensions on objects", "pref.showDimensions"),
     m!("Preferences", "Use number keys for opacity", "pref.numberKeysOpacity"),
+    // FigCraft's own (in `OWN`): only the outline follows a drag, for heavy files.
+    m!("Preferences", "Redraw layers while dragging", "pref.liveDrag"),
     m!("Preferences", "Nudge amount…", "pref.nudge"),
     m!("Preferences", "Preferences…", "app.preferences"),
     // Libraries
@@ -301,8 +314,22 @@ pub fn items() -> impl Iterator<Item = &'static MenuItem> {
     MENU.iter().filter(|m| m.label != SEP)
 }
 
-/// Items of FigCraft's own that the parity count leaves out (as it does the `collab.` ones).
-const OWN: [&str; 6] = ["file.newFromTemplate", "file.newBoard", "help.gettingStarted", "text.missingFonts", "image.crop", "text.directionAuto"];
+/// Items the parity count leaves out (as it does the `collab.` ones): FigCraft's own, and the
+/// navigation bar's auto-hide, whose place in the reference menu isn't recorded here.
+const OWN: [&str; 12] = [
+    "edit.duplicateAsInstances",
+    "file.exportPrototypeHtml",
+    "file.newFromTemplate",
+    "file.newBoard",
+    "help.gettingStarted",
+    "text.missingFonts",
+    "text.calculate",
+    "image.crop",
+    "image.editInPhotoCraft",
+    "text.directionAuto",
+    "view.autoHideNavBar",
+    "pref.liveDrag",
+];
 
 /// Coverage: (implemented, total, missing ids). `extra` lists ids implemented by the UI layer.
 pub fn parity(extra: &[&str]) -> (usize, usize, Vec<&'static str>) {

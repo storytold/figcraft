@@ -1,5 +1,6 @@
 //! Text menu and text editing commands.
 
+use figcraft_doc::proto::Expr;
 use figcraft_doc::{
     LetterSpacing, LineHeight, ListStyle, NodeId, NodeKind, TextAlignH, TextAutoResize, TextCase, TextData, TextDecoration, TextDirection, TextPath,
     TextStyle, VariableId,
@@ -46,6 +47,46 @@ fn style(s: &mut Session, p: &Value, f: impl Fn(&mut TextStyle)) -> Result<Value
     }
     super::styles::detach_edited(doc, &before);
     ok()
+}
+
+/// Each selected text layer (or text inside a selected layer) whose text is an expression
+/// (`12 * 4 + 3`, `spacing * 2`, `"Hi " + name`) replaced by its value; variables read in the
+/// layer's modes. Text that isn't one is left as it was and listed in `skipped`.
+fn calculate(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "text.calculate";
+    let ids = req_targets(CMD, s, p)?;
+    let doc = s.doc()?;
+    // A selected frame and a layer inside it reach that layer once.
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<NodeId> = ids.into_iter().flat_map(|i| doc.subtree(i)).filter(|i| seen.insert(*i)).collect();
+    let mut results = Vec::new();
+    let mut skipped = Vec::new();
+    for i in ids {
+        let Some(NodeKind::Text(t)) = doc.node(i).map(|n| &n.kind) else { continue };
+        let value = Expr::parse(&t.characters, &doc.variables)
+            .map_err(|e| e.message)
+            .and_then(|e| e.eval(&doc.variables, &doc.modes_for(i)).ok_or_else(|| "it has no value".to_string()));
+        match value {
+            Ok(v) => results.push((i, v.display())),
+            Err(why) => skipped.push(json!({"id": i, "reason": why})),
+        }
+    }
+    if results.is_empty() {
+        let why = skipped.first().and_then(|s| s["reason"].as_str()).unwrap_or("nothing selected is text");
+        return Err(crate::EngineError::Disabled(CMD.into(), format!("no selected text is math ({why})")));
+    }
+    // Refused above without ending text editing; typing is already in the document.
+    textedit::end(s)?;
+    let doc = s.doc_mut()?;
+    let before = super::styles::bound_before(doc, &results.iter().map(|r| r.0).collect::<Vec<_>>());
+    for (i, v) in &results {
+        let mut m = Map::new();
+        m.insert("characters".into(), json!(v));
+        super::props::apply(CMD, doc, *i, &m)?;
+    }
+    super::styles::detach_edited(doc, &before);
+    let calculated: Vec<Value> = results.into_iter().map(|(i, v)| json!({"id": i, "text": v})).collect();
+    Ok(json!({"calculated": calculated, "skipped": skipped}))
 }
 
 fn para(s: &mut Session, p: &Value, f: impl Fn(&mut TextData)) -> Result<Value> {
@@ -397,6 +438,34 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("text.alignCenter", "Align center", "{ids?}", true, |s, p| para(s, p, |t| t.align_h = TextAlignH::Center)),
         spec!("text.alignRight", "Align right", "{ids?}", true, |s, p| para(s, p, |t| t.align_h = TextAlignH::Right)),
         spec!("text.alignJustify", "Justify", "{ids?}", true, |s, p| para(s, p, |t| t.align_h = TextAlignH::Justified)),
+        spec!(
+            "text.wordBreak",
+            "Word breaking",
+            "{mode: normal|keepAll (Korean wraps word by word), ids?, all? (every text layer; ids and all are exclusive)}",
+            true,
+            |s, p| {
+                let cmd = "text.wordBreak";
+                let mode = p.get("mode").and_then(super::props::enum_of).ok_or_else(|| bad(cmd, "`mode`: normal|keepAll"))?;
+                if p.get("all").and_then(Value::as_bool).unwrap_or(false) {
+                    if p.get("ids").is_some() || p.get("id").is_some() {
+                        return Err(bad(cmd, "`ids` and `all` are exclusive: name layers, or take every text layer"));
+                    }
+                    let ds = s.ds_mut()?;
+                    let before = ds.doc.clone();
+                    let doc = ds.doc_mut();
+                    for page in doc.pages.clone() {
+                        for d in doc.subtree(page) {
+                            if let Some(NodeKind::Text(t)) = doc.node_mut(d).map(|n| &mut n.kind) {
+                                t.word_break = mode;
+                            }
+                        }
+                    }
+                    crate::normalize(doc, &before);
+                    return ok();
+                }
+                para(s, p, |t| t.word_break = mode)
+            }
+        ),
         spec!("text.sizeUp", "Increase font size", "{ids?}", true, |s, p| style(s, p, |st| st.font_size = (st.font_size + 1.0).min(5000.0))),
         spec!("text.sizeDown", "Decrease font size", "{ids?}", true, |s, p| style(s, p, |st| st.font_size = (st.font_size - 1.0).max(1.0))),
         spec!("text.weightUp", "Increase font weight", "{ids?}", true, |s, p| step_weight(s, p, true)),
@@ -577,7 +646,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "text.preview",
             "Preview a change",
-            "{command: style.apply|library.applyStyle|text.setVariations|text.style|node.set|fill.set|stroke.set|selection.setPaint|style.update, params}  shows what the command would do on the canvas without an undo step (a hovered font family or style, text style, named instance, blend mode, or a dragged axis slider), in place of an earlier preview; text.endPreview or any other command ends it, so running the command for real commits it as one undo step",
+            "{command: style.apply|library.applyStyle|selection.applyColorStyle|variable.bind|library.bindVariable|selection.bindColorVariable|text.setVariations|text.style|node.set|fill.set|stroke.set|selection.setPaint|style.update, params}  shows what the command would do on the canvas without an undo step (a hovered font family or style, style or colour variable, named instance, blend mode, or a dragged axis slider), in place of an earlier preview; text.endPreview or any other command ends it, so running the command for real commits it as one undo step",
             false,
             |s, p| {
                 let c = req_string("text.preview", p, "command")?;
@@ -602,6 +671,13 @@ pub fn specs() -> Vec<CommandSpec> {
             super::styles::detach_edited(doc, &before);
             ok()
         }),
+        spec!(
+            "text.calculate",
+            "Replace math with result",
+            "{ids?}  each text layer whose text is an expression (`12 * 4 + 3`, `(1920 - 2 * 24) / 3`, `spacing * 2` with a number variable, `\"Total: \" + 3 * 5`, `4 > 3`) gets its value; variables read in the layer's modes; other text is left as it was → {calculated: [{id, text}], skipped: [{id, reason}]}",
+            true,
+            calculate
+        ),
         spec!(
             "text.style",
             "Style text range",
@@ -725,9 +801,12 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "text.fonts",
             "List fonts",
-            "{family? (list its styles), style?, features? (the face's OpenType features), axes? (the face's variation axes and named instances)}",
+            "{family? (list its styles), style?, features? (the face's OpenType features), axes? (the face's variation axes and named instances), downloadable? (instead: the font store's families that aren't installed; font.download gets one), query? (with downloadable: only those with this in their name)}",
             false,
             |_, p| {
+                if boolean(p, "downloadable").unwrap_or(false) {
+                    return Ok(json!(crate::fonts::downloadable(&string(p, "query").unwrap_or_default())));
+                }
                 let face = |f: &str| figcraft_text::find_face(f, &string(p, "style").unwrap_or_else(|| "Regular".into()));
                 Ok(match string(p, "family") {
                     Some(f) if boolean(p, "features").unwrap_or(false) => json!(face(&f).map(|face| face.feature_tags()).unwrap_or_default()),

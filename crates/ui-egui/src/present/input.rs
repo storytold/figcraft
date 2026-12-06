@@ -34,17 +34,72 @@ fn release_drag_scroll(p: &mut Presenter, l: &Layout, down: bool, velocity: Vec2
     }
 }
 
-/// Without clicks (the comment mode), forget a press in progress and what it began: a drag-scroll and a
+/// Without clicks (the comment mode) or while two fingers touch (a pinch), forget a press in
+/// progress and what it began: a drag-scroll (which springs back if it was past an end) and a
 /// transition following the pointer.
-fn drop_press(p: &mut Presenter, clicks: bool) {
-    if clicks {
+fn drop_press(p: &mut Presenter, l: &Layout, cancel: bool, now: f64) {
+    if !cancel {
         return;
     }
     p.press = None;
-    p.drag_scroll = None;
+    release_drag_scroll(p, l, false, Vec2::ZERO, now);
     if let Some(a) = p.anim.as_mut() {
         a.follow = None;
     }
+}
+
+/// Notes whether a finger drives the pointer (a mouse moving hands it back) and returns whether
+/// two or more fingers touch. A finger has no hover: it neither enters nor leaves layers. Its
+/// press can come a frame before its touch event, but unlike a mouse's it comes from nowhere: the
+/// pointer had no position and doesn't move there first.
+fn track_touch(p: &mut Presenter, ctx: &egui::Context) -> bool {
+    let (touched, moved, pressed, here, pinch) = ctx.input(|i| {
+        let touched = i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }));
+        let moved = i.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_)));
+        let pressed = i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. }));
+        (touched || i.any_touches(), moved, pressed, i.pointer.hover_pos().is_some(), i.multi_touch().is_some())
+    });
+    if touched || (pressed && !moved && !p.had_pointer) {
+        p.touch = true;
+    } else if moved {
+        p.touch = false;
+    }
+    p.had_pointer = here;
+    pinch
+}
+
+/// Enter, leave and "While hovering" on the layers under the pointer, `hits` (top-most first); a
+/// finger hovers nothing. True when one fired.
+fn hover(p: &mut Presenter, doc: &Document, root: NodeId, hits: &[(NodeId, Rect)], now: f64) -> bool {
+    if p.touch {
+        p.hovered.clear();
+    }
+    let hits = if p.touch { &[][..] } else { hits };
+    let ids: Vec<NodeId> = hits.iter().map(|h| h.0).collect();
+    let entered: Vec<(NodeId, Rect)> = hits.iter().filter(|(id, _)| !p.hovered.contains(id)).copied().collect();
+    let left: Vec<NodeId> = p.hovered.iter().filter(|id| !ids.contains(id)).copied().collect();
+    p.hovered = ids;
+    for id in left {
+        if let Some(k) = find_trigger(doc, id, |t| *t == Trigger::MouseLeave)
+            && p.gesture(id, k, None, now, root)
+        {
+            return true;
+        }
+    }
+    for (id, r) in &entered {
+        if let Some(k) = find_trigger(doc, *id, |t| *t == Trigger::MouseEnter)
+            && p.gesture(*id, k, Some(*r), now, root)
+        {
+            return true;
+        }
+    }
+    // The top-most layer that reacts to hovering, if the pointer just entered it.
+    p.temp.is_none()
+        && !entered.is_empty()
+        && hits
+            .iter()
+            .find_map(|(id, r)| find_trigger(doc, *id, |t| *t == Trigger::OnHover).map(|k| (*id, k, *r)))
+            .is_some_and(|(id, k, r)| entered.iter().any(|e| e.0 == id) && p.fire(id, k, Some(r), now))
 }
 
 /// Scrolls the first of `targets` the wheel can still move, and smooths the wheel's speed over
@@ -194,10 +249,13 @@ pub(super) fn input(p: &mut Presenter, ctx: &egui::Context, l: &Layout, mode: In
                 _ => None,
             })
             .collect();
+        let released = i.pointer.button_released(egui::PointerButton::Primary);
         (
-            i.pointer.hover_pos(),
+            // A finger lifting takes the pointer away in the same frame: its release is still at
+            // where it lifted.
+            i.pointer.hover_pos().or_else(|| i.pointer.interact_pos().filter(|_| released)),
             i.pointer.button_pressed(egui::PointerButton::Primary),
-            i.pointer.button_released(egui::PointerButton::Primary),
+            released,
             i.pointer.primary_down(),
             i.smooth_scroll_delta,
             i.pointer.velocity(),
@@ -206,9 +264,11 @@ pub(super) fn input(p: &mut Presenter, ctx: &egui::Context, l: &Layout, mode: In
         )
     });
     let keys = if keys_on { keys } else { Vec::new() };
-    let pressed = pressed && clicks;
-    // A press already in progress when the comment mode starts is dropped, so its release is no click.
-    drop_press(p, clicks);
+    let pinch = track_touch(p, ctx);
+    let pressed = pressed && clicks && !pinch;
+    // A press already in progress when the comment mode starts is dropped, so its release is no
+    // click; so is one a second finger joins (a pinch neither drags, scrolls nor taps).
+    drop_press(p, l, !clicks || pinch, now);
     // Controller buttons pressed while a link notice shows are dropped, as keys are.
     let pads = std::mem::take(&mut p.pads);
     let pads = if p.link_notice.is_none() { pads } else { Vec::new() };
@@ -256,31 +316,7 @@ pub(super) fn input(p: &mut Presenter, ctx: &egui::Context, l: &Layout, mode: In
     let pick = |want: &dyn Fn(&Trigger) -> bool| -> Option<(NodeId, usize, Rect)> {
         hits.iter().find_map(|(id, r)| find_trigger(doc, *id, want).map(|k| (*id, k, *r)))
     };
-    // Enter / leave.
-    let ids: Vec<NodeId> = hits.iter().map(|h| h.0).collect();
-    let entered: Vec<(NodeId, Rect)> = hits.iter().filter(|(id, _)| !p.hovered.contains(id)).copied().collect();
-    let left: Vec<NodeId> = p.hovered.iter().filter(|id| !ids.contains(id)).copied().collect();
-    p.hovered = ids;
-    for id in left {
-        if let Some(k) = find_trigger(doc, id, |t| *t == Trigger::MouseLeave)
-            && p.gesture(id, k, None, now, root)
-        {
-            return;
-        }
-    }
-    for (id, r) in &entered {
-        if let Some(k) = find_trigger(doc, *id, |t| *t == Trigger::MouseEnter)
-            && p.gesture(*id, k, Some(*r), now, root)
-        {
-            return;
-        }
-    }
-    if p.temp.is_none()
-        && !entered.is_empty()
-        && let Some((id, k, r)) = pick(&|t| *t == Trigger::OnHover)
-        && entered.iter().any(|e| e.0 == id)
-        && p.fire(id, k, Some(r), now)
-    {
+    if hover(p, doc, root, &hits, now) {
         return;
     }
     // Press / drag / release.

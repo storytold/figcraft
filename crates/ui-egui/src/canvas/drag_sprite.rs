@@ -7,15 +7,21 @@
 //! ([`figcraft_render::Options::skip`]) from the document the gesture started from, so no render
 //! is requested again until the gesture ends.
 //!
-//! While it drags, the sprite draws above everything (the layers lose their z-order), blends and
-//! backdrop effects against what lies under them are approximated, and a layer that doesn't
-//! qualify (see [`plan`]) keeps the old way.
+//! A layer's own effects are in the sprite. A background blur or glass in it reads what lies under
+//! it where it is now (#2853): a thread of the sprite's own renders it again, from the start
+//! document, for the latest place the drag moved it to, while the sprite keeps up with the pointer
+//! every frame showing the last of those renders (no canvas render either way).
+//!
+//! The sprite draws above everything, so it stands aside once the layers would meet one the page
+//! draws above them (#3051): from there the gesture keeps the old way. Blends against what lies
+//! under them are approximated, and a layer that doesn't qualify (see [`plan`]) keeps the old way.
 
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Weak};
 
 use egui::{Color32, Rect, pos2};
 use figcraft_color::BlendMode;
-use figcraft_doc::{Document, NodeId, NodeKind};
+use figcraft_doc::{Document, EffectKind, Node, NodeId, NodeKind};
 use web_time::Instant;
 
 use super::{CanvasState, FigApp};
@@ -41,18 +47,75 @@ pub(super) struct Sprite {
     of: (u64, NodeId),
     /// Page rectangle the layers are clipped to (the clipping frames above them).
     clip: Option<figcraft_geom::Rect>,
+    /// What the layers paint, unshifted (page units), and what the page draws above them.
+    bounds: figcraft_geom::Rect,
+    above: Vec<figcraft_geom::Rect>,
     /// The gesture is over (or the plan stopped holding): the sprite stays until the image of the
     /// document without a skip, asked for at or after `release`, is on screen.
     ending: bool,
     release: Option<Instant>,
+    /// A background blur or glass is in it: what it reads under it as it moves.
+    live: Option<Live>,
+}
+
+/// A sprite with backdrop effects, rendered again as it moves (see [`live`]).
+struct Live {
+    /// Where the layers are now, to the thread that renders them there.
+    to: Sender<(f64, f64)>,
+    /// Its finished renders, and the shift each is of.
+    from: Receiver<((f64, f64), egui::ColorImage)>,
+    /// The shift last sent, and the one the texture shows.
+    sent: (f64, f64),
+    shown: (f64, f64),
+}
+
+/// Start the thread that renders the `roots` of `base` (over the `page` layers, in `bounds` at
+/// `scale`) moved by each shift it is sent, the latest first; it ends with the sprite.
+fn live(ctx: &egui::Context, base: &Arc<Document>, roots: &[NodeId], page: Vec<NodeId>, bounds: figcraft_geom::Rect, scale: f64) -> Option<Live> {
+    let (to, shifts) = channel::<(f64, f64)>();
+    let (done, from) = channel();
+    let (ctx, base, roots) = (ctx.clone(), base.clone(), roots.to_vec());
+    let render = move || {
+        while let Ok(first) = shifts.recv() {
+            let by = shifts.try_iter().last().unwrap_or(first);
+            let Some(pix) = figcraft_render::render_area_moved(&base, &roots, &page, bounds, scale, by) else { continue };
+            if done.send((by, crate::render_worker::screen_image(&pix, base.color_profile))).is_err() {
+                return;
+            }
+            ctx.request_repaint();
+        }
+    };
+    std::thread::Builder::new().name("figcraft-drag-sprite".into()).stack_size(figcraft_render::RENDER_STACK).spawn(render).ok()?;
+    Some(Live { to, from, sent: (0.0, 0.0), shown: (0.0, 0.0) })
 }
 
 impl Sprite {
+    /// A live sprite: ask for a render of where it is now, and show the newest one finished.
+    fn follow(&mut self) {
+        let Some(live) = self.live.as_mut() else { return };
+        if live.sent != self.delta && live.to.send(self.delta).is_ok() {
+            live.sent = self.delta;
+        }
+        // The same area at the same scale: as many pixels as the first render.
+        if let Some((by, image)) = live.from.try_iter().last()
+            && image.size == [self.view.width as usize, self.view.height as usize]
+        {
+            self.tex.set(image, egui::TextureOptions::LINEAR);
+            live.shown = by;
+        }
+    }
+
     fn rect(&self, app: &FigApp, ppp: f32) -> Rect {
         let tl = app.to_screen(self.view.origin.0 + self.delta.0, self.view.origin.1 + self.delta.1);
         let zoom = app.session.ds().map(|d| d.view.zoom).unwrap_or(self.zoom);
         super::presented_image_rect(tl, &self.view, zoom, ppp, false)
     }
+}
+
+/// The shift a live sprite's texture shows its layers at, if it has one.
+#[cfg(test)]
+pub(super) fn shown_shift(app: &FigApp) -> Option<(f64, f64)> {
+    app.canvas.sprite.as_ref()?.live.as_ref().map(|l| l.shown)
 }
 
 /// Where the sprite shows on screen now, if there is one (tests compare it with the outline).
@@ -116,28 +179,41 @@ pub(super) fn sync(app: &mut FigApp, ctx: &egui::Context, ppp: f32, max_side: u3
     let zoom = ds.view.zoom;
     let view_ok = view_allows(ds);
     if let Some(s) = app.canvas.sprite.as_mut().filter(|s| !s.ending) {
-        if let Some((base, d)) = moved.as_ref().filter(|(b, _)| Arc::ptr_eq(b, &s.base))
+        let same = moved.as_ref().filter(|(b, _)| Arc::ptr_eq(b, &s.base));
+        let covered = same.is_some_and(|(_, d)| covers(s.bounds, s.clip, &s.above, *d));
+        if let Some((base, d)) = same
             && zoom.to_bits() == s.zoom.to_bits()
             && ppp.to_bits() == s.ppp.to_bits()
             && view_ok
+            && !covered
         {
             s.delta = *d;
+            s.follow();
             return Some((base.clone(), s.roots.clone()));
         }
         // The gesture ended or the plan stopped holding (then not again in this gesture): freeze
         // where the layers are now.
-        if let Some((b, _)) = moved.as_ref().filter(|(b, _)| Arc::ptr_eq(b, &s.base)) {
+        if let Some((b, _)) = same {
             app.canvas.sprite_declined = Some(Arc::downgrade(b));
         }
         match s.roots.first().filter(|r| ds.doc.contains(**r)) {
             Some(r) => {
-                let t = ds.doc.world_transform(*r).translation();
-                s.delta = (t.x - s.root_at.0, t.y - s.root_at.1);
+                // Moved under a layer drawn above them: they wait at their last place clear of it,
+                // since the sprite would draw over it until the in-order render shows (#3051).
+                if !covered {
+                    let t = ds.doc.world_transform(*r).translation();
+                    s.delta = (t.x - s.root_at.0, t.y - s.root_at.1);
+                }
                 s.ending = true;
                 s.release = None;
             }
             None => app.canvas.sprite = None,
         }
+    }
+    // Ending, it still asks for and shows a backdrop render of where it stopped until the canvas
+    // render takes over: one still on its way would leave it showing an older place's backdrop.
+    if let Some(s) = app.canvas.sprite.as_mut().filter(|s| s.ending) {
+        s.follow();
     }
     let (base, _) = moved?;
     if app.canvas.sprite_declined.as_ref().is_some_and(|d| Weak::ptr_eq(d, &Arc::downgrade(&base))) || !view_ok {
@@ -175,10 +251,22 @@ fn ordinary(b: BlendMode) -> bool {
     matches!(b, BlendMode::Normal | BlendMode::PassThrough)
 }
 
-/// Whether layer `id` can be drawn apart from the rest: it and what it sits in are plain.
+/// Whether a shadow of `n`, or of a visible layer inside it that draws through it (pass-through),
+/// blends by another mode with what lies beneath, which the sprite's transparent surface doesn't hold.
+fn shadow_blends_beneath(doc: &Document, n: &Node) -> bool {
+    n.effects
+        .iter()
+        .any(|e| e.visible && matches!(&e.kind, EffectKind::DropShadow(s) | EffectKind::InnerShadow(s) if !ordinary(s.blend) && s.color.a > 0.0))
+        || (n.blend == BlendMode::PassThrough && n.children.iter().filter_map(|c| doc.node(*c)).any(|c| c.visible && shadow_blends_beneath(doc, c)))
+}
+
+/// Whether layer `id` can be drawn apart from the rest: it blends normally and what it sits in is
+/// plain (its own effects are drawn with it, unless a shadow blends with what lies beneath, see
+/// [`shadow_blends_beneath`]).
 fn plain(doc: &Document, id: NodeId, clip: &mut Option<figcraft_geom::Rect>) -> bool {
     let Some(n) = doc.node(id) else { return false };
-    if !n.effects.is_empty() || !ordinary(n.blend) || n.is_mask {
+    // Its own effects are drawn into the sprite (backdrop ones read where it is: see [`Live`]).
+    if !ordinary(n.blend) || n.is_mask || shadow_blends_beneath(doc, n) {
         return false;
     }
     if n.parent.and_then(|p| doc.node(p)).is_none() {
@@ -218,6 +306,35 @@ fn plain(doc: &Document, id: NodeId, clip: &mut Option<figcraft_geom::Rect>) -> 
     true
 }
 
+/// Whether layers painting `bounds` (clipped to `clip`), shifted by `d`, would show over one of the
+/// `above` areas, which the page draws above them.
+fn covers(bounds: figcraft_geom::Rect, clip: Option<figcraft_geom::Rect>, above: &[figcraft_geom::Rect], d: (f64, f64)) -> bool {
+    let at = bounds + figcraft_geom::Vec2::new(d.0, d.1);
+    let at = clip.map_or(at, |c| c.intersect(at));
+    above.iter().any(|a| {
+        let i = a.intersect(at);
+        i.width() > 0.0 && i.height() > 0.0
+    })
+}
+
+/// The page areas of what draws above the `roots` (not in `sel`): at every level up to the page, the
+/// visible layers painted after the one holding a root (in its parent's paint order).
+fn above(doc: &Document, roots: &[NodeId], sel: &[NodeId]) -> Vec<figcraft_geom::Rect> {
+    let mut out = Vec::new();
+    for r in roots {
+        let mut child = *r;
+        while let Some(p) = doc.node(child).and_then(|n| n.parent).and_then(|p| doc.node(p)) {
+            let later = p.paint_order().skip_while(|c| *c != child).skip(1);
+            out.extend(later.filter(|c| !sel.contains(c) && doc.node(*c).is_some_and(|n| n.visible)).filter_map(|c| doc.world_render_bounds(c)));
+            if matches!(p.kind, NodeKind::Page { .. }) {
+                break;
+            }
+            child = p.id;
+        }
+    }
+    out
+}
+
 /// The clipping frames above layer `id`, nearest first.
 fn clippers(doc: &Document, id: NodeId) -> Vec<NodeId> {
     doc.ancestors(id).into_iter().filter(|a| doc.node(*a).is_some_and(|n| n.clip && n.kind.is_frame_like())).collect()
@@ -238,6 +355,18 @@ fn plan(
 ) -> Option<Sprite> {
     if sel.is_empty() || !zoom.is_finite() || zoom <= 0.0 {
         return None;
+    }
+    // The sprite is an export-style render: on a dark interface a section in it (or under a
+    // background blur or glass in it, which shows the page beneath) would show its light colours,
+    // not the dark tones the canvas draws.
+    if crate::theme::Tokens::get(ctx).dark {
+        let section = |i: NodeId| base.node(i).is_some_and(|n| matches!(n.kind, NodeKind::Section { .. }));
+        let dragged = || sel.iter().flat_map(|i| base.subtree(*i));
+        let reads_page = dragged().any(|i| base.node(i).is_some_and(figcraft_render::backdrop::has_effects));
+        let page = || base.page_of(sel[0]).map(|p| base.subtree(p)).unwrap_or_default();
+        if dragged().any(section) || (reads_page && page().into_iter().any(section)) {
+            return None;
+        }
     }
     let mut clip = None;
     // Layers under different clipping frames would need a clip each; one shared (intersected) clip
@@ -261,6 +390,10 @@ fn plan(
         return None;
     }
     let bounds = roots.iter().filter_map(|i| base.world_render_bounds(*i)).reduce(|a, b| a.union(b))?;
+    let above = above(base, &roots, sel);
+    if covers(bounds, clip, &above, (0.0, 0.0)) {
+        return None;
+    }
     let scale = zoom * f64::from(ppp);
     // `render_area` renders at most at this scale; past it the sprite would draw smaller than the layers.
     if scale > RENDER_AREA_MAX_SCALE {
@@ -271,7 +404,8 @@ fn plan(
     if !(w >= 1.0 && h >= 1.0 && w <= side && h <= side && w * h <= canvas_px * MAX_AREA_FACTOR) {
         return None;
     }
-    let pix = figcraft_render::render_area(base, &roots, bounds, scale)?;
+    let page_layers = base.node(page).map(|p| p.children.clone()).unwrap_or_default();
+    let pix = figcraft_render::render_area_over(base, &roots, &page_layers, bounds, scale)?;
     // What came back is what the texture is made of: the same limits again.
     let (pw, ph) = (f64::from(pix.width()), f64::from(pix.height()));
     if !(pw <= side && ph <= side && pw * ph <= canvas_px * MAX_AREA_FACTOR) {
@@ -280,7 +414,26 @@ fn plan(
     let view = figcraft_render::View { origin: (bounds.x0, bounds.y0), scale, width: pix.width(), height: pix.height() };
     let tex = ctx.load_texture("figcraft-drag-sprite", crate::render_worker::screen_image(&pix, base.color_profile), egui::TextureOptions::LINEAR);
     let t = base.world_transform(roots[0]).translation();
-    Some(Sprite { tex, root_at: (t.x, t.y), roots, view, delta: (0.0, 0.0), zoom, ppp, base: base.clone(), of, clip, ending: false, release: None })
+    let reads_under =
+        roots.iter().flat_map(|i| base.subtree(*i)).any(|i| base.node(i).is_some_and(|n| n.visible && figcraft_render::backdrop::has_effects(n)));
+    let live = if reads_under { live(ctx, base, &roots, page_layers, bounds, scale) } else { None };
+    Some(Sprite {
+        tex,
+        root_at: (t.x, t.y),
+        roots,
+        view,
+        delta: (0.0, 0.0),
+        zoom,
+        ppp,
+        base: base.clone(),
+        of,
+        clip,
+        bounds,
+        above,
+        ending: false,
+        release: None,
+        live,
+    })
 }
 
 #[cfg(test)]
@@ -393,6 +546,24 @@ mod plain_tests {
     }
 
     #[test]
+    fn what_draws_above_follows_a_reversed_stacking() {
+        // #3051: an auto layout frame whose first child paints on top draws its children in reverse.
+        let mut s = Session::new();
+        let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 200})).unwrap());
+        s.execute("node.set", &json!({"ids": [f], "props": {"layoutMode": "HORIZONTAL"}})).unwrap();
+        let first = id(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 40, "parent": f})).unwrap());
+        let last = id(&s.execute("shape.rectangle", &json!({"x": 50, "y": 0, "width": 40, "height": 40, "parent": f})).unwrap());
+        let bounds = |doc: &figcraft_doc::Document, i| doc.world_render_bounds(i).unwrap();
+        let doc = s.doc().unwrap();
+        assert_eq!(super::above(doc, &[first], &[first]), vec![bounds(doc, last)], "in order: the last child is above the first");
+        assert!(super::above(doc, &[last], &[last]).is_empty());
+        s.execute("node.set", &json!({"ids": [f], "props": {"reverseZ": true}})).unwrap();
+        let doc = s.doc().unwrap();
+        assert_eq!(super::above(doc, &[last], &[last]), vec![bounds(doc, first)], "reversed: the first child is above the last");
+        assert!(super::above(doc, &[first], &[first]).is_empty());
+    }
+
+    #[test]
     fn layers_under_different_clipping_frames_decline_the_sprite() {
         let ctx = egui::Context::default();
         let mut s = Session::new();
@@ -404,5 +575,74 @@ mod plain_tests {
         let of = (0, base.page_of(a).unwrap());
         assert!(super::plan(&ctx, &base, &[a], of, 1.0, 1.0, 4096, 1e9).is_some(), "one clipping frame: a sprite");
         assert!(super::plan(&ctx, &base, &[a, b], of, 1.0, 1.0, 4096, 1e9).is_none(), "two: no shared clip");
+    }
+
+    #[test]
+    fn a_section_declines_the_sprite_on_a_dark_interface() {
+        let ctx = egui::Context::default();
+        let mut s = Session::new();
+        let sec = id(&s.execute("node.create", &json!({"type": "section", "x": 0, "y": 0, "width": 200, "height": 200})).unwrap());
+        let base = std::sync::Arc::new(s.doc().unwrap().clone());
+        let of = (0, base.page_of(sec).unwrap());
+        assert!(super::plan(&ctx, &base, &[sec], of, 1.0, 1.0, 4096, 1e9).is_some(), "light: a sprite");
+        crate::theme::apply(&ctx, crate::theme::Tokens::dark());
+        assert!(super::plan(&ctx, &base, &[sec], of, 1.0, 1.0, 4096, 1e9).is_none(), "dark: the canvas draws its dark tones");
+    }
+
+    #[test]
+    fn a_layer_whose_shadow_blends_by_another_mode_is_not_plain() {
+        // A multiply shadow darkens what lies under it, which the sprite's transparent surface lacks.
+        let mut s = Session::new();
+        let r = rect(&mut s, 0.0);
+        let mut doc = s.doc().unwrap().clone();
+        for e in [figcraft_doc::Effect::drop_shadow(), figcraft_doc::Effect::inner_shadow()] {
+            doc.node_mut(r).unwrap().effects = vec![e];
+            assert!(plain(&doc, r, &mut None), "a normal shadow is drawn with the layer");
+            if let figcraft_doc::EffectKind::DropShadow(sh) | figcraft_doc::EffectKind::InnerShadow(sh) =
+                &mut doc.node_mut(r).unwrap().effects[0].kind
+            {
+                sh.blend = figcraft_color::BlendMode::Multiply;
+            }
+            assert!(!plain(&doc, r, &mut None), "a multiply shadow keeps the old way");
+        }
+    }
+
+    #[test]
+    fn a_frame_whose_child_shadow_blends_through_it_is_not_plain() {
+        // The child's multiply shadow draws through a pass-through frame onto what lies beneath it.
+        let mut s = Session::new();
+        let (f, c) = frame_with_child(&mut s, json!({"clip": false}));
+        let mut doc = s.doc().unwrap().clone();
+        let mut shadow = figcraft_doc::Effect::drop_shadow();
+        if let figcraft_doc::EffectKind::DropShadow(sh) = &mut shadow.kind {
+            sh.blend = figcraft_color::BlendMode::Multiply;
+        }
+        doc.node_mut(c).unwrap().effects = vec![shadow];
+        for (blend, through) in [(figcraft_color::BlendMode::PassThrough, true), (figcraft_color::BlendMode::Normal, false)] {
+            doc.node_mut(f).unwrap().blend = blend;
+            assert_eq!(plain(&doc, f, &mut None), !through, "{blend:?}: the frame isolates its children only when not pass-through");
+        }
+        doc.node_mut(f).unwrap().blend = figcraft_color::BlendMode::PassThrough;
+        doc.node_mut(c).unwrap().visible = false;
+        assert!(plain(&doc, f, &mut None), "a hidden child draws no shadow");
+    }
+
+    #[test]
+    fn a_glass_drags_as_a_sprite_but_not_over_a_section_on_a_dark_interface() {
+        // #2853: the glass is drawn into the sprite from the page under it, which on a dark
+        // interface would show the section in its light colours.
+        let ctx = egui::Context::default();
+        let mut s = Session::new();
+        id(&s.execute("node.create", &json!({"type": "section", "x": 0, "y": 0, "width": 200, "height": 200})).unwrap());
+        let r = rect(&mut s, 300.0);
+        let plain_base = std::sync::Arc::new(s.doc().unwrap().clone());
+        s.execute("node.set", &json!({"id": r, "props": {"effects": [{"type": "glass"}]}})).unwrap();
+        let base = std::sync::Arc::new(s.doc().unwrap().clone());
+        assert!(!base.node(r).unwrap().effects.is_empty(), "the glass took");
+        let of = (0, base.page_of(r).unwrap());
+        assert!(super::plan(&ctx, &base, &[r], of, 1.0, 1.0, 4096, 1e9).is_some(), "light: a sprite");
+        crate::theme::apply(&ctx, crate::theme::Tokens::dark());
+        assert!(super::plan(&ctx, &plain_base, &[r], of, 1.0, 1.0, 4096, 1e9).is_some(), "dark, no backdrop effect: a sprite");
+        assert!(super::plan(&ctx, &base, &[r], of, 1.0, 1.0, 4096, 1e9).is_none(), "dark: the glass shows the section");
     }
 }

@@ -27,7 +27,7 @@ mod keys;
 mod pen;
 mod pointer;
 
-use handles::DRAG_SLOP_PX;
+pub(crate) use handles::DRAG_SLOP_PX;
 #[cfg(test)]
 pub(crate) use handles::scale_factor;
 pub use handles::{
@@ -71,10 +71,11 @@ pub enum ToolId {
     Stamp,
     MindMap,
     CodeBlock,
+    InkLasso,
 }
 
 impl ToolId {
-    pub const ALL: [ToolId; 29] = [
+    pub const ALL: [ToolId; 30] = [
         ToolId::Move,
         ToolId::Scale,
         ToolId::Hand,
@@ -104,6 +105,7 @@ impl ToolId {
         ToolId::Stamp,
         ToolId::MindMap,
         ToolId::CodeBlock,
+        ToolId::InkLasso,
     ];
     pub fn id(self) -> &'static str {
         match self {
@@ -136,6 +138,7 @@ impl ToolId {
             ToolId::Stamp => "stamp",
             ToolId::MindMap => "mindMap",
             ToolId::CodeBlock => "codeBlock",
+            ToolId::InkLasso => "inkLasso",
         }
     }
     /// Whether Developer Mode keeps this tool: it only inspects, so the tools that edit leave it.
@@ -177,6 +180,7 @@ impl ToolId {
             ToolId::Stamp => "Stamp",
             ToolId::MindMap => "Mind map",
             ToolId::CodeBlock => "Code block",
+            ToolId::InkLasso => "Lasso select",
         }
     }
 
@@ -190,16 +194,17 @@ impl ToolId {
                 | ToolId::Marker
                 | ToolId::Highlighter
                 | ToolId::Eraser
+                | ToolId::InkLasso
                 | ToolId::Stamp
                 | ToolId::MindMap
                 | ToolId::CodeBlock
         )
     }
-    /// The tool's key (from [`crate::keymap`]; empty when it has none).
+    /// The tool's key (from [`crate::keymap`], the user's own if they chose one; empty when it has
+    /// none).
     pub fn shortcut(self) -> &'static str {
         let id = self.id();
-        crate::keymap::KEYS
-            .iter()
+        crate::keymap::active()
             .find(|b| if self == ToolId::Eyedropper { b.id == "edit.pickColor" } else { b.id.strip_prefix("tool.") == Some(id) })
             .and_then(|b| b.keys(crate::keymap::Platform::current()).first().copied())
             .unwrap_or("")
@@ -306,6 +311,13 @@ pub enum Cursor {
     /// What the gesture is doing will be undone when it ends (an edit only a main component can
     /// make).
     NotAllowed,
+    /// Over a Bezier handle in vector edit mode: a drag moves it with the handle across its point
+    /// as the point's mirroring keeps them (a filled arrow), or with `one` (Alt, or a point
+    /// without mirroring) this handle alone (an outlined arrow). A drag of several selected handles
+    /// is never `one`.
+    Handle {
+        one: bool,
+    },
 }
 
 /// What a click with the pen would do.
@@ -320,6 +332,8 @@ pub enum PenCursor {
     Add,
     /// Bends the segment or the point's handles (the Bend tool; Cmd/Ctrl in vector edit mode).
     Bend,
+    /// On a point with Alt: deletes it, its neighbours joined.
+    Delete,
 }
 
 impl ToolId {
@@ -510,6 +524,8 @@ pub(crate) enum Gesture {
     },
     PenDrag {
         anchor: Point,
+        /// Where the pointer went down: the anchor may have snapped away from it.
+        press: Point,
     },
     /// Vector edit mode gestures (handled in `vectoredit`).
     Vector(crate::vectoredit::VGesture),
@@ -523,6 +539,8 @@ pub(crate) enum Gesture {
     Shape {
         id: NodeId,
         handle: ShapeHandle,
+        /// Where it was pressed (page point).
+        start: Point,
     },
     /// Dragging the rotation origin handle (see [`crate::rotation_origin`]).
     Origin,
@@ -538,15 +556,22 @@ pub(crate) enum Gesture {
         from: bool,
         start: Point,
     },
+    /// Dragging the border between two columns or two rows of the selected table (pressed at the point).
+    TableBorder(crate::board_table::Border, Point),
     /// Dragging the selected connector `id`'s path handle for `portion` (pressed at `start`).
     Reshape {
         id: NodeId,
         portion: usize,
         start: Point,
     },
-    /// The eraser: the strokes it took so far.
+    /// The lasso for ink (#2641): the loop drawn so far, page points.
+    InkLasso {
+        points: Vec<Point>,
+    },
+    /// The eraser: the strokes it took so far, or (the point eraser) where it went, page points.
     Erase {
         gone: Vec<NodeId>,
+        path: Vec<Point>,
     },
     /// Shape builder: regions collected so far (handled in `shapebuilder`).
     ShapeBuild {
@@ -557,10 +582,14 @@ pub(crate) enum Gesture {
     },
 }
 
-/// Where Shift puts the Pen's next point: as far from `last` as `p` is, at the nearest 45° step.
-fn at_45_degrees(last: Point, p: Point) -> Point {
+/// The angle step Shift keeps the Pen's segments to: 15°, six in a quarter turn.
+pub(crate) const PEN_STEP: f64 = std::f64::consts::PI / 12.0;
+
+/// Where Shift puts the next point: as far from `last` as `p` is, at the nearest multiple of
+/// `step` (radians).
+pub(crate) fn at_angle_step(last: Point, p: Point, step: f64) -> Point {
     let v = p - last;
-    let ang = (v.atan2() / (std::f64::consts::PI / 4.0)).round() * std::f64::consts::PI / 4.0;
+    let ang = (v.atan2() / step).round() * step;
     last + Vec2::from_angle(ang) * v.hypot()
 }
 
@@ -572,7 +601,7 @@ fn pencil_add(points: &mut Vec<Point>, pressure: &mut Vec<Option<f32>>, ev: &Poi
     if ev.shift
         && let (Some(&start), Some(&first)) = (points.first(), pressure.first())
     {
-        let end = at_45_degrees(start, ev.p());
+        let end = at_angle_step(start, ev.p(), std::f64::consts::FRAC_PI_4);
         points.truncate(1);
         pressure.truncate(1);
         if (end - start).hypot() > min {
@@ -607,10 +636,21 @@ pub struct PenPath {
     pub undone: Vec<(Point, Vec2, Vec2)>,
 }
 
+/// A stroke composited by the canvas renderer while the real document stays unchanged.
+#[derive(Clone, Debug)]
+pub(crate) struct HighlighterPreview {
+    pub uid: u64,
+    pub page: NodeId,
+    pub source: std::sync::Arc<Document>,
+    pub doc: std::sync::Arc<Document>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ToolState {
     pub tool: ToolId,
     pub(crate) gesture: Gesture,
+    pub(crate) highlighter_generation: u64,
+    pub(crate) highlighter_preview: Option<HighlighterPreview>,
     pub overlay: Overlay,
     pub pen: Option<PenPath>,
     /// Tool to return to after a temporary tool (space → hand).
@@ -646,6 +686,9 @@ pub struct ToolState {
     pub pencil_ink: Ink,
     /// The board tools' colours and choices.
     pub board: crate::board::BoardTool,
+    /// The table cell colours apply to, and where the press that may pick another one was.
+    pub(crate) table_cell: Option<NodeId>,
+    pub(crate) table_press: Option<Point>,
     /// The eyedropper samples for a colour picker (`edit.pickColor` with `apply: false`): the
     /// colour goes to `picked`, for the picker to write to the paint it edits, not to the fill.
     pub pick_only: bool,

@@ -20,7 +20,8 @@ impl Session {
             }
             _ => frame_at(&doc, page, ev.p(), &[]).unwrap_or(page),
         };
-        let targets = Targets::gather(&doc, page, &[]);
+        // What the new layer will sit among: its parent frame's edges, layout grids and layers.
+        let targets = Targets::gather_inside(&doc, page, parent, &[]);
         self.begin_interaction(self.tool.tool.label())?;
         self.tool.gesture = Gesture::Draw { start: ev.p(), id: None, parent, targets };
         Ok(())
@@ -129,6 +130,7 @@ impl Session {
             self.drag(ev)?;
         }
         let g = std::mem::take(&mut self.tool.gesture);
+        self.table_release(ev);
         self.tool.overlay.marquee = None;
         self.tool.overlay.guides.clear();
         self.tool.overlay.scale = None;
@@ -254,14 +256,17 @@ impl Session {
             Gesture::Pencil { mut points, mut pressure } => {
                 self.tool.overlay.pen.clear();
                 self.tool.overlay.pen_color = None;
+                self.tool.highlighter_preview = None;
                 // The stroke ends where the button came up, even without a move to get there.
                 pencil_add(&mut points, &mut pressure, ev);
                 self.pencil_finish(&points, &pressure)?;
             }
             Gesture::Connect { from, start } => self.connect_up(ev, from, start)?,
             Gesture::Erase { .. } => self.erase_up()?,
+            Gesture::InkLasso { points } => self.ink_lasso_up(ev, points)?,
             Gesture::Reattach { id, from, start } => self.reattach_up(ev, id, from, start)?,
             Gesture::Reshape { id, portion, start } => self.reshape_up(ev, id, portion, start)?,
+            Gesture::TableBorder(b, start) => self.table_border_up(ev, b, start)?,
             Gesture::TextSelect { .. } | Gesture::TextBox { .. } | Gesture::Marquee { .. } | Gesture::None => {}
             Gesture::PenDrag { .. } | Gesture::ShapeBuild { .. } | Gesture::Origin => {}
             Gesture::Vector(_) => self.commit_interaction()?,

@@ -238,7 +238,9 @@ fn a_finished_background_render_wakes_the_ui() {
         solo: None,
         proof: false,
         dots: None,
+        dark_sections: false,
         uid: 0,
+        highlighter_generation: None,
         zoom_preview: false,
         at: web_time::Instant::now(),
     });
@@ -298,7 +300,7 @@ fn control_requests_and_screenshots_wake_an_idle_ui() {
 }
 
 /// A synthetic animated GIF: red, then green, 100 ms each.
-fn animated_gif() -> String {
+pub(crate) fn animated_gif() -> String {
     use base64::Engine as _;
     use image::codecs::gif::{GifEncoder, Repeat};
     let mut out = Vec::new();
@@ -589,4 +591,38 @@ fn a_rename_started_while_minimized_waits_for_the_layers_panel_quietly() {
         h.frame(vec![]);
     }
     assert!(h.app.ui.rename.is_some_and(|r| !r.start), "the field opened once the interface expanded");
+}
+
+/// An auto-save whose file may not record every font its text uses says so, as a Save does (#1025).
+#[test]
+fn auto_save_says_when_the_font_record_may_be_incomplete() {
+    let dir = std::env::temp_dir().join(format!("figcraft-auto-save-fonts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("fonts.figcraft").to_string_lossy().to_string();
+    let mut s = Session::new();
+    let layer = figcraft_engine::params::id_of(&s.execute("text.create", &json!({"x": 0, "y": 0, "text": "Bound"})).unwrap()["id"]).unwrap();
+    // Two collections of 65 modes each: more combinations than a save checks.
+    for (collection, var, key) in [("Families", "Family", "fontFamily"), ("Styles", "Style", "fontStyle")] {
+        let modes: Vec<String> = (0..65).map(|i| format!("M{i}")).collect();
+        s.execute("variable.createCollection", &json!({"name": collection, "modes": modes})).unwrap();
+        s.execute("variable.create", &json!({"collection": collection, "name": var, "type": "string", "value": var})).unwrap();
+        let id = s.doc().unwrap().variables.get(var).unwrap().id.clone();
+        s.doc_mut().unwrap().get_mut(layer).unwrap().bound.insert(key.into(), id);
+    }
+    let mut h = Harness::new(s);
+    h.run("file.save", json!({"path": path}));
+    h.run("pref.autoSave", json!({"on": true}));
+    h.app.ui.toast = None;
+    h.run("shape.rectangle", json!({"x": 500, "y": 300, "width": 40, "height": 40}));
+    h.frame(vec![]);
+    h.time += crate::AUTO_SAVE_SECS + 1.0;
+    let start = Instant::now();
+    while h.app.session.ds().unwrap().is_dirty() {
+        assert!(start.elapsed() < Duration::from_secs(20), "saved");
+        h.frame(vec![]);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let toast = h.app.ui.toast.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
+    assert!(toast.contains("font record"), "{toast:?}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

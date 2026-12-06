@@ -60,7 +60,7 @@ pub fn paste(app: &mut FigApp, event_text: Option<&str>, at: Option<(f64, f64)>)
     // while the engine clipboard is the one we mirrored. A control-channel copy changes the engine
     // clipboard without writing the system clipboard, so its generation no longer matches and the
     // user's own text is pasted instead of the programmatic selection.
-    let ours = sys_text.is_some() && sys_text == app.ui.last_copy && app.ui.last_copy_generation == app.session.clipboard.layers_generation;
+    let ours = sys_text.as_deref().is_some_and(|t| our_copy(app, t));
     let (cx, cy) = at.or_else(|| app.session.ds().ok().map(|d| (d.view.cx, d.view.cy))).unwrap_or((0.0, 0.0));
     let file = app.services.clipboard_image_file();
     if file.is_some() || !ours {
@@ -118,14 +118,70 @@ pub fn paste(app: &mut FigApp, event_text: Option<&str>, at: Option<(f64, f64)>)
     }
 }
 
+/// Whether `text` is what we mirrored to the system clipboard for the engine's current copy.
+fn our_copy(app: &FigApp, text: &str) -> bool {
+    if app.ui.last_copy_generation != app.session.clipboard.layers_generation {
+        return false;
+    }
+    let Some(last) = app.ui.last_copy.as_deref() else { return false };
+    // Some clipboard bridges return only the beginning of a large copied SVG. That prefix still
+    // belongs to the copy whose layers are intact in the engine clipboard; importing it as SVG
+    // fails with an unexpected end of stream. Require enough content to distinguish a truncated
+    // SVG from a generic clipboard value that happens to share a short prefix.
+    text == last || (text.len() >= 256 && last.starts_with(text) && figcraft_engine::looks_like_svg(text))
+}
+
+/// Paste to replace: SVG another app put on the system clipboard replaces the selection (#2967);
+/// otherwise our copied layers do. The control channel never reads the system clipboard. No paste
+/// event brings the text, so it's read without holding up the window ([`Services::clipboard_read_text`])
+/// and the replace runs once it's there, in the file it was asked in, on the layers selected when
+/// it was asked. A read that fails replaces nothing: our copy may be older than what the user
+/// meant to paste.
+///
+/// [`Services::clipboard_read_text`]: crate::Services::clipboard_read_text
+pub fn paste_replace(app: &mut FigApp) {
+    if app.control_synthetic {
+        app.run("edit.pasteReplace", json!({}));
+        return;
+    }
+    use crate::services::Picked;
+    let ids = app.session.selection().to_vec();
+    app.start_pick(
+        |services| -> crate::services::PickFuture {
+            let read = services.clipboard_read_text();
+            // Always picked: a clipboard with no text still replaces with our copied layers.
+            Box::pin(async move {
+                Some(read.await.map_or_else(
+                    |()| Picked::Unreadable(crate::i18n::tr("Couldn't read the clipboard, so nothing was replaced.").to_string()),
+                    |text| Picked::Contents(String::new(), text.unwrap_or_default().into_bytes()),
+                ))
+            })
+        },
+        true,
+        move |app, picked| {
+            let text = match picked {
+                Picked::Contents(_, text) => text,
+                Picked::Unreadable(why) => return app.toast(why),
+                Picked::Path(_) => return,
+            };
+            let svg = String::from_utf8(text).ok().filter(|t| !our_copy(app, t) && figcraft_engine::looks_like_svg(t));
+            let mut params = json!({"ids": ids});
+            if let Some(svg) = svg {
+                params["svg"] = json!(svg);
+            }
+            app.run("edit.pasteReplace", params);
+        },
+    );
+}
+
 /// The marker FigCraft puts on the system clipboard for copied layers with no text/SVG mirror.
 fn is_clipboard_marker(text: &str) -> bool {
     text.starts_with("figcraft://clipboard/")
 }
 
 /// Paste text from another app at `(cx, cy)` (`center`: centred there): a comment's link opens its
-/// thread, a prototype's link presents it, SVG imports, spreadsheet cells on a board make a table, anything else becomes a text
-/// layer.
+/// thread, a prototype's link presents it, SVG imports, spreadsheet cells on a board make a table,
+/// a web address on a board makes a link card, anything else becomes a text layer.
 fn paste_text(app: &mut FigApp, text: &str, (cx, cy): (f64, f64), center: bool) {
     let board = app.session.doc().is_ok_and(figcraft_engine::board::is_board);
     if text.trim().starts_with("figcraft://comment/") {
@@ -146,6 +202,19 @@ fn paste_text(app: &mut FigApp, text: &str, (cx, cy): (f64, f64), center: bool) 
                 "A table takes at most {rows} rows and {columns} columns: the rest wasn't pasted",
                 &[("rows", &rows.to_string()), ("columns", &columns.to_string())],
             ));
+        }
+    } else if let Some(url) = board.then(|| figcraft_engine::board::web_address(text)).flatten() {
+        // A card at once (centred in the view, or its top-left at the point), its preview when the
+        // page answers: offline it stays a card naming the address and site.
+        let mut params = json!({"url": url});
+        if !center {
+            (params["x"], params["y"]) = (json!(cx), json!(cy));
+        }
+        if let Some(card) = app.run("board.link", params) {
+            let started = app.session.start_background("board.linkPreview", json!({"id": card["id"]}));
+            if let Err(e) = started {
+                app.failed("board.linkPreview", &e);
+            }
         }
     } else if figcraft_engine::looks_like_svg(text) {
         use base64::Engine as _;
