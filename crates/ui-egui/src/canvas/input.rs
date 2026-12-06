@@ -234,7 +234,11 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     let scroll = wheel + pan;
     let editing_text = app.session.ds().map(|d| d.text_edit.is_some()).unwrap_or(false);
     let typing_elsewhere = crate::a11y::field_focused(&ctx);
-    app.canvas.space_pan = space && !editing_text && !typing_elsewhere;
+    let space = space && !editing_text && !typing_elsewhere;
+    // Space pressed while layers are being moved keeps them in their parent instead of panning.
+    let moving = app.canvas.dragging && app.session.tool.moves_layers();
+    app.canvas.space_pan = space && !moving;
+    app.canvas.space_keep = space && moving;
     if !app.canvas.dragging && crate::selection_spacing::input(app, &ctx, hover_pos, resp.hovered(), app.canvas.space_pan) {
         return false;
     }

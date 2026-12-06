@@ -17,6 +17,10 @@ impl Frames {
     fn new() -> Self {
         let mut session = Session::new();
         session.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 300, "height": 200})).unwrap();
+        Self::with(session)
+    }
+
+    fn with(session: Session) -> Self {
         let mut f = Frames { ctx: figcraft_ui_egui::framework::headless_context(), app: FigApp::new(session, Box::new(NoServices)), time: 0.0 };
         for _ in 0..3 {
             f.frame(vec![]);
@@ -131,4 +135,30 @@ fn a_primary_drag_released_during_a_pan_ends() {
         u.frame(vec![]);
         assert!(!u.app.session.tool.busy(), "{pan:?}: the primary release reached the engine");
     }
+}
+
+/// #3099: Space pressed while a layer is being dragged doesn't pan: it keeps the layer out of the
+/// frame under the pointer, and the layer still follows the pointer.
+#[test]
+fn space_during_a_layer_drag_keeps_its_parent_instead_of_panning() {
+    let mut session = Session::new();
+    let frame = session.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 200})).unwrap()["id"].clone();
+    let r = session.execute("shape.rectangle", &json!({"x": 300, "y": 0, "width": 50, "height": 50})).unwrap()["id"].clone();
+    let r = figcraft_engine::params::id_of(&r).unwrap();
+    session.execute("select.none", &json!({})).unwrap();
+    let mut u = Frames::with(session);
+    let (from, over, to) = (u.app.to_screen(325.0, 25.0), u.app.to_screen(200.0, 60.0), u.app.to_screen(100.0, 100.0));
+    u.frame(vec![Event::PointerMoved(from)]);
+    u.frame(vec![button(from, PointerButton::Primary, true)]);
+    u.frame(vec![Event::PointerMoved(over)]);
+    let view = u.cx();
+    u.frame(vec![space(true)]);
+    u.frame(vec![Event::PointerMoved(to)]);
+    u.frame(vec![button(to, PointerButton::Primary, false)]);
+    u.frame(vec![space(false)]);
+    assert_eq!(u.cx(), view, "Space mid-drag must not pan");
+    let doc = u.app.session.doc().unwrap();
+    let n = doc.node(r).unwrap();
+    assert_eq!(n.parent, Some(u.app.session.page().unwrap()), "the layer stays on the page, not in {frame}");
+    assert!(doc.world_bounds(r).unwrap().x0 < 300.0, "the layer still moved");
 }

@@ -201,7 +201,8 @@ impl Session {
                     }
                     return Err(e);
                 }
-                self.tool.gesture = Gesture::Move { start: ev.p(), ids, targets, duplicate: ev.alt, moved: false, deselect, keep };
+                self.tool.gesture =
+                    Gesture::Move { start: ev.p(), ids, targets, duplicate: ev.alt, moved: false, deselect, keep, keep_parent: ev.space };
                 self.tool.overlay.cursor = if ev.alt { Cursor::Copy } else { Cursor::Default };
             }
             None => {
@@ -325,10 +326,10 @@ impl Session {
                     let home = moving.first().and_then(|i| doc.node(*i)).and_then(|n| n.parent);
                     // Absolute children of an auto layout frame stay in it, and so do the layers of
                     // groups, boolean groups and instances ([`crate::drop::keeps_layers`]); the
-                    // rest may change parent.
+                    // rest may change parent, unless Space is held (they keep it and only move).
                     let flow = moving.iter().all(|i| doc.node(*i).is_some_and(|n| !n.child_layout.absolute))
                         && !home.is_some_and(|h| crate::drop::keeps_layers(doc, h));
-                    let target = if flow { crate::drop::drag_parent(doc, page, p, &moving) } else { home.unwrap_or(page) };
+                    let target = if flow && !ev.space { crate::drop::drag_parent(doc, page, p, &moving) } else { home.unwrap_or(page) };
                     let mode = doc.node(target).and_then(|n| n.layout.as_ref()).map(|l| l.mode);
                     if let (true, Some(mode)) = (flow, mode) {
                         // Into (or within) an auto layout frame: the layers take the slot (a grid: the
@@ -417,8 +418,9 @@ impl Session {
                     Cursor::Default
                 };
                 self.tool.gesture = g.clone();
-                if let Gesture::Move { moved, .. } = &mut self.tool.gesture {
+                if let Gesture::Move { moved, keep_parent, .. } = &mut self.tool.gesture {
                     *moved = true;
+                    *keep_parent = ev.space;
                 }
                 return Ok(());
             }

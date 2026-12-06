@@ -99,6 +99,8 @@ pub struct CanvasState {
     pub uncovered: f32,
     dragging: bool,
     space_pan: bool,
+    /// Space held while layers are being moved: they keep their parent (it doesn't pan).
+    space_keep: bool,
     middle_pan: Option<(Pos2, f64, f64)>,
     /// The zoom tool (Z held): zooming out (Alt) or in, and where its drag started.
     zoom_tool: Option<bool>,
@@ -194,6 +196,7 @@ impl Default for CanvasState {
             uncovered: 0.0,
             dragging: false,
             space_pan: false,
+            space_keep: false,
             middle_pan: None,
             cursor: None,
             zoom_tool: None,
@@ -442,6 +445,7 @@ fn pointer_event(app: &FigApp, kind: PointerKind, pos: Pos2, m: &egui::Modifiers
         // are being edited, where Cmd/Ctrl bends a segment).
         cmd: m.command || (app.ui.crop.is_some() && app.session.ds().is_ok_and(|d| d.vector_edit.is_none())),
         ctrl: m.ctrl,
+        space: app.canvas.space_keep,
         zoom,
         pressure: app.canvas.pressure,
     }

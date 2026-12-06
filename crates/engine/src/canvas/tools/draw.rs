@@ -125,8 +125,10 @@ impl Session {
     }
 
     pub(super) fn up(&mut self, ev: &PointerEvent) -> Result<()> {
-        // Alt went down or up since the last move: the drop is a copy or a move as the release has it.
-        if matches!(&self.tool.gesture, Gesture::Move { moved: true, duplicate, .. } if *duplicate != ev.alt) {
+        // Alt or Space went down or up since the last move: the drop is a copy or a move, into the
+        // frame under the pointer or not, as the release has it.
+        if matches!(&self.tool.gesture, Gesture::Move { moved: true, duplicate, keep_parent, .. } if *duplicate != ev.alt || *keep_parent != ev.space)
+        {
             self.drag(ev)?;
         }
         let g = std::mem::take(&mut self.tool.gesture);
