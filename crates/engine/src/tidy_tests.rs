@@ -285,6 +285,18 @@ fn without_pixel_snapping_a_centred_layer_keeps_its_half_pixel() {
 }
 
 #[test]
+fn with_a_larger_pixel_grid_a_tidied_grid_lands_on_its_cells() {
+    let mut s = Session::new();
+    s.execute("view.pixelGridSize", &json!({"size": 8})).unwrap();
+    let ids = grid(&mut s);
+    tidy(&mut s, &ids);
+    let got = all_xy(&s, &ids);
+    assert_eq!(got.len(), ids.len());
+    // The grid packs as columns: x is the axis that is rounded.
+    assert!(got.iter().all(|p| (p.0 / 8.0 - (p.0 / 8.0).round()).abs() < 1e-6), "positions across the columns sit on the grid of 8: {got:?}");
+}
+
+#[test]
 fn a_rotated_layer_is_tidied_by_its_box() {
     let mut s = Session::new();
     let a = make(&mut s, 0., 0., 50., 50.);

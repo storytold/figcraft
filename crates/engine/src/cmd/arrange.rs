@@ -309,7 +309,7 @@ fn tidy(s: &mut Session, p: &Value) -> Result<Value> {
     if spacing.is_some_and(|v| !v.is_finite() || v.abs() > 1_000_000.0) {
         return Err(bad("arrange.tidy", "spacing out of range"));
     }
-    let snap = s.ds()?.view.snap_pixel;
+    let snap = s.ds().map(|d| d.view.snap_pixel.then(|| d.view.grid_step()))?;
     let moves = crate::tidy::tidy_moves(s.doc()?, &ids, spacing, snap);
     if moves.is_empty() {
         return ok();

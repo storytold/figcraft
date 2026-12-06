@@ -67,14 +67,16 @@ pub(crate) fn apply_kept(prefs: &crate::Prefs, v: &mut ViewState) {
 }
 
 /// `view.pixelGridSize`: the pixel grid's cell, a whole number of page pixels from 1 to
-/// [`ViewState::MAX_PIXEL_GRID_SIZE`]; the preferences keep it for files opened later. Anything
-/// else is refused and changes nothing.
+/// [`ViewState::MAX_PIXEL_GRID_SIZE`]; the preferences keep it for files opened later, also with
+/// no file open (Preferences on the home screen). Anything else is refused and changes nothing.
 fn pixel_grid_size(s: &mut Session, p: &Value) -> Result<Value> {
     let max = ViewState::MAX_PIXEL_GRID_SIZE;
     let Some(size) = p.get("size").and_then(crate::view_state::valid_grid_size) else {
         return Err(bad("view.pixelGridSize", format!("`size` must be a whole number from 1 to {max}")));
     };
-    view(s)?.pixel_grid_size = size;
+    if let Ok(v) = view(s) {
+        v.pixel_grid_size = size;
+    }
     if s.prefs.pixel_grid_size != size {
         s.prefs.pixel_grid_size = size;
         s.prefs_unsaved = true;

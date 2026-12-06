@@ -335,6 +335,13 @@ fn a_custom_pixel_grid_size_draws_and_snaps_on_its_cells() {
     assert_eq!(ex(&mut s, "view.pixelGridSize", json!({"size": 8})), json!({"size": 8}));
     assert!(s.prefs_unsaved, "the preferences keep the size");
 
+    // With no file open (Preferences on the home screen) the kept size still changes.
+    let mut home = Session::empty();
+    assert_eq!(ex(&mut home, "view.pixelGridSize", json!({"size": 12})), json!({"size": 12}));
+    assert!(home.prefs.pixel_grid_size == 12 && home.prefs_unsaved, "kept without an open file");
+    ex(&mut home, "file.new", json!({}));
+    assert_eq!(view(&home).pixel_grid_size, 12, "the next file starts with it");
+
     // A larger cell shows from a lower zoom: its lines are as far apart on screen.
     let at = |zoom: f64, size: u32| ViewState { zoom, pixel_grid_size: size, ..ViewState::default() }.pixel_grid_shown();
     assert!(at(0.5, 8) && !at(0.5, 1), "a grid of 8 shows where a one-pixel grid doesn't");

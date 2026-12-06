@@ -48,9 +48,9 @@ pub fn can_tidy(doc: &Document, ids: &[NodeId]) -> bool {
 }
 
 /// The page-space moves that tidy `ids` (empty when unavailable or when nothing would move).
-/// `spacing` sets the gap and lets two layers through; `snap` rounds a grid's positions across its
-/// packing axis to whole pixels.
-pub(crate) fn tidy_moves(doc: &Document, ids: &[NodeId], spacing: Option<f64>, snap: bool) -> Vec<Move> {
+/// `spacing` sets the gap and lets two layers through; `snap` (the pixel grid's cell, `None` with
+/// Snap to pixel grid off) rounds a grid's positions across its packing axis to its multiples.
+pub(crate) fn tidy_moves(doc: &Document, ids: &[NodeId], spacing: Option<f64>, snap: Option<f64>) -> Vec<Move> {
     let min = if spacing.is_some() { 2 } else { 3 };
     let Some((items, shape)) = available(doc, ids, min) else { return Vec::new() };
     let moves = match shape {
@@ -209,8 +209,12 @@ fn line_moves(items: &[Item], vertical: bool, spacing: Option<f64>) -> Vec<Move>
     out
 }
 
-fn snap_to(v: f64, snap: bool) -> f64 {
-    if snap { (v + 0.5).floor() } else { v }
+/// `v` on the nearest multiple of the grid's cell `snap` (half up), or as it is without one.
+fn snap_to(v: f64, snap: Option<f64>) -> f64 {
+    match snap.filter(|k| k.is_finite() && *k > 0.0) {
+        Some(k) => (v / k + 0.5).floor() * k,
+        None => v,
+    }
 }
 
 /// A unit's box on the packing axis: where it starts and how wide it is (its widest layer, around
@@ -239,7 +243,7 @@ fn unit_gaps(units: &[Vec<Item>], vertical: bool) -> Vec<f64> {
 /// A grid packed in `units` (columns, or rows when `vertical`): the units are evened around where
 /// they were, every layer is centred in its unit and each unit is laid out from the selection's
 /// start on the other axis.
-fn grid_moves(units: &[Vec<Item>], vertical: bool, spacing: Option<f64>, snap: bool) -> Vec<Move> {
+fn grid_moves(units: &[Vec<Item>], vertical: bool, spacing: Option<f64>, snap: Option<f64>) -> Vec<Move> {
     let boxes: Vec<(f64, f64)> = units.iter().map(|u| unit_box(u, vertical)).collect();
     let across: Vec<f64> = boxes
         .windows(2)
