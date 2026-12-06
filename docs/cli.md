@@ -336,16 +336,14 @@ the flags leave the output identical when nothing strays outside the roots.
 Every command with its label, shortcut, undoable flag (`*`) and parameter docs; `--json` for
 machines.
 
-### `mcp [--attach PORT] [--automation-read-root DIR]… [--automation-write-root DIR]… [--automation-allow-server URL]…`
+### `mcp [--headless] [--attach PORT] [--automation-read-root DIR]… [--automation-write-root DIR]… [--automation-allow-server URL]…`
 
-Serve MCP on stdio. While the ArtCraft Launcher's AI agents switch names FigCraft, each call goes to
-the open FigCraft window (started when closed) and otherwise to a session without a window, which
-uses the automation roots or else the agent folders (only the first write root is used there).
-Without the switch, or with `--headless`, it runs headless. `--attach` drives a running app started
+Serve MCP on stdio. For an agent, run `figcraft-cli mcp --headless --automation-read-root DIR
+--automation-write-root DIR`: a session without a window, confined to those folders. `--attach` drives a running app started
 with `figcraft --control PORT`, reading that port's token file. See [mcp.md](mcp.md). The automation roots (each repeatable; existing
 folders) confine the files the agent's calls read (inside a read or write root) and write (inside a
 write root); everything else is refused ([mcp.md › Confining file access](mcp.md#confining-file-access)).
-Without the launcher's switch, or with `--headless`, headless MCP requires both
+Headless MCP requires both
 `--automation-read-root` and `--automation-write-root`; `--attach` uses the attached app's roots
 instead.
 They apply to the headless session only, and that is why `--attach` refuses them: an attached server
