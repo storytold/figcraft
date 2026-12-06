@@ -498,7 +498,7 @@ impl Store {
     pub fn try_open(root: &Path, cfg: StoreConfig) -> Result<Option<Store>, String> {
         let Some(lock) = lock(root)? else { return Ok(None) };
         for name in [KEY, BLOCKED, REPORTS] {
-            let _ = fs::remove_file(disk::temp_of(&root.join(name)));
+            disk::remove_stale(&disk::temp_of(&root.join(name)));
         }
         let key = load_key(root)?;
         let dir = root.join(FILES);
@@ -589,14 +589,14 @@ impl Store {
         for name in [SNAPSHOT, LOG, META, LINKS, USAGE, ACTIONS, ASSET_ACTIONS] {
             let tmp = disk::temp_of(&path.join(name));
             if tmp.exists() {
-                let _ = fs::remove_file(&tmp);
+                disk::remove_stale(&tmp);
             }
         }
         if let Ok(entries) = fs::read_dir(path) {
             for e in entries.flatten() {
                 let name = e.file_name().to_string_lossy().into_owned();
                 if name.starts_with("library-") && name.ends_with(".bin.tmp") {
-                    let _ = fs::remove_file(e.path());
+                    disk::remove_stale(&e.path());
                 }
             }
         }
@@ -611,7 +611,7 @@ impl Store {
         {
             log::info!("file at {}: its log isn't of its snapshot's generation; it is replayed over it when the file opens", path.display());
         }
-        let bytes = [SNAPSHOT, LOG].iter().filter_map(|n| fs::metadata(path.join(n)).ok()).map(|m| m.len()).sum();
+        let bytes = [SNAPSHOT, LOG].iter().filter_map(|n| disk::len_of(&path.join(n))).sum();
         let opened_written = meta.opened;
         Ok(Entry { meta, links, log: None, bytes, forced: 0, parked: None, opened_written })
     }

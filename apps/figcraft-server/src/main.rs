@@ -46,7 +46,9 @@ fn main() -> ExitCode {
             std::thread::park();
         }
     }
-    let _ = stopped.recv();
+    if stopped.recv().is_err() {
+        log::warn!("the stop signal channel closed; stopping now");
+    }
     log::info!("stopping: saving open files and telling everyone the server is restarting");
     running.stop();
     log::info!("stopped");
