@@ -399,7 +399,9 @@ impl Presenter {
     /// presented; a frame let go is only drawn again, which costs time.
     fn evict_textures(&mut self, keep: NodeId) {
         while self.textures.len() > MAX_TEXTURES {
-            let Some(old) = self.textures.iter().filter(|(id, _)| **id != keep).min_by_key(|(_, t)| t.used).map(|(id, _)| *id) else {
+            let Some(old) =
+                self.textures.iter().filter(|(id, _)| **id != keep && **id != self.current).min_by_key(|(_, t)| t.used).map(|(id, _)| *id)
+            else {
                 break;
             };
             self.textures.remove(&old);
@@ -412,16 +414,13 @@ const MAX_DEPTH: usize = 1024;
 
 /// Frame `id` draws the same in `a` and `b`: its layers, the containers it sits in (each one as it
 /// is: a turn, a fade, a clip or a variable mode there changes its pixels), and the file's variables,
-/// styles, colour profile and images (named by their content's hash, and by their size, which the
-/// picture is scaled from) are the same. A change to a
+/// styles, colour profile and images (compared by their size and bytes) are the same. A change to a
 /// node it doesn't contain, or to another frame, leaves it the same, except a pattern fill's source:
 /// a pattern draws the layer it names wherever that is, so a frame with a pattern is never the same.
 pub(crate) fn same_picture(a: &Document, b: &Document, id: NodeId) -> bool {
-    // A collaborator can give an image a new size under the same key, as long as its bytes stay: the
-    // size decides how the picture is drawn, so it is compared too.
-    let images = a.images.len() == b.images.len()
-        && a.images.iter().all(|(k, img)| b.images.get(k).is_some_and(|other| img.width == other.width && img.height == other.height));
-    if a.variables != b.variables || a.styles != b.styles || a.color_profile != b.color_profile || !images {
+    // Images compare by key, size and bytes (`ImageData`'s equality): a key that isn't a content hash
+    // doesn't promise its bytes, and a collaborator can give an image new bytes or a new size under it.
+    if a.variables != b.variables || a.styles != b.styles || a.color_profile != b.color_profile || a.images != b.images {
         return false;
     }
     let (mut pa, mut pb) = (a.node(id).and_then(|n| n.parent), b.node(id).and_then(|n| n.parent));

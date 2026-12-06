@@ -839,5 +839,6 @@ fn the_presenter_keeps_a_bounded_number_of_frame_textures() {
     }
     assert_eq!(p.textures.len(), super::actions::MAX_TEXTURES, "the textures held are capped");
     assert!(p.textures.contains_key(frames.last().unwrap()), "the frame drawn last is kept");
-    assert!(!p.textures.contains_key(&frames[0]), "the frame drawn first, least recently, is let go");
+    assert!(p.textures.contains_key(&p.current), "the frame presented is kept, though it was drawn first");
+    assert!(!p.textures.contains_key(&frames[1]), "the least recently drawn other frame is let go");
 }

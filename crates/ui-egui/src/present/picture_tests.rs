@@ -103,3 +103,14 @@ fn a_frame_is_drawn_again_when_an_image_in_the_file_changes_size_under_the_same_
     assert!(same_picture(&before, &before.clone(), a));
     assert!(!same_picture(&before, &after, a), "the image's size changed: the frame is scaled from it differently");
 }
+
+#[test]
+fn a_frame_is_drawn_again_when_an_image_under_the_same_key_gets_other_bytes() {
+    let mut s = figcraft_engine::Session::new();
+    let a = node(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
+    let mut before = s.doc().unwrap().clone();
+    before.images.insert("pic".into(), figcraft_doc::ImageData::new(std::sync::Arc::new(vec![1, 2, 3]), 10, 10));
+    let mut after = before.clone();
+    after.images.insert("pic".into(), figcraft_doc::ImageData::new(std::sync::Arc::new(vec![9, 9, 9]), 10, 10));
+    assert!(!same_picture(&before, &after, a), "the image's bytes changed under the same key and size");
+}
