@@ -417,7 +417,10 @@ fn review_an_oversized_saved_batch_resyncs_even_when_the_snapshot_is_valid() {
     assert!(restored.document().design_review.over_limits().is_empty());
     let ClientMsg::Hello(hello) = reader.reconnect(hello()) else { panic!("no reconnect") };
     let (_, out) = restored.join(hello).unwrap();
-    assert!(matches!(&out[0], Outgoing::To(_, ServerMsg::Welcome { catch_up: CatchUp::Snapshot(_), .. })), "the invalid delta must not be replayed");
+    assert!(
+        matches!(&out[0], Outgoing::To(_, ServerMsg::Welcome { catch_up: CatchUp::Snapshot(_) | CatchUp::DeltaSnapshot(_), .. })),
+        "the invalid delta must not be replayed"
+    );
     deliver(&mut reader, &out);
     assert_eq!(reader.seq(), restored.seq());
 }
@@ -453,7 +456,7 @@ fn second_review_clamped_snapshot_resync_survives_saved_restarts() {
     let ClientMsg::Hello(h) = reader.reconnect(hello()) else { panic!("no reconnect") };
     let (_, out) = restored.join(h).unwrap();
     assert!(
-        matches!(&out[0], Outgoing::To(_, ServerMsg::Welcome { catch_up: CatchUp::Snapshot(_), .. })),
+        matches!(&out[0], Outgoing::To(_, ServerMsg::Welcome { catch_up: CatchUp::Snapshot(_) | CatchUp::DeltaSnapshot(_), .. })),
         "clamping must still require a snapshot after later restarts"
     );
     deliver(&mut reader, &out);

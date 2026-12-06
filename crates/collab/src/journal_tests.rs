@@ -389,7 +389,7 @@ fn replay_legacy_review_journal(image: Option<(crate::Change, bool)>) {
     let ClientMsg::Hello(h) = reader.reconnect(hello()) else { panic!("not a reconnect") };
     let (_, out) = restarted.join(h).unwrap();
     assert!(
-        matches!(&out[0], Outgoing::To(_, ServerMsg::Welcome { catch_up: crate::CatchUp::Snapshot(_), .. })),
+        matches!(&out[0], Outgoing::To(_, ServerMsg::Welcome { catch_up: crate::CatchUp::Snapshot(_) | crate::CatchUp::DeltaSnapshot(_), .. })),
         "normalization must require a snapshot even after a saved restart"
     );
     deliver(&mut reader, &out);

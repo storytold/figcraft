@@ -344,7 +344,7 @@ fn snapshot_encoding_keeps_the_existing_framing_and_checksum() {
         let mut state = Server::new(doc("Snapshot framing"), "", figcraft_collab::Limits::default()).state().unwrap();
         state.resync = resync;
         let body = figcraft_collab::message::encode(&state).unwrap();
-        let mut expected = b"FCSN\x02".to_vec();
+        let mut expected = b"FCSN\x03".to_vec();
         expected.extend_from_slice(&37u64.to_le_bytes());
         expected.extend_from_slice(&crc32fast::hash(&body).to_le_bytes());
         expected.extend_from_slice(&body);
