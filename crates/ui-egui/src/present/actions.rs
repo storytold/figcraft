@@ -320,7 +320,10 @@ impl Presenter {
         let key = (self.rev, px.to_bits(), clock.map_or(0, |c| c.0));
         let covers = |b: &figcraft_geom::Rect| b.x0 <= visible.x0 && b.y0 <= visible.y0 && b.x1 >= visible.x1 && b.y1 >= visible.y1;
         self.take_detail(ctx);
-        let asked = self.detail_asked.is_some_and(|a| a.id == id && a.key == key && covers(&a.bounds));
+        // Text laid out before a font loaded is stale: a detail asked then is asked again. Read
+        // before the request, so a font loading while the worker renders leaves it stale.
+        let fonts = figcraft_text::layout_generation();
+        let asked = self.detail_asked.is_some_and(|a| a.id == id && a.key == key && a.fonts == fonts && covers(&a.bounds));
         let side = ctx.input(|i| i.max_texture_side) as f64 - 2.0;
         // No detail is needed (the frame now fits one texture, or none of it is in view): an
         // earlier one at this scale must not stand in over the whole-frame texture.
@@ -328,7 +331,7 @@ impl Presenter {
         if !moving && !asked {
             let ask = super::detail::Ask { doc: doc.clone(), id, rect, scale: texture_scale_for(rect, px, side), time: t };
             let seq = self.detail_worker.get_or_insert_with(|| super::detail::DetailWorker::new(ctx)).submit(ask);
-            self.detail_asked = Some(super::detail::Asked { seq, id, key, bounds: rect, fonts: figcraft_text::layout_generation() });
+            self.detail_asked = Some(super::detail::Asked { seq, id, key, bounds: rect, fonts });
             self.take_detail(ctx);
         }
         self.detail.as_ref().filter(|(did, d)| *did == id && d.key.1 == key.1 && covers(&d.bounds)).map(|(_, d)| d.clone())
@@ -433,12 +436,14 @@ pub(crate) fn same_picture(a: &Document, b: &Document, id: NodeId) -> bool {
             e.is_some_and(|(r, _)| r.x0 <= frame.x1 + 1.0 && r.x1 >= frame.x0 - 1.0 && r.y0 <= frame.y1 + 1.0 && r.y1 >= frame.y0 - 1.0)
         };
         let siblings = a.node(id).and_then(|n| n.parent).and_then(|p| a.node(p)).map_or(&[][..], |p| p.children.as_slice());
-        for c in siblings.iter().filter(|c| **c != id) {
-            let edge = |d: &Document| d.node(*c).and_then(figcraft_render::retained::snap_edge_of);
-            let (ea, eb) = (edge(a), edge(b));
-            if ea != eb && (near(ea) || near(eb)) {
-                return false;
-            }
+        let others = || siblings.iter().filter(|c| **c != id);
+        let edge = |d: &Document, c: &NodeId| d.node(*c).and_then(figcraft_render::retained::snap_edge_of);
+        // A neighbour that meets the frame's edges can share one merged edge with others on its
+        // line, and the merged edge's opacity is all of theirs. So once one meets it, every
+        // sibling counts, not only the ones that meet it.
+        let meets = others().any(|c| near(edge(a, c)) || near(edge(b, c)));
+        if meets && others().any(|c| edge(a, c) != edge(b, c)) {
+            return false;
         }
     }
     sa.len() == sb.len() && sa.iter().zip(&sb).all(|(x, y)| x == y && same(a.node(*x), b.node(*y)))

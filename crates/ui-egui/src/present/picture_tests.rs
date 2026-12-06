@@ -74,3 +74,20 @@ fn a_frame_that_snaps_to_a_sibling_is_drawn_again_when_the_sibling_moves_away() 
     assert_ne!(pixels(&before), pixels(s.doc().unwrap()), "the sibling's move changes how the frame is drawn");
     assert!(!same_picture(&before, s.doc().unwrap(), a), "the frame's edge no longer snaps to the sibling: it is drawn again");
 }
+
+#[test]
+fn a_frame_snaps_to_a_stack_of_neighbours_when_a_far_one_of_them_turns_translucent() {
+    let mut s = figcraft_engine::Session::new();
+    // A frame whose right edge sits on 100.4, against three frames stacked on that edge. Their
+    // left edges merge into one, which the top one alone would not make opaque-only: the bottom
+    // one's opacity decides whether the frame's edge rounds outward, and it is too far from the frame to count as a neighbour.
+    let a = node(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100.4, "height": 20})).unwrap());
+    s.execute("frame.create", &json!({"x": 100.4, "y": 0, "width": 50, "height": 20})).unwrap();
+    s.execute("frame.create", &json!({"x": 100.4, "y": 20, "width": 50, "height": 20})).unwrap();
+    let low = node(&s.execute("frame.create", &json!({"x": 100.4, "y": 40, "width": 50, "height": 20})).unwrap());
+    let pixels = |d: &figcraft_doc::Document| figcraft_render::render_node(d, a, 1.0).map(|p| (p.width(), p.height(), p.data().to_vec()));
+    let before = s.doc().unwrap().clone();
+    s.execute("node.set", &json!({"id": low.0, "props": {"opacity": 0.5}})).unwrap();
+    assert_ne!(pixels(&before), pixels(s.doc().unwrap()), "the bottom neighbour's opacity changes how the frame's edge is drawn");
+    assert!(!same_picture(&before, s.doc().unwrap(), a), "the merged edge changed: the frame is drawn again");
+}
