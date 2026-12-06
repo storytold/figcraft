@@ -42,9 +42,9 @@ pub(super) fn store_clipboard(
     Ok(())
 }
 
-type Copied = (Vec<(NodeId, Vec<Node>)>, BTreeMap<String, ImageData>, Option<figcraft_geom::Rect>);
+pub(crate) type Copied = (Vec<(NodeId, Vec<Node>)>, BTreeMap<String, ImageData>, Option<figcraft_geom::Rect>);
 
-fn copied(doc: &Document, ids: &[NodeId]) -> Copied {
+pub(crate) fn copied(doc: &Document, ids: &[NodeId]) -> Copied {
     let ids = z_sorted(doc, &roots(doc, ids));
     let mut nodes = Vec::new();
     let mut images = BTreeMap::new();

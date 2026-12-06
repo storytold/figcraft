@@ -9,14 +9,14 @@ use serde_json::json;
 use crate::layers_drag_tests::Ui;
 use crate::live_tests::{flat, has_text, text_center};
 
-fn click(u: &mut Ui, p: Pos2) {
+pub(crate) fn click(u: &mut Ui, p: Pos2) {
     for pressed in [true, false] {
         u.frame(vec![Event::PointerMoved(p), Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
     }
     u.frame(vec![]);
 }
 
-fn board() -> Ui {
+pub(crate) fn board() -> Ui {
     let mut s = Session::new();
     s.execute("file.newBoard", &json!({})).unwrap();
     let mut u = Ui::new(s);
@@ -25,7 +25,7 @@ fn board() -> Ui {
 }
 
 /// The templates button: left of the Design panel's button at the board toolbar's right end.
-fn templates_button(u: &Ui) -> Pos2 {
+pub(crate) fn templates_button(u: &Ui) -> Pos2 {
     let p = crate::toolbar::pill_rect(u.app.canvas.rect, crate::toolbar::bar_width(&u.app));
     pos2(p.max.x - 8.0 - 32.0 - 8.0 - 16.0, p.center().y)
 }

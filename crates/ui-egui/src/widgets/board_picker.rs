@@ -1,6 +1,7 @@
 //! Boards in the UI, continued: the toolbar's templates picker (a popover of the board templates,
-//! each with a picture of itself, and a table) and the table's part of the bar over the selection
-//! (add or remove a row or a column).
+//! each with a picture of itself, a table, your own templates, and a button that saves the
+//! selection as one) and the table's part of the bar over the selection (add or remove a row or a
+//! column).
 
 use std::collections::HashMap;
 
@@ -36,6 +37,10 @@ pub(crate) fn button(app: &mut FigApp, ui: &mut Ui, at: Pos2, top: f32, t: &Toke
     }
     if resp.clicked() {
         app.ui.tool_flyout = if open { None } else { Some(KEY) };
+        if !open {
+            // Your own templates may have been saved over since: their pictures are drawn again.
+            ui.ctx().data_mut(|d| d.get_temp_mut_or_default::<Pictures>(area_id()).own.clear());
+        }
     }
     if app.ui.tool_flyout == Some(KEY) {
         picker(app, ui, r, top - 8.0, t);
@@ -47,9 +52,10 @@ fn area_id() -> egui::Id {
     egui::Id::unique("board_templates_area")
 }
 
-/// A template's picture: the template built on a board of its own and drawn small.
-fn picture(ctx: &egui::Context, id: &str) -> Option<egui::TextureHandle> {
-    let doc = figcraft_engine::board_templates::preview(id).ok()?;
+/// A template's picture: the template (built-in `id`, or your own called `own`) built on a board
+/// of its own and drawn small.
+fn picture(ctx: &egui::Context, session: &figcraft_engine::Session, id: &str, own: bool) -> Option<egui::TextureHandle> {
+    let doc = if own { figcraft_engine::board_own_templates::preview(session, id) } else { figcraft_engine::board_templates::preview(id) }.ok()?;
     let layers = doc.node(doc.first_page()?)?.children.clone();
     let b = layers.iter().filter_map(|l| figcraft_render::export_bounds(&doc, *l)).reduce(|a, b| a.union(b))?;
     if !(b.width() > 0.0 && b.height() > 0.0) {
@@ -58,86 +64,175 @@ fn picture(ctx: &egui::Context, id: &str) -> Option<egui::TextureHandle> {
     let fit = (f64::from(CARD.x - 16.0) / b.width()).min(f64::from(PICTURE_H - 12.0) / b.height());
     let pix = figcraft_render::render_area(&doc, &layers, b, (fit * f64::from(ctx.pixels_per_point())).min(1.0))?;
     let image = crate::render_worker::screen_image(&pix, doc.color_profile);
-    Some(ctx.load_texture(format!("board-template-{id}"), image, egui::TextureOptions::LINEAR))
+    Some(ctx.load_texture(format!("board-template-{}-{id}", if own { "own" } else { "built-in" }), image, egui::TextureOptions::LINEAR))
 }
 
-/// The templates' pictures, drawn the first time the picker opens.
+/// The templates' pictures, drawn the first time the picker shows each; your own ones (keyed by
+/// name) are drawn again each time it opens, as one may have been saved over since.
 #[derive(Clone, Default)]
-struct Pictures(HashMap<&'static str, Option<egui::TextureHandle>>);
+struct Pictures {
+    built_in: HashMap<&'static str, Option<egui::TextureHandle>>,
+    own: HashMap<String, Option<egui::TextureHandle>>,
+}
 
-/// The picker: a card for each template and one for a table, its bottom at `bottom`, from the
+/// What a card in the picker places.
+enum Card<'a> {
+    BuiltIn(&'static figcraft_engine::board_templates::BoardTemplate),
+    Table,
+    Own(&'a str),
+}
+
+/// What the picker was asked to do this frame.
+enum Picked {
+    Place(&'static str, serde_json::Value),
+    Delete(String),
+    Save,
+}
+
+const FOOTER_H: f32 = 36.0;
+
+/// The picker: a card for each template and one for a table, then a card for each of your own
+/// templates, and a button that saves the selection as one; its bottom at `bottom`, from the
 /// button `anchor`'s right edge leftwards (inside the canvas).
 fn picker(app: &mut FigApp, ui: &mut Ui, anchor: Rect, bottom: f32, t: &Tokens) {
     let ctx = ui.ctx().clone();
     let mut pictures: Pictures = ctx.data(|d| d.get_temp(area_id())).unwrap_or_default();
+    let own: Vec<String> = figcraft_engine::board_own_templates::names(&app.session).map(str::to_string).collect();
     for tpl in TEMPLATES {
-        pictures.0.entry(tpl.id).or_insert_with(|| picture(&ctx, tpl.id));
+        pictures.built_in.entry(tpl.id).or_insert_with(|| picture(&ctx, &app.session, tpl.id, false));
     }
-    let count = TEMPLATES.len() + 1;
-    let rows = count.div_ceil(COLUMNS);
-    let size = vec2(COLUMNS as f32 * (CARD.x + GAP) - GAP + 2.0 * PAD, TITLE_H + rows as f32 * (CARD.y + GAP) - GAP + 2.0 * PAD);
+    for name in &own {
+        if !pictures.own.contains_key(name) {
+            pictures.own.insert(name.clone(), picture(&ctx, &app.session, name, true));
+        }
+    }
+    let built_in_rows = (TEMPLATES.len() + 1).div_ceil(COLUMNS);
+    let own_rows = own.len().div_ceil(COLUMNS);
+    let rows_h = |rows: usize| rows as f32 * (CARD.y + GAP);
+    let own_h = if own.is_empty() { 0.0 } else { TITLE_H + rows_h(own_rows) };
+    let size = vec2(COLUMNS as f32 * (CARD.x + GAP) - GAP + 2.0 * PAD, TITLE_H + rows_h(built_in_rows) + own_h + FOOTER_H + 2.0 * PAD - GAP);
     let canvas = app.canvas.rect;
     let x = (anchor.max.x - size.x).min(canvas.max.x - size.x - 8.0).max(canvas.min.x + 8.0);
-    let mut chosen = None;
-    egui::Area::new(area_id()).fixed_pos(pos2(x, bottom - size.y)).order(egui::Order::Foreground).show(&ctx, |ui| {
-        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-        a11y::container_bounds(ui, rect);
-        let p = ui.painter();
-        p.rect_filled(rect, CornerRadius::same(13), t.menu);
-        p.text(pos2(rect.min.x + PAD + 2.0, rect.min.y + PAD + 8.0), Align2::LEFT_CENTER, tr("Templates"), crate::theme::semibold(12.0), t.menu_text);
-        for i in 0..count {
-            let (col, row) = (i % COLUMNS, i / COLUMNS);
-            let at = pos2(rect.min.x + PAD + col as f32 * (CARD.x + GAP), rect.min.y + PAD + TITLE_H + row as f32 * (CARD.y + GAP));
-            let r = Rect::from_min_size(at, CARD);
-            let tpl = TEMPLATES.get(i);
-            let label = tpl.map_or(tr("Table"), |tpl| tr(tpl.name));
-            let resp = ui.interact(r, ui.scope_id().with(("board_template", i)), Sense::click());
-            a11y::menu_item(&resp, label, "", None);
-            a11y::own_focus(&resp);
-            let p = ui.painter();
-            if resp.hovered() || resp.has_focus() {
-                p.rect_filled(r, CornerRadius::same(8), t.menu_hover);
-            }
-            let pic = Rect::from_min_size(r.min + vec2(4.0, 4.0), vec2(CARD.x - 8.0, PICTURE_H));
-            p.rect_filled(pic, CornerRadius::same(6), crate::theme::c32(figcraft_doc::BOARD_PAGE));
-            p.rect_stroke(pic, CornerRadius::same(6), Stroke::new(1.0, t.border), StrokeKind::Inside);
-            match tpl.and_then(|tpl| pictures.0.get(tpl.id)).and_then(Option::as_ref) {
-                Some(tex) => {
-                    let s = tex.size_vec2() / ctx.pixels_per_point();
-                    let k = ((pic.width() - 12.0) / s.x).min((pic.height() - 12.0) / s.y).min(1.0);
-                    p.image(
-                        tex.id(),
-                        Rect::from_center_size(pic.center(), s * k),
-                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                        egui::Color32::WHITE,
-                    );
+    let has_selection = !app.session.selection().is_empty();
+    let mut picked = None;
+    // At most the room above the toolbar (at least one row of cards): your templates scroll past it.
+    let shown_h = size.y.min(bottom - canvas.min.y - 8.0).max(TITLE_H + CARD.y + 2.0 * PAD);
+    egui::Area::new(area_id()).fixed_pos(pos2(x, bottom - shown_h)).order(egui::Order::Foreground).show(&ctx, |ui| {
+        let frame = Rect::from_min_size(ui.cursor().min, vec2(size.x, shown_h));
+        a11y::container_bounds(ui, frame);
+        ui.painter().rect_filled(frame, CornerRadius::same(13), t.menu);
+        egui::ScrollArea::vertical().id_salt("board_templates_scroll").max_height(shown_h).min_scrolled_height(shown_h).show(ui, |ui| {
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            let heading = |ui: &Ui, y: f32, text: &str| {
+                ui.painter().text(pos2(rect.min.x + PAD + 2.0, y + 8.0), Align2::LEFT_CENTER, text, crate::theme::semibold(12.0), t.menu_text);
+            };
+            heading(ui, rect.min.y + PAD, tr("Templates"));
+            let grid_at = |top: f32, i: usize| {
+                let (col, row) = (i % COLUMNS, i / COLUMNS);
+                Rect::from_min_size(pos2(rect.min.x + PAD + col as f32 * (CARD.x + GAP), top + row as f32 * (CARD.y + GAP)), CARD)
+            };
+            let top = rect.min.y + PAD + TITLE_H;
+            let built_in = TEMPLATES.iter().map(Card::BuiltIn).chain([Card::Table]);
+            for (i, card) in built_in.enumerate() {
+                if let Some(pick) = card_ui(ui, t, &pictures, grid_at(top, i), i, &card) {
+                    picked = Some(pick);
                 }
-                // The table (and a template whose picture couldn't be drawn): its mark.
-                None => icons::paint(
-                    p,
-                    Rect::from_center_size(pic.center(), vec2(32.0, 32.0)),
-                    if tpl.is_some() { Icon::Templates } else { Icon::Table },
-                    egui::Color32::from_gray(90),
-                ),
             }
-            p.text(pos2(r.min.x + 6.0, pic.max.y + 13.0), Align2::LEFT_CENTER, label, regular(12.0), t.menu_text);
-            if resp.clicked() {
-                chosen = Some(i);
+            let mut y = top + rows_h(built_in_rows);
+            if !own.is_empty() {
+                heading(ui, y, tr("Your templates"));
+                y += TITLE_H;
+                for (i, name) in own.iter().enumerate() {
+                    if let Some(pick) = card_ui(ui, t, &pictures, grid_at(y, i), TEMPLATES.len() + 1 + i, &Card::Own(name)) {
+                        picked = Some(pick);
+                    }
+                }
+                y += rows_h(own_rows);
             }
-        }
+            // Save the selection as a template (it asks for a name).
+            let mut footer = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(rect.min.x + PAD, y), rect.max - vec2(PAD, PAD))));
+            let save = crate::widgets::button(&mut footer, tr("Save selection as template…"), false, has_selection);
+            if save.clicked() && has_selection {
+                picked = Some(Picked::Save);
+            }
+        });
     });
     ctx.data_mut(|d| d.insert_temp(area_id(), pictures));
     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         app.ui.tool_flyout = None;
     }
-    if let Some(i) = chosen {
-        let (cmd, params) = match TEMPLATES.get(i) {
-            Some(tpl) => ("board.template", json!({"name": tpl.id})),
-            None => ("board.table", json!({})),
-        };
-        app.run(cmd, params);
-        app.ui.tool_flyout = None;
+    match picked {
+        Some(Picked::Place(cmd, params)) => {
+            app.run(cmd, params);
+            app.ui.tool_flyout = None;
+        }
+        Some(Picked::Delete(name)) => {
+            if app.run("board.deleteTemplate", json!({"name": name})).is_some() {
+                app.toast(crate::i18n::trf("Deleted the template “{name}”", &[("name", &name)]));
+            }
+        }
+        Some(Picked::Save) => {
+            app.ui.tool_flyout = None;
+            app.ui.menu_input = Some(crate::dialogs::MenuInput::SaveTemplate { name: String::new(), confirm: false });
+        }
+        None => {}
     }
+}
+
+/// One card of the picker in `r` (the `i`th): its picture and name, and for your own templates a
+/// Delete button in its corner. What a click on it asks for.
+fn card_ui(ui: &mut Ui, t: &Tokens, pictures: &Pictures, r: Rect, i: usize, card: &Card) -> Option<Picked> {
+    let ctx = ui.ctx().clone();
+    let (label, tex) = match card {
+        Card::BuiltIn(tpl) => (tr(tpl.name).to_string(), pictures.built_in.get(tpl.id).and_then(Option::as_ref)),
+        Card::Table => (tr("Table").to_string(), None),
+        Card::Own(name) => (name.to_string(), pictures.own.get(*name).and_then(Option::as_ref)),
+    };
+    let resp = ui.interact(r, ui.scope_id().with(("board_template", i)), Sense::click());
+    a11y::menu_item(&resp, &label, "", None);
+    a11y::own_focus(&resp);
+    let p = ui.painter();
+    if resp.hovered() || resp.has_focus() {
+        p.rect_filled(r, CornerRadius::same(8), t.menu_hover);
+    }
+    let pic = Rect::from_min_size(r.min + vec2(4.0, 4.0), vec2(CARD.x - 8.0, PICTURE_H));
+    p.rect_filled(pic, CornerRadius::same(6), crate::theme::c32(figcraft_doc::BOARD_PAGE));
+    p.rect_stroke(pic, CornerRadius::same(6), Stroke::new(1.0, t.border), StrokeKind::Inside);
+    match tex {
+        Some(tex) => {
+            let s = tex.size_vec2() / ctx.pixels_per_point();
+            let k = ((pic.width() - 12.0) / s.x).min((pic.height() - 12.0) / s.y).min(1.0);
+            p.image(tex.id(), Rect::from_center_size(pic.center(), s * k), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), egui::Color32::WHITE);
+        }
+        // The table (and a template whose picture couldn't be drawn): its mark.
+        None => icons::paint(
+            p,
+            Rect::from_center_size(pic.center(), vec2(32.0, 32.0)),
+            if matches!(card, Card::Table) { Icon::Table } else { Icon::Templates },
+            egui::Color32::from_gray(90),
+        ),
+    }
+    let name = crate::widgets::elide(ui, &label, CARD.x - 12.0);
+    ui.painter().text(pos2(r.min.x + 6.0, pic.max.y + 13.0), Align2::LEFT_CENTER, name, regular(12.0), t.menu_text);
+    if let Card::Own(own) = card {
+        let tip = crate::i18n::trf("Delete {name}", &[("name", own)]);
+        let x = Rect::from_min_size(pos2(pic.max.x - 24.0, pic.min.y + 4.0), vec2(20.0, 20.0));
+        let del = ui.interact(x, ui.scope_id().with(("board_template_delete", i)), Sense::click()).on_hover_text(&tip);
+        a11y::button(&del, &tip);
+        a11y::own_focus(&del);
+        if resp.hovered() || resp.has_focus() || del.hovered() || del.has_focus() {
+            ui.painter().rect_filled(x, CornerRadius::same(5), if del.hovered() { t.hover } else { t.menu });
+            icons::paint(ui.painter(), x.shrink(3.0), Icon::Close, t.icon);
+        }
+        if del.clicked() {
+            return Some(Picked::Delete(own.to_string()));
+        }
+    }
+    resp.clicked().then(|| match card {
+        Card::BuiltIn(tpl) => Picked::Place("board.template", json!({"name": tpl.id})),
+        Card::Table => Picked::Place("board.table", json!({})),
+        Card::Own(name) => Picked::Place("board.template", json!({"name": name})),
+    })
 }
 
 /// The table's part of the bar over the selection from `x`: add a row or a column at the end,

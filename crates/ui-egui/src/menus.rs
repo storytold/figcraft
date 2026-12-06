@@ -179,6 +179,7 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         "text.link" => app.ui.menu_input = Some(crate::dialogs::MenuInput::Link(String::new())),
         "vector.offset" => app.ui.menu_input = Some(crate::dialogs::MenuInput::Offset(0.0)),
         "object.moveToPage" => app.ui.menu_input = Some(crate::dialogs::MenuInput::MoveToPage),
+        "board.saveTemplate" => app.ui.menu_input = Some(crate::dialogs::MenuInput::SaveTemplate { name: String::new(), confirm: false }),
         "object.batchRename" => {
             let ids = app.session.selection();
             if !ids.is_empty() {
@@ -599,6 +600,13 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                     && let Some(at) = entries.iter().position(|e| e.1 == "object.wrapInSection")
                 {
                     entries.insert(at + 1, entry);
+                }
+                // Board objects can be kept as your own template.
+                if has_sel
+                    && app.session.doc().is_ok_and(figcraft_engine::board::is_board)
+                    && let Some(at) = entries.iter().position(|e| e.1 == "object.wrapInSection")
+                {
+                    entries.insert(at + 1, (tr("Save as template…"), "board.saveTemplate"));
                 }
                 if let Some(label) = &combine
                     && let Some(at) = entries.iter().position(|e| e.1 == "component.create")

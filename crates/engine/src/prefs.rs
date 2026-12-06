@@ -155,6 +155,10 @@ pub struct Prefs {
     /// The saved pens for board ink (`tool.pens`), at most [`crate::board::MAX_PENS`].
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::board::read_pens")]
     pub ink_pens: Vec<crate::board::InkPen>,
+    /// Your own board templates (`board.saveTemplate`), as saved: each is read when it is used, so
+    /// one that no longer reads is skipped with a warning and the others still work.
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::board_own_templates::read")]
+    pub board_templates: Vec<Value>,
     /// Recently run actions (the Actions palette's Recents), newest first, at most
     /// [`MAX_RECENT_ACTIONS`]. Entries are `command:<id>`, `plugin:<plugin>/<command>` or
     /// `widget:<plugin>`.
@@ -243,6 +247,7 @@ impl Default for Prefs {
             design_review_ignored: BTreeMap::new(),
             board_grid: Default::default(),
             ink_pens: Vec::new(),
+            board_templates: Vec::new(),
             recent_actions: Vec::new(),
             team_libraries: Vec::new(),
             shortcuts: BTreeMap::new(),

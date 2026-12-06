@@ -65,6 +65,8 @@ mod board_mind_layout_ui_tests;
 #[cfg(test)]
 mod board_mind_outline_ui_tests;
 #[cfg(test)]
+mod board_own_templates_ui_tests;
+#[cfg(test)]
 mod board_picker_tests;
 #[cfg(test)]
 mod board_ui_tests;
