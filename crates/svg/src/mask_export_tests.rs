@@ -97,3 +97,21 @@ fn nested_shown_masks_export_once_per_level() {
     let svg = export_svg(&d, &[g], &SvgOptions::default()).unwrap();
     assert!(svg.matches("<mask").count() < 40 * 40, "{} masks", svg.matches("<mask").count());
 }
+
+#[test]
+fn a_shown_mask_in_a_pattern_filling_a_mask_still_draws() {
+    let (mut d, g) = masked(MaskType::Alpha);
+    let m = d.node(g).unwrap().children[0];
+    // The pattern's source: a group holding only a shown vector mask (whose colour only its
+    // visible copy draws).
+    let sources = d.add_page("Sources");
+    let src = d.create(sources, NodeKind::Group, "Source", 0.0, 0.0, 20.0, 20.0).unwrap();
+    let r = d.create(src, NodeKind::Rectangle, "Shown", 0.0, 0.0, 20.0, 20.0).unwrap();
+    let n = d.get_mut(r).unwrap();
+    n.fills = vec![Paint::solid(Color::from_hex("00FF00").unwrap())];
+    (n.is_mask, n.show_mask, n.mask_type) = (true, true, MaskType::Vector);
+    let pattern = figcraft_color::PatternPaint::new(src.0);
+    d.get_mut(m).unwrap().fills = vec![Paint { kind: figcraft_color::PaintKind::Pattern(pattern), ..Paint::solid(Color::WHITE) }];
+    let svg = export_svg(&d, &[g], &SvgOptions::default()).unwrap();
+    assert!(svg.contains("#00FF00"), "{svg}");
+}

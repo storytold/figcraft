@@ -347,6 +347,8 @@ impl W<'_> {
         let cell = pt.cell(src.width, src.height, w, h)?;
         let unrotated = src.transform.inverse();
         let page_body = std::mem::take(&mut self.body);
+        // A scene of its own: its shown masks draw even when the pattern fills a mask.
+        let mask = self.mask.take();
         // The source is one level below the layer it fills.
         let depth = figcraft_render::layer_depth() + 1;
         let _ = figcraft_render::pattern::nested(|| {
@@ -355,6 +357,7 @@ impl W<'_> {
             }
             Some(())
         });
+        self.mask = mask;
         Some((std::mem::replace(&mut self.body, page_body).finish(), cell))
     }
 

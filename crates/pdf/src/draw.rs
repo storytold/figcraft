@@ -47,6 +47,9 @@ pub(crate) struct Exporter<'a> {
     pub links: Vec<(Rect, String)>,
     /// Above zero while drawing into a soft mask (nothing there is visible or clickable).
     pub(crate) masking: usize,
+    /// [`Self::masking`] where the scene being drawn began (a pattern source is a scene of its
+    /// own): above it, a shown mask only masks.
+    pub(crate) mask_scope: usize,
     /// Above zero while drawing a pattern tile (links and backdrops belong to the page).
     pub(crate) tiling: usize,
     /// The page's frame and the bleed its fills and clip reach out to.
@@ -229,6 +232,7 @@ impl<'a> Exporter<'a> {
             page_ids: Vec::new(),
             links: Vec::new(),
             masking: 0,
+            mask_scope: 0,
             tiling: 0,
             bleed_root: None,
             fonts: HashMap::new(),
@@ -413,7 +417,7 @@ impl<'a> Exporter<'a> {
             let Some(&c) = kids.get(run.start) else { continue };
             if let Some(cn) = doc.node(c).filter(|cn| cn.is_mask && cn.visible) {
                 // Not inside a mask's own drawing, where it only masks (nested, it would double).
-                if cn.show_mask && self.masking == 0 {
+                if cn.show_mask && self.masking == self.mask_scope {
                     self.node(s, c, xf, depth + 1, false);
                 }
                 // Everything above the mask (until the next mask) shows through its alpha.
@@ -583,6 +587,7 @@ impl<'a> Exporter<'a> {
             let mut ps = sb.surface();
             // Links and backdrops belong to the page, not to a tile.
             self.tiling += 1;
+            let scope = std::mem::replace(&mut self.mask_scope, self.masking);
             // The source is one level below the layer it fills.
             let depth = figcraft_render::layer_depth() + 1;
             let _ = figcraft_render::pattern::nested(|| {
@@ -591,6 +596,7 @@ impl<'a> Exporter<'a> {
                 }
                 Some(())
             });
+            self.mask_scope = scope;
             self.tiling -= 1;
             ps.finish();
             sb.finish()
