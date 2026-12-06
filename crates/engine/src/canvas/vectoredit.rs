@@ -11,6 +11,8 @@
 mod align_tests;
 #[cfg(test)]
 mod alt_tests;
+#[cfg(test)]
+mod island_tests;
 pub mod ops;
 #[cfg(test)]
 mod pen_wobble_tests;

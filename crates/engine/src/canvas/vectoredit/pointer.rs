@@ -212,6 +212,9 @@ impl Session {
             PointerKind::Move => self.vector_drag(&ve, ev).map(|()| true),
             PointerKind::Up => self.vector_up(&ve, ev).map(|()| true),
             PointerKind::DoubleClick if ve.tool == VTool::Pen => self.pen_double_click_editing(ve.id, ev).map(|()| true),
+            PointerKind::DoubleClick if ve.tool == VTool::Move && ve.anchor.is_none() && !(ev.alt || ev.cmd) && self.island_double_click(ev)? => {
+                Ok(true)
+            }
             PointerKind::DoubleClick => {
                 let tol = 6.0 / ev.zoom.max(1e-6);
                 let doc = self.doc()?.clone();
@@ -238,6 +241,43 @@ impl Session {
             super::begin(self, id)?;
         }
         super::set_tool(self, VTool::Move)
+    }
+
+    /// A double-click with the Move tool on a point or segment selects every point of its island
+    /// (the connected part of that layer's network it belongs to); with Shift they are added to
+    /// the selection. False when the double-click wasn't on a point or segment.
+    fn island_double_click(&mut self, ev: &PointerEvent) -> Result<bool> {
+        // The second press began dragging points (and may have added one on a segment) that
+        // haven't moved: a double-click isn't a drag, so that is taken back first.
+        if matches!(self.tool.gesture, Gesture::Vector(VGesture::Points { moved: false, .. })) {
+            self.tool.gesture = Gesture::None;
+            self.cancel_interaction()?;
+        }
+        let ve = editing(self)?;
+        let doc = self.doc()?.clone();
+        let tol = 6.0 / ev.zoom.max(1e-6);
+        let (id, v) = match hit_any(&doc, &ve, ev.p(), tol) {
+            Some((id, VHit::Vertex { index })) => (id, index),
+            Some((id, VHit::Segment { seg, .. })) => match network(&doc, id).and_then(|n| n.segments.get(seg)) {
+                Some(s) => (id, s.a),
+                None => return Ok(false),
+            },
+            _ => return Ok(false),
+        };
+        let Some(island) = network(&doc, id).and_then(|n| ops::parts(n).into_iter().find(|p| p.contains(&v))) else { return Ok(false) };
+        set_state(self, |e| {
+            if !ev.shift {
+                e.clear_selection();
+            }
+            e.activate(id);
+            e.handles.clear();
+            for i in island {
+                if !e.vertices.contains(&i) {
+                    e.vertices.push(i);
+                }
+            }
+        })?;
+        Ok(true)
     }
 
     fn vgesture(&mut self, g: VGesture) {
