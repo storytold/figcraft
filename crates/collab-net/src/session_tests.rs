@@ -250,3 +250,16 @@ fn cursor_chat_and_spotlight_between_apps() {
     pump(&mut host, &mut guest, "the spotlight ending", |_, g| g.live().spotlight.is_none());
     pump(&mut host, &mut late, "the spotlight ending for the late joiner", |_, l| l.live().spotlight.is_none() && l.live().follow.is_none());
 }
+
+// An allowed server the networking couldn't use (no host, port 0) is refused when it is set, not
+// kept as an entry that never matches.
+#[test]
+fn agent_servers_are_checked_as_the_allowlist_reads_them() {
+    let mut s = session("Ada");
+    for bad in ["wss://", "wss://figcraft.example.com:0/", "ws://bad_host/"] {
+        assert!(s.execute("pref.agents", &json!({"allowedServers": [bad]})).is_err(), "{bad} is refused");
+    }
+    assert!(s.prefs.agent_servers.is_empty(), "a refused list changes nothing");
+    s.execute("pref.agents", &json!({"allowedServers": ["wss://figcraft.example.com/team/"]})).unwrap();
+    assert_eq!(s.prefs.agent_servers, ["wss://figcraft.example.com/team/"]);
+}

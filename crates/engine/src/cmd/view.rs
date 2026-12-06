@@ -282,12 +282,17 @@ fn pref_agents(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(v) = given.get("allowedServers") {
         const WHAT: &str = "allowedServers is a list of ws:// or wss:// server addresses without a query or key";
         let list = v.as_array().filter(|l| l.len() <= MAX_AGENT_SERVERS).ok_or_else(|| bad(CMD, WHAT))?;
-        servers = list
-            .iter()
-            .map(|v| v.as_str().map(str::trim).filter(|u| server_address(u)).map(str::to_string))
-            .collect::<Option<_>>()
-            .ok_or_else(|| bad(CMD, WHAT))?;
-        servers.dedup();
+        servers = Vec::with_capacity(list.len());
+        for (i, v) in list.iter().enumerate() {
+            let url = v.as_str().map(str::trim).filter(|u| server_address(u)).ok_or_else(|| bad(CMD, WHAT))?;
+            // The networking parses it as the allowlist will, so a host or port it can't use is refused now.
+            if let Some(why) = s.live.link().and_then(|link| link.check_server(url).err()) {
+                return Err(bad(CMD, format!("allowedServers entry {}: the server address {why}", i + 1)));
+            }
+            if !servers.iter().any(|kept| kept == url) {
+                servers.push(url.to_string());
+            }
+        }
     }
     if next != s.prefs.agents || servers != s.prefs.agent_servers {
         if crate::file_access::current().is_some() {

@@ -71,3 +71,17 @@ fn a_server_typed_on_the_agent_settings_is_allowed() {
     assert_eq!(h.app.session.prefs.agent_servers, ["wss://figcraft.example.com/"]);
     assert!(h.app.session.prefs.agents.write_root.is_empty(), "the folders stay as they were");
 }
+
+// A list the command refuses stays in the field to be corrected, and the saved list is unchanged.
+#[test]
+fn a_refused_server_list_stays_in_the_field() {
+    let (mut h, _) = Harness::new();
+    with_agents(&mut h, true);
+    let shapes = agents_window(&mut h);
+    h.click(text_center(&shapes, "One ws:// or wss:// address per line, without a key"));
+    h.frame(vec![Event::Text("https://figcraft.example.com/".into())]);
+    h.click(text_center(&shapes, "Servers agents can reach"));
+    let shapes = h.frames(2);
+    assert!(h.app.session.prefs.agent_servers.is_empty(), "nothing is allowed");
+    assert!(has_text(&shapes, "https://figcraft.example.com/"), "the refused text is still there to fix");
+}

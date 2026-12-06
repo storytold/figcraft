@@ -461,7 +461,9 @@ fn agent_settings(app: &mut FigApp, ctx: &Context) {
         return;
     }
     let settings = app.session.prefs.agents.clone();
-    let servers = app.session.prefs.agent_servers.join("\n");
+    // A list the command refused stays in the field to be corrected, rather than going back to the saved one.
+    let refused = egui::Id::unique("agent_servers_refused");
+    let servers = ctx.data(|d| d.get_temp::<String>(refused)).unwrap_or_else(|| app.session.prefs.agent_servers.join("\n"));
     let mut next = None;
     let mut next_servers = None;
     let mut open = true;
@@ -490,7 +492,13 @@ fn agent_settings(app: &mut FigApp, ctx: &Context) {
     });
     if let Some(text) = next_servers {
         let list: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-        app.run("pref.agents", json!({ "allowedServers": list }));
+        let kept = app.run("pref.agents", json!({ "allowedServers": list })).is_some();
+        ctx.data_mut(|d| {
+            d.remove::<String>(refused);
+            if !kept {
+                d.insert_temp(refused, text);
+            }
+        });
     }
     if let Some(next) = next {
         app.run(
@@ -500,6 +508,7 @@ fn agent_settings(app: &mut FigApp, ctx: &Context) {
     }
     if !open {
         app.ui.agent_settings = false;
+        ctx.data_mut(|d| d.remove::<String>(refused));
     }
 }
 

@@ -528,6 +528,12 @@ pub trait LiveLink: Send {
     fn automation_server_allowed(&self, _server: &str, _allowed_servers: &[String]) -> bool {
         false
     }
+    /// Why `url` can't be an automation allowlist entry (`--automation-allow-server`'s rules), so
+    /// an entry is refused when it is set rather than never matching; `Ok` where nothing parses
+    /// server addresses.
+    fn check_server(&self, _url: &str) -> std::result::Result<(), &'static str> {
+        Ok(())
+    }
     /// Start hosting session `session` for `opts.doc`.
     fn host(&mut self, session: SessionId, opts: HostOptions) -> std::result::Result<SessionInfo, String>;
     /// Start joining the session behind an invite link, as session `session`. Errors are for
