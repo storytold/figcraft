@@ -151,16 +151,9 @@ fn an_imported_subtract_with_a_mirrored_layer_in_its_cutter_cuts_their_union() {
 
 #[test]
 fn a_cutter_that_cannot_be_cleaned_up_refuses_the_group_once() {
-    // 750 bars across and 750 down in one vector: 2.25 million crossings, past the caps.
-    let mut bars = BezPath::new();
-    for i in 0..750 {
-        let at = i as f64 * 4.0;
-        bars.extend(Rect::new(0.0, at, 3000.0, at + 2.0).path_elements(0.1));
-        bars.extend(Rect::new(at, 0.0, at + 2.0, 3000.0).path_elements(0.1));
-    }
     let (mut d, _, b) = subtract();
     let g = d.create(b, NodeKind::Group, "G", 0.0, 0.0, 0.0, 0.0).unwrap();
-    d.create(g, NodeKind::Vector { network: VectorNetwork::from_path(&bars).into() }, "Bars", 0.0, 0.0, 3000.0, 3000.0).unwrap();
+    d.create(g, NodeKind::Vector { network: VectorNetwork::from_path(&crossing_bars(true)).into() }, "Bars", 0.0, 0.0, 3000.0, 3000.0).unwrap();
     let group = d.node(b).unwrap();
     // Not read the wrong way round: the group draws without its result, as a fold past the caps,
     // and nothing is folded.
@@ -171,4 +164,48 @@ fn a_cutter_that_cannot_be_cleaned_up_refuses_the_group_once() {
     let before = crate::boolean::operand_cleanups();
     assert!(crate::node_outline(&d, group).is_none());
     assert_eq!(crate::boolean::operand_cleanups(), before, "the refusal is remembered");
+}
+
+/// 750 bars 3000 long, 4 apart: across and down in one path (`both`, 2.25 million crossings, past
+/// the caps), else across only.
+fn crossing_bars(both: bool) -> BezPath {
+    let mut bars = BezPath::new();
+    for i in 0..750 {
+        let at = i as f64 * 4.0;
+        bars.extend(Rect::new(0.0, at, 3000.0, at + 2.0).path_elements(0.1));
+        if both {
+            bars.extend(Rect::new(at, 0.0, at + 2.0, 3000.0).path_elements(0.1));
+        }
+    }
+    bars
+}
+
+#[test]
+fn a_refused_nested_cutter_refuses_the_outer_subtract() {
+    // Inner subtract's cutter can't be cleaned up, or the inner union's own fold is past the caps.
+    for cleanup in [true, false] {
+        let (mut d, _, b) = subtract();
+        let op = if cleanup { BoolOp::Subtract } else { BoolOp::Union };
+        let inner = d.create(b, NodeKind::BooleanOp { op }, "Inner", 0.0, 0.0, 0.0, 0.0).unwrap();
+        if cleanup {
+            d.create(inner, NodeKind::Rectangle, "Plate", 20.0, 20.0, 60.0, 60.0).unwrap();
+            let g = d.create(inner, NodeKind::Group, "G", 0.0, 0.0, 0.0, 0.0).unwrap();
+            // Moved off the other test's bars: the operand caches are shared, and that test counts
+            // its own cleanup.
+            let mut bars = crossing_bars(true);
+            bars.apply_affine(Affine::translate((1.0, 0.0)));
+            d.create(g, NodeKind::Vector { network: VectorNetwork::from_path(&bars).into() }, "Bars", 0.0, 0.0, 3000.0, 3000.0).unwrap();
+        } else {
+            for (name, down) in [("Across", false), ("Down", true)] {
+                let mut bars = crossing_bars(false);
+                if down {
+                    bars.apply_affine(Affine::new([0.0, 1.0, 1.0, 0.0, 0.0, 0.0]));
+                }
+                d.create(inner, NodeKind::Vector { network: VectorNetwork::from_path(&bars).into() }, name, 0.0, 0.0, 3000.0, 3000.0).unwrap();
+            }
+        }
+        // Not the base left whole as if the cutter weren't there: the whole group is refused.
+        assert!(crate::node_outline(&d, d.node(inner).unwrap()).is_none(), "cleanup {cleanup}: the inner group is refused");
+        assert!(crate::node_outline(&d, d.node(b).unwrap()).is_none(), "cleanup {cleanup}: so is the outer one");
+    }
 }

@@ -94,21 +94,26 @@ static WARNED: AtomicBool = AtomicBool::new(false);
 /// without its result, as layers past the render's memory budget are left out (with a warning,
 /// once).
 pub fn fold_cached(operands: &[(BezPath, BoolOp)]) -> Option<BezPath> {
+    fold_try(operands).map_or_else(refusal, Some)
+}
+
+/// [`fold_cached`] with the refusal as the error ([`PathOpsError::TooComplex`]), for a boolean
+/// nested in another, which then refuses too.
+pub(crate) fn fold_try(operands: &[(BezPath, BoolOp)]) -> Result<BezPath, PathOpsError> {
     let keys = fold_keys(operands);
-    let Some(&last) = keys.last() else { return Some(BezPath::new()) };
+    let Some(&last) = keys.last() else { return Ok(BezPath::new()) };
     if locked(refused()).get(last).is_some() {
-        return None;
+        return Err(PathOpsError::TooComplex);
     }
     let folded =
         if operands.len() < 2 { figcraft_pathops::boolean_ops(operands.iter().map(|(p, op)| (p, *op))) } else { fold_from_cache(operands, &keys) };
     match folded {
-        Ok(p) => Some(p),
-        Err(e) => {
-            if e == PathOpsError::TooComplex {
-                locked(refused()).insert(last, Arc::default());
-            }
-            refusal(e)
+        Err(PathOpsError::TooComplex) => {
+            locked(refused()).insert(last, Arc::default());
+            Err(PathOpsError::TooComplex)
         }
+        Err(PathOpsError::BadInput) => Ok(BezPath::new()),
+        ok => ok,
     }
 }
 
@@ -186,20 +191,25 @@ fn rounded() -> &'static Mutex<PathCache> {
 /// A boolean group's result as it is drawn: the fold of `operands` ([`fold_cached`]), then the
 /// group's corner `radius` and `smoothing` on every corner still sharp.
 pub fn result_cached(operands: &[(BezPath, BoolOp)], radius: f64, smoothing: f64) -> Option<BezPath> {
-    let folded = fold_cached(operands)?;
+    result_try(operands, radius, smoothing).map_or_else(refusal, Some)
+}
+
+/// [`result_cached`] with the refusal as the error, as [`fold_try`].
+pub(crate) fn result_try(operands: &[(BezPath, BoolOp)], radius: f64, smoothing: f64) -> Result<BezPath, PathOpsError> {
+    let folded = fold_try(operands)?;
     if !(radius.is_finite() && radius > 0.0) {
-        return Some(folded);
+        return Ok(folded);
     }
     let mut h = DefaultHasher::new();
     hash_path(&folded, &mut h);
     (radius.to_bits(), smoothing.to_bits(), 0x52u8).hash(&mut h);
     let key = h.finish();
     if let Some(p) = locked(rounded()).get(key) {
-        return Some((*p).clone());
+        return Ok((*p).clone());
     }
     let out = figcraft_pathops::round_corners(&folded, radius, smoothing);
     locked(rounded()).insert(key, Arc::new(out.clone()));
-    Some(out)
+    Ok(out)
 }
 
 /// `keys[i]`: the cache key of the fold of operands `0..=i`.

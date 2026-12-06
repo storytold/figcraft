@@ -512,33 +512,38 @@ pub fn node_outline(doc: &Document, n: &Node) -> Option<(BezPath, FillRule)> {
     node_outline_at(doc, n, 0)
 }
 
+/// A boolean group's result, `depth` levels into a nesting. The error: an operand that can't be
+/// read as drawn, or a fold (its own or a nested boolean's) past the path operations' caps, which
+/// refuses the whole group rather than leave that operand out.
+fn boolean_outline(doc: &Document, n: &Node, op: figcraft_doc::BoolOp, depth: usize) -> Result<BezPath, PathOpsError> {
+    let mut operands: Vec<(BezPath, figcraft_doc::BoolOp)> = Vec::new();
+    for c in n.children.iter().filter_map(|c| doc.node(*c)).filter(|c| c.visible) {
+        let Some((mut p, rule)) = subtree_outline_at(doc, c, depth + 1, true)? else { continue };
+        p.apply_affine(c.transform);
+        // The fold reads operands non-zero. An even-odd one (a vector with holes) is
+        // normalized first; a nested boolean's result already is.
+        if rule == FillRule::EvenOdd && !matches!(c.kind, NodeKind::BooleanOp { .. }) {
+            p = crate::boolean::solid_operand(p, true)?;
+        }
+        operands.push((p, c.bool_op.unwrap_or(op)));
+    }
+    // The group's corner radius rounds what is still sharp in the fold.
+    crate::boolean::result_try(&operands, n.corners.radii[0], n.corners.smoothing)
+}
+
+/// [`node_outline_at`] for a boolean operand: a nested boolean's refusal is the error.
+fn operand_outline_at(doc: &Document, n: &Node, depth: usize) -> Result<Option<(BezPath, FillRule)>, PathOpsError> {
+    match &n.kind {
+        NodeKind::BooleanOp { op } => boolean_outline(doc, n, *op, depth).map(|p| Some((p, FillRule::EvenOdd))),
+        _ => Ok(node_outline_at(doc, n, depth)),
+    }
+}
+
 /// [`node_outline`] `depth` levels into a boolean or group nesting (one budget for both).
 fn node_outline_at(doc: &Document, n: &Node, depth: usize) -> Option<(BezPath, FillRule)> {
     match &n.kind {
-        NodeKind::BooleanOp { op } => {
-            let mut operands: Vec<(BezPath, figcraft_doc::BoolOp)> = Vec::new();
-            for c in n.children.iter().filter_map(|c| doc.node(*c)).filter(|c| c.visible) {
-                let operand = subtree_outline_at(doc, c, depth + 1, true).and_then(|outline| {
-                    let Some((mut p, rule)) = outline else { return Ok(None) };
-                    p.apply_affine(c.transform);
-                    // The fold reads operands non-zero. An even-odd one (a vector with holes) is
-                    // normalized first; a nested boolean's result already is.
-                    if rule == FillRule::EvenOdd && !matches!(c.kind, NodeKind::BooleanOp { .. }) {
-                        p = crate::boolean::solid_operand(p, true)?;
-                    }
-                    Ok(Some(p))
-                });
-                match operand {
-                    Ok(Some(p)) => operands.push((p, c.bool_op.unwrap_or(*op))),
-                    Ok(None) => {}
-                    // An operand that can't be read as drawn refuses the group, as a fold would.
-                    Err(e) => return crate::boolean::refusal(e).map(|p| (p, FillRule::EvenOdd)),
-                }
-            }
-            // Past the path operations' caps the group has no outline: it draws without its result. The
-            // group's corner radius rounds what is still sharp in the fold.
-            crate::boolean::result_cached(&operands, n.corners.radii[0], n.corners.smoothing).map(|p| (p, FillRule::EvenOdd))
-        }
+        // Past the path operations' caps the group has no outline: it draws without its result.
+        NodeKind::BooleanOp { op } => boolean_outline(doc, n, *op, depth).map_or_else(crate::boolean::refusal, Some).map(|p| (p, FillRule::EvenOdd)),
         NodeKind::Text(_) => {
             let (l, dy) = figcraft_text::layout_node(n)?;
             let mut p = l.to_path();
@@ -614,11 +619,12 @@ fn subtree_outline_at(doc: &Document, n: &Node, depth: usize, stroke_only: bool)
             Some((out, FillRule::Winding))
         }
         _ if stroke_only && !n.fills.iter().any(|p| p.visible) && n.has_visible_stroke() => {
-            let Some((path, _)) = node_outline_at(doc, n, depth) else { return Ok(None) };
+            let Some((path, _)) = operand_outline_at(doc, n, depth)? else { return Ok(None) };
             let path = if matches!(n.kind, NodeKind::Text(_)) { path } else { figcraft_doc::geometry::stroke_geometry(n).unwrap_or(path) };
             let closed = figcraft_doc::geometry::is_closed(n) || matches!(n.kind, NodeKind::BooleanOp { .. });
             Some(((*operand_stroke(n, &path, closed)).clone(), FillRule::Winding))
         }
+        _ if stroke_only => operand_outline_at(doc, n, depth)?,
         _ => node_outline_at(doc, n, depth),
     })
 }
