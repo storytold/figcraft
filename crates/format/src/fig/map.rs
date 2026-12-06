@@ -92,7 +92,111 @@ pub(super) fn to_rest_for(msg: &Kv, name: &str, max_nodes: usize, board: bool) -
     // keeps the fallback variant (the light one). Its blend then darkens the dark-mode fill into a
     // solid pill, where the dark variant lightens it.
     variant_bindings(msg, &mut mapped.json);
+    // The variable font axes a text sets itself (its own optical size among them) live in a field
+    // the shared mapper does not copy, so the import set `opsz` from the size even where the file
+    // set another.
+    font_variations(msg, &mut mapped.json);
     (mapped.json, mapped.warnings, networks)
+}
+
+/// The most axes a text style keeps (as the REST importer reads).
+const MAX_AXES: usize = 64;
+
+/// A text record's `fontVariations` as the REST style's `{tag: value}`: each entry's `axisTag` (the
+/// four tag bytes as a big-endian number, or the tag itself) and `value`. Entries with a tag that
+/// isn't four printable ASCII characters, or with a value that isn't finite, are left out. `None`
+/// when the record sets no axis, so the style keeps what it had (an empty list included).
+fn axis_values(record: &Kv) -> Option<serde_json::Map<String, Value>> {
+    let mut axes = serde_json::Map::new();
+    for entry in record.get("fontVariations").map(Kv::list).unwrap_or_default().iter().take(MAX_AXES) {
+        let tag = match entry.get("axisTag") {
+            Some(Kv::Str(s)) => Some(s.to_string()),
+            Some(tag) => tag
+                .f64()
+                .filter(|t| t.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(t))
+                .and_then(|t| String::from_utf8((t as u32).to_be_bytes().to_vec()).ok()),
+            None => None,
+        };
+        let Some(tag) = tag.filter(|t| figcraft_doc::valid_axis_tag(t)) else { continue };
+        let Some(value) = entry.get("value").and_then(Kv::f64).filter(|v| v.is_finite()) else { continue };
+        axes.insert(tag, serde_json::json!(value));
+    }
+    (!axes.is_empty()).then_some(axes)
+}
+
+/// The axes a text record sets: on the layer, and on each styled run by its style ID.
+#[derive(Default)]
+struct TextAxes {
+    layer: Option<serde_json::Map<String, Value>>,
+    runs: Vec<(String, serde_json::Map<String, Value>)>,
+}
+
+impl TextAxes {
+    fn of(record: &Kv) -> Self {
+        let runs = record
+            .get("textData")
+            .and_then(|d| d.get("styleOverrideTable"))
+            .map(Kv::list)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|row| {
+                let id = row.get("styleID").and_then(Kv::f64).filter(|i| i.fract() == 0.0 && *i >= 0.0)?;
+                Some(((id as u64).to_string(), axis_values(row)?))
+            })
+            .collect();
+        TextAxes { layer: axis_values(record), runs }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.layer.is_none() && self.runs.is_empty()
+    }
+}
+
+/// Write the axes text layers set onto their mapped `style.fontVariations`, and each styled run's
+/// onto its `styleOverrideTable` entry; the REST importer reads them from there. An explicit
+/// `opsz` there wins over the one the import takes from the text size; the other axes are kept
+/// as given. An expanded copy takes an instance override's axes (as [`glass_source`] finds them),
+/// else its component text's.
+fn font_variations(msg: &Kv, json: &mut Value) {
+    let mut by_id: std::collections::BTreeMap<String, TextAxes> = std::collections::BTreeMap::new();
+    for n in msg.get("nodeChanges").map(Kv::list).unwrap_or_default() {
+        let Some(id) = node_id(n) else { continue };
+        let axes = TextAxes::of(n);
+        if !axes.is_empty() {
+            by_id.insert(id.clone(), axes);
+        }
+        for row in n.get("symbolData").and_then(|d| d.get("symbolOverrides")).map(Kv::list).unwrap_or_default() {
+            let axes = TextAxes::of(row);
+            if axes.is_empty() {
+                continue;
+            }
+            let path: Option<Vec<String>> =
+                row.get("guidPath").and_then(|p| p.get("guids")).map(Kv::list).unwrap_or_default().iter().map(origin).collect();
+            if let Some(path) = path.filter(|p| !p.is_empty()) {
+                by_id.insert(format!("I{id};{}", path.join(";")), axes);
+            }
+        }
+    }
+    if by_id.is_empty() {
+        return;
+    }
+    each_tree_layer(json, &mut |layer| {
+        if layer.get("type").and_then(Value::as_str) != Some("TEXT") {
+            return;
+        }
+        let Some(axes) = layer.get("id").and_then(Value::as_str).and_then(|id| glass_source(&by_id, id)) else { return };
+        if let Some(values) = &axes.layer
+            && let Some(style) = layer.get_mut("style").and_then(Value::as_object_mut)
+        {
+            style.insert("fontVariations".into(), Value::Object(values.clone()));
+        }
+        let Some(table) = layer.get_mut("styleOverrideTable").and_then(Value::as_object_mut) else { return };
+        for (id, values) in &axes.runs {
+            if let Some(run) = table.get_mut(id).and_then(Value::as_object_mut) {
+                run.insert("fontVariations".into(), Value::Object(values.clone()));
+            }
+        }
+    });
 }
 
 /// The library key of each main the file holds (a component, or a component set's frame), on its

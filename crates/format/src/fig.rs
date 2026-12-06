@@ -65,6 +65,8 @@ mod text_skip_ink_tests;
 #[cfg(test)]
 mod text_style_tests;
 #[cfg(test)]
+mod text_variation_tests;
+#[cfg(test)]
 mod text_wrap_tests;
 #[cfg(test)]
 mod value_budget_tests;

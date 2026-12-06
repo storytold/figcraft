@@ -1,0 +1,178 @@
+//! Variable font axes a `.fig` text sets itself (`fontVariations`), on the layer and on its styled
+//! runs, on import: an explicit optical size wins over the one taken from the text size, the other
+//! axes are kept as given, and junk entries are left out. Messages built in code.
+
+use std::collections::BTreeMap;
+
+use figcraft_doc::{Document, TextData};
+use serde_json::Value;
+
+use super::kiwi::Kv;
+
+type Fields = Vec<(&'static str, Kv<'static>)>;
+
+fn object(fields: Fields) -> Kv<'static> {
+    Kv::Object(fields)
+}
+
+fn guid(id: u64) -> Kv<'static> {
+    object(vec![("sessionID", Kv::Uint(9)), ("localID", Kv::Uint(id))])
+}
+
+fn node(id: u64, ty: &'static str, name: &str, parent: u64, mut more: Fields) -> Kv<'static> {
+    let mut fields = vec![
+        ("guid", guid(id)),
+        ("type", Kv::Enum(ty)),
+        ("name", Kv::Str(name.into())),
+        ("parentIndex", object(vec![("guid", guid(parent)), ("position", Kv::Str("a".into()))])),
+    ];
+    fields.append(&mut more);
+    object(fields)
+}
+
+/// A tag as the file writes it: its four bytes as a big-endian number.
+fn tag(t: &[u8; 4]) -> Kv<'static> {
+    Kv::Uint(u32::from_be_bytes(*t).into())
+}
+
+fn axis(tag: Kv<'static>, value: f32) -> Kv<'static> {
+    object(vec![("axisTag", tag), ("axisName", Kv::Str("Axis".into())), ("value", Kv::Float(value))])
+}
+
+fn variations(axes: Vec<Kv<'static>>) -> (&'static str, Kv<'static>) {
+    ("fontVariations", Kv::Array(axes))
+}
+
+/// A 20 px Inter text "abcd" whose last two characters are run 5 (`run` its fields), with `more`
+/// on the layer.
+fn text(id: u64, name: &str, parent: u64, more: Fields, run: Fields) -> Kv<'static> {
+    let mut row = vec![("styleID", Kv::Uint(5))];
+    row.extend(run);
+    let data = object(vec![
+        ("characters", Kv::Str("abcd".into())),
+        ("characterStyleIDs", Kv::Array(vec![Kv::Uint(0), Kv::Uint(0), Kv::Uint(5), Kv::Uint(5)])),
+        ("styleOverrideTable", Kv::Array(vec![object(row)])),
+    ]);
+    let font = object(vec![("family", Kv::Str("Inter".into())), ("style", Kv::Str("Regular".into())), ("postscript", Kv::Str(String::new()))]);
+    let mut fields = vec![("fontName", font), ("fontSize", Kv::Float(20.0)), ("textData", data)];
+    fields.extend(more);
+    node(id, "TEXT", name, parent, fields)
+}
+
+/// The REST JSON of a page holding `nodes`.
+fn rest(nodes: Vec<Kv<'static>>) -> Value {
+    let base = vec![
+        object(vec![("guid", guid(1)), ("type", Kv::Enum("DOCUMENT")), ("name", Kv::Str("Document".into()))]),
+        node(2, "CANVAS", "Page", 1, vec![]),
+    ];
+    let message = object(vec![("nodeChanges", Kv::Array(base.into_iter().chain(nodes).collect()))]);
+    super::map::to_rest(&message, "Synthetic axes", crate::rest::MAX_NODES).0
+}
+
+fn import(value: &Value) -> Document {
+    let (doc, warnings) = crate::rest::import_fig(value, &|_| None).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    doc
+}
+
+/// The text layer called `name` (the first, depth first).
+fn text_of<'d>(doc: &'d Document, name: &str) -> &'d TextData {
+    doc.nodes().find(|n| n.name == name).and_then(|n| n.kind.text()).unwrap()
+}
+
+fn axes(pairs: &[(&str, f64)]) -> BTreeMap<String, f64> {
+    pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+}
+
+/// The variations of the layer, then of the run over "cd".
+fn layer_and_run(td: &TextData) -> (BTreeMap<String, f64>, BTreeMap<String, f64>) {
+    let run = td.runs.iter().find(|r| r.start == 2 && r.end == 4).unwrap_or_else(|| panic!("no run over cd: {:?}", td.runs));
+    (td.style.variations.clone(), run.style.variations.clone())
+}
+
+#[test]
+fn a_fig_text_and_its_runs_keep_the_axes_they_set() {
+    let layer = vec![variations(vec![axis(tag(b"opsz"), 12.0), axis(tag(b"wght"), 650.0)])];
+    let run = vec![variations(vec![axis(tag(b"opsz"), 32.0), axis(tag(b"wdth"), 80.0)])];
+    let value = rest(vec![text(10, "Label", 2, layer, run)]);
+    let mapped = &value["document"]["children"][0]["children"][0];
+    assert_eq!(mapped["style"]["fontVariations"], serde_json::json!({"opsz": 12.0, "wght": 650.0}));
+    assert_eq!(mapped["styleOverrideTable"]["5"]["fontVariations"], serde_json::json!({"opsz": 32.0, "wdth": 80.0}));
+    let doc = import(&value);
+    let (layer, run) = layer_and_run(text_of(&doc, "Label"));
+    // The explicit optical size stays, rather than the 20 the size would give.
+    assert_eq!(layer, axes(&[("opsz", 12.0), ("wght", 650.0)]));
+    assert_eq!(run, axes(&[("opsz", 32.0), ("wdth", 80.0)]));
+}
+
+#[test]
+fn a_run_without_axes_keeps_the_layers() {
+    let layer = vec![variations(vec![axis(tag(b"opsz"), 9.0)])];
+    let run = vec![("fontSize", Kv::Float(30.0))];
+    let doc = import(&rest(vec![text(10, "Label", 2, layer, run)]));
+    let (layer, run) = layer_and_run(text_of(&doc, "Label"));
+    assert_eq!(layer, axes(&[("opsz", 9.0)]));
+    assert_eq!(run, axes(&[("opsz", 9.0)]));
+}
+
+#[test]
+fn a_fig_text_without_axes_sets_none() {
+    // Nothing set (or an empty list): the import's size-derived optical size still applies later.
+    for more in [vec![], vec![variations(vec![])]] {
+        let value = rest(vec![text(10, "Plain", 2, more, vec![("fontSize", Kv::Float(30.0))])]);
+        let mapped = &value["document"]["children"][0]["children"][0];
+        assert!(mapped["style"].get("fontVariations").is_none(), "{}", mapped["style"]);
+        let doc = import(&value);
+        let (layer, run) = layer_and_run(text_of(&doc, "Plain"));
+        assert!(layer.is_empty() && run.is_empty(), "{layer:?} {run:?}");
+    }
+}
+
+#[test]
+fn junk_axes_are_left_out() {
+    let junk = vec![
+        axis(tag(b"opsz"), f32::NAN),
+        axis(tag(b"wght"), f32::INFINITY),
+        axis(tag(b"slnt"), f32::NEG_INFINITY),
+        axis(Kv::Uint(0x0102_0304), 5.0),             // control bytes
+        axis(Kv::Uint(u64::from(u32::MAX) + 1), 5.0), // wider than a tag
+        axis(Kv::Int(-1), 5.0),
+        axis(Kv::Float(1.5), 5.0),
+        axis(Kv::Str("toolong".into()), 5.0),
+        axis(Kv::Str("é!".into()), 5.0),
+        object(vec![("axisName", Kv::Str("Weight".into())), ("value", Kv::Float(500.0))]), // no tag
+        object(vec![("axisTag", tag(b"wght"))]),                                           // no value
+        axis(tag(b"wdth"), 90.0),
+        axis(Kv::Str("GRAD".into()), -50.0),
+    ];
+    let run = vec![variations(vec![axis(tag(b"opsz"), f32::NAN)])];
+    let doc = import(&rest(vec![text(10, "Label", 2, vec![variations(junk)], run)]));
+    let td = text_of(&doc, "Label");
+    assert_eq!(td.style.variations, axes(&[("GRAD", -50.0), ("wdth", 90.0)]));
+    // A run with only junk keeps the layer's axes (so it folds into the layer's style).
+    assert!(td.runs.iter().all(|r| r.style.variations == td.style.variations), "{:?}", td.runs);
+}
+
+#[test]
+fn an_instance_copy_takes_its_component_texts_axes_or_its_override() {
+    let main_axes = vec![variations(vec![axis(tag(b"opsz"), 14.0)])];
+    let row = |id: u64| object(vec![("guidPath", object(vec![("guids", Kv::Array(vec![guid(id)]))])), variations(vec![axis(tag(b"opsz"), 40.0)])]);
+    let instance = |id: u64, name: &str, rows: Vec<Kv<'static>>| {
+        node(id, "INSTANCE", name, 2, vec![("symbolData", object(vec![("symbolID", guid(20)), ("symbolOverrides", Kv::Array(rows))]))])
+    };
+    let value = rest(vec![
+        node(20, "SYMBOL", "Main", 2, vec![]),
+        text(21, "Label", 20, main_axes, vec![]),
+        instance(30, "Plain copy", vec![]),
+        instance(31, "Overridden copy", vec![row(21)]),
+    ]);
+    let doc = import(&value);
+    let in_instance = |name: &str| {
+        let inst = doc.nodes().find(|n| n.name == name).unwrap().id;
+        let label = doc.nodes().find(|n| n.name == "Label" && n.parent == Some(inst)).unwrap();
+        label.kind.text().unwrap().style.variations.clone()
+    };
+    assert_eq!(text_of(&doc, "Label").style.variations, axes(&[("opsz", 14.0)]));
+    assert_eq!(in_instance("Plain copy"), axes(&[("opsz", 14.0)]));
+    assert_eq!(in_instance("Overridden copy"), axes(&[("opsz", 40.0)]));
+}
