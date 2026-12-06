@@ -77,6 +77,10 @@ pub fn paste(app: &mut FigApp, event_text: Option<&str>, at: Option<(f64, f64)>)
                     return;
                 }
             }
+        } else if sys_text.as_deref().is_some_and(figcraft_engine::looks_like_svg) {
+            // SVG code copied in an editor or a web page often comes with a picture of it: the
+            // code is what was copied, and it pastes as editable vectors (#2195).
+            None
         } else {
             clipboard_pixels(app)
         };

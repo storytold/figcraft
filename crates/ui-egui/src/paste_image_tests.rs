@@ -581,3 +581,19 @@ fn a_clipboard_png_with_a_cut_off_body_falls_back_to_the_decoded_image() {
     let pasted = doc.nodes().find(|n| n.name == "Pasted image").expect("pasted from the decoded image");
     assert_eq!((pasted.width, pasted.height), (2.0, 2.0));
 }
+
+/// SVG code copied in an editor or a web page often comes with a picture of it on the clipboard:
+/// the code wins and pastes as editable layers, not as a flat image (#2195).
+#[test]
+fn svg_code_copied_with_a_picture_of_it_pastes_as_vectors() {
+    let vectors = |w: &Win| w.app.session.doc().unwrap().nodes().filter(|n| matches!(n.kind, figcraft_doc::NodeKind::Vector { .. })).count();
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><path d="M0 0H24V24Z" fill="#f00"/></svg>"##;
+    for (image, png) in [(Some((2, 2, vec![255; 16])), None), (None, Some(retina_screenshot(48, 48)))] {
+        let mut w = Win::new();
+        *w.clip.borrow_mut() = Clip { text: Some(svg.into()), image, png, ..Clip::default() };
+        let before = vectors(&w);
+        w.cmd_v();
+        assert_eq!(w.named("Pasted image"), 0, "the picture beside the code is not what pastes");
+        assert!(vectors(&w) > before, "the code's path pastes as a vector");
+    }
+}
