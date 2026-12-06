@@ -717,9 +717,12 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   connector's ends drag onto another object or empty canvas (`board.reattach`); curved connectors;
   elbows that go around the objects they join.
 - **Landed (2026-12-06, M12):** plugin widgets work on boards as in design files.
+- **Landed (2026-12-06, M12):** the stamp wheel (hold Y over a board: the stamps, placed through
+  `board.stamp`, and five emotes) and emotes (`board.emote`: a short burst everyone in a live
+  session sees, kept nowhere).
 - **Missing:** timer music, saving your own templates, table row and column
   grabbers, the mind maps' "+" handles, drag to re-parent and import, washi tape, the code blocks' line numbers and import, audio and huddles, quick-create handles,
-  the stamp wheel, emotes and stickers, `.jam` files
+  stickers, `.jam` files
   ([`boards-parity.md`](boards-parity.md)).
 - **User impact:** boards cover a brainstorm, a retrospective, a flow sketch and a timed, voted
   workshop round.
@@ -729,6 +732,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-06 | minor | Gap 24: the stamp wheel (hold Y on a board; stamps through `board.stamp`, emotes through `board.emote`) and emotes, short bursts at a point that live sessions carry as signals and nothing keeps; stickers stay missing. Estimate unchanged. Tests: `board_emote_tests`, `stamp_wheel_tests` |
 | 2026-12-06 | minor | Gap 24: plugin widgets on boards, as in design files: inserted from the board toolbar's Actions palette, Plugins ▸ Widgets or `widget.insert`, clicked, typed in, saved and synced; estimate unchanged. Tests: `board_widgets_tests` |
 | 2026-12-04 | minor | Gap 18: window places are restored at the next start (session restore, #173); what is left is wide-gamut colour on screen and the screen-reader tree in other windows, both blocked upstream; estimate and ranking unchanged |
 | 2026-12-03 | minor | Gap 6, #2944: plugins can read the images a document holds: `image.data {image}` or `{ids?, target?, index?}` → `{image, format, width, height, bytes, data}` (base64 of the original file), allowed with read access and bounded by the 16 MB message limit; also through MCP `run_command`. Estimate unchanged. Tests: `image_data_tests`, `refusal_tests::read_only_plugin_can_read_image_bytes` |

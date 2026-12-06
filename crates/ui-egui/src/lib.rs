@@ -91,6 +91,8 @@ mod publish_withdraw_tests;
 #[cfg(test)]
 mod scrollbar_tests;
 #[cfg(test)]
+mod stamp_wheel_tests;
+#[cfg(test)]
 mod theme_startup_tests;
 
 #[cfg(test)]
@@ -475,6 +477,7 @@ pub use canvas::measure_overlay;
 pub use canvas::proto_canvas;
 pub use canvas::render_worker;
 use canvas::selection_spacing;
+pub use canvas::stamp_wheel;
 pub use canvas::variant_add;
 pub use canvas::widget_bar;
 pub use dialogs::branch_ui;

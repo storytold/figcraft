@@ -287,7 +287,7 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
             ds.revision += 1;
         }
     }
-    if zoom_tool(app, ui, resp, pos, mods, editing_text || typing_elsewhere) {
+    if zoom_tool(app, ui, resp, pos, mods, editing_text || typing_elsewhere) || crate::stamp_wheel::open(app) {
         return true;
     }
     // Middle-button (or side-button) / space panning.
