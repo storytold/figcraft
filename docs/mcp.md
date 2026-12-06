@@ -45,6 +45,12 @@ or an error that asks to open FigCraft. A session without a window uses the auto
 to the command, or else the agent folders. Without the switch, plain `mcp` runs headless and needs
 both roots, as before. The `agent_folders` tool tells an agent which folders it may use.
 
+Agents in the open window reach no collaboration server unless the person allows one under
+*Servers agents can reach* on the same page (`pref.agents {allowedServers: [...]}`, empty by default;
+agents can't change it either). Each entry is a `ws://` or `wss://` server address with no query or
+key, and it lets agents join, publish, share online and reconnect on that server exactly as
+`--automation-allow-server` does below, without a restart.
+
 `--attach` (deprecated) also takes `host:port`. The control channel only listens on 127.0.0.1, and every
 connection shows the app's per-launch token first: `--attach` reads it from the token file the app
 wrote for that port (or `FIGCRAFT_CONTROL_TOKEN`; see [control-protocol.md](control-protocol.md)). The app takes up
