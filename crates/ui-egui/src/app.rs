@@ -66,6 +66,7 @@ impl FigApp {
             control_input_queued: false,
             control_input_roots: None,
             applied_roots: None,
+            synthetic_tail: None,
             applied_frame: None,
             clock: FrameClock::default(),
             capture: crate::control::CaptureState::default(),

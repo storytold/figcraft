@@ -5,6 +5,82 @@ design with it: create and edit layers, run any menu command, inspect the result
 it as a PNG. It speaks newline-delimited JSON-RPC 2.0 over stdio (MCP protocol `2025-06-18`;
 `2025-03-26` and `2024-11-05` clients are accepted too).
 
+## Set up
+
+Build the CLI with `cargo build --release -p figcraft-cli` (the binary is
+`target/release/figcraft-cli`, `figcraft-cli.exe` on Windows), then register it with your agent tool
+as a stdio MCP server by its absolute path (the build does not put it on `PATH`). There are two
+setups: the agent works in the open FigCraft window, where you watch it, or in a session of its own
+without a window.
+
+### In the open FigCraft window
+
+1. In FigCraft, open **Preferences › AI agents…** and tick **Let AI agents use this window** (off
+   by default; **Allow Agent Control** stays on). With the Craft suite's `AI-MCP` flag on, that
+   page has no such checkbox: turn on the ArtCraft Launcher's *Settings › AI agents* switch for
+   FigCraft instead (see below). FigCraft starts listening at once, no restart: on
+   a free loopback port (or the **Control Port** you set), with a token kept in an owner-only file
+   in its settings folder, and it publishes where in `agent-connection.json` there. Unticking it,
+   or turning Allow Agent Control off, stops it and removes the file. Only you can tick it: an
+   agent's request can't change these settings, over any channel.
+2. Register plain `figcraft-cli mcp`, with no other flag. It picks its route when it starts: if
+   agents were still off then, it runs headless (and, without roots, refuses to start), so restart
+   the MCP server, or the agent tool, after turning agents on:
+
+```sh
+/path/to/target/release/figcraft-cli mcp
+```
+
+```json
+{"mcpServers": {"figcraft": {"command": "/path/to/target/release/figcraft-cli", "args": ["mcp"]}}}
+```
+
+Before every call the CLI reads `agent-connection.json` and signs in with the challenge handshake
+(the window proves it holds the token first, and the token never crosses the wire), so the client's
+configuration holds no port and no token, and FigCraft may start, quit or restart while the client
+stays connected. What agents ask the window to read or write is confined to the agent folder,
+`Documents/ArtCraft/Agents/FigCraft` (made when missing), or to the folders set on the AI agents
+page (shown with the `AI-MCP` flag; once set, they apply without it too), unless the app was started
+with automation roots of its own, which apply instead; agents can't change these settings
+(`pref.agents` refuses every request from an agent or the control channel), and the
+`agent_folders` tool tells an agent where it may work. A call that finds FigCraft closed follows
+*When FigCraft is closed* (on the same page with the `AI-MCP` flag; start it by default): `launch`
+starts it and waits for it, `headless` serves a session without a window instead (in the agent
+folders, or the automation roots given to `mcp`), and `error` answers with an error that asks to
+open FigCraft. `--when-closed launch|headless|error` overrides the saved setting. The channel takes requests of
+up to 1 MiB and answers with up to 8 MiB: put large images in a file in the agent folder and open it
+rather than sending them inline. A Nightly never listens, and neither does a window started with
+`--control` (that channel stays the script's, see below).
+
+This is the same agent link every Craft app has (craft-libs `craft_automation::agents::AgentLink`).
+With the Craft suite's `AI-MCP` flag on, the ArtCraft Launcher's *Settings › AI agents › Let AI agents
+use Craft apps* decides instead of the checkbox, and the page adds the folders agents may open
+from and save to, *When FigCraft is closed*, and *Servers agents can reach* (none by default: each
+entry is a `ws://` or `wss://` address with no query or key that agents may join and publish to, as
+`--automation-allow-server` allows below).
+
+The older way still works for now: start FigCraft with `figcraft --control 7979` and register
+`figcraft-cli mcp --attach 7979` (deprecated, see the table below).
+
+### Without a window (headless)
+
+```sh
+/path/to/target/release/figcraft-cli mcp --headless --automation-read-root /work/project --automation-write-root /work/project/out
+```
+
+A generic MCP client configuration:
+
+```json
+{"mcpServers": {"figcraft": {"command": "/path/to/target/release/figcraft-cli",
+  "args": ["mcp", "--headless", "--automation-read-root", "/work/project", "--automation-write-root", "/work/project/out"]}}}
+```
+
+The server runs its own engine session with one untitled document, no window. Both roots are
+required and must be existing folders: every file a call reads must lie inside a read root or a
+write root, and every file it writes inside a write root; anything else is refused. FigCraft's own
+folders, which no call names (such as the icons folder), are not confined (see
+[Confining file access](#confining-file-access)). `--headless` keeps every call in that session.
+
 Incoming lines are limited to **32 MiB before the newline**, including whitespace. The limit is
 enforced while reading: an oversized or unterminated frame stops at the first excess byte, returns
 JSON-RPC error `-32600` (`message too large`, null id), and closes the stdio session without reading
@@ -14,42 +90,9 @@ The server lives in `crates/mcp` (`figcraft-mcp`) and is started by the CLI:
 
 | Command | Backend |
 |---|---|
-| `figcraft-cli mcp` | **The open app, through the ArtCraft Launcher**: while the launcher's *Settings › AI agents › Let AI agents use Craft apps* names FigCraft, each call goes to the open FigCraft window; while FigCraft is closed, *When FigCraft is closed* in Preferences decides (start it, headless, or an error). Without the switch: headless. |
-| `figcraft-cli mcp --when-closed launch\|headless\|error` | The same, with this choice instead of the one in Preferences while FigCraft is closed. |
+| `figcraft-cli mcp` | **The open app**: chosen when the server starts. If agents may use FigCraft then (Preferences › AI agents, or the ArtCraft Launcher's switch with the `AI-MCP` flag, see [Set up](#in-the-open-figcraft-window)), each call goes to the open FigCraft window while they still may; while it is closed, the saved *When FigCraft is closed* setting decides (start it by default), or `--when-closed launch\|headless\|error` instead. Otherwise the server is headless for its whole run, which needs both roots: restart it after turning agents on. |
 | `figcraft-cli mcp --headless` | **Headless**: an in-process engine session with one untitled document. No window; renders with the CPU renderer. |
 | `figcraft-cli mcp --attach <port>` | **Attached** (deprecated, goes in a future release; it prints a line saying so): drives a running FigCraft app through its control channel (`figcraft --control <port>`). The user sees every change live. |
-
-**Through the ArtCraft Launcher.** The launcher's switch is the one place a person lets agents use
-the Craft apps; FigCraft has no agents switch of its own, and only the launcher writes MCP client
-configurations (its one `ArtCraft` entry reaches every app). While the switch names FigCraft (with
-the suite's `AI-MCP` flag on), the app serves an agents channel on loopback (any free port, or the
-Control Port set in Preferences) with a token kept in an owner-only file in its settings folder, and
-publishes `agent-connection.json` there; `figcraft-cli mcp` reads that file before every call and
-signs in with the challenge handshake (the window proves it holds the token first, and the token
-never crosses the wire), so the client's configuration holds no port and no token, and the app may
-start, quit or restart while the client stays connected. Turning the switch off stops the channel,
-cancels requests still waiting for the window and removes the file, with no restart; a port that is
-taken is tried again every few seconds. A Nightly never listens, and neither does a window started
-with `--control` (that channel is for scripts). The link, the handshake and the connection file are
-the suite's (craft-libs `craft_automation::agents::AgentLink`), the same in every Craft app. The agents
-channel takes requests of up to 1 MiB and answers with up to 8 MiB: put large images in a file in the
-agent folder and open it rather than sending them inline.
-
-What agents ask the window to read or write is confined to the agent folders: the folders set in
-*Preferences › AI agents* (shown with the launcher's switch, as every Craft app shows it), or
-`Documents/ArtCraft/Agents/FigCraft` (made when missing) for an empty one, unless the app was started
-with automation roots of its own, which apply instead. Agents can't change these settings
-(`pref.agents` refuses a request confined to automation roots). A call that finds no window follows
-*When FigCraft is closed*: start FigCraft and wait for it (the default), a session without a window,
-or an error that asks to open FigCraft. A session without a window uses the automation roots given
-to the command, or else the agent folders. Without the switch, plain `mcp` runs headless and needs
-both roots, as before. The `agent_folders` tool tells an agent which folders it may use.
-
-Agents in the open window reach no collaboration server unless the person allows one under
-*Servers agents can reach* on the same page (`pref.agents {allowedServers: [...]}`, empty by default;
-agents can't change it either). Each entry is a `ws://` or `wss://` server address with no query or
-key, and it lets agents join, publish, share online and reconnect on that server exactly as
-`--automation-allow-server` does below, without a restart.
 
 `--attach` (deprecated) also takes `host:port`. The control channel only listens on 127.0.0.1, and every
 connection shows the app's per-launch token first: `--attach` reads it from the token file the app
@@ -99,12 +142,12 @@ no window. A server attached with `--attach` runs the commands inside the app in
 confines them — from the flags it was started with, not from anything passed to the CLI.
 
 ```sh
-figcraft-cli mcp --automation-read-root /work/project --automation-write-root /work/project/out
+figcraft-cli mcp --headless --automation-read-root /work/project --automation-write-root /work/project/out
 ```
 
 ```json
 {"mcpServers": {"figcraft": {"command": "/path/to/figcraft-cli",
-  "args": ["mcp", "--automation-read-root", "/work/project", "--automation-write-root", "/work/project/out"]}}}
+  "args": ["mcp", "--headless", "--automation-read-root", "/work/project", "--automation-write-root", "/work/project/out"]}}}
 ```
 
 The two flags (the other Craft apps take the same ones) keep an agent to the folders you give it.
@@ -115,10 +158,9 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   and correct, for example `automation path rejected: /etc/x.png is outside the folders that may be
   written: /work/project/out`. Nothing is written and the server keeps serving.
 - Read and write authority are separate. With only `--automation-read-root` nothing can be written
-  to disk (`export` and the export commands without a `path` still return the bytes). Without the
-  ArtCraft Launcher's switch, or with `--headless`, headless MCP refuses to start unless both
-  `--automation-read-root` and `--automation-write-root` are supplied; with the switch on, a session
-  given no roots uses the agent folder.
+  to disk (`export` and the export commands without a `path` still return the bytes). Headless MCP
+  refuses to start unless both `--automation-read-root` and `--automation-write-root` are supplied;
+  plain `mcp` while agents may use the open window needs none (the agent folder stands in).
   Attached MCP takes neither flag; the attached app's roots govern its file access.
 - The roots must be existing folders: a missing one, or a file, stops the server at startup.
   `initialize`'s `instructions` name the folders, so the agent knows where it may work.
@@ -188,7 +230,7 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   For example:
 
   ```sh
-  figcraft-cli mcp --automation-read-root /work/designs --automation-write-root /work/designs \
+  figcraft-cli mcp --headless --automation-read-root /work/designs --automation-write-root /work/designs \
     --automation-allow-server wss://figcraft.example.com/
   ```
 
@@ -202,7 +244,8 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   reach that server, with the same matching rules. The app refuses to start when an allowed server
   isn't a `ws://` or `wss://` address without a query, or when it is given without a root.
 - Not confined: the app's own folders, which no tool names (preferences, Data Recovery copies,
-  plugins installed from a plugin directory, the system fonts).
+  plugins installed from a plugin directory, the system fonts, and the icons folder: `icons.search`
+  lists its icon names and `icons.insert` reads an icon's SVG from it, also in a headless session).
 - `--attach` with either flag is a usage error: the app runs the commands, so only the app can
   confine them. Start it with the same flags, `figcraft --control 7979 --automation-read-root DIR
   --automation-write-root DIR` (see [Control protocol](control-protocol.md#confining-file-access)),
@@ -217,8 +260,9 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
 The headless server lays text out with the same fonts as the app: the fonts built into FigCraft
 plus the installed system fonts, indexed once, the first time text is laid out (a session that
 never touches text never pays for it). So text sizes, auto layout and exports match what users see
-in the app. For renders that come out the same on every machine (CI), start it with
-`figcraft-cli mcp --no-system-fonts` or set `FIGCRAFT_NO_SYSTEM_FONTS=1`: text then uses only the
+in the app. For renders that come out the same on every machine (CI), add `--no-system-fonts`
+(`figcraft-cli mcp --headless --automation-read-root DIR --automation-write-root DIR
+--no-system-fonts`) or set `FIGCRAFT_NO_SYSTEM_FONTS=1`: text then uses only the
 built-in fonts. Attached, the app's own fonts apply. The browser build has no system fonts.
 
 ## Configure a client
@@ -232,10 +276,11 @@ The Linux AppImage bundles the CLI: `FigCraft.AppImage cli <args>` runs `figcraf
 ### Claude Code
 
 ```sh
-# headless (or, with the ArtCraft Launcher's agents switch on, the open app)
-claude mcp add figcraft -- /path/to/figcraft-cli mcp --automation-read-root DIR --automation-write-root DIR
-# drive the running app (start it with: figcraft --control 7979); deprecated: plain `mcp` with the
-# launcher's switch on finds the open window
+# the open FigCraft window (turn on agents in Preferences › AI agents… first)
+claude mcp add figcraft-window -- /path/to/figcraft-cli mcp
+# headless, confined to two folders
+claude mcp add figcraft -- /path/to/figcraft-cli mcp --headless --automation-read-root DIR --automation-write-root DIR
+# drive the running app (start it with: figcraft --control 7979); deprecated
 claude mcp add figcraft-app -- /path/to/figcraft-cli mcp --attach 7979
 ```
 
@@ -244,7 +289,7 @@ Or in a project's `.mcp.json`:
 ```json
 {
   "mcpServers": {
-    "figcraft": { "command": "/path/to/figcraft-cli", "args": ["mcp", "--automation-read-root", "/work/project", "--automation-write-root", "/work/project/out"] }
+    "figcraft": { "command": "/path/to/figcraft-cli", "args": ["mcp", "--headless", "--automation-read-root", "/work/project", "--automation-write-root", "/work/project/out"] }
   }
 }
 ```
@@ -256,17 +301,20 @@ Or in a project's `.mcp.json`:
 ```json
 {
   "mcpServers": {
-    "figcraft": { "command": "/path/to/figcraft-cli", "args": ["mcp", "--automation-read-root", "/work/project", "--automation-write-root", "/work/project/out"] },
+    "figcraft": { "command": "/path/to/figcraft-cli", "args": ["mcp", "--headless", "--automation-read-root", "/work/project", "--automation-write-root", "/work/project/out"] },
     "figcraft-app": { "command": "/path/to/figcraft-cli", "args": ["mcp", "--attach", "7979"] }
   }
 }
 ```
 
 On Windows, write the paths with doubled backslashes (`"C:\\Users\\me\\FigCraft\\figcraft-cli.exe"`)
-or forward slashes. A configuration from before 0.19 that passes only `["mcp"]` now stops at start
-(Claude Desktop says it failed to connect, and its log for the server reads `headless mcp requires
-both --automation-read-root and --automation-write-root`): add both roots, as above, or turn on the
-ArtCraft Launcher's agents switch for FigCraft.
+or forward slashes. A configuration that passes only `["mcp"]` is the open window's: it works in
+the open FigCraft window while agents are turned on there (or, with the suite's `AI-MCP` flag, while
+the ArtCraft Launcher's switch names FigCraft), and otherwise stops at start (Claude Desktop says it
+failed to connect, and its log for the server reads `headless mcp requires both
+--automation-read-root and --automation-write-root`). Either turn on agents in FigCraft
+([Set up](#in-the-open-figcraft-window)), or, for a session without a window whatever FigCraft's
+settings say, add `--headless` and both roots, as above.
 
 ## Conventions agents must know
 
