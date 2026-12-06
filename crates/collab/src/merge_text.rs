@@ -7,7 +7,8 @@
 //! group only one side edited takes that side's edits, so edits to different runs are all kept; a
 //! group both sides edited differently is a conflict of its own (`<id>/kind.run_<n>`, `n` the
 //! group's first run counting from 1), resolved for one side. The text's other settings
-//! (alignment, resizing, lists…) merge field by field, each field changed both ways a conflict.
+//! (alignment, resizing, lists, the style of chars without a run of their own…) merge field by
+//! field, each field changed both ways a conflict.
 
 use std::ops::Range;
 
@@ -24,8 +25,8 @@ type Styled = (char, TextStyle);
 const MAX_CELLS: usize = 1 << 22;
 
 /// The settings of a text that are not merged field by field: the characters and their styles
-/// merge run by run, and the style chars without a run of their own take follows them.
-const BY_RUN: &[&str] = &["characters", "runs", "style"];
+/// merge run by run.
+const BY_RUN: &[&str] = &["characters", "runs"];
 
 /// One side's edit of the base text: chars `start..end` replaced by `with`.
 #[derive(Clone, Debug, PartialEq)]
@@ -78,9 +79,6 @@ pub(crate) struct TextMerge {
     groups: Vec<Group>,
     /// Every other setting ([`BY_RUN`] left out), field by field.
     fields: Fields,
-    /// The style chars without a run of their own take: a side's changed one (the branch's when
-    /// both changed it, which then restyles runs on both sides, a conflict there).
-    style: TextStyle,
 }
 
 impl TextMerge {
@@ -96,11 +94,10 @@ impl TextMerge {
             Some(v)
         };
         let fields = merge_fields(&settings(o)?, &settings(b)?, &settings(m)?)?;
-        let style = if b.style == o.style { m.style.clone() } else { b.style.clone() };
         let base = styled(o);
         let (bh, mh) = (hunks(&base, &styled(b)), hunks(&base, &styled(m)));
         let groups = groups(o, &bh, &mh);
-        Some(TextMerge { base, groups, fields, style })
+        Some(TextMerge { base, groups, fields })
     }
 
     /// The names of the conflicts: groups of runs both sides edited differently (`run_<n>`), then
@@ -136,7 +133,6 @@ impl TextMerge {
         let mut map = self.fields.resolved(pick);
         map.insert("characters".into(), Value::String(merged.iter().map(|(c, _)| c).collect()));
         let mut text: TextData = serde_json::from_value(Value::Object(map)).ok()?;
-        text.style = self.style.clone();
         let styles: Vec<TextStyle> = merged.into_iter().map(|(_, s)| s).collect();
         text.set_char_styles(&styles);
         serde_json::to_value(NodeKind::Text(Shared::new(text))).ok()

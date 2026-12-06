@@ -145,3 +145,30 @@ fn random_text_edits_merge_without_losing_either_side() {
     }
     assert!(merged > 0 && conflicted > 0, "{merged} merged, {conflicted} in conflict");
 }
+
+#[test]
+fn base_style_changed_both_ways_conflicts() {
+    // Each side sets a different style for chars without a run of their own: on an empty text
+    // and on one whose runs cover every char, no run shows it, so the style itself conflicts.
+    let covered = |t: &mut TextData| {
+        let n = t.char_count();
+        t.restyle(0, 5, |s| s.font_size = 30.0);
+        t.restyle(5, n, |s| s.font_size = 40.0);
+    };
+    for prepare in [(|t: &mut TextData| *t = TextData::new("")) as fn(&mut TextData), covered] {
+        let (mut base, mut branch, mut main, id) = files();
+        for doc in [&mut base, &mut branch, &mut main] {
+            edit(doc, id, prepare);
+        }
+        edit(&mut branch, id, |t| t.style.font_size = 20.0);
+        edit(&mut main, id, |t| t.style.font_size = 24.0);
+        let p = plan(&base, &branch, &main).unwrap();
+        let key = Key::Field(id, Prop::Kind, "style".into());
+        assert_eq!(p.conflicts.iter().map(|c| &c.key).collect::<Vec<_>>(), [&key]);
+        for (pick, size) in [(Side::Branch, 20.0), (Side::Main, 24.0)] {
+            let (doc, _) = p.merge(&main, Side::Branch, &|_| Some(pick)).unwrap();
+            assert_eq!(text(&doc, id).style.font_size, size);
+            assert_eq!(text(&doc, id).characters, text(&base, id).characters);
+        }
+    }
+}
