@@ -77,11 +77,13 @@ impl Reflow {
         // The children of the followed frames, and every layer followed last frame or still on its
         // way, wherever it is now: a cancelled drag, or one that left a frame it passed through,
         // moves those back, and each glides from where it shows instead of keeping an offset meant
-        // for another place (or snapping).
-        let now_in = frames.iter().filter_map(|f| doc.node(*f)).flat_map(|f| f.children.iter().copied());
+        // for another place (or snapping). A layer outside the followed frames is checked this once
+        // and then forgotten unless it glides: after the drag nothing is followed, so a later edit
+        // (a frame moved from the Design panel) animates nothing.
+        let now_in: HashSet<NodeId> = frames.iter().filter_map(|f| doc.node(*f)).flat_map(|f| f.children.iter().copied()).collect();
         let earlier = self.at.keys().chain(self.glides.keys()).copied().filter(|c| doc.contains(*c));
         let mut seen = HashSet::new();
-        let follow: Vec<NodeId> = now_in.chain(earlier).filter(|c| !skip.contains(c) && seen.insert(*c)).collect();
+        let follow: Vec<NodeId> = now_in.iter().copied().chain(earlier).filter(|c| !skip.contains(c) && seen.insert(*c)).collect();
         let mut at = HashMap::new();
         for c in follow {
             let p = place(doc, c);
@@ -93,7 +95,9 @@ impl Reflow {
                     self.glides.insert(c, Glide { from: showing + jump, start: now });
                 }
             }
-            at.insert(c, p);
+            if now_in.contains(&c) || self.glides.contains_key(&c) {
+                at.insert(c, p);
+            }
         }
         self.at = at;
     }
@@ -362,6 +366,32 @@ mod tests {
         r.track(of, &a, None, &[], &[kids[0]], later, true);
         r.build(&a, later);
         assert!(!r.gliding(later) && r.shown(&a).is_none(), "it settles on the layout");
+    }
+
+    #[test]
+    fn an_edit_after_the_drag_has_settled_glides_nothing() {
+        let mut s = Session::new();
+        let (f, kids) = row(&mut s);
+        let a = Arc::new(s.doc().unwrap().clone());
+        let b = reordered(&mut s, &kids);
+        let t0 = Instant::now();
+        let of = (1, NodeId(0));
+        let mut r = Reflow::default();
+        r.track(of, &a, None, &[f], &[kids[0]], t0, true);
+        r.track(of, &b, None, &[f], &[kids[0]], t0, true);
+        // The drop: no drag any more, and the glide has ended.
+        let end = t0 + Duration::from_secs_f64(GLIDE_SECS);
+        r.track(of, &b, None, &[], &[kids[0]], end, true);
+        let later = end + Duration::from_secs_f64(GLIDE_SECS);
+        r.track(of, &b, None, &[], &[kids[0]], later, true);
+        assert!(r.at.is_empty() && r.glides.is_empty(), "nothing is followed after the drag");
+        // Moving the frame from the Design panel moves its children: no glide.
+        s.execute("transform.move", &json!({"ids": [f], "dx": 100, "dy": 40})).unwrap();
+        let moved = Arc::new(s.doc().unwrap().clone());
+        assert_eq!(x(&moved, kids[1]), 100.0, "the children moved with the frame");
+        r.track(of, &moved, None, &[], &[], later, true);
+        r.build(&moved, later);
+        assert!(!r.gliding(later) && r.shown(&moved).is_none(), "an unrelated edit animates nothing");
     }
 
     #[test]
