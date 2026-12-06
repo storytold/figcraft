@@ -6,7 +6,10 @@
 //! - iOS: an asset catalog image set, `name.imageset/` with `name.png`, `name@2x.png`,
 //!   `name@3x.png` and the `Contents.json` that lists them (Apple's Asset Catalog Format Reference).
 //! - Android: one `drawable-<density>/name.png` per density, mdpi (1x), hdpi (1.5x), xhdpi (2x),
-//!   xxhdpi (3x) and xxxhdpi (4x) (Android docs, "Support different pixel densities").
+//!   xxhdpi (3x) and xxxhdpi (4x) (Android docs, "Support different pixel densities"). A layer
+//!   drawn only by vector shapes is instead one `drawable/name.xml` Vector Drawable, which scales
+//!   to every density (Android docs, "Vector images overview" and "Drawable resources"), unless
+//!   `vectorDrawables` is false.
 //!
 //! Names are lower snake case (`Home Icon` → `home_icon`): Android resource names allow only
 //! `a-z`, `0-9` and `_` and start with a letter, and Flutter's style asks for the same.
@@ -17,7 +20,7 @@ use figcraft_doc::{Document, ExportFormat, ExportSetting, ExportSize, NodeId};
 use serde_json::{Value, json};
 
 use super::export::ExportJob;
-use crate::params::string;
+use crate::params::{bool_of, get, string};
 use crate::{Result, bad};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -35,6 +38,15 @@ pub(super) fn layout_param(cmd: &str, p: &Value) -> Result<Option<AppLayout>> {
         Some("ios") => Ok(Some(AppLayout::Ios)),
         Some("android") => Ok(Some(AppLayout::Android)),
         Some(o) => Err(bad(cmd, format!("layout: flat, flutter, ios or android, not {o:?}"))),
+    }
+}
+
+/// `vectorDrawables` (android only, default true): vector-only layers as `drawable/name.xml`.
+pub(super) fn vector_drawables_param(cmd: &str, p: &Value, layout: Option<AppLayout>) -> Result<bool> {
+    match get(p, "vectorDrawables") {
+        None | Some(Value::Null) => Ok(true),
+        Some(_) if layout != Some(AppLayout::Android) => Err(bad(cmd, "vectorDrawables goes only with layout android")),
+        Some(v) => bool_of(v).ok_or_else(|| bad(cmd, "vectorDrawables: true or false")),
     }
 }
 
@@ -83,15 +95,27 @@ pub(super) fn asset_name(layer: &str, folders: bool) -> String {
 }
 
 /// The PNGs exporting `ids` in `layout` makes (one per scale, at most `limit` files with the extra), and the extra
-/// files it needs: each iOS image set's `Contents.json`. Repeated names get `_2`, `_3`….
-pub(super) fn layout_jobs(doc: &Document, ids: &[NodeId], layout: AppLayout, limit: usize) -> (Vec<ExportJob>, Vec<(String, Vec<u8>)>) {
+/// files it needs: each iOS image set's `Contents.json`. Repeated names get `_2`, `_3`…. With
+/// `vector_drawables`, an Android layer drawn only by vector shapes is one Vector Drawable instead.
+pub(super) fn layout_jobs(
+    doc: &Document,
+    ids: &[NodeId],
+    layout: AppLayout,
+    vector_drawables: bool,
+    limit: usize,
+) -> (Vec<ExportJob>, Vec<(String, Vec<u8>)>) {
     let mut used = BTreeSet::new();
     let (mut jobs, mut extra) = (Vec::new(), Vec::new());
     for &id in ids {
         let Some(n) = doc.node(id) else { continue };
         let base = asset_name(&n.name, layout == AppLayout::Flutter);
         let Some(name) = (1..).map(|k| if k == 1 { base.clone() } else { format!("{base}_{k}") }).find(|f| used.insert(f.clone())) else { continue };
-        let files = layout.files(&name);
+        let vector = layout == AppLayout::Android && vector_drawables && crate::devinspect::vector_shapes_only(doc, id);
+        let (format, files) = if vector {
+            (ExportFormat::VectorDrawable, vec![(1.0, format!("drawable/{name}.xml"))])
+        } else {
+            (ExportFormat::Png, layout.files(&name))
+        };
         // An iOS image set's Contents.json counts toward the limit too.
         let written = jobs.len() + extra.len() + files.len() + usize::from(layout == AppLayout::Ios);
         if written > limit {
@@ -104,7 +128,7 @@ pub(super) fn layout_jobs(doc: &Document, ids: &[NodeId], layout: AppLayout, lim
             extra.push((format!("{name}.imageset/Contents.json"), serde_json::to_vec_pretty(&contents).unwrap_or_default()));
         }
         for (k, file) in files {
-            let setting = ExportSetting { size: ExportSize::Scale { value: k }, format: ExportFormat::Png, ..Default::default() };
+            let setting = ExportSetting { size: ExportSize::Scale { value: k }, format, ..Default::default() };
             jobs.push(ExportJob { id, setting, file });
         }
     }

@@ -586,7 +586,6 @@ status = "draft — reviewed by a native speaker, awaiting a maintainer's approv
 "When to use it" = "როდის გამოიყენება"
 "Working…" = "მიმდინარეობს მუშაობა…"
 "Write a description for this component" = "დაწერეთ ამ კომპონენტის აღწერა"
-"drawable-mdpi/ to drawable-xxxhdpi/, at 1x, 1.5x, 2x, 3x and 4x" = "drawable-mdpi/-დან drawable-xxxhdpi/-მდე, მასშტაბით 1x, 1.5x, 2x, 3x და 4x"
 "iOS image set: 1x, 2x and 3x" = "iOS-ის სურათების ნაკრები: 1x, 2x და 3x"
 "name.imageset/ with name.png, name@2x.png, name@3x.png and Contents.json" = "name.imageset/ ფაილებით name.png, name@2x.png, name@3x.png და Contents.json"
 "name.png, 2.0x/name.png and 3.0x/name.png" = "name.png, 2.0x/name.png და 3.0x/name.png"

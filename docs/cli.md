@@ -186,7 +186,8 @@ are identical.
   folders an app project reads images from, at the scales it wants, named in lower snake case
   (`Home Icon` → `home_icon`): `flutter` writes `name.png`, `2.0x/name.png` and `3.0x/name.png`;
   `ios` an image set, `name.imageset/` with `name.png`, `name@2x.png`, `name@3x.png` and its
-  `Contents.json`; `android` `drawable-mdpi/` to `drawable-xxxhdpi/` at 1x, 1.5x, 2x, 3x and 4x.
+  `Contents.json`; `android` `drawable-mdpi/` to `drawable-xxxhdpi/` at 1x, 1.5x, 2x, 3x and 4x,
+  and a layer drawn only by vector shapes as one Vector Drawable, `drawable/name.xml`.
   `flat` (the default) is the usual export. `<out>` must be a folder (an image, `.fig` or `.penpot`
   name is a usage error), and `--format` and `--scale` don't go with it. One export writes at most
   1000 files: past that, the error says how many layers were left out and the exit code is 1. It is

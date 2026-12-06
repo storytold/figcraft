@@ -73,7 +73,11 @@ enum ExportChoice {
 const APP_LAYOUTS: [(&str, &str, &str); 3] = [
     ("flutter", tr_noop("Flutter: 1x, 2x and 3x"), tr_noop("name.png, 2.0x/name.png and 3.0x/name.png")),
     ("ios", tr_noop("iOS image set: 1x, 2x and 3x"), tr_noop("name.imageset/ with name.png, name@2x.png, name@3x.png and Contents.json")),
-    ("android", tr_noop("Android: mdpi to xxxhdpi"), tr_noop("drawable-mdpi/ to drawable-xxxhdpi/, at 1x, 1.5x, 2x, 3x and 4x")),
+    (
+        "android",
+        tr_noop("Android: mdpi to xxxhdpi"),
+        tr_noop("drawable-mdpi/ to drawable-xxxhdpi/, at 1x, 1.5x, 2x, 3x and 4x; a layer of vector shapes only as drawable/name.xml"),
+    ),
 ];
 
 /// The Export dialog: the layers' own export settings when they have some, and one-off presets for

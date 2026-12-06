@@ -82,6 +82,36 @@ fn android_writes_one_density_folder_each_and_names_resources_it_accepts() {
     }
 }
 
+/// A 24 × 24 frame named `name` holding a star: drawn by vector shapes only.
+fn vector_icon(s: &mut Session, name: &str) -> NodeId {
+    let f = id_of(&ex(s, "frame.create", json!({"x": 100, "y": 0, "width": 24, "height": 24}))["id"]).unwrap();
+    ex(s, "node.set", json!({"id": f, "props": {"name": name}}));
+    ex(s, "shape.star", json!({"x": 102, "y": 2, "width": 20, "height": 20, "parent": f}));
+    f
+}
+
+#[test]
+fn android_writes_a_vector_layer_as_one_vector_drawable() {
+    let mut s = Session::new();
+    let icon = vector_icon(&mut s, "Star Icon");
+    let photo = layer(&mut s, "Photo");
+    let r = ex(&mut s, "file.exportLayers", json!({"ids": [icon, photo], "layout": "android"}));
+    let files = names(&r);
+    assert!(files.contains(&"drawable/star_icon.xml"), "{files:?}");
+    assert!(!files.iter().any(|f| f.ends_with("star_icon.png")), "no PNGs beside the drawable: {files:?}");
+    assert!(files.contains(&"drawable-xxxhdpi/photo.png"), "other layers keep their densities: {files:?}");
+    let xml = String::from_utf8(data(&r, "drawable/star_icon.xml")).unwrap();
+    assert!(xml.contains("<vector") && xml.contains("android:pathData"), "{xml}");
+    let vd = r["files"].as_array().unwrap().iter().find(|f| f["name"] == "drawable/star_icon.xml").unwrap();
+    assert!(vd["warnings"].is_array(), "a drawable says what it changed or left out");
+    // Opting out writes PNGs for the vector layer too.
+    let r = ex(&mut s, "file.exportLayers", json!({"ids": [icon], "layout": "android", "vectorDrawables": false}));
+    assert!(names(&r).iter().all(|f| f.ends_with(".png")) && names(&r).len() == 5, "{:?}", names(&r));
+    // Other layouts have no drawables to opt out of.
+    assert!(s.execute("file.exportLayers", &json!({"ids": [icon], "layout": "ios", "vectorDrawables": false})).is_err());
+    assert!(s.execute("file.exportLayers", &json!({"ids": [icon], "layout": "android", "vectorDrawables": "maybe"})).is_err());
+}
+
 #[test]
 fn a_layout_zips_like_the_flat_export() {
     let mut s = Session::new();

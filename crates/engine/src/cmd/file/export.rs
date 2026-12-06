@@ -380,8 +380,9 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
     if assets && layout.is_some() {
         return Err(bad(cmd, "assets and layout don't go together: pick the layers to export with ids"));
     }
+    let vector_drawables = super::app_layout::vector_drawables_param(cmd, p, layout)?;
     let (jobs, extra) = match layout {
-        Some(l) => super::app_layout::layout_jobs(doc, &ids, l, MAX_EXPORT_FILES),
+        Some(l) => super::app_layout::layout_jobs(doc, &ids, l, vector_drawables, MAX_EXPORT_FILES),
         None if assets => (crate::devinspect::asset_jobs(doc, &ids), Vec::new()),
         None => (export_jobs(doc, &ids), Vec::new()),
     };
