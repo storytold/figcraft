@@ -522,7 +522,9 @@ pub(super) fn mind_map_add(s: &mut Session, p: &Value) -> Result<Value> {
         Some("sibling") => true,
         Some(other) => return Err(bad(cmd, format!("`relation` is child or sibling, not `{other}`"))),
     };
-    let side = string(p, "side");
+    // Strict: `string` would read an array or object as absent and add on the default side.
+    let side =
+        get(p, "side").map(|v| v.as_str().map(str::to_owned).ok_or_else(|| bad(cmd, "`side` must be a string: right, left or down"))).transpose()?;
     if sibling && side.is_some() {
         return Err(bad(cmd, "`side` is for a child: a sibling grows its node's way"));
     }

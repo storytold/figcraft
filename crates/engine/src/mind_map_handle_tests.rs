@@ -67,6 +67,11 @@ fn a_side_that_does_not_fit_the_map_is_refused() {
     assert!(add(&mut s, root, "down").is_err(), "a map growing sideways");
     assert!(add(&mut s, kids[0], "left").is_err(), "a node grows its own way");
     assert!(add(&mut s, root, "up").is_err());
+    let count = s.doc().unwrap().ids().count();
+    for wrong in [json!(["right"]), json!({"side": "right"}), json!(1)] {
+        assert!(s.execute("board.mindMapAdd", &json!({"id": root, "side": wrong})).is_err(), "{wrong} is not a way");
+    }
+    assert_eq!(s.doc().unwrap().ids().count(), count, "nothing added on the default side");
     assert!(s.execute("board.mindMapAdd", &json!({"id": kids[0], "relation": "sibling", "side": "right"})).is_err());
     assert!(add(&mut s, kids[0], "right").is_ok(), "its own way");
     // A first node with no children takes any way: down makes an org chart.

@@ -54,10 +54,15 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     let t = Tokens::get(ctx);
     let accent = crate::theme::canvas_accent(ctx);
     let toolbar = crate::toolbar::pill_rect(app.canvas.rect, crate::toolbar::bar_width(app)).expand(RADIUS);
-    let name = tr("Add a subtopic");
     let mut picked = None;
     for side in sides {
         let c = handle_center(r, side);
+        // Each says its side: a first node on both sides has two that do different things.
+        let name = match side {
+            "left" => tr("Add a subtopic on the left"),
+            "down" => tr("Add a subtopic below"),
+            _ => tr("Add a subtopic on the right"),
+        };
         if !app.canvas.rect.shrink(RADIUS).contains(c) || toolbar.contains(c) {
             continue;
         }

@@ -50,6 +50,11 @@ fn handles_show_on_the_side_a_nodes_children_grow_on() {
     let r = screen_box(&u, root);
     assert!(handle(&u, "right").is_some_and(|h| h.min.x > r.max.x), "right of the first node");
     assert!(handle(&u, "left").is_some_and(|h| h.max.x < r.min.x), "left of the first node");
+    // A screen reader tells the two apart: each button's name says its side.
+    u.ctx.enable_accesskit();
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+    let named = |side: &str| nodes.iter().any(|(_, n)| n.label().is_some_and(|l| l.starts_with("Add a subtopic") && l.ends_with(side)));
+    assert!(named("right") && named("left"), "one button named for each side");
     // An org chart's is below.
     layout(&mut u, root, "down");
     select(&mut u, &[root]);
