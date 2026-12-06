@@ -2,7 +2,7 @@
 
 > **Generated:** 2026-12-06 by `cargo xtask parity`. Do not edit by hand.
 
-FigCraft commands registered for the incumbent's main menu and toolbar (716 commands in the engine).
+FigCraft commands registered for the incumbent's main menu and toolbar (717 commands in the engine).
 
 **217 / 217 menu items (100.0%)**
 

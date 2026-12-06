@@ -146,6 +146,10 @@ pub struct Prefs {
     /// files opened or made later start with them. Missing: the toggle's default.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub view: BTreeMap<String, bool>,
+    /// The pixel grid's cell in page pixels (`view.pixelGridSize`): files opened or made later
+    /// start with it.
+    #[serde(deserialize_with = "crate::view_state::read_grid_size")]
+    pub pixel_grid_size: u32,
     /// Design review ignores, by document path: whole rule ids and `rule@layer` entries.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub design_review_ignored: BTreeMap<String, Vec<String>>,
@@ -246,6 +250,7 @@ impl Default for Prefs {
             home_order: "desc".into(),
             contrast_aaa: false,
             view: BTreeMap::new(),
+            pixel_grid_size: 1,
             design_review_ignored: BTreeMap::new(),
             board_grid: Default::default(),
             ink_pens: Vec::new(),

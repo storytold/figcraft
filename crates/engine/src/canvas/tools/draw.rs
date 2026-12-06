@@ -34,11 +34,11 @@ impl Session {
         // Frames and sections land on whole pixels whatever the setting, also where a layer they
         // snap to doesn't (see `snap::always_on_pixels`).
         let board = matches!(tool, ToolId::Frame | ToolId::Section);
-        let pixel = board || self.ds().map(|d| d.view.snap_pixel).unwrap_or(true);
+        // The pixel grid's cell with Snap to pixel grid on (whole pixels for frames without it).
+        let grid = self.ds().map(|d| d.view.snap_pixel.then(|| d.view.grid_step())).unwrap_or(Some(1.0)).or(board.then_some(1.0));
+        let on_grid = |p: Point| grid.map_or(p, |step| Point::new(crate::view_state::round_to(p.x, step), crate::view_state::round_to(p.y, step)));
         // The pixel grid first: snapping to layers comes after, so it wins on the axes it snaps.
-        if pixel {
-            p = Point::new(p.x.round(), p.y.round());
-        }
+        p = on_grid(p);
         if self.ds().map(|d| d.view.snap_objects).unwrap_or(true) && !ev.cmd && !ev.ctrl {
             let (dx, dy, g) = targets.snap_point(p.x, p.y, SNAP_PX / ev.zoom.max(1e-6));
             p.x += dx;
@@ -58,10 +58,7 @@ impl Session {
             None
         };
         self.preview(|doc, sel| {
-            let (mut a, b) = (start, p);
-            if pixel {
-                a = Point::new(a.x.round(), a.y.round());
-            }
+            let (a, b) = (on_grid(start), p);
             let pw = doc.world_transform(parent);
             let (kind, base) = match tool {
                 ToolId::Frame => (NodeKind::Frame, "Frame"),

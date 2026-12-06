@@ -404,9 +404,15 @@ impl Targets {
     /// Page move `d` adjusted so that the moving layers' box keeps its origin on whole pixels of
     /// the snap space (a rotated frame's own, inside one).
     pub fn round_move(&self, d: Vec2) -> Vec2 {
+        self.round_move_to(d, 1.0)
+    }
+
+    /// [`Self::round_move`] onto multiples of `step` (the pixel grid's cell) instead of whole pixels.
+    pub fn round_move_to(&self, d: Vec2, step: f64) -> Vec2 {
         let Some(b) = self.moving else { return d };
         let l = self.to_space_vec(d);
-        self.to_page_vec(Vec2::new((b.x0 + l.x).round() - b.x0, (b.y0 + l.y).round() - b.y0))
+        let r = |v: f64| crate::view_state::round_to(v, step);
+        self.to_page_vec(Vec2::new(r(b.x0 + l.x) - b.x0, r(b.y0 + l.y) - b.y0))
     }
 
     /// Snap a single page point (resize handles, drawing): the correction (a page vector) and

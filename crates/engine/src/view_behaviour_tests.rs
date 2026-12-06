@@ -322,6 +322,50 @@ fn snapping_to_the_pixel_grid_places_and_moves_on_whole_pixels() {
 }
 
 #[test]
+fn a_custom_pixel_grid_size_draws_and_snaps_on_its_cells() {
+    let mut s = Session::new();
+    ex(&mut s, "view.snapObjects", json!({"on": false}));
+    let on_cells = |v: f64, k: f64| near(v / k, (v / k).round());
+    // Invalid sizes are refused and change nothing.
+    for bad in [json!(0), json!(-8), json!(2.5), json!(1001), json!("8"), json!(null), json!(1e300)] {
+        assert!(s.execute("view.pixelGridSize", &json!({"size": bad})).is_err(), "{bad} is refused");
+        assert_eq!(view(&s).pixel_grid_size, 1, "a refused size leaves the grid as it was");
+    }
+    assert!(s.execute("view.pixelGridSize", &json!({})).is_err(), "a size is required");
+    assert_eq!(ex(&mut s, "view.pixelGridSize", json!({"size": 8})), json!({"size": 8}));
+    assert!(s.prefs_unsaved, "the preferences keep the size");
+
+    // A larger cell shows from a lower zoom: its lines are as far apart on screen.
+    let at = |zoom: f64, size: u32| ViewState { zoom, pixel_grid_size: size, ..ViewState::default() }.pixel_grid_shown();
+    assert!(at(0.5, 8) && !at(0.5, 1), "a grid of 8 shows where a one-pixel grid doesn't");
+    assert!(!at(0.25, 8), "a grid of 8 still hides when its cells get small on screen");
+
+    // Moving and drawing land on multiples of the cell.
+    let r = rect(&mut s, 100.0, 100.0, 40.0, 40.0, None);
+    drag(&mut s, (120.0, 120.0), (133.4, 125.3));
+    let o = origin(&s, r);
+    assert!(on_cells(o.0, 8.0) && on_cells(o.1, 8.0), "a moved layer lands on the grid of 8: {o:?}");
+    ex(&mut s, "tool.rectangle", json!({}));
+    drag(&mut s, (300.3, 300.6), (341.7, 333.2));
+    let b = s.doc().unwrap().world_bounds(s.selection()[0]).unwrap();
+    assert!([b.x0, b.y0, b.x1, b.y1].iter().all(|v| on_cells(*v, 8.0)), "a new shape is drawn on the grid of 8: {b:?}");
+    // Off, the grid doesn't pull.
+    ex(&mut s, "view.snapPixel", json!({"on": false}));
+    ex(&mut s, "tool.move", json!({}));
+    drag(&mut s, (120.0, 120.0), (125.4, 120.3));
+    let o2 = origin(&s, r);
+    assert!(!on_cells(o2.0, 1.0), "without Snap to pixel grid the layer moves by fractions: {o2:?}");
+
+    // Files made later start with the kept size; a bad saved size reads as the default.
+    ex(&mut s, "file.new", json!({}));
+    assert_eq!(view(&s).pixel_grid_size, 8, "a new file takes the kept size");
+    let v: ViewState = serde_json::from_value(json!({"pixel_grid_size": 0})).unwrap();
+    assert_eq!(v.pixel_grid_size, 1, "a saved size out of range reads as 1");
+    let p: crate::Prefs = serde_json::from_value(json!({"pixel_grid_size": "big", "nudge_big": 20.0})).unwrap();
+    assert!(p.pixel_grid_size == 1 && p.nudge_big == 20.0, "a bad kept size costs no other preference");
+}
+
+#[test]
 fn rulers() {
     let mut s = Session::new();
     assert!(!view(&s).rulers, "docs silent: the rulers start hidden (pinned)");

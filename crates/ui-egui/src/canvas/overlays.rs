@@ -21,7 +21,7 @@ pub(super) fn overlays(app: &FigApp, painter: &egui::Painter, t: &Tokens) -> Vec
     let view = ds.view.clone();
     // Pixel grid at high zoom.
     if view.pixel_grid_shown() {
-        pixel_grid(app, painter);
+        pixel_grid(app, painter, view.grid_step());
     }
     // Layout grids and frame labels for top-level frames (also those in sections); the focus view
     // labels only its frame.
@@ -179,23 +179,24 @@ pub(super) fn overlays(app: &FigApp, painter: &egui::Painter, t: &Tokens) -> Vec
 /// 242 on white and 78 on a grey of 50, which this grey gives.
 pub(crate) const PIXEL_GRID: Color32 = Color32::from_rgba_unmultiplied_const(190, 190, 190, 51);
 
-/// Pixel grid at high zoom.
-fn pixel_grid(app: &FigApp, painter: &egui::Painter) {
+/// Pixel grid at high zoom: a line every `step` page pixels (the grid's cell).
+fn pixel_grid(app: &FigApp, painter: &egui::Painter, step: f64) {
     let r = app.canvas.rect;
     let p0 = app.to_page(r.min);
     let p1 = app.to_page(r.max);
     let line = stroke(PIXEL_GRID, 1.0 / painter.pixels_per_point());
-    let mut x = p0.x.floor();
+    let step = if step.is_finite() && step >= 1.0 { step } else { 1.0 };
+    let mut x = (p0.x / step).floor() * step;
     while x <= p1.x {
         let s = painter.round_to_pixel_center(app.to_screen(x, 0.0).x);
         painter.line_segment([pos2(s, r.min.y), pos2(s, r.max.y)], line);
-        x += 1.0;
+        x += step;
     }
-    let mut y = p0.y.floor();
+    let mut y = (p0.y / step).floor() * step;
     while y <= p1.y {
         let s = painter.round_to_pixel_center(app.to_screen(0.0, y).y);
         painter.line_segment([pos2(r.min.x, s), pos2(r.max.x, s)], line);
-        y += 1.0;
+        y += step;
     }
 }
 

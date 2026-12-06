@@ -290,10 +290,13 @@ impl Session {
                     let doc = self.doc()?;
                     ids.iter().all(|i| doc.node(*i).is_some_and(crate::snap::always_on_pixels))
                 };
-                if boards || self.ds().map(|ds| ds.view.snap_pixel).unwrap_or(true) {
-                    // Keep the box's origin on whole pixels (a rotated parent frame's, inside one);
+                // The pixel grid's cell with Snap to pixel grid on; frames and the like keep to
+                // whole pixels without it.
+                let grid = self.ds().map(|ds| ds.view.snap_pixel.then(|| ds.view.grid_step())).unwrap_or(Some(1.0));
+                if let Some(step) = grid.or(boards.then_some(1.0)) {
+                    // Keep the box's origin on the grid (a rotated parent frame's, inside one);
                     // snapping to layers comes after, so it wins on the axes it snaps.
-                    d = targets.round_move(d);
+                    d = targets.round_move_to(d, step);
                 }
                 if snap_on {
                     let (c, g2) = targets.snap_move(d, SNAP_PX / ev.zoom.max(1e-6));
@@ -593,7 +596,7 @@ impl Session {
         let mut p = ev.p();
         let mut guides = Vec::new();
         let _ = start;
-        // The pixel grid: an upright box's dragged sides land on whole pixels (the Scale tool
+        // The pixel grid: an upright box's dragged sides land on its multiples (the Scale tool
         // scales by the factor as dragged). Snapping to layers comes after, so it wins on the axes
         // it snaps.
         // Frames, sections and components land on whole pixels whatever the setting, also where a
@@ -602,8 +605,11 @@ impl Session {
             let doc = self.doc()?;
             !scale_tool && crate::guides::axis_aligned(frame) && ids.iter().all(|i| doc.node(*i).is_some_and(crate::snap::always_on_pixels))
         };
-        if boards || !scale_tool && self.ds().map(|d| d.view.snap_pixel).unwrap_or(true) && crate::guides::axis_aligned(frame) {
-            p = Point::new(p.x.round(), p.y.round());
+        let grid = self.ds().map(|d| d.view.snap_pixel.then(|| d.view.grid_step())).unwrap_or(Some(1.0));
+        let step = if !scale_tool && crate::guides::axis_aligned(frame) { grid } else { None };
+        if let Some(step) = step.or(boards.then_some(1.0)) {
+            let r = |v: f64| crate::view_state::round_to(v, step);
+            p = Point::new(r(p.x), r(p.y));
         }
         if let Some(t) = &targets {
             let (dx, dy, g) = t.snap_point(p.x, p.y, SNAP_PX / ev.zoom.max(1e-6));

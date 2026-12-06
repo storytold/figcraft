@@ -63,6 +63,23 @@ pub(crate) fn apply_kept(prefs: &crate::Prefs, v: &mut ViewState) {
             *f(v) = *on;
         }
     }
+    v.pixel_grid_size = prefs.pixel_grid_size.clamp(1, ViewState::MAX_PIXEL_GRID_SIZE);
+}
+
+/// `view.pixelGridSize`: the pixel grid's cell, a whole number of page pixels from 1 to
+/// [`ViewState::MAX_PIXEL_GRID_SIZE`]; the preferences keep it for files opened later. Anything
+/// else is refused and changes nothing.
+fn pixel_grid_size(s: &mut Session, p: &Value) -> Result<Value> {
+    let max = ViewState::MAX_PIXEL_GRID_SIZE;
+    let Some(size) = p.get("size").and_then(crate::view_state::valid_grid_size) else {
+        return Err(bad("view.pixelGridSize", format!("`size` must be a whole number from 1 to {max}")));
+    };
+    view(s)?.pixel_grid_size = size;
+    if s.prefs.pixel_grid_size != size {
+        s.prefs.pixel_grid_size = size;
+        s.prefs_unsaved = true;
+    }
+    Ok(json!({"size": size}))
 }
 
 /// Whether the View menu's toggle `id` is on (the menus show a check mark); `None` for a command
@@ -409,6 +426,13 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("view.prevPage", "Previous page", "{}", false, |s, _| page_step(s, -1)),
         spec!("view.nextPage", "Next page", "{}", false, |s, _| page_step(s, 1)),
         spec!("view.pixelGrid", "Pixel grid", "{on?}", false, |s, p| toggle(s, p, "view.pixelGrid")),
+        spec!(
+            "view.pixelGridSize",
+            "Pixel grid size",
+            "{size (whole page pixels, 1 to 1000)}  the pixel grid draws a line every `size` pixels and Snap to pixel grid lands on its multiples; kept in the preferences → {size}",
+            false,
+            pixel_grid_size
+        ),
         spec!("view.layoutGrids", "Layout grids", "{on?}", false, |s, p| toggle(s, p, "view.layoutGrids")),
         spec!("view.rulers", "Rulers", "{on?}", false, |s, p| toggle(s, p, "view.rulers")),
         spec!("view.slices", "Slices", "{on?}", false, |s, p| toggle(s, p, "view.slices")),
