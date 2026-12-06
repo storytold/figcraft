@@ -150,6 +150,8 @@ struct Has {
     crop: Option<NodeId>,
     /// The sides the first selected mind map node's map grows on: the bar ends in the layout menu.
     mind: Option<MindSides>,
+    /// The first selected strip of tape's pattern, and the selected strips: the pattern menu.
+    tape: Option<(TapePattern, Vec<NodeId>)>,
 }
 
 /// The selected connectors' line as the bar shows it (the first one's), and their ids.
@@ -221,14 +223,25 @@ fn has(app: &FigApp) -> Option<Has> {
                 h.code.get_or_insert(*language);
             }
             Some(BoardItem::Link { .. }) if ds.selection.len() == 1 => h.link = Some(n.id),
-            Some(BoardItem::Tape { .. }) => h.color = true,
+            Some(BoardItem::Tape { pattern, .. }) => {
+                h.color = true;
+                h.tape.get_or_insert_with(|| (*pattern, Vec::new())).1.push(n.id);
+            }
             None if ds.selection.len() == 1 && n.kind.is_shape() && figcraft_engine::cmd::image::top_image_fill(n).is_some() => h.crop = Some(n.id),
             Some(BoardItem::Stamp { .. } | BoardItem::Link { .. }) | None => {}
         }
     }
     h.only_lines = h.connector.is_some() && !others;
-    (h.color || h.text || h.connector.is_some() || h.table || h.code.is_some() || h.link.is_some() || h.crop.is_some() || h.mind.is_some())
-        .then_some(h)
+    (h.color
+        || h.text
+        || h.connector.is_some()
+        || h.table
+        || h.code.is_some()
+        || h.link.is_some()
+        || h.crop.is_some()
+        || h.mind.is_some()
+        || h.tape.is_some())
+    .then_some(h)
 }
 
 const CELL: f32 = 28.0;
@@ -246,6 +259,8 @@ const LANGUAGE_W: f32 = 104.0;
 const OPEN_W: f32 = 88.0;
 /// The mind map layout menu's width: its name ("Both sides") and the chevron.
 const MIND_W: f32 = 92.0;
+/// The tape pattern menu's width: its name ("Striped tape") and the chevron.
+const TAPE_W: f32 = 104.0;
 
 impl Has {
     /// The bar's width for these parts.
@@ -280,6 +295,9 @@ impl Has {
         }
         if self.mind.is_some() {
             w += MIND_W + PART_END;
+        }
+        if self.tape.is_some() {
+            w += TAPE_W + PART_END;
         }
         w
     }
@@ -336,6 +354,9 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         }
         if let Some(sides) = h.mind {
             x = mind_part(app, ui, sides, pos2(x, cy), &t);
+        }
+        if let Some((pattern, ids)) = &h.tape {
+            x = tape_part(app, ui, *pattern, ids, pos2(x, cy), &t);
         }
         if let Some(line) = &h.connector {
             line_part(app, ui, line, pos2(x, cy), &t);
@@ -521,6 +542,37 @@ fn button_part(app: &mut FigApp, ui: &mut Ui, (key, label): (&str, &str), (cmd, 
     if resp.clicked() {
         app.run(cmd, params);
     }
+}
+
+/// The tape pattern menu at `at` (its left edge and middle), showing `pattern`:
+/// `board.setTapePattern` on the selected strips `ids`, a picture from a file too; where the next
+/// part starts.
+fn tape_part(app: &mut FigApp, ui: &mut Ui, pattern: TapePattern, ids: &[NodeId], at: Pos2, t: &Tokens) -> f32 {
+    let (tip, name) = (tr("Pattern"), tr(pattern.label()));
+    let resp = menu_button(ui, (at, TAPE_W), "bb_tape_pattern", (tip, &format!("{tip} {name}")), name, t);
+    crate::right::menu_popup(&resp).show(|ui| {
+        for p in TapePattern::ALL {
+            if crate::right::menu_check(ui, p == pattern, tr(p.label()), "") {
+                app.run("board.setTapePattern", json!({"ids": ids, "pattern": p.id()}));
+                ui.close();
+            }
+        }
+        ui.separator();
+        if crate::right::menu_check(ui, pattern == TapePattern::Image, tr("Image…"), "") {
+            let ids = ids.to_vec();
+            app.pick_file(tr("Choose image"), &crate::colorpicker::IMAGE_FILES, true, move |app, file| {
+                let mut params = json!({"ids": ids, "pattern": TapePattern::Image.id()});
+                for key in ["path", "data"] {
+                    if let Some(v) = file.get(key) {
+                        params[key] = v.clone();
+                    }
+                }
+                app.run("board.setTapePattern", params);
+            });
+            ui.close();
+        }
+    });
+    divider(ui, t, at.x + TAPE_W, at.y)
 }
 
 /// The mind map layout menu at `at` (its left edge and middle), showing the sides `sides` the map
