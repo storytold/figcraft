@@ -21,14 +21,25 @@ fn type_settings_opens_against_the_design_panels_left_edge() {
         let raw =
             RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))), time: Some(i as f64 / 60.0), ..Default::default() };
         app.before_input(&ctx);
-        ctx.run_ui(raw, |ui| app.ui(ui)).textures_delta.clear();
-        // From the frame after its tabs were measured (opening, then one frame for each).
-        if i > 5 {
+        let mut out = ctx.run_ui(raw, |ui| app.ui(ui));
+        out.textures_delta.clear();
+        // From its first visible frame (its tabs are measured on invisible ones before).
+        if out.shapes.iter().any(|c| titled(&c.shape)) {
             placed.extend(app.ui.type_settings.as_ref().map(|s| s.pop.rect));
         }
     }
     let panel = app.ui.right_panel_rect.expect("the Design panel is drawn");
-    let first = placed.first().copied().expect("the popover is open");
+    let first = placed.first().copied().expect("the popover shows");
+    assert!(placed.len() > 3, "it shows on the frames after it measured itself: {placed:?}");
     assert!((first.max.x - panel.min.x).abs() < 0.5, "its right edge {} on the panel's left edge {}", first.max.x, panel.min.x);
     assert!(placed.iter().all(|r| *r == first), "it stays put: {placed:?}");
+}
+
+/// Whether `shape` paints the popover's title.
+fn titled(shape: &egui::Shape) -> bool {
+    match shape {
+        egui::Shape::Text(t) => t.galley.text() == "Type settings",
+        egui::Shape::Vec(v) => v.iter().any(titled),
+        _ => false,
+    }
 }

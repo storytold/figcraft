@@ -246,8 +246,9 @@ fn type_settings_popover(
     } else {
         crate::popover::Open::Anchor(egui::pos2(panel.min, more.rect.top()))
     };
-    // A new card lays out invisibly on its first frame; the last tab measured leaves it the
-    // tallest height to be placed by. The first tab goes twice: egui sizes a new area's first frame
+    // A new card lays out invisibly on its first frame. Each tab measured is held to the tallest
+    // before it (`set_min_height`), so the last leaves the card at the tallest tab's size, which
+    // places its first visible frame. The first tab goes twice: egui sizes a new area's first frame
     // a little short. A Variable tab that appears later is measured the same way.
     let vf = variable_face(styles);
     let measuring = (s.measured <= if vf.is_some() { 3 } else { 2 }).then(|| {
