@@ -300,3 +300,30 @@ fn alt_shift_cmd_c_copies_svg_once() {
         }
     }
 }
+
+/// Two copy chords in one frame, Copy as SVG by its key press and Copy as PNG by its copy event
+/// alone, in either order: each copy event runs its own chord, and the SVG press's event doesn't
+/// run it a second time.
+#[test]
+fn two_copy_chords_in_one_frame_each_run_once() {
+    let cmd = Modifiers::MAC_CMD | Modifiers::COMMAND;
+    let svg = Modifiers::ALT | Modifiers::SHIFT | cmd;
+    let png = Modifiers::SHIFT | cmd;
+    let svg_press = || {
+        [
+            Event::ModifiersChanged(svg),
+            Event::Key { key: Key::C, physical_key: Some(Key::C), pressed: true, repeat: false, modifiers: svg },
+            Event::Copy,
+        ]
+    };
+    let png_event = || [Event::ModifiersChanged(png), Event::Copy];
+    for svg_first in [true, false] {
+        let mut p = Page::new();
+        let events = if svg_first { [&svg_press()[..], &png_event()[..]].concat() } else { [&png_event()[..], &svg_press()[..]].concat() };
+        let out = p.frame(events);
+        let texts = out.iter().filter(|c| matches!(c, OutputCommand::CopyText(_))).count();
+        let images = out.iter().filter(|c| matches!(c, OutputCommand::CopyImage(_))).count();
+        assert_eq!((texts, images), (1, 1), "one SVG and one PNG write (SVG first: {svg_first})");
+        assert!(p.clipboard.contains("<svg"), "the text written is the SVG (SVG first: {svg_first}): {}", p.clipboard);
+    }
+}
