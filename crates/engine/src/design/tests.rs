@@ -1411,31 +1411,45 @@ fn fourth_review_blended_frame_overflow_uses_painted_bounds_and_clips() {
 #[test]
 fn review_blended_text_is_unchecked_in_default_and_requested_modes() {
     use figcraft_color::BlendMode;
-    for blend in [BlendMode::Normal, BlendMode::PassThrough, BlendMode::Screen, BlendMode::Multiply, BlendMode::Difference] {
-        for requested_mode in [false, true] {
-            let mut s = Session::new();
-            let frame = id(&ex(&mut s, "node.create", json!({"type":"frame","width":200,"height":100,"props":{"fill":"#FFFFFF"}})));
-            let text = id(&ex(&mut s, "text.create", json!({"parent":frame,"text":"Blended text","x":10,"y":10,"props":{"fill":"#000000"}})));
-            s.doc_mut().unwrap().get_mut(text).unwrap().blend = blend;
-            let mut args = json!({"ids":[text],"rules":["color.contrast"]});
-            if requested_mode {
-                ex(&mut s, "variable.createCollection", json!({"name":"Theme"}));
-                ex(&mut s, "variable.addMode", json!({"collection":"Theme","name":"Dark"}));
-                ex(&mut s, "variable.create", json!({"collection":"Theme","name":"ink","type":"color","value":"#000000"}));
-                ex(&mut s, "variable.bind", json!({"ids":[text],"field":"fill","variable":"ink"}));
-                args["modes"] = json!({"Theme":"Dark"});
+    for per_range_fill in [false, true] {
+        for blend in [BlendMode::Normal, BlendMode::PassThrough, BlendMode::Screen, BlendMode::Multiply, BlendMode::Difference] {
+            for requested_mode in [false, true] {
+                let mut s = Session::new();
+                let frame = id(&ex(&mut s, "node.create", json!({"type":"frame","width":200,"height":100,"props":{"fill":"#FFFFFF"}})));
+                let text = id(&ex(&mut s, "text.create", json!({"parent":frame,"text":"Blended text","x":10,"y":10,"props":{"fill":"#000000"}})));
+                let node = s.doc_mut().unwrap().get_mut(text).unwrap();
+                node.blend = blend;
+                if per_range_fill {
+                    let fills = node.fills.clone();
+                    let NodeKind::Text(t) = &mut node.kind else { panic!("text fixture must be text") };
+                    t.restyle(0, 3, |style| style.fills = Some(fills.clone()));
+                    assert!(t.runs.iter().any(|run| run.style.fills.is_some()), "the fixture must retain an explicit range fill");
+                }
+                let mut args = json!({"ids":[text],"rules":["color.contrast"]});
+                if requested_mode {
+                    ex(&mut s, "variable.createCollection", json!({"name":"Theme"}));
+                    ex(&mut s, "variable.addMode", json!({"collection":"Theme","name":"Dark"}));
+                    ex(&mut s, "variable.create", json!({"collection":"Theme","name":"ink","type":"color","value":"#000000"}));
+                    ex(&mut s, "variable.bind", json!({"ids":[text],"field":"fill","variable":"ink"}));
+                    args["modes"] = json!({"Theme":"Dark"});
+                }
+                let report = ex(&mut s, "design.audit", args.clone());
+                assert!(
+                    !per_range_fill
+                        || matches!(&s.doc().unwrap().node(text).unwrap().kind, NodeKind::Text(t) if t.runs.iter().any(|run| run.style.fills.is_some())),
+                    "the audited text must still contain the explicit range fill"
+                );
+                let unsupported = !matches!(blend, BlendMode::Normal | BlendMode::PassThrough);
+                assert_eq!(
+                    report["unchecked"].as_array().unwrap().iter().any(|v| v["rule"] == "color.contrast" && v["reason"] == "text-blend"),
+                    unsupported,
+                    "{blend:?}, per-range fills {per_range_fill}, requested modes {requested_mode}: {report}"
+                );
+                assert!(!has(&report, "color.contrast"), "unsupported compositing must not invent a ratio: {report}");
+                assert_eq!(s.execute("design.assert", &args).is_err(), unsupported, "the gate must not certify unmeasured blended text");
+                args["allowSkipped"] = json!(true);
+                assert_eq!(s.execute("design.assert", &args).is_err(), unsupported, "allowSkipped must not waive incomplete measurement");
             }
-            let report = ex(&mut s, "design.audit", args.clone());
-            let unsupported = !matches!(blend, BlendMode::Normal | BlendMode::PassThrough);
-            assert_eq!(
-                report["unchecked"].as_array().unwrap().iter().any(|v| v["rule"] == "color.contrast" && v["reason"] == "text-blend"),
-                unsupported,
-                "{blend:?}, requested modes {requested_mode}: {report}"
-            );
-            assert!(!has(&report, "color.contrast"), "unsupported compositing must not invent a ratio: {report}");
-            assert_eq!(s.execute("design.assert", &args).is_err(), unsupported, "the gate must not certify unmeasured blended text");
-            args["allowSkipped"] = json!(true);
-            assert_eq!(s.execute("design.assert", &args).is_err(), unsupported, "allowSkipped must not waive incomplete measurement");
         }
     }
 }
@@ -1443,24 +1457,33 @@ fn review_blended_text_is_unchecked_in_default_and_requested_modes() {
 #[test]
 fn review_blended_text_repairs_preserve_the_original_paint() {
     use figcraft_color::BlendMode;
-    for blend in [BlendMode::Screen, BlendMode::Multiply, BlendMode::Difference] {
-        for ink in ["#FFFFFF", "#777777"] {
-            let mut s = Session::new();
-            let frame = id(&ex(&mut s, "node.create", json!({"type":"frame","width":200,"height":100,"props":{"fill":"#FFFFFF"}})));
-            let text = id(&ex(&mut s, "text.create", json!({"parent":frame,"text":"Keep the paint","x":10,"y":10,"props":{"fill":ink}})));
-            s.doc_mut().unwrap().get_mut(text).unwrap().blend = blend;
-            let before = s.doc().unwrap().clone();
-            for dry_run in [true, false] {
-                let result = ex(&mut s, "design.fix", json!({"ids":[text],"rules":["color.contrast"],"dryRun":dry_run}));
-                for stage in ["before", "after"] {
-                    assert!(
-                        result[stage]["unchecked"]
-                            .as_array()
-                            .is_some_and(|items| items.iter().any(|v| v["rule"] == "color.contrast" && v["reason"] == "text-blend")),
-                        "a repair summary must disclose unmeasured compositing: {result}"
-                    );
+    for per_range_fill in [false, true] {
+        for blend in [BlendMode::Screen, BlendMode::Multiply, BlendMode::Difference] {
+            for ink in ["#FFFFFF", "#777777"] {
+                let mut s = Session::new();
+                let frame = id(&ex(&mut s, "node.create", json!({"type":"frame","width":200,"height":100,"props":{"fill":"#FFFFFF"}})));
+                let text = id(&ex(&mut s, "text.create", json!({"parent":frame,"text":"Keep the paint","x":10,"y":10,"props":{"fill":ink}})));
+                let node = s.doc_mut().unwrap().get_mut(text).unwrap();
+                node.blend = blend;
+                if per_range_fill {
+                    let fills = node.fills.clone();
+                    let NodeKind::Text(t) = &mut node.kind else { panic!("text fixture must be text") };
+                    t.restyle(0, 3, |style| style.fills = Some(fills.clone()));
+                    assert!(t.runs.iter().any(|run| run.style.fills.is_some()), "the fixture must retain an explicit range fill");
                 }
-                assert_eq!(s.doc().unwrap(), &before, "unknown blend compositing must not cause a guessed repair: {blend:?}, {ink}, {result}");
+                let before = s.doc().unwrap().clone();
+                for dry_run in [true, false] {
+                    let result = ex(&mut s, "design.fix", json!({"ids":[text],"rules":["color.contrast"],"dryRun":dry_run}));
+                    for stage in ["before", "after"] {
+                        assert!(
+                            result[stage]["unchecked"]
+                                .as_array()
+                                .is_some_and(|items| items.iter().any(|v| v["rule"] == "color.contrast" && v["reason"] == "text-blend")),
+                            "a repair summary must disclose unmeasured compositing: {result}"
+                        );
+                    }
+                    assert_eq!(s.doc().unwrap(), &before, "unknown blend compositing must not cause a guessed repair: {blend:?}, {ink}, {result}");
+                }
             }
         }
     }

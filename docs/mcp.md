@@ -2540,8 +2540,9 @@ characters still inherit. Each mutating command is one undo step (an interaction
 ### Colour contrast
 
 `design.audit` reports text layers with a blend mode other than Normal or PassThrough as
-`unchecked` for `color.contrast`, with reason `text-blend`. As with the contrast inspector,
-the simple solid-colour measurement cannot certify their composited appearance.
+`unchecked` for `color.contrast`, with reason `text-blend`, including layers with per-range
+fill overrides. As with the contrast inspector, the simple solid-colour measurement cannot
+certify their composited appearance.
 `design.assert` rejects that incomplete evidence even with `allowSkipped: true`;
 `design.fix` leaves those paints unchanged and reports the incomplete measurement in its
 before/after summaries. Normal and PassThrough text retain their

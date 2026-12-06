@@ -875,13 +875,13 @@ impl Ctx<'_> {
 
     /// WCAG contrast for single-colour text, in the run's variable modes when any were given.
     fn check_contrast(&mut self, n: &Node, t: &TextData, path: &str, size: f64, weight: u16, mixed_fills: bool) {
-        if mixed_fills {
-            return;
-        }
         // Match inspect.contrast: layer blending is outside the solid-colour model. Report
         // incomplete evidence so an assertion cannot certify it or a fix recolour it by guess.
         if !matches!(n.blend, BlendMode::Normal | BlendMode::PassThrough) {
             self.contrast_blended += 1;
+            return;
+        }
+        if mixed_fills {
             return;
         }
         let modes = (!self.settings.modes.is_empty()).then_some(&self.settings.modes);
