@@ -1592,6 +1592,25 @@ click or drag across regions with `pointer` to merge, add `alt` to remove; `shap
   SVG `<pattern>` and PDF tiling patterns of the source's vectors (a source with effects as an image
   of the tile); the canvas draws one tile at the zoom it shows (at most 2048 px a side) and repeats it.
 
+### Spell check
+
+- `text.spellcheck {id?, index?}` → `{id, language, words: [{word, start, end, suggestions}],
+  truncated}`: the misspelled words of a text layer (`id`, default the one being edited, else the
+  one selected text layer), as char ranges with up to five suggestions each, best first. `index`
+  (a char) keeps only the word there (just after its last char counts). At most 200 words are
+  reported (`truncated`). Words in other scripts than the language's (English: Latin) and in web or
+  e-mail addresses aren't checked; nor are words with digits or in capitals.
+- `text.addWord {word}` never flags the word again (any case), kept in preferences;
+  `text.ignoreWord {word}` until the app quits. A word is one word of at most 64 characters.
+- `text.replaceWord {index, with}` replaces the word at `index` of the text being edited, as part
+  of the edit (a suggestion picked from the context menu).
+- `text.checkSpelling {on?}` → `{on}` turns the underlines in the app on or off (Text ▸ Spelling ▸
+  Check spelling, saved in preferences); `text.spellcheck` answers either way.
+- The words are checked by craft-libs' `craft-proof`, in English. Its word list is the craft-i18n
+  Language data when a build embeds it (`CRAFT_I18N_DIR`), else an installed Hunspell English, else
+  craft-proof's own public-domain Moby list (the browser uses that one), so a rare word may be
+  flagged in one build and not another.
+
 ### Importing SVG
 
 `open_file {path}` opens an SVG as a new document; `run_command {command: "file.import", params:

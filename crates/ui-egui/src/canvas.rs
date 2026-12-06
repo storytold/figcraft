@@ -512,6 +512,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     crate::guides::end_released(app, &ctx);
     crate::live::track_pointer(app, &ctx);
     app.sync_preedit();
+    app.session.sync_spelling();
     // Retained rendering snaps the view outward and adds one pixel on each axis.
     let max_texture_side = (ctx.input(|i| i.max_texture_side).min(16_384) as u32).saturating_sub(1).max(1);
     let t = Tokens::get(&ctx);

@@ -37,6 +37,7 @@ impl Session {
             save_gates: Vec::new(),
             agent: None,
             agent_presence: None,
+            spelling: Default::default(),
         }
     }
 

@@ -476,6 +476,7 @@ fn send(app: &mut FigApp, kind: PointerKind, pos: Pos2, m: &egui::Modifiers) {
 /// already selected keeps the whole selection.
 pub fn open_context_menu(app: &mut FigApp, pos: Pos2, deep: bool) {
     let p = app.to_page(pos);
+    app.ui.context_spelling = misspelled_at(app, p).map(|(i, w, sugg)| (pos, i, w, sugg));
     if let Ok(ds) = app.session.ds() {
         let (doc, page, sel, zoom) = (ds.doc.clone(), ds.page, ds.selection.clone(), ds.view.zoom.max(1e-6));
         // A frame's name label is the frame, as on a press, even where it sits over a section.
@@ -492,4 +493,19 @@ pub fn open_context_menu(app: &mut FigApp, pos: Pos2, deep: bool) {
     }
     app.ui.context_menu = Some((pos, app.session.selection()));
     app.ui.context_menu_shown = false;
+}
+
+/// The misspelled word at page point `p` of the text being edited (while Check spelling is on):
+/// its char index, the word and its suggestions.
+fn misspelled_at(app: &mut FigApp, p: Point) -> Option<(usize, String, Vec<String>)> {
+    let ds = app.session.ds().ok()?;
+    let id = ds.text_edit.as_ref()?.id;
+    if !app.session.prefs.spell_check || !ds.doc.world_bounds(id).is_some_and(|b| b.contains(p)) {
+        return None;
+    }
+    let index = app.session.text_index_at(id, p).ok()?;
+    let r = app.session.execute("text.spellcheck", &json!({"id": id, "index": index})).ok()?;
+    let w = r["words"].get(0)?;
+    let suggestions = w["suggestions"].as_array()?.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+    Some((index, w["word"].as_str()?.to_string(), suggestions))
 }

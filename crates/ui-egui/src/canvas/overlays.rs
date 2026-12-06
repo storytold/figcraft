@@ -280,7 +280,6 @@ fn text_edit_overlay(app: &FigApp, painter: &egui::Painter, t: &Tokens, doc: &Do
     // selection hide too: the selection colour tinted the very characters being changed. The caret
     // stays.
     let picking = app.hides_selection(painter.ctx());
-    let layout = &text.layout;
     if !picking && let Some(q) = node_quad(app, edoc, te.id) {
         quad(painter, q, stroke(accent(painter), 1.0));
     }
@@ -291,19 +290,15 @@ fn text_edit_overlay(app: &FigApp, painter: &egui::Painter, t: &Tokens, doc: &Do
         }
     }
     if let Some(p) = preedit {
-        for r in layout.selection_rects(p.range.0, p.range.1) {
-            // Underline just below the baseline, across the composed chars only.
-            let Some(line) = layout.lines.iter().find(|l| (l.top - r.y0).abs() < 1e-6) else { continue };
-            let x1 = layout
-                .glyphs
-                .get(line.glyph_start..line.glyph_end)
-                .unwrap_or(&[])
-                .iter()
-                .filter(|g| g.char_end > g.char_start && g.char_start >= p.range.0 && g.char_end <= p.range.1)
-                .map(|g| g.x + g.advance)
-                .fold(r.x0, f64::max);
-            let y = line.baseline + (line.top + line.height - line.baseline) * 0.35;
-            painter.line_segment([text.at(app, r.x0, y), text.at(app, x1, y)], stroke(t.text, 1.0));
+        for seg in text.underline(app, p.range.0, p.range.1) {
+            painter.line_segment(seg, stroke(t.text, 1.0));
+        }
+    } else {
+        // Misspelled words, except the one the caret is in (no flicker while it is typed).
+        for &(a, b) in app.session.misspelled().iter().filter(|(a, b)| !(*a..=*b).contains(&te.caret)) {
+            for seg in text.underline(app, a, b) {
+                squiggle(painter, seg, t.danger);
+            }
         }
     }
     let caret = preedit.map(|p| p.cursor).unwrap_or(te.caret);
@@ -313,6 +308,20 @@ fn text_edit_overlay(app: &FigApp, painter: &egui::Painter, t: &Tokens, doc: &Do
         painter.line_segment(text.caret(app, caret, zoom), stroke(col, 1.0));
     }
     painter.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+}
+
+/// A wavy line along screen segment `[p0, p1]` (a misspelled word).
+fn squiggle(painter: &egui::Painter, [p0, p1]: [Pos2; 2], col: Color32) {
+    let d = p1 - p0;
+    let len = d.length();
+    if !len.is_finite() || len < 2.0 {
+        return;
+    }
+    let (along, across) = (d / len, vec2(-d.y, d.x) / len);
+    let steps = ((len / 3.0) as usize).clamp(1, 4000);
+    let step = len / steps as f32;
+    let pts = (0..=steps).map(|i| p0 + along * (i as f32 * step) + across * if i % 2 == 0 { -1.5 } else { 1.5 }).collect();
+    painter.add(Shape::line(pts, stroke(col, 1.0)));
 }
 
 /// What the selection's overlay draws that only the document, the selection, the view and the

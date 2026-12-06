@@ -39,6 +39,29 @@ impl TextOnScreen {
         rects.iter().map(|r| [self.at(app, r.x0, r.y0), self.at(app, r.x1, r.y0), self.at(app, r.x1, r.y1), self.at(app, r.x0, r.y1)]).collect()
     }
 
+    /// A line just below the baseline under characters `a..b` (their glyphs only), one screen
+    /// segment per line: an IME composition's underline and a misspelled word's.
+    pub(crate) fn underline(&self, app: &FigApp, a: usize, b: usize) -> Vec<[Pos2; 2]> {
+        let layout = &self.layout;
+        layout
+            .selection_rects(a, b)
+            .iter()
+            .filter_map(|r| {
+                let line = layout.lines.iter().find(|l| (l.top - r.y0).abs() < 1e-6)?;
+                let x1 = layout
+                    .glyphs
+                    .get(line.glyph_start..line.glyph_end)
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|g| g.char_end > g.char_start && g.char_start >= a && g.char_end <= b)
+                    .map(|g| g.x + g.advance)
+                    .fold(r.x0, f64::max);
+                let y = line.baseline + (line.top + line.height - line.baseline) * 0.35;
+                Some([self.at(app, r.x0, y), self.at(app, x1, y)])
+            })
+            .collect()
+    }
+
     /// The caret before character `index`: its top and bottom on screen (an empty layer: a line
     /// of default height at its origin).
     pub(crate) fn caret(&self, app: &FigApp, index: usize, zoom: f64) -> [Pos2; 2] {

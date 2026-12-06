@@ -35,6 +35,18 @@ FigCraft filters both families from every build in accordance with its asset pol
 
 egui's default fonts (compiled into the `egui`/`epaint` crates) keep their own licences (OFL / Apache-2.0 / Ubuntu Font Licence); see those crates.
 
+## Spelling word list (dependency data, not in this repository)
+
+Spell check reads its words through craft-libs' `craft-proof`; FigCraft adds no dictionary or word
+list. Without the craft-i18n Language data (`CRAFT_I18N_DIR`, which this repository doesn't set),
+`craft-proof` uses its own copy of the Moby word list, which builds embed. craft-libs'
+`ATTRIBUTION.md` and `NOTICE` are authoritative.
+
+| Asset | Author | Source | Licence | Use |
+|---|---|---|---|---|
+| `craft-proof` `crates/proof/data/en-words.dic` (dependency data) | Grady Ward (Moby Hyphenator II word list), break points dropped by craft-proof contributors | [Project Gutenberg eBook #3204](https://www.gutenberg.org/ebooks/3204), via [craft-libs d45308b7](https://github.com/storytold/craft-libs/tree/d45308b704a4c60e3538c38294b911ba6fa514f0/crates/proof/data) | Public domain (`LicenseRef-Public-Domain`) | English spelling and suggestions |
+| `craft-proof` `crates/proof/data/en-extra.txt` (dependency data) | WordCraft contributors | craft-i18n `language-data/en-us/en-extra.txt`, via craft-libs | MIT OR Apache-2.0 | Modern English words the Moby list lacks |
+
 ## egui dependency font icons
 
 | Asset | Author | Source | Licence | Use |
