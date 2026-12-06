@@ -540,14 +540,13 @@ pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::re
 /// another app window's older copy never brings back consent the person took back, however often
 /// that window saves. Reading, merging and writing hold a lock on `state.json.lock`, so saves from
 /// several app processes at once take turns and none writes over a change it didn't read. A save
-/// that can't take the lock still keeps the other preferences, but of the consent it writes only a
-/// refusal: a grant it can't make safely stays off, and a refusal saved elsewhere is never undone.
+/// that can't take the lock writes nothing, and says so in the log.
 pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) {
     let lock = match lock_state(dir) {
-        Ok(lock) => Some(lock),
+        Ok(lock) => lock,
         Err(e) => {
-            log::warn!("preferences: couldn't lock them in {} for saving; saving them without a new agent consent: {e}", dir.display());
-            None
+            log::warn!("preferences: couldn't lock them in {} for saving, so they weren't saved: {e}", dir.display());
+            return;
         }
     };
     let tmp = dir.join("state.json.tmp");
@@ -555,8 +554,7 @@ pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) {
     let mut kept = json!(prefs);
     kept["recent_files"] = json!(merged_recents(prefs, &on_disk));
     let saved_at = on_disk.pointer("/prefs/connectAgentsAt").and_then(Value::as_u64);
-    let unsafe_grant = lock.is_none() && prefs.connect_agents != Some(false);
-    if (prefs.connect_agents_at <= saved_at || unsafe_grant)
+    if prefs.connect_agents_at <= saved_at
         && let Some(kept) = kept.as_object_mut()
     {
         for key in ["connectAgents", "connectAgentsAt"] {

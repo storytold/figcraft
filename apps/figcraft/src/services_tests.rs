@@ -217,9 +217,9 @@ fn saves_at_the_same_time_keep_the_latest_consent() {
 }
 
 /// A save that can't take the lock (here a folder stands where the lock file goes) can't know it
-/// read the latest consent: it keeps the other preferences and writes a refusal, never a grant.
+/// read the latest consent, nor that nobody writes while it does: it writes nothing.
 #[test]
-fn a_save_without_the_lock_writes_no_new_consent() {
+fn a_save_without_the_lock_writes_nothing() {
     use crate::services::write_prefs;
     let dir = root("consent-unlocked");
     let window = || {
@@ -233,7 +233,7 @@ fn a_save_without_the_lock_writes_no_new_consent() {
     granting.prefs.recent_files = vec!["C:/designs/Poster.figcraft".into()];
     write_prefs(&dir, &granting.prefs);
     assert_ne!(window().prefs.connect_agents, Some(true), "no grant without the lock");
-    assert_eq!(window().prefs.recent_files, granting.prefs.recent_files, "the other preferences are saved");
+    assert!(window().prefs.recent_files.is_empty(), "nor anything else");
 
     std::fs::remove_dir(dir.join("state.json.lock")).unwrap();
     write_prefs(&dir, &granting.prefs);
@@ -244,7 +244,10 @@ fn a_save_without_the_lock_writes_no_new_consent() {
     std::fs::remove_file(dir.join("state.json.lock")).unwrap();
     std::fs::create_dir_all(dir.join("state.json.lock")).unwrap();
     write_prefs(&dir, &refusing.prefs);
-    assert_eq!(window().prefs.connect_agents, Some(false), "a refusal is saved without the lock too");
+    assert_eq!(window().prefs.connect_agents, Some(true), "a refusal isn't written without the lock either");
+    std::fs::remove_dir(dir.join("state.json.lock")).unwrap();
+    write_prefs(&dir, &refusing.prefs);
+    assert_eq!(window().prefs.connect_agents, Some(false), "with the lock it is");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
