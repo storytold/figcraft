@@ -136,6 +136,46 @@ fn edited_template_saved_as_fig_opens_with_the_edits() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// #2045: only a `.fig` file marks an instance layer without its main's binding as edited. A REST
+/// API file that doesn't list an instance layer's bindings opens with the layer still following
+/// the instance's property.
+#[test]
+fn a_rest_file_without_instance_layer_bindings_keeps_them_following_properties() {
+    let at = |x: f64, y: f64| json!([[1, 0, x], [0, 1, y]]);
+    let label = |id: &str, s: &str| {
+        json!({"id": id, "name": "Label", "type": "TEXT", "characters": s, "style": {"fontSize": 14},
+               "relativeTransform": at(10.0, 10.0), "size": {"x": 60, "y": 20}})
+    };
+    let mut main_label = label("1:2", "Button");
+    main_label["componentPropertyReferences"] = json!({"characters": "Label#1:3"});
+    let file = json!({"name": "Rest", "document": {"id": "0:0", "type": "DOCUMENT", "children": [{"id": "0:1", "name": "Page", "type": "CANVAS", "children": [
+        {"id": "1:1", "name": "Button", "type": "COMPONENT", "relativeTransform": at(0.0, 0.0), "size": {"x": 80, "y": 40},
+         "componentPropertyDefinitions": {"Label#1:3": {"type": "TEXT", "defaultValue": "Button"}}, "children": [main_label]},
+        {"id": "2:1", "name": "Go", "type": "INSTANCE", "componentId": "1:1", "relativeTransform": at(0.0, 100.0), "size": {"x": 80, "y": 40},
+         "componentProperties": {"Label#1:3": {"type": "TEXT", "value": "Go"}}, "children": [label("I2:1;1:2", "Go")]}
+    ]}]}, "components": {"1:1": {"key": "key-button", "name": "Button"}}});
+    let mut s = Session::empty();
+    let data = base64::engine::general_purpose::STANDARD.encode(file.to_string());
+    s.execute("file.open", &json!({"data": data, "name": "rest.json"})).unwrap();
+    let (inst, prop) = {
+        let doc = s.doc().unwrap();
+        let i = doc.nodes().find(|n| n.name == "Go").unwrap();
+        let NodeKind::Instance { props, .. } = &i.kind else { panic!("Go is not an instance") };
+        (i.id, props.keys().next().unwrap().clone())
+    };
+    let shown = |s: &Session| {
+        let doc = s.doc().unwrap();
+        doc.subtree(inst)
+            .into_iter()
+            .filter_map(|i| doc.node(i))
+            .find(|n| n.name == "Label")
+            .map(|n| (n.kind.text().unwrap().characters.clone(), n.overrides.contains("characters")))
+    };
+    assert_eq!(shown(&s), Some(("Go".into(), false)));
+    s.execute("instance.setProperties", &json!({"ids": [inst.0], "properties": {prop: "Stop"}})).unwrap();
+    assert_eq!(shown(&s), Some(("Stop".into(), false)));
+}
+
 #[test]
 fn fig_export_without_a_path_returns_the_file() {
     let mut s = Session::new();
