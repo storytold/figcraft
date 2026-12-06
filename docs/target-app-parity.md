@@ -248,7 +248,7 @@ Hours in this narrative are the builders' estimates; the tables above supersede 
    closed area (faces with holes), point/segment selection, handle mirroring (none/angle/angle and
    length) with a Point panel (position, corner radius, mirroring), smooth/sharp points, join and
    merge (joining the two ends of a path broken open by a deleted point closes it again, so its
-   fill follows the new segment, and a rounded loop left open where a segment joins its ends is cut by arcs at them too, and Delete closes such a loop through that segment, #1951), delete vs delete-and-heal, nudging, one undo step per gesture, eraser (⇧E), shape builder
+   fill follows the new segment, and a rounded loop left open where a segment joins its ends is cut by arcs at them too, and Delete closes such a loop through that segment, #1951), delete vs delete-and-heal, a cut piece's fill closed across the cut (edit mode draws that edge faintly, so the piece's outline is closed, #3104), nudging, one undo step per gesture, eraser (⇧E), shape builder
    (⇧M: the regions of overlapping shapes, click or drag to merge, Alt to remove, curves kept),
    variable width strokes (width profile presets with previews in the stroke settings, the Variable
    width tool ⇧W: drag the path to add a width point, slide points, drag their handles, Delete;
@@ -667,6 +667,7 @@ Carried over from the ROADMAP's "Shipped so far" (2026-10-10). The test count th
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-06 | patch | M4, #3086: flattening a rectangle or frame with per-side stroke weights kept the weights on the vector, so the Stroke panel showed T/R/B/L fields the canvas ignores (a vector draws one weight all round); flattening and editing the shape's path now drop them, and the panel shows the per-side fields only on rectangles, frames and the other layers that draw them. Numbers unchanged. Tests: `flatten_stroke_tests`. |
 | 2026-12-06 | patch | M4, #3062: a copy event that comes with Alt and Shift held (the browser, or a desktop shell that sends one) ran Copy properties, so Alt+Shift+Cmd/Ctrl+C never copied SVG there; the keymap now picks the copy event's command from the keys held (Copy properties, Copy as PNG or SVG), and a key press in the same frame runs it only once. Numbers unchanged. Tests: `web_clipboard_tests`. |
 | 2026-12-05 | patch | M4, #3062: Copy as SVG has a shortcut, Alt+Shift+Cmd+C (Ctrl+Alt+Shift+C on Windows and Linux), next to Copy as PNG's Shift+Cmd/Ctrl+C; it shows in the Copy as menus and the Keyboard shortcuts panel and can be changed there. Numbers unchanged. Tests: `shortcut_parity_tests`. |
 | 2026-12-05 | patch | M3, #3027: every variable edit resolved every bound layer of the file again, so dragging in a variable's colour picker, which edits it each frame, froze a large file for seconds; an edit now resolves only the layers bound to the variables that can read differently (the edited ones and those aliasing, calculating from or extending them, directly or through a style), and still every bound layer when a collection's modes change. Numbers unchanged. Tests: `variable_edit_scope_tests`. |
