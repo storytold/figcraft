@@ -31,6 +31,9 @@ pub const VIEW_ONLY: &str = "you can only view this file (your link is view-only
 /// Why a commenter's batch that changes more than comment threads is refused.
 pub const COMMENT_ONLY: &str = "you can only view and comment on this file (your link is a comment link)";
 
+/// Why a batch with review settings is refused from a client that doesn't announce them.
+pub const NO_DESIGN_REVIEW: &str = "this app version can't edit the design review settings";
+
 /// A new style, variable, collection or comment may not take an id in a space at or above this
 /// that isn't its creator's. Client ids start above every space in the document after a restart,
 /// so no member can use them up: at least this many always remain. Lower spaces stay open, for
@@ -476,6 +479,10 @@ impl Server {
                 let result = match self.limited.get(&from) {
                     Some(Access::View) => Err(Error::Invalid(VIEW_ONLY.into())),
                     Some(Access::Comment) if !changes.iter().all(Change::is_comment) => Err(Error::Invalid(COMMENT_ONLY.into())),
+                    // Its reply (and any repair) would carry a variant it can't decode.
+                    _ if !self.design_review.contains(&from) && changes.iter().any(Change::is_design_review) => {
+                        Err(Error::Invalid(NO_DESIGN_REVIEW.into()))
+                    }
                     _ => {
                         denied = false;
                         self.accept(from, base_seq, &changes)
@@ -555,7 +562,7 @@ impl Server {
             .keys()
             .copied()
             .map(|id| {
-                if self.design_review.contains(&id) || id == acc.author {
+                if self.design_review.contains(&id) {
                     Outgoing::To(id, ServerMsg::Changes(acc.clone()))
                 } else {
                     let mut filtered = acc.clone();
