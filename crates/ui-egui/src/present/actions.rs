@@ -352,7 +352,7 @@ impl Presenter {
         }
         self.detail = answer.image.map(|img| {
             let tex = ctx.load_texture(format!("present-detail-{}", id.0), img, egui::TextureOptions::LINEAR);
-            (id, FrameTex { key, tex, bounds, doc: None, fonts })
+            (id, FrameTex { key, tex, bounds, doc: None, fonts, used: 0 })
         });
     }
 
@@ -365,6 +365,8 @@ impl Presenter {
     }
 
     pub(super) fn texture(&mut self, ctx: &egui::Context, doc: &Document, id: NodeId, px_scale: f64, now: f64) -> Option<FrameTex> {
+        self.texture_tick += 1;
+        let tick = self.texture_tick;
         let (t, clock) = self.frame_clock(ctx, doc, id, now);
         let key = (self.rev, px_scale.to_bits(), clock.map_or(0, |c| c.0));
         // Text drawn with fonts since added lays out differently. Read before the render, so a font
@@ -379,15 +381,29 @@ impl Presenter {
             // An edit elsewhere leaves the frame as it was: the texture stands, and the next edit is
             // compared with the same picture.
             cached.key.0 = key.0;
+            cached.used = tick;
             return Some(cached.clone());
         }
         let bounds = figcraft_render::export_bounds(doc, id)?;
         let pix = figcraft_render::render_node_at(doc, id, texture_scale(ctx, bounds, px_scale), t)?;
         let img = crate::render_worker::screen_image(&pix, doc.color_profile);
         let tex = ctx.load_texture(format!("present-{}", id.0), img, egui::TextureOptions::LINEAR);
-        let ft = FrameTex { key, tex, bounds, doc: Some(Arc::new(doc.clone())), fonts };
+        let ft = FrameTex { key, tex, bounds, doc: Some(Arc::new(doc.clone())), fonts, used: tick };
         self.textures.insert(id, ft.clone());
+        self.evict_textures(id);
         Some(ft)
+    }
+
+    /// Keeps at most [`MAX_TEXTURES`] whole-frame textures, the least recently drawn let go first.
+    /// Each keeps the document it was drawn from, so an unbounded set would hold a copy per frame
+    /// presented; a frame let go is only drawn again, which costs time.
+    fn evict_textures(&mut self, keep: NodeId) {
+        while self.textures.len() > MAX_TEXTURES {
+            let Some(old) = self.textures.iter().filter(|(id, _)| **id != keep).min_by_key(|(_, t)| t.used).map(|(id, _)| *id) else {
+                break;
+            };
+            self.textures.remove(&old);
+        }
     }
 }
 
@@ -453,6 +469,9 @@ pub(crate) fn same_picture(a: &Document, b: &Document, id: NodeId) -> bool {
     }
     sa.len() == sb.len() && sa.iter().zip(&sb).all(|(x, y)| x == y && same(a.node(*x), b.node(*y)))
 }
+
+/// The most whole-frame textures the presenter keeps (see [`Presenter::evict_textures`]).
+pub(super) const MAX_TEXTURES: usize = 16;
 
 /// The most pixels a presented frame's texture holds (bigger prototypes, at 100% or filling the
 /// window, are drawn from a smaller texture scaled up).

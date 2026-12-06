@@ -825,3 +825,19 @@ fn without_a_device_fixed_and_sticky_layers_keep_to_the_window_to_the_end_of_the
     assert!((on_screen(header).min.y - area.min.y).abs() < 1.0, "the fixed header stays at the window's top: {:?}", on_screen(header));
     assert!((on_screen(sticky).min.y - area.min.y).abs() < 1.0, "the sticky bar holds at the window's top: {:?}", on_screen(sticky));
 }
+
+#[test]
+fn the_presenter_keeps_a_bounded_number_of_frame_textures() {
+    let mut d = Document::new("t");
+    let page = d.add_page("Page 1");
+    let frames: Vec<NodeId> =
+        (0..super::actions::MAX_TEXTURES + 4).map(|i| d.create(page, NodeKind::Frame, "F", i as f64 * 120.0, 0.0, 100.0, 100.0).unwrap()).collect();
+    let mut p = player_on(d.clone(), frames[0]);
+    let ctx = egui::Context::default();
+    for id in &frames {
+        p.texture(&ctx, &d, *id, 1.0, 0.0).expect("a frame is drawn");
+    }
+    assert_eq!(p.textures.len(), super::actions::MAX_TEXTURES, "the textures held are capped");
+    assert!(p.textures.contains_key(frames.last().unwrap()), "the frame drawn last is kept");
+    assert!(!p.textures.contains_key(&frames[0]), "the frame drawn first, least recently, is let go");
+}
