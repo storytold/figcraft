@@ -35,6 +35,19 @@ fn a_save_to_a_new_file_reads_as_saved_and_edits_made_while_writing_do_not() {
 }
 
 #[test]
+fn redo_returns_to_a_checkpoint_saved_while_undone() {
+    let mut s = Session::new();
+    s.execute("shape.rectangle", &json!({"width": 10, "height": 10})).unwrap();
+    let snapshot = FileSnapshot::of(s.ds().unwrap());
+    assert_eq!(s.execute("edit.undo", &json!({})).unwrap()["undone"].as_bool(), Some(true));
+
+    assert!(snapshot.delivered(&mut s));
+    assert!(s.ds().unwrap().is_dirty());
+    assert_eq!(s.execute("edit.redo", &json!({})).unwrap()["redone"].as_bool(), Some(true));
+    assert!(!s.ds().unwrap().is_dirty());
+}
+
+#[test]
 fn a_background_save_from_a_branch_tab_writes_the_branch_as_edited() {
     let path = file("branch");
     let mut s = Session::new();
