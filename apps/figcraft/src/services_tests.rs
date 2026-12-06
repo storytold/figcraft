@@ -216,6 +216,38 @@ fn saves_at_the_same_time_keep_the_latest_consent() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A save that can't take the lock (here a folder stands where the lock file goes) can't know it
+/// read the latest consent: it keeps the other preferences and writes a refusal, never a grant.
+#[test]
+fn a_save_without_the_lock_writes_no_new_consent() {
+    use crate::services::write_prefs;
+    let dir = root("consent-unlocked");
+    let window = || {
+        let mut s = Session::empty();
+        s.prefs = Desktop::load_from(Some(dir.clone()), Arc::new(Mutex::new(None))).prefs.unwrap_or_default();
+        s
+    };
+    std::fs::create_dir_all(dir.join("state.json.lock")).unwrap();
+    let mut granting = window();
+    granting.execute("pref.agents", &json!({"connectAgents": true})).unwrap();
+    granting.prefs.recent_files = vec!["C:/designs/Poster.figcraft".into()];
+    write_prefs(&dir, &granting.prefs);
+    assert_ne!(window().prefs.connect_agents, Some(true), "no grant without the lock");
+    assert_eq!(window().prefs.recent_files, granting.prefs.recent_files, "the other preferences are saved");
+
+    std::fs::remove_dir(dir.join("state.json.lock")).unwrap();
+    write_prefs(&dir, &granting.prefs);
+    assert_eq!(window().prefs.connect_agents, Some(true), "with the lock the grant is saved");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let mut refusing = window();
+    refusing.execute("pref.agents", &json!({"connectAgents": false})).unwrap();
+    std::fs::remove_file(dir.join("state.json.lock")).unwrap();
+    std::fs::create_dir_all(dir.join("state.json.lock")).unwrap();
+    write_prefs(&dir, &refusing.prefs);
+    assert_eq!(window().prefs.connect_agents, Some(false), "a refusal is saved without the lock too");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #1290: the Linux portal opens every dialog where it likes, so the app keeps the folder itself.
 #[test]
 fn the_next_dialog_starts_in_the_folder_of_the_last_pick() {

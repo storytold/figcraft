@@ -539,12 +539,14 @@ pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::re
 /// saved there stays unless `prefs` holds a newer change of it ([`Prefs::connect_agents_at`]):
 /// another app window's older copy never brings back consent the person took back, however often
 /// that window saves. Reading, merging and writing hold a lock on `state.json.lock`, so saves from
-/// several app processes at once take turns and none writes over a change it didn't read.
+/// several app processes at once take turns and none writes over a change it didn't read. A save
+/// that can't take the lock still keeps the other preferences, but of the consent it writes only a
+/// refusal: a grant it can't make safely stays off, and a refusal saved elsewhere is never undone.
 pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) {
-    let _lock = match lock_state(dir) {
+    let lock = match lock_state(dir) {
         Ok(lock) => Some(lock),
         Err(e) => {
-            log::warn!("preferences: couldn't lock them in {} for saving, saving anyway: {e}", dir.display());
+            log::warn!("preferences: couldn't lock them in {} for saving; saving them without a new agent consent: {e}", dir.display());
             None
         }
     };
@@ -553,7 +555,8 @@ pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) {
     let mut kept = json!(prefs);
     kept["recent_files"] = json!(merged_recents(prefs, &on_disk));
     let saved_at = on_disk.pointer("/prefs/connectAgentsAt").and_then(Value::as_u64);
-    if prefs.connect_agents_at <= saved_at
+    let unsafe_grant = lock.is_none() && prefs.connect_agents != Some(false);
+    if (prefs.connect_agents_at <= saved_at || unsafe_grant)
         && let Some(kept) = kept.as_object_mut()
     {
         for key in ["connectAgents", "connectAgentsAt"] {
@@ -569,6 +572,7 @@ pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) {
     if let Err(e) = written {
         log::warn!("preferences: couldn't save them in {}: {e}", dir.display());
     }
+    drop(lock);
 }
 
 /// The lock every preferences save holds while it reads, merges and writes `state.json`

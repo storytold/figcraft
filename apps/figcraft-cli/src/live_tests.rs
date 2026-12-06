@@ -23,12 +23,23 @@ const OTHER: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba98765
 /// `{"from": "window", "method": …}`, while the roots the request carries hold `folder`, which the
 /// window confines its requests to, as the app's forwarder checks them; otherwise with its refusal.
 fn fake_window(token: &'static str, folder: &Path) -> u16 {
-    window_of(token, folder, true, Arc::default())
+    window_of(token, folder, Probe::Answers, Arc::default())
 }
 
-/// [`fake_window`], or with `checks` false one from before the window checked the roots: it doesn't
-/// know `agent.within` and runs every other request as it comes. The methods it ran go to `ran`.
-fn window_of(token: &'static str, folder: &Path, checks: bool, ran: Arc<Mutex<Vec<String>>>) -> u16 {
+/// How a fake window takes `agent.within`.
+#[derive(Clone, Copy, PartialEq)]
+enum Probe {
+    /// As a window that checks the roots each call carries.
+    Answers,
+    /// As a window from before that: it doesn't know the request.
+    Unknown,
+    /// The connection ends before an answer comes.
+    HangsUp,
+}
+
+/// [`fake_window`], taking `agent.within` as `probe` says; one from before the roots check runs every
+/// other request as it comes. The methods it ran go to `ran`.
+fn window_of(token: &'static str, folder: &Path, probe: Probe, ran: Arc<Mutex<Vec<String>>>) -> u16 {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let dir = [folder.to_string_lossy().into_owned()];
@@ -36,13 +47,14 @@ fn window_of(token: &'static str, folder: &Path, checks: bool, ran: Arc<Mutex<Ve
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let (roots, ran) = (roots.clone(), ran.clone());
-            std::thread::spawn(move || serve(stream, token, roots, checks, &ran));
+            std::thread::spawn(move || serve(stream, token, roots, probe, &ran));
         }
     });
     port
 }
 
-fn serve(stream: TcpStream, token: &str, roots: Arc<Roots>, checks: bool, ran: &Mutex<Vec<String>>) {
+fn serve(stream: TcpStream, token: &str, roots: Arc<Roots>, probe: Probe, ran: &Mutex<Vec<String>>) {
+    let checks = probe == Probe::Answers;
     use craft_automation::security::{AuthStep, ServerHandshake};
     let mut out = stream.try_clone().unwrap();
     let mut handshake = ServerHandshake::new();
@@ -60,9 +72,10 @@ fn serve(stream: TcpStream, token: &str, roots: Arc<Roots>, checks: bool, ran: &
         }
         let v: Value = serde_json::from_str(&line).unwrap();
         let reply = if v["method"] == figcraft_engine::file_access::WITHIN_PROBE {
-            match checks {
-                true => json!({"id": v["id"], "ok": true, "result": {"within": true}}),
-                false => json!({"id": v["id"], "ok": false, "error": "unknown method `agent.within`"}),
+            match probe {
+                Probe::Answers => json!({"id": v["id"], "ok": true, "result": {"within": true}}),
+                Probe::Unknown => json!({"id": v["id"], "ok": false, "error": "unknown method `agent.within`"}),
+                Probe::HangsUp => return,
             }
         } else {
             let (_, within) = figcraft_engine::file_access::unwrap_within(v["params"].clone());
@@ -153,9 +166,16 @@ fn a_window_with_folders_outside_the_roots_gets_no_call() {
 fn a_window_that_doesnt_check_the_roots_gets_no_call() {
     let dir = folder("older");
     let ran = Arc::new(Mutex::new(Vec::new()));
-    publish(&dir, window_of(TOKEN, &dir, false, ran.clone()), TOKEN);
+    publish(&dir, window_of(TOKEN, &dir, Probe::Unknown, ran.clone()), TOKEN);
     let error = LiveBackend::new(options(&dir, true)).call("document.inspect", json!({})).unwrap_err();
     assert!(error.contains("older than figcraft-cli"), "{error}");
+    assert!(ran.lock().unwrap().is_empty(), "the window ran {:?}", ran.lock().unwrap());
+
+    // A window that drops the connection is not called older: the call says it was lost.
+    publish(&dir, window_of(TOKEN, &dir, Probe::HangsUp, ran.clone()), TOKEN);
+    let error = LiveBackend::new(options(&dir, true)).call("document.inspect", json!({})).unwrap_err();
+    assert!(!error.contains("older than"), "{error}");
+    assert!(error.contains("can't reach the FigCraft window"), "{error}");
     assert!(ran.lock().unwrap().is_empty(), "the window ran {:?}", ran.lock().unwrap());
     let _ = std::fs::remove_dir_all(&dir);
 }
