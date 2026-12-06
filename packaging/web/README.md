@@ -154,6 +154,8 @@ then a set of prototype links.
 
 ## Host mode (`?host=parent`, or the page's own document)
 
+[Optional file providers](../../docs/web-file-providers.md) let a trusted host supply external Recents and choose where to save projects.
+
 A page can embed FigCraft so that it hands files over instead of downloading them and reports
 unsaved changes. Two opt-in transports carry the same messages:
 

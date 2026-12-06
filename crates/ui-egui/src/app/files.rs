@@ -6,7 +6,30 @@ use crate::Delivery;
 use figcraft_engine::cmd::file::FileSnapshot;
 
 impl FigApp {
+    /// Apply accepted provider results before a later disconnect retires that connection.
+    pub fn settle_file_provider(&mut self) {
+        crate::file_provider_app::tick(self);
+    }
+
+    fn paused_provider_save(&mut self) -> bool {
+        let tab = figcraft_engine::branches::file_tab(&self.session);
+        if !self.file_providers.enabled() && self.session.docs.get(tab).is_some_and(|doc| self.file_providers.owns_document(doc.uid)) {
+            self.toast("Reconnect the file provider before saving this project, or export a copy");
+            return true;
+        }
+        false
+    }
+
     pub fn save_as_dialog(&mut self) {
+        if self.paused_provider_save() {
+            return;
+        }
+        if self.file_providers.enabled() {
+            if let Err(error) = crate::file_provider_app::save(self, true) {
+                self.toast(error);
+            }
+            return;
+        }
         if self.services.downloads() {
             self.save_download(None);
             return;
@@ -75,11 +98,13 @@ impl FigApp {
     /// The host stored the document file handed over as `file` under `name`
     /// ([`Delivery::Pending`]): the document is saved as of then, and edits made since stay
     /// unsaved. Nothing changes for a tab closed, saved or reverted meanwhile.
-    pub fn document_stored(&mut self, name: &str, file: FileSnapshot) {
+    pub fn document_stored(&mut self, name: &str, file: FileSnapshot) -> bool {
         let result = file.with_font_warning(json!({"name": name}));
-        if file.delivered(&mut self.session) {
-            dialogs::file_saved(self, &result);
+        if !file.delivered(&mut self.session) {
+            return false;
         }
+        dialogs::file_saved(self, &result);
+        true
     }
 
     /// The host didn't store the document file handed over under `name` ([`Delivery::Pending`]),
@@ -110,6 +135,15 @@ impl FigApp {
     }
 
     pub fn save(&mut self) {
+        if self.paused_provider_save() {
+            return;
+        }
+        if self.file_providers.enabled() {
+            if let Err(error) = crate::file_provider_app::save(self, false) {
+                self.toast(error);
+            }
+            return;
+        }
         // A branch tab saves its main file.
         let tab = figcraft_engine::branches::file_tab(&self.session);
         // A path ending in .fig is never saved over silently: a .fig destination is an export copy.

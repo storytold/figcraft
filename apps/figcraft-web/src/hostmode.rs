@@ -21,8 +21,8 @@ const NAMELESS: &str = "document";
 
 /// A usable file name for an open request: the cleaned name the crate hands over, or
 /// [`DEFAULT_OPEN_NAME`] when the host sent none.
-pub fn open_name(name: &str) -> String {
-    if name == NAMELESS { DEFAULT_OPEN_NAME.to_string() } else { name.to_string() }
+pub fn open_name(name: Option<&str>) -> String {
+    name.filter(|name| *name != NAMELESS).unwrap_or(DEFAULT_OPEN_NAME).to_string()
 }
 
 /// Whether the file `name` becomes the document's own file when handed over (`saveAs: true`),
@@ -55,9 +55,10 @@ mod tests {
 
     #[test]
     fn open_names_fall_back_to_the_default_when_the_host_sent_none() {
-        assert_eq!(open_name("Poster.figcraft"), "Poster.figcraft");
-        assert_eq!(open_name("Poster 2.json"), "Poster 2.json");
-        assert_eq!(open_name("document"), DEFAULT_OPEN_NAME, "what the crate says for a missing or blank name");
+        assert_eq!(open_name(Some("Poster.figcraft")), "Poster.figcraft");
+        assert_eq!(open_name(Some("Poster 2.json")), "Poster 2.json");
+        assert_eq!(open_name(None), DEFAULT_OPEN_NAME);
+        assert_eq!(open_name(Some("document")), DEFAULT_OPEN_NAME, "legacy placeholder");
     }
 
     #[test]

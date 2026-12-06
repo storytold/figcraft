@@ -283,6 +283,9 @@ impl eframe::App for WebShell {
             bridge.frame(&mut self.fig, ctx, now_ms());
         }
         figcraft_ui_egui::windows::guard(&mut self.fig, ctx, |fig| fig.background_tick(ctx));
+        if let Some(bridge) = &self.host {
+            bridge.send_provider_requests(&self.fig.file_providers, ctx, now_ms());
+        }
         if let Some(workspace) = &mut self.workspace {
             let s = &self.fig.session;
             // `collab.publish` publishes the file in front: bring the chosen one there for it (a
@@ -542,7 +545,7 @@ impl Drop for PickerClosed {
     }
 }
 
-fn download(name: &str, bytes: &[u8]) -> Result<(), wasm_bindgen::JsValue> {
+pub(crate) fn download(name: &str, bytes: &[u8]) -> Result<(), wasm_bindgen::JsValue> {
     let window = web_sys::window().ok_or("no window")?;
     let document = window.document().ok_or("no document")?;
     let body = document.body().ok_or("no body")?;

@@ -28,6 +28,8 @@ pub mod control;
 #[cfg(not(target_arch = "wasm32"))]
 mod control_async;
 pub mod dialogs;
+mod file_provider_app;
+pub mod file_providers;
 pub mod framework;
 pub mod home;
 pub mod i18n;
@@ -1025,6 +1027,8 @@ pub struct FigApp {
     pub ui: UiState,
     pub canvas: canvas::CanvasState,
     pub services: Box<dyn Services>,
+    /// Optional storage capability, disabled until the web host registers one.
+    pub file_providers: crate::file_providers::Host,
     worker: Option<render_worker::Worker>,
     fonts_installed: bool,
     /// System faces for scripts the built-in fonts lack were added (after the font scan), with

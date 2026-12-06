@@ -17,6 +17,11 @@ impl FigApp {
     }
 
     fn run_command(&mut self, id: &str, params: &Value) -> figcraft_engine::Result<Value> {
+        if self.file_providers.busy() && matches!(id, "file.close" | "file.revert") {
+            return Err(figcraft_engine::EngineError::Other(
+                crate::i18n::tr("Finish or cancel the pending file provider operation before closing or reverting").to_owned(),
+            ));
+        }
         let layers_generation = self.session.clipboard.layers_generation;
         let r = self.session.execute(id, params);
         self.clear_comment_draft_after_tool_set(id, r.is_ok());
@@ -388,6 +393,7 @@ impl FigApp {
     /// recovery deadlines. It never reads UI input, so it must not scan events, run shortcuts or
     /// lay out anything.
     pub fn background_tick(&mut self, ctx: &egui::Context) {
+        crate::file_provider_app::tick(self);
         // The agents link follows the launcher's switch and the agent settings without a restart.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(agents) = self.agents.as_mut() {

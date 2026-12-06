@@ -50,3 +50,26 @@ fn a_cancelled_save_as_with_a_branch_edit_keeps_the_window_open() {
     assert!(!app.ui.quit && app.ui.close_after_save_as.is_none(), "cancelled: open, and not asking where again");
     std::fs::remove_dir_all(&d).ok();
 }
+
+/// An edit in a branch tab still counts when the main tab is closed before the next command.
+#[test]
+fn closing_a_main_tab_asks_about_an_unsynced_branch_edit() {
+    let mut app = FigApp::new(Session::new(), Box::new(NoServices));
+    app.run("branch.create", json!({"name": "Working branch"})).unwrap();
+    let branch = app.session.ds().unwrap().uid;
+    let main = app.session.ds().unwrap().branch_of.as_ref().unwrap().0;
+    let i = app.session.docs.iter().position(|d| d.uid == main).unwrap();
+    app.session.docs[i].mark_saved();
+    let edited = app.session.docs.iter_mut().find(|d| d.uid == branch).unwrap();
+    std::sync::Arc::make_mut(&mut edited.doc).name = "Later branch edit".into();
+
+    assert!(!app.session.docs[i].is_dirty(), "the main tab is still clean until the branch syncs");
+    crate::windows::ask_close_tab(&mut app, i);
+    assert_eq!(app.ui.close_tab, Some(crate::windows::TabClose::Ask(main)));
+    let ctx = crate::framework::headless_context();
+    let mut output = ctx.run_ui(RawInput::default(), |ui| crate::windows::confirm_close_tab(&mut app, ui.ctx()));
+    output.textures_delta.clear();
+    assert_eq!(app.ui.close_tab, Some(crate::windows::TabClose::Ask(main)));
+    assert!(app.session.docs.iter().any(|d| d.uid == main), "the main tab stays open");
+    assert_eq!(app.ui.last_error, None, "no refused-close error toast");
+}

@@ -48,6 +48,8 @@
 
 #[cfg(target_arch = "wasm32")]
 mod api;
+#[cfg(all(test, target_arch = "wasm32"))]
+mod file_provider_browser_tests;
 #[cfg(target_arch = "wasm32")]
 mod host;
 #[cfg(any(target_arch = "wasm32", test))]

@@ -53,7 +53,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use craft_web_host::Mode;
-use craft_web_host::web::{FileData, Host, Message};
+use craft_web_host::web::{FileData, Host, Message, ProviderMessage};
 use figcraft_engine::cmd::file::FileSnapshot;
 use figcraft_ui_egui::{Delivery, FigApp};
 
@@ -63,6 +63,8 @@ use wasm_bindgen::closure::Closure;
 
 use crate::host_publish::{Reply, Waiting};
 use crate::host_saves::HostSaves;
+
+mod provider;
 
 /// The app id in the host messages (`figcraft:ready`).
 const APP: &str = "figcraft";
@@ -76,6 +78,7 @@ enum FromHost {
     Open(String, Vec<u8>),
     /// The save with this `id` is stored.
     Saved(String),
+    Provider(ProviderMessage),
     /// Publish the open file to the page's server, under this name (empty: the file's own).
     Publish(String),
 }
@@ -97,6 +100,7 @@ pub struct Bridge {
     server: Option<String>,
     /// The `figcraft:publish` waiting for the user and the server.
     publishing: Rc<RefCell<Option<Waiting>>>,
+    provider: Rc<RefCell<provider::Requests>>,
 }
 
 impl Bridge {
@@ -115,6 +119,7 @@ impl Bridge {
             channel: Rc::new(channel),
             server,
             publishing: Rc::default(),
+            provider: Rc::default(),
         })
     }
 
@@ -124,7 +129,7 @@ impl Bridge {
         let (inbox, repaint) = (self.inbox.clone(), ctx.clone());
         self.host.listen(move |message| {
             let heard = match message {
-                Message::Open { name, data } => open_bytes(&name, &data),
+                Message::Open { name, data } => open_bytes(name.as_deref(), &data),
                 Message::Saved { id } => Some(FromHost::Saved(id)),
                 _ => None,
             };
@@ -132,6 +137,27 @@ impl Bridge {
                 inbox.borrow_mut().push_back(heard);
                 repaint.request_repaint();
             }
+        });
+        let (inbox, repaint) = (self.inbox.clone(), ctx.clone());
+        self.host.listen_provider(move |message| {
+            let mut inbox = inbox.borrow_mut();
+            let queued = inbox.iter().filter(|message| matches!(message, FromHost::Provider(_))).count();
+            if queued >= provider::MAX_INBOX {
+                // Let a disconnect retire the account even when other provider replies filled
+                // the queue. Retain arrival order for the messages we still have.
+                if !matches!(&message, ProviderMessage::Disconnect { .. }) {
+                    return;
+                }
+                let last_request = inbox
+                    .iter()
+                    .rposition(|message| matches!(message, FromHost::Provider(message) if !matches!(message, ProviderMessage::Disconnect { .. })));
+                let replace = last_request.or_else(|| inbox.iter().rposition(|message| matches!(message, FromHost::Provider(_))));
+                if let Some(index) = replace {
+                    inbox.remove(index);
+                }
+            }
+            inbox.push_back(FromHost::Provider(message));
+            repaint.request_repaint();
         });
         let inbox = self.inbox.clone();
         self.channel.listen(move |name| {
@@ -168,13 +194,18 @@ impl Bridge {
                 FromHost::Saved(id) => {
                     let confirmed = self.saves.borrow_mut().saved(&id);
                     match confirmed {
-                        Some(save) => fig.document_stored(&save.name, save.file),
+                        Some(save) => {
+                            fig.document_stored(&save.name, save.file);
+                        }
                         None => log::info!("host confirmed save {id:?}, which isn't the one waiting; ignored"),
                     }
                 }
+                FromHost::Provider(message) => self.provider.borrow_mut().receive(fig, message),
                 FromHost::Publish(name) => self.start_publish(fig, &name),
             }
         }
+        self.provider.borrow_mut().expire(&fig.file_providers, ctx, now_ms);
+
         // Answer the publish once the user and the server are done with it.
         let answer = {
             let mut publishing = self.publishing.borrow_mut();
@@ -236,7 +267,11 @@ impl Bridge {
     }
 
     pub fn post_ready(&self) {
-        let _ = self.host.post_ready(env!("CARGO_PKG_VERSION"), false);
+        let _ = self.host.post_ready_with_provider(env!("CARGO_PKG_VERSION"), false);
+    }
+
+    pub(crate) fn send_provider_requests(&self, host: &figcraft_ui_egui::file_providers::Host, ctx: &egui::Context, now_ms: u64) {
+        self.provider.borrow_mut().send(&self.host, host, ctx, now_ms);
     }
 
     /// The app couldn't start (no WebGPU or WebGL2, for example): let the host say so.
@@ -400,7 +435,7 @@ fn queue_open(fig: &mut FigApp, name: String, bytes: Vec<u8>) {
 /// The file an open message carries, copied out for the next frame, or nothing when the payload
 /// isn't one (a `File` the app doesn't read, or over the open limit). Once handled it is the
 /// document's file: a Save of it under this name is `saveAs: false`.
-fn open_bytes(name: &str, data: &FileData) -> Option<FromHost> {
+fn open_bytes(name: Option<&str>, data: &FileData) -> Option<FromHost> {
     let name = crate::hostmode::open_name(name);
     let FileData::Bytes(array) = data else {
         log::warn!("host file {name} came as a File; FigCraft reads bytes only; not opened");
