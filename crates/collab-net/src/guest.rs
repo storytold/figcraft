@@ -50,6 +50,8 @@ enum Cmd {
     Hold(Sender<()>, Receiver<()>),
     #[cfg(test)]
     ExpireAssetWait,
+    #[cfg(test)]
+    ExpirePreviews,
     Presence(Presence),
     /// For the server, in order (document changes).
     Send(ClientMsg),
@@ -75,6 +77,11 @@ impl Guest {
     #[cfg(test)]
     pub(crate) fn expire_asset_wait(&self) {
         let _ = self.cmd.send(Cmd::ExpireAssetWait);
+    }
+    /// Advance unanswered preview requests past their deadline without a 30-second sleep.
+    #[cfg(test)]
+    pub(crate) fn expire_previews(&self) {
+        let _ = self.cmd.send(Cmd::ExpirePreviews);
     }
 
     /// Start joining (returns at once; progress arrives in `inbox`).
@@ -333,12 +340,13 @@ fn session(
         loop {
             let ping_at = last_ping + cfg.limits.keepalive;
             let preview_wake =
-                (!preview_queue.is_empty() && welcomed && previews.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len() < 8)
+                (!preview_queue.is_empty() && welcomed && previews.lock().unwrap_or_else(std::sync::PoisonError::into_inner).waiting.len() < 8)
                     .then_some(preview_due);
 
             let edit_at = if deferred.is_some() { retry_at } else { paced.due() };
             let asset_wake = fetch_wake(welcomed, &requests, &asset_queue);
-            let wake = earliest([throttle.due(), Some(ping_at), preview_wake, edit_at, asset_wake]).unwrap_or(ping_at);
+            let preview_expiry = previews.lock().unwrap_or_else(std::sync::PoisonError::into_inner).due();
+            let wake = earliest([throttle.due(), Some(ping_at), preview_wake, preview_expiry, edit_at, asset_wake]).unwrap_or(ping_at);
             let mut out = None;
             match rx.recv_timeout(wake.saturating_duration_since(Instant::now())) {
                 Ok(Cmd::Fetch(e, asset)) if e == epoch && writer.get_ref().assets => {
@@ -348,7 +356,9 @@ fn session(
                     queue_fetch(&mut asset_queue, &requests, asset, Instant::now());
                 }
                 Ok(Cmd::Preview(e, request)) if e == epoch && writer.get_ref().previews => {
-                    if !previews.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&request) && !preview_queue.contains(&request) {
+                    if !previews.lock().unwrap_or_else(std::sync::PoisonError::into_inner).waiting.contains_key(&request)
+                        && !preview_queue.contains(&request)
+                    {
                         if preview_queue.len() < 512 {
                             preview_queue.push_back(request);
                         } else {
@@ -366,6 +376,11 @@ fn session(
                 }
                 #[cfg(test)]
                 Ok(Cmd::ExpireAssetWait) => asset_wait.deadline = Some(Instant::now()),
+                #[cfg(test)]
+                Ok(Cmd::ExpirePreviews) => {
+                    let expired = previews.lock().unwrap_or_else(std::sync::PoisonError::into_inner).expire(Instant::now() + PREVIEW_TIMEOUT);
+                    expired.iter().for_each(figcraft_assets::preview::failed);
+                }
                 Ok(Cmd::AssetDone(e)) if e == epoch => {}
                 // Still pending in the cache, so a deferred edit keeps waiting (within its deadline).
                 Ok(Cmd::Busy(e, asset)) if e == epoch => queue_fetch(&mut asset_queue, &requests, asset, Instant::now() + BUSY_RETRY),
@@ -399,6 +414,9 @@ fn session(
                 Err(RecvTimeoutError::Timeout) => {}
             }
             let now = Instant::now();
+            // A host that never answers a preview must not hold its slot: the image falls back to its original.
+            let expired = previews.lock().unwrap_or_else(std::sync::PoisonError::into_inner).expire(now);
+            expired.iter().for_each(figcraft_assets::preview::failed);
             // Pongs alone cannot keep a missing original (and its edit) waiting forever.
             // Retain the old blocking require's 30-second bound without blocking this loop.
             if asset_wait.expired(now) {
@@ -474,18 +492,18 @@ fn send_previews(
     due: &mut Instant,
     rate: &mut crate::net::Bucket,
 ) -> bool {
-    if queue.is_empty() || Instant::now() < *due || previews.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len() >= 8 {
+    if queue.is_empty() || Instant::now() < *due || previews.lock().unwrap_or_else(std::sync::PoisonError::into_inner).waiting.len() >= 8 {
         return true;
     }
     if !rate.take(Instant::now()) {
         *due = Instant::now() + Duration::from_millis(20);
         return true;
     }
-    let slots = 8usize.saturating_sub(previews.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len());
+    let slots = 8usize.saturating_sub(previews.lock().unwrap_or_else(std::sync::PoisonError::into_inner).waiting.len());
     let mut batch = Vec::new();
     for _ in 0..slots {
         let Some(request) = queue.pop_front() else { break };
-        previews.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(request.clone());
+        previews.lock().unwrap_or_else(std::sync::PoisonError::into_inner).waiting.insert(request.clone(), Instant::now());
         batch.push(request);
     }
     if !batch.is_empty() && !send(writer, &ClientMsg::FetchPreviews(batch), originals) {
@@ -543,7 +561,39 @@ fn queue_fetch(
     }
 }
 
-type PreviewRequests = Arc<std::sync::Mutex<std::collections::BTreeSet<figcraft_assets::preview::Request>>>;
+type PreviewRequests = Arc<std::sync::Mutex<PreviewSlots>>;
+
+/// How long a sent preview request holds one of the eight slots, matching the preview cache's own wait.
+const PREVIEW_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Preview requests sent on this socket and matched by its reader. One the host never answers
+/// frees its slot after [`PREVIEW_TIMEOUT`]; a late answer to it is dropped, not refused.
+#[derive(Default)]
+struct PreviewSlots {
+    waiting: std::collections::BTreeMap<figcraft_assets::preview::Request, Instant>,
+    late: std::collections::BTreeSet<figcraft_assets::preview::Request>,
+}
+impl PreviewSlots {
+    fn due(&self) -> Option<Instant> {
+        self.waiting.values().min().map(|sent| *sent + PREVIEW_TIMEOUT)
+    }
+    /// Free the slots of requests unanswered for [`PREVIEW_TIMEOUT`] and return them.
+    fn expire(&mut self, now: Instant) -> Vec<figcraft_assets::preview::Request> {
+        let expired: Vec<_> = self.waiting.iter().filter(|(_, sent)| now >= **sent + PREVIEW_TIMEOUT).map(|(r, _)| r.clone()).collect();
+        for request in &expired {
+            self.waiting.remove(request);
+            if self.late.len() >= 64 {
+                self.late.pop_first();
+            }
+            self.late.insert(request.clone());
+        }
+        expired
+    }
+    /// `Some(true)` answers a waiting request, `Some(false)` one that expired, `None` was never asked for.
+    fn answer(&mut self, request: &figcraft_assets::preview::Request) -> Option<bool> {
+        if self.waiting.remove(request).is_some() { Some(true) } else { self.late.remove(request).then_some(false) }
+    }
+}
 /// Original-image requests sent on this socket and matched by its reader.
 type Requests = Arc<std::sync::Mutex<std::collections::BTreeSet<figcraft_assets::AssetRef>>>;
 
@@ -661,8 +711,16 @@ fn read_loop(mut ws: WebSocket<Duplex>, ctx: &ReaderCtx) {
                     }
                     if let ServerMsg::Preview { mut request, bytes, error } = m {
                         request.asset.scope = scope.clone();
-                        if !ws.get_ref().previews || !ctx.previews.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&request) {
-                            break Outcome::Failed("the host sent an unrequested image preview".into());
+                        let answer = if ws.get_ref().previews {
+                            ctx.previews.lock().unwrap_or_else(std::sync::PoisonError::into_inner).answer(&request)
+                        } else {
+                            None
+                        };
+                        match answer {
+                            None => break Outcome::Failed("the host sent an unrequested image preview".into()),
+                            // Already given up on: the image fell back to its original.
+                            Some(false) => continue,
+                            Some(true) => {}
                         }
                         let valid = bytes
                             .as_ref()
@@ -671,7 +729,10 @@ fn read_loop(mut ws: WebSocket<Duplex>, ctx: &ReaderCtx) {
                             .filter(|b| {
                                 figcraft_render::images::dimensions(&b.0)
                                     .is_some_and(|(w, h)| w > 0 && h > 0 && w <= u32::from(request.side) && h <= u32::from(request.side))
-                            });
+                            })
+                            // Decode it all: a corrupt preview cached here would stay blank instead of
+                            // falling back to the original. Cheap: at most MAX_BYTES and 1024 px a side.
+                            .filter(|b| figcraft_render::images::decode(&b.0).is_some());
                         match valid {
                             Some(bytes) => {
                                 if let Err(reason) = figcraft_assets::preview::store(&request, bytes.0.clone()) {
@@ -744,7 +805,7 @@ fn read_loop(mut ws: WebSocket<Duplex>, ctx: &ReaderCtx) {
     for asset in std::mem::take(&mut *ctx.requests.lock().unwrap_or_else(std::sync::PoisonError::into_inner)) {
         figcraft_assets::cache::failed(&asset, "the image's session disconnected");
     }
-    for request in std::mem::take(&mut *ctx.previews.lock().unwrap_or_else(std::sync::PoisonError::into_inner)) {
+    for request in std::mem::take(&mut ctx.previews.lock().unwrap_or_else(std::sync::PoisonError::into_inner).waiting).into_keys() {
         figcraft_assets::preview::failed(&request);
     }
     let _ = ctx.tx.send(Cmd::Lost(ctx.epoch, outcome));

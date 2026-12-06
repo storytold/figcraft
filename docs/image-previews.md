@@ -19,8 +19,10 @@ draws from it instead of waiting.
 The guest has at most eight preview requests in flight, independent of the two original downloads.
 It coalesces them into batches of at most eight over 5 ms and rate-limits preview messages to
 50/s (100-message burst) so a warm gallery does not trigger the host's 100/s message limiter.
-Replies must match an outstanding request; PNG signature, encoded size (8 MiB) and dimensions are
-validated. Client cache identities include the locally derived authenticated file scope. A
+A request the host leaves unanswered for 30 seconds frees its slot and the image falls back to its
+original; a late reply to it is dropped. Replies must match an outstanding request; PNG signature,
+encoded size (8 MiB) and dimensions are validated, and the whole image must decode before it is
+cached, so a corrupt preview also falls back to the original. Client cache identities include the locally derived authenticated file scope. A
 64 MiB/2048-entry memory cache on each side holds disposable previews; a restart regenerates them.
 They are never document images, undo entries or replacements for originals. Arrivals invalidate
 retained canvas pixels through the existing asset-generation path.

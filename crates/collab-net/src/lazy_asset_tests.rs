@@ -776,3 +776,91 @@ fn unrequested_previews_are_terminal_protocol_errors_after_joining() {
     assert!(figcraft_assets::preview::load(&request).is_none());
     server.join().unwrap();
 }
+
+#[test]
+#[allow(clippy::result_large_err)] // tungstenite's handshake callback has this fixed error type.
+fn withheld_and_corrupt_previews_fall_back_to_originals_without_blocking_later_previews() {
+    let _cache = isolated();
+    use figcraft_assets::preview::{self, Display, Request};
+    use tungstenite::handshake::server::{Request as Handshake, Response};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let invite = Invite::new(listener.local_addr().unwrap().to_string(), crate::token::file_id().unwrap(), "SyntheticAssetSessionSecret");
+    let (seen_tx, seen) = std::sync::mpsc::channel::<Request>();
+    let server = std::thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut ws = tungstenite::accept_hdr(socket, |_: &Handshake, mut response: Response| {
+            response.headers_mut().insert("X-FigCraft-Assets", crate::assets_wire::PROTOCOL.parse().unwrap());
+            response.headers_mut().insert("X-FigCraft-Previews", crate::previews::PROTOCOL.parse().unwrap());
+            Ok(response)
+        })
+        .unwrap();
+        let tungstenite::Message::Binary(bytes) = ws.read().unwrap() else { panic!("no hello") };
+        let message::ClientMsg::Hello(hello) = message::decode(&bytes, 1 << 20).unwrap() else { panic!("no hello") };
+        let mut core = figcraft_collab::Server::new(document().unwrap(), "SyntheticAssetSessionSecret", Limits::default());
+        let (_, outs) = core.join_as(hello, message::Access::Edit).unwrap();
+        for out in outs {
+            if let figcraft_collab::Outgoing::To(_, welcome @ ServerMsg::Welcome { .. }) = out {
+                ws.send(tungstenite::Message::Binary(crate::assets_wire::server(&welcome, true, true).unwrap().into())).unwrap();
+            }
+        }
+        // Header and IHDR intact (dimensions pass), pixel data corrupt.
+        let mut corrupt = picture(5).unwrap();
+        let idat = corrupt.windows(4).position(|w| w == b"IDAT").unwrap();
+        for b in &mut corrupt[idat + 6..idat + 14] {
+            *b ^= 0x5a;
+        }
+        let reply = |request: Request, png: Vec<u8>| {
+            let msg = ServerMsg::Preview { request, bytes: Some(figcraft_assets::Blob(Arc::new(png))), error: None };
+            tungstenite::Message::Binary(message::encode(&msg).unwrap().into())
+        };
+        let mut received = Vec::new();
+        loop {
+            let Ok(tungstenite::Message::Binary(bytes)) = ws.read() else { break };
+            let message::ClientMsg::FetchPreviews(batch) = message::decode::<message::ClientMsg>(&bytes, 1 << 20).unwrap() else { continue };
+            for request in batch {
+                received.push(request.clone());
+                seen_tx.send(request.clone()).unwrap();
+                match received.len() {
+                    1 => ws.send(reply(request, corrupt.clone())).unwrap(),
+                    // Sent only after the guest expired the withheld ones: a late answer, then a live one.
+                    10 => {
+                        ws.send(reply(received[1].clone(), picture(9).unwrap())).unwrap();
+                        ws.send(reply(request, picture(9).unwrap())).unwrap();
+                    }
+                    _ => {} // Deliberately withheld.
+                }
+            }
+        }
+    });
+    let (guest, mut probe, client) = joined(invite).unwrap();
+    let requests: Vec<Request> = ["left", "right"]
+        .iter()
+        .flat_map(|key| {
+            let asset = client.document().images[*key].asset.clone().unwrap();
+            [64, 128, 256, 512, 1024].map(|side| Request { asset: asset.clone(), side })
+        })
+        .collect();
+    for request in &requests {
+        assert!(matches!(preview::resolve(request), Display::Pending));
+    }
+    // The wire strips the local cache scope: match what the host saw back to the guest's request.
+    let next = || {
+        let got = seen.recv_timeout(Duration::from_secs(3)).unwrap();
+        requests.iter().find(|r| r.asset.sha256 == got.asset.sha256 && r.side == got.side).unwrap().clone()
+    };
+    let first: Vec<Request> = (0..9).map(|_| next()).collect(); // Eight slots, plus the one the corrupt answer freed.
+    assert!(seen.recv_timeout(Duration::from_millis(500)).is_err(), "eight withheld requests hold every slot");
+    probe.wait("corrupt preview discarded", |_| matches!(preview::resolve(&first[0]), Display::Unsupported));
+    assert!(preview::load(&first[0]).is_none(), "a preview that cannot decode must not be cached");
+
+    guest.expire_previews();
+    let last = next();
+    assert!(!first.contains(&last));
+    probe.wait("the request sent after expiry is answered", |_| preview::load(&last).is_some());
+    assert!(preview::load(&first[1]).is_none(), "a late answer is dropped");
+    assert!(matches!(preview::resolve(&first[1]), Display::Unsupported), "an expired preview falls back to the original");
+    assert!(!probe.events.iter().any(|e| matches!(e, Event::Status(Status::Failed { .. } | Status::Reconnecting { .. }))));
+    drop(guest);
+    server.join().unwrap();
+}
