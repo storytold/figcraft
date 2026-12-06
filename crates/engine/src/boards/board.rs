@@ -290,7 +290,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "board.mindMapMove",
             "Move in mind map",
-            "{id (a mind map node, not a first one), parent? (a mind map node, default its own), index? (its place among the parent's other children in outline order, default the end)} → {id, parent, index}  the node and everything under it hang from that parent there, growing the way of the sibling it lands next to, and the map lays itself out again in that order",
+            "{id (a mind map node, not a first one), parent? (a node of the same map, not under it; default its own), index? (its place among the parent's other children in outline order, a whole number from 0 to their count; default the end)} → {id, parent, index}  the node and everything under it hang from that parent there, growing the way of the sibling it lands next to, and the map lays itself out again in that order; a node dragged onto another node or between two siblings on the canvas runs it",
             true,
             mindmap::mind_map_move
         ),
