@@ -834,6 +834,10 @@ fn vector_overlay(
         Some(VHit::Segment { seg, .. }) => Some(seg),
         _ => None,
     };
+    // Where the fill closes an open loop: fainter than a segment, as there is none to pick there.
+    for [a, b] in &o.fill_edges {
+        painter.line_segment([sp(a), sp(b)], stroke(accent(painter).gamma_multiply(0.6), 1.0));
+    }
     for (i, seg) in o.segments.iter().enumerate() {
         let [a, b, c, d] = [sp(&seg[0]), sp(&seg[1]), sp(&seg[2]), sp(&seg[3])];
         let w = if o.selected_segments.contains(&i) {

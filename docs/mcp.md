@@ -825,11 +825,15 @@ one undo step and returns the ids it made:
   session's change) a touched map is laid out again from its first node, so moving the first node
   moves the map, a child moved by hand goes back (or swaps with the sibling whose middle it
   passed), and a deleted node's children stay where they are, without their branch.
-- `board.mindMapAdd {id?, relation?: child|sibling, text?, edit?}` → `{id, text, connector}`: a node
+- `board.mindMapAdd {id?, relation?: child|sibling, side?: right|left|down, text?, edit?}` → `{id, text, connector}`: a node
   of the map that the given (or selected, or edited) one belongs to: a child below its other
   children, or a sibling right after it (the first node has none); the map lays itself out again.
   One undo step. With `edit: true` the app goes on typing in it. A child of the first node goes on
   the side its map grows on (on both sides, the side with fewer children; the right on a tie).
+  `side` picks a child's way, as the "+" handles beside a node do: a node's own way, a first node's
+  right or left unless its map is an org chart, any way for a first node with no children; another
+  way, a `side` that isn't one of those strings, or `side` with `relation: sibling`, is refused.
+  `relation: sibling` is what a node's sibling handle runs (under it; right of it in an org chart).
 - `board.mindMapLayout {id?, layout: right|left|both|down}` → `{id, layout}`: the sides of its first
   node the map of the given (or selected, or edited) node grows on, or `down` from it as an org chart
   (`id` in the result: the first node). An org chart has a row per level under its parent and
@@ -1070,8 +1074,8 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   frame on touch; any other frame or section only when the box covers it, otherwise the layers in it
   the box touches, except that once the box takes a frame whole, a partly covered frame comes whole
   too, and the frame the box starts in is selected only then (when the box also takes another
-  top-level frame); `add` toggles like a Shift marquee, `deep` takes nested layers
-  like Cmd/Ctrl. Returns `{selection}`. Without a box (`F8` in the app) it draws one for the
+  top-level frame); `add` toggles like a Shift marquee, `deep` takes the layers
+  wholly inside the box, nested ones too, like Cmd/Ctrl. Returns `{selection}`. Without a box (`F8` in the app) it draws one for the
   keyboard around the selection (or in the middle of the view): the arrows move it, Shift+arrows
   move its far corner (10 screen pixels a press), Enter selects (Shift+Enter adds, Cmd/Ctrl+Enter
   nested layers), Escape or a click drops it.
