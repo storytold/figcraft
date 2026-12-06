@@ -742,8 +742,32 @@ fn page_transform(records: &std::collections::HashMap<String, &Kv>, id: &str) ->
 }
 
 /// The curved connectors drawn through their saved control points, by origin: how far each curve's
-/// middle was moved from the routed one (in the connector's parent's space), and on how many layers.
+/// middle was moved from the routed one (on the page), and on how many layers.
 type Bows = std::collections::HashMap<String, (figcraft_doc::geom::Vec2, usize)>;
+
+/// Each document layer the importer places, with the transforms to the page from the space its
+/// `relativeTransform` is in and from its parent's own space. They differ under a group or boolean:
+/// its children are placed in the space of its nearest ancestor that isn't one, as the importer
+/// places them (the mapped JSON has no absolute bounds to say otherwise).
+fn each_placed_layer(json: &mut Value, f: &mut impl FnMut(&mut Value, Affine, Affine)) {
+    let Some(pages) = json.get_mut("document").and_then(|d| d.get_mut("children")).and_then(Value::as_array_mut) else { return };
+    let mut pending: Vec<(&mut Value, Affine, Affine)> = pages
+        .iter_mut()
+        .filter_map(|p| p.get_mut("children").and_then(Value::as_array_mut))
+        .flatten()
+        .map(|l| (l, Affine::IDENTITY, Affine::IDENTITY))
+        .collect();
+    while let Some((layer, space, parent)) = pending.pop() {
+        if layer.get(craft_fig::rest::FIG_SOURCE_FIELD).is_some() {
+            f(layer, space, parent);
+        }
+        let Some(world) = layer.get("relativeTransform").and_then(rest_affine).map(|t| space * t) else { continue };
+        let inner = if matches!(layer["type"].as_str(), Some("GROUP" | "BOOLEAN_OPERATION")) { space } else { world };
+        if let Some(children) = layer.get_mut("children").and_then(Value::as_array_mut) {
+            pending.extend(children.iter_mut().map(|c| (c, inner, world)));
+        }
+    }
+}
 
 /// A curved connector saved with its curve (`connectorBezierControlPoints`: the curve's two control
 /// points, each a point or a `position`, in the connector's parent's space) keeps the curve's
@@ -764,14 +788,21 @@ fn saved_curves(msg: &Kv, json: &mut Value) -> Bows {
     if saved.is_empty() {
         return bows;
     }
-    each_layer(json, &mut |layer| {
+    each_placed_layer(json, &mut |layer, space, parent| {
         let Some((o, c)) = layer_origin(layer).and_then(|o| Some((o.to_owned(), *saved.get(o)?))) else { return };
+        if space.determinant().abs() < 1e-12 {
+            return;
+        }
+        // From the connector's parent's space to the page, and on into the space the layer is
+        // placed in (a group's children are placed in the space around the group).
+        let to_space = space.inverse() * parent;
+        let c = [to_space * c[0], to_space * c[1]];
         let d = match layer["type"].as_str() {
             Some("VECTOR") => bend_curve(layer, c),
             Some("FRAME") => bend_labelled(layer, c),
             _ => None,
         };
-        if let Some(d) = d {
+        if let Some(d) = d.map(|d| space * d.to_point() - space * Point::ZERO).filter(|d| d.x.is_finite() && d.y.is_finite()) {
             bows.entry(o).or_insert((d, 0)).1 += 1;
         }
     });
@@ -780,8 +811,8 @@ fn saved_curves(msg: &Kv, json: &mut Value) -> Bows {
 
 /// [`bend_curve`] for a labelled connector, a frame holding its line (first) and its label (the
 /// text and its background) centred on the line's middle: the label moves with the middle, and
-/// the frame fits the bent line again. Returns how far the middle moved, in the frame's parent's
-/// space; `None`, untouched, for anything else.
+/// the frame fits the bent line again. `c` and the result (how far the middle moved) are in the
+/// space the frame's `relativeTransform` is in; `None`, untouched, for anything else.
 fn bend_labelled(frame: &mut Value, c: [Point; 2]) -> Option<figcraft_doc::geom::Vec2> {
     let id = frame.get("id")?.as_str()?.to_owned();
     let frame_t = rest_affine(frame.get("relativeTransform")?)?;
@@ -829,9 +860,10 @@ fn saved_bezier(list: &Kv) -> Option<[Point; 2]> {
 const MAX_SAVED_COORD: f64 = 1e7;
 
 /// Bend routed curve `layer` (a `VECTOR` whose `vectorNetwork` is one curve, as the router draws
-/// it) so its middle is that of the curve through the saved control points `c` (in its parent's
-/// space), keeping its ends; `None`, untouched, when it isn't such a curve, or the saved one leaves
-/// or arrives away from the ends' sides. Returns how far its middle moved, in the parent's space.
+/// it) so its middle is that of the curve through the saved control points `c` (in the space its
+/// `relativeTransform` is in), keeping its ends; `None`, untouched, when it isn't such a curve, or
+/// the saved one leaves or arrives away from the ends' sides. Returns how far its middle moved, in
+/// that space.
 fn bend_curve(layer: &mut Value, c: [Point; 2]) -> Option<figcraft_doc::geom::Vec2> {
     use figcraft_doc::geom::{Shape, Vec2, kurbo::CubicBez};
     let to_parent = rest_affine(layer.get("relativeTransform")?)?;
@@ -941,7 +973,6 @@ fn native_board_connectors(msg: &Kv, json: &mut Value, bows: &Bows) -> usize {
             if routing == "curved"
                 && let Some((d, _)) = bows.get(&id)
             {
-                let d = to_page * Point::new(d.x, d.y) - to_page * Point::ZERO;
                 board["path"] = serde_json::json!({"bow": {"x": d.x, "y": d.y}});
             }
             connectors.insert(id, board);

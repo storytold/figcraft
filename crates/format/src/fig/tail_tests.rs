@@ -1339,3 +1339,42 @@ fn a_labelled_curve_keeps_its_saved_curve_and_its_label_follows() {
     assert_eq!((says.width, says.height), (line_node.width, line_node.height));
     assert_eq!(doc.world_transform(says.id), doc.world_transform(line_node.id));
 }
+
+/// A curve inside a moved and scaled group keeps its saved curve: its control points are in the
+/// group's space, while the group's mapped children are placed in the space around it.
+#[test]
+fn a_curve_in_a_transformed_group_keeps_its_saved_curve() {
+    let mut message = tail_message();
+    let Kv::Array(nodes) = field_mut(&mut message, "nodeChanges").unwrap() else { panic!() };
+    let scaled = o(vec![("m00", f(2.0)), ("m01", f(0.0)), ("m02", f(1000.0)), ("m10", f(0.0)), ("m11", f(2.0)), ("m12", f(50.0))]);
+    let in_group = |id, name: &str, x, y| node(id, Some((80, "!")), "RECTANGLE", name, vec![("size", xy(100.0, 100.0)), ("transform", at(x, y))]);
+    let curve = |id, name: &str, points: Vec<Kv<'static>>| {
+        let mut fields = vec![
+            ("strokePaints", arr(vec![solid(0.0, 0.0, 0.0)])),
+            ("connectorStart", o(vec![("endpointNodeID", g(81)), ("relativePosition", xy(1.0, 0.5))])),
+            ("connectorEnd", o(vec![("endpointNodeID", g(82)), ("relativePosition", xy(0.0, 0.5))])),
+            ("connectorLineStyle", e("CURVED")),
+        ];
+        if !points.is_empty() {
+            fields.push(("connectorBezierControlPoints", arr(points)));
+        }
+        node(id, Some((80, "+")), "CONNECTOR", name, fields)
+    };
+    nodes.extend([
+        node(80, Some((1, "#")), "GROUP", "Group", vec![("size", xy(400.0, 300.0)), ("transform", scaled)]),
+        in_group(81, "A", 0.0, 600.0),
+        in_group(82, "B", 300.0, 800.0),
+        curve(83, "Grouped", vec![xy(250.0, 640.0), xy(250.0, 900.0)]),
+        curve(84, "Grouped plain", vec![]),
+    ]);
+    let (doc, _) = import(&canvas(&schema(), &message), "Grouped curve").unwrap();
+    assert!(matches!(named(&doc, "Group").kind, NodeKind::Group), "{:?}", named(&doc, "Group").kind);
+    let (bent, plain) = (curve_on_page(&doc, "Grouped"), curve_on_page(&doc, "Grouped plain"));
+    assert_eq!((bent[0], bent[3]), (plain[0], plain[3]), "the ends are routed as before");
+    // The saved points on the page, through the group: (1000 + 2·250, 50 + 2·640) and (1500, 50 + 2·900).
+    let (c0, c1) = ((1500.0, 1330.0), (1500.0, 1850.0));
+    let want = curve_middle([bent[0], c0, c1, bent[3]]);
+    let got = curve_middle(bent);
+    assert!((got.0 - want.0).abs() < 1e-6 && (got.1 - want.1).abs() < 1e-6, "{got:?} {want:?}");
+    assert!((got.0 - curve_middle(plain).0).abs() > 10.0, "bent away from the routed curve");
+}
