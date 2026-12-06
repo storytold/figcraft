@@ -362,7 +362,7 @@ pub(super) fn stamp_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let half = STAMP_SIZE / 2.0;
     let doc = s.doc_mut()?;
     // It sticks to the object it lands on (it moves with it).
-    let on = super::derived::stamp_target(doc, page, figcraft_geom::Point::new(x, y), None);
+    let on = figcraft_doc::stamp_target(doc, page, figcraft_geom::Point::new(x, y), None);
     let id = add(doc, page, NodeKind::Frame, stamp.label(), (x - half, y - half), (STAMP_SIZE, STAMP_SIZE), |n| {
         n.fills = vec![Paint::solid(stamp.color())];
         n.corners.radii = [half; 4];

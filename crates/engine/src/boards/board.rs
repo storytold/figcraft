@@ -38,10 +38,21 @@ pub(crate) use connectors::end_handle_at;
 pub use connectors::{END_HANDLE_PX, selected_connector_ends};
 use connectors::{connector_cmd, reattach};
 pub use derived::route;
-pub(crate) use derived::{settle_routes, settle_stamps, settle_text, stamp_target};
+pub(crate) use derived::{settle_routes, settle_stamps, settle_text};
+pub(crate) use figcraft_doc::stamp_target;
 pub use link::web_address;
 pub(crate) use pens::read as read_pens;
 pub use pens::{InkPen, MAX_PENS, active_pen};
+
+/// A board read from another app's file: what the normalize pass keeps on code blocks (plain code
+/// coloured by its language, and its line numbers) is worked out for every block, as none was
+/// edited here yet.
+pub(crate) fn settle_imported(doc: &mut Document) {
+    let blocks: BTreeSet<NodeId> = doc.nodes().filter(|n| matches!(n.board, Some(BoardItem::CodeBlock { .. }))).map(|n| n.id).collect();
+    if !blocks.is_empty() {
+        code::settle_code(doc, &blocks);
+    }
+}
 
 /// The topmost sticky or shape at `p` on `page`, other than `except`, sections and frames looked
 /// into: what a "+" handle dragged onto it joins (#1919).

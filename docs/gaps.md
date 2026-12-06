@@ -718,8 +718,8 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   elbows that go around the objects they join.
 - **Landed (2026-12-06, M12):** plugin widgets work on boards as in design files.
 - **Missing:** timer music, saving your own templates, table row and column
-  grabbers, the mind maps' "+" handles, drag to re-parent and import, washi tape, the code blocks' line numbers and import, audio and huddles, quick-create handles,
-  the stamp wheel, emotes and stickers, `.jam` files
+  grabbers, the mind maps' "+" handles, drag to re-parent and import, washi tape, audio and huddles, quick-create handles,
+  the stamp wheel, emotes and stickers, `.jam` mind maps and export
   ([`boards-parity.md`](boards-parity.md)).
 - **User impact:** boards cover a brainstorm, a retrospective, a flow sketch and a timed, voted
   workshop round.
@@ -729,6 +729,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-06 | minor | Gap 24, #1808: a `.jam` file's code blocks (in their language), stamps (stuck to what they sit on) and tables (rows and cells) come in as native board items, a section as a section; what FigCraft can't hold keeps its layers with a note. Mind maps and `.jam` export are what is left of `.jam` files; estimate unchanged. Tests: `fig::tests::board_items`, `board_imported_code_tests` |
 | 2026-12-06 | minor | Gap 24: plugin widgets on boards, as in design files: inserted from the board toolbar's Actions palette, Plugins ▸ Widgets or `widget.insert`, clicked, typed in, saved and synced; estimate unchanged. Tests: `board_widgets_tests` |
 | 2026-12-04 | minor | Gap 18: window places are restored at the next start (session restore, #173); what is left is wide-gamut colour on screen and the screen-reader tree in other windows, both blocked upstream; estimate and ranking unchanged |
 | 2026-12-03 | minor | Gap 6, #2944: plugins can read the images a document holds: `image.data {image}` or `{ids?, target?, index?}` → `{image, format, width, height, bytes, data}` (base64 of the original file), allowed with read access and bounded by the 16 MB message limit; also through MCP `run_command`. Estimate unchanged. Tests: `image_data_tests`, `refusal_tests::read_only_plugin_can_read_image_bytes` |
