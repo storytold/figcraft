@@ -748,10 +748,10 @@ type Bows = std::collections::HashMap<String, (figcraft_doc::geom::Vec2, usize)>
 /// A curved connector saved with its curve (`connectorBezierControlPoints`: the curve's two control
 /// points, each a point or a `position`, in the connector's parent's space) keeps the curve's
 /// middle, as a curve shaped by hand does (`ConnectorPath::Bow`): the shared mapper routed it as a
-/// board connector, and the routed curve is bent until its middle is the saved curve's. Only while
-/// the saved curve still leaves the start's side and arrives at the end's, and only on a line the
-/// router drew (a labelled connector, or one drawn from its saved snapshot, is left as it is); any
-/// other or damaged list leaves the routed curve.
+/// board connector, and the routed curve is bent until its middle is the saved curve's (a label
+/// moves with it). Only while the saved curve, and the bent one, still leave the start's side and
+/// arrive at the end's, and only on a line the router drew (one drawn from its saved snapshot is
+/// left as it is); any other or damaged list leaves the routed curve.
 fn saved_curves(msg: &Kv, json: &mut Value) -> Bows {
     let Some(changes) = msg.get("nodeChanges") else { return Bows::new() };
     let saved: std::collections::HashMap<String, [Point; 2]> = changes
@@ -764,25 +764,53 @@ fn saved_curves(msg: &Kv, json: &mut Value) -> Bows {
     if saved.is_empty() {
         return bows;
     }
-    // A connector mapped to anything but its line (a labelled one's frame) is left as it is.
-    let mut framed = std::collections::HashSet::new();
     each_layer(json, &mut |layer| {
-        if layer["type"] != "VECTOR"
-            && let Some(o) = layer_origin(layer).filter(|o| saved.contains_key(*o))
-        {
-            framed.insert(o.to_owned());
-        }
-    });
-    each_layer(json, &mut |layer| {
-        let Some(o) = layer_origin(layer).filter(|o| !framed.contains(*o)).map(str::to_owned) else { return };
-        if layer["type"] != "VECTOR" {
-            return;
-        }
-        if let Some(d) = saved.get(&o).and_then(|c| bend_curve(layer, *c)) {
+        let Some((o, c)) = layer_origin(layer).and_then(|o| Some((o.to_owned(), *saved.get(o)?))) else { return };
+        let d = match layer["type"].as_str() {
+            Some("VECTOR") => bend_curve(layer, c),
+            Some("FRAME") => bend_labelled(layer, c),
+            _ => None,
+        };
+        if let Some(d) = d {
             bows.entry(o).or_insert((d, 0)).1 += 1;
         }
     });
     bows
+}
+
+/// [`bend_curve`] for a labelled connector, a frame holding its line (first) and its label (the
+/// text and its background) centred on the line's middle: the label moves with the middle, and
+/// the frame fits the bent line again. Returns how far the middle moved, in the frame's parent's
+/// space; `None`, untouched, for anything else.
+fn bend_labelled(frame: &mut Value, c: [Point; 2]) -> Option<figcraft_doc::geom::Vec2> {
+    let id = frame.get("id")?.as_str()?.to_owned();
+    let frame_t = rest_affine(frame.get("relativeTransform")?)?;
+    if frame_t.determinant().abs() < 1e-12 {
+        return None;
+    }
+    let children = frame.get_mut("children")?.as_array_mut()?;
+    let (line, label) = children.split_first_mut()?;
+    let is_line = line["type"] == "VECTOR"
+        && line.get("id").and_then(Value::as_str).is_some_and(|l| l.strip_prefix(id.as_str()).is_some_and(|l| l.starts_with(';')));
+    // Every other layer is part of the label, and can be moved with it.
+    if !is_line || label.iter().any(|l| l.get("relativeTransform").and_then(rest_affine).is_none()) {
+        return None;
+    }
+    let to_frame = frame_t.inverse();
+    let d = bend_curve(line, [to_frame * c[0], to_frame * c[1]])?;
+    let line_t = rest_affine(line.get("relativeTransform")?)?;
+    let (w, h) = (line.get("size")?.get("x")?.as_f64()?, line.get("size")?.get("y")?.as_f64()?);
+    // The frame's new box is the line's, so its layers move back by the line's place in it.
+    let b = figcraft_doc::geom::transform_rect_bbox(line_t, figcraft_doc::geom::Rect::new(0.0, 0.0, w, h));
+    let back = Affine::translate((-b.x0, -b.y0));
+    line["relativeTransform"] = rest_matrix(back * line_t);
+    for l in label.iter_mut() {
+        let t = rest_affine(&l["relativeTransform"])?;
+        l["relativeTransform"] = rest_matrix(back * Affine::translate(d) * t);
+    }
+    frame["relativeTransform"] = rest_matrix(frame_t * Affine::translate((b.x0, b.y0)));
+    frame["size"] = serde_json::json!({"x": b.width(), "y": b.height()});
+    Some(frame_t * d.to_point() - frame_t * Point::ZERO)
 }
 
 /// A saved curve's two control points: exactly two finite points, each `{x, y}` or `{position}`.
@@ -832,8 +860,10 @@ fn bend_curve(layer: &mut Value, c: [Point; 2]) -> Option<figcraft_doc::geom::Ve
     }
     let from_parent = to_parent.inverse();
     let (q0, q1) = (from_parent * c[0], from_parent * c[1]);
-    // It leaves the start's side and arrives at the end's: out of each side, not along or into it.
-    if (ta != Vec2::ZERO && (q0 - p0).dot(ta) <= 0.0) || (tb != Vec2::ZERO && (q1 - p1).dot(tb) <= 0.0) {
+    // A curve through `a` and `b` leaves the start's side and arrives at the end's: out of each
+    // side, not along or into it.
+    let by_sides = |a: Point, b: Point| (ta == Vec2::ZERO || (a - p0).dot(ta) > 0.0) && (tb == Vec2::ZERO || (b - p1).dot(tb) > 0.0);
+    if !by_sides(q0, q1) {
         return None;
     }
     let middle = |a: Point, b: Point| ((p0.to_vec2() + (a.to_vec2() + b.to_vec2()) * 3.0 + p1.to_vec2()) / 8.0).to_point();
@@ -841,6 +871,10 @@ fn bend_curve(layer: &mut Value, c: [Point; 2]) -> Option<figcraft_doc::geom::Ve
     // Both control points moved by d move the middle by 3/4 of d (as a curve bent by hand).
     let pull = d * (4.0 / 3.0);
     let curve = CubicBez::new(p0, p0 + ta + pull, p1 + tb + pull, p1);
+    // The bent curve draws by the sides too, or the saved one can't be kept as one bend.
+    if !by_sides(curve.p1, curve.p2) {
+        return None;
+    }
     let b = curve.bounding_box();
     let at = Vec2::new(b.x0, b.y0);
     let pts = [curve.p0 - at, curve.p1 - at, curve.p2 - at, curve.p3 - at];

@@ -1291,15 +1291,51 @@ fn a_curve_whose_saved_points_dont_fit_is_routed_here() {
             saved_curve(70, "One", vec![xy(250.0, 640.0)]),
             saved_curve(71, "Three", vec![xy(250.0, 640.0), xy(250.0, 900.0), xy(260.0, 900.0)]),
             saved_curve(73, "Huge", vec![xy(1e30, 640.0), xy(250.0, 900.0)]),
+            // Each saved point is on its side's way out, but one bend through the saved curve's
+            // middle would arrive at B's left side from inside B.
+            saved_curve(74, "Lopsided", vec![xy(600.0, 640.0), xy(250.0, 900.0)]),
         ],
     );
     let (doc, warnings) = import(&canvas(&schema(), &message), "Unfit curves").unwrap();
     let plain = curve_on_page(&doc, "Plain");
     let (x, y) = curve_middle(plain);
     assert!((x - 200.0).abs() < 1e-6 && (y - 750.0).abs() < 1e-6, "the routed curve: ({x}, {y})");
-    for name in ["Backwards", "Along", "Inside", "One", "Three", "Huge"] {
+    for name in ["Backwards", "Along", "Inside", "One", "Three", "Huge", "Lopsided"] {
         assert_eq!(curve_on_page(&doc, name), plain, "{name} is routed as one without a saved curve");
     }
-    // The seven here and the fixture's own Link.
-    assert!(warnings.iter().any(|w| w.contains("are routed afresh (×8)")), "{warnings:?}");
+    // The eight here and the fixture's own Link.
+    assert!(warnings.iter().any(|w| w.contains("are routed afresh (×9)")), "{warnings:?}");
+}
+
+/// [`saved_curve`] with label `text`.
+fn labelled_curve(id: u64, name: &str, text: &str, points: Vec<Kv<'static>>) -> Kv<'static> {
+    let mut c = saved_curve(id, name, points);
+    let Kv::Object(fields) = &mut c else { panic!() };
+    fields.extend([("textData", text_data(text)), ("fontSize", f(20.0))]);
+    c
+}
+
+/// A labelled curved connector saved with its curve keeps it too: its line bends through the
+/// saved curve's middle, its label stays centred there, and the frame holding them fits the line.
+#[test]
+fn a_labelled_curve_keeps_its_saved_curve_and_its_label_follows() {
+    let mut message = tail_message();
+    let Kv::Array(nodes) = field_mut(&mut message, "nodeChanges").unwrap() else { panic!() };
+    boxes_and(nodes, vec![labelled_curve(66, "Says", "yes", vec![xy(250.0, 640.0), xy(250.0, 900.0)])]);
+    let (doc, _) = import(&canvas(&schema(), &message), "Labelled curve").unwrap();
+    let line = curve_on_page(&doc, "Says line");
+    assert_eq!((line[0], line[3]), ((104.0, 650.0), (296.0, 850.0)));
+    let (x, y) = curve_middle(line);
+    assert!((x - 237.5).abs() < 1e-6 && (y - 765.0).abs() < 1e-6, "({x}, {y})");
+    // The label and its background are centred on the bent line's middle.
+    let centre = |n: &figcraft_doc::Node| doc.world_transform(n.id) * figcraft_doc::geom::Point::new(n.width / 2.0, n.height / 2.0);
+    let says = named(&doc, "Says");
+    for kid in &says.children[1..] {
+        let c = centre(doc.node(*kid).unwrap());
+        assert!((c.x - 237.5).abs() < 0.5 && (c.y - 765.0).abs() < 0.5, "{c:?}");
+    }
+    // The frame is the line's box.
+    let line_node = named(&doc, "Says line");
+    assert_eq!((says.width, says.height), (line_node.width, line_node.height));
+    assert_eq!(doc.world_transform(says.id), doc.world_transform(line_node.id));
 }

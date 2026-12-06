@@ -832,6 +832,12 @@ fn a_jam_curve_keeps_its_saved_bend_and_follows_its_ends() {
                 box_at(61, "B", 300.0, 800.0),
                 curve(62, "Bent", vec![xy(250.0, 640.0), xy(250.0, 900.0)]),
                 curve(63, "Damaged", vec![xy(250.0, 640.0)]),
+                {
+                    let mut c = curve(64, "Says", vec![xy(250.0, 640.0), xy(250.0, 900.0)]);
+                    let Kv::Object(fields) = &mut c else { panic!() };
+                    fields.extend([("textData", o(vec![("characters", s("yes"))])), ("fontSize", f(20.0))]);
+                    c
+                },
             ]),
         ),
         ("blobs", arr(vec![o(vec![("bytes", Kv::Bytes(triangle_blob()))])])),
@@ -872,4 +878,12 @@ fn a_jam_curve_keeps_its_saved_bend_and_follows_its_ends() {
 
     let Some(BoardItem::Connector(damaged)) = &named(&doc, "Damaged").board else { panic!("still a board connector") };
     assert_eq!(damaged.path, None, "a damaged list leaves it routed by itself");
+
+    // A labelled one keeps the same bend, and its label sits on the bent line's middle.
+    let says = named(&doc, "Says");
+    let Some(BoardItem::Connector(labelled)) = &says.board else { panic!("{:?}", says.board) };
+    assert_eq!(labelled.path, c.path);
+    let label = doc.nodes().find(|n| matches!(n.board, Some(BoardItem::Label { connector }) if connector == says.id)).expect("a board label");
+    let centre = doc.world_transform(label.id) * Point::new(label.width / 2.0, label.height / 2.0);
+    assert!((centre - Point::new(237.5, 765.0)).hypot() < 0.5, "{centre:?}");
 }
