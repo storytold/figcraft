@@ -1,0 +1,230 @@
+//! Editing colour calculations in the Local variables window: a colour cell's calculation button
+//! makes one, a calculation's cell opens its editor, and the editor switches between Alpha and
+//! Mix, picks what they read (a variable, or a colour for a mix) and sets opacity or amount, each
+//! change one undo step through `variable.set`. A loop is refused with the engine's message.
+
+use egui::accesskit::{Node, Role, Toggled};
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, pos2};
+use figcraft_color::Color;
+use figcraft_doc::{ColorOperand, VariableValue};
+use figcraft_engine::Session;
+use serde_json::json;
+
+use crate::layers_drag_tests::Ui;
+use crate::live_tests::{flat, text_center};
+
+/// The window open on collection Theme of colours ink (blue), paper (white) and accent (red).
+fn window() -> Ui {
+    let mut s = Session::new();
+    s.execute("variable.createCollection", &json!({"name": "Theme"})).unwrap();
+    for (n, c) in [("ink", "#0000FF"), ("paper", "#FFFFFF"), ("accent", "#FF0000")] {
+        s.execute("variable.create", &json!({"collection": "Theme", "name": n, "type": "color", "value": c})).unwrap();
+    }
+    let mut u = Ui::new(s);
+    u.ctx.enable_accesskit();
+    u.app.ui.variables = Some(Default::default());
+    for _ in 0..10 {
+        u.frame(vec![]);
+    }
+    u
+}
+
+fn id_of(u: &Ui, name: &str) -> String {
+    u.app.session.doc().unwrap().variables.get(name).unwrap().id.clone()
+}
+
+/// `name`'s value in the collection's only mode.
+fn value(u: &Ui, name: &str) -> VariableValue {
+    let doc = u.app.session.doc().unwrap();
+    doc.variables.get(name).unwrap().values.values().next().unwrap().clone()
+}
+
+/// The colour `name` shows.
+fn shows(u: &Ui, name: &str) -> Color {
+    let doc = u.app.session.doc().unwrap();
+    match doc.variables.resolve(&doc.variables.get(name).unwrap().id, &Default::default()) {
+        Some(VariableValue::Color(c)) => c,
+        other => panic!("{name} shows {other:?}"),
+    }
+}
+
+/// The middle of each AccessKit node passing `keep`, top to bottom.
+fn nodes(u: &mut Ui, keep: impl Fn(&Node) -> bool) -> Vec<Pos2> {
+    u.frame(vec![]);
+    let out = u.frame_output(vec![]);
+    let tree = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let mut at: Vec<Pos2> = tree
+        .iter()
+        .map(|(_, n)| n)
+        .filter(|n| keep(n))
+        .filter_map(|n| n.bounds())
+        .map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+        .collect();
+    at.sort_by(|a, b| a.y.total_cmp(&b.y));
+    at
+}
+
+fn node(u: &mut Ui, what: &str, keep: impl Fn(&Node) -> bool) -> Pos2 {
+    *nodes(u, keep).first().unwrap_or_else(|| panic!("no {what}"))
+}
+
+fn click(u: &mut Ui, p: Pos2) {
+    u.frame(vec![Event::PointerMoved(p)]);
+    for pressed in [true, false] {
+        u.frame(vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+    }
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+}
+
+fn press(u: &mut Ui, key: Key) {
+    for pressed in [true, false] {
+        u.frame(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]);
+    }
+}
+
+/// Open the dropdown showing `shown` (the topmost of several) and pick `item` in its menu.
+fn pick(u: &mut Ui, shown: &str, item: &str) {
+    let p = node(u, &format!("dropdown showing {shown}"), |n| n.role() == Role::ComboBox && n.value() == Some(shown));
+    click(u, p);
+    let p = node(u, &format!("menu item {item}"), |n| n.role() == Role::MenuItem && n.label() == Some(item));
+    click(u, p);
+}
+
+/// Type `text` into the percentage field named `name` and press Enter.
+fn type_percent(u: &mut Ui, name: &str, text: &str) {
+    // The editor's field: the one nearest its Mix choice (the Design panel has an Opacity too).
+    let mix = node(u, "the Mix choice", |n| n.label() == Some("Mix") && n.role() == Role::Button);
+    let fields = nodes(u, |n| n.label() == Some(name) && n.role() != Role::Button);
+    let p = *fields.iter().min_by(|a, b| a.distance(mix).total_cmp(&b.distance(mix))).unwrap_or_else(|| panic!("no {name} field"));
+    click(u, p);
+    u.frame(vec![Event::Text(text.into())]);
+    press(u, Key::Enter);
+    u.frame(vec![]);
+}
+
+fn undo(u: &mut Ui) {
+    u.app.session.execute("edit.undo", &json!({})).unwrap();
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+}
+
+fn editing(u: &Ui) -> bool {
+    u.app.ui.variables.as_ref().unwrap().calc.is_some()
+}
+
+/// Hover accent's value cell and click its calculation button.
+fn create_calculation(u: &mut Ui) {
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    let hex = text_center(&shapes, "FF0000");
+    u.frame(vec![Event::PointerMoved(hex)]);
+    let p = node(u, "Create calculation button", |n| n.label() == Some("Create calculation"));
+    click(u, p);
+}
+
+fn close(a: Color, b: Color) -> bool {
+    [(a.r, b.r), (a.g, b.g), (a.b, b.b), (a.a, b.a)].iter().all(|(x, y)| (x - y).abs() < 1e-3)
+}
+
+#[test]
+fn a_mix_is_created_and_edited_from_the_panel() {
+    let mut u = window();
+    let red = shows(&u, "accent");
+    create_calculation(&mut u);
+    // A mix of the colour with itself: the same colour, ready to edit.
+    let VariableValue::ColorMix { from: ColorOperand::Literal { .. }, to: ColorOperand::Literal { .. }, .. } = value(&u, "accent") else {
+        panic!("a mix of two colours, got {:?}", value(&u, "accent"))
+    };
+    assert!(close(shows(&u, "accent"), red));
+    assert!(editing(&u), "the editor opened");
+
+    // From reads ink; the amount is typed as a percentage.
+    pick(&mut u, "Colour", "ink");
+    let ink = id_of(&u, "ink");
+    let VariableValue::ColorMix { from: ColorOperand::Variable { variable }, t, .. } = value(&u, "accent") else { panic!("still a mix") };
+    assert_eq!(variable, ink);
+    assert_eq!(t, 0.5);
+    type_percent(&mut u, "Amount", "25");
+    let VariableValue::ColorMix { t, .. } = value(&u, "accent") else { panic!("still a mix") };
+    assert!((t - 0.25).abs() < 1e-6, "{t}");
+    // Three quarters ink, a quarter red: the swatch follows.
+    assert!(close(shows(&u, "accent"), Color::new(0.25, 0.0, 0.75, 1.0)), "{:?}", shows(&u, "accent"));
+
+    // To's colour is typed as hex.
+    let p = node(&mut u, "the To colour", |n| n.role() == Role::TextInput && n.value() == Some("FF0000"));
+    click(&mut u, p);
+    u.frame(vec![Event::Text("00FF00".into())]);
+    press(&mut u, Key::Enter);
+    u.frame(vec![]);
+    assert!(close(shows(&u, "accent"), Color::new(0.0, 0.25, 0.75, 1.0)), "{:?}", shows(&u, "accent"));
+
+    // Each change was one undo step: back to red mixed with ink, then to the first mix.
+    undo(&mut u);
+    assert!(close(shows(&u, "accent"), Color::new(0.25, 0.0, 0.75, 1.0)));
+    undo(&mut u);
+    undo(&mut u);
+    assert!(close(shows(&u, "accent"), red));
+    assert!(matches!(value(&u, "accent"), VariableValue::ColorMix { .. }));
+    // Undoing the creation leaves the colour, and the editor closes.
+    undo(&mut u);
+    assert_eq!(value(&u, "accent"), VariableValue::Color(red));
+    assert!(!editing(&u));
+}
+
+#[test]
+fn an_alpha_is_chosen_and_edited_from_the_panel() {
+    let mut u = window();
+    create_calculation(&mut u);
+    pick(&mut u, "Colour", "ink");
+    // Alpha keeps the variable the mix read, at 50%.
+    let p = node(&mut u, "the Alpha choice", |n| n.label() == Some("Alpha") && n.toggled() == Some(Toggled::False));
+    click(&mut u, p);
+    let (ink, paper) = (id_of(&u, "ink"), id_of(&u, "paper"));
+    assert_eq!(value(&u, "accent"), VariableValue::ColorAlpha { variable: ink, opacity: 0.5 });
+
+    pick(&mut u, "ink", "paper");
+    assert_eq!(value(&u, "accent"), VariableValue::ColorAlpha { variable: paper.clone(), opacity: 0.5 });
+    type_percent(&mut u, "Opacity", "30");
+    let VariableValue::ColorAlpha { variable, opacity } = value(&u, "accent") else { panic!("still an alpha") };
+    assert_eq!(variable, paper);
+    assert!((opacity - 0.3).abs() < 1e-6, "{opacity}");
+    assert!(close(shows(&u, "accent"), Color::new(1.0, 1.0, 1.0, 0.3)), "{:?}", shows(&u, "accent"));
+    undo(&mut u);
+    assert_eq!(value(&u, "accent"), VariableValue::ColorAlpha { variable: paper, opacity: 0.5 });
+}
+
+#[test]
+fn a_calculation_that_would_loop_is_refused_with_the_engines_message() {
+    let mut u = window();
+    let (ink, paper) = (id_of(&u, "ink"), id_of(&u, "paper"));
+    let mode = u.app.session.doc().unwrap().variables.get("ink").unwrap().values.keys().next().unwrap().clone();
+    // ink reads paper, which reads accent: accent can't read ink.
+    for (v, src) in [(&paper, "accent"), (&ink, "paper")] {
+        u.app.session.execute("variable.set", &json!({"variable": v, "mode": mode, "value": {"alpha": {"variable": src, "opacity": 0.5}}})).unwrap();
+    }
+    create_calculation(&mut u);
+    let before = value(&u, "accent");
+    pick(&mut u, "Colour", "ink");
+    assert_eq!(value(&u, "accent"), before, "the loop was refused");
+    let error = u.app.ui.last_error.clone().unwrap_or_default();
+    assert!(error.contains("the colour calculation would refer back to itself"), "{error}");
+}
+
+#[test]
+fn a_calculations_cell_opens_its_editor() {
+    let mut u = window();
+    let mode = u.app.session.doc().unwrap().variables.get("ink").unwrap().values.keys().next().unwrap().clone();
+    let accent = id_of(&u, "accent");
+    u.app
+        .session
+        .execute("variable.set", &json!({"variable": accent, "mode": mode, "value": {"alpha": {"variable": "paper", "opacity": 0.5}}}))
+        .unwrap();
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    let p = text_center(&shapes, "α 50% · paper");
+    click(&mut u, p);
+    assert!(editing(&u));
+    let shown = nodes(&mut u, |n| n.role() == Role::ComboBox && n.value() == Some("paper"));
+    assert_eq!(shown.len(), 1, "the editor shows the variable it reads");
+}
