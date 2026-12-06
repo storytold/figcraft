@@ -10,7 +10,7 @@ use serde_json::json;
 
 use crate::board_ui_tests::{board, click, mind_map, select};
 use crate::layers_drag_tests::Ui;
-use crate::mind_handles::handle_id;
+use crate::mind_handles::{SIBLING, handle_id};
 
 /// Where the "+" for a way shows, if it does.
 fn handle(u: &Ui, side: &str) -> Option<Rect> {
@@ -92,4 +92,54 @@ fn clicking_a_handle_adds_a_child_there_and_types_in_it() {
     u.app.run("edit.undo", json!({})).unwrap();
     u.frame(vec![]);
     assert_eq!(u.app.session.doc().unwrap().ids().count(), count, "one undo takes it away");
+}
+
+/// The node the selection is in (while typing, the selection is the node's text).
+fn selected_node(u: &Ui) -> NodeId {
+    let sel = u.app.session.selection().first().copied().expect("a selection");
+    figcraft_engine::board::owner_of_text(u.app.session.doc().unwrap(), sel).unwrap_or(sel)
+}
+
+#[test]
+fn a_child_node_also_shows_a_sibling_handle_where_its_next_sibling_goes() {
+    let mut u = board();
+    let (root, kids, _) = mind_map(&mut u);
+    select(&mut u, &[root]);
+    assert!(handle(&u, SIBLING).is_none(), "the first node has no siblings");
+    // A child of a map growing right: a child handle on its right and a sibling handle below.
+    select(&mut u, &[kids[0]]);
+    let r = screen_box(&u, kids[0]);
+    let child = handle(&u, "right").expect("the child handle");
+    let sib = handle(&u, SIBLING).expect("the sibling handle");
+    assert!(sib.min.y > r.max.y && (sib.center().x - r.center().x).abs() < 1.0, "{sib:?} under {r:?}");
+    assert!(!sib.intersects(child), "two handles apart");
+    u.ctx.enable_accesskit();
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+    assert!(nodes.iter().any(|(_, n)| n.label().is_some_and(|l| l.starts_with("Add a sibling topic"))), "named for what it adds");
+    // A click adds a sibling right after it, below it, and types in it; one undo takes it away.
+    let count = u.app.session.doc().unwrap().ids().count();
+    click(&mut u, sib.center());
+    let new = selected_node(&u);
+    assert_eq!(parent(&u, new), Some(root), "a sibling, not a child");
+    let next = |u: &Ui, n| figcraft_engine::board::mind_sibling(u.app.session.doc().unwrap(), n, 1);
+    assert_eq!(next(&u, kids[0]), Some(new), "right after the node");
+    assert_eq!(next(&u, new), Some(kids[1]), "before the node's next sibling");
+    assert!(screen_box(&u, new).min.y > screen_box(&u, kids[0]).max.y, "below the node");
+    let te = u.app.session.ds().unwrap().text_edit.clone().expect("typing");
+    assert_eq!(figcraft_engine::board::owner_of_text(u.app.session.doc().unwrap(), te.id), Some(new), "typing in the new node");
+    u.app.run("edit.undo", json!({})).unwrap();
+    u.frame(vec![]);
+    assert_eq!(u.app.session.doc().unwrap().ids().count(), count, "one undo takes it away");
+    // An org chart's: the child handle below, the sibling handle on its right adds one to its right.
+    layout(&mut u, root, "down");
+    select(&mut u, &[kids[0]]);
+    let r = screen_box(&u, kids[0]);
+    assert!(handle(&u, "down").is_some_and(|h| h.min.y > r.max.y), "the child handle below");
+    let sib = handle(&u, SIBLING).expect("the sibling handle");
+    assert!(sib.min.x > r.max.x && (sib.center().y - r.center().y).abs() < 1.0, "{sib:?} right of {r:?}");
+    click(&mut u, sib.center());
+    let new = selected_node(&u);
+    assert_eq!(parent(&u, new), Some(root));
+    assert!(screen_box(&u, new).min.x > screen_box(&u, kids[0]).max.x, "right of the node");
+    assert!(screen_box(&u, new).max.x < screen_box(&u, kids[1]).min.x, "before its next sibling");
 }

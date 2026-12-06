@@ -104,14 +104,24 @@ fn end_pick(ctx: &egui::Context) {
     ctx.data_mut(|d| d.remove::<Pick>(pick_id()));
 }
 
-/// A "+" handle centred on `c`: filled with the accent while `hot` (hovered or dragged).
-pub(crate) fn paint_plus(p: &egui::Painter, c: Pos2, hot: bool, t: &Tokens, accent: Color32) {
+/// A round handle centred on `c`, filled with the accent while `hot` (hovered, focused or
+/// dragged); returns the ink its glyph is drawn in.
+pub(crate) fn paint_disc(p: &egui::Painter, c: Pos2, hot: bool, t: &Tokens, accent: Color32) -> Stroke {
     p.circle_filled(c, RADIUS, if hot { accent } else { t.panel });
     p.circle_stroke(c, RADIUS, Stroke::new(1.0, if hot { accent } else { t.border }));
-    let ink = Stroke::new(1.5, if hot { Color32::WHITE } else { t.text_secondary });
-    let arm = RADIUS * 0.45;
+    Stroke::new(1.5, if hot { Color32::WHITE } else { t.text_secondary })
+}
+
+/// A "+" with arms `arm` long centred on `c`.
+pub(crate) fn paint_cross(p: &egui::Painter, c: Pos2, arm: f32, ink: Stroke) {
     p.line_segment([c - vec2(arm, 0.0), c + vec2(arm, 0.0)], ink);
     p.line_segment([c - vec2(0.0, arm), c + vec2(0.0, arm)], ink);
+}
+
+/// A "+" handle centred on `c`.
+pub(crate) fn paint_plus(p: &egui::Painter, c: Pos2, hot: bool, t: &Tokens, accent: Color32) {
+    let ink = paint_disc(p, c, hot, t, accent);
+    paint_cross(p, c, RADIUS * 0.45, ink);
 }
 
 /// The centre of the "+" for `side` of the object's screen box `r`.

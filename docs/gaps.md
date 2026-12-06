@@ -718,7 +718,9 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   elbows that go around the objects they join.
 - **Landed (2026-12-06, M12):** plugin widgets work on boards as in design files.
 - **Landed (2026-12-06, M12):** a "+" handle beside a selected mind map node, on each side its
-  children grow on, adds a child there and types in it (`board.mindMapAdd {side}`, #2226).
+  children grow on, adds a child there and types in it (`board.mindMapAdd {side}`, #2226); a
+  sibling handle under a node other than the first (right of it in an org chart) adds its next
+  sibling and types in it.
 - **Missing:** timer music, saving your own templates, table row and column
   grabbers, the mind maps' drag to re-parent and import, washi tape, the code blocks' line numbers and import, audio and huddles, quick-create handles,
   the stamp wheel, emotes and stickers, `.jam` files
@@ -731,7 +733,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-06 | minor | Gap 24: "+" handles on mind map nodes add a child on the side they show (`board.mindMapAdd {side}`, #2226); estimate unchanged. Tests: `mind_map_handle_tests`, `mind_map_handle_ui_tests` |
+| 2026-12-06 | minor | Gap 24: "+" handles on mind map nodes add a child on the side they show (`board.mindMapAdd {side}`, #2226), and a sibling handle adds the next sibling; estimate unchanged. Tests: `mind_map_handle_tests`, `mind_map_handle_ui_tests` |
 | 2026-12-06 | minor | Gap 24: plugin widgets on boards, as in design files: inserted from the board toolbar's Actions palette, Plugins ▸ Widgets or `widget.insert`, clicked, typed in, saved and synced; estimate unchanged. Tests: `board_widgets_tests` |
 | 2026-12-04 | minor | Gap 18: window places are restored at the next start (session restore, #173); what is left is wide-gamut colour on screen and the screen-reader tree in other windows, both blocked upstream; estimate and ranking unchanged |
 | 2026-12-03 | minor | Gap 6, #2944: plugins can read the images a document holds: `image.data {image}` or `{ids?, target?, index?}` → `{image, format, width, height, bytes, data}` (base64 of the original file), allowed with read access and bounded by the 16 MB message limit; also through MCP `run_command`. Estimate unchanged. Tests: `image_data_tests`, `refusal_tests::read_only_plugin_can_read_image_bytes` |

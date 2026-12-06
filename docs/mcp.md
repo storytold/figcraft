@@ -827,6 +827,7 @@ one undo step and returns the ids it made:
   `side` picks a child's way, as the "+" handles beside a node do: a node's own way, a first node's
   right or left unless its map is an org chart, any way for a first node with no children; another
   way, a `side` that isn't one of those strings, or `side` with `relation: sibling`, is refused.
+  `relation: sibling` is what a node's sibling handle runs (under it; right of it in an org chart).
 - `board.mindMapLayout {id?, layout: right|left|both|down}` → `{id, layout}`: the sides of its first
   node the map of the given (or selected, or edited) node grows on, or `down` from it as an org chart
   (`id` in the result: the first node). An org chart has a row per level under its parent and
