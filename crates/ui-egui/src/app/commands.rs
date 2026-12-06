@@ -77,11 +77,7 @@ impl FigApp {
     pub fn run_user(&mut self, id: &str, params: Value) -> Option<Value> {
         match self.run_command(id, &params) {
             Ok(result) => {
-                import_report::capture(self, id, &params, &result);
-                missing_fonts::check_later(self, id, Some(&result));
-                if result.get("retryWithHigherFigLimits").and_then(Value::as_bool) == Some(true) {
-                    import_report::offer_retry(self, id, params, true);
-                }
+                self.user_ran(id, params, &result);
                 Some(result)
             }
             Err(error) => {
@@ -90,6 +86,23 @@ impl FigApp {
                 }
                 None
             }
+        }
+    }
+
+    /// [`run_user`](Self::run_user) that hands its error back instead of showing it, for a caller
+    /// that has something else to fall back on.
+    pub(crate) fn try_run_user(&mut self, id: &str, params: Value) -> figcraft_engine::Result<Value> {
+        let result = self.run_command(id, &params)?;
+        self.user_ran(id, params, &result);
+        Ok(result)
+    }
+
+    /// What follows a user's command that worked: the import report, missing fonts, a retry offer.
+    fn user_ran(&mut self, id: &str, params: Value, result: &Value) {
+        import_report::capture(self, id, &params, result);
+        missing_fonts::check_later(self, id, Some(result));
+        if result.get("retryWithHigherFigLimits").and_then(Value::as_bool) == Some(true) {
+            import_report::offer_retry(self, id, params, true);
         }
     }
 

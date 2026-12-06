@@ -469,6 +469,8 @@ impl FigApp {
             self.panels_unsaved = false;
             self.services.save_prefs(&self.session.prefs);
         }
+        // First: Escape during a drag in the Local variables window ends the drag, and nothing else.
+        crate::variables_panel::keys(self, &ctx);
         // Before the shortcuts: keys the hovered pane's prototype uses don't reach the editor, and
         // the arrows step through comment threads with the Comment tool.
         present::show_pane(self, &ctx);
