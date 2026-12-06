@@ -798,15 +798,17 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// The `board` field (a FigCraft extension): what the object is on a board. A sticky or shape
-    /// is set at once, a connector (a vector) or a connector's label (a frame) once every layer is
-    /// in and what it names can be found; anything else, or junk, is ignored with a warning.
+    /// The `board` field (a FigCraft extension): what the object is on a board. A sticky, shape,
+    /// code block (`language`) or table is set at once; a connector (a vector), a connector's label
+    /// (a frame) or a stamp (a frame, `stamp` its kind) once every layer is in and what it names or
+    /// sits on can be found; anything else, or junk, is ignored with a warning.
     fn board_item(&mut self, n: &mut Node, b: &'a Value) {
         // A sticky or shape is a frame holding its layers: on anything else it is ignored.
         let frame = n.kind.is_frame_like();
         let pending = match text(b, "type") {
             Some("connector") => matches!(n.kind, NodeKind::Vector { .. }),
             Some("label") => frame,
+            Some("stamp") => frame && text(b, "stamp").and_then(figcraft_doc::Stamp::from_id).is_some(),
             _ => false,
         };
         if pending {
@@ -821,6 +823,10 @@ impl<'a> Ctx<'a> {
             Some("shape") if frame => {
                 text(b, "shape").and_then(figcraft_doc::BoardShape::from_id).map(|shape| figcraft_doc::BoardItem::Shape { shape })
             }
+            Some("codeBlock") if frame => {
+                text(b, "language").and_then(figcraft_doc::CodeLanguage::from_id).map(|language| figcraft_doc::BoardItem::CodeBlock { language })
+            }
+            Some("table") if frame => Some(figcraft_doc::BoardItem::Table),
             _ => None,
         };
         match item {
@@ -835,10 +841,13 @@ impl<'a> Ctx<'a> {
     /// on the layer, as fractions of its box) or a page point `{x, y}`; `routing` is straight,
     /// elbow or curved. One whose ends don't resolve is ignored with a warning (it stays a vector).
     /// A label's `connector` is the REST id of a connector beside it; labels resolve after every
-    /// connector, and one whose connector isn't one is ignored with a warning.
+    /// connector, and one whose connector isn't one is ignored with a warning. A stamp sits on the
+    /// topmost layer beside it under its middle, as one placed here does, or else on the sticky or
+    /// shape it is in.
     fn resolve_boards(&mut self) {
-        let (labels, connectors): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut self.pending_boards).into_iter().partition(|(_, b)| text(b, "type") == Some("label"));
+        let (stamps, pending): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.pending_boards).into_iter().partition(|(_, b)| text(b, "type") == Some("stamp"));
+        let (labels, connectors): (Vec<_>, Vec<_>) = pending.into_iter().partition(|(_, b)| text(b, "type") == Some("label"));
         for (id, b) in connectors {
             let end = |e: &Value| -> Option<figcraft_doc::End> {
                 let Some(rest_id) = text(e, "node") else {
@@ -866,6 +875,27 @@ impl<'a> Ctx<'a> {
                 c.is_some_and(|c| matches!(c.board, Some(figcraft_doc::BoardItem::Connector(_))) && c.parent == label.and_then(|l| l.parent))
             });
             self.set_board(id, connector.map(|connector| figcraft_doc::BoardItem::Label { connector }));
+        }
+        // Every stamp first, so one stamp never takes another for what it sits on.
+        let stamps: Vec<_> = stamps.into_iter().filter_map(|(id, b)| Some((id, text(b, "stamp").and_then(figcraft_doc::Stamp::from_id)?))).collect();
+        for &(id, stamp) in &stamps {
+            if let Some(n) = self.doc.node_mut(id) {
+                n.board = Some(figcraft_doc::BoardItem::Stamp { stamp, author: String::new(), on: None });
+            }
+        }
+        for (id, _) in stamps {
+            let doc = &self.doc;
+            let Some(parent) = doc.node(id).and_then(|n| n.parent) else { continue };
+            let middle = doc.world_bounds(id).map(|b| b.center());
+            let on = middle.and_then(|p| figcraft_doc::stamp_target(doc, parent, p, Some(id))).or_else(|| {
+                doc.node(parent)
+                    .and_then(|p| p.board.as_ref())
+                    .is_some_and(|b| matches!(b, figcraft_doc::BoardItem::Sticky { .. } | figcraft_doc::BoardItem::Shape { .. }))
+                    .then_some(parent)
+            });
+            if let Some(figcraft_doc::BoardItem::Stamp { on: slot, .. }) = self.doc.node_mut(id).and_then(|n| n.board.as_mut()) {
+                *slot = on;
+            }
         }
     }
 

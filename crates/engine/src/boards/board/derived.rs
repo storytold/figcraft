@@ -1,4 +1,4 @@
-use figcraft_doc::RouteEnd;
+use figcraft_doc::{RouteEnd, stamp_target};
 
 use super::items::shape_padding;
 use super::{
@@ -130,18 +130,6 @@ pub(crate) fn settle_stamps(doc: &mut Document, before: &Document, touched: &BTr
             *slot = now;
         }
     }
-}
-
-/// The object a stamp at `p` on `page` sits on: the topmost layer of the page whose box holds `p`,
-/// other than stamps, connectors and their labels, ink and `except`.
-pub(crate) fn stamp_target(doc: &Document, page: NodeId, p: Point, except: Option<NodeId>) -> Option<NodeId> {
-    let top = doc.node(page)?.children.clone();
-    top.into_iter().rev().filter(|c| Some(*c) != except).find(|c| {
-        let takes = doc.node(*c).is_some_and(|n| {
-            n.visible && !matches!(n.board, Some(BoardItem::Stamp { .. } | BoardItem::Connector(_) | BoardItem::Label { .. } | BoardItem::Ink))
-        });
-        takes && doc.world_bounds(*c).is_some_and(|b| b.contains(p))
-    })
 }
 
 /// Stamp `id` follows object `on` from where it was in `before`: its centre goes where the object's

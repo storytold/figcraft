@@ -447,6 +447,27 @@ pub struct MarkPart {
 /// A stamp badge's size.
 pub const STAMP_SIZE: f64 = 40.0;
 
+/// The object a stamp at `p` among `parent`'s layers sits on: the topmost child of `parent` whose
+/// box holds `p`, other than stamps, connectors and their labels, ink and `except`.
+pub fn stamp_target(doc: &crate::Document, parent: NodeId, p: Point, except: Option<NodeId>) -> Option<NodeId> {
+    let top = doc.node(parent)?.children.clone();
+    top.into_iter().rev().filter(|c| Some(*c) != except).find(|c| {
+        let takes = doc.node(*c).is_some_and(|n| {
+            n.visible && !matches!(n.board, Some(BoardItem::Stamp { .. } | BoardItem::Connector(_) | BoardItem::Label { .. } | BoardItem::Ink))
+        });
+        takes && doc.world_bounds(*c).is_some_and(|b| b.contains(p))
+    })
+}
+
+/// A board table's look: the colour of its outline and lines, its first row's tint, the line's
+/// weight, the room around a cell's text ([top, right, bottom, left]) and the least a cell is wide
+/// or tall.
+pub const TABLE_GRID: Color = Color::from_rgb8_const(0xCF, 0xCB, 0xC4);
+pub const TABLE_HEADER: Color = Color::from_rgb8_const(0xF1, 0xEF, 0xEB);
+pub const TABLE_LINE_W: f64 = 1.0;
+pub const TABLE_CELL_PAD: [f64; 4] = [10.0, 12.0, 10.0, 12.0];
+pub const TABLE_MIN_CELL: f64 = 40.0;
+
 impl Stamp {
     pub const ALL: [Stamp; 6] = [Stamp::ThumbsUp, Stamp::Heart, Stamp::PlusOne, Stamp::Star, Stamp::Question, Stamp::Check];
 
