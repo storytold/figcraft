@@ -597,3 +597,19 @@ fn svg_code_copied_with_a_picture_of_it_pastes_as_vectors() {
         assert!(vectors(&w) > before, "the code's path pastes as a vector");
     }
 }
+
+/// Tab-indented SVG code pasted on a board imports as vectors: its tabs don't make it a table (#2195).
+#[test]
+fn tab_indented_svg_code_on_a_board_pastes_as_vectors() {
+    let vectors = |w: &Win| w.app.session.doc().unwrap().nodes().filter(|n| matches!(n.kind, figcraft_doc::NodeKind::Vector { .. })).count();
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\">\n\t<path d=\"M0 0H24V24Z\" fill=\"#f00\"/>\n\t<path d=\"M0 0H12V12Z\" fill=\"#00f\"/>\n</svg>\n";
+    assert!(figcraft_engine::board_table::spreadsheet_cells(svg).is_some(), "the markup alone reads as cells");
+    let mut w = Win::new();
+    w.app.session.execute("file.newBoard", &json!({})).unwrap();
+    w.frame(vec![]);
+    *w.clip.borrow_mut() = Clip { text: Some(svg.into()), image: Some((2, 2, vec![255; 16])), ..Clip::default() };
+    let before = vectors(&w);
+    w.cmd_v();
+    assert_eq!(w.named("Pasted image"), 0, "the picture beside the code is not what pastes");
+    assert!(vectors(&w) > before, "the code's paths paste as vectors, not as a table");
+}
