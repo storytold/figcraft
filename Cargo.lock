@@ -3193,6 +3193,7 @@ dependencies = [
  "base64 0.22.1",
  "craft-svg",
  "craft-xml",
+ "data-url",
  "figcraft-color",
  "figcraft-doc",
  "figcraft-geom",

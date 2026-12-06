@@ -125,6 +125,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 moxcms = "0.8"
 png = "0.18"
 usvg = "0.48"
+# What usvg decodes data URIs with, so the SVG importer can tell which images it will drop.
+data-url = "0.3"
 krilla = "0.8"
 skrifa = "0.47"
 harfrust = "0.13"

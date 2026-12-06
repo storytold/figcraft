@@ -80,6 +80,21 @@ pub fn paste(app: &mut FigApp, event_text: Option<&str>, at: Option<(f64, f64)>)
         } else {
             clipboard_pixels(app)
         };
+        // SVG markup is the copy's source and a picture beside it is only a rendering of it, so the
+        // vectors win over the picture, and over a table on a board. Markup that doesn't import
+        // (cut short, say), imports as an empty frame, or leaves out part of the drawing (a linked
+        // image, which isn't fetched, or a `<foreignObject>`) while a picture came with it, leaves
+        // the picture to paste.
+        let svg =
+            sys_text.as_deref().filter(|t| !ours && !is_clipboard_marker(t)).and_then(|t| figcraft_engine::svg_import_has_layers(t).map(|l| (t, l)));
+        if let Some((text, has_layers)) = svg
+            && (has_layers || image.is_none())
+        {
+            if !dev_mode_refuses(app, "edit.paste") {
+                paste_svg(app, text, (cx, cy), at.is_none());
+            }
+            return;
+        }
         if let Some((bytes, (w, h))) = image {
             if dev_mode_refuses(app, "edit.paste") {
                 return;
@@ -217,12 +232,18 @@ fn paste_text(app: &mut FigApp, text: &str, (cx, cy): (f64, f64), center: bool) 
             }
         }
     } else if figcraft_engine::looks_like_svg(text) {
-        use base64::Engine as _;
-        let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
-        app.run_user("file.import", json!({"data": b64, "name": "Pasted SVG.svg", "x": cx, "y": cy, "center": center}));
+        // Markup that doesn't import (a paste of one that does never gets here): the import says why.
+        paste_svg(app, text, (cx, cy), center);
     } else {
         app.run("text.create", json!({"text": text, "x": cx, "y": cy}));
     }
+}
+
+/// Import pasted SVG markup at `(cx, cy)`: centred there, or (`center` false) its top-left there.
+fn paste_svg(app: &mut FigApp, text: &str, (cx, cy): (f64, f64), center: bool) {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    app.run_user("file.import", json!({"data": b64, "name": "Pasted SVG.svg", "x": cx, "y": cy, "center": center}));
 }
 
 /// The clipboard's encoded image and its pixel dimensions.

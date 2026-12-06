@@ -20,6 +20,7 @@ use craft_svg::tree::{self, usvg};
 
 mod css_color;
 mod fx;
+mod omitted;
 mod paint;
 mod shape;
 mod text;
@@ -42,6 +43,8 @@ mod structure_tests;
 mod tile_tests;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use figcraft_color::{BlendMode, ImageScaleMode, Paint};
 use figcraft_doc::{
@@ -67,6 +70,10 @@ impl std::fmt::Display for ImportError {
 pub struct Imported {
     pub frame: NodeId,
     pub notes: Vec<String>,
+    /// Something the document draws was left out (an `<image>`: a linked file, never fetched, or a
+    /// data URI that couldn't be read or was over budget; or content such as `<foreignObject>`
+    /// the tree never holds), so the frame lacks some of the drawing.
+    pub content_omitted: bool,
 }
 
 pub(crate) fn xf(t: usvg::Transform) -> Affine {
@@ -705,10 +712,11 @@ fn simple_hash(b: &[u8]) -> String {
     format!("{h1:016x}{h2:016x}")
 }
 
-fn options(data: &[u8], limits: tree::Limits) -> usvg::Options<'static> {
+fn options(data: &[u8], limits: tree::Limits, omitted: &Arc<AtomicBool>) -> usvg::Options<'static> {
     // Only data URIs, within budgets: an opened or pasted SVG never pulls other files off the disk
     // and never expands without limit.
-    let mut o = usvg::Options { image_href_resolver: tree::image_resolver(limits), ..Default::default() };
+    let image_href_resolver = omitted::watch(tree::image_resolver(limits), limits, omitted);
+    let mut o = usvg::Options { image_href_resolver, ..Default::default() };
     if data.windows(4).any(|w| w == b"text") {
         text::prepare(&mut o);
     }
@@ -779,6 +787,22 @@ pub fn looks_like_svg(text: &str) -> bool {
     false
 }
 
+/// A trial import of `text` into a scratch document: `None` when it isn't SVG markup the importer
+/// reads ([`looks_like_svg`], then the import), else whether the frame it makes holds any layers
+/// (`false`: nothing drawn, an empty `<svg>` or only linked images it doesn't fetch, or drawing
+/// only part of the document because an `<image>` or content such as `<foreignObject>` was left
+/// out: the layers then aren't the whole copy). A paste prefers the markup over a picture copied with it, or over a table on a board,
+/// by this.
+pub fn svg_import_has_layers(text: &str) -> Option<bool> {
+    if !looks_like_svg(text) {
+        return None;
+    }
+    let mut doc = Document::new("scratch");
+    let page = doc.first_page()?;
+    let imported = import_svg_with_notes(&mut doc, text.as_bytes(), page, 0.0, 0.0, "").ok()?;
+    Some(!imported.content_omitted && doc.node(imported.frame).is_some_and(|f| !f.children.is_empty()))
+}
+
 /// Import SVG bytes as a new frame under `parent` at `(x, y)`. Returns the frame id.
 pub fn import_svg(doc: &mut Document, data: &[u8], parent: NodeId, x: f64, y: f64, name: &str) -> Result<NodeId, ImportError> {
     import_svg_with_notes(doc, data, parent, x, y, name).map(|i| i.frame)
@@ -797,7 +821,8 @@ fn import_within(doc: &mut Document, data: &[u8], parent: NodeId, x: f64, y: f64
         Some((resolved, notes)) => (resolved, notes),
         None => (text.into_owned().into_bytes(), Vec::new()),
     };
-    let tree = tree::parse(&data, &limits, &options(&data, limits)).map_err(|e| ImportError(e.to_string()))?;
+    let omitted = Arc::new(AtomicBool::new(omitted::drops_content(&data, &limits)));
+    let tree = tree::parse(&data, &limits, &options(&data, limits, &omitted)).map_err(|e| ImportError(e.to_string()))?;
     let size = tree.size();
     let frame =
         doc.create(parent, NodeKind::Frame, name, x, y, f64::from(size.width()), f64::from(size.height())).map_err(|e| ImportError(e.to_string()))?;
@@ -814,5 +839,5 @@ fn import_within(doc: &mut Document, data: &[u8], parent: NodeId, x: f64, y: f64
             n.constraints = scale;
         }
     }
-    Ok(Imported { frame, notes: cx.notes.into_iter().collect() })
+    Ok(Imported { frame, notes: cx.notes.into_iter().collect(), content_omitted: omitted.load(Ordering::Relaxed) })
 }
