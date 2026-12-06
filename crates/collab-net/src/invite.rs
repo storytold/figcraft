@@ -43,13 +43,19 @@ pub struct Endpoint {
 }
 
 /// What an invite link names.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Invite {
     pub server: Endpoint,
     /// The shared file's id.
     pub file: String,
     /// The link's secret.
     pub token: String,
+}
+
+impl std::fmt::Debug for Invite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Invite").field("server", &self.server).field("file", &self.file).field("token", &"***").finish()
+    }
 }
 
 /// What to ask an invite's server before joining: its answer gives the file and token.
