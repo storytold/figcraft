@@ -169,12 +169,21 @@ fn text_positions(msg: &Kv, json: &mut Value) {
     if by_id.is_empty() {
         return;
     }
+    // A text style's sample layer, by the style's id, so a layer linked to it takes its position.
+    let samples: std::collections::HashMap<String, String> = json
+        .get("styleDefinitions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|d| Some((d.get("id")?.as_str()?.to_string(), d.get("node")?.get("id")?.as_str()?.to_string())))
+        .collect();
     let apply = |layer: &mut Value| {
         if layer.get("type").and_then(Value::as_str) != Some("TEXT") {
             return;
         }
         let Some(id) = layer.get("id").and_then(Value::as_str).map(str::to_string) else { return };
-        // The outermost override that says, else the component layer's own; each field on its own.
+        // The outermost override that says, else the component layer's own, else its linked text
+        // style's; each field on its own (a style's override table isn't the layer's).
         let mut sources: Vec<String> = Vec::new();
         let mut rest = Some(id.strip_prefix('I').unwrap_or(&id));
         while let Some(suffix) = rest.filter(|r| r.contains(';')) {
@@ -183,7 +192,15 @@ fn text_positions(msg: &Kv, json: &mut Value) {
         }
         sources.push(own_guid(&id).to_string());
         let found: Vec<&Positions> = sources.iter().filter_map(|s| by_id.get(s)).collect();
-        if let Some(own) = found.iter().find_map(|p| p.own) {
+        let linked = layer
+            .get("styles")
+            .and_then(|s| s.get("text"))
+            .and_then(Value::as_str)
+            .and_then(|sid| samples.get(sid))
+            .filter(|sample| **sample != id)
+            .and_then(|sample| by_id.get(sample))
+            .and_then(|p| p.own);
+        if let Some(own) = found.iter().find_map(|p| p.own).or(linked) {
             put_position(layer.get_mut("style"), own);
         }
         if let Some(table) = found.iter().find_map(|p| p.table.as_ref()) {

@@ -463,6 +463,20 @@ fn superscript_and_subscript_come_in_per_style_from_a_fig() {
 }
 
 #[test]
+fn a_layer_linked_to_a_raised_style_is_raised_unless_it_says_otherwise() {
+    let (none, sup, sub) = (TextPosition::None, TextPosition::Superscript, TextPosition::Subscript);
+    let label = |doc: &Document| positions_of(doc, doc.nodes().find(|n| n.name == "Label").unwrap().id);
+    let raised = || vec![("fontVariantPosition", Kv::Enum("SUPER"))];
+    // Nothing on the layer: the style's position.
+    assert_eq!(label(&linked(raised(), vec![])), [sup, sup, sup]);
+    // The layer's own position wins, back on the line included.
+    assert_eq!(label(&linked(raised(), vec![("fontVariantPosition", Kv::Enum("NORMAL"))])), [none, none, none]);
+    assert_eq!(label(&linked(raised(), vec![("fontVariantPosition", Kv::Enum("SUB"))])), [sub, sub, sub]);
+    // A style on the line leaves the layer there.
+    assert_eq!(label(&linked(vec![], vec![])), [none, none, none]);
+}
+
+#[test]
 fn superscript_and_subscript_survive_a_fig_round_trip() {
     let (none, sup, sub) = (TextPosition::None, TextPosition::Superscript, TextPosition::Subscript);
     let mut doc = Document::new("Round trip");
