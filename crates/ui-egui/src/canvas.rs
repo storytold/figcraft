@@ -471,6 +471,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
         let resized = (ds.view.vw - f64::from(rect.width())).abs() > 0.5 || (ds.view.vh - f64::from(rect.height())).abs() > 0.5;
         // The first sizing after opening re-fits.
         let first = ds.view.vw == 1200.0 && ds.view.vh == 800.0;
+        let fit_layer = app.ui.live.fit_layer.take() == Some(ds.uid);
         // While a button is held that went down on the canvas (a click that selects shows the
         // right panel, minimized, and a click that deselects hides it; the left panel and rail
         // can appear too) the page point under a still pointer stays where it is: the gesture's
@@ -486,7 +487,11 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
             ds.view.vw = f64::from(rect.width());
             ds.view.vh = f64::from(rect.height());
             if first && ds.fit_when_sized {
-                ds.zoom_to_fit();
+                // A join link's layer (`&node=`) was selected before the canvas had a size: fit that.
+                match ds.doc.bounds_of(&ds.selection).filter(|_| fit_layer) {
+                    Some(b) => ds.view.fit_selection(b, 256.0),
+                    None => ds.zoom_to_fit(),
+                }
             }
         }
         if held {

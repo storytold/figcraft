@@ -16,7 +16,7 @@ impl FigApp {
         self.run_command(id, &params).map_err(|e| self.failed(id, &e)).ok()
     }
 
-    fn run_command(&mut self, id: &str, params: &Value) -> figcraft_engine::Result<Value> {
+    pub(crate) fn run_command(&mut self, id: &str, params: &Value) -> figcraft_engine::Result<Value> {
         let layers_generation = self.session.clipboard.layers_generation;
         let r = self.session.execute(id, params);
         self.clear_comment_draft_after_tool_set(id, r.is_ok());
