@@ -524,6 +524,8 @@ mod live_access_tests;
 #[cfg(test)]
 mod live_docs_tests;
 #[cfg(test)]
+mod live_follow_resize_tests;
+#[cfg(test)]
 mod live_layer_link_tests;
 #[cfg(test)]
 mod live_library_tests;
