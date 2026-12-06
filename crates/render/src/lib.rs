@@ -408,8 +408,9 @@ pub enum Alone {
 }
 
 /// Node `id` drawn by itself into `view` (a mask layer as a plain layer), for exports that draw
-/// what vectors can't (blurs, grain, shadows) as images.
-pub fn render_alone(doc: &Document, id: NodeId, view: &View, how: Alone) -> Option<Pixmap> {
+/// what vectors can't (blurs, grain, shadows) as images. `in_mask`: it is part of a mask being
+/// drawn, where shown masks only mask.
+pub fn render_alone(doc: &Document, id: NodeId, view: &View, how: Alone, in_mask: bool) -> Option<Pixmap> {
     let mut tmp = doc.clone();
     let n = tmp.node_mut(id)?;
     n.is_mask = false;
@@ -421,6 +422,13 @@ pub fn render_alone(doc: &Document, id: NodeId, view: &View, how: Alone) -> Opti
             n.effects.clear();
             n.opacity = 1.0;
             n.blend = figcraft_color::BlendMode::Normal;
+        }
+    }
+    if in_mask {
+        for i in tmp.subtree(id) {
+            if let Some(k) = tmp.node_mut(i) {
+                k.show_mask = false;
+            }
         }
     }
     let mut pix = Pixmap::new(view.width.clamp(1, 16_384), view.height.clamp(1, 16_384))?;

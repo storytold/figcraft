@@ -4,7 +4,7 @@ use figcraft_color::{Color, Paint};
 use figcraft_doc::{Document, NodeId, NodeKind};
 use tiny_skia::Pixmap;
 
-use crate::{Options, View, render_view};
+use crate::{Alone, Options, View, render_alone, render_view};
 
 fn px(p: &Pixmap, x: u32, y: u32) -> [u8; 4] {
     let c = p.pixel(x, y).unwrap().demultiply();
@@ -85,4 +85,15 @@ fn nested_shown_masks_draw_once_per_level() {
     let view = View { origin: (0.0, 0.0), scale: 1.0, width: 16, height: 16 };
     let pix = render_view(&d, p, &view, &Options::default()).unwrap();
     assert_eq!(px(&pix, 5, 5), [0, 0, 0, 255]);
+}
+
+#[test]
+fn a_layer_drawn_alone_inside_a_mask_leaves_its_shown_masks_out() {
+    // Exports raster a layer with effects alone; inside a mask's drawing its shown masks only mask.
+    let (mut d, _, g, m) = scene();
+    d.get_mut(m).unwrap().show_mask = true;
+    let view = View { origin: (0.0, 0.0), scale: 1.0, width: 100, height: 100 };
+    let alone = |in_mask| render_alone(&d, g, &view, Alone::Plain, in_mask).unwrap();
+    assert_eq!(px(&alone(false), 10, 50)[3], 255, "the shown mask draws");
+    assert_eq!(px(&alone(true), 10, 50)[3], 0, "it only masks");
 }
