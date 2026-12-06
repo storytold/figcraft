@@ -1,0 +1,241 @@
+//! Your own board templates: board objects saved under a name (`board.saveTemplate`), kept with
+//! the preferences rather than in the file, so every board offers them. They keep what Copy keeps
+//! (each layer with everything in it, the images their paints show, where they were), and
+//! `board.template` places one as a paste places a copy: new ids, connectors joined to the copies,
+//! one undo step. `board.deleteTemplate` removes one.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use base64::Engine as _;
+use figcraft_doc::{ImageData, Node, NodeId};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::board::require;
+use crate::cmd::CommandSpec;
+use crate::params::{boolean, req_targets, string};
+use crate::{Clipboard, EngineError, Result, Session, bad, spec};
+
+/// The longest template name, in characters.
+pub const MAX_NAME: usize = 80;
+
+/// The most a template may take, saved (images included).
+pub const MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// The most layers (counting everything inside them) a template may hold.
+pub const MAX_LAYERS: usize = 2000;
+
+const SAVE: &str = "board.saveTemplate";
+const DELETE: &str = "board.deleteTemplate";
+
+/// A saved template: the copied layers (each root's transform in page space), their bounds then,
+/// and the images their paints show.
+#[derive(Serialize, Deserialize)]
+struct Stored {
+    name: String,
+    layers: Vec<(NodeId, Vec<Node>)>,
+    bounds: [f64; 4],
+    #[serde(default)]
+    images: BTreeMap<String, StoredImage>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredImage {
+    /// The encoded image, base64.
+    data: String,
+    width: u32,
+    height: u32,
+}
+
+pub fn specs() -> Vec<CommandSpec> {
+    vec![
+        spec!(
+            "board.saveTemplate",
+            "Save as template",
+            "{name (1–80 characters, not a built-in template's), ids? (default: the selection), replace? (true: save over your template of that name; otherwise refused)} → {name, layers, kept: preferences|session, warnings?}  the board objects as your own template, kept with the preferences (a headless session doesn't save them: kept: session)",
+            false,
+            save_cmd
+        ),
+        spec!("board.deleteTemplate", "Delete board template", "{name (one of your own templates)} → {name}", false, delete_cmd),
+    ]
+}
+
+/// Reads the saved templates: anything but an array reads as none, so a settings file edited by
+/// hand never costs the other preferences. Entries are kept as they are and read when used.
+pub(crate) fn read<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<Value>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::Array(a) => a,
+        _ => Vec::new(),
+    })
+}
+
+/// The names of your own templates, in the order they were saved (entries without one left out).
+pub fn names(s: &Session) -> impl Iterator<Item = &str> {
+    s.prefs.board_templates.iter().filter_map(|t| t.get("name").and_then(Value::as_str))
+}
+
+/// Where your template called `name` (any case) is kept.
+fn position(s: &Session, name: &str) -> Option<usize> {
+    let name = name.trim();
+    s.prefs.board_templates.iter().position(|t| t.get("name").and_then(Value::as_str).is_some_and(|n| n.eq_ignore_ascii_case(name)))
+}
+
+/// A saved template, or why it can't be read.
+fn parse(v: &Value) -> std::result::Result<Stored, String> {
+    let t: Stored = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
+    let count: usize = t.layers.iter().map(|(_, n)| n.len()).sum();
+    if t.layers.is_empty() || t.layers.iter().any(|(_, n)| n.is_empty()) {
+        return Err("it holds no layers".into());
+    }
+    if count > MAX_LAYERS {
+        return Err(format!("it holds more than {MAX_LAYERS} layers"));
+    }
+    let [x0, y0, x1, y1] = t.bounds;
+    if !(t.bounds.iter().all(|v| v.is_finite()) && x1 >= x0 && y1 >= y0) {
+        return Err("its bounds aren't numbers".into());
+    }
+    Ok(t)
+}
+
+/// `board.templates`' entries for your own templates: name, size, and a warning for one that
+/// can't be read (which can still be deleted).
+pub(crate) fn list(s: &Session) -> Vec<Value> {
+    s.prefs
+        .board_templates
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let name = v.get("name").and_then(Value::as_str).map_or_else(|| format!("#{}", i + 1), str::to_string);
+            match parse(v) {
+                Ok(t) => {
+                    let [x0, y0, x1, y1] = t.bounds;
+                    json!({"id": name, "name": name, "builtIn": false, "width": x1 - x0, "height": y1 - y0})
+                }
+                Err(e) => json!({"id": name, "name": name, "builtIn": false, "warning": format!("can't be read ({e}): it is skipped")}),
+            }
+        })
+        .collect()
+}
+
+/// Whether this session's preferences are saved: the app saves them, a headless session (CLI,
+/// headless MCP) has no interface and doesn't.
+fn kept(s: &Session) -> &'static str {
+    if s.ui_dark.is_some() { "preferences" } else { "session" }
+}
+
+/// A preview of your template `name`: a board with it at the page's origin and nothing else.
+pub fn preview(s: &Session, name: &str) -> Result<figcraft_doc::Document> {
+    let mut p = Session::new();
+    p.prefs.board_templates = position(s, name).and_then(|i| s.prefs.board_templates.get(i)).cloned().into_iter().collect();
+    p.execute("file.newBoard", &json!({"name": name}))?;
+    p.execute("board.template", &json!({"name": name, "x": 0, "y": 0}))?;
+    let ds = p.docs.pop().ok_or(EngineError::NoDocument)?;
+    Ok(Arc::try_unwrap(ds.doc).unwrap_or_else(|d| (*d).clone()))
+}
+
+/// Place your template `name` with its top-left at the page point `origin(size)` gives, as a
+/// paste places a copy; `None` when you have none of that name.
+pub(crate) fn place(
+    s: &mut Session,
+    cmd: &str,
+    name: &str,
+    origin: impl FnOnce(&Session, (f64, f64)) -> Result<(f64, f64)>,
+) -> Result<Option<Value>> {
+    let Some(i) = position(s, name) else { return Ok(None) };
+    let t = parse(&s.prefs.board_templates[i])
+        .map_err(|e| bad(cmd, format!("your template “{name}” can't be read ({e}): delete it with board.deleteTemplate")))?;
+    let [x0, y0, x1, y1] = t.bounds;
+    let at = origin(s, (x1 - x0, y1 - y0))?;
+    let images = t
+        .images
+        .into_iter()
+        .filter_map(|(k, im)| {
+            let bytes = base64::engine::general_purpose::STANDARD.decode(im.data).ok()?;
+            Some((k, ImageData::new(Arc::new(bytes), im.width, im.height)))
+        })
+        .collect();
+    // Pasted from no open file (no file has this id): copies, joined among themselves.
+    let clip =
+        Clipboard { nodes: t.layers, images, bounds: Some(figcraft_geom::Rect::new(x0, y0, x1, y1)), source_doc: u64::MAX, ..Default::default() };
+    let kept = std::mem::replace(&mut s.clipboard, clip);
+    let placed = s.page().and_then(|page| crate::cmd::edit::paste_into(s, page, Some(at)));
+    s.clipboard = kept;
+    let ids = placed?;
+    s.set_selection(ids.clone());
+    Ok(Some(json!({"name": t.name, "ids": ids})))
+}
+
+/// A template name from `p`: trimmed, not empty, at most [`MAX_NAME`] characters and not a
+/// built-in template's.
+fn valid_name(cmd: &str, p: &Value) -> Result<String> {
+    let name = string(p, "name").map(|n| n.trim().to_string()).unwrap_or_default();
+    if name.is_empty() {
+        return Err(bad(cmd, "`name` is the template's name"));
+    }
+    if name.chars().count() > MAX_NAME {
+        return Err(bad(cmd, format!("a template's name is at most {MAX_NAME} characters")));
+    }
+    if crate::board_templates::find(&name).is_some() {
+        return Err(bad(cmd, format!("“{name}” is a built-in template's name: choose another")));
+    }
+    Ok(name)
+}
+
+fn save_cmd(s: &mut Session, p: &Value) -> Result<Value> {
+    require(s, SAVE)?;
+    let name = valid_name(SAVE, p)?;
+    let held = position(s, &name);
+    if held.is_some() && boolean(p, "replace") != Some(true) {
+        return Err(bad(SAVE, format!("you have a template called “{name}”: pass `replace: true` to save over it")));
+    }
+    let ids = req_targets(SAVE, s, p)?;
+    let doc = s.doc()?;
+    let layers: Vec<NodeId> = ids.into_iter().filter(|i| doc.node(*i).is_some_and(|n| !n.is_page())).collect();
+    if layers.is_empty() {
+        return Err(EngineError::Disabled(SAVE.into(), "select the board objects to save".into()));
+    }
+    let (nodes, images, bounds) = crate::cmd::edit::copied(doc, &layers);
+    let count: usize = nodes.iter().map(|(_, n)| n.len()).sum();
+    if count > MAX_LAYERS {
+        return Err(bad(SAVE, format!("a template holds at most {MAX_LAYERS} layers; these are {count}")));
+    }
+    let b = bounds.ok_or_else(|| bad(SAVE, "the selection has no size to place"))?;
+    let mut warnings = Vec::new();
+    let images = images
+        .into_iter()
+        .filter_map(|(k, d)| match d.bytes() {
+            Some(bytes) => {
+                Some((k, StoredImage { data: base64::engine::general_purpose::STANDARD.encode(bytes.as_slice()), width: d.width, height: d.height }))
+            }
+            None => {
+                warnings.push(format!("an image ({k}) couldn't be read and is left out"));
+                None
+            }
+        })
+        .collect();
+    let stored = Stored { name: name.clone(), layers: nodes, bounds: [b.x0, b.y0, b.x1, b.y1], images };
+    let v = serde_json::to_value(&stored).map_err(|e| EngineError::Other(e.to_string()))?;
+    let size = serde_json::to_vec(&v).map_or(usize::MAX, |b| b.len());
+    if size > MAX_BYTES {
+        return Err(bad(SAVE, format!("a template takes at most 2 MB saved; this one takes {:.1} MB (images count)", size as f64 / 1_048_576.0)));
+    }
+    match held {
+        Some(i) => s.prefs.board_templates[i] = v,
+        None => s.prefs.board_templates.push(v),
+    }
+    s.prefs_unsaved = true;
+    let mut out = json!({"name": name, "layers": count, "kept": kept(s)});
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
+    }
+    Ok(out)
+}
+
+fn delete_cmd(s: &mut Session, p: &Value) -> Result<Value> {
+    let name = string(p, "name").unwrap_or_default();
+    let i = position(s, &name).ok_or_else(|| bad(DELETE, format!("you have no template called “{}”", name.trim())))?;
+    let gone = s.prefs.board_templates.remove(i);
+    s.prefs_unsaved = true;
+    Ok(json!({"name": gone.get("name").cloned().unwrap_or(Value::Null)}))
+}

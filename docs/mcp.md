@@ -892,10 +892,18 @@ one undo step and returns the ids it made:
   their line, mind map nodes as their text colour (a board colour in its deeper shade).
   `board.setStyle {ids?, shape?, fontSize?, style?: straight|elbow|curved, startCap?,
   endCap?}`: a shape's outline and text size, a connector's routing and arrowheads.
-- `board.templates` → `[{id, name, description, width, height}]` lists the built-in templates:
-  `retrospective brainstorm weeklyPlanner flowChart kanban`. `board.template {name, x?, y?}` →
-  `{name, ids}` places one (its top-left at `x`, `y`; centred in the view without them) as ordinary
-  sections, stickies, shapes, connectors and text, selected, in one undo step.
+- `board.templates` → `[{id, name, builtIn, description?, width, height, warning?}]` lists the
+  built-in templates (`retrospective brainstorm weeklyPlanner flowChart kanban`), then your own
+  (`builtIn: false`; one that can't be read has a `warning` and no size). `board.template {name, x?,
+  y?}` → `{name, ids}` places one (its top-left at `x`, `y`; centred in the view without them) as
+  ordinary sections, stickies, shapes, connectors and text, selected, in one undo step; your own
+  are placed as a paste places a copy, connectors joined to the copies.
+- `board.saveTemplate {name, ids?, replace?}` → `{name, layers, kept, warnings?}` saves the
+  selection (or `ids`) as your own template, kept with the preferences: a name of 1–80 characters
+  that isn't a built-in template's, `replace: true` to save over one of yours with that name, at
+  most 2,000 layers and 2 MB saved (images included). A headless session doesn't save the
+  preferences: its templates last while it runs, and the result says `kept: "session"` (the app's
+  says `"preferences"`). `board.deleteTemplate {name}` → `{name}` removes one of yours.
 - `board.table {rows?, columns?, cells?, x?, y?}` → `{id, rows, columns, cells}`: a table (default
   3 × 3, at most 50 × 20; `cells` is `[["Name", "Role"], …]` row by row and sets the size when
   `rows`/`columns` are left out). It is an auto layout frame of row frames holding cell frames, each

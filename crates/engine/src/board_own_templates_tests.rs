@@ -1,0 +1,138 @@
+//! Your own board templates: saved from board objects, kept with the preferences, placed as a
+//! paste places a copy (same kinds and layout, connectors joining the copies, one undo step),
+//! deleted, and every invalid save refused.
+
+use figcraft_doc::{BoardItem, End, NodeId};
+use serde_json::{Value, json};
+
+use crate::Session;
+use crate::board_tests::{board, id};
+
+/// Two stickies joined by a connector, a shape below; their ids.
+fn objects(s: &mut Session) -> Vec<NodeId> {
+    let a = id(&s.execute("board.sticky", &json!({"x": 0, "y": 0, "text": "One"})).unwrap(), "id");
+    let b = id(&s.execute("board.sticky", &json!({"x": 400, "y": 0, "text": "Two"})).unwrap(), "id");
+    let k = id(&s.execute("board.connector", &json!({"from": a, "to": b})).unwrap(), "id");
+    let c = id(&s.execute("board.shape", &json!({"shape": "ellipse", "x": 100, "y": 400, "width": 200, "height": 100})).unwrap(), "id");
+    vec![a, b, k, c]
+}
+
+fn ids(v: &Value) -> Vec<NodeId> {
+    v["ids"].as_array().unwrap().iter().map(|i| NodeId(i.as_u64().unwrap())).collect()
+}
+
+/// The kinds of board objects among `ids`, sorted, and each one's offset from the first.
+fn shape_of(s: &Session, ids: &[NodeId]) -> (Vec<&'static str>, Vec<(i64, i64)>) {
+    let doc = s.doc().unwrap();
+    let mut kinds: Vec<_> = ids.iter().filter_map(|i| doc.node(*i)?.board.as_ref().map(BoardItem::kind_id)).collect();
+    kinds.sort_unstable();
+    let o = doc.world_transform(ids[0]).translation();
+    let offsets = ids
+        .iter()
+        .map(|i| {
+            let p = doc.world_transform(*i).translation();
+            ((p.x - o.x).round() as i64, (p.y - o.y).round() as i64)
+        })
+        .collect();
+    (kinds, offsets)
+}
+
+fn names(s: &mut Session) -> Vec<(String, bool)> {
+    let list = s.execute("board.templates", &json!({})).unwrap();
+    list.as_array().unwrap().iter().map(|t| (t["name"].as_str().unwrap().to_string(), t["builtIn"].as_bool().unwrap())).collect()
+}
+
+#[test]
+fn a_saved_template_places_a_copy_joined_like_the_original() {
+    let mut s = board();
+    let made = objects(&mut s);
+    s.set_selection(made.clone());
+    let r = s.execute("board.saveTemplate", &json!({"name": "  Standup  "})).unwrap();
+    assert_eq!(r["name"], "Standup", "the name is trimmed");
+    assert_eq!(r["kept"], "session", "a headless session says it doesn't save the preferences");
+    assert!(s.prefs_unsaved, "kept with the preferences");
+    assert!(names(&mut s).contains(&("Standup".into(), false)), "listed after the built-in ones, as yours");
+    assert!(names(&mut s).iter().take_while(|(_, b)| *b).count() >= 5);
+
+    let before = s.doc().unwrap().nodes().count();
+    let placed = ids(&s.execute("board.template", &json!({"name": "standup", "x": 3000, "y": 3000})).unwrap());
+    assert_eq!(placed.len(), made.len());
+    assert!(placed.iter().all(|p| !made.contains(p)), "new layers");
+    assert_eq!(s.selection(), placed, "what it placed is selected");
+    assert_eq!(shape_of(&s, &placed), shape_of(&s, &made), "the same kinds, laid out the same");
+    let doc = s.doc().unwrap();
+    assert!(doc.bounds_of(&placed).unwrap().x0 >= 2999.0, "where it was asked to go");
+    // The copied connector joins the copied stickies, not the originals.
+    let Some(BoardItem::Connector(c)) = placed.iter().find_map(|i| doc.node(*i)?.board.clone().filter(|b| matches!(b, BoardItem::Connector(_))))
+    else {
+        panic!("a connector was placed")
+    };
+    for end in [c.from, c.to] {
+        assert!(matches!(end, End::Node { node, .. } if placed.contains(&node)), "{end:?} joins a copy");
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().nodes().count(), before, "one undo step");
+
+    // In another board too: it's in the preferences, not the file.
+    s.execute("file.newBoard", &json!({})).unwrap();
+    assert_eq!(ids(&s.execute("board.template", &json!({"name": "Standup"})).unwrap()).len(), made.len());
+
+    s.execute("board.deleteTemplate", &json!({"name": "STANDUP"})).unwrap();
+    assert!(!names(&mut s).iter().any(|(n, _)| n == "Standup"), "deleted");
+    assert!(s.execute("board.template", &json!({"name": "Standup"})).is_err());
+    assert!(s.execute("board.deleteTemplate", &json!({"name": "Standup"})).is_err(), "nothing left to delete");
+}
+
+#[test]
+fn invalid_saves_are_refused_and_change_nothing() {
+    let mut s = board();
+    let made = objects(&mut s);
+    let save = |s: &mut Session, p: Value| s.execute("board.saveTemplate", &p);
+    s.set_selection(Vec::new());
+    assert!(save(&mut s, json!({"name": "Nothing"})).is_err(), "nothing selected");
+    for name in [json!(""), json!("   "), json!("x".repeat(81)), json!("Kanban board"), json!("retrospective")] {
+        assert!(save(&mut s, json!({"name": name, "ids": made})).is_err(), "{name}");
+    }
+    assert!(s.prefs.board_templates.is_empty() && !s.prefs_unsaved);
+
+    save(&mut s, json!({"name": "Mine", "ids": [made[0]]})).unwrap();
+    assert!(save(&mut s, json!({"name": "mine", "ids": made})).is_err(), "the same name without replace");
+    save(&mut s, json!({"name": "Mine", "ids": made, "replace": true})).unwrap();
+    assert_eq!(s.prefs.board_templates.len(), 1, "replaced, not added");
+    let placed = ids(&s.execute("board.template", &json!({"name": "Mine"})).unwrap());
+    assert_eq!(placed.len(), made.len(), "the replacement is what places");
+
+    let mut design = Session::new();
+    design.execute("file.new", &json!({})).unwrap();
+    assert!(design.execute("board.saveTemplate", &json!({"name": "Mine"})).is_err(), "boards only");
+}
+
+#[test]
+fn a_stored_template_that_cant_be_read_is_skipped_with_a_warning() {
+    let mut s = board();
+    let made = objects(&mut s);
+    s.prefs.board_templates.push(json!({"name": "Broken", "layers": "not layers"}));
+    s.prefs.board_templates.push(json!(42));
+    s.execute("board.saveTemplate", &json!({"name": "Fine", "ids": made})).unwrap();
+    let list = s.execute("board.templates", &json!({})).unwrap();
+    let broken = list.as_array().unwrap().iter().find(|t| t["name"] == "Broken").unwrap();
+    assert!(broken["warning"].is_string(), "{broken}");
+    assert!(s.execute("board.template", &json!({"name": "Broken"})).is_err(), "refused, not a panic");
+    assert!(s.execute("board.template", &json!({"name": "Fine"})).is_ok(), "the others still work");
+    s.execute("board.deleteTemplate", &json!({"name": "Broken"})).unwrap();
+    // A settings file whose templates aren't a list reads as none, keeping the other preferences.
+    let prefs: crate::Prefs = serde_json::from_value(json!({"board_templates": "oops", "nudge_small": 3.0})).unwrap();
+    assert!(prefs.board_templates.is_empty() && prefs.nudge_small == 3.0);
+}
+
+#[test]
+fn a_template_too_large_to_keep_is_refused() {
+    let mut s = board();
+    let mut many = Vec::new();
+    for i in 0..(crate::board_own_templates::MAX_LAYERS / 2 + 1) {
+        many.push(id(&s.execute("board.sticky", &json!({"x": (i % 50) * 300, "y": (i / 50) * 300})).unwrap(), "id"));
+    }
+    let r = s.execute("board.saveTemplate", &json!({"name": "Huge", "ids": many}));
+    assert!(r.is_err(), "over the layer cap: {r:?}");
+    assert!(s.prefs.board_templates.is_empty());
+}
