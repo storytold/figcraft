@@ -1,3 +1,7 @@
+use std::sync::Arc;
+
+use figcraft_doc::Node;
+
 use super::{
     Action, Document, Easing, FrameTex, NodeId, NodeKind, OverlayAnchor, OverlayPosition, OverlayState, Presenter, Rect, ScrollAnim, Temp,
     Transition, Trigger, Waiting,
@@ -345,7 +349,7 @@ impl Presenter {
         }
         self.detail = answer.image.map(|img| {
             let tex = ctx.load_texture(format!("present-detail-{}", id.0), img, egui::TextureOptions::LINEAR);
-            (id, FrameTex { key, tex, bounds })
+            (id, FrameTex { key, tex, bounds, doc: None })
         });
     }
 
@@ -360,19 +364,59 @@ impl Presenter {
     pub(super) fn texture(&mut self, ctx: &egui::Context, doc: &Document, id: NodeId, px_scale: f64, now: f64) -> Option<FrameTex> {
         let (t, clock) = self.frame_clock(ctx, doc, id, now);
         let key = (self.rev, px_scale.to_bits(), clock.map_or(0, |c| c.0));
-        if let Some(t) = self.textures.get(&id)
-            && t.key == key
+        if let Some(cached) = self.textures.get_mut(&id)
+            && cached.key.1 == key.1
+            && cached.key.2 == key.2
+            && (cached.key.0 == key.0 || cached.doc.as_deref().is_some_and(|old| same_picture(old, doc, id)))
         {
-            return Some(t.clone());
+            // An edit elsewhere leaves the frame as it was: the texture stands, and the next edit is
+            // compared with the same picture.
+            cached.key.0 = key.0;
+            return Some(cached.clone());
         }
         let bounds = figcraft_render::export_bounds(doc, id)?;
         let pix = figcraft_render::render_node_at(doc, id, texture_scale(ctx, bounds, px_scale), t)?;
         let img = crate::render_worker::screen_image(&pix, doc.color_profile);
         let tex = ctx.load_texture(format!("present-{}", id.0), img, egui::TextureOptions::LINEAR);
-        let ft = FrameTex { key, tex, bounds };
+        let ft = FrameTex { key, tex, bounds, doc: Some(Arc::new(doc.clone())) };
         self.textures.insert(id, ft.clone());
         Some(ft)
     }
+}
+
+/// The most containers above a frame [`same_picture`] looks through.
+const MAX_DEPTH: usize = 1024;
+
+/// Frame `id` draws the same in `a` and `b`: its layers, the containers it sits in (each one as it
+/// is: a turn, a fade, a clip or a variable mode there changes its pixels), and the file's variables,
+/// styles, colour profile and images (named by their content's hash) are the same. A change to a
+/// node it doesn't contain, or to another frame, leaves it the same, except a pattern fill's source:
+/// a pattern draws the layer it names wherever that is, so a frame with a pattern is never the same.
+pub(crate) fn same_picture(a: &Document, b: &Document, id: NodeId) -> bool {
+    if a.variables != b.variables || a.styles != b.styles || a.color_profile != b.color_profile || !a.images.keys().eq(b.images.keys()) {
+        return false;
+    }
+    let (mut pa, mut pb) = (a.node(id).and_then(|n| n.parent), b.node(id).and_then(|n| n.parent));
+    for _ in 0..MAX_DEPTH {
+        match (pa.and_then(|p| a.node(p)), pb.and_then(|p| b.node(p))) {
+            (None, None) => break,
+            (Some(x), Some(y)) if pa == pb && x == y => (pa, pb) = (x.parent, y.parent),
+            _ => return false,
+        }
+    }
+    // A layer an edit didn't touch is the same shared node in both: no need to compare it.
+    let same = |x: Option<&Node>, y: Option<&Node>| match (x, y) {
+        (Some(x), Some(y)) => std::ptr::eq(x, y) || x == y,
+        (x, y) => x == y,
+    };
+    let (sa, sb) = (a.subtree(id), b.subtree(id));
+    let patterned = |d: &Document, ids: &[NodeId]| {
+        ids.iter().any(|x| d.node(*x).is_some_and(|n| figcraft_render::retained::pattern_sources_of(n).next().is_some()))
+    };
+    if patterned(a, &sa) || patterned(b, &sb) {
+        return false;
+    }
+    sa.len() == sb.len() && sa.iter().zip(&sb).all(|(x, y)| x == y && same(a.node(*x), b.node(*y)))
 }
 
 /// The most pixels a presented frame's texture holds (bigger prototypes, at 100% or filling the
