@@ -24,7 +24,7 @@ use crate::theme::Tokens;
 /// How far each "+" sits outside the object, from its edge to its centre (screen points): clear
 /// of the selection's handles and of the size label under it.
 pub(crate) const REACH: f32 = 36.0;
-const RADIUS: f32 = 9.0;
+pub(crate) const RADIUS: f32 = 9.0;
 const SIDES: [&str; 4] = ["above", "right", "below", "left"];
 
 /// A drag from a "+": the object and the side it started from, kept while the button is down.
@@ -104,8 +104,28 @@ fn end_pick(ctx: &egui::Context) {
     ctx.data_mut(|d| d.remove::<Pick>(pick_id()));
 }
 
+/// A round handle centred on `c`, filled with the accent while `hot` (hovered, focused or
+/// dragged); returns the ink its glyph is drawn in.
+pub(crate) fn paint_disc(p: &egui::Painter, c: Pos2, hot: bool, t: &Tokens, accent: Color32) -> Stroke {
+    p.circle_filled(c, RADIUS, if hot { accent } else { t.panel });
+    p.circle_stroke(c, RADIUS, Stroke::new(1.0, if hot { accent } else { t.border }));
+    Stroke::new(1.5, if hot { Color32::WHITE } else { t.text_secondary })
+}
+
+/// A "+" with arms `arm` long centred on `c`.
+pub(crate) fn paint_cross(p: &egui::Painter, c: Pos2, arm: f32, ink: Stroke) {
+    p.line_segment([c - vec2(arm, 0.0), c + vec2(arm, 0.0)], ink);
+    p.line_segment([c - vec2(0.0, arm), c + vec2(0.0, arm)], ink);
+}
+
+/// A "+" handle centred on `c`.
+pub(crate) fn paint_plus(p: &egui::Painter, c: Pos2, hot: bool, t: &Tokens, accent: Color32) {
+    let ink = paint_disc(p, c, hot, t, accent);
+    paint_cross(p, c, RADIUS * 0.45, ink);
+}
+
 /// The centre of the "+" for `side` of the object's screen box `r`.
-fn handle_at(r: Rect, side: &str) -> Pos2 {
+pub(crate) fn handle_at(r: Rect, side: &str) -> Pos2 {
     match side {
         "above" => pos2(r.center().x, r.min.y - REACH),
         "right" => pos2(r.max.x + REACH, r.center().y),
@@ -166,13 +186,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             .show(ctx, |ui| {
                 let (rect, resp) = ui.allocate_exact_size(vec2(2.0 * RADIUS, 2.0 * RADIUS), Sense::click_and_drag());
                 let hot = resp.hovered() || resp.dragged();
-                let p = ui.painter();
-                p.circle_filled(rect.center(), RADIUS, if hot { accent } else { t.panel });
-                p.circle_stroke(rect.center(), RADIUS, Stroke::new(1.0, if hot { accent } else { t.border }));
-                let ink = Stroke::new(1.5, if hot { Color32::WHITE } else { t.text_secondary });
-                let arm = RADIUS * 0.45;
-                p.line_segment([rect.center() - vec2(arm, 0.0), rect.center() + vec2(arm, 0.0)], ink);
-                p.line_segment([rect.center() - vec2(0.0, arm), rect.center() + vec2(0.0, arm)], ink);
+                paint_plus(ui.painter(), rect.center(), hot, &t, accent);
                 // Where a click puts the next one; a drag shows its own preview.
                 if hot && drag.is_none() && !resp.dragged() {
                     preview(app, ctx, b, next, side, accent);
