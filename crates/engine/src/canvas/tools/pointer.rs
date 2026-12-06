@@ -67,12 +67,17 @@ impl Session {
     }
 
     /// The selection a marquee over page rect `r` makes from `base` (what was selected before):
-    /// the layers it touches (`deep`: nested ones too); `additive` (Shift) toggles them.
+    /// the layers it touches (`deep`: the layers wholly inside it, nested ones too); `additive`
+    /// (Shift) toggles them.
     pub(crate) fn marquee_selection(&self, r: Rect, within: Option<NodeId>, deep: bool, base: &[NodeId], additive: bool) -> Result<Vec<NodeId>> {
         let (doc, page) = (self.doc()?, self.page()?);
         let focused = self.ds()?.focused();
+        // A focused frame that is hidden or locked, or inside such a layer, offers nothing, as it
+        // does to a plain marquee, which walks from the page.
+        let open = |f: NodeId| std::iter::once(f).chain(doc.ancestors(f)).filter_map(|a| doc.node(a)).all(|n| n.visible && !n.locked);
         let mut hits = match (deep, focused) {
-            (true, _) => figcraft_doc::geometry::marquee_deep(doc, page, r),
+            (true, Some(f)) if !open(f) => Vec::new(),
+            (true, _) => figcraft_doc::geometry::marquee_deep(doc, focused.unwrap_or(page), r),
             (false, Some(f)) => figcraft_doc::geometry::marquee(doc, page, r, Some(f)),
             (false, None) => {
                 let (root, start_inside) = self.marquee_root(within)?;
