@@ -486,7 +486,8 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
             // Otherwise keep the centre.
             ds.view.vw = f64::from(rect.width());
             ds.view.vh = f64::from(rect.height());
-            if first && ds.fit_when_sized {
+            // A join link's layer (`&node=`) was selected before the canvas had a size: fit that.
+            if first && ds.fit_when_sized && !(std::mem::take(&mut ds.fit_selection_when_sized) && ds.zoom_to_selection()) {
                 ds.zoom_to_fit();
             }
         }
