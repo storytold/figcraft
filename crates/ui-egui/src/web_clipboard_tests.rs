@@ -274,7 +274,7 @@ fn a_paste_event_its_own_text_never_triggers_the_synchronous_text_read() {
     assert_eq!(reads.load(Ordering::Relaxed), 0, "still the event's text: no blocking re-read");
 }
 
-/// Alt+Shift+Cmd+C as a copy event, alone, after its key press or after a held key's repeat, and
+/// Alt+Shift+Cmd+C as a copy event, alone, after its key press or after the held key's repeat, and
 /// with the modifiers let go later in the same frame, and with only the key press telling the
 /// modifiers (no modifier change event): Copy as SVG writes the SVG to the clipboard once, and
 /// neither Copy properties (Alt+Cmd+C) nor a plain Copy takes the chord.
@@ -290,6 +290,16 @@ fn alt_shift_cmd_c_copies_svg_once() {
                 format!("key press {key:?} (Some(true): a repeat), modifiers let go in the frame: {release}, modifier change event: {announce}");
             let mut p = Page::new();
             let mut events = if announce { vec![Event::ModifiersChanged(m)] } else { vec![] };
+            // egui marks a press a repeat only while the key is down, so C goes down a frame
+            // before, and only the repeat frame is checked.
+            if key == Some(true) {
+                p.frame(
+                    [events.clone(), vec![Event::Key { key: Key::C, physical_key: Some(Key::C), pressed: true, repeat: false, modifiers: m }]]
+                        .concat(),
+                );
+                p.clipboard.clear();
+                p.app.ui.toast = None;
+            }
             if let Some(repeat) = key {
                 events.push(Event::Key { key: Key::C, physical_key: Some(Key::C), pressed: true, repeat, modifiers: m });
             }
