@@ -522,7 +522,10 @@ On the agents channel, `figcraft-cli mcp` sends each request's parameters as
 `{"automationWithin": {read, write}, "automationParams": params}`, `automationWithin` being the
 roots it was given. The window takes them apart, and runs the request with `automationParams` only
 while every folder the request is confined to lies inside `automationWithin` (checked with the
-roots it then runs under); otherwise it answers with an error and runs nothing.
+roots it then runs under); otherwise it answers with an error and runs nothing. Right after
+signing in, before the first such request, `figcraft-cli mcp` sends `agent.within {}`, which the
+agents channel answers with `{"within": true}`. A window from before this check doesn't know the
+request, and `figcraft-cli mcp` sends it nothing else: the call fails and says to update FigCraft.
 
 ### `app.quit {}`
 

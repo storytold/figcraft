@@ -126,8 +126,7 @@ impl Roots {
 /// The `agent_folders` answer (`agent.folders`) for requests confined to `roots`: the suite's
 /// `{read_folder, write_folder}` (`null` for a direction they may not use) with `confined`
 /// (`false`: not confined, as on the `--control` channel of an app started without roots) and
-/// `roots`, every folder they may read and write ([`Roots::to_json`], `null` when not confined):
-/// `figcraft-cli mcp` checks those lie inside its own roots before it sends the window a call.
+/// `roots`, every folder they may read and write ([`Roots::to_json`], `null` when not confined).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn folders_answer(roots: Option<&Roots>) -> serde_json::Value {
     let mut folders = craft_control::agents::AgentFolders::default();
@@ -148,6 +147,11 @@ pub fn folders_answer(roots: Option<&Roots>) -> serde_json::Value {
 pub const WITHIN: &str = "automationWithin";
 /// The request's own parameters beside [`WITHIN`].
 pub const WITHIN_PARAMS: &str = "automationParams";
+/// What `figcraft-cli mcp` asks the open window right after signing in, before it sends a call
+/// with its roots ([`wrap_within`]): only a window whose agents forwarder checks them
+/// ([`lies_within`]) answers `{"within": true}`. An older one doesn't know the request, and gets no
+/// call, as it would run the wrapped parameters as they are and confine nothing to the roots.
+pub const WITHIN_PROBE: &str = "agent.within";
 
 /// `params` sent with `within` (a [`Roots::to_json`]): the window runs the request only while the
 /// folders it confines the request to lie inside them ([`lies_within`]).

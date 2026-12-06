@@ -570,7 +570,9 @@ pub fn forward_agents(
                 let waits = request.deadline.map_or(TIMEOUT, |at| at.saturating_duration_since(Instant::now())).min(MAX_TIMEOUT);
                 // Every request `figcraft-cli mcp` sends comes wrapped with its roots, `events.poll` too.
                 let (params, within) = figcraft_engine::file_access::unwrap_within(request.params);
-                let reply = if request.method == "events.poll" {
+                let reply = if request.method == figcraft_engine::file_access::WITHIN_PROBE {
+                    json!({"ok": true, "result": {"within": true}})
+                } else if request.method == "events.poll" {
                     match event_poll(&events, &params) {
                         Ok(result) => json!({"ok": true, "result": result}),
                         Err(error) => json!({"ok": false, "error": error}),

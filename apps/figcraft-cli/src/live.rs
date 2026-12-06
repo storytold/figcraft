@@ -147,6 +147,17 @@ pub struct Options {
     pub consent: Box<dyn Fn(bool) -> bool + Send + Sync>,
 }
 
+/// Whether the window `a` signed in to checks the roots each call carries
+/// (`figcraft_engine::file_access::WITHIN_PROBE`); a window from before that gets no call.
+fn checks_within(a: &mut Attached) -> Result<(), String> {
+    match a.call(figcraft_engine::file_access::WITHIN_PROBE, serde_json::json!({})) {
+        Ok(answer) if answer["within"] == true => Ok(()),
+        _ => Err(format!(
+            "the open {APP_NAME} window is older than figcraft-cli and can't keep calls inside the automation roots; update {APP_NAME}, or start `mcp` with --headless"
+        )),
+    }
+}
+
 /// The MCP backend that routes each call ([`Options`]).
 pub struct LiveBackend {
     live: Live<WindowRoute, Session>,
@@ -166,9 +177,10 @@ impl LiveBackend {
                 Consent::new(consent(saved_consent), settings)
             },
             move |w: &Window| {
-                let a = Attached::signed_in(&w.addr(), w.token.clone())
-                    .map_err(|e| format!("can't reach the FigCraft window at {}: {e}", w.addr()))?
-                    .within(&roots);
+                let mut a =
+                    Attached::signed_in(&w.addr(), w.token.clone()).map_err(|e| format!("can't reach the FigCraft window at {}: {e}", w.addr()))?;
+                checks_within(&mut a)?;
+                let a = a.within(&roots);
                 let a = match timeout {
                     Some(t) => a.with_timeout(t).map_err(|e| format!("can't reach the FigCraft window at {}: {e}", w.addr()))?,
                     None => a,
