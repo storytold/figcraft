@@ -843,10 +843,12 @@ one undo step and returns the ids it made:
   first, siblings in the map's order (the right side top to bottom, then the left side, then an org
   chart's row left to right). The Outline section of a board's side panel shows it (#2642).
 - `board.mindMapMove {id, parent?, index?}` → `{id, parent, index}`: the node (not a first one) and
-  everything under it hang from `parent` (a mind map node on the same page, not under it; default
-  its own) at `index` among that parent's other children in outline order (default the end),
-  growing the way of the sibling it lands next to; the map lays itself out in that order at once.
-  One undo step. The outline's Tab, Shift+Tab, Alt+Up, Alt+Down and row drags run it.
+  everything under it hang from `parent` (a node of the same map, not under it; default its own)
+  at `index` among that parent's other children in outline order (a whole number from 0 to their
+  count; default the end), growing the way of the sibling it lands next to; the map lays itself out
+  in that order at once. Another map's node, a node under it and an index out of range are refused.
+  One undo step. The outline's Tab, Shift+Tab, Alt+Up, Alt+Down and row drags run it, and so does
+  a node dragged onto another node or between two siblings on the canvas.
 - `board.codeBlock {x?, y?, language?, text?, width?, parent?, edit?}` → `{id, text, language}`: a code
   block (`codeBlock` with its `language`): a dark panel holding monospace text (Liberation Mono 16 on a
   24 line where it is embedded or installed). `language` is `bash cpp css go graphql html javascript json
