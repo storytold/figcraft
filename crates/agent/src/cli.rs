@@ -32,8 +32,7 @@ pub enum Status {
 /// Find the program: the `PATH` the app was started with, then the folders installers use (an app
 /// opened from the Finder gets a short `PATH`).
 pub fn locate(kind: ApiKind) -> Option<PathBuf> {
-    let name = kind.program()?;
-    let exe = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+    let names = file_names(kind, cfg!(windows));
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
     if let Some(home) = home() {
         for d in [".local/bin", ".opencode/bin", ".bun/bin", ".npm-global/bin", ".claude/local", ".cargo/bin", "bin"] {
@@ -43,7 +42,40 @@ pub fn locate(kind: ApiKind) -> Option<PathBuf> {
     for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
         dirs.push(PathBuf::from(d));
     }
-    dirs.into_iter().map(|d| d.join(&exe)).find(|p| p.is_file())
+    find_in(dirs, &names)
+}
+
+/// The file names the program may have. On Windows, npm and pnpm install a `.cmd` launcher and no
+/// `.exe`. A batch launcher can't carry a line break in an argument, so it is taken only for
+/// OpenCode, whose rules travel in its environment and whose prompt can go on standard input
+/// ([`prompt_on_stdin`]); Claude Code and Codex take their multi-line rules as arguments.
+fn file_names(kind: ApiKind, windows: bool) -> Vec<String> {
+    let Some(name) = kind.program() else { return Vec::new() };
+    if !windows {
+        return vec![name.to_string()];
+    }
+    let mut names = vec![format!("{name}.exe")];
+    if kind == ApiKind::OpenCode {
+        names.push(format!("{name}.cmd"));
+    }
+    names
+}
+
+/// The first of `names` in the first folder that has one, as Windows searches `PATH`: folder by
+/// folder, an `.exe` before a `.cmd` in the same folder.
+fn find_in(dirs: impl IntoIterator<Item = PathBuf>, names: &[String]) -> Option<PathBuf> {
+    dirs.into_iter().find_map(|d| names.iter().map(|n| d.join(n)).find(|p| p.is_file()))
+}
+
+/// Whether the program is a Windows batch launcher (`.cmd` or `.bat`).
+fn is_batch(program: &Path) -> bool {
+    program.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+}
+
+/// Whether the request goes to the program on standard input instead of as an argument: OpenCode
+/// started through a batch launcher, which can't pass a line break in an argument.
+fn prompt_on_stdin(turn: &Turn<'_>) -> bool {
+    turn.kind == ApiKind::OpenCode && is_batch(turn.program) && turn.prompt.contains(['\r', '\n'])
 }
 
 fn home() -> Option<PathBuf> {
@@ -130,7 +162,7 @@ const TOKEN_ENV: &str = "FIGCRAFT_MCP_TOKEN";
 /// ([`stdin_message`]).
 pub fn command(turn: &Turn<'_>, files: &[PathBuf]) -> Command {
     let mut cmd = Command::new(turn.program);
-    let piped = turn.kind == ApiKind::ClaudeCode && !turn.images.is_empty();
+    let piped = (turn.kind == ApiKind::ClaudeCode && !turn.images.is_empty()) || prompt_on_stdin(turn);
     cmd.current_dir(turn.workdir).stdin(if piped { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
     match turn.kind {
         ApiKind::ClaudeCode => {
@@ -205,7 +237,9 @@ pub fn command(turn: &Turn<'_>, files: &[PathBuf]) -> Command {
             for f in files {
                 cmd.arg("--file").arg(f);
             }
-            cmd.arg("--").arg(turn.prompt);
+            if !piped {
+                cmd.arg("--").arg(turn.prompt);
+            }
         }
         ApiKind::OpenAiCompletions | ApiKind::AnthropicMessages => {}
     }
@@ -429,7 +463,7 @@ pub fn run(turn: &Turn<'_>, on_text: &mut dyn FnMut(&str), cancel: &Arc<AtomicBo
     };
     if let Some(mut stdin) = child.stdin.take() {
         use std::io::Write as _;
-        let message = stdin_message(turn);
+        let message = if prompt_on_stdin(turn) { turn.prompt.to_string() } else { stdin_message(turn) };
         // Closing standard input after the message ends the request.
         std::thread::spawn(move || {
             let _ = stdin.write_all(message.as_bytes());
@@ -663,5 +697,50 @@ mod tests {
         assert!(args(&command(&turn, std::slice::from_ref(&file))).windows(2).any(|w| w == ["--file", "/tmp/a.png"]));
         turn.kind = ApiKind::Codex;
         assert!(args(&command(&turn, std::slice::from_ref(&file))).windows(2).any(|w| w == ["--image", "/tmp/a.png"]));
+    }
+
+    #[test]
+    fn a_package_manager_launcher_is_found_on_windows() {
+        let root = std::env::temp_dir().join(format!("figcraft-cli-locate-{}", std::process::id()));
+        let (shims, native) = (root.join("pnpm"), root.join("native"));
+        std::fs::create_dir_all(&shims).expect("dir");
+        std::fs::create_dir_all(&native).expect("dir");
+        for f in [shims.join("opencode.cmd"), shims.join("codex.cmd"), native.join("opencode.exe")] {
+            std::fs::write(f, "").expect("write");
+        }
+        let names = file_names(ApiKind::OpenCode, true);
+        assert_eq!(find_in([shims.clone()], &names), Some(shims.join("opencode.cmd")), "a launcher-only install");
+        assert_eq!(find_in([shims.clone(), native.clone()], &names), Some(shims.join("opencode.cmd")), "the earlier folder wins");
+        std::fs::write(shims.join("opencode.exe"), "").expect("write");
+        assert_eq!(find_in([shims.clone()], &names), Some(shims.join("opencode.exe")), "an .exe before a .cmd in one folder");
+        assert_eq!(find_in([shims.clone()], &file_names(ApiKind::Codex, true)), None, "its rules don't fit a batch command line");
+        assert!(file_names(ApiKind::OpenCode, false).iter().all(|n| !n.contains('.')), "no extension elsewhere");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_multi_line_request_reaches_opencode_through_a_launcher() {
+        let dir = std::env::temp_dir();
+        let mut turn = Turn {
+            kind: ApiKind::OpenCode,
+            program: Path::new("C:/pnpm/opencode.cmd"),
+            model: "",
+            session: None,
+            prompt: "first line\nsecond line",
+            system: "rules",
+            mcp_url: "http://127.0.0.1:1/mcp",
+            mcp_token: "t",
+            workdir: &dir,
+            images: &[],
+        };
+        let args = |t: &Turn<'_>| command(t, &[]).get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert!(prompt_on_stdin(&turn));
+        assert!(!args(&turn).iter().any(|a| a.contains('\n')), "a batch launcher can't pass a line break");
+        turn.prompt = "one line";
+        assert!(!prompt_on_stdin(&turn));
+        assert!(args(&turn).ends_with(&["--".to_string(), "one line".to_string()]));
+        turn.prompt = "first line\nsecond line";
+        turn.program = Path::new("C:/bin/opencode.exe");
+        assert!(!prompt_on_stdin(&turn), "a program takes it as an argument");
     }
 }
