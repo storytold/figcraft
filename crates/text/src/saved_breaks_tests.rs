@@ -82,6 +82,64 @@ fn saved_breaks_that_would_overflow_the_box_are_dropped() {
     assert_eq!(lines(&t, w), own);
 }
 
+/// `t` in a family no machine has, so it is drawn with a stand-in.
+fn missing_font(t: &TextData) -> TextData {
+    let mut t = t.clone();
+    t.style.font_family = "Figcraft Missing Test Family".into();
+    t
+}
+
+#[test]
+fn saved_breaks_hold_with_a_stand_in_font_however_wide_it_sets() {
+    let Some(t) = text("Lorem ipsum a") else { return };
+    let mut t = missing_font(&t);
+    // The stand-in sets "Lorem ipsum" 10% wider than the box: the file's own font fitted it.
+    let w = width(&t, "Lorem ipsum") * 0.9;
+    assert_ne!(lines(&t, w), ["Lorem ipsum ", "a"], "unhinted, the stand-in wraps by its own measure");
+    t.save_breaks(vec![12], w);
+    assert_eq!(lines(&t, w), ["Lorem ipsum ", "a"]);
+}
+
+#[test]
+fn a_truncating_label_in_a_stand_in_font_keeps_its_saved_line_and_no_ellipsis() {
+    let Some(t) = text("Followers") else { return };
+    let mut t = missing_font(&t);
+    t.auto_resize = TextAutoResize::Truncate;
+    let w = width(&t, "Followers") * 0.9;
+    let one_line = layout(&t, None, None).height;
+    assert!(layout(&t, Some(w), Some(one_line)).truncated, "unhinted, the word splits and the second line is cut");
+    t.save_breaks(vec![], w);
+    let l = layout(&t, Some(w), Some(one_line));
+    assert!(!l.truncated, "the file showed the whole word on one line");
+    assert_eq!(l.lines.len(), 1);
+}
+
+#[test]
+fn a_truncating_text_in_a_stand_in_font_keeps_its_saved_lines_when_they_run_a_little_taller() {
+    let Some(t) = text("Lorem ipsum dolor sit") else { return };
+    let mut t = missing_font(&t);
+    t.auto_resize = TextAutoResize::Truncate;
+    let w = width(&t, "Lorem ipsum");
+    let starts: Vec<usize> = layout(&t, Some(w), None).lines.iter().skip(1).map(|l| l.char_start).collect();
+    assert!(!starts.is_empty(), "the text wraps");
+    t.save_breaks(starts.clone(), w);
+    let all = layout(&t, Some(w), None);
+    // The file's own font fitted its lines in a box a little shorter than the stand-in sets them.
+    let h = all.height * 0.95;
+    let unhinted = TextData { saved_breaks: None, ..t.clone() };
+    assert!(layout(&unhinted, Some(w), Some(h)).truncated, "unhinted, the last line is cut");
+    let l = layout(&t, Some(w), Some(h));
+    assert!(!l.truncated, "the file showed every line");
+    assert_eq!(l.lines.len(), all.lines.len());
+    // A box with room for far fewer lines still cuts them.
+    assert!(layout(&t, Some(w), Some(all.height / all.lines.len() as f64)).truncated);
+    // In an installed font the box decides, as the file's own font did.
+    let mut installed = TextData { style: text("").unwrap().style, ..t.clone() };
+    installed.save_breaks(starts, w);
+    let h = layout(&installed, Some(w), None).height * 0.95;
+    assert!(layout(&installed, Some(w), Some(h)).truncated);
+}
+
 #[test]
 fn saved_breaks_leave_hard_breaks_and_bad_starts_alone() {
     let Some(mut t) = text("Lorem ipsum a\nb") else { return };

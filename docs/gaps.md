@@ -107,7 +107,12 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   of the family, a stand-in) no longer wraps a word early or splits one in a narrow box. The
   breaks hold only while the box width and everything that moves a break (characters, fonts,
   sizes, spacing, case, axes, features, lists, paragraph settings) are as saved, and are given up
-  where a line would come out more than 3% (+1 px) wider than its box. The line breaker itself
+  where a line would come out more than 3% (+1 px) wider than its box in the text's own installed
+  font. Where the font isn't installed and a stand-in draws it, the breaks hold however wide the
+  stand-in sets them (#2030): before, a wider stand-in rewrapped the text into more lines, which a
+  truncating box cut with an ellipsis and which moved the layers around it. Auto-size text with
+  truncation on but no line limit also stays auto-size on import instead of becoming a fixed
+  truncating box. The line breaker itself
   was checked and left as is: trailing spaces and the letter spacing after a line's last glyph
   already stay out of the fit test, box widths aren't rounded and the fit tolerance is 1e-6 px,
   so the differences come from the fonts' advances. Evidence:

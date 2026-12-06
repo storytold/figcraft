@@ -92,8 +92,10 @@ fn paragraph(s: &Value, td: &mut TextData) {
     // A line limit applies only while truncation is on; a leftover `maxLines` is ignored.
     let ending = text(s, "textTruncation") == Some("ENDING");
     td.max_lines = num(s, "maxLines").filter(|n| ending && *n >= 1.0).map_or(0, |n| n.min(10_000.0) as u32);
-    // Auto height with a line limit keeps hugging its lines up to the limit.
-    if ending && !td.truncates() {
+    // A fixed box with truncation on cuts what runs past it. Auto height and auto width keep
+    // hugging their lines (up to the line limit, if any): with no limit there is nothing to cut,
+    // so a font that sets the text a little wider grows the box instead of ending it in an ellipsis.
+    if ending && td.auto_resize == TextAutoResize::None {
         td.auto_resize = TextAutoResize::Truncate;
     }
     td.paragraph_spacing = len(s, "paragraphSpacing").unwrap_or(0.0);

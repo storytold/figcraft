@@ -1125,9 +1125,13 @@ impl FontDb {
     /// The face to draw `family` + `style` with: the family's own, else for a well-known family
     /// that isn't installed a close stand-in in the same style ([`stand_ins`]), else the default.
     pub fn find_or_stand_in(&mut self, family: &str, style: &str) -> Option<Arc<Face>> {
-        self.find(family, style)
-            .or_else(|| stand_ins(&family.trim().to_lowercase()).iter().find_map(|f| self.find(f, style)))
-            .or_else(|| self.default_face())
+        self.find(family, style).or_else(|| self.stand_in(family, style))
+    }
+
+    /// The face that draws `family` + `style` when the family isn't installed: a close stand-in in
+    /// the same style ([`stand_ins`]), else the default.
+    pub fn stand_in(&mut self, family: &str, style: &str) -> Option<Arc<Face>> {
+        stand_ins(&family.trim().to_lowercase()).iter().find_map(|f| self.find(f, style)).or_else(|| self.default_face())
     }
 
     /// The default face (Inter Regular if embedded, else any system sans).

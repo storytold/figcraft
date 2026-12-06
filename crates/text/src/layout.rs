@@ -391,6 +391,8 @@ struct ShapedText {
     cluster_start: Vec<bool>,
     /// For each char, whether a Thai, Lao, Khmer or Burmese word starts there (empty without them).
     word_breaks: Vec<bool>,
+    /// Whether a style's own family isn't installed and a stand-in draws it.
+    stand_in: bool,
 }
 
 /// Zero-sized; only its address is used: a per-process seed for style fingerprints, so
@@ -517,8 +519,11 @@ fn shape_text(text: &TextData) -> ShapedText {
     let mut fallbacks = dbw.fallbacks();
     let mut faces: Vec<Option<Arc<Face>>> = Vec::with_capacity(styles.len());
     let mut style_fallbacks: Vec<Vec<Arc<Face>>> = Vec::with_capacity(styles.len());
+    let mut stand_in = false;
     for s in &styles {
-        faces.push(dbw.find_or_stand_in(&s.font_family, &s.font_style));
+        let own = dbw.find(&s.font_family, &s.font_style);
+        stand_in |= own.is_none();
+        faces.push(own.or_else(|| dbw.stand_in(&s.font_family, &s.font_style)));
         style_fallbacks.push(dbw.fallbacks_for(&s.font_style));
     }
     // Colour emoji are their own, large faces (Apple Color Emoji is ~180 MB): they are read only
@@ -620,7 +625,7 @@ fn shape_text(text: &TextData) -> ShapedText {
     }
 
     let word_breaks = crate::breaks::word_breaks(&chars);
-    ShapedText { chars, styles, faces, fallbacks, items, bidi, cluster_start, word_breaks }
+    ShapedText { chars, styles, faces, fallbacks, items, bidi, cluster_start, word_breaks, stand_in }
 }
 
 /// The face a grapheme cluster `cl` is shaped with. A letter and its marks come from one face that
@@ -737,15 +742,24 @@ fn safe_break_index(items: &[Item], chars: &[char], cluster_start: &[bool], line
     (line_start + 1..brk).rev().find(|&k| safe(k)).or(carry).unwrap_or(brk)
 }
 
-/// How much wider than its box a saved line may come out in the fonts at hand before the saved
-/// breaks are given up: past that the font isn't the one the file was laid out with (a stand-in),
-/// and the text wraps by its own measure.
+/// How much wider than its box a saved line may come out in the text's own fonts before the saved
+/// breaks are given up: past that the installed font isn't the version the file was laid out
+/// with, and the text wraps by its own measure.
 const SAVED_LINE_SLACK: f64 = 1.03;
+
+/// How much taller than its box a truncating text's saved lines may come out in a stand-in font
+/// before the lines past the box are cut: the file's own font fitted them, and a stand-in's
+/// natural line height can run this much taller (a UI font's ~1.2 against ~1.35).
+const STAND_IN_HEIGHT_SLACK: f64 = 1.2;
 
 /// Saved line starts being followed ([`TextData::saved_breaks_for`]).
 struct SavedStarts<'a> {
     starts: &'a [usize],
     next: usize,
+    /// A stand-in draws a font that isn't installed: the saved lines hold however wide it sets
+    /// them, so the text keeps the file's lines and box instead of wrapping into more lines (cut
+    /// with an ellipsis in a truncating box) by a font the file never used.
+    any_width: bool,
 }
 
 impl SavedStarts<'_> {
@@ -843,9 +857,10 @@ fn break_lines(
         {
             let (width, room) = (x + w - it.spacing, maxw - line_indent + hung);
             let line_char = items.get(line_start).map_or(0, |f| f.char_start);
+            let any_width = saved.as_ref().is_some_and(|s| s.any_width);
             let brk = match saved.as_mut().map(|s| s.due(line_char, it.char_start)) {
                 Some(true) => Some(i),
-                Some(false) if width > room * SAVED_LINE_SLACK + 1.0 => return None,
+                Some(false) if !any_width && width > room * SAVED_LINE_SLACK + 1.0 => return None,
                 Some(false) => None,
                 None => (width > room + 1e-6).then(|| {
                     safe_break_index(items, chars, cluster_start, line_start, last_break.filter(|b| *b >= line_start).map(|b| b + 1).unwrap_or(i))
@@ -1060,7 +1075,7 @@ where
 
 /// The lines of a text wrapped to `wrap`: the file's saved breaks while they hold, else greedy
 /// ones, re-broken for Balance or Pretty. `breaks` runs [`break_lines`] with a width per line and
-/// the saved starts to follow.
+/// the saved starts to follow. Also whether the saved breaks were followed.
 fn wrapped_lines(
     text: &TextData,
     wrap: Option<f64>,
@@ -1069,21 +1084,22 @@ fn wrapped_lines(
     line_indent_of: &dyn Fn(usize, bool, usize) -> f64,
     hung_of: &dyn Fn(LineRange) -> f64,
     breaks: &Breaker<'_>,
-) -> Vec<LineRange> {
+) -> (Vec<LineRange>, bool) {
     // Where the file saved its line breaks, they win while the text and box are as saved.
-    let saved = wrap.and_then(|w| text.saved_breaks_for(w)).map(|starts| SavedStarts { starts, next: 0 });
+    let saved = wrap.and_then(|w| text.saved_breaks_for(w)).map(|starts| SavedStarts { starts, next: 0, any_width: false });
     let from_saved = saved.and_then(|s| breaks(&|_, _| wrap, Some(s)));
     let followed = from_saved.is_some();
     let lines = from_saved.or_else(|| breaks(&|_, _| wrap, None)).unwrap_or_default();
     // Balance and Pretty re-break the paragraphs at narrower widths (never saved breaks).
-    match wrap {
+    let lines = match wrap {
         Some(w) if !followed && (0..text.paragraph_count()).any(|p| text.para_wrap_style(p) != WrapStyle::Auto) => {
             restyle_breaks(&|p| text.para_wrap_style(p), w, lines, items, policy, line_indent_of, hung_of, &|wrap_of| {
                 breaks(wrap_of, None).unwrap_or_default()
             })
         }
         _ => lines,
-    }
+    };
+    (lines, followed)
 }
 
 #[derive(Clone, Copy)]
@@ -1098,6 +1114,8 @@ struct LayoutFinish<'a> {
     faces: &'a [Option<Arc<Face>>],
     first_cap: f64,
     flow_height: f64,
+    /// The file's saved lines, drawn in a stand-in font ([`STAND_IN_HEIGHT_SLACK`]).
+    stand_in_saved: bool,
 }
 
 fn glyph_at(styles: &[TextStyle], item: &Item, pen: f64, baseline: f64) -> Option<Glyph> {
@@ -1119,12 +1137,13 @@ fn glyph_at(styles: &[TextStyle], item: &Item, pen: f64, baseline: f64) -> Optio
 }
 
 fn truncate_layout(out: &mut TextLayout, finish: &LayoutFinish<'_>) {
-    let LayoutFinish { text, box_height, wrap, lines, items, styles, .. } = *finish;
+    let LayoutFinish { text, box_height, wrap, lines, items, styles, stand_in_saved, .. } = *finish;
     let trim = text.leading_trim == LeadingTrim::CapHeight && text.path.is_none();
     let bottom = |line: &Line| if trim { line.baseline } else { line.top + line.height };
-    // Truncation by height.
+    // Truncation by height. The file's lines in a stand-in font may run taller than the box its
+    // own font fitted them in: they are not cut into an ellipsis for that.
     if matches!(text.auto_resize, TextAutoResize::Truncate)
-        && let Some(h) = box_height
+        && let Some(h) = box_height.map(|h| if stand_in_saved { h * STAND_IN_HEIGHT_SLACK } else { h })
         && out.height > h + 0.5
     {
         let keep = out.lines.iter().take_while(|l| bottom(l) <= h + 0.5).count().max(1);
@@ -1298,7 +1317,7 @@ fn finish_layout(out: &mut TextLayout, finish: LayoutFinish<'_>) {
 /// Lay out `text` for a box of `box_width` (used when the text wraps or aligns; for auto width
 /// pass `None`). `box_height` is used for truncation only.
 pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) -> TextLayout {
-    let ShapedText { chars, styles, faces, fallbacks, items, bidi, cluster_start, word_breaks } = shape_text(text);
+    let ShapedText { chars, styles, faces, fallbacks, items, bidi, cluster_start, word_breaks, stand_in } = shape_text(text);
     let rtl_para_at = |i: usize| bidi.as_ref().and_then(|b| b.rtl_para.get(i)).copied().unwrap_or(false);
 
     // List markers sit in a gutter (one more per nesting level) and wrapped lines hang at the
@@ -1339,10 +1358,11 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
     let held = if text.word_break == WordBreak::KeepAll { crate::breaks::keep_all_holds(&chars) } else { Vec::new() };
     let policy = BreakPolicy { words: &word_breaks, held: &held };
     let breaks = breaker(|wrap_of, saved| {
+        let saved = saved.map(|s| SavedStarts { any_width: stand_in, ..s });
         break_lines(&items, &chars, &cluster_start, policy, wrap_of, &line_indent_of, &rtl_para_at, hang_start, hang_end, saved)
     });
     let hung_of = |l: LineRange| hung_width(&items, l, hang_start, hang_end, &rtl_para_at);
-    let lines = wrapped_lines(text, wrap, &items, policy, &line_indent_of, &hung_of, &breaks);
+    let (lines, followed) = wrapped_lines(text, wrap, &items, policy, &line_indent_of, &hung_of, &breaks);
     // Line metrics and positions.
     let default_style = styles.first().cloned().unwrap_or_default();
     let default_face = faces.first().cloned().flatten();
@@ -1544,7 +1564,19 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
     out.width = out.lines.iter().map(|l| l.width).fold(0.0, f64::max);
     finish_layout(
         &mut out,
-        LayoutFinish { text, box_width, box_height, wrap, lines: &lines, items: &items, styles: &styles, faces: &faces, first_cap, flow_height: y },
+        LayoutFinish {
+            text,
+            box_width,
+            box_height,
+            wrap,
+            lines: &lines,
+            items: &items,
+            styles: &styles,
+            faces: &faces,
+            first_cap,
+            flow_height: y,
+            stand_in_saved: followed && stand_in,
+        },
     );
 
     out
