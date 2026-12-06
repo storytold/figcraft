@@ -1,0 +1,90 @@
+//! The "+" handles beside a selected mind map node (#2226), drawn headless: on the side its
+//! children grow on (both sides of a first node on both sides, below in an org chart), only for one
+//! node with the Move tool; a click adds a child of that node there, selects it and types in it,
+//! and one undo takes it away.
+
+use egui::{LayerId, Order, Rect};
+use figcraft_doc::{BoardItem, NodeId};
+use figcraft_engine::tools::ToolId;
+use serde_json::json;
+
+use crate::board_ui_tests::{board, click, mind_map, select};
+use crate::layers_drag_tests::Ui;
+use crate::mind_handles::handle_id;
+
+/// Where the "+" for a way shows, if it does.
+fn handle(u: &Ui, side: &str) -> Option<Rect> {
+    let layer = LayerId::new(Order::Middle, handle_id(side));
+    u.ctx.memory(|m| m.areas().visible_last_frame(&layer)).then(|| u.ctx.memory(|m| m.area_rect(layer.id))).flatten()
+}
+
+fn screen_box(u: &Ui, n: NodeId) -> Rect {
+    let b = u.app.session.doc().unwrap().world_bounds(n).unwrap();
+    Rect::from_two_pos(u.app.to_screen(b.x0, b.y0), u.app.to_screen(b.x1, b.y1))
+}
+
+fn layout(u: &mut Ui, n: NodeId, layout: &str) {
+    u.app.run("board.mindMapLayout", json!({"id": n, "layout": layout})).unwrap();
+}
+
+/// The mind map node a branch arrives at `n` from.
+fn parent(u: &Ui, n: NodeId) -> Option<NodeId> {
+    u.app.session.doc().unwrap().nodes().find_map(|l| match &l.board {
+        Some(BoardItem::Connector(c)) if c.branch && c.to.node() == Some(n) => c.from.node(),
+        _ => None,
+    })
+}
+
+#[test]
+fn handles_show_on_the_side_a_nodes_children_grow_on() {
+    let mut u = board();
+    let (root, kids, _) = mind_map(&mut u);
+    select(&mut u, &[kids[0]]);
+    let r = screen_box(&u, kids[0]);
+    let h = handle(&u, "right").expect("a handle right of a node of a map growing right");
+    assert!(h.min.x > r.max.x && (h.center().y - r.center().y).abs() < 1.0, "{h:?} beside {r:?}");
+    assert!(handle(&u, "left").is_none() && handle(&u, "down").is_none(), "only on the growing side");
+    // On both sides the first node has one each side.
+    layout(&mut u, root, "both");
+    select(&mut u, &[root]);
+    let r = screen_box(&u, root);
+    assert!(handle(&u, "right").is_some_and(|h| h.min.x > r.max.x), "right of the first node");
+    assert!(handle(&u, "left").is_some_and(|h| h.max.x < r.min.x), "left of the first node");
+    // An org chart's is below.
+    layout(&mut u, root, "down");
+    select(&mut u, &[root]);
+    let r = screen_box(&u, root);
+    assert!(handle(&u, "down").is_some_and(|h| h.min.y > r.max.y && (h.center().x - r.center().x).abs() < 1.0), "below the node");
+    assert!(handle(&u, "right").is_none() && handle(&u, "left").is_none());
+    // Two layers selected, or another tool: none.
+    select(&mut u, &[root, kids[0]]);
+    assert!(handle(&u, "down").is_none(), "two layers");
+    select(&mut u, &[root]);
+    u.app.session.set_tool(ToolId::Hand);
+    u.frame(vec![]);
+    u.frame(vec![]);
+    assert!(handle(&u, "down").is_none(), "another tool");
+}
+
+#[test]
+fn clicking_a_handle_adds_a_child_there_and_types_in_it() {
+    let mut u = board();
+    let (root, _, _) = mind_map(&mut u);
+    layout(&mut u, root, "both");
+    select(&mut u, &[root]);
+    let count = u.app.session.doc().unwrap().ids().count();
+    let r = screen_box(&u, root);
+    // Two children on the right and one on the left: the right handle still adds on the right.
+    let at = handle(&u, "right").expect("a handle on the right").center();
+    click(&mut u, at);
+    // While typing, the selection is the node's text.
+    let sel = u.app.session.selection().first().copied().expect("the new node is selected");
+    let new = figcraft_engine::board::owner_of_text(u.app.session.doc().unwrap(), sel).unwrap_or(sel);
+    assert_eq!(parent(&u, new), Some(root), "a child of the node");
+    assert!(screen_box(&u, new).min.x > r.max.x, "on the handle's side");
+    let te = u.app.session.ds().unwrap().text_edit.clone().expect("typing");
+    assert_eq!(figcraft_engine::board::owner_of_text(u.app.session.doc().unwrap(), te.id), Some(new), "typing in the new node");
+    u.app.run("edit.undo", json!({})).unwrap();
+    u.frame(vec![]);
+    assert_eq!(u.app.session.doc().unwrap().ids().count(), count, "one undo takes it away");
+}

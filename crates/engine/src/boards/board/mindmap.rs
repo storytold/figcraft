@@ -96,6 +96,19 @@ impl Grow {
         }
     }
 
+    /// Its name in commands (`board.mindMapAdd {side}`).
+    fn id(self) -> &'static str {
+        match self {
+            Grow::Right => "right",
+            Grow::Left => "left",
+            Grow::Down => "down",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Grow> {
+        [Grow::Right, Grow::Left, Grow::Down].into_iter().find(|g| g.id() == s)
+    }
+
     /// Its line: an org chart's are right-angled reporting lines, the others curves.
     fn routing(self) -> Routing {
         if self == Grow::Down { Routing::Elbow } else { Routing::Curved }
@@ -199,6 +212,41 @@ fn child_side(bs: &[Branch], node: NodeId) -> Grow {
     } else {
         Grow::Right
     }
+}
+
+/// The ways a new child of mind map node `node` grows, as its "+" handles offer them (right, left
+/// or down, `board.mindMapAdd {side}`): its own branch's way, or for a first node its map's sides
+/// (both ways on both sides). `None` for anything but a mind map node on a board.
+pub fn mind_child_sides(doc: &Document, node: NodeId) -> Option<Vec<&'static str>> {
+    if !is_board(doc) || doc.node(node)?.board != Some(BoardItem::MindNode) {
+        return None;
+    }
+    let bs = branches(doc);
+    if arriving(&bs, node).is_some() {
+        return Some(vec![map_side(&bs, node).id()]);
+    }
+    Some(match map_sides(doc, &bs, node) {
+        MindSides::Right => vec!["right"],
+        MindSides::Left => vec!["left"],
+        MindSides::Both => vec!["right", "left"],
+        MindSides::Down => vec!["down"],
+    })
+}
+
+/// The way `board.mindMapAdd` grows a new child of `node` (`side` asked, or the way it would
+/// choose): a node's own way, and a first node's sideways (right or left) unless it is an org chart,
+/// or down when it has no sideways children; a first node with no children takes any.
+fn child_way(cmd: &str, bs: &[Branch], node: NodeId, side: Option<&str>) -> Result<Grow> {
+    let own = child_side(bs, node);
+    let Some(side) = side else { return Ok(own) };
+    let asked = Grow::parse(side).ok_or_else(|| bad(cmd, format!("`side` is right, left or down, not `{side}`")))?;
+    let first = arriving(bs, node).is_none();
+    let lone = first && bs.iter().all(|b| b.parent != node);
+    let fits = asked == own || lone || (first && own != Grow::Down && asked != Grow::Down);
+    if !fits {
+        return Err(bad(cmd, format!("a child of that node grows {}", own.id())));
+    }
+    Ok(asked)
 }
 
 /// Which sides of its first node a mind map grows on, or down from it as an org chart
@@ -474,6 +522,10 @@ pub(super) fn mind_map_add(s: &mut Session, p: &Value) -> Result<Value> {
         Some("sibling") => true,
         Some(other) => return Err(bad(cmd, format!("`relation` is child or sibling, not `{other}`"))),
     };
+    let side = string(p, "side");
+    if sibling && side.is_some() {
+        return Err(bad(cmd, "`side` is for a child: a sibling grows its node's way"));
+    }
     let (page, container) = (s.page()?, n.parent.ok_or_else(|| bad(cmd, "that node has no parent"))?);
     if doc.page_of(from) != Some(page) {
         return Err(bad(cmd, "that node is on another page"));
@@ -492,7 +544,7 @@ pub(super) fn mind_map_add(s: &mut Session, p: &Value) -> Result<Value> {
         };
         (a.parent, a.grow, to)
     } else {
-        let grow = child_side(&bs, from);
+        let grow = child_way(cmd, &bs, from, side.as_deref())?;
         let last = map_children(doc, &bs, from, grow).last().and_then(|l| doc.world_bounds(*l));
         let to = match grow {
             Grow::Down => Point::new(last.map_or(at.center().x - MIND_MIN_W / 2.0, |l| l.x1 + MIND_GAP_Y), at.y1 + MIND_GAP_X),
