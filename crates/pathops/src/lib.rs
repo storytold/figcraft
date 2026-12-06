@@ -118,16 +118,25 @@ fn binary(a: &BezPath, b: &BezPath, op: linesweeper::BinaryOp) -> Result<BezPath
 
 /// [`binary`] with both operands read by fill rule `rule`.
 fn binary_by(a: &BezPath, b: &BezPath, rule: linesweeper::FillRule, op: linesweeper::BinaryOp) -> Result<BezPath, PathOpsError> {
+    Ok(binary_contours(a, b, rule, op)?.map_or_else(BezPath::new, |c| solid_contours(&c)))
+}
+
+/// The sweep's contours for [`binary_by`] (`None`: both operands empty).
+fn binary_contours(
+    a: &BezPath,
+    b: &BezPath,
+    rule: linesweeper::FillRule,
+    op: linesweeper::BinaryOp,
+) -> Result<Option<linesweeper::topology::Contours>, PathOpsError> {
     if a.elements().is_empty() && b.elements().is_empty() {
-        return Ok(BezPath::new());
+        return Ok(None);
     }
     if !finite(a) || !finite(b) {
         return Err(PathOpsError::BadInput);
     }
     let (a, b) = (closed(a), closed(b));
     budget::check([&a, &b])?;
-    let contours = sweep(|| linesweeper::binary_op(&a, &b, rule, op).map_err(|_| PathOpsError::BadInput))?;
-    Ok(solid_contours(&contours))
+    sweep(|| linesweeper::binary_op(&a, &b, rule, op).map_err(|_| PathOpsError::BadInput)).map(Some)
 }
 
 /// The thinnest contour (mean width, document units) kept from a sweep: narrower ones are slivers
@@ -167,6 +176,17 @@ pub fn simplify(path: &BezPath) -> Result<BezPath, PathOpsError> {
 pub fn simplify_with_rule(path: &BezPath, even_odd: bool) -> Result<BezPath, PathOpsError> {
     let rule = if even_odd { linesweeper::FillRule::EvenOdd } else { linesweeper::FillRule::NonZero };
     binary_by(path, &BezPath::new(), rule, linesweeper::BinaryOp::Union)
+}
+
+/// [`simplify_with_rule`] keeping every contour, however narrow: for a path that is scaled up
+/// before it is combined further, where a sliver here can be a visible width there.
+pub fn normalize_with_rule(path: &BezPath, even_odd: bool) -> Result<BezPath, PathOpsError> {
+    let rule = if even_odd { linesweeper::FillRule::EvenOdd } else { linesweeper::FillRule::NonZero };
+    let mut out = BezPath::new();
+    for c in binary_contours(path, &BezPath::new(), rule, linesweeper::BinaryOp::Union)?.iter().flat_map(|c| c.contours()) {
+        out.extend(c.path.elements().iter().copied());
+    }
+    Ok(out)
 }
 
 /// Combine `acc` (the operands so far) with the next operand `p` by `op`.

@@ -5,6 +5,7 @@
 use crate::boolean_cache_tests::{dark, outline, render};
 use figcraft_color::{Color, Paint};
 use figcraft_doc::{BoolOp, Document, NodeId, NodeKind, VectorNetwork, WindingRule};
+use figcraft_format::fig::kiwi::Kv;
 use figcraft_geom::Affine;
 use figcraft_geom::kurbo::{BezPath, Rect, Shape};
 
@@ -81,4 +82,69 @@ fn a_nested_subtract_cuts_a_ring() {
     assert!((area - (100.0 * 100.0 - (60.0 * 60.0 - 20.0 * 20.0))).abs() < 0.5, "{area}");
     let pix = render(&d, p);
     assert!(dark(&pix, 50, 50) && !dark(&pix, 30, 30));
+}
+
+#[test]
+fn narrow_layers_of_a_scaled_up_group_cutter_still_cut() {
+    let (mut d, _, b) = subtract();
+    let g = d.create(b, NodeKind::Group, "G", 0.0, 0.0, 0.0, 0.0).unwrap();
+    // 0.0008 wide in the group, 0.8 wide once the group's 1000× scale applies.
+    d.create(g, NodeKind::Rectangle, "Slit", 0.04, 0.02, 0.0008, 0.06).unwrap();
+    d.create(g, NodeKind::Rectangle, "Slot", 0.06, 0.02, 0.0008, 0.06).unwrap();
+    d.get_mut(g).unwrap().transform = Affine::scale(1000.0);
+    let area = outline(&d, b).area().abs();
+    assert!((area - (100.0 * 100.0 - 2.0 * 0.8 * 60.0)).abs() < 0.5, "{area}");
+}
+
+fn f(x: f64) -> Kv<'static> {
+    Kv::Float(x as f32)
+}
+
+/// A layer of a synthetic `.fig` message: id, parent (id, position), type, name, size and
+/// transform (`m00`, `m02`, `m12`).
+fn fig_layer(id: u64, parent: (u64, &str), ty: &'static str, name: &str, size: (f64, f64), xf: (f64, f64, f64)) -> Vec<(&'static str, Kv<'static>)> {
+    let guid = |local: u64| Kv::Object(vec![("sessionID", Kv::Uint(u64::from(local != 0))), ("localID", Kv::Uint(local))]);
+    vec![
+        ("guid", guid(id)),
+        ("parentIndex", Kv::Object(vec![("guid", guid(parent.0)), ("position", Kv::Str(parent.1.into()))])),
+        ("type", Kv::Enum(ty)),
+        ("name", Kv::Str(name.into())),
+        ("size", Kv::Object(vec![("x", f(size.0)), ("y", f(size.1))])),
+        ("transform", Kv::Object(vec![("m00", f(xf.0)), ("m01", f(0.0)), ("m02", f(xf.1)), ("m10", f(0.0)), ("m11", f(1.0)), ("m12", f(xf.2))])),
+    ]
+}
+
+#[test]
+fn an_imported_subtract_with_a_mirrored_layer_in_its_cutter_cuts_their_union() {
+    let black = Kv::Object(vec![
+        ("type", Kv::Enum("SOLID")),
+        ("color", Kv::Object(vec![("r", f(0.0)), ("g", f(0.0)), ("b", f(0.0)), ("a", f(1.0))])),
+        ("opacity", f(1.0)),
+        ("visible", Kv::Bool(true)),
+    ]);
+    let mut cut = fig_layer(2, (1, "!"), "BOOLEAN_OPERATION", "Cut", (100.0, 100.0), (1.0, 0.0, 0.0));
+    cut.extend([("booleanOperation", Kv::Enum("SUBTRACT")), ("fillPaints", Kv::Array(vec![black]))]);
+    // The document has no parent.
+    let mut document = fig_layer(0, (0, "!"), "DOCUMENT", "Document", (0.0, 0.0), (1.0, 0.0, 0.0));
+    document.remove(1);
+    let layers = vec![
+        document,
+        fig_layer(1, (0, "!"), "CANVAS", "Page", (0.0, 0.0), (1.0, 0.0, 0.0)),
+        cut,
+        fig_layer(3, (2, "!"), "RECTANGLE", "Base", (100.0, 100.0), (1.0, 0.0, 0.0)),
+        fig_layer(4, (2, "\""), "GROUP", "Cutter", (60.0, 40.0), (1.0, 20.0, 20.0)),
+        fig_layer(5, (4, "!"), "RECTANGLE", "A", (40.0, 40.0), (1.0, 0.0, 0.0)),
+        // Mirrored: x 20..60 of the group, drawn the other way round from A.
+        fig_layer(6, (4, "\""), "RECTANGLE", "M", (40.0, 40.0), (-1.0, 60.0, 0.0)),
+    ];
+    let message = Kv::Object(vec![("type", Kv::Enum("NODE_CHANGES")), ("nodeChanges", Kv::Array(layers.into_iter().map(Kv::Object).collect()))]);
+    let bytes = figcraft_format::fig::pack_canvas(figcraft_format::fig::EXPORT_SCHEMA, &message).unwrap();
+    let (d, _) = figcraft_format::fig::import(&bytes, "subtract").unwrap();
+    let b = d.nodes().find(|n| n.name == "Cut").unwrap();
+    assert!(matches!(b.kind, NodeKind::BooleanOp { op: BoolOp::Subtract }), "{:?}", b.kind);
+    // A ∪ M spans x 20..80, y 20..60 of the base: all of it is cut, the overlap too.
+    let area = outline(&d, b.id).area().abs();
+    assert!((area - (100.0 * 100.0 - 60.0 * 40.0)).abs() < 0.5, "{area}");
+    let pix = render(&d, d.first_page().unwrap());
+    assert!(!dark(&pix, 50, 40) && dark(&pix, 10, 10), "where the layers overlap is cut, the rest of the base stays");
 }

@@ -122,7 +122,8 @@ fn operands() -> &'static Mutex<PathCache> {
 /// Operand `path`, filled even-odd or non-zero, as the contours of the area it fills (cached).
 /// The path operations read every operand non-zero: an even-odd operand keeps its holes this way,
 /// and operands laid side by side (a group's layers) add up to their union whichever way each is
-/// drawn, mirrored or not. Past the path operations' caps or on invalid geometry, `path` as it is.
+/// drawn, mirrored or not. Narrow contours are kept: the layers above may still scale them up.
+/// Past the path operations' caps or on invalid geometry, `path` as it is.
 pub(crate) fn solid_operand(path: BezPath, even_odd: bool) -> BezPath {
     let mut h = DefaultHasher::new();
     hash_path(&path, &mut h);
@@ -131,7 +132,7 @@ pub(crate) fn solid_operand(path: BezPath, even_odd: bool) -> BezPath {
     if let Some(p) = locked(operands()).get(key) {
         return (*p).clone();
     }
-    match figcraft_pathops::simplify_with_rule(&path, even_odd) {
+    match figcraft_pathops::normalize_with_rule(&path, even_odd) {
         Ok(p) => {
             locked(operands()).insert(key, Arc::new(p.clone()));
             p
