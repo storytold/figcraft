@@ -483,7 +483,7 @@ fn agent_settings(app: &mut FigApp, ctx: &Context) {
         ui.label(tr("Servers agents can reach"));
         next_servers = crate::widgets::multiline_field(
             ui,
-            egui::Id::new("agent_servers"),
+            egui::Id::unique("agent_servers"),
             &servers,
             tr("One ws:// or wss:// address per line, without a key"),
             3,
