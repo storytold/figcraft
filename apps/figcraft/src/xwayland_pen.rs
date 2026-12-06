@@ -82,7 +82,7 @@ fn x_server_accepts(display: &str) -> bool {
         return false;
     }
     receiver.recv_timeout(X11_SETUP_TIMEOUT + Duration::from_millis(250)).unwrap_or_else(|e| {
-        log::info!("xwayland probe: no answer from the X server: {e}");
+        log::info!("xwayland probe: the probe got no answer: {e}");
         false
     })
 }

@@ -423,7 +423,7 @@ fn read_state(dir: &Path) -> Value {
         Ok(m) => m.len(),
         Err(e) => {
             if e.kind() != std::io::ErrorKind::NotFound {
-                log::warn!("preferences: can't stat {}: {e}", path.display());
+                log::warn!("preferences: can't stat the file: {:?}", e.kind());
             }
             return json!({});
         }
@@ -434,12 +434,14 @@ fn read_state(dir: &Path) -> Value {
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) => {
-            log::warn!("preferences: can't read {}: {e}", path.display());
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("preferences: can't read the file: {:?}", e.kind());
+            }
             return json!({});
         }
     };
     serde_json::from_str(&text).unwrap_or_else(|e| {
-        log::warn!("preferences: {} isn't valid JSON: {e}", path.display());
+        log::warn!("preferences: the file isn't valid JSON: {e}");
         json!({})
     })
 }
