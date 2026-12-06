@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 
-use crate::bundle::{Asset, Bundle, MAGIC, MAX_ASSETS, check_asset_name, compare_versions, newer, parse_version, sha256_hex};
+use crate::bundle::{Asset, Bundle, MAGIC, MAX_ASSETS, MAX_ICON_BYTES, check_asset_name, compare_versions, newer, parse_version, sha256_hex};
 
 fn wasm() -> Vec<u8> {
     wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "figcraft_run") (param i32) (result i32) i32.const 0))"#).unwrap()
@@ -101,6 +101,14 @@ fn an_icon_must_be_one_of_the_assets() {
     };
     assert_eq!(with_icon("assets/icon.png").unwrap().icon.as_deref(), Some("icon.png"));
     assert!(with_icon("logo.png").unwrap_err().contains("isn't in its assets folder"));
+    let sized = |bytes: usize| {
+        let mut b = bundle();
+        b.manifest = b.manifest.replacen('{', r#"{"icon": "icon.png", "#, 1);
+        b.assets[0].data = vec![0; bytes];
+        b.check()
+    };
+    assert!(sized(MAX_ICON_BYTES).is_ok(), "an icon at the limit is kept");
+    assert!(sized(MAX_ICON_BYTES + 1).unwrap_err().contains("larger than"));
 }
 
 #[test]

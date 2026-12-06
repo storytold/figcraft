@@ -235,9 +235,6 @@ fn own_asset(s: &Session, m: &Manifest, name: &str) -> std::result::Result<(std:
     Ok((file, own))
 }
 
-/// Largest icon file a plugin may ship.
-const MAX_ICON_BYTES: u64 = 256 * 1024;
-
 /// A plugin's icon, ready to draw.
 pub enum PluginIcon {
     /// An SVG, imported alone into a document of its own: the document and its layer.
@@ -252,7 +249,7 @@ pub fn icon(s: &Session, id: &str) -> Option<PluginIcon> {
     let m = &s.prefs.plugins.iter().find(|p| p.manifest.id == id)?.manifest;
     let name = m.icon.as_deref()?;
     let (file, own) = own_asset(s, m, name).ok()?;
-    let bytes = as_app(own, || crate::file_access::read_capped(&file, MAX_ICON_BYTES)).ok()?;
+    let bytes = as_app(own, || crate::file_access::read_capped(&file, figcraft_plugin::bundle::MAX_ICON_BYTES as u64)).ok()?;
     if !name.to_ascii_lowercase().ends_with(".svg") {
         return Some(PluginIcon::Picture(bytes));
     }
