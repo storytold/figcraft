@@ -7,7 +7,7 @@
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
@@ -73,9 +73,29 @@ fn is_batch(program: &Path) -> bool {
 }
 
 /// Whether the request goes to the program on standard input instead of as an argument: OpenCode
-/// started through a batch launcher, which can't pass a line break in an argument.
+/// started through a batch launcher, whose command line can't carry a line break and is cut off
+/// at about 8,000 characters.
 fn prompt_on_stdin(turn: &Turn<'_>) -> bool {
-    turn.kind == ApiKind::OpenCode && is_batch(turn.program) && turn.prompt.contains(['\r', '\n'])
+    turn.kind == ApiKind::OpenCode && is_batch(turn.program)
+}
+
+/// End the program. A batch launcher runs the program as a process of its own, so on Windows the
+/// whole tree is ended: killing the command interpreter alone would leave the program running.
+fn stop(child: &mut Child, program: &Path) {
+    if cfg!(windows) && is_batch(program) {
+        let taskkill = std::env::var_os("SystemRoot")
+            .map(|r| PathBuf::from(r).join("System32").join("taskkill.exe"))
+            .unwrap_or_else(|| PathBuf::from("taskkill.exe"));
+        let _ = Command::new(taskkill)
+            .args(["/T", "/F", "/PID"])
+            .arg(child.id().to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn home() -> Option<PathBuf> {
@@ -129,8 +149,7 @@ fn output(program: &Path, args: &[&str]) -> Option<String> {
             Some(s)
         }
         Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop(&mut child, program);
             None
         }
     }
@@ -493,8 +512,7 @@ pub fn run(turn: &Turn<'_>, on_text: &mut dyn FnMut(&str), cancel: &Arc<AtomicBo
     let mut failed: Vec<String> = Vec::new();
     loop {
         if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop(&mut child, turn.program);
             outcome.stopped = true;
             return outcome;
         }
@@ -521,8 +539,7 @@ pub fn run(turn: &Turn<'_>, on_text: &mut dyn FnMut(&str), cancel: &Arc<AtomicBo
     // The program closed its output but may still be running: Stop keeps working until it exits.
     let status = loop {
         if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop(&mut child, turn.program);
             outcome.stopped = true;
             return outcome;
         }
@@ -719,8 +736,9 @@ mod tests {
     }
 
     #[test]
-    fn a_multi_line_request_reaches_opencode_through_a_launcher() {
+    fn opencode_takes_the_request_on_its_input_through_a_launcher() {
         let dir = std::env::temp_dir();
+        let long = "x".repeat(10_000);
         let mut turn = Turn {
             kind: ApiKind::OpenCode,
             program: Path::new("C:/pnpm/opencode.cmd"),
@@ -734,13 +752,79 @@ mod tests {
             images: &[],
         };
         let args = |t: &Turn<'_>| command(t, &[]).get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
-        assert!(prompt_on_stdin(&turn));
         assert!(!args(&turn).iter().any(|a| a.contains('\n')), "a batch launcher can't pass a line break");
-        turn.prompt = "one line";
-        assert!(!prompt_on_stdin(&turn));
-        assert!(args(&turn).ends_with(&["--".to_string(), "one line".to_string()]));
-        turn.prompt = "first line\nsecond line";
+        turn.prompt = &long;
+        assert!(!args(&turn).iter().any(|a| a.len() >= long.len()), "nor a command line that long");
         turn.program = Path::new("C:/bin/opencode.exe");
-        assert!(!prompt_on_stdin(&turn), "a program takes it as an argument");
+        assert!(args(&turn).ends_with(&["--".to_string(), long.clone()]), "a program takes it as an argument");
+    }
+
+    /// A launcher named like OpenCode's, in a folder of its own, written from `body`.
+    #[cfg(windows)]
+    fn launcher(name: &str, body: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("figcraft-cli-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("opencode.cmd");
+        std::fs::write(&path, body.replace('\n', "\r\n")).expect("write");
+        path
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_launcher_receives_the_whole_request() {
+        let program = launcher("input", "@findstr \"^\" > \"%~dp0got.txt\"\n");
+        let dir = program.parent().expect("dir").to_path_buf();
+        let prompt = format!("make a card & a \"button\" at 100%\n{}", "y".repeat(9_000));
+        let turn = Turn {
+            kind: ApiKind::OpenCode,
+            program: &program,
+            model: "",
+            session: None,
+            prompt: &prompt,
+            system: "rules",
+            mcp_url: "http://127.0.0.1:1/mcp",
+            mcp_token: "t",
+            workdir: &dir,
+            images: &[],
+        };
+        let outcome = run(&turn, &mut |_| {}, &Arc::new(AtomicBool::new(false)));
+        assert_eq!(outcome.error, None);
+        let got = std::fs::read_to_string(dir.join("got.txt")).expect("the launcher ran");
+        assert_eq!(got.lines().collect::<Vec<_>>(), prompt.lines().collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stop_ends_what_a_launcher_started() {
+        // The launcher waits on one program of its own, which leaves a mark if it outlives Stop.
+        let program = launcher(
+            "stop",
+            "@powershell -NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 4; Set-Content -LiteralPath '%~dp0late.txt' -Value late\"\n",
+        );
+        let dir = program.parent().expect("dir").to_path_buf();
+        let turn = Turn {
+            kind: ApiKind::OpenCode,
+            program: &program,
+            model: "",
+            session: None,
+            prompt: "go",
+            system: "rules",
+            mcp_url: "http://127.0.0.1:1/mcp",
+            mcp_token: "t",
+            workdir: &dir,
+            images: &[],
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let later = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            later.store(true, Ordering::Relaxed);
+        });
+        assert!(run(&turn, &mut |_| {}, &cancel).stopped);
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(!dir.join("late.txt").exists(), "the program the launcher started kept running");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
