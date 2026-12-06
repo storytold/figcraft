@@ -71,6 +71,7 @@ pub fn checked(s: &Session, id: &str) -> Option<bool> {
     match id {
         "view.autoHideNavBar" => return Some(s.prefs.nav_bar_auto_hide),
         "pref.liveDrag" => return Some(s.prefs.live_drag),
+        "text.checkSpelling" => return Some(s.prefs.spell_check),
         _ => {}
     }
     let mut v = s.ds().ok()?.view.clone();

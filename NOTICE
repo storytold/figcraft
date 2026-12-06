@@ -21,6 +21,13 @@ Rust crate dependencies keep their own licenses (MIT, Apache-2.0, BSD, ISC, Zlib
 default fonts, CDLA-Permissive-2.0 for the root certificate list webpki-roots compiles in, and
 similar permissive licenses); see each crate's metadata.
 
+Spelling word list
+------------------
+Spell check uses craft-libs' craft-proof (https://github.com/storytold/craft-libs, commit
+d45308b704a4c60e3538c38294b911ba6fa514f0), which embeds the words of the Moby Hyphenator II list by
+Grady Ward (public domain, Project Gutenberg eBook #3204) and its contributors' own list of modern
+English words (MIT OR Apache-2.0). No dictionary file is added to this repository.
+
 Linux Wayland window decorations
 -------------------------------
 sctk-adwaita 0.10.1 (https://github.com/PolyMeilex/sctk-adwaita,

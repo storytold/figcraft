@@ -24,7 +24,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 | 8 | Platform QA: Linux and the browser left (Windows pass done 2026-10-11) | Stability/platforms | 10–20 | [hardware-parity](hardware-parity.md) |
 | 9 | Figma Draw: pen pressure on macOS/Linux tablets (multi-edit, brushes, pressure, text on a path and pattern fills landed) | Feature | 1–3 | [target-app-parity](target-app-parity.md) |
 | 10 | Team libraries: no team-wide lists or accounts; analytics don't count modes | Feature | 4–8 | [components-parity](components-parity.md) |
-| 11 | Spell check | Feature | 4–8 | [target-app-parity](target-app-parity.md) |
+| 11 | Spell check: English only; no language choice or Language packs yet | Feature | 1–3 | [target-app-parity](target-app-parity.md) |
 | 12 | Video fills; HEIC images | File format | 3–6 | [file-format-parity](file-format-parity.md) |
 | 13 | Vector tail: none left (boolean hit testing on the result landed 2026-10-11) | Feature | — | [target-app-parity](target-app-parity.md) |
 | 14 | Variables: extended collections checked on real libraries (the tail landed 2026-10-12) | Feature | 0–1 | [components-parity](components-parity.md) |
@@ -474,10 +474,19 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 - **Estimate:** 4–8 h, the accounts part after gap 2.
 
 ### 11. Spell check
-- **Missing:** spelling underline and suggestions while editing text.
-- **Evidence:** no spell-check code in the repo.
-- **Estimate:** 4–8 h with a permissively licensed dictionary and checker (provenance per
-  `ATTRIBUTION.md`).
+- **Landed (2026-12-06):** misspelled words of the text layer being edited get a wavy underline in
+  the theme's danger colour (not the word the caret is in); right-clicking one lists up to five
+  suggestions, Ignore (until the app quits) and Add to dictionary (kept in preferences). Text ▸
+  Spelling ▸ Check spelling turns it off and on (on by default, saved). The words are checked by
+  craft-libs' `craft-proof` (#2644): FigCraft adds no dictionary; without the craft-i18n Language
+  data (`CRAFT_I18N_DIR`, not set by this repository) English is an installed Hunspell English or
+  craft-proof's public-domain Moby word list, the browser included. Only the edited layer is
+  checked, again only when the document changes, each word's answer cached. Agents:
+  `text.spellcheck`, `text.addWord`, `text.ignoreWord`, `text.replaceWord`, `text.checkSpelling`
+  ([`mcp.md`](mcp.md#spell-check)).
+- **Missing:** a language choice (English only; the engine takes any `craft-proof` language) and
+  Language packs; the user dictionary isn't shared with the other Craft apps'.
+- **Estimate:** 1–3 h.
 
 ### 12. Video fills; HEIC images
 - **Landed (2026-10-11):** animated GIF fills (the file kept as is, the first frame on the canvas

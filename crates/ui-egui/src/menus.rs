@@ -15,6 +15,7 @@ use crate::toolbar::pretty_shortcut;
 mod clipboard;
 mod palette;
 mod select_layer;
+mod spelling;
 mod tree;
 
 pub use clipboard::paste;
@@ -25,6 +26,7 @@ pub(crate) use palette::{ActionRow, command_sections, palette_sections, recent_r
 pub use palette::{PaletteTab, set_palette, toggle_palette};
 pub use select_layer::open_select_layer;
 use select_layer::{SELECT_LAYER, select_layer_ask_id, select_layer_menu};
+use spelling::spelling_entries;
 #[cfg(test)]
 pub(crate) use tree::{AIM_REST, HOVER_DELAY, heading_for, in_triangle};
 use tree::{At, SubmenuOptions, menu_frame, plain_row_hover, set_open, submenu_at};
@@ -493,6 +495,9 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
         let mut close = false;
         let area = egui::Area::new(ctx_menu_id()).fixed_pos(pos).order(egui::Order::Foreground).constrain(true).show(ctx, |ui| {
             menu_frame(ui, &t, At { root: ctx_menu_id(), path: String::new() }, |ui| {
+                if spelling_entries(app, ui, pos, &t) {
+                    close = true;
+                }
                 if select_layer_menu(app, ui, pos, &t) {
                     close = true;
                 }

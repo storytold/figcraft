@@ -63,6 +63,7 @@ pub use canvas::textpreview;
 pub use canvas::tools;
 pub use canvas::vectoredit;
 pub use content::datafill;
+pub use content::spelling;
 pub use content::synthetic;
 pub use content::synthetic_ds;
 pub use content::templates;
@@ -187,6 +188,8 @@ pub struct Session {
     pub agent: Option<String>,
     /// Where an attached AI agent last worked ([`Session::agent_presence_at`]): display only.
     pub agent_presence: Option<agent::AgentPresence>,
+    /// Spell check while editing text: the language, answers so far and words ignored this run.
+    pub spelling: spelling::Spelling,
 }
 
 impl Default for Session {
@@ -729,6 +732,8 @@ mod shortcut_parity_tests;
 mod sketch_import_tests;
 #[cfg(test)]
 mod slot_tests;
+#[cfg(test)]
+mod spelling_tests;
 #[cfg(test)]
 mod stored_ids_tests;
 #[cfg(test)]

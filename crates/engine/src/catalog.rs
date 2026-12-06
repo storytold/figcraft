@@ -238,6 +238,9 @@ pub static MENU: &[MenuItem] = &[
     // FigCraft's own (in `OWN`): math typed into text layers becomes its result.
     m!("Text", "Replace math with result", "text.calculate"),
     m!("Text", "Missing fonts…", "text.missingFonts"),
+    m!("Text", SEP, ""),
+    // FigCraft's own (in `OWN`): underline misspelled words while editing text.
+    m!("Text/Spelling", "Check spelling", "text.checkSpelling"),
     // Arrange
     m!("Arrange", "Align left", "align.left"),
     m!("Arrange", "Align horizontal centers", "align.hcenter"),
@@ -316,7 +319,7 @@ pub fn items() -> impl Iterator<Item = &'static MenuItem> {
 
 /// Items the parity count leaves out (as it does the `collab.` ones): FigCraft's own, and the
 /// navigation bar's auto-hide, whose place in the reference menu isn't recorded here.
-const OWN: [&str; 12] = [
+const OWN: [&str; 13] = [
     "edit.duplicateAsInstances",
     "file.exportPrototypeHtml",
     "file.newFromTemplate",
@@ -329,6 +332,7 @@ const OWN: [&str; 12] = [
     "text.directionAuto",
     "view.autoHideNavBar",
     "pref.liveDrag",
+    "text.checkSpelling",
 ];
 
 /// Coverage: (implemented, total, missing ids). `extra` lists ids implemented by the UI layer.

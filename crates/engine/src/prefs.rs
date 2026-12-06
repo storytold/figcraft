@@ -84,6 +84,12 @@ pub struct Prefs {
     /// `figcraft://` invite links open this app (`collab.registerLinks`); `None`: on for installed
     /// builds, off for development builds.
     pub invite_links: Option<bool>,
+    /// Underline misspelled words while editing text (Text ▸ Spelling ▸ Check spelling,
+    /// `text.checkSpelling`).
+    pub spell_check: bool,
+    /// Words never flagged as misspelled (Add to dictionary, `text.addWord`), lowercased.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dictionary: Vec<String>,
     /// Installed plugins (Plugins menu), in menu order.
     #[serde(serialize_with = "plugins::persisted")]
     pub plugins: Vec<plugins::InstalledPlugin>,
@@ -228,6 +234,8 @@ impl Default for Prefs {
             auto_save: false,
             start_on_home: false,
             invite_links: None,
+            spell_check: true,
+            dictionary: Vec::new(),
             plugins: Vec::new(),
             plugin_settings: BTreeMap::new(),
             plugin_directory: None,
