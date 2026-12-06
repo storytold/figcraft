@@ -1736,6 +1736,7 @@ fn pointer(app: &mut FigApp, p: &Value) -> Result<Value, String> {
         alt: b(p, "alt"),
         cmd: b(p, "cmd"),
         ctrl: b(p, "ctrl"),
+        space: b(p, "space"),
         zoom,
         pressure: pressure("pressure"),
     };

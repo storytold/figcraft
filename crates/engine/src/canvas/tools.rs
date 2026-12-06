@@ -260,6 +260,9 @@ pub struct PointerEvent {
     /// Cmd on macOS, Ctrl elsewhere.
     pub cmd: bool,
     pub ctrl: bool,
+    /// Space held: layers being moved keep their parent (they don't go into the frame under the
+    /// pointer).
+    pub space: bool,
     /// Screen pixels per page unit.
     pub zoom: f64,
     /// Pen pressure, 0..1, where the device reports it (`None`: a mouse, or a platform that doesn't).
@@ -273,7 +276,7 @@ pub(crate) fn within_slop(ev: &PointerEvent, start: Point) -> bool {
 
 impl PointerEvent {
     pub fn at(kind: PointerKind, x: f64, y: f64, zoom: f64) -> Self {
-        Self { kind, x, y, sx: x * zoom, sy: y * zoom, shift: false, alt: false, cmd: false, ctrl: false, zoom, pressure: None }
+        Self { kind, x, y, sx: x * zoom, sy: y * zoom, shift: false, alt: false, cmd: false, ctrl: false, space: false, zoom, pressure: None }
     }
     pub(crate) fn p(&self) -> Point {
         Point::new(self.x, self.y)
@@ -481,6 +484,8 @@ pub(crate) enum Gesture {
         /// A press on one layer of a multi-selection, or on a layer inside a selected one, that
         /// keeps the selection to drag it all: a release without a drag selects just this layer.
         keep: Option<NodeId>,
+        /// Space was held at the last move: the layers keep their parent.
+        keep_parent: bool,
     },
     Resize {
         start: Point,
@@ -737,6 +742,12 @@ impl ToolState {
 
     pub fn busy(&self) -> bool {
         !matches!(self.gesture, Gesture::None)
+    }
+
+    /// Whether layers are being moved (pressed on, dragged or not yet): Space then keeps them in
+    /// their parent instead of panning.
+    pub fn moves_layers(&self) -> bool {
+        matches!(self.gesture, Gesture::Move { .. })
     }
 
     /// Whether the gesture under way pans the canvas when the pointer holds near the viewport's
