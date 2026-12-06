@@ -18,6 +18,7 @@ use super::items::{add, add_text, owner_of_text};
 use super::{INK, Result, Session, bad, boolean, get, id, is_board, num_or, parent_of, require, string, textedit};
 use crate::EngineError;
 
+mod drop;
 mod outline;
 pub use outline::{OutlineRow, OutlineStep, mind_outline, outline_drop, outline_step};
 pub(super) use outline::{mind_map_move, mind_map_outline};
@@ -580,36 +581,42 @@ fn hangs_under(bs: &[Branch], node: NodeId, top: NodeId) -> bool {
     true
 }
 
-/// A node that moved by itself (a drag, a nudge) and whose middle is now on another node becomes
-/// that node's child, with everything under it: its branch leaves the new parent ("Dropping a node
-/// on another node makes it that node's child"). A first node, with no branch arriving, and a
-/// drop on a node under the moved one change nothing. The layers whose places follow are stirred.
+/// Node `a.child`, with everything under it, hangs from `parent` growing `grow`: its own branch
+/// leaves `parent` and the branches under it follow its way (between an org chart's rows and a
+/// sideways map's columns, with the other map's lines).
+fn rehang(doc: &mut Document, bs: &[Branch], a: Branch, parent: NodeId, grow: Grow) {
+    let (_, kids) = children_of(bs);
+    let below: Vec<NodeId> = under(doc, &kids, a.child, a.grow, &mut BTreeSet::from([a.child])).into_iter().map(|(k, _)| k.line).collect();
+    let turn = (a.grow == Grow::Down) != (grow == Grow::Down);
+    let (out, back) = grow.sides();
+    for (k, line) in std::iter::once(a.line).chain(below).enumerate() {
+        let Some(BoardItem::Connector(c)) = doc.node_mut(line).and_then(|n| n.board.as_mut()) else { continue };
+        if k == 0 {
+            c.from = End::Node { node: parent, side: out, at: None };
+        } else {
+            set_side(&mut c.from, out);
+        }
+        set_side(&mut c.to, back);
+        if turn {
+            set_routing(c, grow.routing());
+        }
+    }
+}
+
+/// A node that moved by itself (a drag, a nudge) hangs where it was let go ([`drop::landing`]):
+/// from the node its middle is on, or among the children its middle is between, with everything
+/// under it. A first node, with no branch arriving, a drop on a node under the moved one and one
+/// away from every column change nothing. The layers whose places follow are stirred.
 fn regraft(doc: &mut Document, before: &Document, touched: &BTreeSet<NodeId>) -> BTreeSet<NodeId> {
     let mut stirred = BTreeSet::new();
-    let is_node = |doc: &Document, id: NodeId| doc.node(id).is_some_and(|n| n.board == Some(BoardItem::MindNode));
     for &id in touched {
-        let moved = is_node(doc, id) && before.node(id).zip(doc.node(id)).is_some_and(|(b, n)| b.transform != n.transform);
+        let moved = drop::is_node(doc, id) && before.node(id).zip(doc.node(id)).is_some_and(|(b, n)| b.transform != n.transform);
         let Some(mid) = doc.world_bounds(id).map(|r| r.center()).filter(|_| moved) else { continue };
         let bs = branches(doc);
         let Some(a) = arriving(&bs, id) else { continue };
-        let page = doc.page_of(id);
-        let onto = doc
-            .nodes()
-            .map(|n| n.id)
-            .filter(|t| *t != id && is_node(doc, *t) && doc.page_of(*t) == page && doc.world_bounds(*t).is_some_and(|r| r.contains(mid)))
-            .find(|t| !hangs_under(&bs, *t, id));
-        let Some(onto) = onto.filter(|t| *t != a.parent) else { continue };
-        let grow = child_side(&bs, onto);
-        let (out, back) = grow.sides();
-        if let Some(BoardItem::Connector(c)) = doc.node_mut(a.line).and_then(|n| n.board.as_mut()) {
-            c.from = End::Node { node: onto, side: out, at: None };
-            c.to = End::Node { node: id, side: back, at: None };
-            // Dropped between an org chart and a map that grows sideways: the new map's line.
-            if (a.grow == Grow::Down) != (grow == Grow::Down) {
-                set_routing(c, grow.routing());
-            }
-            stirred.extend([a.parent, onto, id]);
-        }
+        let Some((parent, grow)) = drop::landing(doc, &bs, a, mid).filter(|l| *l != (a.parent, a.grow)) else { continue };
+        rehang(doc, &bs, a, parent, grow);
+        stirred.extend([a.parent, parent, id]);
     }
     stirred
 }

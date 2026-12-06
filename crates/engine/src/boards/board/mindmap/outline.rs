@@ -8,10 +8,7 @@ use figcraft_doc::{BoardItem, Document, MIND_MAX_NODES, NodeId};
 use serde_json::{Value, json};
 
 use super::super::{Result, Session, bad, id, is_board, num, require, text_of};
-use super::{
-    Branch, Grow, arriving, branches, child_side, children_of, hangs_under, lay_out_ranked, map_children, map_root, set_routing, set_side, target,
-    under,
-};
+use super::{Branch, Grow, arriving, branches, child_side, hangs_under, lay_out_ranked, map_children, map_root, rehang, target};
 use crate::EngineError;
 
 /// The ways a node's children grow, in outline order.
@@ -168,24 +165,9 @@ pub(in super::super) fn mind_map_move(s: &mut Session, p: &Value) -> Result<Valu
         before.iter().filter(|s| s.1 == grow).map(|s| s.0).chain([node]).chain(after.iter().filter(|s| s.1 == grow).map(|s| s.0)).collect();
     let mut rank = ranks(doc, &bs);
     rank.extend(group.iter().enumerate().map(|(i, c)| (*c, i)));
-    let (_, kids) = children_of(&bs);
-    let below: Vec<NodeId> = under(doc, &kids, node, a.grow, &mut BTreeSet::from([node])).into_iter().map(|(k, _)| k.line).collect();
-    let (root, turn) = (map_root(&bs, parent), (a.grow == Grow::Down) != (grow == Grow::Down));
+    let root = map_root(&bs, parent);
     let doc = s.doc_mut()?;
-    for (k, line) in std::iter::once(a.line).chain(below).enumerate() {
-        let Some(BoardItem::Connector(c)) = doc.node_mut(line).and_then(|n| n.board.as_mut()) else { continue };
-        let (out, back) = grow.sides();
-        // Its own branch leaves the new parent; the ones under it follow its way.
-        if k == 0 {
-            c.from = figcraft_doc::End::Node { node: parent, side: out, at: None };
-        } else {
-            set_side(&mut c.from, out);
-        }
-        set_side(&mut c.to, back);
-        if turn {
-            set_routing(c, grow.routing());
-        }
-    }
+    rehang(doc, &bs, a, parent, grow);
     lay_out_ranked(doc, root, &rank);
     Ok(json!({"id": node, "parent": parent, "index": index}))
 }
