@@ -254,7 +254,7 @@ Hours in this narrative are the builders' estimates; the tables above supersede 
    width tool ⇧W: drag the path to add a width point, slide points, drag their handles, Delete;
    smooth interpolation per subpath, dashes, caps and joins, canvas/PNG/SVG/PDF and outline stroke),
    a transform box around several selected points (corners and edges scale them, Shift keeps
-   proportions, Alt from the centre; just outside a corner rotates, Shift in 15° steps; drag inside
+   proportions, Alt from the centre; just outside a corner rotates, Shift in 15° steps; the box keeps its angle after the drag; drag inside
    to move; the Design panel's X/Y/W/H, align, distribute and flip/rotate act on the points), point snapping while
    dragging points or handles and with both pens (to the points and segment midpoints of this and
    other vectors, the usual layer targets and the pixel grid, with guides and a marker on the point
