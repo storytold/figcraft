@@ -226,8 +226,10 @@ struct Staged(Option<PathBuf>);
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        if let Some(dir) = self.0.take() {
-            let _ = std::fs::remove_dir_all(dir);
+        if let Some(dir) = self.0.take()
+            && let Err(e) = std::fs::remove_dir_all(&dir)
+        {
+            log::warn!("can't remove {}: {e}", dir.display());
         }
     }
 }
@@ -409,7 +411,9 @@ pub struct Outcome {
 /// Run one turn to the end, streaming text through `on_text`; Stop kills the program.
 pub fn run(turn: &Turn<'_>, on_text: &mut dyn FnMut(&str), cancel: &Arc<AtomicBool>) -> Outcome {
     let mut outcome = Outcome { session: turn.session.map(str::to_string), usage: Usage::default(), stopped: false, error: None };
-    let _ = std::fs::create_dir_all(turn.workdir);
+    if let Err(e) = std::fs::create_dir_all(turn.workdir) {
+        log::warn!("can't create {}: {e}", turn.workdir.display());
+    }
     let name = turn.kind.label();
     // Declared before the child, so the copies outlive it: removed after it has exited.
     let mut staged = Staged(None);
@@ -432,15 +436,22 @@ pub fn run(turn: &Turn<'_>, on_text: &mut dyn FnMut(&str), cancel: &Arc<AtomicBo
         let message = stdin_message(turn);
         // Closing standard input after the message ends the request.
         std::thread::spawn(move || {
-            let _ = stdin.write_all(message.as_bytes());
-            let _ = stdin.write_all(b"\n");
+            if let Err(e) = stdin.write_all(message.as_bytes()).and_then(|()| stdin.write_all(b"\n")) {
+                log::warn!("can't send the message to the program: {e}");
+            }
         });
     }
     let (tx, rx) = channel::<String>();
     if let Some(stdout) = child.stdout.take() {
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
+                let line = match line {
+                    Ok(l) => l,
+                    Err(e) => {
+                        log::warn!("can't read the program's output: {e}");
+                        break;
+                    }
+                };
                 if tx.send(line).is_err() {
                     break;
                 }
@@ -498,7 +509,10 @@ pub fn run(turn: &Turn<'_>, on_text: &mut dyn FnMut(&str), cancel: &Arc<AtomicBo
             Err(e) => break Err(e),
         }
     };
-    let stderr = erx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
+    let stderr = erx.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|e| {
+        log::debug!("no stderr text from the program: {e}");
+        String::new()
+    });
     if !failed.is_empty() {
         outcome.error = Some(format!("{name}: {}", failed.join("; ")));
     } else if let Ok(s) = status
