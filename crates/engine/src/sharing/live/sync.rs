@@ -270,6 +270,8 @@ impl Session {
             ds.view.zoom = zoom.clamp(ViewState::MIN_ZOOM, ViewState::MAX_ZOOM);
         }
         ds.revision += 1;
+        // The canvas keeps the followed view when it first gets its size (no page or `&node=` fit).
+        ds.fit_when_sized = false;
         live.followed = Some(FollowedView { page: ds.page, cx: ds.view.cx, cy: ds.view.cy, zoom: ds.view.zoom });
     }
 

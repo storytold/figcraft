@@ -65,3 +65,27 @@ fn a_layer_that_isnt_there_opens_the_file_as_usual() {
         assert!(h.app.ui.last_error.is_none(), "no error for `&node={node}`: {:?}", h.app.ui.last_error);
     }
 }
+
+#[test]
+fn a_spotlight_on_when_the_file_arrives_wins_over_the_layer() {
+    use figcraft_engine::live::{Event as LiveEvent, Presence, Signal};
+    let (mut h, _) = Harness::new();
+    let (_, layer) = layer_on_second_page(&mut h);
+    let first = h.page();
+    h.app.ui.home = true;
+    h.app.ui.live.code = format!("{LINK}&node={}", layer.0);
+    let shapes = h.frames(3);
+    h.click(text_center(&shapes, "Join"));
+    h.welcome();
+    // Hana spotlights the first page as the file arrives; the canvas then gets its size.
+    h.send(vec![
+        LiveEvent::Signal(1, Signal::spotlight(true)),
+        LiveEvent::Presence(1, Presence { viewport: Some((first, 100.0, 100.0, 600.0, 400.0)), ..Presence::default() }),
+    ]);
+    h.sync();
+    h.frames(2);
+    assert_eq!(h.app.session.live().follow, Some(1), "still following the spotlight");
+    let ds = h.app.session.ds().unwrap();
+    assert_eq!(ds.page, first, "on the spotlighter's page");
+    assert!((ds.view.cx - 400.0).abs() < 1.0 && (ds.view.cy - 300.0).abs() < 1.0, "on their view: {:?}", (ds.view.cx, ds.view.cy));
+}
