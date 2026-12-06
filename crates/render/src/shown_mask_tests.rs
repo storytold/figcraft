@@ -97,3 +97,23 @@ fn a_layer_drawn_alone_inside_a_mask_leaves_its_shown_masks_out() {
     assert_eq!(px(&alone(false), 10, 50)[3], 255, "the shown mask draws");
     assert_eq!(px(&alone(true), 10, 50)[3], 0, "it only masks");
 }
+
+#[test]
+fn a_pattern_source_in_a_layer_drawn_alone_inside_a_mask_keeps_its_shown_masks() {
+    // The source is a scene of its own: its shown mask still fills the pattern.
+    let mut d = Document::new("pattern");
+    let p = d.first_page().unwrap();
+    let g = d.create(p, NodeKind::Group, "G", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let src = d.create(g, NodeKind::Group, "Source", 0.0, 0.0, 20.0, 20.0).unwrap();
+    let r = d.create(src, NodeKind::Rectangle, "Shown", 0.0, 0.0, 20.0, 20.0).unwrap();
+    let n = d.get_mut(r).unwrap();
+    n.fills = vec![Paint::solid(Color::from_hex("FF0000").unwrap())];
+    (n.is_mask, n.show_mask) = (true, true);
+    let filled = d.create(g, NodeKind::Rectangle, "Filled", 40.0, 40.0, 60.0, 60.0).unwrap();
+    let pattern = figcraft_color::PatternPaint::new(src.0);
+    d.get_mut(filled).unwrap().fills = vec![Paint { kind: figcraft_color::PaintKind::Pattern(pattern), ..Paint::solid(Color::WHITE) }];
+    let view = View { origin: (0.0, 0.0), scale: 1.0, width: 100, height: 100 };
+    let pix = render_alone(&d, g, &view, Alone::Plain, true).unwrap();
+    assert_eq!(px(&pix, 10, 10)[3], 0, "the source's own shown mask only masks");
+    assert!((40..100).any(|x| px(&pix, x, 70)[0] > 200), "the pattern still shows it");
+}
