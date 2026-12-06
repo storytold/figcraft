@@ -92,9 +92,8 @@ impl Session {
         // A fixed-width text layer's side edge: Auto width. An edge of an auto layout object's
         // bounding box: Hug contents on that axis, with Alt Fill container ("Tip: Double-click the
         // vertical or horizontal edge of an auto layout object's bounding box to set it to Hug
-        // contents." and "Hold ⌥ Option or Alt and
-        // double-click the vertical or horizontal edge of an auto layout object's bounding box to
-        // set it to Fill container.", Guide to auto layout).
+        // contents." and "Hold ⌥ Option or Alt and double-click the vertical or horizontal edge of
+        // an auto layout object's bounding box to set it to Fill container.", Guide to auto layout).
         if edits && matches!(self.tool.tool, ToolId::Move | ToolId::Scale) && !(ev.shift || ev.cmd) && self.edge_double_click(&doc, &sel, ev)? {
             return Ok(());
         }

@@ -205,7 +205,6 @@ fn a_double_click_on_a_text_side_edge_sets_auto_width() {
     figcraft_text::scan_system_fonts();
     let mut s = Session::new();
     let t = id_of(&ex(&mut s, "text.create", json!({"text": "Hi", "x": 0, "y": 0, "props": {"fontSize": 16}}))["id"]).unwrap();
-    let auto_width = origin(&s, t).2;
     let mode = |s: &Session| s.doc().unwrap().node(t).unwrap().kind.text().unwrap().auto_resize;
     for (fixed, right) in [("height", true), ("none", false)] {
         ex(&mut s, "node.set", json!({"id": t, "props": {"textAutoResize": fixed, "width": 300}}));
@@ -220,9 +219,9 @@ fn a_double_click_on_a_text_side_edge_sets_auto_width() {
         assert_ne!(mode(&s), TextAutoResize::WidthAndHeight, "one undo step ({fixed})");
         assert_eq!(origin(&s, t).2, w);
     }
-    // Inside the text, away from the edges: edit it.
-    let (x, y, _, h) = origin(&s, t);
-    double_click(&mut s, x + auto_width / 2.0, y + h / 2.0, 0.0, 1.0);
+    // Inside the fixed-width box, away from the edges: edit it.
+    let (x, y, w, h) = origin(&s, t);
+    double_click(&mut s, x + w / 2.0, y + h / 2.0, 0.0, 1.0);
     assert_eq!(editing(&s), Some(t));
     crate::textedit::end(&mut s).unwrap();
 }
