@@ -59,7 +59,7 @@ pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrom
     }
     let resp = ui.interact(area, ui.scope_id().with("present_area"), Sense::click_and_drag());
     let over = resp.contains_pointer();
-    if let Some(l) = layout(p, area, chrome) {
+    if let Some(l) = layout(p, area, chrome, ctx.pixels_per_point()) {
         // The pane only takes the keyboard while the pointer is over it. While a link notice shows
         // the prototype takes neither keys nor the pointer (Escape there cancels the notice).
         let keys = chrome.keys && p.link_notice.is_none() && !menu_open && (!chrome.pane || over);
@@ -78,7 +78,7 @@ pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrom
     } else {
         p.pads.clear();
     }
-    let Some(l) = layout(p, area, chrome) else { return action };
+    let Some(l) = layout(p, area, chrome, ctx.pixels_per_point()) else { return action };
     p.shown = Some((p.current, l.place, l.clip.intersect(area)));
     let painter = ui.painter_at(area);
     let body = l.device.zip(l.color);
