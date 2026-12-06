@@ -637,6 +637,19 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
                         ui.close();
                     }
                 }
+                // Several layers: the top one can cut each of the others on its own (#3046).
+                if sel.len() > 1 {
+                    for (op, c, english) in [
+                        (BoolOp::Subtract, "bool.subtractEach", "Subtract top layer from each"),
+                        (BoolOp::Intersect, "bool.intersectEach", "Intersect each with top layer"),
+                    ] {
+                        let label = crate::i18n::command(c, english);
+                        if menu_icon_item(ui, Some(crate::layers::op_icon(op)), None, &label, "") {
+                            app.run(c, json!({}));
+                            ui.close();
+                        }
+                    }
+                }
                 let key = crate::shortcuts::shortcut("vector.flatten").unwrap_or("");
                 let flatten = menu_icon_item(ui, None, None, tr("Flatten"), key);
                 if flatten {

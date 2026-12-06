@@ -288,6 +288,8 @@ mod boolean_cap_tests;
 #[cfg(test)]
 mod boolean_radius_tests;
 #[cfg(test)]
+mod booleans_each_tests;
+#[cfg(test)]
 mod booleans_tests;
 #[cfg(test)]
 mod bound_alpha_tests;
