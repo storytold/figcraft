@@ -53,6 +53,9 @@ mod scroll;
 mod transition;
 
 #[cfg(test)]
+mod picture_tests;
+
+#[cfg(test)]
 use chrome::choose_device;
 pub use chrome::{Pane, PresentTab, pane_id, show, show_pane};
 pub use layout::Place;
@@ -109,6 +112,11 @@ struct FrameTex {
     tex: egui::TextureHandle,
     /// Page-space rect the texture covers.
     bounds: figcraft_geom::Rect,
+    /// The document a whole-frame texture was drawn from: a later revision that draws the frame the
+    /// same way keeps the texture ([`same_picture`]). None for a detail.
+    doc: Option<Arc<Document>>,
+    /// The text layout generation the texture was drawn with (see [`layout_generation`]).
+    fonts: u64,
 }
 
 /// A transition in progress from a captured state to the current one.

@@ -1267,6 +1267,12 @@ fn snapping_box(n: &Node) -> Option<Rect> {
     (b.width() > 1e-3 && b.height() > 1e-3).then_some(b)
 }
 
+/// What `n` lends a sibling's edge when the sibling snaps to it: its box and whether it is opaque
+/// (see [`snapped_box`]); None when it has no box to meet along an edge.
+pub(crate) fn snap_edge(n: &Node) -> Option<(Rect, bool)> {
+    snapping_box(n).map(|b| (b, opaque_box(n)))
+}
+
 /// Whether `n` covers its box at full alpha, normally blended: drawn twice over a strip, it looks
 /// the same.
 fn opaque_box(n: &Node) -> bool {

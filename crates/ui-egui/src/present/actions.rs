@@ -1,3 +1,7 @@
+use std::sync::Arc;
+
+use figcraft_doc::Node;
+
 use super::{
     Action, Document, Easing, FrameTex, NodeId, NodeKind, OverlayAnchor, OverlayPosition, OverlayState, Presenter, Rect, ScrollAnim, Temp,
     Transition, Trigger, Waiting,
@@ -316,7 +320,10 @@ impl Presenter {
         let key = (self.rev, px.to_bits(), clock.map_or(0, |c| c.0));
         let covers = |b: &figcraft_geom::Rect| b.x0 <= visible.x0 && b.y0 <= visible.y0 && b.x1 >= visible.x1 && b.y1 >= visible.y1;
         self.take_detail(ctx);
-        let asked = self.detail_asked.is_some_and(|a| a.id == id && a.key == key && covers(&a.bounds));
+        // Text laid out before a font loaded is stale: a detail asked then is asked again. Read
+        // before the request, so a font loading while the worker renders leaves it stale.
+        let fonts = figcraft_text::layout_generation();
+        let asked = self.detail_asked.is_some_and(|a| a.id == id && a.key == key && a.fonts == fonts && covers(&a.bounds));
         let side = ctx.input(|i| i.max_texture_side) as f64 - 2.0;
         // No detail is needed (the frame now fits one texture, or none of it is in view): an
         // earlier one at this scale must not stand in over the whole-frame texture.
@@ -324,7 +331,7 @@ impl Presenter {
         if !moving && !asked {
             let ask = super::detail::Ask { doc: doc.clone(), id, rect, scale: texture_scale_for(rect, px, side), time: t };
             let seq = self.detail_worker.get_or_insert_with(|| super::detail::DetailWorker::new(ctx)).submit(ask);
-            self.detail_asked = Some(super::detail::Asked { seq, id, key, bounds: rect });
+            self.detail_asked = Some(super::detail::Asked { seq, id, key, bounds: rect, fonts });
             self.take_detail(ctx);
         }
         self.detail.as_ref().filter(|(did, d)| *did == id && d.key.1 == key.1 && covers(&d.bounds)).map(|(_, d)| d.clone())
@@ -339,13 +346,13 @@ impl Presenter {
     }
 
     fn use_detail(&mut self, ctx: &egui::Context, answer: super::detail::Answer) {
-        let Some(super::detail::Asked { seq, id, key, bounds }) = self.detail_asked else { return };
+        let Some(super::detail::Asked { seq, id, key, bounds, fonts }) = self.detail_asked else { return };
         if answer.seq != seq {
             return;
         }
         self.detail = answer.image.map(|img| {
             let tex = ctx.load_texture(format!("present-detail-{}", id.0), img, egui::TextureOptions::LINEAR);
-            (id, FrameTex { key, tex, bounds })
+            (id, FrameTex { key, tex, bounds, doc: None, fonts })
         });
     }
 
@@ -360,19 +367,86 @@ impl Presenter {
     pub(super) fn texture(&mut self, ctx: &egui::Context, doc: &Document, id: NodeId, px_scale: f64, now: f64) -> Option<FrameTex> {
         let (t, clock) = self.frame_clock(ctx, doc, id, now);
         let key = (self.rev, px_scale.to_bits(), clock.map_or(0, |c| c.0));
-        if let Some(t) = self.textures.get(&id)
-            && t.key == key
+        // Text drawn with fonts since added lays out differently. Read before the render, so a font
+        // that loads during it makes the texture stale rather than passing as current.
+        let fonts = figcraft_text::layout_generation();
+        if let Some(cached) = self.textures.get_mut(&id)
+            && cached.key.1 == key.1
+            && cached.key.2 == key.2
+            && cached.fonts == fonts
+            && (cached.key.0 == key.0 || cached.doc.as_deref().is_some_and(|old| same_picture(old, doc, id)))
         {
-            return Some(t.clone());
+            // An edit elsewhere leaves the frame as it was: the texture stands, and the next edit is
+            // compared with the same picture.
+            cached.key.0 = key.0;
+            return Some(cached.clone());
         }
         let bounds = figcraft_render::export_bounds(doc, id)?;
         let pix = figcraft_render::render_node_at(doc, id, texture_scale(ctx, bounds, px_scale), t)?;
         let img = crate::render_worker::screen_image(&pix, doc.color_profile);
         let tex = ctx.load_texture(format!("present-{}", id.0), img, egui::TextureOptions::LINEAR);
-        let ft = FrameTex { key, tex, bounds };
+        let ft = FrameTex { key, tex, bounds, doc: Some(Arc::new(doc.clone())), fonts };
         self.textures.insert(id, ft.clone());
         Some(ft)
     }
+}
+
+/// The most containers above a frame [`same_picture`] looks through.
+const MAX_DEPTH: usize = 1024;
+
+/// Frame `id` draws the same in `a` and `b`: its layers, the containers it sits in (each one as it
+/// is: a turn, a fade, a clip or a variable mode there changes its pixels), and the file's variables,
+/// styles, colour profile and images (named by their content's hash) are the same. A change to a
+/// node it doesn't contain, or to another frame, leaves it the same, except a pattern fill's source:
+/// a pattern draws the layer it names wherever that is, so a frame with a pattern is never the same.
+pub(crate) fn same_picture(a: &Document, b: &Document, id: NodeId) -> bool {
+    if a.variables != b.variables || a.styles != b.styles || a.color_profile != b.color_profile || !a.images.keys().eq(b.images.keys()) {
+        return false;
+    }
+    let (mut pa, mut pb) = (a.node(id).and_then(|n| n.parent), b.node(id).and_then(|n| n.parent));
+    for _ in 0..MAX_DEPTH {
+        match (pa.and_then(|p| a.node(p)), pb.and_then(|p| b.node(p))) {
+            (None, None) => break,
+            (Some(x), Some(y)) if pa == pb && x == y => (pa, pb) = (x.parent, y.parent),
+            _ => return false,
+        }
+    }
+    // A chain longer than the walk has ancestors nobody compared.
+    if pa.is_some() || pb.is_some() {
+        return false;
+    }
+    // A layer an edit didn't touch is the same shared node in both: no need to compare it.
+    let same = |x: Option<&Node>, y: Option<&Node>| match (x, y) {
+        (Some(x), Some(y)) => std::ptr::eq(x, y) || x == y,
+        (x, y) => x == y,
+    };
+    let (sa, sb) = (a.subtree(id), b.subtree(id));
+    let patterned = |d: &Document, ids: &[NodeId]| {
+        ids.iter().any(|x| d.node(*x).is_some_and(|n| figcraft_render::retained::pattern_sources_of(n).next().is_some()))
+    };
+    if patterned(a, &sa) || patterned(b, &sb) {
+        return false;
+    }
+    // A frame's edges snap to the sibling boxes that meet them (see `snapped_box`): such a sibling
+    // that moves, resizes or changes its fill or opacity changes the frame's pixels, though the frame
+    // didn't change. Only siblings within a unit of the frame can meet its edges (the snap tolerance
+    // is far smaller), so the others are left out.
+    if let Some((frame, _)) = a.node(id).and_then(figcraft_render::retained::snap_edge_of) {
+        let near = |e: Option<(figcraft_geom::Rect, bool)>| {
+            e.is_some_and(|(r, _)| r.x0 <= frame.x1 + 1.0 && r.x1 >= frame.x0 - 1.0 && r.y0 <= frame.y1 + 1.0 && r.y1 >= frame.y0 - 1.0)
+        };
+        let siblings = a.node(id).and_then(|n| n.parent).and_then(|p| a.node(p)).map_or(&[][..], |p| p.children.as_slice());
+        let others = || siblings.iter().filter(|c| **c != id);
+        let edge = |d: &Document, c: &NodeId| d.node(*c).and_then(figcraft_render::retained::snap_edge_of);
+        // A neighbour that meets the frame's edges can share one merged edge with others on its
+        // line, and the merged edge's opacity is all of theirs. So once one meets it, every
+        // sibling counts, not only the ones that meet it.
+        let meets = others().any(|c| near(edge(a, c)) || near(edge(b, c)));
+        if meets && others().any(|c| edge(a, c) != edge(b, c)) {
+            return false;
+        }
+    }
+    sa.len() == sb.len() && sa.iter().zip(&sb).all(|(x, y)| x == y && same(a.node(*x), b.node(*y)))
 }
 
 /// The most pixels a presented frame's texture holds (bigger prototypes, at 100% or filling the
