@@ -122,3 +122,113 @@ fn scrolling_frames_are_reported() {
     ex(&mut s, "node.set", json!({"ids": [a], "props": {"overflow": "vertical"}}));
     assert!(ex(&mut s, "file.exportPrototypeHtml", json!({}))["warnings"].to_string().contains("scrolling"));
 }
+
+/// The `<style>` of the page.
+fn style(html: &str) -> &str {
+    let at = html.find("<style>").unwrap();
+    &html[at..at + html[at..].find("</style>").unwrap()]
+}
+
+/// The selector of the `data-{attr}` transition class of the first link in `screen`.
+fn class_of(screen: &str, attr: &str) -> Option<String> {
+    let at = screen.find(&format!("data-{attr}=\"")).map(|i| i + attr.len() + 7)?;
+    Some(format!(".t{}", &screen[at..at + screen[at..].find('"').unwrap()]))
+}
+
+#[test]
+fn navigate_transitions_play_as_css_and_back_plays_them_reversed() {
+    let mut s = Session::new();
+    let mut frames = Vec::new();
+    for x in [0, 200, 400, 600] {
+        frames.push(idv(&ex(&mut s, "frame.create", json!({"x": x, "y": 0, "width": 100, "height": 200}))));
+    }
+    let hot: Vec<_> =
+        frames.iter().map(|f| idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20, "parent": f})))).collect();
+    let push = json!({"type": "push", "direction": "left"});
+    ex(&mut s, "proto.interaction.add", json!({"id": hot[0], "dest": frames[1], "transition": push, "durationMs": 450, "easing": "easeIn"}));
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": hot[1], "dest": frames[2], "transition": {"type": "slideOut", "direction": "top"}, "durationMs": 200, "easing": "linear"}),
+    );
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": hot[2], "dest": frames[3], "transition": {"type": "smartAnimate"}, "easing": {"customBezier": {"x1": 0.1, "y1": 0.2, "x2": 0.3, "y2": 1.4}}}),
+    );
+    ex(&mut s, "proto.interaction.add", json!({"id": hot[3], "dest": frames[0]}));
+
+    let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
+    let html = html_of(&r);
+    let css = style(&html);
+
+    // Push left: the next screen comes from the right, the current one leaves to the left.
+    let (push, push_back) = (class_of(screen(&html, 0), "t").unwrap(), class_of(screen(&html, 0), "r").unwrap());
+    assert_ne!(push, push_back);
+    let ease_in = "cubic-bezier(0.32,0,0.67,0)";
+    for rule in [
+        format!("{push}:not(.from) .in img,{push}:not(.from) .out img{{transition:transform 0.45s {ease_in},opacity 0.45s {ease_in}}}"),
+        format!("{push}.from .in img{{transform:translate(100%,0%)}}"),
+        format!("{push} .out img{{transform:translate(-100%,0%)}}{push}.from .out img{{transform:none}}"),
+        // Back plays the push the other way, as long and with the same easing.
+        format!("{push_back}:not(.from) .in img,{push_back}:not(.from) .out img{{transition:transform 0.45s {ease_in}"),
+        format!("{push_back}.from .in img{{transform:translate(-100%,0%)}}"),
+        format!("{push_back} .out img{{transform:translate(100%,0%)}}"),
+    ] {
+        assert!(css.contains(&rule), "{rule}\n{css}");
+    }
+
+    // Slide out up: the current screen leaves upward on top, the next one rises 30% under it.
+    let (slide, slide_back) = (class_of(screen(&html, 1), "t").unwrap(), class_of(screen(&html, 1), "r").unwrap());
+    for rule in [
+        format!("transition:transform 0.2s linear,opacity 0.2s linear}}{slide}.from .in img{{transform:translate(0%,30%)}}"),
+        format!("{slide} .out img{{transform:translate(0%,-100%)}}"),
+        format!("{slide} .out{{z-index:2}}"),
+        // Reversed it is a slide in down: the screen shown comes down over the one left.
+        format!("{slide_back}.from .in img{{transform:translate(0%,-100%)}}"),
+        format!("{slide_back} .out img{{transform:translate(0%,30%)}}"),
+    ] {
+        assert!(css.contains(&rule), "{rule}\n{css}");
+    }
+    assert!(!css.contains(&format!("{slide_back} .out{{z-index")), "the slide in draws the screen shown on top");
+
+    // Smart animate dissolves, the same both ways, and says so.
+    let fade = class_of(screen(&html, 2), "t").unwrap();
+    assert_eq!(class_of(screen(&html, 2), "r"), Some(fade.clone()), "a dissolve back is the same class");
+    assert!(
+        css.contains(&format!("{fade}:not(.from) .in img,{fade}:not(.from) .out img{{transition:transform 0.3s cubic-bezier(0.1,0.2,0.3,1.4)")),
+        "{css}"
+    );
+    assert!(css.contains(&format!("{fade}.from .in img{{transform:translate(0%,0%);opacity:0}}")), "{css}");
+    assert!(r["warnings"].to_string().contains("smart animate (plays as dissolve)"), "{}", r["warnings"]);
+
+    // Instant links carry no transition; no transition is reported as left out.
+    assert_eq!((class_of(screen(&html, 3), "t"), class_of(screen(&html, 3), "r")), (None, None));
+    assert!(!r["warnings"].to_string().contains("transitions"), "{}", r["warnings"]);
+    // The script plays the reached entry's transition forward and the left entry's reverse back.
+    assert!(html.contains("history.replaceState({i:st.i+1,t:a.dataset.t,r:a.dataset.r},'')") && html.contains("n.i<st.i?st.r"));
+}
+
+#[test]
+fn springs_play_sampled_over_their_settle_time_and_repeats_share_a_class() {
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 200})));
+    let b = idv(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 200})));
+    for y in [10, 50] {
+        let go = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": y, "width": 20, "height": 20, "parent": a})));
+        ex(
+            &mut s,
+            "proto.interaction.add",
+            json!({"id": go, "dest": b, "transition": {"type": "moveIn", "direction": "bottom"}, "easing": "bouncy"}),
+        );
+    }
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    let css = style(&html);
+    let home = screen(&html, 0);
+    assert_eq!(home.matches("data-t=\"0\"").count(), 2, "the same transition is one class: {home}");
+    let secs = (figcraft_doc::proto::Easing::Bouncy.seconds(300) * 1000.0).round() / 1000.0;
+    assert!(css.contains(&format!("transition:transform {secs}s ease-out,")), "a fallback for browsers without linear(): {css}");
+    assert!(css.contains(&format!("transition:transform {secs}s linear(0,")), "{css}");
+    assert!(css.contains(".t0.from .in img{transform:translate(0%,-100%)}"), "moving in downward starts above: {css}");
+    assert!(!css.contains(".t0 .out img"), "move in leaves the screen under it in place");
+}
