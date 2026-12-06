@@ -351,8 +351,9 @@ pub fn ensure_vector(doc: &mut Document, id: NodeId) -> Result<()> {
         node.stroke.align = StrokeAlign::Center;
     }
     node.corners = Corners::default();
-    // A vector draws one weight all round (#3086).
+    // A vector draws one weight all round (#3086); a side's binding would set them again.
     node.stroke.sides = None;
+    node.bound.retain(|k, _| !crate::cmd::props::STROKE_SIDES.contains(&k.as_str()));
     refit(doc, id)?;
     Ok(())
 }

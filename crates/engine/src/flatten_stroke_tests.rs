@@ -70,3 +70,19 @@ fn a_flattened_layer_drops_per_side_weights_it_cannot_draw() {
         assert_eq!((n.stroke.sides, n.stroke.weight), (None, 4.0), "{cmd}");
     }
 }
+
+#[test]
+fn a_side_bound_to_a_variable_stays_off_once_the_path_is_edited() {
+    let mut s = Session::new();
+    let f = made(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 200}));
+    let r = made(&mut s, "node.create", json!({"type": "rectangle", "parent": f, "x": 10, "y": 10, "width": 50, "height": 50}));
+    s.execute("node.set", &json!({"ids": [r], "props": {"strokes": ["#000000"], "strokeWeight": 2}})).unwrap();
+    let c =
+        s.execute("variable.createCollection", &json!({"name": "Borders", "modes": ["Thin", "Thick"]})).unwrap()["id"].as_str().unwrap().to_string();
+    s.execute("variable.create", &json!({"collection": c, "name": "border/top", "type": "number", "values": {"Thin": 1, "Thick": 6}})).unwrap();
+    s.execute("variable.bind", &json!({"ids": [r], "field": "strokeTopWeight", "variable": "border/top"})).unwrap();
+    s.execute("vector.edit.begin", &json!({"id": r})).unwrap();
+    s.execute("variable.setMode", &json!({"ids": [f], "collection": c, "mode": "Thick"})).unwrap();
+    let n = s.doc().unwrap().node(r).unwrap();
+    assert_eq!((n.stroke.sides, n.stroke.weight), (None, 2.0), "a mode change sets no side the vector can't draw");
+}
