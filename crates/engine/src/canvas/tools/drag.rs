@@ -138,6 +138,11 @@ impl Session {
             }
             _ => target,
         };
+        // A Cmd/Ctrl press on a layer that isn't selected marks out a marquee over it once it
+        // becomes a drag, so a large layer behind others doesn't move (#3050); a click selects
+        // that layer, as a Cmd/Ctrl-click does. A selected layer still moves.
+        let marquee_over = target.filter(|t| ev.cmd && !ev.shift && !ev.alt && label.is_none() && !sel.contains(t));
+        let target = target.filter(|_| marquee_over.is_none());
         match target {
             Some(target) => {
                 // Clicking inside the current selection's box keeps it (drag them all); a click
@@ -210,10 +215,11 @@ impl Session {
                 // out to that frame. Keep the marquee gesture (without a Move interaction), so
                 // dragging here still selects its contents and cannot leave a stale snapshot.
                 let parent = hit.filter(|f| !ev.shift && !ev.cmd && within == Some(*f) && sel.iter().any(|s| doc.is_ancestor(*f, *s)));
-                // A Cmd/Ctrl press on a board's background picks the board for a click. A marquee
-                // that small holds nothing wholly, so it too waits for a real drag. With Shift the
-                // click toggles the board.
+                // A Cmd/Ctrl press on a board's background, or on a layer that isn't selected, picks
+                // it for a click. A marquee that small holds nothing wholly, so it too waits for a
+                // real drag. With Shift the click toggles the board.
                 let board = background_under_cmd;
+                let picked = board.or(marquee_over);
                 if let Some(f) = parent {
                     self.set_selection(vec![f]);
                 } else if let Some(b) = board.filter(|_| ev.shift) {
@@ -223,14 +229,14 @@ impl Session {
                     }
                     self.set_selection(t);
                 } else if !ev.shift {
-                    self.set_selection(board.into_iter().collect());
+                    self.set_selection(picked.into_iter().collect());
                 }
                 self.tool.gesture = Gesture::Marquee {
                     start: ev.p(),
                     additive: ev.shift,
                     base: if ev.shift { sel } else { vec![] },
                     within,
-                    pending_click: parent.is_some() || board.is_some(),
+                    pending_click: parent.is_some() || picked.is_some(),
                 };
             }
         }
