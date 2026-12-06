@@ -461,7 +461,12 @@ fn agent_settings(app: &mut FigApp, ctx: &Context) {
         return;
     }
     let settings = app.session.prefs.agents.clone();
+    let servers = app.session.prefs.agent_servers.join(
+        "
+",
+    );
     let mut next = None;
+    let mut next_servers = None;
     let mut open = true;
     window(tr("AI agents"), ctx).open(&mut open).show(ctx, |ui| {
         ui.set_width(420.0);
@@ -472,7 +477,24 @@ fn agent_settings(app: &mut FigApp, ctx: &Context) {
         if AgentsPage::new(PAGE, &mut draft, &status).mcp_flag(true).show(ui).changed {
             next = draft.get::<figcraft_engine::AgentSettings>(PAGE).filter(|next| *next != settings);
         }
+        // The collaboration servers agents may join and publish to, as `--automation-allow-server`
+        // gives them to `figcraft-cli mcp`; none unless the person adds them.
+        ui.add_space(8.0);
+        ui.label(tr("Servers agents can reach"));
+        next_servers = crate::widgets::multiline_field(
+            ui,
+            egui::Id::new("agent_servers"),
+            &servers,
+            tr("One ws:// or wss:// address per line, without a key"),
+            3,
+        );
+        let t = Tokens::get(ui.ctx());
+        crate::widgets::label(ui, tr("Agents can join and publish only on these servers. None: agents can't reach any server."), t.text_secondary);
     });
+    if let Some(text) = next_servers {
+        let list: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        app.run("pref.agents", json!({ "allowedServers": list }));
+    }
     if let Some(next) = next {
         app.run(
             "pref.agents",

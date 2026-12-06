@@ -7,7 +7,8 @@
 //! `AgentLink`). FigCraft supplies its agent settings (`Prefs::agents`, `pref.agents`, the Agents
 //! section of Preferences), runs the requests that arrive with its own control methods (the app's
 //! forwarder, [`Forward`]), and confines every one of them to the agent folders: the folders set in
-//! Preferences, or `Documents/ArtCraft/Agents/FigCraft` for an empty one.
+//! Preferences, or `Documents/ArtCraft/Agents/FigCraft` for an empty one. The only collaboration
+//! servers they reach are the ones allowed there (`Prefs::agent_servers`; none by default).
 
 use std::any::Any;
 use std::path::PathBuf;
@@ -49,6 +50,8 @@ pub struct Agents {
     forwarding: Option<Box<dyn Any>>,
     folders: Folders,
     default_folder: Option<PathBuf>,
+    /// The allowed servers the folders were last opened with.
+    servers: Vec<String>,
 }
 
 impl Agents {
@@ -64,6 +67,7 @@ impl Agents {
             forwarding: None,
             folders: Arc::new(Mutex::new(no_folders())),
             default_folder: craft_control::agents::default_folder(APP_NAME),
+            servers: Vec::new(),
         }
     }
 
@@ -98,17 +102,18 @@ impl Agents {
         self.switch.allows(false)
     }
 
-    /// Brings the link in line with the switch and `settings`: the control server starts, moves or
-    /// stops, and the agent folders are opened again when they changed. Cheap while nothing
-    /// changed (the link compares the settings), so it runs every frame.
-    pub fn sync(&mut self, settings: &AgentSettings, host: &WindowHost) {
+    /// Brings the link in line with the switch, `settings` and the allowed `servers`: the control
+    /// server starts, moves or stops, and the agent folders are opened again when they changed.
+    /// Cheap while nothing changed (the link compares the settings), so it runs every frame.
+    pub fn sync(&mut self, settings: &AgentSettings, servers: &[String], host: &WindowHost) {
         let allowed = self.allowed();
         let Some(link) = self.link.as_mut() else { return };
         let update = link.sync(allowed.then_some(settings), host);
         if update.stopped {
             self.forwarding = None;
         }
-        if update.changed || update.requests.is_some() {
+        if update.changed || update.requests.is_some() || servers != self.servers {
+            self.servers = servers.to_vec();
             // Before the requests are handed on, so the first one already has its folders.
             let roots = if link.status().port.is_none() {
                 no_folders()
@@ -116,7 +121,7 @@ impl Agents {
                 let folders = settings.folders_with(self.default_folder.as_deref());
                 let text = |p: &Option<PathBuf>| p.iter().map(|p| p.display().to_string()).collect::<Vec<_>>();
                 match Roots::new(&text(&folders.read), &text(&folders.write)) {
-                    Ok(roots) => Arc::new(roots),
+                    Ok(roots) => Arc::new(roots.with_allowed_servers(self.servers.clone())),
                     Err(e) => {
                         link.note(LinkProblem::App(format!("Agents can't open or save files: {e}")));
                         no_folders()
