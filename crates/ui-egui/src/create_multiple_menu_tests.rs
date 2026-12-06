@@ -112,6 +112,9 @@ fn one_layer_keeps_the_plain_button() {
     assert!(matches!(doc.node(sel[0]).unwrap().kind, NodeKind::Component { .. }));
     assert_eq!(doc.node(sel[0]).unwrap().name, NAMES[0]);
     let _ = ids;
+    // The new component stays selected and has nothing left to create: the button goes (#892).
+    let all = nodes(&mut u);
+    assert!(all.iter().all(|n| !n.label().is_some_and(|l| l.starts_with("Create component"))), "no Create component button on a component");
 }
 
 #[test]
@@ -160,6 +163,24 @@ fn create_component_set_is_offered_only_where_it_works() {
     u.frame(vec![]);
     click_button(&mut u);
     let all = nodes(&mut u);
-    assert!(all.iter().any(|n| n.label() == Some("Create multiple components")), "the menu is open");
+    // The button and the menu's one entry: wrapping them all in one component still works.
+    assert!(all.iter().filter(|n| n.label().is_some_and(|l| l.starts_with("Create component"))).count() >= 2, "the menu is open");
     assert!(all.iter().all(|n| n.label() != Some("Create component set")), "left out for a selection with a component");
+    // One component per layer would refuse the component (#892): left out too.
+    assert!(all.iter().all(|n| n.label() != Some("Create multiple components")), "left out for a selection with a component");
+}
+
+/// One component or component set selected: the button is gone and there's nothing to create (#892).
+#[test]
+fn no_component_button_for_a_component_or_set() {
+    let (mut u, ids) = frames(2);
+    u.app.session.execute("component.createSet", &json!({"ids": ids})).unwrap();
+    let set = u.app.session.selection()[0];
+    let variant = u.app.session.doc().unwrap().node(set).unwrap().children[0];
+    for (what, pick) in [("set", set), ("variant", variant)] {
+        u.app.session.execute("select.set", &json!({"ids": [pick]})).unwrap();
+        u.frame(vec![]);
+        let all = nodes(&mut u);
+        assert!(all.iter().all(|n| !n.label().is_some_and(|l| l.starts_with("Create component"))), "{what}: no Create component button");
+    }
 }
