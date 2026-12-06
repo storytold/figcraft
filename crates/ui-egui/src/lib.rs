@@ -274,6 +274,8 @@ mod menu_overflow_tests;
 #[cfg(test)]
 mod menu_scroll_tests;
 #[cfg(test)]
+mod mind_map_handle_ui_tests;
+#[cfg(test)]
 mod mirror_tests;
 #[cfg(test)]
 mod missing_fonts_tests;
@@ -414,6 +416,8 @@ mod usage_summary_tests;
 #[cfg(test)]
 mod variable_picker_tests;
 #[cfg(test)]
+mod variables_drag_tests;
+#[cfg(test)]
 mod variables_export_ui_tests;
 #[cfg(test)]
 mod variables_group_create_tests;
@@ -472,6 +476,7 @@ pub use canvas::guides;
 pub use canvas::handles;
 pub use canvas::live_text;
 pub use canvas::measure_overlay;
+pub use canvas::mind_handles;
 pub use canvas::proto_canvas;
 pub use canvas::render_worker;
 use canvas::selection_spacing;

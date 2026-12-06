@@ -95,7 +95,7 @@ pub fn reads_delta_snapshot(client_version: &str) -> bool {
 }
 
 /// Join a file's session.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Hello {
     pub protocol: u32,
     /// The file's session id (from the invite).
@@ -110,6 +110,20 @@ pub struct Hello {
     /// Coming back after a dropped connection: who this client was and the last sequence number
     /// it applied (`None`: a new participant).
     pub resume: Option<Resume>,
+}
+
+impl std::fmt::Debug for Hello {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hello")
+            .field("protocol", &self.protocol)
+            .field("file", &self.file)
+            .field("token", &"<redacted>")
+            .field("name", &self.name)
+            .field("color", &self.color)
+            .field("client_version", &self.client_version)
+            .field("resume", &self.resume)
+            .finish()
+    }
 }
 
 /// What a participant may do: edit, only view (a view link), or view and comment (a comment
@@ -487,10 +501,16 @@ pub struct LinkInfo {
 }
 
 /// A link just made, with its token: shown this once.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewLink {
     pub link: LinkInfo,
     pub token: String,
+}
+
+impl std::fmt::Debug for NewLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewLink").field("link", &self.link).field("token", &"<redacted>").finish()
+    }
 }
 
 impl AdminReply {
@@ -635,12 +655,23 @@ pub struct HostInfo {
 
 /// Opens a connection that uses a file's team library (instead of [`Hello`]), with one of the
 /// file's share links. Answered with [`LibraryReply::Ready`] or `Refused`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct OpenLibrary {
     pub protocol: u32,
     pub file: String,
     pub token: String,
     pub client_version: String,
+}
+
+impl std::fmt::Debug for OpenLibrary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenLibrary")
+            .field("protocol", &self.protocol)
+            .field("file", &self.file)
+            .field("token", &"<redacted>")
+            .field("client_version", &self.client_version)
+            .finish()
+    }
 }
 
 /// How one file uses a library, as its app reports it: the file's name and its instances of each
