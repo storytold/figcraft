@@ -104,7 +104,11 @@ pub(super) fn request_render(
             Some(base) => (base, vec![], None),
             None => {
                 let (doc, generation) = app.canvas_document(ds);
-                (doc, vec![], generation)
+                // Children of an auto layout frame a drag rearranged glide to their new places.
+                match app.canvas.reflow.shown(&doc) {
+                    Some(glided) => (glided, vec![], generation),
+                    None => (doc, vec![], generation),
+                }
             }
         },
     };

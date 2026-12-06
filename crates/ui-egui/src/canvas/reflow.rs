@@ -1,0 +1,325 @@
+//! Layers glide when a drag rearranges an auto layout frame (#3139). While layers are dragged
+//! within, into or out of a frame whose auto layout places its children, the move's preview puts
+//! the other children in their new places at once; the canvas draws each of them gliding there
+//! from where it showed instead, over a short ease-out. Only the pixels glide: the document, hit
+//! testing, the selection and the final layout are the live document's, and a glide that is still
+//! on its way when the drag ends finishes where the layout put the layer.
+//!
+//! Reduced motion (the preference or the system's setting) turns the glide off.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use figcraft_doc::{Document, NodeId};
+use figcraft_geom::{Affine, Vec2, translation};
+use web_time::Instant;
+
+use super::FigApp;
+
+/// How long a layer takes to reach its new place (seconds).
+pub(crate) const GLIDE_SECS: f64 = 0.18;
+
+/// Jumps shorter than this (page units) are not animated.
+const MIN_JUMP: f64 = 1e-3;
+
+/// One layer on its way: it showed `from` (page units) away from where the layout put it at `start`.
+#[derive(Clone, Copy, Debug)]
+struct Glide {
+    from: Vec2,
+    start: Instant,
+}
+
+impl Glide {
+    /// How far from its place the layer shows at `now`, or `None` once it has arrived.
+    fn offset(&self, now: Instant) -> Option<Vec2> {
+        let t = now.saturating_duration_since(self.start).as_secs_f64() / GLIDE_SECS;
+        (t < 1.0).then(|| self.from * (1.0 - ease_out(t)))
+    }
+}
+
+/// Cubic ease-out: fast away, slow into place.
+fn ease_out(t: f64) -> f64 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
+
+/// The gliding layers of the canvas, and the document drawn with them on their way.
+#[derive(Default)]
+pub(crate) struct Reflow {
+    /// The file and page followed: another one starts over.
+    of: Option<(u64, NodeId)>,
+    /// Where each child of the followed frames was last frame (page units).
+    at: HashMap<NodeId, Vec2>,
+    glides: HashMap<NodeId, Glide>,
+    /// The live document this frame's glided one was made from, and that one.
+    shown: Option<(Arc<Document>, Arc<Document>)>,
+}
+
+impl Reflow {
+    /// Follow the children of `frames` in `doc` (leaving out `skip`) at `now`: one the layout
+    /// placed elsewhere since the last frame starts gliding there from where it showed. A child
+    /// seen for the first time is compared with where it was in `before` (the document the drag
+    /// started from). Without `animate` nothing glides.
+    pub(crate) fn track(
+        &mut self,
+        of: (u64, NodeId),
+        doc: &Document,
+        before: Option<&Document>,
+        frames: &[NodeId],
+        skip: &[NodeId],
+        now: Instant,
+        animate: bool,
+    ) {
+        if self.of != Some(of) {
+            *self = Self { of: Some(of), ..Self::default() };
+        }
+        self.glides.retain(|id, g| animate && doc.contains(*id) && g.offset(now).is_some());
+        let mut at = HashMap::new();
+        for f in frames {
+            let Some(frame) = doc.node(*f) else { continue };
+            for c in frame.children.iter().filter(|c| !skip.contains(c)) {
+                let p = place(doc, *c);
+                let was = self.at.get(c).copied().or_else(|| before.filter(|b| b.contains(*c)).map(|b| place(b, *c)));
+                if let (true, Some(was)) = (animate, was) {
+                    let jump = was - p;
+                    if jump.hypot() > MIN_JUMP && jump.hypot().is_finite() {
+                        let showing = self.glides.get(c).and_then(|g| g.offset(now)).unwrap_or(Vec2::ZERO);
+                        self.glides.insert(*c, Glide { from: showing + jump, start: now });
+                    }
+                }
+                at.insert(*c, p);
+            }
+        }
+        self.at = at;
+    }
+
+    /// Whether a layer is still on its way at `now`.
+    pub(crate) fn gliding(&self, now: Instant) -> bool {
+        self.glides.values().any(|g| g.offset(now).is_some())
+    }
+
+    /// Make the document drawn this frame: `doc` with the gliding layers where they show at `now`.
+    pub(crate) fn build(&mut self, doc: &Arc<Document>, now: Instant) {
+        self.shown = glided(doc, &self.glides, now).map(|g| (doc.clone(), Arc::new(g)));
+    }
+
+    /// The document to draw for `doc`: the glided one made from it this frame, if any.
+    pub(crate) fn shown(&self, doc: &Arc<Document>) -> Option<Arc<Document>> {
+        self.shown.as_ref().filter(|(base, _)| Arc::ptr_eq(base, doc)).map(|(_, g)| g.clone())
+    }
+}
+
+/// Where a layer is on the page: its world transform's translation.
+fn place(doc: &Document, id: NodeId) -> Vec2 {
+    translation(doc.world_transform(id)).to_vec2()
+}
+
+/// `doc` with each gliding layer moved by its offset at `now`, or `None` when none is on its way.
+fn glided(doc: &Document, glides: &HashMap<NodeId, Glide>, now: Instant) -> Option<Document> {
+    let moves: Vec<(NodeId, Vec2)> = glides.iter().filter_map(|(id, g)| Some((*id, g.offset(now)?))).filter(|(id, _)| doc.contains(*id)).collect();
+    if moves.is_empty() {
+        return None;
+    }
+    let mut out = doc.clone();
+    for (id, by) in moves {
+        let parent = doc.node(id).and_then(|n| n.parent).map_or(Affine::IDENTITY, |p| doc.world_transform(p));
+        let d = parent.inverse() * Affine::translate(by) * parent;
+        if let Some(n) = out.node_mut(id) {
+            n.transform = d * n.transform;
+        }
+    }
+    Some(out)
+}
+
+/// The auto layout frames a move rearranges: those that place the dragged layers now, and those
+/// they started in (dragged out, the rest close the gap).
+fn moved_frames(ds: &figcraft_engine::DocState) -> Vec<NodeId> {
+    let Some(it) = ds.interaction.as_ref().filter(|it| it.label == "Move" || it.label == "Duplicate") else { return Vec::new() };
+    let placed = |doc: &Document, id: NodeId| doc.node(id).and_then(|n| n.parent).filter(|p| ds.doc.node(*p).is_some_and(|f| f.layout.is_some()));
+    let mut frames: Vec<NodeId> = Vec::new();
+    let now = ds.selection.iter().filter_map(|i| placed(&ds.doc, *i));
+    let then = it.selection.iter().filter_map(|i| placed(&it.doc, *i));
+    for f in now.chain(then) {
+        if !frames.contains(&f) {
+            frames.push(f);
+        }
+    }
+    frames
+}
+
+/// Follow this frame's document, make what it draws, and keep frames coming while a layer glides.
+pub(super) fn step(app: &mut FigApp, ctx: &egui::Context, now: Instant) {
+    let animate = !app.reduce_motion();
+    let Ok(ds) = app.session.ds() else {
+        app.canvas.reflow = Reflow::default();
+        return;
+    };
+    let frames = moved_frames(ds);
+    let before = ds.interaction.as_ref().map(|it| it.doc.as_ref());
+    let r = &mut app.canvas.reflow;
+    r.track((ds.uid, ds.page), &ds.doc, before, &frames, &ds.selection, now, animate);
+    r.build(&ds.doc, now);
+    if r.gliding(now) {
+        ctx.request_repaint();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use figcraft_engine::Session;
+    use serde_json::json;
+
+    fn id(v: serde_json::Value) -> NodeId {
+        figcraft_engine::params::id_of(&v["id"]).unwrap()
+    }
+
+    /// A row of three 50×30 children, 10 apart.
+    fn row(s: &mut Session) -> (NodeId, Vec<NodeId>) {
+        let f = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 100})).unwrap());
+        let kids: Vec<NodeId> = (0..3)
+            .map(|i| id(s.execute("shape.rectangle", &json!({"x": i * 60, "y": 0, "width": 50, "height": 30, "parent": f})).unwrap()))
+            .collect();
+        s.execute("layout.add", &json!({"ids": [f]})).unwrap();
+        s.execute("node.set", &json!({"id": f, "props": {"layoutMode": "horizontal", "gap": 10, "padding": 0}})).unwrap();
+        (f, kids)
+    }
+
+    fn x(doc: &Document, id: NodeId) -> f64 {
+        doc.world_bounds(id).unwrap().x0
+    }
+
+    /// The row with its first child moved one slot along (the layout places it after the second).
+    fn reordered(s: &mut Session, kids: &[NodeId]) -> Arc<Document> {
+        s.execute("arrange.forward", &json!({"ids": [kids[0]]})).unwrap();
+        Arc::new(s.doc().unwrap().clone())
+    }
+
+    #[test]
+    fn siblings_glide_from_their_old_slot_and_settle_on_the_layout() {
+        let mut s = Session::new();
+        let (f, kids) = row(&mut s);
+        let before = Arc::new(s.doc().unwrap().clone());
+        let after = reordered(&mut s, &kids);
+        assert_eq!(x(&after, kids[1]), 0.0, "the layout moved the second child into the first slot");
+        let t0 = Instant::now();
+        let mut r = Reflow::default();
+        let of = (1, NodeId(0));
+        r.track(of, &before, None, &[f], &[kids[0]], t0, true);
+        r.build(&before, t0);
+        assert!(r.shown(&before).is_none(), "nothing moved yet");
+        r.track(of, &after, None, &[f], &[kids[0]], t0, true);
+        r.build(&after, t0);
+        let start = r.shown(&after).expect("a glide starts");
+        assert_eq!(x(&start, kids[1]), 60.0, "it shows where it was");
+        assert_eq!(x(&start, kids[0]), x(&after, kids[0]), "the dragged layer is the layout's");
+        assert_eq!(x(&start, kids[2]), x(&after, kids[2]), "a child that kept its slot stays");
+        let mid = t0 + Duration::from_secs_f64(GLIDE_SECS / 2.0);
+        r.track(of, &after, None, &[f], &[kids[0]], mid, true);
+        r.build(&after, mid);
+        let half = x(&r.shown(&after).unwrap(), kids[1]);
+        assert!(half > 0.0 && half < 30.0, "eased out, past halfway: {half}");
+        assert!(r.gliding(mid));
+        let end = t0 + Duration::from_secs_f64(GLIDE_SECS);
+        r.track(of, &after, None, &[f], &[kids[0]], end, true);
+        r.build(&after, end);
+        assert!(!r.gliding(end), "the glide settles");
+        assert!(r.shown(&after).is_none(), "the canvas draws the live document again");
+    }
+
+    #[test]
+    fn a_glide_turned_mid_way_starts_from_where_it_shows() {
+        let mut s = Session::new();
+        let (f, kids) = row(&mut s);
+        let a = Arc::new(s.doc().unwrap().clone());
+        let b = reordered(&mut s, &kids);
+        let t0 = Instant::now();
+        let mut r = Reflow::default();
+        let of = (1, NodeId(0));
+        r.track(of, &a, None, &[f], &[kids[0]], t0, true);
+        r.track(of, &b, None, &[f], &[kids[0]], t0, true);
+        let mid = t0 + Duration::from_secs_f64(GLIDE_SECS / 2.0);
+        r.build(&b, mid);
+        let showing = x(&r.shown(&b).unwrap(), kids[1]);
+        // Back the other way: no jump, it turns from where it shows.
+        r.track(of, &a, None, &[f], &[kids[0]], mid, true);
+        r.build(&a, mid);
+        assert!((x(&r.shown(&a).unwrap(), kids[1]) - showing).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_start_document_stands_in_for_a_first_sight_and_reduced_motion_snaps() {
+        let mut s = Session::new();
+        let (f, kids) = row(&mut s);
+        let a = Arc::new(s.doc().unwrap().clone());
+        let b = reordered(&mut s, &kids);
+        let t0 = Instant::now();
+        let of = (1, NodeId(0));
+        let mut r = Reflow::default();
+        r.track(of, &b, Some(a.as_ref()), &[f], &[kids[0]], t0, true);
+        r.build(&b, t0);
+        assert_eq!(x(&r.shown(&b).unwrap(), kids[1]), 60.0, "from where the drag found it");
+        let mut r = Reflow::default();
+        r.track(of, &a, None, &[f], &[kids[0]], t0, false);
+        r.track(of, &b, Some(a.as_ref()), &[f], &[kids[0]], t0, false);
+        r.build(&b, t0);
+        assert!(r.shown(&b).is_none() && !r.gliding(t0), "reduced motion: no glide");
+    }
+
+    #[test]
+    fn dragging_a_child_along_its_row_draws_its_sibling_gliding_then_the_layout() {
+        let mut s = Session::new();
+        let (f, kids) = row(&mut s);
+        s.execute("select.set", &json!({"ids": [kids[0]]})).unwrap();
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        crate::canvas_drag_tests::settle(&mut u);
+        let from = u.app.to_screen(25.0, 15.0);
+        u.button(from, true);
+        // Its right edge passes the second child's middle (85): the two swap.
+        for k in 1..=6 {
+            u.frame(vec![egui::Event::PointerMoved(u.app.to_screen(25.0 + f64::from(k) * 8.0, 15.0))]);
+        }
+        let ds = u.app.session.ds().unwrap();
+        assert_eq!(ds.doc.node(f).unwrap().children.first(), Some(&kids[1]), "the preview reordered the row");
+        let glided = u.app.canvas.reflow.shown(&ds.doc).expect("the sibling glides");
+        assert!(x(&glided, kids[1]) > x(&ds.doc, kids[1]), "it shows on its way from its old slot");
+        assert_eq!(u.app.canvas.submitted_doc(), Some(Arc::as_ptr(&glided) as usize), "the canvas draws the glide");
+        u.button(u.app.to_screen(25.0 + 48.0, 15.0), false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while u.app.canvas.reflow.gliding(Instant::now()) && Instant::now() < deadline {
+            u.frame(vec![]);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        crate::canvas_drag_tests::settle(&mut u);
+        let doc = u.app.session.ds().unwrap().doc.clone();
+        assert_eq!(doc.node(f).unwrap().children, vec![kids[1], kids[0], kids[2]], "the drop keeps the order");
+        assert_eq!(x(&doc, kids[1]), 0.0, "the layout's place");
+        assert_eq!(u.app.canvas.submitted_doc(), Some(Arc::as_ptr(&doc) as usize), "the glide settles on the live document");
+    }
+
+    #[test]
+    fn another_page_or_a_removed_layer_ends_the_glide() {
+        let mut s = Session::new();
+        let (f, kids) = row(&mut s);
+        let a = Arc::new(s.doc().unwrap().clone());
+        let b = reordered(&mut s, &kids);
+        let t0 = Instant::now();
+        let mut r = Reflow::default();
+        r.track((1, NodeId(0)), &a, None, &[f], &[kids[0]], t0, true);
+        r.track((1, NodeId(0)), &b, None, &[f], &[kids[0]], t0, true);
+        assert!(r.gliding(t0));
+        r.track((2, NodeId(0)), &b, None, &[], &[], t0, true);
+        assert!(!r.gliding(t0), "another file starts over");
+        let mut gone = (*b).clone();
+        gone.remove(kids[1]).unwrap();
+        let mut r = Reflow::default();
+        r.track((1, NodeId(0)), &a, None, &[f], &[kids[0]], t0, true);
+        r.track((1, NodeId(0)), &b, None, &[f], &[kids[0]], t0, true);
+        r.track((1, NodeId(0)), &gone, None, &[f], &[kids[0]], t0, true);
+        let gone = Arc::new(gone);
+        r.build(&gone, t0);
+        assert!(r.shown(&gone).is_none(), "nothing glides a layer that is no more");
+    }
+}

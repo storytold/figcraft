@@ -22,6 +22,7 @@ pub(crate) mod input;
 pub(crate) use input::release_fields_for_press;
 mod outline;
 pub(crate) mod overlays;
+pub(crate) mod reflow;
 mod render;
 mod rulers;
 
@@ -88,6 +89,8 @@ pub struct CanvasState {
     /// ([`drag_sprite`]), and the gesture (its start document, held weakly) that can't have one.
     sprite: Option<drag_sprite::Sprite>,
     sprite_declined: Option<std::sync::Weak<figcraft_doc::Document>>,
+    /// Children of an auto layout frame a drag rearranges, drawn gliding to their new places ([`reflow`]).
+    pub(crate) reflow: reflow::Reflow,
     /// The view of the last render asked for.
     want_view: Option<figcraft_render::View>,
     /// What the last canvas render had to do (shown by `ui.inspect`).
@@ -188,6 +191,7 @@ impl Default for CanvasState {
             submitted: None,
             sprite: None,
             sprite_declined: None,
+            reflow: reflow::Reflow::default(),
             want_view: None,
             render_work: None,
             preview_latency_ms: None,
@@ -530,6 +534,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     // Motion previews the page at the playhead for the renderer alone: what the canvas hit-tests,
     // edits and records in undo is the real document.
     let preview = app.preview_document();
+    reflow::step(app, &ctx, web_time::Instant::now());
     request_render(app, worker, &ctx, ppp, max_texture_side, dots, preview);
     drag_sprite::drop_orphan(&mut app.canvas);
     // Every finished render is shown, even when a newer one is already on its way: renders finish
