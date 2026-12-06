@@ -92,6 +92,7 @@ pub const NODE_KEYS: &[&str] = &[
     "rotation",
     "sectionContentsHidden",
     "segments",
+    "showMask",
     "sizing",
     "slot",
     "startCap",
@@ -384,6 +385,7 @@ fn dev_props(doc: &Document, n: &Node, o: &mut serde_json::Map<String, Value>, o
     if n.is_mask {
         insert_prop(o, options, "isMask", || json!(true));
         insert_prop(o, options, "maskType", || json!(n.mask_type.id()));
+        insert_prop(o, options, "showMask", || json!(n.show_mask));
     }
     if !n.grids.is_empty() {
         insert_prop(o, options, "grids", || camel(serde_json::to_value(&n.grids).unwrap_or(Value::Null)));

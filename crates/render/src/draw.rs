@@ -44,6 +44,9 @@ pub struct Ctx<'a, 'd> {
     /// the canvas: layers inside don't draw twice themselves (nested, the draws would double at
     /// each level).
     pub casting: bool,
+    /// Drawing a mask's pixels: a shown mask in it masks without drawing itself too (nested shown
+    /// masks would otherwise draw twice at each level).
+    pub masking: bool,
     /// [`crate::Options::dark_sections`].
     pub dark_sections: bool,
 }
@@ -904,7 +907,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     }
     let _depth = LayerDepth::enter(depth);
     let outline = ctx.outline_mode || ctx.outlined.contains(&id);
-    if n.is_mask || n.opacity <= 0.0 && n.visible {
+    if n.is_mask && !n.show_mask || n.opacity <= 0.0 && n.visible {
         return;
     }
     if !n.visible {
@@ -1549,8 +1552,14 @@ fn draw_children(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize
     for run in Document::paint_runs_of(&nodes, n.layout.as_ref().is_some_and(|l| l.reverse_z)) {
         let (Some(&c), Some(Some(cn))) = (kids.get(run.start), nodes.get(run.start)) else { continue };
         if cn.is_mask && cn.visible {
+            // Inside a mask's own pixels, a shown alpha or luminance mask draws once and masks
+            // through those same pixels: drawn twice, nested ones would double at every level.
+            let once = cn.show_mask && ctx.masking && cn.mask_type != figcraft_doc::MaskType::Vector;
+            if cn.show_mask && !once {
+                draw_layer(ctx, pix, cn, xf, depth + 1);
+            }
             // Everything above the mask (until the next mask) is clipped by its alpha.
-            draw_masked(ctx, pix, c, kids.get(run.start + 1..run.end).unwrap_or(&[]), xf, depth);
+            draw_masked(ctx, pix, c, kids.get(run.start + 1..run.end).unwrap_or(&[]), xf, depth, once);
         } else {
             draw_layer(ctx, pix, cn, xf, depth + 1);
         }
@@ -1596,6 +1605,7 @@ fn mask_pixels(ctx: &Ctx, m: &Node, (w, h): (u32, u32), xf: Affine, depth: usize
         return None;
     }
     let mut mask_px = Pixmap::new(w, h)?;
+    let ctx = &Ctx { masking: true, ..*ctx };
     let mut m2 = m.clone();
     m2.is_mask = false;
     let mxf = xf * m2.transform;
@@ -1620,7 +1630,8 @@ fn mask_pixels(ctx: &Ctx, m: &Node, (w, h): (u32, u32), xf: Affine, depth: usize
     Some(mask_px)
 }
 
-fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, mask_id: NodeId, content: &[NodeId], xf: Affine, depth: usize) {
+/// With `shown`, the mask also draws under `content`, from the pixels it masks with.
+fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, mask_id: NodeId, content: &[NodeId], xf: Affine, depth: usize, shown: bool) {
     // Only over the pixels the group can paint, not the whole pixmap.
     let Some(area) = masked_area(ctx, pix, mask_id, content, xf) else { return };
     let (ax, ay, w, h) = (area.x(), area.y(), area.width(), area.height());
@@ -1629,6 +1640,10 @@ fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, mask_id: NodeId, content: &[NodeId],
     let axf = Affine::translate((-f64::from(ax), -f64::from(ay))) * xf;
     let m = ctx.doc.node(mask_id);
     let mask_px = match m {
+        Some(m) if shown => Pixmap::new(w, h).map(|mut px| {
+            draw_layer(ctx, &mut px, m, axf, depth + 1);
+            px
+        }),
         Some(m) => mask_pixels(ctx, m, (w, h), axf, depth),
         None => Pixmap::new(w, h),
     };
@@ -1645,6 +1660,9 @@ fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, mask_id: NodeId, content: &[NodeId],
     }
     // A mask applies to a pixmap of its own size: through it onto a copy of the area, put back.
     let Some(mut onto) = pix.clone_rect(area) else { return };
+    if shown {
+        onto.draw_pixmap(0, 0, mask_px.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+    }
     onto.draw_pixmap(0, 0, layer.as_ref(), &PixmapPaint::default(), Transform::identity(), Some(&mask));
     backdrop::replace(pix, (ax, ay), &onto, None);
 }

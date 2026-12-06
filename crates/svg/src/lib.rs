@@ -347,6 +347,8 @@ impl W<'_> {
         let cell = pt.cell(src.width, src.height, w, h)?;
         let unrotated = src.transform.inverse();
         let page_body = std::mem::take(&mut self.body);
+        // A scene of its own: its shown masks draw even when the pattern fills a mask.
+        let mask = self.mask.take();
         // The source is one level below the layer it fills.
         let depth = figcraft_render::layer_depth() + 1;
         let _ = figcraft_render::pattern::nested(|| {
@@ -355,6 +357,7 @@ impl W<'_> {
             }
             Some(())
         });
+        self.mask = mask;
         Some((std::mem::replace(&mut self.body, page_body).finish(), cell))
     }
 
@@ -504,7 +507,7 @@ impl W<'_> {
             return;
         }
         let Some(n) = self.doc.node(id) else { return };
-        if !n.visible || (n.is_mask && self.mask != Some(id)) {
+        if !n.visible || (n.is_mask && !n.show_mask && self.mask != Some(id)) {
             return;
         }
         // Its drop shadows as the renderer draws them: an unclipped frame's without their spread.
@@ -663,9 +666,15 @@ impl W<'_> {
         let kids = n.children.clone();
         for run in self.doc.paint_runs(n) {
             let Some(&c) = kids.get(run.start) else { continue };
-            if self.doc.node(c).is_some_and(|cn| cn.is_mask && cn.visible) {
-                let kind = self.doc.node(c).map(|mn| mn.mask_type).unwrap_or_default();
-                self.open_mask(c, kind, xf, depth);
+            if let Some(cn) = self.doc.node(c).filter(|cn| cn.is_mask && cn.visible) {
+                let kind = cn.mask_type;
+                // Inside a mask's own drawing, a shown alpha or luminance mask is written once and
+                // used both ways: written twice, nested ones would double at every level.
+                let once = cn.show_mask && self.mask.is_some() && kind != figcraft_doc::MaskType::Vector;
+                if cn.show_mask && !once {
+                    self.node(c, xf, depth + 1);
+                }
+                self.open_mask(c, kind, xf, depth, once);
                 for k in kids.get(run.start + 1..run.end).unwrap_or(&[]) {
                     self.node(*k, xf, depth + 1);
                 }
@@ -686,8 +695,9 @@ impl W<'_> {
         }
     }
 
-    /// Opens the `<g>` that the mask layer `c` clips or masks the layers after it with.
-    fn open_mask(&mut self, c: NodeId, kind: figcraft_doc::MaskType, xf: Affine, depth: usize) {
+    /// Opens the `<g>` that the mask layer `c` clips or masks the layers after it with. With
+    /// `shown`, an alpha or luminance mask's drawing is also used before that `<g>`.
+    fn open_mask(&mut self, c: NodeId, kind: figcraft_doc::MaskType, xf: Affine, depth: usize, shown: bool) {
         if kind == figcraft_doc::MaskType::Vector {
             // A vector mask is a clip path: its outline.
             let cid = self.id("clip");
@@ -716,13 +726,24 @@ impl W<'_> {
             self.clip = clip;
             self.mask = outer;
             let mask_body = std::mem::replace(&mut self.body, saved).finish();
+            let drawing = shown.then(|| {
+                let did = self.id("shown");
+                self.defs.tag("g").attr("id", &did).open();
+                self.defs.raw(&mask_body);
+                self.defs.close();
+                self.body.tag("use").attr("href", format_args!("#{did}")).attr_opt("clip-path", self.clip.as_deref().map(clip_url)).empty();
+                did
+            });
             self.defs
                 .tag("mask")
                 .attr("id", &mid)
                 .attr("maskUnits", "userSpaceOnUse")
                 .attr_opt("style", (kind == figcraft_doc::MaskType::Alpha).then_some("mask-type:alpha"))
                 .open();
-            self.defs.raw(&mask_body);
+            match &drawing {
+                Some(did) => self.defs.tag("use").attr("href", format_args!("#{did}")).empty(),
+                None => self.defs.raw(&mask_body),
+            }
             self.defs.close();
             self.body.tag("g").attr("mask", clip_url(&mid)).open();
         }
@@ -981,7 +1002,9 @@ impl W<'_> {
         }
         let Some(view) = figcraft_render::raster_bounds(self.doc, id).and_then(|b| raster_view(b, RASTER_SCALE)) else { return false };
         // The renderer applies the layer's opacity; its blend mode applies to the SVG beneath.
-        let Some(img) = figcraft_render::render_alone(self.doc, id, &view, Alone::WithEffects).and_then(|p| self.image(&p, &view, None, None)) else {
+        let Some(img) = figcraft_render::render_alone(self.doc, id, &view, Alone::WithEffects, self.mask.is_some())
+            .and_then(|p| self.image(&p, &view, None, None))
+        else {
             return false;
         };
         let back = if backdrop::has_effects(n) { self.backdrop_image(id, Some(n.opacity.clamp(0.0, 1.0))) } else { None };
@@ -1017,7 +1040,7 @@ impl W<'_> {
         let cell = noises.iter().map(|nz| nz.grain().0.min(nz.grain().1) * 2.0).fold(f64::INFINITY, f64::min) * sc;
         let k = if cell.is_finite() && cell > 0.0 { (2.0 / cell).clamp(RASTER_SCALE, 4.0) } else { RASTER_SCALE };
         let Some(view) = self.doc.world_render_bounds(id).and_then(|b| raster_view(b, k)) else { return String::new() };
-        let Some(layer) = figcraft_render::render_alone(self.doc, id, &view, Alone::Plain) else { return String::new() };
+        let Some(layer) = figcraft_render::render_alone(self.doc, id, &view, Alone::Plain, self.mask.is_some()) else { return String::new() };
         let xf = view.transform() * world;
         let mut out = String::new();
         for nz in noises {

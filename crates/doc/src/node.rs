@@ -507,6 +507,9 @@ pub struct Node {
     /// How a mask masks: by its alpha, its outline, or its luminance.
     #[serde(default, skip_serializing_if = "MaskType::is_alpha")]
     pub mask_type: MaskType,
+    /// A mask that also draws as a layer, under what it masks, instead of only masking.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub show_mask: bool,
     #[serde(default, skip_serializing_if = "is_default")]
     pub grids: Vec<LayoutGrid>,
     /// A page's or frame's ruler guides, in its own coordinates (see [`guides_key`]).
@@ -777,6 +780,7 @@ impl Node {
             clip,
             is_mask: false,
             mask_type: MaskType::Alpha,
+            show_mask: false,
             grids: Vec::new(),
             guides: Vec::new(),
             exports: Vec::new(),
