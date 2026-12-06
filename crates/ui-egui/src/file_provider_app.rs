@@ -297,6 +297,23 @@ mod tests {
         (app, main, branch)
     }
 
+    fn assert_unsynced_branch_stays_open(app: &mut FigApp, ctx: &egui::Context, main: u64, branch: u64) {
+        // Advance a frame so an incorrectly scheduled window close would take effect.
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| crate::windows::begin(app, ui.ctx()));
+        output.textures_delta.clear();
+        assert!(!app.ui.quit);
+        assert!(output.viewport_output.iter().all(|(_, viewport)| !viewport.commands.contains(&egui::ViewportCommand::Close)));
+
+        let main_doc = app.session.docs.iter().find(|doc| doc.uid == main).unwrap();
+        assert!(!main_doc.is_dirty());
+        assert!(figcraft_engine::branches::needs_copy(&app.session, main_doc));
+        let branch_doc = app.session.docs.iter().find(|doc| doc.uid == branch).unwrap();
+        assert!(branch_doc.is_dirty());
+        assert_eq!(branch_doc.doc.name, "Later branch edit");
+        assert!(!app.file_providers.busy());
+        assert!(app.file_providers.take_events().is_empty(), "must not start another save");
+    }
+
     #[test]
     fn both_close_entrypoints_keep_post_capture_branch_edits_open() {
         for system_close in [false, true] {
@@ -315,8 +332,7 @@ mod tests {
             });
             output.textures_delta.clear();
             assert!(app.ui.confirm_close);
-            assert!(app.session.docs.iter().find(|doc| doc.uid == main).unwrap().is_dirty());
-            assert!(app.session.docs.iter().find(|doc| doc.uid == branch).unwrap().is_dirty());
+            assert_unsynced_branch_stays_open(&mut app, &ctx, main, branch);
         }
     }
 
@@ -513,9 +529,7 @@ mod tests {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| crate::windows::confirm_close(&mut app, ui.ctx()));
         output.textures_delta.clear();
         assert!(app.ui.close_after_save_as.is_none());
-        assert!(!app.ui.quit);
-        assert!(app.session.docs.iter().find(|doc| doc.uid == main).unwrap().is_dirty());
-        assert!(app.session.docs.iter().find(|doc| doc.uid == branch).unwrap().is_dirty());
+        assert_unsynced_branch_stays_open(&mut app, &ctx, main, branch);
     }
 
     #[test]
