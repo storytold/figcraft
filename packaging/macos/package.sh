@@ -68,8 +68,13 @@ mkdir -p "$WORK/bin"
 for bin in "${BINS[@]}"; do
   inputs=()
   for t in "${TARGETS[@]}"; do inputs+=("$CARGO_TARGET_DIR/$t/release/$bin"); done
-  lipo -create -output "$WORK/bin/$bin" "${inputs[@]}"
+  if [[ "${#inputs[@]}" -eq 1 ]]; then
+    cp "${inputs[0]}" "$WORK/bin/$bin"
+  else
+    lipo -create -output "$WORK/bin/$bin" "${inputs[@]}"
+  fi
   lipo -info "$WORK/bin/$bin"
+  assert_macho_archs "$WORK/bin/$bin" "$ARCH"
 done
 
 # ---- signing helpers ---------------------------------------------------------------------------
@@ -169,7 +174,7 @@ if [[ "$NOTARIZE" = 1 ]]; then
   spctl --assess --type open --context context:primary-signature -vvv "$DMG"
 fi
 
-verify_dmg_app "$DMG" "$NOTARIZE"
+verify_dmg_app "$DMG" "$NOTARIZE" "$ARCH"
 
 # ---- CLI ---------------------------------------------------------------------------------------
 if [[ "$HAS_CLI" = 1 ]]; then
@@ -187,22 +192,12 @@ if [[ "$HAS_CLI" = 1 ]]; then
   # notarytool accepts a zip of the bare binary. A bare Mach-O can't carry a stapled ticket, so
   # Gatekeeper looks the notarization up online when a quarantined copy first runs.
   if [[ "$NOTARIZE" = 1 ]]; then notarize "$CLI_ZIP"; fi
-  HOST_ARCH="$(uname -m)"
-  if [[ "$ARCH" = universal || ( "$ARCH" = aarch64 && "$HOST_ARCH" = arm64 ) || ( "$ARCH" = x86_64 && "$HOST_ARCH" = x86_64 ) ]]; then
-    "$WORK/bin/figcraft-cli" --version
-  else
-    echo "==> skipping figcraft-cli --version (cannot execute $ARCH binary on $HOST_ARCH host)"
-  fi
+  smoke_version "$WORK/bin/figcraft-cli" "$ARCH"
 else
   warn "apps/figcraft-cli is not in this workspace: no CLI zip"
   rm -f "$CLI_ZIP"
 fi
 
-HOST_ARCH="$(uname -m)"
-if [[ "$ARCH" = universal || ( "$ARCH" = aarch64 && "$HOST_ARCH" = arm64 ) || ( "$ARCH" = x86_64 && "$HOST_ARCH" = x86_64 ) ]]; then
-  "$WORK/bin/figcraft" --version
-else
-  echo "==> skipping figcraft --version (cannot execute $ARCH binary on $HOST_ARCH host)"
-fi
+smoke_version "$WORK/bin/figcraft" "$ARCH"
 echo "==> done (check the artifacts as shipped with packaging/macos/verify.sh --arch $ARCH)"
 ls -lh "$DIST"/figcraft*-"$VERSION"-macos-"$ARCH".*

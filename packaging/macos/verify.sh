@@ -33,9 +33,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 case "$ARCH" in
-  universal) WANT_ARCHS="x86_64 arm64" ;;
-  aarch64) WANT_ARCHS="arm64" ;;
-  x86_64) WANT_ARCHS="x86_64" ;;
+  universal | aarch64 | x86_64) ;;
   *) echo "unknown --arch $ARCH" >&2; exit 2 ;;
 esac
 
@@ -94,12 +92,7 @@ if [[ "$HAS_CLI" = 1 ]]; then
     exit 1
   fi
 
-  have_archs="$(lipo -archs "$CLI" | tr ' ' '\n' | awk 'NF' | sort | paste -sd ' ' -)"
-  want_archs="$(printf '%s\n' "$WANT_ARCHS" | tr ' ' '\n' | awk 'NF' | sort | paste -sd ' ' -)"
-  if [[ "$have_archs" != "$want_archs" ]]; then
-    echo "error: figcraft-cli architectures mismatch (want: $want_archs, has: $have_archs)" >&2
-    exit 1
-  fi
+  assert_macho_archs "$CLI" "$ARCH"
 
   # Integrity first: this must hold even for ad-hoc builds.
   codesign --verify --strict --verbose=2 "$CLI"
@@ -124,12 +117,7 @@ if [[ "$HAS_CLI" = 1 ]]; then
     printf '%s\n' "$gk"
     fail "Gatekeeper rejects figcraft-cli (not notarized?)"
   fi
-  HOST_ARCH="$(uname -m)"
-  if [[ "$ARCH" = universal || ( "$ARCH" = aarch64 && "$HOST_ARCH" = arm64 ) || ( "$ARCH" = x86_64 && "$HOST_ARCH" = x86_64 ) ]]; then
-    "$CLI" --version
-  else
-    echo "==> skipping figcraft-cli --version (cannot execute $ARCH binary on $HOST_ARCH host)"
-  fi
+  smoke_version "$CLI" "$ARCH"
 fi
 
 # ---- DMG ---------------------------------------------------------------------------------------
@@ -141,7 +129,7 @@ if [[ "$STRICT" = 1 ]]; then
     || fail "Gatekeeper rejects the DMG"
 fi
 
-verify_dmg_app "$DMG" "$STRICT"
+verify_dmg_app "$DMG" "$STRICT" "$ARCH"
 
 if [[ "$FAILED" != 0 ]]; then
   echo "error: macOS artifacts failed verification" >&2
