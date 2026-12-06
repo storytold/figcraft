@@ -27,6 +27,7 @@ mod glyphs;
 mod picker;
 mod spacing;
 
+pub use fields::{SETTINGS_W, TypeSettings, close_type_settings, close_type_settings_unless_shown, open_type_settings};
 use fields::{font_rows, paragraph_rows};
 pub(crate) use picker::font_picker;
 pub(crate) use spacing::{letter_spacing_of, line_height_of, parse_letter_spacing, parse_line_height};
@@ -385,8 +386,38 @@ mod variable_tests {
         p.frame(vec![]);
         let at = node_center(&p, "Type settings");
         p.click(at);
-        p.frame(vec![]);
+        // It shows once its tabs are measured, a frame each.
+        for _ in 0..2 {
+            p.frame(vec![]);
+        }
         p
+    }
+
+    /// Switching Type settings tabs moves the popover neither up nor down, and every tab shows at
+    /// the height of the tallest one shown: it opened beside the Design panel at the button's
+    /// height and stays there.
+    #[test]
+    fn type_settings_stays_in_place_as_its_tabs_switch() {
+        let mut p = settings_panel();
+        p.frame(vec![]);
+        let shown = |p: &Panel| p.app.ui.type_settings.as_ref().map(|s| s.pop.rect).expect("the popover is open");
+        let basics = shown(&p);
+        assert!(basics.height() > 0.0, "{basics:?}");
+        let tab = |p: &Panel, name: &str| {
+            let n = p.nodes.iter().find(|n| n.value() == Some(name) || n.label() == Some(name)).unwrap_or_else(|| panic!("the {name} tab"));
+            let r = n.bounds().expect("bounds");
+            Pos2::new(((r.x0 + r.x1) / 2.0) as f32, ((r.y0 + r.y1) / 2.0) as f32)
+        };
+        let at = tab(&p, "Details");
+        p.click(at);
+        p.frame(vec![]);
+        let details = shown(&p);
+        assert_eq!(details.min, basics.min, "the same place");
+        assert_eq!(details.height(), basics.height(), "the same height");
+        let at = tab(&p, "Basics");
+        p.click(at);
+        p.frame(vec![]);
+        assert_eq!(shown(&p), basics);
     }
 
     #[test]

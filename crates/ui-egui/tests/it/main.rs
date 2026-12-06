@@ -14,3 +14,5 @@ mod guide_label_narrow;
 mod motion_selection;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod recent_file_names;
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod type_settings_place;

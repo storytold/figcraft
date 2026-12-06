@@ -177,15 +177,98 @@ pub(super) fn paragraph_rows(
             let v = ["top", "middle", "bottom"].get(i).copied().unwrap_or("top");
             app.set_props(ids, json!({"textAlignVertical": v}));
         }
-        let open_id = Id::unique("ty_settings_open");
-        let open = egui::Popup::is_id_open(ui.ctx(), open_id);
+        let open = app.ui.type_settings.is_some();
         let more = icons::button(ui, Icon::Dots, 24.0, open, tr("Type settings"));
-        egui::Popup::from_toggle_button_response(&more)
-            .id(open_id)
-            .width(264.0)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| type_settings(app, ui, doc, ids, styles, apply_style));
+        crate::a11y::toggle(&more, tr("Type settings"), open);
+        app.ui.type_settings_button = Some(more.rect);
+        type_settings_popover(app, ui.ctx(), &more, doc, ids, styles, apply_style);
     });
+}
+
+/// The width of the Type settings popover.
+pub const SETTINGS_W: f32 = 264.0;
+
+/// The open Type settings popover.
+pub struct TypeSettings {
+    pub pop: crate::popover::Popover,
+    /// How many tabs have been laid out, one an invisible frame, to find the tallest before it shows.
+    measured: usize,
+    /// The tallest tab's height, which every tab takes.
+    tallest: f32,
+}
+
+fn settings_card() -> crate::popover::Popover {
+    crate::popover::Popover::new("type_settings_popover", tr("Type settings")).width(SETTINGS_W)
+}
+
+/// Opens the Type settings popover, as its button in the Typography section does.
+pub fn open_type_settings(app: &mut FigApp) {
+    app.ui.type_settings = Some(TypeSettings { pop: settings_card(), measured: 0, tallest: 0.0 });
+}
+
+/// Escape with Type settings open closes them (the selection stays); false when they were not
+/// open, so the key goes on to the binding that deselects. An axis drag's cancel consumes its
+/// Escape before the shortcuts read it, so that one leaves them open.
+pub fn close_type_settings(app: &mut FigApp) -> bool {
+    app.ui.type_settings.take().is_some()
+}
+
+/// Closes Type settings on a frame whose panels drew no Typography section to open them from: the
+/// text deselected without a press outside, another right panel tab.
+pub fn close_type_settings_unless_shown(app: &mut FigApp) {
+    if app.ui.type_settings_button.is_none() {
+        app.ui.type_settings = None;
+    }
+}
+
+/// The Type settings popover, opened and closed by `more` (its button): its right edge on the
+/// Design panel's left edge, its top at the button's, lifted only to keep its bottom on the
+/// screen. Before it shows, each tab is laid out on an invisible frame of its own (all on one frame
+/// would clash their ids) and every tab takes the tallest one's height, so switching tabs moves
+/// neither its top nor its bottom.
+fn type_settings_popover(
+    app: &mut FigApp,
+    ctx: &egui::Context,
+    more: &egui::Response,
+    doc: &Document,
+    ids: &[NodeId],
+    styles: &[TextStyle],
+    apply_style: &dyn Fn(&mut FigApp, &str, Value),
+) {
+    if more.clicked() && app.ui.type_settings.take().is_none() {
+        open_type_settings(app);
+    }
+    let Some(mut s) = app.ui.type_settings.take() else { return };
+    let screen = ctx.content_rect();
+    let panel = app.ui.right_panel_rect.map_or_else(|| egui::Rangef::new(screen.max.x - app.ui.right_width, screen.max.x), |r| r.x_range());
+    let open = if app.ui.mirrored {
+        crate::popover::Open::AnchorMirrored(egui::pos2(panel.max, more.rect.top()))
+    } else {
+        crate::popover::Open::Anchor(egui::pos2(panel.min, more.rect.top()))
+    };
+    // A new card lays out invisibly on its first frame. Each tab measured is held to the tallest
+    // before it (`set_min_height`), so the last leaves the card at the tallest tab's size, which
+    // places its first visible frame. The first tab goes twice: egui sizes a new area's first frame
+    // a little short. A Variable tab that appears later is measured the same way.
+    let vf = variable_face(styles);
+    let measuring = (s.measured <= if vf.is_some() { 3 } else { 2 }).then(|| {
+        s.pop = settings_card();
+        s.measured += 1;
+        s.measured.saturating_sub(2)
+    });
+    let tallest = s.tallest;
+    let mut h = tallest;
+    // Escape is the shortcuts' (`close_type_settings`), which run after the panels: closing here
+    // would let the same press go on to deselect the text.
+    let closed = s.pop.show(ctx, open, crate::popover::Hold { rects: &[more.rect], escape: true }, |ui| {
+        ui.set_min_height(tallest);
+        type_settings(app, ui, doc, ids, styles, apply_style, vf, measuring);
+        h = ui.min_rect().height();
+    });
+    s.tallest = s.tallest.max(h);
+    if !closed {
+        app.ui.type_settings = Some(s);
+    }
 }
 
 /// A menu item that also reports the pointer being over it: (clicked, hovered).
@@ -270,7 +353,8 @@ fn variable_face(styles: &[TextStyle]) -> Option<Arc<figcraft_text::Face>> {
 }
 
 /// The Type settings popover: Basics (decoration, case, list, indent, truncation), Details
-/// (OpenType features) and, for variable fonts, Variable (axis sliders).
+/// (OpenType features) and, for variable fonts (`vf`), Variable (axis sliders). `measuring` lays
+/// out that tab instead of the chosen one.
 fn type_settings(
     app: &mut FigApp,
     ui: &mut Ui,
@@ -278,12 +362,13 @@ fn type_settings(
     ids: &[NodeId],
     styles: &[TextStyle],
     apply_style: &dyn Fn(&mut FigApp, &str, Value),
+    vf: Option<Arc<figcraft_text::Face>>,
+    measuring: Option<usize>,
 ) {
     let t = Tokens::get(ui.ctx());
     let tab_id = Id::unique("ty_settings_tab");
-    let vf = variable_face(styles);
     let tabs = &TABS[..if vf.is_some() { 3 } else { 2 }];
-    let mut tab: usize = ui.data(|d| d.get_temp(tab_id)).filter(|i| *i < tabs.len()).unwrap_or(0);
+    let mut tab: usize = measuring.or_else(|| ui.data(|d| d.get_temp(tab_id))).filter(|i| *i < tabs.len()).unwrap_or(0);
     ui.horizontal(|ui| {
         for (i, l) in tabs.iter().enumerate() {
             let col = if tab == i { t.text } else { t.text_secondary };
@@ -293,7 +378,9 @@ fn type_settings(
             }
         }
     });
-    ui.data_mut(|d| d.insert_temp(tab_id, tab));
+    if measuring.is_none() {
+        ui.data_mut(|d| d.insert_temp(tab_id, tab));
+    }
     ui.add_space(4.0);
     let w = ui.available_width();
     if tab == 0 {
