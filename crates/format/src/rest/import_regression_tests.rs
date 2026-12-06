@@ -119,3 +119,32 @@ fn junk_board_fields_are_ignored_with_a_warning() {
     assert!(named(&doc, "Rect").board.is_none());
     assert!(warnings.iter().any(|w| w.contains("unknown board item on Rect was ignored")), "{warnings:?}");
 }
+
+/// A board connector's `path` is the shape it was given by hand: kept when it is for the
+/// connector's line style and its numbers are usable, else the connector is routed by itself.
+#[test]
+fn a_board_connectors_path_is_kept_when_it_fits() {
+    use figcraft_doc::{BoardItem, ConnectorPath};
+    let path_of = |routing: &str, path: Value| {
+        let line = json!({"id": "1:3", "name": "Line", "type": "VECTOR", "relativeTransform": at(0.0, 0.0), "size": {"x": 10, "y": 10},
+                          "fillGeometry": [{"path": "M0 0L10 10"}],
+                          "board": {"type": "connector", "from": {"x": 0, "y": 0}, "to": {"x": 10, "y": 10}, "routing": routing, "path": path}});
+        let (doc, _) = import(&file(json!([line])), &no_images).unwrap();
+        let Some(BoardItem::Connector(c)) = &named(&doc, "Line").board else { panic!("{:?}", named(&doc, "Line").board) };
+        c.path.clone()
+    };
+    assert_eq!(path_of("curved", json!({"bow": {"x": 3.5, "y": -2}})), Some(ConnectorPath::Bow { x: 3.5, y: -2.0 }));
+    assert_eq!(path_of("elbow", json!({"runs": {"across": true, "at": [4]}})), Some(ConnectorPath::Runs { across: true, at: vec![4.0] }));
+    let runs = vec![1.0; figcraft_doc::MAX_RUNS + 1];
+    for (routing, junk) in [
+        ("straight", json!({"bow": {"x": 1, "y": 1}})),
+        ("elbow", json!({"bow": {"x": 1, "y": 1}})),
+        ("curved", json!({"bow": {"x": 1e300, "y": 1}})),
+        ("curved", json!({"bow": {"x": "1", "y": 1}})),
+        ("curved", json!({"bend": 4})),
+        ("curved", json!(5)),
+        ("elbow", json!({"runs": {"across": true, "at": runs}})),
+    ] {
+        assert_eq!(path_of(routing, junk.clone()), None, "{routing} {junk}");
+    }
+}

@@ -797,3 +797,79 @@ fn a_fig_connector_stays_a_line() {
     let (doc, _) = import(&bytes, "Synthetic design").unwrap();
     assert!(doc.nodes().all(|n| n.board.is_none()));
 }
+
+/// On a whiteboard a curved connector saved with its curve's control points is drawn through the
+/// saved curve's middle and keeps that bend as its hand-shaped path, so the bend follows its ends
+/// when one moves; a damaged control-point list leaves it routed, with no path.
+#[test]
+fn a_jam_curve_keeps_its_saved_bend_and_follows_its_ends() {
+    use figcraft_doc::geom::{Point, Rect};
+    use figcraft_doc::{BoardItem, ConnectorPath, RouteEnd, Routing, Side};
+    let box_at = |id, name: &str, x, y| node(id, Some((1, "*")), "RECTANGLE", name, vec![("size", xy(100.0, 100.0)), ("transform", at(x, y))]);
+    let on = |node, magnet: &'static str| o(vec![("endpointNodeID", g(node)), ("magnet", e(magnet))]);
+    let curve = |id, name: &str, points: Vec<Kv<'static>>| {
+        node(
+            id,
+            Some((1, "+")),
+            "CONNECTOR",
+            name,
+            vec![
+                ("strokePaints", arr(vec![solid(0.0, 0.0, 0.0)])),
+                ("connectorStart", on(60, "RIGHT")),
+                ("connectorEnd", on(61, "LEFT")),
+                ("connectorLineStyle", e("CURVED")),
+                ("connectorBezierControlPoints", arr(points)),
+            ],
+        )
+    };
+    let message = o(vec![
+        (
+            "nodeChanges",
+            arr(vec![
+                node(0, None, "DOCUMENT", "Synthetic board", vec![]),
+                node(1, Some((0, "!")), "CANVAS", "Page", vec![]),
+                box_at(60, "A", 0.0, 600.0),
+                box_at(61, "B", 300.0, 800.0),
+                curve(62, "Bent", vec![xy(250.0, 640.0), xy(250.0, 900.0)]),
+                curve(63, "Damaged", vec![xy(250.0, 640.0)]),
+            ]),
+        ),
+        ("blobs", arr(vec![o(vec![("bytes", Kv::Bytes(triangle_blob()))])])),
+    ]);
+    let mut bytes = canvas(&board_schema(), &message);
+    bytes.splice(..8, *b"fig-jam.");
+    let (doc, _) = import(&bytes, "Synthetic board").unwrap();
+
+    let Some(BoardItem::Connector(c)) = &named(&doc, "Bent").board else { panic!("{:?}", named(&doc, "Bent").board) };
+    assert_eq!(c.routing, Routing::Curved);
+    let Some(path @ ConnectorPath::Bow { .. }) = &c.path else { panic!("{:?}", c.path) };
+    // The line as drawn on the page.
+    let bent = named(&doc, "Bent");
+    let world = doc.world_transform(bent.id);
+    let figcraft_doc::NodeKind::Vector { network } = &bent.kind else { panic!() };
+    let (s, a, b) = (&network.segments[0], network.vertices[0], network.vertices[1]);
+    let drawn = [
+        world * Point::new(a.x, a.y),
+        world * Point::new(a.x + s.ta.0, a.y + s.ta.1),
+        world * Point::new(b.x + s.tb.0, b.y + s.tb.1),
+        world * Point::new(b.x, b.y),
+    ];
+    let middle = |p: &[Point]| ((p[0].to_vec2() + (p[1].to_vec2() + p[2].to_vec2()) * 3.0 + p[3].to_vec2()) / 8.0).to_point();
+    let near = |p: Point, q: Point| (p - q).hypot() < 1e-6;
+    // Through the saved curve's middle: ((104 + 3·(250 + 250) + 296) / 8, (650 + 3·(640 + 900) + 850) / 8).
+    assert!(near(middle(&drawn), Point::new(237.5, 765.0)), "{drawn:?}");
+    // It is the route its path gives, so it doesn't jump when the board routes it again.
+    let ends = |b: Rect| (RouteEnd::Box(Rect::new(0.0, 600.0, 100.0, 700.0), Side::Right), RouteEnd::Box(b, Side::Left));
+    let (from, to) = ends(Rect::new(300.0, 800.0, 400.0, 900.0));
+    let routed = figcraft_doc::route_along(from, to, Routing::Curved, Some(path)).unwrap();
+    assert!(routed.iter().zip(drawn).all(|(p, q)| near(*p, q)), "{routed:?} {drawn:?}");
+    // B moves down 100: the end follows it and the bend goes with the ends' middle (down 50).
+    let (from, to) = ends(Rect::new(300.0, 900.0, 400.0, 1000.0));
+    let moved = figcraft_doc::route_along(from, to, Routing::Curved, Some(path)).unwrap();
+    assert!(near(moved[3], Point::new(296.0, 950.0)), "{moved:?}");
+    let plain = figcraft_doc::route_points(from, to, Routing::Curved).unwrap();
+    assert!(near(middle(&moved) - (middle(&plain) - Point::ZERO), middle(&drawn) - (Point::new(200.0, 750.0) - Point::ZERO)), "{moved:?}");
+
+    let Some(BoardItem::Connector(damaged)) = &named(&doc, "Damaged").board else { panic!("still a board connector") };
+    assert_eq!(damaged.path, None, "a damaged list leaves it routed by itself");
+}

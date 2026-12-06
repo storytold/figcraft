@@ -1208,3 +1208,98 @@ fn an_elbow_whose_saved_path_doesnt_fit_its_sides_is_routed_here() {
     }
     assert!(warnings.iter().any(|w| w.contains("are routed afresh")), "{warnings:?}");
 }
+
+/// A curve connector from A's right side (A at 0, 600) to B's left (B at 300, 800), both 100 square,
+/// with `points` saved as its curve's control points (none: saved without them).
+fn saved_curve(id: u64, name: &str, points: Vec<Kv<'static>>) -> Kv<'static> {
+    let mut fields = vec![
+        ("strokePaints", arr(vec![solid(0.0, 0.0, 0.0)])),
+        ("connectorStart", o(vec![("endpointNodeID", g(64)), ("relativePosition", xy(1.0, 0.5))])),
+        ("connectorEnd", o(vec![("endpointNodeID", g(65)), ("relativePosition", xy(0.0, 0.5))])),
+        ("connectorLineStyle", e("CURVED")),
+    ];
+    if !points.is_empty() {
+        fields.push(("connectorBezierControlPoints", arr(points)));
+    }
+    node(id, Some((1, "+")), "CONNECTOR", name, fields)
+}
+
+/// Connector `name`'s curve on the page: its ends and its two control points.
+fn curve_on_page(doc: &figcraft_doc::Document, name: &str) -> [(f64, f64); 4] {
+    let world = doc.world_transform(named(doc, name).id);
+    let net = network_of(doc, name);
+    assert_eq!((net.vertices.len(), net.segments.len()), (2, 1), "{name} is one curve");
+    let (s, a, b) = (&net.segments[0], net.vertices[0], net.vertices[1]);
+    let p = |x: f64, y: f64| {
+        let p = world * figcraft_doc::geom::Point::new(x, y);
+        (p.x, p.y)
+    };
+    [p(a.x, a.y), p(a.x + s.ta.0, a.y + s.ta.1), p(b.x + s.tb.0, b.y + s.tb.1), p(b.x, b.y)]
+}
+
+/// The middle of the curve through `c` (its ends and control points).
+fn curve_middle(c: [(f64, f64); 4]) -> (f64, f64) {
+    ((c[0].0 + 3.0 * (c[1].0 + c[2].0) + c[3].0) / 8.0, (c[0].1 + 3.0 * (c[1].1 + c[2].1) + c[3].1) / 8.0)
+}
+
+fn boxes_and(nodes: &mut Vec<Kv<'static>>, connectors: Vec<Kv<'static>>) {
+    let box_at = |id, name: &str, x, y| node(id, Some((1, "*")), "RECTANGLE", name, vec![("size", xy(100.0, 100.0)), ("transform", at(x, y))]);
+    nodes.extend([box_at(64, "A", 0.0, 600.0), box_at(65, "B", 300.0, 800.0)]);
+    nodes.extend(connectors);
+}
+
+/// A curved connector saved with its curve's control points keeps the curve: its ends are where
+/// FigCraft routes them, and its middle is the saved curve's, as a curve bent by hand.
+#[test]
+fn a_curved_connector_saved_with_its_curve_keeps_it() {
+    let mut message = tail_message();
+    let Kv::Array(nodes) = field_mut(&mut message, "nodeChanges").unwrap() else { panic!() };
+    boxes_and(nodes, vec![saved_curve(66, "Saved", vec![xy(250.0, 640.0), xy(250.0, 900.0)])]);
+    let (doc, warnings) = import(&canvas(&schema(), &message), "Saved curve").unwrap();
+    let curve = curve_on_page(&doc, "Saved");
+    // Each end starts `END_GAP` (4) outside its side's border.
+    assert_eq!((curve[0], curve[3]), ((104.0, 650.0), (296.0, 850.0)));
+    // The saved curve's middle, from those ends: ((104 + 3·(250 + 250) + 296) / 8, (650 + 3·(640 + 900) + 850) / 8).
+    let (x, y) = curve_middle(curve);
+    assert!((x - 237.5).abs() < 1e-6 && (y - 765.0).abs() < 1e-6, "({x}, {y})");
+    // It still leaves A's right side rightwards and arrives at B's left from the left.
+    assert!(curve[1].0 > curve[0].0 && curve[2].0 < curve[3].0, "{curve:?}");
+    // The layer's box is the curve's.
+    let saved = named(&doc, "Saved");
+    assert!(saved.width > 0.0 && saved.height > 0.0);
+    // The fixture's own Link, saved without a path, is routed here: the note counts it alone.
+    let routed: Vec<_> = warnings.iter().filter(|w| w.contains("are routed afresh")).collect();
+    assert_eq!(routed.len(), 1, "{warnings:?}");
+    assert!(!routed[0].contains('×'), "a curve kept from the file isn't counted among those routed here: {routed:?}");
+}
+
+/// Saved control points that don't make a curve from the connector's sides, or a damaged list,
+/// leave the connector to FigCraft's routing, as one saved without them is.
+#[test]
+fn a_curve_whose_saved_points_dont_fit_is_routed_here() {
+    let mut message = tail_message();
+    let Kv::Array(nodes) = field_mut(&mut message, "nodeChanges").unwrap() else { panic!() };
+    boxes_and(
+        nodes,
+        vec![
+            saved_curve(66, "Plain", vec![]),
+            // Leaves A's right side back into A, or along its border.
+            saved_curve(67, "Backwards", vec![xy(50.0, 640.0), xy(250.0, 900.0)]),
+            saved_curve(68, "Along", vec![xy(104.0, 700.0), xy(250.0, 900.0)]),
+            // Arrives at B's left side from inside B.
+            saved_curve(69, "Inside", vec![xy(250.0, 640.0), xy(350.0, 850.0)]),
+            saved_curve(70, "One", vec![xy(250.0, 640.0)]),
+            saved_curve(71, "Three", vec![xy(250.0, 640.0), xy(250.0, 900.0), xy(260.0, 900.0)]),
+            saved_curve(73, "Huge", vec![xy(1e30, 640.0), xy(250.0, 900.0)]),
+        ],
+    );
+    let (doc, warnings) = import(&canvas(&schema(), &message), "Unfit curves").unwrap();
+    let plain = curve_on_page(&doc, "Plain");
+    let (x, y) = curve_middle(plain);
+    assert!((x - 200.0).abs() < 1e-6 && (y - 750.0).abs() < 1e-6, "the routed curve: ({x}, {y})");
+    for name in ["Backwards", "Along", "Inside", "One", "Three", "Huge"] {
+        assert_eq!(curve_on_page(&doc, name), plain, "{name} is routed as one without a saved curve");
+    }
+    // The seven here and the fixture's own Link.
+    assert!(warnings.iter().any(|w| w.contains("are routed afresh (×8)")), "{warnings:?}");
+}

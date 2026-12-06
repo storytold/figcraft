@@ -371,6 +371,19 @@ fn children(v: &Value) -> &[Value] {
     v.get("children").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default()
 }
 
+/// A board connector's `path` (see `resolve_boards`): kept when it is for `routing`, its numbers
+/// are finite and in reach, and an elbow's has no more runs than a hand could make.
+fn connector_path(p: &Value, routing: figcraft_doc::Routing) -> Option<figcraft_doc::ConnectorPath> {
+    let path: figcraft_doc::ConnectorPath = serde_json::from_value(p.clone()).ok()?;
+    let fits = |v: f64| v.is_finite() && v.abs() <= MAX_COORD;
+    let ok = path.routing() == routing
+        && match &path {
+            figcraft_doc::ConnectorPath::Bow { x, y } => fits(*x) && fits(*y),
+            figcraft_doc::ConnectorPath::Runs { at, .. } => at.len() <= figcraft_doc::MAX_RUNS && at.iter().all(|v| fits(*v)),
+        };
+    ok.then_some(path)
+}
+
 /// The coordinate spaces a child is placed in: its parent's (`world`) and that of the nearest
 /// ancestor that is not a group or boolean (`frame`), both relative to the page.
 #[derive(Clone, Copy)]
@@ -834,6 +847,9 @@ impl<'a> Ctx<'a> {
     /// A connector's `from` and `to` are each `{node: <REST id>, side?, at?: [x, y]}` (`at`: where
     /// on the layer, as fractions of its box) or a page point `{x, y}`; `routing` is straight,
     /// elbow or curved. One whose ends don't resolve is ignored with a warning (it stays a vector).
+    /// A connector's `path` is how it was shaped by hand (`{bow: {x, y}}` for a curve, `{runs:
+    /// {across, at}}` for an elbow, as `ConnectorPath` is saved); one that isn't for its routing,
+    /// or junk, leaves it routed by itself.
     /// A label's `connector` is the REST id of a connector beside it; labels resolve after every
     /// connector, and one whose connector isn't one is ignored with a warning.
     fn resolve_boards(&mut self) {
@@ -856,8 +872,8 @@ impl<'a> Ctx<'a> {
             };
             let ends = b.get("from").and_then(end).zip(b.get("to").and_then(end));
             let routing = text(b, "routing").and_then(figcraft_doc::Routing::from_id).unwrap_or_default();
-            let item =
-                ends.map(|(from, to)| figcraft_doc::BoardItem::Connector(figcraft_doc::Connector { from, to, routing, path: None, branch: false }));
+            let path = b.get("path").and_then(|p| connector_path(p, routing));
+            let item = ends.map(|(from, to)| figcraft_doc::BoardItem::Connector(figcraft_doc::Connector { from, to, routing, path, branch: false }));
             self.set_board(id, item);
         }
         for (id, b) in labels {

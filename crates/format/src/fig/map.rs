@@ -79,9 +79,11 @@ pub(super) fn to_rest_for(msg: &Kv, name: &str, max_nodes: usize, board: bool) -
     // Each network passes the importer's own checks, as the JSON's `vectorNetwork` does.
     let networks: Vec<Option<VectorNetwork>> =
         mapped.networks.into_iter().map(|n| serde_json::to_value(n?).ok().and_then(|v| crate::rest::network(&v))).collect();
+    let bows = saved_curves(msg, &mut mapped.json);
+    uncount(&mut mapped.warnings, "elbowed and curved connectors without a saved path are routed afresh", bows.values().map(|(_, n)| n).sum());
     if board {
         native_board_shapes(msg, &mut mapped.json, &mut mapped.warnings);
-        let native = native_board_connectors(msg, &mut mapped.json);
+        let native = native_board_connectors(msg, &mut mapped.json, &bows);
         uncount(&mut mapped.warnings, "connector layers import as vectors", native);
     }
     // A glass effect's light, refraction and bevel live in fields the shared mapper does not copy
@@ -739,12 +741,127 @@ fn page_transform(records: &std::collections::HashMap<String, &Kv>, id: &str) ->
     None
 }
 
+/// The curved connectors drawn through their saved control points, by origin: how far each curve's
+/// middle was moved from the routed one (in the connector's parent's space), and on how many layers.
+type Bows = std::collections::HashMap<String, (figcraft_doc::geom::Vec2, usize)>;
+
+/// A curved connector saved with its curve (`connectorBezierControlPoints`: the curve's two control
+/// points, each a point or a `position`, in the connector's parent's space) keeps the curve's
+/// middle, as a curve shaped by hand does (`ConnectorPath::Bow`): the shared mapper routed it as a
+/// board connector, and the routed curve is bent until its middle is the saved curve's. Only while
+/// the saved curve still leaves the start's side and arrives at the end's, and only on a line the
+/// router drew (a labelled connector, or one drawn from its saved snapshot, is left as it is); any
+/// other or damaged list leaves the routed curve.
+fn saved_curves(msg: &Kv, json: &mut Value) -> Bows {
+    let Some(changes) = msg.get("nodeChanges") else { return Bows::new() };
+    let saved: std::collections::HashMap<String, [Point; 2]> = changes
+        .list()
+        .iter()
+        .filter(|n| n.get("type").and_then(Kv::str) == Some("CONNECTOR") && n.get("connectorLineStyle").and_then(Kv::str) == Some("CURVED"))
+        .filter_map(|n| Some((origin(n.get("guid")?)?, saved_bezier(n.get("connectorBezierControlPoints")?)?)))
+        .collect();
+    let mut bows = Bows::new();
+    if saved.is_empty() {
+        return bows;
+    }
+    // A connector mapped to anything but its line (a labelled one's frame) is left as it is.
+    let mut framed = std::collections::HashSet::new();
+    each_layer(json, &mut |layer| {
+        if layer["type"] != "VECTOR"
+            && let Some(o) = layer_origin(layer).filter(|o| saved.contains_key(*o))
+        {
+            framed.insert(o.to_owned());
+        }
+    });
+    each_layer(json, &mut |layer| {
+        let Some(o) = layer_origin(layer).filter(|o| !framed.contains(*o)).map(str::to_owned) else { return };
+        if layer["type"] != "VECTOR" {
+            return;
+        }
+        if let Some(d) = saved.get(&o).and_then(|c| bend_curve(layer, *c)) {
+            bows.entry(o).or_insert((d, 0)).1 += 1;
+        }
+    });
+    bows
+}
+
+/// A saved curve's two control points: exactly two finite points, each `{x, y}` or `{position}`.
+fn saved_bezier(list: &Kv) -> Option<[Point; 2]> {
+    let point = |p: &Kv| {
+        let p = p.get("position").unwrap_or(p);
+        let (x, y) = (p.get("x").and_then(Kv::f64)?, p.get("y").and_then(Kv::f64)?);
+        let fits = |v: f64| v.is_finite() && v.abs() <= MAX_SAVED_COORD;
+        (fits(x) && fits(y)).then(|| Point::new(x, y))
+    };
+    let [a, b] = list.list() else { return None };
+    Some([point(a)?, point(b)?])
+}
+
+/// Saved control points beyond this far out are damaged, not drawn.
+const MAX_SAVED_COORD: f64 = 1e7;
+
+/// Bend routed curve `layer` (a `VECTOR` whose `vectorNetwork` is one curve, as the router draws
+/// it) so its middle is that of the curve through the saved control points `c` (in its parent's
+/// space), keeping its ends; `None`, untouched, when it isn't such a curve, or the saved one leaves
+/// or arrives away from the ends' sides. Returns how far its middle moved, in the parent's space.
+fn bend_curve(layer: &mut Value, c: [Point; 2]) -> Option<figcraft_doc::geom::Vec2> {
+    use figcraft_doc::geom::{Shape, Vec2, kurbo::CubicBez};
+    let to_parent = rest_affine(layer.get("relativeTransform")?)?;
+    if to_parent.determinant().abs() < 1e-12 {
+        return None;
+    }
+    let net = layer.get("vectorNetwork")?;
+    let num = |v: &Value| v.as_f64().filter(|v| v.is_finite());
+    let vertex = |v: &Value| Some(Point::new(num(v.get("x")?)?, num(v.get("y")?)?));
+    let tangent = |v: &Value| Some(Vec2::new(num(v.get(0)?)?, num(v.get(1)?)?));
+    let (Some([v0, v1]), Some([seg])) =
+        (net.get("vertices").and_then(Value::as_array).map(Vec::as_slice), net.get("segments").and_then(Value::as_array).map(Vec::as_slice))
+    else {
+        return None;
+    };
+    if seg.get("a").and_then(Value::as_u64) != Some(0) || seg.get("b").and_then(Value::as_u64) != Some(1) {
+        return None;
+    }
+    let (p0, p1, ta, tb) = (vertex(v0)?, vertex(v1)?, tangent(seg.get("ta")?)?, tangent(seg.get("tb")?)?);
+    // The router's curve pulls each attached end straight out of its side by half the distance
+    // between the ends (a free end pulls no way): anything else wasn't routed here.
+    let reach = (p1 - p0).hypot() / 2.0;
+    let routed = |t: Vec2| t == Vec2::ZERO || ((t.x == 0.0 || t.y == 0.0) && (t.hypot() - reach).abs() <= 1e-6 * reach.max(1.0));
+    if reach <= 0.0 || !routed(ta) || !routed(tb) {
+        return None;
+    }
+    let from_parent = to_parent.inverse();
+    let (q0, q1) = (from_parent * c[0], from_parent * c[1]);
+    // It leaves the start's side and arrives at the end's: out of each side, not along or into it.
+    if (ta != Vec2::ZERO && (q0 - p0).dot(ta) <= 0.0) || (tb != Vec2::ZERO && (q1 - p1).dot(tb) <= 0.0) {
+        return None;
+    }
+    let middle = |a: Point, b: Point| ((p0.to_vec2() + (a.to_vec2() + b.to_vec2()) * 3.0 + p1.to_vec2()) / 8.0).to_point();
+    let d = middle(q0, q1) - middle(p0 + ta, p1 + tb);
+    // Both control points moved by d move the middle by 3/4 of d (as a curve bent by hand).
+    let pull = d * (4.0 / 3.0);
+    let curve = CubicBez::new(p0, p0 + ta + pull, p1 + tb + pull, p1);
+    let b = curve.bounding_box();
+    let at = Vec2::new(b.x0, b.y0);
+    let pts = [curve.p0 - at, curve.p1 - at, curve.p2 - at, curve.p3 - at];
+    if !pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()) || !b.width().is_finite() || !b.height().is_finite() {
+        return None;
+    }
+    layer["vectorNetwork"]["vertices"] = serde_json::json!([{"x": pts[0].x, "y": pts[0].y}, {"x": pts[3].x, "y": pts[3].y}]);
+    layer["vectorNetwork"]["segments"][0]["ta"] = serde_json::json!([pts[1].x - pts[0].x, pts[1].y - pts[0].y]);
+    layer["vectorNetwork"]["segments"][0]["tb"] = serde_json::json!([pts[2].x - pts[3].x, pts[2].y - pts[3].y]);
+    layer["relativeTransform"] = rest_matrix(to_parent * Affine::translate(at));
+    layer["size"] = serde_json::json!({"x": b.width(), "y": b.height()});
+    Some(to_parent * d.to_point() - to_parent * Point::ZERO)
+}
+
 /// A whiteboard file's connectors are native board connectors: the line the shared mapper drew
 /// stays, and the connector is attached to the layers it joins, so FigCraft routes it again when
 /// they move. A free end's point is in the connector's parent's space and becomes a page point;
 /// a labelled connector (a frame holding its line and label) becomes the line and a board label.
-/// Returns how many it attached.
-fn native_board_connectors(msg: &Kv, json: &mut Value) -> usize {
+/// A curve that keeps its saved shape (`bows`, see [`saved_curves`]) keeps it as the bend of its
+/// middle, so the bend travels with its ends. Returns how many it attached.
+fn native_board_connectors(msg: &Kv, json: &mut Value, bows: &Bows) -> usize {
     let Some(changes) = msg.get("nodeChanges") else { return 0 };
     let records: std::collections::HashMap<String, &Kv> = changes.list().iter().filter_map(|n| Some((origin(n.get("guid")?)?, n))).collect();
     let mut connectors = std::collections::HashMap::new();
@@ -786,7 +903,14 @@ fn native_board_connectors(msg: &Kv, json: &mut Value) -> usize {
             _ => "straight",
         };
         if let Some((from, to)) = end("connectorStart").zip(end("connectorEnd")) {
-            connectors.insert(id, serde_json::json!({"type": "connector", "from": from, "to": to, "routing": routing}));
+            let mut board = serde_json::json!({"type": "connector", "from": from, "to": to, "routing": routing});
+            if routing == "curved"
+                && let Some((d, _)) = bows.get(&id)
+            {
+                let d = to_page * Point::new(d.x, d.y) - to_page * Point::ZERO;
+                board["path"] = serde_json::json!({"bow": {"x": d.x, "y": d.y}});
+            }
+            connectors.insert(id, board);
         }
     }
     if connectors.is_empty() {
