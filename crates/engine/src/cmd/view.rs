@@ -332,9 +332,7 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         spec!("view.zoomSelection", "Zoom to selection", "{}", false, |s, _| {
             let ds = s.ds_mut()?;
-            if let Some(b) = ds.doc.bounds_of(&ds.selection) {
-                ds.view.fit_selection(b, 256.0);
-            }
+            ds.zoom_to_selection();
             Ok(json!({"zoom": ds.view.zoom}))
         }),
         spec!(

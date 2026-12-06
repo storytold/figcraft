@@ -17,7 +17,6 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
-use figcraft_doc::NodeId;
 use figcraft_engine::live::{
     Access, Live, PEOPLE, Role, SessionId, Share, Signal, Status, TOO_LARGE_TO_JOIN, Upload, Via, initials, parse_color, presence_page,
 };
@@ -132,9 +131,6 @@ pub struct LiveUi {
     /// A join started from a join field, with what was typed for it: the Join dialog shows it
     /// from the click until its file is ready, or why it failed, to try again.
     pub joining: Option<(SessionId, String)>,
-    /// The tab a join link's layer was selected in before the canvas had a size: its first
-    /// sizing fits that layer instead of the page (dropped on the next canvas frame).
-    pub fit_layer: Option<u64>,
     /// Remove from server… was clicked: its confirmation shows.
     pub confirm_remove: bool,
     /// What the server for online sharing said about its hosting (`collab.serverInfo`), and the
@@ -870,7 +866,7 @@ pub fn join_field(app: &mut FigApp, ui: &mut Ui, typed: &mut String, id: egui::I
 /// Join with `typed` (a code or an invite link); the Join dialog follows the join. Its session, if
 /// it started.
 fn start_join(app: &mut FigApp, typed: &str) -> Option<SessionId> {
-    let session = app.run("collab.join", json!({"code": link_and_layer(typed).0})).and_then(|j| j["session"].as_u64())?;
+    let session = app.run("collab.join", json!({"code": typed})).and_then(|j| j["session"].as_u64())?;
     app.ui.live.joining = Some((session, typed.to_string()));
     Some(session)
 }
@@ -891,43 +887,20 @@ fn cancel_join(app: &mut FigApp) {
 /// is ready, and then shows, or it ended elsewhere); else why it failed, or `None` inside while
 /// it is on its way.
 fn join_progress(app: &mut FigApp) -> Option<Option<String>> {
-    let (id, typed) = app.ui.live.joining.as_ref()?;
+    let (id, _) = app.ui.live.joining.as_ref()?;
     let Some(live) = app.session.live.get(*id) else {
         app.ui.live.joining = None;
         return None;
     };
     if live.syncing() {
-        let layer = link_and_layer(typed).1.filter(|_| live.doc_uid.is_some() && app.session.ds().ok().map(|d| d.uid) == live.doc_uid);
         app.ui.live.joining = None;
         app.ui.home = false;
-        if let Some(layer) = layer {
-            show_layer(app, layer);
-        }
         return None;
     }
     Some(match &live.status {
         Status::Failed { reason } => Some(failure_text(reason).into_owned()),
         _ => None,
     })
-}
-
-/// A join link may end with the layer to open on, `<link>&node=<layer id>` (the id the CLI and
-/// the JSON export give, or a layer's link): the link without it, and the layer when the id reads
-/// as one (one that doesn't is dropped, and the file opens as usual).
-fn link_and_layer(typed: &str) -> (&str, Option<NodeId>) {
-    match typed.rsplit_once("&node=") {
-        Some((link, layer)) => (link, layer.parse().ok()),
-        None => (typed, None),
-    }
-}
-
-/// The joined file opens on the layer its link named: its page, selected and zoomed to. A layer
-/// that is gone, or isn't on a page, leaves the file as it opened (no error: the link still worked).
-fn show_layer(app: &mut FigApp, layer: NodeId) {
-    if app.run_command("select.set", &json!({"ids": [layer.0]})).is_ok() {
-        app.run("view.zoomSelection", json!({}));
-        app.ui.live.fit_layer = app.session.ds().ok().map(|d| d.uid);
-    }
 }
 
 /// The join started from a join field, from the click until its file is ready: joining (Cancel

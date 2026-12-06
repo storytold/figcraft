@@ -160,6 +160,8 @@ pub struct Live {
     unconfirmed_since: Option<web_time::Instant>,
     /// A publish stopped before the server had the file: its failure is the upload's.
     publish_failed: bool,
+    /// The layer the join link named (`&node=`): the file opens on it when it first arrives.
+    open_on: Option<NodeId>,
 }
 
 /// What's kept of a session you joined once it can't go on by itself. The tab stays yours to work

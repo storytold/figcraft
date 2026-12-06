@@ -469,7 +469,23 @@ impl Session {
         live.client = Some(client);
         live.deferred.clear();
         live.stranded = None;
+        let open_on = live.open_on.take();
         self.live.send(id, merged);
+        if let Some(layer) = open_on.filter(|_| self.tab() == Some(uid)) {
+            self.live_open_on(layer);
+        }
+    }
+
+    /// The file a join link named a layer of (`&node=`) opens on it: its page, selected and zoomed
+    /// to as Zoom to selection does; a page's id opens that page. A layer that is gone, or isn't on
+    /// a page, leaves the file as it opened (no error: the join still worked).
+    fn live_open_on(&mut self, layer: NodeId) {
+        if crate::cmd::edit::select_and_page(self, vec![layer]).is_err() {
+            return;
+        }
+        if let Ok(ds) = self.ds_mut() {
+            ds.fit_selection_when_sized = ds.zoom_to_selection();
+        }
     }
 
     /// Session `id` is back on document `uid` after it couldn't go on, and the server's version is
