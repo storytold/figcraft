@@ -907,14 +907,24 @@ impl TextData {
             return;
         }
         // Expand to per-char styles, modify, re-compress.
-        let mut per: Vec<TextStyle> = (0..n).map(|i| self.style_at(i).clone()).collect();
+        let mut per = self.char_styles();
         for s in per.iter_mut().take(end).skip(start) {
             f(s);
         }
+        self.set_char_styles(&per);
+    }
+
+    /// Every char's style, in order.
+    pub fn char_styles(&self) -> Vec<TextStyle> {
+        self.spans().into_iter().flat_map(|(start, end, s)| std::iter::repeat_n(s, end - start)).cloned().collect()
+    }
+
+    /// Style the chars with `per` (one style per char, in order) as the runs that differ from
+    /// `style`.
+    pub fn set_char_styles(&mut self, per: &[TextStyle]) {
         self.runs.clear();
         let mut i = 0;
-        while i < n {
-            let Some(s) = per.get(i) else { break };
+        while let Some(s) = per.get(i) {
             let mut j = i + 1;
             while per.get(j).is_some_and(|t| t == s) {
                 j += 1;
