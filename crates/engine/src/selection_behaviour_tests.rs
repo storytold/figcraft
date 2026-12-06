@@ -749,7 +749,14 @@ fn a_drag_from_a_child_of_a_selected_frame_moves_the_frame() {
         (vec![f], (60.0, 60.0), NONE, vec![f], vec![f, c, gc], "a drag from a child of the selected frame moves the frame"),
         (vec![f], (220.0, 220.0), NONE, vec![f], vec![f, c, gc], "a drag from a grandchild moves the top-level frame"),
         (vec![], (60.0, 60.0), NONE, vec![c], vec![c], "with nothing selected the child is picked and moved"),
-        (vec![f], (60.0, 60.0), CMD, vec![c], vec![c], "Cmd picks the deepest layer and moves it"),
+        (
+            vec![f],
+            (60.0, 60.0),
+            CMD,
+            vec![],
+            vec![],
+            "Cmd/Ctrl on a layer that isn't selected marks out a marquee instead of moving it (#3050); this one holds nothing wholly",
+        ),
         (vec![f], (100.0, 100.0), NONE, vec![sib], vec![sib], "a sibling painted above the frame takes the press"),
     ];
     for (before, from, m, after, moved, why) in rows {
@@ -764,7 +771,9 @@ fn a_drag_from_a_child_of_a_selected_frame_moves_the_frame() {
             assert_eq!(at(&s, *i), Point::new(h.x + d, h.y + d), "{why}");
         }
         assert_eq!(local(&s, c), if moved == [c] { (c_local.0 + 10.0, c_local.1 + 10.0) } else { c_local }, "{why}: the child's local position");
-        assert!(s.undo().unwrap(), "{why}: one undo step");
+        if !moved.is_empty() {
+            assert!(s.undo().unwrap(), "{why}: one undo step");
+        }
         for (i, h) in all.iter().zip(&home) {
             assert_eq!(at(&s, *i), *h, "{why}: undo restores");
         }
@@ -787,4 +796,31 @@ fn a_click_on_a_child_of_a_selected_frame_selects_the_child() {
     ex(&mut s, "select.set", json!({"ids": [f]}));
     click(&mut s, 60.0, 60.0, NONE);
     assert_eq!(s.selection(), vec![c], "in Dev Mode too");
+}
+
+/// #3050: a Cmd/Ctrl drag that starts on a large layer behind others marks out the layers on it
+/// instead of moving it, whether that layer is a shape on the page, a shape in a frame or a filled
+/// frame holding them.
+#[test]
+fn a_cmd_drag_from_a_layer_behind_others_marks_out_the_layers_on_it() {
+    for case in ["a shape on the page", "a shape in a frame", "a filled frame holding them"] {
+        let mut s = Session::new();
+        let frame = (case != "a shape on the page").then(|| id(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 600, "height": 400}))));
+        let holds_them = case == "a filled frame holding them";
+        let make = if holds_them { "frame.create" } else { "shape.rectangle" };
+        let back = id(&ex(&mut s, make, json!({"x": 50, "y": 50, "width": 400, "height": 300, "parent": frame})));
+        // The layers on it, at (150, 150) and (250, 150) on the page.
+        let (parent, offset) = if holds_them { (Some(back), 50.0) } else { (frame, 0.0) };
+        let on_it = [rect(&mut s, 150.0 - offset, 150.0 - offset, parent), rect(&mut s, 250.0 - offset, 150.0 - offset, parent)];
+        let at = |s: &Session| s.doc().unwrap().world_bounds(back).unwrap().origin();
+        ex(&mut s, "select.none", json!({}));
+        drag(&mut s, (100.0, 100.0), (320.0, 220.0), CMD);
+        assert_eq!(at(&s), Point::new(50.0, 50.0), "{case}: the layer behind doesn't move");
+        assert_eq!(sorted(s.selection()), sorted(on_it.to_vec()), "{case}: the marquee takes the layers on it");
+        ex(&mut s, "select.none", json!({}));
+        click(&mut s, 100.0, 100.0, CMD);
+        assert_eq!(s.selection(), vec![back], "{case}: a Cmd/Ctrl-click still selects it");
+        drag(&mut s, (100.0, 100.0), (130.0, 100.0), CMD);
+        assert_eq!(at(&s), Point::new(80.0, 50.0), "{case}: selected, it moves with Cmd/Ctrl held");
+    }
 }

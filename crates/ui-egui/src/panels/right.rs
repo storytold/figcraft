@@ -601,7 +601,9 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     ];
     // Layers in boolean groups, or one boolean group: the operation they use (checked in the menu).
     let current = figcraft_engine::booleans::shown_op(doc, sel);
-    for (icon, label, cmd) in actions.into_iter().rev() {
+    // A component or component set already selected has nothing to create (#892).
+    let can_create = figcraft_engine::cmd::component::can_create(doc, sel);
+    for (icon, label, cmd) in actions.into_iter().rev().filter(|a| a.2 != "component.create" || can_create) {
         // With several layers the component button is a dropdown: a small chevron sits beside its icon.
         let dropdown = cmd == "component.create" && sel.len() > 1;
         let bw = if dropdown { 34.0 } else { 24.0 };
@@ -651,7 +653,11 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
             let set = crate::i18n::command("component.createSet", "Create component set");
             // Like the layers menu, leave out what the selection can't use.
             let can_set = figcraft_engine::cmd::component::can_create_set(doc, sel);
-            let mut entries = vec![("component.create", &create), ("component.createMultiple", &multiple)];
+            let mut entries = vec![("component.create", &create)];
+            // One component per layer: left out when one of them already is a component (#892).
+            if figcraft_engine::cmd::component::can_create_multiple(doc, sel) {
+                entries.push(("component.createMultiple", &multiple));
+            }
             if can_set {
                 entries.push(("component.createSet", &set));
             }

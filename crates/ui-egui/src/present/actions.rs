@@ -402,7 +402,9 @@ pub(super) fn texture_scale_for(bounds: figcraft_geom::Rect, px: f64, side: f64)
 /// way, shrunk until the area makes a texture the GPU takes of at most [`MAX_DETAIL_PIXELS`]),
 /// inside `bounds`. `None` when the whole frame is already at `px`, or nothing of it is in view.
 /// When the view alone is past the caps it is returned all the same, and drawn at the scale
-/// [`texture_scale_for`] gives it (so a view up to [`MAX_TEXTURE_PIXELS`] stays at `px`).
+/// [`texture_scale_for`] gives it (so a view up to [`MAX_TEXTURE_PIXELS`] stays at `px`). Its
+/// edges sit on the device pixels counted from `bounds`' corner, where the whole frame's texture
+/// starts, so drawn on whole device pixels the two line up (#3049).
 pub(super) fn detail_plan(bounds: figcraft_geom::Rect, visible: figcraft_geom::Rect, px: f64, side: f64) -> Option<figcraft_geom::Rect> {
     if texture_scale_for(bounds, px, side) >= px || !(px.is_finite() && px > 0.0) {
         return None;
@@ -411,16 +413,23 @@ pub(super) fn detail_plan(bounds: figcraft_geom::Rect, visible: figcraft_geom::R
     if !(view.width() > 0.0 && view.height() > 0.0 && view.width().is_finite() && view.height().is_finite()) {
         return None;
     }
+    // Grown out to the grid (never inside the view, so a still view keeps being covered).
+    let on_grid = |r: figcraft_geom::Rect| {
+        let (o, px1) = ((bounds.x0, bounds.y0), 1.0 / px);
+        let (x0, y0) = (o.0 + ((r.x0 - o.0) * px).floor() * px1, o.1 + ((r.y0 - o.1) * px).floor() * px1);
+        let (x1, y1) = (o.0 + ((r.x1 - o.0) * px).ceil() * px1, o.1 + ((r.y1 - o.1) * px).ceil() * px1);
+        figcraft_geom::Rect::new(x0.min(r.x0), y0.min(r.y0), x1.max(r.x1).min(bounds.x1), y1.max(r.y1).min(bounds.y1))
+    };
     let fits = |r: &figcraft_geom::Rect| r.width() * px <= side && r.height() * px <= side && r.area() * px * px <= MAX_DETAIL_PIXELS;
     let mut margin = 0.25;
     for _ in 0..8 {
-        let r = view.inflate(view.width() * margin, view.height() * margin).intersect(bounds);
+        let r = on_grid(view.inflate(view.width() * margin, view.height() * margin).intersect(bounds));
         if fits(&r) {
             return Some(r);
         }
         margin /= 2.0;
     }
-    Some(view)
+    Some(on_grid(view))
 }
 
 /// The first interaction index on `id` whose trigger satisfies `want`.
