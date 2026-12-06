@@ -230,8 +230,8 @@ figcraft-cli run build-card.json --out card.figcraft
 # Every command, with its parameters
 figcraft-cli commands --filter autoLayout
 
-# Let an agent drive it over MCP (headless, or attached to the running app)
-figcraft-cli mcp
+# Let an agent drive it over MCP (headless, confined to two folders; or attached to the running app)
+figcraft-cli mcp --headless --automation-read-root DIR --automation-write-root DIR
 figcraft-cli mcp --attach 47800
 ```
 
