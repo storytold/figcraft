@@ -155,8 +155,9 @@ impl TextAxes {
 /// Write the axes text layers set onto their mapped `style.fontVariations`, and each styled run's
 /// onto its `styleOverrideTable` entry; the REST importer reads them from there. An explicit
 /// `opsz` there wins over the one the import takes from the text size; the other axes are kept
-/// as given. An expanded copy takes an instance override's axes (as [`glass_source`] finds them),
-/// else its component text's.
+/// as given. An expanded copy takes the layer's axes and each run's from the outermost instance
+/// override that sets them (in [`glass_source`]'s order), else from its component text: an
+/// override of the layer's axes keeps the component's run axes, and the other way round.
 fn font_variations(msg: &Kv, json: &mut Value) {
     let mut by_id: std::collections::BTreeMap<String, TextAxes> = std::collections::BTreeMap::new();
     for n in msg.get("nodeChanges").map(Kv::list).unwrap_or_default() {
@@ -184,14 +185,22 @@ fn font_variations(msg: &Kv, json: &mut Value) {
         if layer.get("type").and_then(Value::as_str) != Some("TEXT") {
             return;
         }
-        let Some(axes) = layer.get("id").and_then(Value::as_str).and_then(|id| glass_source(&by_id, id)) else { return };
-        if let Some(values) = &axes.layer
+        let Some(sources) = layer.get("id").and_then(Value::as_str).map(|id| text_axes_sources(&by_id, id)) else { return };
+        if let Some(values) = sources.iter().find_map(|s| s.layer.as_ref())
             && let Some(style) = layer.get_mut("style").and_then(Value::as_object_mut)
         {
             style.insert("fontVariations".into(), Value::Object(values.clone()));
         }
+        // Component first, so an outer override replaces a run's axes by its style ID.
+        let mut runs: std::collections::BTreeMap<&str, &serde_json::Map<String, Value>> = std::collections::BTreeMap::new();
+        for source in sources.iter().rev() {
+            runs.extend(source.runs.iter().map(|(id, values)| (id.as_str(), values)));
+        }
+        if runs.is_empty() {
+            return;
+        }
         let Some(table) = layer.get_mut("styleOverrideTable").and_then(Value::as_object_mut) else { return };
-        for (id, values) in &axes.runs {
+        for (id, values) in runs {
             if let Some(run) = table.get_mut(id).and_then(Value::as_object_mut) {
                 run.insert("fontVariations".into(), Value::Object(values.clone()));
             }
@@ -338,6 +347,19 @@ fn glass_source<'a, V>(by_id: &'a std::collections::BTreeMap<String, V>, id: &st
         rest = suffix.split_once(';').map(|(_, r)| r);
     }
     by_id.get(own_guid(id))
+}
+
+/// Every record setting axes for mapped layer `id`, outermost instance override first and the
+/// component text last ([`glass_source`]'s order, all of them rather than the first).
+fn text_axes_sources<'a>(by_id: &'a std::collections::BTreeMap<String, TextAxes>, id: &str) -> Vec<&'a TextAxes> {
+    let mut out = Vec::new();
+    let mut rest = Some(id.strip_prefix('I').unwrap_or(id));
+    while let Some(suffix) = rest.filter(|r| r.contains(';')) {
+        out.extend(by_id.get(&format!("I{suffix}")));
+        rest = suffix.split_once(';').map(|(_, r)| r);
+    }
+    out.extend(by_id.get(own_guid(id)));
+    out
 }
 
 /// The guid of the file layer a mapped layer comes from. An expanded copy's id is its path of

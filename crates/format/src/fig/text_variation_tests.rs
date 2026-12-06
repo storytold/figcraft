@@ -176,3 +176,38 @@ fn an_instance_copy_takes_its_component_texts_axes_or_its_override() {
     assert_eq!(in_instance("Plain copy"), axes(&[("opsz", 14.0)]));
     assert_eq!(in_instance("Overridden copy"), axes(&[("opsz", 40.0)]));
 }
+
+#[test]
+fn a_partial_instance_override_keeps_the_component_texts_other_axes() {
+    let main_axes = vec![variations(vec![axis(tag(b"opsz"), 14.0)])];
+    let main_run = vec![variations(vec![axis(tag(b"opsz"), 30.0), axis(tag(b"wght"), 700.0)])];
+    let path = || ("guidPath", object(vec![("guids", Kv::Array(vec![guid(21)]))]));
+    // Only the layer's axes.
+    let layer_only = object(vec![path(), variations(vec![axis(tag(b"opsz"), 40.0)])]);
+    // Only run 5's axes, in the override's copy of the text data.
+    let run_row = object(vec![("styleID", Kv::Uint(5)), variations(vec![axis(tag(b"opsz"), 60.0)])]);
+    let data = object(vec![
+        ("characters", Kv::Str("abcd".into())),
+        ("characterStyleIDs", Kv::Array(vec![Kv::Uint(0), Kv::Uint(0), Kv::Uint(5), Kv::Uint(5)])),
+        ("styleOverrideTable", Kv::Array(vec![run_row])),
+    ]);
+    let runs_only = object(vec![path(), ("textData", data)]);
+    let instance = |id: u64, name: &str, rows: Vec<Kv<'static>>| {
+        node(id, "INSTANCE", name, 2, vec![("symbolData", object(vec![("symbolID", guid(20)), ("symbolOverrides", Kv::Array(rows))]))])
+    };
+    let value = rest(vec![
+        node(20, "SYMBOL", "Main", 2, vec![]),
+        text(21, "Label", 20, main_axes, main_run),
+        instance(30, "Layer override", vec![layer_only]),
+        instance(31, "Run override", vec![runs_only]),
+    ]);
+    let doc = import(&value);
+    let in_instance = |name: &str| {
+        let inst = doc.nodes().find(|n| n.name == name).unwrap().id;
+        let label = doc.nodes().find(|n| n.name == "Label" && n.parent == Some(inst)).unwrap();
+        layer_and_run(label.kind.text().unwrap())
+    };
+    assert_eq!(layer_and_run(text_of(&doc, "Label")), (axes(&[("opsz", 14.0)]), axes(&[("opsz", 30.0), ("wght", 700.0)])));
+    assert_eq!(in_instance("Layer override"), (axes(&[("opsz", 40.0)]), axes(&[("opsz", 30.0), ("wght", 700.0)])));
+    assert_eq!(in_instance("Run override"), (axes(&[("opsz", 14.0)]), axes(&[("opsz", 60.0)])));
+}
