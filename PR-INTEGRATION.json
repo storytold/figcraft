@@ -9,19 +9,20 @@
     "state": "partial",
     "rust": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
     "font_input_commit": "37827adc41fd165f9a9234ac40f94dbad353aa69",
-    "scope": "Main merge: full native workspace tests (including headless UI and doctests), workspace all-targets Clippy, formatting, layers/assets/docs, and the complete xtask wasm gate including plugin checks.",
-    "passed": [
-      "cargo clippy --workspace --all-targets -- -D warnings",
-      "cargo fmt --all --check",
-      "cargo xtask wasm",
-      "target/debug/xtask layers",
-      "target/debug/xtask assets",
-      "target/debug/xtask docs",
-      "git diff --check",
-      "All 45 captured merged PR heads, including the reverted workflow PR, remain ancestors; all 127 captured PR entries are retained."
-    ],
+    "scope": "Latest-main integration and blended-text contrast safety: full native library/binary/integration tests, doctests, workspace all-targets Clippy, formatting, layers/assets/docs/parity, and complete xtask WASM/plugin gate.",
     "runs": {
-      "merge-main-clippy": {
+      "latest-main-current-format": {
+        "args": [
+          "fmt",
+          "--all",
+          "--check"
+        ],
+        "start": "2026-12-06T19:55:09.149641+00:00",
+        "finish": "2026-12-06T19:55:19.657986+00:00",
+        "exit_code": 0,
+        "head": "3e918a78f6b35c9d719716166dd781fd64ac56cf"
+      },
+      "latest-main-current-clippy": {
         "args": [
           "clippy",
           "--workspace",
@@ -30,72 +31,112 @@
           "-D",
           "warnings"
         ],
-        "start": "2026-12-06T17:51:07.881276+00:00",
-        "finish": "2026-12-06T17:56:10.730652+00:00",
-        "exit_code": 0,
-        "head": "7c2c4a29d7a8f3fd0b7ded5645982cde614f26f9"
+        "start": "2026-12-06T19:55:19.721067+00:00",
+        "finish": "2026-12-06T19:57:31.687138+00:00",
+        "exit_code": 101,
+        "head": "3e918a78f6b35c9d719716166dd781fd64ac56cf"
       },
-      "merge-main-wasm": {
+      "latest-main-current-wasm": {
         "args": [
           "xtask",
           "wasm"
         ],
-        "start": "2026-12-06T17:57:30.725678+00:00",
-        "finish": "2026-12-06T18:08:51.870532+00:00",
+        "start": "2026-12-06T19:57:32.316013+00:00",
+        "finish": "2026-12-06T20:03:48.972057+00:00",
         "exit_code": 0,
-        "head": "7c2c4a29d7a8f3fd0b7ded5645982cde614f26f9"
+        "head": "3e918a78f6b35c9d719716166dd781fd64ac56cf"
       },
-      "merge-main-final-format-check": {
+      "latest-main-current-layers": {
         "args": [
-          "fmt",
-          "--all",
-          "--check"
-        ],
-        "start": "2026-12-06T18:11:55.078483+00:00",
-        "finish": "2026-12-06T18:12:05.844944+00:00",
-        "exit_code": 0,
-        "head": "7c2c4a29d7a8f3fd0b7ded5645982cde614f26f9"
-      },
-      "merge-main-final-layers": {
-        "args": [
-          "target/debug/xtask",
+          "xtask",
           "layers"
         ],
-        "head": "7c2c4a29d7a8f3fd0b7ded5645982cde614f26f9",
-        "exit_code": 0
+        "start": "2026-12-06T20:03:49.034496+00:00",
+        "finish": "2026-12-06T20:03:52.201106+00:00",
+        "exit_code": 0,
+        "head": "3e918a78f6b35c9d719716166dd781fd64ac56cf"
       },
-      "merge-main-final-assets": {
+      "latest-main-current-assets": {
         "args": [
-          "target/debug/xtask",
+          "xtask",
           "assets"
         ],
-        "head": "7c2c4a29d7a8f3fd0b7ded5645982cde614f26f9",
-        "exit_code": 0
+        "start": "2026-12-06T20:03:52.252675+00:00",
+        "finish": "2026-12-06T20:03:52.713362+00:00",
+        "exit_code": 0,
+        "head": "3e918a78f6b35c9d719716166dd781fd64ac56cf"
       },
-      "merge-main-final-docs": {
+      "latest-main-current-docs": {
         "args": [
-          "target/debug/xtask",
+          "xtask",
           "docs"
         ],
-        "head": "7c2c4a29d7a8f3fd0b7ded5645982cde614f26f9",
-        "exit_code": 0
+        "start": "2026-12-06T20:03:52.763285+00:00",
+        "finish": "2026-12-06T20:03:53.619407+00:00",
+        "exit_code": 0,
+        "head": "3e918a78f6b35c9d719716166dd781fd64ac56cf"
       },
-      "merge-main-final-native": {
+      "latest-main-current-parity": {
+        "args": [
+          "xtask",
+          "parity"
+        ],
+        "start": "2026-12-06T20:03:53.691230+00:00",
+        "finish": "2026-12-06T20:03:54.218468+00:00",
+        "exit_code": 0,
+        "head": "3e918a78f6b35c9d719716166dd781fd64ac56cf"
+      },
+      "latest-main-native-compile": {
         "args": [
           "test",
           "--workspace",
+          "--lib",
+          "--bins",
+          "--tests",
+          "--no-run"
+        ],
+        "start": "2026-12-06T20:04:55.446553+00:00",
+        "finish": "2026-12-06T20:56:05.078225+00:00",
+        "exit_code": 0,
+        "start_head": "3e918a78f6b35c9d719716166dd781fd64ac56cf",
+        "head": "3e918a78f6b35c9d719716166dd781fd64ac56cf",
+        "build_jobs": 2
+      },
+      "latest-main-native": {
+        "args": [
+          "test",
+          "--workspace",
+          "--lib",
+          "--bins",
+          "--tests",
           "--no-fail-fast"
         ],
-        "start": "2026-12-06T18:14:33.575950+00:00",
-        "finish": "2026-12-06T19:06:25.232193+00:00",
+        "start": "2026-12-06T20:56:05.268984+00:00",
+        "finish": "2026-12-06T21:14:49.218361+00:00",
         "exit_code": 101,
-        "head": "7c2c4a29d7a8f3fd0b7ded5645982cde614f26f9"
+        "start_head": "3e918a78f6b35c9d719716166dd781fd64ac56cf",
+        "head": "3e918a78f6b35c9d719716166dd781fd64ac56cf",
+        "build_jobs": 2
+      },
+      "latest-main-doctests": {
+        "args": [
+          "test",
+          "--workspace",
+          "--doc",
+          "--no-fail-fast"
+        ],
+        "start": "2026-12-06T21:14:49.315619+00:00",
+        "finish": "2026-12-06T21:15:51.134973+00:00",
+        "exit_code": 0,
+        "start_head": "3e918a78f6b35c9d719716166dd781fd64ac56cf",
+        "head": "3e918a78f6b35c9d719716166dd781fd64ac56cf",
+        "build_jobs": 2
       }
     },
     "test_results": {
       "native": {
-        "passed": 7950,
-        "failed": 1,
+        "passed": 8002,
+        "failed": 4,
         "ignored": 23,
         "summaries": 38
       },
@@ -106,130 +147,141 @@
         "summaries": 20
       }
     },
-    "new_regressions_passed": [
-      "disk::tests::merged_snapshots_preserve_both_legacy_schemas_and_round_trip"
-    ],
-    "integration_regressions_passed": [
-      "journal_tests::fourth_review_mixed_image_and_review_journals_keep_later_edits",
-      "journal_tests::third_review_legacy_review_journal_keeps_later_edits_and_resyncs",
-      "reconnect_tests::review_an_oversized_saved_batch_resyncs_even_when_the_snapshot_is_valid",
-      "reconnect_tests::second_review_clamped_snapshot_resync_survives_saved_restarts",
-      "prompts::tests::the_tools_and_fields_the_instructions_and_prompts_name_exist",
-      "store_tests::snapshot_encoding_keeps_the_existing_framing_and_checksum",
-      "present_tab_tests::command_w_closes_the_present_tab"
-    ],
     "failed": [
       {
-        "command": "cargo test --workspace --no-fail-fast",
-        "test": "user_name::tests::an_oversized_answer_is_no_name_and_does_not_wait_for_the_deadline",
-        "location": "apps/figcraft/src/user_name_tests.rs:47",
-        "reason": "Elapsed time 3.394134784s exceeded the existing 2-second bound. Both user_name.rs and user_name_tests.rs are byte-identical to fetched upstream main. One isolated diagnostic on the same clean source passed in 0.03s; cause is not established and the full-run failure remains recorded."
+        "test": "templates_tests::building_stays_within_its_time_budget",
+        "reason": "The full native run exceeded the existing 3-second landing-page template budget (3.868s). The complete run remains failed; no isolated timing result was obtained for this source."
+      },
+      {
+        "test": "create_multiple_menu_tests::one_layer_keeps_the_plain_button",
+        "reason": "Unexpected Create component prefix in the component accessibility tree; failed in the full workspace run; production helpers and test files match upstream main, but clean-main UI tests were not run."
+      },
+      {
+        "test": "create_multiple_menu_tests::no_component_button_for_a_component_or_set",
+        "reason": "Unexpected Create component prefix in the component/set accessibility tree; failed in the full workspace run; production helpers and test files match upstream main, but clean-main UI tests were not run."
+      },
+      {
+        "test": "variants_discovery_tests::the_context_menu_lists_combine_for_two_selected_components",
+        "reason": "Expects Create component for a selected component although upstream hides that command; failed in the full workspace run; production helpers and test files match upstream main, but clean-main UI tests were not run."
       }
     ],
     "diagnostics": {
-      "merge-main-final-username-diagnostic": {
+      "latest-main-upstream-clippy": {
+        "head": "bd75eb143f041927ee9ca7892e3663bdabab7266",
         "args": [
-          "target/debug/build/figcraft/0049957e3b0d4a87/out/figcraft-0049957e3b0d4a87",
-          "user_name::tests::an_oversized_answer_is_no_name_and_does_not_wait_for_the_deadline",
-          "--exact"
+          "clippy",
+          "-p",
+          "figcraft-ui-egui",
+          "--lib",
+          "--",
+          "-D",
+          "warnings"
         ],
-        "start": "2026-12-06T19:06:42.094012+00:00",
-        "finish": "2026-12-06T19:06:42.464019+00:00",
-        "exit_code": 0,
-        "head": "7c2c4a29d7a8f3fd0b7ded5645982cde614f26f9"
-      }
-    },
-    "prior_attempts": {
-      "merge-main-native": {
-        "args": [
-          "test",
-          "--workspace",
-          "--no-fail-fast"
-        ],
-        "start": "2026-12-06T16:06:42.066208+00:00",
-        "finish": "2026-12-06T17:16:08.080701+00:00",
+        "start": "2026-12-06T19:51:19.135807+00:00",
+        "finish": "2026-12-06T19:54:13.970120+00:00",
         "exit_code": 101,
-        "head": "8b121e00d9cd62e55aa6d30c289dd5b42cdd30ec",
-        "test_results": {
-          "native": {
-            "passed": 7942,
-            "failed": 9,
-            "ignored": 23,
-            "summaries": 38
-          },
-          "doctests": {
-            "passed": 0,
-            "failed": 0,
-            "ignored": 0,
-            "summaries": 20
-          }
-        },
-        "failed_tests": [
-          "nightly_session::tests::controlled_completion_is_clean_but_an_unfinished_owner_is_reported_next_time",
-          "journal_tests::fourth_review_mixed_image_and_review_journals_keep_later_edits",
-          "journal_tests::third_review_legacy_review_journal_keeps_later_edits_and_resyncs",
-          "reconnect_tests::review_an_oversized_saved_batch_resyncs_even_when_the_snapshot_is_valid",
-          "reconnect_tests::second_review_clamped_snapshot_resync_survives_saved_restarts",
-          "templates_tests::building_stays_within_its_time_budget",
-          "prompts::tests::the_tools_and_fields_the_instructions_and_prompts_name_exist",
-          "store_tests::snapshot_encoding_keeps_the_existing_framing_and_checksum",
-          "present_tab_tests::command_w_closes_the_present_tab"
-        ]
-      },
-      "merge-main-check5": {
-        "args": [
-          "check",
-          "--workspace",
-          "--all-targets"
-        ],
-        "start": "2026-12-06T16:05:10.238801+00:00",
-        "finish": "2026-12-06T16:05:20.848806+00:00",
-        "exit_code": 0,
-        "head": "44e4c86a39811a5e06112702dfe1b98b4e3d6eb7"
+        "scope": "Detached, unchanged upstream main; UI library Clippy baseline"
       }
     },
-    "prior_diagnostics": [
-      {
-        "source_commit": "8b121e00d9cd62e55aa6d30c289dd5b42cdd30ec",
-        "test": "nightly_session::tests::controlled_completion_is_clean_but_an_unfinished_owner_is_reported_next_time",
-        "command": "Compiled figcraft test executable with the exact test filter and --exact",
-        "passed": 1,
-        "failed": 0,
-        "suite_duration_seconds": 0.37
-      },
-      {
-        "source_commit": "8b121e00d9cd62e55aa6d30c289dd5b42cdd30ec",
-        "test": "templates_tests::building_stays_within_its_time_budget",
-        "command": "Compiled figcraft-engine test executable with the exact test filter and --exact",
-        "passed": 1,
-        "failed": 0,
-        "suite_duration_seconds": 4.58
-      }
+    "new_regressions_passed": [
+      "design::tests::review_blended_text_is_unchecked_in_default_and_requested_modes",
+      "design::tests::review_blended_text_repairs_preserve_the_original_paint"
+    ],
+    "passed": [
+      "latest-main-current-format",
+      "latest-main-current-wasm",
+      "latest-main-current-layers",
+      "latest-main-current-assets",
+      "latest-main-current-docs",
+      "latest-main-current-parity",
+      "latest-main-native-compile",
+      "latest-main-doctests"
     ],
     "not_rerun": [
       "Headless Firefox runtime regressions",
-      "cargo xtask parity regeneration",
-      "Full combined cargo xtask ci invocation"
+      "Full combined cargo xtask ci invocation",
+      "Clean-main UI runtime baseline and isolated branch diagnostics"
     ],
     "platform_limits": [
-      "Native checks ran on Ubuntu under WSL; the complete headless native UI suite ran, but manual screen-reader, keyboard-navigation and desktop visual review did not.",
-      "macOS, Windows, FreeBSD, Android and hardware/GPU runtime behavior have not been exercised locally.",
-      "Release packages and installers have not been built or installed locally.",
-      "Translation quality has not been reviewed by native speakers.",
-      "GitHub Actions for the newly published head remain separate from local validation; an old green or skipped check is not a pass for this source."
+      "Native tests ran headlessly on Ubuntu under WSL. Manual screen-reader, keyboard and desktop visual checks were not run.",
+      "Other desktop/mobile platforms, hardware GPU runtime, release packages and installers were not exercised.",
+      "No successful GitHub Actions run is claimed for the new head."
     ],
     "notes": [
-      "The first complete native attempt on the merge commit recorded 7942 passed, nine failed and 23 ignored. Seven integration failures were corrected in the follow-up; two other cases passed one isolated diagnostic each without code changes and then passed in the final full run. Earlier failures are not erased.",
-      "The final native attempt recorded 7950 passed, one failed and 23 pre-existing ignored tests; all doctest targets completed with zero failures. It is not a fully green native gate. The one unchanged upstream timing test passed one isolated diagnostic; no repeated reruns were used to manufacture a green full-suite result.",
-      "Four collaboration regressions now accept both supported complete snapshot encodings, Snapshot and DeltaSnapshot, while retaining content, sequencing and later-edit assertions. The legacy-client regression retains its Snapshot-only requirement.",
-      "The snapshot framing assertion expects writer format 3 and retains checksum/framing/round-trip coverage. The command documentation lists the existing optional reason values bound, modes and decision. The presenter close handler consumes the exact Command/Ctrl+W modifiers so Shift+Command/Ctrl+W keeps its tested behavior.",
-      "The Clippy runner started before the final test-assertion amendment, and completed on clean 7c2c4a29d; the collaboration test compilation happened after that edit. The complete WASM and final native gates started on clean 7c2c4a29d. No application source changed during those runs.",
-      "The earlier workspace all-targets compile passed on merge commit 8b121e00d, before the final follow-up. Current all-targets Clippy and the final full native test run compile the follow-up source.",
-      "Layers/assets/docs used the current xtask executable built by cargo xtask wasm with the same Cargo, Rustup and font inputs. Earlier missing-environment and mistaken runner invocations were invocation errors, not successful validation.",
-      "The snapshot compatibility fixture is generated from original Rust values; no external data, secrets, assets or dependencies were added for it.",
-      "No existing test timing limit, assertion policy, ignore list or CI workflow was weakened to pass checks. The captured backlog decisions are historical; merging main may independently introduce work from previously deferred PRs. No new audit or recategorization of those 127 captured entries is claimed.",
-      "The separately reported text-layer blend-mode contrast-audit concern was not addressed by this main merge. This validation is not a claim that every review concern is fixed or that the PR is merge-ready."
-    ]
+      "The full native run is not green: 8002 passed, four failed and 23 pre-existing ignored. Doctest targets completed with zero failures. Isolated diagnostics do not replace or erase the complete run.",
+      "Workspace Clippy fails on header cognitive complexity 31/30 in crates/ui-egui/src/panels/right.rs. The identical failure was reproduced on clean, detached upstream main bd75eb143; no lint threshold or unrelated code was changed.",
+      "Unsupported text-layer blend modes are explicitly unchecked (reason text-blend), design.assert refuses incomplete contrast evidence, and repair preserves their original paint. This is safe incomplete reporting, not measurement of every blend mode. Normal and PassThrough controls retain their existing behavior.",
+      "Both new contrast regressions failed before the production fix and pass in the design suite and final full native run.",
+      "No test was deleted, ignored or weakened; timing limits, CI workflows and validation policies were not changed to manufacture a pass. Native tests were precompiled before runtime to avoid concurrent linker load.",
+      "All 127 captured PR entries and their historical integration/deferred/revert decisions are retained. Main can independently include previously deferred work; those captured decisions have not been recategorized.",
+      "The full workspace run recorded all three component UI failures. Their production helpers, panels and test files match upstream main, and source inspection identifies mismatched command/label expectations. No completed isolated UI diagnostic or clean-main UI runtime result is claimed.",
+      "The template timing failure remains separate: its test matches upstream main, but source equality and an isolated result do not establish its underlying cause.",
+      "An extra package-scoped diagnostic rebuild was stopped during compilation after slow I/O made it disproportionately expensive. No test result was obtained from that rebuild, and clean-main UI tests were not executed. The complete failed native run remains recorded; no check is relabelled green."
+    ],
+    "upstream_baseline": {
+      "source_commit": "bd75eb143f041927ee9ca7892e3663bdabab7266",
+      "reproduced_native_failures": [],
+      "branch_diagnostic_failures": [],
+      "clippy_failure": "header cognitive complexity 31/30",
+      "scope": "Clean detached upstream main UI-library Clippy only; native UI test baseline NOT run"
+    },
+    "prior_attempts": {
+      "latest-main-blend-red": {
+        "args": [
+          "test",
+          "-p",
+          "figcraft-engine",
+          "--lib",
+          "review_blended_text",
+          "--no-fail-fast"
+        ],
+        "start": "2026-12-06T19:26:07.029833+00:00",
+        "finish": "2026-12-06T19:33:38.231331+00:00",
+        "exit_code": 101,
+        "head": "464a512d4c524248f255239695789b3cb077590b",
+        "dirty": " M crates/engine/src/design/tests.rs\n"
+      },
+      "latest-main-design-tests": {
+        "args": [
+          "test",
+          "-p",
+          "figcraft-engine",
+          "--lib",
+          "design::tests",
+          "--no-fail-fast"
+        ],
+        "start": "2026-12-06T19:37:26.778361+00:00",
+        "finish": "2026-12-06T19:38:51.759123+00:00",
+        "exit_code": 0,
+        "head": "fc913ab6127a74b3e075f1289366d8fdc909312d"
+      },
+      "latest-main-clippy": {
+        "args": [
+          "clippy",
+          "--workspace",
+          "--all-targets",
+          "--",
+          "-D",
+          "warnings"
+        ],
+        "start": "2026-12-06T19:42:11.245364+00:00",
+        "finish": "2026-12-06T19:48:51.399289+00:00",
+        "exit_code": 101,
+        "head": "7742e405c57afbb14c671a95eaf8c06780f0c837"
+      },
+      "latest-main-ui-diagnostic-interrupted": {
+        "state": "interrupted_during_extra_compilation",
+        "reason": "Unnecessary package-feature recompilation stopped; complete workspace run is already recorded. Existing exact-source test executables will be used for diagnostics. Clean-main UI tests were not run.",
+        "head": "3e918a78f6b35c9d719716166dd781fd64ac56cf",
+        "finish": "2026-12-06T22:16:01.322069+00:00"
+      },
+      "latest-main-executable-diagnostic-interrupted": {
+        "state": "interrupted_before_test_output",
+        "reason": "Optional isolated diagnostic stopped during slow executable loading; completed full workspace test results remain authoritative and failed. No isolated pass or clean-main UI test result is claimed.",
+        "head": "3e918a78f6b35c9d719716166dd781fd64ac56cf",
+        "finish": "2026-12-06T22:19:31.219242+00:00"
+      }
+    }
   },
   "integration_adjustments": [
     "Applied Rust 1.100 formatting to imported changes.",
@@ -2469,15 +2521,15 @@
   ],
   "scope_confirmation": "The user explicitly confirmed attempting drafts and experiments while still deferring every merge conflict.",
   "snapshot_recorded_at": "2026-11-23T17:53:35.377914+03:30",
-  "completed_at": "2026-11-23T20:24:23.892159+00:00",
-  "validated_source_commit": "7c2c4a29d7a8f3fd0b7ded5645982cde614f26f9",
+  "completed_at": "2026-12-06T22:20:39.588506+00:00",
+  "validated_source_commit": "3e918a78f6b35c9d719716166dd781fd64ac56cf",
   "upstream_observation": {
-    "observed_main_commit": "6719433765e149a5b76c2f110777202cffed9144",
-    "observed_at": "2026-12-06T19:07:01.9791930Z",
-    "merged_main_commit": "8cce284f27cdd7a5fcab3b1b8f1df1e684f9a7b1",
-    "not_included_commits": 36,
-    "included": false,
-    "reason": "Main advanced after the merge target was fetched. This update publishes the pinned, validated merge and does not claim to include those later commits."
+    "observed_main_commit": "bd75eb143f041927ee9ca7892e3663bdabab7266",
+    "observed_at": "2026-12-06T22:20:39.588506+00:00",
+    "merged_main_commit": "bd75eb143f041927ee9ca7892e3663bdabab7266",
+    "not_included_commits": 0,
+    "included": true,
+    "reason": "Refetched upstream main after full validation; it is an ancestor of the validated source. Origin was also fetched and contained no peer commits missing locally."
   },
   "validation_history": [
     {
@@ -3355,6 +3407,235 @@
           }
         }
       }
+    },
+    {
+      "source_commit": "7c2c4a29d7a8f3fd0b7ded5645982cde614f26f9",
+      "validation": {
+        "state": "partial",
+        "rust": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+        "font_input_commit": "37827adc41fd165f9a9234ac40f94dbad353aa69",
+        "scope": "Main merge: full native workspace tests (including headless UI and doctests), workspace all-targets Clippy, formatting, layers/assets/docs, and the complete xtask wasm gate including plugin checks.",
+        "passed": [
+          "cargo clippy --workspace --all-targets -- -D warnings",
+          "cargo fmt --all --check",
+          "cargo xtask wasm",
+          "target/debug/xtask layers",
+          "target/debug/xtask assets",
+          "target/debug/xtask docs",
+          "git diff --check",
+          "All 45 captured merged PR heads, including the reverted workflow PR, remain ancestors; all 127 captured PR entries are retained."
+        ],
+        "runs": {
+          "merge-main-clippy": {
+            "args": [
+              "clippy",
+              "--workspace",
+              "--all-targets",
+              "--",
+              "-D",
+              "warnings"
+            ],
+            "start": "2026-12-06T17:51:07.881276+00:00",
+            "finish": "2026-12-06T17:56:10.730652+00:00",
+            "exit_code": 0,
+            "head": "7c2c4a29d7a8f3fd0b7ded5645982cde614f26f9"
+          },
+          "merge-main-wasm": {
+            "args": [
+              "xtask",
+              "wasm"
+            ],
+            "start": "2026-12-06T17:57:30.725678+00:00",
+            "finish": "2026-12-06T18:08:51.870532+00:00",
+            "exit_code": 0,
+            "head": "7c2c4a29d7a8f3fd0b7ded5645982cde614f26f9"
+          },
+          "merge-main-final-format-check": {
+            "args": [
+              "fmt",
+              "--all",
+              "--check"
+            ],
+            "start": "2026-12-06T18:11:55.078483+00:00",
+            "finish": "2026-12-06T18:12:05.844944+00:00",
+            "exit_code": 0,
+            "head": "7c2c4a29d7a8f3fd0b7ded5645982cde614f26f9"
+          },
+          "merge-main-final-layers": {
+            "args": [
+              "target/debug/xtask",
+              "layers"
+            ],
+            "head": "7c2c4a29d7a8f3fd0b7ded5645982cde614f26f9",
+            "exit_code": 0
+          },
+          "merge-main-final-assets": {
+            "args": [
+              "target/debug/xtask",
+              "assets"
+            ],
+            "head": "7c2c4a29d7a8f3fd0b7ded5645982cde614f26f9",
+            "exit_code": 0
+          },
+          "merge-main-final-docs": {
+            "args": [
+              "target/debug/xtask",
+              "docs"
+            ],
+            "head": "7c2c4a29d7a8f3fd0b7ded5645982cde614f26f9",
+            "exit_code": 0
+          },
+          "merge-main-final-native": {
+            "args": [
+              "test",
+              "--workspace",
+              "--no-fail-fast"
+            ],
+            "start": "2026-12-06T18:14:33.575950+00:00",
+            "finish": "2026-12-06T19:06:25.232193+00:00",
+            "exit_code": 101,
+            "head": "7c2c4a29d7a8f3fd0b7ded5645982cde614f26f9"
+          }
+        },
+        "test_results": {
+          "native": {
+            "passed": 7950,
+            "failed": 1,
+            "ignored": 23,
+            "summaries": 38
+          },
+          "doctests": {
+            "passed": 0,
+            "failed": 0,
+            "ignored": 0,
+            "summaries": 20
+          }
+        },
+        "new_regressions_passed": [
+          "disk::tests::merged_snapshots_preserve_both_legacy_schemas_and_round_trip"
+        ],
+        "integration_regressions_passed": [
+          "journal_tests::fourth_review_mixed_image_and_review_journals_keep_later_edits",
+          "journal_tests::third_review_legacy_review_journal_keeps_later_edits_and_resyncs",
+          "reconnect_tests::review_an_oversized_saved_batch_resyncs_even_when_the_snapshot_is_valid",
+          "reconnect_tests::second_review_clamped_snapshot_resync_survives_saved_restarts",
+          "prompts::tests::the_tools_and_fields_the_instructions_and_prompts_name_exist",
+          "store_tests::snapshot_encoding_keeps_the_existing_framing_and_checksum",
+          "present_tab_tests::command_w_closes_the_present_tab"
+        ],
+        "failed": [
+          {
+            "command": "cargo test --workspace --no-fail-fast",
+            "test": "user_name::tests::an_oversized_answer_is_no_name_and_does_not_wait_for_the_deadline",
+            "location": "apps/figcraft/src/user_name_tests.rs:47",
+            "reason": "Elapsed time 3.394134784s exceeded the existing 2-second bound. Both user_name.rs and user_name_tests.rs are byte-identical to fetched upstream main. One isolated diagnostic on the same clean source passed in 0.03s; cause is not established and the full-run failure remains recorded."
+          }
+        ],
+        "diagnostics": {
+          "merge-main-final-username-diagnostic": {
+            "args": [
+              "target/debug/build/figcraft/0049957e3b0d4a87/out/figcraft-0049957e3b0d4a87",
+              "user_name::tests::an_oversized_answer_is_no_name_and_does_not_wait_for_the_deadline",
+              "--exact"
+            ],
+            "start": "2026-12-06T19:06:42.094012+00:00",
+            "finish": "2026-12-06T19:06:42.464019+00:00",
+            "exit_code": 0,
+            "head": "7c2c4a29d7a8f3fd0b7ded5645982cde614f26f9"
+          }
+        },
+        "prior_attempts": {
+          "merge-main-native": {
+            "args": [
+              "test",
+              "--workspace",
+              "--no-fail-fast"
+            ],
+            "start": "2026-12-06T16:06:42.066208+00:00",
+            "finish": "2026-12-06T17:16:08.080701+00:00",
+            "exit_code": 101,
+            "head": "8b121e00d9cd62e55aa6d30c289dd5b42cdd30ec",
+            "test_results": {
+              "native": {
+                "passed": 7942,
+                "failed": 9,
+                "ignored": 23,
+                "summaries": 38
+              },
+              "doctests": {
+                "passed": 0,
+                "failed": 0,
+                "ignored": 0,
+                "summaries": 20
+              }
+            },
+            "failed_tests": [
+              "nightly_session::tests::controlled_completion_is_clean_but_an_unfinished_owner_is_reported_next_time",
+              "journal_tests::fourth_review_mixed_image_and_review_journals_keep_later_edits",
+              "journal_tests::third_review_legacy_review_journal_keeps_later_edits_and_resyncs",
+              "reconnect_tests::review_an_oversized_saved_batch_resyncs_even_when_the_snapshot_is_valid",
+              "reconnect_tests::second_review_clamped_snapshot_resync_survives_saved_restarts",
+              "templates_tests::building_stays_within_its_time_budget",
+              "prompts::tests::the_tools_and_fields_the_instructions_and_prompts_name_exist",
+              "store_tests::snapshot_encoding_keeps_the_existing_framing_and_checksum",
+              "present_tab_tests::command_w_closes_the_present_tab"
+            ]
+          },
+          "merge-main-check5": {
+            "args": [
+              "check",
+              "--workspace",
+              "--all-targets"
+            ],
+            "start": "2026-12-06T16:05:10.238801+00:00",
+            "finish": "2026-12-06T16:05:20.848806+00:00",
+            "exit_code": 0,
+            "head": "44e4c86a39811a5e06112702dfe1b98b4e3d6eb7"
+          }
+        },
+        "prior_diagnostics": [
+          {
+            "source_commit": "8b121e00d9cd62e55aa6d30c289dd5b42cdd30ec",
+            "test": "nightly_session::tests::controlled_completion_is_clean_but_an_unfinished_owner_is_reported_next_time",
+            "command": "Compiled figcraft test executable with the exact test filter and --exact",
+            "passed": 1,
+            "failed": 0,
+            "suite_duration_seconds": 0.37
+          },
+          {
+            "source_commit": "8b121e00d9cd62e55aa6d30c289dd5b42cdd30ec",
+            "test": "templates_tests::building_stays_within_its_time_budget",
+            "command": "Compiled figcraft-engine test executable with the exact test filter and --exact",
+            "passed": 1,
+            "failed": 0,
+            "suite_duration_seconds": 4.58
+          }
+        ],
+        "not_rerun": [
+          "Headless Firefox runtime regressions",
+          "cargo xtask parity regeneration",
+          "Full combined cargo xtask ci invocation"
+        ],
+        "platform_limits": [
+          "Native checks ran on Ubuntu under WSL; the complete headless native UI suite ran, but manual screen-reader, keyboard-navigation and desktop visual review did not.",
+          "macOS, Windows, FreeBSD, Android and hardware/GPU runtime behavior have not been exercised locally.",
+          "Release packages and installers have not been built or installed locally.",
+          "Translation quality has not been reviewed by native speakers.",
+          "GitHub Actions for the newly published head remain separate from local validation; an old green or skipped check is not a pass for this source."
+        ],
+        "notes": [
+          "The first complete native attempt on the merge commit recorded 7942 passed, nine failed and 23 ignored. Seven integration failures were corrected in the follow-up; two other cases passed one isolated diagnostic each without code changes and then passed in the final full run. Earlier failures are not erased.",
+          "The final native attempt recorded 7950 passed, one failed and 23 pre-existing ignored tests; all doctest targets completed with zero failures. It is not a fully green native gate. The one unchanged upstream timing test passed one isolated diagnostic; no repeated reruns were used to manufacture a green full-suite result.",
+          "Four collaboration regressions now accept both supported complete snapshot encodings, Snapshot and DeltaSnapshot, while retaining content, sequencing and later-edit assertions. The legacy-client regression retains its Snapshot-only requirement.",
+          "The snapshot framing assertion expects writer format 3 and retains checksum/framing/round-trip coverage. The command documentation lists the existing optional reason values bound, modes and decision. The presenter close handler consumes the exact Command/Ctrl+W modifiers so Shift+Command/Ctrl+W keeps its tested behavior.",
+          "The Clippy runner started before the final test-assertion amendment, and completed on clean 7c2c4a29d; the collaboration test compilation happened after that edit. The complete WASM and final native gates started on clean 7c2c4a29d. No application source changed during those runs.",
+          "The earlier workspace all-targets compile passed on merge commit 8b121e00d, before the final follow-up. Current all-targets Clippy and the final full native test run compile the follow-up source.",
+          "Layers/assets/docs used the current xtask executable built by cargo xtask wasm with the same Cargo, Rustup and font inputs. Earlier missing-environment and mistaken runner invocations were invocation errors, not successful validation.",
+          "The snapshot compatibility fixture is generated from original Rust values; no external data, secrets, assets or dependencies were added for it.",
+          "No existing test timing limit, assertion policy, ignore list or CI workflow was weakened to pass checks. The captured backlog decisions are historical; merging main may independently introduce work from previously deferred PRs. No new audit or recategorization of those 127 captured entries is claimed.",
+          "The separately reported text-layer blend-mode contrast-audit concern was not addressed by this main merge. This validation is not a claim that every review concern is fixed or that the PR is merge-ready."
+        ]
+      }
     }
   ],
   "review_followup": {
@@ -3418,38 +3699,85 @@
       "fix_commits": [
         "0d7c1a85e89459f63216c9abd1405b7dd20d8320"
       ]
+    },
+    {
+      "reviewed_head": "89cb8e2d195ecc39c1656a789fbdfcd18835caf0",
+      "review_url": "https://github.com/storytold/figcraft/pull/2583#issuecomment-7463149401",
+      "state": "fixed_with_explicit_unsupported_blend_reporting",
+      "validation_state": "partial",
+      "validated_source_commit": "3e918a78f6b35c9d719716166dd781fd64ac56cf",
+      "validated_at": "2026-12-06T22:20:39.588506+00:00",
+      "comments": [
+        7463149401
+      ],
+      "findings": [
+        "Text-layer blend mode contrast and repair",
+        "Merge latest upstream main"
+      ],
+      "fix_commits": [
+        "fc913ab6127a74b3e075f1289366d8fdc909312d"
+      ],
+      "limitation": "Non-Normal/non-PassThrough text compositing is reported unchecked; actual contrast is not calculated."
     }
   ],
   "main_merge": {
-    "previous_local_head": "ba50431448a11bdf65ab23b44cf1d91afcc161ce",
-    "pre_merge_head": "44e4c86a39811a5e06112702dfe1b98b4e3d6eb7",
-    "peer_updates_fetched_before_merge": [
-      "46dde143",
-      "5c1a848f",
-      "f59a60b4",
-      "3b69f331",
-      "44e4c86a"
+    "pre_merge_head": "89cb8e2d195ecc39c1656a789fbdfcd18835caf0",
+    "upstream_main_commit": "bd75eb143f041927ee9ca7892e3663bdabab7266",
+    "merge_commit": "3e918a78f6b35c9d719716166dd781fd64ac56cf",
+    "validated_source_commit": "3e918a78f6b35c9d719716166dd781fd64ac56cf",
+    "merge_sequence": [
+      {
+        "commit": "464a512d4c524248f255239695789b3cb077590b",
+        "main": "6a4ffb6b591abf01c5b93c1d7153403d94c5b084"
+      },
+      {
+        "commit": "7742e405c57afbb14c671a95eaf8c06780f0c837",
+        "main": "a1ca32ac97c70cc97b570f35e835cadb0bbb8f0e"
+      },
+      {
+        "commit": "3e918a78f6b35c9d719716166dd781fd64ac56cf",
+        "main": "bd75eb143f041927ee9ca7892e3663bdabab7266"
+      }
     ],
-    "upstream_main_commit": "8cce284f27cdd7a5fcab3b1b8f1df1e684f9a7b1",
-    "merge_commit": "8b121e00d9cd62e55aa6d30c289dd5b42cdd30ec",
-    "validated_source_commit": "7c2c4a29d7a8f3fd0b7ded5645982cde614f26f9",
-    "conflicted_files_resolved": 31,
-    "snapshot_compatibility": {
-      "write_format": 3,
-      "read_formats": [
-        "Original format 1 with eight SessionState fields",
-        "Upstream format 1 with SharedBranch entries",
-        "Integration format 2 with the persisted resync flag",
-        "Merged format 3 with both resync and SharedBranch entries"
-      ],
-      "log_format_changed": false,
-      "downgrade_limit": "Older binaries do not read format-3 snapshots; downgrade requires compatible saved snapshots and matching logs. No live saved data was modified."
-    },
     "notes": [
-      "Fetched origin and fast-forwarded to the peer-updated head before merging upstream main. The merge retains both histories without rebasing.",
-      "Resolved merge conflicts across CLI exports, component settlement, rendering, text, provider/UI lifecycle and web workspace integration using current main APIs and existing regression intent.",
-      "Upstream workflow and dependency updates were inherited through the main merge; no separate workflow or check-policy edits were made as a fix.",
-      "The merge target is the upstream main fetched when work started; later upstream commits were intentionally excluded to keep validation tied to a fixed source."
+      "Main was refreshed twice during implementation and again after validation. The newest fetched main is included, rather than publishing a deliberately older target.",
+      "Initial whole-file conflicts from upstream CRLF were resolved using the supported Git merge option -Xignore-space-at-eol, after inspecting substantive changes and provider lifecycle behavior.",
+      "All contributor histories and previously fetched peer updates are preserved; no rebase or force-push.",
+      "Inherited upstream workflows remain part of the ordinary main merge; no workflow changes were introduced as a check fix."
     ]
-  }
+  },
+  "main_merge_history": [
+    {
+      "previous_local_head": "ba50431448a11bdf65ab23b44cf1d91afcc161ce",
+      "pre_merge_head": "44e4c86a39811a5e06112702dfe1b98b4e3d6eb7",
+      "peer_updates_fetched_before_merge": [
+        "46dde143",
+        "5c1a848f",
+        "f59a60b4",
+        "3b69f331",
+        "44e4c86a"
+      ],
+      "upstream_main_commit": "8cce284f27cdd7a5fcab3b1b8f1df1e684f9a7b1",
+      "merge_commit": "8b121e00d9cd62e55aa6d30c289dd5b42cdd30ec",
+      "validated_source_commit": "7c2c4a29d7a8f3fd0b7ded5645982cde614f26f9",
+      "conflicted_files_resolved": 31,
+      "snapshot_compatibility": {
+        "write_format": 3,
+        "read_formats": [
+          "Original format 1 with eight SessionState fields",
+          "Upstream format 1 with SharedBranch entries",
+          "Integration format 2 with the persisted resync flag",
+          "Merged format 3 with both resync and SharedBranch entries"
+        ],
+        "log_format_changed": false,
+        "downgrade_limit": "Older binaries do not read format-3 snapshots; downgrade requires compatible saved snapshots and matching logs. No live saved data was modified."
+      },
+      "notes": [
+        "Fetched origin and fast-forwarded to the peer-updated head before merging upstream main. The merge retains both histories without rebasing.",
+        "Resolved merge conflicts across CLI exports, component settlement, rendering, text, provider/UI lifecycle and web workspace integration using current main APIs and existing regression intent.",
+        "Upstream workflow and dependency updates were inherited through the main merge; no separate workflow or check-policy edits were made as a fix.",
+        "The merge target is the upstream main fetched when work started; later upstream commits were intentionally excluded to keep validation tied to a fixed source."
+      ]
+    }
+  ]
 }
