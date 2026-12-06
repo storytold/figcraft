@@ -164,10 +164,6 @@ impl LiveLink for NetLink {
         Endpoint::parse(server).is_ok_and(|(endpoint, _)| allowed(&endpoint, allowed_servers))
     }
 
-    fn check_server(&self, url: &str) -> Result<(), &'static str> {
-        Endpoint::allowlisted(url).map(drop)
-    }
-
     /// Host the open file on `o.bind`: a join code's short secret when `o.short`, and a second,
     /// view-only secret with its invite link when `o.view`.
     fn host(&mut self, session: SessionId, o: HostOptions) -> Result<SessionInfo, String> {

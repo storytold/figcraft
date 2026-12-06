@@ -285,9 +285,9 @@ fn pref_agents(s: &mut Session, p: &Value) -> Result<Value> {
         servers = Vec::with_capacity(list.len());
         for (i, v) in list.iter().enumerate() {
             let url = v.as_str().map(str::trim).filter(|u| server_address(u)).ok_or_else(|| bad(CMD, WHAT))?;
-            // The networking parses it as the allowlist will, so a host or port it can't use is refused now.
-            if let Some(why) = s.live.link().and_then(|link| link.check_server(url).err()) {
-                return Err(bad(CMD, format!("allowedServers entry {}: the server address {why}", i + 1)));
+            // Read as the allowlist reads it, so a host or port it can't use is refused now, not kept unmatched.
+            if let Err(why) = figcraft_collab::address::Address::split(url) {
+                return Err(bad(CMD, format!("allowedServers entry {}: {why}", i + 1)));
             }
             if !servers.iter().any(|kept| kept == url) {
                 servers.push(url.to_string());
@@ -852,7 +852,15 @@ mod pref_agents_tests {
 
         let set = s.execute("pref.agents", &servers).unwrap();
         assert_eq!(set["allowedServers"], json!(["wss://figcraft.example.com/"]));
-        for bad in [json!(["wss://figcraft.example.com/?key=secret"]), json!(["https://figcraft.example.com/"]), json!("wss://a/"), json!([5])] {
+        for bad in [
+            json!(["wss://figcraft.example.com/?key=secret"]),
+            json!(["https://figcraft.example.com/"]),
+            json!("wss://a/"),
+            json!([5]),
+            json!(["wss://"]),
+            json!(["wss://figcraft.example.com:0/"]),
+            json!(["ws://bad_host/"]),
+        ] {
             assert!(s.execute("pref.agents", &json!({"allowedServers": bad})).is_err(), "{bad} is refused");
         }
         assert_eq!(s.prefs.agent_servers, ["wss://figcraft.example.com/"], "a refused list leaves the one before");
