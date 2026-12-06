@@ -13,7 +13,7 @@ use std::sync::{Arc, Weak};
 
 use egui::{Align2, Context, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
 use figcraft_doc::{Collection, Document, PublishedLibrary, Variable, VariableType, VariableValue, Variables, scopes_for};
-use figcraft_engine::cmd::variables::natural_cmp;
+use figcraft_engine::cmd::variables::{natural_cmp, tidy_name};
 use figcraft_engine::library;
 use serde_json::{Value, json};
 
@@ -285,6 +285,17 @@ const MIN_SIZE: egui::Vec2 = vec2(600.0, 240.0);
 fn limits(screen: Rect) -> (egui::Vec2, egui::Vec2) {
     let max = (screen.size() - vec2(16.0, 16.0)).max(vec2(1.0, 1.0));
     (MIN_SIZE.min(max), max)
+}
+
+/// Escape ends a drag in the editor, and goes no further. Called before any dialog or shortcut
+/// takes keys: a dialog under the editor would close on it instead, with the drag still on.
+pub fn keys(app: &mut FigApp, ctx: &Context) {
+    if let Some(st) = app.ui.variables.as_mut()
+        && !st.drag.is_empty()
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        st.drag.clear();
+    }
 }
 
 /// Show the editor while it's open (call once per frame).
@@ -987,14 +998,9 @@ fn table(app: &mut FigApp, ui: &mut Ui, view: &View, st: &mut Editor) {
     st.order = list.iter().map(|v| v.id.clone()).collect();
     let order = st.order.clone();
     st.selected.retain(|id| order.contains(id));
-    // Escape cancels a drag (and goes no further); so does searching or sorting, and a drag whose
-    // release the table never saw. (`show` ends one whose document left the window.)
-    if !st.drag.is_empty()
-        && (!can_drag(view, st)
-            || ui.input_mut(|i| {
-                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) || !(i.pointer.primary_down() || i.pointer.primary_released())
-            }))
-    {
+    // Searching or sorting ends a drag, and so does a drag whose release the table never saw.
+    // (`keys` ends one on Escape, `show` one whose document left the window.)
+    if !st.drag.is_empty() && (!can_drag(view, st) || ui.input(|i| !(i.pointer.primary_down() || i.pointer.primary_released()))) {
         st.drag.clear();
     }
     // Escape clears the selection (unless a field has the keyboard).
@@ -1067,7 +1073,8 @@ fn can_drag(view: &View, st: &Editor) -> bool {
 fn drag_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, rows: &[(&Variable, Rect)], st: &mut Editor) {
     let (pos, released) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_released()));
     let clip = ui.clip_rect();
-    let over = pos.filter(|p| clip.contains(*p)).and_then(|p| {
+    // Only where the table shows: not through a window opened over it during the drag.
+    let over = pos.filter(|p| clip.contains(*p) && ui.ctx().layer_id_at(*p) == Some(ui.layer_id())).and_then(|p| {
         let (v, r) = rows.iter().find(|(_, r)| r.x_range().contains(p.x) && (r.min.y..r.max.y).contains(&p.y))?;
         Some((*v, *r, p.y >= r.center().y))
     });
@@ -1097,8 +1104,9 @@ fn drag_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, rows
 /// The commands that put the variables `ids` of `coll` before row `at` (or `after` it), in its
 /// group: a rename for each one that comes from another group, keeping the last part of its name
 /// (a name taken there gets the next free number), then the move, which keeps their stored order.
-/// None when nothing would change, or when an inherited variable (named in the collection it
-/// extends) would change group.
+/// None when nothing would change, when an inherited variable (named in the collection it extends)
+/// would change group, or when the name `variable.update` keeps (each part trimmed) would not be
+/// in the group.
 fn drop_plan(vars: &Variables, coll: &Collection, ids: &[String], at: &Variable, after: bool) -> Option<Vec<Value>> {
     let stored: Vec<&Variable> = vars.variables.iter().filter(|v| v.collection == coll.id).collect();
     let moved = |v: &Variable| ids.contains(&v.id);
@@ -1117,7 +1125,11 @@ fn drop_plan(vars: &Variables, coll: &Collection, ids: &[String], at: &Variable,
             return None;
         }
         let leaf = v.name.rsplit('/').next().unwrap_or(&v.name);
-        let base = if g.is_empty() { leaf.to_string() } else { format!("{g}/{leaf}") };
+        // Checked as the engine will keep it, so a free number is found for a name taken there.
+        let base = tidy_name(&if g.is_empty() { leaf.to_string() } else { format!("{g}/{leaf}") });
+        if base.is_empty() || group_of(&base) != g {
+            return None;
+        }
         let name = unique(&base, |n| taken.iter().any(|t| t == n));
         steps.push(json!({"command": "variable.update", "params": {"variable": v.id, "name": name}}));
         taken.push(name);
@@ -1712,7 +1724,7 @@ fn bulk_details(app: &mut FigApp, ctx: &Context, vars: &Variables, st: &mut Edit
 
 #[cfg(test)]
 mod tests {
-    use super::{Sort, SortKeys, group_renames, groups, sort_keys, sort_rows, tri};
+    use super::{Sort, SortKeys, drop_plan, group_renames, groups, sort_keys, sort_rows, tri};
     use figcraft_engine::Session;
     use serde_json::json;
 
@@ -1833,5 +1845,24 @@ mod tests {
         let (_, moves) = renames(&["Orange/100", "Orange/Warm/100"], "Orange", "Orange/Warm").unwrap();
         let order: Vec<&str> = moves.iter().map(|(old, _)| old.as_str()).collect();
         assert_eq!(order, ["Orange/Warm/100", "Orange/100"]);
+    }
+
+    /// The new names `drop_plan` gives the variables named `moved` of `s`'s "Theme" dropped after
+    /// variable `at`; None when it refuses the drop.
+    fn planned(s: &Session, moved: &[&str], at: &str) -> Option<Vec<String>> {
+        let vars = &s.doc().unwrap().variables;
+        let find = |n: &str| vars.variables.iter().find(|v| v.name == n).unwrap();
+        let ids: Vec<String> = moved.iter().map(|n| find(n).id.clone()).collect();
+        let steps = drop_plan(vars, &vars.collections[0], &ids, find(at), true)?;
+        Some(steps.iter().filter_map(|c| c["params"]["name"].as_str().map(str::to_string)).collect())
+    }
+
+    #[test]
+    fn a_drop_plans_the_names_the_engine_keeps() {
+        // `variable.create` keeps a name as typed; `variable.update` trims each part.
+        let s = theme(&[("space/x", 1.0), ("a/ x ", 1.0), ("b/y/", 1.0)]);
+        assert_eq!(planned(&s, &["a/ x "], "space/x"), Some(vec!["space/x 2".to_string()]), "trimmed, `x` is taken there");
+        // A name with nothing after its last slash would land beside the group, not in it.
+        assert_eq!(planned(&s, &["b/y/"], "space/x"), None);
     }
 }
