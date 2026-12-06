@@ -135,9 +135,16 @@ impl Session {
         }
         ds.text_edit = None;
         if live {
-            return Ok(self.live_travel(true));
+            let changed = self.live_travel(true);
+            if changed && let Some(ve) = &mut self.ds_mut()?.vector_edit {
+                ve.box_angle = 0.0;
+            }
+            return Ok(changed);
         }
         let Some(e) = ds.history.undo.pop() else { return Ok(false) };
+        if let Some(ve) = &mut ds.vector_edit {
+            ve.box_angle = 0.0;
+        }
         let redo = HistoryEntry { label: e.label.clone(), doc: ds.doc.clone(), selection: ds.selection.clone(), page: ds.page };
         ds.doc = e.doc;
         cmd::facilitate::keep(&redo.doc, &mut ds.doc);
@@ -176,9 +183,16 @@ impl Session {
         }
         ds.text_edit = None;
         if live {
-            return Ok(self.live_travel(false));
+            let changed = self.live_travel(false);
+            if changed && let Some(ve) = &mut self.ds_mut()?.vector_edit {
+                ve.box_angle = 0.0;
+            }
+            return Ok(changed);
         }
         let Some(e) = ds.history.redo.pop() else { return Ok(false) };
+        if let Some(ve) = &mut ds.vector_edit {
+            ve.box_angle = 0.0;
+        }
         let undo = HistoryEntry { label: e.label.clone(), doc: ds.doc.clone(), selection: ds.selection.clone(), page: ds.page };
         ds.doc = e.doc;
         cmd::facilitate::keep(&undo.doc, &mut ds.doc);
