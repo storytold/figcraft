@@ -23,8 +23,10 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     let Ok(ds) = app.session.ds() else { return };
     let ([id], None) = (ds.selection.as_slice(), &ds.text_edit) else { return };
     let id = *id;
-    let Some(b) = ds.doc.world_bounds(id).filter(|_| cuts_text(&ds.doc, id)) else { return };
-    let at = app.to_screen((b.x0 + b.x1) / 2.0, b.y1);
+    let Some(n) = ds.doc.node(id).filter(|_| cuts_text(&ds.doc, id)) else { return };
+    // The middle of its own bottom edge, wherever it or its parents are rotated to.
+    let p = ds.doc.world_transform(id) * figcraft_geom::Point::new(n.width / 2.0, n.height);
+    let at = app.to_screen(p.x, p.y);
     // Scrolled out of view: no button (it would float over the rest of the window).
     if !app.canvas.rect.shrink(RADIUS).contains(at) {
         return;
