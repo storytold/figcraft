@@ -1219,10 +1219,10 @@ fn drag_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, rows
 /// The commands that put the variables `ids` of `coll` in group `g` ("" = the top level), before
 /// variable `at` (or `after` it) when one is given, else where they are: a rename for each one that
 /// comes from another group, keeping the last part of its name (a name taken there gets the next
-/// free number), then the move, which keeps their stored order. None when nothing would change,
-/// when an inherited variable (named in the collection it extends) would change group, or when a
-/// new name, as `variable.update` keeps it (each part trimmed), would be too long or not in the
-/// group.
+/// free number), then the move, which keeps their stored order. None when nothing the table shows
+/// would change, when an inherited variable (named in the collection it extends) would change
+/// group, or when a new name, as `variable.update` keeps it (each part trimmed), would be too long
+/// or not in the group.
 fn drop_plan(vars: &Variables, coll: &Collection, ids: &[String], g: &str, at: Option<(&Variable, bool)>) -> Option<Vec<Value>> {
     let stored: Vec<&Variable> = vars.variables.iter().filter(|v| v.collection == coll.id).collect();
     let moved = |v: &Variable| ids.contains(&v.id);
@@ -1259,7 +1259,14 @@ fn drop_plan(vars: &Variables, coll: &Collection, ids: &[String], g: &str, at: O
     let mut then: Vec<&str> = stored.iter().filter(|v| !moved(v)).map(|v| v.id.as_str()).collect();
     let k = before.and_then(|b| then.iter().position(|x| *x == b)).unwrap_or(then.len());
     then.splice(k..k, carried.iter().copied());
-    if from.is_some() && then != now {
+    // The table lists each group's variables in stored order. A drop that renames nothing and
+    // keeps the group's order changes nothing shown: it would only reorder the stored list, unseen,
+    // and add an undo step.
+    let in_group = |order: &[&str]| -> Vec<String> {
+        let shown = |id: &str| carried.contains(&id) || stored.iter().any(|v| v.id == id && group_of(&v.name) == g);
+        order.iter().filter(|id| shown(id)).map(|id| id.to_string()).collect()
+    };
+    if from.is_some() && then != now && (!steps.is_empty() || in_group(&then) != in_group(&now)) {
         steps.push(json!({"command": "variable.move", "params": {"variables": carried, "before": before}}));
     }
     (!steps.is_empty()).then_some(steps)
@@ -2036,5 +2043,27 @@ mod tests {
         assert_eq!(planned(&s, &["a/ x "], "space"), Some(vec!["space/x 2".to_string()]), "trimmed, `x` is taken there");
         // A name with nothing after its last slash would land beside the group, not in it.
         assert_eq!(planned(&s, &["b/y/"], "space"), None);
+    }
+
+    #[test]
+    fn a_drop_refuses_a_name_too_long_to_keep() {
+        // A group whose path leaves room for a short name under it, not a longer one.
+        let deep = "b".repeat(figcraft_engine::cmd::variables::NAME_MAX - 3);
+        let kept = format!("{deep}/z");
+        let s = theme(&[(&kept, 1.0), ("a/xyz", 1.0), ("a/q", 1.0)]);
+        assert_eq!(planned(&s, &["a/xyz"], &deep), None, "the name would be cut");
+        assert_eq!(planned(&s, &["a/q"], &deep), Some(vec![format!("{deep}/q")]), "a short name fits");
+    }
+
+    #[test]
+    fn a_drop_that_keeps_the_order_the_table_shows_does_nothing() {
+        // `color` shows red, then blue; `space/small` is stored between them.
+        let s = theme(&[("color/red", 1.0), ("space/small", 1.0), ("color/blue", 1.0)]);
+        let vars = &s.doc().unwrap().variables;
+        let find = |n: &str| vars.variables.iter().find(|v| v.name == n).unwrap();
+        let blue = vec![find("color/blue").id.clone()];
+        let coll = &vars.collections[0];
+        assert_eq!(drop_plan(vars, coll, &blue, "color", Some((find("color/red"), true))), None, "blue is already just below red");
+        assert!(drop_plan(vars, coll, &blue, "color", Some((find("color/red"), false))).is_some(), "above red it moves");
     }
 }

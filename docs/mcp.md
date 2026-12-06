@@ -45,6 +45,12 @@ or an error that asks to open FigCraft. A session without a window uses the auto
 to the command, or else the agent folders. Without the switch, plain `mcp` runs headless and needs
 both roots, as before. The `agent_folders` tool tells an agent which folders it may use.
 
+Agents in the open window reach no collaboration server unless the person allows one under
+*Servers agents can reach* on the same page (`pref.agents {allowedServers: [...]}`, empty by default;
+agents can't change it either). Each entry is a `ws://` or `wss://` server address with no query or
+key, and it lets agents join, publish, share online and reconnect on that server exactly as
+`--automation-allow-server` does below, without a restart.
+
 `--attach` (deprecated) also takes `host:port`. The control channel only listens on 127.0.0.1, and every
 connection shows the app's per-launch token first: `--attach` reads it from the token file the app
 wrote for that port (or `FIGCRAFT_CONTROL_TOKEN`; see [control-protocol.md](control-protocol.md)). The app takes up
@@ -1064,8 +1070,8 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   frame on touch; any other frame or section only when the box covers it, otherwise the layers in it
   the box touches, except that once the box takes a frame whole, a partly covered frame comes whole
   too, and the frame the box starts in is selected only then (when the box also takes another
-  top-level frame); `add` toggles like a Shift marquee, `deep` takes nested layers
-  like Cmd/Ctrl. Returns `{selection}`. Without a box (`F8` in the app) it draws one for the
+  top-level frame); `add` toggles like a Shift marquee, `deep` takes the layers
+  wholly inside the box, nested ones too, like Cmd/Ctrl. Returns `{selection}`. Without a box (`F8` in the app) it draws one for the
   keyboard around the selection (or in the middle of the view): the arrows move it, Shift+arrows
   move its far corner (10 screen pixels a press), Enter selects (Shift+Enter adds, Cmd/Ctrl+Enter
   nested layers), Escape or a click drops it.
