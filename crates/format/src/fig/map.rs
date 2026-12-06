@@ -99,7 +99,9 @@ pub(super) fn to_rest_for(msg: &Kv, name: &str, max_nodes: usize, board: bool) -
 }
 
 /// Where a text's characters sit, as the file says it (`fontVariantPosition`): the layer's own and
-/// its override table's, by style id. `None` where the file doesn't say.
+/// its override table's, by style id. `own` is `None` where the file doesn't say; `table` is `Some`
+/// wherever the record carries text, even with no position in it, because style ids belong to
+/// their own table: replaced text must not take the positions of the text it replaced.
 #[derive(Default)]
 struct Positions<'s> {
     own: Option<&'s str>,
@@ -108,8 +110,10 @@ struct Positions<'s> {
 
 impl<'s> Positions<'s> {
     fn of(n: &'s Kv<'_>) -> Self {
-        let table = n.get("textData").and_then(|d| d.get("styleOverrideTable")).map(|t| {
-            t.list()
+        let table = n.get("textData").map(|d| {
+            d.get("styleOverrideTable")
+                .map(Kv::list)
+                .unwrap_or_default()
                 .iter()
                 .filter_map(|st| {
                     let id = st.get("styleID").and_then(Kv::f64).filter(|i| i.is_finite() && *i >= 1.0 && *i <= f64::from(u32::MAX))?;
@@ -117,7 +121,12 @@ impl<'s> Positions<'s> {
                 })
                 .collect::<Vec<_>>()
         });
-        Self { own: n.get("fontVariantPosition").and_then(Kv::str), table: table.filter(|t| !t.is_empty()) }
+        Self { own: n.get("fontVariantPosition").and_then(Kv::str), table }
+    }
+
+    /// Whether the record sets any position at all.
+    fn says(&self) -> bool {
+        self.own.is_some() || self.table.as_ref().is_some_and(|t| !t.is_empty())
     }
 }
 
@@ -148,14 +157,17 @@ fn put_position(style: Option<&mut Value>, position: &str) {
 /// filled in, so a copy whose text was replaced takes no entry the file doesn't have.
 fn text_positions(msg: &Kv, json: &mut Value) {
     let mut by_id: std::collections::BTreeMap<String, Positions> = std::collections::BTreeMap::new();
+    let mut any = false;
     for n in msg.get("nodeChanges").map(Kv::list).unwrap_or_default() {
         let Some(id) = node_id(n) else { continue };
         let own = Positions::of(n);
+        any |= own.says();
         if own.own.is_some() || own.table.is_some() {
             by_id.insert(id.clone(), own);
         }
         for row in n.get("symbolData").and_then(|d| d.get("symbolOverrides")).map(Kv::list).unwrap_or_default() {
             let p = Positions::of(row);
+            any |= p.says();
             if p.own.is_none() && p.table.is_none() {
                 continue;
             }
@@ -166,7 +178,7 @@ fn text_positions(msg: &Kv, json: &mut Value) {
             }
         }
     }
-    if by_id.is_empty() {
+    if !any {
         return;
     }
     // A text style's sample layer, by the style's id, so a layer linked to it takes its position.

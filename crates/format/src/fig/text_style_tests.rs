@@ -463,6 +463,45 @@ fn superscript_and_subscript_come_in_per_style_from_a_fig() {
 }
 
 #[test]
+fn replaced_text_does_not_take_the_positions_of_the_text_it_replaced() {
+    let (none, sup) = (TextPosition::None, TextPosition::Superscript);
+    // The main's "a1" raises its "1" with style 1; the instance replaces the text with "bc", whose
+    // own style 1 only makes the "c" larger.
+    let replacement = object(vec![
+        ("characters", Kv::Str("bc".into())),
+        ("characterStyleIDs", Kv::Array(vec![Kv::Uint(0), Kv::Uint(1)])),
+        ("styleOverrideTable", Kv::Array(vec![object(vec![("styleID", Kv::Uint(1)), ("fontSize", Kv::Float(20.0))])])),
+    ]);
+    let value = rest(vec![
+        node(20, "SYMBOL", "Main", Some(2), vec![]),
+        node(
+            21,
+            "TEXT",
+            "Mark",
+            Some(20),
+            vec![("fontName", font("Inter")), ("fontSize", Kv::Float(14.0)), ("textData", positioned("a1", &[0, 1], &[(1, "SUPER")]))],
+        ),
+        node(
+            30,
+            "INSTANCE",
+            "Inst",
+            Some(2),
+            vec![(
+                "symbolData",
+                object(vec![("symbolID", guid(20)), ("symbolOverrides", Kv::Array(vec![row(&[21], vec![("textData", replacement)])]))]),
+            )],
+        ),
+    ]);
+    let doc = import(&value);
+    let named = |name: &str| doc.nodes().find(|n| n.name == name).unwrap().id;
+    let main = doc.node(named("Main")).unwrap().children[0];
+    let copy = doc.node(named("Inst")).unwrap().children[0];
+    assert_eq!(doc.node(copy).and_then(|n| n.kind.text()).map(|t| t.characters.as_str()), Some("bc"), "the instance's text replaces the main's");
+    assert_eq!(positions_of(&doc, main), [none, sup]);
+    assert_eq!(positions_of(&doc, copy), [none, none], "style 1 of the replacement is its own");
+}
+
+#[test]
 fn a_layer_linked_to_a_raised_style_is_raised_unless_it_says_otherwise() {
     let (none, sup, sub) = (TextPosition::None, TextPosition::Superscript, TextPosition::Subscript);
     let label = |doc: &Document| positions_of(doc, doc.nodes().find(|n| n.name == "Label").unwrap().id);
