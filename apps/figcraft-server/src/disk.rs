@@ -32,7 +32,9 @@ pub const ASSET_ACTIONS: &str = "asset-actions.json";
 
 const SNAP_MAGIC: &[u8; 4] = b"FCSN";
 const LOG_MAGIC: &[u8; 4] = b"FCLG";
-const FORMAT: u8 = 1;
+const SNAP_FORMAT: u8 = 3;
+const LEGACY_SNAP_FORMAT: u8 = 1;
+const LOG_FORMAT: u8 = 1;
 const SNAP_HEADER: usize = 4 + 1 + 8 + 4;
 pub const LOG_HEADER: usize = 4 + 1 + 8;
 const RECORD_HEADER: usize = 8;
@@ -153,25 +155,11 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
     b.get(at..at + 8).and_then(|s| s.try_into().ok()).map(u64::from_le_bytes)
 }
 
-/// Snapshot state before shared branches (fallback decoder for existing snapshots on disk).
-#[derive(serde::Deserialize)]
-struct SessionStateV1 {
-    session: u64,
-    snapshot: Vec<figcraft_collab::Change>,
-    seq: u64,
-    next_client: u32,
-    issued: std::collections::BTreeMap<u32, figcraft_collab::Processed>,
-    deleted: std::collections::BTreeSet<figcraft_collab::NodeId>,
-    #[serde(default)]
-    removed: std::collections::BTreeSet<figcraft_collab::Entry>,
-    log: Vec<figcraft_collab::Accepted>,
-}
-
 /// A snapshot file's bytes.
 pub fn encode_snapshot(generation: u64, state: &SessionState) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(SNAP_HEADER);
     out.extend_from_slice(SNAP_MAGIC);
-    out.push(FORMAT);
+    out.push(SNAP_FORMAT);
     out.extend_from_slice(&generation.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     let mut out = message::encode_into(state, out).map_err(|e| e.to_string())?;
@@ -181,47 +169,37 @@ pub fn encode_snapshot(generation: u64, state: &SessionState) -> Result<Vec<u8>,
 }
 
 /// A snapshot's generation and body, when its header and checksum are right.
-fn snapshot_body(bytes: &[u8]) -> Result<(u64, &[u8]), String> {
+fn snapshot_body(bytes: &[u8]) -> Result<(u64, u8, &[u8]), String> {
     if bytes.get(..4) != Some(SNAP_MAGIC.as_slice()) {
         return Err("the snapshot isn't one (wrong header)".into());
     }
-    if bytes.get(4) != Some(&FORMAT) {
-        return Err("the snapshot is in a format this version doesn't read".into());
-    }
+    let format = match bytes.get(4).copied() {
+        Some(format @ (LEGACY_SNAP_FORMAT | 2 | SNAP_FORMAT)) => format,
+        _ => return Err("the snapshot is in a format this version doesn't read".into()),
+    };
     let (Some(generation), Some(sum), Some(body)) = (u64_at(bytes, 5), u32_at(bytes, 13), bytes.get(SNAP_HEADER..)) else {
         return Err("the snapshot is cut short".into());
     };
     if crc(body) != sum {
         return Err("the snapshot is damaged (checksum mismatch)".into());
     }
-    Ok((generation, body))
+    Ok((generation, format, body))
 }
 
 /// A snapshot's generation, after checking its header and checksum (no decoding).
 pub fn check_snapshot(bytes: &[u8]) -> Result<u64, String> {
-    snapshot_body(bytes).map(|(g, _)| g)
+    snapshot_body(bytes).map(|(g, _, _)| g)
 }
 
 /// A snapshot's generation and session state.
 pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
-    let (generation, body) = snapshot_body(bytes)?;
-    let state = match message::decode::<SessionState>(body, body.len()) {
-        Ok(state) => state,
-        Err(err) => match message::decode::<SessionStateV1>(body, body.len()) {
-            Ok(v1) => SessionState {
-                session: v1.session,
-                snapshot: v1.snapshot,
-                seq: v1.seq,
-                next_client: v1.next_client,
-                issued: v1.issued,
-                deleted: v1.deleted,
-                removed: v1.removed,
-                log: v1.log,
-                branches: Vec::new(),
-            },
-            Err(_) => return Err(format!("the snapshot can't be read: {err}")),
-        },
-    };
+    let (generation, format, body) = snapshot_body(bytes)?;
+    let state = match format {
+        LEGACY_SNAP_FORMAT => SessionState::decode_with_branches(body, body.len()).or_else(|_| SessionState::decode_v1(body, body.len())),
+        2 => SessionState::decode_v2(body, body.len()),
+        _ => message::decode::<SessionState>(body, body.len()),
+    }
+    .map_err(|e| format!("the snapshot can't be read: {e}"))?;
     Ok((generation, state))
 }
 
@@ -229,7 +207,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
 pub fn log_header(generation: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(LOG_HEADER);
     out.extend_from_slice(LOG_MAGIC);
-    out.push(FORMAT);
+    out.push(LOG_FORMAT);
     out.extend_from_slice(&generation.to_le_bytes());
     out
 }
@@ -260,7 +238,7 @@ pub fn read_log(bytes: &[u8]) -> Result<LogRead, String> {
     if bytes.get(..4) != Some(LOG_MAGIC.as_slice()) {
         return Err("the log isn't one (wrong header)".into());
     }
-    if bytes.get(4) != Some(&FORMAT) {
+    if bytes.get(4) != Some(&LOG_FORMAT) {
         return Err("the log is in a format this version doesn't read".into());
     }
     let generation = u64_at(bytes, 5).ok_or("the log is cut short")?;
@@ -327,7 +305,7 @@ mod tests {
         };
         let mut out = Vec::with_capacity(SNAP_HEADER);
         out.extend_from_slice(SNAP_MAGIC);
-        out.push(FORMAT);
+        out.push(LEGACY_SNAP_FORMAT);
         out.extend_from_slice(&9u64.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
         let mut out = message::encode_into(&v1, out).unwrap();
@@ -339,5 +317,71 @@ mod tests {
         assert_eq!(state.seq, 7);
         assert_eq!(state.next_client, 3);
         assert!(state.branches.is_empty());
+    }
+
+    #[test]
+    fn merged_snapshots_preserve_both_legacy_schemas_and_round_trip() {
+        let mut state = SessionState {
+            session: 42,
+            snapshot: Vec::new(),
+            seq: 7,
+            next_client: 3,
+            issued: BTreeMap::new(),
+            deleted: BTreeSet::new(),
+            removed: BTreeSet::new(),
+            log: Vec::new(),
+            resync: true,
+            branches: Vec::new(),
+        };
+        let legacy = (
+            &state.session,
+            &state.snapshot,
+            &state.seq,
+            &state.next_client,
+            &state.issued,
+            &state.deleted,
+            &state.removed,
+            &state.log,
+            &state.resync,
+        );
+        let wrap = |format, body: Vec<u8>| {
+            let mut out = Vec::new();
+            out.extend_from_slice(SNAP_MAGIC);
+            out.push(format);
+            out.extend_from_slice(&9u64.to_le_bytes());
+            out.extend_from_slice(&crc(&body).to_le_bytes());
+            out.extend_from_slice(&body);
+            out
+        };
+        let (_, restored) = decode_snapshot(&wrap(2, message::encode(&legacy).unwrap())).unwrap();
+        assert!(restored.resync);
+        assert!(restored.branches.is_empty());
+        state.branches.push(figcraft_collab::SharedBranch {
+            id: "test-branch".into(),
+            name: "Branch".into(),
+            time: 1,
+            client: 1,
+            status: figcraft_collab::BranchStatus::Active,
+            rev: 0,
+            base_diff: Vec::new(),
+            head_diff: Vec::new(),
+        });
+        let legacy = (
+            &state.session,
+            &state.snapshot,
+            &state.seq,
+            &state.next_client,
+            &state.issued,
+            &state.deleted,
+            &state.removed,
+            &state.log,
+            &state.branches,
+        );
+        let (_, restored) = decode_snapshot(&wrap(1, message::encode(&legacy).unwrap())).unwrap();
+        assert_eq!(restored.branches, state.branches);
+        assert!(!restored.resync);
+        let (_, restored) = decode_snapshot(&encode_snapshot(10, &state).unwrap()).unwrap();
+        assert_eq!(restored.branches, state.branches);
+        assert!(restored.resync);
     }
 }

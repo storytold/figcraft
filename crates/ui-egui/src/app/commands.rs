@@ -13,6 +13,10 @@ impl FigApp {
 
     /// Run a command, surfacing errors as a toast. Returns the result.
     pub fn run(&mut self, id: &str, params: Value) -> Option<Value> {
+        if self.file_providers.busy() && matches!(id, "file.close" | "file.revert") {
+            self.toast("Finish or cancel the pending file provider operation before closing or reverting");
+            return None;
+        }
         self.run_command(id, &params).map_err(|e| self.failed(id, &e)).ok()
     }
 
@@ -388,6 +392,7 @@ impl FigApp {
     /// recovery deadlines. It never reads UI input, so it must not scan events, run shortcuts or
     /// lay out anything.
     pub fn background_tick(&mut self, ctx: &egui::Context) {
+        crate::file_provider_app::tick(self);
         // The agents link follows the launcher's switch and the agent settings without a restart.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(agents) = self.agents.as_mut() {

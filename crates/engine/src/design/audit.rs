@@ -82,7 +82,7 @@ impl Settings {
         !self.disabled.contains(id) && super::rules::enabled(id, self.preset)
     }
 
-    fn on_grid(&self, v: f64) -> bool {
+    pub(super) fn on_grid(&self, v: f64) -> bool {
         v.is_finite() && ((v / self.grid) - (v / self.grid).round()).abs() <= 0.01
     }
 
@@ -196,6 +196,10 @@ pub(crate) struct Report {
     pub(crate) text_unmeasured: usize,
     /// How many clip-holding frames the walk saw past the clipping-measure cap, likewise.
     pub(crate) frames_unmeasured: usize,
+    /// Text layers whose background sampling reached its work cap.
+    pub(crate) contrast_unchecked: usize,
+    /// Text layers whose blend mode is outside the solid-colour measurement model.
+    pub(crate) contrast_blended: usize,
 }
 
 /// A colour token's default-mode value, for the hardcoded-value check.
@@ -257,6 +261,7 @@ impl Tokens {
 
 struct Ctx<'a> {
     doc: &'a Document,
+    child_indices: BTreeMap<NodeId, BackdropChildren>,
     findings: Vec<Finding>,
     visited: usize,
     text_nodes: usize,
@@ -281,6 +286,8 @@ struct Ctx<'a> {
     text_unmeasured: usize,
     /// Clip-holding frames seen past the clipping-measure cap.
     frames_unmeasured: usize,
+    contrast_unchecked: usize,
+    contrast_blended: usize,
 }
 
 /// Walk `roots` and collect every finding. `design.audit` reports them; `design.fix` acts on the
@@ -296,6 +303,7 @@ pub(crate) fn collect(
 ) -> Report {
     let mut ctx = Ctx {
         doc,
+        child_indices: BTreeMap::new(),
         findings: Vec::new(),
         visited: 0,
         text_nodes: 0,
@@ -311,6 +319,8 @@ pub(crate) fn collect(
         max_nodes,
         text_unmeasured: 0,
         frames_unmeasured: 0,
+        contrast_unchecked: 0,
+        contrast_blended: 0,
     };
     for root in roots {
         ctx.walk(*root);
@@ -323,6 +333,8 @@ pub(crate) fn collect(
         limit: max_nodes,
         text_unmeasured: ctx.text_unmeasured,
         frames_unmeasured: ctx.frames_unmeasured,
+        contrast_unchecked: ctx.contrast_unchecked,
+        contrast_blended: ctx.contrast_blended,
     }
 }
 
@@ -367,9 +379,14 @@ pub(crate) fn run(
             unchecked.push(json!({"rule": r.id, "reason": "truncated"}));
         }
     } else {
-        for (rule, layers) in [("layout.text-overflow", report.text_unmeasured), ("layout.clipped", report.frames_unmeasured)] {
+        for (rule, reason, layers) in [
+            ("layout.text-overflow", "measure-cap", report.text_unmeasured),
+            ("layout.clipped", "measure-cap", report.frames_unmeasured),
+            ("color.contrast", "backdrop-cap", report.contrast_unchecked),
+            ("color.contrast", "text-blend", report.contrast_blended),
+        ] {
             if layers > 0 && settings.enabled(rule) {
-                unchecked.push(json!({"rule": rule, "reason": "measure-cap", "layers": layers}));
+                unchecked.push(json!({"rule": rule, "reason": reason, "layers": layers}));
             }
         }
     }
@@ -484,7 +501,7 @@ impl Ctx<'_> {
     /// A fixed-size auto layout frame that clips children which overflow it: the rows exist but
     /// are invisible — the usual headless surprise. Hug frames grow, so they cannot clip.
     fn check_clipping(&mut self, n: &Node, path: &str) {
-        if !n.clip || n.children.is_empty() || n.layout.is_none() {
+        if !self.settings.enabled("layout.clipped") || !n.clip || n.children.is_empty() || n.layout.is_none() {
             return;
         }
         // An instance mirrors its main; the main is audited where it lives.
@@ -689,7 +706,7 @@ impl Ctx<'_> {
         // A hairline border is for container-like shapes; an icon's stroke is its whole drawing,
         // so full opacity is the intent there, not a stray border.
         let container_like = matches!(&n.kind, NodeKind::Frame | NodeKind::Rectangle | NodeKind::Ellipse { .. } | NodeKind::Component { .. });
-        if container_like && has_stroke(n) && border_is_strong(self.doc, n) {
+        if container_like && has_stroke(n) && border_is_strong(self.doc, n, &mut self.child_indices) {
             self.push(
                 "color.border-opacity",
                 n.id,
@@ -831,7 +848,7 @@ impl Ctx<'_> {
         // A fixed-width text box whose stored height is shorter than the laid-out text clips or
         // overlaps what follows it. Truncating boxes and auto-width boxes are intentional.
         let overflow_asked = self.settings.enabled("layout.text-overflow");
-        if !chars.is_empty() && n.width > 0.0 && matches!(t.auto_resize, TextAutoResize::None | TextAutoResize::Height) {
+        if overflow_asked && !chars.is_empty() && n.width > 0.0 && matches!(t.auto_resize, TextAutoResize::None | TextAutoResize::Height) {
             if self.measured >= MAX_TEXT_MEASURED {
                 // The box was seen but not laid out: an assertion on this rule cannot prove a pass.
                 // A file that disabled the rule would never have measured it either way, so it
@@ -861,13 +878,27 @@ impl Ctx<'_> {
         if mixed_fills {
             return;
         }
-        let (fg, bg) = if self.settings.modes.is_empty() {
-            (text_color(n, t), backdrop(self.doc, n))
-        } else {
-            (text_color_in(self.doc, n, t, &self.settings.modes), backdrop_in(self.doc, n, Some(&self.settings.modes)))
+        // Match inspect.contrast: layer blending is outside the solid-colour model. Report
+        // incomplete evidence so an assertion cannot certify it or a fix recolour it by guess.
+        if !matches!(n.blend, BlendMode::Normal | BlendMode::PassThrough) {
+            self.contrast_blended += 1;
+            return;
+        }
+        let modes = (!self.settings.modes.is_empty()).then_some(&self.settings.modes);
+        let fg = match modes {
+            Some(modes) => text_color_in(self.doc, n, t, modes),
+            None => text_color(n, t),
         };
-        let (Some(fg), Some(bg)) = (fg, bg) else { return };
-        let ratio = fg.contrast(bg);
+        let Some(fg) = fg else { return };
+        let bg = match backdrop_sample(self.doc, n, modes, &mut self.child_indices) {
+            Some(Behind::Known(c)) => c,
+            Some(Behind::Capped) => {
+                self.contrast_unchecked += 1;
+                return;
+            }
+            _ => return,
+        };
+        let ratio = shown_text(n, fg, bg).contrast(bg);
         if !ratio.is_finite() {
             return;
         }
@@ -877,16 +908,20 @@ impl Ctx<'_> {
         }
         let mode_note = if self.settings.mode_labels.is_empty() { String::new() } else { format!(" in {}", self.settings.mode_note()) };
         let mut details = json!({"ratio": ratio, "needed": need, "foreground": fg.to_hex(), "background": bg.to_hex()});
-        if !self.settings.mode_labels.is_empty()
-            && let Some(o) = details.as_object_mut()
-        {
-            o.insert("modes".into(), json!(self.settings.mode_labels));
+        let faded = if n.opacity < 1.0 { format!(" at {:.0}% opacity", n.opacity * 100.0) } else { String::new() };
+        if let Some(o) = details.as_object_mut() {
+            if n.opacity < 1.0 {
+                o.insert("opacity".into(), json!(n.opacity));
+            }
+            if !self.settings.mode_labels.is_empty() {
+                o.insert("modes".into(), json!(self.settings.mode_labels));
+            }
         }
         self.push_details(
             "color.contrast",
             n.id,
             path,
-            format!("Contrast {ratio:.2}:1, needs {need:.2}:1 ({} on {}){mode_note}", fg.to_hex(), bg.to_hex()),
+            format!("Contrast {ratio:.2}:1, needs {need:.2}:1 ({}{faded} on {}){mode_note}", fg.to_hex(), bg.to_hex()),
             None,
             Some(details),
         );
@@ -967,7 +1002,8 @@ impl Ctx<'_> {
                 }
                 let keys = ["paddingTop", "paddingRight", "paddingBottom", "paddingLeft"];
                 for (i, key) in keys.iter().enumerate() {
-                    if !n.bound.contains_key(*key)
+                    if !n.bound.contains_key("padding")
+                        && !n.bound.contains_key(*key)
                         && let Some(v) = al.padding.get(i).copied()
                     {
                         check(v, key);
@@ -1115,7 +1151,7 @@ fn has_stroke(n: &Node) -> bool {
 
 /// Whether a stroke reads as a strong border rather than a hairline: its colour blended over what
 /// is behind it, compared with that backdrop. With no known backdrop, the paint's alpha decides.
-fn border_is_strong(doc: &Document, n: &Node) -> bool {
+fn border_is_strong(doc: &Document, n: &Node, indices: &mut BTreeMap<NodeId, BackdropChildren>) -> bool {
     let Some(p) = n.strokes.iter().rev().find(|p| p.visible) else { return false };
     if p.blend != BlendMode::Normal {
         return false;
@@ -1123,7 +1159,11 @@ fn border_is_strong(doc: &Document, n: &Node) -> bool {
     let Some(c) = p.solid_color() else { return p.opacity > 0.12 };
     // An inside stroke sits on the layer's own fill; centre and outside strokes sit on what is
     // behind it. Default strokes are inside, so a border on a dark panel is judged on that panel.
-    let bg = if n.stroke.align == StrokeAlign::Inside { solid_fill(n).or_else(|| backdrop(doc, n)) } else { backdrop(doc, n) };
+    let bg = if n.stroke.align == StrokeAlign::Inside {
+        solid_fill(n).or_else(|| backdrop_color(doc, n, indices))
+    } else {
+        backdrop_color(doc, n, indices)
+    };
     match bg {
         Some(bg) => blend(c, bg).contrast(bg) > 1.5,
         None => c.a > 0.12,
@@ -1173,11 +1213,11 @@ fn solid_fill(n: &Node) -> Option<Color> {
     }
 }
 
-/// The colour a text layer's characters show in, when it is a single opaque solid paint.
+/// The colour a text layer's characters show in, with ordinary layer blending and a single opaque solid paint.
 pub(crate) fn text_color(n: &Node, t: &TextData) -> Option<Color> {
     let paints = t.style.fills.as_deref().unwrap_or(&n.fills);
     let p = paints.iter().rev().find(|p| p.visible)?;
-    if p.blend != BlendMode::Normal {
+    if !matches!(n.blend, BlendMode::Normal | BlendMode::PassThrough) || p.blend != BlendMode::Normal {
         return None;
     }
     if p.opacity < 0.95 {
@@ -1187,6 +1227,12 @@ pub(crate) fn text_color(n: &Node, t: &TextData) -> Option<Color> {
         PaintKind::Solid { color } if color.a >= 0.95 => Some(*color),
         _ => None,
     }
+}
+
+/// The colour a text layer's glyphs show in over `bg`: its paint `fg` (opaque, as [`text_color`]
+/// reads it) composited by the layer's own opacity, so faded text is measured as it is seen.
+pub(crate) fn shown_text(n: &Node, fg: Color, bg: Color) -> Color {
+    if n.opacity >= 1.0 { fg } else { blend(fg.with_alpha(n.opacity), bg) }
 }
 
 /// `base`, resolved in the layer's variable modes (with `overrides` on top) when the paint's colour
@@ -1210,9 +1256,6 @@ fn solid_fill_in(doc: &Document, n: &Node, overrides: &BTreeMap<CollectionId, Mo
         return None;
     }
     let PaintKind::Solid { color } = &p.kind else { return None };
-    if color.a < 0.95 {
-        return None;
-    }
     let color = bound_color(doc, n, true, index, *color, overrides);
     (color.a >= 0.95).then_some(color)
 }
@@ -1221,15 +1264,18 @@ fn solid_fill_in(doc: &Document, n: &Node, overrides: &BTreeMap<CollectionId, Mo
 fn text_color_in(doc: &Document, n: &Node, t: &TextData, overrides: &BTreeMap<CollectionId, ModeId>) -> Option<Color> {
     let paints = t.style.fills.as_deref().unwrap_or(&n.fills);
     let (index, p) = paints.iter().enumerate().rev().find(|(_, p)| p.visible)?;
-    if p.blend != BlendMode::Normal || p.opacity < 0.95 {
+    if !matches!(n.blend, BlendMode::Normal | BlendMode::PassThrough) || p.blend != BlendMode::Normal || p.opacity < 0.95 {
         return None;
     }
     let PaintKind::Solid { color } = &p.kind else { return None };
-    if color.a < 0.95 {
-        return None;
-    }
     let color = bound_color(doc, n, true, index, *color, overrides);
     (color.a >= 0.95).then_some(color)
+}
+
+/// Indexed once per parent: text/line leaves cannot paint a background and need no sampling.
+struct BackdropChildren {
+    positions: BTreeMap<NodeId, usize>,
+    painted: Vec<usize>,
 }
 
 /// What lies directly behind a layer, or why it cannot be sampled.
@@ -1237,6 +1283,8 @@ enum Behind {
     Known(Color),
     /// A gradient, image, translucency or partial cover: the audit does not guess.
     Unknown,
+    /// Sampling stopped at a work limit, so a gate must refuse incomplete evidence.
+    Capped,
 }
 
 /// The first opaque solid behind a layer. At each ancestor level, look at the siblings painted
@@ -1244,11 +1292,23 @@ enum Behind {
 /// ancestor's own fill. The old version only walked ancestors, so white text on a dark rectangle
 /// sibling was compared with the page behind both and reported as unreadable.
 pub(crate) fn backdrop(doc: &Document, n: &Node) -> Option<Color> {
-    backdrop_in(doc, n, None)
+    backdrop_color(doc, n, &mut BTreeMap::new())
+}
+
+fn backdrop_color(doc: &Document, n: &Node, indices: &mut BTreeMap<NodeId, BackdropChildren>) -> Option<Color> {
+    match backdrop_sample(doc, n, None, indices) {
+        Some(Behind::Known(c)) => Some(c),
+        _ => None,
+    }
 }
 
 /// [`backdrop`], resolving bound colours in `overrides` when given.
-fn backdrop_in(doc: &Document, n: &Node, overrides: Option<&BTreeMap<CollectionId, ModeId>>) -> Option<Color> {
+fn backdrop_sample(
+    doc: &Document,
+    n: &Node,
+    overrides: Option<&BTreeMap<CollectionId, ModeId>>,
+    indices: &mut BTreeMap<NodeId, BackdropChildren>,
+) -> Option<Behind> {
     let target = doc.world_bounds(n.id)?;
     let mut current = n.id;
     for _ in 0..256 {
@@ -1258,23 +1318,24 @@ fn backdrop_in(doc: &Document, n: &Node, overrides: Option<&BTreeMap<CollectionI
         if parent.opacity < 0.99 {
             return None;
         }
-        match sibling_behind(doc, parent, current, target, overrides) {
-            Some(Behind::Known(c)) => return Some(c),
-            Some(Behind::Unknown) => return None,
-            None => {}
+        if let Some(behind) = sibling_behind(doc, parent, current, target, overrides, indices) {
+            return Some(behind);
         }
         if let NodeKind::Page { background, .. } = &parent.kind {
-            return if background.a >= 0.95 { Some(*background) } else { None };
+            return Some(if background.a >= 0.95 { Behind::Known(*background) } else { Behind::Unknown });
         }
         if parent.fills.iter().any(|p| p.visible) {
-            return match overrides {
-                Some(modes) => solid_fill_in(doc, parent, modes),
-                None => solid_fill(parent),
-            };
+            return Some(
+                match overrides {
+                    Some(modes) => solid_fill_in(doc, parent, modes),
+                    None => solid_fill(parent),
+                }
+                .map_or(Behind::Unknown, Behind::Known),
+            );
         }
         current = parent_id;
     }
-    None
+    Some(Behind::Capped)
 }
 
 /// The topmost sibling painted below `current` that covers `target`, if it has visible paint.
@@ -1284,12 +1345,31 @@ fn sibling_behind(
     current: NodeId,
     target: figcraft_geom::Rect,
     overrides: Option<&BTreeMap<CollectionId, ModeId>>,
+    indices: &mut BTreeMap<NodeId, BackdropChildren>,
 ) -> Option<Behind> {
-    let index = parent.children.iter().position(|c| *c == current)?;
+    let children = indices.entry(parent.id).or_insert_with(|| BackdropChildren {
+        positions: parent.children.iter().enumerate().map(|(i, id)| (*id, i)).collect(),
+        painted: parent
+            .children
+            .iter()
+            .enumerate()
+            .filter_map(|(i, id)| {
+                let n = doc.node(*id)?;
+                (n.visible
+                    && (!n.children.is_empty() || (!matches!(n.kind, NodeKind::Text(_) | NodeKind::Line) && n.fills.iter().any(|p| p.visible))))
+                .then_some(i)
+            })
+            .collect(),
+    });
+    let index = *children.positions.get(&current)?;
     let reverse = parent.layout.as_ref().is_some_and(|l| l.reverse_z);
-    // Last child on top: siblings before `index` are below it. First on top: siblings after are.
-    let total = if reverse { parent.children.len().saturating_sub(index + 1) } else { index };
-    let order: Box<dyn Iterator<Item = usize>> = if reverse { Box::new(index + 1..parent.children.len()) } else { Box::new((0..index).rev()) };
+    let below = if reverse {
+        &children.painted[children.painted.partition_point(|i| *i <= index)..]
+    } else {
+        &children.painted[..children.painted.partition_point(|i| *i < index)]
+    };
+    let total = below.len();
+    let order: Box<dyn Iterator<Item = usize> + '_> = if reverse { Box::new(below.iter().copied()) } else { Box::new(below.iter().rev().copied()) };
     for i in order.take(MAX_BACKDROP_SCAN) {
         let Some(sibling) = parent.children.get(i).and_then(|id| doc.node(*id)) else { continue };
         if let Some(behind) = paint_behind(doc, sibling, target, 1, overrides) {
@@ -1297,7 +1377,7 @@ fn sibling_behind(
         }
     }
     // Past the cap the topmost paint is unknown, not the page behind the container.
-    (total > MAX_BACKDROP_SCAN).then_some(Behind::Unknown)
+    (total > MAX_BACKDROP_SCAN).then_some(Behind::Capped)
 }
 
 /// The topmost paint a layer (and what it contains) puts under `target`: its children first (they
@@ -1311,10 +1391,18 @@ fn paint_behind(
     depth: usize,
     overrides: Option<&BTreeMap<CollectionId, ModeId>>,
 ) -> Option<Behind> {
-    if depth > 64 || !node.visible {
+    if !node.visible || node.opacity <= 0.0 {
         return None;
     }
+    if depth > 64 {
+        return Some(Behind::Capped);
+    }
     let bounds = doc.world_bounds(node.id);
+    // Children share their group's opacity and blending; do not guess the composite backdrop.
+    let blended = !matches!(node.blend, BlendMode::Normal | BlendMode::PassThrough);
+    if (node.opacity < 0.99 || blended) && !node.children.is_empty() && doc.world_render_bounds(node.id).is_some_and(|b| overlaps(b, target)) {
+        return Some(Behind::Unknown);
+    }
     let clipped_away = node.clip && bounds.is_some_and(|b| !contains(b, target));
     if !clipped_away {
         let reverse = node.layout.as_ref().is_some_and(|l| l.reverse_z);
@@ -1327,7 +1415,7 @@ fn paint_behind(
             }
         }
         if node.children.len() > MAX_BACKDROP_SCAN {
-            return Some(Behind::Unknown);
+            return Some(Behind::Capped);
         }
     }
     if matches!(&node.kind, NodeKind::Text(_) | NodeKind::Line) || !node.fills.iter().any(|p| p.visible) {

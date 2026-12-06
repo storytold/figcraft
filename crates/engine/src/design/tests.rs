@@ -120,12 +120,17 @@ fn selection_scope_ignores_other_layers() {
 fn a_nested_selection_is_audited_once() {
     let mut s = Session::new();
     let f = id(&ex(&mut s, "node.create", json!({"type": "frame", "x": 0, "y": 0, "width": 200, "height": 100})));
-    let child = id(&ex(&mut s, "node.create", json!({"type": "rectangle", "parent": f, "x": 0, "y": 0, "width": 20, "height": 20})));
+    let child = id(&ex(
+        &mut s,
+        "node.create",
+        json!({"type": "rectangle", "parent": f, "x": 0, "y": 0, "width": 20, "height": 20,"props":{"cornerRadius":7}}),
+    ));
     s.set_selection(vec![f, child]);
     let r = ex(&mut s, "design.audit", json!({"scope": "selection"}));
     // The rectangle is only in the report through the frame's subtree.
     let rect_findings = r["findings"].as_array().unwrap().iter().filter(|f| f["path"].as_str().unwrap().contains("Rectangle")).count();
-    assert!(rect_findings <= 1, "{r}");
+    assert!(rect_findings >= 1, "the child is not dropped: {r}");
+    assert_eq!(rule_nodes(&r, "radius.off-scale"), vec![child.0], "the child's deterministic finding occurs once: {r}");
 }
 
 #[test]
@@ -524,6 +529,46 @@ fn fix_darkens_low_contrast_text() {
     assert!(!has(&ex(&mut s, "design.audit", json!({"scope": "page"})), "color.contrast"));
 }
 
+fn text_on_white(s: &mut Session, text: &str, y: f64, fill: &str, opacity: f64) -> NodeId {
+    let f = id(&ex(s, "node.create", json!({"type": "frame", "x": 0, "y": y, "width": 200, "height": 100, "props": {"fill": "#FFFFFF"}})));
+    let t = id(&ex(s, "text.create", json!({"text": text, "x": 0, "y": y, "parent": f, "props": {"fontSize": 16, "fill": fill}})));
+    ex(s, "node.set", json!({"id": t, "props": {"opacity": opacity}}));
+    t
+}
+
+#[test]
+fn faded_text_is_measured_as_it_shows() {
+    let mut s = Session::new();
+    let solid = text_on_white(&mut s, "Solid", 0.0, "#000000", 1.0);
+    let faded = text_on_white(&mut s, "Faded", 200.0, "#000000", 0.1);
+    let only = json!(["color.contrast"]);
+    let r = ex(&mut s, "design.audit", json!({"scope": "page", "rules": only}));
+    let flagged = rule_nodes(&r, "color.contrast");
+    assert!(!flagged.contains(&solid.0), "{r}");
+    assert!(flagged.contains(&faded.0), "black at 10% on white is unreadable: {r}");
+    let err = s.execute("design.assert", &json!({"scope": "page", "rules": only})).unwrap_err().to_string();
+    assert!(err.contains("color.contrast"), "{err}");
+
+    // No shade of the paint can carry 10% opacity to the ratio, so the fixer must not claim one.
+    let r = ex(&mut s, "design.fix", json!({"scope": "page", "rules": only}));
+    assert_eq!(r["changed"], 0, "{r}");
+    assert!(rule_nodes(&ex(&mut s, "design.audit", json!({"scope": "page", "rules": only})), "color.contrast").contains(&faded.0));
+}
+
+#[test]
+fn fix_darkens_faded_text_until_it_shows_legibly() {
+    let mut s = Session::new();
+    // #767676 just passes 4.5:1 on white at full opacity, and fails once faded.
+    let t = text_on_white(&mut s, "Faded grey", 0.0, "#767676", 0.6);
+    let only = json!(["color.contrast"]);
+    assert!(has(&ex(&mut s, "design.audit", json!({"scope": "page", "rules": only})), "color.contrast"));
+    let r = ex(&mut s, "design.fix", json!({"scope": "page", "rules": only}));
+    assert!(r["changed"].as_u64().unwrap() >= 1, "{r}");
+    let n = s.doc().unwrap().node(t).unwrap();
+    assert!(n.opacity < 1.0, "the layer keeps its opacity");
+    assert!(!has(&ex(&mut s, "design.audit", json!({"scope": "page", "rules": only})), "color.contrast"));
+}
+
 #[test]
 fn reports_text_that_overflows_its_box() {
     let mut s = Session::new();
@@ -633,6 +678,8 @@ fn a_padding_binding_owns_the_spacing() {
     let n = s.doc().unwrap().node(f).unwrap();
     let al = n.layout.as_ref().unwrap();
     assert_eq!((al.gap, al.padding[0]), (13.0, 11.0), "a padding binding owns the whole layout");
+    let tokens = ex(&mut s, "design.audit", json!({"ids":[f],"preset":"strict","rules":["token.hardcoded-number"]}));
+    assert!(!has(&tokens, "token.hardcoded-number"), "bound shorthand padding is already token owned: {tokens}");
 }
 
 #[test]
@@ -820,18 +867,22 @@ fn assert_refuses_a_scope_that_checks_nothing() {
 fn a_limit_reached_by_hidden_nodes_is_not_truncation() {
     let mut s = Session::new();
     let page = s.page().unwrap();
-    {
+    for i in 0..999 {
         let doc = s.doc_mut().unwrap();
-        for i in 0..10 {
-            let id = doc.create(page, NodeKind::Rectangle, &format!("Filler {i}"), 0.0, 0.0, 1.0, 1.0).unwrap();
-            doc.get_mut(id).unwrap().visible = false;
-        }
+        let filler = doc.create(page, NodeKind::Rectangle, &format!("Visible {i}"), 400.0, 400.0, 1.0, 1.0).unwrap();
+        let node = doc.get_mut(filler).unwrap();
+        node.fills.clear();
+        node.strokes.clear();
     }
-    ex(&mut s, "text.create", json!({"text": "0", "x": 0.0, "y": 0.0, "props": {"fill": "#FFFFFF"}}));
-    // Exactly limit visible nodes were audited; the stacked hidden ones are skips, not unchecked
-    // work, so the walk is whole and the badge's finding stands on its own.
-    let r = ex(&mut s, "design.audit", json!({"scope": "page", "limit": 1_001, "rules": ["color.contrast"]}));
-    assert_eq!(r["truncated"], false, "{r}");
+    ex(&mut s, "text.create", json!({"text":"0","x":0,"y":0,"props":{"fill":"#FFFFFF"}}));
+    for i in 0..10 {
+        let doc = s.doc_mut().unwrap();
+        let id = doc.create(page, NodeKind::Rectangle, &format!("Hidden {i}"), 0.0, 0.0, 1.0, 1.0).unwrap();
+        doc.get_mut(id).unwrap().visible = false;
+    }
+    let r = ex(&mut s, "design.audit", json!({"scope":"page","limit":1001,"rules":["color.contrast"]}));
+    assert_eq!(r["nodes"], 1001, "the visible budget is exactly exhausted: {r}");
+    assert_eq!(r["truncated"], false, "hidden tail is not unchecked work: {r}");
     assert!(has(&r, "color.contrast"), "{r}");
 }
 
@@ -1141,4 +1192,276 @@ fn a_bad_parent_error_names_the_node() {
     let err = s.execute("node.create", &json!({"type": "rectangle", "parent": t, "x": 0, "y": 0})).unwrap_err().to_string();
     assert!(err.contains("TEXT \"Label\""), "{err}");
     assert!(err.contains("can't contain"), "{err}");
+}
+
+#[test]
+fn review_capped_backdrop_is_not_a_clean_contrast_gate() {
+    let mut s = Session::new();
+    let f = id(&ex(&mut s, "node.create", json!({"type":"frame","width":300,"height":200})));
+    ex(&mut s, "node.create", json!({"type":"rectangle","parent":f,"width":300,"height":200,"props":{"fill":"#000000"}}));
+    for _ in 0..513 {
+        let doc = s.doc_mut().unwrap();
+        let outside = doc.create(f, NodeKind::Rectangle, "Outside", 400.0, 400.0, 10.0, 10.0).unwrap();
+        doc.get_mut(outside).unwrap().fills = vec![figcraft_color::Paint::solid(figcraft_color::Color::WHITE)];
+    }
+    let text = id(&ex(&mut s, "text.create", json!({"text":"Hidden failure","parent":f,"x":10,"y":10,"props":{"fill":"#000000"}})));
+    let args = json!({"ids":[text],"rules":["color.contrast"]});
+    let audit = ex(&mut s, "design.audit", args.clone());
+    assert!(!has(&audit, "color.contrast"), "the capped scan cannot see the background: {audit}");
+    assert!(audit["unchecked"].as_array().unwrap().iter().any(|v| v["rule"] == "color.contrast" && v["reason"] == "backdrop-cap"), "{audit}");
+    assert!(s.execute("design.assert", &args).is_err(), "incomplete evidence must not pass");
+    let mut skipped = args.clone();
+    skipped["allowSkipped"] = json!(true);
+    assert!(s.execute("design.assert", &skipped).is_err(), "allowSkipped cannot waive incomplete sampling");
+}
+
+#[test]
+fn review_requested_mode_resolves_opacity_before_sampling() {
+    for (surface, ink) in [("#FFFFFF00", "#111111"), ("#FFFFFF", "#11111100"), ("#FFFFFF00", "#11111100")] {
+        let mut s = Session::new();
+        ex(&mut s, "variable.createCollection", json!({"name":"Theme"}));
+        ex(&mut s, "variable.addMode", json!({"collection":"Theme","name":"Dark"}));
+        for (name, base, dark) in [("surface", surface, "#222222"), ("ink", ink, "#777777")] {
+            ex(&mut s, "variable.create", json!({"collection":"Theme","name":name,"type":"color","value":base}));
+            ex(&mut s, "variable.set", json!({"variable":name,"mode":"Dark","value":dark}));
+        }
+        let f = id(&ex(&mut s, "node.create", json!({"type":"frame","width":200,"height":100,"props":{"fill":surface}})));
+        let t = id(&ex(&mut s, "text.create", json!({"text":"Read me","parent":f,"x":10,"y":10,"props":{"fill":ink}})));
+        ex(&mut s, "variable.bind", json!({"ids":[f],"field":"fill","variable":"surface"}));
+        ex(&mut s, "variable.bind", json!({"ids":[t],"field":"fill","variable":"ink"}));
+        let audit = ex(&mut s, "design.audit", json!({"ids":[t],"rules":["color.contrast"],"modes":{"Theme":"Dark"}}));
+        assert!(has(&audit, "color.contrast"), "opaque requested colors must be sampled: {surface}/{ink}: {audit}");
+    }
+}
+
+#[test]
+fn review_explicit_instance_descendants_are_audited() {
+    let mut s = Session::new();
+    let f = id(&ex(&mut s, "node.create", json!({"type":"frame","width":200,"height":100,"props":{"fill":"#FFFFFF"}})));
+    ex(&mut s, "text.create", json!({"text":"Unreadable","parent":f,"x":10,"y":10,"props":{"fill":"#FFFFFF"}}));
+    s.set_selection(vec![f]);
+    ex(&mut s, "component.create", json!({}));
+    let instance = id(&ex(&mut s, "instance.create", json!({"component":f})));
+    let child = s.doc().unwrap().node(instance).unwrap().children[0];
+    let alone = ex(&mut s, "design.audit", json!({"ids":[child],"rules":["color.contrast"]}));
+    assert!(rule_nodes(&alone, "color.contrast").contains(&child.0), "{alone}");
+    let args = json!({"ids":[instance,child],"rules":["color.contrast"]});
+    let together = ex(&mut s, "design.audit", args.clone());
+    assert!(rule_nodes(&together, "color.contrast").contains(&child.0), "{together}");
+    assert!(s.execute("design.assert", &args).is_err());
+}
+
+#[test]
+fn review_dry_run_matches_interacting_repairs_and_preserves_hidden_shadows() {
+    let mut s = Session::new();
+    let f = id(&ex(
+        &mut s,
+        "node.create",
+        json!({"type":"frame","width":100,"height":100,"props":{"effects":[
+        {"type":"dropShadow","color":"#FF000080","offset":[0,0],"radius":24},
+        {"type":"dropShadow","color":"#00FF0080","offset":[4,4],"radius":2,"visible":false}]}}),
+    ));
+    let before = s.doc().unwrap().clone();
+    let preview = ex(&mut s, "design.fix", json!({"ids":[f],"rules":["color.glow","color.colored-shadow"],"dryRun":true}));
+    assert_eq!(s.doc().unwrap(), &before, "a preview must not edit the live document");
+    let actual = ex(&mut s, "design.fix", json!({"ids":[f],"rules":["color.glow","color.colored-shadow"]}));
+    for key in ["changed", "skipped", "byRule", "before", "after"] {
+        assert_eq!(preview[key], actual[key], "preview differs at {key}");
+    }
+    assert_eq!(s.doc().unwrap().node(f).unwrap().effects, vec![before.node(f).unwrap().effects[1].clone()], "hidden paint is preserved exactly");
+}
+
+#[test]
+fn review_spacing_repairs_leave_accepted_near_grid_values_unchanged() {
+    let mut s = Session::new();
+    let f = id(&ex(&mut s, "node.create", json!({"type":"frame","width":100,"height":100,"props":{"layout":"vertical","gap":4.02,"padding":11}})));
+    ex(&mut s, "design.fix", json!({"ids":[f],"rules":["spacing.off-grid"]}));
+    let layout = s.doc().unwrap().node(f).unwrap().layout.as_ref().unwrap();
+    assert_eq!(layout.gap, 4.02, "the audit accepted the gap");
+    assert_ne!(layout.padding[0], 11.0, "the rejected padding is repaired");
+}
+
+#[test]
+fn review_contrast_uses_the_bold_cutoff_and_a_reachable_repair_shade() {
+    let mut s = Session::new();
+    let f = id(&ex(&mut s, "node.create", json!({"type":"frame","width":300,"height":200,"props":{"fill":"#999999"}})));
+    let t = id(&ex(
+        &mut s,
+        "text.create",
+        json!({"parent":f,"text":"Read this","x":10,"y":10,"props":{"fontSize":18,"fontWeight":700,"fill":"#999999"}}),
+    ));
+    ex(&mut s, "design.fix", json!({"ids":[t],"rules":["color.contrast"]}));
+    let n = s.doc().unwrap().node(t).unwrap();
+    let NodeKind::Text(text) = &n.kind else { panic!("not text") };
+    let color = super::audit::text_color(n, text).unwrap();
+    assert!(
+        color.contrast(figcraft_color::Color::from_hex("999999").unwrap()) >= 4.5,
+        "18px bold is not large text, and black-side repair can reach the ratio"
+    );
+    let report = ex(&mut s, "design.audit", json!({"ids":[t],"rules":["color.contrast"]}));
+    assert!(!has(&report, "color.contrast"), "{report}");
+}
+
+#[test]
+fn review_brand_settings_round_trip_their_alpha() {
+    let mut s = Session::new();
+    let settings = ex(&mut s, "design.configure", json!({"grid":4,"brand":["#FF000080","#00AA00"]}));
+    let before = s.doc().unwrap().design_review.clone();
+    ex(&mut s, "design.configure", settings);
+    assert_eq!(s.doc().unwrap().design_review, before, "reapplying returned settings must preserve brand ownership");
+}
+
+#[test]
+fn review_transparent_sibling_groups_are_not_opaque_backdrops() {
+    let mut s = Session::new();
+    let child = id(&ex(&mut s, "node.create", json!({"type":"rectangle","width":200,"height":100,"props":{"fill":"#000000"}})));
+    let group = id(&ex(&mut s, "object.group", json!({"ids":[child]})));
+    s.doc_mut().unwrap().get_mut(group).unwrap().opacity = 0.0;
+    let text = id(&ex(&mut s, "text.create", json!({"text":"Legible","x":10,"y":10,"props":{"fill":"#000000"}})));
+    let before = s.doc().unwrap().node(text).unwrap().clone();
+    let report = ex(&mut s, "design.audit", json!({"ids":[text],"rules":["color.contrast"]}));
+    assert!(!has(&report, "color.contrast"), "invisible black is not the backdrop: {report}");
+    ex(&mut s, "design.fix", json!({"ids":[text],"rules":["color.contrast"]}));
+    assert_eq!(s.doc().unwrap().node(text).unwrap(), &before, "do not repair an invented contrast failure");
+}
+
+#[test]
+fn second_review_invisible_group_does_not_hide_a_contrast_failure() {
+    for opacity in [0.0, 0.5] {
+        let mut s = Session::new();
+        let frame = id(&ex(&mut s, "node.create", json!({"type":"frame","width":200,"height":100,"props":{"fill":"#FFFFFF"}})));
+        let child = id(&ex(&mut s, "node.create", json!({"type":"rectangle","parent":frame,"width":200,"height":100,"props":{"fill":"#000000"}})));
+        let group = id(&ex(&mut s, "object.group", json!({"ids":[child]})));
+        s.doc_mut().unwrap().get_mut(group).unwrap().opacity = opacity;
+        let text = id(&ex(&mut s, "text.create", json!({"parent":frame,"text":"Invisible ink","x":10,"y":10,"props":{"fill":"#FFFFFF"}})));
+        let report = ex(&mut s, "design.audit", json!({"ids":[text],"rules":["color.contrast"]}));
+        assert_eq!(
+            has(&report, "color.contrast"),
+            opacity == 0.0,
+            "skip invisible paint, but do not invent a backdrop for translucent groups: {report}"
+        );
+        if opacity == 0.0 {
+            let result = s.execute("design.assert", &json!({"ids":[text],"rules":["color.contrast"]}));
+            assert!(result.is_err(), "the gate must reject white ink on its white frame: {result:?}");
+        }
+    }
+}
+
+#[test]
+fn third_review_blended_groups_do_not_invent_contrast_or_repairs() {
+    use figcraft_color::BlendMode;
+    for blend in [BlendMode::Multiply, BlendMode::Normal, BlendMode::PassThrough] {
+        let mut s = Session::new();
+        let frame = id(&ex(&mut s, "node.create", json!({"type":"frame","width":200,"height":100,"props":{"fill":"#000000"}})));
+        let child = id(&ex(&mut s, "node.create", json!({"type":"rectangle","parent":frame,"width":200,"height":100,"props":{"fill":"#FFFFFF"}})));
+        let group = id(&ex(&mut s, "object.group", json!({"ids":[child]})));
+        s.doc_mut().unwrap().get_mut(group).unwrap().blend = blend;
+        let text = id(&ex(&mut s, "text.create", json!({"parent":frame,"text":"Group contrast","x":10,"y":10,"props":{"fill":"#FFFFFF"}})));
+        let before = s.doc().unwrap().node(text).unwrap().clone();
+        let args = json!({"ids":[text],"rules":["color.contrast"]});
+        let report = ex(&mut s, "design.audit", args.clone());
+        assert_eq!(
+            has(&report, "color.contrast"),
+            blend != BlendMode::Multiply,
+            "only supported group compositing has a known white backdrop: {report}"
+        );
+        if blend == BlendMode::Multiply {
+            ex(&mut s, "design.fix", args);
+            assert_eq!(s.doc().unwrap().node(text).unwrap(), &before, "unknown compositing must not cause a guessed repair");
+        }
+    }
+}
+
+#[test]
+fn fourth_review_blended_frame_overflow_uses_painted_bounds_and_clips() {
+    // Command-level audits use real text layout and repair state for each compositing case.
+    use figcraft_color::BlendMode;
+    for (blend, clip, opacity, ink, contrast) in [
+        (BlendMode::Multiply, false, 1.0, "#FFFFFF", false),
+        (BlendMode::Normal, false, 1.0, "#FFFFFF", true),
+        (BlendMode::PassThrough, false, 1.0, "#FFFFFF", true),
+        (BlendMode::Normal, false, 0.5, "#FFFFFF", false),
+        (BlendMode::Multiply, true, 1.0, "#000000", true),
+    ] {
+        let mut s = Session::new();
+        let frame = id(&ex(&mut s, "node.create", json!({"type":"frame","width":400,"height":200,"props":{"fill":"#000000"}})));
+        let overlay = id(&ex(&mut s, "node.create", json!({"type":"frame","parent":frame,"x":10,"y":10,"width":40,"height":40})));
+        let n = s.doc_mut().unwrap().get_mut(overlay).unwrap();
+        n.fills.clear();
+        n.clip = clip;
+        n.blend = blend;
+        n.opacity = opacity;
+        ex(&mut s, "node.create", json!({"type":"rectangle","parent":overlay,"x":80,"width":200,"height":100,"props":{"fill":"#FFFFFF"}}));
+        let text = id(&ex(&mut s, "text.create", json!({"parent":frame,"text":"Ink","x":100,"y":20,"props":{"fill":ink}})));
+        let before = s.doc().unwrap().node(text).unwrap().clone();
+        let args = json!({"ids":[text],"rules":["color.contrast"]});
+        let report = ex(&mut s, "design.audit", args.clone());
+        assert_eq!(
+            has(&report, "color.contrast"),
+            contrast,
+            "overflow must inherit its frame's composition while clipped overflow paints nothing: {report}"
+        );
+        if !contrast {
+            ex(&mut s, "design.fix", args);
+            assert_eq!(s.doc().unwrap().node(text).unwrap(), &before, "do not repair guessed contrast in overflow");
+        }
+    }
+}
+
+#[test]
+fn review_blended_text_is_unchecked_in_default_and_requested_modes() {
+    use figcraft_color::BlendMode;
+    for blend in [BlendMode::Normal, BlendMode::PassThrough, BlendMode::Screen, BlendMode::Multiply, BlendMode::Difference] {
+        for requested_mode in [false, true] {
+            let mut s = Session::new();
+            let frame = id(&ex(&mut s, "node.create", json!({"type":"frame","width":200,"height":100,"props":{"fill":"#FFFFFF"}})));
+            let text = id(&ex(&mut s, "text.create", json!({"parent":frame,"text":"Blended text","x":10,"y":10,"props":{"fill":"#000000"}})));
+            s.doc_mut().unwrap().get_mut(text).unwrap().blend = blend;
+            let mut args = json!({"ids":[text],"rules":["color.contrast"]});
+            if requested_mode {
+                ex(&mut s, "variable.createCollection", json!({"name":"Theme"}));
+                ex(&mut s, "variable.addMode", json!({"collection":"Theme","name":"Dark"}));
+                ex(&mut s, "variable.create", json!({"collection":"Theme","name":"ink","type":"color","value":"#000000"}));
+                ex(&mut s, "variable.bind", json!({"ids":[text],"field":"fill","variable":"ink"}));
+                args["modes"] = json!({"Theme":"Dark"});
+            }
+            let report = ex(&mut s, "design.audit", args.clone());
+            let unsupported = !matches!(blend, BlendMode::Normal | BlendMode::PassThrough);
+            assert_eq!(
+                report["unchecked"].as_array().unwrap().iter().any(|v| v["rule"] == "color.contrast" && v["reason"] == "text-blend"),
+                unsupported,
+                "{blend:?}, requested modes {requested_mode}: {report}"
+            );
+            assert!(!has(&report, "color.contrast"), "unsupported compositing must not invent a ratio: {report}");
+            assert_eq!(s.execute("design.assert", &args).is_err(), unsupported, "the gate must not certify unmeasured blended text");
+            args["allowSkipped"] = json!(true);
+            assert_eq!(s.execute("design.assert", &args).is_err(), unsupported, "allowSkipped must not waive incomplete measurement");
+        }
+    }
+}
+
+#[test]
+fn review_blended_text_repairs_preserve_the_original_paint() {
+    use figcraft_color::BlendMode;
+    for blend in [BlendMode::Screen, BlendMode::Multiply, BlendMode::Difference] {
+        for ink in ["#FFFFFF", "#777777"] {
+            let mut s = Session::new();
+            let frame = id(&ex(&mut s, "node.create", json!({"type":"frame","width":200,"height":100,"props":{"fill":"#FFFFFF"}})));
+            let text = id(&ex(&mut s, "text.create", json!({"parent":frame,"text":"Keep the paint","x":10,"y":10,"props":{"fill":ink}})));
+            s.doc_mut().unwrap().get_mut(text).unwrap().blend = blend;
+            let before = s.doc().unwrap().clone();
+            for dry_run in [true, false] {
+                let result = ex(&mut s, "design.fix", json!({"ids":[text],"rules":["color.contrast"],"dryRun":dry_run}));
+                for stage in ["before", "after"] {
+                    assert!(
+                        result[stage]["unchecked"]
+                            .as_array()
+                            .is_some_and(|items| items.iter().any(|v| v["rule"] == "color.contrast" && v["reason"] == "text-blend")),
+                        "a repair summary must disclose unmeasured compositing: {result}"
+                    );
+                }
+                assert_eq!(s.doc().unwrap(), &before, "unknown blend compositing must not cause a guessed repair: {blend:?}, {ink}, {result}");
+            }
+        }
+    }
 }

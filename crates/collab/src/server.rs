@@ -31,6 +31,9 @@ pub const VIEW_ONLY: &str = "you can only view this file (your link is view-only
 /// Why a commenter's batch that changes more than comment threads is refused.
 pub const COMMENT_ONLY: &str = "you can only view and comment on this file (your link is a comment link)";
 
+/// Why a batch with review settings is refused from a client that doesn't announce them.
+pub const NO_DESIGN_REVIEW: &str = "this app version can't edit the design review settings";
+
 /// A new style, variable, collection or comment may not take an id in a space at or above this
 /// that isn't its creator's. Client ids start above every space in the document after a restart,
 /// so no member can use them up: at least this many always remain. Lower spaces stay open, for
@@ -167,9 +170,74 @@ pub struct SessionState {
     #[serde(default)]
     pub removed: BTreeSet<Entry>,
     pub log: Vec<Accepted>,
-    /// Absent in states saved before shared branches.
+    /// Saved history no longer describes the snapshot: resuming clients must take a snapshot.
+    #[serde(default)]
+    pub resync: bool,
     #[serde(default)]
     pub branches: Vec<SharedBranch>,
+}
+
+/// Frozen field order of binary session state in version-one server snapshots.
+/// Postcard does not encode field names or a struct length, so adding a serde default is not
+/// sufficient to read the old binary representation.
+#[derive(Deserialize)]
+struct SessionStateV1 {
+    session: u64,
+    snapshot: Vec<Change>,
+    seq: u64,
+    next_client: u32,
+    issued: BTreeMap<u32, Processed>,
+    deleted: BTreeSet<NodeId>,
+    removed: BTreeSet<Entry>,
+    log: Vec<Accepted>,
+}
+
+#[derive(Deserialize)]
+struct SessionStateV2 {
+    session: u64,
+    snapshot: Vec<Change>,
+    seq: u64,
+    next_client: u32,
+    issued: BTreeMap<u32, Processed>,
+    deleted: BTreeSet<NodeId>,
+    removed: BTreeSet<Entry>,
+    log: Vec<Accepted>,
+    resync: bool,
+}
+
+#[derive(Deserialize)]
+struct SessionStateWithBranches {
+    session: u64,
+    snapshot: Vec<Change>,
+    seq: u64,
+    next_client: u32,
+    issued: BTreeMap<u32, Processed>,
+    deleted: BTreeSet<NodeId>,
+    removed: BTreeSet<Entry>,
+    log: Vec<Accepted>,
+    branches: Vec<SharedBranch>,
+}
+
+impl SessionState {
+    pub fn decode_v2(bytes: &[u8], max_bytes: usize) -> Result<Self, Error> {
+        let SessionStateV2 { session, snapshot, seq, next_client, issued, deleted, removed, log, resync } =
+            crate::message::decode::<SessionStateV2>(bytes, max_bytes)?;
+        Ok(Self { session, snapshot, seq, next_client, issued, deleted, removed, log, resync, branches: Vec::new() })
+    }
+
+    pub fn decode_with_branches(bytes: &[u8], max_bytes: usize) -> Result<Self, Error> {
+        let SessionStateWithBranches { session, snapshot, seq, next_client, issued, deleted, removed, log, branches } =
+            crate::message::decode::<SessionStateWithBranches>(bytes, max_bytes)?;
+        Ok(Self { session, snapshot, seq, next_client, issued, deleted, removed, log, resync: false, branches })
+    }
+
+    /// Read a version-one server snapshot body, with the same envelope and byte limit as
+    /// [`crate::message::decode`]. The snapshot's format byte must select this schema explicitly.
+    pub fn decode_v1(bytes: &[u8], max_bytes: usize) -> Result<Self, Error> {
+        let SessionStateV1 { session, snapshot, seq, next_client, issued, deleted, removed, log } =
+            crate::message::decode::<SessionStateV1>(bytes, max_bytes)?;
+        Ok(Self { session, snapshot, seq, next_client, issued, deleted, removed, log, resync: false, branches: Vec::new() })
+    }
 }
 
 impl Server {
@@ -218,6 +286,7 @@ impl Server {
             deleted: self.deleted.clone(),
             removed: self.removed.clone(),
             log: self.log.iter().cloned().collect(),
+            resync: self.resync,
             branches: self.wire_branches(),
         })
     }
@@ -250,7 +319,8 @@ impl Server {
         // a saved batch still carries the value past the limits, and a resuming client would
         // refuse it, so the clamped snapshot is what everyone catches up with.
         let puts_images = state.log.iter().flat_map(|a| &a.changes).any(Change::is_image);
-        server.resync = left_out > 0 || puts_images || review_clamped;
+        let oversized_review_log = state.log.iter().flat_map(|batch| &batch.changes).any(docprops::over_limit_design_review);
+        server.resync = state.resync || left_out > 0 || puts_images || review_clamped || oversized_review_log;
         if contiguous && state.log.last().is_none_or(|a| a.seq == state.seq) {
             for a in state.log {
                 server.remember(a);
@@ -302,6 +372,11 @@ impl Server {
             Journal::Accepted(mut acc) => {
                 if acc.seq != self.seq + 1 {
                     return Err(Error::Protocol(format!("batch {} after {}", acc.seq, self.seq)));
+                }
+                // Older journals can carry review values accepted before today's limits. Keep
+                // their bounded settings and later edits, but never resume from the old delta.
+                if docprops::clamp_snapshot_design_review(&mut acc.changes) {
+                    self.resync = true;
                 }
                 // A log written before the image checks may hold an image entry they refuse: the
                 // batch replays without it, so the edits after it aren't dropped with the rest of
@@ -551,6 +626,10 @@ impl Server {
                 let result = match self.limited.get(&from) {
                     Some(Access::View) => Err(Error::Invalid(VIEW_ONLY.into())),
                     Some(Access::Comment) if !changes.iter().all(Change::is_comment) => Err(Error::Invalid(COMMENT_ONLY.into())),
+                    // Its reply (and any repair) would carry a variant it can't decode.
+                    _ if !self.design_review.contains(&from) && changes.iter().any(Change::is_design_review) => {
+                        Err(Error::Invalid(NO_DESIGN_REVIEW.into()))
+                    }
                     _ => {
                         denied = false;
                         self.accept(from, base_seq, &changes)
@@ -631,7 +710,7 @@ impl Server {
             .keys()
             .copied()
             .map(|id| {
-                if self.design_review.contains(&id) || id == acc.author {
+                if self.design_review.contains(&id) {
                     Outgoing::To(id, ServerMsg::Changes(acc.clone()))
                 } else {
                     let mut filtered = acc.clone();

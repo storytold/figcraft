@@ -145,7 +145,7 @@ fn paint_command(app: &FigApp, target: &PickerTarget, paint: &Paint) -> Option<(
             ("page.setBackground", json!({"color": c.to_css_hex()}))
         }
         PickerTarget::Paint { fills, index, ids } => {
-            (if *fills { "fill.set" } else { "stroke.set" }, json!({"ids": ids, "index": index, "paint": paint}))
+            (if *fills { "fill.set" } else { "stroke.set" }, json!({"ids": ids, "index": index, "paint": paint, "preservePlacement": true}))
         }
         PickerTarget::Effect { ids, index, secondary } => {
             let mut e = ids.first().and_then(|i| app.session.doc().ok()?.node(*i)?.effects.get(*index).cloned())?;
@@ -219,6 +219,11 @@ fn finish(app: &mut FigApp) {
     finish_with(app, true);
 }
 
+/// The picker and its on-canvas paint controls share an undo interaction lifetime.
+fn is_picker_interaction(label: &str) -> bool {
+    matches!(label, "Color" | "Edit gradient" | "Add gradient stop" | "Crop image")
+}
+
 /// Finish the picker's edit. `record`: the colour it ends on is a choice for the recent colours
 /// (not when the picker was only closed because its layers went away or changed).
 fn finish_with(app: &mut FigApp, record: bool) {
@@ -251,7 +256,7 @@ fn finish_document(app: &mut FigApp, uid: u64) {
         crate::plugins_ui::set_field(app, &plugin, &control, &hex);
     }
     let Some(index) = app.session.docs.iter().position(|doc| doc.uid == uid) else { return };
-    if !app.session.docs[index].interaction.as_ref().is_some_and(|interaction| interaction.label == "Color") {
+    if !app.session.docs[index].interaction.as_ref().is_some_and(|interaction| is_picker_interaction(&interaction.label)) {
         return;
     }
     let active = app.session.active;
@@ -316,7 +321,7 @@ fn sync_picker_target(app: &mut FigApp) -> bool {
         _ => return true,
     };
     let original_is_image = ids.first().and_then(|id| app.session.doc().ok()?.node(*id)).is_some_and(|node| {
-        let paints = if fills { &node.fills } else { &node.strokes };
+        let paints = if fills { figcraft_engine::cmd::lists::character_fills(node).unwrap_or_default() } else { node.strokes.clone() };
         matches!(paints.get(index).map(|paint| &paint.kind), Some(PaintKind::Image(_)))
     });
     if !original_is_image {
@@ -337,13 +342,14 @@ fn sync_picker_target(app: &mut FigApp) -> bool {
         close_picker(app);
         return false;
     };
+    let character_fills = figcraft_engine::cmd::lists::character_fills(node).unwrap_or_default();
     let target_image = |fills: bool, index: usize| {
-        let paints = if fills { &node.fills } else { &node.strokes };
+        let paints = if fills { &character_fills } else { &node.strokes };
         matches!(paints.get(index).map(|paint| &paint.kind), Some(PaintKind::Image(_)))
     };
     let (fills, index) = if target_image(fills, index) {
         (fills, index)
-    } else if let Some(index) = node.fills.iter().position(|paint| matches!(paint.kind, PaintKind::Image(_))) {
+    } else if let Some(index) = character_fills.iter().position(|paint| matches!(paint.kind, PaintKind::Image(_))) {
         (true, index)
     } else if let Some(index) = node.strokes.iter().position(|paint| matches!(paint.kind, PaintKind::Image(_))) {
         (false, index)
@@ -359,6 +365,16 @@ fn sync_picker_target(app: &mut FigApp) -> bool {
     app.ui.picker_context = Some((next.clone(), uid, page, true));
     app.ui.picker = Some(next);
     true
+}
+
+/// Keep a retargeting click through every pass of its frame, scoped to this viewport and file.
+fn retargeted_this_frame(app: &FigApp, ctx: &egui::Context, changed: bool) -> bool {
+    let key = window_id().with(("retargeted", ctx.viewport_id()));
+    let frame = app.ui.picker_context.as_ref().map(|(_, document, page, _)| (ctx.cumulative_frame_nr(), *document, *page));
+    if changed && let Some(frame) = frame {
+        ctx.data_mut(|data| data.insert_temp(key, frame));
+    }
+    frame.is_some() && ctx.data(|data| data.get_temp::<(u64, u64, NodeId)>(key)) == frame
 }
 
 /// The selected gradient stop in the picker (shared with the on-canvas stops).
@@ -1119,7 +1135,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         app.ui.picker_context = None;
         return;
     }
-    let before = app.ui.picker.clone();
+    let previous_target = app.ui.picker.clone();
     if !sync_picker_target(app) {
         if app.ui.picker.is_none() {
             app.session.tool.picked = None;
@@ -1130,8 +1146,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         return;
     }
     let Some(target) = app.ui.picker.clone() else { return };
-    // The press that selected another image this frame moved the image popup onto it.
-    let retargeted = before.as_ref() != Some(&target);
+    let retargeted = retargeted_this_frame(app, ctx, previous_target.as_ref().is_some_and(|previous| previous != &target));
     // A layer's picker belongs to the selection it was opened for: once that changes, close it
     // rather than keep editing layers that are no longer selected. Image-adjustment paints are
     // retargeted first (`sync_picker_target`), and the same layers in another order stay open.
@@ -1168,9 +1183,10 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     let picking = app.session.tool.pick_only || app.session.tool.picked.is_some();
     // Nor may a press on the open gradient's handles or stops on the canvas: they are this picker's
     // controls, and the canvas took the press before the picker drew (#1852).
-    // Nor may one on the crop of an image paint held in Crop mode (#2307), nor the press that
-    // selected another image and moved the image popup onto it (#618).
-    let own = picking || retargeted || crate::handles::gradient_dragging(ctx) || crate::handles::crop_dragging(ctx);
+    // Nor may one on the crop of an image paint held in Crop mode (#2307).
+    // A click that selected a new image belongs to the picker it retargeted, including a
+    // press and release delivered together in one frame.
+    let own = retargeted || picking || crate::handles::gradient_dragging(ctx) || crate::handles::crop_dragging(ctx);
     pop = pop.close_on_outside(!own);
     // Only the opening control is held out: any other sidebar or canvas press dismisses it.
     let mut held: Vec<Rect> = app.ui.picker_button.into_iter().collect();

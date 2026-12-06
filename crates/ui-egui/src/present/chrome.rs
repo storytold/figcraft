@@ -64,7 +64,16 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     }
     // Cmd/Ctrl+W closes the tab in front, a presentation tab as well as a file tab; read before
     // anything draws, and left to a comment being typed.
-    let close_key = !typing && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::W));
+    let close_key = !typing
+        && ctx.input_mut(|i| {
+            let count = i.events.len();
+            i.events.retain(|event| {
+                !matches!(event,
+            egui::Event::Key { key: egui::Key::W, pressed: true, modifiers, .. }
+                if modifiers.matches_exact(egui::Modifiers::COMMAND))
+            });
+            i.events.len() != count
+        });
     // Cmd/Ctrl+\ hides and shows the bars, as it hides and shows the editor's UI.
     if !typing && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Backslash)) {
         action = Some(BarAction::HideUi);

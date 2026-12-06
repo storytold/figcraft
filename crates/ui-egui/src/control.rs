@@ -1605,7 +1605,19 @@ fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Re
             let layers_generation = app.session.clipboard.layers_generation;
             let agent = p.get("agent").and_then(Value::as_str);
             let selection_before = app.session.document_selection_revision();
-            let r = in_document(app, p, |s| s.execute_as(agent, cmd, &params).map_err(|e| e.to_string()));
+            let r = in_document(app, p, |s| {
+                if let Some(expected) = p.get("expected") {
+                    let expected = expected.as_object().ok_or("`expected` must be {document, revision}")?;
+                    if expected.len() != 2 {
+                        return Err("`expected` takes exactly document and revision".into());
+                    }
+                    let document = expected.get("document").and_then(Value::as_u64).ok_or("`expected.document` must be a live document id")?;
+                    let revision = expected.get("revision").and_then(Value::as_u64).ok_or("`expected.revision` must be an unsigned revision")?;
+                    s.execute_as_if_revision(agent, cmd, &params, document, revision).map_err(|e| e.to_string())
+                } else {
+                    s.execute_as(agent, cmd, &params).map_err(|e| e.to_string())
+                }
+            });
             // Like clicking a tab, explicitly selecting a file moves the presenter out of the foreground.
             if r.is_ok() && app.session.document_selection_revision() != selection_before {
                 crate::tabs::pause_present(app);

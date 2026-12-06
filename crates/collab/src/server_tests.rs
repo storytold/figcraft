@@ -439,6 +439,30 @@ fn a_review_edit_reaches_only_the_peers_that_read_it() {
     assert!(changes.iter().any(|c| matches!(c, Change::SetDoc { prop: DocProp::Name, .. })), "{changes:?}");
 }
 
+/// A peer that doesn't announce the review settings can't decode them, so a batch of its own
+/// that carries them is refused (with no repair) and the document keeps its settings.
+#[test]
+fn a_review_edit_from_a_peer_that_cant_read_it_is_refused() {
+    let (d, _, _) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let capable = join(&mut s);
+    let (old_id, _) = s.join(hello_of("0.18.0 signals hosting comments packed")).unwrap();
+    let before = s.document().design_review.clone();
+    let seq = s.seq();
+    let batch = vec![
+        Change::SetDoc { prop: DocProp::Name, value: Json::of("Renamed").unwrap() },
+        Change::SetDoc { prop: DocProp::DesignReview, value: Json(serde_json::json!({"preset": "strict", "grid": 8.0})) },
+    ];
+    let out = s.receive(old_id, ClientMsg::Changes { base_seq: seq, batch_id: 1, changes: batch });
+    assert!(
+        matches!(out.as_slice(), [Outgoing::To(to, ServerMsg::Reject { fixes, .. })] if *to == old_id && fixes.is_empty()),
+        "only the sender hears a refusal, with no repair: {out:?}"
+    );
+    assert!(for_client(&out, capable.id()).is_empty(), "{out:?}");
+    assert_eq!(s.seq(), seq);
+    assert_eq!(s.document().design_review, before);
+}
+
 /// A review-only batch advances the server sequence for every peer. An older peer must still be
 /// sent the accepted batch, empty as it is, or it falls a sequence behind and refuses what
 /// follows.

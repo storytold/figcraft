@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::layers_drag_tests::Ui;
+use figcraft_color::ImageFilters;
 use figcraft_engine::Session;
 
 fn image_layer(session: &mut Session, filters: ImageFilters) -> NodeId {
@@ -308,25 +309,63 @@ fn selecting_and_dragging_an_image_layer_keeps_its_move_undoable() {
 fn same_frame_canvas_click_keeps_image_picker_open_on_new_selection() {
     use egui::{Event, PointerButton};
 
+    for discarded in [false, true] {
+        let mut session = Session::new();
+        let first = image_layer(&mut session, ImageFilters { exposure: 0.4, ..ImageFilters::default() });
+        let next = image_layer_at(&mut session, ImageFilters { exposure: -0.4, ..ImageFilters::default() }, 300.0);
+        session.set_selection(vec![first]);
+        let mut ui = Ui::new(session);
+        ui.app.ui.picker = Some(PickerTarget::Paint { fills: true, index: 0, ids: vec![first] });
+        ui.frame(vec![]);
+
+        let bounds = ui.app.session.doc().unwrap().world_bounds(next).unwrap();
+        let at = ui.app.to_screen(bounds.center().x, bounds.center().y);
+        let events = vec![
+            Event::PointerMoved(at),
+            Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            Event::PointerMoved(at),
+            Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Default::default() },
+        ];
+        if discarded {
+            ui.frame_raw_with_discard(egui::RawInput { events, ..Default::default() });
+        } else {
+            ui.frame(events);
+        }
+
+        assert_eq!(ui.app.session.selection(), vec![next], "discarded={discarded}: the click selected the image");
+        assert_eq!(
+            ui.app.ui.picker,
+            Some(PickerTarget::Paint { fills: true, index: 0, ids: vec![next] }),
+            "discarded={discarded}: the popup stayed open and followed it"
+        );
+        let PaintKind::Image(image) = current_paint(&ui.app, ui.app.ui.picker.as_ref().unwrap()).unwrap().kind else { panic!("image paint") };
+        assert_eq!(image.filters.exposure, -0.4, "discarded={discarded}: the new image's filter values loaded");
+    }
+}
+
+#[test]
+fn review_text_image_picker_retargets_the_effective_character_fills() {
     let mut session = Session::new();
-    let first = image_layer(&mut session, ImageFilters { exposure: 0.4, ..ImageFilters::default() });
-    let next = image_layer_at(&mut session, ImageFilters { exposure: -0.4, ..ImageFilters::default() }, 300.0);
-    session.set_selection(vec![first]);
-    let mut ui = Ui::new(session);
-    ui.app.ui.picker = Some(PickerTarget::Paint { fills: true, index: 0, ids: vec![first] });
-    ui.frame(vec![]);
-
-    let bounds = ui.app.session.doc().unwrap().world_bounds(next).unwrap();
-    let at = ui.app.to_screen(bounds.center().x, bounds.center().y);
-    ui.frame(vec![
-        Event::PointerMoved(at),
-        Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Default::default() },
-        Event::PointerMoved(at),
-        Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Default::default() },
-    ]);
-
-    assert_eq!(ui.app.session.selection(), vec![next], "the click selected the image");
-    assert_eq!(ui.app.ui.picker, Some(PickerTarget::Paint { fills: true, index: 0, ids: vec![next] }), "the popup stayed open and followed it");
-    let PaintKind::Image(image) = current_paint(&ui.app, ui.app.ui.picker.as_ref().unwrap()).unwrap().kind else { panic!("image paint") };
-    assert_eq!(image.filters.exposure, -0.4, "the new image's filter values loaded");
+    let mut ids = Vec::new();
+    for extra in [true, false] {
+        let id: NodeId = serde_json::from_value(session.execute("text.create", &json!({"text":"Image text"})).unwrap()["id"].clone()).unwrap();
+        let node = session.doc_mut().unwrap().get_mut(id).unwrap();
+        let figcraft_doc::NodeKind::Text(text) = &mut node.kind else { panic!("not text") };
+        let mut effective = Vec::new();
+        if extra {
+            effective.push(Paint::solid(Color::BLACK));
+        }
+        effective.push(Paint::image("synthetic-text-image", ImageScaleMode::Fill));
+        text.style.fills = Some(effective);
+        node.fills = vec![Paint::solid(Color::WHITE)];
+        ids.push(id);
+    }
+    session.set_selection(vec![ids[0]]);
+    let mut app = FigApp::new(session, Box::new(crate::NoServices));
+    app.ui.picker = Some(PickerTarget::Paint { fills: true, index: 1, ids: vec![ids[0]] });
+    app.session.set_selection(vec![ids[1]]);
+    assert!(sync_picker_target(&mut app));
+    let expected = PickerTarget::Paint { fills: true, index: 0, ids: vec![ids[1]] };
+    assert_eq!(app.ui.picker, Some(expected.clone()));
+    assert!(matches!(current_paint(&app, &expected).unwrap().kind, PaintKind::Image(_)));
 }
