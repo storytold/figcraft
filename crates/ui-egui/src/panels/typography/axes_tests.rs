@@ -33,43 +33,103 @@ fn a_stop_is_set_as_the_font_has_it_and_other_values_stay_inside_the_axis() {
     assert_eq!(slider_value(&axis, &stops, 612.4), 612.0);
 }
 
-#[test]
-fn the_keys_step_a_focused_slider_and_tab_still_leaves_it() {
-    let ctx = egui::Context::default();
-    let id = Id::unique("slider");
-    let mut value = Some(400.0);
-    let mut time = 0.0;
-    let mut frame = |events: Vec<Event>, value: &mut Option<f64>, focus: bool| {
-        time += 1.0 / 60.0;
+/// A weight slider from 100 to 900 with a stop at 600, alone in a 280 point panel: the widget
+/// itself, with no font, so its pull and keys run the same on every platform.
+struct Slider {
+    ctx: egui::Context,
+    id: Id,
+    time: f64,
+    value: Option<f64>,
+    /// Whether the last change ended its gesture (a commit, not a preview).
+    done: bool,
+}
+
+impl Slider {
+    const RANGE: (f64, f64) = (100.0, 900.0);
+    const STOP: f64 = 600.0;
+
+    fn new() -> Self {
+        let mut s = Self { ctx: egui::Context::default(), id: Id::unique("slider"), time: 0.0, value: Some(400.0), done: false };
+        s.frame(vec![]);
+        s
+    }
+
+    fn frame(&mut self, events: Vec<Event>) {
+        self.frame_focused(events, false);
+    }
+
+    fn frame_focused(&mut self, events: Vec<Event>, focus: bool) {
+        self.time += 1.0 / 60.0;
         let input =
-            RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(280.0, 200.0))), time: Some(time), events, ..Default::default() };
-        let mut out = ctx.run_ui(input, |ui| {
+            RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(280.0, 200.0))), time: Some(self.time), events, ..Default::default() };
+        let (id, value) = (self.id, self.value);
+        let mut set = None;
+        let mut out = self.ctx.run_ui(input, |ui| {
             if focus {
                 ui.memory_mut(|m| m.request_focus(id));
             }
-            if let Some((Some(v), _)) = widgets::slider_with_stops(ui, id, 100.0..=900.0, Some(400.0), &[600.0], *value, "Weight") {
-                *value = Some(v);
-            }
+            set = widgets::slider_with_stops(ui, id, Self::RANGE.0..=Self::RANGE.1, Some(400.0), &[Self::STOP], value, "Weight");
             let _ = ui.button("next");
         });
         out.textures_delta.clear();
-    };
+        if let Some((Some(v), done)) = set {
+            (self.value, self.done) = (Some(v), done);
+        }
+    }
+
+    /// The point on the track showing `v` (the knob's centre stays 8 points inside the ends).
+    fn x_of(&self, v: f64) -> f32 {
+        let track = self.ctx.read_response(self.id).expect("the slider").rect.shrink2(vec2(8.0, 0.0));
+        track.min.x + ((v - Self::RANGE.0) / (Self::RANGE.1 - Self::RANGE.0)) as f32 * track.width()
+    }
+
+    /// Drags the knob from 400 to `x` and lets go there.
+    fn drag_to(&mut self, x: f32) {
+        let y = self.ctx.read_response(self.id).unwrap().rect.center().y;
+        let (from, to) = (Pos2::new(self.x_of(400.0), y), Pos2::new(x, y));
+        let press = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        self.frame(vec![Event::PointerMoved(from)]);
+        self.frame(vec![press(from, true)]);
+        for i in 1..=4 {
+            self.frame(vec![Event::PointerMoved(from + (to - from) * (i as f32 / 4.0))]);
+        }
+        self.frame(vec![press(to, false)]);
+        self.frame(vec![]);
+    }
+}
+
+#[test]
+fn a_drag_let_go_just_short_of_a_stop_commits_the_stop() {
+    let mut s = Slider::new();
+    s.drag_to(s.x_of(Slider::STOP) - (SLIDER_STOP_PULL - 2.0));
+    assert_eq!(s.value, Some(Slider::STOP), "a few points short of the dot lands on it");
+    assert!(s.done, "letting go commits it");
+    let past = s.x_of(Slider::STOP) - (SLIDER_STOP_PULL + 4.0);
+    let mut s = Slider::new();
+    s.drag_to(past);
+    let v = s.value.unwrap();
+    assert!(v < Slider::STOP && v > 400.0, "beyond the pull, the drag stays where it was let go: {v}");
+}
+
+#[test]
+fn the_keys_step_a_focused_slider_and_tab_still_leaves_it() {
+    let mut s = Slider::new();
     let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
-    frame(vec![], &mut value, true);
-    frame(vec![], &mut value, false);
-    frame(vec![key(egui::Key::ArrowRight)], &mut value, false);
-    assert!(value.unwrap() > 400.0, "ArrowRight raises it: {value:?}");
-    assert!(ctx.memory(|m| m.has_focus(id)), "an arrow key keeps focus on the slider");
-    let raised = value.unwrap();
-    frame(vec![key(egui::Key::ArrowLeft)], &mut value, false);
-    assert!(value.unwrap() < raised, "ArrowLeft lowers it");
-    frame(vec![key(egui::Key::End)], &mut value, false);
-    assert_eq!(value, Some(900.0), "End goes to the axis's end");
-    frame(vec![key(egui::Key::ArrowRight)], &mut value, false);
-    assert_eq!(value, Some(900.0), "and no further");
-    frame(vec![key(egui::Key::Tab)], &mut value, false);
-    frame(vec![], &mut value, false);
-    assert!(!ctx.memory(|m| m.has_focus(id)), "Tab moves on: no keyboard trap");
+    s.frame_focused(vec![], true);
+    s.frame(vec![]);
+    s.frame(vec![key(egui::Key::ArrowRight)]);
+    assert!(s.value.unwrap() > 400.0, "ArrowRight raises it: {:?}", s.value);
+    assert!(s.ctx.memory(|m| m.has_focus(s.id)), "an arrow key keeps focus on the slider");
+    let raised = s.value.unwrap();
+    s.frame(vec![key(egui::Key::ArrowLeft)]);
+    assert!(s.value.unwrap() < raised, "ArrowLeft lowers it");
+    s.frame(vec![key(egui::Key::End)]);
+    assert_eq!(s.value, Some(900.0), "End goes to the axis's end");
+    s.frame(vec![key(egui::Key::ArrowRight)]);
+    assert_eq!(s.value, Some(900.0), "and no further");
+    s.frame(vec![key(egui::Key::Tab)]);
+    s.frame(vec![]);
+    assert!(!s.ctx.memory(|m| m.has_focus(s.id)), "Tab moves on: no keyboard trap");
 }
 
 /// A variable family installed on this system, with a weight axis and named instances: SF Pro on
