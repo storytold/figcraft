@@ -91,3 +91,15 @@ fn a_frame_snaps_to_a_stack_of_neighbours_when_a_far_one_of_them_turns_transluce
     assert_ne!(pixels(&before), pixels(s.doc().unwrap()), "the bottom neighbour's opacity changes how the frame's edge is drawn");
     assert!(!same_picture(&before, s.doc().unwrap(), a), "the merged edge changed: the frame is drawn again");
 }
+
+#[test]
+fn a_frame_is_drawn_again_when_an_image_in_the_file_changes_size_under_the_same_key() {
+    let mut s = figcraft_engine::Session::new();
+    let a = node(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
+    let mut before = s.doc().unwrap().clone();
+    before.images.insert("pic".into(), figcraft_doc::ImageData::new(std::sync::Arc::new(vec![1, 2, 3]), 10, 10));
+    let mut after = before.clone();
+    after.images.insert("pic".into(), figcraft_doc::ImageData::new(std::sync::Arc::new(vec![1, 2, 3]), 20, 20));
+    assert!(same_picture(&before, &before.clone(), a));
+    assert!(!same_picture(&before, &after, a), "the image's size changed: the frame is scaled from it differently");
+}
