@@ -15,8 +15,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 use std::sync::Arc;
 
-use figcraft_collab::message::{AssetActions, AssetUsage, Detached, LibraryReply, LibraryReq, MAX_ASSET_USAGE, Usage};
-use figcraft_doc::{DetachCount, Document, ImportedRecord, NodeId, NodeKind, PublishedLibrary};
+use figcraft_collab::message::{AssetActions, AssetUsage, Detached, LibraryReply, LibraryReq, MAX_ASSET_USAGE, ModeKey, ModeReport, Usage};
+use figcraft_doc::{AssetCount, DetachCount, Document, ImportedRecord, NodeId, NodeKind, PublishedLibrary};
 
 use crate::live::{NetReply, NetRequest};
 use crate::{EngineError, Result, Session};
@@ -120,7 +120,11 @@ pub fn asset_usage(doc: &Document, library: &str) -> Option<AssetUsage> {
             *variables.entry(k).or_default() += 1;
         }
     }
-    Some(AssetUsage { file: doc.name.clone(), styles: most_used(styles), variables: most_used(variables) })
+    Some(AssetUsage {
+        file: doc.name.clone(),
+        styles: most_used(styles.into_iter().map(|(k, n)| (k.to_string(), n))),
+        variables: most_used(variables.into_iter().map(|(k, n)| (k.to_string(), n))),
+    })
 }
 
 /// How many times `doc` has inserted and detached `library`'s styles and variables, its totals;
@@ -129,7 +133,7 @@ pub fn asset_usage(doc: &Document, library: &str) -> Option<AssetUsage> {
 /// [`asset_action_reports`] splits them into batches an older server still accepts.
 pub fn asset_actions(doc: &Document, library: &str) -> Option<AssetActions> {
     let counts: Vec<_> = doc.libraries.asset_counts.iter().filter(|c| c.library == library).collect();
-    let totals = |n: fn(&figcraft_doc::AssetCount) -> u32| counts.iter().filter(|c| n(c) > 0).map(|c| (c.key.clone(), n(c))).collect();
+    let totals = |n: fn(&AssetCount) -> u32| counts.iter().filter(|c| n(c) > 0).map(|c| (c.key.clone(), n(c))).collect();
     (!counts.is_empty()).then(|| AssetActions { file: doc.name.clone(), inserted: totals(|c| c.inserted), detached: totals(|c| c.detached) })
 }
 
@@ -161,11 +165,31 @@ fn chunk_asset_actions(actions: AssetActions) -> Vec<AssetActions> {
 }
 
 /// `counts`, the most used first, at most [`MAX_ASSET_USAGE`].
-fn most_used(counts: BTreeMap<&str, u32>) -> Vec<(String, u32)> {
-    let mut list: Vec<(String, u32)> = counts.into_iter().map(|(k, n)| (k.to_string(), n)).collect();
+fn most_used<K>(counts: impl IntoIterator<Item = (K, u32)>) -> Vec<(K, u32)> {
+    let mut list: Vec<_> = counts.into_iter().collect();
     list.sort_by_key(|c| std::cmp::Reverse(c.1));
     list.truncate(MAX_ASSET_USAGE);
     list
+}
+
+/// How `doc` uses `library`'s variable modes: how many of its layers choose each one (as
+/// [`crate::library::library_modes`] counts them), and its totals of modes chosen and set back to
+/// automatic; `None` when it has none of the library's collections and counted none of their
+/// modes, so a file that stops choosing them still reports that.
+pub fn mode_report(doc: &Document, library: &str) -> Option<ModeReport> {
+    let libs = &doc.libraries;
+    let counts: Vec<_> = libs.mode_counts.iter().filter(|c| c.library == library).collect();
+    if counts.is_empty() && !libs.collections.iter().any(|r| r.library == library) {
+        return None;
+    }
+    let mut layers = BTreeMap::<ModeKey, u32>::new();
+    for ((local, mode), n) in crate::library::library_modes(doc) {
+        if let Some(r) = libs.collection_import(&local).filter(|r| r.library == library) {
+            *layers.entry((r.key.clone(), mode)).or_default() += n;
+        }
+    }
+    let totals = |n: fn(&AssetCount<ModeKey>) -> u32| most_used(counts.iter().filter(|c| n(c) > 0).map(|c| (c.key.clone(), n(c))));
+    Some(ModeReport { file: doc.name.clone(), layers: most_used(layers), inserted: totals(|c| c.inserted), detached: totals(|c| c.detached) })
 }
 
 /// How many instances of `library`'s components `doc` has detached, as its server keeps them;
@@ -307,6 +331,7 @@ impl Session {
                     detached(doc, &l.id).map(LibraryReq::ReportDetached),
                     inserted(doc, &l.id).map(LibraryReq::ReportInserted),
                     asset_usage(doc, &l.id).map(LibraryReq::ReportAssets),
+                    mode_report(doc, &l.id).map(LibraryReq::ReportModes),
                 ];
                 let asset_reports = asset_action_reports(doc, &l.id).into_iter().map(LibraryReq::ReportAssetActions);
                 let fetch = LibraryReq::Fetch { have, usage: Some(usage(doc, &l.id)) };

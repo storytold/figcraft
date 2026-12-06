@@ -224,6 +224,11 @@ pub struct Libraries {
     /// (reported like [`Self::detached`]), at most [`MAX_DETACH_COUNTS`] of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub asset_counts: Vec<AssetCount>,
+    /// How often this document has chosen each library variable mode on a layer and set it back
+    /// to automatic (reported like [`Self::detached`]), at most [`MAX_DETACH_COUNTS`] of them;
+    /// keyed by the collection's id in the library and the mode's id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mode_counts: Vec<AssetCount<(String, String)>>,
 }
 
 /// Most library components a document counts detaches for.
@@ -240,15 +245,31 @@ pub struct DetachCount {
     pub count: u32,
 }
 
-/// Inserts and detaches of one library style or variable in a document.
+/// Inserts and detaches of one library style or variable (or, in [`Libraries::mode_counts`],
+/// variable mode) in a document.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AssetCount {
+pub struct AssetCount<K = String> {
     /// The library's id.
     pub library: String,
     /// Its id in the library.
-    pub key: String,
+    pub key: K,
     pub inserted: u32,
     pub detached: u32,
+}
+
+/// Count `n` more inserts (or, with `detach`, detaches) of `key` of library `library` in `list`
+/// (one not counted yet is left out once [`MAX_DETACH_COUNTS`] are).
+fn count_n<K: PartialEq + Clone>(list: &mut Vec<AssetCount<K>>, library: &str, key: &K, detach: bool, n: u32) {
+    let at = list.iter().position(|c| c.library == library && c.key == *key);
+    let at = at.or_else(|| {
+        let room = list.len() < MAX_DETACH_COUNTS;
+        room.then(|| list.push(AssetCount { library: library.to_string(), key: key.clone(), inserted: 0, detached: 0 }))?;
+        Some(list.len() - 1)
+    });
+    if let Some(c) = at.and_then(|at| list.get_mut(at)) {
+        let total = if detach { &mut c.detached } else { &mut c.inserted };
+        *total = total.saturating_add(n);
+    }
 }
 
 /// Count one more instance of component `key` of library `library` in `list` (a component not
@@ -277,16 +298,13 @@ impl Libraries {
     /// Count `n` more inserts (or, with `detach`, detaches) of style or variable `key` of library
     /// `library` (one not counted yet is left out once [`MAX_DETACH_COUNTS`] are).
     pub fn count_asset(&mut self, library: &str, key: &str, detach: bool, n: u32) {
-        let at = self.asset_counts.iter().position(|c| c.library == library && c.key == key);
-        let at = at.or_else(|| {
-            let room = self.asset_counts.len() < MAX_DETACH_COUNTS;
-            room.then(|| self.asset_counts.push(AssetCount { library: library.to_string(), key: key.to_string(), inserted: 0, detached: 0 }))?;
-            Some(self.asset_counts.len() - 1)
-        });
-        if let Some(c) = at.and_then(|at| self.asset_counts.get_mut(at)) {
-            let total = if detach { &mut c.detached } else { &mut c.inserted };
-            *total = total.saturating_add(n);
-        }
+        count_n(&mut self.asset_counts, library, &key.to_string(), detach, n);
+    }
+
+    /// Count `n` more choices (or, with `detach`, settings back to automatic) of mode `mode` of
+    /// collection `collection` (its id in library `library`), as [`Self::count_asset`] counts.
+    pub fn count_mode(&mut self, library: &str, collection: &str, mode: &str, detach: bool, n: u32) {
+        count_n(&mut self.mode_counts, library, &(collection.to_string(), mode.to_string()), detach, n);
     }
 
     /// Whether nothing is enabled, kept or counted.
@@ -300,6 +318,7 @@ impl Libraries {
             && self.detached.is_empty()
             && self.inserted.is_empty()
             && self.asset_counts.is_empty()
+            && self.mode_counts.is_empty()
     }
 
     /// Serde helper: leave the field out of files that use no libraries.

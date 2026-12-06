@@ -995,6 +995,10 @@ pub(crate) fn rebind_paint_alpha(fills: &mut [Paint], strokes: &mut [Paint], fie
 
 /// `variable.setMode`: choose a collection's mode on frames (the page when none are given).
 pub fn set_mode(s: &mut Session, p: &Value) -> Result<Value> {
+    crate::library::counting_modes(s, matches!(p.get("mode"), Some(Value::Null)), |s| choose_mode(s, p))
+}
+
+fn choose_mode(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "variable.setMode";
     let c = req_string(cmd, p, "collection")?;
     let doc = s.doc()?;

@@ -297,6 +297,8 @@ impl Backend for Store {
             LibraryReq::Assets => self.library_assets(file).map_or_else(failed, LibraryReply::Assets),
             LibraryReq::ReportAssetActions(a) => self.report_asset_actions(file, a).map_or_else(failed, |()| LibraryReply::Noted),
             LibraryReq::AssetActions => self.library_asset_actions(file).map_or_else(failed, LibraryReply::AssetActions),
+            LibraryReq::ReportModes(r) => self.report_modes(file, r).map_or_else(failed, |()| LibraryReply::Noted),
+            LibraryReq::Modes => self.library_modes(file).map_or_else(failed, LibraryReply::Modes),
         }
     }
 

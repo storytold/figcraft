@@ -309,7 +309,11 @@ impl LiveLink for NetLink {
                 // A report's answer says nothing about the library (and an older server refuses it).
                 let report = matches!(
                     req,
-                    LibraryReq::ReportDetached(_) | LibraryReq::ReportInserted(_) | LibraryReq::ReportAssets(_) | LibraryReq::ReportAssetActions(_)
+                    LibraryReq::ReportDetached(_)
+                        | LibraryReq::ReportInserted(_)
+                        | LibraryReq::ReportAssets(_)
+                        | LibraryReq::ReportAssetActions(_)
+                        | LibraryReq::ReportModes(_)
                 );
                 let reply = manage::library(&link, req, &limits, CONNECT);
                 if !report {

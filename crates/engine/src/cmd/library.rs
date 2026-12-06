@@ -8,7 +8,7 @@ use std::sync::Arc;
 use figcraft_doc::{Document, ImportedComponent, ImportedRecord, LibraryLink, LibraryManifest, NodeId, PublishedLibrary, VariableId};
 use serde_json::{Value, json};
 
-use figcraft_collab::message::{AssetUsage, FileDetached, LibraryReply, LibraryReq, WeekActions};
+use figcraft_collab::message::{AssetUsage, FileDetached, LibraryReply, LibraryReq, ModeAnalytics, ModeKey, WeekActions};
 
 use super::CommandSpec;
 use crate::library::{
@@ -486,6 +486,7 @@ fn usage_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let asset_weeks = asset_week_rows(s, &link, since)?;
     let asset_actions = asset_period(asset_weeks.as_deref().unwrap_or_default());
+    let modes = mode_reports(s.library_request(&link, LibraryReq::Modes))?;
     let m = &lib.manifest;
     // Component → (instances, files using it, instances detached).
     let mut per: std::collections::BTreeMap<NodeId, (u64, u64, u64)> = std::collections::BTreeMap::new();
@@ -539,7 +540,52 @@ fn usage_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             let v = m.variable(id)?;
             Some(json!({"name": v.name, "collection": m.collection(&v.collection).map(|c| c.name.clone())}))
         }),
+        "modesKnown": modes.is_some(),
+        "modes": mode_rows(&lib.doc, modes.as_ref(), since),
+        "modeWeeks": modes.as_ref().map_or_else(Vec::new, |a| period_actions(&in_period(&a.weeks, since)).weeks),
     }))
+}
+
+/// The week rows of `weeks` overlapping a period from `since`.
+fn in_period<K: Clone>(weeks: &[WeekActions<K>], since: u64) -> Vec<WeekActions<K>> {
+    weeks.iter().filter(|w| w.week.saturating_add(7 * 86_400) > since).cloned().collect()
+}
+
+/// The variable modes the files report choosing, the most used first: each one's `id`, `name`,
+/// `collectionId`, `collection`, `layers`, `files`, and the times it was chosen (`insertions`) and
+/// set back to automatic (`detachments`) in the period from `since` (names from the library
+/// `lib`; none for a mode no longer published).
+fn mode_rows(lib: &Document, modes: Option<&ModeAnalytics>, since: u64) -> Vec<Value> {
+    let Some(modes) = modes else { return Vec::new() };
+    let actions = period_actions(&in_period(&modes.weeks, since));
+    let mut per = std::collections::BTreeMap::<&ModeKey, (u64, u64)>::new();
+    for (k, n) in modes.files.iter().flat_map(|f| &f.modes) {
+        let e = per.entry(k).or_default();
+        e.0 += u64::from(*n);
+        e.1 += 1;
+    }
+    for k in actions.per.keys() {
+        per.entry(k).or_default();
+    }
+    let mut rows: Vec<_> = per.into_iter().collect();
+    rows.sort_by_key(|r| std::cmp::Reverse(r.1.0));
+    let row = |((c, mode), (layers, files)): (&ModeKey, (u64, u64))| {
+        let coll = lib.variables.collection_by_id(c);
+        let name = coll.and_then(|x| x.modes.iter().find(|x| x.id == *mode)).map(|x| x.name.clone());
+        let (insertions, detachments) = actions.per.get(&(c.clone(), mode.clone())).copied().unwrap_or_default();
+        json!({"id": mode, "name": name, "collectionId": c, "collection": coll.map(|x| x.name.clone()),
+            "layers": layers, "files": files, "insertions": insertions, "detachments": detachments})
+    };
+    rows.into_iter().map(row).collect()
+}
+
+/// The variable mode reports, `None` from a server from before them.
+fn mode_reports(reply: Result<LibraryReply>) -> Result<Option<ModeAnalytics>> {
+    match reply {
+        Ok(LibraryReply::Modes(a)) => Ok(Some(a)),
+        Err(EngineError::Waiting) => Err(EngineError::Waiting),
+        _ => Ok(None),
+    }
 }
 
 /// The styles' and variables' weeks overlapping a period from `since`; `None` from a server from
@@ -602,19 +648,19 @@ fn asset_reports(reply: Result<LibraryReply>) -> Result<Option<Vec<AssetUsage>>>
 }
 
 /// A period's insertions and detachments: per component, in all, and week by week (ascending).
-struct PeriodActions {
-    per: std::collections::BTreeMap<NodeId, (u64, u64)>,
+struct PeriodActions<K = NodeId> {
+    per: std::collections::BTreeMap<K, (u64, u64)>,
     insertions: u64,
     detachments: u64,
     weeks: Vec<Value>,
 }
 
-fn period_actions(rows: &[WeekActions]) -> PeriodActions {
-    let mut per: std::collections::BTreeMap<NodeId, (u64, u64)> = std::collections::BTreeMap::new();
+fn period_actions<K: Ord + Clone>(rows: &[WeekActions<K>]) -> PeriodActions<K> {
+    let mut per: std::collections::BTreeMap<K, (u64, u64)> = std::collections::BTreeMap::new();
     let mut weeks: std::collections::BTreeMap<u64, (u64, u64)> = std::collections::BTreeMap::new();
     for r in rows {
         let (ins, det) = (u64::from(r.insertions), u64::from(r.detachments));
-        for e in [per.entry(r.component).or_default(), weeks.entry(r.week).or_default()] {
+        for e in [per.entry(r.component.clone()).or_default(), weeks.entry(r.week).or_default()] {
             e.0 += ins;
             e.1 += det;
         }
