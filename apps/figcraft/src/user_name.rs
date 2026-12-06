@@ -180,15 +180,32 @@ fn passwd_full_name() -> Option<String> {
     }
 }
 
-/// The full name in the entry of a `passwd` file (`name:password:UID:GID:GECOS:home:shell` lines)
-/// whose uid field reads exactly `uid`, as the system's own lookup reads it. The name is the
-/// GECOS field up to its first comma (the rest is office and phone numbers), with `&` standing for
-/// the entry's name capitalised, a BSD convention. `None` without an entry, with a full name that
-/// has nothing any cleaning could keep (empty, blanks, control characters), or with a *name* that
-/// isn't UTF-8: the office and phone fields behind the first comma are never read, so a Latin-1 in
-/// one of them keeps nothing.
+/// The index of the GECOS field in a `passwd` line, as `getpwuid` reads this platform's file. Linux
+/// and the other System V descendants use seven fields, `name:password:uid:gid:GECOS:home:shell`,
+/// so the name is field 4. The BSDs use ten, `name:password:uid:gid:class:change:expire:GECOS:home:shell`,
+/// where field 4 is the login *class* (`default`, `staff`) and the name is field 7; reading field 4
+/// there would sign comments with the class instead of the person.
+#[cfg(any(test, all(unix, not(target_os = "macos"), not(target_arch = "wasm32"))))]
+const fn gecos_field() -> usize {
+    if cfg!(any(target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")) { 7 } else { 4 }
+}
+
+/// The full name in the entry of a `passwd` file whose uid field reads exactly `uid`, as the
+/// system's own lookup reads it, taking the GECOS field at `gecos` (this platform's, from
+/// [`gecos_field`]). The name is the GECOS field up to its first comma (the rest is office and
+/// phone numbers), with `&` standing for the entry's name capitalised. `None` without an entry,
+/// with a full name that has nothing any cleaning could keep (empty, blanks, control characters),
+/// or with a *name* that isn't UTF-8: the office and phone fields behind the first comma are never
+/// read, so a Latin-1 in one of them keeps nothing.
 #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_arch = "wasm32"))))]
 fn full_name(passwd: &[u8], uid: &str) -> Option<String> {
+    full_name_at(passwd, uid, gecos_field())
+}
+
+/// [`full_name`] with the GECOS field named explicitly, so both the System V layout (field 4) and
+/// the BSD one (field 7) are tested on every host, not only where that layout is the real one.
+#[cfg(any(test, all(unix, not(target_os = "macos"), not(target_arch = "wasm32"))))]
+fn full_name_at(passwd: &[u8], uid: &str, gecos: usize) -> Option<String> {
     // As `getpwuid` reads the file: a line whose first character that is neither a space nor a tab is
     // `#` is a comment in the file, not an account, so it is skipped rather than matched. A
     // commented-out `#ada:x:1000:...` would otherwise answer for uid 1000 and outrank the live
@@ -205,7 +222,7 @@ fn full_name(passwd: &[u8], uid: &str) -> Option<String> {
     let account = std::str::from_utf8(entry.first()?).ok()?;
     // Only the part of GECOS before the first comma has to be UTF-8. The office and phone fields
     // behind it are never read, and a Latin-1 in one of them must not cost the person their name.
-    let gecos = entry.get(4)?;
+    let gecos = entry.get(gecos)?;
     let name = match gecos.iter().position(|&b| b == b',') {
         Some(comma) => &gecos[..comma],
         None => gecos,
@@ -301,7 +318,20 @@ fn answer_of(mut command: std::process::Command, what: &str) -> Option<String> {
         log::debug!("user name: {what} answered with more than {MAX_ANSWER_BYTES} bytes");
         return None;
     }
-    Some(String::from_utf8(answer).ok()?.trim().to_owned()).filter(|n| !n.is_empty())
+    id_full_name(&String::from_utf8(answer).ok()?)
+}
+
+/// The name `id -F` printed, or `None` when it named no real person. `id -F` prints the login name
+/// when the account has no real name and, when `getpwuid` finds no entry at all for the uid (a
+/// directory-service account the service does not answer for), the bare numeric uid. That number is
+/// not a name - saving it would sign the person's comments with it and, once saved, stop the next
+/// start from asking again - so output that is only ASCII digits is refused and the logon name
+/// takes its turn, as when the lookup fails. Blank output is refused for the same reason.
+#[cfg(any(target_os = "macos", test))]
+fn id_full_name(text: &str) -> Option<String> {
+    let name = text.trim();
+    let numeric_uid = !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit());
+    (!name.is_empty() && !numeric_uid).then(|| name.to_owned())
 }
 
 /// `word` with its first letter upper case (`ada` → `Ada`).
