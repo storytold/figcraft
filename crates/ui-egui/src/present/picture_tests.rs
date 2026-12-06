@@ -60,3 +60,17 @@ fn a_frame_filled_with_a_pattern_is_drawn_again_when_its_source_changes() {
     s.execute("node.set", &json!({"id": tile.0, "props": {"opacity": 0.5}})).unwrap();
     assert!(!same_picture(&before, s.doc().unwrap(), a), "the pattern's source changed: the frame shows it");
 }
+
+#[test]
+fn a_frame_that_snaps_to_a_sibling_is_drawn_again_when_the_sibling_moves_away() {
+    let mut s = figcraft_engine::Session::new();
+    // Its right edge sits on 100.4, where the next frame's left edge does: at scale 1 the edge is
+    // rounded to a whole pixel while they meet, and drawn at 100.4 once they don't.
+    let a = node(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100.4, "height": 50})).unwrap());
+    let b = node(&s.execute("frame.create", &json!({"x": 100.4, "y": 0, "width": 50, "height": 50})).unwrap());
+    let pixels = |d: &figcraft_doc::Document| figcraft_render::render_node(d, a, 1.0).map(|p| (p.width(), p.height(), p.data().to_vec()));
+    let before = s.doc().unwrap().clone();
+    s.execute("node.set", &json!({"id": b.0, "props": {"x": 300}})).unwrap();
+    assert_ne!(pixels(&before), pixels(s.doc().unwrap()), "the sibling's move changes how the frame is drawn");
+    assert!(!same_picture(&before, s.doc().unwrap(), a), "the frame's edge no longer snaps to the sibling: it is drawn again");
+}

@@ -98,6 +98,12 @@ pub fn pattern_sources_of(n: &Node) -> impl Iterator<Item = NodeId> + '_ {
     n.fills.iter().chain(&n.strokes).filter_map(pattern_source).chain(more.into_iter().flatten().filter_map(pattern_source))
 }
 
+/// What `n` lends a sibling's edge when the sibling snaps to it, so a frame drawn beside it depends
+/// on it: its box in its parent's space and whether it is opaque; None when it lends none.
+pub fn snap_edge_of(n: &Node) -> Option<(figcraft_geom::Rect, bool)> {
+    crate::draw::snap_edge(n)
+}
+
 /// Whether `n`'s look depends on where a render cuts it: grain effects (noise, texture) work on
 /// its pixels, which end at the cut (texture scatters pixels from across it).
 fn grainy(n: &Node) -> bool {

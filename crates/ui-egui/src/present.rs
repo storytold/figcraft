@@ -115,6 +115,8 @@ struct FrameTex {
     /// The document a whole-frame texture was drawn from: a later revision that draws the frame the
     /// same way keeps the texture ([`same_picture`]). None for a detail.
     doc: Option<Arc<Document>>,
+    /// The text layout generation the texture was drawn with (see [`layout_generation`]).
+    fonts: u64,
 }
 
 /// A transition in progress from a captured state to the current one.

@@ -328,7 +328,7 @@ impl Presenter {
         if !moving && !asked {
             let ask = super::detail::Ask { doc: doc.clone(), id, rect, scale: texture_scale_for(rect, px, side), time: t };
             let seq = self.detail_worker.get_or_insert_with(|| super::detail::DetailWorker::new(ctx)).submit(ask);
-            self.detail_asked = Some(super::detail::Asked { seq, id, key, bounds: rect });
+            self.detail_asked = Some(super::detail::Asked { seq, id, key, bounds: rect, fonts: figcraft_text::layout_generation() });
             self.take_detail(ctx);
         }
         self.detail.as_ref().filter(|(did, d)| *did == id && d.key.1 == key.1 && covers(&d.bounds)).map(|(_, d)| d.clone())
@@ -343,13 +343,13 @@ impl Presenter {
     }
 
     fn use_detail(&mut self, ctx: &egui::Context, answer: super::detail::Answer) {
-        let Some(super::detail::Asked { seq, id, key, bounds }) = self.detail_asked else { return };
+        let Some(super::detail::Asked { seq, id, key, bounds, fonts }) = self.detail_asked else { return };
         if answer.seq != seq {
             return;
         }
         self.detail = answer.image.map(|img| {
             let tex = ctx.load_texture(format!("present-detail-{}", id.0), img, egui::TextureOptions::LINEAR);
-            (id, FrameTex { key, tex, bounds, doc: None })
+            (id, FrameTex { key, tex, bounds, doc: None, fonts })
         });
     }
 
@@ -364,9 +364,13 @@ impl Presenter {
     pub(super) fn texture(&mut self, ctx: &egui::Context, doc: &Document, id: NodeId, px_scale: f64, now: f64) -> Option<FrameTex> {
         let (t, clock) = self.frame_clock(ctx, doc, id, now);
         let key = (self.rev, px_scale.to_bits(), clock.map_or(0, |c| c.0));
+        // Text drawn with fonts since added lays out differently. Read before the render, so a font
+        // that loads during it makes the texture stale rather than passing as current.
+        let fonts = figcraft_text::layout_generation();
         if let Some(cached) = self.textures.get_mut(&id)
             && cached.key.1 == key.1
             && cached.key.2 == key.2
+            && cached.fonts == fonts
             && (cached.key.0 == key.0 || cached.doc.as_deref().is_some_and(|old| same_picture(old, doc, id)))
         {
             // An edit elsewhere leaves the frame as it was: the texture stands, and the next edit is
@@ -378,7 +382,7 @@ impl Presenter {
         let pix = figcraft_render::render_node_at(doc, id, texture_scale(ctx, bounds, px_scale), t)?;
         let img = crate::render_worker::screen_image(&pix, doc.color_profile);
         let tex = ctx.load_texture(format!("present-{}", id.0), img, egui::TextureOptions::LINEAR);
-        let ft = FrameTex { key, tex, bounds, doc: Some(Arc::new(doc.clone())) };
+        let ft = FrameTex { key, tex, bounds, doc: Some(Arc::new(doc.clone())), fonts };
         self.textures.insert(id, ft.clone());
         Some(ft)
     }
@@ -404,6 +408,10 @@ pub(crate) fn same_picture(a: &Document, b: &Document, id: NodeId) -> bool {
             _ => return false,
         }
     }
+    // A chain longer than the walk has ancestors nobody compared.
+    if pa.is_some() || pb.is_some() {
+        return false;
+    }
     // A layer an edit didn't touch is the same shared node in both: no need to compare it.
     let same = |x: Option<&Node>, y: Option<&Node>| match (x, y) {
         (Some(x), Some(y)) => std::ptr::eq(x, y) || x == y,
@@ -415,6 +423,23 @@ pub(crate) fn same_picture(a: &Document, b: &Document, id: NodeId) -> bool {
     };
     if patterned(a, &sa) || patterned(b, &sb) {
         return false;
+    }
+    // A frame's edges snap to the sibling boxes that meet them (see `snapped_box`): such a sibling
+    // that moves, resizes or changes its fill or opacity changes the frame's pixels, though the frame
+    // didn't change. Only siblings within a unit of the frame can meet its edges (the snap tolerance
+    // is far smaller), so the others are left out.
+    if let Some((frame, _)) = a.node(id).and_then(figcraft_render::retained::snap_edge_of) {
+        let near = |e: Option<(figcraft_geom::Rect, bool)>| {
+            e.is_some_and(|(r, _)| r.x0 <= frame.x1 + 1.0 && r.x1 >= frame.x0 - 1.0 && r.y0 <= frame.y1 + 1.0 && r.y1 >= frame.y0 - 1.0)
+        };
+        let siblings = a.node(id).and_then(|n| n.parent).and_then(|p| a.node(p)).map_or(&[][..], |p| p.children.as_slice());
+        for c in siblings.iter().filter(|c| **c != id) {
+            let edge = |d: &Document| d.node(*c).and_then(figcraft_render::retained::snap_edge_of);
+            let (ea, eb) = (edge(a), edge(b));
+            if ea != eb && (near(ea) || near(eb)) {
+                return false;
+            }
+        }
     }
     sa.len() == sb.len() && sa.iter().zip(&sb).all(|(x, y)| x == y && same(a.node(*x), b.node(*y)))
 }
