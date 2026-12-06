@@ -10,7 +10,10 @@
 //! item: both sides changing different items of the list (or one adding items at its end) is no
 //! conflict, only the same item changed both ways or the list shortened on a side while the other
 //! changed it. Auto layout settings (a frame's and a child's) merge field by field: each field
-//! changed both ways is a conflict of its own, and the other fields merge. Values a file works out
+//! changed both ways is a conflict of its own, and the other fields merge. A text layer's
+//! characters merge character by character ([`text`]): edits of different parts of the text merge,
+//! with styled ranges and paragraph settings following their characters, and only edits of the
+//! same characters (or a setting changed both ways) conflict, as the whole text. Values a file works out
 //! for itself (a size or place auto layout gives a layer, text sizing to its characters, a value a
 //! layer in an instance takes from its main component) never conflict: the merged file works them
 //! out again from what they follow. Nothing that conflicts is merged until it is resolved: each
@@ -20,13 +23,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use figcraft_doc::{Document, Node, NodeId, NodeKind, Sizing, TextAutoResize};
+use figcraft_doc::{Document, Node, NodeId, NodeKind, Shared, Sizing, TextAutoResize};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::change::{Change, DocProp, Entry, Json, Prop};
 use crate::replica::{Mode, Positions, Replica, create_change};
 use crate::{Error, diff};
+
+mod text;
+
+#[cfg(test)]
+pub(crate) use text::edits_for_test;
 
 /// One side of a merge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,6 +227,21 @@ fn merged_list(base: &Document, key: &Key, b: Option<&Change>, m: Option<&Change
     }
     let o = prop.get(base.node(*id)?).ok()?;
     merge_items(o.0.as_array()?, bv.0.as_array()?, mv.0.as_array()?).map(|v| Json(Value::Array(v)))
+}
+
+/// Both sides' writes `b` and `m` of text layer `key`'s content (`kind`) merged character by
+/// character against the base ([`text::merge_text`]); `None` when `key` isn't a text layer's
+/// content on all three sides or the edits conflict.
+fn merged_text(base: &Document, key: &Key, b: Option<&Change>, m: Option<&Change>) -> Option<Json> {
+    let Key::Node(id, Prop::Kind) = key else { return None };
+    let (Some(Change::Set { value: bv, .. }), Some(Change::Set { value: mv, .. })) = (b, m) else { return None };
+    let as_text = |v: &Json| match v.read::<NodeKind>("kind") {
+        Ok(NodeKind::Text(t)) => Some(t),
+        _ => None,
+    };
+    let NodeKind::Text(o) = &base.node(*id)?.kind else { return None };
+    let merged = text::merge_text(o, &*as_text(bv)?, &*as_text(mv)?)?;
+    Json::of(&NodeKind::Text(Shared::from(merged))).ok()
 }
 
 /// Layer properties whose fields merge one by one: auto layout settings, a frame's (`layout`) and
@@ -415,11 +438,12 @@ pub fn plan(base: &Document, branch: &Document, main: &Document) -> Result<Plan,
             derived.insert(k);
             continue;
         }
-        if let Some(value) = merged_list(base, &k, only(&bi, &bc), only(mi, &mc)) {
+        let (bw, mw) = (only(&bi, &bc), only(mi, &mc));
+        if let Some(value) = merged_list(base, &k, bw, mw).or_else(|| merged_text(base, &k, bw, mw)) {
             lists.push((bi, mi.clone(), value));
             continue;
         }
-        match (&k, merged_fields(base, &k, only(&bi, &bc), only(mi, &mc))) {
+        match (&k, merged_fields(base, &k, bw, mw)) {
             (_, Some(f)) if f.branch.is_empty() => lists.push((bi, mi.clone(), Json(Value::Object(f.merged)))),
             (Key::Node(id, prop), Some(f)) => {
                 for name in f.branch.keys() {
