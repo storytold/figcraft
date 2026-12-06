@@ -496,27 +496,41 @@ pub fn current() -> Option<Arc<Roots>> {
 
 thread_local! {
     static AUTOMATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BY_PERSON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with the thread-local `flag` set, putting the outer value back, also when `f` panics.
+fn with_flag<R>(flag: &'static std::thread::LocalKey<std::cell::Cell<bool>>, f: impl FnOnce() -> R) -> R {
+    struct Restore(&'static std::thread::LocalKey<std::cell::Cell<bool>>, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            self.0.with(|a| a.set(self.1));
+        }
+    }
+    let _restore = Restore(flag, flag.with(|a| a.replace(true)));
+    f()
 }
 
 /// Run `f` as a request from outside the person's own hands: the control channel (`--control`,
 /// `--attach`), an agent in the open window, the in-app agent. What only the person may choose
-/// ([`automated`]) is refused inside it, with or without automation roots.
+/// ([`automated`]) is refused inside it, with or without automation roots, also within
+/// [`by_person`].
 pub fn from_automation<R>(f: impl FnOnce() -> R) -> R {
-    /// Puts the outer value back, also when `f` panics.
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            AUTOMATED.with(|a| a.set(self.0));
-        }
-    }
-    let _restore = Restore(AUTOMATED.with(|a| a.replace(true)));
-    f()
+    with_flag(&AUTOMATED, f)
+}
+
+/// Run `f` as the person's own input in the window (their pointer and keys), which a window
+/// started with automation roots confines too: there the roots alone don't make it automation, so
+/// the person still changes what only they may choose. [`from_automation`] inside it still counts.
+pub fn by_person<R>(f: impl FnOnce() -> R) -> R {
+    with_flag(&BY_PERSON, f)
 }
 
 /// Whether this thread runs a request from automation now ([`from_automation`]) or confined to
-/// automation roots: then nothing may grant agents more, such as letting them into the window.
+/// automation roots outside the person's own input ([`by_person`]): then nothing may grant agents
+/// more, such as letting them into the window.
 pub fn automated() -> bool {
-    AUTOMATED.with(std::cell::Cell::get) || current().is_some()
+    AUTOMATED.with(std::cell::Cell::get) || (current().is_some() && !BY_PERSON.with(std::cell::Cell::get))
 }
 
 /// Why this thread's work may not reach the network now, if it may not (#1095): the automation

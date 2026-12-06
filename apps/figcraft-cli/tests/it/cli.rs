@@ -324,13 +324,23 @@ fn plain_mcp_takes_the_window_route_once_agents_are_allowed_in_the_app() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        writeln!(child.stdin.as_mut().unwrap(), r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-06-18"}}}}"#)
-            .unwrap();
+        // A refused start may exit before reading: the write can then fail with a broken pipe.
+        let written = writeln!(
+            child.stdin.as_mut().unwrap(),
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-06-18"}}}}"#
+        );
         drop(child.stdin.take());
-        child.wait_with_output().unwrap()
+        let out = child.wait_with_output().unwrap();
+        if out.status.success() {
+            written.unwrap();
+        }
+        out
     };
     let refused = plain(&d);
     assert_eq!(refused.status.code(), Some(2), "nothing allowed: a headless session, which needs both roots");
+
+    std::fs::write(d.join("state.json"), r#"{"prefs":{"agents":{"controlPort":7979}}}"#).unwrap();
+    assert_eq!(plain(&d).status.code(), Some(2), "a saved Control Port alone is no consent");
 
     std::fs::write(d.join("state.json"), r#"{"prefs":{"connectAgents":true}}"#).unwrap();
     let out = plain(&d);

@@ -1091,10 +1091,11 @@ pub struct FigApp {
     pub(crate) control_input_roots: Option<Arc<figcraft_engine::file_access::Roots>>,
     /// Those roots while a frame applies the batch ([`windows::guard`] confines it to them).
     pub(crate) applied_roots: Option<Arc<figcraft_engine::file_access::Roots>>,
-    /// Frames after one that applied a control-channel pointer press or release: egui may finish
-    /// that click a frame later (a press and release in one batch), so these frames still count as
-    /// automation ([`windows::guard`]) and nothing only the person may choose can be ticked by it.
-    pub(crate) synthetic_tail: u8,
+    /// The viewport and the number of its frames after one that applied a control-channel pointer
+    /// press or release: egui may finish that click a frame later (a press and release in one
+    /// batch), so these frames of that viewport still count as automation ([`windows::guard`]) and
+    /// nothing only the person may choose can be ticked by it.
+    pub(crate) synthetic_tail: Option<(egui::ViewportId, u8)>,
     /// The viewport whose batch this frame took into its raw input (`applied_input`/`applied_acks`).
     pub(crate) applied_frame: Option<egui::ViewportId>,
     /// Monotonic time for background work and capture deadlines.

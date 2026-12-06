@@ -185,10 +185,15 @@ pub struct Prefs {
     pub agent_servers: Vec<String>,
     /// Without the suite's `AI-MCP` flag, the person lets agents into the open window (`pref.agents`
     /// `connectAgents`, the Agents page of Preferences; saved as `connectAgents`, the key PhotoCraft
-    /// saves it under). `None` when never set: [`agents_consent`] then reads a usable Control Port
-    /// as on, PhotoCraft's migration. With the flag the ArtCraft Launcher's switch decides instead.
+    /// saves it under). `None` when never set, which is off ([`agents_consent`]): a saved Control
+    /// Port is never consent. With the flag the ArtCraft Launcher's switch decides instead.
     #[serde(rename = "connectAgents", skip_serializing_if = "Option::is_none", deserialize_with = "read_connect_agents")]
     pub connect_agents: Option<bool>,
+    /// Whether this run changed `connect_agents` (`pref.agents`), not kept: otherwise the desktop
+    /// app's save keeps the choice already saved, so another app window's older copy never brings
+    /// back consent the person took back elsewhere.
+    #[serde(skip)]
+    pub connect_agents_changed: bool,
 }
 
 /// Reads `connectAgents`; anything but true or false reads as never set.
@@ -201,12 +206,11 @@ fn read_connect_agents<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::R
 pub use craft_control::agents::{AgentSettings, WhenAppClosed};
 
 /// The person's own consent to agents in the open window, which counts only without the suite's
-/// `AI-MCP` flag (`craft_control::agents::agents_allowed`'s `legacy`), as PhotoCraft reads its
-/// `connectAgents`: the saved choice when there is one (`connect`), else on only for a usable saved
-/// Control Port (1-65535; the migration of a port saved before the choice existed). Off by default.
-/// Allow Agent Control off still refuses agents, in the shared link.
-pub fn agents_consent(connect: Option<bool>, a: &AgentSettings) -> bool {
-    connect.unwrap_or_else(|| (1..=u32::from(u16::MAX)).contains(&a.control_port))
+/// `AI-MCP` flag (`craft_control::agents::agents_allowed`'s `legacy`): on only when the person
+/// saved `connectAgents` as true; never set is off, whatever Control Port is saved. Allow Agent
+/// Control off still refuses agents, in the shared link.
+pub fn agents_consent(connect: Option<bool>) -> bool {
+    connect == Some(true)
 }
 
 fn is_default_agents(a: &AgentSettings) -> bool {
@@ -275,6 +279,7 @@ impl Default for Prefs {
             agents: AgentSettings::default(),
             agent_servers: Vec::new(),
             connect_agents: None,
+            connect_agents_changed: false,
         }
     }
 }

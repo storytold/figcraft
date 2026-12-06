@@ -207,7 +207,7 @@ fn mcp_plan(a: &McpArgs, allowed: &dyn Fn(&std::path::Path) -> bool) -> CliResul
                 timeout,
                 launch,
                 when_closed: a.when_closed,
-                consent: Box::new(live::allowed),
+                consent: Box::new(live::allows),
             }))
         }
         _ => Ok(McpPlan::Headless(mcp_roots(&a.roots, &a.automation_allow_servers)?)),

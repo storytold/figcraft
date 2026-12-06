@@ -337,4 +337,24 @@ fn a_simulated_click_cannot_tick_the_consent() {
     frame(&mut app, vec![egui::Event::PointerMoved(p), button(true), button(false)]);
     frame(&mut app, vec![]);
     assert_eq!(app.session.prefs.connect_agents, Some(true), "the person's own click ticks it");
+    // A window started with automation roots confines the person's own frames too, but they stay
+    // the person's: the same click unticks it there.
+    app.automation_roots = Some(Arc::new(Roots::none()));
+    frame(&mut app, vec![egui::Event::PointerMoved(p), button(true), button(false)]);
+    frame(&mut app, vec![]);
+    assert_eq!(app.session.prefs.connect_agents, Some(false), "the person's click in a window started with roots");
+}
+
+// The frames that may still finish a simulated click are the frames of the window it was sent
+// to: another window's frames don't end them early.
+#[test]
+fn another_windows_frames_leave_a_simulated_clicks_frames() {
+    let ctx = crate::framework::headless_context();
+    let mut app = FigApp::new(Session::new(), Box::new(NoServices));
+    let other = crate::windows::viewport(7);
+    app.synthetic_tail = Some((other, 2));
+    for i in 1..=4 {
+        guarded_frame(&ctx, &mut app, vec![], f64::from(i) / 60.0);
+    }
+    assert!(app.synthetic_tail.is_some_and(|(viewport, _)| viewport == other), "still counted for the other window");
 }

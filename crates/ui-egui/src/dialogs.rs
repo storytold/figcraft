@@ -464,7 +464,7 @@ fn agent_settings(app: &mut FigApp, ctx: &Context) {
         return;
     }
     let settings = app.session.prefs.agents.clone();
-    let consent = figcraft_engine::agents_consent(app.session.prefs.connect_agents, &settings);
+    let consent = figcraft_engine::agents_consent(app.session.prefs.connect_agents);
     let mut next_consent = None;
     // A list the command refused stays in the field to be corrected, rather than going back to the saved one.
     let refused = egui::Id::unique("agent_servers_refused");

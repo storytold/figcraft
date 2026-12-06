@@ -143,6 +143,32 @@ fn a_second_window_quitting_keeps_the_first_ones_recent_files() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Two app windows: one that still holds the person's earlier consent to agents doesn't bring it
+/// back when it saves after the other took it back; a window that changes it itself keeps its own.
+#[test]
+fn a_stale_window_never_restores_agent_consent() {
+    use crate::services::write_prefs;
+    let dir = root("consent");
+    let window = || {
+        let mut s = Session::empty();
+        s.prefs = Desktop::load_from(Some(dir.clone()), Arc::new(Mutex::new(None))).prefs.unwrap_or_default();
+        s
+    };
+    let saved = || window().prefs.connect_agents;
+    write_prefs(&dir, &figcraft_engine::Prefs { connect_agents: Some(true), connect_agents_changed: true, ..Default::default() });
+    let (stale, mut other) = (window(), window());
+    other.execute("pref.agents", &json!({"connectAgents": false})).unwrap();
+    write_prefs(&dir, &other.prefs);
+    write_prefs(&dir, &stale.prefs);
+    assert_eq!(saved(), Some(false), "the later refusal stays");
+
+    let mut again = window();
+    again.execute("pref.agents", &json!({"connectAgents": true})).unwrap();
+    write_prefs(&dir, &again.prefs);
+    assert_eq!(saved(), Some(true), "the window's own change is kept");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #1290: the Linux portal opens every dialog where it likes, so the app keeps the folder itself.
 #[test]
 fn the_next_dialog_starts_in_the_folder_of_the_last_pick() {

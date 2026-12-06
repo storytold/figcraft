@@ -117,7 +117,7 @@ fn the_consent_is_a_named_checkbox_that_keeps_the_choice() {
     let node = checkbox(&mut h);
     assert_eq!(node.toggled(), Some(Toggled::False), "off by default");
     assert!(node.supports_action(Action::Focus), "the keyboard reaches it");
-    let consent = |h: &Harness| figcraft_engine::agents_consent(h.app.session.prefs.connect_agents, &h.app.session.prefs.agents);
+    let consent = |h: &Harness| figcraft_engine::agents_consent(h.app.session.prefs.connect_agents);
     assert!(!consent(&h));
     let b = node.bounds().expect("where it is drawn");
     h.click(egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32));

@@ -67,32 +67,31 @@ fn utc(secs: u64) -> String {
 /// The file the app keeps its preferences in, in its settings folder (`apps/figcraft/src/services.rs`).
 const STATE_FILE: &str = "state.json";
 
-/// The agent settings saved in `dir` (the app's `prefs.agents`, set in Preferences); the defaults
-/// when nothing is saved or the file can't be read: the CLI doesn't fail over the app's settings.
-pub fn agent_settings(dir: &Path) -> AgentSettings {
-    std::fs::read_to_string(dir.join(STATE_FILE))
+/// What the app saved in `dir`, read once: the person's own consent (`prefs.connectAgents`, read
+/// with [`figcraft_engine::agents_consent`]: off unless saved as true) and the agent settings
+/// (`prefs.agents`, set in Preferences). Off and the defaults when nothing is saved or the file
+/// can't be read: the CLI doesn't fail over the app's settings.
+pub fn saved(dir: &Path) -> (bool, AgentSettings) {
+    let prefs = std::fs::read_to_string(dir.join(STATE_FILE))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|state| serde_json::from_value(state.get("prefs")?.get("agents")?.clone()).ok())
-        .unwrap_or_default()
+        .and_then(|mut state| state.get_mut("prefs").map(Value::take))
+        .unwrap_or(Value::Null);
+    let consent = figcraft_engine::agents_consent(prefs.get("connectAgents").and_then(Value::as_bool));
+    let settings = prefs.get("agents").and_then(|a| serde_json::from_value(a.clone()).ok()).unwrap_or_default();
+    (consent, settings)
 }
 
-/// The person's own consent saved in `dir` (the app's `prefs.connectAgents`, read with
-/// [`figcraft_engine::agents_consent`]: a usable saved Control Port stands in when it was never
-/// set); off when nothing is saved or the file can't be read.
-pub fn consent(dir: &Path) -> bool {
-    let connect = std::fs::read_to_string(dir.join(STATE_FILE))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|state| state.get("prefs")?.get("connectAgents")?.as_bool());
-    figcraft_engine::agents_consent(connect, &agent_settings(dir))
+/// Whether agents may use FigCraft now, given the person's own `consent` saved in the app
+/// ([`saved`]): with the suite's `AI-MCP` flag the launcher's switch decides, without it that
+/// consent, the same rule the window follows.
+pub fn allows(consent: bool) -> bool {
+    agents::agents_allowed(agents::mcp_flag(), agents::launcher_allows(LAUNCHER_APP_ID), consent)
 }
 
-/// Whether agents may use FigCraft now, given its settings folder `dir`: with the suite's `AI-MCP`
-/// flag the launcher's switch, without it the person's own consent in the app ([`consent`]), the
-/// same rule the window follows.
+/// [`allows`] with the consent saved in the settings folder `dir`.
 pub fn allowed(dir: &Path) -> bool {
-    agents::agents_allowed(agents::mcp_flag(), agents::launcher_allows(LAUNCHER_APP_ID), consent(dir))
+    allows(saved(dir).0)
 }
 
 type WindowRoute = Arc<Mutex<Attached>>;
@@ -136,8 +135,9 @@ pub struct Options {
     /// `--when-closed`: what a call does while agents may use FigCraft but it is closed; `None`:
     /// the app's *When FigCraft is closed* setting.
     pub when_closed: Option<WhenAppClosed>,
-    /// What the person allows, given the app's settings folder, read before every call.
-    pub consent: Box<dyn Fn(&Path) -> bool + Send + Sync>,
+    /// What the person allows, given their own consent saved in the app ([`saved`], read before
+    /// every call together with the agent settings).
+    pub consent: Box<dyn Fn(bool) -> bool + Send + Sync>,
 }
 
 /// The MCP backend that routes each call ([`Options`]).
@@ -154,7 +154,10 @@ impl LiveBackend {
         let mut cfg = LiveConfig::new(
             APP_NAME,
             config_dir,
-            move |dir: &Path| Consent::new(consent(dir), agent_settings(dir)),
+            move |dir: &Path| {
+                let (saved_consent, settings) = saved(dir);
+                Consent::new(consent(saved_consent), settings)
+            },
             move |w: &Window| {
                 let a =
                     Attached::signed_in(&w.addr(), w.token.clone()).map_err(|e| format!("can't reach the FigCraft window at {}: {e}", w.addr()))?;

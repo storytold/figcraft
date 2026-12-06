@@ -315,13 +315,16 @@ fn pref_agents(s: &mut Session, p: &Value) -> Result<Value> {
         }
         s.prefs.agents = next;
         s.prefs.agent_servers = servers;
-        s.prefs.connect_agents = connect;
+        if connect != s.prefs.connect_agents {
+            s.prefs.connect_agents = connect;
+            s.prefs.connect_agents_changed = true;
+        }
         // Kept at once: `figcraft-cli mcp` reads them from the saved preferences.
         s.prefs_unsaved = true;
     }
     let mut answer = serde_json::to_value(&s.prefs.agents).map_err(|e| bad(CMD, e.to_string()))?;
     answer["allowedServers"] = json!(s.prefs.agent_servers);
-    answer["connectAgents"] = json!(crate::agents_consent(s.prefs.connect_agents, &s.prefs.agents));
+    answer["connectAgents"] = json!(crate::agents_consent(s.prefs.connect_agents));
     Ok(answer)
 }
 
@@ -861,22 +864,25 @@ mod pref_agents_tests {
     }
 
     // Without the AI-MCP flag the person lets agents into the open window (`connectAgents`), off by
-    // default; a usable Control Port saved without the choice reads as on (PhotoCraft's
-    // migration), and a saved choice wins. Only the person changes it, never an agent.
+    // default: a saved Control Port is never consent, and a port edit doesn't turn it on. Only the
+    // person changes it, never an agent.
     #[test]
-    fn the_persons_consent_reads_as_photocraft_reads_it() {
+    fn only_the_persons_saved_choice_lets_agents_in() {
         let consent = |text: &str| {
             let p: crate::Prefs = serde_json::from_str(text).unwrap();
-            crate::agents_consent(p.connect_agents, &p.agents)
+            crate::agents_consent(p.connect_agents)
         };
         assert!(!consent("{}"), "off by default");
-        assert!(!consent(r#"{"agents":{"controlPort":0}}"#), "any free port is no consent");
-        assert!(consent(r#"{"agents":{"controlPort":7878}}"#), "a saved port from before the choice");
-        assert!(!consent(r#"{"agents":{"controlPort":7878},"connectAgents":false}"#), "a saved choice wins");
+        assert!(!consent(r#"{"agents":{"controlPort":7878}}"#), "a saved port is no consent");
+        assert!(!consent(r#"{"agents":{"controlPort":7878},"connectAgents":false}"#), "a saved refusal");
         assert!(consent(r#"{"connectAgents":true}"#));
         assert!(!consent(r#"{"connectAgents":"yes"}"#), "not a choice");
 
         let mut s = Session::new();
+        let port = s.execute("pref.agents", &json!({"controlPort": 7979})).unwrap();
+        assert_eq!(port["connectAgents"], false, "a port edit is no consent");
+        assert!(!s.prefs.connect_agents_changed);
+        s.execute("pref.agents", &json!({"controlPort": 0})).unwrap();
         let agent = Arc::new(Roots::none());
         assert!(confined(Some(&agent), || s.execute("pref.agents", &json!({"connectAgents": true}))).is_err(), "an agent can't let itself in");
         let control = crate::file_access::from_automation(|| s.execute("pref.agents", &json!({"connectAgents": true, "controlPort": 7979})));
@@ -885,8 +891,18 @@ mod pref_agents_tests {
         assert_eq!(s.prefs.connect_agents, None);
         let set = s.execute("pref.agents", &json!({"connectAgents": true})).unwrap();
         assert_eq!(set["connectAgents"], true);
+        assert!(s.prefs.connect_agents_changed, "this run's choice, which the save keeps");
         let saved = serde_json::to_value(&s.prefs).unwrap();
         assert_eq!(saved["connectAgents"], true, "saved under PhotoCraft's key");
+        // In a window started with automation roots the person's own input is confined too, and
+        // still theirs; a control request inside it is not.
+        let mine = confined(Some(&agent), || crate::file_access::by_person(|| s.execute("pref.agents", &json!({"connectAgents": false}))));
+        assert!(mine.is_ok(), "the person takes it back in a window with roots");
+        let sent = confined(Some(&agent), || {
+            crate::file_access::by_person(|| crate::file_access::from_automation(|| s.execute("pref.agents", &json!({"connectAgents": true}))))
+        });
+        assert!(sent.is_err(), "a control request in that window can't let agents in");
+        assert_eq!(s.prefs.connect_agents, Some(false));
     }
 
     // The servers agents may reach are the person's too, and never carry a key.
