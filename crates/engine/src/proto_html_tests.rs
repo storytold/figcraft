@@ -212,6 +212,33 @@ fn overlays_anchored_to_their_layer_and_of_hidden_frames() {
     assert!(r["warnings"].to_string().contains("hidden or empty"));
 }
 
+#[test]
+fn overlays_and_their_links_stop_at_the_screen_edge() {
+    let mut s = Session::new();
+    let home = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+    let menu = idv(&ex(&mut s, "frame.create", json!({"x": 300, "y": 0, "width": 100, "height": 100})));
+    let open = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10, "parent": home})));
+    let inside = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20, "parent": menu})));
+    let edge = idv(&ex(&mut s, "shape.rectangle", json!({"x": 40, "y": 40, "width": 20, "height": 20, "parent": menu})));
+    let past = idv(&ex(&mut s, "shape.rectangle", json!({"x": 60, "y": 60, "width": 20, "height": 20, "parent": menu})));
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": open, "action": {"type": "openOverlay", "dest": menu, "position": "manual", "offset": [150, 150]}}),
+    );
+    for id in [inside, edge, past] {
+        ex(&mut s, "proto.interaction.add", json!({"id": id, "action": {"type": "closeOverlay"}}));
+    }
+
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    assert!(html.contains(".o{position:absolute;inset:0;overflow:hidden}"), "the overlay is cut at the screen's edge");
+    let o0 = layer(screen(&html, 0), 0);
+    assert!(o0.contains("style=\"left:75.000%;top:75.000%;width:50.000%;height:50.000%\""), "half past the edge: {o0}");
+    assert_eq!(o0.matches("href=\"#x\"").count(), 2, "a link wholly past the edge is left out: {o0}");
+    assert!(o0.contains("style=\"left:0.000%;top:0.000%;width:20.000%;height:20.000%\""), "a link on the screen stays whole: {o0}");
+    assert!(o0.contains("style=\"left:40.000%;top:40.000%;width:10.000%;height:10.000%\""), "a link across the edge stops there: {o0}");
+}
+
 /// The exported script, played by `tests/proto_html_overlay.js` in Node: clicks and focus open and
 /// close overlays, and nothing under the top one can be clicked or tabbed to. Skipped without Node.
 #[test]

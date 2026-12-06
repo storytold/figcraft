@@ -107,7 +107,14 @@ impl Export<'_> {
         let doc = self.doc;
         let (w, h) = (area.width(), area.height());
         let mut s = String::new();
+        let to_screen = at.origin() - area.origin();
         for (node, r) in crate::proto_run::hotspots(doc, root) {
+            // An overlay shows only on its screen (see `.o`), and so do its links: past the edge
+            // they are neither drawn nor reachable with the keyboard.
+            let r = if chain.is_empty() { r } else { (r + to_screen).intersect(screen) - to_screen };
+            if r.width() <= 0.0 || r.height() <= 0.0 {
+                continue;
+            }
             let Some(link) = link_of(doc, node, &self.index, &mut self.left_out) else { continue };
             let target = if matches!(link, Link::Url { new_tab: true, .. }) { " target=\"_blank\" rel=\"noopener noreferrer\"" } else { "" };
             let href = match link {
@@ -116,7 +123,7 @@ impl Export<'_> {
                 Link::Back => "javascript:if(history.state)history.back()".into(),
                 Link::Url { url, .. } => attr_escape(&url),
                 Link::CloseOverlay => "#x".into(),
-                Link::Overlay(o) => match self.overlay(&o, r + (at.origin() - area.origin()), screen, chain, layers)? {
+                Link::Overlay(o) => match self.overlay(&o, r + to_screen, screen, chain, layers)? {
                     Some(n) => format!("#o{n}"),
                     None => continue,
                 },
@@ -232,7 +239,7 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
          html,body{{margin:0;height:100%}}body{{display:flex;align-items:center;justify-content:center;overflow:hidden;background:{}}}\
          .s{{display:none;position:relative;flex:none}}.s:target,.start{{display:block}}.s:target~.start{{display:none}}\
          .s img{{display:block;width:100%;height:100%}}.s a{{position:absolute}}.s a:focus-visible{{outline:2px solid #0d99ff;outline-offset:2px}}\
-         .o{{position:absolute;inset:0}}.d{{position:absolute}}.d:focus{{outline:none}}.i{{position:absolute;inset:0;background-size:100% 100%}}{images}\
+         .o{{position:absolute;inset:0;overflow:hidden}}.d{{position:absolute}}.d:focus{{outline:none}}.i{{position:absolute;inset:0;background-size:100% 100%}}{images}\
          </style></head><body>{body}<script>{NAV_SCRIPT}</script></body></html>",
         attr_escape(&doc.name),
         background.to_css_hex()
