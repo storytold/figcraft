@@ -55,3 +55,14 @@ fn a_flattened_layer_is_filled_where_its_shapes_meet_under_an_inside_stroke() {
         assert_eq!((p.red(), p.alpha()), (255, 255), "the fill shows where an edge lies under the other shape, at y {y}");
     }
 }
+
+#[test]
+fn a_flattened_layer_drops_per_side_weights_it_cannot_draw() {
+    let mut s = Session::new();
+    let r = made(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100}));
+    s.execute("node.set", &json!({"id": r, "props": {"stroke": "#000000", "strokeWeight": 4, "strokeSides": [0, 0, 10, 0]}})).unwrap();
+    let v = made(&mut s, "vector.flatten", json!({"ids": [r]}));
+    let stroke = &s.doc().unwrap().node(v).unwrap().stroke;
+    // A vector draws one weight all round; keeping the sides would show weights the canvas ignores (#3086).
+    assert_eq!((stroke.sides, stroke.weight), (None, 4.0));
+}
