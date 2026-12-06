@@ -20,19 +20,22 @@ const OTHER: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba98765
 
 /// A FigCraft window's agents channel: a connection signs in with `token` (the framework's
 /// handshake, as the app's `AgentLink` server takes it), then every request is answered with
-/// `{"from": "window", "method": …}`.
-fn fake_window(token: &'static str) -> u16 {
+/// `{"from": "window", "method": …}`; `agent.folders` also says the window confines its requests
+/// to `folder`.
+fn fake_window(token: &'static str, folder: &Path) -> u16 {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
+    let roots = json!({"read": [folder], "write": [folder]});
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            std::thread::spawn(move || serve(stream, token));
+            let roots = roots.clone();
+            std::thread::spawn(move || serve(stream, token, roots));
         }
     });
     port
 }
 
-fn serve(stream: TcpStream, token: &str) {
+fn serve(stream: TcpStream, token: &str, roots: Value) {
     use craft_automation::security::{AuthStep, ServerHandshake};
     let mut out = stream.try_clone().unwrap();
     let mut handshake = ServerHandshake::new();
@@ -49,7 +52,12 @@ fn serve(stream: TcpStream, token: &str) {
             continue;
         }
         let v: Value = serde_json::from_str(&line).unwrap();
-        let _ = writeln!(out, "{}", json!({"id": v["id"], "ok": true, "result": {"from": "window", "method": v["method"]}}));
+        let mut result = json!({"from": "window", "method": v["method"]});
+        if v["method"] == "agent.folders" {
+            result["confined"] = json!(true);
+            result["roots"] = roots.clone();
+        }
+        let _ = writeln!(out, "{}", json!({"id": v["id"], "ok": true, "result": result}));
     }
 }
 
@@ -66,13 +74,8 @@ fn publish(dir: &Path, port: u16, token: &str) {
     agents::write_connection(dir, &Connection::new(port, file, "FigCraft")).unwrap();
 }
 
-/// Options confined to `dir`, with the app's agent folders saved inside it unless a test saved its
-/// own preferences first.
+/// Options confined to `dir`.
 fn options(dir: &Path, allowed: bool) -> Options {
-    if !dir.join("state.json").exists() {
-        let prefs = json!({"prefs": {"agents": {"readRoot": dir, "writeRoot": dir}}});
-        std::fs::write(dir.join("state.json"), prefs.to_string()).unwrap();
-    }
     let root = [dir.to_string_lossy().into_owned()];
     Options {
         config_dir: dir.to_path_buf(),
@@ -92,7 +95,7 @@ fn options(dir: &Path, allowed: bool) -> Options {
 #[test]
 fn a_call_goes_to_the_open_window_with_its_token() {
     let dir = folder("window");
-    publish(&dir, fake_window(TOKEN), TOKEN);
+    publish(&dir, fake_window(TOKEN, &dir), TOKEN);
     let mut backend = LiveBackend::new(options(&dir, true));
     assert!(!backend.has_ui(), "nothing resolved yet");
     let reply = backend.call("document.inspect", json!({})).unwrap();
@@ -101,31 +104,29 @@ fn a_call_goes_to_the_open_window_with_its_token() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// Rule 18: a window whose agent folders lie outside the command's roots gets no call, and the call
-// says why; once they lie inside, calls go through.
+// Rule 18: a window that confines its requests to folders outside the command's roots, as it
+// reports them itself (its agent folders, or the roots the app was started with), gets no call,
+// and the call says why; a window inside them gets it.
 #[test]
-fn a_window_with_agent_folders_outside_the_roots_gets_no_call() {
+fn a_window_with_folders_outside_the_roots_gets_no_call() {
     let dir = folder("outside");
     let (inside, outside) = (dir.join("roots"), dir.join("elsewhere"));
     for f in [&inside, &outside] {
         std::fs::create_dir_all(f).unwrap();
     }
-    let save = |read: &Path, write: &Path| {
-        let prefs = json!({"prefs": {"agents": {"readRoot": read, "writeRoot": write}}});
-        std::fs::write(dir.join("state.json"), prefs.to_string()).unwrap();
-    };
-    publish(&dir, fake_window(TOKEN), TOKEN);
     let root = [inside.to_string_lossy().into_owned()];
-    let mut o = options(&dir, true);
-    o.roots = Roots::new(&root, &root).unwrap();
-    let mut backend = LiveBackend::new(o);
-    for (read, write) in [(&outside, &inside), (&inside, &outside)] {
-        save(read, write);
-        let error = backend.call("document.inspect", json!({})).unwrap_err();
-        assert!(error.contains("aren't inside"), "{error}");
+    let backend = |window: &Path| {
+        publish(&dir, fake_window(TOKEN, window), TOKEN);
+        let mut o = options(&dir, true);
+        o.roots = Roots::new(&root, &root).unwrap();
+        LiveBackend::new(o)
+    };
+    for window in [&outside, &dir] {
+        let error = backend(window).call("document.inspect", json!({})).unwrap_err();
+        assert!(error.contains("outside the folders this command was given"), "{error}");
     }
-    save(&inside, &inside);
-    assert_eq!(backend.call("document.inspect", json!({})).unwrap(), json!({"from": "window", "method": "document.inspect"}));
+    let reply = backend(&inside).call("document.inspect", json!({})).unwrap();
+    assert_eq!(reply, json!({"from": "window", "method": "document.inspect"}));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -134,7 +135,7 @@ fn a_window_with_agent_folders_outside_the_roots_gets_no_call() {
 #[test]
 fn a_window_that_refuses_the_token_fails_the_call() {
     let dir = folder("wrong-token");
-    publish(&dir, fake_window(TOKEN), OTHER);
+    publish(&dir, fake_window(TOKEN, &dir), OTHER);
     let mut backend = LiveBackend::new(options(&dir, true));
     let error = backend.call("document.inspect", json!({})).unwrap_err();
     assert!(error.contains("could not prove"), "refused before signing in: {error}");
@@ -152,9 +153,9 @@ fn agent_folders_answers_for_the_route_the_call_takes() {
     assert_eq!(written, Some(std::fs::canonicalize(&dir).unwrap()), "{answer}");
     assert_eq!(answer["confined"], json!(true));
 
-    publish(&dir, fake_window(TOKEN), TOKEN);
+    publish(&dir, fake_window(TOKEN, &dir), TOKEN);
     let mut window = LiveBackend::new(options(&dir, true));
-    assert_eq!(window.agent_folders().unwrap(), json!({"from": "window", "method": "agent.folders"}));
+    assert_eq!(window.agent_folders().unwrap()["from"], json!("window"), "the window's own answer");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -7,9 +7,10 @@
 //! call). The MCP client's configuration holds no port and no token, and the app may start, quit or
 //! move to another port while the client stays connected. The command needs both automation roots,
 //! as every route does (rule 18): a session without a window is confined to them, and a call goes
-//! to the window only while the agent folders it confines agents to
-//! (`Documents/ArtCraft/Agents/FigCraft` unless the person picked their own in Preferences) lie
-//! inside them ([`window_inside`]).
+//! to the window only while the folders it confines this connection to lie inside them: the agent
+//! folders (`Documents/ArtCraft/Agents/FigCraft` unless the person picked their own in
+//! Preferences), or the roots the app was started with, as the window itself reports them before
+//! every call ([`window_inside`]).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -125,7 +126,7 @@ pub struct Options {
     /// The app's settings folder, where its connection file is.
     pub config_dir: PathBuf,
     /// The automation roots the command was given, checked: a window call goes ahead only while
-    /// the window's agent folders lie inside them ([`window_inside`]).
+    /// the folders the window confines it to lie inside them ([`window_inside`]).
     pub roots: Roots,
     /// `--automation-read-root`.
     pub read_roots: Vec<PathBuf>,
@@ -148,25 +149,26 @@ pub struct Options {
 /// The MCP backend that routes each call ([`Options`]).
 pub struct LiveBackend {
     live: Live<WindowRoute, Session>,
-    config_dir: PathBuf,
     roots: Roots,
-    default_folder: Option<PathBuf>,
 }
 
-/// Whether the open window's agent folders saved in `dir` (the default agent folder `default` for
-/// an empty setting), which the window confines agents to, lie inside `roots`; otherwise what the
-/// call answers. A window call outside the command's roots would break rule 18.
-pub(crate) fn window_inside(dir: &Path, roots: &Roots, default: Option<&Path>) -> Result<(), String> {
-    let folders = saved(dir).1.folders_with(default);
-    let inside = |f: &Option<PathBuf>, access| f.as_deref().is_some_and(|f| roots.check(f, access).is_ok());
-    if inside(&folders.read, Access::Read) && inside(&folders.write, Access::Write) {
+/// Whether the open `window` confines this connection's requests to folders inside `roots`, as its
+/// `agent.folders` answer gives them: the roots it applies now (its agent folders, or the roots
+/// the app was started with), not the saved settings. Otherwise what the call answers: a window
+/// call that may reach files outside the command's roots would break rule 18.
+pub(crate) fn window_inside(window: &mut Attached, roots: &Roots) -> Result<(), String> {
+    let answer = window.agent_folders()?;
+    let folders =
+        |key: &str| -> Option<Vec<PathBuf>> { answer.get("roots")?.get(key)?.as_array()?.iter().map(|p| p.as_str().map(PathBuf::from)).collect() };
+    let inside = |key: &str, access| folders(key).is_some_and(|dirs| dirs.iter().all(|d| roots.check(d, access).is_ok()));
+    if answer.get("confined") == Some(&Value::Bool(true)) && inside("read", Access::Read) && inside("write", Access::Write) {
         return Ok(());
     }
-    let shown = |f: &Option<PathBuf>| f.as_deref().map_or_else(|| "none".into(), |f| f.display().to_string());
+    let theirs = answer.get("roots").filter(|r| !r.is_null()).map_or_else(|| "none reported".to_string(), Value::to_string);
     Err(format!(
-        "{APP_NAME}'s agent folders (open from {}, save to {}) aren't inside the folders this command was given ({}):          give `figcraft-cli mcp` automation roots that hold them, or pick agent folders inside those roots in {APP_NAME}'s Preferences › AI agents",
-        shown(&folders.read),
-        shown(&folders.write),
+        "the {APP_NAME} window may reach files outside the folders this command was given ({}); its folders: {theirs}. \
+         Give `figcraft-cli mcp` automation roots that hold {APP_NAME}'s agent folders (Preferences › AI agents), \
+         or the roots {APP_NAME} was started with",
         roots.to_json(),
     ))
 }
@@ -174,7 +176,6 @@ pub(crate) fn window_inside(dir: &Path, roots: &Roots, default: Option<&Path>) -
 impl LiveBackend {
     pub fn new(o: Options) -> Self {
         let Options { config_dir, roots, read_roots, write_roots, servers, timeout, launch, when_closed, consent } = o;
-        let backend_dir = config_dir.clone();
         let write_root = write_roots.first().cloned();
         let default_folder = agents::default_folder(APP_NAME);
         let headless_default = default_folder.clone();
@@ -198,10 +199,10 @@ impl LiveBackend {
         );
         cfg.read_roots = read_roots;
         cfg.write_root = write_root;
-        cfg.default_folder = default_folder.clone();
+        cfg.default_folder = default_folder;
         cfg.launch = launch;
         cfg.when_closed = when_closed;
-        Self { live: Live::new(cfg), config_dir: backend_dir, roots, default_folder }
+        Self { live: Live::new(cfg), roots }
     }
 
     /// Run `window` or `headless` on the route the next call takes.
@@ -212,8 +213,9 @@ impl LiveBackend {
     ) -> Result<R, String> {
         match self.live.resolve()? {
             Route::Window(w) => {
-                window_inside(&self.config_dir, &self.roots, self.default_folder.as_deref())?;
-                window(&mut w.lock().unwrap_or_else(PoisonError::into_inner))
+                let mut w = w.lock().unwrap_or_else(PoisonError::into_inner);
+                window_inside(&mut w, &self.roots)?;
+                window(&mut w)
             }
             Route::Headless(Session(h, roots)) => confined(Some(&roots), || headless(&mut h.lock().unwrap_or_else(PoisonError::into_inner))),
         }

@@ -125,7 +125,9 @@ impl Roots {
 
 /// The `agent_folders` answer (`agent.folders`) for requests confined to `roots`: the suite's
 /// `{read_folder, write_folder}` (`null` for a direction they may not use) with `confined`
-/// (`false`: not confined, as on the `--control` channel of an app started without roots).
+/// (`false`: not confined, as on the `--control` channel of an app started without roots) and
+/// `roots`, every folder they may read and write ([`Roots::to_json`], `null` when not confined):
+/// `figcraft-cli mcp` checks those lie inside its own roots before it sends the window a call.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn folders_answer(roots: Option<&Roots>) -> serde_json::Value {
     let mut folders = craft_control::agents::AgentFolders::default();
@@ -136,6 +138,7 @@ pub fn folders_answer(roots: Option<&Roots>) -> serde_json::Value {
     }
     let mut answer = craft_control::agents::folders_answer(&folders);
     answer["confined"] = serde_json::json!(roots.is_some());
+    answer["roots"] = roots.map_or(serde_json::Value::Null, Roots::to_json);
     answer
 }
 

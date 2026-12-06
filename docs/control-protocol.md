@@ -510,9 +510,13 @@ closing while others are open takes over one of them, and closing the last windo
 ### `agent.folders {}`
 
 The folders this connection's requests may open files from and save them to:
-`{read_folder, write_folder, confined}`. On the agents channel these are the agent folders; on
-`--control` the app's own automation roots, or `confined: false` (and `null` folders) for an app
-started without any. `figcraft-cli mcp`'s `agent_folders` tool asks this.
+`{read_folder, write_folder, confined, roots}`. On the agents channel these are the agent folders,
+or the app's own automation roots when it was started with any; on `--control` the app's own
+automation roots, or `confined: false` (and `null` folders and `roots`) for an app started without
+any. `roots` lists every folder that may be read (`read`) and written (`write`), as the app applies
+them now. `figcraft-cli mcp`'s `agent_folders` tool asks this, and so does `figcraft-cli mcp`
+before each call it sends the open window: it sends none while those folders reach outside its own
+roots.
 
 ### `app.quit {}`
 

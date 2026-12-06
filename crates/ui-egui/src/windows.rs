@@ -149,7 +149,7 @@ pub fn guard(app: &mut FigApp, ctx: &Context, f: impl FnOnce(&mut FigApp)) {
     // are this viewport's frames that may still finish its click: a synthetic click on Preferences
     // can't grant agents anything only the person may. Any other frame is the person's own, also
     // in a window started with automation roots: they still change the agent settings there.
-    let synthetic = app.applied_frame.is_some() || app.synthetic_tail.is_some_and(|(viewport, _)| viewport == ctx.viewport_id());
+    let synthetic = app.applied_frame.is_some() || app.synthetic_tails.iter().any(|(viewport, _)| *viewport == ctx.viewport_id());
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         figcraft_engine::file_access::confined(roots.as_ref(), || {
             if synthetic {

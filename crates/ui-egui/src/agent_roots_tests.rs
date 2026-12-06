@@ -346,15 +346,25 @@ fn a_simulated_click_cannot_tick_the_consent() {
 }
 
 // The frames that may still finish a simulated click are the frames of the window it was sent
-// to: another window's frames don't end them early.
+// to: another window's frames don't end them early, and a simulated click in another window
+// doesn't replace them.
 #[test]
 fn another_windows_frames_leave_a_simulated_clicks_frames() {
     let ctx = crate::framework::headless_context();
     let mut app = FigApp::new(Session::new(), Box::new(NoServices));
     let other = crate::windows::viewport(7);
-    app.synthetic_tail = Some((other, 2));
+    app.synthetic_tails = vec![(other, 2)];
     for i in 1..=4 {
         guarded_frame(&ctx, &mut app, vec![], f64::from(i) / 60.0);
     }
-    assert!(app.synthetic_tail.is_some_and(|(viewport, _)| viewport == other), "still counted for the other window");
+    assert!(app.synthetic_tails.iter().any(|(viewport, _)| *viewport == other), "still counted for the other window");
+
+    // A simulated click in this window starts its own frames, next to the other window's.
+    let p = egui::pos2(5.0, 5.0);
+    let button = |pressed| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    app.applied_frame = Some(ctx.viewport_id());
+    app.applied_input = Some(vec![button(true), button(false)]);
+    app.end_input_frame(&ctx);
+    let tails: Vec<_> = app.synthetic_tails.iter().map(|(viewport, _)| *viewport).collect();
+    assert!(tails.contains(&other) && tails.contains(&ctx.viewport_id()), "both windows' clicks still count: {tails:?}");
 }

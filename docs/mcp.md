@@ -24,9 +24,10 @@ without a window.
    or turning Allow Agent Control off, stops it and removes the file. Only you can tick it: an
    agent's request can't change these settings, over any channel.
 2. Register `figcraft-cli mcp` with both automation roots and no `--headless`. Like every agent
-   entry point it refuses to start without them, and the window gets a call only while the agent
-   folders it confines agents to (Preferences › AI agents…; `Documents/ArtCraft/Agents/FigCraft`
-   unless you picked your own) lie inside them; otherwise the call says so and nothing reaches the
+   entry point it refuses to start without them, and the window gets a call only while the folders
+   it confines agents to lie inside them, as the window reports them before every call: the agent
+   folders (Preferences › AI agents…; `Documents/ArtCraft/Agents/FigCraft` unless you picked your
+   own), or the roots FigCraft was started with. Otherwise the call says so and nothing reaches the
    window. Giving the agent folder itself as both roots is enough. It picks its route when it
    starts: if agents were still off then, it runs headless in those folders, so restart the MCP
    server, or the agent tool, after turning agents on:
@@ -143,8 +144,9 @@ of the window itself (`screenshot` with `window`) needs it on screen: it is then
 ### Confining file access
 
 The roots below confine the session `figcraft-cli mcp` runs itself, with no window. On the open
-window's route the window confines each call to its agent folders, and the CLI sends a call there
-only while those lie inside the roots. A server attached with `--attach` runs the commands inside
+window's route the window confines each call to its agent folders (or the roots it was started
+with), and the CLI sends a call there only while those, as the window reports them
+(`agent.folders`), lie inside the roots. A server attached with `--attach` runs the commands inside
 the app instead, so the app confines them — from the flags it was started with, not from anything
 passed to the CLI.
 
