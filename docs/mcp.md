@@ -892,6 +892,14 @@ one undo step and returns the ids it made:
   again.
 - `board.stamp {x, y, stamp: thumbsUp|heart|plusOne|star|question|check}` → `{id}`: a round badge
   centred there, with your name on it for hover.
+- `board.tape {x1, y1, x2, y2, pattern?: stripes|dots|grid|plain|image, path? | data?, color?}` →
+  `{id}`: a see-through strip of washi tape 32 wide with torn ends, from the first point to the
+  second at any angle (1 to 10000 apart); `board.setColor` recolours it. With `pattern: image`, a
+  picture (`path` within the read roots, or base64 `data`) is tiled along it, as tall as the strip
+  is wide. `board.setTapePattern {ids?, pattern, path? | data?}` → `{ids}` changes the print of
+  placed strips (the selection by default), keeping their colour and length; anything else
+  selected is left, and a selection without tape is refused. `tool.tape {pattern?, color?}` (`W`)
+  lays strips along drags, a short piece on a click, and stays until Escape.
 - `board.ink {path | points, highlighter?, color?, select? (default true)}` → `{id}`: a marker (or
   wide, see-through highlighter) stroke.
 - `board.setColor {ids?, color}`: stickies and shapes take it as their fill, connectors and ink as
@@ -1002,7 +1010,7 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   (`Shift+Cmd+\`) switch the right panel's tab or hide the left sidebar in the app (no-ops headless).
 - `doc.nextTab` / `doc.previousTab` (`Ctrl+Tab` / `Ctrl+Shift+Tab`): the next or previous open file.
 - Board tools (boards only): `tool.sticky` (`Q`), `tool.shape` (`B`), `tool.connector` (`X`),
-  `tool.marker` (`M`), `tool.highlighter` (`U`), `tool.eraser` (`E`), `tool.stamp` (`W`), `tool.codeBlock` (`` ` ``), and
+  `tool.marker` (`M`), `tool.highlighter` (`U`), `tool.eraser` (`E`), `tool.tape` (`W`), `tool.stamp` (no key), `tool.codeBlock` (`` ` ``), and
   `board.nextSticky` (`Shift+Cmd/Ctrl+Enter`, also while typing in a sticky; on a mind map node it
   makes the node's next sibling) and `board.mindMapAdd` (`Cmd/Ctrl+Enter` on a mind map node, also
   while typing in one). Keys no design-file shortcut uses; on a design file they refuse.

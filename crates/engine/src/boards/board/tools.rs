@@ -94,6 +94,7 @@ impl Session {
                 self.execute("board.stamp", &json!({"x": ev.x, "y": ev.y}))?;
                 Ok(())
             }
+            ToolId::Tape => self.tape_down(ev),
             ToolId::Marker | ToolId::Highlighter => {
                 if self.tool.tool == ToolId::Highlighter {
                     self.tool.highlighter_generation = NEXT_HIGHLIGHTER_GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -122,7 +123,7 @@ impl Session {
     }
 
     /// After placing an object: back to the Move tool unless tools stay on.
-    fn board_placed(&mut self) {
+    pub(super) fn board_placed(&mut self) {
         if !self.prefs.keep_tool {
             self.set_tool(ToolId::Move);
         }

@@ -130,6 +130,7 @@ fn registry() -> &'static Registry {
         list.extend(crate::datafill::specs());
         list.extend(crate::textfit::specs());
         list.extend(crate::board::specs());
+        list.extend(crate::board::tape_specs());
         list.extend(facilitate::specs());
         list.extend(crate::board_grid::specs());
         list.extend(crate::board_table::specs());
