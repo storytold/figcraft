@@ -1409,7 +1409,7 @@ most when it can't be reached).
   `library.acceptUpdates` takes it, overrides kept. The app's own background checks ask only about
   team libraries added (`library.add`) or checked (`library.check {library?}`) on this computer,
   so opening a file that names another one contacts nothing (#1097).
-- `library.usage {library?, days?}` → `{id, name, assetsKnown, assetActionsKnown, styles [{id, name, type, layers, files, insertions, detachments}], variables [{id, name, collection, layers, files, insertions, detachments}], instances, detached, detachesKnown, days,
+- `library.usage {library?, days?}` → `{id, name, assetsKnown, assetActionsKnown, styles [{id, name, type, layers, files, insertions, detachments}], variables [{id, name, collection, layers, files, insertions, detachments}], modesKnown, modes [{id, name, collectionId, collection, layers, files, insertions, detachments}], modeWeeks: [{week, insertions, detachments}], instances, detached, detachesKnown, days,
   insertions, detachments, actionsKnown, weeks: [{week, insertions, detachments}], files: [{name,
   updated, instances, detached}], components: [{id, name, instances, files, detached, insertions,
   detachments}]}`: what the files using it reported (each fetch reports the asking document's name
@@ -1418,7 +1418,11 @@ most when it can't be reached).
   `insertions` and `detachments` count the weeks that overlap the last `days` (1–365, default 30;
   `week` is the week's Monday, seconds since 1970 UTC, and a week is listed only when something
   happened in it); an insertion is an instance placed, pasted or duplicated, not one nested in
-  another instance. `actionsKnown` is false from a server that doesn't keep weeks. `library` is an
+  another instance. `actionsKnown` is false from a server that doesn't keep weeks. `modes` lists
+  each mode of the library's collections the files choose on their layers (an instance's own
+  choice counts, layers inside instances don't), with the times it was chosen (`insertions`) and
+  set back to automatic (`detachments`) in the period; `modeWeeks` gives them week by week, and
+  `modesKnown` is false from a server that doesn't count modes. `library` is an
   enabled team library; omit it for the active document's own library on its server.
 - `library.swap {from, to}` (any two enabled libraries, files or team) re-points every instance,
   style and variable copied from `from` to the published asset of the same name in `to` (variants

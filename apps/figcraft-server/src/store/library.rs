@@ -2,8 +2,9 @@ use figcraft_collab::message::MAX_ASSET_USAGE;
 
 use super::{
     ACTIONS, ASSET_ACTIONS, Action, AssetActions, AssetUsage, BUSY_DOWNLOADS, Cursor, Detached, FILES, FileDetached, FileUsage, IpAddr, LIBRARY,
-    LibraryMeta, LibraryReply, MAX_FIRST_LIBRARY_VERSION, MAX_REPORTED, MAX_USAGE_FILE, MAX_USERS, MAX_WEEK_ROWS, MAX_WEEKS, META, NO_PUBLIC_LIBRARY,
-    NodeId, Path, PathBuf, Store, USAGE, USAGE_WRITE_EVERY, Usage, UsageCache, UsageEntry, WeekActions, clean_name, disk, fs, now, write_json,
+    LibraryMeta, LibraryReply, MAX_FIRST_LIBRARY_VERSION, MAX_REPORTED, MAX_USAGE_FILE, MAX_USERS, MAX_WEEK_ROWS, MAX_WEEKS, META, MODE_ACTIONS,
+    ModeAnalytics, ModeKey, ModeReport, ModeUsage, NO_PUBLIC_LIBRARY, NodeId, Path, PathBuf, Store, USAGE, USAGE_WRITE_EVERY, Usage, UsageCache,
+    UsageEntry, WeekActions, clean_name, disk, fs, now, write_json,
 };
 
 /// Which of a file's totals a report brings.
@@ -36,6 +37,12 @@ fn cleaned<K: Ord>(counts: Vec<(K, u32)>) -> Vec<(K, u32)> {
 /// A report's style or variable counts: ids of a sensible length, at most [`MAX_ASSET_USAGE`].
 fn known_assets(counts: Vec<(String, u32)>) -> Vec<(String, u32)> {
     counts.into_iter().filter(|(id, _)| id.len() <= MAX_ASSET_ID).take(MAX_ASSET_USAGE).collect()
+}
+
+/// A report's mode counts: collection and mode ids of a sensible length, at most [`MAX_ASSET_USAGE`].
+fn known_modes(counts: Vec<(ModeKey, u32)>) -> Vec<(ModeKey, u32)> {
+    let fits = |(c, m): &ModeKey| c.len() <= MAX_ASSET_ID && m.len() <= MAX_ASSET_ID;
+    counts.into_iter().filter(|(k, _)| fits(k)).take(MAX_ASSET_USAGE).collect()
 }
 
 /// A kept list of statistics, or an empty one when it is missing or damaged (it starts over).
@@ -192,7 +199,8 @@ impl Store {
             let path = self.dir(file).join(USAGE);
             let dir = self.dir(file);
             let (list, weeks, asset_weeks) = (read_kept(&path), read_kept(&dir.join(ACTIONS)), read_kept(&dir.join(ASSET_ACTIONS)));
-            self.usage.insert(file.to_string(), UsageCache { list, weeks, asset_weeks, dirty: false, written: now() });
+            let mode_weeks = read_kept(&dir.join(MODE_ACTIONS));
+            self.usage.insert(file.to_string(), UsageCache { list, weeks, asset_weeks, mode_weeks, dirty: false, written: now() });
         }
         Ok(self.usage.get_mut(file))
     }
@@ -266,6 +274,41 @@ impl Store {
             })?;
             if let (false, Some(u)) = (grown.is_empty(), self.usage.get_mut(file)) {
                 add_to_week(&mut u.asset_weeks, &grown, kind, now());
+                u.dirty = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// A file's library's variable modes: each file's layers per mode, and the times they were
+    /// chosen and set back to automatic week by week over the last [`MAX_WEEKS`] weeks (nothing
+    /// when it has no library).
+    pub fn library_modes(&mut self, file: &str) -> Result<ModeAnalytics, String> {
+        let since = week_of(now()).saturating_sub((MAX_WEEKS - 1) * WEEK);
+        let Some(u) = self.usage_of(file)? else { return Ok(ModeAnalytics::default()) };
+        let files = u.list.iter().filter(|e| !e.modes.is_empty()).map(|e| ModeUsage { file: e.usage.file.clone(), modes: e.modes.clone() });
+        Ok(ModeAnalytics { files: files.collect(), weeks: u.mode_weeks.iter().filter(|w| w.week >= since).cloned().collect() })
+    }
+
+    /// Keep how many layers of one file choose a file's library's variable modes (as
+    /// [`Self::report_assets`] keeps its styles), and note what its totals of modes chosen and set
+    /// back to automatic grew past their highest counts in this week.
+    pub fn report_modes(&mut self, file: &str, report: ModeReport) -> Result<(), String> {
+        let kinds = [(cleaned(known_modes(report.inserted)), Count::Inserted), (cleaned(known_modes(report.detached)), Count::Detached)];
+        let mut grown = Vec::new();
+        self.report(file, &report.file, known_modes(report.layers), |e, layers| {
+            grown = kinds.into_iter().map(|(counts, kind)| (grow(&mut e.mode_peaks, &counts, kind, |_| 0), kind)).collect();
+            let actions = grown.iter().any(|g| !g.0.is_empty());
+            if actions {
+                e.asset_updated = now();
+            }
+            let used = e.modes != layers;
+            e.modes = layers;
+            used || actions
+        })?;
+        if let Some(u) = self.usage.get_mut(file) {
+            for (g, kind) in grown.iter().filter(|g| !g.0.is_empty()) {
+                add_to_week(&mut u.mode_weeks, g, *kind, now());
                 u.dirty = true;
             }
         }
@@ -369,8 +412,9 @@ impl Store {
                 if let Err(e) = write_json(&root.join(file).join(USAGE), &u.list) {
                     log::warn!("file {file}: library usage couldn't be kept: {e}");
                 }
-                let actions = write_json(&root.join(file).join(ACTIONS), &u.weeks);
-                if let Err(e) = actions.and_then(|()| write_json(&root.join(file).join(ASSET_ACTIONS), &u.asset_weeks)) {
+                let dir = root.join(file);
+                let actions = write_json(&dir.join(ACTIONS), &u.weeks).and_then(|()| write_json(&dir.join(ASSET_ACTIONS), &u.asset_weeks));
+                if let Err(e) = actions.and_then(|()| write_json(&dir.join(MODE_ACTIONS), &u.mode_weeks)) {
                     log::warn!("file {file}: library analytics couldn't be kept: {e}");
                 }
                 (u.dirty, u.written) = (false, t);

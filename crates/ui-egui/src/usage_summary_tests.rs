@@ -87,3 +87,10 @@ fn show_usage_from_an_older_server_says_what_it_doesnt_count() {
         assert!(has_text(&shapes, text), "{text}");
     }
 }
+
+#[test]
+fn modes_have_totals_only_from_a_server_that_counts_them() {
+    let modes = json!([{"insertions": 2, "detachments": 1}, {"insertions": 1, "detachments": 0}]);
+    assert_eq!(period_totals(&json!({"modesKnown": true, "modes": modes}), "modes"), Some((3, 1)));
+    assert_eq!(period_totals(&json!({"assetActionsKnown": true}), "modes"), None, "a server from before modes");
+}

@@ -29,6 +29,7 @@ pub const LIBRARY: &str = "library.bin";
 pub const USAGE: &str = "usage.json";
 pub const ACTIONS: &str = "actions.json";
 pub const ASSET_ACTIONS: &str = "asset-actions.json";
+pub const MODE_ACTIONS: &str = "mode-actions.json";
 
 const SNAP_MAGIC: &[u8; 4] = b"FCSN";
 const LOG_MAGIC: &[u8; 4] = b"FCLG";

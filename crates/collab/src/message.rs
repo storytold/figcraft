@@ -672,6 +672,35 @@ pub struct AssetActions {
     pub detached: Vec<(String, u32)>,
 }
 
+/// A library's variable mode: its collection's id in the library and the mode's id.
+pub type ModeKey = (String, String);
+
+/// How one file uses a library's variable modes, as its app reports them: its name, how many of
+/// its layers choose each mode explicitly (`layers`), and its totals of how many times it chose
+/// each one (`inserted`) and set one back to automatic (`detached`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModeReport {
+    pub file: String,
+    pub layers: Vec<(ModeKey, u32)>,
+    pub inserted: Vec<(ModeKey, u32)>,
+    pub detached: Vec<(ModeKey, u32)>,
+}
+
+/// How many layers of one file choose each of a library's variable modes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModeUsage {
+    pub file: String,
+    pub modes: Vec<(ModeKey, u32)>,
+}
+
+/// A library's variable modes as the files using it report them: each file's layers per mode,
+/// and the times modes were chosen and set back to automatic week by week.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModeAnalytics {
+    pub files: Vec<ModeUsage>,
+    pub weeks: Vec<WeekActions<ModeKey>>,
+}
+
 /// A file's last usage report, with when it came (seconds since 1970, UTC).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileUsage {
@@ -741,6 +770,12 @@ pub enum LibraryReq {
     /// The library's styles' and variables' insertions and detachments week by week (answered with
     /// [`LibraryReply::AssetActions`]).
     AssetActions,
+    /// How the asking file uses the library's variable modes (answered with
+    /// [`LibraryReply::Noted`]).
+    ReportModes(ModeReport),
+    /// The library's variable modes as the files using it report them (answered with
+    /// [`LibraryReply::Modes`]).
+    Modes,
 }
 
 /// The answer to a [`LibraryReq`] (the first one on a connection answers [`OpenLibrary`]).
@@ -777,6 +812,7 @@ pub enum LibraryReply {
     Actions(Vec<WeekActions>),
     Assets(Vec<AssetUsage>),
     AssetActions(Vec<WeekActions<String>>),
+    Modes(ModeAnalytics),
 }
 
 /// Opens a connection to a server's plugin directory (instead of [`Hello`]). Anyone who can reach

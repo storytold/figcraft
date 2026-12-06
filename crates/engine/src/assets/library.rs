@@ -121,12 +121,53 @@ pub(crate) fn counting_links<T>(s: &mut crate::Session, detach: bool, edit: impl
     let before = library_links(s.doc()?);
     let out = edit(s)?;
     let after = library_links(s.doc()?);
-    let (from, to) = if detach { (&after, &before) } else { (&before, &after) };
-    let grown: Vec<_> = to.iter().map(|(l, n)| (l, n.saturating_sub(from.get(l).copied().unwrap_or(0)))).filter(|g| g.1 > 0).collect();
-    for (local, n) in grown {
+    for (local, n) in grown(&before, &after, detach) {
         let doc = s.doc_mut()?;
-        if let Some(r) = asset_record(doc, local).cloned() {
+        if let Some(r) = asset_record(doc, &local).cloned() {
             doc.libraries_mut().count_asset(&r.library, &r.key, detach, n);
+        }
+    }
+    Ok(out)
+}
+
+/// What grew from `before` to `after` (or, with `detach`, shrank), by how much.
+fn grown<K: Ord + Clone>(before: &BTreeMap<K, u32>, after: &BTreeMap<K, u32>, detach: bool) -> Vec<(K, u32)> {
+    let (from, to) = if detach { (after, before) } else { (before, after) };
+    to.iter().map(|(k, n)| (k.clone(), n.saturating_sub(from.get(k).copied().unwrap_or(0)))).filter(|g| g.1 > 0).collect()
+}
+
+/// How many layers choose each mode of a library collection's local copy (by the local
+/// collection and the mode). Layers inside an instance don't count: their modes are the
+/// component's; an instance's own choice does.
+pub(crate) fn library_modes(doc: &Document) -> BTreeMap<(String, String), u32> {
+    let mut modes = BTreeMap::new();
+    if doc.libraries.collections.is_empty() {
+        return modes;
+    }
+    let mut stack = doc.pages.clone();
+    while let Some(id) = stack.pop() {
+        let Some(n) = doc.node(id) else { continue };
+        if !matches!(n.kind, NodeKind::Instance { .. }) {
+            stack.extend(n.children.iter().copied());
+        }
+        for (c, m) in n.var_modes.iter().filter(|(c, _)| doc.libraries.collection_import(c).is_some()) {
+            *modes.entry((c.clone(), m.clone())).or_default() += 1;
+        }
+    }
+    modes
+}
+
+/// Run `edit`, a user's choosing of variable modes (or, with `detach`, setting them back to
+/// automatic), and count the layers it sets to library collections' modes (or takes off them) for
+/// the libraries' analytics. A mode replaced by another isn't a detach, as with styles.
+pub(crate) fn counting_modes<T>(s: &mut crate::Session, detach: bool, edit: impl FnOnce(&mut crate::Session) -> Result<T>) -> Result<T> {
+    let before = library_modes(s.doc()?);
+    let out = edit(s)?;
+    let after = library_modes(s.doc()?);
+    for ((local, mode), n) in grown(&before, &after, detach) {
+        let doc = s.doc_mut()?;
+        if let Some(r) = doc.libraries.collection_import(&local).cloned() {
+            doc.libraries_mut().count_mode(&r.library, &r.key, &mode, detach, n);
         }
     }
     Ok(out)
@@ -138,14 +179,16 @@ pub(crate) fn counting_links<T>(s: &mut crate::Session, detach: bool, edit: impl
 /// counted on its own, and what an instance uses is counted as the instance alone.
 pub(crate) fn count_inserted(doc: &mut Document, roots: &[NodeId]) {
     let l = &doc.libraries;
-    if l.components.is_empty() && l.styles.is_empty() && l.variables.is_empty() {
+    if l.components.is_empty() && l.styles.is_empty() && l.variables.is_empty() && l.collections.is_empty() {
         return;
     }
     let mut found = Vec::new();
     let mut assets = Vec::new();
+    let mut modes = Vec::new();
     let mut stack = roots.to_vec();
     while let Some(id) = stack.pop() {
         let Some(n) = doc.node(id) else { continue };
+        modes.extend(n.var_modes.iter().filter_map(|(c, m)| Some((doc.libraries.collection_import(c)?.clone(), m.clone()))));
         match n.kind {
             NodeKind::Instance { component, .. } => {
                 let root = asset_root(doc, component);
@@ -162,6 +205,9 @@ pub(crate) fn count_inserted(doc: &mut Document, roots: &[NodeId]) {
     }
     for r in assets {
         doc.libraries_mut().count_asset(&r.library, &r.key, false, 1);
+    }
+    for (r, mode) in modes {
+        doc.libraries_mut().count_mode(&r.library, &r.key, &mode, false, 1);
     }
 }
 
