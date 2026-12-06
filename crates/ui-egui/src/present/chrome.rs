@@ -455,6 +455,17 @@ pub fn pane_id() -> Id {
     Id::unique("proto_preview_pane")
 }
 
+/// Cmd/Ctrl+L in the preview pane copies a link to the prototype from the frame it shows, as in
+/// the presenter: in its own OS window, or over the canvas while the pointer is over it and no
+/// text field has the keyboard (`chrome.keys`). Read before the prototype takes the keys.
+fn pane_link_key(ui: &Ui, p: &Presenter, rect: Rect, chrome: Chrome, windowed: bool) -> bool {
+    chrome.keys
+        && p.link_notice.is_none()
+        && (windowed || ui.rect_contains_pointer(rect))
+        && p.doc.as_ref().is_some_and(|d| d.contains(p.current))
+        && ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::L))
+}
+
 /// Show the preview pane while `app.ui.preview` is set (call once per frame, before shortcuts:
 /// keys a hovered pane's prototype uses don't reach the editor).
 pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
@@ -490,12 +501,14 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
     };
     poll_pads(app, &mut pane.player, ctx);
     let mut action = None;
+    let mut copy_link = false;
     if windowed {
         let size = ctx.memory(|m| m.area_rect(pane_id())).map_or(vec2(360.0, 640.0), |r| r.size());
         let builder =
             egui::ViewportBuilder::default().with_title(tr("Prototype preview")).with_inner_size(size).with_min_inner_size(vec2(220.0, 260.0));
         ctx.show_viewport_immediate(pane_viewport(), builder, |ui, _| {
             let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+            copy_link = pane_link_key(ui, &pane.player, rect, chrome, true);
             action = player(&mut pane.player, ui, rect, now, chrome);
             // Closing the window puts the preview back over the canvas.
             if ui.input(|i| i.viewport().close_requested()) {
@@ -515,8 +528,13 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
             .frame(egui::Frame::window(&style).fill(t.panel).inner_margin(egui::Margin::same(0)))
             .show(ctx, |ui| {
                 let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+                copy_link = pane_link_key(ui, &pane.player, rect, chrome, false);
                 action = player(&mut pane.player, ui, rect, now, chrome);
             });
+    }
+    if copy_link {
+        app.clipboard_set_text(&figcraft_engine::cmd::proto::present_link(pane.player.current));
+        app.toast(tr("Link copied"));
     }
     finish(app, &mut pane.player);
     link_notice(app, &mut pane.player, ctx, pane_id().with("link_notice"));
