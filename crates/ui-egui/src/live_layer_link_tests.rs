@@ -8,12 +8,13 @@ use crate::live_tests::{Harness, text_center};
 
 const LINK: &str = "figcraft://join?host=127.0.0.1:47900&file=f&token=t";
 
-/// A layer far off on a second page; the file opens back on the first.
+/// A tall layer far off on a second page (its height decides the zoom, so the toolbar matters); the
+/// file opens back on the first.
 fn layer_on_second_page(h: &mut Harness) -> (NodeId, NodeId) {
     let s = &mut h.app.session;
     let first = s.page().unwrap();
     let page = NodeId(s.execute("page.add", &json!({})).unwrap()["id"].as_u64().unwrap());
-    let v = s.execute("shape.rectangle", &json!({"x": 5000, "y": 4000, "width": 40, "height": 30})).unwrap();
+    let v = s.execute("shape.rectangle", &json!({"x": 5000, "y": 4000, "width": 30, "height": 400})).unwrap();
     let layer = NodeId(v["id"].as_u64().unwrap());
     s.execute("page.select", &json!({"id": first.0})).unwrap();
     s.execute("select.set", &json!({"ids": []})).unwrap();
@@ -48,6 +49,8 @@ fn a_link_with_a_layer_opens_on_it() {
         let bounds = ds.doc.world_bounds(layer).unwrap();
         assert!(bounds.contains(figcraft_geom::Point::new(ds.view.cx, ds.view.cy)), "zoomed to it (from home: {from_home})");
         assert!(ds.view.zoom > 1.0, "a small layer is zoomed in on");
+        let bottom = ds.view.vh / 2.0 + (bounds.y1 - ds.view.cy) * ds.view.zoom;
+        assert!(ds.view.bottom_inset > 0.0 && bottom <= ds.view.vh - ds.view.bottom_inset, "above the toolbar (from home: {from_home})");
         assert!(h.app.ui.last_error.is_none(), "{:?}", h.app.ui.last_error);
     }
 }
@@ -88,4 +91,7 @@ fn a_spotlight_on_when_the_file_arrives_wins_over_the_layer() {
     let ds = h.app.session.ds().unwrap();
     assert_eq!(ds.page, first, "on the spotlighter's page");
     assert!((ds.view.cx - 400.0).abs() < 1.0 && (ds.view.cy - 300.0).abs() < 1.0, "on their view: {:?}", (ds.view.cx, ds.view.cy));
+    // Fitted to the canvas's real size, not the size a new tab starts with: all of their view shows.
+    assert!(ds.view.vw / ds.view.zoom >= 600.0 - 1.0 && ds.view.vh / ds.view.zoom >= 400.0 - 1.0, "all of their view: {:?}", ds.view);
+    assert!(ds.view.vw / ds.view.zoom <= 600.0 + 1.0 || ds.view.vh / ds.view.zoom <= 400.0 + 1.0, "and no more than fits: {:?}", ds.view);
 }

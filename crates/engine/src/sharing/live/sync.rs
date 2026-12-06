@@ -272,7 +272,7 @@ impl Session {
         ds.revision += 1;
         // The canvas keeps the followed view when it first gets its size (no page or `&node=` fit).
         ds.fit_when_sized = false;
-        live.followed = Some(FollowedView { page: ds.page, cx: ds.view.cx, cy: ds.view.cy, zoom: ds.view.zoom });
+        live.followed = Some(FollowedView { page: ds.page, cx: ds.view.cx, cy: ds.view.cy, zoom: ds.view.zoom, vw: ds.view.vw, vh: ds.view.vh });
     }
 
     /// Session `id`'s file is kept by a server that never expires it, and the server confirmed all
@@ -351,6 +351,13 @@ impl Session {
     /// Hand your presence in session `id` to the link when it changed.
     fn live_present(&mut self, id: SessionId) {
         let Some(live) = self.live.get(id).filter(|l| l.status == Status::Live) else { return };
+        let resized = live.followed.is_some_and(|f| {
+            self.docs.iter().find(|d| Some(d.uid) == live.tab).is_some_and(|ds| !close(ds.view.vw, f.vw) || !close(ds.view.vh, f.vh))
+        });
+        if resized {
+            self.live_follow_apply(id);
+        }
+        let Some(live) = self.live.get(id) else { return };
         let moved = live.followed.is_some_and(|f| {
             self.docs
                 .iter()

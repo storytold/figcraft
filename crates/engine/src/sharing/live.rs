@@ -77,13 +77,16 @@ pub use types::{
     SharedLink, Status, TOO_LARGE_TO_JOIN, Upload, Via, WayIn, WebPage, join_target, parse_color,
 };
 
-/// The view a follow last applied: any other view means the user moved.
+/// The view a follow last applied, and the canvas size it was fitted to: any other view means the
+/// user moved; another size (the canvas got its first size, or the window was resized) fits it again.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FollowedView {
     page: NodeId,
     cx: f64,
     cy: f64,
     zoom: f64,
+    vw: f64,
+    vh: f64,
 }
 
 /// One live session (see the module docs): a document's, or a join on its way to its own tab.
