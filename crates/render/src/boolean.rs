@@ -114,6 +114,32 @@ pub fn fold_cached(operands: &[(BezPath, BoolOp)]) -> Option<BezPath> {
     }
 }
 
+fn operands() -> &'static Mutex<PathCache> {
+    static C: OnceLock<Mutex<PathCache>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(PathCache::new(1024)))
+}
+
+/// Operand `path`, filled even-odd or non-zero, as the contours of the area it fills (cached).
+/// The path operations read every operand non-zero: an even-odd operand keeps its holes this way,
+/// and operands laid side by side (a group's layers) add up to their union whichever way each is
+/// drawn, mirrored or not. Past the path operations' caps or on invalid geometry, `path` as it is.
+pub(crate) fn solid_operand(path: BezPath, even_odd: bool) -> BezPath {
+    let mut h = DefaultHasher::new();
+    hash_path(&path, &mut h);
+    (even_odd, 0x4fu8).hash(&mut h);
+    let key = h.finish();
+    if let Some(p) = locked(operands()).get(key) {
+        return (*p).clone();
+    }
+    match figcraft_pathops::simplify_with_rule(&path, even_odd) {
+        Ok(p) => {
+            locked(operands()).insert(key, Arc::new(p.clone()));
+            p
+        }
+        Err(_) => path,
+    }
+}
+
 fn rounded() -> &'static Mutex<PathCache> {
     static C: OnceLock<Mutex<PathCache>> = OnceLock::new();
     C.get_or_init(|| Mutex::new(PathCache::new(512)))

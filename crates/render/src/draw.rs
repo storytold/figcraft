@@ -521,8 +521,13 @@ fn node_outline_at(doc: &Document, n: &Node, depth: usize) -> Option<(BezPath, F
                 .filter_map(|c| doc.node(*c))
                 .filter(|c| c.visible)
                 .filter_map(|c| {
-                    let (mut p, _) = subtree_outline_at(doc, c, depth + 1, true)?;
+                    let (mut p, rule) = subtree_outline_at(doc, c, depth + 1, true)?;
                     p.apply_affine(c.transform);
+                    // The fold reads operands non-zero. An even-odd one (a vector with holes) is
+                    // normalized first; a nested boolean's result already is.
+                    if rule == FillRule::EvenOdd && !matches!(c.kind, NodeKind::BooleanOp { .. }) {
+                        p = crate::boolean::solid_operand(p, true);
+                    }
                     Some((p, c.bool_op.unwrap_or(*op)))
                 })
                 .collect();
@@ -572,10 +577,13 @@ pub fn subtree_outline(doc: &Document, n: &Node, depth: usize) -> Option<(BezPat
 }
 
 /// Boolean operands with only a stroke contribute the painted band, not their interior.
+/// As an operand (`stroke_only`), a group's pieces are each normalized before they are laid side
+/// by side, so they add up to their union under the non-zero rule (holes and mirrored layers too).
 fn subtree_outline_at(doc: &Document, n: &Node, depth: usize, stroke_only: bool) -> Option<(BezPath, FillRule)> {
     if depth > 64 {
         return None;
     }
+    let piece = |p: BezPath, rule: FillRule| if stroke_only { crate::boolean::solid_operand(p, rule == FillRule::EvenOdd) } else { p };
     match &n.kind {
         NodeKind::Group | NodeKind::Frame | NodeKind::Component { .. } | NodeKind::Instance { .. } if !n.children.is_empty() => {
             let mut out = BezPath::new();
@@ -583,18 +591,18 @@ fn subtree_outline_at(doc: &Document, n: &Node, depth: usize, stroke_only: bool)
                 && let Some(p) = figcraft_doc::geometry::shape_path(n)
             {
                 if n.fills.iter().any(|f| f.visible) {
-                    out.extend(p.elements().iter().copied());
+                    out.extend(piece(p, FillRule::Winding).elements().iter().copied());
                 } else if stroke_only && n.has_visible_stroke() {
-                    out.extend(operand_stroke(n, &p, true).elements().iter().copied());
+                    out.extend(piece((*operand_stroke(n, &p, true)).clone(), FillRule::Winding).elements().iter().copied());
                 }
             }
             for c in n.children.iter().filter_map(|c| doc.node(*c)) {
                 if !c.visible {
                     continue;
                 }
-                if let Some((mut p, _)) = subtree_outline_at(doc, c, depth + 1, stroke_only) {
+                if let Some((mut p, rule)) = subtree_outline_at(doc, c, depth + 1, stroke_only) {
                     p.apply_affine(c.transform);
-                    out.extend(p.elements().iter().copied());
+                    out.extend(piece(p, rule).elements().iter().copied());
                 }
             }
             Some((out, FillRule::Winding))

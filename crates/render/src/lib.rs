@@ -748,6 +748,8 @@ mod boolean_budget_tests;
 #[cfg(test)]
 mod boolean_cache_tests;
 #[cfg(test)]
+mod boolean_operand_rule_tests;
+#[cfg(test)]
 mod boolean_radius_tests;
 #[cfg(test)]
 mod bounds_memo_tests;
