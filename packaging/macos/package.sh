@@ -187,12 +187,22 @@ if [[ "$HAS_CLI" = 1 ]]; then
   # notarytool accepts a zip of the bare binary. A bare Mach-O can't carry a stapled ticket, so
   # Gatekeeper looks the notarization up online when a quarantined copy first runs.
   if [[ "$NOTARIZE" = 1 ]]; then notarize "$CLI_ZIP"; fi
-  "$WORK/bin/figcraft-cli" --version
+  HOST_ARCH="$(uname -m)"
+  if [[ "$ARCH" = universal || ( "$ARCH" = aarch64 && "$HOST_ARCH" = arm64 ) || ( "$ARCH" = x86_64 && "$HOST_ARCH" = x86_64 ) ]]; then
+    "$WORK/bin/figcraft-cli" --version
+  else
+    echo "==> skipping figcraft-cli --version (cannot execute $ARCH binary on $HOST_ARCH host)"
+  fi
 else
   warn "apps/figcraft-cli is not in this workspace: no CLI zip"
   rm -f "$CLI_ZIP"
 fi
 
-"$WORK/bin/figcraft" --version
+HOST_ARCH="$(uname -m)"
+if [[ "$ARCH" = universal || ( "$ARCH" = aarch64 && "$HOST_ARCH" = arm64 ) || ( "$ARCH" = x86_64 && "$HOST_ARCH" = x86_64 ) ]]; then
+  "$WORK/bin/figcraft" --version
+else
+  echo "==> skipping figcraft --version (cannot execute $ARCH binary on $HOST_ARCH host)"
+fi
 echo "==> done (check the artifacts as shipped with packaging/macos/verify.sh --arch $ARCH)"
 ls -lh "$DIST"/figcraft*-"$VERSION"-macos-"$ARCH".*
