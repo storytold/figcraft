@@ -161,6 +161,9 @@ fn overlays_open_on_click_as_hidden_layers_of_the_screen_and_close() {
     assert!(o0.starts_with("<div id=\"o0\" class=\"o\" hidden data-out style=\"background:#00000080\">"), "{o0}");
     assert!(o0.contains("aria-label=\"Menu\" style=\"left:25.000%;top:37.500%;width:50.000%;height:25.000%\""), "centred: {o0}");
     assert!(o0.contains("href=\"#x\" aria-label=\"Close\""), "the overlay's own link closes it");
+    // A modal dialog whose image sits next to its links, so assistive technology finds the links.
+    assert!(o0.contains("<div class=\"d\" role=\"dialog\" aria-modal=\"true\" tabindex=\"-1\" aria-label=\"Menu\""), "{o0}");
+    assert!(o0.contains("<span class=\"i i0\" role=\"img\" aria-label=\"Menu\"></span><a "), "{o0}");
     // From inside the menu, the sheet at the screen's bottom, over the menu.
     assert!(o0.contains("href=\"#o1\""), "{o0}");
     let o1 = layer(screen, 1);
@@ -175,6 +178,7 @@ fn overlays_open_on_click_as_hidden_layers_of_the_screen_and_close() {
     assert!(html.contains(".i1{background-image:") && !html.contains(".i2{"), "two overlay frames, two images");
     assert_eq!(screen.matches("class=\"i i0\"").count(), 2, "the menu shows from two places");
     assert!(html.contains("'#o'") && html.contains("'#x'") && html.contains("dataset.out"), "the script opens and closes overlays");
+    assert!(html.contains(".inert=") && html.contains("firstChild.focus()"), "only the top overlay can be used, and it gets the focus");
     let warnings = r["warnings"].to_string();
     assert!(!warnings.contains("\"left out: overlays\""), "{warnings}");
     assert!(warnings.contains("swap overlay") && warnings.contains("from inside themselves"), "{warnings}");
@@ -206,4 +210,30 @@ fn overlays_anchored_to_their_layer_and_of_hidden_frames() {
     assert!(screen.contains("style=\"left:15.000%;top:20.000%;width:20.000%;height:10.000%\""), "at the offset from the layer: {screen}");
     assert_eq!(screen.matches("href=\"#o").count(), 2, "no link to a hidden overlay");
     assert!(r["warnings"].to_string().contains("hidden or empty"));
+}
+
+/// The exported script, played by `tests/proto_html_overlay.js` in Node: clicks and focus open and
+/// close overlays, and nothing under the top one can be clicked or tabbed to. Skipped without Node.
+#[test]
+fn overlay_script_opens_closes_and_keeps_the_rest_out_of_reach() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let mut s = Session::new();
+    let home = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 400})));
+    let menu = idv(&ex(&mut s, "frame.create", json!({"x": 300, "y": 0, "width": 100, "height": 100})));
+    let open = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 20, "width": 40, "height": 10, "parent": home})));
+    ex(&mut s, "proto.interaction.add", json!({"id": open, "action": {"type": "openOverlay", "dest": menu}}));
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+
+    let harness = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("proto_html_overlay.js");
+    let Ok(mut node) = Command::new("node").arg(&harness).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() else {
+        eprintln!("skipped: no `node` to play the exported script");
+        return;
+    };
+    node.stdin.take().unwrap().write_all(html.as_bytes()).unwrap();
+    let out = node.wait_with_output().unwrap();
+    let report = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{report}");
+    assert!(report.contains("ok   a click opens the overlay"), "{report}");
 }

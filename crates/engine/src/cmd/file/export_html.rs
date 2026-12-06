@@ -25,8 +25,11 @@ const MAX_OVERLAYS: usize = 256;
 /// Screen links mark the history entry they make, so Back never leaves the prototype for the page
 /// it was opened from (that entry, and a `#s…` URL followed from elsewhere, carry no mark). Overlay
 /// links (`#o…`) show their layer over the open ones; Close overlay (`#x`), Back, and a click
-/// outside an overlay set to close so, close the top one; changing screens closes them all.
-const NAV_SCRIPT: &str = r##"const k=[],c=()=>{const o=k.pop();if(o)o.hidden=true;return!!o},z=()=>{while(c());};document.addEventListener('click',e=>{const a=e.target.closest('a'),h=(a&&a.getAttribute('href'))||'';if(h.startsWith('#s')){e.preventDefault();z();if(a.hash!==location.hash){location.hash=a.hash;history.replaceState(1,'')}}else if(h.startsWith('#o')){e.preventDefault();const o=document.getElementById(h.slice(1));if(o&&o.hidden){o.hidden=false;k.push(o)}}else if(h==='#x'||(h.startsWith('javascript:')&&k.length)){e.preventDefault();c()}else if(!a){const t=k[k.length-1];if(t&&t.dataset.out!=null&&e.target.closest('.i')?.parentNode!==t)c()}});addEventListener('hashchange',z)"##;
+/// outside an overlay set to close so, close the top one; changing screens closes them all. Only
+/// the top overlay can be used: everything else on its screen is `inert` (no clicks, focus or
+/// keys) while it is open. Focus moves into an overlay as it opens and back to the link that opened
+/// it as it closes.
+const NAV_SCRIPT: &str = r##"const k=[],f=()=>{const t=k.length?k[k.length-1][0]:null,p=t&&t.parentNode;document.querySelectorAll('.s>*').forEach(e=>{e.inert=!!p&&e.parentNode===p&&e!==t})},c=()=>{const x=k.pop();if(x){x[0].hidden=true;f();x[1].focus()}return!!x},z=()=>{while(c());};document.addEventListener('click',e=>{const a=e.target.closest('a'),h=(a&&a.getAttribute('href'))||'';if(h.startsWith('#s')){e.preventDefault();z();if(a.hash!==location.hash){location.hash=a.hash;history.replaceState(1,'')}}else if(h.startsWith('#o')){e.preventDefault();const o=document.getElementById(h.slice(1));if(o&&o.hidden){o.hidden=false;k.push([o,a]);f();o.firstChild.focus()}}else if(h==='#x'||(h.startsWith('javascript:')&&k.length)){e.preventDefault();c()}else if(!a&&k.length){const t=k[k.length-1][0];if(t.dataset.out!=null&&e.target.closest('.d')?.parentNode!==t)c()}});addEventListener('hashchange',z)"##;
 
 /// What one hotspot does in the exported page.
 enum Link {
@@ -165,11 +168,12 @@ impl Export<'_> {
         chain.pop();
         let pct = |v: f64, of: f64| v / of * 100.0;
         let (sw, sh) = (screen.width(), screen.height());
+        let name = attr_escape(&doc.get(o.dest)?.name);
+        // A modal dialog holding the frame's image and, next to it, the frame's links.
         layers[slot] = format!(
-            "<div id=\"o{n}\" class=\"o\" hidden{}{}><div class=\"i i{img}\" role=\"img\" aria-label=\"{}\" style=\"left:{:.3}%;top:{:.3}%;width:{:.3}%;height:{:.3}%\">{}</div></div>",
+            "<div id=\"o{n}\" class=\"o\" hidden{}{}><div class=\"d\" role=\"dialog\" aria-modal=\"true\" tabindex=\"-1\" aria-label=\"{name}\" style=\"left:{:.3}%;top:{:.3}%;width:{:.3}%;height:{:.3}%\"><span class=\"i i{img}\" role=\"img\" aria-label=\"{name}\"></span>{}</div></div>",
             if o.close_on_outside { " data-out" } else { "" },
             o.background.map(|c| format!(" style=\"background:{}\"", c.to_css_hex())).unwrap_or_default(),
-            attr_escape(&doc.get(o.dest)?.name),
             pct(at.x0 - screen.x0, sw),
             pct(at.y0 - screen.y0, sh),
             pct(at.width(), sw),
@@ -228,7 +232,7 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
          html,body{{margin:0;height:100%}}body{{display:flex;align-items:center;justify-content:center;overflow:hidden;background:{}}}\
          .s{{display:none;position:relative;flex:none}}.s:target,.start{{display:block}}.s:target~.start{{display:none}}\
          .s img{{display:block;width:100%;height:100%}}.s a{{position:absolute}}.s a:focus-visible{{outline:2px solid #0d99ff;outline-offset:2px}}\
-         .o{{position:absolute;inset:0}}.i{{position:absolute;background-size:100% 100%}}{images}\
+         .o{{position:absolute;inset:0}}.d{{position:absolute}}.d:focus{{outline:none}}.i{{position:absolute;inset:0;background-size:100% 100%}}{images}\
          </style></head><body>{body}<script>{NAV_SCRIPT}</script></body></html>",
         attr_escape(&doc.name),
         background.to_css_hex()
