@@ -70,8 +70,8 @@ fn cmd_marquee_selects_nested_layers() {
     // From empty canvas, a plain marquee across the frame (not fully covered) gives the layers in it
     // it touches (the group whole), plus the top-level layer.
     assert_eq!(sorted(marquee(&mut s, (-10.0, 10.0), (500.0, 70.0), false, false)), sorted(vec![g, out]));
-    // Cmd/Ctrl: the layers wholly inside it, at the highest level, through the frame (measured
-    // in Figma's web app, 2026-11-20). The group is inside whole; the page's rectangle sticks out.
+    // Cmd/Ctrl: the layers wholly inside it, at the highest level, through the frame. The
+    // group is inside whole; the page's rectangle sticks out.
     assert_eq!(marquee(&mut s, (-10.0, 10.0), (500.0, 70.0), false, true), vec![g]);
     assert_eq!(sorted(marquee(&mut s, (-10.0, -10.0), (500.0, 70.0), false, true)), sorted(vec![g, out]));
     // Only `a` of the group is inside: the group is looked into.
