@@ -441,6 +441,42 @@ fn a_rounded_open_loop_shows_no_edge_where_a_segment_joins_its_ends() {
     assert!(edges(&mut s, 125.0).is_empty(), "rounded, the fill follows the joining segment");
 }
 
+/// An open loop that ends at rounded points (each end turns into a spur another region runs
+/// along): with corner smoothing the corners leave the loop further along, and the fill edge
+/// joins the fill's own ends there.
+#[test]
+fn a_smoothed_open_loops_fill_edge_meets_the_fill() {
+    use figcraft_geom::kurbo::PathEl;
+    let mut s = Session::new();
+    let r = ex(&mut s, "vector.create", json!({"points": [[0, 0], [5, 0]], "closed": false}));
+    let id = crate::params::id_of(&r["id"]).unwrap();
+    let corners = [pt(0.0, 0.0), pt(200.0, 0.0), pt(200.0, 200.0), pt(0.0, 200.0), pt(0.0, -100.0), pt(0.0, 300.0)];
+    let mut n = VectorNetwork::from_points(&corners, false);
+    n.segments = [(0, 1), (1, 2), (2, 3), (0, 4), (3, 5)].iter().map(|&(a, b)| figcraft_doc::Segment::line(a, b)).collect();
+    n.regions.push(figcraft_doc::Region { loops: vec![vec![0, 1, 2]], ..Default::default() });
+    // The spurs bound a region too, so the loop's end points take smoothing.
+    n.regions.push(figcraft_doc::Region { loops: vec![vec![3], vec![4]], ..Default::default() });
+    for v in &mut n.vertices {
+        v.radius = 40.0;
+    }
+    let node = s.doc_mut().unwrap().get_mut(id).unwrap();
+    node.kind = figcraft_doc::NodeKind::Vector { network: n.into() };
+    node.corners.smoothing = 0.6;
+    ex(&mut s, "vector.edit.begin", json!({"id": id}));
+    let doc = s.doc().unwrap();
+    let edges = overlay(doc, &ve(&s)).unwrap().fill_edges;
+    // The first region's loop comes first (the spurs' own loops follow).
+    let [from, to] = edges.first().unwrap_or_else(|| panic!("an edge across the open ends: {edges:?}"));
+    let (path, _) = figcraft_render::node_outline(doc, doc.node(id).unwrap()).unwrap();
+    // The open loop's subpath: the first region's, up to its close.
+    let els: Vec<PathEl> = path.elements().iter().copied().take_while(|e| !matches!(e, PathEl::ClosePath)).collect();
+    let w = doc.world_transform(id);
+    let point = |el: Option<&PathEl>| el.and_then(PathEl::end_point).map(|q| w * q).unwrap();
+    let (start, end) = (point(els.first()), point(els.last()));
+    let near = |a: [f64; 2], b: Point| (a[0] - b.x).hypot(a[1] - b.y) < 1e-6;
+    assert!(near(*from, end) && near(*to, start), "the edge {from:?} → {to:?} joins the fill's ends {end:?} → {start:?}");
+}
+
 #[test]
 fn delete_vs_delete_and_heal() {
     let mut s = Session::new();

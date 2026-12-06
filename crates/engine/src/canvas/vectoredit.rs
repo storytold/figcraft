@@ -496,9 +496,11 @@ pub fn overlay(doc: &Document, ve: &VectorEdit) -> Option<EditOverlay> {
         [q.x, q.y]
     };
     let segments = (0..net.segments.len()).filter_map(|i| net.cubic(i)).map(|c| [p(c.p0), p(c.p1), p(c.p2), p(c.p3)]).collect();
-    // The loops as the fill draws them: rounded, an open loop follows a segment joining its ends.
-    let rounded = net.rounded();
-    let filled = rounded.as_ref().unwrap_or(net);
+    // The loops as the fill draws them: rounded with the layer's smoothing, an open loop follows a
+    // segment joining its ends.
+    let smoothing = doc.node(ve.id).map_or(0.0, |n| n.corners.smoothing);
+    let drawn = figcraft_doc::geometry::drawn_network(net, smoothing);
+    let filled = drawn.as_ref();
     let fill_edges = filled
         .regions
         .iter()
