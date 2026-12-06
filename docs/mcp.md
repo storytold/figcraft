@@ -903,7 +903,8 @@ one undo step and returns the ids it made:
   that isn't a built-in template's, `replace: true` to save over one of yours with that name, at
   most 2,000 layers and 2 MB saved (images included). A headless session doesn't save the
   preferences: its templates last while it runs, and the result says `kept: "session"` (the app's
-  says `"preferences"`). `board.deleteTemplate {name}` → `{name}` removes one of yours.
+  says `"preferences"`). An image that can't be read, or that the file doesn't have, is left out
+  and named in `warnings`. `board.deleteTemplate {name}` → `{name}` removes one of yours.
 - `board.table {rows?, columns?, cells?, x?, y?}` → `{id, rows, columns, cells}`: a table (default
   3 × 3, at most 50 × 20; `cells` is `[["Name", "Role"], …]` row by row and sets the size when
   `rows`/`columns` are left out). It is an auto layout frame of row frames holding cell frames, each

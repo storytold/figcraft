@@ -195,7 +195,8 @@ fn save_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Disabled(SAVE.into(), "select the board objects to save".into()));
     }
     // Base64 takes 4 bytes for every 3: refused from the declared sizes, before any image is read.
-    let image_bytes = image_bytes(doc, &layers);
+    let keys = image_keys(doc, &layers);
+    let image_bytes: u64 = keys.iter().filter_map(|k| doc.images.get(*k)).map(|d| d.byte_len().div_ceil(3) * 4).sum();
     if image_bytes > MAX_BYTES as u64 {
         return Err(too_big(usize::try_from(image_bytes).unwrap_or(usize::MAX)));
     }
@@ -205,7 +206,9 @@ fn save_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(SAVE, format!("a template holds at most {MAX_LAYERS} layers; these are {count}")));
     }
     let b = bounds.ok_or_else(|| bad(SAVE, "the selection has no size to place"))?;
-    let mut warnings = Vec::new();
+    // An image the file doesn't have is missing from the original too: said, not hidden.
+    let mut warnings: Vec<String> =
+        keys.iter().filter(|k| !doc.images.contains_key(**k)).map(|k| format!("an image ({k}) isn't in the file and is left out")).collect();
     let images = images
         .into_iter()
         .filter_map(|(k, d)| match d.bytes() {
@@ -236,10 +239,9 @@ fn save_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
-/// What the images the paints in `layers` (and everything inside them) show take saved, base64,
-/// from their declared sizes: none is read.
-fn image_bytes(doc: &Document, layers: &[NodeId]) -> u64 {
-    let keys: BTreeSet<&str> = layers
+/// The image keys the paints in `layers` (and everything inside them) show.
+fn image_keys<'a>(doc: &'a Document, layers: &[NodeId]) -> BTreeSet<&'a str> {
+    layers
         .iter()
         .flat_map(|i| doc.subtree(*i))
         .filter_map(|x| doc.node(x))
@@ -248,8 +250,7 @@ fn image_bytes(doc: &Document, layers: &[NodeId]) -> u64 {
             figcraft_color::PaintKind::Image(img) => Some(img.image.as_str()),
             _ => None,
         })
-        .collect();
-    keys.into_iter().filter_map(|k| doc.images.get(k)).map(|d| d.byte_len().div_ceil(3) * 4).sum()
+        .collect()
 }
 
 fn too_big(size: usize) -> EngineError {

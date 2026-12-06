@@ -183,3 +183,13 @@ fn a_template_with_a_damaged_image_is_listed_with_a_warning_and_not_placed() {
     assert!(s.execute("board.template", &json!({"name": "Photo"})).is_err(), "refused, not placed without its image");
     assert_eq!(s.doc().unwrap().nodes().count(), before);
 }
+
+#[test]
+fn an_image_missing_from_the_file_is_reported_when_saved() {
+    let mut s = board();
+    let a = id(&s.execute("board.shape", &json!({"shape": "rectangle", "x": 0, "y": 0, "width": 100, "height": 100})).unwrap(), "id");
+    s.execute("fill.add", &json!({"ids": [a], "paint": {"type": "image", "image": "gone"}})).unwrap();
+    assert!(!s.doc().unwrap().images.contains_key("gone"));
+    let out = s.execute("board.saveTemplate", &json!({"name": "Photo", "ids": [a]})).unwrap();
+    assert!(out["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains("gone")))), "{out}");
+}
