@@ -465,7 +465,8 @@ pub(crate) enum Gesture {
         additive: bool,
         base: Vec<NodeId>,
         within: Option<NodeId>,
-        /// A click stepping out of a selected descendant picks its frame. Wait for a real drag
+        /// A click stepping out of a selected descendant picks its frame, and a Cmd/Ctrl click on
+        /// a board's background or on a layer that isn't selected picks it. Wait for a real drag
         /// before replacing that selection with the marquee's contents.
         pending_click: bool,
     },

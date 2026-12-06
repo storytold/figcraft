@@ -59,6 +59,13 @@ pub struct Manifest {
     /// API 3: the plugin draws a widget (Plugins ▸ Widgets, `widget.insert`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub widget: bool,
+    /// Its picture in menus: an `.svg` or `.png` file of its `assets` folder, by plain file name
+    /// (`"assets/icon.svg"` is kept as `icon.svg`). Without one, a tile with its name's first letter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Its tile's background as `#RRGGBB`, behind the letter or a transparent icon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
 }
 
 /// A manifest without `api` was written for the first one.
@@ -439,6 +446,27 @@ impl Manifest {
         }
     }
 
+    /// `icon`: a plain `.svg` or `.png` asset name; `color`: `#RRGGBB`.
+    fn check_tile(&mut self) -> Result<(), String> {
+        if let Some(icon) = &mut self.icon {
+            let name = icon.trim();
+            let name = name.strip_prefix("assets/").unwrap_or(name);
+            let lower = name.to_ascii_lowercase();
+            if crate::bundle::check_asset_name(name).is_err() || !(lower.ends_with(".svg") || lower.ends_with(".png")) {
+                return Err(format!("`icon` must be an .svg or .png file name of the plugin's assets (got `{}`)", truncate(icon)));
+            }
+            *icon = name.to_string();
+        }
+        if let Some(color) = &mut self.color {
+            let hex = color.trim();
+            if hex.len() != 7 || !hex.starts_with('#') || !hex[1..].chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(format!("`color` must be a colour like #02DA96 (got `{}`)", truncate(color)));
+            }
+            *color = hex.to_ascii_uppercase();
+        }
+        Ok(())
+    }
+
     /// Check every field and fill in the defaults (a `run` command when there is none).
     fn validated(mut self) -> Result<Manifest, String> {
         self.check().map_err(|e| format!("manifest: {e}"))?;
@@ -474,6 +502,7 @@ impl Manifest {
             return Err("saveFile needs plugin API 4 (`\"api\": 4`)".into());
         }
         self.check_libraries()?;
+        self.check_tile()?;
         if let Some(net) = &mut self.permissions.network {
             if self.api < 9 {
                 return Err("network access needs plugin API 9 (`\"api\": 9`)".into());

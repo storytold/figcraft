@@ -158,6 +158,30 @@ fn outside_a_corner_rotates_and_inside_moves() {
 }
 
 #[test]
+fn the_point_box_keeps_its_angle_after_releasing_the_rotation_handle() {
+    let mut s = Session::new();
+    rect(&mut s);
+    select_all(&mut s);
+
+    s.pointer(&ev(PointerKind::Down, 110.0, -10.0)).unwrap();
+    s.pointer(&ev(PointerKind::Move, 135.0, 50.0)).unwrap();
+    let during = s.vector_edit_box().unwrap();
+    assert!(during[0].y < during[1].y, "the drag turns the box: {during:?}");
+    s.pointer(&ev(PointerKind::Up, 135.0, 50.0)).unwrap();
+    let after = s.vector_edit_box().unwrap();
+    assert!(during.into_iter().zip(after).all(|(a, b)| near(a, b)), "{during:?} → {after:?}");
+
+    // The rotated corner remains a rotation handle for the next gesture.
+    drag(&mut s, (133.0, 50.0), (110.0, 110.0));
+    let after_second = s.vector_edit_box().unwrap();
+    assert!(near(after_second[0], pt(100.0, 0.0)), "{after_second:?}");
+
+    ex(&mut s, "vector.edit.select", json!({"vertices": [0, 1]}));
+    let new_selection = s.vector_edit_box().unwrap();
+    assert!((new_selection[0].y - new_selection[1].y).abs() < 1e-6, "{new_selection:?}");
+}
+
+#[test]
 fn box_commands_resize_rotate_and_transform() {
     let mut s = Session::new();
     let id = rect(&mut s);
@@ -411,10 +435,20 @@ fn the_box_wraps_points_selected_in_several_layers() {
         let q = page_pt(&s, *id, *v);
         assert!(near(q, pt(ctr.x - r.y, ctr.y + r.x)), "point {v} of {id:?}: {p:?} → {q:?}");
     }
+    let rotated = s.vector_edit_box().unwrap();
+    assert!(
+        c.into_iter().zip(rotated).all(|(p, q)| {
+            let r = p - ctr;
+            near(q, pt(ctr.x - r.y, ctr.y + r.x))
+        }),
+        "{rotated:?}"
+    );
     s.undo().unwrap();
     for (id, v, p) in &before {
         assert!(near(page_pt(&s, *id, *v), *p), "one undo step brings back point {v} of {id:?}");
     }
+    let restored = s.vector_edit_box().unwrap();
+    assert!(c.into_iter().zip(restored).all(|(p, q)| near(p, q)), "{restored:?}");
 }
 
 #[test]

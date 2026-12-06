@@ -485,8 +485,10 @@ pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
             }
         });
         // Per-side weights, two to a row (like the corner radii) so a bound variable's name fits:
-        // each side binds to a number variable on its own.
-        if let Some(sides) = common(doc, sel, |n| n.stroke.sides).flatten() {
+        // each side binds to a number variable on its own. Only kinds the canvas draws them on show them.
+        if let Some(sides) = common(doc, sel, |n| n.stroke.sides).flatten()
+            && crate::selection_cache::every(doc, sel, |n| n.kind.has_independent_corners())
+        {
             let col = widgets::col_width(ui.available_width());
             let fields = ["T", "R", "B", "L"].into_iter().zip(figcraft_engine::cmd::props::STROKE_SIDES);
             for first in [0, 2] {

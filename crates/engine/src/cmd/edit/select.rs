@@ -276,9 +276,6 @@ pub(super) fn toggle(s: &mut Session, p: &Value, what: &str) -> Result<Value> {
             n.locked = value;
         }
     }
-    if what == "locked" && value {
-        s.set_selection(vec![]);
-    }
     Ok(json!({what: value}))
 }
 
