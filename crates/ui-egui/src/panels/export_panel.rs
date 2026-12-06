@@ -76,10 +76,18 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, sel: &[NodeId
             preview_idx = i;
         }
     }
-    let Some(first) = first else { return };
-    preview(app, ui, doc, first, &list, &mut preview_idx);
-    ui.data_mut(|d| d.insert_temp(preview_idx_id, preview_idx));
+    // The preview and the layers' own export need settings; an app project layout doesn't.
+    if let Some(first) = first {
+        preview(app, ui, doc, first, &list, &mut preview_idx);
+        ui.data_mut(|d| d.insert_temp(preview_idx_id, preview_idx));
+    }
+    if sel.is_empty() {
+        return;
+    }
     let layout = layout_row(app, ui);
+    if layout.is_none() && first.is_none() {
+        return;
+    }
     let label = match (layout, layers.len(), name) {
         // A layout writes every selected layer, with or without settings.
         (Some(_), ..) => trn("Export {n} layers", sel.len(), &[]),
@@ -136,6 +144,8 @@ fn layout_row(app: &mut FigApp, ui: &mut Ui) -> Option<&'static str> {
         widgets::label(ui, tr("Layout"), t.text_secondary);
         let w = (ui.available_width() - 4.0).max(48.0);
         let resp = widgets::dropdown(ui, shown, w, None);
+        // Named after its visible label, the layout picked as its value.
+        crate::a11y::combo(&resp, tr("Layout"), shown, crate::a11y::menu_open(&resp));
         menu_popup(&resp).show(|ui| {
             if menu_row(ui, own, "", 0.0, |_, _, _| {}).clicked() {
                 picked = Some(None);
@@ -506,6 +516,7 @@ pub(crate) fn wide_button(ui: &mut Ui, label: &str) -> bool {
     row(ui, 40.0, |ui| {
         let w = ui.available_width();
         let (r, resp) = ui.allocate_exact_size(vec2(w, FIELD_H), Sense::click());
+        crate::a11y::named_button(&resp, label);
         if resp.hovered() {
             ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
         }

@@ -491,7 +491,6 @@ status = "draft — reviewed by a native speaker, awaiting a maintainer's approv
 "{name} ({licence})" = "{name} ({licence})"
 "{name} is not an image this app reads: {error}" = "{name} არ არის სურათი, რომელსაც ეს აპი კითხულობს: {error}"
 "{n} files couldn't be reopened" = { one = "ხელახლა ვერ გაიხსნა ფაილი: {n}", other = "ხელახლა ვერ გაიხსნა ფაილი: {n}" }
-"{n} layers as PNGs in an app project's folders" = { one = "შრე PNG ფაილებად აპის პროექტის საქაღალდეებში: {n}", other = "შრე PNG ფაილებად აპის პროექტის საქაღალდეებში: {n}" }
 "{n} layers were left out: too many files for one export" = { one = "გამოტოვებული შრე: {n} — ერთი ექსპორტისთვის ზედმეტად ბევრი ფაილია", other = "გამოტოვებული შრე: {n} — ერთი ექსპორტისთვის ზედმეტად ბევრი ფაილია" }
 "{n} s" = "{n} წმ"
 "≈ ${cost} at API rates" = "≈ ${cost} API ტარიფებით"

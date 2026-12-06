@@ -63,7 +63,7 @@ enum ExportChoice {
     Layers,
     /// The layers together as one file.
     Once(ExportSetting),
-    /// The layers as PNGs in an app project's folders (`file.exportLayers {layout}`, #1689).
+    /// The layers in an app project's folders (`file.exportLayers {layout}`, #1689).
     App(&'static str),
     /// The whole file as `.fig` (experimental).
     Fig,
@@ -152,7 +152,7 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
             app.ui.pdf_print = next;
         }
         divider(ui);
-        caption(ui, &trn("{n} layers as PNGs in an app project's folders", ids.len(), &[]));
+        caption(ui, &trn("{n} layers in an app project's folders", ids.len(), &[]));
         ui.add_space(4.0);
         for (layout, label, tip) in crate::export_panel::APP_LAYOUTS {
             if row_tip(ui, tr(label), Some(tr(tip))) {

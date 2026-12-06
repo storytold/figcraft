@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use egui::accesskit::Role;
 use figcraft_doc::NodeId;
 use figcraft_engine::Session;
 use serde_json::json;
@@ -65,6 +66,34 @@ fn the_android_switch_picks_drawables_or_pngs_for_vector_layers() {
         assert!(written.is_file(), "{written:?}");
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The window's controls as (role, name, value), from the AccessKit tree.
+fn controls(u: &mut crate::layers_drag_tests::Ui) -> Vec<(Role, String, String)> {
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let out = u.frame_output(vec![]);
+    let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    nodes.iter().map(|(_, n)| (n.role(), n.label().unwrap_or_default().to_string(), n.value().unwrap_or_default().to_string())).collect()
+}
+
+#[test]
+fn a_layer_without_export_settings_can_still_pick_a_layout_in_the_design_panel() {
+    let mut s = Session::new();
+    let ids = rectangles(&mut s, 1);
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    let shown = controls(&mut u);
+    let layout = shown.iter().find(|(role, name, _)| *role == Role::ComboBox && name == "Layout");
+    assert!(layout.is_some_and(|(.., value)| value == "Each layer's own settings"), "the layout choice shows: {shown:?}");
+    // With no settings there's nothing to export the layers' own way...
+    let export = |shown: &[(Role, String, String)]| shown.iter().any(|(role, name, _)| *role == Role::Button && name.starts_with("Export "));
+    assert!(!export(&shown), "{shown:?}");
+    // ...but an app layout writes the layer as it is.
+    u.app.ui.export_layout = Some("ios");
+    let shown = controls(&mut u);
+    assert!(shown.iter().any(|(role, name, _)| *role == Role::Button && name == "Export 1 layer"), "{shown:?}");
+    assert!(export(&shown));
 }
 
 #[test]

@@ -129,8 +129,15 @@ fn strict_writes_nothing_when_a_drawable_would_change_something() {
     // Without `strict` the warnings come back with the file; `vdCompat` applies to the drawable.
     let r = ex(&mut s, "file.exportLayers", json!({"ids": [icon], "layout": "android"}));
     assert!(r["files"][0]["warnings"].as_array().is_some_and(|w| !w.is_empty()), "{r}");
-    let r = ex(&mut s, "file.exportLayers", json!({"ids": [icon], "layout": "android", "vdCompat": "ignore", "strict": true}));
+    let r = ex(&mut s, "file.exportLayers", json!({"ids": [icon], "layout": "android", "vdCompat": "ignore"}));
     assert_eq!(r["files"][0]["warnings"], json!([]));
+    // `ignore` drops content without warnings: strict has nothing to check it by, whether the mode
+    // is passed or is the layer's own export setting's.
+    let p = json!({"ids": [icon], "layout": "android", "vdCompat": "ignore", "strict": true, "dir": dir.to_string_lossy()});
+    assert!(s.execute("file.exportLayers", &p).is_err());
+    ex(&mut s, "export.add", json!({"ids": [icon], "setting": {"format": "xml", "vdCompat": "ignore"}}));
+    assert!(s.execute("file.exportLayers", &json!({"ids": [icon], "strict": true, "dir": dir.to_string_lossy()})).is_err());
+    assert!(!dir.exists(), "nothing written");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

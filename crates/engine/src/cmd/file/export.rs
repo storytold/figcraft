@@ -410,6 +410,10 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
         let mut lost = Vec::new();
         for job in jobs.iter().filter(|j| j.setting.format == ExportFormat::VectorDrawable) {
             let setting = setting_of(job);
+            // `ignore` drops what it can't draw without warnings, so there is nothing to check.
+            if setting.vd_compat == VdCompat::Ignore {
+                return Err(bad(cmd, format!("strict can't check {}: its vdCompat ignore drops content without saying so", job.file)));
+            }
             let (_, warnings) = export_file(doc, &[job.id], &setting, export_scale(doc, &[job.id], &setting))?;
             lost.extend(warnings.into_iter().map(|w| format!("{}: {w}", job.file)));
         }
