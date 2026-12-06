@@ -92,6 +92,18 @@ which can't report a minimised window, about half a second). Only a capture
 of the window itself (`screenshot` with `window`) needs it on screen: it is then an error at once;
 `screenshot` without `window` renders the document instead.
 
+### A file open in a window and in a headless session
+
+A headless session (`--headless`, or a call made with no window) edits its own copy of the file in
+memory: the window sees nothing until the agent calls `save_file`. The open window notices that save
+by itself and reloads the tab in place (`file.refresh`, see [Control protocol](control-protocol.md)),
+keeping the tab, its view and the selection that still exists. Close and reopen are not needed. A
+tab with unsaved changes of its own is not reloaded: the app says once for each such save that the
+file changed on disk, and *Revert to saved* loads the agent's version (or *Save as* keeps both). A save still being
+written, or one the app can't read, leaves the tab as it was and is tried again later. Through the
+ArtCraft Launcher, with the window open, the agent edits the window's own document and every change
+shows at once, with no save needed.
+
 ### Confining file access
 
 The roots below belong to the **headless** side: the session `figcraft-cli mcp` runs itself, with
@@ -551,7 +563,8 @@ ArtCraft Launcher's agents switch for FigCraft.
   reorders variables within their collection (the order the Variables window and the pickers list),
   `variable.sort {collection, group?, descending?}` sorts them by name, numbers by value (50 before
   100), `variable.sortCollections {descending?}` sorts the file's collections the same way (their
-  variables keep their order, and copies of library collections their places). `variable.update {codeSyntax: {WEB?,
+  variables keep their order, and copies of library collections their places), and
+  `variable.moveCollection {collection, before?}` puts one of them before another (by default last; copies of library collections keep their places). `variable.update {codeSyntax: {WEB?,
   iOS?, ANDROID?}}` sets code names (`""` clears); generated CSS uses the Web one, SwiftUI the iOS one and
   Compose the Android one (a variable without one keeps its value there).
 - **Live previews**: `text.preview {command, params}` shows what `style.apply`,

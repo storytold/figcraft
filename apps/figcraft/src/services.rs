@@ -287,7 +287,13 @@ fn watch_system_dark(dark: &AtomicU8, wake: &dyn Fn()) {
         for msg in zbus::blocking::MessageIterator::for_match_rule(rule, &conn, Some(8))? {
             let msg = msg?;
             let body = msg.body();
-            let Ok((namespace, key, value)) = body.deserialize::<(String, String, Value<'_>)>() else { continue };
+            let (namespace, key, value) = match body.deserialize::<(String, String, Value<'_>)>() {
+                Ok(signal) => signal,
+                Err(e) => {
+                    log::debug!("colour scheme: ignoring a setting change that doesn't parse: {e}");
+                    continue;
+                }
+            };
             if namespace == APPEARANCE && key == "color-scheme" {
                 store(scheme(&value));
             }
@@ -413,12 +419,31 @@ const MAX_STATE: u64 = 64 << 20;
 /// wrote: nothing waits on it.
 fn read_state(dir: &Path) -> Value {
     let path = dir.join(STATE);
-    std::fs::metadata(&path)
-        .ok()
-        .filter(|m| m.len() <= MAX_STATE)
-        .and_then(|_| std::fs::read_to_string(path).ok())
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(json!({}))
+    let len = match std::fs::metadata(&path) {
+        Ok(m) => m.len(),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("preferences: can't stat the file: {:?}", e.kind());
+            }
+            return json!({});
+        }
+    };
+    if len > MAX_STATE {
+        return json!({});
+    }
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("preferences: can't read the file: {:?}", e.kind());
+            }
+            return json!({});
+        }
+    };
+    serde_json::from_str(&text).unwrap_or_else(|e| {
+        log::warn!("preferences: the file isn't valid JSON: {e}");
+        json!({})
+    })
 }
 
 /// This run's recent files, then the ones another app window kept in `on_disk` since this run read
@@ -573,7 +598,13 @@ const CLIPBOARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2)
 /// timeout of its own, so an app that hangs must not hang the window too.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn read_clipboard<T: Send + 'static>(_: &mut arboard::Clipboard, read: fn(&mut arboard::Clipboard) -> Option<T>) -> Option<T> {
-    read_on_helper(read, None).recv_timeout(CLIPBOARD_TIMEOUT).ok().flatten()
+    match read_on_helper(read, None).recv_timeout(CLIPBOARD_TIMEOUT) {
+        Ok(value) => value,
+        Err(e) => {
+            log::warn!("clipboard: no answer from the helper thread: {e}");
+            None
+        }
+    }
 }
 
 /// Read the clipboard on a helper thread with its own handle; `ctx` repaints once it's read.

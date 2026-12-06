@@ -314,6 +314,9 @@ impl FigApp {
             self.observe_ime(&ctx, false);
             return;
         }
+        // First, before the panels and the canvas (an open comment thread closes on Escape): Escape
+        // during a drag in the Local variables window ends the drag, and nothing else.
+        crate::variables_panel::keys(self, &ctx);
         let hidden = self.session.ds().map(|d| d.view.ui_hidden).unwrap_or(false);
         // Minimized (Shift+Cmd/Ctrl+\, the Minimize button by the file name): "collapses the
         // navigation bar, left sidebar, and right sidebar"; "If you select an object while the
@@ -469,8 +472,6 @@ impl FigApp {
             self.panels_unsaved = false;
             self.services.save_prefs(&self.session.prefs);
         }
-        // First: Escape during a drag in the Local variables window ends the drag, and nothing else.
-        crate::variables_panel::keys(self, &ctx);
         // Before the shortcuts: keys the hovered pane's prototype uses don't reach the editor, and
         // the arrows step through comment threads with the Comment tool.
         present::show_pane(self, &ctx);
