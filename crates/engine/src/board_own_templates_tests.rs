@@ -136,3 +136,32 @@ fn a_template_too_large_to_keep_is_refused() {
     assert!(r.is_err(), "over the layer cap: {r:?}");
     assert!(s.prefs.board_templates.is_empty());
 }
+
+/// A store that never loads: the size check must refuse before asking it.
+#[derive(Debug)]
+struct NeverLoads;
+
+impl figcraft_doc::ImageLoader for NeverLoads {
+    fn store_id(&self) -> u64 {
+        0
+    }
+    fn load(&self, _: &str) -> Option<std::sync::Arc<Vec<u8>>> {
+        None
+    }
+    fn stream_to(&self, _: &str, _: &mut dyn std::io::Write) -> std::io::Result<bool> {
+        Ok(false)
+    }
+}
+
+#[test]
+fn an_image_too_large_to_keep_is_refused_before_it_is_read() {
+    let mut s = board();
+    let a = id(&s.execute("board.shape", &json!({"shape": "rectangle", "x": 0, "y": 0, "width": 100, "height": 100})).unwrap(), "id");
+    s.execute("fill.add", &json!({"ids": [a], "paint": {"type": "image", "image": "big"}})).unwrap();
+    let big = figcraft_doc::ImageData::lazy("big".into(), crate::board_own_templates::MAX_BYTES as u64, 10, 10, std::sync::Arc::new(NeverLoads));
+    s.doc_mut().unwrap().images.insert("big".into(), big);
+    // Read, the image would be left out with a warning and the save would go through.
+    let r = s.execute("board.saveTemplate", &json!({"name": "Photo", "ids": [a]}));
+    assert!(r.is_err(), "over the size cap: {r:?}");
+    assert!(s.prefs.board_templates.is_empty());
+}

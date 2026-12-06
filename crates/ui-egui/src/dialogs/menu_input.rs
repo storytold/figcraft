@@ -115,8 +115,14 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
     if let Some((id, params)) = action {
         let saved = app.run(id, params);
         // A refused name (too long, a built-in's) stays in the dialog to change.
-        if let (Some(_), MenuInput::SaveTemplate { name, .. }) = (&saved, &input) {
-            app.toast(crate::i18n::trf("Saved “{name}” as a template", &[("name", &name.trim())]));
+        if let (Some(out), MenuInput::SaveTemplate { name, .. }) = (&saved, &input) {
+            // An image left out is said, not hidden behind "Saved".
+            let warnings = out.get("warnings").and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(serde_json::Value::as_str);
+            let msg = std::iter::once(crate::i18n::trf("Saved “{name}” as a template", &[("name", &name.trim())]))
+                .chain(warnings.map(str::to_string))
+                .collect::<Vec<_>>()
+                .join(". ");
+            app.toast(msg);
         } else if saved.is_none() && matches!(input, MenuInput::SaveTemplate { .. }) {
             if let MenuInput::SaveTemplate { confirm, .. } = &mut input {
                 *confirm = false;
