@@ -163,9 +163,12 @@ fn named_instances(
 }
 
 /// The values axis `i` of `face` takes in its named instances, each once, in order: the dots on
-/// its slider, which pull the knob onto them.
+/// its slider, which pull the knob onto them. A value outside the axis (a malformed font) is left
+/// out, so the pull never sets one.
 pub(super) fn instance_stops(face: &figcraft_text::Face, i: usize) -> Vec<f64> {
-    let mut stops: Vec<f64> = face.instances.iter().filter_map(|inst| inst.coords.get(i).copied()).filter(|v| v.is_finite()).collect();
+    let Some(axis) = face.axes.get(i) else { return Vec::new() };
+    let mut stops: Vec<f64> =
+        face.instances.iter().filter_map(|inst| inst.coords.get(i).copied()).filter(|v| (axis.min..=axis.max).contains(v)).collect();
     stops.sort_by(f64::total_cmp);
     stops.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
     stops
