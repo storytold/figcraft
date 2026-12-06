@@ -281,8 +281,9 @@ pub(super) fn preview_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) if is_picture => Some(page.body),
         Some(src) => match read(s, &src) {
             Ok(p) => Some(p.body),
-            Err(e) => {
-                log::warn!("link card picture {src} can't be read: {e}");
+            Err(_) => {
+                // Only the host: the address and the network's error text may carry a path, a query or credentials.
+                log::warn!("link card picture from {} can't be read", site_of(&src));
                 None
             }
         },

@@ -170,3 +170,47 @@ fn a_page_that_cant_be_reached_leaves_the_card_and_open_link_asks_the_window() {
     let sticky = id(&s.execute("board.sticky", &json!({"x": 0, "y": 0})).unwrap(), "id");
     assert!(s.execute("board.openLink", &json!({"id": sticky})).is_err());
 }
+
+/// Keeps what is logged, so a test can check what the engine lets out.
+struct Captured(Mutex<Vec<String>>);
+
+impl log::Log for Captured {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+    fn log(&self, record: &log::Record<'_>) {
+        self.0.lock().unwrap().push(record.args().to_string());
+    }
+    fn flush(&self) {}
+}
+
+#[test]
+fn diagnostics_keep_addresses_and_tokens_out_of_the_log() {
+    static LOG: Captured = Captured(Mutex::new(Vec::new()));
+    log::set_logger(&LOG).unwrap();
+    log::set_max_level(log::LevelFilter::Debug);
+
+    // A picture that can't be read is logged by its host alone, whatever the error says.
+    let (mut s, _) = online([page(
+        "https://example.com/post",
+        "text/html",
+        br#"<meta property="og:image" content="https://user:pw@img.example.org:8443/private/cat.png?sig=SECRETQ">"#,
+    )]);
+    let c = card(&mut s, "https://example.com/post");
+    s.execute("board.linkPreview", &json!({"id": c})).unwrap();
+
+    // A background library request that fails with no library cached.
+    let link = "figcraft://join?host=h:1&file=f&token=SECRETTOKEN";
+    s.library_answer(link, Err(format!("couldn't reach {link}")));
+
+    let messages = LOG.0.lock().unwrap().clone();
+    let picture: Vec<_> = messages.iter().filter(|m| m.contains("link card picture")).collect();
+    let library: Vec<_> = messages.iter().filter(|m| m.contains("team library")).collect();
+    assert!(picture.len() == 1 && picture[0].contains("img.example.org"), "{messages:?}");
+    assert_eq!(library.len(), 1, "{messages:?}");
+    for m in picture.iter().chain(library.iter()) {
+        for secret in ["private", "cat.png", "SECRET", "pw@", "8443", "token", "figcraft://"] {
+            assert!(!m.contains(secret), "{secret} leaked: {m}");
+        }
+    }
+}

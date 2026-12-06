@@ -412,7 +412,7 @@ pub(super) fn sync_instance_from(doc: &mut Document, inst: NodeId, before: Optio
     if rescale {
         let snapshot = was.is_none().then(|| doc.clone());
         if let Err(e) = crate::cmd::arrange::scale_node(doc, inst, 1.0 / factor) {
-            log::warn!("instance {inst:?}: couldn't scale it down before the rebuild: {e}");
+            log::debug!("instance {inst:?}: couldn't scale it down before the rebuild: {e}");
         }
         if let Some(shown) = was.or(snapshot.as_ref()) {
             drop_scale_overrides(doc, inst, shown);
@@ -423,7 +423,7 @@ pub(super) fn sync_instance_from(doc: &mut Document, inst: NodeId, before: Optio
     restore_slot_content(doc, kept);
     if rescale {
         if let Err(e) = crate::cmd::arrange::scale_node(doc, inst, factor) {
-            log::warn!("instance {inst:?}: couldn't scale it back after the rebuild: {e}");
+            log::debug!("instance {inst:?}: couldn't scale it back after the rebuild: {e}");
         }
         if let Some(n) = doc.node_mut(inst) {
             n.scale_factor = stored;
@@ -561,7 +561,7 @@ fn restore_slot_content(doc: &mut Document, kept: Vec<(NodeId, Vec<Node>)>) {
             // Pre-order: every parent is back before its children.
             let id = n.id;
             if let Err(e) = insert_linked(doc, n) {
-                log::warn!("slot content {id:?} couldn't come back: {e}");
+                log::debug!("slot content {id:?} couldn't come back: {e}");
             }
         }
         // Never leave links to a layer that couldn't come back.
