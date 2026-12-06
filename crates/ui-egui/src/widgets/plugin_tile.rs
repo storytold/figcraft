@@ -42,7 +42,8 @@ fn icon(ctx: &egui::Context, s: &Session, m: &Manifest) -> Option<egui::TextureH
     let name = m.icon.as_deref()?;
     let px = TILE * ctx.pixels_per_point();
     let (cache, key) = (Id::unique("plugin_tile_icons"), Id::unique((&m.id, name, &m.version, px.to_bits())));
-    if let Some((_, tex)) = ctx.data(|d| d.get_temp::<IconCache>(cache).and_then(|c| c.into_iter().find(|(k, _)| *k == key))) {
+    // Looked up in place: `get_temp` would clone every cached texture handle each frame.
+    if let Some(tex) = ctx.data_mut(|d| d.get_temp_mut_or_default::<IconCache>(cache).iter().find(|(k, _)| *k == key).map(|(_, t)| t.clone())) {
         return tex;
     }
     let tex = draw_icon(s, m, px).map(|image| ctx.load_texture(format!("plugin-icon-{}", m.id), image, egui::TextureOptions::LINEAR));
