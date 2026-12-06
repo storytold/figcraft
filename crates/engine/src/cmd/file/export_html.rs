@@ -23,15 +23,19 @@ const MAX_SIDE: f64 = 8192.0;
 /// a screen change to a later entry plays the transition of the entry reached, to an earlier one
 /// the reverse of the entry left. While one plays, the body has the transition's class (`t3`), the
 /// screen left is `out` and the screen shown `in`; `from` puts them where it starts for one style
-/// pass. Both screens' hotspots are hidden while it plays (no click or focus on a link that isn't
+/// pass. As in the player, both screens move inside the box of the screen shown: it clips its own
+/// image, and the screen left is clipped to that box through `--clip` (a dissolve shows both whole).
+/// Both screens' hotspots are hidden while it plays (no click or focus on a link that isn't
 /// where it is drawn), and come back when it ends or another change cuts it short. Viewers who ask
 /// for reduced motion get instant changes.
 const NAV_SCRIPT: &str = "const R=matchMedia('(prefers-reduced-motion: reduce)'),b=document.body,shown=()=>document.querySelector('.s:target')||document.querySelector('.start');\
 let st=history.state||{i:0},cur=shown(),end;\
 document.addEventListener('click',e=>{const a=e.target.closest('a[href^=\"#s\"]');if(a){e.preventDefault();if(a.hash!==location.hash){location.hash=a.hash;history.replaceState({i:st.i+1,t:a.dataset.t,r:a.dataset.r},'')}}});\
 addEventListener('hashchange',()=>{const n=history.state||{i:0},f=cur,t=shown(),k=n.i>st.i?n.t:n.i<st.i?st.r:null;st=n;cur=t;if(end)end();if(k!=null&&f&&t&&f!==t&&!R.matches)play(f,t,'t'+k)});\
-function play(f,t,c){f.classList.add('out');t.classList.add('in');b.classList.add(c,'from');b.offsetWidth;b.classList.remove('from');\
-const s=parseFloat(getComputedStyle(t.querySelector('img')).transitionDuration)||0,h=setTimeout(end=()=>{clearTimeout(h);end=null;f.classList.remove('out');t.classList.remove('in');b.classList.remove(c)},s*1000+50)}";
+function play(f,t,c){f.classList.add('out');t.classList.add('in');b.classList.add(c,'from');\
+const a=t.getBoundingClientRect(),o=f.getBoundingClientRect();f.style.setProperty('--clip',`inset(${a.top-o.top}px ${o.right-a.right}px ${o.bottom-a.bottom}px ${a.left-o.left}px)`);\
+b.offsetWidth;b.classList.remove('from');\
+const s=parseFloat(getComputedStyle(t.querySelector('img')).transitionDuration)||0,h=setTimeout(end=()=>{clearTimeout(h);end=null;f.style.removeProperty('--clip');f.classList.remove('out');t.classList.remove('in');b.classList.remove(c)},s*1000+50)}";
 
 /// How a navigate link changes screens: its transition, duration (ms) and easing.
 type Motion = (Transition, u32, Easing);
@@ -123,7 +127,7 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
          html,body{{margin:0;height:100%}}body{{display:flex;align-items:center;justify-content:center;overflow:hidden;background:{}}}\
          .s{{display:none;position:relative;flex:none}}.s:target,.start{{display:block}}.s:target~.start{{display:none}}\
          .s img{{display:block;width:100%;height:100%}}.s a{{position:absolute}}.s a:focus-visible{{outline:2px solid #0d99ff;outline-offset:2px}}\
-         .s.out{{display:block!important;position:absolute;pointer-events:none}}.s.in,.s.out{{overflow:hidden}}.s.in{{z-index:1}}\
+         .s.out{{display:block!important;position:absolute;pointer-events:none;clip-path:var(--clip,none)}}.s.in{{overflow:hidden;z-index:1}}\
          .s.in a,.s.out a{{visibility:hidden;pointer-events:none}}{motion_css}\
          </style></head><body>{body}<script>{NAV_SCRIPT}</script></body></html>",
         attr_escape(&doc.name),
@@ -238,6 +242,10 @@ fn motion_css(k: usize, tr: Transition, ms: u32, easing: Easing) -> String {
     }
     if from_on_top {
         let _ = write!(css, "{t} .out{{z-index:2}}");
+    }
+    if fade {
+        // A dissolve moves nothing: the screen left shows whole under the one fading in.
+        let _ = write!(css, "{t} .s.out{{clip-path:none}}");
     }
     css
 }

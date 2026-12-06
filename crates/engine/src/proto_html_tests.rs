@@ -214,6 +214,35 @@ fn navigate_transitions_play_as_css_and_back_plays_them_reversed() {
 }
 
 #[test]
+fn screens_of_different_sizes_move_inside_the_screen_shown() {
+    let mut s = Session::new();
+    let narrow = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 200})));
+    let wide = idv(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 400, "height": 300})));
+    let to_wide = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20, "parent": narrow})));
+    let to_narrow = idv(&ex(&mut s, "shape.rectangle", json!({"x": 210, "y": 10, "width": 20, "height": 20, "parent": wide})));
+    ex(&mut s, "proto.interaction.add", json!({"id": to_wide, "dest": wide, "transition": {"type": "push", "direction": "left"}}));
+    ex(&mut s, "proto.interaction.add", json!({"id": to_narrow, "dest": narrow, "transition": {"type": "dissolve"}}));
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+    let css = style(&html);
+
+    // Forward (narrow to wide) and back (wide to narrow) both clip to the box of the screen shown:
+    // it clips its own image, and the screen left is cut to that box, not to its own.
+    assert!(css.contains(".s.in{overflow:hidden;z-index:1}"), "{css}");
+    assert!(css.contains("pointer-events:none;clip-path:var(--clip,none)}"), "{css}");
+    assert!(!css.contains(".s.out{overflow") && !css.contains(".s.in,.s.out{overflow"), "the screen left is not cut to its own box: {css}");
+    assert!(
+        html.contains("const a=t.getBoundingClientRect(),o=f.getBoundingClientRect();f.style.setProperty('--clip',`inset(${a.top-o.top}px ${o.right-a.right}px ${o.bottom-a.bottom}px ${a.left-o.left}px)`)"),
+        "the clip is the shown screen's box, measured from the screen left (negative where it is bigger)"
+    );
+    assert!(html.contains("f.style.removeProperty('--clip')"), "the clip goes when the transition ends");
+    let (push, push_back) = (class_of(screen(&html, 0), "t").unwrap(), class_of(screen(&html, 0), "r").unwrap());
+    assert!(!css.contains(&format!("{push} .s.out{{clip-path:none}}")) && !css.contains(&format!("{push_back} .s.out{{clip-path:none}}")));
+    // A dissolve shows both screens whole.
+    let fade = class_of(screen(&html, 1), "t").unwrap();
+    assert!(css.contains(&format!("{fade} .s.out{{clip-path:none}}")), "{css}");
+}
+
+#[test]
 fn custom_curves_keep_the_presenters_limits() {
     let mut s = Session::new();
     let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 200})));
