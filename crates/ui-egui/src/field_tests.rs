@@ -443,8 +443,8 @@ fn the_arrow_keys_step_by_the_nudge_amounts_and_fractional_fields_by_their_own()
 
 #[test]
 fn arrow_steps_on_a_fill_opacity_keep_the_field_editing() {
-    // A paint keeps its opacity in single precision, so the stepped value read back differs in
-    // the last digits; that is not an outside change that ends the edit (#3048).
+    // A paint keeps its opacity in single precision and within 0–100%, so the value read back can
+    // differ from the one stepped to; that is not an outside change that ends the edit (#3048).
     let (mut u, a, _) = setup();
     u.frame(vec![]);
     let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
@@ -459,12 +459,63 @@ fn arrow_steps_on_a_fill_opacity_keep_the_field_editing() {
     click(&mut u, pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32));
     let shift = Modifiers { shift: true, ..Modifiers::NONE };
     let fill = |u: &Ui| u.app.session.doc().unwrap().node(a).unwrap().fills[0].opacity;
-    for want in [0.9, 0.8, 0.7] {
-        key(&mut u, Key::ArrowDown, shift);
-        assert!((fill(&u) - want).abs() < 1e-6, "fill opacity {} (wanted {want})", fill(&u));
-        assert!(u.ctx.text_edit_focused(), "the opacity field keeps the keyboard after a step to {want}");
+    // Up at 100% and Down at 0% stay at the limit, and the next step goes from the limit, not from
+    // past it.
+    let (up, down) = (Key::ArrowUp, Key::ArrowDown);
+    let mut steps = vec![(up, 1.0), (down, 0.9)];
+    steps.extend((0..=8u8).rev().map(|tenths| (down, f32::from(tenths) / 10.0)));
+    steps.extend([(down, 0.0), (up, 0.1)]);
+    for (k, want) in steps {
+        key(&mut u, k, shift);
+        assert!((fill(&u) - want).abs() < 1e-6, "fill opacity {} (wanted {want} after {k:?})", fill(&u));
+        assert!(u.ctx.text_edit_focused(), "the opacity field keeps the keyboard after {k:?} to {want}");
     }
     assert!(geom(&u, a).1 == 20.0, "the layer did not move");
+}
+
+#[test]
+fn an_outside_change_right_after_an_arrow_step_ends_the_edit() {
+    let (mut u, a, _) = setup();
+    let (h_pos, _) = field(&mut u, "Height");
+    click(&mut u, h_pos);
+    let up = |pressed| Event::Key { key: Key::ArrowUp, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    u.frame(vec![up(true), up(false)]);
+    assert_eq!(geom(&u, a).3, 31.0, "the step applied");
+    // Before the field sees the stepped value back, the height changes elsewhere.
+    u.app.session.execute("node.set", &json!({"id": a, "props": {"height": 75.0}})).unwrap();
+    u.frame(vec![]);
+    let h_editing = u.ctx.data(|d| d.get_temp::<String>(Id::unique("lay_h").with("editing")));
+    assert_eq!(h_editing, None, "the draft of the stepped height is dropped");
+    assert_eq!(field(&mut u, "Height").1, "75", "the field shows the height set elsewhere");
+}
+
+#[test]
+fn an_outside_change_a_step_could_explain_is_shown_and_not_overwritten() {
+    let (mut u, a, _) = setup();
+    let (h_pos, _) = field(&mut u, "Height");
+    click(&mut u, h_pos);
+    let up = |pressed| Event::Key { key: Key::ArrowUp, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    u.frame(vec![up(true), up(false)]);
+    // Between the height before the step (30) and after it (31): a clamp could have left it there.
+    u.app.session.execute("node.set", &json!({"id": a, "props": {"height": 30.5}})).unwrap();
+    u.frame(vec![]);
+    let h_editing = u.ctx.data(|d| d.get_temp::<String>(Id::unique("lay_h").with("editing")));
+    assert_eq!(h_editing.as_deref(), Some("30.5"), "the field's draft is the height set elsewhere, not the stepped one");
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    assert_eq!(geom(&u, a).3, 30.5, "committing the field leaves the height set elsewhere");
+}
+
+#[test]
+fn a_small_outside_change_to_a_large_value_ends_the_edit() {
+    let (mut u, a, _) = setup();
+    u.app.session.execute("node.set", &json!({"id": a, "props": {"height": 1e9}})).unwrap();
+    let (h_pos, _) = field(&mut u, "Height");
+    click(&mut u, h_pos);
+    assert!(u.ctx.text_edit_focused(), "the Height field is editing");
+    u.app.session.execute("node.set", &json!({"id": a, "props": {"height": 1e9 + 100.0}})).unwrap();
+    u.frame(vec![]);
+    let h_editing = u.ctx.data(|d| d.get_temp::<String>(Id::unique("lay_h").with("editing")));
+    assert_eq!(h_editing, None, "the draft of the old height is dropped, so it can't overwrite the new one");
 }
 
 #[test]
