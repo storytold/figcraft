@@ -9,6 +9,7 @@
 use serde::{Deserialize, Serialize};
 
 mod blend;
+pub mod cmyk;
 mod hsx;
 mod icc;
 mod lch;
@@ -785,6 +786,8 @@ impl Paint {
     }
 }
 
+#[cfg(test)]
+mod cmyk_tests;
 #[cfg(test)]
 mod gradient_tests;
 #[cfg(test)]

@@ -85,7 +85,7 @@ fn crop_and_bleed_marks_are_hairlines_outside_the_bleed() {
     assert!(s.contains(&format!("{near} {m} m {far} {m} l")) && s.contains(&format!("{m} {near} m {m} {far} l")), "{s}");
     // In registration black (RGB) or all four inks (CMYK).
     assert!(s.contains("0 0 0 RG"), "{s}");
-    let (_, lines, s) = marks(PrintSettings { bleed: 9.0, crop_marks: true, bleed_marks: true, cmyk: true });
+    let (_, lines, s) = marks(PrintSettings { bleed: 9.0, crop_marks: true, bleed_marks: true, cmyk: true, ..Default::default() });
     assert!(lines == 16 && s.contains("1 1 1 1 K"), "{s}");
     // Bleed marks: along the bleed's edges.
     let edge = m - 9.0;
@@ -204,7 +204,7 @@ fn soft_masks_stay_rgb_while_what_they_mask_prints_in_cmyk() {
 fn hostile_print_settings_still_export() {
     let (d, f) = frame();
     for print in [
-        PrintSettings { bleed: f64::NAN, crop_marks: true, bleed_marks: true, cmyk: true },
+        PrintSettings { bleed: f64::NAN, crop_marks: true, bleed_marks: true, cmyk: true, output_intent: true },
         PrintSettings { bleed: f64::INFINITY, bleed_marks: true, ..Default::default() },
         PrintSettings { bleed: -50.0, crop_marks: true, ..Default::default() },
         PrintSettings { bleed: 1e12, crop_marks: true, ..Default::default() },
@@ -225,4 +225,13 @@ fn hostile_print_settings_still_export() {
         export_pdf(&d, &[big], &PdfOptions { print: PrintSettings { bleed: 20.0, ..Default::default() }, ..Default::default() }),
         Err(PdfError::TooLarge(..))
     ));
+}
+
+#[test]
+fn only_a_cmyk_print_names_its_profile_as_output_intent() {
+    let (d, f) = frame();
+    let has = |p: PrintSettings| text(&export(&d, f, p)).contains("/GTS_PDFX");
+    assert!(has(PrintSettings { cmyk: true, output_intent: true, ..Default::default() }));
+    assert!(!has(PrintSettings { cmyk: true, ..Default::default() }));
+    assert!(!has(PrintSettings { output_intent: true, ..Default::default() }), "an RGB file names no CMYK profile");
 }

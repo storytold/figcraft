@@ -268,7 +268,11 @@ fn print_summary(p: &PrintSettings) -> String {
     if p.bleed_marks && p.bleed() > 0.0 {
         parts.push(tr("bleed marks").to_string());
     }
-    parts.push(if p.cmyk { "CMYK" } else { "RGB" }.to_string());
+    parts.push(match (p.cmyk, p.writes_output_intent()) {
+        (true, true) => tr("CMYK with its profile").to_string(),
+        (true, false) => "CMYK".to_string(),
+        _ => "RGB".to_string(),
+    });
     if p.bleed() <= 0.0 && !p.marks() {
         parts.push(tr("no bleed").to_string());
     }
@@ -278,7 +282,8 @@ fn print_summary(p: &PrintSettings) -> String {
 }
 
 /// PDF print options: bleed (typed with a unit: "3 mm", "0.125 in", "9 pt"; anything else keeps
-/// the bleed), crop and bleed marks, CMYK colour. Returns the options when one changed.
+/// the bleed), crop and bleed marks, CMYK colour and, with CMYK, its profile embedded as the
+/// output intent. Returns the options when one changed.
 pub(crate) fn print_options(ui: &mut Ui, id: Id, p: &PrintSettings) -> Option<PrintSettings> {
     let t = Tokens::get(ui.ctx());
     let mut next = *p;
@@ -297,15 +302,22 @@ pub(crate) fn print_options(ui: &mut Ui, id: Id, p: &PrintSettings) -> Option<Pr
             *on = !*on;
         }
     }
+    if next.cmyk && widgets::checkbox(ui, next.output_intent, tr("Embed CMYK profile")) {
+        next.output_intent = !next.output_intent;
+    }
+    // Turning CMYK off drops its profile too.
+    if p.cmyk && !next.cmyk {
+        next.output_intent = false;
+    }
     if p.bleed_marks && p.bleed() <= 0.0 {
         widgets::label(ui, tr("Bleed marks need a bleed"), t.text_secondary);
     }
     (next != *p).then_some(next)
 }
 
-/// Print options as command params (`bleed`, `cropMarks`, `bleedMarks`, `cmyk`).
+/// Print options as command params (`bleed`, `cropMarks`, `bleedMarks`, `cmyk`, `outputIntent`).
 pub(crate) fn print_params(p: &PrintSettings) -> Value {
-    json!({"bleed": p.bleed(), "cropMarks": p.crop_marks, "bleedMarks": p.bleed_marks, "cmyk": p.cmyk})
+    json!({"bleed": p.bleed(), "cropMarks": p.crop_marks, "bleedMarks": p.bleed_marks, "cmyk": p.cmyk, "outputIntent": p.writes_output_intent()})
 }
 
 /// `file.export` params for `setting`: its size, format and options (PDF: its print options).
