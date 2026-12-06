@@ -168,6 +168,8 @@ mod merge_list_tests;
 #[cfg(test)]
 mod merge_tests;
 #[cfg(test)]
+mod merge_text_tests;
+#[cfg(test)]
 mod owned_tests;
 #[cfg(test)]
 mod packed_welcome_tests;

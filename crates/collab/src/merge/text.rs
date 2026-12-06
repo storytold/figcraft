@@ -1,0 +1,385 @@
+//! Three-way merge of a text layer's content: the characters each side typed, deleted or replaced
+//! since the base merge character by character, and styled ranges and paragraph settings follow the
+//! characters they belong to.
+//!
+//! Each side's edits are found with a shortest edit script against the base (Myers' diff over
+//! chars, so multi-byte text is never cut inside a character). Edits of different parts of the
+//! text merge; edits of the same characters, or insertions at the same place, conflict unless
+//! both sides made the same edit. A character both sides kept takes the style both sides gave it,
+//! field by field (a font on one side and a colour on the other both apply); the same field
+//! changed both ways conflicts. Characters one side typed keep that side's style. The layer's
+//! other text settings (alignment, resizing, list style…) merge field by field the same way.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+
+use figcraft_doc::text::{ParaList, StyleRun, TextData, TextStyle};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use super::{Side, merge_fields};
+
+/// The most steps, and the most inserted plus deleted chars, a shortest edit script may take to
+/// find; past either, the changed middle of the text is one edit (which then conflicts with any
+/// edit of the other side inside it). Bounds the time and memory hostile or huge texts can cost.
+const MAX_WORK: usize = 1_000_000;
+const MAX_EDITS: usize = 2_000;
+
+/// Text settings saved for a text as it was (an imported file's line breaks and box size, checked
+/// against the content before use): when both sides changed them, the merged text drops them and
+/// is laid out afresh.
+const SAVED: &[&str] = &["saved_breaks", "saved_size"];
+
+/// Fields merged here character by character rather than field by field.
+const BY_CHAR: &[&str] = &["characters", "style", "runs", "paragraphs"];
+
+/// One side's edit of the base: base chars `start..end` replaced by the side's chars
+/// `at..at + len`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Hunk {
+    start: usize,
+    end: usize,
+    at: usize,
+    len: usize,
+}
+
+/// Where a merged character comes from: a base char both sides kept (its index in the base, the
+/// branch and main), or one a side typed (its index on that side).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Src {
+    Kept { o: usize, b: usize, m: usize },
+    Typed(Side, usize),
+}
+
+/// The furthest `x` on diagonal `k` in row `d` of a Myers trace (row `d` holds diagonals
+/// `-d, -d + 2, …, d`); `None` off the row or where no path reached.
+fn at(row: &[Option<usize>], d: usize, k: isize) -> Option<usize> {
+    usize::try_from(k + d as isize).ok().and_then(|i| row.get(i / 2)).copied().flatten()
+}
+
+/// The edit that reaches diagonal `k` furthest from the previous row (`prev`: each diagonal's
+/// furthest `x`): from diagonal `k + 1` one char typed (moving down) or from `k - 1` one char
+/// deleted (moving right), whichever ends further along, never leaving the `n` × `m` grid.
+/// Returns the diagonal it starts from and the `x` it ends at.
+fn step(prev: impl Fn(isize) -> Option<usize>, k: isize, n: usize, m: usize) -> Option<(isize, usize)> {
+    let down = prev(k + 1).filter(|x| (*x as isize - k - 1) < m as isize).map(|x| (k + 1, x));
+    let right = prev(k - 1).filter(|x| *x < n).map(|x| (k - 1, x + 1));
+    match (down, right) {
+        (Some(d), Some(r)) => Some(if r.1 > d.1 { r } else { d }),
+        (d, r) => d.or(r),
+    }
+}
+
+/// The pairs `(i, j)` of chars `a[i] == b[j]` a shortest edit script from `a` to `b` keeps, in
+/// order (Myers' greedy diff); `None` when finding one would take more than [`MAX_WORK`] steps or
+/// [`MAX_EDITS`] edits.
+fn kept_pairs<T: PartialEq>(a: &[T], b: &[T]) -> Option<Vec<(usize, usize)>> {
+    let (n, m) = (a.len(), b.len());
+    let max = (n + m).min(MAX_EDITS);
+    // Each diagonal's furthest x so far, diagonal k at index k + max + 1.
+    let mut v: Vec<Option<usize>> = vec![None; 2 * max + 3];
+    let idx = |k: isize| usize::try_from(k + max as isize + 1).ok();
+    let mut trace: Vec<Vec<Option<usize>>> = Vec::new();
+    let mut work = 0usize;
+    let mut end = None;
+    'search: for d in 0..=max {
+        let di = d as isize;
+        for k in (-di..=di).step_by(2) {
+            let start = if d == 0 { Some((0, 0)) } else { step(|k| idx(k).and_then(|i| v.get(i)).copied().flatten(), k, n, m) };
+            let reached = start.and_then(|(_, x)| Some((x, usize::try_from(x as isize - k).ok()?)));
+            // The furthest point on diagonal k: the edit, then the run of kept chars after it.
+            let furthest = reached.map(|(mut x, mut y)| {
+                while x < n && y < m && a.get(x) == b.get(y) {
+                    (x, y) = (x + 1, y + 1);
+                    work += 1;
+                }
+                (x, y)
+            });
+            if furthest == Some((n, m)) {
+                end = Some(d);
+                break 'search;
+            }
+            if let Some(slot) = idx(k).and_then(|i| v.get_mut(i)) {
+                *slot = furthest.map(|(x, _)| x);
+            }
+            work += 1;
+            if work > MAX_WORK {
+                return None;
+            }
+        }
+        trace.push((-di..=di).step_by(2).map(|k| idx(k).and_then(|i| v.get(i)).copied().flatten()).collect());
+    }
+    let end = end?;
+    let mut pairs = Vec::new();
+    let (mut x, mut y) = (n, m);
+    for d in (1..=end).rev() {
+        let row = trace.get(d - 1)?;
+        let k = x as isize - y as isize;
+        let (pk, mid) = step(|k| at(row, d - 1, k), k, n, m)?;
+        // Back along the run of kept chars to where the edit ended, then to where it started.
+        while x > mid {
+            (x, y) = (x - 1, y.checked_sub(1)?);
+            pairs.push((x, y));
+        }
+        x = at(row, d - 1, pk)?;
+        y = usize::try_from(x as isize - pk).ok()?;
+    }
+    while x > 0 && y > 0 {
+        (x, y) = (x - 1, y - 1);
+        pairs.push((x, y));
+    }
+    pairs.reverse();
+    Some(pairs)
+}
+
+/// The edits that turn `o` into `x`, in order.
+fn hunks<T: PartialEq>(o: &[T], x: &[T]) -> Vec<Hunk> {
+    let pre = o.iter().zip(x).take_while(|(a, b)| a == b).count();
+    let (o2, x2) = (o.get(pre..).unwrap_or_default(), x.get(pre..).unwrap_or_default());
+    let suf = o2.iter().rev().zip(x2.iter().rev()).take_while(|(a, b)| a == b).count();
+    let (a, b) = (o2.get(..o2.len() - suf).unwrap_or_default(), x2.get(..x2.len() - suf).unwrap_or_default());
+    if a.is_empty() && b.is_empty() {
+        return Vec::new();
+    }
+    let whole = || vec![Hunk { start: pre, end: pre + a.len(), at: pre, len: b.len() }];
+    let Some(pairs) = kept_pairs(a, b) else { return whole() };
+    let mut out = Vec::new();
+    let (mut i0, mut j0) = (0, 0);
+    for (i, j) in pairs.into_iter().chain([(a.len(), b.len())]) {
+        if i > i0 || j > j0 {
+            out.push(Hunk { start: pre + i0, end: pre + i, at: pre + j0, len: j - j0 });
+        }
+        (i0, j0) = (i + 1, j + 1);
+    }
+    out
+}
+
+/// Both sides' edits of `n` base chars merged: the merged chars' sources, or `None` when edits
+/// overlap or insert at the same place (and aren't the same edit).
+fn merge_edits(n: usize, (bc, hb): (&[char], &[Hunk]), (mc, hm): (&[char], &[Hunk])) -> Option<Vec<Src>> {
+    let typed = |c: &[char], h: &Hunk| c.get(h.at..h.at + h.len).map(<[char]>::to_vec);
+    let mut out = Vec::with_capacity(n.max(bc.len()).max(mc.len()));
+    let (mut ib, mut im, mut pos) = (0, 0, 0);
+    // The last edit taken on each side: (base end, side end), for lining up the chars kept after it.
+    let (mut lb, mut lm) = ((0, 0), (0, 0));
+    let kept =
+        |o: usize, lb: (usize, usize), lm: (usize, usize)| Src::Kept { o, b: (o + lb.1).saturating_sub(lb.0), m: (o + lm.1).saturating_sub(lm.0) };
+    loop {
+        // The edit taken next, the side it's from, and the same edit on main when both made it.
+        let (side, h, same) = match (hb.get(ib), hm.get(im)) {
+            (None, None) => break,
+            (Some(x), Some(y)) if x.start == y.start || (x.start < y.end && y.start < x.end) => {
+                if (x.start, x.end) != (y.start, y.end) || typed(bc, x)? != typed(mc, y)? {
+                    return None;
+                }
+                (ib, im) = (ib + 1, im + 1);
+                (Side::Branch, x, Some(y))
+            }
+            (Some(x), Some(y)) if x.start < y.start => {
+                ib += 1;
+                (Side::Branch, x, None)
+            }
+            (Some(x), None) => {
+                ib += 1;
+                (Side::Branch, x, None)
+            }
+            (_, Some(y)) => {
+                im += 1;
+                (Side::Main, y, None)
+            }
+        };
+        out.extend((pos..h.start).map(|o| kept(o, lb, lm)));
+        out.extend((h.at..h.at + h.len).map(|j| Src::Typed(side, j)));
+        match side {
+            Side::Branch => lb = (h.end, h.at + h.len),
+            Side::Main => lm = (h.end, h.at + h.len),
+        }
+        if let Some(y) = same {
+            lm = (y.end, y.at + y.len);
+        }
+        pos = h.end;
+    }
+    out.extend((pos..n).map(|o| kept(o, lb, lm)));
+    Some(out)
+}
+
+/// Three-way merge of a value that merges field by field (a text style, the text settings):
+/// `None` when a field changed both ways.
+fn merge_value<T: Serialize + DeserializeOwned + PartialEq + Clone>(o: &T, b: &T, m: &T) -> Option<T> {
+    if b == o {
+        return Some(m.clone());
+    }
+    if m == o || b == m {
+        return Some(b.clone());
+    }
+    let json = |v: &T| serde_json::to_value(v).ok();
+    let f = merge_fields(&json(o)?, &json(b)?, &json(m)?)?;
+    if !f.branch.is_empty() {
+        return None;
+    }
+    serde_json::from_value(Value::Object(f.merged)).ok()
+}
+
+/// Each char's style on one side: the uniform spans and the span each char is in.
+struct Styles<'a> {
+    spans: Vec<(usize, usize, &'a TextStyle)>,
+    of: Vec<usize>,
+}
+
+impl<'a> Styles<'a> {
+    fn new(t: &'a TextData) -> Self {
+        let spans = t.spans();
+        let of = spans.iter().enumerate().flat_map(|(i, (s, e, _))| std::iter::repeat_n(i, e.saturating_sub(*s))).collect();
+        Styles { spans, of }
+    }
+
+    /// The span char `i` is in.
+    fn span(&self, i: usize) -> Option<usize> {
+        self.of.get(i).copied()
+    }
+
+    fn style(&self, span: usize) -> Option<&'a TextStyle> {
+        self.spans.get(span).map(|(_, _, s)| *s)
+    }
+}
+
+/// The merged chars' styles as runs over `style` (the merged layer style); `None` when a char both
+/// sides kept had the same style field changed both ways.
+fn merged_runs(src: &[Src], sides: [&TextData; 3], style: &TextStyle) -> Option<Vec<StyleRun>> {
+    let [o, b, m] = sides.map(Styles::new);
+    let side = |s: Side| if s == Side::Branch { &b } else { &m };
+    // Styles both sides changed differently, merged field by field once per span triple.
+    let mut mixed: HashMap<(usize, usize, usize), TextStyle> = HashMap::new();
+    let mut runs: Vec<StyleRun> = Vec::new();
+    let mut open: Option<(usize, Cow<TextStyle>)> = None;
+    for (i, s) in src.iter().enumerate() {
+        let st: Cow<TextStyle> = match *s {
+            Src::Typed(x, j) => Cow::Borrowed(side(x).style(side(x).span(j)?)?),
+            Src::Kept { o: io, b: ib, m: im } => {
+                let key = (o.span(io)?, b.span(ib)?, m.span(im)?);
+                let (so, sb, sm) = (o.style(key.0)?, b.style(key.1)?, m.style(key.2)?);
+                if sb == so {
+                    Cow::Borrowed(sm)
+                } else if sm == so || sb == sm {
+                    Cow::Borrowed(sb)
+                } else if let Some(v) = mixed.get(&key) {
+                    Cow::Owned(v.clone())
+                } else {
+                    let v = merge_value(so, sb, sm)?;
+                    mixed.insert(key, v.clone());
+                    Cow::Owned(v)
+                }
+            }
+        };
+        match &open {
+            Some((_, cur)) if **cur == *st => {}
+            _ => {
+                if let Some((start, cur)) = open.take().filter(|(_, cur)| **cur != *style) {
+                    runs.push(StyleRun { start, end: i, style: cur.into_owned() });
+                }
+                open = Some((i, st));
+            }
+        }
+    }
+    if let Some((start, cur)) = open.filter(|(_, cur)| **cur != *style) {
+        runs.push(StyleRun { start, end: src.len(), style: cur.into_owned() });
+    }
+    Some(runs)
+}
+
+/// For each char of `t`, the paragraph after it (the number of line breaks up to and including it).
+fn paragraph_after(t: &[char]) -> Vec<usize> {
+    t.iter()
+        .scan(0, |p, c| {
+            *p += usize::from(*c == '\n');
+            Some(*p)
+        })
+        .collect()
+}
+
+/// The merged paragraphs' list settings: each line break carries the settings of the paragraph it
+/// starts; `None` when a paragraph both sides kept had its settings changed both ways.
+fn merged_paragraphs(src: &[Src], chars: [&[char]; 3], sides: [&TextData; 3]) -> Option<Vec<ParaList>> {
+    let [o, b, m] = sides;
+    let [po, pb, pm] = chars.map(paragraph_after);
+    let three = |x: ParaList, y: ParaList, z: ParaList| {
+        if y == x {
+            Some(z)
+        } else if z == x || y == z {
+            Some(y)
+        } else {
+            None
+        }
+    };
+    let mut out = vec![three(o.para_list(0), b.para_list(0), m.para_list(0))?];
+    for s in src {
+        let list = match *s {
+            Src::Kept { o: i, b: j, m: k } if chars[0].get(i) == Some(&'\n') => {
+                three(o.para_list(*po.get(i)?), b.para_list(*pb.get(j)?), m.para_list(*pm.get(k)?))?
+            }
+            Src::Typed(Side::Branch, j) if chars[1].get(j) == Some(&'\n') => b.para_list(*pb.get(j)?),
+            Src::Typed(Side::Main, k) if chars[2].get(k) == Some(&'\n') => m.para_list(*pm.get(k)?),
+            _ => continue,
+        };
+        out.push(list);
+    }
+    Some(out)
+}
+
+/// The text settings other than the characters, their styles and paragraphs, merged field by field
+/// (a saved layout changed both ways is dropped); `None` when another field changed both ways.
+fn merged_settings(o: &TextData, b: &TextData, m: &TextData) -> Option<TextData> {
+    let json = |t: &TextData| {
+        let mut v = serde_json::to_value(t).ok()?;
+        let obj = v.as_object_mut()?;
+        BY_CHAR.iter().for_each(|k| {
+            obj.remove(*k);
+        });
+        Some(v)
+    };
+    let f = merge_fields(&json(o)?, &json(b)?, &json(m)?)?;
+    let mut merged = f.merged;
+    for name in f.branch.keys() {
+        if !SAVED.contains(&name.as_str()) {
+            return None;
+        }
+        merged.remove(name);
+    }
+    serde_json::from_value(Value::Object(merged)).ok()
+}
+
+/// Text `o` changed to `b` on the branch and to `m` on main, merged; `None` when the changes
+/// conflict (the same characters edited both ways, or the same setting or style field of a char
+/// both kept changed both ways).
+pub(super) fn merge_text(o: &TextData, b: &TextData, m: &TextData) -> Option<TextData> {
+    let [oc, bc, mc]: [Vec<char>; 3] = [o, b, m].map(|t| t.characters.chars().collect());
+    let src = merge_edits(oc.len(), (bc.as_slice(), &hunks(&oc, &bc)), (mc.as_slice(), &hunks(&oc, &mc)))?;
+    let mut out = merged_settings(o, b, m)?;
+    out.style = merge_value(&o.style, &b.style, &m.style)?;
+    out.runs = merged_runs(&src, [o, b, m], &out.style)?;
+    let paragraphs = if [o, b, m].iter().all(|t| t.paragraphs.is_empty()) {
+        Vec::new()
+    } else {
+        merged_paragraphs(&src, [oc.as_slice(), bc.as_slice(), mc.as_slice()], [o, b, m])?
+    };
+    out.characters = src
+        .iter()
+        .filter_map(|s| match *s {
+            Src::Kept { o: i, .. } => oc.get(i),
+            Src::Typed(Side::Branch, j) => bc.get(j),
+            Src::Typed(Side::Main, k) => mc.get(k),
+        })
+        .collect();
+    let plain = ParaList { list: out.list, ..ParaList::default() };
+    out.paragraphs = if paragraphs.iter().all(|p| *p == plain) { Vec::new() } else { paragraphs };
+    out.normalize();
+    Some(out)
+}
+
+/// The edits that turn `o` into `x`: (base start, base end, typed).
+#[cfg(test)]
+pub(crate) fn edits_for_test(o: &str, x: &str) -> Vec<(usize, usize, String)> {
+    let (oc, xc): (Vec<char>, Vec<char>) = (o.chars().collect(), x.chars().collect());
+    hunks(&oc, &xc).iter().map(|h| (h.start, h.end, xc.get(h.at..h.at + h.len).unwrap_or_default().iter().collect())).collect()
+}
