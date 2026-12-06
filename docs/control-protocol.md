@@ -177,14 +177,16 @@ per step; the request succeeds even when some steps fail (see [MCP server](mcp.m
 
 `file.refresh {automatic?}` reloads externally changed native files that have no local edits, gestures,
 text/version previews, live session or open branch tabs. It keeps tab identity, view, and any
-selection still present in the replacement, returning `{refreshed: [document uid], errors: [message]}`.
+selection still present in the replacement, returning `{refreshed: [document uid], errors: [message],
+conflicts: [message]}`; `conflicts` lists the files another process saved while their tab has
+unsaved edits, which were left unloaded.
 The desktop app uses `automatic: true`: a failed replacement waits 30 seconds before another
 attempt, and its deadline wakes the app even if its stamp stays unchanged. An explicit refresh
 (the default, `automatic: false`) retries immediately. The UI reports each file/replacement
 failure once until recovery or a new stamp.
 
 The desktop app runs this when its file watcher notices a save from another process. Conflicting
-local edits stay unsaved: use Revert to saved to load the disk version, or Save as to a different
+local edits stay unsaved, and the app says so once for each such save: use Revert to saved to load the disk version, or Save as to a different
 file to keep both. `file.save {overwrite: true}` explicitly chooses the local version.
 
 Inside `command.batch`, a step can name itself with `"as"` and later steps use its result:

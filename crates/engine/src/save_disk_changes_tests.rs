@@ -154,6 +154,41 @@ fn refresh_keeps_local_edits_and_retries_once_undone() {
     let _ = std::fs::remove_file(path);
 }
 
+/// A save from another process (figcraft-cli, say) that local edits keep out of the tab is said
+/// once per save, listed on every refresh, and forgotten once the tab takes the file again.
+#[test]
+fn refresh_tells_once_when_local_edits_keep_another_apps_save_out() {
+    let path = temp_file("refresh-notice");
+    let (mut first, mut second) = two_windows(&path);
+    second.execute("shape.ellipse", &json!({"width": 30, "height": 30})).unwrap();
+    second.message = None;
+    first.execute("page.rename", &json!({"name": "Saved elsewhere"})).unwrap();
+    first.execute("file.save", &json!({})).unwrap();
+    let result = second.execute("file.refresh", &json!({"automatic": true})).unwrap();
+    assert_eq!(result["conflicts"].as_array().unwrap().len(), 1, "{result}");
+    let notice = second.message.take().expect("the user hears of the kept-out save");
+    assert!(notice.contains("unsaved changes") && notice.contains("Revert to saved"), "{notice}");
+    // More edits and refreshes keep reporting it, without repeating the notice.
+    second.execute("shape.ellipse", &json!({"width": 10, "height": 10})).unwrap();
+    second.message = None;
+    let again = second.execute("file.refresh", &json!({"automatic": true})).unwrap();
+    assert_eq!(again["conflicts"], result["conflicts"]);
+    assert!(second.message.is_none(), "the same save is announced once");
+    // Another save is a new conflict.
+    first.execute("page.rename", &json!({"name": "Saved again"})).unwrap();
+    first.execute("file.save", &json!({})).unwrap();
+    second.execute("file.refresh", &json!({"automatic": true})).unwrap();
+    assert!(second.message.take().is_some(), "a later save is announced too");
+    // Reverting loads the file; nothing is in conflict afterwards.
+    second.execute("file.revert", &json!({})).unwrap();
+    second.message = None;
+    let settled = second.execute("file.refresh", &json!({"automatic": true})).unwrap();
+    assert_eq!(settled["conflicts"], json!([]));
+    assert!(second.message.is_none());
+    assert_eq!(second.doc().unwrap().node(second.page().unwrap()).unwrap().name, "Saved again");
+    let _ = std::fs::remove_file(path);
+}
+
 #[test]
 fn refresh_never_ends_a_gesture_or_version_preview() {
     let path = temp_file("refresh-busy");
