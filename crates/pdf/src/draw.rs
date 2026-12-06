@@ -48,7 +48,7 @@ pub(crate) struct Exporter<'a> {
     /// Above zero while drawing into a soft mask (nothing there is visible or clickable).
     pub(crate) masking: usize,
     /// [`Self::masking`] where the scene being drawn began (a pattern source is a scene of its
-    /// own): above it, a shown mask only masks.
+    /// own): above it, a shown mask draws once and masks through that drawing.
     pub(crate) mask_scope: usize,
     /// Above zero while drawing a pattern tile (links and backdrops belong to the page).
     pub(crate) tiling: usize,
