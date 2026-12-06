@@ -100,12 +100,14 @@ pub struct Sink {
 
 /// The window's agents link: it keeps its token and connection file in `settings_dir`, follows
 /// `switch`, and hands the requests of each server it starts to [`control_server::forward_agents`].
-/// Each request runs confined to the agent folders, or with `own_roots` (the app was started with
-/// automation roots) to the app's own roots, as before.
-pub fn link(settings_dir: Option<PathBuf>, switch: AgentSwitch, own_roots: bool, sink: Sink) -> Agents {
+/// Each request runs confined to the agent folders, or to `own_roots`, the roots the app was
+/// started with, when it was started with any, as before; the forwarder knows which, so it checks
+/// them against the roots `figcraft-cli mcp` sends.
+pub fn link(settings_dir: Option<PathBuf>, switch: AgentSwitch, own_roots: Option<Arc<Roots>>, sink: Sink) -> Agents {
     let version = format!("{APP_NAME} {}", env!("CARGO_PKG_VERSION"));
     let forward = move |requests, folders: Folders| -> Option<Box<dyn std::any::Any>> {
-        let roots = move || (!own_roots).then(|| folders.lock().unwrap_or_else(PoisonError::into_inner).clone());
+        let own_roots = own_roots.clone();
+        let roots = move || Some(own_roots.clone().unwrap_or_else(|| folders.lock().unwrap_or_else(PoisonError::into_inner).clone()));
         match control_server::forward_agents(requests, roots, sink.queue.clone(), sink.ctx.clone(), sink.events.clone()) {
             Ok(forwarding) => Some(Box::new(forwarding)),
             Err(e) => {

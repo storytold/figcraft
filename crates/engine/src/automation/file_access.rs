@@ -142,6 +142,60 @@ pub fn folders_answer(roots: Option<&Roots>) -> serde_json::Value {
     answer
 }
 
+/// The key under which `figcraft-cli mcp` sends the open window the roots it was given, with the
+/// request's own parameters under [`WITHIN_PARAMS`]: only `method` and `params` reach the window's
+/// agents forwarder, which takes them apart again ([`unwrap_within`]).
+pub const WITHIN: &str = "automationWithin";
+/// The request's own parameters beside [`WITHIN`].
+pub const WITHIN_PARAMS: &str = "automationParams";
+
+/// `params` sent with `within` (a [`Roots::to_json`]): the window runs the request only while the
+/// folders it confines the request to lie inside them ([`lies_within`]).
+pub fn wrap_within(params: serde_json::Value, within: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({ WITHIN: within, WITHIN_PARAMS: params })
+}
+
+/// `params` as [`wrap_within`] sent them, and the roots they came with; anything else as it is.
+pub fn unwrap_within(params: serde_json::Value) -> (serde_json::Value, Option<serde_json::Value>) {
+    match params {
+        serde_json::Value::Object(mut fields) if fields.len() == 2 && fields.contains_key(WITHIN) && fields.contains_key(WITHIN_PARAMS) => {
+            let within = fields.remove(WITHIN);
+            (fields.remove(WITHIN_PARAMS).unwrap_or_default(), within)
+        }
+        other => (other, None),
+    }
+}
+
+/// Whether a request confined to `roots` (`None`: not confined) stays inside `within`, the roots
+/// the sender was given ([`wrap_within`]): every folder it may read inside one `within` may read,
+/// every folder it may write inside one `within` may write. Checked with the very roots the request
+/// then runs under, so nothing can change them between the check and the run (rule 18).
+pub fn lies_within(roots: Option<&Roots>, within: &serde_json::Value) -> std::result::Result<(), String> {
+    let refuse = |why: String| Err(format!("this request may reach files outside the folders `figcraft-cli mcp` was given: {why}"));
+    let Some(roots) = roots else {
+        return refuse("the window doesn't confine it to any folder".into());
+    };
+    let list = |key: &str| -> Option<Vec<String>> { within.get(key)?.as_array()?.iter().map(|p| p.as_str().map(str::to_string)).collect() };
+    let (Some(read), Some(write)) = (list("read"), list("write")) else {
+        return refuse(format!("no folders came with it ({within})"));
+    };
+    let within = match Roots::new(&read, &write) {
+        Ok(within) => within,
+        Err(e) => return refuse(e),
+    };
+    let reads = roots.read.iter().chain(&roots.write).map(|p| (p, Access::Read));
+    for (folder, access) in reads.chain(roots.write.iter().map(|p| (p, Access::Write))) {
+        if within.check(folder, access).is_err() {
+            return refuse(format!(
+                "the window's folders are {}, those it was given {}; give it automation roots that hold FigCraft's agent folders (Preferences › AI agents), or the roots FigCraft was started with",
+                roots.to_json(),
+                within.to_json()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `path` as a refusal names it. A relative path also says what it was taken as: it is made absolute
 /// against the working folder, which differs between a headless server and an app it attaches to.
 /// That is done by name, so it tells nothing about what is on disk.

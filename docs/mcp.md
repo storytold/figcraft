@@ -24,9 +24,9 @@ without a window.
    or turning Allow Agent Control off, stops it and removes the file. Only you can tick it: an
    agent's request can't change these settings, over any channel.
 2. Register `figcraft-cli mcp` with both automation roots and no `--headless`. Like every agent
-   entry point it refuses to start without them, and the window gets a call only while the folders
-   it confines agents to lie inside them, as the window reports them before every call: the agent
-   folders (Preferences › AI agents…; `Documents/ArtCraft/Agents/FigCraft` unless you picked your
+   entry point it refuses to start without them. Every call carries them, and the window runs it
+   only while the folders it confines that call to lie inside them, checked with the very folders
+   the call then runs under: the agent folders (Preferences › AI agents…; `Documents/ArtCraft/Agents/FigCraft` unless you picked your
    own), or the roots FigCraft was started with. Otherwise the call says so and nothing reaches the
    window. Giving the agent folder itself as both roots is enough. It picks its route when it
    starts: if agents were still off then, it runs headless in those folders, so restart the MCP
@@ -96,7 +96,7 @@ The server lives in `crates/mcp` (`figcraft-mcp`) and is started by the CLI:
 
 | Command | Backend |
 |---|---|
-| `figcraft-cli mcp` (both roots) | **The open app**: chosen when the server starts. If agents may use FigCraft then (Preferences › AI agents, or the ArtCraft Launcher's switch with the `AI-MCP` flag, see [Set up](#in-the-open-figcraft-window)), each call goes to the open FigCraft window while they still may and its agent folders lie inside the roots; while it is closed, the saved *When FigCraft is closed* setting decides (start it by default), or `--when-closed launch\|headless\|error` instead. Otherwise the server is headless in the roots for its whole run: restart it after turning agents on. |
+| `figcraft-cli mcp` (both roots) | **The open app**: chosen when the server starts. If agents may use FigCraft then (Preferences › AI agents, or the ArtCraft Launcher's switch with the `AI-MCP` flag, see [Set up](#in-the-open-figcraft-window)), each call goes to the open FigCraft window while they still may, which runs it only while its agent folders lie inside the roots (otherwise the call fails and says why, with no fallback to headless); while it is closed, the saved *When FigCraft is closed* setting decides (start it by default), or `--when-closed launch\|headless\|error` instead. Otherwise the server is headless in the roots for its whole run: restart it after turning agents on. |
 | `figcraft-cli mcp --headless` | **Headless**: an in-process engine session with one untitled document. No window; renders with the CPU renderer. |
 | `figcraft-cli mcp --attach <port>` | **Attached** (deprecated, goes in a future release; it prints a line saying so): drives a running FigCraft app through its control channel (`figcraft --control <port>`). The user sees every change live. |
 
@@ -157,8 +157,8 @@ shows at once, with no save needed.
 
 The roots below confine the session `figcraft-cli mcp` runs itself, with no window. On the open
 window's route the window confines each call to its agent folders (or the roots it was started
-with), and the CLI sends a call there only while those, as the window reports them
-(`agent.folders`), lie inside the roots. A server attached with `--attach` runs the commands inside
+with); every call carries the roots and the window runs it only while those folders lie inside
+them, checked with the folders the call then runs under. A server attached with `--attach` runs the commands inside
 the app instead, so the app confines them — from the flags it was started with, not from anything
 passed to the CLI.
 
@@ -671,7 +671,7 @@ a later step can use `{"$step": 0, "field": "ids/0"}` to target the first match.
 | `type_text {text, id?}` | Type into the text being edited, or replace the contents of text layer `id`. |
 | `inspect_ui {}` | Tool, view and status (and panels, timings and the app's `windows` when attached). |
 | `wait_for_changes {after?, timeoutMs?, topics?, limit?}` | Wait for new comment events in the attached app; returns pending events at once, else waits up to `timeoutMs` (default 20 s, max 25 s). Pass the returned `cursor` back to keep watching. Headless returns immediately. |
-| `agent_folders {}` | Where FigCraft opens and saves files for agents: `{read_folder, write_folder, confined}`, the folders this session's file access is confined to (the window's answer while it is open, otherwise the headless session's); `null` for a direction it may not use, `confined: false` for a window attached with `--attach` that has no roots. |
+| `agent_folders {}` | Where FigCraft opens and saves files for agents: `{read_folder, write_folder, confined, roots}`, the folders this session's file access is confined to (the window's answer while it is open, otherwise the headless session's); `null` for a direction it may not use, `confined: false` (and `roots: null`) for a window attached with `--attach` that has no roots. `roots` is `{read, write, allowedServers}`: every folder that may be read and written, as confinement applies them now. |
 
 ### Design context
 

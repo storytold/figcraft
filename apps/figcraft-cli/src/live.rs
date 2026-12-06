@@ -9,8 +9,9 @@
 //! as every route does (rule 18): a session without a window is confined to them, and a call goes
 //! to the window only while the folders it confines this connection to lie inside them: the agent
 //! folders (`Documents/ArtCraft/Agents/FigCraft` unless the person picked their own in
-//! Preferences), or the roots the app was started with, as the window itself reports them before
-//! every call ([`window_inside`]).
+//! Preferences), or the roots the app was started with. Every call carries the command's roots
+//! ([`Attached::within`]) and the window checks them with the roots it then runs that call under
+//! (`figcraft_engine::file_access::lies_within`), so nothing changes between the check and the run.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -18,7 +19,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use craft_control::agents::{self, AgentSettings, Consent, HeadlessFolders, Live, LiveConfig, Route, WhenAppClosed, Window};
 use craft_control::auth;
-use figcraft_engine::file_access::{Access, Roots, confined};
+use figcraft_engine::file_access::{Roots, confined};
 use figcraft_mcp::{Attached, Backend, Headless};
 use serde_json::Value;
 
@@ -125,8 +126,8 @@ fn session(folders: &HeadlessFolders, more_write: &[PathBuf], servers: &[String]
 pub struct Options {
     /// The app's settings folder, where its connection file is.
     pub config_dir: PathBuf,
-    /// The automation roots the command was given, checked: a window call goes ahead only while
-    /// the folders the window confines it to lie inside them ([`window_inside`]).
+    /// The automation roots the command was given, checked: every window call carries them, and the
+    /// window runs it only while the folders it confines it to lie inside them ([`Attached::within`]).
     pub roots: Roots,
     /// `--automation-read-root`.
     pub read_roots: Vec<PathBuf>,
@@ -149,28 +150,6 @@ pub struct Options {
 /// The MCP backend that routes each call ([`Options`]).
 pub struct LiveBackend {
     live: Live<WindowRoute, Session>,
-    roots: Roots,
-}
-
-/// Whether the open `window` confines this connection's requests to folders inside `roots`, as its
-/// `agent.folders` answer gives them: the roots it applies now (its agent folders, or the roots
-/// the app was started with), not the saved settings. Otherwise what the call answers: a window
-/// call that may reach files outside the command's roots would break rule 18.
-pub(crate) fn window_inside(window: &mut Attached, roots: &Roots) -> Result<(), String> {
-    let answer = window.agent_folders()?;
-    let folders =
-        |key: &str| -> Option<Vec<PathBuf>> { answer.get("roots")?.get(key)?.as_array()?.iter().map(|p| p.as_str().map(PathBuf::from)).collect() };
-    let inside = |key: &str, access| folders(key).is_some_and(|dirs| dirs.iter().all(|d| roots.check(d, access).is_ok()));
-    if answer.get("confined") == Some(&Value::Bool(true)) && inside("read", Access::Read) && inside("write", Access::Write) {
-        return Ok(());
-    }
-    let theirs = answer.get("roots").filter(|r| !r.is_null()).map_or_else(|| "none reported".to_string(), Value::to_string);
-    Err(format!(
-        "the {APP_NAME} window may reach files outside the folders this command was given ({}); its folders: {theirs}. \
-         Give `figcraft-cli mcp` automation roots that hold {APP_NAME}'s agent folders (Preferences › AI agents), \
-         or the roots {APP_NAME} was started with",
-        roots.to_json(),
-    ))
 }
 
 impl LiveBackend {
@@ -187,8 +166,9 @@ impl LiveBackend {
                 Consent::new(consent(saved_consent), settings)
             },
             move |w: &Window| {
-                let a =
-                    Attached::signed_in(&w.addr(), w.token.clone()).map_err(|e| format!("can't reach the FigCraft window at {}: {e}", w.addr()))?;
+                let a = Attached::signed_in(&w.addr(), w.token.clone())
+                    .map_err(|e| format!("can't reach the FigCraft window at {}: {e}", w.addr()))?
+                    .within(&roots);
                 let a = match timeout {
                     Some(t) => a.with_timeout(t).map_err(|e| format!("can't reach the FigCraft window at {}: {e}", w.addr()))?,
                     None => a,
@@ -202,7 +182,7 @@ impl LiveBackend {
         cfg.default_folder = default_folder;
         cfg.launch = launch;
         cfg.when_closed = when_closed;
-        Self { live: Live::new(cfg), roots }
+        Self { live: Live::new(cfg) }
     }
 
     /// Run `window` or `headless` on the route the next call takes.
@@ -212,11 +192,7 @@ impl LiveBackend {
         headless: impl FnOnce(&mut Headless) -> Result<R, String>,
     ) -> Result<R, String> {
         match self.live.resolve()? {
-            Route::Window(w) => {
-                let mut w = w.lock().unwrap_or_else(PoisonError::into_inner);
-                window_inside(&mut w, &self.roots)?;
-                window(&mut w)
-            }
+            Route::Window(w) => window(&mut w.lock().unwrap_or_else(PoisonError::into_inner)),
             Route::Headless(Session(h, roots)) => confined(Some(&roots), || headless(&mut h.lock().unwrap_or_else(PoisonError::into_inner))),
         }
     }

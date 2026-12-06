@@ -20,12 +20,13 @@ const OTHER: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba98765
 
 /// A FigCraft window's agents channel: a connection signs in with `token` (the framework's
 /// handshake, as the app's `AgentLink` server takes it), then every request is answered with
-/// `{"from": "window", "method": …}`; `agent.folders` also says the window confines its requests
-/// to `folder`.
+/// `{"from": "window", "method": …}`, while the roots the request carries hold `folder`, which the
+/// window confines its requests to, as the app's forwarder checks them; otherwise with its refusal.
 fn fake_window(token: &'static str, folder: &Path) -> u16 {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
-    let roots = json!({"read": [folder], "write": [folder]});
+    let dir = [folder.to_string_lossy().into_owned()];
+    let roots = Arc::new(Roots::new(&dir, &dir).unwrap());
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let roots = roots.clone();
@@ -35,7 +36,7 @@ fn fake_window(token: &'static str, folder: &Path) -> u16 {
     port
 }
 
-fn serve(stream: TcpStream, token: &str, roots: Value) {
+fn serve(stream: TcpStream, token: &str, roots: Arc<Roots>) {
     use craft_automation::security::{AuthStep, ServerHandshake};
     let mut out = stream.try_clone().unwrap();
     let mut handshake = ServerHandshake::new();
@@ -52,12 +53,12 @@ fn serve(stream: TcpStream, token: &str, roots: Value) {
             continue;
         }
         let v: Value = serde_json::from_str(&line).unwrap();
-        let mut result = json!({"from": "window", "method": v["method"]});
-        if v["method"] == "agent.folders" {
-            result["confined"] = json!(true);
-            result["roots"] = roots.clone();
-        }
-        let _ = writeln!(out, "{}", json!({"id": v["id"], "ok": true, "result": result}));
+        let (_, within) = figcraft_engine::file_access::unwrap_within(v["params"].clone());
+        let reply = match within.map(|within| figcraft_engine::file_access::lies_within(Some(&roots), &within)) {
+            Some(Err(error)) => json!({"id": v["id"], "ok": false, "error": error}),
+            _ => json!({"id": v["id"], "ok": true, "result": {"from": "window", "method": v["method"]}}),
+        };
+        let _ = writeln!(out, "{reply}");
     }
 }
 
@@ -104,9 +105,9 @@ fn a_call_goes_to_the_open_window_with_its_token() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// Rule 18: a window that confines its requests to folders outside the command's roots, as it
-// reports them itself (its agent folders, or the roots the app was started with), gets no call,
-// and the call says why; a window inside them gets it.
+// Rule 18: every window call carries the command's roots, so a window that confines its requests
+// to folders outside them (its agent folders, or the roots the app was started with) runs none and
+// says why; a window inside them runs it.
 #[test]
 fn a_window_with_folders_outside_the_roots_gets_no_call() {
     let dir = folder("outside");
@@ -123,7 +124,7 @@ fn a_window_with_folders_outside_the_roots_gets_no_call() {
     };
     for window in [&outside, &dir] {
         let error = backend(window).call("document.inspect", json!({})).unwrap_err();
-        assert!(error.contains("outside the folders this command was given"), "{error}");
+        assert!(error.contains("outside the folders `figcraft-cli mcp` was given"), "{error}");
     }
     let reply = backend(&inside).call("document.inspect", json!({})).unwrap();
     assert_eq!(reply, json!({"from": "window", "method": "document.inspect"}));
@@ -155,7 +156,7 @@ fn agent_folders_answers_for_the_route_the_call_takes() {
 
     publish(&dir, fake_window(TOKEN, &dir), TOKEN);
     let mut window = LiveBackend::new(options(&dir, true));
-    assert_eq!(window.agent_folders().unwrap()["from"], json!("window"), "the window's own answer");
+    assert_eq!(window.agent_folders().unwrap(), json!({"from": "window", "method": "agent.folders"}));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

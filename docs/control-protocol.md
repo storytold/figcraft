@@ -516,9 +516,13 @@ The folders this connection's requests may open files from and save them to:
 or the app's own automation roots when it was started with any; on `--control` the app's own
 automation roots, or `confined: false` (and `null` folders and `roots`) for an app started without
 any. `roots` lists every folder that may be read (`read`) and written (`write`), as the app applies
-them now. `figcraft-cli mcp`'s `agent_folders` tool asks this, and so does `figcraft-cli mcp`
-before each call it sends the open window: it sends none while those folders reach outside its own
-roots.
+them now. `figcraft-cli mcp`'s `agent_folders` tool asks this.
+
+On the agents channel, `figcraft-cli mcp` sends each request's parameters as
+`{"automationWithin": {read, write}, "automationParams": params}`, `automationWithin` being the
+roots it was given. The window takes them apart, and runs the request with `automationParams` only
+while every folder the request is confined to lies inside `automationWithin` (checked with the
+roots it then runs under); otherwise it answers with an error and runs nothing.
 
 ### `app.quit {}`
 

@@ -574,9 +574,18 @@ pub fn forward_agents(
                         Err(error) => json!({"ok": false, "error": error}),
                     }
                 } else {
-                    let ui = Ui { queue: &queue, ctx: &ctx, waiting: Some(&gates) };
-                    match ui.run(Value::Null, request.method, request.params, roots(), waits, &|| {}) {
-                        Ran::Reply(reply) | Ran::Full(reply) | Ran::Stopped(reply) => reply,
+                    // The roots this request runs under, resolved once: a request that names the
+                    // roots its sender was given runs only while these lie inside them (rule 18).
+                    let roots = roots();
+                    let (params, within) = figcraft_engine::file_access::unwrap_within(request.params);
+                    match within.map(|within| figcraft_engine::file_access::lies_within(roots.as_deref(), &within)) {
+                        Some(Err(error)) => json!({"ok": false, "error": error}),
+                        _ => {
+                            let ui = Ui { queue: &queue, ctx: &ctx, waiting: Some(&gates) };
+                            match ui.run(Value::Null, request.method, params, roots, waits, &|| {}) {
+                                Ran::Reply(reply) | Ran::Full(reply) | Ran::Stopped(reply) => reply,
+                            }
+                        }
                     }
                 };
                 // The client may have gone meanwhile: nobody to tell.

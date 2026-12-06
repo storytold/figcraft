@@ -522,7 +522,7 @@ fn main() -> eframe::Result {
     } else {
         fig.set_startup_update_check(true);
     }
-    let own_roots = roots.is_some();
+    let own_roots = roots.clone();
     let files = file_watch::Watch::start(wake(&ctx_slot), roots.clone());
     fig.automation_roots = roots;
     fig.ui.home = offered;
@@ -653,7 +653,7 @@ fn main() -> eframe::Result {
                 let switch = agents::switch(move || ctx.request_repaint());
                 with_app(|fig| {
                     let sink = agents::Sink { queue: agent_queue.clone(), ctx: agent_slot.clone(), events: fig.session.events.clone() };
-                    let link = agents::link(services::config_dir(), switch, own_roots, sink);
+                    let link = agents::link(services::config_dir(), switch, own_roots.clone(), sink);
                     fig.agents = Some(match control_port {
                         Some(p) => link.launched_with_control(p),
                         None => link,
