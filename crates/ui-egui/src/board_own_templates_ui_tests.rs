@@ -74,3 +74,34 @@ fn open_at_first_own_card(u: &mut Ui) -> egui::Pos2 {
     let r = u.ctx.memory(|m| m.area_rect(egui::Id::unique("board_templates_area"))).expect("the picker is open");
     r.min + egui::vec2(10.0, 10.0 + 26.0 + 2.0 * (104.0 + 8.0) + 26.0)
 }
+
+#[test]
+fn many_templates_stay_on_screen_and_scroll_to_the_last() {
+    let mut u = board();
+    u.app.session.execute("board.sticky", &json!({"x": 0, "y": 0, "text": "One"})).unwrap();
+    u.app.session.execute("select.all", &json!({})).unwrap();
+    for i in 0..15 {
+        u.app.session.execute("board.saveTemplate", &json!({"name": format!("T{i}")})).unwrap();
+    }
+    let at = templates_button(&u);
+    click(&mut u, at);
+    let area = u.ctx.memory(|m| m.area_rect(egui::Id::unique("board_templates_area"))).expect("the picker is open");
+    assert!(area.min.y >= u.app.canvas.rect.min.y, "the picker fits above the toolbar: {area:?}");
+    // Scrolled to its end, the last template is inside the picker and a click places it.
+    let wheel = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        source: egui::MouseWheelSource::Unknown,
+        delta: egui::vec2(0.0, -5000.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+    };
+    u.frame(vec![Event::PointerMoved(area.center()), wheel]);
+    for _ in 0..30 {
+        u.frame(vec![]);
+    }
+    let last = text_center(&flat(&u.frame_output(vec![]).shapes), "T14");
+    assert!(area.contains(last), "{last:?} in {area:?}");
+    let before = u.app.session.doc().unwrap().nodes().count();
+    click(&mut u, last);
+    assert!(u.app.session.doc().unwrap().nodes().count() > before, "placed");
+}

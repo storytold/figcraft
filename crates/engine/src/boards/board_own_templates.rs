@@ -4,11 +4,11 @@
 //! `board.template` places one as a paste places a copy: new ids, connectors joined to the copies,
 //! one undo step. `board.deleteTemplate` removes one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use base64::Engine as _;
-use figcraft_doc::{ImageData, Node, NodeId};
+use figcraft_doc::{Document, ImageData, Node, NodeId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -81,9 +81,9 @@ fn position(s: &Session, name: &str) -> Option<usize> {
     s.prefs.board_templates.iter().position(|t| t.get("name").and_then(Value::as_str).is_some_and(|n| n.eq_ignore_ascii_case(name)))
 }
 
-/// A saved template, or why it can't be read.
-fn parse(v: &Value) -> std::result::Result<Stored, String> {
-    let t: Stored = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
+/// A saved template with its images decoded, or why it can't be read.
+fn parse(v: &Value) -> std::result::Result<(Stored, BTreeMap<String, ImageData>), String> {
+    let mut t: Stored = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
     let count: usize = t.layers.iter().map(|(_, n)| n.len()).sum();
     if t.layers.is_empty() || t.layers.iter().any(|(_, n)| n.is_empty()) {
         return Err("it holds no layers".into());
@@ -95,7 +95,14 @@ fn parse(v: &Value) -> std::result::Result<Stored, String> {
     if !(t.bounds.iter().all(|v| v.is_finite()) && x1 >= x0 && y1 >= y0) {
         return Err("its bounds aren't numbers".into());
     }
-    Ok(t)
+    let images = std::mem::take(&mut t.images)
+        .into_iter()
+        .map(|(k, im)| match base64::engine::general_purpose::STANDARD.decode(im.data) {
+            Ok(bytes) => Ok((k, ImageData::new(Arc::new(bytes), im.width, im.height))),
+            Err(_) => Err(format!("its image {k} is damaged")),
+        })
+        .collect::<std::result::Result<_, String>>()?;
+    Ok((t, images))
 }
 
 /// `board.templates`' entries for your own templates: name, size, and a warning for one that
@@ -108,7 +115,7 @@ pub(crate) fn list(s: &Session) -> Vec<Value> {
         .map(|(i, v)| {
             let name = v.get("name").and_then(Value::as_str).map_or_else(|| format!("#{}", i + 1), str::to_string);
             match parse(v) {
-                Ok(t) => {
+                Ok((t, _)) => {
                     let [x0, y0, x1, y1] = t.bounds;
                     json!({"id": name, "name": name, "builtIn": false, "width": x1 - x0, "height": y1 - y0})
                 }
@@ -143,18 +150,10 @@ pub(crate) fn place(
     origin: impl FnOnce(&Session, (f64, f64)) -> Result<(f64, f64)>,
 ) -> Result<Option<Value>> {
     let Some(i) = position(s, name) else { return Ok(None) };
-    let t = parse(&s.prefs.board_templates[i])
+    let (t, images) = parse(&s.prefs.board_templates[i])
         .map_err(|e| bad(cmd, format!("your template “{name}” can't be read ({e}): delete it with board.deleteTemplate")))?;
     let [x0, y0, x1, y1] = t.bounds;
     let at = origin(s, (x1 - x0, y1 - y0))?;
-    let images = t
-        .images
-        .into_iter()
-        .filter_map(|(k, im)| {
-            let bytes = base64::engine::general_purpose::STANDARD.decode(im.data).ok()?;
-            Some((k, ImageData::new(Arc::new(bytes), im.width, im.height)))
-        })
-        .collect();
     // Pasted from no open file (no file has this id): copies, joined among themselves.
     let clip =
         Clipboard { nodes: t.layers, images, bounds: Some(figcraft_geom::Rect::new(x0, y0, x1, y1)), source_doc: u64::MAX, ..Default::default() };
@@ -195,17 +194,17 @@ fn save_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     if layers.is_empty() {
         return Err(EngineError::Disabled(SAVE.into(), "select the board objects to save".into()));
     }
+    // Base64 takes 4 bytes for every 3: refused from the declared sizes, before any image is read.
+    let image_bytes = image_bytes(doc, &layers);
+    if image_bytes > MAX_BYTES as u64 {
+        return Err(too_big(usize::try_from(image_bytes).unwrap_or(usize::MAX)));
+    }
     let (nodes, images, bounds) = crate::cmd::edit::copied(doc, &layers);
     let count: usize = nodes.iter().map(|(_, n)| n.len()).sum();
     if count > MAX_LAYERS {
         return Err(bad(SAVE, format!("a template holds at most {MAX_LAYERS} layers; these are {count}")));
     }
     let b = bounds.ok_or_else(|| bad(SAVE, "the selection has no size to place"))?;
-    // Base64 takes 4 bytes for every 3: refused before any image is loaded and encoded.
-    let image_bytes: u64 = images.values().map(|d| d.byte_len().div_ceil(3) * 4).sum();
-    if image_bytes > MAX_BYTES as u64 {
-        return Err(too_big(image_bytes as usize));
-    }
     let mut warnings = Vec::new();
     let images = images
         .into_iter()
@@ -235,6 +234,22 @@ fn save_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         out["warnings"] = json!(warnings);
     }
     Ok(out)
+}
+
+/// What the images the paints in `layers` (and everything inside them) show take saved, base64,
+/// from their declared sizes: none is read.
+fn image_bytes(doc: &Document, layers: &[NodeId]) -> u64 {
+    let keys: BTreeSet<&str> = layers
+        .iter()
+        .flat_map(|i| doc.subtree(*i))
+        .filter_map(|x| doc.node(x))
+        .flat_map(|n| n.fills.iter().chain(&n.strokes))
+        .filter_map(|p| match &p.kind {
+            figcraft_color::PaintKind::Image(img) => Some(img.image.as_str()),
+            _ => None,
+        })
+        .collect();
+    keys.into_iter().filter_map(|k| doc.images.get(k)).map(|d| d.byte_len().div_ceil(3) * 4).sum()
 }
 
 fn too_big(size: usize) -> EngineError {

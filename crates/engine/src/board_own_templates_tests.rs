@@ -137,15 +137,16 @@ fn a_template_too_large_to_keep_is_refused() {
     assert!(s.prefs.board_templates.is_empty());
 }
 
-/// A store that never loads: the size check must refuse before asking it.
-#[derive(Debug)]
-struct NeverLoads;
+/// A store that counts how often it is asked to load.
+#[derive(Debug, Default)]
+struct Counting(std::sync::atomic::AtomicUsize);
 
-impl figcraft_doc::ImageLoader for NeverLoads {
+impl figcraft_doc::ImageLoader for Counting {
     fn store_id(&self) -> u64 {
         0
     }
     fn load(&self, _: &str) -> Option<std::sync::Arc<Vec<u8>>> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         None
     }
     fn stream_to(&self, _: &str, _: &mut dyn std::io::Write) -> std::io::Result<bool> {
@@ -158,10 +159,27 @@ fn an_image_too_large_to_keep_is_refused_before_it_is_read() {
     let mut s = board();
     let a = id(&s.execute("board.shape", &json!({"shape": "rectangle", "x": 0, "y": 0, "width": 100, "height": 100})).unwrap(), "id");
     s.execute("fill.add", &json!({"ids": [a], "paint": {"type": "image", "image": "big"}})).unwrap();
-    let big = figcraft_doc::ImageData::lazy("big".into(), crate::board_own_templates::MAX_BYTES as u64, 10, 10, std::sync::Arc::new(NeverLoads));
+    let store = std::sync::Arc::new(Counting::default());
+    let big = figcraft_doc::ImageData::lazy("big".into(), crate::board_own_templates::MAX_BYTES as u64, 10, 10, store.clone());
     s.doc_mut().unwrap().images.insert("big".into(), big);
-    // Read, the image would be left out with a warning and the save would go through.
     let r = s.execute("board.saveTemplate", &json!({"name": "Photo", "ids": [a]}));
     assert!(r.is_err(), "over the size cap: {r:?}");
     assert!(s.prefs.board_templates.is_empty());
+    assert_eq!(store.0.load(std::sync::atomic::Ordering::SeqCst), 0, "refused without reading the image");
+}
+
+#[test]
+fn a_template_with_a_damaged_image_is_listed_with_a_warning_and_not_placed() {
+    let mut s = board();
+    let a = id(&s.execute("board.shape", &json!({"shape": "rectangle", "x": 0, "y": 0, "width": 100, "height": 100})).unwrap(), "id");
+    s.execute("fill.add", &json!({"ids": [a], "paint": {"type": "image", "image": "pic"}})).unwrap();
+    s.doc_mut().unwrap().images.insert("pic".into(), figcraft_doc::ImageData::new(std::sync::Arc::new(vec![1, 2, 3]), 2, 2));
+    s.execute("board.saveTemplate", &json!({"name": "Photo", "ids": [a]})).unwrap();
+    s.prefs.board_templates[0]["images"]["pic"]["data"] = json!("not base64!");
+    let list = s.execute("board.templates", &json!({})).unwrap();
+    let photo = list.as_array().unwrap().iter().find(|t| t["name"] == "Photo").unwrap();
+    assert!(photo["warning"].is_string(), "{photo}");
+    let before = s.doc().unwrap().nodes().count();
+    assert!(s.execute("board.template", &json!({"name": "Photo"})).is_err(), "refused, not placed without its image");
+    assert_eq!(s.doc().unwrap().nodes().count(), before);
 }

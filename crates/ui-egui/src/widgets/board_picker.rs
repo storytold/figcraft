@@ -115,43 +115,47 @@ fn picker(app: &mut FigApp, ui: &mut Ui, anchor: Rect, bottom: f32, t: &Tokens) 
     let x = (anchor.max.x - size.x).min(canvas.max.x - size.x - 8.0).max(canvas.min.x + 8.0);
     let has_selection = !app.session.selection().is_empty();
     let mut picked = None;
-    egui::Area::new(area_id()).fixed_pos(pos2(x, bottom - size.y)).order(egui::Order::Foreground).show(&ctx, |ui| {
-        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-        a11y::container_bounds(ui, rect);
-        let p = ui.painter();
-        p.rect_filled(rect, CornerRadius::same(13), t.menu);
-        let heading = |ui: &Ui, y: f32, text: &str| {
-            ui.painter().text(pos2(rect.min.x + PAD + 2.0, y + 8.0), Align2::LEFT_CENTER, text, crate::theme::semibold(12.0), t.menu_text);
-        };
-        heading(ui, rect.min.y + PAD, tr("Templates"));
-        let grid_at = |top: f32, i: usize| {
-            let (col, row) = (i % COLUMNS, i / COLUMNS);
-            Rect::from_min_size(pos2(rect.min.x + PAD + col as f32 * (CARD.x + GAP), top + row as f32 * (CARD.y + GAP)), CARD)
-        };
-        let top = rect.min.y + PAD + TITLE_H;
-        let built_in = TEMPLATES.iter().map(Card::BuiltIn).chain([Card::Table]);
-        for (i, card) in built_in.enumerate() {
-            if let Some(pick) = card_ui(ui, t, &pictures, grid_at(top, i), i, &card) {
-                picked = Some(pick);
-            }
-        }
-        let mut y = top + rows_h(built_in_rows);
-        if !own.is_empty() {
-            heading(ui, y, tr("Your templates"));
-            y += TITLE_H;
-            for (i, name) in own.iter().enumerate() {
-                if let Some(pick) = card_ui(ui, t, &pictures, grid_at(y, i), TEMPLATES.len() + 1 + i, &Card::Own(name)) {
+    // At most the room above the toolbar (at least one row of cards): your templates scroll past it.
+    let shown_h = size.y.min(bottom - canvas.min.y - 8.0).max(TITLE_H + CARD.y + 2.0 * PAD);
+    egui::Area::new(area_id()).fixed_pos(pos2(x, bottom - shown_h)).order(egui::Order::Foreground).show(&ctx, |ui| {
+        let frame = Rect::from_min_size(ui.cursor().min, vec2(size.x, shown_h));
+        a11y::container_bounds(ui, frame);
+        ui.painter().rect_filled(frame, CornerRadius::same(13), t.menu);
+        egui::ScrollArea::vertical().id_salt("board_templates_scroll").max_height(shown_h).min_scrolled_height(shown_h).show(ui, |ui| {
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            let heading = |ui: &Ui, y: f32, text: &str| {
+                ui.painter().text(pos2(rect.min.x + PAD + 2.0, y + 8.0), Align2::LEFT_CENTER, text, crate::theme::semibold(12.0), t.menu_text);
+            };
+            heading(ui, rect.min.y + PAD, tr("Templates"));
+            let grid_at = |top: f32, i: usize| {
+                let (col, row) = (i % COLUMNS, i / COLUMNS);
+                Rect::from_min_size(pos2(rect.min.x + PAD + col as f32 * (CARD.x + GAP), top + row as f32 * (CARD.y + GAP)), CARD)
+            };
+            let top = rect.min.y + PAD + TITLE_H;
+            let built_in = TEMPLATES.iter().map(Card::BuiltIn).chain([Card::Table]);
+            for (i, card) in built_in.enumerate() {
+                if let Some(pick) = card_ui(ui, t, &pictures, grid_at(top, i), i, &card) {
                     picked = Some(pick);
                 }
             }
-            y += rows_h(own_rows);
-        }
-        // Save the selection as a template (it asks for a name).
-        let mut footer = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(rect.min.x + PAD, y), rect.max - vec2(PAD, PAD))));
-        let save = crate::widgets::button(&mut footer, tr("Save selection as template…"), false, has_selection);
-        if save.clicked() && has_selection {
-            picked = Some(Picked::Save);
-        }
+            let mut y = top + rows_h(built_in_rows);
+            if !own.is_empty() {
+                heading(ui, y, tr("Your templates"));
+                y += TITLE_H;
+                for (i, name) in own.iter().enumerate() {
+                    if let Some(pick) = card_ui(ui, t, &pictures, grid_at(y, i), TEMPLATES.len() + 1 + i, &Card::Own(name)) {
+                        picked = Some(pick);
+                    }
+                }
+                y += rows_h(own_rows);
+            }
+            // Save the selection as a template (it asks for a name).
+            let mut footer = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(rect.min.x + PAD, y), rect.max - vec2(PAD, PAD))));
+            let save = crate::widgets::button(&mut footer, tr("Save selection as template…"), false, has_selection);
+            if save.clicked() && has_selection {
+                picked = Some(Picked::Save);
+            }
+        });
     });
     ctx.data_mut(|d| d.insert_temp(area_id(), pictures));
     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
