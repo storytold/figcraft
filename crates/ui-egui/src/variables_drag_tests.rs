@@ -14,12 +14,18 @@ use crate::live_tests::{flat, texts};
 /// The window open on collection "Theme": `color/red`, `color/green`, `color/blue`,
 /// `space/small`, `space/large` and the names in `more`.
 fn window(more: &[&str]) -> Ui {
+    window_on(vec2(1440.0, 900.0), more)
+}
+
+/// [`window`] on a screen of `size`.
+fn window_on(size: egui::Vec2, more: &[&str]) -> Ui {
     let mut s = Session::new();
     s.execute("variable.createCollection", &json!({"name": "Theme"})).unwrap();
     for n in ["color/red", "color/green", "color/blue", "space/small", "space/large"].iter().chain(more) {
         s.execute("variable.create", &json!({"collection": "Theme", "name": n, "type": "number", "value": 1})).unwrap();
     }
     let mut u = Ui::new(s);
+    u.screen = size;
     u.app.ui.variables = Some(Default::default());
     for _ in 0..10 {
         u.frame(vec![]);
@@ -278,6 +284,51 @@ fn a_group_drag_ends_when_another_document_takes_the_window_even_for_a_moment() 
     for _ in 0..3 {
         u.frame(vec![]);
     }
+    u.button(color, false);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert_eq!(names(&u), before);
+}
+
+#[test]
+fn a_group_drag_ends_when_its_collection_is_no_longer_shown() {
+    let mut u = window(&[]);
+    // Another collection, with a group of the same name.
+    u.app.run("variable.createCollection", json!({"name": "Other"}));
+    for n in ["space/tiny", "size/big"] {
+        u.app.run("variable.create", json!({"collection": "Other", "name": n, "type": "number", "value": 1}));
+    }
+    let (space, color) = (side(&mut u, "space"), side(&mut u, "color"));
+    u.drag_to(space, color);
+    // With the button still down, Theme goes (by a shortcut, say), and the window shows Other.
+    u.app.run("variable.deleteCollection", json!({"collection": "Theme"}));
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    let size = side(&mut u, "size");
+    u.button(size, false);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert_eq!(names(&u), ["space/tiny", "size/big"], "Other's group stays where it was");
+}
+
+#[test]
+fn a_drop_on_a_sidebar_group_a_window_opened_over_during_the_drag_does_nothing() {
+    // On a narrow screen, where Preferences reaches over the sidebar's right end.
+    let mut u = window_on(vec2(800.0, 900.0), &[]);
+    let before = names(&u);
+    let small = row(&mut u, "small");
+    let color = side(&mut u, "color") + vec2(140.0, 0.0);
+    u.drag_to(small, color);
+    let shown = u.ctx.layer_id_at(color);
+    // With the button still down, Preferences opens (from its shortcut) over the sidebar.
+    u.app.run("app.preferences", json!({}));
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert_ne!(u.ctx.layer_id_at(color), shown, "the group's row is under Preferences");
     u.button(color, false);
     for _ in 0..3 {
         u.frame(vec![]);

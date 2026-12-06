@@ -93,8 +93,9 @@ pub struct Editor {
     /// The document (`DocState::uid`) the drag, from the table or of a group, started in: ids and
     /// names are per document.
     drag_doc: u64,
-    /// The group a drag (with the primary button) in the sidebar carries ("color/brand").
-    group_drag: Option<String>,
+    /// The group a drag (with the primary button) in the sidebar carries: its collection (id) and
+    /// its path ("color/brand"), which names a group only in that collection.
+    group_drag: Option<(String, String)>,
     /// The variables the compact "Edit variables" editor is open on (empty = closed).
     bulk_edit: Vec<String>,
     /// That editor's tab: 0 Details, 1 Scope.
@@ -294,10 +295,11 @@ fn limits(screen: Rect) -> (egui::Vec2, egui::Vec2) {
 /// takes keys: a dialog under the editor would close on it instead, with the drag still on.
 pub fn keys(app: &mut FigApp, ctx: &Context) {
     if let Some(st) = app.ui.variables.as_mut()
-        && !st.drag.is_empty()
+        && (!st.drag.is_empty() || st.group_drag.is_some())
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
         st.drag.clear();
+        st.group_drag = None;
     }
 }
 
@@ -327,6 +329,11 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     };
     st.library = view.id().map(str::to_string);
     st.collection = coll.map(|c| c.id.clone());
+    // A group drag ends when its collection is no longer shown (deleted, say): its path would
+    // name another collection's group.
+    if st.group_drag.as_ref().is_some_and(|(c, _)| st.collection.as_ref() != Some(c)) {
+        st.group_drag = None;
+    }
     let t = Tokens::get(ctx);
     let screen = ctx.content_rect();
     let (min, max) = limits(screen);
@@ -647,17 +654,17 @@ fn group_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
     if list.is_empty() {
         return;
     }
-    // Escape cancels a group drag or one from the table (and goes no further) before a row here
-    // takes its drop: the table, drawn after the sidebar, would see it too late. So does a drag
-    // whose release nothing saw. (`show` ends one whose document left the window.)
-    if (st.group_drag.is_some() || !st.drag.is_empty())
-        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) || !(i.pointer.primary_down() || i.pointer.primary_released()))
-    {
+    // A drag whose release nothing saw ends before a row here takes it. (`keys` ends one on
+    // Escape; `show` one whose document left the window, or a group's whose collection did.)
+    if (st.group_drag.is_some() || !st.drag.is_empty()) && ui.input(|i| !(i.pointer.primary_down() || i.pointer.primary_released())) {
         st.group_drag = None;
         st.drag.clear();
     }
     let (pos, released) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_released()));
     let clip = ui.clip_rect();
+    // Only where the sidebar shows: not through a window opened over it during the drag.
+    let (ctx, layer) = (ui.ctx().clone(), ui.layer_id());
+    let shown = |p: egui::Pos2| clip.contains(p) && ctx.layer_id_at(p) == Some(layer);
     let rows = std::iter::once(None).chain(list.iter().map(Some));
     for g in rows {
         // A group drags (onto another, to nest in it); every row takes drops.
@@ -670,7 +677,7 @@ fn group_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
         } else if resp.hovered() {
             ui.painter().rect_stroke(r, CornerRadius::same(5), Stroke::new(1.0, t.border), StrokeKind::Inside);
         }
-        if view.editable() && pos.is_some_and(|p| clip.contains(p) && slot.contains(p)) {
+        if view.editable() && pos.is_some_and(|p| shown(p) && slot.contains(p)) {
             let onto = g.map_or("", String::as_str);
             drop_on_group(app, ui, view, coll, &members, (onto, r), st);
         }
@@ -705,7 +712,7 @@ fn group_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
             && let Ok(ds) = app.session.ds()
         {
             st.drag_doc = ds.uid;
-            st.group_drag = Some(g.clone());
+            st.group_drag = Some((coll.id.clone(), g.clone()));
         }
         if resp.double_clicked() {
             start_rename(st, target.clone());
@@ -735,7 +742,7 @@ fn group_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
         });
     }
     // The dragged group's name follows the pointer.
-    if let (Some(dg), Some(p)) = (st.group_drag.as_deref(), pos) {
+    if let (Some((_, dg)), Some(p)) = (st.group_drag.as_ref(), pos) {
         let galley = ui.painter().layout_no_wrap(dg.rsplit('/').next().unwrap_or(dg).to_string(), regular(11.0), t.text);
         widgets::drag_ghost(ui.ctx(), p, galley);
     }
@@ -761,7 +768,7 @@ fn drop_on_group(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, 
             st.drag.clear();
             app.run("command.batch", json!({"label": "Move variables", "commands": steps}));
         }
-    } else if let Some(dg) = st.group_drag.clone()
+    } else if let Some((_, dg)) = st.group_drag.clone()
         && let Some((to, moves)) = group_drop(members, &dg, onto)
     {
         outline(ui);
@@ -769,7 +776,8 @@ fn drop_on_group(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, 
             st.group_drag = None;
             let steps: Vec<Value> =
                 moves.iter().map(|(id, name)| json!({"command": "variable.update", "params": {"variable": id, "name": name}})).collect();
-            let shown = st.group.as_deref().filter(|s| *s == dg || s.starts_with(&format!("{dg}/"))).map(|s| format!("{to}{}", &s[dg.len()..]));
+            let shown =
+                st.group.as_deref().filter(|s| *s == dg || s.starts_with(&format!("{dg}/"))).map(|s| tidy_name(&format!("{to}{}", &s[dg.len()..])));
             if app.run("command.batch", json!({"label": "Move group", "commands": steps})).is_some() && shown.is_some() {
                 st.group = shown;
             }
@@ -805,14 +813,20 @@ fn group_renames(members: &[&Variable], g: &str, new: &str) -> Option<(String, V
 /// What dropping group `g` (of the variables `members`) on group `onto` in the sidebar does (""
 /// = All variables, the top level): the group's new path, which keeps its last part (the next free
 /// number when `onto` already holds that name), and each variable's (id, new name), deepest name
-/// first. None when it is already there, when `onto` is `g` or inside it, when an inherited
-/// variable (named in the collection it extends) would move, or when a new name would be too long.
+/// first. Names are as `variable.update` keeps them, each part trimmed. None when it is already
+/// there, when `onto` is `g` or inside it, when an inherited variable (named in the collection it
+/// extends) would move, or when a new name would be too long, outside the group's new path, or the
+/// same as another's.
 fn group_drop(members: &[&Variable], g: &str, onto: &str) -> Option<(String, Vec<(String, String)>)> {
     if onto == g || onto.starts_with(&format!("{g}/")) || group_of(g) == onto {
         return None;
     }
     let path = |n: &str| if onto.is_empty() { n.to_string() } else { format!("{onto}/{n}") };
-    let leaf = unique(g.rsplit('/').next().unwrap_or(g), |n| {
+    let leaf = tidy_name(g.rsplit('/').next().unwrap_or(g));
+    if leaf.is_empty() {
+        return None;
+    }
+    let leaf = unique(&leaf, |n| {
         let full = path(n);
         members.iter().any(|v| v.name == full || v.name.starts_with(&format!("{full}/")))
     });
@@ -823,8 +837,10 @@ fn group_drop(members: &[&Variable], g: &str, onto: &str) -> Option<(String, Vec
         return None;
     }
     moved.sort_by_key(|(_, rest)| std::cmp::Reverse(rest.len()));
-    let moves: Vec<(String, String)> = moved.into_iter().map(|(v, rest)| (v.id.clone(), format!("{to}/{rest}"))).collect();
-    (!moves.iter().any(|(_, name)| too_long(name))).then_some((to, moves))
+    let moves: Vec<(String, String)> = moved.into_iter().map(|(v, rest)| (v.id.clone(), tidy_name(&format!("{to}/{rest}")))).collect();
+    let inside = format!("{to}/");
+    let distinct = moves.iter().map(|(_, name)| name).collect::<std::collections::HashSet<_>>().len() == moves.len();
+    (distinct && moves.iter().all(|(_, name)| name.starts_with(&inside) && !too_long(name))).then_some((to, moves))
 }
 
 /// Whether `name` is longer than a variable's name can be: `variable.update` would cut it, so a
@@ -1982,6 +1998,19 @@ mod tests {
         let coll = &vars.collections[0];
         assert_eq!(super::drop_plan(vars, coll, &[id(cut)], &deep, None), None, "a variable would be cut");
         assert!(super::drop_plan(vars, coll, &[id("a/q")], &deep, None).is_some(), "a short name fits");
+    }
+
+    #[test]
+    fn a_group_drop_plans_the_names_the_engine_keeps() {
+        // `variable.create` keeps a name as typed; `variable.update` trims each part.
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(
+            dropped(&["A/ brand /x", "B/brand/y"], "A/ brand ", "B"),
+            Some(("B/brand 2".into(), vec![pair("A/ brand /x", "B/brand 2/x")])),
+            "trimmed, `brand` is taken in B"
+        );
+        assert_eq!(dropped(&["A/g/x", "A/g/ x"], "A/g", "B"), None, "two names would become one");
+        assert_eq!(dropped(&["A/g/x", "A/g/"], "A/g", "B"), None, "a name would land beside the group");
     }
 
     #[test]
