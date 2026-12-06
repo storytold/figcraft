@@ -235,11 +235,11 @@ fn shapes_carry_text_and_change_outline() {
     let r = s.execute("board.shape", &json!({"shape": "diamond", "x": 0, "y": 0, "text": "Decide", "color": "green"})).unwrap();
     let sh = id(&r, "id");
     let n = node(&s, sh);
-    assert_eq!(n.board, Some(BoardItem::Shape { shape: BoardShape::Diamond, set_height: None }));
+    assert_eq!(n.board, Some(BoardItem::Shape { shape: BoardShape::Diamond, fit: Default::default() }));
     assert_eq!(n.children.len(), 2);
     assert!(matches!(node(&s, n.children[0]).kind, NodeKind::Vector { .. }));
     s.execute("board.setStyle", &json!({"ids": [sh], "shape": "speechBubble", "fontSize": 24})).unwrap();
-    assert_eq!(node(&s, sh).board, Some(BoardItem::Shape { shape: BoardShape::SpeechBubble, set_height: None }));
+    assert_eq!(node(&s, sh).board, Some(BoardItem::Shape { shape: BoardShape::SpeechBubble, fit: Default::default() }));
     assert_eq!(node(&s, id(&r, "text")).kind.text().unwrap().style.font_size, 24.0);
     s.execute("board.setColor", &json!({"ids": [sh], "color": "#FF0000"})).unwrap();
     assert_eq!(node(&s, n.children[0]).fills[0].solid_color().map(|c| c.to_hex()), Some("FF0000".into()));
@@ -256,14 +256,14 @@ fn every_shape_places_and_changes_with_undo() {
         let r = s.execute("board.shape", &json!({"shape": b.id(), "x": 0, "y": 0, "text": "Step"})).unwrap();
         let sh = id(&r, "id");
         let n = node(&s, sh);
-        assert_eq!(n.board, Some(BoardItem::Shape { shape: b, set_height: None }));
+        assert_eq!(n.board, Some(BoardItem::Shape { shape: b, fit: Default::default() }));
         let NodeKind::Vector { network } = node(&s, n.children[0]).kind else { panic!("{}: no outline", b.id()) };
         assert!(!network.segments.is_empty(), "{}", b.id());
         let other = if b == BoardShape::Star { BoardShape::Hexagon } else { BoardShape::Star };
         s.execute("board.setStyle", &json!({"ids": [sh], "shape": other.id()})).unwrap();
-        assert_eq!(node(&s, sh).board, Some(BoardItem::Shape { shape: other, set_height: None }));
+        assert_eq!(node(&s, sh).board, Some(BoardItem::Shape { shape: other, fit: Default::default() }));
         s.undo().unwrap();
-        assert_eq!(node(&s, sh).board, Some(BoardItem::Shape { shape: b, set_height: None }));
+        assert_eq!(node(&s, sh).board, Some(BoardItem::Shape { shape: b, fit: Default::default() }));
     }
 }
 

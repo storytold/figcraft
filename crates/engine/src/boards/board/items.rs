@@ -308,7 +308,7 @@ fn make_shape(
             cross_align: CrossAlign::Center,
             ..AutoLayout::default()
         });
-        n.board = Some(BoardItem::Shape { shape, set_height: None });
+        n.board = Some(BoardItem::Shape { shape, fit: Default::default() });
     })?;
     add(doc, id, NodeKind::Vector { network: VectorNetwork::from_path(&shape.path(w, h)).into() }, "Outline", (0.0, 0.0), size, |n| {
         n.fills = vec![Paint::solid(color)];

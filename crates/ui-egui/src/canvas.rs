@@ -37,6 +37,7 @@ pub(crate) use rulers::{status_badge, status_label};
 pub mod board_bar;
 pub mod board_connect;
 pub mod board_facilitate;
+pub mod board_fit;
 pub mod comments;
 pub mod cursors;
 pub mod frame_labels;
@@ -608,6 +609,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     crate::board_bar::stamp_author(app, &painter, ctx.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p)));
     crate::board_bar::show(app, &ctx);
     crate::board_connect::show(app, &ctx);
+    crate::board_fit::show(app, &ctx);
     crate::board_facilitate::show(app, &ctx, rect);
     crate::widget_bar::show(app, &ctx);
     crate::variant_add::show(app, &ctx);

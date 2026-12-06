@@ -1,13 +1,16 @@
 //! Board shapes with text grow taller to fit their text and shrink back, never below the height
-//! they were last given. Text metrics depend on the fonts at hand, so these compare heights
+//! they were last given; one made shorter than its text by hand keeps that height until it is
+//! fitted again. Text metrics depend on the fonts at hand, so these compare heights
 //! with each other instead of with numbers.
 
-use figcraft_doc::{BoardItem, NodeId};
+use figcraft_doc::{BoardItem, NodeId, TextAutoResize};
+use figcraft_geom::Rect;
 use serde_json::json;
 
-use crate::Session;
+use crate::board::cuts_text;
 use crate::board_tests::{board, drawn, id, node};
 use crate::collab_live_tests::Room;
+use crate::{EngineError, Session};
 
 /// Text taller than a 160 × 80 shape's room: lines broken by hand at a large size. Without fonts
 /// glyphs can measure nothing wide and line breaks nothing tall, but one line at `BIG` still
@@ -31,13 +34,21 @@ fn fill(s: &mut Session, text: NodeId) {
     s.execute("node.set", &json!({"id": text, "props": {"characters": LONG, "fontSize": BIG}})).unwrap();
 }
 
+fn bounds(s: &Session, id: NodeId) -> Rect {
+    s.doc().unwrap().world_bounds(id).unwrap()
+}
+
 fn top(s: &Session, id: NodeId) -> f64 {
-    s.doc().unwrap().world_bounds(id).unwrap().y0
+    bounds(s, id).y0
+}
+
+fn cut(s: &Session, sh: NodeId) -> bool {
+    cuts_text(s.doc().unwrap(), sh)
 }
 
 fn set_height(s: &Session, id: NodeId) -> Option<f64> {
     match node(s, id).board {
-        Some(BoardItem::Shape { set_height, .. }) => set_height,
+        Some(BoardItem::Shape { fit, .. }) => fit.set_height,
         other => panic!("not a shape: {other:?}"),
     }
 }
@@ -83,20 +94,91 @@ fn every_kind_of_shape_fits_its_text() {
 }
 
 #[test]
-fn a_resize_below_the_text_snaps_to_it_and_is_remembered() {
+fn a_resize_below_the_text_is_kept_and_cuts_the_text_off_until_it_is_fitted() {
     let mut s = board();
     let (sh, text) = shape(&mut s, "rectangle");
     fill(&mut s, text);
     let fit = node(&s, sh).height;
     s.execute("node.set", &json!({"id": sh, "props": {"height": 40}})).unwrap();
-    assert_eq!(node(&s, sh).height, fit, "too short for its text: as tall as the text needs");
-    assert_eq!(set_height(&s, sh), Some(40.0), "what was asked for is kept");
+    assert_eq!(node(&s, sh).height, 40.0, "too short for its text: kept");
+    assert!(cut(&s, sh), "the text is cut off");
+    assert!(node(&s, text).kind.text().unwrap().truncates(), "with an ellipsis");
+    assert!(text_inside(&s, sh, text), "inside the shape");
+    write(&mut s, text, "more text that still needs more room than forty");
+    fill(&mut s, text);
+    assert_eq!(node(&s, sh).height, 40.0, "typing doesn't grow it");
+    s.execute("board.fitShape", &json!({"ids": [sh]})).unwrap();
+    assert_eq!(node(&s, sh).height, fit, "fitted: as tall as the text needs again");
+    assert!(!cut(&s, sh));
+    assert_eq!(node(&s, text).kind.text().unwrap().auto_resize, TextAutoResize::Height, "the text grows with its lines again");
     write(&mut s, text, "a");
-    assert_eq!(node(&s, sh).height, 40.0, "one line fits: back to the height asked for");
-    // A taller height than the text needs is kept as it is.
-    s.execute("node.set", &json!({"id": sh, "props": {"height": 300}})).unwrap();
+    assert_eq!(node(&s, sh).height, 40.0, "and shrinks back to the height it was given");
+    fill(&mut s, text);
+    assert_eq!(node(&s, sh).height, fit, "typing grows it again");
+    // A taller height than the text needs is kept as it is, and ends the cut-off.
+    s.execute("node.set", &json!({"id": sh, "props": {"height": 40}})).unwrap();
+    assert!(cut(&s, sh));
+    s.execute("node.set", &json!({"id": sh, "props": {"height": fit + 300.0}})).unwrap();
+    assert!(!cut(&s, sh));
     write(&mut s, text, "");
-    assert_eq!(node(&s, sh).height, 300.0);
+    assert_eq!(node(&s, sh).height, fit + 300.0);
+}
+
+#[test]
+fn fit_shape_refuses_what_is_not_a_shape_with_text() {
+    let mut s = board();
+    let (sh, text) = shape(&mut s, "rectangle");
+    let sticky = id(&s.execute("board.sticky", &json!({"x": 400, "y": 0})).unwrap(), "id");
+    for bad in [json!([sticky]), json!([sh, text]), json!([999_999])] {
+        assert!(s.execute("board.fitShape", &json!({"ids": bad})).is_err(), "{bad}");
+    }
+    let mut d = Session::new();
+    d.execute("file.new", &json!({})).unwrap();
+    assert!(matches!(d.execute("board.fitShape", &json!({"ids": [1]})), Err(EngineError::Disabled(..))), "not on a design file");
+}
+
+#[test]
+fn round_and_diamond_shapes_grow_both_ways_and_shrink_back_to_exactly_where_they_were() {
+    for kind in ["diamond", "ellipse", "rectangle", "roundedRectangle"] {
+        let both = matches!(kind, "diamond" | "ellipse");
+        let mut s = board();
+        let (sh, text) = shape(&mut s, kind);
+        s.execute("node.set", &json!({"id": sh, "props": {"x": 13.7, "y": 21.3}})).unwrap();
+        let given = bounds(&s, sh);
+        for _ in 0..3 {
+            fill(&mut s, text);
+            let grown = bounds(&s, sh);
+            assert!(grown.y1 > given.y1, "{kind}: grows down");
+            if both {
+                assert!(grown.y0 < given.y0, "{kind}: and up");
+                assert!((grown.center().y - given.center().y).abs() < 1e-6, "{kind}: about its centre");
+            } else {
+                assert_eq!(grown.y0, given.y0, "{kind}: its top stays put");
+            }
+            assert_eq!((grown.x0, grown.x1), (given.x0, given.x1), "{kind}: its sides stay put");
+            write(&mut s, text, "Three words here");
+            write(&mut s, text, "short");
+            assert_eq!(bounds(&s, sh), given, "{kind}: back to exactly the box it was given");
+        }
+        // Moved while grown: it shrinks back where it was moved to.
+        fill(&mut s, text);
+        let y = node(&s, sh).transform.as_coeffs()[5];
+        s.execute("node.set", &json!({"id": sh, "props": {"y": y + 100.0}})).unwrap();
+        write(&mut s, text, "short");
+        let back = bounds(&s, sh);
+        assert!((back.y0 - (given.y0 + 100.0)).abs() < 1e-6, "{kind}: {back:?}");
+    }
+}
+
+#[test]
+fn a_wider_shape_keeps_its_height() {
+    let mut s = board();
+    let (sh, text) = shape(&mut s, "rectangle");
+    fill(&mut s, text);
+    let grown = node(&s, sh).height;
+    s.execute("node.set", &json!({"id": sh, "props": {"width": 640}})).unwrap();
+    assert_eq!(node(&s, sh).height, grown, "it doesn't shrink to its text");
+    assert!(!cut(&s, sh));
 }
 
 #[test]
@@ -187,12 +269,12 @@ fn edits_in_a_live_session_end_with_the_same_heights() {
 #[test]
 fn a_shape_saved_before_heights_were_kept_loads_as_tall_as_it_is() {
     let item: BoardItem = serde_json::from_value(json!({"type": "shape", "shape": "diamond"})).unwrap();
-    assert!(matches!(item, BoardItem::Shape { set_height: None, .. }));
+    assert!(matches!(item, BoardItem::Shape { fit, .. } if fit.is_unset()));
     let mut s = board();
     let (sh, text) = shape(&mut s, "rectangle");
     fill(&mut s, text);
     let saved = serde_json::to_value(node(&s, sh).board).unwrap();
-    assert_eq!(saved["setHeight"], json!(80.0));
+    assert_eq!(saved["fit"]["setHeight"], json!(80.0));
 }
 
 #[test]
