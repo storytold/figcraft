@@ -92,7 +92,112 @@ pub(super) fn to_rest_for(msg: &Kv, name: &str, max_nodes: usize, board: bool) -
     // keeps the fallback variant (the light one). Its blend then darkens the dark-mode fill into a
     // solid pill, where the dark variant lightens it.
     variant_bindings(msg, &mut mapped.json);
+    // Superscript and subscript are left out by the shared mapper too, so a footnote mark came in
+    // on the line.
+    text_positions(msg, &mut mapped.json);
     (mapped.json, mapped.warnings, networks)
+}
+
+/// Where a text's characters sit, as the file says it (`fontVariantPosition`): the layer's own and
+/// its override table's, by style id. `None` where the file doesn't say.
+#[derive(Default)]
+struct Positions<'s> {
+    own: Option<&'s str>,
+    table: Option<Vec<(u64, &'s str)>>,
+}
+
+impl<'s> Positions<'s> {
+    fn of(n: &'s Kv<'_>) -> Self {
+        let table = n.get("textData").and_then(|d| d.get("styleOverrideTable")).map(|t| {
+            t.list()
+                .iter()
+                .filter_map(|st| {
+                    let id = st.get("styleID").and_then(Kv::f64).filter(|i| i.is_finite() && *i >= 1.0 && *i <= f64::from(u32::MAX))?;
+                    Some((id as u64, st.get("fontVariantPosition").and_then(Kv::str)?))
+                })
+                .collect::<Vec<_>>()
+        });
+        Self { own: n.get("fontVariantPosition").and_then(Kv::str), table: table.filter(|t| !t.is_empty()) }
+    }
+}
+
+/// The `SUPS` / `SUBS` toggles the REST import reads for a position: `NORMAL` turns both off,
+/// which puts an override's characters back on the line under a raised or lowered layer.
+fn position_flags(position: &str) -> &'static [(&'static str, u8)] {
+    match position {
+        "SUPER" => &[("SUPS", 1)],
+        "SUB" => &[("SUBS", 1)],
+        "NORMAL" => &[("SUPS", 0), ("SUBS", 0)],
+        _ => &[],
+    }
+}
+
+fn put_position(style: Option<&mut Value>, position: &str) {
+    let flags = position_flags(position);
+    let Some(style) = style.and_then(Value::as_object_mut).filter(|_| !flags.is_empty()) else { return };
+    let toggles = style.entry("opentypeFlags").or_insert_with(|| serde_json::json!({}));
+    let Some(toggles) = toggles.as_object_mut() else { return };
+    for (tag, on) in flags {
+        toggles.insert((*tag).to_string(), Value::from(*on));
+    }
+}
+
+/// Copy superscript and subscript onto each mapped text layer, the sample layers of text styles
+/// and the copies an instance expands (its override first, as for glass), as the toggles in
+/// `opentypeFlags` the REST import reads (#2338). Only the override entries the mapper wrote are
+/// filled in, so a copy whose text was replaced takes no entry the file doesn't have.
+fn text_positions(msg: &Kv, json: &mut Value) {
+    let mut by_id: std::collections::BTreeMap<String, Positions> = std::collections::BTreeMap::new();
+    for n in msg.get("nodeChanges").map(Kv::list).unwrap_or_default() {
+        let Some(id) = node_id(n) else { continue };
+        let own = Positions::of(n);
+        if own.own.is_some() || own.table.is_some() {
+            by_id.insert(id.clone(), own);
+        }
+        for row in n.get("symbolData").and_then(|d| d.get("symbolOverrides")).map(Kv::list).unwrap_or_default() {
+            let p = Positions::of(row);
+            if p.own.is_none() && p.table.is_none() {
+                continue;
+            }
+            let path: Option<Vec<String>> =
+                row.get("guidPath").and_then(|p| p.get("guids")).map(Kv::list).unwrap_or_default().iter().map(origin).collect();
+            if let Some(path) = path.filter(|p| !p.is_empty()) {
+                by_id.insert(format!("I{id};{}", path.join(";")), p);
+            }
+        }
+    }
+    if by_id.is_empty() {
+        return;
+    }
+    let apply = |layer: &mut Value| {
+        if layer.get("type").and_then(Value::as_str) != Some("TEXT") {
+            return;
+        }
+        let Some(id) = layer.get("id").and_then(Value::as_str).map(str::to_string) else { return };
+        // The outermost override that says, else the component layer's own; each field on its own.
+        let mut sources: Vec<String> = Vec::new();
+        let mut rest = Some(id.strip_prefix('I').unwrap_or(&id));
+        while let Some(suffix) = rest.filter(|r| r.contains(';')) {
+            sources.push(format!("I{suffix}"));
+            rest = suffix.split_once(';').map(|(_, r)| r);
+        }
+        sources.push(own_guid(&id).to_string());
+        let found: Vec<&Positions> = sources.iter().filter_map(|s| by_id.get(s)).collect();
+        if let Some(own) = found.iter().find_map(|p| p.own) {
+            put_position(layer.get_mut("style"), own);
+        }
+        if let Some(table) = found.iter().find_map(|p| p.table.as_ref()) {
+            for (sid, position) in table {
+                put_position(layer.get_mut("styleOverrideTable").and_then(|t| t.get_mut(sid.to_string())), position);
+            }
+        }
+    };
+    each_tree_layer(json, &mut |layer| apply(layer));
+    for d in json.get_mut("styleDefinitions").and_then(Value::as_array_mut).into_iter().flatten() {
+        if let Some(node) = d.get_mut("node") {
+            apply(node);
+        }
+    }
 }
 
 /// The library key of each main the file holds (a component, or a component set's frame), on its
