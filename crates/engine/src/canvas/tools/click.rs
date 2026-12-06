@@ -31,8 +31,13 @@ impl Session {
         let [id] = sel[..] else { return Ok(false) };
         let Some(super::Handle::Edge(edge)) = super::handles::handle_at(doc, sel, ev.p(), ev.zoom) else { return Ok(false) };
         let Some(n) = doc.node(id) else { return Ok(false) };
-        // Edges run top, right, bottom, left: the odd ones are vertical and size the width.
-        if !ev.alt && edge % 2 == 1 && n.kind.text().is_some_and(|t| t.auto_resize != TextAutoResize::WidthAndHeight) {
+        // Edges run top, right, bottom, left: the odd ones are vertical and size the width. While
+        // the text is being edited, a double-click selects a word instead.
+        if !ev.alt
+            && edge % 2 == 1
+            && n.kind.text().is_some_and(|t| t.auto_resize != TextAutoResize::WidthAndHeight)
+            && self.ds()?.text_edit.is_none()
+        {
             self.execute("node.set", &json!({"id": id, "props": {"textAutoResize": "widthAndHeight"}}))?;
             return Ok(true);
         }

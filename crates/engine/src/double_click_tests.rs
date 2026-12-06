@@ -223,5 +223,9 @@ fn a_double_click_on_a_text_side_edge_sets_auto_width() {
     let (x, y, w, h) = origin(&s, t);
     double_click(&mut s, x + w / 2.0, y + h / 2.0, 0.0, 1.0);
     assert_eq!(editing(&s), Some(t));
+    // While editing, a double-click by the side edge selects a word and keeps the width.
+    let fixed = mode(&s);
+    double_click(&mut s, x + w - 1.0, y + h / 2.0, 0.0, 1.0);
+    assert_eq!((editing(&s), mode(&s)), (Some(t), fixed), "editing keeps its mode");
     crate::textedit::end(&mut s).unwrap();
 }
