@@ -114,3 +114,19 @@ fn cmd_drag_inside_a_selected_artboard_or_section_marks_out_nested_layers_instea
     assert_eq!(drag(&mut s, (330.0, 10.0), (10.0, 300.0), true), sorted(inner.to_vec()), "a top-level artboard too");
     assert_eq!(x_of(&s, board), 0.0);
 }
+
+#[test]
+fn a_shift_cmd_click_on_a_boards_background_toggles_the_board() {
+    let mut s = Session::new();
+    let k = scene(&mut s);
+    let click = |s: &mut Session, p: (f64, f64)| {
+        for kind in [PointerKind::Down, PointerKind::Move, PointerKind::Up] {
+            s.pointer(&PointerEvent { shift: true, ..ev(kind, p, true) }).unwrap();
+        }
+        sorted(s.selection())
+    };
+    s.execute("select.set", &json!({"ids": [k.in_right]})).unwrap();
+    assert_eq!(click(&mut s, (300.0, 300.0)), sorted(vec![k.in_right, k.left]));
+    assert_eq!(click(&mut s, (300.0, 300.0)), vec![k.in_right], "a second click takes it out");
+    assert_eq!(drag(&mut s, (20.0, 400.0), (480.0, 60.0), true), sorted(vec![k.in_left[0], k.in_left[1], k.in_right]), "a drag still marks out");
+}
