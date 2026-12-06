@@ -556,6 +556,8 @@ fn sidebar(app: &mut FigApp, ui: &mut Ui, views: &[View], local: &Variables, st:
         st.collection_drag = None;
     }
     egui::ScrollArea::vertical().id_salt("vars_collections").auto_shrink([false, false]).show(ui, |ui| {
+        // A collection dragged near the list's top or bottom edge scrolls it, as in the layers panel.
+        crate::panels::layers::drag_autoscroll(ui, st.collection_drag.is_some());
         for view in views {
             if let Some((_, name)) = view.library
                 && !view.collections.is_empty()

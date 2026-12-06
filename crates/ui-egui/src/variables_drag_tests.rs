@@ -439,3 +439,21 @@ fn a_collection_dropped_under_a_window_opened_during_the_drag_stays() {
     }
     assert_eq!(collections(&u), ["Theme", "Beta"]);
 }
+
+#[test]
+fn a_collection_dragged_to_the_lists_bottom_edge_scrolls_the_list() {
+    let mut u = window(&[]);
+    // More collections than the list shows.
+    for k in 0..20 {
+        u.app.run("variable.createCollection", json!({"name": format!("C{k:02}")}));
+    }
+    let top = side(&mut u, "Theme");
+    let window = u.ctx.layer_id_at(top).and_then(|l| u.ctx.memory(|m| m.area_rect(l.id))).unwrap();
+    let edge = Pos2::new(top.x, window.max.y - 8.0);
+    let c00 = side(&mut u, "C00");
+    u.drag_to(c00, edge);
+    for _ in 0..20 {
+        u.frame(vec![]);
+    }
+    assert!(side(&mut u, "Theme").y < top.y, "the list scrolled down");
+}
