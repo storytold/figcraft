@@ -653,7 +653,11 @@ fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
             let set = crate::i18n::command("component.createSet", "Create component set");
             // Like the layers menu, leave out what the selection can't use.
             let can_set = figcraft_engine::cmd::component::can_create_set(doc, sel);
-            let mut entries = vec![("component.create", &create), ("component.createMultiple", &multiple)];
+            let mut entries = vec![("component.create", &create)];
+            // One component per layer: left out when one of them already is a component (#892).
+            if figcraft_engine::cmd::component::can_create_multiple(doc, sel) {
+                entries.push(("component.createMultiple", &multiple));
+            }
             if can_set {
                 entries.push(("component.createSet", &set));
             }

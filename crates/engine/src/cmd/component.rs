@@ -393,6 +393,12 @@ pub fn can_create(doc: &Document, ids: &[NodeId]) -> bool {
     !ids.is_empty() && ids.iter().all(|i| doc.contains(*i)) && create_refusal(doc, ids).is_none()
 }
 
+/// Whether "Create multiple components" is on offer for `ids`: it makes one component of each
+/// layer, so every layer on its own must be one "Create component" takes.
+pub fn can_create_multiple(doc: &Document, ids: &[NodeId]) -> bool {
+    !ids.is_empty() && ids.iter().all(|i| can_create(doc, &[*i]))
+}
+
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.create";
     let ids = req_targets(cmd, s, p)?;

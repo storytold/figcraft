@@ -1527,6 +1527,15 @@ fn create_component_refuses_a_component_or_set_already_made() {
         assert!(matches!(err, crate::EngineError::Disabled(..)), "{what}: {err:?}");
         assert_eq!(s.doc().unwrap().node_count(), before, "{what}: nothing wrapped");
     }
+    // Create multiple components makes one of each layer: not offered, and refused, once one is a component.
+    use crate::cmd::component::can_create_multiple;
+    assert!(can_create_multiple(s.doc().unwrap(), &[frames[1], frames[2]]));
+    assert!(!can_create_multiple(s.doc().unwrap(), &[]));
+    assert!(!can_create_multiple(s.doc().unwrap(), &[comp, frames[1]]));
+    let before = s.doc().unwrap().node_count();
+    assert!(s.execute("component.createMultiple", &json!({"ids": [frames[1], comp]})).is_err());
+    assert_eq!(s.doc().unwrap().node_count(), before, "nothing made");
+    assert!(matches!(s.doc().unwrap().node(frames[1]).unwrap().kind, NodeKind::Frame), "the layer before it is left as it was");
     // Made from the selection it leaves, a second Create component changes nothing either.
     s.set_selection(vec![comp]);
     assert!(s.execute("component.create", &json!({})).is_err());
