@@ -298,11 +298,12 @@ fn limits(screen: Rect) -> (egui::Vec2, egui::Vec2) {
 /// takes keys: a dialog under the editor would close on it instead, with the drag still on.
 pub fn keys(app: &mut FigApp, ctx: &Context) {
     if let Some(st) = app.ui.variables.as_mut()
-        && (!st.drag.is_empty() || st.group_drag.is_some())
+        && (!st.drag.is_empty() || st.group_drag.is_some() || st.collection_drag.is_some())
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
         st.drag.clear();
         st.group_drag = None;
+        st.collection_drag = None;
     }
 }
 
@@ -549,11 +550,9 @@ fn sidebar(app: &mut FigApp, ui: &mut Ui, views: &[View], local: &Variables, st:
     ) {
         create_collection(app, local, st);
     }
-    // Escape cancels a collection drag (and goes no further); so does a drag whose release the
-    // list never saw. (`show` ends one whose document left the window.)
-    if st.collection_drag.is_some()
-        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) || !(i.pointer.primary_down() || i.pointer.primary_released()))
-    {
+    // A collection drag whose release the list never saw ends. (`keys` ends one on Escape, `show`
+    // one whose document left the window.)
+    if st.collection_drag.is_some() && ui.input(|i| !(i.pointer.primary_down() || i.pointer.primary_released())) {
         st.collection_drag = None;
     }
     egui::ScrollArea::vertical().id_salt("vars_collections").auto_shrink([false, false]).show(ui, |ui| {
@@ -589,8 +588,9 @@ fn drag_collection(app: &mut FigApp, ui: &mut Ui, tops: &[(&Collection, f32)], e
     let from = tops.iter().position(|(c, _)| c.id == dragged);
     // Within the list, give or take half a row.
     let first = tops.first().map_or(end, |(_, y)| *y);
+    // Only where the list shows: not through a window opened over it during the drag.
     let gap = pos
-        .filter(|p| clip.contains(*p) && (first - 15.0..=end + 15.0).contains(&p.y))
+        .filter(|p| clip.contains(*p) && ui.ctx().layer_id_at(*p) == Some(ui.layer_id()) && (first - 15.0..=end + 15.0).contains(&p.y))
         .and_then(|p| (0..=tops.len()).min_by(|&a, &b| (gap_y(a) - p.y).abs().total_cmp(&(gap_y(b) - p.y).abs())))
         .filter(|&k| from.is_some_and(|f| k != f && k != f + 1));
     if let Some(k) = gap {

@@ -392,3 +392,50 @@ fn a_collection_drag_ends_when_another_document_takes_the_window_even_for_a_mome
     }
     assert_eq!(collections(&u), before);
 }
+
+#[test]
+fn escape_cancels_a_collection_drag_even_with_another_dialog_open() {
+    let mut u = window(&[]);
+    u.app.run("variable.createCollection", json!({"name": "Beta"}));
+    // Preferences, under the window, closes on Escape too.
+    let st = u.app.ui.variables.take();
+    u.app.ui.preferences = true;
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    u.app.ui.variables = st;
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    let (beta, theme) = (side(&mut u, "Beta"), side(&mut u, "Theme"));
+    u.drag_to(beta, theme + UPPER);
+    u.frame(vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+    u.button(theme + UPPER, false);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert_eq!(collections(&u), ["Theme", "Beta"]);
+    assert!(u.app.ui.preferences, "the drag takes the Escape");
+}
+
+#[test]
+fn a_collection_dropped_under_a_window_opened_during_the_drag_stays() {
+    // On a narrow screen, where Preferences reaches over the sidebar's right end.
+    let mut u = window_on(vec2(800.0, 900.0), &[]);
+    u.app.run("variable.createCollection", json!({"name": "Beta"}));
+    let beta = side(&mut u, "Beta");
+    let at = side(&mut u, "Theme") + UPPER + vec2(140.0, 0.0);
+    u.drag_to(beta, at);
+    let shown = u.ctx.layer_id_at(at);
+    // With the button still down, Preferences opens (from its shortcut) over the sidebar.
+    u.app.run("app.preferences", json!({}));
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert_ne!(u.ctx.layer_id_at(at), shown, "the gap is under Preferences");
+    u.button(at, false);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert_eq!(collections(&u), ["Theme", "Beta"]);
+}
