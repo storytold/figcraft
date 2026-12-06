@@ -67,6 +67,20 @@ impl Session {
             self.request_ui("canvas.renameLabel", serde_json::json!({"id": id}));
             return Ok(());
         }
+        // A selected straight connector's bend goes, and the line runs straight there again; the
+        // second press began dragging it: undo that.
+        if edits
+            && matches!(self.tool.tool, ToolId::Move | ToolId::Scale)
+            && !(ev.shift || ev.cmd || ev.alt)
+            && crate::board::end_handle_at(&doc, &sel, ev.p(), ev.zoom).is_none()
+            && let Some((id, portion)) = crate::board::path_handle_at(&doc, &sel, ev.p(), ev.zoom)
+            && let Some(bend) = crate::board::bend_of(&doc, id, portion)
+        {
+            self.tool.gesture = Gesture::None;
+            self.cancel_interaction()?;
+            self.execute("board.removeBend", &serde_json::json!({"id": id, "bend": bend}))?;
+            return Ok(());
+        }
         // Quick clicks on a widget's clickable part are clicks, one by one.
         if edits
             && matches!(self.tool.tool, ToolId::Move | ToolId::Scale)
@@ -78,8 +92,12 @@ impl Session {
             self.widget_click(ev.p(), ev.tol() * 2.0)?;
             return Ok(());
         }
-        // The second press began a move, a resize, a shape or a marquee: a double-click isn't one.
-        if matches!(self.tool.gesture, Gesture::Move { .. } | Gesture::Resize { .. } | Gesture::Draw { .. } | Gesture::Marquee { .. }) {
+        // The second press began a move, a resize, a shape, a marquee or a connector's reshape: a
+        // double-click isn't one.
+        if matches!(
+            self.tool.gesture,
+            Gesture::Move { .. } | Gesture::Resize { .. } | Gesture::Draw { .. } | Gesture::Marquee { .. } | Gesture::Reshape { .. }
+        ) {
             self.tool.gesture = Gesture::None;
             self.tool.overlay.marquee = None;
             self.cancel_interaction()?;
