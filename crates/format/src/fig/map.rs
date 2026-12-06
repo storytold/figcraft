@@ -70,9 +70,24 @@ pub(super) fn to_rest(msg: &Kv, name: &str, max_nodes: usize) -> (Value, Vec<Str
 }
 
 /// Map a FigJam whiteboard's stickies as native board items when `board` is true.
+#[cfg(test)]
 pub(super) fn to_rest_for(msg: &Kv, name: &str, max_nodes: usize, board: bool) -> (Value, Vec<String>, Vec<Option<VectorNetwork>>) {
+    to_rest_with(msg, name, max_nodes, board, [false; 2])
+}
+
+/// [`to_rest_for`] for a file whose schema has the far padding fields `sides` says
+/// ([`far_padding_fields`]): a layer that leaves such a field out has no padding on that side.
+pub(super) fn to_rest_with(
+    msg: &Kv,
+    name: &str,
+    max_nodes: usize,
+    board: bool,
+    sides: [bool; 2],
+) -> (Value, Vec<String>, Vec<Option<VectorNetwork>>) {
     let options = rest::Options { max_nodes, geometry: &FigGeometry, outlined_stroke: Some(super::export::STASH), board };
     let mut mapped = rest::to_rest(msg, name, &options);
+    // Before the table cells and label pills below, which set paddings of their own.
+    far_padding(msg, &mut mapped.json, sides);
     snap_table_cells(msg, &mut mapped.json, &mut mapped.warnings);
     connector_label_pills(&mut mapped.json, max_nodes, &mut mapped.warnings);
     library_keys(msg, &mut mapped.json);
@@ -93,6 +108,58 @@ pub(super) fn to_rest_for(msg: &Kv, name: &str, max_nodes: usize, board: bool) -
     // solid pill, where the dark variant lightens it.
     variant_bindings(msg, &mut mapped.json);
     (mapped.json, mapped.warnings, networks)
+}
+
+/// The far padding fields of a node and the REST fields they map to, right then bottom.
+const FAR_PADDING: [(&str, &str); 2] = [("stackPaddingRight", "paddingRight"), ("stackPaddingBottom", "paddingBottom")];
+
+/// Which far padding fields (right, bottom) file schema `schema` defines on a node. A file written
+/// before paddings were set per side has neither and stores one padding for both ends of an axis.
+pub(super) fn far_padding_fields(schema: &super::kiwi::Schema) -> [bool; 2] {
+    let node = schema.defs.iter().find(|d| d.name == "NodeChange");
+    FAR_PADDING.map(|(field, _)| node.is_some_and(|d| d.fields.iter().any(|f| f.name == field)))
+}
+
+/// The shared mapper gives a layer without `stackPaddingRight` (`stackPaddingBottom`) its left
+/// (top) padding, which is right only for a file without those fields. A file that has them leaves
+/// a side out when it is 0, so each mapped layer no file layer, main or override row gives that
+/// side a value has none there (#2914). `sides`: the fields the file's schema has.
+fn far_padding(msg: &Kv, json: &mut Value, sides: [bool; 2]) {
+    let nodes = msg.get("nodeChanges").map(Kv::list).unwrap_or_default();
+    for ((field, key), _) in FAR_PADDING.iter().zip(sides).filter(|(_, has)| *has) {
+        // Each file layer: whether it stores the side, and the main it is an instance of.
+        let mut layers: std::collections::HashMap<String, (bool, Option<String>)> = std::collections::HashMap::new();
+        // The expanded ids (`I<instance>;<path>`) an override or derived row stores the side on.
+        let mut rows: std::collections::BTreeMap<String, ()> = std::collections::BTreeMap::new();
+        for n in nodes {
+            let Some(id) = node_id(n) else { continue };
+            let main = n.get("symbolData").and_then(|d| d.get("symbolID")).and_then(origin);
+            let data = [n.get("symbolData").and_then(|d| d.get("symbolOverrides")), n.get("derivedSymbolData")];
+            for row in data.into_iter().flatten().flat_map(Kv::list) {
+                if row.get(field).is_none() {
+                    continue;
+                }
+                let path: Option<Vec<String>> =
+                    row.get("guidPath").and_then(|p| p.get("guids")).map(Kv::list).unwrap_or_default().iter().map(origin).collect();
+                if let Some(path) = path.filter(|p| !p.is_empty()) {
+                    rows.insert(format!("I{id};{}", path.join(";")), ());
+                }
+            }
+            layers.insert(id, (n.get(field).is_some(), main));
+        }
+        each_tree_layer(json, &mut |layer| {
+            let Some(id) = layer.get("id").and_then(Value::as_str) else { return };
+            let Some((stores, main)) = layers.get(own_guid(id)) else { return };
+            let from_main = main.as_ref().and_then(|m| layers.get(m)).is_some_and(|(s, _)| *s);
+            let bound = layer.get("boundVariables").and_then(|b| b.get(*key)).is_some();
+            if *stores || from_main || bound || glass_source(&rows, id).is_some() {
+                return;
+            }
+            if let Some(value) = layer.get_mut(*key).filter(|v| v.as_f64().is_some_and(|x| x != 0.0)) {
+                *value = serde_json::json!(0.0);
+            }
+        });
+    }
 }
 
 /// The library key of each main the file holds (a component, or a component set's frame), on its
