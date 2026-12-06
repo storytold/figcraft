@@ -86,3 +86,30 @@ fn nested_shown_masks_draw_once_per_level() {
     let pix = render_view(&d, p, &view, &Options::default()).unwrap();
     assert_eq!(px(&pix, 5, 5), [0, 0, 0, 255]);
 }
+
+#[test]
+fn a_shown_mask_inside_a_mask_also_masks_for_it() {
+    // The scene's group made the mask of an outer group over a green rectangle: the outer mask is
+    // what that group draws, the shown red mask included.
+    let (mut d, p, g, m) = scene();
+    d.get_mut(m).unwrap().show_mask = true;
+    let view = View { origin: (0.0, 0.0), scale: 1.0, width: 120, height: 100 };
+    let alone = render_view(&d, p, &view, &Options::default()).unwrap();
+    let outer = d.create(p, NodeKind::Group, "Outer", 0.0, 0.0, 100.0, 100.0).unwrap();
+    d.reparent(g, outer, Some(0)).unwrap();
+    d.get_mut(g).unwrap().is_mask = true;
+    let green = d.create(outer, NodeKind::Rectangle, "Green", 0.0, 0.0, 100.0, 100.0).unwrap();
+    d.get_mut(green).unwrap().fills = vec![Paint::solid(Color::from_hex("00FF00").unwrap())];
+    let masked = render_view(&d, p, &view, &Options::default()).unwrap();
+    // Green shows where the shown mask draws, and where the content it masks does; not past them.
+    assert_eq!(px(&masked, 10, 50), [0, 255, 0, 255]);
+    assert_eq!(px(&masked, 40, 50), [0, 255, 0, 255]);
+    assert_eq!(px(&masked, 80, 50), px(&alone, 80, 50));
+    // Shown too, the outer mask draws as it did alone under the green.
+    d.get_mut(g).unwrap().show_mask = true;
+    d.get_mut(green).unwrap().opacity = 0.0;
+    let shown = render_view(&d, p, &view, &Options::default()).unwrap();
+    for x in [10, 40, 80] {
+        assert_eq!(px(&shown, x, 50), px(&alone, x, 50), "x = {x}");
+    }
+}

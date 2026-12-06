@@ -115,3 +115,29 @@ fn a_shown_mask_in_a_pattern_filling_a_mask_still_draws() {
     let svg = export_svg(&d, &[g], &SvgOptions::default()).unwrap();
     assert!(svg.contains("#00FF00"), "{svg}");
 }
+
+#[test]
+fn a_shown_mask_inside_a_mask_also_masks_for_it() {
+    // An outer group masked by the group holding a shown alpha mask: that mask draws in the
+    // outer mask (written once, used again for its own mask).
+    let (mut d, g) = masked(MaskType::Alpha);
+    let m = d.node(g).unwrap().children[0];
+    d.get_mut(m).unwrap().show_mask = true;
+    let p = d.first_page().unwrap();
+    let outer = d.create(p, NodeKind::Group, "Outer", 0.0, 0.0, 100.0, 100.0).unwrap();
+    d.reparent(g, outer, Some(0)).unwrap();
+    d.get_mut(g).unwrap().is_mask = true;
+    let r = d.create(outer, NodeKind::Rectangle, "Green", 0.0, 0.0, 100.0, 100.0).unwrap();
+    d.get_mut(r).unwrap().fills = vec![Paint::solid(Color::from_hex("00FF00").unwrap())];
+    let svg = export_svg(&d, &[outer], &SvgOptions::default()).unwrap();
+    assert_eq!(svg.matches("<g id=\"shown").count(), 1, "{svg}");
+    assert_eq!(svg.matches("url(#paint").count(), 1, "{svg}");
+    assert_eq!(svg.matches("href=\"#shown").count(), 2, "{svg}");
+    // The outer mask is the one the green content goes through, and it uses the drawing.
+    let green = svg.find("#00FF00").unwrap();
+    let outer_mask = &svg[svg[..green].rfind("mask=\"url(#").unwrap() + 11..];
+    let outer_id = &outer_mask[..outer_mask.find(')').unwrap()];
+    let def = &svg[svg.find(&format!("<mask id=\"{outer_id}\"")).unwrap()..];
+    let def = &def[..def.find("</mask>").unwrap()];
+    assert!(def.contains("href=\"#shown"), "{svg}");
+}

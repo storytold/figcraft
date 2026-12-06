@@ -340,3 +340,22 @@ fn nested_shown_masks_export_once_per_level() {
     let (d, _, g) = nested_shown_masks(40);
     assert!(export_pdf(&d, &[g], &PdfOptions::default()).unwrap().starts_with(b"%PDF"));
 }
+
+#[test]
+fn a_shown_mask_inside_a_mask_also_masks_for_it() {
+    // The masked group made the mask of an outer group: its shown ellipse draws in that mask too,
+    // from the one drawing it also masks with.
+    let export = |show| {
+        let (mut d, f) = masked_doc(MaskType::Alpha);
+        let m = d.nodes().find(|n| n.name == "Mask").map(|n| n.id).unwrap();
+        d.get_mut(m).unwrap().show_mask = show;
+        let g = d.node(m).unwrap().parent.unwrap();
+        let outer = d.create(f, NodeKind::Group, "Outer", 0.0, 0.0, 100.0, 100.0).unwrap();
+        d.reparent(g, outer, Some(0)).unwrap();
+        d.get_mut(g).unwrap().is_mask = true;
+        d.create(outer, NodeKind::Rectangle, "Over", 0.0, 0.0, 100.0, 100.0).unwrap();
+        let pdf = inflated(&export_pdf(&d, &[f], &PdfOptions::default()).unwrap());
+        pdf.matches(" Do").count()
+    };
+    assert!(export(true) > export(false));
+}

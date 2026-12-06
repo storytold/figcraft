@@ -668,11 +668,13 @@ impl W<'_> {
             let Some(&c) = kids.get(run.start) else { continue };
             if let Some(cn) = self.doc.node(c).filter(|cn| cn.is_mask && cn.visible) {
                 let kind = cn.mask_type;
-                // Not inside a mask's own drawing, where it only masks (nested, it would double).
-                if cn.show_mask && self.mask.is_none() {
+                // Inside a mask's own drawing, a shown alpha or luminance mask is written once and
+                // used both ways: written twice, nested ones would double at every level.
+                let once = cn.show_mask && self.mask.is_some() && kind != figcraft_doc::MaskType::Vector;
+                if cn.show_mask && !once {
                     self.node(c, xf, depth + 1);
                 }
-                self.open_mask(c, kind, xf, depth);
+                self.open_mask(c, kind, xf, depth, once);
                 for k in kids.get(run.start + 1..run.end).unwrap_or(&[]) {
                     self.node(*k, xf, depth + 1);
                 }
@@ -693,8 +695,9 @@ impl W<'_> {
         }
     }
 
-    /// Opens the `<g>` that the mask layer `c` clips or masks the layers after it with.
-    fn open_mask(&mut self, c: NodeId, kind: figcraft_doc::MaskType, xf: Affine, depth: usize) {
+    /// Opens the `<g>` that the mask layer `c` clips or masks the layers after it with. With
+    /// `shown`, an alpha or luminance mask's drawing is also used before that `<g>`.
+    fn open_mask(&mut self, c: NodeId, kind: figcraft_doc::MaskType, xf: Affine, depth: usize, shown: bool) {
         if kind == figcraft_doc::MaskType::Vector {
             // A vector mask is a clip path: its outline.
             let cid = self.id("clip");
@@ -723,13 +726,24 @@ impl W<'_> {
             self.clip = clip;
             self.mask = outer;
             let mask_body = std::mem::replace(&mut self.body, saved).finish();
+            let drawing = shown.then(|| {
+                let did = self.id("shown");
+                self.defs.tag("g").attr("id", &did).open();
+                self.defs.raw(&mask_body);
+                self.defs.close();
+                self.body.tag("use").attr("href", format_args!("#{did}")).attr_opt("clip-path", self.clip.as_deref().map(clip_url)).empty();
+                did
+            });
             self.defs
                 .tag("mask")
                 .attr("id", &mid)
                 .attr("maskUnits", "userSpaceOnUse")
                 .attr_opt("style", (kind == figcraft_doc::MaskType::Alpha).then_some("mask-type:alpha"))
                 .open();
-            self.defs.raw(&mask_body);
+            match &drawing {
+                Some(did) => self.defs.tag("use").attr("href", format_args!("#{did}")).empty(),
+                None => self.defs.raw(&mask_body),
+            }
             self.defs.close();
             self.body.tag("g").attr("mask", clip_url(&mid)).open();
         }

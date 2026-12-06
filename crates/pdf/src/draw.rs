@@ -416,12 +416,14 @@ impl<'a> Exporter<'a> {
         for run in doc.paint_runs(n) {
             let Some(&c) = kids.get(run.start) else { continue };
             if let Some(cn) = doc.node(c).filter(|cn| cn.is_mask && cn.visible) {
-                // Not inside a mask's own drawing, where it only masks (nested, it would double).
-                if cn.show_mask && self.masking == self.mask_scope {
+                // Inside a mask's own drawing, a shown alpha or luminance mask draws once and masks
+                // through that same drawing: drawn twice, nested ones would double at every level.
+                let once = cn.show_mask && self.masking > self.mask_scope && cn.mask_type != DocMaskType::Vector;
+                if cn.show_mask && !once {
                     self.node(s, c, xf, depth + 1, false);
                 }
                 // Everything above the mask (until the next mask) shows through its alpha.
-                self.masked(s, c, kids.get(run.start + 1..run.end).unwrap_or(&[]), xf, depth);
+                self.masked(s, c, kids.get(run.start + 1..run.end).unwrap_or(&[]), xf, depth, once);
             } else {
                 self.node(s, c, xf, depth + 1, false);
             }
@@ -430,8 +432,9 @@ impl<'a> Exporter<'a> {
 
     /// `content` drawn through mask layer `mask_id`: its alpha or luminance (a soft mask drawn from
     /// the mask layer, so vector, gradient and image masks all work), or its outline (a clip path).
-    fn masked(&mut self, s: &mut Surface, mask_id: NodeId, content: &[NodeId], xf: Affine, depth: usize) {
-        let Some(m) = self.doc.node(mask_id).filter(|_| !content.is_empty()) else { return };
+    /// With `shown`, the mask's drawing is also drawn under `content`.
+    fn masked(&mut self, s: &mut Surface, mask_id: NodeId, content: &[NodeId], xf: Affine, depth: usize, shown: bool) {
+        let Some(m) = self.doc.node(mask_id).filter(|_| shown || !content.is_empty()) else { return };
         let kind = match m.mask_type {
             DocMaskType::Vector => {
                 // The outline, fully opaque; nothing shows through a mask without one.
@@ -460,6 +463,9 @@ impl<'a> Exporter<'a> {
             ms.finish();
             sb.finish()
         };
+        if shown {
+            s.draw_graphic(krilla::graphic::Graphic::new(stream.clone(), false));
+        }
         s.push_mask(Mask::new(stream, kind));
         self.draw_all(s, content, xf, depth);
         s.pop();
