@@ -177,7 +177,10 @@ pub(super) fn paragraph_rows(
             let v = ["top", "middle", "bottom"].get(i).copied().unwrap_or("top");
             app.set_props(ids, json!({"textAlignVertical": v}));
         }
-        let more = icons::button(ui, Icon::Dots, 24.0, app.ui.type_settings.is_some(), tr("Type settings"));
+        let open = app.ui.type_settings.is_some();
+        let more = icons::button(ui, Icon::Dots, 24.0, open, tr("Type settings"));
+        crate::a11y::toggle(&more, tr("Type settings"), open);
+        app.ui.type_settings_button = Some(more.rect);
         type_settings_popover(app, ui.ctx(), &more, doc, ids, styles, apply_style);
     });
 }
@@ -188,6 +191,20 @@ pub const SETTINGS_W: f32 = 264.0;
 /// Opens the Type settings popover, as its button in the Typography section does.
 pub fn open_type_settings(app: &mut FigApp) {
     app.ui.type_settings = Some(crate::popover::Popover::new("type_settings_popover", tr("Type settings")).width(SETTINGS_W));
+}
+
+/// Escape with Type settings open closes them (the selection stays); false when they were not
+/// open, so the key goes on to the binding that deselects.
+pub fn close_type_settings(app: &mut FigApp) -> bool {
+    app.ui.type_settings.take().is_some()
+}
+
+/// Closes Type settings on a frame whose panels drew no Typography section to open them from: the
+/// text deselected without a press outside, another right panel tab.
+pub fn close_type_settings_unless_shown(app: &mut FigApp) {
+    if app.ui.type_settings_button.is_none() {
+        app.ui.type_settings = None;
+    }
 }
 
 /// The Type settings popover, opened and closed by `more` (its button): its right edge on the
@@ -215,8 +232,12 @@ fn type_settings_popover(
         crate::popover::Open::Anchor(egui::pos2(panel.min, more.rect.top()))
     };
     let tall_id = Id::unique("ty_settings_tallest");
-    let tallest: f32 = ctx.data(|d| d.get_temp(tall_id)).unwrap_or(0.0);
-    let closed = pop.show(ctx, open, crate::popover::Hold { rects: &[more.rect], escape: false }, |ui| {
+    // Measured afresh each time it opens (it has not been drawn yet), so one selection's tall tab
+    // doesn't pad the next.
+    let tallest: f32 = if pop.rect == egui::Rect::NOTHING { 0.0 } else { ctx.data(|d| d.get_temp(tall_id)).unwrap_or(0.0) };
+    // Escape is the shortcuts' (`close_type_settings`), which run after the panels: closing here
+    // would let the same press go on to deselect the text.
+    let closed = pop.show(ctx, open, crate::popover::Hold { rects: &[more.rect], escape: true }, |ui| {
         ui.set_min_height(tallest);
         type_settings(app, ui, doc, ids, styles, apply_style);
         let h = ui.min_rect().height();

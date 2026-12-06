@@ -475,6 +475,10 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
     if key == Key::Escape && !egui::Popup::is_any_open(ctx) && crate::right::close_stroke_settings(app) {
         return true;
     }
+    // And the Typography section's Type settings popover.
+    if key == Key::Escape && !egui::Popup::is_any_open(ctx) && crate::typography::close_type_settings(app) {
+        return true;
+    }
     // A fill, stroke or effect row highlighted in the Design panel: Escape lets it go, before the
     // binding deselects the layers.
     if key == Key::Escape && m.is_none() && !egui::Popup::is_any_open(ctx) && crate::property_rows::escape(app) {

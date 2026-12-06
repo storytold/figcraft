@@ -1,6 +1,5 @@
 //! Through the whole app: the Type settings popover opens with its right edge on the Design
 //! panel's left edge, at its button's height, and stays there while its tabs switch.
-#![allow(clippy::unwrap_used)]
 
 use egui::{Pos2, RawInput, Rect, vec2};
 use figcraft_engine::Session;

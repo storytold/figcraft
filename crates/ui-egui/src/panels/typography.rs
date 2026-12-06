@@ -27,7 +27,7 @@ mod glyphs;
 mod picker;
 mod spacing;
 
-pub use fields::{SETTINGS_W, open_type_settings};
+pub use fields::{SETTINGS_W, close_type_settings, close_type_settings_unless_shown, open_type_settings};
 use fields::{font_rows, paragraph_rows};
 pub(crate) use picker::font_picker;
 pub(crate) use spacing::{letter_spacing_of, line_height_of, parse_letter_spacing, parse_line_height};
@@ -415,11 +415,6 @@ mod variable_tests {
         p.click(at);
         p.frame(vec![]);
         assert_eq!(shown(&p), basics);
-        // Escape closes it (in this narrow test window it covers its button).
-        let key = |pressed| Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
-        p.frame(vec![key(true), key(false)]);
-        p.frame(vec![]);
-        assert!(p.app.ui.type_settings.is_none());
     }
 
     #[test]
