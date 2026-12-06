@@ -1,10 +1,10 @@
 //! The server's settings: defaults, then a TOML file (`--config server.toml`), then flags.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use figcraft_collab::message::Access;
-use figcraft_collab_net::{Endpoint, NetLimits};
+use figcraft_collab_net::{Endpoint, NetLimits, ProxyRange};
 use serde::Deserialize;
 
 use crate::abuse::AbuseConfig;
@@ -77,6 +77,10 @@ pub struct Config {
     /// theirs has a join code) and opens them with this access, `"edit"`, `"comment"` or `"view"`.
     /// Empty (the default): no team list. Only for a server just your team reaches.
     pub team_files: String,
+    /// Everyone who reaches the server may publish files without the key, straight to the team
+    /// list (which must give `"edit"`): a workspace the whole team browses and edits. Off by
+    /// default, and refused on a server open to the public.
+    pub team_publish: bool,
     /// Where the browser build is served for this server (`https://figcraft.example.com/app/`): the
     /// team list's browser links point there. Empty: none.
     pub web_url: String,
@@ -112,6 +116,7 @@ impl Default for Config {
             publishes_per_hour: 10,
             messages_per_second: 200,
             team_files: String::new(),
+            team_publish: false,
             web_url: String::new(),
         }
     }
@@ -122,6 +127,57 @@ impl Config {
     pub fn load(path: &Path) -> Result<Config, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("can't read {}: {e}", path.display()))?;
         toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// Take each setting from its environment variable where that is set and not empty:
+    /// `FIGCRAFT_SERVER_` and the key in capitals (`max_file_mb` is `FIGCRAFT_SERVER_MAX_FILE_MB`).
+    /// `var` reads one (`std::env::var` in the server, a table in tests). The variables override the
+    /// config file; flags override them.
+    pub fn apply_env(&mut self, var: impl Fn(&str) -> Option<String>) -> Result<(), String> {
+        macro_rules! from_env {
+            ($($key:ident),+ $(,)?) => {{
+                // Every key and no `..`: a key left out of the list below doesn't compile here.
+                let Config { $($key),+ } = self;
+                $(
+                    let name = concat!("FIGCRAFT_SERVER_", stringify!($key)).to_ascii_uppercase();
+                    if let Some(value) = var(&name).filter(|v| !v.trim().is_empty()) {
+                        EnvValue::set($key, value.trim()).map_err(|what| format!("`{name}` must be {what}, not `{value}`"))?;
+                    }
+                )+
+            }};
+        }
+        from_env!(
+            listen,
+            data,
+            public_url,
+            max_files,
+            max_file_mb,
+            max_links,
+            max_connections,
+            max_people,
+            compact_after,
+            compact_mb,
+            max_log_mb,
+            max_plugins,
+            max_plugin_mb,
+            max_plugins_mb,
+            open_publish,
+            operator_contact,
+            terms_url,
+            trusted_proxy,
+            idle_days,
+            max_total_mb,
+            max_files_per_ip,
+            max_mb_per_ip,
+            max_connections_per_ip,
+            connects_per_minute,
+            publishes_per_hour,
+            messages_per_second,
+            team_files,
+            team_publish,
+            web_url,
+        );
+        Ok(())
     }
 
     /// The listen address.
@@ -215,10 +271,12 @@ impl Config {
         Err("`web_url` must be a web address without a query (https://figcraft.example.com/app/), at most 500 characters".into())
     }
 
-    /// The trusted proxy's address, when set.
-    pub fn proxy(&self) -> Result<Option<IpAddr>, String> {
+    /// The trusted proxy's address or range of addresses, when set.
+    pub fn proxy(&self) -> Result<Option<ProxyRange>, String> {
         let Some(p) = self.trusted_proxy.as_deref().map(str::trim).filter(|p| !p.is_empty()) else { return Ok(None) };
-        p.parse().map(Some).map_err(|_| "`trusted_proxy` must be an IP address, like 127.0.0.1".to_string())
+        ProxyRange::parse(p)
+            .map(Some)
+            .ok_or_else(|| "`trusted_proxy` must be an IP address, like 127.0.0.1, or a range of them, like 10.0.0.0/8".to_string())
     }
 
     /// Check everything (before starting).
@@ -228,6 +286,9 @@ impl Config {
         self.proxy()?;
         self.team()?;
         self.web()?;
+        if self.team_publish && (self.open_publish || self.team()? != Some(Access::Edit)) {
+            return Err("`team_publish` needs `team_files = \"edit\"` and a server that isn't open to the public (`open_publish`)".into());
+        }
         if !self.idle_days.is_finite() || !(0.0..=3650.0).contains(&self.idle_days) {
             return Err("`idle_days` must be from 0 to 3650".into());
         }
@@ -296,6 +357,7 @@ impl Config {
                 max_bytes_per_ip: mib(self.max_mb_per_ip),
                 // `check` refused anything else before the store is made.
                 team: self.team().ok().flatten(),
+                team_publish: self.team_publish,
                 web: self.web().unwrap_or_default(),
                 abuse: AbuseConfig {
                     open: self.open_publish,
@@ -371,5 +433,44 @@ impl Config {
             request_idle: std::time::Duration::from_secs(20),
             ..base
         }
+    }
+}
+
+/// A setting read from an environment variable: what it must be, when the text isn't one.
+trait EnvValue {
+    fn set(&mut self, text: &str) -> Result<(), &'static str>;
+}
+
+/// Settings written as their text.
+macro_rules! env_value {
+    ($($t:ty => $what:literal),+ $(,)?) => {$(
+        impl EnvValue for $t {
+            fn set(&mut self, text: &str) -> Result<(), &'static str> {
+                *self = text.parse().map_err(|_| $what)?;
+                Ok(())
+            }
+        }
+    )+};
+}
+
+env_value!(
+    String => "text",
+    PathBuf => "a path",
+    usize => "a whole number",
+    u64 => "a whole number",
+    u32 => "a whole number",
+    f64 => "a number",
+    bool => "true or false",
+);
+
+impl<T> EnvValue for Option<T>
+where
+    T: EnvValue + Default,
+{
+    fn set(&mut self, text: &str) -> Result<(), &'static str> {
+        let mut value = T::default();
+        value.set(text)?;
+        *self = Some(value);
+        Ok(())
     }
 }

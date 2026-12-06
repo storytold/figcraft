@@ -25,15 +25,27 @@ pub struct Desktop {
     recovery: crate::recovery::Shared,
     /// The folder of the last file or folder a dialog picked, where the next one starts.
     last_folder: Arc<Mutex<Option<PathBuf>>>,
+    /// Wayland can't bring a hidden pointer back ([`crate::cursor_theme::missing`]); an X11 window
+    /// (XWayland included) can.
+    no_cursor_theme: bool,
 }
 
 /// The settings folder's name in the platform folder, as it always was (the suite keeps existing
 /// folder names), and craft-settings' app id: `FIGCRAFT_CONFIG_DIR` names another folder.
 const APP_ID: &str = "FigCraft";
 
-/// Where the preferences, recovery copies and installed plugins live ([`settings_dir`]).
+/// Where the preferences, recovery copies and installed plugins live ([`settings_dir`]), or the
+/// Nightly's private profile.
 pub fn config_dir() -> Option<PathBuf> {
-    settings_dir(&craft_settings::Probe { platform_config_dir: platform_dir(), ..Default::default() })
+    config_dir_for(crate::launch_profile::current(), &craft_settings::Probe { platform_config_dir: platform_dir(), ..Default::default() })
+}
+
+/// The data root this launch uses: every piece of user state (the preferences and recent files,
+/// the recovery copies, the installed plugins) hangs off it, so a Nightly build keeps all of it in
+/// the profile the Launcher handed it and the stable app's folder is never read or written.
+/// Stable resolves the folder exactly as it always did.
+pub(crate) fn config_dir_for(profile: &crate::launch_profile::Profile, probe: &craft_settings::Probe) -> Option<PathBuf> {
+    profile.root().map(Path::to_path_buf).or_else(|| settings_dir(probe))
 }
 
 /// The platform's config folder, read from the environment as before: `%APPDATA%` on Windows,
@@ -80,14 +92,16 @@ fn seed(to: &Path, from: &Path) {
 }
 
 impl Desktop {
-    pub fn load(recovery: crate::recovery::Shared) -> Self {
-        Self::load_from(config_dir(), recovery)
+    /// `x11_window`: the window opens through X11 even on a Wayland session (the pen, #1180).
+    pub fn load(recovery: crate::recovery::Shared, x11_window: bool) -> Self {
+        let mut svc = Self::load_from(config_dir(), recovery);
+        svc.no_cursor_theme = !x11_window && crate::cursor_theme::missing();
+        svc
     }
 
     /// With the preferences kept in `dir`.
     pub fn load_from(dir: Option<PathBuf>, recovery: crate::recovery::Shared) -> Self {
-        let state: Value =
-            dir.as_ref().and_then(|d| std::fs::read_to_string(d.join(STATE)).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
+        let state = dir.as_deref().map_or_else(|| json!({}), read_state);
         let prefs = state.get("prefs").and_then(|p| serde_json::from_value::<Prefs>(p.clone()).ok()).map(|mut p| {
             // Recent files lived next to the preferences before they moved into them.
             if p.recent_files.is_empty()
@@ -112,7 +126,14 @@ impl Desktop {
             language: system_language(),
             recovery,
             last_folder: Arc::default(),
+            no_cursor_theme: false,
         }
+    }
+
+    /// Whether this run has a settings folder to read preferences from and keep them in
+    /// ([`config_dir`]; they may not be there yet, on a first start).
+    pub fn has_settings(&self) -> bool {
+        self.dir.is_some()
     }
 
     /// winit reports no system theme on Linux and the BSDs: there the freedesktop colour scheme
@@ -278,6 +299,46 @@ fn watch_system_dark(dark: &AtomicU8, wake: &dyn Fn()) {
     }
 }
 
+/// The command that opens `file` in PhotoCraft: the program `CRAFT_PHOTOCRAFT_BIN` names (the
+/// suite's override), else the one its installer registered (Windows), its app bundle (macOS) or
+/// `photocraft` on the `PATH`. `None` when it isn't installed.
+fn photocraft_command(file: &Path) -> Option<std::process::Command> {
+    let program = match std::env::var_os("CRAFT_PHOTOCRAFT_BIN") {
+        Some(bin) => PathBuf::from(bin),
+        #[cfg(windows)]
+        None => {
+            use winsafe::{HKEY, RegistryValue, co};
+            let key = r"Applications\photocraft.exe\shell\open\command";
+            let RegistryValue::Sz(open) = HKEY::CLASSES_ROOT.RegGetValue(Some(key), None, co::RRF::RT_REG_SZ).ok()? else { return None };
+            PathBuf::from(registered_program(&open)?)
+        }
+        #[cfg(target_os = "macos")]
+        None => {
+            let home = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Applications"));
+            let app = [Some(PathBuf::from("/Applications")), home].into_iter().flatten().map(|d| d.join("PhotoCraft.app")).find(|a| a.is_dir())?;
+            let mut c = std::process::Command::new("open");
+            c.arg("-a").arg(app).arg(file);
+            return Some(c);
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        None => PathBuf::from("photocraft"),
+    };
+    let mut c = std::process::Command::new(program);
+    c.arg(file);
+    Some(c)
+}
+
+/// The program of a registered open command (`"C:\…\photocraft.exe" "%1"`).
+#[cfg(any(test, windows))]
+fn registered_program(command: &str) -> Option<&str> {
+    let command = command.trim_start();
+    let program = match command.strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next()?,
+        None => command.split_whitespace().next()?,
+    };
+    (!program.is_empty()).then_some(program)
+}
+
 /// Show `path` in the file manager, off this thread: the desktop may be slow to answer and the
 /// file manager keeps running.
 fn reveal(path: &Path) -> std::io::Result<()> {
@@ -344,15 +405,101 @@ fn open_directory(file: &std::fs::File) -> Result<(), String> {
     conn.call_method(Some(PORTAL), PORTAL_PATH, Some(OPEN_URI), "OpenDirectory", &body).map(|_| ()).map_err(|e| e.to_string())
 }
 
-/// The preferences' file in the config folder.
+/// The preferences' file in the config folder, and the most it holds.
 const STATE: &str = "state.json";
+const MAX_STATE: u64 = 64 << 20;
+
+/// What `dir`'s preferences file holds, or an empty object. A file this large isn't one the app
+/// wrote: nothing waits on it.
+fn read_state(dir: &Path) -> Value {
+    let path = dir.join(STATE);
+    std::fs::metadata(&path)
+        .ok()
+        .filter(|m| m.len() <= MAX_STATE)
+        .and_then(|_| std::fs::read_to_string(path).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(json!({}))
+}
+
+/// This run's recent files, then the ones another app window kept in `on_disk` since this run read
+/// it, except those this run removed (#3029): each window keeps the list it read at start.
+fn merged_recents(prefs: &Prefs, on_disk: &Value) -> Vec<String> {
+    let mut recents = prefs.recent_files.clone();
+    let theirs = on_disk.pointer("/prefs/recent_files").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    for path in theirs {
+        if !recents.iter().any(|r| r == path) && !prefs.forgotten_recents.iter().any(|r| r == path) {
+            recents.push(path.to_string());
+        }
+    }
+    recents.truncate(figcraft_engine::cmd::file::MAX_RECENT);
+    recents
+}
+
+/// The mark kept in the config folder while the last session is being restored: one left behind
+/// means the run that wrote it never got through restoring (it crashed, or was killed).
+const RESTORING: &str = "restoring";
+
+/// Put up or take down the restoring mark in `dir`.
+pub fn mark_restoring(dir: &Path, on: bool) {
+    let mark = dir.join(RESTORING);
+    let done = if on { std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&mark, b"")) } else { std::fs::remove_file(&mark) };
+    if let Err(e) = done
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("session restore: couldn't update {}: {e}", mark.display());
+    }
+}
+
+/// How this run starts.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Start {
+    /// The windows and tabs from last time open again.
+    Restore,
+    /// Without them: Preferences ▸ Start on the Home screen, `--fresh`, or there were none.
+    Fresh,
+    /// Without them, on the home screen, which offers them: the last run didn't get through
+    /// restoring.
+    Guarded,
+}
+
+/// Decide how to start and get the session ready for it: the last run's windows and tabs open
+/// again (`session.restore`, with the restoring mark up until the interface says it settled),
+/// or stay on offer (`session.restore` later, the home screen's button) when this run starts
+/// without them. A mark left by the last run means it never got through: this run doesn't try
+/// again by itself.
+pub fn start_session(dir: Option<&Path>, session: &mut Session, fresh: bool) -> Start {
+    let crashed = dir.is_some_and(|d| d.join(RESTORING).exists());
+    if let Some(d) = dir.filter(|_| crashed) {
+        mark_restoring(d, false);
+    }
+    let saved = session.prefs.session.clone();
+    if saved.windows.is_empty() {
+        return Start::Fresh;
+    }
+    if crashed || fresh || session.prefs.start_on_home {
+        session.restore.last = Some(saved);
+        return if crashed { Start::Guarded } else { Start::Fresh };
+    }
+    if let Some(d) = dir {
+        mark_restoring(d, true);
+    }
+    if let Err(e) = session.execute("session.restore", &json!({})) {
+        log::error!("session restore: {e}");
+    }
+    Start::Restore
+}
 
 /// Everything quitting keeps, all done when it returns (macOS then ends the process): the
-/// preferences in `dir`, this run's recovery copies ([`Recovery::quit`](crate::recovery::Recovery::quit))
+/// preferences in `dir` with the files open now, which the next start reopens, and where each was
+/// left, this run's recovery copies ([`Recovery::quit`](crate::recovery::Recovery::quit))
 /// and the live sessions' ends (one this app hosts tells everyone and stops; a joined one leaves).
 pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::recovery::Recovery>) {
+    app.session.remember_open_files();
+    app.session.remember_views();
     if let Some(dir) = dir {
         write_prefs(dir, &app.session.prefs);
+        // A normal quit: whatever was being restored, this run got through it.
+        mark_restoring(dir, false);
     }
     // Before the sessions end: a recovered online file's copy waits for its session's outcome.
     if let Some(r) = recovery {
@@ -363,10 +510,13 @@ pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::re
 
 /// Write `prefs` to `dir` atomically (a temporary file renamed over the old one: a crash leaves
 /// either version whole). They hold online owner tokens, so on Unix only the owner can read them.
+/// The recent files are merged with the ones on disk ([`merged_recents`]).
 pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) {
     let tmp = dir.join("state.json.tmp");
+    let mut kept = json!(prefs);
+    kept["recent_files"] = json!(merged_recents(prefs, &read_state(dir)));
     let written = std::fs::create_dir_all(dir)
-        .and_then(|()| write_private(&tmp, json!({"prefs": prefs}).to_string().as_bytes()))
+        .and_then(|()| write_private(&tmp, json!({"prefs": kept}).to_string().as_bytes()))
         .and_then(|()| std::fs::rename(&tmp, dir.join(STATE)));
     if let Err(e) = written {
         log::warn!("preferences: couldn't save them in {}: {e}", dir.display());
@@ -423,17 +573,39 @@ const CLIPBOARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2)
 /// timeout of its own, so an app that hangs must not hang the window too.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn read_clipboard<T: Send + 'static>(_: &mut arboard::Clipboard, read: fn(&mut arboard::Clipboard) -> Option<T>) -> Option<T> {
+    read_on_helper(read, None).recv_timeout(CLIPBOARD_TIMEOUT).ok().flatten()
+}
+
+/// Read the clipboard on a helper thread with its own handle; `ctx` repaints once it's read.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn read_on_helper<T: Send + 'static>(
+    read: fn(&mut arboard::Clipboard) -> Option<T>,
+    ctx: Option<egui::Context>,
+) -> std::sync::mpsc::Receiver<Option<T>> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(arboard::Clipboard::new().ok().and_then(|mut c| read(&mut c)));
+        if let Some(ctx) = ctx {
+            ctx.request_repaint();
+        }
     });
-    rx.recv_timeout(CLIPBOARD_TIMEOUT).ok().flatten()
+    rx
 }
 
 /// Read the clipboard (the system's own reads don't wait on the app that copied).
 #[cfg(not(all(unix, not(target_os = "macos"))))]
 fn read_clipboard<T>(c: &mut arboard::Clipboard, read: fn(&mut arboard::Clipboard) -> Option<T>) -> Option<T> {
     read(c)
+}
+
+/// The clipboard's text as Paste to replace takes it: `Ok(None)` when it holds no text, `Err` when
+/// it couldn't be read, so that our older copy doesn't stand in for what the user copied.
+fn clipboard_text(read: Result<String, arboard::Error>) -> Result<Option<String>, ()> {
+    match read {
+        Ok(text) => Ok(Some(text)),
+        Err(arboard::Error::ContentNotAvailable) => Ok(None),
+        Err(_) => Err(()),
+    }
 }
 
 /// Native Save as filters; other callers keep their existing combined filter.
@@ -481,6 +653,10 @@ pub(crate) fn remembering(last: Arc<Mutex<Option<PathBuf>>>, pick: DialogFuture,
 }
 
 impl Services for Desktop {
+    fn agent_config_path(&self) -> Option<std::path::PathBuf> {
+        crate::services::config_dir().map(|d| d.join("agents.json"))
+    }
+
     fn pick_open(&mut self, title: &str, exts: &[&str]) -> DialogFuture {
         let pick = picked(self.dialog_in_last_folder(title).add_filter("Supported files", exts).pick_file());
         remembering(self.last_folder.clone(), pick, false)
@@ -508,6 +684,30 @@ impl Services for Desktop {
     fn clipboard_get_text(&mut self) -> Option<String> {
         read_clipboard(self.clipboard.as_mut()?, |c| c.get_text().ok())
     }
+    /// On Linux and the BSDs the window keeps running while the helper reads: when this app
+    /// copied, only it can hand the text over, and a wait here would hold it up for the whole
+    /// timeout (#2021).
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn clipboard_read_text(&mut self) -> figcraft_ui_egui::TextFuture {
+        use std::sync::mpsc::TryRecvError;
+        use std::task::Poll;
+        let rx = read_on_helper(|c| Some(clipboard_text(c.get_text())), self.egui_ctx.clone());
+        // A read that never answers gives up as `read_clipboard` does: a frame comes then to say so.
+        let until = std::time::Instant::now() + CLIPBOARD_TIMEOUT;
+        if let Some(ctx) = &self.egui_ctx {
+            ctx.request_repaint_after(CLIPBOARD_TIMEOUT);
+        }
+        Box::pin(std::future::poll_fn(move |_| match rx.try_recv() {
+            // `None`: the helper couldn't open the clipboard.
+            Ok(read) => Poll::Ready(read.unwrap_or(Err(()))),
+            Err(TryRecvError::Empty) if std::time::Instant::now() < until => Poll::Pending,
+            Err(_) => Poll::Ready(Err(())),
+        }))
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    fn clipboard_read_text(&mut self) -> figcraft_ui_egui::TextFuture {
+        Box::pin(std::future::ready(self.clipboard.as_mut().ok_or(()).and_then(|c| clipboard_text(c.get_text()))))
+    }
     fn clipboard_get_html(&mut self) -> Option<String> {
         read_clipboard(self.clipboard.as_mut()?, |c| c.get().html().ok())
     }
@@ -526,6 +726,12 @@ impl Services for Desktop {
         Some((w, h, img.bytes.into_owned()))
     }
     #[cfg(target_os = "macos")]
+    fn clipboard_image_file(&mut self) -> Option<PathBuf> {
+        let files = self.clipboard.as_mut()?.get().file_list().ok()?;
+        let [path] = files.as_slice() else { return None };
+        image::ImageFormat::from_path(path).ok()?.reading_enabled().then(|| path.clone())
+    }
+    #[cfg(target_os = "macos")]
     fn clipboard_get_png(&mut self) -> Option<Vec<u8>> {
         let board = objc2_app_kit::NSPasteboard::generalPasteboard();
         let png = board.dataForType(&objc2_foundation::NSString::from_str(MACOS_PASTEBOARD_PNG))?;
@@ -533,6 +739,26 @@ impl Services for Desktop {
     }
     fn open_url(&mut self, url: &str) {
         let _ = webbrowser::open(url);
+    }
+    fn open_in_photocraft(&mut self, path: &Path) -> bool {
+        let Some(mut command) = photocraft_command(path) else { return false };
+        match command.spawn() {
+            // Waited for off this thread so it leaves no zombie; PhotoCraft keeps running. A failure
+            // after the start (macOS `open` refusing the bundle) can only be logged: the bundle was
+            // found, so it is rare.
+            Ok(mut child) => std::thread::Builder::new()
+                .name("figcraft-photocraft".into())
+                .spawn(move || match child.wait() {
+                    Ok(status) if !status.success() => log::warn!("edit in PhotoCraft: the launcher ended with {status}"),
+                    Err(e) => log::warn!("edit in PhotoCraft: {e}"),
+                    Ok(_) => {}
+                })
+                .is_ok(),
+            Err(e) => {
+                log::info!("edit in PhotoCraft: can't start it: {e}");
+                false
+            }
+        }
     }
     fn reveal_path(&mut self, path: &Path) {
         if let Err(e) = reveal(path) {
@@ -544,6 +770,11 @@ impl Services for Desktop {
             write_prefs(dir, prefs);
         }
     }
+    fn restoring(&mut self, on: bool) {
+        if let Some(dir) = &self.dir {
+            mark_restoring(dir, on);
+        }
+    }
     fn emergency_save(&mut self, session: &Session) {
         if let Some(r) = crate::recovery::lock(&self.recovery).as_mut() {
             r.write(session, true);
@@ -553,6 +784,9 @@ impl Services for Desktop {
     }
     fn reduce_motion(&self) -> bool {
         self.reduce_motion.load(Ordering::Relaxed)
+    }
+    fn can_hide_pointer(&self) -> bool {
+        !self.no_cursor_theme
     }
     fn system_dark(&self) -> Option<bool> {
         match self.dark.load(Ordering::Relaxed) {
@@ -586,7 +820,19 @@ mod reveal_tests {
     use std::cell::Cell;
     use std::io::Read;
 
-    use super::shown_by_portal;
+    use super::{registered_program, shown_by_portal};
+
+    /// Edit in PhotoCraft starts the program its installer registered to open files.
+    #[test]
+    fn the_registered_open_command_names_its_program() {
+        assert_eq!(
+            registered_program(r#""C:\Program Files\ArtCraft\PhotoCraft\photocraft.exe" "%1""#),
+            Some(r"C:\Program Files\ArtCraft\PhotoCraft\photocraft.exe")
+        );
+        assert_eq!(registered_program(r"C:\Tools\photocraft.exe %1"), Some(r"C:\Tools\photocraft.exe"));
+        assert_eq!(registered_program(r#""" "%1""#), None);
+        assert_eq!(registered_program("  "), None);
+    }
 
     fn folder(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("figcraft-reveal-{name}-{}", std::process::id()));
@@ -634,6 +880,20 @@ mod reveal_tests {
     fn revealing_runs_off_this_thread_and_falls_back_to_the_folder() {
         let _ = super::show_in_file_manager(std::path::Path::new(""));
         assert!(super::reveal(std::path::Path::new("")).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod clipboard_text_tests {
+    use super::clipboard_text;
+
+    /// Only a clipboard with no text pastes our copy instead; one that can't be read pastes nothing.
+    #[test]
+    fn a_clipboard_that_cant_be_read_is_not_an_empty_one() {
+        assert_eq!(clipboard_text(Err(arboard::Error::ContentNotAvailable)), Ok(None));
+        for failed in [arboard::Error::ClipboardOccupied, arboard::Error::ClipboardNotSupported] {
+            assert_eq!(clipboard_text(Err(failed)), Err(()));
+        }
     }
 }
 

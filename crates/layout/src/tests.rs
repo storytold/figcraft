@@ -181,7 +181,7 @@ impl Measure for FakeMeasure {
 }
 
 pub(super) fn text(d: &mut Document, parent: NodeId, name: &str) -> NodeId {
-    d.create(parent, NodeKind::Text(figcraft_doc::TextData::new(name)), name, 0.0, 0.0, 10.0, 10.0).unwrap()
+    d.create(parent, NodeKind::Text(figcraft_doc::TextData::new(name).into()), name, 0.0, 0.0, 10.0, 10.0).unwrap()
 }
 
 #[test]
@@ -757,7 +757,7 @@ fn zero_width_coupled_row(first: NodeKind) -> (Document, NodeId, NodeId) {
 #[test]
 fn fifth_review_coupled_fills_settle_from_their_original_geometry() {
     let square = [Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 100.0), Point::new(0.0, 100.0)];
-    let (mut d, f, a) = zero_width_coupled_row(NodeKind::Vector { network: figcraft_doc::VectorNetwork::from_points(&square, true) });
+    let (mut d, f, a) = zero_width_coupled_row(NodeKind::Vector { network: figcraft_doc::VectorNetwork::from_points(&square, true).into() });
     layout_frame(&mut d, f, &NoMeasure);
     let n = d.node(a).unwrap();
     let b = match &n.kind {

@@ -629,17 +629,17 @@ fn a_file_stamp_from_the_moment_it_was_read_does_not_prove_it_unchanged() {
     use std::time::{Duration, SystemTime};
     let read_at = SystemTime::now();
     let entry = |modified: SystemTime| Entry {
-        stamp: Some(Stamp { len: 10, modified: Some(modified) }),
+        stamp: Some(Stamp { len: 10, modified: Some(modified), identity: None }),
         read_at: Some(read_at),
         result: Err("unused".into()),
     };
     // Written in the same coarse tick as the read: a same-length rewrite would keep this stamp.
     let fresh = entry(read_at);
-    assert!(!fresh.still_valid(&Stamp { len: 10, modified: Some(read_at) }));
+    assert!(!fresh.still_valid(&Stamp { len: 10, modified: Some(read_at), identity: None }));
     // Written well before the read: an unchanged stamp means an unchanged file.
     let old = read_at - Duration::from_secs(10);
-    assert!(entry(old).still_valid(&Stamp { len: 10, modified: Some(old) }));
-    assert!(!entry(old).still_valid(&Stamp { len: 11, modified: Some(old) }));
+    assert!(entry(old).still_valid(&Stamp { len: 10, modified: Some(old), identity: None }));
+    assert!(!entry(old).still_valid(&Stamp { len: 11, modified: Some(old), identity: None }));
 }
 
 /// Library `lid` is listed without an error, and `library.updates` reports no errors.
@@ -694,4 +694,165 @@ fn library_links_follow_a_moved_folder() {
     ex(&mut s, "file.open", json!({"path": path_str(&b.join("pages").join("Hand.figcraft"))}));
     link_found(&mut s, &lid);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A component with a layer, both carrying the identity a paste from a design app records.
+fn identified(d: &mut Document, name: &str, file: &str, main: &str, layer: &str, key: Option<&str>) -> (NodeId, NodeId) {
+    let page = d.pages[0];
+    let kind = || NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new() };
+    let c = d.create(page, kind(), name, 0.0, 0.0, 40.0, 20.0).unwrap();
+    let l = d.create(c, NodeKind::Frame, "Face", 0.0, 0.0, 40.0, 20.0).unwrap();
+    for (id, guid) in [(c, main), (l, layer)] {
+        let n = d.get_mut(id).unwrap();
+        n.plugin_data.insert("fig.guid".into(), guid.into());
+        n.plugin_data.insert("fig.file".into(), file.into());
+    }
+    if let Some(k) = key {
+        d.get_mut(c).unwrap().plugin_data.insert("fig.key".into(), k.into());
+    }
+    (c, l)
+}
+
+#[test]
+fn a_main_matched_by_library_key_maps_layers_by_guid_only_within_one_file() {
+    let relink = |their_file: &str, their_main: &str, extra: bool| {
+        let mut doc = Document::new("mine");
+        let (mine, my_face) = identified(&mut doc, "Button", "F1", "1:20", "1:21", Some("btn"));
+        let mut src = Document::new("theirs");
+        // Their layer carries the guid of `mine`'s main: unrelated layers in another file.
+        let (theirs, their_face) = identified(&mut src, "Button", their_file, their_main, "1:20", Some("btn"));
+        if extra {
+            src.create(theirs, NodeKind::Frame, "Badge", 0.0, 0.0, 4.0, 4.0).unwrap();
+        }
+        let mut remote = BTreeMap::new();
+        relink_by_identity(&doc, &src, &BTreeSet::from([theirs]), &BTreeMap::new(), &mut remote);
+        (remote, mine, my_face, theirs, their_face)
+    };
+    let (remote, mine, my_face, theirs, their_face) = relink("F2", "1:19", false);
+    assert_eq!(remote.get(&theirs), Some(&mine), "the library key still links the main");
+    assert_eq!(remote.get(&their_face), Some(&my_face), "another file: the layer in the same place, not the guid's");
+    let (remote, mine, my_face, theirs, their_face) = relink("F2", "1:19", true);
+    assert_eq!(remote.get(&theirs), Some(&mine), "a main of another shape still links");
+    assert_eq!(remote.get(&their_face), Some(&my_face), "and so does the layer both have");
+    assert_eq!(remote.len(), 2, "the layer only theirs has pairs with nothing");
+    let (remote, mine, _, theirs, their_face) = relink("F1", "1:19", false);
+    assert_eq!(remote.get(&theirs), Some(&mine));
+    assert_eq!(remote.get(&their_face), Some(&mine), "the same file: the guid is the layer");
+}
+
+/// A main component copied from a library file and pasted into another file is an instance of it
+/// from that library, which gets enabled, as pasting an instance of it is; a variant is an instance
+/// of that variant. A component the library doesn't offer pastes as a copy of itself, also one the
+/// library holds because an offered component uses it.
+#[test]
+fn a_main_pasted_from_its_library_file_is_an_instance_of_it() {
+    let d = dir("paste-main");
+    let lib_path = path_str(&d.join("kit.figcraft"));
+    let mut s = Session::new();
+    let k = kit(&mut s);
+    let sizes: Vec<NodeId> = ["Size=S", "Size=L"]
+        .iter()
+        .enumerate()
+        .map(|(n, name)| {
+            idv(&ex(
+                &mut s,
+                "node.create",
+                json!({"type": "component", "name": name, "x": 600.0 + n as f64 * 100.0, "y": 0, "width": 40, "height": 20}),
+            ))
+        })
+        .collect();
+    ex(&mut s, "component.combineVariants", json!({"ids": sizes.clone()}));
+    let spare = idv(&ex(&mut s, "frame.create", json!({"x": 300, "y": 300, "width": 10, "height": 10, "name": "_Spare"})));
+    let spare = idv(&ex(&mut s, "component.create", json!({"ids": [spare]})));
+    let icon = idv(&ex(&mut s, "frame.create", json!({"x": 400, "y": 300, "width": 10, "height": 10, "name": "_Icon"})));
+    let icon = idv(&ex(&mut s, "component.create", json!({"ids": [icon]})));
+    let badge = idv(&ex(&mut s, "frame.create", json!({"x": 500, "y": 300, "width": 30, "height": 30, "name": "Badge"})));
+    ex(&mut s, "instance.create", json!({"component": icon, "x": 5, "y": 5, "parent": badge}));
+    ex(&mut s, "component.create", json!({"ids": [badge]}));
+    let lid = publish_to(&mut s, &lib_path);
+    assert!(s.doc().unwrap().published.as_ref().unwrap().manifest.component(icon).is_some_and(|a| !a.published));
+    let at = s.doc().unwrap().world_bounds(k.button).unwrap();
+    ex(&mut s, "file.new", json!({"name": "Design"}));
+    let paste = |s: &mut Session, main: NodeId| -> NodeId {
+        ex(s, "doc.switch", json!({"index": 0}));
+        ex(s, "edit.copy", json!({"ids": [main]}));
+        ex(s, "doc.switch", json!({"index": 1}));
+        id_of(&ex(s, "edit.paste", json!({}))["ids"][0]).unwrap()
+    };
+    let main_of = |s: &Session, id: NodeId| match node(s, id).kind {
+        NodeKind::Instance { component, .. } => component,
+        k => panic!("not an instance: {k:?}"),
+    };
+    let button = paste(&mut s, k.button);
+    let doc = s.doc().unwrap();
+    assert_eq!(library_source(doc, main_of(&s, button)), Some((lid.as_str(), k.button)));
+    assert_eq!(doc.libraries.enabled.iter().map(|l| l.path.as_str()).collect::<Vec<_>>(), [lib_path.as_str()]);
+    assert_eq!(doc.world_bounds(button), Some(at), "where the main was");
+    let label = node(&s, button).children[0];
+    assert_eq!(chars(&s, label), "OK");
+    healthy(&s);
+    let copies = s.doc().unwrap().libraries.components.len();
+    let again = paste(&mut s, k.button);
+    assert_eq!(main_of(&s, again), main_of(&s, button), "the same library copy");
+    assert_eq!(s.doc().unwrap().libraries.components.len(), copies);
+    let large = paste(&mut s, sizes[1]);
+    assert_eq!(library_source(s.doc().unwrap(), main_of(&s, large)), Some((lid.as_str(), sizes[1])));
+    let card = paste(&mut s, k.card);
+    assert_eq!(library_source(s.doc().unwrap(), main_of(&s, card)), Some((lid.as_str(), k.card)));
+    let copy = paste(&mut s, spare);
+    assert!(matches!(node(&s, copy).kind, NodeKind::Component { .. }), "not offered by the library: a copy");
+    assert!(!s.doc().unwrap().is_remote(copy));
+    let icon_copy = paste(&mut s, icon);
+    assert!(matches!(node(&s, icon_copy).kind, NodeKind::Component { .. }), "only used by an offered component: a copy");
+    assert!(!s.doc().unwrap().is_remote(icon_copy));
+    healthy(&s);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A publish whose `include` leaves out a component, style or collection the last version offered
+/// is refused, naming them, unless `exclude` names them: listing the one changed component no
+/// longer takes every other asset out of the library.
+#[test]
+fn an_include_that_leaves_out_offered_assets_is_refused() {
+    let mut s = Session::new();
+    let k = kit(&mut s);
+    ex(&mut s, "variable.createCollection", json!({"name": "Theme"}));
+    ex(&mut s, "variable.create", json!({"collection": "Theme", "name": "ink", "type": "color", "value": "#000000"}));
+    let r = ex(&mut s, "library.publish", json!({}));
+    assert_eq!((r["components"].as_u64(), r["styles"].as_u64(), r["collections"].as_u64()), (Some(2), Some(1), Some(1)), "{r}");
+    ex(&mut s, "node.set", json!({"id": k.card, "props": {"fill": "#eeeeee"}}));
+    let e = s.execute("library.publish", &json!({"include": [k.card]})).unwrap_err().to_string();
+    for name in ["\"Button\"", "\"Brand\"", "\"Theme\""] {
+        assert!(e.contains(name), "the refusal names {name}: {e}");
+    }
+    assert_eq!(s.doc().unwrap().published.as_ref().map(|p| p.manifest.version), Some(1), "nothing was published");
+    // Listing them keeps them offered; naming them in `exclude` withdraws them.
+    let r = ex(&mut s, "library.publish", json!({"include": [k.card, "Button", "Brand", "Theme"]}));
+    assert_eq!((r["components"].as_u64(), r["styles"].as_u64(), r["collections"].as_u64()), (Some(2), Some(1), Some(1)), "{r}");
+    ex(&mut s, "node.set", json!({"id": k.card, "props": {"fill": "#dddddd"}}));
+    let r = ex(&mut s, "library.publish", json!({"include": [k.card], "exclude": ["Button", "Brand", "Theme"]}));
+    assert_eq!((r["components"].as_u64(), r["styles"].as_u64(), r["collections"].as_u64()), (Some(1), Some(0), Some(0)), "{r}");
+    // What the last version didn't offer can stay out without naming it.
+    ex(&mut s, "node.set", json!({"id": k.card, "props": {"fill": "#cccccc"}}));
+    ex(&mut s, "library.publish", json!({"include": [k.card]}));
+}
+
+/// The refusal names a left-out asset as it is called now, not by its name in the last version,
+/// and gives the id that selects only it: a name can be shared, or read as a style's id.
+#[test]
+fn a_refusal_names_a_renamed_asset_by_its_current_name() {
+    let mut s = Session::new();
+    let k = kit(&mut s);
+    ex(&mut s, "library.publish", json!({}));
+    ex(&mut s, "node.set", json!({"id": k.button, "props": {"name": "Primary button"}}));
+    let e = s.execute("library.publish", &json!({"include": [k.card, "Brand"]})).unwrap_err().to_string();
+    assert!(e.contains(&format!("\"Primary button\" ({})", k.button.0)), "{e}");
+    assert!(!e.contains("\"Button\""), "{e}");
+    // Renamed to the style's id, the component's name would select the style; its id selects it.
+    let style = s.doc().unwrap().styles[0].id.clone();
+    ex(&mut s, "node.set", json!({"id": k.button, "props": {"name": style}}));
+    let e = s.execute("library.publish", &json!({"include": [k.card, style]})).unwrap_err().to_string();
+    assert!(e.contains(&format!("\"{style}\" ({})", k.button.0)), "{e}");
+    let r = ex(&mut s, "library.publish", json!({"include": [k.card, style], "exclude": [k.button.0]}));
+    assert_eq!((r["components"].as_u64(), r["styles"].as_u64()), (Some(1), Some(1)), "{r}");
 }

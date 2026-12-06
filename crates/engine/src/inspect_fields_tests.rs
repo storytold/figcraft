@@ -37,6 +37,17 @@ fn keys(v: &Value, allowed: &[&str]) {
     }
 }
 
+#[test]
+fn corner_style_is_sparse_and_can_be_requested_explicitly() {
+    let (mut s, frame, text) = tree();
+    let fields = json!({"fields": ["cornerStyle"]});
+    assert!(node(&s, frame, 0, json!({})).get("cornerStyle").is_none());
+    assert_eq!(node(&s, frame, 0, fields.clone())["cornerStyle"], "round");
+    assert!(node(&s, text, 0, fields).get("cornerStyle").is_none());
+    run(&mut s, "node.set", json!({"id": frame, "props": {"cornerStyle": "concave"}}));
+    assert_eq!(node(&s, frame, 0, json!({}))["cornerStyle"], "concave");
+}
+
 fn golden_tree() -> (Session, NodeId) {
     let mut s = Session::new();
     let frame = create(
@@ -297,6 +308,9 @@ fn empty_options_keep_the_main_tree_and_document_output() {
     });
     expected["capabilities"] = json!({"conditionalExecute": 1, "documentChangeEvents": 1});
     expected["revision"] = json!(8);
+    // Every text layer reports wordBreak (#1233); set here, as one more key in the literal
+    // passes json!'s recursion limit.
+    expected["pages"][0]["children"][0]["children"][0]["wordBreak"] = json!("normal");
     let expected_node = &expected["pages"][0]["children"][0];
     assert_eq!(node_json(s.doc().unwrap(), frame, 4).to_string(), expected_node.to_string());
     assert_eq!(document(&s, 4, true).to_string(), expected.to_string());

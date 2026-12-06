@@ -891,7 +891,7 @@ impl Ctx<'_> {
         if !ratio.is_finite() {
             return;
         }
-        let need = contrast_needed(size, weight);
+        let need = super::contrast::needed(Some(super::contrast::large_text(size, weight)), false);
         if ratio >= need {
             return;
         }
@@ -1159,7 +1159,8 @@ fn border_is_strong(doc: &Document, n: &Node, indices: &mut BTreeMap<NodeId, Bac
     }
 }
 
-fn blend(fg: Color, bg: Color) -> Color {
+/// `fg` composited over an opaque `bg` by its alpha.
+pub(super) fn blend(fg: Color, bg: Color) -> Color {
     let a = fg.a;
     Color::new(fg.r * a + bg.r * (1.0 - a), fg.g * a + bg.g * (1.0 - a), fg.b * a + bg.b * (1.0 - a), 1.0)
 }
@@ -1258,11 +1259,6 @@ fn text_color_in(doc: &Document, n: &Node, t: &TextData, overrides: &BTreeMap<Co
     let PaintKind::Solid { color } = &p.kind else { return None };
     let color = bound_color(doc, n, true, index, *color, overrides);
     (color.a >= 0.95).then_some(color)
-}
-
-/// WCAG large text: 18pt regular or 14pt bold, expressed at 96 CSS pixels per inch.
-pub(crate) fn contrast_needed(size: f64, weight: u16) -> f32 {
-    if size >= 24.0 || (size >= 14.0 * 96.0 / 72.0 && weight >= 700) { 3.0 } else { 4.5 }
 }
 
 /// Indexed once per parent: text/line leaves cannot paint a background and need no sampling.

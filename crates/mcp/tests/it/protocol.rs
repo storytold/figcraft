@@ -51,6 +51,8 @@ fn tools_list_is_complete_and_schemas_are_objects() {
     let tools = r["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(names, TOOL_NAMES);
+    let export = tools.iter().find(|t| t["name"] == "export").unwrap();
+    assert_eq!(export["annotations"]["readOnlyHint"], false);
     for t in tools {
         assert_eq!(t["inputSchema"]["type"], "object", "{}", t["name"]);
         assert!(t["description"].as_str().unwrap().len() > 40, "{} needs a real description", t["name"]);
@@ -233,7 +235,10 @@ fn prompts_list_and_get() {
     let mut c = Client::new();
     let r = c.rpc("prompts/list", json!({}));
     let names: Vec<&str> = r["result"]["prompts"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["mobile_screen", "design_system", "landing_page", "design_review", "prototype_flow", "fix_comments", "watch_comments"]);
+    assert_eq!(
+        names,
+        ["mobile_screen", "design_system", "landing_page", "design_review", "prototype_flow", "fix_comments", "watch_comments", "implement_design"]
+    );
     let r = c.rpc("prompts/get", json!({"name": "mobile_screen", "arguments": {"screen": "login"}}));
     let text = r["result"]["messages"][0]["content"]["text"].as_str().unwrap();
     assert!(text.contains("login") && text.contains("iPhone 16") && text.contains("#3B5BDB") && !text.contains("{device}"));
@@ -283,6 +288,15 @@ fn list_commands_filters() {
     let some = some.as_str().unwrap();
     assert!(some.contains("align.left") && !some.contains("file.save"));
     assert!(c.ok("list_commands", json!({"filter": "zzzzzz"})).as_str().unwrap().contains("no command"));
+    // Brief (#2534): every command, a fraction of the size; the filter skips parameter docs.
+    let brief = c.ok("list_commands", json!({"brief": true}));
+    let brief = brief.as_str().unwrap();
+    assert_eq!(brief.lines().count(), all.lines().count(), "the same commands");
+    assert!(brief.len() * 2 < all.len(), "much smaller: {} vs {}", brief.len(), all.len());
+    let by_params = c.ok("list_commands", json!({"filter": "rootFontSize"}));
+    assert!(by_params.as_str().unwrap().contains("inspect.code"), "a full listing matches parameter docs");
+    assert!(c.ok("list_commands", json!({"filter": "rootFontSize", "brief": true})).as_str().unwrap().contains("no command"));
+    assert!(c.err("list_commands", json!({"brief": "yes"})).contains("brief"));
 }
 
 #[test]

@@ -14,6 +14,12 @@
 # To remove your names, delete your entry (or set fields empty) in a PR. The next
 # contributors.py run, and the next build, drop them.
 
+[people.52Rain]
+display_name = "Aether Sylvan"
+
+[people.varvbudi-netizen]
+sync_github_name = true
+
 [people.VanTan666]
 display_name = "VanTan"
 
@@ -135,3 +141,17 @@ real_name = "Ibuchukwu Umeano"
 
 [people.Terra854]
 display_name = "Terra854"
+
+[people.andrejskvorc]
+real_name = "Andrej Skvorc"
+
+[people.victorazesc]
+sync_github_name = true
+
+[people.brytoncooper]
+real_name = "Bryton Cooper"
+display_name = "Bryton Cooper"
+sync_github_name = true
+
+[people.johanneswilm]
+real_name = "Johannes Wilm"

@@ -2,8 +2,8 @@
 //! the reference tool (the expected values are its pixels, within a few levels): a layer in a
 //! blend mode of its own (Normal included) is a group, so its fills blend with each other only and
 //! then lie over the canvas as one, with or without effects; a pass-through frame's fills blend
-//! with what lies under it, shadows or not. Drop shadows blend among themselves, inner shadows
-//! with the fills under them. Plus lighter adds the premultiplied colours and combines the alphas
+//! with what lies under it, shadows or not. A group's drop shadows blend among themselves, a
+//! pass-through frame's with the backdrop; inner shadows blend with the fills under them. Plus lighter adds the premultiplied colours and combines the alphas
 //! as source-over does.
 
 use figcraft_color::{BlendMode, Color, Paint};
@@ -95,6 +95,24 @@ fn drop_shadows_blend_among_themselves_not_with_the_backdrop() {
     assert!(near(px(&pix, 100, 37), [232, 232, 232], 3), "{:?}", px(&pix, 100, 37));
 }
 
+/// A clipping frame casting `#A6A6A6` linear-burn shadows (spread 4 all round, a copy 6 to the
+/// left): pass-through, the ring above it burns into the backdrop (blue `2A7FFF` → `00 26 A6`,
+/// light → its own colour less `59`); in a mode of its own (Normal) the shadows blend among
+/// themselves, a grey ring.
+#[test]
+fn a_pass_through_frames_drop_shadows_blend_with_the_backdrop() {
+    let burn = |x: f64, spread| shadow(EffectKind::DropShadow, "A6A6A6", 1.0, (x, 0.0), 0.0, spread, BlendMode::PlusDarker);
+    for (blend, blue, light) in [(BlendMode::PassThrough, [0, 38, 166], [158, 159, 163]), (BlendMode::Normal, [166, 166, 166], [166, 166, 166])] {
+        let (mut d, p) = backdrop();
+        let id = d.create(p, NodeKind::Frame, "L", 20.0, 40.0, 160.0, 120.0).unwrap();
+        let n = d.get_mut(id).unwrap();
+        (n.fills, n.effects, n.blend, n.clip) = (vec![Paint::solid(Color::WHITE)], vec![burn(0.0, 4.0), burn(-6.0, -2.0)], blend, true);
+        let pix = render(&d);
+        assert!(near(px(&pix, 30, 37), blue, 3), "{blend:?}: {:?} over blue", px(&pix, 30, 37));
+        assert!(near(px(&pix, 100, 37), light, 3), "{blend:?}: {:?} over the light backdrop", px(&pix, 100, 37));
+    }
+}
+
 #[test]
 fn inner_shadows_blend_with_the_fills_under_them() {
     let burn = shadow(EffectKind::InnerShadow, "E6E6E6", 1.0, (0.0, 40.0), 30.0, -10.0, BlendMode::PlusDarker);
@@ -139,7 +157,7 @@ fn review_pass_through_text_style_blends_survive_a_shadow() {
         } else {
             text.style.fills = Some(paints)
         }
-        let id = d.create(page, NodeKind::Text(text), "Styled text", 20.0, 20.0, 150.0, 160.0).unwrap();
+        let id = d.create(page, NodeKind::Text(text.into()), "Styled text", 20.0, 20.0, 150.0, 160.0).unwrap();
         let n = d.get_mut(id).unwrap();
         n.fills.clear();
         n.blend = BlendMode::PassThrough;
@@ -162,4 +180,60 @@ fn review_pass_through_text_style_blends_survive_a_shadow() {
         }
         assert!(checked > 0, "the synthetic glyph must paint opaque interior pixels");
     }
+}
+
+/// A pass-through frame with `effects` over [`backdrop`], holding pass-through text whose only ink
+/// is a Multiply yellow fill on its run (`base` false) or on its own style, no runs (`base` true).
+fn text_in_frame(effects: Vec<Effect>, base: bool) -> Pixmap {
+    let (mut d, p) = backdrop();
+    let frame = d.create(p, NodeKind::Frame, "Frame", 20.0, 40.0, 160.0, 120.0).unwrap();
+    let n = d.get_mut(frame).unwrap();
+    (n.fills, n.effects, n.blend) = (vec![], effects, BlendMode::PassThrough);
+    let mut td = figcraft_doc::TextData::new("MM");
+    td.style.font_size = 72.0;
+    let fills = Some(vec![blended("FFFF00", 1.0, BlendMode::Multiply)]);
+    if base {
+        td.style.fills = fills;
+    } else {
+        td.runs = vec![figcraft_doc::StyleRun { start: 0, end: 2, style: figcraft_doc::TextStyle { fills, ..td.style.clone() } }];
+    }
+    let t = d.create(frame, NodeKind::Text(td.into()), "T", 10.0, 10.0, 140.0, 100.0).unwrap();
+    d.get_mut(t).unwrap().blend = BlendMode::PassThrough;
+    render(&d)
+}
+
+/// A pixel covered whole by the text's yellow ink, if a font drew any.
+fn text_ink(pix: &Pixmap) -> Option<(u32, u32)> {
+    (40..170).flat_map(|x| (50..150).map(move |y| (x, y))).find(|&(x, y)| {
+        let c = px(pix, x, y);
+        c[2] == 0 && c[0] > 200 && c[1] > 200
+    })
+}
+
+/// The text's ink over [`BACK`] must come out at the Multiply of its yellow fill with the backdrop,
+/// with or without the frame's faint shadow, on a run (`base` false) or its style (`base` true).
+fn assert_text_blends_with_the_backdrop(base: bool) {
+    figcraft_text::scan_system_fonts();
+    let plain = text_in_frame(vec![], base);
+    let Some((x, y)) = text_ink(&plain) else {
+        assert!(option_env!("CRAFT_FONTS_REQUIRED").is_none(), "the required craft-fonts build must carry a Latin face that draws text");
+        eprintln!("no font to draw text with; skipping");
+        return;
+    };
+    for (pix, effects) in [(plain, 0), (text_in_frame(vec![faint()], base), 1)] {
+        assert!(near(px(&pix, x, y), [247, 248, 0], 3), "{:?} under the text with {} effects", px(&pix, x, y), effects);
+    }
+}
+
+/// A text run's Multiply fill in a pass-through frame blends with the backdrop, shadow or not.
+#[test]
+fn a_text_runs_blend_fill_in_a_shadowed_pass_through_frame_blends_with_the_backdrop() {
+    assert_text_blends_with_the_backdrop(false);
+}
+
+/// A text layer's own Multiply fill (on its style, no runs) in a pass-through frame blends with the
+/// backdrop, shadow or not.
+#[test]
+fn a_text_layers_blend_fill_in_a_shadowed_pass_through_frame_blends_with_the_backdrop() {
+    assert_text_blends_with_the_backdrop(true);
 }

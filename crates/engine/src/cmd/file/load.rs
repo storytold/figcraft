@@ -67,17 +67,33 @@ pub fn load(path: &str) -> Result<(Document, Vec<String>)> {
 }
 
 pub fn load_bytes(bytes: &[u8], name_hint: &str) -> Result<(Document, Vec<String>)> {
-    load_with(bytes, name_hint, None, &figcraft_format::rest::no_images).map(|(l, _)| (l.doc, l.issues))
+    load_with(bytes, name_hint, None, &figcraft_format::rest::no_images, false).map(|(l, _, _)| (l.doc, l.issues))
 }
 
 /// [`load`] with the version history, also telling whether the file was REST API file JSON. A REST
 /// import reads its variables from `variables`, else from a variables JSON next to the file.
 pub fn load_path(path: &str, variables: Option<&Value>) -> Result<(figcraft_format::Loaded, bool)> {
+    load_path_with_budget(path, variables, false).map(|(loaded, rest, _)| (loaded, rest))
+}
+
+pub(super) fn load_path_with_budget(path: &str, variables: Option<&Value>, higher: bool) -> Result<(figcraft_format::Loaded, bool, bool)> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if ext(path) == "figcraft"
+        && let Some(mut loaded) = crate::file_access::load_native_file(path, MAX_DOCUMENT_FILE)?
+    {
+        if loaded.doc.name.is_empty() || loaded.doc.name == "Untitled" {
+            loaded.doc.name = file_stem(path);
+        }
+        let notes = crate::components::break_component_cycles(&mut loaded.doc);
+        loaded.issues.extend(notes);
+        crate::library::resolve_links(&mut loaded.doc, path);
+        return Ok((loaded, false, false));
+    }
     let bytes = read(path)?;
     let sibling = if variables.is_none() { sibling_variables(path) } else { None };
-    let (mut loaded, rest) = load_with(&bytes, path, variables.or(sibling.as_ref()), &rest_images(path))?;
+    let (mut loaded, rest, retryable) = load_with(&bytes, path, variables.or(sibling.as_ref()), &rest_images(path), higher)?;
     crate::library::resolve_links(&mut loaded.doc, path);
-    Ok((loaded, rest))
+    Ok((loaded, rest, retryable))
 }
 
 /// Load from bytes. Returns the document with its notes (repairs of a native file, or import
@@ -89,11 +105,12 @@ pub(super) fn load_with(
     name_hint: &str,
     variables: Option<&Value>,
     images: figcraft_format::rest::ImageResolver,
-) -> Result<(figcraft_format::Loaded, bool)> {
-    let (mut loaded, rest) = load_any(bytes, name_hint, variables, images)?;
+    higher: bool,
+) -> Result<(figcraft_format::Loaded, bool, bool)> {
+    let (mut loaded, rest, retryable) = load_any(bytes, name_hint, variables, images, higher)?;
     let notes = crate::components::break_component_cycles(&mut loaded.doc);
     loaded.issues.extend(notes);
-    Ok((loaded, rest))
+    Ok((loaded, rest, retryable))
 }
 
 fn load_any(
@@ -101,7 +118,8 @@ fn load_any(
     name_hint: &str,
     variables: Option<&Value>,
     images: figcraft_format::rest::ImageResolver,
-) -> Result<(figcraft_format::Loaded, bool)> {
+    higher: bool,
+) -> Result<(figcraft_format::Loaded, bool, bool)> {
     match ext(name_hint).as_str() {
         "svg" => {
             let mut doc = Document::new(file_stem(name_hint));
@@ -109,7 +127,7 @@ fn load_any(
             let notes = figcraft_svg::import_svg_with_notes(&mut doc, bytes, page, 0.0, 0.0, &file_stem(name_hint))
                 .map_err(|e| EngineError::Other(e.to_string()))?
                 .notes;
-            Ok((figcraft_format::Loaded { issues: notes, ..doc.into() }, false))
+            Ok((figcraft_format::Loaded { issues: notes, ..doc.into() }, false, false))
         }
         "penpot" => {
             let (mut doc, mut notes) = figcraft_format::penpot::import(bytes).map_err(|e| EngineError::Other(e.to_string()))?;
@@ -122,31 +140,42 @@ fn load_any(
             let families = figcraft_text::family_names();
             let mut font_notes = missing_penpot_font_warnings(&doc, &families);
             font_notes.append(&mut notes); // Show missing-font details first in the UI toast.
-            Ok((figcraft_format::Loaded { issues: font_notes, ..doc.into() }, true))
+            Ok((figcraft_format::Loaded { issues: font_notes, ..doc.into() }, true, false))
         }
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" => {
+        "xd" => {
+            let (mut doc, notes) = figcraft_format::xd::import(bytes, &file_stem(name_hint)).map_err(|e| EngineError::Other(e.to_string()))?;
+            // Measuring the text needs the installed fonts known first.
+            figcraft_text::fontdb::scan_system_fonts();
+            match_font_families(&mut doc);
+            xd_point_text(&mut doc);
+            Ok((figcraft_format::Loaded { issues: notes, ..doc.into() }, true, false))
+        }
+        e if matches!(e, "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "heif" | "avif")
+            || figcraft_format::raw::is_extension(e) =>
+        {
             let mut doc = Document::new(file_stem(name_hint));
             let page = doc.first_page().ok_or(EngineError::NoDocument)?;
             let (hash, w, h) = crate::cmd::create::add_readable_image(&mut doc, bytes.to_vec()).map_err(EngineError::Other)?;
             let id = doc.create(page, NodeKind::Rectangle, &file_stem(name_hint), 0.0, 0.0, f64::from(w), f64::from(h))?;
             doc.get_mut(id)?.fills = vec![figcraft_color::Paint::image(hash, figcraft_color::ImageScaleMode::Fill)];
-            Ok((doc.into(), false))
+            Ok((doc.into(), false, false))
         }
         _ => {
-            if let Some(r) = load_fig(bytes, &file_stem(name_hint)) {
-                return Ok((r?, true));
+            if let Some(r) = load_fig_with_budget(bytes, &file_stem(name_hint), higher) {
+                let (loaded, retryable) = r?;
+                return Ok((loaded, true, retryable));
             }
             if let Some(r) = load_sketch(bytes, &file_stem(name_hint)) {
-                return Ok((r?, true));
+                return Ok((r?, true, false));
             }
             if let Some(r) = figcraft_format::rest::try_import_with(bytes, variables, images) {
                 let (mut doc, warnings) = r.map_err(|e| EngineError::Other(e.to_string()))?;
                 link_instances(&mut doc);
                 installed_fonts_first();
                 optical_size_follows_text_size(&mut doc);
-                return Ok((figcraft_format::Loaded { issues: warnings, ..doc.into() }, true));
+                return Ok((figcraft_format::Loaded { issues: warnings, ..doc.into() }, true, false));
             }
-            Ok((load_native(bytes, name_hint)?, false))
+            Ok((load_native(bytes, name_hint)?, false, false))
         }
     }
 }
@@ -212,16 +241,7 @@ fn reflow_overridden_text(doc: &mut Document) {
     }
     for id in changed {
         if let Some((w, h)) = doc.node(id).and_then(figcraft_text::auto_size) {
-            // Sketch grows auto-width text from its aligned edge: a centred one stays centred, a
-            // right-aligned one keeps its right edge.
-            let shift = doc.node(id).map_or(0.0, |n| match &n.kind {
-                NodeKind::Text(t) if t.auto_resize == figcraft_doc::TextAutoResize::WidthAndHeight => match t.align_h {
-                    figcraft_doc::TextAlignH::Center => (n.width - w) / 2.0,
-                    figcraft_doc::TextAlignH::Right => n.width - w,
-                    _ => 0.0,
-                },
-                _ => 0.0,
-            });
+            let shift = doc.node(id).map_or(0.0, |n| aligned_edge_shift(n, w));
             figcraft_layout::set_size(doc, id, w, h);
             if shift.is_finite()
                 && shift != 0.0
@@ -231,6 +251,46 @@ fn reflow_overridden_text(doc: &mut Document) {
             }
         }
         figcraft_layout::layout_up(doc, id, &m);
+    }
+}
+
+/// How far auto-width text `n` moves right when it takes width `w`, growing from its aligned edge
+/// as Sketch and XD grow it: a centred one stays centred, a right-aligned one keeps its right edge.
+fn aligned_edge_shift(n: &figcraft_doc::Node, w: f64) -> f64 {
+    match &n.kind {
+        NodeKind::Text(t) if t.auto_resize == figcraft_doc::TextAutoResize::WidthAndHeight => match t.align_h {
+            figcraft_doc::TextAlignH::Center => (n.width - w) / 2.0,
+            figcraft_doc::TextAlignH::Right => n.width - w,
+            _ => 0.0,
+        },
+        _ => 0.0,
+    }
+}
+
+/// XD anchors point text at its first baseline and aligned edge, and the import guessed the
+/// width and ascent: each auto-width text takes its measured size, growing from its aligned edge,
+/// and moves so its first baseline sits where XD put it.
+fn xd_point_text(doc: &mut Document) {
+    let ids: Vec<NodeId> = doc
+        .nodes()
+        .filter(|n| matches!(&n.kind, NodeKind::Text(t) if t.auto_resize == figcraft_doc::TextAutoResize::WidthAndHeight))
+        .map(|n| n.id)
+        .collect();
+    for id in ids {
+        let Some(n) = doc.node(id) else { continue };
+        let (Some((w, h)), NodeKind::Text(t)) = (figcraft_text::auto_size(n), &n.kind) else { continue };
+        let baseline = figcraft_text::layout_cached(t, None, None).lines.first().map(|l| l.baseline);
+        let down = baseline.map_or(0.0, |b| figcraft_format::xd::POINT_ASCENT * t.style.font_size - b);
+        let shift = aligned_edge_shift(n, w);
+        figcraft_layout::set_size(doc, id, w, h);
+        if let Some(n) = doc.node_mut(id)
+            && shift.is_finite()
+            && down.is_finite()
+        {
+            n.transform *= figcraft_doc::geom::Affine::translate((shift, down));
+        }
+        // The groups around it were fitted to the guess.
+        doc.fit_ancestors(id);
     }
 }
 
@@ -420,14 +480,36 @@ fn installed_fonts_first() {
 }
 
 /// Gives `None` when `bytes` are not a `.fig` file. Then other readers can try.
+#[cfg(test)]
 pub(crate) fn load_fig(bytes: &[u8], name: &str) -> Option<Result<figcraft_format::Loaded>> {
-    let r = figcraft_format::fig::try_import(bytes, name)?;
+    load_fig_with_budget(bytes, name, false).map(|r| r.map(|(loaded, _)| loaded))
+}
+
+/// A `.fig` read (`None` when `bytes` are not one) for layers pasted from the clipboard, whose mains keep their Figma identity so
+/// instances pasted later can link to them.
+pub(crate) fn load_fig_pasted(bytes: &[u8], name: &str) -> Option<Result<figcraft_format::Loaded>> {
+    let r = figcraft_format::fig::try_import_pasted(bytes, name)?;
     Some(r.map_err(|e| EngineError::Other(e.to_string())).map(|(mut doc, warnings)| {
         link_instances(&mut doc);
         installed_fonts_first();
         optical_size_follows_text_size(&mut doc);
         figcraft_format::Loaded { issues: warnings, ..doc.into() }
     }))
+}
+
+fn load_fig_with_budget(bytes: &[u8], name: &str, higher: bool) -> Option<Result<(figcraft_format::Loaded, bool)>> {
+    if !figcraft_format::fig::is_fig(bytes) {
+        return None;
+    }
+    let r = figcraft_format::fig::import_with_budget(bytes, name, higher);
+    Some(r.map_err(|e| if e.retryable { EngineError::FigImportBudget(e.error.to_string()) } else { EngineError::Other(e.error.to_string()) }).map(
+        |mut imported| {
+            link_instances(&mut imported.doc);
+            installed_fonts_first();
+            optical_size_follows_text_size(&mut imported.doc);
+            (figcraft_format::Loaded { issues: imported.warnings, ..imported.doc.into() }, imported.retryable)
+        },
+    ))
 }
 
 /// The most layers all of a Penpot file's raw SVG placeholders may expand to together.
@@ -787,8 +869,9 @@ pub(super) fn sibling_variables(_path: &str) -> Option<Value> {
     None
 }
 
-/// The local variables JSON a command passes as `variables`: an object, JSON text or a file path.
-pub(crate) fn variables_param(cmd: &str, p: &Value) -> Result<Option<Value>> {
+/// The local variables JSON a command passes as `variables`: an object, JSON text or a file path;
+/// with `tokens`, DTCG design tokens too (`variable.import`).
+pub(crate) fn variables_param(cmd: &str, p: &Value, tokens: bool) -> Result<Option<Value>> {
     let parse = |text: &[u8]| serde_json::from_slice::<Value>(text).map_err(|e| bad(cmd, format!("variables: {e}")));
     let v = match get(p, "variables") {
         None | Some(Value::Null) => return Ok(None),
@@ -801,8 +884,9 @@ pub(crate) fn variables_param(cmd: &str, p: &Value) -> Result<Option<Value>> {
         Some(Value::String(path)) => parse(&read(path)?)?,
         Some(_) => return Err(bad(cmd, "variables: the local variables JSON (an object, JSON text or a path)")),
     };
-    if !figcraft_format::rest::is_variables_json(&v) {
-        return Err(bad(cmd, "variables: expected the local variables JSON (`meta.variableCollections` and `meta.variables`)"));
+    if !(figcraft_format::rest::is_variables_json(&v) || (tokens && figcraft_format::dtcg::is_tokens(&v))) {
+        let or = if tokens { ", or design tokens with a `$value`" } else { "" };
+        return Err(bad(cmd, format!("variables: expected the local variables JSON (`meta.variableCollections` and `meta.variables`){or}")));
     }
     Ok(Some(v))
 }
@@ -817,7 +901,7 @@ mod penpot_font_warning_tests {
         let mut doc = Document::new("External font refs");
         let page = doc.first_page().unwrap();
         let text = TextData::new("Playball");
-        let id = doc.create(page, NodeKind::Text(text), "Custom caption", 0., 0., 120., 30.).unwrap();
+        let id = doc.create(page, NodeKind::Text(text.into()), "Custom caption", 0., 0., 120., 30.).unwrap();
         doc.node_mut(id).unwrap().plugin_data.insert(
             "penpot.customFontRefs".into(),
             r#"[{"id":"custom-123abc","family":"Playball","variants":[{"weight":400,"italic":false}]}]"#.into(),
@@ -835,7 +919,7 @@ mod penpot_font_warning_tests {
         let page = doc.first_page().unwrap();
         let mut text = TextData::new("hello world");
         text.style.font_family = "Rare Licensed Family".into();
-        doc.create(page, NodeKind::Text(text), "Headline", 0.0, 0.0, 200.0, 30.0).unwrap();
+        doc.create(page, NodeKind::Text(text.into()), "Headline", 0.0, 0.0, 200.0, 30.0).unwrap();
         let warnings = missing_penpot_font_warnings(&doc, &["Inter".into(), "Source Sans Pro".into()]);
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("Rare Licensed Family"));
@@ -860,7 +944,7 @@ mod penpot_font_warning_tests {
         let mut run = t.style.clone();
         run.font_family = "Available Font".into();
         t.runs.push(StyleRun { start: 0, end: 2, style: run });
-        doc.create(page, NodeKind::Text(t), "Full run", 0.0, 0.0, 100.0, 30.0).unwrap();
+        doc.create(page, NodeKind::Text(t.into()), "Full run", 0.0, 0.0, 100.0, 30.0).unwrap();
         assert!(missing_penpot_font_warnings(&doc, &["Available Font".into()]).is_empty());
     }
 }
@@ -905,7 +989,7 @@ mod penpot_svg_v10_tests {
         let mut run = t.style.clone();
         run.font_family = "Run Font".into();
         t.runs = (0..50_000).map(|_| StyleRun { start: 0, end: 100_000, style: run.clone() }).collect();
-        doc.create(page, NodeKind::Text(t), "Long", 0.0, 0.0, 100.0, 30.0).unwrap();
+        doc.create(page, NodeKind::Text(t.into()), "Long", 0.0, 0.0, 100.0, 30.0).unwrap();
         let report = font_report_with_families(&doc, &[]);
         assert_eq!(report["fonts"].as_array().map(Vec::len), Some(1), "{report}");
         assert_eq!(report["fonts"][0]["family"], "Run Font");
@@ -951,7 +1035,7 @@ mod penpot_svg_v10_tests {
         let page = doc.first_page().unwrap();
         let mut text = TextData::new("Example");
         text.style.font_family = "Definitely Never Installed V10 Font Q7".into();
-        doc.create(page, NodeKind::Text(text), "Caption", 0.0, 0.0, 100.0, 24.0).unwrap();
+        doc.create(page, NodeKind::Text(text.into()), "Caption", 0.0, 0.0, 100.0, 24.0).unwrap();
         let report = font_report_with_families(&doc, &["Inter".into()]);
         assert_eq!(report["missing"], 1);
         assert_eq!(report["fonts"][0]["family"], "Definitely Never Installed V10 Font Q7");

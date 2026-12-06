@@ -269,13 +269,14 @@ impl W<'_> {
                     None => {
                         let iid = self.id("image");
                         // Formats SVG viewers don't show (TIFF, BMP) go in as PNG.
+                        let raw = data.bytes()?;
                         let png;
-                        let (mime, bytes) = match sniff_mime(&data.bytes) {
+                        let (mime, bytes) = match sniff_mime(&raw) {
                             "application/octet-stream" => {
-                                png = figcraft_render::images::decode(&data.bytes).and_then(|p| figcraft_render::encode_png(&p).ok())?;
+                                png = figcraft_render::images::decode(&raw).and_then(|p| figcraft_render::encode_png(&p).ok())?;
                                 ("image/png", png.as_slice())
                             }
-                            m => (m, data.bytes.as_slice()),
+                            m => (m, raw.as_slice()),
                         };
                         let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
                         self.defs
@@ -506,6 +507,9 @@ impl W<'_> {
         if !n.visible || (n.is_mask && self.mask != Some(id)) {
             return;
         }
+        // Its drop shadows as the renderer draws them: an unclipped frame's without their spread.
+        let cast = n.without_ignored_spread();
+        let n = cast.as_deref().unwrap_or(n);
         let xf = xf * n.transform;
         let id_val = self.opts.include_ids.then(|| self.unique_id(&n.name));
         if self.raster_whole(id, n, id_val.as_deref()) {
@@ -606,19 +610,30 @@ impl W<'_> {
         if let Some(o) = &outline {
             self.inner_shadows(n, o, xf);
         }
+        let strokes_under = n.strokes_under_children();
+        if strokes_under {
+            self.stroke(n, xf, outline.as_ref(), closed, paint_clip.as_deref());
+        }
         if !matches!(n.kind, NodeKind::BooleanOp { .. }) && !n.children.is_empty() {
             self.children(n, xf, depth, outline.as_ref(), kid_clip, inherited);
         }
+        if !strokes_under {
+            self.stroke(n, xf, outline.as_ref(), closed, paint_clip.as_deref());
+        }
+        self.body.raw(&grains);
+    }
+
+    /// `n`'s strokes, if it has any.
+    fn stroke(&mut self, n: &Node, xf: Affine, outline: Option<&(BezPath, figcraft_render::FillRule)>, closed: bool, paint_clip: Option<&str>) {
         if n.has_visible_stroke()
             && let Some(simple) = self.opts.simplify_stroke.then(|| self.simple_stroke(n, xf)).flatten()
         {
-            self.open_clip(paint_clip.as_deref());
+            self.open_clip(paint_clip);
             self.body.raw(&simple);
-            self.close_clip(paint_clip.as_deref());
+            self.close_clip(paint_clip);
         } else if n.has_visible_stroke() {
-            self.stroke_paths(n, xf, outline.as_ref(), closed, paint_clip.as_deref());
+            self.stroke_paths(n, xf, outline, closed, paint_clip);
         }
-        self.body.raw(&grains);
     }
 
     /// Paints the children of `n`, each mask layer wrapping the layers it covers.
@@ -873,7 +888,9 @@ impl W<'_> {
                     NodeKind::Ellipse { sweep, inner, .. } if inner == 0.0 && figcraft_geom::full_sweep(sweep) => {
                         figcraft_geom::kurbo::Shape::to_path(&figcraft_geom::kurbo::Ellipse::from_rect(r), 0.1)
                     }
-                    NodeKind::Rectangle | NodeKind::Frame | NodeKind::Component { .. } | NodeKind::Instance { .. } if n.corners.smoothing == 0.0 => {
+                    NodeKind::Rectangle | NodeKind::Frame | NodeKind::Component { .. } | NodeKind::Instance { .. }
+                        if n.corners.style.is_round() && n.corners.smoothing == 0.0 =>
+                    {
                         // A rounded corner keeps a radius only while the shifted radius stays positive.
                         let radii = n.corners.radii.map(|c| if c > 0.0 { c + d } else { 0.0 });
                         if n.corners.radii.iter().zip(radii).any(|(c, r)| *c > 0.0 && r <= 0.0) {
@@ -1334,3 +1351,5 @@ mod pattern_depth_tests;
 mod raster_fx_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod unclipped_spread_tests;

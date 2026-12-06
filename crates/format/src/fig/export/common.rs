@@ -1,7 +1,7 @@
 use super::{
     Bound, ExportSize, Fields, GAMEPAD_BUTTONS, GridAlign, GridKind, KeyMods, Kv, LetterSpacing, LineHeight, MAX_NETWORK, Node, NodeKind, Paint,
-    PropDef, SCHEMA, TextCase, TextDecoration, TextStyle, VariableType, VectorNetwork, WindingRule, arr, b, color, e, face_style, fl, guid, int, o,
-    s, xy,
+    PropDef, SCHEMA, TextCase, TextDecoration, TextPosition, TextStyle, VariableType, VectorNetwork, WindingRule, arr, b, color, e, face_style, fl,
+    guid, int, o, s, xy,
 };
 
 /// Longest kept description of such a layer (bytes of JSON).
@@ -50,7 +50,7 @@ pub(super) fn outlined(n: &Node) -> Option<(Node, String)> {
         r.winding = WindingRule::NonZero;
     }
     let mut v = n.clone();
-    v.kind = NodeKind::Vector { network };
+    v.kind = NodeKind::Vector { network: network.into() };
     v.fills = std::mem::take(&mut v.strokes);
     v.stroke = Default::default();
     v.styles.fill = v.styles.stroke.take();
@@ -215,6 +215,7 @@ fn unset(key: &str) -> Option<Kv<'static>> {
         "leadingTrim" => e("NONE"),
         "hangingPunctuation" | "hangingList" => b(false),
         "hyperlink" => o(vec![("url", s(""))]),
+        "fontVariantPosition" => position(TextPosition::None),
         _ => return None,
     })
 }
@@ -277,7 +278,8 @@ pub(super) fn prop_type(d: &PropDef) -> Option<&'static str> {
         PropDef::Boolean { .. } => Some("BOOL"),
         PropDef::Text { .. } => Some("TEXT"),
         PropDef::InstanceSwap { .. } => Some("INSTANCE_SWAP"),
-        PropDef::Variant { .. } | PropDef::Slot { .. } => None,
+        PropDef::Slot { .. } => Some("SLOT"),
+        PropDef::Variant { .. } => None,
     }
 }
 
@@ -339,6 +341,19 @@ pub(super) fn style_fields(st: &TextStyle, f: &mut Fields) {
     if let Some(url) = &st.link {
         f.push(("hyperlink", o(vec![("url", s(url))])));
     }
+    // Written only when raised or lowered, as in saved design files.
+    if st.position != TextPosition::None {
+        f.push(("fontVariantPosition", position(st.position)));
+    }
+}
+
+/// Where a style's characters sit on the line.
+pub(super) fn position(p: TextPosition) -> Kv<'static> {
+    e(match p {
+        TextPosition::None => "NORMAL",
+        TextPosition::Superscript => "SUPER",
+        TextPosition::Subscript => "SUB",
+    })
 }
 
 /// Layout grid `index` of a layer, with the variables `bound` to its fields.

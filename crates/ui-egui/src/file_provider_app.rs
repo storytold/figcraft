@@ -638,12 +638,12 @@ mod tests {
     fn verify_recovery_archive(bytes: &[u8], hash: &str, png: &[u8]) {
         let archive = figcraft_format::load_bytes_with_versions(bytes).unwrap();
         assert!(archive.issues.is_empty());
-        assert_eq!(archive.doc.images[hash].bytes.as_slice(), png);
+        assert_eq!(archive.doc.images[hash].bytes().unwrap().as_slice(), png);
         let version = archive.versions.iter().find(|version| version.name == "Captured version").unwrap();
-        assert_eq!(version.document().unwrap().images[hash].bytes.as_slice(), png);
+        assert_eq!(version.document().unwrap().images[hash].bytes().unwrap().as_slice(), png);
         let branch = archive.branches.iter().find(|branch| branch.name == "Captured branch").unwrap();
-        assert_eq!(branch.base.images[hash].bytes.as_slice(), png);
-        assert_eq!(branch.head.images[hash].bytes.as_slice(), png);
+        assert_eq!(branch.base.images[hash].bytes().unwrap().as_slice(), png);
+        assert_eq!(branch.head.images[hash].bytes().unwrap().as_slice(), png);
     }
     #[test]
     fn failed_delivery_preserves_fig_resources_history_branch_aliases_and_later_edits_then_retries() {
@@ -777,7 +777,7 @@ mod tests {
         tick(&mut app);
         let admitted = app.session.ds().unwrap();
         assert_ne!(admitted.uid, before[active].uid);
-        assert_eq!(admitted.doc.images[&hash].bytes.as_slice(), png.as_slice());
+        assert_eq!(admitted.doc.images[&hash].bytes().unwrap().as_slice(), png.as_slice());
         assert!(admitted.versions.iter().any(|version| version.name == "Captured version"));
         assert!(admitted.branches.iter().any(|branch| branch.name == "Captured branch"));
         assert_eq!(host.bound_document("incoming"), Some(admitted.uid));

@@ -77,7 +77,7 @@ fn an_edit_past_the_review_limits_is_refused_but_a_snapshot_clamps() {
     // A snapshot holding settings over the limits (an old file's) opens clamped to what fits:
     // the preset, grid and disabled rules exactly as saved, the lists to the limit.
     let snap = diff(&Replica::new(Document::without_pages("")), &b).unwrap().changes;
-    let (r2, left_out, clamped) = Replica::from_snapshot_leaving_out(&snap).unwrap();
+    let (r2, left_out, clamped) = Replica::from_snapshot_leaving_out(snap).unwrap();
     assert!(clamped, "the settings needed clamping, and the caller is told");
     assert_eq!(left_out, 0, "nothing needed leaving out");
     let cfg = &r2.document().design_review;
@@ -99,7 +99,7 @@ fn an_edit_with_too_many_disabled_rules_is_refused_and_a_snapshot_truncates_them
     assert!(err.contains("200 disabled rules pass the 64 limit `design.configure` keeps"), "{err}");
     // A snapshot with a longer list opens with the ones that fit, not without the settings.
     let snap = diff(&Replica::new(Document::without_pages("")), &b).unwrap().changes;
-    let (r2, left_out, clamped) = Replica::from_snapshot_leaving_out(&snap).unwrap();
+    let (r2, left_out, clamped) = Replica::from_snapshot_leaving_out(snap).unwrap();
     assert!(clamped);
     assert_eq!(left_out, 0, "nothing needed leaving out");
     let cfg = &r2.document().design_review;
@@ -178,6 +178,30 @@ fn style(id: &str) -> Style {
 }
 
 #[test]
+fn timeline_settings_round_trip() {
+    let (a, page, _, _) = setup();
+    let mut b = a.document().clone();
+    b.timelines.insert(page, figcraft_doc::anim::motion::TimelineSettings { duration_ms: 4000, fps: 24, looping: true });
+    let changes = round_trip(&a, &b);
+    assert!(matches!(changes.as_slice(), [Change::Put { entry: Entry::Timeline(p), .. }] if *p == page), "{changes:#?}");
+    assert!(round_trip(&a, a.document()).is_empty(), "a file without timeline settings sends nothing");
+    // Each page's timeline is its own entry, so two pages are two changes.
+    let a2 = diff(&a, &b).unwrap().replica;
+    let mut c = b.clone();
+    let other = c.add_page("Second");
+    c.timelines.insert(other, figcraft_doc::anim::motion::TimelineSettings { duration_ms: 1000, fps: 12, looping: false });
+    let changes = round_trip(&a2, &c);
+    assert!(
+        changes.iter().any(|ch| matches!(ch, Change::Put { entry: Entry::Timeline(p), .. } if *p == other)),
+        "the new page's timeline travels on its own: {changes:#?}"
+    );
+    assert!(
+        !changes.iter().any(|ch| matches!(ch, Change::Put { entry: Entry::Timeline(p), .. } if *p == page)),
+        "the page set up earlier is not sent again"
+    );
+}
+
+#[test]
 fn document_level_data_round_trips() {
     let (a, page, _, kids) = setup();
     let mut b = a.document().clone();
@@ -196,7 +220,7 @@ fn document_level_data_round_trips() {
         replies: vec![Message { agent: true, ..Message::new("Claude (agent)", "Done", 2) }],
         read_by: None,
     });
-    b.images.insert("hash".into(), ImageData { bytes: Arc::new(vec![1, 2, 3, 250]), width: 2, height: 1 });
+    b.images.insert("hash".into(), ImageData::new(Arc::new(vec![1, 2, 3, 250]), 2, 1));
     let snap = DevSnapshot { nodes: vec![Arc::new(b.node(kids[0]).unwrap().clone())] };
     b.dev_snapshots.insert(kids[0], Arc::new(snap));
     let changes = round_trip(&a, &b);
@@ -232,9 +256,9 @@ fn snapshots_rebuild_the_same_state() {
     b.styles.push(style("s"));
     let r = diff(&a, &b).unwrap().replica;
     let snap = r.snapshot().unwrap();
-    let back = Replica::from_snapshot(&snap).unwrap();
+    let back = Replica::from_snapshot(snap).unwrap();
     assert_eq!(back, r);
-    assert!(Replica::from_snapshot(&[]).is_err(), "a snapshot needs a page");
+    assert!(Replica::from_snapshot(Vec::new()).is_err(), "a snapshot needs a page");
 }
 
 #[test]

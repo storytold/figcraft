@@ -84,37 +84,81 @@ impl FileSnapshot {
     /// [`encode`](Self::encode) for the file at `path`: library links also say where their
     /// files are from its folder.
     fn encode_at(&self, path: Option<&str>) -> Result<Vec<u8>> {
+        let (doc, thumb) = self.prepared(path);
+        figcraft_format::save_bytes_with_history(&doc, thumb.as_deref(), &self.versions, &self.branches)
+            .map_err(|e| EngineError::Other(e.to_string()))
+    }
+
+    /// The document as written to the file at `path` (it opens on its opening page, library links
+    /// relative to its folder, the faces its text is set in recorded) and its thumbnail.
+    fn prepared(&self, path: Option<&str>) -> (Document, Option<Vec<u8>>) {
         let mut doc = (*self.doc).clone();
         let opening = doc.pages.iter().copied().find(|&p| matches!(doc.get(p).map(|n| &n.kind), Ok(NodeKind::Page { opening: true, .. })));
         doc.current_page = Some(opening.unwrap_or(self.page));
         if let Some(path) = path {
             crate::library::relate_links(&mut doc, path);
         }
+        crate::fonts::record(&mut doc);
         let thumb = thumbnail(&doc);
-        figcraft_format::save_bytes_with_history(&doc, thumb.as_deref(), &self.versions, &self.branches)
-            .map_err(|e| EngineError::Other(e.to_string()))
+        (doc, thumb)
     }
 
     /// Write `bytes` (this snapshot's [`encode`](Self::encode)) to the document's file: it is saved
     /// as of the snapshot, and edits since stay unsaved. False (nothing written) when the document
     /// was closed, saved, reverted or given another path since: the bytes are out of date.
     pub fn save(self, s: &mut Session, bytes: &[u8]) -> Result<bool> {
-        let Some(ds) = s.docs.iter_mut().find(|d| d.uid == self.uid && d.path == self.path && Arc::ptr_eq(&d.saved_doc, &self.saved)) else {
+        let Some(ds) = self.tab(s) else {
             return Ok(false);
         };
         let path = self.path.as_deref().ok_or(EngineError::NoDocument)?;
         refuse_dropping_images(ds, path)?;
-        refuse_overwriting_changes(ds, path)?;
+        refuse_overwriting_changes(ds.on_disk.as_ref(), path)?;
         write(path, bytes)?;
         ds.note_on_disk();
+        Ok(self.saved_as_of(s))
+    }
+
+    /// `out`, the result of saving this snapshot, with a warning when the file couldn't record
+    /// every font its text uses ([`crate::fonts::records_every_font`]).
+    pub fn with_font_warning(&self, out: Value) -> Value {
+        with_font_warning(&self.doc, out)
+    }
+
+    /// The bytes of this snapshot reached their destination some time after it was taken (a page
+    /// hosting the browser build confirmed it stored them): the file is saved as of the snapshot,
+    /// and edits made since stay unsaved, as [`save`](Self::save) leaves them. False (nothing
+    /// changes) when the tab was closed, saved, reverted or given another path since.
+    pub fn delivered(self, s: &mut Session) -> bool {
+        self.saved_as_of(s)
+    }
+
+    /// The tab this snapshot was taken of, unless it was closed, saved, reverted or given another
+    /// path since.
+    fn tab<'a>(&self, s: &'a mut Session) -> Option<&'a mut DocState> {
+        s.docs.iter_mut().find(|d| d.uid == self.uid && d.path == self.path && Arc::ptr_eq(&d.saved_doc, &self.saved))
+    }
+
+    /// Mark the tab (and its branch tabs) saved as of this snapshot; false when [`tab`](Self::tab)
+    /// finds none.
+    ///
+    /// A branch tab can be edited while the file is written, so each is saved only as of its branch
+    /// in the snapshot: [`branch_tabs_saved`] would lose those edits. Its `versions_changed` stays,
+    /// as [`crate::branches::sync`] clears it once its versions are in the branch.
+    fn saved_as_of(self, s: &mut Session) -> bool {
+        let Some(ds) = self.tab(s) else { return false };
         // The history or branches may have changed since: then they still count as unsaved.
         if ds.revision == self.revision {
             ds.versions_changed = false;
         }
         ds.saved_doc = self.doc;
         ds.revision += 1;
-        branch_tabs_saved(s, self.uid);
-        Ok(true)
+        for tab in &mut s.docs {
+            let Some((_, id)) = tab.branch_of.as_ref().filter(|(main, _)| *main == self.uid) else { continue };
+            if let Some(branch) = self.branches.iter().find(|b| b.id == *id) {
+                tab.saved_doc = branch.head.clone();
+            }
+        }
+        true
     }
 }
 
@@ -129,8 +173,8 @@ fn refuse_dropping_images(ds: &DocState, path: &str) -> Result<()> {
 }
 
 /// Saving over the tab's own file would lose what another app wrote to it since (#1330).
-fn refuse_overwriting_changes(ds: &DocState, path: &str) -> Result<()> {
-    match (&ds.on_disk, crate::library::stat(path)) {
+fn refuse_overwriting_changes(on_disk: Option<&crate::library::Stamp>, path: &str) -> Result<()> {
+    match (on_disk, crate::library::stat(path)) {
         (Some(was), Ok(now)) if now != *was => Err(EngineError::Other(format!(
             "{} wasn't saved: the file changed on disk since it was opened or saved here (another app or figcraft-cli wrote to it), and saving would replace those changes. Revert to saved to load them, or Save as to keep this version as well.",
             file_stem(path)
@@ -139,7 +183,8 @@ fn refuse_overwriting_changes(ds: &DocState, path: &str) -> Result<()> {
     }
 }
 
-/// The branch tabs of the file in tab `uid` were saved with it.
+/// The branch tabs of the file in tab `uid` were saved with it, as they are now (a save finishing
+/// later is [`FileSnapshot::saved_as_of`]).
 fn branch_tabs_saved(s: &mut Session, uid: u64) {
     for tab in s.docs.iter_mut().filter(|d| d.branch_of.as_ref().is_some_and(|(m, _)| *m == uid)) {
         tab.mark_saved();
@@ -173,38 +218,57 @@ fn wants_data(p: &Value) -> bool {
 
 /// Save the file of the active tab (the main file for a branch tab, with its branches), or export
 /// the active document as an experimental `.fig` copy without changing its native save state.
-/// Without a path the file comes back as base64 `data` for the caller to deliver (#969).
-fn save_to(s: &mut Session, path: Option<String>) -> Result<Value> {
+/// Without a path the file comes back as base64 `data` for the caller to deliver (#969). Saved
+/// to another file, the document takes that file's name, as its tab does.
+fn save_to(s: &mut Session, path: Option<String>, overwrite: bool) -> Result<Value> {
     if let Some(path) = path.as_deref().filter(|p| ext(p) == "fig") {
         return export_fig(s, &json!({"path": path}));
     }
     let i = crate::branches::file_tab(s);
-    let ds = s.docs.get_mut(i).ok_or(EngineError::NoDocument)?;
-    // A download (no path) writes over no file.
-    if let Some(path) = path.as_deref() {
-        refuse_dropping_images(ds, path)?;
-    }
-    let mut snapshot = FileSnapshot::of(ds);
-    let follows_path = ds.path.as_deref().map_or(ds.doc.name == "Untitled", |old| ds.doc.name == file_stem(old));
-    if let Some(path) = path.as_deref()
-        && follows_path
-        && ds.path.as_deref() != Some(path)
-    {
-        Arc::make_mut(&mut snapshot.doc).name = file_stem(path);
-    }
-    let bytes = snapshot.encode_at(path.as_deref().or(snapshot.path.as_deref()))?;
     let Some(path) = path else {
+        // A download writes over no file.
+        let ds = s.docs.get(i).ok_or(EngineError::NoDocument)?;
+        let bytes = FileSnapshot::of(ds).encode()?;
         // The download can still be refused: the caller marks the file saved once it was delivered.
         let name = format!("{}.figcraft", ds.doc.name);
-        return Ok(json!({"name": name, "bytes": bytes.len(), "data": base64::engine::general_purpose::STANDARD.encode(&bytes)}));
+        let out = json!({"name": name, "bytes": bytes.len(), "data": base64::engine::general_purpose::STANDARD.encode(&bytes)});
+        return Ok(with_font_warning(&ds.doc, out));
     };
+    check_destination(s, i, &path, overwrite)?;
+    save_native(s, i, path, overwrite)
+}
+
+/// Write tab `i`'s file to `path` (its checks passed) and mark it saved.
+#[cfg(not(target_arch = "wasm32"))]
+fn save_native(s: &mut Session, i: usize, path: String, overwrite: bool) -> Result<Value> {
+    let ds = s.docs.get_mut(i).ok_or(EngineError::NoDocument)?;
+    Ok(PreparedNativeSave::of(ds, path, overwrite)?.write()?.commit(s))
+}
+
+/// Write tab `i`'s file to `path` (its checks passed) and mark it saved.
+#[cfg(target_arch = "wasm32")]
+fn save_native(s: &mut Session, i: usize, path: String, _overwrite: bool) -> Result<Value> {
+    let ds = s.docs.get_mut(i).ok_or(EngineError::NoDocument)?;
+    let snapshot = named_snapshot(ds, &path);
+    let bytes = snapshot.encode_at(Some(&path))?;
     write(&path, &bytes)?;
+    let snapshot_doc = snapshot.doc.clone();
     ds.doc = snapshot.doc;
     ds.path = Some(path.clone());
     ds.note_on_disk();
     mark_saved(s, &json!({}))?;
     remember(s, &path);
-    Ok(json!({"path": path, "bytes": bytes.len()}))
+    Ok(with_font_warning(&snapshot_doc, json!({"path": path, "bytes": bytes.len()})))
+}
+
+/// `out`, a save's result, with a warning when the file couldn't record every font `doc` uses
+/// ([`crate::fonts::records_every_font`]).
+fn with_font_warning(doc: &Document, mut out: Value) -> Value {
+    if !crate::fonts::records_every_font(doc) {
+        out["warnings"] =
+            json!(["the file's font record may be incomplete: text is bound to font variables in more mode combinations than are checked"]);
+    }
+    out
 }
 
 /// The file of the active tab (with its branch tabs) now matches what was written or delivered.
@@ -218,9 +282,158 @@ pub(super) fn mark_saved(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({"saved": true}))
 }
 
+/// A native save's checks and snapshot, taken on the session's thread so the slow part (the
+/// thumbnail, the encoding and the write) can run on another: [`write`](Self::write) there, then
+/// [`commit`](CompletedNativeSave::commit) back here. `file.save` runs the three in a row.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct PreparedNativeSave {
+    snapshot: FileSnapshot,
+    path: String,
+    /// The tab's document when the snapshot was taken, before it took the new file's name.
+    before: Arc<Document>,
+    extra_stores: Vec<Arc<dyn figcraft_doc::ImageLoader>>,
+    /// The tab's own file as it was on disk, rechecked right before it is replaced: another app
+    /// can change it while the file is written. `None` with `overwrite` or for another file.
+    on_disk: Option<crate::library::Stamp>,
+    /// Open until the tab is reverted or closed ([`cancel_saves`]); held while the file is replaced.
+    gate: Arc<std::sync::Mutex<bool>>,
+}
+
+/// A native save written to disk, to [`commit`](Self::commit) on the session's thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct CompletedNativeSave {
+    prepared: PreparedNativeSave,
+    bytes: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PreparedNativeSave {
+    /// `file.save` with `p`, prepared as [`Session::execute`] would start it, for writing on
+    /// another thread. `None` when the command must run itself: a `.fig` copy, a file with no path
+    /// yet, or a version shown in place of the document.
+    pub fn prepare(s: &mut Session, p: &Value) -> Result<Option<Self>> {
+        crate::cmd::refuse_unknown_params("file.save", p)?;
+        crate::branches::sync(s);
+        let i = crate::branches::file_tab(s);
+        let ds = s.docs.get(i).ok_or(EngineError::NoDocument)?;
+        let Some(path) = string(p, "path").or_else(|| ds.path.clone()).filter(|path| ds.preview.is_none() && ext(path) != "fig") else {
+            return Ok(None);
+        };
+        let overwrite = p.get("overwrite").and_then(Value::as_bool) == Some(true);
+        check_destination(s, i, &path, overwrite)?;
+        let prepared = Self::of(s.docs.get_mut(i).ok_or(EngineError::NoDocument)?, path, overwrite)?;
+        s.save_gates.retain(|(_, gate)| gate.strong_count() > 0);
+        s.save_gates.push((prepared.snapshot.uid, Arc::downgrade(&prepared.gate)));
+        Ok(Some(prepared))
+    }
+
+    /// The snapshot of `ds` saved to `path` (whose checks passed), with the images it needs from
+    /// the file it replaces pinned.
+    fn of(ds: &mut DocState, path: String, overwrite: bool) -> Result<Self> {
+        let before = ds.doc.clone();
+        let snapshot = named_snapshot(ds, &path);
+        let live = figcraft_format::collect_live_images(&snapshot.doc, &snapshot.versions, &snapshot.branches);
+        let extra_stores = ds.pin_lazy_images_before_replace(&path, &live)?;
+        let own_file = ds.path.as_deref().is_some_and(|p| crate::file_access::same_file(p, &path));
+        let on_disk = ds.on_disk.clone().filter(|_| !overwrite && own_file);
+        Ok(Self { snapshot, path, before, extra_stores, on_disk, gate: Arc::new(std::sync::Mutex::new(true)) })
+    }
+
+    /// Render the thumbnail and write the file atomically (any thread).
+    pub fn write(self) -> Result<CompletedNativeSave> {
+        let (doc_to_save, thumb) = self.snapshot.prepared(Some(&self.path));
+        let written = crate::file_access::save_native_file(
+            &self.path,
+            &doc_to_save,
+            thumb.as_deref(),
+            &self.snapshot.versions,
+            &self.snapshot.branches,
+            &self.extra_stores,
+            || {
+                // Held through the rename: a revert or close waits for it, or shuts the gate first.
+                let open = self.gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !*open {
+                    return Err(EngineError::Other(format!(
+                        "{} wasn't saved: it was reverted or closed while it was being written",
+                        file_stem(&self.path)
+                    )));
+                }
+                refuse_overwriting_changes(self.on_disk.as_ref(), &self.path)?;
+                Ok(open)
+            },
+        )?;
+        Ok(CompletedNativeSave { prepared: self, bytes: usize::try_from(written).unwrap_or(usize::MAX) })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CompletedNativeSave {
+    /// The tab is saved as of the snapshot; edits made while the file was written stay unsaved.
+    /// Nothing changes when the tab was closed, saved, reverted or given another path since.
+    pub fn commit(self, s: &mut Session) -> Value {
+        let Self { prepared: PreparedNativeSave { mut snapshot, path, before, .. }, bytes } = self;
+        if let Some(ds) = snapshot.tab(s) {
+            if snapshot.path.as_deref() != Some(path.as_str()) {
+                if Arc::ptr_eq(&ds.doc, &before) {
+                    // No edit since: the tab shows the saved document itself, so it reads as saved.
+                    ds.doc = snapshot.doc.clone();
+                } else {
+                    Arc::make_mut(&mut ds.doc).name = file_stem(&path);
+                }
+                ds.path = Some(path.clone());
+                snapshot.path = Some(path.clone());
+            }
+            ds.note_on_disk();
+        }
+        let out = with_font_warning(&snapshot.doc, json!({"path": path, "bytes": bytes}));
+        snapshot.saved_as_of(s);
+        remember(s, &path);
+        out
+    }
+}
+
+/// Tab `uid` was reverted or closed: its background saves still to replace the file don't, so the
+/// file keeps what the tab went back to. One replacing it right now finishes first.
+pub(crate) fn cancel_saves(s: &mut Session, uid: u64) {
+    s.save_gates.retain(|(u, gate)| match gate.upgrade() {
+        Some(gate) if *u == uid => {
+            *gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+            false
+        }
+        Some(_) => true,
+        None => false,
+    });
+}
+
+/// The snapshot of `ds` written to `path`: saved to another file, the document takes its name.
+fn named_snapshot(ds: &DocState, path: &str) -> FileSnapshot {
+    let mut snapshot = FileSnapshot::of(ds);
+    if ds.path.as_deref() != Some(path) {
+        Arc::make_mut(&mut snapshot.doc).name = file_stem(path);
+    }
+    snapshot
+}
+
+/// Refuse writing tab `i`'s file to `path` when another tab has that file open, when it would drop
+/// images that weren't loaded, or (without `overwrite`) when its own file changed on disk.
+fn check_destination(s: &Session, i: usize, path: &str, overwrite: bool) -> Result<()> {
+    if s.docs.iter().enumerate().any(|(j, d)| j != i && d.path.as_deref().is_some_and(|p| crate::file_access::same_file(p, path))) {
+        return Err(EngineError::Other(format!("{} is already open in another tab: switch to it, or save under another name", file_stem(path))));
+    }
+    let ds = s.docs.get(i).ok_or(EngineError::NoDocument)?;
+    refuse_dropping_images(ds, path)?;
+    if !overwrite && ds.path.as_deref().is_some_and(|p| crate::file_access::same_file(p, path)) {
+        refuse_overwriting_changes(ds.on_disk.as_ref(), path)?;
+    }
+    Ok(())
+}
+
+/// Save to an explicit or current native path, retaining the explicit overwrite opt-in and
+/// requesting Save as when no usable native path exists.
 pub(super) fn save(s: &mut Session, p: &Value) -> Result<Value> {
+    let overwrite = p.get("overwrite").and_then(Value::as_bool) == Some(true);
     if let Some(path) = string(p, "path") {
-        return save_to(s, Some(path));
+        return save_to(s, Some(path), overwrite);
     }
     let ds = s.docs.get(crate::branches::file_tab(s)).ok_or(EngineError::NoDocument)?;
     match ds.path.clone() {
@@ -229,12 +442,7 @@ pub(super) fn save(s: &mut Session, p: &Value) -> Result<Value> {
             s.request_ui("dialog.saveAs", json!({}));
             Err(EngineError::Disabled("file.save".into(), "the saved path ends in .fig: choose Save as or pass `path`".into()))
         }
-        Some(path) => {
-            if p.get("overwrite").and_then(Value::as_bool) != Some(true) {
-                refuse_overwriting_changes(ds, &path)?;
-            }
-            save_to(s, Some(path))
-        }
+        Some(path) => save_to(s, Some(path), overwrite),
         None => {
             s.request_ui("dialog.saveAs", json!({}));
             Err(EngineError::Disabled("file.save".into(), "the file has no path yet: pass `path`".into()))
@@ -248,9 +456,9 @@ pub(super) fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
             if ext(&path).is_empty() {
                 path.push_str(".figcraft");
             }
-            save_to(s, Some(path))
+            save_to(s, Some(path), false)
         }
-        None if wants_data(p) => save_to(s, None),
+        None if wants_data(p) => save_to(s, None, false),
         None => {
             s.request_ui("dialog.saveAs", json!({}));
             Err(EngineError::Disabled("file.saveAs".into(), "pass `path`".into()))

@@ -10,7 +10,7 @@ use figcraft_engine::cmd::file::{export_jobs, exportable_layers};
 use serde_json::{Value, json};
 
 use crate::FigApp;
-use crate::export_panel::{export_layers, save_one, suggested_name};
+use crate::export_panel::{export_files, export_layers, save_one, suggested_name};
 use crate::i18n::{self, tr, tr_noop, trf, trn};
 use crate::theme::{Tokens, regular, semibold};
 
@@ -26,7 +26,7 @@ pub(crate) use batch_rename::batch_rename_params;
 pub(crate) use batch_rename::open_batch_rename;
 use color_profile::color_profile_dialog;
 use export::export_dialog;
-pub(crate) use export::file_saved;
+pub(crate) use export::{fig_exported, file_saved};
 pub use menu_input::MenuInput;
 use menu_input::menu_input_dialog;
 pub mod branch_ui;
@@ -147,7 +147,15 @@ fn about_body(ui: &mut egui::Ui, t: &Tokens) {
         ui.vertical(|ui| {
             let (wordmark, _) = ui.allocate_exact_size(vec2(130.0, 23.0), Sense::hover());
             crate::theme::paint_wordmark(ui.painter(), egui::pos2(wordmark.min.x, wordmark.center().y), 18.0, t);
-            ui.label(RichText::new(trf("Version {version}", &[("version", &VERSION)])).color(t.text_secondary));
+            let version = crate::channel::version();
+            ui.label(RichText::new(trf("Version {version}", &[("version", &version)])).color(t.text_secondary));
+            // Which channel this is, and where to report a problem with it: a Nightly is not the
+            // stable app, and its reports need the commit it was built from.
+            if crate::channel::is_nightly() {
+                let build = crate::channel::describe();
+                ui.label(RichText::new(build).color(t.text_secondary).font(regular(11.0)));
+                ui.hyperlink_to("Report a problem", "https://github.com/storytold/figcraft/issues/new/choose");
+            }
         });
     });
     ui.add_space(12.0);
@@ -167,25 +175,13 @@ fn about_body(ui: &mut egui::Ui, t: &Tokens) {
 /// shortcuts see it (it doesn't deselect), like a system dialog: from one of its fields too. A menu
 /// open over the dialog (Preferences ▸ Interface size) takes the first Escape and closes alone.
 pub fn keys(app: &mut FigApp, ctx: &Context) {
-    if egui::Popup::is_any_open(ctx) {
+    if !app.ui.fig_import_retries.is_empty() || egui::Popup::is_any_open(ctx) {
+        return;
+    }
+    if !open(&app.ui) || !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         return;
     }
     let u = &mut app.ui;
-    let open = u.color_profile.is_some()
-        || u.menu_input.is_some()
-        || u.find.is_some()
-        || u.batch_rename.is_some()
-        || u.import_report.is_some()
-        || u.missing_fonts.is_some()
-        || u.confirm_close
-        || matches!(u.close_tab, Some(crate::windows::TabClose::Ask(_)))
-        || u.export_preview
-        || u.shortcuts_panel
-        || u.preferences
-        || u.about;
-    if !open || !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-        return;
-    }
     if u.menu_input.take().is_some()
         || u.color_profile.take().is_some()
         || u.find.take().is_some()
@@ -204,6 +200,23 @@ pub fn keys(app: &mut FigApp, ctx: &Context) {
             return;
         }
     }
+}
+
+/// Whether one of the dialogs Escape closes ([`keys`]) is open.
+pub(crate) fn open(u: &crate::UiState) -> bool {
+    u.color_profile.is_some()
+        || u.menu_input.is_some()
+        || u.find.is_some()
+        || u.batch_rename.is_some()
+        || u.import_report.is_some()
+        || !u.fig_import_retries.is_empty()
+        || u.missing_fonts.is_some()
+        || u.confirm_close
+        || matches!(u.close_tab, Some(crate::windows::TabClose::Ask(_)))
+        || u.export_preview
+        || u.shortcuts_panel
+        || u.preferences
+        || u.about
 }
 
 /// Draw the app's dialogs and cards: pending opens/imports/missing fonts, About,
@@ -245,8 +258,10 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                 (tr("Rename duplicated layers"), prefs.rename_duplicates, "pref.renameDuplicates"),
                 (tr("Show dimensions on objects"), prefs.show_dimensions, "pref.showDimensions"),
                 (tr("Use number keys for opacity"), prefs.number_keys_opacity, "pref.numberKeysOpacity"),
+                (tr("Redraw layers while dragging"), prefs.live_drag, "pref.liveDrag"),
                 (tr("Scroll wheel zoom"), prefs.scroll_wheel_zoom, "pref.scrollWheelZoom"),
                 (tr("Invert zoom direction"), prefs.invert_zoom, "pref.invertZoom"),
+                (tr("Scroll wheel changes number fields"), prefs.wheel_steps_fields, "pref.wheelStepsFields"),
                 (tr("Reduce motion"), prefs.reduce_motion, "pref.reduceMotion"),
             ] {
                 if crate::widgets::checkbox(ui, val, label) {
@@ -336,13 +351,17 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                 let selected = langs().find(|(code, _)| on(code)).map_or(tr("System"), |(_, name)| name);
                 let resp = crate::widgets::dropdown(ui, selected, 220.0, None);
                 let mut pick = None;
-                crate::right::menu_popup(&resp).show(|ui| {
-                    for (code, name) in langs() {
-                        if crate::right::menu_check(ui, on(code), name, "") {
-                            pick = Some(code);
-                            ui.close();
+                // Vertical-only fallback: keep the menu anchored to the dropdown's start edge.
+                let alt = if ui.style().right_to_left { &[egui::RectAlign::TOP_END] } else { &[egui::RectAlign::TOP_START] };
+                crate::right::menu_popup(&resp).align_alternatives(alt).show(|ui| {
+                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        for (code, name) in langs() {
+                            if crate::right::menu_check(ui, on(code), name, "") {
+                                pick = Some(code);
+                                ui.close();
+                            }
                         }
-                    }
+                    });
                 });
                 if let Some(code) = pick {
                     app.run("pref.language", json!({"language": code}));
@@ -353,11 +372,21 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                 let note = trf("{language}: draft translation, waiting for a native speaker's review.", &[("language", &lang.name)]);
                 crate::widgets::label(ui, &note, t.text_secondary);
             }
+            // What agents the ArtCraft Launcher's switch lets in may do, in a window of its own.
+            #[cfg(not(target_arch = "wasm32"))]
+            if app.agents.as_ref().is_some_and(crate::agents::Agents::mcp_flag) {
+                ui.add_space(8.0);
+                if crate::widgets::button(ui, tr("AI agents…"), false, true).clicked() {
+                    app.ui.agent_settings = true;
+                }
+            }
         });
         if !open {
             app.ui.preferences = false;
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    agent_settings(app, ctx);
     crate::shortcuts_panel::show(app, ctx);
     if let Some((mut find, mut replace)) = app.ui.find.clone() {
         let mut open = true;
@@ -412,6 +441,75 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     crate::online::dialogs(app, ctx);
     crate::windows::confirm_close(app, ctx);
     crate::windows::confirm_close_tab(app, ctx);
+    crate::import_report::show_retry(app, ctx);
+}
+
+/// Preferences › AI agents…: the shared Agents page over the saved agent settings, shown with the
+/// suite's `AI-MCP` flag (the ArtCraft Launcher's switch decides; the page has no switch of its
+/// own). A change runs `pref.agents`, which keeps it in the preferences, where `figcraft-cli mcp`
+/// reads it too.
+#[cfg(not(target_arch = "wasm32"))]
+fn agent_settings(app: &mut FigApp, ctx: &Context) {
+    use craft_automation::ui::agents::AgentsPage;
+    use craft_ui::patterns::preferences::SettingsDraft;
+    const PAGE: &str = "agents";
+    let Some(status) = app.agents.as_ref().filter(|a| a.mcp_flag()).map(|a| a.status().clone()) else {
+        app.ui.agent_settings = false;
+        return;
+    };
+    if !app.ui.agent_settings {
+        return;
+    }
+    let settings = app.session.prefs.agents.clone();
+    // A list the command refused stays in the field to be corrected, rather than going back to the saved one.
+    let refused = egui::Id::unique("agent_servers_refused");
+    let servers = ctx.data(|d| d.get_temp::<String>(refused)).unwrap_or_else(|| app.session.prefs.agent_servers.join("\n"));
+    let mut next = None;
+    let mut next_servers = None;
+    let mut open = true;
+    window(tr("AI agents"), ctx).open(&mut open).show(ctx, |ui| {
+        ui.set_width(420.0);
+        let mut draft = SettingsDraft::default();
+        if draft.replace(&json!({ PAGE: &settings })).is_err() {
+            return;
+        }
+        if AgentsPage::new(PAGE, &mut draft, &status).mcp_flag(true).show(ui).changed {
+            next = draft.get::<figcraft_engine::AgentSettings>(PAGE).filter(|next| *next != settings);
+        }
+        // The collaboration servers agents may join and publish to, as `--automation-allow-server`
+        // gives them to `figcraft-cli mcp`; none unless the person adds them.
+        ui.add_space(8.0);
+        ui.label(tr("Servers agents can reach"));
+        next_servers = crate::widgets::multiline_field(
+            ui,
+            egui::Id::unique("agent_servers"),
+            &servers,
+            tr("One ws:// or wss:// address per line, without a key"),
+            3,
+        );
+        let t = Tokens::get(ui.ctx());
+        crate::widgets::label(ui, tr("Agents can join and publish only on these servers. None: agents can't reach any server."), t.text_secondary);
+    });
+    if let Some(text) = next_servers {
+        let list: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        let kept = app.run("pref.agents", json!({ "allowedServers": list })).is_some();
+        ctx.data_mut(|d| {
+            d.remove::<String>(refused);
+            if !kept {
+                d.insert_temp(refused, text);
+            }
+        });
+    }
+    if let Some(next) = next {
+        app.run(
+            "pref.agents",
+            json!({"controlPort": next.control_port, "readRoot": next.read_root, "writeRoot": next.write_root, "whenAppClosed": next.when_app_closed}),
+        );
+    }
+    if !open {
+        app.ui.agent_settings = false;
+        ctx.data_mut(|d| d.remove::<String>(refused));
+    }
 }
 
 /// Preferences ▸ Interface size: a size relative to the system's display scale (100 % is the

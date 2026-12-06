@@ -92,7 +92,22 @@ impl Session {
         if edits && matches!(self.tool.tool, ToolId::Move | ToolId::Scale) && !(ev.shift || ev.cmd) && self.edge_double_click(&doc, &sel, ev)? {
             return Ok(());
         }
-        let hit_here = self.hit(&doc, page, ev.p(), ev.tol() * 2.0);
+        // With Cmd/Ctrl, the pick reaches through an unfilled overlay as a Cmd/Ctrl-click does, so
+        // the layer under it is edited at once.
+        let hit_here = self.hit_pick(&doc, page, ev.p(), ev.tol() * 2.0, ev.cmd);
+        // A double-click on the one selected shape with an image fill crops the image, as Crop
+        // image does, and opens the image fill in the colour picker beside it.
+        if edits
+            && matches!(self.tool.tool, ToolId::Move | ToolId::Scale)
+            && !(ev.shift || ev.cmd || ev.alt)
+            && let [id] = sel[..]
+            && doc.node(id).is_some_and(|n| n.kind.is_shape() && crate::cmd::image::top_image_fill(n).is_some())
+            && doc.world_bounds(id).is_some_and(|b| b.contains(ev.p()))
+            && hit_here.is_none_or(|h| h == id || doc.is_ancestor(id, h))
+        {
+            self.execute("image.crop", &serde_json::json!({"ids": [id], "picker": true}))?;
+            return Ok(());
+        }
         // A double-click anywhere on the one selected shape edits its points, like Enter: also
         // inside a hollow (unfilled) closed shape, where the hit test finds nothing under the
         // pointer (an open path or a line has no inside: only its stroke counts).
@@ -139,6 +154,38 @@ impl Session {
             return crate::vectoredit::begin_many(self, &ids);
         }
         // Groups, frames and boolean groups: select one level deeper (the layer under the pointer).
+        if ev.shift && !ev.cmd {
+            // Both presses recorded here are this double-click's; without them (the presses came in
+            // one frame with the double-click, or with another tool) the current selection stands in.
+            let before_the_clicks = match std::mem::take(&mut self.tool.selections_before_last_two_presses) {
+                [Some((first, before)), Some((second, _))] if within_slop(ev, first) && within_slop(ev, second) => before,
+                _ => sel.clone(),
+            };
+            let entered_here = before_the_clicks.iter().any(|s| *s == leaf || doc.is_ancestor(*s, leaf));
+            let deeper = if entered_here {
+                figcraft_doc::geometry::enter_target(&doc, leaf, &before_the_clicks)
+            } else {
+                let mut branch = doc.ancestors(leaf);
+                branch.reverse();
+                branch.push(leaf);
+                let clicked = select_target(&doc, leaf, &before_the_clicks, false);
+                let beside_the_selection = before_the_clicks
+                    .iter()
+                    .filter_map(|s| branch.iter().rposition(|b| doc.is_ancestor(*b, *s)))
+                    .max()
+                    .and_then(|shared| branch.get(shared + 1))
+                    .copied();
+                let start = beside_the_selection.filter(|b| doc.is_ancestor(clicked, *b)).unwrap_or(clicked);
+                figcraft_doc::geometry::enter_target(&doc, leaf, &[start])
+            };
+            let mut alongside: Vec<NodeId> = before_the_clicks
+                .into_iter()
+                .filter(|s| doc.contains(*s) && *s != deeper && !doc.is_ancestor(*s, deeper) && !doc.is_ancestor(deeper, *s))
+                .collect();
+            alongside.push(deeper);
+            self.set_selection(alongside);
+            return Ok(());
+        }
         let deeper = figcraft_doc::geometry::enter_target(&doc, leaf, &sel);
         if deeper != target || !sel.contains(&deeper) {
             self.set_selection(vec![deeper]);
@@ -197,7 +244,7 @@ impl Session {
         let ds = self.ds_mut()?;
         let d = ds.doc_mut();
         let id = d.alloc_id();
-        let mut n = Node::new(id, NodeKind::Text(TextData::default()), "Text", 1.0, 14.0);
+        let mut n = Node::new(id, NodeKind::Text(TextData::default().into()), "Text", 1.0, 14.0);
         let pw = d.world_transform(parent);
         let at = Point::new(ev.x.round(), (ev.y - 7.0).round());
         n.transform = pw.inverse() * Affine::translate(at.to_vec2());
@@ -207,8 +254,10 @@ impl Session {
         }
         d.insert(n, parent, None)?;
         // Edit ▸ Set default properties from a text layer: its fills and font (best effort).
-        if let Some(defaults) = &defaults {
-            let _ = crate::cmd::edit::apply_copied_props("edit.setDefaultProperties", d, id, defaults);
+        if let Some(defaults) = &defaults
+            && let Err(e) = crate::cmd::edit::apply_copied_props("edit.setDefaultProperties", d, id, defaults)
+        {
+            log::warn!("default properties not applied to a new text layer: {e}");
         }
         let line = d.node_mut(id).map_or(14.0, |n| {
             if let Some((w, h)) = figcraft_text::auto_size(n) {
@@ -295,7 +344,7 @@ impl Session {
         let ds = self.ds_mut()?;
         let d = ds.doc_mut();
         let id = d.alloc_id();
-        let mut n = Node::new(id, NodeKind::Text(TextData::default()), "Text", pn.width, pn.height);
+        let mut n = Node::new(id, NodeKind::Text(TextData::default().into()), "Text", pn.width, pn.height);
         n.name = String::new();
         n.transform = pn.transform;
         n.constraints = pn.constraints;
@@ -382,7 +431,15 @@ impl Session {
             // and what to call it; nothing is applied).
             self.request_ui("dialog.createFromColor", json!({"color": c.to_css_hex()}));
         } else if !sel.is_empty() {
-            self.execute("node.set", &json!({"ids": sel, "props": {"fill": c.to_css_hex()}}))?;
+            let (stroked, filled): (Vec<NodeId>, Vec<NodeId>) = sel.iter().partition(|id| doc.node(**id).is_some_and(takes_pick_on_stroke));
+            self.grouped("Pick color", |s| {
+                for (ids, key) in [(filled, "fill"), (stroked, "stroke")] {
+                    if !ids.is_empty() {
+                        s.execute("node.set", &json!({"ids": ids, "props": {key: c.to_css_hex()}}))?;
+                    }
+                }
+                Ok(())
+            })?;
         }
         self.recent_colors.retain(|x| *x != c);
         self.recent_colors.insert(0, c);
@@ -391,4 +448,8 @@ impl Session {
         self.set_tool(ToolId::Move);
         Ok(())
     }
+}
+
+fn takes_pick_on_stroke(n: &Node) -> bool {
+    !n.fills.iter().any(|p| p.visible) && n.strokes.iter().any(|p| p.visible)
 }

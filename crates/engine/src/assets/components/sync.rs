@@ -8,7 +8,13 @@ use super::{
 
 /// `spare`: layers the outer rebuild didn't reuse that were below `inst` (a swapped nested
 /// instance): its layers the outer main doesn't have, matched here so they keep ids and overrides.
-pub(super) fn sync_instance_depth(doc: &mut Document, inst: NodeId, depth: usize, spare: BTreeMap<NodeId, std::sync::Arc<Node>>) {
+pub(super) fn sync_instance_depth(
+    doc: &mut Document,
+    inst: NodeId,
+    depth: usize,
+    spare: BTreeMap<NodeId, std::sync::Arc<Node>>,
+    before: Option<&Document>,
+) {
     if depth > MAX_DEPTH {
         return;
     }
@@ -43,7 +49,7 @@ pub(super) fn sync_instance_depth(doc: &mut Document, inst: NodeId, depth: usize
             p.children.retain(|c| *c != id);
         }
     }
-    let fresh = fresh_root(doc, &mut root, &comp, inst, component, &map);
+    let fresh = fresh_root(doc, &mut root, &comp, inst, component, &map, before);
     if let Some(r) = doc.node_mut(inst) {
         *r = fresh;
     }
@@ -55,7 +61,7 @@ pub(super) fn sync_instance_depth(doc: &mut Document, inst: NodeId, depth: usize
     }
     follow_geometry_overrides(doc, &src, &map, &old, &mut remeasure);
     remeasure_text(doc, remeasure);
-    rebuild_nested(doc, nested, &old, &used, depth);
+    rebuild_nested(doc, nested, &old, &used, depth, before);
 }
 
 /// Which instance layer each main layer a rebuild copies becomes.
@@ -115,7 +121,63 @@ fn match_layers(
         }
         m.map.insert(*s, nid);
     }
+    match_text_by_name(doc, inst, component, src, old, &mut m);
     m
+}
+
+/// Main text layers nothing matched take the unmatched old text layer of the same name, when
+/// exactly one of each has it: text typed into an instance stays when it switches to a variant that
+/// nests the same text layer in other frames (its name path differs). Only layers outside nested
+/// instances, which rebuild from their own mains. Names are counted over all those text layers,
+/// matched ones too, so a name two layers share on either side never pairs by elimination.
+fn match_text_by_name(
+    doc: &Document,
+    inst: NodeId,
+    component: NodeId,
+    src: &[NodeId],
+    old: &BTreeMap<NodeId, std::sync::Arc<Node>>,
+    m: &mut Matched,
+) {
+    fn unique<K: Ord>(pairs: impl Iterator<Item = (K, NodeId)>) -> BTreeMap<K, NodeId> {
+        let mut seen: BTreeMap<K, Option<NodeId>> = BTreeMap::new();
+        for (k, id) in pairs {
+            seen.entry(k).and_modify(|e| *e = None).or_insert(Some(id));
+        }
+        seen.into_iter().filter_map(|(k, id)| Some((k, id?))).collect()
+    }
+    let text = |n: &Node| matches!(n.kind, NodeKind::Text(_));
+    let mut mains =
+        unique(src.iter().filter_map(|s| doc.node(*s)).filter(|s| text(s) && outside_nested(doc, s.id, component)).map(|s| (s.name.clone(), s.id)));
+    mains.retain(|_, s| m.fresh.contains(s));
+    if mains.is_empty() {
+        return;
+    }
+    let olds = unique(
+        old.iter()
+            .filter(|(id, o)| text(o) && outside_nested(doc, **id, inst))
+            .map(|(id, o)| (o.source.and_then(|s| doc.node(s)).map_or(&o.name, |s| &s.name).clone(), *id)),
+    );
+    for (name, s) in mains {
+        if let Some(o) = olds.get(&name).filter(|o| !m.used.contains(*o)) {
+            m.used.insert(*o);
+            m.map.insert(s, *o);
+            m.fresh.retain(|f| *f != s);
+        }
+    }
+}
+
+/// Whether layer `id` is below `root` with no instance between them.
+fn outside_nested(doc: &Document, id: NodeId, root: NodeId) -> bool {
+    let mut cur = doc.node(id).and_then(|n| n.parent);
+    for _ in 0..=1_000_000 {
+        match cur.and_then(|c| doc.node(c)) {
+            Some(n) if n.id == root => return true,
+            Some(n) if matches!(n.kind, NodeKind::Instance { .. }) => return false,
+            Some(n) => cur = n.parent,
+            None => return false,
+        }
+    }
+    false
 }
 
 /// A rebuild's copies of the main's layers, pre-order (parents first).
@@ -151,6 +213,8 @@ fn copy_layers(
         n.parent = Some(parent);
         n.children = orig.children.iter().filter_map(|c| map.get(c).copied()).collect();
         n.source = Some(*s);
+        // The main's Figma identity stays on the main.
+        n.drop_figma_identity();
         n.overrides.clear();
         n.prop_refs.clear();
         let prev = old.get(&nid);
@@ -230,7 +294,14 @@ fn follow_geometry_overrides(
 
 /// Nested instances showing another main than the main's copy (swapped): rebuild from it,
 /// with the old layers below them this rebuild didn't reuse.
-fn rebuild_nested(doc: &mut Document, nested: Vec<NodeId>, old: &BTreeMap<NodeId, std::sync::Arc<Node>>, used: &BTreeSet<NodeId>, depth: usize) {
+fn rebuild_nested(
+    doc: &mut Document,
+    nested: Vec<NodeId>,
+    old: &BTreeMap<NodeId, std::sync::Arc<Node>>,
+    used: &BTreeSet<NodeId>,
+    depth: usize,
+    before: Option<&Document>,
+) {
     let unused: BTreeMap<NodeId, std::sync::Arc<Node>> =
         old.iter().filter(|(i, _)| !used.contains(*i) && !doc.contains(**i)).map(|(i, x)| (*i, x.clone())).collect();
     for n in nested {
@@ -250,7 +321,7 @@ fn rebuild_nested(doc: &mut Document, nested: Vec<NodeId>, old: &BTreeMap<NodeId
             .map(|(i, x)| (*i, x.clone()))
             .collect();
         take_placing_overrides(doc, n, old, &mut below);
-        sync_instance_depth(doc, n, depth + 1, below);
+        sync_instance_depth(doc, n, depth + 1, below, before);
     }
 }
 
@@ -360,7 +431,15 @@ fn instance_child_layout(doc: &Document, root: &Node, comp: &Node) -> figcraft_d
 }
 
 /// The rebuilt root of instance `inst` of `comp`.
-fn fresh_root(doc: &Document, root: &mut Node, comp: &Node, inst: NodeId, component: NodeId, map: &BTreeMap<NodeId, NodeId>) -> Node {
+fn fresh_root(
+    doc: &Document,
+    root: &mut Node,
+    comp: &Node,
+    inst: NodeId,
+    component: NodeId,
+    map: &BTreeMap<NodeId, NodeId>,
+    before: Option<&Document>,
+) -> Node {
     // Root: follows the main except its own placement, name, size and overrides.
     let order: Vec<NodeId> = comp.children.iter().filter_map(|c| map.get(c).copied()).filter(|c| doc.contains(*c)).collect();
     let mut fresh = comp.clone();
@@ -388,6 +467,8 @@ fn fresh_root(doc: &Document, root: &mut Node, comp: &Node, inst: NodeId, compon
     fresh.locked = root.locked;
     fresh.visible = root.visible;
     fresh.var_modes = root.var_modes.clone();
+    // The scale an instance was given (a nested copy's own factor comes from its main layer).
+    fresh.scale_factor = root.scale_factor;
     fresh.is_mask = root.is_mask;
     fresh.exposed = root.exposed;
     fresh.guides = root.guides.clone();
@@ -410,7 +491,11 @@ fn fresh_root(doc: &Document, root: &mut Node, comp: &Node, inst: NodeId, compon
         root.overrides.retain(|g| g == "name" || !differs.contains(&g.as_str()));
         follow_variant_resizing(&mut fresh.child_layout, &prev.child_layout, &comp.child_layout);
     }
+    // A size the enclosing component gave this instance (the glass behind a tab bar is a small
+    // variant stretched over the bar) is not the variant's own size. Switching theme keeps it;
+    // a size that was only the previous variant's follows the new one.
     carry_overrides(root, &mut fresh, Carry::Root);
+    keep_placed_size(doc, root, &mut fresh, component, before);
     fresh
 }
 
@@ -480,6 +565,70 @@ fn take(layer: &mut Node, held: &BTreeMap<String, std::sync::Arc<Node>>) {
     }
 }
 
+/// The component `root` was showing before this rebuild, when that component and `new_component`
+/// are two variants of one set.
+fn previous_variant(doc: &Document, root: &Node, new_component: NodeId) -> Option<NodeId> {
+    let source = root.source.and_then(|id| doc.node(id))?;
+    let old = match &source.kind {
+        NodeKind::Component { .. } => source.id,
+        NodeKind::Instance { component, .. } => *component,
+        _ => return None,
+    };
+    sibling_variants(doc, old, new_component).then_some(old)
+}
+
+/// Whether `root` is a layer of a component, rather than of an instance or the page. A component
+/// that stretches a nested instance past that instance's own main authored that size.
+fn authored_in_component(doc: &Document, root: &Node) -> bool {
+    let mut cur = root.parent;
+    while let Some(id) = cur {
+        let Some(n) = doc.node(id) else { return false };
+        match &n.kind {
+            NodeKind::Instance { .. } => return false,
+            NodeKind::Component { .. } | NodeKind::ComponentSet { .. } => return true,
+            _ => cur = n.parent,
+        }
+    }
+    false
+}
+
+/// Keep `root`'s size in `fresh` on each fixed or absolute axis the enclosing component set: one
+/// that differs from the main it was laid out from (the previous variant when the instance switched
+/// variant, else its main before this edit, else its main). Loading a file as a library rebuilds
+/// every instance of a component that just arrived, which used to snap a glass pane a bar had
+/// stretched (491×44 of a 48 variant) back to the variant. An axis equal to that main's follows
+/// the new main. A `size` override is carried whole. On a layer of a component, a kept size becomes
+/// that override, as a resize there makes one, so a main that later passes through the size can't
+/// take it back; a copy inside an instance gets the size from that layer on every rebuild. A
+/// top-level instance keeps only its override. Fill and hug axes stay with the layout.
+fn keep_placed_size(doc: &Document, root: &Node, fresh: &mut Node, new_component: NodeId, before: Option<&Document>) {
+    let Some(comp) = doc.node(new_component) else { return };
+    if root.overrides.contains("size") {
+        return;
+    }
+    let previous = previous_variant(doc, root, new_component).and_then(|id| doc.node(id));
+    let authored = authored_in_component(doc, root);
+    if previous.is_none() && !authored {
+        return;
+    }
+    let laid_out_from = previous.or_else(|| before.and_then(|b| b.node(new_component))).unwrap_or(comp);
+    let placed = |size: f64, main: f64, sizing: Sizing| (root.child_layout.absolute || sizing == Sizing::Fixed) && (size - main).abs() > 1e-6;
+    let width = placed(root.width, laid_out_from.width, root.child_layout.sizing_h);
+    let height = placed(root.height, laid_out_from.height, root.child_layout.sizing_v);
+    // Fixed on a placed axis, so a main that hugs does not replace the kept size.
+    if width {
+        fresh.width = root.width;
+        fresh.child_layout.sizing_h = Sizing::Fixed;
+    }
+    if height {
+        fresh.height = root.height;
+        fresh.child_layout.sizing_v = Sizing::Fixed;
+    }
+    if authored && (width || height) {
+        fresh.overrides.insert("size".into());
+    }
+}
+
 /// Whether main components `a` and `b` are two variants of one set.
 fn sibling_variants(doc: &Document, a: NodeId, b: NodeId) -> bool {
     a != b && variant_set(doc, a).is_some_and(|s| variant_set(doc, b) == Some(s))
@@ -520,8 +669,14 @@ pub fn keep_text_overrides(doc: &mut Document, inst: NodeId) {
 /// Where auto layout places and sizes a rebuilt copy `n` of main layer `orig`, keep the old
 /// copy's `o` values (an instance's auto layout re-flows from its own content, so they usually
 /// differ from the main's): unchanged layers then stay unchanged, and auto layout re-flows wherever
-/// something that sizes or places layers did change.
+/// something that sizes or places layers did change. Only when `o` mirrored `orig` itself: a layer
+/// matched to another variant's layer (or a new one) takes its geometry from it, so the re-flow
+/// starts from the new main's consistent state instead of re-applying the resize to children that
+/// already hold new-main sizes (which stretched them twice).
 fn keep_laid_out(doc: &Document, orig: &Node, o: &Node, n: &mut Node) {
+    if o.source != Some(orig.id) {
+        return;
+    }
     if o.parent != n.parent || o.overrides.contains("size") || o.overrides.contains("position") {
         return;
     }

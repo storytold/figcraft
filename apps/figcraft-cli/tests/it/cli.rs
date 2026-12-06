@@ -4,7 +4,10 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 fn bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_figcraft-cli"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_figcraft-cli"));
+    // The ArtCraft Launcher's agents switch on this machine must not change what `mcp` does here.
+    command.env("CRAFT_FLAGS", "-AI-MCP");
+    command
 }
 
 fn tmp(name: &str) -> std::path::PathBuf {
@@ -94,6 +97,10 @@ fn bad_arguments_exit_2_without_panicking() {
         // An attached app confines itself: roots go to `figcraft --control`.
         &["mcp", "--attach", "7979", "--automation-read-root", "."],
         &["mcp", "--automation-write-root"],
+        // `--when-closed` is about the open window: a headless or attached session has none.
+        &["mcp", "--when-closed", "sometimes"],
+        &["mcp", "--headless", "--when-closed", "error"],
+        &["mcp", "--attach", "7979", "--when-closed", "launch"],
         &["convert", "a"],
     ] {
         let out = bin().args(args).output().unwrap();
@@ -217,6 +224,30 @@ fn export_file_names_keep_what_the_app_keeps() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     for want in ["Homepage - desktop (live + verbeteringen).png", "Q&A, 50% #1 [v2].png", "a_b_c_d_e.png"] {
         assert!(dir.join(want).is_file(), "{want} in {:?}", std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect::<Vec<_>>());
+    }
+    std::fs::remove_dir_all(&d).ok();
+}
+
+/// `export --layout` writes the folders an app project reads (#1689), and only into a folder.
+#[test]
+fn export_layout_writes_an_app_projects_folders() {
+    let d = tmp("layout");
+    let script = d.join("s.json");
+    std::fs::write(&script, r#"[{"command":"frame.create","params":{"x":0,"y":0,"width":24,"height":24,"name":"Home Icon"}}]"#).unwrap();
+    let file = d.join("doc.figcraft");
+    assert!(bin().arg("run").arg(&script).arg("--out").arg(&file).output().unwrap().status.success());
+    let dir = d.join("res");
+    let out = bin().arg("export").arg(&file).arg("-o").arg(&dir).args(["--layout", "android"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let densities = ["mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi"];
+    for density in densities {
+        let png = dir.join(format!("drawable-{density}")).join("home_icon.png");
+        assert!(png.is_file(), "{png:?}");
+    }
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), densities.len(), "one line per file written");
+    for one in ["icon.png", "icons.fig", "icons.penpot"] {
+        let r = bin().arg("export").arg(&file).arg("-o").arg(d.join(one)).args(["--layout", "ios"]).output().unwrap();
+        assert!(!r.status.success() && !d.join(one).exists(), "{one} is no folder for an image set");
     }
     std::fs::remove_dir_all(&d).ok();
 }

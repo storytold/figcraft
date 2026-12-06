@@ -17,8 +17,12 @@ impl FigApp {
             self.toast("Finish or cancel the pending file provider operation before closing or reverting");
             return None;
         }
+        self.run_command(id, &params).map_err(|e| self.failed(id, &e)).ok()
+    }
+
+    fn run_command(&mut self, id: &str, params: &Value) -> figcraft_engine::Result<Value> {
         let layers_generation = self.session.clipboard.layers_generation;
-        let r = self.session.execute(id, &params);
+        let r = self.session.execute(id, params);
         self.clear_comment_draft_after_tool_set(id, r.is_ok());
         self.handle_ui_requests();
         self.invalidate_synthetic_copy(layers_generation);
@@ -26,7 +30,34 @@ impl FigApp {
         // `file.open`/`file.close`). Record that presentation before returning, so an in-flight
         // screenshot admitted on the old file cannot accept pixels from the new one.
         self.observe_presentation();
-        r.map_err(|e| self.failed(id, &e)).ok()
+        if let Ok(v) = &r {
+            self.note_toggle(id, v);
+            self.note_skipped(id, v);
+        }
+        r
+    }
+
+    /// Snap to pixel grid and Redraw layers while dragging turned on or off say which at the
+    /// bottom, as in Figma for the first: their shortcuts (Shift+Cmd/Ctrl+' and +D) change nothing
+    /// on the canvas until the next drag.
+    fn note_toggle(&mut self, id: &str, result: &Value) {
+        let msg = match (id, result.get("on").and_then(Value::as_bool)) {
+            ("view.snapPixel", Some(true)) => crate::i18n::tr("Snap to pixel grid on"),
+            ("view.snapPixel", Some(false)) => crate::i18n::tr("Snap to pixel grid off"),
+            ("pref.liveDrag", Some(true)) => crate::i18n::tr("Redraw layers while dragging on"),
+            ("pref.liveDrag", Some(false)) => crate::i18n::tr("Redraw layers while dragging off: only the outline moves"),
+            _ => return,
+        };
+        self.toast(msg);
+    }
+
+    /// Replace math with result says how many of the selected text layers weren't math and stayed
+    /// as they were.
+    fn note_skipped(&mut self, id: &str, result: &Value) {
+        let n = result.get("skipped").and_then(Value::as_array).map_or(0, Vec::len);
+        if id == "text.calculate" && n > 0 {
+            self.toast(crate::i18n::trn("{n} text layers aren't math and stayed as they were", n, &[]));
+        }
     }
 
     /// A programmatic command that changed the engine clipboard never wrote the system clipboard:
@@ -48,12 +79,22 @@ impl FigApp {
     /// [`run`](Self::run) for something the user did (a dialog, a drop, a paste, a recent file):
     /// a file it imports shows its import report. Programmatic calls use `run` and never open one.
     pub fn run_user(&mut self, id: &str, params: Value) -> Option<Value> {
-        let result = self.run(id, params.clone());
-        if let Some(result) = &result {
-            import_report::capture(self, id, &params, result);
+        match self.run_command(id, &params) {
+            Ok(result) => {
+                import_report::capture(self, id, &params, &result);
+                missing_fonts::check_later(self, id, Some(&result));
+                if result.get("retryWithHigherFigLimits").and_then(Value::as_bool) == Some(true) {
+                    import_report::offer_retry(self, id, params, true);
+                }
+                Some(result)
+            }
+            Err(error) => {
+                if !matches!(&error, figcraft_engine::EngineError::FigImportBudget(_)) || !import_report::offer_retry(self, id, params, false) {
+                    self.failed(id, &error);
+                }
+                None
+            }
         }
-        missing_fonts::check_later(self, id, result.as_ref());
-        result
     }
 
     /// Show command `id`'s error.
@@ -228,7 +269,12 @@ impl FigApp {
                 }
                 "preview" => {
                     if let Some(start) = r.data.get("start").and_then(figcraft_engine::params::id_of) {
-                        self.ui.preview = Some(present::Pane::new(start, &self.session));
+                        // The preview draws over the editor and must not stay behind the presenter.
+                        tabs::pause_present(self);
+                        self.ui.home = false;
+                        let mut pane = present::Pane::new(start, &self.session);
+                        pane.window = r.data.get("window").and_then(Value::as_bool).unwrap_or(false);
+                        self.ui.preview = Some(pane);
                     }
                 }
                 "preview.close" => self.ui.preview = None,
@@ -240,18 +286,40 @@ impl FigApp {
                         self.services.open_url(url);
                     }
                 }
+                // Edit in PhotoCraft wrote the image to `path`; when PhotoCraft can't start, the file is shown
+                // in its folder, since a save from any editor updates the layer.
+                "open.photocraft" => {
+                    if let Some(path) = r.data["path"].as_str().map(std::path::Path::new)
+                        && !self.services.open_in_photocraft(path)
+                    {
+                        self.services.reveal_path(path);
+                        self.toast(crate::i18n::tr(
+                            "PhotoCraft couldn't be started, so the image is shown in its folder: save it from any image editor to update the layer.",
+                        ));
+                    }
+                }
                 "layers.collapseAll" => layers::collapse_all(self),
                 "contextMenu" => self.ui.key_menu = true,
                 "selectArea" => self.start_key_box(),
                 "image.crop" => {
-                    // Crop mode takes the canvas: an open colour picker would edit the same paint.
-                    self.ui.picker = None;
-                    self.ui.crop = r
+                    let target = r
                         .data
                         .get("id")
                         .and_then(figcraft_engine::params::id_of)
                         .zip(r.data.get("index").and_then(Value::as_u64))
                         .map(|(id, i)| (id, i as usize));
+                    if r.data.get("picker").and_then(Value::as_bool) == Some(true) {
+                        // A double-click on the image: its fill opens in the colour picker, which
+                        // shows the Crop paint's handles on the canvas (crop mode would close it).
+                        self.ui.crop = None;
+                        if let Some((id, index)) = target {
+                            self.open_picker(crate::colorpicker::PickerTarget::Paint { fills: true, index, ids: vec![id] }, None);
+                        }
+                    } else {
+                        // Crop mode takes the canvas: an open colour picker would edit the same paint.
+                        self.ui.picker = None;
+                        self.ui.crop = target;
+                    }
                 }
                 "canvas.renameLabel" => {
                     self.ui.rename_label = r.data.get("id").and_then(figcraft_engine::params::id_of).map(|id| layers::Rename { id, start: true });
@@ -297,7 +365,7 @@ impl FigApp {
                 "dialog.plugins" => self.ui.plugins_window = true,
                 "dialog.pluginSave" => plugins_ui::save_file(self, &r.data),
                 "dialog.cursorChat" => live::open_chat(self),
-                "window.new" | "window.focus" | "window.fullscreen" => self.window_requests.push(r),
+                "window.new" | "window.focus" | "window.fullscreen" | "session.restore" => self.window_requests.push(r),
                 _ => {}
             }
         }
@@ -312,7 +380,13 @@ impl FigApp {
     /// lay out anything.
     pub fn background_tick(&mut self, ctx: &egui::Context) {
         crate::file_provider_app::tick(self);
+        // The agents link follows the launcher's switch and the agent settings without a restart.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(agents) = self.agents.as_mut() {
+            agents.sync(&self.session.prefs.agents, &self.session.prefs.agent_servers, &craft_ui::runtime::windows::WindowHost::of(ctx));
+        }
         crate::control::background(self, ctx);
+        self.restore.main_was = self.session.ds().ok().map(|d| d.uid);
         // What happened in a live session (the network woke us for it).
         if self.session.live_poll() {
             if let Some(m) = self.session.message.take() {
@@ -320,12 +394,17 @@ impl FigApp {
             }
             self.background_done(ctx);
         }
+        // A pass applies others' batches for a limited time: the rest come next frame.
+        if self.session.live_backlog() {
+            ctx.request_repaint();
+        }
         // Files that arrived without a command (joined, recovered) take the kept View toggles too.
         self.session.apply_view_prefs();
         let now = self.clock.now();
         self.autosave_tick(ctx, now);
         self.auto_save_tick(ctx, now);
         updates_ui::tick(self, ctx);
+        crate::assets_panel::refresh_libraries(self, ctx);
         self.logic_ticked = true;
     }
 }

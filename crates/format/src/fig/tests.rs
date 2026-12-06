@@ -12,7 +12,7 @@ use super::*;
 /// The fixture schema: `enum Name A B …`, `struct|message Name type field, type field[] …`.
 /// Message field ids count from 1; enum values from 0.
 const SCHEMA: &str = "
-enum NodeType NONE DOCUMENT CANVAS GROUP FRAME BOOLEAN_OPERATION VECTOR STAR LINE ELLIPSE RECTANGLE REGULAR_POLYGON ROUNDED_RECTANGLE TEXT SLICE SYMBOL INSTANCE STICKY VARIABLE VARIABLE_SET SHAPE_WITH_TEXT CONNECTOR TABLE
+enum NodeType NONE DOCUMENT CANVAS GROUP FRAME BOOLEAN_OPERATION VECTOR STAR LINE ELLIPSE RECTANGLE REGULAR_POLYGON ROUNDED_RECTANGLE TEXT SLICE SYMBOL INSTANCE STICKY VARIABLE VARIABLE_SET SHAPE_WITH_TEXT CONNECTOR TABLE TABLE_CELL
 enum PaintType SOLID GRADIENT_LINEAR IMAGE EMOJI
 enum ImageScaleMode STRETCH FIT FILL TILE
 enum WindingRule NONZERO ODD
@@ -388,7 +388,7 @@ fn zip_file(canvas: &[u8]) -> Vec<u8> {
     z.finish().unwrap().into_inner()
 }
 
-fn fixture() -> Vec<u8> {
+pub(super) fn fixture() -> Vec<u8> {
     zip_file(&canvas(&schema(), &message()))
 }
 
@@ -877,10 +877,10 @@ mod image_budget {
         z.finish().unwrap().into_inner()
     }
 
-    fn bytes(doc: &Document, index: usize) -> &[u8] {
+    fn bytes(doc: &Document, index: usize) -> Vec<u8> {
         let node = named(doc, &format!("Image {index}"));
         let figcraft_doc::color::PaintKind::Image(fill) = &node.fills[0].kind else { panic!("not an image fill") };
-        &doc.images[&fill.image].bytes
+        doc.images[&fill.image].bytes().unwrap().to_vec()
     }
 
     fn budget_warnings(warnings: &[String]) -> Vec<&str> {
@@ -1047,7 +1047,7 @@ mod image_budget {
             let (doc, warnings) = import_with_image_limit(bytes, "Images", 0).unwrap();
             let photo = named(&doc, "Photo");
             let figcraft_doc::color::PaintKind::Image(fill) = &photo.fills[0].kind else { panic!("not an image fill") };
-            assert_eq!(*doc.images[&fill.image].bytes, png());
+            assert_eq!(doc.images[&fill.image].bytes().as_deref().map(Vec::as_slice), Some(png().as_slice()));
             assert!(!warnings.iter().any(|w| w.contains("isn't in the file")), "{warnings:?}");
             assert_eq!(budget_warnings(&warnings).len(), usize::from(bytes.starts_with(b"PK")), "{warnings:?}");
         }
@@ -1062,7 +1062,9 @@ mod image_budget {
         assert!(doc.images.values().all(|img| (img.width, img.height) == (2, 1)));
         assert!(warnings.is_empty(), "{warnings:?}");
         let (doc, warnings) = import(&fixture(), "Fixture").unwrap();
-        assert!(doc.images.values().any(|img| *img.bytes == png() && (img.width, img.height) == (2, 1)));
+        assert!(
+            doc.images.values().any(|img| img.bytes().as_deref().map(Vec::as_slice) == Some(png().as_slice()) && (img.width, img.height) == (2, 1))
+        );
         assert!(budget_warnings(&warnings).is_empty(), "{warnings:?}");
     }
 }
@@ -1528,7 +1530,7 @@ fn nested_instances_resized_again_drop_the_layout_derived_for_their_old_size() {
 }
 
 #[path = "tail_tests.rs"]
-mod tail;
+pub(super) mod tail;
 
 #[path = "image_filter_tests.rs"]
 mod image_filters;

@@ -81,7 +81,7 @@ pub(crate) const UNMEASURED_SNAP_PX: f64 = 5.0;
 
 /// Screen pixels the pointer travels after a press before a move or resize starts: a click or a
 /// double-click made with an unsteady hand doesn't drag what it lands on.
-pub(super) const DRAG_SLOP_PX: f64 = 3.0;
+pub(crate) const DRAG_SLOP_PX: f64 = 3.0;
 
 /// Screen pixels from a path within which the Text on a path tool takes it.
 pub(super) const PATH_REACH_PX: f64 = 6.0;
@@ -116,25 +116,15 @@ pub fn selection_box(doc: &Document, sel: &[NodeId]) -> Option<[Point; 4]> {
 }
 
 /// The selection's handle box: the page transform of its top-left corner (axes along the box) and
-/// its size. One layer: its own box; several sharing a rotation: a box turned with them;
-/// otherwise the page-aligned bounds.
+/// its size. One layer: its own box; several layers: the page-aligned bounds.
 pub fn selection_frame(doc: &Document, sel: &[NodeId]) -> Option<(Affine, f64, f64)> {
     let ids = roots(doc, sel);
     if let [id] = ids.as_slice() {
         let n = doc.node(*id)?;
         return Some((doc.world_transform(*id), n.width, n.height));
     }
-    let Some(angle) = shared_rotation(doc, &ids) else {
-        let b = doc.bounds_of(&ids)?;
-        return Some((Affine::translate((b.x0, b.y0)), b.width(), b.height()));
-    };
-    let rot = Affine::rotate(angle);
-    let inv = rot.inverse();
-    let b = ids
-        .iter()
-        .filter_map(|i| Some(figcraft_geom::transform_rect_bbox(inv * doc.world_transform(*i), doc.node(*i)?.local_rect())))
-        .reduce(|a, b| a.union(b))?;
-    Some((rot * Affine::translate((b.x0, b.y0)), b.width(), b.height()))
+    let b = doc.bounds_of(&ids)?;
+    Some((Affine::translate((b.x0, b.y0)), b.width(), b.height()))
 }
 
 /// The rotation `ids` share on the page (degrees, counter-clockwise positive), else 0 (the handle
@@ -201,7 +191,9 @@ pub fn handle_at(doc: &Document, sel: &[NodeId], p: Point, zoom: f64) -> Option<
     let corners = selection_box(doc, sel)?;
     // Lines (zero height) only get end handles.
     let is_line = sel.len() == 1 && sel.first().and_then(|i| doc.node(*i)).is_some_and(|n| matches!(n.kind, NodeKind::Line));
-    handle_at_corners(&corners, p, zoom, is_line)
+    // A code block keeps only its width: no corners, top or bottom to drag.
+    let width_only = crate::board::is_one_code_block(doc, sel);
+    handles_among(&corners, p, zoom, is_line, &|h| !width_only || matches!(h, Handle::Edge(1 | 3)))
 }
 
 /// Half the side of the square the canvas draws on each corner of the handle box (screen pixels,
@@ -233,6 +225,12 @@ pub fn box_sides_px(corners: &[Point; 4], zoom: f64) -> (f64, f64) {
 /// Which handle of the box with `corners` (tl, tr, br, bl in page coordinates) is under `p`;
 /// `is_line` keeps only the two end handles.
 pub fn handle_at_corners(corners: &[Point; 4], p: Point, zoom: f64, is_line: bool) -> Option<Handle> {
+    handles_among(corners, p, zoom, is_line, &|_| true)
+}
+
+/// [`handle_at_corners`] with only the corners and edges `resizes` allows (the rotation zones stay),
+/// so one left out never hides an allowed one near it.
+fn handles_among(corners: &[Point; 4], p: Point, zoom: f64, is_line: bool, resizes: &dyn Fn(Handle) -> bool) -> Option<Handle> {
     let tol = HANDLE_PX / zoom.max(1e-6);
     // Inside the box, handles reach in at most a quarter of its shorter side, so that a press in
     // the middle of a small layer moves it; outside it they reach as far as ever.
@@ -246,7 +244,7 @@ pub fn handle_at_corners(corners: &[Point; 4], p: Point, zoom: f64, is_line: boo
             .enumerate()
             .filter(|(i, _)| !(is_line && *i >= 2))
             .map(|(i, c)| ((*c - p).hypot(), Handle::Corner(i as u8)))
-            .filter(|(d, _)| *d <= corner_reach),
+            .filter(|(d, h)| *d <= corner_reach && resizes(*h)),
     );
     if corner.is_some() {
         return corner;
@@ -257,7 +255,7 @@ pub fn handle_at_corners(corners: &[Point; 4], p: Point, zoom: f64, is_line: boo
             let (a, b) = (corners.get(i)?, corners.get((i + 1) % 4)?);
             let near = figcraft_geom::kurbo::Line::new(*a, *b).nearest(p, 0.001);
             let d = near.distance_sq.sqrt();
-            (d <= edge_reach && near.t > 0.05 && near.t < 0.95).then_some((d, Handle::Edge(i as u8)))
+            (d <= edge_reach && near.t > 0.05 && near.t < 0.95 && resizes(Handle::Edge(i as u8))).then_some((d, Handle::Edge(i as u8)))
         }));
         if edge.is_some() {
             return edge;
@@ -355,6 +353,17 @@ pub(crate) fn resized_box(handle: Handle, q: Point, w0: f64, h0: f64, keep: bool
         (y0, y1) = (pivot.y * (1.0 - k), pivot.y + (h0 - pivot.y) * k);
     }
     (x0, y0, x1, y1)
+}
+
+/// Which sides of the `w0` × `h0` box [`resized_box`] leaves where they are along x and y,
+/// whatever the pointer does: found by resizing it to two different points.
+pub(crate) fn held_sides(handle: Handle, w0: f64, h0: f64, keep: bool, from_center: bool) -> [crate::snap::Held; 2] {
+    let (a0, b0, a1, b1) = resized_box(handle, Point::new(-1.0, -2.0), w0, h0, keep, from_center);
+    let (c0, d0, c1, d1) = resized_box(handle, Point::new(w0 + 3.0, h0 + 5.0), w0, h0, keep, from_center);
+    let same = |p: f64, q: f64| (p - q).abs() < 1e-9;
+    let held =
+        |(p0, p1): (f64, f64), (q0, q1): (f64, f64)| crate::snap::Held { start: same(p0, q0), centre: same(p0 + p1, q0 + q1), end: same(p1, q1) };
+    [held((a0, a1), (c0, c1)), held((b0, b1), (d0, d1))]
 }
 
 /// A handle's point in its box's axes (`w0`×`h0`): a corner or an edge's middle.

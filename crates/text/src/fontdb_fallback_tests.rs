@@ -12,6 +12,11 @@ use super::{Face, FontBytes, FontDb, LocalFont, Pending};
 
 /// A synthetic TrueType font: printable ASCII as outline-less glyphs 500 of 1000 units wide.
 fn synthetic_font(family: &str) -> Vec<u8> {
+    synthetic_font_with_advance(family, 500)
+}
+
+/// Original, outline-less ASCII face with controlled metrics; no installed font is needed.
+pub(super) fn synthetic_font_with_advance(family: &str, advance: u16) -> Vec<u8> {
     let be16 = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_be_bytes());
     let glyphs: u16 = 1 + (0x7E - 0x20 + 1);
     let mut head = Vec::new();
@@ -35,7 +40,7 @@ fn synthetic_font(family: &str) -> Vec<u8> {
     }
     let mut hmtx = Vec::new();
     for _ in 0..glyphs {
-        be16(&mut hmtx, 500);
+        be16(&mut hmtx, advance);
         be16(&mut hmtx, 0);
     }
     let loca = vec![0; 2 * (usize::from(glyphs) + 1)];

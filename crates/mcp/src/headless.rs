@@ -61,7 +61,8 @@ impl Headless {
     /// A command for `agent` (an AI agent's name, `engine.execute {agent}`) or for the user.
     fn execute_as(&mut self, agent: Option<&str>, cmd: &str, params: &Value) -> Result<Value, String> {
         // What happened in a live session since the last call (latest presence only).
-        self.session.live_poll();
+        // No frames to spread a burst over: take all of it before the command.
+        while self.session.live_poll() && self.session.live_backlog() {}
         let r = self.session.execute_as(agent, cmd, params).map_err(|e| e.to_string());
         self.session.live_sync();
         // No UI: dialogs and panels requested by commands are dropped.
@@ -321,6 +322,10 @@ impl Backend for Headless {
         "headless (in-process engine session; no window)".into()
     }
 
+    fn agent_folders(&mut self) -> Result<Value, String> {
+        Ok(figcraft_engine::file_access::folders_answer(figcraft_engine::file_access::current().as_deref()))
+    }
+
     fn render_png(&mut self, ids: &[u64], scale: f64) -> Result<Vec<u8>, String> {
         let scale = if scale.is_finite() && scale > 0.0 { scale.min(64.0) } else { 1.0 };
         let page = self.session.page().map_err(|e| e.to_string())?;
@@ -362,5 +367,44 @@ impl Backend for Headless {
         };
         let pix = figcraft_render::render_view(doc, page, &view, &Default::default()).ok_or("render failed")?;
         figcraft_render::encode_png(&pix)
+    }
+}
+
+#[cfg(test)]
+mod document_tests {
+    use super::{Backend, Headless};
+    use serde_json::json;
+
+    #[test]
+    fn explicit_switch_survives_document_routing_but_edits_and_errors_do_not_switch() {
+        // Headless routing preserves the same file-selection behavior as an attached app.
+        let mut backend = Headless::default();
+        let back = backend.session.docs[0].uid;
+        backend.call("engine.execute", json!({"command": "file.new", "params": {}})).unwrap();
+        backend.call("engine.execute", json!({"command": "frame.create", "document": back, "params": {"width": 200, "height": 200}})).unwrap();
+        assert_eq!(backend.session.active, 1);
+        assert!(backend.call("engine.execute", json!({"command": "doc.switch", "document": back, "params": {"index": 999}})).is_err());
+        assert_eq!(backend.session.active, 1);
+        backend.call("engine.execute", json!({"command": "doc.switch", "document": back, "params": {"index": 0}})).unwrap();
+        assert_eq!(backend.session.active, 0);
+    }
+
+    #[test]
+    fn nested_batches_track_only_successful_document_switches() {
+        // Nested commands use the same selection tracking as a direct call.
+        let switch = json!({"command": "doc.switch", "params": {"index": 0}});
+        let failed = json!({"command": "command.batch", "params": {"commands": [switch, {"command": "does.not.exist"}]}});
+        for (params, expected) in [
+            (json!({"commands": [switch]}), 0usize),
+            (json!({"commands": [{"command": "command.batch", "params": {"commands": [switch]}}]}), 0),
+            (json!({"onError": "continue", "commands": [failed]}), 1),
+            (json!({"onError": "continue", "commands": [{"command": "doc.switch", "params": {"index": 999}}]}), 1),
+        ] {
+            let mut backend = Headless::default();
+            let back = backend.session.docs[0].uid;
+            backend.call("engine.execute", json!({"command": "file.new", "params": {}})).unwrap();
+            backend.call("engine.execute", json!({"document": back, "command": "command.batch", "params": params})).unwrap();
+            assert_eq!(backend.session.active, expected);
+        }
     }
 }

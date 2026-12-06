@@ -8,13 +8,17 @@ use super::{CommandSpec, ok};
 use crate::params::{boolean, color, id, req_id, req_index, req_num, req_string, string};
 use crate::{Session, bad, spec};
 
-/// After a page edit: the file keeps a page that isn't a divider, and the canvas shows one (the
-/// first) when its page was deleted or became a divider.
-fn settle(s: &mut Session, cmd: &str) -> crate::Result<()> {
+/// After a page edit: the file keeps a page that isn't a divider, and the canvas shows one when its
+/// page was deleted or became a divider: the first at or after index `near` (where that page was),
+/// else the last before it, so the pages list stays where it was (#3022).
+fn settle(s: &mut Session, cmd: &str, near: usize) -> crate::Result<()> {
     let doc = s.doc()?;
-    let Some(open) = doc.first_open_page() else { return Err(bad(cmd, "a file needs a page that isn't a divider")) };
     let page = s.page()?;
+    // With no page left that isn't a divider, the canvas's page is always one of these.
     if !doc.pages.contains(&page) || doc.is_divider(page) {
+        let (before, after) = doc.pages.split_at(near.min(doc.pages.len()));
+        let mut open = after.iter().chain(before.iter().rev()).copied().filter(|p| !doc.is_divider(*p));
+        let Some(open) = open.next() else { return Err(bad(cmd, "a file needs a page that isn't a divider")) };
         let ds = s.ds_mut()?;
         ds.page = open;
         ds.selection.clear();
@@ -22,6 +26,37 @@ fn settle(s: &mut Session, cmd: &str) -> crate::Result<()> {
         ds.zoom_to_fit();
     }
     Ok(())
+}
+
+/// `page.setBackground`: a colour, or a colour variable the page's background follows in the
+/// page's variable mode (#2343). Setting a colour detaches the variable.
+fn set_background(s: &mut Session, p: &Value) -> crate::Result<Value> {
+    let cmd = "page.setBackground";
+    let var = match p.get("color") {
+        Some(Value::Object(o)) => match (o.len(), o.get("$var").and_then(Value::as_str)) {
+            (1, Some(name)) if !name.is_empty() => Some(name),
+            _ => return Err(bad(cmd, "`color`: a `$var` wrapper takes only `$var`, a variable id or name")),
+        },
+        _ => None,
+    };
+    let c = if var.is_some() { None } else { Some(color(p, "color").ok_or_else(|| bad(cmd, "`color`: a colour or {$var: variable}"))?) };
+    let id = page_target(s, cmd, p)?;
+    let doc = s.doc_mut()?;
+    match (var, c) {
+        (Some(name), _) => {
+            let vid = super::variables::resolve_strict(cmd, doc, name)?;
+            super::styles::bind_variable(cmd, doc, &[id], "background", Some(&vid))?;
+            super::styles::apply_bindings_to(doc, Some(&std::iter::once(id).collect()));
+        }
+        (None, Some(c)) => {
+            super::styles::bind_variable(cmd, doc, &[id], "background", None)?;
+            if let NodeKind::Page { background, .. } = &mut doc.get_mut(id)?.kind {
+                *background = c;
+            }
+        }
+        (None, None) => {}
+    }
+    ok()
 }
 
 /// The page a command targets: the explicit `id` (which must be a page) or the open page.
@@ -84,14 +119,18 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("page.rename", "Rename page", "{id?, name} (an empty page named with a leading hyphen becomes a divider)", true, |s, p| {
             let name = req_string("page.rename", p, "name")?;
             let id = page_target(s, "page.rename", p)?;
-            s.doc_mut()?.get_mut(id)?.name = name;
-            settle(s, "page.rename")?;
+            let doc = s.doc_mut()?;
+            doc.get_mut(id)?.name = name;
+            let at = doc.pages.iter().position(|p| *p == id).unwrap_or(0);
+            settle(s, "page.rename", at)?;
             ok()
         }),
         spec!("page.delete", "Delete page", "{id?}", true, |s, p| {
             let id = page_target(s, "page.delete", p)?;
-            s.doc_mut()?.remove(id)?;
-            settle(s, "page.delete")?;
+            let doc = s.doc_mut()?;
+            let at = doc.pages.iter().position(|p| *p == id).unwrap_or(0);
+            doc.remove(id)?;
+            settle(s, "page.delete", at)?;
             ok()
         }),
         spec!("page.duplicate", "Duplicate page", "{id?}", true, |s, p| {
@@ -99,6 +138,11 @@ pub fn specs() -> Vec<CommandSpec> {
             let doc = s.doc_mut()?;
             let name = format!("Copy of {}", doc.get(src)?.name);
             let np = doc.add_page(&name);
+            // The copy plays like the page it came from: its timeline settings come along with the
+            // layers and their motion.
+            if let Some(settings) = doc.timelines.get(&src).copied() {
+                doc.timelines.insert(np, settings);
+            }
             // One copy with one id map, so navigation between the copied frames points at the copies;
             // then each layer and its copy (also those in sections), so flows can follow their start frames.
             let children = doc.get(src)?.children.clone();
@@ -137,14 +181,13 @@ pub fn specs() -> Vec<CommandSpec> {
             doc.pages.insert(k, id);
             ok()
         }),
-        spec!("page.setBackground", "Page background", "{id?, color}", true, |s, p| {
-            let c = color(p, "color").ok_or_else(|| bad("page.setBackground", "`color` required"))?;
-            let id = page_target(s, "page.setBackground", p)?;
-            if let NodeKind::Page { background, .. } = &mut s.doc_mut()?.get_mut(id)?.kind {
-                *background = c;
-            }
-            ok()
-        }),
+        spec!(
+            "page.setBackground",
+            "Page background",
+            "{id?, color (a colour, or {$var: colour variable id or name} to bind it; a colour detaches a bound one)}",
+            true,
+            set_background
+        ),
         spec!(
             "page.setOpening",
             "Set as opening page",
@@ -173,7 +216,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         *opening = want;
                     }
                 }
-                settle(s, "page.setOpening")?;
+                settle(s, "page.setOpening", 0)?;
                 ok()
             }
         ),

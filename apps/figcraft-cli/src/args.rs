@@ -14,14 +14,23 @@ use figcraft_doc::{PrintSettings, VdCompat};
 ///
 /// Files: .figcraft (native), .penpot (Penpot 2.x), .json (FigCraft or REST API file JSON), .fig
 /// (best effort; `info` lists what wasn't imported), .sketch (Sketch 48 or newer, best effort),
-/// .svg, .png/.jpg/.webp/.gif/.bmp (open as an image layer).
+/// .xd (Adobe XD, best effort),
+/// .svg, .png/.jpg/.webp/.gif/.bmp (open as an image layer), camera raw files such as .rw2, .cr2,
+/// .cr3, .nef, .arw, .raf, .orf and .dng (developed as shot into an image layer).
 #[derive(Parser)]
-#[command(name = "figcraft-cli", bin_name = "figcraft-cli", version, arg_required_else_help = true, after_help = "See docs/cli.md and docs/mcp.md.")]
+#[command(
+    name = "figcraft-cli",
+    bin_name = "figcraft-cli",
+    version,
+    propagate_version = true,
+    arg_required_else_help = true,
+    after_help = "Exit status:\n  0  success\n  1  a command failed\n  2  usage error\n\nA process ended by a signal exits 128 + the signal number (130 for Ctrl-C), as in the shell.\n\nSee docs/cli.md and docs/mcp.md."
+)]
 pub struct Cli {
     /// Lay text out with the fonts built into FigCraft only, for renders that match on every
-    /// machine (or set FIGCRAFT_NO_SYSTEM_FONTS=1). Otherwise installed fonts are indexed the
-    /// first time text is laid out, as in the app
-    #[arg(long, global = true)]
+    /// machine (FIGCRAFT_NO_SYSTEM_FONTS=1 does the same). Otherwise installed fonts are indexed
+    /// the first time text is laid out, as in the app
+    #[arg(long, global = true, env = "FIGCRAFT_NO_SYSTEM_FONTS", value_parser = env_flag)]
     pub no_system_fonts: bool,
     #[command(subcommand)]
     pub command: Command,
@@ -30,6 +39,7 @@ pub struct Cli {
 #[derive(Subcommand)]
 pub enum Command {
     Info(InfoArgs),
+    Diff(DiffArgs),
     Export(ExportArgs),
     Convert(ConvertArgs),
     Render(RenderArgs),
@@ -75,6 +85,26 @@ pub struct InfoArgs {
     pub roots: RootArgs,
 }
 
+/// Compare what two files hold, counted by kind (exit 1 when a count differs)
+///
+/// Counts layers by type, fills, strokes, effects, prototype interactions and flows, variable
+/// bindings, style links, styles by kind, variables, collections, modes, images and comments, and
+/// prints the counts that differ. Use it on a file and its round trip to see what a save kept.
+#[derive(Args)]
+pub struct DiffArgs {
+    /// The first document
+    #[arg(value_name = "A")]
+    pub a: String,
+    /// The second document
+    #[arg(value_name = "B")]
+    pub b: String,
+    /// Print JSON: both files' counts and the ones that differ
+    #[arg(long)]
+    pub json: bool,
+    #[command(flatten)]
+    pub roots: RootArgs,
+}
+
 /// Export frames, a layer or the whole file
 ///
 /// <OUT> is a folder: one file per top-level frame of the page. An <OUT> with an image extension,
@@ -95,7 +125,7 @@ pub struct ExportArgs {
     pub format: Option<String>,
     #[command(flatten)]
     pub scale: ScaleArg,
-    /// The page to export (default the first)
+    /// The page to export (default the first non-divider page)
     #[arg(long, value_name = "NAME")]
     pub page: Option<String>,
     /// The layer to export, by id (12 or 0:12) or name
@@ -117,6 +147,15 @@ pub struct ExportArgs {
     /// (exact) or dropped without notes (ignore)
     #[arg(long, value_name = "bestEffort|exact|ignore", value_parser = vd_compat, default_value = "bestEffort")]
     pub vd_compat: VdCompat,
+    /// Write nothing and fail (exit 1, listing why) when the export would leave out or change
+    /// content. For fig, penpot and xml, the formats that report what they can't hold
+    #[arg(long)]
+    pub strict: bool,
+    /// Write PNGs in the folders an app project reads, at the scales it wants: flat (one file per
+    /// layer, the default), flutter (name.png, 2.0x/ and 3.0x/), ios (name.imageset/ with its
+    /// Contents.json) or android (drawable-mdpi/ to drawable-xxxhdpi/). <OUT> is a folder
+    #[arg(long, value_name = "flat|flutter|ios|android", value_parser = layout, conflicts_with_all = ["format", "scale"])]
+    pub layout: Option<String>,
     #[command(flatten)]
     pub roots: RootArgs,
 }
@@ -146,6 +185,13 @@ pub struct ConvertArgs {
     /// The file to write; its extension picks the format
     #[arg(value_name = "OUT")]
     pub output: String,
+    /// Allow OUT to be the file IN, replacing it
+    #[arg(long)]
+    pub in_place: bool,
+    /// Write nothing and fail (exit 1, listing why) when OUT would leave out or change content.
+    /// For .fig and .penpot, which report what they can't hold, and .figcraft, which holds everything
+    #[arg(long)]
+    pub strict: bool,
     #[command(flatten)]
     pub roots: RootArgs,
 }
@@ -161,7 +207,7 @@ pub struct RenderArgs {
     pub out: String,
     #[command(flatten)]
     pub scale: ScaleArg,
-    /// The page to render (default the first)
+    /// The page to render (default the first non-divider page)
     #[arg(long, value_name = "NAME")]
     pub page: Option<String>,
     #[command(flatten)]
@@ -183,6 +229,13 @@ pub struct RunArgs {
     /// Save the result here, by extension
     #[arg(long, value_name = "FILE")]
     pub out: Option<String>,
+    /// Allow --out to be the --in file, replacing it
+    #[arg(long, requires_all = ["input", "out"])]
+    pub in_place: bool,
+    /// Write nothing and fail (exit 1, listing why) when --out would leave out or change content.
+    /// For .fig and .penpot, which report what they can't hold, and .figcraft, which holds everything
+    #[arg(long, requires = "out")]
+    pub strict: bool,
     #[command(flatten)]
     pub roots: RootArgs,
 }
@@ -198,21 +251,32 @@ pub struct CommandsArgs {
     pub filter: Option<String>,
 }
 
-/// Serve MCP on stdio: headless, or attached to a running app
+/// Serve MCP on stdio: the open app, headless, or attached to a running app
 ///
-/// The automation roots confine the headless session's file access. A server started with
-/// --attach is confined by the app it attaches to: start that app with `figcraft --control PORT`
-/// and the same roots.
+/// While the ArtCraft Launcher's AI agents switch lets agents use FigCraft, each call goes to the
+/// open FigCraft window (started when it is closed), otherwise to a session without a window, which
+/// uses the automation roots or else the agent folders. Without the switch, the automation roots
+/// confine the headless session's file access and are required. A server started with --attach is
+/// confined by the app it attaches to: start that app with `figcraft --control PORT` and the same
+/// roots.
 #[derive(Args)]
 pub struct McpArgs {
-    /// Attach to the app started with `figcraft --control PORT`; a bare port means 127.0.0.1:PORT.
-    /// Refuses the automation roots
+    /// Deprecated, goes in a future release: plain `mcp` finds the open window while the ArtCraft
+    /// Launcher lets agents use FigCraft. Attaches to the app started with `figcraft --control
+    /// PORT`; a bare port means 127.0.0.1:PORT. Refuses the automation roots
     #[arg(long, value_name = "PORT", value_parser = attach, conflicts_with_all = ["automation_read_root", "automation_write_root"])]
     pub attach: Option<String>,
+    /// Never use the open app: a session without a window, confined to the automation roots
+    #[arg(long, conflicts_with_all = ["attach", "when_closed"])]
+    pub headless: bool,
+    /// While agents may use FigCraft but it is closed: start it, serve a headless session, or fail
+    /// (default: the app's When FigCraft is closed setting)
+    #[arg(long, value_name = "launch|headless|error", value_parser = when_closed, conflicts_with = "attach")]
+    pub when_closed: Option<figcraft_engine::WhenAppClosed>,
     /// How long the attached app may take over each request, in seconds (1–600; default 60)
     #[arg(long, value_name = "SECONDS", requires = "attach", value_parser = clap::value_parser!(u64).range(1..=600))]
     pub timeout: Option<u64>,
-    /// Allow a confined headless MCP session to join collaboration links from this server (repeatable)
+    /// Allow a confined headless MCP session to join links on this server and publish to it (repeatable)
     #[arg(long = "automation-allow-server", value_name = "URL", conflicts_with = "attach")]
     pub automation_allow_servers: Vec<String>,
     #[command(flatten)]
@@ -237,6 +301,9 @@ pub struct PublishArgs {
     /// The server, ws://host:port/ (optionally ?key=KEY)
     #[arg(long, value_name = "URL")]
     pub server: String,
+    /// The server's key, when the address has none (FIGCRAFT_SERVER_KEY)
+    #[arg(long, value_name = "KEY", env = "FIGCRAFT_SERVER_KEY", hide_env_values = true)]
+    pub key: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -286,15 +353,36 @@ enum ValueError {
     VdCompat,
     #[error("expected png, jpg, svg, webp, pdf, xml, fig or penpot")]
     Format,
+    #[error("expected flat, flutter, ios or android")]
+    Layout,
     #[error("expected whole numbers, like 1000,10_000")]
     WholeNumber,
     #[error("expected a port number or host:port")]
     Attach,
+    #[error("expected launch, headless or error")]
+    WhenClosed,
+}
+
+fn when_closed(s: &str) -> Result<figcraft_engine::WhenAppClosed, ValueError> {
+    figcraft_engine::WhenAppClosed::parse(s).ok_or(ValueError::WhenClosed)
 }
 
 fn scale(s: &str) -> Result<f64, ValueError> {
-    s.trim_end_matches('x').parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0 && *v <= 64.0).ok_or(ValueError::Scale)
+    s.strip_suffix('x').unwrap_or(s).parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0 && *v <= 64.0).ok_or(ValueError::Scale)
 }
+
+/// `FIGCRAFT_NO_SYSTEM_FONTS`: the usual boolean spellings; an empty value is unset (RFC-0018 rule 1.7).
+fn env_flag(s: &str) -> Result<bool, NotBoolean> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "false" | "no" | "off" | "n" | "f" => Ok(false),
+        "1" | "true" | "yes" | "on" | "y" | "t" => Ok(true),
+        _ => Err(NotBoolean),
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("must be 1, 0, true, false, yes, no, on or off")]
+pub struct NotBoolean;
 
 fn bleed(s: &str) -> Result<f64, ValueError> {
     PrintSettings::parse_length(s).filter(|b| *b <= PrintSettings::MAX_BLEED).ok_or(ValueError::Bleed)
@@ -311,6 +399,12 @@ fn format(s: &str) -> Result<String, ValueError> {
         "png" | "jpg" | "jpeg" | "svg" | "webp" | "pdf" | "xml" | "fig" | "penpot" => Ok(f),
         _ => Err(ValueError::Format),
     }
+}
+
+/// `--layout`, any case; `file.exportLayers` reads the same names.
+fn layout(s: &str) -> Result<String, ValueError> {
+    let l = s.to_ascii_lowercase();
+    matches!(l.as_str(), "flat" | "flutter" | "ios" | "android").then_some(l).ok_or(ValueError::Layout)
 }
 
 fn whole_number(s: &str) -> Result<usize, ValueError> {
@@ -436,7 +530,9 @@ mod tests {
         // The defaults, and `--out` for `-o`.
         let Command::Export(a) = ok(&["export", "app.figcraft", "--out=exports/"]) else { panic!("export") };
         assert_eq!((a.out.as_str(), a.format.as_deref(), a.scale.scale, a.print().bleed), ("exports/", None, 1.0, 0.0));
-        assert_eq!(a.vd_compat, figcraft_doc::VdCompat::default());
+        assert_eq!((a.vd_compat, a.layout.as_deref()), (figcraft_doc::VdCompat::default(), None));
+        let Command::Export(a) = ok(&["export", "app.figcraft", "-o", "assets/", "--layout", "iOS"]) else { panic!("export") };
+        assert_eq!(a.layout.as_deref(), Some("ios"));
     }
 
     #[test]
@@ -500,6 +596,13 @@ mod tests {
     }
 
     #[test]
+    fn scale_accepts_numbers_and_one_optional_suffix() {
+        for (value, want) in [("0.5", 0.5), ("0.5x", 0.5), ("2", 2.0), ("2x", 2.0), ("64", 64.0), ("64x", 64.0)] {
+            assert_eq!(super::scale(value).ok(), Some(want), "{value}");
+        }
+    }
+
+    #[test]
     fn bad_arguments_are_usage_errors() {
         use ErrorKind::{
             ArgumentConflict, DisplayHelpOnMissingArgumentOrSubcommand, InvalidSubcommand, InvalidValue, MissingRequiredArgument, TooManyValues,
@@ -517,10 +620,16 @@ mod tests {
             (&["export", "a", "-o", "b", "--scale", "0"], ValueValidation),
             (&["export", "a", "-o", "b", "--scale", "-3"], ValueValidation),
             (&["export", "a", "-o", "b", "--scale", "65"], ValueValidation),
+            (&["export", "a", "-o", "b", "--scale", "2xx"], ValueValidation),
+            (&["render", "a", "-o", "b", "--scale", "2xxx"], ValueValidation),
             (&["export", "a", "-o", "b", "--bleed", "lots"], ValueValidation),
             (&["export", "a", "-o", "b", "--bleed", "3in"], ValueValidation),
             (&["export", "a", "-o", "b", "--vd-compat", "sloppy"], ValueValidation),
             (&["export", "a", "-o", "b", "--format", "bmp"], ValueValidation),
+            (&["export", "a", "-o", "b", "--layout", "windows"], ValueValidation),
+            // A layout picks the format and the scales itself.
+            (&["export", "a", "-o", "b", "--layout", "ios", "--format", "svg"], ArgumentConflict),
+            (&["export", "a", "-o", "b", "--layout", "android", "--scale", "2"], ArgumentConflict),
             (&["export", "a", "-o", "b", "--page", "A", "--page", "B"], ArgumentConflict),
             (&["perf", "--shapes", "lots"], UnknownArgument),
             (&["perf", "--layers", "10,x"], ValueValidation),

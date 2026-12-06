@@ -1,7 +1,7 @@
 use super::handles::{handle_at, label_at, locked_in, on_corner_square, resize_cursor, selected_end_at};
 use super::{
-    Cursor, Document, Gesture, NodeId, NodeKind, Overlay, PenCursor, Point, PointerEvent, PointerKind, Rect, Result, Session, ToolId, at_45_degrees,
-    frame_at, json, select_target,
+    Cursor, Document, Gesture, NodeId, NodeKind, Overlay, PEN_STEP, PenCursor, Point, PointerEvent, PointerKind, Rect, Result, Session, ToolId,
+    at_angle_step, frame_at, json, select_target,
 };
 
 impl Session {
@@ -38,20 +38,51 @@ impl Session {
     /// (its children), or the focus view's frame.
     pub(crate) fn marquee_within(&self, p: Point) -> Result<Option<NodeId>> {
         let (doc, page) = (self.doc()?, self.page()?);
-        let within = frame_at(doc, page, p, &[]).filter(|f| doc.node(*f).is_some_and(|n| n.parent == Some(page)));
-        let within = within.filter(|f| doc.world_bounds(*f).is_some_and(|b| b.contains(p)));
+        let deepest = frame_at(doc, page, p, &[]).filter(|f| doc.world_bounds(*f).is_some_and(|b| b.contains(p)));
+        let mut chain = deepest.map(|f| doc.ancestors(f)).unwrap_or_default();
+        chain.reverse();
+        chain.extend(deepest);
+        let mut within = None;
+        for c in chain.into_iter().filter(|c| *c != page) {
+            let Some(n) = doc.node(c) else { break };
+            match &n.kind {
+                NodeKind::Section { contents_hidden: false } => within = Some(c),
+                k if k.is_frame_like() => {
+                    within = Some(c);
+                    break;
+                }
+                _ => break,
+            }
+        }
         Ok(self.ds()?.focused().or(within))
     }
 
+    fn marquee_root(&self, within: Option<NodeId>) -> Result<(NodeId, Option<NodeId>)> {
+        let (doc, page) = (self.doc()?, self.page()?);
+        Ok(match within.and_then(|w| doc.node(w)) {
+            Some(n) if matches!(n.kind, NodeKind::Section { .. }) => (n.id, None),
+            Some(n) => (n.parent.unwrap_or(page), Some(n.id)),
+            None => (page, None),
+        })
+    }
+
     /// The selection a marquee over page rect `r` makes from `base` (what was selected before):
-    /// the layers it touches (`deep`: nested ones too); `additive` (Shift) toggles them.
+    /// the layers it touches (`deep`: the layers wholly inside it, nested ones too); `additive`
+    /// (Shift) toggles them.
     pub(crate) fn marquee_selection(&self, r: Rect, within: Option<NodeId>, deep: bool, base: &[NodeId], additive: bool) -> Result<Vec<NodeId>> {
         let (doc, page) = (self.doc()?, self.page()?);
         let focused = self.ds()?.focused();
+        // A focused frame that is hidden or locked, or inside such a layer, offers nothing, as it
+        // does to a plain marquee, which walks from the page.
+        let open = |f: NodeId| std::iter::once(f).chain(doc.ancestors(f)).filter_map(|a| doc.node(a)).all(|n| n.visible && !n.locked);
         let mut hits = match (deep, focused) {
-            (true, _) => figcraft_doc::geometry::marquee_deep(doc, page, r),
+            (true, Some(f)) if !open(f) => Vec::new(),
+            (true, _) => figcraft_doc::geometry::marquee_deep(doc, focused.unwrap_or(page), r),
             (false, Some(f)) => figcraft_doc::geometry::marquee(doc, page, r, Some(f)),
-            (false, None) => figcraft_doc::geometry::marquee_select(doc, page, r, within),
+            (false, None) => {
+                let (root, start_inside) = self.marquee_root(within)?;
+                figcraft_doc::geometry::marquee_select(doc, root, r, start_inside)
+            }
         };
         if let Some(f) = focused {
             hits.retain(|h| *h != f && doc.is_ancestor(f, *h));
@@ -77,8 +108,11 @@ impl Session {
     }
 
     pub fn set_tool(&mut self, t: ToolId) {
-        if self.tool.tool == ToolId::Pen && t != ToolId::Pen {
-            let _ = self.pen_finish();
+        if self.tool.tool == ToolId::Pen
+            && t != ToolId::Pen
+            && let Err(e) = self.pen_finish()
+        {
+            log::warn!("finishing the pen path on tool switch: {e}");
         }
         if !matches!(t, ToolId::Move | ToolId::Scale | ToolId::Hand) && self.ds().is_ok_and(|d| d.vector_edit.is_some()) {
             let _ = crate::vectoredit::end(self);
@@ -89,6 +123,7 @@ impl Session {
         }
         self.tool.tool = t;
         self.tool.gesture = Gesture::None;
+        self.tool.highlighter_preview = None;
         self.tool.pick_only = false;
         // The tool's cursor shows before the pointer moves.
         self.tool.overlay =
@@ -97,7 +132,9 @@ impl Session {
         if t == ToolId::ShapeBuilder {
             // Regions show straight away, before the pointer moves.
             let sel = self.selection();
-            let _ = crate::shapebuilder::arrangement(self, &sel);
+            if let Err(e) = crate::shapebuilder::arrangement(self, &sel) {
+                log::warn!("shape builder regions: {e}");
+            }
         }
         if let Ok(ds) = self.ds_mut() {
             if !matches!(t, ToolId::Text | ToolId::TextOnPath | ToolId::Move) {
@@ -119,6 +156,7 @@ impl Session {
     /// as Escape does; the UI calls it when Dev Mode starts, where nothing may move.
     pub fn drop_gesture(&mut self) -> Result<()> {
         self.tool.gesture = Gesture::None;
+        self.tool.highlighter_preview = None;
         self.cancel_interaction()
     }
 
@@ -136,6 +174,11 @@ impl Session {
         }
         let tool = self.acting_tool();
         let edits = matches!(tool, ToolId::Move | ToolId::Scale) && !self.tool.dev_mode;
+        // Presses with another tool don't record the selection: the ones from before them aren't
+        // this double-click's.
+        if ev.kind == PointerKind::Down && !matches!(tool, ToolId::Move | ToolId::Scale) {
+            self.tool.selections_before_last_two_presses = Default::default();
+        }
         if edits && self.origin_pointer(ev)? {
             return Ok(());
         }
@@ -155,6 +198,9 @@ impl Session {
                     }
                     // A click on the canvas deselects a ruler guide (the UI selects guides itself).
                     self.ds_mut()?.guide = None;
+                    let now = self.ds()?.selection.clone();
+                    let [_, last] = std::mem::take(&mut self.tool.selections_before_last_two_presses);
+                    self.tool.selections_before_last_two_presses = [last, Some((ev.p(), now))];
                     self.move_down(ev)
                 }
                 ToolId::Hand => {
@@ -251,13 +297,16 @@ impl Session {
             None
         };
         self.tool.overlay.shape_hover = shape_hover;
+        if shape_hover == Some(crate::shape_handles::ShapeHandle::FontSize) {
+            cursor = Cursor::Resize(90.0);
+        }
         if matches!(tool, ToolId::Move | ToolId::Scale) && on_edited {
             cursor = Cursor::Text;
         } else if matches!(tool, ToolId::Move | ToolId::Scale) && arc_hover.is_none() && shape_hover.is_none() {
             if let Some(h) = handle_at(&doc, &sel, ev.p(), ev.zoom).filter(|_| !self.tool.dev_mode) {
                 cursor = resize_cursor(&doc, &sel, h);
             } else {
-                let leaf = self.hit(&doc, page, ev.p(), ev.tol() * 2.0);
+                let leaf = self.hit_pick(&doc, page, ev.p(), ev.tol() * 2.0, ev.cmd);
                 if leaf.and_then(|l| crate::widgets::target_at(&doc, l, ev.p())).is_some() {
                     cursor = Cursor::Pointer;
                 }
@@ -292,6 +341,9 @@ impl Session {
         if tool == ToolId::Move && !self.tool.dev_mode && on_handle {
             cursor = Cursor::Grab;
         }
+        if let Some(b) = crate::board_table::border_at(&doc, &sel, ev.p(), ev.zoom).filter(|_| tool == ToolId::Move && !self.tool.dev_mode) {
+            cursor = Cursor::Resize(if b.column { 0.0 } else { 90.0 });
+        }
         self.tool.overlay.measure_box = measure_box;
         self.tool.overlay.cursor = cursor;
         if tool == ToolId::Pen {
@@ -301,7 +353,7 @@ impl Session {
             self.tool.overlay.cursor = Cursor::Pen(self.pen_cursor(&doc, &sel, to, ev.zoom));
             if let Some((last, _, out)) = self.tool.pen.as_ref().and_then(|pen| pen.points.last()) {
                 // With Shift the band ends where a click puts the point (#970).
-                let to = if ev.shift { at_45_degrees(*last, to) } else { to };
+                let to = if ev.shift { at_angle_step(*last, to, PEN_STEP) } else { to };
                 self.tool.overlay.rubber = Some([last.x, last.y, to.x, to.y]);
                 self.tool.overlay.rubber_handle = (out.hypot() > 0.0).then_some([last.x + out.x, last.y + out.y]);
             }

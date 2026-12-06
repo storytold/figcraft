@@ -9,9 +9,12 @@
 //! only the ideas, no text or assets from it.
 
 mod audit;
+pub mod contrast;
 mod fix;
 mod rules;
 
+#[cfg(test)]
+mod contrast_tests;
 #[cfg(test)]
 mod tests;
 
@@ -56,6 +59,13 @@ pub fn specs() -> Vec<CommandSpec> {
             configure_cmd
         ),
         spec!(
+            "inspect.contrast",
+            "Check color contrast",
+            "{id, at?: character index (a text range's colour)} → {ratio, color, backdrop, text: normal|large|null (null: not a text layer), needed: {AA, AAA}, passes: {AA, AAA}}  the WCAG 2 contrast of a layer's fill, composited by its alpha and opacity, against the nearest solid colour behind it (a layer or the page); text needs 4.5 (AA) / 7 (AAA), large text 3 / 4.5, other layers 3:1; fails when that can't be told without guessing (a gradient, image or blend mode in the fills or behind the layer); changes nothing",
+            false,
+            contrast_cmd
+        ),
+        spec!(
             "design.rules",
             "List design rules",
             "{} → {rules: [{id, severity, fixable, description, presets}], presets: [{id, description}]}",
@@ -85,6 +95,30 @@ fn audit_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let modes = modes_arg("design.audit", p, s.doc()?)?;
     let limit = limit_arg("design.audit", p)?;
     Ok(audit::run(s.doc()?, &roots, &label, anchor, &path, min, filter.as_ref(), preset, modes, limit))
+}
+
+fn contrast_cmd(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "inspect.contrast";
+    let id = params::req_id(CMD, p, "id")?;
+    let at = match params::get(p, "at") {
+        None => None,
+        Some(v) => Some(v.as_u64().and_then(|v| usize::try_from(v).ok()).ok_or_else(|| bad(CMD, "`at` must be a character index"))?),
+    };
+    let doc = s.doc()?;
+    if doc.node(id).is_none() {
+        return Err(EngineError::NoNode(id));
+    }
+    let c = contrast::of_layer(doc, id, at).ok_or_else(|| {
+        bad(CMD, "no single solid colour to compare: the fill, or what is behind the layer, is a gradient, image, blend mode or mixed")
+    })?;
+    Ok(json!({
+        "ratio": contrast::floor_to(c.ratio, 2),
+        "color": c.color.to_css_hex(),
+        "backdrop": c.backdrop.to_css_hex(),
+        "text": c.large_text.map(|l| if l { "large" } else { "normal" }),
+        "needed": {"AA": c.needed(false), "AAA": c.needed(true)},
+        "passes": {"AA": c.passes(false), "AAA": c.passes(true)},
+    }))
 }
 
 fn fix_cmd(s: &mut Session, p: &Value) -> Result<Value> {

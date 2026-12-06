@@ -214,7 +214,7 @@ fn a_client_resuming_past_a_replaced_image_in_the_saved_log_catches_up() {
     let mut s = Server::new(base(), "", Limits::default());
     let mut a = join_as(&mut s, Access::Edit);
     let m = edit(&mut a, |d| {
-        d.images.insert("img1".into(), figcraft_doc::ImageData { bytes: std::sync::Arc::new(b"the first bytes".to_vec()), width: 2, height: 1 });
+        d.images.insert("img1".into(), figcraft_doc::ImageData::new(std::sync::Arc::new(b"the first bytes".to_vec()), 2, 1));
     });
     send(&mut s, a.id(), m, &mut [&mut a]);
     let r = resume_past(&s, &mut a, vec![crate::image_tests::put("img1", 2, 1, b"other bytes")], true);
@@ -228,7 +228,7 @@ fn add_image_layer(s: &mut Server, a: &mut Client) -> figcraft_doc::NodeId {
     let m = edit(a, |d| {
         let r = d.create(page, NodeKind::Rectangle, "R", 0.0, 0.0, 10.0, 10.0).unwrap();
         d.get_mut(r).unwrap().fills = vec![figcraft_color::Paint::image("img1", figcraft_color::ImageScaleMode::Fill)];
-        d.images.insert("img1".into(), figcraft_doc::ImageData { bytes: std::sync::Arc::new(b"the first bytes".to_vec()), width: 2, height: 1 });
+        d.images.insert("img1".into(), figcraft_doc::ImageData::new(std::sync::Arc::new(b"the first bytes".to_vec()), 2, 1));
         id = Some(r);
     });
     send(s, a.id(), m, &mut [a]);
@@ -303,7 +303,7 @@ fn a_resume_after_history_was_left_out_catches_up_with_the_snapshot() {
     let (key, bytes) = crate::image_tests::forged();
     state.snapshot.push(crate::image_tests::put(&key, 2, 1, bytes));
     let mut r = Server::restore(state, "", Limits::default()).unwrap();
-    assert!(matches!(catch_up_of(&mut r, &mut a), message::CatchUp::Snapshot(_)), "left out on restore");
+    assert!(matches!(catch_up_of(&mut r, &mut a), message::CatchUp::Snapshot(_) | message::CatchUp::DeltaSnapshot(_)), "left out on restore");
 
     // Left out on replay.
     let mut s = Server::new(base(), "", Limits::default());
@@ -312,7 +312,7 @@ fn a_resume_after_history_was_left_out_catches_up_with_the_snapshot() {
     let mut r = Server::restore(state.clone(), "", Limits::default()).unwrap();
     let batch = vec![crate::image_tests::put(&key, 2, 1, bytes)];
     r.replay(Journal::Accepted(message::Accepted { seq: state.seq + 1, author: a.id(), batch_id: 90, changes: batch })).unwrap();
-    assert!(matches!(catch_up_of(&mut r, &mut a), message::CatchUp::Snapshot(_)), "left out on replay");
+    assert!(matches!(catch_up_of(&mut r, &mut a), message::CatchUp::Snapshot(_) | message::CatchUp::DeltaSnapshot(_)), "left out on replay");
 }
 
 /// A restart that left nothing out keeps resuming clients on the cheaper delta.

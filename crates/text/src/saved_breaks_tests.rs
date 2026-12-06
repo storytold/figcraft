@@ -93,3 +93,20 @@ fn saved_breaks_leave_hard_breaks_and_bad_starts_alone() {
         assert_eq!(t.saved_breaks_for(w), None, "{junk:?}");
     }
 }
+
+#[test]
+fn a_saved_size_stops_applying_after_a_size_edit() {
+    let mut t = TextData { auto_resize: TextAutoResize::Height, ..TextData::new("One\nTwo") };
+    t.save_size(100.0, 40.0);
+    let mut painted = t.clone();
+    painted.style.link = Some("https://example.com".into());
+    assert_eq!(painted.saved_size_for(100.0), Some((100.0, 40.0)), "a link changes no size");
+    assert_eq!(t.saved_size_for(120.0), None, "another box width");
+    let mut spaced = t.clone();
+    spaced.paragraph_spacing = 8.0;
+    assert_eq!(spaced.saved_size_for(100.0), None, "paragraph spacing makes it taller");
+    let fixed = TextData { auto_resize: TextAutoResize::None, ..t.clone() };
+    assert_eq!(fixed.saved_size_for(100.0), None, "a fixed box has no auto size");
+    t.save_size(f64::NAN, 40.0);
+    assert_eq!(t.saved_size_for(100.0), None, "an unusable size");
+}

@@ -7,7 +7,7 @@ use crate::present_tests::{Ui, id, setup};
 
 const FILE_TAB: Pos2 = pos2(100.0, 20.0);
 
-fn click(u: &mut Ui, at: Pos2) {
+pub(crate) fn click(u: &mut Ui, at: Pos2) {
     u.button(at, true);
     u.button(at, false);
     u.frame(vec![]);
@@ -17,7 +17,7 @@ fn tabs(u: &Ui) -> Value {
     u.app.inspect()["presentTabs"].clone()
 }
 
-fn presenting(u: &Ui) -> bool {
+pub(crate) fn presenting(u: &Ui) -> bool {
     u.app.inspect()["presenting"] == json!(true)
 }
 
@@ -39,7 +39,7 @@ fn click_label(u: &mut Ui, label: &str) {
 }
 
 /// The presenter bar's Options button: it has no label, and sits right of Show comments.
-fn open_options(u: &mut Ui) {
+pub(crate) fn open_options(u: &mut Ui) {
     let all = nodes(u);
     let comments = all.iter().find(|n| n.label() == Some("Show comments (Shift+C)")).unwrap().bounds().unwrap();
     let options = all
@@ -205,4 +205,15 @@ fn renaming_the_file_or_the_page_renames_the_tab() {
     u.run("file.close", json!({"index": 0, "force": true}));
     u.frame(vec![]);
     assert_eq!(tabs(&u)[0]["name"], "Playground - Calendar", "the names stay when the file closes");
+}
+
+#[test]
+fn cmd_w_closes_the_presentation_tab_and_leaves_its_file_open() {
+    let (mut u, a, ..) = setup();
+    u.run("proto.present", json!({"start": a}));
+    let k = |pressed| egui::Event::Key { key: Key::W, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::COMMAND };
+    u.frame(vec![egui::Event::PointerMoved(pos2(700.0, 500.0)), k(true), k(false)]);
+    assert_eq!((presenting(&u), tabs(&u)), (false, json!([])));
+    assert_eq!(u.app.session.docs.len(), 1, "the file stays open");
+    assert!(!u.app.ui.home, "back to its file");
 }

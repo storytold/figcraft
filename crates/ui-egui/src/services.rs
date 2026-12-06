@@ -1,9 +1,15 @@
 use super::{Arc, FigApp, Future, PathBuf, Pin, Session, Value, Wake, i18n, json};
+use figcraft_engine::cmd::file::FileSnapshot;
 
 pub const MAX_CLIPBOARD_PNG_BYTES: usize = 256 * 1024 * 1024;
 
 /// Platform services the app crate provides (file dialogs, clipboard, URLs).
 pub trait Services {
+    /// Where the in-app agent keeps `agents.json` (its providers and API keys): the app's
+    /// settings folder on the desktop. `None` in the browser, which keeps no keys.
+    fn agent_config_path(&self) -> Option<std::path::PathBuf> {
+        None
+    }
     fn pick_open(&mut self, _title: &str, _exts: &[&str]) -> DialogFuture {
         Box::pin(std::future::ready(None))
     }
@@ -24,6 +30,14 @@ pub trait Services {
     fn download(&mut self, _name: &str, _bytes: &[u8]) -> bool {
         false
     }
+    /// Hand a document's own file over (Save and Save As where the platform saves by downloads),
+    /// as [`download`](Self::download) does. `file` is the document as handed over, for a platform
+    /// whose host says only later whether it stored the file ([`Delivery::Pending`]); it then
+    /// calls [`FigApp::document_stored`](crate::FigApp::document_stored) with it, or
+    /// [`FigApp::document_not_stored`](crate::FigApp::document_not_stored).
+    fn deliver_document(&mut self, name: &str, bytes: &[u8], _file: FileSnapshot) -> Delivery {
+        if self.download(name, bytes) { Delivery::Saved } else { Delivery::Refused }
+    }
     /// The document file a host page opened, where the app runs inside one (the browser's host
     /// mode): a Save of that document keeps this name instead of the document's own.
     fn host_file(&self) -> Option<String> {
@@ -39,12 +53,22 @@ pub trait Services {
     fn clipboard_get_text(&mut self) -> Option<String> {
         None
     }
+    /// The system clipboard's text, read without holding up the window: a command that brings no
+    /// paste event (Paste to replace) reads it here. The browser can't read it any other way, and
+    /// where a read waits on the app that copied, that app can be this one.
+    fn clipboard_read_text(&mut self) -> TextFuture {
+        Box::pin(std::future::ready(Ok(self.clipboard_get_text())))
+    }
     fn clipboard_get_html(&mut self) -> Option<String> {
         None
     }
     fn clipboard_set_png(&mut self, _w: u32, _h: u32, _rgba: &[u8]) {}
     /// An image on the system clipboard as (width, height, straight RGBA).
     fn clipboard_get_image(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+        None
+    }
+    /// One supported raster image copied as a file, separate from its clipboard icon or filename.
+    fn clipboard_image_file(&mut self) -> Option<PathBuf> {
         None
     }
     fn clipboard_get_png(&mut self) -> Option<Vec<u8>> {
@@ -59,9 +83,19 @@ pub trait Services {
     /// Show the file at `path` in the platform's file manager (Finder, Explorer), selected where the
     /// platform can.
     fn reveal_path(&mut self, _path: &std::path::Path) {}
+    /// Open the image file at `path` in PhotoCraft; false when PhotoCraft can't be started (not
+    /// installed, or a platform that starts no other apps).
+    fn open_in_photocraft(&mut self, _path: &std::path::Path) -> bool {
+        false
+    }
     /// The system asks for reduced motion (its accessibility setting).
     fn reduce_motion(&self) -> bool {
         false
+    }
+    /// The canvas may hide the system pointer under a cursor it draws. Not where the pointer
+    /// wouldn't come back (Wayland without a cursor theme, #1578): it stays beside the drawing.
+    fn can_hide_pointer(&self) -> bool {
+        true
     }
     /// The system asks for the dark interface (the freedesktop colour scheme): for platforms whose
     /// windowing stack doesn't report a theme (winit gives none on Linux and the BSDs).
@@ -73,6 +107,9 @@ pub trait Services {
     /// Keep the preferences now (the installed plugins or their settings changed), as the app
     /// does when it quits.
     fn save_prefs(&mut self, _prefs: &figcraft_engine::Prefs) {}
+    /// A restore of the last session begins (`on`) or has settled: the app keeps a mark meanwhile,
+    /// so a crash on the way starts the next run without restoring.
+    fn restoring(&mut self, _on: bool) {}
     /// The OS or browser language as a tag ("es-ES"), for the "system" language preference.
     fn system_language(&self) -> Option<String> {
         None
@@ -93,7 +130,23 @@ pub trait Services {
     fn ask_for_local_fonts(&mut self) {}
 }
 
+/// How handing a document's own file over went ([`Services::deliver_document`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// The file arrived: the document is saved.
+    Saved,
+    /// The file is on its way to a host that answers once it stored it or couldn't: the document
+    /// keeps its unsaved changes until then.
+    Pending,
+    /// Nothing was delivered.
+    Refused,
+}
+
 pub type DialogFuture = Pin<Box<dyn Future<Output = Option<PathBuf>>>>;
+
+/// The clipboard's text once it's read ([`Services::clipboard_read_text`]): `Ok(None)` when it
+/// holds none, `Err` when it couldn't be read (the browser was refused, the read timed out).
+pub type TextFuture = Pin<Box<dyn Future<Output = Result<Option<String>, ()>>>>;
 
 /// A picked file's name and contents ([`Services::pick_open_contents`]); `None` when the picker
 /// was cancelled, `Err` with what to tell the user when the file couldn't be read.
@@ -134,17 +187,28 @@ pub fn unreadable(name: &str) -> String {
     i18n::trf("Couldn't read {name}.", &[("name", &name)])
 }
 
+/// Why a document handed to a page hosting the browser build counts as not saved when the page
+/// never answered: it waited `secs` seconds.
+pub fn save_unconfirmed(secs: usize) -> String {
+    i18n::trn("the page hosting FigCraft didn't confirm it within {n} seconds", secs, &[])
+}
+
+/// Why a document handed to a page hosting the browser build counts as not saved when the page
+/// sent another file to open before answering.
+pub fn save_forgotten_on_open() -> String {
+    i18n::tr("the page hosting FigCraft opened another file before confirming it").to_string()
+}
+
 /// What the page says once the browser build stopped on an internal error (in the browser a panic
-/// ends the page): `unsaved` files had unsaved changes and `kept` of them fitted in its storage.
-pub fn browser_stopped(unsaved: usize, kept: usize) -> String {
-    let next = if unsaved == 0 {
-        i18n::tr("Reload the page to start again.")
-    } else if kept >= unsaved {
-        i18n::tr("Reload the page to get your unsaved files back.")
-    } else if kept == 0 {
-        i18n::tr("Your unsaved files were too large for the browser to keep.")
-    } else {
-        i18n::tr("Reload the page to get back the unsaved files the browser had room for.")
+/// ends the page): `unsaved` files had unsaved changes and `kept` of them fitted in its storage
+/// (`None`: the page keeps no copies, as in host mode).
+pub fn browser_stopped(unsaved: usize, kept: Option<usize>) -> String {
+    let next = match kept {
+        _ if unsaved == 0 => i18n::tr("Reload the page to start again."),
+        None => i18n::tr("Unsaved changes were not kept. Reload the page to start again."),
+        Some(kept) if kept >= unsaved => i18n::tr("Reload the page to get your unsaved files back."),
+        Some(0) => i18n::tr("Your unsaved files were too large for the browser to keep."),
+        Some(_) => i18n::tr("Reload the page to get back the unsaved files the browser had room for."),
     };
     format!("{} {next}", i18n::tr("FigCraft stopped because of an internal error."))
 }

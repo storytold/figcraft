@@ -101,6 +101,8 @@ mod directory_tests;
 #[cfg(test)]
 mod download_burst_tests;
 #[cfg(test)]
+mod dst_crash_tests;
+#[cfg(test)]
 mod hardening_tests;
 #[cfg(test)]
 mod idle_io_tests;
@@ -120,6 +122,10 @@ mod public_tests;
 mod server_tests;
 #[cfg(test)]
 mod store_tests;
+#[cfg(test)]
+mod team_library_tests;
+#[cfg(test)]
+mod team_publish_tests;
 #[cfg(test)]
 mod team_tests;
 #[cfg(test)]

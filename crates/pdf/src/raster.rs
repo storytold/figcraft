@@ -129,7 +129,10 @@ impl Exporter<'_> {
     /// The drop and inner shadows of node `id`, as images (the renderer's own shadows).
     pub(crate) fn shadows(&mut self, id: NodeId) -> Option<Shadows> {
         let doc = self.doc;
+        // As the renderer draws them: an unclipped frame's without their spread.
         let n = doc.node(id)?;
+        let cast = n.without_ignored_spread();
+        let n = cast.as_deref().unwrap_or(n);
         let world = doc.world_transform(id);
         let sc = world.determinant().abs().sqrt();
         let sc = if sc.is_finite() && sc > 0.0 { sc } else { 1.0 };

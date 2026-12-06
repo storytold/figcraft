@@ -17,7 +17,9 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
-use figcraft_engine::live::{Access, PEOPLE, Role, SessionId, Share, Signal, Status, TOO_LARGE_TO_JOIN, Via, initials, parse_color, presence_page};
+use figcraft_engine::live::{
+    Access, Live, PEOPLE, Role, SessionId, Share, Signal, Status, TOO_LARGE_TO_JOIN, Upload, Via, initials, parse_color, presence_page,
+};
 use serde_json::{Value, json};
 
 use crate::FigApp;
@@ -708,6 +710,13 @@ pub fn share_popover(app: &mut FigApp, anchor: &egui::Response) {
             if !line.is_empty() {
                 widgets::label(ui, &line, col);
             }
+            if let Some((text, done)) = upload_status(app.session.live()) {
+                widgets::label(ui, &text, t.text_secondary);
+                if let Some(done) = done {
+                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 4.0), Sense::hover());
+                    paint_upload_bar(ui.painter(), r, Some(done), &t);
+                }
+            }
             match (&status, role, &share) {
                 (Status::Off | Status::Failed { .. }, ..) => start_ui(app, ui, &t),
                 (Status::Live, _, Some(share)) if share.links.is_none() => private_ui(app, ui, &t, share),
@@ -722,6 +731,63 @@ pub fn share_popover(app: &mut FigApp, anchor: &egui::Response) {
             ui.close();
         }
     });
+}
+
+/// How long your changes are on their way before their tab shows it: a quick round trip shows
+/// nothing.
+const UPLOAD_QUIET: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What the upload of your changes in `live` shows: its line, and how far its bytes are when the
+/// app measures them. `None`: nothing of yours goes to a server.
+pub fn upload_status(live: &Live) -> Option<(String, Option<f32>)> {
+    let when = live.confirmed_at.map(|at| crate::home::home_recents::ago(figcraft_engine::cmd::comment::now_secs(), at));
+    Some(match live.upload()? {
+        Upload::Preparing => (tr("Preparing the upload…").into(), None),
+        Upload::Uploading { sent, total } => {
+            let percent = sent.saturating_mul(100) / total.max(1);
+            let args: [(&str, &dyn std::fmt::Display); 3] =
+                [("sent", &crate::dialogs::plugins_ui::size(sent)), ("total", &crate::dialogs::plugins_ui::size(total)), ("percent", &percent)];
+            (trf("Uploading {sent} of {total} ({percent}%)", &args), Some(sent as f32 / total.max(1) as f32))
+        }
+        Upload::Waiting { changes: 0 } => (tr("Waiting for the server to confirm…").into(), None),
+        Upload::Waiting { changes } => (trn("Waiting for the server to confirm {n} changes…", changes, &[]), None),
+        Upload::Saved => match when {
+            Some(when) => (trf("All changes saved to the server {when}", &[("when", &when)]), None),
+            None => (tr("All changes saved to the server").into(), None),
+        },
+        Upload::Retrying { changes, .. } if changes > 0 => (trn("{n} changes not saved to the server yet", changes, &[]), None),
+        // The status line says what went wrong; this says what the server last had.
+        Upload::Retrying { .. } | Upload::Failed { .. } => (trf("Last saved to the server {when}", &[("when", &when?)]), None),
+    })
+}
+
+/// What document `uid`'s tab shows of its changes on their way to the server ([`upload_status`]),
+/// once they have been for a moment. Asks for a frame when it is about to show.
+pub fn tab_upload(app: &FigApp, ctx: &egui::Context, uid: u64) -> Option<(String, Option<f32>)> {
+    let live = app.session.live_of(uid);
+    let on_way = live.doc_uid == Some(uid) && matches!(live.upload()?, Upload::Preparing | Upload::Uploading { .. } | Upload::Waiting { .. });
+    let waited = live.unconfirmed_for().filter(|_| on_way)?;
+    if waited < UPLOAD_QUIET {
+        ctx.request_repaint_after(UPLOAD_QUIET - waited);
+        return None;
+    }
+    upload_status(live)
+}
+
+/// A tab's `label` with what [`tab_upload`] says, when it says something.
+pub fn with_upload(label: String, upload: Option<&(String, Option<f32>)>) -> String {
+    match upload {
+        Some((text, _)) => format!("{label}. {text}"),
+        None => label,
+    }
+}
+
+/// A thin progress bar in `r`: filled as far as `done` (0..=1), or whole and quieter when the
+/// stage can't be measured.
+pub fn paint_upload_bar(painter: &egui::Painter, r: Rect, done: Option<f32>, t: &Tokens) {
+    painter.rect_filled(r, CornerRadius::same(2), t.hover);
+    let (w, col) = done.map_or((r.width(), t.text_secondary), |d| (r.width() * d.clamp(0.0, 1.0), ACCENT));
+    painter.rect_filled(Rect::from_min_size(r.min, vec2(w, r.height())), CornerRadius::same(2), col);
 }
 
 fn people_count(others: usize) -> String {
@@ -1048,9 +1114,11 @@ fn private_ui(app: &mut FigApp, ui: &mut Ui, t: &Tokens, share: &Share) {
         app.run_background(&ui.ctx().clone(), SHARE, json!({"via": "online"}), Box::new(|_, _, _| {}));
     }
     // Whoever published it without the server's key holds its owner token (in this session, or
-    // recorded with their online files): they can remove it.
+    // recorded with their online files), and with the key the address carries it goes as the
+    // server's operator: either can remove it.
     let removable = app.session.live().published.clone().map(|p| (share.server.clone(), p.file)).filter(|(server, file)| {
-        app.session.live().published.as_ref().is_some_and(|p| p.owner.is_some())
+        has_key(server)
+            || app.session.live().published.as_ref().is_some_and(|p| p.owner.is_some())
             || app.session.prefs.online_files.iter().any(|f| f.file == *file && figcraft_engine::online::same_server(&f.server, server))
     });
     join_and_advanced(app, ui, t, |app, ui, t| {
@@ -1374,8 +1442,17 @@ pub fn join_dialog(app: &mut FigApp, ctx: &egui::Context) {
 /// Open the Publish to server dialog for the open file, with the last address used this run in
 /// it (the server in Preferences is what Share ▸ Online uses: this dialog is for another one).
 pub fn open_publish(app: &mut FigApp) {
-    let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_default();
-    app.ui.live.publish = Some(PublishForm { server: app.ui.live.last_server.clone(), name, info: None });
+    let server = app.ui.live.last_server.clone();
+    open_publish_to(app, server, "");
+}
+
+/// Open the Publish to server dialog for the open file addressed to `server`, named `name` (empty:
+/// the file's own name). A hosting page asks for this (`figcraft:publish` in the browser build):
+/// the user still reads the dialog and presses Publish.
+pub fn open_publish_to(app: &mut FigApp, server: String, name: &str) {
+    let name = Some(name.trim()).filter(|n| !n.is_empty()).map(str::to_string);
+    let name = name.or_else(|| app.session.doc().ok().map(|d| d.name.clone())).unwrap_or_default();
+    app.ui.live.publish = Some(PublishForm { server, name, info: None });
     app.ui.live.focus_publish = true;
 }
 

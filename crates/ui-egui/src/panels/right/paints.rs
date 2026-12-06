@@ -1,8 +1,10 @@
+use figcraft_doc::geom::CornerStyle;
+
 use super::menu::{blend_menu, context_popup, menu_check, menu_item, menu_popup, preview_blend, row, row_context_menu, row_target};
-use super::stroke::stroke_settings;
+use super::stroke::settings_toggle;
 use super::{
     Align2, BlendMode, CornerRadius, Document, FIELD_H, FieldEdit, FigApp, Icon, Id, Lead, ListDrag, MaskType, Node, NodeId, NodeKind, Paint,
-    PaintKind, Rect, Sense, Stroke, StrokeAlign, StyleSlot, Tip, Tokens, Ui, Value, VariableType, common, icons, json, moved_index, pos2, regular,
+    PaintKind, Rect, Sense, StrokeAlign, StyleSlot, Tip, Tokens, Ui, Value, VariableType, common, icons, json, moved_index, pos2, regular,
     removed_index, style_picker, tr, trf, vec2, widgets,
 };
 use crate::property_rows::PropertyKind;
@@ -93,6 +95,27 @@ pub(super) fn appearance(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[N
         }
     });
     if smooth_ok && ui.data(|d| d.get_temp::<bool>(Id::unique("indep_corners"))).unwrap_or(false) {
+        if indep_ok {
+            let style = common(doc, sel, |n| n.corners.style);
+            let label = |style| match style {
+                CornerStyle::Round => tr("Round|corner"),
+                CornerStyle::Chamfer => tr("Chamfered|corner"),
+                CornerStyle::Concave => tr("Concave|corner"),
+                CornerStyle::Notch => tr("Notched|corner"),
+            };
+            widgets::sublabels(ui, tr("Corner style"), None);
+            row(ui, 32.0, |ui| {
+                let resp = widgets::dropdown(ui, style.map(label).unwrap_or(tr("Mixed")), col * 2.0 + 8.0, Some(Icon::CornerRadius));
+                menu_popup(&resp).show(|ui| {
+                    for choice in [CornerStyle::Round, CornerStyle::Chamfer, CornerStyle::Concave, CornerStyle::Notch] {
+                        if menu_check(ui, style == Some(choice), label(choice), "") {
+                            app.set_props(&ids, json!({"cornerStyle": choice}));
+                            ui.close();
+                        }
+                    }
+                });
+            });
+        }
         let radii = common(doc, sel, |n| n.corners.radii);
         // `k` indexes `radii` ([top left, top right, bottom right, bottom left]); the fields sit
         // where their corners are: top left, top right / bottom left, bottom right.
@@ -121,15 +144,18 @@ pub(super) fn appearance(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[N
                 }
             });
         }
-        let sm = common(doc, sel, |n| n.corners.smoothing * 100.0);
-        widgets::sublabels(ui, tr("Corner smoothing"), None);
-        row(ui, 32.0, |ui| {
-            let e = widgets::number_field(ui, Id::unique("smoothing"), Lead::Icon(Icon::CornerSmoothing, tr("Corner smoothing")), sm, "%", col, 1.0);
-            app.field(&ids, "cornerSmoothing", e, |v| json!((v / 100.0).clamp(0.0, 1.0)));
-            if widgets::button(ui, tr("iOS"), false, true).on_hover_text(tr("Set corner smoothing to 60%")).clicked() {
-                app.set_props(&ids, json!({"cornerSmoothing": 0.6}));
-            }
-        });
+        if crate::selection_cache::every(doc, sel, |n| n.corners.style.is_round()) {
+            let sm = common(doc, sel, |n| n.corners.smoothing * 100.0);
+            widgets::sublabels(ui, tr("Corner smoothing"), None);
+            row(ui, 32.0, |ui| {
+                let e =
+                    widgets::number_field(ui, Id::unique("smoothing"), Lead::Icon(Icon::CornerSmoothing, tr("Corner smoothing")), sm, "%", col, 1.0);
+                app.field(&ids, "cornerSmoothing", e, |v| json!((v / 100.0).clamp(0.0, 1.0)));
+                if widgets::button(ui, tr("iOS"), false, true).on_hover_text(tr("Set corner smoothing to 60%")).clicked() {
+                    app.set_props(&ids, json!({"cornerSmoothing": 0.6}));
+                }
+            });
+        }
     }
     let blend = common(doc, sel, |n| n.blend);
     let show_blend = ui.data(|d| d.get_temp::<bool>(Id::unique("blend_open"))).unwrap_or(false)
@@ -309,7 +335,9 @@ fn range_fill(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId, start: 
 
 /// Draw a selected-text range fill, or the fill/stroke paint rows with add, style, reorder,
 /// stroke align/weight, per-side weights and advanced stroke settings.
-pub(super) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], fills: bool) {
+/// `keyframe` is the layer whose motion keys this list (Motion mode): the first solid paint's row
+/// then shows its colour at the playhead and carries a keyframe diamond. `None` in the Design panel.
+pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], fills: bool, keyframe: Option<NodeId>) {
     if fills
         && let Some((id, a, b)) = figcraft_engine::textedit::selected_range(&app.session)
         && a < b
@@ -342,11 +370,11 @@ pub(super) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
     let (clicked, header) = widgets::section_header_resp(ui, title, &buttons, empty);
     if let Some(i) = clicked {
         if buttons.get(i).is_some_and(|(icon, _)| *icon == Icon::Plus) {
-            // The new paint goes on top; open its picker. A mixed selection has no one index to edit.
-            if app.run(if fills { "fill.add" } else { "stroke.add" }, json!({"ids": ids})).is_some()
-                && let Some(l) = &list
-            {
-                app.open_picker(crate::colorpicker::PickerTarget::Paint { fills, index: l.len(), ids: ids.clone() }, Some(header.rect));
+            // The new paint goes on top and its picker opens; on a mixed selection it replaces every
+            // layer's paints, so the one paint they then share is edited across them all (#2973).
+            if app.run(if fills { "fill.add" } else { "stroke.add" }, json!({"ids": ids, "replace": list.is_none()})).is_some() {
+                let index = list.as_ref().map_or(0, |l| l.len());
+                app.open_picker(crate::colorpicker::PickerTarget::Paint { fills, index, ids: ids.clone() }, Some(header.rect));
             }
         } else {
             style_picker::open(app, ui, &ids, slot);
@@ -366,8 +394,11 @@ pub(super) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
         Some(l) => {
             // The last paint is on top: shown first. Rows drag to reorder.
             let mut drag = ListDrag::new(ui, if fills { "fills" } else { "strokes" });
+            // Only the first solid paint's colour is animatable.
+            let first_solid = l.iter().position(|p| matches!(p.kind, PaintKind::Solid { .. }));
             for (i, p) in l.iter().enumerate().rev() {
-                let r = paint_row(app, ui, &ids, i, p, fills, region);
+                let animated = keyframe.is_some() && first_solid == Some(i);
+                let r = paint_row(app, ui, &ids, i, p, fills, region, keyframe, animated);
                 if drag.row_clicked(ui, i, r, r, || paint_label(p)) {
                     crate::property_rows::click(app, if fills { PropertyKind::Fill } else { PropertyKind::Stroke }, i, &ids, r);
                 }
@@ -425,13 +456,6 @@ pub(super) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
                 field_w,
             );
             app.field_of(&ids, "strokeWeight", e, |n| n.stroke.weight, |v| json!(v.max(0.0)));
-            let adv_id = Id::unique("stroke_adv");
-            let open = ui.data(|d| d.get_temp::<bool>(adv_id)).unwrap_or(false);
-            let advanced = |ui: &mut Ui| {
-                if icons::button(ui, Icon::Dots, 24.0, open, tr("Advanced stroke")).clicked() {
-                    ui.data_mut(|d| d.insert_temp(adv_id, !open));
-                }
-            };
             if sided {
                 // The two buttons are one group on the row's right edge: 24 each, 4 between them.
                 widgets::tight_end(ui, |ui| {
@@ -452,15 +476,19 @@ pub(super) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
                             }
                         }
                     });
-                    advanced(ui);
+                    // The advanced stroke settings (style, width profile, join, brush) open in
+                    // their own popover off this button.
+                    settings_toggle(app, ui);
                 });
             } else {
-                advanced(ui);
+                settings_toggle(app, ui);
             }
         });
         // Per-side weights, two to a row (like the corner radii) so a bound variable's name fits:
-        // each side binds to a number variable on its own.
-        if let Some(sides) = common(doc, sel, |n| n.stroke.sides).flatten() {
+        // each side binds to a number variable on its own. Only kinds the canvas draws them on show them.
+        if let Some(sides) = common(doc, sel, |n| n.stroke.sides).flatten()
+            && crate::selection_cache::every(doc, sel, |n| n.kind.has_independent_corners())
+        {
             let col = widgets::col_width(ui.available_width());
             let fields = ["T", "R", "B", "L"].into_iter().zip(figcraft_engine::cmd::props::STROKE_SIDES);
             for first in [0, 2] {
@@ -473,9 +501,6 @@ pub(super) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
                 });
             }
         }
-        if ui.data(|d| d.get_temp::<bool>(Id::unique("stroke_adv"))).unwrap_or(false) {
-            stroke_settings(app, ui, doc, sel);
-        }
     }
 }
 
@@ -483,53 +508,77 @@ pub(super) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
 /// One paint's row; `region`: a row of the regions selected in vector edit mode (#1875), which
 /// leaves out what belongs to the layer (its variable binding, the image crop). A click on its
 /// background highlights it for Cmd/Ctrl+C ([`crate::property_rows`]).
-fn paint_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, p: &Paint, fills: bool, region: bool) -> Rect {
+fn paint_row(
+    app: &mut FigApp,
+    ui: &mut Ui,
+    ids: &[NodeId],
+    i: usize,
+    p: &Paint,
+    fills: bool,
+    region: bool,
+    keyframe: Option<NodeId>,
+    animated: bool,
+) -> Rect {
     let t = Tokens::get(ui.ctx());
     let ids = ids.to_vec();
     let cmd = if fills { "fill.set" } else { "stroke.set" };
     let kind = if fills { PropertyKind::Fill } else { PropertyKind::Stroke };
     let highlight = crate::property_rows::fill(app, kind, i, t.selected_row);
+    // Motion mode: the first solid paint shows its colour at the playhead and edits write a
+    // keyframe there (`AnimProperty::FillColor` / `StrokeColor`).
+    let prop = if fills { figcraft_doc::anim::motion::AnimProperty::FillColor } else { figcraft_doc::anim::motion::AnimProperty::StrokeColor };
+    let node = keyframe.and_then(|layer| app.session.doc().ok().and_then(|d| d.node(layer).cloned()));
+    let shown = node
+        .as_ref()
+        .filter(|_| animated)
+        .and_then(|n| figcraft_doc::anim::motion::value_at(n, prop, app.ui.motion.playhead_ms))
+        .and_then(|v| v.color());
+    // A tracked colour is edited by the diamond's field: the picker would write the static paint,
+    // which the animation overrides.
+    let tracked = node.as_ref().is_some_and(|n| animated && n.motion.track(prop).is_some());
+    // The swatch and the hex field show the evaluated colour, keeping the paint's own opacity,
+    // visibility and blend mode.
+    let display = shown.map_or_else(|| p.clone(), |c| Paint { kind: PaintKind::Solid { color: c }, ..p.clone() });
     let resp = row_target(ui, 32.0, highlight, |ui| {
-        let w = ui.available_width() - 60.0;
-        let (sresp, e) = widgets::paint_field(ui, Id::unique(("swatch", fills, i)), Id::unique(("pop", fills, i)), p, w, |child, text_r| {
+        let w = ui.available_width() - 60.0 - if animated { 32.0 } else { 0.0 };
+        let (sresp, e) = widgets::paint_field(ui, Id::unique(("swatch", fills, i)), Id::unique(("pop", fills, i)), &display, w, |child, text_r| {
             let r = child.max_rect();
             // The variable bound to this paint's colour (its key on the layers: `fill` or `fills/<i>/color`).
             let bound = app.session.doc().ok().filter(|_| !region).and_then(|d| {
                 let key = ids.first().and_then(|id| d.node(*id)).and_then(|n| figcraft_engine::cmd::lists::paint_binding_key(n, fills, i))?;
                 Some((key.to_string(), crate::variable_ui::bound_name(d, &ids, key)?))
             });
-            match &p.kind {
+            match &display.kind {
                 PaintKind::Solid { .. } if bound.is_some() => {
                     let (key, name) = bound.clone().unwrap_or_default();
-                    let chip = Rect::from_min_max(pos2(text_r.min.x - 2.0, r.min.y + 3.0), pos2(text_r.max.x - 20.0, r.max.y - 3.0));
-                    child.painter().rect_filled(chip, CornerRadius::same(4), t.hover);
-                    child.painter().rect_stroke(chip, CornerRadius::same(4), Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
-                    let short = name.rsplit('/').next().unwrap_or(&name).to_string();
-                    child.painter().with_clip_rect(chip.shrink2(vec2(5.0, 0.0))).text(
-                        pos2(chip.min.x + 5.0, r.center().y),
-                        Align2::LEFT_CENTER,
-                        short,
-                        regular(11.0),
-                        t.text,
-                    );
-                    let _ = child.interact(chip, Id::unique(("bound_paint", fills, i)), Sense::hover()).on_hover_text(&name);
-                    let dr = Rect::from_center_size(pos2(text_r.max.x - 9.0, r.center().y), vec2(18.0, 18.0));
-                    let dresp = child.interact(dr, Id::unique(("detach_paint", fills, i)), Sense::click()).tip(tr("Detach variable"));
-                    icons::paint(child.painter(), dr.shrink(3.0), Icon::Detach, t.icon_secondary);
-                    if dresp.clicked() {
-                        app.run("variable.bind", json!({"ids": ids, "field": key, "variable": null}));
+                    if crate::variable_ui::paint_chip(app, child, &ids, &key, &name, text_r, Id::unique(("bound_paint", fills, i))) {
+                        // The only paint opens the style picker the section's Styles button does (styles
+                        // and colour variables); one of several opens the variable picker for itself.
+                        let only = app.session.doc().ok().is_some_and(|d| {
+                            ids.iter().all(|id| d.node(*id).is_some_and(|n| if fills { n.fills.len() } else { n.strokes.len() } == 1))
+                        });
+                        if only {
+                            style_picker::open(app, child, &ids, if fills { StyleSlot::Fill } else { StyleSlot::Stroke });
+                        } else {
+                            crate::variable_ui::open(child, &ids, &key, VariableType::Color, text_r.left_bottom());
+                        }
                     }
                 }
                 PaintKind::Solid { color } => {
-                    if let Some(h) = widgets::text_field_inline(
-                        child,
-                        Id::unique(("hex", fills, i)),
-                        &color.to_hex(),
-                        text_r.shrink2(vec2(0.0, 4.0)),
-                        regular(11.0),
-                    ) && let Some(c) = figcraft_color::Color::from_hex_or_name(&h)
+                    let hex = shown.unwrap_or(*color).to_hex();
+                    if let Some(h) =
+                        widgets::text_field_inline(child, Id::unique(("hex", fills, i)), &hex, text_r.shrink2(vec2(0.0, 4.0)), regular(11.0))
+                        && let Some(c) = figcraft_color::Color::from_hex_or_name(&h)
                     {
-                        app.run(cmd, json!({"ids": ids, "index": i, "color": c.to_css_hex()}));
+                        // Motion mode keys the colour at the playhead instead of writing the static paint.
+                        match keyframe.filter(|_| animated) {
+                            Some(layer) => {
+                                crate::motion::inspector::commit_anim_value(app, layer, prop, figcraft_doc::anim::motion::AnimValue::Color(c))
+                            }
+                            None => {
+                                app.run(cmd, json!({"ids": ids, "index": i, "color": c.to_css_hex()}));
+                            }
+                        }
                     }
                 }
                 _ => {
@@ -546,7 +595,10 @@ fn paint_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, p: &Paint,
                 }
             }
         });
-        app.picker_control(crate::colorpicker::PickerTarget::Paint { fills, index: i, ids: ids.clone() }, &sresp);
+        // A tracked colour is edited by its keyframe diamond, so the swatch leaves the picker closed.
+        if !tracked {
+            app.picker_control(crate::colorpicker::PickerTarget::Paint { fills, index: i, ids: ids.clone() }, &sresp);
+        }
         match e {
             Some(FieldEdit::Set(v)) => {
                 app.run(cmd, json!({"ids": ids, "index": i, "opacity": (v / 100.0).clamp(0.0, 1.0)}));
@@ -599,6 +651,11 @@ fn paint_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, p: &Paint,
             ui.close();
         }
     });
+    if let Some(layer) = keyframe.filter(|_| animated) {
+        let area = Rect::from_min_max(pos2(r.max.x - 32.0, r.min.y), pos2(r.max.x, r.max.y));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        crate::motion::inspector::keyframe_diamond(app, &mut child, layer, prop, &t);
+    }
     r
 }
 

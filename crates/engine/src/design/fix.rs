@@ -154,8 +154,7 @@ fn apply_contrast(doc: &mut Document, id: NodeId) -> Option<bool> {
     }
     let fg = text_color(n, t)?;
     let bg = backdrop(doc, n)?;
-    let size = t.style.font_size;
-    let need = super::audit::contrast_needed(size, t.style.weight());
+    let need = super::contrast::needed(Some(super::contrast::large_text(t.style.font_size, t.style.weight())), false);
     let shown = |c: Color| shown_text(n, c, bg).contrast(bg);
     if shown(fg) >= need {
         return Some(false);
@@ -265,7 +264,7 @@ fn apply_radius(n: &mut Node, settings: &Settings) -> Option<bool> {
 /// Run `f` over a text layer's base style and its runs; true when any style changed.
 fn apply_text(n: &mut Node, f: fn(&mut TextStyle) -> bool) -> Option<bool> {
     let NodeKind::Text(t) = &mut n.kind else { return Some(false) };
-    let TextData { style, runs, .. } = t;
+    let TextData { style, runs, .. } = &mut **t;
     let mut changed = f(style);
     for run in runs {
         changed |= f(&mut run.style);

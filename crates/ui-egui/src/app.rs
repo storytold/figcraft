@@ -1,12 +1,12 @@
 use super::clock::{AUTO_SAVE_RETRY_SECS, AUTO_SAVE_SECS, AUTOSAVE_SECS, CJK_CHANGES, FrameClock, TOAST_SECS, ToastClock, repaint_in};
-use super::open::OPEN_EXTENSIONS;
+use super::open::open_extensions;
 use super::services::{DialogFuture, PickFuture, Picked, RepaintWaker, Services};
 use super::state::{LEFT_PANEL, LeftTab, MOBILE_STRIP, MobilePanel, NARROW_WIDTH, PANEL_DEFAULT, RIGHT_PANEL, RightTab, TitleBar, fit_panels};
 use super::{
     Arc, Done, FigApp, NodeId, OsStr, Path, PathBuf, PendingAck, PendingDialog, Poll, Session, TaskContext, UiState, Value, Waker, a11y, branch_ui,
     canvas, cjk, comments, cursors, dev_compare, dialogs, frame_stats, home, home_recents, i18n, icons, import_report, json, layers, live, menus,
-    missing_fonts, online, plugins_ui, present, render_worker, right, selection_spacing, shortcuts, style_picker, tabs, theme, toolbar, ui_scale,
-    updates_ui, variable_ui, versions, widgets, windows,
+    missing_fonts, motion, online, plugins_ui, present, render_worker, right, selection_spacing, shortcuts, style_picker, tabs, theme, toolbar,
+    ui_scale, updates_ui, variable_ui, versions, widgets, windows,
 };
 
 mod clipboard;
@@ -42,21 +42,31 @@ impl FigApp {
             field_focus: false,
             panels_unsaved: false,
             control_queue: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            async_control: crate::control_async::AsyncControl::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            chat: crate::chat::Chat::default(),
             control_waits: Default::default(),
             control_input: Vec::new(),
             frame_stats: frame_stats::FrameStats::default(),
             windows: windows::Windows::default(),
             window_requests: Vec::new(),
             waiting: Vec::new(),
+            monitors: Vec::new(),
+            restore: crate::restore::Restore::default(),
             pending_dialog: None,
             ui_context: None,
             automation_roots: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            agents: None,
             control_input_doc: None,
             control_synthetic: false,
             input_acks: Vec::new(),
             applied_acks: Vec::new(),
             applied_input: None,
             control_input_queued: false,
+            control_input_roots: None,
+            applied_roots: None,
             applied_frame: None,
             clock: FrameClock::default(),
             capture: crate::control::CaptureState::default(),
@@ -64,6 +74,8 @@ impl FigApp {
             ui_frame_stamp: None,
             ime: egui::ime_context::ImeContextTracker::new(),
             updates_rt: updates_ui::Runtime::default(),
+            framework_dialogs: craft_ui::dialog::DialogHost::new(),
+            framework_host: crate::framework::host(),
             #[cfg(test)]
             ime_observations: 0,
         }
@@ -96,17 +108,12 @@ impl FigApp {
         // Screen-reader and bidi language of the UI (fork E17).
         ctx.set_language(i18n::current().map(|l| l.code.to_string()));
         if !self.fonts_installed {
-            // Cmd/Ctrl+= / - / 0 zoom the canvas (view.zoomIn, view.zoomOut, view.zoom100): egui's
-            // own keyboard zoom would scale the whole interface on the same keys.
-            ctx.options_mut(|o| o.zoom_with_keyboard = false);
             // A double-click's window is the platform's (0.5 s, Windows' default), not egui's
             // stricter 0.3 s: a double-click the OS takes must enter a shape's points too.
             ctx.memory_mut(|m| m.options.input_options.max_double_click_delay = 0.5);
             theme::install_fonts(ctx, false, 0);
+            // The runtime lays this frame out again with them (`craft_ui::fonts::load`).
             self.fonts_installed = true;
-            // Installed fonts apply from the next frame; a child window draws on here, so ask for
-            // that frame (the root draws nothing on the frame it installs them).
-            ctx.request_repaint();
         } else if figcraft_text::system_fonts_scanned() {
             // Once the system fonts are indexed: faces for names in scripts the UI fonts lack, and
             // for each CJK script once something shows it.
@@ -121,15 +128,13 @@ impl FigApp {
         }
         // egui's zoom is for the whole app and multiplies each window's own system scale, so the
         // size is the same relative to every screen; the main window, whose size can hold a size
-        // back, sets it. The browser keeps its own zoom. Every window records its own plan (the
-        // Preferences warning and `ui.inspect` read it), from its own size.
+        // back, sets it: the runtime applies the main window's plan as the interface scale
+        // (`FigApp::before_input`). The browser keeps its own zoom. Every window records its own
+        // plan (the Preferences warning and `ui.inspect` read it), from its own size.
         {
             let window_px = ctx.content_rect().size() * ctx.pixels_per_point();
             let size = if cfg!(target_arch = "wasm32") { 1.0 } else { self.session.prefs.ui_scale };
             let plan = ui_scale::plan(size, ctx.native_pixels_per_point(), Some((window_px.x, window_px.y)));
-            if ctx.viewport_id() == egui::ViewportId::ROOT {
-                ctx.set_zoom_factor(plan.zoom);
-            }
             // A size that just changed (a key, Preferences, a command) draws at the new size from
             // the next frame: ask for it rather than wait for the next input.
             if plan != self.ui.ui_scale {
@@ -169,30 +174,18 @@ impl FigApp {
         }
         // Setup once per frame (pass 0), not once per pass and never on a logic-only tick.
         let stamp = (ctx.viewport_id(), ctx.cumulative_frame_nr());
-        let first = !self.fonts_installed;
         if ctx.current_pass_index() == 0 && self.ui_frame_stamp != Some(stamp) {
             self.ui_frame_stamp = Some(stamp);
             self.frame_stats.record(&ctx);
             self.ui_setup(&ctx);
-        }
-        if first && self.fonts_installed {
-            // New fonts apply from the next frame; draw nothing until then. Anything taken into
-            // this frame's (undrawn) input waits for the first drawn frame.
-            ctx.request_repaint();
-            if let Some(events) = self.applied_input.take() {
-                self.push_control_input(events);
-            }
-            self.input_acks.append(&mut self.applied_acks);
-            self.applied_frame = None;
-            self.control_synthetic = false;
-            // The next (drawn) frame ticks for itself in a direct harness.
-            self.logic_ticked = false;
-            self.observe_ime(&ctx, false);
-            return;
+            // The root `Ui` copied the style before the setup set this frame's theme: this pass
+            // draws with the theme it just set.
+            ui.set_style(ctx.global_style());
         }
         windows::begin(self, &ctx);
         let (files, prefs) = (self.session.docs.len(), self.session.prefs.clone());
         self.frame(ui);
+        windows::quit_key(&ctx);
         windows::settle(self, &ctx, files);
         if self.session.prefs != prefs {
             // This window too: a preference set during the frame (the interface size, the theme)
@@ -201,6 +194,7 @@ impl FigApp {
             windows::repaint_others(self, &ctx);
         }
         windows::show(self, &ctx);
+        crate::restore::keep(self, &ctx);
         // The injected batch was applied by the frame that took it. A discarded sizing pass keeps
         // its acknowledgement for the presented pass but never replays the input (its side effects
         // already happened and would otherwise duplicate).
@@ -223,10 +217,26 @@ impl FigApp {
     /// One frame of the window drawing now.
     pub(crate) fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // Before anything reads the keys: the window's Escape, which the runtime routes to no
+        // component while nothing has the keyboard, reaches FigCraft's handlers through egui.
+        crate::framework::return_window_escape(&ctx);
         // Bind this input batch before controls or pointer input can replace its composing
         // target/caret. Outgoing IME receipts run after mutation and cannot authorize it.
         let ime_input = shortcuts::ImeInputBaseline::capture(self);
         let t = theme::Tokens::get(&ctx);
+        // The agent's settings are read once, before the first frame lays out the panels: a
+        // window last left on the Agent tab opens on it.
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.chat.is_loaded() {
+            let path = self.services.agent_config_path();
+            self.chat.ensure_loaded(path);
+            if self.chat.agents.panel {
+                self.ui.left_tab = LeftTab::Agent;
+                self.ui.left_collapsed = false;
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::chat::shortcut(self, &ctx);
         // A field that had the keyboard when the frame began keeps its keys from the shortcuts
         // even if it lets go during the frame (Enter commits it), or as it began (egui drops the
         // focus on Escape before the frame, which cancels the field's edit and nothing else).
@@ -241,6 +251,9 @@ impl FigApp {
         crate::control::drain(self, &ctx);
         windows::requests(self, &ctx);
         selection_spacing::sync(self, &ctx);
+        let doc_uid = self.session.ds().ok().map(|d| d.uid);
+        let cur_sel = self.session.selection().to_vec();
+        widgets::update_selection_snapshot(&ctx, doc_uid, cur_sel);
         // Before any widget: the navigation keys (F6, Tab, arrows, Escape) move the keyboard.
         a11y::begin(self, &ctx, ui.scope_id());
         if self.ui.title_bar == TitleBar::Custom {
@@ -251,20 +264,29 @@ impl FigApp {
         }
         theme::set_doc_profile(&ctx, self.session.doc().map_or(figcraft_color::ColorProfile::Srgb, |d| d.color_profile));
         widgets::set_nudge(&ctx, self.session.prefs.nudge_small, self.session.prefs.nudge_big);
+        widgets::field_wheel::set_on(&ctx, self.session.prefs.wheel_steps_fields);
         self.sync_dev_mode();
         self.end_pen_outside_design();
         tabs::relink_presents(self);
-        tabs::tab_bar(self, ui);
+        // A window that only presents has no tabs to go to (crate::view_only).
+        let view_only = self.ui.view_only.is_some();
+        if !view_only {
+            tabs::tab_bar(self, ui);
+        }
         // Control/window work and this pass's physical tab click may have replaced the owner.
         // A shared field ID in that replacement must never consume the old commit marker.
         let field_save = shortcuts::revalidate_field_save(self, &ctx, field_save);
-        if self.ui.present.is_some() {
+        if self.ui.present.is_some() || view_only {
             // A close request can arrive while the presenter fills the window. Let its unsaved
             // changes dialog take Escape and draw above the player just as it does in the editor.
             dialogs::keys(self, &ctx);
-            present::show(self, ui);
+            if view_only {
+                crate::view_only::show(self, ui);
+            } else {
+                present::show(self, ui);
+            }
             dialogs::show(self, &ctx);
-            updates_ui::show(self, &ctx);
+            updates_ui::show(self, ui);
             // What went wrong while presenting (a widget's plugin failing) shows over it.
             self.toast_ui(&ctx);
             windows::requests(self, &ctx);
@@ -285,7 +307,7 @@ impl FigApp {
             }
             dialogs::keys(self, &ctx);
             dialogs::show(self, &ctx);
-            updates_ui::show(self, &ctx);
+            updates_ui::show(self, ui);
             self.toast_ui(&ctx);
             windows::requests(self, &ctx);
             shortcuts::clear_field_save_marker(&ctx);
@@ -307,20 +329,41 @@ impl FigApp {
         self.ui.narrow = narrow;
         // A narrow window shows the right panel when its button asks for it, a board's too.
         let right_open = (self.right_panel_shown(hidden) && !narrow && !right_minimized) || mobile == Some(MobilePanel::Right);
+        // A field left for the canvas commits as the panels draw, before the canvas takes the press.
+        canvas::release_fields_for_press(&ctx);
         // A highlighted fill, stroke or effect row goes with the panel it's in, before it draws.
         crate::property_rows::reconcile(self, &ctx, right_open);
         // A right-to-left UI language mirrors the window: the "left" rail and panel go on the
         // right, the "right" (Design) panel on the left. Their ids and widths stay as they are.
         let mirrored = self.ui.mirrored;
         let side = |start: bool, id: &'static str| if start != mirrored { egui::Panel::left(id) } else { egui::Panel::right(id) };
-        if !hidden && !minimized && (!narrow || mobile == Some(MobilePanel::Left)) {
+        // The Motion timeline docks at the bottom of the window, full width, above both side panels.
+        if !hidden && !narrow && self.ui.motion_open {
+            // The panel takes an exact size and its own top edge drags it. A shrunken window keeps
+            // a strip of canvas rather than eating it whole.
+            let tallest = (ui.available_height() - 160.0).max(motion::timeline::MIN_H);
+            let h = motion::timeline::height(&self.ui.motion).min(tallest);
+            self.ui.motion.timeline_h = h;
+            egui::Panel::bottom("motion_timeline")
+                .exact_size(h)
+                .resizable(false)
+                .frame(egui::Frame::NONE.fill(t.panel))
+                .show(ui, |ui| motion::timeline::panel(self, ui));
+        }
+        let rail_shown = !hidden && !minimized && (!narrow || mobile == Some(MobilePanel::Left));
+        if rail_shown && self.session.prefs.nav_bar_auto_hide {
+            self.nav_bar_peek(&ctx, ui.available_rect_before_wrap(), mirrored);
+        } else {
+            self.ui.nav_bar_out = false;
+        }
+        if rail_shown && !self.session.prefs.nav_bar_auto_hide {
             side(true, "left_rail")
                 .exact_size(layers::RAIL_WIDTH)
                 .resizable(false)
                 .frame(egui::Frame::NONE.fill(t.panel).stroke(egui::Stroke::new(1.0, t.border)))
                 .show(ui, |ui| {
                     a11y::region(&mut self.ui.nav, ui, a11y::Region::Layers, egui::accesskit::Role::Navigation, i18n::tr("Sidebar"));
-                    layers::rail(self, ui)
+                    layers::rail(self, ui);
                 });
         }
         // The panels are as wide as asked, less in a window too small for them and the canvas.
@@ -353,12 +396,18 @@ impl FigApp {
                         _ if self.ui.versions.open => i18n::tr("Version history"),
                         LeftTab::File => i18n::tr("Layers"),
                         LeftTab::Assets => i18n::tr("Assets"),
+                        LeftTab::Plugins => i18n::tr("Plugins"),
+                        LeftTab::Agent => i18n::tr("Agent"),
+                        LeftTab::Icons => i18n::tr("Icons"),
                     };
                     a11y::region(&mut self.ui.nav, ui, a11y::Region::Layers, egui::accesskit::Role::Pane, label);
                     layers::left_panel(self, ui)
                 });
         }
         self.ui.right_panel_rect = None;
+        // Set again only by a Design panel that draws the button, so another tab's press dismisses.
+        self.ui.layout_settings_button = None;
+        self.ui.stroke_settings_button = None;
         if right_open {
             if !narrow {
                 let (x, grows) = edge(ui, false, right_w);
@@ -373,6 +422,9 @@ impl FigApp {
                 .show(ui, |ui| {
                     let label = right_tab_label(self.ui.right_tab);
                     a11y::region(&mut self.ui.nav, ui, a11y::Region::Properties, egui::accesskit::Role::Pane, label);
+                    let doc_uid = self.session.ds().ok().map(|d| d.uid);
+                    let cur_sel = self.session.selection().to_vec();
+                    widgets::update_selection_snapshot(ui.ctx(), doc_uid, cur_sel);
                     right::right_panel(self, ui)
                 });
         }
@@ -417,6 +469,8 @@ impl FigApp {
             self.panels_unsaved = false;
             self.services.save_prefs(&self.session.prefs);
         }
+        // First: Escape during a drag in the Local variables window ends the drag, and nothing else.
+        crate::variables_panel::keys(self, &ctx);
         // Before the shortcuts: keys the hovered pane's prototype uses don't reach the editor, and
         // the arrows step through comment threads with the Comment tool.
         present::show_pane(self, &ctx);
@@ -424,15 +478,19 @@ impl FigApp {
         dev_compare::keys(self, &ctx);
         branch_ui::keys(self, &ctx);
         live::dialog_keys(self, &ctx);
+        super::shortcuts_panel::keys(self, &ctx);
         dialogs::keys(self, &ctx);
         shortcuts::handle_input(self, &ctx, typing, paste, ime_input, field_save);
         menus::popups(self, &ctx);
         variable_ui::picker(self, &ctx);
         style_picker::show(self, &ctx);
+        crate::component_panel::prop_edit_window(self, &ctx);
+        crate::layout_panel::show(self, &ctx);
+        crate::right::show_stroke_settings(self, &ctx);
         self.end_unwanted_text_preview(&ctx);
         self.end_pen_outside_design();
         dialogs::show(self, &ctx);
-        updates_ui::show(self, &ctx);
+        updates_ui::show(self, ui);
         // A scrub that changed speed (the pointer moved up or down) says so at the bottom.
         if let Some(notice) = ctx.data_mut(|d| d.remove_temp::<&'static str>(widgets::scrub_notice_id())) {
             self.toast(i18n::tr(notice));
@@ -451,6 +509,9 @@ impl FigApp {
         // changed), from the window with its file.
         let windows = &self.windows;
         self.session.live_sync_in(|uid| uid.map_or(0, |u| windows.of(u)) == windows.current);
+        if self.session.live_backlog() {
+            ctx.request_repaint();
+        }
         // The canvas editor's IME context is observed exactly once per pass, after every command
         // this pass ran (shortcuts, menus, dialogs, window requests and live sync). A focused panel
         // field or an open palette owns the platform IME instead; the early `home`/present paths
@@ -465,5 +526,41 @@ pub(crate) fn right_tab_label(tab: RightTab) -> &'static str {
         RightTab::Design => i18n::tr("Design"),
         RightTab::Prototype => i18n::tr("Prototype"),
         RightTab::Inspect => i18n::tr("Developer Mode"),
+    }
+}
+
+impl FigApp {
+    /// The page evaluated at the playhead while Motion is open, so the renderer previews the
+    /// animation. The result is cached per document revision, page and playhead: the renderer
+    /// recognises what it draws by the document's pointer, so an unchanged preview must hand back
+    /// the same one.
+    ///
+    /// The document in the session is never replaced: the canvas's input, hit tests, commands and
+    /// undo all see the real document, so a gesture that starts while the preview is on cannot
+    /// record evaluated values. Only the pixels are previewed.
+    pub(crate) fn preview_document(&mut self) -> Option<Arc<figcraft_doc::Document>> {
+        // The preview is a picture, not an edit: nothing it draws can reach the document.
+        if !self.ui.motion_open {
+            self.ui.motion.preview = None;
+            return None;
+        }
+        let (uid, revision, page) = {
+            let ds = self.session.ds().ok()?;
+            (ds.uid, ds.revision, ds.page)
+        };
+        let key = motion::Preview { uid, revision, page, playhead: self.ui.motion.playhead_ms.to_bits() };
+        if let Some((built, doc)) = &self.ui.motion.preview
+            && *built == key
+        {
+            return Some(doc.clone());
+        }
+        let doc = self.session.doc().ok()?;
+        if figcraft_doc::anim::motion::animated_nodes(doc, page).is_empty() {
+            self.ui.motion.preview = None;
+            return None;
+        }
+        let evaluated = Arc::new(figcraft_doc::anim::motion::evaluate(doc, page, self.ui.motion.playhead_ms));
+        self.ui.motion.preview = Some((key, evaluated.clone()));
+        Some(evaluated)
     }
 }

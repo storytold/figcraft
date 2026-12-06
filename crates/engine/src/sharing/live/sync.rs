@@ -39,10 +39,16 @@ impl Session {
     /// called `label`, or not undoable (`None`: also what changed it outside a command). Nothing
     /// while a gesture or preview shows, or inside a group (it syncs when the group ends).
     pub(crate) fn live_edit(&mut self, uid: u64, label: Option<&str>) {
-        let Some(ds) = self.docs.iter().find(|d| d.uid == uid) else { return };
-        let Some(live) = self.live.doc(uid) else { return };
+        let _ = self.live_edit_batch(uid, label);
+    }
+
+    /// Like [`live_edit`](Self::live_edit), returning the sent `ClientMsg::Changes` batch id when
+    /// one was produced.
+    pub(crate) fn live_edit_batch(&mut self, uid: u64, label: Option<&str>) -> Option<u64> {
+        let ds = self.docs.iter().find(|d| d.uid == uid)?;
+        let live = self.live.doc(uid)?;
         if live.hold > 0 || busy(ds) || live.synced.as_ref().is_some_and(|s| Arc::ptr_eq(s, &ds.doc)) {
-            return;
+            return None;
         }
         let (id, doc, synced) = (live.id, ds.doc.clone(), live.synced.clone());
         if self.live_read_only(uid).is_some() && !self.live_comment_edit(uid, &doc) {
@@ -50,16 +56,27 @@ impl Session {
             if let Some(s) = synced {
                 self.apply_remote(uid, s);
             }
-            return;
+            return None;
         }
-        let Some(live) = self.live.sessions.get_mut(&id) else { return };
-        let Some(client) = live.client.as_mut() else { return };
+        let live = self.live.sessions.get_mut(&id)?;
+        let client = live.client.as_mut()?;
         match client.edit_with(&doc, label) {
             Ok(msg) => {
+                let batch_id = match &msg {
+                    Some(figcraft_collab::ClientMsg::Changes { batch_id, .. }) => {
+                        live.last_batch = Some(*batch_id);
+                        Some(*batch_id)
+                    }
+                    _ => None,
+                };
                 live.synced = Some(doc);
                 self.live.send(id, msg);
+                batch_id
             }
-            Err(e) => self.live_fail(id, format!("Couldn't sync an edit: {e}")),
+            Err(e) => {
+                self.live_fail(id, format!("Couldn't sync an edit: {e}"));
+                None
+            }
         }
     }
 
@@ -90,7 +107,7 @@ impl Session {
         };
         let (u, r) = client.history_len();
         let did = if back { r > redo } else { u > undo };
-        let doc = Arc::new(client.document().clone());
+        let doc = super::events::with_own_library(&self.docs, uid, client.document().clone());
         if did {
             live.synced = Some(doc.clone());
         }
@@ -100,6 +117,12 @@ impl Session {
             self.apply_remote(uid, doc);
         }
         did
+    }
+
+    /// Whether others' batches are left over because a pass ran out of time: the next
+    /// [`live_poll`](Self::live_poll) takes more of them (the UI asks for another frame).
+    pub fn live_backlog(&self) -> bool {
+        self.live.sliced
     }
 
     /// Apply the server's batches that waited in session `id` (none while a gesture or preview
@@ -112,11 +135,60 @@ impl Session {
         }
         // Your own edits first: the client replays them over what others did.
         self.live_edit(uid, None);
-        let Some(live) = self.live.sessions.get_mut(&id) else { return };
-        let Some(client) = live.client.as_mut() else { return };
+        self.live_branches_sync(uid);
+        let waiting = {
+            let Some(live) = self.live.sessions.get_mut(&id) else { return };
+            std::mem::take(&mut live.deferred)
+        };
+        let mut waiting = waiting.into_iter();
+        let mut still_waiting = Vec::new();
         let mut out = Vec::new();
-        let mut waiting = std::mem::take(&mut live.deferred).into_iter();
+        let mut changed_main = false;
+        let started = web_time::Instant::now();
+        let mut processed = 0usize;
         while let Some(m) = waiting.next() {
+            // A branch event for a busy tab waits, unchanged, for the gesture there to end. It is
+            // not progress: counted as processed, a long run of them could cut every pass short
+            // with nothing applied, and the headless drain (`while live_poll && live_backlog`)
+            // would spin until that gesture ends, which only a later call can do.
+            if let ServerMsg::Branch(ev) = &m
+                && crate::branches::tab_of(self, uid, ev.id()).and_then(|ti| self.docs.get(ti)).is_some_and(busy)
+            {
+                still_waiting.push(m);
+                continue;
+            }
+            // Keep the UI event loop responsive when a peer sends a burst of large batches:
+            // apply at least one batch per frame, then yield the rest to the next tick.
+            if processed > 0 && started.elapsed() >= std::time::Duration::from_millis(12) {
+                still_waiting.push(m);
+                still_waiting.extend(waiting);
+                self.live.sliced = true;
+                break;
+            }
+            processed += 1;
+            match m {
+                ServerMsg::Branches(list) => {
+                    self.live_branches_welcome(id, list);
+                    continue;
+                }
+                ServerMsg::Branch(ev) => {
+                    self.live_branch_event(id, *ev);
+                    continue;
+                }
+                _ => {}
+            }
+            let merge_outcome = match &m {
+                ServerMsg::Changes(acc) => self.live.sessions.get_mut(&id).and_then(|live| {
+                    let me = live.client.as_ref()?.id();
+                    (acc.author == me).then(|| live.pending_merges.remove(&acc.batch_id)).flatten().map(|bid| (bid, true))
+                }),
+                ServerMsg::Reject { batch_id, .. } => {
+                    self.live.sessions.get_mut(&id).and_then(|live| live.pending_merges.remove(batch_id)).map(|bid| (bid, false))
+                }
+                _ => None,
+            };
+            let Some(live) = self.live.sessions.get_mut(&id) else { return };
+            let Some(client) = live.client.as_mut() else { return };
             // The server no longer knows this client (it restarted without its saved state, say):
             // it welcomed you as someone new. What you did goes on top like after any rejoin.
             if let ServerMsg::Welcome { session, client_id, .. } = &m {
@@ -124,7 +196,8 @@ impl Session {
                 if (*session, *client_id) != (me.session, me.client_id) {
                     live.hold();
                     live.client = None;
-                    let rest: Vec<_> = waiting.collect();
+                    let mut rest: Vec<_> = still_waiting;
+                    rest.extend(waiting);
                     self.live_welcome(id, m);
                     if let Some(live) = self.live.sessions.get_mut(&id) {
                         live.deferred = rest;
@@ -133,7 +206,10 @@ impl Session {
                 }
             }
             match client.receive(m, &EngineRecompute) {
-                Ok(more) => out.extend(more),
+                Ok(more) => {
+                    out.extend(more);
+                    changed_main = true;
+                }
                 Err(e) => {
                     self.live_fail(id, format!("The live session got out of step ({e})"));
                     // A fresh join has nothing to get out of step with.
@@ -143,16 +219,29 @@ impl Session {
                     return;
                 }
             }
+            if let Some((branch_id, accepted)) = merge_outcome {
+                self.live_branch_merge_finished(uid, &branch_id, accepted);
+            }
         }
-        let doc = Arc::new(client.document().clone());
-        // Edits the server refused were rolled back: say why (the UI's toast).
-        let notices: Vec<String> = client.take_notices().iter().map(figcraft_collab::Notice::message).collect();
-        live.synced = Some(doc.clone());
-        if !notices.is_empty() {
-            self.message = Some(notices.join("; "));
+        if !still_waiting.is_empty()
+            && let Some(live) = self.live.sessions.get_mut(&id)
+        {
+            still_waiting.extend(std::mem::take(&mut live.deferred));
+            live.deferred = still_waiting;
         }
-        self.live.send(id, out);
-        self.apply_remote(uid, doc);
+        if changed_main {
+            let Some(live) = self.live.sessions.get_mut(&id) else { return };
+            let Some(client) = live.client.as_mut() else { return };
+            let doc = super::events::with_own_library(&self.docs, uid, client.document().clone());
+            // Edits the server refused were rolled back: say why (the UI's toast).
+            let notices: Vec<String> = client.take_notices().iter().map(figcraft_collab::Notice::message).collect();
+            live.synced = Some(doc.clone());
+            if !notices.is_empty() {
+                self.message = Some(notices.join("; "));
+            }
+            self.live.send(id, out);
+            self.apply_remote(uid, doc);
+        }
     }
 
     /// Show the peer followed in session `id`: their viewport (and their page, in the session's
@@ -182,6 +271,29 @@ impl Session {
         }
         ds.revision += 1;
         live.followed = Some(FollowedView { page: ds.page, cx: ds.view.cx, cy: ds.view.cy, zoom: ds.view.zoom });
+    }
+
+    /// Session `id`'s file is kept by a server that never expires it, and the server confirmed all
+    /// of it: a tab with no file of its own on this computer then has nothing to save, so closing
+    /// it or quitting doesn't ask. Not for a session an app hosts (nothing keeps it once the host
+    /// leaves), a file with an expiry time (a public server keeps no backups), a branch tab,
+    /// versions or a local file the tab has (they stay on this computer), or edits that are
+    /// unconfirmed, deferred or held. Also notes when the server last confirmed everything.
+    pub(super) fn live_kept(&mut self, id: SessionId) {
+        let Some(live) = self.live.sessions.get_mut(&id) else { return };
+        live.note_confirmed();
+        let kept = live.status == Status::Live && live.hosting.as_ref().is_some_and(|h| h.expires.is_none());
+        let confirmed = live.client.as_ref().is_some_and(|c| c.pending() == 0) && live.deferred.is_empty() && live.hold == 0;
+        let (Some(uid), Some(synced)) = (live.doc_uid, live.synced.clone()) else { return };
+        if !kept || !confirmed {
+            return;
+        }
+        if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid && d.path.is_none() && d.branch_of.is_none() && !d.versions_changed)
+            && Arc::ptr_eq(ds.document_itself(), &synced)
+            && ds.is_dirty()
+        {
+            ds.saved_doc = synced;
+        }
     }
 
     /// Sessions whose tab was closed end (hosts stop hosting, guests leave); the others go on. A
@@ -227,8 +339,10 @@ impl Session {
             self.live_deferred(id);
             if let Some(uid) = self.live.get(id).and_then(|l| l.doc_uid) {
                 self.live_edit(uid, None);
+                self.live_branches_sync(uid);
             }
             self.live_present(id);
+            self.live_kept(id);
         }
     }
 
@@ -321,6 +435,7 @@ impl Session {
                     "fileName": info.map(|i| i.file_name.as_str()),
                     "link": o.invite().0,
                     "peers": o.peers.len(),
+                    "upload": o.upload(),
                 })
             })
             .collect();
@@ -368,6 +483,8 @@ impl Session {
             "spotlight": l.spotlight,
             "spotlighting": l.spotlighting,
             "syncing": l.syncing(),
+            "upload": l.upload(),
+            "confirmedAt": l.confirmed_at,
             "document": self.live_index(l),
             "editing": mine,
             "peers": peers,

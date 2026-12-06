@@ -14,6 +14,8 @@ struct GroupDocCheckpoint {
     redo: Vec<HistoryEntry>,
     limit: usize,
     group_step: Option<usize>,
+    /// A rolled-back `image.syncEdits` must leave its saves to be taken in again.
+    image_edits: Vec<cmd::image::ImageEdit>,
 }
 
 struct GroupCheckpoint {
@@ -22,6 +24,8 @@ struct GroupCheckpoint {
     journal_len: usize,
     /// Live events buffered before the group: a failed one drops only its own.
     pending_events: usize,
+    ui_requests: usize,
+    document_selection_revision: u64,
     last_command: Option<(String, Value)>,
 }
 
@@ -334,6 +338,7 @@ impl Session {
                 redo: ds.history.redo.clone(),
                 limit: ds.history.limit,
                 group_step: ds.history.group_step,
+                image_edits: ds.image_edits.clone(),
             })
             .collect();
         let before = GroupCheckpoint {
@@ -341,6 +346,8 @@ impl Session {
             active: self.active,
             journal_len: self.journal.len(),
             pending_events: self.pending_events.len(),
+            ui_requests: self.ui_requests.len(),
+            document_selection_revision: self.document_selection_revision,
             last_command: self.last_command.clone(),
         };
         // The steps inside are dropped again below, so they mustn't push the oldest ones out.
@@ -376,11 +383,16 @@ impl Session {
                 ds.history.undo = saved.undo;
                 ds.history.limit = saved.limit;
                 ds.history.group_step = saved.group_step;
+                ds.image_edits = saved.image_edits;
+                cmd::image::forget_own_writes(ds);
             }
         }
         self.active = before.active;
         self.journal.truncate(before.journal_len);
         self.pending_events.truncate(before.pending_events);
+        // UI requests are deferred group effects, just like collaboration events.
+        self.ui_requests.truncate(before.ui_requests);
+        self.document_selection_revision = before.document_selection_revision;
         if restore_last_command {
             self.last_command = before.last_command;
         }

@@ -119,9 +119,18 @@ pub struct DocState {
     /// The file on disk as this tab last read or wrote it: a save refuses to replace what another
     /// app (figcraft-cli, say) wrote to it since (#1330).
     pub(crate) on_disk: Option<library::Stamp>,
+    /// A failed external refresh and its next automatic retry (transient, never saved).
+    pub refresh_failure: Option<cmd::file::RefreshFailure>,
+    /// Image fills being edited in another app (`image.editInPhotoCraft`; not saved).
+    pub(crate) image_edits: Vec<cmd::image::ImageEdit>,
+    /// The stamp each edited image file had when FigCraft last wrote it (not saved).
+    pub(crate) image_writes: BTreeMap<String, file_access::Stamp>,
     /// Where each page's view was left in this session (its centre and zoom; see
     /// [`Self::open_page`]; not saved).
-    page_views: BTreeMap<NodeId, (f64, f64, f64)>,
+    pub(crate) page_views: BTreeMap<NodeId, (f64, f64, f64)>,
+    /// The canvas fits the page's content when it first gets its size. Off when the view was
+    /// restored from where the file was left ([`Session::restore_view`]).
+    pub fit_when_sized: bool,
 }
 
 /// A version shown on the canvas in place of the document: read-only until it's restored or the
@@ -187,7 +196,11 @@ impl DocState {
             last_duplicate: None,
             images_left_in_file: None,
             on_disk: None,
+            refresh_failure: None,
+            image_edits: Vec::new(),
+            image_writes: BTreeMap::new(),
             page_views: BTreeMap::new(),
+            fit_when_sized: true,
         };
         st.zoom_to_fit();
         st
@@ -198,13 +211,82 @@ impl DocState {
         self
     }
 
-    /// The tab's file now holds what this tab read or wrote.
+    /// The tab's file now holds what this tab read or wrote; any failed refresh is obsolete.
     pub(crate) fn note_on_disk(&mut self) {
         self.on_disk = self.path.as_deref().and_then(|p| library::stat(p).ok());
+        self.refresh_failure = None;
     }
 
     pub fn images_lost_saving_to(&self, path: &str) -> Option<usize> {
         self.images_left_in_file.as_ref().filter(|(file, _)| file_access::same_file(file, path)).map(|(_, count)| *count)
+    }
+
+    /// Before replacing `path` on disk with a newly streamed archive holding `live`, pin
+    /// (materialize into memory) any lazy image held in undo/redo/saved/preview snapshots whose
+    /// backing store points to `path` and that the new file won't hold the same bytes for under
+    /// its key (absent from `live`, or replaced there), and return all matching
+    /// backing stores so their open file handles can be released across the atomic rename (#1313).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn pin_lazy_images_before_replace(
+        &mut self,
+        path: &str,
+        live: &BTreeMap<String, figcraft_doc::ImageData>,
+    ) -> crate::Result<Vec<Arc<dyn figcraft_doc::ImageLoader>>> {
+        let mut seen = BTreeSet::new();
+        let mut stores = Vec::new();
+        let mut pinned_cache: BTreeMap<(u64, String), figcraft_doc::ImageData> = BTreeMap::new();
+        let mut pin_doc = |doc_arc: &mut Arc<Document>| -> crate::Result<()> {
+            let mut to_pin: Vec<(String, figcraft_doc::ImageData)> = Vec::new();
+            for (k, img) in &doc_arc.images {
+                if let Some(loader) = img.loader()
+                    && let Some(src) = loader.source_path()
+                    && file_access::same_file(src, path)
+                {
+                    if seen.insert(loader.store_id()) {
+                        stores.push(Arc::clone(loader));
+                    }
+                    if live.get(k) != Some(img) {
+                        let pinned = if let Some(cached) = pinned_cache.get(&(loader.store_id(), k.clone())) {
+                            cached.clone()
+                        } else {
+                            let materialized = img.materialize().ok_or_else(|| {
+                                crate::EngineError::Other(format!("failed to read image '{k}' from '{path}' to preserve undo history before saving"))
+                            })?;
+                            pinned_cache.insert((loader.store_id(), k.clone()), materialized.clone());
+                            materialized
+                        };
+                        to_pin.push((k.clone(), pinned));
+                    }
+                }
+            }
+            if !to_pin.is_empty() {
+                let doc_mut = Arc::make_mut(doc_arc);
+                for (k, pinned) in to_pin {
+                    doc_mut.images.insert(k, pinned);
+                }
+            }
+            Ok(())
+        };
+        pin_doc(&mut self.saved_doc)?;
+        if let Some(c) = self.checkpoint.as_mut() {
+            pin_doc(c)?;
+        }
+        for e in &mut self.history.undo {
+            pin_doc(&mut e.doc)?;
+        }
+        for e in &mut self.history.redo {
+            pin_doc(&mut e.doc)?;
+        }
+        if let Some(i) = self.interaction.as_mut() {
+            pin_doc(&mut i.doc)?;
+        }
+        if let Some(p) = self.preview.as_mut() {
+            pin_doc(&mut p.doc)?;
+        }
+        if let Some(t) = self.text_preview.as_mut() {
+            pin_doc(t)?;
+        }
+        Ok(stores)
     }
 
     /// The selected ruler guide (its owner and index): it counts while no layer is selected and it
@@ -357,6 +439,29 @@ impl DocState {
         self.page = page;
         match self.page_views.get(&page) {
             Some(&(cx, cy, zoom)) => (self.view.cx, self.view.cy, self.view.zoom) = (cx, cy, zoom),
+            None => self.zoom_to_fit(),
+        }
+    }
+
+    /// Each page's view as left: the one shown now at its current view, the others shown in this
+    /// session at theirs.
+    pub(crate) fn page_views(&self) -> impl Iterator<Item = (NodeId, (f64, f64, f64))> + '_ {
+        let shown = (self.page, (self.view.cx, self.view.cy, self.view.zoom));
+        self.page_views.iter().filter(|(p, _)| **p != self.page).map(|(p, v)| (*p, *v)).chain(std::iter::once(shown))
+    }
+
+    /// Take `views` as where their pages were left, and show `page` (or the page shown now) at
+    /// its view. With one, the canvas keeps it instead of fitting the page when it gets its size.
+    pub(crate) fn show_views(&mut self, page: Option<NodeId>, views: impl IntoIterator<Item = (NodeId, (f64, f64, f64))>) {
+        self.page_views.extend(views);
+        if let Some(page) = page {
+            self.page = page;
+        }
+        match self.page_views.get(&self.page) {
+            Some(&(cx, cy, zoom)) => {
+                (self.view.cx, self.view.cy, self.view.zoom) = (cx, cy, zoom);
+                self.fit_when_sized = false;
+            }
             None => self.zoom_to_fit(),
         }
     }
