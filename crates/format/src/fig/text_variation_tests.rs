@@ -211,3 +211,29 @@ fn a_partial_instance_override_keeps_the_component_texts_other_axes() {
     assert_eq!(in_instance("Layer override"), (axes(&[("opsz", 40.0)]), axes(&[("opsz", 30.0), ("wght", 700.0)])));
     assert_eq!(in_instance("Run override"), (axes(&[("opsz", 14.0)]), axes(&[("opsz", 60.0)])));
 }
+
+#[test]
+fn replacement_text_data_takes_none_of_the_component_runs_axes() {
+    let main_axes = vec![variations(vec![axis(tag(b"opsz"), 14.0)])];
+    let main_run = vec![variations(vec![axis(tag(b"opsz"), 30.0), axis(tag(b"wght"), 700.0)])];
+    // New text whose run reuses style ID 5 for another size, with no axes of its own.
+    let data = object(vec![
+        ("characters", Kv::Str("wxyz".into())),
+        ("characterStyleIDs", Kv::Array(vec![Kv::Uint(0), Kv::Uint(0), Kv::Uint(5), Kv::Uint(5)])),
+        ("styleOverrideTable", Kv::Array(vec![object(vec![("styleID", Kv::Uint(5)), ("fontSize", Kv::Float(30.0))])])),
+    ]);
+    let row = object(vec![("guidPath", object(vec![("guids", Kv::Array(vec![guid(21)]))])), ("textData", data)]);
+    let value = rest(vec![
+        node(20, "SYMBOL", "Main", 2, vec![]),
+        text(21, "Label", 20, main_axes, main_run),
+        node(30, "INSTANCE", "Replaced", 2, vec![("symbolData", object(vec![("symbolID", guid(20)), ("symbolOverrides", Kv::Array(vec![row]))]))]),
+    ]);
+    let doc = import(&value);
+    let inst = doc.nodes().find(|n| n.name == "Replaced").unwrap().id;
+    let label = doc.nodes().find(|n| n.name == "Label" && n.parent == Some(inst)).unwrap();
+    let td = label.kind.text().unwrap();
+    assert_eq!(td.characters, "wxyz", "the override's text data must be the one shown");
+    // The run keeps the layer's axes (the component's, not overridden), not the component run's.
+    assert_eq!(layer_and_run(td), (axes(&[("opsz", 14.0)]), axes(&[("opsz", 14.0)])));
+    assert_eq!(td.runs.iter().find(|r| r.start == 2).map(|r| r.style.font_size), Some(30.0));
+}

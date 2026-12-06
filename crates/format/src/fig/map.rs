@@ -124,11 +124,13 @@ fn axis_values(record: &Kv) -> Option<serde_json::Map<String, Value>> {
     (!axes.is_empty()).then_some(axes)
 }
 
-/// The axes a text record sets: on the layer, and on each styled run by its style ID.
+/// The axes a text record sets: on the layer, and on each styled run by its style ID. Style IDs
+/// belong to the record's own text data, so `text_data` says whether it carries one.
 #[derive(Default)]
 struct TextAxes {
     layer: Option<serde_json::Map<String, Value>>,
     runs: Vec<(String, serde_json::Map<String, Value>)>,
+    text_data: bool,
 }
 
 impl TextAxes {
@@ -144,11 +146,16 @@ impl TextAxes {
                 Some(((id as u64).to_string(), axis_values(row)?))
             })
             .collect();
-        TextAxes { layer: axis_values(record), runs }
+        TextAxes { layer: axis_values(record), runs, text_data: record.get("textData").is_some() }
     }
 
+    fn sets_axes(&self) -> bool {
+        self.layer.is_some() || !self.runs.is_empty()
+    }
+
+    /// Kept for a layer: it sets axes, or its text data stands in for another record's runs.
     fn is_empty(&self) -> bool {
-        self.layer.is_none() && self.runs.is_empty()
+        !self.sets_axes() && !self.text_data
     }
 }
 
@@ -156,8 +163,10 @@ impl TextAxes {
 /// onto its `styleOverrideTable` entry; the REST importer reads them from there. An explicit
 /// `opsz` there wins over the one the import takes from the text size; the other axes are kept
 /// as given. An expanded copy takes the layer's axes and each run's from the outermost instance
-/// override that sets them (in [`glass_source`]'s order), else from its component text: an
-/// override of the layer's axes keeps the component's run axes, and the other way round.
+/// override that sets them (in [`glass_source`]'s order), else from its component text. Its run
+/// axes come from the text data it shows (the outermost record carrying text data), as the style
+/// IDs are that table's own. An override of the layer's axes keeps the component's run axes, and
+/// replacement text data keeps the component's layer axes but none of its run axes.
 fn font_variations(msg: &Kv, json: &mut Value) {
     let mut by_id: std::collections::BTreeMap<String, TextAxes> = std::collections::BTreeMap::new();
     for n in msg.get("nodeChanges").map(Kv::list).unwrap_or_default() {
@@ -178,7 +187,7 @@ fn font_variations(msg: &Kv, json: &mut Value) {
             }
         }
     }
-    if by_id.is_empty() {
+    if !by_id.values().any(TextAxes::sets_axes) {
         return;
     }
     each_tree_layer(json, &mut |layer| {
@@ -191,14 +200,7 @@ fn font_variations(msg: &Kv, json: &mut Value) {
         {
             style.insert("fontVariations".into(), Value::Object(values.clone()));
         }
-        // Component first, so an outer override replaces a run's axes by its style ID.
-        let mut runs: std::collections::BTreeMap<&str, &serde_json::Map<String, Value>> = std::collections::BTreeMap::new();
-        for source in sources.iter().rev() {
-            runs.extend(source.runs.iter().map(|(id, values)| (id.as_str(), values)));
-        }
-        if runs.is_empty() {
-            return;
-        }
+        let Some(runs) = sources.iter().find(|s| s.text_data).map(|s| &s.runs).filter(|r| !r.is_empty()) else { return };
         let Some(table) = layer.get_mut("styleOverrideTable").and_then(Value::as_object_mut) else { return };
         for (id, values) in runs {
             if let Some(run) = table.get_mut(id).and_then(Value::as_object_mut) {
