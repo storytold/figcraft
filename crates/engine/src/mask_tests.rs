@@ -43,7 +43,7 @@ fn show_mask_prop_inspects_and_undoes() {
 #[test]
 fn a_shown_mask_inside_a_mask_takes_clicks_for_it() {
     // A mask group (a shown mask at 0..50 over a rectangle at 25..100) masking a green layer: at
-    // (10, 50) only the shown mask draws in it, so the green shows and is picked there.
+    // x = 10 only the shown mask draws in it, so the green shows and is picked there.
     let mut s = Session::new();
     let page = s.page().unwrap();
     let rect = |s: &mut Session, x: f64, w: f64| {
@@ -55,7 +55,11 @@ fn a_shown_mask_inside_a_mask_takes_clicks_for_it() {
     s.execute("node.set", &json!({"id": k, "props": {"showMask": true}})).unwrap();
     let green = rect(&mut s, 0.0, 100.0);
     s.execute("object.mask", &json!({"ids": [g, green]})).unwrap();
-    assert_eq!(s.doc().unwrap().hit_test(page, figcraft_geom::Point::new(10.0, 50.0), 0.0, None), Some(green));
-    let layers = s.execute("select.layersAt", &json!({"x": 10, "y": 50})).unwrap();
-    assert!(layers["layers"].as_array().unwrap().iter().any(|l| id_of(&l["id"]) == Some(green)), "{layers}");
+    // At x = 80 the rectangle is masked out of the mask group: nothing shows the green there.
+    for (x, shows) in [(10.0, true), (80.0, false)] {
+        let hit = s.doc().unwrap().hit_test(page, figcraft_geom::Point::new(x, 50.0), 0.0, None);
+        assert_eq!(hit == Some(green), shows, "x = {x}: {hit:?}");
+        let layers = s.execute("select.layersAt", &json!({"x": x, "y": 50})).unwrap();
+        assert_eq!(layers["layers"].as_array().unwrap().iter().any(|l| id_of(&l["id"]) == Some(green)), shows, "x = {x}: {layers}");
+    }
 }

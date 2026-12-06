@@ -191,12 +191,30 @@ pub fn masked_out(doc: &Document, parent: &Node, c: NodeId, pt: Point) -> bool {
     mask.is_some_and(|(m, n)| n.visible && !covers(doc, m, n, pt, 0))
 }
 
-/// Whether mask `id` draws at `pt` (its shape, or for a group or frame what its layers draw,
-/// shown masks among them).
+/// Whether mask `id` draws at `pt` (its shape, or for a group or frame what its layers draw:
+/// shown masks among them, and what lies over a mask only where that mask covers the point).
 fn covers(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize) -> bool {
-    depth < 512
-        && (hits_node_itself(doc, id, n, pt, 0.0, false, None)
-            || n.children.iter().any(|c| doc.node(*c).is_some_and(|k| k.visible && (!k.is_mask || k.show_mask) && covers(doc, *c, k, pt, depth + 1))))
+    if depth >= 512 {
+        return false;
+    }
+    if hits_node_itself(doc, id, n, pt, 0.0, false, None) {
+        return true;
+    }
+    // Whether the nearest mask so far lets the point through (as in `masked_out`, a hidden one masks
+    // nothing); each child's coverage is worked out once.
+    let mut through = true;
+    for c in &n.children {
+        let Some(k) = doc.node(*c) else { continue };
+        if k.is_mask {
+            through = !k.visible || covers(doc, *c, k, pt, depth + 1);
+            if k.visible && k.show_mask && through {
+                return true;
+            }
+        } else if through && k.visible && covers(doc, *c, k, pt, depth + 1) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Like [`hit_leaf`], but only within layer `root` (it included).
