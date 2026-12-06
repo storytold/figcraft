@@ -1081,7 +1081,12 @@ pub(crate) fn usage_answer(ui: &mut Ui, w: f32, id: Id, v: &Value) {
     };
     if let Some((i, d)) = period_totals(v, kind) {
         let label = USAGE_PERIODS.iter().find(|p| p.0 == days).map_or(USAGE_PERIODS[0].2, |p| p.2);
-        let counts = trf("{insertions} · {detachments}", &[("insertions", &inserted_n(i)), ("detachments", &detached_n(d))]);
+        // A variable mode is set, never detached: its period counts insertions alone.
+        let counts = if kind == "modes" {
+            inserted_n(i)
+        } else {
+            trf("{insertions} · {detachments}", &[("insertions", &inserted_n(i)), ("detachments", &detached_n(d))])
+        };
         hint(ui, &trf("{period}: {counts}", &[("period", &tr(label)), ("counts", &counts)]));
     } else {
         hint(ui, tr("This server doesn't count insertions"));
@@ -1123,13 +1128,18 @@ fn with_inserted(used: String, n: u64) -> String {
     if n > 0 { trf("{used} · {inserted}", &[("used", &used), ("inserted", &inserted_n(n))]) } else { used }
 }
 
-/// Show usage's rows for a style or variable list.
+/// Show usage's rows for a style, variable or variable mode list (a mode named with its
+/// collection, as two collections often share mode names).
 fn asset_rows(ui: &mut Ui, w: f32, v: &Value, kind: &str) {
     for a in v[kind].as_array().into_iter().flatten().take(USAGE_ROWS) {
         let (n, f) = (a["layers"].as_u64().unwrap_or(0), a["files"].as_u64().unwrap_or(0));
         let counts = trf("{instances} in {files}", &[("instances", &trn("{n} layers", n as usize, &[])), ("files", &files_n(f))]);
         let counts = with_detached(true, with_inserted(counts, a["insertions"].as_u64().unwrap_or(0)), a["detachments"].as_u64().unwrap_or(0));
-        usage_row(ui, w, a["name"].as_str().unwrap_or(tr("(no longer published)")), &counts);
+        let name = match (a["name"].as_str(), a["collection"].as_str()) {
+            (Some(mode), Some(collection)) if kind == "modes" => trf("{collection} · {mode}", &[("collection", &collection), ("mode", &mode)]),
+            (name, _) => name.unwrap_or(tr("(no longer published)")).to_string(),
+        };
+        usage_row(ui, w, &name, &counts);
     }
 }
 
@@ -1162,11 +1172,11 @@ pub(crate) fn period_totals(v: &Value, kind: &str) -> Option<(u64, u64)> {
     })
 }
 
-/// Which list Show usage shows: `components`, `styles` or `variables` (a choice kept with the
-/// answer's `id`), `None` for nothing to list. A server from before style and variable reports
+/// Which list Show usage shows: `components`, `styles`, `variables` or `modes` (a choice kept with
+/// the answer's `id`), `None` for nothing to list. A server from before style and variable reports
 /// shows just components, and says so.
 fn usage_kind(ui: &mut Ui, w: f32, id: Id, v: &Value) -> Option<&'static str> {
-    const KINDS: [(&str, &str); 3] = [("components", "Components"), ("styles", "Styles"), ("variables", "Variables")];
+    const KINDS: [(&str, &str); 4] = [("components", "Components"), ("styles", "Styles"), ("variables", "Variables"), ("modes", "Variable modes")];
     if v["assetsKnown"].as_bool() != Some(true) {
         hint(ui, tr("This server doesn't count styles and variables"));
         return Some(KINDS[0].0);

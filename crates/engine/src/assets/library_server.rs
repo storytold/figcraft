@@ -95,29 +95,54 @@ pub fn usage(doc: &Document, library: &str) -> Usage {
     Usage { file: doc.name.clone(), components: counts.into_iter().take(MAX_USAGE).collect() }
 }
 
-/// How many layers of `doc` use each of `library`'s styles and variables, the most used first (a
-/// instance, a layer inside one or the library copies belongs to its component, which is what's
-/// counted); `None` when it has none of them, so a file that stops using them still reports that.
+/// What starts the key of a library's variable mode in its style and variable reports.
+const MODE_KEY: &str = "mode:";
+
+/// The key a library's variable mode is reported under, among its variables: [`MODE_KEY`] and a
+/// digest of its collection's id and its own in the library (variable ids start otherwise:
+/// `VariableID:` or a library copy's `<library>:`), so a server keeps and adds up its counts as a
+/// variable's, and long ids still fit a server's limit on them. [`is_mode_key`] tells it apart; the library's snapshot names it.
+pub fn mode_key(collection: &str, mode: &str) -> String {
+    let digest = figcraft_format::image_hash(format!("{collection}\n{mode}").as_bytes());
+    format!("{MODE_KEY}{}", digest.get(..24).unwrap_or(&digest))
+}
+
+/// Whether a reported key is a variable mode's ([`mode_key`]), not a variable's.
+pub fn is_mode_key(key: &str) -> bool {
+    key.starts_with(MODE_KEY)
+}
+
+/// How many layers of `doc` use each of `library`'s styles and variables, and set each of its
+/// variable modes (under [`mode_key`], with the variables), the most used first (an instance, a
+/// layer inside one or the library copies belongs to its component, which is what's counted; the
+/// modes an instance sets itself are its own); `None` when it has none of them, so a file that
+/// stops using them still reports that.
 pub fn asset_usage(doc: &Document, library: &str) -> Option<AssetUsage> {
     let keys = |records: &[ImportedRecord]| -> BTreeMap<String, String> {
         records.iter().filter(|r| r.library == library).map(|r| (r.local.clone(), r.key.clone())).collect()
     };
     let (style_keys, variable_keys) = (keys(&doc.libraries.styles), keys(&doc.libraries.variables));
-    if style_keys.is_empty() && variable_keys.is_empty() {
+    let has_collections = doc.libraries.collections.iter().any(|r| r.library == library);
+    if style_keys.is_empty() && variable_keys.is_empty() && !has_collections {
         return None;
     }
     let store = doc.library_store();
-    let (mut styles, mut variables) = (BTreeMap::<&str, u32>::new(), BTreeMap::<&str, u32>::new());
-    let instance = |n: &figcraft_doc::Node| matches!(n.kind, NodeKind::Instance { .. }) || crate::components::inside_instance(doc, n.id);
-    let own = doc.nodes().filter(|n| store.is_none_or(|st| doc.page_of(n.id) != Some(st)) && !instance(n));
+    let (mut styles, mut variables) = (BTreeMap::<String, u32>::new(), BTreeMap::<String, u32>::new());
+    let own = doc.nodes().filter(|n| store.is_none_or(|st| doc.page_of(n.id) != Some(st)) && !crate::components::inside_instance(doc, n.id));
     for n in own {
+        for (r, m) in crate::library::library_modes(doc, n).filter(|(r, _)| r.library == library) {
+            *variables.entry(mode_key(&r.key, m)).or_default() += 1;
+        }
+        if matches!(n.kind, NodeKind::Instance { .. }) {
+            continue;
+        }
         let used = crate::library::style_links(n).filter_map(|s| style_keys.get(s)).collect::<BTreeSet<_>>();
         for k in used {
-            *styles.entry(k).or_default() += 1;
+            *styles.entry(k.clone()).or_default() += 1;
         }
         let used = n.bound.values().filter_map(|v| variable_keys.get(v)).collect::<BTreeSet<_>>();
         for k in used {
-            *variables.entry(k).or_default() += 1;
+            *variables.entry(k.clone()).or_default() += 1;
         }
     }
     Some(AssetUsage { file: doc.name.clone(), styles: most_used(styles), variables: most_used(variables) })
@@ -161,8 +186,8 @@ fn chunk_asset_actions(actions: AssetActions) -> Vec<AssetActions> {
 }
 
 /// `counts`, the most used first, at most [`MAX_ASSET_USAGE`].
-fn most_used(counts: BTreeMap<&str, u32>) -> Vec<(String, u32)> {
-    let mut list: Vec<(String, u32)> = counts.into_iter().map(|(k, n)| (k.to_string(), n)).collect();
+fn most_used(counts: BTreeMap<String, u32>) -> Vec<(String, u32)> {
+    let mut list: Vec<(String, u32)> = counts.into_iter().collect();
     list.sort_by_key(|c| std::cmp::Reverse(c.1));
     list.truncate(MAX_ASSET_USAGE);
     list
