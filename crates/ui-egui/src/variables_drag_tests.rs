@@ -139,6 +139,52 @@ fn a_drag_ends_when_another_document_takes_the_window_even_for_a_moment() {
 }
 
 #[test]
+fn escape_cancels_a_variable_drag_even_with_another_dialog_open() {
+    let mut u = window(&[]);
+    // Preferences, under the window, closes on Escape too.
+    let st = u.app.ui.variables.take();
+    u.app.ui.preferences = true;
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    u.app.ui.variables = st;
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    let before = names(&u);
+    let (red, blue) = (row(&mut u, "red"), row(&mut u, "blue"));
+    u.drag_to(red, blue + LOWER);
+    u.frame(vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+    u.button(blue + LOWER, false);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert_eq!(names(&u), before);
+    assert!(u.app.ui.preferences, "the drag takes the Escape");
+}
+
+#[test]
+fn a_drop_on_a_row_a_window_opened_over_during_the_drag_does_nothing() {
+    let mut u = window(&[]);
+    let before = names(&u);
+    let (red, blue) = (row(&mut u, "red"), row(&mut u, "blue"));
+    let at = blue + LOWER;
+    u.drag_to(red, at);
+    let shown = u.ctx.layer_id_at(at);
+    // With the button still down, Preferences opens (from its shortcut) over the rows.
+    u.app.run("app.preferences", json!({}));
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert_ne!(u.ctx.layer_id_at(at), shown, "the row is under Preferences");
+    u.button(at, false);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert_eq!(names(&u), before);
+}
+
+#[test]
 fn escape_cancels_a_variable_drag() {
     let mut u = window(&[]);
     let before = names(&u);

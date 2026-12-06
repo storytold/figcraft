@@ -127,10 +127,15 @@ pub(crate) fn check_modes_editable(doc: &Document, cmd: &str, collection: &str) 
 /// The most characters a variable's name keeps: a longer one is cut to this many.
 pub const NAME_MAX: usize = 500;
 
+/// A variable name with each `/`-separated group part trimmed and empty parts dropped: the name
+/// `variable.update` keeps, before it cuts a long one.
+pub fn tidy_name(name: &str) -> String {
+    name.split('/').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/")
+}
+
 /// A variable name with each `/`-separated group part trimmed; None when nothing is left.
 pub(crate) fn clean_name(name: &str) -> Option<String> {
-    let parts: Vec<&str> = name.split('/').map(str::trim).filter(|s| !s.is_empty()).collect();
-    let out = parts.join("/");
+    let out = tidy_name(name);
     (!out.is_empty()).then(|| out.chars().take(NAME_MAX).collect())
 }
 
