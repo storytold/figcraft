@@ -351,6 +351,8 @@ pub fn ensure_vector(doc: &mut Document, id: NodeId) -> Result<()> {
         node.stroke.align = StrokeAlign::Center;
     }
     node.corners = Corners::default();
+    // A vector draws one weight all round (#3086).
+    node.stroke.sides = None;
     refit(doc, id)?;
     Ok(())
 }

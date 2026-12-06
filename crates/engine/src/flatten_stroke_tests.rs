@@ -58,11 +58,15 @@ fn a_flattened_layer_is_filled_where_its_shapes_meet_under_an_inside_stroke() {
 
 #[test]
 fn a_flattened_layer_drops_per_side_weights_it_cannot_draw() {
-    let mut s = Session::new();
-    let r = made(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100}));
-    s.execute("node.set", &json!({"id": r, "props": {"stroke": "#000000", "strokeWeight": 4, "strokeSides": [0, 0, 10, 0]}})).unwrap();
-    let v = made(&mut s, "vector.flatten", json!({"ids": [r]}));
-    let stroke = &s.doc().unwrap().node(v).unwrap().stroke;
-    // A vector draws one weight all round; keeping the sides would show weights the canvas ignores (#3086).
-    assert_eq!((stroke.sides, stroke.weight), (None, 4.0));
+    // Flattening makes a new vector; editing the path turns the rectangle itself into one.
+    for (cmd, new) in [("vector.flatten", true), ("vector.edit.begin", false)] {
+        let mut s = Session::new();
+        let r = made(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100}));
+        s.execute("node.set", &json!({"id": r, "props": {"stroke": "#000000", "strokeWeight": 4, "strokeSides": [0, 0, 10, 0]}})).unwrap();
+        let v = if new { made(&mut s, cmd, json!({"ids": [r]})) } else { s.execute(cmd, &json!({"id": r})).map(|_| r).unwrap() };
+        let n = s.doc().unwrap().node(v).unwrap();
+        assert!(matches!(n.kind, NodeKind::Vector { .. }), "{cmd}: the layer is a vector");
+        // A vector draws one weight all round; keeping the sides would show weights the canvas ignores (#3086).
+        assert_eq!((n.stroke.sides, n.stroke.weight), (None, 4.0), "{cmd}");
+    }
 }
