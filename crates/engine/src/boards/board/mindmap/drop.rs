@@ -1,11 +1,12 @@
 //! Where a mind map node moved on the canvas lands (#2226): on the node its middle is on, as that
 //! node's child, or among the children whose column (an org chart's: row) its middle is in, as
-//! their sibling, which is also how it goes to the other side of a first node.
+//! their sibling, which is also how it goes to the other side of a first node (one with no children
+//! there yet too).
 
 use figcraft_doc::{BoardItem, Document, MIND_GAP_X, MIND_GAP_Y, NodeId};
 use figcraft_geom::{Point, Rect};
 
-use super::{Branch, Grow, child_side, children_of, hangs_under};
+use super::{Branch, Grow, arriving, child_side, children_of, hangs_under};
 
 pub(super) fn is_node(doc: &Document, id: NodeId) -> bool {
     doc.node(id).is_some_and(|n| n.board == Some(BoardItem::MindNode))
@@ -25,13 +26,23 @@ pub(super) fn landing(doc: &Document, bs: &[Branch], a: Branch, mid: Point) -> O
     // Each parent's children growing one way, but the moved node: the box they fill, reaching half
     // a column's room to either side and a sibling's gap past the first and the last.
     let (_, kids) = children_of(bs);
+    let width = doc.world_bounds(id).map_or(0.0, |r| r.width());
     let mut best: Option<(f64, NodeId, Grow)> = None;
     for (parent, list) in kids.iter().filter(|(p, _)| free(**p)) {
+        let span =
+            |grow: Grow| list.iter().filter(|b| b.grow == grow && b.child != id).filter_map(|b| doc.world_bounds(b.child)).reduce(|u, r| u.union(r));
+        // A first node growing sideways can take children on a side it has none on yet.
+        let sideways_root = (arriving(bs, *parent).is_none() && span(Grow::Down).is_none()).then(|| doc.world_bounds(*parent)).flatten();
         for grow in [Grow::Right, Grow::Left, Grow::Down] {
-            let Some(span) =
-                list.iter().filter(|b| b.grow == grow && b.child != id).filter_map(|b| doc.world_bounds(b.child)).reduce(|u, r| u.union(r))
-            else {
-                continue;
+            let span = match (span(grow), sideways_root) {
+                (Some(span), _) => span,
+                // That side's empty column: where the node would stand there, as tall as the other side's.
+                (None, Some(root)) if grow != Grow::Down => {
+                    let other = span(if grow == Grow::Left { Grow::Right } else { Grow::Left }).map_or(root, |s| s.union(root));
+                    let x0 = if grow == Grow::Left { root.x0 - MIND_GAP_X - width } else { root.x1 + MIND_GAP_X };
+                    Rect::new(x0, other.y0, x0 + width, other.y1)
+                }
+                _ => continue,
             };
             let band: Rect = if grow == Grow::Down { span.inflate(MIND_GAP_Y, MIND_GAP_X / 2.0) } else { span.inflate(MIND_GAP_X / 2.0, MIND_GAP_Y) };
             if !band.contains(mid) {

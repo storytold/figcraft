@@ -127,3 +127,18 @@ fn a_node_dragged_away_from_every_column_goes_back() {
     assert_eq!(tree(&s, root), was);
     assert_eq!(was.iter().map(|(n, _)| bx(&s, *n)).collect::<Vec<_>>(), places);
 }
+
+#[test]
+fn a_first_nodes_child_dragged_to_its_empty_other_side_starts_a_column_there() {
+    let mut s = board();
+    let (root, [a, b, c], _) = map(&mut s);
+    let under_a = add_child(&mut s, a);
+    // Every child is on the right: left of the first node, where a column would stand.
+    let to = Point::new(bx(&s, root).x0 - 88.0 - bx(&s, a).width() / 2.0, bx(&s, root).center().y);
+    drag(&mut s, a, to);
+    assert!(bx(&s, a).x1 < bx(&s, root).x0, "a is left of the first node now");
+    assert!(bx(&s, under_a).x1 < bx(&s, a).x0, "and its child follows it");
+    assert_eq!(branch_sides(&s, a), (Side::Left, Side::Right));
+    assert_eq!(branch_sides(&s, under_a), (Side::Left, Side::Right), "the branch under it turns too");
+    assert!(bx(&s, root).x1 < bx(&s, b).x0 && bx(&s, root).x1 < bx(&s, c).x0, "b and c stay on the right");
+}
