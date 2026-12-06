@@ -1,8 +1,9 @@
-//! A minimal ICC v4 display profile writer (matrix/TRC: colorants, white point, chromatic
-//! adaptation and parametric sRGB curves), built from the ICC.1 specification. Used to tag
-//! exported images with the document's colour profile.
+//! A minimal ICC profile writer, built from the ICC.1 specification: v4 matrix/TRC display
+//! profiles (colorants, white point, chromatic adaptation and parametric sRGB curves) that tag
+//! exported images with the document's colour profile, and a CMYK output profile of the naive
+//! CMYK conversion that print PDFs name as their output intent.
 
-use crate::profile::{Mat3, apply, inverse, mul, xy_to_xyz};
+use crate::profile::{D65, Mat3, apply, decode, encode, inverse, mul, xy_to_xyz};
 
 /// The ICC profile connection space illuminant (D50).
 const PCS_D50: [f64; 3] = [0.9642, 1.0, 0.8249];
@@ -84,7 +85,7 @@ pub(crate) fn matrix_trc_profile(description: &str, to_xyz: &Mat3, white: (f64, 
     for v in SRGB_CURVE {
         para.fixed(v);
     }
-    let tags: [(&[u8; 4], Vec<u8>); 10] = [
+    let tags = [
         (b"desc", mluc(description)),
         (b"cprt", mluc("No copyright, use freely")),
         (b"wtpt", xyz(PCS_D50)),
@@ -96,12 +97,17 @@ pub(crate) fn matrix_trc_profile(description: &str, to_xyz: &Mat3, white: (f64, 
         (b"gTRC", para.0.clone()),
         (b"bTRC", para.0),
     ];
+    assemble(0x0430_0000, b"mntr", b"RGB ", b"XYZ ", &tags)
+}
+
+/// A profile from its header fields (version, class, colour space, connection space) and tags.
+fn assemble(version: u32, class: &[u8; 4], space: &[u8; 4], pcs: &[u8; 4], tags: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
     // Tag data follows the header and the tag table, each element 4-byte aligned.
     let mut offset = 128 + 4 + 12 * tags.len();
     let mut table = Be::default();
     table.u32(tags.len() as u32);
     let mut data = Vec::new();
-    for (sig, bytes) in &tags {
+    for (sig, bytes) in tags {
         table.sig(sig).u32(offset as u32).u32(bytes.len() as u32);
         let padded = bytes.len().div_ceil(4) * 4;
         data.extend_from_slice(bytes);
@@ -111,10 +117,10 @@ pub(crate) fn matrix_trc_profile(description: &str, to_xyz: &Mat3, white: (f64, 
     let mut h = Be::default();
     h.u32(offset as u32) // profile size
         .zeros(4) // preferred CMM
-        .u32(0x0430_0000) // version 4.3
-        .sig(b"mntr")
-        .sig(b"RGB ")
-        .sig(b"XYZ ")
+        .u32(version)
+        .sig(class)
+        .sig(space)
+        .sig(pcs)
         .u16(2026)
         .u16(1)
         .u16(1)
@@ -130,4 +136,138 @@ pub(crate) fn matrix_trc_profile(description: &str, to_xyz: &Mat3, white: (f64, 
     out.extend_from_slice(&table.0);
     out.extend_from_slice(&data);
     out
+}
+
+/// Grid points per input channel of the CMYK → XYZ table (4 inputs).
+const A2B_GRID: usize = 9;
+/// Grid points per input channel of the XYZ → CMYK and gamut tables (3 inputs).
+const B2A_GRID: usize = 17;
+/// Entries of the linear → sRGB curves in front of the XYZ → CMYK table.
+const CURVE_ENTRIES: usize = 1024;
+/// XYZ as table values: `0..=1` covers XYZ `0..=65535 / 32768` (`0x8000` is 1.0).
+const XYZ_RANGE: f64 = 65535.0 / 32768.0;
+
+/// An ICC v4 output profile describing FigCraft's naive CMYK ([`crate::cmyk`]): CMYK maps back
+/// to sRGB as `R = (1 − C)(1 − K)` (likewise G and B) and on to XYZ; XYZ maps to linear sRGB (the
+/// matrix of a `lutBtoAType`, so the grid after it lines up with the sRGB gamut), is encoded by
+/// its curves and goes to CMYK with the formula the PDF writer uses. It describes that
+/// arithmetic, not any press or paper, so it suits an output intent that tells a printer how the
+/// CMYK was made.
+pub(crate) fn naive_cmyk_profile(description: &str) -> Vec<u8> {
+    let to_xyz = mul(&bradford(xy_to_xyz(D65), PCS_D50), &crate::ColorProfile::Srgb.to_xyz());
+    let from_xyz = inverse(&to_xyz).unwrap_or(to_xyz);
+    let a2b = lut16(4, A2B_GRID, 3, |v| {
+        let rgb = crate::cmyk::to_srgb([v[0], v[1], v[2], v[3]].map(|c| c as f32));
+        apply(&to_xyz, rgb.map(decode)).map(|x| unit16(x / XYZ_RANGE)).to_vec()
+    });
+    // Table values → linear sRGB (clipped by the table), then the sRGB curve.
+    let to_linear = from_xyz.map(|row| row.map(|v| v * XYZ_RANGE));
+    let srgb_curve: Vec<u16> = (0..CURVE_ENTRIES).map(|i| unit16(f64::from(encode(i as f64 / (CURVE_ENTRIES - 1) as f64)))).collect();
+    let b2a = lut_b_to_a(&to_linear, &srgb_curve, B2A_GRID, 4, |v| {
+        let [r, g, b] = [v[0], v[1], v[2]].map(|c| c as f32);
+        crate::cmyk::from_srgb(r, g, b).map(|c| unit16(f64::from(c))).to_vec()
+    });
+    let gamt = lut16(3, B2A_GRID, 1, |v| {
+        let out = apply(&from_xyz, [v[0], v[1], v[2]].map(|x| x * XYZ_RANGE)).iter().any(|l| crate::profile::outside(*l));
+        vec![if out { u16::MAX } else { 0 }]
+    });
+    let tags = [
+        (b"desc", mluc(description)),
+        (b"cprt", mluc("No copyright, use freely")),
+        (b"wtpt", xyz(PCS_D50)),
+        (b"A2B0", a2b),
+        (b"B2A0", b2a),
+        (b"gamt", gamt),
+    ];
+    assemble(0x0430_0000, b"prtr", b"CMYK", b"XYZ ", &tags)
+}
+
+/// A `0..=1` value as a 16-bit table entry.
+fn unit16(v: f64) -> u16 {
+    if v.is_finite() { (v.clamp(0.0, 1.0) * 65535.0).round() as u16 } else { 0 }
+}
+
+/// The CLUT entries `f` gives for each point of a `grid`-point grid over `inputs` channels
+/// (inputs in `0..=1`, the first varying slowest), `outputs` 16-bit values each.
+fn clut(b: &mut Be, inputs: usize, grid: usize, outputs: usize, f: impl Fn(&[f64]) -> Vec<u16>) {
+    let mut point = vec![0.0; inputs];
+    for n in 0..grid.pow(inputs as u32) {
+        let mut rest = n;
+        for slot in point.iter_mut().rev() {
+            *slot = (rest % grid) as f64 / (grid - 1) as f64;
+            rest /= grid;
+        }
+        let mut out = f(&point);
+        out.resize(outputs, 0);
+        for v in out {
+            b.u16(v);
+        }
+    }
+}
+
+/// A `lut16Type` table: identity matrix and curves around a CLUT (see [`clut`]).
+fn lut16(inputs: usize, grid: usize, outputs: usize, f: impl Fn(&[f64]) -> Vec<u16>) -> Vec<u8> {
+    let mut b = Be::default();
+    b.sig(b"mft2").zeros(4);
+    b.0.extend_from_slice(&[inputs as u8, outputs as u8, grid as u8, 0]);
+    for i in 0..9 {
+        b.fixed(if i % 4 == 0 { 1.0 } else { 0.0 });
+    }
+    b.u16(2).u16(2);
+    for _ in 0..inputs {
+        b.u16(0).u16(u16::MAX);
+    }
+    clut(&mut b, inputs, grid, outputs, f);
+    for _ in 0..outputs {
+        b.u16(0).u16(u16::MAX);
+    }
+    b.0
+}
+
+/// `curveType`: identity without entries.
+fn curve(entries: &[u16]) -> Vec<u8> {
+    let mut b = Be::default();
+    b.sig(b"curv").zeros(4).u32(entries.len() as u32);
+    for v in entries {
+        b.u16(*v);
+    }
+    b.0.resize(b.0.len().div_ceil(4) * 4, 0);
+    b.0
+}
+
+/// A three-input `lutBtoAType` table: identity B curves, `matrix` (no offset), `m_curve` on
+/// every channel, a CLUT (see [`clut`]) and identity A curves.
+fn lut_b_to_a(matrix: &Mat3, m_curve: &[u16], grid: usize, outputs: usize, f: impl Fn(&[f64]) -> Vec<u16>) -> Vec<u8> {
+    let identity = curve(&[]);
+    let b_curves = identity.repeat(3);
+    let mut m = Be::default();
+    for v in matrix.as_flattened() {
+        m.fixed(*v);
+    }
+    m.zeros(12);
+    let m_curves = curve(m_curve).repeat(3);
+    let mut table = Be::default();
+    table.0.extend((0..16).map(|i| if i < 3 { grid as u8 } else { 0 }));
+    table.0.extend_from_slice(&[2, 0, 0, 0]);
+    clut(&mut table, 3, grid, outputs, f);
+    table.0.resize(table.0.len().div_ceil(4) * 4, 0);
+    let a_curves = identity.repeat(outputs);
+    // Offsets from the tag's start: the 32-byte header, then each part in evaluation order.
+    let mut offset = 32;
+    let mut at = |part: &[u8]| {
+        let o = offset;
+        offset += part.len();
+        o as u32
+    };
+    let offsets = [at(&b_curves), at(&m.0), at(&m_curves), at(&table.0), at(&a_curves)];
+    let mut b = Be::default();
+    b.sig(b"mBA ").zeros(4);
+    b.0.extend_from_slice(&[3, outputs as u8, 0, 0]);
+    for o in offsets {
+        b.u32(o);
+    }
+    for part in [&b_curves, &m.0, &m_curves, &table.0, &a_curves] {
+        b.0.extend_from_slice(part);
+    }
+    b.0
 }

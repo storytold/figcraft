@@ -2974,6 +2974,7 @@ name = "figcraft-color"
 version = "0.19.0"
 dependencies = [
  "kurbo",
+ "moxcms",
  "serde",
  "serde_json",
 ]

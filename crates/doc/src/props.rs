@@ -1455,7 +1455,7 @@ impl ExportSize {
     }
 }
 
-/// Print settings of a PDF export: bleed, printer's marks and CMYK colour.
+/// Print settings of a PDF export: bleed, printer's marks, CMYK colour and its output intent.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PrintSettings {
@@ -1470,6 +1470,9 @@ pub struct PrintSettings {
     pub bleed_marks: bool,
     /// CMYK colour (converted from RGB) instead of RGB.
     pub cmyk: bool,
+    /// With `cmyk`: name the profile of the CMYK conversion as the file's output intent.
+    #[serde(alias = "output_intent")]
+    pub output_intent: bool,
 }
 
 impl PrintSettings {
@@ -1483,6 +1486,11 @@ impl PrintSettings {
     /// The bleed made safe: finite, within `0..=MAX_BLEED`.
     pub fn bleed(&self) -> f64 {
         if self.bleed.is_finite() { self.bleed.clamp(0.0, Self::MAX_BLEED) } else { 0.0 }
+    }
+
+    /// Whether the file gets an output intent: CMYK colour with the option on.
+    pub fn writes_output_intent(&self) -> bool {
+        self.cmyk && self.output_intent
     }
 
     pub fn marks(&self) -> bool {

@@ -50,7 +50,7 @@ pub struct PdfOptions {
     pub raster_scale: f64,
     /// Document title (metadata).
     pub title: Option<String>,
-    /// Bleed, printer's marks and CMYK colour.
+    /// Bleed, printer's marks, CMYK colour and its output intent.
     pub print: PrintSettings,
     /// A one-page export's page area (page coordinates) instead of its layers' bounds.
     pub area: Option<Rect>,
@@ -172,14 +172,19 @@ fn write(doc: &Document, pages: &[(Vec<NodeId>, Rect)], opts: &PdfOptions) -> Re
 }
 
 fn write_inner(doc: &Document, pages: &[(Vec<NodeId>, Rect)], opts: &PdfOptions) -> Result<Vec<u8>, PdfError> {
-    let mut pdf = krilla::Document::new();
+    let print = &opts.print;
+    let mut pdf = if print.writes_output_intent() {
+        let output_intent = Some(print::output_intent().ok_or_else(|| PdfError::Write("the CMYK output intent profile".into()))?);
+        krilla::Document::new_with(krilla::SerializeSettings { output_intent, ..Default::default() })
+    } else {
+        krilla::Document::new()
+    };
     let mut meta = krilla::metadata::Metadata::new().creator("FigCraft".into()).producer("FigCraft".into());
     if let Some(t) = opts.title.as_ref().filter(|t| !t.trim().is_empty()) {
         meta = meta.title(t.clone());
     }
     pdf.set_metadata(meta);
     let mut ex = draw::Exporter::new(doc, opts);
-    let print = &opts.print;
     for (ids, b) in pages {
         // Zero-area nodes (a line, an empty group) still get a (tiny) page.
         let (w, h) = (b.width().max(1.0), b.height().max(1.0));
