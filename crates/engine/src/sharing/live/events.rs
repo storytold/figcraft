@@ -301,6 +301,13 @@ impl Session {
             (Signal::CHAT, Some(_)) => {
                 live.chats.insert(peer, sig.text);
             }
+            (Signal::EMOTE, Some(name)) => {
+                let (Some((kind, page, x, y)), Some(uid)) = (sig.emote_of(), live.doc_uid) else { return };
+                let Some(emote) = crate::board::Emote::from_id(kind) else { return };
+                if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid && crate::board::is_board(&d.doc)) {
+                    crate::board::record_emote(ds, crate::board::EmoteBurst { emote, page, x, y, at: web_time::Instant::now(), by: Some(name) });
+                }
+            }
             (Signal::SPOTLIGHT, Some(name)) if sig.on() => {
                 // Theirs takes over from yours or anyone else's.
                 live.spotlight = Some(peer);
@@ -371,6 +378,18 @@ impl Session {
             self.live.send(id, [ClientMsg::Signal(sig.clone())]);
         }
         Ok(sig.text)
+    }
+
+    /// Pass a `kind` emote at `(x, y)` on `page` on to the others in the active document's session.
+    /// False when nobody else gets it: no live session, a host without signals, or a tab that isn't
+    /// the session's document.
+    pub(crate) fn live_emote(&mut self, kind: &str, page: NodeId, x: f64, y: f64) -> bool {
+        if self.signal_blocker().is_some() || !self.live_shared() {
+            return false;
+        }
+        let Some(id) = self.live_mut().map(|l| l.id) else { return false };
+        self.live.send(id, [ClientMsg::Signal(Signal::emote(kind, page, x, y))]);
+        true
     }
 
     /// Start (`on`) or stop asking everyone to follow your view.

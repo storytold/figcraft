@@ -128,6 +128,8 @@ pub struct DocState {
     /// The canvas fits the page's content when it first gets its size. Off when the view was
     /// restored from where the file was left ([`Session::restore_view`]).
     pub fit_when_sized: bool,
+    /// Emotes showing on the board, yours and others' in its live session (not saved).
+    pub emotes: Vec<crate::board::EmoteBurst>,
 }
 
 /// A version shown on the canvas in place of the document: read-only until it's restored or the
@@ -197,6 +199,7 @@ impl DocState {
             image_writes: BTreeMap::new(),
             page_views: BTreeMap::new(),
             fit_when_sized: true,
+            emotes: Vec::new(),
         };
         st.zoom_to_fit();
         st

@@ -892,6 +892,10 @@ one undo step and returns the ids it made:
   again.
 - `board.stamp {x, y, stamp: thumbsUp|heart|plusOne|star|question|check}` → `{id}`: a round badge
   centred there, with your name on it for hover.
+- `board.emote {kind: heart|thumbsUp|laugh|fire|clap, x, y}` → `{kind, x, y, shared}`: a reaction
+  that floats up and fades at that point of the page for about 1.5 s. It is not an edit (nothing in
+  the file, no undo step); in a live session it goes to the others as a signal (`shared: true` says
+  it was sent; a host older than this version drops it).
 - `board.ink {path | points, highlighter?, color?, select? (default true)}` → `{id}`: a marker (or
   wide, see-through highlighter) stroke.
 - `board.setColor {ids?, color}`: stickies and shapes take it as their fill, connectors and ink as
@@ -1005,7 +1009,9 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   `tool.marker` (`M`), `tool.highlighter` (`U`), `tool.eraser` (`E`), `tool.stamp` (`W`), `tool.codeBlock` (`` ` ``), and
   `board.nextSticky` (`Shift+Cmd/Ctrl+Enter`, also while typing in a sticky; on a mind map node it
   makes the node's next sibling) and `board.mindMapAdd` (`Cmd/Ctrl+Enter` on a mind map node, also
-  while typing in one). Keys no design-file shortcut uses; on a design file they refuse.
+  while typing in one). Keys no design-file shortcut uses; on a design file they refuse. Holding `Y`
+  over a board opens the stamp wheel in the app (`board.stamp` and `board.emote` do the same
+  headless).
 - `view.pan {dx, dy, big?}`: the arrow keys with nothing selected (`key ArrowRight` does the same)
   pan the view by 64 screen pixels a step, 320 with `big` (Shift).
 - `view.multiplayerCursors {on?}` (`Alt+Cmd+\`): show or hide others' cursors in a live session.

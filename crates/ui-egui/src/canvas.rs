@@ -49,6 +49,7 @@ pub mod measure_overlay;
 pub mod proto_canvas;
 pub mod render_worker;
 pub(crate) mod selection_spacing;
+pub mod stamp_wheel;
 pub mod variant_add;
 pub mod widget_bar;
 
@@ -103,6 +104,8 @@ pub struct CanvasState {
     /// The zoom tool (Z held): zooming out (Alt) or in, and where its drag started.
     zoom_tool: Option<bool>,
     zoom_drag: Option<Pos2>,
+    /// The stamp wheel, while it is open (Y held on a board).
+    pub wheel: Option<stamp_wheel::Wheel>,
     pub last_pointer: Option<Point>,
     /// The real pointer was over the canvas last frame (leaving it clears what it hovered).
     hovering: bool,
@@ -197,6 +200,7 @@ impl Default for CanvasState {
             middle_pan: None,
             cursor: None,
             zoom_tool: None,
+            wheel: None,
             zoom_drag: None,
             last_pointer: None,
             hovering: false,
@@ -606,8 +610,10 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     crate::handles::draw(app, &painter);
     crate::board_facilitate::badges(app, &painter);
     crate::board_bar::stamp_author(app, &painter, ctx.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p)));
+    crate::stamp_wheel::emotes(app, &painter, &ctx);
     crate::board_bar::show(app, &ctx);
     crate::board_connect::show(app, &ctx);
+    crate::stamp_wheel::show(app, &ctx);
     crate::board_facilitate::show(app, &ctx, rect);
     crate::widget_bar::show(app, &ctx);
     crate::variant_add::show(app, &ctx);
