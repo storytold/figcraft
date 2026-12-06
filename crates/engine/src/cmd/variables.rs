@@ -321,19 +321,29 @@ fn sort_variables(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn sort_collections(s: &mut Session, p: &Value) -> Result<Value> {
     let descending = boolean(p, "descending").unwrap_or(false);
-    let doc = s.doc_mut()?;
-    // This file's own collections only: copies of library collections keep their places.
+    reorder_own_collections(s.doc_mut()?, |own| {
+        own.sort_by(|a, b| {
+            let o = natural_cmp(&a.name, &b.name);
+            if descending { o.reverse() } else { o }
+        });
+        Ok(())
+    })?;
+    ok()
+}
+
+/// Reorder this file's own collections with `order`, among the slots they hold: copies of library
+/// collections keep their places. Nothing changes when `order` fails.
+fn reorder_own_collections(doc: &mut Document, order: impl FnOnce(&mut Vec<Collection>) -> Result<()>) -> Result<()> {
     let slots: Vec<usize> =
         (0..doc.variables.collections.len()).filter(|&i| !crate::library::is_remote_collection(doc, &doc.variables.collections[i].id)).collect();
-    let mut own: Vec<Collection> = slots.iter().map(|&i| doc.variables.collections[i].clone()).collect();
-    own.sort_by(|a, b| {
-        let o = natural_cmp(&a.name, &b.name);
-        if descending { o.reverse() } else { o }
-    });
+    let mut own: Vec<Collection> = slots.iter().filter_map(|&i| doc.variables.collections.get(i).cloned()).collect();
+    order(&mut own)?;
     for (i, c) in slots.into_iter().zip(own) {
-        doc.variables.collections[i] = c;
+        if let Some(slot) = doc.variables.collections.get_mut(i) {
+            *slot = c;
+        }
     }
-    ok()
+    Ok(())
 }
 
 fn move_collection(s: &mut Session, p: &Value) -> Result<Value> {
@@ -359,19 +369,14 @@ fn move_collection(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => None,
     };
-    // Only this file's collections change places, among the slots they hold, as in a sort.
-    let slots: Vec<usize> =
-        (0..doc.variables.collections.len()).filter(|&i| !crate::library::is_remote_collection(doc, &doc.variables.collections[i].id)).collect();
-    let mut list: Vec<Collection> = slots.iter().filter_map(|&i| doc.variables.collections.get(i).cloned()).collect();
-    let from = list.iter().position(|x| x.id == id).ok_or_else(|| bad(cmd, "no such collection"))?;
-    let c = list.remove(from);
-    let at = before.and_then(|b| list.iter().position(|x| x.id == b)).unwrap_or(list.len());
-    list.insert(at, c);
-    for (i, c) in slots.into_iter().zip(list) {
-        if let Some(slot) = doc.variables.collections.get_mut(i) {
-            *slot = c;
-        }
-    }
+    // Only this file's collections change places, as in a sort.
+    reorder_own_collections(doc, |own| {
+        let from = own.iter().position(|x| x.id == id).ok_or_else(|| bad(cmd, "no such collection"))?;
+        let c = own.remove(from);
+        let at = before.and_then(|b| own.iter().position(|x| x.id == b)).unwrap_or(own.len());
+        own.insert(at, c);
+        Ok(())
+    })?;
     ok()
 }
 
