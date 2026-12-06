@@ -13,6 +13,7 @@ pub mod colorpicker;
 pub mod field_math;
 pub mod field_wheel;
 pub mod font_preview;
+pub(crate) mod plugin_tile;
 pub mod style_picker;
 
 pub const ROW_H: f32 = 32.0;
