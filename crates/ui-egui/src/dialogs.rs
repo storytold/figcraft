@@ -461,10 +461,7 @@ fn agent_settings(app: &mut FigApp, ctx: &Context) {
         return;
     }
     let settings = app.session.prefs.agents.clone();
-    let servers = app.session.prefs.agent_servers.join(
-        "
-",
-    );
+    let servers = app.session.prefs.agent_servers.join("\n");
     let mut next = None;
     let mut next_servers = None;
     let mut open = true;
