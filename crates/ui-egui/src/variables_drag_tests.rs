@@ -170,6 +170,27 @@ fn escape_cancels_a_variable_drag_even_with_another_dialog_open() {
 }
 
 #[test]
+fn escape_cancels_a_variable_drag_even_with_a_comment_thread_open() {
+    let mut u = window(&[]);
+    // A comment thread open on the canvas closes on Escape too.
+    let c = u.app.run("comment.add", json!({"x": 10, "y": 10, "text": "Check the spacing"})).and_then(|r| r["id"].as_u64());
+    u.app.ui.comments.open = c;
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    let before = names(&u);
+    let (red, blue) = (row(&mut u, "red"), row(&mut u, "blue"));
+    u.drag_to(red, blue + LOWER);
+    u.frame(vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+    u.button(blue + LOWER, false);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert_eq!(names(&u), before);
+    assert!(c.is_some() && u.app.ui.comments.open == c, "the drag takes the Escape");
+}
+
+#[test]
 fn a_drop_on_a_row_a_window_opened_over_during_the_drag_does_nothing() {
     let mut u = window(&[]);
     let before = names(&u);
@@ -312,6 +333,37 @@ fn a_group_drag_ends_when_its_collection_is_no_longer_shown() {
         u.frame(vec![]);
     }
     assert_eq!(names(&u), ["space/tiny", "size/big"], "Other's group stays where it was");
+}
+
+#[test]
+fn a_group_drag_ends_when_no_group_is_left() {
+    let mut u = window(&[]);
+    // Preferences, under the window, closes on Escape once no drag takes it.
+    let st = u.app.ui.variables.take();
+    u.app.ui.preferences = true;
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    u.app.ui.variables = st;
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    let (space, color) = (side(&mut u, "space"), side(&mut u, "color"));
+    u.drag_to(space, color);
+    // With the button still down, every grouped variable goes (from the command line, say).
+    let ids: Vec<String> = u.app.session.doc().unwrap().variables.variables.iter().map(|v| v.id.clone()).collect();
+    for id in ids {
+        u.app.run("variable.delete", json!({"variable": id}));
+    }
+    u.button(color, false);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    u.frame(vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert!(!u.app.ui.preferences, "Escape reaches Preferences: the drag is over");
 }
 
 #[test]

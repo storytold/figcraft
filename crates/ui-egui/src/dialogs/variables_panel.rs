@@ -713,6 +713,8 @@ fn group_rows(app: &mut FigApp, ui: &mut Ui, view: &View, coll: &Collection, st:
     let names: Vec<&str> = members.iter().map(|v| v.name.as_str()).collect();
     let list = groups(names.iter().copied());
     if list.is_empty() {
+        // No group left (the last grouped variable went during the drag, say): none drags.
+        st.group_drag = None;
         return;
     }
     // A drag whose release nothing saw ends before a row here takes it. (`keys` ends one on
@@ -876,8 +878,8 @@ fn group_renames(members: &[&Variable], g: &str, new: &str) -> Option<(String, V
 /// number when `onto` already holds that name), and each variable's (id, new name), deepest name
 /// first. Names are as `variable.update` keeps them, each part trimmed. None when it is already
 /// there, when `onto` is `g` or inside it, when an inherited variable (named in the collection it
-/// extends) would move, or when a new name would be too long, outside the group's new path, or the
-/// same as another's.
+/// extends) would move, or when a new name would be too long, out of its subgroup, or the same as
+/// another's.
 fn group_drop(members: &[&Variable], g: &str, onto: &str) -> Option<(String, Vec<(String, String)>)> {
     if onto == g || onto.starts_with(&format!("{g}/")) || group_of(g) == onto {
         return None;
@@ -898,10 +900,18 @@ fn group_drop(members: &[&Variable], g: &str, onto: &str) -> Option<(String, Vec
         return None;
     }
     moved.sort_by_key(|(_, rest)| std::cmp::Reverse(rest.len()));
-    let moves: Vec<(String, String)> = moved.into_iter().map(|(v, rest)| (v.id.clone(), tidy_name(&format!("{to}/{rest}")))).collect();
-    let inside = format!("{to}/");
+    let mut moves: Vec<(String, String)> = Vec::new();
+    for (v, rest) in moved {
+        let name = tidy_name(&format!("{to}/{rest}"));
+        // Each variable stays in its subgroup, as `variable.update` keeps the name (each part
+        // trimmed): `A/g/sub/` moved onto `B` would be `B/g/sub`, in `B/g` and out of `sub`.
+        if group_of(&name) != tidy_name(&format!("{to}/{}", group_of(rest))) || too_long(&name) {
+            return None;
+        }
+        moves.push((v.id.clone(), name));
+    }
     let distinct = moves.iter().map(|(_, name)| name).collect::<std::collections::HashSet<_>>().len() == moves.len();
-    (distinct && moves.iter().all(|(_, name)| name.starts_with(&inside) && !too_long(name))).then_some((to, moves))
+    distinct.then_some((to, moves))
 }
 
 /// Whether `name` is longer than a variable's name can be: `variable.update` would cut it, so a
@@ -1323,10 +1333,9 @@ fn drop_plan(vars: &Variables, coll: &Collection, ids: &[String], g: &str, at: O
     // The table lists each group's variables in stored order. A drop that renames nothing and
     // keeps the group's order changes nothing shown: it would only reorder the stored list, unseen,
     // and add an undo step.
-    let in_group = |order: &[&str]| -> Vec<String> {
-        let shown = |id: &str| carried.contains(&id) || stored.iter().any(|v| v.id == id && group_of(&v.name) == g);
-        order.iter().filter(|id| shown(id)).map(|id| id.to_string()).collect()
-    };
+    // (A set, as this runs on every frame of a drag over the table.)
+    let shown: std::collections::HashSet<&str> = stored.iter().filter(|v| moved(v) || group_of(&v.name) == g).map(|v| v.id.as_str()).collect();
+    let in_group = |order: &[&str]| -> Vec<String> { order.iter().filter(|id| shown.contains(*id)).map(|id| id.to_string()).collect() };
     if from.is_some() && then != now && (!steps.is_empty() || in_group(&then) != in_group(&now)) {
         steps.push(json!({"command": "variable.move", "params": {"variables": carried, "before": before}}));
     }
@@ -2079,6 +2088,19 @@ mod tests {
         );
         assert_eq!(dropped(&["A/g/x", "A/g/ x"], "A/g", "B"), None, "two names would become one");
         assert_eq!(dropped(&["A/g/x", "A/g/"], "A/g", "B"), None, "a name would land beside the group");
+    }
+
+    #[test]
+    fn a_group_drop_keeps_each_variable_in_its_subgroup() {
+        // Trimmed, a name ending in `/` would move up out of its subgroup.
+        assert_eq!(dropped(&["A/g/x", "A/g/sub/"], "A/g", "B"), None, "`B/g/sub` would be in `B/g`, not in `sub`");
+        assert_eq!(dropped(&["A/g/x", "A/g/"], "A", "B"), None, "`B/A/g` would be in `B/A`, not in `g`");
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(
+            dropped(&["A/g/ s /x"], "A/g", "B"),
+            Some(("B/g".into(), vec![pair("A/g/ s /x", "B/g/s/x")])),
+            "a trimmed subgroup is still the subgroup"
+        );
     }
 
     #[test]
