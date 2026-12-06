@@ -83,3 +83,28 @@ fn cmd_l_in_the_pane_waits_while_text_is_being_edited() {
     let present = figcraft_engine::cmd::proto::present_link(b);
     assert_ne!(copied.lock().unwrap().as_deref(), Some(present.as_str()), "typing keeps the key");
 }
+
+#[test]
+fn cmd_l_in_the_popped_out_preview_copies_the_link_and_says_so_in_that_window() {
+    let (mut u, a, b, _) = setup();
+    u.ctx.set_embed_viewports(false);
+    let copied = std::sync::Arc::new(std::sync::Mutex::new(None));
+    u.app.services = Box::new(Clipboard(copied.clone()));
+    u.run("proto.preview", json!({"start": b, "window": true}));
+    assert_eq!(u.app.inspect()["previewWindow"], json!(true));
+    assert_eq!(u.preview()["current"], json!(b));
+    cmd_l(&mut u, pos2(700.0, 500.0));
+    let link = copied.lock().unwrap().clone().expect("a link on the clipboard");
+    assert_eq!(link, figcraft_engine::cmd::proto::present_link(b));
+    // The toast shows in the preview's own window, not in the editor's.
+    let toast = |u: &crate::present_tests::Ui| u.app.ui.preview.as_ref().and_then(|p| p.toast.as_ref()).map(|t| t.0.clone());
+    assert_eq!(toast(&u).as_deref(), Some("Link copied"));
+    assert!(u.app.ui.toast.is_none(), "the editor's window shows no toast");
+    // It goes after the toast's time, as the editor's do.
+    u.frames((crate::clock::TOAST_SECS * 60.0) as usize + 2, Vec::new);
+    assert_eq!(toast(&u), None);
+    // The link presents from the pane's frame (B), not from the selected layer's (A).
+    assert_eq!(u.run("proto.present", json!({"link": link}))["start"], json!(b));
+    u.key(pos2(700.0, 500.0), Key::Escape);
+    assert_eq!(u.run("proto.present", json!({}))["start"], json!(a));
+}
