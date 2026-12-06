@@ -174,6 +174,7 @@ impl Worker {
                             agent.workdir = Some(dir.join("cli"));
                         }
                         if let Some(new) = history.as_ref()
+                            && new.exists()
                             && let Err(e) = agent.load_history(new)
                         {
                             log::warn!("{e}");

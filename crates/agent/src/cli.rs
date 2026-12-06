@@ -229,7 +229,7 @@ impl Drop for Staged {
         if let Some(dir) = self.0.take()
             && let Err(e) = std::fs::remove_dir_all(&dir)
         {
-            log::warn!("can't remove {}: {e}", dir.display());
+            log::warn!("can't remove the staged images: {}", e.kind());
         }
     }
 }
@@ -243,7 +243,7 @@ fn write_images(turn: &Turn<'_>, staged: &mut Staged) -> Result<Vec<PathBuf>, St
     use base64::Engine as _;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let dir = turn.workdir.join("attachments").join(format!("{stamp}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("can't make the image folder: {}", e.kind()))?;
     staged.0 = Some(dir.clone());
     let mut out = Vec::new();
     for (n, i) in turn.images.iter().enumerate() {
@@ -255,7 +255,7 @@ fn write_images(turn: &Turn<'_>, staged: &mut Staged) -> Result<Vec<PathBuf>, St
         };
         let bytes = base64::engine::general_purpose::STANDARD.decode(i.data.as_bytes()).map_err(|e| format!("an attached image is damaged: {e}"))?;
         let path = dir.join(format!("{n}.{ext}"));
-        std::fs::write(&path, bytes).map_err(|e| format!("can't write {}: {e}", path.display()))?;
+        std::fs::write(&path, bytes).map_err(|e| format!("can't write an attached image: {}", e.kind()))?;
         out.push(path);
     }
     Ok(out)
@@ -412,7 +412,7 @@ pub struct Outcome {
 pub fn run(turn: &Turn<'_>, on_text: &mut dyn FnMut(&str), cancel: &Arc<AtomicBool>) -> Outcome {
     let mut outcome = Outcome { session: turn.session.map(str::to_string), usage: Usage::default(), stopped: false, error: None };
     if let Err(e) = std::fs::create_dir_all(turn.workdir) {
-        log::warn!("can't create {}: {e}", turn.workdir.display());
+        log::warn!("can't create the working folder: {}", e.kind());
     }
     let name = turn.kind.label();
     // Declared before the child, so the copies outlive it: removed after it has exited.
@@ -427,7 +427,7 @@ pub fn run(turn: &Turn<'_>, on_text: &mut dyn FnMut(&str), cancel: &Arc<AtomicBo
     let mut child = match command(turn, &files).spawn() {
         Ok(c) => c,
         Err(e) => {
-            outcome.error = Some(format!("can't start {name} ({}): {e}", turn.program.display()));
+            outcome.error = Some(format!("can't start {name}: {}", e.kind()));
             return outcome;
         }
     };

@@ -419,7 +419,7 @@ impl AgentsFile {
     pub fn save(&self, path: Option<&Path>) -> Result<(), String> {
         let Some(path) = path else { return Err("this build has no settings folder to keep providers in".into()) };
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
+            std::fs::create_dir_all(dir).map_err(|e| format!("can't make the settings folder: {}", e.kind()))?;
         }
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| format!("can't encode the agent settings: {e}"))?;
         write_private(path, &bytes)
@@ -430,7 +430,7 @@ impl AgentsFile {
 /// platform has permissions.
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
+        std::fs::create_dir_all(dir).map_err(|e| format!("can't make the settings folder: {}", e.kind()))?;
     }
     let mut tmp = path.to_path_buf();
     tmp.set_extension("json.tmp");
@@ -442,17 +442,31 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
             use std::os::unix::fs::OpenOptionsExt as _;
             opts.mode(0o600);
         }
-        let mut file = opts.open(&tmp).map_err(|e| format!("can't write {}: {e}", tmp.display()))?;
+        let mut file = opts.open(&tmp).map_err(|e| format!("can't write the file: {}", e.kind()))?;
         use std::io::Write as _;
-        file.write_all(bytes).map_err(|e| format!("can't write {}: {e}", tmp.display()))?;
-        file.flush().map_err(|e| format!("can't write {}: {e}", tmp.display()))?;
+        file.write_all(bytes).map_err(|e| format!("can't write the file: {}", e.kind()))?;
+        file.flush().map_err(|e| format!("can't write the file: {}", e.kind()))?;
     }
-    std::fs::rename(&tmp, path).map_err(|e| format!("can't replace {}: {e}", path.display()))
+    std::fs::rename(&tmp, path).map_err(|e| format!("can't replace the file: {}", e.kind()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_hides_the_api_key() {
+        let mut p = Provider::new("Mine", ApiKind::OpenAiCompletions, "https://example.invalid");
+        p.api_key = "sk-secret-value".into();
+        let shown = format!("{p:?}");
+        assert!(shown.contains("<hidden>"));
+        assert!(!shown.contains("sk-secret-value"));
+        // No key is shown as empty, so the panel can tell it from a stored one.
+        p.api_key.clear();
+        let shown = format!("{p:?}");
+        assert!(!shown.contains("<hidden>"));
+        assert!(shown.contains("api_key: \"\""));
+    }
 
     #[test]
     fn endpoints_follow_the_dialect() {

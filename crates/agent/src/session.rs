@@ -493,10 +493,10 @@ impl Agent {
 
     /// Read back a conversation saved by [`save_history`](Self::save_history).
     pub fn load_history(&mut self, path: &Path) -> Result<(), String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("can't read {}: {e}", path.display()))?;
-        let file: ContextFile = serde_json::from_slice(&bytes).map_err(|e| format!("{} is damaged: {e}", path.display()))?;
+        let bytes = std::fs::read(path).map_err(|e| format!("can't read the conversation: {}", e.kind()))?;
+        let file: ContextFile = serde_json::from_slice(&bytes).map_err(|e| format!("the conversation file is damaged: {e}"))?;
         if file.version != 1 {
-            return Err(format!("{} was saved by another version", path.display()));
+            return Err("the conversation file was saved by another version".to_string());
         }
         self.messages = file.messages;
         self.usage = file.usage;
