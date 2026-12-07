@@ -328,3 +328,43 @@ fn board_stack_counts_the_whole_stack_its_first_sticky_is_in() {
     let out = s.execute("board.stack", &json!({"ids": [ids[0], ids[STACK_MAX - 1]]})).unwrap();
     assert_eq!(out["count"].as_u64(), Some(STACK_MAX as u64));
 }
+
+/// A rectangle put straight into stack `k`, as a peer's edit or an old file could leave it (no
+/// command, so no normalize pass has seen it yet).
+fn stray_in(s: &mut Session, k: NodeId) -> NodeId {
+    let doc = s.doc_mut().unwrap();
+    let r = doc.create(k, NodeKind::Rectangle, "Stray", 20.0, 30.0, 10.0, 10.0).unwrap();
+    doc.take_dirty();
+    r
+}
+
+#[test]
+fn a_stack_holds_only_stickies_and_never_takes_other_layers_with_it() {
+    let mut s = board();
+    let ids = (0..3).map(|i| sticky(&mut s, f64::from(i) * 400.0, 0.0)).collect::<Vec<_>>();
+    let k = id(&s.execute("board.stack", &json!({"ids": ids})).unwrap(), "id");
+    let page = s.page().unwrap();
+
+    // Moved into a stack by command, a layer goes back out, where it was on the page.
+    let r = id(&s.execute("node.create", &json!({"type": "rectangle", "x": 40, "y": 40, "width": 10, "height": 10})).unwrap(), "id");
+    let was = bx(&s, r);
+    s.execute("node.reparent", &json!({"ids": [r], "parent": k})).unwrap();
+    assert_eq!((node(&s, r).parent, bx(&s, r)), (Some(page), was), "out of the stack, in place");
+    assert_eq!(stack_stickies(s.doc().unwrap(), k), ids);
+    second_pass_is_a_no_op(&s);
+
+    // A stack dissolving down to one sticky keeps a layer found inside it.
+    let stray = stray_in(&mut s, k);
+    let at = bx(&s, stray);
+    s.execute("edit.delete", &json!({"ids": [ids[1], ids[2]]})).unwrap();
+    assert!(stacks(&s).is_empty(), "the stack goes");
+    assert_eq!((node(&s, stray).parent, bx(&s, stray)), (Some(page), at), "the layer stays, in place");
+
+    // So does a stack spread into a grid, and its layer isn't counted as a sticky.
+    s.execute("edit.undo", &json!({})).unwrap();
+    let stray = stray_in(&mut s, k);
+    let out = s.execute("board.spreadStack", &json!({"id": k})).unwrap();
+    assert!(!s.doc().unwrap().contains(k));
+    assert_eq!(out["ids"].as_array().unwrap().len(), 3);
+    assert_eq!(node(&s, stray).parent, Some(page), "the layer stays");
+}

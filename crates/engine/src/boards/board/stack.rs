@@ -160,10 +160,25 @@ fn set_badge(doc: &mut Document, stack: NodeId, count: usize, size: (f64, f64)) 
     Ok(())
 }
 
+/// A stack holds only its stickies and its count badge: any other layer that got into stack `id`
+/// (a reparent, a paste, a peer's edit) goes out to the stack's parent, just above it, keeping its
+/// place on the page, so laying the stack out, dissolving or spreading it never deletes it.
+fn evict_strays(doc: &mut Document, id: NodeId) -> Result<()> {
+    let badge = badge_of(doc, id);
+    let strays: Vec<NodeId> = doc.get(id)?.children.iter().copied().filter(|c| Some(*c) != badge && !is_sticky(doc, *c)).collect();
+    let Some(parent) = doc.get(id)?.parent.filter(|_| !strays.is_empty()) else { return Ok(()) };
+    for c in strays {
+        let at = doc.index_in_parent(id).map(|i| i + 1);
+        doc.reparent(c, parent, at)?;
+    }
+    Ok(())
+}
+
 /// Lay stack `id` out: its stickies where its layout puts them, its box around them and its badge
 /// counting them. With fewer than two stickies the stack goes, a last sticky staying where it is.
 pub(super) fn lay_out(doc: &mut Document, id: NodeId) -> Result<()> {
     let Some(layout) = layout_of(doc, id) else { return Ok(()) };
+    evict_strays(doc, id)?;
     let stickies = stack_stickies(doc, id);
     if stickies.len() < 2 {
         let parent = doc.get(id)?.parent;
@@ -447,9 +462,11 @@ pub(super) fn spread_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "board.spreadStack";
     require(s, cmd)?;
     let k = stack_param(cmd, s, p)?;
+    let cols = columns(cmd, p, stack_stickies(s.doc()?, k).len())?;
+    // Only the stack's own layers go with it.
+    evict_strays(s.doc_mut()?, k)?;
     let doc = s.doc()?;
     let stickies = stack_stickies(doc, k);
-    let cols = columns(cmd, p, stickies.len())?;
     let parent = doc.get(k)?.parent.ok_or_else(|| bad(cmd, "that stack has no parent"))?;
     let sizes: Vec<(f64, f64)> = stickies.iter().filter_map(|i| doc.node(*i)).map(|n| (n.width, n.height)).collect();
     let (world, index) = (doc.world_transform(k), doc.index_in_parent(k).unwrap_or(0));
