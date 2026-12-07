@@ -135,6 +135,27 @@ fn a_style_field_changed_both_ways_on_the_same_characters_conflicts() {
 }
 
 #[test]
+fn deleting_characters_the_other_side_restyled_conflicts() {
+    // One side deletes or retypes "b", the other makes it 20 px: either way round, the size would
+    // be lost with the character, so they conflict.
+    for to in ["", "x"] {
+        for delete_on_branch in [true, false] {
+            let (base, mut branch, mut main, t) = files(TextData::new("abc"));
+            let (deletes, restyles) = if delete_on_branch { (&mut branch, &mut main) } else { (&mut main, &mut branch) };
+            replace(deletes, t, "b", to);
+            edit(restyles, t, |d| d.restyle(1, 2, |s| s.font_size = 20.0));
+            kind_conflict(&base, &branch, &main, t);
+        }
+    }
+    // Restyling a character next to the deleted one still merges.
+    let (base, mut branch, mut main, t) = files(TextData::new("abc"));
+    replace(&mut branch, t, "b", "");
+    edit(&mut main, t, |d| d.restyle(2, 3, |s| s.font_size = 20.0));
+    let m = merged(&base, &branch, &main, t);
+    assert_eq!((m.characters.as_str(), m.style_at(1).font_size), ("ac", 20.0));
+}
+
+#[test]
 fn text_settings_merge_with_the_characters() {
     let (base, mut branch, mut main, t) = files(TextData::new("Hello world"));
     edit(&mut branch, t, |d| d.align_h = TextAlignH::Center);
@@ -203,6 +224,17 @@ fn a_paragraph_whose_text_is_replaced_keeps_the_other_sides_settings() {
             let m = merged(&base, &branch, &main, t);
             assert_eq!(m.characters, text.replace(from, to));
             assert_eq!(lists(&m).last(), Some(&ListStyle::Bulleted), "{text:?}, rewritten on the branch: {rewrite_on_branch}");
+        }
+    }
+    // Rewritten with a line break at its end, or deleted with its line break, it is no longer the
+    // same paragraph: the other side's bullet would be lost, so they conflict, either way round.
+    for (text, from, to) in [("one\ntwo", "two", "xyz\n"), ("one\ntwo\nthree", "two\n", "")] {
+        for rewrite_on_branch in [true, false] {
+            let (base, mut branch, mut main, t) = files(TextData::new(text));
+            let (rewrites, lists_it) = if rewrite_on_branch { (&mut branch, &mut main) } else { (&mut main, &mut branch) };
+            replace(rewrites, t, from, to);
+            edit(lists_it, t, |d| d.set_para_lists(4, 7, |p| p.list = ListStyle::Bulleted));
+            kind_conflict(&base, &branch, &main, t);
         }
     }
     // Its settings changed both ways conflict.

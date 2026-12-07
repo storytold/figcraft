@@ -35,15 +35,13 @@ const SAVED: &[&str] = &["saved_breaks", "saved_size"];
 const BY_CHAR: &[&str] = &["characters", "style", "runs", "paragraphs"];
 
 /// One side's edit of the base: base chars `start..end` replaced by the side's chars
-/// `at..at + len`. `whole` marks the changed middle taken as one edit past the edit-script budget,
-/// which may hold chars the side kept.
+/// `at..at + len`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Hunk {
     start: usize,
     end: usize,
     at: usize,
     len: usize,
-    whole: bool,
 }
 
 /// Where a merged character comes from: a base char both sides kept (its index in the base, the
@@ -56,11 +54,12 @@ enum Src {
     Same(usize, usize),
 }
 
-/// The merged chars' sources, and the base chars a side's whole-middle edit ([`Hunk::whole`])
-/// replaced while the other side kept them: (the other side, the base index, its index there).
+/// The merged chars' sources, and the base chars one side's edit removed while the other side kept
+/// them (among them, past the edit-script budget, chars the edit kept too): (the other side, the
+/// base index, its index there).
 struct Edits {
     src: Vec<Src>,
-    unsure: Vec<(Side, usize, usize)>,
+    removed: Vec<(Side, usize, usize)>,
 }
 
 /// The furthest `x` on diagonal `k` in row `d` of a Myers trace (row `d` holds diagonals
@@ -153,13 +152,13 @@ fn hunks<T: PartialEq>(o: &[T], x: &[T]) -> Vec<Hunk> {
     if a.is_empty() && b.is_empty() {
         return Vec::new();
     }
-    let whole = || vec![Hunk { start: pre, end: pre + a.len(), at: pre, len: b.len(), whole: true }];
+    let whole = || vec![Hunk { start: pre, end: pre + a.len(), at: pre, len: b.len() }];
     let Some(pairs) = kept_pairs(a, b) else { return whole() };
     let mut out = Vec::new();
     let (mut i0, mut j0) = (0, 0);
     for (i, j) in pairs.into_iter().chain([(a.len(), b.len())]) {
         if i > i0 || j > j0 {
-            out.push(Hunk { start: pre + i0, end: pre + i, at: pre + j0, len: j - j0, whole: false });
+            out.push(Hunk { start: pre + i0, end: pre + i, at: pre + j0, len: j - j0 });
         }
         (i0, j0) = (i + 1, j + 1);
     }
@@ -171,7 +170,7 @@ fn hunks<T: PartialEq>(o: &[T], x: &[T]) -> Vec<Hunk> {
 fn merge_edits(n: usize, (bc, hb): (&[char], &[Hunk]), (mc, hm): (&[char], &[Hunk])) -> Option<Edits> {
     let typed = |c: &[char], h: &Hunk| c.get(h.at..h.at + h.len).map(<[char]>::to_vec);
     let mut out = Vec::with_capacity(n.max(bc.len()).max(mc.len()));
-    let mut unsure = Vec::new();
+    let mut removed = Vec::new();
     let (mut ib, mut im, mut pos) = (0, 0, 0);
     // The last edit taken on each side: (base end, side end), for lining up the chars kept after it.
     let (mut lb, mut lm) = ((0, 0), (0, 0));
@@ -207,11 +206,11 @@ fn merge_edits(n: usize, (bc, hb): (&[char], &[Hunk]), (mc, hm): (&[char], &[Hun
             Some(y) => out.extend((0..h.len).map(|i| Src::Same(h.at + i, y.at + i))),
             None => out.extend((h.at..h.at + h.len).map(|j| Src::Typed(side, j))),
         }
-        if h.whole && same.is_none() {
-            // The other side kept these chars (its edits would overlap otherwise) and the edit may
-            // have kept them too, so whatever the other side changed about them is checked.
+        if same.is_none() {
+            // The other side kept the base chars this edit removed (its edits would overlap
+            // otherwise), so whatever it changed about them is checked rather than dropped.
             let other = if side == Side::Branch { Side::Main } else { Side::Branch };
-            unsure.extend((h.start..h.end).filter_map(|o| match kept(o, lb, lm) {
+            removed.extend((h.start..h.end).filter_map(|o| match kept(o, lb, lm) {
                 Src::Kept { b, m, .. } => Some((other, o, if other == Side::Branch { b } else { m })),
                 _ => None,
             }));
@@ -226,7 +225,7 @@ fn merge_edits(n: usize, (bc, hb): (&[char], &[Hunk]), (mc, hm): (&[char], &[Hun
         pos = h.end;
     }
     out.extend((pos..n).map(|o| kept(o, lb, lm)));
-    Some(Edits { src: out, unsure })
+    Some(Edits { src: out, removed })
 }
 
 /// Three-way merge of a value that merges field by field (a text style, the text settings):
@@ -341,7 +340,9 @@ fn paragraph_of(t: &[char]) -> Vec<usize> {
 /// side added (typed chars ended by a typed line break) takes the settings its side gave it (both
 /// sides', which must agree, for the same edit); any other, empty or with its text replaced to the
 /// end, is the paragraph its line break, or the text's start, starts.
-fn merged_paragraphs(src: &[Src], chars: [&[char]; 3], sides: [&TextData; 3]) -> Option<Vec<ParaList>> {
+///
+/// Also returns the base paragraphs whose settings went into a merged paragraph.
+fn merged_paragraphs(src: &[Src], chars: [&[char]; 3], sides: [&TextData; 3]) -> Option<(Vec<ParaList>, HashSet<usize>)> {
     let [o, b, m] = sides;
     let [po, pb, pm] = chars.map(paragraph_of);
     let three = |x: ParaList, y: ParaList, z: ParaList| {
@@ -370,7 +371,8 @@ fn merged_paragraphs(src: &[Src], chars: [&[char]; 3], sides: [&TextData; 3]) ->
         })
     };
     // One merged paragraph: the line break that starts it (`None`: the text's start) and its chars.
-    let one = |start: Option<&Src>, body: &[Src]| -> Option<ParaList> {
+    let mut used = HashSet::new();
+    let mut one = |start: Option<&Src>, body: &[Src]| -> Option<ParaList> {
         let mut seen = HashSet::new();
         let mut found = Vec::new();
         for s in body {
@@ -378,6 +380,7 @@ fn merged_paragraphs(src: &[Src], chars: [&[char]; 3], sides: [&TextData; 3]) ->
                 && seen.insert((po.get(i)?, pb.get(j)?, pm.get(k)?))
             {
                 found.extend(lists(s, 0)?);
+                used.insert(*po.get(i)?);
             }
         }
         // Typed chars only, ended by a typed line break: a paragraph a side added.
@@ -390,8 +393,16 @@ fn merged_paragraphs(src: &[Src], chars: [&[char]; 3], sides: [&TextData; 3]) ->
         // break, or the text's start, starts: its settings merge three ways.
         if found.is_empty() {
             found = match start {
-                Some(s) => lists(s, 1)?,
-                None => vec![three(o.para_list(0), b.para_list(0), m.para_list(0))?],
+                Some(s) => {
+                    if let Src::Kept { o: i, .. } = *s {
+                        used.insert(po.get(i)? + 1);
+                    }
+                    lists(s, 1)?
+                }
+                None => {
+                    used.insert(0);
+                    vec![three(o.para_list(0), b.para_list(0), m.para_list(0))?]
+                }
             };
         }
         let first = *found.first()?;
@@ -406,26 +417,28 @@ fn merged_paragraphs(src: &[Src], chars: [&[char]; 3], sides: [&TextData; 3]) ->
         }
     }
     out.push(one(start, src.get(from..)?)?);
-    Some(out)
+    Some((out, used))
 }
 
-/// Whether the other side left the chars a whole-middle edit replaced ([`Edits::unsure`]) as they
-/// were: their style and their paragraph's settings. A change there can't be told apart from the
-/// edit, so it conflicts rather than being lost.
-fn untouched(unsure: &[(Side, usize, usize)], chars: [&[char]; 3], sides: [&TextData; 3]) -> bool {
+/// Whether the other side left the base chars an edit removed ([`Edits::removed`]) as they were:
+/// their style, and their paragraph's settings unless the merged text took that paragraph's
+/// settings (`used`, from [`merged_paragraphs`]). A change there would be lost with the chars, so
+/// it conflicts instead.
+fn untouched(removed: &[(Side, usize, usize)], chars: [&[char]; 3], sides: [&TextData; 3], used: &HashSet<usize>) -> bool {
     fn style<'a>(s: &Styles<'a>, at: usize) -> Option<&'a TextStyle> {
         s.style(s.span(at)?)
     }
-    if unsure.is_empty() {
+    if removed.is_empty() {
         return true;
     }
     let [o, b, m] = sides;
     let [so, sb, sm] = sides.map(Styles::new);
     let [po, pb, pm] = chars.map(paragraph_of);
     let para = |t: &TextData, p: &[usize], at: usize| p.get(at).map(|x| t.para_list(*x));
-    unsure.iter().all(|&(side, i, j)| {
+    removed.iter().all(|&(side, i, j)| {
         let (t, st, p) = if side == Side::Branch { (b, &sb, &pb) } else { (m, &sm, &pm) };
-        style(&so, i).is_some_and(|s| style(st, j) == Some(s)) && para(o, &po, i).is_some_and(|l| para(t, p, j) == Some(l))
+        let kept_para = po.get(i).is_some_and(|x| used.contains(x));
+        style(&so, i).is_some_and(|s| style(st, j) == Some(s)) && (kept_para || para(o, &po, i).is_some_and(|l| para(t, p, j) == Some(l)))
     })
 }
 
@@ -456,17 +469,17 @@ fn merged_settings(o: &TextData, b: &TextData, m: &TextData) -> Option<TextData>
 /// both kept changed both ways).
 pub(super) fn merge_text(o: &TextData, b: &TextData, m: &TextData) -> Option<TextData> {
     let [oc, bc, mc]: [Vec<char>; 3] = [o, b, m].map(|t| t.characters.chars().collect());
-    let Edits { src, unsure } = merge_edits(oc.len(), (bc.as_slice(), &hunks(&oc, &bc)), (mc.as_slice(), &hunks(&oc, &mc)))?;
+    let Edits { src, removed } = merge_edits(oc.len(), (bc.as_slice(), &hunks(&oc, &bc)), (mc.as_slice(), &hunks(&oc, &mc)))?;
     let chars = [oc.as_slice(), bc.as_slice(), mc.as_slice()];
-    if !untouched(&unsure, chars, [o, b, m]) {
-        return None;
-    }
     let mut out = merged_settings(o, b, m)?;
     out.style = merge_value(&o.style, &b.style, &m.style)?;
     out.runs = merged_runs(&src, [o, b, m], &out.style)?;
     // Always merged, also when no side keeps its own paragraph list: a uniform list setting lives
     // in the layer's `list`, which `para_list` reads, so paragraphs both sides typed are compared.
-    let paragraphs = merged_paragraphs(&src, chars, [o, b, m])?;
+    let (paragraphs, used) = merged_paragraphs(&src, chars, [o, b, m])?;
+    if !untouched(&removed, chars, [o, b, m], &used) {
+        return None;
+    }
     out.characters = src
         .iter()
         .filter_map(|s| match *s {

@@ -746,8 +746,8 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 - **Landed (2026-12-06, M12):** bend points of your own on straight connectors (`board.reshape`,
   `board.removeBend`).
 - **Missing:** timer music, saving your own templates, table row and column
-  grabbers, the mind maps' import, washi tape, the code blocks' line numbers and import, audio and huddles, quick-create handles,
-  the stamp wheel, emotes and stickers, `.jam` files
+  grabbers, the mind maps' import, washi tape, audio and huddles, quick-create handles,
+  the stamp wheel, emotes and stickers, `.jam` mind maps and export
   ([`boards-parity.md`](boards-parity.md)).
 - **User impact:** boards cover a brainstorm, a retrospective, a flow sketch and a timed, voted
   workshop round.
@@ -760,6 +760,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
 | 2026-12-07 | minor | Gap 24: straight board connectors take bend points of your own (added by dragging a run's middle, dragged, double-clicked away; `board.reshape`, `board.removeBend`), kept as either end moves. Estimate unchanged. Test: `board_bend_tests` |
 | 2026-12-07 | minor | Gap 18, #2280: a save from another process (figcraft-cli, an agent) that a tab's unsaved edits keep out is announced once per save and listed in `file.refresh`'s `conflicts`; clean tabs already reload in place. No parity or estimate changes. Tests: `save_disk_changes_tests::refresh_tells_once_when_local_edits_keep_another_apps_save_out` |
 | 2026-12-06 | minor | Gap 17: a text layer edited on both sides of a branch merges character by character (a shortest edit script per side against the base); edits of different parts of the text both apply, styled ranges and paragraph settings follow their characters, and only edits of the same characters, insertions at the same place or a style field or text setting changed both ways conflict, as the whole text. 1–2 h → 1 h. Tests: `merge_text_tests` |
+| 2026-12-06 | minor | Gap 24, #1808: a `.jam` file's code blocks (in their language), stamps (stuck to what they sit on) and tables (rows and cells) come in as native board items, a section as a section; what FigCraft can't hold keeps its layers with a note. Mind maps and `.jam` export are what is left of `.jam` files; estimate unchanged. Tests: `fig::tests::board_items`, `board_imported_code_tests` |
 | 2026-12-06 | minor | Gap 10: library analytics count variable modes: setting a library collection's mode on a layer, or pasting or duplicating content that sets it, inserts it, and Show usage (`library.usage` `modes`) lists the layers and files setting each mode with its insertions; modes leave the missing list. Estimate unchanged. Tests: `library_mode_counts_tests`, `library_modes_tests` |
 | 2026-12-06 | minor | Gap 24: a mind map node dragged on the canvas follows the pointer with everything under it; let go on a node of its map it becomes its last child, between two siblings it goes there (a line marks the gap), anywhere else it goes back (`board.mindMapMove`, #2226); drag to re-parent leaves the missing list. Estimate unchanged. Tests: `board_mindmap_drag_tests` |
 | 2026-12-06 | minor | Gap 23 landed: a CMYK print PDF can name the profile of its conversion as its output intent (`outputIntent`, `--output-intent`, Embed CMYK profile); the profile is FigCraft's own, generated from its conversion. Tests: `cmyk_tests`, `pdf_print_tests::output_intent_rides_on_cmyk` |
