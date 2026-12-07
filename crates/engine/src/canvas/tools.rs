@@ -671,10 +671,9 @@ pub struct ToolState {
     /// Vector edit mode's pen: where the last press that started something new (no path being
     /// drawn) was, and the undo depth before it, so a double-click there takes that edit back.
     pub(crate) pen_press: Option<(Point, usize)>,
-    /// Vector edit mode's Move tool: where a press added a point at a segment's midpoint, the undo
-    /// depth before it, and whether another press came since (one did when it is a double-click's
-    /// second), so a double-click there selects the island without keeping that point.
-    pub(crate) split_press: Option<(Point, usize, bool)>,
+    /// Vector edit mode's Move tool: the last press that added a point at a segment's midpoint and
+    /// what came before it, so a double-click there selects the island without keeping that point.
+    pub(crate) split_press: Option<crate::vectoredit::SplitPress>,
     /// The Scale tool's origin: column and row (0 start, 1 middle, 2 end) of the point of the
     /// selection box that stays put when the Scale field sets a factor (`tool.scaleAnchor`; the
     /// centre, `(1, 1)`, until set). Handle drags ignore it and pivot on the opposite handle.

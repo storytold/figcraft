@@ -14,7 +14,7 @@ use super::transform::{self, BoxHit, PointBox};
 use super::{EditPart, VHit, VTool, VectorEdit, edit, editing, hit, hit_any, local_offset, network, ops, points_of, selected_points, set_state};
 use crate::snap::Targets;
 use crate::tools::{Cursor, Gesture, Handle, PenCursor, PointerEvent, PointerKind, within_slop};
-use crate::{Result, Session};
+use crate::{History, Result, Session};
 
 /// An in-progress edit-mode gesture (cheap to clone: snap targets are shared).
 #[derive(Clone, Debug)]
@@ -118,6 +118,19 @@ pub(crate) struct PointSnap {
     from: Vec<Point>,
     grab: Option<Point>,
     targets: Targets,
+}
+
+/// A press with the Move tool that added a point at a segment's midpoint: where it was, and the
+/// document (`uid`), selection and undo and redo history before it. `again`: another press came
+/// since (a double-click's second), so a double-click there can put them back.
+#[derive(Clone, Debug)]
+pub(crate) struct SplitPress {
+    at: Point,
+    uid: u64,
+    doc: Arc<Document>,
+    selection: Vec<NodeId>,
+    history: History,
+    again: bool,
 }
 
 /// Eraser brush radius in screen pixels.
@@ -259,13 +272,23 @@ impl Session {
             self.cancel_interaction()?;
         }
         // The first click added a point at a segment's midpoint: that goes too, when nothing else
-        // was done since.
-        if let Some((at, depth, true)) = self.tool.split_press.take()
-            && (at - ev.p()).hypot() * ev.zoom < 8.0
-            && self.undo_depth().0 == depth + 1
-            && self.undo()?
+        // was done since, putting back the document and its undo and redo history as they were.
+        if let Some(sp) = self.tool.split_press.take()
+            && sp.again
+            && (sp.at - ev.p()).hypot() * ev.zoom < 8.0
         {
-            set_state(self, VectorEdit::clear_selection)?;
+            let ds = self.ds_mut()?;
+            let only_the_split = ds.uid == sp.uid && ds.interaction.is_none() && ds.history.undo.last().is_some_and(|e| Arc::ptr_eq(&e.doc, &sp.doc));
+            if only_the_split {
+                let mut doc = sp.doc;
+                crate::cmd::facilitate::keep(&ds.doc, &mut doc);
+                ds.doc = doc;
+                ds.selection = sp.selection;
+                ds.history = sp.history;
+                ds.clean_selection();
+                ds.revision += 1;
+                set_state(self, VectorEdit::clear_selection)?;
+            }
         }
         let ve = editing(self)?;
         let doc = self.doc()?.clone();
@@ -650,7 +673,7 @@ impl Session {
     /// Returns false when the click left edit mode (the caller then runs the normal tool).
     fn vector_down(&mut self, ve: &VectorEdit, ev: &PointerEvent) -> Result<bool> {
         // A point added at a midpoint counts for the next press only (a double-click's second).
-        self.tool.split_press = self.tool.split_press.take().filter(|(_, _, again)| !again).map(|(at, depth, _)| (at, depth, true));
+        self.tool.split_press = self.tool.split_press.take().filter(|sp| !sp.again).map(|sp| SplitPress { again: true, ..sp });
         let doc = self.doc()?.clone();
         let tol = 6.0 / ev.zoom.max(1e-6);
         // A press on another edited layer's point, handle or segment (or, with the paint bucket,
@@ -786,7 +809,15 @@ impl Session {
                         // Add a point on the segment and drag it.
                         let t = if midpoint { 0.5 } else { t };
                         if midpoint {
-                            self.tool.split_press = Some((ev.p(), self.undo_depth().0, false));
+                            let ds = self.ds()?;
+                            self.tool.split_press = (!self.live_doc(ds.uid)).then(|| SplitPress {
+                                at: ev.p(),
+                                uid: ds.uid,
+                                doc: ds.doc.clone(),
+                                selection: ds.selection.clone(),
+                                history: ds.history.clone(),
+                                again: false,
+                            });
                         }
                         self.begin_interaction("Add point")?;
                         let mut v = None;

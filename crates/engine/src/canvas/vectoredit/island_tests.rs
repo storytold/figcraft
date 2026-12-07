@@ -77,12 +77,25 @@ fn double_clicking_a_midpoint_keeps_no_point_from_its_first_click() {
     let mut s = Session::new();
     let id = two_islands(&mut s);
     let before = net(&s, id);
-    let depth = s.undo_depth().0;
+    // A point added at the left triangle's top midpoint and undone: a step to redo.
+    let left = page(&s, id, 50.0, 0.0);
+    s.pointer(&ev(PointerKind::Down, left.x, left.y)).unwrap();
+    s.pointer(&ev(PointerKind::Up, left.x, left.y)).unwrap();
+    assert!(s.undo().unwrap());
+    assert_eq!(net(&s, id), before);
+    let history = s.undo_depth();
+    assert_eq!(history.1, 1);
     double_click(&mut s, id, (250.0, 0.0), false);
     let n = net(&s, id);
     assert_eq!(n, before, "the first click's point at the midpoint is taken back");
-    assert_eq!(s.undo_depth().0, depth);
+    assert_eq!(s.undo_depth(), history, "undo and redo history as they were");
     assert_eq!(selected(&s), island(&n, &RIGHT));
+    // Redo still brings back the left point, and not the one the double-click added.
+    assert!(s.redo().unwrap());
+    let n = net(&s, id);
+    assert!(n.vertices.iter().any(|v| (v.x - 50.0).abs() < 1e-6 && v.y.abs() < 1e-6));
+    assert!(!n.vertices.iter().any(|v| (v.x - 250.0).abs() < 1e-6 && v.y.abs() < 1e-6));
+    assert!(s.undo().unwrap());
     // With nothing selected (no transform box over the edge), a single click there still adds the
     // point.
     let off = page(&s, id, 150.0, 300.0);
@@ -93,6 +106,26 @@ fn double_clicking_a_midpoint_keeps_no_point_from_its_first_click() {
     s.pointer(&ev(PointerKind::Down, p.x, p.y)).unwrap();
     s.pointer(&ev(PointerKind::Up, p.x, p.y)).unwrap();
     assert!(net(&s, id).vertices.len() > before.vertices.len());
+}
+
+#[test]
+fn a_midpoint_double_click_with_a_full_history_changes_nothing() {
+    let mut s = Session::new();
+    for x in [500, 700] {
+        ex(&mut s, "shape.rectangle", json!({"x": x, "y": 500, "width": 50, "height": 50}));
+    }
+    let id = two_islands(&mut s);
+    // The history is at its limit: the point's step pushes the oldest one out.
+    let full = s.undo_depth().0;
+    assert!(full > 1);
+    s.ds_mut().unwrap().history.limit = full;
+    let before = net(&s, id);
+    let labels = s.undo_labels(full);
+    double_click(&mut s, id, (250.0, 0.0), false);
+    assert_eq!(net(&s, id), before);
+    assert_eq!(s.undo_depth(), (full, 0));
+    assert_eq!(s.undo_labels(full), labels, "the oldest step is back");
+    assert_eq!(selected(&s), island(&before, &RIGHT));
 }
 
 #[test]
