@@ -318,11 +318,16 @@ impl Session {
         let mut confirmed = Vec::new();
         for sv in versions {
             let here = local.iter().find(|v| v.id == sv.id);
-            if withheld.contains(&sv.id) && here.is_none() && h.confirmed(&sv.id).is_none() {
+            let before = h.confirmed(&sv.id);
+            if withheld.contains(&sv.id) {
+                // Its name may be cut short and its description left out: what this client last
+                // had from the server (or has) stands.
+                let Some((name, description)) = before.or(here.map(|v| (&v.name, &v.description))) else { continue };
+                confirmed.push((sv.id.clone(), name.clone(), description.clone()));
+                list.extend(here.cloned());
                 continue;
             }
             confirmed.push((sv.id.clone(), sv.name.clone(), sv.description.clone()));
-            let before = h.confirmed(&sv.id);
             match (before, here) {
                 // Deleted here while away: the deletion goes out.
                 (Some(_), None) => {}

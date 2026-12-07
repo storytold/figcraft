@@ -614,12 +614,15 @@ fn versions_too_large_for_a_lowered_limit_stay_with_everyone_after_a_restart() {
     let want = branch_ids(room.s(0), &id);
     assert_eq!(want.len(), 3);
     assert_eq!(branch_ids(room.s(1), &id), want);
+    let names = branch_history(room.s(0), &id);
     // The operator lowers the limit below the large version's size.
     room.limits.max_message_bytes = 2_000;
     room.restart();
     room.settle();
     assert_eq!(branch_ids(room.s(0), &id), want);
     assert_eq!(branch_ids(room.s(1), &id), want);
+    assert_eq!(branch_history(room.s(0), &id), names, "each keeps its own name for a version sent by name only");
+    assert_eq!(branch_history(room.s(1), &id), names);
     let kept = room.server.state().unwrap();
     assert_eq!(kept.branch_versions[0].versions.len(), 3, "the server didn't lose it either");
 }

@@ -197,17 +197,31 @@ fn a_version_at_the_size_limit_comes_back_whole_and_a_rename_cant_push_it_past()
 #[test]
 fn a_version_too_large_after_the_limit_was_lowered_is_named_not_left_out() {
     let (mut server, a, _) = with_branch();
-    let v = SharedVersion { description: "d".repeat(1_500), ..version("v1", "Big", Vec::new()) };
+    let big = "B".repeat(crate::message::MAX_SHARED_VERSION_NAME);
+    let v = SharedVersion { description: "d".repeat(1_500), ..version("v1", &big, Vec::new()) };
     assert!(!rejected(&server.receive(a, save("b1", v))));
     server.receive(a, save("b1", version("v2", "Small", Vec::new())));
     let state = server.state().unwrap();
-    let mut lowered = Server::restore(state, "tok", Limits { max_message_bytes: 1_000, ..Limits::default() }).unwrap();
-    let (b, outs) = lowered.join(hello("Bo")).unwrap();
-    let parts = history_parts(&outs, b);
-    let names: Vec<String> = parts.iter().flat_map(|(n, ..)| n.clone()).collect();
-    let withheld: Vec<String> = parts.iter().flat_map(|(_, w, _)| w.clone()).collect();
-    assert_eq!(names, ["Big", "Small"], "every version the server keeps, in order");
-    assert_eq!(withheld, ["v1"]);
+    // Lowered below the description, then below the name too.
+    for limit in [1_000, 150] {
+        let mut lowered = Server::restore(state.clone(), "tok", Limits { max_message_bytes: limit, ..Limits::default() }).unwrap();
+        let (b, outs) = lowered.join(hello("Bo")).unwrap();
+        for o in &outs {
+            if let Outgoing::To(t, msg @ ServerMsg::BranchVersion(_)) = o
+                && *t == b
+            {
+                let n = crate::message::encode(msg).unwrap().len();
+                assert!(n <= limit, "a history message of {n} bytes over a limit of {limit}");
+            }
+        }
+        let parts = history_parts(&outs, b);
+        let names: Vec<String> = parts.iter().flat_map(|(n, ..)| n.clone()).collect();
+        let withheld: Vec<String> = parts.iter().flat_map(|(_, w, _)| w.clone()).collect();
+        assert_eq!(names.len(), 2, "every version the server keeps");
+        assert!(!names[0].is_empty() && big.starts_with(&names[0]), "named, cut short at most");
+        assert_eq!(names[1], "Small", "in order");
+        assert_eq!(withheld, ["v1"]);
+    }
 }
 
 #[test]

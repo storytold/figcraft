@@ -137,8 +137,9 @@ fit FigCraft's architecture:
   that would make one too large, are refused the same way: saves, renames, updates from main and
   the batching of `History` all measure a version's encoded size against one room, so a history
   is always sent whole. A version that no longer fits anyway (the server restarted with a lower
-  limit) is still sent by name with an empty diff and listed in `History`'s `withheld`; clients
-  that hold it keep their own copy, and none treats it as deleted. Histories persist in `SessionState::branch_versions` and the
+  limit) is still sent, with an empty diff, no description and its name cut short to fit, and
+  listed in `History`'s `withheld`; clients that hold it keep their own copy, name and
+  description included, and none treats it as deleted. Histories persist in `SessionState::branch_versions` and the
   journal (`Journal::BranchVersionSave` / `BranchVersionRename` / `BranchVersionDelete`;
   `figcraft-server` falls back to decoding snapshots saved without them). A branch edit may bring
   back layers and entries that one of the branch's versions holds (restoring it). Versions saved,

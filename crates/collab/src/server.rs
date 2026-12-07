@@ -1322,7 +1322,7 @@ impl Server {
                     (v, None, n)
                 }
                 _ => {
-                    let v = name_only(data);
+                    let v = name_only(data, room);
                     let n = encoded_len(&v).saturating_add(encoded_len(&v.id));
                     (v, Some(data.id.clone()), n)
                 }
@@ -1552,9 +1552,18 @@ fn wire_version(b: &BranchData, v: &VersionData) -> Option<SharedVersion> {
     })
 }
 
-/// Version `v` by name only (a withheld version in a history message).
-fn name_only(v: &VersionData) -> SharedVersion {
-    SharedVersion { id: v.id.clone(), name: v.name.clone(), description: v.description.clone(), time: v.time, auto: v.auto, diff: Vec::new() }
+/// Version `v` by name only (a withheld version in a history message): no diff or description,
+/// and its name cut short so that it and its id in `withheld` take no more than `room` bytes.
+fn name_only(v: &VersionData, room: usize) -> SharedVersion {
+    let mut out = SharedVersion { id: v.id.clone(), name: String::new(), description: String::new(), time: v.time, auto: v.auto, diff: Vec::new() };
+    let fixed = encoded_len(&out).saturating_add(encoded_len(&out.id)).saturating_add(LIST_PREFIX);
+    let budget = room.saturating_sub(fixed);
+    let mut end = v.name.len().min(budget);
+    while !v.name.is_char_boundary(end) {
+        end -= 1;
+    }
+    out.name = v.name[..end].to_string();
+    out
 }
 
 /// The most a list's length prefix can grow as items go in (a varint of a `usize`).

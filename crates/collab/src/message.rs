@@ -1092,7 +1092,8 @@ pub enum BranchVersionEvent {
     /// as it takes to stay within the message size limit, the last one `done`. `base_rev`: the
     /// revision of the base its diffs are from (what the next `Save` names). `withheld`: versions
     /// the server keeps but can't send within the limit (it was lowered since they were saved),
-    /// listed in `versions` by name with an empty diff: a client keeps its own copy.
+    /// listed in `versions` by id with an empty diff, no description and a name cut to fit: a
+    /// client keeps its own copy, name and description included.
     History {
         branch: String,
         base_rev: u64,
