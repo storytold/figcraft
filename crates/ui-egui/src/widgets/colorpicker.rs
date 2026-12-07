@@ -1459,7 +1459,7 @@ fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, t:
     });
     if let Some(aaa) = chosen {
         app.session.prefs.contrast_aaa = aaa;
-        app.services.save_prefs(&app.session.prefs);
+        app.save_prefs();
     }
 }
 

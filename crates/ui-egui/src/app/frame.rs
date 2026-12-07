@@ -178,6 +178,15 @@ impl FigApp {
         self.clock.now()
     }
 
+    /// Keep the preferences now ([`Services::save_prefs`](crate::Services::save_prefs)); when they
+    /// couldn't be kept, say so and why.
+    pub fn save_prefs(&mut self) {
+        self.services.save_prefs(&self.session.prefs);
+        if let Some(why) = self.services.prefs_not_saved() {
+            self.toast(i18n::trf("Preferences weren't saved: {why}", &[("why", &why)]));
+        }
+    }
+
     pub fn toast(&mut self, msg: impl Into<String>) {
         let msg = msg.into();
         self.ui.notices.push(&msg, figcraft_engine::cmd::comment::now_secs());

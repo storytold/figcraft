@@ -28,6 +28,8 @@ pub struct Desktop {
     /// Wayland can't bring a hidden pointer back ([`crate::cursor_theme::missing`]); an X11 window
     /// (XWayland included) can.
     no_cursor_theme: bool,
+    /// Why the last save didn't keep the preferences ([`Services::prefs_not_saved`]).
+    prefs_not_saved: Option<String>,
 }
 
 /// The settings folder's name in the platform folder, as it always was (the suite keeps existing
@@ -127,6 +129,7 @@ impl Desktop {
             recovery,
             last_folder: Arc::default(),
             no_cursor_theme: false,
+            prefs_not_saved: None,
         }
     }
 
@@ -522,7 +525,8 @@ pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::re
     app.session.remember_open_files();
     app.session.remember_views();
     if let Some(dir) = dir {
-        write_prefs(dir, &app.session.prefs);
+        // Quitting: nobody is left to tell, the log has it.
+        let _ = write_prefs(dir, &app.session.prefs);
         // A normal quit: whatever was being restored, this run got through it.
         mark_restoring(dir, false);
     }
@@ -540,15 +544,13 @@ pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::re
 /// another app window's older copy never brings back consent the person took back, however often
 /// that window saves. Reading, merging and writing hold a lock on `state.json.lock`, so saves from
 /// several app processes at once take turns and none writes over a change it didn't read. A save
-/// that can't take the lock writes nothing, and says so in the log.
-pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) {
-    let lock = match lock_state(dir) {
-        Ok(lock) => lock,
-        Err(e) => {
-            log::warn!("preferences: couldn't lock them in {} for saving, so they weren't saved: {e}", dir.display());
-            return;
-        }
-    };
+/// that can't take the lock writes nothing. Either failure is logged and returned.
+pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) -> Result<(), String> {
+    let lock = lock_state(dir).map_err(|e| {
+        let why = format!("couldn't lock them in {} for saving: {e}", dir.display());
+        log::warn!("preferences: {why}");
+        why
+    })?;
     let tmp = dir.join("state.json.tmp");
     let on_disk = read_state(dir);
     let mut kept = json!(prefs);
@@ -567,10 +569,12 @@ pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) {
     let written = std::fs::create_dir_all(dir)
         .and_then(|()| write_private(&tmp, json!({"prefs": kept}).to_string().as_bytes()))
         .and_then(|()| std::fs::rename(&tmp, dir.join(STATE)));
-    if let Err(e) = written {
-        log::warn!("preferences: couldn't save them in {}: {e}", dir.display());
-    }
     drop(lock);
+    written.map_err(|e| {
+        let why = format!("couldn't write them in {}: {e}", dir.display());
+        log::warn!("preferences: {why}");
+        why
+    })
 }
 
 /// The lock every preferences save holds while it reads, merges and writes `state.json`
@@ -832,8 +836,11 @@ impl Services for Desktop {
     }
     fn save_prefs(&mut self, prefs: &Prefs) {
         if let Some(dir) = &self.dir {
-            write_prefs(dir, prefs);
+            self.prefs_not_saved = write_prefs(dir, prefs).err();
         }
+    }
+    fn prefs_not_saved(&mut self) -> Option<String> {
+        self.prefs_not_saved.take()
     }
     fn restoring(&mut self, on: bool) {
         if let Some(dir) = &self.dir {
