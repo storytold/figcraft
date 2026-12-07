@@ -56,3 +56,20 @@ fn the_profile_reads_back_as_the_naive_conversion() {
         cmyk.chunks_exact(4).flat_map(|c| to_srgb([unit(c[0]), unit(c[1]), unit(c[2]), unit(c[3])]).map(|v| (v * 255.0).round() as u8)).collect();
     assert!(max_diff(&rgb, &back) <= 3, "sRGB → CMYK → sRGB is off by {}", max_diff(&rgb, &back));
 }
+
+#[test]
+fn the_profile_has_every_tag_an_output_profile_needs() {
+    let p = icc_profile();
+    let be = |at: usize| u32::from_be_bytes([p[at], p[at + 1], p[at + 2], p[at + 3]]) as usize;
+    assert_eq!(be(0), p.len(), "the header gives the profile's size");
+    assert_eq!(&p[12..16], b"prtr");
+    let count = be(128);
+    let tags: Vec<(&[u8], usize, usize)> = (0..count).map(|i| 132 + 12 * i).map(|t| (&p[t..t + 4], be(t + 4), be(t + 8))).collect();
+    // ICC.1 (v4): the tags an output profile with a CMYK device space must carry.
+    for sig in [b"desc", b"cprt", b"wtpt", b"A2B0", b"A2B1", b"A2B2", b"B2A0", b"B2A1", b"B2A2", b"gamt"] {
+        assert!(tags.iter().any(|(s, _, _)| s == sig), "no {} tag", String::from_utf8_lossy(sig));
+    }
+    for (sig, offset, size) in &tags {
+        assert!(offset % 4 == 0 && offset + size <= p.len(), "{} lies outside the profile", String::from_utf8_lossy(sig));
+    }
+}

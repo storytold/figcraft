@@ -550,6 +550,8 @@ mod measure_tests;
 #[cfg(test)]
 mod menu_gaps_tests;
 #[cfg(test)]
+mod mind_map_handle_tests;
+#[cfg(test)]
 mod move_shortcut_tests;
 #[cfg(test)]
 mod moved_by_tests;
@@ -631,6 +633,8 @@ mod plugin_clock_tests;
 mod plugin_data_tests;
 #[cfg(test)]
 mod plugin_directory_tests;
+#[cfg(test)]
+mod plugin_icon_tests;
 #[cfg(test)]
 mod plugin_libraries_tests;
 #[cfg(test)]

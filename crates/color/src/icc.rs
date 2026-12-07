@@ -107,7 +107,14 @@ fn assemble(version: u32, class: &[u8; 4], space: &[u8; 4], pcs: &[u8; 4], tags:
     let mut table = Be::default();
     table.u32(tags.len() as u32);
     let mut data = Vec::new();
+    let mut written: Vec<(&[u8], usize)> = Vec::new();
     for (sig, bytes) in tags {
+        // Tags with the same data share one copy of it, as ICC.1 allows.
+        if let Some((_, at)) = written.iter().find(|(b, _)| *b == bytes.as_slice()) {
+            table.sig(sig).u32(*at as u32).u32(bytes.len() as u32);
+            continue;
+        }
+        written.push((bytes, offset));
         table.sig(sig).u32(offset as u32).u32(bytes.len() as u32);
         let padded = bytes.len().div_ceil(4) * 4;
         data.extend_from_slice(bytes);
@@ -171,12 +178,19 @@ pub(crate) fn naive_cmyk_profile(description: &str) -> Vec<u8> {
         let out = apply(&from_xyz, [v[0], v[1], v[2]].map(|x| x * XYZ_RANGE)).iter().any(|l| crate::profile::outside(*l));
         vec![if out { u16::MAX } else { 0 }]
     });
+    // An output profile carries a table per rendering intent (perceptual, relative colorimetric,
+    // saturation). The conversion is the same arithmetic whatever the intent, so all three
+    // directions share one table each.
     let tags = [
         (b"desc", mluc(description)),
         (b"cprt", mluc("No copyright, use freely")),
         (b"wtpt", xyz(PCS_D50)),
-        (b"A2B0", a2b),
-        (b"B2A0", b2a),
+        (b"A2B0", a2b.clone()),
+        (b"A2B1", a2b.clone()),
+        (b"A2B2", a2b),
+        (b"B2A0", b2a.clone()),
+        (b"B2A1", b2a.clone()),
+        (b"B2A2", b2a),
         (b"gamt", gamt),
     ];
     assemble(0x0430_0000, b"prtr", b"CMYK", b"XYZ ", &tags)
