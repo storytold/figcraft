@@ -467,7 +467,7 @@ Hours in this narrative are the builders' estimates; the tables above supersede 
    Shift+0/1/2 from any layout, Cmd/Ctrl+0, hold Z for the zoom tool (Alt zooms out, drag an area),
    two quick digits for an exact opacity, boolean keys (Alt+Shift+U/S/I/E), remove fill/stroke
    (Alt+/, Shift+/), outlines on Shift+Cmd+O, pixel grid on Shift+' (and Cmd+'), Shift+E / Shift+D and the other panel keys, Ctrl+Tab between files, Shift+B (and B) for the paint bucket in vector edit mode; the Keyboard
-   shortcuts panel docks at the bottom with a tab per group and search, keycaps per platform.
+   shortcuts panel opens at the bottom, can be dragged anywhere in the window, with a tab per group and search, keycaps per platform.
    A shortcut parity suite (`shortcut_parity_tests.rs`) checks every documented shortcut on both
    platforms (129 rows: 128 bound, including moving the rotation origin with Alt+R and placing an
    object with Enter from the toolbar; 1 moved off a documented conflict) and pins the 58 undocumented

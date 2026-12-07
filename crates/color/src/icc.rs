@@ -145,17 +145,19 @@ fn assemble(version: u32, class: &[u8; 4], space: &[u8; 4], pcs: &[u8; 4], tags:
     out
 }
 
-/// Grid points per input channel of the CMYK → XYZ table (4 inputs).
+/// Grid points per input channel of the CMYK → sRGB table (4 inputs).
 const A2B_GRID: usize = 9;
 /// Grid points per input channel of the XYZ → CMYK and gamut tables (3 inputs).
 const B2A_GRID: usize = 17;
-/// Entries of the linear → sRGB curves in front of the XYZ → CMYK table.
+/// Entries of the linear → sRGB curves in front of the XYZ → CMYK table, and of the sRGB → linear
+/// curves after the CMYK → sRGB table.
 const CURVE_ENTRIES: usize = 1024;
 /// XYZ as table values: `0..=1` covers XYZ `0..=65535 / 32768` (`0x8000` is 1.0).
 const XYZ_RANGE: f64 = 65535.0 / 32768.0;
 
 /// An ICC v4 output profile describing FigCraft's naive CMYK ([`crate::cmyk`]): CMYK maps back
-/// to sRGB as `R = (1 − C)(1 − K)` (likewise G and B) and on to XYZ; XYZ maps to linear sRGB (the
+/// to sRGB as `R = (1 − C)(1 − K)` (likewise G and B: the grid of a `lutAtoBType`, decoded by
+/// its curves) and on to XYZ (its matrix); XYZ maps to linear sRGB (the
 /// matrix of a `lutBtoAType`, so the grid after it lines up with the sRGB gamut), is encoded by
 /// its curves and goes to CMYK with the formula the PDF writer uses. It describes that
 /// arithmetic, not any press or paper, so it suits an output intent that tells a printer how the
@@ -163,15 +165,21 @@ const XYZ_RANGE: f64 = 65535.0 / 32768.0;
 pub(crate) fn naive_cmyk_profile(description: &str) -> Vec<u8> {
     let to_xyz = mul(&bradford(xy_to_xyz(D65), PCS_D50), &crate::ColorProfile::Srgb.to_xyz());
     let from_xyz = inverse(&to_xyz).unwrap_or(to_xyz);
-    let a2b = lut16(4, A2B_GRID, 3, |v| {
-        let rgb = crate::cmyk::to_srgb([v[0], v[1], v[2], v[3]].map(|c| c as f32));
-        apply(&to_xyz, rgb.map(decode)).map(|x| unit16(x / XYZ_RANGE)).to_vec()
+    // The grid holds encoded sRGB, which multilinear interpolation reproduces exactly; its curves
+    // decode it to linear light and the matrix takes that on to table values. A grid of XYZ would
+    // brighten dark colours between grid points, the sRGB curve being steep there.
+    let decode_curve: Vec<u16> = (0..CURVE_ENTRIES).map(|i| unit16(decode((i as f64 / (CURVE_ENTRIES - 1) as f64) as f32))).collect();
+    let to_table = to_xyz.map(|row| row.map(|v| v / XYZ_RANGE));
+    let a2b = lut_ab(b"mAB ", 4, 3, &to_table, &decode_curve, A2B_GRID, |v| {
+        crate::cmyk::to_srgb([v[0], v[1], v[2], v[3]].map(|c| c as f32)).map(|c| unit16(f64::from(c))).to_vec()
     });
-    // Table values → linear sRGB (clipped by the table), then the sRGB curve.
+    // Table values → linear sRGB (clipped by the table), then the sRGB curve and a square root, so
+    // the grid is dense near black: there K jumps to 1 and the inks between grid points would be
+    // off by a quarter of the first cell.
     let to_linear = from_xyz.map(|row| row.map(|v| v * XYZ_RANGE));
-    let srgb_curve: Vec<u16> = (0..CURVE_ENTRIES).map(|i| unit16(f64::from(encode(i as f64 / (CURVE_ENTRIES - 1) as f64)))).collect();
-    let b2a = lut_b_to_a(&to_linear, &srgb_curve, B2A_GRID, 4, |v| {
-        let [r, g, b] = [v[0], v[1], v[2]].map(|c| c as f32);
+    let srgb_curve: Vec<u16> = (0..CURVE_ENTRIES).map(|i| unit16(f64::from(encode(i as f64 / (CURVE_ENTRIES - 1) as f64)).sqrt())).collect();
+    let b2a = lut_ab(b"mBA ", 3, 4, &to_linear, &srgb_curve, B2A_GRID, |v| {
+        let [r, g, b] = [v[0], v[1], v[2]].map(|c| (c * c) as f32);
         crate::cmyk::from_srgb(r, g, b).map(|c| unit16(f64::from(c))).to_vec()
     });
     let gamt = lut16(3, B2A_GRID, 1, |v| {
@@ -249,9 +257,11 @@ fn curve(entries: &[u16]) -> Vec<u8> {
     b.0
 }
 
-/// A three-input `lutBtoAType` table: identity B curves, `matrix` (no offset), `m_curve` on
-/// every channel, a CLUT (see [`clut`]) and identity A curves.
-fn lut_b_to_a(matrix: &Mat3, m_curve: &[u16], grid: usize, outputs: usize, f: impl Fn(&[f64]) -> Vec<u16>) -> Vec<u8> {
+/// A `lutAtoBType` (`sig` `mAB `, device → PCS) or `lutBtoAType` (`mBA `, PCS → device) table:
+/// identity B curves on the three PCS channels, `matrix` (no offset), `m_curve` on every channel,
+/// a CLUT over the table's `inputs` (see [`clut`]) and identity A curves on the device channels.
+fn lut_ab(sig: &[u8; 4], inputs: usize, outputs: usize, matrix: &Mat3, m_curve: &[u16], grid: usize, f: impl Fn(&[f64]) -> Vec<u16>) -> Vec<u8> {
+    let device = if sig == b"mAB " { inputs } else { outputs };
     let identity = curve(&[]);
     let b_curves = identity.repeat(3);
     let mut m = Be::default();
@@ -261,11 +271,11 @@ fn lut_b_to_a(matrix: &Mat3, m_curve: &[u16], grid: usize, outputs: usize, f: im
     m.zeros(12);
     let m_curves = curve(m_curve).repeat(3);
     let mut table = Be::default();
-    table.0.extend((0..16).map(|i| if i < 3 { grid as u8 } else { 0 }));
+    table.0.extend((0..16).map(|i| if i < inputs { grid as u8 } else { 0 }));
     table.0.extend_from_slice(&[2, 0, 0, 0]);
-    clut(&mut table, 3, grid, outputs, f);
+    clut(&mut table, inputs, grid, outputs, f);
     table.0.resize(table.0.len().div_ceil(4) * 4, 0);
-    let a_curves = identity.repeat(outputs);
+    let a_curves = identity.repeat(device);
     // Offsets from the tag's start: the 32-byte header, then each part in evaluation order.
     let mut offset = 32;
     let mut at = |part: &[u8]| {
@@ -275,8 +285,8 @@ fn lut_b_to_a(matrix: &Mat3, m_curve: &[u16], grid: usize, outputs: usize, f: im
     };
     let offsets = [at(&b_curves), at(&m.0), at(&m_curves), at(&table.0), at(&a_curves)];
     let mut b = Be::default();
-    b.sig(b"mBA ").zeros(4);
-    b.0.extend_from_slice(&[3, outputs as u8, 0, 0]);
+    b.sig(sig).zeros(4);
+    b.0.extend_from_slice(&[inputs as u8, outputs as u8, 0, 0]);
     for o in offsets {
         b.u32(o);
     }
