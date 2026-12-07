@@ -267,16 +267,21 @@ impl<'a> Exporter<'a> {
         let op = n.opacity.clamp(0.0, 1.0);
         // Background blur and glass: an image drawn from what lies under the node, under its
         // content (nothing in a soft mask is seen).
-        let back =
-            if !as_mask && self.masking == 0 && self.tiling == 0 && figcraft_render::backdrop::has_effects(n) { self.backdrop(id) } else { None };
+        let shows_backdrop = !as_mask && self.masking == 0 && self.tiling == 0 && figcraft_render::backdrop::has_effects(n);
         if fx.iter().any(|k| matches!(k, EffectKind::LayerBlur { .. } | EffectKind::Noise(_) | EffectKind::Texture(_) | EffectKind::Shader(_))) {
-            // Effects that change every pixel: the renderer draws the whole node.
-            if let Some(b) = &back {
-                self.place_raster(s, b, op, n.blend);
+            // Effects that change every pixel: the renderer draws the whole node. A shader
+            // recolours its backdrop effects too, as on the canvas: they go into the node's image.
+            let backdrop_in_node = shows_backdrop && fx.iter().any(|k| matches!(k, EffectKind::Shader(_)));
+            if shows_backdrop
+                && !backdrop_in_node
+                && let Some(b) = self.backdrop(id)
+            {
+                self.place_raster(s, &b, op, n.blend);
             }
-            self.raster_node(s, id);
+            self.raster_node(s, id, backdrop_in_node);
             return;
         }
+        let back = if shows_backdrop { self.backdrop(id) } else { None };
         let shadows = if fx.iter().any(|k| matches!(k, EffectKind::DropShadow(_) | EffectKind::InnerShadow(_))) { self.shadows(id) } else { None };
         // Drop shadows go under the node, with its opacity.
         if let Some(sh) = &shadows {

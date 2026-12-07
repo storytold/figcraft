@@ -91,6 +91,29 @@ fn a_shader_embeds_the_layer_whole_as_the_renderer_draws_it() {
 }
 
 #[test]
+fn a_shader_over_a_backdrop_effect_is_one_image_with_the_backdrop_in_it() {
+    // On the canvas the shader recolours the blur or glass in its layer: the export draws them
+    // together, not the backdrop apart under a shaded layer.
+    for back in [EffectKind::BackgroundBlur(Blur::uniform(8.0)), EffectKind::Glass(figcraft_doc::Glass::default())] {
+        let (mut d, under) = layer(vec![]);
+        let p = d.first_page().unwrap();
+        let pane = d.create(p, NodeKind::Rectangle, "Pane", 40.0, 30.0, 100.0, 60.0).unwrap();
+        let n = d.get_mut(pane).unwrap();
+        n.fills = vec![Paint::solid(Color::from_hex("FFFFFF40").unwrap())];
+        n.effects = [back.clone(), EffectKind::Shader(Shader::default())].into_iter().map(|kind| Effect { kind, visible: true }).collect();
+        let svg = export(&d, &[under, pane]);
+        assert_eq!(svg.matches("<image").count(), 1, "{back:?}: {svg}");
+        let b64 = svg.split("data:image/png;base64,").nth(1).and_then(|s| s.split('"').next()).unwrap();
+        let img = Pixmap::decode_png(&base64::engine::general_purpose::STANDARD.decode(b64).unwrap()).unwrap();
+        let view = figcraft_render::raster_bounds(&d, pane).and_then(|b| raster_view(b, RASTER_SCALE)).unwrap();
+        let want = backdrop::render_with_backdrop(&d, &[under, pane], pane, &view, None).unwrap();
+        assert_eq!((img.width(), img.height()), (want.width(), want.height()));
+        let worst = img.data().iter().zip(want.data()).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        assert!(worst <= 2, "{back:?}: {worst}");
+    }
+}
+
+#[test]
 fn background_blur_is_drawn_from_what_lies_beneath() {
     for b in [Blur::uniform(10.0), progressive()] {
         let (mut d, under) = layer(vec![]);

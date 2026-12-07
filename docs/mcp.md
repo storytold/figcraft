@@ -2478,7 +2478,9 @@ through the outlines of its layers.
   and `angle` turns the pattern clockwise in degrees. The pattern is in the layer's own
   coordinates: it moves, turns and scales with the layer, and scaling the layer scales `scale`.
   For example `{"type": "shader", "pattern": "rings", "scale": 24, "color": "#3366FF80",
-  "secondary": "#FF5A9980"}`. Generated CSS and `.fig` export leave it out with a note.
+  "secondary": "#FF5A9980"}`. Over a background blur or glass in the same layer it recolours them
+  too; PDF and SVG then embed the layer with them in it, as one image. Generated CSS and `.fig`
+  export leave it out with a note.
 - **Exports:** PNG, PDF and SVG draw the same pixels as the canvas. PDF and SVG keep layers vector
   and embed images for what vectors can't show: background blur and glass (from what lies under
   the layer: on the page in PDF, among the exported layers in SVG), layer blur, noise, texture and shader

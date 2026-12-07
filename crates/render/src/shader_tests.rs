@@ -140,6 +140,80 @@ fn antialiased_edges_stay_as_soft() {
     }
 }
 
+/// A frame of coloured stripes under a translucent white pane carrying `effects`: (document,
+/// frame, pane).
+pub(crate) fn pane_over_stripes(effects: Vec<EffectKind>) -> (Document, NodeId, NodeId) {
+    let mut d = Document::new("shaded pane");
+    let p = d.first_page().unwrap();
+    let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 200.0, 160.0).unwrap();
+    d.get_mut(f).unwrap().fills = vec![Paint::solid(Color::from_hex("E03030").unwrap())];
+    for (i, x) in [20.0, 80.0, 140.0].into_iter().enumerate() {
+        let s = d.create(f, NodeKind::Rectangle, "Stripe", x, 0.0, 30.0, 160.0).unwrap();
+        d.get_mut(s).unwrap().fills = vec![Paint::solid(Color::from_hex(if i % 2 == 0 { "2040E0" } else { "20C060" }).unwrap())];
+    }
+    let pane = d.create(f, NodeKind::Rectangle, "Pane", 40.0, 30.0, 120.0, 100.0).unwrap();
+    let n = d.get_mut(pane).unwrap();
+    n.fills = vec![Paint::solid(Color::from_hex("FFFFFF40").unwrap())];
+    n.effects = effects.into_iter().map(|kind| Effect { kind, visible: true }).collect();
+    (d, f, pane)
+}
+
+#[test]
+fn over_a_backdrop_effect_the_layer_drawn_alone_matches_the_canvas() {
+    // On the canvas a shader recolours the background blur or glass in its layer too. Drawn alone
+    // with its backdrop (as exports draw it) and laid over what lies beneath, it looks the same.
+    let view = View { origin: (0.0, 0.0), scale: 1.0, width: 200, height: 160 };
+    for back in [EffectKind::BackgroundBlur(figcraft_doc::Blur::uniform(8.0)), EffectKind::Glass(figcraft_doc::Glass::default())] {
+        let (d, f, pane) = pane_over_stripes(vec![back.clone(), EffectKind::Shader(Shader::default())]);
+        let mut canvas = Pixmap::new(200, 160).unwrap();
+        render_nodes_into(&d, &[f], &view, &mut canvas);
+        let mut composed = backdrop::render_beneath(&d, &[f], pane, &view).unwrap();
+        let layer = backdrop::render_with_backdrop(&d, &[f], pane, &view, None).unwrap();
+        crate::paint::composite(&mut composed, (0, 0), &layer, 1.0, figcraft_color::BlendMode::Normal);
+        let worst = canvas.data().iter().zip(composed.data()).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        assert!(worst <= 3, "{back:?}: {worst}");
+        // The shader shows over the backdrop: the pane differs from the same pane without it.
+        let (d, f, _) = pane_over_stripes(vec![back.clone()]);
+        let mut plain = Pixmap::new(200, 160).unwrap();
+        render_nodes_into(&d, &[f], &view, &mut plain);
+        assert_ne!(px(&plain, 100, 80), px(&canvas, 100, 80), "{back:?}");
+    }
+}
+
+#[test]
+fn the_shader_works_within_the_layer_budget() {
+    // A tall layer: the shader's scratch memory is counted in the layer budget and is a strip of
+    // it, not more copies of the whole layer.
+    let mut d = Document::new("tall shader");
+    let p = d.first_page().unwrap();
+    let r = d.create(p, NodeKind::Rectangle, "R", 10.0, 10.0, 280.0, 1250.0).unwrap();
+    // Noise that draws no grains: the layer is isolated with or without the shader.
+    let none = Effect { kind: EffectKind::Noise(figcraft_doc::Noise { density: 0.0, ..Default::default() }), visible: true };
+    let n = d.get_mut(r).unwrap();
+    n.fills = vec![Paint::solid(Color::from_hex("808080").unwrap())];
+    n.effects = vec![none.clone()];
+    let view = View { origin: (0.0, 0.0), scale: 1.0, width: 300, height: 1300 };
+    let draw = |d: &Document| {
+        let mut pix = Pixmap::new(300, 1300).unwrap();
+        render_nodes_into(d, &[r], &view, &mut pix);
+        pix
+    };
+    let (plain, without) = crate::layer_budget::within(crate::layer_budget::BUDGET, || draw(&d));
+    d.get_mut(r).unwrap().effects = vec![none, Effect { kind: EffectKind::Shader(opaque(ShaderPattern::Waves)), visible: true }];
+    let (shaded, with) = crate::layer_budget::within(crate::layer_budget::BUDGET, || draw(&d));
+    let extra = with - without;
+    assert!(extra > 0, "the shader's strips are counted");
+    assert!(extra * 4 < without, "strips, not whole copies: {extra} more over {without}");
+    // Room for the layer but not the strips: the layer is drawn, without the shader.
+    let (tight, _) = crate::layer_budget::within(without, || draw(&d));
+    assert_eq!(tight.data(), plain.data());
+    // Room for both: drawn as with the whole budget.
+    let (enough, peak) = crate::layer_budget::within(with, || draw(&d));
+    assert!(peak <= with);
+    assert_eq!(enough.data(), shaded.data());
+    assert_ne!(shaded.data(), plain.data());
+}
+
 #[test]
 fn hostile_values_draw_without_crashing() {
     for (scale, angle) in [(f64::NAN, f64::NAN), (f64::INFINITY, 1e308), (0.0, -1e300), (-5.0, 0.0), (1e300, f64::NEG_INFINITY)] {

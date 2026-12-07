@@ -98,14 +98,21 @@ impl Exporter<'_> {
         }
     }
 
-    /// Render node `id` whole (with its effects, opacity and blend) and place it as an image.
-    pub(crate) fn raster_node(&mut self, s: &mut Surface, id: NodeId) {
+    /// Render node `id` whole (with its effects, opacity and blend) and place it as an image;
+    /// `with_backdrop`: its backdrop effects in it too, drawn from what lies under it on this page.
+    pub(crate) fn raster_node(&mut self, s: &mut Surface, id: NodeId, with_backdrop: bool) {
         let doc = self.doc;
         let Some(n) = doc.node(id) else { return };
         // Blurs, shadows and texture reach beyond the painted bounds.
         let Some(view) = figcraft_render::raster_bounds(doc, id).and_then(|b| self.raster_view(b)) else { return };
-        // Its backdrop effects are placed separately (see `backdrop`).
-        let Some(pix) = figcraft_render::render_alone(doc, id, &view, Alone::WithEffects) else { return };
+        // Otherwise its backdrop effects are placed separately (see `backdrop`).
+        let pix = if with_backdrop {
+            // Nothing is exported past the page's edge (the renderer's export ends there too).
+            backdrop::render_with_backdrop(doc, &self.page_ids, id, &view, Some(self.page_rect))
+        } else {
+            figcraft_render::render_alone(doc, id, &view, Alone::WithEffects)
+        };
+        let Some(pix) = pix else { return };
         // The renderer applied opacity; the blend mode applies against the PDF backdrop.
         self.place_raster(s, &Raster::new(&pix, Self::view_rect(&view), self.ink()), 1.0, n.blend);
     }
