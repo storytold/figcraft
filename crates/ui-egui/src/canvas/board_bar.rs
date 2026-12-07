@@ -208,7 +208,7 @@ fn has(app: &FigApp) -> Option<Has> {
                     h.stack = Some(*layout);
                 }
             }
-            Some(BoardItem::Stamp { .. } | BoardItem::Link { .. }) | None => {}
+            Some(BoardItem::Stamp { .. } | BoardItem::Link { .. } | BoardItem::StackCount) | None => {}
         }
     }
     h.only_lines = h.connector.is_some() && !others;

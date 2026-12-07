@@ -32,9 +32,12 @@ fn stacks(s: &Session) -> Vec<NodeId> {
 /// What stack `k`'s badge says.
 fn count_shown(s: &Session, k: NodeId) -> String {
     let doc = s.doc().unwrap();
-    let badge = node(s, k).children.into_iter().find(|c| doc.node(*c).unwrap().board.is_none()).expect("a badge");
+    let count = |c: &NodeId| doc.node(*c).unwrap().board == Some(BoardItem::StackCount);
+    let badge = node(s, k).children.into_iter().find(count).expect("a badge");
     assert_eq!(node(s, k).children.last(), Some(&badge), "the badge is on top");
-    let text = node(s, badge).children[0];
+    let kids = node(s, badge).children;
+    assert_eq!(kids.len(), 1, "the badge holds only its number");
+    let text = kids.into_iter().find(count).expect("its number");
     match &node(s, text).kind {
         NodeKind::Text(td) => td.characters.clone(),
         other => panic!("not text: {other:?}"),
@@ -398,4 +401,54 @@ fn a_stacks_badge_holds_only_its_count() {
     s.execute("board.spreadStack", &json!({"id": k})).unwrap();
     assert!(!s.doc().unwrap().contains(k));
     assert_eq!(node(&s, stray).parent, Some(page), "the layer stays");
+}
+
+fn characters(s: &Session, t: NodeId) -> String {
+    match &node(s, t).kind {
+        NodeKind::Text(td) => td.characters.clone(),
+        other => panic!("not text: {other:?}"),
+    }
+}
+
+/// A text saying `text` put straight under `badge`'s number, as a peer's edit could leave it.
+fn text_in(s: &mut Session, badge: NodeId, text: &str) -> NodeId {
+    let doc = s.doc_mut().unwrap();
+    // A fixed size, so its box is all its own (an auto-width text would be sized to its words).
+    let td = figcraft_doc::TextData { characters: text.into(), auto_resize: figcraft_doc::TextAutoResize::None, ..figcraft_doc::TextData::default() };
+    let t = doc.create(badge, NodeKind::Text(td.into()), "Count", 2.0, 3.0, 40.0, 14.0).unwrap();
+    doc.reorder(t, 0).unwrap();
+    doc.take_dirty();
+    t
+}
+
+#[test]
+fn a_text_put_in_a_badge_keeps_its_words_and_place() {
+    let mut s = board();
+    let ids = (0..3).map(|i| sticky(&mut s, f64::from(i) * 400.0, 0.0)).collect::<Vec<_>>();
+    let k = id(&s.execute("board.stack", &json!({"ids": ids})).unwrap(), "id");
+    let page = s.page().unwrap();
+    let badge = *node(&s, k).children.last().unwrap();
+
+    // Moved under the badge's number by command, a text goes back out as it was.
+    let t = id(&s.execute("node.create", &json!({"type": "text", "text": "Keep me", "x": 40, "y": 600})).unwrap(), "id");
+    let was = bx(&s, t);
+    s.execute("node.reparent", &json!({"ids": [t], "parent": badge, "index": 0})).unwrap();
+    assert_eq!((node(&s, t).parent, bx(&s, t), characters(&s, t)), (Some(page), was, "Keep me".to_string()));
+    assert_eq!(count_shown(&s, k), "3", "the badge keeps its own number");
+    second_pass_is_a_no_op(&s);
+
+    // Found in the badge, it keeps its words and place as the stack dissolves.
+    let found = text_in(&mut s, badge, "Mine");
+    let at = bx(&s, found);
+    s.execute("edit.delete", &json!({"ids": [ids[1], ids[2]]})).unwrap();
+    assert!(stacks(&s).is_empty(), "the stack goes");
+    assert_eq!((node(&s, found).parent, bx(&s, found), characters(&s, found)), (Some(page), at, "Mine".to_string()));
+
+    // And as it is spread.
+    s.execute("edit.undo", &json!({})).unwrap();
+    let found = text_in(&mut s, badge, "Also mine");
+    let at = bx(&s, found);
+    s.execute("board.spreadStack", &json!({"id": k})).unwrap();
+    assert!(!s.doc().unwrap().contains(k));
+    assert_eq!((node(&s, found).parent, bx(&s, found), characters(&s, found)), (Some(page), at, "Also mine".to_string()));
 }

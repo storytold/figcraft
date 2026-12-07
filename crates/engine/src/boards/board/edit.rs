@@ -97,7 +97,12 @@ pub(super) fn set_color(s: &mut Session, p: &Value) -> Result<Value> {
                     doc.get_mut(st)?.fills = vec![Paint::solid(color)];
                 }
             }
-            BoardItem::Label { .. } | BoardItem::Stamp { .. } | BoardItem::Table | BoardItem::CodeBlock { .. } | BoardItem::Link { .. } => continue,
+            BoardItem::Label { .. }
+            | BoardItem::Stamp { .. }
+            | BoardItem::Table
+            | BoardItem::CodeBlock { .. }
+            | BoardItem::Link { .. }
+            | BoardItem::StackCount => continue,
         }
         changed.push(id);
     }

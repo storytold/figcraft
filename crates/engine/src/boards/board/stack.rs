@@ -54,16 +54,18 @@ pub fn stack_stickies(doc: &Document, id: NodeId) -> Vec<NodeId> {
 
 /// Stack `id`'s count badge.
 fn badge_of(doc: &Document, id: NodeId) -> Option<NodeId> {
-    doc.node(id)?
-        .children
-        .iter()
-        .copied()
-        .find(|c| doc.node(*c).is_some_and(|k| k.board.is_none() && k.name == BADGE && matches!(k.kind, NodeKind::Frame)))
+    doc.node(id)?.children.iter().copied().find(|c| doc.node(*c).is_some_and(|k| is_count(k) && matches!(k.kind, NodeKind::Frame)))
 }
 
-/// The number on badge `badge`: its first text layer.
+/// The number on badge `badge`: the text the stack made for it.
 fn badge_text(doc: &Document, badge: NodeId) -> Option<NodeId> {
-    doc.node(badge)?.children.iter().copied().find(|c| doc.node(*c).is_some_and(|k| matches!(k.kind, NodeKind::Text(_))))
+    doc.node(badge)?.children.iter().copied().find(|c| doc.node(*c).is_some_and(|k| is_count(k) && matches!(k.kind, NodeKind::Text(_))))
+}
+
+/// Whether `n` is part of a count badge a stack made ([`BoardItem::StackCount`]): what tells it
+/// from other layers, whatever their names, kinds or order.
+fn is_count(n: &Node) -> bool {
+    n.board == Some(BoardItem::StackCount)
 }
 
 /// Whether `id` lies in a component instance, whose layers follow their main component (a stack
@@ -120,6 +122,7 @@ fn make_badge(doc: &mut Document, stack: NodeId) -> Result<NodeId> {
     let badge = add(doc, stack, NodeKind::Frame, BADGE, (0.0, 0.0), (1.0, 1.0), |n| {
         n.fills = vec![Paint::solid(INK)];
         n.clip = false;
+        n.board = Some(BoardItem::StackCount);
     })?;
     let mut td = TextData { auto_resize: TextAutoResize::WidthAndHeight, align_h: TextAlignH::Center, ..TextData::default() };
     td.style.font_size = BADGE_TEXT;
@@ -127,6 +130,7 @@ fn make_badge(doc: &mut Document, stack: NodeId) -> Result<NodeId> {
     add(doc, badge, NodeKind::Text(td.into()), "Count", (0.0, 0.0), (1.0, 1.0), |n| {
         n.fills = vec![Paint::solid(Color::WHITE)];
         (n.child_layout.sizing_h, n.child_layout.sizing_v) = (Sizing::Hug, Sizing::Hug);
+        n.board = Some(BoardItem::StackCount);
     })?;
     Ok(badge)
 }

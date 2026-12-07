@@ -82,6 +82,9 @@ pub enum BoardItem {
         #[serde(default, skip_serializing_if = "crate::node::is_default")]
         layout: StackLayout,
     },
+    /// What a [`BoardItem::Stack`] makes to count its stickies: its badge (a frame) and the number
+    /// in it (a text). The stack keeps nothing else in its badge.
+    StackCount,
 }
 
 impl BoardItem {
@@ -153,6 +156,7 @@ impl BoardItem {
             BoardItem::CodeBlock { .. } => "codeBlock",
             BoardItem::Link { .. } => "link",
             BoardItem::Stack { .. } => "stack",
+            BoardItem::StackCount => "stackCount",
         }
     }
 }
