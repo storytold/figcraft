@@ -1,7 +1,10 @@
 name: SonarCloud
 
-# Runs only when started (`gh workflow run sonarcloud.yml --ref <branch>`).
 on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened]
   workflow_dispatch:
 
 permissions:
