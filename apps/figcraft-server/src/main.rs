@@ -14,6 +14,8 @@ fn main() -> ExitCode {
         }
     };
     if cli.command != Command::Serve {
+        // Offline commands open the store too: show its warnings (on stderr, so the command's output stays clean).
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).target(env_logger::Target::Stderr).try_init().ok();
         return match cli::run(&cli) {
             Ok(out) => {
                 print!("{out}");

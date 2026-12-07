@@ -398,3 +398,12 @@ fn clients_from_before_join_codes_are_served_as_before() {
     assert_eq!(store.links(&p.file).unwrap().len(), 1);
     assert_eq!(store.resolve_code(ip("192.0.2.1"), "K7M2QX9TD").unwrap_err(), NO_CODE);
 }
+
+#[test]
+fn a_sealed_code_shows_neither_hash_nor_token_in_debug() {
+    let key = Key::new("ABCD-EFGH-JKLM");
+    let sealed = key.seal("AAAAAAAAAAAAAAAAAAAAAA").unwrap();
+    let shown = format!("{sealed:?}");
+    assert!(!shown.contains(&sealed.token), "{shown}");
+    assert!(!shown.contains(&sealed.hash), "{shown}");
+}

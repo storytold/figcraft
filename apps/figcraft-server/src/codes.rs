@@ -31,7 +31,7 @@ pub struct Sealed {
 
 impl std::fmt::Debug for Sealed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Sealed").field("hash", &self.hash).field("token", &"<hidden>").finish()
+        f.debug_struct("Sealed").field("hash", &"<hidden>").field("token", &"<hidden>").finish()
     }
 }
 
