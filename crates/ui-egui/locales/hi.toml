@@ -571,7 +571,6 @@ status = "draft — needs native review"
 "When to use it" = "इसका उपयोग कब करें"
 "Working…" = "काम हो रहा है…"
 "Write a description for this component" = "इस कंपोनेंट के लिए विवरण लिखें"
-"drawable-mdpi/ to drawable-xxxhdpi/, at 1x, 1.5x, 2x, 3x and 4x" = "drawable-mdpi/ से drawable-xxxhdpi/ तक, 1x, 1.5x, 2x, 3x और 4x पर"
 "iOS image set: 1x, 2x and 3x" = "iOS इमेज सेट: 1x, 2x और 3x"
 "name.imageset/ with name.png, name@2x.png, name@3x.png and Contents.json" = "name.imageset/ जिसमें name.png, name@2x.png, name@3x.png और Contents.json हैं"
 "name.png, 2.0x/name.png and 3.0x/name.png" = "name.png, 2.0x/name.png और 3.0x/name.png"
@@ -651,7 +650,6 @@ status = "draft — needs native review"
 "{name} ({licence})" = "{name} ({licence})"
 "{name} is not an image this app reads: {error}" = "{name} ऐसी छवि नहीं है जिसे यह ऐप पढ़ सके: {error}"
 "{n} files couldn't be reopened" = { one = "{n} फ़ाइल फिर से नहीं खोली जा सकी", other = "{n} फ़ाइलें फिर से नहीं खोली जा सकीं" }
-"{n} layers as PNGs in an app project's folders" = { one = "{n} लेयर, ऐप प्रोजेक्ट के फ़ोल्डर में PNG के रूप में", other = "{n} लेयर, ऐप प्रोजेक्ट के फ़ोल्डर में PNG के रूप में" }
 "{n} layers were left out: too many files for one export" = { one = "{n} लेयर छोड़ दी गई: एक एक्सपोर्ट के लिए बहुत अधिक फ़ाइलें", other = "{n} लेयर छोड़ दी गईं: एक एक्सपोर्ट के लिए बहुत अधिक फ़ाइलें" }
 "{n} s" = "{n} सेकंड"
 "≈ ${cost} at API rates" = "API दरों पर ≈ ${cost}"
