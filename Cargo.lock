@@ -3028,6 +3028,7 @@ dependencies = [
  "tar",
  "thiserror 2.0.21",
  "ureq",
+ "url",
  "wat",
  "web-time",
  "zip",

@@ -288,10 +288,16 @@ fn make(plan: build::Plan, name: &str) -> Result<(Document, Vec<String>)> {
     let mut s = Session::with_document(Document::new(name));
     let made = s.execute("node.create", &plan.create_params())?;
     let mut warnings = Vec::new();
-    let mut svg_failed = 0usize;
-    finish(&mut s, &plan, &made, &mut svg_failed)?;
-    if svg_failed > 0 {
-        warnings.push(format!("{svg_failed} inline SVG{} couldn't be read and stay empty frames", if svg_failed == 1 { "" } else { "s" }));
+    let mut svgs = SvgNotes::default();
+    finish(&mut s, &plan, &made, &mut svgs)?;
+    if svgs.failed > 0 {
+        let n = svgs.failed;
+        warnings.push(format!("{n} inline SVG{} couldn't be read and stay empty frames", if n == 1 { "" } else { "s" }));
+    }
+    let more = svgs.notes.len().saturating_sub(MAX_SVG_NOTES);
+    warnings.extend(svgs.notes.into_iter().take(MAX_SVG_NOTES).map(|n| format!("inline SVG: {n}")));
+    if more > 0 {
+        warnings.push(format!("inline SVG: {more} more note{}", if more == 1 { "" } else { "s" }));
     }
     let ds = s.docs.pop().ok_or(EngineError::NoDocument)?;
     let mut doc = std::sync::Arc::try_unwrap(ds.doc).unwrap_or_else(|d| (*d).clone());
@@ -300,8 +306,20 @@ fn make(plan: build::Plan, name: &str) -> Result<(Document, Vec<String>)> {
     Ok((doc, warnings))
 }
 
+/// How many of the inline SVGs' notes are listed one by one.
+const MAX_SVG_NOTES: usize = 20;
+
+/// What importing a page's inline SVGs left out.
+#[derive(Default)]
+struct SvgNotes {
+    /// SVGs that couldn't be read at all.
+    failed: usize,
+    /// The importer's notes on what it left out or approximated, each once.
+    notes: Vec<String>,
+}
+
 /// Style the text ranges and import the SVGs of `plan`, made as `made` (`node.create`'s result).
-fn finish(s: &mut Session, plan: &build::Plan, made: &Value, svg_failed: &mut usize) -> Result<()> {
+fn finish(s: &mut Session, plan: &build::Plan, made: &Value, svgs: &mut SvgNotes) -> Result<()> {
     let id = made.get("id").and_then(crate::params::id_of).ok_or_else(|| EngineError::Other("a layer of the page wasn't made".into()))?;
     for run in &plan.runs {
         s.execute("node.set", &json!({"ids": [id.0], "props": run}))?;
@@ -316,46 +334,29 @@ fn finish(s: &mut Session, plan: &build::Plan, made: &Value, svg_failed: &mut us
                 if iw > 0.0 && ih > 0.0 && w > 0.0 && h > 0.0 && (iw - w).abs() + (ih - h).abs() > 0.01 {
                     crate::cmd::arrange::scale_node(doc, imported.frame, (w / iw).min(h / ih))?;
                 }
+                for note in imported.notes {
+                    if !svgs.notes.contains(&note) {
+                        svgs.notes.push(note);
+                    }
+                }
             }
-            Err(_) => *svg_failed += 1,
+            Err(_) => svgs.failed += 1,
         }
     }
     let kids = made.get("children").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
     for (child, made) in plan.children.iter().zip(kids) {
-        finish(s, child, made, svg_failed)?;
+        finish(s, child, made, svgs)?;
     }
     Ok(())
 }
 
 /// `href` read against page address `base` (`https://` or `http://`).
+/// Resolved as browsers resolve it (the WHATWG URL standard); `None` unless both are web addresses
+/// (`data:`, `mailto:` and `javascript:` aren't read).
 pub(crate) fn resolve_url(base: &str, href: &str) -> Option<String> {
-    let href = href.trim();
-    let lower = href.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        return Some(href.to_string());
-    }
-    if lower.contains(':')
-        && !lower.starts_with('/')
-        && lower.split(':').next().is_some_and(|s| s.chars().all(|c| c.is_ascii_alphanumeric() || c == '+'))
-    {
-        // Another scheme (data:, mailto:, javascript:).
-        return None;
-    }
-    let (scheme, rest) = base.split_once("://")?;
-    if let Some(net) = href.strip_prefix("//") {
-        return Some(format!("{scheme}://{net}"));
-    }
-    let host_end = rest.find('/').unwrap_or(rest.len());
-    let origin = format!("{scheme}://{}", &rest[..host_end]);
-    let path = rest[host_end..].split(['?', '#']).next().unwrap_or("");
-    if href.starts_with('/') {
-        return Some(format!("{origin}{href}"));
-    }
-    if href.starts_with('?') {
-        return Some(format!("{origin}{path}{href}"));
-    }
-    let dir = path.rfind('/').map_or("/", |i| &path[..=i]);
-    Some(format!("{origin}{dir}{href}"))
+    let base = url::Url::parse(base.trim()).ok().filter(|u| matches!(u.scheme(), "http" | "https"))?;
+    let out = base.join(href.trim()).ok().filter(|u| matches!(u.scheme(), "http" | "https"))?;
+    Some(out.to_string())
 }
 
 /// An address `file.openWebPage` takes: `http(s)://…`, or a bare host (`example.com/page`), read

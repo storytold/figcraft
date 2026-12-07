@@ -333,7 +333,10 @@ impl<'a> Builder<'a> {
         let inset = [side("top"), side("right"), side("bottom"), side("left")];
         let fill = background(&body_style).or_else(|| background(&html_style)).unwrap_or_else(|| "#FFFFFF".into());
         self.layers += 1;
-        let items = self.gather(body, &[html], &body_style, None, 1);
+        let display = body_style.get("display").map(|d| d.to_ascii_lowercase()).unwrap_or_default();
+        // The page is a block, whatever level the body asks for: it keeps the viewport's width.
+        let display = blockified(display.split_whitespace().next().unwrap_or("block")).to_string();
+        let items = self.gather(body, &[html], &body_style, &display, None, 1);
         let mut plan = Plan::default();
         plan.params.insert("type".into(), json!("frame"));
         plan.params.insert("name".into(), json!(name));
@@ -346,7 +349,8 @@ impl<'a> Builder<'a> {
         props.insert("fill".into(), json!(fill));
         props.insert("clip".into(), json!(true));
         props.insert("sizingV".into(), json!("hug"));
-        let frame = Frame { items, dir: Dir::Vertical, flex: false, wrap: false, cross_hug: false, inset, gap: None, cross_gap: None, columns: 1 };
+        // Laid out as the body asks (a flex row, a grid), at the viewport's width.
+        let frame = self.flow(&body_style, &display, items, inset, &mut plan.props);
         self.lay_out(&mut plan, frame, true, Some(self.vp.width));
         plan
     }
@@ -357,10 +361,13 @@ impl<'a> Builder<'a> {
 
     // ---- Pass 1: elements to boxes --------------------------------------------------------------
 
-    /// The flow items of `el`'s content (its ancestors `ancestors`, outermost first).
-    fn gather(&mut self, el: &Element, ancestors: &[&Element], style: &Style, link: Option<&str>, depth: usize) -> Vec<Item> {
+    /// The flow items of `el`'s content (its ancestors `ancestors`, outermost first), `el` being
+    /// displayed as `display`. A flex or grid container's child elements are items of their own;
+    /// elsewhere inline elements join the text around them.
+    fn gather(&mut self, el: &Element, ancestors: &[&Element], style: &Style, display: &str, link: Option<&str>, depth: usize) -> Vec<Item> {
         let mut g = Gather::default();
-        self.gather_into(&mut g, el, ancestors, style, link, depth);
+        let items_apart = display.ends_with("flex") || display.ends_with("grid");
+        self.gather_into(&mut g, el, ancestors, style, link, depth, items_apart);
         g.flush();
         // Text layers count toward the budget too; past it, no more of them are made.
         let mut items = g.items;
@@ -378,7 +385,18 @@ impl<'a> Builder<'a> {
         kept
     }
 
-    fn gather_into(&mut self, g: &mut Gather, el: &Element, ancestors: &[&Element], style: &Style, link: Option<&str>, depth: usize) {
+    /// [`Self::gather`] into `g`; `items_apart`: `el`'s children are flex or grid items.
+    #[allow(clippy::too_many_arguments)]
+    fn gather_into(
+        &mut self,
+        g: &mut Gather,
+        el: &Element,
+        ancestors: &[&Element],
+        style: &Style,
+        link: Option<&str>,
+        depth: usize,
+        items_apart: bool,
+    ) {
         let span = self.span_style(style, link);
         let space = match style.get("white-space").as_deref() {
             Some("pre" | "pre-wrap" | "break-spaces") => Space::Keep,
@@ -401,17 +419,36 @@ impl<'a> Builder<'a> {
                     }
                     let cs = style::compute(c, &inner, style, self.sheets, self.vp, self.root_font);
                     let display = cs.get("display").map(|d| d.to_ascii_lowercase()).unwrap_or_else(|| "inline".into());
-                    let display = display.split_whitespace().next().unwrap_or("inline").to_string();
+                    let mut display = display.split_whitespace().next().unwrap_or("inline").to_string();
                     if display == "none" {
                         continue;
+                    }
+                    // Inline with no box of its own: styled text, not a frame.
+                    let plain_inline = display == "inline" && !is_replaced(&c.tag) && !self.has_box(&cs);
+                    if items_apart {
+                        // Flex and grid items are blocks (CSS "blockifies" them), each a layer.
+                        display = blockified(&display).to_string();
                     }
                     let c_link = if c.tag == "a" { c.attr("href").and_then(|h| self.link(h)) } else { link.map(str::to_string) };
                     if depth >= MAX_NESTING {
                         self.notes.too_deep = true;
                         continue;
                     }
-                    if display == "contents" || (display == "inline" && !is_replaced(&c.tag) && !self.has_box(&cs)) {
-                        self.gather_into(g, c, &inner, &cs, c_link.as_deref(), depth + 1);
+                    if display == "contents" {
+                        // Its children take its place, as items of `el` still.
+                        self.gather_into(g, c, &inner, &cs, c_link.as_deref(), depth + 1, items_apart);
+                        continue;
+                    }
+                    if plain_inline {
+                        // In a flex or grid container it is an item of its own (a text layer, its
+                        // text not joined to its neighbours'); elsewhere it joins the text around it.
+                        if items_apart {
+                            g.flush();
+                        }
+                        self.gather_into(g, c, &inner, &cs, c_link.as_deref(), depth + 1, false);
+                        if items_apart {
+                            g.flush();
+                        }
                         continue;
                     }
                     g.flush();
@@ -640,11 +677,9 @@ impl<'a> Builder<'a> {
     ) {
         // A frame.
         b.plan.params.insert("type".into(), json!("frame"));
-        let flex = display.ends_with("flex");
-        let grid = display.ends_with("grid");
         let mut items = match el.tag.as_str() {
             "input" | "textarea" | "select" => self.field_text(el, s),
-            _ => self.gather(el, ancestors, s, link, depth),
+            _ => self.gather(el, ancestors, s, display, link, depth),
         };
         if let Some(m) = marker {
             let span = self.span_style(s, link);
@@ -665,6 +700,15 @@ impl<'a> Builder<'a> {
         self.strokes(s, border, &mut b.plan.props);
         let pad = ["top", "right", "bottom", "left"].map(|k| self.len(s, &format!("padding-{k}")).unwrap_or(0.0).max(0.0));
         let inset = [pad[0] + border[0], pad[1] + border[1], pad[2] + border[2], pad[3] + border[3]];
+        self.frame_size(s, inset, b);
+        b.frame = Some(self.flow(s, display, items, inset, &mut b.plan.props));
+    }
+
+    /// How a frame displayed as `display` lays out `items`: its direction, wrapping, alignment
+    /// (in `props`) and gaps; `inset` is its padding and borders.
+    fn flow(&self, s: &Style, display: &str, items: Vec<Item>, inset: [f64; 4], props: &mut Map<String, Value>) -> Frame {
+        let flex = display.ends_with("flex");
+        let grid = display.ends_with("grid");
         let mut dir = if flex {
             let d = s.get("flex-direction").unwrap_or_default().to_ascii_lowercase();
             if d.starts_with("column") { Dir::Vertical } else { Dir::Horizontal }
@@ -684,8 +728,7 @@ impl<'a> Builder<'a> {
             dir = Dir::Horizontal;
         }
         let wrap = inline_row || (flex && s.get("flex-wrap").is_some_and(|w| w.starts_with("wrap")));
-        self.frame_size(s, inset, b);
-        let cross_hug = frame_align(s, flex, grid, inline_row, &mut b.plan.props);
+        let cross_hug = frame_align(s, flex, grid, inline_row, props);
         let (row_gap, col_gap) = (self.len(s, "row-gap").map(|g| g.max(0.0)), self.len(s, "column-gap").map(|g| g.max(0.0)));
         let (gap, cross_gap) = match (dir, flex || grid) {
             (Dir::Vertical, true) => (row_gap, col_gap),
@@ -695,7 +738,7 @@ impl<'a> Builder<'a> {
             (_, false) if inline_row => (Some((s.font * 0.25).round()), Some(0.0)),
             _ => (None, None),
         };
-        b.frame = Some(Frame { items, dir, flex: flex || grid, wrap, cross_hug, inset, gap, cross_gap, columns: grid_columns(s) });
+        Frame { items, dir, flex: flex || grid, wrap, cross_hug, inset, gap, cross_gap, columns: grid_columns(s) }
     }
 
     /// A frame's own size, clipping and limits: CSS sizes the content box unless
@@ -1083,6 +1126,17 @@ impl Builder<'_> {
             at += n;
         }
         plan
+    }
+}
+
+/// The display of a flex or grid item displayed as `display`: inline-level ones become block-level.
+fn blockified(display: &str) -> &str {
+    match display {
+        "inline" | "inline-block" => "block",
+        "inline-flex" => "flex",
+        "inline-grid" => "grid",
+        "inline-table" => "table",
+        other => other,
     }
 }
 

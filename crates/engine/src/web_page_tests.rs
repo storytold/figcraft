@@ -383,3 +383,90 @@ fn a_page_opens_in_the_background() {
     assert!(s.execute("file.openWebPage", &json!({"cancel": true})).is_err(), "cancel needs a job");
     assert!(s.execute("file.openWebPage", &json!({"job": "x"})).is_err());
 }
+
+/// The page's one top-level frame.
+fn root(doc: &Document) -> &Node {
+    let page = doc.current_page.unwrap();
+    doc.node(doc.node(page).unwrap().children[0]).unwrap()
+}
+
+/// A flex or grid body lays the page out as it asks, at the viewport's width.
+#[test]
+fn the_body_lays_out_as_flex_or_grid() {
+    let flex = "<style>body { margin: 0; display: flex; gap: 24px; justify-content: center; align-items: center }
+        div { width: 100px; height: 50px; background: #eee }</style><body><div>One</div><div>Two</div><div>Three</div></body>";
+    let (s, _) = open(flex, json!({"width": 1000}));
+    let doc = s.doc().unwrap();
+    let r = root(doc);
+    assert_eq!(r.width, 1000.0, "the page keeps the viewport's width");
+    let l = r.layout.as_ref().unwrap();
+    assert_eq!(l.mode, LayoutMode::Horizontal, "a flex body lines its children up");
+    assert_eq!(l.gap, 24.0);
+    assert_eq!(l.main_align, figcraft_doc::MainAlign::Center);
+    assert_eq!(r.children.len(), 3);
+    let xs: Vec<f64> = r.children.iter().map(|&c| doc.world_bounds(c).unwrap().x0).collect();
+    assert!(xs[0] < xs[1] && xs[1] < xs[2], "{xs:?}");
+    assert!((xs[1] - xs[0] - 124.0).abs() < 0.5, "100 wide, 24 apart: {xs:?}");
+    let ys: Vec<f64> = r.children.iter().map(|&c| doc.world_bounds(c).unwrap().y0).collect();
+    assert!(ys.iter().all(|y| (*y - ys[0]).abs() < 0.5), "one row: {ys:?}");
+
+    let column = "<style>body { margin: 0; display: flex; flex-direction: column; row-gap: 12px }</style><p>a</p><p>b</p>";
+    let (s, _) = open(column, json!({}));
+    let l = root(s.doc().unwrap()).layout.clone().unwrap();
+    assert_eq!((l.mode, l.gap), (LayoutMode::Vertical, 12.0));
+
+    let grid = "<style>body { margin: 0; display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px 20px }</style>
+        <div>1</div><div>2</div><div>3</div><div>4</div>";
+    let (s, _) = open(grid, json!({}));
+    let r = root(s.doc().unwrap());
+    let l = r.layout.as_ref().unwrap();
+    assert_eq!(l.mode, LayoutMode::Grid, "a grid body keeps its columns");
+    assert_eq!(l.grid_columns, 3);
+    assert_eq!((l.gap, l.cross_gap), (20.0, 10.0));
+    assert_eq!(r.width, 1440.0);
+}
+
+/// Each child of a flex container is an item of its own, even plain inline ones, so the gap and
+/// alignment space them; in ordinary text they still join the sentence.
+#[test]
+fn flex_items_stay_separate_layers() {
+    let page = r#"<style>body { margin: 0 } nav { display: flex; gap: 30px; width: 600px; justify-content: space-between }</style>
+        <nav><a href="https://example.com/a">Alpha</a> <a href="/b">Beta</a> <span>Gamma</span></nav><p>Read <a href="/c">this</a> now.</p>"#;
+    let (s, _) = open(page, json!({}));
+    let doc = s.doc().unwrap();
+    let nav = named(doc, "nav");
+    assert_eq!(nav.layout.as_ref().unwrap().main_align, figcraft_doc::MainAlign::SpaceBetween);
+    let names: Vec<String> = nav.children.iter().filter_map(|&c| doc.node(c)?.kind.text().map(|t| t.characters.clone())).collect();
+    assert_eq!(names, ["Alpha", "Beta", "Gamma"], "three items, not one text");
+    let b: Vec<_> = nav.children.iter().map(|&c| doc.world_bounds(c).unwrap()).collect();
+    assert!(b[0].x1 <= b[1].x0 && b[1].x1 <= b[2].x0, "side by side");
+    assert!((b[0].x0 - doc.world_bounds(nav.id).unwrap().x0).abs() < 0.5, "the first starts at the edge");
+    assert!((doc.world_bounds(nav.id).unwrap().x1 - b[2].x1).abs() < 0.5, "space between pushes the last to the end");
+    assert!(text_of(doc, "Alpha").kind.text().unwrap().style_at(0).link.is_some(), "the link stays");
+    // A link in a sentence is still a styled range of the paragraph.
+    text_of(doc, "Read this now.");
+}
+
+/// Style sheet and link addresses resolve as browsers do, also against a site's root address
+/// with a query or a fragment.
+#[test]
+fn addresses_resolve_against_root_queries_and_fragments() {
+    let r = |base: &str, href: &str| crate::web_page::resolve_url(base, href);
+    assert_eq!(r("https://example.com?theme=dark", "site.css").as_deref(), Some("https://example.com/site.css"));
+    assert_eq!(r("https://example.com#top", "site.css").as_deref(), Some("https://example.com/site.css"));
+    assert_eq!(r("https://example.com/a/b?x=1#y", "../c.css").as_deref(), Some("https://example.com/c.css"));
+    assert_eq!(r("https://example.com/a/?x=1", "?y=2").as_deref(), Some("https://example.com/a/?y=2"));
+    assert_eq!(r("https://example.com:8443/a/page", "s.css").as_deref(), Some("https://example.com:8443/a/s.css"));
+    assert_eq!(r("https://example.com/", "javascript:alert(1)"), None);
+    assert_eq!(r("not an address", "s.css"), None);
+}
+
+/// What the SVG importer leaves out of an inline SVG is in the warnings too.
+#[test]
+fn inline_svg_notes_are_reported() {
+    let page = r#"<svg width="40" height="40" viewBox="0 0 40 40"><defs><filter id="grain"><feTurbulence baseFrequency="0.5"/></filter></defs>
+        <path d="M0 0 L40 0 L20 40 Z" fill="red" filter="url(#grain)"/></svg>"#;
+    let (_, out) = open(page, json!({}));
+    let warnings = out["warnings"].as_array().unwrap();
+    assert!(warnings.iter().any(|w| w.as_str().unwrap().starts_with("inline SVG: filter grain")), "{out}");
+}

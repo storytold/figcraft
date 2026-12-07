@@ -36,6 +36,8 @@ regex = { workspace = true }
 deunicode = { workspace = true }
 same-file = { workspace = true }
 web-time = "1.1.0"
+# Web pages opened as designs: their addresses, resolved as browsers do.
+url = { workspace = true }
 
 # Downloading a missing font (desktop only; the web keeps its built-in fonts). The bundled index
 # (~620 KB) lets the Missing fonts window tell which fonts can be downloaded without a request.

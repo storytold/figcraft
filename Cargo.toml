@@ -161,6 +161,9 @@ wat = "1.261"
 ureq = { version = "3.5", features = ["json"] }
 # Icon libraries (#1300) come as npm archives (.tgz): read entries only, no extended attributes.
 tar = { version = "0.4", default-features = false }
+# Web pages opened as designs: their style sheet and link addresses, resolved as browsers do.
+# Already in the lock through other crates.
+url = "2.5"
 
 # ui
 egui = "0.37"
