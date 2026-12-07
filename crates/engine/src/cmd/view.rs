@@ -83,6 +83,7 @@ const PREF_TOGGLES: &[(&str, PrefRead)] = &[
     ("pref.reduceMotion", |p| p.reduce_motion),
     ("pref.autoSave", |p| p.auto_save),
     ("pref.startOnHome", |p| p.start_on_home),
+    ("pref.keepUnsaved", |p| p.keep_unsaved),
 ];
 
 /// Whether the View or Preferences menu's toggle `id` is on (the menus show a check mark); `None` for a command
@@ -982,6 +983,21 @@ mod start_on_home_tests {
         assert_eq!(s.execute("pref.startOnHome", &json!({"on": false})).unwrap()["on"], false);
         let old: crate::Prefs = serde_json::from_value(json!({"theme": "dark"})).unwrap();
         assert!(!old.start_on_home);
+    }
+
+    #[test]
+    fn keep_unsaved_is_a_checked_preference_that_persists() {
+        let mut s = Session::new();
+        assert_eq!(super::checked(&s, "pref.keepUnsaved"), Some(false), "off by default, shown unchecked");
+        assert_eq!(s.execute("pref.keepUnsaved", &json!({})).unwrap()["on"], true);
+        assert_eq!(super::checked(&s, "pref.keepUnsaved"), Some(true), "the menus show it checked");
+        // Saved with the other preferences and read back; older settings files without it read as off.
+        let saved: crate::Prefs = serde_json::from_value(serde_json::to_value(&s.prefs).unwrap()).unwrap();
+        assert!(saved.keep_unsaved);
+        assert_eq!(s.execute("pref.keepUnsaved", &json!({"on": false})).unwrap()["on"], false);
+        assert_eq!(super::checked(&s, "pref.keepUnsaved"), Some(false));
+        let old: crate::Prefs = serde_json::from_value(json!({"theme": "dark"})).unwrap();
+        assert!(!old.keep_unsaved);
     }
 
     #[test]

@@ -532,7 +532,8 @@ request, and `figcraft-cli mcp` sends it nothing else: the call fails and says t
 
 Close the app (every window, without asking about unsaved changes). Their changes are lost,
 unless Preferences ▸ Keep unsaved files when quitting (`pref.keepUnsaved`) is on and their recovery
-copies could be written: then they open again, unsaved, at the next start.
+copies could be written: then they open again, unsaved, at the next start. With that preference
+on, a copy that can't be written refuses the quit with an error and leaves the files open.
 
 ### Session restore
 
