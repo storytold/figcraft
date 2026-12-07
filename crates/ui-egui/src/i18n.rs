@@ -333,7 +333,7 @@ fn plural(code: &str, n: usize) -> Plural {
         "bs" if (2..=4).contains(&(n % 10)) && !(12..=14).contains(&(n % 100)) => Plural::Few,
         "bs" => Plural::Other,
         "ja" | "ko" | "th" | "zh-Hans" | "zh-Hant" | "vi" => Plural::Other,
-        "fr" | "pt-BR" if n <= 1 => Plural::One,
+        "fr" | "pt-BR" | "hi" if n <= 1 => Plural::One,
         _ if n == 1 => Plural::One,
         _ => Plural::Other,
     }
@@ -343,7 +343,7 @@ fn plural(code: &str, n: usize) -> Plural {
 // "other" wording. Czech supplies separate few forms; Russian and Polish supply few/many forms;
 // Bosnian takes Russian's one and few and reads "other" for the rest (CLDR has no "many" there).
 
-/// Whether count `n` takes the "one" form: 0 and 1 in French and Brazilian Portuguese, never in
+/// Whether count `n` takes the "one" form: 0 and 1 in French, Brazilian Portuguese and Hindi, never in
 /// Japanese, Korean, Thai, Chinese and Vietnamese (no plural forms: always "other"), 1 elsewhere (CLDR's integer rules).
 #[cfg(test)]
 fn plural_one(lang: usize, n: usize) -> bool {
