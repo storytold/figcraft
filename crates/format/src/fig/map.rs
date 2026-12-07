@@ -802,7 +802,7 @@ fn saved_curves(msg: &Kv, json: &mut Value) -> Bows {
             Some("FRAME") => bend_labelled(layer, c),
             _ => None,
         };
-        if let Some(d) = d.map(|d| space * d.to_point() - space * Point::ZERO).filter(|d| d.x.is_finite() && d.y.is_finite()) {
+        if let Some(d) = d.map(|d| space * d.bow.to_point() - space * Point::ZERO).filter(|d| d.x.is_finite() && d.y.is_finite()) {
             bows.entry(o).or_insert((d, 0)).1 += 1;
         }
     });
@@ -810,10 +810,10 @@ fn saved_curves(msg: &Kv, json: &mut Value) -> Bows {
 }
 
 /// [`bend_curve`] for a labelled connector, a frame holding its line (first) and its label (the
-/// text and its background) centred on the line's middle: the label moves with the middle, and
-/// the frame fits the bent line again. `c` and the result (how far the middle moved) are in the
-/// space the frame's `relativeTransform` is in; `None`, untouched, for anything else.
-fn bend_labelled(frame: &mut Value, c: [Point; 2]) -> Option<figcraft_doc::geom::Vec2> {
+/// text and its background) centred halfway along the line: the label moves with that point, and
+/// the frame fits the bent line again. `c` and the result are in the space the frame's
+/// `relativeTransform` is in; `None`, untouched, for anything else.
+fn bend_labelled(frame: &mut Value, c: [Point; 2]) -> Option<Bent> {
     let id = frame.get("id")?.as_str()?.to_owned();
     let frame_t = rest_affine(frame.get("relativeTransform")?)?;
     if frame_t.determinant().abs() < 1e-12 {
@@ -828,20 +828,30 @@ fn bend_labelled(frame: &mut Value, c: [Point; 2]) -> Option<figcraft_doc::geom:
         return None;
     }
     let to_frame = frame_t.inverse();
-    let d = bend_curve(line, [to_frame * c[0], to_frame * c[1]])?;
-    let line_t = rest_affine(line.get("relativeTransform")?)?;
-    let (w, h) = (line.get("size")?.get("x")?.as_f64()?, line.get("size")?.get("y")?.as_f64()?);
+    // Bent on a copy, so a frame that can't take it is left as it was.
+    let mut bent_line = line.clone();
+    let bent = bend_curve(&mut bent_line, [to_frame * c[0], to_frame * c[1]])?;
+    let line_t = rest_affine(bent_line.get("relativeTransform")?)?;
+    let (w, h) = (bent_line.get("size")?.get("x")?.as_f64()?, bent_line.get("size")?.get("y")?.as_f64()?);
     // The frame's new box is the line's, so its layers move back by the line's place in it.
     let b = figcraft_doc::geom::transform_rect_bbox(line_t, figcraft_doc::geom::Rect::new(0.0, 0.0, w, h));
     let back = Affine::translate((-b.x0, -b.y0));
-    line["relativeTransform"] = rest_matrix(back * line_t);
-    for l in label.iter_mut() {
-        let t = rest_affine(&l["relativeTransform"])?;
-        l["relativeTransform"] = rest_matrix(back * Affine::translate(d) * t);
+    let label_ts: Vec<Affine> =
+        label.iter().filter_map(|l| rest_affine(&l["relativeTransform"])).map(|t| back * Affine::translate(bent.half_moved) * t).collect();
+    let place = frame_t * Affine::translate((b.x0, b.y0));
+    let coord = |v: f64| v.is_finite() && v.abs() <= MAX_SAVED_COORD;
+    if label_ts.len() != label.len() || !label_ts.iter().chain([&place]).all(|t| t.as_coeffs().into_iter().all(coord)) {
+        return None;
     }
-    frame["relativeTransform"] = rest_matrix(frame_t * Affine::translate((b.x0, b.y0)));
+    bent_line["relativeTransform"] = rest_matrix(back * line_t);
+    *line = bent_line;
+    for (l, t) in label.iter_mut().zip(label_ts) {
+        l["relativeTransform"] = rest_matrix(t);
+    }
+    frame["relativeTransform"] = rest_matrix(place);
     frame["size"] = serde_json::json!({"x": b.width(), "y": b.height()});
-    Some(frame_t * d.to_point() - frame_t * Point::ZERO)
+    let to_space = |v: figcraft_doc::geom::Vec2| frame_t * v.to_point() - frame_t * Point::ZERO;
+    Some(Bent { bow: to_space(bent.bow), half_moved: to_space(bent.half_moved) })
 }
 
 /// A saved curve's two control points: exactly two finite points, each `{x, y}` or `{position}`.
@@ -862,10 +872,11 @@ const MAX_SAVED_COORD: f64 = 1e7;
 /// Bend routed curve `layer` (a `VECTOR` whose `vectorNetwork` is one curve, as the router draws
 /// it) so its middle is that of the curve through the saved control points `c` (in the space its
 /// `relativeTransform` is in), keeping its ends; `None`, untouched, when it isn't such a curve, or
-/// the saved one leaves or arrives away from the ends' sides. Returns how far its middle moved, in
-/// that space.
-fn bend_curve(layer: &mut Value, c: [Point; 2]) -> Option<figcraft_doc::geom::Vec2> {
-    use figcraft_doc::geom::{Shape, Vec2, kurbo::CubicBez};
+/// the saved one leaves or arrives away from the ends' sides, or the bent one would be past what
+/// the importer takes. Returns how far it moved, in that space.
+fn bend_curve(layer: &mut Value, c: [Point; 2]) -> Option<Bent> {
+    use figcraft_doc::geom::kurbo::{CubicBez, ParamCurve, ParamCurveArclen};
+    use figcraft_doc::geom::{Shape, Vec2};
     let to_parent = rest_affine(layer.get("relativeTransform")?)?;
     if to_parent.determinant().abs() < 1e-12 {
         return None;
@@ -910,15 +921,42 @@ fn bend_curve(layer: &mut Value, c: [Point; 2]) -> Option<figcraft_doc::geom::Ve
     let b = curve.bounding_box();
     let at = Vec2::new(b.x0, b.y0);
     let pts = [curve.p0 - at, curve.p1 - at, curve.p2 - at, curve.p3 - at];
-    if !pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()) || !b.width().is_finite() || !b.height().is_finite() {
+    let mut net = net.clone();
+    net["vertices"] = serde_json::json!([{"x": pts[0].x, "y": pts[0].y}, {"x": pts[3].x, "y": pts[3].y}]);
+    net["segments"][0]["ta"] = serde_json::json!([pts[1].x - pts[0].x, pts[1].y - pts[0].y]);
+    net["segments"][0]["tb"] = serde_json::json!([pts[2].x - pts[3].x, pts[2].y - pts[3].y]);
+    let place = to_parent * Affine::translate(at);
+    // Within what the importer takes (its coordinate and size caps, a network it keeps), or the
+    // line would be lost instead of routed.
+    let coord = |v: f64| v.is_finite() && v.abs() <= MAX_SAVED_COORD;
+    let fits = crate::rest::network(&net).is_some()
+        && [b.width(), b.height()].into_iter().all(|v| v.is_finite() && v <= crate::rest::props::MAX_SIZE)
+        && place.as_coeffs().into_iter().all(coord);
+    if !fits {
         return None;
     }
-    layer["vectorNetwork"]["vertices"] = serde_json::json!([{"x": pts[0].x, "y": pts[0].y}, {"x": pts[3].x, "y": pts[3].y}]);
-    layer["vectorNetwork"]["segments"][0]["ta"] = serde_json::json!([pts[1].x - pts[0].x, pts[1].y - pts[0].y]);
-    layer["vectorNetwork"]["segments"][0]["tb"] = serde_json::json!([pts[2].x - pts[3].x, pts[2].y - pts[3].y]);
-    layer["relativeTransform"] = rest_matrix(to_parent * Affine::translate(at));
+    // Where its label goes: halfway along it by length, as the board places a connector's label.
+    let halfway = |c: CubicBez| {
+        let len = c.arclen(1e-6);
+        c.eval(c.inv_arclen(len / 2.0, 1e-6))
+    };
+    let half_moved = halfway(curve) - halfway(CubicBez::new(p0, p0 + ta, p1 + tb, p1));
+    let to_space = |v: Vec2| to_parent * v.to_point() - to_parent * Point::ZERO;
+    let (bow, half_moved) = (to_space(d), to_space(half_moved));
+    if ![bow.x, bow.y, half_moved.x, half_moved.y].into_iter().all(coord) {
+        return None;
+    }
+    layer["vectorNetwork"] = net;
+    layer["relativeTransform"] = rest_matrix(place);
     layer["size"] = serde_json::json!({"x": b.width(), "y": b.height()});
-    Some(to_parent * d.to_point() - to_parent * Point::ZERO)
+    Some(Bent { bow, half_moved })
+}
+
+/// A routed curve [`bend_curve`] bent: how far the curve's middle moved (its bow, as a curve bent
+/// by hand keeps it) and how far its halfway point by length moved (where its label sits).
+struct Bent {
+    bow: figcraft_doc::geom::Vec2,
+    half_moved: figcraft_doc::geom::Vec2,
 }
 
 /// A whiteboard file's connectors are native board connectors: the line the shared mapper drew

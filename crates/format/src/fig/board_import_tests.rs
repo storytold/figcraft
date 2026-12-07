@@ -879,11 +879,13 @@ fn a_jam_curve_keeps_its_saved_bend_and_follows_its_ends() {
     let Some(BoardItem::Connector(damaged)) = &named(&doc, "Damaged").board else { panic!("still a board connector") };
     assert_eq!(damaged.path, None, "a damaged list leaves it routed by itself");
 
-    // A labelled one keeps the same bend, and its label sits on the bent line's middle.
+    // A labelled one keeps the same bend, and its label sits halfway along the bent line by
+    // length, where the board places a connector's label.
     let says = named(&doc, "Says");
     let Some(BoardItem::Connector(labelled)) = &says.board else { panic!("{:?}", says.board) };
     assert_eq!(labelled.path, c.path);
     let label = doc.nodes().find(|n| matches!(n.board, Some(BoardItem::Label { connector }) if connector == says.id)).expect("a board label");
     let centre = doc.world_transform(label.id) * Point::new(label.width / 2.0, label.height / 2.0);
-    assert!((centre - Point::new(237.5, 765.0)).hypot() < 0.5, "{centre:?}");
+    let (hx, hy) = super::tail::curve_halfway(drawn.map(|p| (p.x, p.y)));
+    assert!((centre - Point::new(hx, hy)).hypot() < 0.5, "{centre:?} ({hx}, {hy})");
 }

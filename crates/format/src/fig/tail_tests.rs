@@ -1315,29 +1315,85 @@ fn labelled_curve(id: u64, name: &str, text: &str, points: Vec<Kv<'static>>) -> 
     c
 }
 
+/// The point halfway along the curve through `c` by length, where the board centres a label.
+pub(in crate::fig) fn curve_halfway(c: [(f64, f64); 4]) -> (f64, f64) {
+    use figcraft_doc::geom::kurbo::{CubicBez, ParamCurve, ParamCurveArclen};
+    let curve = CubicBez::new(c[0], c[1], c[2], c[3]);
+    let p = curve.eval(curve.inv_arclen(curve.arclen(1e-6) / 2.0, 1e-6));
+    (p.x, p.y)
+}
+
 /// A labelled curved connector saved with its curve keeps it too: its line bends through the
-/// saved curve's middle, its label stays centred there, and the frame holding them fits the line.
+/// saved curve's middle, its label stays centred halfway along the line by length (where the
+/// board puts it), and the frame holding them fits the line. A lopsided bend, whose halfway point
+/// is well off the curve's middle, shows the label goes by length.
 #[test]
 fn a_labelled_curve_keeps_its_saved_curve_and_its_label_follows() {
     let mut message = tail_message();
     let Kv::Array(nodes) = field_mut(&mut message, "nodeChanges").unwrap() else { panic!() };
-    boxes_and(nodes, vec![labelled_curve(66, "Says", "yes", vec![xy(250.0, 640.0), xy(250.0, 900.0)])]);
+    boxes_and(
+        nodes,
+        vec![
+            labelled_curve(66, "Says", "yes", vec![xy(250.0, 640.0), xy(250.0, 900.0)]),
+            labelled_curve(67, "Leans", "no", vec![xy(400.0, 640.0), xy(250.0, 900.0)]),
+        ],
+    );
     let (doc, _) = import(&canvas(&schema(), &message), "Labelled curve").unwrap();
-    let line = curve_on_page(&doc, "Says line");
-    assert_eq!((line[0], line[3]), ((104.0, 650.0), (296.0, 850.0)));
-    let (x, y) = curve_middle(line);
-    assert!((x - 237.5).abs() < 1e-6 && (y - 765.0).abs() < 1e-6, "({x}, {y})");
-    // The label and its background are centred on the bent line's middle.
-    let centre = |n: &figcraft_doc::Node| doc.world_transform(n.id) * figcraft_doc::geom::Point::new(n.width / 2.0, n.height / 2.0);
-    let says = named(&doc, "Says");
-    for kid in &says.children[1..] {
-        let c = centre(doc.node(*kid).unwrap());
-        assert!((c.x - 237.5).abs() < 0.5 && (c.y - 765.0).abs() < 0.5, "{c:?}");
+    for (name, middle) in [("Says", (237.5, 765.0)), ("Leans", (293.75, 765.0))] {
+        let line = curve_on_page(&doc, &format!("{name} line"));
+        assert_eq!((line[0], line[3]), ((104.0, 650.0), (296.0, 850.0)), "{name}");
+        let (x, y) = curve_middle(line);
+        assert!((x - middle.0).abs() < 1e-6 && (y - middle.1).abs() < 1e-6, "{name}: ({x}, {y})");
+        let half = curve_halfway(line);
+        if name == "Leans" {
+            assert!((half.0 - x).hypot(half.1 - y) > 5.0, "lopsided: {half:?} ({x}, {y})");
+        }
+        // The label and its background are centred halfway along the bent line.
+        let centre = |n: &figcraft_doc::Node| doc.world_transform(n.id) * figcraft_doc::geom::Point::new(n.width / 2.0, n.height / 2.0);
+        let frame = named(&doc, name);
+        for kid in &frame.children[1..] {
+            let c = centre(doc.node(*kid).unwrap());
+            assert!((c.x - half.0).abs() < 0.5 && (c.y - half.1).abs() < 0.5, "{name}: {c:?} {half:?}");
+        }
+        // The frame is the line's box.
+        let line_node = named(&doc, &format!("{name} line"));
+        assert_eq!((frame.width, frame.height), (line_node.width, line_node.height));
+        assert_eq!(doc.world_transform(frame.id), doc.world_transform(line_node.id));
     }
-    // The frame is the line's box.
-    let line_node = named(&doc, "Says line");
-    assert_eq!((says.width, says.height), (line_node.width, line_node.height));
-    assert_eq!(doc.world_transform(says.id), doc.world_transform(line_node.id));
+}
+
+/// Saved control points each within reach whose bent curve would be past what the importer takes
+/// (tangents beyond its coordinate cap, a box beyond its size cap) leave the routed curve, which
+/// keeps its line.
+#[test]
+fn a_curve_bent_past_the_importers_limits_keeps_its_route() {
+    let mut message = tail_message();
+    let Kv::Array(nodes) = field_mut(&mut message, "nodeChanges").unwrap() else { panic!() };
+    let box_at = |id, name: &str, x, y| node(id, Some((1, "*")), "RECTANGLE", name, vec![("size", xy(100.0, 100.0)), ("transform", at(x, y))]);
+    // From A's right side to B's right side, both far left of the page's middle.
+    let curve = |id, name: &str, points: Vec<Kv<'static>>| {
+        let mut fields = vec![
+            ("strokePaints", arr(vec![solid(0.0, 0.0, 0.0)])),
+            ("connectorStart", o(vec![("endpointNodeID", g(64)), ("relativePosition", xy(1.0, 0.5))])),
+            ("connectorEnd", o(vec![("endpointNodeID", g(65)), ("relativePosition", xy(1.0, 0.5))])),
+            ("connectorLineStyle", e("CURVED")),
+        ];
+        if !points.is_empty() {
+            fields.push(("connectorBezierControlPoints", arr(points)));
+        }
+        node(id, Some((1, "+")), "CONNECTOR", name, fields)
+    };
+    nodes.extend([
+        box_at(64, "A", -9e6, 0.0),
+        box_at(65, "B", -9e6 + 300.0, 200.0),
+        curve(66, "Far plain", vec![]),
+        // Both out of the right sides, at the coordinate cap: the bend pulls each end ~1.9e7 out.
+        curve(67, "Far", vec![xy(1e7, 40.0), xy(1e7, 260.0)]),
+    ]);
+    let (doc, _) = import(&canvas(&schema(), &message), "Far curve").unwrap();
+    let plain = curve_on_page(&doc, "Far plain");
+    assert_eq!(curve_on_page(&doc, "Far"), plain, "routed as one without a saved curve");
+    assert!(!network_of(&doc, "Far").segments.is_empty(), "it keeps its line");
 }
 
 /// A curve inside a moved and scaled group keeps its saved curve: its control points are in the
