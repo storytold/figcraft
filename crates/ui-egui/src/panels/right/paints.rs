@@ -68,7 +68,9 @@ pub(super) fn appearance(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[N
     row(ui, 32.0, |ui| {
         let lead = Lead::Icon(Icon::Opacity, tr("Opacity"));
         let e = crate::variable_ui::number_field_mixed(app, ui, &ids, "opacity", Id::unique("ap_op"), lead, op, "%", col);
-        app.field_of(&ids, "opacity", e, op_of, |v| json!((v / 100.0).clamp(0.0, 1.0)));
+        // Each layer's own opacity, not the rounded one the field shows, is what a Mixed edit
+        // starts from.
+        app.field_of(&ids, "opacity", e, |_, n| f64::from(n.opacity) * 100.0, |v| json!((v / 100.0).clamp(0.0, 1.0)));
         if radius_ok {
             let e = crate::variable_ui::number_field_mixed(
                 app,
@@ -83,7 +85,7 @@ pub(super) fn appearance(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[N
             );
             // A relative edit starts from the radius shown; a rectangle with differing corners
             // starts from its largest.
-            let radius_of = |n: &Node| shown(n).unwrap_or_else(|| n.corners.radii.iter().copied().fold(0.0, f64::max));
+            let radius_of = |_: &Document, n: &Node| shown(n).unwrap_or_else(|| n.corners.radii.iter().copied().fold(0.0, f64::max));
             app.field_of(&ids, "cornerRadius", e, radius_of, |v| json!(v.max(0.0)));
             let open = ui.data(|d| d.get_temp::<bool>(Id::unique("indep_corners"))).unwrap_or(false);
             // Polygons, stars and boolean groups have no corners of their own: the button opens only
@@ -455,7 +457,7 @@ pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
                 "",
                 field_w,
             );
-            app.field_of(&ids, "strokeWeight", e, |n| n.stroke.weight, |v| json!(v.max(0.0)));
+            app.field_of(&ids, "strokeWeight", e, |_, n| n.stroke.weight, |v| json!(v.max(0.0)));
             if sided {
                 // The two buttons are one group on the row's right edge: 24 each, 4 between them.
                 widgets::tight_end(ui, |ui| {

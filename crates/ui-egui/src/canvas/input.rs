@@ -440,12 +440,21 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
             send(app, PointerKind::Up, release_pos.unwrap_or(pos), &mods);
         }
     }
+    frame_for_ink_hold(app, &ctx);
     // Padding hover changes the cursor without skipping the normal hover and context-menu paths.
     if let Some(cursor) = handle_cursor {
         ctx.set_cursor_icon(cursor);
         false
     } else {
         true
+    }
+}
+
+/// A marker or highlighter stroke resting under the held button turns into a shape after a moment
+/// (#2641): a frame then sends the move that does it, though the pointer is still.
+fn frame_for_ink_hold(app: &FigApp, ctx: &egui::Context) {
+    if let Some(wait) = app.session.ink_hold_wait() {
+        ctx.request_repaint_after(wait);
     }
 }
 

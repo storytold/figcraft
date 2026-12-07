@@ -58,6 +58,7 @@ pub(crate) enum Options {
     Colors,
     Shapes,
     Stamps,
+    Tapes,
 }
 
 impl Group {
@@ -136,6 +137,7 @@ const BOARD_GROUPS: &[Group] = &[
     Group::tools("btext", tr_noop("Text tools"), &[(ToolId::Text, Icon::Text), (ToolId::CodeBlock, Icon::Code)]),
     Group::tools("section", tr_noop("Section"), &[(ToolId::Section, Icon::Section)]),
     Group { key: "stamp", name: tr_noop("Stamps"), tools: &[(ToolId::Stamp, Icon::Stamp)], options: Options::Stamps, stand: false },
+    Group { key: "tape", name: tr_noop("Washi tape patterns"), tools: &[(ToolId::Tape, Icon::Tape)], options: Options::Tapes, stand: false },
     Group::tools("comment", tr_noop("Comment"), &[(ToolId::Comment, Icon::Comment)]),
 ];
 
