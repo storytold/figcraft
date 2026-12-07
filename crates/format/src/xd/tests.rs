@@ -286,8 +286,34 @@ fn legacy_swatches_and_odd_assets() {
         null, 3, {"type": 5},
         {"type": "application/vnd.adobe.element.characterstyle+dcx", "content": {"data": {"fontFamily": "Sans", "fontSize": -1}}},
         {"type": "application/vnd.adobe.element.characterstyle+dcx", "content": {"data": {"fontFamily": "Sans", "fontSize": 1e300, "charSpacing": 1e300}}},
-        {"type": "application/vnd.adobe.element.color+dcx", "name": 4, "content": "red"}
+        {"type": "application/vnd.adobe.element.color+dcx", "name": 4, "content": "red"},
+        // Colours without all three channels, or in another mode, don't turn into black.
+        {"type": "application/vnd.adobe.element.color+dcx", "content": {"data": {"mode": "RGB", "value": {}}}},
+        {"type": "application/vnd.adobe.element.color+dcx", "content": {"data": {"mode": "RGB", "value": {"r": "x", "g": 0, "b": 0}}}},
+        {"type": "application/vnd.adobe.element.color+dcx", "content": {"data": {"mode": "CMYK", "value": {"r": 0, "g": 0, "b": 0}}}}
     ]);
-    let (doc, _) = import(&one_board(0.0, 0.0, json!([]), library(elements)), "x").unwrap();
+    let (doc, warnings) = import(&one_board(0.0, 0.0, json!([]), library(elements)), "x").unwrap();
     assert_eq!(doc.styles.len(), 1, "{:?}", doc.styles);
+    assert!(warnings.iter().any(|w| w.contains("readable value")), "{warnings:?}");
+}
+
+#[test]
+fn styles_sharing_typography_leave_text_unlinked() {
+    let heading = |name: &str| {
+        json!({"name": name, "type": "application/vnd.adobe.element.characterstyle+dcx",
+            "content": {"data": {"characterStyle": {"fontFamily": "Sans", "fontStyle": "Bold", "fontSize": 24}}}})
+    };
+    let layers = json!([text_layer("Title", "Sans", 24.0, json!({}), json!([]))]);
+    let (doc, _) = import(&one_board(0.0, 0.0, layers, library(json!([heading("Heading"), heading("Title copy")]))), "x").unwrap();
+    assert_eq!(doc.styles.len(), 2, "both styles come in");
+    assert_eq!(named(&doc, "Title").styles.text, None, "which of the two the text uses can't be told");
+}
+
+#[test]
+fn assets_past_the_limit_are_reported() {
+    let swatch = json!({"mode": "RGB", "value": {"r": 1, "g": 2, "b": 3}});
+    let resources = json!({"meta": {"ux": {"colorSwatches": vec![swatch; super::MAX_ASSETS + 1]}}});
+    let (doc, warnings) = import(&one_board(0.0, 0.0, json!([]), resources), "x").unwrap();
+    assert_eq!(doc.styles.len(), super::MAX_ASSETS);
+    assert!(warnings.iter().any(|w| w.contains("more than")), "{warnings:?}");
 }

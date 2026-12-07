@@ -20,7 +20,7 @@
 //! under `resources.meta.ux.colorSwatches`. Colours become colour styles and character styles
 //! text styles. XD keeps no reference from a text layer to a character style: a text uses the
 //! style whose font, size, character spacing and line spacing it has, as XD's own panel shows
-//! it, so such texts are linked to the style.
+//! it, so such texts are linked to the style, unless several styles share those values.
 //!
 //! The layers map onto the REST API file JSON shape and the REST importer builds the document,
 //! as for `.sketch` files, so the import shares its budgets and import report. All artboards land
@@ -48,8 +48,9 @@ const MAX_JSON: u64 = 256 << 20;
 const MAX_NOTES: usize = 100;
 /// Longest SVG path data read for one shape.
 const MAX_PATH: usize = 4 << 20;
-/// Most asset panel entries read.
-const MAX_ASSETS: usize = 10_000;
+/// Most colours and character styles imported: as many style definitions as the REST importer
+/// reads (it reads at most this many entries of a list).
+const MAX_ASSETS: usize = 256;
 const COLOR_ASSET: &str = "application/vnd.adobe.element.color+dcx";
 const TEXT_ASSET: &str = "application/vnd.adobe.element.characterstyle+dcx";
 /// Point text is anchored at its first baseline; the import places its top this share of the font
@@ -110,8 +111,9 @@ struct Cx<'a> {
     ids: u64,
     nodes: usize,
     max_nodes: usize,
-    /// The character styles' ids by their typography, the first of equal ones.
-    text_styles: BTreeMap<Typography, String>,
+    /// The character styles' ids by their typography; `None` where several styles share it, as
+    /// which of them a text uses can't be told.
+    text_styles: BTreeMap<Typography, Option<String>>,
 }
 
 /// What a character style sets and a text layer is matched on: family, style, size, character
@@ -159,10 +161,16 @@ impl Cx<'_> {
         let library = ux.get("documentLibrary").map_or(&[][..], |l| list(l, "elements"));
         let mut out = Vec::new();
         let mut skipped = BTreeSet::new();
-        for (i, e) in library.iter().take(MAX_ASSETS).enumerate() {
+        let too_many = format!("the asset panel has more than {MAX_ASSETS} colours and character styles; the rest were skipped");
+        for (i, e) in library.iter().enumerate() {
+            let kind = str_of(e, "type");
+            if matches!(kind, Some(COLOR_ASSET | TEXT_ASSET)) && out.len() == MAX_ASSETS {
+                self.warn(too_many.as_str());
+                break;
+            }
             let data = e.get("content").map(|c| c.get("data").unwrap_or(c)).unwrap_or(&Value::Null);
             let name = str_of(e, "name").map(str::trim).filter(|n| !n.is_empty()).map(clip);
-            let def = match str_of(e, "type") {
+            let def = match kind {
                 Some(COLOR_ASSET) => color_asset(&format!("xd-color-{i}"), name, data),
                 Some(TEXT_ASSET) => self.text_asset(&format!("xd-text-{i}"), name, data),
                 Some(other) => {
@@ -178,13 +186,16 @@ impl Cx<'_> {
             }
         }
         // Files from before the document library list their colours alone.
-        if library.is_empty() {
-            for (i, c) in list(ux, "colorSwatches").iter().take(MAX_ASSETS).enumerate() {
-                let c = c.get("color").unwrap_or(c);
-                match color_asset(&format!("xd-swatch-{i}"), None, c) {
-                    Some(d) => out.push(d),
-                    None => self.warn("asset panel entries without a readable value were skipped"),
-                }
+        let swatches = if library.is_empty() { list(ux, "colorSwatches") } else { &[] };
+        for (i, c) in swatches.iter().enumerate() {
+            if out.len() == MAX_ASSETS {
+                self.warn(too_many.as_str());
+                break;
+            }
+            let c = c.get("color").unwrap_or(c);
+            match color_asset(&format!("xd-swatch-{i}"), None, c) {
+                Some(d) => out.push(d),
+                None => self.warn("asset panel entries without a readable value were skipped"),
             }
         }
         for kind in skipped {
@@ -213,7 +224,7 @@ impl Cx<'_> {
         spacing_style(&mut s, size, spacing, line);
         let typo = Typography::new(family, style, size, spacing, line);
         let name = name.unwrap_or_else(|| format!("{} {} {}", typo.family, typo.style, size));
-        self.text_styles.entry(typo).or_insert_with(|| id.to_string());
+        self.text_styles.entry(typo).and_modify(|e| *e = None).or_insert_with(|| Some(id.to_string()));
         Some(json!({"id": id, "name": name, "styleType": "TEXT", "node": {"type": "TEXT", "characters": "", "style": s}}))
     }
 
@@ -440,7 +451,7 @@ impl Cx<'_> {
                 let spacing = num(r, "charSpacing").or(spacing);
                 Typography::new(str_of(r, "fontFamily").unwrap_or(family), str_of(r, "fontStyle").or(style), size, spacing, line) == typo
             };
-            if let Some(id) = self.text_styles.get(&typo).filter(|_| ranges.iter().all(same)) {
+            if let Some(id) = self.text_styles.get(&typo).and_then(Option::as_ref).filter(|_| ranges.iter().all(same)) {
                 o.insert("styles".into(), json!({"text": id}));
             }
         }
@@ -624,9 +635,15 @@ fn color(c: &Value) -> Value {
 }
 
 /// A colour asset (an XD colour) as a colour style definition, named by its hex value when the
-/// file gives it no name.
+/// file gives it no name. Only RGB colours with all three channels are read.
 fn color_asset(id: &str, name: Option<String>, c: &Value) -> Option<Value> {
-    c.get("value").filter(|v| v.is_object())?;
+    if c.get("mode").is_some_and(|m| m.as_str() != Some("RGB")) {
+        return None;
+    }
+    let v = c.get("value")?;
+    if !["r", "g", "b"].iter().all(|k| num(v, k).is_some()) || c.get("alpha").is_some_and(|a| a.as_f64().is_none()) {
+        return None;
+    }
     let rest = color(c);
     let name = name.unwrap_or_else(|| {
         let ch = |k: &str| (rest[k].as_f64().unwrap_or(0.0) * 255.0).round() as u8;
