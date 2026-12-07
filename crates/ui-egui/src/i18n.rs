@@ -154,6 +154,55 @@ fn writes_right_to_left(code: &str) -> bool {
     ["ar", "he", "fa", "ur", "ps", "sd", "ckb", "ug", "dv", "yi"].iter().any(|rtl| rtl.eq_ignore_ascii_case(base))
 }
 
+/// The decimal separator language `code` ("de", "pt-BR"…) writes numbers with: a comma where its
+/// usual (CLDR) number format has one, else a point. Digits stay Western.
+pub fn decimal_separator(code: &str) -> char {
+    let base = code.split(['-', '_']).next().unwrap_or("");
+    let comma = ["bs", "cs", "de", "es", "fi", "fr", "id", "it", "ka", "nl", "pl", "pt", "ru", "sv", "tr", "vi"];
+    // Latin American Spanish writes a point (es-419, es-MX), Spain's Spanish a comma.
+    let latin_american =
+        base.eq_ignore_ascii_case("es") && code.split(['-', '_']).skip(1).any(|t| LATIN_AMERICA.iter().any(|r| r.eq_ignore_ascii_case(t)));
+    if !latin_american && comma.iter().any(|c| c.eq_ignore_ascii_case(base)) { ',' } else { '.' }
+}
+
+/// `text` (numbers written the code's way, with a decimal point) as language `code` shows them:
+/// each point between two digits becomes its [`decimal_separator`]. Text in brackets is left as
+/// written (CSS such as `rgba(0, 0, 0, 0.5)`, where a comma already separates the values).
+pub fn local_numbers_in(text: &str, code: &str) -> String {
+    let sep = decimal_separator(code);
+    if sep == '.' {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut depth = 0usize;
+    let digit = |i: Option<usize>| i.and_then(|i| chars.get(i)).is_some_and(char::is_ascii_digit);
+    let mut out = String::with_capacity(text.len());
+    for (i, &c) in chars.iter().enumerate() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            '.' if depth == 0 && digit(i.checked_sub(1)) && digit(Some(i + 1)) => {
+                out.push(sep);
+                continue;
+            }
+            _ => {}
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// [`local_numbers_in`] the language the UI shows. What is saved, copied or sent over the control
+/// channel keeps its decimal point: this is for display only.
+pub fn local_numbers(text: &str) -> String {
+    local_numbers_in(text, current_code())
+}
+
+/// The code of the language the UI shows ("en" when none is set).
+pub fn current_code() -> &'static str {
+    current().map_or("en", |l| l.code)
+}
+
 /// Show the language of `pref` (a language code, or "system" for `system`, the OS or browser
 /// languages, most preferred first and comma-separated). Unknown languages show English.
 pub fn set(pref: &str, system: Option<&str>) {
@@ -284,7 +333,7 @@ fn plural(code: &str, n: usize) -> Plural {
         "bs" if (2..=4).contains(&(n % 10)) && !(12..=14).contains(&(n % 100)) => Plural::Few,
         "bs" => Plural::Other,
         "ja" | "ko" | "th" | "zh-Hans" | "zh-Hant" | "vi" => Plural::Other,
-        "fr" | "pt-BR" if n <= 1 => Plural::One,
+        "fr" | "pt-BR" | "hi" if n <= 1 => Plural::One,
         _ if n == 1 => Plural::One,
         _ => Plural::Other,
     }
@@ -294,7 +343,7 @@ fn plural(code: &str, n: usize) -> Plural {
 // "other" wording. Czech supplies separate few forms; Russian and Polish supply few/many forms;
 // Bosnian takes Russian's one and few and reads "other" for the rest (CLDR has no "many" there).
 
-/// Whether count `n` takes the "one" form: 0 and 1 in French and Brazilian Portuguese, never in
+/// Whether count `n` takes the "one" form: 0 and 1 in French, Brazilian Portuguese and Hindi, never in
 /// Japanese, Korean, Thai, Chinese and Vietnamese (no plural forms: always "other"), 1 elsewhere (CLDR's integer rules).
 #[cfg(test)]
 fn plural_one(lang: usize, n: usize) -> bool {

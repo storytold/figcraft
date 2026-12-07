@@ -13,6 +13,7 @@ pub mod board;
 mod board_code;
 mod board_mindmap;
 mod board_route;
+mod board_tape;
 pub mod colors;
 pub mod comments;
 pub mod design_review;
@@ -40,6 +41,7 @@ pub use board_mindmap::{MIND_GAP_X, MIND_GAP_Y, MIND_MAX_DEPTH, MIND_MAX_NODES, 
 pub use board_route::{
     END_GAP, MAX_RUNS, RouteEnd, attach_points, attached_sides, path_handles, reshaped, restyled, route_along, route_around, route_points,
 };
+pub use board_tape::*;
 pub use colors::*;
 pub use comments::*;
 pub use design_review::{DesignPreset, DesignReview, GRID_MAX, GRID_MIN, MAX_BRAND_COLORS, MAX_DISABLED, MAX_RADII};
@@ -1424,7 +1426,7 @@ impl Document {
 fn remap_action(a: &mut proto::Action, map: &BTreeMap<NodeId, NodeId>) {
     use proto::Action::*;
     match a {
-        Navigate { dest, .. } | ScrollTo { dest, .. } | OpenOverlay { dest, .. } | SwapOverlay { dest } | ChangeTo { dest } => {
+        Navigate { dest, .. } | ScrollTo { dest, .. } | OpenOverlay { dest, .. } | SwapOverlay { dest } | ChangeTo { dest } | Video { dest, .. } => {
             if let Some(m) = map.get(dest) {
                 *dest = *m;
             }
@@ -1447,6 +1449,8 @@ mod board_route_around_tests;
 mod board_route_tests;
 #[cfg(test)]
 mod board_shape_tests;
+#[cfg(test)]
+mod board_stamp_tests;
 #[cfg(test)]
 mod boolean_hit_tests;
 #[cfg(test)]

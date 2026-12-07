@@ -45,13 +45,18 @@ const on = {};
 let hashchange;
 const click = e => on.click(e);
 const location = { hash: '' };
-const history = { replaceState() {} };
+const history = { state: null, replaceState() {} };
+// Screen transitions are not played here: no screen is the shown one, so none starts.
 const document = {
+  body: { classList: { add() {}, remove() {} } },
   addEventListener: (type, f) => (on[type] = f),
   getElementById: id => ids[id],
+  querySelector: () => null,
   querySelectorAll: sel => (sel === '.s>*' ? section.children : []),
 };
-new Function('document', 'location', 'history', 'addEventListener', js)(document, location, history, (_, f) => (hashchange = f));
+const matchMedia = () => ({ matches: true });
+new Function('document', 'location', 'history', 'addEventListener', 'matchMedia', js)(
+  document, location, history, (_, f) => (hashchange = f), matchMedia);
 
 // A click (or Enter on a focused link) reaches nothing that is inert.
 const fire = target => {

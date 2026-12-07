@@ -1601,6 +1601,50 @@ fn set_properties_round_trip() {
     assert_eq!(props.get("Label"), Some(&Value::String("Hi".into())));
 }
 
+/// #2045: an instance layer bound to a property and then edited directly (the editor keeps the
+/// edit over the property's value) opens again as it was shown, not with the older value.
+#[test]
+fn edited_layers_bound_to_a_property_round_trip() {
+    let (mut doc, inst) = set_with_properties();
+    // A second text bound to the same property, on the main and (following it) on the instance.
+    let large = doc.nodes().find(|n| n.name == "Size=Large").unwrap().id;
+    let caption = doc.create(large, NodeKind::Text(TextData::new("Button").into()), "Caption", 0.0, 20.0, 60.0, 20.0).unwrap();
+    doc.node_mut(caption).unwrap().prop_refs.insert("characters".into(), "Label".into());
+    let mut copy = doc.node(caption).unwrap().clone();
+    (copy.id, copy.source, copy.parent) = (doc.alloc_id(), Some(caption), None);
+    if let NodeKind::Text(td) = &mut copy.kind {
+        td.characters = "Hi".into();
+        td.runs.clear();
+    }
+    doc.insert(copy, inst, None).unwrap();
+    // Only one of the two is edited directly; the icon is hidden though its property shows it.
+    let kids = doc.node(inst).unwrap().children.clone();
+    for k in kids {
+        let n = doc.node_mut(k).unwrap();
+        match &mut n.kind {
+            NodeKind::Text(td) if n.name == "Label" => td.characters = "Edited".into(),
+            NodeKind::Instance { .. } => {
+                n.visible = false;
+                n.overrides.insert("visible".into());
+            }
+            _ => {}
+        }
+    }
+    let (bytes, warnings) = export(&doc, None).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let (back, _) = import(&bytes, "File").unwrap();
+    let i = back.nodes().find(|n| n.name == "Button" && matches!(n.kind, NodeKind::Instance { .. })).unwrap();
+    let layer = |name: &str| i.children.iter().filter_map(|c| back.node(*c)).find(|c| c.name == name).unwrap();
+    assert_eq!(layer("Label").kind.text().map(|t| t.characters.as_str()), Some("Edited"));
+    assert_eq!(layer("Caption").kind.text().map(|t| t.characters.as_str()), Some("Hi"));
+    assert!(!layer("Icon").visible);
+    // Only the edited layers come back unbound, so the editor finds them edited.
+    assert!(!layer("Label").prop_refs.contains_key("characters") && layer("Caption").prop_refs.contains_key("characters"));
+    // The instance's own value is the one it had: the edit is the layer's, not the property's.
+    let NodeKind::Instance { props, .. } = &i.kind else { panic!() };
+    assert_eq!(props.get("Label"), Some(&Value::String("Hi".into())));
+}
+
 #[test]
 fn an_instance_without_its_mains_maximum_size_overrides_it_with_infinity() {
     let mut doc = Document::new("File");

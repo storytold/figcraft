@@ -1,4 +1,4 @@
-use super::common::{position, style_fields, unsupported_decoration_look};
+use super::common::{axis_tag, position, style_fields, unsupported_decoration_look};
 use super::{
     Affine, BezPath, Bound, Exporter, Fields, Kv, ListStyle, MAX_CANVAS, MAX_CHARS, MAX_NETWORK, Node, NodeKind, Paint, StrokeAlign, StrokeCap,
     StrokeJoin, TextAlignH, TextAlignV, TextAutoResize, TextData, TextDirection, TextPosition, TextStyle, VectorNetwork, WindingRule, arr, b,
@@ -117,6 +117,11 @@ impl<'d> Exporter<'d> {
                     if st.link.is_none() && td.style.link.is_some() {
                         ef.push(("hyperlink", o(vec![("url", s(""))])));
                     }
+                    // Likewise a run at its font's named instance under a text with axis values
+                    // (a missing list would inherit the text's).
+                    if st.variations.is_empty() && !td.style.variations.is_empty() {
+                        ef.push(("fontVariations", arr(Vec::new())));
+                    }
                     // Likewise a run back on the line under a raised or lowered text says so.
                     if st.position == TextPosition::None && td.style.position != TextPosition::None {
                         ef.push(("fontVariantPosition", position(TextPosition::None)));
@@ -174,8 +179,11 @@ impl<'d> Exporter<'d> {
             self.warn("nested list levels were written as the first level");
         }
         let mut styles = std::iter::once(&td.style).chain(td.runs.iter().map(|r| &r.style));
-        if styles.any(|st| unsupported_decoration_look(st) || !st.variations.is_empty()) {
-            self.warn("text decoration looks and variable font settings were left out");
+        if styles.clone().any(unsupported_decoration_look) {
+            self.warn("text decoration looks were left out");
+        }
+        if styles.any(|st| st.variations.keys().any(|tag| axis_tag(tag).is_none())) {
+            self.warn("variable font axes whose tags aren't four ASCII characters were left out");
         }
         if !td.features.is_empty() {
             self.warn("OpenType features were left out");
