@@ -142,10 +142,7 @@ fn the_selection_bar_recolours_reshapes_and_restyles() {
     }
     let cell = nodes.iter().find(|(_, n)| n.label() == Some("Ellipse")).and_then(|(_, n)| n.bounds()).unwrap();
     click(&mut u, pos2(((cell.x0 + cell.x1) / 2.0) as f32, ((cell.y0 + cell.y1) / 2.0) as f32));
-    assert_eq!(
-        u.app.session.doc().unwrap().node(shape).unwrap().board,
-        Some(BoardItem::Shape { shape: BoardShape::Ellipse, fit: Default::default() })
-    );
+    assert_eq!(outline_of(&u.app.session.doc().unwrap().node(shape).unwrap().board), Some(BoardShape::Ellipse));
 }
 
 #[test]
@@ -812,4 +809,12 @@ fn a_selected_code_block_has_a_language_menu() {
     // Undo puts the language back.
     u.app.run("edit.undo", json!({}));
     assert_eq!(code_language(&u, block), Some(figcraft_doc::CodeLanguage::Typescript));
+}
+
+/// The outline of a board shape item, whatever else it keeps (`fit`).
+fn outline_of(b: &Option<BoardItem>) -> Option<BoardShape> {
+    match b {
+        Some(BoardItem::Shape { shape, .. }) => Some(*shape),
+        _ => None,
+    }
 }

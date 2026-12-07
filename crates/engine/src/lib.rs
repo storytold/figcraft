@@ -254,6 +254,8 @@ mod board_eraser_tests;
 #[cfg(test)]
 mod board_grid_tests;
 #[cfg(test)]
+mod board_imported_code_tests;
+#[cfg(test)]
 mod board_ink_lasso_tests;
 #[cfg(test)]
 mod board_ink_pens_tests;
@@ -745,6 +747,8 @@ mod shortcut_parity_tests;
 mod sketch_import_tests;
 #[cfg(test)]
 mod slot_tests;
+#[cfg(test)]
+mod space_drop_tests;
 #[cfg(test)]
 mod stored_ids_tests;
 #[cfg(test)]

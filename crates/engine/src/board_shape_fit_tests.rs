@@ -77,7 +77,7 @@ fn a_shape_grows_down_to_fit_its_text_and_shrinks_back_to_its_height() {
     assert_eq!(node(&s, outline).height, n.height, "the outline follows");
     write(&mut s, text, "short again");
     assert_eq!(node(&s, sh).height, 80.0, "back to the height it was given");
-    assert_eq!(set_height(&s, sh), None);
+    assert_eq!(set_height(&s, sh), Some(80.0), "it keeps the height it was given");
     write(&mut s, text, "");
     assert_eq!(node(&s, sh).height, 80.0, "never below it");
 }
@@ -267,6 +267,28 @@ fn edits_in_a_live_session_end_with_the_same_heights() {
 }
 
 #[test]
+fn text_growing_while_someone_else_changes_the_outline_keeps_the_height_it_was_given() {
+    for seed in [3, 11, 29] {
+        let mut s = board();
+        let (sh, text) = shape(&mut s, "rectangle");
+        let given = bounds(&s, sh);
+        let mut room = Room::new(s.doc().unwrap().clone(), 2, seed);
+        // At once: one person's text grows the shape, the other turns it into a diamond.
+        room.s(0).execute("node.set", &json!({"id": text, "props": {"characters": LONG, "fontSize": BIG}})).unwrap();
+        room.s(1).execute("board.setStyle", &json!({"ids": [sh], "shape": "diamond"})).unwrap();
+        room.settle();
+        room.check();
+        assert!(room.server.document().node(sh).unwrap().height > 80.0, "seed {seed}: grown for the text");
+        assert_eq!(set_height(room.s(1), sh), Some(80.0), "seed {seed}: the height it was given is kept");
+        room.s(1).execute("node.set", &json!({"id": text, "props": {"characters": "short", "fontSize": 16}})).unwrap();
+        room.settle();
+        room.check();
+        assert_eq!(room.server.document().node(sh).unwrap().height, 80.0, "seed {seed}: back to the height it was given");
+        assert_eq!(room.server.document().world_bounds(sh).unwrap(), given, "seed {seed}: and to its box");
+    }
+}
+
+#[test]
 fn a_shape_saved_before_heights_were_kept_loads_as_tall_as_it_is() {
     let item: BoardItem = serde_json::from_value(json!({"type": "shape", "shape": "diamond"})).unwrap();
     assert!(matches!(item, BoardItem::Shape { fit, .. } if fit.is_unset()));
@@ -320,7 +342,7 @@ fn a_height_set_to_the_one_a_grown_shape_has_is_the_one_it_keeps() {
     assert_eq!(set_height(&s, sh), Some(80.0));
     s.execute("node.set", &json!({"id": sh, "props": {"height": grown}})).unwrap();
     assert_eq!(node(&s, sh).height, grown);
-    assert_eq!(set_height(&s, sh), None, "the height set is the one given now");
+    assert_eq!(set_height(&s, sh), Some(grown), "the height set is the one given now");
     write(&mut s, text, "short");
     assert_eq!(node(&s, sh).height, grown, "it doesn't shrink below the height set");
     assert!(!cut(&s, sh));

@@ -1,4 +1,4 @@
-use figcraft_doc::{BoardShape, RouteEnd, ShapeFit, Sizing, TextAutoResize};
+use figcraft_doc::{BoardShape, RouteEnd, ShapeFit, Sizing, TextAutoResize, stamp_target_of};
 
 use super::items::{owner_of_text, shape_padding, text_of};
 use super::{
@@ -56,10 +56,9 @@ const MAX_SHAPE_HEIGHT: f64 = 100_000.0;
 /// most outlines grow and shrink downwards, their top staying put; round and diamond-like ones both
 /// ways, their centre staying put ([`BoardShape::grows_both_ways`]), back to exactly where they
 /// were given, also after the outline changed (the box as given is kept in `set_at`, whichever way
-/// it grows). A resize marks the height it gives as `set_height` ([`crate::cmd::props::give_size`]),
-/// which a fitted shape never holds (it keeps one only below its height); a height that changed
-/// since `before` to other than what fitting gives was given too, and the one fitting gave (an edit
-/// from a live session, a paste) keeps the height that was given. A height given shorter than the
+/// it grows). A resize marks its height as given ([`crate::cmd::props::give_size`]), which becomes
+/// `set_height`; any other height (an undo, a paste, an edit from a live session) keeps the
+/// `set_height` it comes with. A height given shorter than the
 /// text needs is kept (`short`): the text is cut off with an ellipsis and typing doesn't grow it
 /// until it is fitted again (`board.fitShape`) or given another height. Text that is not sized by
 /// its lines (fixed, or set to truncate) is left alone.
@@ -71,21 +70,18 @@ fn fit_shape(doc: &mut Document, id: NodeId, was: Option<(f64, BoardShape)>) {
         return;
     }
     let Some(need) = text_need(doc, id, shape, w, stored.cut) else { return };
-    let kept = stored.set_height.filter(|s| s.is_finite() && *s >= 0.0);
-    let marked = kept.is_some_and(|s| (s - h).abs() <= 1e-6);
-    let kept = kept.unwrap_or(h);
+    // Only a height given here on purpose (`given`, set by a resize) is taken as the one to keep.
+    // Any other height (fitting's, an undo's, or one a live session merged in, perhaps beside
+    // another person's change of outline) follows the height kept, so a grown height is never
+    // mistaken for a given one.
+    let given = stored.given;
+    let kept = stored.set_height.filter(|s| s.is_finite() && *s >= 0.0).unwrap_or(h);
     let resized = was.is_some_and(|(b, _)| (b - h).abs() > 1e-6);
-    let given = marked || (resized && !stored.short && (h - kept.max(need)).abs() > 0.5);
     let set = if given { h } else { kept };
-    // A height given by a resize is kept whenever the text needs more, however little; one that
-    // only differs from fitting's (an edit from elsewhere) when it is clearly shorter.
-    let short = match (marked, given && resized) {
-        (true, true) => need > h + 1e-6,
-        (false, true) => need > h + 0.5,
-        _ => stored.short,
-    };
+    // A height given by a resize is kept whenever the text needs more, however little.
+    let short = if given && resized { need > h + 1e-6 } else { stored.short };
     let fit = if short { h } else { set.max(need) };
-    let set_height = (fit > set + 1e-6).then_some(set);
+    let grown = fit > set + 1e-6;
     // The box as given, kept while the shape stays where fitting put it (else it was moved: the
     // box is where it is now), so it shrinks back to exactly there with no drift. Where fitting
     // put it follows the outline it had then, or the one it has (an edit from a live session
@@ -95,12 +91,13 @@ fn fit_shape(doc: &mut Document, id: NodeId, was: Option<(f64, BoardShape)>) {
     let at = |p: [f64; 2], l: f64| [p[0] - c * l, p[1] - d * l];
     let near = |p: [f64; 2]| (p[0] - e).abs() <= 1e-6 && (p[1] - f).abs() <= 1e-6;
     let before_kind = was.map_or(shape, |(_, k)| k);
-    let anchor = match stored.set_height.filter(|_| !given) {
-        None => [e, f],
-        Some(s) => stored
+    let anchor = if given {
+        [e, f]
+    } else {
+        stored
             .set_at
-            .filter(|p| [before_kind, shape].into_iter().any(|k| near(at(*p, lift(k, h, s)))))
-            .unwrap_or_else(|| at([e, f], -lift(before_kind, h, s))),
+            .filter(|p| [before_kind, shape].into_iter().any(|k| near(at(*p, lift(k, h, kept)))))
+            .unwrap_or_else(|| at([e, f], -lift(before_kind, h, kept)))
     };
     let to = at(anchor, lift(shape, fit, set));
     if (fit - h).abs() > 1e-6 {
@@ -108,7 +105,7 @@ fn fit_shape(doc: &mut Document, id: NodeId, was: Option<(f64, BoardShape)>) {
         figcraft_layout::apply_constraints(doc, id, w, h);
     }
     let cut = cut_text(doc, id, short && need > fit + 1e-6, stored.cut);
-    let now = ShapeFit { set_height, set_at: set_height.map(|_| anchor), short, cut };
+    let now = ShapeFit { set_height: Some(set), set_at: grown.then_some(anchor), short, cut, given: false };
     if (to != [e, f] || now != stored)
         && let Some(n) = doc.node_mut(id)
     {
@@ -287,10 +284,7 @@ pub(crate) fn settle_stamps(doc: &mut Document, before: &Document, touched: &BTr
         let moved_itself = touched.contains(&id) && before.node(id).zip(doc.node(id)).is_some_and(|(b, n)| b.transform != n.transform);
         let gone = on.is_some_and(|t| !doc.contains(t) || doc.page_of(t) != doc.page_of(id));
         let now = if moved_itself {
-            match (doc.page_of(id), doc.world_bounds(id)) {
-                (Some(page), Some(b)) => stamp_target(doc, page, b.center(), Some(id)),
-                _ => None,
-            }
+            doc.world_bounds(id).and_then(|b| stamp_target_of(doc, id, b.center()))
         } else if gone {
             None
         } else {
@@ -307,20 +301,9 @@ pub(crate) fn settle_stamps(doc: &mut Document, before: &Document, touched: &BTr
     }
 }
 
-/// The object a stamp at `p` on `page` sits on: the topmost layer of the page whose box holds `p`,
-/// other than stamps, connectors and their labels, ink and `except`.
-pub(crate) fn stamp_target(doc: &Document, page: NodeId, p: Point, except: Option<NodeId>) -> Option<NodeId> {
-    let top = doc.node(page)?.children.clone();
-    top.into_iter().rev().filter(|c| Some(*c) != except).find(|c| {
-        let takes = doc.node(*c).is_some_and(|n| {
-            n.visible && !matches!(n.board, Some(BoardItem::Stamp { .. } | BoardItem::Connector(_) | BoardItem::Label { .. } | BoardItem::Ink))
-        });
-        takes && doc.world_bounds(*c).is_some_and(|b| b.contains(p))
-    })
-}
-
 /// Stamp `id` follows object `on` from where it was in `before`: its centre goes where the object's
-/// move takes it (the stamp itself neither turns nor scales).
+/// move takes it (the stamp itself neither turns nor scales). Where it is taken from is its centre
+/// in `before`, so a move it already made with a layer holding both (a section) isn't made twice.
 fn carry(doc: &mut Document, before: &Document, id: NodeId, on: NodeId) {
     // One inside its object (dropped into it before objects stopped taking layers in) already
     // moves with it.
@@ -329,7 +312,8 @@ fn carry(doc: &mut Document, before: &Document, id: NodeId, on: NodeId) {
     }
     let (was, is) = (before.world_transform(on), doc.world_transform(on));
     let Some(c) = doc.world_bounds(id).map(|b| b.center()) else { return };
-    let d = is * (was.inverse() * c) - c;
+    let from = before.world_bounds(id).map_or(c, |b| b.center());
+    let d = is * (was.inverse() * from) - c;
     if !(d.x.is_finite() && d.y.is_finite()) || d.hypot() <= 1e-9 {
         return;
     }

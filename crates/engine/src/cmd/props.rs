@@ -1658,6 +1658,16 @@ pub fn resize_node(doc: &mut Document, id: NodeId, w: f64, h: f64) -> Result<()>
     let (ow, oh) = (n.width, n.height);
     let group = n.kind.bounds_follow_children();
     let section = matches!(n.kind, NodeKind::Section { .. });
+    // Board shapes inside it that the scaling or its constraints resize are given their new size.
+    let inner: Vec<(NodeId, (f64, f64))> = if crate::board::is_board(doc) && !n.children.is_empty() {
+        doc.subtree(id)
+            .into_iter()
+            .filter(|c| *c != id)
+            .filter_map(|c| doc.node(c).filter(|k| matches!(k.board, Some(figcraft_doc::BoardItem::Shape { .. }))).map(|k| (c, (k.width, k.height))))
+            .collect()
+    } else {
+        Vec::new()
+    };
     figcraft_layout::set_size(doc, id, w, h);
     if section {
         // Sections have no constraints: what's in them stays as it is.
@@ -1670,6 +1680,11 @@ pub fn resize_node(doc: &mut Document, id: NodeId, w: f64, h: f64) -> Result<()>
         figcraft_layout::apply_constraints(doc, id, ow, oh);
     }
     give_size(doc, id, (ow, oh), (w, h));
+    for (c, old) in inner {
+        if let Some(now) = doc.node(c).map(|k| (k.width, k.height)) {
+            give_size(doc, c, old, now);
+        }
+    }
     Ok(())
 }
 
@@ -1688,6 +1703,7 @@ pub fn give_height(doc: &mut Document, id: NodeId) {
     let Some(h) = doc.node(id).filter(|n| matches!(n.board, Some(figcraft_doc::BoardItem::Shape { .. }))).map(|n| n.height) else { return };
     if let Some(figcraft_doc::BoardItem::Shape { fit, .. }) = doc.node_mut(id).and_then(|n| n.board.as_mut()) {
         fit.set_height = Some(h);
+        fit.given = true;
     }
 }
 
