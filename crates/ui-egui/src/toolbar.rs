@@ -277,9 +277,10 @@ fn group_cell(app: &mut FigApp, ui: &mut Ui, g: &Group, at: egui::Pos2, top: f32
     let r = Rect::from_center_size(pos2(at.x + TOOL_CELL / 2.0, at.y), vec2(TOOL_CELL, TOOL_CELL));
     let tip = format!("{}  {}", tr(shown.label()), pretty_shortcut(shown.shortcut()));
     let resp = if g.stand {
-        // The Pencil's lead shows its ink: its own colour, or the text colour for the automatic one.
-        let lead = (shown == ToolId::Pencil).then(|| app.session.tool.ink(shown).and_then(|i| i.color).map_or(t.text, crate::theme::c32));
-        standing_cell(ui, t, r, ("tool", g.key), in_group, &tip, lead)
+        // The Pencil's lead shows its ink: its own colour, or both of the automatic one's.
+        let point =
+            if shown == ToolId::Pencil { Point::Lead(app.session.tool.ink(shown).and_then(|i| i.color).map(crate::theme::c32)) } else { Point::Nib };
+        standing_cell(ui, t, r, ("tool", g.key), in_group, &tip, point)
     } else {
         tool_cell(ui, t, r, ("tool", g.key), icon, in_group, &tip)
     };
@@ -642,10 +643,21 @@ const STAND_UP: f32 = 20.0;
 const STAND_W: f32 = 12.0;
 const STAND_TIP: f32 = 13.0;
 
-/// A standing tool's outline: the accent when chosen, else the secondary icon colour, which reads
-/// against the pill as a control's edge should (3:1) where the body's own fill is faint.
+/// A standing tool's outline, which reads against the pill as a control's edge should (3:1) where
+/// the body's own fill doesn't (the faint field colour, or the accent on a light pill): the icon
+/// colour when chosen, else the secondary icon colour.
 pub(crate) fn stand_edge(t: &Tokens, active: bool) -> Color32 {
-    if active { t.accent } else { t.icon_secondary }
+    if active { t.icon } else { t.icon_secondary }
+}
+
+/// What a standing tool has at its point.
+#[derive(Clone, Copy)]
+enum Point {
+    /// A pen's nib.
+    Nib,
+    /// A pencil's lead in its ink colour; `None` for the automatic ink, black or white by what it
+    /// draws on, so the lead shows both, as the ink bar's automatic swatch does.
+    Lead(Option<Color32>),
 }
 
 /// The pill at `pill` with the room its standing tools take above it.
@@ -654,10 +666,10 @@ fn stand_rect(pill: Rect) -> Rect {
 }
 
 /// A drawing tool in the pill's cell `r`, drawn as the tool itself standing in the pill with its
-/// point up: the chosen one stands tallest, in the accent, and a hovered one rises a little. With
-/// a `lead` colour it is a pencil (its lead that colour), without one a pen with a nib. The button
-/// reaches up to the tallest point, and takes drags too, so one there doesn't draw on the canvas.
-fn standing_cell(ui: &mut Ui, t: &Tokens, r: Rect, id: impl egui::AsIdSalt, active: bool, tip: &str, lead: Option<Color32>) -> egui::Response {
+/// point up: the chosen one stands tallest, in the accent, and a hovered one rises a little. Its
+/// `point` makes it a pen or a pencil. The button reaches up to the tallest point, and takes drags
+/// too, so one there doesn't draw on the canvas.
+fn standing_cell(ui: &mut Ui, t: &Tokens, r: Rect, id: impl egui::AsIdSalt, active: bool, tip: &str, point: Point) -> egui::Response {
     // The pill's top: its cells sit in its middle.
     let top = r.center().y - PILL_H / 2.0;
     let hit = Rect::from_min_max(pos2(r.min.x, top - STAND_UP), r.max);
@@ -693,12 +705,18 @@ fn standing_cell(ui: &mut Ui, t: &Tokens, r: Rect, id: impl egui::AsIdSalt, acti
     for dx in [-half / 3.0, half / 3.0] {
         painter.line_segment([pos2(cx + dx, shoulder + 3.0), pos2(cx + dx, body.max.y)], ridge);
     }
-    if let Some(lead) = lead {
+    if let Point::Lead(ink) = point {
         // A sharpened point, its lead in the ink colour.
         painter.add(egui::Shape::convex_polygon(vec![pos2(cx - half, shoulder), pos2(cx + half, shoulder), pos2(cx, tip_y)], t.panel, edge));
         let len = STAND_TIP * 0.4;
         let w = half * len / STAND_TIP;
-        painter.add(egui::Shape::convex_polygon(vec![pos2(cx - w, tip_y + len), pos2(cx + w, tip_y + len), pos2(cx, tip_y)], lead, Stroke::NONE));
+        let (left, right) = match ink {
+            Some(c) => (c, c),
+            None => (crate::theme::c32(figcraft_engine::tools::PENCIL_STROKE.0), Color32::WHITE),
+        };
+        let base = tip_y + len;
+        painter.add(egui::Shape::convex_polygon(vec![pos2(cx - w, base), pos2(cx, base), pos2(cx, tip_y)], left, Stroke::NONE));
+        painter.add(egui::Shape::convex_polygon(vec![pos2(cx, base), pos2(cx + w, base), pos2(cx, tip_y)], right, Stroke::NONE));
     } else {
         // A nib with its slit and breather hole.
         let nib = vec![

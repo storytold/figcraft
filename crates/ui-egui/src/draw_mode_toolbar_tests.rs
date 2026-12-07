@@ -130,15 +130,54 @@ fn the_pencil_chosen_in_design_mode_stays_in_design_mode() {
     assert!(!u.app.ui.draw_mode);
 }
 
-/// An unchosen standing tool's outline reads against the pill as a control's edge should (3:1),
-/// in both themes: its body's fill is close to the pill's own.
+/// A standing tool's outline reads against the pill as a control's edge should (3:1), chosen or
+/// not, in both themes: its body's fill (the field colour, or the accent on a light pill) doesn't.
 #[test]
-fn an_unchosen_standing_tool_outline_reads_against_the_pill() {
+fn a_standing_tool_outline_reads_against_the_pill_chosen_or_not() {
     let color = |x: egui::Color32| figcraft_color::Color::from_rgba8(x.r(), x.g(), x.b(), 255);
     for t in [crate::theme::Tokens::light(), crate::theme::Tokens::dark()] {
-        let ratio = color(crate::toolbar::stand_edge(&t, false)).contrast(color(t.panel));
-        assert!(ratio >= 3.0, "outline contrast {ratio:.2}:1");
+        for active in [false, true] {
+            let ratio = color(crate::toolbar::stand_edge(&t, active)).contrast(color(t.panel));
+            assert!(ratio >= 3.0, "outline contrast {ratio:.2}:1 (chosen: {active})");
+        }
     }
+}
+
+/// The colours painted in the Pencil's column above the pill, Draw mode's Pencil chosen.
+fn pencil_colours(u: &mut Ui) -> Vec<egui::Color32> {
+    let all = all_buttons(u);
+    let (_, pencil) = all.into_iter().find(|(l, _)| l == "Pencil").expect("the Pencil shows");
+    let out = u.frame_output(vec![]);
+    out.shapes
+        .iter()
+        .filter(|c| {
+            let b = c.shape.visual_bounding_rect();
+            b.width() <= pencil.width() && b.intersects(pencil)
+        })
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Path(p) => Some(p.fill),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The Pencil's lead shows its ink. The automatic ink is black or white by what it draws on, not
+/// by the interface's theme, so its lead shows both in either theme; a chosen colour shows itself.
+#[test]
+fn the_pencils_lead_shows_both_automatic_colours_or_the_chosen_one() {
+    let mut u = Ui::new(Session::new());
+    click(&mut u, "Draw");
+    let black = crate::theme::c32(figcraft_engine::tools::PENCIL_STROKE.0);
+    for theme in ["light", "dark"] {
+        u.app.session.prefs.theme = theme.into();
+        u.frame(vec![]);
+        let shown = pencil_colours(&mut u);
+        assert!(shown.contains(&black) && shown.contains(&egui::Color32::WHITE), "{theme}: {shown:?}");
+    }
+    u.app.run("tool.ink", serde_json::json!({"color": "red"}));
+    let ink = u.app.session.tool.ink(ToolId::Pencil).and_then(|i| i.color).map(crate::theme::c32).expect("a chosen ink");
+    let shown = pencil_colours(&mut u);
+    assert!(shown.contains(&ink), "a chosen ink {ink:?}: {shown:?}");
 }
 
 /// On a canvas narrower than Draw mode's toolbar, a swipe that starts on a standing tool slides
