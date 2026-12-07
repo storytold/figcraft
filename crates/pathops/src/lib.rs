@@ -20,6 +20,8 @@ mod budget_tests;
 #[cfg(test)]
 mod dash_cap_tests;
 #[cfg(test)]
+mod dash_corners_tests;
+#[cfg(test)]
 mod dash_ends_tests;
 #[cfg(test)]
 mod dot_dash_tests;
@@ -410,8 +412,13 @@ pub fn stroke_center(path: &BezPath, width: f64, props: &StrokeProps) -> BezPath
         .with_miter_limit(props.miter_limit.clamp(1.0, 100.0))
         .with_start_cap(kcap(caps[0]))
         .with_end_cap(kcap(caps[1]));
-    // Each subpath restarts the pattern, so it can add up to one more pattern's worth of dashes.
-    let subpaths = path.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count() as f64;
+    // Each subpath restarts the pattern, so it can add up to one more pattern's worth of dashes;
+    // with dashes centred on corners each side between corners can (a segment at most).
+    let subpaths = if props.dash_corners {
+        path.segments().count() as f64
+    } else {
+        path.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count() as f64
+    };
     // A zero-length dash is a dot of its cap, in viewers too; older squares stay undrawn here.
     let dots = caps.into_iter().any(|c| matches!(kcap(c), Cap::Round)) || props.dash_cap == Some(StrokeCap::Square);
     let pattern = width::dash_pattern(props).map(|p| p.into_iter().map(|d| if dots && d == 0.0 { 1e-3 } else { d }).collect::<Vec<_>>());
@@ -422,7 +429,7 @@ pub fn stroke_center(path: &BezPath, width: f64, props: &StrokeProps) -> BezPath
     // Each subpath fits the pattern to its own length.
     let mut out = BezPath::new();
     for sub in figcraft_geom::split_subpaths(path) {
-        let (dashes, offset) = width::subpath_dashes(&sub, &pat);
+        let (dashes, offset) = width::subpath_dash_layout(&sub, &pat, props);
         out.extend(kurbo::stroke(sub.iter(), &style.clone().with_dashes(offset, dashes), &opts, 0.05));
     }
     out

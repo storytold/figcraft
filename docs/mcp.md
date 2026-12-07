@@ -1222,6 +1222,10 @@ held while dragging turns the object snapping off.
 
 Dash caps: `node.set {dashCap}` takes `none`, `round` or `square` for both ends of every dash of a
 dashed stroke, and `null` clears it (dashes then take `startCap` and `endCap`, the default).
+`node.set {dashOffset}` moves the pattern along each subpath by that many points (a positive
+offset moves the dashes back; 0, the default, leaves them where the fit puts them), and
+`node.set {dashCorners: true}` centres a dash on every corner and spreads the dashes evenly along
+each side between corners. `node.get` shows both only when set.
 
 Variable width strokes: `stroke.widthProfile {ids?, preset?: uniform|wedge|taper|eye|rounded|pinch,
 points?: [[t, scale], ...]}` (also `node.set {widthProfile}`; `t` runs 0–1 along each subpath by

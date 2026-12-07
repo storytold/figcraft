@@ -193,3 +193,26 @@ fn an_unset_dash_cap_shows_what_draws() {
     assert!(labelled(&mut u).iter().any(|(t, _)| t == "Mixed"));
     assert_eq!(u.app.session.doc().unwrap().node(r).unwrap().stroke.dash_cap, None);
 }
+
+/// A dashed stroke's Dash offset field and Dash on every corner checkbox set the stroke; a solid
+/// one has neither.
+#[test]
+fn the_offset_and_the_corners_set_the_stroke() {
+    let has = |u: &mut Ui, text: &str| labelled(u).iter().any(|(t, _)| t == text);
+    let stroke = |u: &Ui, r| u.app.session.doc().unwrap().node(r).unwrap().stroke.clone();
+    let (mut u, _) = scene(json!([]));
+    assert!(!has(&mut u, "Dash on every corner") && !shows(&u, "stroke_dash_offset", "field"));
+    let (mut u, r) = scene(json!([4, 2, 1, 2]));
+    type_into(&mut u, "stroke_dash_offset", "3");
+    assert_eq!(stroke(&u, r).dash_offset, 3.0);
+    type_into(&mut u, "stroke_dash_offset", "-2.5");
+    assert_eq!(stroke(&u, r).dash_offset, -2.5, "it moves either way");
+    assert!(!stroke(&u, r).dash_corners);
+    for want in [true, false] {
+        let at = labelled(&mut u).into_iter().find(|(t, _)| t == "Dash on every corner").expect("the checkbox shows").1;
+        click(&mut u, at);
+        u.frame(vec![]);
+        assert_eq!(stroke(&u, r).dash_corners, want);
+    }
+    assert_eq!(dashes(&u, r), [4.0, 2.0, 1.0, 2.0], "the pattern stays whole");
+}

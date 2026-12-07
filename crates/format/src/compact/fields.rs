@@ -403,6 +403,8 @@ fn eq_stroke(a: &StrokeProps, b: &StrokeProps) -> bool {
         || a.join != b.join
         || !eq_f64(&a.miter_limit, &b.miter_limit)
         || a.dash_cap != b.dash_cap
+        || !eq_f64(&a.dash_offset, &b.dash_offset)
+        || a.dash_corners != b.dash_corners
         || a.dashes.len() != b.dashes.len()
         || !a.dashes.iter().zip(&b.dashes).all(|(x, y)| eq_f64(x, y))
     {

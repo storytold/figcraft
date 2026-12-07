@@ -40,6 +40,21 @@ fn changing_the_dash_cap_redraws_the_dashes() {
     assert!(!dark(&render(&d, p), 62, 50));
 }
 
+/// Nor can a cached outline outlive a new dash offset.
+#[test]
+fn changing_the_dash_offset_redraws_the_dashes() {
+    let (mut d, p) = line_doc(None);
+    let line = d.node(p).unwrap().children[0];
+    let n = d.get_mut(line).unwrap();
+    (n.stroke.weight, n.stroke.dashes) = (10.0, vec![20.0, 20.0]);
+    // Half a dash from x = 10, then a gap from 20 to 40 on the page.
+    assert!(!dark(&render(&d, p), 30, 50), "a gap");
+    d.get_mut(line).unwrap().stroke.dash_offset = 20.0;
+    assert!(dark(&render(&d, p), 30, 50), "half a pattern on: a dash");
+    d.get_mut(line).unwrap().stroke.dash_offset = 0.0;
+    assert!(!dark(&render(&d, p), 30, 50));
+}
+
 #[test]
 fn wedge_profile_tapers_the_stroke() {
     let (d, p) = line_doc(WidthPreset::Wedge.profile());

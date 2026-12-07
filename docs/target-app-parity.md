@@ -602,7 +602,7 @@ Carried over from the ROADMAP's "Shipped so far" (2026-10-10). The test count th
   stars, lines/arrows, vector networks, text with styled runs, boolean groups, components, component
   sets (variants), instances with per-layer overrides, slices; fills (solid, linear/radial/angular/
   diamond gradients, images with fill/fit/crop/tile + adjustments), multiple strokes with
-  inside/center/outside alignment, per-side weights, dashes with a dash cap, caps/arrowheads, joins; effects (drop
+  inside/center/outside alignment, per-side weights, dashes with a dash cap, an offset and dashes centred on corners, caps/arrowheads, joins; effects (drop
   and inner shadow with spread that offsets the outline exactly: ellipses, stars, vectors, text;
   a frame that doesn't clip its content ignores its drop shadows' spread;
   inner shadows over the fills and under the children and strokes; drop shadows hidden behind what
@@ -667,6 +667,7 @@ Carried over from the ROADMAP's "Shipped so far" (2026-10-10). The test count th
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-07 | minor | M4, #1681: dashed strokes take a Dash offset, which moves the pattern along the path, and Dash on every corner, which centres a dash on each corner and spreads the dashes evenly along each side between them (`node.set {dashOffset, dashCorners}`), in the advanced stroke settings, on the canvas and in PNG, PDF and SVG. Custom patterns already keep several dash/gap pairs. Both go beyond the reference app; files without them look the same. |
 | 2026-12-06 | patch | M4, #3086: flattening a rectangle or frame with per-side stroke weights kept the weights on the vector, so the Stroke panel showed T/R/B/L fields the canvas ignores (a vector draws one weight all round); flattening and editing the shape's path now drop them, and the panel shows the per-side fields only on rectangles, frames and the other layers that draw them. Numbers unchanged. Tests: `flatten_stroke_tests`. |
 | 2026-12-06 | patch | M4, #3062: a copy event that comes with Alt and Shift held (the browser, or a desktop shell that sends one) ran Copy properties, so Alt+Shift+Cmd/Ctrl+C never copied SVG there; the keymap now picks the copy event's command from the keys held (Copy properties, Copy as PNG or SVG), and a key press in the same frame runs it only once. Numbers unchanged. Tests: `web_clipboard_tests`. |
 | 2026-12-05 | patch | M5, #3049: a presented frame was drawn from a texture at the screen's density but placed off the device-pixel grid and stretched by its rounded-up sides, so linear filtering blurred text and edges at 100%; it, its view-sized detail and its overlays now land on whole device pixels at their texture's size, as the canvas's images do. Numbers unchanged. Tests: `present::tests`. |

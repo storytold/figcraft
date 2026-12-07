@@ -131,7 +131,7 @@ fn dashed_pieces(path: BezPath, k: &figcraft_doc::StrokeProps) -> Vec<DashPiece>
         return vec![DashPiece { d: path_d(&path), dasharray: None, dashoffset: None }];
     };
     let piece = |sub: BezPath| {
-        let (dashes, offset) = figcraft_pathops::width::subpath_dashes(&sub, &pattern);
+        let (dashes, offset) = figcraft_pathops::width::subpath_dash_layout(&sub, &pattern, k);
         DashPiece { d: path_d(&sub), dasharray: Some(list(&dashes)), dashoffset: (offset > 0.0).then(|| num(offset)) }
     };
     figcraft_geom::split_subpaths(&path).into_iter().map(piece).collect()

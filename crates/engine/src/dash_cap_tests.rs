@@ -1,4 +1,4 @@
-//! The Dash cap through the session: `node.set`, the saved file, inspection and copied properties.
+//! The Dash cap, dash offset and dashes on corners through the session: `node.set`, the saved file, inspection and copied properties.
 
 use serde_json::{Value, json};
 
@@ -83,4 +83,35 @@ fn node_set_rejects_bad_dashes_and_keeps_the_stroke() {
     assert_eq!(dashes(&s), vec![5.0, 20.0]);
     s.execute("node.set", &json!({"id": l, "props": {"dashes": null}})).unwrap();
     assert!(dashes(&s).is_empty());
+}
+
+#[test]
+fn dash_offset_and_corners_set_save_inspect_and_copy() {
+    let mut s = Session::new();
+    let (a, b) = (line(&mut s), line(&mut s));
+    let stroke = |s: &Session, id: NodeId| s.doc().unwrap().node(id).unwrap().stroke.clone();
+    s.execute("node.set", &json!({"id": a, "props": {"dashOffset": 7.5, "dashCorners": true}})).unwrap();
+    assert_eq!((stroke(&s, a).dash_offset, stroke(&s, a).dash_corners), (7.5, true));
+    for bad in [
+        json!({"dashOffset": "x"}),
+        json!({"dashOffset": true}),
+        json!({"dashOffset": null}),
+        json!({"dashCorners": 1}),
+        json!({"dashCorners": "yes"}),
+    ] {
+        assert!(s.execute("node.set", &json!({"id": a, "props": bad})).is_err(), "{bad}");
+    }
+    assert_eq!((stroke(&s, a).dash_offset, stroke(&s, a).dash_corners), (7.5, true), "a rejected value changes nothing");
+    let got = s.execute("node.get", &json!({"id": a})).unwrap();
+    assert_eq!((got["dashOffset"].as_f64(), got["dashCorners"].as_bool()), (Some(7.5), Some(true)));
+    let plain = s.execute("node.get", &json!({"id": b})).unwrap();
+    assert!(plain.get("dashOffset").is_none() && plain.get("dashCorners").is_none(), "only when set");
+    let (open, _) = figcraft_format::load_bytes(&figcraft_format::save_bytes(s.doc().unwrap(), None).unwrap()).unwrap();
+    assert_eq!((open.node(a).unwrap().stroke.dash_offset, open.node(a).unwrap().stroke.dash_corners), (7.5, true));
+    s.execute("edit.copyProperties", &json!({"id": a})).unwrap();
+    s.execute("edit.pasteProperties", &json!({"ids": [b]})).unwrap();
+    assert_eq!((stroke(&s, b).dash_offset, stroke(&s, b).dash_corners), (7.5, true));
+    s.execute("node.set", &json!({"id": a, "props": {"dashOffset": 0, "dashCorners": false}})).unwrap();
+    let fresh = line(&mut s);
+    assert_eq!(stroke(&s, a), stroke(&s, fresh), "back to the defaults");
 }

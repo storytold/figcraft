@@ -259,6 +259,132 @@ pub fn subpath_dashes(sub: &BezPath, pattern: &[f64]) -> (Vec<f64>, f64) {
 /// How exactly a subpath is measured to fit its dashes (the stroke's own tolerance).
 const DASH_ACCURACY: f64 = 0.05;
 
+/// How a subpath draws `pattern` (from [`dash_pattern`]) with the stroke's dash settings `props`:
+/// fitted as [`subpath_dashes`] does, or with a dash centred on every corner when the stroke asks
+/// for that ([`dash_layout`]), and moved along by its dash offset.
+pub fn subpath_dash_layout(sub: &BezPath, pattern: &[f64], props: &StrokeProps) -> (Vec<f64>, f64) {
+    let closed = matches!(sub.elements().last(), Some(PathEl::ClosePath));
+    if !props.dash_corners {
+        return dash_layout(sub.perimeter(DASH_ACCURACY), closed, None, pattern, props.dash_offset);
+    }
+    let (len, corners) = corner_lengths(sub);
+    dash_layout(len, closed, Some(&corners), pattern, props.dash_offset)
+}
+
+/// How a line `len` long draws `pattern`: as [`line_dashes`] fits it, or, with `corners` (how far
+/// along the line each corner is), with a dash centred on every corner and a whole number of
+/// patterns on each side between them, dashes and gaps scaled together. A closed line without
+/// corners fits a whole number of patterns round it. `offset` then moves the start that far
+/// further into the pattern.
+pub fn dash_layout(len: f64, closed: bool, corners: Option<&[f64]>, pattern: &[f64], offset: f64) -> (Vec<f64>, f64) {
+    let (dashes, start) = corners.and_then(|c| corner_dashes(len, closed, c, pattern)).unwrap_or_else(|| line_dashes(len, closed, pattern));
+    let total: f64 = dashes.iter().sum();
+    if !(offset.is_finite() && offset != 0.0 && total > 0.0) {
+        return (dashes, start);
+    }
+    let start = (start + offset).rem_euclid(total);
+    (dashes, start)
+}
+
+/// [`dash_layout`] with corners: the whole line's dashes and gaps written out (the pattern no
+/// longer repeats as it is), and where in them the line starts. `None` when the line or pattern is
+/// empty, or the sides would make more than [`MAX_DASHES`] entries.
+fn corner_dashes(len: f64, closed: bool, corners: &[f64], pattern: &[f64]) -> Option<(Vec<f64>, f64)> {
+    let total: f64 = pattern.iter().sum();
+    let first = *pattern.first()?;
+    if !(len > 1e-9 && total > 0.0 && len.is_finite() && pattern.len().is_multiple_of(2)) {
+        return None;
+    }
+    let mut at: Vec<f64> = corners.iter().copied().filter(|c| c.is_finite() && *c > 1e-9 && *c < len - 1e-9).collect();
+    if closed && corners.iter().any(|c| c.abs() <= 1e-9) {
+        at.insert(0, 0.0);
+    }
+    if closed && at.is_empty() {
+        // No corners: a whole number of patterns round the loop.
+        let scale = len / ((len / total + 0.01).floor().max(1.0) * total);
+        return Some((pattern.iter().map(|d| d * scale).collect(), 0.0));
+    }
+    // The sides between corners; a closed line's last side runs on round its start to the first.
+    let mut ends = if closed { at.clone() } else { [vec![0.0], at.clone(), vec![len]].concat() };
+    if closed {
+        ends.push(at.first().copied().unwrap_or(0.0) + len);
+    }
+    let sides: Vec<f64> = ends.windows(2).map(|w| w[1] - w[0]).filter(|s| *s > 1e-9).collect();
+    if sides.len().saturating_mul(pattern.len()) > MAX_DASHES || !dashes_fit(len + sides.len() as f64 * total, pattern) {
+        return None;
+    }
+    // Each side: half a dash, whole patterns, and half a dash, so the halves meet at its corners.
+    let mut seq: Vec<f64> = Vec::new();
+    for side in sides {
+        let n = (side / total + 0.01).floor().max(1.0);
+        let k = side / (n * total);
+        let half = first * k / 2.0;
+        match seq.last_mut() {
+            Some(last) => *last += half,
+            None => seq.push(half),
+        }
+        for i in 0..(n as usize * pattern.len()) {
+            if i > 0 {
+                seq.push(pattern[i % pattern.len()] * k);
+            }
+        }
+        seq.push(half);
+    }
+    if closed {
+        // The last side's half dash and the first's are one dash, round the first corner.
+        let tail = seq.pop().unwrap_or(0.0);
+        if let Some(head) = seq.first_mut() {
+            *head += tail;
+        }
+        let start = (tail - at.first().copied().unwrap_or(0.0)).rem_euclid(len);
+        return Some((seq, start));
+    }
+    // A gap after the end, so the dashes alternate when the pattern comes round (an offset).
+    seq.push(pattern.get(1).copied().unwrap_or(0.0));
+    Some((seq, 0.0))
+}
+
+/// A subpath's length and how far along it each corner is: where one segment meets the next at an
+/// angle (more than half a degree), round its start too when it is closed. Smooth joins, such as
+/// the ends of a rounded corner's arc, are not corners.
+fn corner_lengths(sub: &BezPath) -> (f64, Vec<f64>) {
+    use kurbo::{ParamCurveArclen as _, PathSeg};
+    let ends = |seg: PathSeg| -> Option<(Vec2, Vec2)> {
+        let pts: Vec<Point> = match seg {
+            PathSeg::Line(l) => vec![l.p0, l.p1],
+            PathSeg::Quad(q) => vec![q.p0, q.p1, q.p2],
+            PathSeg::Cubic(c) => vec![c.p0, c.p1, c.p2, c.p3],
+        };
+        let (a, b) = (*pts.first()?, *pts.last()?);
+        let out = pts.iter().skip(1).map(|p| *p - a).find(|v| v.hypot() > 1e-9)?;
+        let into = pts.iter().rev().skip(1).map(|p| b - *p).find(|v| v.hypot() > 1e-9)?;
+        Some((out.normalize(), into.normalize()))
+    };
+    let turns = |into: Vec2, out: Vec2| into.dot(out) < (0.5f64).to_radians().cos();
+    let closed = matches!(sub.elements().last(), Some(PathEl::ClosePath));
+    let mut len = 0.0;
+    let mut corners = Vec::new();
+    let (mut first_out, mut last_into) = (None, None);
+    for seg in sub.segments() {
+        let Some((out, into)) = ends(seg) else { continue };
+        if let Some(prev) = last_into
+            && turns(prev, out)
+        {
+            corners.push(len);
+        }
+        first_out.get_or_insert(out);
+        last_into = Some(into);
+        len += seg.arclen(DASH_ACCURACY);
+    }
+    if closed
+        && let (Some(out), Some(into)) = (first_out, last_into)
+        && turns(into, out)
+    {
+        corners.insert(0, 0.0);
+    }
+    (len, corners)
+}
+
 /// Whether `pattern` (from [`dash_pattern`]) makes at most [`MAX_DASHES`] dashes along `len`;
 /// past that a stroke draws solid instead of one outline per dash (#1060).
 pub(crate) fn dashes_fit(len: f64, pattern: &[f64]) -> bool {
@@ -310,8 +436,9 @@ pub fn variable_outline(path: &BezPath, width: f64, props: &StrokeProps, profile
     let mut budget = MAX_WIDTH_SAMPLES;
     // The dashes of all subpaths together stay within MAX_DASHES; the rest draw solid.
     let mut dash_budget = MAX_DASHES as f64;
+    let corners = line_corners(path, &lines, props);
     let mut out = BezPath::new();
-    for line in &lines {
+    for (line, corners) in lines.iter().zip(&corners) {
         let len = line.length();
         if len <= 1e-9 {
             continue;
@@ -325,7 +452,7 @@ pub fn variable_outline(path: &BezPath, width: f64, props: &StrokeProps, profile
             })
             .collect();
         // Budgeted by the pattern as fitted to this line (a short line still takes a whole pattern).
-        let fit = pattern.as_ref().map(|pat| line_dashes(len, line.closed, pat));
+        let fit = pattern.as_ref().map(|pat| dash_layout(len, line.closed, corners.as_deref(), pat, props.dash_offset));
         let used = fit.as_ref().map_or(0.0, |(pat, _)| dash_count(len, pat).max(pat.len() as f64));
         match fit {
             Some((pat, offset)) if used < dash_budget && dashes_fit(len, &pat) => {
@@ -338,4 +465,25 @@ pub fn variable_outline(path: &BezPath, width: f64, props: &StrokeProps, profile
         }
     }
     Some(out)
+}
+
+/// The corners of each of `lines` (the polylines of `path`), measured along it, for
+/// [`dash_layout`]: `None` for each unless the stroke centres dashes on corners. Should a subpath
+/// not flatten to one line, the lines have no corners and fit their dashes evenly.
+fn line_corners(path: &BezPath, lines: &[Polyline], props: &StrokeProps) -> Vec<Option<Vec<f64>>> {
+    if !props.dash_corners {
+        return vec![None; lines.len()];
+    }
+    let mut out: Vec<Option<Vec<f64>>> = Vec::with_capacity(lines.len());
+    for sub in figcraft_geom::split_subpaths(path) {
+        let count = polylines(&sub).map_or(0, |l| l.len());
+        let (len, corners) = if count == 1 { corner_lengths(&sub) } else { (0.0, Vec::new()) };
+        // A polyline is a little shorter than its curves: corners keep their share of its length.
+        let k = lines.get(out.len()).filter(|_| len > 1e-9).map_or(1.0, |l| l.length() / len);
+        out.extend((0..count).map(|_| Some(corners.iter().map(|c| c * k).collect())));
+    }
+    if out.len() != lines.len() {
+        return vec![Some(Vec::new()); lines.len()];
+    }
+    out
 }

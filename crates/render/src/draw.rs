@@ -448,6 +448,7 @@ fn cached_stroke_outline(n: &Node, path: &BezPath, closed: bool) -> Arc<BezPath>
     }
     props.dashes.len().hash(&mut h);
     props.dash_cap.map(|c| c as u8).hash(&mut h);
+    (props.dash_offset.to_bits(), props.dash_corners).hash(&mut h);
     // Points' own caps and joins and the fill rule Inside/Outside clip by (vector networks).
     let net = match &n.kind {
         NodeKind::Vector { network } => Some(network),

@@ -31,6 +31,8 @@ pub const NODE_KEYS: &[&str] = &[
     "cornerStyle",
     "cornerSmoothing",
     "dashCap",
+    "dashCorners",
+    "dashOffset",
     "dashes",
     "description",
     "devChanged",
@@ -297,6 +299,12 @@ fn paint_props(n: &Node, o: &mut serde_json::Map<String, Value>, options: &Inspe
         }
         if let Some(cap) = n.stroke.dash_cap {
             insert_prop(o, options, "dashCap", || json!(cap));
+        }
+        if n.stroke.dash_offset != 0.0 {
+            insert_prop(o, options, "dashOffset", || json!(n.stroke.dash_offset));
+        }
+        if n.stroke.dash_corners {
+            insert_prop(o, options, "dashCorners", || json!(true));
         }
         if n.stroke.join != StrokeJoin::Miter {
             insert_prop(o, options, "strokeJoin", || json!(n.stroke.join));

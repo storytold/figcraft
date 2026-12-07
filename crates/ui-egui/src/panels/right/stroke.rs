@@ -306,6 +306,19 @@ fn dash_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], dashes: Option<&
     }
 }
 
+/// Where a dashed stroke's pattern falls: its offset along the path, in points (a positive one
+/// moves the dashes back), and whether a dash sits centred on every corner with the dashes spaced
+/// evenly along each side. `None`: the selected layers differ.
+fn dash_placement_rows(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], offset: Option<f64>, corners: Option<bool>) {
+    widgets::setting_row(ui, tr("Dash offset"), |ui| {
+        let e = widgets::number_field(ui, Id::unique("stroke_dash_offset"), Lead::None, offset, "", widgets::SETTING_CONTROL, 1.0);
+        app.field(ids, "dashOffset", e, |v| json!(v));
+    });
+    if widgets::checkbox_tri(ui, corners, tr("Dash on every corner")) {
+        app.set_props(ids, json!({"dashCorners": corners != Some(true)}));
+    }
+}
+
 /// A dropdown of `caps` setting the prop `key`, showing `shown` (`None`: mixed).
 fn cap_dropdown(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], key: &str, shown: Option<StrokeCap>, caps: &[StrokeCap], width: f32) {
     let resp = widgets::dropdown(ui, shown.map(|c| tr(c.label())).unwrap_or(tr("Mixed")), width, None);
@@ -396,9 +409,9 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
 }
 
 /// The popover's body: a Basic / Brush switch over the two sets of rows. Basic has the style (with
-/// its dash and gap or its dashes, and the dash cap), the width profile, the join with its miter
-/// angle and the end points of open paths; Brush the brush with its own fields, and the width
-/// profile again, so switching tabs never hides it.
+/// its dash and gap or its dashes, the dash offset, dashes on corners and the dash cap), the width
+/// profile, the join with its miter angle and the end points of open paths; Brush the brush with
+/// its own fields, and the width profile again, so switching tabs never hides it.
 fn settings_body(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], brush: &mut bool) {
     let ids = sel.to_vec();
     if let Some(i) = widgets::segmented_text(ui, &[tr("Basic"), tr("Brush")], usize::from(*brush)) {
@@ -416,6 +429,8 @@ fn settings_body(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], 
     let dashes = common(doc, sel, |n| n.stroke.dashes.clone());
     dash_settings(app, ui, &ids, dashes.as_deref(), weight);
     if dashes.is_some_and(|d| !d.is_empty()) {
+        let offset = common(doc, sel, |n| n.stroke.dash_offset);
+        dash_placement_rows(app, ui, &ids, offset, common(doc, sel, |n| n.stroke.dash_corners));
         let [start, end] = common(doc, sel, |n| n.stroke.band_caps().map(StrokeCap::shape)).map_or([None; 2], |c| c.map(Some));
         dash_cap_row(app, ui, &ids, start.filter(|_| start == end));
     }

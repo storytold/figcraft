@@ -95,6 +95,14 @@ pub struct StrokeProps {
     /// The cap of every dash, both ends (`None`: dashes take `cap_start` and `cap_end`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dash_cap: Option<StrokeCap>,
+    /// How far into the dash pattern each subpath starts, in points: a positive offset moves the
+    /// dashes back along the path (0: where its fit puts them).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub dash_offset: f64,
+    /// A dash centred on every corner, the dashes spaced evenly along each side between corners
+    /// (false: the pattern runs on round corners from the start of the path).
+    #[serde(skip_serializing_if = "is_false")]
+    pub dash_corners: bool,
     /// Variable width: how the width changes along the path (`None` = uniform).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub width_profile: Option<WidthProfile>,
@@ -171,6 +179,8 @@ impl Default for StrokeProps {
             miter_limit: 4.0,
             dashes: Vec::new(),
             dash_cap: None,
+            dash_offset: 0.0,
+            dash_corners: false,
             width_profile: None,
             brush: None,
         }
