@@ -99,9 +99,12 @@ pub(crate) enum VGesture {
     Paint {
         stamps: Vec<Point>,
     },
-    /// Eraser strokes so far (local points) and the brush radius (local units).
+    /// Eraser: the network with the stroke so far erased from it (as at the press, before the
+    /// layer re-fits), the last stamp (local point) and the brush radius (local units). Each move
+    /// erases only its new stamps from it, so a long stroke costs no more per move than a short one.
     Erase {
-        stamps: Vec<Point>,
+        erased: Arc<VectorNetwork>,
+        last: Point,
         radius: f64,
     },
     /// Variable width tool.
@@ -135,6 +138,11 @@ fn segment_point(doc: &Document, id: NodeId, seg: usize, t: f64) -> Option<Point
 
 fn erase_all(net: &mut VectorNetwork, stamps: &[Point], radius: f64) -> bool {
     stamps.iter().fold(false, |acc, c| ops::erase(net, *c, radius) | acc)
+}
+
+/// The layer `id` with the network the eraser left (the gesture's preview).
+fn show_erased(s: &mut Session, id: NodeId, erased: &VectorNetwork) -> Result<()> {
+    s.preview(|doc, _| edit(doc, id, |net| *net = erased.clone()))
 }
 
 /// What a pen click does (replayed against the snapshot while the handle is dragged).
@@ -832,15 +840,16 @@ impl Session {
             VTool::Eraser => {
                 let scale = w.determinant().abs().sqrt().max(1e-9);
                 let radius = ERASER_PX / ev.zoom.max(1e-6) / scale;
-                let stamps = vec![w.inverse() * ev.p()];
+                let last = w.inverse() * ev.p();
+                let Some(mut erased) = network(&doc, id).cloned() else { return Ok(true) };
                 self.begin_interaction("Eraser")?;
-                let st = stamps.clone();
-                self.preview(|doc, _| edit(doc, id, |net| erase_all(net, &st, radius)).map(|_| ()))?;
+                ops::erase(&mut erased, last, radius);
+                show_erased(self, id, &erased)?;
                 set_state(self, |e| {
                     e.vertices.clear();
                     e.segments.clear();
                 })?;
-                self.vgesture(VGesture::Erase { stamps, radius });
+                self.vgesture(VGesture::Erase { erased: Arc::new(erased), last, radius });
             }
             VTool::Width => self.width_down(ve, ev)?,
             VTool::Lasso => {
@@ -1028,21 +1037,19 @@ impl Session {
                 self.select_parts(&base, |doc, id| super::vertices_in_polygon(doc, id, &points), true)?;
                 self.vgesture(VGesture::Lasso { points, base });
             }
-            VGesture::Erase { mut stamps, radius } => {
+            VGesture::Erase { mut erased, last, radius } => {
                 self.tool.overlay.brush = Some([ev.x, ev.y, ERASER_PX / ev.zoom.max(1e-6)]);
                 // Stamps a third of the brush apart, filling gaps on fast strokes.
-                let to = lp;
-                let from = stamps.last().copied().unwrap_or(to);
                 let step = (radius / 3.0).max(1e-6);
-                let n = ((to - from).hypot() / step).floor().min(500.0) as usize;
-                for k in 1..=n {
-                    stamps.push(from.lerp(to, k as f64 / n as f64));
+                let n = ((lp - last).hypot() / step).floor().min(500.0) as usize;
+                if n == 0 {
+                    return Ok(());
                 }
-                if n > 0 && stamps.len() < 20_000 {
-                    let st = stamps.clone();
-                    self.preview(|doc, _| edit(doc, id, |net| erase_all(net, &st, radius)).map(|_| ()))?;
+                let stamps: Vec<Point> = (1..=n).map(|k| last.lerp(lp, k as f64 / n as f64)).collect();
+                if erase_all(Arc::make_mut(&mut erased), &stamps, radius) {
+                    show_erased(self, id, &erased)?;
                 }
-                self.vgesture(VGesture::Erase { stamps, radius });
+                self.vgesture(VGesture::Erase { erased, last: lp, radius });
             }
             VGesture::Cut { start, .. } => self.tool.overlay.rubber = Some([start.x, start.y, ev.x, ev.y]),
             VGesture::Paint { mut stamps } => {

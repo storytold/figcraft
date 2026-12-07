@@ -1,0 +1,197 @@
+//! Dragging a mind map node on the canvas (#2226): let go on a node of its map it becomes that
+//! node's last child with everything under it, in a gap between two siblings it goes there, and
+//! anywhere else it goes back; `board.mindMapMove` refuses what such a drop can't do.
+
+use figcraft_doc::{BoardItem, Document, NodeId};
+use figcraft_geom::{Point, Vec2};
+use serde_json::json;
+
+use crate::Session;
+use crate::board_mindmap_tests::{bx, map};
+use crate::board_tests::{board, id};
+use crate::collab_live_tests::Room;
+use crate::tools::{PointerEvent, PointerKind};
+
+fn add(s: &mut Session, node: NodeId) -> NodeId {
+    id(&s.execute("board.mindMapAdd", &json!({"id": node})).unwrap(), "id")
+}
+
+/// The node `n`'s branch leaves, in `doc`.
+fn parent_in(doc: &Document, n: NodeId) -> Option<NodeId> {
+    doc.nodes().find_map(|l| match &l.board {
+        Some(BoardItem::Connector(c)) if c.branch && c.to.node() == Some(n) => c.from.node(),
+        _ => None,
+    })
+}
+
+fn parent(s: &Session, n: NodeId) -> Option<NodeId> {
+    parent_in(s.doc().unwrap(), n)
+}
+
+/// `parent`'s children, top to bottom.
+fn column(s: &Session, of: NodeId) -> Vec<NodeId> {
+    let doc = s.doc().unwrap();
+    let mut v: Vec<NodeId> = doc.nodes().map(|n| n.id).filter(|n| parent_in(doc, *n) == Some(of)).collect();
+    v.sort_by(|a, b| bx(s, *a).center().y.total_cmp(&bx(s, *b).center().y));
+    v
+}
+
+fn at(s: &mut Session, kind: PointerKind, p: Point) {
+    s.pointer(&PointerEvent::at(kind, p.x, p.y, 1.0)).unwrap();
+}
+
+/// Press on `n`'s middle, drag it away (the map closes up without it), then to where `to` finds
+/// on the map as the drag shows it, not letting go: that point.
+fn hold(s: &mut Session, n: NodeId, to: impl Fn(&Session) -> Point) -> Point {
+    let from = bx(s, n).center();
+    at(s, PointerKind::Down, from);
+    at(s, PointerKind::Move, from + Vec2::new(0.0, 5000.0));
+    let p = to(s);
+    at(s, PointerKind::Move, p);
+    p
+}
+
+/// Drag `n` by its middle and let go where `to` finds.
+fn drag(s: &mut Session, n: NodeId, to: impl Fn(&Session) -> Point) {
+    let p = hold(s, n, to);
+    at(s, PointerKind::Up, p);
+}
+
+/// The middle of `n` as the drag shows it.
+fn on(n: NodeId) -> impl Fn(&Session) -> Point {
+    move |s| bx(s, n).center()
+}
+
+/// Halfway between siblings `a` and `b` (a above b) as the drag shows them.
+fn between(a: NodeId, b: NodeId) -> impl Fn(&Session) -> Point {
+    move |s| Point::new(bx(s, a).center().x, (bx(s, a).y1 + bx(s, b).y0) / 2.0)
+}
+
+/// The places of every mind map node.
+fn places(s: &Session) -> Vec<(NodeId, [f64; 4])> {
+    let doc = s.doc().unwrap();
+    doc.nodes()
+        .filter(|n| n.board == Some(BoardItem::MindNode))
+        .map(|n| (n.id, doc.world_bounds(n.id).unwrap()))
+        .map(|(i, r)| (i, [r.x0, r.y0, r.x1, r.y1]))
+        .collect()
+}
+
+#[test]
+fn a_node_dragged_onto_another_becomes_its_last_child_with_its_own_in_one_step() {
+    let mut s = board();
+    let (root, [a, b, c], _) = map(&mut s);
+    let a1 = add(&mut s, a);
+    let deep = add(&mut s, c);
+    let depth = s.undo_depth().0;
+    let onto = hold(&mut s, c, on(a));
+    assert!(bx(&s, c).contains(onto), "the node follows the pointer");
+    assert!(bx(&s, deep).x0 > bx(&s, c).x1, "with its own child");
+    assert_eq!(s.tool.overlay.drop_target, Some(a), "the node under the pointer is outlined");
+    assert_eq!(s.tool.overlay.insert_line, None);
+    at(&mut s, PointerKind::Up, onto);
+    assert_eq!((parent(&s, c), parent(&s, deep)), (Some(a), Some(c)), "c hangs from a and keeps its child");
+    assert_eq!(column(&s, a), [a1, c], "the last of a's children");
+    assert_eq!(column(&s, root), [a, b]);
+    assert!(bx(&s, c).x0 > bx(&s, a).x1 && bx(&s, deep).x0 > bx(&s, c).x1, "laid out in a's column, its child after it");
+    assert_eq!(s.tool.overlay.drop_target, None, "the outline goes with the drag");
+    assert_eq!(s.undo_depth().0, depth + 1, "one undo step");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((parent(&s, c), column(&s, root)), (Some(root), vec![a, b, c]));
+}
+
+#[test]
+fn a_drop_on_its_own_child_or_away_from_the_map_goes_back() {
+    let mut s = board();
+    let (root, [_, _, c], _) = map(&mut s);
+    let deep = add(&mut s, c);
+    let (was, depth) = (places(&s), s.undo_depth().0);
+    // Its child moves with it, so the pointer is never on it: let go where it was.
+    let at_child = bx(&s, deep).center();
+    hold(&mut s, c, |_| at_child);
+    assert_eq!((s.tool.overlay.drop_target, s.tool.overlay.insert_line), (None, None), "nothing there to land on");
+    at(&mut s, PointerKind::Up, at_child);
+    assert_eq!(places(&s), was, "it goes back");
+    let far = bx(&s, root).center() + Vec2::new(0.0, 2000.0);
+    drag(&mut s, c, |_| far);
+    assert_eq!(places(&s), was, "it goes back");
+    assert_eq!((parent(&s, c), s.undo_depth().0), (Some(root), depth), "nothing changed");
+}
+
+#[test]
+fn a_drop_between_two_siblings_goes_between_them_with_a_line_shown() {
+    let mut s = board();
+    let (root, [a, b, c], _) = map(&mut s);
+    let (a1, a2) = (add(&mut s, a), add(&mut s, a));
+    let p = hold(&mut s, c, between(a1, a2));
+    let [x0, y0, x1, y1] = s.tool.overlay.insert_line.expect("a line marks the gap");
+    assert!(y0 == y1 && y0 > bx(&s, a1).y1 && y0 < bx(&s, a2).y0 && x0 <= bx(&s, a1).x0 && x1 >= bx(&s, a1).x1, "across the gap");
+    assert_eq!(s.tool.overlay.drop_target, None);
+    at(&mut s, PointerKind::Up, p);
+    assert_eq!(column(&s, a), [a1, c, a2], "between them");
+    // Among its own siblings too; above the first one there is no gap, and it goes back.
+    drag(&mut s, b, move |s| Point::new(bx(s, a).center().x, bx(s, a).y0 - 1.0));
+    assert_eq!(column(&s, root), [a, b]);
+    drag(&mut s, c, between(a, b));
+    assert_eq!(column(&s, root), [a, c, b]);
+}
+
+#[test]
+fn a_node_dropped_on_the_other_side_lays_out_there() {
+    let mut s = board();
+    let (root, [a, b, c], _) = map(&mut s);
+    s.execute("board.mindMapLayout", &json!({"id": root, "layout": "both"})).unwrap();
+    let left = [a, b, c].into_iter().find(|k| bx(&s, *k).x1 < bx(&s, root).x0).unwrap();
+    let right = [a, b, c].into_iter().find(|k| bx(&s, *k).x0 > bx(&s, root).x1).unwrap();
+    drag(&mut s, right, on(left));
+    assert_eq!(parent(&s, right), Some(left));
+    assert!(bx(&s, right).x1 < bx(&s, left).x0, "on its new parent's side: {:?} of {:?}", bx(&s, right), bx(&s, left));
+}
+
+#[test]
+fn a_drag_in_a_live_session_reaches_everyone() {
+    let mut s = board();
+    let (_, [a, _, c], _) = map(&mut s);
+    let mut room = Room::new(s.doc().unwrap().clone(), 2, 11);
+    drag(room.s(0), c, on(a));
+    room.settle();
+    room.check();
+    assert_eq!(parent_in(room.server.document(), c), Some(a));
+}
+
+#[test]
+fn a_move_keeps_its_parent_where_the_layout_puts_it_on_another_map() {
+    let mut s = board();
+    let (_, [a, _, c], _) = map(&mut s);
+    let mv = json!({"id": c, "parent": a, "index": 0});
+    // Where c lands, and where a new map's first node stands from the point it is placed at.
+    s.execute("board.mindMapMove", &mv).unwrap();
+    let landed = bx(&s, c).center();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let probe = id(&s.execute("board.mindMap", &json!({"x": 5000, "y": 5000})).unwrap(), "id");
+    let off = bx(&s, probe).center() - Point::new(5000.0, 5000.0);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let to = landed - off;
+    let other = id(&s.execute("board.mindMap", &json!({"x": to.x, "y": to.y})).unwrap(), "id");
+    s.execute("board.mindMapMove", &mv).unwrap();
+    assert!(bx(&s, other).contains(bx(&s, c).center()), "c lands on the other map's first node");
+    assert_eq!(parent(&s, c), Some(a), "and keeps the parent it was moved to");
+}
+
+#[test]
+fn a_move_refuses_another_map_and_an_index_out_of_range() {
+    let mut s = board();
+    let (_, [a, b, c], _) = map(&mut s);
+    let other = id(&s.execute("board.mindMap", &json!({"x": 2000, "y": 0})).unwrap(), "id");
+    let mv = |s: &mut Session, p: serde_json::Value| s.execute("board.mindMapMove", &p);
+    assert!(mv(&mut s, json!({"id": c, "parent": other})).is_err(), "another map");
+    for index in [json!(-1), json!(1.5), json!(1), json!("x")] {
+        assert!(mv(&mut s, json!({"id": c, "parent": a, "index": index})).is_err(), "index {index}");
+    }
+    assert!(mv(&mut s, json!({"id": 999_999, "parent": a})).is_err());
+    mv(&mut s, json!({"id": c, "parent": a, "index": 0})).unwrap();
+    assert_eq!((parent(&s, c), parent(&s, b)), (Some(a), parent(&s, a)));
+    let mut d = Session::new();
+    d.execute("file.new", &json!({})).unwrap();
+    assert!(matches!(d.execute("board.mindMapMove", &json!({"id": c})), Err(crate::EngineError::Disabled(..))), "board files only");
+}
