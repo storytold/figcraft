@@ -1090,9 +1090,9 @@ pub(crate) fn usage_answer(ui: &mut Ui, w: f32, id: Id, v: &Value) {
         hint(ui, tr("Nothing counted yet"));
     }
     if kind == "components" {
-        component_rows(ui, w, v, known);
+        component_rows(ui, w, id, v, known);
     } else {
-        asset_rows(ui, w, v, kind);
+        asset_rows(ui, w, id, v, kind);
     }
     ui.add_space(8.0);
 }
@@ -1123,20 +1123,33 @@ fn with_inserted(used: String, n: u64) -> String {
     if n > 0 { trf("{used} · {inserted}", &[("used", &used), ("inserted", &inserted_n(n))]) } else { used }
 }
 
-/// Show usage's rows for a style or variable list.
-fn asset_rows(ui: &mut Ui, w: f32, v: &Value, kind: &str) {
-    for a in v[kind].as_array().into_iter().flatten().take(USAGE_ROWS) {
+/// Show usage's rows for a style or variable list, each with its weeks' chart when the server
+/// counts them.
+fn asset_rows(ui: &mut Ui, w: f32, id: Id, v: &Value, kind: &str) {
+    let actions = v["assetActionsKnown"].as_bool().unwrap_or(false);
+    for (i, a) in v[kind].as_array().into_iter().flatten().take(USAGE_ROWS).enumerate() {
         let (n, f) = (a["layers"].as_u64().unwrap_or(0), a["files"].as_u64().unwrap_or(0));
         let counts = trf("{instances} in {files}", &[("instances", &trn("{n} layers", n as usize, &[])), ("files", &files_n(f))]);
         let counts = with_detached(true, with_inserted(counts, a["insertions"].as_u64().unwrap_or(0)), a["detachments"].as_u64().unwrap_or(0));
-        usage_row(ui, w, a["name"].as_str().unwrap_or(tr("(no longer published)")), &counts);
+        let name = a["name"].as_str().unwrap_or(tr("(no longer published)"));
+        usage_row(ui, w, name, &counts);
+        if actions {
+            usage_chart(ui, w, id.with((kind, i)), name, v, a);
+        }
     }
 }
 
-/// Show usage's rows for the components; `known`: the server counts detached instances.
-fn component_rows(ui: &mut Ui, w: f32, v: &Value, known: bool) {
+/// The chart of the row `row` of the answer `v`, week by week over its period.
+fn usage_chart(ui: &mut Ui, w: f32, id: Id, name: &str, v: &Value, row: &Value) {
+    let weeks = super::usage_chart::series(&v["periodWeeks"], row);
+    super::usage_chart::chart(ui, w, id, name, &weeks);
+}
+
+/// Show usage's rows for the components, each with its weeks' chart when the server counts them;
+/// `known`: the server counts detached instances.
+fn component_rows(ui: &mut Ui, w: f32, id: Id, v: &Value, known: bool) {
     let actions = v["actionsKnown"].as_bool().unwrap_or(false);
-    for c in v["components"].as_array().into_iter().flatten().take(USAGE_ROWS) {
+    for (i, c) in v["components"].as_array().into_iter().flatten().take(USAGE_ROWS).enumerate() {
         let name = c["name"].as_str().unwrap_or(tr("(no longer published)"));
         let (n, f) = (c["instances"].as_u64().unwrap_or(0), c["files"].as_u64().unwrap_or(0));
         let gone = c["detached"].as_u64().unwrap_or(0);
@@ -1148,6 +1161,9 @@ fn component_rows(ui: &mut Ui, w: f32, v: &Value, known: bool) {
         };
         let added = if actions { c["insertions"].as_u64().unwrap_or(0) } else { 0 };
         usage_row(ui, w, name, &with_inserted(right, added));
+        if actions {
+            usage_chart(ui, w, id.with(("components", i)), name, v, c);
+        }
     }
 }
 
