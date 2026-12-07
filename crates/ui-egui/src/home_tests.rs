@@ -948,3 +948,25 @@ fn home_screen_preferences_shortcut_and_sidebar_access() {
     click(&mut u, text_center(&s, "Preferences"));
     assert!(!u.app.ui.preferences, "Clicking Preferences in sidebar again should close it");
 }
+
+/// Closing the only tab shows the home screen; Shift+Cmd/Ctrl+T there opens its file again, in
+/// front of the home screen.
+#[test]
+fn the_reopen_closed_tab_shortcut_works_on_the_home_screen() {
+    let dir = std::env::temp_dir().join(format!("figcraft-home-reopen-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("only.figcraft").to_string_lossy().into_owned();
+    let mut u = Ui::new(Session::new());
+    u.app.run("file.save", json!({"path": path})).unwrap();
+    u.app.run("file.close", json!({})).unwrap();
+    u.frame(vec![]);
+    assert!(u.app.session.docs.is_empty(), "the home screen, nothing open");
+
+    let t = |pressed| Event::Key { key: Key::T, physical_key: None, pressed, repeat: false, modifiers: Modifiers::SHIFT | Modifiers::COMMAND };
+    u.frame(vec![t(true), t(false)]);
+    u.frame(vec![]);
+    let reopened: Vec<_> = u.app.session.docs.iter().map(|d| d.path.clone()).collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(reopened, vec![Some(path)]);
+    assert!(!u.app.ui.home, "the reopened file is in front");
+}
