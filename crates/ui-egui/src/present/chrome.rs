@@ -47,6 +47,9 @@ struct Host {
     window: bool,
     /// The presentation can move into a window of its own.
     pop: bool,
+    /// The open file a window of its own plays: its device and responsive choices change that
+    /// file, whichever one the editor shows.
+    owner: Option<u64>,
 }
 
 /// What the full presenter's frame ended with.
@@ -80,7 +83,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
         pres.sync(&ds.doc, now);
     }
     let pop = !view_only && pops_out(ui.ctx());
-    let ended = full(app, ui, &mut pres, Host { live, view_only, window: false, pop });
+    let ended = full(app, ui, &mut pres, Host { live, view_only, window: false, pop, owner: None });
     app.ui.present = Some(pres);
     if view_only {
         return;
@@ -176,7 +179,7 @@ pub fn show_window(app: &mut FigApp, ctx: &egui::Context) {
                 drag_by_bar(ui, FULL.bar_h);
             }
         }
-        ended = full(app, ui, &mut w.pres, Host { live, view_only: false, window: true, pop: false });
+        ended = full(app, ui, &mut w.pres, Host { live, view_only: false, window: true, pop: false, owner: Some(w.doc_uid) });
         if ui.input(|i| i.viewport().close_requested()) {
             ended = Some(Ended::Close);
         }
@@ -206,7 +209,7 @@ fn drag_by_bar(ui: &mut Ui, bar_h: f32) {
 fn full(app: &mut FigApp, ui: &mut Ui, pres: &mut Presenter, host: Host) -> Option<Ended> {
     let ctx = ui.ctx().clone();
     let now = ctx.input(|i| i.time);
-    let Host { live, view_only, window, pop } = host;
+    let Host { live, view_only, window, pop, owner } = host;
     // Escape with a menu open (Options, the flows, the devices) closes the menu, not the
     // presentation.
     let menu_open = egui::Popup::is_any_open(&ctx);
@@ -302,11 +305,14 @@ fn full(app: &mut FigApp, ui: &mut Ui, pres: &mut Presenter, host: Host) -> Opti
     // The options carry over to the next presentation (the comment mode only from a tab).
     let comments = if window { app.ui.present_view.comments } else { pres.view.comments };
     app.ui.present_view = super::PresentView { comments, ..pres.view };
-    if live && let Some(BarAction::Responsive(on)) = action {
-        app.run("proto.settings", json!({"responsive": on}));
-    }
-    if live && let Some(device) = picked_device {
-        choose_device(app, pres, &device);
+    // A tab changes the file only while it plays the one in front; a window always changes its own.
+    if live || owner.is_some() {
+        if let Some(BarAction::Responsive(on)) = action {
+            settings_for(app, owner, pres, json!({"responsive": on}));
+        }
+        if let Some(device) = picked_device {
+            choose_device_in(app, owner, pres, &device);
+        }
     }
     if action == Some(BarAction::PopOut) {
         return Some(Ended::PopOut);
@@ -317,10 +323,42 @@ fn full(app: &mut FigApp, ui: &mut Ui, pres: &mut Presenter, host: Host) -> Opti
 
 /// Device choices in the presenter use the screen's real dimensions and reflow a copy of the
 /// design through constraints and auto layout. "No device" returns to the original frame size.
+#[cfg(test)]
 pub(super) fn choose_device(app: &mut FigApp, p: &mut Presenter, device: &str) {
+    choose_device_in(app, None, p, device);
+}
+
+/// [`choose_device`] for the presentation of open file `owner` (a window of its own), else of the
+/// file in front.
+fn choose_device_in(app: &mut FigApp, owner: Option<u64>, p: &mut Presenter, device: &str) {
     let responsive = device != "None";
-    if app.run("proto.settings", json!({"device": device, "responsive": responsive})).is_some() {
+    if settings_for(app, owner, p, json!({"device": device, "responsive": responsive})) {
         p.reset_for_device();
+    }
+}
+
+/// Runs `proto.settings` with `params` for presentation `p`: on the file in front, or (`owner`) on
+/// open file `owner` and the page `p` plays, without the editor's tab or page changing on screen.
+/// Whether it was saved; a refusal shows as a toast.
+fn settings_for(app: &mut FigApp, owner: Option<u64>, p: &Presenter, params: serde_json::Value) -> bool {
+    let Some(uid) = owner else { return app.run("proto.settings", params).is_some() };
+    let Ok(forward) = app.session.bring_forward(&json!(uid)) else { return false };
+    let page = p.doc.as_ref().and_then(|d| d.page_of(p.current));
+    let shown = app.session.ds_mut().ok().map(|ds| {
+        let to = page.unwrap_or(ds.page);
+        std::mem::replace(&mut ds.page, to)
+    });
+    let result = app.session.execute("proto.settings", &params);
+    if let (Some(page), Ok(ds)) = (shown, app.session.ds_mut()) {
+        ds.page = page;
+    }
+    app.session.put_back(forward);
+    match result {
+        Ok(_) => true,
+        Err(e) => {
+            app.toast(e.to_string());
+            false
+        }
     }
 }
 
