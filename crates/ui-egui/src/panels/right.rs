@@ -18,7 +18,7 @@ use crate::icons::{self, Icon};
 use crate::list_drag::{ListDrag, move_flags, remove_flags};
 use crate::style_picker::{self, StyleSlot};
 use crate::theme::{COMPONENT, Tokens, regular, semibold};
-use crate::widgets::{self, Edit, FIELD_H, FieldEdit, Lead, PAD};
+use crate::widgets::{self, Edit, FIELD_H, FieldEdit, Lead, PAD, Rel};
 use crate::{FigApp, RightTab};
 
 pub(crate) mod effects;
@@ -35,7 +35,10 @@ pub(crate) use inspect::{inspect_section, prop_row};
 pub(crate) use menu::menu_row_width;
 #[cfg(test)]
 pub(crate) use menu::preview_blend;
-pub use menu::{blend_menu, context_popup, menu_check, menu_icon_item, menu_item, menu_item_beside_checks, menu_item_with, menu_popup, menu_row};
+pub use menu::{
+    blend_menu, context_popup, context_popup_or_keys, menu_check, menu_icon_item, menu_item, menu_item_beside_checks, menu_item_with, menu_popup,
+    menu_row,
+};
 pub(crate) use menu::{block, menu_row_lit, menu_style, row, row_rect};
 use paints::{appearance, page_variable_modes, paints, variable_modes};
 #[cfg(test)]
@@ -70,15 +73,27 @@ impl FigApp {
     }
 
     /// [`Self::field`] for a field showing `shown(layer)`: a relative edit of mixed values (`+10`,
-    /// `*2`, an arrow key's step) goes to each layer from its own value, in one undo step.
-    pub fn field_of(&mut self, ids: &[NodeId], key: &str, edit: Option<Edit>, shown: impl Fn(&Node) -> f64, map: impl Fn(f64) -> Value) {
-        let rel = match edit {
-            Some(Edit::Each(rel)) => rel,
+    /// `*2`, an arrow key's step, a scrub) goes to each layer from its own value, in one undo step.
+    /// `shown` reads a layer's value in the document given (as it was before a scrub).
+    pub fn field_of(&mut self, ids: &[NodeId], key: &str, edit: Option<Edit>, shown: impl Fn(&Document, &Node) -> f64, map: impl Fn(f64) -> Value) {
+        let (rel, scrub) = match edit {
+            Some(Edit::Each(rel)) => (rel, None),
+            // A scrub's amount is from where each layer was when it began: the frames before
+            // are taken back, so the layers move from their own values again. Back where it began
+            // (or not moved sideways) it sets nothing: a setter can change more than the value it
+            // reads (a rectangle's largest corner radius set on all four).
+            Some(Edit::EachScrub(by, done)) => {
+                let _ = self.session.cancel_interaction();
+                if by == 0.0 {
+                    return;
+                }
+                (Rel::Add(by), Some(done))
+            }
             Some(Edit::All(e)) => return self.field(ids, key, Some(e), map),
             None => return,
         };
         let Ok(doc) = self.session.doc() else { return };
-        let mut values: Vec<(NodeId, f64)> = ids.iter().filter_map(|i| Some((*i, rel.apply(shown(doc.node(*i)?))?))).collect();
+        let mut values: Vec<(NodeId, f64)> = ids.iter().filter_map(|i| Some((*i, rel.apply(shown(doc, doc.node(*i)?))?))).collect();
         if key == "absoluteRotation" {
             // A page angle depends on the parents': turn a selected parent before the layers in it
             // (as `node.set` orders a multi-id call), whatever order the selection is in.
@@ -88,11 +103,17 @@ impl FigApp {
             return;
         }
         for (id, v) in values {
-            if let Err(e) = self.session.execute("node.set", &json!({"ids": [id], "props": { key: map(v) }})) {
+            // As with a scrub of one value, what a frame of it can't set is left as it was.
+            if let Err(e) = self.session.execute("node.set", &json!({"ids": [id], "props": { key: map(v) }}))
+                && scrub.is_none()
+            {
                 self.failed("node.set", &e);
             }
         }
-        let _ = self.session.commit_interaction();
+        // A scrub stays open until it is let go: one undo step for all of it.
+        if scrub.is_none_or(|done| done) {
+            let _ = self.session.commit_interaction();
+        }
     }
 
     /// Apply a field edit through any command: `params` builds the command's params from the value.
@@ -479,18 +500,26 @@ fn label_hover(resp: egui::Response, named: Option<&Node>, shown: &str, label: &
     }
 }
 
+/// The header's name: the named component or set, else the selection's type ("Frame", "Frames"),
+/// else Mixed.
+fn header_label(doc: &Document, sel: &[NodeId], named: Option<(&Node, Icon)>) -> String {
+    if let Some((n, _)) = named {
+        return n.name.clone();
+    }
+    match common(doc, sel, |n| n.kind.label()) {
+        Some(l) if sel.len() == 1 => tr(l).to_string(),
+        // The plural ("Frames") is a key of its own.
+        Some(l) => tr(&format!("{l}s")).to_string(),
+        None => tr("Mixed").into(),
+    }
+}
+
 /// Draw the selection header: type name (or Mixed), frame/group conversion, orientation
 /// swap and frame presets, component/mask/boolean quick actions, and instance details.
 fn header(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     let t = Tokens::get(ui.ctx());
     let named = named_component(doc, sel);
-    let label = match common(doc, sel, |n| n.kind.label()) {
-        _ if named.is_some() => named.map(|(n, _)| n.name.clone()).unwrap_or_default(),
-        Some(l) if sel.len() == 1 => tr(l).to_string(),
-        // The plural ("Frames") is a key of its own.
-        Some(l) => tr(&format!("{l}s")).to_string(),
-        None => tr("Mixed").into(),
-    };
+    let label = header_label(doc, sel, named);
     let is_frame = sel.len() == 1 && sel.first().and_then(|i| doc.node(*i)).is_some_and(|n| matches!(n.kind, NodeKind::Frame));
     // Frames and groups convert into each other from the type menu.
     let is_group = !sel.is_empty() && crate::selection_cache::every(doc, sel, |n| matches!(n.kind, NodeKind::Group));
@@ -774,8 +803,8 @@ fn position_fields(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, sel: &[No
     let pv = position_values(ui.ctx(), doc, sel);
     let col = widgets::col_width(ui.available_width());
     align_row(app, ui, AlignTarget::Layers(sel), pv.can_align, pv.align_blocked, col);
-    position_row(app, ui, doc, sel, &pv, col);
-    rotation_row(app, ui, doc, sel, pv.rot, col);
+    position_row(app, ui, sel, &pv, col);
+    rotation_row(app, ui, sel, pv.rot, col);
     if pv.in_frame {
         constraints_row(app, ui, sel, pv.constraints, col);
     }
@@ -853,14 +882,14 @@ pub fn align_row(app: &mut FigApp, ui: &mut Ui, target: AlignTarget, can_align: 
 }
 
 /// X and Y, and the absolute-position toggle for children of auto layout frames.
-fn position_row(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], pv: &PositionValues, col: f32) {
+fn position_row(app: &mut FigApp, ui: &mut Ui, sel: &[NodeId], pv: &PositionValues, col: f32) {
     let ids = sel.to_vec();
     widgets::sublabels(ui, tr("Position"), None);
     row(ui, 32.0, |ui| {
         let e = widgets::number_field_mixed(ui, Id::unique("pos_x"), Lead::Text("X"), pv.x, "", col, 1.0);
-        app.field_of(&ids, "x", e, |n| x_of(doc, n), |v| json!(v));
+        app.field_of(&ids, "x", e, x_of, |v| json!(v));
         let e = widgets::number_field_mixed(ui, Id::unique("pos_y"), Lead::Text("Y"), pv.y, "", col, 1.0);
-        app.field_of(&ids, "y", e, |n| y_of(doc, n), |v| json!(v));
+        app.field_of(&ids, "y", e, y_of, |v| json!(v));
         // Children of auto layout frames can ignore the layout (absolute position).
         if pv.parent_al {
             let on = pv.absolute.unwrap_or(false);
@@ -880,12 +909,12 @@ fn position_row(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], p
 }
 
 /// Rotation, with the rotate and flip buttons.
-fn rotation_row(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], rot: Option<f64>, col: f32) {
+fn rotation_row(app: &mut FigApp, ui: &mut Ui, sel: &[NodeId], rot: Option<f64>, col: f32) {
     let ids = sel.to_vec();
     widgets::sublabels(ui, tr("Rotation"), None);
     row(ui, 32.0, |ui| {
         let e = widgets::number_field_mixed(ui, Id::unique("pos_rot"), Lead::Icon(Icon::Angle, tr("Rotation")), rot, "°", col, 1.0);
-        app.field_of(&ids, "absoluteRotation", e, |n| rot_of(doc, n), |v| json!(v));
+        app.field_of(&ids, "absoluteRotation", e, rot_of, |v| json!(v));
         let items = [
             (Icon::Rotate, tr("Rotate 90° right")),
             (Icon::FlipH, crate::shortcuts::tip(tr("Flip horizontal"), "object.flipH")),

@@ -99,9 +99,12 @@ pub(crate) enum VGesture {
     Paint {
         stamps: Vec<Point>,
     },
-    /// Eraser strokes so far (local points) and the brush radius (local units).
+    /// Eraser: the network with the stroke so far erased from it (as at the press, before the
+    /// layer re-fits), the last stamp (local point) and the brush radius (local units). Each move
+    /// erases only its new stamps from it, so a long stroke costs no more per move than a short one.
     Erase {
-        stamps: Vec<Point>,
+        erased: Arc<VectorNetwork>,
+        last: Point,
         radius: f64,
     },
     /// Variable width tool.
@@ -120,6 +123,36 @@ pub(crate) struct PointSnap {
     targets: Targets,
 }
 
+/// A press with the Move tool that added point `v` at `t` on segment `seg` of vector `id` in
+/// document `uid` (a segment's midpoint), pressed at `at`. Released without a drag, the point
+/// stays a preview of the open gesture, neither an undo step nor synced, until the click is known
+/// not to be a double-click's first ([`Session::settle_click`]): a double-click there selects the
+/// island and leaves the network as it was.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SplitClick {
+    at: Point,
+    uid: u64,
+    id: NodeId,
+    seg: usize,
+    t: f64,
+    v: usize,
+    state: SplitState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitState {
+    /// The press that added the point is held.
+    Pressed,
+    /// It was released without a drag: the click waits.
+    Released,
+    /// Pressed again on the point (a double-click's second press, or a drag of the new point).
+    PressedAgain,
+}
+
+/// A press or double-click this close to the click that added a point (screen pixels) belongs to
+/// the same double-click.
+const SAME_CLICK_PX: f64 = 8.0;
+
 /// Eraser brush radius in screen pixels.
 const ERASER_PX: f64 = 8.0;
 
@@ -135,6 +168,11 @@ fn segment_point(doc: &Document, id: NodeId, seg: usize, t: f64) -> Option<Point
 
 fn erase_all(net: &mut VectorNetwork, stamps: &[Point], radius: f64) -> bool {
     stamps.iter().fold(false, |acc, c| ops::erase(net, *c, radius) | acc)
+}
+
+/// The layer `id` with the network the eraser left (the gesture's preview).
+fn show_erased(s: &mut Session, id: NodeId, erased: &VectorNetwork) -> Result<()> {
+    s.preview(|doc, _| edit(doc, id, |net| *net = erased.clone()))
 }
 
 /// What a pen click does (replayed against the snapshot while the handle is dragged).
@@ -212,6 +250,9 @@ impl Session {
             PointerKind::Move => self.vector_drag(&ve, ev).map(|()| true),
             PointerKind::Up => self.vector_up(&ve, ev).map(|()| true),
             PointerKind::DoubleClick if ve.tool == VTool::Pen => self.pen_double_click_editing(ve.id, ev).map(|()| true),
+            PointerKind::DoubleClick if ve.tool == VTool::Move && ve.anchor.is_none() && !(ev.alt || ev.cmd) && self.island_double_click(ev)? => {
+                Ok(true)
+            }
             PointerKind::DoubleClick => {
                 let tol = 6.0 / ev.zoom.max(1e-6);
                 let doc = self.doc()?.clone();
@@ -238,6 +279,99 @@ impl Session {
             super::begin(self, id)?;
         }
         super::set_tool(self, VTool::Move)
+    }
+
+    /// Whether a click that added a point at a segment's midpoint waits to be known as a click,
+    /// not a double-click's first: the point shows but is no undo step and isn't synced yet. The
+    /// canvas calls [`settle_click`](Self::settle_click) once the double-click time is over.
+    pub fn click_pending(&self) -> bool {
+        self.tool.split_click.is_some_and(|sc| sc.state == SplitState::Released)
+    }
+
+    /// [`click_pending`](Self::click_pending) in document `uid`.
+    pub(crate) fn click_pending_in(&self, uid: u64) -> bool {
+        self.tool.split_click.is_some_and(|sc| sc.state == SplitState::Released && sc.uid == uid)
+    }
+
+    /// Keep the point a waiting click added (see [`click_pending`](Self::click_pending)) as an
+    /// undo step. Anything other than a press or double-click on that point does this first.
+    pub fn settle_click(&mut self) -> Result<()> {
+        if !self.click_pending() {
+            return Ok(());
+        }
+        let Some(sc) = self.tool.split_click.take() else { return Ok(()) };
+        let Some(ds) = self.docs.iter_mut().find(|d| d.uid == sc.uid) else { return Ok(()) };
+        let Some(it) = ds.interaction.take() else { return Ok(()) };
+        let page = ds.page;
+        ds.revision += 1;
+        if !Arc::ptr_eq(&it.doc, &ds.doc) && *it.doc != *ds.doc {
+            self.record(sc.uid, Some(&it.label), it.doc, it.selection, page);
+        } else {
+            ds.doc = it.doc;
+        }
+        Ok(())
+    }
+
+    /// Whether pointer event `ev` belongs to the double-click a waiting click may have begun
+    /// (a press or double-click on its point, or a hover), so it doesn't settle that click.
+    pub(crate) fn continues_click(&self, ev: &PointerEvent) -> bool {
+        let Some(sc) = self.tool.split_click.filter(|sc| sc.state == SplitState::Released) else { return false };
+        let near = (sc.at - ev.p()).hypot() * ev.zoom.max(1e-6) < SAME_CLICK_PX;
+        match ev.kind {
+            PointerKind::Hover => true,
+            PointerKind::Down => near && !(ev.shift || ev.alt || ev.cmd),
+            PointerKind::DoubleClick => near && !(ev.alt || ev.cmd),
+            PointerKind::Move | PointerKind::Up => false,
+        }
+    }
+
+    /// A double-click with the Move tool on a point or segment selects every point of its island
+    /// (the connected part of that layer's network it belongs to); with Shift they are added to
+    /// the selection. False when the double-click wasn't on a point or segment.
+    fn island_double_click(&mut self, ev: &PointerEvent) -> Result<bool> {
+        // The second press began dragging points (and may have added one on a segment) or the
+        // transform box, and the double-click came instead of its release: a double-click isn't a
+        // drag, so that is taken back first.
+        if matches!(
+            self.tool.gesture,
+            Gesture::Vector(VGesture::Points { moved: false, .. } | VGesture::BoxScale { .. } | VGesture::BoxRotate { .. })
+        ) {
+            self.tool.gesture = Gesture::None;
+            self.tool.overlay.guides.clear();
+            self.cancel_interaction()?;
+        }
+        // The first click added a point at a segment's midpoint, still uncommitted (see
+        // `SplitClick`): it goes too, with no undo step and nothing synced.
+        if self.tool.split_click.take().is_some() {
+            self.tool.gesture = Gesture::None;
+            self.cancel_interaction()?;
+            set_state(self, VectorEdit::clear_selection)?;
+        }
+        let ve = editing(self)?;
+        let doc = self.doc()?.clone();
+        let tol = 6.0 / ev.zoom.max(1e-6);
+        let (id, v) = match hit_any(&doc, &ve, ev.p(), tol) {
+            Some((id, VHit::Vertex { index })) => (id, index),
+            Some((id, VHit::Segment { seg, .. })) => match network(&doc, id).and_then(|n| n.segments.get(seg)) {
+                Some(s) => (id, s.a),
+                None => return Ok(false),
+            },
+            _ => return Ok(false),
+        };
+        let Some(island) = network(&doc, id).and_then(|n| ops::parts(n).into_iter().find(|p| p.contains(&v))) else { return Ok(false) };
+        set_state(self, |e| {
+            if !ev.shift {
+                e.clear_selection();
+            }
+            e.activate(id);
+            e.handles.clear();
+            for i in island {
+                if !e.vertices.contains(&i) {
+                    e.vertices.push(i);
+                }
+            }
+        })?;
+        Ok(true)
     }
 
     fn vgesture(&mut self, g: VGesture) {
@@ -595,6 +729,21 @@ impl Session {
 
     /// Returns false when the click left edit mode (the caller then runs the normal tool).
     fn vector_down(&mut self, ve: &VectorEdit, ev: &PointerEvent) -> Result<bool> {
+        // A press again on the point a click just added (`Session::pointer` committed it for any
+        // other press): it drags that point, the edit still open, so a double-click can take it
+        // back and a release or a drag keeps it.
+        match self.tool.split_click {
+            Some(sc) if sc.state == SplitState::Released => {
+                self.tool.overlay.vector_hover = None;
+                self.tool.overlay.vector_add = None;
+                let g = self.points_gesture(sc.id, ev.p(), vec![sc.v], vec![], Some((sc.seg, sc.t)), false)?;
+                self.tool.split_click = Some(SplitClick { state: SplitState::PressedAgain, ..sc });
+                self.vgesture(g);
+                return Ok(true);
+            }
+            Some(_) => self.tool.split_click = None,
+            None => {}
+        }
         let doc = self.doc()?.clone();
         let tol = 6.0 / ev.zoom.max(1e-6);
         // A press on another edited layer's point, handle or segment (or, with the paint bucket,
@@ -740,6 +889,10 @@ impl Session {
                             e.clear_selection();
                             e.vertices = vec![v];
                         })?;
+                        if midpoint {
+                            let uid = self.ds()?.uid;
+                            self.tool.split_click = Some(SplitClick { at: ev.p(), uid, id, seg, t, v, state: SplitState::Pressed });
+                        }
                         let g = self.points_gesture(id, ev.p(), vec![v], vec![], Some((seg, t)), false)?;
                         self.vgesture(g);
                     } else if ev.shift {
@@ -832,15 +985,16 @@ impl Session {
             VTool::Eraser => {
                 let scale = w.determinant().abs().sqrt().max(1e-9);
                 let radius = ERASER_PX / ev.zoom.max(1e-6) / scale;
-                let stamps = vec![w.inverse() * ev.p()];
+                let last = w.inverse() * ev.p();
+                let Some(mut erased) = network(&doc, id).cloned() else { return Ok(true) };
                 self.begin_interaction("Eraser")?;
-                let st = stamps.clone();
-                self.preview(|doc, _| edit(doc, id, |net| erase_all(net, &st, radius)).map(|_| ()))?;
+                ops::erase(&mut erased, last, radius);
+                show_erased(self, id, &erased)?;
                 set_state(self, |e| {
                     e.vertices.clear();
                     e.segments.clear();
                 })?;
-                self.vgesture(VGesture::Erase { stamps, radius });
+                self.vgesture(VGesture::Erase { erased: Arc::new(erased), last, radius });
             }
             VTool::Width => self.width_down(ve, ev)?,
             VTool::Lasso => {
@@ -1028,21 +1182,19 @@ impl Session {
                 self.select_parts(&base, |doc, id| super::vertices_in_polygon(doc, id, &points), true)?;
                 self.vgesture(VGesture::Lasso { points, base });
             }
-            VGesture::Erase { mut stamps, radius } => {
+            VGesture::Erase { mut erased, last, radius } => {
                 self.tool.overlay.brush = Some([ev.x, ev.y, ERASER_PX / ev.zoom.max(1e-6)]);
                 // Stamps a third of the brush apart, filling gaps on fast strokes.
-                let to = lp;
-                let from = stamps.last().copied().unwrap_or(to);
                 let step = (radius / 3.0).max(1e-6);
-                let n = ((to - from).hypot() / step).floor().min(500.0) as usize;
-                for k in 1..=n {
-                    stamps.push(from.lerp(to, k as f64 / n as f64));
+                let n = ((lp - last).hypot() / step).floor().min(500.0) as usize;
+                if n == 0 {
+                    return Ok(());
                 }
-                if n > 0 && stamps.len() < 20_000 {
-                    let st = stamps.clone();
-                    self.preview(|doc, _| edit(doc, id, |net| erase_all(net, &st, radius)).map(|_| ()))?;
+                let stamps: Vec<Point> = (1..=n).map(|k| last.lerp(lp, k as f64 / n as f64)).collect();
+                if erase_all(Arc::make_mut(&mut erased), &stamps, radius) {
+                    show_erased(self, id, &erased)?;
                 }
-                self.vgesture(VGesture::Erase { stamps, radius });
+                self.vgesture(VGesture::Erase { erased, last: lp, radius });
             }
             VGesture::Cut { start, .. } => self.tool.overlay.rubber = Some([start.x, start.y, ev.x, ev.y]),
             VGesture::Paint { mut stamps } => {
@@ -1102,7 +1254,13 @@ impl Session {
         self.tool.overlay.lasso.clear();
         self.tool.overlay.guides.clear();
         let Gesture::Vector(g) = g else { return Ok(()) };
+        let sc = self.tool.split_click.take();
         match g {
+            // A click (no drag) that added a point at a midpoint waits, its edit open: it may be a
+            // double-click's first (see `SplitClick`).
+            VGesture::Points { moved: false, split: Some(_), .. } if sc.is_some_and(|sc| sc.state == SplitState::Pressed) => {
+                self.tool.split_click = sc.map(|sc| SplitClick { state: SplitState::Released, ..sc });
+            }
             VGesture::Points { verts, others, moved, split, click_clears, .. } => {
                 if moved || split.is_some() {
                     if let ([v], None) = (verts.as_slice(), split)

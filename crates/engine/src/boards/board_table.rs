@@ -24,7 +24,8 @@ use std::collections::BTreeSet;
 
 use figcraft_color::{Color, Paint};
 use figcraft_doc::{
-    AutoLayout, BoardItem, Constraints, Document, HConstraint, LayoutMode, Node, NodeId, NodeKind, Sizing, StrokeAlign, TextAlignH, VConstraint,
+    AutoLayout, BoardItem, Constraints, Document, HConstraint, LayoutMode, Node, NodeId, NodeKind, Sizing, StrokeAlign, TABLE_CELL_PAD as CELL_PAD,
+    TABLE_GRID as GRID, TABLE_HEADER as HEADER, TABLE_LINE_W as LINE_W, TABLE_MIN_CELL, TextAlignH, VConstraint,
 };
 use figcraft_geom::{Affine, Point};
 use serde_json::{Value, json};
@@ -40,19 +41,14 @@ pub const MAX_ROWS: usize = 50;
 pub const MAX_COLUMNS: usize = 20;
 /// A new column's width, and a cell's height before its text is measured.
 const CELL_W: f64 = 160.0;
-const CELL_H: f64 = 40.0;
+const CELL_H: f64 = TABLE_MIN_CELL;
 /// The least a cell is wide or tall (FigJam's is about 52).
-pub(crate) const MIN_CELL: f64 = CELL_H;
+pub(crate) const MIN_CELL: f64 = TABLE_MIN_CELL;
 /// The most a resize may ask one row to be tall or one column to be wide.
 const MAX_CELL: f64 = 100_000.0;
 /// How near a column or row border (screen pixels) a press takes it.
 const BORDER_PX: f64 = 4.0;
-/// Room around a cell's text: [top, right, bottom, left].
-const CELL_PAD: [f64; 4] = [10.0, 12.0, 10.0, 12.0];
 const TEXT_SIZE: f64 = 14.0;
-const LINE_W: f64 = 1.0;
-const GRID: Color = Color::from_rgb8_const(0xCF, 0xCB, 0xC4);
-const HEADER: Color = Color::from_rgb8_const(0xF1, 0xEF, 0xEB);
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![

@@ -1133,7 +1133,6 @@ name = "Polski"
 "Recent" = "Ostatnie"
 "Recent files" = "Ostatnie pliki"
 "Recents" = "Ostatnie"
-"Recovered {n} unsaved files after the app quit unexpectedly: save them to keep them" = { one = "Odzyskano niezapisany plik po nieoczekiwanym zamknięciu programu: zapisz go, aby go zachować", few = "Odzyskano {n} niezapisane pliki po nieoczekiwanym zamknięciu programu: zapisz je, aby je zachować", many = "Odzyskano {n} niezapisanych plików po nieoczekiwanym zamknięciu programu: zapisz je, aby je zachować", other = "Odzyskano {n} niezapisanych plików po nieoczekiwanym zamknięciu programu: zapisz je, aby je zachować" }
 "Rectangle" = "Prostokąt"
 "Rectangles" = "Prostokąty"
 "Red" = "Czerwony"

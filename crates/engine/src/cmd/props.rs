@@ -958,7 +958,7 @@ fn apply_sizing(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) -
 fn apply_meta(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) -> Result<bool> {
     match k {
         "grids" | "layoutGrids" => doc.get_mut(id)?.grids = serde_json::from_value(snake(v)).map_err(|e| bad(cmd, format!("grids: {e}")))?,
-        "exports" | "exportSettings" => doc.get_mut(id)?.exports = serde_json::from_value(snake(v)).map_err(|e| bad(cmd, format!("exports: {e}")))?,
+        "exports" | "exportSettings" => doc.get_mut(id)?.exports = exports_of(cmd, v)?,
         "interactions" => doc.get_mut(id)?.interactions = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("interactions: {e}")))?,
         "overflow" => doc.get_mut(id)?.overflow = enum_of(v).ok_or_else(|| bad(cmd, "overflow: none|horizontal|vertical|both"))?,
         "scrollPosition" => doc.get_mut(id)?.scroll_position = enum_of(v).ok_or_else(|| bad(cmd, "scrollPosition: scrolls|fixed|sticky"))?,
@@ -966,6 +966,22 @@ fn apply_meta(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) -> 
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+/// Export settings as `exports` sets them. A PDF's `outputIntent` turns `cmyk` on, as in
+/// `export.add`; with `cmyk: false` beside it the setting is refused.
+fn exports_of(cmd: &str, v: &Value) -> Result<Vec<figcraft_doc::ExportSetting>> {
+    let mut exports: Vec<figcraft_doc::ExportSetting> = serde_json::from_value(snake(v)).map_err(|e| bad(cmd, format!("exports: {e}")))?;
+    for (setting, raw) in exports.iter_mut().zip(v.as_array().into_iter().flatten()) {
+        if !setting.print.output_intent {
+            continue;
+        }
+        if raw.get("print").and_then(|p| p.get("cmyk")) == Some(&Value::Bool(false)) {
+            return Err(bad(cmd, "exports: outputIntent needs cmyk (CMYK colour)"));
+        }
+        setting.print.cmyk = true;
+    }
+    Ok(exports)
 }
 
 /// The `text` properties of `apply`; `false` when `k` is not one of them.

@@ -1160,7 +1160,6 @@ status = "draft — needs native review"
 "Recent" = "الأخيرة"
 "Recent files" = "الملفات الأخيرة"
 "Recents" = "الأخيرة"
-"Recovered {n} unsaved files after the app quit unexpectedly: save them to keep them" = { other = "استُعيدت ملفات غير محفوظة بعد إغلاق التطبيق المفاجئ، عددها {n}؛ احفظها للاحتفاظ بها" }
 "Rectangle" = "مستطيل"
 "Rectangles" = "مستطيلات"
 "Red" = "أحمر"

@@ -4,7 +4,7 @@
 //! background requests the browser can send.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use figcraft_collab::message::{
@@ -444,6 +444,28 @@ fn a_library_check_runs_in_order_and_answers_only_its_fetches() {
     assert_eq!(replies.len(), 2, "{events:#?}");
     assert!(replies[0].is_err());
     assert!(matches!(replies[1], Ok(LibraryReply::Empty)));
+}
+
+/// A check whose last request is a report hands the UI nothing at the end, yet wakes it once the
+/// way is clear for the next check: a fetch a library notice queued behind it goes on that frame.
+#[test]
+fn a_library_check_ending_in_a_report_still_wakes_the_ui() {
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let w = wakes.clone();
+    let inbox = Inbox::new(Arc::new(move || {
+        w.fetch_add(1, Ordering::SeqCst);
+    }));
+    let jobs = vec![(link(), LibraryReq::ReportDetached(Detached::default()))];
+    let fetching = Arc::new(AtomicBool::new(true));
+    let t0 = Instant::now();
+    let mut d = Driver::asking(Script::default(), config(), exchange::libraries(jobs.into(), fetching.clone()), inbox.clone(), t0);
+    d.opened(t0);
+    say(&mut d, &library(LibraryReply::Ready { access: Access::View }), t0);
+    let before = wakes.load(Ordering::SeqCst);
+    say(&mut d, &library(LibraryReply::Noted), t0);
+    assert!(!fetching.load(Ordering::SeqCst) && d.done());
+    assert!(inbox.drain().is_empty(), "a report's answer isn't handed over");
+    assert!(wakes.load(Ordering::SeqCst) > before, "the UI is woken once the check is over");
 }
 
 /// A fetch's answer reaches the UI as it comes, not at the end of the check: a report after it

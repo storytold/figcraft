@@ -147,7 +147,7 @@ const DOCUMENT_TOOLS: &[&str] = &[
 pub fn tool_definitions() -> Vec<Value> {
     let mut tools = tools();
     let document = id_schema(
-        "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front",
+        "The open file to act on: its `id` (from run_command doc.list, or the `document` open_file and inspect_document return), its link as the user copies it from a tab (figcraft://file/{id}) or its path. Default: the file in front. Reads and edits keep the front tab; explicit file/tab switches and proto.present/proto.preview show the requested file. With an attached app, a screenshot of the window needs the file in front",
     );
     for t in &mut tools {
         if t.get("name").and_then(Value::as_str).is_some_and(|n| DOCUMENT_TOOLS.contains(&n))
@@ -361,7 +361,7 @@ fn tools() -> Vec<Value> {
         tool(
             "export",
             "Export",
-            "Export layers (default: the selection, else every top-level layer of the current page) as png, jpg, svg, webp, pdf or xml (an Android Vector Drawable, with `warnings` for what it changed or left out, per `vdCompat`) at `scale`, or the whole file as `fig` (experimental: written from public format knowledge, with `warnings` for what was left out; other apps may not open every file) (PDF: with `bleed`, `cropMarks`, `bleedMarks` and `cmyk` for print; options `contentsOnly`, `includeBoundingBox`, and for SVG `svgOutlineText`, `svgIdAttribute`, `svgSimplifyStroke`; for XML `svgIdAttribute` and `vdCompat`; for png, jpg and webp `colorProfile`). With `path` the file is written there (absolute path recommended) and the result says where. Without `path`: png/jpg/webp come back as an image content block, svg as text, xml as text followed by `{format, warnings}`, other formats as base64 `data`.",
+            "Export layers (default: the selection, else every top-level layer of the current page) as png, jpg, svg, webp, pdf or xml (an Android Vector Drawable, with `warnings` for what it changed or left out, per `vdCompat`) at `scale`, or the whole file as `fig` (experimental: written from public format knowledge, with `warnings` for what was left out; other apps may not open every file) (PDF: with `bleed`, `cropMarks`, `bleedMarks`, `cmyk` and `outputIntent` for print; options `contentsOnly`, `includeBoundingBox`, and for SVG `svgOutlineText`, `svgIdAttribute`, `svgSimplifyStroke`; for XML `svgIdAttribute` and `vdCompat`; for png, jpg and webp `colorProfile`). With `path` the file is written there (absolute path recommended) and the result says where. Without `path`: png/jpg/webp come back as an image content block, svg as text, xml as text followed by `{format, warnings}`, other formats as base64 `data`.",
             obj(
                 json!({
                     "ids": ids_schema("Layers to export (several are composited into one image)"),
@@ -373,6 +373,7 @@ fn tools() -> Vec<Value> {
                     "cropMarks": boolean("PDF: crop marks"),
                     "bleedMarks": boolean("PDF: bleed marks"),
                     "cmyk": boolean("PDF: CMYK colour instead of RGB"),
+                    "outputIntent": boolean("PDF: CMYK colour (turns `cmyk` on) with the profile of its conversion as the file's output intent, so viewers and print software know which colours the CMYK stands for"),
                     "contentsOnly": boolean("Only the layers themselves (default true); false also draws every other layer that shows in their area"),
                     "includeBoundingBox": boolean("Export the layers' own boxes, cutting off shadows and outside strokes (default false)"),
                     "svgOutlineText": boolean("SVG: text as outlines (default true); false keeps `<text>` elements"),
@@ -440,6 +441,7 @@ fn tools() -> Vec<Value> {
                     "alt": boolean("Alt/Option held"),
                     "cmd": boolean("Cmd (macOS) / Ctrl held"),
                     "ctrl": boolean("Ctrl held (the Control key on macOS)"),
+                    "space": boolean("Space held: moved layers keep their parent instead of going into the frame under the pointer"),
                     "pressure": num("Pen pressure 0-1 (the Pencil records it as the stroke's width profile; a drag starts with it)"),
                     "pressureTo": num("Pen pressure 0-1 at a drag's end (interpolated along it)"),
                 }),
@@ -1264,6 +1266,7 @@ fn export(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, Str
         "cropMarks",
         "bleedMarks",
         "cmyk",
+        "outputIntent",
         "contentsOnly",
         "includeBoundingBox",
         "svgOutlineText",
@@ -1374,8 +1377,8 @@ fn save_file(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, 
     exec(b, "file.save", params).map(|v| ToolResult::json(&v))
 }
 
-fn mods(a: &Map<String, Value>, out: &mut Map<String, Value>) -> Result<(), String> {
-    for k in ["shift", "alt", "cmd", "ctrl"] {
+fn mods(a: &Map<String, Value>, out: &mut Map<String, Value>, keys: &[&str]) -> Result<(), String> {
+    for &k in keys {
         match a.get(k) {
             None | Some(Value::Null) => {}
             Some(Value::Bool(x)) => {
@@ -1411,7 +1414,8 @@ fn pointer(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, St
             p.insert(k.into(), json!(v.clamp(0.0, 1.0)));
         }
     }
-    mods(a, &mut p)?;
+    // Space held while moving layers keeps them in their parent.
+    mods(a, &mut p, &["shift", "alt", "cmd", "ctrl", "space"])?;
     b.call("ui.pointer", Value::Object(p)).map(|v| ToolResult::json(&v))
 }
 
@@ -1419,7 +1423,7 @@ fn key(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<ToolResult, String
     let k = req_s(a, "key")?;
     let mut p = Map::new();
     p.insert("key".into(), json!(k));
-    mods(a, &mut p)?;
+    mods(a, &mut p, &["shift", "alt", "cmd", "ctrl"])?;
     b.call("ui.key", Value::Object(p)).map(|v| ToolResult::json(&v))
 }
 

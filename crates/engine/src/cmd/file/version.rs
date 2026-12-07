@@ -14,6 +14,11 @@ pub const MAX_AUTOSAVES: usize = 20;
 /// `version.autosave`: a checkpoint of a document with unsaved changes since the last version.
 pub(super) fn autosave(s: &mut Session, _: &Value) -> Result<Value> {
     let auto_save = s.prefs.auto_save;
+    // A vector edit click that may still be a double-click's first shows a point that may not
+    // stay: the checkpoint waits for it (`deferred`), and the app asks again.
+    if s.click_pending_in(s.ds()?.uid) {
+        return Ok(json!({"saved": false, "deferred": true}));
+    }
     let ds = s.ds_mut()?;
     // A file that saves itself is rarely unsaved: edits since it was opened count then.
     let edited = ds.is_dirty() || (auto_save && !ds.history.undo.is_empty());

@@ -17,7 +17,7 @@ use crate::i18n::{tr, tr_noop, trf, trn};
 use crate::icons::{self, Icon};
 use crate::right::{common, menu_popup, menu_row, row};
 use crate::theme::{Tokens, regular};
-use crate::widgets::{self, FIELD_H};
+use crate::widgets::{self, FIELD_H, FieldEdit, Lead};
 
 /// Re-render the preview at most this often (seconds) while the document changes.
 const PREVIEW_REFRESH: f64 = 0.3;
@@ -89,7 +89,7 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, sel: &[NodeId
 }
 
 /// One export setting: size (typed or picked; images only, SVG and PDF are vector), suffix,
-/// format, advanced options and remove; a PDF's print settings under it. `text`: every layer in
+/// format, advanced options and remove; a PDF's print settings or a JPG's quality under it. `text`: every layer in
 /// `ids` is a text layer; `file`: the document's color profile. Returns whether the user
 /// interacted with this row (to focus its preview).
 fn setting_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &ExportSetting, text: bool, file: ColorProfile) -> bool {
@@ -157,7 +157,36 @@ fn setting_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &Expo
     if e.format == ExportFormat::Pdf {
         print_row(app, ui, ids, i, &e.print);
     }
+    if e.format == ExportFormat::Jpg && quality_row(app, ui, ids, i, e.quality()) {
+        active = true;
+    }
     active
+}
+
+/// A JPG setting's quality: a field from 1 to 100 (`quality`, the setting's own made safe). A typed
+/// value or a finished scrub sets it, rounded and clamped, as one step. Returns whether it changed.
+fn quality_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, quality: u8) -> bool {
+    let t = Tokens::get(ui.ctx());
+    let mut changed = false;
+    row(ui, 26.0, |ui| {
+        widgets::label(ui, tr("Quality"), t.text_secondary);
+        let w = (ui.available_width() - 4.0).max(48.0);
+        if let Some(FieldEdit::Set(v) | FieldEdit::Scrub(v, true)) =
+            widgets::number_field(ui, Id::unique(("export_quality", i)), Lead::Named(tr("Quality")), Some(f64::from(quality)), "", w, 1.0)
+            && let Some(q) = clamp_quality(v)
+            && q != quality
+        {
+            app.run("export.update", json!({"ids": ids, "index": i, "quality": q}));
+            changed = true;
+        }
+    });
+    changed
+}
+
+/// A typed or scrubbed quality as the setting takes it: a whole number from 1 to 100 (None for
+/// what isn't a number).
+fn clamp_quality(v: f64) -> Option<u8> {
+    v.is_finite().then(|| v.round().clamp(1.0, 100.0) as u8)
 }
 
 /// What a format's short label doesn't say ("XML" is an Android Vector Drawable), for its tooltip.
@@ -268,7 +297,11 @@ fn print_summary(p: &PrintSettings) -> String {
     if p.bleed_marks && p.bleed() > 0.0 {
         parts.push(tr("bleed marks").to_string());
     }
-    parts.push(if p.cmyk { "CMYK" } else { "RGB" }.to_string());
+    parts.push(match (p.cmyk, p.writes_output_intent()) {
+        (true, true) => tr("CMYK with its profile").to_string(),
+        (true, false) => "CMYK".to_string(),
+        _ => "RGB".to_string(),
+    });
     if p.bleed() <= 0.0 && !p.marks() {
         parts.push(tr("no bleed").to_string());
     }
@@ -278,7 +311,8 @@ fn print_summary(p: &PrintSettings) -> String {
 }
 
 /// PDF print options: bleed (typed with a unit: "3 mm", "0.125 in", "9 pt"; anything else keeps
-/// the bleed), crop and bleed marks, CMYK colour. Returns the options when one changed.
+/// the bleed), crop and bleed marks, CMYK colour and, with CMYK, its profile embedded as the
+/// output intent. Returns the options when one changed.
 pub(crate) fn print_options(ui: &mut Ui, id: Id, p: &PrintSettings) -> Option<PrintSettings> {
     let t = Tokens::get(ui.ctx());
     let mut next = *p;
@@ -297,15 +331,22 @@ pub(crate) fn print_options(ui: &mut Ui, id: Id, p: &PrintSettings) -> Option<Pr
             *on = !*on;
         }
     }
+    if next.cmyk && widgets::checkbox(ui, next.output_intent, tr("Embed CMYK profile")) {
+        next.output_intent = !next.output_intent;
+    }
+    // Turning CMYK off drops its profile too.
+    if p.cmyk && !next.cmyk {
+        next.output_intent = false;
+    }
     if p.bleed_marks && p.bleed() <= 0.0 {
         widgets::label(ui, tr("Bleed marks need a bleed"), t.text_secondary);
     }
     (next != *p).then_some(next)
 }
 
-/// Print options as command params (`bleed`, `cropMarks`, `bleedMarks`, `cmyk`).
+/// Print options as command params (`bleed`, `cropMarks`, `bleedMarks`, `cmyk`, `outputIntent`).
 pub(crate) fn print_params(p: &PrintSettings) -> Value {
-    json!({"bleed": p.bleed(), "cropMarks": p.crop_marks, "bleedMarks": p.bleed_marks, "cmyk": p.cmyk})
+    json!({"bleed": p.bleed(), "cropMarks": p.crop_marks, "bleedMarks": p.bleed_marks, "cmyk": p.cmyk, "outputIntent": p.writes_output_intent()})
 }
 
 /// `file.export` params for `setting`: its size, format and options (PDF: its print options).

@@ -142,7 +142,21 @@ impl FigApp {
     /// and stop fencing the system clipboard. Only the viewport whose batch this frame took acts.
     pub(crate) fn end_input_frame(&mut self, ctx: &egui::Context) {
         if self.applied_frame != Some(ctx.viewport_id()) {
+            // Only the viewport the click was sent to counts its frames down: another window's
+            // frames don't end it early.
+            if self.applied_frame.is_none() && !ctx.will_discard() {
+                let here = ctx.viewport_id();
+                for (_, left) in self.synthetic_tails.iter_mut().filter(|(viewport, _)| *viewport == here) {
+                    *left = left.saturating_sub(1);
+                }
+                self.synthetic_tails.retain(|(_, left)| *left > 0);
+            }
             return;
+        }
+        if self.applied_input.as_ref().is_some_and(|events| events.iter().any(|e| matches!(e, egui::Event::PointerButton { .. }))) {
+            let here = ctx.viewport_id();
+            self.synthetic_tails.retain(|(viewport, _)| *viewport != here);
+            self.synthetic_tails.push((here, 2));
         }
         self.applied_input = None;
         if ctx.will_discard() {
@@ -164,17 +178,30 @@ impl FigApp {
         self.clock.now()
     }
 
+    /// Keep the preferences now ([`Services::save_prefs`](crate::Services::save_prefs)); when they
+    /// couldn't be kept, say so and why.
+    pub fn save_prefs(&mut self) {
+        self.services.save_prefs(&self.session.prefs);
+        if let Some(why) = self.services.prefs_not_saved() {
+            self.toast(i18n::trf("Preferences weren't saved: {why}", &[("why", &why)]));
+        }
+    }
+
     pub fn toast(&mut self, msg: impl Into<String>) {
         let msg = msg.into();
         self.ui.notices.push(&msg, figcraft_engine::cmd::comment::now_secs());
         self.ui.toast = Some((msg, ToastClock::Raised));
     }
 
-    /// Say that `n` documents left unsaved by a crash were opened again from recovery copies.
+    /// Say that `n` documents left unsaved by a crash, or kept by a quit that doesn't ask
+    /// (Preferences ▸ Keep unsaved files when quitting), were opened again from recovery copies.
     pub fn note_recovered(&mut self, n: usize) {
-        if n > 0 {
-            self.toast(i18n::trn("Recovered {n} unsaved files after the app quit unexpectedly: save them to keep them", n, &[]));
+        if n == 0 {
+            return;
         }
+        // The copies may be a crash's or a quit's that kept them, whatever the preference says now:
+        // the message doesn't say which.
+        self.toast(i18n::trn("Reopened {n} unsaved files from the app's last run: save them to keep them", n, &[]));
     }
 
     /// Set the widths asked for this window's side panels (within their limits); the main
@@ -370,6 +397,12 @@ impl FigApp {
         if matches!(clock, ToastClock::Since(_)) {
             repaint_in(ctx, left);
         }
+        Self::draw_toast(ctx, msg);
+    }
+
+    /// Draw a toast saying `msg` at the bottom centre of the window `ctx` draws in (the main
+    /// window, or another OS window from inside its viewport).
+    pub(crate) fn draw_toast(ctx: &egui::Context, msg: String) {
         let screen = ctx.content_rect();
         egui::Area::new(egui::Id::unique("toast"))
             .fixed_pos(egui::pos2(screen.center().x, screen.max.y - 96.0))

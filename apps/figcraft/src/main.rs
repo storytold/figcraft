@@ -522,7 +522,7 @@ fn main() -> eframe::Result {
     } else {
         fig.set_startup_update_check(true);
     }
-    let own_roots = roots.is_some();
+    let own_roots = roots.clone();
     let files = file_watch::Watch::start(wake(&ctx_slot), roots.clone());
     fig.automation_roots = roots;
     fig.ui.home = offered;
@@ -644,15 +644,16 @@ fn main() -> eframe::Result {
                 graphics.opened(&state.adapter.get_info())?;
             }
             with_app(|fig| fig.services.set_egui_context(&cc.egui_ctx));
-            // Agents in the open window, through the ArtCraft Launcher's switch: not in a Nightly,
-            // which never opens the control channel; a window started with `--control` keeps that
-            // channel for the whole run and takes no agents through the switch.
+            // Agents in the open window, through the person's consent in Preferences or, with the
+            // suite's AI-MCP flag, the ArtCraft Launcher's switch: not in a Nightly, which never
+            // opens the control channel; a window started with `--control` keeps that channel for
+            // the whole run and takes no agents through the link.
             if !nightly {
                 let ctx = cc.egui_ctx.clone();
                 let switch = agents::switch(move || ctx.request_repaint());
                 with_app(|fig| {
                     let sink = agents::Sink { queue: agent_queue.clone(), ctx: agent_slot.clone(), events: fig.session.events.clone() };
-                    let link = agents::link(services::config_dir(), switch, own_roots, sink);
+                    let link = agents::link(services::config_dir(), switch, own_roots.clone(), sink);
                     fig.agents = Some(match control_port {
                         Some(p) => link.launched_with_control(p),
                         None => link,

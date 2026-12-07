@@ -1,0 +1,91 @@
+//! Video triggers and actions, and a video fill's playback options: what the commands take and
+//! refuse, and that the options are saved. The player's side is `ui-egui`'s `present/media_tests`.
+
+use figcraft_color::{ImageScaleMode, Paint, PaintKind};
+use figcraft_doc::NodeId;
+use serde_json::{Value, json};
+
+use crate::Session;
+use crate::params::id_of;
+
+fn ex(s: &mut Session, cmd: &str, p: Value) -> Value {
+    s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"))
+}
+
+fn rect(s: &mut Session, x: f64) -> NodeId {
+    id_of(&ex(s, "shape.rectangle", json!({"x": x, "y": 0, "width": 32, "height": 32}))["id"]).unwrap()
+}
+
+/// A session with a layer filled with a short video and a plain layer.
+fn setup() -> (Session, NodeId, NodeId) {
+    let mut s = Session::new();
+    let (video, plain) = (rect(&mut s, 0.0), rect(&mut s, 100.0));
+    let bytes = figcraft_format::video::test_clip(&[30, 220, 120]).unwrap();
+    let doc = s.doc_mut().unwrap();
+    let (hash, ..) = figcraft_format::add_image(doc, bytes).unwrap();
+    doc.get_mut(video).unwrap().fills = vec![Paint::image(hash, ImageScaleMode::Fill)];
+    (s, video, plain)
+}
+
+#[test]
+fn video_triggers_and_actions_need_a_video_and_seconds_it_can_reach() {
+    let (mut s, video, plain) = setup();
+    let play = json!({"type": "video", "dest": video, "op": "play"});
+    ex(&mut s, "proto.interaction.add", json!({"id": video, "trigger": {"type": "afterVideoEnds"}, "action": play}));
+    ex(&mut s, "proto.interaction.add", json!({"id": plain, "action": {"type": "video", "dest": video, "op": "skipForward", "secs": 5}}));
+    let refused = [
+        ("a video trigger on a layer without a video", json!({"id": plain, "trigger": {"type": "afterVideoEnds"}, "action": play})),
+        ("a time before the start", json!({"id": video, "trigger": {"type": "videoTime", "secs": -1}, "action": play})),
+        ("a video action on a layer without a video", json!({"id": video, "action": {"type": "video", "dest": plain, "op": "pause"}})),
+        ("a skip of negative seconds", json!({"id": video, "action": {"type": "video", "dest": video, "op": "skipBackward", "secs": -2}})),
+        ("a skip past a day", json!({"id": video, "action": {"type": "video", "dest": video, "op": "skipTo", "secs": 1e9}})),
+        ("an op that doesn't exist", json!({"id": video, "action": {"type": "video", "dest": video, "op": "rewind"}})),
+    ];
+    for (what, p) in refused {
+        assert!(s.execute("proto.interaction.add", &p).is_err(), "{what} is refused");
+    }
+    // Editing an interaction onto a video trigger checks the layer too.
+    assert!(s.execute("proto.interaction.set", &json!({"id": plain, "index": 0, "trigger": {"type": "videoTime", "secs": 1}})).is_err());
+    assert!(
+        s.execute("proto.action.set", &json!({"id": plain, "index": 0, "path": [0], "action": {"type": "video", "dest": plain, "op": "play"}}))
+            .is_err()
+    );
+}
+
+#[test]
+fn playback_options_are_saved_and_say_no_sound_is_played() {
+    let (mut s, video, plain) = setup();
+    let first = ex(&mut s, "proto.videoPlayback", json!({"id": video}));
+    assert_eq!((first["autoplay"].clone(), first["loop"].clone(), first["sound"].clone()), (json!(true), json!(true), json!(false)));
+    let set = ex(&mut s, "proto.videoPlayback", json!({"id": video, "autoplay": false, "loop": false, "mute": false}));
+    assert_eq!(set["sound"], json!(false), "unmuted still plays no sound, and says so");
+    assert!(set["note"].as_str().is_some_and(|n| n.contains("without sound")));
+    assert!(s.execute("proto.videoPlayback", &json!({"id": plain, "loop": false})).is_err(), "a layer without a video is refused");
+    assert!(s.execute("proto.videoPlayback", &json!({"id": video, "loop": "sometimes"})).is_err());
+
+    let text = figcraft_format::to_json(s.doc().unwrap()).unwrap().to_string();
+    let (back, _) = figcraft_format::from_json(&text).unwrap();
+    let PaintKind::Image(img) = &back.node(video).unwrap().fills[0].kind else { panic!("an image fill") };
+    assert!(!img.video.autoplay && !img.video.looping && !img.video.muted, "the options survive a save: {:?}", img.video);
+    // A file saved before the options existed (no `video` key) plays as it did: on, looping, muted.
+    let old = text.replace(r#","video":{"autoplay":false,"loop":false,"muted":false}"#, "");
+    assert_ne!(old, text, "the saved options are where this test expects them");
+    let (old, _) = figcraft_format::from_json(&old).unwrap();
+    let PaintKind::Image(img) = &old.node(video).unwrap().fills[0].kind else { panic!("an image fill") };
+    assert!(img.video.autoplay && img.video.looping && img.video.muted);
+}
+
+#[test]
+fn reading_playback_options_leaves_the_document_and_its_history_alone() {
+    let (mut s, video, _) = setup();
+    ex(&mut s, "proto.videoPlayback", json!({"id": video, "loop": false}));
+    assert_eq!(ex(&mut s, "edit.undo", json!({}))["undone"], json!(true));
+    let before: *const _ = s.doc().unwrap();
+    let read = ex(&mut s, "proto.videoPlayback", json!({"id": video}));
+    assert_eq!(read["loop"], json!(true), "it reads the options as they are");
+    assert!(std::ptr::eq(before, s.doc().unwrap()), "a read keeps the same document");
+    assert_eq!(ex(&mut s, "edit.redo", json!({}))["redone"], json!(true), "the redo is still there");
+    assert_eq!(ex(&mut s, "proto.videoPlayback", json!({"id": video}))["loop"], json!(false));
+    assert_eq!(ex(&mut s, "edit.undo", json!({}))["undone"], json!(true), "and reads added no undo step of their own");
+    assert_eq!(ex(&mut s, "proto.videoPlayback", json!({"id": video}))["loop"], json!(true));
+}

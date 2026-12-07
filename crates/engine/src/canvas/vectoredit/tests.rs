@@ -670,6 +670,52 @@ fn eraser_strokes_cut_paths_in_one_step() {
 }
 
 #[test]
+fn a_long_eraser_stroke_over_a_detailed_path_cuts_only_where_it_crossed() {
+    // A closed path of many short segments (a circle at (200, 200), radius 150), and strokes of
+    // many moves straight across it (#3107: a long stroke over a detailed path stalled).
+    let ring: Vec<[f64; 2]> = (0..200)
+        .map(|k| {
+            let a = f64::from(k) / 200.0 * std::f64::consts::TAU;
+            [200.0 + 150.0 * a.cos(), 200.0 + 150.0 * a.sin()]
+        })
+        .collect();
+    // A stroke of `moves` 2-pixel moves from (30, 200) to the right: the session, the layer, its
+    // network before, and the eraser's work (segments checked, segments sampled).
+    let stroke = |moves: u32| {
+        let mut s = Session::new();
+        let r = ex(&mut s, "vector.create", json!({"points": ring, "closed": true}));
+        let id = crate::params::id_of(&r["id"]).unwrap();
+        ex(&mut s, "vector.edit.begin", json!({"id": id}));
+        ex(&mut s, "vector.edit.tool", json!({"tool": "eraser"}));
+        let before = net(&s, id);
+        ops::ERASE_WORK.with(|w| w.set((0, 0)));
+        s.pointer(&ev(PointerKind::Down, 30.0, 200.0)).unwrap();
+        for k in 1..=moves {
+            s.pointer(&ev(PointerKind::Move, 30.0 + 2.0 * f64::from(k), 200.0)).unwrap();
+        }
+        s.pointer(&ev(PointerKind::Up, 30.0 + 2.0 * f64::from(moves), 200.0)).unwrap();
+        (s, id, before, ops::ERASE_WORK.with(std::cell::Cell::get))
+    };
+    // Half the stroke (across the left side only), then all of it (across both sides).
+    let (_, _, _, half) = stroke(85);
+    let (mut s, id, before, full) = stroke(170);
+    assert!(full.0 < 3 * half.0, "a stroke twice as long checks about twice the segments, not four times: {half:?} {full:?}");
+    assert!(full.1 * 10 < full.0, "only segments within the brush's reach are sampled: {full:?}");
+    let page_points = |s: &Session| -> Vec<Point> {
+        let w = s.doc().unwrap().world_transform(id);
+        net(s, id).vertices.iter().map(|v| w * v.point()).collect()
+    };
+    let far = |pts: &[Point]| pts.iter().filter(|p| (p.y - 200.0).abs() > 20.0).count();
+    let far_before = ring.iter().filter(|p| (p[1] - 200.0).abs() > 20.0).count();
+    let after = page_points(&s);
+    assert!(after.iter().all(|p| (p.y - 200.0).abs() >= 7.9), "nothing left under the stroke at either crossing");
+    assert_eq!(far(&after), far_before, "the rest of the path is untouched");
+    assert!(net(&s, id).segments.len() < before.segments.len(), "the stroke cut through both sides");
+    s.undo().unwrap();
+    assert_eq!(net(&s, id), before, "the whole stroke is one undo step");
+}
+
+#[test]
 fn a_segment_shows_its_midpoint_and_a_press_adds_a_point_there() {
     let mut s = Session::new();
     let id = rect(&mut s);

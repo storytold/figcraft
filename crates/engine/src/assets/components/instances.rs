@@ -411,7 +411,9 @@ pub(super) fn sync_instance_from(doc: &mut Document, inst: NodeId, before: Optio
     let capped = if rescale { capped_frost(doc, inst, 1.0 / factor) } else { Vec::new() };
     if rescale {
         let snapshot = was.is_none().then(|| doc.clone());
-        let _ = crate::cmd::arrange::scale_node(doc, inst, 1.0 / factor);
+        if let Err(e) = crate::cmd::arrange::scale_node(doc, inst, 1.0 / factor) {
+            log::debug!("instance {inst:?}: couldn't scale it down before the rebuild: {e}");
+        }
         if let Some(shown) = was.or(snapshot.as_ref()) {
             drop_scale_overrides(doc, inst, shown);
         }
@@ -420,7 +422,9 @@ pub(super) fn sync_instance_from(doc: &mut Document, inst: NodeId, before: Optio
     sync_instance_depth(doc, inst, 0, BTreeMap::new(), before);
     restore_slot_content(doc, kept);
     if rescale {
-        let _ = crate::cmd::arrange::scale_node(doc, inst, factor);
+        if let Err(e) = crate::cmd::arrange::scale_node(doc, inst, factor) {
+            log::debug!("instance {inst:?}: couldn't scale it back after the rebuild: {e}");
+        }
         if let Some(n) = doc.node_mut(inst) {
             n.scale_factor = stored;
         }
@@ -555,7 +559,10 @@ fn restore_slot_content(doc: &mut Document, kept: Vec<(NodeId, Vec<Node>)>) {
         let ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
         for n in nodes {
             // Pre-order: every parent is back before its children.
-            let _ = insert_linked(doc, n);
+            let id = n.id;
+            if let Err(e) = insert_linked(doc, n) {
+                log::debug!("slot content {id:?} couldn't come back: {e}");
+            }
         }
         // Never leave links to a layer that couldn't come back.
         for id in ids.into_iter().chain([slot]) {

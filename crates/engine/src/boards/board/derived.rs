@@ -1,4 +1,4 @@
-use figcraft_doc::RouteEnd;
+use figcraft_doc::{RouteEnd, stamp_target_of};
 
 use super::items::shape_padding;
 use super::{
@@ -16,6 +16,7 @@ pub(crate) fn settle_text(doc: &mut Document, before: &Document, touched: &BTree
     }
     crate::board_table::settle_resize(doc, before, touched);
     super::code::settle_code(doc, touched);
+    super::tape::settle_tape(doc, before, touched);
     for &id in touched {
         let Some(n) = doc.node(id) else { continue };
         if let Some(BoardItem::Shape { shape }) = n.board
@@ -112,10 +113,7 @@ pub(crate) fn settle_stamps(doc: &mut Document, before: &Document, touched: &BTr
         let moved_itself = touched.contains(&id) && before.node(id).zip(doc.node(id)).is_some_and(|(b, n)| b.transform != n.transform);
         let gone = on.is_some_and(|t| !doc.contains(t) || doc.page_of(t) != doc.page_of(id));
         let now = if moved_itself {
-            match (doc.page_of(id), doc.world_bounds(id)) {
-                (Some(page), Some(b)) => stamp_target(doc, page, b.center(), Some(id)),
-                _ => None,
-            }
+            doc.world_bounds(id).and_then(|b| stamp_target_of(doc, id, b.center()))
         } else if gone {
             None
         } else {
@@ -132,20 +130,9 @@ pub(crate) fn settle_stamps(doc: &mut Document, before: &Document, touched: &BTr
     }
 }
 
-/// The object a stamp at `p` on `page` sits on: the topmost layer of the page whose box holds `p`,
-/// other than stamps, connectors and their labels, ink and `except`.
-pub(crate) fn stamp_target(doc: &Document, page: NodeId, p: Point, except: Option<NodeId>) -> Option<NodeId> {
-    let top = doc.node(page)?.children.clone();
-    top.into_iter().rev().filter(|c| Some(*c) != except).find(|c| {
-        let takes = doc.node(*c).is_some_and(|n| {
-            n.visible && !matches!(n.board, Some(BoardItem::Stamp { .. } | BoardItem::Connector(_) | BoardItem::Label { .. } | BoardItem::Ink))
-        });
-        takes && doc.world_bounds(*c).is_some_and(|b| b.contains(p))
-    })
-}
-
 /// Stamp `id` follows object `on` from where it was in `before`: its centre goes where the object's
-/// move takes it (the stamp itself neither turns nor scales).
+/// move takes it (the stamp itself neither turns nor scales). Where it is taken from is its centre
+/// in `before`, so a move it already made with a layer holding both (a section) isn't made twice.
 fn carry(doc: &mut Document, before: &Document, id: NodeId, on: NodeId) {
     // One inside its object (dropped into it before objects stopped taking layers in) already
     // moves with it.
@@ -154,7 +141,8 @@ fn carry(doc: &mut Document, before: &Document, id: NodeId, on: NodeId) {
     }
     let (was, is) = (before.world_transform(on), doc.world_transform(on));
     let Some(c) = doc.world_bounds(id).map(|b| b.center()) else { return };
-    let d = is * (was.inverse() * c) - c;
+    let from = before.world_bounds(id).map_or(c, |b| b.center());
+    let d = is * (was.inverse() * from) - c;
     if !(d.x.is_finite() && d.y.is_finite()) || d.hypot() <= 1e-9 {
         return;
     }

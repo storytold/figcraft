@@ -412,7 +412,9 @@ fn keys(app: &mut FigApp, ctx: &Context) {
         focused.is_some_and(|f| widget.is_some_and(|w| app.ui.nav.region_at(w.rect.center()) == Some(region)) && Some(f) != app.ui.nav.last.canvas);
     match region {
         Region::Toolbar if in_region => {
-            for (k, step) in [(Key::ArrowLeft, -1), (Key::ArrowRight, 1)] {
+            // The arrows move on screen: a mirrored toolbar runs from right to left.
+            let ahead = if app.ui.mirrored { -1 } else { 1 };
+            for (k, step) in [(Key::ArrowLeft, -ahead), (Key::ArrowRight, ahead)] {
                 if pressed(k, Modifiers::NONE) {
                     ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
                     app.ui.nav.keyboard = true;
@@ -493,7 +495,7 @@ fn tabbed(nav: &mut Nav, ctx: &Context, at_end: Option<Option<Id>>, focused: Opt
 }
 
 /// The first of the commands `ids` a key pressed this frame is bound to (canvas keys), with the key.
-fn binding_pressed(ctx: &Context, ids: &[&str]) -> Option<(&'static str, Key, Modifiers)> {
+pub(crate) fn binding_pressed(ctx: &Context, ids: &[&str]) -> Option<(&'static str, Key, Modifiers)> {
     ctx.input(|i| {
         i.events.iter().find_map(|e| match e {
             Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
@@ -610,7 +612,7 @@ fn tab_mode(app: &FigApp) -> bool {
 
 /// A dialog, the palette, the presenter, a menu or a popup is open, or a closing menu is about to
 /// give the keyboard back to its button.
-fn overlay_open(app: &FigApp, ctx: &Context) -> bool {
+pub(crate) fn overlay_open(app: &FigApp, ctx: &Context) -> bool {
     blocked(app)
         || menus_open(app)
         || app.ui.nav.opener.is_some()
@@ -1005,7 +1007,7 @@ pub fn number(resp: &Response, label: &str, value: Option<f64>, suffix: &str, em
         match value {
             Some(v) => {
                 n.set_numeric_value(v);
-                n.set_value(format!("{}{suffix}", crate::widgets::fmt_num(v)));
+                n.set_value(format!("{}{suffix}", crate::widgets::fmt_num_local(v)));
             }
             None => n.set_value(empty),
         }
@@ -1025,7 +1027,7 @@ pub fn slider(resp: &Response, label: &str, value: Option<f64>, min: f64, max: f
         n.set_max_numeric_value(max);
         if let Some(v) = value {
             n.set_numeric_value(v);
-            n.set_value(crate::widgets::fmt_num(v));
+            n.set_value(crate::widgets::fmt_num_local(v));
         }
     });
 }

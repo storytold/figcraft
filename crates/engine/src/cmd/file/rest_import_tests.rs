@@ -95,6 +95,37 @@ fn appending_pages_with_cached_library_components_brings_the_components() {
     assert_eq!(layer.source, doc.node(component).unwrap().children.first().copied());
 }
 
+/// A board's stamps brought into a document that already has layers still sit on their own objects,
+/// under the ids those take there (#1808).
+#[test]
+fn appending_pages_keeps_stamps_on_their_objects() {
+    let mut other = Document::new("Board");
+    let page = other.first_page().unwrap();
+    let sticky = other.create(page, NodeKind::Frame, "Sticky", 0.0, 0.0, 200.0, 200.0).unwrap();
+    let stamp = other.create(page, NodeKind::Frame, "Heart", 80.0, 80.0, 40.0, 40.0).unwrap();
+    other.node_mut(stamp).unwrap().board =
+        Some(figcraft_doc::BoardItem::Stamp { stamp: figcraft_doc::Stamp::Heart, author: String::new(), on: Some(sticky) });
+    let mut doc = Document::new("Target");
+    let target_page = doc.first_page().unwrap();
+    // Layers of the target under the other document's ids.
+    for i in 0..8 {
+        doc.create(target_page, NodeKind::Rectangle, &format!("Filler {i}"), 0.0, 0.0, 5.0, 5.0).unwrap();
+    }
+    append_pages(&mut doc, &other).unwrap();
+    let copy = doc.nodes().find(|n| n.name == "Heart").unwrap();
+    let Some(figcraft_doc::BoardItem::Stamp { on: Some(on), .. }) = copy.board else { panic!("{:?}", copy.board) };
+    assert_eq!(doc.node(on).unwrap().name, "Sticky", "it sits on the copy of its sticky");
+    assert_ne!(doc.page_of(on), Some(target_page));
+}
+
+/// A stamp copied without what it sits on sits on nothing: the id it had names no copy.
+#[test]
+fn a_stamp_copied_without_its_object_sits_on_nothing() {
+    let mut item = figcraft_doc::BoardItem::Stamp { stamp: figcraft_doc::Stamp::Heart, author: String::new(), on: Some(NodeId(7)) };
+    item.remap(&std::collections::BTreeMap::from([(NodeId(3), NodeId(30))]));
+    assert!(matches!(item, figcraft_doc::BoardItem::Stamp { on: None, .. }));
+}
+
 #[test]
 fn rest_json_loads_with_linked_instances() {
     let bytes = serde_json::to_vec(&kit()).unwrap();

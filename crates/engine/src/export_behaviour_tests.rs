@@ -493,7 +493,7 @@ fn node_set_takes_back_the_export_settings_node_get_returns() {
     let expected = ExportSetting {
         format: ExportFormat::Jpg,
         suffix: "@3x".into(),
-        print: PrintSettings { bleed: 9.0, crop_marks: true, bleed_marks: true, cmyk: true },
+        print: PrintSettings { bleed: 9.0, crop_marks: true, bleed_marks: true, cmyk: true, output_intent: true },
         contents_only: false,
         include_bounding_box: true,
         svg_outline_text: false,
@@ -526,7 +526,7 @@ fn node_set_takes_back_the_export_settings_node_get_returns() {
         &mut s,
         "export.add",
         json!({"ids": [a], "setting": {
-            "format": "jpg", "suffix": "@3x", "bleed": 9, "cropMarks": true, "bleedMarks": true, "cmyk": true,
+            "format": "jpg", "suffix": "@3x", "bleed": 9, "cropMarks": true, "bleedMarks": true, "cmyk": true, "outputIntent": true,
             "contentsOnly": false, "includeBoundingBox": true, "svgOutlineText": false, "svgIdAttribute": true,
             "svgSimplifyStroke": false, "vdCompat": "exact", "colorProfile": "displayP3", "quality": 55,
         }}),
@@ -547,7 +547,7 @@ fn node_set_takes_back_the_export_settings_node_get_returns() {
         &[a],
         json!({"exports": [{
             "format": "jpg", "suffix": "@3x",
-            "print": {"bleed": 9, "crop_marks": true, "bleed_marks": true, "cmyk": true},
+            "print": {"bleed": 9, "crop_marks": true, "bleed_marks": true, "cmyk": true, "output_intent": true},
             "contents_only": false, "include_bounding_box": true, "svg_outline_text": false, "svg_id_attribute": true,
             "svg_simplify_stroke": false, "vd_compat": "exact", "color_profile": "displayP3", "quality": 55,
         }]}),

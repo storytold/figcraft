@@ -1076,7 +1076,7 @@ pub fn name_field(app: &mut FigApp, ui: &mut Ui, id: egui::Id, width: f32) {
     let shown = figcraft_engine::live::display_name(&app.session.prefs);
     if let Some(name) = widgets::text_field(ui, id, &shown, width, tr("Your name")) {
         app.run("pref.userName", json!({"name": name}));
-        app.services.save_prefs(&app.session.prefs);
+        app.save_prefs();
     }
 }
 

@@ -1272,7 +1272,6 @@ Publish = "פרסום"
 "Recent" = "אחרונים"
 "Recent files" = "קבצים אחרונים"
 "Recents" = "אחרונים"
-"Recovered {n} unsaved files after the app quit unexpectedly: save them to keep them" = { one = "שוחזר {n} קובץ שלא נשמר לאחר שהיישום נסגר באופן בלתי צפוי: יש לשמור אותו כדי שלא יאבד", other = "שוחזרו {n} קבצים שלא נשמרו לאחר שהיישום נסגר באופן בלתי צפוי: יש לשמור אותם כדי שלא יאבדו" }
 "Rectangle" = "מלבן"
 "Rectangles" = "מלבנים"
 "Red" = "אדום"

@@ -211,7 +211,7 @@ pub(crate) fn keep(app: &mut FigApp, ctx: &Context) {
     }
     app.restore.unsaved = false;
     app.restore.next_write = now + WRITE_EVERY;
-    app.services.save_prefs(&app.session.prefs);
+    app.save_prefs();
 }
 
 /// What the interface remembers between frames about keeping and restoring the session.

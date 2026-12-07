@@ -219,11 +219,60 @@ impl<'d> Exporter<'d> {
             let (mut mine, mut theirs) = (Vec::new(), Vec::new());
             self.layer(d, doc.node(parent), &mut mine, true);
             self.layer(src, src.parent.and_then(|p| doc.node(p)), &mut theirs, true);
+            // A text or visibility bound to a component property and edited on this layer keeps the
+            // edit over the property's value (#2045). A reader gives every bound layer the value, so
+            // where the two differ the row drops that binding: the layer opens as edited, while the
+            // instances' values and the other layers bound to it stay as they are. The binding can
+            // be a nested component's (a layer of an instance inside the main): its value is then
+            // the one the nearest enclosing instance of that component has.
+            let shows = |l: &Node, field: &str| match (field, &l.kind) {
+                ("characters", NodeKind::Text(t)) => Some(Value::String(t.characters.clone())),
+                ("visible", _) => Some(Value::Bool(l.visible)),
+                _ => None,
+            };
+            let bindings = self.bindings(src);
+            let enclosing: Vec<(NodeId, &BTreeMap<String, Value>)> = doc
+                .ancestors(d.id)
+                .into_iter()
+                .take_while(|a| *a != n.id)
+                .filter_map(|a| match doc.node(a).map(|x| &x.kind) {
+                    Some(NodeKind::Instance { component, props }) => Some((*component, props)),
+                    _ => None,
+                })
+                .chain([(main, props)])
+                .collect();
+            let edited: Vec<&str> = bindings
+                .iter()
+                .filter(|(f, b, p)| {
+                    let owner = self.component_of(b);
+                    let set = enclosing.iter().find(|(c, _)| Some(*c) == owner).and_then(|(_, values)| values.get(*p)).cloned();
+                    d.overrides.contains(*f) && shows(d, f).is_some_and(|v| Some(v) != set.or_else(|| shows(src, f)))
+                })
+                .map(|(f, _, _)| *f)
+                .collect();
+            let detach = !edited.is_empty();
+            if detach {
+                let mut bound = |keep: &dyn Fn(&str) -> bool| -> Fields {
+                    let (entries, refs): (Vec<Kv>, Vec<Kv>) =
+                        bindings.iter().filter(|(f, _, _)| keep(f)).filter_map(|(f, b, p)| self.prop_ref(b, f, p)).unzip();
+                    if entries.is_empty() {
+                        return Vec::new();
+                    }
+                    vec![("parameterConsumptionMap", o(vec![("entries", arr(entries))])), ("componentPropRefs", arr(refs))]
+                };
+                let (all, kept) = (bound(&|_| true), bound(&|f| !edited.contains(&f)));
+                let bindings_field = |k: &&str| matches!(*k, "parameterConsumptionMap" | "componentPropRefs");
+                mine.retain(|(k, _)| !bindings_field(k));
+                mine.extend(kept);
+                // What the layer inherits, so the row clears what it no longer follows.
+                theirs.retain(|(k, _)| !bindings_field(k));
+                theirs.extend(all);
+            }
             // Property bindings belong to the main: an instance layer does not repeat them in the
             // document. Inherit them for the diff, or `changed` writes an "unset" row for
             // `parameterConsumptionMap` that clears the binding on import — including a slot's
             // SLOT_CONTENT_ID reference, and with it the instance's own slot content.
-            for (k, v) in &theirs {
+            for (k, v) in theirs.iter().filter(|_| !detach) {
                 if matches!(*k, "parameterConsumptionMap" | "componentPropRefs") && !mine.iter().any(|(mk, _)| *mk == *k) {
                     mine.push((*k, v.clone()));
                 }

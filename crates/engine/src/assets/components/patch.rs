@@ -409,7 +409,11 @@ fn copy_layers(doc: &mut Document, src: NodeId, parent: NodeId) -> Option<NodeId
         n.prop_refs.clear();
         n.annotations.clear();
         n.measurements.clear();
-        insert_linked(doc, n).ok()?;
+        let id = n.id;
+        if let Err(e) = insert_linked(doc, n) {
+            log::warn!("copying main layer {d:?} as {id:?}: {e}");
+            return None;
+        }
     }
     map.get(&src).copied()
 }

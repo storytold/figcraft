@@ -128,7 +128,7 @@ static ROWS: &[Row] = &[
     pin(Tools, "tool.marker", &["M"], &[]),
     pin(Tools, "tool.highlighter", &["U"], &[]),
     pin(Tools, "tool.eraser", &["E"], &[]),
-    pin(Tools, "tool.stamp", &["W"], &[]),
+    pin(Tools, "tool.tape", &["W"], &[]),
     pin(Tools, "tool.codeBlock", &["`"], &[]),
     pin(Tools, "board.nextSticky", &["Shift+Cmd+Enter"], &[]),
     pin(Tools, "board.mindMapAdd", &["Cmd+Enter"], &[]),

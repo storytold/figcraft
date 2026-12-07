@@ -885,6 +885,12 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   unchanged library costs a few bytes) when it opens and every 30 seconds, and the answers arrive
   like other session events. The last library fetched stays in use while the server can't be
   reached.
+- **Update notices.** When a publish succeeds, the server looks at every open file whose document
+  enables a library whose link names the published file, and sends
+  `LibraryPublished {library, version}` (`library`: the id the document gives it) to the clients in
+  it whose hello announced `library-notices`. Such an app fetches that library at once in the
+  background, when it is one you added or checked and is older than `version`. Older clients are
+  sent nothing new, and against older servers the 30-second check finds the update as before.
 - **Usage.** Each fetch carries the asking file's name and its instances of each library component;
   the server keeps the latest report per file name (`usage.json`, rewritten only when it changes,
   capped) and answers `usage` with them. `library.usage` adds them up with the components' names.
@@ -900,7 +906,10 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   counting); the server keeps the latest in the same `usage.json` entry and answers `assets` with
   them. It sends `reportAssetActions` with its totals of inserted and detached styles and variables,
   counted over the weeks as for components (`asset-actions.json`), and `assetActions` answers with
-  those weeks (`component` is the style's or variable's id). The variants are appended to the enums, so the older messages keep their bytes; an older server refuses the new
+  those weeks (`component` is the style's or variable's id). A variable mode the file sets on
+  its layers is counted among the variables in both reports, under `mode:` and the first 24 hex
+  digits of the SHA-256 of its collection's id and its own, joined by a newline (the library's
+  snapshot names it); servers keep it as they keep a variable. The variants are appended to the enums, so the older messages keep their bytes; an older server refuses the new
   requests, and the app ignores that.
 
 *Built* (the plugin directory; operating it: [`server.md`](server.md#plugin-directory), publishing and

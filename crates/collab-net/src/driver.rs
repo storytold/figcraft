@@ -141,6 +141,12 @@ impl<S: Socket> Driver<S> {
                 self.connect(now);
             }
             exchange::Next::Done(events, join) => {
+                // Done without a word (a library check whose last request was a report): the UI
+                // is still woken, so what waited for the exchange (a fetch a library notice
+                // queued) goes on its next frame.
+                if events.is_empty() {
+                    self.inbox.wake();
+                }
                 for e in events {
                     self.inbox.push(e);
                 }

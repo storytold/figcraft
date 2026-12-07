@@ -528,7 +528,7 @@ fn decoration_details(app: &mut FigApp, ui: &mut Ui, styles: &[TextStyle], apply
         field_row(ui, label, |ui, fw| {
             let (shown, empty) = match value {
                 Some(DecorationLength::Pixels(v)) => (Some(v), String::new()),
-                Some(DecorationLength::Percent(p)) => (None, format!("{}%", trim_num(p))),
+                Some(DecorationLength::Percent(p)) => (None, format!("{}%", widgets::fmt_num_local(p))),
                 Some(DecorationLength::Auto) => (None, tr("Auto").to_string()),
                 None => (None, tr(MIXED).to_string()),
             };

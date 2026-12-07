@@ -1482,7 +1482,6 @@ status = "draft — reviewed by a native speaker, awaiting a maintainer's approv
 "Recent" = "ბოლოდროინდელი"
 "Recent files" = "ბოლოს გახსნილი ფაილები"
 "Recents" = "ბოლოდროინდელი"
-"Recovered {n} unsaved files after the app quit unexpectedly: save them to keep them" = { one = "აპის მოულოდნელი დახურვის შემდეგ აღდგა შეუნახავი ფაილი: შესანარჩუნებლად შეინახეთ", other = "აპის მოულოდნელი დახურვის შემდეგ აღდგა შეუნახავი ფაილი: {n}. შესანარჩუნებლად შეინახეთ" }
 "Rectangle" = "მართკუთხედი"
 "Rectangles" = "მართკუთხედები"
 "Red" = "წითელი"

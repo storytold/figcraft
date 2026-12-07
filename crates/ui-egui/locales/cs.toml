@@ -1105,7 +1105,6 @@ status = "draft — needs native review"
 "Recent" = "Nedávné"
 "Recent files" = "Nedávné soubory"
 "Recents" = "Nedávné"
-"Recovered {n} unsaved files after the app quit unexpectedly: save them to keep them" = { one = "Po neočekávaném ukončení aplikace obnoven {n} neuložený soubor: uložte ho pro zachování", few = "Po neočekávaném ukončení aplikace obnoveny {n} neuložené soubory: uložte je pro zachování", other = "Po neočekávaném ukončení aplikace obnoveno {n} neuložených souborů: uložte je pro zachování" }
 "Rectangle" = "Obdélník"
 "Rectangles" = "Obdélníky"
 "Red" = "Červená"

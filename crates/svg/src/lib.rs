@@ -112,6 +112,19 @@ fn num(v: f64) -> String {
     if s == "-0" { "0".into() } else { s }
 }
 
+/// `tag` (a `<tspan>` of `glyphs`) fitted to the width its glyphs were condensed to, when a
+/// stand-in font set their line wider than its box: a viewer stretches or squeezes the text to
+/// `textLength` instead of letting it run past the box.
+fn condensed<'w>(tag: Tag<'w>, glyphs: &[figcraft_text::Glyph]) -> Tag<'w> {
+    if !glyphs.iter().any(|g| g.warp.as_coeffs()[0] != 1.0) {
+        return tag;
+    }
+    let x0 = glyphs.iter().map(|g| g.x).fold(f64::INFINITY, f64::min);
+    let x1 = glyphs.iter().map(|g| g.x + g.advance).fold(f64::NEG_INFINITY, f64::max);
+    let length = x1 - x0;
+    if length.is_finite() && length > 0.0 { tag.attr("textLength", num(length)).attr("lengthAdjust", "spacingAndGlyphs") } else { tag }
+}
+
 fn path_d(p: &BezPath) -> String {
     craft_svg::write::path_data_with_format(p, num)
 }
@@ -781,6 +794,11 @@ impl W<'_> {
         let mut spans = SvgWriter::fragment();
         let mut gxf = xf;
         if let Some((layout, dy)) = figcraft_text::layout_node(n) {
+            // Lines drawn closer together than their font sets them (a stand-in's, to fit the
+            // file's box) shrink their glyphs too, which a `<tspan>` can't: they stay outlined.
+            if layout.glyphs.iter().any(|g| g.warp.as_coeffs()[3] != 1.0) {
+                return None;
+            }
             gxf = xf * Affine::translate((0.0, dy));
             for line in &layout.lines {
                 let glyphs = layout.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or(&[]);
@@ -807,7 +825,7 @@ impl W<'_> {
                             .get(style)
                             .and_then(|s| s.fills.as_ref())
                             .map(|fills| fills.iter().find_map(|p| self.paint_attr(p, n.width, n.height)));
-                        let tspan = spans.tag("tspan").attr("x", num(glyphs[i].x)).attr("y", num(glyphs[i].y));
+                        let tspan = condensed(spans.tag("tspan").attr("x", num(glyphs[i].x)).attr("y", num(glyphs[i].y)), &glyphs[i..j]);
                         let tspan = match own {
                             Some(Some(a)) => a.apply_fill(tspan),
                             Some(None) => tspan.attr("fill", "none"),
@@ -824,7 +842,7 @@ impl W<'_> {
                 let before = line.char_start.checked_sub(2).and_then(|k| chars.get(k)).copied();
                 let text = st.case.apply_between(text.trim_end_matches(['\n', '\r']), before, prev);
                 let (x, y) = layout.glyphs.get(line.glyph_start).map_or((0.0, line.baseline), |g| (g.x, g.y));
-                spans.tag("tspan").attr("x", num(x)).attr("y", num(y)).text(&text);
+                condensed(spans.tag("tspan").attr("x", num(x)).attr("y", num(y)), glyphs).text(&text);
             }
         }
         if spans.is_empty() {

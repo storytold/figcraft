@@ -53,6 +53,8 @@ pub static MENU: &[MenuItem] = &[
     m!("File", SEP, ""),
     m!("File", "Duplicate", "file.duplicate"),
     m!("File", "Rename", "file.rename"),
+    // FigCraft's own (in `OWN`): the file's link for an agent, as a file tab's menu copies it.
+    m!("File", "Copy file ID", "file.copyId"),
     m!("File", "Color profile…", "file.colorProfile"),
     m!("File", "Revert to saved", "file.revert"),
     m!("File", "Close tab", "file.close"),
@@ -316,8 +318,9 @@ pub fn items() -> impl Iterator<Item = &'static MenuItem> {
 
 /// Items the parity count leaves out (as it does the `collab.` ones): FigCraft's own, and the
 /// navigation bar's auto-hide, whose place in the reference menu isn't recorded here.
-const OWN: [&str; 12] = [
+const OWN: [&str; 13] = [
     "edit.duplicateAsInstances",
+    "file.copyId",
     "file.exportPrototypeHtml",
     "file.newFromTemplate",
     "file.newBoard",

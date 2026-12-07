@@ -6,19 +6,28 @@ name: Nightly macOS build
 # is signed and notarized by the shared release-ref signer (craft-common-actions), which calls
 # packaging/macos/nightly-sign.sh.
 on:
-  # macOS runners are shared with release builds: runs only when started.
+  # macOS runners are shared with release builds: pull requests run this only with the `full-ci`
+  # label, never by changed paths. `labeled` so adding it starts a run.
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# A newer push to a labelled PR cancels its older run. Any event that will not build (no `full-ci`
+# label, or another label added) gets a group of its own, so it never cancels a real build.
 concurrency:
-  group: nightly-macos-${{ github.run_id }}
-  cancel-in-progress: false
+  group: nightly-macos-${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-ci') && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
     name: Nightly .app (aarch64, unsigned)
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (contains(github.event.pull_request.labels.*.name, 'full-ci') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
     runs-on: macos-15
     timeout-minutes: 90
     env:

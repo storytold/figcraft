@@ -101,7 +101,7 @@ fn is_instance(doc: &Document, id: NodeId) -> bool {
 }
 
 /// A slot (inside an instance) whose children are the instance's own content.
-fn holds_content(n: &Node) -> bool {
+pub(crate) fn holds_content(n: &Node) -> bool {
     n.overrides.contains(SLOT)
 }
 

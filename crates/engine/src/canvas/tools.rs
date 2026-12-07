@@ -72,10 +72,11 @@ pub enum ToolId {
     MindMap,
     CodeBlock,
     InkLasso,
+    Tape,
 }
 
 impl ToolId {
-    pub const ALL: [ToolId; 30] = [
+    pub const ALL: [ToolId; 31] = [
         ToolId::Move,
         ToolId::Scale,
         ToolId::Hand,
@@ -106,6 +107,7 @@ impl ToolId {
         ToolId::MindMap,
         ToolId::CodeBlock,
         ToolId::InkLasso,
+        ToolId::Tape,
     ];
     pub fn id(self) -> &'static str {
         match self {
@@ -139,6 +141,7 @@ impl ToolId {
             ToolId::MindMap => "mindMap",
             ToolId::CodeBlock => "codeBlock",
             ToolId::InkLasso => "inkLasso",
+            ToolId::Tape => "tape",
         }
     }
     /// Whether Developer Mode keeps this tool: it only inspects, so the tools that edit leave it.
@@ -181,6 +184,7 @@ impl ToolId {
             ToolId::MindMap => "Mind map",
             ToolId::CodeBlock => "Code block",
             ToolId::InkLasso => "Lasso select",
+            ToolId::Tape => "Washi tape",
         }
     }
 
@@ -198,6 +202,7 @@ impl ToolId {
                 | ToolId::Stamp
                 | ToolId::MindMap
                 | ToolId::CodeBlock
+                | ToolId::Tape
         )
     }
     /// The tool's key (from [`crate::keymap`], the user's own if they chose one; empty when it has
@@ -260,6 +265,9 @@ pub struct PointerEvent {
     /// Cmd on macOS, Ctrl elsewhere.
     pub cmd: bool,
     pub ctrl: bool,
+    /// Space held: layers being moved keep their parent (they don't go into the frame under the
+    /// pointer).
+    pub space: bool,
     /// Screen pixels per page unit.
     pub zoom: f64,
     /// Pen pressure, 0..1, where the device reports it (`None`: a mouse, or a platform that doesn't).
@@ -273,7 +281,7 @@ pub(crate) fn within_slop(ev: &PointerEvent, start: Point) -> bool {
 
 impl PointerEvent {
     pub fn at(kind: PointerKind, x: f64, y: f64, zoom: f64) -> Self {
-        Self { kind, x, y, sx: x * zoom, sy: y * zoom, shift: false, alt: false, cmd: false, ctrl: false, zoom, pressure: None }
+        Self { kind, x, y, sx: x * zoom, sy: y * zoom, shift: false, alt: false, cmd: false, ctrl: false, space: false, zoom, pressure: None }
     }
     pub(crate) fn p(&self) -> Point {
         Point::new(self.x, self.y)
@@ -371,6 +379,9 @@ pub struct Overlay {
     pub cursor: Cursor,
     /// Pen tool: the in-progress path's anchor points and the rubber band to the pointer.
     pub pen: Vec<[f64; 2]>,
+    /// Marker: where each piece of its preview after the first starts in `pen` (a held stroke
+    /// turned arrow draws its head apart from its shaft); empty for one piece.
+    pub pen_breaks: Vec<usize>,
     /// Pencil: the colour of the stroke in progress, for its preview (white over a dark page or
     /// frame); None outside a Pencil stroke.
     pub pen_color: Option<figcraft_color::Color>,
@@ -482,6 +493,8 @@ pub(crate) enum Gesture {
         /// A press on one layer of a multi-selection, or on a layer inside a selected one, that
         /// keeps the selection to drag it all: a release without a drag selects just this layer.
         keep: Option<NodeId>,
+        /// Space was held at the last move: the layers keep their parent.
+        keep_parent: bool,
     },
     Resize {
         start: Point,
@@ -545,6 +558,13 @@ pub(crate) enum Gesture {
     },
     /// Dragging the rotation origin handle (see [`crate::rotation_origin`]).
     Origin,
+    /// The tape tool: laying a strip from `start` in document `doc` (its uid), shown as `preview`
+    /// (the strip's id there) meanwhile.
+    Tape {
+        start: Point,
+        preview: Option<NodeId>,
+        doc: u64,
+    },
     /// The connector tool: dragging from `from` (pressed at `start`).
     Connect {
         from: figcraft_doc::End,
@@ -671,12 +691,17 @@ pub struct ToolState {
     /// Vector edit mode's pen: where the last press that started something new (no path being
     /// drawn) was, and the undo depth before it, so a double-click there takes that edit back.
     pub(crate) pen_press: Option<(Point, usize)>,
+    /// Vector edit mode's Move tool: a click that added a point at a segment's midpoint, kept
+    /// uncommitted until it is known not to be a double-click's first.
+    pub(crate) split_click: Option<crate::vectoredit::SplitClick>,
     /// The Scale tool's origin: column and row (0 start, 1 middle, 2 end) of the point of the
     /// selection box that stays put when the Scale field sets a factor (`tool.scaleAnchor`; the
     /// centre, `(1, 1)`, until set). Handle drags ignore it and pivot on the opposite handle.
     pub scale_anchor: (u8, u8),
     /// The last drag move handled (a held button repeats it every frame).
     pub(crate) last_move: Option<PointerEvent>,
+    /// The marker or highlighter stroke under way resting to become a clean shape (#2641).
+    pub(crate) ink_hold: crate::board::InkHold,
     /// The name labels of top-level frames and sections as the canvas last drew them (each label's
     /// corners on the page, turned with its frame): the Move and Scale tools treat a press or
     /// hover on one as on its frame.
@@ -738,6 +763,12 @@ impl ToolState {
 
     pub fn busy(&self) -> bool {
         !matches!(self.gesture, Gesture::None)
+    }
+
+    /// Whether layers are being moved (pressed on, dragged or not yet): Space then keeps them in
+    /// their parent instead of panning.
+    pub fn moves_layers(&self) -> bool {
+        matches!(self.gesture, Gesture::Move { .. })
     }
 
     /// Whether the gesture under way pans the canvas when the pointer holds near the viewport's

@@ -326,6 +326,9 @@ fn asset_names_are_lowercase_ascii_starting_with_a_letter_and_unique() {
     assert_eq!(asset_name("2x icon", "Vector", &mut used), "img_2x_icon");
     assert_eq!(asset_name("***", "Star", &mut used), "star");
     assert_eq!(asset_name("", "", &mut used), "image");
+    // Windows opens a device for `con.png` and `com1.png`.
+    assert_eq!(asset_name("CON", "Vector", &mut used), "img_con");
+    assert_eq!(asset_name("com1", "Vector", &mut used), "img_com1");
     let long = asset_name(&"segment ".repeat(20), "Vector", &mut used);
     assert!(long.len() <= 40 && !long.ends_with('_') && long.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'), "{long}");
 }

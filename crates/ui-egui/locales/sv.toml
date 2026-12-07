@@ -1263,7 +1263,6 @@ name = "Svenska"
 "Recent" = "Senaste"
 "Recent files" = "Senaste filer"
 "Recents" = "Senaste"
-"Recovered {n} unsaved files after the app quit unexpectedly: save them to keep them" = { one = "Återställde en osparad fil efter att appen avslutades oväntat: spara den för att behålla den", other = "Återställde {n} osparade filer efter att appen avslutades oväntat: spara dem för att behålla dem" }
 "Rectangle" = "Rektangel"
 "Rectangles" = "Rektanglar"
 "Red" = "Röd"

@@ -5,6 +5,7 @@
 //! Instances below the root are constructor calls; in component code (see
 //! [`crate::component_codegen`]) the layers bound to a property read the constructor's parameter.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use figcraft_color::{BlendMode, Color, ImageScaleMode, PaintKind};
@@ -224,11 +225,63 @@ pub(crate) fn asset_name(name: &str, kind: &str, used: &mut BTreeSet<String>) ->
     } else {
         base
     };
-    let base = if base.starts_with(|c: char| c.is_ascii_digit()) { format!("img_{base}") } else { base };
+    // A digit can't start the name, and Windows keeps device names (`con.png`) for itself.
+    let reserved = crate::file_access::device_name(&base);
+    let base = if reserved || base.starts_with(|c: char| c.is_ascii_digit()) { format!("img_{base}") } else { base };
     let name =
         (1usize..).map(|k| if k == 1 { base.clone() } else { format!("{base}_{k}") }).find(|n| !used.contains(n)).unwrap_or_else(|| base.clone());
     used.insert(name.clone());
     name
+}
+
+/// What a PNG asset the code refers to holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UnoAssetSource {
+    /// The picture of an image fill (the document's image key), for an `ImageBrush`.
+    Image(String),
+    /// The layer drawn as an image, for an `Image` (what a path can't draw).
+    Layer,
+}
+
+/// A PNG asset the code refers to, `Assets/<name>.png`, and the layer it comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnoAsset {
+    pub name: String,
+    pub id: NodeId,
+    pub source: UnoAssetSource,
+}
+
+/// The assets one code generation hands out: names unique across every tree it walks (the view,
+/// component definitions and slot content), and the files they stand for.
+#[derive(Default)]
+struct AssetLog {
+    names: BTreeSet<String>,
+    assets: Vec<UnoAsset>,
+}
+
+thread_local! {
+    /// Set while [`with_assets`] runs.
+    static ASSET_LOG: RefCell<Option<AssetLog>> = const { RefCell::new(None) };
+}
+
+/// Puts back the log that was set before [`with_assets`], also when the generation panics.
+struct RestoreLog(Option<AssetLog>);
+
+impl Drop for RestoreLog {
+    fn drop(&mut self) {
+        let before = self.0.take();
+        ASSET_LOG.with(|l| *l.borrow_mut() = before);
+    }
+}
+
+/// Runs `f` (a code generation) and returns its result with the PNG assets its Uno code refers
+/// to, in the order they were named. Their names are unique across the whole run.
+pub(crate) fn with_assets<T>(f: impl FnOnce() -> T) -> (T, Vec<UnoAsset>) {
+    let restore = RestoreLog(ASSET_LOG.with(|l| l.borrow_mut().replace(AssetLog::default())));
+    let out = f();
+    let log = ASSET_LOG.with(|l| l.borrow_mut().take()).unwrap_or_default();
+    drop(restore);
+    (out, log.assets)
 }
 
 /// `Color.FromArgb(0xAA, 0xRR, 0xGG, 0xBB)` (needs `using Windows.UI;`).
@@ -475,6 +528,19 @@ impl<'a> Gen<'a> {
     fn new(ctx: &'a Ctx<'a>) -> Self {
         let names = ctx.comp.map(|c| c.params.iter().map(|p| p.ident.clone()).collect()).unwrap_or_default();
         Gen { ctx, assets: BTreeSet::new(), free_frames: 0, names }
+    }
+
+    /// The name of a PNG asset for layer `n` holding `source`: unique in the view, or across the
+    /// whole generation (and logged) while [`with_assets`] runs.
+    fn asset_file(&mut self, n: &Node, kind: &str, source: UnoAssetSource) -> String {
+        let logged = ASSET_LOG.with(|l| {
+            let mut l = l.borrow_mut();
+            let log = l.as_mut()?;
+            let name = asset_name(&n.name, kind, &mut log.names);
+            log.assets.push(UnoAsset { name: name.clone(), id: n.id, source: source.clone() });
+            Some(name)
+        });
+        logged.unwrap_or_else(|| asset_name(&n.name, kind, &mut self.assets))
     }
 
     /// The parameter a layer's `field` is bound to, as C# names it.
@@ -730,7 +796,7 @@ impl<'a> Gen<'a> {
         let visible: Vec<_> = n.fills.iter().filter(|p| p.visible).collect();
         match visible.first().map(|p| &p.kind) {
             Some(PaintKind::Image(img)) => {
-                let name = asset_name(&n.name, "image", &mut self.assets);
+                let name = self.asset_file(n, "image", UnoAssetSource::Image(img.image.clone()));
                 let stretch = match img.scale_mode {
                     ImageScaleMode::Fit => "Uniform",
                     ImageScaleMode::Fill | ImageScaleMode::Crop | ImageScaleMode::Tile => "UniformToFill",
@@ -812,7 +878,7 @@ impl<'a> Gen<'a> {
         if let Some(e) = self.path(n, at) {
             return e;
         }
-        let name = asset_name(&n.name, n.kind.label(), &mut self.assets);
+        let name = self.asset_file(n, n.kind.label(), UnoAssetSource::Layer);
         let mut e = Element::new("new Image()");
         e.lead.push(format!("// {} \"{}\": export it as a PNG to Assets/{name}.png", n.kind.label(), comment_name(&n.name)));
         place(&mut e, n, at);

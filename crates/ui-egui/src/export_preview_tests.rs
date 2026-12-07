@@ -259,3 +259,66 @@ fn a_layers_export_setting_changes_its_preview_but_not_its_thumbnail() {
     assert!(paints(&crate::assets_panel::thumbnail_pixmap_for_setting(doc, f, setting, 200.0).unwrap()), "the export preview shows the rectangle");
     assert!(!paints(&thumbnail_pixmap(doc, f, 200.0).unwrap()), "the empty frame's thumbnail stays empty");
 }
+
+/// A JPG setting has a Quality field under it (90 unless the setting says otherwise): typing
+/// sets it, clamped to 1–100, as one undo step; it changes the file the setting exports and
+/// is saved with the file. PNG, SVG and PDF settings have no such field.
+#[test]
+fn a_jpg_setting_has_a_quality_field() {
+    use crate::field_tests::{field, type_into, undo_steps};
+    use egui::accesskit::Role;
+    let mut s = Session::new();
+    let r = crate::present_tests::id(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 200, "height": 120})).unwrap());
+    let fill = json!({"type": "linearGradient", "stops": ["#FF0000", "#00FF88", "#2040FF"]});
+    s.execute("node.set", &json!({"ids": [r], "props": {"fills": [fill]}})).unwrap();
+    s.execute("export.add", &json!({"ids": [r], "setting": {"format": "jpg"}})).unwrap();
+    s.execute("select.set", &json!({"ids": [r]})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let has_field = |u: &mut crate::layers_drag_tests::Ui| {
+        u.frame(vec![]);
+        let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+        nodes.iter().any(|(_, n)| n.role() == Role::SpinButton && n.label() == Some("Quality"))
+    };
+    let quality = |u: &crate::layers_drag_tests::Ui| u.app.session.doc().unwrap().node(r).unwrap().exports[0].quality;
+    let exported = |u: &mut crate::layers_drag_tests::Ui| {
+        let files = u.app.session.execute("file.exportLayers", &json!({"ids": [r]})).unwrap()["files"].clone();
+        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, files[0]["data"].as_str().unwrap()).unwrap().len()
+    };
+    assert_eq!(field(&mut u, "Quality").1, "90", "the default shows");
+    let at_90 = exported(&mut u);
+
+    let steps = undo_steps(&u);
+    type_into(&mut u, "Quality", "20", egui::Key::Enter);
+    assert_eq!(quality(&u), 20);
+    assert_eq!(undo_steps(&u), steps + 1, "one undo step");
+    assert_eq!(field(&mut u, "Quality").1, "20");
+    assert!(exported(&mut u) < at_90, "a lower quality makes a smaller file");
+    type_into(&mut u, "Quality", "500", egui::Key::Enter);
+    assert_eq!(quality(&u), 100, "clamped to 100");
+    assert!(exported(&mut u) > at_90, "a higher quality makes a larger file");
+    type_into(&mut u, "Quality", "0", egui::Key::Enter);
+    assert_eq!(quality(&u), 1, "clamped to 1");
+    type_into(&mut u, "Quality", "64.4", egui::Key::Enter);
+    assert_eq!(quality(&u), 64, "a whole number");
+    u.app.run("edit.undo", json!({}));
+    assert_eq!(quality(&u), 1, "undo takes it back");
+    u.app.run("edit.redo", json!({}));
+
+    // Saved with the file and read back.
+    let path = std::env::temp_dir().join(format!("figcraft-jpg-quality-{}.figcraft", std::process::id()));
+    u.app.session.execute("file.save", &json!({"path": path.to_string_lossy()})).unwrap();
+    let mut t = Session::new();
+    t.execute("file.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(t.doc().unwrap().node(r).unwrap().exports[0].quality, 64);
+
+    for format in ["png", "svg", "pdf"] {
+        u.app.run("export.update", json!({"ids": [r], "index": 0, "format": format}));
+        assert!(!has_field(&mut u), "{format}: no quality");
+    }
+    u.app.run("export.update", json!({"ids": [r], "index": 0, "format": "jpg"}));
+    assert!(has_field(&mut u), "JPG again");
+    assert_eq!(field(&mut u, "Quality").1, "64", "the setting kept its quality");
+}

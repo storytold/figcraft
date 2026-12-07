@@ -322,7 +322,7 @@ fn gone_files_get_one_message_and_a_file_opened_since_stays_in_front() {
     r.app.note_recovered(1);
     r = r.up();
     let toast = r.app.ui.toast.clone().unwrap().0;
-    assert!(toast.starts_with("Recovered an unsaved file") && toast.ends_with("\n2 files couldn't be reopened"), "{toast}");
+    assert!(toast.starts_with("Reopened an unsaved file") && toast.ends_with("\n2 files couldn't be reopened"), "{toast}");
     assert_eq!(r.windows()[0]["files"], json!(["B", "D"]));
     assert_eq!(r.app.session.ds().unwrap().doc.name, "D");
     // The files that are gone stay in Open recent (greyed there), and leave the kept session.

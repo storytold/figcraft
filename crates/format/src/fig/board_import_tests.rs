@@ -8,7 +8,7 @@ fn board_schema() -> Schema {
 }
 
 /// [`board_schema`] over another base schema.
-fn board_schema_of(base: &str) -> Schema {
+pub(super) fn board_schema_of(base: &str) -> Schema {
     Schema::parse(&base.replace("enum ShapeWithTextType SQUARE ELLIPSE", "enum ShapeWithTextType SQUARE ROUNDED_RECTANGLE ELLIPSE DIAMOND TRIANGLE_UP TRIANGLE_DOWN PARALLELOGRAM_RIGHT PARALLELOGRAM_LEFT TRAPEZOID PENTAGON HEXAGON OCTAGON STAR PLUS ARROW_LEFT ARROW_RIGHT CHEVRON SPEECH_BUBBLE ENG_DATABASE DOCUMENT_SINGLE PREDEFINED_PROCESS MANUAL_INPUT INTERNAL_STORAGE ENG_QUEUE ENG_FILE ENG_FOLDER SHIELD DOCUMENT_MULTIPLE SUMMING_JUNCTION OR").replace(
         "\nmessage Blob ",
         ", GeneratedData nodeGenerationData, GeneratedData derivedImmutableFrameData, string textAlignHorizontal, string textAlignVertical\nmessage GeneratedData NodeChange[] overrides, uint version\nmessage Blob ",
@@ -42,7 +42,7 @@ fn text(chars: &str, size: f64) -> Vec<(&'static str, Kv<'static>)> {
 }
 
 /// A synthetic note or shape with shuffled background, body and author records.
-fn board_node(ty: &'static str) -> Kv<'static> {
+pub(super) fn board_node(ty: &'static str) -> Kv<'static> {
     let background = record(0, vec![("fillPaints", arr(vec![solid(1.0, 0.75, 0.25)])), ("opacity", f(1.0))]);
     let note = record(1, text("Olá\nIdea", 24.0));
     let author = record(2, text("Test Author", 12.0));

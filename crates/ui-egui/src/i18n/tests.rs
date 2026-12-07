@@ -135,6 +135,7 @@ fn dynamic_labels() -> Vec<&'static str> {
     // Board shapes, stamps and code languages (the board tools' flyouts and the contextual bar).
     v.extend(figcraft_doc::BoardShape::ALL.iter().map(|b| b.label()));
     v.extend(figcraft_doc::Stamp::ALL.iter().map(|b| b.label()));
+    v.extend(figcraft_doc::TapePattern::ALL.iter().chain([&figcraft_doc::TapePattern::Image]).map(|t| t.label()));
     v.extend(figcraft_doc::CodeLanguage::ALL.iter().map(|l| l.label()));
     v.extend(figcraft_engine::board::MindSides::ALL.iter().map(|m| m.label()));
     v.extend(figcraft_engine::board_templates::TEMPLATES.iter().map(|t| t.name));
@@ -430,12 +431,12 @@ fn system_languages_pick_the_first_one_with_a_catalog() {
     // Portugal's Portuguese and a bare "pt" read the Brazilian catalog.
     assert_eq!(code("system", Some("pt-PT")), "pt-BR");
     assert_eq!(code("pt", None), "pt-BR");
-    // An OS list: the first language there is a catalog for (English counts). Hindi has no
-    // catalog (Dutch gained one; `hi` keeps exercising the no-catalog path).
-    assert_eq!(code("system", Some("hi-IN,de-DE,en-US")), "de");
-    assert_eq!(code("system", Some("hi-IN, en-US,fr-FR")), "en");
-    assert_eq!(code("system", Some("hi,da")), "en");
-    assert_eq!(code("system", Some("hi,sv")), "sv");
+    // An OS list: the first language there is a catalog for (English counts). Marathi has no
+    // catalog (Dutch and Hindi gained one; `mr` keeps exercising the no-catalog path).
+    assert_eq!(code("system", Some("mr-IN,de-DE,en-US")), "de");
+    assert_eq!(code("system", Some("mr-IN, en-US,fr-FR")), "en");
+    assert_eq!(code("system", Some("mr,da")), "en");
+    assert_eq!(code("system", Some("mr,sv")), "sv");
     assert_eq!(code("fr", Some("de-DE")), "fr", "a chosen language beats the system's");
 }
 
@@ -449,6 +450,20 @@ fn italian_is_picked_for_italian_locales() {
     assert_eq!(LANGS[it].name, "Italiano");
     assert!(LANGS[it].draft);
     assert!(!plural_one(it, 0) && plural_one(it, 1) && !plural_one(it, 2));
+}
+
+#[test]
+fn hindi_is_picked_for_hindi_locales() {
+    let code = |pref: &str, system: Option<&str>| LANGS[resolve(pref, system)].code;
+    for tag in ["hi", "hi-IN", "hi_IN.UTF-8", "hi-Deva-IN"] {
+        assert_eq!(code("system", Some(tag)), "hi", "{tag}");
+    }
+    assert_eq!(code("hi", None), "hi", "pref.language hi");
+    let hi = LANGS.iter().position(|l| l.code == "hi").unwrap();
+    assert_eq!(LANGS[hi].name, "हिन्दी");
+    assert!(LANGS[hi].draft);
+    // CLDR: 0 and 1 take "one" in Hindi.
+    assert!(plural_one(hi, 0) && plural_one(hi, 1) && !plural_one(hi, 2) && !plural_one(hi, 11));
 }
 
 #[test]
@@ -756,7 +771,7 @@ fn russian_language_tags_and_integer_plurals() {
         assert_eq!(resolve(tag, None), ru, "{tag}");
         assert_eq!(resolve("system", Some(tag)), ru, "{tag}");
     }
-    assert_eq!(resolve("system", Some("hi,ru-RU,en-US")), ru);
+    assert_eq!(resolve("system", Some("mr,ru-RU,en-US")), ru);
     for n in [1, 21, 31, 101, 1_001] {
         assert_eq!(plural("ru", n), Plural::One, "{n}");
     }

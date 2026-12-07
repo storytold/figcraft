@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use craft_image_codecs::{ChannelLayout, SampleType};
-use figcraft_color::{ColorProfile, ImageFilters, PaintKind};
+use figcraft_color::{ColorProfile, ImageFilters, ImagePaint, PaintKind};
 use figcraft_doc::{Document, ImageData, NodeId};
 use figcraft_format::video::{Clip, Player};
 use tiny_skia::Pixmap;
@@ -755,13 +755,30 @@ fn player(hash: &str, data: Option<&ImageData>) -> Option<Arc<Mutex<Player>>> {
     p
 }
 
-/// Which frame of video `hash` shows `t` seconds in (it loops), and the seconds until the next.
-fn video_clock(hash: &str, data: Option<&ImageData>, t: f64) -> Option<(usize, f64)> {
+/// Video `hash`'s length and the seconds each frame shows; `None` for anything that isn't a video.
+pub fn video_timing(hash: &str, data: Option<&ImageData>) -> Option<(f64, f64)> {
     let p = player(hash, data)?;
     let (total, frame) = p.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clip().timing();
-    if !(total > 0.0 && frame > 0.0) {
-        return None;
-    }
+    (total > 0.0 && frame > 0.0).then_some((total, frame))
+}
+
+/// Seconds into video fill `img` at the presenter's clock `t`, and whether it plays on from there:
+/// where its playhead has it, else from the start when it plays by itself; one that doesn't loop
+/// holds its last frame past its end. `None` for anything that isn't a video.
+pub fn video_at(img: &ImagePaint, data: Option<&ImageData>, t: f64) -> Option<(f64, bool)> {
+    let (total, frame) = video_timing(&img.image, data)?;
+    let v = &img.video;
+    let (at, playing) = match v.playhead {
+        Some(p) => (p.time(t), p.playing),
+        None => (if v.autoplay { t } else { 0.0 }, v.autoplay),
+    };
+    let at = if at.is_finite() { at.max(0.0) } else { 0.0 };
+    Some(if !v.looping && at >= total { (total - frame / 2.0, false) } else { (at, playing) })
+}
+
+/// Which frame of video `hash` shows `t` seconds in (it loops), and the seconds until the next.
+fn video_clock(hash: &str, data: Option<&ImageData>, t: f64) -> Option<(usize, f64)> {
+    let (total, frame) = video_timing(hash, data)?;
     let into = if t.is_finite() && t > 0.0 { t.rem_euclid(total) } else { 0.0 };
     let i = (into / frame).floor();
     Some((i as usize, (i + 1.0) * frame - into))
@@ -805,7 +822,11 @@ pub fn animation_clock(doc: &Document, root: NodeId, t: f64) -> Option<(u64, f64
         for p in n.fills.iter().chain(&n.strokes).filter(|p| p.visible) {
             let PaintKind::Image(img) = &p.kind else { continue };
             let data = doc.images.get(&img.image);
-            let moving = video_clock(&img.image, data, t).or_else(|| animation(&img.image, data, &img.filters, doc.color_profile).map(|a| a.at(t)));
+            let moving = match video_at(img, data, t) {
+                // A video held still keeps its frame: nothing to wake up for.
+                Some((at, playing)) => video_clock(&img.image, data, at).map(|(i, next)| (i, if playing { next } else { f64::INFINITY })),
+                None => animation(&img.image, data, &img.filters, doc.color_profile).map(|a| a.at(t)),
+            };
             if let Some((i, next)) = moving {
                 let (key, soonest) = clock.unwrap_or((0, f64::INFINITY));
                 clock = Some((key.wrapping_mul(31).wrapping_add(i as u64 + 1), soonest.min(next)));

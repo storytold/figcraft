@@ -131,6 +131,11 @@ pub struct DocState {
     /// The canvas fits the page's content when it first gets its size. Off when the view was
     /// restored from where the file was left ([`Session::restore_view`]).
     pub fit_when_sized: bool,
+    /// When it does, the canvas fits the selection rather than the page: a join link named a layer
+    /// to open on (`&node=`), selected before the canvas had its size.
+    pub fit_selection_when_sized: bool,
+    /// Emotes showing on the board, yours and others' in its live session (not saved).
+    pub emotes: Vec<crate::board::EmoteBurst>,
 }
 
 /// A version shown on the canvas in place of the document: read-only until it's restored or the
@@ -201,6 +206,8 @@ impl DocState {
             image_writes: BTreeMap::new(),
             page_views: BTreeMap::new(),
             fit_when_sized: true,
+            fit_selection_when_sized: false,
+            emotes: Vec::new(),
         };
         st.zoom_to_fit();
         st
@@ -441,6 +448,14 @@ impl DocState {
             }
             None => self.zoom_to_fit(),
         }
+    }
+
+    /// Zoom to selection: fit the selected layers (at most 25 600%). Whether anything was selected
+    /// to fit; nothing selected leaves the view as it is.
+    pub fn zoom_to_selection(&mut self) -> bool {
+        let Some(b) = self.doc.bounds_of(&self.selection) else { return false };
+        self.view.fit_selection(b, 256.0);
+        true
     }
 
     pub fn zoom_to_fit(&mut self) {

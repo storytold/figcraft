@@ -4,6 +4,8 @@ impl Session {
     /// Keys the current mode handles before menu shortcuts (vector edit mode's tools and point
     /// keys, Enter to finish the shape builder). Returns whether the key was used.
     pub fn tool_key(&mut self, name: &str, shift: bool, alt: bool, cmd: bool) -> Result<bool> {
+        // A waiting click's point (vector edit mode) is kept before a key acts on it.
+        self.settle_click()?;
         // Dev Mode edits nothing: keys go to the commands (which it refuses in the app).
         if self.tool.dev_mode {
             return Ok(false);
@@ -120,6 +122,7 @@ impl Session {
     /// Keyboard Escape: cancel gestures, finish pens, leave text editing, then deselect (in the
     /// focus view, once the focused frame or nothing is selected, it ends the focus view).
     pub fn escape(&mut self) -> Result<()> {
+        self.settle_click()?;
         // Following someone in a live session: Escape stops that first.
         if self.live_unfollow() {
             return Ok(());
@@ -128,8 +131,14 @@ impl Session {
             return self.pen_end();
         }
         if self.tool.busy() {
+            if matches!(self.tool.gesture, Gesture::Tape { .. }) {
+                // Only the strip shown goes: an edit made during the drag stays.
+                self.tool.overlay = Overlay::default();
+                return self.tape_abandon();
+            }
             self.tool.gesture = Gesture::None;
             self.tool.highlighter_preview = None;
+            self.tool.ink_hold = Default::default();
             self.tool.overlay = Overlay::default();
             return self.cancel_interaction();
         }

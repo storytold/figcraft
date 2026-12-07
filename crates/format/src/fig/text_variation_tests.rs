@@ -118,10 +118,10 @@ fn a_run_without_axes_keeps_the_layers() {
 #[test]
 fn a_fig_text_without_axes_sets_none() {
     // Nothing set (or an empty list): the import's size-derived optical size still applies later.
-    for more in [vec![], vec![variations(vec![])]] {
+    for (more, mapped_axes) in [(vec![], None), (vec![variations(vec![])], Some(serde_json::json!({})))] {
         let value = rest(vec![text(10, "Plain", 2, more, vec![("fontSize", Kv::Float(30.0))])]);
         let mapped = &value["document"]["children"][0]["children"][0];
-        assert!(mapped["style"].get("fontVariations").is_none(), "{}", mapped["style"]);
+        assert_eq!(mapped["style"].get("fontVariations"), mapped_axes.as_ref(), "{}", mapped["style"]);
         let doc = import(&value);
         let (layer, run) = layer_and_run(text_of(&doc, "Plain"));
         assert!(layer.is_empty() && run.is_empty(), "{layer:?} {run:?}");
@@ -350,4 +350,44 @@ fn nested_instances_rank_override_rows_by_depth_and_level() {
     assert_eq!(in_instance("Own"), (axes(&[("opsz", 40.0)]), axes(&[("opsz", 50.0)]), "outr".into()));
     assert_eq!(in_instance("Mixed"), (axes(&[("opsz", 20.0)]), axes(&[("opsz", 50.0)]), "outr".into()));
     assert_eq!(in_instance("Mixed back"), (axes(&[("opsz", 40.0)]), axes(&[("opsz", 25.0)]), "nest".into()));
+}
+
+/// What the `.fig` export writes comes back: the text's axes, a run's own, a run back at its
+/// font's named instance (an empty list, which must not inherit the text's), and an instance
+/// copy that cleared its main's axes.
+#[test]
+fn exported_axes_and_axis_resets_import_back() {
+    use figcraft_doc::{NodeKind, StyleRun};
+    let mut doc = Document::new("Axes");
+    let page = doc.first_page().unwrap();
+    let mut text = TextData::new("Hi there you");
+    text.style.variations = axes(&[("opsz", 12.0), ("wght", 330.0)]);
+    let mut bold = text.style.clone();
+    bold.variations.insert("wght".into(), 650.0);
+    let mut plain = text.style.clone();
+    plain.variations.clear();
+    text.runs = vec![StyleRun { start: 3, end: 8, style: bold }, StyleRun { start: 9, end: 12, style: plain }];
+    doc.create(page, NodeKind::Text(text.into()), "Label", 0.0, 0.0, 200.0, 30.0).unwrap();
+    let component = NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new() };
+    let main = doc.create(page, component, "Card", 0.0, 100.0, 200.0, 40.0).unwrap();
+    let mut title = TextData::new("Title");
+    title.style.variations = axes(&[("opsz", 20.0)]);
+    let main_text = doc.create(main, NodeKind::Text(title.clone().into()), "Title", 0.0, 0.0, 200.0, 30.0).unwrap();
+    let inst = doc.create(page, NodeKind::Instance { component: main, props: Default::default() }, "Card copy", 0.0, 200.0, 200.0, 40.0).unwrap();
+    title.style.variations.clear();
+    let copy = doc.create(inst, NodeKind::Text(title.into()), "Title", 0.0, 0.0, 200.0, 30.0).unwrap();
+    doc.node_mut(copy).unwrap().source = Some(main_text);
+    doc.node_mut(copy).unwrap().overrides.insert("textStyle".into());
+
+    let (bytes, _) = super::export(&doc, None).unwrap();
+    let (back, _) = super::import(&bytes, "Axes").unwrap();
+    let label = text_of(&back, "Label");
+    assert_eq!(label.style.variations, axes(&[("opsz", 12.0), ("wght", 330.0)]));
+    let run = |start: usize| label.runs.iter().find(|r| r.start == start).map(|r| r.style.variations.clone());
+    assert_eq!(run(3), Some(axes(&[("opsz", 12.0), ("wght", 650.0)])));
+    assert_eq!(run(9), Some(BTreeMap::new()), "the reset run keeps no axes: {:?}", label.runs);
+    let titles: Vec<_> = back.nodes().filter(|n| n.name == "Title").map(|n| (n.parent, n.kind.text().unwrap().style.variations.clone())).collect();
+    let copy_parent = back.nodes().find(|n| n.name == "Card copy").map(|n| n.id);
+    assert!(titles.iter().any(|(p, v)| *p != copy_parent && *v == axes(&[("opsz", 20.0)])), "{titles:?}");
+    assert!(titles.iter().any(|(p, v)| *p == copy_parent && v.is_empty()), "the copy's cleared axes stay cleared: {titles:?}");
 }

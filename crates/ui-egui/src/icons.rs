@@ -236,6 +236,8 @@ icons! {
     CurvedConnector,
     Shapes,
     Stamp,
+    /// Washi tape: a slanted strip with zigzag (torn) ends and stripes across it.
+    Tape,
     /// A mind map: a first node with two branches curving out to two lines of text.
     MindMap,
     /// Running a board session: a stopwatch (the timer), two bars (pause) and a ballot going
@@ -245,6 +247,9 @@ icons! {
     Vote,
     /// A measurement: a dimension line with arrowheads between two end ticks.
     Measure,
+    /// The Annotation tool: a note with two lines of text, its leader running down to the dot
+    /// pinned on a layer.
+    Annotate,
     /// A box with an arrow leaving it at the top right (open in a window of its own), and with
     /// one coming back into it (return it).
     PopOut,

@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use egui::{Align2, Color32, CornerRadius, Rect, RichText, Stroke, Ui, pos2, vec2};
-use figcraft_doc::BoardTimer;
+use figcraft_doc::{BoardTimer, VOTE_PROMPT_MAX};
 use figcraft_engine::cmd::facilitate::{self, BADGE_PX};
 use serde_json::{Value, json};
 
@@ -19,12 +19,14 @@ const CELL: f32 = 28.0;
 const PRESETS: [u32; 5] = [1, 3, 5, 10, 15];
 /// What a vote can be on, as `board.vote {on}` takes it.
 const SCOPES: [(&str, &str); 3] = [("all", tr_noop("All objects")), ("stickies", tr_noop("Sticky notes")), ("selection", tr_noop("Selection"))];
+/// The most of a running vote's prompt the pill shows (logical pixels); the rest on hover.
+const PROMPT_W: f32 = 240.0;
 
 /// What the pill shows of the vote: none running (with Results when any are kept or on the
-/// board), or running (your votes left).
+/// board), or running (its prompt and your votes left).
 enum VoteView {
     Off { results: bool },
-    Running { left: u32 },
+    Running { left: u32, prompt: String },
 }
 
 fn vote_view(app: &FigApp) -> VoteView {
@@ -32,7 +34,7 @@ fn vote_view(app: &FigApp) -> VoteView {
     match &doc.vote {
         Some(vote) if !vote.ended => {
             let used: u32 = facilitate::mine(doc, &facilitate::voter(&app.session, &Value::Null)).iter().map(|m| m.1).sum();
-            VoteView::Running { left: vote.per_person.saturating_sub(used) }
+            VoteView::Running { left: vote.per_person.saturating_sub(used), prompt: vote.prompt.clone() }
         }
         ended => VoteView::Off { results: ended.is_some() || !doc.vote_history.is_empty() },
     }
@@ -167,11 +169,20 @@ fn vote_part(app: &mut FigApp, ui: &mut Ui, vote: VoteView, editable: bool, t: &
                 results_popup(app, &resp, editable);
             }
         }
-        VoteView::Running { left } => {
+        VoteView::Running { left, prompt } => {
             let (r, resp) = ui.allocate_exact_size(vec2(20.0, CELL), egui::Sense::hover());
             icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(16.0, 16.0)), Icon::Vote, t.accent_text);
             let hint = tr("Click objects to vote; click your badge to take a vote back");
             resp.on_hover_text(hint);
+            // What everyone is voting on, the whole of it on hover when it's cut.
+            if !prompt.is_empty() {
+                let shown = widgets::elide_font(ui, &prompt, PROMPT_W, semibold(12.0));
+                let resp = ui.label(RichText::new(&shown).font(semibold(12.0)).color(t.text));
+                if shown != prompt {
+                    resp.on_hover_text(&prompt);
+                }
+                ui.add_space(6.0);
+            }
             ui.label(RichText::new(trn("{n} votes left", left as usize, &[])).font(regular(12.0)).color(t.text)).on_hover_text(hint);
             ui.add_space(4.0);
             if editable && widgets::button(ui, tr("End vote"), true, true).clicked() {
@@ -181,7 +192,7 @@ fn vote_part(app: &mut FigApp, ui: &mut Ui, vote: VoteView, editable: bool, t: &
     }
 }
 
-/// The vote button's popover: votes per person, what to vote on, Start.
+/// The vote button's popover: its question (optional), votes per person, what to vote on, Start.
 fn vote_popup(app: &mut FigApp, anchor: &egui::Response) {
     let selected = !app.session.selection().is_empty();
     crate::right::menu_popup(anchor).width(236.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
@@ -189,11 +200,20 @@ fn vote_popup(app: &mut FigApp, anchor: &egui::Response) {
         ui.add_space(2.0);
         ui.label(RichText::new(tr("Voting session")).font(semibold(12.0)));
         let (votes_id, on_id) = (egui::Id::unique("board_vote_votes"), egui::Id::unique("board_vote_on"));
+        let prompt_id = egui::Id::unique("board_vote_prompt");
         let mut votes: u32 = ui.data(|d| d.get_temp(votes_id)).unwrap_or(3);
         let mut on: usize = ui.data(|d| d.get_temp(on_id)).unwrap_or(0);
+        let mut prompt: String = ui.data(|d| d.get_temp(prompt_id)).unwrap_or_default();
         if on == 2 && !selected {
             on = 0;
         }
+        widgets::label(ui, tr("Question"), Tokens::get(ui.ctx()).text_secondary);
+        let field = widgets::text_input(ui, prompt_id.with("field"), &mut prompt, ui.available_width(), tr("Optional"));
+        crate::a11y::text(&field, tr("Question"), &prompt);
+        if prompt.chars().count() > VOTE_PROMPT_MAX {
+            prompt = prompt.chars().take(VOTE_PROMPT_MAX).collect();
+        }
+        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         ui.horizontal(|ui| {
             widgets::label(ui, tr("Votes per person"), Tokens::get(ui.ctx()).text_secondary);
             ui.add(egui::DragValue::new(&mut votes).range(1..=99));
@@ -204,15 +224,19 @@ fn vote_popup(app: &mut FigApp, anchor: &egui::Response) {
                 on = i;
             }
         }
+        let scope = SCOPES.get(on).map_or("all", |s| s.0);
+        let start = widgets::button(ui, tr("Start vote"), true, true).clicked() || enter;
+        if start {
+            app.run("board.vote", json!({"action": "start", "votes": votes, "on": scope, "prompt": prompt}));
+            // The next vote asks its own question.
+            prompt.clear();
+            ui.close();
+        }
         ui.data_mut(|d| {
             d.insert_temp(votes_id, votes);
             d.insert_temp(on_id, on);
+            d.insert_temp(prompt_id, prompt);
         });
-        let scope = SCOPES.get(on).map_or("all", |s| s.0);
-        if widgets::button(ui, tr("Start vote"), true, true).clicked() {
-            app.run("board.vote", json!({"action": "start", "votes": votes, "on": scope}));
-            ui.close();
-        }
     });
 }
 
@@ -230,6 +254,11 @@ fn results_popup(app: &mut FigApp, anchor: &egui::Response, editable: bool) {
         ui.add_space(2.0);
         if let Some(p) = results_header(ui, pick, sessions.len(), secondary) {
             ui.data_mut(|d| d.insert_temp(pick_id, p));
+        }
+        // The question that vote asked, in full.
+        if let Some(prompt) = sessions.get(pick).map(|s| s.vote.prompt.as_str()).filter(|p| !p.is_empty()) {
+            let text = Tokens::get(ui.ctx()).text;
+            ui.add(egui::Label::new(RichText::new(prompt).font(semibold(12.0)).color(text)).wrap());
         }
         if sessions.get(pick).is_none_or(|s| s.rows.is_empty()) {
             widgets::label(ui, tr("No votes yet"), secondary);

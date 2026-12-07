@@ -76,6 +76,48 @@ fn draw_mode_gives_each_drawing_tool_its_own_button_and_keeps_to_it() {
     assert!(!on(&mut u, "Draw"));
 }
 
+/// Every button on screen: label and bounds.
+fn all_buttons(u: &mut Ui) -> Vec<(String, egui::Rect)> {
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let out = u.frame_output(vec![]);
+    let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    nodes
+        .iter()
+        .map(|(_, n)| n)
+        .filter(|n| n.role() == Role::Button)
+        .filter_map(|n| {
+            let b = n.bounds()?;
+            Some((
+                n.label().unwrap_or_default().to_string(),
+                egui::Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)),
+            ))
+        })
+        .collect()
+}
+
+/// Draw mode's Pen and Pencil stand above the pill, a click on the part above it picks them, and
+/// the Pencil's ink bar sits clear of them.
+#[test]
+fn draw_mode_drawing_tools_stand_above_the_pill_and_the_ink_bar_clears_them() {
+    let mut u = Ui::new(Session::new());
+    click(&mut u, "Draw");
+    let all = all_buttons(&mut u);
+    let get = |l: &str| all.iter().find(|(n, _)| n == l).map(|(_, r)| *r).unwrap_or_else(|| panic!("no {l} button"));
+    let (mv, pen, pencil) = (get("Move"), get("Pen"), get("Pencil"));
+    assert!(pen.min.y < mv.min.y && pencil.min.y < mv.min.y, "move {mv:?} pen {pen:?} pencil {pencil:?}");
+    // The ink bar's controls (the Pencil is the tool) are all above the standing tools.
+    let ink = get("Fine");
+    assert!(ink.max.y <= pencil.min.y, "ink bar {ink:?} over the pencil {pencil:?}");
+    // A click above the pill's buttons, on the standing Pen, picks it and keeps Draw mode.
+    let p = pos2(pen.center().x, (pen.min.y + mv.min.y) / 2.0);
+    u.button(p, true);
+    u.button(p, false);
+    u.frame(vec![]);
+    assert_eq!(u.app.session.tool.tool, ToolId::Pen);
+    assert!(on(&mut u, "Draw"));
+}
+
 #[test]
 fn the_pencil_chosen_in_design_mode_stays_in_design_mode() {
     let mut u = Ui::new(Session::new());
@@ -86,4 +128,123 @@ fn the_pencil_chosen_in_design_mode_stays_in_design_mode() {
     click(&mut u, "Draw");
     click(&mut u, "Prototype");
     assert!(!u.app.ui.draw_mode);
+}
+
+/// A standing tool's outline reads against the pill as a control's edge should (3:1), chosen or
+/// not, in both themes: its body's fill (the field colour, or the accent on a light pill) doesn't.
+#[test]
+fn a_standing_tool_outline_reads_against_the_pill_chosen_or_not() {
+    let color = |x: egui::Color32| figcraft_color::Color::from_rgba8(x.r(), x.g(), x.b(), 255);
+    for t in [crate::theme::Tokens::light(), crate::theme::Tokens::dark()] {
+        for active in [false, true] {
+            let ratio = color(crate::toolbar::stand_edge(&t, active)).contrast(color(t.panel));
+            assert!(ratio >= 3.0, "outline contrast {ratio:.2}:1 (chosen: {active})");
+        }
+    }
+}
+
+/// The colours painted in the Pencil's column above the pill, Draw mode's Pencil chosen.
+fn pencil_colours(u: &mut Ui) -> Vec<egui::Color32> {
+    let all = all_buttons(u);
+    let (_, pencil) = all.into_iter().find(|(l, _)| l == "Pencil").expect("the Pencil shows");
+    let out = u.frame_output(vec![]);
+    out.shapes
+        .iter()
+        .filter(|c| {
+            let b = c.shape.visual_bounding_rect();
+            b.width() <= pencil.width() && b.intersects(pencil)
+        })
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Path(p) => Some(p.fill),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The Pencil's lead shows its ink. The automatic ink is black or white by what it draws on, not
+/// by the interface's theme, so its lead shows both in either theme; a chosen colour shows itself.
+#[test]
+fn the_pencils_lead_shows_both_automatic_colours_or_the_chosen_one() {
+    let mut u = Ui::new(Session::new());
+    click(&mut u, "Draw");
+    let black = crate::theme::c32(figcraft_engine::tools::PENCIL_STROKE.0);
+    for theme in ["light", "dark"] {
+        u.app.session.prefs.theme = theme.into();
+        u.frame(vec![]);
+        let shown = pencil_colours(&mut u);
+        assert!(shown.contains(&black) && shown.contains(&egui::Color32::WHITE), "{theme}: {shown:?}");
+    }
+    u.app.run("tool.ink", serde_json::json!({"color": "red"}));
+    let ink = u.app.session.tool.ink(ToolId::Pencil).and_then(|i| i.color).map(crate::theme::c32).expect("a chosen ink");
+    let shown = pencil_colours(&mut u);
+    assert!(shown.contains(&ink), "a chosen ink {ink:?}: {shown:?}");
+}
+
+/// On a canvas narrower than Draw mode's toolbar, a swipe that starts on a standing tool slides
+/// the toolbar as one on any other button does, without picking the tool or drawing.
+#[test]
+fn a_swipe_starting_on_a_standing_tool_scrolls_a_narrow_toolbar() {
+    let mut u = Ui::new(Session::new());
+    click(&mut u, "Draw");
+    u.screen = egui::vec2(800.0, 900.0);
+    u.frame(vec![]);
+    u.frame(vec![]);
+    assert!(crate::toolbar::bar_width(&u.app) > u.app.canvas.rect.width(), "the toolbar overflows the canvas");
+    let pen = find(&mut u, "Pen").expect("the Pen shows").0;
+    let to = pen - egui::vec2(80.0, 0.0);
+    u.drag_to(pen, to);
+    u.button(to, false);
+    u.frame(vec![]);
+    let after = find(&mut u, "Pen").expect("the Pen still shows").0;
+    assert!(after.x < pen.x, "the toolbar slid: Pen at {} before, {} after", pen.x, after.x);
+    assert_eq!(u.app.session.tool.tool, ToolId::Pencil, "the swipe picked nothing");
+    let layers = u.app.session.doc().unwrap().node(u.app.session.page().unwrap()).unwrap().children.len();
+    assert_eq!(layers, 0, "the swipe drew nothing");
+}
+
+/// Zoom to selection keeps clear of Draw mode's standing tools, which reach above the pill.
+#[test]
+fn draw_modes_standing_tools_widen_the_strip_zoom_keeps_clear_of() {
+    let mut u = Ui::new(Session::new());
+    let inset = |u: &mut Ui| {
+        u.frame(vec![]);
+        u.app.session.ds().unwrap().view.bottom_inset
+    };
+    let design = inset(&mut u);
+    click(&mut u, "Draw");
+    let draw = inset(&mut u);
+    assert!(draw > design, "Draw {draw} vs Design {design}");
+    // The top of the strip is above the standing tools' tallest point.
+    let pen = all_buttons(&mut u).into_iter().find(|(l, _)| l == "Pen").expect("the Pen shows").1;
+    assert!(f64::from(u.app.canvas.rect.max.y - pen.min.y) <= draw + 0.5, "Pen top {pen:?} under the strip {draw}");
+}
+
+/// The standing tools are painted above the pill, not only reachable there: their pictures are
+/// visible (inside their clip) over the pill's top edge, below the ink bar, in both themes.
+#[test]
+fn draw_modes_standing_tools_are_painted_above_the_pill() {
+    let mut u = Ui::new(Session::new());
+    click(&mut u, "Draw");
+    for (name, theme) in [("light", crate::theme::Tokens::light()), ("dark", crate::theme::Tokens::dark())] {
+        u.app.session.prefs.theme = name.into();
+        u.frame(vec![]);
+        let all = all_buttons(&mut u);
+        assert!(crate::theme::Tokens::get(&u.ctx) == theme, "the theme took");
+        let get = |l: &str| all.iter().find(|(n, _)| n == l).map(|(_, r)| *r).unwrap_or_else(|| panic!("no {l} button"));
+        let (mv, pen, pencil) = (get("Move"), get("Pen"), get("Pencil"));
+        // The pill's top: the Move button sits in its middle, 8 below it.
+        let top = mv.min.y - 8.0;
+        let out = u.frame_output(vec![]);
+        for tool in [pen, pencil] {
+            // Between the tool's own top (the ink bar ends above it) and the pill's top edge, clear
+            // of the pill's shadow, which reaches a few points above that edge.
+            let band = egui::Rect::from_min_max(pos2(tool.min.x, tool.min.y + 1.0), pos2(tool.max.x, top - 4.0));
+            // The tool's own parts: no wider than its button (the canvas's background is behind it).
+            let shown = out.shapes.iter().any(|c| {
+                let b = c.shape.visual_bounding_rect();
+                b.width() <= tool.width() && b.intersect(c.clip_rect).intersects(band)
+            });
+            assert!(shown, "nothing visible above the pill at {band:?}");
+        }
+    }
 }

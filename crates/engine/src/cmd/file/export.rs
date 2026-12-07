@@ -212,11 +212,12 @@ fn quality_param(cmd: &str, p: &Value) -> Result<Option<u8>> {
 
 /// Whether `p` sets any PDF print option.
 fn has_print_param(p: &Value) -> bool {
-    ["bleed", "cropMarks", "bleedMarks", "cmyk"].iter().any(|k| get(p, k).is_some_and(|v| !v.is_null()))
+    ["bleed", "cropMarks", "bleedMarks", "cmyk", "outputIntent"].iter().any(|k| get(p, k).is_some_and(|v| !v.is_null()))
 }
 
 /// `base` with the PDF print options `p` sets: `bleed` (points, or a length like "3mm" or
-/// "0.125in"), `cropMarks`, `bleedMarks`, `cmyk`.
+/// "0.125in"), `cropMarks`, `bleedMarks`, `cmyk`, `outputIntent` (CMYK with its profile as the
+/// output intent: turns `cmyk` on; `cmyk: false` turns it off, and the two together are refused).
 pub(in crate::cmd) fn print_param(cmd: &str, p: &Value, mut base: PrintSettings) -> Result<PrintSettings> {
     match get(p, "bleed") {
         None | Some(Value::Null) => {}
@@ -230,11 +231,20 @@ pub(in crate::cmd) fn print_param(cmd: &str, p: &Value, mut base: PrintSettings)
                 .ok_or_else(|| bad(cmd, "bleed: points, or a length like \"3mm\" or \"0.125in\" (up to 144 pt, 2 in)"))?;
         }
     }
-    for (key, slot) in [("cropMarks", &mut base.crop_marks), ("bleedMarks", &mut base.bleed_marks), ("cmyk", &mut base.cmyk)] {
-        match get(p, key) {
-            None | Some(Value::Null) => {}
-            Some(v) => *slot = bool_of(v).ok_or_else(|| bad(cmd, format!("{key}: true or false")))?,
+    let flag = |key: &str| match get(p, key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => bool_of(v).map(Some).ok_or_else(|| bad(cmd, format!("{key}: true or false"))),
+    };
+    for (key, slot) in [("cropMarks", &mut base.crop_marks), ("bleedMarks", &mut base.bleed_marks)] {
+        if let Some(on) = flag(key)? {
+            *slot = on;
         }
+    }
+    match (flag("cmyk")?, flag("outputIntent")?) {
+        (Some(false), Some(true)) => return Err(bad(cmd, "outputIntent: needs cmyk (CMYK colour)")),
+        (cmyk, Some(intent)) => (base.cmyk, base.output_intent) = (cmyk.unwrap_or(base.cmyk) || intent, intent),
+        (Some(cmyk), None) => (base.cmyk, base.output_intent) = (cmyk, cmyk && base.output_intent),
+        (None, None) => {}
     }
     Ok(base)
 }

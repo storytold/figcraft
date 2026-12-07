@@ -1126,7 +1126,6 @@ status = "draft — needs native review"
 "Recent" = "সাম্প্রতিক"
 "Recent files" = "সাম্প্রতিক ফাইল"
 "Recents" = "সাম্প্রতিকসমূহ"
-"Recovered {n} unsaved files after the app quit unexpectedly: save them to keep them" = { one = "অ্যাপটি অপ্রত্যাশিতভাবে বন্ধ হয়ে যাওয়ার পর একটি অসংরক্ষিত ফাইল পুনরুদ্ধার করা হয়েছে: এটি রাখতে সেভ করুন", other = "অ্যাপটি অপ্রত্যাশিতভাবে বন্ধ হয়ে যাওয়ার পর {n}টি অসংরক্ষিত ফাইল পুনরুদ্ধার করা হয়েছে: এগুলো রাখতে সেভ করুন" }
 "Rectangle" = "আয়তক্ষেত্র"
 "Rectangles" = "আয়তক্ষেত্রসমূহ"
 "Red" = "লাল"

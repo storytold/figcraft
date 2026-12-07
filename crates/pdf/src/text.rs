@@ -26,6 +26,8 @@ struct Run {
     size: f64,
     x0: f64,
     y0: f64,
+    /// The horizontal and vertical scale the run's glyphs are drawn at ([`glyph_scale`]).
+    scale: (f64, f64),
     /// (glyph id, x, y, advance, source text range in `text`)
     glyphs: Vec<(u32, f64, f64, f64, Range<usize>)>,
     text: String,
@@ -175,18 +177,25 @@ fn glyph_runs(ex: &mut Exporter, s: &mut Surface, selection: GlyphSelection<'_>,
             // Glyphs at a variable font instance other than the default are outlined (an
             // embedded font draws its default instance).
             let has_source = g.char_end > g.char_start && g.char_end <= chars.len() && g.coords.is_empty();
-            let font = if has_source && g.size.is_finite() && g.size > 0.0 && g.x.is_finite() && g.y.is_finite() { ex.font(&g.face) } else { None };
-            let Some(font) = font else {
-                // List markers, ellipses and unembeddable fonts: outlines.
+            // A run's scale would scale its paint too: a gradient, laid out over the whole layer,
+            // is drawn on condensed glyphs' outlines instead.
+            let scale = glyph_scale(g).filter(|s| *s == (1.0, 1.0) || matches!(p.kind, PaintKind::Solid { .. }));
+            let font = match scale {
+                Some(_) if has_source && g.size.is_finite() && g.size > 0.0 && g.x.is_finite() && g.y.is_finite() => ex.font(&g.face),
+                _ => None,
+            };
+            let (Some(font), Some(scale)) = (font, scale) else {
+                // List markers, ellipses, unembeddable fonts and other warps: outlines.
                 rest.extend(g.path());
                 continue;
             };
-            let continues = run.as_ref().is_some_and(|r| r.face == g.face.id && (r.size - g.size).abs() < 1e-9);
+            let continues = run.as_ref().is_some_and(|r| r.face == g.face.id && (r.size - g.size).abs() < 1e-9 && r.scale == scale);
             if !continues {
                 if let Some(r) = run.take() {
                     write_run(s, r, p, frame, ex.ink());
                 }
-                run = Some(Run { face: g.face.id, font, size: g.size, x0: g.x, y0: g.y, glyphs: Vec::new(), text: String::new(), last_chars: None });
+                let (x0, y0) = (g.x, g.y);
+                run = Some(Run { face: g.face.id, font, size: g.size, x0, y0, scale, glyphs: Vec::new(), text: String::new(), last_chars: None });
             }
             if let Some(r) = run.as_mut() {
                 push_glyph(r, g, chars);
@@ -197,6 +206,16 @@ fn glyph_runs(ex: &mut Exporter, s: &mut Surface, selection: GlyphSelection<'_>,
         }
     }
     rest
+}
+
+/// The horizontal and vertical scale a glyph's warp draws it at about its own origin (a line a
+/// stand-in font is condensed to fit its box with; 1 × 1 unwarped). None for any other warp,
+/// which only outlines draw.
+fn glyph_scale(g: &Glyph) -> Option<(f64, f64)> {
+    let [a, b, c, d, e, f] = g.warp.as_coeffs();
+    let near = |u: f64, v: f64| (u - v).abs() <= 1e-6 * u.abs().max(v.abs()).max(1.0);
+    let about_origin = near(e, g.x * (1.0 - a)) && near(f, g.y * (1.0 - d));
+    (b == 0.0 && c == 0.0 && a.is_finite() && d.is_finite() && a > 0.0 && d > 0.0 && about_origin).then_some((a, d))
 }
 
 fn push_glyph(r: &mut Run, g: &Glyph, chars: &[char]) {
@@ -220,6 +239,11 @@ fn write_run(s: &mut Surface, r: Run, p: &Paint, frame: PaintFrame, ink: crate::
     }
     let Some((paint, opacity)) = vector_paint(p, frame.size.width, frame.size.height, ink) else { return };
     let size = r.size;
+    // A condensed run is written at its glyphs' natural size and scaled about its start, so the
+    // text stays selectable and draws as narrow as on the canvas.
+    let (sx, sy) = r.scale;
+    let (x0, y0) = (r.x0, r.y0);
+    let local = |x: f64, y: f64| (x0 + (x - x0) / sx, y0 + (y - y0) / sy);
     let glyphs: Vec<KrillaGlyph> = r
         .glyphs
         .iter()
@@ -227,14 +251,16 @@ fn write_run(s: &mut Surface, r: Run, p: &Paint, frame: PaintFrame, ink: crate::
         .map(|(i, (gid, x, y, advance, range))| {
             // Absolute positions: each advance reaches the next glyph's pen position.
             let next = r.glyphs.get(i + 1).map_or(x + advance, |n| n.1);
-            KrillaGlyph::new(GlyphId::new(*gid), ((next - x) / size) as f32, 0.0, ((r.y0 - y) / size) as f32, 0.0, range.clone(), None)
+            let ((lx, ly), (lnext, _)) = (local(*x, *y), local(next, *y));
+            KrillaGlyph::new(GlyphId::new(*gid), ((lnext - lx) / size) as f32, 0.0, ((y0 - ly) / size) as f32, 0.0, range.clone(), None)
         })
         .collect();
     let pb = blend(p.blend);
     if let Some(b) = pb {
         s.push_blend_mode(b);
     }
-    s.push_transform(&to_xf(frame.transform));
+    let squeeze = Affine::translate((x0, y0)) * Affine::scale_non_uniform(sx, sy) * Affine::translate((-x0, -y0));
+    s.push_transform(&to_xf(frame.transform * squeeze));
     s.set_stroke(None);
     s.set_fill(Some(Fill { paint, opacity, rule: FillRule::NonZero }));
     s.draw_glyphs(Point::from_xy(r.x0 as f32, r.y0 as f32), &glyphs, r.font, &r.text, size as f32, false);

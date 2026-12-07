@@ -1166,7 +1166,6 @@ status = "draft — needs native review"
 "Recent" = "Nedavno"
 "Recent files" = "Nedavne datoteke"
 "Recents" = "Nedavno"
-"Recovered {n} unsaved files after the app quit unexpectedly: save them to keep them" = { one = "Vraćena je {n} nesačuvana datoteka nakon neočekivanog zatvaranja aplikacije: sačuvajte je da je zadržite", few = "Vraćene su {n} nesačuvane datoteke nakon neočekivanog zatvaranja aplikacije: sačuvajte ih da ih zadržite", other = "Vraćeno je {n} nesačuvanih datoteka nakon neočekivanog zatvaranja aplikacije: sačuvajte ih da ih zadržite" }
 "Rectangle" = "Pravougaonik"
 "Rectangles" = "Pravougaonici"
 "Red" = "Crvena"

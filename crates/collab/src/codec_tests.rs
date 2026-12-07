@@ -242,6 +242,7 @@ fn samples() -> (Vec<ClientMsg>, Vec<ServerMsg>) {
         })),
         ServerMsg::Reported { error: None },
         ServerMsg::Reported { error: Some("too many reports".into()) },
+        ServerMsg::LibraryPublished { library: "lib-1".into(), version: 4 },
     ];
     (client, server)
 }

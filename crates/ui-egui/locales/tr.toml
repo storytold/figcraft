@@ -1110,7 +1110,6 @@ name = "Türkçe"
 "Recent" = "Son kullanılan"
 "Recent files" = "Son dosyalar"
 "Recents" = "Son kullanılanlar"
-"Recovered {n} unsaved files after the app quit unexpectedly: save them to keep them" = { other = "Uygulama beklenmedik şekilde kapandıktan sonra kaydedilmemiş {n} dosya kurtarıldı: saklamak için onları kaydedin" }
 "Rectangle" = "Dikdörtgen"
 "Rectangles" = "Dikdörtgenler"
 "Red" = "Kırmızı"

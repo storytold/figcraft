@@ -191,8 +191,8 @@ pub fn handle_at(doc: &Document, sel: &[NodeId], p: Point, zoom: f64) -> Option<
     let corners = selection_box(doc, sel)?;
     // Lines (zero height) only get end handles.
     let is_line = sel.len() == 1 && sel.first().and_then(|i| doc.node(*i)).is_some_and(|n| matches!(n.kind, NodeKind::Line));
-    // A code block keeps only its width: no corners, top or bottom to drag.
-    let width_only = crate::board::is_one_code_block(doc, sel);
+    // A code block keeps only its width, tape only its length: no corners, top or bottom to drag.
+    let width_only = crate::board::width_only(doc, sel);
     handles_among(&corners, p, zoom, is_line, &|h| !width_only || matches!(h, Handle::Edge(1 | 3)))
 }
 

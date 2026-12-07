@@ -250,10 +250,15 @@ impl LiveLink for NetLink {
         true
     }
 
-    fn library_background(&mut self, jobs: Vec<(String, LibraryReq)>) {
-        if !jobs.is_empty() && !self.fetching.swap(true, Ordering::SeqCst) {
-            self.ask(exchange::libraries(jobs.into(), self.fetching.clone()));
+    fn library_background(&mut self, jobs: Vec<(String, LibraryReq)>) -> bool {
+        if jobs.is_empty() {
+            return true;
         }
+        if self.fetching.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        self.ask(exchange::libraries(jobs.into(), self.fetching.clone()));
+        true
     }
 
     fn leave(&mut self, session: SessionId) {

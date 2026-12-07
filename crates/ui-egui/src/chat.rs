@@ -1913,7 +1913,7 @@ impl Chat {
                     });
                 });
                 match &status {
-                    Some(CliStatus::Missing) => command_hint(ui, t, tr("Not installed. Install it with:"), s.install),
+                    Some(CliStatus::Missing) => command_hint(ui, t, tr("Not installed. Install it with:"), s.install_command(cfg!(windows))),
                     Some(CliStatus::SignedOut(_)) => command_hint(ui, t, tr("Installed, not signed in. Sign in with:"), s.login),
                     _ => {}
                 }

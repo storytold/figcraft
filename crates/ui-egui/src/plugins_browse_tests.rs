@@ -2,7 +2,9 @@
 //! only asks (it shows the permissions, nothing is downloaded), the confirmation's Install installs,
 //! and the installed plugin's row then offers Remove. Against a directory that answers later (as the
 //! network does), Browse and Install show that they're on their way and can be cancelled, the
-//! window keeps working meanwhile, and the installed plugin is saved at once.
+//! window keeps working meanwhile, and the installed plugin is saved at once. A newer version found
+//! in the background is offered in the Installed tab and updates the plugin, after the confirmation
+//! when its permissions change.
 
 use std::sync::{Arc, Mutex};
 
@@ -22,13 +24,20 @@ struct Link(Arc<Mutex<usize>>, Vec<u8>);
 
 /// The scripted directory's answer to `req` for the bundle `bytes`.
 fn reply(bytes: &[u8], req: PluginReq) -> PluginReply {
+    reply_version(bytes, "1.0.0", req)
+}
+
+/// [`reply`] from a directory whose latest version is `version` (`bytes` is its bundle); the entry
+/// shows the commands the bundle's manifest asks for, as a real directory does.
+fn reply_version(bytes: &[u8], version: &str, req: PluginReq) -> PluginReply {
+    let manifest = Bundle::decode(bytes, usize::MAX).unwrap().check().unwrap();
     let entry = PluginEntry {
         id: ID.into(),
         name: "Grid maker".into(),
-        version: "1.0.0".into(),
+        version: version.into(),
         author: "Ada".into(),
         access: "write".into(),
-        commands: vec!["shape.rectangle".into()],
+        commands: manifest.permissions.commands,
         bytes: bytes.len() as u64,
         sha256: sha256_hex(bytes),
         ..PluginEntry::default()
@@ -96,10 +105,15 @@ impl LiveLink for Later {
 
 /// Answer the requests out, as the network would; how many there were.
 fn deliver(wire: &Arc<Mutex<Wire>>, bytes: &[u8]) -> usize {
+    deliver_version(wire, bytes, "1.0.0")
+}
+
+/// [`deliver`] from a directory whose latest version is `version`.
+fn deliver_version(wire: &Arc<Mutex<Wire>>, bytes: &[u8], version: &str) -> usize {
     let mut w = wire.lock().unwrap();
     let out = std::mem::take(&mut w.out);
     for (job, req) in &out {
-        w.answers.push(Event::Net { job: *job, reply: Box::new(NetReply::Plugins(Ok(reply(bytes, req.clone())))) });
+        w.answers.push(Event::Net { job: *job, reply: Box::new(NetReply::Plugins(Ok(reply_version(bytes, version, req.clone())))) });
     }
     out.len()
 }
@@ -136,9 +150,19 @@ pub(crate) fn click(u: &mut Ui, at: Pos2) {
 }
 
 fn bundle() -> Vec<u8> {
+    bundle_version("1.0.0")
+}
+
+fn bundle_version(version: &str) -> Vec<u8> {
+    bundle_calling(version, &["shape.rectangle"])
+}
+
+/// Version `version` of the plugin, asking to call `commands`.
+fn bundle_calling(version: &str, commands: &[&str]) -> Vec<u8> {
     let wasm =
         wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "figcraft_run") (param i32) (result i32) i32.const 0))"#).unwrap();
-    let manifest = json!({"id": ID, "name": "Grid maker", "version": "1.0.0", "main": "g.wasm", "permissions": {"access": "write", "commands": ["shape.rectangle"]}});
+    let manifest =
+        json!({"id": ID, "name": "Grid maker", "version": version, "main": "g.wasm", "permissions": {"access": "write", "commands": commands}});
     Bundle { manifest: manifest.to_string(), wasm, assets: Vec::new() }.encode()
 }
 
@@ -230,4 +254,87 @@ fn browsing_and_installing_show_progress_and_never_wait() {
     assert!(u.app.ui.toast.as_ref().is_some_and(|(t, _)| t.contains("Installed Grid maker")), "{:?}", u.app.ui.toast);
     let kept = saved.lock().unwrap();
     assert_eq!(kept.last().map(|p| p.plugins.len()), Some(1), "the plugin list was saved at once, not at quit");
+}
+
+#[test]
+fn a_newer_version_found_in_the_background_is_offered_and_updates() {
+    let (wire, old) = (Arc::new(Mutex::new(Wire::default())), bundle());
+    let mut s = Session::new();
+    s.live.install(Box::new(Link(Arc::new(Mutex::new(0)), old)));
+    s.execute("plugin.directory.install", &json!({"id": ID, "server": "ws://127.0.0.1:9/", "confirm": true})).unwrap();
+    s.live.install(Box::new(Later(wire.clone())));
+    let mut u = Ui::new(s);
+    u.app.ui.plugins_window = true;
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    // At startup the directory the plugin came from is asked, without waiting for it.
+    assert!(u.app.session.waiting_for("plugin.directory.updates"));
+    assert!(!shows(&mut u, "is available"));
+    let two = bundle_version("2.0.0");
+    assert_eq!(deliver_version(&wire, &two, "2.0.0"), 1);
+    u.frame(vec![]);
+    assert!(shows(&mut u, "Version 2.0.0 is available."), "Manage plugins offers the update");
+    assert!(wire.lock().unwrap().out.is_empty(), "the directory isn't asked again before the interval");
+    // The same permissions: Update installs it without asking again.
+    let row = centre(&named(&mut u, "Update")[0]);
+    click(&mut u, row);
+    assert_eq!(u.app.ui.plugins_manage.confirm, None);
+    assert!(u.app.session.waiting_for("plugin.directory.install"));
+    assert_eq!(deliver_version(&wire, &two, "2.0.0"), 1);
+    u.frame(vec![]);
+    assert_eq!(u.app.session.prefs.plugins[0].manifest.version, "2.0.0", "updated");
+    assert!(u.app.ui.toast.as_ref().is_some_and(|(t, _)| t.contains("Updated Grid maker")), "{:?}", u.app.ui.toast);
+    assert!(!shows(&mut u, "is available") && named(&mut u, "Update").is_empty(), "the notice goes once it's updated");
+    // The next check, an interval later, finds a version that asks for other permissions: they're
+    // shown first, and the confirmation's Update installs it.
+    let later = u.app.now_secs() + crate::plugins_ui::UPDATE_CHECK_SECS;
+    u.advance_clock(later);
+    u.frame(vec![]);
+    let three = bundle_calling("3.0.0", &["shape.rectangle", "text.create"]);
+    assert_eq!(deliver_version(&wire, &three, "3.0.0"), 1);
+    u.frame(vec![]);
+    assert!(shows(&mut u, "It asks for other permissions."));
+    let row = centre(&named(&mut u, "Update")[0]);
+    click(&mut u, row);
+    assert_eq!(u.app.ui.plugins_manage.confirm.as_deref(), Some(ID), "other permissions: Update asks first");
+    assert!(wire.lock().unwrap().out.is_empty(), "nothing is downloaded before the user confirms");
+    u.frame(vec![]);
+    assert!(shows(&mut u, "It asks permission to:") && shows(&mut u, "From ws://127.0.0.1:9/"));
+    assert!(shows(&mut u, "call only: shape.rectangle, text.create"), "the confirmation shows the new permissions");
+    let confirm = named(&mut u, "Update").into_iter().map(|n| centre(&n)).find(|p| p.distance(row) > 4.0).unwrap();
+    click(&mut u, confirm);
+    assert_eq!(deliver_version(&wire, &three, "3.0.0"), 1);
+    u.frame(vec![]);
+    let installed = &u.app.session.prefs.plugins[0].manifest;
+    assert_eq!(installed.version, "3.0.0", "updated after the confirmation");
+    assert_eq!(installed.permissions.commands, ["shape.rectangle", "text.create"], "with the permissions shown");
+    assert_eq!(u.app.ui.plugins_manage.confirm, None);
+}
+
+#[test]
+fn removing_a_plugin_while_its_update_downloads_keeps_it_removed() {
+    let (wire, old) = (Arc::new(Mutex::new(Wire::default())), bundle());
+    let mut s = Session::new();
+    s.live.install(Box::new(Link(Arc::new(Mutex::new(0)), old)));
+    s.execute("plugin.directory.install", &json!({"id": ID, "server": "ws://127.0.0.1:9/", "confirm": true})).unwrap();
+    s.live.install(Box::new(Later(wire.clone())));
+    let mut u = Ui::new(s);
+    u.app.ui.plugins_window = true;
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let two = bundle_version("2.0.0");
+    assert_eq!(deliver_version(&wire, &two, "2.0.0"), 1);
+    u.frame(vec![]);
+    let update = centre(&named(&mut u, "Update")[0]);
+    click(&mut u, update);
+    assert!(u.app.session.waiting_for("plugin.directory.install"));
+    let remove = centre(&named(&mut u, "Remove")[0]);
+    click(&mut u, remove);
+    assert!(u.app.session.prefs.plugins.is_empty());
+    assert!(!u.app.session.waiting_for("plugin.directory.install"), "removing it stops waiting for its update");
+    // The download arriving late doesn't put it back.
+    deliver_version(&wire, &two, "2.0.0");
+    u.frame(vec![]);
+    u.frame(vec![]);
+    assert!(u.app.session.prefs.plugins.is_empty(), "the removed plugin stays removed");
 }
