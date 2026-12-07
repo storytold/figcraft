@@ -1197,7 +1197,7 @@ fn squeeze_added_glyphs(out: &mut TextLayout, k: f64) {
 }
 
 fn truncate_layout(out: &mut TextLayout, finish: &LayoutFinish<'_>, squeeze: f64) {
-    let LayoutFinish { text, box_height, wrap, lines, items, styles, .. } = *finish;
+    let LayoutFinish { text, box_height, wrap, lines, items, styles, saved_box, .. } = *finish;
     let trim = text.leading_trim == LeadingTrim::CapHeight && text.path.is_none();
     let bottom = |line: &Line| if trim { line.baseline } else { line.top + line.height };
     // Truncation by height.
@@ -1241,7 +1241,10 @@ fn truncate_layout(out: &mut TextLayout, finish: &LayoutFinish<'_>, squeeze: f64
                 l.glyph_end = gend;
             }
         }
-        add_ellipsis(out, wrap);
+        // An auto-width text a stand-in condensed to the width its file saved keeps its ellipsis
+        // inside that width too.
+        let saved_width = saved_box.filter(|_| text.auto_resize == TextAutoResize::WidthAndHeight).map(|(w, _)| w);
+        add_ellipsis(out, wrap.or(saved_width));
         squeeze_added_glyphs(out, squeeze);
         // The ellipsis can make the last line the widest: an auto-width box hugs it too.
         out.width = out.width.max(out.lines.last().map_or(0.0, |l| l.width));

@@ -151,6 +151,27 @@ fn an_auto_width_text_in_a_stand_in_keeps_to_the_width_its_file_saved() {
 }
 
 #[test]
+fn an_auto_width_text_cut_at_its_line_limit_in_a_stand_in_keeps_its_ellipsis_in_the_width_its_file_saved() {
+    let Some(t) = text("Lorem\ndolor sit amet\nconsectetur") else { return };
+    let mut t = missing_font(&t);
+    t.auto_resize = TextAutoResize::WidthAndHeight;
+    t.max_lines = 2;
+    let own = layout(&t, None, None);
+    assert!(own.truncated && own.lines.len() == 2, "the text is cut after two lines");
+    // The file's own font set it 10% narrower than the stand-in does.
+    let (w, h) = (own.width * 0.9, own.height);
+    t.save_size(w, h);
+    let l = layout(&t, Some(w), Some(h));
+    assert!(l.truncated && l.lines.len() == 2);
+    let last = l.lines.last().map(|line| l.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or(&[])).unwrap_or(&[]);
+    let ellipsis = last.last().expect("the last line draws");
+    assert_eq!(ellipsis.char_start, ellipsis.char_end, "the last line ends in an ellipsis");
+    assert!(ellipsis.x + ellipsis.advance <= w + 1e-6, "the ellipsis ends at {} in a box {w} wide", ellipsis.x + ellipsis.advance);
+    let (x0, x1) = ink_x(&l);
+    assert!(l.width <= w + 1e-6 && x0 >= -1.0 && x1 <= w + 1.0, "ink {x0}..{x1}, width {} in a box {w} wide", l.width);
+}
+
+#[test]
 fn an_auto_height_text_in_a_stand_in_keeps_to_the_height_its_file_saved() {
     let Some(t) = text("Lorem ipsum dolor sit") else { return };
     let mut t = missing_font(&t);

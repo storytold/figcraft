@@ -125,6 +125,44 @@ fn a_stand_in_font_keeps_an_opened_text_inside_its_box_beside_its_neighbour() {
     assert!(canvas_x(&s, text) + ink <= canvas_x(&s, rect) + 1.0, "the text doesn't run over the rectangle");
 }
 
+/// Opened `.fig` auto-width text in a font this machine lacks (#2030), cut at its line limit, in
+/// a row before a rectangle: the stand-in sets it 10% wider than the file's font did. Its lines
+/// and its ellipsis keep to the width the file saved, so they don't run over the rectangle.
+#[test]
+fn a_stand_in_font_keeps_the_ellipsis_of_opened_auto_width_text_off_its_neighbour() {
+    use figcraft_doc::{NodeKind, TextAutoResize};
+    use figcraft_geom::Shape;
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let text = id(&s.execute("text.create", &json!({"text": "Lorem\ndolor sit amet\nconsectetur", "x": 0, "y": 0})).unwrap());
+    let rect = id(&s.execute("shape.rectangle", &json!({"x": 300, "y": 0, "width": 50, "height": 20})).unwrap());
+    s.execute("layout.add", &json!({"ids": [text, rect], "direction": "horizontal"})).unwrap();
+    let n = s.doc_mut().unwrap().node_mut(text).unwrap();
+    let NodeKind::Text(t) = &mut n.kind else { panic!("not a text") };
+    t.style.font_family = "Figcraft Missing Test Family".into();
+    t.auto_resize = TextAutoResize::WidthAndHeight;
+    t.max_lines = 2;
+    let own = figcraft_text::layout(t, None, None);
+    if own.width <= 0.0 {
+        return; // No font on this machine.
+    }
+    assert!(own.truncated, "the text is cut after two lines");
+    let (w, h) = (own.width * 0.9, own.height);
+    t.save_size(w, h);
+    (n.width, n.height) = (w, h);
+    s.execute("node.set", &json!({"id": text, "props": {"name": "Label"}})).unwrap();
+    let before = canvas_x(&s, rect);
+    s.execute("node.set", &json!({"id": rect, "props": {"name": "Neighbour"}})).unwrap();
+    assert_eq!(canvas_x(&s, rect), before, "the rectangle stays where it was");
+    let n = s.doc().unwrap().node(text).unwrap();
+    assert_eq!((n.width, n.height), (w, h), "the box keeps the file's size");
+    let (l, _) = figcraft_text::layout_node(n).unwrap();
+    assert!(l.truncated, "the text still ends in an ellipsis");
+    let ink = l.glyphs.iter().map(|g| g.path().bounding_box().x1).fold(f64::NEG_INFINITY, f64::max);
+    assert!(ink <= w + 1.0, "ink to {ink} in a box {w} wide");
+    assert!(canvas_x(&s, text) + ink <= canvas_x(&s, rect) + 1.0, "the text doesn't run over the rectangle");
+}
+
 /// Opened `.fig` auto-size text in a font this machine lacks (#2030), with the size its file
 /// saved, beside a rectangle: auto width in a row with the rectangle after it, auto height in a
 /// column with the rectangle below. The stand-in sets the text 10% wider (auto width) or taller
