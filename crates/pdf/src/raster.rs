@@ -1,7 +1,7 @@
-//! Rasterised parts: effects (shadows, blurs, noise, texture) drawn by the tiny-skia renderer
+//! Rasterised parts: effects (shadows, blurs, noise, texture, shader) drawn by the tiny-skia renderer
 //! and placed as images in page space.
 //!
-//! - Nodes with a layer blur, noise or texture are rendered whole (`figcraft_render`) and placed
+//! - Nodes with a layer blur, noise, texture or shader are rendered whole (`figcraft_render`) and placed
 //!   as one image.
 //! - Drop and inner shadows are computed from a render of the node without its effects (the
 //!   renderer's own shadows: spread offsets the outline, blur, tint, offset, knock-out), so the

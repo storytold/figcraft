@@ -2471,7 +2471,8 @@ through the outlines of its layers.
   progressive blur's settings are open its start and end points are handles on the canvas.
   Generated CSS leaves progressive blurs out (CSS blurs are uniform); Inspect lists the ramp.
 - **Shader** (`shader`) draws a generated pattern over the layer's pixels, from `color` to
-  `secondary` (each with its opacity) with the shader's `blend` mode: `pattern` is `waves`
+  `secondary` (each with its opacity) with the shader's `blend` mode, within the layer's own
+  coverage (it changes colours, not opacity: a translucent fill or a soft edge stays as it was): `pattern` is `waves`
   (parallel bands), `rings` (around the layer's centre), `swirl` (three arms turning round the
   centre) or `plasma` (overlapping waves); `scale` is one period in document units (0.5–10,000)
   and `angle` turns the pattern clockwise in degrees. The pattern is in the layer's own

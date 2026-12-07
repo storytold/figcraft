@@ -63,6 +63,24 @@ fn progressive_layer_blur_is_rasterised() {
     assert!(images(&d, f) > plain);
 }
 
+#[test]
+fn a_shader_layer_is_the_renderers_image_with_its_transparency() {
+    // A half-transparent blue rectangle: vector without the shader, the renderer's image with it
+    // (the pixels the PNG export draws), its coverage kept as the image's soft mask.
+    let mut d = Document::new("pdf shader");
+    let p = d.first_page().unwrap();
+    let r = d.create(p, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 100.0).unwrap();
+    d.get_mut(r).unwrap().fills = vec![Paint::solid(Color::from_hex("3366CC80").unwrap())];
+    let plain = export_pdf(&d, &[r], &PdfOptions::default()).unwrap();
+    d.get_mut(r).unwrap().effects = vec![Effect { kind: EffectKind::Shader(figcraft_doc::Shader::default()), visible: true }];
+    let shaded = export_pdf(&d, &[r], &PdfOptions::default()).unwrap();
+    assert!(inflated(&plain).contains(FILL), "the plain layer is vector");
+    assert!(!inflated(&shaded).contains(FILL), "the shaded layer isn't drawn as vector too");
+    // The colour image and its soft mask (an image of its own).
+    assert_eq!(count_images(&shaded), count_images(&plain) + 2);
+    assert!(String::from_utf8_lossy(&shaded).contains("/SMask"), "the image keeps the layer's transparency");
+}
+
 fn count_images(pdf: &[u8]) -> usize {
     String::from_utf8_lossy(pdf).matches("/Subtype/Image").count()
 }

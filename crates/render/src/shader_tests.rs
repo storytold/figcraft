@@ -95,6 +95,51 @@ fn a_larger_scale_draws_wider_bands() {
     assert!(bands(10.0) > bands(40.0), "{} vs {}", bands(10.0), bands(40.0));
 }
 
+/// The alpha of every pixel of `with`, against `without`: the largest difference.
+fn coverage_change(with: &Pixmap, without: &Pixmap) -> u8 {
+    with.data().iter().zip(without.data()).skip(3).step_by(4).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0)
+}
+
+#[test]
+fn a_translucent_fill_keeps_its_opacity_and_takes_the_pattern() {
+    // A 50% fill under an opaque shader, and under a half-transparent one: still 50%.
+    for s in [opaque(ShaderPattern::Waves), Shader::default()] {
+        let (mut d, r) = square(s.clone());
+        d.get_mut(r).unwrap().fills = vec![Paint::solid(Color::from_hex("80808080").unwrap())];
+        let with = render_at(&d, r, (0.0, 0.0));
+        d.get_mut(r).unwrap().effects.clear();
+        let without = render_at(&d, r, (0.0, 0.0));
+        assert!(coverage_change(&with, &without) <= 1, "{s:?}: {}", coverage_change(&with, &without));
+        assert!((127..=129).contains(&px(&with, 100, 100)[3]), "{:?}", px(&with, 100, 100));
+        // And it is recoloured: somewhere more red or blue than the grey's green.
+        let tinted = (52..148).any(|x| {
+            let c = px(&with, x, 100);
+            c[0].max(c[2]) > c[1] + 8
+        });
+        assert!(tinted, "{s:?}");
+    }
+}
+
+#[test]
+fn antialiased_edges_stay_as_soft() {
+    // An ellipse off the pixel grid: its edge pixels are partly covered, and stay so.
+    for pattern in ShaderPattern::ALL {
+        let mut d = Document::new("shader edge");
+        let p = d.first_page().unwrap();
+        let kind = NodeKind::Ellipse { start: 0.0, sweep: std::f64::consts::TAU, inner: 0.0 };
+        let r = d.create(p, kind, "E", 50.3, 50.6, 99.4, 80.2).unwrap();
+        let n = d.get_mut(r).unwrap();
+        n.fills = vec![Paint::solid(Color::from_hex("808080").unwrap())];
+        n.effects = vec![Effect { kind: EffectKind::Shader(opaque(pattern)), visible: true }];
+        let with = render_at(&d, r, (0.0, 0.0));
+        d.get_mut(r).unwrap().effects.clear();
+        let without = render_at(&d, r, (0.0, 0.0));
+        let soft = without.data().iter().skip(3).step_by(4).filter(|a| (1..255).contains(*a)).count();
+        assert!(soft > 50, "the edge is antialiased: {soft}");
+        assert!(coverage_change(&with, &without) <= 1, "{pattern:?}: {}", coverage_change(&with, &without));
+    }
+}
+
 #[test]
 fn hostile_values_draw_without_crashing() {
     for (scale, angle) in [(f64::NAN, f64::NAN), (f64::INFINITY, 1e308), (0.0, -1e300), (-5.0, 0.0), (1e300, f64::NEG_INFINITY)] {

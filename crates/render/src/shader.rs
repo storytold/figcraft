@@ -10,16 +10,39 @@ use std::f64::consts::TAU;
 use tiny_skia::Pixmap;
 
 /// Draw `s`'s pattern over the pixels of `layer` (local → layer pixels `xf`, the layer's box
-/// `size` in local units), each pixel of the pattern at the alpha of the pixel under it, blended
-/// with the shader's blend mode.
+/// `size` in local units), blended with the shader's blend mode, within the layer's own coverage:
+/// each pixel keeps its alpha (a translucent fill stays as translucent, an antialiased edge as
+/// soft) and only its colour changes.
 pub fn shader(layer: &mut Pixmap, s: &Shader, xf: Affine, size: (f64, f64)) {
-    if let Some(p) = pattern(layer, s, xf, size) {
-        crate::paint::composite(layer, (0, 0), &p, 1.0, s.blend);
+    let Some(p) = pattern(layer, s, xf, size) else { return };
+    // The pattern blends over the layer's colours as if they were opaque, then each pixel goes
+    // back to its own coverage (source-atop): drawn straight over it, an opaque pattern would turn
+    // a 50% pixel 75% opaque.
+    let Some(mut opaque) = Pixmap::new(layer.width(), layer.height()) else { return };
+    for (o, l) in opaque.data_mut().chunks_exact_mut(4).zip(layer.data().chunks_exact(4)) {
+        let a = u32::from(l[3]);
+        if a == 0 {
+            continue;
+        }
+        let straight = |c: u8| ((u32::from(c) * 255 + a / 2) / a).min(255) as u8;
+        o.copy_from_slice(&[straight(l[0]), straight(l[1]), straight(l[2]), 255]);
+    }
+    crate::paint::composite(&mut opaque, (0, 0), &p, 1.0, s.blend);
+    for (l, o) in layer.data_mut().chunks_exact_mut(4).zip(opaque.data().chunks_exact(4)) {
+        let a = u32::from(l[3]);
+        if a == 0 {
+            continue;
+        }
+        // `o` is opaque: its colour is straight, and goes back premultiplied by the layer's alpha.
+        let premul = |c: u8| ((u32::from(c) * a + 127) / 255) as u8;
+        l[0] = premul(o[0]);
+        l[1] = premul(o[1]);
+        l[2] = premul(o[2]);
     }
 }
 
-/// `s`'s pattern for the pixels of `layer` (see [`shader`]), to draw over it with the shader's
-/// blend mode; `None` when it draws nothing.
+/// `s`'s pattern (with the colours' own opacity) on the pixels `layer` covers (see [`shader`]),
+/// to blend over the layer's colours; `None` when it draws nothing.
 pub fn pattern(layer: &Pixmap, s: &Shader, xf: Affine, size: (f64, f64)) -> Option<Pixmap> {
     let s = s.sanitized();
     if s.color.a <= 0.0 && s.secondary.a <= 0.0 {
@@ -42,15 +65,14 @@ pub fn pattern(layer: &Pixmap, s: &Shader, xf: Affine, size: (f64, f64)) -> Opti
     for y in 0..h {
         for x in 0..w {
             let i = ((y * w + x) * 4) as usize;
-            let la = f32::from(src.get(i + 3).copied().unwrap_or(0)) / 255.0;
-            if la <= 0.0 {
+            if src.get(i + 3).is_none_or(|a| *a == 0) {
                 continue;
             }
             let (px, py) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
             let (u, v) = (a * px + c * py + e, b * px + d * py + f);
             let t = value(s.pattern, u, v) as f32;
             let mix = |p: f32, q: f32| p + (q - p) * t;
-            let al = mix(c1.a, c2.a) * la;
+            let al = mix(c1.a, c2.a);
             if al <= 0.0 {
                 continue;
             }
