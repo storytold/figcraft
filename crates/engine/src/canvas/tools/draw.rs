@@ -260,15 +260,9 @@ impl Session {
                     self.tool.tool = t;
                 }
             }
-            Gesture::Pencil { mut points, mut pressure } => {
-                self.tool.overlay.pen.clear();
-                self.tool.overlay.pen_color = None;
-                self.tool.highlighter_preview = None;
-                // The stroke ends where the button came up, even without a move to get there.
-                pencil_add(&mut points, &mut pressure, ev);
-                self.pencil_finish(&points, &pressure)?;
-            }
+            Gesture::Pencil { points, pressure } => self.pencil_up(ev, points, pressure)?,
             Gesture::Connect { from, start } => self.connect_up(ev, from, start)?,
+            Gesture::Tape { start, preview, doc } => self.tape_up(ev, start, preview, doc)?,
             Gesture::Erase { .. } => self.erase_up()?,
             Gesture::InkLasso { points } => self.ink_lasso_up(ev, points)?,
             Gesture::Reattach { id, from, start } => self.reattach_up(ev, id, from, start)?,
@@ -282,5 +276,21 @@ impl Session {
             ds.revision += 1;
         }
         Ok(())
+    }
+
+    /// A Pencil, Marker or Highlighter stroke let go: made as drawn, or as the clean shape a
+    /// marker or highlighter stroke held still became (#2641).
+    fn pencil_up(&mut self, ev: &PointerEvent, mut points: Vec<Point>, mut pressure: Vec<Option<f32>>) -> Result<()> {
+        self.tool.overlay.pen.clear();
+        self.tool.overlay.pen_breaks.clear();
+        self.tool.overlay.pen_color = None;
+        self.tool.highlighter_preview = None;
+        let held = std::mem::take(&mut self.tool.ink_hold).shape.filter(|_| matches!(self.tool.tool, ToolId::Marker | ToolId::Highlighter));
+        if let Some(shape) = held {
+            return self.ink_finish(&shape.to_svg());
+        }
+        // The stroke ends where the button came up, even without a move to get there.
+        pencil_add(&mut points, &mut pressure, ev);
+        self.pencil_finish(&points, &pressure)
     }
 }

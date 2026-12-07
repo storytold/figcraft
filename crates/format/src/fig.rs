@@ -26,6 +26,8 @@ mod export;
 mod export_slot_tests;
 #[cfg(test)]
 mod export_tests;
+#[cfg(test)]
+mod far_padding_tests;
 pub mod fidelity;
 #[cfg(test)]
 mod fidelity_tests;
@@ -64,6 +66,8 @@ mod text_path_tests;
 mod text_skip_ink_tests;
 #[cfg(test)]
 mod text_style_tests;
+#[cfg(test)]
+mod text_variations_tests;
 #[cfg(test)]
 mod text_wrap_tests;
 #[cfg(test)]
@@ -178,10 +182,11 @@ fn import_inner(bytes: &[u8], name: &str, image_limit: u64, higher: bool, identi
         error: corrupt(e.to_string()),
     })?;
     drop(message);
+    let sides = map::far_padding_fields(&schema);
     // Video fills come in as image fills of their video, which the editor plays (#856).
     let mut posters = map::video_fills(&mut msg);
     let file_name = archive.file_name.as_deref().filter(|n| !n.trim().is_empty()).unwrap_or(name);
-    let (mut json, mut warnings, networks) = map::to_rest_for(&msg, file_name, max_nodes, board);
+    let (mut json, mut warnings, networks) = map::to_rest_with(&msg, file_name, max_nodes, board, sides);
     // The message goes before the layers are built, so the images it carries are copied out first.
     let embedded = embedded_copies(&msg, MAX_IMAGE);
     drop(msg);

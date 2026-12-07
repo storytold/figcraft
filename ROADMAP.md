@@ -85,7 +85,7 @@ native speakers' reviews of the nine language drafts need people.
 | Text | 90% | 70% | 3–7 | [target-app-parity](docs/target-app-parity.md) |
 | Components & variants | 96% | 72% | 4–9 | [components-parity](docs/components-parity.md) |
 | Styles & variables | 95% | 76% | 2–4 | [components-parity](docs/components-parity.md) |
-| Prototyping | 92% | 74% | 2–5 | [prototyping-parity](docs/prototyping-parity.md) |
+| Prototyping | 95% | 74% | 1–3 | [prototyping-parity](docs/prototyping-parity.md) |
 | Import/export | 86% | 58% | 5–10 | [file-format-parity](docs/file-format-parity.md) |
 | Dev Mode / inspect | 98% | 78% | 1–2 | [dev-mode-parity](docs/dev-mode-parity.md) |
 | Comments, versions, misc | 87% | 63% | 1–3 | [collaboration-parity](docs/collaboration-parity.md) |
@@ -373,6 +373,7 @@ Ranked; detail and milestones in [`docs/roadmap.md`](docs/roadmap.md).
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-07 | patch | M7, #3071: more contrast in the dark theme. Secondary labels and icons (section titles, field labels, the panels' grey icons) are a lighter grey, #D0D0D0 instead of #B3B3B3, at 7:1 or more on the panels, fields and hovered and selected rows (5.4:1 on a selected row before); the main icons are white like the text instead of #F5F5F5. Dim text (disabled controls, placeholders) and the light theme are unchanged. Test: `theme::tests::dark_theme_labels_and_icons_stand_out`. Numbers unchanged. |
 | 2026-12-06 | minor | M3, gap 10: library analytics count variable modes. Setting a library collection's mode on a layer, or pasting or duplicating content that sets it, inserts it; a file reports the layers setting each mode beside its variables, and Show usage (Type: Variable modes) and `library.usage` (`modes`) list each mode with its collection, layers, files and insertions. Tests: `library_mode_counts_tests`, `library_modes_tests` |
 | 2026-12-06 | minor | M12: boards have 30 shapes with text instead of 23: queue (a cylinder on its side), file, folder, multiple documents, shield, summing junction and or, in the Shapes flyout, the bar's shape menu and `board.*`; a `.jam` shape of those kinds opens as a native board shape. Numbers unchanged. |
 | 2026-12-04 | minor | M5, #3012: Unlock all. Locked layers could only be unlocked one at a time. Object ▸ Unlock all layers, and Unlock all in the right-click menu on an empty spot of the canvas, unlock every locked layer on the current page, nested ones too, as one undo step (`object.unlockAll`, which returns the unlocked ids and is refused when nothing on the page is locked). Locking or unlocking a layer inside an instance is now an override (Locked), so it lasts when the instance is rebuilt from its main. |

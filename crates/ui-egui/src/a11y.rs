@@ -610,7 +610,7 @@ fn tab_mode(app: &FigApp) -> bool {
 
 /// A dialog, the palette, the presenter, a menu or a popup is open, or a closing menu is about to
 /// give the keyboard back to its button.
-fn overlay_open(app: &FigApp, ctx: &Context) -> bool {
+pub(crate) fn overlay_open(app: &FigApp, ctx: &Context) -> bool {
     blocked(app)
         || menus_open(app)
         || app.ui.nav.opener.is_some()
@@ -1005,7 +1005,7 @@ pub fn number(resp: &Response, label: &str, value: Option<f64>, suffix: &str, em
         match value {
             Some(v) => {
                 n.set_numeric_value(v);
-                n.set_value(format!("{}{suffix}", crate::widgets::fmt_num(v)));
+                n.set_value(format!("{}{suffix}", crate::widgets::fmt_num_local(v)));
             }
             None => n.set_value(empty),
         }
@@ -1025,7 +1025,7 @@ pub fn slider(resp: &Response, label: &str, value: Option<f64>, min: f64, max: f
         n.set_max_numeric_value(max);
         if let Some(v) = value {
             n.set_numeric_value(v);
-            n.set_value(crate::widgets::fmt_num(v));
+            n.set_value(crate::widgets::fmt_num_local(v));
         }
     });
 }
