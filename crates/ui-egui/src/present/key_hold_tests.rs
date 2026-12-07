@@ -139,3 +139,43 @@ fn a_long_press_opens_and_its_release_closes() {
         assert!(e.contains("`pressed`"), "{junk}: {e}");
     }
 }
+
+#[test]
+fn buttons_pressed_together_are_all_held_when_one_fires_at_once() {
+    // Gamepad A goes to B as it goes down; on B, letting go of Gamepad X after a 500 ms hold goes
+    // on to C. Both go down in one frame: A firing must not lose X.
+    let mut s = Session::new();
+    let a = frame(&mut s, "A", 0.0);
+    let b = frame(&mut s, "B", 400.0);
+    let c = frame(&mut s, "C", 800.0);
+    let on_a = id(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 30, "parent": a})));
+    let on_b = id(&ex(&mut s, "shape.rectangle", json!({"x": 410, "y": 10, "width": 30, "height": 30, "parent": b})));
+    on(&mut s, on_a, "keyPress", "Gamepad A", 0, json!({"type": "navigate", "dest": b}));
+    on(&mut s, on_b, "keyRelease", "Gamepad X", 500, json!({"type": "navigate", "dest": c}));
+    let mut u = Harness::new(s);
+    u.run("proto.present", json!({"start": a}));
+    u.frames(2, Vec::new);
+    let ctx = u.ctx.clone();
+    let both = json!({"events": [{"gamepad": "A", "pressed": true}, {"gamepad": "X", "pressed": true}]});
+    crate::control::handle(&mut u.app, &ctx, "ui.input", &both).unwrap();
+    u.frames(3, Vec::new);
+    assert_eq!(screen(&u), "B", "A fired as it went down");
+    let held = u.app.inspect()["presenter"]["held"].clone();
+    assert!(held.as_array().is_some_and(|h| h.contains(&json!("Gamepad X"))), "X is held too: {held}");
+    u.frames(40, Vec::new);
+    crate::control::handle(&mut u.app, &ctx, "ui.input", &json!({"events": [{"gamepad": "X", "pressed": false}]})).unwrap();
+    u.frames(3, Vec::new);
+    assert_eq!(screen(&u), "C", "X let go after its hold time plays its release");
+}
+
+#[test]
+fn a_key_let_go_and_pressed_again_in_one_frame_plays_its_release() {
+    let mut u = setup("keyRelease", "K", 500);
+    hold_k(&mut u, 40, false);
+    assert_eq!(screen(&u), "A");
+    // Up and down again before the next frame: the first hold still ends in its release.
+    u.frame(vec![key(Key::K, false), key(Key::K, true)]);
+    u.frames(2, Vec::new);
+    assert_eq!(screen(&u), "B", "the release in between fires");
+    assert_eq!(u.app.inspect()["presenter"]["held"], json!(["K"]), "the new press is held, timed from itself");
+}

@@ -1203,7 +1203,7 @@ fn ui_input(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String>
         p.is_finite().then_some(p)
     };
     let mut events = Vec::new();
-    let (mut pads, mut pads_up) = (Vec::new(), Vec::new());
+    let mut pads = Vec::new();
     let platform = crate::shortcuts::platform();
     for e in list.iter().take(256) {
         let button =
@@ -1235,9 +1235,7 @@ fn ui_input(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String>
         } else if let Some(g) = e.get("gamepad") {
             let names = figcraft_doc::proto::GAMEPAD_BUTTONS.join(", ");
             let name = pad_name(g).ok_or_else(|| format!("unknown controller button {g} (an index 0-16 or one of {names})"))?;
-            for &pressed in phases(e)? {
-                if pressed { &mut pads } else { &mut pads_up }.push(name.to_string());
-            }
+            pads.extend(phases(e)?.iter().map(|&pressed| (name.to_string(), pressed)));
         } else if b(e, "leave") {
             events.push(egui::Event::PointerGone);
         } else if let Some(h) = e.get("hold") {
@@ -1247,18 +1245,11 @@ fn ui_input(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String>
         }
     }
     // Controller buttons go straight to the prototype playing (its next frame takes them).
-    if !pads.is_empty() || !pads_up.is_empty() {
-        let player = match (app.ui.present.as_mut(), app.ui.preview.as_mut()) {
-            (Some(p), _) => Some(p),
-            (None, Some(pane)) => Some(&mut pane.player),
-            (None, None) => None,
-        };
-        match player {
-            Some(p) => {
-                p.pads.extend(pads);
-                p.pads_up.extend(pads_up);
-            }
-            None => return Err("controller buttons go to a prototype that is playing: run proto.present or proto.preview".into()),
+    if !pads.is_empty() {
+        match (app.ui.present.as_mut(), app.ui.preview.as_mut()) {
+            (Some(p), _) => p.pads.extend(pads),
+            (None, Some(pane)) => pane.player.pads.extend(pads),
+            (None, None) => return Err("controller buttons go to a prototype that is playing: run proto.present or proto.preview".into()),
         }
     }
     app.control_input_queued = app.push_control_input(events);

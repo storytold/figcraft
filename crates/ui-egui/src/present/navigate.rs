@@ -220,6 +220,7 @@ impl Presenter {
         self.anim = None;
         self.temp = None;
         self.held.clear();
+        self.key_queue.clear();
         self.design = self.original.clone();
         self.relayout();
         self.arrive(now);

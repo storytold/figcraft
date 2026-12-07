@@ -33,8 +33,7 @@ pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrom
     if p.doc.as_ref().is_none_or(|d| !d.contains(p.current)) {
         // Controller buttons pressed with no frame to show are dropped, as they are while a link
         // notice shows.
-        p.pads.clear();
-        p.pads_up.clear();
+        super::input::drop_pads(p);
         if !chrome.pane {
             return Some(BarAction::Close);
         }
@@ -77,8 +76,7 @@ pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrom
             },
         );
     } else {
-        p.pads.clear();
-        p.pads_up.clear();
+        super::input::drop_pads(p);
     }
     let Some(l) = layout(p, area, chrome, ctx.pixels_per_point()) else { return action };
     p.shown = Some((p.current, l.place, l.clip.intersect(area)));
