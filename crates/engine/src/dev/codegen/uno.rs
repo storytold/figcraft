@@ -461,13 +461,20 @@ pub(crate) fn uno_slot(doc: &Document, slot: NodeId, depth: usize) -> String {
     for k in ctx.kids(n) {
         let Some(c) = doc.node(k) else { continue };
         let [_, _, _, _, x, y] = c.transform.as_coeffs();
+        // Slot content goes in the slot's own panel: in a `FlexPanel` (wrapping) a child that ignores
+        // the layout has no overlay to go in, so it is laid out in the flow, with a note.
+        let flex_absolute = c.child_layout.absolute && n.layout.as_ref().is_some_and(|l| l.wrap && l.mode != LayoutMode::Grid);
         let place = match n.layout.as_ref() {
+            Some(l) if flex_absolute => Place::Line { vertical: l.mode == LayoutMode::Vertical, z: None, flex: true },
             Some(_) if c.child_layout.absolute => Place::Independent { x, y, z: None },
             Some(l) if l.mode == LayoutMode::Grid => Place::Flow,
             Some(l) => Place::Line { vertical: l.mode == LayoutMode::Vertical, z: None, flex: l.wrap },
             None => Place::At(x, y),
         };
-        if let Some(e) = g.layer(c, 1, place) {
+        if let Some(mut e) = g.layer(c, 1, place) {
+            if flex_absolute {
+                e.note("absolute position in a wrapping layout (the child is laid out in the flow)");
+            }
             e.write(depth + 1, &mut body);
             vars.push(e.var);
         }
@@ -601,14 +608,29 @@ impl<'a> Gen<'a> {
                 _ => CellAlign::Min,
             },
         );
+        // A `FlexPanel` has no independent children: the children that ignore a wrapping layout go
+        // in a `Canvas` over it, at their offsets, so they take no place in its lines. A slot's
+        // children are its default content, replaced as a whole: they stay in the panel (in the
+        // flow, with a note), as content passed in does.
+        let mut overlay = Element::new("new Canvas()");
         for (i, k) in kids.iter().enumerate().take(MAX_CHILDREN) {
             let Some(c) = self.ctx.doc.node(*k) else { continue };
             // "First on top": the paint order descends, the order of the children stays.
             let z = (l.reverse_z && !grid).then_some(kids.len() - i);
-            let place = if c.child_layout.absolute && flex {
-                // A `FlexPanel` has no independent children: it goes in the flow, with a note.
-                Place::Line { vertical, z, flex }
-            } else if c.child_layout.absolute {
+            if c.child_layout.absolute && flex {
+                if line.slot.is_some() {
+                    let mut kid = self.layer(c, depth + 1, Place::Line { vertical, z, flex });
+                    if let Some(k) = kid.as_mut() {
+                        k.note("absolute position in a wrapping layout (the child is laid out in the flow)");
+                    }
+                    line.kids.extend(kid);
+                } else {
+                    let [_, _, _, _, x, y] = c.transform.as_coeffs();
+                    overlay.kids.extend(self.layer(c, depth + 1, Place::At(x, y)));
+                }
+                continue;
+            }
+            let place = if c.child_layout.absolute {
                 absolute = true;
                 let [_, _, _, _, x, y] = c.transform.as_coeffs();
                 if grid {
@@ -639,11 +661,7 @@ impl<'a> Gen<'a> {
             } else {
                 Place::Line { vertical, z, flex }
             };
-            let mut kid = self.layer(c, depth + 1, place);
-            if let Some(k) = kid.as_mut().filter(|_| c.child_layout.absolute && flex) {
-                k.note("absolute position in a wrapping layout (the child is laid out in the flow)");
-            }
-            line.kids.extend(kid);
+            line.kids.extend(self.layer(c, depth + 1, place));
         }
         // The Toolkit grows a hugging layout to cover a child that ignores it; FigCraft's does not.
         let (aw, ah) = axes(n, at);
@@ -655,21 +673,34 @@ impl<'a> Gen<'a> {
             }
         };
         let mut outer;
-        if behind {
-            // The layout inside keeps the whole padding; the border is drawn behind it.
-            let mut border = Element::new("new Border()");
-            self.paint_box(&mut border, n, false, at);
-            if grid {
-                grid_calls(&mut line, l, &tracks, [pt, pr, pb, pl]);
+        if behind || !overlay.kids.is_empty() {
+            // In a `Grid`: the border behind the layout (which then keeps the whole padding), the
+            // layout, and the children that ignore it over both.
+            let mut layers = Vec::new();
+            if behind {
+                let mut border = Element::new("new Border()");
+                self.paint_box(&mut border, n, false, at);
+                border.var = self.fresh(&format!("{} border", n.name), "border");
+                layers.push(border);
             } else {
-                layout_calls(&mut line, l, [pt, pr, pb, pl]);
+                self.paint_box(&mut line, n, false, at);
+            }
+            let inner = if behind { [pt, pr, pb, pl] } else { pad };
+            if grid {
+                grid_calls(&mut line, l, &tracks, inner);
+            } else {
+                layout_calls(&mut line, l, inner);
             }
             outer = Element::new("new Grid()");
             place(&mut outer, n, at);
             size(&mut outer);
-            border.var = self.fresh(&format!("{} border", n.name), "border");
             line.var = self.fresh(&format!("{} layout", n.name), "layout");
-            outer.kids = vec![border, line];
+            layers.push(line);
+            if !overlay.kids.is_empty() {
+                overlay.var = self.fresh(&format!("{} overlay", n.name), "canvas");
+                layers.push(overlay);
+            }
+            outer.kids = layers;
             common(&mut outer, n);
         } else {
             outer = line;
@@ -1266,7 +1297,8 @@ fn flex_calls(e: &mut Element, l: &AutoLayout, pad: [f64; 4]) {
     if l.gap != 0.0 && !l.main_align.is_auto_gap() {
         e.call(format!(".{main}({})", num(l.gap)));
     }
-    if l.cross_gap != 0.0 {
+    // Spread lines take the free space between them as their gap (none when there is none).
+    if l.cross_gap != 0.0 && l.content_align != ContentAlign::SpaceBetween {
         e.call(format!(".{cross}({})", num(l.cross_gap)));
     }
     padding_call(e, pad);

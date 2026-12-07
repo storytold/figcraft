@@ -2361,7 +2361,12 @@ permissions: without it nothing is downloaded); `plugin.directory.publish {path 
   the box itself (`Background`, `BorderBrush`, `BorderThickness`, `CornerRadius`, `Opacity`) with `Orientation`, `Spacing`, `Padding` (less
   the stroke weight unless the layout includes strokes; where a side would go negative the border sits behind the layout in a `Grid`),
   `PrimaryAxisAlignment`, `CounterAxisAlignment` and `Justify`; space around and evenly are written as space between, baseline alignment
-  and a wrapping layout are `// not mapped: …` notes (a wrapping layout is one line). Children are sized per axis: fixed writes `Width` /
+  is a `// not mapped: …` note. A wrapping layout is a Toolkit `FlexPanel` (Uno Toolkit 10 or later; `using Uno.Toolkit.UI;`) with
+  `Direction`, `Wrap(FlexWrap.Wrap)`, the gap as `ColumnGap` in a row (`RowGap` in a column) and the cross gap between lines as the other
+  one (left out where space between makes the gaps), `Padding`, `JustifyContent`, `AlignItems` and `AlignContent` (the cross alignment, or
+  space between when the lines are spread); a filling child is `.FlexPanel(grow: 1, alignSelf: FlexAlignItems.Stretch)`, and the children
+  that ignore the layout go in a `Canvas` over the panel at their offsets, both in a `Grid` (in a slot's content they stay in the flow
+  with a note). Children are sized per axis: fixed writes `Width` /
   `Height`, hug writes none, fill stretches with `.AutoLayout(primaryAlignment:, counterAlignment:)`, `MinWidth` / `MaxWidth` / `MinHeight`
   / `MaxHeight` go on the child; a child that ignores the layout is `.AutoLayout(isIndependentLayout: true)` at its offset as a `Margin`
   (a hugging parent with one is written at its current size), and "first on top" is a descending `.Canvas(zIndex: n)`. A grid is a `Grid`

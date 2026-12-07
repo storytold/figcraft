@@ -809,24 +809,43 @@ fn a_vertical_wrap_swaps_the_gaps_and_spreads_its_lines() {
         &mut s,
         json!({"layout": "vertical", "wrap": true, "gap": 8, "crossGap": 12, "contentAlign": "spaceBetween", "mainAlign": "spaceBetween"}),
     );
-    let badge = rect(&mut s, f, 10.0, 10.0, "Badge");
-    set(&mut s, badge, json!({"absolute": true, "x": 30, "y": 40}));
     let code = uno(&mut s, f);
     let c = chain(&code, "row");
     assert!(c.contains(&".Direction(FlexDirection.Column)".to_string()), "{code}");
-    // Space between makes the gaps along a line itself.
-    assert!(!c.iter().any(|l| l.starts_with(".RowGap(")), "{code}");
-    assert!(c.contains(&".ColumnGap(12)".to_string()), "{code}");
+    // Space between makes the gaps along a line itself, and spread lines the gaps between them.
+    assert!(!c.iter().any(|l| l.starts_with(".RowGap(") || l.starts_with(".ColumnGap(")), "{code}");
     assert!(c.contains(&".JustifyContent(FlexJustifyContent.SpaceBetween)".to_string()), "{code}");
     assert!(c.contains(&".AlignContent(FlexAlignContent.SpaceBetween)".to_string()), "{code}");
     // The children of a line are not stretched by default either.
     assert!(c.contains(&".AlignItems(FlexAlignItems.Start)".to_string()), "{code}");
-    // A child that ignores the layout has no counterpart in a FlexPanel.
-    assert!(
-        chain(&code, "badge").iter().any(|l| l == "// not mapped: absolute position in a wrapping layout (the child is laid out in the flow)"),
-        "{code}"
-    );
-    assert!(!code.contains("isIndependentLayout"), "{code}");
+    // Packed lines keep their gap: in a column it is the gap between columns.
+    set(&mut s, f, json!({"contentAlign": "auto"}));
+    let code = uno(&mut s, f);
+    assert!(chain(&code, "row").contains(&".ColumnGap(12)".to_string()), "{code}");
+}
+
+#[test]
+fn a_child_that_ignores_a_wrapping_layout_sits_over_it_at_its_offset() {
+    let mut s = Session::new();
+    let f = row(&mut s, json!({"wrap": true, "gap": 8, "crossGap": 12, "padding": 10, "fills": ["#FFFFFF"]}));
+    let badge = rect(&mut s, f, 10.0, 10.0, "Badge");
+    set(&mut s, badge, json!({"absolute": true, "x": 30, "y": 40}));
+    let code = uno(&mut s, f);
+    // A grid holds the panel (with the box, gaps and padding) and a canvas over it.
+    let outer = chain(&code, "row");
+    assert!(outer.contains(&".Width(200)".to_string()) && !outer.iter().any(|l| l.starts_with(".Background(")), "{code}");
+    let layout = chain(&code, "rowLayout");
+    for want in [".Background(Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF))", ".Wrap(FlexWrap.Wrap)", ".ColumnGap(8)", ".RowGap(12)", ".Padding(10)"] {
+        assert!(layout.contains(&want.to_string()), "{want}: {code}");
+    }
+    assert!(code.contains("var row = new Grid()") && code.contains("var rowLayout = new FlexPanel()"), "{code}");
+    assert!(code.contains("var rowOverlay = new Canvas()"), "{code}");
+    // The badge keeps its offset and takes no place in the lines.
+    assert_eq!(chain(&code, "badge")[0], ".Canvas(left: 30, top: 40)", "{code}");
+    assert!(has_call(&code, "rowOverlay.Children.Add(badge)") && has_call(&code, "rowLayout.Children.Add(a)"), "{code}");
+    assert!(!has_call(&code, "rowLayout.Children.Add(badge)"), "{code}");
+    assert!(has_call(&code, "row.Children.Add(rowLayout)") && has_call(&code, "row.Children.Add(rowOverlay)"), "{code}");
+    assert!(!code.contains("isIndependentLayout") && !code.contains("not mapped"), "{code}");
 }
 
 /// A text in `parent` with an explicit pixel line height, in the first installed family (any, as the

@@ -139,6 +139,46 @@ fn names_are_valid_csharp() {
 }
 
 #[test]
+fn a_wrapping_component_named_like_the_toolkit_panel_never_hides_it() {
+    let mut s = Session::new();
+    let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100, "name": "FlexPanel"})));
+    ex(&mut s, "node.set", json!({"id": f, "props": {"layout": "horizontal", "wrap": true}}));
+    let c = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
+    let cs = code(&mut s, c, "uno");
+    assert!(cs.contains("public sealed partial class FlexPanelComponent : UserControl"), "{cs}");
+    assert!(cs.contains("    public FlexPanelComponent(") && cs.contains("= new FlexPanel()"), "{cs}");
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": c, "x": 200, "y": 0})));
+    assert_eq!(usage(&mut s, i), "new FlexPanelComponent()\n");
+}
+
+#[test]
+fn a_wrapping_slot_lays_out_content_that_ignores_it_in_the_flow() {
+    let mut s = Session::new();
+    let chip_frame = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 400, "width": 40, "height": 20, "name": "Chip"})));
+    let chip = idv(&ex(&mut s, "component.create", json!({"ids": [chip_frame]})));
+    let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 300, "height": 200, "name": "Panel"})));
+    let content = idv(&ex(&mut s, "frame.create", json!({"x": 10, "y": 10, "width": 280, "height": 180, "parent": f, "name": "Content"})));
+    ex(&mut s, "node.set", json!({"id": content, "props": {"layout": "horizontal", "wrap": true, "gap": 4, "crossGap": 6}}));
+    ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 20, "parent": content, "props": {"name": "Placeholder"}}));
+    let pin = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 8, "height": 8, "parent": content, "props": {"name": "Pin"}})));
+    ex(&mut s, "node.set", json!({"id": pin, "props": {"absolute": true, "x": 5, "y": 6}}));
+    let panel = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
+    ex(&mut s, "component.makeSlot", json!({"id": content}));
+    let note = "// not mapped: absolute position in a wrapping layout (the child is laid out in the flow)";
+    // The default content is replaced as a whole, so it stays in the panel the slot fills.
+    let cs = code(&mut s, panel, "uno");
+    assert!(cs.contains("= new FlexPanel()") && cs.contains(note), "{cs}");
+    assert!(!cs.contains("isIndependentLayout") && !cs.contains("Overlay"), "{cs}");
+    // Content passed in takes the same placement.
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": panel, "x": 400, "y": 0})));
+    let inserted = idv(&ex(&mut s, "instance.slotInsert", json!({"id": i, "slot": "Content", "component": chip, "replace": true})));
+    ex(&mut s, "node.set", json!({"id": inserted, "props": {"absolute": true, "x": 3, "y": 4}}));
+    let call = usage(&mut s, i);
+    assert!(call.contains("new Chip()") && call.contains(note), "{call}");
+    assert!(!call.contains("isIndependentLayout"), "{call}");
+}
+
+#[test]
 fn code_connect_accepts_uno_with_a_using_line() {
     let mut s = Session::new();
     let c = card(&mut s);
