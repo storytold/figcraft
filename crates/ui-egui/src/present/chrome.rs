@@ -5,6 +5,7 @@ use super::{
     Align2, Color32, CornerRadius, Document, Easing, FigApp, HashSet, Icon, Id, NodeId, Pos2, PresentScale, Presenter, PrototypeSettings, Rect,
     Sense, Stroke, Tokens, Transition, Ui, icons, json, pos2, regular, tr, vec2, widgets,
 };
+use crate::{TitleBar, tabs};
 
 /// What the player's top bar asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -450,6 +451,45 @@ fn pane_viewport() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("proto_preview_window")
 }
 
+/// Height of the title bar the preview's window draws where the app draws its own.
+const PANE_TITLE_H: f32 = 32.0;
+
+/// Whether the preview's window draws its own title bar: where the app draws its own, since the
+/// system's caption is taken off every window of the app there.
+pub(crate) fn own_title_bar(title_bar: TitleBar) -> bool {
+    title_bar == TitleBar::Custom
+}
+
+/// The preview's OS window: `size` to start with, movable, resizable, and with the window buttons
+/// (minimize, maximize). With `own_title_bar` the system draws no frame and the window draws its
+/// title bar itself ([`pane_title_bar`]), as the app's other windows do there.
+pub(crate) fn pane_window(size: egui::Vec2, own_title_bar: bool) -> egui::ViewportBuilder {
+    let extra = if own_title_bar { PANE_TITLE_H } else { 0.0 };
+    egui::ViewportBuilder::default()
+        .with_title(tr("Prototype preview"))
+        .with_inner_size(size + vec2(0.0, extra))
+        .with_min_inner_size(vec2(220.0, 260.0 + extra))
+        .with_resizable(true)
+        .with_minimize_button(true)
+        .with_maximize_button(true)
+        .with_decorations(!own_title_bar)
+}
+
+/// The preview window's own title bar along `bar`: its name, empty space that drags the window
+/// (double-click maximizes; the system snaps it to the screen's edges), and the window buttons.
+/// True when its Close was clicked.
+pub(crate) fn pane_title_bar(ui: &mut Ui, captions: &craft_window::policy::Captions, bar: Rect) -> bool {
+    let t = Tokens::get(ui.ctx());
+    ui.painter().rect_filled(bar, CornerRadius::ZERO, t.tab_bar);
+    ui.painter().line_segment([bar.left_bottom(), bar.right_bottom()], Stroke::new(1.0, t.border));
+    let (left, right, close) = tabs::caption_buttons(captions, ui, bar);
+    let x = bar.min.x + left + 10.0;
+    let title = ui.painter().with_clip_rect(Rect::from_min_max(pos2(x, bar.min.y), pos2(bar.max.x - right, bar.max.y)));
+    title.text(pos2(x, bar.center().y), Align2::LEFT_CENTER, tr("Prototype preview"), regular(12.0), t.text_secondary);
+    tabs::drag_free_space(ui, bar, bar.min.x + left, bar.max.x - right);
+    close
+}
+
 /// The preview pane's window id (its position and size persist under it).
 pub fn pane_id() -> Id {
     Id::unique("proto_preview_pane")
@@ -492,11 +532,19 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
     let mut action = None;
     if windowed {
         let size = ctx.memory(|m| m.area_rect(pane_id())).map_or(vec2(360.0, 640.0), |r| r.size());
-        let builder =
-            egui::ViewportBuilder::default().with_title(tr("Prototype preview")).with_inner_size(size).with_min_inner_size(vec2(220.0, 260.0));
+        let captions = own_title_bar(app.ui.title_bar).then(|| app.ui.captions.clone());
+        let builder = pane_window(size, captions.is_some());
         ctx.show_viewport_immediate(pane_viewport(), builder, |ui, _| {
-            let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
-            action = player(&mut pane.player, ui, rect, now, chrome);
+            let (mut rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+            if let Some(captions) = &captions {
+                tabs::resize_edges(ui.ctx());
+                let bar = Rect::from_min_size(rect.min, vec2(rect.width(), PANE_TITLE_H));
+                if pane_title_bar(ui, captions, bar) {
+                    action = Some(BarAction::PopOut);
+                }
+                rect.min.y = bar.max.y;
+            }
+            action = player(&mut pane.player, ui, rect, now, chrome).or(action);
             // Closing the window puts the preview back over the canvas.
             if ui.input(|i| i.viewport().close_requested()) {
                 action = Some(BarAction::PopOut);
