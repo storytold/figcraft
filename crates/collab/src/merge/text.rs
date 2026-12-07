@@ -464,7 +464,9 @@ pub(super) fn merge_text(o: &TextData, b: &TextData, m: &TextData) -> Option<Tex
     let mut out = merged_settings(o, b, m)?;
     out.style = merge_value(&o.style, &b.style, &m.style)?;
     out.runs = merged_runs(&src, [o, b, m], &out.style)?;
-    let paragraphs = if [o, b, m].iter().all(|t| t.paragraphs.is_empty()) { Vec::new() } else { merged_paragraphs(&src, chars, [o, b, m])? };
+    // Always merged, also when no side keeps its own paragraph list: a uniform list setting lives
+    // in the layer's `list`, which `para_list` reads, so paragraphs both sides typed are compared.
+    let paragraphs = merged_paragraphs(&src, chars, [o, b, m])?;
     out.characters = src
         .iter()
         .filter_map(|s| match *s {

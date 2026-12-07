@@ -228,6 +228,19 @@ fn the_same_edit_with_different_formatting_conflicts() {
         replace(doc, t, "one", "one\ntwo");
         edit(doc, t, |d| d.set_para_lists(4, 7, |p| p.list = list));
     }
+    assert!(!text(&branch, t).paragraphs.is_empty(), "kept per paragraph");
+    kind_conflict(&base, &branch, &main, t);
+    // The same, with the list kept for the whole layer: one side lists every paragraph, the other
+    // leaves them plain.
+    let (base, mut branch, mut main, t) = files(TextData::new("one"));
+    for doc in [&mut branch, &mut main] {
+        replace(doc, t, "one", "one\ntwo");
+    }
+    edit(&mut branch, t, |d| {
+        d.paragraphs.clear();
+        d.list = ListStyle::Bulleted;
+    });
+    assert!([&base, &branch, &main].iter().all(|d| text(d, t).paragraphs.is_empty()), "kept for the layer");
     kind_conflict(&base, &branch, &main, t);
     // The same edit formatted the same way is kept once, with its formatting.
     let (base, mut branch, mut main, t) = files(TextData::new("a dog"));
