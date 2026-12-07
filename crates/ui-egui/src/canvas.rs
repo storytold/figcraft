@@ -46,6 +46,7 @@ pub mod handles;
 pub(crate) mod ink_bar;
 pub mod live_text;
 pub mod measure_overlay;
+pub mod mind_handles;
 pub mod proto_canvas;
 pub mod render_worker;
 pub(crate) mod selection_spacing;
@@ -489,7 +490,8 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
             // Otherwise keep the centre.
             ds.view.vw = f64::from(rect.width());
             ds.view.vh = f64::from(rect.height());
-            if first && ds.fit_when_sized {
+            // A join link's layer (`&node=`) was selected before the canvas had a size: fit that.
+            if first && ds.fit_when_sized && !(std::mem::take(&mut ds.fit_selection_when_sized) && ds.zoom_to_selection()) {
                 ds.zoom_to_fit();
             }
         }
@@ -613,6 +615,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     crate::stamp_wheel::emotes(app, &painter, &ctx);
     crate::board_bar::show(app, &ctx);
     crate::board_connect::show(app, &ctx);
+    crate::mind_handles::show(app, &ctx);
     crate::stamp_wheel::show(app, &ctx);
     crate::board_facilitate::show(app, &ctx, rect);
     crate::widget_bar::show(app, &ctx);

@@ -3,7 +3,7 @@
 //! through `board.stamp`, as from the Stamp tool; an emote plays through `board.emote`.
 
 use egui::{Color32, CornerRadius, Event, Key, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2};
-use figcraft_doc::Stamp;
+use figcraft_doc::{NodeId, Stamp};
 use figcraft_engine::board::{EMOTE_SECS, Emote};
 use figcraft_geom::BezPath;
 use serde_json::json;
@@ -83,14 +83,23 @@ pub fn slot_at(offset: Vec2) -> Option<usize> {
     Some(first + ((a / step).round() as usize) % n)
 }
 
+/// The segment a click at `offset` from the wheel's middle lands on: None in the middle or
+/// outside the wheel.
+pub fn click_at(offset: Vec2) -> Option<usize> {
+    if offset.length() > OUTER {
+        return None;
+    }
+    slot_at(offset)
+}
+
 /// The open wheel.
 #[derive(Clone, Copy, Debug)]
 pub struct Wheel {
     /// Its middle on screen, and the page point it places at.
     pub at: Pos2,
     page: (f64, f64),
-    /// The document it was opened on.
-    uid: u64,
+    /// The document and page it was opened on: it closes when either changes.
+    of: (u64, NodeId),
     /// The highlighted segment.
     pub hi: Option<usize>,
     opened: f64,
@@ -108,9 +117,9 @@ pub fn open(app: &FigApp) -> bool {
 
 /// Open the wheel at `at` on screen (the point it places at).
 pub fn open_at(app: &mut FigApp, at: Pos2, now: f64, held: bool) {
-    let Ok(uid) = app.session.ds().map(|d| d.uid) else { return };
+    let Ok(of) = app.session.ds().map(|d| (d.uid, d.page)) else { return };
     let p = app.to_page(at);
-    app.canvas.wheel = Some(Wheel { at, page: (p.x, p.y), uid, hi: None, opened: now, held, pointer: None, keyed: false });
+    app.canvas.wheel = Some(Wheel { at, page: (p.x, p.y), of, hi: None, opened: now, held, pointer: None, keyed: false });
 }
 
 /// Whether the wheel's key went down this frame, with no modifiers.
@@ -119,11 +128,12 @@ fn key_pressed(ctx: &egui::Context) -> bool {
 }
 
 /// Open it when its key goes down over a board (the pointer over the canvas, or the canvas with
-/// the keyboard: its middle), not while typing or with a dialog or menu open.
+/// the keyboard: its middle), not while typing, with a dialog or menu open, or in the middle of a
+/// gesture on the canvas (which would then miss its release).
 fn try_open(app: &mut FigApp, ctx: &egui::Context) {
     let editing = app.session.ds().is_ok_and(|d| d.text_edit.is_some());
     let board = app.session.doc().is_ok_and(figcraft_engine::board::is_board);
-    if !board || editing || a11y::field_focused(ctx) || a11y::blocked(app) || egui::Popup::is_any_open(ctx) || !key_pressed(ctx) {
+    if !board || editing || gesture(app, ctx) || a11y::field_focused(ctx) || a11y::overlay_open(app, ctx) || !key_pressed(ctx) {
         return;
     }
     let canvas = app.canvas.rect;
@@ -132,13 +142,24 @@ fn try_open(app: &mut FigApp, ctx: &egui::Context) {
     open_at(app, at, ctx.input(|i| i.time), true);
 }
 
+/// A press, drag, pan or edit on the canvas is under way: a button is down, or the canvas or the
+/// document has a gesture going.
+fn gesture(app: &FigApp, ctx: &egui::Context) -> bool {
+    let c = &app.canvas;
+    c.dragging
+        || c.middle_pan.is_some()
+        || c.zoom_drag.is_some()
+        || app.session.ds().is_ok_and(|d| d.interaction.is_some())
+        || ctx.input(|i| i.pointer.any_down())
+}
+
 /// Each frame: open, follow the pointer and keys, pick or cancel, and draw the wheel.
 pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     if app.canvas.wheel.is_none() {
         try_open(app, ctx);
     }
     let Some(mut w) = app.canvas.wheel else { return };
-    if app.session.ds().map(|d| d.uid).ok() != Some(w.uid) {
+    if app.session.ds().map(|d| (d.uid, d.page)).ok() != Some(w.of) {
         close(app, ctx, false);
         return;
     }
@@ -171,7 +192,9 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     let pick = if escape {
         Some(None)
     } else if let Some(at) = clicked {
-        Some(slot_at(at - w.at))
+        // A click picks the segment under it; outside the wheel it cancels (only a held key let
+        // go goes by direction past the edge).
+        Some(click_at(at - w.at))
     } else if enter {
         Some(w.hi)
     } else if w.held && !down {
@@ -336,6 +359,17 @@ fn paint_emote(p: &egui::Painter, r: Rect, e: Emote, alpha: f32) {
 /// The copies of an emote in a burst, each (sideways drift in points, delay in seconds).
 const COPIES: [(f32, f64); 5] = [(0.0, 0.0), (-22.0, 0.12), (20.0, 0.22), (-9.0, 0.34), (11.0, 0.45)];
 
+/// How far past the canvas a burst's point may be and still show some of it (its copies rise,
+/// drift and grow, its sender's name hangs under it; points).
+const BURST_REACH: f32 = 160.0;
+
+/// Where a burst at page point (`x`, `y`) shows on screen, when any of it shows within `clip`: a
+/// point that lands far off the canvas, or past what screen coordinates hold, has none.
+pub fn burst_at(app: &FigApp, clip: Rect, x: f64, y: f64) -> Option<Pos2> {
+    let at = app.to_screen(x, y);
+    (at.x.is_finite() && at.y.is_finite() && clip.expand(BURST_REACH).contains(at)).then_some(at)
+}
+
 /// The emote bursts on the page shown: a few copies of the reaction float up from their point and
 /// fade (with Reduce motion, one stays put and fades).
 pub fn emotes(app: &FigApp, painter: &egui::Painter, ctx: &egui::Context) {
@@ -349,7 +383,7 @@ pub fn emotes(app: &FigApp, painter: &egui::Painter, ctx: &egui::Context) {
             continue;
         }
         live = true;
-        let at = app.to_screen(b.x, b.y);
+        let Some(at) = burst_at(app, painter.clip_rect(), b.x, b.y) else { continue };
         let copies = if reduce { &COPIES[..1] } else { &COPIES[..] };
         for (dx, delay) in copies {
             let life = EMOTE_SECS - delay;

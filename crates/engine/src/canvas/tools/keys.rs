@@ -110,7 +110,9 @@ impl Session {
         let r = self.pointer(&ev(PointerKind::Down)).and_then(|()| self.pointer(&ev(PointerKind::Up)));
         if r.is_err() {
             self.tool.gesture = Gesture::None;
-            let _ = self.cancel_interaction();
+            if let Err(e) = self.cancel_interaction() {
+                log::warn!("cancelling the failed key interaction: {e}");
+            }
         }
         r
     }

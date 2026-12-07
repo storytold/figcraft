@@ -5,12 +5,12 @@
 use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, Pos2, vec2};
 use figcraft_doc::{BoardItem, NodeId, Stamp};
-use figcraft_engine::board::Emote;
+use figcraft_engine::board::{Emote, EmoteBurst};
 use serde_json::json;
 
 use crate::board_ui_tests::board;
 use crate::layers_drag_tests::Ui;
-use crate::stamp_wheel::{KEY, slot_at};
+use crate::stamp_wheel::{KEY, burst_at, click_at, slot_at};
 
 fn key(u: &mut Ui, key: Key, pressed: bool) {
     u.frame(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]);
@@ -142,4 +142,109 @@ fn the_keys_move_the_highlight_with_the_keyboard_and_enter_picks() {
     assert!(!crate::stamp_wheel::open(&u.app));
     assert_eq!(stamps(&u).first().map(|s| s.0), Some(Stamp::ThumbsUp));
     assert_eq!(u.ctx.memory(|m| m.focused()), crate::a11y::canvas_id(&u.ctx), "the keyboard goes back to the canvas");
+}
+
+#[test]
+fn a_click_outside_the_wheel_cancels_it() {
+    let (mut u, _, at) = board_with_sticky();
+    let steps = undo_steps(&u);
+    assert_eq!(click_at(vec2(0.0, -100.0)), Some(0), "a click on a stamp picks it");
+    assert_eq!(click_at(vec2(0.0, -400.0)), None, "past the edge a click picks nothing");
+    point(&mut u, at);
+    tap(&mut u, KEY);
+    assert!(crate::stamp_wheel::open(&u.app));
+    // Straight above the wheel, past its stamp ring.
+    let outside = at - vec2(0.0, 200.0);
+    u.button(outside, true);
+    u.button(outside, false);
+    assert!(!crate::stamp_wheel::open(&u.app), "the click closed it");
+    assert!(stamps(&u).is_empty() && u.app.session.ds().unwrap().emotes.is_empty(), "and placed nothing");
+    assert_eq!(undo_steps(&u), steps);
+}
+
+#[test]
+fn the_key_during_a_marker_stroke_leaves_the_stroke_to_finish() {
+    let mut u = board();
+    u.app.run("tool.marker", json!({"color": "#3067A9"}));
+    u.frame(vec![]);
+    let start = u.app.to_screen(10.0, 20.0);
+    let end = u.app.to_screen(120.0, 40.0);
+    u.drag_to(start, end);
+    key(&mut u, KEY, true);
+    assert!(!crate::stamp_wheel::open(&u.app), "no wheel in the middle of a stroke");
+    key(&mut u, KEY, false);
+    u.button(end, false);
+    let doc = u.app.session.doc().unwrap();
+    assert_eq!(doc.nodes().filter(|n| n.board == Some(BoardItem::Ink)).count(), 1, "the stroke ended normally");
+    assert!(u.app.session.ds().unwrap().interaction.is_none());
+}
+
+#[test]
+fn the_key_during_a_move_drag_leaves_the_drag_to_finish() {
+    let (mut u, sticky, at) = board_with_sticky();
+    let before = u.app.session.doc().unwrap().world_bounds(sticky).unwrap();
+    let steps = undo_steps(&u);
+    u.drag_to(at, at + vec2(60.0, 0.0));
+    key(&mut u, KEY, true);
+    assert!(!crate::stamp_wheel::open(&u.app), "no wheel in the middle of a drag");
+    key(&mut u, KEY, false);
+    u.button(at + vec2(60.0, 0.0), false);
+    let after = u.app.session.doc().unwrap().world_bounds(sticky).unwrap();
+    assert!(after.x0 > before.x0, "the sticky moved");
+    assert!(u.app.session.ds().unwrap().interaction.is_none() && undo_steps(&u) == steps + 1, "the drag ended as one step");
+}
+
+#[test]
+fn switching_pages_closes_the_wheel_without_placing() {
+    let (mut u, _, at) = board_with_sticky();
+    point(&mut u, at);
+    tap(&mut u, KEY);
+    assert!(crate::stamp_wheel::open(&u.app));
+    u.app.run("page.add", json!({}));
+    u.frame(vec![]);
+    assert!(!crate::stamp_wheel::open(&u.app), "the wheel belongs to the page it opened on");
+    // Enter would have picked; nothing lands on either page.
+    tap(&mut u, Key::Enter);
+    let doc = u.app.session.doc().unwrap();
+    assert!(!doc.nodes().any(|n| matches!(n.board, Some(BoardItem::Stamp { .. }))));
+}
+
+#[test]
+fn the_key_with_one_of_the_apps_menus_open_opens_no_wheel() {
+    let (mut u, _, at) = board_with_sticky();
+    point(&mut u, at);
+    u.app.ui.main_menu = true;
+    tap(&mut u, KEY);
+    assert!(!crate::stamp_wheel::open(&u.app), "the main menu has the keys");
+    u.app.ui.main_menu = false;
+    u.frame(vec![]);
+    tap(&mut u, KEY);
+    assert!(crate::stamp_wheel::open(&u.app), "and once it closes the key opens the wheel");
+}
+
+#[test]
+fn bursts_that_land_past_the_screen_are_skipped() {
+    let (mut u, _, _) = board_with_sticky();
+    let clip = u.app.canvas.rect;
+    assert!(burst_at(&u.app, clip, 100.0, 100.0).is_some(), "one on the canvas shows");
+    for (x, y) in [(1e300, 0.0), (0.0, -1e300), (f64::MAX, f64::MAX), (1e7, 1e7), (-1e6, 50.0)] {
+        assert_eq!(burst_at(&u.app, clip, x, y), None, "({x}, {y}) shows nowhere on screen");
+    }
+    // Yours, through the command, and someone else's, as the live session records it: drawn
+    // without a fault and kept until they end.
+    let r = u.app.session.execute("board.emote", &json!({"kind": "fire", "x": 1e300, "y": -1e300})).unwrap();
+    assert_eq!(r["kind"], "fire");
+    let page = u.app.session.ds().unwrap().page;
+    u.app.session.ds_mut().unwrap().emotes.push(EmoteBurst {
+        emote: Emote::Clap,
+        page,
+        x: f64::MAX,
+        y: f64::MIN,
+        at: web_time::Instant::now(),
+        by: Some("Ada".into()),
+    });
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert_eq!(u.app.session.ds().unwrap().emotes.len(), 2);
 }

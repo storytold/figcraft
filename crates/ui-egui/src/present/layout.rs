@@ -105,7 +105,7 @@ fn body_outset(device: &str, size: Vec2, landscape: bool) -> (f32, f32, f32) {
 /// edges, and never goes above 100%; 100% takes the whole area. What doesn't fit the window pans
 /// (`Presenter::pan`). The preview pane always fits. A responsive prototype's frame is first
 /// resized to the device's screen, or without a device to the whole area (shown at 100%).
-pub(super) fn layout(p: &mut Presenter, area: Rect, chrome: Chrome) -> Option<Layout> {
+pub(super) fn layout(p: &mut Presenter, area: Rect, chrome: Chrome, ppp: f32) -> Option<Layout> {
     let settings = page_settings(p.doc.as_ref()?, p.current);
     let (device, landscape) = (settings.device(), settings.landscape());
     let fills = settings.responsive && device.is_none();
@@ -172,7 +172,9 @@ pub(super) fn layout(p: &mut Presenter, area: Rect, chrome: Chrome) -> Option<La
     let pan = p.offset(Scroller::View);
     let along = |excess: f32, min: f32, centre: f32, len: f32, pan: f64| if excess > 0.0 { min - pan as f32 } else { centre - len / 2.0 };
     let min = pos2(along(excess.x, avail.min.x, area.center().x, whole.x, pan.0), along(excess.y, avail.min.y, area.center().y, whole.y, pan.1));
-    let screen = Rect::from_min_size(min + vec2(x, top), size);
+    // On whole device pixels, so the frame drawn there (#3049) and its screen's clip stay together.
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    let screen = Rect::from_min_size(pos2(snap(min.x + x), snap(min.y + top)), size);
     let place = Place::centered(fb, screen.center(), scale);
     let place_overlay = |o: &OverlayState| {
         let ob = disp.world_bounds(o.id)?;

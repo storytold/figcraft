@@ -1,3 +1,5 @@
+use crate::widgets::plugin_tile::{TILE, plugin_tile};
+
 use super::{
     Align2, Color32, CornerRadius, FigApp, Id, MENU, Rect, SEP, Sense, Stroke, StrokeKind, Tokens, Ui, available, i18n, invoke, json, pos2,
     pretty_shortcut, record_recent, regular, tr, vec2,
@@ -62,7 +64,7 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
     egui::Area::new(Id::unique("palette")).fixed_pos(area.min).order(egui::Order::Foreground).show(ctx, |ui| {
         egui::Frame::NONE
             .fill(t.panel)
-            .corner_radius(CornerRadius::same(13))
+            .corner_radius(CornerRadius::same(crate::theme::PANEL_RADIUS))
             .stroke(Stroke::new(1.0, t.border))
             .shadow(egui::Shadow { offset: [0, 8], blur: 32, spread: 0, color: t.shadow })
             .inner_margin(egui::Margin::same(8))
@@ -119,7 +121,7 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                     for (name, rows) in &sections {
                         section(ui, &t, name, |ui| {
                             for row in rows {
-                                let resp = draw_row(ui, &t, row, i == hi);
+                                let resp = draw_row(ui, &t, &app.session, row, i == hi);
                                 if resp.clicked() {
                                     run = Some(row.key.clone());
                                 }
@@ -207,8 +209,8 @@ pub(crate) struct ActionRow {
     pub(crate) key: String,
     pub(crate) label: String,
     hint: String,
-    /// A letter tile instead of an icon (plugins carry no artwork).
-    tile: Option<char>,
+    /// The plugin whose tile (its icon, else its first letter) leads the row.
+    tile: Option<String>,
 }
 
 /// A section header with its rows.
@@ -219,9 +221,9 @@ fn section(ui: &mut Ui, t: &Tokens, name: &str, rows: impl FnOnce(&mut Ui)) {
     rows(ui);
 }
 
-/// Draw one row (a letter tile for plugins, else just the label) with its right-side hint,
+/// Draw one row (a tile for plugins, else just the label) with its right-side hint,
 /// `highlighted` when Enter runs it.
-fn draw_row(ui: &mut Ui, t: &Tokens, row: &ActionRow, highlighted: bool) -> egui::Response {
+fn draw_row(ui: &mut Ui, t: &Tokens, s: &figcraft_engine::Session, row: &ActionRow, highlighted: bool) -> egui::Response {
     let w = ui.available_width();
     let (r, resp) = ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
     // The highlight pill stays inside the row: it never touches the panel's edges.
@@ -230,10 +232,9 @@ fn draw_row(ui: &mut Ui, t: &Tokens, row: &ActionRow, highlighted: bool) -> egui
         ui.painter().rect_filled(pill, CornerRadius::same(6), t.hover);
     }
     let mut label_x = r.min.x + 10.0;
-    if let Some(letter) = row.tile {
-        let tile = Rect::from_center_size(pos2(r.min.x + 20.0, r.center().y), vec2(18.0, 18.0));
-        ui.painter().rect_filled(tile, CornerRadius::same(5), t.hover);
-        ui.painter().text(tile.center(), Align2::CENTER_CENTER, letter.to_string(), regular(11.0), t.text);
+    if let Some(p) = row.tile.as_ref().and_then(|id| s.prefs.plugins.iter().find(|p| &p.manifest.id == id)) {
+        let tile = Rect::from_center_size(pos2(r.min.x + 20.0, r.center().y), vec2(TILE, TILE));
+        plugin_tile(ui, t, s, &p.manifest, tile);
         label_x = r.min.x + 38.0;
     }
     ui.painter().text(pos2(label_x, r.center().y), Align2::LEFT_CENTER, &row.label, regular(13.0), t.text);
@@ -347,7 +348,7 @@ fn plugin_rows(app: &FigApp, q: &str) -> Vec<ActionRow> {
                 key: format!("plugin:{}/{}", m.id, c.id),
                 label,
                 hint: if c.params.is_empty() { tr("Plugin").to_string() } else { c.label.clone() },
-                tile: m.name.chars().next(),
+                tile: Some(m.id.clone()),
             });
         }
     }
@@ -374,7 +375,7 @@ fn widget_rows(app: &FigApp, q: &str) -> Vec<ActionRow> {
             key: format!("widget:{}", p.manifest.id),
             label: p.manifest.name.clone(),
             hint: tr("Widget").to_string(),
-            tile: p.manifest.name.chars().next(),
+            tile: Some(p.manifest.id.clone()),
         })
         .collect()
 }
@@ -428,19 +429,14 @@ pub(crate) fn recent_row(app: &FigApp, key: &str, q: &str) -> Option<ActionRow> 
         if !matches(&ql, &label, pid) {
             return None;
         }
-        return Some(ActionRow { key: key.to_string(), label, hint: tr("Plugin").to_string(), tile: p.manifest.name.chars().next() });
+        return Some(ActionRow { key: key.to_string(), label, hint: tr("Plugin").to_string(), tile: Some(pid.to_string()) });
     }
     if let Some(pid) = key.strip_prefix("widget:") {
         let p = app.session.prefs.plugins.iter().find(|p| p.manifest.id == pid && p.manifest.widget)?;
         if !matches(&ql, &p.manifest.name, pid) {
             return None;
         }
-        return Some(ActionRow {
-            key: key.to_string(),
-            label: p.manifest.name.clone(),
-            hint: tr("Widget").to_string(),
-            tile: p.manifest.name.chars().next(),
-        });
+        return Some(ActionRow { key: key.to_string(), label: p.manifest.name.clone(), hint: tr("Widget").to_string(), tile: Some(pid.to_string()) });
     }
     None
 }
