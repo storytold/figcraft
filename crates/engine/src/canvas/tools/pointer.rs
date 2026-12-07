@@ -145,7 +145,7 @@ impl Session {
     }
 
     /// The tool pointer events go to: in Dev Mode every tool but the hand and comments selects.
-    fn acting_tool(&self) -> ToolId {
+    pub(super) fn acting_tool(&self) -> ToolId {
         match self.tool.tool {
             t if self.tool.dev_mode && !t.works_in_dev_mode() => ToolId::Move,
             t => t,
@@ -171,6 +171,10 @@ impl Session {
                 return Ok(());
             }
             self.tool.last_move = Some(ev.clone());
+        }
+        // The right button only drags out copies (`pref.duplicateDrag`); its click is the UI's.
+        if ev.kind == PointerKind::Down && ev.secondary {
+            return self.secondary_down(ev);
         }
         let tool = self.acting_tool();
         let edits = matches!(tool, ToolId::Move | ToolId::Scale) && !self.tool.dev_mode;
@@ -312,8 +316,13 @@ impl Session {
                 }
                 widget_hover = leaf.map(|l| crate::widgets::hovered_at(&doc, l, ev.p())).unwrap_or_default();
                 hover = label_at(&doc, page, &self.tool.labels, ev.p()).or_else(|| leaf.map(|leaf| select_target(&doc, leaf, &sel, ev.cmd)));
-                // Alt over a selected layer: a drag from here duplicates it.
-                if ev.alt && !self.tool.dev_mode && tool == ToolId::Move && hover.is_some_and(|h| sel.contains(&h) && !locked_in(&doc, h)) {
+                // Alt over a selected layer: a drag from here duplicates it (unless the right
+                // button is the way to duplicate by dragging).
+                if self.duplicates(ev)
+                    && !self.tool.dev_mode
+                    && tool == ToolId::Move
+                    && hover.is_some_and(|h| sel.contains(&h) && !locked_in(&doc, h))
+                {
                     cursor = Cursor::Copy;
                 }
                 if ev.alt || self.tool.dev_mode {

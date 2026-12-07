@@ -1,0 +1,113 @@
+//! Choosing how a drag duplicates (`pref.duplicateDrag`, #3183): Alt held by default, or the right
+//! mouse button. The other way then only moves (Alt) or does nothing (the right button, whose click
+//! is the context menu's).
+
+use serde_json::{Value, json};
+
+use crate::tools::{PointerEvent, PointerKind, ToolId};
+use crate::{DuplicateDrag, Prefs, Session};
+use figcraft_doc::NodeId;
+
+fn ex(s: &mut Session, cmd: &str, p: Value) -> Value {
+    s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"))
+}
+
+/// A session with one 100 × 100 rectangle at the origin, selected.
+fn scene() -> (Session, NodeId) {
+    let mut s = Session::new();
+    let out = ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100}));
+    let id = crate::params::id_of(&out["id"]).unwrap();
+    ex(&mut s, "select.set", json!({"ids": [id]}));
+    (s, id)
+}
+
+fn layers(s: &Session) -> usize {
+    let ds = s.ds().unwrap();
+    ds.doc.node(ds.page).map_or(0, |p| p.children.len())
+}
+
+fn x_of(s: &Session, id: NodeId) -> f64 {
+    s.doc().unwrap().world_bounds(id).unwrap().x0
+}
+
+/// A drag from (50, 50) by 200 to the right, with Alt held or the right button.
+fn drag(s: &mut Session, alt: bool, secondary: bool) {
+    let ev = |kind, x| PointerEvent { alt, secondary, ..PointerEvent::at(kind, x, 50.0, 1.0) };
+    s.pointer(&ev(PointerKind::Down, 50.0)).unwrap();
+    for x in [100.0, 150.0, 200.0, 250.0] {
+        s.pointer(&ev(PointerKind::Move, x)).unwrap();
+    }
+    s.pointer(&ev(PointerKind::Up, 250.0)).unwrap();
+}
+
+#[test]
+fn by_default_alt_drags_out_a_copy_and_the_right_button_does_nothing() {
+    let (mut s, a) = scene();
+    drag(&mut s, false, true);
+    assert_eq!(layers(&s), 1, "a right drag copies nothing");
+    assert!(x_of(&s, a).abs() < 1e-9, "nor moves the layer");
+    assert!(!s.tool.busy(), "and leaves no gesture behind");
+    drag(&mut s, true, false);
+    assert!(layers(&s) > 1, "an Alt-drag copies");
+    assert!(x_of(&s, a).abs() < 1e-9, "the original stays");
+}
+
+#[test]
+fn with_the_right_button_chosen_it_drags_out_a_copy_and_alt_only_moves() {
+    let (mut s, a) = scene();
+    assert_eq!(ex(&mut s, "pref.duplicateDrag", json!({"by": "right"}))["by"], "right");
+    drag(&mut s, false, true);
+    assert!(layers(&s) > 1, "a right drag copies");
+    assert!(x_of(&s, a).abs() < 1e-9, "the original stays");
+    let copy = s.selection()[0];
+    assert_ne!(copy, a);
+    assert!(x_of(&s, copy) > x_of(&s, a), "the copy went where the pointer took it");
+    ex(&mut s, "edit.undo", json!({}));
+    assert_eq!(layers(&s), 1, "one undo takes the copy away");
+
+    let before = layers(&s);
+    ex(&mut s, "select.set", json!({"ids": [a]}));
+    drag(&mut s, true, false);
+    assert_eq!(layers(&s), before, "an Alt-drag copies nothing now");
+    assert!(x_of(&s, a) > 0.0, "it moves the layer");
+}
+
+#[test]
+fn a_right_press_off_the_layers_or_with_another_tool_starts_nothing() {
+    let (mut s, a) = scene();
+    ex(&mut s, "pref.duplicateDrag", json!({"by": "right"}));
+    // On empty canvas: no marquee, and the selection stays for the context menu.
+    let ev = |kind, x, y| PointerEvent { secondary: true, ..PointerEvent::at(kind, x, y, 1.0) };
+    s.pointer(&ev(PointerKind::Down, 400.0, 400.0)).unwrap();
+    assert!(!s.tool.busy());
+    assert_eq!(s.selection(), vec![a]);
+    // With a shape tool, a right drag draws nothing.
+    s.set_tool(ToolId::Rectangle);
+    s.pointer(&ev(PointerKind::Down, 300.0, 300.0)).unwrap();
+    s.pointer(&ev(PointerKind::Move, 400.0, 400.0)).unwrap();
+    s.pointer(&ev(PointerKind::Up, 400.0, 400.0)).unwrap();
+    assert_eq!(layers(&s), 1);
+}
+
+#[test]
+fn the_choice_reads_back_refuses_unknown_ways_and_survives_a_bad_settings_file() {
+    let mut s = Session::new();
+    assert_eq!(ex(&mut s, "pref.duplicateDrag", json!({}))["by"], "alt", "Alt is the default");
+    ex(&mut s, "pref.duplicateDrag", json!({"by": "Right"}));
+    for bad in [json!({"by": "middle"}), json!({"by": 3}), json!({"by": ""})] {
+        assert!(s.execute("pref.duplicateDrag", &bad).is_err(), "{bad} is refused");
+    }
+    assert_eq!(s.prefs.duplicate_drag, DuplicateDrag::RightButton, "and the choice stays");
+
+    // Saved and read again.
+    let saved = serde_json::to_value(&s.prefs).unwrap();
+    assert_eq!(saved["duplicate_drag"], "right");
+    let read: Prefs = serde_json::from_value(saved).unwrap();
+    assert_eq!(read.duplicate_drag, DuplicateDrag::RightButton);
+    // Something else there reads as the default, and the rest of the preferences still read.
+    for bad in [json!("wheel"), json!(7), json!({"by": "right"})] {
+        let read: Prefs = serde_json::from_value(json!({"duplicate_drag": bad, "nudge_big": 25.0})).unwrap();
+        assert_eq!(read.duplicate_drag, DuplicateDrag::Alt, "{bad}");
+        assert!((read.nudge_big - 25.0).abs() < 1e-9);
+    }
+}

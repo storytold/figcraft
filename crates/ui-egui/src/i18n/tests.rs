@@ -140,6 +140,8 @@ fn dynamic_labels() -> Vec<&'static str> {
     v.extend(figcraft_engine::board_templates::TEMPLATES.iter().map(|t| t.name));
     v.extend(Group::ALL.iter().map(|g| g.label()));
     v.extend(GESTURES.iter().flat_map(|(_, label, mac, other)| [*label, *mac, *other]));
+    // Preferences and the shortcuts list name the ways to duplicate by dragging.
+    v.extend(figcraft_engine::DuplicateDrag::ALL.iter().flat_map(|d| [d.keys().0, d.keys().1]));
     v.extend(DATA_LABELS);
     v.push(figcraft_engine::live::TOO_LARGE_TO_JOIN);
     // The starter templates' names, descriptions and kinds.

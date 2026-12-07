@@ -117,6 +117,9 @@ pub struct CanvasState {
     /// The pen pressure last reported during the current press (pen and stylus touches; the
     /// winit backends and browsers that report it).
     pressure: Option<f32>,
+    /// A right-button press is dragging out copies of the selected layers (`pref.duplicateDrag`):
+    /// the tools get its moves and its release.
+    secondary_drag: bool,
     /// The latest scroll came from a mouse wheel rather than a trackpad (Scroll wheel zoom).
     wheel_is_mouse: bool,
 }
@@ -204,6 +207,7 @@ impl Default for CanvasState {
             last_hover: None,
             preedit: None,
             pressure: None,
+            secondary_drag: false,
             wheel_is_mouse: false,
         }
     }
@@ -443,6 +447,7 @@ fn pointer_event(app: &FigApp, kind: PointerKind, pos: Pos2, m: &egui::Modifiers
         // are being edited, where Cmd/Ctrl bends a segment).
         cmd: m.command || (app.ui.crop.is_some() && app.session.ds().is_ok_and(|d| d.vector_edit.is_none())),
         ctrl: m.ctrl,
+        secondary: app.canvas.secondary_drag,
         zoom,
         pressure: app.canvas.pressure,
     }

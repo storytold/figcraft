@@ -360,6 +360,9 @@ pub static KEYS: &[Binding] = &[
     k(Prototype, "proto.preview", &["Shift+Space"]).label("Preview in the canvas"),
 ];
 
+/// The gesture that drags out a copy of the selected layers ([`crate::DuplicateDrag`]).
+pub const DUPLICATE_BY_DRAGGING: &str = "Duplicate by dragging";
+
 /// Pointer gestures and held keys the panel lists next to the bindings (handled by the canvas, not
 /// dispatched from here): (group, label, macOS keys, Windows/Linux keys).
 pub static GESTURES: &[(Group, &str, &str, &str)] = &[
@@ -379,7 +382,8 @@ pub static GESTURES: &[(Group, &str, &str, &str)] = &[
     (Selection, "Pick select: select the picked layer", "Space", "Space"),
     (Text, "While editing text: next or previous text layer", "⇥ / ⇧⇥", "Tab / Shift+Tab"),
     (Text, "Auto width", "Double-click a text layer's left or right edge", "Double-click a text layer's left or right edge"),
-    (Edit, "Duplicate by dragging", "⌥ drag", "Alt+drag"),
+    // The default keys: Preferences can make it the right button instead (`pref.duplicateDrag`).
+    (Edit, DUPLICATE_BY_DRAGGING, "⌥ drag", "Alt+drag"),
     (Transform, "Nudge (Shift: big nudge)", "← ↑ → ↓", "← ↑ → ↓"),
     (Transform, "Resize by the nudge amount", "⌘ arrows", "Ctrl+arrows"),
     (

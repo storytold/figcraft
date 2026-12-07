@@ -106,7 +106,8 @@ fn unbound(platform: Platform) -> impl Iterator<Item = (&'static str, &'static s
     menu.chain(engine).filter(move |(id, _)| keymap::bindings(id, platform).next().is_none() && crate::menus::available(id))
 }
 
-fn rows(group: Option<Group>, query: &str, platform: Platform) -> Vec<Row> {
+/// `duplicate`: how a drag duplicates (Preferences), shown on its gesture's row.
+fn rows(group: Option<Group>, query: &str, platform: Platform, duplicate: figcraft_engine::DuplicateDrag) -> Vec<Row> {
     let q = query.trim().to_lowercase();
     // Labels match in the UI language and in English. `None`: a command with no key, listed only
     // by a search.
@@ -132,11 +133,16 @@ fn rows(group: Option<Group>, query: &str, platform: Platform) -> Vec<Row> {
             }
         }
     }
-    out.extend(GESTURES.iter().filter(|(g, label, ..)| wanted(Some(*g), tr(label), label)).map(|(_, label, mac, other)| Row {
-        id: None,
-        label: tr(label).into(),
-        keys: vec![tr(if platform == Platform::Mac { mac } else { other }).to_string()],
-        custom: false,
+    out.extend(GESTURES.iter().filter(|(g, label, ..)| wanted(Some(*g), tr(label), label)).map(|(_, label, mac, other)| {
+        // Duplicating by dragging is chosen in Preferences: its row shows the choice.
+        let chosen = (*label == keymap::DUPLICATE_BY_DRAGGING).then(|| duplicate.keys());
+        let (mac, other) = chosen.unwrap_or((mac, other));
+        Row {
+            id: None,
+            label: tr(label).into(),
+            keys: vec![tr(if platform == Platform::Mac { mac } else { other }).to_string()],
+            custom: chosen.is_some() && duplicate != figcraft_engine::DuplicateDrag::default(),
+        }
     }));
     out
 }
@@ -407,7 +413,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
         ui.add_space(6.0);
         rebind_bar(app, ui, &t, platform);
         let searching = !app.ui.shortcuts_query.trim().is_empty();
-        let list = rows((!searching).then_some(app.ui.shortcuts_tab), &app.ui.shortcuts_query, platform);
+        let list = rows((!searching).then_some(app.ui.shortcuts_tab), &app.ui.shortcuts_query, platform, app.session.prefs.duplicate_drag);
         let body_h = (ROW_H + 2.0) * tallest_column(columns).min(MAX_ROWS) as f32;
         if list.is_empty() {
             ui.allocate_ui(vec2(width, body_h), |ui| {

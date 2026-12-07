@@ -555,6 +555,20 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| pref(s, p, |x| &mut x.live_drag)
         ),
         spec!(
+            "pref.duplicateDrag",
+            "Duplicate by dragging with",
+            "{by?: alt|right (omit: just read it)}  what makes a drag of selected layers drag out a copy: alt, Alt (⌥ Option) held while dragging (the default); right, a drag with the right mouse button (a right click that doesn't drag still opens the context menu, and Alt-drag then moves) → {by}",
+            false,
+            |s, p| {
+                if get(p, "by").is_some() {
+                    let by = req_string("pref.duplicateDrag", p, "by")?;
+                    s.prefs.duplicate_drag =
+                        crate::DuplicateDrag::from_id(&by).ok_or_else(|| bad("pref.duplicateDrag", format!("`by` is alt or right, not `{by}`")))?;
+                }
+                Ok(json!({"by": s.prefs.duplicate_drag.id()}))
+            }
+        ),
+        spec!(
             "pref.scrollWheelZoom",
             "Scroll wheel zoom",
             "{on?}  a mouse wheel zooms the canvas about the pointer and Cmd/Ctrl+wheel scrolls it (Shift+wheel still scrolls sideways; trackpads are unchanged) → {on}",

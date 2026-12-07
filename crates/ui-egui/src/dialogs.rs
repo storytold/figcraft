@@ -326,6 +326,21 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                 }
             });
             ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                // What makes a drag of selected layers drag out a copy: Alt held, or the right button.
+                ui.label(tr("Duplicate by dragging"));
+                let mac = crate::shortcuts::platform() == figcraft_engine::keymap::Platform::Mac;
+                for choice in figcraft_engine::DuplicateDrag::ALL {
+                    let (on_mac, other) = choice.keys();
+                    if ui.selectable_label(prefs.duplicate_drag == choice, tr(if mac { on_mac } else { other })).clicked() {
+                        app.run("pref.duplicateDrag", json!({"by": choice.id()}));
+                    }
+                }
+            });
+            if prefs.duplicate_drag == figcraft_engine::DuplicateDrag::RightButton {
+                crate::widgets::label(ui, tr("A right click that doesn't drag still opens the context menu."), t.text_secondary);
+            }
+            ui.add_space(8.0);
             interface_size(app, ui, prefs.ui_scale);
             ui.add_space(8.0);
             crate::board_bar::grid_settings(app, ui);

@@ -89,6 +89,7 @@ impl Headless {
             alt: b(p, "alt"),
             cmd: b(p, "cmd"),
             ctrl: b(p, "ctrl"),
+            secondary: b(p, "right"),
             zoom,
             pressure: pressure(p, "pressure"),
         };

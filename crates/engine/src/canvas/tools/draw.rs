@@ -128,7 +128,8 @@ impl Session {
 
     pub(super) fn up(&mut self, ev: &PointerEvent) -> Result<()> {
         // Alt went down or up since the last move: the drop is a copy or a move as the release has it.
-        if matches!(&self.tool.gesture, Gesture::Move { moved: true, duplicate, .. } if *duplicate != ev.alt) {
+        let dup = self.duplicates(ev);
+        if matches!(&self.tool.gesture, Gesture::Move { moved: true, duplicate, .. } if *duplicate != dup) {
             self.drag(ev)?;
         }
         // A mind map node's drag lands on its own; nothing is left to release then.
@@ -186,7 +187,7 @@ impl Session {
                         self.cancel_interaction()?;
                     } else {
                         self.commit_interaction()?;
-                        // Duplicate repeats a free Alt-drag's step (an auto layout places its own).
+                        // Duplicate repeats a free copy-drag's step (an auto layout places its own).
                         if duplicate && !in_al && moving.len() == sources.len() {
                             self.ds_mut()?.last_duplicate = Some(crate::cmd::edit::Duplicated { sources, copies: moving });
                         }

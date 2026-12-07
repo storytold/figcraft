@@ -260,6 +260,11 @@ pub struct PointerEvent {
     /// Cmd on macOS, Ctrl elsewhere.
     pub cmd: bool,
     pub ctrl: bool,
+    /// The press (and the drag it starts) is the right (secondary) mouse button's: a drag of
+    /// selected layers with it drags out a copy where Preferences say so (`pref.duplicateDrag`),
+    /// and does nothing otherwise (the UI opens the context menu on a right click).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub secondary: bool,
     /// Screen pixels per page unit.
     pub zoom: f64,
     /// Pen pressure, 0..1, where the device reports it (`None`: a mouse, or a platform that doesn't).
@@ -273,7 +278,7 @@ pub(crate) fn within_slop(ev: &PointerEvent, start: Point) -> bool {
 
 impl PointerEvent {
     pub fn at(kind: PointerKind, x: f64, y: f64, zoom: f64) -> Self {
-        Self { kind, x, y, sx: x * zoom, sy: y * zoom, shift: false, alt: false, cmd: false, ctrl: false, zoom, pressure: None }
+        Self { kind, x, y, sx: x * zoom, sy: y * zoom, shift: false, alt: false, cmd: false, ctrl: false, secondary: false, zoom, pressure: None }
     }
     pub(crate) fn p(&self) -> Point {
         Point::new(self.x, self.y)
@@ -738,6 +743,11 @@ impl ToolState {
 
     pub fn busy(&self) -> bool {
         !matches!(self.gesture, Gesture::None)
+    }
+
+    /// Layers are being moved (or copies of them dragged out), past the drag slop.
+    pub fn moving(&self) -> bool {
+        matches!(self.gesture, Gesture::Move { moved: true, .. })
     }
 
     /// Whether the gesture under way pans the canvas when the pointer holds near the viewport's

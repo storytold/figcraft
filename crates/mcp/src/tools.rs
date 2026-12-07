@@ -441,6 +441,7 @@ fn tools() -> Vec<Value> {
                     "alt": boolean("Alt/Option held"),
                     "cmd": boolean("Cmd (macOS) / Ctrl held"),
                     "ctrl": boolean("Ctrl held (the Control key on macOS)"),
+                    "right": boolean("The right mouse button instead of the left: a right drag of selected layers drags out a copy when `pref.duplicateDrag` is `right`, and does nothing otherwise"),
                     "pressure": num("Pen pressure 0-1 (the Pencil records it as the stroke's width profile; a drag starts with it)"),
                     "pressureTo": num("Pen pressure 0-1 at a drag's end (interpolated along it)"),
                 }),

@@ -22,6 +22,52 @@ fn read_ui_scale<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<
     Ok(Value::deserialize(d)?.as_f64().and_then(clamp_ui_scale).unwrap_or(1.0))
 }
 
+/// What makes a drag of selected layers drag out a copy of them (`pref.duplicateDrag`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DuplicateDrag {
+    /// Alt (⌥ Option on macOS) held while dragging with the primary button: it can go down or up
+    /// during the drag.
+    #[default]
+    #[serde(rename = "alt")]
+    Alt,
+    /// A drag with the right (secondary) mouse button; a right click that doesn't become a drag
+    /// still opens the context menu.
+    #[serde(rename = "right")]
+    RightButton,
+}
+
+impl DuplicateDrag {
+    /// Every choice, in the order Preferences lists them.
+    pub const ALL: [DuplicateDrag; 2] = [DuplicateDrag::Alt, DuplicateDrag::RightButton];
+
+    /// The name the preferences and `pref.duplicateDrag` use.
+    pub const fn id(self) -> &'static str {
+        match self {
+            DuplicateDrag::Alt => "alt",
+            DuplicateDrag::RightButton => "right",
+        }
+    }
+
+    /// The choice named `id` (`alt` or `right`, any case); `None`: no such choice.
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|d| d.id().eq_ignore_ascii_case(id.trim()))
+    }
+
+    /// The gesture as the shortcut list writes it: (macOS, Windows/Linux).
+    pub const fn keys(self) -> (&'static str, &'static str) {
+        match self {
+            DuplicateDrag::Alt => ("⌥ drag", "Alt+drag"),
+            DuplicateDrag::RightButton => ("Right-drag", "Right-drag"),
+        }
+    }
+}
+
+/// Reads the saved way to duplicate by dragging; anything else reads as the default (Alt), so a
+/// settings file edited by hand never costs the other preferences.
+fn read_duplicate_drag<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<DuplicateDrag, D::Error> {
+    Ok(Value::deserialize(d)?.as_str().and_then(DuplicateDrag::from_id).unwrap_or_default())
+}
+
 /// App-wide preferences that commands read (nudge amounts, behaviours).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -37,6 +83,10 @@ pub struct Prefs {
     /// selection outline follows the pointer, and the canvas shows them where they were until the
     /// drag ends, so a move in a heavy file asks for no render while it lasts (`pref.liveDrag`).
     pub live_drag: bool,
+    /// What makes a drag of selected layers drag out a copy: Alt held (the default) or the right
+    /// mouse button (`pref.duplicateDrag`).
+    #[serde(deserialize_with = "read_duplicate_drag")]
+    pub duplicate_drag: DuplicateDrag,
     /// A mouse wheel zooms the canvas about the pointer, and Cmd/Ctrl+wheel scrolls it (off: the
     /// other way round). Trackpads are unchanged.
     pub scroll_wheel_zoom: bool,
@@ -213,6 +263,7 @@ impl Default for Prefs {
             number_keys_opacity: true,
             show_dimensions: true,
             live_drag: true,
+            duplicate_drag: DuplicateDrag::Alt,
             scroll_wheel_zoom: false,
             invert_zoom: false,
             wheel_steps_fields: false,

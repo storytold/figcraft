@@ -243,13 +243,7 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     // nothing into the design, and says so once for the whole drop.
     import_dropped(app, &ctx, hover_pos);
     let Some(pos) = hover_pos.filter(|p| app.canvas.rect.contains(*p)) else {
-        // A drag released off the canvas, or off the window, ends where the pointer was last seen.
-        if app.canvas.dragging && !ctx.input(|i| i.pointer.primary_down()) {
-            app.canvas.dragging = false;
-            if let Some(at) = hover_pos.or_else(|| app.canvas.last_pointer.map(|p| app.to_screen(p.x, p.y))) {
-                send(app, PointerKind::Up, at, &mods);
-            }
-        }
+        end_drags_off_canvas(app, &ctx, hover_pos, &mods);
         pan_past_edge(app, &ctx, &mods);
         // Leaving the canvas: nothing is hovered there any more.
         if !app.canvas.dragging && std::mem::take(&mut app.canvas.hovering) {
@@ -294,6 +288,10 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     let middle_down = ctx.input(pan_button_down);
     if (middle_down || (app.canvas.space_pan && ctx.input(|i| i.pointer.primary_down()))) && resp.hovered() || app.canvas.middle_pan.is_some() {
         pan_view(app, &ctx, pos, &mods, middle_down);
+        return true;
+    }
+    // A right-button copy drag has the pointer while it lasts (what is under it waits).
+    if secondary_drag(app, &ctx, resp, pos, &mods) {
         return true;
     }
     // A handle drag whose button went up ends first, wherever on the canvas the pointer is: over a
@@ -421,6 +419,62 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
         false
     } else {
         true
+    }
+}
+
+/// A right-button drag of selected layers drags out copies of them where Preferences make the right
+/// button the way to duplicate by dragging (`pref.duplicateDrag`): its press, moves and release go
+/// to the tools. Whether it took this frame's input. A right click that didn't become a drag (or a
+/// press the tools had nothing to drag for) is left to open the context menu.
+fn secondary_drag(app: &mut FigApp, ctx: &egui::Context, resp: &egui::Response, pos: Pos2, mods: &egui::Modifiers) -> bool {
+    use egui::PointerButton::Secondary;
+    if app.canvas.secondary_drag {
+        if ctx.input(|i| i.pointer.button_down(Secondary)) {
+            send(app, PointerKind::Move, pos, mods);
+            return true;
+        }
+        let moved = app.session.tool.moving();
+        send(app, PointerKind::Up, pos, mods);
+        app.canvas.secondary_drag = false;
+        return moved;
+    }
+    let wanted = app.session.prefs.duplicate_drag == figcraft_engine::DuplicateDrag::RightButton;
+    if !wanted || app.canvas.dragging || !resp.hovered() || !ctx.input(|i| i.pointer.button_pressed(Secondary)) {
+        return false;
+    }
+    app.ui.context_menu = None;
+    app.ui.tool_flyout = None;
+    app.canvas.secondary_drag = true;
+    send(app, PointerKind::Down, pos, mods);
+    if !app.session.tool.busy() {
+        // Nothing under the press to drag out.
+        app.canvas.secondary_drag = false;
+        return false;
+    }
+    // Pressed and let go within this frame: a click, for the context menu.
+    if !ctx.input(|i| i.pointer.button_down(Secondary)) {
+        send(app, PointerKind::Up, pos, mods);
+        app.canvas.secondary_drag = false;
+        return false;
+    }
+    true
+}
+
+/// A drag released off the canvas, or off the window, ends where the pointer was last seen: a
+/// primary drag, and a right-button copy drag.
+fn end_drags_off_canvas(app: &mut FigApp, ctx: &egui::Context, hover_pos: Option<Pos2>, mods: &egui::Modifiers) {
+    let last_seen = |app: &FigApp| hover_pos.or_else(|| app.canvas.last_pointer.map(|p| app.to_screen(p.x, p.y)));
+    if app.canvas.dragging && !ctx.input(|i| i.pointer.primary_down()) {
+        app.canvas.dragging = false;
+        if let Some(at) = last_seen(app) {
+            send(app, PointerKind::Up, at, mods);
+        }
+    }
+    if app.canvas.secondary_drag && !ctx.input(|i| i.pointer.button_down(egui::PointerButton::Secondary)) {
+        if let Some(at) = last_seen(app) {
+            send(app, PointerKind::Up, at, mods);
+        }
+        app.canvas.secondary_drag = false;
     }
 }
 

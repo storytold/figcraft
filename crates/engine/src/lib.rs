@@ -126,8 +126,8 @@ pub use doc_state::{DocState, History, HistoryEntry, Interaction, PREVIEW_READ_O
 pub use error::{EngineError, Result, bad};
 pub use file_views::{FileView, MAX_FILE_VIEWS, PageView};
 pub use prefs::{
-    AgentSettings, Clipboard, DefaultProps, MAX_RECENT_ACTIONS, Prefs, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_SIZES, UiRequest, WhenAppClosed,
-    clamp_ui_scale,
+    AgentSettings, Clipboard, DefaultProps, DuplicateDrag, MAX_RECENT_ACTIONS, Prefs, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_SIZES, UiRequest,
+    WhenAppClosed, clamp_ui_scale,
 };
 pub use session::Forward;
 pub use view_state::ViewState;
@@ -381,6 +381,8 @@ mod double_click_tests;
 mod draw_tools_tests;
 #[cfg(test)]
 mod duplicate_as_instances_tests;
+#[cfg(test)]
+mod duplicate_drag_tests;
 #[cfg(test)]
 mod duplicate_map_tests;
 #[cfg(test)]

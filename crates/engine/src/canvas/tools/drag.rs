@@ -7,8 +7,54 @@ use super::{
     PointerEvent, Rect, ResizeStart, Result, ScaleHint, Session, Sizing, Targets, TextAutoResize, ToolId, Vec2, move_world, pencil_add, roots,
     select_target, textedit, within_slop,
 };
+use crate::DuplicateDrag;
 
 impl Session {
+    /// Whether `ev` makes a move drag out a copy: Alt held, or the right button where Preferences
+    /// make it the way to duplicate by dragging (`pref.duplicateDrag`).
+    pub(super) fn duplicates(&self, ev: &PointerEvent) -> bool {
+        match self.prefs.duplicate_drag {
+            DuplicateDrag::Alt => ev.alt && !ev.secondary,
+            DuplicateDrag::RightButton => ev.secondary,
+        }
+    }
+
+    /// A right-button press. With the Move tool, and Preferences making the right button the way
+    /// to duplicate by dragging, a press on a layer (or in the selection's box) starts dragging out
+    /// a copy, as an Alt press does by default. Anything else it would start (a handle, a marquee,
+    /// a click in text) is left alone: the UI opens the context menu on a right click.
+    pub(super) fn secondary_down(&mut self, ev: &PointerEvent) -> Result<()> {
+        if self.prefs.duplicate_drag != DuplicateDrag::RightButton || self.acting_tool() != ToolId::Move || self.tool.dev_mode {
+            return Ok(());
+        }
+        let ds = self.ds()?;
+        if ds.text_edit.is_some() || ds.vector_edit.is_some() || ds.on_origin_handle(ev.p(), ev.zoom) {
+            return Ok(());
+        }
+        let (doc, sel, page) = (ds.doc.clone(), ds.selection.clone(), ds.page);
+        let (p, zoom) = (ev.p(), ev.zoom);
+        let shape_handle = self.arc_handles_shown()
+            && (crate::arc_handles::hit(&doc, &sel, p, zoom).is_some() || crate::shape_handles::hit(&doc, &sel, p, zoom).is_some());
+        let on_handle = shape_handle
+            || handle_at(&doc, &sel, p, zoom).is_some()
+            || crate::board::end_handle_at(&doc, &sel, p, zoom).is_some()
+            || crate::board::path_handle_at(&doc, &sel, p, zoom).is_some()
+            || crate::board_table::border_at(&doc, &sel, p, zoom).is_some();
+        let on_layer = label_at(&doc, page, &self.tool.labels, p).is_some()
+            || self.hit_pick(&doc, page, p, ev.tol() * 2.0, ev.cmd).is_some()
+            || selection_box(&doc, &sel).is_some_and(|q| in_quad(&q, p));
+        if on_handle || !on_layer {
+            return Ok(());
+        }
+        self.move_down(ev)?;
+        // Only a drag of layers: a press that would mark out a box (Cmd/Ctrl on a layer that isn't
+        // selected) starts nothing.
+        if !matches!(self.tool.gesture, Gesture::Move { .. }) {
+            self.tool.gesture = Gesture::None;
+        }
+        Ok(())
+    }
+
     pub(super) fn move_down(&mut self, ev: &PointerEvent) -> Result<()> {
         let ds = self.ds()?;
         let (doc, sel, page) = (ds.doc.clone(), ds.selection.clone(), ds.page);
@@ -194,20 +240,20 @@ impl Session {
                     return Ok(());
                 }
                 let mut targets = Targets::gather(&doc, page, &ids);
-                // A copy dragged out with Alt snaps to the layers it came from too (they stay put).
-                if ev.alt
-                    && let Some(b) = targets.moving
-                {
+                // A copy dragged out (with Alt, or the right button: `pref.duplicateDrag`) snaps to
+                // the layers it came from too (they stay put).
+                let dup = self.duplicates(ev);
+                if dup && let Some(b) = targets.moving {
                     targets.add_box(b);
                 }
-                if let Err(e) = self.begin_interaction(if ev.alt { "Duplicate" } else { "Move" }) {
+                if let Err(e) = self.begin_interaction(if dup { "Duplicate" } else { "Move" }) {
                     if deselect.is_some() {
                         self.set_selection(without_target());
                     }
                     return Err(e);
                 }
-                self.tool.gesture = Gesture::Move { start: ev.p(), ids, targets, duplicate: ev.alt, moved: false, deselect, keep };
-                self.tool.overlay.cursor = if ev.alt { Cursor::Copy } else { Cursor::Default };
+                self.tool.gesture = Gesture::Move { start: ev.p(), ids, targets, duplicate: dup, moved: false, deselect, keep };
+                self.tool.overlay.cursor = if dup { Cursor::Copy } else { Cursor::Default };
             }
             None => {
                 let within = self.marquee_within(ev.p())?;
@@ -246,16 +292,18 @@ impl Session {
     pub(super) fn drag(&mut self, ev: &PointerEvent) -> Result<()> {
         let mut g = std::mem::take(&mut self.tool.gesture);
         // Alt makes a move a copy whenever it goes down, before the drag or during it, and letting
-        // go of it moves the original again; a copy snaps to the layers it came from too.
+        // go of it moves the original again; a copy snaps to the layers it came from too. (With the
+        // right button duplicating instead, the whole drag is a copy.)
+        let dup = self.duplicates(ev);
         if let Gesture::Move { targets, duplicate, .. } = &mut g
-            && *duplicate != ev.alt
+            && *duplicate != dup
         {
-            *duplicate = ev.alt;
+            *duplicate = dup;
             if let Some(b) = targets.moving {
-                if ev.alt { targets.add_box(b) } else { targets.remove_box(b) }
+                if dup { targets.add_box(b) } else { targets.remove_box(b) }
             }
             if let Some(it) = self.ds_mut().ok().and_then(|ds| ds.interaction.as_mut()) {
-                it.label = if ev.alt { "Duplicate" } else { "Move" }.into();
+                it.label = if dup { "Duplicate" } else { "Move" }.into();
             }
         }
         if let Gesture::Marquee { start, pending_click, .. } = &mut g
