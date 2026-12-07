@@ -1120,6 +1120,14 @@ pub(crate) fn row_frame_name(doc: &figcraft_doc::Document, c: &Comment, presente
     on.and_then(|f| doc.node(f)).map(|n| n.name.clone())
 }
 
+/// The presenter's search: `search` (any case, empty matches all) in a message, an author or the
+/// name of the screen the thread's row names.
+pub(crate) fn presenter_matches(doc: &figcraft_doc::Document, c: &Comment, search: &str) -> bool {
+    let needle = search.trim().to_lowercase();
+    let has = |s: &str| s.to_lowercase().contains(&needle);
+    needle.is_empty() || c.messages().any(|m| has(&m.text) || has(&m.author)) || row_frame_name(doc, c, true).is_some_and(|n| has(&n))
+}
+
 /// A thread's row in the Comments panel's list.
 pub(crate) fn row_id(thread: u64) -> Id {
     Id::unique(("comment_row", thread))
@@ -1191,10 +1199,17 @@ fn threads(app: &mut FigApp, ui: &mut Ui, frames: Option<&[NodeId]>) -> Option<u
     }
     ui.add_space(8.0);
     let search = app.ui.comments.search.clone();
-    let q = Query { page: None, frame: None, filter: app.ui.comments.filter, sort: app.ui.comments.sort, text: &search };
+    // The presenter matches the search against the screen its rows name (a frame inside a section,
+    // not the section); the editor's list matches as `comment.list` does.
+    let presenter = frames.is_some();
+    let text = if presenter { "" } else { search.as_str() };
+    let q = Query { page: None, frame: None, filter: app.ui.comments.filter, sort: app.ui.comments.sort, text };
     let on_frames = |c: &Comment| frames.is_none_or(|f| screen_of(&doc, c).is_some_and(|x| f.contains(&x)));
     let mut list = cc::query(&doc, &q, &me, legacy);
     list.retain(|c| on_frames(c));
+    if presenter {
+        list.retain(|c| presenter_matches(&doc, c, &search));
+    }
     if list.is_empty() {
         let (title, sub) = if doc.comments.iter().any(|c| doc.pages.contains(&c.page) && on_frames(c)) {
             (tr("No matching comments"), tr("Try another search or filter."))

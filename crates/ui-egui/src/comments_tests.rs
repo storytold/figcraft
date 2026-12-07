@@ -406,6 +406,29 @@ fn a_thread_on_a_frame_inside_a_section_is_listed_and_picked_in_the_presenter() 
 }
 
 #[test]
+fn the_presenters_search_finds_a_thread_by_the_name_of_its_frame_inside_a_section() {
+    let (mut s, [start, s1, ..]) = flow_with_section();
+    s.execute("node.set", &json!({"id": s1, "props": {"name": "Checkout"}})).unwrap();
+    let b = s.doc().unwrap().world_bounds(s1).unwrap();
+    let c = add(&mut s, b.x0 + 100.0, b.y0 + 80.0, "In the section", "Sam");
+    let section = s.doc().unwrap().node(s1).unwrap().parent.unwrap();
+    let section_name = s.doc().unwrap().node(section).unwrap().name.clone();
+    let mut u = Ui::new(s);
+    u.run("proto.present", json!({"start": start}));
+    key(&mut u, Key::C, Modifiers::NONE);
+    u.app.ui.comments.search = "checkout".into();
+    u.frames(2, Vec::new);
+    assert!(row(&u, c).is_some(), "the screen's name finds it");
+    u.app.ui.comments.search = "no such screen".into();
+    u.frames(2, Vec::new);
+    assert!(row(&u, c).is_none(), "other text doesn't");
+    // The editor's list still matches the section's name.
+    let doc = u.app.session.doc().unwrap();
+    let q = figcraft_engine::cmd::comment::Query { text: &section_name, ..Default::default() };
+    assert_eq!(figcraft_engine::cmd::comment::query(doc, &q, "Me", None).len(), 1);
+}
+
+#[test]
 fn a_pin_by_the_players_edge_takes_no_clicks_from_the_sidebar() {
     let mut s = Session::new();
     let side = 1440.0 - crate::present::COMMENTS_W;
