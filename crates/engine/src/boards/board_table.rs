@@ -16,8 +16,9 @@
 //! Dragging the border between two rows sizes the row above it in the same way: the row keeps at
 //! least that height and still grows with its text.
 //!
-//! A cell clicked in the selected table is the active cell, which the board colours apply to; it
-//! is a tool state, not the selection, so a cell can't be moved or deleted out of its table. Every
+//! A cell clicked in the selected table is picked, and the board colours apply to it; Shift-click
+//! picks the range from that cell to another, Cmd/Ctrl-click picks one cell more or less, and
+//! Escape lets them go. The picked cells are a tool state, not the selection, so a cell can't be moved or deleted out of its table. Every
 //! cell is as tall as its row ([`settle_cells`]), so a cell's colour reaches the row's line.
 
 use std::collections::BTreeSet;
@@ -607,34 +608,110 @@ impl Session {
         Ok(())
     }
 
-    /// A press with the Move tool: a click that follows on the selected table picks a cell.
-    pub(crate) fn table_press(&mut self, sel: &[NodeId], p: Point) {
+    /// A press with the Move tool: a click that follows on the selected table picks a cell (with
+    /// Shift the range from the anchor cell to it, with Cmd/Ctrl one cell more or less). True for
+    /// a Shift or Cmd/Ctrl press on a cell of the selected table: it picks cells, so it must not
+    /// change the selection.
+    pub(crate) fn table_press(&mut self, sel: &[NodeId], ev: &PointerEvent) -> bool {
         let table = self.doc().ok().and_then(|d| match sel {
             [t] => table_of(d, *t).filter(|found| found == t),
             _ => None,
         });
-        self.tool.table_press = table.map(|_| p);
-        if table.is_none() {
-            self.tool.table_cell = None;
+        let how = if ev.shift {
+            Pick::Range
+        } else if ev.cmd {
+            Pick::Toggle
+        } else {
+            Pick::One
+        };
+        self.tool.table_press = table.map(|_| (ev.p(), how));
+        let Some(table) = table else {
+            self.tool.table_pick = TablePick::default();
+            return false;
+        };
+        how != Pick::One && self.doc().is_ok_and(|d| cell_at(d, table, ev.p()).is_some())
+    }
+
+    /// The release of [`Self::table_press`]: the cell under it is picked, or the range from the
+    /// anchor to it, or it is added to or taken out of the picked cells.
+    pub(crate) fn table_release(&mut self, ev: &PointerEvent) {
+        let Some((_, how)) = self.tool.table_press.take().filter(|(s, _)| within_slop(ev, *s)) else { return };
+        let picked = active_cells(self);
+        let anchor = self.tool.table_pick.anchor.filter(|a| picked.contains(a));
+        let Ok(doc) = self.doc() else { return };
+        let Some(table) = self.selection().first().copied().filter(|t| table_of(doc, *t) == Some(*t)) else { return };
+        let Some(cell) = cell_at(doc, table, ev.p()) else {
+            // A plain click on a line or the table's edge lets the cells go.
+            if how == Pick::One {
+                self.tool.table_pick = TablePick::default();
+            }
+            return;
+        };
+        let pick = match (how, anchor) {
+            (Pick::Range, Some(anchor)) => TablePick { cells: range(doc, table, anchor, cell), anchor: Some(anchor) },
+            (Pick::Toggle, _) if picked.contains(&cell) => {
+                let cells: Vec<NodeId> = picked.into_iter().filter(|c| *c != cell).collect();
+                TablePick { anchor: anchor.filter(|a| cells.contains(a)).or_else(|| cells.last().copied()), cells }
+            }
+            (Pick::Toggle, _) => TablePick { cells: picked.into_iter().chain([cell]).collect(), anchor: Some(cell) },
+            _ => TablePick { cells: vec![cell], anchor: Some(cell) },
+        };
+        self.tool.table_pick = pick;
+        if let Ok(ds) = self.ds_mut() {
+            ds.revision += 1;
         }
     }
 
-    /// The release of [`Self::table_press`]: the cell under it is the active one.
-    pub(crate) fn table_release(&mut self, ev: &PointerEvent) {
-        if self.tool.table_press.take().is_none_or(|s| !within_slop(ev, s)) {
-            return;
+    /// Escape with cells picked in the selected table: they are let go and the table stays
+    /// selected. False when none were picked.
+    pub(crate) fn table_escape(&mut self) -> bool {
+        if active_cells(self).is_empty() {
+            return false;
         }
-        let cell = (|| {
-            let doc = self.doc().ok()?;
-            let table = *self.selection().first()?;
-            table_of(doc, table).filter(|t| *t == table)?;
-            let q = across(doc, table, ev.p());
-            let rows = parts(doc, table).0;
-            let row = slot_of(&row_heights(doc, &rows), q.y).and_then(|i| rows.get(i).copied())?;
-            slot_of(&column_widths(doc, &rows), q.x).and_then(|i| cells(doc, row).get(i).copied())
-        })();
-        self.tool.table_cell = cell;
+        self.tool.table_pick = TablePick::default();
+        if let Ok(ds) = self.ds_mut() {
+            ds.revision += 1;
+        }
+        true
     }
+}
+
+/// How a click in the selected table picks: the cell alone, the range from the anchor to it
+/// (Shift), or one cell more or less (Cmd/Ctrl).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pick {
+    One,
+    Range,
+    Toggle,
+}
+
+/// The cells picked in the selected table, in the order they were picked, and the one a
+/// Shift-click range starts from.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct TablePick {
+    pub(crate) cells: Vec<NodeId>,
+    pub(crate) anchor: Option<NodeId>,
+}
+
+/// The cell of `table` under `p`, on the page.
+fn cell_at(doc: &Document, table: NodeId, p: Point) -> Option<NodeId> {
+    let q = across(doc, table, p);
+    let rows = parts(doc, table).0;
+    let row = slot_of(&row_heights(doc, &rows), q.y).and_then(|i| rows.get(i).copied())?;
+    slot_of(&column_widths(doc, &rows), q.x).and_then(|i| cells(doc, row).get(i).copied())
+}
+
+/// The row and column of `cell` in `table`.
+fn place(doc: &Document, table: NodeId, cell: NodeId) -> Option<(usize, usize)> {
+    parts(doc, table).0.iter().enumerate().find_map(|(r, row)| cells(doc, *row).iter().position(|c| *c == cell).map(|c| (r, c)))
+}
+
+/// The cells of `table` in the rectangle with corners `a` and `b`, row by row.
+fn range(doc: &Document, table: NodeId, a: NodeId, b: NodeId) -> Vec<NodeId> {
+    let (Some((r0, c0)), Some((r1, c1))) = (place(doc, table, a), place(doc, table, b)) else { return vec![b] };
+    let rows = parts(doc, table).0;
+    let (left, wide) = (c0.min(c1), c0.abs_diff(c1) + 1);
+    rows[r0.min(r1)..=r0.max(r1)].iter().flat_map(|row| cells(doc, *row).into_iter().skip(left).take(wide)).collect()
 }
 
 /// The cells of the tables `touched` layers are in as tall as their rows: a row hugs its tallest
@@ -687,11 +764,15 @@ pub(crate) fn cells_of(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     ids.iter().flat_map(of).collect()
 }
 
-/// The cell the board colours apply to: the one last clicked in the selected table.
-pub fn active_cell(s: &Session) -> Option<NodeId> {
-    let (cell, ds) = (s.tool.table_cell?, s.ds().ok()?);
-    let [table] = ds.selection.as_slice() else { return None };
-    (table_of(&ds.doc, *table) == Some(*table) && ds.doc.is_ancestor(*table, cell)).then_some(cell)
+/// The cells the board colours apply to: the ones picked in the selected table, in the order they
+/// were picked (none: the table's colours go on every cell).
+pub fn active_cells(s: &Session) -> Vec<NodeId> {
+    let Ok(ds) = s.ds() else { return Vec::new() };
+    let [table] = ds.selection.as_slice() else { return Vec::new() };
+    if table_of(&ds.doc, *table) != Some(*table) {
+        return Vec::new();
+    }
+    s.tool.table_pick.cells.iter().copied().filter(|c| ds.doc.is_ancestor(*table, *c) && cell_of(&ds.doc, *c) == Some(*c)).collect()
 }
 
 /// A double-click on a table: type in the cell under the pointer (`leaf`). False when it hit no
