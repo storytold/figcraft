@@ -46,6 +46,26 @@ fn menu_entries_collect_required_arguments_before_running() {
     assert!(ui.app.ui.last_error.is_none());
 }
 
+/// A web page opens in the background: the window keeps drawing frames while it converts, and
+/// the finished page opens as a new file.
+#[test]
+fn a_web_page_opens_without_holding_up_the_window() {
+    let mut ui = Ui::new(Session::new());
+    let before = ui.app.session.docs.len();
+    let started = ui.app.session.execute("file.openWebPage", &json!({"html": "<h1>Background</h1>", "background": true})).unwrap();
+    let job = started["job"].as_u64().unwrap();
+    ui.app.ui.web_page_job = Some(crate::dialogs::WebPageJob { job, url: "https://example.test/".into(), converting: false, sheets: 0 });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while ui.app.ui.web_page_job.is_some() {
+        assert!(std::time::Instant::now() < deadline, "the page never opened");
+        ui.frame(vec![]);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(ui.app.ui.last_error.is_none(), "{:?}", ui.app.ui.last_error);
+    assert_eq!(ui.app.session.docs.len(), before + 1, "the page opened as a new file");
+    assert!(!ui.app.ui.home);
+}
+
 #[test]
 fn palette_entries_with_existing_pickers_show_them() {
     let mut ui = Ui::new(Session::new());

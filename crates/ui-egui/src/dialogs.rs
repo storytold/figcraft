@@ -27,8 +27,8 @@ pub(crate) use batch_rename::open_batch_rename;
 use color_profile::color_profile_dialog;
 use export::export_dialog;
 pub(crate) use export::{fig_exported, file_saved};
-pub use menu_input::MenuInput;
-use menu_input::menu_input_dialog;
+pub use menu_input::{MenuInput, WebPageJob};
+use menu_input::{menu_input_dialog, web_page_progress};
 pub mod branch_ui;
 pub mod credits;
 pub mod import_report;
@@ -181,6 +181,9 @@ pub fn keys(app: &mut FigApp, ctx: &Context) {
     if !open(&app.ui) || !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         return;
     }
+    if menu_input::cancel_web_page(app) {
+        return;
+    }
     let u = &mut app.ui;
     if u.menu_input.take().is_some()
         || u.color_profile.take().is_some()
@@ -206,6 +209,7 @@ pub fn keys(app: &mut FigApp, ctx: &Context) {
 pub(crate) fn open(u: &crate::UiState) -> bool {
     u.color_profile.is_some()
         || u.menu_input.is_some()
+        || u.web_page_job.is_some()
         || u.find.is_some()
         || u.batch_rename.is_some()
         || u.import_report.is_some()
@@ -428,6 +432,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     }
     batch_rename_dialog(app, ctx);
     menu_input_dialog(app, ctx);
+    web_page_progress(app, ctx);
     crate::variables_panel::show(app, ctx);
     crate::dev_compare::show(app, ctx);
     crate::branch_ui::show(app, ctx);

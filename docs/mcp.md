@@ -766,9 +766,10 @@ tips; headless, it only sets the preference.
 
 ### Web pages as designs
 
-`run_command {command: "file.openWebPage", params: {url | html, css?, name?, width?, height?}}` opens a
-web page as a new, unsaved document: `url` fetches the page (and its linked style sheets) over
-http(s); `html` takes the page's source instead, for markup an app renders on the server or a
+`run_command {command: "file.openWebPage", params: {url | html, css?, name?, width?, height?, background?}}` opens a
+web page as a new, unsaved document: `url` fetches the page over http(s), with its linked style
+sheets and their `@import`s, each read against the sheet that names it (at most 16 sheets in all;
+the ones left over are counted in `warnings`); `html` takes the page's source instead, for markup an app renders on the server or a
 static site, with more CSS in `css`. The page is laid out at `width` (default 1440) by `height`
 (default 900) for media queries and viewport units. It becomes one frame of auto layout frames
 (flex containers keep their direction, alignment and gaps; grids their column count), text layers
@@ -777,7 +778,11 @@ the markup and styles; it is not a browser: scripts don't run, images become gre
 what was left out (background images, transforms, floats, `:hover` and sibling selectors) is listed
 in `warnings`. While automation roots confine the server, `url` is refused like every other network
 request; `html` still works. `.html` files under the read roots open and import with `file.open` and
-`file.import` too, reading the style sheets next to them.
+`file.import` too, reading the style sheets next to them (an `.html` file passed as `data` reads
+none). With `background: true` the page is fetched and converted on a thread of its own and the
+call answers `{job, state}` at once; `{job}` then answers `{job, state (fetching|converting),
+sheets}` until the page is done, and opens it then, answering as above. `{job, cancel: true}` stops
+it. The desktop app's File ▸ Open web page… works this way, with a progress window and Cancel.
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"file.openWebPage","params":{"html":"<style>.hero{display:flex;gap:16px;padding:48px}</style><section class=\"hero\"><h1>Hello</h1><a href=\"/start\">Start</a></section>","width":1280}}}}

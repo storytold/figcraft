@@ -67,7 +67,7 @@ pub fn load(path: &str) -> Result<(Document, Vec<String>)> {
 }
 
 pub fn load_bytes(bytes: &[u8], name_hint: &str) -> Result<(Document, Vec<String>)> {
-    load_with(bytes, name_hint, None, &figcraft_format::rest::no_images, false).map(|(l, _, _)| (l.doc, l.issues))
+    load_with(bytes, name_hint, None, None, &figcraft_format::rest::no_images, false).map(|(l, _, _)| (l.doc, l.issues))
 }
 
 /// [`load`] with the version history, also telling whether the file was REST API file JSON. A REST
@@ -91,23 +91,27 @@ pub(super) fn load_path_with_budget(path: &str, variables: Option<&Value>, highe
     }
     let bytes = read(path)?;
     let sibling = if variables.is_none() { sibling_variables(path) } else { None };
-    let (mut loaded, rest, retryable) = load_with(&bytes, path, variables.or(sibling.as_ref()), &rest_images(path), higher)?;
+    let folder = crate::web_page::folder_of(path);
+    let (mut loaded, rest, retryable) = load_with(&bytes, path, Some(&folder), variables.or(sibling.as_ref()), &rest_images(path), higher)?;
     crate::library::resolve_links(&mut loaded.doc, path);
     Ok((loaded, rest, retryable))
 }
 
 /// Load from bytes. Returns the document with its notes (repairs of a native file, or import
 /// warnings) and version history, and whether it was imported from REST API file JSON or a `.fig`
-/// file (such a file is never saved over). `variables`: the local variables JSON for a REST API file JSON.
+/// file (such a file is never saved over). `folder`: the folder the file was read from (what a web
+/// page's style sheets are read against; `None` for bytes that came from nowhere on disk).
+/// `variables`: the local variables JSON for a REST API file JSON.
 /// Components containing each other's instances are broken apart, with a note.
 pub(super) fn load_with(
     bytes: &[u8],
     name_hint: &str,
+    folder: Option<&std::path::Path>,
     variables: Option<&Value>,
     images: figcraft_format::rest::ImageResolver,
     higher: bool,
 ) -> Result<(figcraft_format::Loaded, bool, bool)> {
-    let (mut loaded, rest, retryable) = load_any(bytes, name_hint, variables, images, higher)?;
+    let (mut loaded, rest, retryable) = load_any(bytes, name_hint, folder, variables, images, higher)?;
     let notes = crate::components::break_component_cycles(&mut loaded.doc);
     loaded.issues.extend(notes);
     Ok((loaded, rest, retryable))
@@ -116,6 +120,7 @@ pub(super) fn load_with(
 fn load_any(
     bytes: &[u8],
     name_hint: &str,
+    folder: Option<&std::path::Path>,
     variables: Option<&Value>,
     images: figcraft_format::rest::ImageResolver,
     higher: bool,
@@ -144,16 +149,15 @@ fn load_any(
         }
         "html" | "htm" | "xhtml" => {
             // A page read from a file takes the style sheets next to it; one passed as data has
-            // no folder to read them from.
-            let path = std::path::Path::new(name_hint);
-            let links = match path.parent().filter(|_| path.is_absolute()) {
-                Some(dir) => crate::web_page::Links::Folder(dir),
-                None => crate::web_page::Links::None,
+            // no folder to read them from, whatever its name says.
+            let origin = match folder {
+                Some(dir) => crate::web_page::Origin::Folder(dir.to_path_buf()),
+                None => crate::web_page::Origin::None,
             };
             let source = String::from_utf8_lossy(bytes);
             let stem = file_stem(name_hint);
             let opts = crate::web_page::Options { name: Some(&stem), ..Default::default() };
-            let (doc, notes) = crate::web_page::from_source(&source, links, &opts)?;
+            let (doc, notes) = crate::web_page::from_source(&source, origin, &opts)?;
             Ok((figcraft_format::Loaded { issues: notes, ..doc.into() }, true, false))
         }
         "xd" => {

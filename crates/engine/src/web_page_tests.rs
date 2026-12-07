@@ -261,3 +261,125 @@ fn relative_addresses_resolve_against_the_page() {
     assert_eq!(crate::web_page::resolve_url(base, "//cdn.example.org/b.css").as_deref(), Some("https://cdn.example.org/b.css"));
     assert_eq!(crate::web_page::resolve_url(base, "data:text/css,p{}"), None);
 }
+
+/// A folder for a test's files, relative to the working folder; removed when dropped.
+struct RelDir(std::path::PathBuf);
+
+impl RelDir {
+    fn new(tag: &str) -> Self {
+        let dir = std::path::PathBuf::from(format!("figcraft-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+    fn write(&self, rel: &str, text: &str) {
+        let path = self.0.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    fn path(&self, rel: &str) -> String {
+        self.0.join(rel).to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for RelDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fill_hex(n: &Node) -> Option<String> {
+    n.fills.first().and_then(|f| f.solid_color()).map(|c| c.to_css_hex())
+}
+
+/// A page opened by a relative path reads its style sheets, and their `@import`s, against the
+/// folder of the sheet that names them.
+#[test]
+fn a_relative_path_reads_its_style_sheets_and_their_imports() {
+    let dir = RelDir::new("web-relative");
+    dir.write("index.html", r#"<link rel="stylesheet" href="css/site.css"><section class="hero">Hi</section><p class="note">Note</p>"#);
+    dir.write("css/site.css", "@import \"parts/hero.css\";\n.note { background: #123456 }");
+    dir.write("css/parts/hero.css", "@import url('../../more/deep.css'); .hero { background: #ABCDEF }");
+    dir.write("more/deep.css", ".hero { padding: 40px }");
+    let path = dir.path("index.html");
+    assert!(std::path::Path::new(&path).is_relative());
+    let mut s = Session::new();
+    let out = s.execute("file.open", &json!({"path": path})).unwrap();
+    let doc = s.doc().unwrap();
+    let hero = named(doc, "section.hero");
+    assert_eq!(fill_hex(hero).as_deref(), Some("#ABCDEF"), "{out}");
+    assert_eq!(hero.layout.as_ref().map(|l| l.padding[0]), Some(40.0), "a nested import is read against its own sheet");
+    assert_eq!(fill_hex(named(doc, "p.note")).as_deref(), Some("#123456"));
+    let pages = doc.pages.len();
+    s.execute("file.import", &json!({"path": path})).unwrap();
+    let doc = s.doc().unwrap();
+    assert!(doc.pages.len() > pages);
+    let heroes = doc.nodes().filter(|n| n.name == "section.hero" && fill_hex(n).as_deref() == Some("#ABCDEF")).count();
+    assert_eq!(heroes, 2, "the import reads them too");
+}
+
+/// A page passed as data reads nothing from the disk, even named like a file next to style sheets.
+#[test]
+fn a_page_given_as_data_reads_no_files() {
+    let dir = RelDir::new("web-data");
+    dir.write("site.css", ".hero { background: #ABCDEF }");
+    let page = r#"<link rel="stylesheet" href="site.css"><section class="hero">Hi</section>"#;
+    let data = base64::engine::general_purpose::STANDARD.encode(page);
+    let mut s = Session::new();
+    let out = s.execute("file.open", &json!({"data": data, "name": dir.path("index.html")})).unwrap();
+    assert_eq!(fill_hex(named(s.doc().unwrap(), "section.hero")), None);
+    assert!(out.to_string().contains("wasn't read"), "{out}");
+    s.execute("file.import", &json!({"data": data, "name": dir.path("index.html")})).unwrap();
+    assert!(s.doc().unwrap().nodes().all(|n| fill_hex(n).as_deref() != Some("#ABCDEF")));
+}
+
+/// Linked and imported sheets share one budget, import cycles end, and what was left is said.
+#[test]
+fn style_sheets_beyond_the_budget_are_reported() {
+    let dir = RelDir::new("web-budget");
+    dir.write("loop.css", "@import 'loop.css'; .a { color: red }");
+    dir.write("plain.css", "p { margin: 0 }");
+    let folder = || crate::web_page::Origin::Folder(dir.0.clone());
+    let opts = crate::web_page::Options::default();
+    let page =
+        r#"<link rel="stylesheet" href="loop.css">"#.to_string() + &r#"<link rel="stylesheet" href="plain.css">"#.repeat(3) + "<p class=a>x</p>";
+    let (doc, warnings) = crate::web_page::from_source(&page, folder(), &opts).unwrap();
+    assert!(doc.nodes().count() > 1);
+    // The loop reads 9 sheets (8 imports deep) and the links 3 more; the import past the depth is left.
+    assert!(warnings.iter().any(|w| w.starts_with("1 style sheet weren't read")), "{warnings:?}");
+
+    let many = r#"<link rel="stylesheet" href="plain.css">"#.repeat(20);
+    let (_, warnings) = crate::web_page::from_source(&many, folder(), &opts).unwrap();
+    assert!(warnings.iter().any(|w| w.starts_with("4 style sheets weren't read")), "{warnings:?}");
+}
+
+/// `background: true` opens the page on a thread of its own; polling the job opens it in the
+/// session, and a cancelled job is gone.
+#[test]
+fn a_page_opens_in_the_background() {
+    let mut s = Session::new();
+    let before = s.docs.len();
+    let started = s.execute("file.openWebPage", &json!({"html": "<h1>Later</h1>", "background": true})).unwrap();
+    let job = started["job"].as_u64().unwrap();
+    assert_eq!(started["state"], "converting", "{started}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let done = loop {
+        let out = s.execute("file.openWebPage", &json!({"job": job})).unwrap();
+        if out["state"] == "done" {
+            break out;
+        }
+        assert_eq!(s.docs.len(), before, "nothing opens before the job is done");
+        assert!(std::time::Instant::now() < deadline, "the job never finished");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(done["index"].as_u64(), Some(s.active as u64), "{done}");
+    assert!(texts(s.doc().unwrap()).contains(&"Later".to_string()));
+    assert!(s.execute("file.openWebPage", &json!({"job": job})).is_err(), "a finished job is gone");
+
+    let other = s.execute("file.openWebPage", &json!({"html": "<p>x</p>".repeat(2_000), "background": true})).unwrap();
+    let job = other["job"].as_u64().unwrap();
+    let out = s.execute("file.openWebPage", &json!({"job": job, "cancel": true})).unwrap();
+    assert_eq!(out["state"], "cancelled");
+    assert!(s.execute("file.openWebPage", &json!({"job": job})).is_err());
+    assert!(s.execute("file.openWebPage", &json!({"cancel": true})).is_err(), "cancel needs a job");
+    assert!(s.execute("file.openWebPage", &json!({"job": "x"})).is_err());
+}

@@ -43,7 +43,7 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
                     let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     let ok = !url.trim().is_empty();
                     if (crate::widgets::button(ui, tr("Open"), true, ok).clicked() || enter) && ok {
-                        action = Some(("file.openWebPage", json!({"url": url.trim()})));
+                        action = Some(("file.openWebPage", json!({"url": url.trim(), "background": true})));
                     }
                 });
             }
@@ -83,14 +83,76 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
     });
     if let Some((id, params)) = action {
         if id == "file.openWebPage" {
-            // Opened by the user: what was left out shows in the import report, as for a file.
-            if app.run_user(id, params).is_some() {
-                app.ui.home = false;
+            // Fetched and converted on a thread of its own, so the window stays responsive:
+            // [`web_page_progress`] shows how it goes and opens the page when it is done.
+            cancel_web_page(app);
+            let url = params["url"].as_str().unwrap_or_default().to_string();
+            if let Some(job) = app.run_user(id, params).and_then(|r| r["job"].as_u64()) {
+                app.ui.web_page_job = Some(WebPageJob { job, url, converting: false, sheets: 0 });
             }
             return;
         }
         app.run(id, params);
     } else if open {
         app.ui.menu_input = Some(input);
+    }
+}
+
+/// A web page being opened in the background (File ▸ Open web page…).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WebPageJob {
+    /// The engine's job number.
+    pub job: u64,
+    pub url: String,
+    /// Fetched: its style sheets are being read and its layers made.
+    pub converting: bool,
+    /// Style sheets read so far.
+    pub sheets: u64,
+}
+
+/// How often a page being opened is checked on.
+const WEB_PAGE_POLL: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// Stop opening the web page in the background, if one is; whether one was.
+pub(crate) fn cancel_web_page(app: &mut FigApp) -> bool {
+    let Some(job) = app.ui.web_page_job.take() else { return false };
+    // A job that already ended has nothing to stop.
+    let _ = app.session.execute("file.openWebPage", &json!({"job": job.job, "cancel": true}));
+    true
+}
+
+/// Check on the web page being opened in the background, showing how it goes with a way to
+/// cancel it. A finished page opens here, on the window's own thread, with its import report.
+pub(super) fn web_page_progress(app: &mut FigApp, ctx: &Context) {
+    let Some(mut job) = app.ui.web_page_job.take() else { return };
+    // A failure shows as any command's does.
+    let Some(result) = app.run_user("file.openWebPage", json!({"job": job.job})) else { return };
+    if result.get("index").is_some() {
+        app.ui.home = false;
+        return;
+    }
+    job.converting = result["state"] == "converting";
+    job.sheets = result["sheets"].as_u64().unwrap_or(0);
+    let t = Tokens::get(ctx);
+    let mut open = true;
+    let mut cancel = false;
+    window(&i18n::command("file.openWebPage", "Open web page"), ctx).open(&mut open).show(ctx, |ui| {
+        ui.set_width(320.0);
+        crate::widgets::label(ui, &job.url, t.text);
+        ui.horizontal(|ui| {
+            ui.spinner();
+            let status = if job.converting { tr("Converting the page…") } else { tr("Fetching the page…") };
+            crate::widgets::label(ui, status, t.text_secondary);
+        });
+        if job.sheets > 0 {
+            crate::widgets::label(ui, &i18n::trf("Style sheets read: {n}", &[("n", &job.sheets)]), t.text_secondary);
+        }
+        cancel = crate::widgets::button(ui, tr("Cancel"), false, true).clicked();
+    });
+    app.ui.web_page_job = Some(job);
+    if cancel || !open {
+        cancel_web_page(app);
+    } else {
+        ctx.request_repaint_after(WEB_PAGE_POLL);
     }
 }
