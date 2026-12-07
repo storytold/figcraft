@@ -249,6 +249,17 @@ pub(crate) fn fmt_num(v: f64) -> String {
     if (r - r.round()).abs() < 1e-9 { format!("{}", r.round() as i64) } else { format!("{r}") }
 }
 
+/// [`fmt_num`] as language `code` writes it (a decimal comma in German or French). A number field
+/// reads either separator back ([`parse`]), so editing it keeps the value.
+pub(crate) fn fmt_num_in(v: f64, code: &str) -> String {
+    crate::i18n::local_numbers_in(&fmt_num(v), code)
+}
+
+/// [`fmt_num_in`] the language the UI shows: how number fields show their values.
+pub(crate) fn fmt_num_local(v: f64) -> String {
+    fmt_num_in(v, crate::i18n::current_code())
+}
+
 /// What a number field's variable button did.
 pub enum BindEvent {
     /// Open the variable picker below this point.
@@ -401,7 +412,7 @@ fn sync_field_owner(ui: &mut Ui, id: Id, current_val: Option<f64>) -> (Option<St
         && let Some(text) = editing.as_mut()
         && ui.data(|d| d.get_temp::<String>(kept_id)).as_deref() == Some(text.as_str())
     {
-        let shown = fmt_num(c);
+        let shown = fmt_num_local(c);
         ui.data_mut(|d| {
             d.insert_temp(owner_val_id, current_val);
             d.remove::<bool>(id.with("edited"));
@@ -624,13 +635,13 @@ fn number_field_impl(
     let (cmd_pressed, any_down) = ui.input(|i| (field_resp.is_pointer_button_down_on() && i.modifiers.command, i.pointer.any_down()));
     ui.data_mut(|d| d.insert_temp(cmd_press_id, cmd_pressed || (cmd_held_before && any_down)));
     if started {
-        editing = Some(if typed_now { String::new() } else { value.map(fmt_num).unwrap_or_default() });
+        editing = Some(if typed_now { String::new() } else { value.map(fmt_num_local).unwrap_or_default() });
         // Whether Cmd/Ctrl was held on the click that began the edit: a padding field then sets
         // every side ([`edit_began_with_command`]). The flag lives as long as the edit.
         let with_command = !typed_now && (cmd_pressed || cmd_held_before || ui.input(|i| i.modifiers.command));
         ui.data_mut(|d| {
             d.insert_temp(editing_id, editing.clone().unwrap_or_default());
-            d.insert_temp(kept_id, value.map(fmt_num).unwrap_or_default());
+            d.insert_temp(kept_id, value.map(fmt_num_local).unwrap_or_default());
             if let Some(ref s) = cur_snap {
                 d.insert_temp(owner_id, s.clone());
             }
@@ -682,7 +693,7 @@ fn number_field_impl(
                 match typed(&text) {
                     Some(Edit::All(FieldEdit::Set(v))) => {
                         let nv = stepped(v, 1.0, by);
-                        text = fmt_num(nv);
+                        text = fmt_num_local(nv);
                         // The stepped value stays selected: typing replaces it.
                         ui.data_mut(|d| {
                             d.insert_temp(kept_id, text.clone());
@@ -723,7 +734,7 @@ fn number_field_impl(
         }
         None => {
             let s = match value {
-                Some(v) => format!("{}{}", fmt_num(v), suffix),
+                Some(v) => format!("{}{}", fmt_num_local(v), suffix),
                 None => empty.text().to_string(),
             };
             let col = if value.is_some() { t.text } else { t.text_secondary };
