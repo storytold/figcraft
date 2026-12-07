@@ -110,7 +110,305 @@ pub(super) fn to_rest_with(
     // keeps the fallback variant (the light one). Its blend then darkens the dark-mode fill into a
     // solid pill, where the dark variant lightens it.
     variant_bindings(msg, &mut mapped.json);
+    // Superscript and subscript are left out by the shared mapper too, so a footnote mark came in
+    // on the line.
+    text_positions(msg, &mut mapped.json);
     (mapped.json, mapped.warnings, networks)
+}
+
+/// A style id as a text's per-character ids and its override table give it (0 is the base style).
+fn style_id(v: Option<f64>) -> Option<u64> {
+    v.filter(|i| i.is_finite() && *i >= 0.0 && *i <= f64::from(u32::MAX)).map(|i| i as u64)
+}
+
+/// Per-character style ids without the trailing base-style ones, which a writer may leave out.
+fn trimmed(mut ids: Vec<u64>) -> Vec<u64> {
+    while ids.last() == Some(&0) {
+        ids.pop();
+    }
+    ids
+}
+
+/// Rich text as a `.fig` record holds it: its characters, which style each takes, and where the
+/// characters of each override table entry sit. Style ids belong to their own table, so a table's
+/// positions only apply to the text it came with.
+struct Rich<'s> {
+    characters: &'s str,
+    ids: Vec<u64>,
+    table: Vec<(u64, &'s str)>,
+}
+
+impl<'s> Rich<'s> {
+    fn of(d: &'s Kv<'_>) -> Option<Self> {
+        let characters = d.get("characters").and_then(Kv::str)?;
+        let ids = d.get("characterStyleIDs").map(Kv::list).unwrap_or_default().iter().map(|i| style_id(i.f64()).unwrap_or(0)).collect();
+        let table = d
+            .get("styleOverrideTable")
+            .map(Kv::list)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|st| {
+                Some((style_id(st.get("styleID").and_then(Kv::f64)).filter(|i| *i >= 1)?, st.get("fontVariantPosition").and_then(Kv::str)?))
+            })
+            .collect();
+        Some(Self { characters, ids: trimmed(ids), table })
+    }
+
+    /// Whether the mapper wrote this text for `layer`: the same characters, styled the same way.
+    fn is_text_of(&self, layer: &Value) -> bool {
+        let ids = layer
+            .get("characterStyleOverrides")
+            .and_then(Value::as_array)
+            .map_or_else(Vec::new, |a| a.iter().map(|i| i.as_u64().unwrap_or(0)).collect());
+        layer.get("characters").and_then(Value::as_str) == Some(self.characters) && trimmed(ids) == self.ids
+    }
+}
+
+/// Where a text's characters sit, as one record of the file says it (`fontVariantPosition`): the
+/// layer's own, and its text with the positions of its override table. `None` where the record
+/// doesn't say.
+#[derive(Default)]
+struct Positions<'s> {
+    own: Option<&'s str>,
+    text: Option<Rich<'s>>,
+}
+
+impl<'s> Positions<'s> {
+    fn of(n: &'s Kv<'_>) -> Self {
+        Self { own: n.get("fontVariantPosition").and_then(Kv::str), text: n.get("textData").and_then(Rich::of) }
+    }
+
+    /// Whether the record sets any position at all.
+    fn says(&self) -> bool {
+        self.own.is_some() || self.text.as_ref().is_some_and(|t| !t.table.is_empty())
+    }
+}
+
+/// The rich text a property value holds, in whichever form the file wrote it (`textValue`, or
+/// `textDataValue` in the variable form).
+fn rich_in<'s>(v: &'s Kv<'_>, depth: usize) -> Option<Rich<'s>> {
+    if depth > 6 {
+        return None;
+    }
+    Rich::of(v).or_else(|| match v {
+        Kv::Object(fields) => fields.iter().find_map(|(_, f)| rich_in(f, depth + 1)),
+        _ => None,
+    })
+}
+
+/// Text component properties (`TEXT_DATA`), to find the value a layer's text comes from as the
+/// shared mapper does: the definition the component layer reads, the definitions it is a copy of
+/// (`parentPropDefId`), and the value the instances its copy sits in assign, else the default.
+#[derive(Default)]
+struct TextProps<'s> {
+    /// A definition's copy → the definition it copies.
+    parent: std::collections::HashMap<String, String>,
+    /// A definition → its default value.
+    defaults: std::collections::HashMap<String, Rich<'s>>,
+    /// A record (a layer, or an override row's expanded id) that carries a
+    /// `parameterConsumptionMap` → the definition that map binds its text to, if any. The record
+    /// that carries the map wins as a whole, so a map without a text binding unbinds the text.
+    /// Only this map binds, as for the shared mapper: `componentPropRefs`, which FigCraft's export
+    /// writes too, is not read, so it can't bring back a binding an override cleared.
+    consumed: std::collections::HashMap<String, Option<String>>,
+    /// An instance (its guid, or an override row's expanded id) → the values it assigns.
+    assigned: std::collections::HashMap<String, Vec<(String, Rich<'s>)>>,
+}
+
+impl<'s> TextProps<'s> {
+    /// Read definitions, bindings and assignments of the record `n` known as `key`.
+    fn read(&mut self, key: &str, n: &'s Kv<'_>) {
+        for def in n.get("componentPropDefs").map(Kv::list).unwrap_or_default() {
+            let Some(id) = def.get("id").and_then(origin) else { continue };
+            if let Some(parent) = def.get("parentPropDefId").and_then(origin) {
+                self.parent.insert(id.clone(), parent);
+            }
+            if let Some(value) = def.get("initialValue").and_then(|v| rich_in(v, 0)) {
+                self.defaults.insert(id, value);
+            }
+        }
+        if let Some(map) = n.get("parameterConsumptionMap") {
+            let def = map.get("entries").map(Kv::list).unwrap_or_default().iter().find_map(|e| {
+                (e.get("variableField").and_then(Kv::str) == Some("TEXT_DATA")).then_some(())?;
+                e.get("variableData")?.get("value")?.get("propRefValue")?.get("defId").and_then(origin)
+            });
+            self.consumed.insert(key.to_string(), def);
+        }
+        // A record that carries an assignment list is kept even when the list is empty or assigns
+        // no text: an outer instance's override row replaces the nested instance's list as a whole,
+        // and a later row for the same copy replaces an earlier one.
+        if let Some(list) = n.get("componentPropAssignments") {
+            let values = list.list().iter().filter_map(|a| Some((a.get("defID").and_then(origin)?, rich_in(a, 0)?))).collect();
+            self.assigned.insert(key.to_string(), values);
+        }
+    }
+
+    /// The definition `def` copies, at the end of its chain of copies.
+    fn root<'a>(&'a self, mut def: &'a str) -> &'a str {
+        for _ in 0..16 {
+            match self.parent.get(def) {
+                Some(p) => def = p,
+                None => break,
+            }
+        }
+        def
+    }
+
+    /// Whether the record sets any position at all.
+    fn says(&self) -> bool {
+        self.defaults.values().chain(self.assigned.values().flatten().map(|(_, r)| r)).any(|r| !r.table.is_empty())
+    }
+
+    /// The value of the property mapped layer `id` reads: the binding the outermost record of
+    /// `sources` that says gives (an instance's override row can bind the layer to another
+    /// property), the value the instances its copy sits in assign (outermost first, an outer
+    /// instance's override row before the nested instance's own), and the property's default.
+    fn values(&self, id: &str, sources: &[String]) -> (Option<&Rich<'s>>, Option<&Rich<'s>>) {
+        // The effective map is the outermost record's that carries one.
+        let Some(def) = sources.iter().find_map(|s| self.consumed.get(s)).and_then(Option::as_ref) else { return (None, None) };
+        let root = self.root(def);
+        let segs: Vec<&str> = id.strip_prefix('I').map_or_else(Vec::new, |p| p.split(';').collect());
+        // Each instance the copy sits in has one effective assignment list: the outermost record
+        // that carries one (an outer instance's override row, else the instance's own), whole.
+        let mut assigned = None;
+        for k in 1..segs.len() {
+            let keys = (0..k - 1).map(|j| format!("I{}", segs[j..k].join(";"))).chain(std::iter::once(segs[k - 1].to_string()));
+            let Some(list) = keys.into_iter().find_map(|key| self.assigned.get(&key)) else { continue };
+            if let Some((_, value)) = list.iter().find(|(d, _)| self.root(d) == root) {
+                assigned = Some(value);
+                break;
+            }
+        }
+        let mut default = None;
+        let mut at = def.as_str();
+        for _ in 0..16 {
+            if let Some(value) = self.defaults.get(at) {
+                default = Some(value);
+                break;
+            }
+            match self.parent.get(at) {
+                Some(p) => at = p,
+                None => break,
+            }
+        }
+        (assigned, default)
+    }
+}
+
+/// The `SUPS` / `SUBS` toggles the REST import reads for a position: `NORMAL` turns both off,
+/// which puts an override's characters back on the line under a raised or lowered layer.
+fn position_flags(position: &str) -> &'static [(&'static str, u8)] {
+    match position {
+        "SUPER" => &[("SUPS", 1)],
+        "SUB" => &[("SUBS", 1)],
+        "NORMAL" => &[("SUPS", 0), ("SUBS", 0)],
+        _ => &[],
+    }
+}
+
+fn put_position(style: Option<&mut Value>, position: &str) {
+    let flags = position_flags(position);
+    let Some(style) = style.and_then(Value::as_object_mut).filter(|_| !flags.is_empty()) else { return };
+    let toggles = style.entry("opentypeFlags").or_insert_with(|| serde_json::json!({}));
+    let Some(toggles) = toggles.as_object_mut() else { return };
+    for (tag, on) in flags {
+        toggles.insert((*tag).to_string(), Value::from(*on));
+    }
+}
+
+/// Copy superscript and subscript onto each mapped text layer, the sample layers of text styles
+/// and the copies an instance expands (its override first, as for glass), as the toggles in
+/// `opentypeFlags` the REST import reads (#2338). Only the override entries the mapper wrote are
+/// filled in, from the table that came with the text the mapper wrote, so replaced text (by an
+/// override or a text property) takes no position of the text it replaced.
+fn text_positions(msg: &Kv, json: &mut Value) {
+    let mut by_id: std::collections::BTreeMap<String, Positions> = std::collections::BTreeMap::new();
+    let mut props = TextProps::default();
+    let mut any = false;
+    for n in msg.get("nodeChanges").map(Kv::list).unwrap_or_default() {
+        let Some(id) = node_id(n) else { continue };
+        props.read(&id, n);
+        let own = Positions::of(n);
+        any |= own.says();
+        if own.own.is_some() || own.text.is_some() {
+            by_id.insert(id.clone(), own);
+        }
+        for row in n.get("symbolData").and_then(|d| d.get("symbolOverrides")).map(Kv::list).unwrap_or_default() {
+            let path: Option<Vec<String>> =
+                row.get("guidPath").and_then(|p| p.get("guids")).map(Kv::list).unwrap_or_default().iter().map(origin).collect();
+            let Some(key) = path.filter(|p| !p.is_empty()).map(|path| format!("I{id};{}", path.join(";"))) else { continue };
+            props.read(&key, row);
+            let p = Positions::of(row);
+            any |= p.says();
+            if p.own.is_some() || p.text.is_some() {
+                by_id.insert(key, p);
+            }
+        }
+    }
+    if !any && !props.says() {
+        return;
+    }
+    // A text style's sample layer, by the style's id, so a layer linked to it takes its position.
+    let samples: std::collections::HashMap<String, String> = json
+        .get("styleDefinitions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|d| Some((d.get("id")?.as_str()?.to_string(), d.get("node")?.get("id")?.as_str()?.to_string())))
+        .collect();
+    let apply = |layer: &mut Value| {
+        if layer.get("type").and_then(Value::as_str) != Some("TEXT") {
+            return;
+        }
+        let Some(id) = layer.get("id").and_then(Value::as_str).map(str::to_string) else { return };
+        // The outermost override that says, else the component layer's own, else its linked text
+        // style's; each field on its own (a style's override table isn't the layer's).
+        let mut sources: Vec<String> = Vec::new();
+        let mut rest = Some(id.strip_prefix('I').unwrap_or(&id));
+        while let Some(suffix) = rest.filter(|r| r.contains(';')) {
+            sources.push(format!("I{suffix}"));
+            rest = suffix.split_once(';').map(|(_, r)| r);
+        }
+        sources.push(own_guid(&id).to_string());
+        let found: Vec<&Positions> = sources.iter().filter_map(|s| by_id.get(s)).collect();
+        let linked = layer
+            .get("styles")
+            .and_then(|s| s.get("text"))
+            .and_then(Value::as_str)
+            .and_then(|sid| samples.get(sid))
+            .filter(|sample| **sample != id)
+            .and_then(|sample| by_id.get(sample))
+            .and_then(|p| p.own);
+        if let Some(own) = found.iter().find_map(|p| p.own).or(linked) {
+            put_position(layer.get_mut("style"), own);
+        }
+        // The characters' positions come with the text the mapper wrote. Its own text is the
+        // record's that replaced it last (an override row, else the layer's); the mapper rebuilds
+        // it from the value an instance assigns to the text property the layer reads only when
+        // that reads differently, and keeps the layer's table otherwise. The property's default
+        // is a last resort for text that is neither. Each applies only when its text is the
+        // layer's, so no table lands on text it didn't come with.
+        let own_text = found.iter().find_map(|p| p.text.as_ref());
+        let (assigned, default) = props.values(&id, &sources);
+        let source = match (assigned, own_text) {
+            (Some(value), Some(own)) if value.characters == own.characters => Some(own),
+            (Some(value), _) => Some(value),
+            (None, own) => own,
+        };
+        let table = source.filter(|t| t.is_text_of(layer)).or(default.filter(|t| t.is_text_of(layer))).map(|t| &t.table);
+        if let Some(table) = table {
+            for (sid, position) in table {
+                put_position(layer.get_mut("styleOverrideTable").and_then(|t| t.get_mut(sid.to_string())), position);
+            }
+        }
+    };
+    // The document and the cached library branches, so a library main keeps what its instances do.
+    each_mapped_layer(json, &mut |layer| apply(layer));
+    for d in json.get_mut("styleDefinitions").and_then(Value::as_array_mut).into_iter().flatten() {
+        if let Some(node) = d.get_mut("node") {
+            apply(node);
+        }
+    }
 }
 
 /// The far padding fields of a node and the REST fields they map to, right then bottom.

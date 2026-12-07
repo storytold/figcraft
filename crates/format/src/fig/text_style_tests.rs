@@ -1,7 +1,7 @@
 //! Text layers and their shared text styles on import: which of the style, the layer's own
 //! values and an instance's overrides win, on messages built in code.
 
-use figcraft_doc::{Document, LetterSpacing, StyleKind, TextCase, TextDecoration};
+use figcraft_doc::{Document, LetterSpacing, StyleKind, TextCase, TextDecoration, TextPosition};
 use serde_json::Value;
 
 use super::kiwi::Kv;
@@ -395,4 +395,167 @@ fn the_private_percent_is_read_for_fig_imports_only() {
     // The same JSON through the public REST import is pixels.
     let (public, _) = crate::rest::import(&value, &|_| None).unwrap();
     assert_eq!(spacing(&public), LetterSpacing::Pixels(1.0));
+}
+
+/// Text `characters` whose characters take the override table's styles `ids`, each entry
+/// `(style id, position)`.
+fn positioned(characters: &str, ids: &[u64], table: &[(u64, &'static str)]) -> Kv<'static> {
+    let entries = table.iter().map(|(id, p)| object(vec![("styleID", Kv::Uint(*id)), ("fontVariantPosition", Kv::Enum(p))])).collect();
+    object(vec![
+        ("characters", Kv::Str(characters.into())),
+        ("characterStyleIDs", Kv::Array(ids.iter().map(|i| Kv::Uint(*i)).collect())),
+        ("styleOverrideTable", Kv::Array(entries)),
+    ])
+}
+
+fn positions_of(doc: &Document, id: figcraft_doc::NodeId) -> Vec<TextPosition> {
+    let td = doc.node(id).and_then(|n| n.kind.text()).unwrap();
+    (0..td.char_count()).map(|i| td.position_of(td.style_at(i))).collect()
+}
+
+#[test]
+fn superscript_and_subscript_come_in_per_style_from_a_fig() {
+    let (none, sup, sub) = (TextPosition::None, TextPosition::Superscript, TextPosition::Subscript);
+    let text = |id, name, parent, position: Option<&'static str>, data| {
+        let mut fields = vec![("fontName", font("Inter")), ("fontSize", Kv::Float(14.0)), ("textData", data)];
+        fields.extend(position.map(|p| ("fontVariantPosition", Kv::Enum(p))));
+        node(id, "TEXT", name, Some(parent), fields)
+    };
+    let value = rest(vec![
+        // A raised layer with one override back on the line and one lowered.
+        text(11, "Raised", 2, Some("SUPER"), positioned("abcd", &[0, 1, 2, 0], &[(1, "NORMAL"), (2, "SUB")])),
+        // "H2O" on the line with the "2" lowered.
+        text(12, "Formula", 2, None, positioned("H2O", &[0, 1, 0], &[(1, "SUB")])),
+        // A shared text style that raises, and a main whose raised mark an instance lowers.
+        node(
+            10,
+            "TEXT",
+            "Shared",
+            Some(2),
+            vec![("styleType", Kv::Enum("TEXT")), ("fontName", font("Inter")), ("fontVariantPosition", Kv::Enum("SUPER"))],
+        ),
+        node(20, "SYMBOL", "Main", Some(2), vec![]),
+        text(21, "Mark", 20, Some("SUPER"), chars("1")),
+        node(
+            30,
+            "INSTANCE",
+            "Inst",
+            Some(2),
+            vec![(
+                "symbolData",
+                object(vec![
+                    ("symbolID", guid(20)),
+                    ("symbolOverrides", Kv::Array(vec![row(&[21], vec![("fontVariantPosition", Kv::Enum("SUB"))])])),
+                ]),
+            )],
+        ),
+    ]);
+    let doc = import(&value);
+    let named = |name: &str| doc.nodes().find(|n| n.name == name).unwrap().id;
+    assert_eq!(positions_of(&doc, named("Raised")), [sup, none, sub, sup]);
+    assert_eq!(positions_of(&doc, named("Formula")), [none, sub, none]);
+    let shared = doc.styles.iter().find(|s| s.name == "Shared").unwrap();
+    let StyleKind::Text { style, .. } = &shared.kind else { panic!("the definition must stay a text style") };
+    assert_eq!(style.position, sup, "the text style keeps its position");
+    let main = doc.node(named("Main")).unwrap().children[0];
+    let copy = doc.node(named("Inst")).unwrap().children[0];
+    assert_eq!((positions_of(&doc, main), positions_of(&doc, copy)), (vec![sup], vec![sub]), "the instance's override wins on its copy only");
+}
+
+#[test]
+fn replaced_text_does_not_take_the_positions_of_the_text_it_replaced() {
+    let (none, sup) = (TextPosition::None, TextPosition::Superscript);
+    // The main's "a1" raises its "1" with style 1; the instance replaces the text with "bc", whose
+    // own style 1 only makes the "c" larger.
+    let replacement = object(vec![
+        ("characters", Kv::Str("bc".into())),
+        ("characterStyleIDs", Kv::Array(vec![Kv::Uint(0), Kv::Uint(1)])),
+        ("styleOverrideTable", Kv::Array(vec![object(vec![("styleID", Kv::Uint(1)), ("fontSize", Kv::Float(20.0))])])),
+    ]);
+    let value = rest(vec![
+        node(20, "SYMBOL", "Main", Some(2), vec![]),
+        node(
+            21,
+            "TEXT",
+            "Mark",
+            Some(20),
+            vec![("fontName", font("Inter")), ("fontSize", Kv::Float(14.0)), ("textData", positioned("a1", &[0, 1], &[(1, "SUPER")]))],
+        ),
+        node(
+            30,
+            "INSTANCE",
+            "Inst",
+            Some(2),
+            vec![(
+                "symbolData",
+                object(vec![("symbolID", guid(20)), ("symbolOverrides", Kv::Array(vec![row(&[21], vec![("textData", replacement)])]))]),
+            )],
+        ),
+    ]);
+    let doc = import(&value);
+    let named = |name: &str| doc.nodes().find(|n| n.name == name).unwrap().id;
+    let main = doc.node(named("Main")).unwrap().children[0];
+    let copy = doc.node(named("Inst")).unwrap().children[0];
+    assert_eq!(doc.node(copy).and_then(|n| n.kind.text()).map(|t| t.characters.as_str()), Some("bc"), "the instance's text replaces the main's");
+    assert_eq!(positions_of(&doc, main), [none, sup]);
+    assert_eq!(positions_of(&doc, copy), [none, none], "style 1 of the replacement is its own");
+}
+
+#[test]
+fn a_layer_linked_to_a_raised_style_is_raised_unless_it_says_otherwise() {
+    let (none, sup, sub) = (TextPosition::None, TextPosition::Superscript, TextPosition::Subscript);
+    let label = |doc: &Document| positions_of(doc, doc.nodes().find(|n| n.name == "Label").unwrap().id);
+    let raised = || vec![("fontVariantPosition", Kv::Enum("SUPER"))];
+    // Nothing on the layer: the style's position.
+    assert_eq!(label(&linked(raised(), vec![])), [sup, sup, sup]);
+    // The layer's own position wins, back on the line included.
+    assert_eq!(label(&linked(raised(), vec![("fontVariantPosition", Kv::Enum("NORMAL"))])), [none, none, none]);
+    assert_eq!(label(&linked(raised(), vec![("fontVariantPosition", Kv::Enum("SUB"))])), [sub, sub, sub]);
+    // A style on the line leaves the layer there.
+    assert_eq!(label(&linked(vec![], vec![])), [none, none, none]);
+}
+
+#[test]
+fn superscript_and_subscript_survive_a_fig_round_trip() {
+    let (none, sup, sub) = (TextPosition::None, TextPosition::Superscript, TextPosition::Subscript);
+    let mut doc = Document::new("Round trip");
+    let page = doc.first_page().unwrap();
+    let id = doc.create(page, figcraft_doc::NodeKind::Text(figcraft_doc::TextData::new("$29(1) H2O").into()), "Note", 0.0, 0.0, 200.0, 20.0).unwrap();
+    if let Some(figcraft_doc::NodeKind::Text(td)) = doc.node_mut(id).map(|n| &mut n.kind) {
+        td.set_position(3, 6, sup);
+        td.set_position(8, 9, sub);
+    }
+    let before = positions_of(&doc, id);
+    assert!(before.contains(&sup) && before.contains(&sub), "{before:?}");
+    let (bytes, _) = super::export(&doc, None).unwrap();
+    let (back, _) = super::import(&bytes, "Round trip").unwrap();
+    let note = back.nodes().find(|n| n.name == "Note").unwrap().id;
+    assert_eq!(positions_of(&back, note), before);
+    assert_eq!(positions_of(&back, note)[0], none);
+}
+
+/// #2338: a main cached from a library (on a hidden page) keeps its superscript, as the visible
+/// instance of it does.
+#[test]
+fn a_cached_library_main_keeps_its_superscript_with_its_instance() {
+    let (none, sup) = (TextPosition::None, TextPosition::Superscript);
+    let value = rest(vec![
+        node(3, "CANVAS", "Remote library", Some(1), vec![("internalOnly", Kv::Bool(true))]),
+        node(20, "SYMBOL", "Cached note", Some(3), vec![]),
+        node(
+            21,
+            "TEXT",
+            "Mark",
+            Some(20),
+            vec![("fontName", font("Inter")), ("fontSize", Kv::Float(14.0)), ("textData", positioned("a1", &[0, 1], &[(1, "SUPER")]))],
+        ),
+        node(30, "INSTANCE", "Visible note", Some(2), vec![("symbolData", object(vec![("symbolID", guid(20))]))]),
+    ]);
+    assert!(value.get(crate::rest::FIG_LIBRARY_CONTEXTS_FIELD).is_some(), "the main is in the library cache");
+    let doc = import(&value);
+    let main = doc.nodes().find(|n| n.name == "Cached note").unwrap();
+    assert!(doc.library_store().is_some_and(|_| doc.is_remote(main.id)), "the main comes in as a cached library main");
+    let copy = doc.node(doc.nodes().find(|n| n.name == "Visible note").unwrap().id).unwrap().children[0];
+    assert_eq!(positions_of(&doc, main.children[0]), [none, sup], "the cached main");
+    assert_eq!(positions_of(&doc, copy), [none, sup], "its visible instance");
 }

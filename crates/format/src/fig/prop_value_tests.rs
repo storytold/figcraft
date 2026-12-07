@@ -226,3 +226,275 @@ fn a_set_keeps_each_named_text_definition_and_layers_read_their_own() {
         assert!(names.iter().all(|n| props.contains_key(*n)), "{} holds {:?}", set.name, props.keys().collect::<Vec<_>>());
     }
 }
+
+/// Rich text `characters` styled `ids`, whose override table entries say where their characters
+/// sit (`Some`) or only change their size (`None`).
+fn rich(characters: &str, ids: &[u64], table: &[(u64, Option<&'static str>)]) -> Kv<'static> {
+    let entries = table
+        .iter()
+        .map(|(id, p)| {
+            let mut fields = vec![("styleID", Kv::Uint(*id))];
+            fields.push(p.map_or(("fontSize", Kv::Float(20.0)), |p| ("fontVariantPosition", Kv::Enum(p))));
+            o(fields)
+        })
+        .collect();
+    o(vec![
+        ("characters", s(characters)),
+        ("characterStyleIDs", Kv::Array(ids.iter().map(|i| Kv::Uint(*i)).collect())),
+        ("styleOverrideTable", Kv::Array(entries)),
+    ])
+}
+
+/// #2338: a text property's value replaces the text with its own override table, whose style ids
+/// say nothing about the main's: a value raising nothing doesn't take the main's superscript, and
+/// one lowering its own characters keeps that.
+#[test]
+fn a_text_property_value_brings_its_own_superscript_and_subscript() {
+    use figcraft_doc::TextPosition::{None as Line, Subscript as Sub, Superscript as Sup};
+    let assign = |id: u32, name: &str, value: Kv<'static>| {
+        node(
+            id,
+            "INSTANCE",
+            name,
+            Some(2),
+            vec![
+                ("symbolData", o(vec![("symbolID", g(10))])),
+                ("componentPropAssignments", Kv::Array(vec![o(vec![("defID", g(71)), ("value", o(vec![("textValue", value)]))])])),
+            ],
+        )
+    };
+    let msg = message(vec![
+        node(
+            10,
+            "SYMBOL",
+            "Note",
+            Some(2),
+            vec![(
+                "componentPropDefs",
+                Kv::Array(vec![definition(71, "Mark", "TEXT", o(vec![("textValue", rich("a1", &[0, 1], &[(1, Some("SUPER"))]))]))]),
+            )],
+        ),
+        node(12, "TEXT", "Mark", Some(10), vec![("textData", rich("a1", &[0, 1], &[(1, Some("SUPER"))])), bound("TEXT_DATA", 71)]),
+        assign(20, "Lowered", rich("bc", &[0, 1], &[(1, Some("SUB"))])),
+        assign(30, "Larger", rich("de", &[0, 1], &[(1, None)])),
+        // The same text and style ids, its "2" raised in one instance and lowered in the other.
+        assign(40, "Raised H2O", rich("H2O", &[0, 1, 0], &[(1, Some("SUPER"))])),
+        assign(50, "Lowered H2O", rich("H2O", &[0, 1, 0], &[(1, Some("SUB"))])),
+    ]);
+    let (rest, _, _) = to_rest(&msg, "Synthetic", crate::rest::MAX_NODES);
+    assert_eq!(by_id(&rest["document"], "I9:20;9:12")["characters"], "bc");
+    let (doc, _) = crate::rest::import_fig(&rest, &crate::rest::no_images).unwrap();
+    let positions = |parent: &str| {
+        let parent = doc.ids().filter_map(|id| doc.node(id)).find(|n| n.name == parent).unwrap();
+        let td = doc.node(parent.children[0]).and_then(|n| n.kind.text()).unwrap();
+        (0..td.char_count()).map(|i| td.position_of(td.style_at(i))).collect::<Vec<_>>()
+    };
+    assert_eq!(positions("Note"), [Line, Sup]);
+    assert_eq!(positions("Lowered"), [Line, Sub], "the value's own subscript");
+    assert_eq!(positions("Larger"), [Line, Line], "style 1 of the value is its own");
+    assert_eq!(positions("Raised H2O"), [Line, Sup, Line], "each instance's own value");
+    assert_eq!(positions("Lowered H2O"), [Line, Sub, Line], "each instance's own value");
+}
+
+/// #2338: a nested instance's text property set by the outer instance's override row wins over
+/// the value the nested instance assigns itself, as the mapper writes the text.
+#[test]
+fn an_outer_instance_sets_a_nested_text_property_with_its_own_positions() {
+    use figcraft_doc::TextPosition::{None as Line, Subscript as Sub, Superscript as Sup};
+    let assignment = |value: Kv<'static>| Kv::Array(vec![o(vec![("defID", g(71)), ("value", o(vec![("textValue", value)]))])]);
+    let msg = message(vec![
+        node(
+            10,
+            "SYMBOL",
+            "Note",
+            Some(2),
+            vec![("componentPropDefs", Kv::Array(vec![definition(71, "Mark", "TEXT", o(vec![("textValue", rich("a1", &[0, 1], &[]))]))]))],
+        ),
+        node(12, "TEXT", "Mark", Some(10), vec![("textData", rich("a1", &[0, 1], &[])), bound("TEXT_DATA", 71)]),
+        node(30, "SYMBOL", "Card", Some(2), vec![]),
+        node(
+            31,
+            "INSTANCE",
+            "Inner",
+            Some(30),
+            vec![
+                ("symbolData", o(vec![("symbolID", g(10))])),
+                ("componentPropAssignments", assignment(rich("H2O", &[0, 1, 0], &[(1, Some("SUPER"))]))),
+            ],
+        ),
+        node(
+            40,
+            "INSTANCE",
+            "Outer",
+            Some(2),
+            vec![(
+                "symbolData",
+                o(vec![
+                    ("symbolID", g(30)),
+                    (
+                        "symbolOverrides",
+                        Kv::Array(vec![o(vec![
+                            ("guidPath", o(vec![("guids", Kv::Array(vec![g(31)]))])),
+                            ("componentPropAssignments", assignment(rich("H2O", &[0, 1, 0], &[(1, Some("SUB"))]))),
+                        ])]),
+                    ),
+                ]),
+            )],
+        ),
+    ]);
+    let (rest, _, _) = to_rest(&msg, "Synthetic", crate::rest::MAX_NODES);
+    let (doc, _) = crate::rest::import_fig(&rest, &crate::rest::no_images).unwrap();
+    // The text two levels below the layer named `top` (its first child's first child).
+    let positions = |top: &str| {
+        let top = doc.ids().filter_map(|i| doc.node(i)).find(|n| n.name == top).unwrap();
+        let child = doc.node(top.children[0]).unwrap();
+        let td = doc.node(child.children[0]).and_then(|n| n.kind.text()).unwrap();
+        (0..td.char_count()).map(|i| td.position_of(td.style_at(i))).collect::<Vec<_>>()
+    };
+    let inner = by_id(&rest["document"], "I9:31;9:12");
+    let outer = by_id(&rest["document"], "I9:40;9:31;9:12");
+    assert_eq!((inner["characters"].as_str(), outer["characters"].as_str()), (Some("H2O"), Some("H2O")), "{inner} {outer}");
+    assert_eq!(positions("Card"), [Line, Sup, Line], "the nested instance's own value");
+    assert_eq!(positions("Outer"), [Line, Sub, Line], "the outer instance's override wins");
+}
+
+/// The positions of the text in the first child of the layer named `parent`.
+fn child_positions(doc: &figcraft_doc::Document, parent: &str) -> Vec<figcraft_doc::TextPosition> {
+    let parent = doc.ids().filter_map(|id| doc.node(id)).find(|n| n.name == parent).unwrap();
+    let td = doc.node(parent.children[0]).and_then(|n| n.kind.text()).unwrap();
+    (0..td.char_count()).map(|i| td.position_of(td.style_at(i))).collect()
+}
+
+/// An instance assigning `value` to definition 71 or 72 of main 9:10, with override `rows`.
+fn text_instance(id: u32, name: &str, def: u32, value: Kv<'static>, rows: Vec<Kv<'static>>) -> Kv<'static> {
+    node(
+        id,
+        "INSTANCE",
+        name,
+        Some(2),
+        vec![
+            ("symbolData", o(vec![("symbolID", g(10)), ("symbolOverrides", Kv::Array(rows))])),
+            ("componentPropAssignments", Kv::Array(vec![o(vec![("defID", g(def)), ("value", o(vec![("textValue", value)]))])])),
+        ],
+    )
+}
+
+/// A main 9:10 with text definitions "Mark" (9:71) and "Alt" (9:72) and a text 9:12 holding
+/// `text` that reads "Mark", bound both ways FigCraft's export writes: the consumption map and
+/// `componentPropRefs`.
+fn two_text_props(text: Kv<'static>, instances: Vec<Kv<'static>>) -> Kv<'static> {
+    let refs = Kv::Array(vec![o(vec![("defID", g(71)), ("componentPropNodeField", Kv::Enum("TEXT_DATA"))])]);
+    let mut nodes = vec![
+        node(
+            10,
+            "SYMBOL",
+            "Note",
+            Some(2),
+            vec![(
+                "componentPropDefs",
+                Kv::Array(vec![
+                    definition(71, "Mark", "TEXT", o(vec![("textValue", rich("a1", &[0, 1], &[]))])),
+                    definition(72, "Alt", "TEXT", o(vec![("textValue", rich("x", &[], &[]))])),
+                ]),
+            )],
+        ),
+        node(12, "TEXT", "Mark", Some(10), vec![("textData", text), bound("TEXT_DATA", 71), ("componentPropRefs", refs)]),
+    ];
+    nodes.extend(instances);
+    message(nodes)
+}
+
+/// #2338: an instance's override row binds the text to another property; the text and its
+/// positions come from that property's value, not the one the main's layer reads.
+#[test]
+fn an_override_binding_the_text_to_another_property_brings_that_propertys_positions() {
+    use figcraft_doc::TextPosition::{None as Line, Subscript as Sub};
+    let rebind = o(vec![("guidPath", o(vec![("guids", Kv::Array(vec![g(12)]))])), bound("TEXT_DATA", 72)]);
+    let msg =
+        two_text_props(rich("a1", &[0, 1], &[]), vec![text_instance(20, "Rebound", 72, rich("H2O", &[0, 1, 0], &[(1, Some("SUB"))]), vec![rebind])]);
+    let (rest, _, _) = to_rest(&msg, "Synthetic", crate::rest::MAX_NODES);
+    assert_eq!(by_id(&rest["document"], "I9:20;9:12")["characters"], "H2O", "the mapper reads the property the override binds");
+    let (doc, _) = crate::rest::import_fig(&rest, &crate::rest::no_images).unwrap();
+    assert_eq!(child_positions(&doc, "Rebound"), [Line, Sub, Line]);
+}
+
+/// #2338: a property value reading the same as the layer's own text leaves the layer's styling
+/// (the mapper keeps its table), even when the value's table places the characters otherwise.
+#[test]
+fn a_property_value_with_the_layers_own_characters_keeps_the_layers_positions() {
+    use figcraft_doc::TextPosition::{None as Line, Superscript as Sup};
+    let own = rich("H2O", &[0, 1, 0], &[(1, Some("SUPER"))]);
+    let msg = two_text_props(own, vec![text_instance(20, "Same text", 71, rich("H2O", &[0, 1, 0], &[(1, Some("SUB"))]), vec![])]);
+    let (rest, _, _) = to_rest(&msg, "Synthetic", crate::rest::MAX_NODES);
+    let (doc, _) = crate::rest::import_fig(&rest, &crate::rest::no_images).unwrap();
+    assert_eq!(child_positions(&doc, "Note"), [Line, Sup, Line]);
+    assert_eq!(child_positions(&doc, "Same text"), [Line, Sup, Line], "the layer's own table stays");
+}
+
+/// #2338: an override row whose map binds nothing unbinds the text, so the mapper keeps the
+/// layer's own text, and its positions stay, whatever the instance assigns the property.
+#[test]
+fn an_override_removing_the_text_binding_keeps_the_layers_positions() {
+    use figcraft_doc::TextPosition::{None as Line, Superscript as Sup};
+    let unbind =
+        o(vec![("guidPath", o(vec![("guids", Kv::Array(vec![g(12)]))])), ("parameterConsumptionMap", o(vec![("entries", Kv::Array(vec![]))]))]);
+    let own = rich("H2O", &[0, 1, 0], &[(1, Some("SUPER"))]);
+    let msg = two_text_props(own, vec![text_instance(20, "Unbound", 71, rich("xyz", &[0, 1], &[]), vec![unbind])]);
+    let (rest, _, _) = to_rest(&msg, "Synthetic", crate::rest::MAX_NODES);
+    assert_eq!(by_id(&rest["document"], "I9:20;9:12")["characters"], "H2O", "the mapper keeps the layer's text");
+    let (doc, _) = crate::rest::import_fig(&rest, &crate::rest::no_images).unwrap();
+    assert_eq!(child_positions(&doc, "Unbound"), [Line, Sup, Line]);
+}
+
+/// #2338: an outer instance's override row that clears a nested instance's assignments leaves
+/// the nested copy with the main's own text, and its positions, not the nested instance's value.
+/// The nested copy of outer instance 9:40 whose override `rows` target nested instance 9:31,
+/// which assigns "xyz" to the text the main's "H2O" (its "2" raised) reads.
+fn cleared_by(rows: Vec<Kv<'static>>) {
+    use figcraft_doc::TextPosition::{None as Line, Superscript as Sup};
+    let own = rich("H2O", &[0, 1, 0], &[(1, Some("SUPER"))]);
+    let nested = vec![
+        node(30, "SYMBOL", "Card", Some(2), vec![]),
+        node(
+            31,
+            "INSTANCE",
+            "Inner",
+            Some(30),
+            vec![
+                ("symbolData", o(vec![("symbolID", g(10))])),
+                (
+                    "componentPropAssignments",
+                    Kv::Array(vec![o(vec![("defID", g(71)), ("value", o(vec![("textValue", rich("xyz", &[0, 1], &[]))]))])]),
+                ),
+            ],
+        ),
+        node(40, "INSTANCE", "Outer", Some(2), vec![("symbolData", o(vec![("symbolID", g(30)), ("symbolOverrides", Kv::Array(rows))]))]),
+    ];
+    let msg = two_text_props(own, nested);
+    let (rest, _, _) = to_rest(&msg, "Synthetic", crate::rest::MAX_NODES);
+    assert_eq!(by_id(&rest["document"], "I9:31;9:12")["characters"], "xyz", "the nested instance's own value");
+    assert_eq!(by_id(&rest["document"], "I9:40;9:31;9:12")["characters"], "H2O", "the mapper drops the cleared assignment");
+    let (doc, _) = crate::rest::import_fig(&rest, &crate::rest::no_images).unwrap();
+    let outer = doc.ids().filter_map(|id| doc.node(id)).find(|n| n.name == "Outer").unwrap();
+    let inner = doc.node(outer.children[0]).unwrap();
+    let td = doc.node(inner.children[0]).and_then(|n| n.kind.text()).unwrap();
+    let positions: Vec<_> = (0..td.char_count()).map(|i| td.position_of(td.style_at(i))).collect();
+    assert_eq!(positions, [Line, Sup, Line]);
+}
+
+/// A row for nested instance 9:31 with the assignment list `list`.
+fn assignments_row(list: Vec<Kv<'static>>) -> Kv<'static> {
+    o(vec![("guidPath", o(vec![("guids", Kv::Array(vec![g(31)]))])), ("componentPropAssignments", Kv::Array(list))])
+}
+
+#[test]
+fn an_outer_instance_clearing_nested_assignments_keeps_the_texts_positions() {
+    cleared_by(vec![assignments_row(vec![])]);
+}
+
+/// A later row for the same copy replaces an earlier one, so its empty list clears the value.
+#[test]
+fn a_later_override_row_clearing_assignments_replaces_an_earlier_one() {
+    let earlier = o(vec![("defID", g(71)), ("value", o(vec![("textValue", rich("CO2", &[0, 0, 1], &[(1, Some("SUB"))]))]))]);
+    cleared_by(vec![assignments_row(vec![earlier]), assignments_row(vec![])]);
+}
