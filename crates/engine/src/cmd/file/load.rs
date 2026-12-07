@@ -501,6 +501,7 @@ fn load_fig_with_budget(bytes: &[u8], name: &str, higher: bool) -> Option<Result
     Some(r.map_err(|e| if e.retryable { EngineError::FigImportBudget(e.error.to_string()) } else { EngineError::Other(e.error.to_string()) }).map(
         |mut imported| {
             link_instances(&mut imported.doc);
+            crate::board::settle_imported(&mut imported.doc);
             installed_fonts_first();
             optical_size_follows_text_size(&mut imported.doc);
             (figcraft_format::Loaded { issues: imported.warnings, ..imported.doc.into() }, imported.retryable)
