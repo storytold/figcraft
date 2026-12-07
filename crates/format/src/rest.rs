@@ -84,6 +84,8 @@ pub(crate) use craft_figma_rest::Warnings;
 const MAX_KEY: usize = 128;
 /// Most shared style definitions read.
 const MAX_STYLES: usize = 10_000;
+/// Most layer boxes the stamps of one file look through, in all, for what each sits on.
+pub(crate) const MAX_STAMP_LOOKUPS: usize = 1 << 22;
 /// Image key used for image fills without an `imageRef`.
 const MISSING_IMAGE: &str = "rest-image-missing";
 
@@ -842,8 +844,8 @@ impl<'a> Ctx<'a> {
     /// elbow or curved. One whose ends don't resolve is ignored with a warning (it stays a vector).
     /// A label's `connector` is the REST id of a connector beside it; labels resolve after every
     /// connector, and one whose connector isn't one is ignored with a warning. A stamp sits on the
-    /// topmost layer beside it under its middle, as one placed here does, or else on the sticky or
-    /// shape it is in.
+    /// sticky or shape it is in, or else on the topmost layer beside it under its middle, as one
+    /// moved here does.
     fn resolve_boards(&mut self) {
         let (stamps, pending): (Vec<_>, Vec<_>) =
             std::mem::take(&mut self.pending_boards).into_iter().partition(|(_, b)| text(b, "type") == Some("stamp"));
@@ -883,19 +885,33 @@ impl<'a> Ctx<'a> {
                 n.board = Some(figcraft_doc::BoardItem::Stamp { stamp, author: String::new(), on: None });
             }
         }
+        // As `figcraft_doc::stamp_target_of` decides for a stamp moved here: one in a sticky or
+        // shape sits on it, any other on the topmost layer beside it under its middle. What lies
+        // beside the stamps is filed by place once per parent, and the boxes looked at are bounded
+        // in all: past that, a stamp sits on nothing, with a note.
+        let mut beside: std::collections::HashMap<NodeId, figcraft_doc::StampTargets> = std::collections::HashMap::new();
+        let (mut budget, mut unresolved) = (MAX_STAMP_LOOKUPS, 0usize);
         for (id, _) in stamps {
             let doc = &self.doc;
             let Some(parent) = doc.node(id).and_then(|n| n.parent) else { continue };
-            let middle = doc.world_bounds(id).map(|b| b.center());
-            let on = middle.and_then(|p| figcraft_doc::stamp_target(doc, parent, p, Some(id))).or_else(|| {
-                doc.node(parent)
-                    .and_then(|p| p.board.as_ref())
-                    .is_some_and(|b| matches!(b, figcraft_doc::BoardItem::Sticky { .. } | figcraft_doc::BoardItem::Shape { .. }))
-                    .then_some(parent)
-            });
+            let on = if figcraft_doc::stamp_holder(doc, parent) {
+                Some(parent)
+            } else {
+                let targets = beside.entry(parent).or_insert_with(|| figcraft_doc::StampTargets::new(doc, parent));
+                match doc.world_bounds(id).map(|b| b.center()) {
+                    Some(middle) => targets.find(middle, &mut budget).unwrap_or_else(|| {
+                        unresolved += 1;
+                        None
+                    }),
+                    None => None,
+                }
+            };
             if let Some(figcraft_doc::BoardItem::Stamp { on: slot, .. }) = self.doc.node_mut(id).and_then(|n| n.board.as_mut()) {
                 *slot = on;
             }
+        }
+        if unresolved > 0 {
+            self.warn(format!("{unresolved} stamps weren't stuck to the object under them: the board has too many layers to look through"));
         }
     }
 

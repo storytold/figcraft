@@ -175,6 +175,105 @@ fn a_table_with_merged_or_missing_cells_keeps_its_cells() {
     assert!(warnings.iter().any(|w| w.contains("don't fill a grid")), "{warnings:?}");
 }
 
+/// A table whose cells the grid snap rejects (one cell running over the next) keeps its cells as
+/// saved, instead of being rebuilt at other sizes.
+#[test]
+fn a_table_the_grid_rejects_keeps_its_cells() {
+    let mut layers = table(vec![]);
+    let wide = vec![("size", xy(240.0, 50.0)), ("transform", at(0.0, 0.0)), ("textData", o(vec![("characters", s("A1"))]))];
+    layers[1] = node(31, Some((30, "!")), "TABLE_CELL", "Cell A1", wide);
+    let (doc, warnings) = jam(layers);
+    let grid = named(&doc, "Grid");
+    assert!(grid.board.is_none(), "not rebuilt");
+    assert_eq!(named(&doc, "Cell A1").width, 240.0, "the cell keeps its saved width");
+    assert_eq!(texts(&doc, grid.id).len(), 4);
+    assert!(warnings.iter().any(|w| w.contains("don't fill a grid")), "{warnings:?}");
+}
+
+/// A table missing a whole leading or trailing row or column doesn't tile its saved box: it keeps
+/// its cells where they were saved instead of being rebuilt from its corner.
+#[test]
+fn a_table_missing_an_edge_row_or_column_keeps_its_cells() {
+    // Cells 31 (A1), 32 (B1), 33 (A2), 34 (B2): which two to leave out.
+    for (missing, what) in [([31, 33], "leading column"), ([32, 34], "trailing column"), ([31, 32], "leading row"), ([33, 34], "trailing row")] {
+        let keep = |layers: Vec<Kv<'static>>| -> Vec<Kv<'static>> {
+            layers.into_iter().enumerate().filter(|(i, _)| !missing.contains(&(30 + *i as u64))).map(|(_, l)| l).collect()
+        };
+        let saved: Vec<(String, figcraft_doc::geom::Vec2)> = {
+            let (doc, _) = import_with(keep(table(vec![])), b"fig-kiwi");
+            doc.nodes().filter(|n| n.name.starts_with("Cell")).map(|n| (n.name.clone(), n.transform.translation())).collect()
+        };
+        assert_eq!(saved.len(), 2, "{what}");
+        let (doc, warnings) = jam(keep(table(vec![])));
+        let grid = named(&doc, "Grid");
+        assert!(grid.board.is_none(), "{what}: not rebuilt");
+        for (name, at) in &saved {
+            let cell = named(&doc, name);
+            assert_eq!(cell.parent, Some(grid.id), "{what}");
+            assert_eq!(cell.transform.translation(), *at, "{what}: {name} stays where it was saved");
+        }
+        assert!(warnings.iter().any(|w| w.contains("don't fill a grid")), "{what}: {warnings:?}");
+    }
+}
+
+/// A table of more cells than the import snaps to a grid keeps its cells.
+#[test]
+fn a_table_past_the_cell_limit_keeps_its_cells() {
+    let columns = super::map::MAX_TABLE_CELLS as u64 + 1;
+    let mut layers = vec![node(30, Some((1, "\"")), "TABLE", "Grid", vec![("size", xy(columns as f64 * 120.0, 50.0)), ("transform", at(0.0, 0.0))])];
+    layers.extend((0..columns).map(|c| cell(100 + c, (c as u32, 0), "x")));
+    let (doc, _) = jam(layers);
+    let grid = named(&doc, "Grid");
+    assert!(grid.board.is_none());
+    assert_eq!(grid.children.len(), columns as usize, "every cell is kept");
+}
+
+/// What a native item adds comes out of the import's layer limit: at the limit the table keeps its
+/// cells, with a note, and nothing else of the file is left out for it.
+#[test]
+fn native_items_stay_within_the_layer_limit() {
+    let mut nodes = vec![node(0, None, "DOCUMENT", "Synthetic board", vec![]), node(1, Some((0, "!")), "CANVAS", "Page", vec![])];
+    nodes.extend(table(vec![]));
+    nodes.push(code_block(20, "x", Some("PYTHON")));
+    let msg = o(vec![("nodeChanges", arr(nodes))]);
+    let count = |json: &serde_json::Value| {
+        let mut pending = vec![&json["document"]];
+        let mut n = 0;
+        while let Some(l) = pending.pop() {
+            n += 1;
+            pending.extend(l.get("children").and_then(serde_json::Value::as_array).into_iter().flatten());
+        }
+        n
+    };
+    let (roomy, _, _) = super::map::to_rest_for(&msg, "Capped", 100_000, true);
+    // A table of two rows and two columns adds its two rows and its line: one short of that.
+    let cap = count(&roomy) - 1;
+    let (json, warnings, _) = super::map::to_rest_for(&msg, "Capped", cap, true);
+    assert!(count(&json) <= cap, "{} layers at a cap of {cap}", count(&json));
+    assert!(warnings.iter().any(|w| w.contains("past the file's layer limit")), "{warnings:?}");
+    let (doc, more) = crate::rest::import_with_networks(&json, &|_: &str| None, vec![], cap).unwrap();
+    assert!(!more.iter().any(|w| w.contains("the rest were skipped")), "{more:?}");
+    assert!(named(&doc, "Grid").board.is_none(), "the table keeps its cells");
+    assert_eq!(texts(&doc, named(&doc, "Grid").id).len(), 4);
+    assert!(matches!(named(&doc, "Code").board, Some(BoardItem::CodeBlock { .. })), "what fits is still native");
+}
+
+/// A stamp holding a layer of its own keeps its layers, with a note, rather than losing them; the
+/// text the record itself carries doesn't stop it being native.
+#[test]
+fn a_stamp_holding_other_layers_keeps_them() {
+    let fields = vec![("size", xy(40.0, 40.0)), ("transform", at(0.0, 0.0)), ("textData", o(vec![("characters", s("Ann"))]))];
+    let (doc, _) = jam(vec![node(40, Some((1, "~")), "STAMP", "Heart", fields)]);
+    assert!(matches!(named(&doc, "Heart").board, Some(BoardItem::Stamp { stamp: Stamp::Heart, .. })));
+
+    let inner = node(43, Some((41, "!")), "ELLIPSE", "Extra", vec![("size", xy(10.0, 10.0))]);
+    let (doc, warnings) = jam(vec![stamp(41, "Star", (0.0, 0.0)), inner]);
+    let star = named(&doc, "Star");
+    assert!(star.board.is_none(), "kept as it was");
+    assert_eq!(doc.node(star.children[0]).unwrap().name, "Extra");
+    assert!(warnings.iter().any(|w| w.contains("stamps whose layers are damaged")), "{warnings:?}");
+}
+
 /// A section is a native section holding its objects, which are native too.
 #[test]
 fn a_jam_section_holds_its_native_objects() {

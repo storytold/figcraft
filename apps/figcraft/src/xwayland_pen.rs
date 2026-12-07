@@ -77,15 +77,28 @@ fn x_server_accepts(display: &str) -> bool {
         // The receiver is gone when the start stopped waiting: nothing to tell.
         let _ = sender.send(accepted);
     });
-    spawned.is_ok() && receiver.recv_timeout(X11_SETUP_TIMEOUT + Duration::from_millis(250)).unwrap_or(false)
+    if let Err(e) = spawned {
+        log::warn!("xwayland probe: can't start the thread: {e}");
+        return false;
+    }
+    receiver.recv_timeout(X11_SETUP_TIMEOUT + Duration::from_millis(250)).unwrap_or_else(|e| {
+        log::info!("xwayland probe: the probe got no answer: {e}");
+        false
+    })
 }
 
 /// The host name Xauthority entries for local displays are keyed by: `XAUTHLOCALHOSTNAME`, else the
 /// kernel's.
 fn auth_hostname() -> Vec<u8> {
-    std::env::var_os("XAUTHLOCALHOSTNAME")
-        .map(|name| name.into_encoded_bytes())
-        .unwrap_or_else(|| std::fs::read_to_string("/proc/sys/kernel/hostname").map(|name| name.trim().as_bytes().to_vec()).unwrap_or_default())
+    std::env::var_os("XAUTHLOCALHOSTNAME").map(|name| name.into_encoded_bytes()).unwrap_or_else(|| {
+        match std::fs::read_to_string("/proc/sys/kernel/hostname") {
+            Ok(name) => name.trim().as_bytes().to_vec(),
+            Err(e) => {
+                log::info!("xwayland probe: can't read the host name: {e}");
+                Vec::new()
+            }
+        }
+    })
 }
 
 /// The display and screen of a local X server such as `:0`, `:0.0`, `unix:0` or `unix/:0`.

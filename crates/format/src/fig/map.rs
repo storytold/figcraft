@@ -75,7 +75,7 @@ pub(super) fn to_rest(msg: &Kv, name: &str, max_nodes: usize) -> (Value, Vec<Str
 pub(super) fn to_rest_for(msg: &Kv, name: &str, max_nodes: usize, board: bool) -> (Value, Vec<String>, Vec<Option<VectorNetwork>>) {
     let options = rest::Options { max_nodes, geometry: &FigGeometry, outlined_stroke: Some(super::export::STASH), board };
     let mut mapped = rest::to_rest(msg, name, &options);
-    snap_table_cells(msg, &mut mapped.json, &mut mapped.warnings);
+    let unsnapped = snap_table_cells(msg, &mut mapped.json, &mut mapped.warnings);
     connector_label_pills(&mut mapped.json, max_nodes, &mut mapped.warnings);
     library_keys(msg, &mut mapped.json);
     // Each network passes the importer's own checks, as the JSON's `vectorNetwork` does.
@@ -83,7 +83,7 @@ pub(super) fn to_rest_for(msg: &Kv, name: &str, max_nodes: usize, board: bool) -
         mapped.networks.into_iter().map(|n| serde_json::to_value(n?).ok().and_then(|v| crate::rest::network(&v))).collect();
     if board {
         native_board_shapes(msg, &mut mapped.json, &mut mapped.warnings);
-        board_items::native_board_items(msg, &mut mapped.json, &mut mapped.warnings);
+        board_items::native_board_items(msg, &mut mapped.json, &mut mapped.warnings, max_nodes, &unsnapped);
         let native = native_board_connectors(msg, &mut mapped.json);
         uncount(&mut mapped.warnings, "connector layers import as vectors", native);
     }
@@ -440,11 +440,13 @@ struct SavedCell {
 /// the furthest cell edge, else the table's own edge), and each cell takes the tracks it starts
 /// and ends on, so no two cells overlap. Fills, strokes and text stay as they were; a cell's text
 /// keeps its inset. A table this can't make sense of (a rotated or non-finite cell, two cells in
-/// one slot, more than [`MAX_TABLE_CELLS`] cells) keeps its saved bounds, with a warning.
-fn snap_table_cells(msg: &Kv, json: &mut Value, warnings: &mut Vec<String>) {
+/// one slot, more than [`MAX_TABLE_CELLS`] cells) keeps its saved bounds, with a warning; their
+/// origins are returned.
+fn snap_table_cells(msg: &Kv, json: &mut Value, warnings: &mut Vec<String>) -> std::collections::HashSet<String> {
     let (tables, cells) = table_origins(msg);
+    let mut unsnapped = std::collections::HashSet::new();
     if tables.is_empty() || cells.is_empty() {
-        return;
+        return unsnapped;
     }
     let (mut snapped, mut kept) = (0usize, 0usize);
     each_tree_layer(json, &mut |table| {
@@ -453,11 +455,15 @@ fn snap_table_cells(msg: &Kv, json: &mut Value, warnings: &mut Vec<String>) {
         }
         match snap_table(table, &cells) {
             Some(n) => snapped += n,
-            None => kept += 1,
+            None => {
+                kept += 1;
+                unsnapped.extend(layer_origin(table).map(str::to_owned));
+            }
         }
     });
     warn("table cells were snapped to their table's rows and columns", snapped, warnings);
     warn("tables whose rows and columns couldn't be told kept their cells' saved bounds", kept, warnings);
+    unsnapped
 }
 
 /// Snap `table`'s cells to its grid. Returns how many cells moved or changed size (`Some(0)` for
@@ -983,6 +989,13 @@ pub(super) fn board_shape(kind: &str) -> Option<BoardShape> {
         "PREDEFINED_PROCESS" => BoardShape::PredefinedProcess,
         "MANUAL_INPUT" => BoardShape::ManualInput,
         "INTERNAL_STORAGE" => BoardShape::InternalStorage,
+        "ENG_QUEUE" => BoardShape::Queue,
+        "ENG_FILE" => BoardShape::File,
+        "ENG_FOLDER" => BoardShape::Folder,
+        "SHIELD" => BoardShape::Shield,
+        "DOCUMENT_MULTIPLE" => BoardShape::MultipleDocuments,
+        "SUMMING_JUNCTION" => BoardShape::SummingJunction,
+        "OR" => BoardShape::Or,
         _ => return None,
     })
 }

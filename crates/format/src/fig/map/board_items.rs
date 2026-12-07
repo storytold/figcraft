@@ -12,7 +12,7 @@ use figcraft_doc::{
 };
 use serde_json::{Value, json};
 
-use super::{Kv, each_tree_layer, layer_origin, origin, translation, uncount, warn};
+use super::{Kv, MAX_TABLE_CELLS, each_tree_layer, layer_origin, origin, translation, uncount, warn};
 
 /// What one record of the file is on a board.
 enum Item {
@@ -21,8 +21,16 @@ enum Item {
     Table,
 }
 
-/// Make the file's code blocks, stamps and tables native board items.
-pub(super) fn native_board_items(msg: &Kv, json: &mut Value, warnings: &mut Vec<String>) {
+/// Make the file's code blocks, stamps and tables native board items. The layers that adds come out
+/// of what is left of the import's `max_nodes`: an item whose native form doesn't fit keeps its
+/// layers, as does a table in `unsnapped` (its cells couldn't be put on a grid).
+pub(super) fn native_board_items(
+    msg: &Kv,
+    json: &mut Value,
+    warnings: &mut Vec<String>,
+    max_nodes: usize,
+    unsnapped: &std::collections::HashSet<String>,
+) {
     let Some(changes) = msg.get("nodeChanges") else { return };
     let mut items = std::collections::HashMap::new();
     let (mut plain, mut unknown_stamps, mut merged) = (0, 0, 0);
@@ -62,24 +70,35 @@ pub(super) fn native_board_items(msg: &Kv, json: &mut Value, warnings: &mut Vec<
         return;
     }
     // Per kind: how many became native, and how many kept their layers.
-    let (mut code, mut stamps, mut tables, mut cells) = ([0; 2], [0; 2], [0; 2], 0);
+    let (mut code, mut stamps, mut tables, mut cells, mut over) = ([0; 2], [0; 2], [0; 2], 0, 0);
+    let mut room = max_nodes.saturating_sub(super::tree_layer_count(json));
     each_tree_layer(json, &mut |layer| {
-        let Some(item) = layer_origin(layer).and_then(|o| items.get(o)) else { return };
+        let Some(origin) = layer_origin(layer).map(str::to_owned) else { return };
+        let Some(item) = items.get(&origin) else { return };
         if layer["type"] != "FRAME" {
             return;
         }
-        let (count, done) = match item {
-            Item::Code(language) => (&mut code, code_block(layer, *language).is_some()),
-            Item::Stamp(stamp) => (&mut stamps, stamp_badge(layer, *stamp).is_some()),
-            Item::Table => match table(layer) {
-                Some(n) => {
-                    cells += n;
-                    (&mut tables, true)
-                }
-                None => (&mut tables, false),
-            },
+        // Built on a copy, so a record that can't be made native, or doesn't fit, is left as it was.
+        let mut native = layer.clone();
+        let (count, n_cells) = match item {
+            Item::Code(language) => (&mut code, code_block(&mut native, *language).map(|()| 0)),
+            Item::Stamp(stamp) => (&mut stamps, stamp_badge(&mut native, *stamp).map(|()| 0)),
+            Item::Table if unsnapped.contains(&origin) => (&mut tables, None),
+            Item::Table => (&mut tables, table(&mut native)),
         };
-        count[usize::from(!done)] += 1;
+        let Some(n_cells) = n_cells else {
+            count[1] += 1;
+            return;
+        };
+        let (was, is) = (layer_count(layer), layer_count(&native));
+        if is > was && is - was > room {
+            over += 1;
+            return;
+        }
+        room = (room + was).saturating_sub(is);
+        *layer = native;
+        cells += n_cells;
+        count[0] += 1;
     });
     // The shared mapper's notes count only what is still a stand-in frame.
     uncount(warnings, "code block layers import as frames with their text", code[0]);
@@ -89,6 +108,17 @@ pub(super) fn native_board_items(msg: &Kv, json: &mut Value, warnings: &mut Vec<
     warn("code blocks whose layers are damaged import as frames with their text", code[1], warnings);
     warn("stamps whose layers are damaged import as frames with their layers", stamps[1], warnings);
     warn("tables whose cells don't fill a grid import as frames with their cells", tables[1], warnings);
+    warn("code blocks, stamps and tables past the file's layer limit import as frames with their layers", over, warnings);
+}
+
+/// How many layers `layer` is, with everything in it.
+fn layer_count(layer: &Value) -> usize {
+    let (mut count, mut pending) = (0, vec![layer]);
+    while let Some(l) = pending.pop() {
+        count += 1;
+        pending.extend(l.get("children").and_then(Value::as_array).into_iter().flatten());
+    }
+    count
 }
 
 /// FigCraft's stamp a FigJam stamp named `name` is, by its name in any case, spacing or punctuation
@@ -182,10 +212,18 @@ fn code_block(layer: &mut Value, language: CodeLanguage) -> Option<()> {
 }
 
 /// The stamp's frame as FigCraft draws it: a round badge in the stamp's colour with its white
-/// mark, at the stamp's saved size and place. What it sits on is found when it is imported.
+/// mark, at the stamp's saved size and place. What it sits on is found when it is imported. `None`
+/// (it keeps its layers) when it holds anything but the text the mapper draws from the record.
 fn stamp_badge(layer: &mut Value, stamp: Stamp) -> Option<()> {
     let (w, h) = size_of(layer)?;
     let id = layer.get("id")?.as_str()?.to_owned();
+    let own_text = format!("{id};text");
+    let generated = |c: &Value| c["type"] == "TEXT" && c.get("id").and_then(Value::as_str) == Some(own_text.as_str());
+    match layer.get("children") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(children)) if children.iter().all(generated) => {}
+        Some(_) => return None,
+    }
     let scale = Affine::scale_non_uniform(w / STAMP_SIZE, h / STAMP_SIZE);
     let mut marks = Vec::new();
     for (i, part) in stamp.mark().iter().enumerate() {
@@ -244,16 +282,44 @@ fn edges(mut v: Vec<f64>) -> Vec<f64> {
     v
 }
 
+/// How far the far edge of a table's cells may be from the table's saved edge.
+const TABLE_FIT: f64 = 2.0;
+
+/// Whether `grid`'s cells (row by row, on edges `columns` and `rows`) tile a table of saved size
+/// `(w, h)`: the first starts at its corner, each column (row) is one width (height) and starts
+/// where the one before it ends, and the last ends at the table's far edge. A table missing a
+/// leading or trailing row or column doesn't, and is left as it was rather than moved.
+fn tiles(grid: &[Cell], columns: &[f64], rows: &[f64], (w, h): (f64, f64)) -> bool {
+    let n = columns.len();
+    let axis = |starts: &[f64], size: &dyn Fn(usize) -> f64, extent: f64| {
+        let mut at = 0.0;
+        for (i, start) in starts.iter().enumerate() {
+            if (start - at).abs() > EDGE {
+                return false;
+            }
+            at = start + size(i);
+        }
+        (at - extent).abs() <= TABLE_FIT
+    };
+    let same = grid.iter().enumerate().all(|(i, c)| (c.w - grid[i % n].w).abs() <= EDGE && (c.h - grid[i - i % n].h).abs() <= EDGE);
+    same && axis(columns, &|c| grid[c].w, w) && axis(rows, &|r| grid[r * n].h, h)
+}
+
 /// The table's frame as FigCraft makes one: rows of cells, each cell fixed at its column's width
 /// and at least its row's height, holding its text; a tinted first row, a line under every row
 /// but the last and the column lines over it all. Its cells (snapped to the grid before) keep
 /// their colours, text and sizes; their outlines are the table's lines. `None` (the table is left
 /// as it was) unless every cell is a frame with at most a text, the cells fill a grid one slot
-/// each and nothing else is in it. Returns how many cells it holds.
+/// each and nothing else is in it, the cells tile the table's saved box ([`tiles`]), and it has
+/// at most [`MAX_TABLE_CELLS`] cells. Returns how many cells it holds.
 fn table(layer: &mut Value) -> Option<usize> {
     let id = layer.get("id")?.as_str()?.to_owned();
-    let mut cells = Vec::new();
-    for c in layer.get("children")?.as_array()? {
+    let children = layer.get("children")?.as_array()?;
+    if children.len() > MAX_TABLE_CELLS {
+        return None;
+    }
+    let mut cells = Vec::with_capacity(children.len());
+    for c in children {
         let (x, y) = translation(c)?;
         let (w, h) = size_of(c)?;
         only_text(c)?;
@@ -267,7 +333,12 @@ fn table(layer: &mut Value) -> Option<usize> {
     if cells.is_empty() || columns.len().checked_mul(rows.len())? != cells.len() {
         return None;
     }
-    let slot = |edges: &[f64], v: f64| edges.iter().position(|e| (e - v).abs() <= EDGE);
+    // The edges are sorted and more than [`EDGE`] apart: the first not below `v - EDGE` is the only
+    // one that may be `v`'s.
+    let slot = |edges: &[f64], v: f64| {
+        let i = edges.partition_point(|e| *e < v - EDGE);
+        edges.get(i).is_some_and(|e| (e - v).abs() <= EDGE).then_some(i)
+    };
     let mut grid: Vec<Option<Cell>> = (0..cells.len()).map(|_| None).collect();
     for cell in cells {
         let i = slot(&rows, cell.y)? * columns.len() + slot(&columns, cell.x)?;
@@ -276,6 +347,9 @@ fn table(layer: &mut Value) -> Option<usize> {
         }
     }
     let grid: Vec<Cell> = grid.into_iter().collect::<Option<_>>()?;
+    if !tiles(&grid, &columns, &rows, size_of(layer)?) {
+        return None;
+    }
     let widths: Vec<f64> = grid[..columns.len()].iter().map(|c| c.w.max(TABLE_MIN_CELL)).collect();
     let heights: Vec<f64> = grid.chunks(columns.len()).map(|r| r.iter().map(|c| c.h).fold(TABLE_MIN_CELL, f64::max)).collect();
     let (total_w, total_h): (f64, f64) = (widths.iter().sum(), heights.iter().sum());

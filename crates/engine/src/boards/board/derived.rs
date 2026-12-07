@@ -1,4 +1,4 @@
-use figcraft_doc::{RouteEnd, stamp_target};
+use figcraft_doc::{RouteEnd, stamp_target_of};
 
 use super::items::shape_padding;
 use super::{
@@ -112,10 +112,7 @@ pub(crate) fn settle_stamps(doc: &mut Document, before: &Document, touched: &BTr
         let moved_itself = touched.contains(&id) && before.node(id).zip(doc.node(id)).is_some_and(|(b, n)| b.transform != n.transform);
         let gone = on.is_some_and(|t| !doc.contains(t) || doc.page_of(t) != doc.page_of(id));
         let now = if moved_itself {
-            match (doc.page_of(id), doc.world_bounds(id)) {
-                (Some(page), Some(b)) => stamp_target(doc, page, b.center(), Some(id)),
-                _ => None,
-            }
+            doc.world_bounds(id).and_then(|b| stamp_target_of(doc, id, b.center()))
         } else if gone {
             None
         } else {
@@ -133,7 +130,8 @@ pub(crate) fn settle_stamps(doc: &mut Document, before: &Document, touched: &BTr
 }
 
 /// Stamp `id` follows object `on` from where it was in `before`: its centre goes where the object's
-/// move takes it (the stamp itself neither turns nor scales).
+/// move takes it (the stamp itself neither turns nor scales). Where it is taken from is its centre
+/// in `before`, so a move it already made with a layer holding both (a section) isn't made twice.
 fn carry(doc: &mut Document, before: &Document, id: NodeId, on: NodeId) {
     // One inside its object (dropped into it before objects stopped taking layers in) already
     // moves with it.
@@ -142,7 +140,8 @@ fn carry(doc: &mut Document, before: &Document, id: NodeId, on: NodeId) {
     }
     let (was, is) = (before.world_transform(on), doc.world_transform(on));
     let Some(c) = doc.world_bounds(id).map(|b| b.center()) else { return };
-    let d = is * (was.inverse() * c) - c;
+    let from = before.world_bounds(id).map_or(c, |b| b.center());
+    let d = is * (was.inverse() * from) - c;
     if !(d.x.is_finite() && d.y.is_finite()) || d.hypot() <= 1e-9 {
         return;
     }
