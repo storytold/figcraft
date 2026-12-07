@@ -152,7 +152,7 @@ fn a_wrapping_component_named_like_the_toolkit_panel_never_hides_it() {
 }
 
 #[test]
-fn a_wrapping_slot_lays_out_content_that_ignores_it_in_the_flow() {
+fn a_wrapping_slot_puts_content_that_ignores_it_over_its_lines_at_its_offset() {
     let mut s = Session::new();
     let chip_frame = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 400, "width": 40, "height": 20, "name": "Chip"})));
     let chip = idv(&ex(&mut s, "component.create", json!({"ids": [chip_frame]})));
@@ -164,18 +164,52 @@ fn a_wrapping_slot_lays_out_content_that_ignores_it_in_the_flow() {
     ex(&mut s, "node.set", json!({"id": pin, "props": {"absolute": true, "x": 5, "y": 6}}));
     let panel = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
     ex(&mut s, "component.makeSlot", json!({"id": content}));
-    let note = "// not mapped: absolute position in a wrapping layout (the child is laid out in the flow)";
-    // The default content is replaced as a whole, so it stays in the panel the slot fills.
     let cs = code(&mut s, panel, "uno");
-    assert!(cs.contains("= new FlexPanel()") && cs.contains(note), "{cs}");
-    assert!(!cs.contains("isIndependentLayout") && !cs.contains("Overlay"), "{cs}");
-    // Content passed in takes the same placement.
+    // The panel has a canvas over it, declared first: content placed on a canvas goes there.
+    let block = |b: &str| b.lines().map(|l| format!("        {l}\n")).collect::<String>();
+    let host = block(
+        "var contentOverlay = new Canvas();
+var contentLayout = new FlexPanel()",
+    );
+    assert!(cs.contains(&host), "{cs}");
+    let routing = block(
+        "if (content is not null)
+{
+    foreach (var item in content())
+    {
+        if (item.ReadLocalValue(Canvas.LeftProperty) != DependencyProperty.UnsetValue)
+        {
+            contentOverlay.Children.Add(item);
+        }
+        else
+        {
+            contentLayout.Children.Add(item);
+        }
+    }
+}
+else
+{",
+    );
+    assert!(cs.contains(&routing), "{cs}");
+    // The default content goes the same way, only when no content is passed.
+    let tail = cs.split("else\n        {").nth(1).unwrap_or_default();
+    assert!(tail.contains(".Canvas(left: 5, top: 6)") && tail.contains("    contentOverlay.Children.Add(pin);"), "{cs}");
+    assert!(tail.contains("    contentLayout.Children.Add(placeholder);"), "{cs}");
+    // The frame's local is not named after the slot's parameter.
+    assert!(cs.contains("content2.Children.Add(contentLayout);\n        content2.Children.Add(contentOverlay);"), "{cs}");
+    assert!(!cs.contains("isIndependentLayout") && !cs.contains("not mapped"), "{cs}");
+    // Content passed in is placed on a canvas at its offset, taking no place in the lines.
     let i = idv(&ex(&mut s, "instance.create", json!({"component": panel, "x": 400, "y": 0})));
     let inserted = idv(&ex(&mut s, "instance.slotInsert", json!({"id": i, "slot": "Content", "component": chip, "replace": true})));
     ex(&mut s, "node.set", json!({"id": inserted, "props": {"absolute": true, "x": 3, "y": 4}}));
     let call = usage(&mut s, i);
-    assert!(call.contains("new Chip()") && call.contains(note), "{call}");
-    assert!(!call.contains("isIndependentLayout"), "{call}");
+    assert!(call.contains("new Chip()") && call.contains(".Canvas(left: 3, top: 4)"), "{call}");
+    assert!(!call.contains("isIndependentLayout") && !call.contains("not mapped"), "{call}");
+    // A chip in the lines above it: the canvas over the panel can't draw it below, so a note says so.
+    ex(&mut s, "instance.slotInsert", json!({"id": i, "slot": "Content", "component": chip}));
+    let call = usage(&mut s, i);
+    assert_eq!(call.matches("// not mapped: paint order (drawn over the children in the flow)").count(), 1, "{call}");
+    assert_eq!(call.matches(".Canvas(left:").count(), 1, "{call}");
 }
 
 #[test]

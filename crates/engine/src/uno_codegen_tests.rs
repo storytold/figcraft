@@ -848,6 +848,64 @@ fn a_child_that_ignores_a_wrapping_layout_sits_over_it_at_its_offset() {
     assert!(!code.contains("isIndependentLayout") && !code.contains("not mapped"), "{code}");
 }
 
+/// The lines of `code` that add a child, in order.
+fn adds(code: &str) -> Vec<String> {
+    code.lines().map(str::trim).filter(|l| l.contains(".Children.Add(")).map(str::to_string).collect()
+}
+
+#[test]
+fn children_that_ignore_a_wrapping_layout_keep_their_paint_order() {
+    let mut s = Session::new();
+    let f = frame(&mut s, "Row", 200.0, 100.0);
+    set(&mut s, f, json!({"layout": "horizontal", "wrap": true, "padding": 0, "gap": 0, "fills": [], "sizingH": "fixed", "sizingV": "fixed"}));
+    // Children overlap: from the bottom, a back plate, a, a mark between, b, a front badge.
+    for (name, absolute) in [("Back", true), ("A", false), ("Mid", true), ("B", false), ("Front", true)] {
+        let r = rect(&mut s, f, 20.0, 20.0, name);
+        if absolute {
+            set(&mut s, r, json!({"absolute": true, "x": 5, "y": 5}));
+        }
+    }
+    let code = uno(&mut s, f);
+    // Under the panel what paints under all its children, over it what paints over them; the one
+    // between can't be both, so it is drawn over with a note.
+    assert_eq!(
+        adds(&code),
+        [
+            "rowUnderlay.Children.Add(back);",
+            "row.Children.Add(rowUnderlay);",
+            "rowLayout.Children.Add(a);",
+            "rowLayout.Children.Add(b);",
+            "row.Children.Add(rowLayout);",
+            "rowOverlay.Children.Add(mid);",
+            "rowOverlay.Children.Add(front);",
+            "row.Children.Add(rowOverlay);",
+        ],
+        "{code}"
+    );
+    assert!(chain(&code, "mid").contains(&"// not mapped: paint order (drawn over the children in the flow)".to_string()), "{code}");
+    assert_eq!(code.matches("not mapped").count(), 1, "{code}");
+
+    // First on top: the order turns round, in the panel (z-index) and in the canvases (adds).
+    set(&mut s, f, json!({"reverseZ": true}));
+    let code = uno(&mut s, f);
+    assert_eq!(
+        adds(&code),
+        [
+            "rowUnderlay.Children.Add(front);",
+            "row.Children.Add(rowUnderlay);",
+            "rowLayout.Children.Add(a);",
+            "rowLayout.Children.Add(b);",
+            "row.Children.Add(rowLayout);",
+            "rowOverlay.Children.Add(mid);",
+            "rowOverlay.Children.Add(back);",
+            "row.Children.Add(rowOverlay);",
+        ],
+        "{code}"
+    );
+    assert!(chain(&code, "a").contains(&".Canvas(zIndex: 4)".to_string()) && chain(&code, "b").contains(&".Canvas(zIndex: 2)".to_string()), "{code}");
+    assert!(chain(&code, "mid").contains(&"// not mapped: paint order (drawn over the children in the flow)".to_string()), "{code}");
+}
+
 /// A text in `parent` with an explicit pixel line height, in the first installed family (any, as the
 /// formula is checked against the face the code itself asks for). `None` when no font is installed.
 fn spaced_text(s: &mut Session, parent: NodeId, line_height: f64) -> Option<(NodeId, f64)> {
