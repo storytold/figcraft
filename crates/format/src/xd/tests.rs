@@ -204,3 +204,110 @@ fn damaged_and_hostile_files_fail_cleanly() {
     assert!(warnings.iter().any(|w| w.contains("anything but shapes")), "{warnings:?}");
     assert!(doc.nodes().any(|n| n.is_mask), "the clip path's own shape still clips");
 }
+
+/// Two artboards, "Home" (holding a "Go" button, id `go`) and "Detail" (holding "Back", id
+/// `back`), with `interactions` as `interactions/interactions.json`.
+fn linked(interactions: Value) -> Vec<u8> {
+    let manifest = json!({"children": [{"path": "artwork", "children": [
+        {"path": "artboard-a1", "id": "a1", "name": "Home", "uxdesign#bounds": {"x": 0, "y": 0, "width": 400, "height": 300}},
+        {"path": "artboard-b2", "id": "b2", "name": "Detail", "uxdesign#bounds": {"x": 500, "y": 0, "width": 400, "height": 300}}
+    ]}]});
+    let button = json!({"type": "shape", "id": "go", "name": "Go", "transform": at(10.0, 10.0), "style": {"fill": solid(0, 0, 255)},
+        "shape": {"type": "rect", "x": 0, "y": 0, "width": 80, "height": 30}});
+    let back = json!({"type": "shape", "id": "back", "name": "Back", "transform": at(510.0, 10.0), "style": {"fill": solid(0, 0, 0)},
+        "shape": {"type": "rect", "x": 0, "y": 0, "width": 30, "height": 30}});
+    let board = |id: &str, kids: Value| json!({"children": [{"type": "artboard", "id": id, "artboard": {"children": kids}}]});
+    archive(&[
+        ("manifest", manifest),
+        ("artwork/artboard-a1/graphics/graphicContent.agc", board("a1", json!([button]))),
+        ("artwork/artboard-b2/graphics/graphicContent.agc", board("b2", json!([back]))),
+        ("interactions/interactions.json", interactions),
+    ])
+}
+
+fn flows(doc: &Document) -> Vec<figcraft_doc::proto::Flow> {
+    let NodeKind::Page { flows, .. } = &doc.node(doc.pages[0]).unwrap().kind else { panic!("not a page") };
+    flows.clone()
+}
+
+#[test]
+fn tap_links_navigate_to_their_artboard_and_home_starts_the_flow() {
+    use figcraft_doc::proto::{Action, Direction, Easing, Transition, Trigger};
+    let interactions = json!({"version": "1.0.0", "homeArtboard": "b2", "interactions": {
+        "go": [{"id": "i1", "enabled": true, "valid": true, "data": {"interaction": {"triggerEvent": "tap", "action": "transition",
+            "properties": {"destination": "b2", "transition": "slideLeft", "duration": 0.4, "easing": "ease-in-out", "preserveScrollPosition": true}}}}],
+        "back": [{"data": {"triggerEvent": "tap", "action": "goBack", "properties": {}}}]
+    }});
+    let (doc, warnings) = import(&linked(interactions), "Proto").unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let detail = named(&doc, "Detail").id;
+    let go = &named(&doc, "Go").interactions;
+    assert_eq!(go.len(), 1, "{go:?}");
+    assert_eq!(go[0].trigger, Trigger::OnClick);
+    assert!(matches!(go[0].actions[..], [Action::Navigate { dest, preserve_scroll: true }] if dest == detail), "{go:?}");
+    assert_eq!(go[0].transition, Transition::SlideIn { direction: Direction::Left });
+    assert_eq!((go[0].duration_ms, go[0].easing), (400, Easing::EaseInOut));
+    assert!(matches!(named(&doc, "Back").interactions[0].actions[..], [Action::Back]));
+    let flows = flows(&doc);
+    assert_eq!(flows.len(), 1);
+    assert_eq!(flows[0].start, detail, "the home artboard starts the flow");
+}
+
+#[test]
+fn plugin_style_links_and_the_first_artboard_as_default_home() {
+    use figcraft_doc::proto::{Direction, Transition, Trigger};
+    let interactions = json!({"interactions": {
+        "go": [{"trigger": {"type": "tap"},
+            "action": {"type": "goToArtboard", "destination": "b2", "transition": {"type": "push", "fromSide": "B", "duration": 0.2, "easing": "linear"}}}],
+        "b2": [{"trigger": {"type": "time"}, "action": {"type": "autoAnimate", "destination": "a1", "delay": 2}}]
+    }});
+    let (doc, warnings) = import(&linked(interactions), "Proto").unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let go = &named(&doc, "Go").interactions;
+    assert_eq!(go[0].transition, Transition::Push { direction: Direction::Top }, "{go:?}");
+    assert_eq!(go[0].duration_ms, 200);
+    // A time link on an artboard goes back after its delay.
+    let timed = &named(&doc, "Detail").interactions;
+    assert_eq!(timed[0].trigger, Trigger::AfterDelay { ms: 2000 }, "{timed:?}");
+    assert_eq!(timed[0].transition, Transition::SmartAnimate);
+    assert_eq!(flows(&doc)[0].start, named(&doc, "Home").id, "without a home artboard named, the first one is home");
+}
+
+#[test]
+fn links_without_an_equivalent_are_reported_not_fatal() {
+    let link = |trigger: &str, action: &str, dest: &str| json!({"data": {"interaction": {"triggerEvent": trigger, "action": action, "properties": {"destination": dest, "transition": "warp"}}}});
+    let interactions = json!({"interactions": {
+        "go": [link("voice", "transition", "b2"), link("tap", "speak", "b2"), link("tap", "overlay", "b2"),
+               link("tap", "transition", "nowhere"), link("tap", "transition", "b2"), {"enabled": false}, 7, null],
+        "back": "junk"
+    }});
+    let (doc, warnings) = import(&linked(interactions), "Proto").unwrap();
+    for w in ["voice triggers", "speak actions", "overlay actions", "aren't in the file", "play instantly", "without a trigger"] {
+        assert!(warnings.iter().any(|x| x.contains(w)), "{w}: {warnings:?}");
+    }
+    let go = &named(&doc, "Go").interactions;
+    assert_eq!(go.len(), 1, "only the link with an equivalent stays: {go:?}");
+    assert_eq!(go[0].transition, figcraft_doc::proto::Transition::Instant);
+    assert!(named(&doc, "Back").interactions.is_empty());
+}
+
+#[test]
+fn a_damaged_links_file_is_a_note() {
+    let manifest = json!({"children": [{"path": "artwork", "children": [
+        {"path": "artboard-a1", "name": "Home", "uxdesign#bounds": {"x": 0, "y": 0, "width": 4, "height": 3}}]}]});
+    let board = json!({"children": [{"type": "artboard", "artboard": {"children": []}}]});
+    let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, body) in [
+        ("mimetype", "application/vnd.adobe.sparkler.project+dcxucf".to_string()),
+        ("manifest", manifest.to_string()),
+        ("artwork/artboard-a1/graphics/graphicContent.agc", board.to_string()),
+        ("interactions/interactions.json", "{not json".to_string()),
+    ] {
+        z.start_file(name, SimpleFileOptions::default()).unwrap();
+        z.write_all(body.as_bytes()).unwrap();
+    }
+    let (doc, warnings) = import(&z.finish().unwrap().into_inner(), "x").unwrap();
+    assert!(warnings.iter().any(|w| w.contains("prototype links")), "{warnings:?}");
+    assert!(flows(&doc).is_empty(), "no links and no home named: no flow");
+    named(&doc, "Home");
+}

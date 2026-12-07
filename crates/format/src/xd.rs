@@ -14,13 +14,24 @@
 //! `rect`, `circle`, `line` or SVG `path`), `text` and `group`, each with a 2D affine
 //! `transform` into its parent's space; an artboard's layers are in document coordinates.
 //!
+//! Prototype links are in `interactions/interactions.json`: under `interactions`, each layer's
+//! (or artboard's) `id` lists its links, each a trigger (`triggerEvent`: `tap`, `drag`, `time`,
+//! ...), an action (`action`: `transition`, `autoAnimate`, `goBack`, `overlay`, ...) and its
+//! `properties` (the `destination` artboard's id, the `transition` with its `duration` in seconds
+//! and `easing`). The fields may sit directly on a link or under `data` (or `data.interaction`),
+//! and the trigger, action and transition may be objects with a `type`, as the plug-in API's
+//! `interactions` module shows them; all of those are read. `homeArtboard` names where the
+//! prototype starts; without one, as in XD, the first artboard is home. Tap, drag and time links
+//! that go to an artboard become On click, On drag and After delay → Navigate to, Previous
+//! artboard becomes Back; anything else is reported and skipped.
+//!
 //! The layers map onto the REST API file JSON shape and the REST importer builds the document,
 //! as for `.sketch` files, so the import shares its budgets and import report. All artboards land
 //! on one page, as frames. Anything not understood is skipped with a warning; malformed input
 //! never panics.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use figcraft_doc::Document;
 use figcraft_doc::geom::{Affine, Shape};
@@ -40,6 +51,10 @@ const MAX_JSON: u64 = 256 << 20;
 const MAX_NOTES: usize = 100;
 /// Longest SVG path data read for one shape.
 const MAX_PATH: usize = 4 << 20;
+/// Most prototype links read from one layer.
+const MAX_LINKS: usize = 64;
+/// Longest transition or delay kept (ms).
+const MAX_MS: f64 = 60_000.0;
 /// Point text is anchored at its first baseline; the import places its top this share of the font
 /// size above it. The editor measures the real ascent when fonts are at hand and moves the text by
 /// the difference (`figcraft_engine`'s XD load).
@@ -54,8 +69,26 @@ pub fn import(bytes: &[u8], name: &str) -> Result<(Document, Vec<String>), Forma
     }
     let manifest = read_json(&mut zip, "manifest")?.ok_or_else(|| corrupt("the file has no `manifest`"))?;
     let resources = read_json(&mut zip, "resources/graphics/graphicContent.agc").ok().flatten().unwrap_or(Value::Null);
+    let interactions = read_json(&mut zip, "interactions/interactions.json");
+    let damaged_links = interactions.is_err();
+    let interactions = interactions.ok().flatten().unwrap_or(Value::Null);
+    let no_links = Map::new();
     let max_nodes = crate::fig::layer_budget(bytes.len());
-    let mut cx = Cx { resources: &resources, warnings: Vec::new(), seen: BTreeSet::new(), ids: 0, nodes: 0, max_nodes };
+    let mut cx = Cx {
+        resources: &resources,
+        warnings: Vec::new(),
+        seen: BTreeSet::new(),
+        ids: 0,
+        nodes: 0,
+        max_nodes,
+        links: interactions.get("interactions").and_then(Value::as_object).unwrap_or(&no_links),
+        sources: Vec::new(),
+        boards: BTreeMap::new(),
+        board_order: Vec::new(),
+    };
+    if damaged_links {
+        cx.warn("prototype links were not imported: their file is damaged");
+    }
     let artwork = list(&manifest, "children").iter().find(|c| str_of(c, "path") == Some("artwork"));
     let mut layers = Vec::new();
     for entry in artwork.map_or(&[][..], |a| list(a, "children")) {
@@ -76,7 +109,8 @@ pub fn import(bytes: &[u8], name: &str) -> Result<(Document, Vec<String>), Forma
             layers.extend(cx.artboard(entry, &agc));
         }
     }
-    let page = json!({"id": "0:1", "name": "Page 1", "type": "CANVAS", "children": layers});
+    let starts = cx.prototype(&interactions, &mut layers);
+    let page = json!({"id": "0:1", "name": "Page 1", "type": "CANVAS", "children": layers, "flowStartingPoints": starts});
     let json = json!({"name": name, "document": {"id": "0:0", "type": "DOCUMENT", "children": [page]}});
     let zip = RefCell::new(zip);
     let image_max = figcraft_doc::ImageData::MAX_BYTES;
@@ -97,6 +131,14 @@ struct Cx<'a> {
     ids: u64,
     nodes: usize,
     max_nodes: usize,
+    /// `interactions/interactions.json`'s links by the id of the layer they start from.
+    links: &'a Map<String, Value>,
+    /// The REST id and XD id of each layer mapped so far that has links.
+    sources: Vec<(String, String)>,
+    /// Artboards by their XD ids (the manifest's, the folder's and the layers file's): REST id
+    /// and name; and their REST ids in the file's order.
+    boards: BTreeMap<String, (String, String)>,
+    board_order: Vec<String>,
 }
 
 impl Cx<'_> {
@@ -128,9 +170,20 @@ impl Cx<'_> {
         let kids = board.get("artboard").map_or(&[][..], |a| list(a, "children"));
         let children: Vec<Value> = kids.iter().filter_map(|c| self.node(c, inside)).collect();
         let style = board.get("style");
+        let id = self.id();
+        let name = clip(str_of(entry, "name").unwrap_or("Artboard"));
+        // Links name an artboard by its id; which of these a file uses isn't certain, so all count.
+        let folder = str_of(entry, "path").map(|p| p.strip_prefix("artboard-").unwrap_or(p));
+        for xd in [str_of(entry, "id"), folder, str_of(board, "id")].into_iter().flatten() {
+            self.boards.entry(xd.to_string()).or_insert_with(|| (id.clone(), name.clone()));
+            if self.links.contains_key(xd) && !self.sources.iter().any(|(r, _)| *r == id) {
+                self.sources.push((id.clone(), xd.to_string()));
+            }
+        }
+        self.board_order.push(id.clone());
         Some(json!({
-            "id": self.id(),
-            "name": str_of(entry, "name").unwrap_or("Artboard"),
+            "id": id,
+            "name": name,
             "type": "FRAME",
             "relativeTransform": rows(Affine::translate((x, y))),
             "size": {"x": w, "y": h},
@@ -159,7 +212,11 @@ impl Cx<'_> {
             }
         };
         let style = j.get("style");
-        out.insert("id".into(), self.id().into());
+        let id = self.id();
+        if let Some(xd) = str_of(j, "id").filter(|x| self.links.contains_key(*x)) {
+            self.sources.push((id.clone(), xd.to_string()));
+        }
+        out.insert("id".into(), id.into());
         if let Some(n) = str_of(j, "name") {
             out.insert("name".into(), clip(n).into());
         }
@@ -464,6 +521,143 @@ impl Cx<'_> {
         if !out.is_empty() {
             o.insert("effects".into(), out.into());
         }
+    }
+
+    /// Put the prototype links on the mapped `layers` and return the page's flow starting points:
+    /// the home artboard, when the file names one or has links.
+    fn prototype(&mut self, interactions: &Value, layers: &mut [Value]) -> Vec<Value> {
+        let mut by_layer: BTreeMap<String, Value> = BTreeMap::new();
+        for (rest, xd) in std::mem::take(&mut self.sources) {
+            let links = self.links.get(&xd).and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+            if links.len() > MAX_LINKS {
+                self.warn("layers with more prototype links than the import reads kept the first ones");
+            }
+            let mapped: Vec<Value> = links.iter().take(MAX_LINKS).filter_map(|l| self.link(l)).collect();
+            if !mapped.is_empty() {
+                by_layer.insert(rest, mapped.into());
+            }
+        }
+        let linked = !by_layer.is_empty();
+        if linked {
+            // On a work list: layers nest as deep as the JSON reader allows.
+            let mut stack: Vec<&mut Value> = layers.iter_mut().collect();
+            while let Some(v) = stack.pop() {
+                if let Some(links) = str_of(v, "id").and_then(|id| by_layer.remove(id)) {
+                    v["interactions"] = links;
+                }
+                if let Some(Value::Array(kids)) = v.get_mut("children") {
+                    stack.extend(kids.iter_mut());
+                }
+            }
+        }
+        // `homeArtboard` names one artboard by its id (or an object with its `id`).
+        let named = interactions.get("homeArtboard").and_then(|h| h.as_str().or_else(|| str_of(h, "id")));
+        let home = named.and_then(|h| self.boards.get(h)).map(|(id, name)| (id.clone(), name.clone()));
+        if named.is_some() && home.is_none() {
+            self.warn("the prototype's home artboard isn't in the file; the first artboard is home");
+        }
+        let home = home.or_else(|| {
+            let first = self.board_order.first().filter(|_| linked || named.is_some())?;
+            self.boards.values().find(|(id, _)| id == first).cloned()
+        });
+        home.map(|(id, name)| json!({"nodeId": id, "name": name})).into_iter().collect()
+    }
+
+    /// One XD link as a REST interaction, or `None` (with a note) when FigCraft has no equivalent.
+    fn link(&mut self, l: &Value) -> Option<Value> {
+        if l.get("enabled").and_then(Value::as_bool) == Some(false) || l.get("valid").and_then(Value::as_bool) == Some(false) {
+            return None;
+        }
+        let data = l.get("data").filter(|d| d.is_object());
+        let rec = data.and_then(|d| d.get("interaction")).filter(|d| d.is_object()).or(data).unwrap_or(l);
+        // Plain names, or objects with a `type` (as the plug-in API shows them).
+        let kind = |k: &str| rec.get(k).and_then(|v| v.as_str().or_else(|| str_of(v, "type")));
+        let props = rec.get("properties").or_else(|| rec.get("action")).filter(|p| p.is_object()).unwrap_or(&Value::Null);
+        let trigger = match kind("triggerEvent").or_else(|| kind("trigger")) {
+            Some("tap" | "click") => json!({"type": "ON_CLICK"}),
+            Some("drag") => json!({"type": "ON_DRAG"}),
+            Some("time") => {
+                let delay = num(props, "delay").or_else(|| rec.get("trigger").and_then(|t| num(t, "delay"))).unwrap_or(0.0);
+                json!({"type": "AFTER_TIMEOUT", "timeout": (delay * 1000.0).clamp(0.0, MAX_MS).round()})
+            }
+            Some(other) => {
+                self.warn(format!("prototype links with {} triggers were skipped", clip(other)));
+                return None;
+            }
+            None => {
+                self.warn("prototype links without a trigger were skipped");
+                return None;
+            }
+        };
+        let action = match kind("action") {
+            Some(a @ ("transition" | "goToArtboard" | "autoAnimate")) => {
+                let dest = props.get("destination").and_then(|d| d.as_str().or_else(|| str_of(d, "id")));
+                let Some((dest, _)) = dest.and_then(|d| self.boards.get(d)) else {
+                    self.warn("prototype links to artboards that aren't in the file were skipped");
+                    return None;
+                };
+                let dest = dest.clone();
+                let transition = self.transition(props, a == "autoAnimate");
+                let preserve = props.get("preserveScrollPosition").and_then(Value::as_bool).unwrap_or(false);
+                json!({"type": "NODE", "destinationId": dest, "navigation": "NAVIGATE", "transition": transition, "preserveScrollPosition": preserve})
+            }
+            Some("goBack" | "goback" | "previousArtboard" | "back") => json!({"type": "BACK"}),
+            Some(other) => {
+                self.warn(format!("prototype links with {} actions were skipped", clip(other)));
+                return None;
+            }
+            None => {
+                self.warn("prototype links without an action were skipped");
+                return None;
+            }
+        };
+        Some(json!({"trigger": trigger, "actions": [action]}))
+    }
+
+    /// A link's transition as a REST transition (`null` plays instantly). Its type is a name that
+    /// may carry the direction (`slideLeft`), or an object with a `type` and the side the new
+    /// artboard comes from (`fromSide`); its duration is in seconds.
+    fn transition(&mut self, props: &Value, auto_animate: bool) -> Value {
+        let t = props.get("transition");
+        let field = |k: &str| t.filter(|t| t.is_object()).and_then(|t| t.get(k)).or_else(|| props.get(k));
+        let name = t.and_then(|t| t.as_str().or_else(|| str_of(t, "type"))).unwrap_or("").to_ascii_lowercase();
+        let side = field("fromSide").and_then(Value::as_str);
+        let direction = match (side, name.as_str()) {
+            (Some("L"), _) => "RIGHT",
+            (Some("T"), _) => "BOTTOM",
+            (Some("B"), _) => "TOP",
+            (Some("R"), _) => "LEFT",
+            (_, n) if n.ends_with("right") => "RIGHT",
+            (_, n) if n.ends_with("up") || n.ends_with("top") => "TOP",
+            (_, n) if n.ends_with("down") || n.ends_with("bottom") => "BOTTOM",
+            _ => "LEFT",
+        };
+        let ty = if auto_animate || name.starts_with("autoanimate") {
+            "SMART_ANIMATE"
+        } else if name.starts_with("dissolve") {
+            "DISSOLVE"
+        } else if name.starts_with("slide") {
+            "SLIDE_IN"
+        } else if name.starts_with("push") {
+            "PUSH"
+        } else {
+            if !name.is_empty() && name != "none" {
+                self.warn("prototype transitions FigCraft doesn't have play instantly");
+            }
+            return Value::Null;
+        };
+        let seconds = field("duration").and_then(Value::as_f64).filter(|d| d.is_finite()).unwrap_or(0.3);
+        // The closest of FigCraft's curves to each of XD's.
+        let easing = match field("easing").and_then(Value::as_str) {
+            Some("linear") => "LINEAR",
+            Some("ease-in") => "EASE_IN",
+            Some("ease-in-out") => "EASE_IN_AND_OUT",
+            Some("wind-up") => "EASE_IN_BACK",
+            Some("bounce") => "BOUNCY",
+            Some("snap") => "QUICK",
+            _ => "EASE_OUT",
+        };
+        json!({"type": ty, "direction": direction, "duration": (seconds * 1000.0).clamp(0.0, MAX_MS).round(), "easing": {"type": easing}})
     }
 }
 
