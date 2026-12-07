@@ -206,7 +206,8 @@ pub static KEYS: &[Binding] = &[
     k(Tools, "tool.marker", &["M"]),
     k(Tools, "tool.highlighter", &["U"]),
     k(Tools, "tool.eraser", &["E"]),
-    k(Tools, "tool.stamp", &["W"]),
+    // Stamps have no key of their own (no free key suits them): the toolbar and Actions reach them.
+    k(Tools, "tool.tape", &["W"]),
     k(Tools, "tool.codeBlock", &["`"]),
     k(Tools, "board.nextSticky", &["Shift+Cmd+Enter"])
         .label("Board: a new sticky beside the selected one, the next shape joined to it, or a mind map node's next sibling")
