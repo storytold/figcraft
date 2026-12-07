@@ -1198,7 +1198,8 @@ fn asset_rows(ui: &mut Ui, w: f32, id: Id, v: &Value, kind: &str, rows: usize) {
             (name, _) => name.unwrap_or(tr("(no longer published)")).to_string(),
         };
         usage_row(ui, w, &name, &counts);
-        if actions {
+        // A variable mode is set, never detached: its list keeps its counts alone, uncharted.
+        if actions && kind != "modes" {
             usage_chart(ui, w, id.with((kind, i)), &name, v, a);
         }
     }

@@ -61,7 +61,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.usage",
             "Library usage",
-            "{library? (an enabled team library: id, name or link; omit for this file's library on its server), days? (the period insertions and detachments are counted over: 1–365, default 30)}  → what files report: {id, name, instances, detached, detachesKnown (false: the server keeps no detaches), days, insertions, detachments, actionsKnown (false: the server keeps no weekly counts), weeks: [{week (its Monday, seconds since 1970 UTC), insertions, detachments}], periodWeeks: [the Monday of every week the period overlaps, ascending], files: [{name, updated, instances, detached}], components: [{id, name, instances, files, detached, insertions, detachments, weeks}], assetsKnown, assetActionsKnown, styles: [{id, name, type, layers, files, insertions, detachments, weeks}], variables: [{id, name, collection, layers, files, insertions, detachments, weeks}], modes: [{id, name, collection, layers, files, insertions, weeks}]}; `detached` is every instance a file has detached, `insertions` and `detachments` those of the weeks in the period, `weeks` one row's week by week (an insertion is an instance placed, pasted or duplicated; a style or variable applied, or a variable mode set, on a layer, or content using it pasted or duplicated); a mode's `layers` are those that set it",
+            "{library? (an enabled team library: id, name or link; omit for this file's library on its server), days? (the period insertions and detachments are counted over: 1–365, default 30)}  → what files report: {id, name, instances, detached, detachesKnown (false: the server keeps no detaches), days, insertions, detachments, actionsKnown (false: the server keeps no weekly counts), weeks: [{week (its Monday, seconds since 1970 UTC), insertions, detachments}], periodWeeks: [the Monday of every week the period overlaps, ascending], files: [{name, updated, instances, detached}], components: [{id, name, instances, files, detached, insertions, detachments, weeks}], assetsKnown, assetActionsKnown, styles: [{id, name, type, layers, files, insertions, detachments, weeks}], variables: [{id, name, collection, layers, files, insertions, detachments, weeks}], modes: [{id, name, collection, layers, files, insertions}]}; `detached` is every instance a file has detached, `insertions` and `detachments` those of the weeks in the period, `weeks` one row's week by week (an insertion is an instance placed, pasted or duplicated; a style or variable applied, or a variable mode set, on a layer, or content using it pasted or duplicated); a mode's `layers` are those that set it",
             false,
             usage_cmd
         ),
@@ -615,10 +615,11 @@ fn snapshot_modes(lib: &PublishedLibrary) -> std::collections::HashMap<String, V
 }
 
 /// Variable mode rows of [`asset_rows`]: a mode is set, never detached, so they have no
-/// detachments.
+/// detachments (nor the weeks charted for styles and variables).
 fn mode_rows(mut rows: Vec<Value>) -> Vec<Value> {
     for r in rows.iter_mut().filter_map(Value::as_object_mut) {
         r.remove("detachments");
+        r.remove("weeks");
     }
     rows
 }

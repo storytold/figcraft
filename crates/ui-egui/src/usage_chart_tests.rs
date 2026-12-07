@@ -179,6 +179,17 @@ fn a_long_list_shows_every_row_and_chart_with_show_all() {
 }
 
 #[test]
+fn variable_modes_keep_their_insertions_alone_without_a_chart() {
+    let mut v = answer(30, 5, 1);
+    v["modes"] = json!([{"name": "Dark", "collection": "Theme", "layers": 2, "files": 1, "insertions": 3}]);
+    // Components, styles, variables, then modes.
+    let (shapes, t) = drawn(&v, 3, None);
+    assert!(has_text(&shapes, "Theme · Dark"), "the mode is listed");
+    assert!(!has_text(&shapes, "Inserted") && !has_text(&shapes, "No insertions or detachments in this period"), "no chart");
+    assert!(bars(&shapes, t.danger).is_empty(), "nothing detached is drawn");
+}
+
+#[test]
 fn an_older_server_without_weekly_counts_has_no_chart() {
     let mut v = answer(30, 5, 1);
     v["actionsKnown"] = json!(false);
