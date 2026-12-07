@@ -83,6 +83,12 @@ impl Ink {
     }
 
     /// A `w × h` image from straight (not premultiplied) RGBA pixels, in this colour model.
+    ///
+    /// The pixels are compressed while the image is made and dropped straight after, so an export
+    /// holds only compressed images until the PDF is written, never every full-size buffer.
+    /// That holds because krilla's `rayon` feature is off: with it, compression would be queued
+    /// in the background and the raw buffers could pile up
+    /// (`print_tests::images_compress_when_made` checks this).
     pub(crate) fn bitmap(self, rgba: Vec<u8>, w: u32, h: u32) -> Image {
         if self == Ink::Cmyk
             && let Some(img) = CmykImage::new(&rgba, w, h).and_then(|c| Image::from_custom(c, true).ok())
