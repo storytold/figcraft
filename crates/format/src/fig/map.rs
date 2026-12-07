@@ -234,14 +234,10 @@ impl<'s> TextProps<'s> {
             });
             self.consumed.insert(key.to_string(), def);
         }
-        let values: Vec<(String, Rich<'s>)> = n
-            .get("componentPropAssignments")
-            .map(Kv::list)
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|a| Some((a.get("defID").and_then(origin)?, rich_in(a, 0)?)))
-            .collect();
-        if !values.is_empty() {
+        // A record that carries an assignment list is kept even when the list is empty or assigns
+        // no text: an outer instance's override row replaces the nested instance's list as a whole.
+        if let Some(list) = n.get("componentPropAssignments") {
+            let values = list.list().iter().filter_map(|a| Some((a.get("defID").and_then(origin)?, rich_in(a, 0)?)));
             self.assigned.entry(key.to_string()).or_default().extend(values);
         }
     }
@@ -271,14 +267,15 @@ impl<'s> TextProps<'s> {
         let Some(def) = sources.iter().find_map(|s| self.consumed.get(s)).and_then(Option::as_ref) else { return (None, None) };
         let root = self.root(def);
         let segs: Vec<&str> = id.strip_prefix('I').map_or_else(Vec::new, |p| p.split(';').collect());
+        // Each instance the copy sits in has one effective assignment list: the outermost record
+        // that carries one (an outer instance's override row, else the instance's own), whole.
         let mut assigned = None;
-        'outer: for k in 1..segs.len() {
+        for k in 1..segs.len() {
             let keys = (0..k - 1).map(|j| format!("I{}", segs[j..k].join(";"))).chain(std::iter::once(segs[k - 1].to_string()));
-            for key in keys {
-                if let Some((_, value)) = self.assigned.get(&key).into_iter().flatten().find(|(d, _)| self.root(d) == root) {
-                    assigned = Some(value);
-                    break 'outer;
-                }
+            let Some(list) = keys.into_iter().find_map(|key| self.assigned.get(&key)) else { continue };
+            if let Some((_, value)) = list.iter().find(|(d, _)| self.root(d) == root) {
+                assigned = Some(value);
+                break;
             }
         }
         let mut default = None;

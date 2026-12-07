@@ -445,3 +445,56 @@ fn an_override_removing_the_text_binding_keeps_the_layers_positions() {
     let (doc, _) = crate::rest::import_fig(&rest, &crate::rest::no_images).unwrap();
     assert_eq!(child_positions(&doc, "Unbound"), [Line, Sup, Line]);
 }
+
+/// #2338: an outer instance's override row that clears a nested instance's assignments leaves
+/// the nested copy with the main's own text, and its positions, not the nested instance's value.
+#[test]
+fn an_outer_instance_clearing_nested_assignments_keeps_the_texts_positions() {
+    use figcraft_doc::TextPosition::{None as Line, Superscript as Sup};
+    let own = rich("H2O", &[0, 1, 0], &[(1, Some("SUPER"))]);
+    let nested = vec![
+        node(30, "SYMBOL", "Card", Some(2), vec![]),
+        node(
+            31,
+            "INSTANCE",
+            "Inner",
+            Some(30),
+            vec![
+                ("symbolData", o(vec![("symbolID", g(10))])),
+                (
+                    "componentPropAssignments",
+                    Kv::Array(vec![o(vec![("defID", g(71)), ("value", o(vec![("textValue", rich("xyz", &[0, 1], &[]))]))])]),
+                ),
+            ],
+        ),
+        node(
+            40,
+            "INSTANCE",
+            "Outer",
+            Some(2),
+            vec![(
+                "symbolData",
+                o(vec![
+                    ("symbolID", g(30)),
+                    (
+                        "symbolOverrides",
+                        Kv::Array(vec![o(vec![
+                            ("guidPath", o(vec![("guids", Kv::Array(vec![g(31)]))])),
+                            ("componentPropAssignments", Kv::Array(vec![])),
+                        ])]),
+                    ),
+                ]),
+            )],
+        ),
+    ];
+    let msg = two_text_props(own, nested);
+    let (rest, _, _) = to_rest(&msg, "Synthetic", crate::rest::MAX_NODES);
+    assert_eq!(by_id(&rest["document"], "I9:31;9:12")["characters"], "xyz", "the nested instance's own value");
+    assert_eq!(by_id(&rest["document"], "I9:40;9:31;9:12")["characters"], "H2O", "the mapper drops the cleared assignment");
+    let (doc, _) = crate::rest::import_fig(&rest, &crate::rest::no_images).unwrap();
+    let outer = doc.ids().filter_map(|id| doc.node(id)).find(|n| n.name == "Outer").unwrap();
+    let inner = doc.node(outer.children[0]).unwrap();
+    let td = doc.node(inner.children[0]).and_then(|n| n.kind.text()).unwrap();
+    let positions: Vec<_> = (0..td.char_count()).map(|i| td.position_of(td.style_at(i))).collect();
+    assert_eq!(positions, [Line, Sup, Line]);
+}
