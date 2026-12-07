@@ -230,9 +230,11 @@ figcraft-cli run build-card.json --out card.figcraft
 # Every command, with its parameters
 figcraft-cli commands --filter autoLayout
 
-# Let an agent drive it over MCP (headless, or attached to the running app)
-figcraft-cli mcp
-figcraft-cli mcp --attach 47800
+# Let an agent work in the open window over MCP (once agents are on in Preferences › AI agents,
+# or in the ArtCraft Launcher's switch with the suite's AI-MCP flag)
+figcraft-cli mcp --automation-read-root AGENT_FOLDER --automation-write-root AGENT_FOLDER
+# Or headless: the files its calls name stay inside these folders (docs/mcp.md lists the exceptions)
+figcraft-cli mcp --headless --automation-read-root DIR --automation-write-root DIR
 ```
 
 The desktop app also offers a loopback-only control channel (`figcraft --control <port>`) for inspecting UI state, driving tools with pointer and key events, and taking screenshots. See [`docs/control-protocol.md`](docs/control-protocol.md), [`docs/mcp.md`](docs/mcp.md) and [`docs/cli.md`](docs/cli.md).

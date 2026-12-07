@@ -81,6 +81,10 @@ pub struct Prefs {
     /// The desktop app starts on the Home screen instead of reopening the files open when it last
     /// quit.
     pub start_on_home: bool,
+    /// Quitting the desktop app doesn't ask about unsaved changes: the files that have them are
+    /// kept as recovery copies and open again, still unsaved, at the next start (off: quitting
+    /// asks to save them).
+    pub keep_unsaved: bool,
     /// `figcraft://` invite links open this app (`collab.registerLinks`); `None`: on for installed
     /// builds, off for development builds.
     pub invite_links: Option<bool>,
@@ -171,10 +175,10 @@ pub struct Prefs {
     /// in force.
     #[serde(skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "crate::keymap::read_custom")]
     pub shortcuts: BTreeMap<String, Vec<String>>,
-    /// What agents the ArtCraft Launcher's switch lets into the open window may do (`pref.agents`,
-    /// the Agents page of Preferences): the port they connect on, the folders they open from and
-    /// save to, and what `figcraft-cli mcp` does while FigCraft is closed. `figcraft-cli` reads the
-    /// same key from the saved preferences.
+    /// What agents in the open window may do (`pref.agents`, the Agents page of Preferences): Allow
+    /// Agent Control, the port they connect on, the folders they open from and save to, and what
+    /// `figcraft-cli mcp` does while FigCraft is closed. `figcraft-cli` reads the same key from the
+    /// saved preferences.
     #[serde(skip_serializing_if = "is_default_agents", deserialize_with = "read_agents")]
     pub agents: AgentSettings,
     /// The collaboration servers agents in the open window may reach (`pref.agents`
@@ -183,11 +187,41 @@ pub struct Prefs {
     /// reach no server.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub agent_servers: Vec<String>,
+    /// Without the suite's `AI-MCP` flag, the person lets agents into the open window (`pref.agents`
+    /// `connectAgents`, the Agents page of Preferences; saved as `connectAgents`, the key PhotoCraft
+    /// saves it under). `None` when never set, which is off ([`agents_consent`]): a saved Control
+    /// Port is never consent. With the flag the ArtCraft Launcher's switch decides instead.
+    #[serde(rename = "connectAgents", skip_serializing_if = "Option::is_none", deserialize_with = "read_connect_agents")]
+    pub connect_agents: Option<bool>,
+    /// When the person last changed `connect_agents` (`pref.agents`), in milliseconds since the
+    /// Unix epoch; `None` when never. The desktop app's save keeps the choice already saved unless
+    /// this one is newer, so another app window's older copy never brings back consent the person
+    /// took back elsewhere, however often that window saves.
+    #[serde(rename = "connectAgentsAt", skip_serializing_if = "Option::is_none", deserialize_with = "read_connect_agents_at")]
+    pub connect_agents_at: Option<u64>,
 }
 
-/// The agent settings every Craft app saves (camelCase: `controlPort`, `readRoot`, `writeRoot`,
-/// `whenAppClosed`).
+/// Reads `connectAgentsAt`; anything but a whole number of milliseconds reads as never changed.
+fn read_connect_agents_at<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<u64>, D::Error> {
+    Ok(Value::deserialize(d)?.as_u64())
+}
+
+/// Reads `connectAgents`; anything but true or false reads as never set.
+fn read_connect_agents<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<bool>, D::Error> {
+    Ok(Value::deserialize(d)?.as_bool())
+}
+
+/// The agent settings every Craft app saves (camelCase: `allowAgentControl`, `controlPort`,
+/// `readRoot`, `writeRoot`, `whenAppClosed`).
 pub use craft_control::agents::{AgentSettings, WhenAppClosed};
+
+/// The person's own consent to agents in the open window, which counts only without the suite's
+/// `AI-MCP` flag (`craft_control::agents::agents_allowed`'s `legacy`): on only when the person
+/// saved `connectAgents` as true; never set is off, whatever Control Port is saved. Allow Agent
+/// Control off still refuses agents, in the shared link.
+pub fn agents_consent(connect: Option<bool>) -> bool {
+    connect == Some(true)
+}
 
 fn is_default_agents(a: &AgentSettings) -> bool {
     *a == AgentSettings::default()
@@ -227,6 +261,7 @@ impl Default for Prefs {
             ui_scale: 1.0,
             auto_save: false,
             start_on_home: false,
+            keep_unsaved: false,
             invite_links: None,
             plugins: Vec::new(),
             plugin_settings: BTreeMap::new(),
@@ -254,6 +289,8 @@ impl Default for Prefs {
             shortcuts: BTreeMap::new(),
             agents: AgentSettings::default(),
             agent_servers: Vec::new(),
+            connect_agents: None,
+            connect_agents_at: None,
         }
     }
 }
