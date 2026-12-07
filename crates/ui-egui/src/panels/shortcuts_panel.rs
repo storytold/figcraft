@@ -34,7 +34,7 @@ const EDGE: f32 = 8.0;
 /// The panel's content width in a window `screen` points wide: never wider than `MAX_WIDTH`, and
 /// with its margins it fits inside the window, `EDGE` from either side.
 fn panel_width(screen: f32) -> f32 {
-    (screen - 2.0 * (MARGIN + EDGE)).min(MAX_WIDTH).max(1.0)
+    (screen - 2.0 * (MARGIN + EDGE)).clamp(1.0, MAX_WIDTH)
 }
 
 /// How many columns of shortcuts a panel `width` wide shows.
