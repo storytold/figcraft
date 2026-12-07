@@ -260,6 +260,167 @@ fn shortcut(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(state(id))
 }
 
+/// What a shortcuts file says it is (`pref.shortcutsExport` writes it, `pref.shortcutsImport` reads it).
+const FILE_FORMAT: &str = "figcraft.shortcuts";
+
+/// The version of the shortcuts file written now.
+const FILE_VERSION: u64 = 1;
+
+/// The largest shortcuts file read, from a path or given as text or an object: far more than every
+/// command's keys take.
+pub const MAX_FILE: u64 = 1 << 20;
+
+/// Why a shortcuts file of more than [`MAX_FILE`] bytes is refused.
+fn too_large() -> crate::EngineError {
+    bad("pref.shortcutsImport", format!("a shortcuts file is at most {} KiB", MAX_FILE >> 10))
+}
+
+/// Whether `v` written as JSON takes more than [`MAX_FILE`] bytes; counted as it is written, which
+/// stops at the limit, so nothing the size of the input is made.
+fn larger_than_a_file(v: &Value) -> bool {
+    struct Count(u64);
+    impl std::io::Write for Count {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0 += b.len() as u64;
+            if self.0 > MAX_FILE { Err(std::io::Error::other("too large")) } else { Ok(b.len()) }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(Count(0), v).is_err()
+}
+
+/// Command id to its keys, as the preferences keep them.
+type Keys = BTreeMap<String, Vec<String>>;
+
+/// `pref.shortcutsExport`: the user's own keys as a shortcuts file, written to `path` or returned.
+fn export(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "pref.shortcutsExport";
+    let file = json!({"format": FILE_FORMAT, "version": FILE_VERSION, "shortcuts": s.prefs.shortcuts});
+    let text = serde_json::to_string_pretty(&file).map_err(|e| bad(CMD, e.to_string()))?;
+    let count = s.prefs.shortcuts.len();
+    Ok(match crate::params::string(p, "path") {
+        Some(path) => {
+            crate::cmd::file::write(&path, text.as_bytes())?;
+            json!({"path": path, "shortcuts": count})
+        }
+        None => json!({"text": text, "shortcuts": count}),
+    })
+}
+
+/// The shortcuts file `pref.shortcutsImport` was given: the file as an object, as JSON text, or
+/// read from `path`.
+fn import_param(p: &Value) -> Result<Value> {
+    const CMD: &str = "pref.shortcutsImport";
+    let parse = |text: &str| serde_json::from_str::<Value>(text).map_err(|e| bad(CMD, format!("not a shortcuts file: {e}")));
+    match (get(p, "shortcuts"), crate::params::string(p, "path")) {
+        (Some(v @ Value::Object(_)), _) if larger_than_a_file(v) => Err(too_large()),
+        (Some(v @ Value::Object(_)), _) => Ok(v.clone()),
+        (Some(Value::String(text)), _) if text.len() as u64 > MAX_FILE => Err(too_large()),
+        (Some(Value::String(text)), _) => parse(text),
+        (Some(_), _) => Err(bad(CMD, "`shortcuts` must be the shortcuts file: an object or its JSON text")),
+        (None, Some(path)) => {
+            let bytes = crate::cmd::file::read_capped(&path, MAX_FILE)?;
+            parse(&String::from_utf8_lossy(&bytes))
+        }
+        (None, None) => Err(bad(CMD, "pass `path` (a shortcuts file) or `shortcuts` (its contents)")),
+    }
+}
+
+/// A shortcuts file's entries, checked: each a command this version knows, with keys that parse
+/// and aren't kept by the canvas, at most `MAX_KEYS` of them, and no key two commands share.
+/// What is left out is said in the warnings. `Err`: not a shortcuts file at all.
+fn read_file(v: &Value) -> std::result::Result<(Keys, Vec<String>), String> {
+    let Some(file) = v.as_object() else { return Err("not a shortcuts file: expected a JSON object".into()) };
+    if file.get("format").and_then(Value::as_str) != Some(FILE_FORMAT) {
+        return Err(format!("not a shortcuts file: `format` must be \"{FILE_FORMAT}\""));
+    }
+    match file.get("version").and_then(Value::as_u64) {
+        Some(v) if v <= FILE_VERSION => {}
+        Some(v) => return Err(format!("this shortcuts file is version {v}; this version of FigCraft reads up to {FILE_VERSION}")),
+        None => return Err("not a shortcuts file: `version` is missing".into()),
+    }
+    let Some(entries) = file.get("shortcuts").and_then(Value::as_object) else {
+        return Err("not a shortcuts file: `shortcuts` must map command ids to lists of keys".into());
+    };
+    if entries.len() > MAX_ENTRIES {
+        return Err(format!("a shortcuts file holds at most {MAX_ENTRIES} commands"));
+    }
+    let platform = Platform::current();
+    let mut out = Keys::new();
+    let mut warnings = Vec::new();
+    for (asked, keys) in entries {
+        let Some(id) = command_id(asked) else {
+            warnings.push(format!("`{asked}` is not a command; left out"));
+            continue;
+        };
+        let Some(list) = keys.as_array() else {
+            warnings.push(format!("`{id}`: its keys must be a list; left out"));
+            continue;
+        };
+        let context = KEYS.iter().find(|b| b.id == id).map_or(Context::Canvas, |b| b.context);
+        let mut own: Vec<String> = Vec::new();
+        for k in list {
+            let text = k.as_str().unwrap_or_default();
+            let Some(key) = canonical(text) else {
+                warnings.push(format!("`{id}`: `{text}` is not a key; left out"));
+                continue;
+            };
+            if reserved(&key) {
+                warnings.push(format!("`{id}`: `{key}` stays with the canvas and the panels; left out"));
+                continue;
+            }
+            let shared = out.iter().find(|(other, keys)| {
+                let theirs = KEYS.iter().find(|b| b.id == other.as_str()).map_or(Context::Canvas, |b| b.context);
+                overlap(theirs, context) && keys.iter().any(|x| same_chord(x, &key, platform))
+            });
+            if let Some((other, _)) = shared {
+                warnings.push(format!("`{id}`: `{key}` is already `{other}`'s in this file; left out"));
+                continue;
+            }
+            if own.contains(&key) {
+                continue;
+            }
+            if own.len() == MAX_KEYS {
+                warnings.push(format!("`{id}`: a command takes at most {MAX_KEYS} keys; `{key}` left out"));
+            } else {
+                own.push(key);
+            }
+        }
+        // A command whose keys were all left out keeps its defaults, rather than losing them.
+        if list.is_empty() || !own.is_empty() {
+            out.insert(id.to_string(), own);
+        }
+    }
+    Ok((out, warnings))
+}
+
+/// `pref.shortcutsImport`: the keys of a shortcuts file in place of the user's own; a key a
+/// command left alone has by default goes to the file's command.
+fn import(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "pref.shortcutsImport";
+    let (keys, warnings) = read_file(&import_param(p)?).map_err(|e| bad(CMD, e))?;
+    let platform = Platform::current();
+    s.prefs.shortcuts = keys.clone();
+    set_custom(&s.prefs.shortcuts);
+    for (id, own) in &keys {
+        for key in own {
+            for owner in holders(id, key, platform) {
+                let left: Vec<String> = bindings(owner, platform).filter(|k| !same_chord(k, key, platform)).filter_map(canonical).collect();
+                store(s, owner, left);
+            }
+        }
+        // Its own defaults: nothing to keep.
+        if s.prefs.shortcuts.get(id.as_str()).is_some_and(|k| *k == defaults(id, platform)) {
+            s.prefs.shortcuts.remove(id.as_str());
+        }
+    }
+    set_custom(&s.prefs.shortcuts);
+    s.prefs_unsaved = true;
+    Ok(json!({"shortcuts": s.prefs.shortcuts.len(), "warnings": warnings}))
+}
+
 pub(crate) fn specs() -> Vec<CommandSpec> {
     vec![
         spec!(
@@ -280,6 +441,20 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
                 s.prefs_unsaved |= reset > 0;
                 Ok(json!({"reset": reset}))
             }
+        ),
+        spec!(
+            "pref.shortcutsExport",
+            "Save shortcuts",
+            "{path? (write the file there)}  the keys the user chose, as a shortcuts file ({format: \"figcraft.shortcuts\", version: 1, shortcuts: {command id: [keys]}}, the keymap's notation, [] for a command whose keys were taken away) → {text, shortcuts (how many commands)}, or {path, shortcuts} when written",
+            false,
+            export
+        ),
+        spec!(
+            "pref.shortcutsImport",
+            "Load shortcuts",
+            "{path (a shortcuts file of at most 1 MiB, as pref.shortcutsExport writes it) | shortcuts (the file itself: an object or its JSON text)}  its keys replace the user's own (commands it doesn't name go back to their defaults; a default key it gives to another command is taken from the command that had it) → {shortcuts (how many commands have their own keys now), warnings (entries left out: unknown commands, keys that don't parse or that the canvas keeps, a key two commands share, more than 4 keys)}. A file that isn't a shortcuts file is refused and changes nothing",
+            false,
+            import
         ),
     ]
 }

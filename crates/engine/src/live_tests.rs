@@ -222,7 +222,7 @@ pub(crate) fn relay(script: &Arc<Mutex<Script>>, server: &mut Server, from: u32)
     out
 }
 
-fn viewport(page: NodeId, x: f64, y: f64, w: f64, h: f64) -> Presence {
+pub(crate) fn viewport(page: NodeId, x: f64, y: f64, w: f64, h: f64) -> Presence {
     Presence { viewport: Some((page, x, y, w, h)), ..Presence::default() }
 }
 

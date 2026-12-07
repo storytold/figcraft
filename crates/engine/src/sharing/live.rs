@@ -77,13 +77,16 @@ pub use types::{
     SharedLink, Status, TOO_LARGE_TO_JOIN, Upload, Via, WayIn, WebPage, join_target, parse_color,
 };
 
-/// The view a follow last applied: any other view means the user moved.
+/// The view a follow last applied, and the canvas size it was fitted to: any other view means the
+/// user moved; another size (the canvas got its first size, or the window was resized) fits it again.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FollowedView {
     page: NodeId,
     cx: f64,
     cy: f64,
     zoom: f64,
+    vw: f64,
+    vh: f64,
 }
 
 /// One live session (see the module docs): a document's, or a join on its way to its own tab.
@@ -160,6 +163,8 @@ pub struct Live {
     unconfirmed_since: Option<web_time::Instant>,
     /// A publish stopped before the server had the file: its failure is the upload's.
     publish_failed: bool,
+    /// The layer the join link named (`&node=`): the file opens on it when it first arrives.
+    open_on: Option<NodeId>,
 }
 
 /// What's kept of a session you joined once it can't go on by itself. The tab stays yours to work
@@ -345,6 +350,9 @@ pub struct Lives {
     /// Recovery copies of your online files waiting for their file to arrive from its server
     /// (`collab.recoverFile`).
     pub(crate) recovering: Vec<crate::online::Recovering>,
+    /// Team library fetches a server's notice asked for that waited for an earlier check to finish
+    /// (sent from [`Session::live_poll`]).
+    pub(crate) library_notices: Vec<(String, LibraryReq)>,
 }
 
 impl Lives {
