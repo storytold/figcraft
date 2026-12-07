@@ -663,13 +663,15 @@ fn standing_cell(ui: &mut Ui, t: &Tokens, r: Rect, id: impl egui::AsIdSalt, acti
     let hit = Rect::from_min_max(pos2(r.min.x, top - STAND_UP), r.max);
     // The pill's clip (it scrolls sideways on a phone), opened upwards for the parts above it and
     // closed a little above its bottom edge, so the tools stand in it. The hit area is clipped too,
-    // so it is opened for the button as well as for the painting.
+    // so it is opened for the button as well as for the painting. The painter is taken while it is
+    // open: a painter's `with_clip_rect` only narrows its clip, never opens it.
     let clip = ui.clip_rect();
     let stand_clip = Rect::from_min_max(pos2(clip.min.x, top - STAND_UP - 1.0), pos2(clip.max.x, r.max.y + 4.0));
     ui.set_clip_rect(stand_clip);
     let resp = ui.interact(hit, ui.scope_id().with(id), Sense::click_and_drag()).on_hover_ui(|ui| {
         ui.label(tip);
     });
+    let painter = ui.painter().clone();
     ui.set_clip_rect(clip);
     a11y::toggle(&resp, tip, active);
     let rise = if active {
@@ -679,7 +681,6 @@ fn standing_cell(ui: &mut Ui, t: &Tokens, r: Rect, id: impl egui::AsIdSalt, acti
     } else {
         STAND_REST
     };
-    let painter = ui.painter().with_clip_rect(stand_clip);
     let (cx, tip_y) = (r.center().x, top - rise);
     let shoulder = tip_y + STAND_TIP;
     let half = STAND_W / 2.0;

@@ -179,3 +179,33 @@ fn draw_modes_standing_tools_widen_the_strip_zoom_keeps_clear_of() {
     let pen = all_buttons(&mut u).into_iter().find(|(l, _)| l == "Pen").expect("the Pen shows").1;
     assert!(f64::from(u.app.canvas.rect.max.y - pen.min.y) <= draw + 0.5, "Pen top {pen:?} under the strip {draw}");
 }
+
+/// The standing tools are painted above the pill, not only reachable there: their pictures are
+/// visible (inside their clip) over the pill's top edge, below the ink bar, in both themes.
+#[test]
+fn draw_modes_standing_tools_are_painted_above_the_pill() {
+    let mut u = Ui::new(Session::new());
+    click(&mut u, "Draw");
+    for (name, theme) in [("light", crate::theme::Tokens::light()), ("dark", crate::theme::Tokens::dark())] {
+        u.app.session.prefs.theme = name.into();
+        u.frame(vec![]);
+        let all = all_buttons(&mut u);
+        assert!(crate::theme::Tokens::get(&u.ctx) == theme, "the theme took");
+        let get = |l: &str| all.iter().find(|(n, _)| n == l).map(|(_, r)| *r).unwrap_or_else(|| panic!("no {l} button"));
+        let (mv, pen, pencil) = (get("Move"), get("Pen"), get("Pencil"));
+        // The pill's top: the Move button sits in its middle, 8 below it.
+        let top = mv.min.y - 8.0;
+        let out = u.frame_output(vec![]);
+        for tool in [pen, pencil] {
+            // Between the tool's own top (the ink bar ends above it) and the pill's top edge, clear
+            // of the pill's shadow, which reaches a few points above that edge.
+            let band = egui::Rect::from_min_max(pos2(tool.min.x, tool.min.y + 1.0), pos2(tool.max.x, top - 4.0));
+            // The tool's own parts: no wider than its button (the canvas's background is behind it).
+            let shown = out.shapes.iter().any(|c| {
+                let b = c.shape.visual_bounding_rect();
+                b.width() <= tool.width() && b.intersect(c.clip_rect).intersects(band)
+            });
+            assert!(shown, "nothing visible above the pill at {band:?}");
+        }
+    }
+}
