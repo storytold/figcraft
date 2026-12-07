@@ -53,13 +53,16 @@ pub struct NetLink {
     libraries: Inbox,
     /// Background library requests are out.
     fetching: Arc<AtomicBool>,
+    /// Wakes the UI: also once background library requests are done, so what waited for them
+    /// (fetches a library notice asked for) goes at once, though the last request said nothing.
+    wake: Waker,
 }
 
 impl NetLink {
     /// `wake` is called (from network threads) whenever something arrives for the UI.
     pub fn new(wake: Waker) -> Self {
         let libraries = Inbox::new(wake.clone());
-        Self { limits: NetLimits::default(), sessions: Sessions::new(wake), guest: |c| c, libraries, fetching: Arc::default() }
+        Self { limits: NetLimits::default(), sessions: Sessions::new(wake.clone()), guest: |c| c, libraries, fetching: Arc::default(), wake }
     }
 
     /// With other transport limits.
@@ -306,7 +309,7 @@ impl LiveLink for NetLink {
         if self.fetching.swap(true, Ordering::SeqCst) {
             return false;
         }
-        let (inbox, fetching, limits) = (self.libraries.clone(), self.fetching.clone(), self.limits);
+        let (inbox, fetching, limits, wake) = (self.libraries.clone(), self.fetching.clone(), self.limits, self.wake.clone());
         let spawned = std::thread::Builder::new().name("library-fetch".into()).spawn(move || {
             for (link, req) in jobs {
                 // A report's answer says nothing about the library (and an older server refuses it).
@@ -319,7 +322,10 @@ impl LiveLink for NetLink {
                     inbox.push(Event::Library { link, reply });
                 }
             }
+            // Done: the UI's next frame may send what waited (the last request may have been a
+            // report, whose answer wakes nothing).
             fetching.store(false, Ordering::SeqCst);
+            wake();
         });
         // A thread that can't start isn't retried at once (the next check tries again).
         if let Err(e) = spawned {

@@ -3,9 +3,14 @@
 //! version without waiting for its next check. Clients that don't read the notice (older apps) are
 //! sent nothing new and keep finding updates by checking.
 
-use figcraft_collab::message::{self, ClientMsg, Hello, PROTOCOL, ServerMsg};
-use figcraft_collab_net::Invite;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use figcraft_collab::message::{self, ClientMsg, Detached, Hello, LibraryReq, PROTOCOL, ServerMsg};
+use figcraft_collab_net::{Invite, NetLink};
 use figcraft_engine::Session;
+use figcraft_engine::live::{LiveLink, Published};
 use serde_json::{Value, json};
 
 use crate::test_util::{Raw, TempDir, config, publish, pump, session};
@@ -41,17 +46,29 @@ fn notices(raw: &mut Raw) -> Vec<(String, u64)> {
     }
 }
 
+/// Ada's design system on the server at `addr`, with its library at version 1: her session, its
+/// Button component's id and the file's links.
+fn design_system(dir: &std::path::Path, addr: std::net::SocketAddr) -> (Session, Value, Published) {
+    let mut a = session("Ada");
+    let f = ex(&mut a, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 40, "name": "Button"}));
+    let button = ex(&mut a, "component.create", json!({"ids": [f["id"]]}))["id"].clone();
+    let lib = publish(&mut a, dir, addr);
+    assert_eq!(ex(&mut a, "library.publishToServer", json!({}))["version"], 1);
+    (a, button, lib)
+}
+
+/// The version of the team library behind `link` that `s` has fetched.
+fn version(s: &Session, link: &str) -> Option<u64> {
+    s.libraries.cached(link).and_then(|l| l.ok()).map(|l| l.manifest.version)
+}
+
 #[test]
 fn a_published_library_is_announced_to_the_files_that_enable_it() {
     let dir = TempDir::new("library-notice");
     let server = crate::start(&config(dir.path())).unwrap();
     let addr = server.addr();
     // Ada's design system, on the server with its library.
-    let mut a = session("Ada");
-    let f = ex(&mut a, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 40, "name": "Button"}));
-    let button = ex(&mut a, "component.create", json!({"ids": [f["id"]]}))["id"].clone();
-    let lib = publish(&mut a, dir.path(), addr);
-    assert_eq!(ex(&mut a, "library.publishToServer", json!({}))["version"], 1);
+    let (mut a, button, lib) = design_system(dir.path(), addr);
 
     // Bo works in a file on the same server that enables it; the server has his edit.
     let mut b = session("Bo");
@@ -62,8 +79,7 @@ fn a_published_library_is_announced_to_the_files_that_enable_it() {
     pump(&mut [&mut b], "the library enabled on the server", |s| {
         s[0].live().client().is_some_and(|c| c.pending() == 0 && c.confirmed().document().libraries.enabled.iter().any(|l| l.id == lid))
     });
-    let version = |s: &Session| s.libraries.cached(&lib.view).and_then(|l| l.ok()).map(|l| l.manifest.version);
-    assert_eq!(version(&b), Some(1));
+    assert_eq!(version(&b, &lib.view), Some(1));
     // Two more people in Bo's file: one with an app that reads notices, one with an older app.
     let mut reads = joined(addr, &file.edit, message::client_version());
     let mut older = joined(addr, &file.edit, "0.1.0 signals hosting".into());
@@ -76,10 +92,59 @@ fn a_published_library_is_announced_to_the_files_that_enable_it() {
     // updates the way the Assets panel does now and then).
     ex(&mut a, "node.set", json!({"id": button, "props": {"fill": "#00ff00"}}));
     assert_eq!(ex(&mut a, "library.publishToServer", json!({}))["version"], 2);
-    pump(&mut [&mut b], "the new version, fetched on the notice", |s| version(s[0]) == Some(2));
+    pump(&mut [&mut b], "the new version, fetched on the notice", |s| version(s[0], &lib.view) == Some(2));
     assert_eq!(ex(&mut b, "library.updates", json!({}))["count"], 1, "the update shows");
 
     assert_eq!(notices(&mut reads), [(lid, 2)], "the notice names the library as the document does");
     assert!(notices(&mut older).is_empty(), "a client that doesn't read notices gets none");
     assert!(notices(&mut unrelated).is_empty(), "a file that doesn't enable the library hears nothing");
+}
+
+/// What an app gets from a server that sends no notices (one from before them, or one that
+/// doesn't hold the file the app is in): nothing tells it of the new version, and the regular
+/// check, as the Assets panel makes now and then, still finds it.
+#[test]
+fn without_a_notice_the_regular_check_finds_the_update() {
+    let dir = TempDir::new("library-no-notice");
+    let server = crate::start(&config(dir.path())).unwrap();
+    let addr = server.addr();
+    let (mut a, button, lib) = design_system(dir.path(), addr);
+    // Bo's file stays on his computer: no live session, so no notice can reach his app.
+    let mut b = session("Bo");
+    let lid = ex(&mut b, "library.add", json!({"path": lib.view}))["id"].as_str().unwrap().to_string();
+    ex(&mut b, "library.place", json!({"library": lid, "component": "Button", "x": 0, "y": 0}));
+    assert!(!b.live().syncing());
+
+    ex(&mut a, "node.set", json!({"id": button, "props": {"fill": "#00ff00"}}));
+    assert_eq!(ex(&mut a, "library.publishToServer", json!({}))["version"], 2);
+    for _ in 0..20 {
+        b.live_poll();
+    }
+    assert_eq!(version(&b, &lib.view), Some(1), "nothing arrives by itself");
+    b.refresh_server_libraries();
+    pump(&mut [&mut b], "the new version, found by the check", |s| version(s[0], &lib.view) == Some(2));
+    assert_eq!(ex(&mut b, "library.updates", json!({}))["count"], 1, "the update shows");
+}
+
+/// A background check whose last request is a report (its answer is never handed to the app)
+/// still wakes the app once it is done, with the way clear for the next: a fetch that a notice
+/// queued behind the check goes out on that frame instead of waiting for some other repaint.
+#[test]
+fn a_background_check_wakes_the_app_once_it_is_done() {
+    let dir = TempDir::new("library-check-wake");
+    let server = crate::start(&config(dir.path())).unwrap();
+    let (_a, _, lib) = design_system(dir.path(), server.addr());
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let w = wakes.clone();
+    let mut net = NetLink::new(Arc::new(move || {
+        w.fetch_add(1, Ordering::SeqCst);
+    }));
+    let report = || vec![(lib.view.clone(), LibraryReq::ReportDetached(Detached::default()))];
+    assert!(net.library_background(report()));
+    let start = Instant::now();
+    while wakes.load(Ordering::SeqCst) == 0 {
+        assert!(start.elapsed() < Duration::from_secs(20), "the app was never woken after the check");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(net.library_background(report()), "once woken, the next check goes out");
 }
