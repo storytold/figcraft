@@ -434,11 +434,16 @@ fn untouched(removed: &[(Side, usize, usize)], chars: [&[char]; 3], sides: [&Tex
     let [o, b, m] = sides;
     let [so, sb, sm] = sides.map(Styles::new);
     let [po, pb, pm] = chars.map(paragraph_of);
-    let para = |t: &TextData, p: &[usize], at: usize| p.get(at).map(|x| t.para_list(*x));
     removed.iter().all(|&(side, i, j)| {
         let (t, st, p) = if side == Side::Branch { (b, &sb, &pb) } else { (m, &sm, &pm) };
-        let kept_para = po.get(i).is_some_and(|x| used.contains(x));
-        style(&so, i).is_some_and(|s| style(st, j) == Some(s)) && (kept_para || para(o, &po, i).is_some_and(|l| para(t, p, j) == Some(l)))
+        // The paragraph the char is in (`after` 0) and, for a line break, the one it starts (1),
+        // which may hold no chars at all (an empty last paragraph).
+        let same_para = |after: usize| match (po.get(i), p.get(j)) {
+            (Some(x), Some(y)) => used.contains(&(x + after)) || o.para_list(x + after) == t.para_list(y + after),
+            _ => false,
+        };
+        let starts = if chars[0].get(i) == Some(&'\n') { 1 } else { 0 };
+        style(&so, i).is_some_and(|s| style(st, j) == Some(s)) && (0..=starts).all(same_para)
     })
 }
 

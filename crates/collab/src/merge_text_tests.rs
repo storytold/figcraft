@@ -135,6 +135,29 @@ fn a_style_field_changed_both_ways_on_the_same_characters_conflicts() {
 }
 
 #[test]
+fn deleting_a_line_break_before_an_empty_paragraph_the_other_side_listed_conflicts() {
+    // "a\n" ends with an empty paragraph. One side deletes the line break, the other makes that
+    // empty paragraph a bullet: either way round, the bullet would be lost, so they conflict.
+    let bullet_last = |d: &mut TextData| {
+        d.paragraphs = vec![ParaList::default(), ParaList { list: ListStyle::Bulleted, ..ParaList::default() }];
+    };
+    for delete_on_branch in [true, false] {
+        let (base, mut branch, mut main, t) = files(TextData::new("a\n"));
+        let (deletes, lists_it) = if delete_on_branch { (&mut branch, &mut main) } else { (&mut main, &mut branch) };
+        replace(deletes, t, "\n", "");
+        edit(lists_it, t, bullet_last);
+        assert_eq!(text(lists_it, t).para_list(1).list, ListStyle::Bulleted);
+        kind_conflict(&base, &branch, &main, t);
+    }
+    // Listing the paragraph that stays still merges.
+    let (base, mut branch, mut main, t) = files(TextData::new("a\n"));
+    replace(&mut branch, t, "\n", "");
+    edit(&mut main, t, |d| d.set_para_lists(0, 1, |p| p.list = ListStyle::Bulleted));
+    let m = merged(&base, &branch, &main, t);
+    assert_eq!((m.characters.as_str(), lists(&m)), ("a", vec![ListStyle::Bulleted]));
+}
+
+#[test]
 fn deleting_characters_the_other_side_restyled_conflicts() {
     // One side deletes or retypes "b", the other makes it 20 px: either way round, the size would
     // be lost with the character, so they conflict.
