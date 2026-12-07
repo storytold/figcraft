@@ -96,6 +96,30 @@ fn a_layer_without_export_settings_can_still_pick_a_layout_in_the_design_panel()
     assert!(export(&shown));
 }
 
+/// Whether the button named `name` is shown, and enabled.
+fn button(u: &mut crate::layers_drag_tests::Ui, name: &str) -> Option<bool> {
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let out = u.frame_output(vec![]);
+    let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    nodes.iter().find(|(_, n)| n.role() == Role::Button && n.label() == Some(name)).map(|(_, n)| !n.is_disabled())
+}
+
+#[test]
+fn a_chosen_layout_disables_the_export_settings_it_overrides() {
+    let mut s = Session::new();
+    let ids = rectangles(&mut s, 1);
+    s.execute("export.add", &json!({"ids": ids})).unwrap();
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    assert_eq!(button(&mut u, "Export settings"), Some(true), "the layers' own settings apply");
+    u.app.ui.export_layout = Some("android");
+    assert_eq!(button(&mut u, "Export settings"), Some(false), "the layout picks its own scales and formats");
+    assert_eq!(button(&mut u, "Export 1 layer"), Some(true));
+    u.app.ui.export_layout = None;
+    assert_eq!(button(&mut u, "Export settings"), Some(true));
+}
+
 #[test]
 fn a_layout_export_past_the_file_limit_says_how_many_layers_it_left_out() {
     // Five PNGs per layer for Android: one export holds 200 layers.

@@ -126,6 +126,12 @@ fn strict_writes_nothing_when_a_drawable_would_change_something() {
     let err = s.execute("file.exportLayers", &p).unwrap_err().to_string();
     assert!(err.contains("drawable/faded.xml"), "names the file: {err}");
     assert!(!dir.exists(), "not even the PNGs before it are written");
+    // A malformed `strict` is refused, not read as false (which would write the lossy drawable).
+    for junk in [json!("treu"), json!("maybe"), json!([]), json!({})] {
+        let p = json!({"ids": [photo, icon], "layout": "android", "dir": dir.to_string_lossy(), "strict": junk});
+        assert!(s.execute("file.exportLayers", &p).is_err(), "{junk}");
+        assert!(!dir.exists(), "{junk}: nothing written");
+    }
     // Without `strict` the warnings come back with the file; `vdCompat` applies to the drawable.
     let r = ex(&mut s, "file.exportLayers", json!({"ids": [icon], "layout": "android"}));
     assert!(r["files"][0]["warnings"].as_array().is_some_and(|w| !w.is_empty()), "{r}");

@@ -406,7 +406,12 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
         ..job.setting.clone()
     };
     // `strict`: nothing is written when an Android Vector Drawable would leave out or change something.
-    if boolean(p, "strict").unwrap_or(false) {
+    // A value that isn't a boolean is refused: read as false, it would turn the check off.
+    let strict = match get(p, "strict") {
+        None | Some(Value::Null) => false,
+        Some(v) => bool_of(v).ok_or_else(|| bad(cmd, "strict: true or false"))?,
+    };
+    if strict {
         let mut lost = Vec::new();
         for job in jobs.iter().filter(|j| j.setting.format == ExportFormat::VectorDrawable) {
             let setting = setting_of(job);

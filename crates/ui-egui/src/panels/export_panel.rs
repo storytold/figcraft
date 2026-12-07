@@ -71,20 +71,28 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, sel: &[NodeId
     }
     let preview_idx_id = Id::unique("export_preview_index");
     let mut preview_idx: usize = ui.data(|d| d.get_temp(preview_idx_id)).unwrap_or(0);
-    for (i, e) in list.iter().enumerate() {
-        if setting_row(app, ui, &ids, i, e, text, doc.color_profile) {
-            preview_idx = i;
+    // An app project layout picks its own scales and formats: the settings and their preview
+    // don't apply while one is chosen, so they are shown disabled.
+    let own_settings = app.ui.export_layout.is_none();
+    ui.add_enabled_ui(own_settings, |ui| {
+        for (i, e) in list.iter().enumerate() {
+            if setting_row(app, ui, &ids, i, e, text, doc.color_profile) {
+                preview_idx = i;
+            }
         }
-    }
-    // The preview and the layers' own export need settings; an app project layout doesn't.
-    if let Some(first) = first {
-        preview(app, ui, doc, first, &list, &mut preview_idx);
-        ui.data_mut(|d| d.insert_temp(preview_idx_id, preview_idx));
-    }
+        // The preview and the layers' own export need settings; an app project layout doesn't.
+        if let Some(first) = first {
+            preview(app, ui, doc, first, &list, &mut preview_idx);
+            ui.data_mut(|d| d.insert_temp(preview_idx_id, preview_idx));
+        }
+    });
     if sel.is_empty() {
         return;
     }
     let layout = layout_row(app, ui);
+    if layout.is_some() && !list.is_empty() {
+        widgets::note(ui, tr("The layout sets the scales and formats: the export settings above don't apply"), t.text_secondary);
+    }
     if layout.is_none() && first.is_none() {
         return;
     }
