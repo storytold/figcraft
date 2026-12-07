@@ -45,6 +45,7 @@ pub const UI_COMMANDS: &[&str] = &[
     "edit.copyAsSvg",
     "edit.copyAsPng",
     "edit.copyLink",
+    "file.copyId",
 ];
 
 /// Dev Mode (the Inspect tab) refuses command `id` from the menus, shortcuts, clipboard, the
@@ -75,6 +76,13 @@ pub fn record_recent(app: &mut FigApp, key: &str) {
 pub(crate) fn copy_link(app: &mut FigApp, id: figcraft_doc::NodeId) {
     app.clipboard_set_text(&id.link());
     app.toast(tr("Link copied"));
+}
+
+/// Put open file `uid`'s link ([`figcraft_engine::Session::file_link`]), which an agent's call
+/// takes as its `document`, on the clipboard and say so (File ▸ Copy file ID, a file tab's menu).
+pub(crate) fn copy_file_id(app: &mut FigApp, uid: u64) {
+    app.clipboard_set_text(&figcraft_engine::Session::file_link(uid));
+    app.toast(tr("File ID copied"));
 }
 
 /// Run a menu, shortcut or palette action by id: actions that need the UI (dialogs, panels, the
@@ -162,6 +170,12 @@ pub fn invoke(app: &mut FigApp, id: &str) {
             // The selected layer's link, else the page's (#2507).
             if let Some(id) = app.session.selection().first().copied().or_else(|| app.session.page().ok()) {
                 copy_link(app, id);
+            }
+        }
+        // The file in front, from the menu or the Actions palette: the keyboard's way to it.
+        "file.copyId" => {
+            if let Ok(uid) = app.session.ds().map(|d| d.uid) {
+                copy_file_id(app, uid);
             }
         }
         "edit.findReplace" => app.ui.find = Some((String::new(), String::new())),
@@ -624,6 +638,10 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                     && let Some(at) = entries.iter().position(|e| e.1 == "component.create")
                 {
                     entries[at] = (tr("Go to main component"), "component.goToMain");
+                }
+                // A component or component set has nothing to create (#892).
+                if app.session.doc().ok().is_some_and(|doc| !figcraft_engine::cmd::component::can_create(doc, &ids)) {
+                    entries.retain(|e| e.1 != "component.create");
                 }
                 // A right-clicked ruler guide (selected, with no layers) can be removed.
                 if !has_sel && app.session.ds().is_ok_and(|d| d.selected_guide().is_some()) {

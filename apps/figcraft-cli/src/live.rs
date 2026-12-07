@@ -1,11 +1,17 @@
-//! `figcraft-cli mcp` with the ArtCraft Launcher's agents switch on (#2740, #2963): each tool call
+//! `figcraft-cli mcp` while the person lets agents use FigCraft (#2740, #2963): without the suite's
+//! `AI-MCP` flag their own choice in FigCraft's Preferences › AI agents (*Let AI agents use this
+//! window*), with it the ArtCraft Launcher's agents switch ([`allowed`]). Each tool call
 //! goes to the open FigCraft window, found through the connection file it publishes and signed in
 //! with the challenge handshake, and otherwise follows *When FigCraft is closed* (start it, a
 //! session without a window, or an error; [`craft_control::agents::Live`] decides, before every
 //! call). The MCP client's configuration holds no port and no token, and the app may start, quit or
-//! move to another port while the client stays connected. A session without a window is confined
-//! to the folders given to the command, or, while the switch lets agents in, the agent folders
-//! (`Documents/ArtCraft/Agents/FigCraft` unless the person picked their own in Preferences).
+//! move to another port while the client stays connected. The command needs both automation roots,
+//! as every route does (rule 18): a session without a window is confined to them, and a call goes
+//! to the window only while the folders it confines this connection to lie inside them: the agent
+//! folders (`Documents/ArtCraft/Agents/FigCraft` unless the person picked their own in
+//! Preferences), or the roots the app was started with. Every call carries the command's roots
+//! ([`Attached::within`]) and the window checks them with the roots it then runs that call under
+//! (`figcraft_engine::file_access::lies_within`), so nothing changes between the check and the run.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -65,20 +71,31 @@ fn utc(secs: u64) -> String {
 /// The file the app keeps its preferences in, in its settings folder (`apps/figcraft/src/services.rs`).
 const STATE_FILE: &str = "state.json";
 
-/// The agent settings saved in `dir` (the app's `prefs.agents`, set in Preferences); the defaults
-/// when nothing is saved or the file can't be read: the CLI doesn't fail over the app's settings.
-pub fn agent_settings(dir: &Path) -> AgentSettings {
-    std::fs::read_to_string(dir.join(STATE_FILE))
+/// What the app saved in `dir`, read once: the person's own consent (`prefs.connectAgents`, read
+/// with [`figcraft_engine::agents_consent`]: off unless saved as true) and the agent settings
+/// (`prefs.agents`, set in Preferences). Off and the defaults when nothing is saved or the file
+/// can't be read: the CLI doesn't fail over the app's settings.
+pub fn saved(dir: &Path) -> (bool, AgentSettings) {
+    let prefs = std::fs::read_to_string(dir.join(STATE_FILE))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|state| serde_json::from_value(state.get("prefs")?.get("agents")?.clone()).ok())
-        .unwrap_or_default()
+        .and_then(|mut state| state.get_mut("prefs").map(Value::take))
+        .unwrap_or(Value::Null);
+    let consent = figcraft_engine::agents_consent(prefs.get("connectAgents").and_then(Value::as_bool));
+    let settings = prefs.get("agents").and_then(|a| serde_json::from_value(a.clone()).ok()).unwrap_or_default();
+    (consent, settings)
 }
 
-/// Whether the launcher's switch lets agents use FigCraft now. FigCraft has no consent of its own
-/// from before the switch.
-pub fn launcher_allows() -> bool {
-    agents::agents_allowed(agents::mcp_flag(), agents::launcher_allows(LAUNCHER_APP_ID), false)
+/// Whether agents may use FigCraft now, given the person's own `consent` saved in the app
+/// ([`saved`]): with the suite's `AI-MCP` flag the launcher's switch decides, without it that
+/// consent, the same rule the window follows.
+pub fn allows(consent: bool) -> bool {
+    agents::agents_allowed(agents::mcp_flag(), agents::launcher_allows(LAUNCHER_APP_ID), consent)
+}
+
+/// [`allows`] with the consent saved in the settings folder `dir`.
+pub fn allowed(dir: &Path) -> bool {
+    allows(saved(dir).0)
 }
 
 type WindowRoute = Arc<Mutex<Attached>>;
@@ -109,6 +126,9 @@ fn session(folders: &HeadlessFolders, more_write: &[PathBuf], servers: &[String]
 pub struct Options {
     /// The app's settings folder, where its connection file is.
     pub config_dir: PathBuf,
+    /// The automation roots the command was given, checked: every window call carries them, and the
+    /// window runs it only while the folders it confines it to lie inside them ([`Attached::within`]).
+    pub roots: Roots,
     /// `--automation-read-root`.
     pub read_roots: Vec<PathBuf>,
     /// `--automation-write-root`.
@@ -122,8 +142,27 @@ pub struct Options {
     /// `--when-closed`: what a call does while agents may use FigCraft but it is closed; `None`:
     /// the app's *When FigCraft is closed* setting.
     pub when_closed: Option<WhenAppClosed>,
-    /// What the person allows, read before every call.
-    pub consent: Box<dyn Fn() -> bool + Send + Sync>,
+    /// What the person allows, given their own consent saved in the app ([`saved`], read before
+    /// every call together with the agent settings).
+    pub consent: Box<dyn Fn(bool) -> bool + Send + Sync>,
+}
+
+/// Whether the window `a` signed in to checks the roots each call carries
+/// (`figcraft_engine::file_access::WITHIN_PROBE`); a window from before that gets no call.
+fn checks_within(a: &mut Attached) -> Result<(), String> {
+    let older = || {
+        format!(
+            "the open {APP_NAME} window is older than figcraft-cli and can't keep calls inside the automation roots; update {APP_NAME}, or start `mcp` with --headless"
+        )
+    };
+    match a.call(figcraft_engine::file_access::WITHIN_PROBE, serde_json::json!({})) {
+        Ok(answer) if answer["within"] == true => Ok(()),
+        Ok(_) => Err(older()),
+        // What an app from before the request answers (`control.rs`); anything else is the
+        // connection's own failure, said as it is.
+        Err(e) if e.starts_with("unknown method") => Err(older()),
+        Err(e) => Err(format!("can't reach the {APP_NAME} window: {e}")),
+    }
 }
 
 /// The MCP backend that routes each call ([`Options`]).
@@ -133,17 +172,22 @@ pub struct LiveBackend {
 
 impl LiveBackend {
     pub fn new(o: Options) -> Self {
-        let Options { config_dir, read_roots, write_roots, servers, timeout, launch, when_closed, consent } = o;
+        let Options { config_dir, roots, read_roots, write_roots, servers, timeout, launch, when_closed, consent } = o;
         let write_root = write_roots.first().cloned();
         let default_folder = agents::default_folder(APP_NAME);
         let headless_default = default_folder.clone();
         let mut cfg = LiveConfig::new(
             APP_NAME,
             config_dir,
-            move |dir: &Path| Consent::new(consent(), agent_settings(dir)),
+            move |dir: &Path| {
+                let (saved_consent, settings) = saved(dir);
+                Consent::new(consent(saved_consent), settings)
+            },
             move |w: &Window| {
-                let a =
+                let mut a =
                     Attached::signed_in(&w.addr(), w.token.clone()).map_err(|e| format!("can't reach the FigCraft window at {}: {e}", w.addr()))?;
+                checks_within(&mut a)?;
+                let a = a.within(&roots);
                 let a = match timeout {
                     Some(t) => a.with_timeout(t).map_err(|e| format!("can't reach the FigCraft window at {}: {e}", w.addr()))?,
                     None => a,
@@ -184,7 +228,7 @@ impl Backend for LiveBackend {
     }
 
     fn describe(&self) -> String {
-        "the open FigCraft window while the ArtCraft Launcher lets agents use it, otherwise headless".into()
+        "the open FigCraft window while agents may use it, otherwise headless".into()
     }
 
     fn render_png(&mut self, ids: &[u64], scale: f64) -> Result<Vec<u8>, String> {

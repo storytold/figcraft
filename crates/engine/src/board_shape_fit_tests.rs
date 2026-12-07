@@ -297,3 +297,94 @@ fn a_resize_close_to_the_fitted_height_is_still_the_height_given() {
     write(&mut s, text, "short");
     assert_eq!(node(&s, sh).height, given, "the shape keeps the height it was given, not the one before");
 }
+
+#[test]
+fn a_resize_a_little_below_the_text_is_kept_too() {
+    let mut s = board();
+    let (sh, text) = shape(&mut s, "rectangle");
+    fill(&mut s, text);
+    let given = node(&s, sh).height - 0.25;
+    s.execute("node.set", &json!({"id": sh, "props": {"height": given}})).unwrap();
+    assert_eq!(node(&s, sh).height, given, "a quarter below what the text needs is still the height given");
+    assert!(cut(&s, sh), "the text is cut off");
+    fill(&mut s, text);
+    assert_eq!(node(&s, sh).height, given, "typing doesn't grow it");
+}
+
+#[test]
+fn a_height_set_to_the_one_a_grown_shape_has_is_the_one_it_keeps() {
+    let mut s = board();
+    let (sh, text) = shape(&mut s, "rectangle");
+    fill(&mut s, text);
+    let grown = node(&s, sh).height;
+    assert_eq!(set_height(&s, sh), Some(80.0));
+    s.execute("node.set", &json!({"id": sh, "props": {"height": grown}})).unwrap();
+    assert_eq!(node(&s, sh).height, grown);
+    assert_eq!(set_height(&s, sh), None, "the height set is the one given now");
+    write(&mut s, text, "short");
+    assert_eq!(node(&s, sh).height, grown, "it doesn't shrink below the height set");
+    assert!(!cut(&s, sh));
+}
+
+#[test]
+fn changing_the_outline_back_and_forth_leaves_the_shape_where_it_was_given() {
+    let mut s = board();
+    let (sh, text) = shape(&mut s, "rectangle");
+    s.execute("node.set", &json!({"id": sh, "props": {"x": 13.7, "y": 21.3}})).unwrap();
+    let given = bounds(&s, sh);
+    fill(&mut s, text);
+    let rect = bounds(&s, sh);
+    assert_eq!(rect.y0, given.y0, "a rectangle grows down");
+    let restyle = |s: &mut Session, kind: &str| {
+        s.execute("board.setStyle", &json!({"ids": [sh], "shape": kind})).unwrap();
+        bounds(s, sh)
+    };
+    let diamond = restyle(&mut s, "diamond");
+    assert!((diamond.center().y - given.center().y).abs() < 1e-6, "a diamond grows about the given box's centre: {diamond:?}");
+    for round in 0..4 {
+        assert_eq!(restyle(&mut s, "rectangle"), rect, "round {round}: the rectangle is where it was");
+        assert_eq!(restyle(&mut s, "diamond"), diamond, "round {round}: the diamond is where it was");
+    }
+    write(&mut s, text, "short");
+    assert_eq!(bounds(&s, sh), given, "and it shrinks back to exactly the box it was given");
+}
+
+#[test]
+fn text_set_to_truncate_is_left_as_it_is() {
+    let mut s = board();
+    let (sh, text) = shape(&mut s, "rectangle");
+    s.execute("node.set", &json!({"id": text, "props": {"textAutoResize": "truncate"}})).unwrap();
+    fill(&mut s, text);
+    let truncates = |s: &Session| node(s, text).kind.text().unwrap().auto_resize == TextAutoResize::Truncate;
+    assert!(truncates(&s), "the text still truncates");
+    assert_eq!(node(&s, sh).height, 80.0, "and the shape doesn't grow for it");
+    s.execute("node.set", &json!({"id": sh, "props": {"width": 240}})).unwrap();
+    assert!(truncates(&s), "a resize keeps it");
+    assert!(!cut(&s, sh), "it isn't cut off by the shape");
+}
+
+#[test]
+fn a_shape_whose_width_an_auto_layout_changes_fits_its_text_at_that_width() {
+    const WORDS: &str = "Several words that wrap onto more lines the narrower the shape is";
+    let mut s = board();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 480, "height": 600})).unwrap(), "id");
+    let r = s.execute("board.shape", &json!({"x": 0, "y": 0, "width": 160, "height": 80, "shape": "rectangle", "parent": f})).unwrap();
+    let (sh, text) = (id(&r, "id"), id(&r, "text"));
+    s.execute("layout.add", &json!({"ids": [f]})).unwrap();
+    s.execute("node.set", &json!({"id": f, "props": {"layoutMode": "vertical", "sizingH": "fixed", "width": 480, "padding": 0}})).unwrap();
+    s.execute("node.set", &json!({"id": sh, "props": {"sizingH": "fill"}})).unwrap();
+    s.execute("node.set", &json!({"id": text, "props": {"characters": WORDS, "fontSize": 24}})).unwrap();
+    assert_eq!(node(&s, sh).width, 480.0, "the layout makes it as wide as the frame");
+    let wide = node(&s, sh).height;
+    // The same text in a shape made 120 wide: the height the narrow one needs (with the fonts at
+    // hand; without them every width needs the same).
+    let r = s.execute("board.shape", &json!({"x": 600, "y": 0, "width": 120, "height": 80, "shape": "rectangle"})).unwrap();
+    s.execute("node.set", &json!({"id": id(&r, "text"), "props": {"characters": WORDS, "fontSize": 24}})).unwrap();
+    let narrow = node(&s, id(&r, "id")).height;
+    s.execute("node.set", &json!({"id": f, "props": {"width": 120}})).unwrap();
+    assert_eq!(node(&s, sh).width, 120.0, "the layout narrows it");
+    assert_eq!(node(&s, sh).height, narrow, "and it fits its text at that width");
+    assert!(text_inside(&s, sh, text));
+    s.execute("node.set", &json!({"id": f, "props": {"width": 480}})).unwrap();
+    assert_eq!(node(&s, sh).height, wide, "wider again, it shrinks back");
+}

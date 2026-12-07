@@ -250,6 +250,8 @@ mod live_join_tests;
 #[cfg(test)]
 mod live_joining_tests;
 #[cfg(test)]
+mod live_layer_link_tests;
+#[cfg(test)]
 mod live_publish_to_tests;
 #[cfg(test)]
 mod live_server_tests;
@@ -275,6 +277,8 @@ mod menu_input_tests;
 mod menu_overflow_tests;
 #[cfg(test)]
 mod menu_scroll_tests;
+#[cfg(test)]
+mod mind_map_handle_ui_tests;
 #[cfg(test)]
 mod mirror_tests;
 #[cfg(test)]
@@ -376,6 +380,8 @@ mod selection_colors_tests;
 #[cfg(test)]
 mod server_files_tests;
 #[cfg(test)]
+mod shortcut_file_tests;
+#[cfg(test)]
 mod shortcut_keys_tests;
 #[cfg(test)]
 mod shortcut_rebind_tests;
@@ -391,6 +397,8 @@ mod stroke_settings_tests;
 mod style_folder_rename_tests;
 #[cfg(test)]
 mod style_props_tests;
+#[cfg(test)]
+mod tab_copy_id_tests;
 #[cfg(test)]
 mod table_paste_tests;
 #[cfg(test)]
@@ -415,6 +423,8 @@ mod unconnected_library_tests;
 mod usage_summary_tests;
 #[cfg(test)]
 mod variable_picker_tests;
+#[cfg(test)]
+mod variables_drag_tests;
 #[cfg(test)]
 mod variables_export_ui_tests;
 #[cfg(test)]
@@ -475,6 +485,7 @@ pub use canvas::guides;
 pub use canvas::handles;
 pub use canvas::live_text;
 pub use canvas::measure_overlay;
+pub use canvas::mind_handles;
 pub use canvas::proto_canvas;
 pub use canvas::render_worker;
 use canvas::selection_spacing;
@@ -1094,6 +1105,12 @@ pub struct FigApp {
     pub(crate) control_input_roots: Option<Arc<figcraft_engine::file_access::Roots>>,
     /// Those roots while a frame applies the batch ([`windows::guard`] confines it to them).
     pub(crate) applied_roots: Option<Arc<figcraft_engine::file_access::Roots>>,
+    /// For each viewport, the number of its frames after one that applied a control-channel pointer
+    /// press or release: egui may finish that click a frame later (a press and release in one
+    /// batch), so these frames of that viewport still count as automation ([`windows::guard`]) and
+    /// nothing only the person may choose can be ticked by it. One entry per viewport, so a
+    /// simulated click in another window neither replaces nor ends this one's.
+    pub(crate) synthetic_tails: Vec<(egui::ViewportId, u8)>,
     /// The viewport whose batch this frame took into its raw input (`applied_input`/`applied_acks`).
     pub(crate) applied_frame: Option<egui::ViewportId>,
     /// Monotonic time for background work and capture deadlines.
