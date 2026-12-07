@@ -184,6 +184,19 @@ fn groups_for(app: &FigApp, board: bool) -> &'static [Group] {
     }
 }
 
+/// The top of what the toolbar covers on the canvas: the pill's top edge, or with the main
+/// toolbar's standing drawing tools shown (Draw mode), the top of the room they take above it.
+pub(crate) fn covered_top(app: &FigApp) -> f32 {
+    let pill = pill_rect(app.canvas.rect, 0.0);
+    // The main toolbar is shown unless the file is read only, or vector edit or the shape builder
+    // swaps it for their own pills (see `show`).
+    let main = app.session.active_read_only().is_none()
+        && app.session.ds().ok().is_none_or(|d| d.vector_edit.is_none())
+        && app.session.tool.tool != ToolId::ShapeBuilder;
+    let board = app.session.doc().is_ok_and(figcraft_engine::board::is_board);
+    if main && groups_for(app, board).iter().any(|g| g.stand) { stand_rect(pill).min.y } else { pill.min.y }
+}
+
 /// The main toolbar pill's width for the active file: the Actions palette matches it so the two
 /// read as one bar.
 pub(crate) fn bar_width(app: &FigApp) -> f32 {
@@ -208,7 +221,7 @@ fn main_toolbar(app: &mut FigApp, ui: &mut Ui, canvas: Rect, t: &Tokens, board: 
     let width = main_width(groups, board);
     let rect = pill(ui, &mut app.ui.nav, canvas, width, t);
     let cy = rect.center().y;
-    let scroll = pill_scroll(ui, rect, width);
+    let scroll = pill_scroll(ui, rect, width, groups);
     let outer_clip = ui.clip_rect();
     ui.set_clip_rect(rect.intersect(outer_clip));
     let mut x = rect.min.x + PAD - scroll;
@@ -237,13 +250,16 @@ fn main_toolbar(app: &mut FigApp, ui: &mut Ui, canvas: Rect, t: &Tokens, board: 
 }
 
 /// How far the buttons of a pill `width` wide drawn at `rect` are scrolled: wider than the pill (a
-/// phone), they slide sideways under a drag or the wheel.
-fn pill_scroll(ui: &Ui, rect: Rect, width: f32) -> f32 {
+/// phone), they slide sideways under a drag or the wheel. `groups`' standing tools take drags of
+/// their own (so one doesn't reach the canvas): a drag that starts on one slides them too.
+fn pill_scroll(ui: &Ui, rect: Rect, width: f32, groups: &[Group]) -> f32 {
     let scroll_id = ui.scope_id().with("tb_scroll");
     let max_scroll = (width - rect.width()).max(0.0);
     let mut scroll = 0.0;
     if max_scroll > 0.0 {
-        let drag = ui.ctx().read_response(ui.scope_id().with("pill")).map_or(0.0, |r| r.drag_delta().x);
+        let dragged = |id: egui::Id| ui.ctx().read_response(id).map_or(0.0, |r| r.drag_delta().x);
+        let stands: f32 = groups.iter().filter(|g| g.stand).map(|g| dragged(ui.scope_id().with(("tool", g.key)))).sum();
+        let drag = dragged(ui.scope_id().with("pill")) + stands;
         let wheel = if ui.rect_contains_pointer(rect) { ui.input(|i| i.smooth_scroll_delta.x + i.smooth_scroll_delta.y) } else { 0.0 };
         scroll = (ui.data(|d| d.get_temp::<f32>(scroll_id)).unwrap_or(0.0) - drag - wheel).clamp(0.0, max_scroll);
     }
@@ -626,6 +642,12 @@ const STAND_UP: f32 = 20.0;
 const STAND_W: f32 = 12.0;
 const STAND_TIP: f32 = 13.0;
 
+/// A standing tool's outline: the accent when chosen, else the secondary icon colour, which reads
+/// against the pill as a control's edge should (3:1) where the body's own fill is faint.
+pub(crate) fn stand_edge(t: &Tokens, active: bool) -> Color32 {
+    if active { t.accent } else { t.icon_secondary }
+}
+
 /// The pill at `pill` with the room its standing tools take above it.
 fn stand_rect(pill: Rect) -> Rect {
     Rect::from_min_max(pos2(pill.min.x, pill.min.y - STAND_UP), pill.max)
@@ -661,7 +683,7 @@ fn standing_cell(ui: &mut Ui, t: &Tokens, r: Rect, id: impl egui::AsIdSalt, acti
     let (cx, tip_y) = (r.center().x, top - rise);
     let shoulder = tip_y + STAND_TIP;
     let half = STAND_W / 2.0;
-    let edge = Stroke::new(1.0, if active { t.accent } else { t.border_strong });
+    let edge = Stroke::new(1.0, stand_edge(t, active));
     let body = Rect::from_min_max(pos2(cx - half, shoulder), pos2(cx + half, r.max.y + 8.0));
     painter.rect_filled(body, CornerRadius::ZERO, if active { t.accent } else { t.field });
     painter.rect_stroke(body, CornerRadius::ZERO, edge, StrokeKind::Inside);

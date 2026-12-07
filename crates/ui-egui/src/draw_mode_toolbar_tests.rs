@@ -129,3 +129,53 @@ fn the_pencil_chosen_in_design_mode_stays_in_design_mode() {
     click(&mut u, "Prototype");
     assert!(!u.app.ui.draw_mode);
 }
+
+/// An unchosen standing tool's outline reads against the pill as a control's edge should (3:1),
+/// in both themes: its body's fill is close to the pill's own.
+#[test]
+fn an_unchosen_standing_tool_outline_reads_against_the_pill() {
+    let color = |x: egui::Color32| figcraft_color::Color::from_rgba8(x.r(), x.g(), x.b(), 255);
+    for t in [crate::theme::Tokens::light(), crate::theme::Tokens::dark()] {
+        let ratio = color(crate::toolbar::stand_edge(&t, false)).contrast(color(t.panel));
+        assert!(ratio >= 3.0, "outline contrast {ratio:.2}:1");
+    }
+}
+
+/// On a canvas narrower than Draw mode's toolbar, a swipe that starts on a standing tool slides
+/// the toolbar as one on any other button does, without picking the tool or drawing.
+#[test]
+fn a_swipe_starting_on_a_standing_tool_scrolls_a_narrow_toolbar() {
+    let mut u = Ui::new(Session::new());
+    click(&mut u, "Draw");
+    u.screen = egui::vec2(800.0, 900.0);
+    u.frame(vec![]);
+    u.frame(vec![]);
+    assert!(crate::toolbar::bar_width(&u.app) > u.app.canvas.rect.width(), "the toolbar overflows the canvas");
+    let pen = find(&mut u, "Pen").expect("the Pen shows").0;
+    let to = pen - egui::vec2(80.0, 0.0);
+    u.drag_to(pen, to);
+    u.button(to, false);
+    u.frame(vec![]);
+    let after = find(&mut u, "Pen").expect("the Pen still shows").0;
+    assert!(after.x < pen.x, "the toolbar slid: Pen at {} before, {} after", pen.x, after.x);
+    assert_eq!(u.app.session.tool.tool, ToolId::Pencil, "the swipe picked nothing");
+    let layers = u.app.session.doc().unwrap().node(u.app.session.page().unwrap()).unwrap().children.len();
+    assert_eq!(layers, 0, "the swipe drew nothing");
+}
+
+/// Zoom to selection keeps clear of Draw mode's standing tools, which reach above the pill.
+#[test]
+fn draw_modes_standing_tools_widen_the_strip_zoom_keeps_clear_of() {
+    let mut u = Ui::new(Session::new());
+    let inset = |u: &mut Ui| {
+        u.frame(vec![]);
+        u.app.session.ds().unwrap().view.bottom_inset
+    };
+    let design = inset(&mut u);
+    click(&mut u, "Draw");
+    let draw = inset(&mut u);
+    assert!(draw > design, "Draw {draw} vs Design {design}");
+    // The top of the strip is above the standing tools' tallest point.
+    let pen = all_buttons(&mut u).into_iter().find(|(l, _)| l == "Pen").expect("the Pen shows").1;
+    assert!(f64::from(u.app.canvas.rect.max.y - pen.min.y) <= draw + 0.5, "Pen top {pen:?} under the strip {draw}");
+}
