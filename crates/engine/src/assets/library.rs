@@ -1640,17 +1640,23 @@ fn link_waiting(doc: &mut Document, pasted: &BTreeSet<NodeId>) {
         })
         .filter(|(i, _)| !inside_instance(doc, *i))
         .collect();
-    let mut linked = BTreeSet::new();
+    let mut linked = Vec::new();
     for (inst, main) in found {
         if let Ok(n) = doc.get_mut(inst)
             && let NodeKind::Instance { component, .. } = &mut n.kind
         {
             *component = main;
-            linked.insert(inst);
+            linked.push(inst);
         }
     }
-    if !linked.is_empty() {
-        crate::library_relink::settle_linked(doc, &linked);
+    // Each keeps its look against its new main, innermost first (as when a file is opened). Only
+    // `source` and overrides change here: the edit's normalising rebuilds the instances from their
+    // mains afterwards, as for a swap, so layers the main has in another order or that one side
+    // lacks are taken over from the main there.
+    linked.sort_by_key(|i| std::cmp::Reverse(doc.ancestors(*i).len()));
+    let mut paths = crate::components::MainPaths::new();
+    for i in linked {
+        crate::components::rebase_instance_with(doc, i, &mut paths);
     }
 }
 

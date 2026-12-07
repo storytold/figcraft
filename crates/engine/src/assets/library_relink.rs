@@ -150,14 +150,6 @@ pub fn relink(doc: &mut Document, lib: &PublishedLibrary, found: Vec<(NodeId, No
         n.plugin_data.remove(FIGMA_MAIN_PROPS);
         linked.insert(frame);
     }
-    settle_linked(doc, &linked);
-    Ok(linked.len())
-}
-
-/// Settle the layers of `linked`, layers just made instances of (or relinked to) a main of `doc`:
-/// each keeps its look against its main, then shows that main as `doc` has it, and the instances of
-/// this file's mains holding one follow it.
-pub(crate) fn settle_linked(doc: &mut Document, linked: &BTreeSet<NodeId>) {
     // Innermost first, so outer instances settle last (as when a file is opened).
     let mut order: Vec<(usize, NodeId)> = linked.iter().map(|i| (doc.ancestors(*i).len(), *i)).collect();
     order.sort_by_key(|a| std::cmp::Reverse(a.0));
@@ -179,4 +171,5 @@ pub(crate) fn settle_linked(doc: &mut Document, linked: &BTreeSet<NodeId>) {
     for i in outer.iter().copied().chain(followers.into_iter().map(|(_, i)| i)) {
         sync_instance(doc, i);
     }
+    Ok(linked.len())
 }

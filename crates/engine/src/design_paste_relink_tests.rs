@@ -487,6 +487,34 @@ fn pasting_the_main_after_its_instance_relinks_it() {
     s.execute("component.restoreMain", &json!({"id": copy})).expect("the main can be restored again");
 }
 
+/// The names of the layers of `id`, in order.
+fn child_names(s: &Session, id: NodeId) -> Vec<String> {
+    let doc = s.doc().unwrap();
+    doc.node(id).unwrap().children.iter().map(|c| doc.node(*c).unwrap().name.clone()).collect()
+}
+
+#[test]
+fn a_main_pasted_later_with_other_layers_relinks_its_instance() {
+    let mut s = Session::new();
+    // The instance came with a main of two layers; the main pasted later has them swapped and a third.
+    let copy = versioned(&mut s, "F2", &[("Icon", "FRAME"), ("Label", "FRAME")]);
+    let gone = instance_main(&s, copy);
+    let before = child_names(&s, copy);
+    let mut later = page_nodes();
+    later.push(node(20, Some((1, "!")), "SYMBOL", "Button", vec![("size", xy(40.0, 20.0)), ("key", Kv::Str("btn".into()))]));
+    for (i, name) in ["Label", "Icon", "Badge"].iter().enumerate() {
+        later.push(node(21 + i as u64, Some((20, ["!", "\"", "#"][i])), "FRAME", name, vec![("size", xy(10.0, 10.0))]));
+    }
+    let main = ids(&paste(&mut s, html(later, "F1")))[0];
+    assert_eq!(instance_main(&s, copy), main, "the instance shows the main pasted after it");
+    assert_eq!(child_names(&s, copy), child_names(&s, main), "its layers are the main's, in the main's order");
+    assert!(layers_follow(&s, copy, main), "each mirrors its namesake");
+    assert!(s.undo().unwrap());
+    assert!(!s.doc().unwrap().contains(main));
+    assert_eq!(instance_main(&s, copy), gone, "undo brings back the unlinked instance");
+    assert_eq!(child_names(&s, copy), before, "with its own layers");
+}
+
 #[test]
 fn a_main_pasted_later_from_another_file_relinks_only_by_library_key() {
     let mut s = Session::new();
