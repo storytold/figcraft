@@ -237,3 +237,67 @@ fn replacement_text_data_takes_none_of_the_component_runs_axes() {
     assert_eq!(layer_and_run(td), (axes(&[("opsz", 14.0)]), axes(&[("opsz", 14.0)])));
     assert_eq!(td.runs.iter().find(|r| r.start == 2).map(|r| r.style.font_size), Some(30.0));
 }
+
+/// An override row on the path to the main's text 21, with `fields`.
+fn label_row(fields: Fields) -> Kv<'static> {
+    let mut all = vec![("guidPath", object(vec![("guids", Kv::Array(vec![guid(21)]))]))];
+    all.extend(fields);
+    object(all)
+}
+
+/// Text data "abcd" whose run 5 sets `opsz` to `opsz`.
+fn run_data(opsz: f32) -> (&'static str, Kv<'static>) {
+    let row = object(vec![("styleID", Kv::Uint(5)), variations(vec![axis(tag(b"opsz"), opsz)])]);
+    let data = object(vec![
+        ("characters", Kv::Str("abcd".into())),
+        ("characterStyleIDs", Kv::Array(vec![Kv::Uint(0), Kv::Uint(0), Kv::Uint(5), Kv::Uint(5)])),
+        ("styleOverrideTable", Kv::Array(vec![row])),
+    ]);
+    ("textData", data)
+}
+
+/// The layer and run axes of main 20's text in an instance holding override `rows`.
+fn copy_axes(rows: Vec<Kv<'static>>) -> (BTreeMap<String, f64>, BTreeMap<String, f64>) {
+    let main_axes = vec![variations(vec![axis(tag(b"opsz"), 14.0)])];
+    let main_run = vec![variations(vec![axis(tag(b"opsz"), 30.0)])];
+    let value = rest(vec![
+        node(20, "SYMBOL", "Main", 2, vec![]),
+        text(21, "Label", 20, main_axes, main_run),
+        node(30, "INSTANCE", "Inst", 2, vec![("symbolData", object(vec![("symbolID", guid(20)), ("symbolOverrides", Kv::Array(rows))]))]),
+    ]);
+    let doc = import(&value);
+    let inst = doc.nodes().find(|n| n.name == "Inst").unwrap().id;
+    let label = doc.nodes().find(|n| n.name == "Label" && n.parent == Some(inst)).unwrap();
+    layer_and_run(label.kind.text().unwrap())
+}
+
+#[test]
+fn a_row_restating_a_nested_level_loses_to_the_instances_own_axes() {
+    let nested = |fields: Fields| {
+        let mut fields = fields;
+        fields.push(("overrideLevel", Kv::Int(1)));
+        label_row(fields)
+    };
+    // The own row first on the wire, the restated nested level after it; and the other way round.
+    let own_first = vec![
+        label_row(vec![variations(vec![axis(tag(b"opsz"), 40.0)]), run_data(50.0)]),
+        nested(vec![variations(vec![axis(tag(b"opsz"), 9.0)]), run_data(10.0)]),
+    ];
+    assert_eq!(copy_axes(own_first), (axes(&[("opsz", 40.0)]), axes(&[("opsz", 50.0)])));
+    let nested_first = vec![
+        nested(vec![variations(vec![axis(tag(b"opsz"), 9.0)]), run_data(10.0)]),
+        label_row(vec![variations(vec![axis(tag(b"opsz"), 40.0)]), run_data(50.0)]),
+    ];
+    assert_eq!(copy_axes(nested_first), (axes(&[("opsz", 40.0)]), axes(&[("opsz", 50.0)])));
+    // A nested-level row still applies where the own row sets nothing of its kind.
+    let split = vec![label_row(vec![variations(vec![axis(tag(b"opsz"), 40.0)])]), nested(vec![run_data(10.0)])];
+    assert_eq!(copy_axes(split), (axes(&[("opsz", 40.0)]), axes(&[("opsz", 10.0)])));
+}
+
+#[test]
+fn separate_rows_for_one_path_keep_both_layer_and_run_axes() {
+    let rows = vec![label_row(vec![variations(vec![axis(tag(b"opsz"), 40.0)])]), label_row(vec![run_data(60.0)])];
+    assert_eq!(copy_axes(rows), (axes(&[("opsz", 40.0)]), axes(&[("opsz", 60.0)])));
+    let rows = vec![label_row(vec![run_data(60.0)]), label_row(vec![variations(vec![axis(tag(b"opsz"), 40.0)])])];
+    assert_eq!(copy_axes(rows), (axes(&[("opsz", 40.0)]), axes(&[("opsz", 60.0)])));
+}

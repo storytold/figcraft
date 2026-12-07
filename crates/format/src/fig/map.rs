@@ -159,6 +159,33 @@ impl TextAxes {
     }
 }
 
+/// The axes several override rows for one layer path set, each part (the layer's axes, the text
+/// data with its run axes) from the row with the lowest `overrideLevel` that sets it: the
+/// instance's own row (level 0) beats a row restating a nested instance's level, whatever their
+/// wire order. Among rows of one level the later wins.
+#[derive(Default)]
+struct RowAxes {
+    axes: TextAxes,
+    layer_level: f64,
+    data_level: f64,
+}
+
+impl RowAxes {
+    fn add(&mut self, row: &Kv) {
+        let level = row.get("overrideLevel").and_then(Kv::f64).filter(|l| l.is_finite() && *l >= 0.0).unwrap_or(0.0);
+        let axes = TextAxes::of(row);
+        if axes.layer.is_some() && (self.axes.layer.is_none() || level <= self.layer_level) {
+            self.axes.layer = axes.layer;
+            self.layer_level = level;
+        }
+        if axes.text_data && (!self.axes.text_data || level <= self.data_level) {
+            self.axes.runs = axes.runs;
+            self.axes.text_data = true;
+            self.data_level = level;
+        }
+    }
+}
+
 /// Write the axes text layers set onto their mapped `style.fontVariations`, and each styled run's
 /// onto its `styleOverrideTable` entry; the REST importer reads them from there. An explicit
 /// `opsz` there wins over the one the import takes from the text size; the other axes are kept
@@ -175,17 +202,16 @@ fn font_variations(msg: &Kv, json: &mut Value) {
         if !axes.is_empty() {
             by_id.insert(id.clone(), axes);
         }
+        // Several rows can name one path (a nested level restated next to the instance's own).
+        let mut rows: std::collections::BTreeMap<String, RowAxes> = std::collections::BTreeMap::new();
         for row in n.get("symbolData").and_then(|d| d.get("symbolOverrides")).map(Kv::list).unwrap_or_default() {
-            let axes = TextAxes::of(row);
-            if axes.is_empty() {
-                continue;
-            }
             let path: Option<Vec<String>> =
                 row.get("guidPath").and_then(|p| p.get("guids")).map(Kv::list).unwrap_or_default().iter().map(origin).collect();
             if let Some(path) = path.filter(|p| !p.is_empty()) {
-                by_id.insert(format!("I{id};{}", path.join(";")), axes);
+                rows.entry(format!("I{id};{}", path.join(";"))).or_default().add(row);
             }
         }
+        by_id.extend(rows.into_iter().map(|(key, r)| (key, r.axes)).filter(|(_, axes)| !axes.is_empty()));
     }
     if !by_id.values().any(TextAxes::sets_axes) {
         return;
