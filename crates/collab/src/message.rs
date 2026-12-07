@@ -49,9 +49,14 @@ pub const DESIGN_REVIEW: &str = "design-review";
 /// compressed snapshot instead of `Vec<Change>` (#1819, #2041).
 pub const DELTA_SNAPSHOT: &str = "delta-snapshot";
 
+/// The word a client puts in its [`Hello::client_version`] when it reads
+/// [`ServerMsg::LibraryPublished`]: a server tells only clients that say so about team libraries
+/// published while they are in a file (older ones keep asking now and then).
+pub const LIBRARY_NOTICES: &str = "library-notices";
+
 /// The `client_version` this build announces: its version, then what it reads beyond the protocol.
 pub fn client_version() -> String {
-    format!("{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT}", env!("CARGO_PKG_VERSION"))
+    format!("{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES}", env!("CARGO_PKG_VERSION"))
 }
 
 /// Whether `client_version` announces `word`.
@@ -92,6 +97,11 @@ pub fn reads_branches(client_version: &str) -> bool {
 /// A [`Hello::client_version`] that announces [`DELTA_SNAPSHOT`].
 pub fn reads_delta_snapshot(client_version: &str) -> bool {
     announces(client_version, DELTA_SNAPSHOT)
+}
+
+/// A [`Hello::client_version`] that announces [`LIBRARY_NOTICES`].
+pub fn reads_library_notices(client_version: &str) -> bool {
+    announces(client_version, LIBRARY_NOTICES)
 }
 
 /// Join a file's session.
@@ -1127,6 +1137,14 @@ pub enum ServerMsg {
     Branches(Vec<SharedBranch>),
     /// A shared branch update, sent to clients announcing [`BRANCHES`].
     Branch(Box<BranchEvent>),
+    /// A team library the file enables was published again on this server: `library` is its id
+    /// (the enabled library's, as the document names it) and `version` the one now kept. Sent at
+    /// once to clients announcing [`LIBRARY_NOTICES`], so they fetch it without waiting for their
+    /// next check.
+    LibraryPublished {
+        library: String,
+        version: u64,
+    },
 }
 
 /// (days since 1970-01-01, seconds-of-day, nanos) → (proleptic Gregorian year, the same wall-clock

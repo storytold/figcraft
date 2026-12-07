@@ -350,6 +350,9 @@ pub struct Lives {
     /// Recovery copies of your online files waiting for their file to arrive from its server
     /// (`collab.recoverFile`).
     pub(crate) recovering: Vec<crate::online::Recovering>,
+    /// Team library fetches a server's notice asked for that waited for an earlier check to finish
+    /// (sent from [`Session::live_poll`]).
+    pub(crate) library_notices: Vec<(String, LibraryReq)>,
 }
 
 impl Lives {
