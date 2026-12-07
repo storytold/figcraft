@@ -140,7 +140,7 @@ pub fn styled_rect(width: f64, height: f64, radii: Radii, smoothing: f64, style:
         return path;
     }
     let s = if style.is_round() { bounded(smoothing).clamp(0.0, 1.0) } else { 0.0 };
-    let radii = fit_cuts(w, h, fit_radii(w, h, radii), style);
+    let radii = fit_corner_radii(w, h, radii, style);
     if radii.iter().all(|r| *r <= 0.0) {
         path.move_to((0.0, 0.0));
         path.line_to((w, 0.0));
@@ -196,6 +196,13 @@ pub fn fit_radii(width: f64, height: f64, radii: Radii) -> Radii {
     let scale = |a: f64, b: f64, side: f64| if a + b > side { side / (a + b) } else { 1.0 };
     let (top, right, bottom, left) = (scale(r[0], r[1], w), scale(r[1], r[2], h), scale(r[2], r[3], w), scale(r[3], r[0], h));
     [r[0] * top.min(left), r[1] * top.min(right), r[2] * right.min(bottom), r[3] * bottom.min(left)]
+}
+
+/// The radii `[tl, tr, br, bl]` a `width`×`height` rectangle with corners of `style` draws:
+/// [`fit_radii`], then opposite notches or concave corners scaled down so they don't cross.
+pub fn fit_corner_radii(width: f64, height: f64, radii: Radii, style: CornerStyle) -> Radii {
+    let (w, h) = (bounded(width).max(0.0), bounded(height).max(0.0));
+    fit_cuts(w, h, fit_radii(w, h, radii), style)
 }
 
 /// `fit_radii` output for corners of `style` that reach into the shape far enough to meet the

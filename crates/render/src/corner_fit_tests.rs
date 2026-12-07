@@ -55,6 +55,31 @@ fn clip_and_hit_tests_follow_the_full_corner() {
     assert!(clip_covers(n, Affine::translate((-100.0, -10.0)), (20, 20)));
 }
 
+/// Zoomed out, a shape under a pixel across is splatted by its fill's share of its box: large
+/// opposite notches or concave corners, scaled down to meet, keep the share their outline has
+/// (they were counted at full size, more cut off than the box holds, and the fill vanished).
+#[test]
+fn zoomed_out_large_opposite_cuts_keep_their_ink() {
+    use std::f64::consts::FRAC_PI_4;
+    // Notches 80 → 50 each: half the box is left. Concave 80 → the diagonal's half each.
+    let half_diagonal = 100.0 * std::f64::consts::SQRT_2 / 2.0;
+    for (style, share) in [
+        (figcraft_geom::CornerStyle::Notch, 0.5),
+        (figcraft_geom::CornerStyle::Concave, 1.0 - FRAC_PI_4 * 2.0 * half_diagonal * half_diagonal / 10_000.0),
+    ] {
+        let mut d = Document::new("cuts");
+        let page = d.first_page().unwrap();
+        let r = d.create(page, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 100.0).unwrap();
+        let n = d.get_mut(r).unwrap();
+        (n.fills, n.corners.radii, n.corners.style) = (vec![Paint::solid(Color::BLACK)], [80.0, 0.0, 80.0, 0.0], style);
+        // 0.8 × 0.8 device pixels.
+        let v = View { origin: (-200.0, -200.0), scale: 0.008, width: 6, height: 6 };
+        let pix = crate::render_view(&d, page, &v, &Options { lod: true, background: Some(Color::WHITE), ..Default::default() }).unwrap();
+        let ink: f64 = pix.data().chunks(4).map(|c| f64::from(255 - c[0]) / 255.0).sum();
+        assert!((ink - 0.64 * share).abs() < 0.03, "{style:?}: ink {ink}, want {}", 0.64 * share);
+    }
+}
+
 #[test]
 fn a_stroke_follows_the_full_corner() {
     let (mut d, page, f) = pill();
