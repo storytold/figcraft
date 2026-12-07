@@ -25,9 +25,10 @@ fn join(s: &mut Session, p: &Value) -> Result<Value> {
 /// A join link or code may end with the layer to open on, `<link>&node=<layer id>` (the id the CLI
 /// and the JSON export give, `0:12`, or a layer's link): the link without it, which is all the
 /// server sees, and the layer when the id reads as one (one that doesn't is dropped, and the file
-/// opens as usual).
+/// opens as usual). Only a last `&node=` is the layer: one with other parameters after it is part
+/// of the link, as before, and goes to the server whole.
 fn link_and_layer(typed: &str) -> (&str, Option<NodeId>) {
-    match typed.rsplit_once("&node=") {
+    match typed.rsplit_once("&node=").filter(|(_, layer)| !layer.contains('&')) {
         Some((link, layer)) => (link, layer.parse().ok()),
         None => (typed, None),
     }

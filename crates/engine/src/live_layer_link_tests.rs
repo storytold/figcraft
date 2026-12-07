@@ -60,6 +60,18 @@ fn a_link_with_a_page_opens_on_that_page() {
 }
 
 #[test]
+fn a_node_parameter_before_others_stays_in_the_link() {
+    let (doc, _, layer) = shared();
+    let link = format!("figcraft://join?host=a:1&node={}&file=f&token=t", layer.0);
+    let (mut s, script) = session();
+    let asked = join(&mut s, &script, &doc, &link);
+    assert_eq!(asked, link, "the server gets the whole link, as before");
+    let ds = s.ds().unwrap();
+    assert_eq!(ds.page, doc.first_page().unwrap(), "the file opens as usual");
+    assert!(ds.selection.is_empty());
+}
+
+#[test]
 fn a_link_with_a_divider_opens_the_file_as_usual() {
     let (mut doc, _, _) = shared();
     let divider = doc.add_page("---");
