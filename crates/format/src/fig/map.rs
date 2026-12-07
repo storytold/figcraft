@@ -195,9 +195,19 @@ struct RowAxes {
     data_level: f64,
 }
 
+/// The deepest `overrideLevel` told apart; deeper levels rank as this one, as the shared mapper's.
+const MAX_OVERRIDE_LEVEL: f64 = 256.0;
+
+/// A row's `overrideLevel` as the shared mapper ranks it: a whole number (a fraction is cut off)
+/// from 0 to [`MAX_OVERRIDE_LEVEL`]; a missing, negative or non-finite one is 0.
+fn override_level(row: &Kv) -> f64 {
+    let level = row.get("overrideLevel").and_then(Kv::f64).filter(|l| l.is_finite()).unwrap_or(0.0);
+    level.trunc().clamp(0.0, MAX_OVERRIDE_LEVEL)
+}
+
 impl RowAxes {
     fn add(&mut self, row: &Kv) {
-        let level = row.get("overrideLevel").and_then(Kv::f64).filter(|l| l.is_finite() && *l >= 0.0).unwrap_or(0.0);
+        let level = override_level(row);
         let axes = TextAxes::of(row);
         if axes.layer.is_some() && (self.axes.layer.is_none() || level <= self.layer_level) {
             self.axes.layer = axes.layer;

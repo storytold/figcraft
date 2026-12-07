@@ -391,3 +391,42 @@ fn exported_axes_and_axis_resets_import_back() {
     assert!(titles.iter().any(|(p, v)| *p != copy_parent && *v == axes(&[("opsz", 20.0)])), "{titles:?}");
     assert!(titles.iter().any(|(p, v)| *p == copy_parent && v.is_empty()), "the copy's cleared axes stay cleared: {titles:?}");
 }
+
+/// Override levels rank as the import ranks them for the text it shows: fractions cut off,
+/// negative and non-finite levels as 0, and levels past the deepest told apart as that one. The
+/// layer's axes then always come from the row whose text data is shown.
+#[test]
+fn fractional_and_oversized_override_levels_rank_as_the_text_they_go_with() {
+    // Two rows on the main's text, each setting the layer's axes and its own text data.
+    let shown = |first: Kv<'static>, second: Kv<'static>| {
+        let row = |level: Kv<'static>, opsz: f32, chars: &str| {
+            label_row(vec![("overrideLevel", level), variations(vec![axis(tag(b"opsz"), opsz)]), run_text(opsz, chars)])
+        };
+        let rows = vec![row(first, 11.0, "frst"), row(second, 22.0, "scnd")];
+        let value = rest(vec![
+            node(20, "SYMBOL", "Main", 2, vec![]),
+            text(21, "Label", 20, vec![], vec![]),
+            node(30, "INSTANCE", "Inst", 2, vec![("symbolData", object(vec![("symbolID", guid(20)), ("symbolOverrides", Kv::Array(rows))]))]),
+        ]);
+        let doc = import(&value);
+        let inst = doc.nodes().find(|n| n.name == "Inst").unwrap().id;
+        let td = doc.nodes().find(|n| n.name == "Label" && n.parent == Some(inst)).unwrap().kind.text().unwrap();
+        let opsz = td.style.variations.get("opsz").copied();
+        // The axes go with the text: the first row's 11 with "frst", the second's 22 with "scnd".
+        match td.characters.as_str() {
+            "frst" => assert_eq!(opsz, Some(11.0)),
+            "scnd" => assert_eq!(opsz, Some(22.0)),
+            other => panic!("unexpected text {other}"),
+        }
+        td.characters.clone()
+    };
+    assert_eq!(shown(Kv::Int(0), Kv::Float(0.5)), "scnd", "0.5 ranks as 0, and the later row wins a tie");
+    assert_eq!(shown(Kv::Float(0.5), Kv::Int(0)), "scnd");
+    assert_eq!(shown(Kv::Int(1), Kv::Float(1.9)), "scnd");
+    assert_eq!(shown(Kv::Int(0), Kv::Int(-3)), "scnd", "a negative level ranks as 0");
+    assert_eq!(shown(Kv::Int(5), Kv::Float(f32::INFINITY)), "scnd", "a non-finite level ranks as 0");
+    assert_eq!(shown(Kv::Float(f32::NAN), Kv::Int(5)), "frst");
+    assert_eq!(shown(Kv::Uint(255), Kv::Uint(256)), "frst");
+    assert_eq!(shown(Kv::Uint(256), Kv::Uint(1 << 40)), "scnd", "levels past the deepest rank as one");
+    assert_eq!(shown(Kv::Uint(1 << 40), Kv::Uint(300)), "scnd");
+}
