@@ -387,6 +387,8 @@ impl Presenter {
         let bounds = figcraft_render::export_bounds(doc, id)?;
         let pix = figcraft_render::render_node_at(doc, id, texture_scale(ctx, bounds, px_scale), t)?;
         let img = crate::render_worker::screen_image(&pix, doc.color_profile);
+        #[cfg(test)]
+        self.uploaded.push((Some(id), img.clone()));
         let tex = ctx.load_texture(format!("present-{}", id.0), img, egui::TextureOptions::LINEAR);
         let ft = FrameTex { key, tex, bounds, doc: Some(Arc::new(doc.clone())), fonts, used: tick };
         self.textures.insert(id, ft.clone());

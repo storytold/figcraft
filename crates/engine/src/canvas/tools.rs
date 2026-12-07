@@ -555,10 +555,12 @@ pub(crate) enum Gesture {
     },
     /// Dragging the rotation origin handle (see [`crate::rotation_origin`]).
     Origin,
-    /// The tape tool: laying a strip from `start`, shown as `preview` (the strip's id) meanwhile.
+    /// The tape tool: laying a strip from `start` in document `doc` (its uid), shown as `preview`
+    /// (the strip's id there) meanwhile.
     Tape {
         start: Point,
         preview: Option<NodeId>,
+        doc: u64,
     },
     /// The connector tool: dragging from `from` (pressed at `start`).
     Connect {

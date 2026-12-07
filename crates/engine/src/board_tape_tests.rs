@@ -430,6 +430,85 @@ fn undo_and_redo_during_a_tape_drag_go_through_history_without_the_strip_shown()
     assert!(s.doc().unwrap().node(during).is_some() && tapes(&s).is_empty(), "and redo brings it back");
 }
 
+/// The strip shown by the tape drag under way.
+fn shown(s: &Session) -> NodeId {
+    match s.tool.gesture {
+        crate::tools::Gesture::Tape { preview: Some(p), .. } => p,
+        _ => panic!("a tape drag showing a strip"),
+    }
+}
+
+#[test]
+fn a_tape_drag_ends_in_its_own_document_and_leaves_another_boards_tape_with_the_same_id() {
+    let mut s = board();
+    let first = s.active;
+    // A second board with strips of its own, then back to the first.
+    s.execute("file.newBoard", &json!({"name": "Other"})).unwrap();
+    let (second, other) = (s.active, s.ds().unwrap().uid);
+    for i in 0..3 {
+        s.execute("board.tape", &json!({"x1": 0, "y1": i * 100, "x2": 200, "y2": i * 100})).unwrap();
+    }
+    let theirs = tapes(&s);
+    let other_steps = s.ds().unwrap().history.undo.len();
+    s.execute("doc.switch", &json!({"index": first})).unwrap();
+    s.execute("tool.tape", &json!({})).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Down, 10.0, 10.0, 1.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Move, 300.0, 10.0, 1.0)).unwrap();
+    let p = shown(&s);
+    assert!(theirs.contains(&p), "the strip shown has the id of a strip on the other board: {p:?} in {theirs:?}");
+    let other_steps_now = |s: &Session| s.docs.iter().find(|d| d.uid == other).unwrap().history.undo.len();
+    // Another tab chosen mid-drag: the drag ends on its own board, the other board is untouched.
+    s.execute("doc.switch", &json!({"index": second})).unwrap();
+    assert!(!matches!(s.tool.gesture, crate::tools::Gesture::Tape { .. }));
+    assert_eq!(tapes(&s), theirs, "the other board keeps its strips");
+    s.pointer(&PointerEvent::at(PointerKind::Up, 300.0, 10.0, 1.0)).unwrap();
+    assert_eq!(tapes(&s), theirs, "letting go there lays nothing");
+    assert_eq!(s.ds().unwrap().history.undo.len(), other_steps);
+    s.execute("doc.switch", &json!({"index": first})).unwrap();
+    assert!(tapes(&s).is_empty() && s.ds().unwrap().interaction.is_none(), "the first board has no strip left over");
+    // The shown document changed without a command: letting go ends the drag where it began.
+    s.pointer(&PointerEvent::at(PointerKind::Down, 10.0, 10.0, 1.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Move, 300.0, 10.0, 1.0)).unwrap();
+    assert!(theirs.contains(&shown(&s)));
+    s.active = second;
+    s.pointer(&PointerEvent::at(PointerKind::Up, 300.0, 10.0, 1.0)).unwrap();
+    assert_eq!(tapes(&s), theirs, "the other board keeps its strips and gets none");
+    assert_eq!(other_steps_now(&s), other_steps);
+    s.active = first;
+    assert!(tapes(&s).is_empty() && s.ds().unwrap().interaction.is_none());
+}
+
+#[test]
+fn a_layer_put_inside_the_strip_shown_stays_when_the_strip_goes() {
+    // Moving on, letting go and Escape each take the strip shown away.
+    for end in ["move", "up", "escape"] {
+        let mut s = board();
+        s.execute("tool.tape", &json!({})).unwrap();
+        s.pointer(&PointerEvent::at(PointerKind::Down, 10.0, 10.0, 1.0)).unwrap();
+        s.pointer(&PointerEvent::at(PointerKind::Move, 300.0, 10.0, 1.0)).unwrap();
+        let p = shown(&s);
+        let page = node(&s, p).parent.unwrap();
+        let r = id(&s.execute("shape.rectangle", &json!({"x": 20, "y": 4, "width": 30, "height": 10, "parent": p})).unwrap(), "id");
+        let at = s.doc().unwrap().world_transform(r);
+        match end {
+            "move" => s.pointer(&PointerEvent::at(PointerKind::Move, 320.0, 10.0, 1.0)).unwrap(),
+            "up" => s.pointer(&PointerEvent::at(PointerKind::Up, 300.0, 10.0, 1.0)).unwrap(),
+            _ => s.escape().unwrap(),
+        }
+        let doc = s.doc().unwrap();
+        assert!(doc.node(p).is_none(), "{end}: the strip shown goes");
+        let n = doc.node(r).unwrap_or_else(|| panic!("{end}: the layer put inside stays"));
+        assert_eq!(n.parent, Some(page), "{end}: on the page, where the strip was");
+        assert!((doc.world_transform(r).translation() - at.translation()).hypot() < 1e-6, "{end}: in its place");
+        if end == "move" {
+            assert_eq!(tapes(&s).len(), 1, "a new strip shown");
+            s.pointer(&PointerEvent::at(PointerKind::Up, 320.0, 10.0, 1.0)).unwrap();
+            assert!(s.doc().unwrap().node(r).is_some(), "and still once the strip is laid");
+        }
+        assert!(s.ds().unwrap().interaction.is_none(), "{end}");
+    }
+}
+
 /// A small PNG, base64 as `data` takes it.
 fn picture() -> String {
     use base64::Engine as _;

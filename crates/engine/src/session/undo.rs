@@ -93,7 +93,13 @@ impl Session {
 
     /// Finish a gesture as one undo step (no step if nothing changed).
     pub fn commit_interaction(&mut self) -> Result<()> {
-        let ds = self.ds_mut()?;
+        let uid = self.ds()?.uid;
+        self.commit_interaction_in(uid)
+    }
+
+    /// Finish the gesture of document `uid` (open or not, shown or not) as one undo step.
+    pub(crate) fn commit_interaction_in(&mut self, uid: u64) -> Result<()> {
+        let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return Ok(()) };
         let Some(it) = ds.interaction.take() else { return Ok(()) };
         let (uid, page) = (ds.uid, ds.page);
         ds.revision += 1;

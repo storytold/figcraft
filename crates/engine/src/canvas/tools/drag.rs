@@ -479,7 +479,7 @@ impl Session {
                 });
                 self.tool.overlay.drop_cell = drop_cell;
                 self.tool.overlay.drop_target = drop_target;
-                self.tool.overlay.stamp_target = self.dragged_stamp_target(&placed, page);
+                self.tool.overlay.stamp_target = self.dragged_stamp_target(&placed);
                 self.tool.overlay.cursor = if self.refused(&placed, true) {
                     Cursor::NotAllowed
                 } else if dup {
@@ -581,9 +581,9 @@ impl Session {
                 self.connect_drag(ev, from, start);
                 return Ok(());
             }
-            Gesture::Tape { start, preview } => {
-                let (start, preview) = (*start, *preview);
-                return self.tape_drag(ev, start, preview);
+            Gesture::Tape { start, preview, doc } => {
+                let (start, preview, doc) = (*start, *preview, *doc);
+                return self.tape_drag(ev, start, preview, doc);
             }
             Gesture::InkLasso { points } => {
                 let points = points.clone();

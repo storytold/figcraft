@@ -188,10 +188,10 @@ impl Session {
 
     /// A stamp among the layers `moving` (being dragged): the object it would stick to where it is
     /// now, under its centre (as [`super::settle_stamps`] decides when it is let go).
-    pub(crate) fn dragged_stamp_target(&self, moving: &[NodeId], page: NodeId) -> Option<NodeId> {
+    pub(crate) fn dragged_stamp_target(&self, moving: &[NodeId]) -> Option<NodeId> {
         let doc = self.doc().ok().filter(|d| is_board(d))?;
         let stamp = moving.iter().copied().find(|id| matches!(doc.node(*id).and_then(|n| n.board.as_ref()), Some(BoardItem::Stamp { .. })))?;
-        super::stamp_target(doc, page, doc.world_bounds(stamp)?.center(), Some(stamp))
+        figcraft_doc::stamp_target_of(doc, stamp, doc.world_bounds(stamp)?.center())
     }
 
     /// The pointer moving with the connector tool and no button down: the attach points under it.

@@ -240,12 +240,20 @@ pub(super) fn paint(doc: &mut Document, id: NodeId, color: Color) -> Result<bool
 }
 
 /// Take away the strip `shown` while the tape tool drags (if it is still there and still tape).
+/// Only the strip and its own outline and print go: a layer put inside it meanwhile (a command
+/// run during the drag) moves out to where the strip was, keeping its place on the page.
 fn unshow(doc: &mut Document, shown: Option<NodeId>) -> Result<()> {
-    if let Some(id) = shown
-        && doc.node(id).is_some_and(|n| matches!(n.board, Some(BoardItem::Tape { .. })))
-    {
-        doc.remove(id)?;
+    let Some(id) = shown else { return Ok(()) };
+    let Some(n) = doc.node(id) else { return Ok(()) };
+    let Some(BoardItem::Tape { outline, print, .. }) = n.board else { return Ok(()) };
+    let kept: Vec<NodeId> = n.children.iter().copied().filter(|k| Some(*k) != outline && Some(*k) != print).collect();
+    if let Some(parent) = n.parent {
+        let from = doc.index_in_parent(id).unwrap_or(0);
+        for (at, k) in (from..).zip(kept) {
+            doc.reparent(k, parent, Some(at))?;
+        }
     }
+    doc.remove(id)?;
     Ok(())
 }
 
@@ -264,16 +272,21 @@ fn span(ev: &PointerEvent, start: Point) -> (Point, Point) {
 impl Session {
     /// The tape tool pressed: the strip shows as it will be laid while it is dragged out.
     pub(crate) fn tape_down(&mut self, ev: &PointerEvent) -> Result<()> {
-        self.tool.gesture = Gesture::Tape { start: ev.p(), preview: None };
+        let doc = self.ds()?.uid;
+        self.tool.gesture = Gesture::Tape { start: ev.p(), preview: None, doc };
         self.begin_interaction("Washi tape")?;
-        self.tape_drag(ev, ev.p(), None)
+        self.tape_drag(ev, ev.p(), None, doc)
     }
 
     /// The strip shown follows the pointer. It is redrawn in the document as it is now, not in the
     /// one from before the drag, so an edit made meanwhile (a command run during the drag) stays.
-    /// `shown` is the strip shown till now.
-    pub(crate) fn tape_drag(&mut self, ev: &PointerEvent, start: Point, shown: Option<NodeId>) -> Result<()> {
-        self.tool.gesture = Gesture::Tape { start, preview: shown };
+    /// `shown` is the strip shown till now in document `owner` (its uid), where the drag began; a
+    /// drag whose document is no longer the one shown ends there instead.
+    pub(crate) fn tape_drag(&mut self, ev: &PointerEvent, start: Point, shown: Option<NodeId>, owner: u64) -> Result<()> {
+        if self.ds()?.uid != owner {
+            return self.tape_settle(owner, shown).map(|_| ());
+        }
+        self.tool.gesture = Gesture::Tape { start, preview: shown, doc: owner };
         let (a, b) = span(ev, start);
         let (page, pattern, color) = (self.page()?, self.tool.board.tape, self.tool.board.tape_color);
         let ds = self.ds_mut()?;
@@ -288,15 +301,16 @@ impl Session {
         ds.doc = std::sync::Arc::new(doc);
         ds.clean_selection();
         ds.revision += 1;
-        self.tool.gesture = Gesture::Tape { start, preview: Some(id) };
+        self.tool.gesture = Gesture::Tape { start, preview: Some(id), doc: owner };
         Ok(())
     }
 
-    /// The strip shown while it was dragged goes; what was done meanwhile (a command run during the
-    /// drag) stays, as one undo step, and none when nothing was. False when the drag had already
-    /// ended (its interaction gone): the strip shown still goes, and nothing is to be laid.
-    fn tape_settle(&mut self, preview: Option<NodeId>) -> Result<bool> {
-        let ds = self.ds_mut()?;
+    /// The strip shown while it was dragged goes from document `owner` (its uid), where the drag
+    /// began, whichever document is shown now; what was done meanwhile (a command run during the
+    /// drag) stays, as one undo step there, and none when nothing was. False when the drag had
+    /// already ended (its interaction or its document gone): nothing is to be laid.
+    fn tape_settle(&mut self, owner: u64, preview: Option<NodeId>) -> Result<bool> {
+        let Some(ds) = self.docs.iter_mut().find(|d| d.uid == owner) else { return Ok(false) };
         if preview.is_some_and(|id| ds.doc.node(id).is_some()) {
             unshow(ds.doc_mut(), preview)?;
             ds.clean_selection();
@@ -305,14 +319,25 @@ impl Session {
         if ds.interaction.is_none() {
             return Ok(false);
         }
-        self.commit_interaction()?;
+        self.commit_interaction_in(owner)?;
         Ok(true)
     }
 
     /// The tool changes before the strip is laid: only the strip shown goes.
     pub(crate) fn tape_abandon(&mut self) -> Result<()> {
-        let Gesture::Tape { preview, .. } = std::mem::take(&mut self.tool.gesture) else { return Ok(()) };
-        self.tape_settle(preview).map(|_| ())
+        let Gesture::Tape { preview, doc, .. } = std::mem::take(&mut self.tool.gesture) else { return Ok(()) };
+        self.tape_settle(doc, preview).map(|_| ())
+    }
+
+    /// After a command: a drag whose document is no longer the one shown (another tab chosen,
+    /// opened or made) ends in its own document, so nothing of it is left behind or done elsewhere.
+    pub(crate) fn tape_follow_document(&mut self) {
+        if let Gesture::Tape { doc, .. } = self.tool.gesture
+            && self.ds().map(|d| d.uid).ok() != Some(doc)
+            && let Err(e) = self.tape_abandon()
+        {
+            log::warn!("ending a tape drag in a document no longer shown: {e}");
+        }
     }
 
     /// Undo or redo during a drag: the drag ends first, as with another tool, so history goes back
@@ -327,8 +352,10 @@ impl Session {
 
     /// Let go: the strip shown (`preview`) goes and `board.tape` lays the strip, one undo step.
     /// Strips go on one after another: the tool stays.
-    pub(crate) fn tape_up(&mut self, ev: &PointerEvent, start: Point, preview: Option<NodeId>) -> Result<()> {
-        if !self.tape_settle(preview)? {
+    /// A drag whose document is no longer the one shown ends there, laying nothing.
+    pub(crate) fn tape_up(&mut self, ev: &PointerEvent, start: Point, preview: Option<NodeId>, owner: u64) -> Result<()> {
+        let here = self.ds()?.uid == owner;
+        if !self.tape_settle(owner, preview)? || !here {
             return Ok(());
         }
         let (a, b) = span(ev, start);

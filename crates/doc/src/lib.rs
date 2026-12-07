@@ -1450,6 +1450,8 @@ mod board_route_tests;
 #[cfg(test)]
 mod board_shape_tests;
 #[cfg(test)]
+mod board_stamp_tests;
+#[cfg(test)]
 mod boolean_hit_tests;
 #[cfg(test)]
 mod client_id_tests;

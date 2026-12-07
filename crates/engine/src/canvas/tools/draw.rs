@@ -269,7 +269,7 @@ impl Session {
                 self.pencil_finish(&points, &pressure)?;
             }
             Gesture::Connect { from, start } => self.connect_up(ev, from, start)?,
-            Gesture::Tape { start, preview } => self.tape_up(ev, start, preview)?,
+            Gesture::Tape { start, preview, doc } => self.tape_up(ev, start, preview, doc)?,
             Gesture::Erase { .. } => self.erase_up()?,
             Gesture::InkLasso { points } => self.ink_lasso_up(ev, points)?,
             Gesture::Reattach { id, from, start } => self.reattach_up(ev, id, from, start)?,
