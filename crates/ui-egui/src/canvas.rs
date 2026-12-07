@@ -50,6 +50,7 @@ pub mod mind_handles;
 pub mod proto_canvas;
 pub mod render_worker;
 pub(crate) mod selection_spacing;
+pub mod stamp_wheel;
 pub mod variant_add;
 pub mod widget_bar;
 
@@ -100,10 +101,14 @@ pub struct CanvasState {
     pub uncovered: f32,
     dragging: bool,
     space_pan: bool,
+    /// Space held while layers are being moved: they keep their parent (it doesn't pan).
+    space_keep: bool,
     middle_pan: Option<(Pos2, f64, f64)>,
     /// The zoom tool (Z held): zooming out (Alt) or in, and where its drag started.
     zoom_tool: Option<bool>,
     zoom_drag: Option<Pos2>,
+    /// The stamp wheel, while it is open (Y held on a board).
+    pub wheel: Option<stamp_wheel::Wheel>,
     pub last_pointer: Option<Point>,
     /// The real pointer was over the canvas last frame (leaving it clears what it hovered).
     hovering: bool,
@@ -195,9 +200,11 @@ impl Default for CanvasState {
             uncovered: 0.0,
             dragging: false,
             space_pan: false,
+            space_keep: false,
             middle_pan: None,
             cursor: None,
             zoom_tool: None,
+            wheel: None,
             zoom_drag: None,
             last_pointer: None,
             hovering: false,
@@ -443,6 +450,7 @@ fn pointer_event(app: &FigApp, kind: PointerKind, pos: Pos2, m: &egui::Modifiers
         // are being edited, where Cmd/Ctrl bends a segment).
         cmd: m.command || (app.ui.crop.is_some() && app.session.ds().is_ok_and(|d| d.vector_edit.is_none())),
         ctrl: m.ctrl,
+        space: app.canvas.space_keep,
         zoom,
         pressure: app.canvas.pressure,
     }
@@ -486,7 +494,8 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
             // Otherwise keep the centre.
             ds.view.vw = f64::from(rect.width());
             ds.view.vh = f64::from(rect.height());
-            if first && ds.fit_when_sized {
+            // A join link's layer (`&node=`) was selected before the canvas had a size: fit that.
+            if first && ds.fit_when_sized && !(std::mem::take(&mut ds.fit_selection_when_sized) && ds.zoom_to_selection()) {
                 ds.zoom_to_fit();
             }
         }
@@ -607,9 +616,11 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     crate::handles::draw(app, &painter);
     crate::board_facilitate::badges(app, &painter);
     crate::board_bar::stamp_author(app, &painter, ctx.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p)));
+    crate::stamp_wheel::emotes(app, &painter, &ctx);
     crate::board_bar::show(app, &ctx);
     crate::board_connect::show(app, &ctx);
     crate::mind_handles::show(app, &ctx);
+    crate::stamp_wheel::show(app, &ctx);
     crate::board_facilitate::show(app, &ctx, rect);
     crate::widget_bar::show(app, &ctx);
     crate::variant_add::show(app, &ctx);
