@@ -148,9 +148,136 @@ fn after_delays_follow_their_link_once_the_screen_has_shown() {
     assert!(home.contains("<a hidden data-after=\"3000\" href=\"javascript:if(history.state)history.back()\">"), "a layer's delay counts too");
     assert!(home.contains("data-after=\"9000\" href=\"https://example.com/x\" target=\"_blank\""), "open link in a new tab");
     assert_eq!(splash.matches("<a ").count(), 1, "a delay alone makes no click area");
-    assert!(html.contains("setTimeout") && html.contains("clearTimeout") && html.contains("hashchange"), "the script times and cancels delays");
     assert!(!html.contains("http://") && !html.contains("@font-face") && !html.contains(" src=\"http"), "no network or fonts");
     let warnings = r["warnings"].to_string();
     assert!(!warnings.contains("After delay"), "{warnings}");
     assert!(warnings.contains("a delay's links after its first"), "{warnings}");
+}
+
+/// Plays an exported page's script against a small stand-in for a browser on a clock of its own:
+/// timers past the browser's limit fire at once, hash changes arrive as tasks after the timers
+/// already due, and a new tab opened without a click is blocked. Prints what showed when.
+const PAGE_HARNESS: &str = r##"
+const fs = require('fs');
+const html = fs.readFileSync(process.argv[process.argv.length - 1], 'utf8');
+let now = 0, seq = 0, timers = [];
+const setTimeout = (f, d) => { d = +d; if (!(d <= 2147483647)) d = 1; const id = ++seq; timers.push({ id, at: now + Math.max(d, 0), f }); return id; };
+const clearTimeout = id => { timers = timers.filter(x => x.id !== id); };
+const advance = to => { for (;;) { timers.sort((a, b) => a.at - b.at || a.id - b.id); const n = timers[0]; if (!n || n.at > to) break; timers.shift(); now = n.at; n.f(); } now = to; };
+const hashListeners = [], clicks = [], visits = [], opened = [];
+let entries = [{ hash: '', state: null }], idx = 0;
+const hashchange = () => setTimeout(() => hashListeners.forEach(f => f()), 0);
+const location = {
+  get hash() { return entries[idx].hash; },
+  set hash(v) { if (v === entries[idx].hash) return; entries = entries.slice(0, idx + 1); entries.push({ hash: v, state: null }); idx++; visits.push(v); hashchange(); },
+};
+const history = {
+  get state() { return entries[idx].state; },
+  replaceState(s) { entries[idx].state = s; },
+  back() { setTimeout(() => { if (idx > 0) { idx--; visits.push(entries[idx].hash); hashListeners.forEach(f => f()); } }, 0); },
+};
+const sections = [];
+for (const m of html.matchAll(/<section id="(s\d+)" class="([^"]*)"[^>]*>([\s\S]*?)<\/section>/g)) {
+  const s = { id: m[1], classList: { contains: c => m[2].split(' ').includes(c) }, anchors: [] };
+  for (const am of m[3].matchAll(/<a ([^>]*)>([^<]*)<\/a>/g)) {
+    const at = {};
+    for (const x of am[1].matchAll(/([\w-]+)(?:="([^"]*)")?/g)) at[x[1]] = x[2] ?? '';
+    const href = at.href || '';
+    const a = {
+      text: am[2], href: href.startsWith('#') ? 'file:///p.html' + href : href, hash: href.startsWith('#') ? href : '',
+      target: at.target || '', hidden: 'hidden' in at, className: '', dataset: { after: at['data-after'] },
+      matches: sel => sel === '[href^="#s"]' && href.startsWith('#s'), closest: () => a,
+      click() {
+        let prevented = false;
+        clicks.forEach(l => l({ target: a, preventDefault() { prevented = true; } }));
+        if (prevented) return;
+        if (href.startsWith('javascript:')) new Function('history', href.slice(11))(history);
+        else if (href.startsWith('#')) location.hash = href;
+      },
+    };
+    s.anchors.push(a);
+  }
+  s.querySelectorAll = sel => (sel === 'a[data-after]' ? s.anchors.filter(a => a.dataset.after !== undefined) : []);
+  sections.push(s);
+}
+const all = () => sections.flatMap(s => s.anchors);
+const document = {
+  addEventListener: (k, f) => clicks.push(f),
+  getElementById: id => sections.find(s => s.id === id) || null,
+  querySelector: sel => (sel === '.start' ? sections.find(s => s.classList.contains('start')) : null),
+  querySelectorAll: sel => (sel === '.late' ? all().filter(a => a.className === 'late') : []),
+};
+const open = u => { opened.push(u); return null; };
+const performance = { now: () => now };
+const addEventListener = (k, f) => { if (k === 'hashchange') hashListeners.push(f); };
+const a = html.indexOf('<script>') + 8;
+new Function('document', 'location', 'history', 'performance', 'setTimeout', 'clearTimeout', 'open', 'addEventListener', html.slice(a, html.indexOf('</' + 'script>', a)))(
+  document, location, history, performance, setTimeout, clearTimeout, open, addEventListener);
+const out = {};
+const snap = k => { out[k] = { hash: location.hash, visits: visits.slice(), opened: opened.slice(), shown: all().filter(a => !a.hidden && a.className === 'late').map(a => a.text) }; };
+const step = (to, k) => { advance(to); snap(k); };
+step(1000, 'first');
+advance(1500);
+sections.find(s => s.id === 's1').anchors.find(a => a.dataset.after === undefined).click();
+step(1500, 'clicked');
+step(4500, 'beforeRestart');
+step(5600, 'restarted');
+step(5600 + 2.5e9, 'longWait');
+step(5600 + 3e9, 'longDone');
+console.log(JSON.stringify(out));
+"##;
+
+#[test]
+fn delay_timers_count_from_when_their_screen_shows_and_stop_when_it_changes() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let mut s = Session::new();
+    let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+    let b = idv(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 100, "height": 100})));
+    let c = idv(&ex(&mut s, "frame.create", json!({"x": 400, "y": 0, "width": 100, "height": 100})));
+    let home = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10,"y": 10, "width": 20, "height": 20, "parent": b})));
+    // Two delays due at once on A: only the first may act.
+    for dest in [b, c] {
+        ex(
+            &mut s,
+            "proto.interaction.add",
+            json!({"id": a, "trigger": {"type": "afterDelay", "ms": 1000}, "action": {"type": "navigate", "dest": dest}}),
+        );
+    }
+    ex(&mut s, "proto.interaction.add", json!({"id": b, "trigger": {"type": "afterDelay", "ms": 3000}, "action": {"type": "navigate", "dest": c}}));
+    ex(&mut s, "proto.interaction.add", json!({"id": home, "action": {"type": "navigate", "dest": a}}));
+    // Longer than a browser's timer holds.
+    ex(
+        &mut s,
+        "proto.interaction.add",
+        json!({"id": c, "trigger": {"type": "afterDelay", "ms": 3_000_000_000_u32}, "action": {"type": "openUrl", "url": "https://example.com/next"}}),
+    );
+    let html = html_of(&ex(&mut s, "file.exportPrototypeHtml", json!({})));
+
+    let dir = crate::plugins_tests::TempDir(std::env::temp_dir().join(format!("figcraft-proto-html-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let page = dir.0.join("prototype.html");
+    std::fs::write(&page, &html).unwrap();
+    let child = Command::new("node").arg("-").arg(&page).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    let mut child = match child {
+        Ok(child) => child,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skipping the page's script: Node.js is unavailable");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    };
+    child.stdin.take().unwrap().write_all(PAGE_HARNESS.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+
+    assert_eq!(r["first"]["visits"], json!(["#s1"]), "of two delays due at once, only the first acts");
+    assert_eq!(r["clicked"]["hash"], "#s0", "a click before B's delay leaves B");
+    assert_eq!(r["beforeRestart"]["visits"], json!(["#s1", "#s0", "#s1"]), "B's first timer stopped with the click");
+    assert_eq!(r["restarted"]["hash"], "#s2", "back on B, its delay counts again from when it showed");
+    assert_eq!(r["longWait"]["opened"], json!([]), "a long delay waits it out");
+    assert_eq!(r["longDone"]["opened"], json!(["https://example.com/next"]));
+    assert_eq!(r["longDone"]["shown"], json!(["https://example.com/next"]), "a blocked new tab shows its link to click");
 }

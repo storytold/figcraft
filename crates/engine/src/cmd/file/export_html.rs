@@ -17,11 +17,26 @@ use crate::dev::codegen::html::attr_escape;
 const MAX_SIDE: f64 = 8192.0;
 
 /// Screen links mark the history entry they make, so Back never leaves the prototype for the page
-/// it was opened from (that entry, and a `#s…` URL followed from elsewhere, carry no mark). Each
-/// time a screen shows, its After delay links start their timers, and a screen change cancels them.
-const NAV_SCRIPT: &str = "document.addEventListener('click',e=>{const a=e.target.closest('a[href^=\"#s\"]');if(a){e.preventDefault();if(a.hash!==location.hash){location.hash=a.hash;history.replaceState(1,'')}}});\
-let t=[];const arm=()=>{t.forEach(clearTimeout);t=[];const s=document.querySelector('.s:target')||document.querySelector('.start');\
-if(s)s.querySelectorAll('a[data-after]').forEach(a=>t.push(setTimeout(()=>a.click(),+a.dataset.after)))};addEventListener('hashchange',arm);arm()";
+/// it was opened from (that entry, and a `#s…` URL followed from elsewhere, carry no mark).
+///
+/// Each time a screen shows, its After delay links start their timers (`arm`), counted from then.
+/// Following a link cancels them at once (`stop`), and a timer only acts while its own screen
+/// still shows and no screen change came in between (`g`), so a timer due in the same moment
+/// can't follow a link of the screen that just went away. Long delays wait in steps the browser's
+/// timer can hold. A new tab the browser blocks without a click shows the link instead, for the
+/// viewer to click.
+const NAV_SCRIPT: &str = "let t=[],g=0,on;\
+const cur=()=>{const s=location.hash&&document.getElementById(location.hash.slice(1));return s&&s.classList.contains('s')?s:document.querySelector('.start')};\
+const stop=()=>{t.forEach(clearTimeout);t=[];g++};\
+const fire=a=>{if(!a.target)return a.click();const w=open(a.href,'_blank');if(w)w.opener=null;else{a.hidden=false;a.className='late'}};\
+const arm=()=>{stop();document.querySelectorAll('.late').forEach(a=>{a.hidden=true;a.className=''});const s=on=cur(),k=g;\
+s.querySelectorAll('a[data-after]').forEach(a=>{const at=performance.now()+ +a.dataset.after;\
+const w=()=>{if(k!==g||cur()!==s)return;const r=at-performance.now();if(r>0)t.push(setTimeout(w,Math.min(r,2e9)));else fire(a)};\
+t.push(setTimeout(w,Math.min(+a.dataset.after,2e9)))})};\
+document.addEventListener('click',e=>{const a=e.target.closest('a');if(!a||a.target)return;\
+if(a.matches('[href^=\"#s\"]')){e.preventDefault();if(a.hash!==location.hash){location.hash=a.hash;history.replaceState(1,'');arm()}}\
+else if(a.href.startsWith('javascript:')&&history.state)stop()});\
+addEventListener('hashchange',()=>{if(cur()!==on)arm()});arm()";
 
 /// What one hotspot does in the exported page.
 enum Link {
@@ -82,9 +97,14 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
                 pct(r.height(), h)
             );
         }
-        // After delay: a hidden link the script follows once the screen has shown for its delay.
+        // After delay: a hidden link the script follows once the screen has shown for its delay. A
+        // web link carries its address, shown when the browser blocks the tab the delay opens.
         for (ms, link) in delayed_links(&doc, frame, &index, &mut left_out) {
-            let _ = write!(s, "<a hidden data-after=\"{ms}\" {}></a>", link_attrs(&link));
+            let text = match &link {
+                Link::Url { url, .. } => attr_escape(url),
+                _ => String::new(),
+            };
+            let _ = write!(s, "<a hidden data-after=\"{ms}\" {}>{text}</a>", link_attrs(&link));
         }
         s.push_str("</section>");
         screens.push((i, s));
@@ -97,6 +117,8 @@ fn prototype_html(doc: &Document, page: NodeId) -> Result<(String, usize, Vec<St
          html,body{{margin:0;height:100%}}body{{display:flex;align-items:center;justify-content:center;overflow:hidden;background:{}}}\
          .s{{display:none;position:relative;flex:none}}.s:target,.start{{display:block}}.s:target~.start{{display:none}}\
          .s img{{display:block;width:100%;height:100%}}.s a{{position:absolute}}.s a:focus-visible{{outline:2px solid #0d99ff;outline-offset:2px}}\
+         .s a.late{{left:50%;bottom:12px;transform:translateX(-50%);max-width:90%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;\
+         padding:8px 12px;border-radius:6px;background:#fff;color:#000;box-shadow:0 1px 4px #0006;font:13px system-ui,sans-serif}}\
          </style></head><body>{body}<script>{NAV_SCRIPT}</script></body></html>",
         attr_escape(&doc.name),
         background.to_css_hex()
