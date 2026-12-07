@@ -292,3 +292,154 @@ fn a_mirrored_header_paints_the_component_icon_right_of_its_name() {
         }
     }
 }
+
+/// Where each `text` painted is (a galley laid out from its right end lies left of its position).
+fn text_rects(shapes: &[egui::Shape], text: &str) -> Vec<egui::Rect> {
+    shapes
+        .iter()
+        .filter_map(|s| match s {
+            egui::Shape::Text(t) if t.galley.text() == text => Some(t.galley.rect.translate(t.pos.to_vec2())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Each of `texts`, the first painted inside `within` (a window x range in English; mirrored, the
+/// same range mirrored), sits mirrored across the window: its right end as far in from the
+/// window's right edge as its English left end is from the left one, on the same line.
+fn assert_texts_mirrored(english: &[egui::Shape], mirrored: &[egui::Shape], within: std::ops::RangeInclusive<f32>, texts: &[&str]) {
+    let flipped = (WINDOW_W - within.end())..=(WINDOW_W - within.start());
+    for text in texts {
+        let find = |shapes: &[egui::Shape], x: &std::ops::RangeInclusive<f32>| {
+            text_rects(shapes, text).into_iter().find(|r| x.contains(&r.center().x)).unwrap_or_else(|| panic!("no {text:?} in {x:?}"))
+        };
+        let (en, rtl) = (find(english, &within), find(mirrored, &flipped));
+        let (want, got) = (en.min.x, WINDOW_W - rtl.max.x);
+        assert!((want - got).abs() <= 1.0, "{text:?}: {got} in from the right mirrored, {want} in from the left in English");
+        assert_eq!(en.min.y, rtl.min.y, "{text:?}: on the same line");
+    }
+}
+
+/// The Inspect tab of a selected 300 × 200 rectangle with a measurement and a dev resource.
+fn inspect(mirrored: bool) -> Vec<egui::Shape> {
+    let mut s = Session::new();
+    let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 300, "height": 200})).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [r]})).unwrap();
+    s.execute("devResource.add", &json!({"id": r, "url": "https://example.com/spec", "name": "Spec"})).unwrap();
+    let mut u = ui_from(s, mirrored);
+    u.app.run("devMode.addMeasurement", json!({"from": r, "side": "top"}));
+    u.app.ui.right_tab = crate::RightTab::Inspect;
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    crate::live_tests::flat(&u.frame_output(vec![]).shapes)
+}
+
+/// Mirrored, the Inspect tab's rows run from the right: a property's label at the right and its
+/// value to its left, the code language, a measurement and a dev resource from the right.
+#[test]
+fn the_inspect_panels_rows_mirror() {
+    let (english, mirrored) = (inspect(false), inspect(true));
+    let measured = crate::live_tests::texts(&english).into_iter().map(|(t, ..)| t).find(|t| t.ends_with("Along the top")).expect("the measurement");
+    let panel = (WINDOW_W - PANEL_DEFAULT)..=WINDOW_W;
+    let texts = ["Measurements", measured.as_str(), "Dev resources", "Spec", "https://example.com/spec", "Width", "300", "Code", "Color format"];
+    assert_texts_mirrored(&english, &mirrored, panel, &texts);
+    // The label before its value, read from the right.
+    let x = |t: &str| text_rects(&mirrored, t).into_iter().find(|r| r.max.x <= PANEL_DEFAULT).expect(t).center().x;
+    assert!(x("Width") > x("300"));
+}
+
+/// The home screen of a first run.
+fn first_run(mirrored: bool) -> Vec<egui::Shape> {
+    let mut u = Ui::new(Session::empty());
+    u.app.ui.mirrored = mirrored;
+    for _ in 0..12 {
+        u.frame(vec![]);
+    }
+    crate::live_tests::flat(&u.frame_output(vec![]).shapes)
+}
+
+/// Mirrored, the home screen's sidebar is on the right with its icons and labels from the right,
+/// and the action cards, the Getting started tips and the template cards run from the right.
+#[test]
+fn the_home_screen_mirrors() {
+    let (english, mirrored) = (first_run(false), first_run(true));
+    let (first, second) = (figcraft_engine::templates::TEMPLATES[0].name, figcraft_engine::templates::TEMPLATES[1].name);
+    assert_texts_mirrored(&english, &mirrored, 0.0..=240.0, &["Recents", "Online", "Templates", "Preferences"]);
+    let main =
+        ["Recents", "New design file", "Start from a blank canvas", "New board", "Getting started", "Draw a frame", "Add auto layout", first, second];
+    assert_texts_mirrored(&english, &mirrored, 240.0..=WINDOW_W, &main);
+    // Read from the right: the first card right of the second.
+    let x = |t: &str| text_rects(&mirrored, t).into_iter().map(|r| r.center().x).fold(f32::MIN, f32::max);
+    assert!(x("New design file") > x("New board") && x("Draw a frame") > x("Add auto layout") && x(first) > x(second));
+}
+
+/// The home screen's recent files, as cards or as a list.
+fn recent_files(mirrored: bool, list: bool) -> (Ui, Vec<egui::Shape>) {
+    let (mut u, _, _) = crate::home_recents_tests::home(&format!("mirror-{mirrored}-{list}"));
+    u.app.ui.mirrored = mirrored;
+    if list {
+        let ctx = u.ctx.clone();
+        crate::control::handle(&mut u.app, &ctx, "ui.set", &json!({"homeRecentsView": "list"})).unwrap();
+    }
+    // The files are read on a thread of their own: under load a card can still be a grey
+    // placeholder after one settle, so wait (a while) for the names.
+    let mut shapes = crate::home_recents_tests::settle(&mut u);
+    for _ in 0..20 {
+        if ["art", "pic"].iter().all(|n| crate::live_tests::has_text(&shapes, n)) {
+            break;
+        }
+        shapes = crate::home_recents_tests::settle(&mut u);
+    }
+    (u, shapes)
+}
+
+#[test]
+fn the_recent_file_cards_and_list_mirror() {
+    for list in [false, true] {
+        let ((_, english), (_, mirrored)) = (recent_files(false, list), recent_files(true, list));
+        // (Not "Last modified": the sort menu's button says it too.)
+        let texts: &[&str] =
+            if list { &["Recent files", "Name", "art", "pic", "3 hours ago"] } else { &["Recent files", "art", "pic", "Edited just now"] };
+        assert_texts_mirrored(&english, &mirrored, 240.0..=WINDOW_W, texts);
+    }
+}
+
+/// A mirrored grid runs from the right: Left goes to the next card, Right back.
+#[test]
+fn the_arrows_follow_a_mirrored_grid() {
+    use crate::home_recents_tests::press;
+    use egui::Key;
+    let (mut u, _) = recent_files(true, false);
+    let on = |u: &Ui, name: &str| crate::a11y::focused_name(&u.ctx).starts_with(&format!("{name}, "));
+    for _ in 0..40 {
+        press(&mut u, Key::Tab);
+        if on(&u, "art") {
+            break;
+        }
+    }
+    assert!(on(&u, "art"), "Tab reaches the first card");
+    press(&mut u, Key::ArrowLeft);
+    u.frame(vec![]);
+    assert!(on(&u, "icon"), "{}", crate::a11y::focused_name(&u.ctx));
+    press(&mut u, Key::ArrowRight);
+    u.frame(vec![]);
+    assert!(on(&u, "art"), "{}", crate::a11y::focused_name(&u.ctx));
+}
+
+/// The Online section with one shared file.
+fn online(mirrored: bool) -> Vec<egui::Shape> {
+    use crate::online_tests::{SERVER, harness, open, record};
+    let (mut h, _) = harness(vec![record(SERVER, "a", true)]);
+    h.app.ui.mirrored = mirrored;
+    h.frames(2);
+    open(&mut h);
+    h.frames(3)
+}
+
+/// Mirrored, the Online list's title and rows run from the right.
+#[test]
+fn the_online_list_mirrors() {
+    let (english, mirrored) = (online(false), online(true));
+    assert_texts_mirrored(&english, &mirrored, 240.0..=WINDOW_W, &["Online files", "File a"]);
+}

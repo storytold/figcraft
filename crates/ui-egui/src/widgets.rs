@@ -1252,6 +1252,12 @@ pub fn flip_x(rtl: bool, within: Rect, x: f32) -> f32 {
     if rtl { within.min.x + within.max.x - x } else { x }
 }
 
+/// How text placed at a row's start edge is anchored: by its left end, by its right end when
+/// `rtl` (the start of a mirrored row is on its right).
+pub fn align_start(rtl: bool) -> Align2 {
+    if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }
+}
+
 /// `r` mirrored inside `within` when `rtl` (see [`flip_x`]).
 pub fn flip_rect(rtl: bool, within: Rect, r: Rect) -> Rect {
     if rtl { Rect::from_x_y_ranges(flip_x(true, within, r.max.x)..=flip_x(true, within, r.min.x), r.y_range()) } else { r }
