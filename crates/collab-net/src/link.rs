@@ -299,9 +299,12 @@ impl LiveLink for NetLink {
         true
     }
 
-    fn library_background(&mut self, jobs: Vec<(String, LibraryReq)>) {
-        if jobs.is_empty() || self.fetching.swap(true, Ordering::SeqCst) {
-            return;
+    fn library_background(&mut self, jobs: Vec<(String, LibraryReq)>) -> bool {
+        if jobs.is_empty() {
+            return true;
+        }
+        if self.fetching.swap(true, Ordering::SeqCst) {
+            return false;
         }
         let (inbox, fetching, limits) = (self.libraries.clone(), self.fetching.clone(), self.limits);
         let spawned = std::thread::Builder::new().name("library-fetch".into()).spawn(move || {
@@ -318,10 +321,12 @@ impl LiveLink for NetLink {
             }
             fetching.store(false, Ordering::SeqCst);
         });
+        // A thread that can't start isn't retried at once (the next check tries again).
         if let Err(e) = spawned {
             log::warn!("team libraries: can't start a thread: {e}");
             self.fetching.store(false, Ordering::SeqCst);
         }
+        true
     }
 
     fn remove(&mut self, session: SessionId, client: u32) -> Result<(), String> {

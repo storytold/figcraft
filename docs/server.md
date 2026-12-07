@@ -285,7 +285,10 @@ which other files use without anyone copying the library file around.
   panel like a library file: placing a component or applying a style copies it in as a read-only
   linked copy, as for library files. While the Assets panel shows, the app asks the server for a
   newer version at once and then every 30 seconds (a few bytes when nothing changed) and shows
-  **Library updates available**; accepting keeps instance overrides. While the server can't be
+  **Library updates available**; accepting keeps instance overrides. When the file you're in is
+  itself on the server, a publish reaches you at once: the server tells everyone in a file that
+  enables the library over their live session, and the app fetches the new version then (servers
+  and apps from before these notices keep finding updates by asking). While the server can't be
   reached, the last version fetched stays in use. The file keeps the link, token included:
   sharing that file shares read access to the library. When the library file is on the server's
   team list, its team-list link (`figcraft://join?…&team=1`, from **Your online files**) can be
