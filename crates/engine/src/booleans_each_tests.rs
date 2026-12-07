@@ -196,7 +196,7 @@ fn cut_in_a_layout(props: serde_json::Value) {
         }
         let cutter = make(&mut s, "shape.rectangle", json!({"x": -500, "y": 50, "width": 1500, "height": 100}));
         let place = |s: &Session, i: NodeId| s.doc().unwrap().bounds_of(&[i]).unwrap();
-        let (target_box, sibling_box) = (place(&s, target), place(&s, sibling));
+        let (target_box, sibling_box, cutter_box) = (place(&s, target), place(&s, sibling), place(&s, cutter));
         let g = ids(&ex(&mut s, cmd, json!({"ids": [cutter, target]})))[0];
         let near =
             |a: figcraft_geom::Rect, b: figcraft_geom::Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 1e-6);
@@ -216,6 +216,20 @@ fn cut_in_a_layout(props: serde_json::Value) {
         };
         assert!(near(b, half), "{cmd} {props}: the cut is {b:?}, not {half:?}");
         assert!((area(&s, g) - half.area()).abs() < 1.0, "{cmd} {props}: {}", area(&s, g));
+        // The cutter is still the rectangle it was, whole and in its place, inside the group.
+        let c = doc.node(cutter).unwrap_or_else(|| panic!("{cmd} {props}: the cutter is gone"));
+        assert!(matches!(c.kind, NodeKind::Rectangle), "{cmd} {props}");
+        assert_eq!((c.width, c.height), (1500.0, 100.0), "{cmd} {props}: the cutter keeps its size");
+        assert!(near(place(&s, cutter), cutter_box), "{cmd} {props}: the cutter stays where it was");
+        assert!(doc.ancestors(cutter).contains(&g), "{cmd} {props}: the cutter is an operand of the group");
+        // It can still be edited: moved 25 down, it cuts a quarter of the layer more (or less).
+        let y = doc.node(cutter).unwrap().transform.translation().y;
+        ex(&mut s, "node.set", json!({"id": cutter, "props": {"y": y + 25.0}}));
+        let w = target_box.width();
+        let now = if op == BoolOp::Subtract { w * 75.0 } else { w * 25.0 };
+        assert!((area(&s, g) - now).abs() < 1.0, "{cmd} {props}: after the move {} (expected {now})", area(&s, g));
+        assert!(near(place(&s, g), target_box), "{cmd} {props}: the group keeps the layer's box, {:?}", place(&s, g));
+        assert!(near(place(&s, sibling), sibling_box), "{cmd} {props}: the layer after it still stays put");
     }
 }
 
@@ -262,6 +276,7 @@ fn a_cutter_too_complex_to_combine_is_kept_as_it_is_in_the_layout() {
     let cutter = id_of(&ex(&mut s, "bool.union", json!({"ids": parts}))["id"]).unwrap();
     let g = ids(&ex(&mut s, "bool.subtractEach", json!({"ids": [cutter, target]})))[0];
     let doc = s.doc().unwrap();
-    assert_eq!(doc.node(g).unwrap().children, vec![target, cutter], "the cutter is kept, not swapped for empty geometry");
-    assert!(matches!(doc.node(cutter).unwrap().kind, NodeKind::BooleanOp { .. }));
+    assert!(doc.ancestors(cutter).contains(&g), "the cutter is an operand of the group");
+    assert!(matches!(doc.node(cutter).unwrap().kind, NodeKind::BooleanOp { .. }), "the cutter is kept as it was");
+    assert_eq!(doc.node(cutter).unwrap().children, parts);
 }

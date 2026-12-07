@@ -20,9 +20,8 @@
 //!   selected layer (each layer of a plain group) a boolean group of its own with the topmost one
 //!   (a copy of it for all but one), in that layer's place and painted like it ([`apply_each`]).
 
-use figcraft_color::{Color, Paint};
-use figcraft_doc::{BoolOp, Document, Node, NodeId, NodeKind, VectorNetwork, WindingRule};
-use figcraft_geom::{Affine, BezPath, Rect, Shape};
+use figcraft_doc::{BoolOp, Constraints, Document, HConstraint, Node, NodeId, NodeKind, VConstraint};
+use figcraft_geom::{Affine, BezPath};
 use serde_json::{Value, json};
 
 use crate::cmd::edit::{roots, z_sorted};
@@ -148,7 +147,7 @@ pub(crate) fn apply(s: &mut Session, cmd: &str, p: &Value, op: BoolOp) -> Result
 /// order, its mask role and its auto layout sizing and constraints) and paints like it (fills,
 /// strokes, effects, opacity and blend). A plain group is cut layer by layer, so its layers keep
 /// their own colours. The layer right beneath the cutter is cut by the cutter itself, every other
-/// one by a copy. In an auto layout frame the group is the layer's size ([`trim_cutter`]). The new
+/// one by a copy. In an auto layout frame the group is the layer's size ([`frame_cutter`]). The new
 /// groups end up selected.
 pub(crate) fn apply_each(s: &mut Session, cmd: &str, p: &Value, op: BoolOp) -> Result<Value> {
     let ids = req_targets(cmd, s, p)?;
@@ -181,7 +180,9 @@ pub(crate) fn apply_each(s: &mut Session, cmd: &str, p: &Value, op: BoolOp) -> R
         let made = wrap_boolean(s, &json!({"ids": [item, tool]}), cmd, op)?;
         let g = id_of(&made["id"]).ok_or_else(|| bad(cmd, "no boolean group was made"))?;
         let doc = s.doc_mut()?;
-        let tool = if laid_out { trim_cutter(doc, g, item, tool)? } else { tool };
+        if laid_out {
+            frame_cutter(doc, g, item, tool)?;
+        }
         let look = doc.get(item)?.clone();
         let n = doc.get_mut(g)?;
         take_look(n, &look);
@@ -215,54 +216,34 @@ fn layers_to_cut(doc: &Document, id: NodeId, out: &mut Vec<NodeId>) {
     }
 }
 
-/// A boolean group's box covers all of its operands, and an auto layout frame places, sizes and
-/// pins the group by that box: in the flow, with fill sizing, or absolutely by its constraints. So
-/// that the group is the size `item` was, whatever the size of the cutter `tool`, a cutter that
-/// reaches past `item` gives way to a vector of only the part of it over `item` (the area it fills
-/// as an operand, clipped to `item`'s box and what `item` adds to the result). Subtract and
-/// Intersect take nothing from beyond `item`, so the result is the same, and a later resize scales
-/// the cut with the layer. The cutter's id after: `tool`, or the vector's. A cutter whose area
-/// can't be worked out (past the path operations' caps, or empty) stays as it is: a larger group
-/// beats a different result.
-fn trim_cutter(doc: &mut Document, g: NodeId, item: NodeId, tool: NodeId) -> Result<NodeId> {
-    // An operand's outline as the group reads it, in the group's space; `None` when the path
-    // operations refuse it.
-    let outline = |doc: &Document, id: NodeId| {
-        let mut lone = Node::new(g, NodeKind::BooleanOp { op: BoolOp::Union }, "", 0.0, 0.0);
-        lone.children = vec![id];
-        figcraft_render::node_outline(doc, &lone).map(|(p, _)| p)
-    };
+/// A boolean group's box covers the boxes of its operands, and an auto layout frame places, sizes
+/// and pins the group by that box: in the flow, with fill sizing, or absolutely by its constraints.
+/// So that the group is the size `item` was, whatever the size of the cutter `tool`, a cutter that
+/// reaches past `item` goes, as it is, into a frame of `item`'s box with nothing painted of its
+/// own. A frame's box is its own, not its layers', while as an operand it cuts with all of its
+/// layers: the result is the same, and the cutter stays the layer it was, to move or resize in the
+/// group. It scales with the frame, as it would in a group, so a resize of the group by the layout
+/// scales the cut with the layer.
+fn frame_cutter(doc: &mut Document, g: NodeId, item: NodeId, tool: NodeId) -> Result<()> {
     let box_of = |doc: &Document, id: NodeId| doc.node(id).map(|n| figcraft_geom::transform_rect_bbox(n.transform, n.local_rect()));
-    let (Some(item_box), Some(tool_box)) = (box_of(doc, item), box_of(doc, tool)) else { return Ok(tool) };
-    // A group the renderer refuses keeps its refusal.
-    if figcraft_render::node_outline(doc, doc.get(g)?).is_none() {
-        return Ok(tool);
-    }
-    let Some(item_area) = outline(doc, item) else { return Ok(tool) };
-    let clip = if item_area.elements().is_empty() { item_box } else { item_box.union(item_area.bounding_box()) };
-    if clip.union(tool_box) == clip {
-        return Ok(tool);
-    }
-    let Some(area) = outline(doc, tool).filter(|p| !p.elements().is_empty()) else { return Ok(tool) };
-    let Ok(cut) = figcraft_pathops::boolean_step(&area, &clip.to_path(0.1), BoolOp::Intersect) else { return Ok(tool) };
-    let bb = if cut.elements().is_empty() { Rect::from_origin_size(clip.origin(), (0.0, 0.0)) } else { cut.bounding_box() };
-    let mut local = cut;
-    local.apply_affine(Affine::translate((-bb.x0, -bb.y0)));
-    let mut network = VectorNetwork::from_path(&local);
-    for r in &mut network.regions {
-        r.winding = WindingRule::EvenOdd;
+    let (Some(item_box), Some(tool_box)) = (box_of(doc, item), box_of(doc, tool)) else { return Ok(()) };
+    if item_box.union(tool_box) == item_box {
+        return Ok(());
     }
     let index = doc.index_in_parent(tool);
-    let name = doc.get(tool)?.name.clone();
-    let vid = doc.alloc_id();
-    let mut v = Node::new(vid, NodeKind::Vector { network: network.into() }, name, bb.width(), bb.height());
-    v.transform = Affine::translate((bb.x0, bb.y0));
-    v.fills = vec![Paint::solid(Color::DEFAULT_SHAPE)];
-    doc.remove(tool)?;
-    doc.insert(v, g, index)?;
+    let fid = doc.alloc_id();
+    let mut frame = Node::new(fid, NodeKind::Frame, CUT_AREA, item_box.width(), item_box.height());
+    frame.transform = Affine::translate((item_box.x0, item_box.y0));
+    (frame.fills, frame.strokes, frame.clip) = (Vec::new(), Vec::new(), false);
+    doc.insert(frame, g, index)?;
+    doc.reparent(tool, fid, None)?;
+    doc.get_mut(tool)?.constraints = Constraints { horizontal: HConstraint::Scale, vertical: VConstraint::Scale };
     doc.fit_to_children(g)?;
-    Ok(vid)
+    Ok(())
 }
+
+/// The name of the frame that holds a cutter to its layer's box ([`frame_cutter`]).
+const CUT_AREA: &str = "Cut area";
 
 /// A boolean group's default name follows its operation; other names stay.
 fn renamed(name: &str, op: BoolOp) -> String {

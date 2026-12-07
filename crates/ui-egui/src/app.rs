@@ -66,6 +66,7 @@ impl FigApp {
             control_input_queued: false,
             control_input_roots: None,
             applied_roots: None,
+            synthetic_tails: Vec::new(),
             applied_frame: None,
             clock: FrameClock::default(),
             capture: crate::control::CaptureState::default(),
@@ -204,7 +205,7 @@ impl FigApp {
             | std::mem::take(&mut self.session.live.unsaved)
             | std::mem::take(&mut self.session.prefs_unsaved)
         {
-            self.services.save_prefs(&self.session.prefs);
+            self.save_prefs();
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -471,7 +472,7 @@ impl FigApp {
         // Kept once the drag is over (not on every pointer move).
         if self.panels_unsaved && !ctx.input(|i| i.pointer.any_down()) {
             self.panels_unsaved = false;
-            self.services.save_prefs(&self.session.prefs);
+            self.save_prefs();
         }
         // Before the shortcuts: keys the hovered pane's prototype uses don't reach the editor, and
         // the arrows step through comment threads with the Comment tool.

@@ -92,11 +92,11 @@ fn the_launchers_switch_turns_the_agents_channel_on_and_off() {
     let host = WindowHost::of(&ctx);
     let settings = AgentSettings::default();
 
-    agents.sync(&settings, &[], &host);
+    agents.sync(&settings, false, &[], &host);
     assert!(read_connection(&dir).unwrap().is_none(), "the switch is off: nothing published");
 
     flip.set(true);
-    agents.sync(&settings, &[], &host);
+    agents.sync(&settings, false, &[], &host);
     let connection = read_connection(&dir).unwrap().expect("the connection file");
     assert_eq!(connection.pid, std::process::id());
     assert_eq!(agents.status().port, Some(connection.port));
@@ -120,21 +120,21 @@ fn the_launchers_switch_turns_the_agents_channel_on_and_off() {
     // No server is reachable until the person allows one; then the next request may reach it.
     assert!(roots.allowed_servers().is_empty(), "no servers by default");
     let team = ["wss://figcraft.example.com/".to_string()];
-    agents.sync(&settings, &team, &host);
+    agents.sync(&settings, false, &team, &host);
     assert_eq!(folders.lock().unwrap().allowed_servers(), team, "allowed without a restart");
     assert!(folders.lock().unwrap().check(&agent_folder.join("a.figcraft"), Access::Write).is_ok(), "still the agent folder");
-    agents.sync(&settings, &[], &host);
+    agents.sync(&settings, false, &[], &host);
     assert!(folders.lock().unwrap().allowed_servers().is_empty(), "and taken back");
 
     flip.set(false);
-    agents.sync(&settings, &[], &host);
+    agents.sync(&settings, false, &[], &host);
     assert!(read_connection(&dir).unwrap().is_none(), "the connection file is gone");
     assert!(handed.dropped.load(Ordering::SeqCst), "the stopped link drops the forwarding");
     assert_eq!(agents.status().port, None);
 
     // On again: a new channel and a new file; a closing window removes it.
     flip.set(true);
-    agents.sync(&settings, &[], &host);
+    agents.sync(&settings, false, &[], &host);
     assert!(read_connection(&dir).unwrap().is_some());
     drop(agents);
     assert!(read_connection(&dir).unwrap().is_none(), "a closing app removes its file");
@@ -148,7 +148,53 @@ fn without_the_flag_nothing_listens() {
     let forward = Box::new(|_, _| -> Option<Box<dyn std::any::Any>> { None });
     let mut agents = Agents::new(Some(dir.clone()), "FigCraft test".into(), AgentSwitch::fixed(false, true), forward);
     let ctx = egui::Context::default();
-    agents.sync(&AgentSettings::default(), &[], &WindowHost::of(&ctx));
+    agents.sync(&AgentSettings::default(), false, &[], &WindowHost::of(&ctx));
+    assert!(agents.status().port.is_none());
+    assert!(read_connection(&dir).unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Without the suite's AI-MCP flag the person's own consent lets agents in, as in PhotoCraft
+// (`connectAgents`): the window opens the same channel the launcher's switch would, on any free
+// port, published in the same connection file, whatever the launcher's list says. Allow Agent
+// Control off, or the consent taken back, stops it again without a restart.
+#[test]
+fn without_the_flag_the_persons_consent_lets_agents_in() {
+    let dir = folder("no-flag-consent");
+    let forward = Box::new(|_, _| -> Option<Box<dyn std::any::Any>> { None });
+    let mut agents = Agents::new(Some(dir.clone()), "FigCraft test".into(), AgentSwitch::fixed(false, false), forward);
+    let ctx = egui::Context::default();
+    let host = WindowHost::of(&ctx);
+    let settings = AgentSettings::default();
+
+    agents.sync(&settings, true, &[], &host);
+    let Some(connection) = read_connection(&dir).unwrap() else { panic!("no connection file to find the window by: {:?}", agents.status()) };
+    assert_eq!(connection.pid, std::process::id());
+    assert_eq!(agents.status().port, Some(connection.port), "the window listens where the file says");
+    assert!(ControlClient::connect(SocketAddr::from(([127, 0, 0, 1], connection.port)), &"0".repeat(64)).is_err(), "only with its token");
+
+    let mut refused = settings.clone();
+    refused.allow_agent_control = false;
+    agents.sync(&refused, true, &[], &host);
+    assert!(read_connection(&dir).unwrap().is_none(), "Allow Agent Control off: nothing published");
+    assert_eq!(agents.status().port, None);
+
+    agents.sync(&settings, true, &[], &host);
+    assert!(read_connection(&dir).unwrap().is_some(), "on again without a restart: {:?}", agents.status());
+    agents.sync(&settings, false, &[], &host);
+    assert!(read_connection(&dir).unwrap().is_none(), "the consent taken back");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// With the flag the launcher's switch alone decides: the app's own consent lets nothing in while
+// the launcher's list leaves FigCraft out.
+#[test]
+fn with_the_flag_the_apps_own_consent_lets_nothing_in() {
+    let dir = folder("flag-consent");
+    let forward = Box::new(|_, _| -> Option<Box<dyn std::any::Any>> { None });
+    let mut agents = Agents::new(Some(dir.clone()), "FigCraft test".into(), AgentSwitch::fixed(true, false), forward);
+    let ctx = egui::Context::default();
+    agents.sync(&AgentSettings::default(), true, &[], &WindowHost::of(&ctx));
     assert!(agents.status().port.is_none());
     assert!(read_connection(&dir).unwrap().is_none());
     let _ = std::fs::remove_dir_all(&dir);

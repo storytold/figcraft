@@ -53,6 +53,9 @@ mod scroll;
 mod transition;
 
 #[cfg(test)]
+mod picture_tests;
+
+#[cfg(test)]
 use chrome::choose_device;
 pub use chrome::{Pane, PresentTab, pane_id, show, show_pane};
 #[cfg(test)]
@@ -111,6 +114,13 @@ struct FrameTex {
     tex: egui::TextureHandle,
     /// Page-space rect the texture covers.
     bounds: figcraft_geom::Rect,
+    /// The document a whole-frame texture was drawn from: a later revision that draws the frame the
+    /// same way keeps the texture ([`same_picture`]). None for a detail.
+    doc: Option<Arc<Document>>,
+    /// The text layout generation the texture was drawn with (see [`layout_generation`]).
+    fonts: u64,
+    /// The presenter's texture counter when the texture was last drawn or kept (see [`Presenter::evict_textures`]).
+    used: u64,
 }
 
 /// A transition in progress from a captured state to the current one.
@@ -295,6 +305,8 @@ pub struct Presenter {
     anim_tex: Option<egui::TextureHandle>,
     temp: Option<Temp>,
     textures: HashMap<NodeId, FrameTex>,
+    /// Counts the whole-frame textures drawn or kept, for the least recently used to be let go.
+    texture_tick: u64,
     /// The part of the presented frame in view, drawn at device scale over the (capped) whole-frame
     /// texture; `bounds` is the page area it covers.
     detail: Option<(NodeId, FrameTex)>,
@@ -395,6 +407,7 @@ impl Presenter {
             anim_tex: None,
             temp: None,
             textures: HashMap::new(),
+            texture_tick: 0,
             detail: None,
             detail_asked: None,
             detail_worker: None,

@@ -338,16 +338,23 @@ the flags leave the output identical when nothing strays outside the roots.
 Every command with its label, shortcut, undoable flag (`*`) and parameter docs; `--json` for
 machines.
 
-### `mcp [--attach PORT] [--automation-read-root DIR]… [--automation-write-root DIR]… [--automation-allow-server URL]…`
+### `mcp [--headless | --attach PORT | --when-closed launch|headless|error] [--automation-read-root DIR]… [--automation-write-root DIR]… [--automation-allow-server URL]…`
 
-Serve MCP on stdio. While the ArtCraft Launcher's AI agents switch names FigCraft, each call goes to
-the open FigCraft window (started when closed) and otherwise to a session without a window, which
-uses the automation roots or else the agent folders (only the first write root is used there).
-Without the switch, or with `--headless`, it runs headless. `--attach` drives a running app started
-with `figcraft --control PORT`, reading that port's token file. See [mcp.md](mcp.md). The automation roots (each repeatable; existing
+Serve MCP on stdio, in one of two setups ([mcp.md › Set up](mcp.md#set-up)). In the open window:
+turn on agents for FigCraft (Preferences › AI agents… › Let AI agents use this window; with the
+Craft suite's `AI-MCP` flag, the ArtCraft Launcher's *Settings › AI agents* switch instead) and
+register `figcraft-cli mcp --automation-read-root DIR --automation-write-root DIR`, with roots that
+hold FigCraft's agent folders (a call reaches the window only while they do), which finds the window
+through the `agent-connection.json` it publishes in its settings folder; while FigCraft is closed it follows the saved *When FigCraft is
+closed* setting (start it by default), which `--when-closed` overrides. Without a window:
+`figcraft-cli mcp --headless --automation-read-root DIR --automation-write-root DIR`, a session
+confined to those folders; `mcp` without `--headless` runs this way too when agents are off as it
+starts (it picks its route once, at start). Every route but `--attach` refuses to start without both
+roots. `--attach` (deprecated, still works for now) drives a running app
+started with `figcraft --control PORT`, reading that port's token file. The automation roots (each repeatable; existing
 folders) confine the files the agent's calls read (inside a read or write root) and write (inside a
 write root); everything else is refused ([mcp.md › Confining file access](mcp.md#confining-file-access)).
-Without the launcher's switch, or with `--headless`, headless MCP requires both
+Headless MCP requires both
 `--automation-read-root` and `--automation-write-root`; `--attach` uses the attached app's roots
 instead.
 They apply to the headless session only, and that is why `--attach` refuses them: an attached server
