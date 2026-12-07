@@ -148,6 +148,40 @@ fn sketch_masks_show_their_content() {
     assert!(px(2, 2).alpha() < 50);
 }
 
+/// A layer with two borders of different widths and positions draws both, as Sketch does: a thin
+/// one inside its edge and a thick one outside it.
+#[test]
+fn sketch_borders_of_different_widths_all_draw() {
+    let border = |pos: i64, t: f64, rgb: [f64; 3]| {
+        json!({"isEnabled": true, "fillType": 0, "position": pos, "thickness": t,
+            "color": {"red": rgb[0], "green": rgb[1], "blue": rgb[2], "alpha": 1}})
+    };
+    let card = shape(
+        "rectangle",
+        "Card",
+        [20.0, 20.0, 40.0, 40.0],
+        json!({"style": {"fills": [], "borders": [border(1, 2.0, [1.0, 0.0, 0.0]), border(2, 8.0, [0.0, 0.0, 1.0])]}}),
+    );
+    let board = shape("artboard", "Board", [0.0, 0.0, 80.0, 80.0], json!({"layers": [card]}));
+    let data = base64::engine::general_purpose::STANDARD.encode(sketch_with("50.2", &[("A", "Page")], &[board]));
+    let mut s = Session::new();
+    s.execute("file.open", &json!({"data": data, "name": "x.sketch"})).unwrap();
+    let doc = s.doc().unwrap();
+    let board = doc.nodes().find(|n| n.name == "Board").unwrap().id;
+    let pix = figcraft_render::render_node(doc, board, 1.0).unwrap();
+    let px = |x: u32, y: u32| pix.pixel(x, y).unwrap();
+    // The thin border inside the edge (x 20–22), the thick one outside it (x 12–20).
+    let inside = px(21, 40);
+    assert!(inside.red() > 200 && inside.blue() < 60, "inside border: {inside:?}");
+    let outside = px(15, 40);
+    assert!(outside.blue() > 200 && outside.red() < 60, "outside border: {outside:?}");
+    // The middle and well outside show the board's white.
+    for (x, y) in [(40, 40), (4, 40)] {
+        let c = px(x, y);
+        assert!(c.red() > 200 && c.blue() > 200, "({x}, {y}): {c:?}");
+    }
+}
+
 /// Family names guessed from PostScript names find the installed family whatever its spaces.
 #[test]
 fn sketch_font_families_match_installed_ones() {

@@ -127,7 +127,7 @@ fn borders() {
         styled(r("Center"), "borders", json!([border(0, 2.0)])),
         styled(styled(r("Inside"), "borders", json!([border(1, 3.0)])), "borderOptions", opts),
         styled(r("Outside"), "borders", json!([border(2, 1.0)])),
-        styled(r("Two"), "borders", json!([border(1, 1.0), border(1, 5.0)])),
+        styled(r("Same"), "borders", json!([border(1, 2.0), border(1, 2.0)])),
     ]);
     let s = |n: &str| node(&doc, n).stroke.clone();
     assert_eq!((s("Center").align, s("Center").weight), (StrokeAlign::Center, 2.0));
@@ -135,9 +135,62 @@ fn borders() {
     assert_eq!(s("Inside").dashes, vec![4.0, 2.0]);
     assert_eq!((s("Inside").cap_start, s("Inside").join), (StrokeCap::Round, StrokeJoin::Bevel));
     assert_eq!(s("Outside").align, StrokeAlign::Outside);
-    assert_eq!(node(&doc, "Two").strokes.len(), 2);
-    assert_eq!(s("Two").weight, 1.0);
-    assert!(warnings.iter().any(|w| w.contains("borders")), "{warnings:?}");
+    // Borders of one width and position are several strokes of the layer.
+    assert_eq!(node(&doc, "Same").strokes.len(), 2);
+    assert_eq!(s("Same").weight, 2.0);
+    // One border, or borders that agree, need no copies and no note.
+    assert!(!doc.nodes().any(|n| n.name.ends_with("(border)")));
+    assert!(!warnings.iter().any(|w| w.contains("borders")), "{warnings:?}");
+}
+
+/// Borders of other widths or positions than the first are drawn by stroked copies right above
+/// the layer, in Sketch's order, each with its own width and position.
+#[test]
+fn borders_of_different_widths_become_stroked_copies() {
+    let border = |pos: i64, t: f64, r: f64| json!({"_class": "border", "isEnabled": true, "fillType": 0, "color": color(r, 0.0, 0.0, 1.0), "position": pos, "thickness": t});
+    let mut off = border(2, 9.0, 0.0);
+    off["isEnabled"] = json!(false);
+    let mut shadow =
+        json!({"_class": "shadow", "isEnabled": true, "blurRadius": 4, "offsetX": 0, "offsetY": 2, "spread": 0, "color": color(0.0, 0.0, 0.0, 0.5)});
+    shadow["contextSettings"] = json!({"_class": "graphicsContextSettings", "blendMode": 0, "opacity": 1});
+    let mut card = styled(r("Card"), "fills", json!([solid_fill(0.0, 1.0, 0.0, 1.0)]));
+    card = styled(
+        card,
+        "borders",
+        json!([border(1, 1.0, 0.1), border(1, 1.0, 0.2), off, border(2, 4.0, 0.3), border(2, 4.0, 0.4), border(0, 2.0, 0.5)]),
+    );
+    card = styled(card, "shadows", json!([shadow]));
+    let after = r("After");
+    let (doc, warnings) = open(vec![card, after]);
+    let board = node(&doc, "Board");
+    let names: Vec<&str> = board.children.iter().map(|c| doc.node(*c).unwrap().name.as_str()).collect();
+    assert_eq!(names, ["Card", "Card (border)", "Card (border)", "After"], "copies right above the layer, bottom to top");
+    let kids: Vec<&figcraft_doc::Node> = board.children.iter().map(|c| doc.node(*c).unwrap()).collect();
+    let red = |n: &figcraft_doc::Node| -> Vec<f32> {
+        n.strokes
+            .iter()
+            .filter(|p| p.visible)
+            .map(|p| match p.kind {
+                PaintKind::Solid { color } => (color.r * 10.0).round(),
+                _ => -1.0,
+            })
+            .collect()
+    };
+    // The layer: the first run (and the disabled border), its fill and its shadow.
+    assert_eq!(red(kids[0]), [1.0, 2.0]);
+    assert_eq!(kids[0].strokes.len(), 3);
+    assert_eq!((kids[0].stroke.align, kids[0].stroke.weight), (StrokeAlign::Inside, 1.0));
+    assert!(!kids[0].fills.is_empty() && !kids[0].effects.is_empty());
+    // The copies: one per later run, with nothing but their borders, in the layer's place.
+    assert_eq!(red(kids[1]), [3.0, 4.0]);
+    assert_eq!((kids[1].stroke.align, kids[1].stroke.weight), (StrokeAlign::Outside, 4.0));
+    assert_eq!(red(kids[2]), [5.0]);
+    assert_eq!((kids[2].stroke.align, kids[2].stroke.weight), (StrokeAlign::Center, 2.0));
+    for copy in &kids[1..3] {
+        assert!(copy.fills.is_empty() && copy.effects.is_empty(), "{copy:?}");
+        assert_eq!((copy.transform, copy.width, copy.height), (kids[0].transform, kids[0].width, kids[0].height));
+    }
+    assert!(warnings.iter().any(|w| w.contains("borders") && w.contains("copies")), "{warnings:?}");
 }
 
 #[test]
