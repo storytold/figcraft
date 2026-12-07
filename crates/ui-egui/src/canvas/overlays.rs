@@ -456,12 +456,18 @@ fn selection_overlay(
                 edge_handle(painter, a, c, col);
             }
         }
-        // Its path handles, one for each portion that can be dragged.
+        // Its path handles, one for each portion that can be dragged: a straight line's own bends
+        // are rings, like its ends but smaller.
         let paths = if app.session.tool.dev_mode { Vec::new() } else { figcraft_engine::board::selected_connector_handles(doc, sel, zoom) };
-        for (_, at) in paths {
+        for (portion, at) in paths {
             let c = app.to_screen(at.x, at.y);
-            painter.circle_filled(c, 3.5, col);
-            painter.circle_stroke(c, 3.5, stroke(Color32::WHITE, 1.0));
+            if sel.first().and_then(|id| figcraft_engine::board::bend_of(doc, *id, portion)).is_some() {
+                painter.circle_filled(c, 4.0, Color32::WHITE);
+                painter.circle_stroke(c, 4.0, stroke(col, 1.5));
+            } else {
+                painter.circle_filled(c, 3.5, col);
+                painter.circle_stroke(c, 3.5, stroke(Color32::WHITE, 1.0));
+            }
         }
         for end in connector.into_iter().flatten().filter(|_| !app.session.tool.dev_mode) {
             let c = app.to_screen(end.x, end.y);
@@ -834,6 +840,10 @@ fn vector_overlay(
         Some(VHit::Segment { seg, .. }) => Some(seg),
         _ => None,
     };
+    // Where the fill closes an open loop: fainter than a segment, as there is none to pick there.
+    for [a, b] in &o.fill_edges {
+        painter.line_segment([sp(a), sp(b)], stroke(accent(painter).gamma_multiply(0.6), 1.0));
+    }
     for (i, seg) in o.segments.iter().enumerate() {
         let [a, b, c, d] = [sp(&seg[0]), sp(&seg[1]), sp(&seg[2]), sp(&seg[3])];
         let w = if o.selected_segments.contains(&i) {

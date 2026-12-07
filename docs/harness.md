@@ -153,8 +153,12 @@ so their own plan pays for it and FigCraft never holds that login:
 | OpenCode | `opencode` | whatever OpenCode is signed in to (OpenCode Go, Zen, …) |
 
 `cli::status` looks for the program on `PATH` and in the folders installers use (`~/.local/bin`,
-`~/.opencode/bin`, Homebrew, …) and asks it whether it is signed in. A card then shows
-**Connect**, or the install or sign-in command with a Copy button.
+`~/.opencode/bin`, Homebrew, …) and asks it whether it is signed in. On Windows it takes the
+`.exe`, or for Codex and OpenCode also the `.cmd` launcher pnpm and npm install; a batch launcher
+can't pass a line break in an argument, so those two then get the request on standard input
+(Codex: `-` as the prompt). A card then shows **Connect**, or the install or sign-in command with a
+Copy button; the install command is the one for the platform (`CliPreset::install_command`; Codex
+on Windows: its PowerShell installer).
 
 A turn runs the program once, non-interactively, and reads its JSON event stream (`cli.rs`): Claude
 Code with `-p --output-format stream-json --include-partial-messages`, Codex with `exec --json`,

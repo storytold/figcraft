@@ -980,6 +980,13 @@ pub(super) fn board_shape(kind: &str) -> Option<BoardShape> {
         "PREDEFINED_PROCESS" => BoardShape::PredefinedProcess,
         "MANUAL_INPUT" => BoardShape::ManualInput,
         "INTERNAL_STORAGE" => BoardShape::InternalStorage,
+        "ENG_QUEUE" => BoardShape::Queue,
+        "ENG_FILE" => BoardShape::File,
+        "ENG_FOLDER" => BoardShape::Folder,
+        "SHIELD" => BoardShape::Shield,
+        "DOCUMENT_MULTIPLE" => BoardShape::MultipleDocuments,
+        "SUMMING_JUNCTION" => BoardShape::SummingJunction,
+        "OR" => BoardShape::Or,
         _ => return None,
     })
 }

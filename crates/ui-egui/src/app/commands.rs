@@ -77,11 +77,7 @@ impl FigApp {
     pub fn run_user(&mut self, id: &str, params: Value) -> Option<Value> {
         match self.run_command(id, &params) {
             Ok(result) => {
-                import_report::capture(self, id, &params, &result);
-                missing_fonts::check_later(self, id, Some(&result));
-                if result.get("retryWithHigherFigLimits").and_then(Value::as_bool) == Some(true) {
-                    import_report::offer_retry(self, id, params, true);
-                }
+                self.user_ran(id, params, &result);
                 Some(result)
             }
             Err(error) => {
@@ -90,6 +86,23 @@ impl FigApp {
                 }
                 None
             }
+        }
+    }
+
+    /// [`run_user`](Self::run_user) that hands its error back instead of showing it, for a caller
+    /// that has something else to fall back on.
+    pub(crate) fn try_run_user(&mut self, id: &str, params: Value) -> figcraft_engine::Result<Value> {
+        let result = self.run_command(id, &params)?;
+        self.user_ran(id, params, &result);
+        Ok(result)
+    }
+
+    /// What follows a user's command that worked: the import report, missing fonts, a retry offer.
+    fn user_ran(&mut self, id: &str, params: Value, result: &Value) {
+        import_report::capture(self, id, &params, result);
+        missing_fonts::check_later(self, id, Some(result));
+        if result.get("retryWithHigherFigLimits").and_then(Value::as_bool) == Some(true) {
+            import_report::offer_retry(self, id, params, true);
         }
     }
 
@@ -378,7 +391,7 @@ impl FigApp {
         // The agents link follows the launcher's switch and the agent settings without a restart.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(agents) = self.agents.as_mut() {
-            agents.sync(&self.session.prefs.agents, &craft_ui::runtime::windows::WindowHost::of(ctx));
+            agents.sync(&self.session.prefs.agents, &self.session.prefs.agent_servers, &craft_ui::runtime::windows::WindowHost::of(ctx));
         }
         crate::control::background(self, ctx);
         self.restore.main_was = self.session.ds().ok().map(|d| d.uid);

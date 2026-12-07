@@ -180,3 +180,88 @@ fn a_hidden_layer_in_a_cut_group_stays_as_it_was() {
     assert_eq!(doc.node(group).unwrap().children, vec![red, groups[0]]);
     assert_eq!(doc.node(red).unwrap().parent, Some(group), "the hidden layer is left where it was");
 }
+
+/// A 100 × 100 layer (set up with `props`) and a 50 wide one after it in a horizontal auto layout
+/// frame, cut across their lower halves by a bar far wider than the frame: the group takes the
+/// layer's box, the layer after it stays put, and the cut is the layer's lower (or upper) half.
+fn cut_in_a_layout(props: serde_json::Value) {
+    for (cmd, op) in [("bool.subtractEach", BoolOp::Subtract), ("bool.intersectEach", BoolOp::Intersect)] {
+        let mut s = Session::new();
+        let make = |s: &mut Session, c: &str, p: serde_json::Value| id_of(&ex(s, c, p)["id"]).unwrap();
+        let frame = make(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 400, "height": 100, "props": {"layout": "horizontal"}}));
+        let target = make(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100, "parent": frame.0}));
+        let sibling = make(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 100, "parent": frame.0}));
+        if props.as_object().is_some_and(|p| !p.is_empty()) {
+            ex(&mut s, "node.set", json!({"id": target, "props": props.clone()}));
+        }
+        let cutter = make(&mut s, "shape.rectangle", json!({"x": -500, "y": 50, "width": 1500, "height": 100}));
+        let place = |s: &Session, i: NodeId| s.doc().unwrap().bounds_of(&[i]).unwrap();
+        let (target_box, sibling_box) = (place(&s, target), place(&s, sibling));
+        let g = ids(&ex(&mut s, cmd, json!({"ids": [cutter, target]})))[0];
+        let near =
+            |a: figcraft_geom::Rect, b: figcraft_geom::Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 1e-6);
+        let doc = s.doc().unwrap();
+        assert!(matches!(doc.node(g).unwrap().kind, NodeKind::BooleanOp { op: o } if o == op));
+        assert_eq!(doc.node(g).unwrap().parent, Some(frame), "{cmd} {props}");
+        assert!(near(place(&s, g), target_box), "{cmd} {props}: the group takes the layer's box, {:?} vs {target_box:?}", place(&s, g));
+        assert!(near(place(&s, sibling), sibling_box), "{cmd} {props}: the layer after it stays put, {:?} vs {sibling_box:?}", place(&s, sibling));
+        let mut result = figcraft_render::node_outline(doc, doc.node(g).unwrap()).unwrap().0;
+        result.apply_affine(doc.world_transform(g));
+        let b = figcraft_geom::Shape::bounding_box(&result);
+        let (x0, x1, mid) = (target_box.x0, target_box.x1, target_box.y0 + 50.0);
+        let half = if op == BoolOp::Subtract {
+            figcraft_geom::Rect::new(x0, target_box.y0, x1, mid)
+        } else {
+            figcraft_geom::Rect::new(x0, mid, x1, target_box.y1)
+        };
+        assert!(near(b, half), "{cmd} {props}: the cut is {b:?}, not {half:?}");
+        assert!((area(&s, g) - half.area()).abs() < 1.0, "{cmd} {props}: {}", area(&s, g));
+    }
+}
+
+#[test]
+fn a_wider_cutter_leaves_a_fixed_size_layers_slot_in_the_layout_as_it_was() {
+    cut_in_a_layout(json!({}));
+}
+
+#[test]
+fn a_wider_cutter_leaves_a_filling_layers_slot_in_the_layout_as_it_was() {
+    cut_in_a_layout(json!({"sizingH": "fill"}));
+}
+
+#[test]
+fn a_wider_cutter_leaves_an_absolutely_placed_layer_where_it_was() {
+    cut_in_a_layout(json!({"absolute": true}));
+}
+
+#[test]
+fn a_cutter_too_complex_to_combine_is_kept_as_it_is_in_the_layout() {
+    use figcraft_geom::kurbo::{Rect, Shape};
+    // Bars across and bars down: their union is past the path operations' caps.
+    let bars = |across: bool| {
+        let mut p = figcraft_geom::BezPath::new();
+        for i in 0..750 {
+            let at = f64::from(i) * 4.0;
+            let r = if across { Rect::new(0.0, at, 3000.0, at + 2.0) } else { Rect::new(at, 0.0, at + 2.0, 3000.0) };
+            p.extend(r.path_elements(0.1));
+        }
+        p
+    };
+    let mut s = Session::new();
+    let page = s.page().unwrap();
+    let frame =
+        id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 400, "height": 100, "props": {"layout": "horizontal"}}))["id"]).unwrap();
+    let target = id_of(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100, "parent": frame.0}))["id"]).unwrap();
+    let parts: Vec<NodeId> = [true, false]
+        .into_iter()
+        .map(|across| {
+            let network = figcraft_doc::VectorNetwork::from_path(&bars(across));
+            s.doc_mut().unwrap().create(page, NodeKind::Vector { network: network.into() }, "Bars", -1000.0, -1000.0, 3000.0, 3000.0).unwrap()
+        })
+        .collect();
+    let cutter = id_of(&ex(&mut s, "bool.union", json!({"ids": parts}))["id"]).unwrap();
+    let g = ids(&ex(&mut s, "bool.subtractEach", json!({"ids": [cutter, target]})))[0];
+    let doc = s.doc().unwrap();
+    assert_eq!(doc.node(g).unwrap().children, vec![target, cutter], "the cutter is kept, not swapped for empty geometry");
+    assert!(matches!(doc.node(cutter).unwrap().kind, NodeKind::BooleanOp { .. }));
+}
