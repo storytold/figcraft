@@ -471,7 +471,10 @@ whatever FigCraft's settings say, as above.
   `fade`, `reset`) or one saved in the file, with any `filters` values on top.
   `image.replace {ids?, target?: fill|stroke, index?, data | path}` puts another image in a paint
   (by default each layer's top image paint), keeping its fill mode, crop, position and adjustments;
-  a paint at `index` that isn't an image becomes one, filling the layer.
+  a paint at `index` that isn't an image becomes one, filling the layer. In place of `ids`, pass
+  `style` (a colour style's id or name, with `index?`) to put it in the style's paint, or `slots`
+  (`[{id, fills, index, range: [start, end] | null}]`, the paint slots `selection.colors` lists, a
+  text range's fill among them) to put it in each slot's paint.
   `image.data {image | ids?, target?, index?}` reads an image the file holds, by its key (a paint's
   `image`) or a layer's paint, as `{image, format, width, height, bytes, data}`: `data` is base64 of
   the original file, never re-encoded. Plugins with read access may call it.

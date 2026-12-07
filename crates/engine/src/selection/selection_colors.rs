@@ -187,32 +187,73 @@ fn set_paint(s: &mut Session, p: &Value) -> Result<Value> {
     let targets = checked_targets(s, p, CMD)?;
     let paint = get(p, "paint").and_then(paint_of).ok_or_else(|| bad(CMD, "`paint` must be a paint"))?;
     for target in &targets {
-        let mut paints = target.paints(s.doc()?).ok_or_else(|| bad(CMD, "invalid target"))?;
-        let Some(slot) = paints.get_mut(target.index) else { return Err(bad(CMD, "invalid paint index")) };
-        if *slot == paint {
-            continue;
-        }
-        let old = slot.clone();
-        *slot = paint.clone();
-        let n = s.doc_mut()?.get_mut(target.id)?;
-        // Variables detach only where the edit changed their value; range fills override the node's
-        // paints, whose bindings still belong to the other characters.
-        if let Some((start, end)) = target.range {
-            if let NodeKind::Text(t) = &mut n.kind {
-                t.restyle(start, end, |style| style.fills = Some(paints.clone()));
-            }
-            continue;
-        }
-        if target.fills {
-            n.fills = paints;
-            n.styles.fill = None;
-        } else {
-            n.strokes = paints;
-            n.styles.stroke = None;
-        }
-        rebind_edited_paint(n, target.fills, target.index, &old);
+        edit_slot(s.doc_mut()?, target, CMD, |slot| *slot = paint.clone())?;
     }
     Ok(json!({"ok": true}))
+}
+
+/// Edit the paint in `target`'s slot with `f`, writing it back as `selection.setPaint` does: a text
+/// range takes the edited list as its own fills; a layer's list leaves its paint style, and the
+/// variables bound to the paint detach only where the edit changed their value. Returns whether
+/// the paint changed.
+pub(crate) fn edit_slot(doc: &mut Document, target: &PaintTarget, cmd: &str, f: impl FnOnce(&mut Paint)) -> Result<bool> {
+    let mut paints = target.paints(doc).ok_or_else(|| bad(cmd, "invalid target"))?;
+    let Some(slot) = paints.get_mut(target.index) else { return Err(bad(cmd, "invalid paint index")) };
+    let old = slot.clone();
+    f(slot);
+    if *slot == old {
+        return Ok(false);
+    }
+    let n = doc.get_mut(target.id)?;
+    // Variables detach only where the edit changed their value; range fills override the node's
+    // paints, whose bindings still belong to the other characters.
+    if let Some((start, end)) = target.range {
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.restyle(start, end, |style| style.fills = Some(paints.clone()));
+        }
+        return Ok(true);
+    }
+    if target.fills {
+        n.fills = paints;
+        n.styles.fill = None;
+    } else {
+        n.strokes = paints;
+        n.styles.stroke = None;
+    }
+    rebind_edited_paint(n, target.fills, target.index, &old);
+    Ok(true)
+}
+
+/// Like [`edit_slot`], but a text range is edited span by span: each run of characters that share
+/// a fill list keeps its own list and has `f` applied to its paint at the target's index, so
+/// characters whose paints differ (another crop, adjustments, more fills) keep what is theirs.
+/// Spans without a paint at that index are left alone. Returns whether a paint changed.
+pub(crate) fn edit_spans(doc: &mut Document, target: &PaintTarget, cmd: &str, f: impl Fn(&mut Paint)) -> Result<bool> {
+    let Some((start, end)) = target.range.filter(|(start, end)| start < end) else { return edit_slot(doc, target, cmd, f) };
+    target.paints(doc).ok_or_else(|| bad(cmd, "invalid target"))?;
+    let n = doc.get(target.id)?;
+    let t = n.kind.text().ok_or_else(|| bad(cmd, "invalid target"))?;
+    let mut edits = Vec::new();
+    for (from, to, style) in t.spans() {
+        let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            continue;
+        }
+        let mut paints = style.fills.clone().unwrap_or_else(|| n.fills.clone());
+        let Some(slot) = paints.get_mut(target.index) else { continue };
+        let old = slot.clone();
+        f(slot);
+        if *slot != old {
+            edits.push((from, to, paints));
+        }
+    }
+    let changed = !edits.is_empty();
+    if let NodeKind::Text(t) = &mut doc.get_mut(target.id)?.kind {
+        for (from, to, paints) in edits {
+            t.restyle(from, to, |style| style.fills = Some(paints.clone()));
+        }
+    }
+    Ok(changed)
 }
 
 fn apply_style(s: &mut Session, p: &Value) -> Result<Value> {
