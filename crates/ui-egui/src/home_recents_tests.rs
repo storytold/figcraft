@@ -121,7 +121,7 @@ fn view_and_sort_are_kept_in_the_preferences_and_come_back() {
 
 /// What the services were asked to do.
 #[derive(Default)]
-struct Log {
+pub(crate) struct Log {
     saved: Vec<Prefs>,
     revealed: Vec<PathBuf>,
 }
@@ -175,7 +175,7 @@ fn files(name: &str) -> (PathBuf, Vec<String>) {
     (dir, paths)
 }
 
-fn home(name: &str) -> (Ui, Vec<String>, Arc<Mutex<Log>>) {
+pub(crate) fn home(name: &str) -> (Ui, Vec<String>, Arc<Mutex<Log>>) {
     let (_, paths) = files(name);
     let mut s = Session::empty();
     s.prefs.recent_files = paths.clone();
@@ -194,7 +194,7 @@ fn recents(u: &Ui) -> Value {
 
 /// Frames until every file has been looked at and every picture in view is in (the reader is a
 /// thread of its own) and the fades are over.
-fn settle(u: &mut Ui) -> Vec<Shape> {
+pub(crate) fn settle(u: &mut Ui) -> Vec<Shape> {
     for _ in 0..400 {
         u.frame(vec![]);
         let r = recents(u);
@@ -238,7 +238,7 @@ fn double_click(u: &mut Ui, p: Pos2) {
     u.frame(vec![]);
 }
 
-fn press(u: &mut Ui, key: Key) {
+pub(crate) fn press(u: &mut Ui, key: Key) {
     for pressed in [true, false] {
         u.frame(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]);
     }

@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use chrono::Datelike;
-use egui::{Align2, Color32, CornerRadius, Id, Key, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Color32, CornerRadius, Id, Key, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_engine::Prefs;
 use figcraft_format::thumbnail::{FileKind, Preview};
 use serde_json::{Value, json};
@@ -644,11 +644,16 @@ fn toolbar(ui: &mut Ui, t: &Tokens, view: View, sort: Sort, with_created: bool) 
     ui.add_space(28.0);
     let width = ui.available_width();
     let (row, _) = ui.allocate_exact_size(vec2(width, widgets::FIELD_H), Sense::hover());
-    ui.painter().text(pos2(row.min.x, row.center().y), Align2::LEFT_CENTER, tr("Recent files"), semibold(12.0), t.text_secondary);
-    let toggle = Rect::from_min_size(pos2(row.max.x - 56.0, row.min.y), vec2(56.0, widgets::FIELD_H));
+    // Mirrored in a right-to-left window: the title on the right, the buttons on the left.
+    let rtl = widgets::rtl(ui);
+    let flip = |r: Rect| widgets::flip_rect(rtl, row, r);
+    let title_x = widgets::flip_x(rtl, row, row.min.x);
+    ui.painter().text(pos2(title_x, row.center().y), widgets::align_start(rtl), tr("Recent files"), semibold(12.0), t.text_secondary);
+    let toggle_ltr = Rect::from_min_size(pos2(row.max.x - 56.0, row.min.y), vec2(56.0, widgets::FIELD_H));
+    let toggle = flip(toggle_ltr);
     ui.scope_builder(egui::UiBuilder::new().max_rect(toggle), |ui| {
         let active = Some(if view == View::Grid { 0 } else { 1 });
-        match widgets::segmented(ui, &[(Icon::ViewGrid, tr("Show as grid")), (Icon::ViewList, tr("Show as list"))], active, 28.0) {
+        match widgets::segmented_mirroring(ui, &[(Icon::ViewGrid, tr("Show as grid")), (Icon::ViewList, tr("Show as list"))], active, 28.0) {
             Some(0) if view != View::Grid => action = Some(Action::View(View::Grid)),
             Some(1) if view != View::List => action = Some(Action::View(View::List)),
             _ => {}
@@ -656,7 +661,7 @@ fn toolbar(ui: &mut Ui, t: &Tokens, view: View, sort: Sort, with_created: bool) 
     });
     let label = tr(sort.key.label());
     let w = (ui.painter().layout_no_wrap(label.to_string(), regular(11.0), t.text).size().x + 40.0).max(110.0);
-    let menu = Rect::from_min_size(pos2(toggle.min.x - 8.0 - w, row.min.y), vec2(w, widgets::FIELD_H));
+    let menu = flip(Rect::from_min_size(pos2(toggle_ltr.min.x - 8.0 - w, row.min.y), vec2(w, widgets::FIELD_H)));
     ui.scope_builder(egui::UiBuilder::new().max_rect(menu), |ui| {
         let resp = widgets::dropdown(ui, label, w, None);
         crate::right::menu_popup(&resp).show(|ui| {
@@ -684,7 +689,8 @@ fn toolbar(ui: &mut Ui, t: &Tokens, view: View, sort: Sort, with_created: bool) 
 /// A group's heading in a menu.
 fn heading(ui: &mut Ui, t: &Tokens, text: &str) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
-    ui.painter().text(pos2(r.min.x + 8.0, r.center().y), Align2::LEFT_CENTER, text, regular(10.5), t.text_secondary);
+    let rtl = widgets::rtl(ui);
+    ui.painter().text(pos2(widgets::flip_x(rtl, r, r.min.x + 8.0), r.center().y), widgets::align_start(rtl), text, regular(10.5), t.text_secondary);
 }
 
 /// The id of `path`'s card or row (stable, so the keyboard stays on it as the order changes).
@@ -747,9 +753,11 @@ fn reveal_label() -> &'static str {
 fn arrows(ui: &Ui, recents: &mut Recents, files: &[Shown], across: usize, down: usize) {
     let Some(at) = files.iter().position(|f| ui.memory(|m| m.has_focus(card_id(&f.path)))) else { return };
     let pressed = |k: Key| ui.input(|i| i.key_pressed(k) && !i.modifiers.any());
-    let to = if pressed(Key::ArrowRight) {
+    // A mirrored grid runs from the right: the next card is on the left.
+    let (next, previous) = if widgets::rtl(ui) { (Key::ArrowLeft, Key::ArrowRight) } else { (Key::ArrowRight, Key::ArrowLeft) };
+    let to = if pressed(next) {
         (across > 0).then(|| at + across)
-    } else if pressed(Key::ArrowLeft) {
+    } else if pressed(previous) {
         (across > 0).then(|| at.checked_sub(across)).flatten()
     } else if pressed(Key::ArrowDown) {
         Some(at + down)
@@ -797,8 +805,10 @@ fn grid(ui: &mut Ui, t: &Tokens, recents: &mut Recents, files: &[Shown], now: u6
     let mut fading = false;
     for row in files.chunks(columns) {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), card_h), Sense::hover());
+        // A mirrored grid runs from the right.
+        let rtl = widgets::rtl(ui);
         for (i, file) in row.iter().enumerate() {
-            let rect = Rect::from_min_size(pos2(r.min.x + i as f32 * (card_w + GAP), r.min.y), vec2(card_w, card_h));
+            let rect = widgets::flip_rect(rtl, r, Rect::from_min_size(pos2(r.min.x + i as f32 * (card_w + GAP), r.min.y), vec2(card_w, card_h)));
             let resp = ui.interact(rect, card_id(&file.path), Sense::click());
             a11y::named_button(&resp, &spoken(file, now));
             let resp = resp.on_hover_text(&file.path);
@@ -831,13 +841,14 @@ fn grid(ui: &mut Ui, t: &Tokens, recents: &mut Recents, files: &[Shown], now: u6
 /// A card while its file is being looked at: grey blocks where the picture, icon and text go.
 fn skeleton(ui: &Ui, t: &Tokens, rect: Rect, picture_h: f32) {
     let p = ui.painter();
+    let flip = |r: Rect| widgets::flip_rect(widgets::rtl(ui), rect, r);
     p.rect_filled(rect, CornerRadius::same(8), t.panel);
     let picture = Rect::from_min_size(rect.min, vec2(rect.width(), picture_h)).shrink(1.0);
     p.rect_filled(picture, CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 }, t.field);
     let y = picture.max.y + FOOTER_H / 2.0;
-    p.rect_filled(Rect::from_center_size(pos2(rect.min.x + 24.0, y), vec2(16.0, 16.0)), CornerRadius::same(4), t.field);
-    p.rect_filled(Rect::from_min_size(pos2(rect.min.x + 44.0, y - 11.0), vec2(rect.width() * 0.45, 9.0)), CornerRadius::same(3), t.field);
-    p.rect_filled(Rect::from_min_size(pos2(rect.min.x + 44.0, y + 4.0), vec2(rect.width() * 0.3, 8.0)), CornerRadius::same(3), t.field);
+    p.rect_filled(flip(Rect::from_center_size(pos2(rect.min.x + 24.0, y), vec2(16.0, 16.0))), CornerRadius::same(4), t.field);
+    p.rect_filled(flip(Rect::from_min_size(pos2(rect.min.x + 44.0, y - 11.0), vec2(rect.width() * 0.45, 9.0))), CornerRadius::same(3), t.field);
+    p.rect_filled(flip(Rect::from_min_size(pos2(rect.min.x + 44.0, y + 4.0), vec2(rect.width() * 0.3, 8.0))), CornerRadius::same(3), t.field);
     p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, t.border), StrokeKind::Inside);
 }
 
@@ -882,12 +893,15 @@ fn card(paint: CardPaint<'_>) {
     }
     p.line_segment([pos2(rect.min.x, area.max.y + 0.5), pos2(rect.max.x, area.max.y + 0.5)], Stroke::new(1.0, t.border));
     let y = area.max.y + 1.0 + FOOTER_H / 2.0;
-    file_icon(ui, t, pos2(rect.min.x + 24.0, y), file);
-    let (x, w) = (rect.min.x + 44.0, rect.width() - 56.0);
+    // The mark and the text from the card's start edge: its right in a right-to-left window.
+    let rtl = widgets::rtl(ui);
+    let (fx, start) = (|x: f32| widgets::flip_x(rtl, rect, x), widgets::align_start(rtl));
+    file_icon(ui, t, pos2(fx(rect.min.x + 24.0), y), file);
+    let (x, w) = (fx(rect.min.x + 44.0), rect.width() - 56.0);
     let name = widgets::elide_font(ui, &file.name, w, semibold(12.5));
-    p.text(pos2(x, y - 8.0), Align2::LEFT_CENTER, name, semibold(12.5), t.text);
+    p.text(pos2(x, y - 8.0), start, name, semibold(12.5), t.text);
     let detail = widgets::elide_font(ui, &file.detail(now), w, regular(11.5));
-    p.text(pos2(x, y + 9.0), Align2::LEFT_CENTER, detail, regular(11.5), t.text_secondary);
+    p.text(pos2(x, y + 9.0), start, detail, regular(11.5), t.text_secondary);
     if selected {
         p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(2.0, ACCENT), StrokeKind::Inside);
     } else {
@@ -910,11 +924,15 @@ fn list(ui: &mut Ui, t: &Tokens, recents: &mut Recents, files: &[Shown], now: u6
     // Each column's left edge: the name takes what the dates leave.
     let date_x = |i: usize| width - date_w * (columns.len() - i) as f32;
     let mut action = None;
+    // Laid out left to right, mirrored inside the table in a right-to-left window: the names on
+    // the right, the dates to their left.
+    let rtl = widgets::rtl(ui);
+    let start = widgets::align_start(rtl);
     let (header, _) = ui.allocate_exact_size(vec2(width, HEADER_H), Sense::hover());
     for (i, (key, label)) in columns.iter().enumerate() {
         let x0 = if i == 0 { header.min.x } else { header.min.x + date_x(i) };
         let x1 = if i + 1 < columns.len() { header.min.x + date_x(i + 1) } else { header.max.x };
-        let cell = Rect::from_min_max(pos2(x0, header.min.y), pos2(x1, header.max.y));
+        let cell = widgets::flip_rect(rtl, header, Rect::from_min_max(pos2(x0, header.min.y), pos2(x1, header.max.y)));
         let resp = ui.interact(cell, Id::unique(("home_recents_header", key.id())), Sense::click());
         a11y::button(&resp, &trf("Sort by {column}", &[("column", label)]));
         let on = sort.key == *key;
@@ -922,14 +940,17 @@ fn list(ui: &mut Ui, t: &Tokens, recents: &mut Recents, files: &[Shown], now: u6
             ui.painter().rect_filled(cell, CornerRadius::same(4), t.hover);
         }
         let font = if on { semibold(11.0) } else { regular(11.0) };
-        let end = ui
-            .painter()
-            .text(pos2(cell.min.x + 12.0, cell.center().y), Align2::LEFT_CENTER, *label, font, if on { t.text } else { t.text_secondary })
-            .max
-            .x;
+        let painted = ui.painter().text(
+            pos2(widgets::flip_x(rtl, cell, cell.min.x + 12.0), cell.center().y),
+            start,
+            *label,
+            font,
+            if on { t.text } else { t.text_secondary },
+        );
         if on {
             let icon = if sort.descending { Icon::Chevron } else { Icon::ChevronUp };
-            icons::paint(ui.painter(), Rect::from_center_size(pos2(end + 10.0, cell.center().y), vec2(10.0, 10.0)), icon, t.icon_secondary);
+            let x = if rtl { painted.min.x - 10.0 } else { painted.max.x + 10.0 };
+            icons::paint(ui.painter(), Rect::from_center_size(pos2(x, cell.center().y), vec2(10.0, 10.0)), icon, t.icon_secondary);
         }
         if resp.has_focus() {
             ui.painter().rect_stroke(cell, CornerRadius::same(4), Stroke::new(2.0, t.focus), StrokeKind::Outside);
@@ -962,15 +983,10 @@ fn list(ui: &mut Ui, t: &Tokens, recents: &mut Recents, files: &[Shown], now: u6
         if resp.has_focus() && !selected {
             p.rect_stroke(r, CornerRadius::same(5), Stroke::new(2.0, t.focus), StrokeKind::Inside);
         }
-        file_icon(ui, t, pos2(r.min.x + 20.0, r.center().y), file);
+        let fx = |x: f32| widgets::flip_x(rtl, r, x);
+        file_icon(ui, t, pos2(fx(r.min.x + 20.0), r.center().y), file);
         let name_w = date_x(1) - 52.0;
-        p.text(
-            pos2(r.min.x + 40.0, r.center().y),
-            Align2::LEFT_CENTER,
-            widgets::elide_font(ui, &file.name, name_w, regular(12.0)),
-            regular(12.0),
-            t.text,
-        );
+        p.text(pos2(fx(r.min.x + 40.0), r.center().y), start, widgets::elide_font(ui, &file.name, name_w, regular(12.0)), regular(12.0), t.text);
         let cells: Vec<String> = columns
             .iter()
             .skip(1)
@@ -986,14 +1002,8 @@ fn list(ui: &mut Ui, t: &Tokens, recents: &mut Recents, files: &[Shown], now: u6
             })
             .collect();
         for (i, text) in cells.iter().enumerate() {
-            let x = r.min.x + date_x(i + 1) + 12.0;
-            p.text(
-                pos2(x, r.center().y),
-                Align2::LEFT_CENTER,
-                widgets::elide_font(ui, text, date_w - 16.0, regular(11.5)),
-                regular(11.5),
-                t.text_secondary,
-            );
+            let x = fx(r.min.x + date_x(i + 1) + 12.0);
+            p.text(pos2(x, r.center().y), start, widgets::elide_font(ui, text, date_w - 16.0, regular(11.5)), regular(11.5), t.text_secondary);
         }
         p.line_segment([pos2(r.min.x, r.max.y - 0.5), pos2(r.max.x, r.max.y - 0.5)], Stroke::new(1.0, t.border.gamma_multiply(0.6)));
     }

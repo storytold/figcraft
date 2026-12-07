@@ -29,42 +29,46 @@ pub(crate) fn prop_row(app: &mut FigApp, ui: &mut Ui, p: &figcraft_engine::devin
         ui.painter().rect_filled(r.shrink2(vec2(8.0, 0.0)), CornerRadius::same(5), t.hover);
     }
     let painter = ui.painter();
+    // Laid out left to right, mirrored inside the row in a right-to-left window.
+    let rtl = widgets::rtl(ui);
+    let (fx, flip) = (|x: f32| widgets::flip_x(rtl, r, x), |rect: Rect| widgets::flip_rect(rtl, r, rect));
     // The engine's property labels ("Width") are keys of their own.
     let label = tr(&p.label);
     // Elided before the value column (some languages' labels run longer).
     painter.text(
-        pos2(r.min.x + PAD, r.center().y),
-        Align2::LEFT_CENTER,
+        pos2(fx(r.min.x + PAD), r.center().y),
+        widgets::align_start(rtl),
         widgets::elide(ui, label, 96.0 - PAD - 6.0),
         regular(11.0),
         t.text_secondary,
     );
-    // The style or variable, right-aligned as a chip.
+    // The style or variable, at the row's end as a chip.
     let mut right = r.max.x - widgets::PAD_RIGHT;
     if let Some(token) = &p.token {
         let galley = painter.layout_no_wrap(token.clone(), regular(10.0), t.text_secondary);
-        let chip =
+        let chip_ltr =
             Rect::from_min_max(pos2((right - galley.size().x - 12.0).max(r.min.x + 196.0), r.center().y - 9.0), pos2(right, r.center().y + 9.0));
+        let chip = flip(chip_ltr);
         painter.rect_filled(chip, CornerRadius::same(4), t.field);
         painter.with_clip_rect(chip.shrink2(vec2(6.0, 0.0))).galley(
             pos2(chip.min.x + 6.0, chip.center().y - galley.size().y / 2.0),
             galley,
             t.text_secondary,
         );
-        right = chip.min.x - 6.0;
+        right = chip_ltr.min.x - 6.0;
     }
     let mut x = r.min.x + 96.0;
     if let Some(c) = p.color.as_deref().and_then(figcraft_color::Color::from_hex) {
         let sw = Rect::from_min_size(pos2(x, r.center().y - 6.0), vec2(12.0, 12.0));
-        widgets::paint_swatch(painter, sw, &Paint::solid(c));
+        widgets::paint_swatch(painter, flip(sw), &Paint::solid(c));
         x += 18.0;
     }
-    let value_r = Rect::from_min_max(pos2(x, r.min.y), pos2(right.max(x + 10.0), r.max.y));
+    let value_r = flip(Rect::from_min_max(pos2(x, r.min.y), pos2(right.max(x + 10.0), r.max.y)));
     // Numbers read with the UI language's decimal separator; names and text are shown as written,
     // and a click copies the value as the engine gives it.
     let shown =
         if matches!(p.label.as_str(), "Font" | "Style" | "Font style" | "Content") { p.value.clone() } else { crate::i18n::local_numbers(&p.value) };
-    painter.with_clip_rect(value_r).text(pos2(x, r.center().y), Align2::LEFT_CENTER, shown, regular(11.0), t.text);
+    painter.with_clip_rect(value_r).text(pos2(fx(x), r.center().y), widgets::align_start(rtl), shown, regular(11.0), t.text);
     if resp.clicked() {
         app.clipboard_set_text(&p.value);
         app.toast(trf("Copied {value}", &[("value", &label.to_lowercase())]));
@@ -110,18 +114,21 @@ fn inspect_assets(app: &mut FigApp, ui: &mut Ui, doc: &Document, assets: &[figcr
     for a in assets {
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ASSET_ROW_H), Sense::click());
         let resp = resp.tip(trf("Export {name}", &[("name", &a.name)]));
+        // Laid out left to right, mirrored inside the row in a right-to-left window.
+        let rtl = widgets::rtl(ui);
+        let flip = |rect: Rect| widgets::flip_rect(rtl, r, rect);
         if resp.hovered() {
             ui.painter().rect_filled(r.shrink2(vec2(8.0, 1.0)), CornerRadius::same(6), t.hover);
             icons::paint(
                 ui.painter(),
-                Rect::from_center_size(pos2(r.max.x - widgets::PAD_RIGHT - 6.0, r.center().y), vec2(12.0, 12.0)),
+                flip(Rect::from_center_size(pos2(r.max.x - widgets::PAD_RIGHT - 6.0, r.center().y), vec2(12.0, 12.0))),
                 Icon::Export,
                 t.icon,
             );
         }
         // The preview, as exporting it paints it (a slice shows the page under it). Rows scrolled
         // out of view draw nothing, so they don't pay for a thumbnail either.
-        let thumb = Rect::from_min_size(pos2(r.min.x + PAD, r.center().y - ASSET_THUMB / 2.0), vec2(ASSET_THUMB, ASSET_THUMB));
+        let thumb = flip(Rect::from_min_size(pos2(r.min.x + PAD, r.center().y - ASSET_THUMB / 2.0), vec2(ASSET_THUMB, ASSET_THUMB)));
         ui.painter().rect_filled(thumb, CornerRadius::same(4), t.field);
         let tex = if ui.is_rect_visible(r) {
             state.thumbs.entry(a.id).or_insert_with(|| crate::assets_panel::thumbnail(ui.ctx(), doc, a.id, px)).clone()
@@ -138,10 +145,11 @@ fn inspect_assets(app: &mut FigApp, ui: &mut Ui, doc: &Document, assets: &[figcr
         }
         ui.painter().rect_stroke(thumb, CornerRadius::same(4), Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
         // The name, and the format to export it as (its first export setting's, until chosen).
-        let x = thumb.max.x + 10.0;
-        let name_r = Rect::from_min_max(pos2(x, r.min.y + 5.0), pos2(r.max.x - widgets::PAD_RIGHT, r.min.y + 27.0));
+        let x = r.min.x + PAD + ASSET_THUMB + 10.0;
+        let name_r = flip(Rect::from_min_max(pos2(x, r.min.y + 5.0), pos2(r.max.x - widgets::PAD_RIGHT, r.min.y + 27.0)));
         let name = widgets::elide(ui, &a.name, name_r.width());
-        ui.painter().with_clip_rect(name_r).text(pos2(name_r.min.x, name_r.center().y), Align2::LEFT_CENTER, &name, regular(11.0), t.text);
+        let name_at = pos2(if rtl { name_r.max.x } else { name_r.min.x }, name_r.center().y);
+        ui.painter().with_clip_rect(name_r).text(name_at, widgets::align_start(rtl), &name, regular(11.0), t.text);
         let idx = state
             .formats
             .get(&a.id)
@@ -149,7 +157,7 @@ fn inspect_assets(app: &mut FigApp, ui: &mut Ui, doc: &Document, assets: &[figcr
             .filter(|i| *i < ExportFormat::ALL.len())
             .unwrap_or_else(|| ExportFormat::ALL.iter().position(|f| Some(*f) == a.settings.first().map(|s| s.format)).unwrap_or(0));
         let fmt = ExportFormat::ALL[idx];
-        let btn = Rect::from_min_size(pos2(x, r.min.y + 31.0), vec2(74.0, 20.0));
+        let btn = flip(Rect::from_min_size(pos2(x, r.min.y + 31.0), vec2(74.0, 20.0)));
         let btn_resp = ui.interact(btn, Id::unique(("inspect_asset_format", a.id)), Sense::click());
         a11y::combo(&btn_resp, tr("Format"), fmt.label(), a11y::menu_open(&btn_resp));
         if btn_resp.hovered() {
@@ -158,8 +166,15 @@ fn inspect_assets(app: &mut FigApp, ui: &mut Ui, doc: &Document, assets: &[figcr
         } else {
             ui.painter().rect_filled(btn, CornerRadius::same(5), t.field);
         }
-        ui.painter().text(pos2(btn.min.x + 8.0, btn.center().y), Align2::LEFT_CENTER, fmt.label(), regular(11.0), t.text);
-        icons::paint(ui.painter(), Rect::from_center_size(pos2(btn.max.x - 9.0, btn.center().y), vec2(10.0, 10.0)), Icon::Chevron, t.icon_secondary);
+        // The format at the button's start, its chevron at the end.
+        let bx = |x: f32| widgets::flip_x(rtl, btn, x);
+        ui.painter().text(pos2(bx(btn.min.x + 8.0), btn.center().y), widgets::align_start(rtl), fmt.label(), regular(11.0), t.text);
+        icons::paint(
+            ui.painter(),
+            Rect::from_center_size(pos2(bx(btn.max.x - 9.0), btn.center().y), vec2(10.0, 10.0)),
+            Icon::Chevron,
+            t.icon_secondary,
+        );
         menu_popup(&btn_resp).show(|ui| {
             for (i, f) in ExportFormat::ALL.iter().enumerate() {
                 if menu_item(ui, f.label(), "") {

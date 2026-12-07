@@ -172,7 +172,7 @@ fn edit_link(server: &str, file: &str) -> String {
 }
 
 /// A record as the preferences file holds it: `File <id>`, shared with a code or not.
-fn record(server: &str, file: &str, shared: bool) -> Value {
+pub(crate) fn record(server: &str, file: &str, shared: bool) -> Value {
     let mut r = json!({"server": server, "file": file, "name": format!("File {file}"), "owner": OWNER, "edit": edit_link(server, file), "created": 1_791_800_000u64, "opened": 1_791_800_000u64});
     if shared {
         r["shared"] = serde_json::to_value(links(file, 0)).unwrap();
