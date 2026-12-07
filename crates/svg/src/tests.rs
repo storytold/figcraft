@@ -545,3 +545,79 @@ fn shared_path_writer_matches_legacy_bytes_across_coordinate_boundaries() {
         }
     }
 }
+
+/// Text layer "abcd" in black with an underline, for the decoration colour exports below.
+fn underlined_text(color: Option<&str>) -> (Document, figcraft_doc::NodeId) {
+    use figcraft_doc::{TextData, TextDecoration};
+    figcraft_text::scan_system_fonts();
+    let mut d = Document::new("t");
+    let page = d.first_page().unwrap();
+    let mut text = TextData::new("abcd");
+    text.style.font_size = 24.0;
+    text.style.decoration = TextDecoration::Underline;
+    text.style.set_look(|l| l.color = color.and_then(Color::from_hex));
+    let id = d.create(page, NodeKind::Text(text.into()), "Text", 0.0, 0.0, 200.0, 40.0).unwrap();
+    d.get_mut(id).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    (d, id)
+}
+
+/// The `<path>` element painted in `color`, if exactly one is.
+fn path_in<'a>(svg: &'a str, color: &str) -> &'a str {
+    let paths: Vec<&str> = svg.split("<path").skip(1).filter(|p| p.contains(&format!("fill=\"#{color}\""))).collect();
+    assert_eq!(paths.len(), 1, "one path in #{color}\n{svg}");
+    paths[0]
+}
+
+#[test]
+fn coloured_underline_exports_as_its_own_path_in_its_colour() {
+    let (d, id) = underlined_text(Some("FF0000"));
+    let svg = export_svg(&d, &[id], &SvgOptions::default()).unwrap();
+    assert_eq!(svg.matches("<path ").count(), 2, "{svg}");
+    let glyphs = path_in(&svg, "000000");
+    let line = path_in(&svg, "FF0000");
+    // The underline is one straight bar, and the glyphs no longer carry it.
+    assert!(!line.contains('Q') && !line.contains('C'), "{line}");
+    let (d2, id2) = underlined_text(None);
+    let plain = export_svg(&d2, &[id2], &SvgOptions::default()).unwrap();
+    assert!(path_in(&plain, "000000").len() > glyphs.len(), "{plain}\n{svg}");
+}
+
+#[test]
+fn uncoloured_underline_paints_with_the_text_fill() {
+    let (d, id) = underlined_text(None);
+    let svg = export_svg(&d, &[id], &SvgOptions::default()).unwrap();
+    assert_eq!(svg.matches("<path ").count(), 1, "{svg}");
+    assert!(svg.contains("fill=\"#000000\""), "{svg}");
+}
+
+#[test]
+fn mixed_runs_paint_each_decoration_in_its_own_colour_or_its_run_fill() {
+    use figcraft_doc::{NodeKind as K, StyleRun};
+    // "ab" underlined in red over black text; "cd" green, its underline in the run's own green.
+    let (mut d, id) = underlined_text(Some("FF0000"));
+    let underlined_green = |d: &mut Document, underline: bool| {
+        let K::Text(t) = &mut d.get_mut(id).unwrap().kind else { return };
+        let mut style = t.style.clone();
+        style.set_look(|l| l.color = None);
+        if !underline {
+            style.decoration = figcraft_doc::TextDecoration::None;
+        }
+        style.fills = Some(vec![Paint::solid(Color::from_hex("00FF00").unwrap())]);
+        t.runs = vec![StyleRun { start: 2, end: 4, style }];
+        t.normalize();
+    };
+    underlined_green(&mut d, true);
+    let svg = export_svg(&d, &[id], &SvgOptions::default()).unwrap();
+    assert_eq!(svg.matches("<path ").count(), 3, "{svg}");
+    let red = path_in(&svg, "FF0000");
+    assert!(!red.contains('Q') && !red.contains('C'), "{red}");
+    let green = path_in(&svg, "00FF00").to_string();
+    let black = path_in(&svg, "000000");
+    assert!(!black.contains("FF0000"), "{black}");
+    // The green run's underline is part of its glyph path, painted with the run's fill.
+    underlined_green(&mut d, false);
+    let bare = export_svg(&d, &[id], &SvgOptions::default()).unwrap();
+    let bare_green = path_in(&bare, "00FF00");
+    let d_of = |p: &str| p.split("d=\"").nth(1).and_then(|s| s.split('"').next()).unwrap().to_string();
+    assert!(d_of(&green).starts_with(&d_of(bare_green)) && d_of(&green).len() > d_of(bare_green).len(), "{svg}\n{bare}");
+}

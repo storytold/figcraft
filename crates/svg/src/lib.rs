@@ -1310,6 +1310,8 @@ pub fn try_export_svg(doc: &Document, ids: &[NodeId], opts: &SvgOptions) -> Resu
 
 /// Text layer `n`'s glyph outlines grouped by style, each with the fills it paints in (its own, else
 /// the layer's), in layer space. `None` unless some character range has fills of its own.
+/// Decorations paint with their style's fills; a decoration with its own colour has a style of its
+/// own in the layout (solid in that colour), so it gets a path of its own, as on the canvas and in PDF.
 fn text_run_paths(n: &Node) -> Option<Vec<(BezPath, Vec<Paint>)>> {
     let NodeKind::Text(_) = &n.kind else { return None };
     let (layout, dy) = figcraft_text::layout_node(n)?;
