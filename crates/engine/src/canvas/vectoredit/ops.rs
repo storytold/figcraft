@@ -875,9 +875,18 @@ pub fn in_polygon(points: &[Point], poly: &[Point]) -> Vec<usize> {
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The Eraser's work on this thread: segments checked against a brush, and those of them
+    /// sampled (tests measure it instead of timing it).
+    pub(super) static ERASE_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 /// The parameter ranges of segment `seg` inside a circle (sampled, edges refined).
 fn inside_ranges(net: &VectorNetwork, seg: usize, c: Point, r: f64) -> Vec<(f64, f64)> {
     let Some(cb) = net.cubic(seg) else { return vec![] };
+    #[cfg(test)]
+    ERASE_WORK.with(|w| w.set((w.get().0 + 1, w.get().1)));
     // The curve stays within its control points' box: a box out of reach has nothing inside, and
     // skipping it before sampling keeps a long stroke over a large path from stalling (#3107).
     let bb = Rect::from_points(cb.p0, cb.p3).union_pt(cb.p1).union_pt(cb.p2);
@@ -885,6 +894,8 @@ fn inside_ranges(net: &VectorNetwork, seg: usize, c: Point, r: f64) -> Vec<(f64,
     if gap.hypot() >= r {
         return vec![];
     }
+    #[cfg(test)]
+    ERASE_WORK.with(|w| w.set((w.get().0, w.get().1 + 1)));
     // Strictly inside, so points exactly on the circle (earlier cuts) count as outside.
     let inside = |t: f64| (cb.eval(t) - c).hypot() < r * (1.0 - 1e-9) - 1e-9;
     // Bisect the boundary between an inside and an outside parameter; return the outside end.
