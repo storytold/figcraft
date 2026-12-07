@@ -677,6 +677,8 @@ pub struct ToolState {
     pub scale_anchor: (u8, u8),
     /// The last drag move handled (a held button repeats it every frame).
     pub(crate) last_move: Option<PointerEvent>,
+    /// The marker or highlighter stroke under way resting to become a clean shape (#2641).
+    pub(crate) ink_hold: crate::board::InkHold,
     /// The name labels of top-level frames and sections as the canvas last drew them (each label's
     /// corners on the page, turned with its frame): the Move and Scale tools treat a press or
     /// hover on one as on its frame.

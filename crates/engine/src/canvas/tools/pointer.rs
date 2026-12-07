@@ -167,7 +167,8 @@ impl Session {
         if ev.kind != PointerKind::Move {
             self.tool.last_move = None;
         } else if self.tool.busy() {
-            if self.tool.last_move.as_ref() == Some(ev) {
+            // A marker or highlighter stroke that rested long enough goes on: the rest makes a shape.
+            if self.tool.last_move.as_ref() == Some(ev) && !self.ink_hold_due() {
                 return Ok(());
             }
             self.tool.last_move = Some(ev.clone());
