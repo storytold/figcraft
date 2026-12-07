@@ -226,3 +226,67 @@ fn a_set_keeps_each_named_text_definition_and_layers_read_their_own() {
         assert!(names.iter().all(|n| props.contains_key(*n)), "{} holds {:?}", set.name, props.keys().collect::<Vec<_>>());
     }
 }
+
+/// Rich text `characters` styled `ids`, whose override table entries say where their characters
+/// sit (`Some`) or only change their size (`None`).
+fn rich(characters: &str, ids: &[u64], table: &[(u64, Option<&'static str>)]) -> Kv<'static> {
+    let entries = table
+        .iter()
+        .map(|(id, p)| {
+            let mut fields = vec![("styleID", Kv::Uint(*id))];
+            fields.push(p.map_or(("fontSize", Kv::Float(20.0)), |p| ("fontVariantPosition", Kv::Enum(p))));
+            o(fields)
+        })
+        .collect();
+    o(vec![
+        ("characters", s(characters)),
+        ("characterStyleIDs", Kv::Array(ids.iter().map(|i| Kv::Uint(*i)).collect())),
+        ("styleOverrideTable", Kv::Array(entries)),
+    ])
+}
+
+/// #2338: a text property's value replaces the text with its own override table, whose style ids
+/// say nothing about the main's: a value raising nothing doesn't take the main's superscript, and
+/// one lowering its own characters keeps that.
+#[test]
+fn a_text_property_value_brings_its_own_superscript_and_subscript() {
+    use figcraft_doc::TextPosition::{None as Line, Subscript as Sub, Superscript as Sup};
+    let assign = |id: u32, name: &str, value: Kv<'static>| {
+        node(
+            id,
+            "INSTANCE",
+            name,
+            Some(2),
+            vec![
+                ("symbolData", o(vec![("symbolID", g(10))])),
+                ("componentPropAssignments", Kv::Array(vec![o(vec![("defID", g(71)), ("value", o(vec![("textValue", value)]))])])),
+            ],
+        )
+    };
+    let msg = message(vec![
+        node(
+            10,
+            "SYMBOL",
+            "Note",
+            Some(2),
+            vec![(
+                "componentPropDefs",
+                Kv::Array(vec![definition(71, "Mark", "TEXT", o(vec![("textValue", rich("a1", &[0, 1], &[(1, Some("SUPER"))]))]))]),
+            )],
+        ),
+        node(12, "TEXT", "Mark", Some(10), vec![("textData", rich("a1", &[0, 1], &[(1, Some("SUPER"))])), bound("TEXT_DATA", 71)]),
+        assign(20, "Lowered", rich("bc", &[0, 1], &[(1, Some("SUB"))])),
+        assign(30, "Larger", rich("de", &[0, 1], &[(1, None)])),
+    ]);
+    let (rest, _, _) = to_rest(&msg, "Synthetic", crate::rest::MAX_NODES);
+    assert_eq!(by_id(&rest["document"], "I9:20;9:12")["characters"], "bc");
+    let (doc, _) = crate::rest::import_fig(&rest, &crate::rest::no_images).unwrap();
+    let positions = |parent: &str| {
+        let parent = doc.ids().filter_map(|id| doc.node(id)).find(|n| n.name == parent).unwrap();
+        let td = doc.node(parent.children[0]).and_then(|n| n.kind.text()).unwrap();
+        (0..td.char_count()).map(|i| td.position_of(td.style_at(i))).collect::<Vec<_>>()
+    };
+    assert_eq!(positions("Note"), [Line, Sup]);
+    assert_eq!(positions("Lowered"), [Line, Sub], "the value's own subscript");
+    assert_eq!(positions("Larger"), [Line, Line], "style 1 of the value is its own");
+}

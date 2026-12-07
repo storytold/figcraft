@@ -98,35 +98,95 @@ pub(super) fn to_rest_for(msg: &Kv, name: &str, max_nodes: usize, board: bool) -
     (mapped.json, mapped.warnings, networks)
 }
 
-/// Where a text's characters sit, as the file says it (`fontVariantPosition`): the layer's own and
-/// its override table's, by style id. `own` is `None` where the file doesn't say; `table` is `Some`
-/// wherever the record carries text, even with no position in it, because style ids belong to
-/// their own table: replaced text must not take the positions of the text it replaced.
+/// A style id as a text's per-character ids and its override table give it (0 is the base style).
+fn style_id(v: Option<f64>) -> Option<u64> {
+    v.filter(|i| i.is_finite() && *i >= 0.0 && *i <= f64::from(u32::MAX)).map(|i| i as u64)
+}
+
+/// Per-character style ids without the trailing base-style ones, which a writer may leave out.
+fn trimmed(mut ids: Vec<u64>) -> Vec<u64> {
+    while ids.last() == Some(&0) {
+        ids.pop();
+    }
+    ids
+}
+
+/// Rich text as a `.fig` record holds it: its characters, which style each takes, and where the
+/// characters of each override table entry sit. Style ids belong to their own table, so a table's
+/// positions only apply to the text it came with.
+struct Rich<'s> {
+    characters: &'s str,
+    ids: Vec<u64>,
+    table: Vec<(u64, &'s str)>,
+}
+
+impl<'s> Rich<'s> {
+    fn of(d: &'s Kv<'_>) -> Option<Self> {
+        let characters = d.get("characters").and_then(Kv::str)?;
+        let ids = d.get("characterStyleIDs").map(Kv::list).unwrap_or_default().iter().map(|i| style_id(i.f64()).unwrap_or(0)).collect();
+        let table = d
+            .get("styleOverrideTable")
+            .map(Kv::list)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|st| {
+                Some((style_id(st.get("styleID").and_then(Kv::f64)).filter(|i| *i >= 1)?, st.get("fontVariantPosition").and_then(Kv::str)?))
+            })
+            .collect();
+        Some(Self { characters, ids: trimmed(ids), table })
+    }
+
+    /// Whether the mapper wrote this text for `layer`: the same characters, styled the same way.
+    fn is_text_of(&self, layer: &Value) -> bool {
+        let ids = layer
+            .get("characterStyleOverrides")
+            .and_then(Value::as_array)
+            .map_or_else(Vec::new, |a| a.iter().map(|i| i.as_u64().unwrap_or(0)).collect());
+        layer.get("characters").and_then(Value::as_str) == Some(self.characters) && trimmed(ids) == self.ids
+    }
+}
+
+/// Where a text's characters sit, as one record of the file says it (`fontVariantPosition`): the
+/// layer's own, and its text with the positions of its override table. `None` where the record
+/// doesn't say.
 #[derive(Default)]
 struct Positions<'s> {
     own: Option<&'s str>,
-    table: Option<Vec<(u64, &'s str)>>,
+    text: Option<Rich<'s>>,
 }
 
 impl<'s> Positions<'s> {
     fn of(n: &'s Kv<'_>) -> Self {
-        let table = n.get("textData").map(|d| {
-            d.get("styleOverrideTable")
-                .map(Kv::list)
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|st| {
-                    let id = st.get("styleID").and_then(Kv::f64).filter(|i| i.is_finite() && *i >= 1.0 && *i <= f64::from(u32::MAX))?;
-                    Some((id as u64, st.get("fontVariantPosition").and_then(Kv::str)?))
-                })
-                .collect::<Vec<_>>()
-        });
-        Self { own: n.get("fontVariantPosition").and_then(Kv::str), table }
+        Self { own: n.get("fontVariantPosition").and_then(Kv::str), text: n.get("textData").and_then(Rich::of) }
     }
 
     /// Whether the record sets any position at all.
     fn says(&self) -> bool {
-        self.own.is_some() || self.table.as_ref().is_some_and(|t| !t.is_empty())
+        self.own.is_some() || self.text.as_ref().is_some_and(|t| !t.table.is_empty())
+    }
+}
+
+/// The rich text values of text component properties (`TEXT_DATA`): definitions' defaults and
+/// assignments, on layers and in instance override rows, in whichever form the file wrote them.
+fn property_texts<'s>(n: &'s Kv<'_>, out: &mut Vec<Rich<'s>>) {
+    fn walk<'s>(v: &'s Kv<'_>, depth: usize, out: &mut Vec<Rich<'s>>) {
+        if depth > 6 || out.len() >= 10_000 {
+            return;
+        }
+        if let Some(rich) = Rich::of(v) {
+            out.push(rich);
+            return;
+        }
+        match v {
+            Kv::Object(fields) => fields.iter().for_each(|(_, f)| walk(f, depth + 1, out)),
+            Kv::Array(items) => items.iter().for_each(|i| walk(i, depth + 1, out)),
+            _ => {}
+        }
+    }
+    for key in ["componentPropDefs", "componentPropAssignments"] {
+        if let Some(v) = n.get(key) {
+            walk(v, 0, out);
+        }
     }
 }
 
@@ -154,21 +214,25 @@ fn put_position(style: Option<&mut Value>, position: &str) {
 /// Copy superscript and subscript onto each mapped text layer, the sample layers of text styles
 /// and the copies an instance expands (its override first, as for glass), as the toggles in
 /// `opentypeFlags` the REST import reads (#2338). Only the override entries the mapper wrote are
-/// filled in, so a copy whose text was replaced takes no entry the file doesn't have.
+/// filled in, from the table that came with the text the mapper wrote, so replaced text (by an
+/// override or a text property) takes no position of the text it replaced.
 fn text_positions(msg: &Kv, json: &mut Value) {
     let mut by_id: std::collections::BTreeMap<String, Positions> = std::collections::BTreeMap::new();
+    let mut properties: Vec<Rich> = Vec::new();
     let mut any = false;
     for n in msg.get("nodeChanges").map(Kv::list).unwrap_or_default() {
         let Some(id) = node_id(n) else { continue };
+        property_texts(n, &mut properties);
         let own = Positions::of(n);
         any |= own.says();
-        if own.own.is_some() || own.table.is_some() {
+        if own.own.is_some() || own.text.is_some() {
             by_id.insert(id.clone(), own);
         }
         for row in n.get("symbolData").and_then(|d| d.get("symbolOverrides")).map(Kv::list).unwrap_or_default() {
+            property_texts(row, &mut properties);
             let p = Positions::of(row);
             any |= p.says();
-            if p.own.is_none() && p.table.is_none() {
+            if p.own.is_none() && p.text.is_none() {
                 continue;
             }
             let path: Option<Vec<String>> =
@@ -178,7 +242,7 @@ fn text_positions(msg: &Kv, json: &mut Value) {
             }
         }
     }
-    if !any {
+    if !any && properties.iter().all(|p| p.table.is_empty()) {
         return;
     }
     // A text style's sample layer, by the style's id, so a layer linked to it takes its position.
@@ -215,7 +279,16 @@ fn text_positions(msg: &Kv, json: &mut Value) {
         if let Some(own) = found.iter().find_map(|p| p.own).or(linked) {
             put_position(layer.get_mut("style"), own);
         }
-        if let Some(table) = found.iter().find_map(|p| p.table.as_ref()) {
+        // The characters' positions come with the text the mapper wrote: the record that replaced
+        // the text last, when its text is the layer's; else a text property's value that is (an
+        // assignment rebuilds the text from it). Several values that read the same but place
+        // their characters differently can't be told apart, so none of them applies.
+        let table = found.iter().find_map(|p| p.text.as_ref()).filter(|t| t.is_text_of(layer)).map(|t| &t.table).or_else(|| {
+            let mut matching = properties.iter().filter(|t| t.is_text_of(layer));
+            let first = matching.next()?;
+            matching.all(|t| t.table == first.table).then_some(&first.table)
+        });
+        if let Some(table) = table {
             for (sid, position) in table {
                 put_position(layer.get_mut("styleOverrideTable").and_then(|t| t.get_mut(sid.to_string())), position);
             }
