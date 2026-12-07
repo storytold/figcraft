@@ -46,6 +46,8 @@ struct Group {
     tools: &'static [(ToolId, Icon)],
     /// What a one-tool group's flyout offers instead of tools (boards: colours, shapes, stamps).
     options: Options,
+    /// Drawn as a picture of its tool standing in the pill (Draw mode's Pen and Pencil).
+    stand: bool,
 }
 
 /// The choices a board tool's flyout shows.
@@ -59,7 +61,11 @@ pub(crate) enum Options {
 
 impl Group {
     const fn tools(key: &'static str, name: &'static str, tools: &'static [(ToolId, Icon)]) -> Group {
-        Group { key, name, tools, options: Options::None }
+        Group { key, name, tools, options: Options::None, stand: false }
+    }
+    /// A one-tool group drawn as its tool standing in the pill, its point up.
+    const fn standing(key: &'static str, name: &'static str, tools: &'static [(ToolId, Icon)]) -> Group {
+        Group { key, name, tools, options: Options::None, stand: true }
     }
     fn has_flyout(&self) -> bool {
         self.tools.len() > 1 || self.options != Options::None
@@ -97,11 +103,11 @@ const DEV_GROUPS: &[Group] =
     &[MOVE, FRAME, SHAPE, PEN, TEXT, COMMENT, Group::tools("annotation", tr_noop("Annotation"), &[(ToolId::Annotation, Icon::Annotate)])];
 
 /// Draw mode's toolbar: the drawing tools each a button of their own right after Move, one click
-/// apart instead of behind a flyout.
+/// apart instead of behind a flyout, drawn as the tools themselves standing in the pill.
 const DRAW_GROUPS: &[Group] = &[
     MOVE,
-    Group::tools("draw_pen", tr_noop("Pen"), &[(ToolId::Pen, Icon::Pen)]),
-    Group::tools("draw_pencil", tr_noop("Pencil"), &[(ToolId::Pencil, Icon::Pencil)]),
+    Group::standing("draw_pen", tr_noop("Pen"), &[(ToolId::Pen, Icon::Pen)]),
+    Group::standing("draw_pencil", tr_noop("Pencil"), &[(ToolId::Pencil, Icon::Pencil)]),
     FRAME,
     SHAPE,
     TEXT,
@@ -116,18 +122,19 @@ const BOARD_GROUPS: &[Group] = &[
         tr_noop("Drawing tools"),
         &[(ToolId::Marker, Icon::Marker), (ToolId::Highlighter, Icon::Highlighter), (ToolId::Eraser, Icon::Eraser), (ToolId::InkLasso, Icon::Lasso)],
     ),
-    Group { key: "sticky", name: tr_noop("Sticky note colors"), tools: &[(ToolId::Sticky, Icon::Board)], options: Options::Colors },
+    Group { key: "sticky", name: tr_noop("Sticky note colors"), tools: &[(ToolId::Sticky, Icon::Board)], options: Options::Colors, stand: false },
     Group {
         key: "bshape",
         name: tr_noop("Shapes"),
         tools: &[(ToolId::BoardShape, Icon::Shapes), (ToolId::MindMap, Icon::MindMap)],
         options: Options::Shapes,
+        stand: false,
     },
     Group::tools("connector", tr_noop("Connector"), &[(ToolId::Connector, Icon::Connector)]),
     // Its own key: a design file's text group remembers other tools.
     Group::tools("btext", tr_noop("Text tools"), &[(ToolId::Text, Icon::Text), (ToolId::CodeBlock, Icon::Code)]),
     Group::tools("section", tr_noop("Section"), &[(ToolId::Section, Icon::Section)]),
-    Group { key: "stamp", name: tr_noop("Stamps"), tools: &[(ToolId::Stamp, Icon::Stamp)], options: Options::Stamps },
+    Group { key: "stamp", name: tr_noop("Stamps"), tools: &[(ToolId::Stamp, Icon::Stamp)], options: Options::Stamps, stand: false },
     Group::tools("comment", tr_noop("Comment"), &[(ToolId::Comment, Icon::Comment)]),
 ];
 
@@ -223,7 +230,9 @@ fn main_toolbar(app: &mut FigApp, ui: &mut Ui, canvas: Rect, t: &Tokens, board: 
         mode_switcher(app, ui, x, cy, t);
     }
     ui.set_clip_rect(outer_clip);
-    crate::canvas::ink_bar::show(app, ui, rect);
+    // The ink bar clears the drawing tools standing above the pill.
+    let stands = groups.iter().any(|g| g.stand);
+    crate::canvas::ink_bar::show(app, ui, if stands { stand_rect(rect) } else { rect });
     help_button(app, ui, canvas, rect, t);
 }
 
@@ -250,7 +259,14 @@ fn group_cell(app: &mut FigApp, ui: &mut Ui, g: &Group, at: egui::Pos2, top: f32
     let shown = if in_group { current } else { remembered(ui, g.key, g.tools.first().map(|x| x.0).unwrap_or(ToolId::Move)) };
     let icon = g.tools.iter().find(|(tid, _)| *tid == shown).map(|(_, i)| *i).unwrap_or(Icon::Move);
     let r = Rect::from_center_size(pos2(at.x + TOOL_CELL / 2.0, at.y), vec2(TOOL_CELL, TOOL_CELL));
-    let resp = tool_cell(ui, t, r, ("tool", g.key), icon, in_group, &format!("{}  {}", tr(shown.label()), pretty_shortcut(shown.shortcut())));
+    let tip = format!("{}  {}", tr(shown.label()), pretty_shortcut(shown.shortcut()));
+    let resp = if g.stand {
+        // The Pencil's lead shows its ink: its own colour, or the text colour for the automatic one.
+        let lead = (shown == ToolId::Pencil).then(|| app.session.tool.ink(shown).and_then(|i| i.color).map_or(t.text, crate::theme::c32));
+        standing_cell(ui, t, r, ("tool", g.key), in_group, &tip, lead)
+    } else {
+        tool_cell(ui, t, r, ("tool", g.key), icon, in_group, &tip)
+    };
     if in_group {
         a11y::prefer(&mut app.ui.nav, Region::Toolbar, resp.id);
     }
@@ -559,8 +575,11 @@ fn builder_toolbar(app: &mut FigApp, ui: &mut Ui) {
 /// (Never wider than the canvas less a margin: on a phone the main toolbar scrolls inside it.)
 pub(crate) fn pill_rect(canvas: Rect, width: f32) -> Rect {
     let width = width.min((canvas.width() - 16.0).max(0.0));
-    Rect::from_center_size(pos2(canvas.center().x, canvas.max.y - 12.0 - 24.0), vec2(width, 48.0))
+    Rect::from_center_size(pos2(canvas.center().x, canvas.max.y - 12.0 - PILL_H / 2.0), vec2(width, PILL_H))
 }
+
+/// The toolbar pill's height.
+const PILL_H: f32 = 48.0;
 
 /// The floating pill (shadow, panel, border) `width` wide at the bottom centre of the canvas: the
 /// toolbar region keyboard navigation moves through.
@@ -596,6 +615,80 @@ pub(crate) fn tool_cell(ui: &mut Ui, t: &Tokens, r: Rect, id: impl egui::AsIdSal
     };
     ui.painter().rect_filled(r, CornerRadius::same(5), bg);
     icons::paint(ui.painter(), glyph_rect(r), icon, if active { t.accent_on } else { t.icon });
+    resp
+}
+
+/// How far a standing drawing tool reaches above the pill's top edge: at rest, hovered and chosen.
+const STAND_REST: f32 = 8.0;
+const STAND_HOVER: f32 = 12.0;
+const STAND_UP: f32 = 20.0;
+/// A standing tool's body width, and the length of its point.
+const STAND_W: f32 = 12.0;
+const STAND_TIP: f32 = 13.0;
+
+/// The pill at `pill` with the room its standing tools take above it.
+fn stand_rect(pill: Rect) -> Rect {
+    Rect::from_min_max(pos2(pill.min.x, pill.min.y - STAND_UP), pill.max)
+}
+
+/// A drawing tool in the pill's cell `r`, drawn as the tool itself standing in the pill with its
+/// point up: the chosen one stands tallest, in the accent, and a hovered one rises a little. With
+/// a `lead` colour it is a pencil (its lead that colour), without one a pen with a nib. The button
+/// reaches up to the tallest point, and takes drags too, so one there doesn't draw on the canvas.
+fn standing_cell(ui: &mut Ui, t: &Tokens, r: Rect, id: impl egui::AsIdSalt, active: bool, tip: &str, lead: Option<Color32>) -> egui::Response {
+    // The pill's top: its cells sit in its middle.
+    let top = r.center().y - PILL_H / 2.0;
+    let hit = Rect::from_min_max(pos2(r.min.x, top - STAND_UP), r.max);
+    // The pill's clip (it scrolls sideways on a phone), opened upwards for the parts above it and
+    // closed a little above its bottom edge, so the tools stand in it. The hit area is clipped too,
+    // so it is opened for the button as well as for the painting.
+    let clip = ui.clip_rect();
+    let stand_clip = Rect::from_min_max(pos2(clip.min.x, top - STAND_UP - 1.0), pos2(clip.max.x, r.max.y + 4.0));
+    ui.set_clip_rect(stand_clip);
+    let resp = ui.interact(hit, ui.scope_id().with(id), Sense::click_and_drag()).on_hover_ui(|ui| {
+        ui.label(tip);
+    });
+    ui.set_clip_rect(clip);
+    a11y::toggle(&resp, tip, active);
+    let rise = if active {
+        STAND_UP
+    } else if resp.hovered() {
+        STAND_HOVER
+    } else {
+        STAND_REST
+    };
+    let painter = ui.painter().with_clip_rect(stand_clip);
+    let (cx, tip_y) = (r.center().x, top - rise);
+    let shoulder = tip_y + STAND_TIP;
+    let half = STAND_W / 2.0;
+    let edge = Stroke::new(1.0, if active { t.accent } else { t.border_strong });
+    let body = Rect::from_min_max(pos2(cx - half, shoulder), pos2(cx + half, r.max.y + 8.0));
+    painter.rect_filled(body, CornerRadius::ZERO, if active { t.accent } else { t.field });
+    painter.rect_stroke(body, CornerRadius::ZERO, edge, StrokeKind::Inside);
+    // Two ridges along the body.
+    let ridge = Stroke::new(1.0, if active { t.accent_on } else { t.border });
+    for dx in [-half / 3.0, half / 3.0] {
+        painter.line_segment([pos2(cx + dx, shoulder + 3.0), pos2(cx + dx, body.max.y)], ridge);
+    }
+    if let Some(lead) = lead {
+        // A sharpened point, its lead in the ink colour.
+        painter.add(egui::Shape::convex_polygon(vec![pos2(cx - half, shoulder), pos2(cx + half, shoulder), pos2(cx, tip_y)], t.panel, edge));
+        let len = STAND_TIP * 0.4;
+        let w = half * len / STAND_TIP;
+        painter.add(egui::Shape::convex_polygon(vec![pos2(cx - w, tip_y + len), pos2(cx + w, tip_y + len), pos2(cx, tip_y)], lead, Stroke::NONE));
+    } else {
+        // A nib with its slit and breather hole.
+        let nib = vec![
+            pos2(cx - half, shoulder),
+            pos2(cx + half, shoulder),
+            pos2(cx + half - 1.0, tip_y + 6.0),
+            pos2(cx, tip_y),
+            pos2(cx - half + 1.0, tip_y + 6.0),
+        ];
+        painter.add(egui::Shape::convex_polygon(nib, t.icon, Stroke::NONE));
+        painter.line_segment([pos2(cx, tip_y + 2.0), pos2(cx, shoulder - 4.0)], Stroke::new(1.0, t.panel));
+        painter.circle_filled(pos2(cx, shoulder - 4.0), 1.5, t.panel);
+    }
     resp
 }
 

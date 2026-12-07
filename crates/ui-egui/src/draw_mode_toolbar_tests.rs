@@ -76,6 +76,48 @@ fn draw_mode_gives_each_drawing_tool_its_own_button_and_keeps_to_it() {
     assert!(!on(&mut u, "Draw"));
 }
 
+/// Every button on screen: label and bounds.
+fn all_buttons(u: &mut Ui) -> Vec<(String, egui::Rect)> {
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let out = u.frame_output(vec![]);
+    let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    nodes
+        .iter()
+        .map(|(_, n)| n)
+        .filter(|n| n.role() == Role::Button)
+        .filter_map(|n| {
+            let b = n.bounds()?;
+            Some((
+                n.label().unwrap_or_default().to_string(),
+                egui::Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)),
+            ))
+        })
+        .collect()
+}
+
+/// Draw mode's Pen and Pencil stand above the pill, a click on the part above it picks them, and
+/// the Pencil's ink bar sits clear of them.
+#[test]
+fn draw_mode_drawing_tools_stand_above_the_pill_and_the_ink_bar_clears_them() {
+    let mut u = Ui::new(Session::new());
+    click(&mut u, "Draw");
+    let all = all_buttons(&mut u);
+    let get = |l: &str| all.iter().find(|(n, _)| n == l).map(|(_, r)| *r).unwrap_or_else(|| panic!("no {l} button"));
+    let (mv, pen, pencil) = (get("Move"), get("Pen"), get("Pencil"));
+    assert!(pen.min.y < mv.min.y && pencil.min.y < mv.min.y, "move {mv:?} pen {pen:?} pencil {pencil:?}");
+    // The ink bar's controls (the Pencil is the tool) are all above the standing tools.
+    let ink = get("Fine");
+    assert!(ink.max.y <= pencil.min.y, "ink bar {ink:?} over the pencil {pencil:?}");
+    // A click above the pill's buttons, on the standing Pen, picks it and keeps Draw mode.
+    let p = pos2(pen.center().x, (pen.min.y + mv.min.y) / 2.0);
+    u.button(p, true);
+    u.button(p, false);
+    u.frame(vec![]);
+    assert_eq!(u.app.session.tool.tool, ToolId::Pen);
+    assert!(on(&mut u, "Draw"));
+}
+
 #[test]
 fn the_pencil_chosen_in_design_mode_stays_in_design_mode() {
     let mut u = Ui::new(Session::new());
