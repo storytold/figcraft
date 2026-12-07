@@ -34,6 +34,9 @@ const W: f32 = 224.0;
 const ROW_H: f32 = 26.0;
 /// Height of a text style's list row (its name in its own font).
 const TEXT_ROW_H: f32 = 32.0;
+/// What the style editor keeps below its properties: the space, the buttons row and the
+/// popover's bottom margin.
+const EDITOR_FOOTER_H: f32 = 56.0;
 /// Side of a swatch in the grid view.
 const SWATCH: f32 = 24.0;
 /// A text style's tile in the grid view.
@@ -1350,7 +1353,10 @@ fn editor(ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut Frame) {
     ui.add(egui::TextEdit::multiline(&mut e.description).font(regular(11.0)).desired_width(W).desired_rows(2));
     ui.add_space(8.0);
     caption(ui, tr("Properties"));
-    ui.scope(|ui| {
+    // The properties scroll when they don't fit between here and the window's bottom, keeping room
+    // for the buttons below them (a style with several shadows has many rows).
+    let room = ui.ctx().content_rect().max.y - ui.cursor().min.y - EDITOR_FOOTER_H;
+    egui::ScrollArea::vertical().id_salt("style_editor_scroll").max_height(room.max(ROW_H * 3.0)).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         match &style.kind {
             StyleKind::Paint { paints } if paints.is_empty() => caption(ui, tr("No paints")),

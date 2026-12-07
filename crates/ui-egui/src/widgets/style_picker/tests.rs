@@ -671,6 +671,55 @@ fn grid_style_editor_binds_and_detaches_a_column_grids_count_gutter_and_offset()
 }
 
 #[test]
+fn a_tall_effect_styles_properties_scroll_to_their_last_field_in_a_short_window() {
+    let mut s = Session::new();
+    let shadows: Vec<_> = (0..8).map(|_| json!({"type": "dropShadow"})).collect();
+    s.execute("style.create", &json!({"type": "effect", "name": "Stack", "value": shadows})).unwrap();
+    s.execute("variable.createCollection", &json!({"name": "Space", "modes": ["Base"]})).unwrap();
+    s.execute("variable.create", &json!({"collection": "Space", "name": "Lift", "type": "number", "values": {"Base": 6}})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    u.screen = vec2(1440.0, 560.0);
+    open_for_selection(&mut u.app, StyleSlot::Effect, Some("Stack"));
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    let left = editor_left(&mut u);
+    let in_editor = |u: &mut crate::layers_drag_tests::Ui| -> Vec<(String, Pos2)> {
+        drawn_texts(u).into_iter().filter(|(_, p)| p.x > left && p.x < left + W).collect()
+    };
+    // The buttons below the properties stay in the window.
+    let delete = text_at(&in_editor(&mut u), "Delete");
+    assert!(delete.y < u.screen.y, "Delete at {} is in the {} pt window", delete.y, u.screen.y);
+    // Scrolled to the end, the last shadow's spread row (the first effect: the list shows the top
+    // one first) is above the buttons and binds from its variable button.
+    let over = Pos2::new(left + W / 2.0, delete.y - 60.0);
+    let wheel = egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        source: egui::MouseWheelSource::Unknown,
+        delta: vec2(0.0, -400.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    };
+    u.frame(vec![egui::Event::PointerMoved(over)]);
+    for _ in 0..6 {
+        u.frame(vec![wheel.clone()]);
+    }
+    for _ in 0..30 {
+        u.frame(vec![]);
+    }
+    let texts = in_editor(&mut u);
+    let delete = text_at(&texts, "Delete");
+    let last = texts.iter().filter(|(t, p)| t == "Spread" && p.y < delete.y).map(|(_, p)| p.y).fold(f32::MIN, f32::max);
+    assert!(last > delete.y - 60.0, "the last Spread row ({last}) shows just above the buttons ({})", delete.y);
+    click(&mut u, Pos2::new(left + W - 13.0, last));
+    assert!(crate::variable_ui::picker_open(&u.ctx), "the variable picker opens");
+    let texts = drawn_texts(&mut u);
+    click(&mut u, text_at(&texts, "Lift"));
+    assert_eq!(bound_on(&u, "Stack", "effects/0/spread").as_deref(), Some("Lift"));
+    assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+}
+
+#[test]
 fn a_square_grid_shows_its_count_gutter_and_offset_only_when_bound() {
     let mut s = Session::new();
     s.execute("style.create", &json!({"type": "grid", "name": "Square", "value": [{"kind": "grid", "size": 8}]})).unwrap();
