@@ -55,6 +55,8 @@ mod transition;
 #[cfg(test)]
 use chrome::choose_device;
 pub use chrome::{Pane, PresentTab, pane_id, show, show_pane};
+#[cfg(test)]
+pub(crate) use chrome::{own_title_bar, pane_captions, pane_title_bar, pane_window};
 pub use layout::Place;
 #[cfg(test)]
 use layout::{FULL, layout};

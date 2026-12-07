@@ -310,7 +310,7 @@ fn overflow_button(ui: &mut Ui, t: &Tokens, at: egui::Pos2, salt: &str, label: &
 
 /// Only the free space between `from_x` and `to_x` drags the window (a full-bar drag target would
 /// steal tab drags); double click maximizes.
-fn drag_free_space(ui: &mut Ui, rect: Rect, from_x: f32, to_x: f32) {
+pub(crate) fn drag_free_space(ui: &mut Ui, rect: Rect, from_x: f32, to_x: f32) {
     if from_x >= to_x {
         return;
     }
@@ -724,13 +724,25 @@ pub fn live_lost(app: &FigApp, uid: u64) -> bool {
 /// Windows buttons, or GNOME's round ones in its `button-layout` (#2277). Returns the widths taken at the left and
 /// right ends.
 fn window_buttons(app: &mut FigApp, ui: &mut Ui, bar: Rect) -> (f32, f32) {
+    let (left, right, close) = caption_buttons(&app.ui.captions, ui, bar);
+    if close {
+        crate::windows::request_close(app, ui.ctx());
+    }
+    (left, right)
+}
+
+/// The window buttons of the window `ui` draws in, along `bar`: Minimize and Maximize (Restore)
+/// act on that window; Close is left to the caller, as closing means something else in each
+/// window. Returns the widths taken at the left and right ends, and whether Close was clicked.
+pub(crate) fn caption_buttons(captions: &craft_window::policy::Captions, ui: &mut Ui, bar: Rect) -> (f32, f32, bool) {
     use craft_ui::shell::{Caption, CaptionFamily, CaptionPlan};
     /// The round buttons' disc, as libadwaita's.
     const DISC: f32 = 24.0;
     let t = Tokens::get(ui.ctx());
     let max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
-    let round = app.ui.captions.family != CaptionFamily::Windows;
-    let plan = CaptionPlan::new(&app.ui.captions, false);
+    let round = captions.family != CaptionFamily::Windows;
+    let plan = CaptionPlan::new(captions, false);
+    let mut closed = false;
     for slot in plan.place(bar, bar.min.x, bar.max.x) {
         let (icon, tip, cmd) = match slot.caption {
             Caption::Minimize => (Icon::WinMinimize, tr("Minimize"), egui::ViewportCommand::Minimized(true)),
@@ -764,13 +776,13 @@ fn window_buttons(app: &mut FigApp, ui: &mut Ui, bar: Rect) -> (f32, f32) {
         icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(14.0, 14.0)), icon, col);
         if resp.clicked() {
             if close {
-                crate::windows::request_close(app, ui.ctx());
+                closed = true;
             } else {
                 ui.ctx().send_viewport_cmd(cmd);
             }
         }
     }
-    (plan.left_width(), plan.right_width())
+    (plan.left_width(), plan.right_width(), closed)
 }
 
 /// Invisible strips along a frameless window's edges and corners that resize it.
