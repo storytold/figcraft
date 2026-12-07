@@ -276,6 +276,7 @@ impl Session {
     /// marker or highlighter stroke held still became (#2641).
     fn pencil_up(&mut self, ev: &PointerEvent, mut points: Vec<Point>, mut pressure: Vec<Option<f32>>) -> Result<()> {
         self.tool.overlay.pen.clear();
+        self.tool.overlay.pen_breaks.clear();
         self.tool.overlay.pen_color = None;
         self.tool.highlighter_preview = None;
         let held = std::mem::take(&mut self.tool.ink_hold).shape.filter(|_| matches!(self.tool.tool, ToolId::Marker | ToolId::Highlighter));

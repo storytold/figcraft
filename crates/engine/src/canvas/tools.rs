@@ -371,6 +371,9 @@ pub struct Overlay {
     pub cursor: Cursor,
     /// Pen tool: the in-progress path's anchor points and the rubber band to the pointer.
     pub pen: Vec<[f64; 2]>,
+    /// Marker: where each piece of its preview after the first starts in `pen` (a held stroke
+    /// turned arrow draws its head apart from its shaft); empty for one piece.
+    pub pen_breaks: Vec<usize>,
     /// Pencil: the colour of the stroke in progress, for its preview (white over a dark page or
     /// frame); None outside a Pencil stroke.
     pub pen_color: Option<figcraft_color::Color>,

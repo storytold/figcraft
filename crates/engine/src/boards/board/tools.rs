@@ -382,7 +382,13 @@ impl Session {
     /// roughly is (`ink_shape::clean_shape`), shown in its preview and made on release. A stroke
     /// that is no shape stays as drawn and goes on.
     pub(crate) fn ink_hold(&mut self, ev: &PointerEvent, now: web_time::Instant) -> Result<()> {
-        if !matches!(self.tool.tool, ToolId::Marker | ToolId::Highlighter) || ev.shift || self.tool.ink_hold.shape.is_some() {
+        if !matches!(self.tool.tool, ToolId::Marker | ToolId::Highlighter) || self.tool.ink_hold.shape.is_some() {
+            return Ok(());
+        }
+        // Shift draws its own straight line: no rest counts while it is held, and one starts
+        // afresh once it is let go.
+        if ev.shift {
+            self.tool.ink_hold = Default::default();
             return Ok(());
         }
         let Gesture::Pencil { points, .. } = &self.tool.gesture else { return Ok(()) };
@@ -405,7 +411,7 @@ impl Session {
         if self.tool.tool == ToolId::Highlighter {
             self.highlighter_drag(&shape.to_svg())?;
         } else {
-            self.tool.overlay.pen = ink_shape::preview_points(&shape);
+            (self.tool.overlay.pen, self.tool.overlay.pen_breaks) = ink_shape::preview_points(&shape);
         }
         self.tool.ink_hold.shape = Some(shape);
         if let Ok(ds) = self.ds_mut() {

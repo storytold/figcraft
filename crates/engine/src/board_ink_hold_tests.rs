@@ -78,3 +78,56 @@ fn a_scribble_held_still_stays_as_drawn_and_goes_on() {
     let b = s.doc().unwrap().world_bounds(last_ink(&s)).unwrap();
     assert!(b.x1 > 240.0, "the stroke went on after the rest: {b:?}");
 }
+
+/// Hold the stroke under way still at (x, y) long enough to be tried as a shape.
+fn hold(s: &mut Session, x: f64, y: f64) {
+    s.ink_hold(&PointerEvent::at(PointerKind::Move, x, y, 1.0), web_time::Instant::now() + Duration::from_secs(2)).unwrap();
+}
+
+#[test]
+fn a_shape_cancelled_leaves_the_next_pencil_stroke_whole() {
+    let mut s = board();
+    rough_box(&mut s, "marker");
+    hold(&mut s, 4.0, 3.0);
+    assert!(s.tool.ink_hold.shape.is_some(), "the box became a rectangle");
+    s.escape().unwrap();
+    s.execute("tool.set", &json!({"tool": "pencil"})).unwrap();
+    let before = s.doc().unwrap().nodes().map(|n| n.id).max();
+    for (k, x) in [(PointerKind::Down, 0.0), (PointerKind::Move, 100.0), (PointerKind::Move, 200.0), (PointerKind::Up, 300.0)] {
+        s.pointer(&PointerEvent::at(k, x, 400.0 + x / 10.0, 1.0)).unwrap();
+    }
+    let doc = s.doc().unwrap();
+    let made = doc.nodes().map(|n| n.id).max();
+    assert_ne!(made, before, "a stroke was made");
+    let b = doc.world_bounds(made.unwrap()).unwrap();
+    assert!(b.width() > 250.0, "the whole drag, not its first point: {b:?}");
+}
+
+#[test]
+fn shift_stops_the_rest_and_letting_it_go_starts_a_new_one() {
+    let mut s = board();
+    rough_box(&mut s, "marker");
+    assert!(s.ink_hold_wait().is_some(), "resting");
+    let shifted = PointerEvent { shift: true, ..PointerEvent::at(PointerKind::Move, 4.0, 3.0, 1.0) };
+    s.pointer(&shifted).unwrap();
+    assert!(s.ink_hold_wait().is_none(), "no frames asked for while Shift is held");
+    s.pointer(&PointerEvent::at(PointerKind::Move, 4.0, 3.0, 1.0)).unwrap();
+    let wait = s.ink_hold_wait().expect("a new rest once Shift is let go");
+    assert!(!wait.is_zero(), "the rest starts afresh: {wait:?}");
+}
+
+#[test]
+fn a_held_marker_arrow_previews_its_head_apart_from_its_shaft() {
+    let mut s = board();
+    s.execute("tool.set", &json!({"tool": "marker"})).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Down, 0.0, 0.0, 1.0)).unwrap();
+    let head = [(180.0, -20.0), (200.0, 0.0), (180.0, 20.0)];
+    for (x, y) in (1..=20).map(|i| (f64::from(i) * 10.0, 0.0)).chain(head) {
+        s.pointer(&PointerEvent::at(PointerKind::Move, x, y, 1.0)).unwrap();
+    }
+    hold(&mut s, 180.0, 20.0);
+    assert!(s.tool.ink_hold.shape.is_some(), "an arrow");
+    assert_eq!(s.tool.overlay.pen_breaks.len(), 1, "the shaft and the head: {:?}", s.tool.overlay.pen);
+    s.pointer(&PointerEvent::at(PointerKind::Up, 180.0, 20.0, 1.0)).unwrap();
+    assert!(s.tool.overlay.pen_breaks.is_empty(), "cleared with the preview");
+}

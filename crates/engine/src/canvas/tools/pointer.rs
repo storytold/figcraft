@@ -108,6 +108,8 @@ impl Session {
     }
 
     pub fn set_tool(&mut self, t: ToolId) {
+        // A held stroke's shape (#2641) goes with the stroke it belonged to.
+        self.tool.ink_hold = Default::default();
         if self.tool.tool == ToolId::Pen
             && t != ToolId::Pen
             && let Err(e) = self.pen_finish()
@@ -157,6 +159,7 @@ impl Session {
     pub fn drop_gesture(&mut self) -> Result<()> {
         self.tool.gesture = Gesture::None;
         self.tool.highlighter_preview = None;
+        self.tool.ink_hold = Default::default();
         self.cancel_interaction()
     }
 
@@ -217,6 +220,7 @@ impl Session {
                     // The preview draws in the colour the stroke will have (#1741).
                     self.tool.overlay.pen_color = self.pencil_color_at(ev.p()).ok();
                     self.tool.gesture = Gesture::Pencil { points: vec![ev.p()], pressure: vec![ev.pressure] };
+                    self.tool.ink_hold = Default::default();
                     Ok(())
                 }
                 ToolId::Comment => {
