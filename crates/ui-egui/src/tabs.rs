@@ -151,6 +151,9 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
         let mut close = None;
         // A tab dragged off the strip, or "Open in new window", moves to a window of its own.
         let mut detach = None;
+        // Copy file ID: the file's link (`figcraft://file/<id>`), which an agent's call takes as its
+        // `document`.
+        let mut copy_id = None;
         let mut dragging = None;
         let mut dropped = None;
         let several = !ui.ctx().embed_viewports();
@@ -174,15 +177,10 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
                 Some(TabGesture::Drag(p)) => dragging = Some((i, p)),
                 None => {}
             }
-            if several {
-                // The tab strip's own menu takes the theme like its overflow menus (the in-app
-                // menus stay dark, #843): its rows read on the white popup of the light theme.
-                crate::right::context_popup(&resp).show(|ui| {
-                    if crate::right::menu_item(ui, tr("Open in new window"), "") {
-                        detach = Some((i, None));
-                        ui.close();
-                    }
-                });
+            match tab_menu(ui, &resp, r, d.uid, several) {
+                Some(TabMenuChoice::NewWindow) => detach = Some((i, None)),
+                Some(TabMenuChoice::CopyId) => copy_id = Some(d.uid),
+                None => {}
             }
             let branch_parent =
                 d.branch_of.as_ref().and_then(|(main, _)| app.session.docs.iter().find(|m| m.uid == *main)).map(|m| m.doc.name.as_str());
@@ -282,6 +280,9 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
         if let Some((i, at)) = detach {
             detach_tab(app, ui, i, at);
         }
+        if let Some(uid) = copy_id {
+            crate::menus::copy_file_id(app, uid);
+        }
         if let Some((from, to)) = reorder
             && from != to
         {
@@ -294,6 +295,48 @@ pub fn tab_bar(app: &mut FigApp, ui: &mut Ui) {
             ui.ctx().request_repaint();
         }
     });
+}
+
+/// A row of a file tab's menu.
+enum TabMenuChoice {
+    NewWindow,
+    CopyId,
+}
+
+/// The menu of the file tab `resp` (at `rect`, file `uid`): a secondary click opens it, and so do
+/// Shift+F10 and the Menu key with the tab focused, below the tab; closed after the keyboard
+/// opened it, the tab takes the keyboard back. `several`: tabs can move to windows of their own.
+fn tab_menu(ui: &mut Ui, resp: &egui::Response, rect: Rect, uid: u64, several: bool) -> Option<TabMenuChoice> {
+    let by_keys = ui.scope_id().with(("tabmenu_keys", uid));
+    let pressed = resp.has_focus().then(|| crate::a11y::binding_pressed(ui.ctx(), &["view.contextMenu"])).flatten();
+    if let Some((_, key, m)) = pressed {
+        ui.input_mut(|i| i.consume_key(m, key));
+        ui.data_mut(|data| data.insert_temp(by_keys, true));
+    }
+    if resp.secondary_clicked() {
+        ui.data_mut(|data| data.remove_temp::<bool>(by_keys));
+    }
+    // The tab strip's own menu takes the theme like its overflow menus (the in-app menus stay
+    // dark, #843): its rows read on the white popup of the light theme.
+    let mut menu = crate::right::context_popup(resp);
+    if ui.data(|data| data.get_temp::<bool>(by_keys)).is_some() {
+        menu = menu.open_below(pressed.is_some(), rect);
+    }
+    let mut choice = None;
+    let shown = menu.show(|ui| {
+        if several && crate::right::menu_item(ui, tr("Open in new window"), "") {
+            choice = Some(TabMenuChoice::NewWindow);
+            ui.close();
+        }
+        if crate::right::menu_item(ui, tr("Copy file ID"), "") {
+            choice = Some(TabMenuChoice::CopyId);
+            ui.close();
+        }
+    });
+    if shown.is_none() && ui.data_mut(|data| data.remove_temp::<bool>(by_keys)).is_some() {
+        resp.request_focus();
+    }
+    choice
 }
 
 /// The chevron button at `at` that opens a menu of the tabs that did not fit.
