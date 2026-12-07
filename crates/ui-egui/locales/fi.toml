@@ -1235,7 +1235,6 @@ status = "draft — needs native review"
 "Recent" = "Viimeisimmät"
 "Recent files" = "Viimeksi avatut tiedostot"
 "Recents" = "Viimeisimmät"
-"Recovered {n} unsaved files after the app quit unexpectedly: save them to keep them" = { one = "Tallentamaton tiedosto palautettiin sovelluksen sulkeuduttua odottamatta. Tallenna se säilyttääksesi sen.", other = "Palautettu {n} tallentamatonta tiedostoa sovelluksen sulkeuduttua odottamatta. Tallenna ne säilyttääksesi ne." }
 "Rectangle" = "Suorakulmio"
 "Rectangles" = "Suorakulmiot"
 "Red" = "Punainen"

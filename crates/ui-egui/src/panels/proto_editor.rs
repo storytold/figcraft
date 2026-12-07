@@ -90,7 +90,7 @@ impl Cx<'_> {
 const INDENT: f32 = 12.0;
 
 /// The kinds an action can be, as its menus list them (a separator before each in `GROUPS`).
-const ACTIONS: [&str; 11] = [
+const ACTIONS: [&str; 20] = [
     tr_noop("Navigate to"),
     tr_noop("Change to"),
     tr_noop("Back"),
@@ -102,8 +102,18 @@ const ACTIONS: [&str; 11] = [
     tr_noop("Set variable"),
     tr_noop("Set variable mode"),
     tr_noop("Conditional"),
+    // As `VideoOp::label` names them.
+    tr_noop("Play/pause video"),
+    tr_noop("Play video"),
+    tr_noop("Pause video"),
+    tr_noop("Mute/unmute video"),
+    tr_noop("Mute video"),
+    tr_noop("Unmute video"),
+    tr_noop("Skip video forward"),
+    tr_noop("Skip video backward"),
+    tr_noop("Skip video to time"),
 ];
-const GROUPS: [usize; 5] = [2, 4, 5, 8, 10];
+const GROUPS: [usize; 6] = [2, 4, 5, 8, 10, 11];
 
 /// The action kinds as menu items; the one picked.
 fn action_menu(ui: &mut Ui) -> Option<&'static str> {
@@ -125,6 +135,7 @@ fn unavailable(label: &str) -> &'static str {
         "Change to" => tr("Change to needs a layer inside a variant"),
         "Set variable" => tr("Create a variable first"),
         "Set variable mode" => tr("Create a variable collection first"),
+        l if l.ends_with("video") || l.starts_with("Skip video") => tr("Add a video fill to a layer in this frame first"),
         _ => tr("There's no destination for that action"),
     }
 }

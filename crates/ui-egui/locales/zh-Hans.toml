@@ -1080,7 +1080,6 @@ status = "draft — needs native review"
 "Recent" = "最近"
 "Recent files" = "最近的文件"
 "Recents" = "最近"
-"Recovered {n} unsaved files after the app quit unexpectedly: save them to keep them" = { other = "应用意外退出后恢复了 {n} 个未保存的文件：请保存以保留" }
 "Rectangle" = "矩形"
 "Rectangles" = "矩形"
 "Red" = "红"

@@ -603,7 +603,9 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
             let before = app.control_synthetic;
             app.control_synthetic = true;
             crate::windows::guard(app, ctx, |app| {
-                res = figcraft_engine::file_access::confined(r.roots.as_ref(), || handle(app, ctx, &r.method, &r.params));
+                res = figcraft_engine::file_access::from_automation(|| {
+                    figcraft_engine::file_access::confined(r.roots.as_ref(), || handle(app, ctx, &r.method, &r.params))
+                });
             });
             app.control_synthetic = before;
             res
@@ -844,7 +846,9 @@ fn route_queued(app: &mut FigApp, ctx: &Context, viewport: egui::ViewportId, now
     // restored so a batch already in a frame's raw input keeps its own provenance).
     let before = app.control_synthetic;
     app.control_synthetic = true;
-    let res = figcraft_engine::file_access::confined(r.roots.as_ref(), || handle(app, ctx, &r.method, &r.params));
+    let res = figcraft_engine::file_access::from_automation(|| {
+        figcraft_engine::file_access::confined(r.roots.as_ref(), || handle(app, ctx, &r.method, &r.params))
+    });
     app.control_synthetic = before;
     if r.method == "ui.input" && std::mem::take(&mut app.control_input_queued) {
         // The frame that applies the batch runs confined to its roots: a queued shortcut (Save)
@@ -1708,6 +1712,13 @@ fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Re
             in_document(app, p, |s| s.execute("file.export", &params).map_err(|e| e.to_string()))
         }
         "app.quit" => {
+            // With Keep unsaved files when quitting on, unsaved files are kept for the next start
+            // only when their copies were written: when one can't be, the quit is refused and the
+            // files stay open, rather than going without them.
+            let unsaved = app.session.docs.iter().any(|d| figcraft_engine::branches::needs_copy(&app.session, d));
+            if unsaved && app.session.prefs.keep_unsaved && !app.quit_keeps_unsaved() {
+                return Err("app.quit: unsaved files couldn't be kept for the next start (a recovery copy couldn't be written): save them or close them, or turn off pref.keepUnsaved to quit without them".into());
+            }
             app.ui.quit = true;
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
             Ok(json!({"ok": true}))
@@ -1741,6 +1752,7 @@ fn pointer(app: &mut FigApp, p: &Value) -> Result<Value, String> {
         alt: b(p, "alt"),
         cmd: b(p, "cmd"),
         ctrl: b(p, "ctrl"),
+        space: b(p, "space"),
         zoom,
         pressure: pressure("pressure"),
     };
