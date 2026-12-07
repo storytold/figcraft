@@ -1159,8 +1159,11 @@ fn truncate_layout(out: &mut TextLayout, finish: &LayoutFinish<'_>) {
             let old = l.baseline;
             (l.top, l.height, l.baseline) = (l.top * k, l.height * k, l.baseline * k);
             let (dy, gs, ge) = (l.baseline - old, l.glyph_start, l.glyph_end);
+            // The glyphs shrink with their lines, about their baseline, so their ink stays as
+            // far inside the box as the stand-in's lines would have it.
             for g in out.glyphs.get_mut(gs..ge).unwrap_or(&mut []) {
                 g.y += dy;
+                g.warp = Affine::translate((0.0, g.y)) * Affine::scale_non_uniform(1.0, k) * Affine::translate((0.0, -g.y)) * g.warp;
             }
         }
         out.height *= k;
@@ -2017,7 +2020,9 @@ impl TextLayout {
             gs.iter().map(move |g| {
                 let pad = g.size.abs() * 0.5;
                 let r = Rect::new(g.x.min(g.x + g.advance) - pad, l.top - pad, g.x.max(g.x + g.advance) + pad, l.top + l.height + pad);
-                figcraft_geom::transform_rect_bbox(g.warp, r)
+                // Off a path a warp only condenses a glyph whose advance and line are already
+                // condensed with it: the box holds it as is.
+                if self.on_path.is_some() { figcraft_geom::transform_rect_bbox(g.warp, r) } else { r }
             })
         });
         glyphs.chain(self.decorations.iter().map(|d| d.rect)).filter(|r| r.x0.is_finite() && r.y1.is_finite()).reduce(|a, b| a.union(b))

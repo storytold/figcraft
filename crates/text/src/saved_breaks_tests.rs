@@ -89,6 +89,16 @@ fn ink_x(l: &crate::TextLayout) -> (f64, f64) {
     boxes.fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), r| (a.min(r.x0), b.max(r.x1)))
 }
 
+/// Where `glyphs`' outlines reach vertically (layout coordinates).
+fn ink_y_of(glyphs: &[crate::Glyph]) -> (f64, f64) {
+    let boxes = glyphs.iter().map(|g| g.path().bounding_box()).filter(|r| r.height() > 0.0);
+    boxes.fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), r| (a.min(r.y0), b.max(r.y1)))
+}
+
+fn ink_y(l: &crate::TextLayout) -> (f64, f64) {
+    ink_y_of(&l.glyphs)
+}
+
 /// `t` in a family no machine has, so it is drawn with a stand-in.
 fn missing_font(t: &TextData) -> TextData {
     let mut t = t.clone();
@@ -158,6 +168,20 @@ fn a_truncating_text_in_a_stand_in_font_keeps_its_saved_lines_when_they_run_a_li
     assert!(l.height <= h + 0.5, "{} in a box {h} tall", l.height);
     assert!(l.lines.iter().all(|line| line.top + line.height <= h + 0.5));
     assert!(l.glyphs.iter().all(|g| g.y <= h), "baselines inside the box");
+    // The glyphs shrink with their lines: the ink keeps to the box as the stand-in's own lines
+    // keep to theirs, instead of reaching past its foot or into the line below.
+    let k = l.height / all.height;
+    let ((top, foot), (all_top, all_foot)) = (ink_y(&l), ink_y(&all));
+    assert!(foot <= all_foot * k + 0.5 && top >= all_top * k - 0.5, "ink {top}..{foot}, unsqueezed {all_top}..{all_foot}, k {k}");
+    // Each line's ink stays as far from the next line's as the stand-in sets them, scaled.
+    let line_ink = |layout: &crate::TextLayout, i: usize| {
+        let line = &layout.lines[i];
+        ink_y_of(layout.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or(&[]))
+    };
+    for i in 1..l.lines.len() {
+        let (gap, all_gap) = (line_ink(&l, i).0 - line_ink(&l, i - 1).1, line_ink(&all, i).0 - line_ink(&all, i - 1).1);
+        assert!(gap >= all_gap * k - 0.5, "line {i}: ink {gap} apart, unsqueezed {all_gap}");
+    }
     // A box resized shorter than the file saved it cuts the lines, as any truncating text's.
     assert!(layout(&t, Some(w), Some(h * 0.97)).truncated, "resized after opening");
     // Lines saved without their box's height get no allowance either.

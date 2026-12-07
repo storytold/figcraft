@@ -350,3 +350,39 @@ fn a_png_that_decodes_too_large_is_refused() {
     const { assert!(krilla::CRAFT_UNWIND_SAFE_DROP) };
     assert!(krilla::image::Image::from_png(krilla::Data::from(png), true).is_err());
 }
+
+/// The (a, b, c, d) of every `cm` operator in `content`.
+fn transforms(content: &str) -> Vec<[f64; 4]> {
+    let words: Vec<&str> = content.split_ascii_whitespace().collect();
+    let at = |i: usize| words.get(i).and_then(|w| w.parse::<f64>().ok());
+    (6..words.len()).filter(|i| words[*i] == "cm").filter_map(|i| Some([at(i - 6)?, at(i - 5)?, at(i - 4)?, at(i - 3)?])).collect()
+}
+
+#[test]
+fn a_line_a_stand_in_condenses_is_real_text_scaled_to_its_box() {
+    use figcraft_doc::TextAutoResize;
+    figcraft_text::scan_system_fonts();
+    let mut d = Document::new("p");
+    let p = d.first_page().unwrap();
+    let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 300.0, 100.0).unwrap();
+    // A family no machine has, in a box 10% narrower than the stand-in sets its first line, with
+    // the line breaks a file saved for it.
+    let mut t = TextData::new("Lorem ipsum a");
+    t.style.font_family = "Figcraft Missing Test Family".into();
+    t.style.font_size = 20.0;
+    t.auto_resize = TextAutoResize::None;
+    let one_line = TextData { characters: "Lorem ipsum".into(), auto_resize: TextAutoResize::WidthAndHeight, ..t.clone() };
+    let w = figcraft_text::layout(&one_line, None, None).width * 0.9;
+    if w <= 0.0 {
+        return; // No font on this machine.
+    }
+    t.save_breaks(vec![12], w);
+    let h = figcraft_text::layout(&t, Some(w), None).height;
+    d.create(f, NodeKind::Text(t.into()), "T", 10.0, 10.0, w, h).unwrap();
+    let pdf = export_pdf(&d, &[f], &PdfOptions::default()).unwrap();
+    let all = inflated(&pdf);
+    assert!(all.contains("Tj") || all.contains("TJ"), "still real, selectable text");
+    // The condensed line is drawn narrower than it is tall, as on the canvas.
+    let squeezed = transforms(&all).iter().any(|[a, b, c, d]| *b == 0.0 && *c == 0.0 && a.abs() < d.abs() * 0.99);
+    assert!(squeezed, "{:?}", transforms(&all));
+}
