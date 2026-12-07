@@ -215,16 +215,23 @@ fn step_frames(p: &mut Presenter, ctx: &egui::Context, key: &egui::Key, mods: &e
 }
 
 /// Controller buttons the player can't take now (no frame shows, or a link notice does): their
-/// presses, new and queued, are dropped, and those let go of are no longer held (without playing
-/// their releases).
+/// presses and releases, new and queued, are dropped, and those held are let go of without playing
+/// their releases, so their hold times cancel (as the keyboard's do when the player loses it).
 pub(super) fn drop_pads(p: &mut Presenter) {
-    let queued: Vec<(String, bool)> = p.key_queue.iter().filter(|e| e.key.is_none()).map(|e| (e.name.clone(), e.down)).collect();
+    p.pads.clear();
     p.key_queue.retain(|e| e.key.is_some());
-    for (name, down) in queued.into_iter().chain(std::mem::take(&mut p.pads)) {
-        if !down {
-            p.held.retain(|h| h.key.is_some() || h.name != name);
-        }
+    p.held.retain(|h| h.key.is_some());
+}
+
+/// Fires the soonest key/gamepad press whose hold time ran out by `at` (and that its held key
+/// hasn't fired yet). True when one fired.
+fn fire_due_hold(p: &mut Presenter, doc: &Document, root: NodeId, at: f64, now: f64) -> bool {
+    let Some((i, id, k, due)) = next_hold(p, doc, root, at) else { return false };
+    if due > HOLD_SLACK {
+        return false;
     }
+    p.held[i].fired.push((id, k));
+    p.fire(id, k, None, now)
 }
 
 /// Some slack for the player's clock adding up frame times (seconds).
@@ -293,11 +300,15 @@ pub(super) fn next_hold(p: &Presenter, doc: &Document, root: NodeId, now: f64) -
 /// Keys and controller buttons in the order they went down and up (a key the prototype has a
 /// press or release on is its own; the player's keys take the others), then hold times: a
 /// key/gamepad press whose key has been held its hold time fires (each once per press; letting go
-/// sooner cancels it). True when one fired or the player took a key: the events after it wait for
-/// the next frame, played on what shows then and timed from when they happened.
+/// sooner cancels it). A hold that ran out before an event fires first, even when that event lets
+/// its key go. True when one fired or the player took a key: the events after it wait for the next
+/// frame, played on what shows then and timed from when they happened.
 fn play_keys(p: &mut Presenter, ctx: &egui::Context, l: &Layout, root: NodeId, pane: bool, now: f64) -> bool {
     let doc = &l.disp;
-    while !p.key_queue.is_empty() {
+    while let Some(at) = p.key_queue.first().map(|e| e.at) {
+        if fire_due_hold(p, doc, root, at, now) {
+            return true;
+        }
         let e = p.key_queue.remove(0);
         if !e.down {
             if key_up(p, doc, root, &e.name, e.at, now) {
@@ -323,13 +334,7 @@ fn play_keys(p: &mut Presenter, ctx: &egui::Context, l: &Layout, root: NodeId, p
             return true;
         }
     }
-    if let Some((i, id, k, due)) = next_hold(p, doc, root, now)
-        && due <= HOLD_SLACK
-    {
-        p.held[i].fired.push((id, k));
-        return p.fire(id, k, None, now);
-    }
-    false
+    fire_due_hold(p, doc, root, now, now)
 }
 
 /// Pointer, wheel, keys and timers. `over_area`: the pointer is over the player; `keys_on`: the

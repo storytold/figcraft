@@ -179,3 +179,36 @@ fn a_key_let_go_and_pressed_again_in_one_frame_plays_its_release() {
     assert_eq!(screen(&u), "B", "the release in between fires");
     assert_eq!(u.app.inspect()["presenter"]["held"], json!(["K"]), "the new press is held, timed from itself");
 }
+
+#[test]
+fn a_hold_that_ran_out_fires_even_when_its_release_comes_in_the_same_frame() {
+    // 500 ms is 30 frames: the first frame past it also lets go of the key.
+    let mut u = setup("keyPress", "K", 500);
+    hold_k(&mut u, 29, false);
+    assert_eq!(screen(&u), "A", "not held long enough yet");
+    u.frame(vec![key(Key::K, false)]);
+    u.frames(2, Vec::new);
+    assert_eq!(screen(&u), "B", "it was held its hold time before it was let go");
+}
+
+#[test]
+fn a_held_button_does_nothing_behind_a_link_notice() {
+    // Gamepad X held 500 ms goes to B; Gamepad A opens a link, whose notice then shows.
+    let mut s = Session::new();
+    let a = frame(&mut s, "A", 0.0);
+    let b = frame(&mut s, "B", 400.0);
+    let hot = id(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 30, "parent": a})));
+    on(&mut s, hot, "keyPress", "Gamepad X", 500, json!({"type": "navigate", "dest": b}));
+    on(&mut s, hot, "keyPress", "Gamepad A", 0, json!({"type": "openUrl", "url": "https://example.com/"}));
+    let mut u = Harness::new(s);
+    u.run("proto.present", json!({"start": a}));
+    u.frames(2, Vec::new);
+    let ctx = u.ctx.clone();
+    let press = json!({"events": [{"gamepad": "X", "pressed": true}, {"gamepad": "A"}]});
+    crate::control::handle(&mut u.app, &ctx, "ui.input", &press).unwrap();
+    u.frames(3, Vec::new);
+    assert_eq!(u.app.inspect()["presenter"]["linkNotice"], "https://example.com/", "the link waits behind its notice");
+    u.frames(40, Vec::new);
+    assert_eq!(screen(&u), "A", "X's hold time ran out behind the notice: cancelled");
+    assert_eq!(u.app.inspect()["presenter"]["held"], json!([]), "X was let go of");
+}
