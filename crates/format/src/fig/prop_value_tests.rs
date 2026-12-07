@@ -277,6 +277,9 @@ fn a_text_property_value_brings_its_own_superscript_and_subscript() {
         node(12, "TEXT", "Mark", Some(10), vec![("textData", rich("a1", &[0, 1], &[(1, Some("SUPER"))])), bound("TEXT_DATA", 71)]),
         assign(20, "Lowered", rich("bc", &[0, 1], &[(1, Some("SUB"))])),
         assign(30, "Larger", rich("de", &[0, 1], &[(1, None)])),
+        // The same text and style ids, its "2" raised in one instance and lowered in the other.
+        assign(40, "Raised H2O", rich("H2O", &[0, 1, 0], &[(1, Some("SUPER"))])),
+        assign(50, "Lowered H2O", rich("H2O", &[0, 1, 0], &[(1, Some("SUB"))])),
     ]);
     let (rest, _, _) = to_rest(&msg, "Synthetic", crate::rest::MAX_NODES);
     assert_eq!(by_id(&rest["document"], "I9:20;9:12")["characters"], "bc");
@@ -289,4 +292,68 @@ fn a_text_property_value_brings_its_own_superscript_and_subscript() {
     assert_eq!(positions("Note"), [Line, Sup]);
     assert_eq!(positions("Lowered"), [Line, Sub], "the value's own subscript");
     assert_eq!(positions("Larger"), [Line, Line], "style 1 of the value is its own");
+    assert_eq!(positions("Raised H2O"), [Line, Sup, Line], "each instance's own value");
+    assert_eq!(positions("Lowered H2O"), [Line, Sub, Line], "each instance's own value");
+}
+
+/// #2338: a nested instance's text property set by the outer instance's override row wins over
+/// the value the nested instance assigns itself, as the mapper writes the text.
+#[test]
+fn an_outer_instance_sets_a_nested_text_property_with_its_own_positions() {
+    use figcraft_doc::TextPosition::{None as Line, Subscript as Sub, Superscript as Sup};
+    let assignment = |value: Kv<'static>| Kv::Array(vec![o(vec![("defID", g(71)), ("value", o(vec![("textValue", value)]))])]);
+    let msg = message(vec![
+        node(
+            10,
+            "SYMBOL",
+            "Note",
+            Some(2),
+            vec![("componentPropDefs", Kv::Array(vec![definition(71, "Mark", "TEXT", o(vec![("textValue", rich("a1", &[0, 1], &[]))]))]))],
+        ),
+        node(12, "TEXT", "Mark", Some(10), vec![("textData", rich("a1", &[0, 1], &[])), bound("TEXT_DATA", 71)]),
+        node(30, "SYMBOL", "Card", Some(2), vec![]),
+        node(
+            31,
+            "INSTANCE",
+            "Inner",
+            Some(30),
+            vec![
+                ("symbolData", o(vec![("symbolID", g(10))])),
+                ("componentPropAssignments", assignment(rich("H2O", &[0, 1, 0], &[(1, Some("SUPER"))]))),
+            ],
+        ),
+        node(
+            40,
+            "INSTANCE",
+            "Outer",
+            Some(2),
+            vec![(
+                "symbolData",
+                o(vec![
+                    ("symbolID", g(30)),
+                    (
+                        "symbolOverrides",
+                        Kv::Array(vec![o(vec![
+                            ("guidPath", o(vec![("guids", Kv::Array(vec![g(31)]))])),
+                            ("componentPropAssignments", assignment(rich("H2O", &[0, 1, 0], &[(1, Some("SUB"))]))),
+                        ])]),
+                    ),
+                ]),
+            )],
+        ),
+    ]);
+    let (rest, _, _) = to_rest(&msg, "Synthetic", crate::rest::MAX_NODES);
+    let (doc, _) = crate::rest::import_fig(&rest, &crate::rest::no_images).unwrap();
+    // The text two levels below the layer named `top` (its first child's first child).
+    let positions = |top: &str| {
+        let top = doc.ids().filter_map(|i| doc.node(i)).find(|n| n.name == top).unwrap();
+        let child = doc.node(top.children[0]).unwrap();
+        let td = doc.node(child.children[0]).and_then(|n| n.kind.text()).unwrap();
+        (0..td.char_count()).map(|i| td.position_of(td.style_at(i))).collect::<Vec<_>>()
+    };
+    let inner = by_id(&rest["document"], "I9:31;9:12");
+    let outer = by_id(&rest["document"], "I9:40;9:31;9:12");
+    assert_eq!((inner["characters"].as_str(), outer["characters"].as_str()), (Some("H2O"), Some("H2O")), "{inner} {outer}");
+    assert_eq!(positions("Card"), [Line, Sup, Line], "the nested instance's own value");
+    assert_eq!(positions("Outer"), [Line, Sub, Line], "the outer instance's override wins");
 }

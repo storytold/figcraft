@@ -166,27 +166,116 @@ impl<'s> Positions<'s> {
     }
 }
 
-/// The rich text values of text component properties (`TEXT_DATA`): definitions' defaults and
-/// assignments, on layers and in instance override rows, in whichever form the file wrote them.
-fn property_texts<'s>(n: &'s Kv<'_>, out: &mut Vec<Rich<'s>>) {
-    fn walk<'s>(v: &'s Kv<'_>, depth: usize, out: &mut Vec<Rich<'s>>) {
-        if depth > 6 || out.len() >= 10_000 {
-            return;
+/// The rich text a property value holds, in whichever form the file wrote it (`textValue`, or
+/// `textDataValue` in the variable form).
+fn rich_in<'s>(v: &'s Kv<'_>, depth: usize) -> Option<Rich<'s>> {
+    if depth > 6 {
+        return None;
+    }
+    Rich::of(v).or_else(|| match v {
+        Kv::Object(fields) => fields.iter().find_map(|(_, f)| rich_in(f, depth + 1)),
+        _ => None,
+    })
+}
+
+/// Text component properties (`TEXT_DATA`), to find the value a layer's text comes from as the
+/// shared mapper does: the definition the component layer reads, the definitions it is a copy of
+/// (`parentPropDefId`), and the value the instances its copy sits in assign, else the default.
+#[derive(Default)]
+struct TextProps<'s> {
+    /// A definition's copy → the definition it copies.
+    parent: std::collections::HashMap<String, String>,
+    /// A definition → its default value.
+    defaults: std::collections::HashMap<String, Rich<'s>>,
+    /// A component layer → the definition its text reads.
+    bound: std::collections::HashMap<String, String>,
+    /// An instance (its guid, or an override row's expanded id) → the values it assigns.
+    assigned: std::collections::HashMap<String, Vec<(String, Rich<'s>)>>,
+}
+
+impl<'s> TextProps<'s> {
+    /// Read definitions, bindings and assignments of the record `n` known as `key`.
+    fn read(&mut self, key: &str, n: &'s Kv<'_>) {
+        for def in n.get("componentPropDefs").map(Kv::list).unwrap_or_default() {
+            let Some(id) = def.get("id").and_then(origin) else { continue };
+            if let Some(parent) = def.get("parentPropDefId").and_then(origin) {
+                self.parent.insert(id.clone(), parent);
+            }
+            if let Some(value) = def.get("initialValue").and_then(|v| rich_in(v, 0)) {
+                self.defaults.insert(id, value);
+            }
         }
-        if let Some(rich) = Rich::of(v) {
-            out.push(rich);
-            return;
+        let consumed = n.get("parameterConsumptionMap").and_then(|m| m.get("entries")).map(Kv::list).unwrap_or_default().iter().find_map(|e| {
+            (e.get("variableField").and_then(Kv::str) == Some("TEXT_DATA")).then_some(())?;
+            e.get("variableData")?.get("value")?.get("propRefValue")?.get("defId").and_then(origin)
+        });
+        let referenced = || {
+            n.get("componentPropRefs").map(Kv::list).unwrap_or_default().iter().find_map(|r| {
+                (r.get("componentPropNodeField").and_then(Kv::str) == Some("TEXT_DATA")).then_some(())?;
+                r.get("defID").and_then(origin)
+            })
+        };
+        if let Some(def) = consumed.or_else(referenced) {
+            self.bound.insert(key.to_string(), def);
         }
-        match v {
-            Kv::Object(fields) => fields.iter().for_each(|(_, f)| walk(f, depth + 1, out)),
-            Kv::Array(items) => items.iter().for_each(|i| walk(i, depth + 1, out)),
-            _ => {}
+        let values: Vec<(String, Rich<'s>)> = n
+            .get("componentPropAssignments")
+            .map(Kv::list)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|a| Some((a.get("defID").and_then(origin)?, rich_in(a, 0)?)))
+            .collect();
+        if !values.is_empty() {
+            self.assigned.entry(key.to_string()).or_default().extend(values);
         }
     }
-    for key in ["componentPropDefs", "componentPropAssignments"] {
-        if let Some(v) = n.get(key) {
-            walk(v, 0, out);
+
+    /// The definition `def` copies, at the end of its chain of copies.
+    fn root<'a>(&'a self, mut def: &'a str) -> &'a str {
+        for _ in 0..16 {
+            match self.parent.get(def) {
+                Some(p) => def = p,
+                None => break,
+            }
         }
+        def
+    }
+
+    /// Whether the record sets any position at all.
+    fn says(&self) -> bool {
+        self.defaults.values().chain(self.assigned.values().flatten().map(|(_, r)| r)).any(|r| !r.table.is_empty())
+    }
+
+    /// The value assigned to the property mapped layer `id` reads, by the instances its copy sits
+    /// in (outermost first, an outer instance's override row before the nested instance's own),
+    /// and the property's default.
+    fn values(&self, id: &str) -> (Option<&Rich<'s>>, Option<&Rich<'s>>) {
+        let Some(def) = self.bound.get(own_guid(id)) else { return (None, None) };
+        let root = self.root(def);
+        let segs: Vec<&str> = id.strip_prefix('I').map_or_else(Vec::new, |p| p.split(';').collect());
+        let mut assigned = None;
+        'outer: for k in 1..segs.len() {
+            let keys = (0..k - 1).map(|j| format!("I{}", segs[j..k].join(";"))).chain(std::iter::once(segs[k - 1].to_string()));
+            for key in keys {
+                if let Some((_, value)) = self.assigned.get(&key).into_iter().flatten().find(|(d, _)| self.root(d) == root) {
+                    assigned = Some(value);
+                    break 'outer;
+                }
+            }
+        }
+        let mut default = None;
+        let mut at = def.as_str();
+        for _ in 0..16 {
+            if let Some(value) = self.defaults.get(at) {
+                default = Some(value);
+                break;
+            }
+            match self.parent.get(at) {
+                Some(p) => at = p,
+                None => break,
+            }
+        }
+        (assigned, default)
     }
 }
 
@@ -218,31 +307,29 @@ fn put_position(style: Option<&mut Value>, position: &str) {
 /// override or a text property) takes no position of the text it replaced.
 fn text_positions(msg: &Kv, json: &mut Value) {
     let mut by_id: std::collections::BTreeMap<String, Positions> = std::collections::BTreeMap::new();
-    let mut properties: Vec<Rich> = Vec::new();
+    let mut props = TextProps::default();
     let mut any = false;
     for n in msg.get("nodeChanges").map(Kv::list).unwrap_or_default() {
         let Some(id) = node_id(n) else { continue };
-        property_texts(n, &mut properties);
+        props.read(&id, n);
         let own = Positions::of(n);
         any |= own.says();
         if own.own.is_some() || own.text.is_some() {
             by_id.insert(id.clone(), own);
         }
         for row in n.get("symbolData").and_then(|d| d.get("symbolOverrides")).map(Kv::list).unwrap_or_default() {
-            property_texts(row, &mut properties);
-            let p = Positions::of(row);
-            any |= p.says();
-            if p.own.is_none() && p.text.is_none() {
-                continue;
-            }
             let path: Option<Vec<String>> =
                 row.get("guidPath").and_then(|p| p.get("guids")).map(Kv::list).unwrap_or_default().iter().map(origin).collect();
-            if let Some(path) = path.filter(|p| !p.is_empty()) {
-                by_id.insert(format!("I{id};{}", path.join(";")), p);
+            let Some(key) = path.filter(|p| !p.is_empty()).map(|path| format!("I{id};{}", path.join(";"))) else { continue };
+            props.read(&key, row);
+            let p = Positions::of(row);
+            any |= p.says();
+            if p.own.is_some() || p.text.is_some() {
+                by_id.insert(key, p);
             }
         }
     }
-    if !any && properties.iter().all(|p| p.table.is_empty()) {
+    if !any && !props.says() {
         return;
     }
     // A text style's sample layer, by the style's id, so a layer linked to it takes its position.
@@ -279,15 +366,13 @@ fn text_positions(msg: &Kv, json: &mut Value) {
         if let Some(own) = found.iter().find_map(|p| p.own).or(linked) {
             put_position(layer.get_mut("style"), own);
         }
-        // The characters' positions come with the text the mapper wrote: the record that replaced
-        // the text last, when its text is the layer's; else a text property's value that is (an
-        // assignment rebuilds the text from it). Several values that read the same but place
-        // their characters differently can't be told apart, so none of them applies.
-        let table = found.iter().find_map(|p| p.text.as_ref()).filter(|t| t.is_text_of(layer)).map(|t| &t.table).or_else(|| {
-            let mut matching = properties.iter().filter(|t| t.is_text_of(layer));
-            let first = matching.next()?;
-            matching.all(|t| t.table == first.table).then_some(&first.table)
-        });
+        // The characters' positions come with the text the mapper wrote: the value an instance
+        // assigns to the text property the layer reads (the mapper rebuilds the text from it),
+        // else the record that replaced the text last, else the property's default. Each only
+        // when its text is the layer's, so no table lands on text it didn't come with.
+        let (assigned, default) = props.values(&id);
+        let table =
+            [assigned, found.iter().find_map(|p| p.text.as_ref()), default].into_iter().flatten().find(|t| t.is_text_of(layer)).map(|t| &t.table);
         if let Some(table) = table {
             for (sid, position) in table {
                 put_position(layer.get_mut("styleOverrideTable").and_then(|t| t.get_mut(sid.to_string())), position);
