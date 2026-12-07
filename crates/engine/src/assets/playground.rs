@@ -62,11 +62,14 @@ pub fn build(doc: &Document, target: NodeId, values: &Map<String, Value>) -> Res
                 s.execute("instance.slotInsert", &p).map_err(|e| bad(cmd, format!("`{name}`: {e}")))?;
             }
             None => {
+                let before = s.doc()?.clone();
                 let copy = s.doc_mut()?;
                 for k in copy.get(slot)?.children.clone() {
                     copy.remove(k)?;
                 }
                 copy.get_mut(slot)?.overrides.insert(SLOT.into());
+                // As after a command: a hugging slot shrinks and the auto layout around it re-flows.
+                crate::normalize(copy, &before);
             }
         }
     }

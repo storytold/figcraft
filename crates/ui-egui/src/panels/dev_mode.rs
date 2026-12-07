@@ -413,10 +413,13 @@ pub fn playground_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: Nod
                     set = Some((name.to_string(), json!(c.0)));
                 }
             }),
+            // A slot the shown variant doesn't have (no value) has no control; what was tried in
+            // it stays for the variants that have it.
+            "slot" if value.is_null() => {}
             "slot" => row(ui, 32.0, |ui| {
                 widgets::label(ui, name, t.text_secondary);
                 let w = ui.available_width().max(60.0);
-                if let Some(pick) = slot_dropdown(ui, doc, p,play.values.get(name), &comps, w, name) {
+                if let Some(pick) = slot_dropdown(ui, doc, p, play.values.get(name), &comps, w, name) {
                     slot_pick = Some((name.to_string(), pick));
                 }
             }),
@@ -451,7 +454,7 @@ pub fn playground_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: Nod
 fn slot_dropdown(
     ui: &mut Ui,
     doc: &Document,
-    p:&serde_json::Value,
+    p: &serde_json::Value,
     tried: Option<&serde_json::Value>,
     comps: &[(NodeId, String)],
     w: f32,

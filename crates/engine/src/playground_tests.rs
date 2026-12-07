@@ -210,6 +210,67 @@ fn a_slot_is_tried_filled_with_a_component_or_empty() {
     assert_eq!(s.selection(), selection);
 }
 
+/// The x, width and height of the layer named `name` in `root`'s subtree.
+fn geometry(doc: &Document, root: NodeId, name: &str) -> (f64, f64, f64) {
+    let n = doc.subtree(root).into_iter().filter_map(|d| doc.node(d)).find(|n| n.name == name).unwrap();
+    (n.transform.translation().x, n.width, n.height)
+}
+
+#[test]
+fn a_cleared_hugging_slot_shrinks_and_the_auto_layout_around_it_follows() {
+    let mut s = Session::new();
+    // A "Bar" laid out in a row and hugging it: a hugging "Content" slot holding a 100×40
+    // placeholder, then a 30×20 "Tail".
+    let f = id(run(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 300, "height": 100, "name": "Bar"})));
+    let content = id(run(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 50, "height": 50, "parent": f, "name": "Content"})));
+    run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 40, "parent": content, "props": {"name": "Placeholder"}}));
+    run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 20, "parent": f, "props": {"name": "Tail"}}));
+    let hug = json!({"layout": "horizontal", "padding": 0, "gap": 0, "sizingH": "hug", "sizingV": "hug"});
+    run(&mut s, "node.set", json!({"id": content, "props": hug}));
+    run(&mut s, "node.set", json!({"id": f, "props": hug}));
+    let bar = id(run(&mut s, "component.create", json!({"ids": [f]})));
+    run(&mut s, "component.makeSlot", json!({"id": content}));
+    let doc = s.doc().unwrap().clone();
+    let shown = |values: Value| crate::playground::build(&doc, bar, values.as_object().unwrap()).unwrap();
+    let (full, i) = shown(json!({}));
+    assert_eq!((geometry(&full, i, "Content"), geometry(&full, i, "Tail").0), ((0.0, 100.0, 40.0), 100.0), "as the main has it");
+    let (empty, i) = shown(json!({"Content": null}));
+    let (_, w, h) = geometry(&empty, i, "Content");
+    // The slot shrinks to nothing and the tail moves up to where it starts; the bar hugs them.
+    assert!(w < 100.0 && h < 40.0, "the slot hugs no content: {w}×{h}");
+    assert_eq!(geometry(&empty, i, "Tail").0, w, "the tail follows the slot");
+    assert_eq!((empty.get(i).unwrap().width, empty.get(i).unwrap().height), (w + 30.0, h.max(20.0)), "the bar hugs them");
+}
+
+#[test]
+fn a_slot_value_waits_for_a_variant_that_has_the_slot() {
+    let mut s = Session::new();
+    let (_, chip, _) = card(&mut s);
+    // A "Panel" set: State=Open has a "Body" slot, State=Closed has none.
+    let mut comps = Vec::new();
+    for (i, state) in ["Open", "Closed"].into_iter().enumerate() {
+        let f = id(run(&mut s, "frame.create", json!({"x": 1000 + 400 * i, "y": 0, "width": 300, "height": 200, "name": format!("State={state}")})));
+        let body = (state == "Open")
+            .then(|| id(run(&mut s, "frame.create", json!({"x": 10, "y": 10, "width": 200, "height": 100, "parent": f, "name": "Body"}))));
+        let c = id(run(&mut s, "component.create", json!({"ids": [f]})));
+        if let Some(body) = body {
+            run(&mut s, "component.makeSlot", json!({"id": body}));
+        }
+        comps.push(c);
+    }
+    let set = id(run(&mut s, "component.combineVariants", json!({"ids": comps})));
+    let inst = id(run(&mut s, "instance.create", json!({"component": set, "x": 1000, "y": 600})));
+    let before = s.ds().unwrap().doc.clone();
+    let body = |out: &Value| value(out, "Body").clone();
+    // Closed: the slot isn't there, and what is tried in it is kept without a fault.
+    let closed = run(&mut s, "component.playground", json!({"id": inst, "properties": {"State": "Closed", "Body": chip}}));
+    assert_eq!((value(&closed, "State"), body(&closed)), (&json!("Closed"), Value::Null));
+    // Open again: the same value fills it.
+    let open = run(&mut s, "component.playground", json!({"id": inst, "properties": {"State": "Open", "Body": chip}}));
+    assert_eq!((body(&open)["edited"].clone(), body(&open)["layers"].clone()), (json!(true), json!(1)));
+    assert!(Arc::ptr_eq(&before, &s.ds().unwrap().doc));
+}
+
 #[test]
 fn a_slot_refuses_what_is_no_component() {
     let mut s = Session::new();
