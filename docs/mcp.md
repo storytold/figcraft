@@ -2441,7 +2441,10 @@ permissions: without it nothing is downloaded); `plugin.directory.publish {path 
 
 `component.playground {id?, properties? {name: value}, language?, path?, scale?}` tries a component
 with other variant, boolean, text (and instance-swap) property values on a copy and returns its
-properties with their values, its code and, with `path`, a PNG of it. The document doesn't change.
+properties with their values, its code and, with `path`, a PNG of it. A slot takes the id of a
+component or component set in the file to fill it with one instance of it (a set's default variant),
+or `null` (or `""`) to leave it empty; a slot left out shows the main's default content, and an id
+that isn't a component is refused. The document doesn't change.
 
 `style.bind {style, field, variable?}` binds a variable inside a shared style (no `variable`:
 unbinds): `fill` or `fills/<i>/color` and `fills/<i>/stops/<j>/color` on a paint style,

@@ -1,5 +1,5 @@
 //! The component playground: a component tried with other variant, boolean and text property
-//! values on a copy. The code and the preview follow the values; the document, the selection and
+//! values and other slot content on a copy. The code and the preview follow the values; the document, the selection and
 //! the undo history don't change.
 
 use std::sync::Arc;
@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::params::id_of;
 use crate::{EngineError, Session};
-use figcraft_doc::NodeId;
+use figcraft_doc::{Document, NodeId, NodeKind};
 
 fn id(v: Value) -> NodeId {
     id_of(&v["id"]).unwrap()
@@ -131,5 +131,104 @@ fn what_is_no_component_or_no_value_is_refused() {
             assert!(!matches!(r, Err(EngineError::Internal { .. })), "{p}: {r:?}");
         }
     }
+    assert!(Arc::ptr_eq(&before, &s.ds().unwrap().doc));
+}
+
+/// A 300×200 "Card" component with a green "Content" slot (280×140 at 10,50) holding a grey
+/// "Placeholder" (100×40 at the slot's top-left), a 40×20 "Chip" component with a red dot at 2,2,
+/// and an instance of the card. Returns (card, chip, instance).
+fn card(s: &mut Session) -> (NodeId, NodeId, NodeId) {
+    let f = id(run(s, "frame.create", json!({"x": 0, "y": 0, "width": 300, "height": 200, "name": "Card", "props": {"fill": "#FFFFFF"}})));
+    let content = id(run(
+        s,
+        "frame.create",
+        json!({"x": 10, "y": 50, "width": 280, "height": 140, "parent": f, "name": "Content", "props": {"fill": "#00FF00"}}),
+    ));
+    run(
+        s,
+        "shape.rectangle",
+        json!({"x": 0, "y": 0, "width": 100, "height": 40, "parent": content, "props": {"name": "Placeholder", "fill": "#CCCCCC"}}),
+    );
+    let card = id(run(s, "component.create", json!({"ids": [f]})));
+    run(s, "component.makeSlot", json!({"id": content}));
+    let f = id(run(s, "frame.create", json!({"x": 0, "y": 400, "width": 40, "height": 20, "name": "Chip", "props": {"fill": "#FFFFFF"}})));
+    run(s, "shape.ellipse", json!({"x": 2, "y": 2, "width": 16, "height": 16, "parent": f, "props": {"name": "Dot", "fill": "#FF0000"}}));
+    let chip = id(run(s, "component.create", json!({"ids": [f]})));
+    let inst = id(run(s, "instance.create", json!({"component": card, "x": 0, "y": 600})));
+    (card, chip, inst)
+}
+
+/// The colour of the playground preview of `target` with `values` at (x, y), and what its
+/// "Content" slot holds (an instance as its component).
+fn slot_preview(doc: &Document, target: NodeId, values: Value, x: u32, y: u32) -> ([u8; 3], Vec<NodeId>) {
+    let (copy, shown) = crate::playground::build(doc, target, values.as_object().unwrap()).unwrap();
+    let pix = figcraft_render::render_node(&copy, shown, 1.0).unwrap();
+    let i = ((y * pix.width() + x) * 4) as usize;
+    let slot = crate::components::slots_of(&copy, shown).into_iter().find(|(_, n)| n == "Content").unwrap().0;
+    let held = copy
+        .node(slot)
+        .unwrap()
+        .children
+        .iter()
+        .map(|k| match &copy.node(*k).unwrap().kind {
+            NodeKind::Instance { component, .. } => *component,
+            _ => *k,
+        })
+        .collect();
+    ([pix.data()[i], pix.data()[i + 1], pix.data()[i + 2]], held)
+}
+
+#[test]
+fn a_slot_is_tried_filled_with_a_component_or_empty() {
+    let mut s = Session::new();
+    let (card, chip, inst) = card(&mut s);
+    let (set, _) = button(&mut s);
+    let (before, undo, selection) = (s.ds().unwrap().doc.clone(), s.undo_depth(), s.selection().to_vec());
+    let doc = s.doc().unwrap().clone();
+    let rest = crate::components::default_variant(&doc, set).unwrap();
+    // The dot of a chip put at the slot's top-left lands on (20, 60), over the placeholder.
+    let (grey, red, green) = ([0xCC, 0xCC, 0xCC], [255, 0, 0], [0, 255, 0]);
+    for target in [inst, card] {
+        let (px, held) = slot_preview(&doc, target, json!({}), 20, 60);
+        assert_eq!((px, held.len()), (grey, 1), "{target}: the main's default content");
+        assert_eq!(slot_preview(&doc, target, json!({"Content": chip}), 20, 60), (red, vec![chip]), "{target}: filled with the chip");
+        assert_eq!(slot_preview(&doc, target, json!({"Content": set}), 20, 60).1, vec![rest], "{target}: a set gives its default variant");
+        for empty in [json!(null), json!("")] {
+            assert_eq!(slot_preview(&doc, target, json!({"Content": empty}), 20, 60), (green, vec![]), "{target}: {empty} leaves it empty");
+        }
+    }
+    // The command reports the slot as the playground's instance holds it.
+    let slot_value = |out: &Value| (value(out, "Content")["edited"].clone(), value(out, "Content")["layers"].clone());
+    let out = run(&mut s, "component.playground", json!({"id": inst, "properties": {"Content": chip}}));
+    assert_eq!(slot_value(&out), (json!(true), json!(1)));
+    let out = run(&mut s, "component.playground", json!({"id": inst, "properties": {"Content": null}}));
+    assert_eq!(slot_value(&out), (json!(true), json!(0)));
+    let out = run(&mut s, "component.playground", json!({"id": inst}));
+    assert_eq!(slot_value(&out), (json!(false), json!(1)));
+    // Nothing changed: the same document, undo history and selection.
+    assert!(Arc::ptr_eq(&before, &s.ds().unwrap().doc) && undo == s.undo_depth());
+    assert_eq!(s.selection(), selection);
+}
+
+#[test]
+fn a_slot_refuses_what_is_no_component() {
+    let mut s = Session::new();
+    let (_, chip, inst) = card(&mut s);
+    let r = id(run(&mut s, "shape.rectangle", json!({"x": 500, "y": 500, "width": 10, "height": 10})));
+    let before = s.ds().unwrap().doc.clone();
+    for (v, why) in [
+        (json!(r), "a rectangle"),
+        (json!(inst), "an instance"),
+        (json!(999_999), "no layer"),
+        (json!("nope"), "no id"),
+        (json!(true), "a boolean"),
+        (json!({"a": 1}), "an object"),
+    ] {
+        let r = s.execute("component.playground", &json!({"id": inst, "properties": {"Content": v}}));
+        let err = r.as_ref().err().unwrap_or_else(|| panic!("{why}: should be refused"));
+        assert!(!matches!(err, EngineError::Internal { .. }) && err.to_string().contains("`Content`"), "{why}: {err}");
+    }
+    // A good value still works after the refused ones, and the file never changed.
+    run(&mut s, "component.playground", json!({"id": inst, "properties": {"Content": chip}}));
     assert!(Arc::ptr_eq(&before, &s.ds().unwrap().doc));
 }
