@@ -119,6 +119,11 @@ pub trait Services {
     /// Keep the preferences now (the installed plugins or their settings changed), as the app
     /// does when it quits.
     fn save_prefs(&mut self, _prefs: &figcraft_engine::Prefs) {}
+    /// Why the last [`save_prefs`](Self::save_prefs) didn't keep the preferences, once: the app
+    /// tells the person ([`FigApp::save_prefs`](crate::FigApp::save_prefs)).
+    fn prefs_not_saved(&mut self) -> Option<String> {
+        None
+    }
     /// A restore of the last session begins (`on`) or has settled: the app keeps a mark meanwhile,
     /// so a crash on the way starts the next run without restoring.
     fn restoring(&mut self, _on: bool) {}
