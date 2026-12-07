@@ -568,15 +568,27 @@ pub fn forward_agents(
                     return;
                 }
                 let waits = request.deadline.map_or(TIMEOUT, |at| at.saturating_duration_since(Instant::now())).min(MAX_TIMEOUT);
-                let reply = if request.method == "events.poll" {
-                    match event_poll(&events, &request.params) {
+                // Every request `figcraft-cli mcp` sends comes wrapped with its roots, `events.poll` too.
+                let (params, within) = figcraft_engine::file_access::unwrap_within(request.params);
+                let reply = if request.method == figcraft_engine::file_access::WITHIN_PROBE {
+                    json!({"ok": true, "result": {"within": true}})
+                } else if request.method == "events.poll" {
+                    match event_poll(&events, &params) {
                         Ok(result) => json!({"ok": true, "result": result}),
                         Err(error) => json!({"ok": false, "error": error}),
                     }
                 } else {
-                    let ui = Ui { queue: &queue, ctx: &ctx, waiting: Some(&gates) };
-                    match ui.run(Value::Null, request.method, request.params, roots(), waits, &|| {}) {
-                        Ran::Reply(reply) | Ran::Full(reply) | Ran::Stopped(reply) => reply,
+                    // The roots this request runs under, resolved once: a request that names the
+                    // roots its sender was given runs only while these lie inside them (rule 18).
+                    let roots = roots();
+                    match within.map(|within| figcraft_engine::file_access::lies_within(roots.as_deref(), &within)) {
+                        Some(Err(error)) => json!({"ok": false, "error": error}),
+                        _ => {
+                            let ui = Ui { queue: &queue, ctx: &ctx, waiting: Some(&gates) };
+                            match ui.run(Value::Null, request.method, params, roots, waits, &|| {}) {
+                                Ran::Reply(reply) | Ran::Full(reply) | Ran::Stopped(reply) => reply,
+                            }
+                        }
                     }
                 };
                 // The client may have gone meanwhile: nobody to tell.

@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::board::web_address;
 use crate::board_tests::{board, id, node};
-use crate::live::{Event, HostOptions, LiveLink, NO_WEB, Presence, SessionInfo, WebPage};
+use crate::live::{Event, HostOptions, LiveLink, NO_WEB, NetRequest, Presence, SessionInfo, WebPage};
 use crate::{EngineError, Session};
 
 /// A scripted web: the pages it serves by address, and the addresses asked for.
@@ -21,6 +21,8 @@ use crate::{EngineError, Session};
 struct Web {
     pages: HashMap<String, WebPage>,
     asked: Vec<String>,
+    /// An address whose request goes out in the background, as a command run there would send it.
+    background: Option<String>,
 }
 
 struct Link(Arc<Mutex<Web>>);
@@ -37,6 +39,9 @@ impl LiveLink for Link {
     fn send(&mut self, _: u64, _: ClientMsg) {}
     fn poll(&mut self) -> Vec<(u64, Event)> {
         Vec::new()
+    }
+    fn background(&mut self, _: u64, req: NetRequest) -> bool {
+        matches!(req, NetRequest::Web { url } if self.0.lock().unwrap().background.as_deref() == Some(url.as_str()))
     }
     fn web(&mut self, url: &str) -> Result<WebPage, String> {
         let mut w = self.0.lock().unwrap();
@@ -58,7 +63,7 @@ fn png() -> Vec<u8> {
 
 /// A board online to the scripted `pages`.
 fn online(pages: impl IntoIterator<Item = (String, WebPage)>) -> (Session, Arc<Mutex<Web>>) {
-    let web = Arc::new(Mutex::new(Web { pages: pages.into_iter().collect(), asked: Vec::new() }));
+    let web = Arc::new(Mutex::new(Web { pages: pages.into_iter().collect(), asked: Vec::new(), background: None }));
     let mut s = board();
     s.live.install(Box::new(Link(web.clone())));
     (s, web)
@@ -169,4 +174,80 @@ fn a_page_that_cant_be_reached_leaves_the_card_and_open_link_asks_the_window() {
     assert!(s.ui_requests.iter().any(|q| q.kind == "open.url" && q.data["url"] == "https://example.com/gone"));
     let sticky = id(&s.execute("board.sticky", &json!({"x": 0, "y": 0})).unwrap(), "id");
     assert!(s.execute("board.openLink", &json!({"id": sticky})).is_err());
+}
+
+/// Keeps what is logged, so a test can check what the engine lets out.
+struct Captured(Mutex<Vec<(std::thread::ThreadId, String)>>);
+
+static LOG: Captured = Captured(Mutex::new(Vec::new()));
+
+/// Installs the capturing logger. The logger is process-wide, so these tests must be the only
+/// code in the test process that installs one.
+fn capture() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        log::set_logger(&LOG).expect("another logger is already installed; the log tests need to be the only installer");
+        log::set_max_level(log::LevelFilter::Debug);
+    });
+}
+
+/// What this test's own thread logged: tests on other threads log into the same logger.
+fn logged_here() -> Vec<String> {
+    let me = std::thread::current().id();
+    LOG.0.lock().unwrap().iter().filter(|(t, _)| *t == me).map(|(_, m)| m.clone()).collect()
+}
+
+impl log::Log for Captured {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+    fn log(&self, record: &log::Record<'_>) {
+        self.0.lock().unwrap().push((std::thread::current().id(), record.args().to_string()));
+    }
+    fn flush(&self) {}
+}
+
+#[test]
+fn diagnostics_keep_addresses_and_tokens_out_of_the_log() {
+    capture();
+
+    // A picture that can't be read is logged by its host alone, whatever the error says.
+    let (mut s, _) = online([page(
+        "https://example.com/post",
+        "text/html",
+        br#"<meta property="og:image" content="https://user:pw@img.example.org:8443/private/cat.png?sig=SECRETQ">"#,
+    )]);
+    let c = card(&mut s, "https://example.com/post");
+    s.execute("board.linkPreview", &json!({"id": c})).unwrap();
+
+    // A background library request that fails with no library cached.
+    let link = "figcraft://join?host=h:1&file=f&token=SECRETTOKEN";
+    s.library_answer(link, Err(format!("couldn't reach {link}")));
+
+    let messages = logged_here();
+    let picture: Vec<_> = messages.iter().filter(|m| m.contains("link card picture")).collect();
+    let library: Vec<_> = messages.iter().filter(|m| m.contains("team library")).collect();
+    assert!(picture.len() == 1 && picture[0].contains("img.example.org"), "{messages:?}");
+    assert_eq!(library.len(), 1, "{messages:?}");
+    for m in picture.iter().chain(library.iter()) {
+        for secret in ["private", "cat.png", "SECRET", "pw@", "8443", "token", "figcraft://"] {
+            assert!(!m.contains(secret), "{secret} leaked: {m}");
+        }
+    }
+}
+
+#[test]
+fn a_picture_still_waiting_in_the_background_is_not_logged_as_a_failure() {
+    capture();
+    let (mut s, web) = online([
+        page("https://example.com/post", "text/html", br#"<meta property="og:image" content="https://img.example.org/cat.png">"#),
+        page("https://img.example.org/cat.png", "image/png", &png()),
+    ]);
+    web.lock().unwrap().background = Some("https://img.example.org/cat.png".into());
+    let c = card(&mut s, "https://example.com/post");
+    // The picture's request goes out in the background: the command is waiting for it, nothing has failed.
+    s.start_background("board.linkPreview", json!({"id": c})).unwrap();
+    assert!(s.waiting_for("board.linkPreview"));
+    assert!(logged_here().iter().all(|m| !m.contains("link card picture")), "{:?}", logged_here());
+    assert!(!shown(&s, c).1, "no picture yet");
 }
