@@ -1092,8 +1092,25 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
 pub fn presenter_panel(app: &mut FigApp, ui: &mut Ui, frames: &[NodeId]) -> Option<(u64, NodeId)> {
     let id = threads(app, ui, Some(frames))?;
     let doc = app.session.doc().ok()?;
-    let frame = cc::frame_of(doc, doc.comment(id)?)?;
+    let frame = screen_of(doc, doc.comment(id)?)?;
     Some((id, frame))
+}
+
+/// The screen a thread is on in the presenter: the frame its layer is in, else the frame under its
+/// pin, past any sections around it (the editor's list groups it by the section instead).
+pub(crate) fn screen_of(doc: &figcraft_doc::Document, c: &Comment) -> Option<NodeId> {
+    if let Some(f) = c.anchor.filter(|a| doc.contains(*a)).and_then(|a| doc.top_level_frame(a)) {
+        return Some(f);
+    }
+    let top = cc::frame_of(doc, c)?;
+    if !doc.node(top).is_some_and(|n| matches!(n.kind, figcraft_doc::NodeKind::Section { .. })) {
+        return Some(top);
+    }
+    let (x, y) = c.position(doc);
+    doc.frames_in(top)
+        .into_iter()
+        .rev()
+        .find(|f| doc.node(*f).is_some_and(|n| n.visible) && doc.world_bounds(*f).is_some_and(|b| b.contains(figcraft_geom::Point::new(x, y))))
 }
 
 /// A thread's row in the Comments panel's list.
@@ -1168,7 +1185,7 @@ fn threads(app: &mut FigApp, ui: &mut Ui, frames: Option<&[NodeId]>) -> Option<u
     ui.add_space(8.0);
     let search = app.ui.comments.search.clone();
     let q = Query { page: None, frame: None, filter: app.ui.comments.filter, sort: app.ui.comments.sort, text: &search };
-    let on_frames = |c: &Comment| frames.is_none_or(|f| cc::frame_of(&doc, c).is_some_and(|x| f.contains(&x)));
+    let on_frames = |c: &Comment| frames.is_none_or(|f| screen_of(&doc, c).is_some_and(|x| f.contains(&x)));
     let mut list = cc::query(&doc, &q, &me, legacy);
     list.retain(|c| on_frames(c));
     if list.is_empty() {
@@ -1270,10 +1287,11 @@ pub fn presenter(app: &mut FigApp, ctx: &egui::Context, frame: NodeId, place: cr
     let open = app.ui.comments.open;
     // The frame as designed maps onto the frame as presented.
     let to_screen = |(x, y): (f64, f64)| place.pt(place.page_min.0 + x - fb.x0, place.page_min.1 + y - fb.y0);
-    let q = Query { frame: Some(frame), filter: app.ui.comments.filter, ..Query::default() };
+    let q = Query { page: doc.page_of(frame), filter: app.ui.comments.filter, ..Query::default() };
     let mut list = cc::query(&doc, &q, &me, legacy);
+    list.retain(|c| screen_of(&doc, c) == Some(frame));
     list.reverse();
-    if let Some(c) = open.and_then(|o| doc.comment(o)).filter(|c| cc::frame_of(&doc, c) == Some(frame) && !list.iter().any(|x| x.id == c.id)) {
+    if let Some(c) = open.and_then(|o| doc.comment(o)).filter(|c| screen_of(&doc, c) == Some(frame) && !list.iter().any(|x| x.id == c.id)) {
         list.push(c);
     }
     let pins: Vec<Pin> = list.iter().map(|c| Pin::of(c, &me, legacy, to_screen(c.position(&doc)))).filter(|p| clip.contains(p.at)).collect();
@@ -1281,6 +1299,9 @@ pub fn presenter(app: &mut FigApp, ctx: &egui::Context, frame: NodeId, place: cr
     for p in &pins {
         let r = pin_rect(p.at);
         egui::Area::new(Id::unique(("present_comment_pin", p.id))).order(egui::Order::Foreground).fixed_pos(r.min).show(ctx, |ui| {
+            // A pin by the edge of the view is cut there: it neither covers nor takes clicks from
+            // the bars and the comments sidebar around the player.
+            ui.set_clip_rect(clip);
             let (rr, resp) = ui.allocate_exact_size(r.size(), Sense::click());
             paint_pin(ui.painter(), rr, p, open == Some(p.id) || resp.hovered());
             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -1324,7 +1345,7 @@ pub fn presenter(app: &mut FigApp, ctx: &egui::Context, frame: NodeId, place: cr
         Some(p) => thread(app, ctx, p.id, p.at, bounds),
         // A thread on this frame whose pin is scrolled out of view (picked in the sidebar) shows
         // at the nearest edge of the view.
-        None => match doc.comment(open).filter(|c| cc::frame_of(&doc, c) == Some(frame)) {
+        None => match doc.comment(open).filter(|c| screen_of(&doc, c) == Some(frame)) {
             Some(c) => {
                 let at = to_screen(c.position(&doc));
                 let inner = clip.shrink2(vec2(PIN.min(clip.width() * 0.5), PIN.min(clip.height() * 0.5)));

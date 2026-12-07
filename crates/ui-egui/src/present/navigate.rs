@@ -1,5 +1,7 @@
 use super::scroll::{apply_scroll, clamp_scroll, fit_viewport, page_settings, raise_fixed, viewport};
-use super::{Action, Anim, Arc, Document, Easing, HashSet, NodeId, Presenter, Scroller, Snapshot, Transition, Trigger, Value, VecDeque, Visit, json};
+use super::{
+    Action, Anim, Arc, Document, Easing, HashMap, HashSet, NodeId, Presenter, Scroller, Snapshot, Transition, Trigger, Value, VecDeque, Visit, json,
+};
 
 impl Presenter {
     /// Close the top overlay; it animates out with its opening transition reversed.
@@ -264,10 +266,14 @@ impl Presenter {
 
 /// The screens a flow from `start` can reach: `start`, then every frame a "Navigate to" leads to
 /// from a screen already reached or from an overlay one opens (overlays themselves aren't screens),
-/// in the order they are reached.
+/// in the order they are reached. A destination counts as the player shows it: a section as its
+/// first frame, a layer inside a frame as that frame.
 pub fn flow_frames(doc: &Document, start: NodeId) -> Vec<NodeId> {
+    let no_visits = HashMap::new();
     let mut screens = vec![start];
-    let mut seen: HashSet<NodeId> = HashSet::from([start]);
+    // What has been walked for its interactions (screens and overlays alike); a frame first opened
+    // as an overlay still becomes a screen when a "Navigate to" leads there.
+    let mut walked: HashSet<NodeId> = HashSet::from([start]);
     let mut queue: VecDeque<NodeId> = VecDeque::from([start]);
     while let Some(root) = queue.pop_front() {
         for id in doc.subtree(root) {
@@ -275,14 +281,20 @@ pub fn flow_frames(doc: &Document, start: NodeId) -> Vec<NodeId> {
             for it in &n.interactions {
                 for a in figcraft_doc::proto::walk(&it.actions) {
                     let (dest, screen) = match a {
-                        Action::Navigate { dest, .. } => (*dest, true),
+                        Action::Navigate { dest, .. } => {
+                            let Some(top) = figcraft_engine::proto_run::navigate_target(doc, *dest, &no_visits) else { continue };
+                            (top, true)
+                        }
                         Action::OpenOverlay { dest, .. } | Action::SwapOverlay { dest } => (*dest, false),
                         _ => continue,
                     };
-                    if doc.contains(dest) && seen.insert(dest) {
-                        if screen {
-                            screens.push(dest);
-                        }
+                    if !doc.contains(dest) {
+                        continue;
+                    }
+                    if screen && !screens.contains(&dest) {
+                        screens.push(dest);
+                    }
+                    if walked.insert(dest) {
                         queue.push_back(dest);
                     }
                 }

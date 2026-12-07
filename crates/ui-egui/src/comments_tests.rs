@@ -343,6 +343,77 @@ fn present_flow() -> (Ui, [figcraft_doc::NodeId; 5], [u64; 4]) {
     (u, [a, b, o, d, e], [ca, cb, cd, ce])
 }
 
+/// Start (navigating through its layers to a section, to a layer inside Target and opening Both as
+/// an overlay), the section (frames S1 then S2 in reading order), Target with a layer in it, and
+/// Both (which S1 navigates to). Returns the session and [start, s1, s2, target, both].
+fn flow_with_section() -> (Session, [figcraft_doc::NodeId; 5]) {
+    let mut s = Session::new();
+    let ex = |s: &mut Session, c: &str, p: Value| id(&s.execute(c, &p).unwrap());
+    let start = ex(&mut s, "node.create", json!({"type": "frame", "x": 0, "y": 0, "width": 400, "height": 300}));
+    let sec = ex(&mut s, "node.create", json!({"type": "section", "x": 0, "y": 600, "width": 1000, "height": 400}));
+    let s1 = ex(&mut s, "frame.create", json!({"x": 20, "y": 60, "width": 300, "height": 200, "parent": sec}));
+    let s2 = ex(&mut s, "frame.create", json!({"x": 400, "y": 60, "width": 300, "height": 200, "parent": sec}));
+    let target = ex(&mut s, "node.create", json!({"type": "frame", "x": 1200, "y": 0, "width": 400, "height": 300}));
+    let inner = ex(&mut s, "node.create", json!({"type": "rectangle", "parent": target, "x": 10, "y": 10, "width": 50, "height": 50}));
+    let both = ex(&mut s, "node.create", json!({"type": "frame", "x": 1800, "y": 0, "width": 400, "height": 300}));
+    let link = |s: &mut Session, from: figcraft_doc::NodeId, action: Value| {
+        s.execute("proto.interaction.add", &json!({"id": from, "trigger": {"type": "onClick"}, "action": action})).unwrap();
+    };
+    for (k, action) in
+        [json!({"type": "navigate", "dest": sec}), json!({"type": "navigate", "dest": inner}), json!({"type": "openOverlay", "dest": both})]
+            .into_iter()
+            .enumerate()
+    {
+        let x = 10 + 60 * k;
+        let hit = ex(&mut s, "node.create", json!({"type": "rectangle", "parent": start, "x": x, "y": 10, "width": 50, "height": 50}));
+        link(&mut s, hit, action);
+    }
+    link(&mut s, s1, json!({"type": "navigate", "dest": both}));
+    (s, [start, s1, s2, target, both])
+}
+
+#[test]
+fn the_flows_screens_are_the_frames_the_player_would_show() {
+    let (s, [start, s1, s2, target, both]) = flow_with_section();
+    let screens = crate::present::flow_frames(s.doc().unwrap(), start);
+    assert_eq!(screens, vec![start, s1, target, both], "a section is its first frame, a layer its frame, an overlay a screen once navigated to");
+    assert!(!screens.contains(&s2));
+}
+
+#[test]
+fn a_thread_on_a_frame_inside_a_section_is_listed_and_picked_in_the_presenter() {
+    let (mut s, [start, s1, ..]) = flow_with_section();
+    let b = s.doc().unwrap().world_bounds(s1).unwrap();
+    let c = add(&mut s, b.x0 + 100.0, b.y0 + 80.0, "In the section", "Sam");
+    let mut u = Ui::new(s);
+    u.run("proto.present", json!({"start": start}));
+    key(&mut u, Key::C, Modifiers::NONE);
+    let r = row(&u, c).expect("the thread on a frame in a section is listed");
+    click(&mut u, r.center());
+    u.frames(2, Vec::new);
+    assert_eq!(u.app.inspect()["presenter"]["current"], json!(s1), "picking it shows its frame, not the section");
+    assert_eq!(comments(&u)["open"], c, "and opens it there");
+}
+
+#[test]
+fn a_pin_by_the_players_edge_takes_no_clicks_from_the_sidebar() {
+    let mut s = Session::new();
+    let side = 1440.0 - crate::present::COMMENTS_W;
+    // As wide as the room the sidebar leaves: at 100% it runs from the player's left edge to the sidebar.
+    let f = id(&s.execute("node.create", &json!({"type": "frame", "x": 0, "y": 0, "width": side, "height": 300})).unwrap());
+    let c = add(&mut s, f64::from(side) - 10.0, 100.0, "By the edge", "Sam");
+    let mut u = Ui::new(s);
+    u.run("proto.present", json!({"start": f}));
+    u.run("proto.presentOptions", json!({"scale": "actual"}));
+    key(&mut u, Key::C, Modifiers::NONE);
+    // The frame is centred down the player (80 to 900): its top is at 340, the pin's middle 14 above y = 100.
+    let y = 340.0 + 100.0 - 14.0;
+    click(&mut u, pos2(side + 10.0, y));
+    assert_eq!(comments(&u)["open"], Value::Null, "the click on the sidebar didn't reach the pin");
+    click(&mut u, pos2(side - 4.0, y));
+    assert_eq!(comments(&u)["open"], c, "the pin's part in the player still opens it");
+}
+
 #[test]
 fn the_flows_screens_are_the_ones_its_navigations_reach() {
     let (u, [a, b, _, d, _], _) = present_flow();
