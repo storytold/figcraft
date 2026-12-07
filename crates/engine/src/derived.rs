@@ -167,6 +167,9 @@ pub fn normalize(doc: &mut Document, before: &Document) {
     crate::board_table::settle_cells(doc, &touched, &m);
     board::settle_mind_maps(doc, before, &touched);
     touched.extend(doc.take_dirty());
+    // Stickies dropped on one another stack up, and stacks keep their stickies in place.
+    board::settle_stacks(doc, before, &touched);
+    touched.extend(doc.take_dirty());
     board::settle_routes(doc, before, &touched);
     board::settle_stamps(doc, before, &touched);
     touched.extend(doc.take_dirty());

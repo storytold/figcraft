@@ -76,6 +76,12 @@ pub enum BoardItem {
     /// A card for a web page: a frame holding the page's picture (when it has one), title and
     /// site, laid out top to bottom.
     Link { url: String },
+    /// A stack of stickies: a frame holding them (the first at the bottom), moved as one, with a
+    /// badge counting them on top. `layout` says how they lie in it.
+    Stack {
+        #[serde(default, skip_serializing_if = "crate::node::is_default")]
+        layout: StackLayout,
+    },
 }
 
 impl BoardItem {
@@ -92,6 +98,7 @@ impl BoardItem {
                 | BoardItem::MindNode
                 | BoardItem::CodeBlock { .. }
                 | BoardItem::Link { .. }
+                | BoardItem::Stack { .. }
         )
     }
 
@@ -145,7 +152,30 @@ impl BoardItem {
             BoardItem::MindNode => "mindNode",
             BoardItem::CodeBlock { .. } => "codeBlock",
             BoardItem::Link { .. } => "link",
+            BoardItem::Stack { .. } => "stack",
         }
+    }
+}
+
+/// How the stickies of a [`BoardItem::Stack`] lie: piled up, each a little below and right of the
+/// one under it, or fanned out side by side in a row so every note reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StackLayout {
+    #[default]
+    Pile,
+    Fan,
+}
+
+impl StackLayout {
+    pub fn id(self) -> &'static str {
+        match self {
+            StackLayout::Pile => "pile",
+            StackLayout::Fan => "fan",
+        }
+    }
+    pub fn from_id(s: &str) -> Option<StackLayout> {
+        [StackLayout::Pile, StackLayout::Fan].into_iter().find(|l| l.id().eq_ignore_ascii_case(s))
     }
 }
 

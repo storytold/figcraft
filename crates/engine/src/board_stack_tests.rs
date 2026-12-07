@@ -1,0 +1,237 @@
+//! Sticky stacks: stickies dropped on one another stack up, the stack moves as one and counts its
+//! stickies, fans out or piles up, spreads into a grid, and all of it undoes, saves and syncs.
+
+use figcraft_doc::{BoardItem, NodeId, NodeKind, StackLayout};
+use figcraft_geom::Rect;
+use serde_json::json;
+
+use crate::Session;
+use crate::board::{stack_of, stack_stickies};
+use crate::board_tests::{board, id, node};
+use crate::collab_live_tests::Room;
+
+fn sticky(s: &mut Session, x: f64, y: f64) -> NodeId {
+    id(&s.execute("board.sticky", &json!({"x": x, "y": y, "text": "note"})).unwrap(), "id")
+}
+
+fn bx(s: &Session, id: NodeId) -> Rect {
+    s.doc().unwrap().world_bounds(id).unwrap()
+}
+
+/// Move `n` so its middle lands on `onto`'s.
+fn drop_on(s: &mut Session, n: NodeId, onto: NodeId) {
+    let d = bx(s, onto).center() - bx(s, n).center();
+    s.execute("transform.move", &json!({"ids": [n], "dx": d.x, "dy": d.y})).unwrap();
+}
+
+fn stacks(s: &Session) -> Vec<NodeId> {
+    s.doc().unwrap().nodes().filter(|n| matches!(n.board, Some(BoardItem::Stack { .. }))).map(|n| n.id).collect()
+}
+
+/// What stack `k`'s badge says.
+fn count_shown(s: &Session, k: NodeId) -> String {
+    let doc = s.doc().unwrap();
+    let badge = node(s, k).children.into_iter().find(|c| doc.node(*c).unwrap().board.is_none()).expect("a badge");
+    assert_eq!(node(s, k).children.last(), Some(&badge), "the badge is on top");
+    let text = node(s, badge).children[0];
+    match &node(s, text).kind {
+        NodeKind::Text(td) => td.characters.clone(),
+        other => panic!("not text: {other:?}"),
+    }
+}
+
+fn overlap(a: Rect, b: Rect) -> bool {
+    a.intersect(b).area() > 0.0
+}
+
+fn second_pass_is_a_no_op(s: &Session) {
+    let doc = s.doc().unwrap();
+    let mut again = doc.clone();
+    again.mark_dirty(doc.ids().collect::<Vec<_>>());
+    crate::normalize(&mut again, doc);
+    assert!(again == *doc, "a second pass changes nothing");
+}
+
+#[test]
+fn a_sticky_dropped_on_another_stacks_them_in_one_undo_step() {
+    let mut s = board();
+    let (a, b, c) = (sticky(&mut s, 0.0, 0.0), sticky(&mut s, 600.0, 0.0), sticky(&mut s, 1200.0, 0.0));
+    let depth = s.undo_depth().0;
+    drop_on(&mut s, b, a);
+    let k = stack_of(s.doc().unwrap(), a).expect("a stack");
+    assert_eq!(stack_stickies(s.doc().unwrap(), k), [a, b], "the dropped one on top");
+    assert_eq!(count_shown(&s, k), "2");
+    let (ra, rb) = (bx(&s, a), bx(&s, b));
+    assert!(rb.x0 > ra.x0 && rb.y0 > ra.y0 && overlap(ra, rb), "piled a little below and right: {ra:?} {rb:?}");
+    assert_eq!(s.undo_depth().0, depth + 1, "one undo step");
+    second_pass_is_a_no_op(&s);
+
+    // A sticky dropped on the stack joins it.
+    drop_on(&mut s, c, k);
+    assert_eq!(stack_stickies(s.doc().unwrap(), k), [a, b, c]);
+    assert_eq!(count_shown(&s, k), "3");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(stack_stickies(s.doc().unwrap(), k), [a, b]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(stacks(&s).is_empty() && stack_of(s.doc().unwrap(), a).is_none() && stack_of(s.doc().unwrap(), b).is_none(), "undone");
+    assert!(!overlap(bx(&s, a), bx(&s, b)), "b back where it was");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(stack_of(s.doc().unwrap(), b), stack_of(s.doc().unwrap(), a));
+    assert!(stack_of(s.doc().unwrap(), a).is_some());
+}
+
+#[test]
+fn a_sticky_moved_near_another_without_its_middle_on_it_stays_loose() {
+    let mut s = board();
+    let (a, b) = (sticky(&mut s, 0.0, 0.0), sticky(&mut s, 600.0, 0.0));
+    s.execute("transform.move", &json!({"ids": [b], "dx": -450, "dy": 0})).unwrap();
+    assert!(overlap(bx(&s, a), bx(&s, b)) && stacks(&s).is_empty());
+    // Two moved together don't stack on each other.
+    s.execute("transform.move", &json!({"ids": [a, b], "dx": 0, "dy": 500})).unwrap();
+    assert!(stacks(&s).is_empty());
+}
+
+#[test]
+fn a_stack_moves_as_one_and_is_picked_whole() {
+    let mut s = board();
+    let out = (0..3).map(|i| sticky(&mut s, f64::from(i) * 400.0, 0.0)).collect::<Vec<_>>();
+    let k = id(&s.execute("board.stack", &json!({"ids": out})).unwrap(), "id");
+    assert_eq!(s.selection(), [k]);
+    let was: Vec<Rect> = out.iter().map(|i| bx(&s, *i)).collect();
+    s.execute("transform.move", &json!({"ids": [k], "dx": 250, "dy": -80})).unwrap();
+    for (i, w) in out.iter().zip(&was) {
+        let now = bx(&s, *i);
+        assert!((now.x0 - w.x0 - 250.0).abs() < 1e-6 && (now.y0 - w.y0 + 80.0).abs() < 1e-6, "every sticky follows");
+    }
+    assert_eq!(stack_stickies(s.doc().unwrap(), k), out);
+    // A click on the top sticky picks the stack.
+    let page = s.page().unwrap();
+    let hit = s.doc().unwrap().hit_test(page, bx(&s, out[2]).center(), 0.5, None);
+    let picked = hit.map(|h| figcraft_doc::geometry::select_target(s.doc().unwrap(), h, &[], false));
+    assert_eq!(picked, Some(k));
+    second_pass_is_a_no_op(&s);
+}
+
+#[test]
+fn a_stack_fans_out_into_a_row_and_piles_up_again() {
+    let mut s = board();
+    let ids = (0..3).map(|i| sticky(&mut s, 0.0, f64::from(i) * 400.0)).collect::<Vec<_>>();
+    let k = id(&s.execute("board.stack", &json!({"ids": ids})).unwrap(), "id");
+    let piled: Vec<Rect> = ids.iter().map(|i| bx(&s, *i)).collect();
+    let out = s.execute("board.stackLayout", &json!({"id": k, "layout": "fan"})).unwrap();
+    assert_eq!((out["layout"].as_str(), out["count"].as_u64()), (Some("fan"), Some(3)));
+    assert_eq!(node(&s, k).board, Some(BoardItem::Stack { layout: StackLayout::Fan }));
+    let fanned: Vec<Rect> = ids.iter().map(|i| bx(&s, *i)).collect();
+    assert!(fanned.windows(2).all(|w| w[1].x0 > w[0].x1 && !overlap(w[0], w[1])), "side by side, left to right: {fanned:?}");
+    assert!(fanned.iter().all(|r| bx(&s, k).union(*r) == bx(&s, k)), "the stack holds them all");
+    assert_eq!(fanned[0].origin(), piled[0].origin(), "the bottom one stays put");
+    assert_eq!(count_shown(&s, k), "3");
+    second_pass_is_a_no_op(&s);
+    // Moving a fanned stack keeps it fanned; a sticky in it stands for its stack.
+    s.execute("transform.move", &json!({"ids": [k], "dx": 10, "dy": 10})).unwrap();
+    s.execute("board.stackLayout", &json!({"id": ids[1], "layout": "pile"})).unwrap();
+    let again: Vec<Rect> = ids.iter().map(|i| bx(&s, *i)).collect();
+    assert!(again.windows(2).all(|w| overlap(w[0], w[1])), "piled again");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(ids.iter().map(|i| bx(&s, *i)).collect::<Vec<_>>(), piled, "undone");
+    assert!(s.execute("board.stackLayout", &json!({"id": k, "layout": "spiral"})).is_err());
+}
+
+#[test]
+fn a_stack_spreads_into_a_grid_of_loose_stickies() {
+    let mut s = board();
+    let ids = (0..5).map(|i| sticky(&mut s, f64::from(i) * 300.0, 0.0)).collect::<Vec<_>>();
+    let k = id(&s.execute("board.stack", &json!({"ids": ids})).unwrap(), "id");
+    let corner = bx(&s, k).origin();
+    let depth = s.undo_depth().0;
+    let out = s.execute("board.spreadStack", &json!({})).unwrap();
+    assert_eq!(s.undo_depth().0, depth + 1, "one undo step");
+    assert!(stacks(&s).is_empty() && !s.doc().unwrap().contains(k), "the stack goes");
+    assert_eq!(s.selection(), ids, "its stickies are selected");
+    let boxes: Vec<Rect> = ids.iter().map(|i| bx(&s, *i)).collect();
+    for (i, a) in boxes.iter().enumerate() {
+        assert!(stack_of(s.doc().unwrap(), ids[i]).is_none());
+        assert!(boxes.iter().skip(i + 1).all(|b| !overlap(*a, *b)), "none on another");
+    }
+    assert_eq!(boxes[0].origin(), corner, "from the stack's top-left");
+    let cols = out["columns"].as_u64().unwrap() as usize;
+    assert!(cols > 1 && cols < ids.len(), "a grid, not a row");
+    assert!(boxes[cols].y0 > boxes[0].y1 && (boxes[cols].x0 - boxes[0].x0).abs() < 1e-6, "the next row under the first");
+    second_pass_is_a_no_op(&s);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(stack_stickies(s.doc().unwrap(), k), ids, "undone");
+    // A row when asked.
+    s.execute("board.spreadStack", &json!({"id": k, "columns": 5})).unwrap();
+    let ys: Vec<f64> = ids.iter().map(|i| bx(&s, *i).y0).collect();
+    assert!(ys.iter().all(|y| (*y - ys[0]).abs() < 1e-6));
+}
+
+#[test]
+fn a_sticky_dragged_off_its_stack_leaves_it_and_a_stack_of_one_goes() {
+    let mut s = board();
+    let ids = (0..3).map(|i| sticky(&mut s, f64::from(i) * 400.0, 0.0)).collect::<Vec<_>>();
+    let k = id(&s.execute("board.stack", &json!({"ids": ids})).unwrap(), "id");
+    // A small nudge on the stack snaps back.
+    let was = bx(&s, ids[2]);
+    s.execute("transform.move", &json!({"ids": [ids[2]], "dx": 5, "dy": 5})).unwrap();
+    assert_eq!((bx(&s, ids[2]), stack_of(s.doc().unwrap(), ids[2])), (was, Some(k)));
+    s.execute("transform.move", &json!({"ids": [ids[2]], "dx": 900, "dy": 0})).unwrap();
+    assert_eq!(stack_of(s.doc().unwrap(), ids[2]), None, "pulled off");
+    assert!(bx(&s, ids[2]).x0 > was.x0 + 800.0, "where it was let go");
+    assert_eq!(count_shown(&s, k), "2");
+    // Deleting one of the last two leaves a loose sticky.
+    s.execute("edit.delete", &json!({"ids": [ids[1]]})).unwrap();
+    assert!(stacks(&s).is_empty() && stack_of(s.doc().unwrap(), ids[0]).is_none());
+    assert!(s.doc().unwrap().contains(ids[0]));
+    second_pass_is_a_no_op(&s);
+}
+
+#[test]
+fn board_stack_takes_stickies_and_stacks_and_refuses_the_rest() {
+    let mut s = board();
+    let ids = (0..4).map(|i| sticky(&mut s, f64::from(i) * 400.0, 0.0)).collect::<Vec<_>>();
+    let k1 = id(&s.execute("board.stack", &json!({"ids": [ids[0], ids[1]]})).unwrap(), "id");
+    let k2 = id(&s.execute("board.stack", &json!({"ids": [ids[2], ids[3]]})).unwrap(), "id");
+    // A stack named first takes the others in.
+    let out = s.execute("board.stack", &json!({"ids": [k1, k2]})).unwrap();
+    assert_eq!(id(&out, "id"), k1);
+    assert_eq!(stack_stickies(s.doc().unwrap(), k1), ids);
+    assert!(!s.doc().unwrap().contains(k2), "an emptied stack goes");
+    assert_eq!(count_shown(&s, k1), "4");
+
+    let lone = sticky(&mut s, 0.0, 900.0);
+    let shape = id(&s.execute("board.shape", &json!({"x": 400, "y": 900})).unwrap(), "id");
+    assert!(s.execute("board.stack", &json!({"ids": [lone]})).is_err(), "one sticky");
+    assert!(s.execute("board.stack", &json!({"ids": [lone, shape]})).is_err(), "a shape");
+    assert!(s.execute("board.spreadStack", &json!({"id": lone})).is_err(), "not in a stack");
+    assert!(s.execute("board.spreadStack", &json!({"id": k1, "columns": 0})).is_err());
+    let mut d = Session::new();
+    d.execute("file.new", &json!({})).unwrap();
+    assert!(d.execute("board.stack", &json!({})).is_err());
+}
+
+#[test]
+fn a_stack_saves_and_syncs() {
+    let mut s = board();
+    let ids = (0..2).map(|i| sticky(&mut s, f64::from(i) * 400.0, 0.0)).collect::<Vec<_>>();
+    let k = id(&s.execute("board.stack", &json!({"ids": ids})).unwrap(), "id");
+    s.execute("board.stackLayout", &json!({"layout": "fan"})).unwrap();
+    let (back, _) = figcraft_format::from_json(&figcraft_format::to_json(s.doc().unwrap()).unwrap().to_string()).unwrap();
+    assert_eq!(back.node(k).unwrap().board, Some(BoardItem::Stack { layout: StackLayout::Fan }));
+    assert_eq!(stack_stickies(&back, k), ids);
+
+    let mut room = Room::new(s.doc().unwrap().clone(), 2, 11);
+    let c = id(&room.s(1).execute("board.sticky", &json!({"x": 900, "y": 600})).unwrap(), "id");
+    room.settle();
+    let d = room.s(1).doc().unwrap().world_bounds(k).unwrap().center() - room.s(1).doc().unwrap().world_bounds(c).unwrap().center();
+    room.s(1).execute("transform.move", &json!({"ids": [c], "dx": d.x, "dy": d.y})).unwrap();
+    room.s(0).execute("board.stackLayout", &json!({"id": k, "layout": "pile"})).unwrap();
+    room.settle();
+    room.check();
+    let doc = room.server.document();
+    assert_eq!(stack_stickies(doc, k), [ids[0], ids[1], c], "the peer's drop reached everyone");
+    assert_eq!(doc.node(k).unwrap().board, Some(BoardItem::Stack { layout: StackLayout::Pile }));
+}

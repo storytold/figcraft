@@ -199,7 +199,7 @@ fn has(app: &FigApp) -> Option<Has> {
                 h.code.get_or_insert(*language);
             }
             Some(BoardItem::Link { .. }) if ds.selection.len() == 1 => h.link = Some(n.id),
-            Some(BoardItem::Stamp { .. } | BoardItem::Link { .. }) | None => {}
+            Some(BoardItem::Stamp { .. } | BoardItem::Link { .. } | BoardItem::Stack { .. }) | None => {}
         }
     }
     h.only_lines = h.connector.is_some() && !others;
